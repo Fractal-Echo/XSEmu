@@ -1312,6 +1312,7 @@ pub(crate) fn finish() {
     save(true);
     super::cost::finish();
     super::blacklist::finish();
+    super::forecast::finish();
 }
 
 /// How long a save waits after the last one while a run goes on, for a

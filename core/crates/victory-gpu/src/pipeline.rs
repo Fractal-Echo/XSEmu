@@ -1255,6 +1255,8 @@ pub(crate) mod blacklist;
 #[cfg(windows)]
 pub(crate) mod cost;
 #[cfg(windows)]
+pub(crate) mod forecast;
+#[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
