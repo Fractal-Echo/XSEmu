@@ -11,7 +11,7 @@ missing diff: a 3 MB Rust file in an import has no diff either. --local asks git
 GitHub API (whether a commit is on main, a blob's size and head).
 --test-only skips only the smoke check. GitHub Actions passes it after a test-only label approval.
 """
-import argparse, os, re, signal, subprocess, sys
+import argparse, os, re, subprocess, sys
 
 SECTIONS = ("Tested", "Not tested", "AI use")
 # game data never goes into the repository (CONTRIBUTING.md, "Licence and provenance")
@@ -38,6 +38,15 @@ def smoke_blocks(body):
                 block[k.strip()] = v.strip()
         out.append(block)
     return out
+
+
+def head_of(returncode: int, stdout: bytes, count: int = HEAD_BYTES) -> bytes | None:
+    """A file's first `count` bytes, or None when the call that read them failed. An error body is
+    not the file: a failed call that still printed something (an API's JSON error, say) must not be
+    read as content, or a binary would pass as text."""
+    if returncode != 0:
+        return None
+    return stdout[:count]
 
 
 def looks_binary(head: bytes) -> bool:
@@ -142,19 +151,13 @@ def main():
             command = ["git", "cat-file", "blob", sha]
         else:
             command = ["gh", "api", "-H", "Accept: application/vnd.github.raw", f"repos/{o.repo}/git/blobs/{sha}"]
-        p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        # The whole blob, so the call's own exit status is the verdict: an error body (a rate limit,
+        # a permission, a 404) is not the file. GitHub caps a blob at 100 MB.
         try:
-            data = p.stdout.read(count)
-        finally:
-            p.stdout.close()
-            if p.poll() is None:
-                p.kill()  # the prefix is all this needs
-            p.wait()
-        # No bytes: an empty file is a success, a call that failed is not. A process this read
-        # stopped had already given its bytes, so its own exit status says nothing.
-        if not data and p.returncode not in (0, -signal.SIGKILL, -signal.SIGTERM):
+            done = subprocess.run(command, capture_output=True, timeout=120)
+        except subprocess.TimeoutExpired:
             return None
-        return data
+        return head_of(done.returncode, done.stdout, count)
 
     files = []
     for line in open(o.files, encoding="utf-8"):

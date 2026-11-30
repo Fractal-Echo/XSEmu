@@ -1,6 +1,6 @@
 import unittest
 
-from pr_check import check, looks_binary
+from pr_check import check, head_of, looks_binary
 
 
 HEAD = "1234567890abcdef"
@@ -84,6 +84,14 @@ class NoPatchTests(unittest.TestCase):
         self.assertEqual(1, len(problems))
         self.assertIn("logo.png", problems[0])
         self.assertIn("could not be read", problems[0])
+
+    def test_an_error_body_is_not_the_file(self):
+        # gh prints an API error to stdout: that must not be read as text content
+        self.assertIsNone(head_of(1, b'{"message":"API rate limit exceeded"}'))
+        self.assertIsNone(head_of(22, b""))
+        self.assertEqual(b"fn main() {}\n", head_of(0, b"fn main() {}\n"))
+        self.assertEqual(b"", head_of(0, b""))
+        self.assertEqual(b"x" * 8, head_of(0, b"x" * 40, count=8))
 
     def test_the_probe_looks_for_a_nul_byte(self):
         self.assertFalse(looks_binary(b"fn main() {}\n" * 1000))
