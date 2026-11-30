@@ -1423,9 +1423,9 @@ fn outcome(which: usize) {
     // A slot is taken once and then reaches one outcome: the ledger counts
     // the takes and, apart, the ones the card had no room for.
     if which == slot_outcome::TAKEN {
-        crate::stream::looked(false);
+        crate::stream::taken();
     } else if which == slot_outcome::HELD {
-        crate::stream::looked(true);
+        crate::stream::held();
     }
 }
 

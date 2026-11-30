@@ -1446,6 +1446,9 @@ impl PreludeUpload {
     /// Records the copy of the staging buffer into the host texture on
     /// `list` (the prelude), the host texture in the copy destination state.
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
+        // The other place an upload is recorded (`record_upload` is the
+        // first): a prelude upload that got here was accepted.
+        crate::stream::uploaded(self.staging.read as usize);
         let texture = &self.copy.texture;
         // The staging buffer lives as long as `self.staging`, which the
         // list's steps hold until it is reset.

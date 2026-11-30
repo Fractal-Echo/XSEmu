@@ -115,13 +115,15 @@ impl Ledger {
         self.add(at::AHEAD, 1);
     }
 
-    /// One slot of a texture picked by index taken by the pass, and whether
-    /// the card had no room for a texture it had none of.
-    pub(super) fn looked(&self, held: bool) {
+    /// One slot of a texture picked by index taken by the pass.
+    pub(super) fn taken(&self) {
         self.add(at::LOOKS, 1);
-        if held {
-            self.add(at::HELD, 1);
-        }
+    }
+
+    /// A slot the pass left waiting for room on the card (one it had already
+    /// counted as taken: the card had no room for a texture it had none of).
+    pub(super) fn held(&self) {
+        self.add(at::HELD, 1);
     }
 
     /// The line, for the frame-rate block: `frames` frames in `seconds`.
@@ -177,11 +179,19 @@ static LEDGER: Ledger = Ledger::new();
 /// When the last line was printed, for the block's length in seconds.
 static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
-/// Whether the line is printed at all (`crate::switch`'s reading of the
-/// switch: `0` is off, anything else on).
+/// Whether the line is printed at all: on unless the switch is `0`, read
+/// once, through `toggled!` on the runtime path (so `VICTORY_AB` can turn it
+/// on and off between two phases of a diagnostics run).
 fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_STREAM_LEDGER"))
+    #[cfg(windows)]
+    {
+        crate::toggled!("VICTORY_STREAM_LEDGER")
+    }
+    #[cfg(not(windows))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_STREAM_LEDGER").is_none_or(|v| v != "0"))
+    }
 }
 
 /// A DirectStorage request the workers ran to the end ([`Ledger::request`]).
@@ -214,10 +224,14 @@ pub(crate) fn ahead() {
     LEDGER.ahead();
 }
 
-/// One slot of a texture picked by index taken by the pass, and whether the
-/// card had no room for a texture it had none of.
-pub(crate) fn looked(held: bool) {
-    LEDGER.looked(held);
+/// One slot of a texture picked by index taken by the pass.
+pub(crate) fn taken() {
+    LEDGER.taken();
+}
+
+/// A slot the pass left waiting for room on the card.
+pub(crate) fn held() {
+    LEDGER.held();
 }
 
 /// The line, for the frame-rate block: `frames` frames since the last one.
@@ -250,8 +264,9 @@ mod tests {
         ledger.uploaded(256);
         ledger.ahead();
         ledger.starved();
-        ledger.looked(true);
-        ledger.looked(false);
+        ledger.taken();
+        ledger.taken();
+        ledger.held();
         let got: Vec<u64> = ledger.0.iter().map(|n| n.load(Relaxed)).collect();
         assert_eq!(got[at::REQUESTS], 1);
         assert_eq!((got[at::SOURCE], got[at::DEST]), (1000, 4000));
@@ -259,6 +274,7 @@ mod tests {
         assert_eq!((got[at::HASHED], got[at::DETILED]), (64, 128));
         assert_eq!((got[at::UPLOADS], got[at::UPLOAD_BYTES], got[at::AHEAD]), (1, 256, 1));
         assert_eq!((got[at::LOOKS], got[at::HELD], got[at::STARVED]), (2, 1, 1));
+        // A held slot is one of the taken, counted apart, not again.
     }
 
     #[test]
