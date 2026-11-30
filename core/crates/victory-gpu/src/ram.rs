@@ -28,8 +28,7 @@
 //! trimmed private pages waited on the modified list. Windows trims a process's working set by
 //! age on its own when it is short, which is the trim that keeps what is in use.
 //!
-//! `VICTORY_RAM_LADDER=1` turns the ladder on. The switch is read once and is off by default: a run
-//! that does not set it behaves exactly as it did.
+//! The ladder is on by default; `VICTORY_RAM_LADDER=0` turns it off. The switch is read once.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Once;
@@ -46,9 +45,9 @@ const HIGH_MS: u64 = 2_000;
 /// How often the thread steps.
 const EVERY: Duration = Duration::from_secs(1);
 
-/// `VICTORY_RAM_LADDER=1`: the ladder runs.
+/// `VICTORY_RAM_LADDER` (on; `=0` off): the ladder runs.
 pub(crate) fn ladder_on() -> bool {
-    crate::asked_for!("VICTORY_RAM_LADDER")
+    crate::toggled!("VICTORY_RAM_LADDER")
 }
 
 /// What this run freed (`[scratch frees, scratch bytes, the rung of the last look]`).

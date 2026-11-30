@@ -26,8 +26,9 @@
 //! submission made it resident again) did not help; three of those in a row stand it down for
 //! [`BACKOFF`].
 //!
-//! Both switches are off by default. `VICTORY_VRAM_BUDGET_MB` caps the budget that both measure
-//! against (`Host::video_memory`).
+//! Both switches are on by default (`=0` turns each off): the PC runs of a58775ed measured them
+//! fps-neutral (21.0 fps, the card's time 28.7 ms against 28.9 without them).
+//! `VICTORY_VRAM_BUDGET_MB` caps the budget that both measure against (`Host::video_memory`).
 //!
 //! What is tracked is what the layer itself makes for a texture: its host copy, once it exists
 //! (`resource::hosted`). Heaps and buffers the layer makes are not, so a run under pressure
@@ -69,17 +70,17 @@ const PASS_IDLE_FRAMES: u64 = 4;
 /// (`VICTORY_VRAM_EVICT`).
 const FITS_PCT: u64 = 90;
 
-/// `VICTORY_VRAM_EVICT=1`: page out host copies for an allocation that needs room, and spill one
-/// the card will not take. Off: nothing evicts under pressure.
+/// `VICTORY_VRAM_EVICT` (on; `=0` off): page out host copies for an allocation that needs room,
+/// and spill one the card will not take. Off: nothing evicts under pressure.
 #[inline]
 pub(crate) fn eviction_on() -> bool {
-    crate::asked_for!("VICTORY_VRAM_EVICT")
+    crate::toggled!("VICTORY_VRAM_EVICT")
 }
 
-/// `VICTORY_VRAM_BUDGET=1`: the once-a-second pass of [`start_pass`]. Off: no pass.
+/// `VICTORY_VRAM_BUDGET` (on; `=0` off): the once-a-second pass of [`start_pass`]. Off: no pass.
 #[inline]
 pub(crate) fn pass_on() -> bool {
-    crate::asked_for!("VICTORY_VRAM_BUDGET")
+    crate::toggled!("VICTORY_VRAM_BUDGET")
 }
 
 #[inline]
