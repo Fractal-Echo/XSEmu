@@ -340,6 +340,10 @@ fn fill_library(dir: &Path, keys: &[String], fingerprint: &str, made: &[usize], 
                     Some((_, there)) => {
                         if there && last == Some(n) {
                             stored.fetch_add(1, Ordering::Relaxed);
+                            // The library has it now: the next run loads it
+                            // instead of holding it for a loading screen as a
+                            // giant (`pipeline::blacklist`, `cost::stored`).
+                            known::stored(&keys[n]);
                             lock(pending).push(n);
                         }
                         let c = count.fetch_add(1, Ordering::Relaxed) + 1;

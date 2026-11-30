@@ -92,9 +92,11 @@ not go quiet because a pipeline is on the list.
 ## Giants wait for a loading screen
 
 A pipeline whose last compile took `VICTORY_PIPELINE_GIANT_MS` (5000) or more
-is a giant — unless the library served it the last time it was built
-(`pipeline-costs.txt` says `loaded`), because then it is a load of
-milliseconds and not a compile of seconds, whatever the slow list says. A worker no longer starts one while the title is presenting
+is a giant — unless the library has it: a key the library served the last time
+it was built (`pipeline-costs.txt` says `loaded`), or one a `victory warm`
+pass stored there (a pass marks what it stored `loaded`), is a load of
+milliseconds, not a compile of seconds, whatever the slow list says of the
+compile it once took. A worker no longer starts one while the title is presenting
 frames: a compile of seconds competes with them for the CPU and the driver's
 own memory, and a scene's giant is not worth a frame's stall. The giant stays
 queued, the worker takes other work, and it is made when the frames stop for

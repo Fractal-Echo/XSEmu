@@ -273,6 +273,17 @@ pub(crate) fn make_ms(key: &str) -> u32 {
     costs().as_ref().and_then(|map| map.get(key)).map_or(0, |cost| cost.make_ms)
 }
 
+/// The library was given the pipeline with this key (a `victory warm` pass
+/// stored it): recorded as loaded, so that a run does not take a load of
+/// milliseconds for a compile of seconds because of what the compile once
+/// cost.
+pub(crate) fn stored(key: &str) {
+    let mut costs = costs();
+    if let Some(map) = costs.as_mut() {
+        map.insert(key.to_owned(), Cost { loaded: true, ..Cost::default() });
+    }
+}
+
 /// Whether the library had the pipeline with this key the last time it was
 /// built: the next build is a load of milliseconds, not a compile of seconds,
 /// whatever the slow list says of the compile it once took.
