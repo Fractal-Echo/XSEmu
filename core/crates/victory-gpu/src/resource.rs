@@ -3388,7 +3388,7 @@ pub(crate) fn held_for_room(bytes: u64) {
 }
 
 /// How long ago a pass's holding back counts for [`room_need`] (ms).
-#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 const HELD_FRESH_MS: u64 = 2_000;
 
 /// `VICTORY_SLOT_EVICT_FOR_ROOM=1` (off by default; with
@@ -3411,10 +3411,10 @@ const HELD_FRESH_MS: u64 = 2_000;
 /// marks reach back that far. The idle time and the protection in ms.
 #[cfg(windows)]
 fn for_room_settings() -> Option<(u64, u64)> {
-    static S: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
-    *S.get_or_init(|| {
-        let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
-        (std::env::var("VICTORY_SLOT_EVICT_FOR_ROOM").is_ok_and(|v| v == "1")).then(|| {
+    static S: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    crate::asked_for!("VICTORY_SLOT_EVICT_FOR_ROOM").then(|| {
+        *S.get_or_init(|| {
+            let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
             (
                 num("VICTORY_SLOT_EVICT_FOR_ROOM_IDLE_MS").unwrap_or(10_000).clamp(4_000, 60_000),
                 num("VICTORY_SLOT_EVICT_FOR_ROOM_PROTECT_MS").unwrap_or(180_000).clamp(60_000, 600_000),
