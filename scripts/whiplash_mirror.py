@@ -14,7 +14,9 @@ into what the mirror at files.zortos.me/whiplash/ serves:
 Each archive holds one tree with its files at the top (the build runs in the archive's root), less
 macOS metadata (__MACOSX/, ._*, .DS_Store) and every prebuilt program (*.exe, *.dll), plus a
 PROVENANCE.txt naming where it came from. The archives are deterministic: the same zip and version
-give the same bytes, so a published SHA-256 can be checked by rebuilding.
+give the same bytes, so a published SHA-256 can be checked by rebuilding. The zip's file name is one
+of those inputs (PROVENANCE.txt names it): 2026.11.30 was built from "Whiplash.zip". A version the
+index already lists is never rebuilt into different bytes; a changed zip needs a new version.
 
 Publishing a new version (after the new zip has been audited):
 
@@ -36,6 +38,7 @@ import hashlib
 import io
 import json
 import re
+import shutil
 import sys
 import urllib.request
 import zipfile
@@ -152,14 +155,22 @@ def main(argv: list[str]) -> int:
         parser.error("--version must look like 2026.11.30 or 2026.11.30.2")
     date = args.date or "-".join(args.version.split(".")[:3])
 
-    entry = build(args.zip, args.version, date, args.out)
     versions = []
     if args.index_from:
         if re.match(r"^https?://", args.index_from):
-            with urllib.request.urlopen(args.index_from, timeout=30) as answer:
+            # the mirror's host refuses Python's default User-Agent
+            request = urllib.request.Request(args.index_from, headers={"User-Agent": "xsemu-whiplash-mirror"})
+            with urllib.request.urlopen(request, timeout=30) as answer:
                 versions = json.loads(answer.read().decode("utf-8")).get("versions", [])
         else:
             versions = json.loads(Path(args.index_from).read_text(encoding="utf-8")).get("versions", [])
+    entry = build(args.zip, args.version, date, args.out)
+    for published in (v for v in versions if v.get("version") == args.version):
+        pinned = {f.get("name"): f.get("sha256") for f in (published.get("files") or {}).values()}
+        if pinned != {f["name"]: f["sha256"] for f in entry["files"].values()}:
+            shutil.rmtree(args.out / args.version)
+            print(f"{args.version} is already published with other bytes; give this zip a new --version", file=sys.stderr)
+            return 1
     versions = [entry] + [v for v in versions if v.get("version") != args.version]
     versions.sort(key=lambda v: [int(p) for p in v["version"].split(".")], reverse=True)
     index = {"name": "Whiplash source mirror for XSEmu Launcher", "mirror": MIRROR, "versions": versions}

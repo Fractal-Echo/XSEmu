@@ -77,6 +77,16 @@ class Mirror(unittest.TestCase):
         versions = [v["version"] for v in json.loads((self.root / "m" / "index.json").read_text())["versions"]]
         self.assertEqual(versions, ["2026.11.30", "2026.11.28"])
 
+    def test_a_published_version_is_never_rebuilt_into_other_bytes(self):
+        index = self.build("a") / "index.json"
+        out = self.root / "b"
+        args = [str(self.zip), "--version", "2026.11.30", "--out", str(out), "--index-from", str(index)]
+        self.assertEqual(whiplash_mirror.main(args), 0)
+        with zipfile.ZipFile(self.zip, "a") as z:
+            z.writestr("Whiplash/Whiplash/Whiplash-AMD/src/lib.rs", "// changed\n")
+        self.assertEqual(whiplash_mirror.main(args[:-2] + ["--out", str(self.root / "c"), "--index-from", str(index)]), 1)
+        self.assertFalse((self.root / "c" / "2026.11.30").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

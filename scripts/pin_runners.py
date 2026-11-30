@@ -326,7 +326,10 @@ def main(argv: list[str]) -> int:
             continue
         if pin.index:
             index = fetch_index(pin.index)
-            release = release_from_index(index, pin.asset) if index is not None else None
+            if index is None:
+                print(f"skip {pin.runner_id}: {pin.index} could not be read")
+                continue
+            release = release_from_index(index, pin.asset)
         else:
             release = fetch_latest(pin.repo, args.api, token)
         decided = decide(pin, release)

@@ -1,8 +1,12 @@
 """Tests for scripts/pin_runners.py: the pins it reads, what it refuses to bump, and that a rewrite
 touches the two literals and nothing else."""
 
+import contextlib
+import io
 import sys
+import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -194,6 +198,16 @@ class MirroredSource(unittest.TestCase):
         pin = self.pins[1]
         self.assertIsNone(pin_runners.release_from_index({"versions": []}, pin.asset))
         self.assertIn("index", pin_runners.refusal(pin, None))
+
+    def test_an_unreadable_index_is_not_reported_as_a_missing_archive(self):
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d) / "Runner.cpp"
+            source.write_text(SOURCE + MIRRORED)
+            out = io.StringIO()
+            with mock.patch.object(pin_runners, "fetch_index", return_value=None), contextlib.redirect_stdout(out):
+                pin_runners.main(["--file", str(source), "--only", "whiplash-amd", "--write"])
+            self.assertIn("skip whiplash-amd: https://files.zortos.me/whiplash/index.json could not be read", out.getvalue())
+            self.assertEqual(source.read_text(), SOURCE + MIRRORED)
 
 
 if __name__ == "__main__":

@@ -131,12 +131,16 @@ RunnerInstall::RunnerInstall(const RunnerSpec& spec, QObject* parent)
         }
         for (const RunnerSpec::Fetch& fetch : spec.fetches)
             m_steps << Step{QStringLiteral("Fetching the source"), [this, src, fetch] { download(fetch.url, QDir(src).filePath(fetch.to), fetch.sha256); }};
-        if (spec.custom)
+        // an unpacked archive keeps its files' dates, which can be older than the last build, so
+        // cargo would keep that build's program: it goes first, like a custom runner's
+        if (spec.custom || spec.buildsFromArchive())
             m_steps << Step{QStringLiteral("Building"), [this] {
-                                const QString artifact = QDir(m_spec.targetDir()).filePath(m_spec.artifacts.first().first);
-                                if (QFileInfo::exists(artifact) && !QFile::remove(artifact)) {
-                                    fail(QStringLiteral("Could not clear the previous build output."));
-                                    return;
+                                for (const auto& [built, name] : m_spec.artifacts) {
+                                    const QString artifact = QDir(m_spec.targetDir()).filePath(built);
+                                    if (QFileInfo::exists(artifact) && !QFile::remove(artifact)) {
+                                        fail(QStringLiteral("Could not clear the previous build output."));
+                                        return;
+                                    }
                                 }
                                 next();
                             }};
