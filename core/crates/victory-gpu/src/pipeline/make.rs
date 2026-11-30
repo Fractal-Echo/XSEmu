@@ -83,6 +83,16 @@ pub(crate) struct Pending {
     dropped_draws: AtomicU64,
     /// A pass over the screen whose wait ran out ([`screen_wait_once`]).
     ran_out: AtomicBool,
+    /// The host refuses it, or its compile never came back in an earlier
+    /// run: never made, its draws skipped ([`super::blacklist`]).
+    banned: bool,
+    /// When a worker first left this giant queued for a loading screen
+    /// (`crate::host::now_ms`; 0: never) ([`giant_hold`]).
+    held_at: AtomicU64,
+    /// Whether the wait for a loading screen, and its end, have been said in
+    /// the log.
+    hold_said: AtomicBool,
+    made_line: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -352,6 +362,8 @@ impl Pending {
         }
         let left_out = left_out(&shaders, dead_rt);
         let long = long_compute(&shaders);
+        let key = key.finalize().to_hex()[..32].to_owned();
+        let banned = super::blacklist::banned(&key);
         Pending {
             screen,
             character,
@@ -369,7 +381,11 @@ impl Pending {
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
             made: OnceLock::new(),
-            key: key.finalize().to_hex()[..32].to_owned(),
+            key,
+            banned,
+            held_at: AtomicU64::new(0),
+            hold_said: AtomicBool::new(false),
+            made_line: AtomicBool::new(false),
             used: AtomicBool::new(false),
             maker: AtomicU64::new(0),
             waiters: AtomicU32::new(0),
@@ -389,6 +405,7 @@ impl Pending {
     }
 
     fn make(&self) {
+        self.made_line();
         // One giant at a time: the record says which ones took seconds, and
         // the driver's compiler is multithreaded with gigabytes of its own.
         // Only a worker waits its turn: a title thread must never wait for a
@@ -417,6 +434,10 @@ impl Pending {
             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
             if self.made.get().is_none() {
                 crate::memguard::take_deferred();
+                // (A compile that does not come back is watched here, so the
+                // next run does not ask the same question: `blacklist`.)
+                super::blacklist::build_started(&self.key);
+                super::refused::begin();
                 // A failed translation must complete this queue entry and wake its waiters:
                 // a panic left `made` empty for ever and the worker thread gone with it.
                 let (built, deferred) = match catch_unwind(AssertUnwindSafe(build)) {
@@ -427,7 +448,12 @@ impl Pending {
                         (None, false)
                     }
                 };
-                if !settle(&self.made, built, deferred) && self.made.get().is_none() {
+                super::blacklist::build_ended(&self.key);
+                if settle(&self.made, built, deferred) {
+                    if self.made.get().is_some_and(Option::is_none) {
+                        self.refused();
+                    }
+                } else if self.made.get().is_none() {
                     self.defer();
                 }
             }
@@ -435,6 +461,30 @@ impl Pending {
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
+    }
+}
+
+impl Pending {
+    /// The build made nothing though every stage translated: the host refused
+    /// it — a driver error, a root signature it will not take — which is the
+    /// same answer at every start, so the next run need not ask (`blacklist`).
+    /// Nothing is recorded of a run with no device yet, or one whose device
+    /// was removed: neither is the pipeline's answer.
+    fn refused(&self) {
+        let Some(host) = crate::host::host() else { return };
+        // SAFETY: a plain query of the device.
+        if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+            return;
+        }
+        // (A compile that ran out of memory, or a card that was reset under
+        // it, is the machine's answer of the moment, not the pipeline's.)
+        match super::refused::last_code() {
+            0x8007_000E | 0x887A_0005 | 0x887A_0006 | 0x887A_0007 => return,
+            _ => {}
+        }
+        if self.shaders.iter().all(|s| s.translated.get().is_some_and(Option::is_some)) {
+            super::blacklist::record(&self.key, "the host refused it");
+        }
     }
 }
 
@@ -458,8 +508,55 @@ impl Pending {
     /// ([`giant_ms`]), by the record of what each key cost and by the slow
     /// list. Unknown keys are not giants.
     fn giant(&self) -> bool {
-        let predicted = super::library::slow_ms(&self.key).max(u64::from(super::cost::make_ms(&self.key)));
-        predicted >= giant_ms()
+        self.predicted_ms() >= giant_ms()
+    }
+
+    /// What the last compile of this key took, by the slow list and the run's
+    /// own record (0: never compiled here).
+    fn predicted_ms(&self) -> u64 {
+        super::library::slow_ms(&self.key).max(u64::from(super::cost::make_ms(&self.key)))
+    }
+
+    /// Whether a giant has waited for a loading screen longer than
+    /// [`giant_patience_ms`]: it is made during play after all.
+    fn patience_over(&self) -> bool {
+        let at = self.held_at.load(Ordering::Relaxed);
+        at != 0 && crate::host::now_ms() >= at.saturating_add(giant_patience_ms())
+    }
+
+    /// A worker left this giant for a loading screen: the first time, says so
+    /// (once per key, so a scene's giant does not write a line a frame).
+    fn held_line(&self) {
+        let now = crate::host::now_ms().max(1);
+        if self.held_at.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
+        if !self.hold_said.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                key = %self.key,
+                ms = self.predicted_ms(),
+                patience_ms = giant_patience_ms(),
+                "a giant pipeline waits for a loading screen: its last compile took {} ms, and it is made during play only after {} ms without one (VICTORY_PIPELINE_GIANT_PLAYING=0: made at once)",
+                self.predicted_ms(),
+                giant_patience_ms()
+            );
+        }
+    }
+
+    /// The first time it is made after such a wait, says how long it waited
+    /// and what ended the wait.
+    fn made_line(&self) {
+        let at = self.held_at.load(Ordering::Relaxed);
+        if at == 0 || self.made_line.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        tracing::info!(
+            key = %self.key,
+            waited_ms = crate::host::now_ms().saturating_sub(at),
+            ms = self.predicted_ms(),
+            "a giant pipeline left for a loading screen was made: {}",
+            if self.patience_over() { "no loading screen came within its patience" } else { "the frames had stopped" }
+        );
     }
 
     /// Whether a compile the memory guard put off waits for its time to be
@@ -523,6 +620,39 @@ pub(crate) fn hashes(p: &Pending) -> String {
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+/// `VICTORY_PIPELINE_GIANT_PLAYING=0`: a giant is made at once, as before.
+fn giants_wait() -> bool {
+    crate::toggled!("VICTORY_PIPELINE_GIANT_PLAYING")
+}
+
+/// `VICTORY_PIPELINE_GIANT_LOAD_MS` (1000): the frames have stopped this long
+/// — a loading screen — so a giant may be made without competing with them.
+fn giant_load_ms() -> u64 {
+    switch_ms("VICTORY_PIPELINE_GIANT_LOAD_MS", 1000)
+}
+
+/// `VICTORY_PIPELINE_GIANT_PATIENCE_MS` (60000): a giant left for a loading
+/// screen this long is made during play after all: a scene that needs it must
+/// not lose it for the session because no loading screen came.
+fn giant_patience_ms() -> u64 {
+    switch_ms("VICTORY_PIPELINE_GIANT_PATIENCE_MS", 60_000)
+}
+
+/// Whether the title is presenting frames now: a compile of seconds begun
+/// here competes with them, and a giant is left for a loading screen
+/// ([`giant_hold`]).
+fn playing_frames() -> bool {
+    let at = PRESENTED_US.load(Ordering::Relaxed);
+    at != 0 && Duration::from_micros(since_epoch_us().saturating_sub(at - 1)) < Duration::from_millis(giant_load_ms())
+}
+
+/// Whether a giant is left queued for a loading screen right now: the policy
+/// (on unless `VICTORY_PIPELINE_GIANT_PLAYING=0`) and the title's frames. A
+/// run that has presented nothing yet (its loading) never holds one.
+fn giant_hold() -> bool {
+    giants_wait() && playing_frames()
+}
 
 /// A compile that took this long once is a giant: it holds the driver's
 /// compiler for seconds, and that compiler is itself multithreaded and takes
@@ -735,6 +865,22 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         LEFT_OUT.fetch_add(1, Ordering::Relaxed);
         return None;
     }
+    if p.banned {
+        // Not made, and not asked for again: a draw skipped for it is counted
+        // like one dropped for a pipeline that cannot be made, and said once
+        // per key with the reason (`blacklist`).
+        super::cost::dropped();
+        DROPPED_WHY[0].fetch_add(1, Ordering::Relaxed);
+        if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                key = %p.key,
+                why = %super::blacklist::why(&p.key).unwrap_or_else(|| "recorded earlier".to_owned()),
+                shaders = ?p.shaders,
+                "a draw skipped a pipeline the blacklist holds: the driver refused it or its compile never came back (VICTORY_PIPELINE_BLACKLIST=0: tried again)"
+            );
+        }
+        return None;
+    }
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
@@ -782,7 +928,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// returns `None` at once, for a draw that has another pipeline to fall back
 /// on meanwhile.
 pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    if p.left_out.is_some() {
+    if p.left_out.is_some() || p.banned {
         return None;
     }
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
@@ -931,7 +1077,7 @@ fn compute_waits() -> bool {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
-    if p.left_out.is_some() {
+    if p.left_out.is_some() || p.banned {
         return false;
     }
     p.make();
@@ -1009,7 +1155,7 @@ pub(crate) fn early(p: &Arc<Pending>) {
 }
 
 fn early_start(p: &Arc<Pending>) {
-    if p.left_out.is_some() {
+    if p.left_out.is_some() || p.banned {
         return;
     }
     let screen = p.screen && screens_first() && screen_early();
@@ -1373,6 +1519,11 @@ fn keep_free() -> usize {
 /// [`quiet_slow_limit`] holds.
 const QUIET: Duration = Duration::from_secs(2);
 
+/// How often an idle worker looks again while a giant waits for a loading
+/// screen ([`giant_hold`]): a load screen is short, and nothing queues during
+/// one to wake a worker.
+const GIANT_LOOK: Duration = Duration::from_millis(250);
+
 /// [`slow_limit`] while the title queues nothing else
 /// (`VICTORY_PIPELINE_SLOW_QUIET`). `all` or unset: every worker; `=3/4`:
 /// three quarters of them; `=0`: a quarter at all times, as before. Once the
@@ -1443,6 +1594,9 @@ struct Queue {
     early_compute_cap: usize,
     /// Compute ones being made by the workers ([`compute_ahead_places`]).
     compute_now: usize,
+    /// A giant left queued for a loading screen ([`giant_hold`]): the workers
+    /// look again every [`GIANT_LOOK`] rather than on the next queue change.
+    giant_held: bool,
 }
 
 impl Queue {
@@ -1459,6 +1613,7 @@ impl Queue {
             early_compute_now: 0,
             early_compute_cap: usize::MAX,
             compute_now: 0,
+            giant_held: false,
         }
     }
 
@@ -1505,6 +1660,31 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
+    /// The next requested pipeline a worker may take: the newest (or the one
+    /// draws dropped most of), skipping a giant the title's frames should not
+    /// wait out ([`giant_hold`]). A skipped giant stays queued, where the next
+    /// look — [`GIANT_LOOK`] later, or on a draw — finds it again.
+    fn take_requested(&mut self) -> Option<Arc<Pending>> {
+        let hold = giant_hold();
+        let mut held: Vec<Arc<Pending>> = Vec::new();
+        let taken = loop {
+            let next = if most_dropped_first() { most_dropped(&mut self.requested) } else { newest(&mut self.requested) }
+                .map(|p| quickest(&mut self.requested, p));
+            match next {
+                Some(p) if hold && p.giant() && !p.patience_over() => {
+                    p.held_line();
+                    held.push(p);
+                }
+                other => break other,
+            }
+        };
+        self.giant_held = !held.is_empty();
+        for p in held.into_iter().rev() {
+            self.requested.push_front(p);
+        }
+        taken
+    }
+
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
         self.pop_in(screens_only, false, slow_limit)
     }
@@ -1538,8 +1718,7 @@ impl Queue {
                 p = compute_ahead(&mut self.requested, super::library::slow_ms);
             }
             if p.is_none() {
-                p = if most_dropped_first() { most_dropped(&mut self.requested) } else { newest(&mut self.requested) }
-                    .map(|p| quickest(&mut self.requested, p));
+                p = self.take_requested();
             }
             let free = keep_free() == 0 || self.unasked_now + keep_free() < GENERAL_WORKERS.load(Ordering::Relaxed);
             let mut early = p.is_none() && free && !asked_only;
@@ -1711,7 +1890,7 @@ static AVAILABLE: Condvar = Condvar::new();
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
-    if p.queue_state.load(Ordering::Relaxed) >= priority || p.retry_waits() {
+    if p.banned || p.queue_state.load(Ordering::Relaxed) >= priority || p.retry_waits() {
         return;
     }
     if !workers() {
@@ -1777,6 +1956,11 @@ fn next(screens_only: bool, asked_only: bool) -> Arc<Pending> {
         if quiet {
             // (Woken again after QUIET: the slow list's limit can have risen.)
             queue = AVAILABLE.wait_timeout(queue, QUIET).unwrap_or_else(|e| e.into_inner()).0;
+        } else if queue.giant_held {
+            // A giant waits for a loading screen: look again soon. Nothing
+            // queues while the title loads, so the queue change that would
+            // wake a worker is the one that never comes.
+            queue = AVAILABLE.wait_timeout(queue, GIANT_LOOK).unwrap_or_else(|e| e.into_inner()).0;
         } else {
             queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
         }

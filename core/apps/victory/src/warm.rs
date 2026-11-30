@@ -34,13 +34,9 @@ fn folder() -> Result<PathBuf> {
 /// RTX 5060 Ti while the runs played on the RTX 5070 beside it: black parts in
 /// the picture where the 5070 had not made a pipeline yet).
 fn fingerprint() -> (String, String) {
-    let program = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let card = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
-    let mut h = blake3::Hasher::new();
-    h.update(known::fingerprint().as_bytes());
-    h.update(program.as_bytes());
-    h.update(card.as_bytes());
-    (h.finalize().to_hex()[..16].to_owned(), card)
+    // The same value the runs record a refused or hung pipeline against
+    // (`known::run_fingerprint`): one list for both.
+    (known::run_fingerprint(), known::card_name())
 }
 
 /// The keys `warm-bad.txt` (`text`) holds against `fingerprint`: a pipeline

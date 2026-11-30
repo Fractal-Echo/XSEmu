@@ -731,9 +731,10 @@ struct Sample {
     /// Pipelines being made, and draws a frame skipped for want of one.
     making: u64,
     dropped: f64,
-    /// Of those, why: their shaders do not translate, their build was put off
-    /// for memory, a worker is still making them, or they are left out on
-    /// purpose.
+    /// Of those, why: their pipeline cannot be made (shaders that do not
+    /// translate, a driver that refuses it, a key the blacklist holds), their
+    /// build was put off for memory, a worker is still making them, or they
+    /// are left out on purpose.
     untranslated: f64,
     deferred: f64,
     building: f64,
@@ -803,7 +804,7 @@ fn advice(s: &Sample) -> Vec<String> {
         // in flight sent a reader looking for untranslatable shaders that a
         // run with 0 of them did not have.
         let (what, help) = if s.untranslated >= s.dropped * 0.5 {
-            (format!("NOTE: {:.0} DRAWS SKIPPED, THEIR SHADERS DO NOT TRANSLATE", s.untranslated), "NOTHING ON YOUR SIDE. A LATER BUILD FIXES THESE")
+            (format!("NOTE: {:.0} DRAWS SKIPPED, THEIR PIPELINES CANNOT BE MADE", s.untranslated), "NOTHING ON YOUR SIDE. A LATER BUILD MAY FIX THESE")
         } else if s.deferred >= s.dropped * 0.5 {
             (format!("NOTE: {:.0} DRAWS SKIPPED, THEIR BUILDS WERE PUT OFF FOR MEMORY", s.deferred), "CLOSE BACKGROUND APPS TO FREE MEMORY")
         } else if s.building >= s.dropped * 0.5 {
@@ -1111,7 +1112,7 @@ mod tests {
         let skipped = advice(&Sample { dropped: 47.0, building: 47.0, ..base });
         assert!(skipped[3].starts_with("NOTE: 47 DRAWS SKIPPED WHILE THEIR PIPELINES WERE BEING MADE"), "{skipped:?}");
         let refused = advice(&Sample { dropped: 9.0, untranslated: 9.0, ..base });
-        assert!(refused[3].starts_with("NOTE: 9 DRAWS SKIPPED, THEIR SHADERS DO NOT TRANSLATE"), "{refused:?}");
+        assert!(refused[3].starts_with("NOTE: 9 DRAWS SKIPPED, THEIR PIPELINES CANNOT BE MADE"), "{refused:?}");
         let deferred = advice(&Sample { dropped: 5.0, deferred: 4.0, building: 1.0, ..base });
         assert!(deferred[3].starts_with("NOTE: 4 DRAWS SKIPPED, THEIR BUILDS WERE PUT OFF FOR MEMORY"), "{deferred:?}");
         let aside = advice(&Sample { dropped: 306.0, aside: 306.0, ..base });

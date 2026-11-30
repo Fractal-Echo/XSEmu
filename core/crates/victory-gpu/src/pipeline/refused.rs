@@ -216,6 +216,23 @@ fn key(shaders: &[std::sync::Arc<Shader>]) -> String {
     shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join("+")
 }
 
+thread_local! {
+    /// The code of the last refusal on this thread: a build that made nothing
+    /// asks why, and does not keep a key out of the next run for a code that
+    /// says nothing about the pipeline (`blacklist`).
+    static LAST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A build begins on this thread.
+pub(crate) fn begin() {
+    LAST.with(|last| last.set(0));
+}
+
+/// The HRESULT of the last refusal on this thread since [`begin`] (0: none).
+pub(crate) fn last_code() -> u32 {
+    LAST.with(std::cell::Cell::get)
+}
+
 /// Logs a pipeline the host refused, once per key, and counts it by reason.
 /// `stage` is the part that refused it (compute, graphics, mesh, stream,
 /// root signature).
@@ -227,6 +244,7 @@ pub(crate) fn failed(
 ) {
     let key = key(shaders);
     let hr = error.code().0 as u32;
+    LAST.with(|last| last.set(hr));
     let host = crate::host::host();
     let removed = host
         // SAFETY: a plain query of the device.
