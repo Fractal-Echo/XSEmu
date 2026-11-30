@@ -14486,6 +14486,12 @@ impl Meter {
             1 => format!(" | VIctory-NVIDIA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
             per => format!(" | VIctory-NVIDIA {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
         };
+        // The shaders a scene still waits for, while there are any
+        // (`pipeline::forecast`).
+        let text = match crate::pipeline::forecast::caption() {
+            Some(shaders) => format!("{text}{shaders}"),
+            None => text,
+        };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,

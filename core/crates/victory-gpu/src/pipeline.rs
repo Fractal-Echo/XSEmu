@@ -1253,6 +1253,8 @@ const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::PIPELI
 #[cfg(windows)]
 pub(crate) mod cost;
 #[cfg(windows)]
+pub(crate) mod forecast;
+#[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;

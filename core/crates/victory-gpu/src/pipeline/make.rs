@@ -739,6 +739,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
+        // The record of what a run drew, and what a scene is about to need
+        // ([`super::forecast`]): whether this draw found its pipeline, and
+        // whether anything had started it.
+        let made = p.made.get().is_some_and(Option::is_some);
+        super::forecast::drawn(&p.key, made, made || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED);
     }
     if p.made.get().is_none() {
         let frame = crate::frame::current();
@@ -960,6 +965,11 @@ static PREFETCHED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>
 /// (RTX 3060). Started from the book at the title's first pipeline, they
 /// are loaded during the logos and the menu.
 pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
+    // A pipeline the forecast started is being made already: the title's own
+    // pipeline must be that one, not a second build of the same key.
+    if let Some(started) = FORECASTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&p.key)) {
+        return started.clone();
+    }
     if !prefetch_on() || !super::library::wanted_early(&p.key) {
         return Arc::new(p);
     }
@@ -1006,6 +1016,44 @@ fn prefetch() {
 pub(crate) fn early(p: &Arc<Pending>) {
     prefetch();
     early_start(p);
+}
+
+/// The pipelines the forecast started, by key, for the run: a title pipeline
+/// created for one of them takes this pending one, so the key is built once.
+static FORECASTED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+
+/// Moves a pipeline a scene is about to need to the front ([`FORECAST`]): the
+/// early list's prefetch pending for `key` if there is one, else one `build`
+/// makes from the book. False when nothing was started: the key is started
+/// already, take long to make (a scene's compile is not a forecast's), or
+/// `build` has nothing for it.
+pub(super) fn forecast_start(key: &str, build: impl FnOnce() -> Option<Pending>) -> bool {
+    // A compile that took a second or more the last time is a scene's draw
+    // to ask for, not a forecast's: what a wrong forecast costs.
+    if super::library::slow(key) {
+        return false;
+    }
+    if FORECASTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|map| map.contains_key(key)) {
+        return false;
+    }
+    let ready = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(key)).cloned();
+    let p = match ready {
+        Some(p) => p,
+        None => match build() {
+            Some(p) if p.left_out.is_none() && !p.long && !p.giant() => Arc::new(p),
+            _ => return false,
+        },
+    };
+    {
+        let mut started = FORECASTED.lock().unwrap_or_else(|e| e.into_inner());
+        let map = started.get_or_insert_default();
+        if map.contains_key(key) {
+            return false;
+        }
+        map.insert(key.to_owned(), p.clone());
+    }
+    start(&p, FORECAST);
+    true
 }
 
 fn early_start(p: &Arc<Pending>) {
@@ -1103,7 +1151,12 @@ pub(crate) fn presented() {
     // Always: a frame that was presented is what tells the wait budgets that
     // the title is past its loading (`playing`); the held-frame limit alone
     // does not.
-    PRESENTED_US.store(since_epoch_us() + 1, Ordering::Relaxed);
+    let at = since_epoch_us();
+    let before = PRESENTED_US.swap(at + 1, Ordering::Relaxed);
+    // A gap over a second is a loading screen: a new segment for the record
+    // and the forecast ([`super::forecast`]).
+    let gap = (before != 0).then(|| Duration::from_micros(at.saturating_sub(before - 1)));
+    super::forecast::presented(gap);
 }
 
 /// How long the title may go without a present before pipeline waits stop
@@ -1304,8 +1357,12 @@ fn screen_drawn(p: &Pending) {
 
 const NOT_QUEUED: u8 = 0;
 const EARLY: u8 = 1;
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+/// What the forecast started or moved up: a scene's next pipelines, before a
+/// draw asks for them and before the early list's unordered backlog
+/// ([`super::forecast`]).
+const FORECAST: u8 = 2;
+const REQUESTED: u8 = 3;
+const MAKING: u8 = 4;
 
 /// How many workers may make pipelines at once that are known to take long
 /// and that no draw has asked for: a quarter of them. On a fresh cache (a
@@ -1426,6 +1483,9 @@ struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
     screen: VecDeque<Arc<Pending>>,
+    /// What the forecast started ([`FORECAST`]): behind a draw's own request,
+    /// ahead of the early list's unordered backlog.
+    forecast: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     /// Those of the early ones known to take long, and how many of them are
     /// being made ([`slow_limit`]).
@@ -1449,6 +1509,7 @@ impl Queue {
     const fn new() -> Self {
         Self {
             screen: VecDeque::new(),
+            forecast: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
@@ -1482,7 +1543,9 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED || !slow {
+        // A forecast is speculative: it does not keep the slow list quiet,
+        // which is what a run's own work does ([`QUIET`]).
+        if priority != FORECAST && (priority == REQUESTED || !slow) {
             self.others_at = Some(Instant::now());
         }
         if p.screen && screens_first() && screen_early() {
@@ -1496,10 +1559,12 @@ impl Queue {
             self.requested.push_back(p.clone());
         } else if slow {
             self.slow.push_back(p.clone());
+        } else if priority == FORECAST {
+            self.forecast.push_back(p.clone());
         } else {
             self.early.push_back(p.clone());
         }
-        if prev == EARLY {
+        if prev == EARLY || prev == FORECAST {
             self.promotions_since_sweep += 1;
         }
         Some(prev == NOT_QUEUED)
@@ -1514,21 +1579,23 @@ impl Queue {
     fn pop_in(&mut self, screens_only: bool, asked_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
         // Requested work can keep stale early entries behind an unclaimed one.
         // Sweep on a worker, only after enough promotions to pay for this scan.
-        let early_slots = self.early.len() + self.slow.len();
+        let early_slots = self.forecast.len() + self.early.len() + self.slow.len();
         if self.promotions_since_sweep != 0 && self.promotions_since_sweep >= early_slots.div_ceil(2) {
-            let early = |p: &Arc<Pending>| p.queue_state.load(Ordering::Relaxed) == EARLY;
-            self.early.retain(early);
-            self.slow.retain(early);
+            let in_list = |p: &Arc<Pending>, which: u8| p.queue_state.load(Ordering::Relaxed) == which;
+            self.forecast.retain(|p| in_list(p, FORECAST));
+            self.early.retain(|p| in_list(p, EARLY));
+            self.slow.retain(|p| in_list(p, EARLY));
             self.promotions_since_sweep = 0;
         }
         // An early entry can have been promoted and claimed already.
         // While early compute ones hold all they may, a graphics one only.
         let compute_free = self.early_compute_now < self.early_compute_cap;
-        let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
+        let unclaimed = |list: &mut VecDeque<Arc<Pending>>, which: u8| {
             if compute_free {
-                return std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY);
+                return std::iter::from_fn(|| list.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == which);
             }
-            let at = list.iter().position(|p| p.graphics.is_some() && p.queue_state.load(Ordering::Relaxed) == EARLY)?;
+            let at = list.iter().position(|p| p.graphics.is_some() && p.queue_state.load(Ordering::Relaxed) == which)?;
             list.remove(at)
         };
         let mut p = self.screen.pop_front();
@@ -1544,7 +1611,11 @@ impl Queue {
             let free = keep_free() == 0 || self.unasked_now + keep_free() < GENERAL_WORKERS.load(Ordering::Relaxed);
             let mut early = p.is_none() && free && !asked_only;
             if early {
-                p = unclaimed(&mut self.early);
+                p = unclaimed(&mut self.forecast, FORECAST);
+                unasked = p.is_some();
+            }
+            if p.is_none() && early {
+                p = unclaimed(&mut self.early, EARLY);
                 unasked = p.is_some();
             }
             if p.is_none() && free && !asked_only && self.slow_now < slow_limit {
@@ -1553,7 +1624,7 @@ impl Queue {
                 } else if longest_first() {
                     longest(&mut self.slow, super::library::slow_ms)
                 } else {
-                    unclaimed(&mut self.slow)
+                    unclaimed(&mut self.slow, EARLY)
                 };
                 if let Some(p) = &p {
                     p.was_slow.store(true, Ordering::Relaxed);

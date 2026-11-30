@@ -371,6 +371,172 @@ pub(super) fn recipes(dir: &Path, wanted: &HashSet<String>) -> Vec<(Vec<Arc<Shad
     entries.iter().filter_map(|entry| parse(entry, &mut read)).collect()
 }
 
+/// The book as the forecast reads it: where each pipeline of a wanted set is
+/// and where its shaders are, so that one pipeline's recipe, or the ones it
+/// shares a shader with, costs a few small reads rather than a walk of the
+/// whole book (88,594 pipelines on the RTX 3080's cache).
+///
+/// Only pipelines of the wanted set (the early list: the ones a run drew
+/// with) are indexed, and only they appear in a family: what no run drew is
+/// not worth a compile (`reports`, "97% of the slow list was never drawn").
+pub(super) struct Plan {
+    /// The key of each wanted pipeline, and where its entry is in
+    /// `known-pipelines.bin`.
+    pipelines: HashMap<String, (u64, u32)>,
+    /// Shader hash -> (stage, place, length) in `known-shaders.bin`.
+    shaders: HashMap<[u8; 32], (u8, u64, u32)>,
+    /// Shader hash -> the wanted keys that hold it: a permutation family.
+    family: HashMap<[u8; 32], Vec<String>>,
+    entries: std::fs::File,
+    containers: std::fs::File,
+}
+
+impl Plan {
+    /// Reads the book's index of the pipelines whose keys `wanted` holds;
+    /// `None` when the book is off, empty, or holds none of them.
+    pub(super) fn open(dir: &Path, wanted: &HashSet<String>) -> Option<Plan> {
+        if wanted.is_empty() {
+            return None;
+        }
+        let entries = std::fs::File::open(dir.join(PIPELINES)).ok()?;
+        let containers = std::fs::File::open(dir.join(SHADERS)).ok()?;
+        let mut plan = Plan {
+            pipelines: HashMap::new(),
+            shaders: HashMap::new(),
+            family: HashMap::new(),
+            entries,
+            containers,
+        };
+        walk_shaders(dir, |stage, hash, at, len| {
+            plan.shaders.insert(hash, (stage, at, len));
+        });
+        let mut found = 0;
+        // (A failed read leaves the keys found before it.)
+        let _ = walk_places(dir, |at, bytes| {
+            let key: String = bytes.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
+            if !wanted.contains(&key) {
+                return true;
+            }
+            if plan.pipelines.insert(key.clone(), (at, bytes.len() as u32)).is_none() {
+                found += 1;
+            }
+            for hash in hashes_of(bytes).into_iter().flatten() {
+                plan.family.entry(hash).or_default().push(key.clone());
+            }
+            found < wanted.len()
+        });
+        (!plan.pipelines.is_empty()).then_some(plan)
+    }
+
+    /// How many pipelines it holds.
+    pub(super) fn len(&self) -> usize {
+        self.pipelines.len()
+    }
+
+    /// The key's entry in the book, read now.
+    fn entry(&mut self, key: &str) -> Option<Vec<u8>> {
+        let &(at, len) = self.pipelines.get(key)?;
+        let mut bytes = vec![0; len as usize];
+        use std::io::{Read, Seek, SeekFrom};
+        self.entries.seek(SeekFrom::Start(at)).ok()?;
+        self.entries.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    /// The shaders and graphics state to make the pipeline with `key`: what
+    /// the title would pass, from the book.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn recipe(&mut self, key: &str) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+        let entry = self.entry(key)?;
+        let shaders = &self.shaders;
+        let containers = &mut self.containers;
+        let mut read = |hash: &[u8; 32]| {
+            use std::io::{Read, Seek, SeekFrom};
+            let &(_, at, len) = shaders.get(hash)?;
+            let mut bytes = vec![0; len as usize];
+            containers.seek(SeekFrom::Start(at)).ok()?;
+            containers.read_exact(&mut bytes).ok()?;
+            Some(bytes)
+        };
+        parse(&entry, &mut read)
+    }
+
+    /// The other wanted pipelines that share a shader container with `key`
+    /// (its permutation family), in the book's order.
+    pub(super) fn family_of(&mut self, key: &str) -> Vec<String> {
+        let Some(entry) = self.entry(key) else { return Vec::new() };
+        let mut out: Vec<String> = Vec::new();
+        for hash in hashes_of(&entry).into_iter().flatten() {
+            for other in self.family.get(&hash).map(Vec::as_slice).unwrap_or_default() {
+                if other != key && !out.iter().any(|seen| seen == other) {
+                    out.push(other.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The shader hashes a pipeline's entry holds, without its containers.
+fn hashes_of(entry: &[u8]) -> Option<Vec<[u8; 32]>> {
+    let mut rest = entry.get(16..)?;
+    let (&count, after) = rest.split_first()?;
+    rest = after;
+    let mut hashes = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        let (head, after) = rest.split_first_chunk::<33>()?;
+        rest = after;
+        let mut hash = [0; 32];
+        hash.copy_from_slice(&head[1..]);
+        hashes.push(hash);
+    }
+    Some(hashes)
+}
+
+/// Calls `f` with each pipeline entry's place in `known-pipelines.bin` and its
+/// bytes; `f` says whether to go on.
+fn walk_places(dir: &Path, mut f: impl FnMut(u64, &[u8]) -> bool) -> io::Result<()> {
+    let file = match std::fs::File::open(dir.join(PIPELINES)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    let len = file.metadata()?.len();
+    let mut reader = BufReader::with_capacity(64 << 10, file.take(len));
+    let mut entry = Vec::new();
+    let mut at = 0;
+    while len - at >= 4 {
+        let mut head = [0; 4];
+        if reader.read_exact(&mut head).is_err() {
+            break;
+        }
+        let size = u32::from_le_bytes(head);
+        if u64::from(size) > len - at - 4 {
+            break; // Torn tail: never allocate from an unchecked length.
+        }
+        let size = size as usize;
+        let go_on = match reader.fill_buf() {
+            Ok(bytes) if bytes.len() >= size => {
+                let go_on = f(at + 4, &bytes[..size]);
+                reader.consume(size);
+                go_on
+            }
+            Ok(_) => {
+                entry.resize(size, 0);
+                if reader.read_exact(&mut entry).is_err() {
+                    break;
+                }
+                f(at + 4, &entry)
+            }
+            Err(_) => break,
+        };
+        if !go_on {
+            break;
+        }
+        at += 4 + size as u64;
+    }
+    Ok(())
+}
+
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],
