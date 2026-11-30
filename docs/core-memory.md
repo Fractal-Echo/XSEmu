@@ -65,7 +65,9 @@ Every line a run needs is already in its log; these are this module's:
   shared with the card … MB in use`).
 - `upload memory: W MB write-combined, by allocation …(B MB in N of exactly a pool block)… | the
   pools' blocks: upload …, shared …, texture staging … | kept with no list holding them: scratch
-  chunks …, copy sources … | … | write-combined outside the upload and staging blocks: R MB` — every five
+  chunks …, copy sources … | … | write-combined outside the upload and staging blocks: R MB | texture
+  blocks T (… MB, … MB free, … MB held by textures), host textures alive …; the card's own … MB in use
+  of … MB, the PC's shared with the card … MB in use` — every five
   seconds, after `process memory:`, in every build. It sets the census's write-combined memory (the
   driver's upload heaps) beside what the layer's pools and spares say they hold. R is what lies
   outside the upload-buffer and texture-staging pools' blocks: upload buffers of their own (scratch

@@ -393,6 +393,9 @@ fn upload_line(census: &Census) {
     let cut = |i: usize| crate::pool::CUT_BUFFERS[i].load(Relaxed);
     let wc = &census.write_combined_by_allocation;
     let in_blocks = (uploads.0 + staging.0) * POOL_BLOCK;
+    let textures = crate::pool::texture_blocks();
+    let host_textures = [0, 1].map(|i| crate::resource::HOST_TEXTURES[i].load(Relaxed));
+    let card = crate::host::host().and_then(|h| h.video_memory()).unwrap_or_default();
     tracing::info!(
         write_combined_mb = mb(census.write_combined),
         outside_pool_blocks_mb = mb(census.write_combined.saturating_sub(in_blocks)),
@@ -402,7 +405,9 @@ fn upload_line(census: &Census) {
          no list holding them: scratch chunks {} MB upload and {} MB shared, copy sources {} MB upload and {} MB shared; \
          scratch chunks alive {} ({} MB), other upload buffers held by lists {} ({} MB), texture staging {} MB | made \
          since the start: upload buffers {} ({} MB) and shared buffers {} ({} MB) of their own, {} and {} cut from \
-         blocks | write-combined outside the upload and staging blocks: {} MB",
+         blocks | write-combined outside the upload and staging blocks: {} MB | texture blocks {} ({} MB, {} MB free, {} \
+         MB held by textures), host textures alive {} ({} MB); the card's own {} MB in use of {} MB, the PC's shared \
+         with the card {} MB in use",
         mb(census.write_combined),
         mb(wc[0].0),
         wc[0].1,
@@ -439,6 +444,15 @@ fn upload_line(census: &Census) {
         cut(0),
         cut(1),
         mb(census.write_combined.saturating_sub(in_blocks)),
+        textures[0],
+        mb(textures[0] * POOL_BLOCK),
+        mb(textures[1]),
+        mb(textures[2]),
+        host_textures[0],
+        mb(host_textures[1]),
+        mb(card[1]),
+        mb(card[0]),
+        mb(card[3]),
     );
 }
 
