@@ -3368,15 +3368,17 @@ pub(crate) static SLOT_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::
 pub(crate) static FOR_ROOM: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// The most bytes one pass over textures picked by index held back for
-/// room (of slots a shader sampled lately) since [`slot_evict`] last
-/// looked, and when the last such pass was (ms).
+/// room since [`slot_evict`] last looked, and when the last such pass was
+/// (ms).
 #[cfg(windows)]
 static HELD_FOR_ROOM: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Told by a pass over textures picked by index: it held back `bytes` of
-/// host textures for room, of slots a shader sampled lately
-/// (`crate::draw`). What [`slot_evict`] lets go for with
-/// `VICTORY_SLOT_EVICT_FOR_ROOM=1`.
+/// host textures for room (`crate::draw`). What [`slot_evict`] lets go
+/// for with `VICTORY_SLOT_EVICT_FOR_ROOM=1`. All of them: the ones a
+/// shader sampled lately are let over the line by the first-upload
+/// allowance, so those alone were none (run 11: 0 bytes asked for while
+/// 50,000 slot looks a 5 s line were held back).
 #[cfg(windows)]
 pub(crate) fn held_for_room(bytes: u64) {
     use std::sync::atomic::Ordering::Relaxed;
