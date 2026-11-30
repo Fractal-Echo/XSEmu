@@ -131,7 +131,8 @@ RunnerInstall::RunnerInstall(const RunnerSpec& spec, QObject* parent)
         }
         for (const RunnerSpec::Fetch& fetch : spec.fetches)
             m_steps << Step{QStringLiteral("Fetching the source"), [this, src, fetch] { download(fetch.url, QDir(src).filePath(fetch.to), fetch.sha256); }};
-        if (spec.custom)
+        // the previous program goes first, so a build cargo takes for fresh never passes it off as this one
+        if (spec.custom || spec.buildsFromArchive())
             m_steps << Step{QStringLiteral("Building"), [this] {
                                 for (const auto& [built, name] : m_spec.artifacts) {
                                     const QString artifact = QDir(m_spec.targetDir()).filePath(built);
