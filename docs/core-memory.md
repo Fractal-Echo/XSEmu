@@ -10,29 +10,45 @@ waits.
 `core/crates/victory-gpu/src/vram.rs` gives that decision to the layer. D3D12 keeps what it pages
 out, so paging a texture back costs a `MakeResident` (or a fault), never another upload.
 
+## Defaults
+
+On by default: `VICTORY_RAM_LADDER`, `VICTORY_VRAM_EVICT` and `VICTORY_VRAM_BUDGET` (`=0` turns each
+off). Off by default and kept as switches: `VICTORY_GUEST_IN_PLACE` and `VICTORY_INPLACE`. This
+set comes from four PC runs of a58775ed (ZOR-714, 2026-11-30). Each run was 180 s in the world,
+Series S, 2560x1440 with DLSS quality, a warm cache, and `VICTORY_CARD_METER_PIPELINES` off. Each
+row adds its switches to the row above:
+
+| Run | Switches | Median frame | p95 | Frames over 100 ms | Card time a frame (p95) |
+|---|---|---|---|---|---|
+| 1 | `VICTORY_RAM_LADDER=1` | 47.7 ms (21.0 fps) | 59.7 | 173 of 3,432 | 28.9 (34.1) |
+| 2 | + `VICTORY_VRAM_EVICT=1`, `VICTORY_VRAM_BUDGET=1` | 47.6 ms (21.0 fps) | 60.0 | 180 of 3,433 | 28.7 (32.7) |
+| 3 | + `VICTORY_GUEST_IN_PLACE=1` | 50.0 ms (20.0 fps) | 69.0 | 187 of 3,278 | 35.1 (47.4) |
+| 4 | + `VICTORY_INPLACE=2` | 79.3 ms (12.6 fps) | 92.2 | 451 of 1,825 | 80.2 (174.6) |
+
+Shared-memory creations were 0 in all four runs, and resident memory was the same (19.4–20.1 GB
+median). The in-place windows (run 3) cost 6.4 ms of card time and saved no measurable memory. The
+title buffers in place (run 4, 113 buffers, 142 MB) slowed two compute passes because the card read
+them across the bus: 3cf39f44 went from 0.39 to 8.60 ms and 0709e835 from 0.56 to 6.12 ms.
+
 ## Switches
 
-Off by default; both are read once, at the first host texture.
+Read once, at the first host texture.
 
 | Variable | What it does |
 |---|---|
-| `VICTORY_VRAM_EVICT=1` | Pages out the coldest host copies for an allocation that needs room, and again when the card refuses one (`E_OUTOFMEMORY`). The card is always asked first; only a creation it refuses (`E_OUTOFMEMORY`) is made in the PC's shared memory instead (`D3D12_HEAP_TYPE_CUSTOM`, `D3D12_MEMORY_POOL_L0`). |
-| `VICTORY_VRAM_BUDGET=1` | A pass over the card's budget once a second, whether or not anything is allocated. Three passes in a row that are undone stand it down for 15 s. |
+| `VICTORY_VRAM_EVICT` (on; `=0` off) | Pages out the coldest host copies for an allocation that needs room, and again when the card refuses one (`E_OUTOFMEMORY`). The card is always asked first; only a creation it refuses (`E_OUTOFMEMORY`) is made in the PC's shared memory instead (`D3D12_HEAP_TYPE_CUSTOM`, `D3D12_MEMORY_POOL_L0`). |
+| `VICTORY_VRAM_BUDGET` (on; `=0` off) | A pass over the card's budget once a second, whether or not anything is allocated. Three passes in a row that are undone stand it down for 15 s. |
 | `VICTORY_VRAM_HIGH_PCT` (90) | Where a pass starts, as a whole percent of the card's budget. Also the share above which an allocation is not made on the card when the card cannot take it. |
 | `VICTORY_VRAM_LOW_PCT` | Where a pass stops: 85 for the once-a-second pass, 80 for the pass an allocation asks for. A value that is not 1 to 100, or a low that is not below the high, is refused and the defaults are used. |
 | `VICTORY_VRAM_BUDGET_MB` | Caps the budget both measure against, as before (it was already read by `Host::video_memory`). |
 
-## The PC's own memory: the ladder and the trims
+## The PC's own memory: the ladder
 
-`core/crates/victory-gpu/src/ram.rs`, off by default, each behind its own switch.
+`core/crates/victory-gpu/src/ram.rs`, on by default.
 
 | Variable | What it does |
 |---|---|
-| `VICTORY_RAM_LADDER=1` | Shortens the idle bound the texture sweep uses, by free physical RAM: memory unused for 300 s may go with 12 GiB or more free, 10 s from 4 GiB, 5 s from 2 GiB, 2 s below. Upload chunks and pooled copy sources (scratch that is made again when needed) are let go under 4 GiB free, at most once per rung's bound. |
-
-A trim frees nothing: every page stays mapped and committed. What changes is what
-`GlobalMemoryStatusEx` counts as available, which is what the title's own admission and the
-ladder look at.
+| `VICTORY_RAM_LADDER` (on; `=0` off) | Shortens the idle bound the texture sweep uses, by free physical RAM: memory unused for 300 s may go with 12 GiB or more free, 10 s from 4 GiB, 5 s from 2 GiB, 2 s below. Upload chunks and pooled copy sources (scratch that is made again when needed) are let go under 4 GiB free, at most once per rung's bound. |
 
 What is paged out is a host copy of a title texture that nothing asked for in three frames and
 a second (an allocation asking for room) or four frames and one and a half seconds (the
@@ -94,6 +110,9 @@ show it (`passes undone`, `refused back on the card`), and the switches can be t
 (`VICTORY_VRAM_LOW_PCT`) rather than off.
 
 ## The title's memory in place (`VICTORY_GUEST_IN_PLACE`)
+
+Measured on the PC (see Defaults), both cost frames: the windows 6.4 ms of card time a frame,
+title buffers in place another 45 ms. Leave them off outside experiments.
 
 `VICTORY_GUEST_IN_PLACE=1` (off by default) lets the GPU read the title's memory where the title
 keeps it, as the legacy Core does (`crates/xcl/src/gpu/uma.rs`), instead of through host copies.

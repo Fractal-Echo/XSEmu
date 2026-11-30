@@ -28,8 +28,7 @@
 //! trimmed private pages waited on the modified list. Windows trims a process's working set by
 //! age on its own when it is short, which is the trim that keeps what is in use.
 //!
-//! `VICTORY_RAM_LADDER=1` turns the ladder on. The switch is read once and is off by default: a run
-//! that does not set it behaves exactly as it did.
+//! The ladder is on by default; `VICTORY_RAM_LADDER=0` turns it off. The switch is read once.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Once;
@@ -46,9 +45,9 @@ const HIGH_MS: u64 = 2_000;
 /// How often the thread steps.
 const EVERY: Duration = Duration::from_secs(1);
 
-/// `VICTORY_RAM_LADDER=1`: the ladder runs.
+/// `VICTORY_RAM_LADDER` (on; `=0` off): the ladder runs.
 pub(crate) fn ladder_on() -> bool {
-    crate::asked_for!("VICTORY_RAM_LADDER")
+    crate::toggled!("VICTORY_RAM_LADDER")
 }
 
 /// What this run freed (`[scratch frees, scratch bytes, the rung of the last look]`).
@@ -68,7 +67,8 @@ fn rung_ms(free: u64) -> u64 {
 }
 
 /// How long a host copy may go unused before the sweep may let it go, by the free RAM of the
-/// moment: `None` when the ladder is off (the sweep then uses its own, commit-based bound).
+/// moment: `None` when the ladder is off, or on its top rung (12 GiB or more free), where it
+/// shortens nothing; the sweep then uses its own bounds, the card's rule among them.
 pub(crate) fn idle_ms() -> Option<u64> {
     if !ladder_on() {
         return None;
@@ -76,7 +76,7 @@ pub(crate) fn idle_ms() -> Option<u64> {
     let free = crate::host::available_physical_ram()?;
     let rung = rung_ms(free);
     STATS[2].store(rung, Relaxed);
-    Some(rung)
+    (rung < KEPT_MS).then_some(rung)
 }
 
 /// Starts this module's thread (`victory-ram`): the ladder's scratch frees, once a second. A no-op
