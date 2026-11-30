@@ -9,6 +9,7 @@
 #include "RunnerManager.h"
 
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -19,6 +20,7 @@
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTimeZone>
 #include <QUrl>
 
 #include <tuple>
@@ -132,6 +134,8 @@ void TestRunners::initTestCase()
         QFile f(QDir(archiveTree).filePath(QStringLiteral("README")));
         QVERIFY(f.open(QIODevice::WriteOnly));
         f.write("runner source from an archive\n");
+        f.flush();
+        QVERIFY(f.setFileTime(QDateTime(QDate(2020, 1, 1), QTime(0, 0), QTimeZone::utc()), QFileDevice::FileModificationTime));
     }
     m_sourceZip = m_dir.filePath(QStringLiteral("whiplash-amd-source.zip"));
 #ifdef Q_OS_WIN
@@ -1217,7 +1221,10 @@ void TestRunners::buildsFromSourceArchive()
     install.start();
     QVERIFY(done.wait(60000));
     QVERIFY2(done.first().at(0).toBool(), qPrintable(done.first().at(1).toString()));
-    QVERIFY(QFileInfo::exists(QDir(spec.checkoutDir()).filePath(QStringLiteral("README"))));
+    const QFileInfo readme(QDir(spec.checkoutDir()).filePath(QStringLiteral("README")));
+    QVERIFY(readme.exists());
+    // dated when unpacked, not 2020 as in the archive, so cargo rebuilds an older archive's crates
+    QVERIFY(readme.lastModified().secsTo(QDateTime::currentDateTime()) < 3600);
     QVERIFY(!QFileInfo::exists(stale.fileName()));
     QFile built(QDir(spec.installDir()).filePath(QStringLiteral("runner.txt")));
     QVERIFY(built.open(QIODevice::ReadOnly));

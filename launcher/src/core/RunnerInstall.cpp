@@ -131,9 +131,7 @@ RunnerInstall::RunnerInstall(const RunnerSpec& spec, QObject* parent)
         }
         for (const RunnerSpec::Fetch& fetch : spec.fetches)
             m_steps << Step{QStringLiteral("Fetching the source"), [this, src, fetch] { download(fetch.url, QDir(src).filePath(fetch.to), fetch.sha256); }};
-        // an unpacked archive keeps its files' dates, which can be older than the last build, so
-        // cargo would keep that build's program: it goes first, like a custom runner's
-        if (spec.custom || spec.buildsFromArchive())
+        if (spec.custom)
             m_steps << Step{QStringLiteral("Building"), [this] {
                                 for (const auto& [built, name] : m_spec.artifacts) {
                                     const QString artifact = QDir(m_spec.targetDir()).filePath(built);
@@ -175,15 +173,17 @@ RunnerInstall::~RunnerInstall()
         m_reply->abort();
 }
 
+// files are unpacked with the time they are written, not the archive's: a source archive older than
+// the last build would otherwise look unchanged to cargo, which would keep that build's crates
 QStringList RunnerInstall::unpackCommand(const QString& archive, const QString& intoDir)
 {
 #ifdef Q_OS_WIN
     const QString tar = QDir(qEnvironmentVariable("SystemRoot", QStringLiteral("C:\\Windows"))).filePath(QStringLiteral("System32/tar.exe"));
-    return {QDir::toNativeSeparators(tar), QStringLiteral("-xf"), QDir::toNativeSeparators(archive), QStringLiteral("-C"), QDir::toNativeSeparators(intoDir)};
+    return {QDir::toNativeSeparators(tar), QStringLiteral("-m"), QStringLiteral("-xf"), QDir::toNativeSeparators(archive), QStringLiteral("-C"), QDir::toNativeSeparators(intoDir)};
 #else
     if (archive.endsWith(QLatin1String(".zip"), Qt::CaseInsensitive))
-        return {QStringLiteral("unzip"), QStringLiteral("-q"), QStringLiteral("-o"), archive, QStringLiteral("-d"), intoDir};
-    return {QStringLiteral("tar"), QStringLiteral("-xf"), archive, QStringLiteral("-C"), intoDir};
+        return {QStringLiteral("unzip"), QStringLiteral("-q"), QStringLiteral("-o"), QStringLiteral("-DD"), archive, QStringLiteral("-d"), intoDir};
+    return {QStringLiteral("tar"), QStringLiteral("-m"), QStringLiteral("-xf"), archive, QStringLiteral("-C"), intoDir};
 #endif
 }
 
