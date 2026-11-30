@@ -3354,6 +3354,94 @@ pub(crate) static SLOT_EVICT: [std::sync::atomic::AtomicU64; 8] = [const { std::
 #[cfg(windows)]
 pub(crate) static SLOT_STATE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Of [`slot_evict`]'s last look, the idle-looking textures any slot of a
+/// shader heap shows (the others no slot shows: slot eviction leaves them
+/// to the sweep).
+#[cfg(windows)]
+pub(crate) static SLOT_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Since the start, with `VICTORY_SLOT_EVICT_FOR_ROOM=1`: looks of
+/// [`slot_evict`] made for textures the pass over textures picked by index
+/// held back for room, the bytes they asked for, and the textures and bytes
+/// they let go.
+#[cfg(windows)]
+pub(crate) static FOR_ROOM: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The most bytes one pass over textures picked by index held back for
+/// room (of slots a shader sampled lately) since [`slot_evict`] last
+/// looked, and when the last such pass was (ms).
+#[cfg(windows)]
+static HELD_FOR_ROOM: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Told by a pass over textures picked by index: it held back `bytes` of
+/// host textures for room, of slots a shader sampled lately
+/// (`crate::draw`). What [`slot_evict`] lets go for with
+/// `VICTORY_SLOT_EVICT_FOR_ROOM=1`.
+#[cfg(windows)]
+pub(crate) fn held_for_room(bytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if bytes == 0 {
+        return;
+    }
+    HELD_FOR_ROOM[0].fetch_max(bytes, Relaxed);
+    HELD_FOR_ROOM[1].store(crate::host::now_ms(), Relaxed);
+}
+
+/// How long ago a pass's holding back counts for [`room_need`] (ms).
+#[cfg(any(windows, test))]
+const HELD_FRESH_MS: u64 = 2_000;
+
+/// `VICTORY_SLOT_EVICT_FOR_ROOM=1` (off by default; with
+/// `VICTORY_SLOT_EVICT=1`): while the pass over textures picked by index
+/// holds textures back for room, [`slot_evict`] lets go of as many bytes of
+/// idle textures as that pass held back, though the card is under the
+/// eviction's own line. That line (the card's use less the free part of the
+/// texture blocks, at 85% of the budget) did not count what is kept for
+/// render targets and buffer copies, which the pass's room does
+/// ([`room`]): at 75.7% by it the pass read 91.6% and held 39,153 slots
+/// back a 5 s line, and eviction never started. Gentler than the line's
+/// eviction, as what it lets go comes back when a shader samples it: a
+/// texture must have been unsampled (no shader marked it, no draw's table
+/// showed it) for `VICTORY_SLOT_EVICT_FOR_ROOM_IDLE_MS` (10,000, 4,000 to
+/// 60,000), the biggest go first (fewer textures for the same bytes), and
+/// one that came back is not taken again for
+/// `VICTORY_SLOT_EVICT_FOR_ROOM_PROTECT_MS` (180,000, 60,000 to 600,000).
+/// Textures shaders pick by index count as unsampled by the marks
+/// (`VICTORY_SAMPLED_MARKS=1`), as with `VICTORY_SAMPLED_EVICT=1`, once the
+/// marks reach back that far. The idle time and the protection in ms.
+#[cfg(windows)]
+fn for_room_settings() -> Option<(u64, u64)> {
+    static S: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        (std::env::var("VICTORY_SLOT_EVICT_FOR_ROOM").is_ok_and(|v| v == "1")).then(|| {
+            (
+                num("VICTORY_SLOT_EVICT_FOR_ROOM_IDLE_MS").unwrap_or(10_000).clamp(4_000, 60_000),
+                num("VICTORY_SLOT_EVICT_FOR_ROOM_PROTECT_MS").unwrap_or(180_000).clamp(60_000, 600_000),
+            )
+        })
+    })
+}
+
+/// Whether [`slot_evict`] lets go for textures held back for room
+/// (`VICTORY_SLOT_EVICT_FOR_ROOM=1`), for its log line.
+#[cfg(windows)]
+pub(crate) fn for_room_on() -> bool {
+    for_room_settings().is_some()
+}
+
+/// The bytes to let go for textures held back for room: what a pass held
+/// back (`held`, the most of one pass since the last look) if the last such
+/// pass, at `held_ms`, was within [`HELD_FRESH_MS`] of `now_ms`, at most
+/// `cap`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn room_need(held: u64, held_ms: u64, now_ms: u64, cap: u64) -> u64 {
+    if now_ms > held_ms.saturating_add(HELD_FRESH_MS) {
+        return 0;
+    }
+    held.min(cap)
+}
+
 /// A texture back within this time was a bad victim; one that came back
 /// is not a victim again for [`PROTECT_MS`].
 #[cfg(windows)]
@@ -3455,6 +3543,36 @@ fn frame_at(ring: &std::collections::VecDeque<(u64, u64)>, at_ms: u64) -> Option
     ring.iter().rev().find(|&&(_, ms)| ms <= at_ms).map(|&(frame, _)| frame)
 }
 
+/// The addresses of `copies` (address, last use, bytes) whose bytes cover
+/// `need` with the biggest first, sorted: the biggest that fit in what is
+/// left of `need`, then, if that is not covered, the smallest one passed
+/// over that covers the rest. Fewer textures go for the same bytes than by
+/// age, and not much more than `need`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn biggest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> {
+    copies.sort_by_key(|&(_, used, bytes)| (std::cmp::Reverse(bytes), used));
+    let (mut left, mut over) = (need, None);
+    let mut out = Vec::new();
+    for (at, _, bytes) in copies {
+        if left == 0 {
+            break;
+        }
+        if bytes <= left {
+            left -= bytes;
+            out.push(at);
+        } else {
+            over = Some(at);
+        }
+    }
+    if left > 0
+        && let Some(at) = over
+    {
+        out.push(at);
+    }
+    out.sort_unstable();
+    out
+}
+
 /// The addresses of the oldest of `copies` (address, last use, bytes),
 /// sorted, whose bytes first cover `need`.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -3508,12 +3626,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
     let over_budget = video.is_some_and(|[budget, used, ..]| used >= budget);
-    let evict_idle_ms = if over_budget {
-        3_000
-    } else {
-        idle_ms.clamp(4_000, 15_000)
-    };
-    let cutoff = {
+    {
         let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
         // (At most a point a second: the sweep runs at every submission.)
         if ring.back().is_none_or(|&(_, ms)| now_ms >= ms + 1000) {
@@ -3522,8 +3635,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         while ring.len() > 120 {
             ring.pop_front();
         }
-        frame_at(&ring, now_ms.saturating_sub(evict_idle_ms))
-    };
+    }
     // (After the ring above, which a flush reads with the switch off too.)
     // A flush needs neither the switch nor the card's numbers.
     let settings = slot_evict_settings().zip(video);
@@ -3547,19 +3659,41 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         }
         None => 0,
     };
+    // Under the line, for textures the pass held back for room
+    // (`for_room_settings`): its idle time and protection.
+    let for_room = match (need, settings, for_room_settings()) {
+        (0, Some(((_, _, cap), _)), Some(room)) if !forced => {
+            let held = HELD_FOR_ROOM[0].swap(0, Relaxed);
+            Some((room_need(held, HELD_FOR_ROOM[1].load(Relaxed), now_ms, cap), room))
+        }
+        _ => None,
+    };
+    let (need, for_room) = match for_room {
+        Some((room_need, room)) if room_need > 0 => (room_need, Some(room)),
+        _ => (need, None),
+    };
     if need == 0 {
         return (0, 0);
     }
+    let (evict_idle_ms, protect_ms) = match for_room {
+        Some(room) => room,
+        None if over_budget => (3_000, 10_000),
+        None => (idle_ms.clamp(4_000, 15_000), PROTECT_MS),
+    };
+    let cutoff = frame_at(&RING.lock().unwrap_or_else(|e| e.into_inner()), now_ms.saturating_sub(evict_idle_ms));
     // Not yet a frame `evict_idle_ms` back: nothing is known idle by its slots.
     let Some(cutoff) = cutoff else {
         return (0, 0);
     };
+    if for_room.is_some() {
+        FOR_ROOM[0].fetch_add(1, Relaxed);
+        FOR_ROOM[1].fetch_add(need, Relaxed);
+    }
     // Held to the end: a texture leaves the table before it is freed, under
     // this lock (`Drop for Resource`).
     let all = textures();
     let mut copies = Vec::new();
     let mut raws = std::collections::HashMap::new();
-    let protect_ms = if over_budget { 10_000 } else { PROTECT_MS };
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
@@ -3586,7 +3720,9 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     if copies.is_empty() {
         return (0, 0);
     }
-    let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
+    let trust = for_room.is_some() && crate::sampled::marks_cover(cutoff);
+    let (slots, kept, blocked, cold, shown) = crate::descriptor::evictable_slots(&raws, frame, cutoff, trust);
+    SLOT_SHOWN.store(shown, Relaxed);
     SLOT_STATE[3].store(raws.len() as u64, Relaxed);
     SLOT_STATE[2].store(blocked, Relaxed);
     SLOT_STATE[1].store(kept, Relaxed);
@@ -3599,7 +3735,12 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     }
     copies.retain(|&(at, ..)| slots.contains_key(&at));
     let (mut n, mut bytes) = (0u64, 0u64);
-    for at in oldest_covering(copies, need) {
+    let chosen = if for_room.is_some() {
+        biggest_covering(copies, need)
+    } else {
+        oldest_covering(copies, need)
+    };
+    for at in chosen {
         // (A slot another thread was making is not waited for, as this
         // holds the table: the texture is in use then, and stays.)
         let (reset, busy) = crate::descriptor::evict_slots(at, &slots[&at]);
@@ -3652,6 +3793,10 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             }
             None => {}
         }
+    }
+    if for_room.is_some() {
+        FOR_ROOM[2].fetch_add(n, Relaxed);
+        FOR_ROOM[3].fetch_add(bytes, Relaxed);
     }
     if n > 0 {
         crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
@@ -5268,6 +5413,30 @@ mod tests {
         assert_eq!(oldest_covering(copies.clone(), 10), vec![0x100]);
         assert_eq!(oldest_covering(copies.clone(), 0), Vec::<usize>::new());
         assert_eq!(oldest_covering(copies, 1000), vec![0x100, 0x200, 0x300, 0x400]);
+    }
+
+    /// For room, the biggest copies that fit in what is left go first;
+    /// what they leave is covered by the smallest one passed over.
+    #[test]
+    fn the_biggest_copies_covering_the_need_go() {
+        let copies = vec![(0x100, 10, 100), (0x200, 20, 40), (0x300, 30, 30), (0x400, 40, 5)];
+        assert_eq!(biggest_covering(copies.clone(), 70), vec![0x200, 0x300]);
+        assert_eq!(biggest_covering(copies.clone(), 100), vec![0x100]);
+        assert_eq!(biggest_covering(copies.clone(), 3), vec![0x400], "the smallest one that covers it");
+        assert_eq!(biggest_covering(copies.clone(), 0), Vec::<usize>::new());
+        assert_eq!(biggest_covering(copies, 1000), vec![0x100, 0x200, 0x300, 0x400]);
+        let ties = vec![(0x200, 20, 10), (0x100, 10, 10)];
+        assert_eq!(biggest_covering(ties, 10), vec![0x100], "the older of two the same size");
+    }
+
+    /// What a pass held back for room is asked for while it is fresh, at
+    /// most the cap.
+    #[test]
+    fn room_is_asked_for_what_was_held_back_lately() {
+        assert_eq!(room_need(64 << 20, 10_000, 11_000, 256 << 20), 64 << 20);
+        assert_eq!(room_need(1 << 30, 10_000, 10_000, 256 << 20), 256 << 20);
+        assert_eq!(room_need(64 << 20, 10_000, 10_000 + HELD_FRESH_MS + 1, 256 << 20), 0, "stale");
+        assert_eq!(room_need(0, 10_000, 10_000, 256 << 20), 0);
     }
 
     /// A slot's table stamp is the frame plus one in 31 bits: "seen since
