@@ -14021,6 +14021,7 @@ impl Meter {
         crate::ram::line();
         crate::inplace::guest_line(frames);
         card_clock_line(frames, ms);
+        crate::stream::line(frames);
         crate::cardmeter::line(frames);
         two_queues::line(frames);
         #[cfg(feature = "diagnostics")]

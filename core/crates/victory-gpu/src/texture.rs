@@ -1050,6 +1050,14 @@ fn once() -> bool {
 /// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
 /// it was to spare; nobody makes up textures to collide.)
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    let started = std::time::Instant::now();
+    let digest = digest_inner(bytes);
+    crate::stream::hashed(bytes.len(), started.elapsed());
+    digest
+}
+
+/// The [`digest`] itself ([`crate::stream`] keeps its clock read out of it).
+fn digest_inner(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -1147,6 +1155,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let Some(staging) = staging(resource, &copy, first) else {
         return;
     };
+    crate::stream::uploaded(staging.read as usize);
     UPLOAD_STAGED.set(true);
     use std::sync::atomic::Ordering::Relaxed;
     let baking = BAKING.get();
@@ -2526,7 +2535,7 @@ impl Staging {
         }
         DETILED[1].fetch_add(size as u64, Relaxed);
         DETILED[2].fetch_add(1, Relaxed);
-        let _timed = DetileTimed(started);
+        let _timed = DetileTimed(started, size);
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
             let f = footprint.Footprint;
@@ -2558,11 +2567,13 @@ impl Staging {
 
 /// Adds the time since its start to [`DETILED`] when dropped (the PC's
 /// detile returns early on a refused subresource).
-struct DetileTimed(std::time::Instant);
+struct DetileTimed(std::time::Instant, usize);
 
 impl Drop for DetileTimed {
     fn drop(&mut self) {
-        DETILED[0].fetch_add(self.0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        let took = self.0.elapsed();
+        DETILED[0].fetch_add(took.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        crate::stream::detiled(self.1, took);
     }
 }
 

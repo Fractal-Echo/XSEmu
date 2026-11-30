@@ -1257,11 +1257,21 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        // How long the request waited for a worker, from its submission.
+        let wait = job.note.submitted.map_or(std::time::Duration::ZERO, |t| t.elapsed());
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
         let result = execute(&job.request);
         reading.end();
+        // The block's ledger (`crate::stream`): what came in and out of one
+        // worker, and how long it stood in the queue before that.
+        victory_gpu::stream::request(
+            u64::from(job.request.source_size),
+            u64::from(job.request.destination_size),
+            started.elapsed(),
+            wait,
+        );
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
         if let Some(traced) = traced {
@@ -1327,6 +1337,7 @@ impl Lanes {
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
+            victory_gpu::stream::starved();
             return None;
         }
         lane.reads.pop_front();

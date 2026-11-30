@@ -325,6 +325,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     for job in &jobs {
+        crate::stream::ahead();
         let us = job.asked.elapsed().as_micros() as u64;
         let n = STATS[0].fetch_add(1, Relaxed) + 1;
         let bytes = STATS[1].fetch_add(job.staging.read as u64, Relaxed) + job.staging.read as u64;

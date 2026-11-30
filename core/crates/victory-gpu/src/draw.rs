@@ -1420,6 +1420,7 @@ mod slot_outcome {
 
 fn outcome(which: usize) {
     HEAP_TEXTURE_SLOTS[which].fetch_add(1, Ordering::Relaxed);
+    crate::stream::looked(which == slot_outcome::HELD);
 }
 
 /// Whether the pass over textures picked by index tells the queue what came
