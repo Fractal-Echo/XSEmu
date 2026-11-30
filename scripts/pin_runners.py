@@ -8,10 +8,17 @@ install downloads, so a fork that publishes every day leaves it behind between l
 This script reads the pins out of Runner.cpp, asks each runner's GitHub repository for its newest
 release, and moves the pin to it when, and only when, nothing else has to change:
 
-  * the runner installs from a release asset, not a build from source and not custom,
+  * the runner installs from a release asset, or from a mirrored source archive (below), not from
+    a Git commit and not custom,
   * the newest release publishes a digest (`sha256:...`) for its asset,
   * the asset has the same file name the pin names (a renamed asset is a layout change to review),
   * the newest release is newer than the pin by version order.
+
+A runner with no Git home is built from a source archive on a mirror (RunnerSpec::Install::
+BuildFromSource with no commit, its assetUrl a literal with {tag} in it, such as Whiplash on
+files.zortos.me). Its newest release is read from the index.json beside the {tag} folders, which
+scripts/whiplash_mirror.py writes: the newest version that carries the pinned archive name, with that
+archive's SHA-256, under the same rules.
 
 Every other case is reported with its reason and left alone. Rewriting touches exactly two lines
 per runner, the releaseTag and the assetSha256 assignments, and nothing else in the file.
@@ -35,6 +42,7 @@ RUNNER_SOURCE = Path(__file__).resolve().parent.parent / "launcher" / "src" / "c
 SPEC_START = re.compile(r"^\s*RunnerSpec\s+(\w+)\s*;\s*$")
 FIELD = re.compile(r'^\s*(\w+)\.(\w+)\s*=\s*(.+);\s*$')
 INSTALL_RELEASE = "RunnerSpec::Install::ReleaseAsset"
+INSTALL_SOURCE = "RunnerSpec::Install::BuildFromSource"
 # A tag is spliced into a C++ string literal, so only characters that cannot end it are accepted:
 # a tag holding a quote, a backslash or a newline would turn the new pin into code the next build runs.
 TAG = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$")
@@ -51,9 +59,10 @@ class Pin:
     install: str
     tag_span: tuple[int, int]
     sha_span: tuple[int, int]
+    index: str = ""  # a mirrored source archive's index.json; empty: the GitHub repository's releases
 
     def describe(self) -> str:
-        return f"{self.runner_id} ({self.repo}) {self.tag} {self.asset}"
+        return f"{self.runner_id} ({self.index or self.repo}) {self.tag} {self.asset}"
 
 
 def _string_literal(value: str) -> str | None:
@@ -99,20 +108,25 @@ def read_pins(text: str) -> list[Pin]:
         else:
             fields[current][key] = value.strip()
     for name, values in fields.items():
-        if values.get("install") != INSTALL_RELEASE:
+        index = ""
+        if values.get("install") == INSTALL_SOURCE and not values.get("commit") and "{tag}" in values.get("assetUrl", ""):
+            url = values["assetUrl"]
+            index = url[: url.index("{tag}")] + "index.json"
+        elif values.get("install") != INSTALL_RELEASE or not values.get("repo"):
             continue
-        if not values.get("releaseTag") or not values.get("assetSha256") or not values.get("repo"):
+        if not values.get("releaseTag") or not values.get("assetSha256"):
             continue
         pins.append(
             Pin(
                 runner_id=values.get("id", name),
-                repo=values["repo"],
+                repo=values.get("repo", ""),
                 tag=values["releaseTag"],
                 asset=values.get("assetName", ""),
                 sha256=values["assetSha256"],
                 install=values["install"],
                 tag_span=spans[name]["releaseTag"],
                 sha_span=spans[name]["assetSha256"],
+                index=index,
             )
         )
     return pins
@@ -204,7 +218,7 @@ def decide(pin: Pin, release: dict | None) -> tuple[str, str, str] | None:
 def refusal(pin: Pin, release: dict | None) -> str | None:
     """Why this runner is left alone, when it is worth saying."""
     if release is None:
-        return "GitHub did not answer with a release"
+        return "the index did not list the archive" if pin.index else "GitHub did not answer with a release"
     tag = str(release.get("tag_name", "")).strip()
     if not tag or not is_newer(tag, pin.tag):
         return None
@@ -263,6 +277,26 @@ def fetch_latest(repo: str, api: str, token: str | None) -> dict | None:
         return None
 
 
+def release_from_index(index: dict, asset: str) -> dict | None:
+    """The newest version of a mirror's index.json that carries this archive, as a GitHub release."""
+    for version in index.get("versions") or []:
+        for entry in (version.get("files") or {}).values():
+            if entry.get("name") == asset:
+                return {"tag_name": str(version.get("version", "")), "draft": False,
+                        "assets": [{"name": asset, "digest": "sha256:" + str(entry.get("sha256", ""))}]}
+    return None
+
+
+def fetch_index(url: str) -> dict | None:
+    request = urllib.request.Request(url)
+    request.add_header("User-Agent", "xsemu-pin-runners")
+    try:
+        with urllib.request.urlopen(request, timeout=30) as answer:
+            return json.loads(answer.read().decode("utf-8"))
+    except (urllib.error.URLError, ValueError):
+        return None
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Move the launcher's runner pins to their newest release.")
     parser.add_argument("--file", type=Path, default=RUNNER_SOURCE, help="the Runner.cpp to read and rewrite")
@@ -290,7 +324,14 @@ def main(argv: list[str]) -> int:
     for pin in pins:
         if args.only and pin.runner_id not in args.only:
             continue
-        release = fetch_latest(pin.repo, args.api, token)
+        if pin.index:
+            index = fetch_index(pin.index)
+            if index is None:
+                print(f"skip {pin.runner_id}: {pin.index} could not be read")
+                continue
+            release = release_from_index(index, pin.asset)
+        else:
+            release = fetch_latest(pin.repo, args.api, token)
         decided = decide(pin, release)
         if decided is None:
             reason = refusal(pin, release)
@@ -305,7 +346,7 @@ def main(argv: list[str]) -> int:
 
     if args.report is not None:
         args.report.write_text(
-            json.dumps([{"id": pin.runner_id, "repo": pin.repo, "from": pin.tag, "to": tag, "sha256": sha}
+            json.dumps([{"id": pin.runner_id, "repo": pin.repo or pin.index, "from": pin.tag, "to": tag, "sha256": sha}
                         for pin, tag, sha in moves], indent=1),
             encoding="utf-8",
         )

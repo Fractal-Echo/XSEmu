@@ -1,8 +1,12 @@
 """Tests for scripts/pin_runners.py: the pins it reads, what it refuses to bump, and that a rewrite
 touches the two literals and nothing else."""
 
+import contextlib
+import io
 import sys
+import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -144,6 +148,66 @@ class Rewrite(unittest.TestCase):
             '+    nv.launchArgs = {QStringLiteral("play"), QStringLiteral("{gameExe}")};\n'
         )
         self.assertFalse(pin_runners.changed_lines_are_pins(diff))
+
+
+MIRRORED = '''    RunnerSpec wa;
+    wa.id = QStringLiteral("whiplash-amd");
+    wa.author = QStringLiteral("the Whiplash team");
+    wa.install = RunnerSpec::Install::BuildFromSource;
+    wa.releaseTag = QStringLiteral("2026.11.30");
+    wa.assetName = QStringLiteral("whiplash-amd-source.zip");
+    wa.assetSha256 = QStringLiteral("fd915f09763d0aae072e6ca3af4490d22b74abf20e59ddecf21eac5c24588b15");
+    wa.assetUrl = QStringLiteral("https://files.zortos.me/whiplash/{tag}/whiplash-amd-source.zip");
+    list << wa;
+'''
+
+INDEX = {
+    "versions": [
+        {"version": "2026.12.05", "files": {"nvidia": {"name": "whiplash-nvidia-source.zip", "sha256": "cd" * 32}}},
+        {"version": "2026.12.01", "files": {"amd": {"name": "whiplash-amd-source.zip", "sha256": "ef" * 32}}},
+        {"version": "2026.11.30", "files": {"amd": {"name": "whiplash-amd-source.zip", "sha256": "fd" * 32}}},
+    ]
+}
+
+
+class MirroredSource(unittest.TestCase):
+    def setUp(self):
+        self.pins = pin_runners.read_pins(SOURCE + MIRRORED)
+
+    def test_a_mirrored_archive_is_pinned_by_its_index(self):
+        self.assertEqual([p.runner_id for p in self.pins], ["victory-nvidia", "whiplash-amd"])
+        pin = self.pins[1]
+        self.assertEqual(pin.index, "https://files.zortos.me/whiplash/index.json")
+        self.assertEqual(pin.repo, "")
+        self.assertEqual(pin.tag, "2026.11.30")
+
+    def test_the_newest_version_that_carries_the_archive_is_taken(self):
+        pin = self.pins[1]
+        release = pin_runners.release_from_index(INDEX, pin.asset)
+        self.assertEqual(release["tag_name"], "2026.12.01")
+        tag, sha, _ = pin_runners.decide(pin, release)
+        self.assertEqual((tag, sha), ("2026.12.01", "ef" * 32))
+        text = SOURCE + MIRRORED
+        updated = pin_runners.rewrite(text, [(pin, tag, sha)])
+        changed = [(a, b) for a, b in zip(text.splitlines(), updated.splitlines()) if a != b]
+        self.assertEqual(len(changed), 2)
+        self.assertIn('wa.releaseTag = QStringLiteral("2026.12.01");', updated)
+        self.assertIn("wa.assetUrl = QStringLiteral(\"https://files.zortos.me/whiplash/{tag}/whiplash-amd-source.zip\");", updated)
+
+    def test_an_index_without_the_archive_leaves_the_pin(self):
+        pin = self.pins[1]
+        self.assertIsNone(pin_runners.release_from_index({"versions": []}, pin.asset))
+        self.assertIn("index", pin_runners.refusal(pin, None))
+
+    def test_an_unreadable_index_is_not_reported_as_a_missing_archive(self):
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d) / "Runner.cpp"
+            source.write_text(SOURCE + MIRRORED)
+            out = io.StringIO()
+            with mock.patch.object(pin_runners, "fetch_index", return_value=None), contextlib.redirect_stdout(out):
+                pin_runners.main(["--file", str(source), "--only", "whiplash-amd", "--write"])
+            self.assertIn("skip whiplash-amd: https://files.zortos.me/whiplash/index.json could not be read", out.getvalue())
+            self.assertEqual(source.read_text(), SOURCE + MIRRORED)
 
 
 if __name__ == "__main__":

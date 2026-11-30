@@ -606,7 +606,8 @@ QStringList DevLever::states()
         QStringLiteral("in-game-fullscreen"), QStringLiteral("in-game-crashed"), QStringLiteral("in-game-device-removed"),
         QStringLiteral("in-game-boot-error"), QStringLiteral("in-game-back-to-library"),
         QStringLiteral("runners"), QStringLiteral("runners-install-confirm"), QStringLiteral("runners-building"),
-        QStringLiteral("runners-options"),
+        QStringLiteral("runners-options"), QStringLiteral("runners-whiplash-amd"), QStringLiteral("runners-whiplash-nvidia"),
+        QStringLiteral("details-runs-with-whiplash-amd"), QStringLiteral("details-runs-with-whiplash-nvidia"),
         QStringLiteral("runners-mandy-victory-lite"), QStringLiteral("details-runs-with-victory-lite"),
         QStringLiteral("runners-install-error"), QStringLiteral("runners-change-location"), QStringLiteral("runners-update-available"),
         QStringLiteral("runners-versions"), QStringLiteral("runners-rollback"),
@@ -693,7 +694,7 @@ bool DevLever::prepare(const Options& o, QString* error)
     if (feed.open(QIODevice::WriteOnly))
         feed.write(R"({"victory-7900xtx": {"keep": true}, "victory-dexnom": {"keep": true}, "kelvaroq": {"keep": true}, "coolfox": {"keep": true}, )"
                    R"("percyscarlett": {"keep": true}, "victory-nvidia": {"keep": true}, "xvalkyrie": {"keep": true}, "openscarlett": {"keep": true}, )"
-                   R"("mandy": {"keep": true}, "victory-lite": {"keep": true}})");
+                   R"("mandy": {"keep": true}, "victory-lite": {"keep": true}, "whiplash-amd": {"keep": true}, "whiplash-nvidia": {"keep": true}})");
     feed.close();
     qputenv("XSEMU_RUNNER_FEED", feed.fileName().toUtf8());
     // the state stands in for a Windows 10 PC without Microsoft's D3D12 runtime, so its cards show the
@@ -701,6 +702,9 @@ bool DevLever::prepare(const Options& o, QString* error)
     if (o.state == QLatin1String("runners-mandy-victory-lite"))
         qputenv("XSEMU_WINDOWS_BUILD", "19045");
     seedRunners();
+    // a switch away from its default on the Whiplash NVIDIA card: borderless fullscreen on
+    if (o.state == QLatin1String("runners-whiplash-nvidia"))
+        AppSettings(Paths::settingsFile()).setRunnerOption(QStringLiteral("whiplash-nvidia"), QStringLiteral("fullscreen"), true);
     // a user-added runner stranded by a deleted or moved folder, and one still installed whose Remove
     // asks first; they share the custom runner's id shape and take part in every runner surface
     if (o.state == QLatin1String("runners-custom-not-found"))
@@ -785,6 +789,18 @@ void DevLever::apply(const Options& o, Services& s, MainWindow& w)
         // the fork's four switches for this game: render scale, display size, texture cap, VRAM pressure
         s.settings.setGameOverride(coast.titleId(), QStringLiteral("runner"), QStringLiteral("victory-lite"));
         s.settings.setGameOverride(coast.titleId(), QStringLiteral("renderScale"), QStringLiteral("0.75"));
+        w.showGameDetails(coast);
+    } else if (st == QLatin1String("details-runs-with-whiplash-amd")) {
+        // Whiplash's Resolution list for this game: 1080p native (output and render scale), info log
+        s.settings.setGameOverride(coast.titleId(), QStringLiteral("runner"), QStringLiteral("whiplash-amd"));
+        s.settings.setGameOverride(coast.titleId(), QStringLiteral("output"), QStringLiteral("1920x1080"));
+        s.settings.setGameOverride(coast.titleId(), QStringLiteral("renderScale"), QStringLiteral("1.0"));
+        w.showGameDetails(coast);
+    } else if (st == QLatin1String("details-runs-with-whiplash-nvidia")) {
+        // its F1 menu's switches for this game: a 60 fps cap and a dimmer ambient light
+        s.settings.setGameOverride(coast.titleId(), QStringLiteral("runner"), QStringLiteral("whiplash-nvidia"));
+        s.settings.setGameOverride(coast.titleId(), QStringLiteral("fps"), QStringLiteral("16667"));
+        s.settings.setGameOverride(coast.titleId(), QStringLiteral("ambient"), QStringLiteral("0.5"));
         w.showGameDetails(coast);
     } else if (st == QLatin1String("details-runs-with-picker"))
         w.showGameDetails(coast);
@@ -1108,6 +1124,20 @@ void DevLever::apply(const Options& o, Services& s, MainWindow& w)
                         continue;
                     if (QScrollBar* bar = area->verticalScrollBar())
                         bar->setValue(card->mapTo(area->widget(), QPoint(0, 0)).y() - 88);
+                    break;
+                }
+            });
+        }
+        if (st == QLatin1String("runners-whiplash-amd") || st == QLatin1String("runners-whiplash-nvidia")) {
+            // a Whiplash card's own switches, scrolled to the top (prepare() turns one on)
+            const QString id = st.mid(QStringLiteral("runners-").size());
+            QTimer::singleShot(350, &w, [&w, id] {
+                QWidget* card = w.findChild<QWidget*>(QStringLiteral("runner-") + id);
+                for (QScrollArea* area : card ? w.findChildren<QScrollArea*>() : QList<QScrollArea*>()) {
+                    if (!area->isAncestorOf(card))
+                        continue;
+                    if (QScrollBar* bar = area->verticalScrollBar())
+                        bar->setValue(card->mapTo(area->widget(), QPoint(0, 0)).y() - 24);
                     break;
                 }
             });

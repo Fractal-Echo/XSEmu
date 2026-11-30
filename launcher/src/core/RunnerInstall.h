@@ -18,6 +18,7 @@ class QNetworkReply;
 //   release asset: download (SHA-256 checked) -> unpack -> swap into place
 //   source:        toolchain bootstrap -> fetch the pinned commit (each remote in turn until one
 //                  has it, its commit and tree ids checked) -> build steps -> swap into place
+//   source archive: toolchain bootstrap -> download (SHA-256 checked) -> unpack -> build steps -> swap
 // The new copy is assembled in <runner>\staging and only replaces <runner>\app when every step
 // succeeded, so a cancelled or failed update leaves the installed version working. Each run writes
 // <runner>\install.log; a failed run also leaves <runner>\install-failed.json with the reason, so the

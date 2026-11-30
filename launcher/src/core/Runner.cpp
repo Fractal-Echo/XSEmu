@@ -11,6 +11,7 @@
 #include <QFileInfo>
 #include <QSaveFile>
 #include <QThread>
+#include <QUrl>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -18,6 +19,8 @@
 QString RunnerSpec::pinnedVersion() const
 {
     if (install == Install::ReleaseAsset)
+        return releaseTag;
+    if (buildsFromArchive())
         return releaseTag;
     if (install == Install::BuildFromSource)
         return custom ? commit : commit.left(7);
@@ -80,7 +83,9 @@ bool RunnerSpec::isPinned() const
     switch (install) {
     case Install::BuiltIn: return true;
     case Install::ReleaseAsset: return !releaseTag.isEmpty() && !assetName.isEmpty() && assetSha256.size() == 64;
-    case Install::BuildFromSource: return commit.size() == 40;
+    case Install::BuildFromSource:
+        return buildsFromArchive() ? !releaseTag.isEmpty() && !assetName.isEmpty() && !assetUrl.isEmpty() && assetSha256.size() == 64
+                                   : commit.size() == 40;
     }
     return false;
 }
@@ -88,8 +93,16 @@ bool RunnerSpec::isPinned() const
 QString RunnerSpec::downloadUrl() const
 {
     if (!assetUrl.isEmpty())
-        return assetUrl;
+        return QString(assetUrl).replace(QLatin1String("{tag}"), releaseTag);
     return QStringLiteral("https://github.com/%1/releases/download/%2/%3").arg(repo, releaseTag, assetName);
+}
+
+QString RunnerSpec::sourceLabel() const
+{
+    if (!repo.isEmpty())
+        return QStringLiteral("github.com/%1").arg(repo);
+    const QUrl url(downloadUrl());
+    return url.host() + url.path();
 }
 
 QString RunnerSpec::dataDir() const { return Paths::runnerDir(id); }
@@ -111,6 +124,7 @@ QList<QPair<QString, QString>> RunnerSpec::tokens(const QString& gameDir, const 
             {QStringLiteral("titleId"), titleId},
             {QStringLiteral("console"), deviceType == QLatin1String("anaconda") ? QStringLiteral("series-x") : QStringLiteral("series-s")},
             {QStringLiteral("consoleType"), deviceType == QLatin1String("anaconda") ? QStringLiteral("anaconda") : QStringLiteral("lockhart")},
+            {QStringLiteral("seriesS"), deviceType == QLatin1String("anaconda") ? QString() : QStringLiteral("--series-s")},
             {QStringLiteral("runnerDir"), native(dataDir())},
             {QStringLiteral("installDir"), native(installDir())},
             {QStringLiteral("cacheDir"), native(resolvedCacheDir())},
@@ -145,9 +159,11 @@ QList<QPair<QString, QString>> RunnerSpec::settingEnvironment(const QVariantMap&
     return out;
 }
 
-QStringList RunnerSpec::settingArguments(const QVariantMap& overrides, const QList<QPair<QString, QString>>& tokens) const
+QStringList RunnerSpec::runArguments(const QList<QPair<QString, QString>>& tokens, const QHash<QString, bool>& choices, const QVariantMap& overrides) const
 {
-    QStringList out;
+    QStringList out = expand(launchArgs, tokens);
+    for (const Option& o : options)
+        out << expand(optionOn(o, choices) ? o.arguments : o.offArguments, tokens);
     for (const Setting& s : settings) {
         const QString value = settingValue(s, overrides);
         if (s.arguments.isEmpty() || value.isEmpty())
@@ -227,8 +243,11 @@ QStringList RunnerSpec::expand(const QStringList& args, const QList<QPair<QStrin
 {
     QStringList out;
     out.reserve(args.size());
-    for (const QString& a : args)
-        out << expand(a, values);
+    for (const QString& a : args) {
+        const QString value = expand(a, values);
+        if (!value.isEmpty())
+            out << value;
+    }
     return out;
 }
 
@@ -951,6 +970,192 @@ QList<RunnerSpec> build()
     fh.stopGraceMs = 5000;
     fh.embed = RunnerSpec::Embed::Docked;
     list << fh;
+
+    // The Whiplash team's two VIctory forks (GPL-3.0-or-later): Whiplash-AMD (victory.exe) and
+    // Whiplash-NVIDIA (whiplash-nvidia.exe, by way of VIctory-NVIDIA), audited 2026-11-30 (CAPA-110).
+    // They have no Git home: the team hands out one zip, so each tree is mirrored as a source
+    // archive on files.zortos.me (scripts/whiplash_mirror.py), pinned by its SHA-256 and built here
+    // with cargo in the archive's root, never from a prebuilt program. Their PowerShell launcher is
+    // not used: its firewall rules duplicate what the runtime's HLE already does (off-machine
+    // connections, DNS and proxies refused in victory-hle's net.rs), and what it sets for a run is
+    // set below. scripts/pin_runners.py moves both pins along the mirror's index.json.
+    const QList<QStringList> whiplashBuild = {{QStringLiteral("cargo"), QStringLiteral("build"), QStringLiteral("--locked"), QStringLiteral("--release"), QStringLiteral("-p"),
+                                               QStringLiteral("victory"), QStringLiteral("--bins"), QStringLiteral("--target"), QStringLiteral("x86_64-pc-windows-msvc")}};
+    // its launcher's Preload shaders, as it runs them: shaders over the game, then warm --used
+    const auto whiplashPrecache = [](const QString& name) {
+        return QList<RunnerSpec::PrecacheStep>{
+            {{QStringLiteral("shaders"), QStringLiteral("{gameDir}")}, QStringLiteral("victory-shaders"), false, RunnerSpec::PrecacheCancel::Kill, QStringLiteral("Translating shaders")},
+            {{QStringLiteral("warm"), QStringLiteral("--used")}, QStringLiteral("victory-warm"), false, RunnerSpec::PrecacheCancel::Kill, QStringLiteral("Building pipelines"),
+             {QStringLiteral("{cacheDir}/pipelines/known-pipelines.bin")}, QStringLiteral("Play once with %1 with pipelines recorded, then warm up.").arg(name)}};
+    };
+
+    RunnerSpec wa;
+    wa.id = QStringLiteral("whiplash-amd");
+    wa.name = QStringLiteral("Whiplash (AMD)");
+    wa.author = QStringLiteral("the Whiplash team");
+    wa.badge = QStringLiteral("AMD Radeon");
+    wa.recommendFor = RunnerSpec::Vendor::Amd;
+    wa.recommendWhy = QStringLiteral("Whiplash (AMD) is the Whiplash team's fork for Radeon GPUs");
+    wa.summary = QStringLiteral("The Whiplash team's VIctory fork for Radeon GPUs, built from its mirrored source.");
+    wa.licence = QStringLiteral("GPL-3.0-or-later");
+    wa.note = QStringLiteral("Built on this PC from the team's own source, mirrored on files.zortos.me and checked against its SHA-256 before anything is built; "
+                             "no prebuilt program is ever downloaded. It reports the game's licence as active and keeps the game offline by itself. "
+                             "Its own launcher's firewall rules are not added: they need administrator approval, and the runtime already refuses every off-machine connection.");
+    wa.windowsOnly = true;
+    wa.install = RunnerSpec::Install::BuildFromSource;
+    wa.releaseTag = QStringLiteral("2026.11.30");
+    wa.assetName = QStringLiteral("whiplash-amd-source.zip");
+    wa.assetSha256 = QStringLiteral("fd915f09763d0aae072e6ca3af4490d22b74abf20e59ddecf21eac5c24588b15");
+    wa.assetUrl = QStringLiteral("https://files.zortos.me/whiplash/{tag}/whiplash-amd-source.zip");
+    wa.toolchains = {QStringLiteral("msvc"), QStringLiteral("rust")};
+    wa.buildSteps = whiplashBuild;
+    wa.artifacts = {{QStringLiteral("x86_64-pc-windows-msvc/release/victory.exe"), QStringLiteral("victory.exe")}};
+    wa.executable = QStringLiteral("victory.exe");
+    wa.buildNote = QStringLiteral("Whiplash (AMD) is built from source on this PC. It needs Rust and the Visual Studio C++ build tools (installed if missing), "
+                                  "and cargo fetches its crates during the build; build times have not been measured yet.");
+    wa.launchArgs = {QStringLiteral("run"), QStringLiteral("{gameExe}"), QStringLiteral("--console"), QStringLiteral("{console}"), QStringLiteral("--execute")};
+    // its launcher's Team default preset (lib/Core.ps1, Get-TeamSwitches), less the ambient light,
+    // which is a switch here, and the log at warn, as its launcher keeps it while run logs are off
+    wa.environment = {{QStringLiteral("VICTORY_GAME_DIR"), QStringLiteral("{gameExeDir}")},
+                      {QStringLiteral("VICTORY_CACHE_DIR"), QStringLiteral("{runnerDir}/cache")},
+                      {QStringLiteral("VICTORY_DATA_DIR"), QStringLiteral("{runnerDir}/data")},
+                      {QStringLiteral("VICTORY_LOG"), QStringLiteral("warn")}};
+    for (const auto& [name, value] : QList<QPair<const char*, const char*>>{
+             {"TEXTURE_NO_WAIT", "1"}, {"RELAY", "2"}, {"WIDE_BACK", "1"}, {"CARD_REHASH_RUNS", "1"}, {"JOIN_COPIES", "1"}, {"INDIRECT_WINDOW", "1"},
+             {"RELAY_COPY", "1"}, {"CARD_STEPS", "2"}, {"INDIRECT_BATCH", "2"}, {"MAP_THREADS", "1"}, {"TITLE_PRIORITIES", "0"}, {"CARD_AWAKE", "1"},
+             {"SHOW_AFTER", "1"}, {"THIN", "1"}, {"JOIN_PARTS", "8"}, {"UPLOAD_AHEAD", "1"}})
+        wa.environment << qMakePair(QStringLiteral("VICTORY_") + QLatin1String(name), QString::fromLatin1(value));
+    // its launcher starts the runtime with no VICTORY_* variable but its own: none that a switch here
+    // leaves unset may come from the launcher's environment
+    wa.clearEnvironment = {QStringLiteral("VICTORY_CONFIG"), QStringLiteral("VICTORY_KEYS"), QStringLiteral("VICTORY_BVH_BUILDER"), QStringLiteral("VICTORY_AMBIENT"),
+                           QStringLiteral("VICTORY_PIPELINE_BOOK"), QStringLiteral("VICTORY_UNDER_WIDE"), QStringLiteral("VICTORY_LAND_ECHO"),
+                           QStringLiteral("VICTORY_OUTPUT"), QStringLiteral("VICTORY_RENDER_SCALE")};
+    wa.options = {{QStringLiteral("rayTracing"), QStringLiteral("Ray tracing"),
+                   QStringLiteral("Builds the game's ray-tracing structures on the GPU (VICTORY_BVH_BUILDER=1). On in Whiplash's Team default; off is faster."), true,
+                   {{QStringLiteral("VICTORY_BVH_BUILDER"), QStringLiteral("1")}}},
+                  {QStringLiteral("ambient"), QStringLiteral("Ambient light estimate"),
+                   QStringLiteral("The team's stand-in for light the title traces rays for (VICTORY_AMBIENT=0.8). Off, rooms with no lamp go dark."), true,
+                   {{QStringLiteral("VICTORY_AMBIENT"), QStringLiteral("0.8")}}},
+                  {QStringLiteral("safeMode"), QStringLiteral("Team safe mode"),
+                   QStringLiteral("Whiplash's safe preset: without the newer, faster submission paths (thin lists, joined parts, uploads ahead). Try it if a scene breaks."), false,
+                   {{QStringLiteral("VICTORY_UNDER_WIDE"), QStringLiteral("0")}, {QStringLiteral("VICTORY_LAND_ECHO"), QStringLiteral("0")},
+                    {QStringLiteral("VICTORY_THIN"), QStringLiteral("0")}, {QStringLiteral("VICTORY_JOIN_PARTS"), QStringLiteral("1")},
+                    {QStringLiteral("VICTORY_UPLOAD_AHEAD"), QStringLiteral("0")}}},
+                  {QStringLiteral("recordPipelines"), QStringLiteral("Record pipelines"),
+                   QStringLiteral("Writes down every pipeline the game makes (VICTORY_PIPELINE_BOOK=1), so a warm-up can build them before the next start."), false,
+                   {{QStringLiteral("VICTORY_PIPELINE_BOOK"), QStringLiteral("1")}}}};
+    // its launcher's Resolution list is these two variables together (lib/Core.ps1, Get-WhiplashResolutions)
+    wa.settings = {{QStringLiteral("output"), QStringLiteral("Output size"),
+                    QStringLiteral("VICTORY_OUTPUT: the picture the title renders to. Unset it is the Series X's 4K, drawn at two thirds of it."),
+                    {QStringLiteral("Default (4K)"), QStringLiteral("720p"), QStringLiteral("1080p"), QStringLiteral("1440p")},
+                    {QString(), QStringLiteral("1280x720"), QStringLiteral("1920x1080"), QStringLiteral("2560x1440")},
+                    QStringLiteral("VICTORY_OUTPUT"), {}},
+                   {QStringLiteral("renderScale"), QStringLiteral("Render scale"),
+                    QStringLiteral("VICTORY_RENDER_SCALE: how much of the output the world is drawn at. Native draws every pixel: sharper and slower."),
+                    {QStringLiteral("Default (two thirds)"), QStringLiteral("Native")},
+                    {QString(), QStringLiteral("1.0")},
+                    QStringLiteral("VICTORY_RENDER_SCALE"), {}},
+                   {QStringLiteral("log"), QStringLiteral("Log detail"),
+                    QStringLiteral("VICTORY_LOG: warnings only, or info, which adds the frame rate and loading lines to the run log."),
+                    {QStringLiteral("Default (warnings)"), QStringLiteral("Info")},
+                    {QString(), QStringLiteral("info")},
+                    QStringLiteral("VICTORY_LOG"), {}}};
+    wa.precache = whiplashPrecache(wa.name);
+    wa.precacheMethod = QStringLiteral("Shaders + warm --used");
+    wa.precacheNote = QStringLiteral("Translates every shader in the game, then builds the pipelines earlier runs recorded (turn on Record pipelines and play once first).");
+    wa.cacheDir = QStringLiteral("{runnerDir}/cache");
+    wa.stop = RunnerSpec::Stop::SysCommandClose;
+    wa.stopGraceMs = 5000;
+    wa.embed = RunnerSpec::Embed::Docked;
+    list << wa;
+
+    // whiplash-nvidia.exe play is VIctory-NVIDIA's: it clears every VICTORY_* variable but its paths
+    // and log (play.rs, KEPT) and starts from its own switch set, and its F1 menu saves choices to
+    // victory-settings.txt in VICTORY_HOME. Its DLSS, frame generation, console and resolution are
+    // read from that file over its flags, so they stay in the F1 menu (only --series-s, for a game
+    // set to Series S, is passed until the menu saves a console). Every other switch it offers is
+    // set with --set, which wins over the file: the toggles and choices below are its F1 menu's
+    // Graphics, Lighting, Overlay and Input rows (host/menu.rs), with its defaults; its Advanced rows
+    // are left to the F1 menu.
+    const auto set = [](const char* name, const char* value) {
+        return QStringList{QStringLiteral("--set"), QStringLiteral("VICTORY_%1=%2").arg(QLatin1String(name), QLatin1String(value))};
+    };
+    RunnerSpec wn;
+    wn.id = QStringLiteral("whiplash-nvidia");
+    wn.name = QStringLiteral("Whiplash (NVIDIA)");
+    wn.author = QStringLiteral("the Whiplash team");
+    wn.badge = QStringLiteral("NVIDIA GeForce");
+    wn.recommendFor = RunnerSpec::Vendor::Nvidia;
+    wn.recommendWhy = QStringLiteral("Whiplash (NVIDIA) is the Whiplash team's fork for GeForce GPUs");
+    wn.summary = QStringLiteral("The Whiplash team's VIctory-NVIDIA fork for GeForce GPUs, with an F1 settings menu, built from its mirrored source.");
+    wn.licence = QStringLiteral("GPL-3.0-or-later");
+    wn.note = QStringLiteral("Built on this PC from the team's own source, mirrored on files.zortos.me and checked against its SHA-256 before anything is built; "
+                             "no prebuilt program is ever downloaded. DLSS, frame generation, console and resolution are chosen in its F1 menu in the game; "
+                             "DLSS needs NVIDIA's Streamline files in the nvidia-sdk folder of this runner's folder, which it never downloads. "
+                             "It reports the game's licence as active and keeps the game offline by itself, so its own launcher's firewall rules are not added.");
+    wn.windowsOnly = true;
+    wn.install = RunnerSpec::Install::BuildFromSource;
+    wn.releaseTag = QStringLiteral("2026.11.30");
+    wn.assetName = QStringLiteral("whiplash-nvidia-source.zip");
+    wn.assetSha256 = QStringLiteral("7e73b51eee094225e1a9fd2a3acf89557b5bbc3dba7c24e4abd5b880662f36bf");
+    wn.assetUrl = QStringLiteral("https://files.zortos.me/whiplash/{tag}/whiplash-nvidia-source.zip");
+    wn.toolchains = {QStringLiteral("msvc"), QStringLiteral("rust")};
+    wn.buildSteps = whiplashBuild;
+    wn.artifacts = {{QStringLiteral("x86_64-pc-windows-msvc/release/whiplash-nvidia.exe"), QStringLiteral("whiplash-nvidia.exe")}};
+    wn.executable = QStringLiteral("whiplash-nvidia.exe");
+    wn.buildNote = QStringLiteral("Whiplash (NVIDIA) is built from source on this PC. It needs Rust and the Visual Studio C++ build tools (installed if missing), "
+                                  "and cargo fetches its crates during the build; build times have not been measured yet.");
+    wn.launchArgs = {QStringLiteral("play"), QStringLiteral("{gameExe}"), QStringLiteral("{seriesS}")};
+    // VICTORY_HOME puts its F1 menu's file, its logs and the nvidia-sdk folder in the runner's own folder
+    wn.environment = {{QStringLiteral("VICTORY_HOME"), QStringLiteral("{runnerDir}")},
+                      {QStringLiteral("VICTORY_GAME_DIR"), QStringLiteral("{gameExeDir}")},
+                      {QStringLiteral("VICTORY_CACHE_DIR"), QStringLiteral("{runnerDir}/cache")},
+                      {QStringLiteral("VICTORY_DATA_DIR"), QStringLiteral("{runnerDir}/data")},
+                      {QStringLiteral("VICTORY_LOG"), QStringLiteral("warn")}};
+    wn.clearEnvironment = {QStringLiteral("VICTORY_CONFIG"), QStringLiteral("VICTORY_KEYS"), QStringLiteral("VICTORY_PRELOAD"), QStringLiteral("WHIPLASH_PRELOAD")};
+    const auto toggle = [&set](const char* key, const char* label, const char* description, bool on, const char* name, const char* onValue, const char* offValue) {
+        return RunnerSpec::Option{QLatin1String(key), QLatin1String(label), QLatin1String(description), on, {}, set(name, onValue), set(name, offValue)};
+    };
+    wn.options = {toggle("fullscreen", "Borderless fullscreen", "A borderless window that covers the display (VICTORY_FULLSCREEN). Off in Whiplash.", false, "FULLSCREEN", "1", ""),
+                  toggle("bvh", "Full ray-tracing BVH", "Builds the game's whole ray-tracing structure (VICTORY_BVH_BUILDER). Experimental: a few frames a second for now.", false,
+                         "BVH_BUILDER", "1", ""),
+                  toggle("reflections", "Reflection fallback", "Approximate specular reflections where the title would trace rays (VICTORY_AMBIENT_SPECULAR).", true,
+                         "AMBIENT_SPECULAR", "1", ""),
+                  toggle("water", "Water lighting", "The water's own tiled lighting passes (VICTORY_WATER_LIGHT). Off leaves them out.", true, "WATER_LIGHT", "", "0"),
+                  toggle("skipHaze", "Skip heat haze and decal defrag", "Leaves out two effects that are expensive for now (VICTORY_LEAVE_OUT). On in Whiplash: faster.", true,
+                         "LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298", ""),
+                  toggle("fpsCounter", "FPS counter", "The frame rate in the top-left corner (VICTORY_FPS_LINE).", true, "FPS_LINE", "1", "0"),
+                  toggle("mouseCapture", "Lock cursor to window", "Confines the mouse cursor to the game window (VICTORY_MOUSE_CAPTURE).", false, "MOUSE_CAPTURE", "1", ""),
+                  toggle("englishKeys", "Force English keyboard layout", "Types with the English layout whatever the Windows input language is (VICTORY_IME_ENGLISH).", false,
+                         "IME_ENGLISH", "1", "")};
+    wn.settings = {{QStringLiteral("fps"), QStringLiteral("Frame rate cap"),
+                    QStringLiteral("VICTORY_FRAME_INTERVAL_US: the rate frames begin at, over the F1 menu's FPS limit. 30 is the console's own."),
+                    {QStringLiteral("Default (the F1 menu's)"), QStringLiteral("30"), QStringLiteral("60"), QStringLiteral("120")},
+                    {QString(), QStringLiteral("33333"), QStringLiteral("16667"), QStringLiteral("8333")},
+                    {}, {QStringLiteral("--set"), QStringLiteral("VICTORY_FRAME_INTERVAL_US={value}")}},
+                   {QStringLiteral("ambient"), QStringLiteral("Ambient light fallback"),
+                    QStringLiteral("VICTORY_AMBIENT: an approximate ambient light where the title would trace rays; the number is its strength. Default is 0.8."),
+                    {QStringLiteral("Default (0.8)"), QStringLiteral("Brighter (1.0)"), QStringLiteral("Dimmer (0.5)"), QStringLiteral("Off")},
+                    {QString(), QStringLiteral("1"), QStringLiteral("0.5"), QStringLiteral("0")},
+                    {}, {QStringLiteral("--set"), QStringLiteral("VICTORY_AMBIENT={value}")}},
+                   {QStringLiteral("fog"), QStringLiteral("Fog brightness clamp"),
+                    QStringLiteral("VICTORY_AMBIENT_AIR: how bright volumetric fog may get with the ambient fallback. Default is 1.5."),
+                    {QStringLiteral("Default (1.5)"), QStringLiteral("1"), QStringLiteral("2")},
+                    {QString(), QStringLiteral("1"), QStringLiteral("2")},
+                    {}, {QStringLiteral("--set"), QStringLiteral("VICTORY_AMBIENT_AIR={value}")}},
+                   {QStringLiteral("dlssPreset"), QStringLiteral("DLSS model preset"),
+                    QStringLiteral("VICTORY_DLSS_PRESET: which DLSS model runs while DLSS is on in the F1 menu. Default lets the installed DLSS choose."),
+                    {QStringLiteral("Default (DLSS's)"), QStringLiteral("K"), QStringLiteral("J"), QStringLiteral("M"), QStringLiteral("L")},
+                    {QString(), QStringLiteral("k"), QStringLiteral("j"), QStringLiteral("m"), QStringLiteral("l")},
+                    {}, {QStringLiteral("--set"), QStringLiteral("VICTORY_DLSS_PRESET={value}")}}};
+    wn.precache = whiplashPrecache(wn.name);
+    wn.precacheMethod = QStringLiteral("Shaders + warm --used");
+    wn.precacheNote = QStringLiteral("Translates every shader in the game, then builds the pipelines earlier runs recorded (it records them while playing).");
+    wn.cacheDir = QStringLiteral("{runnerDir}/cache");
+    wn.stop = RunnerSpec::Stop::CloseWindow;
+    wn.stopGraceMs = 10000;
+    wn.embed = RunnerSpec::Embed::Docked;
+    list << wn;
 
     return list;
 }

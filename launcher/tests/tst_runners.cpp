@@ -9,6 +9,7 @@
 #include "RunnerManager.h"
 
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -19,6 +20,7 @@
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTimeZone>
 #include <QUrl>
 
 #include <tuple>
@@ -55,6 +57,8 @@ private slots:
     void percyScarlett();
     void mandyAndVictoryLite();
     void foxhound();
+    void whiplash();
+    void whiplashSettings();
     void runnerRuntimeOnWindows10();
     void meshShaderFamilies();
     void portWatchLaunchContracts();
@@ -72,6 +76,8 @@ private slots:
     void aFailedDownloadIsRetried();
     void rejectsWrongHash();
     void buildsFromSource();
+    void buildsFromSourceArchive();
+    void refusesSourceArchiveWithWrongHash();
     void stepProgramsUseTheStepsPath();
     void locationPersistsAcrossRestarts();
     void moveKeepsTheInstall();
@@ -90,8 +96,12 @@ private:
     void ensureBuilt(RunnerManager& m, const QString& id);
     void resetLocations();
 
+    // a copy of a curated archive runner pointed at m_sourceZip, built with cmake -E copy
+    RunnerSpec archiveRunner(const QString& id, const QString& sha256) const;
+
     QTemporaryDir m_dir;
     QString m_zip;
+    QString m_sourceZip; // a source archive: README at its root, no top-level folder
     bool m_haveGit = false;
     QString m_commit;
     QString m_tree;
@@ -115,6 +125,24 @@ void TestRunners::initTestCase()
 #else
     if (!QStandardPaths::findExecutable(QStringLiteral("unzip")).isEmpty())
         QVERIFY(run(QStringLiteral("python3"), {QStringLiteral("-c"), QStringLiteral("import shutil,sys; shutil.make_archive(sys.argv[1][:-4], 'zip', sys.argv[2], 'fake-1.0')"), m_zip, m_dir.filePath(QStringLiteral("pkg"))}, m_dir.path()));
+#endif
+
+    // a source archive as the Whiplash mirror publishes one: the tree's files at the top
+    const QString archiveTree = m_dir.filePath(QStringLiteral("archive-src"));
+    QVERIFY(QDir().mkpath(archiveTree));
+    {
+        QFile f(QDir(archiveTree).filePath(QStringLiteral("README")));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("runner source from an archive\n");
+        f.flush();
+        QVERIFY(f.setFileTime(QDateTime(QDate(2020, 1, 1), QTime(0, 0), QTimeZone::utc()), QFileDevice::FileModificationTime));
+    }
+    m_sourceZip = m_dir.filePath(QStringLiteral("whiplash-amd-source.zip"));
+#ifdef Q_OS_WIN
+    QVERIFY(run(QStringLiteral("tar"), {QStringLiteral("-a"), QStringLiteral("-c"), QStringLiteral("-f"), m_sourceZip, QStringLiteral("README")}, archiveTree));
+#else
+    if (!QStandardPaths::findExecutable(QStringLiteral("unzip")).isEmpty())
+        QVERIFY(run(QStringLiteral("python3"), {QStringLiteral("-c"), QStringLiteral("import shutil,sys; shutil.make_archive(sys.argv[1][:-4], 'zip', sys.argv[2])"), m_sourceZip, archiveTree}, m_dir.path()));
 #endif
 
     // a source repository with one commit
@@ -173,7 +201,7 @@ void TestRunners::initTestCase()
                                                                 {QStringLiteral("url"), QUrl::fromLocalFile(m_zip).toString()},
                                                                 {QStringLiteral("executable"), QStringLiteral("native/engine")}});
     feed.insert(QStringLiteral("percyscarlett"), QJsonObject{{QStringLiteral("keep"), true}});
-    for (const char* id : {"victory-nvidia", "xvalkyrie", "openscarlett", "mandy", "victory-lite", "foxhound"})
+    for (const char* id : {"victory-nvidia", "xvalkyrie", "openscarlett", "mandy", "victory-lite", "foxhound", "whiplash-amd", "whiplash-nvidia"})
         feed.insert(QLatin1String(id), QJsonObject{{QStringLiteral("keep"), true}});
     feed.insert(QStringLiteral("victory-dexnom"), QJsonObject{{QStringLiteral("commit"), m_commit.isEmpty() ? QString(40, QLatin1Char('0')) : m_commit},
                                                                {QStringLiteral("repo"), QUrl::fromLocalFile(repo).toString()},
@@ -199,7 +227,7 @@ void TestRunners::initTestCase()
 void TestRunners::curatedList()
 {
     const QList<RunnerSpec>& list = Runners::curated();
-    QCOMPARE(list.size(), 12);
+    QCOMPARE(list.size(), 14);
     QCOMPARE(list.first().id, QStringLiteral("xsemu"));
     QVERIFY(Runners::xsemu().isBuiltIn());
     for (const RunnerSpec& r : list) {
@@ -513,6 +541,172 @@ void TestRunners::foxhound()
     QCOMPARE(f->precache.last().needs, QStringList{QStringLiteral("{cacheDir}/pipelines/known-pipelines.bin")});
     QCOMPARE(f->stop, RunnerSpec::Stop::SysCommandClose);
     QCOMPARE(f->embed, RunnerSpec::Embed::Docked);
+}
+
+// The Whiplash team's two forks have no Git home: each is a source archive on the mirror, pinned by
+// its SHA-256, built with cargo in the archive's root, and never a prebuilt program.
+void TestRunners::whiplash()
+{
+    const QString gameExe = QStringLiteral("C:/Games/My Dump/game_scarlett_master.exe");
+    for (const auto& [id, exe, vendor] : QList<std::tuple<QString, QString, RunnerSpec::Vendor>>{
+             {QStringLiteral("whiplash-amd"), QStringLiteral("victory.exe"), RunnerSpec::Vendor::Amd},
+             {QStringLiteral("whiplash-nvidia"), QStringLiteral("whiplash-nvidia.exe"), RunnerSpec::Vendor::Nvidia}}) {
+        const RunnerSpec* w = Runners::find(id);
+        QVERIFY2(w, qPrintable(id));
+        QCOMPARE(w->install, RunnerSpec::Install::BuildFromSource);
+        QVERIFY(w->buildsFromArchive());
+        QVERIFY(w->commit.isEmpty() && w->repo.isEmpty() && w->remotes.isEmpty() && w->fetches.isEmpty());
+        QCOMPARE(w->author, QStringLiteral("the Whiplash team"));
+        QCOMPARE(w->licence, QStringLiteral("GPL-3.0-or-later"));
+        QCOMPARE(w->recommendFor, vendor);
+        QVERIFY(w->isPinned());
+        QVERIFY(!w->releaseTag.isEmpty());
+        QCOMPARE(w->pinnedVersion(), w->releaseTag);
+        QCOMPARE(w->downloadUrl(), QStringLiteral("https://files.zortos.me/whiplash/%1/%2").arg(w->releaseTag, w->assetName));
+        QCOMPARE(w->sourceLabel(), QStringLiteral("files.zortos.me/whiplash/%1/%2").arg(w->releaseTag, w->assetName));
+        QVERIFY(w->assetName.endsWith(QLatin1String("-source.zip")));
+        QCOMPARE(w->assetSha256.size(), 64);
+        QCOMPARE(w->assetSha256, w->assetSha256.toLower());
+        // built here: Rust and the C++ build tools, no Git (there is no repository to clone)
+        QCOMPARE(w->requiredTools(), (QStringList{QStringLiteral("msvc"), QStringLiteral("rust")}));
+        QCOMPARE(w->buildSteps, (QList<QStringList>{{QStringLiteral("cargo"), QStringLiteral("build"), QStringLiteral("--locked"), QStringLiteral("--release"), QStringLiteral("-p"),
+                                                     QStringLiteral("victory"), QStringLiteral("--bins"), QStringLiteral("--target"), QStringLiteral("x86_64-pc-windows-msvc")}}));
+        QCOMPARE(w->artifacts, (QList<QPair<QString, QString>>{{QStringLiteral("x86_64-pc-windows-msvc/release/") + exe, exe}}));
+        QCOMPARE(w->executable, exe);
+        QVERIFY(w->fileSha256.isEmpty() && w->copyFiles.isEmpty());
+        QVERIFY(w->consoleOnly.isEmpty());
+        QCOMPARE(w->precache.size(), 2);
+        const auto tokens = w->tokens(QStringLiteral("/g"), gameExe, QStringLiteral("T"), QStringLiteral("anaconda"), 0);
+        QCOMPARE(RunnerSpec::expand(w->precache.first().args, tokens), (QStringList{QStringLiteral("shaders"), QDir::toNativeSeparators(QStringLiteral("/g"))}));
+        QCOMPARE(RunnerSpec::expand(w->precache.last().args, tokens), (QStringList{QStringLiteral("warm"), QStringLiteral("--used")}));
+        QCOMPARE(w->precache.last().needs, QStringList{QStringLiteral("{cacheDir}/pipelines/known-pipelines.bin")});
+        QStringList env;
+        for (const auto& [key, value] : w->environment)
+            env << key + QLatin1Char('=') + QDir::fromNativeSeparators(RunnerSpec::expand(value, tokens));
+        QVERIFY2(env.contains(QStringLiteral("VICTORY_GAME_DIR=") + QFileInfo(gameExe).absolutePath()), qPrintable(env.join(QLatin1Char(' '))));
+        QVERIFY2(env.contains(QStringLiteral("VICTORY_DATA_DIR=") + Paths::runnerDir(id) + QStringLiteral("/data")), qPrintable(env.join(QLatin1Char(' '))));
+        QVERIFY2(env.contains(QStringLiteral("VICTORY_LOG=warn")), qPrintable(env.join(QLatin1Char(' '))));
+        QVERIFY(w->clearEnvironment.contains(QStringLiteral("VICTORY_KEYS")));
+    }
+
+    // AMD: victory.exe run, the game's console, its launcher's Team default switch set
+    const RunnerSpec* amd = Runners::find(QStringLiteral("whiplash-amd"));
+    QCOMPARE(RunnerSpec::expand(amd->launchArgs, amd->tokens(QStringLiteral("/g"), gameExe, QStringLiteral("T"), QStringLiteral("lockhart"), 0)),
+             (QStringList{QStringLiteral("run"), QDir::toNativeSeparators(gameExe), QStringLiteral("--console"), QStringLiteral("series-s"), QStringLiteral("--execute")}));
+    QCOMPARE(RunnerSpec::expand(amd->launchArgs, amd->tokens(QStringLiteral("/g"), gameExe, QStringLiteral("T"), QStringLiteral("anaconda"), 0)).at(3), QStringLiteral("series-x"));
+    QHash<QString, QString> team;
+    for (const auto& [key, value] : amd->environment)
+        team.insert(key, value);
+    for (const auto& [key, value] : QList<QPair<QString, QString>>{{QStringLiteral("VICTORY_RELAY"), QStringLiteral("2")}, {QStringLiteral("VICTORY_THIN"), QStringLiteral("1")},
+                                                                   {QStringLiteral("VICTORY_JOIN_PARTS"), QStringLiteral("8")}, {QStringLiteral("VICTORY_UPLOAD_AHEAD"), QStringLiteral("1")},
+                                                                   {QStringLiteral("VICTORY_TITLE_PRIORITIES"), QStringLiteral("0")}, {QStringLiteral("VICTORY_SHOW_AFTER"), QStringLiteral("1")}})
+        QCOMPARE(team.value(key), value);
+    QVERIFY(!team.contains(QStringLiteral("VICTORY_AMBIENT")) && !team.contains(QStringLiteral("VICTORY_BVH_BUILDER"))); // switches, below
+
+    // NVIDIA: whiplash-nvidia.exe play; --series-s only for a game set to Series S
+    const RunnerSpec* nv = Runners::find(QStringLiteral("whiplash-nvidia"));
+    QCOMPARE(RunnerSpec::expand(nv->launchArgs, nv->tokens(QStringLiteral("/g"), gameExe, QStringLiteral("T"), QStringLiteral("lockhart"), 0)),
+             (QStringList{QStringLiteral("play"), QDir::toNativeSeparators(gameExe), QStringLiteral("--series-s")}));
+    QCOMPARE(RunnerSpec::expand(nv->launchArgs, nv->tokens(QStringLiteral("/g"), gameExe, QStringLiteral("T"), QStringLiteral("anaconda"), 0)),
+             (QStringList{QStringLiteral("play"), QDir::toNativeSeparators(gameExe)}));
+    QVERIFY(nv->environment.contains(qMakePair(QStringLiteral("VICTORY_HOME"), QStringLiteral("{runnerDir}"))));
+}
+
+// Every Whiplash switch reaches the runtime the way it reads it: environment for victory.exe, --set
+// for whiplash-nvidia.exe play (which clears every other VICTORY_* variable it starts with).
+void TestRunners::whiplashSettings()
+{
+    const QString gameExe = QStringLiteral("C:/g/game_scarlett_master.exe");
+    const RunnerSpec* amd = Runners::find(QStringLiteral("whiplash-amd"));
+    const auto amdTokens = amd->tokens(QStringLiteral("C:/g"), gameExe, QStringLiteral("T"), QStringLiteral("anaconda"), 0);
+    QStringList keys;
+    for (const RunnerSpec::Option& o : amd->options) {
+        keys << o.key;
+        QVERIFY2(!o.description.isEmpty() && !o.environment.isEmpty(), qPrintable(o.key));
+        QVERIFY2(o.arguments.isEmpty() && o.offArguments.isEmpty(), qPrintable(o.key)); // victory.exe run reads its environment
+    }
+    QCOMPARE(keys, (QStringList{QStringLiteral("rayTracing"), QStringLiteral("ambient"), QStringLiteral("safeMode"), QStringLiteral("recordPipelines")}));
+    // Whiplash's defaults: ray tracing and the ambient light on, safe mode and pipeline recording off
+    const QProcessEnvironment defaults = amd->processEnvironment(amdTokens, {}, false);
+    QCOMPARE(defaults.value(QStringLiteral("VICTORY_BVH_BUILDER")), QStringLiteral("1"));
+    QCOMPARE(defaults.value(QStringLiteral("VICTORY_AMBIENT")), QStringLiteral("0.8"));
+    QCOMPARE(defaults.value(QStringLiteral("VICTORY_THIN")), QStringLiteral("1"));
+    QVERIFY(!defaults.contains(QStringLiteral("VICTORY_PIPELINE_BOOK")));
+    QVERIFY(!defaults.contains(QStringLiteral("VICTORY_UNDER_WIDE")));
+    QVERIFY(!defaults.contains(QStringLiteral("VICTORY_OUTPUT")));
+    // a toggle off leaves its variable out, also when the launcher's own environment had it
+    qputenv("VICTORY_BVH_BUILDER", "1");
+    const QProcessEnvironment changed = amd->processEnvironment(
+        amdTokens, {{QStringLiteral("rayTracing"), false}, {QStringLiteral("ambient"), false}, {QStringLiteral("safeMode"), true}, {QStringLiteral("recordPipelines"), true}}, false,
+        {{QStringLiteral("output"), QStringLiteral("1920x1080")}, {QStringLiteral("renderScale"), QStringLiteral("1.0")}, {QStringLiteral("log"), QStringLiteral("info")}});
+    qunsetenv("VICTORY_BVH_BUILDER");
+    QVERIFY(!changed.contains(QStringLiteral("VICTORY_BVH_BUILDER")));
+    QVERIFY(!changed.contains(QStringLiteral("VICTORY_AMBIENT")));
+    QCOMPARE(changed.value(QStringLiteral("VICTORY_PIPELINE_BOOK")), QStringLiteral("1"));
+    // safe mode is play.ps1 -Safe: its two switches off, and the three newer paths at their off values
+    QCOMPARE(changed.value(QStringLiteral("VICTORY_UNDER_WIDE")), QStringLiteral("0"));
+    QCOMPARE(changed.value(QStringLiteral("VICTORY_LAND_ECHO")), QStringLiteral("0"));
+    QCOMPARE(changed.value(QStringLiteral("VICTORY_THIN")), QStringLiteral("0"));
+    QCOMPARE(changed.value(QStringLiteral("VICTORY_JOIN_PARTS")), QStringLiteral("1"));
+    QCOMPARE(changed.value(QStringLiteral("VICTORY_UPLOAD_AHEAD")), QStringLiteral("0"));
+    // its Resolution list is these two together: 1080p native
+    QCOMPARE(changed.value(QStringLiteral("VICTORY_OUTPUT")), QStringLiteral("1920x1080"));
+    QCOMPARE(changed.value(QStringLiteral("VICTORY_RENDER_SCALE")), QStringLiteral("1.0"));
+    QCOMPARE(changed.value(QStringLiteral("VICTORY_LOG")), QStringLiteral("info"));
+    // nothing an AMD switch sets is an argument
+    QCOMPARE(amd->runArguments(amdTokens, {{QStringLiteral("safeMode"), true}}, {{QStringLiteral("output"), QStringLiteral("1920x1080")}}),
+             RunnerSpec::expand(amd->launchArgs, amdTokens));
+    for (const RunnerSpec::Setting& setting : amd->settings) {
+        QCOMPARE(setting.values.first(), QString());
+        QCOMPARE(setting.labels.size(), setting.values.size());
+        QVERIFY(!setting.variable.isEmpty() && !setting.description.isEmpty());
+    }
+
+    const RunnerSpec* nv = Runners::find(QStringLiteral("whiplash-nvidia"));
+    const auto nvTokens = nv->tokens(QStringLiteral("C:/g"), gameExe, QStringLiteral("T"), QStringLiteral("anaconda"), 0);
+    // every NVIDIA switch is an argument both ways, since play keeps none of the environment's
+    for (const RunnerSpec::Option& o : nv->options) {
+        QVERIFY2(o.environment.isEmpty(), qPrintable(o.key));
+        QCOMPARE(o.arguments.size(), 2);
+        QCOMPARE(o.offArguments.size(), 2);
+        QCOMPARE(o.arguments.first(), QStringLiteral("--set"));
+        QCOMPARE(o.arguments.last().section(QLatin1Char('='), 0, 0), o.offArguments.last().section(QLatin1Char('='), 0, 0));
+    }
+    for (const RunnerSpec::Setting& setting : nv->settings) {
+        QVERIFY2(setting.variable.isEmpty(), qPrintable(setting.key));
+        QCOMPARE(setting.arguments.first(), QStringLiteral("--set"));
+        QCOMPARE(setting.values.first(), QString());
+        QCOMPARE(setting.labels.size(), setting.values.size());
+    }
+    const auto at = [](const QStringList& args, const QString& name) {
+        QString value = QStringLiteral("(absent)");
+        for (int i = 0; i + 1 < args.size(); ++i) {
+            if (args[i] == QLatin1String("--set") && args[i + 1].startsWith(name + QLatin1Char('=')))
+                value = args[i + 1].mid(name.size() + 1);
+        }
+        return value;
+    };
+    // the defaults are its F1 menu's first values
+    const QStringList plain = nv->runArguments(nvTokens, {}, {});
+    QCOMPARE(plain.mid(0, 2), (QStringList{QStringLiteral("play"), QDir::toNativeSeparators(gameExe)}));
+    QCOMPARE(at(plain, QStringLiteral("VICTORY_FULLSCREEN")), QString());
+    QCOMPARE(at(plain, QStringLiteral("VICTORY_BVH_BUILDER")), QString());
+    QCOMPARE(at(plain, QStringLiteral("VICTORY_AMBIENT_SPECULAR")), QStringLiteral("1"));
+    QCOMPARE(at(plain, QStringLiteral("VICTORY_WATER_LIGHT")), QString());
+    QCOMPARE(at(plain, QStringLiteral("VICTORY_LEAVE_OUT")), QStringLiteral("02384a60fda6f2d0,731a39171b568298"));
+    QCOMPARE(at(plain, QStringLiteral("VICTORY_FPS_LINE")), QStringLiteral("1"));
+    QCOMPARE(at(plain, QStringLiteral("VICTORY_FRAME_INTERVAL_US")), QStringLiteral("(absent)")); // Default: the F1 menu's limit
+    const QStringList chosen = nv->runArguments(nvTokens, {{QStringLiteral("fullscreen"), true}, {QStringLiteral("water"), false}, {QStringLiteral("fpsCounter"), false}},
+                                                {{QStringLiteral("fps"), QStringLiteral("16667")}, {QStringLiteral("ambient"), QStringLiteral("0")},
+                                                 {QStringLiteral("dlssPreset"), QStringLiteral("not one it declares")}});
+    QCOMPARE(at(chosen, QStringLiteral("VICTORY_FULLSCREEN")), QStringLiteral("1"));
+    QCOMPARE(at(chosen, QStringLiteral("VICTORY_WATER_LIGHT")), QStringLiteral("0"));
+    QCOMPARE(at(chosen, QStringLiteral("VICTORY_FPS_LINE")), QStringLiteral("0"));
+    QCOMPARE(at(chosen, QStringLiteral("VICTORY_FRAME_INTERVAL_US")), QStringLiteral("16667"));
+    QCOMPARE(at(chosen, QStringLiteral("VICTORY_AMBIENT")), QStringLiteral("0"));
+    QCOMPARE(at(chosen, QStringLiteral("VICTORY_DLSS_PRESET")), QStringLiteral("(absent)"));
+    // its pre-cache keeps its own arguments: no switch reaches a shaders or warm step
+    QCOMPARE(RunnerSpec::expand(nv->precache.last().args, nvTokens), (QStringList{QStringLiteral("warm"), QStringLiteral("--used")}));
 }
 
 // The Direct3D 12 runtime Windows 10 does not have: the gate that refuses to start a runner until the
@@ -997,6 +1191,71 @@ void TestRunners::buildsFromSource()
     QCOMPARE(s.installedVersion, m_commit.left(7));
     QCOMPARE(QDir::cleanPath(QFileInfo(s.executable).absolutePath()), QDir::cleanPath(Runners::find(id)->installDir()));
     QVERIFY(QFileInfo(s.executable).size() > 0);
+}
+
+RunnerSpec TestRunners::archiveRunner(const QString& id, const QString& sha256) const
+{
+    RunnerSpec spec = *Runners::find(id);
+    spec.assetUrl = QUrl::fromLocalFile(m_sourceZip).toString();
+    spec.assetSha256 = sha256;
+    spec.toolchains.clear();
+    spec.buildSteps = {{QStringLiteral("cmake"), QStringLiteral("-E"), QStringLiteral("copy"), QStringLiteral("README"), QStringLiteral("{targetDir}/runner.txt")}};
+    spec.artifacts = {{QStringLiteral("runner.txt"), QStringLiteral("runner.txt")}};
+    spec.executable = QStringLiteral("runner.txt");
+    return spec;
+}
+
+// A source archive is downloaded, checked against its SHA-256, unpacked afresh and built in its root.
+void TestRunners::buildsFromSourceArchive()
+{
+    if (!QFileInfo::exists(m_sourceZip))
+        QSKIP("no zip tool on this machine");
+    const RunnerSpec spec = archiveRunner(QStringLiteral("whiplash-amd"), sha256(m_sourceZip));
+    // a file a previous build left in the source folder does not survive the next unpack
+    QVERIFY(QDir().mkpath(spec.checkoutDir()));
+    QFile stale(QDir(spec.checkoutDir()).filePath(QStringLiteral("stale.rs")));
+    QVERIFY(stale.open(QIODevice::WriteOnly));
+    stale.close();
+    RunnerInstall install(spec);
+    QSignalSpy done(&install, &RunnerInstall::finished);
+    install.start();
+    QVERIFY(done.wait(60000));
+    QVERIFY2(done.first().at(0).toBool(), qPrintable(done.first().at(1).toString()));
+    const QFileInfo readme(QDir(spec.checkoutDir()).filePath(QStringLiteral("README")));
+    QVERIFY(readme.exists());
+    // dated when unpacked, not 2020 as in the archive, so cargo rebuilds an older archive's crates
+    QVERIFY(readme.lastModified().secsTo(QDateTime::currentDateTime()) < 3600);
+    QVERIFY(!QFileInfo::exists(stale.fileName()));
+    QFile built(QDir(spec.installDir()).filePath(QStringLiteral("runner.txt")));
+    QVERIFY(built.open(QIODevice::ReadOnly));
+    QCOMPARE(built.readAll(), QByteArray("runner source from an archive\n"));
+    RunnerManager m;
+    QCOMPARE(m.status(spec.id).installedVersion, spec.pinnedVersion());
+}
+
+// An archive whose bytes are not the pinned ones is deleted before anything is unpacked or built.
+void TestRunners::refusesSourceArchiveWithWrongHash()
+{
+    if (!QFileInfo::exists(m_sourceZip))
+        QSKIP("no zip tool on this machine");
+    const RunnerSpec spec = archiveRunner(QStringLiteral("whiplash-nvidia"), QString(64, QLatin1Char('b')));
+    RunnerInstall install(spec);
+    QSignalSpy done(&install, &RunnerInstall::finished);
+    install.start();
+    QVERIFY(done.wait(30000));
+    QVERIFY(!done.first().at(0).toBool());
+    QVERIFY2(done.first().at(1).toString().contains(QStringLiteral("SHA-256")), qPrintable(done.first().at(1).toString()));
+    QVERIFY(!QFileInfo::exists(QDir(spec.dataDir()).filePath(QStringLiteral("download/") + spec.assetName)));
+    QVERIFY(!QFileInfo::exists(QDir(spec.dataDir()).filePath(QStringLiteral("download/") + spec.assetName + QStringLiteral(".part"))));
+    QVERIFY(!QFileInfo::exists(QDir(spec.checkoutDir()).filePath(QStringLiteral("README"))));
+    QVERIFY(!QFileInfo::exists(QDir(spec.targetDir()).filePath(QStringLiteral("runner.txt"))));
+    QVERIFY(!QFileInfo::exists(spec.installDir()));
+    QFile log(RunnerInstall::logPath(spec.id));
+    QVERIFY(log.open(QIODevice::ReadOnly));
+    const QString text = QString::fromUtf8(log.readAll());
+    QCOMPARE(text.count(QStringLiteral("GET ")), 1);
+    QVERIFY2(!text.contains(QStringLiteral("== Unpacking")) && !text.contains(QStringLiteral("== Building")), qPrintable(text));
+    QCOMPARE(RunnerManager().status(spec.id).state, RunnerManager::State::Failed);
 }
 
 void TestRunners::fetchFallsBackAndChecksIds()
