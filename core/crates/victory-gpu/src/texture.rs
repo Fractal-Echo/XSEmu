@@ -1155,7 +1155,6 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let Some(staging) = staging(resource, &copy, first) else {
         return;
     };
-    crate::stream::uploaded(staging.read as usize);
     UPLOAD_STAGED.set(true);
     use std::sync::atomic::Ordering::Relaxed;
     let baking = BAKING.get();
@@ -1486,6 +1485,10 @@ fn record_upload(
 ) {
     use std::sync::atomic::Ordering::Relaxed;
     const COPY_DEST: u32 = 0x400;
+    // Here, and only here, is an upload recorded: the skips above (a texture
+    // already on the card and clean, a movie plane, a deferred prelude) are
+    // not uploads and are not counted.
+    crate::stream::uploaded(staging.read as usize);
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
     if !staging.uploaded.load(Relaxed) && crate::pool::is_pooled(texture) {

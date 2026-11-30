@@ -1692,9 +1692,10 @@ impl Note {
 
     fn submitted(&mut self, request: &Request, early: bool) {
         self.early = early;
-        if trace() > 0 || stream_log::on() || stuck::on() {
-            self.submitted = Some(std::time::Instant::now());
-        }
+        // Always: the stream's ledger (`victory_gpu::stream`) measures a
+        // request's wait for a worker from this, and it is on in every run
+        // that prints the ledger, not only in the traces.
+        self.submitted = Some(std::time::Instant::now());
         if trace() > 0 {
             self.at_submit = list_hash(request);
         }
