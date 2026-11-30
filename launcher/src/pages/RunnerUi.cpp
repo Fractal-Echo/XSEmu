@@ -28,12 +28,14 @@ namespace RunnerUi {
 
 QString owner(const RunnerSpec& spec)
 {
-    return spec.isBuiltIn() ? QStringLiteral("built in") : QStringLiteral("by %1").arg(spec.repo.section(QLatin1Char('/'), 0, 0));
+    if (spec.isBuiltIn())
+        return QStringLiteral("built in");
+    return QStringLiteral("by %1").arg(spec.author.isEmpty() ? spec.repo.section(QLatin1Char('/'), 0, 0) : spec.author);
 }
 
 QString repoLine(const RunnerSpec& spec, const QString& latest)
 {
-    QStringList parts{QStringLiteral("github.com/%1").arg(spec.repo)};
+    QStringList parts{spec.sourceLabel()};
     if (spec.isBuiltIn())
         parts << QStringLiteral("launcher %1").arg(QStringLiteral(XSEMU_VERSION));
     else if (!spec.pinnedVersion().isEmpty()) {
@@ -51,6 +53,8 @@ QString provenance(const RunnerSpec& spec)
 {
     if (spec.custom)
         return QStringLiteral("User-added source. The pinned commit has not been reviewed by XSEmu.");
+    if (spec.buildsFromArchive())
+        return QStringLiteral("Community build, pinned source archive checked against its SHA-256. Built from source on this PC.");
     if (spec.install == RunnerSpec::Install::BuildFromSource)
         return QStringLiteral("Community build, pinned version. Built from source on this PC.");
     return QStringLiteral("Community build, pinned release, checked against its SHA-256.");
@@ -222,7 +226,8 @@ void confirmInstall(QWidget* window, Services& s, const QString& runnerId, std::
     auto* lead = new Label(spec->custom ? QStringLiteral("This project and its dependencies can run code during the build. Continue only if you trust the pinned source.")
                                        : build ? (newer ? QStringLiteral("XSEmu Launcher fetches the newer source and builds it on this PC; the copy you have keeps working until that finishes.")
                                                : repair ? QStringLiteral("XSEmu Launcher builds the version you have again on this PC; what is left of it keeps working until that finishes.")
-                                                        : QStringLiteral("XSEmu Launcher downloads the pinned source and builds it on this PC."))
+                                                        : spec->buildsFromArchive() ? QStringLiteral("XSEmu Launcher downloads the pinned source archive, checks it against its SHA-256 and only then builds it on this PC.")
+                                                                             : QStringLiteral("XSEmu Launcher downloads the pinned source and builds it on this PC."))
                                                : (newer ? QStringLiteral("XSEmu Launcher downloads the newer release and checks it before it replaces the copy you have.")
                                                   : repair ? QStringLiteral("XSEmu Launcher downloads the version you have again and checks it before it replaces what is left.")
                                                            : QStringLiteral("XSEmu Launcher downloads the pinned release and checks it against its SHA-256 before anything runs.")),
@@ -236,9 +241,9 @@ void confirmInstall(QWidget* window, Services& s, const QString& runnerId, std::
     g->setContentsMargins(14, 12, 14, 12);
     g->setHorizontalSpacing(16);
     g->setVerticalSpacing(8);
-    QList<QPair<QString, QString>> rows{{QStringLiteral("Source"), QStringLiteral("github.com/%1").arg(spec->repo)},
-                                        {build ? (newer ? QStringLiteral("New commit") : repair ? QStringLiteral("Installed commit") : QStringLiteral("Pinned commit"))
-                                               : (newer ? QStringLiteral("New release") : repair ? QStringLiteral("Installed release") : QStringLiteral("Pinned release")),
+    QList<QPair<QString, QString>> rows{{QStringLiteral("Source"), spec->sourceLabel()},
+                                        {QStringLiteral("%1 %2").arg(newer ? QStringLiteral("New") : repair ? QStringLiteral("Installed") : QStringLiteral("Pinned"),
+                                                                     spec->buildsFromArchive() ? QStringLiteral("source") : build ? QStringLiteral("commit") : QStringLiteral("release")),
                                          target},
                                         {QStringLiteral("Licence"), spec->custom ? QStringLiteral("See the source repository") : spec->licence}};
     if (build)
@@ -491,7 +496,7 @@ void confirmVersion(QWidget* window, Services& s, const QString& runnerId, const
     g->setContentsMargins(14, 12, 14, 12);
     g->setHorizontalSpacing(16);
     g->setVerticalSpacing(8);
-    const QList<QPair<QString, QString>> rows{{QStringLiteral("Source"), QStringLiteral("github.com/%1").arg(spec.repo)},
+    const QList<QPair<QString, QString>> rows{{QStringLiteral("Source"), spec.sourceLabel()},
                                               {QStringLiteral("Version"), label},
                                               {QStringLiteral("Integrity"), build ? QStringLiteral("The commit id is its own check")
                                                                                   : version.verified() ? QStringLiteral("Verified \u00B7 the release publishes its SHA-256")
@@ -730,7 +735,7 @@ void confirmRemoveCustomRunner(QWidget* window, Services& s, const QString& runn
         v->setTextInteractionFlags(Qt::TextSelectableByMouse);
         g->addWidget(v, row, 1, Qt::AlignRight);
     };
-    addRow(0, QStringLiteral("Source"), QStringLiteral("github.com/%1").arg(spec->repo));
+    addRow(0, QStringLiteral("Source"), spec->sourceLabel());
     addRow(1, QStringLiteral("Installed"), s.runners.status(id).installedVersion.left(7));
     d->body()->addWidget(table);
     auto* cancel = new Button(QStringLiteral("Cancel"), Button::Variant::Secondary, Button::Size::Small);

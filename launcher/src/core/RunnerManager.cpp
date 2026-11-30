@@ -464,7 +464,8 @@ RunnerManager::Target RunnerManager::target(const RunnerSpec& spec, const QStrin
         return want;
     }
     const RunnerUpdate::Entry entry = m_updates->entry(spec.id);
-    if (spec.install == RunnerSpec::Install::BuildFromSource) {
+    // a source archive is versioned like a release: a newer pin is offered, nothing else
+    if (spec.install == RunnerSpec::Install::BuildFromSource && !spec.buildsFromArchive()) {
         if (entry.kind == RunnerUpdate::Kind::Commit && !entry.commit.isEmpty()) {
             const bool current = entry.commit.startsWith(installed, Qt::CaseInsensitive) || installed.startsWith(entry.commit, Qt::CaseInsensitive);
             if (current)

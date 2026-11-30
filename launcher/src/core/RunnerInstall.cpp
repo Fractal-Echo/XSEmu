@@ -89,32 +89,46 @@ RunnerInstall::RunnerInstall(const RunnerSpec& spec, QObject* parent)
                 m_steps << Step{QStringLiteral("Setting up Rust"), [this] { ensureRust(); }};
         }
         const QString src = m_spec.checkoutDir();
-        m_steps << Step{QStringLiteral("Fetching the source"), [this, src] {
-                            QDir().mkpath(src);
-                            if (QFileInfo::exists(QDir(src).filePath(QStringLiteral(".git")))) {
-                                next();
-                                return;
-                            }
-                            runProcess({m_git, QStringLiteral("-c"), QStringLiteral("init.defaultBranch=main"), QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral(".")}, src, {});
-                        }};
-        m_steps << Step{QStringLiteral("Fetching the source"), [this, src] { fetchFrom(src, 0, {}); }};
-        if (spec.custom)
-            m_steps << Step{QStringLiteral("Cleaning the source checkout"), [this, src] {
-                                runProcess({m_git, QStringLiteral("clean"), QStringLiteral("-ffdx")}, src, {});
+        if (spec.buildsFromArchive()) {
+            // download() deletes an archive whose SHA-256 is not the pin and stops the install, so
+            // nothing is unpacked or built from it; the source is unpacked afresh for every build
+            const QString archive = QDir(m_dir).filePath(QStringLiteral("download/") + spec.assetName);
+            m_steps << Step{QStringLiteral("Fetching the source"), [this, archive] { download(m_spec.downloadUrl(), archive, m_spec.assetSha256); }};
+            m_steps << Step{QStringLiteral("Unpacking"), [this, archive, src] {
+                                if (!QDir(src).removeRecursively() || !QDir().mkpath(src)) {
+                                    fail(QStringLiteral("Could not clear the source folder for %1.").arg(m_spec.name));
+                                    return;
+                                }
+                                runProcess(unpackCommand(archive, src), m_dir, {});
                             }};
-        m_steps << Step{QStringLiteral("Fetching the source"), [this, src] {
-                            runProcess({m_git, QStringLiteral("checkout"), QStringLiteral("-q"), QStringLiteral("--force"), QStringLiteral("--detach"), m_spec.commit}, src, {}, [this, src](bool ok) {
-                                if (!ok) {
-                                    fail(QStringLiteral("git could not check out %1: %2").arg(m_spec.commit.left(7), m_lastLine.left(200)));
+        } else {
+            m_steps << Step{QStringLiteral("Fetching the source"), [this, src] {
+                                QDir().mkpath(src);
+                                if (QFileInfo::exists(QDir(src).filePath(QStringLiteral(".git")))) {
+                                    next();
                                     return;
                                 }
-                                if (const QString why = pinMismatch(src, QStringLiteral("HEAD")); !why.isEmpty()) {
-                                    fail(QStringLiteral("The checkout is not the pinned source: %1.").arg(why));
-                                    return;
-                                }
-                                next();
-                            });
-                        }};
+                                runProcess({m_git, QStringLiteral("-c"), QStringLiteral("init.defaultBranch=main"), QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral(".")}, src, {});
+                            }};
+            m_steps << Step{QStringLiteral("Fetching the source"), [this, src] { fetchFrom(src, 0, {}); }};
+            if (spec.custom)
+                m_steps << Step{QStringLiteral("Cleaning the source checkout"), [this, src] {
+                                    runProcess({m_git, QStringLiteral("clean"), QStringLiteral("-ffdx")}, src, {});
+                                }};
+            m_steps << Step{QStringLiteral("Fetching the source"), [this, src] {
+                                runProcess({m_git, QStringLiteral("checkout"), QStringLiteral("-q"), QStringLiteral("--force"), QStringLiteral("--detach"), m_spec.commit}, src, {}, [this, src](bool ok) {
+                                    if (!ok) {
+                                        fail(QStringLiteral("git could not check out %1: %2").arg(m_spec.commit.left(7), m_lastLine.left(200)));
+                                        return;
+                                    }
+                                    if (const QString why = pinMismatch(src, QStringLiteral("HEAD")); !why.isEmpty()) {
+                                        fail(QStringLiteral("The checkout is not the pinned source: %1.").arg(why));
+                                        return;
+                                    }
+                                    next();
+                                });
+                            }};
+        }
         for (const RunnerSpec::Fetch& fetch : spec.fetches)
             m_steps << Step{QStringLiteral("Fetching the source"), [this, src, fetch] { download(fetch.url, QDir(src).filePath(fetch.to), fetch.sha256); }};
         if (spec.custom)

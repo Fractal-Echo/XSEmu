@@ -31,7 +31,8 @@ struct RunnerSpec {
 
     QString id;
     QString name;            // "VIctory (7900 XTX)"
-    QString repo;            // "owner/name" on GitHub; empty for XSEmu
+    QString repo;            // "owner/name" on GitHub; empty for XSEmu and for a runner with no Git home
+    QString author;          // who makes it, when repo cannot say ("the Whiplash team"); empty: repo's owner
     QString badge;           // "AMD", "Vendor-neutral · tuned on RTX 5080"; empty: none
     Vendor recommendFor = Vendor::Any; // the GPU vendor the recommendation picks it for
     QString recommendWhy;    // why, as a clause: "it was tuned on an RTX 5080"
@@ -45,13 +46,15 @@ struct RunnerSpec {
     bool windowsOnly = false; // ships for Windows only
 
     Install install = Install::BuiltIn;
-    QString releaseTag;      // ReleaseAsset: the pinned tag
+    // ReleaseAsset, and BuildFromSource from a source archive (no commit: a runner with no Git home,
+    // whose source is mirrored as one archive per version, built in the archive's root)
+    QString releaseTag;      //   the pinned tag or version
     QString assetName;       //   its asset file name (zip, tar.gz or standalone exe)
-    QString assetSha256;     //   lowercase hex of the asset
-    QString assetUrl;        //   download URL; empty: the GitHub release URL (a feed may point elsewhere)
+    QString assetSha256;     //   lowercase hex of the asset; a download that does not match is deleted
+    QString assetUrl;        //   download URL, {tag} for releaseTag; empty: the GitHub release URL
     QList<QPair<QString, QString>> fileSha256; // files inside the unpacked asset that must match
     QList<QPair<QString, QString>> copyFiles;  // {from, to} inside the unpacked asset
-    QString commit;          // BuildFromSource: the pinned commit SHA
+    QString commit;          // BuildFromSource from Git: the pinned commit SHA
     QString tree;            //   its tree id, checked after the checkout; empty: the commit alone is checked
     QStringList remotes;     //   fetched from in order until one has the pin; empty: cloneUrl()
     QStringList toolchains;  //   bootstrapped first, in order: "git", "msvc" (VS C++ build tools), "rust"
@@ -72,17 +75,22 @@ struct RunnerSpec {
 
     // Tokens in arguments and environment: {gameDir} {gameExe} {gameExeDir} {titleId} {console}
     // ("series-s"/"series-x") {consoleType} ("lockhart"/"anaconda", as xcl.toml names them)
-    // {runnerDir} (runners\<id>) {installDir} {cacheDir} {jobs} {rtFlag} {hostHwnd}.
+    // {seriesS} ("--series-s" for a Series S, else nothing) {runnerDir} (runners\<id>) {installDir}
+    // {cacheDir} {jobs} {rtFlag} {hostHwnd}. An argument that comes out empty is left out.
     QStringList launchArgs;
     QList<QPair<QString, QString>> environment; // set for runs and pre-cache runs
     QStringList clearEnvironment; // never passed on from the launcher's own environment
-    // A switch on the runner's card that adds environment to its runs and pre-cache runs while on.
+    // A switch on the runner's card: while on it adds environment to its runs and pre-cache runs and
+    // arguments to its runs; while off it adds offArguments to its runs (for a program that keeps a
+    // choice of its own, which only an argument either way overrides).
     struct Option {
         QString key;         // "ambient", as AppSettings::runnerOptions keeps it
         QString label;       // "Author's ambient light"
         QString description; // one line under it
         bool on = false;     // the default
         QList<QPair<QString, QString>> environment;
+        QStringList arguments;
+        QStringList offArguments;
     };
     QList<Option> options;
     // A choice one title needs and the runner reads for that game's runs only, offered on Game
@@ -137,6 +145,7 @@ struct RunnerSpec {
     bool canOverlay = false;
 
     bool isBuiltIn() const { return install == Install::BuiltIn; }
+    bool buildsFromArchive() const { return install == Install::BuildFromSource && commit.isEmpty(); }
     bool pinsConsole() const { return !consoleOnly.isEmpty(); }
 
     bool supportsPrecache() const { return isBuiltIn() || !precache.isEmpty(); }
@@ -154,8 +163,9 @@ struct RunnerSpec {
     QString pinnedVersion() const;
     // True when the list pins something installable on this OS (a tag with asset and hash, or a commit).
     bool isPinned() const;
-    QString downloadUrl() const; // ReleaseAsset: the GitHub release download URL
-    QString cloneUrl() const;    // BuildFromSource: https://github.com/<repo>.git
+    QString downloadUrl() const; // the asset or source archive: assetUrl, else the GitHub release download URL
+    QString sourceLabel() const; // where it comes from, for people: "github.com/<repo>", or the archive's host and path
+    QString cloneUrl() const;    // BuildFromSource from Git: https://github.com/<repo>.git
     QStringList fetchUrls() const; // remotes, else {cloneUrl()}
     QString dataDir() const;     // runners\<id>: install record, app\, and the runner's own data
     QString installDir() const;  // runners\<id>\app (release) or runners\<id>\bin (built)
@@ -168,10 +178,12 @@ struct RunnerSpec {
     QString resolvedCacheDir() const;
     // The choice a game made among this runner's settings, or empty for the runner's own default.
     static QString settingValue(const Setting& setting, const QVariantMap& overrides);
-    // What the game's choices add to its runs: environment entries, and arguments after launchArgs.
-    // The pre-cache runs with the same environment but keeps its own arguments.
+    // What the game's choices add to its runs: environment entries. The pre-cache runs with the same
+    // environment but keeps its own arguments.
     QList<QPair<QString, QString>> settingEnvironment(const QVariantMap& overrides) const;
-    QStringList settingArguments(const QVariantMap& overrides, const QList<QPair<QString, QString>>& tokens) const;
+    // A run's arguments: launchArgs, then each option's (arguments while on, offArguments while off;
+    // choices from AppSettings::runnerOptions), then the game's settings', tokens filled in.
+    QStringList runArguments(const QList<QPair<QString, QString>>& tokens, const QHash<QString, bool>& choices, const QVariantMap& overrides) const;
     // The system environment less clearEnvironment, plus the spec's and that of each option on (choices
     // from AppSettings::runnerOptions, else its default), plus the game's settings (AppSettings::
     // gameOverrides), tokens filled in; creates the *_DIR folders it names.

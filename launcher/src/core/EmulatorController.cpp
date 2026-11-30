@@ -283,7 +283,8 @@ bool EmulatorController::startRunner(const RunnerSpec& spec, const Game& game, Q
     }
     auto* p = new ProcessTree(this);
     m_process = p;
-    p->setProcessEnvironment(spec.processEnvironment(tokens, m_settings.runnerOptions(spec.id), true, overrides));
+    const QHash<QString, bool> choices = m_settings.runnerOptions(spec.id);
+    p->setProcessEnvironment(spec.processEnvironment(tokens, choices, true, overrides));
     p->setWorkingDirectory(QFileInfo(program).absolutePath());
     p->setProcessChannelMode(QProcess::MergedChannels);
     connect(p, &QProcess::readyReadStandardOutput, this, [this, p] {
@@ -298,7 +299,7 @@ bool EmulatorController::startRunner(const RunnerSpec& spec, const Game& game, Q
     m_windowReady = spec.windowReadyLine.isEmpty();
     m_killTimer.setInterval(spec.stopGraceMs);
     setState(State::Booting);
-    p->startTree(program, RunnerSpec::expand(spec.launchArgs, tokens) + spec.settingArguments(overrides, tokens));
+    p->startTree(program, spec.runArguments(tokens, choices, overrides));
     m_windowTimer.start();
     m_memoryTimer.start();
     pollMemory();
