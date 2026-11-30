@@ -1034,7 +1034,10 @@ pub(super) fn forecast_start(key: &str, build: impl FnOnce() -> Option<Pending>)
     if super::library::slow(key) {
         return false;
     }
-    if let Some(p) = STARTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(key)).cloned() {
+    // (Bound first: a guard in an `if let` scrutinee lives through the block
+    // in edition 2024, and `promote` may compile on this thread.)
+    let ready = STARTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(key)).cloned();
+    if let Some(p) = ready {
         return promote(&p);
     }
     let Some(p) = build() else { return false };
