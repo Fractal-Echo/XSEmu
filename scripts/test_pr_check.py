@@ -1,6 +1,6 @@
-import unittest
+import sys, unittest
 
-from pr_check import check, head_of, looks_binary
+from pr_check import HEAD_BYTES, check, head_of, looks_binary, read_head
 
 
 HEAD = "1234567890abcdef"
@@ -85,6 +85,19 @@ class NoPatchTests(unittest.TestCase):
         self.assertIn("logo.png", problems[0])
         self.assertIn("could not be read", problems[0])
 
+    def test_a_name_that_refuses_the_file_is_never_read(self):
+        # a .rpf or a .dll is refused by name: fetching its blob first spends the download for nothing
+        def refuse_to_be_read():
+            raise AssertionError("a file refused by name must not be fetched")
+
+        files = [
+            ("game/content.rpf", "added", True, lambda: 10, refuse_to_be_read),
+            ("appxmanifest.xml", "added", True, lambda: 10, refuse_to_be_read),
+            ("assets/texture.dll", "added", True, lambda: 10, refuse_to_be_read),
+        ]
+        problems = check(BODY, HEAD, files, lambda _: False)
+        self.assertEqual(3, len(problems))
+
     def test_an_error_body_is_not_the_file(self):
         # gh prints an API error to stdout: that must not be read as text content
         self.assertIsNone(head_of(1, b'{"message":"API rate limit exceeded"}'))
@@ -92,6 +105,19 @@ class NoPatchTests(unittest.TestCase):
         self.assertEqual(b"fn main() {}\n", head_of(0, b"fn main() {}\n"))
         self.assertEqual(b"", head_of(0, b""))
         self.assertEqual(b"x" * 8, head_of(0, b"x" * 40, count=8))
+
+    def test_read_head_keeps_the_head_of_a_call_that_succeeded(self):
+        head = read_head([sys.executable, "-c", r"import sys; sys.stdout.buffer.write(b'fn main() {}\n' * 5000)"])
+        self.assertEqual((b"fn main() {}\n" * 5000)[:HEAD_BYTES], head)
+        self.assertEqual(HEAD_BYTES, len(head))
+        self.assertEqual(8, len(read_head([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x' * 4096)"], count=8)))
+
+    def test_read_head_is_none_when_the_call_failed(self):
+        self.assertIsNone(read_head([sys.executable, "-c", "import sys; sys.stdout.write('{\"message\":\"rate limit\"}'); sys.exit(1)"]))
+        self.assertIsNone(read_head([sys.executable, "-c", "import sys; sys.exit(22)"]))
+
+    def test_read_head_is_none_when_the_call_timed_out(self):
+        self.assertIsNone(read_head([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.2))
 
     def test_the_probe_looks_for_a_nul_byte(self):
         self.assertFalse(looks_binary(b"fn main() {}\n" * 1000))

@@ -11,7 +11,7 @@ missing diff: a 3 MB Rust file in an import has no diff either. --local asks git
 GitHub API (whether a commit is on main, a blob's size and head).
 --test-only skips only the smoke check. GitHub Actions passes it after a test-only label approval.
 """
-import argparse, os, re, subprocess, sys
+import argparse, os, re, subprocess, sys, tempfile
 
 SECTIONS = ("Tested", "Not tested", "AI use")
 # game data never goes into the repository (CONTRIBUTING.md, "Licence and provenance")
@@ -49,6 +49,20 @@ def head_of(returncode: int, stdout: bytes, count: int = HEAD_BYTES) -> bytes | 
     return stdout[:count]
 
 
+def read_head(command, count=HEAD_BYTES, timeout=120):
+    """The first `count` bytes a command printed, or None when the call failed or timed out. The call
+    runs to completion so its own exit status is the verdict (an error body is not the file), and
+    only the head is kept: the bytes stream to a temporary file instead of into memory, which for a
+    blob is up to GitHub's 100 MB cap."""
+    try:
+        with tempfile.TemporaryFile() as out:
+            done = subprocess.run(command, stdout=out, stderr=subprocess.DEVNULL, timeout=timeout)
+            out.seek(0)
+            return head_of(done.returncode, out.read(count), count)
+    except subprocess.TimeoutExpired:
+        return None
+
+
 def looks_binary(head: bytes) -> bool:
     """Whether the first bytes of a file are a binary file's. A NUL byte in the head is the same
     test git itself uses; nothing else is needed for what this check is for."""
@@ -79,17 +93,20 @@ def check(body, head, files, is_main_ancestor, *, test_only=False):
         if status == "removed":
             continue
         in_test_data = path.startswith(TEST_DATA) and size() <= MAX_BINARY
-        # A file the API sent no diff for is not thereby a binary: read the file. One that cannot be
-        # read says so rather than passing - this is the rule the check exists for.
+        game_file = bool(GAME_FILES.search(path)) and path != "tests/data/testgame/MicrosoftGame.config"
+        game_data = bool(GAME_DATA.search(path)) and not in_test_data
+        # A file the API sent no diff for is not thereby a binary: read the file. A name that already
+        # refuses it is not read - the download would decide nothing - and a file that cannot be read
+        # says so rather than passing: that is the rule the check exists for.
         binary = False
-        if no_patch:
+        if no_patch and not (game_file or game_data):
             verdict = binary_in_the_file()
             if verdict is None:
                 problems.append(f"`{path}` could not be read to tell whether it is a binary file; rerun the check")
             binary = bool(verdict)
-        if GAME_FILES.search(path) and path != "tests/data/testgame/MicrosoftGame.config":
+        if game_file:
             problems.append(f"`{path}` is a game package file: game files never go into the repository")
-        elif GAME_DATA.search(path) and not in_test_data:
+        elif game_data:
             problems.append(f"`{path}` looks like game data or a binary: game files never go into the repository")
         elif binary and not in_test_data:
             problems.append(f"`{path}` is a binary file outside tests/data/ or over 1 MB")
@@ -151,13 +168,7 @@ def main():
             command = ["git", "cat-file", "blob", sha]
         else:
             command = ["gh", "api", "-H", "Accept: application/vnd.github.raw", f"repos/{o.repo}/git/blobs/{sha}"]
-        # The whole blob, so the call's own exit status is the verdict: an error body (a rate limit,
-        # a permission, a 404) is not the file. GitHub caps a blob at 100 MB.
-        try:
-            done = subprocess.run(command, capture_output=True, timeout=120)
-        except subprocess.TimeoutExpired:
-            return None
-        return head_of(done.returncode, done.stdout, count)
+        return read_head(command, count)
 
     files = []
     for line in open(o.files, encoding="utf-8"):
