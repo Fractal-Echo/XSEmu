@@ -255,6 +255,11 @@ pub(crate) fn note(key: &str, dxil: u64, built: bool) {
     }
     let mut listed = costs();
     let map = listed.get_or_insert_default();
+    // A pipeline the library holds is a load of milliseconds the next time,
+    // even though this build compiled it: a store that took (this build's own,
+    // or the one before, [`stored`]) leaves what the compile cost in the line
+    // and stops the key being a giant to hold for a loading screen.
+    let cost = Cost { loaded: building.loaded || map.get(key).is_some_and(|cost| cost.loaded), ..cost };
     // A compile is always worth a line; a load is when the record already
     // holds the key (it stops being a compile) or the load itself was slow.
     if !building.loaded || cost.load_ms >= SLOW_LOAD_MS || map.contains_key(key) {
@@ -273,15 +278,14 @@ pub(crate) fn make_ms(key: &str) -> u32 {
     costs().as_ref().and_then(|map| map.get(key)).map_or(0, |cost| cost.make_ms)
 }
 
-/// The library was given the pipeline with this key (a `victory warm` pass
-/// stored it): recorded as loaded, so that a run does not take a load of
-/// milliseconds for a compile of seconds because of what the compile once
-/// cost.
+/// The library was given the pipeline with this key: recorded as loaded, so
+/// that a run does not take a load of milliseconds for a compile of seconds
+/// because of what the compile once cost. The compile stays in the line (the
+/// warm-up lists and the giant hold read it), only `loaded` changes.
 pub(crate) fn stored(key: &str) {
     let mut costs = costs();
-    if let Some(map) = costs.as_mut() {
-        map.insert(key.to_owned(), Cost { loaded: true, ..Cost::default() });
-    }
+    let Some(map) = costs.as_mut() else { return };
+    map.entry(key.to_owned()).or_default().loaded = true;
 }
 
 /// Whether the library had the pipeline with this key the last time it was

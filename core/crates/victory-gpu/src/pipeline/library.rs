@@ -999,11 +999,15 @@ pub(crate) fn save_while_busy() {
 
 /// Stores `pso` as `name`; the caller holds `library.saving` for reading.
 fn store(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) {
-    let _call = call("store", &name.to_string());
+    let key = name.to_string();
+    let _call = call("store", &key);
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
     if unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), pso) }.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
+        // The library has it, so the next run loads it in milliseconds: not a
+        // giant to hold for a loading screen (`cost::loaded`).
+        super::cost::stored(&key);
     }
 }
 

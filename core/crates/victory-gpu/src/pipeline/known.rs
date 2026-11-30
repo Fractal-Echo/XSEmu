@@ -330,13 +330,6 @@ pub fn use_library(shaders: PathBuf) {
     crate::shader_cache::use_shader_cache(shaders);
 }
 
-/// The library was given the pipeline with `key`: the next run loads it in
-/// milliseconds, whatever its compile once cost, and does not hold it for a
-/// loading screen as a giant (`make::Pending::giant`).
-pub fn stored(key: &str) {
-    super::cost::stored(key);
-}
-
 /// Writes the library [`use_library`] filled.
 pub fn keep_library() {
     super::library::save(true);

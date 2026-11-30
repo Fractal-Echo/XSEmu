@@ -92,17 +92,20 @@ not go quiet because a pipeline is on the list.
 ## Giants wait for a loading screen
 
 A pipeline whose last compile took `VICTORY_PIPELINE_GIANT_MS` (5000) or more
-is a giant — unless the library has it: a key the library served the last time
-it was built (`pipeline-costs.txt` says `loaded`), or one a `victory warm`
-pass stored there (a pass marks what it stored `loaded`), is a load of
-milliseconds, not a compile of seconds, whatever the slow list says of the
-compile it once took. A worker no longer starts one while the title is presenting
-frames: a compile of seconds competes with them for the CPU and the driver's
-own memory, and a scene's giant is not worth a frame's stall. The giant stays
-queued, the worker takes other work, and it is made when the frames stop for
-`VICTORY_PIPELINE_GIANT_LOAD_MS` (1000, a loading screen) — or, if no loading
-screen comes, once `VICTORY_PIPELINE_GIANT_PATIENCE_MS` (60 000) has passed:
-a scene that needs its giant must not lose it for the session.
+is a giant — unless the library has it. `pipeline-costs.txt` says `loaded` for
+a key the library served the last time it was built, and for one whose store
+into the library the driver took — a `victory warm` pass stores what it makes,
+and so does a run that compiles one. A pipeline the driver's library cannot
+keep (one with static samplers) or refused to store is not marked, and stays a
+giant. A key the library has is a load of milliseconds, not a compile of
+seconds, whatever the slow list says of the compile it once took. A worker no
+longer starts one while the title is presenting frames: a compile of seconds
+competes with them for the CPU and the driver's own memory, and a scene's giant
+is not worth a frame's stall. The giant stays queued, the worker takes other
+work, and it is made when the frames stop for `VICTORY_PIPELINE_GIANT_LOAD_MS`
+(1000, a loading screen) — or, if no loading screen comes, once
+`VICTORY_PIPELINE_GIANT_PATIENCE_MS` (60 000) has passed: a scene that needs
+its giant must not lose it for the session.
 
 ```
 INFO a giant pipeline waits for a loading screen: its last compile took 8321 ms,
