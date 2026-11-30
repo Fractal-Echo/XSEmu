@@ -13999,6 +13999,7 @@ impl Meter {
         crate::resource::slot_evict_line();
         crate::vram::line();
         crate::ram::line();
+        crate::inplace::guest_line(frames);
         card_clock_line(frames, ms);
         crate::cardmeter::line(frames);
         two_queues::line(frames);

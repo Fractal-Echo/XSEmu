@@ -107,6 +107,10 @@ pub(crate) fn on() -> bool {
     // Read once, here: the switch of renderer port #1.
     *ON.get_or_init(|| {
         let raw = std::env::var("VICTORY_PORT_CONSTANTS").ok();
+        // `VICTORY_GUEST_IN_PLACE` asks for it on every adapter, unless it is set on its own.
+        if raw.is_none() && crate::inplace::guest_in_place() {
+            return true;
+        }
         let adapter_name = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name);
         resolve_port_mode(raw.as_deref(), adapter_name.as_deref())
     })
@@ -139,7 +143,13 @@ static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
 /// memory.
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
+    on() && len > 0 && at.checked_add(len).is_some_and(|end| end <= LOW || beyond(len))
+}
+
+/// `VICTORY_GUEST_IN_PLACE`: view memory above the 32-bit graphics heap is ported too, within
+/// `VICTORY_INPLACE_MB` of everything in place.
+fn beyond(len: u64) -> bool {
+    crate::inplace::guest_in_place() && crate::inplace::room_for(len)
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the

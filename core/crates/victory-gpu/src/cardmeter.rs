@@ -187,6 +187,13 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
+/// The card's milliseconds per frame since the last line, in the title's lists, in our sync
+/// lists and in our compare lists, without taking them ([`line`] does).
+pub(crate) fn per_frame(frames: f64) -> [f64; 3] {
+    let us = |i: usize| TOTALS[i].load(Relaxed) as f64 / 1e3 / frames.max(1.0);
+    [us(4), us(0), us(2)]
+}
+
 /// A list of `kind` begins here: the first timestamp of a pair.
 pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
     if !on() {

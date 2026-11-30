@@ -83,3 +83,32 @@ A run with the switches on is compared with the same run without them:
 A pass whose memory comes back every time is a pass on what the title still uses: the counters
 show it (`passes undone`, `refused back on the card`), and the switches can be turned down
 (`VICTORY_VRAM_LOW_PCT`) rather than off.
+
+## The title's memory in place (`VICTORY_GUEST_IN_PLACE`)
+
+`VICTORY_GUEST_IN_PLACE=1` (off by default) lets the GPU read the title's memory where the title
+keeps it, as the legacy Core does (`crates/xcl/src/gpu/uma.rs`), instead of through host copies.
+It turns on the base's own in-place paths, each of which still wins when set on its own:
+
+- `VICTORY_INPLACE=2`: windows of title memory and title buffers in private memory;
+- renderer port 1 (`VICTORY_PORT_CONSTANTS=1`) on every adapter (it is off by default on Ampere,
+  the RTX 30 series), and for view memory at every address instead of the 32-bit graphics heap
+  alone.
+
+Everything in place together stays within `VICTORY_INPLACE_MB` (4096): opening memory as a heap
+locks its pages into the PC's memory.
+
+What it costs: the card reads that memory across the bus. The legacy Core measured imported pages
+8-22x slower for GPU loads and atomics on NVIDIA. So a run is read for both:
+
+- `guest memory in place (VICTORY_GUEST_IN_PLACE): N windows (A MB) and M title buffers (B MB)
+  read by the card where the title keeps them; still copied: C host copies of title memory (D MB);
+  the PC's shared with the card S MB, the card's own V MB of a budget of W MB, committed P MB; the
+  card's time per frame: X ms in the title's lists, Y ms bringing copies up to date, Z ms comparing
+  them` — every frame-rate line;
+- `title memory in place: …` and `renderer port 1: …` — what each path opened and turned down;
+- with `VICTORY_CARD_METER_PIPELINES=1`, the card's time by pass, every 256 frames: which passes
+  the slower reads cost.
+
+Compare a run with it against the same run without: host copies and shared memory should fall;
+the title's lists' card time is what the frames pay for it.

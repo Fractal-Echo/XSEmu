@@ -86,7 +86,77 @@ pub(crate) fn probe_level() -> u8 {
 /// call before such a call once it takes them over.
 pub(crate) fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    *LEVEL.get_or_init(|| {
+        let asked = std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok());
+        asked.unwrap_or(if guest_in_place() { 2 } else { 0 })
+    })
+}
+
+/// `VICTORY_GUEST_IN_PLACE=1` (off by default): the title's memory is the GPU's memory, as the
+/// legacy Core keeps it (`crates/xcl/src/gpu/uma.rs`): shaders read and write the title's bytes
+/// where they lie, and the layer keeps no host copy of them, no card side, nothing to send up,
+/// compare or fetch back. It turns on, unless each is set on its own:
+///
+/// - [`level`] 2: windows of title memory outside buffers and title buffers in private memory
+///   (`VICTORY_INPLACE=2`), up to `VICTORY_INPLACE_MB` (4096) at once;
+/// - renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`), on this adapter too (it is off
+///   by default on Ampere cards), and for view memory at every address, not only the title's
+///   32-bit graphics heap: every stretch of a section the title maps is opened through a view
+///   of ours and its buffers are placed there, within the same `VICTORY_INPLACE_MB`.
+///
+/// What it costs is what the legacy Core's own NVIDIA note says
+/// (`crates/xcl/src/hle/d3d12x/uma_driver.rs`): the card reads such memory across the bus, and
+/// on NVIDIA imported pages were 8-22x slower for loads and atomics than the card's own memory.
+/// The line [`guest_line`] says what is in place, what is still copied and what memory and
+/// card time the run has, so one run says both whether the RAM drops and what the frames pay.
+///
+/// What it assumes is what `VICTORY_INPLACE=2` and the port already assume: the layer's CPU
+/// steps read what the title's CPU wrote, not what a flight's shaders write there.
+pub(crate) fn guest_in_place() -> bool {
+    crate::asked_for!("VICTORY_GUEST_IN_PLACE")
+}
+
+/// Whether `len` more bytes may be put in place under [`most`], counting both kinds and the
+/// port's.
+pub(crate) fn room_for(len: u64) -> bool {
+    STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len <= most()
+}
+
+/// What is in place now: windows, their bytes, title buffers, their bytes.
+pub(crate) fn in_place() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| STATS[i].load(Ordering::Relaxed))
+}
+
+/// With [`guest_in_place`], once per frame-rate line: what is in place, what is still a host copy,
+/// and the memory and card time the run has, beside each other.
+pub(crate) fn guest_line(frames: f64) {
+    if !guest_in_place() {
+        return;
+    }
+    let [windows, window_bytes, buffers, buffer_bytes] = in_place();
+    let [copies, copy_bytes] = crate::shadow::live_copies();
+    let [budget, card, _, shared] = crate::host::host().and_then(|h| h.video_memory()).unwrap_or_default();
+    let (_, committed) = crate::procmem::process_memory();
+    let [lists_ms, sync_ms, check_ms] = crate::cardmeter::per_frame(frames);
+    tracing::info!(
+        in_place_mb = (window_bytes + buffer_bytes) >> 20,
+        host_copies_mb = copy_bytes >> 20,
+        shared_mb = shared >> 20,
+        card_mb = card >> 20,
+        committed_mb = committed >> 20,
+        "guest memory in place (VICTORY_GUEST_IN_PLACE): {windows} windows ({} MB) and {buffers} title buffers ({} MB) \
+         read by the card where the title keeps them; still copied: {copies} host copies of title memory ({} MB); \
+         the PC's shared with the card {} MB, the card's own {} MB of a budget of {} MB, committed {} MB; the card's time \
+         per frame: {lists_ms:.1} ms in the title's lists, {sync_ms:.1} ms bringing copies up to date, {check_ms:.1} ms \
+         comparing them (VICTORY_CARD_METER_PIPELINES=1 names the passes)",
+        window_bytes >> 20,
+        buffer_bytes >> 20,
+        copy_bytes >> 20,
+        shared >> 20,
+        card >> 20,
+        budget >> 20,
+        committed >> 20
+    );
 }
 
 /// The most title memory in place at once, in bytes
