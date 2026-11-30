@@ -556,9 +556,10 @@ void TestRunners::whiplash()
         QCOMPARE(w->licence, QStringLiteral("GPL-3.0-or-later"));
         QCOMPARE(w->recommendFor, vendor);
         QVERIFY(w->isPinned());
-        QCOMPARE(w->pinnedVersion(), QStringLiteral("2026.11.30"));
-        QCOMPARE(w->downloadUrl(), QStringLiteral("https://files.zortos.me/whiplash/2026.11.30/%1").arg(w->assetName));
-        QCOMPARE(w->sourceLabel(), QStringLiteral("files.zortos.me/whiplash/2026.11.30/%1").arg(w->assetName));
+        QVERIFY(!w->releaseTag.isEmpty());
+        QCOMPARE(w->pinnedVersion(), w->releaseTag);
+        QCOMPARE(w->downloadUrl(), QStringLiteral("https://files.zortos.me/whiplash/%1/%2").arg(w->releaseTag, w->assetName));
+        QCOMPARE(w->sourceLabel(), QStringLiteral("files.zortos.me/whiplash/%1/%2").arg(w->releaseTag, w->assetName));
         QVERIFY(w->assetName.endsWith(QLatin1String("-source.zip")));
         QCOMPARE(w->assetSha256.size(), 64);
         QCOMPARE(w->assetSha256, w->assetSha256.toLower());
@@ -1222,7 +1223,7 @@ void TestRunners::buildsFromSourceArchive()
     QVERIFY(built.open(QIODevice::ReadOnly));
     QCOMPARE(built.readAll(), QByteArray("runner source from an archive\n"));
     RunnerManager m;
-    QCOMPARE(m.status(spec.id).installedVersion, QStringLiteral("2026.11.30"));
+    QCOMPARE(m.status(spec.id).installedVersion, spec.pinnedVersion());
 }
 
 // An archive whose bytes are not the pinned ones is deleted before anything is unpacked or built.
