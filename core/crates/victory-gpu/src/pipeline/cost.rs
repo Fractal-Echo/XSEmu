@@ -219,7 +219,7 @@ pub(crate) fn translated(ms: u32) {
 
 /// The build on this thread ended: count it, and keep its split if it was a
 /// compile (or a load worth looking at), `dxil` being what the stages hold.
-pub(crate) fn note(key: &str, dxil: u64, built: bool) {
+pub(crate) fn note(key: &str, dxil: u64, built: bool, stored: bool) {
     let building = BUILDING.with(|b| b.replace(IDLE));
     if !building.active {
         return;
@@ -233,7 +233,10 @@ pub(crate) fn note(key: &str, dxil: u64, built: bool) {
         return;
     }
     let cost = Cost {
-        loaded: building.loaded,
+        // A pipeline the library now holds is a load of milliseconds next time,
+        // even though this build compiled it: `stored` says the driver took the
+        // store, and the compile it cost stays in the line.
+        loaded: building.loaded || stored,
         translate_ms: building.translate_ms,
         load_ms: building.load_ms,
         make_ms: building.make_ms,
@@ -255,11 +258,6 @@ pub(crate) fn note(key: &str, dxil: u64, built: bool) {
     }
     let mut listed = costs();
     let map = listed.get_or_insert_default();
-    // A pipeline the library holds is a load of milliseconds the next time,
-    // even though this build compiled it: a store that took (this build's own,
-    // or the one before, [`stored`]) leaves what the compile cost in the line
-    // and stops the key being a giant to hold for a loading screen.
-    let cost = Cost { loaded: building.loaded || map.get(key).is_some_and(|cost| cost.loaded), ..cost };
     // A compile is always worth a line; a load is when the record already
     // holds the key (it stops being a compile) or the load itself was slow.
     if !building.loaded || cost.load_ms >= SLOW_LOAD_MS || map.contains_key(key) {
@@ -281,7 +279,8 @@ pub(crate) fn make_ms(key: &str) -> u32 {
 /// The library was given the pipeline with this key: recorded as loaded, so
 /// that a run does not take a load of milliseconds for a compile of seconds
 /// because of what the compile once cost. The compile stays in the line (the
-/// warm-up lists and the giant hold read it), only `loaded` changes.
+/// warm-up lists and the giant hold read it), only `loaded` changes. The key
+/// is the pipeline's own (`make::Pending`), never the library's name for it.
 pub(crate) fn stored(key: &str) {
     let mut costs = costs();
     let Some(map) = costs.as_mut() else { return };

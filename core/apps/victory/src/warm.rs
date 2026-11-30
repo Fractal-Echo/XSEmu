@@ -340,6 +340,12 @@ fn fill_library(dir: &Path, keys: &[String], fingerprint: &str, made: &[usize], 
                     Some((_, there)) => {
                         if there && last == Some(n) {
                             stored.fetch_add(1, Ordering::Relaxed);
+                            // The library has it, keyed by the pipeline's own
+                            // key: the next run loads it in milliseconds
+                            // instead of holding it for a loading screen.
+                            if known::took_store() {
+                                known::stored(&keys[n]);
+                            }
                             lock(pending).push(n);
                         }
                         let c = count.fetch_add(1, Ordering::Relaxed) + 1;

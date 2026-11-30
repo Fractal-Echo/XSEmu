@@ -816,6 +816,20 @@ fn never_load() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_LIBRARY_LOADS").is_ok_and(|v| v.trim() == "never"))
 }
 
+thread_local! {
+    /// Whether the last [`pipeline`] call stored its pipeline in the library:
+    /// the one place that knows the driver took it (`took_store`).
+    static STORED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the last [`pipeline`] call stored its pipeline in the library. The
+/// caller knows the pipeline's key (`make::Pending`), which the library does
+/// not: a store is what makes the next run a load of milliseconds, not a
+/// compile of seconds (`cost::stored`, `cost::loaded`).
+pub(crate) fn took_store() -> bool {
+    STORED.with(std::cell::Cell::get)
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
@@ -824,6 +838,8 @@ pub(crate) fn pipeline(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
+    // Until this call stores one, no pipeline of it is in the library.
+    STORED.with(|stored| stored.set(false));
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         // The driver's compiler takes gigabytes for a big program, and where
         // it finds no memory it ends the process: not started while the PC is
@@ -916,17 +932,20 @@ pub(crate) fn pipeline(
     });
     note_live(&wide, &pso);
     let _all = one_call();
-    match library.saving.try_read() {
+    let took = match library.saving.try_read() {
         Ok(_stores) => store(library, &wide, &pso),
-        // A save is writing the library out: stored after it ([`store_later`]).
+        // A save is writing the library out: stored after it ([`store_later`]),
+        // which is not this build's store (the caller is told it was not).
         Err(std::sync::TryLockError::WouldBlock) if store_later() => {
             LATER.lock().unwrap_or_else(|e| e.into_inner()).push((wide, Later(pso.clone())));
+            false
         }
         Err(_) => {
             let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-            store(library, &wide, &pso);
+            store(library, &wide, &pso)
         }
-    }
+    };
+    STORED.with(|stored| stored.set(took));
     Ok(pso)
 }
 
@@ -998,17 +1017,16 @@ pub(crate) fn save_while_busy() {
 }
 
 /// Stores `pso` as `name`; the caller holds `library.saving` for reading.
-fn store(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) {
-    let key = name.to_string();
-    let _call = call("store", &key);
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), pso) }.is_ok() {
+/// Whether the driver took it: a name already stored (a description that
+/// differs) is refused, and the library is as it was.
+fn store(library: &Library, name: &HSTRING, pso: &ID3D12PipelineState) -> bool {
+    let _call = call("store", &name.to_string());
+    // SAFETY: a live pipeline.
+    let took = unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), pso) }.is_ok();
+    if took {
         library.added.fetch_add(1, Ordering::Relaxed);
-        // The library has it, so the next run loads it in milliseconds: not a
-        // giant to hold for a loading screen (`cost::loaded`).
-        super::cost::stored(&key);
     }
+    took
 }
 
 /// Whether a pipeline made while a save writes the library out is stored

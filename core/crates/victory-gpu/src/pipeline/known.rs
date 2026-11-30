@@ -330,6 +330,20 @@ pub fn use_library(shaders: PathBuf) {
     crate::shader_cache::use_shader_cache(shaders);
 }
 
+/// Whether the pipeline `make` just made was stored in the library: the next
+/// run loads it in milliseconds instead of holding it for a loading screen as
+/// a giant. Asked inside the `each` callback, before the next pipeline.
+pub fn took_store() -> bool {
+    super::library::took_store()
+}
+
+/// The library was given the pipeline with `key` (`took_store`): recorded so
+/// that the next run does not hold it for a loading screen as a giant, and
+/// keeps what it once cost to compile in the line.
+pub fn stored(key: &str) {
+    super::cost::stored(key);
+}
+
 /// Writes the library [`use_library`] filled.
 pub fn keep_library() {
     super::library::save(true);

@@ -424,7 +424,9 @@ impl Pending {
                 .filter_map(|s| s.translated.get().and_then(Option::as_ref))
                 .map(|t| t.host.dxil.len() as u64)
                 .sum();
-            super::cost::note(&self.key, dxil, made.is_some());
+            // Whether the library took the store decides the key's record:
+            // a key it holds is loaded in milliseconds next run, not compiled.
+            super::cost::note(&self.key, dxil, made.is_some(), super::library::took_store());
             made
         });
     }
