@@ -1,14 +1,19 @@
 import unittest
 
-from pr_check import check
+from pr_check import check, looks_binary
 
 
 HEAD = "1234567890abcdef"
 BODY = "**Tested**\nSynthetic fixtures\n**Not tested**\nRetail titles\n**AI use**\nNone\n"
 
 
-def changed(path, binary=False):
-    return (path, "modified", binary, lambda: 10)
+def changed(path, binary=False, size=10):
+    """`binary`: GitHub gave no diff for the file and its head is a binary file's."""
+    return (path, "modified", binary, lambda: size, lambda: binary)
+
+
+def no_patch(path, binary, size=10):
+    return (path, "added", True, lambda: size, lambda: binary)
 
 
 class TestOnlyApprovalTests(unittest.TestCase):
@@ -39,6 +44,46 @@ class TestOnlyApprovalTests(unittest.TestCase):
     def test_test_paths_do_not_need_approval(self):
         files = [changed("crates/xcl/tests/integration.rs"), changed("crates/xcl/src/gpu/recomp/tests.rs")]
         self.assertEqual([], check(BODY, HEAD, files, lambda _: False))
+
+
+class NoPatchTests(unittest.TestCase):
+    """A file GitHub sent no diff for is read to tell text from binary (ZOR-714: an import's 3 MB
+    Rust files came back with no patch, and every one of them counted as a binary file)."""
+
+    def test_a_large_text_file_without_a_patch_is_not_binary(self):
+        files = [no_patch("core/crates/victory-gpu/src/host.rs", binary=False, size=3_000_000)]
+        self.assertEqual([], check(BODY, HEAD, files, lambda _: False))
+
+    def test_a_file_without_a_patch_whose_head_is_binary_is_refused(self):
+        files = [no_patch("core/crates/victory-formats/src/tables.bin", binary=True, size=77982)]
+        problems = check(BODY, HEAD, files, lambda _: False)
+        self.assertEqual(1, len(problems))
+        self.assertIn("tables.bin", problems[0])
+
+    def test_a_game_data_name_is_refused_whether_or_not_it_has_a_patch(self):
+        files = [no_patch("game/content.rpf", binary=False, size=10)]
+        problems = check(BODY, HEAD, files, lambda _: False)
+        self.assertEqual(1, len(problems))
+        self.assertIn("game data", problems[0])
+
+    def test_binary_is_only_asked_of_a_file_with_no_patch(self):
+        asked = []
+
+        def probe():
+            asked.append(True)
+            return False
+
+        files = [("launcher/src/core/Runner.cpp", "modified", False, lambda: 10, probe)]
+        self.assertEqual([], check(BODY, HEAD, files, lambda _: False))
+        self.assertEqual([], asked)
+
+    def test_the_probe_looks_for_a_nul_byte(self):
+        self.assertFalse(looks_binary(b"fn main() {}\n" * 1000))
+        self.assertFalse(looks_binary(b""))
+        self.assertTrue(looks_binary(b"MZ\x90\x00\x03"))
+        self.assertTrue(looks_binary(b"\x7fELF" + b"\x00" * 16))
+        # the head is all the checker reads, so a NUL past it is not asked for
+        self.assertFalse(looks_binary(b"x" * 8192))
 
 
 if __name__ == "__main__":

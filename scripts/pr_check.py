@@ -4,8 +4,11 @@ merged"), checked from its description and its files – run by .github/workflow
 
     python scripts/pr_check.py --body body.md --head <sha> --files files.tsv [--local] [--test-only]
 
-files.tsv: one line per file of the PR – path, status, binary (true/false), blob sha. --local
-asks git instead of the GitHub API (whether a commit is on main, a blob's size).
+files.tsv: one line per file of the PR – path, status, no-patch (true when GitHub's files API gave
+no diff for it: the file is binary, or the PR's diff is past what the API returns), blob sha. A file
+with no diff is told apart from a binary one by its own first bytes (HEAD_BYTES below), never by the
+missing diff: a 3 MB Rust file in an import has no diff either. --local asks git instead of the
+GitHub API (whether a commit is on main, a blob's size and head).
 --test-only skips only the smoke check. GitHub Actions passes it after a test-only label approval.
 """
 import argparse, os, re, subprocess, sys
@@ -19,6 +22,7 @@ GAME_FILES = re.compile(r"(^|/)(MicrosoftGame\.config|appxmanifest\.xml|resource
 # where test data of XCL's own may live (synthetic, small)
 TEST_DATA = ("tests/data/",)
 MAX_BINARY = 1 << 20
+HEAD_BYTES = 1 << 13       # how much of a file the checker reads to tell text from binary
 FRAMES_KEPT = 0.8   # the PR's frames at least this share of main's
 COMMIT_GROWTH = 1.25  # the PR's peak commit at most this times main's
 
@@ -34,6 +38,12 @@ def smoke_blocks(body):
                 block[k.strip()] = v.strip()
         out.append(block)
     return out
+
+
+def looks_binary(head: bytes) -> bool:
+    """Whether the first bytes of a file are a binary file's. A NUL byte in the head is the same
+    test git itself uses; nothing else is needed for what this check is for."""
+    return b"\0" in head
 
 
 def number(s):
@@ -55,10 +65,12 @@ def check(body, head, files, is_main_ancestor, *, test_only=False):
         if not re.search(r"\*\*" + section + r"\*\*\s*\n\s*\S", body):
             problems.append(f"the **{section}** section is missing or empty")
 
-    for path, status, binary, size in files:
+    for path, status, no_patch, size, binary_in_the_file in files:
         if status == "removed":
             continue
         in_test_data = path.startswith(TEST_DATA) and size() <= MAX_BINARY
+        # a file the API sent no diff for is not thereby a binary: read the file
+        binary = no_patch and binary_in_the_file()
         if GAME_FILES.search(path) and path != "tests/data/testgame/MicrosoftGame.config":
             problems.append(f"`{path}` is a game package file: game files never go into the repository")
         elif GAME_DATA.search(path) and not in_test_data:
@@ -116,12 +128,26 @@ def main():
             r = subprocess.run(["gh", "api", f"repos/{o.repo}/git/blobs/{sha}", "--jq", ".size"], capture_output=True, text=True)
         return int(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip().isdigit() else 1 << 62
 
+    def blob_head(sha, count=HEAD_BYTES):
+        """The file's first `count` bytes: the blob itself, or as much of it as the call gives."""
+        if o.local:
+            command = ["git", "cat-file", "blob", sha]
+        else:
+            command = ["gh", "api", "-H", "Accept: application/vnd.github.raw", f"repos/{o.repo}/git/blobs/{sha}"]
+        p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            return p.stdout.read(count)
+        finally:
+            p.kill()
+            p.wait()
+
     files = []
     for line in open(o.files, encoding="utf-8"):
         parts = line.rstrip("\r\n").split("\t")
         if len(parts) >= 4:
             sha = parts[3]
-            files.append((parts[0], parts[1], parts[2] == "true", lambda sha=sha: blob_size(sha)))
+            files.append((parts[0], parts[1], parts[2] == "true", lambda sha=sha: blob_size(sha),
+                          lambda sha=sha: looks_binary(blob_head(sha))))
 
     def is_main_ancestor(sha):
         if o.local:
@@ -129,6 +155,10 @@ def main():
         r = subprocess.run(["gh", "api", f"repos/{o.repo}/compare/{sha}...main", "--jq", ".status"], capture_output=True, text=True)
         return r.returncode == 0 and r.stdout.strip() in ("ahead", "identical")
 
+    for path, status, no_patch, *_ in files:
+        # the same files check() will read: no diff, and no name that refuses it already
+        if no_patch and status != "removed" and not GAME_DATA.search(path) and not GAME_FILES.search(path):
+            print(f"{path}: GitHub gave no diff; its first {HEAD_BYTES} bytes decide whether it is binary")
     problems = check(body, o.head, files, is_main_ancestor, test_only=o.test_only)
     if problems:
         print("This PR cannot be merged yet (see CONTRIBUTING.md, 'What a PR needs to be merged'):")

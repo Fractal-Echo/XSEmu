@@ -50,8 +50,10 @@ jobs:
           TEST_ONLY_APPROVAL: ${{ github.event.action == 'labeled' && github.event.label.name == 'test-only' }}
         run: |
           printf '%s' "$BODY" > body.md
+          # No diff for a file means GitHub could not show one (a binary file, or a PR whose diff is
+          # past the API's limit), not that the file is binary: the checker reads the file itself.
           gh api "repos/$REPO/pulls/$NUMBER/files" --paginate \
-            --jq '.[] | [.filename, .status, ((.patch == null) and (.changes == 0)), .sha] | @tsv' > files.tsv
+            --jq '.[] | [.filename, .status, (.patch == null), .sha] | @tsv' > files.tsv
           approval_args=()
           # A retained label does not approve a new revision. Check that the approval
           # still matches the live PR head, target and description on reruns.
