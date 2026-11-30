@@ -11,7 +11,7 @@ missing diff: a 3 MB Rust file in an import has no diff either. --local asks git
 GitHub API (whether a commit is on main, a blob's size and head).
 --test-only skips only the smoke check. GitHub Actions passes it after a test-only label approval.
 """
-import argparse, os, re, subprocess, sys
+import argparse, os, re, signal, subprocess, sys
 
 SECTIONS = ("Tested", "Not tested", "AI use")
 # game data never goes into the repository (CONTRIBUTING.md, "Licence and provenance")
@@ -56,9 +56,10 @@ def runtime(path):
 
 
 def check(body, head, files, is_main_ancestor, *, test_only=False):
-    """The problems (empty: mergeable as far as this check goes). `files`: (path, status, binary,
-    size) with `size` a function giving the file's bytes; `is_main_ancestor(sha)`: whether the
-    commit is on main."""
+    """The problems (empty: mergeable as far as this check goes). `files`: (path, status, no_patch,
+    size, binary) with `size` a function giving the file's bytes, `binary` one answering True (its
+    head is a binary file's), False (it is text) or None (it could not be read), asked only when
+    `no_patch`; `is_main_ancestor(sha)`: whether the commit is on main."""
     body = body.replace("\r\n", "\n")
     problems = []
     for section in SECTIONS:
@@ -69,8 +70,14 @@ def check(body, head, files, is_main_ancestor, *, test_only=False):
         if status == "removed":
             continue
         in_test_data = path.startswith(TEST_DATA) and size() <= MAX_BINARY
-        # a file the API sent no diff for is not thereby a binary: read the file
-        binary = no_patch and binary_in_the_file()
+        # A file the API sent no diff for is not thereby a binary: read the file. One that cannot be
+        # read says so rather than passing - this is the rule the check exists for.
+        binary = False
+        if no_patch:
+            verdict = binary_in_the_file()
+            if verdict is None:
+                problems.append(f"`{path}` could not be read to tell whether it is a binary file; rerun the check")
+            binary = bool(verdict)
         if GAME_FILES.search(path) and path != "tests/data/testgame/MicrosoftGame.config":
             problems.append(f"`{path}` is a game package file: game files never go into the repository")
         elif GAME_DATA.search(path) and not in_test_data:
@@ -129,25 +136,36 @@ def main():
         return int(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip().isdigit() else 1 << 62
 
     def blob_head(sha, count=HEAD_BYTES):
-        """The file's first `count` bytes: the blob itself, or as much of it as the call gives."""
+        """The file's first `count` bytes, or None when it could not be read at all (a rate limit, a
+        permission, a network failure): a check that cannot tell must not pass quietly."""
         if o.local:
             command = ["git", "cat-file", "blob", sha]
         else:
             command = ["gh", "api", "-H", "Accept: application/vnd.github.raw", f"repos/{o.repo}/git/blobs/{sha}"]
         p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
-            return p.stdout.read(count)
+            data = p.stdout.read(count)
         finally:
-            p.kill()
+            p.stdout.close()
+            if p.poll() is None:
+                p.kill()  # the prefix is all this needs
             p.wait()
+        # No bytes: an empty file is a success, a call that failed is not. A process this read
+        # stopped had already given its bytes, so its own exit status says nothing.
+        if not data and p.returncode not in (0, -signal.SIGKILL, -signal.SIGTERM):
+            return None
+        return data
 
     files = []
     for line in open(o.files, encoding="utf-8"):
         parts = line.rstrip("\r\n").split("\t")
         if len(parts) >= 4:
             sha = parts[3]
-            files.append((parts[0], parts[1], parts[2] == "true", lambda sha=sha: blob_size(sha),
-                          lambda sha=sha: looks_binary(blob_head(sha))))
+            def probe(sha=sha):
+                head = blob_head(sha)
+                return None if head is None else looks_binary(head)
+
+            files.append((parts[0], parts[1], parts[2] == "true", lambda sha=sha: blob_size(sha), probe))
 
     def is_main_ancestor(sha):
         if o.local:

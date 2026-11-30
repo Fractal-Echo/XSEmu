@@ -77,6 +77,14 @@ class NoPatchTests(unittest.TestCase):
         self.assertEqual([], check(BODY, HEAD, files, lambda _: False))
         self.assertEqual([], asked)
 
+    def test_a_file_that_cannot_be_read_is_not_passed(self):
+        # a rate limit or a network failure must not turn a binary into a pass
+        files = [("assets/logo.png", "added", True, lambda: 4096, lambda: None)]
+        problems = check(BODY, HEAD, files, lambda _: False)
+        self.assertEqual(1, len(problems))
+        self.assertIn("logo.png", problems[0])
+        self.assertIn("could not be read", problems[0])
+
     def test_the_probe_looks_for_a_nul_byte(self):
         self.assertFalse(looks_binary(b"fn main() {}\n" * 1000))
         self.assertFalse(looks_binary(b""))
