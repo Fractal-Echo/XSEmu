@@ -182,10 +182,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             // builder) or refused: not done, so that a warm
                             // with other switches still makes it.
                             // Shared: marked once the library has it (`fill_library`).
-                            if there && shared {
+                            if there {
                                 lock(&made).push(n);
-                            } else if there {
-                                let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                                if !shared {
+                                    let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                                }
                             }
                         });
                         rest = &rest[made.min(rest.len())..];
@@ -218,14 +219,51 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.iter().sum::<f64>() / 1e3
     );
     // Only after the workers are gone: this process is the library's one writer.
-    if shared {
-        let mut made = made.into_inner().unwrap_or_else(|e| e.into_inner());
-        made.sort_unstable();
-        if !made.is_empty() {
-            fill_library(&dir, &keys, &fingerprint, &made, &done_out)?;
-        }
+    let mut made = made.into_inner().unwrap_or_else(|e| e.into_inner());
+    made.sort_unstable();
+    // A key this pass made is one the next run may ask for: its line goes out
+    // of the bad list, which the runs read too (`pipeline::blacklist`).
+    let made_keys: HashSet<&str> = made.iter().map(|&n| keys[n].as_str()).collect();
+    clear_bad(&bad_file, &made_keys);
+    if shared && !made.is_empty() {
+        fill_library(&dir, &keys, &fingerprint, &made, &done_out)?;
     }
     Ok(())
+}
+
+/// One of our 32-hex pipeline keys.
+fn is_key(word: &str) -> bool {
+    word.len() == 32 && word.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Takes the keys `made` made out of the bad list: a pipeline a pass made is
+/// one the runs no longer need to leave out (`pipeline::blacklist` reads the
+/// same file), and a `warm --again` that worked would otherwise change
+/// nothing.
+fn clear_bad(path: &Path, made: &HashSet<&str>) {
+    if made.is_empty() {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let mut kept = String::new();
+    let mut gone = 0;
+    for line in text.lines() {
+        let key = line.split_whitespace().find(|word| is_key(word));
+        if key.is_some_and(|key| made.contains(key)) {
+            gone += 1;
+            continue;
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    if gone == 0 {
+        return;
+    }
+    let tmp = path.with_extension("txt.tmp");
+    match std::fs::write(&tmp, kept).and_then(|()| std::fs::rename(&tmp, path)) {
+        Ok(()) => println!("{gone} of the bad list made: their lines are out of {}", path.display()),
+        Err(e) => eprintln!("the bad list was not rewritten ({}); its lines stay: {e}", path.display()),
+    }
 }
 
 /// The library's file in the pipelines folder (`pipeline/library.rs`).

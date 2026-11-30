@@ -273,6 +273,13 @@ pub(crate) fn make_ms(key: &str) -> u32 {
     costs().as_ref().and_then(|map| map.get(key)).map_or(0, |cost| cost.make_ms)
 }
 
+/// Whether the library had the pipeline with this key the last time it was
+/// built: the next build is a load of milliseconds, not a compile of seconds,
+/// whatever the slow list says of the compile it once took.
+pub(crate) fn loaded(key: &str) -> bool {
+    costs().as_ref().and_then(|map| map.get(key)).is_some_and(|cost| cost.loaded)
+}
+
 /// A title thread waited `d` for a pipeline, in a frame.
 pub(crate) fn waited(d: Duration) {
     WAITED_MS.fetch_add(d.as_millis() as u64, Ordering::Relaxed);

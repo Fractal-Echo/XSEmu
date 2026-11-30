@@ -436,7 +436,7 @@ impl Pending {
                 crate::memguard::take_deferred();
                 // (A compile that does not come back is watched here, so the
                 // next run does not ask the same question: `blacklist`.)
-                super::blacklist::build_started(&self.key);
+                super::blacklist::building(&self.key);
                 super::refused::begin();
                 // A failed translation must complete this queue entry and wake its waiters:
                 // a panic left `made` empty for ever and the worker thread gone with it.
@@ -448,7 +448,7 @@ impl Pending {
                         (None, false)
                     }
                 };
-                super::blacklist::build_ended(&self.key);
+                super::blacklist::built();
                 if settle(&self.made, built, deferred) {
                     if self.made.get().is_some_and(Option::is_none) {
                         self.refused();
@@ -508,7 +508,9 @@ impl Pending {
     /// ([`giant_ms`]), by the record of what each key cost and by the slow
     /// list. Unknown keys are not giants.
     fn giant(&self) -> bool {
-        self.predicted_ms() >= giant_ms()
+        // A key the library served the last time it was built is a load of
+        // milliseconds: not a giant, whatever its compile once cost.
+        !super::cost::loaded(&self.key) && self.predicted_ms() >= giant_ms()
     }
 
     /// What the last compile of this key took, by the slow list and the run's
@@ -1953,14 +1955,15 @@ fn next(screens_only: bool, asked_only: bool) -> Arc<Pending> {
         if let Some(p) = queue.pop_in(screens_only, asked_only, cap) {
             return p;
         }
-        if quiet {
+        if queue.giant_held {
+            // A giant waits for a loading screen: look again soon, whatever
+            // the slow list is doing. Nothing queues while the title loads, so
+            // the queue change that would wake a worker is the one that never
+            // comes, and a loading pause can begin and end between two looks.
+            queue = AVAILABLE.wait_timeout(queue, GIANT_LOOK).unwrap_or_else(|e| e.into_inner()).0;
+        } else if quiet {
             // (Woken again after QUIET: the slow list's limit can have risen.)
             queue = AVAILABLE.wait_timeout(queue, QUIET).unwrap_or_else(|e| e.into_inner()).0;
-        } else if queue.giant_held {
-            // A giant waits for a loading screen: look again soon. Nothing
-            // queues while the title loads, so the queue change that would
-            // wake a worker is the one that never comes.
-            queue = AVAILABLE.wait_timeout(queue, GIANT_LOOK).unwrap_or_else(|e| e.into_inner()).0;
         } else {
             queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
         }

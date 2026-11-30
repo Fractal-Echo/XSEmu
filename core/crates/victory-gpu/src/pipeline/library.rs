@@ -834,7 +834,7 @@ pub(crate) fn pipeline(
         };
         MADE.fetch_add(1, Ordering::Relaxed);
         let began = std::time::Instant::now();
-        let made = create();
+        let made = super::blacklist::driver_call(create);
         super::cost::made_in(0, super::cost::ms(began.elapsed()));
         return made;
     };
@@ -901,7 +901,7 @@ pub(crate) fn pipeline(
         // After the permit: waiting for memory is not the driver's compiler.
         let compiled = std::time::Instant::now();
         let _call = call("make", name);
-        let made = create();
+        let made = super::blacklist::driver_call(create);
         super::cost::made_in(super::cost::ms(load_took), super::cost::ms(compiled.elapsed()));
         made?
     };

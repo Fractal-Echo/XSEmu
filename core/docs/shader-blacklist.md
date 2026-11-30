@@ -36,15 +36,19 @@ a fingerprint (builds before it) keeps its key out whatever the build.
   exactly what may fix it — and neither is a refusal whose code is the
   machine's of the moment: out of memory (`E_OUTOFMEMORY`), or a device
   removed, hung or reset under the compile.
-- **A compile that never came back.** A worker inside one build for
-  `VICTORY_PIPELINE_HANG_MS` (180 000, as long as `victory warm` allows one
-  child process) is taken for one that hangs: its key is recorded, the line
-  says the run has a worker fewer. The thread cannot be taken back; what the
-  run can do is not ask again tomorrow.
+- **A compile that never came back.** The **driver's own compile** inside one
+  build for `VICTORY_PIPELINE_HANG_MS` (180 000, as long as `victory warm`
+  allows one child process) is taken for one that hangs: its key is recorded,
+  the line says the run has a worker fewer. Only the driver call is timed —
+  waiting for memory, for a translation or for another load's turn is not the
+  driver's compiler, so a worker queued behind a hung compile is not taken
+  for one that hangs. The thread cannot be taken back; what the run can do is
+  not ask again tomorrow.
 
 A key recorded by the run is left out of that run too (the build already
 failed), and of every run after it until the fingerprint changes, or the file
-is removed, or `victory warm --again` retries it.
+is removed, or a `victory warm` pass makes it: a pass that made a key takes
+its line out of the list (`warm --again` retries the ones on it).
 
 ## The lines
 
@@ -88,7 +92,9 @@ not go quiet because a pipeline is on the list.
 ## Giants wait for a loading screen
 
 A pipeline whose last compile took `VICTORY_PIPELINE_GIANT_MS` (5000) or more
-is a giant. A worker no longer starts one while the title is presenting
+is a giant — unless the library served it the last time it was built
+(`pipeline-costs.txt` says `loaded`), because then it is a load of
+milliseconds and not a compile of seconds, whatever the slow list says. A worker no longer starts one while the title is presenting
 frames: a compile of seconds competes with them for the CPU and the driver's
 own memory, and a scene's giant is not worth a frame's stall. The giant stays
 queued, the worker takes other work, and it is made when the frames stop for
@@ -134,6 +140,9 @@ Run with `VICTORY_LOG=info VICTORY_LOG_FILE=<path>` and read:
 4. `shader run N: … D draws dropped` (`shader-costs.md`) — `D` includes the
    draws skipped for a key on the list, and the overlay says "THEIR PIPELINES
    CANNOT BE MADE" while they are the larger half of the drops.
+   After a `victory warm` pass that made a key on the list, its line is gone
+   from `warm-bad.txt` (the pass prints `N of the bad list made: their lines
+   are out of …`).
 5. `a giant pipeline waits for a loading screen` and `a giant pipeline left
    for a loading screen was made` — the giant deferral, in both directions. With
    `VICTORY_PIPELINE_GIANT_PLAYING=0`, neither appears and `shader run`'s

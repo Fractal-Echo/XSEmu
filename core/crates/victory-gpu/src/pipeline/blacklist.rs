@@ -186,32 +186,42 @@ pub(crate) fn record(key: &str, why: &str) {
     }
 }
 
-/// A pipeline build began on this thread.
-pub(crate) fn build_started(key: &str) {
+thread_local! {
+    /// The key of the pipeline being built on this thread, for [`driver_call`]:
+    /// the build around it may also wait — for memory, for a translation, for
+    /// a load's turn — and none of those waits is the driver's compiler.
+    static BUILDING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The build of the pipeline with `key` began on this thread.
+pub(crate) fn building(key: &str) {
     if !on() || !hangs_recorded() {
         return;
     }
-    let mut building = BUILDING.lock().unwrap_or_else(|e| e.into_inner());
-    building.push(Build { key: key.to_owned(), at: crate::host::now_ms(), told: false });
-    drop(building);
-    static WATCHER: std::sync::Once = std::sync::Once::new();
-    WATCHER.call_once(|| {
-        let _ = std::thread::Builder::new().name("victory-pipeline-hang".into()).spawn(watch);
-    });
+    BUILDING.with(|building| *building.borrow_mut() = Some(key.to_owned()));
 }
 
-/// The build of `key` on this thread ended, however it ended.
-pub(crate) fn build_ended(key: &str) {
+/// The build on this thread ended, however it ended.
+pub(crate) fn built() {
+    BUILDING.with(|building| *building.borrow_mut() = None);
+}
+
+/// Runs the driver's own compile and watches it: one that does not come back
+/// in [`hang_ms`] is recorded for the next run ([`watch`]). Waiting for
+/// memory ([`crate::compilemem`]) and translating happen outside it, so a
+/// worker queued behind a hung compile is not taken for one that hangs.
+pub(crate) fn driver_call<T>(call: impl FnOnce() -> T) -> T {
     if !on() || !hangs_recorded() {
-        return;
+        return call();
     }
-    let mut building = BUILDING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(at) = building.iter().position(|b| b.key == key) {
-        building.remove(at);
-    }
+    let Some(key) = BUILDING.with(|building| building.borrow().clone()) else { return call() };
+    let watching = Watched::start(&key);
+    let out = call();
+    drop(watching);
+    out
 }
 
-/// A build in flight: its key, when it began, and whether its stall has been
+/// A compile in flight: its key, when it began, and whether its stall has been
 /// recorded.
 struct Build {
     key: String,
@@ -219,7 +229,35 @@ struct Build {
     told: bool,
 }
 
-static BUILDING: Mutex<Vec<Build>> = Mutex::new(Vec::new());
+static IN_FLIGHT: Mutex<Vec<Build>> = Mutex::new(Vec::new());
+
+/// One compile in flight, taken out of the list however it ends (a panic in
+/// the driver call included: a compile that panicked has not hung).
+struct Watched(String);
+
+impl Watched {
+    fn start(key: &str) -> Watched {
+        IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).push(Build {
+            key: key.to_owned(),
+            at: crate::host::now_ms(),
+            told: false,
+        });
+        static WATCHER: std::sync::Once = std::sync::Once::new();
+        WATCHER.call_once(|| {
+            let _ = std::thread::Builder::new().name("victory-pipeline-hang".into()).spawn(watch);
+        });
+        Watched(key.to_owned())
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        let mut in_flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = in_flight.iter().position(|build| build.key == self.0) {
+            in_flight.remove(at);
+        }
+    }
+}
 
 /// Watches the builds in flight: one that has not come back in [`hang_ms`] is
 /// recorded for the next run. This run cannot take the thread back; what it
@@ -229,7 +267,7 @@ fn watch() {
         std::thread::sleep(LOOK);
         let hang = hang_ms();
         let stalled: Vec<(String, u64)> = {
-            let mut building = BUILDING.lock().unwrap_or_else(|e| e.into_inner());
+            let mut building = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
             let now = crate::host::now_ms();
             let mut stalled = Vec::new();
             for build in building.iter_mut() {
@@ -245,7 +283,7 @@ fn watch() {
             tracing::warn!(
                 key,
                 ms = ran,
-                "a pipeline's compile has not come back in {} s: its key is kept out of the next run, and this run has a worker fewer (VICTORY_PIPELINE_HANG=0: not recorded)",
+                "the driver's compile of a pipeline has not come back in {} s: its key is kept out of the next run, and this run has a worker fewer (VICTORY_PIPELINE_HANG=0: not recorded)",
                 ran / 1000
             );
             record(&key, &format!("the compile had not come back after {} ms", ran));
