@@ -94,6 +94,10 @@ if(XSEMU_FAKE_EMULATOR)
     set_tests_properties(tst_perf PROPERTIES TIMEOUT 600)
 
     # The launcher allows one emulator per PC, and tst_controllers runs a stand-in named xcl.exe to
-    # prove it; tests that start an emulator therefore take turns under ctest -j.
-    set_tests_properties(tst_controllers tst_ingame tst_perf PROPERTIES RESOURCE_LOCK emulator_slot)
+    # prove it. Every test that asks that question therefore takes turns under ctest -j: the ones that
+    # start an emulator, and the ones whose page action is refused while any other test's stand-in is
+    # running (a save transfer, a Core update). Without the shared lock they read each other's
+    # processes as another emulator and fail where a serial run passes.
+    set_tests_properties(tst_controllers tst_ingame tst_perf tst_update tst_savespage
+                         PROPERTIES RESOURCE_LOCK emulator_slot)
 endif()

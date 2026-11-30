@@ -12,8 +12,33 @@
 #include <QComboBox>
 #include <QDir>
 #include <QJsonObject>
+#include <QScrollArea>
 #include <QTemporaryDir>
 #include <QTest>
+
+namespace {
+
+// A click is hit-tested where the widget sits on screen, so a row that is laid out but scrolled out of
+// its list cannot be clicked: the press lands on the page instead, the signal never fires, and the
+// dialog the test then looks for is never built. Bring the row into the list's view first, the way a
+// person would scroll to it, and prove it is there before clicking.
+void clickInView(QAbstractButton* button)
+{
+    QVERIFY2(button && button->isVisibleTo(button->window()) && button->height() > 0,
+             qPrintable(QStringLiteral("%1 is not laid out yet").arg(button ? button->objectName() : QStringLiteral("the button"))));
+    for (QWidget* parent = button->parentWidget(); parent; parent = parent->parentWidget()) {
+        auto* area = qobject_cast<QScrollArea*>(parent);
+        if (!area)
+            continue;
+        area->ensureWidgetVisible(button, 0, 0);
+        QVERIFY2(area->viewport()->rect().contains(QRect(button->mapTo(area->viewport(), QPoint()), button->size())),
+                 qPrintable(QStringLiteral("%1 is still outside the list after scrolling to it").arg(button->objectName())));
+        break;
+    }
+    QTest::mouseClick(button, Qt::LeftButton);
+}
+
+}
 
 class TestSavesPage : public QObject {
     Q_OBJECT
@@ -60,16 +85,17 @@ void TestSavesPage::savesPageTransfersAndRestoresASlot()
     QTRY_VERIFY(w.findChild<QAbstractButton*>(QStringLiteral("transferSave-xsemu-") + slot));
     auto* transfer = w.findChild<QAbstractButton*>(QStringLiteral("transferSave-xsemu-") + slot);
     // the page is filled by a scan and laid out a moment after the row exists; a click on a row that is
-    // visible but not yet laid out (height 0) is not a click on the button at all
+    // visible but not yet laid out (height 0), or one below the list's fold, is not a click on the
+    // button at all
     QTRY_VERIFY(transfer->isVisibleTo(&w) && transfer->height() > 0);
-    QTest::mouseClick(transfer, Qt::LeftButton);
+    clickInView(transfer);
     auto* destination = w.findChild<QComboBox*>(QStringLiteral("saveDestination"));
     auto* proceed = w.findChild<QAbstractButton*>(QStringLiteral("continueSaveOperation"));
     QVERIFY(destination && proceed);
     const int targetIndex = destination->findData(victory.runner);
     QVERIFY(targetIndex >= 0);
     destination->setCurrentIndex(targetIndex);
-    QTest::mouseClick(proceed, Qt::LeftButton);
+    clickInView(proceed);
     const auto* progress = w.findChild<ProgressBlock*>(QStringLiteral("saveOperation"));
     QVERIFY(progress);
     QTRY_COMPARE(progress->state(), ProgressBlock::State::Finished);
@@ -78,7 +104,7 @@ void TestSavesPage::savesPageTransfersAndRestoresASlot()
     QCOMPARE(copied->blobs, incoming.blobs);
 
     QTRY_VERIFY(w.findChild<QAbstractButton*>(QStringLiteral("restoreSave-victory-nvidia")));
-    QTest::mouseClick(w.findChild<QAbstractButton*>(QStringLiteral("restoreSave-victory-nvidia")), Qt::LeftButton);
+    clickInView(w.findChild<QAbstractButton*>(QStringLiteral("restoreSave-victory-nvidia")));
     QCOMPARE(progress->state(), ProgressBlock::State::Running);
     QTRY_COMPARE(progress->state(), ProgressBlock::State::Finished);
     const auto restored = SaveStore::read(victory.root, *victory.format, slot, &error);
@@ -131,7 +157,7 @@ void TestSavesPage::customRunnerIsASaveSourceAndTarget()
     QTRY_VERIFY(w.findChild<QWidget*>(QStringLiteral("saveRunner-") + custom->id));
     auto* transfer = w.findChild<QAbstractButton*>(QStringLiteral("transferSave-") + custom->id + QLatin1Char('-') + slot);
     QTRY_VERIFY2(transfer && transfer->isVisibleTo(&w) && transfer->height() > 0, "the custom runner's slot is a transfer source");
-    QTest::mouseClick(transfer, Qt::LeftButton);
+    clickInView(transfer);
     auto* destination = w.findChild<QComboBox*>(QStringLiteral("saveDestination"));
     QVERIFY(destination);
     QVERIFY2(destination->findData(custom->id) < 0, "a slot is not offered to its own runner");
