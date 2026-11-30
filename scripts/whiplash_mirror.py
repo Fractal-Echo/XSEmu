@@ -38,8 +38,8 @@ import hashlib
 import io
 import json
 import re
-import shutil
 import sys
+import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -164,13 +164,17 @@ def main(argv: list[str]) -> int:
                 versions = json.loads(answer.read().decode("utf-8")).get("versions", [])
         else:
             versions = json.loads(Path(args.index_from).read_text(encoding="utf-8")).get("versions", [])
-    entry = build(args.zip, args.version, date, args.out)
-    for published in (v for v in versions if v.get("version") == args.version):
-        pinned = {f.get("name"): f.get("sha256") for f in (published.get("files") or {}).values()}
-        if pinned != {f["name"]: f["sha256"] for f in entry["files"].values()}:
-            shutil.rmtree(args.out / args.version)
-            print(f"{args.version} is already published with other bytes; give this zip a new --version", file=sys.stderr)
-            return 1
+    args.out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.out) as staging:
+        entry = build(args.zip, args.version, date, Path(staging))
+        for published in (v for v in versions if v.get("version") == args.version):
+            pinned = {f.get("name"): f.get("sha256") for f in (published.get("files") or {}).values()}
+            if pinned != {f["name"]: f["sha256"] for f in entry["files"].values()}:
+                print(f"{args.version} is already published with other bytes; give this zip a new --version", file=sys.stderr)
+                return 1
+        (args.out / args.version).mkdir(exist_ok=True)
+        for built in (Path(staging) / args.version).iterdir():
+            built.replace(args.out / args.version / built.name)
     versions = [entry] + [v for v in versions if v.get("version") != args.version]
     versions.sort(key=lambda v: [int(p) for p in v["version"].split(".")], reverse=True)
     index = {"name": "Whiplash source mirror for XSEmu Launcher", "mirror": MIRROR, "versions": versions}

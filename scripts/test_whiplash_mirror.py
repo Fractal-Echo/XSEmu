@@ -84,8 +84,10 @@ class Mirror(unittest.TestCase):
         self.assertEqual(whiplash_mirror.main(args), 0)
         with zipfile.ZipFile(self.zip, "a") as z:
             z.writestr("Whiplash/Whiplash/Whiplash-AMD/src/lib.rs", "// changed\n")
-        self.assertEqual(whiplash_mirror.main(args[:-2] + ["--out", str(self.root / "c"), "--index-from", str(index)]), 1)
-        self.assertFalse((self.root / "c" / "2026.11.30").exists())
+        published = {f.name: f.read_bytes() for f in (out / "2026.11.30").iterdir()}
+        self.assertEqual(whiplash_mirror.main(args), 1)
+        self.assertEqual({f.name: f.read_bytes() for f in (out / "2026.11.30").iterdir()}, published)
+        self.assertEqual(sorted(f.name for f in out.iterdir()), ["2026.11.30", "index.json"])
 
 
 if __name__ == "__main__":
