@@ -67,7 +67,8 @@ fn rung_ms(free: u64) -> u64 {
 }
 
 /// How long a host copy may go unused before the sweep may let it go, by the free RAM of the
-/// moment: `None` when the ladder is off (the sweep then uses its own, commit-based bound).
+/// moment: `None` when the ladder is off, or on its top rung (12 GiB or more free), where it
+/// shortens nothing; the sweep then uses its own bounds, the card's rule among them.
 pub(crate) fn idle_ms() -> Option<u64> {
     if !ladder_on() {
         return None;
@@ -75,7 +76,7 @@ pub(crate) fn idle_ms() -> Option<u64> {
     let free = crate::host::available_physical_ram()?;
     let rung = rung_ms(free);
     STATS[2].store(rung, Relaxed);
-    Some(rung)
+    (rung < KEPT_MS).then_some(rung)
 }
 
 /// Starts this module's thread (`victory-ram`): the ladder's scratch frees, once a second. A no-op
