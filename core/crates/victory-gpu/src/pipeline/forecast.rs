@@ -205,7 +205,7 @@ fn open() -> Option<State> {
 /// of `draw-order.txt`. A key drawn again (a later run, or later in this one)
 /// keeps its newest place; the order of the others is the file's.
 fn parse(text: &str) -> (HashMap<u32, Vec<String>>, HashMap<String, (u32, usize)>) {
-    let mut raw: HashMap<u32, Vec<String>> = HashMap::new();
+    let mut raw: Vec<(u32, &str)> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -213,25 +213,24 @@ fn parse(text: &str) -> (HashMap<u32, Vec<String>>, HashMap<String, (u32, usize)
         }
         let Some((segment, key)) = line.split_once(' ') else { continue };
         let (Ok(segment), true) = (segment.parse::<u32>(), is_key(key)) else { continue };
-        raw.entry(segment).or_default().push(key.to_owned());
+        raw.push((segment, key));
     }
-    let mut by_segment = HashMap::new();
+    // A key's newest line is its place, wherever in the record it is: the
+    // record is a union of runs, and a key drawn in another segment since
+    // (another save, another area) belongs to that one and to no older one.
+    let mut newest: HashMap<&str, usize> = HashMap::new();
+    for (at, (_, key)) in raw.iter().enumerate() {
+        newest.insert(key, at);
+    }
+    let mut by_segment: HashMap<u32, Vec<String>> = HashMap::new();
     let mut place = HashMap::new();
-    for (segment, keys) in raw {
-        // A key's last line is its place, and the order of those places is the
-        // segment's order.
-        let mut kept: Vec<String> = Vec::with_capacity(keys.len());
-        let mut seen = HashSet::new();
-        for key in keys.iter().rev() {
-            if seen.insert(key.as_str()) {
-                kept.push(key.clone());
-            }
+    for (at, &(segment, key)) in raw.iter().enumerate() {
+        if newest.get(key) != Some(&at) {
+            continue;
         }
-        kept.reverse();
-        for (at, key) in kept.iter().enumerate() {
-            place.insert(key.clone(), (segment, at));
-        }
-        by_segment.insert(segment, kept);
+        let keys = by_segment.entry(segment).or_default();
+        place.insert(key.to_owned(), (segment, keys.len()));
+        keys.push(key.to_owned());
     }
     (by_segment, place)
 }
@@ -442,8 +441,11 @@ fn start_keys(plan: &mut Option<known::Plan>, wanted: Vec<String>) {
                 continue;
             }
         }
-        let Some(plan) = plan.as_mut() else { return };
+        // (A key the prefetch, the title or an earlier prediction already has
+        // a pending for is moved up without the book: only a key that must be
+        // built needs its recipe.)
         let started = make::forecast_start(&key, || {
+            let plan = plan.as_mut()?;
             plan.recipe(&key).map(|(shaders, graphics)| make::Pending::new(shaders, graphics))
         });
         if started {
@@ -619,6 +621,17 @@ mod tests {
         assert_eq!(segments.get(&2).map(Vec::as_slice), Some(&[C.to_owned()][..]));
         assert_eq!(place.get(B), Some(&(1, 1)));
         assert_eq!(place.get(C), Some(&(2, 0)));
+    }
+
+    /// A key drawn in another segment since belongs to that one alone: the
+    /// record is a union of runs, and its older line is not a place.
+    #[test]
+    fn a_key_belongs_to_its_newest_segment() {
+        let text = format!("1 {A}\n1 {B}\n2 {A}\n2 {C}\n");
+        let (segments, place) = parse(&text);
+        assert_eq!(segments.get(&1).map(Vec::as_slice), Some(&[B.to_owned()][..]));
+        assert_eq!(segments.get(&2).map(Vec::as_slice), Some(&[A.to_owned(), C.to_owned()][..]));
+        assert_eq!(place.get(A), Some(&(2, 0)));
     }
 
     /// Lines that are not a segment and a key are left out, not guessed at.

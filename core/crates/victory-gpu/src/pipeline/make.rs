@@ -950,11 +950,6 @@ fn prefetch_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_PREFETCH").is_none_or(|v| v != "0"))
 }
 
-/// The early list's pipelines by key, made ready from the book of known
-/// pipelines (`known::recipes`) before the title creates them, or as the
-/// title created them first: one for each key, kept for the run.
-static PREFETCHED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>> = Mutex::new(None);
-
 /// The pending pipeline for a title pipeline just described: the one made
 /// ready for its key if there is one (it may be made already), else `p`.
 ///
@@ -965,16 +960,22 @@ static PREFETCHED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>
 /// (RTX 3060). Started from the book at the title's first pipeline, they
 /// are loaded during the logos and the menu.
 pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
-    // A pipeline the forecast started is being made already: the title's own
-    // pipeline must be that one, not a second build of the same key.
-    if let Some(started) = FORECASTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&p.key)) {
-        return started.clone();
+    // One pending per key for the run, whatever started it: the prefetch, the
+    // forecast, or the title's own creation. A key two of them hold would be
+    // built twice, and the draw that asks would wait on the build the other
+    // one is not doing.
+    let wanted = super::library::wanted_early(&p.key);
+    let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = started.get_or_insert_default();
+    if let Some(found) = map.get(&p.key) {
+        return found.clone();
     }
-    if !prefetch_on() || !super::library::wanted_early(&p.key) {
+    if !wanted {
         return Arc::new(p);
     }
-    let mut map = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner());
-    map.get_or_insert_default().entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    let p = Arc::new(p);
+    map.insert(p.key.clone(), p.clone());
+    p
 }
 
 /// At the title's first pipeline: the early list's pipelines are described
@@ -1018,42 +1019,52 @@ pub(crate) fn early(p: &Arc<Pending>) {
     early_start(p);
 }
 
-/// The pipelines the forecast started, by key, for the run: a title pipeline
-/// created for one of them takes this pending one, so the key is built once.
-static FORECASTED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+/// The pending pipeline of each key the prefetch, the forecast or the title
+/// itself started this run ([`adopt`]): one build per key.
+static STARTED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 
 /// Moves a pipeline a scene is about to need to the front ([`FORECAST`]): the
-/// early list's prefetch pending for `key` if there is one, else one `build`
-/// makes from the book. False when nothing was started: the key is started
-/// already, take long to make (a scene's compile is not a forecast's), or
-/// `build` has nothing for it.
+/// pending `key` has if one exists, else one `build` makes from the book.
+/// False when nothing changed: the key is made already, a draw asks for it or
+/// a worker is making it, it takes a second or more to make (a scene's
+/// compile is not a forecast's), or `build` has nothing for it.
 pub(super) fn forecast_start(key: &str, build: impl FnOnce() -> Option<Pending>) -> bool {
     // A compile that took a second or more the last time is a scene's draw
     // to ask for, not a forecast's: what a wrong forecast costs.
     if super::library::slow(key) {
         return false;
     }
-    if FORECASTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|map| map.contains_key(key)) {
+    if let Some(p) = STARTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(key)).cloned() {
+        return promote(&p);
+    }
+    let Some(p) = build() else { return false };
+    if p.left_out.is_some() || p.long || p.giant() {
         return false;
     }
-    let ready = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(key)).cloned();
-    let p = match ready {
-        Some(p) => p,
-        None => match build() {
-            Some(p) if p.left_out.is_none() && !p.long && !p.giant() => Arc::new(p),
-            _ => return false,
-        },
-    };
-    {
-        let mut started = FORECASTED.lock().unwrap_or_else(|e| e.into_inner());
-        let map = started.get_or_insert_default();
-        if map.contains_key(key) {
-            return false;
-        }
-        map.insert(key.to_owned(), p.clone());
+    let p = Arc::new(p);
+    // The title may have created one for this key while the book was read.
+    let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = started.as_ref().and_then(|map| map.get(key)).cloned() {
+        drop(started);
+        return promote(&found);
     }
-    start(&p, FORECAST);
-    true
+    started.get_or_insert_default().insert(key.to_owned(), p.clone());
+    drop(started);
+    promote(&p)
+}
+
+/// Queues `p` at [`FORECAST`] unless something better is happening already:
+/// made, asked for by a draw, or being made. True when it changed its place.
+fn promote(p: &Arc<Pending>) -> bool {
+    if p.made.get().is_some() {
+        return false;
+    }
+    let before = p.queue_state.load(Ordering::Relaxed);
+    if before >= FORECAST {
+        return false;
+    }
+    start(p, FORECAST);
+    p.queue_state.load(Ordering::Relaxed) > before
 }
 
 fn early_start(p: &Arc<Pending>) {
