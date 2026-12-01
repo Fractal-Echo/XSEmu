@@ -41,6 +41,7 @@ Read once, at the first host texture.
 | `VICTORY_VRAM_HIGH_PCT` (90) | Where a pass starts, as a whole percent of the card's budget. Also the share above which an allocation is not made on the card when the card cannot take it. |
 | `VICTORY_VRAM_LOW_PCT` | Where a pass stops: 85 for the once-a-second pass, 80 for the pass an allocation asks for. A value that is not 1 to 100, or a low that is not below the high, is refused and the defaults are used. |
 | `VICTORY_VRAM_BUDGET_MB` | Caps the budget both measure against, as before (it was already read by `Host::video_memory`). |
+| `VICTORY_SLOT_EVICT_FOR_ROOM` (on in `victory play`; `--set VICTORY_SLOT_EVICT_FOR_ROOM=0` off; needs `VICTORY_SLOT_EVICT=1`) | While the texture pass holds textures back for room, frees about as many bytes of textures as it held back (at most `VICTORY_SLOT_EVICT_MB` a sweep), even when the card is under slot eviction's own 85% line. Without it, eviction waited for that line, which leaves out what is kept for render targets and buffer copies, so it never started while the pass refused textures. It frees only textures no shader marked and no draw's table showed for `VICTORY_SLOT_EVICT_FOR_ROOM_IDLE_MS` (10,000), the biggest first, and a texture that came back is not freed again for `VICTORY_SLOT_EVICT_FOR_ROOM_PROTECT_MS` (180,000). The 5 s line `textures let go for textures held back for room` reports what it asked for and freed. |
 
 ## The PC's own memory: the ladder
 
@@ -81,7 +82,9 @@ Every line a run needs is already in its log; these are this module's:
   shared with the card … MB in use`).
 - `upload memory: W MB write-combined, by allocation …(B MB in N of exactly a pool block)… | the
   pools' blocks: upload …, shared …, texture staging … | kept with no list holding them: scratch
-  chunks …, copy sources … | … | write-combined outside the upload and staging blocks: R MB` — every five
+  chunks …, copy sources … | … | write-combined outside the upload and staging blocks: R MB | texture
+  blocks T (… MB, … MB free, … MB held by textures), host textures alive …; the card's own … MB in use
+  of … MB, the PC's shared with the card … MB in use` — every five
   seconds, after `process memory:`, in every build. It sets the census's write-combined memory (the
   driver's upload heaps) beside what the layer's pools and spares say they hold. R is what lies
   outside the upload-buffer and texture-staging pools' blocks: upload buffers of their own (scratch

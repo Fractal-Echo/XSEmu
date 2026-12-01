@@ -739,6 +739,14 @@ pub(crate) fn cpu_blocks() -> [(u64, u64); 3] {
     }]
 }
 
+/// For the upload memory line (`crate::procmem`): the texture blocks (both pools), the bytes free
+/// in them, and the bytes textures hold in them. A block is a heap of the card's; one Windows keeps
+/// in the PC's memory instead (the card's budget full) is write-combined memory of the process.
+pub(crate) fn texture_blocks() -> [u64; 3] {
+    let (t, s) = (lock(&TEXTURES), lock(&SMALL));
+    [(t.blocks() + s.blocks()) as u64, t.free_bytes + s.free_bytes, HELD.load(Ordering::Relaxed)]
+}
+
 /// Whether the texture blocks are counted in the log every five seconds
 /// (`VICTORY_POOL_STATS=1`; off by default): how full the blocks are, how
 /// their free bytes lie, the textures by the size of their pieces, and what

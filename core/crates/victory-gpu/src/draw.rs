@@ -3980,6 +3980,9 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
+        // Bytes held back for room, told after the loop
+        // (`crate::resource::held_for_room`).
+        let mut held_bytes = 0u64;
         let baking = crate::texture::BAKING.get();
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         let frame_pass = !required && !baking && sync.is_none();
@@ -4337,6 +4340,7 @@ impl State {
                         && first_upload_reserve(reserve, memory, reserve);
                     if !first_upload {
                         refused += 1;
+                        held_bytes += reserve;
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
                             // Held back for the frames of about four seconds
@@ -4634,6 +4638,7 @@ impl State {
                 None => Told::Done(again),
             });
         }
+        crate::resource::held_for_room(held_bytes);
         // Told before anything after the loop looks at the queue.
         tells.flush();
         if sync.is_none() && baking && served {

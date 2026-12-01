@@ -1976,17 +1976,21 @@ pub(crate) fn make_waiting() {
 /// `VICTORY_SAMPLED_MARKS=1`, the textures left out for the third reason
 /// that no shader marked since `cutoff` through any of their slots, and no
 /// table showed (`crate::sampled`): those eviction could take if it trusted
-/// the marks. With `VICTORY_SAMPLED_EVICT=1` it does, for those whose
-/// other slots are all a draw's to make again: their slots picked by index
-/// come with the others, flagged (the third field), and are queued again
-/// once a shader reads them (`crate::sampled::evicted`).
+/// the marks. With `VICTORY_SAMPLED_EVICT=1` or `trust` (eviction for
+/// textures held back for room, `VICTORY_SLOT_EVICT_FOR_ROOM=1`) it does,
+/// for those whose other slots are all a draw's to make again: their slots
+/// picked by index come with the others, flagged (the third field), and are
+/// queued again once a shader reads them (`crate::sampled::evicted`). The
+/// fifth result: how many of `raws` any slot of a shader heap shows (the
+/// rest no slot shows, and slot eviction leaves them to the sweep).
 #[cfg(windows)]
 #[allow(clippy::type_complexity)]
 pub(crate) fn evictable_slots(
     raws: &std::collections::HashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
-) -> (std::collections::HashMap<usize, Vec<(usize, u32, bool)>>, u64, u64, Vec<usize>) {
+    trust: bool,
+) -> (std::collections::HashMap<usize, Vec<(usize, u32, bool)>>, u64, u64, Vec<usize>, u64) {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
     let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32, bool)>> = std::collections::HashMap::new();
     let mut blocked = std::collections::HashSet::new();
@@ -1994,6 +1998,7 @@ pub(crate) fn evictable_slots(
     let mut other = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
     let mut sampled = std::collections::HashSet::new();
+    let mut shown = std::collections::HashSet::new();
     {
         // (The heaps stay while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -2003,6 +2008,7 @@ pub(crate) fn evictable_slots(
                 continue;
             };
             for (index, raw, ok, lately, indexed) in host.slots_showing(&set, frame, cutoff) {
+                shown.insert(raw);
                 if lately {
                     seen.insert(raw);
                 }
@@ -2027,7 +2033,7 @@ pub(crate) fn evictable_slots(
         .filter(|raw| !sampled.contains(raw) && !seen.contains(raw))
         .filter_map(|raw| raws.get(raw).copied())
         .collect();
-    let trusted = crate::sampled::evict_on();
+    let trusted = trust || crate::sampled::evict_on();
     by_texture.retain(|raw, _| {
         !seen.contains(raw) && (!blocked.contains(raw) || trusted && !other.contains(raw) && !sampled.contains(raw))
     });
@@ -2036,6 +2042,7 @@ pub(crate) fn evictable_slots(
         kept,
         blocked.len() as u64,
         cold,
+        shown.len() as u64,
     )
 }
 
