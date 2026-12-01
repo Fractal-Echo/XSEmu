@@ -12937,6 +12937,66 @@ impl Batch {
         PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
     }
 
+    /// Every copy of the flush in one dispatch (`VICTORY_COPY_SPREAD`, on
+    /// unless `0`): the refreshes planned here — the sift's answer, the runs,
+    /// the 4 KiB parts — then all of their runs copied on every thread the
+    /// machine has and on this one, the byte-heavy ones first, and the pages'
+    /// marks published only after all of them are in.
+    ///
+    /// A refresh at a time left the copies to one thread's share each (run
+    /// 33: 43.2 MB in 11.79 ms, 19.3 MB on one thread at 3.8 GB/s a core and
+    /// 23.6 MB on the pool over 2.8 threads of 8). The work is the bytes, not
+    /// the refresh, so the dispatch is over the bytes.
+    fn spread_refreshes(&mut self) {
+        const PART: usize = 256 << 10;
+        let started = std::time::Instant::now();
+        let entries = std::mem::take(&mut self.refreshes);
+        let mut plans = Vec::with_capacity(entries.len());
+        let mut parts: Vec<(usize, usize, usize, bool)> = Vec::new();
+        let mut copied = 0usize;
+        for (shadow, from, to) in &entries {
+            let (made, whole) = shadow.plans(*from, *to);
+            copied += whole;
+            for plan in made {
+                let index = plans.len();
+                for &(a, b, known) in plan.runs() {
+                    let mut at = a;
+                    while at < b {
+                        // Whole pages to a part.
+                        let next = ((at / crate::watch::PAGE + 1) * crate::watch::PAGE).min(b);
+                        parts.push((index, at, next, known));
+                        at = next;
+                    }
+                }
+                plans.push(plan);
+            }
+        }
+        // Byte-heavy pieces first: the threads take their share in that
+        // order, so the long ones start together and the short ones fill in.
+        parts.sort_unstable_by_key(|&(_, from, to, _)| std::cmp::Reverse(to - from));
+        if parts.len() > 1 {
+            crate::shadow::wide_each_scoped(parts.len(), 1, &|lo, hi| {
+                for &(plan, from, to, known) in &parts[lo..hi] {
+                    plans[plan].copy(from, to, known);
+                }
+            });
+        } else if let Some(&(plan, from, to, known)) = parts.first() {
+            plans[plan].copy(from, to, known);
+        }
+        let mut bytes = copied;
+        for (shadow, from, to) in &entries {
+            shadow.refresh_check(*from, *to);
+        }
+        for plan in &plans {
+            bytes += plan.bytes();
+            plan.settle();
+        }
+        PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        PREPARING[1].fetch_add(bytes as u64, Ordering::Relaxed);
+        COPIES[0].fetch_add(bytes as u64, Ordering::Relaxed);
+        crate::cores::log::note(crate::cores::log::COPIES, started.elapsed().as_micros() as u64);
+    }
+
     fn flush(&mut self) {
         // (From here on, so the textures are inside the refreshes figure the
         // split is taken from — and the figure begins here, empty flush or
@@ -13016,7 +13076,9 @@ impl Batch {
             lap = std::time::Instant::now();
         }
         let copy_began = std::time::Instant::now();
-        if wide_refresh() && self.refreshes.len() >= 4 {
+        if crate::toggled!("VICTORY_COPY_SPREAD") && !self.refreshes.is_empty() {
+            self.spread_refreshes();
+        } else if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.

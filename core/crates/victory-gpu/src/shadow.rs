@@ -4734,6 +4734,86 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
     out
 }
 
+/// A refresh's copies, planned by [`Shadow::plan_refresh`] and made by
+/// whoever is free ([`crate::host`]'s flush): the runs still to copy, the
+/// pages they earn, and the asking that planned them.
+pub(crate) struct Refreshed<'a> {
+    shadow: &'a Shadow,
+    from: usize,
+    to: usize,
+    now: u64,
+    runs: Vec<(usize, usize, bool)>,
+    /// Pages taken before and written since: each and the asking it was
+    /// taken at, for the mark's re-check ([`Refreshed::settle`]).
+    again_at: Vec<(usize, u64)>,
+    /// The parts the journal says were written of each of them.
+    parts: Vec<u16>,
+    /// The pages whose mark becomes `now` once every part of them is copied.
+    stamp: Vec<usize>,
+}
+
+impl Refreshed<'_> {
+    /// The runs to copy: (from, to, whether the copy held it before).
+    pub(crate) fn runs(&self) -> &[(usize, usize, bool)] {
+        &self.runs
+    }
+
+    /// The bytes of them.
+    pub(crate) fn bytes(&self) -> usize {
+        self.runs.iter().map(|&(from, to, _)| to - from).sum()
+    }
+
+    /// Copies `[from, to)` of one of the runs ([`Shadow::take_run`]), cut as
+    /// the flush's dispatch cuts it.
+    pub(crate) fn copy(&self, from: usize, to: usize, known: bool) {
+        self.shadow.take_run(from, to, known);
+    }
+
+    /// Marks the pages copied, once the bytes of every run of every plan of
+    /// the flush are in. A page taken before is marked only when every part
+    /// the journal reported written of it was copied: a part written after
+    /// this plan's asking is in no mask, so the page keeps the mark it had,
+    /// and the next refresh, whose asking is newer than that write, copies it.
+    pub(crate) fn settle(&self) {
+        let shadow = self.shadow;
+        let base = shadow.start as usize / PAGE;
+        let raced = if self.parts.iter().any(|&p| p != u16::MAX) {
+            let asked: Vec<(usize, u64)> =
+                self.again_at.iter().zip(&self.parts).filter(|(_, p)| **p != u16::MAX).map(|(&(page, _), _)| (page, self.now)).collect();
+            let since = crate::watch::parts_written(&asked);
+            let mut raced: Vec<usize> = asked.iter().zip(&since).filter(|(_, p)| **p != 0).map(|(&(page, _), _)| page).collect();
+            raced.sort_unstable();
+            raced
+        } else {
+            Vec::new()
+        };
+        let _lock = shadow.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for &i in &self.stamp {
+            if raced.binary_search(&(i + base)).is_err() {
+                shadow.copied[i].store(self.now, Ordering::Release);
+            }
+        }
+        if crate::watch::light() {
+            // All of the range is in the copy as of this asking.
+            let (from, to, now) = (self.from, self.to, self.now);
+            let prev1_len = shadow.ranged[1].1.load(Ordering::Relaxed).saturating_sub(shadow.ranged[1].0.load(Ordering::Relaxed));
+            let update_longest = to - from >= prev1_len;
+            let seq = shadow.ranged_seq.load(Ordering::Relaxed);
+            shadow.ranged_seq.store(seq + 1, Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Release);
+            shadow.ranged[0].0.store(from, Ordering::Relaxed);
+            shadow.ranged[0].1.store(to, Ordering::Relaxed);
+            shadow.ranged[0].2.store(now, Ordering::Relaxed);
+            if update_longest {
+                shadow.ranged[1].0.store(from, Ordering::Relaxed);
+                shadow.ranged[1].1.store(to, Ordering::Relaxed);
+                shadow.ranged[1].2.store(now, Ordering::Relaxed);
+            }
+            shadow.ranged_seq.store(seq + 2, Ordering::Release);
+        }
+    }
+}
+
 /// The bytes the written parts `parts` of `pages` hold inside `[from, to)`,
 /// the number of a page-at-a-time copy that only those parts need: what
 /// [`Shadow::copy_stale`] counts beside the bytes it copies.
@@ -4927,6 +5007,44 @@ mod copy_parts_tests {
         // Marked now: quiet until the title writes again.
         let (now, written) = watch::writes(from, to, true).expect("ours");
         assert_eq!(copy.copy_stale(from, to, now, &written), 0);
+        watch::disown(at);
+        drop(room);
+    }
+
+    /// A refresh planned by [`Shadow::plans`] and copied in pieces, in any
+    /// order, is the copy `copy_stale` makes, and its page is marked only
+    /// after the pieces are in ([`Refreshed::settle`]).
+    #[test]
+    fn a_planned_refresh_copies_every_piece_it_planned() {
+        const PART: usize = PAGE / 16;
+        let (room, at, copy, side) = room(2);
+        let (from, to) = (at, at + 2 * PAGE);
+        assert_eq!(refresh(&copy, at, 2 * PAGE), 2 * PAGE);
+        // SAFETY: both offsets are inside `room`, the allocation the copy
+        // reads as title memory, and nothing else writes there in this test.
+        unsafe {
+            (at as *mut u8).add(PAGE + 2 * PART).write_volatile(0xA2);
+            (at as *mut u8).add(PAGE + 9 * PART + 5).write_volatile(0xB9);
+        }
+        watch::owner_wrote(at + PAGE + 2 * PART, 1);
+        watch::owner_wrote(at + PAGE + 9 * PART + 5, 1);
+        let (plans, whole) = copy.plans(from, to - from);
+        assert_eq!(whole, 0, "the memory is ours, so the journal answers");
+        assert_eq!(plans.len(), 1);
+        let plan = &plans[0];
+        assert_eq!(plan.bytes(), 2 * PART);
+        let runs = plan.runs().to_vec();
+        // Last piece first, as a flush's threads take them.
+        for &(a, b, known) in runs.iter().rev() {
+            plan.copy(a, b, known);
+        }
+        plan.settle();
+        assert_eq!(side[PAGE + 2 * PART], 0xA2);
+        assert_eq!(side[PAGE + 9 * PART + 5], 0xB9);
+        // Marked: a refresh planned after it has nothing left to copy.
+        let (plans, whole) = copy.plans(from, to - from);
+        assert_eq!(whole, 0);
+        assert_eq!(plans.iter().map(|p| p.bytes()).sum::<usize>(), 0);
         watch::disown(at);
         drop(room);
     }
@@ -6639,7 +6757,7 @@ impl Shadow {
     /// destinations make) and the card reads old bytes there: said with
     /// the copy and the address. One that differs once is a write of the
     /// title's that arrived between the refresh and the look.
-    fn refresh_check(&self, from: usize, to: usize) {
+    pub(crate) fn refresh_check(&self, from: usize, to: usize) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
             return;
@@ -6687,13 +6805,16 @@ impl Shadow {
         }
     }
 
-    /// Copies the pages of `[from, to)` written after their last copy
-    /// (`written`: last writes by page, in page order; `now`: this
-    /// asking), in the 4 KiB parts the journal says were written of pages
-    /// taken before, whole pages elsewhere ([`by_parts`]).
-    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+    /// The copies [`Shadow::copy_stale`] would make of `[from, to)`, planned
+    /// without copying: `written` are the last writes by page (in page order)
+    /// and `now` this asking ([`crate::watch::writes`]).
+    ///
+    /// A flush plans every refresh it has first and then copies all of their
+    /// runs in one dispatch ([`crate::host`]'s `spread`), so that a copy is
+    /// one thread's share whatever refresh it belongs to; [`Refreshed::settle`]
+    /// marks the pages after the bytes of all of them are in.
+    pub(crate) fn plan_refresh(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> Refreshed<'_> {
         let base = self.start as usize / PAGE;
-        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
         // were copied again at every refresh of the range, written or not:
@@ -6704,9 +6825,10 @@ impl Shadow {
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
-        // Whole pages whose copied epoch becomes `now` once `take_all` finishes:
-        // lock-free `nothing_new_with` / `nothing_new_single` readers load `copied`
-        // without `copy_lock`, so stamps must be published only after their bytes land.
+        // Whole pages whose copied epoch becomes `now` once the bytes land:
+        // lock-free `nothing_new_with` / `nothing_new_single` readers load
+        // `copied` without `copy_lock`, so stamps must be published only
+        // after their bytes land.
         let mut stamp: Vec<usize> = Vec::new();
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
@@ -6757,50 +6879,98 @@ impl Shadow {
         WRITTEN[2].fetch_add(parts.iter().map(|p| p.count_ones() as u64).sum(), Ordering::Relaxed);
         let runs = if crate::toggled!("VICTORY_COPY_PARTS") { by_parts(runs, &again_at, &parts) } else { runs };
         WRITTEN[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
-        let bytes = self.take_all(runs);
-        // A page taken before is marked copied only when every part the
-        // journal reported written of it was copied: a part written after
-        // this refresh's asking is not in the mask, so the page keeps the
-        // mark it had and the next refresh, whose asking is newer than that
-        // write, copies it. (A page taken whole has all of it, mask or not.)
-        let raced = if parts.iter().any(|&p| p != u16::MAX) {
-            let asked: Vec<(usize, u64)> = again_at.iter().zip(&parts).filter(|(_, p)| **p != u16::MAX).map(|(&(page, _), _)| (page, now)).collect();
-            let since = crate::watch::parts_written(&asked);
-            let mut raced: Vec<usize> = asked.iter().zip(&since).filter(|(_, p)| **p != 0).map(|(&(page, _), _)| page).collect();
-            raced.sort_unstable();
-            raced
-        } else {
-            Vec::new()
-        };
-        for i in stamp {
-            if raced.binary_search(&(i + base)).is_err() {
-                self.copied[i].store(now, Ordering::Release);
-            }
+        Refreshed { shadow: self, from, to, now, runs, again_at, parts, stamp }
+    }
+
+    /// The copies of `[from, to)` whose memory is not write-watched, planned:
+    /// copied whole here, as [`Shadow::update_free`] does, and counted in the
+    /// bytes returned.
+    fn plan_whole(&self, from: usize, to: usize) -> usize {
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        self.copy(from, to);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+        to - from
+    }
+
+    /// [`Shadow::update`] planned instead of done: the copies it would make of
+    /// `[address, address + len)` ([`Refreshed`]), and the bytes it copied
+    /// here already (memory no write watch answers for, which a plan would
+    /// not leave to another thread).
+    pub(crate) fn plans(&self, address: usize, len: usize) -> (Vec<Refreshed<'_>>, usize) {
+        let mut plans = Vec::new();
+        let mut copied = 0;
+        // In place: the card reads title memory itself.
+        if self.place.is_some() {
+            return (plans, copied);
         }
-        if crate::watch::light() {
-            // All of the range is in the copy as of this asking.
-            let prev1_len = self.ranged[1].1.load(Ordering::Relaxed).saturating_sub(self.ranged[1].0.load(Ordering::Relaxed));
-            let update_longest = to - from >= prev1_len;
-            let seq = self.ranged_seq.load(Ordering::Relaxed);
-            self.ranged_seq.store(seq + 1, Ordering::Relaxed);
-            std::sync::atomic::fence(Ordering::Release);
-            self.ranged[0].0.store(from, Ordering::Relaxed);
-            self.ranged[0].1.store(to, Ordering::Relaxed);
-            self.ranged[0].2.store(now, Ordering::Relaxed);
-            if update_longest {
-                self.ranged[1].0.store(from, Ordering::Relaxed);
-                self.ranged[1].1.store(to, Ordering::Relaxed);
-                self.ranged[1].2.store(now, Ordering::Relaxed);
-            }
-            self.ranged_seq.store(seq + 2, Ordering::Release);
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return (plans, copied);
         }
+        let mut busy: Vec<(usize, usize)> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .filter(|&(a, e)| a < to && e > from)
+            .collect();
+        if !busy.is_empty() {
+            // Around ranges shaders are writing: the gaps, each as below.
+            busy.sort_unstable();
+            let mut at = from;
+            for (a, e) in busy {
+                if a > at {
+                    copied += self.plan_free(at, a, &mut plans);
+                }
+                at = at.max(e);
+            }
+            if at < to {
+                copied += self.plan_free(at, to, &mut plans);
+            }
+            return (plans, copied);
+        }
+        copied += self.plan_free(from, to, &mut plans);
+        (plans, copied)
+    }
+
+    /// [`Shadow::plans`] of one gap between ranges shaders are writing.
+    fn plan_free<'a>(&'a self, from: usize, to: usize, plans: &mut Vec<Refreshed<'a>>) -> usize {
+        if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+                // (A range whose blocks rest after a write has no guard now.)
+                let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
+                self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                plans.push(self.plan_refresh(from, to, now, &written));
+                return 0;
+            }
+            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            say_not_watched(from, to);
+        }
+        self.plan_whole(from, to)
+    }
+
+    /// Copies the pages of `[from, to)` written after their last copy
+    /// (`written`: last writes by page, in page order; `now`: this
+    /// asking), in the 4 KiB parts the journal says were written of pages
+    /// taken before, whole pages elsewhere ([`by_parts`]).
+    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+        let plan = self.plan_refresh(from, to, now, written);
+        let bytes = self.take_all(plan.runs());
+        plan.settle();
         bytes
     }
 
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
-    fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
+    fn take_all(&self, runs: &[(usize, usize, bool)]) -> usize {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
@@ -6810,9 +6980,9 @@ impl Shadow {
         COST[7].fetch_add(runs.len() as u64, Ordering::Relaxed);
         if bytes < LONG || !crate::watch::light() {
             let began = std::time::Instant::now();
-            for (from, to, known) in runs {
+            for &(from, to, known) in runs {
                 let started = std::time::Instant::now();
-                self.take(from, to, known);
+                self.take_run(from, to, known);
                 note_run(to - from, started.elapsed().as_nanos() as u64);
             }
             COST[0].fetch_add(bytes as u64, Ordering::Relaxed);
@@ -6820,7 +6990,7 @@ impl Shadow {
             return bytes;
         }
         let mut parts = Vec::with_capacity(bytes / PART + runs.len());
-        for (from, to, known) in runs {
+        for &(from, to, known) in runs {
             let mut at = from;
             while at < to {
                 // Whole pages to a part.
@@ -6837,7 +7007,7 @@ impl Shadow {
             let this = unsafe { &*(this as *const Shadow) };
             let (from, to, known) = parts[i];
             let started = std::time::Instant::now();
-            this.take(from, to, known);
+            this.take_run(from, to, known);
             let nanos = started.elapsed().as_nanos() as u64;
             COST[3].fetch_add(nanos, Ordering::Relaxed);
             note_run(to - from, nanos);
@@ -6922,6 +7092,15 @@ impl Shadow {
             }
         });
         to - from
+    }
+
+    /// [`Shadow::take`] of one run, the copy's bytes held aside from title
+    /// bytes merged into it meanwhile ([`Shadow::merge_under_writes`]): a
+    /// flush's copies run on every thread at once and hold no `copy_lock`
+    /// ([`Shadow::plan_refresh`]).
+    fn take_run(&self, from: usize, to: usize, known: bool) {
+        let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
+        self.take(from, to, known);
     }
 
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
