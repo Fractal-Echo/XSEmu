@@ -124,12 +124,6 @@ pub(crate) struct Shadow {
     before_me: Mutex<Vec<std::sync::Weak<Shadow>>>,
     /// With [`grow`]: a longer window took this one's place ([`TAKEN_OVER`]).
     taken_over: std::sync::atomic::AtomicBool,
-    /// What the asks for it are for, as the ask that made it said
-    /// ([`crate::cardmeter::Reads::raw`]; 0: an ask that does not say).
-    /// `crate::cardmeter` counts its reads by that kind, and
-    /// `VICTORY_DIRECT`'s placement follows what the meter says of it
-    /// ([`decide`]).
-    reads: u8,
 }
 
 /// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
@@ -398,46 +392,6 @@ fn card_limits() -> (u64, u64) {
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Where a title buffer of `size` bytes goes at its first use (`VICTORY_DIRECT`; one value, so
-/// that no buffer can be both on the card and in the title's pages).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Where {
-    /// Its copy is in the card's memory, whatever its size.
-    CardAnySize,
-    /// Its copy is in the card's memory when the size rule takes it.
-    CardBySize,
-    /// No card side: the title's own pages, where they can be opened.
-    TitlePages,
-}
-
-/// What [`Where`] follows: the meter's reads of the buffer's kind a frame
-/// (`None`: no count for it) and the size rule.
-///
-/// A kind read more than once a frame is one the card's own memory is worth
-/// at any size: the card reads a copy in the PC's memory at 10.9 GB/s and the
-/// title's own pages at 13.0, where its memory is 608 (measured on this PC,
-/// `docs/core-memory.md`). One read less than that a frame does not take the
-/// card's memory at all — it costs VRAM and saves the card nothing — and a
-/// kind the meter has no count for keeps the size rule, which is what the
-/// placement was before the meter (`size >= least`, or `all`).
-fn decide(size: u64, least: u64, all: bool, reread: Option<f32>) -> Where {
-    match reread {
-        Some(reads) if reads > 1.0 => Where::CardAnySize,
-        Some(_) => Where::TitlePages,
-        None if all || size >= least => Where::CardBySize,
-        None => Where::TitlePages,
-    }
-}
-
-/// What a buffer's first use does with it from [`Where`]: `(a copy in the
-/// card's memory, its place in the title's pages)`, one of them and never
-/// both. `cards` is the card sides' switch ([`cards`]); the place is only the
-/// permission to ask (`crate::inplace::place_for` asks the memory itself).
-fn placement(cards: bool, at: Where) -> (bool, bool) {
-    let card = cards && at != Where::TitlePages;
-    (card, !card)
-}
-
 /// Whether the texture queue leaves room on the card for the card copies
 /// of title buffers that are not made yet
 /// (`VICTORY_CARD_ROOM_FOR_BUFFERS=1`; off by default).
@@ -557,27 +511,10 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
-/// [`card_limits`] (`least`) and below 1 GiB (the compare counts in 32
-/// bits), and the host has what it takes (`Host::card_ready`).
+/// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
+/// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    card_side_for(size, None)
-}
-
-/// [`card_for`] for a buffer of a kind the meter saw read more than once a
-/// frame ([`Where::CardAnySize`]): no least size, since the card's memory is
-/// what saves the reads it makes.
-fn card_for_any_size(size: u64) -> Option<ID3D12Resource> {
-    card_side_for(size, Some(0))
-}
-
-/// No card side, for a buffer of a kind the meter saw read once a frame at
-/// most ([`Where::TitlePages`]).
-fn no_card(_: u64) -> Option<ID3D12Resource> {
-    None
-}
-
-fn card_side_for(size: u64, least: Option<u64>) -> Option<ID3D12Resource> {
-    let there = card_room_for(size, least);
+    let there = card_room_for(size);
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
     }
@@ -617,13 +554,12 @@ fn reserve_card_copy_bytes(bytes: &AtomicU64, size: u64, most: u64) -> bool {
     true
 }
 
-/// [`card_for`] in the card's own memory; `least` is the smallest size the
-/// caller takes (none: [`card_limits`]').
-fn card_room_for(size: u64, least: Option<u64>) -> Option<ID3D12Resource> {
+/// [`card_for`] in the card's own memory.
+fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !cards() {
         return None;
     }
-    let (least, most) = (least.unwrap_or(card_limits().0), card_limits().1);
+    let (least, most) = card_limits();
     if !card_copy_size_allowed(size, least) {
         return None;
     }
@@ -4564,9 +4500,6 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
-        if let Some(reads) = crate::cardmeter::Reads::of(self.reads) {
-            crate::cardmeter::gone(reads);
-        }
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -5417,9 +5350,6 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        if let Some(reads) = crate::cardmeter::Reads::of(self.reads) {
-            crate::cardmeter::read(reads);
-        }
         let len = len.min(self.start + self.len - address);
         #[cfg(feature = "diagnostics")]
         crate::facewatch::asked(self.face_side(), address, len);
@@ -5519,7 +5449,6 @@ impl Shadow {
             place: None,
             before_me: Mutex::default(),
             taken_over: Default::default(),
-            reads: 0,
         }
     }
 
@@ -7928,15 +7857,7 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(None, address, len, false)
-}
-
-/// [`find`] for an ask that says what it is for (`crate::cardmeter::Reads`):
-/// the copy it makes carries that kind, its reads are counted under it, and
-/// `VICTORY_DIRECT`'s placement follows what the meter says of it
-/// ([`decide`]). A copy already made keeps the kind it was made with.
-pub(crate) fn find_of(reads: crate::cardmeter::Reads, address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(Some(reads), address, len, false)
+    lookup(address, len, false)
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -7961,13 +7882,11 @@ pub(crate) fn find_of(reads: crate::cardmeter::Reads, address: u64, len: u64) ->
 /// window is taken when it is there; when it is not, a window that begins
 /// in the cell and holds the range (made for an ask over more than one
 /// cell) is taken over making the cell's own ([`TAKEN`]).
-/// `reads` is what the ask is for (`crate::cardmeter::Reads`): every ask
-/// that takes a window this way is a draw's own range.
-pub(crate) fn find_any(reads: crate::cardmeter::Reads, address: u64, len: u64) -> Option<Arc<Shadow>> {
+pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() && !take_longer() {
-        return lookup(Some(reads), address, len, false);
+        return find(address, len);
     }
-    lookup(Some(reads), address, len, true)
+    lookup(address, len, true)
 }
 
 /// `VICTORY_WINDOW_TAKE=1`: on whole windows, a draw takes a longer window
@@ -8019,18 +7938,7 @@ pub(crate) fn peek_overlapping(address: u64, len: u64) -> Vec<Arc<Shadow>> {
     out
 }
 
-/// The copy `shadow` as the ask that made it said it ([`find_of`]): the kind it carries, so that
-/// `crate::cardmeter` counts its reads under it, and the kind's copies alive for the meter's
-/// reads a copy a frame.
-fn said(mut shadow: Shadow, reads: Option<crate::cardmeter::Reads>) -> Arc<Shadow> {
-    if let Some(kind) = reads {
-        shadow.reads = kind.raw();
-        crate::cardmeter::made(kind);
-    }
-    Arc::new(shadow)
-}
-
-fn lookup(reads: Option<crate::cardmeter::Reads>, address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -8080,31 +7988,21 @@ fn lookup(reads: Option<crate::cardmeter::Reads>, address: u64, len: u64, any: b
         let big = cards()
             && (size >= card_limits().0 || card_all())
             && CARD_BYTES[0].load(Ordering::Relaxed) + size <= card_limits().1;
-        // `VICTORY_DIRECT` (`crate::inplace::direct`): the kind's reads a frame and the size
-        // decide, not the room left. A buffer the card reads more than once a frame never goes
-        // in the title's pages, whatever its size, and one of a kind it reads less than that a
-        // frame does not take the card's memory at all; a kind the meter has no count for keeps
-        // the size rule. Under VRAM pressure run 4 placed the very buffers `cards` would have
-        // taken, at a 46th of the rate (ZOR-714): what the meter has seen read is what may not
-        // be placed.
-        let goes = if crate::inplace::direct() {
-            decide(size, card_limits().0, card_all(), reads.and_then(crate::cardmeter::reread))
-        } else if big {
-            Where::CardBySize
-        } else {
-            Where::TitlePages
-        };
-        // (The other half of the pair is its place in the title's pages, exactly when it has
-        // no card side: [`placement`] decides both together.)
-        let (worth_carding, _) = placement(cards(), goes);
+        // `VICTORY_DIRECT` (`crate::inplace::direct`): the size alone decides, not the room
+        // left. A buffer this big is read too often to stay in the PC's memory past that room,
+        // and under VRAM pressure run 4 placed the very buffers `cards` would have taken, at a
+        // 46th of the rate (ZOR-714). Below the size, the card reads the title's pages at the
+        // same rate as a copy, so the copy is what goes.
+        let carded_by_size = cards() && (size >= card_limits().0 || card_all());
+        let worth_carding = if crate::inplace::direct() { carded_by_size } else { big };
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(said(Shadow::placed(placed, key.0, len, false), reads));
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
         if !worth_carding && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(said(Shadow::placed(placed, key.0, len, false), reads));
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
         // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
@@ -8127,22 +8025,10 @@ fn lookup(reads: Option<crate::cardmeter::Reads>, address: u64, len: u64, any: b
             let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
             shadow.mapped = true;
             *shadow.wc.get_mut() = 2;
-            entry.shadow = Some(said(shadow, reads));
+            entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
-        // A buffer the meter says is read once a frame at most takes no card copy, also not when the
-        // title's pages cannot be opened for it: the fallback is the host copy it had before the
-        // card sides, and the VRAM the rule exists to save stays free.
-        let make_card = if crate::inplace::direct() {
-            match goes {
-                Where::CardAnySize => card_for_any_size,
-                Where::CardBySize => card_for,
-                Where::TitlePages => no_card,
-            }
-        } else {
-            card_for
-        };
-        let (buffer, data, cpu) = buffer_sides(size, make_card, &CARD_BYTES[0])?;
+        let (buffer, data, cpu) = buffer_sides(size, card_for, &CARD_BYTES[0])?;
         let card = cpu.map(|staging| {
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
             if let Some(cpu) = staging.shared() {
@@ -8179,7 +8065,7 @@ fn lookup(reads: Option<crate::cardmeter::Reads>, address: u64, len: u64, any: b
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
-        let shadow = said(shadow, reads);
+        let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
             carded(&shadow);
         }
@@ -10199,41 +10085,3 @@ mod arena_card_tests {
 
 #[cfg(test)]
 mod file_backing_tests;
-
-#[cfg(test)]
-mod card_side_tests {
-    use super::{Where, decide, placement};
-
-    /// `VICTORY_DIRECT`'s placement follows the meter's reads a frame: a kind read more than once
-    /// keeps a copy in the card's memory at any size, one read less than that a frame takes none,
-    /// and a kind with no count keeps the size rule.
-    #[test]
-    fn a_copy_is_on_the_card_when_its_kind_is_read_more_than_once_a_frame() {
-        let least = 512 << 10;
-        // Read again and again: any size, however small.
-        assert_eq!(decide(1 << 10, least, false, Some(1.01)), Where::CardAnySize);
-        assert_eq!(decide(64 << 20, least, false, Some(9.5)), Where::CardAnySize);
-        // Read once a frame or less: the card's memory is worth nothing to it, whatever the size.
-        assert_eq!(decide(1 << 10, least, false, Some(1.0)), Where::TitlePages);
-        assert_eq!(decide(64 << 20, least, false, Some(0.0)), Where::TitlePages);
-        // No count for the kind: the size rule, as the placement was before the meter.
-        assert_eq!(decide(1 << 10, least, false, None), Where::TitlePages);
-        assert_eq!(decide(least - 1, least, false, None), Where::TitlePages);
-        assert_eq!(decide(least, least, false, None), Where::CardBySize);
-        assert_eq!(decide(1 << 10, least, true, None), Where::CardBySize, "VICTORY_CARD_ALL=1 takes every size");
-    }
-
-    /// A buffer of any size is never both on the card and in the title's pages, and every buffer
-    /// is one of the two.
-    #[test]
-    fn no_buffer_is_both_on_the_card_and_in_the_title_pages() {
-        for at in [Where::CardAnySize, Where::CardBySize, Where::TitlePages] {
-            for cards in [false, true] {
-                let (card, place) = placement(cards, at);
-                assert!(!(card && place), "{at:?}, card sides {cards}: never both");
-                assert!(card || place, "{at:?}, card sides {cards}: one of them");
-                assert_eq!(card, cards && at != Where::TitlePages, "{at:?}, card sides {cards}");
-            }
-        }
-    }
-}

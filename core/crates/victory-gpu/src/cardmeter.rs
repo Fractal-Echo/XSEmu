@@ -23,16 +23,9 @@
 //! `VICTORY_GPU_TIMING` cannot give without changing the frame); `VICTORY_CARD_METER=0` turns it off. Two
 //! queries and a resolve a list. The frame-rate line is followed by the
 //! per-kind totals ([`line`]).
-//!
-//! It also counts the asks for a copy's ranges by what they are for ([`Reads`]: a draw's own
-//! ranges, a buffer a view reads) and the copies of each kind alive, so that the line says how
-//! many times one copy of a kind is read a frame. `VICTORY_DIRECT`'s placement follows that
-//! number: a kind read more than once a frame keeps the card's memory at any size, one read less
-//! than that a frame takes none, and a kind with no count keeps the size rule
-//! (`crate::shadow::decide`).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -53,70 +46,10 @@ pub(crate) enum Kind {
     Pipeline,
 }
 
-/// What a read of a copy is for, in the two kinds that `VICTORY_DIRECT`'s
-/// placement follows (`crate::shadow::decide`): the ranges a draw binds
-/// for itself, and a buffer a descriptor view reads. Nothing else is
-/// counted: a kind the meter has no count for keeps the size rule.
-///
-/// A read is one ask for a range of a copy ([`crate::shadow::Shadow::refresh`]),
-/// whichever side the copy is on: what is measured is what the frame asks
-/// for, not what the placement then did with it. So a kind whose copies
-/// are read more than once a frame is one the card's memory is worth for
-/// at any size, and one read less than that a frame is not (run 4: the
-/// buffers `VICTORY_DIRECT` placed, at a 46th of the card's rate, ZOR-714).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reads {
-    /// A vertex stream, an index buffer, indirect arguments: the draws'
-    /// own ranges, asked again for by every draw that binds them.
-    Draw,
-    /// A buffer a view reads: constant, shader-resource and
-    /// unordered-access views, and the fills and copies that read one.
-    View,
-}
-
-impl Reads {
-    /// The row of the counters.
-    fn at(self) -> usize {
-        match self {
-            Reads::Draw => 0,
-            Reads::View => 1,
-        }
-    }
-
-    /// For a copy to keep ([`crate::shadow::Shadow::reads`]).
-    pub(crate) fn raw(self) -> u8 {
-        self.at() as u8 + 1
-    }
-
-    /// The kind `raw` names, if it names one.
-    pub(crate) fn of(raw: u8) -> Option<Reads> {
-        match raw {
-            1 => Some(Reads::Draw),
-            2 => Some(Reads::View),
-            _ => None,
-        }
-    }
-}
-
 /// Since the last frame-rate line: microseconds and lists of ours that bring
 /// the card's copies up to date (sync), of ours that compare (check), and of
 /// every other host list.
 static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-
-/// Since the last frame-rate line: the asks for a range of a copy, by kind
-/// ([`read`]).
-static READS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// Copies of each kind alive ([`made`], [`gone`]).
-static ALIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// Reads of one copy of each kind a frame, as the last frame-rate line
-/// measured it: its f32 bits, or [`NO_COUNT`] — the placement's one load
-/// ([`reread`]).
-static REREAD: [AtomicU32; 2] = [const { AtomicU32::new(NO_COUNT) }; 2];
-
-/// In [`REREAD`]: the meter has no count for that kind.
-const NO_COUNT: u32 = u32::MAX;
 
 /// Pairs of timestamps in the ring.
 const PAIRS: u32 = 32768;
@@ -241,18 +174,6 @@ pub(crate) fn line(frames: f64) {
     }
     let [sync_us, syncs, check_us, checks, lists_us, lists] = [0, 1, 2, 3, 4, 5].map(|i| TOTALS[i].swap(0, Relaxed));
     let ms = |us: u64| us as f64 / 1e3 / frames;
-    let mut reads = [0.0f32; 2];
-    for kind in [Reads::Draw, Reads::View] {
-        let asked = READS[kind.at()].swap(0, Relaxed);
-        let alive = ALIVE[kind.at()].load(Relaxed);
-        if alive == 0 || asked == 0 {
-            REREAD[kind.at()].store(NO_COUNT, Relaxed);
-            continue;
-        }
-        let each = (asked as f64 / frames / alive as f64) as f32;
-        REREAD[kind.at()].store(each.to_bits(), Relaxed);
-        reads[kind.at()] = each;
-    }
     tracing::info!(
         "the card's time per frame by kind of list (card meter, read a second after the frames): {:.1} ms in the title's \
          {:.0} lists and our present copies, {:.1} ms in {:.0} of our lists that bring the card's copies up to date, \
@@ -264,11 +185,6 @@ pub(crate) fn line(frames: f64) {
         ms(check_us),
         checks as f64 / frames
     );
-    tracing::info!(
-        "the card's copies read per frame, by kind (what VICTORY_DIRECT's placement follows): a draw's own range {:.1} times, a view {:.1} times",
-        reads[0],
-        reads[1]
-    );
 }
 
 /// The card's milliseconds per frame since the last line, in the title's lists, in our sync
@@ -276,37 +192,6 @@ pub(crate) fn line(frames: f64) {
 pub(crate) fn per_frame(frames: f64) -> [f64; 3] {
     let us = |i: usize| TOTALS[i].load(Relaxed) as f64 / 1e3 / frames.max(1.0);
     [us(4), us(0), us(2)]
-}
-
-/// A copy of `kind` is read here: one ask for one of its ranges
-/// ([`crate::shadow::Shadow::refresh`]).
-pub(crate) fn read(kind: Reads) {
-    if on() {
-        READS[kind.at()].fetch_add(1, Relaxed);
-    }
-}
-
-/// A copy of `kind` is made; [`gone`] when it goes.
-pub(crate) fn made(kind: Reads) {
-    if on() {
-        ALIVE[kind.at()].fetch_add(1, Relaxed);
-    }
-}
-
-/// A copy of `kind` went (it cannot go below nothing: a copy made while the
-/// meter was off still goes).
-pub(crate) fn gone(kind: Reads) {
-    if on() {
-        let _ = ALIVE[kind.at()].fetch_update(Relaxed, Relaxed, |alive| alive.checked_sub(1));
-    }
-}
-
-/// Reads of one copy of `kind` a frame, as the last frame-rate line measured it; `None` when the
-/// meter has no count for the kind — none of its copies was alive a line ago, or the meter is off —
-/// and the placement keeps the size rule. One atomic load: this is at a copy's first use.
-pub(crate) fn reread(kind: Reads) -> Option<f32> {
-    let bits = REREAD[kind.at()].load(Relaxed);
-    (bits != NO_COUNT).then(|| f32::from_bits(bits))
 }
 
 /// A list of `kind` begins here: the first timestamp of a pair.
