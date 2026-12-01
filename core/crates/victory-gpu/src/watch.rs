@@ -1195,10 +1195,12 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         return Some(known);
     }
     let mut guards_asked = false;
-    // Asked of the kernel: the answer the journal did not have.
-    tally(15, 1);
-    // (View memory read-only by our hand: the kernel would refuse.)
+    // (View memory read-only by our hand: the kernel would refuse; the
+    // guards answer that one, so it is no kernel asking.)
     let refused = guarded && light() && PROTECTED.any(first, last);
+    if !refused {
+        tally(15, 1);
+    }
     let pages = match if refused { None } else { kernel_written(first, last) } {
         Some(pages) => pages,
         None => {

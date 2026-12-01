@@ -12038,11 +12038,14 @@ fn copies_line(refreshes_ms: f64, frames: f64) {
 /// extends that asking with what it does not hold ([`crate::watch::ask_more`]
 /// is the call for exactly that), and never starts one outside a submission,
 /// where the per-copy `writes` remains the only asking.
-fn ask_flush(ranges: impl Iterator<Item = (usize, usize)>) {
+fn ask_flush<'a>(entries: impl Iterator<Item = &'a (std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) {
     if !crate::toggled!("VICTORY_ASK_FLUSH") || !crate::watch::is_kept() {
         return;
     }
-    let ranges: Vec<(usize, usize)> = ranges.collect();
+    // Only copies the write watch answers for: a range of memory nothing
+    // watches is refused by the kernel at every asking, and `writes` would
+    // not ask about it either ([`crate::shadow::Shadow::asked_ahead`]).
+    let ranges: Vec<(usize, usize)> = entries.filter(|(shadow, ..)| shadow.asked_ahead()).map(|(_, from, to)| (*from, *to)).collect();
     if ranges.len() < 2 {
         return;
     }
@@ -12866,7 +12869,7 @@ impl Batch {
         }
         let before = PREPARING[0].load(Ordering::Relaxed);
         let copy_began = std::time::Instant::now();
-        ask_flush(due.iter().map(|r| (r.1, r.2)));
+        ask_flush(due.iter());
         crate::shadow::wide_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
             Self::update(shadow, *from, *to);
@@ -13008,7 +13011,7 @@ impl Batch {
         // One asking for the flush's copies, before any of them plans: the
         // kernel is asked once over the ranges that lie close together
         // instead of once a copy ([`ask_flush`]).
-        ask_flush(self.refreshes.iter().map(|r| (r.1, r.2)));
+        ask_flush(self.refreshes.iter());
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
