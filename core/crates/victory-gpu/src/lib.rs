@@ -113,6 +113,8 @@ mod popwatch;
 pub mod procmem;
 #[cfg(windows)]
 mod primitive;
+#[cfg(windows)]
+mod profile;
 pub mod query;
 pub mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -8787,6 +8787,7 @@ impl Host {
         // it with the title's Close call held. Nothing reads a list's
         // refreshes before this (`joinable` and `will_meet` pass them over),
         // and its descriptors are only read once it runs.
+        let profiled = crate::profile::submitting("submit: the heap passes coming");
         if coming_at_submit() {
             for list in runs {
                 list.take_coming();
@@ -8799,8 +8800,14 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut timing = (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
+        if let Some(profiled) = &profiled {
+            profiled.stage("submit: the submission lock");
+        }
         let mut next = |name| {
             stage.next(name);
+            if let Some(profiled) = &profiled {
+                profiled.stage(name);
+            }
             if let Some(timing) = &mut timing {
                 timing.next(name);
             }
@@ -14075,6 +14082,7 @@ impl Meter {
         METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        crate::profile::frames(frames as u64);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
