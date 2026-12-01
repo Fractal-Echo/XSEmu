@@ -12013,6 +12013,16 @@ fn copies_line(refreshes_ms: f64, frames: f64) {
         written / 1e6,
         if crate::toggled!("VICTORY_COPY_PARTS") { "on" } else { "off" },
     );
+    let [planning, shaping, copying, settling]: [f64; 4] = std::array::from_fn(|i| SPREAD[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+    let [dispatches, pieces]: [f64; 2] = std::array::from_fn(|i| SPREAD[i + 4].swap(0, Ordering::Relaxed) as f64 / frames);
+    if planning + shaping + copying + settling > 0.0 {
+        tracing::info!(
+            "the spread's copies per frame: {planning:.2} ms planning the refreshes, {shaping:.2} ms cutting and sorting the pieces, \
+             {copying:.2} ms copying them ({dispatches:.1} dispatches of {pieces:.0} pieces, {:.2} ms each on average), {settling:.2} ms \
+             publishing the marks (VICTORY_COPY_SPREAD)",
+            if dispatches > 0.0 { copying / dispatches } else { 0.0 },
+        );
+    }
     tracing::info!(
         "reads of title memory per frame, every caller: {:.1} MB read straight from its mapping, {:.1} MB through the kernel, {:.0} ranges a \
          read failed on and fell back for (VICTORY_SAFE_COPY is {})",
@@ -12022,6 +12032,13 @@ fn copies_line(refreshes_ms: f64, frames: f64) {
         if crate::safecopy::on() { "on" } else { "off" },
     );
 }
+
+/// Since the last frame-rate line, of [`Batch::spread_copies`]: nanoseconds
+/// planning the refreshes, cutting and sorting their pieces, copying them on
+/// the threads, and publishing the pages' marks (ZOR-723: the run of
+/// `VICTORY_COPY_SPREAD` said the copies got faster and the figure slower —
+/// this says which part of the dispatch the time is in).
+static SPREAD: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Where the copies' time goes, per frame (ZOR-723's lever 2, (b)): the
 /// ranges and their sizes, what one thread and the pool each moved, and the
@@ -12970,6 +12987,7 @@ impl Batch {
         // vectors, and a thousand of them on this thread alone would be more
         // than the copies save.
         let ledger = std::sync::Mutex::new((Vec::new(), 0usize));
+        let planning = std::time::Instant::now();
         crate::shadow::wide_each_scoped(entries.len(), 8, &|lo, hi| {
             let (mut made, mut whole) = (Vec::new(), 0);
             for (shadow, from, to) in &entries[lo..hi] {
@@ -12982,6 +13000,8 @@ impl Batch {
             ledger.1 += whole;
         });
         let (plans, copied) = ledger.into_inner().unwrap_or_else(|e| e.into_inner());
+        SPREAD[0].fetch_add(planning.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let shaping = std::time::Instant::now();
         let mut parts: Vec<(usize, usize, usize, bool)> = Vec::new();
         for (index, plan) in plans.iter().enumerate() {
             for &(a, b, known) in plan.runs() {
@@ -12997,17 +13017,29 @@ impl Batch {
         // Byte-heavy pieces first: the threads take their share in that
         // order, so the long ones start together and the short ones fill in.
         parts.sort_unstable_by_key(|&(_, from, to, _)| std::cmp::Reverse(to - from));
+        SPREAD[1].fetch_add(shaping.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let copying = std::time::Instant::now();
-        if parts.len() > 1 {
+        SPREAD[5].fetch_add(parts.len() as u64, Ordering::Relaxed);
+        // A dispatch's wake and join cost more than the copies of a few
+        // hundred kilobytes: those go on this thread (`SMALL`), as does a
+        // single piece. The threads are for what fills them.
+        const SMALL: usize = 1 << 20;
+        let weight: usize = parts.iter().map(|&(_, from, to, _)| to - from).sum();
+        if weight >= SMALL && parts.len() > 1 {
+            SPREAD[4].fetch_add(1, Ordering::Relaxed);
             crate::shadow::wide_each_scoped(parts.len(), 1, &|lo, hi| {
                 for &(plan, from, to, known) in &parts[lo..hi] {
-                    plans[plan].copy(from, to, known);
+                    plans[plan].copy(from, to, known, true);
                 }
             });
-        } else if let Some(&(plan, from, to, known)) = parts.first() {
-            plans[plan].copy(from, to, known);
+        } else {
+            for &(plan, from, to, known) in &parts {
+                plans[plan].copy(from, to, known, false);
+            }
         }
         crate::shadow::note_pool_wall(copying.elapsed().as_nanos() as u64);
+        SPREAD[2].fetch_add(copying.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let settling = std::time::Instant::now();
         for (shadow, from, to) in entries {
             shadow.refresh_check(*from, *to);
         }
@@ -13016,6 +13048,7 @@ impl Batch {
             bytes += plan.bytes();
             plan.settle();
         }
+        SPREAD[3].fetch_add(settling.elapsed().as_nanos() as u64, Ordering::Relaxed);
         PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes as u64, Ordering::Relaxed);
         COPIES[0].fetch_add(bytes as u64, Ordering::Relaxed);

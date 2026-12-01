@@ -4772,8 +4772,8 @@ impl Refreshed<'_> {
 
     /// Copies `[from, to)` of one of the runs ([`Shadow::take_run`]), cut as
     /// the flush's dispatch cuts it.
-    pub(crate) fn copy(&self, from: usize, to: usize, known: bool) {
-        self.shadow.take_run(from, to, known, true);
+    pub(crate) fn copy(&self, from: usize, to: usize, known: bool, pooled: bool) {
+        self.shadow.take_run(from, to, known, pooled);
     }
 
     /// Marks the pages copied, once the bytes of every run of every plan of
@@ -5043,7 +5043,7 @@ mod copy_parts_tests {
         let runs = plan.runs().to_vec();
         // Last piece first, as a flush's threads take them.
         for &(a, b, known) in runs.iter().rev() {
-            plan.copy(a, b, known);
+            plan.copy(a, b, known, false);
         }
         plan.settle();
         assert_eq!(side[PAGE + 2 * PART], 0xA2);
