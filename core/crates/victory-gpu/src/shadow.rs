@@ -6804,7 +6804,7 @@ impl Shadow {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        let (wc, carded) = (self.wc.load(Ordering::Relaxed) == 2, self.card.is_some());
+        let (wc, carded) = (self.write_combined(), self.card.is_some());
         COST[5].fetch_add(if wc { bytes as u64 } else { 0 }, Ordering::Relaxed);
         COST[6].fetch_add(if carded { bytes as u64 } else { 0 }, Ordering::Relaxed);
         COST[7].fetch_add(runs.len() as u64, Ordering::Relaxed);

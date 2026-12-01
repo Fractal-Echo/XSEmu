@@ -12041,12 +12041,13 @@ fn copy_cost_line(frames: f64) {
     let rate = |bytes: f64, ns: f64| if ns > 0.0 { bytes / ns } else { 0.0 };
     let one_phrase = format!("{:.1} MB in {:.2} ms ({:.1} GB/s a core)", one / 1e6, one_ns / 1e6, rate(one, one_ns));
     let pool_phrase = format!(
-        "{:.1} MB in {:.2} ms of the threads' own time over {:.2} ms of wall ({:.1} GB/s a thread, {:.1} at once)",
+        "{:.1} MB in {:.2} ms of wall, {:.2} ms of the threads' own time ({:.1} GB/s the pool, {:.1} GB/s a thread, {:.1} threads busy)",
         pool / 1e6,
-        pool_ns / 1e6,
         pool_wall / 1e6,
+        pool_ns / 1e6,
+        rate(pool, pool_wall),
         rate(pool, pool_ns),
-        if pool_ns > 0.0 { pool_wall / pool_ns } else { 0.0 },
+        if pool_wall > 0.0 { pool_ns / pool_wall } else { 0.0 },
     );
     let mut by = String::new();
     for (bucket, limit) in ["to 4 KiB", "to 16 KiB", "to 64 KiB", "larger"].iter().enumerate() {
