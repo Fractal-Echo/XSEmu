@@ -1616,14 +1616,16 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
         bytes >> 20,
         big >> 20
     ));
-    for &(_, bytes, native_importable, _, _) in &v.sections {
+    for &(_, bytes, native_importable, _, reserved) in &v.sections {
         lines.push(format!(
             "census, a section of {} MB, {}",
             bytes >> 20,
-            if native_importable {
-                "eligible to be opened as one native heap"
-            } else {
+            if !native_importable {
                 "excluded from native heap imports by its backing"
+            } else if reserved {
+                "reserved, refused as a heap (its views are copied)"
+            } else {
+                "eligible to be opened as one native heap"
             }
         ));
     }
