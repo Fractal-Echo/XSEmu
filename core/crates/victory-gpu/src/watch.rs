@@ -1175,8 +1175,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         return Some(known);
     }
     // Guarded by this thread's flush, with the flush's other copies
-    // ([`guard_flush`]): the journal has it.
-    if let Some(now) = flushed(first, last) {
+    // ([`guard_flush`]): the journal has it. Only for a copy's asking, which
+    // the guards answer: a texture's `guarded == false` probe goes on to the
+    // kernel's answer, or to what it does for view memory itself.
+    if guarded && let Some(now) = flushed(first, last) {
         tracked(13, 1);
         return Some((now, of(&journal())));
     }
