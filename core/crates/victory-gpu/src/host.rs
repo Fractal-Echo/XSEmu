@@ -12014,13 +12014,20 @@ fn copies_line(refreshes_ms: f64, frames: f64) {
         if crate::toggled!("VICTORY_COPY_PARTS") { "on" } else { "off" },
     );
     let [planning, shaping, copying, settling]: [f64; 4] = std::array::from_fn(|i| SPREAD[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
-    let [dispatches, pieces]: [f64; 2] = std::array::from_fn(|i| SPREAD[i + 4].swap(0, Ordering::Relaxed) as f64 / frames);
+    let [dispatches, threaded_pieces, threaded, inline_pieces, inline]: [f64; 5] =
+        std::array::from_fn(|i| SPREAD[i + 4].swap(0, Ordering::Relaxed) as f64 / frames);
+    let (threaded, inline) = (threaded / 1e6, inline / 1e6);
     if planning + shaping + copying + settling > 0.0 {
+        let inline_note = if inline_pieces > 0.0 {
+            format!("; {inline:.2} ms of {inline_pieces:.0} pieces copied inline on this thread")
+        } else {
+            String::new()
+        };
         tracing::info!(
             "the spread's copies per frame: {planning:.2} ms planning the refreshes, {shaping:.2} ms cutting and sorting the pieces, \
-             {copying:.2} ms copying them ({dispatches:.1} dispatches of {pieces:.0} pieces, {:.2} ms each on average), {settling:.2} ms \
-             publishing the marks (VICTORY_COPY_SPREAD)",
-            if dispatches > 0.0 { copying / dispatches } else { 0.0 },
+             {copying:.2} ms copying them ({threaded:.2} ms in {dispatches:.1} dispatches of {threaded_pieces:.0} pieces, {:.2} ms each on \
+             average{inline_note}), {settling:.2} ms publishing the marks (VICTORY_COPY_SPREAD)",
+            if dispatches > 0.0 { threaded / dispatches } else { 0.0 },
         );
     }
     tracing::info!(
@@ -12037,8 +12044,12 @@ fn copies_line(refreshes_ms: f64, frames: f64) {
 /// planning the refreshes, cutting and sorting their pieces, copying them on
 /// the threads, and publishing the pages' marks (ZOR-723: the run of
 /// `VICTORY_COPY_SPREAD` said the copies got faster and the figure slower —
-/// this says which part of the dispatch the time is in).
-static SPREAD: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// this says which part of the dispatch the time is in). Then the dispatches,
+/// the pieces and the wall of the threaded ones, and the pieces and wall of
+/// the ones small enough to copy on the calling thread; the mean per
+/// dispatch divides only the threaded wall by the threaded dispatches, since
+/// an inline copy is not a dispatch.
+static SPREAD: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 
 /// Where the copies' time goes, per frame (ZOR-723's lever 2, (b)): the
 /// ranges and their sizes, what one thread and the pool each moved, and the
@@ -13026,18 +13037,24 @@ impl Batch {
         const SMALL: usize = 1 << 20;
         let weight: usize = parts.iter().map(|&(_, from, to, _)| to - from).sum();
         if weight >= SMALL && parts.len() > 1 {
+            let dispatch = std::time::Instant::now();
             SPREAD[4].fetch_add(1, Ordering::Relaxed);
+            SPREAD[5].fetch_add(parts.len() as u64, Ordering::Relaxed);
             crate::shadow::wide_each_scoped(parts.len(), 1, &|lo, hi| {
                 for &(plan, from, to, known) in &parts[lo..hi] {
                     plans[plan].copy(from, to, known, true);
                 }
             });
+            SPREAD[6].fetch_add(dispatch.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            crate::shadow::note_pool_wall(dispatch.elapsed().as_nanos() as u64);
         } else {
+            let inline = std::time::Instant::now();
+            SPREAD[7].fetch_add(parts.len() as u64, Ordering::Relaxed);
             for &(plan, from, to, known) in &parts {
                 plans[plan].copy(from, to, known, false);
             }
+            SPREAD[8].fetch_add(inline.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        crate::shadow::note_pool_wall(copying.elapsed().as_nanos() as u64);
         SPREAD[2].fetch_add(copying.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let settling = std::time::Instant::now();
         for (shadow, from, to) in entries {
