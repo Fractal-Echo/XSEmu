@@ -37,6 +37,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::HANDLE;
@@ -121,6 +122,13 @@ pub(crate) fn level() -> u8 {
 /// buffers, as it did.
 pub(crate) fn direct() -> bool {
     crate::toggled!("VICTORY_DIRECT")
+}
+
+/// [`direct`] for the HLE: the title's page pool is made of committed
+/// sections (`victory-hle`'s xmem) so that the card can be given them
+/// (`place_part`). Off, the pool is reserved as it was.
+pub fn direct_memory() -> bool {
+    direct()
 }
 
 /// `VICTORY_GUEST_IN_PLACE=1` (off by default): the title's memory is the GPU's memory, as the
@@ -242,19 +250,66 @@ const DIRECT_WINDOW: u64 = 2 << 20;
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
 /// as a heap of their own and places one buffer over all of them. `Err`
-/// with nothing if the memory is not private memory committed whole
-/// (nothing was asked of the host), with the host's error if it refused.
+/// with nothing if the memory is neither private memory committed whole nor
+/// a committed run of one of the title's sections (nothing was asked of the
+/// host), with the host's error if it refused.
+///
+/// A run of a section is the title's page pool (`victory-hle` xmem makes its
+/// sections committed under [`direct_memory`] for this): the heap is opened
+/// on the section itself, not on a view of it, so the title keeps its own
+/// views free to unmap and re-protect, and one heap is kept per section
+/// ([`section_heap`]).
 pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
     let at = start & !(K64 as u64 - 1);
     let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
-    if !private_whole(at as usize, bytes as usize) {
+    if private_whole(at as usize, bytes as usize) {
+        let heap = open(device, From::Part(at as usize, bytes as usize)).map_err(Some)?;
+        let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+        return Ok(Placed { buffer, heap, gpu, bias: start - at });
+    }
+    if !direct() {
         return Err(None);
     }
-    let heap = open(device, From::Part(at as usize, bytes as usize)).map_err(Some)?;
-    let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
+    // A view of the pool: one run of a section the runtime registered as
+    // openable, whose handle is held while its heap is. The host refuses a
+    // section that was made reserved, which is what the pool was before
+    // [`direct_memory`].
+    let stretch = native_stretch(at as usize, bytes as usize).ok_or(None)?;
+    let offset = stretch.offset + (at - stretch.first as u64);
+    let heap = section_heap(device, stretch.section as usize).map_err(Some)?;
+    let buffer = place(device, &heap, offset, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
     Ok(Placed { buffer, heap, gpu, bias: start - at })
+}
+
+/// The heaps the title's sections are opened as, by section handle: one to a
+/// section, so that every buffer placed in the pool's sections shares its
+/// section's heap instead of opening another heap over the whole of it. They
+/// go when the runtime lets the section go ([`title_memory_section_gone`]),
+/// and a handle given out again begins with none ([`title_memory_section`]).
+static SECTION_HEAPS: Mutex<Vec<(usize, ID3D12Heap)>> = Mutex::new(Vec::new());
+
+/// The heap of `section`, opened when it is first asked for. `Err` is the
+/// host's answer for a section it will not open.
+fn section_heap(device: &ID3D12Device, section: usize) -> windows::core::Result<ID3D12Heap> {
+    let mut heaps = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, heap)) = heaps.iter().find(|(handle, _)| *handle == section) {
+        return Ok(heap.clone());
+    }
+    let heap = open(device, From::Section(section))?;
+    heaps.push((section, heap.clone()));
+    Ok(heap)
+}
+
+/// The section `section` goes, or its number is given out again
+/// ([`title_memory_section`]): its heap is let go with it, since what the
+/// heap shows is no longer the title's memory.
+fn section_heap_gone(section: usize) {
+    let mut heaps = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    heaps.retain(|(handle, _)| *handle != section);
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -266,8 +321,12 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         STATS[9].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    // View memory: known from the runtime without asking Windows.
-    if cover(start as usize, len as usize) != Cover::None {
+    // View memory: known from the runtime without asking Windows. Under
+    // `VICTORY_DIRECT` the pool's own sections are opened instead of a copy
+    // being made of their bytes ([`place_part`]), so the memory there is not
+    // turned down here; a reserved section (not made by [`direct_memory`])
+    // is refused by the host, as before.
+    if cover(start as usize, len as usize) != Cover::None && !direct() {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -468,6 +527,8 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// In particular, disk-backed mappings under Wine are never eligible even
 /// when the host import API itself returns success.
 pub fn title_memory_section(section: usize, bytes: u64, native_importable: bool) {
+    // (Its number may have been given out again: no heap of the old one.)
+    section_heap_gone(section);
     let mut v = views_mut();
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: keep old views tied to their old
@@ -482,6 +543,7 @@ pub fn title_memory_section(section: usize, bytes: u64, native_importable: bool)
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
     crate::alias_rt::section_gone(section);
+    section_heap_gone(section);
     let whole = {
         let mut v = views_mut();
         v.sections.retain(|s| s.0 != section);
@@ -1852,6 +1914,65 @@ pub(crate) mod tests {
             assert!(gone, "the heap keeps the pages");
             assert!(matches!(place_part(&device, start, len), Err(None)));
             mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
+        }
+    }
+
+    /// Under `VICTORY_DIRECT` a run of one of the title's committed sections is placed: the heap is
+    /// the section itself, so the card reads what the title's own view of it shows. A reserved
+    /// section is refused by the host, which is why the pool is made committed for the switch
+    /// (`victory_gpu::direct_memory`).
+    #[test]
+    fn warp_a_committed_section_is_placed_and_a_reserved_one_is_refused() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        const AT: usize = 0x6e00_0000_0000;
+        const PAGES: usize = 4;
+        // SAFETY: sections, views and placements of the test's own, made and released here; every
+        // page it touches lies in them.
+        unsafe {
+            for committed in [true, false] {
+                let flags = mem::PAGE_READWRITE | if committed { mem::SEC_COMMIT } else { mem::SEC_RESERVE };
+                let section = mem::CreateFileMappingW(
+                    windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    flags,
+                    0,
+                    (PAGES * K64) as u32,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null(), "a section of the test's own");
+                let handle = section as usize;
+                // Our own view of the section's bytes: what the title's view of the same pages shows.
+                let view = if committed {
+                    mem::MapViewOfFile(section, mem::FILE_MAP_WRITE, 0, 0, PAGES * K64).Value as *mut u8
+                } else {
+                    std::ptr::null_mut()
+                };
+                if !view.is_null() {
+                    fill(view, PAGES * K64, 0x5a);
+                }
+                title_memory_section(handle, (PAGES * K64) as u64, true);
+                title_memory_view(AT, PAGES * K64, handle, 0);
+                assert_eq!(cover(AT, 2 * K64), Cover::Run(handle, 0), "one run of one section");
+                // A title buffer that begins off the page's line and ends inside the page.
+                let (start, len) = ((AT + 0x120) as u64, K64 as u64 - 0x120);
+                let placed = place_part(&device, start, len);
+                assert_eq!(placed.is_ok(), committed, "a reserved section cannot be opened: {:?}", placed.err());
+                if let Ok(placed) = placed {
+                    assert_eq!(placed.bias, 0x120, "the buffer begins at the page, the title's buffer inside it");
+                    assert_eq!(placed.buffer.GetDesc().Width, K64 as u64, "the one page that holds it");
+                    let mut rig = Rig::new(&device).unwrap();
+                    let got = rig.fetch(&placed.buffer, placed.bias, len as usize).unwrap();
+                    assert!(same(view.add(0x120), &got), "the card reads the section's bytes at the title's offset");
+                    drop(placed);
+                }
+                views_gone(AT, PAGES * K64);
+                title_memory_section_gone(handle);
+                if !view.is_null() {
+                    mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
+                }
+                windows_sys::Win32::Foundation::CloseHandle(section);
+            }
         }
     }
 

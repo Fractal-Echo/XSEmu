@@ -814,7 +814,8 @@ struct Section {
     /// requests deletion only after the section handle and views are gone.
     backing: Option<File>,
     /// Pagefile sections made with `SEC_RESERVE` need each mapped view
-    /// committed. File sections and Wine's `SEC_COMMIT` sections do not.
+    /// committed. File sections and `SEC_COMMIT` sections (Wine's, and the
+    /// pool's under `VICTORY_DIRECT`) do not.
     reserved: bool,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
@@ -850,11 +851,15 @@ impl Section {
             None
         };
         // Wine already implements a committed pagefile section as a sparse
-        // file. On Windows, reserve pagefile-backed sections until mapped.
+        // file. On Windows, reserve pagefile-backed sections until mapped —
+        // unless `VICTORY_DIRECT` asks for the pool in place: the card is
+        // given the section itself, and D3D12 opens a committed section and
+        // refuses a reserved one, so its pages are committed here, demand-zero,
+        // and each view needs no commit of its own (`commit_view`).
         // A real file mapping takes neither SEC_COMMIT nor SEC_RESERVE.
         let flags = if backing.is_some() {
             0
-        } else if on_wine() {
+        } else if on_wine() || victory_gpu::direct_memory() {
             SEC_COMMIT
         } else {
             SEC_RESERVE

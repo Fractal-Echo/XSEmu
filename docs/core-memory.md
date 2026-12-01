@@ -171,6 +171,14 @@ card time a frame and saved no memory (the runs above). The 2 MiB ceiling bounds
 how many are opened, so the `title memory in place` window count and the card time are what say
 whether the count is affordable.
 
+The title's page pool (`victory-hle` xmem) is made of committed sections under the switch
+(`inplace::direct_memory`): D3D12 opens a committed section as a heap and refuses a reserved one, so
+a run of pool pages is placed too — the memory streamed into the pool and used there, within the
+4 GiB `VICTORY_INPLACE_MB` ceiling — with the heap the section itself and not a view of it, so the
+title keeps its own views free to unmap and re-protect. The pages are committed, demand-zero, when
+the section is made (the pool is the title's own memory: commit, not RAM), one heap is kept to a
+section, and both go when the section does. `VICTORY_DIRECT=0` leaves the pool reserved as before.
+
 Which buffers ask for the card's memory follows the meter's reads rather than their size
 (`crate::cardmeter`, by kind: a draw's own ranges, a buffer a view reads). A buffer of a kind the
 meter saw read more than once a frame keeps a copy in the card's memory at any size; one read less
