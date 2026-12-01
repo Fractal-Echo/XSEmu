@@ -11789,6 +11789,16 @@ static SEND_SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atom
 /// those known to copy nothing, and those done on several threads.
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line: the time a submission's refreshes spent
+/// copying (microseconds), the bytes they copied, the bytes read straight
+/// from the title's mapping, the bytes read through the kernel, and the ranges
+/// a direct read failed on and fell back for ([`copies_line`]).
+///
+/// The first two split what `preparing per frame`'s refreshes figure holds:
+/// its copies against the sifting and the bookkeeping around them, which was
+/// the one thing the lane's numbers could not say (ZOR-723, runs 24 and 25).
+static COPIES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 /// Since the last frame-rate line, of the refreshes in front of submissions
 /// ([`refresh_front`]): nanoseconds sifting out those known to copy nothing
 /// (with few, or [`front_sift`]), asking the write watch ahead, and the
@@ -11960,6 +11970,7 @@ fn submit_split_line(frames: f64) {
             sent[5],
         );
     }
+    copies_line(ms[6], frames);
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if first + again > 0.0 {
         tracing::info!(
@@ -11967,6 +11978,29 @@ fn submit_split_line(frames: f64) {
              {again:.1} begun again after a wait for flights"
         );
     }
+}
+
+/// What a submission's refreshes spent copying, per frame, against the rest of
+/// their figure ([`COPIES`]): the split the lane could not read off the logs
+/// (ZOR-723, runs 24 and 25), and which way the bytes came
+/// (`VICTORY_SAFE_COPY=0`: all of them through the kernel).
+fn copies_line(refreshes_ms: f64, frames: f64) {
+    let c: [f64; 5] = std::array::from_fn(|i| COPIES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if c[0] <= 0.0 && c[1] <= 0.0 {
+        return;
+    }
+    tracing::info!(
+        "the refreshes' copies per frame: {:.2} ms copying {:.0} MB ({:.0} MB read straight from the title's mapping, {:.0} MB through the \
+         kernel, {:.0} ranges a direct read failed on and fell back for); the other {:.2} ms of the refreshes is sifting them and the \
+         bookkeeping around them (VICTORY_SAFE_COPY is {})",
+        c[0] / 1e3,
+        c[1] / 1e6,
+        c[2] / 1e6,
+        c[3] / 1e6,
+        c[4],
+        (refreshes_ms - c[0] / 1e3).max(0.0),
+        if crate::safecopy::on() { "on" } else { "off" },
+    );
 }
 
 /// More of the preparing, per frame, for the frame-rate line (diagnostics).
@@ -12593,6 +12627,8 @@ impl Batch {
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+        COPIES[0].fetch_add(us, Ordering::Relaxed);
+        COPIES[1].fetch_add(copied as u64, Ordering::Relaxed);
         crate::cores::log::note(crate::cores::log::COPIES, us);
     }
 
@@ -13213,12 +13249,24 @@ fn read_plain(src: *const u8, dst: *mut u8, len: usize) -> bool {
     if crate::safecopy::on() {
         // SAFETY: the destination is mapped writable memory of `len` bytes;
         // a source page that is not there fails the copy.
-        return unsafe { crate::safecopy::copy(dst, src, len) };
+        let copied = unsafe { crate::safecopy::copy(dst, src, len) };
+        match copied {
+            true => COPIES[2].fetch_add(len as u64, Ordering::Relaxed),
+            false => {
+                COPIES[3].fetch_add(len as u64, Ordering::Relaxed);
+                COPIES[4].fetch_add(1, Ordering::Relaxed)
+            }
+        };
+        return copied;
     }
     let mut done = 0;
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
-    unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 }
+    let whole = unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 };
+    if whole {
+        COPIES[3].fetch_add(len as u64, Ordering::Relaxed);
+    }
+    whole
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
