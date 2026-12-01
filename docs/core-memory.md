@@ -162,8 +162,8 @@ Why it costs the card nothing, measured on the PC (2026-12-01, `host::bus`'s pro
 shader read): a host copy reads at 10.9 and the title's own pages at 13.0, and 10.9 while the CPU
 writes them at the same time. The card already read every buffer copy over PCIe; the copy was CPU
 time only. Buffers `cards` puts in the card's memory keep their copies (608 GB/s there against 13
-in place), and windows of title memory stay copied: opening whole heaps cost 6.4 ms of card time a
-frame and saved no memory (the runs above).
+in place), and so do the whole graphics heaps: opening them cost 6.4 ms of card time a frame and
+saved no memory (the runs above).
 
 Under it, windows of title memory outside buffers are placed too, up to 2 MiB each: a draw's per-draw
 data. The whole graphics heaps (the constants ring) stay copied, because opening them cost 6.4 ms of
