@@ -187,15 +187,13 @@ keeps the size rule (half a MiB up). The card's budget arithmetic is unchanged �
 which buffers ask for it — and the line `the card's copies read per frame, by kind` carries the
 numbers the decision was made on.
 
-The kernel's write watch and the read-only guards are asked once for a submission, at its own point
-(`watch::ask_once`): the ranges the submission's lists refresh are asked of the kernel together, and
-under the switch the ranges that are wholly views of the title's sections — which the kernel cannot
-watch — are left out of that asking (one of them made every range asked with it fail, and the run was
-then split down to single pieces, a refused call each) and guarded once, together, at the same point
-(`watch::ask_views`), noting what was written there in the journal. The submission's refreshes then
-answer from the journal (`watch::writes`) instead of guarding each copy's range again under the
-guards' one lock. A page written after the point is taken by the next submission's point, which is
-what the console's contract says: writes are seen at the title's own flush and submit.
+The kernel's write watch is asked once for a submission (`watch::ask_once`), at its own point: the
+ranges the submission's lists refresh are asked of the kernel together. Under the switch the ranges
+that are wholly views of the title's sections are left out of that asking (`watch::only_views`): the
+kernel cannot watch them, so it refused the run that held one and the run was then split down to
+single pieces, a refused `GetWriteWatch` each; their writes come from the read-only guards, as before
+(per range, at the refresh that reads it, so a write made while a submission is prepared is still
+copied for it). A page written after a copy's refresh is taken by the next submission's asking.
 
 `VICTORY_INPLACE` keeps its own meaning when set (1 windows, 2 windows and buffers) and overrides
 `VICTORY_DIRECT`. The line `title memory in place: … title buffers N MB` says what was placed; the

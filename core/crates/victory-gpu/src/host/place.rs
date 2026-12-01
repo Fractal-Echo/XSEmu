@@ -939,8 +939,11 @@ mod tests {
         let Some(host) = super::host() else {
             return;
         };
-        const LEN: usize = 64 << 10;
-        // SAFETY: fresh 64 KiB page-aligned allocation for the test.
+        // Above the carding size, so that it holds a host copy in both arms of `VICTORY_DIRECT`: a
+        // buffer under it is placed in the title's pages with the switch on, and one in place has
+        // no copy for `place_copy` to read (`crate::inplace::direct`).
+        const LEN: usize = 2 << 20;
+        // SAFETY: fresh page-aligned allocation for the test.
         let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert!(base != 0);
         // Initialize source bytes outside the destination range.
