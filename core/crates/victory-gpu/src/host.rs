@@ -4541,6 +4541,117 @@ fn split_send() -> bool {
         && host_made().is_some_and(|host| host.relay_copying().is_some())
 }
 
+/// What [`Host::card_compare`] records: a submission's declared ranges, the
+/// bytes of them from before its shaders write, and the ranges the copy-back
+/// is looked at for ([`crate::picked`]).
+struct CardCompare {
+    declared: Vec<Declared>,
+    looked: Vec<crate::picked::Range>,
+    whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    /// The copies the first half brought up to date, kept alive with the plan.
+    synced: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    sent_as: u64,
+    flown: bool,
+    /// Whether the plan is counted out already (`take_card_jobs`), by the
+    /// first half: a plan counts once, whichever half takes the first jobs.
+    counted: bool,
+}
+
+// SAFETY: D3D12 objects are free-threaded, and this is touched by one thread
+// at a time: the submitting thread fills it, the card thread records it.
+unsafe impl Send for CardCompare {}
+
+/// [`Host::card_compare`]'s answer, for the plan the first half made.
+struct CardCompareDone {
+    ranges: Vec<CardRange>,
+    check: Option<ID3D12CommandList>,
+    /// The list of ours the compare was recorded into, to give back with the
+    /// plan ([`CardPlan::lists`]).
+    prelude: Option<Prelude>,
+}
+
+// SAFETY: as `CardCompare`: recorded by one thread, then read by the one that
+// sends the submission.
+unsafe impl Send for CardCompareDone {}
+
+/// What [`Host::card_compare`] recorded, into the plan the first half made
+/// ([`Host::card_record`]).
+fn fill_compare(plan: &mut CardPlan, done: CardCompareDone) {
+    plan.ranges = done.ranges;
+    plan.check = done.check;
+    if let Some(prelude) = done.prelude {
+        plan.lists.push((true, prelude));
+    }
+}
+
+/// [`Host::card_compare`]'s answer, waited for where the submission's lists
+/// are made ([`CardAside::join`]).
+struct CardAside(std::sync::mpsc::Receiver<CardCompareDone>);
+
+impl CardAside {
+    /// The compare, once [`card_thread`] has recorded it (`None` if that
+    /// thread was lost).
+    fn join(self) -> Option<CardCompareDone> {
+        let began = std::time::Instant::now();
+        let done = self.0.recv().ok();
+        CARD_ASIDE[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        done
+    }
+}
+
+/// Whether the compare of a submission's declared ranges is recorded by a
+/// thread of its own, beside the list that brings the copies in the card's
+/// memory up to date (`VICTORY_CARD_ASIDE=0`: on the submitting thread, as
+/// before).
+///
+/// Why: `copies in the card's memory` took 1.24 s of the world-entry
+/// submission and 42.9 ms of a 50.7 ms one in the burst (lane runs A and B,
+/// ZOR-723), all of it on the submitting thread because its commands are
+/// recorded into its lists. The compare of what the shaders may write is
+/// recorded into a list that runs *after* the submission's — the order allows
+/// it anywhere before they are sent — and it depends on nothing the first
+/// half takes, so it is recorded while the first half is recorded on the
+/// submitting thread.
+///
+/// What does not change: the compare's list is in the submission's, last
+/// (pushed before the lists go to the queue, as before); the first half is
+/// recorded and put on the queue by the submitting thread, before them; the
+/// plan is counted out once, by whichever half first takes jobs
+/// (`CardCompare::counted`).
+fn card_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_ASIDE"))
+}
+
+/// Since the last frame-rate line, of [`card_aside`]: compares recorded by
+/// that thread, the microseconds it spent recording them, and the
+/// microseconds the submitting thread waited for one ([`CardAside::join`]).
+static CARD_ASIDE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// A compare for [`card_thread`] to record.
+type CardJob = Box<dyn FnOnce() + Send>;
+
+/// The thread that records compares beside the submitting thread
+/// ([`card_aside`]), one at a time.
+fn card_thread() -> Option<&'static Mutex<std::sync::mpsc::Sender<CardJob>>> {
+    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<CardJob>>>> = OnceLock::new();
+    THREAD
+        .get_or_init(|| {
+            let (send, jobs) = std::sync::mpsc::channel::<CardJob>();
+            std::thread::Builder::new()
+                .name("victory-card".into())
+                .spawn(move || {
+                    jobs.into_iter().for_each(|job| {
+                        // (However it ends, the submission that waits goes on.)
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    });
+                })
+                .ok()
+                .map(|_| Mutex::new(send))
+        })
+        .as_ref()
+}
+
 /// What [`Host::submit`] took for copies in the card's memory, for
 /// [`Host::card_record`].
 struct CardTake {
@@ -6980,12 +7091,17 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    fn card_before(
+        &self,
+        declared: &[Declared],
+        picked: &crate::picked::Ranges,
+        flown: bool,
+    ) -> Option<(CardPlan, Option<CardAside>)> {
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         let take = self.card_take(declared, picked, order.as_deref_mut())?;
-        self.card_record(take, order, flown)
+        self.card_record(take, order, flown, card_aside())
     }
 
     /// [`Host::card_before`]'s first half: what changed on the copies' CPU
@@ -7053,7 +7169,13 @@ impl Host {
     /// [`Host::card_before`]'s second half: the list that sends what was
     /// taken goes to the queue (`order`, if held, is let go once it is
     /// there), and the compare of the declared ranges is recorded.
-    fn card_record(&self, take: CardTake, order: Option<std::sync::MutexGuard<'_, u64>>, flown: bool) -> Option<CardPlan> {
+    fn card_record(
+        &self,
+        take: CardTake,
+        order: Option<std::sync::MutexGuard<'_, u64>>,
+        flown: bool,
+        aside: bool,
+    ) -> Option<(CardPlan, Option<CardAside>)> {
         use std::sync::Arc;
         let CardTake {
             declared,
@@ -7248,6 +7370,79 @@ impl Host {
             _fallback_uploads: fallback_uploads,
             upload_slot,
         };
+        // The compare: recorded beside this, by a thread of its own, where
+        // the order allows it (`card_aside`), and waited for where its list
+        // joins the submission's.
+        let compare = CardCompare {
+            declared,
+            looked,
+            whole,
+            synced: plan._synced.clone(),
+            sent_as,
+            flown,
+            counted: out_counted,
+        };
+        let aside = if aside { self.card_spawn(compare) } else { Err(compare) };
+        match aside {
+            Ok(aside) => Some((plan, Some(aside))),
+            // (No thread to take it, or the switch is off: recorded here.)
+            Err(compare) => {
+                let done = self.card_compare(compare);
+                fill_compare(&mut plan, done);
+                Some((plan, None))
+            }
+        }
+    }
+
+    /// Hands a compare to [`card_thread`], to be recorded beside the
+    /// submitting thread; `Err` gives it back when there is no thread to take
+    /// it.
+    fn card_spawn(&self, work: CardCompare) -> Result<CardAside, CardCompare> {
+        let Some(host) = host_made() else {
+            return Err(work);
+        };
+        let Some(thread) = card_thread() else {
+            return Err(work);
+        };
+        let (send, done) = std::sync::mpsc::sync_channel(1);
+        let job: CardJob = Box::new(move || {
+            let began = std::time::Instant::now();
+            let recorded = host.card_compare(work);
+            CARD_ASIDE[0].fetch_add(1, Ordering::Relaxed);
+            CARD_ASIDE[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            // (The submission that waits has the plan; a lost answer fails it.)
+            let _ = send.send(recorded);
+        });
+        match thread.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
+            Ok(()) => Ok(CardAside(done)),
+            Err(_) => {
+                fail(format_args!("no thread to record the compare of host copies in the card's memory (VICTORY_CARD_ASIDE)"));
+                unreachable!("a lost card thread is a failure")
+            }
+        }
+    }
+
+    /// [`Host::card_record`]'s second half: the compare of the declared
+    /// ranges, recorded into a list that runs after the submission's
+    /// ([`card_aside`]).
+    fn card_compare(&self, work: CardCompare) -> CardCompareDone {
+        use std::sync::Arc;
+        let CardCompare {
+            declared,
+            looked,
+            whole,
+            synced,
+            sent_as,
+            flown,
+            counted,
+        } = work;
+        let mut out_counted = counted;
+        let _synced = synced;
+        let _ = sent_as;
+        let mut done = CardCompareDone { ranges: Vec::new(), check: None, prelude: None };
+        let Some(shared) = CARD_SHARED.get() else {
+            return done;
+        };
         // Each byte once, as the copy-back joins the declared ranges. Prepare
         // the merged spans outside `CARD_WORK` so the lock is held only to
         // reserve slots in `differs` and pop a pooled compare list.
@@ -7288,7 +7483,7 @@ impl Host {
         // the copies declared or sent up here.
         if lazy::min().is_some() {
             let mut copies: Vec<&Arc<crate::shadow::Shadow>> = Vec::new();
-            for shadow in declared.iter().map(|d| &d.0).chain(plan._synced.iter()) {
+            for shadow in declared.iter().map(|d| &d.0).chain(_synced.iter()) {
                 if lazy::on(shadow)
                     && shadow.card_sides().is_some_and(|(_, before, _)| before.is_some())
                     && !copies.iter().any(|s| Arc::ptr_eq(s, shadow))
@@ -7312,7 +7507,9 @@ impl Host {
         }
         let check_prelude = {
             let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-            let work = work.as_mut()?;
+            let Some(work) = work.as_mut() else {
+                return done;
+            };
             let mut at = work.taken;
             let mut any_compared = false;
             for (shadow, from, to, span, twin, picked_range, lazy) in prepared_ranges {
@@ -7321,7 +7518,7 @@ impl Host {
                     continue;
                 }
                 let compared = twin && fits;
-                plan.ranges.push(CardRange {
+                done.ranges.push(CardRange {
                     shadow,
                     declared: (from, to),
                     span,
@@ -7378,7 +7575,7 @@ impl Host {
                             mode: u32,
                         }
                         let mut groups: Vec<(BatchKey, u64, Vec<usize>)> = Vec::new();
-                        for (idx, r) in plan.ranges.iter().enumerate() {
+                        for (idx, r) in done.ranges.iter().enumerate() {
                             if !r.compared || r.span.pieces == 0 {
                                 continue;
                             }
@@ -7429,7 +7626,7 @@ impl Host {
                                 }
                                 let mut out = (shared.jobs.1 as *mut [u32; 2]).add(first_job as usize);
                                 for idx in indices {
-                                    let r = &plan.ranges[idx];
+                                    let r = &done.ranges[idx];
                                     for p in 0..r.span.pieces {
                                         out.write([r.span.first + p, (r.at + p) * 4]);
                                         out = out.add(1);
@@ -7452,7 +7649,7 @@ impl Host {
                                     last_bound = (key.buf_gpu, key.before_gpu);
                                 }
                                 for idx in indices {
-                                    let r = &plan.ranges[idx];
+                                    let r = &done.ranges[idx];
                                     card_pass(list, &r.span, key.size, r.at, key.mode);
                                     CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                                 }
@@ -7463,7 +7660,7 @@ impl Host {
                         list.SetPipelineState(&shared.pso);
                         list.SetComputeRootUnorderedAccessView(3, differs_gpu);
                         let mut last_bound = (0u64, 0u64);
-                        for r in plan.ranges.iter().filter(|r| r.compared) {
+                        for r in done.ranges.iter().filter(|r| r.compared) {
                             let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
                                 continue;
                             };
@@ -7486,12 +7683,12 @@ impl Host {
                 })()
             };
             match recorded {
-                Ok(list) => plan.check = Some(list),
+                Ok(list) => done.check = Some(list),
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
             }
-            plan.lists.push((true, check));
+            done.prelude = Some(check);
         }
-        Some(plan)
+        done
     }
 
     /// Fallback when the packed upload cannot be allocated. Snapshot only the dirty
@@ -8495,7 +8692,17 @@ impl Host {
             sender_wait(|line| !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(f) if f.fence < h.fence)));
             SEND_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
+        // (Recorded here: this thread is not the submitting one, and the
+        // compare's own thread would be a hop with nothing beside it.)
+        let card = h.take.take().and_then(|take| {
+            let (mut plan, aside) = self.card_record(take, None, h.flown, false)?;
+            if let Some(aside) = aside
+                && let Some(done) = aside.join()
+            {
+                fill_compare(&mut plan, done);
+            }
+            Some(plan)
+        });
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             h.lists.push(Some(check));
         }
@@ -9106,10 +9313,17 @@ impl Host {
         // Published: what goes up is taken here, before the next
         // submission's steps and refreshes write the CPU sides ([`send`]);
         // the list that sends it is recorded by the thread that sends.
-        let (card, take) = if publish {
-            (None, self.card_take(&declared, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))))
+        let (card, take, aside) = if publish {
+            (
+                None,
+                self.card_take(&declared, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))),
+                None,
+            )
         } else {
-            (self.card_before(&declared, &picked, flown), None)
+            match self.card_before(&declared, &picked, flown) {
+                Some((plan, aside)) => (Some(plan), None, aside),
+                None => (None, None, None),
+            }
         };
         // (Before anything writes the copies again.)
         snapped(&mut snapping);
@@ -9122,6 +9336,19 @@ impl Host {
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
+        }
+        // The compare recorded beside this submission (`card_aside`): waited
+        // for here, where its list joins the submission's (last).
+        let mut card = card;
+        if let Some(aside) = aside {
+            match aside.join() {
+                Some(done) => {
+                    if let Some(plan) = card.as_mut() {
+                        fill_compare(plan, done);
+                    }
+                }
+                None => fail(format_args!("the compare of host copies in the card's memory was lost (VICTORY_CARD_ASIDE)")),
+            }
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
@@ -14036,6 +14263,18 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         {
+            let [compares, recording, waited] = [0, 1, 2].map(|i| CARD_ASIDE[i].swap(0, Ordering::Relaxed));
+            if compares > 0 {
+                tracing::info!(
+                    "compares of copies in the card's memory recorded beside the submitting thread per frame \
+                     (VICTORY_CARD_ASIDE): {compares} compares, {:.2} ms recording them on that thread, {:.2} ms the submitting \
+                     thread waited for one",
+                    recording as f64 / 1e3 / frames,
+                    waited as f64 / 1e3 / frames,
+                );
+            }
+        }
+        {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let gpu_ro_left = crate::shadow::GPU_RO_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
@@ -16610,6 +16849,39 @@ mod spare {
         assert_eq!(take_kept(&mut spare, SCRATCH_FIRST, true, any), Some((3, SCRATCH_FIRST)));
         assert_eq!(take_kept(&mut spare, SCRATCH_CHUNK, true, any), Some((2, SCRATCH_CHUNK)));
         assert_eq!(take_kept(&mut spare, SCRATCH_FIRST, true, any), None);
+    }
+}
+
+#[cfg(test)]
+mod card_aside_tests {
+    use super::{card_aside, card_thread};
+
+    /// The compare of a submission's declared ranges goes to a thread of its
+    /// own (`VICTORY_CARD_ASIDE`, on by default), and that thread runs what it
+    /// is given: the submission waits for it where its list joins the
+    /// submission's.
+    #[test]
+    fn the_card_thread_records_what_it_is_given() {
+        assert!(card_aside(), "on by default");
+        let Some(send) = card_thread() else {
+            // (No thread could be started here: the caller records the compare
+            // itself, `Host::card_record`'s other branch.)
+            return;
+        };
+        let told = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let here = told.clone();
+        send.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(Box::new(move || {
+                *here.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                here.1.notify_all();
+            }))
+            .expect("the card thread takes a job");
+        let (made, moved) = &*told;
+        let mut done = made.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = moved.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
