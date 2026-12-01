@@ -12005,13 +12005,16 @@ fn reads_in(runs: &[&HostList], fence: u64) {
     if !crate::inplace::direct() {
         return;
     }
+    let began = std::time::Instant::now();
+    let mut pages = 0;
     for list in runs {
         for step in &list.deferred().copies {
-            if let Step::Refresh(shadow, ..) = step {
-                shadow.read_in(fence);
+            if let Step::Refresh(shadow, at, len) = step {
+                pages += shadow.read_in(fence, *at, *len);
             }
         }
     }
+    crate::shadow::noted(began.elapsed().as_nanos() as u64, pages as u64);
 }
 
 /// The refreshes split into the two parts `preparing per frame` prints as one
@@ -16010,6 +16013,12 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// The value the main direct-queue fence has reached (`u64::MAX`: the device is lost).
+    pub(crate) fn completed_fence(&self) -> u64 {
+        // SAFETY: `self.fence` lives as long as `Host`.
+        unsafe { self.fence.GetCompletedValue() }
     }
 
     /// Non-blocking check whether the main direct-queue fence has reached `value`.

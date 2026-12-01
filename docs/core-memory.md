@@ -168,17 +168,21 @@ What may be placed is the console's contract, not a size: the card reads title m
 so a buffer the title rewrites before the submission that reads it has run must keep a copy made at
 the submission, or the card reads the next draw's bytes. Run 64 placed buffers at their first use
 (the size rule) and a face's skin came out streaked; run 65 (`=0`) and the reference were clean. So
-nothing is placed at a first use. Each copy notes the host fence value of the last submission sent
-that read it (`Shadow::read_in`, as the submission is sent). When a refresh finds pages the title
-wrote since the copy last took them, the submission that read it before took its bytes before that
-write; if that submission has not run on the card yet, the title wrote memory a submission in the
-air reads, and the copy is a record: a copy for good (`Shadow::judge`, `RECORD`). A copy that 8
-submissions running found written (`PROBATION`), each time only after the one before had run, that
-no shader writes and that is not mapped on the card, is proven, and the next ask for it gets the
+nothing is placed at a first use. Each page of a copy notes the host fence value of the last
+submission sent whose refreshes held it (`Shadow::read_in`, as the submission is sent, next to the
+page's `copied` stamp). When a refresh finds pages the title wrote since the copy last took them,
+each page's own last reader took its bytes before that write; if that submission has not run on the
+card yet, the title wrote memory a submission in the air reads, and the copy is a record: it keeps
+its copy (`Shadow::judge`, `RECORD`). Per page, not per copy: in a ring the card reads one part
+while the title fills another, and that is no record. A record is on probation again after 32 frames
+running with no page written in the air (`RECORD_EXPIRY`: a record caught one frame in two passes
+32 clean frames once in 4e9 tries, one caught one frame in five once in 1,300, and 8 more frames of
+probation follow). A copy written in 8 frames running (`PROBATION`) with no page in the air, that no
+shader writes and that is not mapped on the card, is proven, and the next ask for it gets the
 title's pages in its place (`shadow::promoted`, a title buffer's or a window's outside buffers); what
-holds the copy (a list, a slot) keeps it until it lets go. Running: one submission that finds it
-unwritten starts the count again, so memory written now and then and read many times a frame (a
-streamed mesh) keeps its copy, and its card side. A proven copy with a card side keeps it too, unless
+holds the copy (a list, a slot) keeps it until it lets go. Running: a frame without a write starts
+the count again, so memory written now and then and read many times a frame (a streamed mesh) keeps
+its copy, and its card side. A proven copy with a card side keeps it too, unless
 `VICTORY_DIRECT_CARDED=1`: the card reads it there at 608 GB/s against 13 in the title's pages, so the
 one send up a frame is paid back from the second read a frame on. A buffer the title never writes keeps its copy too:
 it costs nothing a frame. Once placed, memory is not watched; a title that changes how it writes it
@@ -200,8 +204,11 @@ it refused the run that held one and the run was then split down to single piece
 refresh that reads it, so a write made while a submission is prepared is still copied for it).
 
 The line `VICTORY_DIRECT, the title's written bytes the refreshes copied per frame` splits what is
-still copied by what the title does with it (records, proven, on probation; of them windows, copies
-with a card side, views of sections) and counts records, proven and placed buffers since the start.
+still copied by what the title does with it: pages written while their own reader was on the card,
+the rest of such copies and of copies another part of which was being read (records by the copy-wide
+rule), copies that are records from before, proven, on probation; of them windows, copies with a
+card side, views of sections. It gives the time and pages a frame spent noting each page's reader,
+and counts records, records on probation again, proven and placed copies since the start.
 `VICTORY_INPLACE` keeps its own meaning when set (1 windows, 2 windows and buffers). The line
 `title memory in place: … title buffers N MB` says what was placed; the refreshes line says what
 copying is left.
