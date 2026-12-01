@@ -12154,7 +12154,7 @@ struct Proof {
 /// submitting thread for 5,721 of 6,793 refreshes that copy nothing.
 fn prove_once() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PROVE_ONCE"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PROVE_ONCE").is_none_or(|v| v != "0"))
 }
 
 /// Since the last frame-rate line: refreshes a proof taken earlier in their
@@ -17104,7 +17104,7 @@ mod refresh_tests {
         // written by this thread and by the threads that refresh, which are
         // done when the flush returns.
         let mut proved = 0;
-        for round in 0..6 {
+        for round in 0..7 {
             if round == 1 || round == 4 {
                 // The title writes a page of the range, and the submission
                 // tells of it as `run_deferred` does.
@@ -17118,8 +17118,9 @@ mod refresh_tests {
             batch.add(&shadow, from, len);
             batch.flush();
             // (Round 2 is the first flush told nothing new, and records the
-            // proof: the rounds after it are answered without asking again.)
-            if round >= 3 && round != 4 {
+            // proof, answered in round 3; round 4's write drops it, round 5
+            // records the next, answered in round 6.)
+            if round == 3 || round == 6 {
                 assert!(
                     PROOFS[1].load(std::sync::atomic::Ordering::Relaxed) > hits,
                     "round {round}: the proof taken in the round before answered nothing"
@@ -17134,7 +17135,7 @@ mod refresh_tests {
                 "round {round}: the copy does not hold what the title wrote"
             );
         }
-        assert_eq!(proved, 2, "the proofs answered the two rounds after the first write");
+        assert_eq!(proved, 2, "the proofs answered the two rounds after a clean one");
         crate::watch::ask_once_end();
         batch.give_back();
     }
