@@ -12027,7 +12027,7 @@ fn copies_line(refreshes_ms: f64, frames: f64) {
         };
         tracing::info!(
             "the spread's copies per frame: {planning:.2} ms planning the refreshes ({planning_calls:.1} calls went to the threads, \
-             {entries:.0} entries planned, {planned:.2} ms of them in the plans themselves, {quiet:.0} entries a copy had nothing new for), \
+             {entries:.0} entries, {planned:.2} ms of thread time inside the plans themselves, {quiet:.0} entries a copy had nothing new for), \
              {shaping:.2} ms cutting and sorting the pieces, {copying:.2} ms copying them ({threaded:.2} ms in {dispatches:.1} dispatches of \
              {threaded_pieces:.0} pieces, {:.2} ms each on average{inline_note}), {settling:.2} ms publishing the marks \
              (VICTORY_COPY_SPREAD)",
@@ -12063,8 +12063,8 @@ fn copies_line(refreshes_ms: f64, frames: f64) {
 /// dispatch divides only the threaded wall by the threaded dispatches, since
 /// an inline copy is not a dispatch. Then the planning calls that went to the
 /// threads, the entries they planned, the nanoseconds those chunks spent in
-/// the journal, and the entries [`Shadow::nothing_new`] took out before
-/// planning.
+/// their plans (thread time, which can exceed the wall beside it), and the
+/// entries [`Shadow::nothing_new`] took out before planning.
 static SPREAD: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
 
 /// Where the copies' time goes, per frame (ZOR-723's lever 2, (b)): the
@@ -13018,6 +13018,9 @@ impl Batch {
     fn spread_copies(&mut self, entries: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) -> usize {
         const PART: usize = 256 << 10;
         let started = std::time::Instant::now();
+        // The whole of planning, the skips' journal checks included: it is
+        // frame time whether it ends in a plan or in nothing to do.
+        let planning = std::time::Instant::now();
         // Entries a copy already holds nothing new for cost a journal check,
         // not a plan: the flush's own list asks about every written span,
         // wrote or not since it was last taken ([`crate::shadow::Shadow::nothing_new`]).
@@ -13039,7 +13042,6 @@ impl Batch {
         // 8.11 ms of planning over 8.2 spread calls a frame, 0.99 ms a
         // call, against 0.44 ms for a copy dispatch that copies 40 MB).
         const SPLIT: usize = 64;
-        let planning = std::time::Instant::now();
         let (plans, copied) = if live.len() >= SPLIT {
             SPREAD[9].fetch_add(1, Ordering::Relaxed);
             let ledger = std::sync::Mutex::new((Vec::new(), 0usize));
