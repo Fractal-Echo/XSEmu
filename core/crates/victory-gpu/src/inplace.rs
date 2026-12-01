@@ -300,7 +300,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
         return Err(None);
     }
     // A view of the pool: one run of a section the runtime registered as
-    // openable, whose handle is held while its heap is. The host refuses a
+    // eligible and did not make reserved, whose handle is held while its heap is. The host refuses a
     // section that was made reserved, which is what the pool was before
     // [`commit_for_section`].
     let stretch = native_stretch(at as usize, bytes as usize).ok_or(None)?;
@@ -522,9 +522,10 @@ struct Views {
     pages: BTreeMap<(usize, u64), Vec<usize>>,
     /// Of those, how many are shown more than once.
     pages_twice: usize,
-    /// Sections by handle: bytes, whether native GPU imports are safe, and
-    /// a generation that distinguishes a recycled numeric handle.
-    sections: Vec<(usize, u64, bool, u64)>,
+    /// Sections by handle: bytes, whether native GPU imports are safe, a
+    /// generation that distinguishes a recycled numeric handle, and whether
+    /// it is reserved ([`title_memory_section_reserved`]).
+    sections: Vec<(usize, u64, bool, u64, bool)>,
     next_generation: u64,
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
@@ -565,7 +566,18 @@ pub fn title_memory_section(section: usize, bytes: u64, native_importable: bool)
     v.whole.retain(|w| w.0 != section);
     v.next_generation = v.next_generation.wrapping_add(1).max(1);
     let generation = v.next_generation;
-    v.sections.push((section, bytes, native_importable, generation));
+    v.sections.push((section, bytes, native_importable, generation, false));
+}
+
+/// The section [`title_memory_section`] registered last under `section` is
+/// reserved (`SEC_RESERVE`): the host refuses a heap opened on it however
+/// its pages are committed, so [`native_stretch`] does not give it out. A
+/// view of it still shows its committed pages ([`view_stretch`]).
+pub fn title_memory_section_reserved(section: usize) {
+    let mut v = views_mut();
+    if let Some(s) = v.sections.iter_mut().find(|s| s.0 == section) {
+        s.4 = true;
+    }
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
@@ -909,8 +921,9 @@ impl Drop for NativeStretch {
     }
 }
 
-/// `openable`: only a section the host may open as a heap ([`From::Section`]) is taken; else any
-/// registered one (see [`view_stretch`]).
+/// Only a section whose backing is eligible for native imports is taken; with `openable`, only
+/// one the host may also open as a heap ([`From::Section`]), not a reserved one (see
+/// [`view_stretch`]).
 fn importable_stretch_in(v: &Views, at: usize, len: usize, openable: bool) -> Option<(usize, usize, usize, u64)> {
     let found @ (first, bytes, section, _) = stretch_in(&v.views, at, len)?;
     let identity = *v.identities.get(&first)?;
@@ -918,7 +931,7 @@ fn importable_stretch_in(v: &Views, at: usize, len: usize, openable: bool) -> Op
         .sections
         .iter()
         .find(|s| s.0 == section && s.3 == identity.generation)?;
-    if identity.handle != section || (openable && (!identity.native_importable || !current.2)) {
+    if identity.handle != section || !identity.native_importable || !current.2 || (openable && current.4) {
         return None;
     }
     let stop = first.checked_add(bytes)?;
@@ -941,9 +954,9 @@ pub(crate) fn native_stretch(at: usize, len: usize) -> Option<NativeStretch> {
 }
 
 /// [`native_stretch`] for a caller that maps a view of the section itself to
-/// open the heap on (the renderer port, `crate::port`): any registered
-/// section will do, since nothing is opened on its handle, and a section the
-/// host would refuse as a heap still has committed pages a view shows.
+/// open the heap on (the renderer port, `crate::port`): a reserved section
+/// will do, since nothing is opened on its handle and a view shows its
+/// committed pages; a backing excluded from native imports still will not.
 pub(crate) fn view_stretch(at: usize, len: usize) -> Option<NativeStretch> {
     stretch_of(at, len, false)
 }
@@ -1005,7 +1018,7 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
     let base = match v.whole.iter().find(|w| w.0 == section) {
         Some(w) => w.1,
         None => {
-            let &(_, bytes, _, _) = v.sections.iter().find(|s| s.0 == section)?;
+            let &(_, bytes, _, _, _) = v.sections.iter().find(|s| s.0 == section)?;
             // SAFETY: the whole of a section the runtime made; a view the
             // title sees is of it, so its handle is open.
             let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
@@ -1603,7 +1616,7 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
         bytes >> 20,
         big >> 20
     ));
-    for &(_, bytes, native_importable, _) in &v.sections {
+    for &(_, bytes, native_importable, _, _) in &v.sections {
         lines.push(format!(
             "census, a section of {} MB, {}",
             bytes >> 20,
@@ -1859,6 +1872,46 @@ pub(crate) mod tests {
             // has not yet been retired cannot make a recycled handle valid.
             title_memory_section_gone(handle);
             assert!(native_stretch(AT, 2 * K64).is_none());
+            views_gone(AT, 2 * K64);
+            windows_sys::Win32::Foundation::CloseHandle(section);
+        }
+    }
+
+    /// The port's stretch (a view of its own) takes a reserved section, which no heap is opened on,
+    /// but never a backing excluded from native imports; the heap's stretch takes neither.
+    #[test]
+    fn a_reserved_section_is_the_ports_and_an_excluded_backing_is_no_ones() {
+        const AT: usize = 0x6d10_0000_0000;
+        // SAFETY: a pagefile section owned and closed by this test.
+        unsafe {
+            let section = mem::CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                0,
+                (2 * K64) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let handle = section as usize;
+
+            title_memory_section(handle, (2 * K64) as u64, false);
+            title_memory_view(AT, 2 * K64, handle, 0);
+            assert!(native_stretch(AT, 2 * K64).is_none(), "an excluded backing is no heap");
+            assert!(view_stretch(AT, 2 * K64).is_none(), "and no view of the port's either");
+            views_gone(AT, 2 * K64);
+
+            title_memory_section(handle, (2 * K64) as u64, true);
+            title_memory_section_reserved(handle);
+            title_memory_view(AT, 2 * K64, handle, 0);
+            assert!(native_stretch(AT, 2 * K64).is_none(), "a reserved section is no heap");
+            assert!(view_stretch(AT, 2 * K64).is_some(), "but a view of it is the port's");
+            views_gone(AT, 2 * K64);
+
+            title_memory_section(handle, (2 * K64) as u64, true);
+            title_memory_view(AT, 2 * K64, handle, 0);
+            assert!(native_stretch(AT, 2 * K64).is_some(), "registered again, committed: a heap");
+            title_memory_section_gone(handle);
             views_gone(AT, 2 * K64);
             windows_sys::Win32::Foundation::CloseHandle(section);
         }
