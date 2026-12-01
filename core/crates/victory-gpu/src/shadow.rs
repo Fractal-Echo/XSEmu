@@ -3971,6 +3971,20 @@ pub(crate) fn written_stats() -> [u64; 3] {
     [0, 1, 2].map(|i| WRITTEN[i].swap(0, Ordering::Relaxed))
 }
 
+/// Since the last frame-rate line, of every plan made either way: nanoseconds
+/// in [`Shadow::plan_refresh`] on the threads that made them, nanoseconds in
+/// [`Refreshed::settle`] publishing their pages' marks, and how many plans
+/// there were. Taken for the spread path and for [`Shadow::copy_stale`]'s, so
+/// the off arm says what its plans cost it too (run 43: the spread's planning
+/// was 8.11 ms a frame over 8.2 calls, 0.99 ms a call, more than the 4.04 ms
+/// its copies took — the off arm never said what the same lookups cost it).
+static PLAN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`PLAN`], taken: nanoseconds planning, nanoseconds settling, plans.
+pub(crate) fn plan_stats() -> [u64; 3] {
+    [0, 1, 2].map(|i| PLAN[i].swap(0, Ordering::Relaxed))
+}
+
 /// Since the last frame-rate line, of what [`Shadow::take_all`] spent copying
 /// (ZOR-723 lever 2's (b)): bytes and nanoseconds of the copies on one thread
 /// and on the pool, the pool's threads' own nanoseconds, its wall time, the
@@ -4782,6 +4796,7 @@ impl Refreshed<'_> {
     /// this plan's asking is in no mask, so the page keeps the mark it had,
     /// and the next refresh, whose asking is newer than that write, copies it.
     pub(crate) fn settle(&self) {
+        let began = std::time::Instant::now();
         let shadow = self.shadow;
         let base = shadow.start as usize / PAGE;
         let raced = if self.parts.iter().any(|&p| p != u16::MAX) {
@@ -4818,6 +4833,7 @@ impl Refreshed<'_> {
             }
             shadow.ranged_seq.store(seq + 2, Ordering::Release);
         }
+        PLAN[1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 }
 
@@ -6821,6 +6837,7 @@ impl Shadow {
     /// one thread's share whatever refresh it belongs to; [`Refreshed::settle`]
     /// marks the pages after the bytes of all of them are in.
     pub(crate) fn plan_refresh(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> Refreshed<'_> {
+        let began = std::time::Instant::now();
         let base = self.start as usize / PAGE;
         let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
@@ -6897,6 +6914,8 @@ impl Shadow {
             COST[6].fetch_add(bytes as u64, Ordering::Relaxed);
         }
         COST[7].fetch_add(runs.len() as u64, Ordering::Relaxed);
+        PLAN[0].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        PLAN[2].fetch_add(1, Ordering::Relaxed);
         Refreshed { shadow: self, from, to, now, runs, again_at, parts, stamp }
     }
 
