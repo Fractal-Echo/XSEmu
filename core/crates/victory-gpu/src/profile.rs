@@ -60,6 +60,14 @@ pub(crate) fn on() -> bool {
     crate::asked_for!("VICTORY_PROFILE_SUBMIT")
 }
 
+/// DbgHelp's functions must not be called from two threads at once: every
+/// user of them in this crate holds this, the timeline's report too. (The
+/// standard library's backtraces hold a lock of their own.)
+pub(crate) fn dbghelp() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// A thread that submits, as the sampler sees it.
 struct Slot {
     /// Its id; 0: free.
@@ -417,7 +425,7 @@ impl Sampler {
                 taken.context,
                 taken.sp,
                 taken.bytes,
-                &mut self.copy,
+                &self.copy,
                 &mut frames,
             );
             if depth <= 1 {
@@ -495,47 +503,45 @@ unsafe fn take(handle: HANDLE, slot: &Slot, copy: &mut [u64]) -> Option<Taken> {
 
 /// Walks a stack copied from `sp` (`bytes` of it, zeroes after) by the
 /// images' unwind data into `frames`: the instruction, then each return
-/// address less one. Words of the copy and registers that point into the
-/// copied stack are moved to point into the copy first, so a saved frame
-/// pointer leads into it. The walk stops at `DEPTH` frames, an address of 0,
-/// or a stack pointer that leaves the copy.
+/// address less one. Registers that point into the copied stack are moved
+/// to point into the copy, before the walk and after each frame (a register
+/// restored from the stack holds an address of the thread's own). The walk
+/// stops at `DEPTH` frames, an address of 0, a stack pointer that leaves the
+/// copy, or a frame register that points outside it: the unwinder is only
+/// ever given addresses inside the copy.
 fn walk(
-    mut context: CONTEXT,
+    context: CONTEXT,
     sp: usize,
     bytes: usize,
-    copy: &mut [u64],
+    copy: &[u64],
     frames: &mut [u64; DEPTH],
 ) -> usize {
+    // `RtlVirtualUnwind` stores the context aligned.
+    let mut aligned = Aligned(context);
+    let context = &mut aligned.0;
     if bytes == 0 {
         frames[0] = context.Rip;
         return 1;
     }
-    let base = copy.as_ptr() as usize;
-    let move_in = |w: u64| -> u64 {
+    let (low, high) = (copy.as_ptr() as usize, copy.as_ptr() as usize + bytes);
+    let moved = |w: u64| -> u64 {
         let w = w as usize;
-        if w >= sp && w < sp + bytes {
-            (w - sp + base) as u64
+        (if w >= sp && w < sp + bytes {
+            w - sp + low
         } else {
-            w as u64
+            w
+        }) as u64
+    };
+    let move_all = |c: &mut CONTEXT| {
+        for r in [
+            &mut c.Rbx, &mut c.Rbp, &mut c.Rsi, &mut c.Rdi, &mut c.R12, &mut c.R13, &mut c.R14,
+            &mut c.R15,
+        ] {
+            *r = moved(*r);
         }
     };
-    for word in &mut copy[..bytes / 8] {
-        *word = move_in(*word);
-    }
-    for r in [
-        &mut context.Rsp,
-        &mut context.Rbp,
-        &mut context.Rbx,
-        &mut context.Rsi,
-        &mut context.Rdi,
-        &mut context.R12,
-        &mut context.R13,
-        &mut context.R14,
-        &mut context.R15,
-    ] {
-        *r = move_in(*r);
-    }
-    let (low, high) = (base as u64, (base + bytes) as u64);
+    context.Rsp = moved(context.Rsp);
+    move_all(context);
     let mut depth = 0;
     while depth < DEPTH && context.Rip != 0 {
         frames[depth] = if depth == 0 {
@@ -544,7 +550,8 @@ fn walk(
             context.Rip - 1
         };
         depth += 1;
-        if context.Rsp < low || context.Rsp + 8 > high {
+        let rsp = context.Rsp as usize;
+        if rsp < low || rsp + 8 > high {
             break;
         }
         let mut image = 0u64;
@@ -554,25 +561,57 @@ fn walk(
             unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, std::ptr::null_mut()) };
         if entry.is_null() {
             // A leaf: the return address is at the stack pointer.
-            context.Rip = copy[(context.Rsp - low) as usize / 8];
+            context.Rip = copy[(rsp - low) / 8];
             context.Rsp += 8;
             continue;
         }
+        // SAFETY: the entry's unwind information lies in its image: its
+        // fourth byte holds the frame register in the low four bits.
+        let frame_register = unsafe {
+            let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
+            (info as *const u8).add(3).read() & 0x0F
+        };
+        if frame_register != 0 {
+            let register = match frame_register {
+                1 => &mut context.Rcx,
+                2 => &mut context.Rdx,
+                3 => &mut context.Rbx,
+                5 => &mut context.Rbp,
+                6 => &mut context.Rsi,
+                7 => &mut context.Rdi,
+                8 => &mut context.R8,
+                9 => &mut context.R9,
+                10 => &mut context.R10,
+                11 => &mut context.R11,
+                12 => &mut context.R12,
+                13 => &mut context.R13,
+                14 => &mut context.R14,
+                15 => &mut context.R15,
+                _ => break,
+            };
+            *register = moved(*register);
+            let at = *register as usize;
+            if at < low || at >= high {
+                break;
+            }
+        }
         let (mut data, mut frame) = (std::ptr::null_mut(), 0u64);
-        // SAFETY: the function's own unwind data over a context whose stack
-        // and frame registers point into the copy (and its zeroed slack).
+        // SAFETY: the function's own unwind data over an aligned context
+        // whose stack pointer and frame register point into the copy (and
+        // its zeroed slack after it).
         unsafe {
             RtlVirtualUnwind(
                 UNW_FLAG_NHANDLER,
                 image,
                 context.Rip,
                 entry,
-                &mut context,
+                context,
                 &mut data,
                 &mut frame,
                 std::ptr::null_mut(),
             )
         };
+        move_all(context);
     }
     depth
 }
@@ -597,6 +636,7 @@ impl Symbols {
                     .collect()
             })
             .unwrap_or_else(|| vec![0]);
+        let _dbghelp = dbghelp();
         // SAFETY: the process's pseudo-handle duplicated into a real one;
         // the search path is the executable's folder, so no symbol server is
         // asked (an image's own PDB path is tried all the same).
@@ -637,6 +677,7 @@ impl Symbols {
         if let Some(names) = self.names.get(&at) {
             return names.clone();
         }
+        let _dbghelp = dbghelp();
         if !self.process.is_null() && self.refreshed.is_none_or(|r| r.elapsed() >= WRITE_EVERY) {
             // Images loaded since.
             // SAFETY: the session made in `new`.

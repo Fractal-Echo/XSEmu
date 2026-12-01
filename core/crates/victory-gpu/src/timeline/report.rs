@@ -103,6 +103,7 @@ impl Symbols {
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         type Initialize = unsafe extern "system" fn(*mut std::ffi::c_void, *const u16, i32) -> i32;
         type Options = unsafe extern "system" fn(u32) -> u32;
+        let _dbghelp = crate::profile::dbghelp();
         // SAFETY: the system's own library and functions, by their names and
         // signatures.
         unsafe {
@@ -136,6 +137,7 @@ impl Symbols {
         let mut info = [0u64; (NAME + ROOM) / 8 + 1];
         let at = info.as_mut_ptr().cast::<u8>();
         let mut off = 0u64;
+        let _dbghelp = crate::profile::dbghelp();
         // SAFETY: a buffer of the structure's size and the name's, its size
         // fields set as asked.
         unsafe {
