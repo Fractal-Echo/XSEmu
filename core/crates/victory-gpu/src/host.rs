@@ -11789,15 +11789,23 @@ static SEND_SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atom
 /// those known to copy nothing, and those done on several threads.
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// Since the last frame-rate line: the time a submission's refreshes spent
-/// copying (microseconds), the bytes they copied, the bytes read straight
-/// from the title's mapping, the bytes read through the kernel, and the ranges
-/// a direct read failed on and fell back for ([`copies_line`]).
+/// Since the last frame-rate line, of [`copies_line`]: the wall time a
+/// submission's refreshes spent sifting them and copying them (microseconds),
+/// the two parts of the refreshes figure `preparing per frame` prints as one
+/// number.
 ///
-/// The first two split what `preparing per frame`'s refreshes figure holds:
-/// its copies against the sifting and the bookkeeping around them, which was
-/// the one thing the lane's numbers could not say (ZOR-723, runs 24 and 25).
-static COPIES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// Wall time, not the threads' sum: a flush's copies are spread over several
+/// threads when there are four or more of them, and the refreshes figure is
+/// the submitting thread's own time (ZOR-723, runs 24 and 25).
+static REFRESH: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Since the last frame-rate line, of [`copies_line`]: the bytes the refreshes
+/// copied; and, of every caller that reads title memory, the bytes read
+/// straight from its mapping, the bytes read through the kernel, and the
+/// ranges a direct read failed on and fell back for — a count, not bytes: the
+/// fallback reads the range again, piece by piece, and what cannot be read at
+/// all is zeroed.
+static COPIES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Since the last frame-rate line, of the refreshes in front of submissions
 /// ([`refresh_front`]): nanoseconds sifting out those known to copy nothing
@@ -11980,25 +11988,29 @@ fn submit_split_line(frames: f64) {
     }
 }
 
-/// What a submission's refreshes spent copying, per frame, against the rest of
-/// their figure ([`COPIES`]): the split the lane could not read off the logs
-/// (ZOR-723, runs 24 and 25), and which way the bytes came
-/// (`VICTORY_SAFE_COPY=0`: all of them through the kernel).
+/// The refreshes split into the two parts `preparing per frame` prints as one
+/// number, and which way the bytes of a copy came ([`REFRESH`], [`COPIES`]).
+///
+/// Wall time for both parts: a flush's copies are spread over several threads
+/// when there are four or more, and the refreshes figure is the submitting
+/// thread's own time, so the threads' sums would not add up to it.
 fn copies_line(refreshes_ms: f64, frames: f64) {
-    let c: [f64; 5] = std::array::from_fn(|i| COPIES[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    if c[0] <= 0.0 && c[1] <= 0.0 {
+    let [sift, copying]: [f64; 2] = std::array::from_fn(|i| REFRESH[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
+    let [copied, direct, kernel, fell_back]: [f64; 4] = std::array::from_fn(|i| COPIES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if refreshes_ms <= 0.0 && copied <= 0.0 {
         return;
     }
     tracing::info!(
-        "the refreshes' copies per frame: {:.2} ms copying {:.0} MB ({:.0} MB read straight from the title's mapping, {:.0} MB through the \
-         kernel, {:.0} ranges a direct read failed on and fell back for); the other {:.2} ms of the refreshes is sifting them and the \
-         bookkeeping around them (VICTORY_SAFE_COPY is {})",
-        c[0] / 1e3,
-        c[1] / 1e6,
-        c[2] / 1e6,
-        c[3] / 1e6,
-        c[4],
-        (refreshes_ms - c[0] / 1e3).max(0.0),
+        "the refreshes per frame: {refreshes_ms:.2} ms in all, {sift:.2} ms of them sifting the copies and {copying:.2} ms copying, {:.1} MB \
+         copied",
+        copied / 1e6,
+    );
+    tracing::info!(
+        "reads of title memory per frame, every caller: {:.1} MB read straight from its mapping, {:.1} MB through the kernel, {:.0} ranges a \
+         direct read failed on and fell back for (VICTORY_SAFE_COPY is {})",
+        direct / 1e6,
+        kernel / 1e6,
+        fell_back,
         if crate::safecopy::on() { "on" } else { "off" },
     );
 }
@@ -12608,9 +12620,14 @@ impl Batch {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
         let started = std::time::Instant::now();
-        if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
+        let sift_began = std::time::Instant::now();
+        let nothing = crate::watch::light() && shadow.nothing_new(from, to - from);
+        REFRESH[0].fetch_add(sift_began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let copy_began = std::time::Instant::now();
+        if !nothing {
             Self::update(&shadow, from, to);
         }
+        REFRESH[1].fetch_add(copy_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         let ns = started.elapsed().as_nanos() as u64;
         SPLIT[6].fetch_add(ns, Ordering::Relaxed);
         SPLIT[9].fetch_add(ns, Ordering::Relaxed);
@@ -12627,8 +12644,7 @@ impl Batch {
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
-        COPIES[0].fetch_add(us, Ordering::Relaxed);
-        COPIES[1].fetch_add(copied as u64, Ordering::Relaxed);
+        COPIES[0].fetch_add(copied as u64, Ordering::Relaxed);
         crate::cores::log::note(crate::cores::log::COPIES, us);
     }
 
@@ -12796,7 +12812,9 @@ impl Batch {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
         let started = std::time::Instant::now();
+        let sift_began = std::time::Instant::now();
         due.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+        REFRESH[0].fetch_add(sift_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         if due.is_empty() {
             let ns = started.elapsed().as_nanos() as u64;
             SPLIT[6].fetch_add(ns, Ordering::Relaxed);
@@ -12804,10 +12822,12 @@ impl Batch {
             return;
         }
         let before = PREPARING[0].load(Ordering::Relaxed);
+        let copy_began = std::time::Instant::now();
         crate::shadow::wide_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
             Self::update(shadow, *from, *to);
         });
+        REFRESH[1].fetch_add(copy_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
@@ -12886,6 +12906,7 @@ impl Batch {
         let light = crate::watch::light();
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
+        let sift_began = std::time::Instant::now();
         if light && (self.refreshes.len() <= FEW || batch) {
             let started = std::time::Instant::now();
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
@@ -12908,6 +12929,7 @@ impl Batch {
             self.refreshes = sift_refreshes(std::mem::take(&mut self.refreshes));
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+        REFRESH[0].fetch_add(sift_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         if many {
             AMONG[0].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
             lap = std::time::Instant::now();
@@ -12933,6 +12955,7 @@ impl Batch {
             AMONG[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
             lap = std::time::Instant::now();
         }
+        let copy_began = std::time::Instant::now();
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
@@ -12972,6 +12995,7 @@ impl Batch {
                 Self::update(&shadow, from, to);
             }
         }
+        REFRESH[1].fetch_add(copy_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         if many {
             AMONG[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
@@ -13250,13 +13274,13 @@ fn read_plain(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // SAFETY: the destination is mapped writable memory of `len` bytes;
         // a source page that is not there fails the copy.
         let copied = unsafe { crate::safecopy::copy(dst, src, len) };
-        match copied {
-            true => COPIES[2].fetch_add(len as u64, Ordering::Relaxed),
-            false => {
-                COPIES[3].fetch_add(len as u64, Ordering::Relaxed);
-                COPIES[4].fetch_add(1, Ordering::Relaxed)
-            }
-        };
+        if copied {
+            COPIES[1].fetch_add(len as u64, Ordering::Relaxed);
+        } else {
+            // (No bytes: the fallback reads the range again, piece by piece,
+            // and each piece is counted where it is read.)
+            COPIES[3].fetch_add(1, Ordering::Relaxed);
+        }
         return copied;
     }
     let mut done = 0;
@@ -13264,7 +13288,7 @@ fn read_plain(src: *const u8, dst: *mut u8, len: usize) -> bool {
     // kernel checks the source.
     let whole = unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 };
     if whole {
-        COPIES[3].fetch_add(len as u64, Ordering::Relaxed);
+        COPIES[2].fetch_add(len as u64, Ordering::Relaxed);
     }
     whole
 }
