@@ -282,7 +282,7 @@ const DIRECT_WINDOW: u64 = 2 << 20;
 /// host), with the host's error if it refused.
 ///
 /// A run of a section is the title's page pool (`victory-hle` xmem makes its
-/// sections committed under [`direct_memory`] for this): the heap is opened
+/// sections committed under [`commit_for_section`] for this): the heap is opened
 /// on the section itself, not on a view of it, so the title keeps its own
 /// views free to unmap and re-protect, and one heap is kept per section
 /// ([`section_heap`]).
@@ -302,7 +302,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     // A view of the pool: one run of a section the runtime registered as
     // openable, whose handle is held while its heap is. The host refuses a
     // section that was made reserved, which is what the pool was before
-    // [`direct_memory`].
+    // [`commit_for_section`].
     let stretch = native_stretch(at as usize, bytes as usize).ok_or(None)?;
     let offset = stretch.offset + (at - stretch.first as u64);
     // (The heap is keyed and kept by the runtime's handle, not by the
@@ -353,7 +353,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     // View memory: known from the runtime without asking Windows. Under
     // `VICTORY_DIRECT` the pool's own sections are opened instead of a copy
     // being made of their bytes ([`place_part`]), so the memory there is not
-    // turned down here; a reserved section (not made by [`direct_memory`])
+    // turned down here; a reserved section (not made by [`commit_for_section`])
     // is refused by the host, as before.
     if cover(start as usize, len as usize) != Cover::None && !direct() {
         STATS[4].fetch_add(1, Ordering::Relaxed);
@@ -909,14 +909,16 @@ impl Drop for NativeStretch {
     }
 }
 
-fn importable_stretch_in(v: &Views, at: usize, len: usize) -> Option<(usize, usize, usize, u64)> {
+/// `openable`: only a section the host may open as a heap ([`From::Section`]) is taken; else any
+/// registered one (see [`view_stretch`]).
+fn importable_stretch_in(v: &Views, at: usize, len: usize, openable: bool) -> Option<(usize, usize, usize, u64)> {
     let found @ (first, bytes, section, _) = stretch_in(&v.views, at, len)?;
     let identity = *v.identities.get(&first)?;
     let current = v
         .sections
         .iter()
         .find(|s| s.0 == section && s.3 == identity.generation)?;
-    if identity.handle != section || !identity.native_importable || !current.2 {
+    if identity.handle != section || (openable && (!identity.native_importable || !current.2)) {
         return None;
     }
     let stop = first.checked_add(bytes)?;
@@ -935,8 +937,20 @@ fn importable_stretch_in(v: &Views, at: usize, len: usize) -> Option<(usize, usi
 /// returned section handle is a duplicate tied to that object, not merely
 /// its recyclable numeric handle.
 pub(crate) fn native_stretch(at: usize, len: usize) -> Option<NativeStretch> {
+    stretch_of(at, len, true)
+}
+
+/// [`native_stretch`] for a caller that maps a view of the section itself to
+/// open the heap on (the renderer port, `crate::port`): any registered
+/// section will do, since nothing is opened on its handle, and a section the
+/// host would refuse as a heap still has committed pages a view shows.
+pub(crate) fn view_stretch(at: usize, len: usize) -> Option<NativeStretch> {
+    stretch_of(at, len, false)
+}
+
+fn stretch_of(at: usize, len: usize, openable: bool) -> Option<NativeStretch> {
     let v = views();
-    let (first, bytes, section, offset) = importable_stretch_in(&v, at, len)?;
+    let (first, bytes, section, offset) = importable_stretch_in(&v, at, len, openable)?;
     // SAFETY: a process pseudo-handle needs no closing.
     let process = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
     let mut duplicate: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();

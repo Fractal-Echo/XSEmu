@@ -1322,10 +1322,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // Eligibility belongs to this exact section, not an environment flag.
     // Disk mappings under Wine have returned success from native GPU import
     // APIs while exposing corrupt bytes, so they are always excluded.
+    // A reserved section is no import: the host refuses a heap on one however its pages are
+    // committed (`victory_gpu::commit_for_section` says which are made committed), so it is not
+    // recorded as one and no placement asks the host for it.
     victory_gpu::title_memory_section(
         section.handle as usize,
         size as u64,
-        section.native_gpu_importable(),
+        section.native_gpu_importable() && !section.reserved,
     );
     victory_gpu::procmem::section_made(size as u64);
     let mut table = page_table_mut();
