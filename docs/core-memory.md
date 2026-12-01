@@ -148,3 +148,23 @@ What it costs: the card reads that memory across the bus. The legacy Core measur
 
 Compare a run with it against the same run without: host copies and shared memory should fall;
 the title's lists' card time is what the frames pay for it.
+
+## Direct: the title's own pages instead of a copy (`VICTORY_DIRECT`)
+
+On unless the variable is exactly `0` (`crate::toggled!`). A title buffer below the size
+`shadow` cards (half a MiB and up, within `VICTORY_CARD_BUFFERS_MB`) is placed in the title's own
+private pages (`inplace::place_for`, `OpenExistingHeapFromAddress1`, a cross-adapter UAV buffer)
+instead of getting a host copy: no copy, no write watch, no refresh, no copy-back. Write-combined
+title pages are placed too (`private_whole` accepts `PAGE_WRITECOMBINE`): the console's "garlic"
+memory, which has no CPU cache for the card to be coherent with.
+
+Why it costs the card nothing, measured on the PC (2026-12-01, `host::bus`'s probe, 256 MiB, GB/s a
+shader read): a host copy reads at 10.9 and the title's own pages at 13.0, and 10.9 while the CPU
+writes them at the same time. The card already read every buffer copy over PCIe; the copy was CPU
+time only. Buffers `cards` puts in the card's memory keep their copies (608 GB/s there against 13
+in place), and windows of title memory stay copied: opening whole heaps cost 6.4 ms of card time a
+frame and saved no memory (the runs above).
+
+`VICTORY_INPLACE` keeps its own meaning when set (1 windows, 2 windows and buffers) and overrides
+`VICTORY_DIRECT`. The line `title memory in place: … title buffers N MB` says what was placed; the
+refreshes line says what copying is left.

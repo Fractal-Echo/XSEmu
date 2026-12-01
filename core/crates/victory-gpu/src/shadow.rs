@@ -7988,13 +7988,20 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let big = cards()
             && (size >= card_limits().0 || card_all())
             && CARD_BYTES[0].load(Ordering::Relaxed) + size <= card_limits().1;
+        // `VICTORY_DIRECT` (`crate::inplace::direct`): the size alone decides, not the room
+        // left. A buffer this big is read too often to stay in the PC's memory past that room,
+        // and under VRAM pressure run 4 placed the very buffers `cards` would have taken, at a
+        // 46th of the rate (ZOR-714). Below the size, the card reads the title's pages at the
+        // same rate as a copy, so the copy is what goes.
+        let carded_by_size = cards() && (size >= card_limits().0 || card_all());
+        let worth_carding = carded_by_size && (big || !crate::inplace::direct());
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+        if !worth_carding && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }

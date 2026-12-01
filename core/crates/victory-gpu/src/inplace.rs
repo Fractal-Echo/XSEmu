@@ -101,6 +101,28 @@ pub(crate) fn level() -> u8 {
     })
 }
 
+/// `VICTORY_DIRECT` (on unless exactly `0`; `crate::toggled!`): the
+/// console's one memory, where the PC gives it for free.
+///
+/// A title buffer below the size `crate::shadow` cards (half a MiB and up,
+/// within `VICTORY_CARD_BUFFERS_MB`) is placed in the title's own pages
+/// instead of being copied: no host copy, no write watch, no refresh, no
+/// copy-back ([`crate::shadow::Shadow`]'s placed form). Measured on this PC
+/// (`host::bus`'s probe, 2026-12-01): the card reads a host copy at
+/// 10.9 GB/s and the title's own private pages at 13.0, and 10.9 while the
+/// CPU writes them at the same time — the same rate, so the copy is the
+/// only thing that goes. The copies of buffers `cards` puts in the card's
+/// memory stay: there the card reads at 608 GB/s, and placing one would
+/// lose 46x.
+///
+/// Windows of title memory outside buffers are not taken: opening the whole
+/// heaps cost 6.4 ms of card time a frame and saved no memory (ZOR-714,
+/// `docs/core-memory.md`). `VICTORY_INPLACE` still asks for them, and for
+/// buffers, as it did.
+pub(crate) fn direct() -> bool {
+    crate::toggled!("VICTORY_DIRECT")
+}
+
 /// `VICTORY_GUEST_IN_PLACE=1` (off by default): the title's memory is the GPU's memory, as the
 /// legacy Core keeps it (`crates/xcl/src/gpu/uma.rs`): shaders read and write the title's bytes
 /// where they lie, and the layer keeps no host copy of them, no card side, nothing to send up,
@@ -194,6 +216,21 @@ pub(crate) struct Placed {
     pub(crate) bias: u64,
 }
 
+/// Whether [`place_for`] is to place a window of title memory or a title
+/// buffer: `asked` is [`level`], and `direct` is [`direct`].
+///
+/// Without either switch nothing is placed. `VICTORY_INPLACE` keeps its own
+/// meaning (1 windows, 2 windows and buffers). `VICTORY_DIRECT` alone places
+/// buffers and not windows: the whole-heap openings cost card time and saved
+/// no memory (ZOR-714, `docs/core-memory.md`).
+fn wanted(asked: u8, window: bool, direct: bool) -> bool {
+    if window {
+        asked >= 1 && !(direct && asked == 0)
+    } else {
+        asked >= 2 || (direct && asked == 0)
+    }
+}
+
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
 /// as a heap of their own and places one buffer over all of them. `Err`
 /// with nothing if the memory is not private memory committed whole
@@ -215,7 +252,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
 /// buffers or a title buffer, if [`level`] asks for it and the memory can
 /// be opened; `None` leaves the caller to make a copy, as before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
-    if level() < if window { 1 } else { 2 } {
+    if !wanted(level(), window, direct()) {
         return None;
     }
     // View memory: known from the runtime without asking Windows.
@@ -894,7 +931,10 @@ pub(crate) fn private_whole(at: usize, len: usize) -> bool {
     n != 0
         && info.State == mem::MEM_COMMIT
         && info.Type == mem::MEM_PRIVATE
-        && info.Protect == mem::PAGE_READWRITE
+        && (info.Protect == mem::PAGE_READWRITE
+            // The console's write-combined memory ("garlic"): the title writes it for the card to
+            // read, and the CPU does not cache its writes, so there is nothing to flush or watch.
+            || (direct() && info.Protect == mem::PAGE_READWRITE | mem::PAGE_WRITECOMBINE))
         && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= at.saturating_add(len)
 }
 
@@ -1815,5 +1855,27 @@ pub(crate) mod tests {
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
+    }
+}
+
+#[cfg(test)]
+mod wanted_tests {
+    use super::wanted;
+
+    #[test]
+    fn direct_places_buffers_and_not_windows_unless_inplace_asks() {
+        // Nothing asked, VICTORY_DIRECT on: buffers in place, windows not.
+        assert!(wanted(0, false, true));
+        assert!(!wanted(0, true, true));
+        // Nothing asked, VICTORY_DIRECT off: as before, nothing.
+        assert!(!wanted(0, false, false));
+        assert!(!wanted(0, true, false));
+        // VICTORY_INPLACE keeps its own meaning under either.
+        assert!(wanted(1, true, true));
+        assert!(!wanted(1, false, true));
+        assert!(!wanted(1, false, false));
+        assert!(wanted(2, false, true));
+        assert!(wanted(2, false, false));
+        assert!(wanted(2, true, true));
     }
 }

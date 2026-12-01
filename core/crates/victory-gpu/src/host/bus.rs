@@ -141,6 +141,11 @@ impl Rig {
     /// [`PASSES`] dispatches over `buffer`, reading it or storing into it:
     /// the card's seconds for them.
     fn run(&mut self, buffer: &ID3D12Resource, stores: bool) -> windows::core::Result<f64> {
+        self.run_groups(buffer, stores, GROUPS)
+    }
+
+    /// [`Rig::run`] over a buffer of `groups² × 64 × EACH` bytes.
+    fn run_groups(&mut self, buffer: &ID3D12Resource, stores: bool, groups: u32) -> windows::core::Result<f64> {
         // SAFETY: the list's last run was waited for; live buffers of the
         // sizes the shader reaches (`SIZE`, and 64 KiB for the small one);
         // the fence and the event are this rig's.
@@ -153,11 +158,11 @@ impl Rig {
             let (from, to) = if stores { (&self.small, buffer) } else { (buffer, &self.small) };
             list.SetComputeRootShaderResourceView(0, from.GetGPUVirtualAddress());
             list.SetComputeRootUnorderedAccessView(1, to.GetGPUVirtualAddress());
-            let constants = [GROUPS * 64, u32::from(stores)];
+            let constants = [groups * 64, u32::from(stores)];
             list.SetComputeRoot32BitConstants(2, 2, constants.as_ptr().cast(), 0);
             list.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
             for _ in 0..PASSES {
-                list.Dispatch(GROUPS, GROUPS, 1);
+                list.Dispatch(groups, groups, 1);
             }
             list.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
             list.ResolveQueryData(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &self.back, 0);
@@ -187,6 +192,18 @@ impl Rig {
         seconds.sort_by(f64::total_cmp);
         let bytes = (SIZE * u64::from(PASSES)) as f64;
         Ok(bytes / seconds[RUNS / 2].max(1e-9) / 1e9)
+    }
+
+    /// [`Rig::rate`] over `bytes` bytes (a square of groups).
+    fn rate_sized(&mut self, buffer: &ID3D12Resource, stores: bool, bytes: u64) -> windows::core::Result<f64> {
+        let groups = ((bytes / (EACH * 64)) as f64).sqrt() as u32;
+        self.run_groups(buffer, stores, groups)?;
+        let mut seconds = Vec::with_capacity(RUNS);
+        for _ in 0..RUNS {
+            seconds.push(self.run_groups(buffer, stores, groups)?);
+        }
+        seconds.sort_by(f64::total_cmp);
+        Ok((bytes * u64::from(PASSES)) as f64 / seconds[RUNS / 2].max(1e-9) / 1e9)
     }
 }
 
@@ -228,27 +245,27 @@ fn architecture(host: &Host) -> Option<(bool, bool)> {
 /// mapping and did not have the card copy the bytes down). Said, not
 /// checked. The mapping is written whole before anything is timed, so that
 /// every page of it is there.
-fn cpu_side(name: &str, data: *mut u8) {
+fn cpu_side(name: &str, data: *mut u8, bytes: usize) {
     /// Bytes copied out: little, for a mapping whose reads cross the bus.
-    const READ: usize = 8 << 20;
-    let source = vec![0x5au8; SIZE as usize];
-    let mut out = vec![0u8; READ];
+    let read = (8 << 20).min(bytes);
+    let source = vec![0x5au8; bytes];
+    let mut out = vec![0u8; read];
     // SAFETY: the buffer's own mapping, `SIZE` bytes, and vectors of ours
     // of the sizes copied.
     let (into, out_of) = unsafe {
-        std::ptr::copy_nonoverlapping(source.as_ptr(), data, SIZE as usize);
+        std::ptr::copy_nonoverlapping(source.as_ptr(), data, bytes);
         let started = std::time::Instant::now();
-        std::ptr::copy_nonoverlapping(source.as_ptr(), data, SIZE as usize);
+        std::ptr::copy_nonoverlapping(source.as_ptr(), data, bytes);
         let into = started.elapsed().as_secs_f64();
         let started = std::time::Instant::now();
-        std::ptr::copy_nonoverlapping(data.cast_const(), out.as_mut_ptr(), READ);
+        std::ptr::copy_nonoverlapping(data.cast_const(), out.as_mut_ptr(), read);
         (into, started.elapsed().as_secs_f64())
     };
     std::hint::black_box(&out);
     eprintln!(
         "  {name}: the CPU copies into it at {:.1} GB/s and out of it at {:.2} GB/s",
-        SIZE as f64 / into.max(1e-9) / 1e9,
-        READ as f64 / out_of.max(1e-9) / 1e9
+        bytes as f64 / into.max(1e-9) / 1e9,
+        read as f64 / out_of.max(1e-9) / 1e9
     );
 }
 
@@ -302,13 +319,13 @@ fn shader_reads_and_stores_by_where_a_buffer_lies() {
     // The PC's memory, as a host copy has it; its pages written first, so
     // that every one of them is there.
     let pc = host.shared_buffer_now(SIZE).map(|(buffer, data)| {
-        cpu_side("the PC's memory", data);
+        cpu_side("the PC's memory", data, SIZE as usize);
         buffer
     });
     measure("the PC's memory (a host copy, pool L0)", pc, &mut rig);
     measure("the card's memory (the card's side of a copy)", host.uav_buffer(SIZE), &mut rig);
     let mapped = host.mapped_card_buffer(SIZE, true).map(|(buffer, data)| {
-        cpu_side("card memory the CPU maps", data);
+        cpu_side("card memory the CPU maps", data, SIZE as usize);
         buffer
     });
     measure("card memory the CPU maps (GPU_UPLOAD)", mapped, &mut rig);
@@ -320,4 +337,146 @@ fn shader_reads_and_stores_by_where_a_buffer_lies() {
         );
     }
     assert_eq!(u64::from(GROUPS) * u64::from(GROUPS) * 64 * EACH, SIZE, "every thread has its 64 bytes");
+}
+
+/// Starts a thread copying 64 KiB pieces over `bytes` of `data`, again and
+/// again, until the returned flag is set; join the handle after setting it.
+/// The point: memory the CPU writes while the card reads it is the state
+/// title memory is in every frame, and the copies are not.
+fn cpu_writes(data: *mut u8, bytes: usize) -> (std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    // As a number: a raw pointer is not `Send`, and the buffer outlives the join.
+    let at_address = data as usize;
+    let handle = std::thread::spawn(move || {
+        let piece = vec![0xa5u8; 64 << 10];
+        while !flag.load(Ordering::Relaxed) {
+            let mut at = 0;
+            while at < bytes && !flag.load(Ordering::Relaxed) {
+                let len = piece.len().min(bytes - at);
+                // SAFETY: inside the caller's buffer, which outlives this thread's join.
+                unsafe { std::ptr::copy_nonoverlapping(piece.as_ptr(), (at_address as *mut u8).add(at), len) };
+                at += len;
+            }
+        }
+    });
+    (stop, handle)
+}
+
+/// What the two memories a title's own bytes can be opened as cost the card:
+/// private committed pages (`OpenExistingHeapFromAddress1`, what
+/// [`crate::inplace`] places buffers on) and a committed section
+/// (`OpenExistingHeapFromFileMapping`, what the page pool could be made of).
+/// Run it with `cargo test -p victory-gpu --release --lib host::bus -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement on the card: run it by name with --ignored --nocapture"]
+fn shader_reads_by_where_the_title_memory_is_opened() {
+    use windows_sys::Win32::System::Memory as mem;
+    let Some(host) = host() else {
+        eprintln!("no host GPU");
+        return;
+    };
+    let mut rig = match Rig::new(host) {
+        Ok(rig) => rig,
+        Err(e) => {
+            eprintln!("no rig: {e}");
+            return;
+        }
+    };
+    eprintln!(
+        "the card: card memory the CPU maps (GPU_UPLOAD) {}",
+        if host.mapped_card_memory() { "yes" } else { "no" }
+    );
+    let device = &host.device;
+    // A square of groups needs `groups² × 64 × EACH` bytes; both sizes are.
+    for bytes in [SIZE, 4 << 20] {
+        let groups = ((bytes / (EACH * 64)) as f64).sqrt() as u32;
+        eprintln!("{bytes} bytes ({} threads a pass)", u64::from(groups) * u64::from(groups) * 64);
+        // The same memory as a host copy (a driver CUSTOM/WRITE_BACK/L0 buffer) and
+        // in the card's own memory, for the two sizes.
+        if bytes == SIZE {
+            if let Some((buffer, data)) = host.shared_buffer_now(bytes) {
+                cpu_side("a host copy", data, bytes as usize);
+                match (rig.rate_sized(&buffer, false, bytes), rig.rate_sized(&buffer, true, bytes)) {
+                    (Ok(reads), Ok(stores)) => eprintln!("  {:<52} reads {reads:>6.1} GB/s, stores {stores:>6.1} GB/s", "a host copy (CUSTOM, write-back, pool L0)"),
+                    _ => eprintln!("  a host copy: measured not"),
+                }
+            }
+            if let Some(buffer) = host.uav_buffer(bytes) {
+                match (rig.rate_sized(&buffer, false, bytes), rig.rate_sized(&buffer, true, bytes)) {
+                    (Ok(reads), Ok(stores)) => eprintln!("  {:<52} reads {reads:>6.1} GB/s, stores {stores:>6.1} GB/s", "the card's own memory"),
+                    _ => eprintln!("  the card's own memory: measured not"),
+                }
+            }
+        }
+        // Title memory as private committed pages, opened as the in-place path opens it.
+        // SAFETY: an allocation of the probe's own, `bytes` long, released below.
+        let base = unsafe {
+            mem::VirtualAlloc(std::ptr::null(), bytes as usize, mem::MEM_RESERVE | mem::MEM_COMMIT | 0x20_0000, mem::PAGE_READWRITE)
+        }
+        .cast::<u8>();
+        if !base.is_null() {
+            let opened = crate::inplace::open(device, crate::inplace::From::Part(base as usize, bytes as usize))
+                .and_then(|heap| crate::inplace::place(device, &heap, 0, bytes));
+            match opened {
+                Ok(buffer) => {
+                    cpu_side("private pages in place", base, bytes as usize);
+                    match (rig.rate_sized(&buffer, false, bytes), rig.rate_sized(&buffer, true, bytes)) {
+                        (Ok(reads), Ok(stores)) => eprintln!(
+                            "  {:<52} reads {reads:>6.1} GB/s, stores {stores:>6.1} GB/s",
+                            "title memory in place (private pages)"
+                        ),
+                        (reads, stores) => eprintln!("  title memory in place (private pages): failed {reads:?} {stores:?}"),
+                    }
+                    // The state that matters: the CPU writing the same bytes
+                    // while the card reads them, as the title does each frame.
+                    let (stop, writer) = cpu_writes(base, bytes as usize);
+                    let busy = rig.rate_sized(&buffer, false, bytes);
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = writer.join();
+                    match busy {
+                        Ok(reads) => eprintln!("  {:<52} reads {reads:>6.1} GB/s", "  while the CPU writes it"),
+                        Err(e) => eprintln!("  while the CPU writes it: failed {e:?}"),
+                    }
+                }
+                Err(e) => eprintln!("  private pages not opened: {e}"),
+            }
+            // SAFETY: the allocation above, released once.
+            unsafe { mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE) };
+        }
+        // The same bytes as a committed section, opened by its handle.
+        // SAFETY: a section and view of the probe's own, closed below.
+        unsafe {
+            let handle = mem::CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                0,
+                bytes as u32,
+                std::ptr::null(),
+            );
+            if !handle.is_null() {
+                let view = mem::MapViewOfFile(handle, mem::FILE_MAP_ALL_ACCESS, 0, 0, bytes as usize);
+                let opened = crate::inplace::open(device, crate::inplace::From::Section(handle as usize))
+                    .and_then(|heap| crate::inplace::place(device, &heap, 0, bytes));
+                match opened {
+                    Ok(buffer) if !view.Value.is_null() => {
+                        cpu_side("a committed section in place", view.Value.cast(), bytes as usize);
+                        match (rig.rate_sized(&buffer, false, bytes), rig.rate_sized(&buffer, true, bytes)) {
+                            (Ok(reads), Ok(stores)) => eprintln!(
+                                "  {:<52} reads {reads:>6.1} GB/s, stores {stores:>6.1} GB/s",
+                                "title memory in place (committed section)"
+                            ),
+                            (reads, stores) => eprintln!("  title memory in place (committed section): failed {reads:?} {stores:?}"),
+                        }
+                        mem::UnmapViewOfFile(view);
+                    }
+                    Ok(_) => eprintln!("  a committed section: no view to read"),
+                    Err(e) => eprintln!("  a committed section not opened: {e}"),
+                }
+                windows_sys::Win32::Foundation::CloseHandle(handle);
+            }
+        }
+    }
 }
