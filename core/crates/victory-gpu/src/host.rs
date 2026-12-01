@@ -12192,10 +12192,15 @@ fn sift_prove(
     to: usize,
 ) -> bool {
     let (from, to) = span_of(spans_at, spans, std::sync::Arc::as_ptr(shadow) as usize, from, to);
+    // (Before the sift: a note that lands between the two is newer than the
+    // answer, and a proof that absorbed it would certify the range.)
+    let mark = crate::watch::mark(from, to);
     if !shadow.nothing_new(from, to - from) {
         return false;
     }
-    shadow.prove_clean(from, to);
+    if let Some(mark) = mark {
+        shadow.prove_clean(from, to, mark);
+    }
     true
 }
 
@@ -12312,9 +12317,12 @@ fn sift_front(spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>)
     let prove = prove_once();
     crate::shadow::wide_each(spans.len(), move |i| {
         let (shadow, from, to) = &s[i];
+        // (Before the sift: a note that lands between the two is newer than
+        // the answer, and a proof that absorbed it would certify the range.)
+        let mark = if prove { crate::watch::mark(*from, *to) } else { None };
         if shadow.nothing_new(*from, *to - *from) {
-            if prove {
-                shadow.prove_clean(*from, *to);
+            if let Some(mark) = mark {
+                shadow.prove_clean(*from, *to, mark);
             }
         } else {
             k[i].store(true, Ordering::Relaxed);
@@ -12818,16 +12826,20 @@ impl Batch {
                 let mut same = crate::shadow::nothing_new_all(spans.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
                 spans.retain(|(shadow, from, to)| {
                     let nothing = same.next().unwrap_or(false);
-                    if nothing && prove {
-                        shadow.prove_clean(*from, *to);
+                    // (The mark of what `nothing_new_all` answered for, which
+                    // is this range and no wider.)
+                    let mark = if nothing { crate::watch::mark(*from, *to) } else { None };
+                    if let (true, true, Some(mark)) = (nothing, prove, mark) {
+                        shadow.prove_clean(*from, *to, mark);
                     }
                     !nothing
                 });
             } else {
                 spans.retain(|(shadow, from, to)| {
+                    let mark = if prove { crate::watch::mark(*from, *to) } else { None };
                     let nothing = shadow.nothing_new(*from, *to - *from);
-                    if nothing && prove {
-                        shadow.prove_clean(*from, *to);
+                    if let (true, Some(mark)) = (nothing, mark) {
+                        shadow.prove_clean(*from, *to, mark);
                     }
                     !nothing
                 });
@@ -13035,9 +13047,11 @@ impl Batch {
                 let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
                 self.refreshes.retain(|(shadow, from, to)| {
                     let nothing = same.next().unwrap_or(false);
-                    if nothing && prove {
-                        let (from, to) = span_of(spans_at, spans, std::sync::Arc::as_ptr(shadow) as usize, *from, *to);
-                        shadow.prove_clean(from, to);
+                    // (Only what `nothing_new_all` answered for: the copy's
+                    // whole span was not asked about here.)
+                    let mark = if nothing { crate::watch::mark(*from, *to) } else { None };
+                    if let (true, true, Some(mark)) = (nothing, prove, mark) {
+                        shadow.prove_clean(*from, *to, mark);
                     }
                     !nothing
                 });
@@ -13104,10 +13118,11 @@ impl Batch {
                 crate::shadow::wide_each_scoped(self.refreshes.len(), if check_noop { 8 } else { 1 }, &|lo, hi| {
                     let mut noops = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
+                        let mark = if check_noop && record { crate::watch::mark(*from, *to) } else { None };
                         if check_noop && shadow.nothing_new(*from, *to - *from) {
                             noops += 1;
-                            if record {
-                                shadow.prove_clean(*from, *to);
+                            if let Some(mark) = mark {
+                                shadow.prove_clean(*from, *to, mark);
                             }
                             continue;
                         }
@@ -13162,9 +13177,10 @@ fn sift_refreshes(refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, 
     let prove = prove_once();
     crate::shadow::wide_each(refreshes.len(), move |i| {
         let (shadow, from, to) = &r[i];
+        let mark = if prove { crate::watch::mark(*from, *to) } else { None };
         if shadow.nothing_new(*from, *to - *from) {
-            if prove {
-                shadow.prove_clean(*from, *to);
+            if let Some(mark) = mark {
+                shadow.prove_clean(*from, *to, mark);
             }
         } else {
             k[i].store(true, Ordering::Relaxed);
@@ -16964,7 +16980,11 @@ mod refresh_tests {
         crate::watch::ask_once(&[(from, to)]);
         let stands = |from: usize, to: usize| matches!(shadow.proven(from, to), ProofGate::Stands);
         assert!(matches!(shadow.proven(from, to), ProofGate::None), "no proof taken yet");
-        shadow.prove_clean(from, to);
+        let prove = |from: usize, to: usize| {
+            let mark = crate::watch::mark(from, to).expect("the journal keeps the range");
+            shadow.prove_clean(from, to, mark);
+        };
+        prove(from, to);
         assert!(stands(from, to), "the range itself");
         assert!(stands(from + PAGE, to - PAGE), "a range inside it");
         assert!(!stands(from - PAGE, to), "a range that reaches outside it");
@@ -16976,13 +16996,13 @@ mod refresh_tests {
         assert!(!stands(from + PAGE, to - PAGE), "a range the journal was told of a write in");
         assert!(stands(from, from + PAGE), "a range it was not told of a write in");
         // Proved again after the write, it stands again.
-        shadow.prove_clean(from, to);
+        prove(from, to);
         assert!(stands(from + PAGE, to - PAGE), "proved again after the write");
         // A step of ours wrote title memory where the journal was not told:
         // no proof taken before it stands, whichever range it holds.
         crate::watch::forget_proofs();
         assert!(!stands(from, to), "a proof taken before a step of ours wrote");
-        shadow.prove_clean(from, to);
+        prove(from, to);
         assert!(stands(from, to), "a proof taken after it");
         crate::watch::ask_once_end();
     }

@@ -1369,6 +1369,24 @@ pub(crate) fn max_written(start: usize, end: usize) -> Option<u64> {
     WRITTEN_EPOCHS.max_within(first, last)
 }
 
+/// What a proof of `[start, end)` records: the highest write the journal was
+/// told of in it and the asking count ([`crate::shadow`]'s `Proof`).
+#[derive(Clone, Copy)]
+pub(crate) struct Mark {
+    pub(crate) epoch: u64,
+    pub(crate) taken_at: u64,
+}
+
+/// [`Mark`] of `[start, end)`, taken **before** the sift the proof is to
+/// certify: a note that lands between the two may be newer than the sift's
+/// answer, and a proof that absorbed it would certify a range it never saw
+/// clean. Read the other way round, a proof of such a window stands and the
+/// page the note told of is never copied (`crate::host`'s `sift_prove` and
+/// the sifts on the threads do).
+pub(crate) fn mark(start: usize, end: usize) -> Option<Mark> {
+    Some(Mark { epoch: max_written(start, end)?, taken_at: asking_count() })
+}
+
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied_at` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was taken

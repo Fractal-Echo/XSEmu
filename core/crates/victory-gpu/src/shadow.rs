@@ -6222,24 +6222,22 @@ impl Shadow {
         })
     }
 
-    /// Whether a proof taken of this copy answers a refresh of `[address,
-    /// address + len)` ([`Shadow::proven`]).
+    /// Records that `[from, to)` of the copy held nothing new when `mark` was
+    /// taken (`crate::watch::mark`, **before** the sift that answered for the
+    /// range — see there), for a refresh of any range inside it to be
+    /// answered by ([`Shadow::proven`]).
     ///
-    /// The proof says the copy held what the title had as of the highest
-    /// write the journal had been told of in the range it covers — so a
-    /// refresh of a range inside it copies nothing while that highest has not
-    /// risen. It rises with every write the journal is told of
-    /// ([`crate::watch::max_written`]), and `VICTORY_PROOF`'s floor rises
-    /// where one was written and not told ([`crate::watch::forget_proofs`]).
-    pub(crate) fn prove_clean(&self, from: usize, to: usize) {
+    /// The proof says the copy held what the title had as of the highest write
+    /// the journal had been told of in the range — so a refresh of a range
+    /// inside it copies nothing while that highest has not risen. It rises
+    /// with every write the journal is told of ([`crate::watch::max_written`]),
+    /// and [`crate::watch::proofs_floor`] rises where one was written and not
+    /// told ([`crate::watch::forget_proofs`]).
+    pub(crate) fn prove_clean(&self, from: usize, to: usize, mark: crate::watch::Mark) {
         if from >= to {
             return;
         }
-        let Some(epoch) = crate::watch::max_written(from, to) else {
-            // (Past the table the journal keeps: nothing can be said of it.)
-            return;
-        };
-        let proof = Proof { from, to, epoch, taken_at: crate::watch::asking_count() };
+        let proof = Proof { from, to, epoch: mark.epoch, taken_at: mark.taken_at };
         *self.proof.lock().unwrap_or_else(|e| e.into_inner()) = proof;
     }
 
