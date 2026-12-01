@@ -11804,9 +11804,8 @@ static REFRESH: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::
 /// Since the last frame-rate line, of [`copies_line`]: the bytes the refreshes
 /// copied; and, of every caller that reads title memory, the bytes read
 /// straight from its mapping, the bytes read through the kernel, and the
-/// ranges a direct read failed on and fell back for — a count, not bytes: the
-/// fallback reads the range again, piece by piece, and what cannot be read at
-/// all is zeroed.
+/// ranges a read failed on and that went the slow way instead (counted once
+/// each, by `copy_mapped`, wherever the first read of a range was).
 static COPIES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Since the last frame-rate line, of the refreshes in front of submissions
@@ -13102,6 +13101,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // The copy failed: a source page is not there, or the destination is
     // not all mapped. Then the destination stays as it is (the kernel may
     // have written its first pages).
+    COPIES[3].fetch_add(1, Ordering::Relaxed);
     if title_dst && !ask_first && !crate::texture::committed(dst, len) {
         crate::watch::lost("a copy of the title's", dst as usize, len);
         return;
@@ -13289,10 +13289,6 @@ fn read_plain(src: *const u8, dst: *mut u8, len: usize) -> bool {
         let copied = unsafe { crate::safecopy::copy(dst, src, len) };
         if copied {
             COPIES[1].fetch_add(len as u64, Ordering::Relaxed);
-        } else {
-            // (No bytes: the fallback reads the range again, piece by piece,
-            // and each piece is counted where it is read.)
-            COPIES[3].fetch_add(1, Ordering::Relaxed);
         }
         return copied;
     }
@@ -13300,10 +13296,9 @@ fn read_plain(src: *const u8, dst: *mut u8, len: usize) -> bool {
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
     let whole = unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 };
-    match whole {
-        true => COPIES[2].fetch_add(len as u64, Ordering::Relaxed),
-        false => COPIES[3].fetch_add(1, Ordering::Relaxed),
-    };
+    if whole {
+        COPIES[2].fetch_add(len as u64, Ordering::Relaxed);
+    }
     whole
 }
 
