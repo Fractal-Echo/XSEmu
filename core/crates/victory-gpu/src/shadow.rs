@@ -128,7 +128,7 @@ pub(crate) struct Shadow {
     /// ([`crate::cardmeter::Reads::raw`]; 0: an ask that does not say).
     /// `crate::cardmeter` counts its reads by that kind, and
     /// `VICTORY_DIRECT`'s placement follows what the meter says of it
-    /// ([`card_side`]).
+    /// ([`decide`]).
     reads: u8,
 }
 
@@ -568,6 +568,12 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// what saves the reads it makes.
 fn card_for_any_size(size: u64) -> Option<ID3D12Resource> {
     card_side_for(size, Some(0))
+}
+
+/// No card side, for a buffer of a kind the meter saw read once a frame at
+/// most ([`Where::TitlePages`]).
+fn no_card(_: u64) -> Option<ID3D12Resource> {
+    None
 }
 
 fn card_side_for(size: u64, least: Option<u64>) -> Option<ID3D12Resource> {
@@ -7928,7 +7934,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// [`find`] for an ask that says what it is for (`crate::cardmeter::Reads`):
 /// the copy it makes carries that kind, its reads are counted under it, and
 /// `VICTORY_DIRECT`'s placement follows what the meter says of it
-/// ([`card_side`]). A copy already made keeps the kind it was made with.
+/// ([`decide`]). A copy already made keeps the kind it was made with.
 pub(crate) fn find_of(reads: crate::cardmeter::Reads, address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(Some(reads), address, len, false)
 }
@@ -8124,7 +8130,18 @@ fn lookup(reads: Option<crate::cardmeter::Reads>, address: u64, len: u64, any: b
             entry.shadow = Some(said(shadow, reads));
             return entry.shadow.clone();
         }
-        let make_card = if goes == Where::CardAnySize { card_for_any_size } else { card_for };
+        // A buffer the meter says is read once a frame at most takes no card copy, also not when the
+        // title's pages cannot be opened for it: the fallback is the host copy it had before the
+        // card sides, and the VRAM the rule exists to save stays free.
+        let make_card = if crate::inplace::direct() {
+            match goes {
+                Where::CardAnySize => card_for_any_size,
+                Where::CardBySize => card_for,
+                Where::TitlePages => no_card,
+            }
+        } else {
+            card_for
+        };
         let (buffer, data, cpu) = buffer_sides(size, make_card, &CARD_BYTES[0])?;
         let card = cpu.map(|staging| {
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));

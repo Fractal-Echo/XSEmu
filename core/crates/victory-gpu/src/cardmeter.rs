@@ -54,7 +54,7 @@ pub(crate) enum Kind {
 }
 
 /// What a read of a copy is for, in the two kinds that `VICTORY_DIRECT`'s
-/// placement follows (`crate::shadow::card_side`): the ranges a draw binds
+/// placement follows (`crate::shadow::decide`): the ranges a draw binds
 /// for itself, and a buffer a descriptor view reads. Nothing else is
 /// counted: a kind the meter has no count for keeps the size rule.
 ///
