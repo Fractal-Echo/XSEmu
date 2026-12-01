@@ -9272,7 +9272,11 @@ impl Host {
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
-            reads_in(runs, *submitted);
+            // (One submission however many groups it is sent in: each is waited for before the
+            // next submission's refreshes, so the first group's fence names it.)
+            if i == 0 {
+                reads_in(runs, *submitted);
+            }
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
@@ -11993,12 +11997,6 @@ fn submit_split_line(frames: f64) {
     }
 }
 
-/// The refreshes split into the two parts `preparing per frame` prints as one
-/// number, and which way the bytes of a copy came ([`REFRESH`], [`COPIES`]).
-///
-/// Wall time for both parts: a flush's copies are spread over several threads
-/// when there are four or more, and the refreshes figure is the submitting
-/// thread's own time, so the threads' sums would not add up to it.
 /// `VICTORY_DIRECT`: the copies `runs` refresh are read by the submission
 /// whose fence value is `fence` (`crate::shadow::Shadow::read_in`), so that
 /// a later refresh can tell whether the title wrote them while it was on
@@ -12016,6 +12014,12 @@ fn reads_in(runs: &[&HostList], fence: u64) {
     }
 }
 
+/// The refreshes split into the two parts `preparing per frame` prints as one
+/// number, and which way the bytes of a copy came ([`REFRESH`], [`COPIES`]).
+///
+/// Wall time for both parts: a flush's copies are spread over several threads
+/// when there are four or more, and the refreshes figure is the submitting
+/// thread's own time, so the threads' sums would not add up to it.
 fn copies_line(refreshes_ms: f64, frames: f64) {
     let [sift, copying, textures]: [f64; 3] = std::array::from_fn(|i| REFRESH[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
     let [copied, direct, kernel, fell_back]: [f64; 4] = std::array::from_fn(|i| COPIES[i].swap(0, Ordering::Relaxed) as f64 / frames);

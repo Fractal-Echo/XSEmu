@@ -178,7 +178,10 @@ no shader writes and that is not mapped on the card, is proven, and the next ask
 title's pages in its place (`shadow::promoted`, a title buffer's or a window's outside buffers); what
 holds the copy (a list, a slot) keeps it until it lets go. Running: one submission that finds it
 unwritten starts the count again, so memory written now and then and read many times a frame (a
-streamed mesh) keeps its copy, and its card side. A buffer the title never writes keeps its copy too:
+streamed mesh) keeps its copy, and its card side. A proven copy with a card side is placed too: memory
+written for every frame went up to the card once a frame anyway, across the bus the card reads the
+title's pages over, so placing it costs only the reads past the first; `VICTORY_DIRECT_CARDED=0` keeps
+those on the card. A buffer the title never writes keeps its copy too:
 it costs nothing a frame. Once placed, memory is not watched; a title that changes how it writes it
 after its probation is the rule's one assumption.
 

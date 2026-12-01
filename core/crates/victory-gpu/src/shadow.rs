@@ -5394,7 +5394,7 @@ impl Shadow {
         } else {
             self.written_after.load(Ordering::Relaxed)
         };
-        let placeable = !self.mapped && !self.written.load(Ordering::Relaxed);
+        let placeable = !self.mapped && !self.written.load(Ordering::Relaxed) && (self.card.is_none() || carded_placeable());
         let was = self.fate.load(Ordering::Relaxed);
         let fate = next_fate(was, in_air, after, placeable);
         if fate != was && self.fate.compare_exchange(was, fate, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
@@ -7830,6 +7830,16 @@ static JUDGED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// placed in the title's pages by [`promoted`], and not placed there (the
 /// memory cannot be opened, or the host refused).
 static FATES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `VICTORY_DIRECT_CARDED` (on unless exactly `0`): a proven copy with a card side is placed
+/// too. Memory the title writes for every frame goes up to the card once a frame anyway, across
+/// the same bus the card reads the title's pages over; what placing it costs is the reads past the
+/// first, which the card made from its own memory at 608 GB/s (13 in the title's pages). `=0`
+/// keeps every copy with a card side, and the `VICTORY_DIRECT` line's card-side figure says how
+/// many of the bytes still copied that is.
+fn carded_placeable() -> bool {
+    crate::toggled!("VICTORY_DIRECT_CARDED")
+}
 
 /// `VICTORY_DIRECT`: what [`Shadow::judge`] found, once per frame-rate line.
 pub(crate) fn direct_line(frames: f64) {
