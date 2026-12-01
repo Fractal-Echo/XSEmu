@@ -1623,7 +1623,7 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
             if !native_importable {
                 "excluded from native heap imports by its backing"
             } else if reserved {
-                "reserved, refused as a heap (its views are copied)"
+                "reserved, refused as a heap of its own"
             } else {
                 "eligible to be opened as one native heap"
             }
