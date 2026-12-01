@@ -221,8 +221,12 @@ pub(crate) struct Placed {
 ///
 /// Without either switch nothing is placed. `VICTORY_INPLACE` keeps its own
 /// meaning (1 windows, 2 windows and buffers). `VICTORY_DIRECT` alone places
-/// buffers and not windows: the whole-heap openings cost card time and saved
-/// no memory (ZOR-714, `docs/core-memory.md`).
+/// every buffer and the windows up to [`DIRECT_WINDOW`] (2 MiB): the small
+/// ones carry a draw's per-draw data, while the whole heaps the title reads
+/// per draw cost card time and saved no memory when they were opened (run 3,
+/// ZOR-714, `docs/core-memory.md`). The ceiling bounds a window's size, not
+/// how many are opened: the run's `title memory in place` line and its card
+/// time are what say whether the count is affordable.
 fn wanted(asked: u8, window: bool, direct: bool, len: u64) -> bool {
     if window {
         asked >= 1 || (direct && asked == 0 && len <= DIRECT_WINDOW)
@@ -353,7 +357,7 @@ fn say() {
         "title memory in place, the gate: {} asks, {} not taken by the switch's rule, {} taken (title buffers and windows up to {} MB)",
         s[8],
         s[9],
-        s[8] - s[9],
+        s[8].saturating_sub(s[9]),
         DIRECT_WINDOW >> 20
     );
 }

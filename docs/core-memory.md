@@ -165,6 +165,12 @@ time only. Buffers `cards` puts in the card's memory keep their copies (608 GB/s
 in place), and windows of title memory stay copied: opening whole heaps cost 6.4 ms of card time a
 frame and saved no memory (the runs above).
 
+Under it, windows of title memory outside buffers are placed too, up to 2 MiB each: a draw's per-draw
+data. The whole graphics heaps (the constants ring) stay copied, because opening them cost 6.4 ms of
+card time a frame and saved no memory (the runs above). The 2 MiB ceiling bounds a window's size, not
+how many are opened, so the `title memory in place` window count and the card time are what say
+whether the count is affordable.
+
 `VICTORY_INPLACE` keeps its own meaning when set (1 windows, 2 windows and buffers) and overrides
 `VICTORY_DIRECT`. The line `title memory in place: … title buffers N MB` says what was placed; the
 refreshes line says what copying is left.
