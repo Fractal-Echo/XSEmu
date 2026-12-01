@@ -12955,15 +12955,15 @@ impl Batch {
         let mut parts: Vec<(usize, usize, usize, bool)> = Vec::new();
         let mut copied = 0usize;
         for (shadow, from, to) in &entries {
-            let (made, whole) = shadow.plans(*from, *to);
+            let (made, whole) = shadow.plans(*from, *to - *from);
             copied += whole;
             for plan in made {
                 let index = plans.len();
                 for &(a, b, known) in plan.runs() {
                     let mut at = a;
                     while at < b {
-                        // Whole pages to a part.
-                        let next = ((at / crate::watch::PAGE + 1) * crate::watch::PAGE).min(b);
+                        // Whole pages to a piece, up to `PART` of them.
+                        let next = ((at / crate::watch::PAGE) * crate::watch::PAGE + PART).min(b);
                         parts.push((index, at, next, known));
                         at = next;
                     }
