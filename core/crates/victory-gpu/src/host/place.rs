@@ -273,7 +273,8 @@ impl Placed {
             return Some((bytes, false));
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
-        crate::watch::wrote(self.dst, self.len);
+        // (The submission records the range: no proof that holds it stands.)
+        crate::watch::wrote_told(self.dst, self.len);
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
         let held = read_into(self.dst as *const u8, &mut there) && there == bytes;

@@ -100,6 +100,29 @@ fn next_asking() -> u64 {
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
+/// Since the run began: the writes the journal was told of that no caller
+/// accounts for itself ([`noted`]).
+static NOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The writes the journal was told of, counted: a proof that a range of a
+/// copy holds nothing new is made at one value of this and stands while it
+/// does not move (`crate::host`'s proofs in a submission, `Batch::proofs`).
+///
+/// Only the notes a caller cannot name are counted: those found by an
+/// asking of the kernel ([`writes`], [`ask_ahead`], [`ask_rest`]), those of
+/// memory whose owner tells its writes ([`owner_wrote`]), and the pages of
+/// the title's other views that [`wrote`] notes. A title copy at a
+/// submission's steps notes its own pages and is counted by the submission
+/// itself, which knows the range ([`wrote_told`]).
+pub(crate) fn noted() -> u64 {
+    NOTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// A write was told the journal that no caller names ([`noted`]).
+fn noted_move() {
+    NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Page ranges `(first, last)` of memory of ours that only its owner writes,
 /// and whose owner tells every write ([`owner_wrote`]): the kernel is not
 /// asked about them, the journal alone answers.
@@ -172,6 +195,9 @@ pub(crate) fn owner_wrote(at: usize, len: usize) {
         let parts = if b - a >= PARTS { WHOLE } else { (((1u32 << (b - a)) - 1) << a) as u16 };
         j.note(page, parts, now);
     }
+    drop(j);
+    // (The owner names no copy: every proof of one is dropped.)
+    noted_move();
 }
 
 /// A title-memory range whose changed pages another subsystem needs to read.
@@ -677,8 +703,13 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     j.ahead_asked = next_asking();
     j.ahead = merged(asked);
     let now = j.ahead_asked;
+    let any = !written.is_empty();
     for (page, parts) in written {
         j.note(page, parts, now);
+    }
+    drop(j);
+    if any {
+        noted_move();
     }
 }
 
@@ -1026,8 +1057,13 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // part's number that write was older than the copy, and never copied.
     let now = next_asking();
     j.ahead_asked = now;
+    let any = !written.is_empty();
     for (page, parts) in written {
         j.note(page, parts, now);
+    }
+    if any {
+        // (Proofs of other copies do not know of these: they are dropped.)
+        noted_move();
     }
     j.kept = !ahead.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
@@ -1048,9 +1084,34 @@ pub(crate) fn ask_once_end() {
 /// We wrote title memory `[at, at + len)` while a submission's one asking
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
+///
+/// A write no caller names counts against proofs of copies ([`noted`]).
 pub(crate) fn wrote(at: usize, len: usize) {
+    wrote_inner(at, len, false);
+}
+
+/// [`wrote`] of a range the caller tells its own proofs of: the submission's
+/// title copies (`crate::host`'s `Batch::wrote`), which record the range and
+/// drop the proofs it touches. Only the other views of the pages
+/// ([`elsewhere`]) count against all proofs.
+pub(crate) fn wrote_told(at: usize, len: usize) {
+    wrote_inner(at, len, true);
+}
+
+fn wrote_inner(at: usize, len: usize, told: bool) {
+    if len == 0 {
+        return;
+    }
     let mut j = journal_mut();
-    if !j.kept || len == 0 {
+    if !j.kept {
+        // (The journal is not told: the next asking finds it. A proof taken
+        // by a caller that knows the range is not one of them — but the
+        // pages the title shows elsewhere are.)
+        let aliased = !elsewhere(at, len).is_empty();
+        drop(j);
+        if !told || aliased {
+            noted_move();
+        }
         return;
     }
     let now = next_asking();
@@ -1061,10 +1122,16 @@ pub(crate) fn wrote(at: usize, len: usize) {
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
         j.note(page, WHOLE, now);
     }
-    for (_, others) in elsewhere(at, len) {
+    let other = elsewhere(at, len);
+    let others_shown = !other.is_empty();
+    for (_, others) in other {
         for other in others {
             j.note(other / PAGE, WHOLE, now);
         }
+    }
+    drop(j);
+    if !told || others_shown {
+        noted_move();
     }
 }
 
@@ -1225,6 +1292,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         for &(page, parts) in &pages {
             j.note(page, parts, now);
         }
+        // (Proofs of other copies do not know of these: they are dropped.)
+        noted_move();
         (now, of(&j))
     };
     // Noted: what the guards made clean of it is known by its bits from

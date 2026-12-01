@@ -6239,6 +6239,28 @@ impl Shadow {
         self.update_free(from, to)
     }
 
+    /// Whether [`Shadow::nothing_new`] of `[address, address + len)` may be
+    /// answered by a proof taken earlier ([`crate::host`]'s `Batch::proofs`):
+    /// the gates [`Shadow::nothing_new`] itself puts before the journal are
+    /// clear, so a range it proved clean is still clean while nothing was
+    /// written since. `false` where it would copy nothing without asking at
+    /// all (`place`) or would have to be asked (`pending`).
+    pub(crate) fn provable(&self, address: usize, len: usize) -> bool {
+        if self.place.is_some() {
+            return false;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return false;
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return false;
+        }
+        !(self.has_pending.load(Ordering::Acquire)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from))
+    }
+
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
