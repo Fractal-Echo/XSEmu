@@ -12011,7 +12011,7 @@ fn copies_line(refreshes_ms: f64, frames: f64) {
     );
     tracing::info!(
         "reads of title memory per frame, every caller: {:.1} MB read straight from its mapping, {:.1} MB through the kernel, {:.0} ranges a \
-         direct read failed on and fell back for (VICTORY_SAFE_COPY is {})",
+         read failed on and fell back for (VICTORY_SAFE_COPY is {})",
         direct / 1e6,
         kernel / 1e6,
         fell_back,
@@ -12721,6 +12721,7 @@ impl Batch {
         let mut spans = spans;
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
+        let sift_began = std::time::Instant::now();
         let mut lap = std::time::Instant::now();
         // Very many are sifted on all threads with `VICTORY_FRONT_SIFT`.
         const FEW: usize = 256;
@@ -12739,6 +12740,7 @@ impl Batch {
                 FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
             }
         }
+        REFRESH[0].fetch_add(sift_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         if spans.is_empty() && due.is_empty() {
             SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return;
@@ -12763,6 +12765,7 @@ impl Batch {
         }
         let ahead_snap = &self.ahead_snap;
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        let copy_began = std::time::Instant::now();
         // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
         crate::shadow::wide_each_scoped(spans.len() + due.len(), 1, &|lo, hi| {
             for i in lo..hi {
@@ -12775,6 +12778,7 @@ impl Batch {
                 Self::update(shadow, *from, *to);
             }
         });
+        REFRESH[1].fetch_add(copy_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         FRONT[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if ahead {
             crate::watch::ask_ahead_done();
@@ -12887,19 +12891,22 @@ impl Batch {
     }
 
     fn flush(&mut self) {
+        // (From here on, so the textures are inside the refreshes figure the
+        // split is taken from — and the figure begins here, empty flush or
+        // not, so its parts add up to it.)
+        let began = std::time::Instant::now();
         let textures_began = std::time::Instant::now();
         self.refresh_textures();
         REFRESH[2].fetch_add(textures_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         self.index.clear();
-        if self.refreshes.is_empty() {
-            return;
+        let all = self.refreshes.len();
+        if all != 0 {
+            let _flush = crate::timeline::span("refreshes of copies");
+            self.flush_all();
+            FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+            FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
         }
-        let (began, all) = (std::time::Instant::now(), self.refreshes.len());
-        let _flush = crate::timeline::span("refreshes of copies");
-        self.flush_all();
         SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        FLUSHES[0].fetch_add(1, Ordering::Relaxed);
-        FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
     }
 
     fn flush_all(&mut self) {
@@ -13293,9 +13300,10 @@ fn read_plain(src: *const u8, dst: *mut u8, len: usize) -> bool {
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
     let whole = unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 };
-    if whole {
-        COPIES[2].fetch_add(len as u64, Ordering::Relaxed);
-    }
+    match whole {
+        true => COPIES[2].fetch_add(len as u64, Ordering::Relaxed),
+        false => COPIES[3].fetch_add(1, Ordering::Relaxed),
+    };
     whole
 }
 
