@@ -6,9 +6,11 @@
 //! brought up to date from title memory before it runs: the 64 KiB pages
 //! the title wrote since they were last copied ([`crate::watch`]: write
 //! watching, or read-only guards on physical-page views), all of it where
-//! neither works. A title GPU address inside the buffer is the same offset
-//! in its copy. Ranges shaders write go back to title memory after the
-//! submission ([`Shadow::gpu_writes`]).
+//! neither works. Of a page taken before, a refresh copies only the 4 KiB
+//! parts the journal says were written ([`by_parts`], `VICTORY_COPY_PARTS`),
+//! and marks the page taken only when all of them are in. A title GPU address
+//! inside the buffer is the same offset in its copy. Ranges shaders write go
+//! back to title memory after the submission ([`Shadow::gpu_writes`]).
 //!
 //! shortcut: only the ranges draws are known to read are brought up to
 //! date (vertex and index buffer views, constant buffers in tables, root
@@ -3957,6 +3959,18 @@ pub(crate) fn send_stats() -> [u64; 4] {
     [0, 1, 2, 3].map(|i| SEND[i].swap(0, Ordering::Relaxed))
 }
 
+/// Since the last frame-rate line, of what the refreshes copied
+/// ([`Shadow::copy_stale`]): the bytes the journal reported written of the
+/// pages taken before, the ranges those became, and the writable 4 KiB parts
+/// they hold. The bytes are what a page-at-a-time copy would have moved more
+/// of (`crate::host`'s copies line, ZOR-723).
+static WRITTEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`WRITTEN`], taken.
+pub(crate) fn written_stats() -> [u64; 3] {
+    [0, 1, 2].map(|i| WRITTEN[i].swap(0, Ordering::Relaxed))
+}
+
 /// Whether what shaders wrote goes into title memory run by run
 /// ([`put_changed`]; on by default, `VICTORY_EXACT_BACK=0` writes the whole
 /// stretch from the first changed byte to the last, as before).
@@ -4685,10 +4699,29 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
     out
 }
 
+/// The bytes the written parts `parts` of `pages` hold inside `[from, to)`,
+/// the number of a page-at-a-time copy that only those parts need: what
+/// [`Shadow::copy_stale`] counts beside the bytes it copies.
+fn written_in(pages: &[(usize, u64)], parts: &[u16], from: usize, to: usize) -> usize {
+    const PART: usize = PAGE / 16;
+    pages
+        .iter()
+        .zip(parts)
+        .map(|(&(page, _), &mask)| {
+            (0..16)
+                .filter(|k| mask >> k & 1 != 0)
+                .map(|k| {
+                    let (a, b) = ((page * PAGE + k * PART).max(from), (page * PAGE + (k + 1) * PART).min(to));
+                    b.saturating_sub(a)
+                })
+                .sum::<usize>()
+        })
+        .sum()
+}
+
 #[cfg(test)]
 mod landing_tests {
     use super::{KERNEL_PAGE, Shadow};
-
     /// A page that only a landing wrote is not sent up again; one the title
     /// wrote too is, and so is every page no landing was noted in.
     #[test]
@@ -4730,7 +4763,7 @@ mod landing_tests {
 
 #[cfg(test)]
 mod parts_tests {
-    use super::{PAGE, by_parts};
+    use super::{PAGE, by_parts, written_in};
 
     #[test]
     fn runs_are_cut_to_the_parts_written() {
@@ -4754,6 +4787,131 @@ mod parts_tests {
                 (at(14, 9), at(14, 9) + 7, true),
             ]
         );
+    }
+
+    #[test]
+    fn written_bytes_are_the_parts_the_mask_holds() {
+        const PART: usize = PAGE / 16;
+        let page = 4 * PAGE;
+        assert_eq!(written_in(&[(4, 1)], &[0], page, page + PAGE), 0);
+        assert_eq!(written_in(&[(4, 1)], &[u16::MAX], page, page + PAGE), PAGE);
+        assert_eq!(written_in(&[(4, 1)], &[0b1000_0000_0000_0011], page, page + PAGE), 3 * PART, "bits 0, 1 and 15");
+        // Cut to the range: the part the range holds all of, and seven bytes
+        // of the next one.
+        assert_eq!(written_in(&[(4, 1)], &[u16::MAX], page + PART, page + 2 * PART + 7), PART + 7);
+    }
+}
+
+/// The written 4 KiB parts of a page a refresh copies, against the page a
+/// whole-page copy would have: what `every part of a page` means to
+/// [`Shadow::copy_stale`], the marks it keeps and the bytes it says it
+/// copied ([`WRITTEN`]).
+#[cfg(test)]
+mod copy_parts_tests {
+    use super::{PAGE, Shadow};
+    use crate::watch;
+
+    /// Title memory of `pages` pages aligned to one, the copy's side of it,
+    /// and the copy: the pages are ours, so the journal alone answers for
+    /// them ([`watch::own`]).
+    fn room(pages: usize) -> (Vec<u8>, usize, std::sync::Arc<Shadow>, Vec<u8>) {
+        let room = vec![0x11u8; (pages + 1) * PAGE];
+        let at = (room.as_ptr() as usize).next_multiple_of(PAGE);
+        assert!(at + pages * PAGE <= (room.as_ptr() as usize) + room.len(), "an aligned room of {pages} pages");
+        let mut side = vec![0u8; pages * PAGE];
+        let copy = Shadow::unbacked(at as u64, side.as_mut_ptr(), side.len() as u64, false);
+        assert!(watch::own(at, pages * PAGE), "the journal keeps the writes of our own memory");
+        (room, at, copy, side)
+    }
+
+    /// A refresh of `[at, at + len)` as the submission does it: the journal's
+    /// answer, then the copy.
+    fn refresh(copy: &Shadow, at: usize, len: usize) -> usize {
+        let (now, written) = watch::writes(at, at + len, true).expect("our memory is answered from the journal");
+        copy.copy_stale(at, at + len, now, &written)
+    }
+
+    /// The parts of a page the journal says were written and nothing else,
+    /// and the page left as copied once they are in.
+    #[test]
+    fn a_page_is_copied_in_the_parts_written() {
+        const PART: usize = PAGE / 16;
+        let (room, at, copy, side) = room(2);
+        let (from, to) = (at, at + 2 * PAGE);
+        let bytes = refresh(&copy, at, 2 * PAGE);
+        assert_eq!(bytes, 2 * PAGE, "the first refresh takes the pages whole");
+        // Parts 2 and 9 of the second page, nothing else.
+        // SAFETY: both offsets are inside `room`, the allocation the copy
+        // reads as title memory, and nothing else writes there in this test.
+        unsafe {
+            (at as *mut u8).add(PAGE + 2 * PART).write_volatile(0xA2);
+            (at as *mut u8).add(PAGE + 9 * PART + 5).write_volatile(0xB9);
+        }
+        watch::owner_wrote(at + PAGE + 2 * PART, 1);
+        watch::owner_wrote(at + PAGE + 9 * PART + 5, 1);
+        let (now, written) = watch::writes(from, to, true).expect("ours");
+        assert_eq!(written.len(), 1, "one page was written");
+        assert_eq!(copy.copy_stale(from, to, now, &written), 2 * PART, "the two parts, not the page");
+        assert_eq!(&side[PAGE + 2 * PART..PAGE + 2 * PART + 3], &[0xA2, 0x11, 0x11]);
+        assert_eq!(side[PAGE + 9 * PART + 5], 0xB9);
+        assert_eq!(side[PAGE + 3 * PART], 0x11, "a part nobody wrote is left as it was");
+        // Copied, and the page knows it: nothing to do until the title
+        // writes again.
+        let (now, written) = watch::writes(from, to, true).expect("ours");
+        assert_eq!(copy.copy_stale(from, to, now, &written), 0);
+        watch::disown(at);
+        drop(room);
+    }
+
+    /// A part written after the refresh's asking is in no mask the refresh
+    /// holds, so the page keeps the mark it had and the next refresh copies
+    /// its parts again; once that one marks it, the page is quiet.
+    #[test]
+    fn a_part_written_after_the_asking_keeps_the_page_from_being_marked_copied() {
+        const PART: usize = PAGE / 16;
+        let (room, at, copy, side) = room(1);
+        let (from, to) = (at, at + PAGE);
+        assert_eq!(refresh(&copy, at, PAGE), PAGE);
+        // Part 3 written, and the asking that finds it taken.
+        // SAFETY: the offset is inside `room`, which this test owns.
+        unsafe { (at as *mut u8).add(3 * PART).write_volatile(0x33) };
+        watch::owner_wrote(at + 3 * PART, 1);
+        let (now, written) = watch::writes(from, to, true).expect("ours");
+        assert_eq!(written.len(), 1);
+        // Part 4 written before the copy runs: it is in the mask, so it is
+        // copied, but not in the asking's answer, so the page is not marked.
+        // SAFETY: the offset is inside `room`, which this test owns.
+        unsafe { (at as *mut u8).add(4 * PART).write_volatile(0x44) };
+        watch::owner_wrote(at + 4 * PART, 1);
+        assert_eq!(copy.copy_stale(from, to, now, &written), 2 * PART);
+        assert_eq!(side[4 * PART], 0x44);
+        // Not marked: the part written after its asking comes again (and not
+        // the one that was in no mask).
+        let (now, written) = watch::writes(from, to, true).expect("ours");
+        assert_eq!(copy.copy_stale(from, to, now, &written), PART, "the page was not marked copied: the part written after the asking comes again");
+        // Marked now: quiet until the title writes again.
+        let (now, written) = watch::writes(from, to, true).expect("ours");
+        assert_eq!(copy.copy_stale(from, to, now, &written), 0);
+        watch::disown(at);
+        drop(room);
+    }
+
+    /// A page the journal has no parts for (a write that covered all of it)
+    /// is copied whole, and marked.
+    #[test]
+    fn a_page_with_no_part_info_is_copied_whole() {
+        let (room, at, copy, side) = room(1);
+        assert_eq!(refresh(&copy, at, PAGE), PAGE);
+        for k in 0..PAGE / 4096 {
+            // SAFETY: inside the room.
+            unsafe { (at as *mut u8).add(k * 4096 + 7).write_volatile(0x5A) };
+        }
+        watch::owner_wrote(at, PAGE);
+        assert_eq!(refresh(&copy, at, PAGE), PAGE, "no parts to cut it to, so the page");
+        assert_eq!(side[3 * 4096 + 7], 0x5A);
+        assert_eq!(refresh(&copy, at, PAGE), 0, "and it is marked");
+        watch::disown(at);
+        drop(room);
     }
 }
 
@@ -6496,7 +6654,8 @@ impl Shadow {
 
     /// Copies the pages of `[from, to)` written after their last copy
     /// (`written`: last writes by page, in page order; `now`: this
-    /// asking), whole pages within the buffer.
+    /// asking), in the 4 KiB parts the journal says were written of pages
+    /// taken before, whole pages elsewhere ([`by_parts`]).
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
         let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -6552,10 +6711,36 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        // The 4 KiB parts the journal says were written of the pages taken
+        // before: a page is copied in those parts only
+        // (`VICTORY_COPY_PARTS=0`: the whole page, and the same page read and
+        // hashed on the card). A page the journal has no parts for, or whose
+        // note covers all of them, goes whole either way.
+        let parts = crate::watch::parts_written(&again_at);
+        let written = written_in(&again_at, &parts, from, to);
+        WRITTEN[0].fetch_add(written as u64, Ordering::Relaxed);
+        WRITTEN[2].fetch_add(parts.iter().map(|p| p.count_ones() as u64).sum(), Ordering::Relaxed);
+        let runs = if crate::toggled!("VICTORY_COPY_PARTS") { by_parts(runs, &again_at, &parts) } else { runs };
+        WRITTEN[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
         let bytes = self.take_all(runs);
+        // A page taken before is marked copied only when every part the
+        // journal reported written of it was copied: a part written after
+        // this refresh's asking is not in the mask, so the page keeps the
+        // mark it had and the next refresh, whose asking is newer than that
+        // write, copies it. (A page taken whole has all of it, mask or not.)
+        let raced = if parts.iter().any(|&p| p != u16::MAX) {
+            let asked: Vec<(usize, u64)> = again_at.iter().zip(&parts).filter(|(_, p)| **p != u16::MAX).map(|(&(page, _), _)| (page, now)).collect();
+            let since = crate::watch::parts_written(&asked);
+            let mut raced: Vec<usize> = asked.iter().zip(&since).filter(|(_, p)| **p != 0).map(|(&(page, _), _)| page).collect();
+            raced.sort_unstable();
+            raced
+        } else {
+            Vec::new()
+        };
         for i in stamp {
-            self.copied[i].store(now, Ordering::Release);
+            if raced.binary_search(&(i + base)).is_err() {
+                self.copied[i].store(now, Ordering::Release);
+            }
         }
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
