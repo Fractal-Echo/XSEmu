@@ -12007,7 +12007,7 @@ fn copies_line(refreshes_ms: f64, frames: f64) {
     tracing::info!(
         "the refreshes per frame: {refreshes_ms:.2} ms in all: {sift:.2} ms sifting the copies, {copying:.2} ms copying them ({:.1} MB in \
          {runs:.0} ranges, {:.1} MB of them the parts the journal reported written, {parts:.0} parts, VICTORY_COPY_PARTS is {}), \
-         {textures:.2} ms bringing textures up to date, {staged:.2} ms staging the front's, and {rest:.2} ms in the flushes' own bookkeeping \
+         {textures:.2} ms bringing textures up to date, {staged:.2} ms of thread time staging the front's textures in the copies' dispatch, and {rest:.2} ms in the flushes' own bookkeeping \
          (the entries' collection, the index, the dispatch)",
         copied / 1e6,
         written / 1e6,
@@ -12017,8 +12017,8 @@ fn copies_line(refreshes_ms: f64, frames: f64) {
     let [dispatches, threaded_pieces, threaded, inline_pieces, inline, planning_calls, entries, planned, quiet]: [f64; 9] =
         std::array::from_fn(|i| SPREAD[i + 4].swap(0, Ordering::Relaxed) as f64 / frames);
     let (threaded, inline, planned) = (threaded / 1e6, inline / 1e6, planned / 1e6);
-    let [plan_ms, settle_ms, plans]: [f64; 3] = crate::shadow::plan_stats().map(|n| n as f64);
-    let (plan_ms, settle_ms, plans) = (plan_ms / 1e6 / frames, settle_ms / 1e6 / frames, plans / frames);
+    let [plan_ms, settle_ms, plans, ask_ms]: [f64; 4] = crate::shadow::plan_stats().map(|n| n as f64);
+    let (plan_ms, settle_ms, ask_ms, plans) = (plan_ms / 1e6 / frames, settle_ms / 1e6 / frames, ask_ms / 1e6 / frames, plans / frames);
     if planning + shaping + copying + settling > 0.0 {
         let inline_note = if inline_pieces > 0.0 {
             format!("; {inline:.2} ms of {inline_pieces:.0} pieces copied inline on this thread")
@@ -12026,8 +12026,8 @@ fn copies_line(refreshes_ms: f64, frames: f64) {
             String::new()
         };
         tracing::info!(
-            "the spread's copies per frame: {planning:.2} ms planning the refreshes ({planning_calls:.1} calls went to the threads, \
-             {entries:.0} entries, {planned:.2} ms of thread time inside the plans themselves, {quiet:.0} entries a copy had nothing new for), \
+            "the spread's copies per frame: {planning:.2} ms planning the refreshes ({planned:.2} ms of thread time in the chunks, {plan_ms:.2} ms of it inside \
+             the plans themselves, {planning_calls:.1} calls went to the threads, {entries:.0} entries, {quiet:.0} of them nothing new), \
              {shaping:.2} ms cutting and sorting the pieces, {copying:.2} ms copying them ({threaded:.2} ms in {dispatches:.1} dispatches of \
              {threaded_pieces:.0} pieces, {:.2} ms each on average{inline_note}), {settling:.2} ms publishing the marks \
              (VICTORY_COPY_SPREAD)",
@@ -12038,8 +12038,8 @@ fn copies_line(refreshes_ms: f64, frames: f64) {
     // never counted (`copy_stale` plans and settles the same way).
     if plans > 0.0 {
         tracing::info!(
-            "the plans behind the copies per frame: {plans:.0} plans, {plan_ms:.2} ms in them on the threads that made them, \
-             {settle_ms:.2} ms publishing their pages' marks (VICTORY_COPY_SPREAD is {})",
+            "the plans behind the copies per frame: {plans:.0} plans, {plan_ms:.2} ms in the plans themselves, {ask_ms:.2} ms in the \
+             journal's answers behind them (both thread time), {settle_ms:.2} ms publishing their pages' marks (VICTORY_COPY_SPREAD is {})",
             if crate::toggled!("VICTORY_COPY_SPREAD") { "on" } else { "off" },
         );
     }
@@ -12063,8 +12063,8 @@ fn copies_line(refreshes_ms: f64, frames: f64) {
 /// dispatch divides only the threaded wall by the threaded dispatches, since
 /// an inline copy is not a dispatch. Then the planning calls that went to the
 /// threads, the entries they planned, the nanoseconds those chunks spent in
-/// their plans (thread time, which can exceed the wall beside it), and the
-/// entries [`Shadow::nothing_new`] took out before planning.
+/// all (thread time, which can exceed the wall beside it), and the entries
+/// [`Shadow::nothing_new`] took out before planning.
 static SPREAD: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
 
 /// Where the copies' time goes, per frame (ZOR-723's lever 2, (b)): the
@@ -12861,19 +12861,11 @@ impl Batch {
         // copies look 3.6 ms dearer than the spread's own four parts (run 43:
         // copying 16.49 ms against 12.85 ms in the spread's line).
         let spread = crate::toggled!("VICTORY_COPY_SPREAD") && !spans.is_empty();
-        let staged_began = std::time::Instant::now();
-        if spread {
-            crate::shadow::wide_each_scoped(due.len(), 1, &|lo, hi| {
-                for staging in &due[lo..hi] {
-                    staging.refresh();
-                }
-            });
-        }
-        REFRESH[3].fetch_add(staged_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         let copy_began = std::time::Instant::now();
         if spread {
-            // Then every copy of the spans in one dispatch ([`Batch::spread_copies`]).
-            self.spread_copies(&spans);
+            // The textures and every copy of the spans in one dispatch
+            // ([`Batch::spread_copies`]).
+            self.spread_copies(&spans, &due);
         } else {
             // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
             crate::shadow::wide_each_scoped(spans.len() + due.len(), 1, &|lo, hi| {
@@ -12942,7 +12934,7 @@ impl Batch {
         let before = PREPARING[0].load(Ordering::Relaxed);
         let copy_began = std::time::Instant::now();
         if crate::toggled!("VICTORY_COPY_SPREAD") {
-            self.spread_copies(&due);
+            self.spread_copies(&due, &[]);
         } else {
             crate::shadow::wide_each(due.len(), move |i| {
                 let (shadow, from, to) = &due[i];
@@ -13015,7 +13007,11 @@ impl Batch {
     /// waiting on its `copy_lock` behind each other (run 34: the flush's own
     /// list was 8 MB of 45, the front's spans the rest, still a refresh at a
     /// time). The work is the bytes, not the refresh.
-    fn spread_copies(&mut self, entries: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) -> usize {
+    fn spread_copies(
+        &mut self,
+        entries: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+        staged: &[std::sync::Arc<crate::texture::Staging>],
+    ) -> usize {
         const PART: usize = 256 << 10;
         let started = std::time::Instant::now();
         // The whole of planning, the skips' journal checks included: it is
@@ -13094,12 +13090,26 @@ impl Batch {
         // single piece. The threads are for what fills them.
         const SMALL: usize = 1 << 20;
         let weight: usize = parts.iter().map(|&(_, from, to, _)| to - from).sum();
-        if weight >= SMALL && parts.len() > 1 {
+        // The front's textures are staged in the same dispatch as the
+        // copies, first: the threads take one item at a time, so a copy
+        // starts on the thread that finishes its staging instead of after
+        // all of them (run 47: staging 2.72 ms, copies 4.16, in two
+        // dispatches one after the other).
+        let count = staged.len() + parts.len();
+        let thread_it = weight >= SMALL && parts.len() > 1 || !staged.is_empty();
+        if thread_it && count > 1 {
             let dispatch = std::time::Instant::now();
             SPREAD[4].fetch_add(1, Ordering::Relaxed);
             SPREAD[5].fetch_add(parts.len() as u64, Ordering::Relaxed);
-            crate::shadow::wide_each_scoped(parts.len(), 1, &|lo, hi| {
-                for &(plan, from, to, known) in &parts[lo..hi] {
+            crate::shadow::wide_each_scoped(count, 1, &|lo, hi| {
+                for i in lo..hi {
+                    let Some(at) = i.checked_sub(staged.len()) else {
+                        let began = std::time::Instant::now();
+                        staged[i].refresh();
+                        REFRESH[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        continue;
+                    };
+                    let (plan, from, to, known) = parts[at];
                     plans[plan].copy(from, to, known, true);
                 }
             });
@@ -13108,6 +13118,11 @@ impl Batch {
         } else {
             let inline = std::time::Instant::now();
             SPREAD[7].fetch_add(parts.len() as u64, Ordering::Relaxed);
+            for staging in staged {
+                let began = std::time::Instant::now();
+                staging.refresh();
+                REFRESH[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
             for &(plan, from, to, known) in &parts {
                 plans[plan].copy(from, to, known, false);
             }
@@ -13212,7 +13227,7 @@ impl Batch {
         let copy_began = std::time::Instant::now();
         if crate::toggled!("VICTORY_COPY_SPREAD") && !self.refreshes.is_empty() {
             let entries = std::mem::take(&mut self.refreshes);
-            self.spread_copies(&entries);
+            self.spread_copies(&entries, &[]);
         } else if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.

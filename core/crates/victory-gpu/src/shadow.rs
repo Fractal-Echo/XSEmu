@@ -3978,11 +3978,13 @@ pub(crate) fn written_stats() -> [u64; 3] {
 /// the off arm says what its plans cost it too (run 43: the spread's planning
 /// was 8.11 ms a frame over 8.2 calls, 0.99 ms a call, more than the 4.04 ms
 /// its copies took — the off arm never said what the same lookups cost it).
-static PLAN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static PLAN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// [`PLAN`], taken: nanoseconds planning, nanoseconds settling, plans.
-pub(crate) fn plan_stats() -> [u64; 3] {
-    [0, 1, 2].map(|i| PLAN[i].swap(0, Ordering::Relaxed))
+/// [`PLAN`], taken: nanoseconds planning, nanoseconds settling, plans, and
+/// nanoseconds in the journal's answers behind them (`crate::watch::writes`:
+/// the journal read, and the kernel asked when the journal does not know).
+pub(crate) fn plan_stats() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| PLAN[i].swap(0, Ordering::Relaxed))
 }
 
 /// Since the last frame-rate line, of what [`Shadow::take_all`] spent copying
@@ -6706,7 +6708,10 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            let asked = std::time::Instant::now();
+            let answer = crate::watch::writes(from, to, true);
+            PLAN[3].fetch_add(asked.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if let Some((now, written)) = answer {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
