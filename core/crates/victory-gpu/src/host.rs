@@ -12003,12 +12003,12 @@ fn copies_line(refreshes_ms: f64, frames: f64) {
     if refreshes_ms <= 0.0 && copied <= 0.0 {
         return;
     }
-    let rest = (refreshes_ms - sift - copying - textures - staged).max(0.0);
+    let rest = (refreshes_ms - sift - copying - textures).max(0.0);
     tracing::info!(
         "the refreshes per frame: {refreshes_ms:.2} ms in all: {sift:.2} ms sifting the copies, {copying:.2} ms copying them ({:.1} MB in \
-         {runs:.0} ranges, {:.1} MB of them the parts the journal reported written, {parts:.0} parts, VICTORY_COPY_PARTS is {}), \
-         {textures:.2} ms bringing textures up to date, {staged:.2} ms of thread time staging the front's textures in the copies' dispatch, and {rest:.2} ms in the flushes' own bookkeeping \
-         (the entries' collection, the index, the dispatch)",
+         {runs:.0} ranges, {:.1} MB of them the parts the journal reported written, {parts:.0} parts, VICTORY_COPY_PARTS is {}; \
+         {staged:.2} ms of thread time of it is staging the front's textures), {textures:.2} ms bringing textures up to date, and {rest:.2} ms \
+         in the flushes' own bookkeeping (the entries' collection, the index, the dispatch)",
         copied / 1e6,
         written / 1e6,
         if crate::toggled!("VICTORY_COPY_PARTS") { "on" } else { "off" },
@@ -13099,8 +13099,10 @@ impl Batch {
         let thread_it = weight >= SMALL && parts.len() > 1 || !staged.is_empty();
         if thread_it && count > 1 {
             let dispatch = std::time::Instant::now();
-            SPREAD[4].fetch_add(1, Ordering::Relaxed);
-            SPREAD[5].fetch_add(parts.len() as u64, Ordering::Relaxed);
+            if parts.len() > 1 {
+                SPREAD[4].fetch_add(1, Ordering::Relaxed);
+                SPREAD[5].fetch_add(parts.len() as u64, Ordering::Relaxed);
+            }
             crate::shadow::wide_each_scoped(count, 1, &|lo, hi| {
                 for i in lo..hi {
                     let Some(at) = i.checked_sub(staged.len()) else {
@@ -13113,8 +13115,10 @@ impl Batch {
                     plans[plan].copy(from, to, known, true);
                 }
             });
-            SPREAD[6].fetch_add(dispatch.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            crate::shadow::note_pool_wall(dispatch.elapsed().as_nanos() as u64);
+            if parts.len() > 1 {
+                SPREAD[6].fetch_add(dispatch.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                crate::shadow::note_pool_wall(dispatch.elapsed().as_nanos() as u64);
+            }
         } else {
             let inline = std::time::Instant::now();
             SPREAD[7].fetch_add(parts.len() as u64, Ordering::Relaxed);

@@ -3980,6 +3980,16 @@ pub(crate) fn written_stats() -> [u64; 3] {
 /// its copies took — the off arm never said what the same lookups cost it).
 static PLAN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// [`crate::watch::writes`], timed into [`PLAN`]'s last figure: the journal's
+/// answer behind a plan, which is the journal read and, when the journal
+/// cannot answer it, the kernel asked about the pages and their guards.
+fn answered(from: usize, to: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    let asked = std::time::Instant::now();
+    let answer = crate::watch::writes(from, to, true);
+    PLAN[3].fetch_add(asked.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    answer
+}
+
 /// [`PLAN`], taken: nanoseconds planning, nanoseconds settling, plans, and
 /// nanoseconds in the journal's answers behind them (`crate::watch::writes`:
 /// the journal read, and the kernel asked when the journal does not know).
@@ -6708,10 +6718,7 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            let asked = std::time::Instant::now();
-            let answer = crate::watch::writes(from, to, true);
-            PLAN[3].fetch_add(asked.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            if let Some((now, written)) = answer {
+            if let Some((now, written)) = answered(from, to) {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
@@ -6984,7 +6991,7 @@ impl Shadow {
     /// [`Shadow::plans`] of one gap between ranges shaders are writing.
     fn plan_free<'a>(&'a self, from: usize, to: usize, plans: &mut Vec<Refreshed<'a>>) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            if let Some((now, written)) = answered(from, to) {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
