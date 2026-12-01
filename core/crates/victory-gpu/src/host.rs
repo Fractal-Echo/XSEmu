@@ -11998,15 +11998,19 @@ fn submit_split_line(frames: f64) {
 fn copies_line(refreshes_ms: f64, frames: f64) {
     let [sift, copying, textures]: [f64; 3] = std::array::from_fn(|i| REFRESH[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
     let [copied, direct, kernel, fell_back]: [f64; 4] = std::array::from_fn(|i| COPIES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let [written, runs, parts]: [f64; 3] = crate::shadow::written_stats().map(|n| n as f64 / frames);
     if refreshes_ms <= 0.0 && copied <= 0.0 {
         return;
     }
     let rest = (refreshes_ms - sift - copying - textures).max(0.0);
     tracing::info!(
-        "the refreshes per frame: {refreshes_ms:.2} ms in all: {sift:.2} ms sifting the copies, {copying:.2} ms copying them ({:.1} MB), \
+        "the refreshes per frame: {refreshes_ms:.2} ms in all: {sift:.2} ms sifting the copies, {copying:.2} ms copying them ({:.1} MB in \
+         {runs:.0} ranges, {:.1} MB of them the parts the journal reported written, {parts:.0} parts, VICTORY_COPY_PARTS is {}), \
          {textures:.2} ms bringing textures up to date, and {rest:.2} ms in the flushes' own bookkeeping (the entries' collection, the index, \
          the dispatch)",
         copied / 1e6,
+        written / 1e6,
+        if crate::toggled!("VICTORY_COPY_PARTS") { "on" } else { "off" },
     );
     tracing::info!(
         "reads of title memory per frame, every caller: {:.1} MB read straight from its mapping, {:.1} MB through the kernel, {:.0} ranges a \
