@@ -7994,7 +7994,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // 46th of the rate (ZOR-714). Below the size, the card reads the title's pages at the
         // same rate as a copy, so the copy is what goes.
         let carded_by_size = cards() && (size >= card_limits().0 || card_all());
-        let worth_carding = carded_by_size && (big || !crate::inplace::direct());
+        let worth_carding = if crate::inplace::direct() { carded_by_size } else { big };
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {

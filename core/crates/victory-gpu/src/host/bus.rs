@@ -246,7 +246,7 @@ fn architecture(host: &Host) -> Option<(bool, bool)> {
 /// checked. The mapping is written whole before anything is timed, so that
 /// every page of it is there.
 fn cpu_side(name: &str, data: *mut u8, bytes: usize) {
-    /// Bytes copied out: little, for a mapping whose reads cross the bus.
+    // Bytes copied out: little, for a mapping whose reads cross the bus.
     let read = (8 << 20).min(bytes);
     let source = vec![0x5au8; bytes];
     let mut out = vec![0u8; read];
