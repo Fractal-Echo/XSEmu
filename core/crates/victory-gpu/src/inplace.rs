@@ -105,16 +105,14 @@ pub(crate) fn level() -> u8 {
 /// `VICTORY_DIRECT` (on unless exactly `0`; `crate::toggled!`): the
 /// console's one memory, where the PC gives it for free.
 ///
-/// A title buffer below the size `crate::shadow` cards (half a MiB and up,
-/// within `VICTORY_CARD_BUFFERS_MB`) is placed in the title's own pages
-/// instead of being copied: no host copy, no write watch, no refresh, no
-/// copy-back ([`crate::shadow::Shadow`]'s placed form). Measured on this PC
-/// (`host::bus`'s probe, 2026-12-01): the card reads a host copy at
-/// 10.9 GB/s and the title's own private pages at 13.0, and 10.9 while the
-/// CPU writes them at the same time — the same rate, so the copy is the
-/// only thing that goes. The copies of buffers `cards` puts in the card's
-/// memory stay: there the card reads at 608 GB/s, and placing one would
-/// lose 46x.
+/// A title buffer whose copy's refreshes have proven that the title writes
+/// it only after the submissions that read it ran is placed in the title's
+/// own pages instead of being copied ([`place_proven`]): no host copy, no
+/// write watch, no refresh, no copy-back ([`crate::shadow::Shadow`]'s placed
+/// form). Measured on this PC (`host::bus`'s probe, 2026-12-01): the card
+/// reads a host copy at 10.9 GB/s and the title's own private pages at 13.0,
+/// and 10.9 while the CPU writes them at the same time, so the copy is the
+/// only thing that goes. Nothing is placed at a first use ([`wanted`]).
 ///
 /// Windows of title memory outside buffers are not taken: opening the whole
 /// heaps cost 6.4 ms of card time a frame and saved no memory (ZOR-714,
@@ -252,28 +250,17 @@ pub(crate) struct Placed {
 }
 
 /// Whether [`place_for`] is to place a window of title memory or a title
-/// buffer: `asked` is [`level`], and `direct` is [`direct`].
-///
-/// Without either switch nothing is placed. `VICTORY_INPLACE` keeps its own
-/// meaning (1 windows, 2 windows and buffers). `VICTORY_DIRECT` alone places
-/// every buffer and the windows up to [`DIRECT_WINDOW`] (2 MiB): the small
-/// ones carry a draw's per-draw data, while the whole heaps the title reads
-/// per draw cost card time and saved no memory when they were opened (run 3,
-/// ZOR-714, `docs/core-memory.md`). The ceiling bounds a window's size, not
-/// how many are opened: the run's `title memory in place` line and its card
-/// time are what say whether the count is affordable.
-fn wanted(asked: u8, window: bool, direct: bool, len: u64) -> bool {
-    if window {
-        asked >= 1 || (direct && asked == 0 && len <= DIRECT_WINDOW)
-    } else {
-        asked >= 2 || (direct && asked == 0)
-    }
+/// buffer at its first use: `asked` is [`level`]. `VICTORY_INPLACE` alone
+/// says so (1 windows, 2 windows and buffers). `VICTORY_DIRECT` places
+/// nothing at a first use: a title buffer goes in the title's pages only once
+/// its copy's refreshes have shown that the title writes it only after the
+/// submissions that read it ran ([`place_proven`]). Placed at their first
+/// use, the buffers the title rewrites while a submission that reads them is
+/// on the card were read by the card with the next draw's bytes (run 64's
+/// streaks on a face; ZOR-735).
+fn wanted(asked: u8, window: bool) -> bool {
+    if window { asked >= 1 } else { asked >= 2 }
 }
-
-/// The largest window of title memory outside buffers that `VICTORY_DIRECT`
-/// opens: a draw's small per-draw data. The whole heaps are far bigger and
-/// cost card time for nothing (ZOR-714).
-const DIRECT_WINDOW: u64 = 2 << 20;
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
 /// as a heap of their own and places one buffer over all of them. `Err`
@@ -346,10 +333,33 @@ fn section_heap_gone(section: usize) {
 /// be opened; `None` leaves the caller to make a copy, as before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     STATS[8].fetch_add(1, Ordering::Relaxed);
-    if !wanted(level(), window, direct(), len) {
+    if !wanted(level(), window) {
         STATS[9].fetch_add(1, Ordering::Relaxed);
         return None;
     }
+    place_now(start, len, window)
+}
+
+/// `VICTORY_DIRECT`: the title buffer or the `window` of title memory
+/// `[start, start + len)` in place, its copy having been proven
+/// (`crate::shadow`'s `judge`): the title writes it for every frame, only
+/// after the submissions that read it ran, and no shader writes it. In
+/// private memory or in one committed run of the title's sections.
+pub(crate) fn place_proven(start: u64, len: u64, window: bool) -> Option<Placed> {
+    if !direct() {
+        return None;
+    }
+    STATS[8].fetch_add(1, Ordering::Relaxed);
+    place_now(start, len, window)
+}
+
+/// Whether any of `[start, start + len)` is a view of one of the title's
+/// sections (known from the runtime, without asking Windows).
+pub(crate) fn in_views(start: u64, len: u64) -> bool {
+    cover(start as usize, len as usize) != Cover::None
+}
+
+fn place_now(start: u64, len: u64, window: bool) -> Option<Placed> {
     // View memory: known from the runtime without asking Windows. Under
     // `VICTORY_DIRECT` the pool's own sections are opened instead of a copy
     // being made of their bytes ([`place_part`]), so the memory there is not
@@ -442,11 +452,10 @@ fn say() {
         s[7]
     );
     tracing::info!(
-        "title memory in place, the gate: {} asks, {} not taken by the switch's rule, {} taken (title buffers and windows up to {} MB)",
+        "title memory in place, the gate: {} asks, {} not taken by the switch's rule, {} taken (VICTORY_INPLACE's, and VICTORY_DIRECT's proven title buffers)",
         s[8],
         s[9],
-        s[8].saturating_sub(s[9]),
-        DIRECT_WINDOW >> 20
+        s[8].saturating_sub(s[9])
     );
 }
 
@@ -2160,20 +2169,14 @@ mod wanted_tests {
     use super::wanted;
 
     #[test]
-    fn direct_places_buffers_and_small_windows_unless_inplace_asks() {
-        // Nothing asked, VICTORY_DIRECT on: buffers in place, and windows up to the ceiling.
-        assert!(wanted(0, false, true, 1 << 10));
-        assert!(wanted(0, true, true, 1 << 10));
-        assert!(!wanted(0, true, true, 8 << 20));
-        // Nothing asked, VICTORY_DIRECT off: as before, nothing.
-        assert!(!wanted(0, false, false, 1 << 10));
-        assert!(!wanted(0, true, false, 1 << 10));
-        // VICTORY_INPLACE keeps its own meaning under either.
-        assert!(wanted(1, true, true, 1 << 10));
-        assert!(!wanted(1, false, true, 1 << 10));
-        assert!(!wanted(1, false, false, 1 << 10));
-        assert!(wanted(2, false, true, 1 << 10));
-        assert!(wanted(2, false, false, 1 << 10));
-        assert!(wanted(2, true, true, 1 << 10));
+    fn a_first_use_places_only_what_inplace_asks() {
+        // Nothing asked: nothing at a first use (`VICTORY_DIRECT` places proven buffers only).
+        assert!(!wanted(0, false));
+        assert!(!wanted(0, true));
+        // VICTORY_INPLACE keeps its own meaning.
+        assert!(wanted(1, true));
+        assert!(!wanted(1, false));
+        assert!(wanted(2, false));
+        assert!(wanted(2, true));
     }
 }

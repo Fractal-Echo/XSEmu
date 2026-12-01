@@ -9131,6 +9131,7 @@ impl Host {
             // Its fence value now, under the lock: what is sent later, by
             // any thread, signals a higher one.
             *submitted += 1;
+            reads_in(runs, *submitted);
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
@@ -9192,6 +9193,7 @@ impl Host {
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
+            reads_in(runs, *submitted);
             #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists(*submitted) {
                 lists.insert(0, Some(front));
@@ -9270,6 +9272,7 @@ impl Host {
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
+            reads_in(runs, *submitted);
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
@@ -11980,6 +11983,7 @@ fn submit_split_line(frames: f64) {
         );
     }
     copies_line(ms[6], frames);
+    crate::shadow::direct_line(frames);
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if first + again > 0.0 {
         tracing::info!(
@@ -11995,6 +11999,23 @@ fn submit_split_line(frames: f64) {
 /// Wall time for both parts: a flush's copies are spread over several threads
 /// when there are four or more, and the refreshes figure is the submitting
 /// thread's own time, so the threads' sums would not add up to it.
+/// `VICTORY_DIRECT`: the copies `runs` refresh are read by the submission
+/// whose fence value is `fence` (`crate::shadow::Shadow::read_in`), so that
+/// a later refresh can tell whether the title wrote them while it was on
+/// the card.
+fn reads_in(runs: &[&HostList], fence: u64) {
+    if !crate::inplace::direct() {
+        return;
+    }
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Refresh(shadow, ..) = step {
+                shadow.read_in(fence);
+            }
+        }
+    }
+}
+
 fn copies_line(refreshes_ms: f64, frames: f64) {
     let [sift, copying, textures]: [f64; 3] = std::array::from_fn(|i| REFRESH[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
     let [copied, direct, kernel, fell_back]: [f64; 4] = std::array::from_fn(|i| COPIES[i].swap(0, Ordering::Relaxed) as f64 / frames);

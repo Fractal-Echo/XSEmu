@@ -151,50 +151,55 @@ the title's lists' card time is what the frames pay for it.
 
 ## Direct: the title's own pages instead of a copy (`VICTORY_DIRECT`)
 
-On unless the variable is exactly `0` (`crate::toggled!`). A title buffer below the size
-`shadow` cards (half a MiB and up, within `VICTORY_CARD_BUFFERS_MB`) is placed in the title's own
-private pages (`inplace::place_for`, `OpenExistingHeapFromAddress1`, a cross-adapter UAV buffer)
-instead of getting a host copy: no copy, no write watch, no refresh, no copy-back. Write-combined
+On unless the variable is exactly `0` (`crate::toggled!`). A title buffer whose copy has shown,
+refresh after refresh, that the title writes it only after the submissions that read it have run on
+the card is placed in the title's own pages (`inplace::place_proven`: a cross-adapter UAV buffer over
+private pages, `OpenExistingHeapFromAddress1`, or over one run of a committed section of the page
+pool), and from then on it has no copy, no write watch, no refresh and no copy-back. Write-combined
 title pages are placed too (`private_whole` accepts `PAGE_WRITECOMBINE`): the console's "garlic"
-memory, which has no CPU cache for the card to be coherent with.
+memory.
 
 Why it costs the card nothing, measured on the PC (2026-12-01, `host::bus`'s probe, 256 MiB, GB/s a
 shader read): a host copy reads at 10.9 and the title's own pages at 13.0, and 10.9 while the CPU
 writes them at the same time. The card already read every buffer copy over PCIe; the copy was CPU
-time only. Buffers `cards` puts in the card's memory keep their copies (608 GB/s there against 13
-in place), and so do the whole graphics heaps: opening them cost 6.4 ms of card time a frame and
-saved no memory (the runs above).
+time only.
 
-Under it, windows of title memory outside buffers are placed too, up to 2 MiB each: a draw's per-draw
-data. The whole graphics heaps (the constants ring) stay copied, because opening them cost 6.4 ms of
-card time a frame and saved no memory (the runs above). The 2 MiB ceiling bounds a window's size, not
-how many are opened, so the `title memory in place` window count and the card time are what say
-whether the count is affordable.
+What may be placed is the console's contract, not a size: the card reads title memory when it runs,
+so a buffer the title rewrites before the submission that reads it has run must keep a copy made at
+the submission, or the card reads the next draw's bytes. Run 64 placed buffers at their first use
+(the size rule) and a face's skin came out streaked; run 65 (`=0`) and the reference were clean. So
+nothing is placed at a first use. Each copy notes the host fence value of the last submission sent
+that read it (`Shadow::read_in`, as the submission is sent). When a refresh finds pages the title
+wrote since the copy last took them, the submission that read it before took its bytes before that
+write; if that submission has not run on the card yet, the title wrote memory a submission in the
+air reads, and the copy is a record: a copy for good (`Shadow::judge`, `RECORD`). A copy that 8
+submissions running found written (`PROBATION`), each time only after the one before had run, that
+no shader writes and that is not mapped on the card, is proven, and the next ask for it gets the
+title's pages in its place (`shadow::promoted`, a title buffer's or a window's outside buffers); what
+holds the copy (a list, a slot) keeps it until it lets go. Running: one submission that finds it
+unwritten starts the count again, so memory written now and then and read many times a frame (a
+streamed mesh) keeps its copy, and its card side. A buffer the title never writes keeps its copy too:
+it costs nothing a frame. Once placed, memory is not watched; a title that changes how it writes it
+after its probation is the rule's one assumption.
 
 The title's page pool (`victory-hle` xmem) is made of committed sections under the switch
-(`inplace::commit_for_section`, which asks the system's commit before it takes it): D3D12 opens a committed section as a heap and refuses a reserved one, so
-a run of pool pages is placed too — the memory streamed into the pool and used there, within the
-4 GiB `VICTORY_INPLACE_MB` ceiling — with the heap the section itself and not a view of it, so the
-title keeps its own views free to unmap and re-protect. The pages are committed, demand-zero, when
-the section is made (the pool is the title's own memory: commit, not RAM), one heap is kept to a
+(`inplace::commit_for_section`, which asks the system's commit before it takes it): D3D12 opens a
+committed section as a heap and refuses a reserved one, so a run of pool pages can be placed by the
+same rule, within the 4 GiB `VICTORY_INPLACE_MB` ceiling, with the heap the section itself and not a
+view of it, so the title keeps its own views free to unmap and re-protect. One heap is kept to a
 section, and both go when the section does. `VICTORY_DIRECT=0` leaves the pool reserved as before.
 
-Which buffers ask for the card's memory follows the meter's reads rather than their size
-(`crate::cardmeter`, by kind: a draw's own ranges, a buffer a view reads). A buffer of a kind the
-meter saw read more than once a frame keeps a copy in the card's memory at any size; one read less
-than that a frame takes none, and stays a copy or is placed instead; a kind the meter has no count for
-keeps the size rule (half a MiB up). The card's budget arithmetic is unchanged — this only decides
-which buffers ask for it — and the line `the card's copies read per frame, by kind` carries the
-numbers the decision was made on.
-
 The kernel's write watch is asked once for a submission (`watch::ask_once`), at its own point: the
-ranges the submission's lists refresh are asked of the kernel together. Under the switch the ranges
-that are wholly views of the title's sections are left out of that asking (`watch::only_views`): the
-kernel cannot watch them, so it refused the run that held one and the run was then split down to
-single pieces, a refused `GetWriteWatch` each; their writes come from the read-only guards, as before
-(per range, at the refresh that reads it, so a write made while a submission is prepared is still
-copied for it). A page written after a copy's refresh is taken by the next submission's asking.
+ranges the submission's lists refresh are asked of the kernel together; a placed buffer is not
+watched, so its ranges leave the asking. Under the switch the ranges that are wholly views of the
+title's sections are left out of that asking (`watch::only_views`): the kernel cannot watch them, so
+it refused the run that held one and the run was then split down to single pieces, a refused
+`GetWriteWatch` each; their writes come from the read-only guards, as before (per range, at the
+refresh that reads it, so a write made while a submission is prepared is still copied for it).
 
-`VICTORY_INPLACE` keeps its own meaning when set (1 windows, 2 windows and buffers) and overrides
-`VICTORY_DIRECT`. The line `title memory in place: … title buffers N MB` says what was placed; the
-refreshes line says what copying is left.
+The line `VICTORY_DIRECT, the title's written bytes the refreshes copied per frame` splits what is
+still copied by what the title does with it (records, proven, on probation; of them windows, copies
+with a card side, views of sections) and counts records, proven and placed buffers since the start.
+`VICTORY_INPLACE` keeps its own meaning when set (1 windows, 2 windows and buffers). The line
+`title memory in place: … title buffers N MB` says what was placed; the refreshes line says what
+copying is left.

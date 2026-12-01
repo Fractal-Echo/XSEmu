@@ -124,6 +124,54 @@ pub(crate) struct Shadow {
     before_me: Mutex<Vec<std::sync::Weak<Shadow>>>,
     /// With [`grow`]: a longer window took this one's place ([`TAKEN_OVER`]).
     taken_over: std::sync::atomic::AtomicBool,
+    /// `VICTORY_DIRECT`: the host fence value of the last submission sent
+    /// that read the copy ([`Shadow::read_in`]).
+    read_by: AtomicU64,
+    /// `VICTORY_DIRECT`: the submissions running that read the copy and found
+    /// the title had written it after the one before had run on the card
+    /// ([`Shadow::judge`]); a submission that found it unwritten starts the
+    /// count again ([`Shadow::read_in`]).
+    written_after: std::sync::atomic::AtomicU32,
+    /// `VICTORY_DIRECT`: a refresh of the submission being prepared found the
+    /// copy written ([`Shadow::judge`]).
+    found_written: std::sync::atomic::AtomicBool,
+    /// `VICTORY_DIRECT`: what the refreshes found the title does with the
+    /// copy ([`ON_PROBATION`], [`RECORD`], [`PROVEN`], [`TRIED`]).
+    fate: AtomicU8,
+}
+
+/// [`Shadow::fate`]: nothing found yet.
+const ON_PROBATION: u8 = 0;
+/// [`Shadow::fate`]: the title wrote it while a submission that reads it was
+/// on the card: its bytes must be the submission's own, a copy, for good.
+const RECORD: u8 = 1;
+/// [`Shadow::fate`]: written for each of [`PROBATION`] submissions running
+/// that read it, each time after the one before had run, and never while one
+/// was on the card: placed in the title's pages when it is next asked for
+/// ([`promoted`]).
+const PROVEN: u8 = 2;
+/// [`Shadow::fate`]: its placing was tried once.
+const TRIED: u8 = 3;
+
+/// The submissions running that must find a copy written after its last
+/// reader ran, and none while one was on the card, before it is placed
+/// ([`PROVEN`]). Running: memory the title writes for every frame, not
+/// memory it writes now and then and the card reads many times a frame (a
+/// streamed mesh), which is better read from a copy, and on the card.
+const PROBATION: u32 = 8;
+
+/// [`Shadow::fate`] after a refresh found the title wrote the copy: `in_air`
+/// if the submission that last read it had not run on the card yet, else the
+/// `after`th submission running that found it had; `placeable` if the copy
+/// may go in the title's pages at all (no shader writes it, it is not mapped
+/// on the card). A record stays one, whatever comes after.
+fn next_fate(fate: u8, in_air: bool, after: u32, placeable: bool) -> u8 {
+    match fate {
+        RECORD => RECORD,
+        _ if in_air => RECORD,
+        ON_PROBATION if placeable && after >= PROBATION => PROVEN,
+        fate => fate,
+    }
 }
 
 /// From crossducking/RAZDA4A-XEN 76b58130 via vix0e0e/VIctory-LITE e66dcc25
@@ -5315,6 +5363,61 @@ impl Shadow {
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
+    /// `VICTORY_DIRECT`: a submission whose fence value is `fence` reads the
+    /// copy (each of its refreshes of it, whether they copy or not). Noted as
+    /// it is sent, after its refreshes: so to them the copy's last reader is
+    /// the one before.
+    pub(crate) fn read_in(&self, fence: u64) {
+        if self.read_by.fetch_max(fence, Ordering::Relaxed) < fence && !self.found_written.swap(false, Ordering::Relaxed) {
+            self.written_after.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// `VICTORY_DIRECT`: a refresh found pages the title wrote since the copy
+    /// last took them, and copied `bytes`. The submission that read the copy
+    /// before this one took its bytes before the write (else that one's
+    /// refresh would have copied it), so if that submission has not run on
+    /// the card yet, the title wrote memory a submission in the air reads: in
+    /// its own pages the card would read the new bytes, not the submission's
+    /// ([`RECORD`]). A copy written for [`PROBATION`] submissions running,
+    /// each time after its last reader ran, is [`PROVEN`], if no shader writes
+    /// it.
+    fn judge(&self, bytes: usize) {
+        let before = self.read_by.load(Ordering::Relaxed);
+        let in_air = before != 0 && crate::host::host().is_some_and(|h| !h.fence_reached(before));
+        // (One count a submission, however many of its refreshes copy.)
+        let first = !self.found_written.swap(true, Ordering::Relaxed);
+        let after = if in_air {
+            0
+        } else if first {
+            self.written_after.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.written_after.load(Ordering::Relaxed)
+        };
+        let placeable = !self.mapped && !self.written.load(Ordering::Relaxed);
+        let was = self.fate.load(Ordering::Relaxed);
+        let fate = next_fate(was, in_air, after, placeable);
+        if fate != was && self.fate.compare_exchange(was, fate, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            FATES[usize::from(fate == PROVEN)].fetch_add(1, Ordering::Relaxed);
+        }
+        let bytes = bytes as u64;
+        let class = match fate {
+            RECORD => 0,
+            PROVEN | TRIED => 1,
+            _ => 2,
+        };
+        JUDGED[class].fetch_add(bytes, Ordering::Relaxed);
+        if self.window {
+            JUDGED[3].fetch_add(bytes, Ordering::Relaxed);
+        }
+        if self.card.is_some() {
+            JUDGED[4].fetch_add(bytes, Ordering::Relaxed);
+        }
+        if crate::inplace::in_views(self.start, self.len) {
+            JUDGED[5].fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -5449,6 +5552,10 @@ impl Shadow {
             place: None,
             before_me: Mutex::default(),
             taken_over: Default::default(),
+            read_by: AtomicU64::new(0),
+            written_after: Default::default(),
+            found_written: Default::default(),
+            fate: AtomicU8::new(ON_PROBATION),
         }
     }
 
@@ -6723,6 +6830,9 @@ impl Shadow {
         let runs = if crate::toggled!("VICTORY_COPY_PARTS") { by_parts(runs, &again_at, &parts) } else { runs };
         WRITTEN[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
         let bytes = self.take_all(runs);
+        if !again_at.is_empty() && crate::inplace::direct() {
+            self.judge(bytes);
+        }
         // A page taken before is marked copied only when every part the
         // journal reported written of it was copied: a part written after
         // this refresh's asking is not in the mask, so the page keeps the
@@ -7709,6 +7819,79 @@ struct Entry {
     shadow: Option<Arc<Shadow>>,
 }
 
+/// `VICTORY_DIRECT`, since the last line: bytes the refreshes copied of pages
+/// the title had written, by what [`Shadow::judge`] found of the copy
+/// ([`RECORD`], [`PROVEN`], on probation), and of all of them those of
+/// windows outside buffers, of copies with a card side, of views of the
+/// title's sections.
+static JUDGED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// `VICTORY_DIRECT`, since the start: copies found to be records, proven,
+/// placed in the title's pages by [`promoted`], and not placed there (the
+/// memory cannot be opened, or the host refused).
+static FATES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `VICTORY_DIRECT`: what [`Shadow::judge`] found, once per frame-rate line.
+pub(crate) fn direct_line(frames: f64) {
+    if !crate::inplace::direct() {
+        return;
+    }
+    let mb = |i: usize| JUDGED[i].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0) / 1e6;
+    let [record, proven, probation, windows, carded, views] = [0, 1, 2, 3, 4, 5].map(mb);
+    let [records, proved, placed, refused] = [0, 1, 2, 3].map(|i| FATES[i].load(Ordering::Relaxed));
+    tracing::info!(
+        "VICTORY_DIRECT, the title's written bytes the refreshes copied per frame, by what the title does with the copy: \
+         {record:.1} MB of records (written while a submission that reads them was on the card: copies for good), \
+         {proven:.1} MB proven (written only after their readers ran: placed in the title's pages when next asked for), \
+         {probation:.1} MB on probation; of them {windows:.1} MB windows outside buffers, {carded:.1} MB with a card side, \
+         {views:.1} MB in views of the title's sections. Since the start: {records} records, {proved} proven, {placed} placed, \
+         {refused} not placed (the memory cannot be opened, or the host refused)"
+    );
+}
+
+/// `VICTORY_DIRECT`: `copy` (a title buffer's or a window's), or the title's
+/// own pages in its place once it is [`PROVEN`], tried once. What still holds `copy` (a list, a slot) keeps
+/// it and its refreshes; every ask from here on is given the placed one.
+fn promoted(copy: Arc<Shadow>) -> Arc<Shadow> {
+    if copy.fate.compare_exchange(PROVEN, TRIED, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return copy;
+    }
+    if copy.written.load(Ordering::Relaxed) || copy.writes_pending() {
+        return copy;
+    }
+    let Some(placed) = crate::inplace::place_proven(copy.start, copy.len, copy.window) else {
+        FATES[3].fetch_add(1, Ordering::Relaxed);
+        return copy;
+    };
+    let shadow = Arc::new(Shadow::placed(placed, copy.start, copy.len, copy.window));
+    let old = if copy.window {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        match map.get_mut(&(copy.start, copy.len)) {
+            Some(held) if Arc::ptr_eq(held, &copy) => Some(std::mem::replace(held, shadow.clone())),
+            // Let go or taken over meanwhile: the placed buffer goes with `shadow`.
+            _ => return copy,
+        }
+    } else {
+        let mut map = buffers();
+        let Some(entry) = map
+            .range_mut(..=(copy.start, usize::MAX))
+            .rev()
+            .take(64)
+            .map(|(_, entry)| entry)
+            .find(|entry| entry.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, &copy)))
+        else {
+            // Let go meanwhile: the placed buffer goes with `shadow`.
+            return copy;
+        };
+        entry.shadow.replace(shadow.clone())
+    };
+    FATES[2].fetch_add(1, Ordering::Relaxed);
+    if let Some(old) = old {
+        crate::host::retire(old);
+    }
+    shadow
+}
+
 /// Title buffers by (start address, resource), with their copy once made.
 ///
 /// Read by every view a draw names, on all recording threads at once, and
@@ -7939,6 +8122,14 @@ pub(crate) fn peek_overlapping(address: u64, len: u64) -> Vec<Arc<Shadow>> {
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    let shadow = lookup_made(address, len, any)?;
+    if shadow.fate.load(Ordering::Relaxed) == PROVEN {
+        return Some(promoted(shadow));
+    }
+    Some(shadow)
+}
+
+fn lookup_made(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -7988,13 +8179,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let big = cards()
             && (size >= card_limits().0 || card_all())
             && CARD_BYTES[0].load(Ordering::Relaxed) + size <= card_limits().1;
-        // `VICTORY_DIRECT` (`crate::inplace::direct`): the size alone decides, not the room
-        // left. A buffer this big is read too often to stay in the PC's memory past that room,
-        // and under VRAM pressure run 4 placed the very buffers `cards` would have taken, at a
-        // 46th of the rate (ZOR-714). Below the size, the card reads the title's pages at the
-        // same rate as a copy, so the copy is what goes.
-        let carded_by_size = cards() && (size >= card_limits().0 || card_all());
-        let worth_carding = if crate::inplace::direct() { carded_by_size } else { big };
+        // (`VICTORY_DIRECT` places nothing at a buffer's first use: a copy goes in the title's
+        // pages only once its refreshes have shown how the title writes it, [`promoted`].)
+        let worth_carding = big;
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
@@ -10085,3 +10272,27 @@ mod arena_card_tests {
 
 #[cfg(test)]
 mod file_backing_tests;
+
+#[cfg(test)]
+mod fate_tests {
+    use super::{ON_PROBATION, PROBATION, PROVEN, RECORD, TRIED, next_fate};
+
+    /// A copy is proven only by `PROBATION` refreshes that each found it written after its last
+    /// reader ran, and one write while a reader was on the card makes it a record for good.
+    #[test]
+    fn a_copy_written_while_its_reader_is_on_the_card_is_never_placed() {
+        let mut fate = ON_PROBATION;
+        for after in 1..PROBATION {
+            fate = next_fate(fate, false, after, true);
+            assert_eq!(fate, ON_PROBATION, "refresh {after} of {PROBATION}");
+        }
+        assert_eq!(next_fate(fate, false, PROBATION, true), PROVEN);
+        assert_eq!(next_fate(ON_PROBATION, false, PROBATION, false), ON_PROBATION, "a shader writes it: never placed");
+        assert_eq!(next_fate(ON_PROBATION, true, 0, true), RECORD);
+        assert_eq!(next_fate(PROVEN, true, 0, true), RECORD, "a write in the air before it was placed");
+        for after in [1, PROBATION, 10 * PROBATION] {
+            assert_eq!(next_fate(RECORD, false, after, true), RECORD, "a record stays one");
+        }
+        assert_eq!(next_fate(TRIED, false, PROBATION + 1, true), TRIED);
+    }
+}
