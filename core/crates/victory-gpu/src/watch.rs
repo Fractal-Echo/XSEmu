@@ -145,6 +145,20 @@ fn owned(first: usize, last: usize) -> bool {
     owned.iter().any(|&(a, b)| a <= first && last <= b)
 }
 
+/// Whether the pages `[first, last)` are wholly views of the title's own
+/// sections, which the kernel cannot watch: `crate::inplace` guards them
+/// instead. Under `VICTORY_DIRECT` such ranges are left out of the askings
+/// ([`ask_ahead`], [`ask_rest`]): the kernel refuses them, and a run that
+/// holds one fails whole and is split all the way down ([`ask_run`]), a
+/// refused call a piece.
+fn only_views(first: usize, last: usize) -> bool {
+    if !crate::inplace::direct() || last <= first {
+        return false;
+    }
+    let bytes = (last - first) * PAGE;
+    crate::inplace::shown_bytes(first * PAGE, bytes) == Some(bytes as u64)
+}
+
 /// The owner of memory wrote `[at, at + len)` of it: noted as a write found
 /// by an asking of its own, so the refreshes that follow copy it. For memory
 /// that is not [`own`]ed this is [`wrote`].
@@ -636,8 +650,9 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         // asking (and, asked together with others, theirs).
         .filter(|r| r.0 < r.1 && !published(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        // Nor memory whose owner tells its writes.
-        .filter(|&(first, last)| !owned(first, last))
+        // Nor memory whose owner tells its writes, nor view memory (which the
+        // kernel refuses, and with it everything asked in the same run).
+        .filter(|&(first, last)| !owned(first, last) && !only_views(first, last))
         .collect();
     if pieces.len() < 2 {
         return;
@@ -852,7 +867,8 @@ pub(crate) fn once() -> bool {
 
 /// With [`once`]: asks about `ranges` (everything a submission's lists
 /// refresh) as [`ask_ahead`] does, and lets that asking stand until
-/// [`ask_once_end`].
+/// [`ask_once_end`]. With `VICTORY_DIRECT`, view memory the submission
+/// refreshes is marked here too ([`ask_views`]).
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
@@ -860,6 +876,62 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     ask_once_end();
     ask_ahead(ranges);
     ask_rest(ranges);
+    ask_views(ranges);
+}
+
+/// `VICTORY_DIRECT`'s view memory: the ranges of a submission that are wholly
+/// views of the title's sections are guarded once, together, here — at the
+/// title's own submission point, where the console says writes are seen — and
+/// their pages are noted in the journal under one asking. So the submission's
+/// refreshes of them answer from the journal ([`writes`]) instead of each
+/// guarding its own range again under the guards' one lock (the 22.4 ms of
+/// thread time a frame, run 59).
+///
+/// The kernel cannot watch such memory ([`only_views`]), so the guards are the
+/// only way its writes are found; one round for the submission finds what the
+/// per-copy rounds found, since a page one copy's range holds is the same page
+/// another's does. Nothing is lost between the round and the refreshes: the
+/// protects are taken again by [`guard`] as it notes, so a write after it
+/// faults and is counted, and a page noted here is copied by every refresh
+/// whose mark is older than this asking.
+fn ask_views(ranges: &[(usize, usize)]) {
+    if !crate::inplace::direct() || !once() {
+        return;
+    }
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|&&(start, end)| start < end)
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter(|&(first, last)| only_views(first, last))
+        .collect();
+    if pieces.is_empty() {
+        return;
+    }
+    pieces.sort_unstable();
+    let mut written: Vec<(usize, u16)> = Vec::new();
+    let mut asked: Vec<(usize, usize)> = Vec::new();
+    for (first, last) in merged(pieces) {
+        // (`guard` is serialized by the guards' own lock; a kernel asking is
+        // never held against view memory, which it could not answer.)
+        if let Some(pages) = guard(first * PAGE, last * PAGE) {
+            written.extend(pages.into_iter().map(|page| (page, WHOLE)));
+            asked.push((first, last));
+        }
+    }
+    if asked.is_empty() {
+        return;
+    }
+    let mut j = journal_mut();
+    let now = next_asking();
+    for (page, parts) in written {
+        j.note(page, parts, now);
+    }
+    let mut ahead = j.ahead.clone();
+    ahead.extend(asked);
+    j.ahead = merged(ahead);
+    j.ahead_asked = now;
+    j.kept = !j.ahead.is_empty();
+    KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
 }
 
 /// `VICTORY_ASK_FIRST=1` (off by default; with [`once`]): a submission's one
@@ -983,7 +1055,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         .iter()
         .filter(|&&(start, end)| start < end && !published(start, end))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .filter(|&(first, last)| !ahead_contains(&ahead, first, last) && !owned(first, last))
+        .filter(|&(first, last)| !ahead_contains(&ahead, first, last) && !owned(first, last) && !only_views(first, last))
         .collect();
     pieces.sort_unstable();
     pieces.dedup();
@@ -1188,8 +1260,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         return Some(known);
     }
     let mut guards_asked = false;
-    // (View memory read-only by our hand: the kernel would refuse.)
-    let refused = guarded && light() && PROTECTED.any(first, last);
+    // (View memory: the kernel would refuse it. Read-only by our hand, or a
+    // view of the title's sections, which it cannot watch either way.)
+    let refused = guarded && light() && (PROTECTED.any(first, last) || only_views(first, last));
     let pages = match if refused { None } else { kernel_written(first, last) } {
         Some(pages) => pages,
         None => {
@@ -6559,6 +6632,69 @@ mod ask_holds {
         .join()
         .expect("spawned thread completes");
         assert!(!super::again_at(addr_b, 1, t0 + Duration::from_millis(2)));
+    }
+}
+
+#[cfg(test)]
+mod submit_mark_tests {
+    use super::{PAGE, ask_views, writes};
+    use windows_sys::Win32::System::Memory::*;
+
+    /// The guard round at the title's submission point takes exactly the pages written before it:
+    /// the pages it notes carry its asking's number, a page the title writes after it keeps the
+    /// number it had (the refreshes of this submission do not copy what came after the point), and
+    /// the next point takes it. Nothing is lost between them: the write faults through the guard
+    /// the round left, and the next round finds it.
+    #[test]
+    fn a_submit_point_takes_the_pages_written_before_it_and_not_those_after() {
+        if !crate::inplace::direct() {
+            return;
+        }
+        let _one = crate::watch::one_view_test();
+        const PAGES: usize = 4;
+        // SAFETY: a section and a view of it of the test's own, released at the end.
+        let (section, at) = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (PAGES * PAGE) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            crate::title_memory_section(section as usize, (PAGES * PAGE) as u64, true);
+            let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGES * PAGE).Value as usize;
+            assert!(at != 0 && at.is_multiple_of(PAGE));
+            super::title_memory_remapped(at, PAGES * PAGE);
+            crate::title_memory_view(at, PAGES * PAGE, section as usize, 0);
+            (section as usize, at)
+        };
+        let written = |from: usize, to: usize| writes(at + from * PAGE, at + to * PAGE, true).expect("a view");
+        let number = |pages: &[(usize, u64)], page: usize| pages.iter().find(|&&(p, _)| p == (at / PAGE) + page).map(|&(_, when)| when);
+        // The submission's one round for the view memory it refreshes.
+        ask_views(&[(at, at + PAGES * PAGE)]);
+        let (mark, pages) = written(0, PAGES);
+        assert_eq!(pages.len(), PAGES, "a view never guarded is written whole");
+        assert!(pages.iter().all(|&(_, when)| when <= mark), "and all of it before the point");
+        // The title writes one page after the point: what this submission's refreshes are told does
+        // not hold it.
+        // SAFETY: a page of the test's own view, mapped read-write by the round's protect.
+        unsafe { ((at + PAGE + 8) as *mut u8).write_volatile(0x5a) };
+        let (_, after) = written(1, 2);
+        assert_eq!(number(&after, 1), Some(mark), "a write after the point is not in it");
+        // The next point takes it, and nothing the first one took is taken again.
+        ask_views(&[(at, at + PAGES * PAGE)]);
+        let (next, again) = written(0, PAGES);
+        assert!(next > mark, "the next point is an asking of its own");
+        assert_eq!(number(&again, 1), Some(next), "the page written after the last point is this one's");
+        assert_eq!(number(&again, 2), Some(mark), "and a page written before it is not taken again");
+        // (The submission ends: its asking stands no longer, and the addresses are the next
+        // test's.)
+        super::ask_once_end();
+        {
+            let _changing = super::title_memory_remapping();
+            super::title_memory_unmapping(at, PAGES * PAGE);
+            crate::title_memory_section_gone(section);
+        }
+        // SAFETY: the view and the section made above.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ });
+            windows_sys::Win32::Foundation::CloseHandle(section as _);
+        }
     }
 }
 

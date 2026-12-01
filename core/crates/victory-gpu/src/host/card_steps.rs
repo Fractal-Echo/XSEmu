@@ -2421,7 +2421,10 @@ mod tests {
     #[test]
     fn flight_texture_back_ranges_refuse_stale_shadow_holder() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-        const LEN: usize = 64 << 10;
+        // Held by a host copy in both arms of `VICTORY_DIRECT`: a buffer under the carding size is
+        // placed in the title's pages with the switch on ([`super::super::inplace::direct`]), and
+        // one in place holds nothing (`holder`).
+        const LEN: usize = 2 << 20;
         // SAFETY: private committed test pages kept alive for the registered Shadow.
         let start = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(start, 0);

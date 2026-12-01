@@ -855,11 +855,14 @@ impl Section {
         // unless `VICTORY_DIRECT` asks for the pool in place: the card is
         // given the section itself, and D3D12 opens a committed section and
         // refuses a reserved one, so its pages are committed here, demand-zero,
-        // and each view needs no commit of its own (`commit_view`).
+        // and each view needs no commit of its own (`commit_view`). A section
+        // the system's commit has no room for stays reserved
+        // (`commit_for_section`): its pages commit as its views are mapped,
+        // and its memory is copied.
         // A real file mapping takes neither SEC_COMMIT nor SEC_RESERVE.
         let flags = if backing.is_some() {
             0
-        } else if on_wine() || victory_gpu::direct_memory() {
+        } else if on_wine() || victory_gpu::commit_for_section(size as u64) {
             SEC_COMMIT
         } else {
             SEC_RESERVE

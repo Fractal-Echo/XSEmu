@@ -124,11 +124,38 @@ pub(crate) fn direct() -> bool {
     crate::toggled!("VICTORY_DIRECT")
 }
 
-/// [`direct`] for the HLE: the title's page pool is made of committed
-/// sections (`victory-hle`'s xmem) so that the card can be given them
-/// (`place_part`). Off, the pool is reserved as it was.
-pub fn direct_memory() -> bool {
-    direct()
+/// Whether a section of `bytes` the title is about to make can be made
+/// committed, so that the card can be given it (`place_part`; `victory-hle`'s
+/// xmem asks at `XMemAllocatePhysicalPages`): `VICTORY_DIRECT` is on, and the
+/// system's commit has the room for it beside the gigabyte [`commit_floor`]
+/// keeps free.
+///
+/// `SEC_COMMIT` charges the whole section when it is made, where a reserved
+/// one charged its pages as the title's views committed them (xmem's
+/// `commit_view`, which frees our spare upload buffers and tries again when
+/// the host refuses). A pool section made committed and then refused would
+/// fail the title's allocation, which reserved never did, so a section the
+/// host has no room for stays reserved and its memory is copied as before.
+pub fn commit_for_section(bytes: u64) -> bool {
+    direct() && commit_headroom().is_none_or(|free| free >= bytes + commit_floor())
+}
+
+/// The commit the gigabyte of room [`commit_for_section`] keeps is measured
+/// against.
+fn commit_floor() -> u64 {
+    1 << 30
+}
+
+/// The system's free commit, in bytes, and what a section needs: a measurement
+/// on the host, not a decision.
+fn commit_headroom() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let mut info = PERFORMANCE_INFORMATION { cb: size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
+    // SAFETY: the structure and its length describe writable storage.
+    if unsafe { K32GetPerformanceInfo(&mut info, info.cb) } == 0 {
+        return None;
+    }
+    Some((info.CommitLimit.saturating_sub(info.CommitTotal) as u64).saturating_mul(info.PageSize as u64))
 }
 
 /// `VICTORY_GUEST_IN_PLACE=1` (off by default): the title's memory is the GPU's memory, as the
@@ -278,7 +305,9 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     // [`direct_memory`].
     let stretch = native_stretch(at as usize, bytes as usize).ok_or(None)?;
     let offset = stretch.offset + (at - stretch.first as u64);
-    let heap = section_heap(device, stretch.section as usize).map_err(Some)?;
+    // (The heap is keyed and kept by the runtime's handle, not by the
+    // duplicate, which goes when `stretch` does.)
+    let heap = section_heap(device, stretch.key).map_err(Some)?;
     let buffer = place(device, &heap, offset, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
@@ -864,6 +893,11 @@ fn stretch_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usiz
 pub(crate) struct NativeStretch {
     pub(crate) first: usize,
     pub(crate) bytes: usize,
+    /// The runtime's handle to the section (the one it registered, kept for
+    /// the registry's own use), and a duplicate of it for the host call:
+    /// the duplicate's number is the kernel's, given out again as soon as it
+    /// is closed, so nothing may be keyed by it.
+    pub(crate) key: usize,
     pub(crate) section: windows_sys::Win32::Foundation::HANDLE,
     pub(crate) offset: u64,
 }
@@ -925,6 +959,7 @@ pub(crate) fn native_stretch(at: usize, len: usize) -> Option<NativeStretch> {
     Some(NativeStretch {
         first,
         bytes,
+        key: section,
         section: duplicate,
         offset,
     })
@@ -1918,19 +1953,22 @@ pub(crate) mod tests {
     }
 
     /// Under `VICTORY_DIRECT` a run of one of the title's committed sections is placed: the heap is
-    /// the section itself, so the card reads what the title's own view of it shows. A reserved
-    /// section is refused by the host, which is why the pool is made committed for the switch
-    /// (`victory_gpu::direct_memory`).
+    /// the section itself, so the card reads what the title's own view of it shows, and one section's
+    /// heap is never another's. A reserved section is refused by the host however its pages are
+    /// committed, which is why the pool is made committed for the switch (`commit_for_section`).
     #[test]
     fn warp_a_committed_section_is_placed_and_a_reserved_one_is_refused() {
         let _turn = crate::indirect::tests::warp_turn();
         let Some(device) = warp() else { return };
         const AT: usize = 0x6e00_0000_0000;
         const PAGES: usize = 4;
+        // Two committed sections and a reserved one, all three alive at once: the kernel's numbers
+        // for the first two are its own, and each placement must read its own section's bytes.
         // SAFETY: sections, views and placements of the test's own, made and released here; every
         // page it touches lies in them.
         unsafe {
-            for committed in [true, false] {
+            for (k, committed) in [true, false, true].into_iter().enumerate() {
+                let at = AT + k * PAGES * K64;
                 let flags = mem::PAGE_READWRITE | if committed { mem::SEC_COMMIT } else { mem::SEC_RESERVE };
                 let section = mem::CreateFileMappingW(
                     windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
@@ -1948,14 +1986,15 @@ pub(crate) mod tests {
                 } else {
                     std::ptr::null_mut()
                 };
+                let mark = 0x30 + k as u8;
                 if !view.is_null() {
-                    fill(view, PAGES * K64, 0x5a);
+                    fill(view, PAGES * K64, mark);
                 }
                 title_memory_section(handle, (PAGES * K64) as u64, true);
-                title_memory_view(AT, PAGES * K64, handle, 0);
-                assert_eq!(cover(AT, 2 * K64), Cover::Run(handle, 0), "one run of one section");
+                title_memory_view(at, PAGES * K64, handle, 0);
+                assert_eq!(cover(at, 2 * K64), Cover::Run(handle, 0), "one run of one section");
                 // A title buffer that begins off the page's line and ends inside the page.
-                let (start, len) = ((AT + 0x120) as u64, K64 as u64 - 0x120);
+                let (start, len) = ((at + 0x120) as u64, K64 as u64 - 0x120);
                 let placed = place_part(&device, start, len);
                 assert_eq!(placed.is_ok(), committed, "a reserved section cannot be opened: {:?}", placed.err());
                 if let Ok(placed) = placed {
@@ -1963,14 +2002,64 @@ pub(crate) mod tests {
                     assert_eq!(placed.buffer.GetDesc().Width, K64 as u64, "the one page that holds it");
                     let mut rig = Rig::new(&device).unwrap();
                     let got = rig.fetch(&placed.buffer, placed.bias, len as usize).unwrap();
-                    assert!(same(view.add(0x120), &got), "the card reads the section's bytes at the title's offset");
+                    // (Each section is filled with its own pattern, so another section's heap would
+                    // show other bytes here.)
+                    assert!(same(view.add(0x120), &got), "the card reads this section's bytes at the title's offset");
                     drop(placed);
                 }
-                views_gone(AT, PAGES * K64);
+                views_gone(at, PAGES * K64);
                 title_memory_section_gone(handle);
                 if !view.is_null() {
                     mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
                 }
+                windows_sys::Win32::Foundation::CloseHandle(section);
+            }
+        }
+    }
+
+    /// A measurement, not a check: whether a section made `SEC_RESERVE` can be opened as a host heap
+    /// once some or all of its pages are committed through a view of it (which is how xmem commits
+    /// the pool's pages, one view at a time).
+    ///
+    /// Measured 2026-12-01 (WARP, this PC): REFUSED 0x80070057 with none, one and all four pages
+    /// committed. So a reserved section cannot be made openable after the fact, and the pool's
+    /// sections are made committed when they are made (`commit_for_section`), which is why that
+    /// decision asks the commit before it takes it.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn measure_what_a_reserved_section_opens_after_its_pages_are_committed() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = warp() else { return };
+        const PAGES: usize = 4;
+        // SAFETY: sections, views and commitments of the test's own.
+        unsafe {
+            for commit in [0usize, 1, PAGES] {
+                let section = mem::CreateFileMappingW(
+                    windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    mem::PAGE_READWRITE | mem::SEC_RESERVE,
+                    0,
+                    (PAGES * K64) as u32,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null());
+                let view = mem::MapViewOfFile(section, mem::FILE_MAP_WRITE, 0, 0, PAGES * K64).Value as *mut u8;
+                assert!(!view.is_null());
+                let committed = if commit == 0 {
+                    std::ptr::null_mut()
+                } else {
+                    mem::VirtualAlloc(view.cast(), commit * K64, mem::MEM_COMMIT, mem::PAGE_READWRITE)
+                };
+                assert_eq!(committed.is_null(), commit == 0);
+                let opened = open(&device, From::Section(section as usize));
+                eprintln!("reserved section, {commit} of {PAGES} pages committed through a view: {}", hr(&opened));
+                if let Ok(heap) = &opened {
+                    eprintln!("  {}", describe(heap));
+                    let placed = place(&device, heap, 0, (commit.max(1) * K64) as u64);
+                    eprintln!("  a buffer placed at its first page: {}", hr(&placed));
+                }
+                drop(opened);
+                mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
                 windows_sys::Win32::Foundation::CloseHandle(section);
             }
         }

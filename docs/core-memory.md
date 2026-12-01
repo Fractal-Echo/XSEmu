@@ -172,7 +172,7 @@ how many are opened, so the `title memory in place` window count and the card ti
 whether the count is affordable.
 
 The title's page pool (`victory-hle` xmem) is made of committed sections under the switch
-(`inplace::direct_memory`): D3D12 opens a committed section as a heap and refuses a reserved one, so
+(`inplace::commit_for_section`, which asks the system's commit before it takes it): D3D12 opens a committed section as a heap and refuses a reserved one, so
 a run of pool pages is placed too — the memory streamed into the pool and used there, within the
 4 GiB `VICTORY_INPLACE_MB` ceiling — with the heap the section itself and not a view of it, so the
 title keeps its own views free to unmap and re-protect. The pages are committed, demand-zero, when
@@ -186,6 +186,16 @@ than that a frame takes none, and stays a copy or is placed instead; a kind the 
 keeps the size rule (half a MiB up). The card's budget arithmetic is unchanged — this only decides
 which buffers ask for it — and the line `the card's copies read per frame, by kind` carries the
 numbers the decision was made on.
+
+The kernel's write watch and the read-only guards are asked once for a submission, at its own point
+(`watch::ask_once`): the ranges the submission's lists refresh are asked of the kernel together, and
+under the switch the ranges that are wholly views of the title's sections — which the kernel cannot
+watch — are left out of that asking (one of them made every range asked with it fail, and the run was
+then split down to single pieces, a refused call each) and guarded once, together, at the same point
+(`watch::ask_views`), noting what was written there in the journal. The submission's refreshes then
+answer from the journal (`watch::writes`) instead of guarding each copy's range again under the
+guards' one lock. A page written after the point is taken by the next submission's point, which is
+what the console's contract says: writes are seen at the title's own flush and submit.
 
 `VICTORY_INPLACE` keeps its own meaning when set (1 windows, 2 windows and buffers) and overrides
 `VICTORY_DIRECT`. The line `title memory in place: … title buffers N MB` says what was placed; the
