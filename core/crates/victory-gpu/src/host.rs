@@ -12823,13 +12823,18 @@ impl Batch {
             let all = spans.len();
             let prove = prove_once();
             if batch {
+                // (Every mark before the journal is read for any of them: a
+                // note that lands in between is newer than the answer, and a
+                // proof that absorbed it would certify what was not sifted.)
+                let marks: Vec<Option<crate::watch::Mark>> =
+                    if prove { spans.iter().map(|(_, from, to)| crate::watch::mark(*from, *to)).collect() } else { Vec::new() };
+                let mut marks = marks.into_iter();
                 let mut same = crate::shadow::nothing_new_all(spans.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
                 spans.retain(|(shadow, from, to)| {
                     let nothing = same.next().unwrap_or(false);
-                    // (The mark of what `nothing_new_all` answered for, which
-                    // is this range and no wider.)
-                    let mark = if nothing { crate::watch::mark(*from, *to) } else { None };
-                    if let (true, true, Some(mark)) = (nothing, prove, mark) {
+                    // (Of what `nothing_new_all` answered for, which is this
+                    // range and no wider.)
+                    if let (true, Some(mark)) = (nothing, marks.next().flatten()) {
                         shadow.prove_clean(*from, *to, mark);
                     }
                     !nothing
@@ -13044,13 +13049,17 @@ impl Batch {
             let all = self.refreshes.len();
             let prove = prove_once();
             if batch {
+                // (Every mark before the journal is read for any of them, as
+                // in `refresh_front`.)
+                let marks: Vec<Option<crate::watch::Mark>> =
+                    if prove { self.refreshes.iter().map(|(_, from, to)| crate::watch::mark(*from, *to)).collect() } else { Vec::new() };
+                let mut marks = marks.into_iter();
                 let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
                 self.refreshes.retain(|(shadow, from, to)| {
                     let nothing = same.next().unwrap_or(false);
                     // (Only what `nothing_new_all` answered for: the copy's
                     // whole span was not asked about here.)
-                    let mark = if nothing { crate::watch::mark(*from, *to) } else { None };
-                    if let (true, true, Some(mark)) = (nothing, prove, mark) {
+                    if let (true, Some(mark)) = (nothing, marks.next().flatten()) {
                         shadow.prove_clean(*from, *to, mark);
                     }
                     !nothing
