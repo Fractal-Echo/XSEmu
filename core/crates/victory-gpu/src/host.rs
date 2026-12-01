@@ -4619,8 +4619,7 @@ impl CardAside {
 /// plan is counted out once, by whichever half first takes jobs
 /// (`CardCompare::counted`).
 fn card_aside() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_ASIDE"))
+    crate::toggled!("VICTORY_CARD_ASIDE")
 }
 
 /// Since the last frame-rate line, of [`card_aside`]: compares recorded by
@@ -7430,7 +7429,7 @@ impl Host {
         let CardCompare {
             declared,
             looked,
-            whole,
+            whole: _,
             synced,
             sent_as,
             flown,
