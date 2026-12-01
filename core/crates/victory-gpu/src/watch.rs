@@ -1305,6 +1305,21 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
+/// Whether the journal is authoritative for `[start, end)`: its blocks are
+/// read-only by our hand and clean ([`published`]), the memory is its
+/// owner's and its writes are told ([`owned`]), or a range the submission's
+/// one asking holds covers it ([`ahead_contains`]). The gate every proof is
+/// made behind, and the one a proof reused later must pass again: a fault of
+/// the title's clears [`PUBLISHED`] without telling the journal, and with it
+/// goes what a proof said of those blocks.
+pub(crate) fn asked_clean(start: usize, end: usize) -> bool {
+    if published(start, end) {
+        return true;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    owned(first, last) || ahead_contains(&journal().ahead, first, last)
+}
+
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied_at` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was taken
@@ -2767,6 +2782,9 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
             }
         }
     }
+    // (Shaders' writes went in: no proof of a copy's holds here, wherever it
+    // was taken — the relay lands between a submission's flushes.)
+    noted_move();
     // A placed texture there changes with no descriptor written.
     let aliases = elsewhere.into_iter().flat_map(|(_, others)| others).map(|other| (other, BLOCK));
     crate::descriptor::host::remapped_ranges(spans.iter().copied().chain(aliases));
