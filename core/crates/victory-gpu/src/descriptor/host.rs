@@ -5852,11 +5852,11 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::find(base, width)
+        && let Some(shadow) = crate::shadow::find_of(crate::cardmeter::Reads::View, base, width)
     {
         return Some((view_home(shadow, address, len, view_elements(view)?), address, len));
     }
-    let shadow = crate::shadow::find(address, len)?;
+    let shadow = crate::shadow::find_of(crate::cardmeter::Reads::View, address, len)?;
     Some((view_home(shadow, address, len, view_elements(view)?), address, len))
 }
 
@@ -6061,7 +6061,7 @@ fn buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+    let mut shadow = crate::shadow::find_of(crate::cardmeter::Reads::View, address, len)?;
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
@@ -6168,7 +6168,7 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+    let mut shadow = crate::shadow::find_of(crate::cardmeter::Reads::View, address, len)?;
     let unit = {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
@@ -6510,7 +6510,7 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
-            let shadow = crate::shadow::find(address, u64::from(size))?;
+            let shadow = crate::shadow::find_of(crate::cardmeter::Reads::View, address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if let Some(twin) = twin.filter(|_| crate::port_cbv::on()) {
                 // Renderer port 5: shaders read constant buffers as raw bytes

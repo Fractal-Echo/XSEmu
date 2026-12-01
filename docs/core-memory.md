@@ -171,6 +171,14 @@ card time a frame and saved no memory (the runs above). The 2 MiB ceiling bounds
 how many are opened, so the `title memory in place` window count and the card time are what say
 whether the count is affordable.
 
+Which buffers ask for the card's memory follows the meter's reads rather than their size
+(`crate::cardmeter`, by kind: a draw's own ranges, a buffer a view reads). A buffer of a kind the
+meter saw read more than once a frame keeps a copy in the card's memory at any size; one read less
+than that a frame takes none, and stays a copy or is placed instead; a kind the meter has no count for
+keeps the size rule (half a MiB up). The card's budget arithmetic is unchanged — this only decides
+which buffers ask for it — and the line `the card's copies read per frame, by kind` carries the
+numbers the decision was made on.
+
 `VICTORY_INPLACE` keeps its own meaning when set (1 windows, 2 windows and buffers) and overrides
 `VICTORY_DIRECT`. The line `title memory in place: … title buffers N MB` says what was placed; the
 refreshes line says what copying is left.
