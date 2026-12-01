@@ -11790,14 +11790,16 @@ static SEND_SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atom
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Since the last frame-rate line, of [`copies_line`]: the wall time a
-/// submission's refreshes spent sifting them and copying them (microseconds),
-/// the two parts of the refreshes figure `preparing per frame` prints as one
-/// number.
+/// submission's refreshes spent sifting them, copying them, and bringing the
+/// textures they carry up to date (microseconds): three of the parts of the
+/// refreshes figure `preparing per frame` prints as one number, the fourth
+/// being what is left (the flushes' index and dispatch, and the collection of
+/// the entries).
 ///
 /// Wall time, not the threads' sum: a flush's copies are spread over several
 /// threads when there are four or more of them, and the refreshes figure is
 /// the submitting thread's own time (ZOR-723, runs 24 and 25).
-static REFRESH: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static REFRESH: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Since the last frame-rate line, of [`copies_line`]: the bytes the refreshes
 /// copied; and, of every caller that reads title memory, the bytes read
@@ -11995,14 +11997,16 @@ fn submit_split_line(frames: f64) {
 /// when there are four or more, and the refreshes figure is the submitting
 /// thread's own time, so the threads' sums would not add up to it.
 fn copies_line(refreshes_ms: f64, frames: f64) {
-    let [sift, copying]: [f64; 2] = std::array::from_fn(|i| REFRESH[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
+    let [sift, copying, textures]: [f64; 3] = std::array::from_fn(|i| REFRESH[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
     let [copied, direct, kernel, fell_back]: [f64; 4] = std::array::from_fn(|i| COPIES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if refreshes_ms <= 0.0 && copied <= 0.0 {
         return;
     }
+    let rest = (refreshes_ms - sift - copying - textures).max(0.0);
     tracing::info!(
-        "the refreshes per frame: {refreshes_ms:.2} ms in all, {sift:.2} ms of them sifting the copies and {copying:.2} ms copying, {:.1} MB \
-         copied",
+        "the refreshes per frame: {refreshes_ms:.2} ms in all: {sift:.2} ms sifting the copies, {copying:.2} ms copying them ({:.1} MB), \
+         {textures:.2} ms bringing textures up to date, and {rest:.2} ms in the flushes' own bookkeeping (the entries' collection, the index, \
+         the dispatch)",
         copied / 1e6,
     );
     tracing::info!(
@@ -12883,7 +12887,9 @@ impl Batch {
     }
 
     fn flush(&mut self) {
+        let textures_began = std::time::Instant::now();
         self.refresh_textures();
+        REFRESH[2].fetch_add(textures_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         self.index.clear();
         if self.refreshes.is_empty() {
             return;
