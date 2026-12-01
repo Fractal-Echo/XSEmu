@@ -251,6 +251,7 @@ pub(crate) fn sent(fence: u64, frame: u64) {
 /// Scans the cached system-RAM readback buffer, records `frame` for every
 /// marked slot, and queues any evicted slots into [`PENDING_AGAIN`].
 fn consume_readback(m: &Marks, frame: u64) {
+    let _ = FIRST_READ.compare_exchange(0, frame.max(1), Relaxed, Relaxed);
     let stamp = (frame as u32).max(1);
     let mut marked = 0u64;
     let watched = EVICTED_ANY.load(Relaxed);
@@ -313,6 +314,16 @@ fn consume_readback(m: &Marks, frame: u64) {
             }
         );
     }
+}
+
+/// The frame of the first readback of the marks taken in; 0: none yet.
+static FIRST_READ: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the marks reach back to frame `cutoff`: they are on and were
+/// first read back by then, so a slot no shader marked since `cutoff` was
+/// not sampled since (before the first readback every slot looks unmarked).
+pub(crate) fn marks_cover(cutoff: u64) -> bool {
+    MARKS.get().is_some_and(Option::is_some) && matches!(FIRST_READ.load(Relaxed), first if first != 0 && first <= cutoff)
 }
 
 /// Whether a shader marked slot `index` in frame `cutoff` or later; `None`

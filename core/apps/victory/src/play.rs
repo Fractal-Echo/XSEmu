@@ -130,6 +130,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SAMPLED_MARKS", "1"),
     // Off (2026-11-28): textures it let go flickered on foliage in play.
     ("VICTORY_SAMPLED_EVICT", "0"),
+    // While textures are held back for room, idle unsampled ones are let go for them (run 12:
+    // held back a 5 s line 39,153 -> 17,413 at the peak, 22.0 fps against 21.8, 47 of 4,062 made
+    // again within 2 s). `--set VICTORY_SLOT_EVICT_FOR_ROOM=0` turns it off.
+    ("VICTORY_SLOT_EVICT_FOR_ROOM", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
 ];
