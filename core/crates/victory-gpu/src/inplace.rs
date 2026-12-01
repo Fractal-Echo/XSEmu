@@ -204,7 +204,7 @@ fn most() -> u64 {
 /// then, since the start: asks turned down because the memory is a view
 /// or not private memory committed whole, because the host refused,
 /// because of [`most`]; and what was let go because its memory changed.
-static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
@@ -223,13 +223,18 @@ pub(crate) struct Placed {
 /// meaning (1 windows, 2 windows and buffers). `VICTORY_DIRECT` alone places
 /// buffers and not windows: the whole-heap openings cost card time and saved
 /// no memory (ZOR-714, `docs/core-memory.md`).
-fn wanted(asked: u8, window: bool, direct: bool) -> bool {
+fn wanted(asked: u8, window: bool, direct: bool, len: u64) -> bool {
     if window {
-        asked >= 1 && !(direct && asked == 0)
+        asked >= 1 || (direct && asked == 0 && len <= DIRECT_WINDOW)
     } else {
         asked >= 2 || (direct && asked == 0)
     }
 }
+
+/// The largest window of title memory outside buffers that `VICTORY_DIRECT`
+/// opens: a draw's small per-draw data. The whole heaps are far bigger and
+/// cost card time for nothing (ZOR-714).
+const DIRECT_WINDOW: u64 = 2 << 20;
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
 /// as a heap of their own and places one buffer over all of them. `Err`
@@ -252,7 +257,9 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
 /// buffers or a title buffer, if [`level`] asks for it and the memory can
 /// be opened; `None` leaves the caller to make a copy, as before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
-    if !wanted(level(), window, direct()) {
+    STATS[8].fetch_add(1, Ordering::Relaxed);
+    if !wanted(level(), window, direct(), len) {
+        STATS[9].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     // View memory: known from the runtime without asking Windows.
@@ -341,6 +348,13 @@ fn say() {
         s[5],
         s[6],
         s[7]
+    );
+    tracing::info!(
+        "title memory in place, the gate: {} asks, {} not taken by the switch's rule, {} taken (title buffers and windows up to {} MB)",
+        s[8],
+        s[9],
+        s[8] - s[9],
+        DIRECT_WINDOW >> 20
     );
 }
 
@@ -1863,19 +1877,20 @@ mod wanted_tests {
     use super::wanted;
 
     #[test]
-    fn direct_places_buffers_and_not_windows_unless_inplace_asks() {
-        // Nothing asked, VICTORY_DIRECT on: buffers in place, windows not.
-        assert!(wanted(0, false, true));
-        assert!(!wanted(0, true, true));
+    fn direct_places_buffers_and_small_windows_unless_inplace_asks() {
+        // Nothing asked, VICTORY_DIRECT on: buffers in place, and windows up to the ceiling.
+        assert!(wanted(0, false, true, 1 << 10));
+        assert!(wanted(0, true, true, 1 << 10));
+        assert!(!wanted(0, true, true, 8 << 20));
         // Nothing asked, VICTORY_DIRECT off: as before, nothing.
-        assert!(!wanted(0, false, false));
-        assert!(!wanted(0, true, false));
+        assert!(!wanted(0, false, false, 1 << 10));
+        assert!(!wanted(0, true, false, 1 << 10));
         // VICTORY_INPLACE keeps its own meaning under either.
-        assert!(wanted(1, true, true));
-        assert!(!wanted(1, false, true));
-        assert!(!wanted(1, false, false));
-        assert!(wanted(2, false, true));
-        assert!(wanted(2, false, false));
-        assert!(wanted(2, true, true));
+        assert!(wanted(1, true, true, 1 << 10));
+        assert!(!wanted(1, false, true, 1 << 10));
+        assert!(!wanted(1, false, false, 1 << 10));
+        assert!(wanted(2, false, true, 1 << 10));
+        assert!(wanted(2, false, false, 1 << 10));
+        assert!(wanted(2, true, true, 1 << 10));
     }
 }
