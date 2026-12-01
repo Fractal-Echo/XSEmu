@@ -100,27 +100,35 @@ fn next_asking() -> u64 {
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
-/// Since the run began: the writes the journal was told of that no caller
-/// accounts for itself ([`noted`]).
-static NOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// The writes the journal was told of, counted: a proof that a range of a
-/// copy holds nothing new is made at one value of this and stands while it
-/// does not move (`crate::host`'s proofs in a submission, `Batch::proofs`).
-///
-/// Only the notes a caller cannot name are counted: those found by an
-/// asking of the kernel ([`writes`], [`ask_ahead`], [`ask_rest`]), those of
-/// memory whose owner tells its writes ([`owner_wrote`]), and the pages of
-/// the title's other views that [`wrote`] notes. A title copy at a
-/// submission's steps notes its own pages and is counted by the submission
-/// itself, which knows the range ([`wrote_told`]).
-pub(crate) fn noted() -> u64 {
-    NOTED.load(std::sync::atomic::Ordering::Acquire)
+/// The number of askings made (`ASKED`): a copy's proof records it
+/// ([`crate::shadow`]'s `Proof`), and one of before [`proofs_floor`] is not
+/// used again.
+pub(crate) fn asking_count() -> u64 {
+    ASKED.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// A write was told the journal that no caller names ([`noted`]).
-fn noted_move() {
-    NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+/// Proofs taken before this asking no longer stand: title memory was written
+/// where the journal was not told ([`forget_proofs`]).
+static PROOFS_FROM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The asking from which a proof of a copy's range may stand again
+/// ([`forget_proofs`]).
+pub(crate) fn proofs_floor() -> u64 {
+    PROOFS_FROM.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Title memory was written where the journal was not told — a step of ours
+/// (`crate::host`'s `Step::Run`), a title copy made outside a submission's
+/// asking, or one the title shows elsewhere: no proof taken before this
+/// stands, wherever it was taken, and the ranges are asked about anew.
+///
+/// The other way a proof goes is the journal's own: every write it is told
+/// of is noted under an asking higher than any before it ([`next_asking`]),
+/// so the highest note of a range ([`max_written`]) rises above the proof's
+/// and the proof is not used.
+pub(crate) fn forget_proofs() {
+    let now = next_asking();
+    PROOFS_FROM.fetch_max(now, std::sync::atomic::Ordering::AcqRel);
 }
 
 /// Page ranges `(first, last)` of memory of ours that only its owner writes,
@@ -196,8 +204,6 @@ pub(crate) fn owner_wrote(at: usize, len: usize) {
         j.note(page, parts, now);
     }
     drop(j);
-    // (The owner names no copy: every proof of one is dropped.)
-    noted_move();
 }
 
 /// A title-memory range whose changed pages another subsystem needs to read.
@@ -260,7 +266,7 @@ pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
 /// Level 0: 32,768 × 4 GiB; Level 1: 64 × 64 MiB; Level 2: 1,024 × 64 KiB.
 struct PageEpochs([std::sync::atomic::AtomicPtr<EpochMid>; PageEpochs::L0_LEN]);
 
-type EpochLeaf = [std::sync::atomic::AtomicU64; PageEpochs::L2_LEN];
+type EpochLeaf = [std::sync::atomic::AtomicU64; PageEpochs::L2_LEN + 1];
 type EpochMid = [std::sync::atomic::AtomicPtr<EpochLeaf>; PageEpochs::L1_LEN];
 
 impl PageEpochs {
@@ -299,7 +305,7 @@ impl PageEpochs {
         let slot1 = &mid[l1];
         let mut leaf_ptr = slot1.load(Acquire);
         if leaf_ptr.is_null() {
-            let fresh = Box::into_raw(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Self::L2_LEN]));
+            let fresh = Box::into_raw(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Self::L2_LEN + 1]));
             match slot1.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
                 Ok(_) => leaf_ptr = fresh,
                 Err(existing) => {
@@ -313,6 +319,55 @@ impl PageEpochs {
         // Exclusive `JOURNAL` write lock serializes writers; plain Release store avoids x86 CAS loop.
         let leaf = unsafe { &*leaf_ptr };
         leaf[page & (Self::L2_LEN - 1)].store(now, Release);
+        // (Its highest, for a range that covers all of it: [`Self::max_within`].)
+        leaf[Self::L2_LEN].fetch_max(now, Release);
+    }
+
+    /// The highest write told of in the pages `[first, last)`, read without a
+    /// lock; `None` if they are past the table (nothing can be proved of
+    /// them).
+    ///
+    /// A leaf's highest answers a range that covers the whole leaf, which is
+    /// what a copy of a title arena is: 64 MiB, a leaf, compared whole, one
+    /// load where the walk of its 1,024 pages cost 10-15 us.
+    fn max_within(&self, first: usize, last: usize) -> Option<u64> {
+        use std::sync::atomic::Ordering::Acquire;
+        if last > Self::MAX_PAGES {
+            return None;
+        }
+        let mut most = 0;
+        let mut page = first;
+        while page < last {
+            let l0 = page >> Self::L0_SHIFT;
+            let l0_end = ((l0 + 1) << Self::L0_SHIFT).min(last);
+            let mid_ptr = self.0.get(l0)?.load(Acquire);
+            if mid_ptr.is_null() {
+                page = l0_end;
+                continue;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            while page < l0_end {
+                let leaf_start = (page >> Self::L1_SHIFT) << Self::L1_SHIFT;
+                let upto = (leaf_start + Self::L2_LEN).min(l0_end);
+                let leaf_ptr = mid[(page >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
+                if leaf_ptr.is_null() {
+                    page = upto;
+                    continue;
+                }
+                // SAFETY: non-null and permanently allocated.
+                let leaf = unsafe { &*leaf_ptr };
+                if page == leaf_start && upto == leaf_start + Self::L2_LEN && upto <= last {
+                    most = most.max(leaf[Self::L2_LEN].load(Acquire));
+                } else {
+                    for page in page..upto {
+                        most = most.max(leaf[page & (Self::L2_LEN - 1)].load(Acquire));
+                    }
+                }
+                page = upto;
+            }
+        }
+        Some(most)
     }
 
     fn all_within(&self, first: usize, last: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> bool {
@@ -703,14 +758,10 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     j.ahead_asked = next_asking();
     j.ahead = merged(asked);
     let now = j.ahead_asked;
-    let any = !written.is_empty();
     for (page, parts) in written {
         j.note(page, parts, now);
     }
     drop(j);
-    if any {
-        noted_move();
-    }
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -1057,13 +1108,8 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // part's number that write was older than the copy, and never copied.
     let now = next_asking();
     j.ahead_asked = now;
-    let any = !written.is_empty();
     for (page, parts) in written {
         j.note(page, parts, now);
-    }
-    if any {
-        // (Proofs of other copies do not know of these: they are dropped.)
-        noted_move();
     }
     j.kept = !ahead.is_empty();
     KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
@@ -1110,7 +1156,7 @@ fn wrote_inner(at: usize, len: usize, told: bool) {
         let aliased = !elsewhere(at, len).is_empty();
         drop(j);
         if !told || aliased {
-            noted_move();
+            forget_proofs();
         }
         return;
     }
@@ -1123,16 +1169,12 @@ fn wrote_inner(at: usize, len: usize, told: bool) {
         j.note(page, WHOLE, now);
     }
     let other = elsewhere(at, len);
-    let others_shown = !other.is_empty();
     for (_, others) in other {
         for other in others {
             j.note(other / PAGE, WHOLE, now);
         }
     }
     drop(j);
-    if !told || others_shown {
-        noted_move();
-    }
 }
 
 /// The blocks of `[at, at + len)` whose pages the title shows at other
@@ -1292,8 +1334,6 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         for &(page, parts) in &pages {
             j.note(page, parts, now);
         }
-        // (Proofs of other copies do not know of these: they are dropped.)
-        noted_move();
         (now, of(&j))
     };
     // Noted: what the guards made clean of it is known by its bits from
@@ -1318,6 +1358,15 @@ pub(crate) fn asked_clean(start: usize, end: usize) -> bool {
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     owned(first, last) || ahead_contains(&journal().ahead, first, last)
+}
+
+/// The highest write the journal was told of in `[start, end)` (whole pages),
+/// read without a lock; `None` if it cannot answer for the range. A proof of a
+/// copy's range stands while this is what it was when the proof was taken
+/// ([`forget_proofs`], `crate::shadow`'s `Proof`).
+pub(crate) fn max_written(start: usize, end: usize) -> Option<u64> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    WRITTEN_EPOCHS.max_within(first, last)
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes
@@ -2782,9 +2831,10 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
             }
         }
     }
-    // (Shaders' writes went in: no proof of a copy's holds here, wherever it
-    // was taken — the relay lands between a submission's flushes.)
-    noted_move();
+    // (Shaders' writes went in: what a proof said of those pages is of before
+    // the note above, and the note is above every one taken before it — the
+    // relay lands between a submission's flushes, and the pages hold the
+    // shaders' bytes from here on.)
     // A placed texture there changes with no descriptor written.
     let aliases = elsewhere.into_iter().flat_map(|(_, others)| others).map(|other| (other, BLOCK));
     crate::descriptor::host::remapped_ranges(spans.iter().copied().chain(aliases));

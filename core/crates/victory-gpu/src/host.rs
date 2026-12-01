@@ -11582,7 +11582,6 @@ impl HostList {
                     // With the submission's one asking: the journal learns it,
                     // and the proofs of the copies that hold any of it drop.
                     crate::watch::wrote_told(dst, len);
-                    batch.wrote_told(dst, len);
                     // What the card holds there may be another value although
                     // ours did not change.
                     if send::own() {
@@ -11637,9 +11636,8 @@ impl HostList {
                         _ => {}
                     }
                     // (A place that put its bytes into title memory told the
-                    // journal ([`place::Placed::prepare`]); its range is
-                    // known, and no proof that holds any of it stands.)
-                    batch.wrote_told(p.dst, p.len);
+                    // journal ([`place::Placed::prepare`]), which is what
+                    // drops the proofs that hold any of it.)
                     (started, p.len)
                 }
                 Step::Refresh(shadow, address, len) => {
@@ -11670,7 +11668,7 @@ impl HostList {
                     // proof taken before it stands, and the submission's one
                     // asking ends, so later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
-                        batch.forget_proofs();
+                        crate::watch::forget_proofs();
                         crate::watch::ask_once_end();
                     }
                     #[cfg(feature = "diagnostics")]
@@ -11989,17 +11987,17 @@ fn submit_split_line(frames: f64, cpu: f64) {
     }
 }
 
-/// The proofs a submission's refreshes are answered by, per frame, for the
-/// frame-rate line ([`prove_once`], `VICTORY_PROVE_ONCE`).
+/// The proofs refreshes are answered by, per frame, for the frame-rate line
+/// ([`prove_once`], `VICTORY_PROVE_ONCE`).
 fn proof_line(frames: f64) {
     let [offered, proved, noted, written] = [0, 1, 2, 3].map(|i| PROOFS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if offered <= 0.0 {
         return;
     }
     tracing::info!(
-        "proofs of host copies per frame: {offered:.0} refreshes offered a proof taken earlier in their submission, {proved:.0} told \
+        "proofs of host copies per frame: {offered:.0} refreshes offered a proof of their copy, {proved:.0} told \
          nothing new without asking the journal again ({:.0}% of those offered), {noted:.0} dropped by a write the journal was told of, \
-         {written:.0} by a title write of the submission's (VICTORY_PROVE_ONCE is {})",
+         {written:.0} by a write it was not told of (VICTORY_PROVE_ONCE is {})",
         100.0 * proved / offered,
         if prove_once() { "on" } else { "off" },
     );
@@ -12125,120 +12123,80 @@ mod wide_refresh_tests {
     }
 }
 
-/// One proof taken in a submission: a range of a copy that held nothing new
-/// when it was proved (`Shadow::nothing_new`), the title writes the
-/// submission had told by then ([`Batch::wrote`]'s length), and the
-/// journal's notes count at that moment ([`crate::watch::noted`]).
+/// Whether a proof taken of a copy's range is used at all
+/// (`VICTORY_PROVE_ONCE=0`: every flush sifts its own, as before).
 ///
-/// A later flush's refresh of a range this holds, with neither count moved,
-/// is the same proof: it copies nothing and needs no second asking. A
-/// refresh's proofs were made per (copy, flush) — 6,793 a frame in 37
-/// flushes, 5,721 of them proving nothing would be copied, 12.5–14 ms of the
-/// submitting thread (lane runs A and B, ZOR-723) — and most of a copy's
-/// proofs in a submission are of ranges a proof already holds.
-#[derive(Clone, Copy)]
-struct Proof {
-    from: usize,
-    to: usize,
-    wrote_at: usize,
-    noted: u64,
-}
-
-/// Whether a proof taken in a submission is used again by its later flushes
-/// (`VICTORY_PROVE_ONCE=0`: every flush proves its own, as before).
-///
-/// On by default: it changes nothing of what is copied — an entry is skipped
-/// only where the journal proved the range holds nothing new *and* nothing
-/// the journal was told of has happened since, and where the copy's own gates
-/// (`Shadow::provable`) hold — and a frame's proofs were 12.5–14 ms of the
-/// submitting thread for 5,721 of 6,793 refreshes that copy nothing.
+/// On by default: a proof changes nothing of what is copied — an entry is
+/// skipped only where the journal told the copy's range holds nothing new, the
+/// gates [`crate::shadow::Shadow::provable`] and [`crate::watch::asked_clean`]
+/// hold, and nothing was written where the journal was not told since
+/// ([`crate::watch::forget_proofs`]) — and the ranges it answers are sifted
+/// once instead of once per flush and submission.
 fn prove_once() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PROVE_ONCE").is_none_or(|v| v != "0"))
+    crate::toggled!("VICTORY_PROVE_ONCE")
 }
 
-/// Since the last frame-rate line: refreshes a proof taken earlier in their
-/// submission answered; refreshes offered to one; proofs that no longer held
-/// because the journal was told of a write, and because a title write of the
-/// submission's touched the range.
+/// Since the last frame-rate line: refreshes offered a proof; refreshes a
+/// proof answered; proofs that no longer held because the journal was told of
+/// a write, and because title memory was written where it was not told.
 static PROOFS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// Whether a proof taken earlier in the submission still stands for
-/// `[from, to)` of `shadow` (the caller counts it).
-fn proof_holds(
-    proofs: &ByCopy<Proof>,
-    wrote: &[(usize, usize)],
-    noted: u64,
-    key: usize,
-    shadow: &crate::shadow::Shadow,
-    from: usize,
-    to: usize,
-) -> bool {
-    proof_covers(proofs, wrote, noted, key, from, to)
-        && crate::watch::asked_clean(from, to)
-        && shadow.provable(from, to)
-}
-
-/// The bookkeeping of [`proof_holds`], without the copy: a proof of
-/// `[from, to)` of the copy at `key` stands while the journal's count stands
-/// and no title write the submission told since touches the range.
-fn proof_covers(proofs: &ByCopy<Proof>, wrote: &[(usize, usize)], noted: u64, key: usize, from: usize, to: usize) -> bool {
-    let Some(proof) = proofs.get(&key) else {
-        return false;
+/// Counts a proof that did not answer (`PROOFS`[2], `PROOFS`[3]).
+fn not_proved(gate: crate::shadow::ProofGate) {
+    match gate {
+        crate::shadow::ProofGate::Forgot => PROOFS[3].fetch_add(1, Ordering::Relaxed),
+        crate::shadow::ProofGate::Stale => PROOFS[2].fetch_add(1, Ordering::Relaxed),
+        _ => return,
     };
-    if proof.noted != noted {
-        PROOFS[2].fetch_add(1, Ordering::Relaxed);
-        return false;
-    }
-    if from < proof.from || proof.to < to {
-        return false;
-    }
-    if wrote[proof.wrote_at..].iter().any(|&(a, b)| a < to && from < b) {
-        PROOFS[3].fetch_add(1, Ordering::Relaxed);
-        return false;
-    }
-    true
 }
 
-/// Takes out of `entries` those a proof taken in this submission still
-/// answers: they copy nothing.
-fn take_proved(entries: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>, proofs: &ByCopy<Proof>, wrote: &[(usize, usize)], noted: u64) {
+/// Takes out of `entries` those a proof of their copy still answers: they copy
+/// nothing.
+fn take_proven(entries: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) {
     entries.retain(|(shadow, from, to)| {
         PROOFS[0].fetch_add(1, Ordering::Relaxed);
-        if proof_holds(proofs, wrote, noted, std::sync::Arc::as_ptr(shadow) as usize, shadow, *from, *to) {
+        let gate = shadow.proven(*from, *to);
+        if let crate::shadow::ProofGate::Stands = gate {
             PROOFS[1].fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        not_proved(gate);
         true
     });
 }
 
-/// Notes that `[from, to)` of the copy at `key` was proved to hold nothing
-/// new ([`Proof`]): the submission's later flushes need not ask again.
-fn prove(proofs: &mut ByCopy<Proof>, wrote_len: usize, noted: u64, key: usize, from: usize, to: usize) {
-    use std::collections::hash_map::Entry;
-    let proof = Proof { from, to, wrote_at: wrote_len, noted };
-    match proofs.entry(key) {
-        Entry::Occupied(mut held) => {
-            let had = held.get_mut();
-            if had.noted == noted && had.wrote_at == wrote_len && from <= had.to && had.from <= to {
-                had.from = had.from.min(from);
-                had.to = had.to.max(to);
-            } else {
-                *had = proof;
-            }
-        }
-        Entry::Vacant(place) => {
-            place.insert(proof);
-        }
+/// The span of the copy at `key` in this submission ([`Batch::spans`]), or
+/// `(from, to)` where the submission refreshes nothing else of it.
+fn span_of(
+    spans_at: &ByCopy<usize>,
+    spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+    key: usize,
+    from: usize,
+    to: usize,
+) -> (usize, usize) {
+    match spans_at.get(&key).and_then(|at| spans.get(*at)) {
+        Some((_, at, end)) if *at <= from && to <= *end => (*at, *end),
+        _ => (from, to),
     }
 }
 
-/// [`prove`] of each `(copy, from, to)` a sift told holds nothing new.
-fn prove_all(proofs: &mut ByCopy<Proof>, wrote_len: usize, noted: u64, clean: Vec<(usize, usize, usize)>) {
-    for (key, from, to) in clean {
-        prove(proofs, wrote_len, noted, key, from, to);
+/// Whether `[from, to)` of `shadow` holds nothing new, asked of the journal
+/// once for the copy's whole span in this submission ([`span_of`]): the proof
+/// it leaves covers every later flush's range of the copy, this submission's
+/// and the ones after it ([`crate::shadow::Shadow::proven`]).
+fn sift_prove(
+    spans_at: &ByCopy<usize>,
+    spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    from: usize,
+    to: usize,
+) -> bool {
+    let (from, to) = span_of(spans_at, spans, std::sync::Arc::as_ptr(shadow) as usize, from, to);
+    if !shadow.nothing_new(from, to - from) {
+        return false;
     }
+    shadow.prove_clean(from, to);
+    true
 }
 
 /// A submission's refreshes not done yet, merged per buffer copy into the
@@ -12294,20 +12252,6 @@ struct Batch {
     gpu_writes_seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     declared: Vec<Declared>,
     declared_at: ByCopy<usize>,
-    /// Proofs made in this submission, per copy (by address, [`Proof`]): a
-    /// later flush's range one of them holds copies nothing, without asking
-    /// the journal again.
-    proofs: ByCopy<Proof>,
-    /// The title writes this submission told ([`crate::watch::wrote_told`]),
-    /// in the order they came, joined where they touch: a proof taken before
-    /// one of them that overlaps its range no longer stands.
-    wrote: Vec<(usize, usize)>,
-    /// The length of `wrote` when the last proof was taken: what a proof
-    /// after it may have joined into is appended to, never merged, so every
-    /// write after a proof's checkpoint is an entry of its own (a proof scans
-    /// from its checkpoint on, and a write joined into an entry before it
-    /// would be one it never sees).
-    wrote_proved: usize,
 }
 
 thread_local! {
@@ -12359,18 +12303,20 @@ fn front_sift() -> bool {
 }
 
 /// [`front_sift`]: the spans that may copy something, in their order. Those
-/// told to hold nothing new go to `clean`, for the submission's proofs.
-fn sift_front(
-    spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
-    clean: &mut Vec<(usize, usize, usize)>,
-) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+/// the journal tells hold nothing new leave a proof of their copy.
+fn sift_front(spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     use std::sync::atomic::AtomicBool;
     let spans = std::sync::Arc::new(spans);
     let keep: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..spans.len()).map(|_| AtomicBool::new(false)).collect());
     let (s, k) = (spans.clone(), keep.clone());
+    let prove = prove_once();
     crate::shadow::wide_each(spans.len(), move |i| {
         let (shadow, from, to) = &s[i];
-        if !shadow.nothing_new(*from, *to - *from) {
+        if shadow.nothing_new(*from, *to - *from) {
+            if prove {
+                shadow.prove_clean(*from, *to);
+            }
+        } else {
             k[i].store(true, Ordering::Relaxed);
         }
     });
@@ -12379,8 +12325,6 @@ fn sift_front(
     for ((shadow, from, to), keep) in spans.into_iter().zip(keep.iter()) {
         if keep.load(Ordering::Relaxed) {
             left.push((shadow, from, to));
-        } else {
-            clean.push((std::sync::Arc::as_ptr(&shadow) as usize, from, to));
         }
     }
     FLUSHES[2].fetch_add((keep.len() - left.len()) as u64, Ordering::Relaxed);
@@ -12647,9 +12591,6 @@ impl Batch {
         self.gpu_writes_seen.clear();
         self.declared.clear();
         self.declared_at.clear();
-        self.proofs.clear();
-        self.wrote.clear();
-        self.wrote_proved = 0;
         SPARE_BATCH.set(Some(self));
     }
 
@@ -12716,42 +12657,6 @@ impl Batch {
         stale_of(self.spans.iter().filter(|s| s.0.writes_pending()).cloned().collect())
     }
 
-    /// The title wrote `[at, at + len)` at a step of this submission
-    /// ([`crate::watch::wrote_told`]): no proof taken before it that the
-    /// range touches stands.
-    fn wrote_told(&mut self, at: usize, len: usize) {
-        if len == 0 {
-            return;
-        }
-        let end = at.saturating_add(len);
-        // (An entry a proof was taken after may not grow: the proof scans from
-        // its checkpoint on, and would not see what joined into it.)
-        let joinable = self.wrote.len() > self.wrote_proved;
-        match self.wrote.last_mut() {
-            Some(last) if joinable && at <= last.1 && last.0 <= end => {
-                last.0 = last.0.min(at);
-                last.1 = last.1.max(end);
-            }
-            _ => self.wrote.push((at, end)),
-        }
-    }
-
-    /// No proof taken in this submission stands any more: a step of ours ran
-    /// and wrote title memory, where is not known (`Step::Run`).
-    fn forget_proofs(&mut self) {
-        self.proofs.clear();
-        self.wrote.clear();
-        self.wrote_proved = 0;
-    }
-
-    /// [`prove`] of what a sift told holds nothing new, with `noted` its
-    /// journal's count.
-    fn prove_clean(&mut self, noted: u64, clean: Vec<(usize, usize, usize)>) {
-        let at = self.wrote.len();
-        prove_all(&mut self.proofs, at, noted, clean);
-        self.wrote_proved = at;
-    }
-
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -12790,18 +12695,22 @@ impl Batch {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
         let started = std::time::Instant::now();
-        let noted = crate::watch::noted();
         let light = crate::watch::light();
-        PROOFS[0].fetch_add(1, Ordering::Relaxed);
-        if prove_once() && light && proof_holds(&self.proofs, &self.wrote, noted, std::sync::Arc::as_ptr(&shadow) as usize, &shadow, from, to) {
-            PROOFS[1].fetch_add(1, Ordering::Relaxed);
-        } else if light && shadow.nothing_new(from, to - from) {
-            if prove_once() {
-                let at = self.wrote.len();
-                prove(&mut self.proofs, at, noted, std::sync::Arc::as_ptr(&shadow) as usize, from, to);
-                self.wrote_proved = at;
+        let (spans_at, spans) = (&self.spans_at, &self.spans);
+        let proved = prove_once() && light && {
+            PROOFS[0].fetch_add(1, Ordering::Relaxed);
+            let gate = shadow.proven(from, to);
+            if let crate::shadow::ProofGate::Stands = gate {
+                PROOFS[1].fetch_add(1, Ordering::Relaxed);
+                true
+            } else {
+                not_proved(gate);
+                false
             }
-        } else {
+        };
+        // (A proof of this copy covers what this flush asked; the sift, when it
+        // is clean, leaves one for the flushes after this.)
+        if !proved && !(light && sift_prove(spans_at, spans, &shadow, from, to)) {
             Self::update(&shadow, from, to);
         }
         let ns = started.elapsed().as_nanos() as u64;
@@ -12895,15 +12804,13 @@ impl Batch {
         let mut lap = std::time::Instant::now();
         // Very many are sifted on all threads with `VICTORY_FRONT_SIFT`.
         const FEW: usize = 256;
-        let noted = crate::watch::noted();
-        // What a proof taken earlier in this submission answers is out before
-        // anything is asked or woken: it copies nothing.
+        // What a proof taken earlier answers is out before anything is asked
+        // or woken: it copies nothing.
         if prove_once() {
-            take_proved(&mut spans, &self.proofs, &self.wrote, noted);
+            take_proven(&mut spans);
         }
-        let mut clean: Vec<(usize, usize, usize)> = Vec::new();
         if front_sift() && !batch && spans.len() > FEW {
-            spans = sift_front(spans, &mut clean);
+            spans = sift_front(spans);
         } else {
             let all = spans.len();
             let prove = prove_once();
@@ -12912,7 +12819,7 @@ impl Batch {
                 spans.retain(|(shadow, from, to)| {
                     let nothing = same.next().unwrap_or(false);
                     if nothing && prove {
-                        clean.push((std::sync::Arc::as_ptr(shadow) as usize, *from, *to));
+                        shadow.prove_clean(*from, *to);
                     }
                     !nothing
                 });
@@ -12920,7 +12827,7 @@ impl Batch {
                 spans.retain(|(shadow, from, to)| {
                     let nothing = shadow.nothing_new(*from, *to - *from);
                     if nothing && prove {
-                        clean.push((std::sync::Arc::as_ptr(shadow) as usize, *from, *to));
+                        shadow.prove_clean(*from, *to);
                     }
                     !nothing
                 });
@@ -12929,9 +12836,6 @@ impl Batch {
             if skipped != 0 {
                 FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
             }
-        }
-        if prove_once() && !clean.is_empty() {
-            self.prove_clean(noted, clean);
         }
         if spans.is_empty() && due.is_empty() {
             SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -13010,25 +12914,23 @@ impl Batch {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
         let started = std::time::Instant::now();
-        // What a proof taken earlier in this submission answers copies
-        // nothing; what the sift tells holds nothing new is proved for the
-        // submission's later flushes.
-        let noted = crate::watch::noted();
-        if prove_once() && crate::watch::light() {
-            take_proved(&mut due, &self.proofs, &self.wrote, noted);
+        // What a proof answers copies nothing; what the sift tells holds
+        // nothing new is proved for the later flushes, of this submission and
+        // of the ones after it.
+        let light = crate::watch::light();
+        let (spans_at, spans) = (&self.spans_at, &self.spans);
+        if prove_once() && light {
+            take_proven(&mut due);
         }
-        let prove = prove_once() && crate::watch::light();
-        let mut clean: Vec<(usize, usize, usize)> = Vec::new();
+        let prove = prove_once() && light;
         due.retain(|(shadow, from, to)| {
-            let nothing = shadow.nothing_new(*from, *to - *from);
-            if nothing && prove {
-                clean.push((std::sync::Arc::as_ptr(shadow) as usize, *from, *to));
-            }
+            let nothing = if prove {
+                sift_prove(spans_at, spans, shadow, *from, *to)
+            } else {
+                shadow.nothing_new(*from, *to - *from)
+            };
             !nothing
         });
-        if !clean.is_empty() {
-            self.prove_clean(noted, clean);
-        }
         if due.is_empty() {
             let ns = started.elapsed().as_nanos() as u64;
             SPLIT[6].fetch_add(ns, Ordering::Relaxed);
@@ -13118,16 +13020,12 @@ impl Batch {
         let light = crate::watch::light();
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
-        let noted = crate::watch::noted();
-        // What a proof taken earlier in this submission already answers is
-        // out before anything is asked: it copies nothing, and it is the same
-        // range.
+        // What a proof of the copy already answers is out before anything is
+        // asked: it copies nothing.
         if prove_once() && light {
-            take_proved(&mut self.refreshes, &self.proofs, &self.wrote, noted);
+            take_proven(&mut self.refreshes);
         }
-        // What the sift below tells holds nothing new, for the proofs of this
-        // submission's later flushes.
-        let mut clean: Vec<(usize, usize, usize)> = Vec::new();
+        let (spans_at, spans) = (&self.spans_at, &self.spans);
         if light && (self.refreshes.len() <= FEW || batch) {
             let started = std::time::Instant::now();
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
@@ -13138,16 +13036,18 @@ impl Batch {
                 self.refreshes.retain(|(shadow, from, to)| {
                     let nothing = same.next().unwrap_or(false);
                     if nothing && prove {
-                        clean.push((std::sync::Arc::as_ptr(shadow) as usize, *from, *to));
+                        let (from, to) = span_of(spans_at, spans, std::sync::Arc::as_ptr(shadow) as usize, *from, *to);
+                        shadow.prove_clean(from, to);
                     }
                     !nothing
                 });
             } else {
                 self.refreshes.retain(|(shadow, from, to)| {
-                    let nothing = shadow.nothing_new(*from, *to - *from);
-                    if nothing && prove {
-                        clean.push((std::sync::Arc::as_ptr(shadow) as usize, *from, *to));
-                    }
+                    let nothing = if prove {
+                        sift_prove(spans_at, spans, shadow, *from, *to)
+                    } else {
+                        shadow.nothing_new(*from, *to - *from)
+                    };
                     !nothing
                 });
             }
@@ -13160,7 +13060,7 @@ impl Batch {
         let sifted = many && flush_sift();
         if sifted {
             let started = std::time::Instant::now();
-            self.refreshes = sift_refreshes(std::mem::take(&mut self.refreshes), &mut clean);
+            self.refreshes = sift_refreshes(std::mem::take(&mut self.refreshes));
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if many {
@@ -13198,9 +13098,8 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let check_noop = self.refreshes.len() > FEW && !sifted && !batch;
-                // (What the threads tell holds nothing new is proved for the
-                // later flushes: each chunk's are noted as it goes.)
-                let proved: std::sync::Mutex<Vec<(usize, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+                // (What a thread tells holds nothing new is proved for the
+                // later flushes: each one's as it goes.)
                 let record = prove_once() && check_noop;
                 crate::shadow::wide_each_scoped(self.refreshes.len(), if check_noop { 8 } else { 1 }, &|lo, hi| {
                     let mut noops = 0u64;
@@ -13208,11 +13107,7 @@ impl Batch {
                         if check_noop && shadow.nothing_new(*from, *to - *from) {
                             noops += 1;
                             if record {
-                                proved.lock().unwrap_or_else(|e| e.into_inner()).push((
-                                    std::sync::Arc::as_ptr(shadow) as usize,
-                                    *from,
-                                    *to,
-                                ));
+                                shadow.prove_clean(*from, *to);
                             }
                             continue;
                         }
@@ -13222,7 +13117,6 @@ impl Batch {
                         FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
                     }
                 });
-                clean.extend(proved.into_inner().unwrap_or_else(|e| e.into_inner()));
                 self.refreshes.clear();
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
@@ -13242,9 +13136,6 @@ impl Batch {
         if many {
             AMONG[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        if prove_once() && !clean.is_empty() {
-            self.prove_clean(noted, clean);
-        }
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -13262,18 +13153,20 @@ fn flush_sift() -> bool {
 }
 
 /// [`flush_sift`]: the refreshes that may copy something, in their order.
-/// Those told to hold nothing new go to `clean`, for the submission's proofs.
-fn sift_refreshes(
-    refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
-    clean: &mut Vec<(usize, usize, usize)>,
-) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+/// Those the journal tells hold nothing new leave a proof of their copy.
+fn sift_refreshes(refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     use std::sync::atomic::AtomicBool;
     let refreshes = std::sync::Arc::new(refreshes);
     let keep: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..refreshes.len()).map(|_| AtomicBool::new(false)).collect());
     let (r, k) = (refreshes.clone(), keep.clone());
+    let prove = prove_once();
     crate::shadow::wide_each(refreshes.len(), move |i| {
         let (shadow, from, to) = &r[i];
-        if !shadow.nothing_new(*from, *to - *from) {
+        if shadow.nothing_new(*from, *to - *from) {
+            if prove {
+                shadow.prove_clean(*from, *to);
+            }
+        } else {
             k[i].store(true, Ordering::Relaxed);
         }
     });
@@ -13282,8 +13175,6 @@ fn sift_refreshes(
     for ((shadow, from, to), keep) in refreshes.into_iter().zip(keep.iter()) {
         if keep.load(Ordering::Relaxed) {
             left.push((shadow, from, to));
-        } else {
-            clean.push((std::sync::Arc::as_ptr(&shadow) as usize, from, to));
         }
     }
     FLUSHES[2].fetch_add((keep.len() - left.len()) as u64, Ordering::Relaxed);
@@ -17054,35 +16945,46 @@ mod refresh_tests {
         crate::watch::ask_once_end();
     }
 
-    /// A proof taken in a submission stands for the ranges it holds while the
-    /// journal's count stands and no title write the submission told since
-    /// touches the range (`VICTORY_PROVE_ONCE`): a later flush's refresh of
-    /// the same range copies nothing, and one a title write touched copies.
+    /// A proof taken of a copy stands for the ranges it holds while the
+    /// journal was told of no write in them, and while no step of ours wrote
+    /// where it was not told (`VICTORY_PROVE_ONCE`): a later refresh of a
+    /// range inside it copies nothing, one that reaches outside it is sifted,
+    /// and one the journal was told of a write in copies again.
     #[test]
-    fn a_proof_stands_until_a_title_write_touches_its_range() {
-        use super::{proof_covers, prove};
-        let mut batch = Batch::default();
-        prove(&mut batch.proofs, 0, 11, 0x1000, 0x2000, 0x3000);
-        let stands = |batch: &Batch, from: u64, to: u64| proof_covers(&batch.proofs, &batch.wrote, 11, 0x1000, from as usize, to as usize);
-        assert!(stands(&batch, 0x2000, 0x3000), "the range itself");
-        assert!(stands(&batch, 0x2400, 0x2800), "a range inside it");
-        assert!(!stands(&batch, 0x1f00, 0x2800), "a range that reaches outside it");
-        assert!(!proof_covers(&batch.proofs, &batch.wrote, 12, 0x1000, 0x2000, 0x3000), "a write the journal was told of");
-        assert!(!proof_covers(&batch.proofs, &batch.wrote, 11, 0x2000, 0x2000, 0x3000), "another copy");
-        // Two proofs of one copy at the same counts hold both their ranges.
-        prove(&mut batch.proofs, 0, 11, 0x1000, 0x3000, 0x4000);
-        assert!(stands(&batch, 0x2000, 0x4000), "the hull of the two");
-        // A title write the submission told of drops the proofs it touches.
-        batch.wrote_told(0x2600, 0x100);
-        assert!(!stands(&batch, 0x2400, 0x2800), "a range a title write touched");
-        assert!(stands(&batch, 0x2000, 0x2400), "a range before the write");
-        assert!(stands(&batch, 0x3000, 0x3380), "a range after it");
+    fn a_proof_stands_until_the_journal_is_told_of_a_write_in_it() {
+        use crate::shadow::ProofGate;
+        let _one = one_submission();
+        const LEN: usize = 6 * PAGE;
+        let at = title(LEN, false);
+        let data = memory(LEN);
+        let shadow = Shadow::unbacked(at as u64, data, LEN as u64, false);
+        let (from, to) = (at + PAGE, at + 4 * PAGE);
+        // (A copy is watched once it has asked about its memory.)
+        shadow.update(from, to - from);
+        crate::watch::ask_once(&[(from, to)]);
+        let stands = |from: usize, to: usize| matches!(shadow.proven(from, to), ProofGate::Stands);
+        assert!(matches!(shadow.proven(from, to), ProofGate::None), "no proof taken yet");
+        shadow.prove_clean(from, to);
+        assert!(stands(from, to), "the range itself");
+        assert!(stands(from + PAGE, to - PAGE), "a range inside it");
+        assert!(!stands(from - PAGE, to), "a range that reaches outside it");
+        // The title writes a page of the inner range, and the submission
+        // tells the journal of it.
+        // SAFETY: title memory of the test's own, written by this thread.
+        unsafe { ((from + PAGE + 64) as *mut u8).write_volatile(7) };
+        crate::watch::wrote_told(from + PAGE, 4096);
+        assert!(!stands(from + PAGE, to - PAGE), "a range the journal was told of a write in");
+        assert!(stands(from, from + PAGE), "a range it was not told of a write in");
         // Proved again after the write, it stands again.
-        prove(&mut batch.proofs, batch.wrote.len(), 11, 0x1000, 0x2400, 0x2800);
-        assert!(stands(&batch, 0x2400, 0x2800), "proved again after the write");
-        // A proof made before a write is not held by one made after it.
-        prove(&mut batch.proofs, 0, 11, 0x5000, 0x2500, 0x2800);
-        assert!(!proof_covers(&batch.proofs, &batch.wrote, 11, 0x5000, 0x2500, 0x2800), "a proof of before the write");
+        shadow.prove_clean(from, to);
+        assert!(stands(from + PAGE, to - PAGE), "proved again after the write");
+        // A step of ours wrote title memory where the journal was not told:
+        // no proof taken before it stands, whichever range it holds.
+        crate::watch::forget_proofs();
+        assert!(!stands(from, to), "a proof taken before a step of ours wrote");
+        shadow.prove_clean(from, to);
+        assert!(stands(from, to), "a proof taken after it");
+        crate::watch::ask_once_end();
     }
 
     /// The same range refreshed in flush after flush, as the heap's buffer
@@ -17112,7 +17014,6 @@ mod refresh_tests {
                     unsafe { ((from + i) as *mut u8).write_volatile((round as u8).wrapping_mul(37).wrapping_add(i as u8)) };
                 }
                 crate::watch::wrote_told(from, 4096);
-                batch.wrote_told(from, 4096);
             }
             let hits = PROOFS[1].load(std::sync::atomic::Ordering::Relaxed);
             batch.add(&shadow, from, len);

@@ -24,6 +24,31 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+/// A range of a title buffer's copy the journal told holds nothing new, the
+/// highest write it was told of in it, and the asking that proof was taken at
+/// ([`Shadow::prove_clean`]). `to == 0` covers nothing.
+#[derive(Clone, Copy, Default)]
+struct Proof {
+    from: usize,
+    to: usize,
+    epoch: u64,
+    taken_at: u64,
+}
+
+/// What a copy's proof says of a refresh of a range ([`Shadow::proven`]).
+pub(crate) enum ProofGate {
+    /// No proof covers the range, or one of the gates a proof is made behind
+    /// no longer holds: the range is sifted as before.
+    None,
+    /// A proof covered it and the journal was told of a write in it since.
+    Stale,
+    /// A proof covered it and was taken before title memory was written where
+    /// the journal was not told ([`crate::watch::forget_proofs`]).
+    Forgot,
+    /// It copies nothing.
+    Stands,
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -52,6 +77,11 @@ pub(crate) struct Shadow {
     /// `copy_lock`, read lock-free via SeqLock (`ranged_seq`).
     ranged_seq: AtomicU64,
     ranged: [(AtomicUsize, AtomicUsize, AtomicU64); 2],
+    /// A range of the copy the journal told holds nothing new, kept across
+    /// submissions ([`Shadow::prove_clean`]): a later refresh of a range it
+    /// covers copies nothing while nothing was told of since. Written by
+    /// whichever thread sifted the copy, read by the flushes before they sift.
+    proof: Mutex<Proof>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -5267,6 +5297,7 @@ impl Shadow {
             copied: (0..pages as usize).map(|_| AtomicU64::new(0)).collect(),
             ranged_seq: AtomicU64::new(0),
             ranged: [const { (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)) }; 2],
+            proof: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
@@ -6189,6 +6220,60 @@ impl Shadow {
             }
             Ok(Some((runs, bytes)))
         })
+    }
+
+    /// Whether a proof taken of this copy answers a refresh of `[address,
+    /// address + len)` ([`Shadow::proven`]).
+    ///
+    /// The proof says the copy held what the title had as of the highest
+    /// write the journal had been told of in the range it covers — so a
+    /// refresh of a range inside it copies nothing while that highest has not
+    /// risen. It rises with every write the journal is told of
+    /// ([`crate::watch::max_written`]), and `VICTORY_PROOF`'s floor rises
+    /// where one was written and not told ([`crate::watch::forget_proofs`]).
+    pub(crate) fn prove_clean(&self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let Some(epoch) = crate::watch::max_written(from, to) else {
+            // (Past the table the journal keeps: nothing can be said of it.)
+            return;
+        };
+        let proof = Proof { from, to, epoch, taken_at: crate::watch::asking_count() };
+        *self.proof.lock().unwrap_or_else(|e| e.into_inner()) = proof;
+    }
+
+    /// Whether a proof of this copy stands for `[address, address + len)`
+    /// ([`Shadow::prove_clean`]), and why not where it does not.
+    pub(crate) fn proven(&self, address: usize, len: usize) -> ProofGate {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return ProofGate::None;
+        }
+        // The gates the sift itself puts before the journal: a copy placed in
+        // title memory reads it itself, and one a submission's shaders may be
+        // writing has ranges older than the copy.
+        if !self.provable(from, to) {
+            return ProofGate::None;
+        }
+        let proof = *self.proof.lock().unwrap_or_else(|e| e.into_inner());
+        if from < proof.from || proof.to < to {
+            return ProofGate::None;
+        }
+        if proof.taken_at < crate::watch::proofs_floor() {
+            return ProofGate::Forgot;
+        }
+        // The journal must still answer for the range: a fault of the title's
+        // clears what a proof said of those blocks without telling it.
+        if !crate::watch::asked_clean(from, to) {
+            return ProofGate::None;
+        }
+        match crate::watch::max_written(from, to) {
+            Some(most) if most <= proof.epoch => ProofGate::Stands,
+            Some(_) => ProofGate::Stale,
+            None => ProofGate::None,
+        }
     }
 
     /// At submission: copies what changed of `[address, address + len)`
