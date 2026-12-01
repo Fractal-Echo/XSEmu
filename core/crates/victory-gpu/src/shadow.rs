@@ -5307,6 +5307,13 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Whether the guards, not the kernel, answered for the copy's memory
+    /// when it was last asked about (view memory): a flush guards those
+    /// together ([`crate::watch::guard_flush`]).
+    pub(crate) fn guarded_copy(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == GUARDED
+    }
+
     /// Whether a submission asks the kernel about the copy's ranges ahead:
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
