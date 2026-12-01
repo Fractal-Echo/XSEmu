@@ -5455,11 +5455,21 @@ impl Shadow {
     /// another. A copy written in [`PROBATION`] frames running, no page of it
     /// in the air, is [`PROVEN`] if no shader writes it; a record is on
     /// probation again after [`RECORD_EXPIRY`].
-    fn judge(&self, bytes: usize, written: &[(usize, u64)]) {
+    /// `parts` are the written pages' 4 KiB parts (`crate::watch::parts_written`) and `[from,
+    /// to)` the refreshed range, for the bytes of the pages in the air.
+    fn judge(&self, bytes: usize, written: &[(usize, u64)], parts: &[u16], from: usize, to: usize) {
         let completed = crate::host::host().map_or(0, |h| h.completed_fence());
         let base = self.start as usize / PAGE;
         let reader = |page: usize| self.readers.get(page.wrapping_sub(base)).map_or(0, |r| r.load(Ordering::Relaxed));
-        let in_air = pages_in_air(written, reader, completed);
+        let (mut air, mut air_parts) = (Vec::new(), Vec::new());
+        for (&page, &mask) in written.iter().zip(parts) {
+            if pages_in_air(&[page], reader, completed) != 0 {
+                air.push(page);
+                // (A page the journal has no parts for was copied whole.)
+                air_parts.push(if mask == 0 { u16::MAX } else { mask });
+            }
+        }
+        let in_air = air.len();
         // The rule before pages had readers of their own: the copy's last reader, any page.
         let copy_in_air = pages_in_air(&[(0, 0)], |_| self.read_by.load(Ordering::Relaxed), completed) != 0;
         // (One count a frame, however many of its refreshes copy; a frame missed starts it again.)
@@ -5494,7 +5504,7 @@ impl Shadow {
         // The pages in the air are the records' own. The rest were written where no reader was
         // on the card: records only by the copy-wide rule while another part of the copy was
         // being read, or only because the copy is a record from before.
-        let own = bytes * in_air as u64 / written.len().max(1) as u64;
+        let own = (written_in(&air, &air_parts, from, to) as u64).min(bytes);
         let rest = bytes - own;
         JUDGED[0].fetch_add(own, Ordering::Relaxed);
         let class = match fate {
@@ -6933,7 +6943,7 @@ impl Shadow {
         WRITTEN[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
         let bytes = self.take_all(runs);
         if !again_at.is_empty() && crate::inplace::direct() {
-            self.judge(bytes, &again_at);
+            self.judge(bytes, &again_at, &parts, from, to);
         }
         // A page taken before is marked copied only when every part the
         // journal reported written of it was copied: a part written after
