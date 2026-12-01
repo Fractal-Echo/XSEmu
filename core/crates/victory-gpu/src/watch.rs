@@ -93,7 +93,11 @@ pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
 }
 
 /// Numbers the askings; 0 is "never". Counted up with the journal held
-/// (shared will do: what notes an answer holds it alone).
+/// (shared will do: what notes an answer holds it alone). 13 and 14 are the
+/// [`writes`] a journal answer settled — the submission's asking ahead, and
+/// memory known by its owner or its bits — and 15 the ones that had to ask
+/// the kernel (ZOR-723: ~800 plans a frame paid 34.61 ms of thread time in
+/// [`writes`], so how many of those are kernel asks is the next lever).
 static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn next_asking() -> u64 {
@@ -1164,15 +1168,18 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
+        tally(13, 1);
         return Some(known);
     }
     // Memory of ours whose owner tells its writes: the journal has them.
     if owned(first, last) {
+        tally(14, 1);
         let j = journal();
         return Some((next_asking(), of(&j)));
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
+        tally(14, 1);
         #[cfg(feature = "diagnostics")]
         {
             tally(2, 1);
@@ -1188,6 +1195,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         return Some(known);
     }
     let mut guards_asked = false;
+    // Asked of the kernel: the answer the journal did not have.
+    tally(15, 1);
     // (View memory read-only by our hand: the kernel would refuse.)
     let refused = guarded && light() && PROTECTED.any(first, last);
     let pages = match if refused { None } else { kernel_written(first, last) } {
@@ -2204,16 +2213,23 @@ fn published(start: usize, end: usize) -> bool {
 /// about holes; kernel askings refused; nanoseconds in kernel askings; the
 /// 4 KiB pages they found written.
 #[cfg(feature = "diagnostics")]
-static ASKS: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+static ASKS: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
-#[cfg(feature = "diagnostics")]
+/// A no-op without the `diagnostics` feature: the figures are only printed
+/// with it, and the calls that count them stay in the code beside what they
+/// count.
 fn tally(what: usize, n: u64) {
+    #[cfg(feature = "diagnostics")]
     ASKS[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = (what, n);
+    }
 }
 
 /// [`ASKS`], taken.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn asks() -> [u64; 13] {
+pub(crate) fn asks() -> [u64; 16] {
     std::array::from_fn(|i| ASKS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 

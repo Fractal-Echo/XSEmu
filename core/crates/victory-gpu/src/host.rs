@@ -12022,6 +12022,33 @@ fn copies_line(refreshes_ms: f64, frames: f64) {
     );
 }
 
+/// One asking for the refreshes of a flush, before any of them plans
+/// (`VICTORY_ASK_FLUSH`, through `toggled!`: on unless exactly `"0"`).
+///
+/// The default path asks the kernel about a copy's pages as it plans that
+/// copy, so a flush of hundreds of refreshes is hundreds of kernel askings —
+/// a call that resets written pages costs 30-70 microseconds whatever the
+/// range (run 52: ~800 plans a frame paid 34.61 ms of thread time in
+/// [`crate::watch::writes`], against 1.95 ms in the plans themselves).
+/// [`crate::watch::ask_more`] asks over the ranges that lie close together,
+/// once, and notes the answer in the journal: every plan's `writes` is then
+/// answered from it.
+///
+/// Only while a submission's asking stands ([`crate::watch::is_kept`]): this
+/// extends that asking with what it does not hold ([`crate::watch::ask_more`]
+/// is the call for exactly that), and never starts one outside a submission,
+/// where the per-copy `writes` remains the only asking.
+fn ask_flush(ranges: impl Iterator<Item = (usize, usize)>) {
+    if !crate::toggled!("VICTORY_ASK_FLUSH") || !crate::watch::is_kept() {
+        return;
+    }
+    let ranges: Vec<(usize, usize)> = ranges.collect();
+    if ranges.len() < 2 {
+        return;
+    }
+    crate::watch::ask_more(&ranges);
+}
+
 /// More of the preparing, per frame, for the frame-rate line (diagnostics).
 #[cfg(feature = "diagnostics")]
 fn split_line(frames: f64) {
@@ -12050,7 +12077,8 @@ fn split_line(frames: f64) {
          written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
          bits, {:.0} by the guards whole, {:.0} block by block; {:.0} blocks made read-only, {:.0} opened by ourselves; {:.1} ms \
          waiting for the guards, {:.1} ms changing protections; pages taken for the card: {:.1} MB compared, {:.1} MB of them \
-         as they were, {:.1} MB to go up in {:.0} runs (VICTORY_SEND_CHANGED)",
+         as they were, {:.1} MB to go up in {:.0} runs (VICTORY_SEND_CHANGED); of the write-watch questions, {:.0} answered from the \
+         submission's asking, {:.0} from the owner or the bits, {:.0} asked of the kernel (VICTORY_ASK_FLUSH is {})",
         a[0],
         a[1] / 1024.0,
         a[11] / 1e6,
@@ -12068,6 +12096,10 @@ fn split_line(frames: f64) {
         s[1] / 1048576.0,
         s[2] / 1048576.0,
         s[3],
+        a[13],
+        a[14],
+        a[15],
+        if crate::toggled!("VICTORY_ASK_FLUSH") { "on" } else { "off" },
     );
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
@@ -12834,6 +12866,7 @@ impl Batch {
         }
         let before = PREPARING[0].load(Ordering::Relaxed);
         let copy_began = std::time::Instant::now();
+        ask_flush(due.iter().map(|r| (r.1, r.2)));
         crate::shadow::wide_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
             Self::update(shadow, *from, *to);
@@ -12972,6 +13005,10 @@ impl Batch {
             lap = std::time::Instant::now();
         }
         let copy_began = std::time::Instant::now();
+        // One asking for the flush's copies, before any of them plans: the
+        // kernel is asked once over the ranges that lie close together
+        // instead of once a copy ([`ask_flush`]).
+        ask_flush(self.refreshes.iter().map(|r| (r.1, r.2)));
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
