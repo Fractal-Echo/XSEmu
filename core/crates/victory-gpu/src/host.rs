@@ -12813,18 +12813,29 @@ impl Batch {
         let ahead_snap = &self.ahead_snap;
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         let copy_began = std::time::Instant::now();
-        // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
-        crate::shadow::wide_each_scoped(spans.len() + due.len(), 1, &|lo, hi| {
-            for i in lo..hi {
-                // The textures first: they are the longer pieces.
-                let Some(i) = i.checked_sub(due.len()) else {
-                    due[i].refresh();
-                    continue;
-                };
-                let (shadow, from, to) = &spans[i];
-                Self::update(shadow, *from, *to);
-            }
-        });
+        if crate::toggled!("VICTORY_COPY_SPREAD") && !spans.is_empty() {
+            // The textures first, one to a thread, then every copy of the
+            // spans in one dispatch ([`Batch::spread_copies`]).
+            crate::shadow::wide_each_scoped(due.len(), 1, &|lo, hi| {
+                for staging in &due[lo..hi] {
+                    staging.refresh();
+                }
+            });
+            self.spread_copies(&spans);
+        } else {
+            // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
+            crate::shadow::wide_each_scoped(spans.len() + due.len(), 1, &|lo, hi| {
+                for i in lo..hi {
+                    // The textures first: they are the longer pieces.
+                    let Some(i) = i.checked_sub(due.len()) else {
+                        due[i].refresh();
+                        continue;
+                    };
+                    let (shadow, from, to) = &spans[i];
+                    Self::update(shadow, *from, *to);
+                }
+            });
+        }
         REFRESH[1].fetch_add(copy_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         FRONT[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if ahead {
@@ -12878,10 +12889,14 @@ impl Batch {
         }
         let before = PREPARING[0].load(Ordering::Relaxed);
         let copy_began = std::time::Instant::now();
-        crate::shadow::wide_each(due.len(), move |i| {
-            let (shadow, from, to) = &due[i];
-            Self::update(shadow, *from, *to);
-        });
+        if crate::toggled!("VICTORY_COPY_SPREAD") {
+            self.spread_copies(&due);
+        } else {
+            crate::shadow::wide_each(due.len(), move |i| {
+                let (shadow, from, to) = &due[i];
+                Self::update(shadow, *from, *to);
+            });
+        }
         REFRESH[1].fetch_add(copy_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
@@ -12937,43 +12952,52 @@ impl Batch {
         PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
     }
 
-    /// Every copy of the flush in one dispatch (`VICTORY_COPY_SPREAD`, on
-    /// unless `0`): the refreshes planned here — the sift's answer, the runs,
-    /// the 4 KiB parts — then all of their runs copied on every thread the
-    /// machine has and on this one, the byte-heavy ones first, and the pages'
+    /// Every copy of `entries` in one dispatch (`VICTORY_COPY_SPREAD`, on
+    /// unless `0`): the refreshes planned first, the runs cut to whole-page
+    /// pieces of at most 256 KiB and taken byte-heavy first, then all of them
+    /// copied on every thread the machine has and on this one, and the pages'
     /// marks published only after all of them are in.
     ///
-    /// A refresh at a time left the copies to one thread's share each (run
-    /// 33: 43.2 MB in 11.79 ms, 19.3 MB on one thread at 3.8 GB/s a core and
-    /// 23.6 MB on the pool over 2.8 threads of 8). The work is the bytes, not
-    /// the refresh, so the dispatch is over the bytes.
-    fn spread_refreshes(&mut self) {
+    /// A refresh at a time left the copies to one thread's share each, and
+    /// reads of one copy's views (4,400 buffer views of one heap a frame)
+    /// waiting on its `copy_lock` behind each other (run 34: the flush's own
+    /// list was 8 MB of 45, the front's spans the rest, still a refresh at a
+    /// time). The work is the bytes, not the refresh.
+    fn spread_copies(&mut self, entries: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) -> usize {
         const PART: usize = 256 << 10;
         let started = std::time::Instant::now();
-        let entries = std::mem::take(&mut self.refreshes);
-        let mut plans = Vec::with_capacity(entries.len());
+        // Planned on the threads too: a plan is a journal lookup and a few
+        // vectors, and a thousand of them on this thread alone would be more
+        // than the copies save.
+        let ledger = std::sync::Mutex::new((Vec::new(), 0usize));
+        crate::shadow::wide_each_scoped(entries.len(), 8, &|lo, hi| {
+            let (mut made, mut whole) = (Vec::new(), 0);
+            for (shadow, from, to) in &entries[lo..hi] {
+                let (plans, copied) = shadow.plans(*from, *to - *from);
+                made.extend(plans);
+                whole += copied;
+            }
+            let mut ledger = ledger.lock().unwrap_or_else(|e| e.into_inner());
+            ledger.0.extend(made);
+            ledger.1 += whole;
+        });
+        let (plans, copied) = ledger.into_inner().unwrap_or_else(|e| e.into_inner());
         let mut parts: Vec<(usize, usize, usize, bool)> = Vec::new();
-        let mut copied = 0usize;
-        for (shadow, from, to) in &entries {
-            let (made, whole) = shadow.plans(*from, *to - *from);
-            copied += whole;
-            for plan in made {
-                let index = plans.len();
-                for &(a, b, known) in plan.runs() {
-                    let mut at = a;
-                    while at < b {
-                        // Whole pages to a piece, up to `PART` of them.
-                        let next = ((at / crate::watch::PAGE) * crate::watch::PAGE + PART).min(b);
-                        parts.push((index, at, next, known));
-                        at = next;
-                    }
+        for (index, plan) in plans.iter().enumerate() {
+            for &(a, b, known) in plan.runs() {
+                let mut at = a;
+                while at < b {
+                    // Whole pages to a piece, up to `PART` of them.
+                    let next = ((at / crate::watch::PAGE) * crate::watch::PAGE + PART).min(b);
+                    parts.push((index, at, next, known));
+                    at = next;
                 }
-                plans.push(plan);
             }
         }
         // Byte-heavy pieces first: the threads take their share in that
         // order, so the long ones start together and the short ones fill in.
         parts.sort_unstable_by_key(|&(_, from, to, _)| std::cmp::Reverse(to - from));
+        let copying = std::time::Instant::now();
         if parts.len() > 1 {
             crate::shadow::wide_each_scoped(parts.len(), 1, &|lo, hi| {
                 for &(plan, from, to, known) in &parts[lo..hi] {
@@ -12983,10 +13007,11 @@ impl Batch {
         } else if let Some(&(plan, from, to, known)) = parts.first() {
             plans[plan].copy(from, to, known);
         }
-        let mut bytes = copied;
-        for (shadow, from, to) in &entries {
+        crate::shadow::note_pool_wall(copying.elapsed().as_nanos() as u64);
+        for (shadow, from, to) in entries {
             shadow.refresh_check(*from, *to);
         }
+        let mut bytes = copied;
         for plan in &plans {
             bytes += plan.bytes();
             plan.settle();
@@ -12995,6 +13020,7 @@ impl Batch {
         PREPARING[1].fetch_add(bytes as u64, Ordering::Relaxed);
         COPIES[0].fetch_add(bytes as u64, Ordering::Relaxed);
         crate::cores::log::note(crate::cores::log::COPIES, started.elapsed().as_micros() as u64);
+        bytes
     }
 
     fn flush(&mut self) {
@@ -13077,7 +13103,8 @@ impl Batch {
         }
         let copy_began = std::time::Instant::now();
         if crate::toggled!("VICTORY_COPY_SPREAD") && !self.refreshes.is_empty() {
-            self.spread_refreshes();
+            let entries = std::mem::take(&mut self.refreshes);
+            self.spread_copies(&entries);
         } else if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.

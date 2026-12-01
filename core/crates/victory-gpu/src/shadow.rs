@@ -3997,6 +3997,13 @@ fn note_run(bytes: usize, nanos: u64) {
     SIZES[bucket + 2].fetch_add(nanos, Ordering::Relaxed);
 }
 
+/// [`COST`]'s pool wall: the dispatch [`crate::host`] ran the copies of a
+/// flush in, added by it (a refresh's own pool, [`Shadow::take_all`], adds its
+/// own).
+pub(crate) fn note_pool_wall(nanos: u64) {
+    COST[4].fetch_add(nanos, Ordering::Relaxed);
+}
+
 /// [`COST`] and [`SIZES`], taken.
 pub(crate) fn copy_cost_stats() -> ([u64; 8], [u64; 12]) {
     let mut sizes = [0; 12];
@@ -4766,7 +4773,7 @@ impl Refreshed<'_> {
     /// Copies `[from, to)` of one of the runs ([`Shadow::take_run`]), cut as
     /// the flush's dispatch cuts it.
     pub(crate) fn copy(&self, from: usize, to: usize, known: bool) {
-        self.shadow.take_run(from, to, known);
+        self.shadow.take_run(from, to, known, true);
     }
 
     /// Marks the pages copied, once the bytes of every run of every plan of
@@ -6879,6 +6886,17 @@ impl Shadow {
         WRITTEN[2].fetch_add(parts.iter().map(|p| p.count_ones() as u64).sum(), Ordering::Relaxed);
         let runs = if crate::toggled!("VICTORY_COPY_PARTS") { by_parts(runs, &again_at, &parts) } else { runs };
         WRITTEN[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
+        // What the copy moves between, per range: a write-combined source or
+        // a copy in the card's memory is what a slow rate comes from
+        // ([`COST`], `VICTORY_COPY_PARTS`'s buckets).
+        let bytes: usize = runs.iter().map(|&(from, to, _)| to - from).sum();
+        if self.write_combined() {
+            COST[5].fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+        if self.card.is_some() {
+            COST[6].fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+        COST[7].fetch_add(runs.len() as u64, Ordering::Relaxed);
         Refreshed { shadow: self, from, to, now, runs, again_at, parts, stamp }
     }
 
@@ -6974,19 +6992,10 @@ impl Shadow {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        let (wc, carded) = (self.write_combined(), self.card.is_some());
-        COST[5].fetch_add(if wc { bytes as u64 } else { 0 }, Ordering::Relaxed);
-        COST[6].fetch_add(if carded { bytes as u64 } else { 0 }, Ordering::Relaxed);
-        COST[7].fetch_add(runs.len() as u64, Ordering::Relaxed);
         if bytes < LONG || !crate::watch::light() {
-            let began = std::time::Instant::now();
             for &(from, to, known) in runs {
-                let started = std::time::Instant::now();
-                self.take_run(from, to, known);
-                note_run(to - from, started.elapsed().as_nanos() as u64);
+                self.take_run(from, to, known, false);
             }
-            COST[0].fetch_add(bytes as u64, Ordering::Relaxed);
-            COST[1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return bytes;
         }
         let mut parts = Vec::with_capacity(bytes / PART + runs.len());
@@ -7006,13 +7015,8 @@ impl Shadow {
             // the borrow of `self` ends. The parts lie apart.
             let this = unsafe { &*(this as *const Shadow) };
             let (from, to, known) = parts[i];
-            let started = std::time::Instant::now();
-            this.take_run(from, to, known);
-            let nanos = started.elapsed().as_nanos() as u64;
-            COST[3].fetch_add(nanos, Ordering::Relaxed);
-            note_run(to - from, nanos);
+            this.take_run(from, to, known, true);
         });
-        COST[2].fetch_add(bytes as u64, Ordering::Relaxed);
         COST[4].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         bytes
     }
@@ -7097,10 +7101,17 @@ impl Shadow {
     /// [`Shadow::take`] of one run, the copy's bytes held aside from title
     /// bytes merged into it meanwhile ([`Shadow::merge_under_writes`]): a
     /// flush's copies run on every thread at once and hold no `copy_lock`
-    /// ([`Shadow::plan_refresh`]).
-    fn take_run(&self, from: usize, to: usize, known: bool) {
+    /// ([`Shadow::plan_refresh`]). `pooled`: on one of the flush's threads
+    /// rather than this one ([`COST`]).
+    fn take_run(&self, from: usize, to: usize, known: bool, pooled: bool) {
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
+        let started = std::time::Instant::now();
         self.take(from, to, known);
+        let nanos = started.elapsed().as_nanos() as u64;
+        let (bytes, time) = if pooled { (2, 3) } else { (0, 1) };
+        COST[bytes].fetch_add((to - from) as u64, Ordering::Relaxed);
+        COST[time].fetch_add(nanos, Ordering::Relaxed);
+        note_run(to - from, nanos);
     }
 
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
