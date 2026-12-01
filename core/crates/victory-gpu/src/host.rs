@@ -13030,7 +13030,6 @@ impl Batch {
         parts.sort_unstable_by_key(|&(_, from, to, _)| std::cmp::Reverse(to - from));
         SPREAD[1].fetch_add(shaping.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let copying = std::time::Instant::now();
-        SPREAD[5].fetch_add(parts.len() as u64, Ordering::Relaxed);
         // A dispatch's wake and join cost more than the copies of a few
         // hundred kilobytes: those go on this thread (`SMALL`), as does a
         // single piece. The threads are for what fills them.
