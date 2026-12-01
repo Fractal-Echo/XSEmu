@@ -4795,7 +4795,7 @@ mod parts_tests {
         let page = 4 * PAGE;
         assert_eq!(written_in(&[(4, 1)], &[0], page, page + PAGE), 0);
         assert_eq!(written_in(&[(4, 1)], &[u16::MAX], page, page + PAGE), PAGE);
-        assert_eq!(written_in(&[(4, 1)], &[0b1000_0000_0000_0011], page, page + PAGE), 2 * PART);
+        assert_eq!(written_in(&[(4, 1)], &[0b1000_0000_0000_0011], page, page + PAGE), 3 * PART, "bits 0, 1 and 15");
         // Cut to the range: the part the range holds all of, and seven bytes
         // of the next one.
         assert_eq!(written_in(&[(4, 1)], &[u16::MAX], page + PART, page + 2 * PART + 7), PART + 7);
@@ -4841,6 +4841,8 @@ mod copy_parts_tests {
         let bytes = refresh(&copy, at, 2 * PAGE);
         assert_eq!(bytes, 2 * PAGE, "the first refresh takes the pages whole");
         // Parts 2 and 9 of the second page, nothing else.
+        // SAFETY: both offsets are inside `room`, the allocation the copy
+        // reads as title memory, and nothing else writes there in this test.
         unsafe {
             (at as *mut u8).add(PAGE + 2 * PART).write_volatile(0xA2);
             (at as *mut u8).add(PAGE + 9 * PART + 5).write_volatile(0xB9);
@@ -4871,12 +4873,14 @@ mod copy_parts_tests {
         let (from, to) = (at, at + PAGE);
         assert_eq!(refresh(&copy, at, PAGE), PAGE);
         // Part 3 written, and the asking that finds it taken.
+        // SAFETY: the offset is inside `room`, which this test owns.
         unsafe { (at as *mut u8).add(3 * PART).write_volatile(0x33) };
         watch::owner_wrote(at + 3 * PART, 1);
         let (now, written) = watch::writes(from, to, true).expect("ours");
         assert_eq!(written.len(), 1);
         // Part 4 written before the copy runs: it is in the mask, so it is
         // copied, but not in the asking's answer, so the page is not marked.
+        // SAFETY: the offset is inside `room`, which this test owns.
         unsafe { (at as *mut u8).add(4 * PART).write_volatile(0x44) };
         watch::owner_wrote(at + 4 * PART, 1);
         assert_eq!(copy.copy_stale(from, to, now, &written), 2 * PART);
