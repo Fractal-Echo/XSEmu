@@ -3971,6 +3971,41 @@ pub(crate) fn written_stats() -> [u64; 3] {
     [0, 1, 2].map(|i| WRITTEN[i].swap(0, Ordering::Relaxed))
 }
 
+/// Since the last frame-rate line, of what [`Shadow::take_all`] spent copying
+/// (ZOR-723 lever 2's (b)): bytes and nanoseconds of the copies on one thread
+/// and on the pool, the pool's threads' own nanoseconds, its wall time, the
+/// bytes of title memory asked for write-combined, those of copies in the
+/// card's memory, and the ranges copied.
+///
+/// 3.5 GB/s for 44.7 MB a frame is what has to be explained: a range at a
+/// time on the submitting thread's helpers, or the memory a copy moves
+/// between, says which way to go next without another guess.
+static COST: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Since the last frame-rate line, of [`COST`]: the ranges copied by size (to
+/// 4 KiB, to 16, to 64, larger), a count, their bytes and their nanoseconds
+/// each. A range that costs the same whatever its size is per-range
+/// overhead; one whose rate is flat is the memory.
+static SIZES: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+/// One range of `bytes` copied in `nanos` ([`SIZES`]).
+fn note_run(bytes: usize, nanos: u64) {
+    const LIMITS: [usize; 4] = [4 << 10, 16 << 10, 64 << 10, usize::MAX];
+    let bucket = LIMITS.iter().position(|&limit| bytes <= limit).unwrap_or(3) * 3;
+    SIZES[bucket].fetch_add(1, Ordering::Relaxed);
+    SIZES[bucket + 1].fetch_add(bytes as u64, Ordering::Relaxed);
+    SIZES[bucket + 2].fetch_add(nanos, Ordering::Relaxed);
+}
+
+/// [`COST`] and [`SIZES`], taken.
+pub(crate) fn copy_cost_stats() -> ([u64; 8], [u64; 12]) {
+    let mut sizes = [0; 12];
+    for (i, size) in SIZES.iter().enumerate() {
+        sizes[i] = size.swap(0, Ordering::Relaxed);
+    }
+    ([0, 1, 2, 3, 4, 5, 6, 7].map(|i| COST[i].swap(0, Ordering::Relaxed)), sizes)
+}
+
 /// Whether what shaders wrote goes into title memory run by run
 /// ([`put_changed`]; on by default, `VICTORY_EXACT_BACK=0` writes the whole
 /// stretch from the first changed byte to the last, as before).
@@ -6769,10 +6804,19 @@ impl Shadow {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
+        let (wc, carded) = (self.wc.load(Ordering::Relaxed) == 2, self.card.is_some());
+        COST[5].fetch_add(if wc { bytes as u64 } else { 0 }, Ordering::Relaxed);
+        COST[6].fetch_add(if carded { bytes as u64 } else { 0 }, Ordering::Relaxed);
+        COST[7].fetch_add(runs.len() as u64, Ordering::Relaxed);
         if bytes < LONG || !crate::watch::light() {
+            let began = std::time::Instant::now();
             for (from, to, known) in runs {
+                let started = std::time::Instant::now();
                 self.take(from, to, known);
+                note_run(to - from, started.elapsed().as_nanos() as u64);
             }
+            COST[0].fetch_add(bytes as u64, Ordering::Relaxed);
+            COST[1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return bytes;
         }
         let mut parts = Vec::with_capacity(bytes / PART + runs.len());
@@ -6786,13 +6830,20 @@ impl Shadow {
             }
         }
         let this = std::ptr::from_ref(self) as usize;
+        let began = std::time::Instant::now();
         wide_each(parts.len(), move |i| {
             // SAFETY: `wide_each` returns when every part is done, before
             // the borrow of `self` ends. The parts lie apart.
             let this = unsafe { &*(this as *const Shadow) };
             let (from, to, known) = parts[i];
+            let started = std::time::Instant::now();
             this.take(from, to, known);
+            let nanos = started.elapsed().as_nanos() as u64;
+            COST[3].fetch_add(nanos, Ordering::Relaxed);
+            note_run(to - from, nanos);
         });
+        COST[2].fetch_add(bytes as u64, Ordering::Relaxed);
+        COST[4].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         bytes
     }
 

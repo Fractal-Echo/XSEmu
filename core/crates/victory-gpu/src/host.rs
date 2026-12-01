@@ -11980,6 +11980,7 @@ fn submit_split_line(frames: f64) {
         );
     }
     copies_line(ms[6], frames);
+    copy_cost_line(frames);
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if first + again > 0.0 {
         tracing::info!(
@@ -12019,6 +12020,48 @@ fn copies_line(refreshes_ms: f64, frames: f64) {
         kernel / 1e6,
         fell_back,
         if crate::safecopy::on() { "on" } else { "off" },
+    );
+}
+
+/// Where the copies' time goes, per frame (ZOR-723's lever 2, (b)): the
+/// ranges and their sizes, what one thread and the pool each moved, and the
+/// memory a copy moves between ([`crate::shadow::copy_cost_stats`]).
+///
+/// 3.5 GB/s for 44.7 MB a frame is either a range at a time on one thread, or
+/// a slow memory, or threads waiting on each other; the three rates say
+/// which, and the size buckets say whether a range costs its bytes or its
+/// turn.
+fn copy_cost_line(frames: f64) {
+    let (cost, sizes) = crate::shadow::copy_cost_stats();
+    let [one, one_ns, pool, pool_ns, pool_wall, wc, carded, ranges]: [f64; 8] = cost.map(|n| n as f64 / frames);
+    let total = one + pool;
+    if total <= 0.0 || ranges <= 0.0 {
+        return;
+    }
+    let rate = |bytes: f64, ns: f64| if ns > 0.0 { bytes / ns } else { 0.0 };
+    let one_phrase = format!("{:.1} MB in {:.2} ms ({:.1} GB/s a core)", one / 1e6, one_ns / 1e6, rate(one, one_ns));
+    let pool_phrase = format!(
+        "{:.1} MB in {:.2} ms of the threads' own time over {:.2} ms of wall ({:.1} GB/s a thread, {:.1} at once)",
+        pool / 1e6,
+        pool_ns / 1e6,
+        pool_wall / 1e6,
+        rate(pool, pool_ns),
+        if pool_ns > 0.0 { pool_wall / pool_ns } else { 0.0 },
+    );
+    let mut by = String::new();
+    for (bucket, limit) in ["to 4 KiB", "to 16 KiB", "to 64 KiB", "larger"].iter().enumerate() {
+        let [count, bytes, ns]: [f64; 3] = std::array::from_fn(|i| sizes[bucket * 3 + i] as f64 / frames);
+        if count > 0.0 {
+            by.push_str(&format!(", {limit} {count:.0} of {:.0} KiB at {:.1} GB/s", bytes / count / 1024.0, rate(bytes, ns)));
+        }
+    }
+    tracing::info!(
+        "the copies' time per frame, where it goes: {:.1} MB in {ranges:.0} ranges ({:.0} KiB a range): on one thread {one_phrase}, on the pool \
+         {pool_phrase}; {:.1} MB of write-combined title memory, {:.1} MB into copies in the card's memory; by range size{by}",
+        total / 1e6,
+        total / ranges / 1024.0,
+        wc / 1e6,
+        carded / 1e6,
     );
 }
 
