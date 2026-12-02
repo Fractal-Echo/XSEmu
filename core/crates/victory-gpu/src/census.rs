@@ -206,21 +206,20 @@ pub(crate) fn other(regions: impl IntoIterator<Item = crate::procmem::Region>, h
     o
 }
 
-/// The process heaps' own counts for the census's other private line.
+/// The process heaps' own counts for the census's other private line. They are said beside the
+/// walk and not taken from it: a heap's bytes may lie in another of the PC line's owners (a
+/// driver's heap mapped write-combined, say), and the counts are read after the walk.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct HeapTotals {
     /// The default heap's, then the others': heaps counted, bytes committed, bytes allocated.
     pub(crate) default: (u64, u64, u64),
     pub(crate) others: (u64, u64, u64),
-    /// Heaps whose `HeapSummary` failed.
+    /// Heaps whose `HeapSummary` failed: not counted, rather than counted as empty.
     pub(crate) failed: u64,
-    /// The bucket less its stacks and the heaps' committed bytes; `None` when a heap could not
-    /// be counted, whose bytes would otherwise be taken for the rest's.
-    pub(crate) rest: Option<u64>,
 }
 
-/// Sums `heaps` and takes them and the `stacks` bytes from the `bucket`.
-pub(crate) fn heap_totals(heaps: &[crate::procmem::HeapSum], bucket: u64, stacks: u64) -> HeapTotals {
+/// Sums `heaps` by their own counts.
+pub(crate) fn heap_totals(heaps: &[crate::procmem::HeapSum]) -> HeapTotals {
     let mut t = HeapTotals::default();
     for h in heaps {
         match h.summary {
@@ -233,7 +232,6 @@ pub(crate) fn heap_totals(heaps: &[crate::procmem::HeapSum], bucket: u64, stacks
             None => t.failed += 1,
         }
     }
-    t.rest = (t.failed == 0).then(|| bucket.saturating_sub(stacks + t.default.1 + t.others.1));
     t
 }
 
@@ -663,7 +661,7 @@ mod live {
         let heaps = crate::procmem::heap_sums();
         let handles: Vec<usize> = heaps.iter().map(|h| h.handle).collect();
         let o = other(others, &handles);
-        let t = heap_totals(&heaps, o.bytes, o.stacks.1);
+        let t = heap_totals(&heaps);
         let [shaders, shader_bytes, translated, translated_bytes, ..] = crate::pipeline::kept();
         let [spilled, spilled_bytes, read_back] = crate::pipeline::container::spilled();
         let [pool, pool_bytes, kept_snapshots] = crate::shadow::snapshot_buffers();
@@ -674,25 +672,31 @@ mod live {
             .into_iter()
             .map(|(name, bytes)| format!(", {name} {} MB", mb(bytes())))
             .collect();
-        let rest = match t.rest {
-            Some(rest) => format!("{} MB", mb(rest)),
-            None => format!("not derived ({} heaps not counted)", t.failed),
-        };
+        let rest: u64 = o.rest.iter().map(|r| r.0).sum();
         tracing::info!(
             n,
             "memory census, other private (VICTORY_MEMORY_CENSUS=1): at host addresses {} MB committed | thread stacks {} \
-             ({} MB) | the process heaps {} ({} not counted), by their own count: the default heap {} MB committed, {} MB allocated \
+             ({} MB) | in the heaps' first reservations {} MB | the rest {} MB (neither, from the same walk: the driver's and \
+             our own allocations from the system, the heaps' later segments and large blocks), by allocation: {} MB in \
+             {} of 256 MB or more, {} MB in {} of 16 to 256 MB, {} MB in {} of 1 to 16 MB, {} MB in {} smaller | the \
+             process heaps {} ({} not counted), by their own count, beside the walk: the default heap {} MB committed, {} MB allocated \
              (Rust's allocator, the C runtime), the other {} {} MB committed, {} MB allocated (the driver's, the \
-             system's); {} MB of the bucket lie in the heaps' first reservations | held by us, in the default heap: \
+             system's) | held by us, in the default heap: \
              shader containers {} ({} MB in memory), {} in their file ({} MB, {} read back), translated shaders {} ({} \
-             MB), snapshot buffers kept for reuse {} ({} MB), snapshots kept with their copies {} MB{} | the rest {} \
-             (the bucket less the stacks and the heaps' committed bytes: the driver's and our own allocations from the \
-             system, and the heaps' large blocks if their count leaves them out); outside the stacks and the heaps' \
-             first reservations, by allocation: {} MB in {} of 256 MB or more, {} MB in {} of 16 to 256 MB, {} MB in {} \
-             of 1 to 16 MB, {} MB in {} smaller",
+             MB), snapshot buffers kept for reuse {} ({} MB), snapshots kept with their copies {} MB{}",
             mb(o.bytes),
             o.stacks.0,
             mb(o.stacks.1),
+            mb(o.at_heaps),
+            mb(rest),
+            mb(o.rest[0].0),
+            o.rest[0].1,
+            mb(o.rest[1].0),
+            o.rest[1].1,
+            mb(o.rest[2].0),
+            o.rest[2].1,
+            mb(o.rest[3].0),
+            o.rest[3].1,
             heaps.len(),
             t.failed,
             mb(t.default.1),
@@ -700,7 +704,6 @@ mod live {
             t.others.0,
             mb(t.others.1),
             mb(t.others.2),
-            mb(o.at_heaps),
             shaders,
             mb(shader_bytes),
             spilled,
@@ -712,15 +715,6 @@ mod live {
             mb(pool_bytes),
             mb(kept_snapshots),
             holders.concat(),
-            rest,
-            mb(o.rest[0].0),
-            o.rest[0].1,
-            mb(o.rest[1].0),
-            o.rest[1].1,
-            mb(o.rest[2].0),
-            o.rest[2].1,
-            mb(o.rest[3].0),
-            o.rest[3].1,
         );
     }
 
@@ -894,26 +888,25 @@ mod tests {
         assert_eq!(o.stacks, (2, 4096 + (64 << 10) + (8 << 10)));
         assert_eq!(o.at_heaps, 4 << 20);
         assert_eq!(o.rest, [(0, 0), (32 << 20, 1), (2 << 20, 1), (0, 0)]);
-        assert_eq!(o.bytes, o.stacks.1 + o.at_heaps + (34 << 20), "every byte lands in one part");
+        let rest: u64 = o.rest.iter().map(|r| r.0).sum();
+        assert_eq!(o.bytes, o.stacks.1 + o.at_heaps + rest, "every byte of the bucket lands in one part");
+        assert_eq!(rest, 34 << 20);
     }
 
     #[test]
-    fn other_private_census_heaps_are_summed_and_the_rest_derived() {
+    fn other_private_census_heaps_are_summed_by_their_own_count() {
         use crate::procmem::HeapSum;
         let heap = |handle, default, summary| HeapSum { handle, default, summary };
-        let t = heap_totals(&[heap(1, true, Some((60, 100))), heap(2, false, Some((5, 10))), heap(3, false, Some((1, 20)))], 1000, 70);
-        assert_eq!(t.default, (1, 100, 60));
-        assert_eq!(t.others, (2, 30, 6));
-        assert_eq!((t.failed, t.rest), (0, Some(800)));
+        let t = heap_totals(&[heap(1, true, Some((60, 100))), heap(2, false, Some((5, 10))), heap(3, false, Some((1, 20)))]);
+        assert_eq!(t, HeapTotals { default: (1, 100, 60), others: (2, 30, 6), failed: 0 });
     }
 
     #[test]
-    fn other_private_census_leaves_the_rest_out_when_a_heap_is_not_counted() {
+    fn other_private_census_counts_a_failed_heap_as_failed_not_empty() {
         use crate::procmem::HeapSum;
         let heap = |handle, default, summary| HeapSum { handle, default, summary };
-        let t = heap_totals(&[heap(1, true, Some((60, 100))), heap(2, false, None)], 1000, 70);
-        assert_eq!(t.others, (0, 0, 0));
-        assert_eq!((t.failed, t.rest), (1, None));
+        let t = heap_totals(&[heap(1, true, Some((60, 100))), heap(2, false, None)]);
+        assert_eq!(t, HeapTotals { default: (1, 100, 60), others: (0, 0, 0), failed: 1 });
     }
 
     #[test]
