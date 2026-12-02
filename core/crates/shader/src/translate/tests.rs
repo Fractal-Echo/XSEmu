@@ -136,6 +136,36 @@ fn what_isnt_translated_is_refused_by_name() {
     assert_eq!(translate(&p).unwrap_err(), Refusal::Op(Op::SGetpcB64));
 }
 
+#[test]
+fn vector_memory_past_v255_is_refused() {
+    let buf = |vaddr, vdata| crate::isa::Buf {
+        offset: 0,
+        offen: true,
+        idxen: true,
+        glc: false,
+        dlc: false,
+        slc: false,
+        tfe: false,
+        lds: false,
+        vaddr,
+        vdata,
+        srsrc: 0,
+        soffset: Operand::Null,
+        format: None,
+    };
+    let flat =
+        |addr, vdst| crate::isa::Flat { offset: 0, dlc: false, lds: false, glc: false, slc: false, addr, data: 0, saddr: None, vdst };
+    for (op, fields) in [
+        (Op::BufferLoadDwordx4, Fields::Buf(buf(0, 253))),
+        (Op::BufferLoadDword, Fields::Buf(buf(255, 0))),
+        (Op::GlobalLoadDwordx2, Fields::Flat(flat(0, 255))),
+        (Op::GlobalLoadDword, Fields::Flat(flat(255, 0))),
+    ] {
+        let p = cs(assemble(vec![Item::I(inst(op, fields)), Item::I(sopp(Op::SEndpgm, 0))]), 0);
+        assert_eq!(translate(&p).unwrap_err(), Refusal::Form(op, "VGPRs past v255"));
+    }
+}
+
 /// A 64-lane program whose masks only steer its lanes runs as two 32-lane halves: compares and carries into register
 /// pairs, a 64-bit saveexec and restore, a select and a carry-in on the masks. With a branch on EXEC, forward or back,
 /// it runs as pairs.

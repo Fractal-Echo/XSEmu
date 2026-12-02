@@ -256,6 +256,11 @@ pub(super) fn smem(cx: &mut Ctx<'_, '_>, op: Op, s: &Smem) -> Result<()> {
     Ok(())
 }
 
+/// Refuses an instruction whose `count` VGPRs from `first` on run past v255.
+fn vgprs(op: Op, first: u8, count: u32) -> Result<()> {
+    if u32::from(first) + count > 256 { Err(Refusal::Form(op, "VGPRs past v255")) } else { Ok(()) }
+}
+
 /// A MUBUF instruction: dword loads, and the cache invalidations, which have nothing to do on the host.
 pub(super) fn buffer(cx: &mut Ctx<'_, '_>, op: Op, b: &Buf) -> Result<()> {
     if matches!(op, Op::BufferGl0Inv | Op::BufferGl1Inv) {
@@ -265,6 +270,8 @@ pub(super) fn buffer(cx: &mut Ctx<'_, '_>, op: Op, b: &Buf) -> Result<()> {
     if b.lds || b.tfe {
         return Err(Refusal::Form(op, "the data to LDS or TFE"));
     }
+    vgprs(op, b.vaddr, u32::from(b.idxen) + u32::from(b.offen))?;
+    vgprs(op, b.vdata, n)?;
     let i64_ty = cx.i64_ty();
     let w: Vec<Value> = (0..4).map(|i| cx.get(Slot::from(b.srsrc) + i)).collect();
     let k = cx.i32(0xFFFF);
@@ -325,6 +332,8 @@ pub(super) fn global(cx: &mut Ctx<'_, '_>, op: Op, f: &Flat) -> Result<()> {
     if f.lds {
         return Err(Refusal::Form(op, "the data to LDS"));
     }
+    vgprs(op, f.addr, if f.saddr.is_some() { 1 } else { 2 })?;
+    vgprs(op, f.vdst, n)?;
     let i64_ty = cx.i64_ty();
     let address = match f.saddr {
         Some(o) => {
