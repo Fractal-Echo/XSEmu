@@ -45,6 +45,10 @@ pub(crate) struct Staging {
     pinned: std::sync::atomic::AtomicU64,
     /// When the bytes were last detiled into, or made (`crate::host::moment`).
     filled: std::sync::atomic::AtomicU64,
+    /// Detilings into the bytes, counted twice: as one starts and as it is
+    /// done (odd while one writes). What a copy read is current while this
+    /// is even and unchanged since ([`copy_current`]).
+    fills: std::sync::atomic::AtomicU64,
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     size: u64,
@@ -893,6 +897,24 @@ fn bytes_go(uploaded: bool, dirty: bool, lists: usize, pinned: u64, finished: u6
     uploaded && !dirty && lists == 0 && pinned <= finished && quiet && !kept
 }
 
+/// Whether a copy that read a staging buffer's bytes when its detilings
+/// counted `read` ([`Staging::fills`]; `None`: it read none) put in the host
+/// copy what they hold now, when they count `now`: none began since, and
+/// none was writing then.
+fn copy_current(read: Option<u64>, now: u64) -> bool {
+    read.is_some_and(|read| read.is_multiple_of(2) && read == now)
+}
+
+/// Counts a detiling done ([`Staging::fills`]) when dropped (the PC's
+/// detiling returns early on a refused subresource).
+struct Filled<'a>(&'a std::sync::atomic::AtomicU64);
+
+impl Drop for Filled<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
@@ -1366,9 +1388,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     }
     // The bytes the copy reads, which this list holds until it is reset;
-    // without any now, the check at submission detiles into new ones and the
-    // next list uploads them.
-    let Some(bytes) = staging.bytes_to_copy() else {
+    // without any (nothing could be detiled into new ones), no copy: the
+    // host copy keeps the last bytes detiled, and the check at submission
+    // looks again.
+    let Some(bytes) = staging.bytes_to_copy(baking) else {
         list.defer_texture(staging);
         return;
     };
@@ -2217,32 +2240,43 @@ impl Staging {
         }
         self.dirty.store(true, Relaxed);
         self.filled.store(crate::host::moment(), Relaxed);
+        self.fills.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         held.clone()
     }
 
     /// The bytes a list's copy reads, recorded now and run after this
-    /// list's check at submission. If they went (a bake's upload of a clean
+    /// list's check at submission (`exact`: a bake's, whose check reads
+    /// title memory whole). If they went (a bake's upload of a clean
     /// texture, or a list that saw it dirty just before another's upload
-    /// landed and the sweep came), zeros are made again and what the
-    /// check knows is forgotten: it detiles anew at that submission, before
-    /// the copy runs. `None` if no memory can be had now (the check then
-    /// tries again as it detiles).
-    fn bytes_to_copy(&self) -> Option<Arc<Bytes>> {
-        let made = {
-            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(bytes) = held.as_ref() {
-                return Some(bytes.clone());
-            }
-            let made = self.bytes_again();
-            held.clone_from(&made);
-            made
-        };
-        // (Not under `held`: a detiling takes `last` first, then `held`.)
-        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        last.hash = None;
-        last.asked = 0;
-        last.partial = None;
-        made
+    /// landed and the sweep came), the texture is detiled into new ones
+    /// here, before the copy is recorded, as exactly as for a bake (waiting
+    /// for title memory to hold still); the check at submission then finds
+    /// what changed after. `None` if that detiled nothing (memory not there,
+    /// all zeros, or no memory for the bytes): no copy is recorded and the
+    /// host copy keeps what it holds, the bytes last detiled, as the copy of
+    /// the kept bytes would have put there.
+    fn bytes_to_copy(&self, exact: bool) -> Option<Arc<Bytes>> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if let Some(bytes) = self.bytes_now() {
+            return Some(bytes);
+        }
+        let before = self.fills.load(Acquire);
+        {
+            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+            last.hash = None;
+            last.asked = 0;
+            last.partial = None;
+        }
+        self.exact.store(true, Relaxed);
+        self.refresh();
+        // (The refresh took the bake's mark; its check at submission is exact too.)
+        if exact {
+            self.exact.store(true, Relaxed);
+        }
+        if self.fills.load(Acquire) == before {
+            return None;
+        }
+        self.bytes_now()
     }
 
     /// [`claim_upload`] for a list's prelude ([`prelude_uploads`]) with
@@ -2666,6 +2700,9 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         let start = self.memory as u64;
         let mut there = 0;
+        // (Before the detiling, which forgets it if it found no bytes to
+        // detile into: the next check reads the texture again.)
+        last.partial = Some(crate::frame::current());
         let got = with_read(size, |read| {
             let mut got = 0;
             for _ in 0..4 {
@@ -2682,7 +2719,6 @@ impl Staging {
             }
             got
         });
-        last.partial = Some(crate::frame::current());
         UNLOCKED[2].fetch_add(1, Relaxed);
         if got < there.max(self.expected.load(Relaxed)) {
             UNLOCKED[3].fetch_add(1, Relaxed);
@@ -2743,6 +2779,7 @@ impl Staging {
             last.partial = None;
             return;
         };
+        let _written = Filled(&self.fills);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
@@ -3327,6 +3364,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         held: Mutex::new(Some(Arc::new(bytes))),
         pinned: std::sync::atomic::AtomicU64::new(0),
         filled: std::sync::atomic::AtomicU64::new(crate::host::moment()),
+        fills: std::sync::atomic::AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
         size: upload_bytes,
         footprints,
@@ -3584,7 +3622,19 @@ mod prelude_upload_tests {
 /// prelude's claim ([`claim_upload`]) leave them.
 #[cfg(test)]
 mod staging_after_upload_tests {
-    use super::{bytes_go, claim_upload};
+    use super::{bytes_go, claim_upload, copy_current};
+
+    /// A copy (an upload ahead's) put in the host copy what the bytes hold
+    /// only if no detiling began since it read them and none was writing
+    /// then; one that read nothing put nothing.
+    #[test]
+    fn staging_after_upload_copy_current_only_without_a_later_detiling() {
+        assert!(copy_current(Some(4), 4));
+        assert!(!copy_current(Some(4), 5));
+        assert!(!copy_current(Some(4), 6));
+        assert!(!copy_current(Some(5), 5));
+        assert!(!copy_current(None, 4));
+    }
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     /// Uploaded, clean, held by no list, no prelude copy to run, quiet.

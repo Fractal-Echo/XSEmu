@@ -51,6 +51,9 @@ pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
+    /// How many detilings its staging bytes had seen when its copy was
+    /// recorded (`super::Staging::fills`; `u64::MAX`: none was recorded).
+    read: AtomicU64,
     /// What to do when it has run; `None`: it has.
     then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
 }
@@ -133,7 +136,13 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let job = Arc::new(Job {
+        staging,
+        copy,
+        asked: std::time::Instant::now(),
+        read: AtomicU64::new(u64::MAX),
+        then: Mutex::new(Some(Vec::new())),
+    });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
@@ -301,7 +310,9 @@ impl Job {
     /// `list` is an open copy list, and the job lives until it has run.
     unsafe fn record(&self, list: &ID3D12GraphicsCommandList) -> Option<Arc<super::Bytes>> {
         let (s, texture) = (&self.staging, &self.copy.texture);
+        let seen = s.fills.load(std::sync::atomic::Ordering::Acquire);
         let bytes = s.bytes_now()?;
+        self.read.store(seen, Relaxed);
         for (i, footprint) in s.footprints.iter().enumerate() {
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
@@ -327,9 +338,24 @@ impl Job {
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
-        job.staging.uploaded.store(true, Relaxed);
-        job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
+        // With `VICTORY_STAGING_AFTER_UPLOAD`: the host copy is taken to
+        // hold the bytes only if the copy read them as they are now; a
+        // detiling begun since (or under way then) leaves them dirty for the
+        // next list, and a job that copied nothing (its bytes went as a
+        // list's upload landed) leaves the marks as that list did.
+        let read = job.read.load(Relaxed);
+        let copied = if super::after_upload() {
+            super::copy_current((read != u64::MAX).then_some(read), job.staging.fills.load(std::sync::atomic::Ordering::Acquire))
+        } else {
+            true
+        };
+        if copied {
+            job.staging.uploaded.store(true, Relaxed);
+            job.staging.dirty.store(false, Relaxed);
+            job.staging.note_held();
+        } else if read != u64::MAX {
+            job.staging.uploaded.store(true, Relaxed);
+        }
         job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
