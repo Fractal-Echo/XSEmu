@@ -81,7 +81,7 @@ fn main() -> ExitCode {
 
 #[cfg(windows)]
 fn run(opts: cli::RunOptions) -> ExitCode {
-    let reserved = opts.game.as_deref().and_then(title::reserve_early);
+    let reserved = opts.game.as_deref().map(title::reserve_early).transpose().map(Option::flatten);
     app::run(opts, reserved)
 }
 
