@@ -90,6 +90,12 @@ struct Running {
     dll_main: Option<u64>,
 }
 
+/// The images whose start is running: a thread that starts meanwhile gets their thread calls
+/// later, from [`catch_up`]. Taken before [`RUNNING`].
+static STARTING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// The threads that started while images were starting, with those images' bases.
+static MISSED: Mutex<Vec<(u32, Vec<u64>)>> = Mutex::new(Vec::new());
+
 /// The title DLLs that turned their thread calls off (`DisableThreadLibraryCalls`), by base; a DLL
 /// usually does it from its own `DllMain`, before it counts as started.
 static QUIET: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -381,13 +387,45 @@ unsafe fn call(address: u64, base: u64, reason: u32) -> i32 {
     unsafe { f(base, reason, 0) }
 }
 
-/// Records a started image, so threads that start from now on get its calls. An image stays
-/// mapped once started, as a title can't unload one.
-pub fn running(image: &Image) {
+/// Records that the image at `base` is starting, until [`started`].
+pub fn starting(base: u64) {
+    STARTING.lock().unwrap_or_else(|e| e.into_inner()).push(base);
+}
+
+/// Records that the image's start ended, and if it succeeded, that it runs, so threads that start
+/// from now on get its calls. An image stays mapped once started, as a title can't unload one.
+pub fn started(image: &Image, ok: bool) {
     hook();
-    let callbacks = image.tls.iter().flat_map(|t| &t.callbacks).map(|&rva| image.base + u64::from(rva)).collect();
-    let dll_main = image.entry.filter(|_| image.dll);
-    running_images().push(Running { base: image.base, callbacks, dll_main });
+    let mut starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+    starting.retain(|&b| b != image.base);
+    if ok {
+        let callbacks = image.tls.iter().flat_map(|t| &t.callbacks).map(|&rva| image.base + u64::from(rva)).collect();
+        let dll_main = image.entry.filter(|_| image.dll);
+        running_images().push(Running { base: image.base, callbacks, dll_main });
+    }
+}
+
+/// Whether the calling thread started while an image was starting, and so is owed its calls.
+pub fn missed() -> bool {
+    // SAFETY: reads the calling thread's own id.
+    let thread = unsafe { GetCurrentThreadId() };
+    MISSED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|m| m.0 == thread)
+}
+
+/// Makes the thread calls the calling thread missed because the images were starting as it
+/// started, for those that started. On Windows the thread would have waited for them; here it
+/// gets them before its own code runs. Called under the title's loader lock, so they've ended.
+pub fn catch_up() {
+    // SAFETY: reads the calling thread's own id.
+    let thread = unsafe { GetCurrentThreadId() };
+    let bases = {
+        let mut missed = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(n) = missed.iter().position(|m| m.0 == thread) else { return };
+        missed.swap_remove(n).1
+    };
+    let images: Vec<_> = running_images().iter().filter(|r| bases.contains(&r.base)).cloned().collect();
+    let quiet = QUIET.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    thread_calls(&images, &quiet, DLL_THREAD_ATTACH);
 }
 
 /// `DisableThreadLibraryCalls` for the title image at `base`: its `DllMain` gets no thread calls
@@ -409,12 +447,32 @@ fn on_thread(reason: u32) {
         DLL_THREAD_DETACH if prepared() => {}
         _ => return,
     }
-    let mut images = running_images().clone();
+    let mut images = {
+        let starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+        if reason == DLL_THREAD_ATTACH && !starting.is_empty() {
+            // SAFETY: reads the calling thread's own id.
+            let thread = unsafe { GetCurrentThreadId() };
+            MISSED.lock().unwrap_or_else(|e| e.into_inner()).push((thread, starting.clone()));
+        }
+        running_images().clone()
+    };
     let quiet = QUIET.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if reason == DLL_THREAD_DETACH {
         images.reverse();
+        // SAFETY: reads the calling thread's own id.
+        let thread = unsafe { GetCurrentThreadId() };
+        MISSED.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.0 != thread);
     }
-    for image in &images {
+    thread_calls(&images, &quiet, reason);
+    if reason == DLL_THREAD_DETACH {
+        end_thread();
+    }
+}
+
+/// Each image's TLS callbacks then its `DllMain` (unless it turned thread calls off), for a
+/// thread starting or ending.
+fn thread_calls(images: &[Running], quiet: &[u64], reason: u32) {
+    for image in images {
         for &callback in &image.callbacks {
             // SAFETY: a TLS callback of a started title image, which stays mapped.
             unsafe { call(callback, image.base, reason) };
@@ -423,9 +481,6 @@ fn on_thread(reason: u32) {
             // SAFETY: the DllMain of a started title DLL, which stays mapped.
             unsafe { call(dll_main, image.base, reason) };
         }
-    }
-    if reason == DLL_THREAD_DETACH {
-        end_thread();
     }
 }
 

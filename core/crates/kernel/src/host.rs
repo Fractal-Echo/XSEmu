@@ -7,7 +7,7 @@ use std::ffi::CString;
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::HMODULE;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleExW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::core::{HSTRING, PCSTR};
 
 use crate::Name;
@@ -24,8 +24,17 @@ fn module(name: &str) -> Option<HMODULE> {
         // starting thread may wait for a lock of ours. Two threads may both load it; the second
         // load only counts the module again, and it is kept for the process either way.
         None => {
-            // SAFETY: loads a system module by name from System32; the handle is kept for the process.
-            let loaded = unsafe { LoadLibraryExW(&HSTRING::from(name), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok().map(|h| h.0 as usize);
+            let name = HSTRING::from(name);
+            let mut handle = HMODULE::default();
+            // A module the process already has is only counted again, which needs no load. The
+            // handle is kept for the process.
+            // SAFETY: looks up a loaded module by name into `handle`.
+            let loaded = if unsafe { GetModuleHandleExW(0, &name, &mut handle) }.is_ok() {
+                Some(handle.0 as usize)
+            } else {
+                // SAFETY: loads a system module by name from System32.
+                unsafe { LoadLibraryExW(&name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok().map(|h| h.0 as usize)
+            };
             *MODULES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).entry(key).or_insert(loaded)
         }
     };

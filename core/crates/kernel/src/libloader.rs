@@ -334,6 +334,9 @@ fn module_name_is_title(t: &title::Title, module: u64) -> bool {
 mod tests {
     use std::sync::mpsc;
 
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{GetExitCodeThread, INFINITE, WaitForSingleObject};
+
     use super::*;
     use xsemu_loader::testpe::{DLL_MAIN_CALLS, DLL_MAIN_RESULT, TLS_CALLBACK_CALLS};
 
@@ -435,6 +438,34 @@ mod tests {
         assert!(now_attached.0 > attached.0 && now_attached.1 > attached.1, "thread attach: {attached:?} → {now_attached:?}");
         assert!(now_detached.0 > detached.0 && now_detached.1 > detached.1, "thread detach: {detached:?} → {now_detached:?}");
         assert_eq!(calls(quiet, 2).0, quiet_before, "no thread calls after DisableThreadLibraryCalls");
+
+        // A title thread that starts while an image starts (a DllMain starting a worker) waits for
+        // that start, then gets the image's thread attach before its own code runs.
+        unsafe extern "system" fn attaches(base: *mut std::ffi::c_void) -> u32 {
+            counter(base as u64, DLL_MAIN_CALLS + 8)
+        }
+        let image = t.binder.title().images().into_iter().find(|i| i.base == second).unwrap();
+        let before = calls(second, 2).0;
+        let worker = t.locked(|| {
+            crate::start::starting(second);
+            // SAFETY: a start routine of the right shape, with the image's base as its parameter.
+            let worker =
+                unsafe { crate::threads::create_thread(std::ptr::null(), 0, Some(attaches), second as *mut _, 0, std::ptr::null_mut()) };
+            assert_ne!(worker, 0);
+            // SAFETY: the handle create_thread returned.
+            let waited = unsafe { WaitForSingleObject(HANDLE(worker as *mut _), 200) };
+            assert_eq!(waited, WAIT_TIMEOUT, "it waits for the start to end");
+            crate::start::started(&image, false);
+            worker
+        });
+        let mut seen = 0;
+        // SAFETY: the handle create_thread returned, waited on and closed once.
+        unsafe {
+            assert_eq!(WaitForSingleObject(HANDLE(worker as *mut _), INFINITE), WAIT_OBJECT_0);
+            GetExitCodeThread(HANDLE(worker as *mut _), &mut seen).unwrap();
+            CloseHandle(HANDLE(worker as *mut _)).unwrap();
+        }
+        assert!(seen >= before + 2, "its attach as it started and the one it missed: {before} → {seen}");
 
         assert_eq!(get_proc_address(0x7ff0_0000_0000, c"Entry".as_ptr().cast()), 0x7ff0_0000_1000, "the executable's own export");
         assert_eq!(get_proc_address(0x7ff0_0000_0000, 7 as *const u8), 0, "a forwarder to a module nobody has");
