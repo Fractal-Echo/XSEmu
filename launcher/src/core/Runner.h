@@ -86,6 +86,7 @@ struct RunnerSpec {
 
     // Tokens in arguments and environment: {gameDir} {gameExe} {gameExeDir} {titleId} {console}
     // ("series-s"/"series-x") {consoleType} ("lockhart"/"anaconda", as xcl.toml names them)
+    // {consoleModel} ("series_s"/"series_x")
     // {seriesS} ("--series-s" for a Series S, else nothing) {runnerDir} (runners\<id>) {installDir}
     // {cacheDir} {jobs} {rtFlag} {hostHwnd}. An argument that comes out empty is left out.
     QStringList launchArgs;

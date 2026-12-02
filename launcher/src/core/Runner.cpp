@@ -125,6 +125,7 @@ QList<QPair<QString, QString>> RunnerSpec::tokens(const QString& gameDir, const 
             {QStringLiteral("titleId"), titleId},
             {QStringLiteral("console"), deviceType == QLatin1String("anaconda") ? QStringLiteral("series-x") : QStringLiteral("series-s")},
             {QStringLiteral("consoleType"), deviceType == QLatin1String("anaconda") ? QStringLiteral("anaconda") : QStringLiteral("lockhart")},
+            {QStringLiteral("consoleModel"), deviceType == QLatin1String("anaconda") ? QStringLiteral("series_x") : QStringLiteral("series_s")},
             {QStringLiteral("seriesS"), deviceType == QLatin1String("anaconda") ? QString() : QStringLiteral("--series-s")},
             {QStringLiteral("runnerDir"), native(dataDir())},
             {QStringLiteral("installDir"), native(installDir())},
@@ -757,14 +758,28 @@ QList<RunnerSpec> build()
     xv.assetName = QStringLiteral("XValkyrie-Win-x86_64-Portable.zip");
     xv.assetSha256 = QStringLiteral("ca819a7ae293a23e95059b5323a4cf3c88c2fde2b2c951a192eaf9b9f89864c6");
     xv.executable = QStringLiteral("xvboot.exe");
-    // `xvboot exec TITLE [--allow-missing] [--trace] [--mute] [--backend d3d11|vulkan]`: the backend
-    // is the one switch a player picks; without it its window's Options > Graphics choice applies.
-    xv.launchArgs = {QStringLiteral("exec"), QStringLiteral("{gameExe}")};
-    xv.settings = {{QStringLiteral("backend"), QStringLiteral("Graphics backend"),
-                    QStringLiteral("--backend: without it the choice in its own window's Options > Graphics applies. Vulkan needs the Vulkan DLLs its release ships beside xvboot.exe."),
-                    {QStringLiteral("Default (Direct3D 11)"), QStringLiteral("Direct3D 11"), QStringLiteral("Vulkan")},
-                    {QString(), QStringLiteral("d3d11"), QStringLiteral("vulkan")},
-                    {}, {QStringLiteral("--backend"), QStringLiteral("{value}")}}};
+    // `xvboot exec TITLE [--mute] [--backend B] [--api A] [--console MODEL] [--fullscreen MODE]
+    // [--set SECTION.KEY=VALUE] ...`: each flag overrides its window's saved settings (config.ini and the
+    // profile) for that run only, so a choice left at its default passes nothing and the saved one
+    // applies. The game's console is passed; the network mode is always offline (its default is
+    // xbox_live, which sends a title's other web requests to the real network).
+    xv.launchArgs = {QStringLiteral("exec"), QStringLiteral("{gameExe}"), QStringLiteral("--console"), QStringLiteral("{consoleModel}"),
+                     QStringLiteral("--set"), QStringLiteral("console.network_mode=offline")};
+    xv.options = {{QStringLiteral("mute"), QStringLiteral("Mute"), QStringLiteral("Runs the game without sound (--mute)."), false, {}, {QStringLiteral("--mute")}}};
+    // --api, not --backend: a Graphics API saved in its window beats --backend, and --api beats both
+    // (backend.cpp, effective_backend). The key stays "backend", so choices made before keep working.
+    xv.settings = {{QStringLiteral("backend"), QStringLiteral("Graphics API"),
+                    QStringLiteral("--api: overrides both Graphics choices in XValkyrie's own Options for this game's runs. "
+                                   "Without it, what was saved there applies (Direct3D 11 if nothing was)."),
+                    {QStringLiteral("Default (its own window's choice)"), QStringLiteral("Direct3D 11"), QStringLiteral("Direct3D 12"), QStringLiteral("Vulkan")},
+                    {QString(), QStringLiteral("d3d11"), QStringLiteral("d3d12"), QStringLiteral("vulkan")},
+                    {}, {QStringLiteral("--api"), QStringLiteral("{value}")}},
+                   {QStringLiteral("fullscreen"), QStringLiteral("F11 full screen"),
+                    QStringLiteral("--fullscreen: what F11 does, borderless (the window as large as the display) or native (the display handed to the game). "
+                                   "Without it, its own window's choice applies (borderless if nothing was saved)."),
+                    {QStringLiteral("Default (its own window's choice)"), QStringLiteral("Borderless"), QStringLiteral("Native")},
+                    {QString(), QStringLiteral("borderless"), QStringLiteral("native")},
+                    {}, {QStringLiteral("--fullscreen"), QStringLiteral("{value}")}}};
     list << xv;
 
     RunnerSpec os;

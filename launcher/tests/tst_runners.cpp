@@ -68,6 +68,7 @@ private slots:
     void runnerRuntimeOnWindows10();
     void meshShaderFamilies();
     void portWatchLaunchContracts();
+    void xvalkyrieSettingsReachItsRuns();
     void darnerReplacesVictoryNvidia();
     void darnerCarriesVictoryNvidiaSettings();
     void sandbarRunner();
@@ -907,7 +908,40 @@ void TestRunners::portWatchLaunchContracts()
             QCOMPARE(spec->precache.first().args, QStringList{QStringLiteral("warm")});
             QCOMPARE(spec->assetName, spec->executable);
         }
+        if (spec->id == QLatin1String("xvalkyrie")) // the game's console, and always offline
+            args << QStringLiteral("--console") << QStringLiteral("series_s") << QStringLiteral("--set") << QStringLiteral("console.network_mode=offline");
         QCOMPARE(RunnerSpec::expand(spec->launchArgs, tokens), args);
+    }
+}
+
+// XValkyrie's exec flags override its window's saved settings for one run: the game's console in its
+// own spelling, offline always, and the player's choices only when they are not the default.
+void TestRunners::xvalkyrieSettingsReachItsRuns()
+{
+    const RunnerSpec* xv = Runners::find(QStringLiteral("xvalkyrie"));
+    QVERIFY(xv);
+    const QString gameExe = QStringLiteral("C:/g/game_scarlett_master.exe");
+    const QStringList lockhart = RunnerSpec::expand(xv->launchArgs, xv->tokens({}, gameExe, {}, QStringLiteral("lockhart"), 0));
+    QCOMPARE(lockhart, (QStringList{QStringLiteral("exec"), QDir::toNativeSeparators(gameExe), QStringLiteral("--console"), QStringLiteral("series_s"),
+                                    QStringLiteral("--set"), QStringLiteral("console.network_mode=offline")}));
+    const auto tokens = xv->tokens({}, gameExe, {}, QStringLiteral("anaconda"), 0);
+    const QStringList base = RunnerSpec::expand(xv->launchArgs, tokens);
+    QCOMPARE(base.mid(2, 2), (QStringList{QStringLiteral("--console"), QStringLiteral("series_x")}));
+
+    // at their defaults nothing is added, so what its own window saved applies
+    QCOMPARE(xv->runArguments(tokens, {}, {}), base);
+    QCOMPARE(xv->runArguments(tokens, {{QStringLiteral("mute"), false}}, {{QStringLiteral("backend"), QString()}, {QStringLiteral("fullscreen"), QString()}}), base);
+    QCOMPARE(xv->processEnvironment(tokens, {{QStringLiteral("mute"), true}}, false).toStringList(), QProcessEnvironment::systemEnvironment().toStringList());
+
+    QCOMPARE(xv->runArguments(tokens, {{QStringLiteral("mute"), true}}, {{QStringLiteral("backend"), QStringLiteral("d3d12")}, {QStringLiteral("fullscreen"), QStringLiteral("native")}}),
+             (base + QStringList{QStringLiteral("--mute"), QStringLiteral("--api"), QStringLiteral("d3d12"), QStringLiteral("--fullscreen"), QStringLiteral("native")}));
+    // a choice stored before the key moved to --api keeps its meaning; one it never offered is ignored
+    QCOMPARE(xv->runArguments(tokens, {}, {{QStringLiteral("backend"), QStringLiteral("vulkan")}}), (base + QStringList{QStringLiteral("--api"), QStringLiteral("vulkan")}));
+    QCOMPARE(xv->runArguments(tokens, {}, {{QStringLiteral("backend"), QStringLiteral("auto")}}), base);
+    for (const RunnerSpec::Setting& setting : xv->settings) {
+        QCOMPARE(setting.values.first(), QString());
+        QCOMPARE(setting.labels.size(), setting.values.size());
+        QVERIFY(setting.variable.isEmpty());
     }
 }
 

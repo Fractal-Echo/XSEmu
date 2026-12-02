@@ -602,11 +602,11 @@ void TestControllers::eachRunnerTakesItsOwnGameSettings()
     QCOMPARE(nv.settings.size(), 1);
     QVERIFY(!setting(nv, QStringLiteral("output")));
 
-    // xvalkyrie's `exec` and OpenScarlett's `run` both take --backend; OpenScarlett's console comes
-    // from OPENSCARLETT_CONSOLE_TYPE (kernelx_shim.cpp), in xcl.toml's spelling
+    // xvalkyrie's `exec` takes --api under the key "backend", OpenScarlett's `run` takes --backend;
+    // OpenScarlett's console comes from OPENSCARLETT_CONSOLE_TYPE (kernelx_shim.cpp), in xcl.toml's spelling
     const RunnerSpec& xv = *Runners::find(QStringLiteral("xvalkyrie"));
     const RunnerSpec& os = *Runners::find(QStringLiteral("openscarlett"));
-    QCOMPARE(setting(xv, QStringLiteral("backend"))->values, (QStringList{QString(), QStringLiteral("d3d11"), QStringLiteral("vulkan")}));
+    QCOMPARE(setting(xv, QStringLiteral("backend"))->values, (QStringList{QString(), QStringLiteral("d3d11"), QStringLiteral("d3d12"), QStringLiteral("vulkan")}));
     QCOMPARE(setting(os, QStringLiteral("backend"))->values, (QStringList{QString(), QStringLiteral("d3d12"), QStringLiteral("vulkan")}));
     QCOMPARE(os.environment, (QList<QPair<QString, QString>>{{QStringLiteral("OPENSCARLETT_CONSOLE_TYPE"), QStringLiteral("{consoleType}")}}));
     QCOMPARE(os.processEnvironment(os.tokens({}, {}, {}, QStringLiteral("anaconda"), 0), {}).value(QStringLiteral("OPENSCARLETT_CONSOLE_TYPE")),
