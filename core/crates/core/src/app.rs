@@ -129,7 +129,16 @@ fn main_loop(
     let mut screen = if game.is_some() || synthetic { Some(Screen::new(&gpu.device)?) } else { None };
     let mut work = match game {
         Some((folder, reserved)) => {
-            Work::Title(title::start(folder, reserved).map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?)
+            let sandbox = match &opts.sandbox {
+                Some(s) => s.clone(),
+                None => std::env::current_exe()
+                    .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?
+                    .with_file_name("run-sandbox"),
+            };
+            Work::Title(
+                title::start(folder, reserved, &sandbox, xsemu_kernel::files::confine)
+                    .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?,
+            )
         }
         None => Work::Harness {
             workload: Workload::new(store.clone()).map_err(invalid)?,
