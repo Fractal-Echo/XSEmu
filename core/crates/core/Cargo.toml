@@ -25,5 +25,8 @@ xsemu-telemetry.workspace = true
 xsemu-gpu.workspace = true
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dxgi"] }
 
+[dev-dependencies]
+xsemu-loader = { workspace = true, features = ["testpe"] }
+
 [lints]
 workspace = true

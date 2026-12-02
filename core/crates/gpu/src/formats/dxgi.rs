@@ -1,0 +1,236 @@
+//! DXGI formats on the console's GPU: the GFX10 format a T# or V# names for each DXGI format, its
+//! element size, and the component order the descriptor's DST_SEL gives it.
+//!
+//! The table follows AME's (`src/xbox/d3d12/descriptors.cpp`, `kDxgiFormats`, and `device.cpp`,
+//! `gfx10FormatFromDxgi`; public domain, see THIRD_PARTY.md), with its Vulkan column dropped. The
+//! GFX10 values are the ones Mesa's `gfx10-rsrc.json` lists.
+
+use super::descriptors::{DstSel, SEL_0, SEL_1, SEL_W, SEL_X, SEL_Y, SEL_Z};
+
+/// A depth format (or a view of a depth format's depth plane).
+pub const DEPTH: u8 = 1;
+/// A format with a stencil plane.
+pub const STENCIL: u8 = 2;
+/// Block compressed: `bytes` is per 4x4 block.
+pub const BLOCK_COMPRESSED: u8 = 4;
+
+/// One DXGI format on the console's GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Format {
+    /// The GFX10 image format a T# names.
+    pub gfx10: u16,
+    /// Bytes per element, or per 4x4 block when block compressed.
+    pub bytes: u8,
+    /// Where each of the view's components comes from.
+    pub dst_sel: DstSel,
+    pub flags: u8,
+}
+
+const XYZW: DstSel = [SEL_X, SEL_Y, SEL_Z, SEL_W];
+const BGRA: DstSel = [SEL_Z, SEL_Y, SEL_X, SEL_W];
+const BGRX: DstSel = [SEL_Z, SEL_Y, SEL_X, SEL_1];
+const ALPHA_ONLY: DstSel = [SEL_0, SEL_0, SEL_0, SEL_X];
+const DEPTH_ONLY: DstSel = [SEL_X, SEL_0, SEL_0, SEL_1];
+
+const NONE: Format = Format { gfx10: 0, bytes: 0, dst_sel: XYZW, flags: 0 };
+
+const fn f(gfx10: u16, bytes: u8) -> Format {
+    Format { gfx10, bytes, dst_sel: XYZW, flags: 0 }
+}
+
+const fn sel(gfx10: u16, bytes: u8, dst_sel: DstSel, flags: u8) -> Format {
+    Format { gfx10, bytes, dst_sel, flags }
+}
+
+const fn bc(gfx10: u16, bytes: u8) -> Format {
+    Format { gfx10, bytes, dst_sel: XYZW, flags: BLOCK_COMPRESSED }
+}
+
+/// Indexed by DXGI format. A typeless format takes its family's UNORM or UINT member: every view of
+/// the same size reads the same memory.
+const TABLE: [Format; 121] = {
+    let mut t = [NONE; 121];
+    t[1] = f(75, 16);
+    t[2] = f(77, 16);
+    t[3] = f(75, 16);
+    t[4] = f(76, 16);
+    t[5] = f(72, 12);
+    t[6] = f(74, 12);
+    t[7] = f(72, 12);
+    t[8] = f(73, 12);
+    t[9] = f(65, 8);
+    t[10] = f(71, 8);
+    t[11] = f(65, 8);
+    t[12] = f(69, 8);
+    t[13] = f(66, 8);
+    t[14] = f(70, 8);
+    t[15] = f(62, 8);
+    t[16] = f(64, 8);
+    t[17] = f(62, 8);
+    t[18] = f(63, 8);
+    t[19] = sel(22, 8, XYZW, DEPTH | STENCIL);
+    t[20] = t[19];
+    t[21] = sel(22, 8, DEPTH_ONLY, DEPTH | STENCIL);
+    t[22] = sel(5, 8, [SEL_0, SEL_X, SEL_0, SEL_1], DEPTH | STENCIL);
+    t[23] = f(50, 4);
+    t[24] = f(50, 4);
+    t[25] = f(54, 4);
+    t[26] = f(36, 4);
+    t[27] = f(56, 4);
+    t[28] = f(56, 4);
+    t[29] = f(130, 4);
+    t[30] = f(60, 4);
+    t[31] = f(57, 4);
+    t[32] = f(61, 4);
+    t[33] = f(23, 4);
+    t[34] = f(29, 4);
+    t[35] = f(23, 4);
+    t[36] = f(27, 4);
+    t[37] = f(24, 4);
+    t[38] = f(28, 4);
+    t[39] = f(20, 4);
+    t[40] = sel(22, 4, XYZW, DEPTH);
+    t[41] = f(22, 4);
+    t[42] = f(20, 4);
+    t[43] = f(21, 4);
+    t[44] = sel(141, 4, XYZW, DEPTH | STENCIL);
+    t[45] = t[44];
+    t[46] = sel(141, 4, DEPTH_ONLY, DEPTH | STENCIL);
+    t[47] = sel(142, 4, [SEL_0, SEL_Y, SEL_0, SEL_1], DEPTH | STENCIL);
+    t[48] = f(14, 2);
+    t[49] = f(14, 2);
+    t[50] = f(18, 2);
+    t[51] = f(15, 2);
+    t[52] = f(19, 2);
+    t[53] = f(7, 2);
+    t[54] = f(13, 2);
+    t[55] = sel(7, 2, XYZW, DEPTH);
+    t[56] = f(7, 2);
+    t[57] = f(11, 2);
+    t[58] = f(8, 2);
+    t[59] = f(12, 2);
+    t[60] = f(1, 1);
+    t[61] = f(1, 1);
+    t[62] = f(5, 1);
+    t[63] = f(2, 1);
+    t[64] = f(6, 1);
+    t[65] = sel(1, 1, ALPHA_ONLY, 0);
+    t[67] = f(132, 4);
+    t[70] = bc(169, 8);
+    t[71] = t[70];
+    t[72] = bc(170, 8);
+    t[73] = bc(171, 16);
+    t[74] = t[73];
+    t[75] = bc(172, 16);
+    t[76] = bc(173, 16);
+    t[77] = t[76];
+    t[78] = bc(174, 16);
+    t[79] = bc(175, 8);
+    t[80] = t[79];
+    t[81] = bc(176, 8);
+    t[82] = bc(177, 16);
+    t[83] = t[82];
+    t[84] = bc(178, 16);
+    t[85] = sel(133, 2, [SEL_Z, SEL_Y, SEL_X, SEL_1], 0);
+    t[86] = sel(134, 2, BGRA, 0);
+    t[87] = sel(56, 4, BGRA, 0);
+    t[88] = sel(56, 4, BGRX, 0);
+    t[90] = sel(56, 4, BGRA, 0);
+    t[91] = sel(130, 4, BGRA, 0);
+    t[92] = sel(56, 4, BGRX, 0);
+    t[93] = sel(130, 4, BGRX, 0);
+    t[94] = bc(179, 16);
+    t[95] = t[94];
+    t[96] = bc(180, 16);
+    t[97] = bc(181, 16);
+    t[98] = t[97];
+    t[99] = bc(182, 16);
+    t[115] = sel(136, 2, BGRA, 0);
+    t[118] = sel(7, 2, XYZW, DEPTH | STENCIL);
+    t[119] = sel(7, 2, DEPTH_ONLY, DEPTH | STENCIL);
+    t[120] = sel(5, 2, [SEL_0, SEL_X, SEL_0, SEL_1], DEPTH | STENCIL);
+    t
+};
+
+/// The console's view of DXGI format `dxgi`; none for a format the GPU can't sample.
+pub fn format(dxgi: u32) -> Option<&'static Format> {
+    TABLE.get(dxgi as usize).filter(|f| f.gfx10 != 0)
+}
+
+/// The GFX10 buffer format of a typed buffer view of `dxgi`; 0 (invalid) for a format no typed
+/// buffer reads: typeless, depth, packed 16-bit, block compressed, sRGB and BGRA formats.
+pub fn buffer_format(dxgi: u32) -> u32 {
+    match dxgi {
+        2 | 3 | 4 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 16 | 17 | 18 | 24 | 25 | 26 | 28 | 30 | 31 | 32 | 34 | 35 | 36 | 37 | 38 | 41
+        | 42 | 43 | 49 | 50 | 51 | 52 | 54 | 56 | 57 | 58 | 59 | 61 | 62 | 63 | 64 => format(dxgi).map_or(0, |f| u32::from(f.gfx10)),
+        _ => 0,
+    }
+}
+
+/// The first colour DXGI format whose T# format is `gfx10`, for a T# no resource describes; 0 for
+/// none.
+pub fn dxgi_for_gfx10(gfx10: u32) -> u32 {
+    (1..TABLE.len() as u32).find(|&i| format(i).is_some_and(|f| u32::from(f.gfx10) == gfx10 && f.flags & DEPTH == 0)).unwrap_or(0)
+}
+
+/// Whether `gfx10` is an image format some DXGI format maps to.
+pub fn is_known_image_format(gfx10: u32) -> bool {
+    gfx10 != 0 && TABLE.iter().any(|f| u32::from(f.gfx10) == gfx10)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const R8G8B8A8_UNORM: u32 = 28;
+    const B8G8R8A8_UNORM: u32 = 87;
+    const BC1_UNORM: u32 = 71;
+    const R32_FLOAT: u32 = 41;
+    const D32_FLOAT: u32 = 40;
+    const R32G32B32A32_FLOAT: u32 = 2;
+
+    #[test]
+    fn dxgi_formats_name_their_gfx10_formats() {
+        assert_eq!(format(R8G8B8A8_UNORM).unwrap().gfx10, 56);
+        assert_eq!(format(R32G32B32A32_FLOAT).unwrap().gfx10, 77);
+        assert_eq!(format(R32_FLOAT).unwrap().gfx10, 22);
+        let bgra = format(B8G8R8A8_UNORM).unwrap();
+        assert_eq!((bgra.gfx10, bgra.dst_sel), (56, BGRA));
+        let bc1 = format(BC1_UNORM).unwrap();
+        assert_eq!((bc1.gfx10, bc1.bytes, bc1.flags), (169, 8, BLOCK_COMPRESSED));
+        assert_eq!(format(D32_FLOAT).unwrap().flags, DEPTH);
+        assert_eq!(format(0), None);
+        assert_eq!(format(89), None);
+        assert_eq!(format(1000), None);
+    }
+
+    #[test]
+    fn gfx10_formats_lead_back_to_a_colour_format() {
+        assert_eq!(dxgi_for_gfx10(77), R32G32B32A32_FLOAT);
+        assert_eq!(dxgi_for_gfx10(169), 70);
+        assert_eq!(dxgi_for_gfx10(22), R32_FLOAT, "not the depth formats before it");
+        assert_eq!(dxgi_for_gfx10(0), 0);
+        assert_eq!(dxgi_for_gfx10(500), 0);
+        for dxgi in 1..TABLE.len() as u32 {
+            if let Some(f) = format(dxgi).filter(|f| f.flags & DEPTH == 0) {
+                assert_eq!(format(dxgi_for_gfx10(u32::from(f.gfx10))).unwrap().gfx10, f.gfx10);
+            }
+        }
+    }
+
+    #[test]
+    fn buffer_formats_are_the_image_formats_of_typed_colour_formats() {
+        assert_eq!(buffer_format(R8G8B8A8_UNORM), 56);
+        assert_eq!(buffer_format(R32G32B32A32_FLOAT), 77);
+        assert_eq!(buffer_format(27), 0, "typeless");
+        assert_eq!(buffer_format(B8G8R8A8_UNORM), 0);
+        assert_eq!(buffer_format(BC1_UNORM), 0);
+        for dxgi in 0..TABLE.len() as u32 {
+            let b = buffer_format(dxgi);
+            assert!(b <= 77, "a buffer format fits seven bits and the buffer range");
+            if b != 0 {
+                assert_eq!(b, u32::from(format(dxgi).unwrap().gfx10));
+            }
+        }
+    }
+}

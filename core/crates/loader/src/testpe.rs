@@ -11,6 +11,9 @@ pub const BASE: u64 = 0x1_4000_0000;
 pub const DLL_MAIN_CALLS: u64 = 0x2110;
 /// The RVA of the TLS callback's call counts, a u32 per reason.
 pub const TLS_CALLBACK_CALLS: u64 = 0x2120;
+/// With [`Builder::callback_reads_tls`], the RVA where the TLS callback stores the first u32 of the
+/// calling thread's TLS block, each time it runs.
+pub const TLS_CALLBACK_SAW: u64 = 0x2130;
 /// The file offset of the `DllMain`'s return value: set it to 0 and the DLL refuses to start.
 pub const DLL_MAIN_RESULT: usize = 0x40d;
 const HEADERS: u32 = 0x400;
@@ -19,6 +22,7 @@ const SIZE_OF_IMAGE: u32 = 0x5000;
 pub struct Builder {
     relocs: bool,
     tls: bool,
+    callback_reads_tls: bool,
 }
 
 struct Image {
@@ -50,11 +54,18 @@ const SECTIONS: [(&str, u32, u32, u32, u32); 4] = [
 
 impl Builder {
     pub fn sample() -> Builder {
-        Builder { relocs: true, tls: true }
+        Builder { relocs: true, tls: true, callback_reads_tls: false }
     }
 
     pub fn without_relocations(self) -> Builder {
         Builder { relocs: false, ..self }
+    }
+
+    /// The sample whose TLS callback also reads the calling thread's TLS block, as `thread_local`
+    /// code in a callback does, and stores what it read at [`TLS_CALLBACK_SAW`]. It faults on a
+    /// thread without the image's TLS.
+    pub fn callback_reads_tls(self) -> Builder {
+        Builder { callback_reads_tls: true, ..self }
     }
 
     /// The sample with no TLS directory.
@@ -115,6 +126,11 @@ impl Builder {
         i.bytes(at(0x1000), &[0x89, 0xd2, 0x48, 0x8d, 0x05, 0x07, 0x11, 0, 0, 0xff, 0x04, 0x90, 0xb8, 1, 0, 0, 0, 0xc3]);
         // The TLS callback: counts its calls by reason from 0x2120.
         i.bytes(at(0x1020), &[0x89, 0xd2, 0x48, 0x8d, 0x05, 0xf7, 0x10, 0, 0, 0xff, 0x04, 0x90, 0xc3]);
+        if self.callback_reads_tls {
+            // In place of the `ret`: call the TLS reader at 0x1040, store its value at 0x2130
+            // (mov [rip + 0x10f9], eax), then return.
+            i.bytes(at(0x102c), &[0xe8, 0x0f, 0, 0, 0, 0x89, 0x05, 0xf9, 0x10, 0, 0, 0xc3]);
+        }
         // Reads the first u32 of this thread's TLS block: the TLS index from 0x2100, then gs:[0x58].
         i.bytes(
             at(0x1040),

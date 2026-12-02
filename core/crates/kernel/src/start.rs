@@ -29,7 +29,7 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::core::{s, w};
-use xsemu_loader::Tls;
+use xsemu_loader::{Loaded, Tls};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 /// The first TLS index the kernel gives a title image.
@@ -50,6 +50,15 @@ pub struct Image {
     pub dll: bool,
     /// The file names of the modules it imports from.
     pub imports: Vec<String>,
+}
+
+impl Image {
+    /// The image `loaded` describes, under the file name `name`.
+    pub fn of(name: String, loaded: &Loaded, dll: bool) -> Image {
+        let mut imports: Vec<String> = loaded.imports.iter().filter(|i| !i.delay).map(|i| crate::file_name(&i.module)).collect();
+        imports.dedup();
+        Image { name, base: loaded.base, entry: loaded.entry, tls: loaded.tls.clone(), dll, imports }
+    }
 }
 
 /// A title image's TLS: its index and its template, by address.

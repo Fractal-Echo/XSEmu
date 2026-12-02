@@ -108,15 +108,7 @@ impl TitleDlls {
     #[cfg(windows)]
     pub fn images(&self) -> Vec<crate::start::Image> {
         let mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
-        mapped
-            .iter()
-            .map(|(name, m)| {
-                let l = &m.loaded;
-                let mut imports: Vec<String> = l.imports.iter().filter(|i| !i.delay).map(|i| file_name(&i.module)).collect();
-                imports.dedup();
-                crate::start::Image { name: name.clone(), base: l.base, entry: l.entry, tls: l.tls.clone(), dll: true, imports }
-            })
-            .collect()
+        mapped.iter().map(|(name, m)| crate::start::Image::of(name.clone(), &m.loaded, true)).collect()
     }
 
     /// The host modules that loading `module` binds to: its own imports, and those of the shipped

@@ -24,6 +24,8 @@ pub mod host;
 pub mod libloader;
 mod modules;
 #[cfg(windows)]
+mod physical;
+#[cfg(windows)]
 pub mod start;
 #[cfg(windows)]
 pub mod sysinfo;

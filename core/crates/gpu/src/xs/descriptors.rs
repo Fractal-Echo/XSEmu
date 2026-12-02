@@ -4,7 +4,9 @@
 //! writes into it: what resource and which view. The host view is made from the record when a
 //! list uses it, and cached on the resource.
 //!
-//! Render target and depth views are done here (Phase 5); shader-visible views come with Phase 6.
+//! Render target and depth views are done here. Constant buffer, shader resource, unordered access
+//! and sampler views are the console's own descriptors instead, written by the device from
+//! [`super::views`].
 
 use std::ffi::c_void;
 use std::sync::Mutex;
