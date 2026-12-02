@@ -120,6 +120,8 @@ fn main_loop(
     overlay.set_visible(opts.overlay);
     let mut work = match game {
         Some((folder, reserved)) => {
+            // The console device a title creates is made on the device the Core presents with.
+            xsemu_gpu::xs::install(gpu.clone(), store.get(store.key::<bool>("gpu.raytracing").map_err(invalid)?));
             let sandbox = match &opts.sandbox {
                 Some(s) => s.clone(),
                 None => std::env::current_exe()
