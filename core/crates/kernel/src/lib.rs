@@ -17,6 +17,7 @@
 mod binder;
 pub mod cpus;
 mod dlls;
+pub mod errors;
 mod exports;
 #[cfg(windows)]
 pub mod files;
@@ -46,7 +47,7 @@ pub use modules::{Source, file_name, is_bare_name, shipped_dlls, source};
 /// Every function the Core takes over from the modules a title imports.
 pub fn core_exports() -> Exports {
     #[cfg(windows)]
-    let entries = [files::exports(), libloader::exports(), sysinfo::exports(), threads::exports()].concat();
+    let entries = [errors::exports(), files::exports(), libloader::exports(), sysinfo::exports(), threads::exports()].concat();
     #[cfg(not(windows))]
     let entries: Vec<Export> = Vec::new();
     Exports::new(&entries)
