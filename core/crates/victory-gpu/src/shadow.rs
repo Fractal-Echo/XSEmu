@@ -8943,6 +8943,20 @@ fn grow_reach(cell: u64, address: u64, end: u64, unsized_ask: bool, reach: u64) 
     if unsized_ask { end.max((address + WINDOW).min(cell + WINDOW + reach)) } else { end }
 }
 
+/// The window (start, end) of the cell at `cell` for an ask from `address`
+/// that reads to `reach`, taking the place of the cell's window `now`
+/// (start, bytes): [`grown_extent`], its end cut back to `most` (the end of
+/// the cell's window without [`grow`]) unless the ask or `now` runs past
+/// it, then [`widened`]. The reach is a multiple of 64 KiB, not of
+/// [`GROW_STEP`]: rounded up to the step, a root view near the cell's end
+/// made a window up to 192 KiB longer than the old window.
+fn grown_window(address: u64, reach: u64, now: Option<(u64, u64)>, cell: u64, most: u64) -> (u64, u64) {
+    let (from, to) = grown_extent(address, reach, now);
+    let held = now.map_or(reach, |(start, len)| reach.max(start + len));
+    let to = if held <= most { to.min(most) } else { to };
+    widened(from, to, now, cell, most)
+}
+
 /// The window (start, end) that takes the place of the cell's window `now`
 /// (start, bytes), made from `[from, to)` ([`grown_extent`]: the ask and
 /// the window it takes in, on [`GROW_STEP`]s): at least twice as long as
@@ -8997,8 +9011,7 @@ fn grown(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shadow)) -> O
     // one takes in.
     let now = map.range((cell, 0)..(cell + WINDOW, 0)).next().map(|(&key, shadow)| (key, shadow.clone()));
     let now_at = now.as_ref().map(|(key, _)| *key);
-    let (from, to) = grown_extent(address, reach, now_at);
-    let (from, to) = widened(from, to, now_at, cell, most);
+    let (from, to) = grown_window(address, reach, now_at, cell, most);
     let shadow = made_window(from, to - from)?;
     if let Some((key, old)) = now {
         use windows::core::Interface;
@@ -9733,8 +9746,8 @@ mod gpu_readonly_tests {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        GROW_STEP, TAKEN_WORDS, WINDOW, chained, cover, default_card_limits_mb, grid, grow_reach, grown_extent, holder,
-        holding_in, longest_tail, named_window, overlap, reach_of, resolve_card_limits, tail_of, taken_bit, taken_bits,
+        GROW_STEP, TAKEN_WORDS, WINDOW, chained, cover, default_card_limits_mb, grid, grow_reach, grown_extent, grown_window,
+        holder, holding_in, longest_tail, named_window, overlap, reach_of, resolve_card_limits, tail_of, taken_bit, taken_bits,
         trim, unsized_window, widened, window_of, window_sums,
     };
     use std::collections::BTreeMap;
@@ -9889,7 +9902,12 @@ mod window_tests {
     #[test]
     fn window_grow_converges_in_a_few_growths() {
         let cell = 0xd_1200_0000u64;
-        let reach = 2 << 20;
+        for reach in [0, 64 << 10, 192 << 10, 2 << 20] {
+            converges(cell, reach);
+        }
+    }
+
+    fn converges(cell: u64, reach: u64) {
         let most = cell + WINDOW + reach;
         // (address, length; 0 for none), as `find` is asked.
         let up: Vec<(u64, u64)> = (0..WINDOW / 0x1_0000).map(|i| (cell + i * 0x1_0000, 0x1_0000)).collect();
@@ -9918,8 +9936,7 @@ mod window_tests {
                     continue;
                 }
                 let now = map.keys().next().copied();
-                let (from, end) = grown_extent(address, to, now);
-                let (from, end) = widened(from, end, now, cell, most);
+                let (from, end) = grown_window(address, to, now, cell, most);
                 assert!(from <= address && end >= to, "{name}: the window holds the ask");
                 assert!(from >= cell && end <= most, "{name}: {from:#x}..{end:#x} past the old window");
                 if let Some((start, bytes)) = now {
@@ -9931,6 +9948,32 @@ mod window_tests {
             }
             assert!(growths <= 5, "{name}: {growths} growths");
         }
+    }
+
+    /// The reach is a multiple of 64 KiB, the window's steps 256 KiB: a root
+    /// view near the cell's end gets no window past where the old one ended.
+    #[test]
+    fn window_grow_a_root_view_near_the_cells_end_stays_inside_the_old_window() {
+        let cell = 0xd_1200_0000u64;
+        for reach in [0, 64 << 10, 128 << 10, 192 << 10, 2 << 20] {
+            let most = cell + WINDOW + reach;
+            let ask = cell + 0x3f_0000;
+            let to = grow_reach(cell, ask, ask + 1, true, reach);
+            assert_eq!(to, most);
+            assert_eq!(grown_window(ask, to, None, cell, most), (cell + 0x3c_0000, most), "reach {reach:#x}");
+            // Growing down into it, too.
+            let now = Some((cell + 0x3c_0000, most - cell - 0x3c_0000));
+            let (from, end) = grown_window(cell + 0x30_0000, cell + 0x30_1000, now, cell, most);
+            assert_eq!(end, most, "reach {reach:#x}");
+            assert!(from <= cell + 0x30_0000);
+        }
+        // An ask with a length past it is held whole, on its step.
+        let most = cell + WINDOW + (64 << 10);
+        assert_eq!(grown_window(cell + 0x3f_0000, most + 0x100, None, cell, most), (cell + 0x3c_0000, cell + WINDOW + GROW_STEP));
+        // A window that ran past it already stays as long.
+        let now = Some((cell + 0x3c_0000, 0x8_0000));
+        let (_, end) = grown_window(cell + 0x30_0000, cell + 0x30_1000, now, cell, most);
+        assert!(end >= cell + 0x44_0000);
     }
 
     #[test]
