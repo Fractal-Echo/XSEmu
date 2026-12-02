@@ -7,15 +7,15 @@
 //! - EXEC is data: a vector instruction writes `exec & (1 << lane) ? result : old`. Control flow only ever branches on
 //!   scalar state, so the host's lanes never diverge and wave operations always see the whole wave.
 //! - A lane mask written by a vector instruction (a compare, a carry) is the ballot of its per-lane bit and EXEC.
-//! - A 64-lane program runs as two host waves of 32, one per half (the half is bit 5 of the flattened thread index, as
-//!   the host packs 32-lane waves). A lane mask stays a register pair; each half writes its ballot into its own slot
-//!   and zero into the other's, and reads its own slot. A forward `s_cbranch_execz` is never taken: the console's
-//!   compiler only skips code that does nothing while EXEC is empty, so a half runs it with its own EXEC empty, as the
-//!   console runs it while only the other half is active (compares write zero for that half, vector writes keep their
-//!   old values). A backward `s_cbranch_execnz` loop runs per half: each half leaves when its own lanes have, and
-//!   what the loop leaves behind is merged lane by lane under EXEC. Programs with any other operation across the
-//!   halves, other whole-mask tests included ([`crate::ir::halves`]), are refused by name until
-//!   the exchange between the two waves is in.
+//! - A 64-lane program takes one of two layouts ([`Layout`], chosen in [`layout`]). One whose only operations across
+//!   its halves ([`crate::ir::halves`]) are EXEC skips and loops runs as two host waves of 32, one per half (bit 5 of
+//!   the flattened thread index, as the host packs 32-lane waves): a lane mask stays a register pair, each half writes
+//!   its ballot into its own slot and zero into the other's and reads only its own slot; a forward `s_cbranch_execz`
+//!   is never taken (the console's compiler only skips code that does nothing while EXEC is empty, so a half runs it
+//!   with its own EXEC empty, as the console runs it while only the other half is active), and a backward
+//!   `s_cbranch_execnz` loop runs per half. Any other runs as pairs: each host thread runs two console lanes, `l` and
+//!   `l + 32` of one console wave, every vector instruction twice, so a lane mask is two exact ballots and lane reads,
+//!   first-lane reads and `v_mbcnt` see the whole console wave in one host wave.
 //!
 //! What the host binds (the shader ABI, this far): the program's user SGPRs as the constant buffer `b0, space 0`, dword
 //! `i` for `s[i]`. Memory, LDS, images and exports are refused until their binding is in: [`Refusal`] names the first
@@ -41,8 +41,6 @@ use crate::isa::{Fields, Inst, Op, Operand};
 /// Why a program wasn't translated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Refusal {
-    /// A 64-lane program with an operation that reaches across its halves.
-    CrossHalf(Cross),
     /// A hardware stage this translator doesn't take yet.
     Stage(HwStage),
     Cfg(CfgError),
@@ -55,7 +53,6 @@ pub enum Refusal {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Refusal::CrossHalf(c) => write!(f, "a 64-lane program with {c} across its halves"),
             Refusal::Stage(s) => write!(f, "a {} program", s.label()),
             Refusal::Cfg(e) => write!(f, "control flow: {e}"),
             Refusal::Op(op) => write!(f, "{} isn't translated yet", op.name()),
@@ -80,17 +77,13 @@ const MODEL: u32 = 6;
 pub fn translate(native: &NativeProgram) -> Result<Translated> {
     let StageIo::Cs(io) = &native.io else { return Err(Refusal::Stage(native.stage)) };
     let program = Program::build(&native.code, native.stage, native.wave).map_err(Refusal::Cfg)?;
-    if native.wave == Wave::W64
-        && let Some(&c) = cross_half(&program).iter().find(|&&c| !matches!(c, Cross::ExecSkip | Cross::ExecLoop))
-    {
-        return Err(Refusal::CrossHalf(c));
-    }
+    let layout = layout(&program);
     let mut m = Module::new();
     let t = Types::new(&mut m);
     let user_sgprs = io.user_sgprs();
     let (main, double_ext) = {
         let b = m.define("main", t.void, &[], &[]);
-        let mut cx = Ctx::new(b, t, &program);
+        let mut cx = Ctx::new(b, t, &program, layout);
         cx.prologue(io)?;
         for block in program.rpo() {
             cx.block(block as usize)?;
@@ -99,7 +92,10 @@ pub fn translate(native: &NativeProgram) -> Result<Translated> {
         (cx.b.finish(), double_ext)
     };
     let mut entry = Entry::new(Kind::Compute, MODEL);
-    entry.threads = io.threads;
+    entry.threads = match layout {
+        Layout::Pairs => [io.threads.iter().product::<u32>().div_ceil(64) * 32, 1, 1],
+        _ => io.threads,
+    };
     entry.wave_size = Some(32);
     if user_sgprs > 0 {
         let mut cb = Resource::new(Class::Cbv, shape::CBUFFER, 0, 0, 1);
@@ -109,6 +105,26 @@ pub fn translate(native: &NativeProgram) -> Result<Translated> {
     (entry.flags, entry.features) = flags(&m, double_ext);
     entry.metadata(&mut m, main);
     Ok(Translated { container: crate::dxil::container::build(&m, &entry), user_sgprs })
+}
+
+/// How a console wave sits on the host's 32-lane waves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// A 32-lane program: one host wave.
+    Wave32,
+    /// A 64-lane program as two host waves, one per half.
+    Halves,
+    /// A 64-lane program as one host wave, each host thread running two console lanes.
+    Pairs,
+}
+
+/// The layout a program runs in: halves when nothing but EXEC skips and loops reaches across its halves (the cheaper
+/// one, at one console lane per host thread), else pairs.
+pub fn layout(program: &Program) -> Layout {
+    if program.wave == Wave::W32 {
+        return Layout::Wave32;
+    }
+    if cross_half(program).iter().all(|c| matches!(c, Cross::ExecSkip | Cross::ExecLoop)) { Layout::Halves } else { Layout::Pairs }
 }
 
 fn user_data_bytes(user_sgprs: u8) -> u32 {
@@ -138,7 +154,7 @@ fn flags(m: &Module, double_ext: bool) -> (u64, u64) {
 }
 
 /// The SSA slot of a register: the scalar operand codes for SGPRs, VCC, trap temporaries, M0 and EXEC, 256 + n for
-/// `v[n]`, and [`SCC`].
+/// `v[n]` (512 + n for the second console lane of a thread in pairs), and [`SCC`].
 pub(crate) type Slot = u16;
 pub(crate) const VCC: Slot = 106;
 pub(crate) const EXEC: Slot = 126;
@@ -194,8 +210,14 @@ pub(crate) struct Ctx<'m, 'p> {
     user_data: Option<Value>,
     /// EXEC's bit for this lane, for the current instruction.
     active: Option<Value>,
-    /// On a 64-lane program, whether this host wave is the upper half.
+    layout: Layout,
+    /// In [`Layout::Halves`], whether this host wave is the upper half.
     half: Option<Value>,
+    /// In [`Layout::Pairs`], which of this thread's two console lanes the vector pass being written is for.
+    sub: u8,
+    /// In [`Layout::Pairs`], the scalar writes of a vector instruction's first pass, held until its second has read
+    /// its sources.
+    deferred: Option<Vec<(Slot, Value)>>,
     /// The instruction being translated, for refusals.
     pub op: Op,
     /// Whether a conversion between doubles and integers was written (one of the double extensions).
@@ -203,7 +225,7 @@ pub(crate) struct Ctx<'m, 'p> {
 }
 
 impl<'m, 'p> Ctx<'m, 'p> {
-    fn new(mut b: Builder<'m>, t: Types, program: &'p Program) -> Self {
+    fn new(mut b: Builder<'m>, t: Types, program: &'p Program, layout: Layout) -> Self {
         let n = program.blocks.len();
         let first: Vec<BlockId> = (0..n).map(|_| b.new_block()).collect();
         let mut preds: Vec<Vec<usize>> = program.blocks.iter().map(|bl| bl.preds.iter().map(|&p| p as usize).collect()).collect();
@@ -227,7 +249,10 @@ impl<'m, 'p> Ctx<'m, 'p> {
             lane_bit: undef,
             user_data: None,
             active: None,
+            layout,
             half: None,
+            sub: 0,
+            deferred: None,
             op: Op::SNop,
             double_ext: false,
         }
@@ -242,18 +267,54 @@ impl<'m, 'p> Ctx<'m, 'p> {
         self.lane = self.op_call("dx.op.waveGetLaneIndex", 111, self.t.i32, &[], RO, &[]);
         let one = self.i32(1);
         self.lane_bit = self.b.bin(BinOp::Shl, one, self.lane);
-        if self.program.wave == Wave::W64 {
-            let flat = self.op_call("dx.op.flattenedThreadIdInGroup.i32", 96, self.t.i32, &[], RN, &[]);
-            let k = self.i32(32);
-            let bit = self.b.bin(BinOp::And, flat, k);
-            let zero = self.i32(0);
-            self.half = Some(self.b.cmp(Pred::INe, bit, zero));
-        }
-        let all = self.b.module.i1(true);
-        let exec = self.ballot(all);
         let zero = self.i32(0);
         self.set(EXEC + 1, zero);
-        self.set_mask(EXEC, exec);
+        match self.layout {
+            Layout::Wave32 => {
+                let all = self.b.module.i1(true);
+                let exec = self.ballot(all);
+                self.set(EXEC, exec);
+            }
+            Layout::Halves => {
+                let flat = self.op_call("dx.op.flattenedThreadIdInGroup.i32", 96, self.t.i32, &[], RN, &[]);
+                let k = self.i32(32);
+                let bit = self.b.bin(BinOp::And, flat, k);
+                self.half = Some(self.b.cmp(Pred::INe, bit, zero));
+                let all = self.b.module.i1(true);
+                let exec = self.ballot(all);
+                self.set_mask(EXEC, exec);
+            }
+            Layout::Pairs => {
+                // Console thread 64w + 32s + l of the group is host thread 32w + l, pass s.
+                let flat = self.op_call("dx.op.flattenedThreadIdInGroup.i32", 96, self.t.i32, &[], RN, &[]);
+                let k = self.i32(!31);
+                let wave = self.b.bin(BinOp::And, flat, k);
+                let wave = self.b.bin(BinOp::Add, wave, wave);
+                let [x, y, z] = io.threads;
+                let count = self.i32(i64::from(x * y * z));
+                for sub in 0..2u8 {
+                    let off = self.i32(32 * i64::from(sub));
+                    let t = self.b.bin(BinOp::Add, wave, off);
+                    let t = self.b.bin(BinOp::Add, t, self.lane);
+                    let inside = self.b.cmp(Pred::IUlt, t, count);
+                    let exec = self.ballot(inside);
+                    self.set(EXEC + Slot::from(sub), exec);
+                    let (kx, kxy) = (self.i32(x.into()), self.i32(i64::from(x * y)));
+                    let ky = self.i32(y.into());
+                    let ids = [
+                        self.b.bin(BinOp::URem, t, kx),
+                        {
+                            let q = self.b.bin(BinOp::UDiv, t, kx);
+                            self.b.bin(BinOp::URem, q, ky)
+                        },
+                        self.b.bin(BinOp::UDiv, t, kxy),
+                    ];
+                    for axis in 0..io.thread_id_vgprs() {
+                        self.set(VGPR + 256 * Slot::from(sub) + Slot::from(axis), ids[usize::from(axis)]);
+                    }
+                }
+            }
+        }
         let users = io.user_sgprs();
         if users > 0 {
             let handle = self.user_data_handle(user_data_bytes(users));
@@ -278,6 +339,9 @@ impl<'m, 'p> Ctx<'m, 'p> {
             }
         }
         for axis in 0..io.thread_id_vgprs() {
+            if self.layout == Layout::Pairs {
+                break;
+            }
             let a = self.i32(axis.into());
             let id = self.op_call("dx.op.threadIdInGroup.i32", 95, self.t.i32, &[self.t.i32], RN, &[a]);
             self.set(VGPR + Slot::from(axis), id);
@@ -317,7 +381,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
         match block.term {
             Term::Jump(to) => self.b.br(self.first[to as usize]),
             Term::Branch { cond, taken, next } => {
-                let skip = self.half.is_some() && exec_branch(program, i as u32) == Some(Cross::ExecSkip);
+                let skip = self.layout == Layout::Halves && exec_branch(program, i as u32) == Some(Cross::ExecSkip);
                 let c = if skip { self.b.module.i1(false) } else { self.cond(cond) };
                 self.b.cond_br(c, self.first[taken as usize], self.first[next as usize]);
             }
@@ -340,7 +404,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             }
             Cond::Vccz | Cond::Vccnz | Cond::Execz | Cond::Execnz => {
                 let slot = if matches!(cond, Cond::Vccz | Cond::Vccnz) { VCC } else { EXEC };
-                let v = self.own_mask(slot);
+                let v = self.tested_mask(slot);
                 let pred = if matches!(cond, Cond::Vccz | Cond::Execz) { Pred::IEq } else { Pred::INe };
                 self.b.cmp(pred, v, zero)
             }
@@ -353,6 +417,20 @@ impl<'m, 'p> Ctx<'m, 'p> {
         match &inst.fields {
             Fields::Sop2 { .. } | Fields::Sop1 { .. } | Fields::Sopk { .. } | Fields::Sopc { .. } => scalar::lower(self, inst),
             Fields::Sopp { .. } => self.sopp(inst.op),
+            Fields::Valu(v) if self.layout == Layout::Pairs && !vector::once(inst.op) => {
+                self.deferred = Some(Vec::new());
+                for sub in 0..2 {
+                    self.sub = sub;
+                    self.active = None;
+                    vector::lower(self, inst.op, v)?;
+                }
+                self.sub = 0;
+                self.active = None;
+                for (slot, v) in self.deferred.take().unwrap_or_default() {
+                    self.set(slot, v);
+                }
+                Ok(())
+            }
             Fields::Valu(v) => vector::lower(self, inst.op, v),
             _ => Err(Refusal::Op(inst.op)),
         }
@@ -409,37 +487,61 @@ impl<'m, 'p> Ctx<'m, 'p> {
         self.b.extract_value(r, 0)
     }
 
-    /// This host wave's 32 bits of the lane mask at `slot`.
+    /// The 32 bits of the lane mask at `slot` for the lanes this thread runs now: its half's, or in pairs its pass's.
     pub fn own_mask(&mut self, slot: Slot) -> Value {
-        let lo = self.get(slot);
-        match self.half {
-            None => lo,
-            Some(h) => {
+        match (self.layout, self.half) {
+            (Layout::Halves, Some(h)) => {
+                let lo = self.get(slot);
                 let hi = self.get(slot + 1);
                 self.b.select(h, hi, lo)
             }
+            (Layout::Pairs, _) => self.get(slot + Slot::from(self.sub)),
+            _ => self.get(slot),
         }
     }
 
-    /// Writes this host wave's ballot as the lane mask at `slot`, the other half's bits zero.
-    fn set_mask(&mut self, slot: Slot, ballot: Value) {
-        let Some(h) = self.half else { return self.set(slot, ballot) };
-        let zero = self.i32(0);
-        let lo = self.b.select(h, zero, ballot);
-        let hi = self.b.select(h, ballot, zero);
-        self.set(slot, lo);
-        self.set(slot + 1, hi);
+    /// The mask a branch or a VCCZ/EXECZ source tests for being empty: the whole console wave's in pairs, the half's
+    /// own in halves (its other slot holds whatever a 64-bit scalar write left).
+    fn tested_mask(&mut self, slot: Slot) -> Value {
+        if self.layout != Layout::Pairs {
+            return self.own_mask(slot);
+        }
+        let lo = self.get(slot);
+        let hi = self.get(slot + 1);
+        self.b.bin(BinOp::Or, lo, hi)
     }
 
-    /// A lane-mask source: this host wave's 32 bits of it.
+    /// Writes this thread's ballot as its lanes' bits of the lane mask at `slot`: in halves, the other half's bits
+    /// zero; in pairs, the pass's slot.
+    fn set_mask(&mut self, slot: Slot, ballot: Value) {
+        match (self.layout, self.half) {
+            (Layout::Halves, Some(h)) => {
+                let zero = self.i32(0);
+                let lo = self.b.select(h, zero, ballot);
+                let hi = self.b.select(h, ballot, zero);
+                self.set(slot, lo);
+                self.set(slot + 1, hi);
+            }
+            (Layout::Pairs, _) => self.set(slot + Slot::from(self.sub), ballot),
+            _ => self.set(slot, ballot),
+        }
+    }
+
+    /// A lane-mask source: the 32 bits of it for the lanes this thread runs now.
     pub fn mask_src(&mut self, o: Operand) -> Result<Value> {
         if let Some(slot) = self.slot_of(o) {
             return Ok(self.own_mask(slot));
         }
-        let Some(h) = self.half else { return self.src(o) };
+        if self.layout == Layout::Wave32 {
+            return self.src(o);
+        }
         let v = self.src64(o, true)?;
         let (lo, hi) = self.split(v);
-        Ok(self.b.select(h, hi, lo))
+        Ok(match (self.layout, self.half) {
+            (Layout::Halves, Some(h)) => self.b.select(h, hi, lo),
+            _ if self.sub == 1 => hi,
+            _ => lo,
+        })
     }
 
     /// A lane-mask destination: this host wave's ballot.
@@ -460,6 +562,29 @@ impl<'m, 'p> Ctx<'m, 'p> {
 
     pub fn lane_bit(&self) -> Value {
         self.lane_bit
+    }
+
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    /// In pairs, which of the thread's two console lanes the vector pass is for (0 the lower half's).
+    pub fn sub(&self) -> u8 {
+        self.sub
+    }
+
+    /// Runs `f` for the vector pass of console lane `l + 32 * sub` (pairs only).
+    pub fn with_sub<T>(&mut self, sub: u8, f: impl FnOnce(&mut Self) -> T) -> T {
+        let (old, old_active) = (self.sub, self.active.take());
+        self.sub = sub;
+        let r = f(self);
+        (self.sub, self.active) = (old, old_active);
+        r
+    }
+
+    /// The slot of `v[n]` for the vector pass being written.
+    pub fn vgpr(&self, n: u8) -> Slot {
+        VGPR + 256 * Slot::from(self.sub) + Slot::from(n)
     }
 
     /// Whether this lane is in EXEC, for the current instruction.
@@ -517,7 +642,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             Operand::Sgpr(_) | Operand::VccLo | Operand::VccHi | Operand::Ttmp(_) | Operand::M0 | Operand::ExecLo | Operand::ExecHi => {
                 Some(o.code())
             }
-            Operand::Vgpr(n) => Some(VGPR + Slot::from(n)),
+            Operand::Vgpr(n) => Some(self.vgpr(n)),
             _ => None,
         }
     }
@@ -537,7 +662,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 self.zext(scc, self.t.i32)
             }
             Operand::Vccz | Operand::Execz => {
-                let v = self.own_mask(if o == Operand::Vccz { VCC } else { EXEC });
+                let v = self.tested_mask(if o == Operand::Vccz { VCC } else { EXEC });
                 let zero = self.i32(0);
                 let z = self.b.cmp(Pred::IEq, v, zero);
                 self.zext(z, self.t.i32)
@@ -596,7 +721,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
     /// Writes `v[n]` in the lanes EXEC enables.
     pub fn vdst(&mut self, n: u8, v: Value) {
         let active = self.active();
-        let slot = VGPR + Slot::from(n);
+        let slot = self.vgpr(n);
         let old = self.get(slot);
         let v = self.b.select(active, v, old);
         self.set(slot, v);
