@@ -33,6 +33,7 @@ pub mod states;
 mod testing;
 #[cfg(windows)]
 mod timing;
+pub mod views;
 
 #[cfg(windows)]
 pub use entry::{install, set_title_gdk};
