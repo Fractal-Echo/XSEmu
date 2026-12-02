@@ -117,9 +117,10 @@ needs `--set VICTORY_MEMORY_CENSUS=1`, because the launcher clears other `VICTOR
   counts them, beside the named objects and our pools' blocks. The rest is the driver's, plus
   objects nobody names.
 - `memory census, other private:` — the PC line's other private memory at host addresses, split
-  without walking any heap's blocks: thread stacks (allocations with a guard page), each process
-  heap's own count from `HeapSummary` (the default heap, which Rust's allocator and the C runtime
-  use, apart from the others, the driver's among them), what our counters say we hold in the
+  without walking any heap's blocks: thread stacks (allocations with a guard page), with
+  `VICTORY_MEMORY_CENSUS_HEAPS=1` each process heap's own count from `HeapSummary` (the default
+  heap, which Rust's allocator and the C runtime use, apart from the others; it holds each heap's
+  lock and held up a frame for about 0.5 s a pass with a 2.2 GB heap), what our counters say we hold in the
   default heap (shader containers in memory and in their file, translated shaders, snapshot
   buffers, DirectStorage's spare buffers, the APU heap), and the rest by allocation size.
 
