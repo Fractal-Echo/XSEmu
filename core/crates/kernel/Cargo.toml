@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 xsemu-loader.workspace = true
 xsemu-memory.workspace = true
+xsemu-settings.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 xsemu-telemetry.workspace = true

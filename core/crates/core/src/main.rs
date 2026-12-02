@@ -34,6 +34,7 @@ pub fn all_settings() -> Vec<Def> {
     #[cfg(windows)]
     defs.extend_from_slice(xsemu_gpu::SETTINGS);
     defs.extend_from_slice(xsemu_harness::SETTINGS);
+    defs.extend_from_slice(xsemu_kernel::SETTINGS);
     defs.extend_from_slice(xsemu_overlay::SETTINGS);
     defs.extend_from_slice(SETTINGS);
     defs

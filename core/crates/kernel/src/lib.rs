@@ -12,7 +12,8 @@
 //!    function is never a silent zero.
 //!
 //! Console system modules (xmem, d3d12_xs, the audio processors, ...) are [`Source::Console`]: the
-//! Core implements them or they trap. [`Binder`] applies the order and counts where imports went.
+//! Core implements them or they trap. The game runtime is the PC's or the Core's by the setting
+//! `kernel.gameruntime` ([`GameRuntime`]). [`Binder`] applies the order and counts where imports went.
 
 mod binder;
 pub mod cpus;
@@ -46,7 +47,18 @@ pub mod xmem;
 pub use binder::{Binder, HostLookup, MakeTrap, Route, Tally};
 pub use dlls::{Found, TitleDlls};
 pub use exports::{Export, Exports, family};
-pub use modules::{Source, file_name, is_bare_name, shipped_dlls, source};
+pub use modules::{GameRuntime, Source, file_name, game_runtime, is_bare_name, set_game_runtime, shipped_dlls, source};
+
+use xsemu_settings::{Apply, Def, Kind};
+
+pub const SETTINGS: &[Def] = &[Def {
+    id: "kernel.gameruntime",
+    group: "System",
+    label: "Game runtime",
+    help: "host: the PC's installed game runtime (Gaming Services) answers the title, with the Core in front where the console's differs. core: only the Core's own.",
+    kind: Kind::Choice { options: GameRuntime::OPTIONS, default: 0 },
+    apply: Apply::Restart,
+}];
 
 /// Every function the Core takes over from the modules a title imports.
 pub fn core_exports() -> Exports {

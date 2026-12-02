@@ -924,6 +924,7 @@ dependencies = [
  "windows",
  "xsemu-loader",
  "xsemu-memory",
+ "xsemu-settings",
  "xsemu-telemetry",
 ]
 
