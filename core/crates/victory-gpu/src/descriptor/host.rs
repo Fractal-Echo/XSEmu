@@ -5586,10 +5586,18 @@ impl HostHeap {
 
     /// Whether host slot `index` shows a window of title memory that a longer
     /// one took the place of (`crate::shadow::grow`).
+    /// Asked of every slot of every draw's table while any window is taken
+    /// over: by the buffer's address, with no reference taken and let go.
     pub(crate) fn shows_taken_over(&self, index: u32) -> bool {
-        crate::shadow::grow()
-            && crate::shadow::any_taken_over()
-            && self.kept_in(index).is_some_and(|shown| crate::shadow::taken_over(&shown))
+        use windows::core::Interface;
+        if !crate::shadow::grow() || !crate::shadow::any_taken_over() {
+            return false;
+        }
+        let Some(kept) = self.kept.get(index as usize) else {
+            return false;
+        };
+        let shown = kept.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|b| b.as_raw() as usize);
+        shown.is_some_and(crate::shadow::taken_over)
     }
 
     /// Host slot `index` is made again by the next [`HostHeap::mirror`] of
