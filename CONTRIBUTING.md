@@ -21,8 +21,9 @@ before anything else; a PR that does not meet them waits (or is closed after a w
    the usual ones out.
 4. **Up to date and reviewable:** it merges into `main` without conflicts, and keeps to the size and
    scope rules below. A PR that duplicates one already merged is closed.
-5. **The map stays true:** a PR that adds, moves or removes a path updates [`AGENTS.md`](AGENTS.md)
-   in the same PR.
+5. **The map stays true:** a PR that adds, moves or removes a path updates the nearest `AGENTS.md`
+   in the same PR: a Core crate's own (`core/crates/<crate>/AGENTS.md`) for a path inside it, the
+   root [`AGENTS.md`](AGENTS.md) for any other.
 
 The new XSEmu Core (`core/`, being rebuilt from scratch) adds its own merge rules here when it lands.
 
@@ -150,7 +151,8 @@ XSEmu is **GPL-3.0-or-later**.
 - `README.md` tells users what works. Update it when your change makes something work (or stop
   working) for them.
 - `AGENTS.md` is the map of the repository: every top-level folder, what it is for, where its tests
-  live. Keep it true in the same PR that changes a path.
+  live; each Core crate has its own beside its code. Keep the nearest one true in the same PR that
+  changes a path.
 - `HANDOFF.md` is the maintainer's status note. Do not rewrite it in a feature PR; if your change makes
   a statement in it wrong, point that out in the PR description.
 - Everything in the repository (code, comments, commit messages, docs) is in English.
