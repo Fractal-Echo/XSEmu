@@ -330,7 +330,7 @@ fn log() {
         log_process(&regions, walked, process_heaps.then_some(heaps.as_slice()));
     }
     if census {
-        crate::census::log(&regions, &heaps, census_heaps);
+        crate::census::log(&regions, &heaps, process_heaps || census_heaps);
     }
 }
 
