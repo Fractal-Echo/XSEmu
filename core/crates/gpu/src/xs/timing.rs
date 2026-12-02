@@ -4,7 +4,9 @@
 //! has passed it, on a later submit, so nothing waits on the GPU to measure it. A submit that
 //! finds its slot still in flight goes untimed.
 
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Threading::CreateEventW;
 use windows::core::Interface;
 use xsemu_telemetry::gpu::QueueBook;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
@@ -100,8 +102,9 @@ impl Timer {
         }
     }
 
-    /// Reads every slot the GPU has finished into the queue's book.
-    fn harvest(&mut self) {
+    /// Reads every slot the GPU has finished into the queue's book. The submit thread calls it on
+    /// each submit and every 100 ms while idle, so work is booked within about that of finishing.
+    pub fn harvest(&mut self) {
         // SAFETY: a valid fence.
         let done = unsafe { self.fence.GetCompletedValue() };
         let mut ns = 0u64;
@@ -143,7 +146,15 @@ impl Timer {
 }
 
 impl Drop for Timer {
+    /// The timer's lists, query heap and readback buffer stay until the GPU has run the last
+    /// submit that used them.
     fn drop(&mut self) {
+        // SAFETY: a valid fence; an unnamed auto-reset event for the wait.
+        if let Ok(event) = unsafe { CreateEventW(None, false, false, None) } {
+            let _ = d3d::wait(&self.fence, self.value, event);
+            // SAFETY: our own event.
+            let _ = unsafe { CloseHandle(event) };
+        }
         // SAFETY: unmapping the buffer this timer mapped.
         unsafe { self.readback.Unmap(0, None) };
     }

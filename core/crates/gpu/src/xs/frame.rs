@@ -6,7 +6,6 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -18,6 +17,8 @@ use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE, SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS,
     WaitForMultipleObjects,
 };
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::thread::{Role, spawn};
 
 use super::com::{ComPtr, E_INVALIDARG, Hresult, S_FALSE, S_OK};
@@ -103,8 +104,6 @@ impl Shared {
 /// The device's frame events and its screen.
 pub struct Frames {
     shared: Arc<Shared>,
-    fence: ID3D12Fence,
-    fence_value: AtomicU64,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -114,18 +113,19 @@ unsafe impl Send for Frames {}
 unsafe impl Sync for Frames {}
 
 impl Frames {
-    pub fn new(device: &ID3D12Device) -> windows::core::Result<Frames> {
-        // SAFETY: a valid device.
-        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
+    pub fn new() -> windows::core::Result<Frames> {
         // SAFETY: an unnamed auto-reset event.
         let wake = unsafe { CreateEventW(None, false, false, None)? };
         let freq = frequency();
         let state = State { pacer: Pacer::new(freq, now()), handles: Default::default(), screen: VecDeque::new(), stop: false };
         let shared = Arc::new(Shared { state: Mutex::new(state), changed: Condvar::new(), wake, freq });
         let clock = shared.clone();
-        let thread = spawn("gpu.pacing", Role::Present, move || pace(&clock))
-            .map_err(|e| windows::core::Error::new(windows::core::HRESULT(super::com::E_FAIL), e.to_string()))?;
-        Ok(Frames { shared, fence, fence_value: AtomicU64::new(0), thread: Some(thread) })
+        let thread = spawn("gpu.pacing", Role::Present, move || {
+            let _scope = owner_scope(Owner::TitleGraphics);
+            pace(&clock)
+        })
+        .map_err(|e| windows::core::Error::new(windows::core::HRESULT(super::com::E_FAIL), e.to_string()))?;
+        Ok(Frames { shared, thread: Some(thread) })
     }
 
     pub fn set_interval(&self, length_us: u32, period: u32, flags: u32) -> bool {
@@ -135,6 +135,7 @@ impl Frames {
     }
 
     pub fn schedule(&self, event: usize, offset_us: u32, enabled: bool, handles: Vec<usize>) {
+        let _scope = owner_scope(Owner::TitleGraphics);
         let mut s = self.shared.lock();
         s.pacer.schedule(event, offset_us, enabled);
         s.handles[event] = handles;
@@ -145,6 +146,7 @@ impl Frames {
     /// `WaitFrameEventX`: S_OK with what the wait took, or S_FALSE on a timeout. `objects` are
     /// handles that may end the wait too; the index of the one that did, or `None` for the event.
     pub fn wait(&self, event: usize, timeout_ms: u32, objects: &[usize], token_on_timeout: bool) -> (Hresult, u64, Option<u32>) {
+        let _scope = owner_scope(Owner::TitleGraphics);
         let called = now();
         let deadline = (timeout_ms != INFINITE).then(|| called + u64::from(timeout_ms) * self.shared.freq / 1000);
         let mut s = self.shared.lock();
@@ -173,17 +175,14 @@ impl Frames {
 
     /// `PresentX`'s call on the title's thread: the pacing learns the frame is on its way.
     pub fn presented(&self, token: u64, called: u64) {
+        let _scope = owner_scope(Owner::TitleGraphics);
         self.shared.lock().pacer.presented(token, called, now());
         self.shared.poke();
     }
 
-    /// The fence value the next presented frame waits for.
-    pub fn next_fence(&self) -> (ID3D12Fence, u64) {
-        (self.fence.clone(), self.fence_value.fetch_add(1, Ordering::AcqRel) + 1)
-    }
-
     /// The presenting side of the submit thread, once the host queue has the fence signal.
     pub fn deliver(&self, frame: ScreenFrame) {
+        let _scope = owner_scope(Owner::TitleGraphics);
         self.shared.lock().screen.push_back(frame);
         self.shared.changed.notify_all();
     }
@@ -200,9 +199,11 @@ impl Frames {
 
     /// The presenter showed `token`'s frame.
     pub fn flipped(&self, token: u64) {
+        let _scope = owner_scope(Owner::TitleGraphics);
         let mut s = self.shared.lock();
-        s.pacer.flipped(token, now());
-        set_all(&s.handles[FLIP]);
+        if s.pacer.flipped(token, now()) {
+            set_all(&s.handles[FLIP]);
+        }
         drop(s);
         self.shared.changed.notify_all();
         self.shared.poke();

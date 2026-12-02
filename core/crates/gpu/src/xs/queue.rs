@@ -4,14 +4,14 @@
 //! serialise their own calls and the Core adds no lock on that path beyond the channel.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAGS, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
-    ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
+    D3D12_FENCE_FLAG_NONE, ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
 };
 use windows::core::Interface;
 use xsemu_telemetry::Owner;
@@ -86,13 +86,22 @@ pub struct Queue {
     pub fields: QueueFields,
     pub host: ID3D12CommandQueue,
     pub kind: Kind,
+    /// `direct0`, `dma1`, …: its submit thread's and its GPU time's name.
+    pub name: String,
     desc: QueueDesc,
     ops: Option<Sender<Op>>,
     thread: Option<JoinHandle<()>>,
     /// Lists executed while open, for the queue's `KickoffX`.
     streaming: Mutex<Vec<Unknown>>,
+    /// Signalled after the work before each `PresentX`: the presenter waits on it, on this
+    /// queue's own timeline.
+    present_fence: ID3D12Fence,
+    presents: AtomicU64,
     device: ComPtr<Device>,
 }
+
+/// How often an idle submit thread reads its queue's finished timestamps.
+const HARVEST: std::time::Duration = std::time::Duration::from_millis(100);
 
 static QUEUES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
@@ -106,15 +115,26 @@ impl Queue {
         };
         // SAFETY: a valid device and description.
         let host: ID3D12CommandQueue = unsafe { device.inner.gpu.device.CreateCommandQueue(&host_desc)? };
+        // SAFETY: a valid device.
+        let present_fence: ID3D12Fence = unsafe { device.inner.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
         let (tx, rx) = channel::<Op>();
         let submit = host.clone();
         let n = QUEUES[kind as usize].fetch_add(1, Ordering::Relaxed);
         let name = format!("{}{n}", kind.label());
         let mut timer = Timer::new(&device.inner.gpu.device, &host, kind, &name);
-        let thread = spawn(&format!("gpu.submit/{name}"), Role::GpuSubmit, move || {
+        let thread_name = format!("gpu.submit/{name}");
+        let thread = spawn(&thread_name, Role::GpuSubmit, move || {
             let _scope = owner_scope(Owner::TitleGraphics);
-            for op in rx {
-                run(&submit, &mut timer, op);
+            loop {
+                match rx.recv_timeout(HARVEST) {
+                    Ok(op) => run(&submit, &mut timer, op),
+                    Err(RecvTimeoutError::Timeout) => {
+                        if let Some(t) = &mut timer {
+                            t.harvest();
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
             }
         })
         .map_err(|e| windows::core::Error::new(windows::core::HRESULT(super::com::E_FAIL), e.to_string()))?;
@@ -122,10 +142,13 @@ impl Queue {
             fields: QueueFields { kind: kind.console(), _pad: 0 },
             host,
             kind,
+            name,
             desc: QueueDesc { kind: kind.console(), priority: pc_priority, flags, node_mask: 0 },
             ops: Some(tx),
             thread: Some(thread),
             streaming: Mutex::new(Vec::new()),
+            present_fence,
+            presents: AtomicU64::new(0),
             device,
         })
     }
@@ -313,7 +336,8 @@ unsafe extern "system" fn present_x(p: This, count: u32, planes: *const PlanePar
     };
     let q = this(p);
     let frames = &q.device.inner.frames;
-    let (fence, value) = frames.next_fence();
+    let value = q.presents.fetch_add(1, Ordering::AcqRel) + 1;
+    let fence = q.present_fence.clone();
     frames.presented(token, called);
     q.send(Op::Present(ScreenFrame { token, planes, fence, value }, q.device.clone()));
     S_OK

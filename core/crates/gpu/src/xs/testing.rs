@@ -655,7 +655,8 @@ mod resources {
         let view: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) = call(d.as_raw(), "CreateRenderTargetView");
         // SAFETY: CreateRenderTargetView's shape.
         unsafe { view(d.as_raw(), rt.as_raw(), std::ptr::null(), rtv) };
-        for i in 1..=4u64 {
+        {
+            let i = 1;
             let a = allocator(&d, DIRECT);
             let l = list(&d, DIRECT, &a);
             let clear: unsafe extern "system" fn(*mut c_void, u64, *const [f32; 4], u32, *const c_void) =
@@ -669,10 +670,12 @@ mod resources {
             signal(&q, &f, i);
             wait_cpu(&f, i);
         }
+        // SAFETY: a live queue of ours.
+        let name = unsafe { crate::xs::com::downcast::<crate::xs::queue::Queue>(q.as_raw()) }.unwrap().inner.name.clone();
+        std::thread::sleep(Duration::from_millis(300));
         let loads = xsemu_telemetry::gpu::queue_loads(std::time::Instant::now(), Duration::from_secs(5));
-        let direct: Vec<_> = loads.iter().filter(|q| q.name.starts_with("direct")).collect();
-        assert!(direct.iter().any(|q| q.load > 0.0), "some direct queue was busy: {loads:?}");
-        println!("queue loads: {loads:?}");
+        let mine = loads.iter().find(|l| l.name == name).expect("the queue has a row");
+        assert!(mine.load > 0.0, "one submit, then idle, is still booked: {loads:?}");
     }
 }
 
