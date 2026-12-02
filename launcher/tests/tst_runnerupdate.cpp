@@ -895,6 +895,10 @@ void TestRunnerUpdate::theCardPicksAVersionAndRollsBack()
     auto* pick = picker->findChild<QAbstractButton*>(QStringLiteral("versionInstall-%1-v0.2.1").arg(installId()));
     QVERIFY(pick && pick->isVisibleTo(picker));
     QVERIFY2(pick->isEnabled(), qPrintable(QStringLiteral("a runner is busy: ") + s.runners.busyId()));
+    // a click lands where the button is in the window: wait until the picker has finished rising into
+    // place (its card drops the fade-in effect then) and the button is what is under that point
+    QTRY_VERIFY(!picker->findChild<QWidget*>(QStringLiteral("dialogCard"))->graphicsEffect());
+    QTRY_COMPARE(w.childAt(w.mapFromGlobal(pick->mapToGlobal(pick->rect().center()))), static_cast<QWidget*>(pick));
     QTest::mouseClick(pick, Qt::LeftButton);
     QPointer<Dialog> confirm;
     QTRY_VERIFY((confirm = w.findChild<Dialog*>(QStringLiteral("confirmVersion"))) && confirm->isVisible());
