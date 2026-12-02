@@ -16,7 +16,7 @@ use super::descriptors::{DSV, DescriptorHeap, HostViews, RTV, write_view};
 use super::entry::CreateDeviceParams;
 use super::fence::Fence;
 use super::frame::Frames;
-use super::heaps::Bindless;
+use super::heaps::{Bindless, HEAP_DESCRIPTORS};
 use super::list::{DmaList, GraphicsList};
 use super::pacing::{EVENTS, ORIGIN};
 use super::queue::{Queue, QueueDesc, QueueDescX};
@@ -69,7 +69,7 @@ impl Device {
         let mut reserved = [0; 16];
         reserved[0] = 1;
         let views = HostViews::new(&gpu.device);
-        let bindless = Arc::new(Bindless::new(&gpu.device).map_err(|e| e.code().0)?);
+        let bindless = Arc::new(Bindless::new(&gpu.device, HEAP_DESCRIPTORS).map_err(|e| e.code().0)?);
         let frames = Frames::new().map_err(|e| e.code().0)?;
         Ok(Device {
             fields: DeviceFields { null_constant_buffer: null_cb.base(), reserved },

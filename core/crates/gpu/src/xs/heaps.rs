@@ -109,11 +109,11 @@ pub struct Bound {
 }
 
 impl Bindless {
-    pub fn new(device: &ID3D12Device) -> windows::core::Result<Bindless> {
+    pub fn new(device: &ID3D12Device, descriptors: u32) -> windows::core::Result<Bindless> {
         let _scope = owner_scope(Owner::TitleGraphics);
         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: HEAP_DESCRIPTORS,
+            NumDescriptors: descriptors,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             NodeMask: 0,
         };
@@ -149,7 +149,7 @@ impl Bindless {
             stride,
             state: Mutex::new(State {
                 ranges: {
-                    let mut r = Ranges::new(HEAP_DESCRIPTORS);
+                    let mut r = Ranges::new(descriptors);
                     r.alloc(FIRST_FREE);
                     r
                 },
@@ -160,7 +160,7 @@ impl Bindless {
             }),
             _charges: [
                 charge(Owner::TitleGraphics, Domain::Ram, top_bytes + block_bytes + remap_bytes),
-                charge(Owner::TitleGraphics, Domain::Vram, u64::from(HEAP_DESCRIPTORS) * stride as u64),
+                charge(Owner::TitleGraphics, Domain::Vram, u64::from(descriptors) * stride as u64),
             ],
             top,
             blocks,

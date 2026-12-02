@@ -21,6 +21,11 @@ pub fn call<F: Copy>(raw: *mut c_void, method: &str) -> F {
 type Create3 = unsafe extern "system" fn(*mut c_void, *const c_void, *const Guid, *mut *mut c_void) -> Hresult;
 
 fn take(hr: Hresult, out: *mut c_void) -> Unknown {
+    if hr != S_OK {
+        // SAFETY: a plain query on a live device.
+        let removed = super::entry::tests::host_device().map(|d| unsafe { d.GetDeviceRemovedReason() });
+        eprintln!("the host device's removed reason: {removed:?}");
+    }
     assert_eq!(hr, S_OK);
     // SAFETY: the reference the creation call gave.
     unsafe { Unknown::from_raw(out) }.unwrap()
@@ -830,11 +835,11 @@ mod bindless {
         }
     }
 
-    /// A device of its own, so no other test takes its directory's blocks, and a host buffer.
-    fn own_bindless() -> Option<(Unknown, std::sync::Arc<crate::xs::heaps::Bindless>, windows::Win32::Graphics::Direct3D12::ID3D12Resource)>
-    {
-        let d = crate::xs::entry::tests::device_in(crate::xs::abi::Edition::Marked)?;
-        let b = bindless(&d);
+    /// A small bindless heap of its own on the host device, so no other test takes its directory's
+    /// blocks, and a host buffer to view.
+    fn own_bindless() -> Option<(Unknown, crate::xs::heaps::Bindless, windows::Win32::Graphics::Direct3D12::ID3D12Resource)> {
+        let d = title_device()?;
+        let b = crate::xs::heaps::Bindless::new(&crate::xs::entry::tests::host_device()?, 4096).unwrap();
         let up =
             resources::committed(&d, windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_UPLOAD, &resources::buffer(0x1_0000), 0xac3);
         Some((d, b, host_resource(&up)))
