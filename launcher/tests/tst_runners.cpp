@@ -72,6 +72,7 @@ private slots:
     void darnerCarriesVictoryNvidiaSettings();
     void sandbarRunner();
     void sandbarSettingsReachItsRuns();
+    void darnerSettingsReachItsRuns();
     void sandbarUploadHeapDetection();
     void sandbarRecommendation();
     void sandbarInstallsFromItsZip();
@@ -936,7 +937,6 @@ void TestRunners::darnerReplacesVictoryNvidia()
         QVERIFY2(name.startsWith(QLatin1String("DARNER_")), qPrintable(name));
 
     // the per-game frame rate cap the VIctory-NVIDIA card offered, under the same key and its new name
-    QCOMPARE(dn->settings.size(), 1);
     QCOMPARE(dn->settings.first().key, nv->settings.first().key);
     QCOMPARE(dn->settings.first().values, nv->settings.first().values);
     const QVariantMap thirty{{QStringLiteral("fps"), QStringLiteral("33333")}};
@@ -1056,46 +1056,29 @@ void TestRunners::sandbarRunner()
     QCOMPARE(sb->precacheMethod, QStringLiteral("victory.exe preload"));
 }
 
-// Every switch and per-game choice on SandBar's card reaches `victory play` as a --set, which wins
-// over what its F1 menu saved; at the runner's default a switch passes nothing, so the F1 menu rules.
-void TestRunners::sandbarSettingsReachItsRuns()
+// Every switch and per-game choice on a `play` runner's card (SandBar, Darner) reaches its run as a
+// --set, which wins over what its F1 menu saved; at the runner's default a switch passes nothing, so the
+// F1 menu rules. switches: key and the --set its other side passes; settings: key, value and its --set.
+static void menuChoicesReachRuns(const QString& id, const QList<QPair<QString, QString>>& switches, const QList<std::tuple<QString, QString, QString>>& settings)
 {
-    const RunnerSpec* sb = Runners::find(QStringLiteral("sandbar"));
-    QVERIFY(sb);
+    const RunnerSpec* r = Runners::find(id);
+    QVERIFY(r);
     const QString gameExe = QStringLiteral("C:/g/game_scarlett_master.exe");
-    const auto tokens = sb->tokens(QStringLiteral("C:/g"), gameExe, QStringLiteral("T"), QStringLiteral("lockhart"), 0);
-    const QStringList base = sb->runArguments(tokens, {}, {});
-    const auto extra = [&](const QHash<QString, bool>& choices, const QVariantMap& overrides) { return sb->runArguments(tokens, choices, overrides).mid(base.size()); };
+    const auto tokens = r->tokens(QStringLiteral("C:/g"), gameExe, QStringLiteral("T"), QStringLiteral("lockhart"), 0);
+    const QStringList base = r->runArguments(tokens, {}, {});
+    const auto extra = [&](const QHash<QString, bool>& choices, const QVariantMap& overrides) { return r->runArguments(tokens, choices, overrides).mid(base.size()); };
     const auto set = [](const QString& nameValue) { return QStringList{QStringLiteral("--set"), nameValue}; };
 
-    const QList<QPair<QString, QString>> switches = {{QStringLiteral("fullscreen"), QStringLiteral("VICTORY_FULLSCREEN=1")},
-                                                     {QStringLiteral("fpsLine"), QStringLiteral("VICTORY_FPS_LINE=0")},
-                                                     {QStringLiteral("reflections"), QStringLiteral("VICTORY_AMBIENT_SPECULAR=1")},
-                                                     {QStringLiteral("mouseKeyboard"), QStringLiteral("VICTORY_MNK=1")},
-                                                     {QStringLiteral("mouseCapture"), QStringLiteral("VICTORY_MOUSE_CAPTURE=1")},
-                                                     {QStringLiteral("englishKeys"), QStringLiteral("VICTORY_IME_ENGLISH=1")}};
-    QCOMPARE(sb->options.size(), switches.size());
+    QCOMPARE(r->options.size(), switches.size());
     for (const auto& [key, nameValue] : switches) {
-        const auto option = std::find_if(sb->options.begin(), sb->options.end(), [&key](const RunnerSpec::Option& o) { return o.key == key; });
-        QVERIFY2(option != sb->options.end(), qPrintable(key));
+        const auto option = std::find_if(r->options.begin(), r->options.end(), [&key](const RunnerSpec::Option& o) { return o.key == key; });
+        QVERIFY2(option != r->options.end(), qPrintable(key));
         QVERIFY2(!option->description.isEmpty() && option->environment.isEmpty(), qPrintable(key)); // `play` clears its environment
-        // its default passes nothing; the other side passes the switch
         QVERIFY2(extra({{key, option->on}}, {}).isEmpty(), qPrintable(key));
         QCOMPARE(extra({{key, !option->on}}, {}), set(nameValue));
     }
-    QVERIFY(std::find_if(sb->options.begin(), sb->options.end(), [](const RunnerSpec::Option& o) { return o.key == QLatin1String("fpsLine"); })->on);
-
-    const QList<std::tuple<QString, QString, QString>> settings = {
-        {QStringLiteral("fps"), QStringLiteral("16667"), QStringLiteral("VICTORY_FRAME_INTERVAL_US=16667")},
-        {QStringLiteral("vram"), QStringLiteral("8192"), QStringLiteral("VICTORY_VRAM_BUDGET_MB=8192")},
-        {QStringLiteral("dlssPreset"), QStringLiteral("auto"), QStringLiteral("VICTORY_DLSS_PRESET=auto")},
-        {QStringLiteral("ambient"), QStringLiteral("0"), QStringLiteral("VICTORY_AMBIENT=0")},
-        {QStringLiteral("fog"), QStringLiteral("1.5"), QStringLiteral("VICTORY_AMBIENT_AIR=1.5")},
-        {QStringLiteral("shadowLift"), QStringLiteral("0.15"), QStringLiteral("VICTORY_SHADOW_LIFT=0.15")},
-        {QStringLiteral("leaveOut"), QStringLiteral("731a39171b568298"), QStringLiteral("VICTORY_LEAVE_OUT=731a39171b568298")},
-        {QStringLiteral("controls"), QStringLiteral("gamepad"), QStringLiteral("VICTORY_CONTROLS=gamepad")}};
-    QCOMPARE(sb->settings.size(), settings.size());
-    for (const RunnerSpec::Setting& setting : sb->settings) {
+    QCOMPARE(r->settings.size(), settings.size());
+    for (const RunnerSpec::Setting& setting : r->settings) {
         QCOMPARE(setting.values.first(), QString());
         QCOMPARE(setting.labels.size(), setting.values.size());
         QVERIFY(!setting.description.isEmpty() && setting.variable.isEmpty());
@@ -1105,10 +1088,55 @@ void TestRunners::sandbarSettingsReachItsRuns()
     for (const auto& [key, value, nameValue] : settings) {
         QVERIFY2(extra({}, {{key, value}}) == set(nameValue), qPrintable(key));
         // nothing reaches the environment: `play` would clear it
-        QVERIFY(sb->settingEnvironment({{key, value}}).isEmpty());
+        QVERIFY(r->settingEnvironment({{key, value}}).isEmpty());
     }
     // a value the runner does not declare is ignored
     QVERIFY(extra({}, {{QStringLiteral("vram"), QStringLiteral("999999")}}).isEmpty());
+}
+
+void TestRunners::sandbarSettingsReachItsRuns()
+{
+    const QList<QPair<QString, QString>> switches = {{QStringLiteral("fullscreen"), QStringLiteral("VICTORY_FULLSCREEN=1")},
+                                                     {QStringLiteral("fpsLine"), QStringLiteral("VICTORY_FPS_LINE=0")},
+                                                     {QStringLiteral("reflections"), QStringLiteral("VICTORY_AMBIENT_SPECULAR=1")},
+                                                     {QStringLiteral("mouseKeyboard"), QStringLiteral("VICTORY_MNK=1")},
+                                                     {QStringLiteral("mouseCapture"), QStringLiteral("VICTORY_MOUSE_CAPTURE=1")},
+                                                     {QStringLiteral("englishKeys"), QStringLiteral("VICTORY_IME_ENGLISH=1")}};
+    const QList<std::tuple<QString, QString, QString>> settings = {
+        {QStringLiteral("fps"), QStringLiteral("16667"), QStringLiteral("VICTORY_FRAME_INTERVAL_US=16667")},
+        {QStringLiteral("vram"), QStringLiteral("8192"), QStringLiteral("VICTORY_VRAM_BUDGET_MB=8192")},
+        {QStringLiteral("dlssPreset"), QStringLiteral("auto"), QStringLiteral("VICTORY_DLSS_PRESET=auto")},
+        {QStringLiteral("ambient"), QStringLiteral("0"), QStringLiteral("VICTORY_AMBIENT=0")},
+        {QStringLiteral("fog"), QStringLiteral("1.5"), QStringLiteral("VICTORY_AMBIENT_AIR=1.5")},
+        {QStringLiteral("shadowLift"), QStringLiteral("0.15"), QStringLiteral("VICTORY_SHADOW_LIFT=0.15")},
+        {QStringLiteral("leaveOut"), QStringLiteral("731a39171b568298"), QStringLiteral("VICTORY_LEAVE_OUT=731a39171b568298")},
+        {QStringLiteral("controls"), QStringLiteral("gamepad"), QStringLiteral("VICTORY_CONTROLS=gamepad")}};
+    menuChoicesReachRuns(QStringLiteral("sandbar"), switches, settings);
+    const RunnerSpec* sb = Runners::find(QStringLiteral("sandbar"));
+    QVERIFY(std::find_if(sb->options.begin(), sb->options.end(), [](const RunnerSpec::Option& o) { return o.key == QLatin1String("fpsLine"); })->on);
+}
+
+// Darner's F1 menu rows on its card and Game details, delivered the same way
+void TestRunners::darnerSettingsReachItsRuns()
+{
+    const QList<QPair<QString, QString>> switches = {{QStringLiteral("fullscreen"), QStringLiteral("DARNER_FULLSCREEN=1")},
+                                                     {QStringLiteral("fpsLine"), QStringLiteral("DARNER_FPS_LINE=0")},
+                                                     {QStringLiteral("reflections"), QStringLiteral("DARNER_AMBIENT_SPECULAR=1")},
+                                                     {QStringLiteral("mouseKeyboard"), QStringLiteral("DARNER_MNK=1")},
+                                                     {QStringLiteral("mouseCapture"), QStringLiteral("DARNER_MOUSE_CAPTURE=1")},
+                                                     {QStringLiteral("englishKeys"), QStringLiteral("DARNER_IME_ENGLISH=1")},
+                                                     {QStringLiteral("vehicleCenter"), QStringLiteral("DARNER_VEHICLE_AUTO_CENTER=1")}};
+    const QList<std::tuple<QString, QString, QString>> settings = {
+        {QStringLiteral("fps"), QStringLiteral("16667"), QStringLiteral("DARNER_FRAME_INTERVAL_US=16667")},
+        {QStringLiteral("textureQuality"), QStringLiteral("half"), QStringLiteral("DARNER_TEXTURE_QUALITY=half")},
+        {QStringLiteral("vram"), QStringLiteral("8192"), QStringLiteral("DARNER_VRAM_BUDGET_MB=8192")},
+        {QStringLiteral("dlssPreset"), QStringLiteral("auto"), QStringLiteral("DARNER_DLSS_PRESET=auto")},
+        {QStringLiteral("sharpen"), QStringLiteral("0.35"), QStringLiteral("DARNER_SHARPEN=0.35")},
+        {QStringLiteral("ambient"), QStringLiteral("0"), QStringLiteral("DARNER_AMBIENT=0")},
+        {QStringLiteral("fog"), QStringLiteral("1.5"), QStringLiteral("DARNER_AMBIENT_AIR=1.5")},
+        {QStringLiteral("shadowLift"), QStringLiteral("0.15"), QStringLiteral("DARNER_SHADOW_LIFT=0.15")},
+        {QStringLiteral("controls"), QStringLiteral("dualsense"), QStringLiteral("DARNER_CONTROLS=dualsense")}};
+    menuChoicesReachRuns(QStringLiteral("darner"), switches, settings);
 }
 
 // Direct3D 12 GPU upload heaps: what Direct3D 12 answered decides; without an answer, the Windows build
