@@ -10,6 +10,7 @@ use xsemu_gpu::dispatch::Warp;
 use xsemu_shader::testing::{Case, suite};
 
 fn differs(warp: &Warp, case: &Case) -> Result<bool, String> {
+    eprintln!("  bisecting: {}", case.name);
     let translated = case.translate().map_err(|e| e.to_string())?;
     let got = warp.run(&translated.container, &case.user_data, case.out_bytes(), [case.groups, 1, 1])?;
     Ok(case.check(&got).is_err())
@@ -54,6 +55,7 @@ fn translated_programs_compute_what_the_reference_does() {
     let mut failures = Vec::new();
     for case in suite() {
         let layout = format!("{:?}", case.layout().expect("every case goes into blocks"));
+        eprintln!("{} ({layout})", case.name);
         let translated = case.translate().unwrap_or_else(|e| panic!("{}: {e}", case.name));
         let verdict =
             warp.run(&translated.container, &case.user_data, case.out_bytes(), [case.groups, 1, 1]).and_then(|got| case.check(&got));
