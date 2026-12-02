@@ -214,6 +214,7 @@ impl Bindless {
     }
 
     pub fn remove_heap(&self, start: u64, sampler: bool) {
+        let _scope = owner_scope(Owner::TitleGraphics);
         let mut s = self.lock();
         let Some(t) = (if sampler { s.samplers.remove(start) } else { s.tables.remove(start) }) else { return };
         let count = (t.bytes / u64::from(t.stride)) as u32;
@@ -240,12 +241,11 @@ impl Bindless {
 
     /// Makes `bytes` of `host` reachable by address from `address` on: raw views over it, at most
     /// 4 GiB each, and its pages in the directory. `writable` adds the views shaders write
-    /// through. `None` when the address isn't on a 64 KiB page or the heap or directory is full.
+    /// through. The range must be [`Bindless::reachable`]. `None`, with nothing left mapped, when
+    /// the heap or the directory is full.
     pub fn map_buffer(&self, host: &ID3D12Resource, address: u64, bytes: u64, writable: bool) -> Option<Bound> {
         let _scope = owner_scope(Owner::TitleGraphics);
-        if !address.is_multiple_of(PAGE) || bytes < 4 {
-            return None;
-        }
+        debug_assert!(Self::reachable(address, bytes));
         let mut s = self.lock();
         let mut bound = Bound { address, bytes, views: Vec::new() };
         let mut at = 0;
@@ -259,21 +259,32 @@ impl Bindless {
             bound.views.push(srv);
             let uav = if writable { srv + 1 } else { NONE };
             self.raw_views(host, at, len, srv, writable);
-            if !s.directory.map(address + at, len, srv, uav, 0) {
-                eprintln!(
-                    "xsemu-core: d3d12_xs: the GPU address directory is full; a buffer at {:#x} isn't reachable by address",
-                    address + at
-                );
-            }
+            let whole = s.directory.map(address + at, len, srv, uav, 0);
             self.write_pages(&mut s, address + at, len);
+            if !whole {
+                eprintln!("xsemu-core: d3d12_xs: the GPU address directory is full; a buffer at {:#x} can't be made", address + at);
+                drop(s);
+                self.unmap(Bound { bytes: at + len, ..bound });
+                return None;
+            }
             at += len;
         }
         Some(bound)
     }
 
+    /// Whether a buffer at `address` can be in the directory: it starts on a 64 KiB page and holds
+    /// at least one dword.
+    pub fn reachable(address: u64, bytes: u64) -> bool {
+        address.is_multiple_of(PAGE) && bytes >= 4
+    }
+
     pub fn unmap(&self, bound: Bound) {
+        let _scope = owner_scope(Owner::TitleGraphics);
         let mut s = self.lock();
-        s.directory.unmap(bound.address, bound.bytes);
+        for i in s.directory.unmap(bound.address, bound.bytes) {
+            // SAFETY: inside the blocks buffer.
+            unsafe { self.blocks.write(i, Entry::UNMAPPED) };
+        }
         self.write_pages(&mut s, bound.address, bound.bytes);
         for v in bound.views {
             s.ranges.free(v, 2);

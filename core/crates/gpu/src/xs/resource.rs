@@ -82,7 +82,12 @@ impl Chunks {
         let raw = whole_chunk(device, &heap, size)
             .inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: title memory at {base:#x} isn't reachable by address: {e}"))
             .ok();
-        let bound = raw.as_ref().and_then(|r| bindless.map_buffer(r, base, size, true));
+        let bound = match &raw {
+            Some(r) => Some(bindless.map_buffer(r, base, size, true).ok_or_else(|| {
+                windows::core::Error::new(windows::core::HRESULT(super::com::E_OUTOFMEMORY), "the GPU address directory is full")
+            })?),
+            None => None,
+        };
         let c = Arc::new(Chunk { heap, base, _raw: raw, bound: Mutex::new(bound), bindless: bindless.clone() });
         open.retain(|_, w| w.strong_count() > 0);
         open.insert(base, Arc::downgrade(&c));
@@ -338,23 +343,30 @@ impl Resource {
     }
 }
 
-/// Puts a new resource in the registry descriptors read; call once it has its final address.
-pub fn register(r: &ComPtr<Resource>) {
+/// Puts a new resource in the registry descriptors read, and a buffer with memory of its own in
+/// the address directory; call once it has its final address. False when the directory has no
+/// room for it: the resource can't be made.
+pub fn register(r: &ComPtr<Resource>) -> bool {
     let _scope = owner_scope(Owner::TitleGraphics);
     LIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(r.inner.serial, r.as_raw() as usize);
     let res = &r.inner;
     if !is_buffer(&res.desc) {
-        return;
+        return true;
     }
     // SAFETY: a valid resource.
     let host_flags = unsafe { res.host.GetDesc() }.Flags;
     let writable = match res.backing {
         Backing::Mapped if res.heap.Type == D3D12_HEAP_TYPE_UPLOAD => false,
         Backing::Address { .. } => host_flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
-        _ => return,
+        _ => return true,
     };
-    *res.bound.lock().unwrap_or_else(|e| e.into_inner()) =
-        res.device.inner.bindless.map_buffer(&res.host, res.address, res.desc.Width, writable);
+    if !Bindless::reachable(res.address, res.desc.Width) {
+        return true;
+    }
+    let bound = res.device.inner.bindless.map_buffer(&res.host, res.address, res.desc.Width, writable);
+    let made = bound.is_some();
+    *res.bound.lock().unwrap_or_else(|e| e.into_inner()) = bound;
+    made
 }
 
 impl Drop for Resource {

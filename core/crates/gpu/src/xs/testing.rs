@@ -829,4 +829,49 @@ mod bindless {
             println!("SKIPPED: this host maps upload buffers off a 64 KiB page");
         }
     }
+
+    /// A device of its own, so no other test takes its directory's blocks, and a host buffer.
+    fn own_bindless() -> Option<(Unknown, std::sync::Arc<crate::xs::heaps::Bindless>, windows::Win32::Graphics::Direct3D12::ID3D12Resource)>
+    {
+        let d = crate::xs::entry::tests::device_in(crate::xs::abi::Edition::Marked)?;
+        let b = bindless(&d);
+        let up =
+            resources::committed(&d, windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_UPLOAD, &resources::buffer(0x1_0000), 0xac3);
+        Some((d, b, host_resource(&up)))
+    }
+
+    #[test]
+    fn a_recycled_directory_block_carries_no_stale_entries_to_the_gpu() {
+        let Some((_d, b, host)) = own_bindless() else { return };
+        let (one, other) = (0x7100_0003_0000u64, 0x7200_0007_0000u64);
+        let first = b.map_buffer(&host, one, 0x1_0000, false).unwrap();
+        assert_ne!(b.gpu_entry(one).srv, NONE);
+        b.unmap(first);
+        let second = b.map_buffer(&host, other, 0x1_0000, false).unwrap();
+        assert_ne!(b.gpu_entry(other).srv, NONE);
+        assert_eq!(
+            b.gpu_entry(other - 0x4_0000),
+            crate::xs::bindless::Entry::UNMAPPED,
+            "page 3 of the reused block was cleared on the GPU"
+        );
+        b.unmap(second);
+    }
+
+    #[test]
+    fn a_full_directory_refuses_and_leaves_nothing_mapped() {
+        let Some((_d, b, host)) = own_bindless() else { return };
+        let region = |i: u64| (0x7300 + i) << 32;
+        let held: Vec<_> = (0..crate::xs::heaps::BLOCKS as u64).map(|i| b.map_buffer(&host, region(i), 0x1_0000, false).unwrap()).collect();
+        let last = region(crate::xs::heaps::BLOCKS as u64);
+        assert!(b.map_buffer(&host, last, 0x1_0000, false).is_none());
+        assert_eq!(b.lookup(last), crate::xs::bindless::Entry::UNMAPPED);
+        assert_eq!(b.gpu_entry(last), crate::xs::bindless::Entry::UNMAPPED);
+        let straddle = last - 0x1_0000;
+        assert!(b.map_buffer(&host, straddle, 0x2_0000, false).is_none(), "its second page needs a block there isn't");
+        assert_eq!(b.lookup(straddle).srv, NONE, "its first page was rolled back");
+        for h in held {
+            b.unmap(h);
+        }
+        assert!(b.map_buffer(&host, last, 0x1_0000, false).is_some(), "blocks come back");
+    }
 }

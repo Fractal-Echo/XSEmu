@@ -160,7 +160,10 @@ impl Directory {
         true
     }
 
-    pub fn unmap(&mut self, address: u64, bytes: u64) {
+    /// Unmaps the pages of `[address, address + bytes)`, returning where their entries sit in the
+    /// flat array of blocks, so the GPU's copy can be cleared even when a block goes back.
+    pub fn unmap(&mut self, address: u64, bytes: u64) -> Vec<usize> {
+        let mut cleared = Vec::new();
         let pages = bytes.div_ceil(1 << PAGE_SHIFT);
         for i in 0..pages {
             let (top, page) = split(address + (i << PAGE_SHIFT));
@@ -171,6 +174,7 @@ impl Directory {
             let b = b as usize;
             if self.blocks[b][page].srv != NONE {
                 self.blocks[b][page] = Entry::UNMAPPED;
+                cleared.push(b * BLOCK_PAGES + page);
                 self.mapped[b] -= 1;
                 if self.mapped[b] == 0 {
                     self.top[top] = NONE;
@@ -179,6 +183,7 @@ impl Directory {
                 }
             }
         }
+        cleared
     }
 
     /// The page's entry, as a shader would find it.
@@ -248,7 +253,8 @@ mod tests {
         assert!(d.take_top_dirty());
         assert!(!d.take_top_dirty());
         assert_eq!(d.slot(start + 0x1_0000), Some(d.top[2] as usize * BLOCK_PAGES));
-        d.unmap(start, 0x1_0000);
+        let first = d.slot(start).unwrap();
+        assert_eq!(d.unmap(start, 0x1_0000), vec![first], "the cleared slot, though its block went back");
         assert_eq!(d.top[1], NONE, "its only page went");
         assert_eq!(d.lookup(start), Entry::UNMAPPED);
         assert!(d.map(0x7_0000_0000, 0x1_0000, 1, NONE, 0), "the freed block is reused");

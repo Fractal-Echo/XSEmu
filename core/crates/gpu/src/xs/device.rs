@@ -304,7 +304,9 @@ fn hand_resource(r: windows::core::Result<Resource>, iid: *const Guid, out: *mut
     match r {
         Ok(r) => {
             let r = ComPtr::new(r);
-            register(&r);
+            if !register(&r) {
+                return E_OUTOFMEMORY;
+            }
             if out.is_null() {
                 return super::com::S_FALSE;
             }
