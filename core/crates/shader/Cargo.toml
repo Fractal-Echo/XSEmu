@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The reference interpreter, the test dump and the program generator the dispatch tests use.
+testing = []
+
 [dependencies]
 miniz_oxide = "0.8"
 

@@ -74,6 +74,21 @@ pub struct Translated {
 const MODEL: u32 = 6;
 
 pub fn translate(native: &NativeProgram) -> Result<Translated> {
+    translate_with(native, &[])
+}
+
+/// The space of the test dump's UAV, `u0`: a raw buffer.
+pub const DUMP_SPACE: u32 = 100;
+
+/// [`translate`], with an epilogue that writes `dump`'s registers, as each console thread holds them when it ends, to
+/// the raw UAV `u0, space 100`: dword `(group.x * threads + thread) * dump.len() + k` for `dump[k]`, for every thread
+/// of the group whatever EXEC holds. Groups go along x only. For the dispatch tests.
+#[cfg(any(test, feature = "testing"))]
+pub fn translate_dumping(native: &NativeProgram, dump: &[Operand]) -> Result<Translated> {
+    translate_with(native, dump)
+}
+
+fn translate_with(native: &NativeProgram, dump: &[Operand]) -> Result<Translated> {
     let StageIo::Cs(io) = &native.io else { return Err(Refusal::Stage(native.stage)) };
     let program = Program::build(&native.code, native.stage, native.wave).map_err(Refusal::Cfg)?;
     let layout = layout(&program);
@@ -83,6 +98,8 @@ pub fn translate(native: &NativeProgram) -> Result<Translated> {
     let (main, double_ext) = {
         let b = m.define("main", t.void, &[], &[]);
         let mut cx = Ctx::new(b, t, &program, layout);
+        cx.dump = dump.to_vec();
+        cx.threads = io.threads.iter().product();
         cx.prologue(io)?;
         for block in program.rpo() {
             cx.block(block as usize)?;
@@ -100,6 +117,9 @@ pub fn translate(native: &NativeProgram) -> Result<Translated> {
         let mut cb = Resource::new(Class::Cbv, shape::CBUFFER, 0, 0, 1);
         cb.size = user_data_bytes(user_sgprs);
         entry.resources.push(cb);
+    }
+    if !dump.is_empty() {
+        entry.resources.push(Resource::new(Class::Uav, shape::RAW_BUFFER, DUMP_SPACE, 0, 1));
     }
     (entry.flags, entry.features) = flags(&m, double_ext);
     entry.metadata(&mut m, main);
@@ -136,6 +156,9 @@ fn flags(m: &Module, double_ext: bool) -> (u64, u64) {
     if m.has_type(&Type::Double) {
         flags |= 1 << 2;
         features |= 0x1;
+    }
+    if m.declares(|name| name.starts_with("dx.op.buffer")) {
+        flags |= 1 << 4;
     }
     if m.has_type(&Type::Int(64)) {
         flags |= 1 << 20;
@@ -217,6 +240,9 @@ pub(crate) struct Ctx<'m, 'p> {
     /// In [`Layout::Pairs`], the scalar writes of a vector instruction's first pass, held until its second has read
     /// its sources.
     deferred: Option<Vec<(Slot, Value)>>,
+    /// The registers the test epilogue writes, and the console threads per group.
+    dump: Vec<Operand>,
+    threads: u32,
     /// The instruction being translated, for refusals.
     pub op: Op,
     /// Whether a conversion between doubles and integers was written (one of the double extensions).
@@ -252,6 +278,8 @@ impl<'m, 'p> Ctx<'m, 'p> {
             half: None,
             sub: 0,
             deferred: None,
+            dump: Vec::new(),
+            threads: 0,
             op: Op::SNop,
             double_ext: false,
         }
@@ -353,6 +381,62 @@ impl<'m, 'p> Ctx<'m, 'p> {
         Ok(())
     }
 
+    /// The test epilogue: each console thread's `dump` registers into `u0, space 100` (see [`translate_dumping`]).
+    fn write_dump(&mut self) {
+        if self.dump.is_empty() {
+            return;
+        }
+        let m = &mut *self.b.module;
+        let bind_ty = m.ty(Type::Struct(Some("dx.types.ResBind".into()), vec![self.t.i32, self.t.i32, self.t.i32, self.t.i8]));
+        let props_ty = m.ty(Type::Struct(Some("dx.types.ResourceProperties".into()), vec![self.t.i32, self.t.i32]));
+        let int = |m: &mut Module, ty, v| m.constant(Const::Int(ty, v));
+        let space = int(m, self.t.i32, DUMP_SPACE.into());
+        let bind = vec![int(m, self.t.i32, 0), int(m, self.t.i32, 0), space, int(m, self.t.i8, Class::Uav as i64)];
+        let bind = Value::Const(m.constant(Const::Aggregate(bind_ty, bind)));
+        let props = vec![int(m, self.t.i32, i64::from(shape::RAW_BUFFER) | 1 << 12), int(m, self.t.i32, 0)];
+        let props = Value::Const(m.constant(Const::Aggregate(props_ty, props)));
+        let (index, no) = (self.i32(0), self.b.module.i1(false));
+        let h =
+            self.op_call("dx.op.createHandleFromBinding", 217, self.t.handle, &[bind_ty, self.t.i32, self.t.i1], RN, &[bind, index, no]);
+        let uav = self.op_call("dx.op.annotateHandle", 216, self.t.handle, &[self.t.handle, props_ty], RN, &[h, props]);
+        let axis = self.i32(0);
+        let group = self.op_call("dx.op.groupId.i32", 94, self.t.i32, &[self.t.i32], RN, &[axis]);
+        let flat = self.op_call("dx.op.flattenedThreadIdInGroup.i32", 96, self.t.i32, &[], RN, &[]);
+        let threads = self.i32(self.threads.into());
+        let base = self.b.bin(BinOp::Mul, group, threads);
+        let subs: &[u8] = if self.layout == Layout::Pairs { &[0, 1] } else { &[0] };
+        for &sub in subs {
+            let thread = if self.layout == Layout::Pairs {
+                let k = self.i32(!31);
+                let wave = self.b.bin(BinOp::And, flat, k);
+                let wave = self.b.bin(BinOp::Add, wave, wave);
+                let off = self.i32(32 * i64::from(sub));
+                let t = self.b.bin(BinOp::Add, wave, off);
+                self.b.bin(BinOp::Add, t, self.lane)
+            } else {
+                flat
+            };
+            let (store, next) = (self.b.new_block(), self.b.new_block());
+            let inside = self.b.cmp(Pred::IUlt, thread, threads);
+            self.b.cond_br(inside, store, next);
+            self.b.at(store);
+            let at = self.b.bin(BinOp::Add, base, thread);
+            let n = self.i32(self.dump.len() as i64 * 4);
+            let at = self.b.bin(BinOp::Mul, at, n);
+            for k in 0..self.dump.len() {
+                let o = self.dump[k];
+                let v = self.with_sub(sub, |cx| cx.slot_of(o).map(|s| cx.get(s))).unwrap_or_else(|| self.i32(0));
+                let off = self.i32(4 * k as i64);
+                let byte = self.b.bin(BinOp::Add, at, off);
+                let (undef, mask) = (self.b.module.undef(self.t.i32), self.b.module.i8(1));
+                let params = [&[self.t.handle][..], &[self.t.i32; 6], &[self.t.i8]].concat();
+                self.op_call("dx.op.bufferStore.i32", 69, self.t.void, &params, NU, &[uav, byte, undef, v, undef, undef, undef, mask]);
+            }
+            self.b.br(next);
+            self.b.at(next);
+        }
+    }
+
     fn user_data_handle(&mut self, bytes: u32) -> Value {
         let m = &mut *self.b.module;
         let bind_ty = m.ty(Type::Struct(Some("dx.types.ResBind".into()), vec![self.t.i32, self.t.i32, self.t.i32, self.t.i8]));
@@ -383,7 +467,10 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 let c = self.cond(cond);
                 self.b.cond_br(c, self.first[taken as usize], self.first[next as usize]);
             }
-            Term::End => self.b.ret(None),
+            Term::End => {
+                self.write_dump();
+                self.b.ret(None)
+            }
         }
         self.exit[i] = self.b.current();
         self.filled[i] = true;
