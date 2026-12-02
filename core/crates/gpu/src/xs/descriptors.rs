@@ -315,6 +315,15 @@ impl DescriptorHeap {
         Ok(DescriptorHeap { desc, memory, device })
     }
 
+    /// The heap's first descriptor's address, its handle for the CPU and (shader visible) the GPU.
+    pub fn start(&self) -> u64 {
+        self.memory.region.base()
+    }
+
+    pub fn is_sampler(&self) -> bool {
+        self.desc.Type.0 != CBV_SRV_UAV
+    }
+
     pub fn shader_visible(&self) -> bool {
         self.desc.Flags.0 & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 != 0
     }

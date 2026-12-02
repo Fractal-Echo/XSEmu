@@ -1,0 +1,222 @@
+//! The binder: what a list's root arguments become for one translated program, as the binding
+//! contract (`xsemu_shader::binding`) lays it out. `b0` holds the program's user SGPRs as the
+//! console's driver would have loaded them from the root arguments, placed by the program's root
+//! layout; `b1` holds, per root slot holding a descriptor table, the table's index in the host heap
+//! (or in the sampler remap). Plain Rust: the lists record into [`Roots`], and the gpu crate's
+//! Windows side uploads what [`user_data`] and [`bindings`] give.
+
+use xsemu_shader::binding::{Bindings, MAX_TABLES, MAX_USER_SGPRS, UNRESOLVED};
+use xsemu_shader::container::native::{HwStage, RootParam, RootType};
+
+/// Root parameters a root signature can have.
+pub const ROOT_PARAMS: usize = MAX_TABLES;
+/// Dwords of root constants one parameter can hold.
+pub const ROOT_CONSTANTS: usize = 64;
+
+/// One root parameter's argument, as the list last set it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Arg {
+    Unset,
+    /// Root constants, written dword by dword.
+    Constants(Vec<u32>),
+    /// A root CBV, SRV or UAV: a GPU address.
+    Address(u64),
+    /// A descriptor table: the GPU handle of its first descriptor, a console heap address.
+    Table(u64),
+}
+
+/// The root arguments of one bind point (compute or graphics).
+#[derive(Clone, Debug)]
+pub struct RootArgs {
+    /// The console root signature they were set for, by identity.
+    signature: usize,
+    args: Vec<Arg>,
+}
+
+impl Default for RootArgs {
+    fn default() -> RootArgs {
+        RootArgs { signature: 0, args: vec![Arg::Unset; ROOT_PARAMS] }
+    }
+}
+
+impl RootArgs {
+    /// A new root signature drops the arguments; the same one keeps them (null is ignored).
+    pub fn set_signature(&mut self, signature: usize) {
+        if signature != 0 && signature != self.signature {
+            *self = RootArgs { signature, ..RootArgs::default() };
+        }
+    }
+
+    pub fn set_table(&mut self, index: u32, handle: u64) {
+        if let Some(a) = self.args.get_mut(index as usize) {
+            *a = Arg::Table(handle);
+        }
+    }
+
+    pub fn set_address(&mut self, index: u32, address: u64) {
+        if let Some(a) = self.args.get_mut(index as usize) {
+            *a = Arg::Address(address);
+        }
+    }
+
+    /// `values` into the constants of parameter `index` from dword `offset`; past the last
+    /// dword a parameter holds is dropped.
+    pub fn set_constants(&mut self, index: u32, offset: u32, values: &[u32]) {
+        let Some(a) = self.args.get_mut(index as usize) else { return };
+        if !matches!(a, Arg::Constants(_)) {
+            *a = Arg::Constants(vec![0; ROOT_CONSTANTS]);
+        }
+        let Arg::Constants(c) = a else { unreachable!("made above") };
+        for (slot, &v) in c.iter_mut().skip(offset as usize).zip(values) {
+            *slot = v;
+        }
+    }
+
+    pub fn get(&self, index: usize) -> &Arg {
+        self.args.get(index).unwrap_or(&Arg::Unset)
+    }
+}
+
+/// A list's root state: both bind points and the heaps `SetDescriptorHeaps` named.
+#[derive(Clone, Debug, Default)]
+pub struct Roots {
+    pub compute: RootArgs,
+    pub graphics: RootArgs,
+    /// The CBV/SRV/UAV heap's and the sampler heap's console addresses, 0 for none.
+    pub resource_heap: u64,
+    pub sampler_heap: u64,
+}
+
+/// User SGPRs a stage's hardware loads; the driver spills root layout dwords past them into a table
+/// in memory, which the Core doesn't make yet.
+pub fn user_registers(stage: HwStage) -> u32 {
+    if stage == HwStage::Cs { 16 } else { MAX_USER_SGPRS }
+}
+
+/// A program's user SGPRs, `b0`'s dwords, from the root arguments its layout names: constants as
+/// set, a root descriptor's 64-bit address as two dwords, a table's or a dynamic heap's 32-bit
+/// address (shader-visible heaps are below 4 GiB). `Err` with the user-data dword a layout entry
+/// needs past the stage's registers: the console spills those, and the Core doesn't yet.
+pub fn user_data(layout: &[RootParam], stage: HwStage, args: &RootArgs, roots: &Roots) -> Result<[u32; MAX_USER_SGPRS as usize], u32> {
+    let mut out = [0; MAX_USER_SGPRS as usize];
+    let registers = user_registers(stage);
+    for p in layout {
+        let mut held = [0u32; 2];
+        let words: &[u32] = match (p.root, args.get(usize::from(p.slot))) {
+            (RootType::Constants, Arg::Constants(c)) => &c[..c.len().min(p.sgprs as usize)],
+            (RootType::Descriptor, &Arg::Address(a)) => {
+                held = [a as u32, (a >> 32) as u32];
+                &held
+            }
+            (RootType::Table, &Arg::Table(h)) => {
+                held[0] = h as u32;
+                &held[..1]
+            }
+            (RootType::ResourceHeap, _) => {
+                held[0] = roots.resource_heap as u32;
+                &held[..1]
+            }
+            (RootType::SamplerHeap, _) => {
+                held[0] = roots.sampler_heap as u32;
+                &held[..1]
+            }
+            _ => continue,
+        };
+        for (k, &w) in words.iter().enumerate() {
+            let sgpr = u32::from(stage.user_sgpr(p.user_data)) + k as u32;
+            if sgpr >= registers {
+                return Err(u32::from(p.user_data) + k as u32);
+            }
+            out[sgpr as usize] = w;
+        }
+    }
+    Ok(out)
+}
+
+/// `b1`: the directory's and the remap's places and the write-view offset (`base`), with each
+/// root slot holding a table resolved: `resolve` gives a CBV/SRV/UAV table's host index, and
+/// `resolve_sampler` a sampler table's remap index, each [`UNRESOLVED`] for an address its kind
+/// of heap doesn't hold. The two kinds of heaps never share an address, so a table is whichever
+/// resolves.
+pub fn bindings(args: &RootArgs, base: &Bindings, resolve: impl Fn(u64) -> u32, resolve_sampler: impl Fn(u64) -> u32) -> Bindings {
+    let mut b = Bindings { tables: [UNRESOLVED; MAX_TABLES], ..*base };
+    for (k, t) in b.tables.iter_mut().enumerate() {
+        if let &Arg::Table(h) = args.get(k) {
+            *t = match resolve(h) {
+                UNRESOLVED => resolve_sampler(h),
+                i => i,
+            };
+        }
+    }
+    b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn param(root: RootType, sgprs: u32, user_data: u8, slot: u8) -> RootParam {
+        RootParam { root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot }
+    }
+
+    #[test]
+    fn root_arguments_become_the_user_sgprs_the_layout_names() {
+        let mut args = RootArgs::default();
+        args.set_signature(1);
+        args.set_constants(0, 1, &[7, 8]);
+        args.set_constants(0, 0, &[6]);
+        args.set_address(1, 0x1234_5678_9abc_def0);
+        args.set_table(2, 0x2000_0040);
+        let roots = Roots { resource_heap: 0x3000_0000, sampler_heap: 0x3100_0000, ..Roots::default() };
+        let layout = [
+            param(RootType::Constants, 3, 0, 0),
+            param(RootType::Descriptor, 2, 3, 1),
+            param(RootType::Table, 1, 5, 2),
+            param(RootType::ResourceHeap, 1, 6, 9),
+            param(RootType::SamplerHeap, 1, 7, 9),
+            param(RootType::StaticSampler, 0, 8, 3),
+        ];
+        let d = user_data(&layout, HwStage::Cs, &args, &roots).unwrap();
+        assert_eq!(d[..9], [6, 7, 8, 0x9abc_def0, 0x1234_5678, 0x2000_0040, 0x3000_0000, 0x3100_0000, 0]);
+
+        let merged = user_data(&layout[..1], HwStage::Gs, &args, &roots).unwrap();
+        assert_eq!(merged[8..11], [6, 7, 8], "merged stages take 8 system SGPRs first");
+    }
+
+    #[test]
+    fn a_layout_past_the_stages_registers_is_refused_by_its_dword() {
+        let mut args = RootArgs::default();
+        args.set_constants(0, 0, &[1; 4]);
+        let layout = [param(RootType::Constants, 4, 14, 0)];
+        assert_eq!(user_data(&layout, HwStage::Cs, &args, &Roots::default()), Err(16));
+        assert!(user_data(&layout, HwStage::Ps, &args, &Roots::default()).is_ok(), "graphics stages have 32");
+    }
+
+    #[test]
+    fn a_new_root_signature_drops_the_arguments_and_the_same_one_keeps_them() {
+        let mut args = RootArgs::default();
+        args.set_signature(1);
+        args.set_table(3, 0x100);
+        args.set_signature(1);
+        args.set_signature(0);
+        assert_eq!(args.get(3), &Arg::Table(0x100));
+        args.set_signature(2);
+        assert_eq!(args.get(3), &Arg::Unset);
+        args.set_table(99, 1);
+        args.set_constants(0, 63, &[1, 2]);
+        assert_eq!(args.get(0), &Arg::Constants([vec![0; 63], vec![1]].concat()), "past the last dword is dropped");
+    }
+
+    #[test]
+    fn tables_resolve_to_host_indices_of_their_kind() {
+        let mut args = RootArgs::default();
+        args.set_table(0, 0x1000);
+        args.set_table(2, 0x9000);
+        args.set_table(3, 0x5);
+        args.set_address(1, 0x1000);
+        let base = Bindings { directory_top: 1, directory: 2, sampler_remap: 3, uav_offset: 500, tables: [0; MAX_TABLES] };
+        let b = bindings(&args, &base, |a| if a == 0x1000 { 40 } else { UNRESOLVED }, |a| if a == 0x9000 { 7 } else { UNRESOLVED });
+        assert_eq!((b.directory_top, b.directory, b.sampler_remap, b.uav_offset), (1, 2, 3, 500));
+        assert_eq!(b.tables[..5], [40, UNRESOLVED, 7, UNRESOLVED, UNRESOLVED]);
+    }
+}

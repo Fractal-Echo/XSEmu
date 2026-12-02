@@ -8,6 +8,9 @@
 pub mod abi;
 #[cfg(windows)]
 mod allocator;
+#[cfg(windows)]
+mod arguments;
+pub mod binder;
 pub mod bindless;
 pub mod com;
 #[cfg(windows)]
@@ -35,6 +38,8 @@ mod pageables;
 mod queue;
 #[cfg(windows)]
 mod resource;
+#[cfg(windows)]
+mod signature;
 pub mod states;
 #[cfg(all(test, windows))]
 mod testing;
