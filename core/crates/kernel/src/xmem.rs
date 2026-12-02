@@ -200,7 +200,7 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
         if let (true, Some(r)) = (at != 0, held) {
             recount(r);
         }
-        return if at == 0 { 0 } else { base };
+        return at;
     }
     let granule = pages.bytes().max(0x1_0000);
     let len = round_up(size, pages.bytes().max(0x1000));
@@ -423,7 +423,8 @@ extern "system" fn xmem_free_default(address: *mut c_void, attributes: u64) {
     let heap = match a.route(0) {
         // SAFETY: the process heap, the title's Win32 heap.
         Route::Heap => unsafe { GetProcessHeap() }.ok(),
-        _ => pool(a.memory_type),
+        Route::Pooled => pool(a.memory_type),
+        Route::Direct => None,
     };
     if let Some(heap) = heap {
         let (align, owner) = if a.route(0) == Route::Heap { (16, Owner::TitleHeap) } else { (a.alignment_bytes(), owner(a.memory_type)) };
@@ -515,6 +516,9 @@ mod tests {
     const GPU_RW: u32 = 0x2000;
     const COHERENT: u32 = 0x2_0000;
 
+    /// The tests that count `title.graphics` bytes run one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     fn graphics_ram() -> i64 {
         LEDGER.bytes(Owner::TitleGraphics, Domain::Ram)
     }
@@ -527,6 +531,7 @@ mod tests {
 
     #[test]
     fn xmem_virtual_alloc_reserves_commits_and_reports_console_memory() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let tag = 0x41_4243u64 << 40;
         let kind = MEM_RESERVE.0 | MEM_COMMIT.0 | MEM_64K_PAGES;
         let before = graphics_ram();
@@ -549,7 +554,7 @@ mod tests {
         assert_ne!(big, 0);
         assert_eq!(big % 0x20_0000, 0, "2 MiB pages are 2 MiB aligned");
         let part = xmem_virtual_alloc((big + 0x1234) as *mut c_void, 0x10, MEM_COMMIT.0 | MEM_2MB_PAGES, XMEM_GRAPHICS, RW | GPU_RW);
-        assert_eq!(part as u64, big + 0x1234, "a commit inside a reservation");
+        assert_eq!(part as u64, big, "a commit inside a reservation, from the start of its page");
         assert_eq!(query(big).state & MEM_COMMIT.0, MEM_COMMIT.0);
         assert_eq!(virtual_free(big as *mut c_void, 0, MEM_RELEASE.0), 1);
 
@@ -575,6 +580,7 @@ mod tests {
 
     #[test]
     fn the_default_allocator_places_blocks_by_their_attributes() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let attributes = |memory_type: u64, alignment: u64| alignment << 24 | memory_type << 29;
         let before = graphics_ram();
         let small = xmem_alloc_default(40, attributes(0, 0));

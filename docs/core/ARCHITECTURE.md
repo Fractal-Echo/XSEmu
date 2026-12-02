@@ -399,7 +399,7 @@ The other modules exist as empty crates (a `lib.rs` that says what the crate own
 - `Region::reserve_watched` and `take_written`: the OS records writes (`MEM_WRITE_WATCH`), and one `GetWriteWatch` call with reset per reservation and sync point reads them. No guard pages, no `VirtualProtect` on the hot path.
 - Tests: synthetic patterns (sequential, scattered, overlapping mirrors, partial units, clipping, removal), a 2000-step random sequence checked against a naive per-unit model, and on Windows real writes into a watched region reaching only the mirrors that read them.
 
-Still to come in Phase 4: the VRAM budget and residency (5.6), owner-tagged pools, and the coherency classes read from the title's own protections once the kernel's XMem front end exists (Phase 3).
+Still to come in Phase 4: the VRAM budget and residency (5.6), owner-tagged pools, and reading each range's coherency class from the title's own protections into the tracker (`memory/src/console.rs` splits a console protection into the host's and its class; xmem keeps it per reservation).
 
 ## 13. Phase 3 as built so far
 
@@ -427,4 +427,11 @@ The first Core-owned functions: the library loader (`libloader.rs`), registered 
 - `GetModuleFileName*` gives the title's own paths, truncating as Windows does; `FreeLibrary` of a title module keeps it.
 - One reentrant loader lock covers loading and starting, as on Windows; each image's start is recorded before its `DllMain` runs, so a nested load never starts it twice, and a DLL whose `DllMain` returned FALSE stays refused (no handle, no exports). `LoadLibraryEx` opens a host module as data or resources when asked; a title DLL can't be (its code would run), and `DONT_RESOLVE_DLL_REFERENCES` isn't supported. The `A` functions convert through the ANSI code page both ways. `GetProcAddress` on the executable answers from its own export table.
 
-Next in Phase 3: the rest of the boot set: `VirtualAlloc`/`VirtualFree`/`VirtualQuery` and xmem, threads and their affinity and priority, `psm-appnotify`, processor and memory information; then d3d12_xs device creation.
+xmem, the console's memory module, is the Core's (`kernel/src/xmem.rs`; the ABI as values in `xalloc.rs`, from the GDK's facts in our own words):
+- `XMemVirtualAlloc` is `VirtualAlloc` with console page sizes (64 KiB and 2 MiB, aligned to their size), `XMemFlags` (32-bit and narrower address limits, the tag), and console protections. The host gets each page's CPU protection only, and the console protection is kept with the reservation, so its coherency class (`memory/src/console.rs`) is there for the GPU module's tracking. The bytes committed are charged to `title.heap`, or `title.graphics` for graphics memory. The title frees that memory with `VirtualFree`, which the Core takes over to keep the charges right and passes on to the host.
+- `XMemVirtualQuery` adds the `XMemFlags`, console protection, page size and tag to the host's answer.
+- `XMemAlloc` goes through the title's hooks: the executable's `__XMemAllocationHooks__` export, else `XMemSetAllocationHooks`. `XMemAllocDefault` places a block the way the console's default allocator does: the title's Win32 heap for small CPU blocks, a heap per memory type for the other small blocks (so a page holds one type), and an xmem reservation for large, physical, 32-bit, 2 MiB-page or widely aligned ones. `XMemFreeDefault` finds the block the same way.
+- The title's budget is the default profile's, Series S in Standard mode: 7,998 MiB, 7,904 of it GPU-optimal. `XMemGetWorkingSetStatistics` reports it against what the ledger charges to the title. `XMemTransferMemory` gives the system memory in 2 MiB steps, and a retail console has no tools memory.
+- Still to come: physical pages and mapping them (`XMEM_MAPPABLE` reservations fail with `ERROR_NOT_SUPPORTED` until then), and xmem's write watch and heap functions, which trap by name. Graphics memory is given out before a D3D12 device exists, where the console refuses it.
+
+Next in Phase 3: the rest of the boot set: xmem's physical pages, threads and their affinity and priority, `psm-appnotify`, processor and memory information; then d3d12_xs device creation.
