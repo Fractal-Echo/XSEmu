@@ -287,8 +287,10 @@ impl DescriptorHeap {
         let len = bytes.next_multiple_of(0x10000);
         let shader_visible = desc.Flags.0 & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 != 0;
         let mirrored = shader_visible && matches!(desc.Type.0, CBV_SRV_UAV | SAMPLER | UNBOUNDED_SAMPLER);
-        let mut region = if mirrored {
-            Region::reserve_watched(None, len, Owner::TitleGraphics)?
+        // The console names a shader-visible table by a 32-bit user SGPR, so those heaps sit below
+        // 4 GiB, where that address is the whole address.
+        let mut region = if shader_visible {
+            Region::reserve_below(u32::MAX.into(), len, Owner::TitleGraphics, mirrored)?
         } else {
             Region::reserve(None, len, Owner::TitleGraphics)?
         };
