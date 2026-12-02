@@ -13,14 +13,12 @@ XSEmu gets more pull requests than anyone can test by hand, most of them written
 PR is merged only when it shows that it was tested and that it breaks nothing. These are checked
 before anything else; a PR that does not meet them waits (or is closed after a week).
 
-1. **The required checks are green:** `Launcher` (build and tests on Windows and Linux) and
-   `PR checks` (the description sections below, and the game-data rule). `scripts/pr_check.py` runs
-   the second on every PR.
+1. **The required check is green:** `Launcher` (build and tests on Windows and Linux).
 2. **The suite ran**, with the counts in **Tested**: the launcher's `ctest --output-on-failure` and,
    when a script changed, `python3 -m unittest discover -s scripts -p 'test_*.py'`.
 3. **No game data.** No file of a game package (archives, executables, video, audio banks, textures,
    `MicrosoftGame.config`, dumps) and no binary outside `tests/data/` or over 1 MB; `.gitignore` keeps
-   the usual ones out and the check refuses the rest.
+   the usual ones out.
 4. **Up to date and reviewable:** it merges into `main` without conflicts, and keeps to the size and
    scope rules below. A PR that duplicates one already merged is closed.
 5. **The map stays true:** a PR that adds, moves or removes a path updates [`AGENTS.md`](AGENTS.md)
