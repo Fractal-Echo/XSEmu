@@ -1,0 +1,214 @@
+//! The `d3d12_xs` entry points a title calls: device creation and the virtual-memory
+//! configuration that may come before it. One console device per process, as on the console;
+//! it lives on the host device the Core presents with ([`install`]), so the title's resources
+//! reach the swap chain without crossing devices.
+
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
+
+use super::Export;
+use super::abi::Guid;
+use super::com::{ComPtr, E_FAIL, E_INVALIDARG, E_POINTER, Hresult, S_OK};
+use super::device::Device;
+use crate::device::Gpu;
+
+/// The device-creation parameters (0x50 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CreateDeviceParams {
+    pub version: u32,
+    pub process_debug_flags: u32,
+    pub graphics_queue_ring_bytes: u32,
+    pub offchip_tessellation_buffer: u64,
+    pub graphics_scratch_bytes: u32,
+    pub compute_scratch_bytes: u32,
+    pub disable_geometry_shader_allocations: i32,
+    pub disable_tessellation_shader_allocations: i32,
+    pub disable_dxr: i32,
+    pub disable_automatic_dpbb_break_batch_events: i32,
+    pub dxr_stack_buffer: u64,
+    pub dxr_stack_buffer_override_bytes: u32,
+    pub create_device_flags: u32,
+    pub auto_hdr_paper_white_nits: u32,
+    pub disable_automatic_command_segment_chaining: i32,
+    pub amplification_indirect_args_bytes: u32,
+    pub amplification_payload_bytes: u32,
+}
+
+const _: () = {
+    assert!(size_of::<CreateDeviceParams>() == 0x50);
+    assert!(std::mem::offset_of!(CreateDeviceParams, offchip_tessellation_buffer) == 0x10);
+    assert!(std::mem::offset_of!(CreateDeviceParams, dxr_stack_buffer) == 0x30);
+    assert!(std::mem::offset_of!(CreateDeviceParams, create_device_flags) == 0x3c);
+    assert!(std::mem::offset_of!(CreateDeviceParams, amplification_payload_bytes) == 0x4c);
+};
+
+/// The SDK major version this layer speaks: every 2.x title passes `2 << 16 | minor`.
+const SDK_MAJOR: u32 = 2;
+
+/// `D3D12ConfigureVirtualMemoryX`'s in/out block (0x20 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VirtualMemoryConfig {
+    pub flags: u32,
+    pub page_table_4mb_pages: u32,
+    pub frame_buffer_preserve_bytes: u32,
+    pub min_valid_address: u64,
+    pub max_valid_address: u64,
+}
+
+const _: () = assert!(size_of::<VirtualMemoryConfig>() == 0x20 && std::mem::offset_of!(VirtualMemoryConfig, min_valid_address) == 0x10);
+
+/// The console's graphics address window: from 2 GiB, and the end the GDK's PC runtime answered on
+/// the user's PC (captain Drive, reports/ORACLE-d3d12x.md, row O1), whatever the flags.
+pub const MIN_GRAPHICS_ADDRESS: u64 = 0x8000_0000;
+pub const MAX_GRAPHICS_ADDRESS: u64 = 0x100_0000_0000;
+
+struct Host {
+    gpu: Arc<Gpu>,
+    raytracing: bool,
+}
+
+static HOST: Mutex<Option<Host>> = Mutex::new(None);
+static DEVICE: Mutex<Option<ComPtr<Device>>> = Mutex::new(None);
+
+/// The host device the console device is made on, and the `gpu.raytracing` setting (a restart
+/// setting, so read once). Without it, device creation makes a host device of its own.
+pub fn install(gpu: Arc<Gpu>, raytracing: bool) {
+    *HOST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Host { gpu, raytracing });
+}
+
+pub(super) fn functions() -> Vec<Export> {
+    let f = |name, address: usize| Export { module: "d3d12_xs", name, address: address as u64 };
+    vec![
+        f("D3D12XboxCreateDevice", create_device as *const () as usize),
+        f("D3D12ConfigureVirtualMemoryX", configure_virtual_memory as *const () as usize),
+    ]
+}
+
+/// `D3D12XboxCreateDevice(adapter, params, riid, out)`. The adapter is ignored: the console has
+/// one GPU, and the Core's is the host's.
+unsafe extern "system" fn create_device(
+    _adapter: *mut c_void,
+    params: *const CreateDeviceParams,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    if params.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the title's parameter block, checked above.
+    let params = unsafe { *params };
+    if params.version >> 16 != SDK_MAJOR {
+        eprintln!("xsemu-core: d3d12_xs device asked for SDK version {:#x}; this layer speaks {SDK_MAJOR}.x", params.version);
+        return E_INVALIDARG;
+    }
+    let mut device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    if device.is_none() {
+        let mut host = HOST.lock().unwrap_or_else(|e| e.into_inner());
+        if host.is_none() {
+            match Gpu::new(false) {
+                Ok(gpu) => *host = Some(Host { gpu, raytracing: false }),
+                Err(e) => return e.code().0,
+            }
+        }
+        let h = host.as_ref().expect("set above");
+        match Device::new(h.gpu.clone(), params, h.raytracing) {
+            Ok(d) => *device = Some(ComPtr::new(d)),
+            Err(hr) => return hr,
+        }
+    }
+    let d = device.as_ref().expect("set above");
+    if out.is_null() {
+        // The PC's convention: a null out pointer asks whether the device could be made.
+        return S_OK;
+    }
+    if iid.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the title's IID and out pointer, checked above.
+    unsafe { d.query(iid, out) }
+}
+
+/// `D3D12ConfigureVirtualMemoryX(config)`: only before the device exists. Writes the console's
+/// graphics address window back.
+unsafe extern "system" fn configure_virtual_memory(config: *mut VirtualMemoryConfig) -> Hresult {
+    if config.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the title's block, checked above.
+    let config = unsafe { &mut *config };
+    config.min_valid_address = MIN_GRAPHICS_ADDRESS;
+    config.max_valid_address = MAX_GRAPHICS_ADDRESS;
+    if DEVICE.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return E_FAIL;
+    }
+    if config.page_table_4mb_pages > 33 {
+        return E_INVALIDARG;
+    }
+    S_OK
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::xs::abi::{IID_DEVICE, IID_DEVICE8, IID_GRAPHICS_COMMAND_LIST};
+    use crate::xs::com::{E_NOINTERFACE, Unknown};
+
+    /// The console device as a title gets it, through the export: on WARP, or on the adapter there
+    /// is when WARP isn't (Wine). `None`, after printing SKIPPED, on a machine with neither.
+    pub(crate) fn title_device() -> Option<Unknown> {
+        {
+            let mut host = HOST.lock().unwrap_or_else(|e| e.into_inner());
+            if host.is_none() {
+                match Gpu::new(true).or_else(|_| Gpu::new(false)) {
+                    Ok(gpu) => *host = Some(Host { gpu, raytracing: false }),
+                    Err(e) => {
+                        println!("SKIPPED: no D3D12 adapter ({e})");
+                        return None;
+                    }
+                }
+            }
+        }
+        let create = functions().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().address;
+        // SAFETY: the export's own signature.
+        let create: unsafe extern "system" fn(*mut c_void, *const CreateDeviceParams, *const Guid, *mut *mut c_void) -> Hresult =
+            unsafe { std::mem::transmute(create as usize) };
+        let params = CreateDeviceParams { version: 0x0002_0004, graphics_queue_ring_bytes: u32::MAX, ..Default::default() };
+        let mut out = std::ptr::null_mut();
+        // SAFETY: valid parameters and out pointer.
+        assert_eq!(unsafe { create(std::ptr::null_mut(), &params, &IID_DEVICE, &mut out) }, S_OK);
+        // SAFETY: the reference the export gave.
+        unsafe { Unknown::from_raw(out) }
+    }
+
+    #[test]
+    fn the_device_answers_its_console_iids_and_is_one_per_process() {
+        let Some(d) = title_device() else { return };
+        let again = title_device().unwrap();
+        assert_eq!(d.as_raw(), again.as_raw());
+        let mut out = std::ptr::null_mut();
+        assert_eq!(unsafe { d.query(&IID_DEVICE8, &mut out) }, S_OK);
+        assert_eq!(out, d.as_raw());
+        // SAFETY: the reference QueryInterface gave.
+        drop(unsafe { Unknown::from_raw(out) });
+        assert_eq!(unsafe { d.query(&IID_GRAPHICS_COMMAND_LIST, &mut out) }, E_NOINTERFACE);
+        assert!(out.is_null());
+    }
+
+    #[test]
+    fn virtual_memory_is_configured_only_before_the_device() {
+        let mut c = VirtualMemoryConfig { flags: 1, page_table_4mb_pages: 3, ..Default::default() };
+        // SAFETY: a valid block.
+        let before = unsafe { configure_virtual_memory(&mut c) };
+        assert_eq!((c.min_valid_address, c.max_valid_address), (MIN_GRAPHICS_ADDRESS, MAX_GRAPHICS_ADDRESS));
+        let Some(_d) = title_device() else { return };
+        let mut c = VirtualMemoryConfig::default();
+        // SAFETY: a valid block.
+        assert_eq!(unsafe { configure_virtual_memory(&mut c) }, E_FAIL);
+        assert_eq!(c.min_valid_address, MIN_GRAPHICS_ADDRESS);
+        assert!(before == S_OK || before == E_FAIL, "another test may have made the device first");
+        // SAFETY: null is refused.
+        assert_eq!(unsafe { configure_virtual_memory(std::ptr::null_mut()) }, E_INVALIDARG);
+    }
+}

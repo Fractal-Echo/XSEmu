@@ -1,0 +1,378 @@
+//! Command queues. `ExecuteCommandLists`, `Signal` and `Wait` on a console queue go, in order, to
+//! that queue's submit thread and return at once; the submit thread makes the host calls
+//! (docs/core/ARCHITECTURE.md, section 6.2). Console queues aren't thread-safe, so titles
+//! serialise their own calls and the Core adds no lock on that path beyond the channel.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAGS, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
+    ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
+};
+use windows::core::Interface;
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
+use xsemu_telemetry::thread::{Role, spawn};
+
+use super::abi::Iface;
+use super::allocator::{Kind, Segment};
+use super::com::{Class, Com, ComPtr, E_INVALIDARG, Hresult, S_OK, Unknown, downcast};
+use super::device::Device;
+use super::fence::Fence;
+use super::list::{Batch, recorder};
+
+/// The PC-shaped queue description (`CreateCommandQueue`, `GetDesc`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QueueDesc {
+    pub kind: u32,
+    pub priority: i32,
+    pub flags: u32,
+    pub node_mask: u32,
+}
+
+/// `CreateCommandQueueX`'s description: the engine or pipe and the queue on it instead of a
+/// priority, which moves into bits 24-27 of the flags.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QueueDescX {
+    pub kind: u32,
+    pub flags: u32,
+    pub engine_or_pipe: u32,
+    pub queue_index: u32,
+}
+
+const PRIORITY_MASK: u32 = 0x0f00_0000;
+
+/// The console's queue priority (bits 24-27: 3, 5 and 7 are above medium) folded onto the host's
+/// normal and high.
+fn host_priority(flags: u32, pc_priority: i32) -> i32 {
+    let console = (flags & PRIORITY_MASK) >> 24;
+    if matches!(console, 3 | 5 | 7) || pc_priority >= D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0 {
+        D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0
+    } else {
+        D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0
+    }
+}
+
+enum Op {
+    Execute(Vec<Batch>),
+    Signal(ID3D12Fence, u64),
+    Wait(ID3D12Fence, u64),
+    Event(u32, Vec<u8>),
+    Marker(u32, Vec<u8>),
+    EndEvent,
+}
+
+// SAFETY: host fences are free-threaded; segments are `Send`.
+unsafe impl Send for Op {}
+
+/// The queue object's own field at +0x10 (24 bytes in all).
+#[repr(C)]
+pub struct QueueFields {
+    pub kind: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+pub struct Queue {
+    pub fields: QueueFields,
+    pub host: ID3D12CommandQueue,
+    pub kind: Kind,
+    desc: QueueDesc,
+    ops: Option<Sender<Op>>,
+    thread: Option<JoinHandle<()>>,
+    /// Lists executed while open, for the queue's `KickoffX`.
+    streaming: Mutex<Vec<Unknown>>,
+    device: ComPtr<Device>,
+}
+
+static QUEUES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+
+impl Queue {
+    pub fn new(device: ComPtr<Device>, kind: Kind, flags: u32, pc_priority: i32) -> windows::core::Result<Queue> {
+        let host_desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: kind.host(),
+            Priority: host_priority(flags, pc_priority),
+            Flags: D3D12_COMMAND_QUEUE_FLAGS((flags & !PRIORITY_MASK) as i32 & 1),
+            NodeMask: 0,
+        };
+        // SAFETY: a valid device and description.
+        let host: ID3D12CommandQueue = unsafe { device.inner.gpu.device.CreateCommandQueue(&host_desc)? };
+        let (tx, rx) = channel::<Op>();
+        let submit = host.clone();
+        let n = QUEUES[kind as usize].fetch_add(1, Ordering::Relaxed);
+        let thread = spawn(&format!("gpu.submit/{}{n}", kind.label()), Role::GpuSubmit, move || {
+            let _scope = owner_scope(Owner::TitleGraphics);
+            for op in rx {
+                run(&submit, op);
+            }
+        })
+        .map_err(|e| windows::core::Error::new(windows::core::HRESULT(super::com::E_FAIL), e.to_string()))?;
+        Ok(Queue {
+            fields: QueueFields { kind: kind.console(), _pad: 0 },
+            host,
+            kind,
+            desc: QueueDesc { kind: kind.console(), priority: pc_priority, flags, node_mask: 0 },
+            ops: Some(tx),
+            thread: Some(thread),
+            streaming: Mutex::new(Vec::new()),
+            device,
+        })
+    }
+
+    fn send(&self, op: Op) {
+        if let Some(tx) = &self.ops {
+            let _ = tx.send(op);
+        }
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        self.ops = None;
+        let streaming = std::mem::take(&mut *self.streaming.lock().unwrap_or_else(|e| e.into_inner()));
+        for u in &streaming {
+            // SAFETY: the queue holds a reference to each.
+            if let Some(r) = unsafe { recorder(u.as_raw()) } {
+                r.abandon_stream();
+            }
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// The submit thread's side of one operation.
+fn run(host: &ID3D12CommandQueue, op: Op) {
+    // SAFETY (whole function): a valid host queue; fences and lists are live while held here.
+    match op {
+        Op::Execute(batches) => {
+            let mut ready: Vec<Arc<Segment>> = Vec::new();
+            for b in batches {
+                match b {
+                    Batch::Closed(segments) => ready.extend(segments),
+                    Batch::Stream(rx) => {
+                        execute(host, &mut ready);
+                        for s in rx {
+                            execute(host, &mut vec![s]);
+                        }
+                    }
+                }
+            }
+            execute(host, &mut ready);
+        }
+        Op::Signal(f, v) => {
+            // SAFETY: as above.
+            let _ = unsafe { host.Signal(&f, v) };
+        }
+        Op::Wait(f, v) => {
+            // SAFETY: as above.
+            let _ = unsafe { host.Wait(&f, v) };
+        }
+        // SAFETY: the title's PIX payload, copied when the call was made.
+        Op::Event(meta, data) => unsafe { host.BeginEvent(meta, Some(data.as_ptr().cast()), data.len() as u32) },
+        // SAFETY: as above.
+        Op::Marker(meta, data) => unsafe { host.SetMarker(meta, Some(data.as_ptr().cast()), data.len() as u32) },
+        // SAFETY: as above.
+        Op::EndEvent => unsafe { host.EndEvent() },
+    }
+}
+
+/// One host `ExecuteCommandLists` for the segments gathered so far.
+fn execute(host: &ID3D12CommandQueue, segments: &mut Vec<Arc<Segment>>) {
+    if segments.is_empty() {
+        return;
+    }
+    let lists: Vec<Option<ID3D12CommandList>> = segments.iter().map(|s| s.list().cast().ok()).collect();
+    // SAFETY: closed host lists of this queue's type.
+    unsafe { host.ExecuteCommandLists(&lists) };
+    segments.clear();
+}
+
+type This = *mut Com<Queue>;
+
+fn this<'a>(p: This) -> &'a Queue {
+    // SAFETY: the table only reaches these functions through our queues.
+    unsafe { &(*p).inner }
+}
+
+impl Class for Queue {
+    const IFACE: Iface = Iface::CommandQueue;
+
+    fn methods() -> Vec<(&'static str, usize)> {
+        vec![
+            ("ExecuteCommandLists", execute_lists as *const () as usize),
+            ("ExecuteCommandLists2X", execute_lists_x as *const () as usize),
+            ("SetMarker", set_marker as *const () as usize),
+            ("BeginEvent", begin_event as *const () as usize),
+            ("EndEvent", end_event as *const () as usize),
+            ("InsertGpuMarker", insert_gpu_marker as *const () as usize),
+            ("InsertTimingMarker", insert_timing_marker as *const () as usize),
+            ("Signal", signal as *const () as usize),
+            ("SignalX", signal_x as *const () as usize),
+            ("Wait", wait as *const () as usize),
+            ("WaitX", wait_x as *const () as usize),
+            ("GetTimestampFrequency", timestamp_frequency as *const () as usize),
+            ("GetClockCalibration", clock_calibration as *const () as usize),
+            ("KickoffX", kickoff as *const () as usize),
+            ("GetDesc", get_desc as *const () as usize),
+        ]
+    }
+
+    fn parent(&self) -> Option<Unknown> {
+        Some(self.device.clone().into())
+    }
+
+    fn named(&self, name: &[u16]) {
+        super::device::name_host(&self.host, name);
+    }
+}
+
+unsafe extern "system" fn execute_lists(p: This, count: u32, lists: *const *mut c_void) {
+    let q = this(p);
+    if lists.is_null() {
+        return;
+    }
+    // SAFETY: the title's array of `count` list pointers.
+    let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+    let mut batches = Vec::with_capacity(lists.len());
+    for &l in lists {
+        // SAFETY: each is a live list pointer.
+        let Some(rec) = (unsafe { recorder(l) }) else {
+            eprintln!("xsemu-core: d3d12_xs: ExecuteCommandLists got an object that isn't a command list; skipped");
+            continue;
+        };
+        if rec.kind != q.kind {
+            eprintln!("xsemu-core: d3d12_xs: a {} list was executed on a {} queue; skipped", rec.kind.label(), q.kind.label());
+            continue;
+        }
+        match rec.submit() {
+            Ok(b) => {
+                if matches!(b, Batch::Stream(_)) {
+                    // SAFETY: a live list of ours.
+                    let mut s = q.streaming.lock().unwrap_or_else(|e| e.into_inner());
+                    s.retain(|u| {
+                        // SAFETY: the queue holds a reference to each.
+                        unsafe { recorder(u.as_raw()) }.is_some_and(|r| r.is_streaming())
+                    });
+                    s.extend(unsafe { Unknown::add_ref(l) });
+                }
+                batches.push(b);
+            }
+            Err(e) => eprintln!("xsemu-core: d3d12_xs: ExecuteCommandLists: {e}"),
+        }
+    }
+    q.send(Op::Execute(batches));
+}
+
+/// `ExecuteCommandLists2X(count, lists, frame token, flags)`: the token ties the work to a frame
+/// for the console's statistics; the lists run as with `ExecuteCommandLists`.
+unsafe extern "system" fn execute_lists_x(p: This, count: u32, lists: *const *mut c_void, _token: u64, _flags: u32) {
+    // SAFETY: same shape for the first three arguments.
+    unsafe { execute_lists(p, count, lists) }
+}
+
+fn payload(data: *const c_void, size: u32) -> Vec<u8> {
+    if data.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the title's PIX payload of `size` bytes.
+    unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) }.to_vec()
+}
+
+unsafe extern "system" fn set_marker(p: This, metadata: u32, data: *const c_void, size: u32) {
+    this(p).send(Op::Marker(metadata, payload(data, size)));
+}
+
+unsafe extern "system" fn begin_event(p: This, metadata: u32, data: *const c_void, size: u32) {
+    this(p).send(Op::Event(metadata, payload(data, size)));
+}
+
+unsafe extern "system" fn end_event(p: This) {
+    this(p).send(Op::EndEvent);
+}
+
+unsafe extern "system" fn insert_gpu_marker(_: This, _kind: u8, _data: *const c_void, _size: u32) {}
+
+unsafe extern "system" fn insert_timing_marker(_: This, _kind: u8) {}
+
+fn host_fence(fence: *mut c_void) -> Option<ID3D12Fence> {
+    // SAFETY: the title's fence pointer.
+    unsafe { downcast::<Fence>(fence) }.map(|f| f.inner.host.clone())
+}
+
+unsafe extern "system" fn signal(p: This, fence: *mut c_void, value: u64) -> Hresult {
+    let Some(f) = host_fence(fence) else { return E_INVALIDARG };
+    this(p).send(Op::Signal(f, value));
+    S_OK
+}
+
+/// `SignalX(fence, value, flush)`: the console's cache flushes before the signal are what a host
+/// signal does anyway (the queue's writes are visible to whoever sees the value).
+unsafe extern "system" fn signal_x(p: This, fence: *mut c_void, value: u64, _flush: u32) -> Hresult {
+    // SAFETY: same shape for the first three arguments.
+    unsafe { signal(p, fence, value) }
+}
+
+unsafe extern "system" fn wait(p: This, fence: *mut c_void, value: u64) -> Hresult {
+    let Some(f) = host_fence(fence) else { return E_INVALIDARG };
+    this(p).send(Op::Wait(f, value));
+    S_OK
+}
+
+/// `WaitX(fence, value, sync)`: the sync parameters name caches to invalidate after the wait,
+/// which the host's wait leaves coherent.
+unsafe extern "system" fn wait_x(p: This, fence: *mut c_void, value: u64, _sync: *mut c_void) -> Hresult {
+    // SAFETY: same shape for the first three arguments.
+    unsafe { wait(p, fence, value) }
+}
+
+unsafe extern "system" fn timestamp_frequency(p: This, out: *mut u64) -> Hresult {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: a valid host queue; the title's out pointer.
+    match unsafe { this(p).host.GetTimestampFrequency() } {
+        Ok(f) => {
+            // SAFETY: checked above.
+            unsafe { *out = f };
+            S_OK
+        }
+        Err(e) => e.code().0,
+    }
+}
+
+unsafe extern "system" fn clock_calibration(p: This, gpu: *mut u64, cpu: *mut u64) -> Hresult {
+    if gpu.is_null() || cpu.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: a valid host queue and the title's out pointers.
+    match unsafe { this(p).host.GetClockCalibration(gpu, cpu) } {
+        Ok(()) => S_OK,
+        Err(e) => e.code().0,
+    }
+}
+
+/// `KickoffX` on the queue: every list executed on it while open sends what it has recorded.
+unsafe extern "system" fn kickoff(p: This) {
+    let streaming = this(p).streaming.lock().unwrap_or_else(|e| e.into_inner());
+    for u in streaming.iter() {
+        // SAFETY: the queue holds a reference to each.
+        if let Some(r) = unsafe { recorder(u.as_raw()) } {
+            r.kickoff();
+        }
+    }
+}
+
+unsafe extern "system" fn get_desc(p: This, out: *mut QueueDesc) {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = this(p).desc };
+    }
+}
