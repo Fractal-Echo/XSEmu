@@ -214,19 +214,18 @@ fn data_reads(inst: &Inst, e: &crate::ir::Effects) -> Vec<usize> {
         Fields::Valu(v) => per_lane_mask(inst.op, v),
         _ => None,
     };
+    let mut pairs = vec![usize::from(EXEC)];
+    if srcs.iter().any(|o| matches!(o, Operand::Vccz)) {
+        pairs.push(usize::from(VCC));
+    }
+    pairs.extend(per_lane);
     let named = |s: usize| {
         srcs.iter().enumerate().any(|(i, o)| {
             let is_per_lane = matches!(&inst.fields, Fields::Valu(_)) && i == 2 && per_lane.is_some() && slot(*o) == per_lane;
-            !is_per_lane && slot(*o).is_some_and(|start| start == s || start + 1 == s)
+            !is_per_lane && slot(*o).is_some_and(|start| start == s || start + 1 == s && pairs.contains(&start))
         })
     };
-    let mut implicit = vec![usize::from(EXEC), usize::from(EXEC) + 1];
-    if srcs.iter().any(|o| matches!(o, Operand::Vccz)) {
-        implicit.extend([usize::from(VCC), usize::from(VCC) + 1]);
-    }
-    if let Some(p) = per_lane {
-        implicit.extend([p, p + 1]);
-    }
+    let implicit: Vec<usize> = pairs.iter().flat_map(|&p| [p, p + 1]).collect();
     e.reads
         .iter()
         .filter_map(|r| if let Reg::S(s) = r { Some(usize::from(*s)) } else { None })
@@ -393,6 +392,11 @@ mod tests {
     fn only_the_per_lane_operand_of_a_select_is_exempt() {
         let p = [vop(Op::VCndmaskB32, 0, [Some(Operand::ExecLo), Some(Operand::Int(0)), Some(Operand::Sgpr(4))], None)];
         assert_eq!(uses(&p), BTreeSet::from([Cross::MaskData]));
+        let beside = [
+            cmp(Operand::Sgpr(4)),
+            vop(Op::VCndmaskB32, 2, [Some(Operand::Sgpr(3)), Some(Operand::Vgpr(1)), Some(Operand::Sgpr(4))], None),
+        ];
+        assert!(uses(&beside).is_empty());
     }
 
     #[test]
