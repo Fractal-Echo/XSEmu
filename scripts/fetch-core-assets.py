@@ -7,7 +7,7 @@ is a constant of the format, not game data: the same file is what the launcher a
 the other VIctory forks, by the same SHA-256.
 
 This repository keeps no binaries outside tests/data/ (CONTRIBUTING.md, "No game data"), so the file
-is not committed with the import: this script fetches it from the pinned upstream tag and refuses
+is not committed with the import: this script fetches it from a pinned upstream commit and refuses
 anything whose SHA-256 is not the one below. It is idempotent - a file that already has the right
 hash is left alone - and CI runs it before building the Core.
 
@@ -25,19 +25,22 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# One entry per build-time file: where it goes in core/, the tag it comes from, its SHA-256.
-# The tag is the import's base (UPSTREAM.md); a moved tag is caught by the hash, not trusted.
-TAG = "v2026.11.29.04"
-REPOSITORY = "trustno1-coder/VIctory-NVIDIA"
+# One entry per build-time file: where it goes in core/, the URL it comes from, its SHA-256.
+# VIctory-NVIDIA's GitHub repository answers HTTP 451 since a DMCA notice on 2026-12-01, so the
+# import's tag (v2026.11.29.04) cannot be fetched there any more. Its author carries the project on
+# Codeberg as Darner, whose crates are renamed (victory-* -> darner-*) but whose tables are the same
+# file, by the same SHA-256 as at the import. The URL names a commit (v2026.12.01.02's), not a
+# branch or tag, and the hash is checked either way.
+REPOSITORY = "TrustNo1-Coder/Darner"
+COMMIT = "a7d321b149a42af233d7487b9656e1b61d27857b"
 ASSETS = [
     (
         "crates/victory-formats/src/bcpack-tables.bin",
-        f"https://raw.githubusercontent.com/{REPOSITORY}/{TAG}/crates/victory-formats/src/bcpack-tables.bin",
+        f"https://codeberg.org/{REPOSITORY}/raw/commit/{COMMIT}/crates/darner-formats/src/bcpack-tables.bin",
         "1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b",
     ),
 ]
-# raw.githubusercontent.com answers a request with no User-Agent, but says which one it saw; a
-# named one keeps the fetch out of the anonymous pool that gets rate limited.
+# A named User-Agent keeps the fetch out of the anonymous pools hosts rate limit.
 USER_AGENT = "xsemu-fetch-core-assets/1"
 
 
@@ -84,7 +87,7 @@ def main(argv: list[str]) -> int:
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)
         if not options.quiet:
-            print(f"{relative}: fetched {len(data)} bytes from {TAG}")
+            print(f"{relative}: fetched {len(data)} bytes from {REPOSITORY}@{COMMIT[:9]}")
     return 1 if failed else 0
 
 

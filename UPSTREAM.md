@@ -153,7 +153,9 @@ Local changes so far (one):
 The toolchain is the one `core/rust-toolchain.toml` pins (Rust 1.98.1, `x86_64-pc-windows-msvc`).
 The tree needs one file that this repository does not keep in git — `crates/victory-formats/src/
 bcpack-tables.bin`, the constant tables of the BCPack texture format, which `bcpack.rs` compiles in
-with `include_bytes!` (78 KB; no binaries outside `tests/data/`, per CONTRIBUTING.md):
+with `include_bytes!` (78 KB; no binaries outside `tests/data/`, per CONTRIBUTING.md). The script
+fetches it from Darner on Codeberg, the project's home since VIctory-NVIDIA's GitHub repository went
+under a DMCA block (HTTP 451) on 2026-12-01, and checks its SHA-256:
 
 ```powershell
 python scripts/fetch-core-assets.py                                  # once, and after an upstream bump
@@ -180,7 +182,7 @@ git merge -X subtree=core/ v2026.12.01.01
 python scripts/fetch-core-assets.py                                  # the tables may have a new SHA-256
 ```
 
-Then update the tag in three places that name it: the `TAG` in `scripts/fetch-core-assets.py` (with
+Then update the pin in three places that name it: the `COMMIT` in `scripts/fetch-core-assets.py` (with
 the new file's SHA-256), the "Core" row in `THIRD_PARTY.md`, and the runner's note in
 `launcher/src/core/Runner.cpp` (`Runners::build()`, the `xsemu-core` spec). Rebuild, and let the
 game run on it before the bump is merged: the tag is what players run.
