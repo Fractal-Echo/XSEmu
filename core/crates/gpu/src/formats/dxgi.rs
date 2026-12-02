@@ -205,6 +205,18 @@ fn depth_target_only(dxgi: u32) -> bool {
     matches!(dxgi, 20 | 40 | 45 | 55)
 }
 
+/// The typeless family of a depth format, which the host makes depth resources in so shaders can
+/// read them as the console's do; none for any other format.
+pub fn typeless_depth(dxgi: u32) -> Option<u32> {
+    match dxgi {
+        20 => Some(19),
+        40 => Some(39),
+        45 => Some(44),
+        55 => Some(53),
+        _ => None,
+    }
+}
+
 /// A view format that reads a depth-stencil format's stencil plane (plane 1).
 pub fn is_stencil_view(dxgi: u32) -> bool {
     matches!(dxgi, 22 | 47)
@@ -219,6 +231,11 @@ pub fn view_format(gfx10: u32, resource: u32) -> Option<u32> {
         return reads(resource).then_some(resource);
     }
     FAMILIES.iter().find(|&&(head, _)| head == resource)?.1.iter().copied().find(|&v| reads(v))
+}
+
+/// The typed members of typeless family `head`, which its views name; none for a typed format.
+pub fn family_members(head: u32) -> Option<&'static [u32]> {
+    FAMILIES.iter().find(|&&(h, _)| h == head).map(|f| f.1)
 }
 
 /// The DXGI format of a typed buffer view whose V# names GFX10 buffer format `gfx10`.
@@ -241,6 +258,16 @@ mod tests {
     const R32_FLOAT: u32 = 41;
     const D32_FLOAT: u32 = 40;
     const R32G32B32A32_FLOAT: u32 = 2;
+
+    #[test]
+    fn depth_formats_are_members_of_their_typeless_family() {
+        for depth in [20, 40, 45, 55] {
+            let head = typeless_depth(depth).unwrap();
+            assert!(family_members(head).unwrap().contains(&depth), "{depth} in {head}");
+        }
+        assert_eq!(typeless_depth(R32_FLOAT), None);
+        assert_eq!(family_members(R8G8B8A8_UNORM), None);
+    }
 
     #[test]
     fn dxgi_formats_name_their_gfx10_formats() {

@@ -5,7 +5,7 @@
 //! Where the host has no exact equivalent the nearest is used: `v_fma_f32` is DXIL's `FMad` (the driver may fuse it).
 
 use super::scalar::{bfe, compare};
-use super::{Ctx, EXEC, RN, Refusal, Result, Slot, VGPR};
+use super::{Ctx, EXEC, Layout, RN, Refusal, Result};
 use crate::dxil::{BinOp, CastOp, Pred, Value};
 use crate::isa::{Op, Operand, Valu, ValuEnc};
 
@@ -91,7 +91,7 @@ fn fk(cx: &mut Ctx<'_, '_>, v: &Valu) -> Result<Value> {
 
 /// The old value of the destination VGPR, for accumulating operations.
 fn acc(cx: &mut Ctx<'_, '_>, v: &Valu) -> Value {
-    let x = cx.get(VGPR + Slot::from(v.vdst));
+    let x = cx.get(cx.vgpr(v.vdst));
     cx.bitcast(x, cx.t.f32)
 }
 
@@ -917,41 +917,81 @@ fn lanes(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<bool> {
             mask_out(cx, v.sdst, carry)?;
         }
         "v_readfirstlane_b32" => {
-            let x = int(cx, v, 0)?;
-            let exec = cx.get(EXEC);
-            let first = bits_op(cx, 32, exec);
-            let zero = cx.i32(0);
-            let none = cx.b.cmp(Pred::ISlt, first, zero);
-            let lane = cx.b.select(none, zero, first);
-            let r = read_lane(cx, x, lane);
+            let r = if cx.layout() == Layout::Pairs {
+                let (x0, x1) = (cx.with_sub(0, |cx| int(cx, v, 0))?, cx.with_sub(1, |cx| int(cx, v, 0))?);
+                let (e0, e1) = (cx.get(EXEC), cx.get(EXEC + 1));
+                // The upper half's first lane only when the lower half has none and it has one; an empty EXEC reads
+                // console lane 0, as the hardware does.
+                let zero = cx.i32(0);
+                let none_low = cx.b.cmp(Pred::IEq, e0, zero);
+                let some_high = cx.b.cmp(Pred::INe, e1, zero);
+                let high = cx.b.bin(BinOp::And, none_low, some_high);
+                let (f0, f1) = (first_lane(cx, e0), first_lane(cx, e1));
+                let (r0, r1) = (read_lane(cx, x0, f0), read_lane(cx, x1, f1));
+                cx.b.select(high, r1, r0)
+            } else {
+                let x = int(cx, v, 0)?;
+                let exec = cx.get(EXEC);
+                let first = first_lane(cx, exec);
+                read_lane(cx, x, first)
+            };
             let d = Operand::scalar(v.vdst).ok_or(Refusal::Form(cx.op, "a vector destination"))?;
             cx.dst(d, r)?;
         }
         "v_readlane_b32" => {
-            let x = int(cx, v, 0)?;
             let lane = int(cx, v, 1)?;
             let m = cx.i32(31);
-            let lane = cx.b.bin(BinOp::And, lane, m);
-            let r = read_lane(cx, x, lane);
+            let low = cx.b.bin(BinOp::And, lane, m);
+            let r = if cx.layout() == Layout::Pairs {
+                let (x0, x1) = (cx.with_sub(0, |cx| int(cx, v, 0))?, cx.with_sub(1, |cx| int(cx, v, 0))?);
+                let (r0, r1) = (read_lane(cx, x0, low), read_lane(cx, x1, low));
+                let k = cx.i32(32);
+                let bit = cx.b.bin(BinOp::And, lane, k);
+                let zero = cx.i32(0);
+                let high = cx.b.cmp(Pred::INe, bit, zero);
+                cx.b.select(high, r1, r0)
+            } else {
+                let x = int(cx, v, 0)?;
+                read_lane(cx, x, low)
+            };
             let d = Operand::scalar(v.vdst).ok_or(Refusal::Form(cx.op, "a vector destination"))?;
             cx.dst(d, r)?;
         }
         "v_writelane_b32" => {
-            // Writes one lane whatever EXEC holds.
+            // Writes one lane whatever EXEC holds; in pairs, lane 32 and up is a thread's second console lane.
             let x = int(cx, v, 0)?;
             let lane = int(cx, v, 1)?;
             let m = cx.i32(31);
-            let lane = cx.b.bin(BinOp::And, lane, m);
+            let low = cx.b.bin(BinOp::And, lane, m);
             let here = cx.lane();
-            let mine = cx.b.cmp(Pred::IEq, here, lane);
-            let slot = VGPR + Slot::from(v.vdst);
-            let old = cx.get(slot);
-            let r = cx.b.select(mine, x, old);
-            cx.set(slot, r);
+            let mine = cx.b.cmp(Pred::IEq, here, low);
+            let subs: &[u8] = if cx.layout() == Layout::Pairs { &[0, 1] } else { &[0] };
+            for &sub in subs {
+                let mine = if cx.layout() == Layout::Pairs {
+                    let k = cx.i32(32);
+                    let bit = cx.b.bin(BinOp::And, lane, k);
+                    let want = cx.i32(32 * i64::from(sub));
+                    let half = cx.b.cmp(Pred::IEq, bit, want);
+                    cx.b.bin(BinOp::And, mine, half)
+                } else {
+                    mine
+                };
+                let slot = cx.with_sub(sub, |cx| cx.vgpr(v.vdst));
+                let old = cx.get(slot);
+                let r = cx.b.select(mine, x, old);
+                cx.set(slot, r);
+            }
         }
         "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
+            // The bits of the mask's half below this console lane: all of the low half for a lane above it, none of
+            // the high half for a lane below it.
             let (m, add) = (int(cx, v, 0)?, int(cx, v, 1)?);
-            let r = if name == "v_mbcnt_lo_u32_b32" {
+            let upper = cx.layout() == Layout::Pairs && cx.sub() == 1;
+            let lo = name == "v_mbcnt_lo_u32_b32";
+            let r = if lo && upper {
+                let n = bits_op(cx, 31, m);
+                cx.b.bin(BinOp::Add, n, add)
+            } else if lo || upper {
                 let bit = cx.lane_bit();
                 let one = cx.i32(1);
                 let below = cx.b.bin(BinOp::Sub, bit, one);
@@ -959,21 +999,33 @@ fn lanes(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<bool> {
                 let n = bits_op(cx, 31, x);
                 cx.b.bin(BinOp::Add, n, add)
             } else {
-                // A 32-lane wave has no lanes above 31, so none of the high half's bits are below this lane.
                 add
             };
             iout(cx, v, r)?;
         }
         "v_swap_b32" => {
             let Some(Operand::Vgpr(src)) = v.src[0] else { return Err(Refusal::Form(cx.op, "a source that isn't a VGPR")) };
-            let a = cx.get(VGPR + Slot::from(v.vdst));
-            let b = cx.get(VGPR + Slot::from(src));
+            let a = cx.get(cx.vgpr(v.vdst));
+            let b = cx.get(cx.vgpr(src));
             cx.vdst(v.vdst, b);
             cx.vdst(src, a);
         }
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// The lowest set bit of a mask, or 0 when it is empty.
+fn first_lane(cx: &mut Ctx<'_, '_>, mask: Value) -> Value {
+    let first = bits_op(cx, 32, mask);
+    let zero = cx.i32(0);
+    let none = cx.b.cmp(Pred::ISlt, first, zero);
+    cx.b.select(none, zero, first)
+}
+
+/// Lane operations that read or write both of a thread's console lanes at once in pairs: lowered once, not per pass.
+pub(super) fn once(op: Op) -> bool {
+    matches!(op, Op::VReadfirstlaneB32 | Op::VReadlaneB32 | Op::VWritelaneB32)
 }
 
 fn read_lane(cx: &mut Ctx<'_, '_>, x: Value, lane: Value) -> Value {

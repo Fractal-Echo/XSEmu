@@ -395,6 +395,61 @@ mod resources {
         unsafe { f(l.as_raw(), 1, &b) };
     }
 
+    /// Depth targets are typeless on the host, so shaders can read them, and a depth view the title
+    /// leaves undescribed still clears; GPU-only resources take UAVs where the host allows.
+    #[test]
+    fn depth_is_typeless_on_the_host_and_gpu_only_resources_take_uavs() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_TYPELESS};
+        let Some(d) = title_device() else { return };
+        let depth_desc =
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_D32_FLOAT, Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..target(64) };
+        let depth = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &depth_desc, 0x10);
+        // SAFETY: plain queries on live resources.
+        let flags = |r: &Unknown| unsafe { super::host_resource(r).GetDesc() };
+        let host = flags(&depth);
+        assert_eq!(host.Format, DXGI_FORMAT_R32_TYPELESS);
+        assert!(!host.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+        let (viewed, _, writable) = crate::xs::resource::target_at(gpu_address(&depth), false).unwrap();
+        assert_eq!((viewed.host_format, viewed.viewed.format, writable), (39, 40, false));
+
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: 1, ..Default::default() };
+        let create: unsafe extern "system" fn(*mut c_void, *const D3D12_DESCRIPTOR_HEAP_DESC, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateDescriptorHeap");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateDescriptorHeap's shape.
+        let heap = take(unsafe { create(d.as_raw(), &heap_desc, &IID_DESCRIPTOR_HEAP, &mut out) }, out);
+        let start: unsafe extern "system" fn(*mut c_void) -> u64 = call(heap.as_raw(), "GetCPUDescriptorHandleForHeapStart");
+        // SAFETY: an 8-byte struct return.
+        let dsv = unsafe { start(heap.as_raw()) };
+        let view: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) = call(d.as_raw(), "CreateDepthStencilView");
+        // SAFETY: CreateDepthStencilView's shape, with no description.
+        unsafe { view(d.as_raw(), depth.as_raw(), std::ptr::null(), dsv) };
+        run(&d, DIRECT, |l| {
+            let clear: unsafe extern "system" fn(*mut c_void, u64, u32, f32, u8, u32, *const c_void) =
+                call(l.as_raw(), "ClearDepthStencilView");
+            // SAFETY: ClearDepthStencilView's shape: depth only, the whole view.
+            unsafe { clear(l.as_raw(), dsv, 1, 0.5, 0, 0, std::ptr::null()) };
+        });
+
+        let bindless = crate::xs::testing::bindless_of(&d);
+        let rt = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(64), 0x4);
+        assert_eq!(
+            flags(&rt).Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            bindless.typed_uav(28),
+            "a render target takes UAVs where its format has typed UAVs"
+        );
+        let typeless = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT(27), ..target(64) };
+        assert_eq!(
+            flags(&committed(&d, D3D12_HEAP_TYPE_DEFAULT, &typeless, 0)).Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            bindless.typed_uav(28),
+            "a typeless family takes UAVs where a member does"
+        );
+        let buf = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer(0x1_0000), 0);
+        assert!(flags(&buf).Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), "a GPU-only buffer");
+        let up = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(0x1_0000), 0xac3);
+        assert!(!flags(&up).Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), "an upload buffer can't");
+    }
+
     #[test]
     fn a_transition_barrier_has_the_pcs_layout() {
         let b = Barrier::transition(std::ptr::null_mut(), 7, 0x4, 0x800);
@@ -852,6 +907,11 @@ mod resources {
 }
 
 /// The host resource behind a console resource.
+fn bindless_of(d: &Unknown) -> std::sync::Arc<super::heaps::Bindless> {
+    // SAFETY: the title's device is ours.
+    unsafe { super::com::downcast::<super::device::Device>(d.as_raw()) }.unwrap().inner.bindless.clone()
+}
+
 fn host_resource(r: &Unknown) -> windows::Win32::Graphics::Direct3D12::ID3D12Resource {
     // SAFETY: a live resource of ours.
     unsafe { super::com::downcast::<super::resource::Resource>(r.as_raw()) }.unwrap().inner.host.clone()

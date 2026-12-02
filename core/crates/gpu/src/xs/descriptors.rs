@@ -12,6 +12,7 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use xsemu_memory::{Protect, Region};
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
@@ -173,13 +174,48 @@ pub unsafe fn host_view(handle: u64, kind: u32) -> Option<(ComPtr<Resource>, D3D
             gpu.CreateRenderTargetView(&r.host, d.as_ref().map(|d| d as *const _), v.handle);
         } else {
             let d = (record.has_desc != 0).then(|| std::ptr::read_unaligned(record.desc.as_ptr().cast::<D3D12_DEPTH_STENCIL_VIEW_DESC>()));
-            gpu.CreateDepthStencilView(&r.host, d.as_ref().map(|d| d as *const _), v.handle);
+            let d = depth_view(d, &r.desc);
+            gpu.CreateDepthStencilView(&r.host, Some(&d), v.handle);
         }
     }
     views.push((kind, key, v));
     let h = v.handle;
     drop(views);
     Some((resource, h))
+}
+
+/// A depth-stencil view's description, in the console resource's format where the title gave
+/// none: the host makes depth resources typeless, and a typeless resource's views name a format.
+fn depth_view(given: Option<D3D12_DEPTH_STENCIL_VIEW_DESC>, console: &D3D12_RESOURCE_DESC) -> D3D12_DEPTH_STENCIL_VIEW_DESC {
+    let format = console.Format;
+    if let Some(d) = given {
+        return D3D12_DEPTH_STENCIL_VIEW_DESC { Format: if d.Format == DXGI_FORMAT_UNKNOWN { format } else { d.Format }, ..d };
+    }
+    let array = u32::from(console.DepthOrArraySize);
+    let (dimension, anonymous) = match (console.Dimension, console.SampleDesc.Count > 1, array > 1) {
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, _, false) => {
+            (D3D12_DSV_DIMENSION_TEXTURE1D, D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture1D: D3D12_TEX1D_DSV { MipSlice: 0 } })
+        }
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, _, true) => (
+            D3D12_DSV_DIMENSION_TEXTURE1DARRAY,
+            D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture1DArray: D3D12_TEX1D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: 0, ArraySize: array } },
+        ),
+        (_, true, false) => {
+            (D3D12_DSV_DIMENSION_TEXTURE2DMS, D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2DMS: D3D12_TEX2DMS_DSV::default() })
+        }
+        (_, true, true) => (
+            D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY,
+            D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2DMSArray: D3D12_TEX2DMS_ARRAY_DSV { FirstArraySlice: 0, ArraySize: array } },
+        ),
+        (_, false, false) => {
+            (D3D12_DSV_DIMENSION_TEXTURE2D, D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 } })
+        }
+        (_, false, true) => (
+            D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+            D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: 0, ArraySize: array } },
+        ),
+    };
+    D3D12_DEPTH_STENCIL_VIEW_DESC { Format: format, ViewDimension: dimension, Flags: D3D12_DSV_FLAG_NONE, Anonymous: anonymous }
 }
 
 /// A console descriptor heap: title memory of `count` descriptors at the console's size.
