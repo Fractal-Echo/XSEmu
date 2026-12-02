@@ -292,6 +292,17 @@ impl Presenter {
         Ok(())
     }
 
+    /// The fence value the last submitted frame signals.
+    pub fn submitted(&self) -> u64 {
+        self.fence_value
+    }
+
+    /// The last frame fence value the GPU has reached.
+    pub fn completed(&self) -> u64 {
+        // SAFETY: a valid fence.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
     /// Waits until the GPU has finished everything submitted.
     pub fn idle(&mut self) -> Result<()> {
         self.fence_value += 1;

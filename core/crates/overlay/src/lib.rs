@@ -239,7 +239,8 @@ mod tests {
             ..Default::default()
         };
         let store = o.store.clone();
-        let mut out = o.ctx.run_pass(raw, |ctx| ui::panels(ctx, &store, &Snapshot::default(), &info(), 0.0));
+        let s = Snapshot { queues: vec![xsemu_telemetry::gpu::QueueLoad { name: "direct0".into(), load: 0.25 }], ..Snapshot::default() };
+        let mut out = o.ctx.run_pass(raw, |ctx| ui::panels(ctx, &store, &s, &info(), 0.0));
         out.textures_delta.clear();
         out
     }
@@ -253,6 +254,7 @@ mod tests {
             texts(&c.shape, &mut found);
         }
         assert!(found.iter().any(|(_, t)| t == "frame interval"), "the legend is drawn");
+        assert!(found.iter().any(|(_, t)| t.starts_with("queue direct0 · 25%")), "each queue's GPU time is drawn");
         for (font, text) in found {
             for ch in text.chars().filter(|c| !c.is_whitespace()) {
                 assert!(o.ctx.fonts_mut(|f| f.has_glyph(&font, ch)), "{ch:?} in {text:?} has no glyph in {font:?}");
