@@ -55,6 +55,10 @@ pub struct Loaded {
 /// binds them through the kernel at first call.
 pub fn load(pe: &Pe, file: &[u8], image: &mut [u8], base: u64, resolver: &dyn Resolver) -> Result<Loaded, Error> {
     pe.map_into(file, image)?;
+    let image = &mut image[..pe.size_of_image as usize];
+    if base.checked_add(u64::from(pe.size_of_image)).is_none_or(|end| end > pe::USER_SPACE_END) {
+        return Err(Error::Malformed("the base leaves no room for the image"));
+    }
     let relocations = reloc::apply(pe, image, base)?;
     let imports = imports::read(pe, image)?;
     let tls = tls::read(pe, image, base)?;
@@ -149,6 +153,33 @@ mod tests {
             reloc::apply(&there, &mut moved, pe.image_base).unwrap();
             assert!(moved == home, "{name} moves back byte for byte");
         }
+    }
+
+    #[test]
+    fn fixups_never_reach_past_the_image_into_a_larger_buffer() {
+        let mut file = Builder::sample().build();
+        file[0xc00..0xc04].copy_from_slice(&0x4000u32.to_le_bytes());
+        file[0xc08..0xc0a].copy_from_slice(&0xaffcu16.to_le_bytes());
+        let pe = Pe::parse(&file).unwrap();
+        let size = pe.size_of_image as usize;
+        let mut image = vec![0xcc; size + 16];
+        assert_eq!(load(&pe, &file, &mut image, pe.image_base + 0x10000, &Kernel).unwrap_err(), Error::Truncated("relocation target"));
+        assert!(image[size..].iter().all(|&b| b == 0xcc));
+        let past_the_top = pe::USER_SPACE_END - 0x1_0000;
+        assert_eq!(
+            load(&pe, &file, &mut image, past_the_top, &Kernel).unwrap_err(),
+            Error::Malformed("the base leaves no room for the image")
+        );
+    }
+
+    #[test]
+    fn a_tls_directory_with_callbacks_and_no_template_loads() {
+        let mut file = Builder::sample().build();
+        file[0x880..0x890].fill(0);
+        let pe = Pe::parse(&file).unwrap();
+        let mut image = vec![0; pe.size_of_image as usize];
+        let tls = load(&pe, &file, &mut image, pe.image_base, &Kernel).unwrap().tls.unwrap();
+        assert_eq!((tls.raw_data, tls.callbacks), (0..0, vec![0x1020]));
     }
 
     #[test]

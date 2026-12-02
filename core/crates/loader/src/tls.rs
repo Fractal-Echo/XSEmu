@@ -11,7 +11,8 @@ const MAX_CALLBACKS: u32 = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tls {
-    /// The initialised part of each thread's block, as RVAs into the image.
+    /// The initialised part of each thread's block, as RVAs into the image; empty (\`0..0\`) when
+    /// the directory only has callbacks.
     pub raw_data: Range<u32>,
     /// Zeroed bytes after the template.
     pub zero_fill: u32,
@@ -26,7 +27,10 @@ pub fn read(pe: &Pe, image: &[u8], base: u64) -> Result<Option<Tls>, Error> {
     let rva = |va: u64, what: &'static str| -> Result<u32, Error> {
         va.checked_sub(base).filter(|&r| r <= u64::from(pe.size_of_image)).map(|r| r as u32).ok_or(Error::Malformed(what))
     };
-    let (start, end) = (rva(field(0)?, "TLS template start")?, rva(field(8)?, "TLS template end")?);
+    let (start, end) = match (field(0)?, field(8)?) {
+        (0, 0) => (0, 0),
+        (start, end) => (rva(start, "TLS template start")?, rva(end, "TLS template end")?),
+    };
     if end < start {
         return Err(Error::Malformed("TLS template ends before it starts"));
     }

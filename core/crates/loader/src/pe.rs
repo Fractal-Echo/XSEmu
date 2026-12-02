@@ -11,6 +11,8 @@ const FILE_RELOCS_STRIPPED: u16 = 0x0001;
 const FILE_DLL: u16 = 0x2000;
 const MAX_SECTIONS: u16 = 96;
 const MAX_IMAGE: u32 = 0x8000_0000;
+/// The end of x64 user space (47 bits): no image can sit above it.
+pub const USER_SPACE_END: u64 = 1 << 47;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -152,6 +154,12 @@ impl Pe {
         if pe.size_of_image == 0 || pe.size_of_image > MAX_IMAGE {
             return Err(Error::Malformed("size of image"));
         }
+        if pe.image_base.checked_add(u64::from(pe.size_of_image)).is_none_or(|end| end > USER_SPACE_END) {
+            return Err(Error::Malformed("the image ends past user address space"));
+        }
+        if pe.entry_rva >= pe.size_of_image {
+            return Err(Error::Malformed("the entry point is outside the image"));
+        }
         if pe.image_base & 0xffff != 0 {
             return Err(Error::Malformed("image base isn't 64 KiB aligned"));
         }
@@ -240,6 +248,16 @@ mod tests {
         let mut file = Builder::sample().build();
         file[0x84..0x86].copy_from_slice(&0x14cu16.to_le_bytes());
         assert_eq!(Pe::parse(&file).unwrap_err(), Error::NotX64(0x14c));
+    }
+
+    #[test]
+    fn headers_that_overflow_the_address_space_are_refused() {
+        let mut file = Builder::sample().build();
+        file[0xb0..0xb8].copy_from_slice(&0xffff_ffff_ffff_0000u64.to_le_bytes());
+        assert_eq!(Pe::parse(&file).unwrap_err(), Error::Malformed("the image ends past user address space"));
+        let mut file = Builder::sample().build();
+        file[0xa8..0xac].copy_from_slice(&0x5000u32.to_le_bytes());
+        assert_eq!(Pe::parse(&file).unwrap_err(), Error::Malformed("the entry point is outside the image"));
     }
 
     #[test]
