@@ -270,6 +270,6 @@ mod tests {
         let smt = Cpus::plan(&cores(8, 2), true).processor_information();
         let first = smt.iter().find(|r| r.relationship == RELATION_CORE).unwrap();
         assert_eq!((first.mask, first.data[1]), (0b11, 1), "a core is a pair with SMT on");
-        assert_eq!(smt.iter().filter(|r| r.relationship == RELATION_PACKAGE).next().unwrap().mask, 0x3fff);
+        assert_eq!(smt.iter().find(|r| r.relationship == RELATION_PACKAGE).unwrap().mask, 0x3fff);
     }
 }
