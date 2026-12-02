@@ -18,7 +18,7 @@ use std::thread::ThreadId;
 use xsemu_loader::ExportTable;
 
 use crate::Binder;
-use crate::start::{assign_tls, attach, started, starting};
+use crate::start::{Image, assign_tls, attach, started, starting};
 
 pub struct Title {
     pub binder: Binder,
@@ -72,6 +72,25 @@ impl Title {
             Some(why) => Err(why),
             None => Ok(base),
         }
+    }
+
+    /// Starts the title's executable, as Windows starts a process: first every DLL loaded while its
+    /// imports were bound, each after the DLLs it imports from, then the executable's own TLS and
+    /// TLS callbacks. Its entry point is the caller's to run. Fails, as the process start would,
+    /// when a DLL the executable imports failed to load or start.
+    pub fn start_exe(&self, exe: Image) -> Result<(), String> {
+        let _held = self.lock.enter();
+        self.start_pending();
+        let dlls = self.binder.title();
+        if let Some((module, why)) = exe.imports.iter().find_map(|m| dlls.failed(m).map(|why| (m, why))) {
+            return Err(format!("{}: {module} failed to load or start: {why}", exe.name));
+        }
+        assign_tls(std::slice::from_ref(&exe)).map_err(|e| format!("{}: {e}", exe.name))?;
+        self.state().insert(exe.base, Ok(()));
+        starting(exe.base);
+        let attached = attach(std::slice::from_ref(&exe));
+        started(&exe, attached.is_ok());
+        attached
     }
 
     /// Runs `f` under the title's loader lock, then starts any image it loaded (a forwarder can load a DLL).

@@ -559,6 +559,111 @@ mod resources {
         (heap, first)
     }
 
+    fn descriptor_heap(d: &Unknown, kind: D3D12_DESCRIPTOR_HEAP_TYPE, count: u32) -> (Unknown, u64) {
+        let heap_desc =
+            D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: count, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
+        let create: unsafe extern "system" fn(*mut c_void, *const D3D12_DESCRIPTOR_HEAP_DESC, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateDescriptorHeap");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateDescriptorHeap's shape.
+        let heap = take(unsafe { create(d.as_raw(), &heap_desc, &IID_DESCRIPTOR_HEAP, &mut out) }, out);
+        let cpu: unsafe extern "system" fn(*mut c_void) -> u64 = call(heap.as_raw(), "GetCPUDescriptorHandleForHeapStart");
+        let gpu: unsafe extern "system" fn(*mut c_void) -> u64 = call(heap.as_raw(), "GetGPUDescriptorHandleForHeapStart");
+        // SAFETY: 8-byte struct returns.
+        let (first, gpu_first) = unsafe { (cpu(heap.as_raw()), gpu(heap.as_raw())) };
+        assert_eq!(first, gpu_first, "a shader-visible heap is one address for both");
+        (heap, first)
+    }
+
+    fn words<const N: usize>(at: u64) -> [u32; N] {
+        // SAFETY: a descriptor in one of the test's heaps.
+        unsafe { std::ptr::read_unaligned(at as *const [u32; N]) }
+    }
+
+    /// A title's views go into its shader-visible heap as the console's own descriptors, which a
+    /// shader (or the title) reads straight from memory.
+    #[test]
+    fn views_are_console_descriptors_in_the_heap() {
+        use crate::formats::descriptors::{
+            BufferDescriptor, ImageType, OOB_RAW, SW_LINEAR, SamplerDescriptor, TextureDescriptor, constant_buffer,
+        };
+        use crate::xs::views::{CbvDesc, SamplerDesc, SamplerDescX, SrvDesc, UavDesc};
+        let Some(d) = title_device() else { return };
+        let raw = d.as_raw();
+        let (_heap, first) = descriptor_heap(&d, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8);
+        let at = |i: u64| first + 32 * i;
+        // SAFETY: the heap's committed memory, made non-zero so null views show.
+        unsafe { std::ptr::write_bytes(first as *mut u8, 0xcd, 8 * 32) };
+
+        let up = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(0x1_0000), 0xac3);
+        let address = gpu_address(&up);
+        let tex = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &D3D12_RESOURCE_DESC { MipLevels: 0, ..target(64) }, 0);
+        let srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const SrvDesc, u64) = call(raw, "CreateShaderResourceView");
+        let uav: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const UavDesc, u64) =
+            call(raw, "CreateUnorderedAccessView");
+        let cbv: unsafe extern "system" fn(*mut c_void, *const CbvDesc, u64) = call(raw, "CreateConstantBufferView");
+        let copy: unsafe extern "system" fn(*mut c_void, u32, u64, u64, u32) = call(raw, "CopyDescriptorsSimple");
+        let typed = SrvDesc { format: 41, dimension: 1, mapping: 0x1688, _pad: 0, view: [16, 0, 64, 0, 0, 0] };
+        let structured = UavDesc { format: 0, dimension: 1, view: [0, 0, 32, 16, 0, 0, 0, 0] };
+        // SAFETY: the view methods' shapes, each into one descriptor of the heap.
+        unsafe {
+            srv(raw, up.as_raw(), &typed, at(0));
+            uav(raw, up.as_raw(), std::ptr::null_mut(), &structured, at(1));
+            cbv(raw, &CbvDesc { location: address + 0x100, size: 300, _pad: 0 }, at(2));
+            cbv(raw, std::ptr::null(), at(3));
+            srv(raw, tex.as_raw(), std::ptr::null(), at(4));
+            srv(raw, std::ptr::null_mut(), &typed, at(5));
+            srv(raw, up.as_raw(), std::ptr::null(), at(6));
+            copy(raw, 1, at(7), at(4), 0);
+        }
+
+        let v = BufferDescriptor::plausible(&words(at(0))).expect("a typed buffer V#");
+        assert_eq!((v.address, v.stride, v.records, v.format), (address + 64, 4, 64, 22));
+        let v = BufferDescriptor::plausible(&words(at(1))).expect("a structured buffer V#");
+        assert_eq!((v.address, v.stride, v.records, v.format), (address, 16, 32, 0));
+        assert_eq!(words::<4>(at(2)), as_words(constant_buffer(address + 0x100, 300)));
+        // SAFETY: the device object's null constant buffer address at +0x10.
+        let null_cb = unsafe { *raw.cast::<u8>().add(0x10).cast::<u64>() };
+        assert_eq!(words::<4>(at(3)), as_words(constant_buffer(null_cb, 1)));
+        assert_eq!(&words::<8>(at(2))[4..], &[0xcdcd_cdcd; 4], "a CBV writes 16 bytes, as the inline one does");
+        let t = TextureDescriptor::plausible(&words(at(4))).expect("a texture T#");
+        assert_eq!((t.address, t.format, t.width, t.height), (gpu_address(&tex), 56, 64, 64));
+        assert_eq!((t.kind, t.sw_mode, t.base_level, t.last_level, t.max_mip), (ImageType::D2, SW_LINEAR, 0, 6, 6));
+        assert_eq!(words::<8>(at(5)), [0; 8], "a null resource is the null descriptor");
+        let whole = BufferDescriptor::plausible(&words(at(6))).expect("a raw V#");
+        assert_eq!((whole.address, whole.size(), whole.oob), (address, 0x1_0000, OOB_RAW));
+        assert_eq!(words::<8>(at(7)), words::<8>(at(4)), "copies are byte copies");
+
+        let (_samplers, s0) = descriptor_heap(&d, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 4);
+        let sampler: unsafe extern "system" fn(*mut c_void, *const SamplerDesc, u64) = call(raw, "CreateSampler");
+        let sampler_x: unsafe extern "system" fn(*mut c_void, *const SamplerDescX, u64) = call(raw, "CreateSamplerX");
+        let linear = SamplerDesc { filter: 0x15, address: [3, 3, 3], max_lod: f32::MAX, ..Default::default() };
+        let x = SamplerDescX {
+            filter_mag: 1,
+            filter_min: 1,
+            filter_mip: 2,
+            filter_mode: 2,
+            address: [1, 1, 1],
+            max_lod: 15.0,
+            ..Default::default()
+        };
+        // SAFETY: the sampler methods' shapes, into the sampler heap.
+        unsafe {
+            sampler(raw, &linear, s0);
+            sampler_x(raw, &x, s0 + 16);
+            copy(raw, 1, s0 + 32, s0 + 16, 1);
+        }
+        let s = SamplerDescriptor::plausible(&words(s0)).expect("an S#");
+        assert_eq!((s.clamp, s.xy_mag, s.xy_min, s.mip_filter, s.max_lod), ([2; 3], 1, 1, 2, 0xf00));
+        let s = SamplerDescriptor::plausible(&words(s0 + 16)).expect("an S# from the console's description");
+        assert_eq!((s.clamp, s.filter_mode, s.mip_filter), ([0; 3], 2, 2));
+        assert_eq!(words::<4>(s0 + 32), words::<4>(s0 + 16));
+    }
+
+    fn as_words(q: [u64; 2]) -> [u32; 4] {
+        [q[0] as u32, (q[0] >> 32) as u32, q[1] as u32, (q[1] >> 32) as u32]
+    }
+
     type WaitFrame = unsafe extern "system" fn(*mut c_void, u32, u32, *const c_void, u32, *mut u64) -> Hresult;
 
     #[repr(C)]

@@ -1,5 +1,6 @@
-//! xsemu-core.exe. In Phase 1, `run` starts the harness in place of a title, inside the launcher's
-//! window when given `--host-hwnd`; `harness` opens it in a window of its own.
+//! xsemu-core.exe. `run` runs the title the game folder's package starts, inside the launcher's
+//! window when given `--host-hwnd`, or the harness in its place when the folder has no package;
+//! `harness` opens the harness in a window of its own.
 
 #[cfg(windows)]
 mod app;
@@ -80,8 +81,8 @@ fn main() -> ExitCode {
 
 #[cfg(windows)]
 fn run(opts: cli::RunOptions) -> ExitCode {
-    let _title = opts.game.as_deref().and_then(title::reserve_early);
-    app::run(opts)
+    let reserved = opts.game.as_deref().map(title::reserve_early).transpose().map(Option::flatten);
+    app::run(opts, reserved)
 }
 
 #[cfg(not(windows))]
