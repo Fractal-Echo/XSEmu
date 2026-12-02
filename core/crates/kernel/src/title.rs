@@ -159,9 +159,11 @@ impl Title {
 }
 
 /// The title's loader lock, which one thread may take again while it holds it. The host's loader
-/// never takes it. Host modules a load or lookup needs are loaded before it is taken
-/// ([`crate::host::warm`]), since a host load waits for starting threads, whose thread calls may
-/// run title code that waits for this lock.
+/// never takes it. A host load waits for starting threads, whose thread calls may run title code
+/// that waits for this lock, so the host modules a `LoadLibrary` or `GetProcAddress` from outside it
+/// needs are loaded first ([`crate::host::warm`]). Calls made under it (from a `DllMain` or TLS
+/// callback, or a title DLL's export forwarded to a host module not loaded yet) and DLLs whose
+/// imports can't be read ahead can still make a host load while it is held.
 #[derive(Default)]
 struct LoadLock {
     /// The holder and how many times it took the lock.
