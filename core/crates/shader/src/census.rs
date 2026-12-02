@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::hash::{DefaultHasher, Hasher};
+use std::io::{self, Read};
 
 use crate::container::{Dxbc, Shader, StageIo};
 
@@ -15,6 +16,8 @@ pub struct Census {
     pub duplicates: u64,
     /// Containers that failed to parse, by reason.
     pub failed: BTreeMap<&'static str, u64>,
+    /// `DXBC` magics whose container header doesn't hold (a broken container, or the four letters by chance), by reason.
+    pub rejected: BTreeMap<&'static str, u64>,
     pub forms: BTreeMap<&'static str, u64>,
     /// Native programs by hardware stage and wave size ("cs w64").
     pub programs: BTreeMap<String, u64>,
@@ -29,9 +32,16 @@ pub struct Census {
 }
 
 impl Census {
-    /// Adds the one container at the start of `bytes`, and returns its size if it was one.
+    /// Adds the one container at the start of `bytes`, and returns its size if it was one. A `DXBC` magic whose header
+    /// doesn't hold is counted in [`Census::rejected`].
     pub fn add(&mut self, bytes: &[u8]) -> Option<usize> {
-        let dxbc = Dxbc::parse(bytes).ok()?;
+        let dxbc = match Dxbc::parse(bytes) {
+            Ok(dxbc) => dxbc,
+            Err(e) => {
+                *self.rejected.entry(e.reason()).or_default() += 1;
+                return None;
+            }
+        };
         let size = dxbc.bytes.len();
         let mut h = DefaultHasher::new();
         h.write(dxbc.bytes);
@@ -56,6 +66,36 @@ impl Census {
         }
     }
 
+    /// Adds every container in a stream, reading it in bounded windows so a large archive never has to fit in memory. A
+    /// container that starts in one window and ends in the next is still read whole, up to [`MAX_CONTAINER`] bytes.
+    pub fn scan_reader(&mut self, mut r: impl Read) -> io::Result<()> {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut eof = false;
+        loop {
+            while !eof && buf.len() < WINDOW + MAX_CONTAINER {
+                let have = buf.len();
+                buf.resize(WINDOW + MAX_CONTAINER, 0);
+                let n = r.read(&mut buf[have..])?;
+                buf.truncate(have + n);
+                eof = n == 0;
+            }
+            let limit = if eof { buf.len() } else { buf.len() - MAX_CONTAINER };
+            let mut at = 0;
+            while at < limit
+                && let Some(found) = find(&buf[at..limit], b"DXBC")
+            {
+                at += found;
+                at += self.add(&buf[at..]).unwrap_or(4);
+            }
+            if eof {
+                return Ok(());
+            }
+            // Keep a magic that straddles the limit, and whatever a container read past it already covered.
+            let keep = at.max(limit.saturating_sub(3)).min(buf.len());
+            buf.drain(..keep);
+        }
+    }
+
     fn tally(&mut self, shader: &Shader<'_>) {
         *self.forms.entry(shader.form().label()).or_default() += 1;
         if let Some(p) = &shader.program {
@@ -73,6 +113,10 @@ impl Census {
         }
     }
 }
+
+/// Bytes a stream scan looks at before moving on, and the largest container it reads across a window's end.
+const WINDOW: usize = 64 << 20;
+pub const MAX_CONTAINER: usize = 16 << 20;
 
 fn size_class(len: usize) -> &'static str {
     match len {
@@ -113,6 +157,7 @@ impl fmt::Display for Census {
         line(&mut out, "index kinds", self.index_kinds.iter().map(|(k, n)| (format!("{k:#04x}"), *n)).collect())?;
         line(&mut out, "pixel programs by patched render targets", self.export_patches.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
         line(&mut out, "failed", self.failed.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
+        line(&mut out, "DXBC magic without a readable container", self.rejected.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
         writeln!(out, "native code {} KiB", self.native_dwords * 4 / 1024)?;
         f.write_str(&out)
     }
@@ -161,5 +206,33 @@ mod tests {
         let mut census = Census::default();
         census.scan(&bad);
         assert_eq!(census.failed.get("XBCH version"), Some(&1));
+    }
+
+    #[test]
+    fn a_broken_container_header_is_counted_not_dropped() {
+        let mut bad = native_container(&[1]);
+        bad[0x20] = 0xF0;
+        let mut census = Census::default();
+        census.scan(&bad);
+        assert_eq!(census.containers, 0);
+        assert_eq!(census.rejected.values().sum::<u64>(), 1, "{:?}", census.rejected);
+        assert!(census.to_string().contains("DXBC magic without a readable container"));
+    }
+
+    #[test]
+    fn a_stream_scan_finds_containers_across_window_ends() {
+        let a = native_container(&[1, 2]);
+        let b = native_container(&[3]);
+        let mut data = vec![0u8; WINDOW - 5];
+        data.extend_from_slice(&a);
+        data.resize(2 * WINDOW + MAX_CONTAINER - 2, 0);
+        data.extend_from_slice(&b);
+        data.extend_from_slice(&[0; 17]);
+        let mut streamed = Census::default();
+        streamed.scan_reader(&data[..]).unwrap();
+        let mut whole = Census::default();
+        whole.scan(&data);
+        assert_eq!(streamed.containers, 2);
+        assert_eq!(streamed.to_string(), whole.to_string());
     }
 }
