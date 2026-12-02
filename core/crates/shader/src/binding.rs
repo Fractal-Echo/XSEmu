@@ -6,8 +6,8 @@
 //!
 //! - [`USER_DATA`] (`b0, space 0`): a root CBV per stage, holding that stage's user SGPRs as the console would have
 //!   loaded them from its user-data writes, dword `i` for `s[i]` ([`MAX_USER_SGPRS`] at most).
-//! - [`BINDINGS`] (`b1, space 0`): a root CBV shared by all stages, holding [`Bindings`]: where the directory and the
-//!   sampler remap are, and one resolved host index per descriptor-table root parameter.
+//! - [`BINDINGS`] (`b1, space 0`): a root CBV shared by all stages, holding [`Bindings`]: where the directory's two
+//!   levels and the sampler remap are, and one resolved host index per descriptor-table root parameter.
 //! - Every resource is reached through SM 6.6's `ResourceDescriptorHeap` and `SamplerDescriptorHeap`.
 //!
 //! Descriptors come in two forms:
@@ -42,15 +42,16 @@ pub const SAMPLER_STRIDE: u32 = 16;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bindings {
-    /// `ResourceDescriptorHeap` index of the directory, a `StructuredBuffer<uint4>` of [`directory::Entry`].
+    /// `ResourceDescriptorHeap` index of the directory's top level, a `StructuredBuffer<uint>` of
+    /// [`directory::TOP_ENTRIES`] block numbers, one per 4 GiB of address, [`directory::NONE`] where nothing is mapped.
+    pub directory_top: u32,
+    /// `ResourceDescriptorHeap` index of the directory's blocks, a `StructuredBuffer<uint4>` of [`directory::Entry`],
+    /// [`directory::BLOCK_PAGES`] entries per block.
     pub directory: u32,
-    /// The directory's first page (the title GPU address it starts at, shifted right by [`directory::PAGE_SHIFT`]) and
-    /// its page count. An address outside it has no memory behind it.
-    pub directory_first_page: u32,
-    pub directory_pages: u32,
     /// `ResourceDescriptorHeap` index of the sampler remap, a `StructuredBuffer<uint>` of `SamplerDescriptorHeap`
     /// indices.
     pub sampler_remap: u32,
+    pub reserved: u32,
     /// Per root slot `k` holding a descriptor table: the `ResourceDescriptorHeap` index of the table's first
     /// descriptor (`host base of its heap + (address - heap start) / stride`), or for a sampler table the index of its
     /// first entry in the sampler remap; [`UNRESOLVED`] otherwise.
@@ -64,20 +65,28 @@ impl Bindings {
 
     pub fn dwords(&self) -> [u32; Self::DWORDS as usize] {
         let mut out = [0; Self::DWORDS as usize];
-        out[..4].copy_from_slice(&[self.directory, self.directory_first_page, self.directory_pages, self.sampler_remap]);
+        out[..4].copy_from_slice(&[self.directory_top, self.directory, self.sampler_remap, self.reserved]);
         out[4..].copy_from_slice(&self.tables);
         out
     }
 }
 
-/// The title's GPU address space as the shader reaches it: one entry per [`PAGE_BYTES`] page, naming the raw views
-/// (`ByteAddressBuffer` and `RWByteAddressBuffer`) in `ResourceDescriptorHeap` that cover the page, and where the
-/// page starts in them. A shader reads byte `a` of title memory at `offset + (a & (PAGE_BYTES - 1))` of the entry of
-/// page `a >> PAGE_SHIFT`. A view spans at most 4 GiB, the reach of its 32-bit offsets.
+/// The title's GPU address space (47 bits) as the shader reaches it, in two levels. The top level has one block
+/// number per 4 GiB of address; a block has one [`Entry`] per [`PAGE_BYTES`] page of those 4 GiB, naming the raw views
+/// (`ByteAddressBuffer` and `RWByteAddressBuffer`) in `ResourceDescriptorHeap` that cover the page and where the page
+/// starts in them. Byte `a` of title memory: `b = top[a >> TOP_SHIFT]`, [`NONE`] for unmapped; else
+/// `e = blocks[b * BLOCK_PAGES + ((a >> PAGE_SHIFT) & (BLOCK_PAGES - 1))]`, and the byte is at
+/// `e.offset + (a & (PAGE_BYTES - 1))` of `e.srv` or `e.uav`. A view spans at most 4 GiB, the reach of its 32-bit
+/// offsets.
 pub mod directory {
     pub const PAGE_SHIFT: u32 = 16;
     pub const PAGE_BYTES: u64 = 1 << PAGE_SHIFT;
-    /// A view index for none: reads give 0 and writes are dropped.
+    /// Address bits a top-level entry covers, and the top level's length (the 47-bit address space).
+    pub const TOP_SHIFT: u32 = 32;
+    pub const TOP_ENTRIES: u32 = 1 << 15;
+    /// Entries per block: the pages of one top-level entry.
+    pub const BLOCK_PAGES: u32 = 1 << (TOP_SHIFT - PAGE_SHIFT);
+    /// No block (in the top level), or no view (in an entry): reads give 0 and writes are dropped.
     pub const NONE: u32 = u32::MAX;
 
     /// One page, as a `uint4`.
@@ -98,9 +107,10 @@ pub mod directory {
         pub const UNMAPPED: Entry = Entry { srv: NONE, uav: NONE, offset: 0, reserved: 0 };
     }
 
-    /// The page of a title GPU address.
-    pub fn page(address: u64) -> u64 {
-        address >> PAGE_SHIFT
+    /// A title GPU address's top-level index and its page in that block, or `None` past the 47-bit address space.
+    pub fn split(address: u64) -> Option<(u32, u32)> {
+        let top = address >> TOP_SHIFT;
+        (top < u64::from(TOP_ENTRIES)).then_some((top as u32, ((address >> PAGE_SHIFT) as u32) & (BLOCK_PAGES - 1)))
     }
 }
 
@@ -114,16 +124,20 @@ mod tests {
         assert_eq!(size_of::<directory::Entry>(), 16);
         let mut tables = [UNRESOLVED; MAX_TABLES];
         tables[3] = 77;
-        let b = Bindings { directory: 1, directory_first_page: 2, directory_pages: 3, sampler_remap: 4, tables };
+        let b = Bindings { directory_top: 1, directory: 2, sampler_remap: 3, reserved: 0, tables };
         let d = b.dwords();
-        assert_eq!(d[..4], [1, 2, 3, 4]);
+        assert_eq!(d[..4], [1, 2, 3, 0]);
         assert_eq!(d[(Bindings::TABLES_DWORD + 3) as usize], 77);
         assert_eq!(d[Bindings::TABLES_DWORD as usize], UNRESOLVED);
     }
 
     #[test]
-    fn a_page_is_64_kib() {
-        assert_eq!(directory::page(0x1_2345_6789), 0x1_2345);
-        assert_eq!(directory::PAGE_BYTES, 0x1_0000);
+    fn an_address_splits_into_its_4_gib_block_and_64_kib_page() {
+        use directory::*;
+        assert_eq!(BLOCK_PAGES, 65_536);
+        assert_eq!(split(0x1_2345_6789), Some((1, 0x2345)));
+        assert_eq!(split(0x7FFF_FFFF_FFFF), Some((TOP_ENTRIES - 1, BLOCK_PAGES - 1)));
+        assert_eq!(split(0x8000_0000_0000), None);
+        assert_eq!(split(0xFFFF), Some((0, 0)));
     }
 }
