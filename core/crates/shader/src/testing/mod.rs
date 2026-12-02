@@ -42,14 +42,8 @@ impl Case {
         let (io, layout) = match self.stage {
             HwStage::Ps => {
                 let io = StageIo::Ps { inputs: Vec::new(), input_addr: 1 << 15, db_shader_control: 0, patches: Vec::new() };
-                let user = RootParam {
-                    root: RootType::Constants,
-                    table_offset_dwords: 0,
-                    sgprs: users,
-                    base_register: 0,
-                    user_data: 0,
-                    slot: 0,
-                };
+                let user =
+                    RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: users, base_register: 0, user_data: 0, slot: 0 };
                 (io, vec![user])
             }
             _ => (StageIo::Cs(ComputeIo { rsrc2: users << 1 | 1 << 7, threads: [self.threads, 1, 1] }), Vec::new()),
