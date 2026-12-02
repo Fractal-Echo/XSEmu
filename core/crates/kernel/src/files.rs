@@ -47,6 +47,7 @@ const FILE_RENAME_INFO_EX: u32 = 22;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetLastError() -> u32;
     fn GetFullPathNameW(name: *const u16, len: u32, buffer: *mut u16, file_part: *mut *mut u16) -> u32;
     fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *const c_void, disposition: u32, flags: u32, template: isize) -> isize;
     fn CreateFile2(name: *const u16, access: u32, share: u32, disposition: u32, params: *const c_void) -> isize;
@@ -80,6 +81,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(text: *const u16, revision: u32, sd: *mut *mut c_void, len: *mut u32) -> i32;
     fn GetSecurityDescriptorSacl(sd: *const c_void, present: *mut i32, sacl: *mut *mut c_void, defaulted: *mut i32) -> i32;
+    fn GetSecurityDescriptorDacl(sd: *const c_void, present: *mut i32, dacl: *mut *mut c_void, defaulted: *mut i32) -> i32;
     fn SetNamedSecurityInfoW(
         name: *const u16,
         object: u32,
@@ -150,27 +152,14 @@ pub fn set_sandbox(package: &Path, root: &Path) -> Result<&'static Sandbox, Stri
 /// write beside the sandbox still goes through.
 pub fn confine(root: &Path) -> Result<(), String> {
     let os = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
-    let root_w = to_wide(&root.to_string_lossy());
-    let mut sd = std::ptr::null_mut();
-    let (mut present, mut defaulted, mut sacl) = (0, 0, std::ptr::null_mut());
-    // SAFETY: converts a constant descriptor (a low mandatory label, inherited, no write up) into
-    // memory we free below; the SACL points into it.
-    unsafe {
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(to_wide("S:(ML;OICI;NW;;;LW)").as_ptr(), 1, &mut sd, std::ptr::null_mut())
-            == 0
-        {
-            return Err(os("the low label"));
-        }
-        let labelled = if GetSecurityDescriptorSacl(sd, &mut present, &mut sacl, &mut defaulted) == 0 {
-            Err(os("the low label"))
-        } else {
-            match SetNamedSecurityInfoW(root_w.as_ptr(), 1, 0x10, std::ptr::null(), std::ptr::null(), std::ptr::null(), sacl) {
-                0 => Ok(()),
-                e => Err(format!("labelling {}: {}", root.display(), std::io::Error::from_raw_os_error(e as i32))),
-            }
-        };
-        LocalFree(sd);
-        labelled?;
+    // A low mandatory label, inherited, no write up. Setting it takes the right to change the
+    // owner, which a folder the PC made may not give even its owner: then the owner, who may
+    // always change the permissions, gives itself full control first.
+    let label = |root: &Path| apply_sddl(root, "S:(ML;OICI;NW;;;LW)", SACL);
+    if let Err(e) =
+        label(root).or_else(|e| if e == 5 { apply_sddl(root, "D:(A;OICI;FA;;;OW)", DACL).and_then(|()| label(root)) } else { Err(e) })
+    {
+        return Err(format!("labelling {}: {}", root.display(), std::io::Error::from_raw_os_error(e as i32)));
     }
     let mut sid = std::ptr::null_mut();
     let mut token = 0isize;
@@ -193,6 +182,39 @@ pub fn confine(root: &Path) -> Result<(), String> {
         lowered?;
     }
     backstop_holds(root)
+}
+
+const DACL: u32 = 0x4;
+const SACL: u32 = 0x10;
+
+/// Sets the folder `root`'s DACL or label (`what`) from an SDDL string; the error is the
+/// system's.
+fn apply_sddl(root: &Path, sddl: &str, what: u32) -> Result<(), u32> {
+    let root_w = to_wide(&root.to_string_lossy());
+    let mut sd = std::ptr::null_mut();
+    let (mut present, mut defaulted, mut acl) = (0, 0, std::ptr::null_mut());
+    // SAFETY: converts a constant descriptor into memory freed below; the ACL points into it.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(to_wide(sddl).as_ptr(), 1, &mut sd, std::ptr::null_mut()) == 0 {
+            return Err(GetLastError());
+        }
+        let found = if what == SACL {
+            GetSecurityDescriptorSacl(sd, &mut present, &mut acl, &mut defaulted)
+        } else {
+            GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted)
+        };
+        let result = if found == 0 {
+            Err(GetLastError())
+        } else {
+            let (dacl, sacl) = if what == SACL { (std::ptr::null(), acl.cast_const()) } else { (acl.cast_const(), std::ptr::null()) };
+            match SetNamedSecurityInfoW(root_w.as_ptr(), 1, what, std::ptr::null(), std::ptr::null(), dacl, sacl) {
+                0 => Ok(()),
+                e => Err(e),
+            }
+        };
+        LocalFree(sd);
+        result
+    }
 }
 
 /// Checks that the process can no longer write beside its sandbox, where it could before.
