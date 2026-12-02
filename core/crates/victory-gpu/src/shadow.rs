@@ -10568,7 +10568,7 @@ pub(crate) fn near(va: u64) -> String {
         all.push((s.gpu, s.len, (side(s), s.start, s.len)));
         if let Some(Card { staging: CardCpu::Shared(cpu), .. }) = &s.card {
             // SAFETY: a live buffer.
-            all.push((unsafe { cpu.GetGPUVirtualAddress() }, s.len, ("title buffer copy, the CPU's side", s.start, s.len)));
+            all.push((unsafe { cpu.GetGPUVirtualAddress() }, s.len, (if s.window { "window, the CPU's side" } else { "title buffer copy, the CPU's side" }, s.start, s.len)));
         }
     };
     for s in buffers().values().filter_map(|e| e.shadow.as_deref()) {
