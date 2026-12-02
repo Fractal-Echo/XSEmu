@@ -11,6 +11,8 @@ pub mod blit;
 pub mod d3d;
 #[cfg(windows)]
 pub mod device;
+#[cfg(windows)]
+pub mod dispatch;
 pub mod formats;
 #[cfg(windows)]
 pub mod present;
