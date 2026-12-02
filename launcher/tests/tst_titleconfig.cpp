@@ -26,6 +26,7 @@ private slots:
     void roundTripsStrings();
     void unwritableLeavesFileAlone();
     void removeDropsOnlyTopLevelKeys();
+    void settingIdsAreQuotedKeys();
 };
 
 void TestTitleConfig::readsTheEmulatorsFile()
@@ -160,6 +161,21 @@ void TestTitleConfig::parsesQuotingAndComments()
     QCOMPARE(v.value(QStringLiteral("e")).toString(), QString(QChar(0xE9)));
     QVERIFY(!v.contains(QStringLiteral("f")));
     QVERIFY(!v.contains(QStringLiteral("g")));
+}
+
+// the Core's settings file: a dotted id is one quoted key, which the Core reads as that id
+void TestTitleConfig::settingIdsAreQuotedKeys()
+{
+    const QString text = TitleConfig::apply(QString(), {{QStringLiteral("present.frame_cap"), 60}, {QStringLiteral("present.vsync"), false},
+                                                        {QStringLiteral("overlay.corner"), QStringLiteral("right")}});
+    QCOMPARE(text, QStringLiteral("\"overlay.corner\" = \"right\"\n\"present.frame_cap\" = 60\n\"present.vsync\" = false\n"));
+    const QString again = TitleConfig::apply(text, {{QStringLiteral("present.frame_cap"), 30}});
+    QCOMPARE(again, QStringLiteral("\"overlay.corner\" = \"right\"\n\"present.frame_cap\" = 30\n\"present.vsync\" = false\n"));
+    const QVariantMap v = TitleConfig::parse(again);
+    QCOMPARE(v.size(), 3);
+    QCOMPARE(v.value(QStringLiteral("present.frame_cap")).toLongLong(), 30);
+    QCOMPARE(v.value(QStringLiteral("present.vsync")).toBool(), false);
+    QCOMPARE(v.value(QStringLiteral("overlay.corner")).toString(), QStringLiteral("right"));
 }
 
 void TestTitleConfig::roundTripsStrings()

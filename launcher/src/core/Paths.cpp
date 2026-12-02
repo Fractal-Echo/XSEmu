@@ -56,6 +56,7 @@ QString titleDirName(const QString& identityOrFolderName)
 
 QString titleDir(const QString& name) { return join(dataRoot(), name); }
 QString xclToml(const QString& name) { return join(titleDir(name), QStringLiteral("xcl.toml")); }
+QString coreSettingsToml(const QString& name) { return join(titleDir(name), QStringLiteral("core-settings.toml")); }
 QString logsDir(const QString& name) { return join(titleDir(name), QStringLiteral("logs")); }
 QString cacheDir(const QString& name) { return join(titleDir(name), QStringLiteral("cache")); }
 QString reportJson(const QString& name) { return join(logsDir(name), QStringLiteral("report.json")); }

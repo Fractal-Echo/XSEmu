@@ -7,6 +7,8 @@
 // Reads and writes the top-level scalar keys of a title's xcl.toml (crates/xcl/src/config.rs) and
 // keeps every other line, comment and [table] exactly as it was. The emulator writes the file with
 // toml::to_string_pretty, so every scalar is one "key = value" line before the first table header.
+// The XSEmu Core's per-title settings file (Paths::coreSettingsToml) is the same shape: a key with a
+// dot, a setting id, is written quoted ("present.frame_cap" = 60), one key and not a table.
 //
 //   TitleConfig cfg(Paths::xclToml(game.titleId()));
 //   QString device = cfg.value("device_type", "anaconda").toString();

@@ -29,6 +29,7 @@ class RunnerManager;
 //   connect(&emu, &EmulatorController::stateChanged, ...);   // Idle/Booting/Running/Paused/Stopping
 //   connect(&emu, &EmulatorController::statsChanged, ...);   // emu.stats()
 //   connect(&emu, &EmulatorController::exited, ...);         // emu.lastExit()
+//   connect(&emu, &EmulatorController::coreSettingsChanged, ...); // emu.coreSettingValues(), saved per game
 class EmulatorController : public QObject {
     Q_OBJECT
 public:
@@ -114,11 +115,17 @@ public:
     bool pipeConnected() const { return m_socket != nullptr; }
     std::optional<ExitInfo> lastExit() const { return m_lastExit; }
     QString pipeName() const { return m_pipeName; }
+    // The protocol Core's settings (v2): its schema and current values, empty until it sends them. Every
+    // value it reports changed is saved to the game's Paths::coreSettingsToml, which the next run reads.
+    QList<Protocol::SettingDef> coreSettingsSchema() const { return m_coreSchema; }
+    QJsonObject coreSettingValues() const { return m_coreValues; }
+    // Ask the Core to change a setting; it answers with coreSettingsChanged, or coreSettingError.
+    void setCoreSetting(const QString& id, const QJsonValue& value);
     // Seconds since the game first reported running this session (pauses included), 0 before.
     qint64 sessionSeconds() const { return m_playClock.isValid() ? m_playClock.elapsed() / 1000 : 0; }
 
     // The command line and environment start() uses (tested).
-    static QStringList runArguments(const QString& gameFolder, quintptr hostWindow, const QString& pipeName);
+    static QStringList runArguments(const QString& gameFolder, quintptr hostWindow, const QString& pipeName, const QString& settingsFile = {});
     static QString hwndToHex(quintptr hwnd);
 
     // Screenshot fixtures only: put the controller into a state without a process.
@@ -132,6 +139,8 @@ signals:
     void keyPressed(const QString& key); // F1, F3, F11, Escape (from the game window)
     void exited(const EmulatorController::ExitInfo& info);
     void logLine(const QString& line);   // the emulator's stdout/stderr, for a log view
+    void coreSettingsChanged();
+    void coreSettingError(const QString& id, const QString& message); // a set the Core could not apply
 
 private:
     void setState(State s);
@@ -144,6 +153,8 @@ private:
     bool startRunner(const RunnerSpec& spec, const Game& game, QString* error);
     void pollGameWindow();
     void onRunnerOutput(const QString& line);
+    void note(const QString& line); // the log view and the game's launcher.log
+    void saveCoreSetting(const QString& id, const QJsonValue& value);
 
     AppSettings& m_settings;
     ProcessGate& m_gate;
@@ -156,6 +167,8 @@ private:
     Game m_game;
     Stats m_stats;
     std::optional<Protocol::Hello> m_hello;
+    QList<Protocol::SettingDef> m_coreSchema;
+    QJsonObject m_coreValues;
     std::optional<Protocol::Exit> m_exitLine;
     std::optional<ExitInfo> m_lastExit;
     bool m_overlay = false;

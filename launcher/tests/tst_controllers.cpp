@@ -56,6 +56,7 @@ private slots:
     void coolfoxRunsWithItsOwnEnvironment();
     void eachRunnerTakesItsOwnGameSettings();
     void gameRunPauseResumeStop();
+    void coreSettingsAreKeptPerGame();
     void playAndWarmupShareTheRunEnvironment();
     void gameCrash();
     void gameFilesMissing();
@@ -909,6 +910,59 @@ void TestControllers::gameRunPauseResumeStop()
     QCOMPARE(emu.state(), EmulatorController::State::Idle);
     QVERIFY(m_gate->isFree());
     QVERIFY(m_settings->lastPlayed(game.titleId()).isValid());
+}
+
+// protocol v2: every value the Core reports changed lands in the game's settings file, and the next run
+// starts with it (fake-xsemu's "settings" scenario reads --settings back into its values)
+void TestControllers::coreSettingsAreKeptPerGame()
+{
+    qputenv("FAKE_XSEMU_SCENARIO", "settings");
+    const Game game = fixtureGame(QStringLiteral("Signal Garden"));
+    const Game other = fixtureGame(QStringLiteral("Coastline Drive"));
+    const QString file = Paths::coreSettingsToml(game.titleId());
+    QVERIFY(!QFileInfo::exists(file));
+    EmulatorController emu(*m_settings, *m_gate);
+    QSignalSpy exited(&emu, &EmulatorController::exited);
+    QSignalSpy refused(&emu, &EmulatorController::coreSettingError);
+    QString error;
+    QVERIFY2(emu.start(game, 0, &error), qPrintable(error));
+    QTRY_COMPARE_WITH_TIMEOUT(emu.coreSettingsSchema().size(), 3, 10000);
+    QCOMPARE(emu.hello()->proto, 2);
+    QCOMPARE(emu.coreSettingsSchema().first().id, QStringLiteral("present.vsync"));
+    QCOMPARE(emu.coreSettingValues().value(QStringLiteral("present.frame_cap")), QJsonValue(0));
+
+    // the player turns vsync off in the overlay
+    QTRY_COMPARE_WITH_TIMEOUT(TitleConfig(file).value(QStringLiteral("present.vsync")), QVariant(false), 10000);
+    QCOMPARE(emu.coreSettingValues().value(QStringLiteral("present.vsync")), QJsonValue(false));
+    // the launcher sets a frame cap past the range: the Core clamps it, and the clamped value is kept
+    emu.setCoreSetting(QStringLiteral("present.frame_cap"), 500);
+    QTRY_COMPARE_WITH_TIMEOUT(TitleConfig(file).value(QStringLiteral("present.frame_cap")), QVariant(qlonglong(360)), 5000);
+    QCOMPARE(emu.coreSettingValues().value(QStringLiteral("present.frame_cap")), QJsonValue(360));
+    emu.setCoreSetting(QStringLiteral("overlay.corner"), QStringLiteral("right"));
+    QTRY_COMPARE_WITH_TIMEOUT(TitleConfig(file).value(QStringLiteral("overlay.corner")), QVariant(QStringLiteral("right")), 5000);
+    // a setting the Core does not have is refused, and nothing is saved
+    emu.setCoreSetting(QStringLiteral("present.nope"), 1);
+    QVERIFY(refused.wait(5000));
+    QCOMPARE(refused.first().at(0).toString(), QStringLiteral("present.nope"));
+    QCOMPARE(refused.first().at(1).toString(), QStringLiteral("no setting is called present.nope"));
+    QVERIFY(!TitleConfig(file).contains(QStringLiteral("present.nope")));
+    QFile saved(file);
+    QVERIFY(saved.open(QIODevice::ReadOnly));
+    QCOMPARE(QString::fromUtf8(saved.readAll()),
+             QStringLiteral("\"present.vsync\" = false\n\"present.frame_cap\" = 360\n\"overlay.corner\" = \"right\"\n"));
+    QVERIFY(!QFileInfo::exists(Paths::coreSettingsToml(other.titleId())));
+    emu.stop();
+    QVERIFY(exited.wait(10000));
+
+    // the next run passes the file with --settings, and the Core starts with what was saved
+    QVERIFY2(emu.start(game, 0, &error), qPrintable(error));
+    QTRY_COMPARE_WITH_TIMEOUT(emu.coreSettingsSchema().size(), 3, 10000);
+    const QJsonObject values = emu.coreSettingValues();
+    QCOMPARE(values.value(QStringLiteral("present.vsync")), QJsonValue(false));
+    QCOMPARE(values.value(QStringLiteral("present.frame_cap")), QJsonValue(360));
+    QCOMPARE(values.value(QStringLiteral("overlay.corner")), QJsonValue(QStringLiteral("right")));
+    emu.stop();
+    QVERIFY(exited.wait(10000));
 }
 
 // fake-xsemu writes the XCL_* environment it was started with (FAKE_XSEMU_ENV_DUMP); the warm-up must

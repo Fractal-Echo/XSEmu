@@ -9,6 +9,7 @@
 #include "LaunchConfig.h"
 #include "NativeWindow.h"
 #include "RunnerManager.h"
+#include "TitleConfig.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -155,13 +156,15 @@ QString EmulatorController::hwndToHex(quintptr hwnd)
     return QString::number(static_cast<qulonglong>(hwnd), 16);
 }
 
-QStringList EmulatorController::runArguments(const QString& gameFolder, quintptr hostWindow, const QString& pipeName)
+QStringList EmulatorController::runArguments(const QString& gameFolder, quintptr hostWindow, const QString& pipeName, const QString& settingsFile)
 {
     QStringList args{QStringLiteral("run")};
     if (hostWindow != 0)
         args << QStringLiteral("--host-hwnd") << hwndToHex(hostWindow);
     if (!pipeName.isEmpty())
         args << QStringLiteral("--control-pipe") << pipeName;
+    if (!settingsFile.isEmpty())
+        args << QStringLiteral("--settings") << QDir::toNativeSeparators(settingsFile);
     args << QDir::toNativeSeparators(gameFolder);
     return args;
 }
@@ -185,22 +188,18 @@ bool EmulatorController::start(const Game& game, quintptr hostWindow, QString* e
     m_gameWindow = 0;
     m_windowReady = false;
     m_recentOutput.clear();
+    m_game = game;
     // a runner that has one console preset: say so in the run log when the saved setting differs
     const QString console = LaunchConfig::deviceType(m_settings, game.titleId(), spec);
     const QString chosenConsole = LaunchConfig::chosenDeviceType(m_settings, game.titleId());
     if (!spec.consoleOnly.isEmpty() && console == spec.consoleOnly && chosenConsole != console) {
-        const QString line = QStringLiteral("%1 runs as %2 only, so %3 starts as %2 instead of %4.").arg(
-            spec.name, LaunchConfig::consoleLabel(console), game.title(), LaunchConfig::consoleLabel(chosenConsole));
-        emit logLine(line);
-        m_recentOutput << line;
-        QDir().mkpath(Paths::logsDir(game.titleId()));
-        QFile log(QDir(Paths::logsDir(game.titleId())).filePath(QStringLiteral("launcher.log")));
-        if (log.open(QIODevice::WriteOnly | QIODevice::Append))
-            log.write((QDateTime::currentDateTime().toString(Qt::ISODate) + QLatin1Char(' ') + line + QLatin1Char('\n')).toUtf8());
+        note(QStringLiteral("%1 runs as %2 only, so %3 starts as %2 instead of %4.").arg(
+            spec.name, LaunchConfig::consoleLabel(console), game.title(), LaunchConfig::consoleLabel(chosenConsole)));
     }
-    m_game = game;
     m_stats = {};
     m_hello.reset();
+    m_coreSchema.clear();
+    m_coreValues = {};
     m_helloAfterMs = -1;
     m_launchClock.start();
     m_exitLine.reset();
@@ -244,7 +243,8 @@ bool EmulatorController::start(const Game& game, quintptr hostWindow, QString* e
     });
 
     setState(State::Booting);
-    p->startTree(m_settings.emulatorPath(), runArguments(game.folder, hostWindow, m_pipeName));
+    const QString coreSettings = Paths::coreSettingsToml(game.titleId());
+    p->startTree(m_settings.emulatorPath(), runArguments(game.folder, hostWindow, m_pipeName, QFileInfo(coreSettings).isFile() ? coreSettings : QString()));
     m_memoryTimer.start();
     return true;
 }
@@ -272,6 +272,11 @@ void EmulatorController::setOverlay(bool on)
     m_overlay = on;
     send(Protocol::Command::overlay(on));
     emit statsChanged();
+}
+
+void EmulatorController::setCoreSetting(const QString& id, const QJsonValue& value)
+{
+    send(Protocol::Command::set(id, value));
 }
 
 void EmulatorController::focusGame()
@@ -329,6 +334,25 @@ void EmulatorController::onRunnerOutput(const QString& line)
         m_recentOutput.removeFirst();
     if (!m_windowReady && line.contains(runner().windowReadyLine))
         m_windowReady = true;
+}
+
+void EmulatorController::note(const QString& line)
+{
+    emit logLine(line);
+    m_recentOutput << line;
+    QDir().mkpath(Paths::logsDir(m_game.titleId()));
+    QFile log(QDir(Paths::logsDir(m_game.titleId())).filePath(QStringLiteral("launcher.log")));
+    if (log.open(QIODevice::WriteOnly | QIODevice::Append))
+        log.write((QDateTime::currentDateTime().toString(Qt::ISODate) + QLatin1Char(' ') + line + QLatin1Char('\n')).toUtf8());
+}
+
+void EmulatorController::saveCoreSetting(const QString& id, const QJsonValue& value)
+{
+    const QString path = Paths::coreSettingsToml(m_game.titleId());
+    if (id.isEmpty() || !(value.isBool() || value.isDouble() || value.isString()))
+        note(QStringLiteral("XSEmu Core reported setting \"%1\" with a value that cannot be saved.").arg(id));
+    else if (!TitleConfig(path).set(id, value.toVariant()))
+        note(QStringLiteral("Could not save the XSEmu Core setting %1 to %2.").arg(id, QDir::toNativeSeparators(path)));
 }
 
 void EmulatorController::pollGameWindow()
@@ -426,6 +450,17 @@ void EmulatorController::handle(const Protocol::Event& ev)
         emit keyPressed(k->key);
     } else if (const auto* e = std::get_if<Protocol::Exit>(&ev)) {
         m_exitLine = *e;
+    } else if (const auto* all = std::get_if<Protocol::Settings>(&ev)) {
+        m_coreSchema = all->schema;
+        m_coreValues = all->values;
+        emit coreSettingsChanged();
+    } else if (const auto* changed = std::get_if<Protocol::Setting>(&ev)) {
+        m_coreValues.insert(changed->id, changed->value);
+        saveCoreSetting(changed->id, changed->value);
+        emit coreSettingsChanged();
+    } else if (const auto* refused = std::get_if<Protocol::SettingError>(&ev)) {
+        note(QStringLiteral("XSEmu Core did not apply setting %1: %2").arg(refused->id, refused->message));
+        emit coreSettingError(refused->id, refused->message);
     }
 }
 
