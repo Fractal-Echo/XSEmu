@@ -20,6 +20,8 @@ use crate::bytes::{slice, u32_at};
 use crate::{Error, Result};
 
 const LLVM_MAGIC: [u8; 4] = [0x42, 0x43, 0xC0, 0xDE];
+/// The bitcode of a program whose code was stripped and travels another way: four bytes, "NOBC".
+pub const STRIPPED: &[u8] = b"NOBC";
 const XDAT_AT: u64 = 0x18;
 const XDAT_ENTRIES_AT: u64 = 0x24;
 const MAX_XDAT_ENTRIES: u32 = 64;
@@ -128,7 +130,7 @@ impl<'a> Program<'a> {
         if bitcode_at < 24 {
             return Err(Error::Malformed("bitcode overlaps the program header"));
         }
-        if !bitcode.is_empty() && !bitcode.starts_with(&LLVM_MAGIC) {
+        if !bitcode.is_empty() && bitcode != STRIPPED && !bitcode.starts_with(&LLVM_MAGIC) {
             return Err(Error::Malformed("bitcode lacks the LLVM magic"));
         }
         Ok(Program {
