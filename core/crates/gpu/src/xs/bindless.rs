@@ -5,17 +5,12 @@
 
 use std::collections::BTreeMap;
 
-/// A descriptor-table entry no registered heap covers: the shader reads through memory instead.
-pub const UNRESOLVED: u32 = u32::MAX;
-/// A directory view index for none.
-pub const NONE: u32 = u32::MAX;
+pub use xsemu_shader::binding::UNRESOLVED;
+pub use xsemu_shader::binding::directory::{Entry, NONE, PAGE_SHIFT, TOP_SHIFT};
 
-pub const PAGE_SHIFT: u32 = 16;
-pub const TOP_SHIFT: u32 = 32;
-/// One top entry per 4 GiB of a 47-bit address space.
-pub const TOP_ENTRIES: usize = 1 << 15;
-/// One block holds the pages of one 4 GiB region.
-pub const BLOCK_PAGES: usize = 1 << (TOP_SHIFT - PAGE_SHIFT);
+/// The contract's top-level entries and pages per block, as indices.
+pub const TOP_ENTRIES: usize = xsemu_shader::binding::directory::TOP_ENTRIES as usize;
+pub const BLOCK_PAGES: usize = xsemu_shader::binding::directory::BLOCK_PAGES as usize;
 
 /// First-fit ranges of a fixed-size index space (the host heap, the sampler remap).
 #[derive(Debug)]
@@ -86,20 +81,6 @@ impl Tables {
         }
         t.base + (into / u64::from(t.stride)) as u32
     }
-}
-
-/// One directory page, as the shader reads it (`uint4`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Entry {
-    pub srv: u32,
-    pub uav: u32,
-    pub offset: u32,
-    pub reserved: u32,
-}
-
-impl Entry {
-    pub const UNMAPPED: Entry = Entry { srv: NONE, uav: NONE, offset: 0, reserved: 0 };
 }
 
 /// The top index and the page in its block of a title GPU address.

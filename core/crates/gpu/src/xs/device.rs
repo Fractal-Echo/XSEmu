@@ -28,6 +28,10 @@ use crate::device::Gpu;
 /// sampler. Titles compute handles with them (and may assume them), so they are the console's,
 /// whatever the host's are.
 pub const DESCRIPTOR_SIZES: [u32; 5] = [32, 16, 112, 128, 16];
+const _: () = {
+    use xsemu_shader::binding::{RESOURCE_STRIDE, SAMPLER_STRIDE};
+    assert!(DESCRIPTOR_SIZES[0] == RESOURCE_STRIDE && DESCRIPTOR_SIZES[1] == SAMPLER_STRIDE && DESCRIPTOR_SIZES[4] == SAMPLER_STRIDE);
+};
 
 /// The device's fields the title's inlined code reads, at +0x10 (the device object is 0x58 bytes).
 #[repr(C)]
