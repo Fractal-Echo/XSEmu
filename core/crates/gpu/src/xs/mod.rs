@@ -69,10 +69,15 @@ pub mod screen {
         }
     }
 
-    /// The display's refresh rate, for the title's vblank events.
-    pub fn set_refresh(hz: f32) {
-        if let Some(d) = device() {
-            d.inner.frames.set_refresh(hz);
+    /// The display's refresh rate, for the title's vblank events; false before the title has a
+    /// device to give it to.
+    pub fn set_refresh(hz: f32) -> bool {
+        match device() {
+            Some(d) => {
+                d.inner.frames.set_refresh(hz);
+                true
+            }
+            None => false,
         }
     }
 }

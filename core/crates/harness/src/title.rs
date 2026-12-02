@@ -102,6 +102,7 @@ impl Drop for Objects {
 
 pub struct SyntheticTitle {
     stop: Arc<AtomicBool>,
+    failure: Arc<std::sync::Mutex<Option<String>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -109,13 +110,19 @@ impl SyntheticTitle {
     pub fn start(store: Arc<Store>) -> std::io::Result<SyntheticTitle> {
         let hz = store.key::<i64>("harness.title_hz").map_err(|e| std::io::Error::other(e.to_string()))?;
         let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
+        let failure = Arc::new(std::sync::Mutex::new(None));
+        let (flag, report) = (stop.clone(), failure.clone());
         let thread = spawn("title/main", Role::Title, move || {
             if let Err(e) = run(&store, hz, &flag) {
-                eprintln!("xsemu-core: synthetic title: {e}");
+                *report.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
             }
         })?;
-        Ok(SyntheticTitle { stop, thread: Some(thread) })
+        Ok(SyntheticTitle { stop, failure, thread: Some(thread) })
+    }
+
+    /// Why the title failed, once it has.
+    pub fn failed(&self) -> Option<String> {
+        self.failure.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
