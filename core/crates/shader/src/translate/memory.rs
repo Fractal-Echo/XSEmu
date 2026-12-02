@@ -20,7 +20,9 @@
 //!
 //! Typed loads (`buffer_load_format_*` with the V#'s format, `tbuffer_load_format_*` with the instruction's): the
 //! element's bytes are read raw and unpacked in the shader (`formats.rs`), its range checked all or nothing for the
-//! element's bytes, its channels picked by the V#'s DST_SEL.
+//! element's bytes, its channels picked by the V#'s DST_SEL. An element only needs its components' alignment (a 16_16
+//! record may start 2 bytes into a dword), so its bytes are shifted out of the dwords around them; four dwords hold
+//! every element at its alignment, the 16-byte ones being dword-aligned.
 //!
 //! Vector stores and 32-bit atomics (`buffer_store_dword*`, `global_store_dword*`, `buffer_atomic_*`, `global_atomic_*`
 //! with add, sub, the mins and maxes, and, or, xor, swap and cmpswap) address memory as the loads do and go through the
@@ -525,11 +527,22 @@ fn format_load(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, active: Value
     });
     let k = cx.i32(3);
     let bits = cx.b.bin(BinOp::Shl, shift, k);
-    let shifted = cx.b.bin(BinOp::LShr, dwords[0], bits);
-    let k = cx.i32(4);
-    let small = cx.b.cmp(Pred::IUlt, element.bytes, k);
-    let first = cx.b.select(small, shifted, dwords[0]);
-    let channels = element.unpack(cx, &[first, dwords[1], dwords[2], dwords[3]]);
+    let k = cx.i32(32);
+    let rest = cx.b.bin(BinOp::Sub, k, bits);
+    let k = cx.i32(31);
+    let rest = cx.b.bin(BinOp::And, rest, k);
+    let zero = cx.i32(0);
+    let aligned = cx.b.cmp(Pred::IEq, bits, zero);
+    let element_dwords: [Value; 4] = std::array::from_fn(|i| {
+        let low = cx.b.bin(BinOp::LShr, dwords[i], bits);
+        let high = match dwords.get(i + 1) {
+            Some(&next) => cx.b.bin(BinOp::Shl, next, rest),
+            None => zero,
+        };
+        let high = cx.b.select(aligned, zero, high);
+        cx.b.bin(BinOp::Or, low, high)
+    });
+    let channels = element.unpack(cx, &element_dwords);
     let zero = cx.i32(0);
     let channels = channels.map(|c| cx.b.select(inside, c, zero));
     let one = element.one(cx);

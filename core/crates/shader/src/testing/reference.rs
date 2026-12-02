@@ -568,10 +568,9 @@ impl State {
         let one = if number.ends_with("int") { 1 } else { 1.0f32.to_bits() };
         let mut channels = [0, 0, 0, one];
         if inside(bytes.into()) {
-            let from = if bytes < 4 { address } else { address & !3 };
             let mut bits = 0u128;
             for k in 0..u64::from(bytes) {
-                let a = from.wrapping_add(k);
+                let a = address.wrapping_add(k);
                 bits |= u128::from(dword(memory, a & !3) >> (8 * (a & 3)) & 0xFF) << (8 * k);
             }
             let mut at = 0;

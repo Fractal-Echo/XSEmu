@@ -139,3 +139,16 @@ fn the_reference_stores_as_the_console_does() {
     let want: Vec<u32> = (0..4).flat_map(|t| [t, t + 100, 0xDEAD_BEEF, !t]).collect();
     assert_eq!(m4, want, "x4 stores across 4 GiB under a partial EXEC");
 }
+
+#[test]
+fn the_reference_reads_typed_records_at_their_components_alignment() {
+    let case = cases().into_iter().find(|c| c.name == "formats-picked-32").unwrap();
+    let bytes = &case.memory[0].1;
+    let u16_at = |at: usize| u32::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+    for t in [1usize, 3] {
+        let d = dump_of(&case, 0, t as u32);
+        assert_eq!(&d[15..17], &[u16_at(6 * t), u16_at(6 * t + 2)], "16_16_UINT records 6 bytes apart");
+        let at = 10 * t + 2;
+        assert_eq!(&d[17..21], &[u16_at(at), u16_at(at + 2), u16_at(at + 4), u16_at(at + 6)], "16_16_16_16_UINT 10 bytes apart");
+    }
+}

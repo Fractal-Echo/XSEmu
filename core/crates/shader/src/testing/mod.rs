@@ -522,7 +522,8 @@ fn store_cases() -> Vec<Case> {
 
 /// Typed loads: every buffer format through a V#, 16 bytes a lane with the last lane's element past the range for the
 /// wider formats; then DST_SEL picking channels and constants, an instruction's format over the V#'s, elements of one
-/// and two bytes at their own alignment, and a structured buffer by index.
+/// and two bytes at their own alignment, a structured buffer by index, and records of 16-bit channels 2 bytes into a
+/// dword (strides of 6 and 10).
 fn format_cases() -> Vec<Case> {
     use Operand::*;
     let (s, v) = (Sgpr, Vgpr);
@@ -578,8 +579,12 @@ fn format_cases() -> Vec<Case> {
     a.buffer("buffer_load_format_xyz", 16, 0, 20, Null, 0, true, false);
     vsharp(&mut a, 24, 0, 1016, 4 | 4 << 3 | 1 << 9 | 13 << 12 | 3 << 28);
     a.buffer("buffer_load_format_xyzw", 19, 1, 24, Null, 0, false, true);
+    vsharp(&mut a, 28, 6, 100, identity | 27 << 12 | 1 << 28);
+    a.buffer("buffer_load_format_xy", 23, 0, 28, Null, 0, true, false);
+    vsharp(&mut a, 32, 10, 90, identity | 69 << 12 | 1 << 28);
+    a.buffer("buffer_load_format_xyzw", 25, 0, 32, Null, 2, true, false);
     let code = a.finish();
-    let dump: Vec<Operand> = (8..23).map(v).collect();
+    let dump: Vec<Operand> = (8..29).map(v).collect();
     for wave in [Wave::W32, Wave::W64] {
         out.push(case(format!("formats-picked-{}", if wave == Wave::W64 { 64 } else { 32 }), wave, code.clone(), dump.clone()));
     }
