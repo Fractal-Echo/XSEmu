@@ -41,8 +41,13 @@ pub struct Census {
 
 impl Census {
     /// Adds the one container at the start of `bytes`, and returns its size if it was one. A `DXBC` magic whose header
-    /// doesn't hold is counted in [`Census::rejected`].
+    /// doesn't hold is counted in [`Census::rejected`], and so is one declaring more than [`MAX_CONTAINER`] bytes, so a
+    /// whole-buffer scan and a stream scan count the same containers.
     pub fn add(&mut self, bytes: &[u8]) -> Option<usize> {
+        if crate::bytes::u32_at(bytes, 0x18).is_some_and(|size| size as usize > MAX_CONTAINER) {
+            *self.rejected.entry("declared size over 16 MiB").or_default() += 1;
+            return None;
+        }
         let dxbc = match Dxbc::parse(bytes) {
             Ok(dxbc) => dxbc,
             Err(e) => {
@@ -293,6 +298,23 @@ mod tests {
         let mut whole = Census::default();
         whole.scan(&data);
         assert_eq!(streamed.containers, 2);
+        assert_eq!(streamed.to_string(), whole.to_string());
+    }
+
+    #[test]
+    fn a_container_over_the_limit_counts_the_same_streamed_or_whole() {
+        let mut big = native_container(&[1]);
+        let size = MAX_CONTAINER + 1;
+        big[0x18..0x1c].copy_from_slice(&(size as u32).to_le_bytes());
+        big.resize(size, 0);
+        let mut data = vec![0u8; 100];
+        data.extend_from_slice(&big);
+        data.resize(WINDOW + MAX_CONTAINER + 100, 0);
+        let mut streamed = Census::default();
+        streamed.scan_reader(&data[..]).unwrap();
+        let mut whole = Census::default();
+        whole.scan(&data);
+        assert_eq!(streamed.rejected.get("declared size over 16 MiB"), Some(&1));
         assert_eq!(streamed.to_string(), whole.to_string());
     }
 }
