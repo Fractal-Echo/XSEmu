@@ -91,6 +91,28 @@ Every line a run needs is already in its log; these are this module's:
   chunks, copy sources, list uploads, which the line counts beside it) and whatever the driver
   keeps.
 
+### The census (`VICTORY_MEMORY_CENSUS=1`)
+
+Off by default. When it is unset, nothing is registered, walked or logged. Under `victory play` it
+needs `--set VICTORY_MEMORY_CENSUS=1`, because the launcher clears other `VICTORY_` variables. Every
+10 s it adds three lines:
+
+- `memory census, PC:` — the process's committed and resident bytes, the PC's commit and its limit,
+  then every committed region of the address space by owner, as MB committed / MB in memory. The
+  owners are: the title's heaps, other private memory at console addresses, the title's page
+  sections, our views of those sections, our D3D12 objects in the PC's memory (write-back and
+  write-combined), write-combined memory no object of ours maps, other private memory (heaps,
+  stacks, the driver), the driver's shader cache files, the pipeline library, other sections,
+  other files, and images. Resident bytes come from `QueryWorkingSetEx` on about 131,072 sampled
+  pages, the same stride in every region.
+- `memory census, objects:` — every D3D12 object the layer names, alive now, by its name with
+  the numbers replaced by `#`, with bytes by where it lies: on the card, in the PC's memory, or
+  placed in one of our heaps. Pipeline states, command allocators and command lists are counted
+  without bytes. Each object is followed to its end by a COM object set as its private data.
+- `memory census, card:` — the card's own memory and the PC's memory shared with it, as the system
+  counts them, beside the named objects and our pools' blocks. The rest is the driver's, plus
+  objects nobody names.
+
 `VICTORY_RAM_TRIM` and `VICTORY_WORKING_SET_TRIM_S` were removed. Neither could tell a page in use
 from one that was not: in the PC run of `1369b913` the working set went from 1,638 MB to 146 MB,
 came back through page faults with 1-2 s stalls, and available memory did not rise. Windows trims a

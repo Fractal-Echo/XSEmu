@@ -29,7 +29,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 /// Console addresses lie below this; everything the host allocates, above.
-const HOST: usize = 1 << 40;
+pub(crate) const HOST: usize = 1 << 40;
 /// The regions at host addresses named in the line, largest first.
 const BIGGEST: usize = 4;
 
@@ -164,16 +164,21 @@ pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn
 /// What a region at `at` maps: the file's name (its last part), or "a section of the pagefile"
 /// when it maps no file (memory shared between processes, or with the card's driver).
 fn mapped_name(at: usize) -> String {
+    mapped_file(at).unwrap_or_else(|| "a section of the pagefile".to_owned())
+}
+
+/// The name (its last part) of the file a region at `at` maps; `None` when it maps no file.
+pub(crate) fn mapped_file(at: usize) -> Option<String> {
     use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut name = [0u16; 512];
     // SAFETY: our own process, an address in it, and a buffer of ours.
     let n = unsafe { K32GetMappedFileNameW(GetCurrentProcess(), at as *const _, name.as_mut_ptr(), name.len() as u32) } as usize;
     if n == 0 {
-        return "a section of the pagefile".to_owned();
+        return None;
     }
     let full = String::from_utf16_lossy(&name[..n]);
-    full.rsplit('\\').next().unwrap_or(&full).to_owned()
+    Some(full.rsplit('\\').next().unwrap_or(&full).to_owned())
 }
 
 /// The committed regions of this process, by a walk over the address space.
@@ -274,7 +279,7 @@ fn on() -> bool {
 /// not doubled.
 pub(crate) fn line() {
     static WALKING: AtomicBool = AtomicBool::new(false);
-    if !on() || WALKING.swap(true, Relaxed) {
+    if !(on() || crate::census::on()) || WALKING.swap(true, Relaxed) {
         return;
     }
     let started = std::thread::Builder::new().name("victory-process-memory".into()).spawn(|| {
@@ -287,11 +292,28 @@ pub(crate) fn line() {
 }
 
 fn log() {
-    static N: AtomicU64 = AtomicU64::new(0);
+    // With `VICTORY_MEMORY_CENSUS=1`, every ten seconds (every other walk).
+    let census = crate::census::due();
+    if !on() && !census {
+        return;
+    }
     let started = std::time::Instant::now();
-    let (working, private) = process_memory();
-    let census = tally(committed_regions(), |at| at < HOST);
+    let regions = committed_regions();
     let walked = started.elapsed();
+    if on() {
+        log_process(&regions, walked);
+    }
+    if census {
+        crate::census::log(&regions);
+    }
+}
+
+/// The `process memory:` and `upload memory:` lines from the committed
+/// `regions`, walked in `walked`.
+fn log_process(regions: &[Region], walked: std::time::Duration) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let (working, private) = process_memory();
+    let census = tally(regions.iter().copied(), |at| at < HOST);
     let mb = |b: u64| b >> 20;
     let (free, _) = system_memory();
     let [shaders, shader_bytes, translated, translated_bytes, library, saved, trimmed] = crate::pipeline::kept();

@@ -2834,6 +2834,16 @@ fn gpu_times() -> bool {
 /// allocations a page fault hit (only with device-removed data on), or for
 /// the frame recorder (`VICTORY_RECORD`).
 pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
+    // (`VICTORY_MEMORY_CENSUS=1`: counted by its name until it goes.)
+    if crate::census::on() {
+        let text = text();
+        crate::census::named(object, &text);
+        return name_with(object, move || text);
+    }
+    name_with(object, text);
+}
+
+fn name_with(object: &impl Interface, text: impl FnOnce() -> String) {
     #[cfg(feature = "diagnostics")]
     if crate::book::on()
         && let Ok(resource) = object.cast::<ID3D12Resource>()

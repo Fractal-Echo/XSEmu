@@ -112,6 +112,8 @@ mod popwatch;
 #[cfg(windows)]
 pub mod procmem;
 #[cfg(windows)]
+pub mod census;
+#[cfg(windows)]
 mod primitive;
 #[cfg(windows)]
 mod profile;

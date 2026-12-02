@@ -395,6 +395,9 @@ pub extern "system" fn XMemVirtualAlloc(
             );
         }
     }
+    if !at.is_null() && kind & MEM_RESERVE != 0 {
+        victory_gpu::census::title_range(at as usize, size);
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -919,7 +922,9 @@ impl Section {
         }
         let base = *self.window.get_or_init(|| {
             // SAFETY: the whole of a section we own.
-            unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize
+            let at = unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize;
+            victory_gpu::census::title_view(at, self.pages * PAGE);
+            at
         });
         if base == 0 {
             return None;
