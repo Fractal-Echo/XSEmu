@@ -1,8 +1,8 @@
 //! A reference interpreter of GFX10 compute programs, for checking what the translator writes against: one console wave
 //! at a time, its scalar state and each lane's VGPRs, written from the ISA's description of each operation and not from
 //! the translator's lowering. It takes the scalar and vector ALU operations the dispatch tests use and refuses the rest
-//! by name. Waves run one after another: nothing they can do yet (loads of title memory, no stores or LDS) lets one wave
-//! see another.
+//! by name. Waves run one after another, lanes in order: a program whose lanes or waves write the same memory gets one
+//! order of the writes, so the cases keep such writes to atomics that don't depend on it.
 
 use crate::container::Wave;
 use crate::isa::{Buf, Fields, Flat, Op, Operand, Smem, Valu, ValuEnc, decode};
@@ -16,15 +16,16 @@ pub struct Dispatch<'a> {
     pub groups: u32,
     pub user_data: &'a [u32],
     pub dump: &'a [Operand],
-    /// Title memory: ranges of bytes at their GPU addresses. Every other byte reads 0.
+    /// Title memory: ranges of bytes at their GPU addresses. Every other byte reads 0 and drops what is written.
     pub memory: &'a [(u64, Vec<u8>)],
 }
 
 /// The dump the translated program writes for the same dispatch: `dump[k]` of thread `t` of group `g` at dword
 /// `(g * threads + t) * dump.len() + k`; `None` where the program never wrote that register in that thread (its value
 /// is undefined, on the console as in the translation).
-pub fn run(d: &Dispatch<'_>) -> Result<Vec<Option<u32>>, String> {
+pub fn run(d: &Dispatch<'_>) -> Result<Ran, String> {
     let lanes = if d.wave == Wave::W64 { 64 } else { 32 };
+    let mut memory = d.memory.to_vec();
     let per = d.dump.len();
     let mut out = vec![None; (d.groups * d.threads) as usize * per];
     for g in 0..d.groups {
@@ -43,7 +44,7 @@ pub fn run(d: &Dispatch<'_>) -> Result<Vec<Option<u32>>, String> {
                 }
             }
             st.set_mask(EXEC, exec);
-            st.run(d.code, d.memory)?;
+            st.run(d.code, &mut memory)?;
             for l in 0..lanes {
                 let t = w * lanes + l;
                 if t >= d.threads {
@@ -55,7 +56,13 @@ pub fn run(d: &Dispatch<'_>) -> Result<Vec<Option<u32>>, String> {
             }
         }
     }
-    Ok(out)
+    Ok(Ran { dump: out, memory: memory.into_iter().map(|(_, bytes)| bytes).collect() })
+}
+
+/// What a dispatch leaves: the dump, and each range of title memory's bytes after it.
+pub struct Ran {
+    pub dump: Vec<Option<u32>>,
+    pub memory: Vec<Vec<u8>>,
 }
 
 /// The dword of title memory at `a`: bytes outside `memory`'s ranges, and every address past 47 bits, read 0.
@@ -69,13 +76,118 @@ fn dword(memory: &[(u64, Vec<u8>)], a: u64) -> u32 {
     u32::from_le_bytes([byte(a), byte(a + 1), byte(a + 2), byte(a + 3)])
 }
 
-/// How many dwords `name` loads, for `prefix` followed by nothing or `x<n>`.
-fn load_dwords(name: &str, prefix: &str) -> Result<u64, String> {
-    match name.strip_prefix(prefix) {
-        Some("") => Ok(1),
-        Some(rest) => rest.strip_prefix('x').and_then(|n| n.parse().ok()).ok_or_else(|| missing(name)),
-        None => err(missing(name)),
+/// Whether a range holds all four bytes at `a`.
+fn held(memory: &[(u64, Vec<u8>)], a: u64) -> bool {
+    a < 1 << 47 && memory.iter().any(|(at, bytes)| a >= *at && a + 4 <= at + bytes.len() as u64)
+}
+
+/// Writes the dword at `a`, byte by byte where a range holds the byte (none past 47 bits).
+fn store(memory: &mut [(u64, Vec<u8>)], a: u64, v: u32) {
+    if a >= 1 << 47 {
+        return;
     }
+    for (k, byte) in v.to_le_bytes().into_iter().enumerate() {
+        let a = a + k as u64;
+        if let Some((at, bytes)) = memory.iter_mut().find(|(at, bytes)| a >= *at && a - *at < bytes.len() as u64) {
+            bytes[(a - *at) as usize] = byte;
+        }
+    }
+}
+
+/// A GFX10 buffer format (the unified 7-bit one): its channels' widths from the lowest bits up, and its number format.
+/// AMD names layouts from the top bits down, so `10_11_11` is x 11, y 11, z 10 bits.
+fn buffer_format(value: u32) -> Option<(&'static [u32], &'static str)> {
+    const SIX: &[&str] = &["unorm", "snorm", "uscaled", "sscaled", "uint", "sint"];
+    const SEVEN: &[&str] = &["unorm", "snorm", "uscaled", "sscaled", "uint", "sint", "float"];
+    const WIDE: &[&str] = &["uint", "sint", "float"];
+    let layouts: [(&'static [u32], &'static [&'static str]); 14] = [
+        (&[8], SIX),
+        (&[16], SEVEN),
+        (&[8, 8], SIX),
+        (&[32], WIDE),
+        (&[16, 16], SEVEN),
+        (&[11, 11, 10], SEVEN),
+        (&[10, 11, 11], SEVEN),
+        (&[2, 10, 10, 10], SIX),
+        (&[10, 10, 10, 2], SIX),
+        (&[8, 8, 8, 8], SIX),
+        (&[32, 32], WIDE),
+        (&[16, 16, 16, 16], SEVEN),
+        (&[32, 32, 32], WIDE),
+        (&[32, 32, 32, 32], WIDE),
+    ];
+    layouts.into_iter().flat_map(|(w, ns)| ns.iter().map(move |&n| (w, n))).nth(value.checked_sub(1)? as usize)
+}
+
+/// A channel's `w` bits as its number format gives them, as 32 bits.
+fn convert(x: u32, w: u32, number: &str) -> u32 {
+    let signed = ((x << (32 - w)) as i32) >> (32 - w);
+    let max = ((1u64 << w) - 1) as f32;
+    match number {
+        "unorm" => (x as f32 / max).to_bits(),
+        "snorm" => (signed as f32 / ((1u64 << (w - 1)) - 1) as f32).max(-1.0).to_bits(),
+        "uscaled" => (x as f32).to_bits(),
+        "sscaled" => (signed as f32).to_bits(),
+        "uint" => x,
+        "sint" => signed as u32,
+        _ if w == 32 => x,
+        _ => {
+            let (sign, mantissa) = if w == 16 { (x >> 15, 10) } else { (0, w - 5) };
+            let e = x >> mantissa & 31;
+            let m = x & ((1 << mantissa) - 1);
+            let magnitude = match e {
+                0 => (m as f32 * 2f32.powi(-14 - mantissa as i32)).to_bits(),
+                31 => 0x7F80_0000 | m << (23 - mantissa),
+                _ => (e + 112) << 23 | m << (23 - mantissa),
+            };
+            magnitude | sign << 31
+        }
+    }
+}
+
+/// A vector memory operation: loads and stores of `n` dwords, and a 32-bit atomic's new value from the old one, the
+/// source and the compare value.
+#[derive(Clone, Copy)]
+enum Kind {
+    Load(u64),
+    Store(u64),
+    Atomic(fn(u32, u32, u32) -> u32),
+    /// A typed load of that many channels.
+    Format(usize),
+}
+
+fn kind(name: &str, unit: &str) -> Result<Kind, String> {
+    let op = name.strip_prefix(unit).ok_or_else(|| missing(name))?;
+    let count = |rest: &str| -> Result<u64, String> {
+        match rest {
+            "" => Ok(1),
+            _ => rest.strip_prefix('x').and_then(|n| n.parse().ok()).ok_or_else(|| missing(name)),
+        }
+    };
+    if let Some(rest) = op.strip_prefix("load_format_") {
+        return ["x", "xy", "xyz", "xyzw"].iter().position(|&c| c == rest).map(|n| Kind::Format(n + 1)).ok_or_else(|| missing(name));
+    }
+    if let Some(rest) = op.strip_prefix("load_dword") {
+        return count(rest).map(Kind::Load);
+    }
+    if let Some(rest) = op.strip_prefix("store_dword") {
+        return count(rest).map(Kind::Store);
+    }
+    let f: fn(u32, u32, u32) -> u32 = match op {
+        "atomic_add" => |o, s, _| o.wrapping_add(s),
+        "atomic_sub" => |o, s, _| o.wrapping_sub(s),
+        "atomic_and" => |o, s, _| o & s,
+        "atomic_or" => |o, s, _| o | s,
+        "atomic_xor" => |o, s, _| o ^ s,
+        "atomic_smin" => |o, s, _| (o as i32).min(s as i32) as u32,
+        "atomic_smax" => |o, s, _| (o as i32).max(s as i32) as u32,
+        "atomic_umin" => |o, s, _| o.min(s),
+        "atomic_umax" => |o, s, _| o.max(s),
+        "atomic_swap" => |_, s, _| s,
+        "atomic_cmpswap" => |o, s, c| if o == c { s } else { o },
+        _ => return err(missing(name)),
+    };
+    Ok(Kind::Atomic(f))
 }
 
 const VCC: usize = 106;
@@ -261,7 +373,7 @@ impl State {
         }
     }
 
-    fn run(&mut self, code: &[u32], memory: &[(u64, Vec<u8>)]) -> Result<(), String> {
+    fn run(&mut self, code: &[u32], memory: &mut [(u64, Vec<u8>)]) -> Result<(), String> {
         let mut pc = 0usize;
         for _ in 0..STEPS {
             let inst = decode(code, pc).map_err(|e| format!("dword {pc}: {e:?}"))?;
@@ -291,7 +403,7 @@ impl State {
                 Fields::Sopc { src0, src1 } => self.sopc(name, *src0, *src1)?,
                 Fields::Valu(v) => self.valu(inst.op, v)?,
                 Fields::Smem(s) => self.smem(name, s, memory)?,
-                Fields::Buf(b) if name.starts_with("buffer_") => self.buffer(name, b, memory)?,
+                Fields::Buf(b) if name.starts_with("buffer_") || name.starts_with("tbuffer_") => self.buffer(name, b, memory)?,
                 Fields::Flat(f) if name.starts_with("global_") => self.global(name, f, memory)?,
                 _ => return err(missing(name)),
             }
@@ -331,15 +443,18 @@ impl State {
         Ok(())
     }
 
-    /// `buffer_load_dword*`: in each lane EXEC enables, from the V#'s base, the SGPR offset, the stride times the index
-    /// and the offsets, each dword checked as the V#'s OOB_SELECT says: a raw buffer (3) counts the SGPR offset and not
-    /// the index, the structured ones the index and the VGPR and immediate offsets.
-    fn buffer(&mut self, name: &str, b: &Buf, memory: &[(u64, Vec<u8>)]) -> Result<(), String> {
+    /// `buffer_load_dword*`, `buffer_store_dword*` and `buffer_atomic_*`: in each lane EXEC enables, at the V#'s base,
+    /// the SGPR offset, the stride times the index and the offsets, each dword checked as the V#'s OOB_SELECT says: a raw
+    /// buffer (3) counts the SGPR offset and not the index, the structured ones the index and the VGPR and immediate
+    /// offsets.
+    fn buffer(&mut self, name: &str, b: &Buf, memory: &mut [(u64, Vec<u8>)]) -> Result<(), String> {
         if matches!(name, "buffer_gl0_inv" | "buffer_gl1_inv") {
             return Ok(());
         }
-        let n = load_dwords(name, "buffer_load_dword")?;
+        let kind = kind(name, if name.starts_with('t') { "tbuffer_" } else { "buffer_" })?;
         let r = usize::from(b.srsrc);
+        let word3 = self.s[r + 3];
+        let format = b.format.map_or(word3 >> 12 & 0x7F, u32::from);
         let (w1, records) = (self.s[r + 1], u64::from(self.s[r + 2]));
         let base = u64::from(self.s[r]) | u64::from(w1 & 0xFFFF) << 32;
         let stride = u64::from((w1 >> 16) & 0x3FFF);
@@ -351,24 +466,25 @@ impl State {
             let voffset = if b.offen { self.v[l][usize::from(b.vaddr + u8::from(b.idxen))] } else { 0 };
             let offset = u64::from(voffset.wrapping_add(b.offset.into()));
             let address = base.wrapping_add(soffset).wrapping_add(stride * index).wrapping_add(offset);
-            for i in 0..n {
-                let end = 4 * (i + 1);
-                let inside = match oob {
-                    0 => index < records && offset + end <= stride,
-                    1 => index < records,
-                    2 => records != 0,
-                    _ => offset + soffset + end <= records,
-                };
-                let v = if inside { dword(memory, address.wrapping_add(4 * i) & !3) } else { 0 };
-                self.vload(l, b.vdata + i as u8, v);
+            let inside = |end: u64| match oob {
+                0 => index < records && offset + end <= stride,
+                1 => index < records,
+                2 => records != 0,
+                _ => offset + soffset + end <= records,
+            };
+            if let Kind::Format(n) = kind {
+                self.format_load(l, n, format, word3, address, inside, b.vdata, memory);
+            } else {
+                self.lane_access(l, kind, address, inside, b.vdata, b.vdata, b.glc, memory);
             }
         }
         Ok(())
     }
 
-    /// `global_load_dword*`: in each lane EXEC enables, from a VGPR pair's address, or an SGPR pair's plus a VGPR's.
-    fn global(&mut self, name: &str, f: &Flat, memory: &[(u64, Vec<u8>)]) -> Result<(), String> {
-        let n = load_dwords(name, "global_load_dword")?;
+    /// `global_load_dword*`, `global_store_dword*` and `global_atomic_*`: in each lane EXEC enables, at a VGPR pair's
+    /// address, or an SGPR pair's plus a VGPR's.
+    fn global(&mut self, name: &str, f: &Flat, memory: &mut [(u64, Vec<u8>)]) -> Result<(), String> {
+        let kind = kind(name, "global_")?;
         let base = match f.saddr {
             Some(Operand::Sgpr(r)) => Some(u64::from(self.s[usize::from(r)]) | u64::from(self.s[usize::from(r) + 1]) << 32),
             Some(o) => return err(format!("{name} with a scalar base in {o:?}")),
@@ -382,12 +498,97 @@ impl State {
                 None => v(0) | v(1) << 32,
             };
             let address = address.wrapping_add(i64::from(f.offset) as u64);
-            for i in 0..n {
-                let x = dword(memory, address.wrapping_add(4 * i) & !3);
-                self.vload(l, f.vdst + i as u8, x);
+            if let Kind::Format(_) = kind {
+                return err(missing(name));
             }
+            self.lane_access(l, kind, address, |_| true, f.data, f.vdst, f.glc, memory);
         }
         Ok(())
+    }
+
+    /// One lane's access at `address`, dword `i` where `inside(4 * (i + 1))` (the bytes up to its end are in range): data
+    /// from `v[data]` on, results to `v[vdst]` on.
+    /// Stores and atomics are dropped where no range holds the bytes; an atomic there gives 0.
+    #[allow(clippy::too_many_arguments)]
+    fn lane_access(
+        &mut self,
+        l: usize,
+        kind: Kind,
+        address: u64,
+        inside: impl Fn(u64) -> bool,
+        data: u8,
+        vdst: u8,
+        glc: bool,
+        memory: &mut [(u64, Vec<u8>)],
+    ) {
+        let at = |i: u64| address.wrapping_add(4 * i) & !3;
+        match kind {
+            Kind::Format(_) => {}
+            Kind::Load(n) => {
+                for i in 0..n {
+                    let v = if inside(4 * (i + 1)) { dword(memory, at(i)) } else { 0 };
+                    self.vload(l, vdst + i as u8, v);
+                }
+            }
+            Kind::Store(n) => {
+                for i in (0..n).filter(|&i| inside(4 * (i + 1))) {
+                    store(memory, at(i), self.v[l][usize::from(data) + i as usize]);
+                }
+            }
+            Kind::Atomic(f) => {
+                let (src, cmp) = (self.v[l][usize::from(data)], self.v[l][(usize::from(data) + 1) & 255]);
+                let mut old = 0;
+                if inside(4) && held(memory, at(0)) {
+                    old = dword(memory, at(0));
+                    store(memory, at(0), f(old, src, cmp));
+                }
+                if glc {
+                    self.vload(l, vdst, old);
+                }
+            }
+        }
+    }
+
+    /// One lane's typed load of format `format` at `address`, the whole element in range or none of it: its channels
+    /// unpacked, the missing ones x, y, z 0 and w one, then the first `n` picked by the V#'s DST_SEL (word 3).
+    #[allow(clippy::too_many_arguments)]
+    fn format_load(
+        &mut self,
+        l: usize,
+        n: usize,
+        format: u32,
+        word3: u32,
+        address: u64,
+        inside: impl Fn(u64) -> bool,
+        vdata: u8,
+        memory: &[(u64, Vec<u8>)],
+    ) {
+        let (widths, number) = buffer_format(format).unwrap_or((&[], "unorm"));
+        let bytes: u32 = widths.iter().sum::<u32>() / 8;
+        let one = if number.ends_with("int") { 1 } else { 1.0f32.to_bits() };
+        let mut channels = [0, 0, 0, one];
+        if inside(bytes.into()) {
+            let mut bits = 0u128;
+            for k in 0..u64::from(bytes) {
+                let a = address.wrapping_add(k);
+                bits |= u128::from(dword(memory, a & !3) >> (8 * (a & 3)) & 0xFF) << (8 * k);
+            }
+            let mut at = 0;
+            for (c, &w) in widths.iter().enumerate() {
+                channels[c] = convert((bits >> at) as u32 & (((1u64 << w) - 1) as u32), w, number);
+                at += w;
+            }
+        } else {
+            channels = [0; 4];
+        }
+        for k in 0..n {
+            let v = match word3 >> (3 * k) & 7 {
+                1 => one,
+                c @ 4..=7 => channels[c as usize - 4],
+                _ => 0,
+            };
+            self.vload(l, vdata + k as u8, v);
+        }
     }
 
     fn vload(&mut self, lane: usize, r: u8, v: u32) {
@@ -924,7 +1125,35 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::bfe;
+    use super::{bfe, buffer_format, convert};
+
+    #[test]
+    fn channels_convert_as_their_number_formats_say() {
+        let f = |bits: u32| f32::from_bits(bits);
+        assert_eq!(f(convert(255, 8, "unorm")), 1.0);
+        assert_eq!(f(convert(0, 16, "unorm")), 0.0);
+        assert_eq!(f(convert(0x80, 8, "snorm")), -1.0, "the most negative clamps to -1");
+        assert_eq!(f(convert(0x81, 8, "snorm")), -1.0);
+        assert_eq!(f(convert(0x7F, 8, "snorm")), 1.0);
+        assert_eq!(f(convert(3, 2, "uscaled")), 3.0);
+        assert_eq!(f(convert(2, 2, "sscaled")), -2.0);
+        assert_eq!(convert(0xFF, 8, "sint"), u32::MAX);
+        assert_eq!(f(convert(0x3C00, 16, "float")), 1.0);
+        assert_eq!(f(convert(0xC000, 16, "float")), -2.0);
+        assert_eq!(f(convert(0x0001, 16, "float")), 2f32.powi(-24), "a half denormal");
+        assert_eq!(convert(0xFC00, 16, "float"), 0xFF80_0000, "-infinity");
+        assert_eq!(f(convert(15 << 6, 11, "float")), 1.0);
+        assert_eq!(f(convert(15 << 5 | 16, 10, "float")), 1.5);
+        assert_eq!(convert(0xDEAD_BEEF, 32, "float"), 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn formats_name_their_layouts_from_the_top_bits() {
+        assert_eq!(buffer_format(36), Some((&[11, 11, 10][..], "float")), "10_11_11_FLOAT is R11G11B10");
+        assert_eq!(buffer_format(50), Some((&[10, 10, 10, 2][..], "unorm")), "2_10_10_10_UNORM is R10G10B10A2");
+        assert_eq!(buffer_format(77), Some((&[32, 32, 32, 32][..], "float")));
+        assert_eq!((buffer_format(0), buffer_format(78)), (None, None));
+    }
 
     #[test]
     fn signed_fields_past_the_top_take_the_sign_bit() {

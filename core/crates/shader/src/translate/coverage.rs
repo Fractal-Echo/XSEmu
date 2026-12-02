@@ -20,7 +20,7 @@ pub fn plain(op: Op) -> Option<Inst> {
         Format::Sopp => Fields::Sopp { simm16: 0 },
         Format::Vop1 | Format::Vop2 | Format::Vopc | Format::Vop3 | Format::Vop3p => Fields::Valu(valu(op)),
         Format::Smem => Fields::Smem(Smem { sdata: 8, sbase: 0, offset: 0, soffset: None, glc: false, dlc: false }),
-        Format::Mubuf => Fields::Buf(Buf {
+        Format::Mubuf | Format::Mtbuf => Fields::Buf(Buf {
             offset: 0,
             offen: true,
             idxen: false,
@@ -33,7 +33,7 @@ pub fn plain(op: Op) -> Option<Inst> {
             vdata: 8,
             srsrc: 0,
             soffset: Operand::Sgpr(4),
-            format: None,
+            format: (op.format() == Format::Mtbuf).then_some(77),
         }),
         Format::Global => {
             Fields::Flat(Flat { offset: 0, dlc: false, lds: false, glc: false, slc: false, addr: 0, data: 2, saddr: None, vdst: 8 })
