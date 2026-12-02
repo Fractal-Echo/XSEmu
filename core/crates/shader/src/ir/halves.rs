@@ -120,6 +120,7 @@ fn sources(inst: &Inst) -> Vec<Operand> {
         Fields::Sop2 { src0, src1, .. } | Fields::Sopc { src0, src1 } => vec![*src0, *src1],
         Fields::Sop1 { src0, .. } => vec![*src0],
         Fields::Valu(v) => v.src.iter().flatten().copied().collect(),
+        Fields::Smem(s) => s.soffset.into_iter().collect(),
         _ => Vec::new(),
     }
 }
@@ -393,6 +394,7 @@ mod tests {
         };
         assert_eq!(uses(&[cmp(Operand::Sgpr(4)), load(Some(Operand::Sgpr(5)))]), BTreeSet::from([Cross::MaskData]));
         assert_eq!(uses(&[cmp(Operand::Sgpr(4)), load(Some(Operand::Sgpr(6)))]), BTreeSet::new());
+        assert_eq!(uses(&[load(Some(Operand::ExecLo))]), BTreeSet::from([Cross::MaskData]));
     }
 
     #[test]
