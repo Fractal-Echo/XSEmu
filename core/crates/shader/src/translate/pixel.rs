@@ -249,6 +249,9 @@ impl Ctx<'_, '_> {
         let discard = self.b.module.declare("dx.op.discard", self.t.void, &[self.t.i32, self.t.i1], super::NU);
         let code = self.i32(82);
         self.b.call(discard, vec![code, kill]);
+        if p.outputs.is_empty() {
+            return;
+        }
         let store = self.b.module.declare(
             "dx.op.storeOutput.f32",
             self.t.void,
