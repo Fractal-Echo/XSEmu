@@ -23,9 +23,10 @@
 //! - `memory census, other private:` the PC line's "other private at host
 //!   addresses" (4.8 GB in run 81, which nothing named) split by what can be
 //!   told of it without a walk over the heaps' blocks: thread stacks (the
-//!   allocations with a guard page), each process heap's own count
-//!   (`HeapSummary`: the default heap, which Rust's allocator and the C
-//!   runtime take from, apart from the others, the driver's among them), what
+//!   allocations with a guard page), with `VICTORY_MEMORY_CENSUS_HEAPS=1`
+//!   each process heap's own count (`HeapSummary`, which holds the heap's
+//!   lock: the default heap, which Rust's allocator and the C runtime take
+//!   from, apart from the others, the driver's among them), what
 //!   our own counters say we hold in the default heap ([`holder`] adds the
 //!   title layer's), and the rest by the size of its allocations.
 //!
@@ -373,6 +374,13 @@ mod live {
     /// The ranges told of: start, (bytes, owner, number).
     static OWNERS: Mutex<BTreeMap<usize, (usize, Owner, u64)>> = Mutex::new(BTreeMap::new());
     static NUMBER: AtomicU64 = AtomicU64::new(1);
+    /// `VICTORY_MEMORY_CENSUS_HEAPS=1`: each pass also counts every process heap with
+    /// `HeapSummary` (`crate::procmem::heap_sums`), which holds each heap's lock while it walks
+    /// the heap's blocks; off, no pass takes a heap's lock.
+    pub(crate) fn heaps_asked() -> bool {
+        crate::asked_for!("VICTORY_MEMORY_CENSUS_HEAPS")
+    }
+
     /// What other crates hold in the PC's memory, asked at each census ([`holder`]).
     static HOLDERS: Mutex<Vec<(&'static str, fn() -> u64)>> = Mutex::new(Vec::new());
 
@@ -655,13 +663,12 @@ mod live {
     }
 
     /// The `memory census, other private:` line, over the census's regions of the other private
-    /// at host addresses (`others`).
-    fn log_other(n: u64, others: Vec<crate::procmem::Region>) {
+    /// at host addresses (`others`); `heaps` have their summaries when `summed`.
+    fn log_other(n: u64, others: Vec<crate::procmem::Region>, heaps: &[crate::procmem::HeapSum], summed: bool) {
         let mb = |b: u64| b >> 20;
-        let heaps = crate::procmem::heap_sums();
         let handles: Vec<usize> = heaps.iter().map(|h| h.handle).collect();
         let o = other(others, &handles);
-        let t = heap_totals(&heaps);
+        let t = heap_totals(heaps);
         let [shaders, shader_bytes, translated, translated_bytes, ..] = crate::pipeline::kept();
         let [spilled, spilled_bytes, read_back] = crate::pipeline::container::spilled();
         let [pool, pool_bytes, kept_snapshots] = crate::shadow::snapshot_buffers();
@@ -673,15 +680,33 @@ mod live {
             .map(|(name, bytes)| format!(", {name} {} MB", mb(bytes())))
             .collect();
         let rest: u64 = o.rest.iter().map(|r| r.0).sum();
+        let heap_part = if summed {
+            format!(
+                "the process heaps {} ({} not counted), by their own count, beside the walk: the default heap {} MB \
+                 committed, {} MB allocated (Rust's allocator, the C runtime), the other {} {} MB committed, {} MB \
+                 allocated (the driver's, the system's)",
+                heaps.len(),
+                t.failed,
+                mb(t.default.1),
+                mb(t.default.2),
+                t.others.0,
+                mb(t.others.1),
+                mb(t.others.2)
+            )
+        } else {
+            format!(
+                "the process heaps {}, not counted (VICTORY_MEMORY_CENSUS_HEAPS=1 counts them, and holds each heap's \
+                 lock while it does)",
+                heaps.len()
+            )
+        };
         tracing::info!(
             n,
             "memory census, other private (VICTORY_MEMORY_CENSUS=1): at host addresses {} MB committed | thread stacks {} \
              ({} MB) | in the heaps' first reservations {} MB | the rest {} MB (neither, from the same walk: the driver's and \
              our own allocations from the system, the heaps' later segments and large blocks), by allocation: {} MB in \
-             {} of 256 MB or more, {} MB in {} of 16 to 256 MB, {} MB in {} of 1 to 16 MB, {} MB in {} smaller | the \
-             process heaps {} ({} not counted), by their own count, beside the walk: the default heap {} MB committed, {} MB allocated \
-             (Rust's allocator, the C runtime), the other {} {} MB committed, {} MB allocated (the driver's, the \
-             system's) | held by us, in the default heap: \
+             {} of 256 MB or more, {} MB in {} of 16 to 256 MB, {} MB in {} of 1 to 16 MB, {} MB in {} smaller | \
+             {heap_part} | held by us, in the default heap: \
              shader containers {} ({} MB in memory), {} in their file ({} MB, {} read back), translated shaders {} ({} \
              MB), snapshot buffers kept for reuse {} ({} MB), snapshots kept with their copies {} MB{}",
             mb(o.bytes),
@@ -697,13 +722,6 @@ mod live {
             o.rest[2].1,
             mb(o.rest[3].0),
             o.rest[3].1,
-            heaps.len(),
-            t.failed,
-            mb(t.default.1),
-            mb(t.default.2),
-            t.others.0,
-            mb(t.others.1),
-            mb(t.others.2),
             shaders,
             mb(shader_bytes),
             spilled,
@@ -719,7 +737,7 @@ mod live {
     }
 
     /// Makes and logs a census over the committed `regions` (`crate::procmem`'s walk).
-    pub(crate) fn log(regions: &[crate::procmem::Region]) {
+    pub(crate) fn log(regions: &[crate::procmem::Region], heaps: &[crate::procmem::HeapSum], summed: bool) {
         static N: AtomicU64 = AtomicU64::new(0);
         let started = std::time::Instant::now();
         let mb = |b: u64| b >> 20;
@@ -790,7 +808,7 @@ mod live {
             pages.len(),
             walked
         );
-        log_other(n, others);
+        log_other(n, others, heaps, summed);
         let rows: Vec<(Segment, Row)> = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(Vec::new, |o| o.rows.clone());
         let of = |s: Segment| -> Vec<Row> { rows.iter().filter(|(x, _)| *x == s).map(|(_, r)| r.clone()).collect() };
         let (card_list, card_n, card_bytes) = listed(&of(Segment::Card));
@@ -849,7 +867,7 @@ mod live {
 }
 
 #[cfg(windows)]
-pub(crate) use live::{due, log, named, placed};
+pub(crate) use live::{due, heaps_asked, log, named, placed};
 #[cfg(windows)]
 pub use live::{holder, title_pages, title_range, title_section, title_view};
 

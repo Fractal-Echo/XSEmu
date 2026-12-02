@@ -251,14 +251,6 @@ pub(crate) fn system_memory() -> (u64, u64) {
     (m.ullAvailPhys, m.ullAvailPageFile)
 }
 
-/// What the process heaps hold: bytes allocated and bytes committed
-/// (the difference is free but kept), and how many heaps.
-fn heaps() -> (u64, u64, usize) {
-    let sums = heap_sums();
-    let counted = || sums.iter().filter_map(|h| h.summary);
-    (counted().map(|(a, _)| a).sum(), counted().map(|(_, c)| c).sum(), sums.len())
-}
-
 /// One process heap by `HeapSummary`: its handle (the address of its first reservation), whether
 /// it is the process's default heap (`GetProcessHeap`: Rust's allocator, `System`, and the C
 /// runtime's take from it), and its bytes allocated and committed (`None`: `HeapSummary` failed).
@@ -268,9 +260,12 @@ pub(crate) struct HeapSum {
     pub(crate) summary: Option<(u64, u64)>,
 }
 
-/// Every process heap by `HeapSummary`, which takes each heap's lock for the time of its own
-/// count (no walk over the blocks); for the memory census only.
-pub(crate) fn heap_sums() -> Vec<HeapSum> {
+/// Every process heap, with its `HeapSummary` when `summed` (else `None`). `HeapSummary` walks
+/// the heap's blocks under its lock, which every allocation of the heap waits for: with a default
+/// heap of 2.2 GB committed, each census pass that asked held up a frame for 440 to 560 ms (lane
+/// run of ZOR-753, 2026-12-02, against about 70 ms without). The handles alone take no heap's
+/// lock.
+pub(crate) fn heap_sums(summed: bool) -> Vec<HeapSum> {
     use windows_sys::Win32::System::Memory::{GetProcessHeap, GetProcessHeaps, HEAP_SUMMARY, HeapSummary};
     // SAFETY: plain queries; the handle array is sized by the first call
     // (and some room for heaps made since).
@@ -284,7 +279,7 @@ pub(crate) fn heap_sums() -> Vec<HeapSum> {
             .map(|&h| {
                 let mut s: HEAP_SUMMARY = std::mem::zeroed();
                 s.cb = size_of::<HEAP_SUMMARY>() as u32;
-                let ok = HeapSummary(h, 0, &mut s) != 0;
+                let ok = summed && HeapSummary(h, 0, &mut s) != 0;
                 HeapSum {
                     handle: h as usize,
                     default: h as usize == default,
@@ -327,17 +322,21 @@ fn log() {
     let started = std::time::Instant::now();
     let regions = committed_regions();
     let walked = started.elapsed();
+    // One `HeapSummary` of each heap at most a pass, for both lines, and only when asked.
+    let process_heaps = on() && std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0");
+    let census_heaps = census && crate::census::heaps_asked();
+    let heaps = if process_heaps || census { heap_sums(process_heaps || census_heaps) } else { Vec::new() };
     if on() {
-        log_process(&regions, walked);
+        log_process(&regions, walked, process_heaps.then_some(heaps.as_slice()));
     }
     if census {
-        crate::census::log(&regions);
+        crate::census::log(&regions, &heaps, census_heaps);
     }
 }
 
 /// The `process memory:` and `upload memory:` lines from the committed
-/// `regions`, walked in `walked`.
-fn log_process(regions: &[Region], walked: std::time::Duration) {
+/// `regions`, walked in `walked`; `heaps` with their summaries when `VICTORY_PROCESS_HEAPS` asks.
+fn log_process(regions: &[Region], walked: std::time::Duration, heaps: Option<&[HeapSum]>) {
     static N: AtomicU64 = AtomicU64::new(0);
     let (working, private) = process_memory();
     let census = tally(regions.iter().copied(), |at| at < HOST);
@@ -356,8 +355,9 @@ fn log_process(regions: &[Region], walked: std::time::Duration) {
     let ours = shader_bytes + translated_bytes + copies[1] + heap[1];
     let found = census.private[0] + census.mapped[0] + ours;
     let seen = census.private[0] + census.private[1] + census.mapped[0] + mapped_other;
-    let heaps = if std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0") {
-        let (allocated, committed, n) = heaps();
+    let heaps = if let Some(heaps) = heaps {
+        let counted = || heaps.iter().filter_map(|h| h.summary);
+        let (allocated, committed, n) = (counted().map(|(a, _)| a).sum::<u64>(), counted().map(|(_, c)| c).sum::<u64>(), heaps.len());
         format!(
             "; the process's {n} heaps hold {} MB in blocks and {} MB committed ({} MB free but kept)",
             mb(allocated),
