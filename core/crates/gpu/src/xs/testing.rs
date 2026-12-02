@@ -362,7 +362,7 @@ mod resources {
         take(unsafe { f(d.as_raw(), &props, 0, desc, state, std::ptr::null(), &IID_RESOURCE, &mut out) }, out)
     }
 
-    fn map(r: &Unknown) -> *mut u8 {
+    pub(super) fn map(r: &Unknown) -> *mut u8 {
         let f: unsafe extern "system" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> Hresult = call(r.as_raw(), "Map");
         let mut at = std::ptr::null_mut();
         // SAFETY: Map's shape.
@@ -983,5 +983,176 @@ mod bindless {
             b.unmap(h);
         }
         assert!(b.map_buffer(&host, last, 0x1_0000, false).is_some(), "blocks come back");
+    }
+
+    /// Descriptors the title makes in a shader-visible heap reach a shader through their host
+    /// mirror: a constant buffer through its raw read view, a typed buffer through its typed read
+    /// view, a buffer's UAV through the write twin `uav_offset` above its slot.
+    #[test]
+    fn mirrored_descriptors_read_and_write_what_the_title_described() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+
+        let Some(d) = title_device() else { return };
+        let b = bindless(&d);
+        let src = resources::committed(&d, D3D12_HEAP_TYPE_UPLOAD, &resources::buffer(0x1_0000), 0xac3);
+        // SAFETY: the upload buffer's 64 KiB, mapped.
+        let words = unsafe { std::slice::from_raw_parts_mut(resources::map(&src).cast::<u32>(), 0x4000) };
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = i as u32;
+        }
+        let out = resources::committed(&d, D3D12_HEAP_TYPE_DEFAULT, &resources::buffer_uav(0x1_0000), 0x8);
+        let back = resources::committed(&d, D3D12_HEAP_TYPE_READBACK, &resources::buffer(0x1_0000), 0x400);
+        let (_h, start) = heap(&d, 0, 4, 1);
+        let at = resources::gpu_address(&src);
+        let cbv: unsafe extern "system" fn(*mut c_void, *const crate::xs::views::CbvDesc, u64) =
+            call(d.as_raw(), "CreateConstantBufferView");
+        let srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const crate::xs::views::SrvDesc, u64) =
+            call(d.as_raw(), "CreateShaderResourceView");
+        let uav: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const c_void, u64) =
+            call(d.as_raw(), "CreateUnorderedAccessView");
+        let typed = crate::xs::views::SrvDesc { format: 42, dimension: 1, mapping: 0x1688, _pad: 0, view: [8, 0, 4, 0, 0, 0] };
+        // SAFETY: the methods' shapes, on slots of the heap.
+        unsafe {
+            cbv(d.as_raw(), &crate::xs::views::CbvDesc { location: at + 0x100, size: 256, _pad: 0 }, start);
+            srv(d.as_raw(), src.as_raw(), &typed, start + 32);
+            uav(d.as_raw(), out.as_raw(), std::ptr::null_mut(), std::ptr::null(), start + 64);
+        }
+        let (raw_i, typed_i, out_i) = (b.resolve(start), b.resolve(start + 32), b.resolve(start + 64) + b.uav_offset);
+
+        const CS: &str = "ByteAddressBuffer raw : register(t0); Buffer<uint> typed : register(t1); RWByteAddressBuffer o : register(u0);\n\
+                          [numthreads(1, 1, 1)] void cs() { o.Store3(0, uint3(raw.Load(0), typed[0], raw.Load(4))); }";
+        let Some(code) = compile_cs(CS) else {
+            assert!(under_wine(), "Windows' own compiler takes cs_5_0");
+            println!("SKIPPED: this host's HLSL compiler doesn't take the test's compute shader");
+            return;
+        };
+        let device = super::super::entry::tests::host_device().unwrap();
+        let range = |kind, register| D3D12_DESCRIPTOR_RANGE {
+            RangeType: kind,
+            NumDescriptors: 1,
+            BaseShaderRegister: register,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let ranges = [
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0),
+        ];
+        let params: Vec<_> = ranges
+            .iter()
+            .map(|r| D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: r },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            })
+            .collect();
+        let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 3, pParameters: params.as_ptr(), ..Default::default() };
+        // SAFETY: valid descriptions, objects used on this thread, a list waited for before reading.
+        unsafe {
+            let mut blob = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+            let blob = blob.unwrap();
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes).unwrap();
+            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&pso_desc).unwrap();
+            let q: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let l: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &pso).unwrap();
+            l.SetDescriptorHeaps(&[Some(b.heap.clone())]);
+            l.SetComputeRootSignature(&root);
+            for (k, i) in [raw_i, typed_i, out_i].into_iter().enumerate() {
+                l.SetComputeRootDescriptorTable(k as u32, b.gpu_handle(i));
+            }
+            l.Dispatch(1, 1, 1);
+            let out_host = host_resource(&out);
+            l.ResourceBarrier(&[crate::d3d::transition(
+                &out_host,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            l.CopyBufferRegion(&host_resource(&back), 0, &out_host, 0, 16);
+            l.Close().unwrap();
+            q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+            let done: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            q.Signal(&done, 1).unwrap();
+            done.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        }
+        // SAFETY: the readback buffer, which the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(resources::map(&back).cast::<u32>(), 3) };
+        assert_eq!(got, [0x40, 8, 0x41], "the constant buffer at +0x100, the typed buffer from element 8");
+    }
+
+    /// Whether this is Wine, whose HLSL compiler is the only one allowed to refuse the test's shader.
+    fn under_wine() -> bool {
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in a loaded module.
+        unsafe {
+            GetModuleHandleA(windows::core::s!("ntdll.dll"))
+                .is_ok_and(|n| GetProcAddress(n, windows::core::s!("wine_get_version")).is_some())
+        }
+    }
+
+    /// `source`'s `cs` as cs_5_0, or none where the system's compiler refuses it (Wine's doesn't
+    /// know every HLSL type). The compile's failure isn't made a `windows::core::Error` with a
+    /// message, which Wine can't originate.
+    fn compile_cs(source: &str) -> Option<Vec<u8>> {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        let mut code: Option<ID3DBlob> = None;
+        // SAFETY: the source outlives the call; the out pointer is ours.
+        let r = unsafe {
+            D3DCompile(
+                source.as_ptr().cast(),
+                source.len(),
+                None,
+                None,
+                None,
+                windows::core::s!("cs"),
+                windows::core::s!("cs_5_0"),
+                0,
+                0,
+                &mut code,
+                None,
+            )
+        };
+        let code = code.filter(|_| r.is_ok())?;
+        // SAFETY: the blob owns this many bytes.
+        Some(unsafe { std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()) }.to_vec())
+    }
+
+    #[test]
+    fn console_samplers_share_one_host_sampler_per_distinct_s() {
+        let Some(d) = title_device() else { return };
+        let b = bindless(&d);
+        let (_h, start) = heap(&d, 1, 4, 1);
+        let make: unsafe extern "system" fn(*mut c_void, *const crate::xs::views::SamplerDesc, u64) = call(d.as_raw(), "CreateSampler");
+        let point = crate::xs::views::SamplerDesc {
+            filter: 0,
+            address: [1, 1, 1],
+            max_anisotropy: 1,
+            comparison: 1,
+            max_lod: 15.0,
+            ..Default::default()
+        };
+        let linear = crate::xs::views::SamplerDesc { filter: 0x15, ..point };
+        // SAFETY: CreateSampler's shape, on slots of the heap.
+        unsafe {
+            make(d.as_raw(), &point, start);
+            make(d.as_raw(), &linear, start + 16);
+            make(d.as_raw(), &point, start + 32);
+        }
+        let entry = |slot: u64| b.remap_entry(b.resolve_sampler(start + slot * 16));
+        assert_eq!(entry(0), entry(2), "one host sampler for the same S#");
+        assert_ne!(entry(0), entry(1));
+        assert!(entry(0) < crate::xs::heaps::SAMPLERS && entry(1) < crate::xs::heaps::SAMPLERS);
     }
 }

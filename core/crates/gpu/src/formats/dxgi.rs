@@ -173,6 +173,59 @@ pub fn dxgi_for_gfx10(gfx10: u32) -> u32 {
     (1..TABLE.len() as u32).find(|&i| format(i).is_some_and(|f| u32::from(f.gfx10) == gfx10 && f.flags & DEPTH == 0)).unwrap_or(0)
 }
 
+/// The typeless formats that head a family, with the members a resource of that format can be viewed
+/// as. A resource made in a typed format is viewed in that format only.
+const FAMILIES: &[(u32, &[u32])] = &[
+    (1, &[2, 3, 4]),
+    (5, &[6, 7, 8]),
+    (9, &[10, 11, 12, 13, 14]),
+    (15, &[16, 17, 18]),
+    (19, &[20, 21, 22]),
+    (23, &[24, 25]),
+    (27, &[28, 29, 30, 31, 32]),
+    (33, &[34, 35, 36, 37, 38]),
+    (39, &[40, 41, 42, 43]),
+    (44, &[45, 46, 47]),
+    (48, &[49, 50, 51, 52]),
+    (53, &[54, 55, 56, 57, 58, 59]),
+    (60, &[61, 62, 63, 64]),
+    (70, &[71, 72]),
+    (73, &[74, 75]),
+    (76, &[77, 78]),
+    (79, &[80, 81]),
+    (82, &[83, 84]),
+    (90, &[87, 91]),
+    (92, &[88, 93]),
+    (94, &[95, 96]),
+    (97, &[98, 99]),
+];
+
+/// Depth formats only a depth-stencil view takes.
+fn depth_target_only(dxgi: u32) -> bool {
+    matches!(dxgi, 20 | 40 | 45 | 55)
+}
+
+/// A view format that reads a depth-stencil format's stencil plane (plane 1).
+pub fn is_stencil_view(dxgi: u32) -> bool {
+    matches!(dxgi, 22 | 47)
+}
+
+/// The format a shader view of a host resource in `resource` (a DXGI format) takes to read the
+/// GFX10 format `gfx10`: the resource's own, or for a typeless resource the member of its family
+/// that reads as `gfx10`. None when the host can't view the resource that way.
+pub fn view_format(gfx10: u32, resource: u32) -> Option<u32> {
+    let reads = |v: u32| format(v).is_some_and(|f| u32::from(f.gfx10) == gfx10) && !depth_target_only(v);
+    if FAMILIES.iter().all(|&(head, _)| head != resource) {
+        return reads(resource).then_some(resource);
+    }
+    FAMILIES.iter().find(|&&(head, _)| head == resource)?.1.iter().copied().find(|&v| reads(v))
+}
+
+/// The DXGI format of a typed buffer view whose V# names GFX10 buffer format `gfx10`.
+pub fn typed_buffer_format(gfx10: u32) -> Option<u32> {
+    (1..TABLE.len() as u32).find(|&v| gfx10 != 0 && buffer_format(v) == gfx10)
+}
+
 /// Whether `gfx10` is an image format some DXGI format maps to.
 pub fn is_known_image_format(gfx10: u32) -> bool {
     gfx10 != 0 && TABLE.iter().any(|f| u32::from(f.gfx10) == gfx10)
@@ -230,6 +283,38 @@ mod tests {
             assert!(b <= 77, "a buffer format fits seven bits and the buffer range");
             if b != 0 {
                 assert_eq!(b, u32::from(format(dxgi).unwrap().gfx10));
+            }
+        }
+    }
+
+    #[test]
+    fn views_cast_only_within_a_typeless_family() {
+        assert_eq!(view_format(56, R8G8B8A8_UNORM), Some(R8G8B8A8_UNORM));
+        assert_eq!(view_format(130, R8G8B8A8_UNORM), None, "a typed resource isn't read as sRGB");
+        assert_eq!(view_format(130, 27), Some(29));
+        assert_eq!(view_format(56, 27), Some(R8G8B8A8_UNORM));
+        assert_eq!(view_format(22, 39), Some(R32_FLOAT), "the depth format itself takes no shader view");
+        assert_eq!(view_format(22, 40), None);
+        assert_eq!(view_format(141, 44), Some(46));
+        assert_eq!(view_format(56, 90), Some(B8G8R8A8_UNORM));
+        for &(head, members) in FAMILIES {
+            for &m in members {
+                if let Some(f) = format(m).filter(|_| !depth_target_only(m)) {
+                    assert!(view_format(u32::from(f.gfx10), head).is_some(), "{m} of {head}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typed_buffer_formats_lead_back_to_a_dxgi_format() {
+        assert_eq!(typed_buffer_format(56), Some(R8G8B8A8_UNORM));
+        assert_eq!(typed_buffer_format(22), Some(R32_FLOAT));
+        assert_eq!(typed_buffer_format(0), None);
+        for dxgi in 1..TABLE.len() as u32 {
+            let b = buffer_format(dxgi);
+            if b != 0 {
+                assert_eq!(buffer_format(typed_buffer_format(b).unwrap()), b);
             }
         }
     }
