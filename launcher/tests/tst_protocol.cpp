@@ -27,7 +27,7 @@ private slots:
 static QString protocolDoc()
 {
     QFile f(QStringLiteral(XSEMU_PROTOCOL_DOC));
-    return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+    return f.open(QIODevice::ReadOnly | QIODevice::Text) ? QString::fromUtf8(f.readAll()) : QString();
 }
 
 // inline `{"ev":...}` examples, and the lines of the json blocks
