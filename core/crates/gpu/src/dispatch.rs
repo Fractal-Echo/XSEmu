@@ -2,8 +2,18 @@
 //! tests. The shader comes as our emitter writes it, an unsigned DXIL container; the host's validator (`dxil.dll`)
 //! checks and signs it first.
 //!
-//! The root signature is what a translated test shader declares: parameter 0 a root CBV at `b0, space 0` holding the
-//! user data, parameter 1 a root UAV at `u0, space 100`, a raw buffer the dispatch writes and the caller reads back.
+//! One root signature serves every dispatch, the binding contract's (`xsemu_shader::binding`): parameter 0 a root CBV
+//! at `b0, space 0` holding the user data, parameter 1 a root CBV at `b1, space 0` holding the [`Bindings`],
+//! parameter 2 a root UAV at `u0, space 100`, a raw buffer the dispatch writes and the caller reads back; with
+//! `ResourceDescriptorHeap` and `SamplerDescriptorHeap` directly indexed. A shader may declare fewer of these.
+//!
+//! The CBV/SRV/UAV heap holds the directory's top level, its blocks and the sampler remap at the places the Core's own
+//! heap gives them (`xs::heaps`), then the read view and write twin of the title memory a dispatch is given: its ranges
+//! packed page by page into one buffer (`xs::bindless::Packed`), each address at its offset in its 64 KiB page. Pages
+//! no range touches stay unmapped. The buffer is in `UNORDERED_ACCESS` for the dispatch, since shaders may write it,
+//! so shaders read it through the write view too: a read through the read view of memory in that state is invalid
+//! D3D12 (a buffer is in one state at a time), however WARP takes it. The heap's upper half, from `Bindings::uav_offset`, is empty: nothing here is
+//! mirrored from a console heap, and every descriptor table is unresolved.
 //!
 //! `XSEMU_WARP_DLL` names a `d3d10warp.dll` to use instead of the system's (it is loaded before the device, so D3D12
 //! finds it already in the process); `XSEMU_DXIL_DLL` names the validator, else the newest Windows SDK's is used.
@@ -14,19 +24,36 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, HMODULE};
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D::Dxc::{
     CLSID_DxcValidator, DxcCreateInstanceProc, DxcValidatorFlags_InPlaceEdit, IDxcBlob, IDxcBlob_Impl, IDxcValidator,
 };
+use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{GUID, HSTRING, Interface, PCSTR, w};
+use xsemu_shader::binding::{Bindings, MAX_TABLES};
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Domain, Owner, charge};
 
 use crate::d3d;
+use crate::xs::bindless::{Entry, Packed, UNRESOLVED};
+use crate::xs::heaps::{DIRECTORY, REMAP, TOP};
+
+/// The title memory's read view and its write twin, after the directory's places.
+const MEMORY_SRV: u32 = REMAP + 1;
+const MEMORY_UAV: u32 = REMAP + 2;
+/// Twice the places used, so the upper half, from `Bindings::uav_offset`, is all past them.
+const HEAP_DESCRIPTORS: u32 = 2 * (MEMORY_UAV + 1);
+
+/// Bytes of title memory a dispatch sees at `address`.
+#[derive(Clone, Copy, Debug)]
+pub struct TitleMemory<'a> {
+    pub address: u64,
+    pub bytes: &'a [u8],
+}
 
 /// What the WARP device and the validator in use can do, and where they were loaded from.
 #[derive(Clone, Debug)]
@@ -115,29 +142,56 @@ impl Warp {
 
     /// [`run_compute`] on this device.
     pub fn run(&self, container: &[u8], user_data: &[u32], out_bytes: usize, groups: [u32; 3]) -> Result<Vec<u32>, String> {
-        let _scope = owner_scope(Owner::GpuStaging);
-        let validator = self.validator.lock().map_err(|_| "the validator's lock is poisoned")?;
-        let signed = sign(&validator, container)?;
-        self.dispatch(&signed, user_data, out_bytes, groups).map_err(|e| format!("dispatch: {e}"))
+        self.run_with(container, user_data, &[], out_bytes, groups).map(|(dump, _)| dump)
     }
 
-    fn dispatch(&self, shader: &[u8], user_data: &[u32], out_bytes: usize, groups: [u32; 3]) -> windows::core::Result<Vec<u32>> {
+    /// Dispatches with `memory` mapped at its title addresses through the binding contract's directory, and returns
+    /// the dump and each range's bytes after the dispatch (shaders may write title memory).
+    pub fn run_with(
+        &self,
+        container: &[u8],
+        user_data: &[u32],
+        memory: &[TitleMemory<'_>],
+        out_bytes: usize,
+        groups: [u32; 3],
+    ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
+        let _scope = owner_scope(Owner::GpuStaging);
+        let packed = Packed::new(memory.iter().map(|m| (m.address, m.bytes.len() as u64)))?;
+        let validator = self.validator.lock().map_err(|_| "the validator's lock is poisoned")?;
+        let signed = sign(&validator, container)?;
+        self.dispatch(&signed, user_data, memory, &packed, out_bytes, groups).map_err(|e| format!("dispatch: {e}"))
+    }
+
+    fn dispatch(
+        &self,
+        shader: &[u8],
+        user_data: &[u32],
+        memory: &[TitleMemory<'_>],
+        packed: &Packed,
+        out_bytes: usize,
+        groups: [u32; 3],
+    ) -> windows::core::Result<(Vec<u32>, Vec<Vec<u8>>)> {
         let device = &self.device;
+        let root_descriptor = |kind, register, space| D3D12_ROOT_PARAMETER1 {
+            ParameterType: kind,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: register,
+                    RegisterSpace: space,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
         let params = [
-            D3D12_ROOT_PARAMETER {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
-                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            },
-            D3D12_ROOT_PARAMETER {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
-                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 100 } },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            },
+            root_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 0, 0),
+            root_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 1, 0),
+            root_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 100),
         ];
-        let root = d3d::root_signature(
+        let root = root_signature(
             device,
-            &D3D12_ROOT_SIGNATURE_DESC { NumParameters: params.len() as u32, pParameters: params.as_ptr(), ..Default::default() },
+            &params,
+            D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
         )?;
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             // SAFETY: a bitwise copy of the interface pointer without AddRef, used while `root` is alive and never dropped.
@@ -148,45 +202,125 @@ impl Warp {
         // SAFETY: a valid description whose pointers outlive the call.
         let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&desc)? };
 
-        let cb_bytes = (user_data.len() * 4).next_multiple_of(256).max(256) as u64;
-        let out_len = (out_bytes.next_multiple_of(4).max(4)) as u64;
-        let _charges = [charge(Owner::GpuStaging, Domain::Ram, cb_bytes + out_len), charge(Owner::GpuBuffers, Domain::Vram, out_len)];
-        let constants = d3d::buffer(device, D3D12_HEAP_TYPE_UPLOAD, cb_bytes, D3D12_RESOURCE_STATE_GENERIC_READ)?;
-        // SAFETY: an upload buffer of `cb_bytes`, written before the dispatch and unmapped after.
-        unsafe {
-            let mut at: *mut c_void = std::ptr::null_mut();
-            constants.Map(0, None, Some(&mut at))?;
-            std::ptr::write_bytes(at.cast::<u8>(), 0, cb_bytes as usize);
-            std::ptr::copy_nonoverlapping(user_data.as_ptr(), at.cast::<u32>(), user_data.len());
-            constants.Unmap(0, None);
-        }
-        let out_desc = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..d3d::buffer_desc(out_len) };
-        let mut out: Option<ID3D12Resource> = None;
-        // SAFETY: valid descriptions and out pointer; a committed resource without CREATE_NOT_ZEROED starts zeroed.
-        unsafe {
-            device.CreateCommittedResource(
-                &d3d::heap(D3D12_HEAP_TYPE_DEFAULT),
-                D3D12_HEAP_FLAG_NONE,
-                &out_desc,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                None,
-                &mut out,
-            )?
+        let bindings = Bindings {
+            directory_top: TOP,
+            directory: DIRECTORY,
+            sampler_remap: REMAP,
+            uav_offset: HEAP_DESCRIPTORS / 2,
+            tables: [UNRESOLVED; MAX_TABLES],
         };
-        let out = out.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+        let directory = packed.directory(MEMORY_SRV, MEMORY_UAV);
+        let mut entries: Vec<Entry> = directory.blocks.iter().flatten().copied().collect();
+        if entries.is_empty() {
+            entries.push(Entry::UNMAPPED);
+        }
+        let mut title = vec![0u8; packed.bytes() as usize];
+        for m in memory {
+            for (host, from, len) in packed.pieces(m.address, m.bytes.len() as u64) {
+                title[host as usize..(host + len) as usize].copy_from_slice(&m.bytes[from as usize..(from + len) as usize]);
+            }
+        }
+
+        let cb_bytes = (user_data.len() * 4).next_multiple_of(256).max(256) as u64;
+        let bindings_bytes = u64::from(Bindings::DWORDS * 4).next_multiple_of(256);
+        let directory_bytes = (directory.top.len() + entries.len() * 4) as u64 * 4;
+        let out_len = (out_bytes.next_multiple_of(4).max(4)) as u64;
+        let title_len = title.len() as u64;
+        let _charges = [
+            charge(Owner::GpuStaging, Domain::Ram, cb_bytes + bindings_bytes + directory_bytes + 4 + out_len + 2 * title_len),
+            charge(Owner::GpuBuffers, Domain::Vram, out_len + title_len),
+        ];
+        let constants = upload(device, as_bytes(user_data), cb_bytes)?;
+        let bindings = upload(device, as_bytes(&bindings.dwords()), bindings_bytes)?;
+        let top = upload(device, as_bytes(&directory.top), directory.top.len() as u64 * 4)?;
+        let blocks = upload(device, as_bytes(&entries), size_of_val(entries.as_slice()) as u64)?;
+        let remap = upload(device, as_bytes(&[0u32]), 4)?;
+        let out = uav_buffer(device, out_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
         let readback = d3d::buffer(device, D3D12_HEAP_TYPE_READBACK, out_len, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let title_buffers = if title.is_empty() {
+            None
+        } else {
+            let host = uav_buffer(device, title_len, D3D12_RESOURCE_STATE_COPY_DEST)?;
+            let readback = d3d::buffer(device, D3D12_HEAP_TYPE_READBACK, title_len, D3D12_RESOURCE_STATE_COPY_DEST)?;
+            Some((host, upload(device, &title, title_len)?, readback))
+        };
+
+        // SAFETY: valid descriptions.
+        let (heap, samplers): (ID3D12DescriptorHeap, ID3D12DescriptorHeap) = unsafe {
+            let desc = |kind, count| D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: count,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            };
+            (
+                device.CreateDescriptorHeap(&desc(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, HEAP_DESCRIPTORS))?,
+                device.CreateDescriptorHeap(&desc(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1))?,
+            )
+        };
+        // SAFETY: plain queries.
+        let (start, stride) = unsafe {
+            (heap.GetCPUDescriptorHandleForHeapStart().ptr, device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV))
+        };
+        let at = |index: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + (index * stride) as usize };
+        let structured = |buffer: &ID3D12Resource, count: usize, stride: u32, index: u32| {
+            let desc = srv_desc(DXGI_FORMAT_UNKNOWN, count as u32, stride, D3D12_BUFFER_SRV_FLAG_NONE);
+            // SAFETY: a valid buffer and a view inside it; the handle is inside the heap.
+            unsafe { device.CreateShaderResourceView(buffer, Some(&desc), at(index)) };
+        };
+        structured(&top, directory.top.len(), 4, TOP);
+        structured(&blocks, entries.len(), size_of::<Entry>() as u32, DIRECTORY);
+        structured(&remap, 1, 4, REMAP);
+        if let Some((host, _, _)) = &title_buffers {
+            let elements = (title_len / 4) as u32;
+            let srv = srv_desc(DXGI_FORMAT_R32_TYPELESS, elements, 0, D3D12_BUFFER_SRV_FLAG_RAW);
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { NumElements: elements, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                },
+            };
+            // SAFETY: valid views over the whole buffer, which allows unordered access; the handles are inside the heap.
+            unsafe {
+                device.CreateShaderResourceView(host, Some(&srv), at(MEMORY_SRV));
+                device.CreateUnorderedAccessView(host, None, Some(&uav), at(MEMORY_UAV));
+            }
+        }
+        let sampler = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        // SAFETY: a valid description; the handle is the sampler heap's first.
+        unsafe { device.CreateSampler(&sampler, samplers.GetCPUDescriptorHandleForHeapStart()) };
 
         // SAFETY: every object is valid; once the list is submitted, nothing it uses is released before the fence
         // reaches 1, and a failed wait leaks them instead.
         unsafe {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, &pso)?;
+            list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
+            if let Some((host, init, _)) = &title_buffers {
+                list.CopyBufferRegion(host, 0, init, 0, title_len);
+                list.ResourceBarrier(&[d3d::transition(host, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            }
             list.SetComputeRootSignature(&root);
             list.SetComputeRootConstantBufferView(0, constants.GetGPUVirtualAddress());
-            list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+            list.SetComputeRootConstantBufferView(1, bindings.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
             list.Dispatch(groups[0], groups[1], groups[2]);
             list.ResourceBarrier(&[d3d::transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             list.CopyBufferRegion(&readback, 0, &out, 0, out_len);
+            if let Some((host, _, back)) = &title_buffers {
+                list.ResourceBarrier(&[d3d::transition(host, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyBufferRegion(back, 0, host, 0, title_len);
+            }
             list.Close()?;
             let submitted: ID3D12CommandList = list.cast()?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -195,17 +329,115 @@ impl Warp {
             let waited = self.queue.Signal(&fence, 1).and_then(|()| d3d::wait(&fence, 1, event));
             let _ = CloseHandle(event);
             if let Err(e) = waited {
-                std::mem::forget((allocator, list, root, pso, constants, out, readback, fence));
+                std::mem::forget((allocator, list, root, pso, (constants, bindings, top, blocks, remap), (heap, samplers), out, readback));
+                std::mem::forget((title_buffers, fence));
                 return Err(e);
             }
             device.GetDeviceRemovedReason()?;
-            let mut at: *mut c_void = std::ptr::null_mut();
-            readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: out_len as usize }), Some(&mut at))?;
-            let words = std::slice::from_raw_parts(at.cast::<u32>(), out_bytes / 4).to_vec();
-            readback.Unmap(0, Some(&D3D12_RANGE::default()));
-            Ok(words)
+            let words = read_back(&readback, out_bytes / 4 * 4)?;
+            let words = words.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+            let title = match &title_buffers {
+                Some((_, _, back)) => read_back(back, title_len as usize)?,
+                None => Vec::new(),
+            };
+            let ranges = memory
+                .iter()
+                .map(|m| {
+                    let mut bytes = vec![0; m.bytes.len()];
+                    for (host, from, len) in packed.pieces(m.address, m.bytes.len() as u64) {
+                        bytes[from as usize..(from + len) as usize].copy_from_slice(&title[host as usize..(host + len) as usize]);
+                    }
+                    bytes
+                })
+                .collect();
+            Ok((words, ranges))
         }
     }
+}
+
+/// A root signature over root descriptors alone, serialized at version 1.1 (the heap-indexing flags need it).
+fn root_signature(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> windows::core::Result<ID3D12RootSignature> {
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                Flags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let mut blob: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: a valid description and out pointers.
+    let serialized = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut errors)) };
+    if let Err(e) = serialized {
+        // SAFETY: the error blob holds text.
+        let text = errors.map(|b| unsafe {
+            String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).into_owned()
+        });
+        return Err(windows::core::Error::new(e.code(), text.unwrap_or_default().trim_end_matches('\0').trim()));
+    }
+    let blob = blob.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    // SAFETY: the blob holds the serialized signature.
+    unsafe { device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())) }
+}
+
+fn srv_desc(format: DXGI_FORMAT, elements: u32, stride: u32, flags: D3D12_BUFFER_SRV_FLAGS) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: elements, StructureByteStride: stride, Flags: flags },
+        },
+    }
+}
+
+/// A zero-filled default-heap buffer that allows unordered access.
+fn uav_buffer(device: &ID3D12Device, bytes: u64, state: D3D12_RESOURCE_STATES) -> windows::core::Result<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..d3d::buffer_desc(bytes) };
+    let mut r: Option<ID3D12Resource> = None;
+    // SAFETY: valid descriptions and out pointer; a committed resource without CREATE_NOT_ZEROED starts zeroed.
+    unsafe { device.CreateCommittedResource(&d3d::heap(D3D12_HEAP_TYPE_DEFAULT), D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r)? };
+    r.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+}
+
+/// An upload buffer of `bytes` holding `data` and zeros after it.
+fn upload(device: &ID3D12Device, data: &[u8], bytes: u64) -> windows::core::Result<ID3D12Resource> {
+    let buffer = d3d::buffer(device, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+    // SAFETY: an upload buffer of `bytes`, at least `data`'s length, written whole and unmapped.
+    unsafe {
+        let mut at: *mut c_void = std::ptr::null_mut();
+        buffer.Map(0, None, Some(&mut at))?;
+        std::ptr::write_bytes(at.cast::<u8>(), 0, bytes as usize);
+        std::ptr::copy_nonoverlapping(data.as_ptr(), at.cast::<u8>(), data.len().min(bytes as usize));
+        buffer.Unmap(0, None);
+    }
+    Ok(buffer)
+}
+
+/// The first `bytes` of a readback buffer the GPU has finished writing.
+fn read_back(buffer: &ID3D12Resource, bytes: usize) -> windows::core::Result<Vec<u8>> {
+    let mut at: *mut c_void = std::ptr::null_mut();
+    // SAFETY: a readback buffer of at least `bytes`, mapped for the copy and unmapped after.
+    unsafe {
+        buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: bytes }), Some(&mut at))?;
+        let out = std::slice::from_raw_parts(at.cast::<u8>(), bytes).to_vec();
+        buffer.Unmap(0, Some(&D3D12_RANGE::default()));
+        Ok(out)
+    }
+}
+
+/// The bytes of plain values with no padding (dwords, directory entries).
+fn as_bytes<T: Copy>(values: &[T]) -> &[u8] {
+    // SAFETY: `T` is plain data without padding, so every byte is initialized.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(values)) }
 }
 
 /// The highest shader model the device reports, as `0x66` for 6.6; 0 when it knows none of 6.0 to 6.9.

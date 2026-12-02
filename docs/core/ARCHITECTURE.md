@@ -463,6 +463,8 @@ xmem, the console's memory module, is the Core's (`kernel/src/xmem.rs`; the ABI 
 
 Next in Phase 3: the rest of the boot set: `psm-appnotify`, memory information; then d3d12_xs device creation.
 
+Unimplemented calls (`kernel/src/unimplemented.rs`): by default a call nothing implements stops the title with its name. The diagnostic setting `kernel.traps = log` (off by default) instead logs each such call by name with its count. That covers an import trap and a d3d12_xs slot trap. The call returns its family's honest failure: `E_NOTIMPL` for the console's modules, `STATUS_NOT_IMPLEMENTED` for the native API, `ERROR_CALL_NOT_IMPLEMENTED` for the registry, `INVALID_HANDLE_VALUE` for a file open, or a zero with `ERROR_CALL_NOT_IMPLEMENTED` as the last error. The title's own `int3`, the assertion that usually follows, is logged and stepped over, so one run lists the stops ahead. Contained run 38 in log mode: three d3d12_xs slots (`ID3D12Device::GetCustomHeapProperties`, list slots 131 and 132), then the title's assertion after its GPU start failed, then a null read; GPU start gates everything after it.
+
 ## 14. Phase 5 as built so far
 
 The facts the GPU layer is built on were read from GDK 261000 on the user's PC and written down in our own words (captain Drive, `handoffs/ZOR-780-d3d12xs-abi.md`). They refine section 6.1:

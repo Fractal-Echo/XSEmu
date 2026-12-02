@@ -41,6 +41,7 @@ pub mod title;
 pub mod tls_loads;
 #[cfg(windows)]
 pub mod trap;
+pub mod unimplemented;
 pub mod withheld;
 pub mod xalloc;
 #[cfg(windows)]
@@ -53,14 +54,24 @@ pub use modules::{GameRuntime, Source, file_name, game_runtime, is_bare_name, se
 
 use xsemu_settings::{Apply, Def, Kind};
 
-pub const SETTINGS: &[Def] = &[Def {
-    id: "kernel.gameruntime",
-    group: "System",
-    label: "Game runtime",
-    help: "host: the PC's installed game runtime (Gaming Services) answers the title, with the Core in front where the console's differs. core: only the Core's own.",
-    kind: Kind::Choice { options: GameRuntime::OPTIONS, default: 0 },
-    apply: Apply::Restart,
-}];
+pub const SETTINGS: &[Def] = &[
+    Def {
+        id: "kernel.gameruntime",
+        group: "System",
+        label: "Game runtime",
+        help: "host: the PC's installed game runtime (Gaming Services) answers the title, with the Core in front where the console's differs. core: only the Core's own.",
+        kind: Kind::Choice { options: GameRuntime::OPTIONS, default: 0 },
+        apply: Apply::Restart,
+    },
+    Def {
+        id: "kernel.traps",
+        group: "System",
+        label: "Unimplemented calls",
+        help: "A diagnostic. stop: a call the Core doesn't implement stops the title with its name. log: the call is logged and counted, and returns its family's failure (E_NOTIMPL, FALSE with ERROR_CALL_NOT_IMPLEMENTED, ...), so one run lists the stops ahead.",
+        kind: Kind::Choice { options: unimplemented::Mode::OPTIONS, default: 0 },
+        apply: Apply::Restart,
+    },
+];
 
 /// Every function the Core takes over from the modules a title imports.
 pub fn core_exports() -> Exports {
