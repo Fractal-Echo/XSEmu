@@ -1,0 +1,392 @@
+//! Counts over a set of shader containers. Runs against a title's shaders happen on the PC only, and bring back these
+//! numbers and nothing else: no bytes, names or hashes of the title's shaders.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::{self, Write as _};
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{self, Read};
+
+use crate::container::{Dxbc, Shader, StageIo};
+use crate::ir::{Program, effects::effects};
+use crate::isa::{DecodeError, Decoder, Op};
+
+#[derive(Clone, Debug, Default)]
+pub struct Census {
+    /// Containers found, counting each distinct one once.
+    pub containers: u64,
+    /// Containers found again with the same bytes.
+    pub duplicates: u64,
+    /// Containers that failed to parse, by reason.
+    pub failed: BTreeMap<&'static str, u64>,
+    /// `DXBC` magics whose container header doesn't hold (a broken container, or the four letters by chance), by reason.
+    pub rejected: BTreeMap<&'static str, u64>,
+    /// `DXBC` magics declaring more than [`MAX_CONTAINER`] bytes, which neither scan reads.
+    pub oversized: u64,
+    pub forms: BTreeMap<&'static str, u64>,
+    /// Native programs by hardware stage and wave size ("cs w64").
+    pub programs: BTreeMap<String, u64>,
+    /// `XDAT` entries by kind.
+    pub index_kinds: BTreeMap<u32, u64>,
+    /// Programs by their bitcode's size class.
+    pub bitcode: BTreeMap<&'static str, u64>,
+    /// Pixel programs whose exports carry patches, and how many render targets they patch.
+    pub export_patches: BTreeMap<usize, u64>,
+    pub native_dwords: u64,
+    /// Instructions of each operation, and the programs that use it.
+    pub ops: BTreeMap<&'static str, (u64, u64)>,
+    /// Words that didn't decode, by encoding and opcode (or why), in instructions and programs.
+    pub undecoded: BTreeMap<String, (u64, u64)>,
+    /// Native programs whose every word decoded.
+    pub decoded_programs: u64,
+    pub native_programs: u64,
+    /// Native programs that didn't go into blocks, by reason.
+    pub cfg_failed: BTreeMap<String, u64>,
+    /// Native programs in blocks, with loops, and that index their registers.
+    pub in_blocks: u64,
+    pub with_loops: u64,
+    pub indexed: u64,
+    /// Native programs translated to DXIL, and the rest by the reason the translator gave.
+    pub translated: u64,
+    pub refused: BTreeMap<String, u64>,
+    seen: HashSet<u64>,
+}
+
+impl Census {
+    /// Adds the one container at the start of `bytes`, and returns its size if it was one. A `DXBC` magic whose header
+    /// doesn't hold is counted in [`Census::rejected`], and one declaring more than [`MAX_CONTAINER`] bytes in
+    /// [`Census::oversized`], so a whole-buffer scan and a stream scan count the same containers.
+    pub fn add(&mut self, bytes: &[u8]) -> Option<usize> {
+        if crate::bytes::u32_at(bytes, 0x18).is_some_and(|size| size as usize > MAX_CONTAINER) {
+            self.oversized += 1;
+            return None;
+        }
+        let dxbc = match Dxbc::parse(bytes) {
+            Ok(dxbc) => dxbc,
+            Err(e) => {
+                *self.rejected.entry(e.reason()).or_default() += 1;
+                return None;
+            }
+        };
+        let size = dxbc.bytes.len();
+        let mut h = DefaultHasher::new();
+        h.write(dxbc.bytes);
+        if !self.seen.insert(h.finish()) {
+            self.duplicates += 1;
+            return Some(size);
+        }
+        self.containers += 1;
+        match Shader::parse(dxbc.bytes) {
+            Ok(shader) => self.tally(&shader),
+            Err(e) => *self.failed.entry(e.reason()).or_default() += 1,
+        }
+        Some(size)
+    }
+
+    /// Adds every container embedded in `bytes` (a file of them, or a binary that carries some).
+    pub fn scan(&mut self, bytes: &[u8]) {
+        let mut at = 0;
+        while let Some(found) = find(&bytes[at..], b"DXBC") {
+            at += found;
+            at += self.add(&bytes[at..]).unwrap_or(4);
+        }
+    }
+
+    /// Adds every container in a stream, reading it in bounded windows so a large archive never has to fit in memory. A
+    /// container that starts in one window and ends in the next is still read whole, up to [`MAX_CONTAINER`] bytes.
+    pub fn scan_reader(&mut self, mut r: impl Read) -> io::Result<()> {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut eof = false;
+        loop {
+            while !eof && buf.len() < WINDOW + MAX_CONTAINER {
+                let have = buf.len();
+                buf.resize(WINDOW + MAX_CONTAINER, 0);
+                let n = r.read(&mut buf[have..])?;
+                buf.truncate(have + n);
+                eof = n == 0;
+            }
+            let limit = if eof { buf.len() } else { buf.len() - MAX_CONTAINER };
+            let mut at = 0;
+            while at < limit
+                && let Some(found) = find(&buf[at..limit], b"DXBC")
+            {
+                at += found;
+                at += self.add(&buf[at..]).unwrap_or(4);
+            }
+            if eof {
+                return Ok(());
+            }
+            // Keep a magic that straddles the limit, and whatever a container read past it already covered.
+            let keep = at.max(limit.saturating_sub(3)).min(buf.len());
+            buf.drain(..keep);
+        }
+    }
+
+    fn tally(&mut self, shader: &Shader<'_>) {
+        *self.forms.entry(shader.form().label()).or_default() += 1;
+        if let Some(p) = &shader.program {
+            for e in &p.index {
+                *self.index_kinds.entry(e.kind).or_default() += 1;
+            }
+            *self.bitcode.entry(size_class(p.bitcode.len())).or_default() += 1;
+        }
+        for n in &shader.native {
+            *self.programs.entry(format!("{} w{}", n.stage.label(), n.wave.lanes())).or_default() += 1;
+            self.native_dwords += n.code.len() as u64;
+            self.native_programs += 1;
+            self.decode(&n.code);
+            match Program::build(&n.code, n.stage, n.wave) {
+                Ok(p) => {
+                    self.in_blocks += 1;
+                    self.with_loops += u64::from(!p.loops().is_empty());
+                    self.indexed += u64::from(p.instructions().any(|i| effects(i, n.wave).indexed));
+                }
+                Err(e) => *self.cfg_failed.entry(cfg_key(e)).or_default() += 1,
+            }
+            match crate::translate::translate(n) {
+                Ok(_) => self.translated += 1,
+                Err(e) => *self.refused.entry(e.to_string()).or_default() += 1,
+            }
+            if let StageIo::Ps { patches, .. } = &n.io {
+                *self.export_patches.entry(patches.len()).or_default() += 1;
+            }
+        }
+    }
+}
+
+impl Census {
+    fn decode(&mut self, code: &[u32]) {
+        let mut ops: BTreeMap<&'static str, u64> = BTreeMap::new();
+        let mut bad: BTreeMap<String, u64> = BTreeMap::new();
+        for (_, r) in Decoder::new(code) {
+            match r {
+                Ok(i) => *ops.entry(i.op.name()).or_default() += 1,
+                Err(e) => *bad.entry(undecoded_key(e)).or_default() += 1,
+            }
+        }
+        if bad.is_empty() {
+            self.decoded_programs += 1;
+        }
+        for (op, n) in ops {
+            let e = self.ops.entry(op).or_default();
+            e.0 += n;
+            e.1 += 1;
+        }
+        for (k, n) in bad {
+            let e = self.undecoded.entry(k).or_default();
+            e.0 += n;
+            e.1 += 1;
+        }
+    }
+}
+
+fn cfg_key(e: crate::ir::cfg::CfgError) -> String {
+    use crate::ir::cfg::CfgError;
+    match e {
+        CfgError::Decode(_, e) => format!("undecoded {}", undecoded_key(e)),
+        CfgError::BadTarget(_) => "a branch into no instruction".into(),
+        CfgError::Indirect(op) => format!("indirect {}", op.name()),
+        e => e.to_string(),
+    }
+}
+
+fn undecoded_key(e: DecodeError) -> String {
+    match e {
+        DecodeError::Unknown(f, code) => format!("{} {code:#x}", f.label()),
+        DecodeError::Invalid(f, what) => format!("{} {what}", f.label()),
+        DecodeError::Encoding(top) => format!("encoding {top:#04x}"),
+        DecodeError::Truncated => "truncated".into(),
+    }
+}
+
+/// Bytes a stream scan looks at before moving on, and the largest container it reads across a window's end.
+const WINDOW: usize = 64 << 20;
+pub const MAX_CONTAINER: usize = 16 << 20;
+
+/// Why the translator doesn't take an operation alone in its plain form, or `None` when it does.
+fn coverage(name: &str) -> Option<String> {
+    let op = Op::ALL.iter().find(|op| op.name() == name)?;
+    crate::translate::coverage::coverage(*op).err().map(|e| e.to_string())
+}
+
+fn size_class(len: usize) -> &'static str {
+    match len {
+        0 => "none",
+        1..crate::container::STUB_BITCODE_BYTES => "stub",
+        crate::container::STUB_BITCODE_BYTES..16384 => "under 16 KiB",
+        16384..262144 => "16-256 KiB",
+        _ => "256 KiB or more",
+    }
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+impl fmt::Display for Census {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut out = String::new();
+        let failed: u64 = self.failed.values().sum();
+        writeln!(
+            out,
+            "containers {} ({} duplicates), parsed {}, failed {}",
+            self.containers,
+            self.duplicates,
+            self.containers - failed,
+            failed
+        )?;
+        let line = |out: &mut String, title: &str, items: Vec<(String, u64)>| -> fmt::Result {
+            if !items.is_empty() {
+                let items: Vec<String> = items.into_iter().map(|(k, n)| format!("{k} {n}")).collect();
+                writeln!(out, "{title}: {}", items.join(", "))?;
+            }
+            Ok(())
+        };
+        line(&mut out, "forms", self.forms.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
+        line(&mut out, "native programs", self.programs.iter().map(|(k, n)| (k.clone(), *n)).collect())?;
+        line(&mut out, "bitcode", self.bitcode.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
+        line(&mut out, "index kinds", self.index_kinds.iter().map(|(k, n)| (format!("{k:#04x}"), *n)).collect())?;
+        line(&mut out, "pixel programs by patched render targets", self.export_patches.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
+        line(&mut out, "failed", self.failed.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
+        line(&mut out, "DXBC magic without a readable container", self.rejected.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
+        if self.oversized > 0 {
+            writeln!(out, "containers declaring over 16 MiB, not read: {}", self.oversized)?;
+        }
+        writeln!(out, "native code {} KiB", self.native_dwords * 4 / 1024)?;
+        writeln!(out, "decoded: {} of {} native programs entirely", self.decoded_programs, self.native_programs)?;
+        writeln!(out, "in blocks: {} ({} with loops, {} indexing registers)", self.in_blocks, self.with_loops, self.indexed)?;
+        for (k, n) in &self.cfg_failed {
+            writeln!(out, "  not in blocks, {k}: {n}")?;
+        }
+        writeln!(out, "translated: {} of {} native programs", self.translated, self.native_programs)?;
+        let mut refused: Vec<_> = self.refused.iter().collect();
+        refused.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        for (k, n) in refused {
+            writeln!(out, "  refused, {k}: {n}")?;
+        }
+        let mut bad: Vec<_> = self.undecoded.iter().collect();
+        bad.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        for (k, (n, p)) in bad {
+            writeln!(out, "  undecoded {k}: {n} words in {p} programs")?;
+        }
+        let mut ops: Vec<_> = self.ops.iter().collect();
+        ops.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        let verdicts: Vec<_> = ops.iter().map(|(name, _)| coverage(name)).collect();
+        let total: u64 = ops.iter().map(|(_, (n, _))| n).sum();
+        let taken: u64 = ops.iter().zip(&verdicts).filter(|(_, v)| v.is_none()).map(|((_, (n, _)), _)| n).sum();
+        writeln!(
+            out,
+            "operations {} (instructions, programs, and whether the translator takes it alone): {} translated, {taken} of {total} \
+             instructions",
+            ops.len(),
+            verdicts.iter().filter(|v| v.is_none()).count(),
+        )?;
+        for ((op, (n, p)), verdict) in ops.into_iter().zip(verdicts) {
+            writeln!(out, "  {op} {n} {p} {}", verdict.as_deref().unwrap_or("translated"))?;
+        }
+        f.write_str(&out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::container::native::build::{Stage, fssm_blob, xbch};
+    use crate::container::{HwStage, build, program};
+
+    fn native_container(code: &[u32]) -> Vec<u8> {
+        let packed = xbch(&fssm_blob(&[Stage::new(HwStage::Cs, code)]));
+        let part = program::build::part(5, (6, 5), &program::build::bitcode(64), &[(0x0d, &packed)]);
+        build::dxbc(&[(b"DXIL", &part)])
+    }
+
+    #[test]
+    fn a_scan_finds_containers_between_other_bytes_and_counts_each_once() {
+        let a = native_container(&[0xBF81_0000]);
+        let b = native_container(&[0xC000_0000]);
+        let pc = build::dxbc(&[(b"DXIL", &program::build::part(0, (6, 0), &program::build::bitcode(400), &[]))]);
+        let mut file = b"header DXBC but not a container ".to_vec();
+        for c in [&a, &b, &a, &pc] {
+            file.extend_from_slice(c);
+            file.extend_from_slice(b"padding");
+        }
+        let mut census = Census::default();
+        census.scan(&file);
+        assert_eq!((census.containers, census.duplicates), (3, 1));
+        assert_eq!(census.forms.get("native"), Some(&2));
+        assert_eq!(census.forms.get("dxil"), Some(&1));
+        assert_eq!(census.programs.get("cs w64"), Some(&2));
+        assert_eq!(census.index_kinds.get(&0x0d), Some(&2));
+        assert_eq!(census.bitcode.get("stub"), Some(&2));
+        assert_eq!(census.native_dwords, 2);
+        assert_eq!((census.native_programs, census.decoded_programs), (2, 1));
+        assert_eq!(census.ops.get("s_endpgm"), Some(&(1, 1)));
+        assert_eq!(census.undecoded.get("encoding 0x30"), Some(&(1, 1)));
+        assert_eq!(census.in_blocks, 1);
+        assert_eq!(census.cfg_failed.get("undecoded encoding 0x30"), Some(&1));
+        assert_eq!((census.translated, census.refused.get("a 64-lane program")), (0, Some(&2)));
+        let text = census.to_string();
+        assert!(
+            text.contains("operations 1 (instructions, programs, and whether the translator takes it alone): 1 translated, 1 of 1"),
+            "{text}"
+        );
+        assert!(text.contains("  s_endpgm 1 1 translated"), "{text}");
+        assert!(text.starts_with("containers 3 (1 duplicates), parsed 3, failed 0"), "{text}");
+    }
+
+    #[test]
+    fn containers_that_break_are_counted_by_reason() {
+        let mut bad = native_container(&[1]);
+        let at = bad.windows(4).position(|w| w == b"XBCH").unwrap();
+        bad[at + 4] = 9;
+        let mut census = Census::default();
+        census.scan(&bad);
+        assert_eq!(census.failed.get("XBCH version"), Some(&1));
+    }
+
+    #[test]
+    fn a_broken_container_header_is_counted_not_dropped() {
+        let mut bad = native_container(&[1]);
+        bad[0x20] = 0xF0;
+        let mut census = Census::default();
+        census.scan(&bad);
+        assert_eq!(census.containers, 0);
+        assert_eq!(census.rejected.values().sum::<u64>(), 1, "{:?}", census.rejected);
+        assert!(census.to_string().contains("DXBC magic without a readable container"));
+    }
+
+    #[test]
+    fn a_stream_scan_finds_containers_across_window_ends() {
+        let a = native_container(&[1, 2]);
+        let b = native_container(&[3]);
+        let mut data = vec![0u8; WINDOW - 5];
+        data.extend_from_slice(&a);
+        data.resize(2 * WINDOW + MAX_CONTAINER - 2, 0);
+        data.extend_from_slice(&b);
+        data.extend_from_slice(&[0; 17]);
+        let mut streamed = Census::default();
+        streamed.scan_reader(&data[..]).unwrap();
+        let mut whole = Census::default();
+        whole.scan(&data);
+        assert_eq!(streamed.containers, 2);
+        assert_eq!(streamed.to_string(), whole.to_string());
+    }
+
+    #[test]
+    fn a_container_over_the_limit_counts_the_same_streamed_or_whole() {
+        let mut big = native_container(&[1]);
+        let size = MAX_CONTAINER + 1;
+        big[0x18..0x1c].copy_from_slice(&(size as u32).to_le_bytes());
+        big.resize(size, 0);
+        let mut data = vec![0u8; 100];
+        data.extend_from_slice(&big);
+        data.resize(WINDOW + MAX_CONTAINER + 100, 0);
+        let mut streamed = Census::default();
+        streamed.scan_reader(&data[..]).unwrap();
+        let mut whole = Census::default();
+        whole.scan(&data);
+        assert_eq!((streamed.oversized, streamed.containers), (1, 0));
+        assert!(streamed.rejected.is_empty());
+        assert!(streamed.to_string().contains("containers declaring over 16 MiB, not read: 1"));
+        assert_eq!(streamed.to_string(), whole.to_string());
+    }
+}

@@ -1,0 +1,536 @@
+//! GFX10 programs to DXIL. One host thread runs one console lane; the console's wave is one host wave of the same size
+//! (`WaveSize`), so lane masks are ballots and cross-lane reads are wave reads.
+//!
+//! - Registers are 32-bit slots (SGPRs, VCC, M0, EXEC, trap temporaries, VGPRs) plus SCC as a bit, put into SSA form
+//!   while the blocks are walked ([`ssa`], after Braun et al., "Simple and Efficient Construction of Static Single
+//!   Assignment Form"). Every host thread holds the whole wave's scalar state; it is the same in every lane.
+//! - EXEC is data: a vector instruction writes `exec & (1 << lane) ? result : old`. Control flow only ever branches on
+//!   scalar state, so the host's lanes never diverge and wave operations always see the whole wave.
+//! - A lane mask written by a vector instruction (a compare, a carry) is the ballot of its per-lane bit and EXEC.
+//!
+//! What the host binds (the shader ABI, this far): the program's user SGPRs as the constant buffer `b0, space 0`, dword
+//! `i` for `s[i]`. Memory, LDS, images and exports are refused until their binding is in: [`Refusal`] names the first
+//! instruction a program can't take, which is what the census counts.
+
+pub mod coverage;
+mod scalar;
+mod ssa;
+#[cfg(test)]
+mod tests;
+mod vector;
+
+use std::collections::HashMap;
+
+use crate::container::{HwStage, NativeProgram, StageIo, Wave};
+use crate::dxil::entry::shape;
+use crate::dxil::{Attr, BinOp, BlockId, Builder, CastOp, Class, Const, Entry, Kind, Module, Pred, Resource, Type, TypeId, Value};
+use crate::ir::cfg::CfgError;
+use crate::ir::{Cond, Program, Term};
+use crate::isa::{Fields, Inst, Op, Operand};
+
+/// Why a program wasn't translated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Refusal {
+    /// 64-lane programs need the host's wave size to match, or cross-wave exchange; neither is in yet.
+    Wave64,
+    /// A hardware stage this translator doesn't take yet.
+    Stage(HwStage),
+    Cfg(CfgError),
+    /// The first instruction that can't be translated.
+    Op(Op),
+    /// An instruction form the translator doesn't take (an operand kind or a modifier), with the instruction.
+    Form(Op, &'static str),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::Wave64 => f.write_str("a 64-lane program"),
+            Refusal::Stage(s) => write!(f, "a {} program", s.label()),
+            Refusal::Cfg(e) => write!(f, "control flow: {e}"),
+            Refusal::Op(op) => write!(f, "{} isn't translated yet", op.name()),
+            Refusal::Form(op, why) => write!(f, "{} with {why}", op.name()),
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Refusal>;
+
+/// A translated program: the unsigned DXIL container and what the host binds for it.
+#[derive(Clone, Debug)]
+pub struct Translated {
+    pub container: Vec<u8>,
+    /// User SGPRs the program reads from `b0, space 0`.
+    pub user_sgprs: u8,
+}
+
+/// The shader model the translator writes (6.6: dynamic resources and `WaveSize`).
+const MODEL: u32 = 6;
+
+pub fn translate(native: &NativeProgram) -> Result<Translated> {
+    if native.wave != Wave::W32 {
+        return Err(Refusal::Wave64);
+    }
+    let StageIo::Cs(io) = &native.io else { return Err(Refusal::Stage(native.stage)) };
+    let program = Program::build(&native.code, native.stage, native.wave).map_err(Refusal::Cfg)?;
+    let mut m = Module::new();
+    let t = Types::new(&mut m);
+    let user_sgprs = io.user_sgprs();
+    let (main, double_ext) = {
+        let b = m.define("main", t.void, &[], &[]);
+        let mut cx = Ctx::new(b, t, &program);
+        cx.prologue(io)?;
+        for block in program.rpo() {
+            cx.block(block as usize)?;
+        }
+        let double_ext = cx.double_ext;
+        (cx.b.finish(), double_ext)
+    };
+    let mut entry = Entry::new(Kind::Compute, MODEL);
+    entry.threads = io.threads;
+    entry.wave_size = Some(32);
+    if user_sgprs > 0 {
+        let mut cb = Resource::new(Class::Cbv, shape::CBUFFER, 0, 0, 1);
+        cb.size = user_data_bytes(user_sgprs);
+        entry.resources.push(cb);
+    }
+    (entry.flags, entry.features) = flags(&m, double_ext);
+    entry.metadata(&mut m, main);
+    Ok(Translated { container: crate::dxil::container::build(&m, &entry), user_sgprs })
+}
+
+fn user_data_bytes(user_sgprs: u8) -> u32 {
+    u32::from(user_sgprs).div_ceil(4) * 16
+}
+
+/// The shader flags and `SFI0` features the module's types and operations need, as the validator works them out.
+fn flags(m: &Module, double_ext: bool) -> (u64, u64) {
+    let (mut flags, mut features) = (0u64, 0u64);
+    if m.has_type(&Type::Double) {
+        flags |= 1 << 2;
+        features |= 0x1;
+    }
+    if m.has_type(&Type::Int(64)) {
+        flags |= 1 << 20;
+        features |= 0x8000;
+    }
+    if m.declares(|name| name.starts_with("dx.op.wave")) {
+        flags |= 1 << 19;
+        features |= 0x4000;
+    }
+    if double_ext || m.declares(|name| name == "dx.op.tertiary.f64") {
+        flags |= 1 << 6;
+        features |= 0x20;
+    }
+    (flags, features)
+}
+
+/// The SSA slot of a register: the scalar operand codes for SGPRs, VCC, trap temporaries, M0 and EXEC, 256 + n for
+/// `v[n]`, and [`SCC`].
+pub(crate) type Slot = u16;
+pub(crate) const VCC: Slot = 106;
+pub(crate) const EXEC: Slot = 126;
+pub(crate) const SCC: Slot = 253;
+pub(crate) const VGPR: Slot = 256;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Types {
+    pub void: TypeId,
+    pub i1: TypeId,
+    pub i8: TypeId,
+    pub i32: TypeId,
+    pub f32: TypeId,
+    pub handle: TypeId,
+}
+
+impl Types {
+    fn new(m: &mut Module) -> Self {
+        let i8 = m.int(8);
+        let i8p = m.pointer(i8, 0);
+        Types {
+            void: m.void(),
+            i1: m.int(1),
+            i8,
+            i32: m.int(32),
+            f32: m.float(),
+            handle: m.ty(Type::Struct(Some("dx.types.Handle".into()), vec![i8p])),
+        }
+    }
+}
+
+const RN: &[Attr] = &[Attr::NoUnwind, Attr::ReadNone];
+const RO: &[Attr] = &[Attr::NoUnwind, Attr::ReadOnly];
+const NU: &[Attr] = &[Attr::NoUnwind];
+
+pub(crate) struct Ctx<'m, 'p> {
+    pub b: Builder<'m>,
+    pub t: Types,
+    program: &'p Program,
+    /// The host block each console block starts in, and the one it ends in (a block may be split).
+    first: Vec<BlockId>,
+    exit: Vec<BlockId>,
+    /// The console block being translated; [`Ctx::prologue_index`] is the prologue's.
+    cur: usize,
+    defs: HashMap<(Slot, usize), Value>,
+    preds: Vec<Vec<usize>>,
+    filled: Vec<bool>,
+    sealed: Vec<bool>,
+    incomplete: Vec<Vec<(Slot, Value)>>,
+    /// This lane's index and `1 << lane`.
+    lane: Value,
+    lane_bit: Value,
+    user_data: Option<Value>,
+    /// EXEC's bit for this lane, for the current instruction.
+    active: Option<Value>,
+    /// The instruction being translated, for refusals.
+    pub op: Op,
+    /// Whether a conversion between doubles and integers was written (one of the double extensions).
+    pub double_ext: bool,
+}
+
+impl<'m, 'p> Ctx<'m, 'p> {
+    fn new(mut b: Builder<'m>, t: Types, program: &'p Program) -> Self {
+        let n = program.blocks.len();
+        let first: Vec<BlockId> = (0..n).map(|_| b.new_block()).collect();
+        let mut preds: Vec<Vec<usize>> = program.blocks.iter().map(|bl| bl.preds.iter().map(|&p| p as usize).collect()).collect();
+        preds[0].push(n);
+        preds.push(Vec::new());
+        let entry = b.current();
+        let undef = b.module.undef(t.i32);
+        Ctx {
+            b,
+            t,
+            program,
+            exit: vec![entry; n + 1],
+            first,
+            cur: n,
+            defs: HashMap::new(),
+            preds,
+            filled: vec![false; n + 1],
+            sealed: (0..=n).map(|i| i == n).collect(),
+            incomplete: vec![Vec::new(); n + 1],
+            lane: undef,
+            lane_bit: undef,
+            user_data: None,
+            active: None,
+            op: Op::SNop,
+            double_ext: false,
+        }
+    }
+
+    fn prologue_index(&self) -> usize {
+        self.program.blocks.len()
+    }
+
+    /// The registers the hardware sets before the first instruction.
+    fn prologue(&mut self, io: &crate::container::native::ComputeIo) -> Result<()> {
+        self.lane = self.op_call("dx.op.waveGetLaneIndex", 111, self.t.i32, &[], RO, &[]);
+        let one = self.i32(1);
+        self.lane_bit = self.b.bin(BinOp::Shl, one, self.lane);
+        let all = self.b.module.i1(true);
+        let exec = self.ballot(all);
+        self.set(EXEC, exec);
+        let zero = self.i32(0);
+        self.set(EXEC + 1, zero);
+        let users = io.user_sgprs();
+        if users > 0 {
+            let handle = self.user_data_handle(user_data_bytes(users));
+            self.user_data = Some(handle);
+            for i in 0..users {
+                let row = self.i32(i64::from(i / 4));
+                let ret = self.b.module.ty(Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![self.t.i32; 4]));
+                let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[handle, row]);
+                let v = self.b.extract_value(row, u32::from(i % 4));
+                self.set(Slot::from(i), v);
+            }
+        }
+        let (groups, info) = io.system_sgprs();
+        if info.is_some() {
+            return Err(Refusal::Form(Op::SNop, "the thread-group info SGPR"));
+        }
+        for (axis, sgpr) in groups.iter().enumerate() {
+            if let Some(s) = sgpr {
+                let axis = self.i32(axis as i64);
+                let id = self.op_call("dx.op.groupId.i32", 94, self.t.i32, &[self.t.i32], RN, &[axis]);
+                self.set(Slot::from(*s), id);
+            }
+        }
+        for axis in 0..io.thread_id_vgprs() {
+            let a = self.i32(axis.into());
+            let id = self.op_call("dx.op.threadIdInGroup.i32", 95, self.t.i32, &[self.t.i32], RN, &[a]);
+            self.set(VGPR + Slot::from(axis), id);
+        }
+        let n = self.prologue_index();
+        self.exit[n] = self.b.current();
+        self.filled[n] = true;
+        self.b.br(self.first[0]);
+        self.seal_ready();
+        Ok(())
+    }
+
+    fn user_data_handle(&mut self, bytes: u32) -> Value {
+        let m = &mut *self.b.module;
+        let bind_ty = m.ty(Type::Struct(Some("dx.types.ResBind".into()), vec![self.t.i32, self.t.i32, self.t.i32, self.t.i8]));
+        let props_ty = m.ty(Type::Struct(Some("dx.types.ResourceProperties".into()), vec![self.t.i32, self.t.i32]));
+        let int = |m: &mut Module, ty, v| m.constant(Const::Int(ty, v));
+        let bind = vec![int(m, self.t.i32, 0), int(m, self.t.i32, 0), int(m, self.t.i32, 0), int(m, self.t.i8, Class::Cbv as i64)];
+        let bind = Value::Const(m.constant(Const::Aggregate(bind_ty, bind)));
+        let props = vec![int(m, self.t.i32, shape::CBUFFER.into()), int(m, self.t.i32, bytes.into())];
+        let props = Value::Const(m.constant(Const::Aggregate(props_ty, props)));
+        let index = self.i32(0);
+        let no = self.b.module.i1(false);
+        let h =
+            self.op_call("dx.op.createHandleFromBinding", 217, self.t.handle, &[bind_ty, self.t.i32, self.t.i1], RN, &[bind, index, no]);
+        self.op_call("dx.op.annotateHandle", 216, self.t.handle, &[self.t.handle, props_ty], RN, &[h, props])
+    }
+
+    fn block(&mut self, i: usize) -> Result<()> {
+        self.cur = i;
+        self.b.at(self.first[i]);
+        let program = self.program;
+        let block = &program.blocks[i];
+        for inst in &block.insts {
+            self.inst(inst)?;
+        }
+        match block.term {
+            Term::Jump(to) => self.b.br(self.first[to as usize]),
+            Term::Branch { cond, taken, next } => {
+                let c = self.cond(cond);
+                self.b.cond_br(c, self.first[taken as usize], self.first[next as usize]);
+            }
+            Term::End => self.b.ret(None),
+        }
+        self.exit[i] = self.b.current();
+        self.filled[i] = true;
+        self.seal_ready();
+        Ok(())
+    }
+
+    fn cond(&mut self, cond: Cond) -> Value {
+        let zero = self.i32(0);
+        match cond {
+            Cond::Scc1 => self.get(SCC),
+            Cond::Scc0 => {
+                let scc = self.get(SCC);
+                let f = self.b.module.i1(false);
+                self.b.cmp(Pred::IEq, scc, f)
+            }
+            Cond::Vccz | Cond::Vccnz | Cond::Execz | Cond::Execnz => {
+                let slot = if matches!(cond, Cond::Vccz | Cond::Vccnz) { VCC } else { EXEC };
+                let v = self.get(slot);
+                let pred = if matches!(cond, Cond::Vccz | Cond::Execz) { Pred::IEq } else { Pred::INe };
+                self.b.cmp(pred, v, zero)
+            }
+        }
+    }
+
+    fn inst(&mut self, inst: &Inst) -> Result<()> {
+        self.active = None;
+        self.op = inst.op;
+        match &inst.fields {
+            Fields::Sop2 { .. } | Fields::Sop1 { .. } | Fields::Sopk { .. } | Fields::Sopc { .. } => scalar::lower(self, inst),
+            Fields::Sopp { .. } => self.sopp(inst.op),
+            Fields::Valu(v) => vector::lower(self, inst.op, v),
+            _ => Err(Refusal::Op(inst.op)),
+        }
+    }
+
+    /// Program control: branches are the block's terminator, waits and hints have nothing to do on the host.
+    fn sopp(&mut self, op: Op) -> Result<()> {
+        match op.name() {
+            "s_barrier" => {
+                let mode = self.i32(1 | 8);
+                self.op_call("dx.op.barrier", 80, self.t.void, &[self.t.i32], &[Attr::NoDuplicate, Attr::NoUnwind], &[mode]);
+                Ok(())
+            }
+            "s_branch" | "s_cbranch_scc0" | "s_cbranch_scc1" | "s_cbranch_vccz" | "s_cbranch_vccnz" | "s_cbranch_execz"
+            | "s_cbranch_execnz" | "s_endpgm" | "s_nop" | "s_waitcnt" | "s_waitcnt_depctr" | "s_clause" | "s_inst_prefetch"
+            | "s_code_end" | "s_sleep" | "s_setprio" | "s_icache_inv" | "s_ttracedata" | "s_ttracedata_imm" | "s_wait_idle"
+            | "s_incperflevel" | "s_decperflevel" => Ok(()),
+            _ => Err(Refusal::Op(op)),
+        }
+    }
+
+    // Values.
+
+    pub fn i32(&mut self, v: i64) -> Value {
+        self.b.module.i32(v)
+    }
+
+    pub fn i64(&mut self, v: i64) -> Value {
+        self.b.module.int_const(64, v)
+    }
+
+    pub fn f32(&mut self, v: f32) -> Value {
+        self.b.module.f32(v)
+    }
+
+    pub fn f64(&mut self, v: f64) -> Value {
+        let ty = self.f64_ty();
+        Value::Const(self.b.module.constant(Const::Float(ty, v.to_bits())))
+    }
+
+    pub fn op_call(&mut self, name: &str, opcode: i64, ret: TypeId, params: &[TypeId], attrs: &[Attr], args: &[Value]) -> Value {
+        let mut types = vec![self.t.i32];
+        types.extend_from_slice(params);
+        let f = self.b.module.declare(name, ret, &types, attrs);
+        let mut all = vec![self.i32(opcode)];
+        all.extend_from_slice(args);
+        self.b.call(f, all)
+    }
+
+    /// The 32-bit ballot of a per-lane bit.
+    pub fn ballot(&mut self, bit: Value) -> Value {
+        let four = self.b.module.ty(Type::Struct(Some("dx.types.fouri32".into()), vec![self.t.i32; 4]));
+        let r = self.op_call("dx.op.waveActiveBallot", 116, four, &[self.t.i1], NU, &[bit]);
+        self.b.extract_value(r, 0)
+    }
+
+    pub fn lane(&self) -> Value {
+        self.lane
+    }
+
+    pub fn lane_bit(&self) -> Value {
+        self.lane_bit
+    }
+
+    /// Whether this lane is in EXEC, for the current instruction.
+    pub fn active(&mut self) -> Value {
+        if let Some(a) = self.active {
+            return a;
+        }
+        let exec = self.get(EXEC);
+        let bit = self.b.bin(BinOp::And, exec, self.lane_bit);
+        let zero = self.i32(0);
+        let a = self.b.cmp(Pred::INe, bit, zero);
+        self.active = Some(a);
+        a
+    }
+
+    /// `i64` and `double` are interned when first used: their presence sets shader flags.
+    pub fn i64_ty(&mut self) -> TypeId {
+        self.b.module.int(64)
+    }
+
+    pub fn f64_ty(&mut self) -> TypeId {
+        self.b.module.ty(Type::Double)
+    }
+
+    pub fn zext(&mut self, v: Value, to: TypeId) -> Value {
+        self.b.cast(CastOp::ZExt, v, to)
+    }
+
+    pub fn bitcast(&mut self, v: Value, to: TypeId) -> Value {
+        self.b.cast(CastOp::BitCast, v, to)
+    }
+
+    /// `(hi << 32) | lo`.
+    pub fn join(&mut self, lo: Value, hi: Value) -> Value {
+        let i64_ty = self.i64_ty();
+        let lo = self.zext(lo, i64_ty);
+        let hi = self.zext(hi, i64_ty);
+        let k = self.i64(32);
+        let hi = self.b.bin(BinOp::Shl, hi, k);
+        self.b.bin(BinOp::Or, hi, lo)
+    }
+
+    pub fn split(&mut self, v: Value) -> (Value, Value) {
+        let lo = self.b.cast(CastOp::Trunc, v, self.t.i32);
+        let k = self.i64(32);
+        let hi = self.b.bin(BinOp::LShr, v, k);
+        let hi = self.b.cast(CastOp::Trunc, hi, self.t.i32);
+        (lo, hi)
+    }
+
+    // Operands.
+
+    fn slot_of(&self, o: Operand) -> Option<Slot> {
+        match o {
+            Operand::Sgpr(_) | Operand::VccLo | Operand::VccHi | Operand::Ttmp(_) | Operand::M0 | Operand::ExecLo | Operand::ExecHi => {
+                Some(o.code())
+            }
+            Operand::Vgpr(n) => Some(VGPR + Slot::from(n)),
+            _ => None,
+        }
+    }
+
+    /// A 32-bit source.
+    pub fn src(&mut self, o: Operand) -> Result<Value> {
+        if let Some(slot) = self.slot_of(o) {
+            return Ok(self.get(slot));
+        }
+        Ok(match o {
+            Operand::Null => self.i32(0),
+            Operand::Int(n) => self.i32(n.into()),
+            Operand::Float(f) => self.i32(f.value().to_bits().into()),
+            Operand::Literal(v) => self.i32(v.into()),
+            Operand::Scc => {
+                let scc = self.get(SCC);
+                self.zext(scc, self.t.i32)
+            }
+            Operand::Vccz | Operand::Execz => {
+                let v = self.get(if o == Operand::Vccz { VCC } else { EXEC });
+                let zero = self.i32(0);
+                let z = self.b.cmp(Pred::IEq, v, zero);
+                self.zext(z, self.t.i32)
+            }
+            _ => return Err(Refusal::Form(self.op, "a special source")),
+        })
+    }
+
+    /// A 64-bit source: a register pair, or a constant. Inline integers sign-extend; a literal sign-extends for signed
+    /// operations and zero-extends otherwise; inline floats are doubles.
+    pub fn src64(&mut self, o: Operand, signed: bool) -> Result<Value> {
+        if let Some(slot) = self.slot_of(o) {
+            let lo = self.get(slot);
+            let hi = self.get(slot + 1);
+            return Ok(self.join(lo, hi));
+        }
+        Ok(match o {
+            Operand::Null => self.i64(0),
+            Operand::Int(n) => self.i64(n.into()),
+            Operand::Float(f) => self.i64(f64::from(f.value()).to_bits() as i64),
+            Operand::Literal(v) if signed => self.i64(i64::from(v as i32)),
+            Operand::Literal(v) => self.i64(v.into()),
+            _ => {
+                let v = self.src(o)?;
+                let i64_ty = self.i64_ty();
+                self.zext(v, i64_ty)
+            }
+        })
+    }
+
+    /// Writes a scalar destination; the null register drops it.
+    pub fn dst(&mut self, o: Operand, v: Value) -> Result<()> {
+        match o {
+            Operand::Null => Ok(()),
+            _ => {
+                let slot = self.slot_of(o).ok_or(Refusal::Form(self.op, "a special destination"))?;
+                self.set(slot, v);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn dst64(&mut self, o: Operand, v: Value) -> Result<()> {
+        let (lo, hi) = self.split(v);
+        match o {
+            Operand::Null => Ok(()),
+            _ => {
+                let slot = self.slot_of(o).ok_or(Refusal::Form(self.op, "a special destination"))?;
+                self.set(slot, lo);
+                self.set(slot + 1, hi);
+                Ok(())
+            }
+        }
+    }
+
+    /// Writes `v[n]` in the lanes EXEC enables.
+    pub fn vdst(&mut self, n: u8, v: Value) {
+        let active = self.active();
+        let slot = VGPR + Slot::from(n);
+        let old = self.get(slot);
+        let v = self.b.select(active, v, old);
+        self.set(slot, v);
+    }
+}

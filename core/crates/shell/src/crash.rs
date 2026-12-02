@@ -123,12 +123,15 @@ mod win {
 
     use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, HMODULE, WAIT_OBJECT_0};
     use windows::Win32::Storage::FileSystem::WriteFile;
-    use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, SetUnhandledExceptionFilter};
+    use windows::Win32::System::Diagnostics::Debug::{
+        CONTEXT, EXCEPTION_POINTERS, RtlLookupFunctionEntry, RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+    };
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
     };
-    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
+    use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadStackLimits, WaitForSingleObject};
     use windows::core::PCWSTR;
 
     use super::{ABORT_CODE, Fault, access, file_name, panic_message};
@@ -193,7 +196,70 @@ mod win {
             thread: thread_name(),
         };
         report(code, &fault.to_string());
+        // SAFETY: the context the system passed, valid for the call.
+        if let Some(context) = unsafe { info.as_ref().and_then(|i| i.ContextRecord.as_ref()) } {
+            let frames: Vec<String> = stack(*context, 24).iter().map(|f| format!("0x{f:x}")).collect();
+            eprintln!("xsemu-core: crash stack: {}", frames.join(" "));
+        }
         CONTINUE_SEARCH
+    }
+
+    /// A thread context where the host's functions store it: they save and restore the vector
+    /// registers with aligned moves, and the bindings' `CONTEXT` is only 8-byte aligned.
+    #[repr(C, align(16))]
+    pub(super) struct Aligned(pub(super) CONTEXT);
+
+    /// The return addresses above the fault, at most `depth`, unwound with each image's own unwind
+    /// table (a title image registers its own when mapped). The filter runs on the faulting thread,
+    /// so the walk stays in the committed part of that thread's stack above the fault, and stops at
+    /// a stack pointer outside it or one that doesn't move up: a damaged frame ends the list instead
+    /// of faulting again.
+    pub(super) fn stack(context: CONTEXT, depth: usize) -> Vec<u64> {
+        let mut context = Aligned(context);
+        let context = &mut context.0;
+        let Some((low, high)) = committed_stack(context.Rsp) else { return Vec::new() };
+        let on_stack = |sp: u64| sp >= low && sp.checked_add(8).is_some_and(|end| end <= high) && sp.is_multiple_of(8);
+        let mut frames = Vec::new();
+        while frames.len() < depth && context.Rip != 0 && on_stack(context.Rsp) {
+            let below = context.Rsp;
+            let mut base = 0u64;
+            // SAFETY: looks up the unwind entry of a code address of this process.
+            let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut base, None) };
+            if entry.is_null() {
+                // A leaf function: its return address is at the top of the stack.
+                // SAFETY: reads the faulting thread's stack, which is still there.
+                let Some(ret) = (unsafe { (context.Rsp as *const u64).as_ref() }).copied() else { break };
+                context.Rip = ret;
+                context.Rsp += 8;
+            } else {
+                let (mut handler, mut frame) = (std::ptr::null_mut(), 0u64);
+                // SAFETY: unwinds one frame of a copy of the context with its function's own entry.
+                unsafe { RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, entry, context, &mut handler, &mut frame, None) };
+            }
+            if context.Rsp <= below {
+                break;
+            }
+            frames.push(context.Rip);
+        }
+        frames
+    }
+
+    /// The readable, committed part of the calling thread's stack that holds `sp`, up to the
+    /// stack's top. A stack commits downwards from its top in one block, so everything between a
+    /// committed `sp` and the top is readable; the reserve below it isn't.
+    fn committed_stack(sp: u64) -> Option<(u64, u64)> {
+        let (mut low, mut high) = (0usize, 0usize);
+        // SAFETY: writes the calling thread's stack bounds.
+        unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+        if sp < low as u64 || sp >= high as u64 {
+            return None;
+        }
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: describes the pages at an address of this process into `info`.
+        let n = unsafe { VirtualQuery(Some(sp as *const core::ffi::c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        let readable = info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE;
+        let end = (info.BaseAddress as u64).saturating_add(info.RegionSize as u64);
+        (n != 0 && readable && end >= high as u64).then_some((info.BaseAddress as u64, high as u64))
     }
 
     /// The module holding `address`, by file name, and the offset into it.
@@ -251,6 +317,32 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn the_stack_walk_finds_its_callers_and_stops_at_a_damaged_frame() {
+        use windows::Win32::System::Diagnostics::Debug::{CONTEXT, RtlCaptureContext};
+        #[inline(never)]
+        fn walk_from_here() -> Vec<u64> {
+            let mut context = super::win::Aligned(CONTEXT::default());
+            // SAFETY: captures the calling thread's own registers into a 16-byte aligned record.
+            unsafe { RtlCaptureContext(&mut context.0) };
+            super::win::stack(context.0, 24)
+        }
+        let frames = walk_from_here();
+        assert!(frames.len() >= 2, "the callers above: {frames:x?}");
+        let test = the_stack_walk_finds_its_callers_and_stops_at_a_damaged_frame as *const () as u64;
+        assert!(frames.iter().any(|&f| f > test && f < test + 0x1000), "this test among them: {frames:x?} (test at {test:x})");
+
+        let damaged = CONTEXT { Rip: 0x1234, Rsp: 0x10, ..Default::default() };
+        assert!(super::win::stack(damaged, 24).is_empty(), "a stack pointer off the thread's stack ends the walk");
+
+        let (mut low, mut high) = (0usize, 0usize);
+        // SAFETY: writes this thread's stack bounds.
+        unsafe { windows::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high) };
+        let reserve = CONTEXT { Rip: 0x1234, Rsp: low as u64, ..Default::default() };
+        assert!(super::win::stack(reserve, 24).is_empty(), "the stack's uncommitted reserve is never read");
+    }
 
     #[test]
     fn an_access_violation_names_the_access_the_module_and_the_thread() {

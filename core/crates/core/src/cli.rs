@@ -23,6 +23,9 @@ Usage:
       What the loader makes of a title: its package (MicrosoftGame.config and the executable it
       starts), sections, relocations, TLS, and every import it needs by module. With --map the
       image is mapped into this process as a title's would be. Runs nothing.
+  xsemu-core shaders <file | folder>...
+      The shader census: every shader container in these files (or embedded in them), by form, stage and wave
+      size, and the ones that fail to parse by reason. Prints counts only.
   xsemu-core warm-up [--full] [--progress-json]
       Nothing to build yet: reports an empty, complete warm-up.
   xsemu-core --version | --help
@@ -57,6 +60,7 @@ pub enum Command {
     WarmUp { progress_json: bool },
     Run(RunOptions),
     Inspect { path: PathBuf, map: bool },
+    Shaders { paths: Vec<PathBuf> },
 }
 
 pub fn parse(args: &[String]) -> Result<Command, String> {
@@ -69,6 +73,11 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             [path] if !path.starts_with("--") => Ok(Command::Inspect { path: PathBuf::from(path), map: false }),
             [flag, path] if flag == "--map" && !path.starts_with("--") => Ok(Command::Inspect { path: PathBuf::from(path), map: true }),
             _ => Err("inspect takes one executable or game folder".into()),
+        },
+        "shaders" => match &args[1..] {
+            [] => Err("shaders takes one or more files or folders".into()),
+            paths if paths.iter().any(|p| p.starts_with("--")) => Err("shaders takes no options".into()),
+            paths => Ok(Command::Shaders { paths: paths.iter().map(PathBuf::from).collect() }),
         },
         "run" | "harness" => {
             let mut o = RunOptions::default();
@@ -139,5 +148,8 @@ mod tests {
         assert_eq!(parse(&args(&["inspect", "T.exe"])), Ok(Command::Inspect { path: "T.exe".into(), map: false }));
         assert_eq!(parse(&args(&["inspect", "--map", "T"])), Ok(Command::Inspect { path: "T".into(), map: true }));
         assert!(parse(&args(&["inspect"])).is_err());
+        assert_eq!(parse(&args(&["shaders", "a", "b"])), Ok(Command::Shaders { paths: vec!["a".into(), "b".into()] }));
+        assert!(parse(&args(&["shaders"])).is_err());
+        assert!(parse(&args(&["shaders", "--json", "a"])).is_err());
     }
 }

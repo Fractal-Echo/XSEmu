@@ -157,6 +157,7 @@ mod tests {
         assert_eq!(tls.callbacks, vec![0x1020]);
         assert_eq!(tls.raw_data, 0x3100..0x3110);
         assert_eq!(tls.zero_fill, 0x20);
+        assert_eq!(tls.array_loads, [ArrayLoad { rva: 0x1046, reg: 1 }], "the TLS reader's load");
     }
 
     #[test]

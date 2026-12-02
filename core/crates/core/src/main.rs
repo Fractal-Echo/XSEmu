@@ -8,6 +8,7 @@ mod cli;
 mod inspect;
 #[cfg(any(windows, test))]
 mod keys;
+mod shaders;
 #[cfg(windows)]
 mod title;
 
@@ -78,6 +79,16 @@ fn main() -> ExitCode {
         }
         Ok(Command::Run(opts)) => run(opts),
         Ok(Command::Inspect { path, map }) => match inspect::run(&path, map) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("xsemu-core: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Command::Shaders { paths }) => match shaders::run(&paths) {
             Ok(report) => {
                 print!("{report}");
                 ExitCode::SUCCESS
