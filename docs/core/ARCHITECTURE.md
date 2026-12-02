@@ -1,6 +1,6 @@
 # XSEmu Core: architecture
 
-Status: design for the rebuild that starts 2026-12-02 (ZOR-770). Phase 1 (telemetry, the F3 overlay, live settings, the embedded harness) is built in this tree, Phase 2 is built (section 11), and Phases 4 and 3 are under way (sections 12 and 13); everything else is the plan. The map of folders is [AGENTS.md](../../AGENTS.md), and this doc says why the folders are cut the way they are.
+Status: design for the rebuild that starts 2026-12-02 (ZOR-770). Phase 1 (telemetry, the F3 overlay, live settings, the embedded harness) is built in this tree, Phase 2 is built (section 11), and Phases 4, 3 and 5 are under way (sections 12, 13 and 14); everything else is the plan. The map of folders is [AGENTS.md](../../AGENTS.md), and this doc says why the folders are cut the way they are.
 
 The XSEmu Core runs Xbox Series X|S titles on Windows PCs. The title's x64 code runs natively, and the Core supplies the console's operating system, memory, graphics, audio, input and storage on top of Windows and Direct3D 12. It's a general translation layer. It never contains code for one title: no addresses, hashes, offsets or byte patterns of a specific game. When a title shows a missing piece, the Core fixes the whole family it belongs to (an ABI, a format class, a memory path).
 
@@ -434,3 +434,20 @@ The title's threads on the host's processors (section 3.1): `cpus.rs` plans, onc
 - The plan uses SMT off until `run` reads the title's `SMTEnabled` (in `VirtualMachine`, MicrosoftGame.config).
 
 Next in Phase 3: the rest of the boot set: `VirtualAlloc`/`VirtualFree`/`VirtualQuery` and xmem, `psm-appnotify`, processor and memory information; then d3d12_xs device creation.
+
+## 14. Phase 5 as built so far
+
+The facts the GPU layer is built on were read from GDK 261000 on the user's PC and written down in our own words (captain Drive, `handoffs/ZOR-780-d3d12xs-abi.md`). They refine section 6.1:
+
+- The console's d3d12 isn't COM. Every object starts with a pointer to a flat table of functions, then a u32 of flags and a u32 reference count, and each entry takes the object first. Integer and pointer returns call like COM; struct returns follow the plain C rule (an 8-byte struct in RAX, a larger one through a buffer in RCX with the object in RDX), which is not what a PC COM method does.
+- The device's table is `ID3D12Device11`'s, 139 slots (0-43 the PC's base, 44-82 the console's own block, 83-138 Device1-11); the command list's is `ID3D12GraphicsCommandList8`'s, 150 slots; the queue has 38. Copy work goes through a list type of its own (DMA, 16), not D3D12's copy lists. Device8 and GraphicsCommandList5/6 have IIDs that differ from the PC's, and titles import IIDs as data from `d3d12_xs`.
+- Titles compile parts of the API into themselves: 23 hot list methods write GPU packets straight into a put buffer inside the list object while it has room, and retail titles write CBV descriptors and copy descriptors into descriptor memory themselves (a CPU descriptor handle is a plain pointer; strides 32, 16, 112 and 128). A list the Core hands out with its put-buffer limits at zero sends every packet method through the table; descriptor heaps are title memory in the console's descriptor format.
+
+Built:
+- `core/crates/gpu/src/xs/abi.rs`: every interface a title gets, as its methods in slot order and the IIDs it answers, generated from the facts note. Nothing else in the layer writes a slot number; classes name their methods.
+- `com.rs`: `Com<T>`, the console's 16-byte header followed by the class's state (its console-visible fields first, `repr(C)`). IUnknown, private data, names and `GetDevice` are shared. Every slot a class doesn't implement holds a trap that stops the process naming the interface, method and slot (`title called d3d12_xs ID3D12Device::CreateHeap (slot 28), which the Core doesn't implement`). The table entry before slot 0 points to the class's info, so shared methods and traps work without knowing the class.
+- `entry.rs`: `D3D12XboxCreateDevice` (one device per process, on the host device the Core presents with, `install`) and `D3D12ConfigureVirtualMemoryX` (only before the device; the graphics window from 2 GiB to the end the GDK's PC runtime reported). `xs::exports()` lists them and the IID data symbols for the kernel to bind.
+- `device.rs`: the device object with its console-visible fields (a zeroed null constant buffer, the out-of-line flag set so debug-built titles call the table) and the methods that only describe it: node count, descriptor sizes, the adapter LUID, removal reason, and `CheckFeatureSupport` from the host with no ray-tracing tier while `gpu.raytracing` is off.
+- Tests run the classes through their tables as a title would, on Windows and under Wine on vkd3d.
+
+Next: fences, allocators, command lists recorded on the title's threads, queues with one submit thread each; then resources and descriptor heaps on the memory model, clears and copies; then presentation and pacing into the shell's swap chain, and GPU time per queue in the overlay.
