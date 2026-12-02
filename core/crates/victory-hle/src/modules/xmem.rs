@@ -879,6 +879,7 @@ impl Section {
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
+        victory_gpu::census::title_section(true, 0);
         Ok(Self {
             handle,
             pages,
@@ -969,10 +970,12 @@ impl Section {
         if self.reserved && !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
+        let mut new = 0;
         for p in pages {
             let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
+            new += u64::from(word.fetch_or(bit, Ordering::AcqRel) & bit == 0);
         }
+        victory_gpu::census::title_pages(new * PAGE as u64);
         true
     }
 }
@@ -996,6 +999,8 @@ impl Drop for Section {
             };
         }
         victory_gpu::title_memory_section_gone(self.handle as usize);
+        let committed: u64 = self.committed.iter().map(|w| u64::from(w.load(std::sync::atomic::Ordering::Relaxed).count_ones())).sum();
+        victory_gpu::census::title_section(false, committed * PAGE as u64);
         if trace_sections() {
             tracing::info!(section = self.handle as usize, pages = self.pages, "xmem backing section closing");
         }

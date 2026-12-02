@@ -434,6 +434,32 @@ mod live {
         }
     }
 
+    /// The title's page sections alive, and their pages committed (bytes:
+    /// each page once, whatever views show it).
+    static SECTIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// With the census on: a section of the title's physical pages was made
+    /// (`made`), or went with `committed` bytes of it committed.
+    pub fn title_section(made: bool, committed: u64) {
+        if !on() {
+            return;
+        }
+        if made {
+            SECTIONS[0].fetch_add(1, Relaxed);
+        } else {
+            let _ = SECTIONS[0].fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
+            let _ = SECTIONS[1].fetch_update(Relaxed, Relaxed, |b| Some(b.saturating_sub(committed)));
+        }
+    }
+
+    /// With the census on: `bytes` more of a section of the title's pages
+    /// were committed.
+    pub fn title_pages(bytes: u64) {
+        if on() && bytes > 0 {
+            SECTIONS[1].fetch_add(bytes, Relaxed);
+        }
+    }
+
     /// Whether a census is due (on, and ten seconds since the last).
     pub(crate) fn due() -> bool {
         static LAST: AtomicU64 = AtomicU64::new(0);
@@ -532,7 +558,8 @@ mod live {
         tracing::info!(
             n,
             "memory census, PC (VICTORY_MEMORY_CENSUS=1): the process {} MB committed (private), {} MB in memory; the PC \
-             {} MB committed of a limit of {} MB, {} MB free | by owner, MB committed / in memory: {} | of the other \
+             {} MB committed of a limit of {} MB, {} MB free | the title's page sections: {} alive, {} MB committed (each \
+             page once; the views below count a page once per address) | by owner, MB committed / in memory: {} | of the other \
              private, by our counters: shader containers {} ({} MB), translated shaders {} ({} MB) | {} pages looked at, \
              one in {stride}, {} ms",
             mb(private),
@@ -540,6 +567,8 @@ mod live {
             mb(commit),
             mb(limit),
             mb(free),
+            SECTIONS[0].load(Relaxed),
+            mb(SECTIONS[1].load(Relaxed)),
             by.join(", "),
             shaders,
             mb(shader_bytes),
@@ -608,7 +637,7 @@ mod live {
 #[cfg(windows)]
 pub(crate) use live::{due, log, named};
 #[cfg(windows)]
-pub use live::{title_range, title_view};
+pub use live::{title_pages, title_range, title_section, title_view};
 
 #[cfg(test)]
 mod tests {
