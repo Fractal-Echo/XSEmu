@@ -188,6 +188,21 @@ pub struct DescriptorHeap {
     pub desc: D3D12_DESCRIPTOR_HEAP_DESC,
     memory: Region,
     device: ComPtr<Device>,
+    /// Whether the heap has a range in the device's bindless heap.
+    mirrored: bool,
+}
+
+/// Console heap types: CBV/SRV/UAV, sampler, and the unbounded sampler heap.
+const CBV_SRV_UAV: i32 = 0;
+const SAMPLER: i32 = 1;
+const UNBOUNDED_SAMPLER: i32 = 4;
+
+impl Drop for DescriptorHeap {
+    fn drop(&mut self) {
+        if self.mirrored {
+            self.device.inner.bindless.remove_heap(self.memory.base(), self.desc.Type.0 != CBV_SRV_UAV);
+        }
+    }
 }
 
 impl DescriptorHeap {
@@ -199,7 +214,15 @@ impl DescriptorHeap {
         let len = (stride * desc.NumDescriptors as usize).next_multiple_of(0x10000);
         let mut memory = Region::reserve(None, len, Owner::TitleGraphics)?;
         memory.commit(0, len, Protect::ReadWrite)?;
-        Ok(DescriptorHeap { desc, memory, device })
+        let shader_visible = desc.Flags.0 & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 != 0;
+        let mirrored = shader_visible && matches!(desc.Type.0, CBV_SRV_UAV | SAMPLER | UNBOUNDED_SAMPLER);
+        if mirrored {
+            let sampler = desc.Type.0 != CBV_SRV_UAV;
+            if device.inner.bindless.add_heap(memory.base(), desc.NumDescriptors, stride as u32, sampler).is_none() {
+                return Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory));
+            }
+        }
+        Ok(DescriptorHeap { desc, memory, device, mirrored })
     }
 
     pub fn shader_visible(&self) -> bool {

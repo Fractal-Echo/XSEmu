@@ -8,6 +8,7 @@
 pub mod abi;
 #[cfg(windows)]
 mod allocator;
+pub mod bindless;
 pub mod com;
 #[cfg(windows)]
 mod commands;
@@ -21,6 +22,8 @@ mod entry;
 mod fence;
 #[cfg(windows)]
 mod frame;
+#[cfg(windows)]
+pub mod heaps;
 #[cfg(windows)]
 mod list;
 pub mod pacing;
