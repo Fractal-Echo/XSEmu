@@ -151,39 +151,42 @@ fn what_isnt_translated_is_refused_by_name() {
 }
 
 /// A 64-lane program whose masks only steer its lanes runs as two 32-lane halves: compares and carries into register
-/// pairs, a 64-bit saveexec, a branch on the whole EXEC, a select and a carry-in on the masks.
+/// pairs, a 64-bit saveexec and restore, a select and a carry-in on the masks. A branch on EXEC, forward or back, lets
+/// the halves' scalar state part, so it is refused.
 #[test]
 fn a_64_lane_program_runs_as_two_halves() {
     use Item::*;
     use Op::*;
     use Operand::*;
-    let code = assemble(vec![
-        vop(VCmpGtU32, ValuEnc::Vopc, 0, &[Int(16), Vgpr(0)]),
-        sop1(SAndSaveexecB64, Sgpr(6), VccLo),
-        Branch(SCbranchExecz, "skip"),
-        vop(VAddCoU32, ValuEnc::Vop3, 1, &[Vgpr(0), Int(-1)]),
-        vop(VAddCoCiU32, ValuEnc::Vop3, 2, &[Vgpr(0), Int(0), Sgpr(8)]),
-        Label("skip"),
-        sop2(SOrB64, ExecLo, ExecLo, Sgpr(6)),
-        vop(VCndmaskB32, ValuEnc::Vop2, 4, &[Vgpr(1), Vgpr(2)]),
-        Item::I(sopp(SEndpgm, 0)),
-    ]);
-    let mut p = cs(code, 0);
-    p.wave = Wave::W64;
-    let t = translate(&p).unwrap();
-    check("wave64-halves", &t);
+    let body = |branch: Option<Item>| {
+        let mut items = vec![vop(VCmpGtU32, ValuEnc::Vopc, 0, &[Int(16), Vgpr(0)]), sop1(SAndSaveexecB64, Sgpr(6), VccLo)];
+        items.extend(branch);
+        items.extend([
+            vop(VAddCoU32, ValuEnc::Vop3, 1, &[Vgpr(0), Int(-1)]),
+            vop(VAddCoCiU32, ValuEnc::Vop3, 2, &[Vgpr(0), Int(0), Sgpr(8)]),
+            Label("skip"),
+            sop2(SOrB64, ExecLo, ExecLo, Sgpr(6)),
+            vop(VCndmaskB32, ValuEnc::Vop2, 4, &[Vgpr(1), Vgpr(2)]),
+            Item::I(sopp(SEndpgm, 0)),
+        ]);
+        let mut p = cs(assemble(items), 0);
+        p.wave = Wave::W64;
+        p
+    };
+    check("wave64-halves", &translate(&body(None)).unwrap());
+    let skip = body(Some(Branch(SCbranchExecz, "skip")));
+    assert_eq!(translate(&skip).unwrap_err(), Refusal::CrossHalf(crate::ir::halves::Cross::ExecSkip));
     let code = assemble(vec![
         sop1(SMovB64, ExecLo, Int(-1)),
         Label("loop"),
         vop(VCmpGtU32, ValuEnc::Vopc, 0, &[Int(16), Vgpr(0)]),
-        vop(VAddNcU32, ValuEnc::Vop2, 0, &[Int(1), Vgpr(0)]),
         sop2(SAndn2B64, ExecLo, ExecLo, VccLo),
         Branch(SCbranchExecnz, "loop"),
         Item::I(sopp(SEndpgm, 0)),
     ]);
     let mut p = cs(code, 0);
     p.wave = Wave::W64;
-    check("wave64-loop", &translate(&p).unwrap());
+    assert_eq!(translate(&p).unwrap_err(), Refusal::CrossHalf(crate::ir::halves::Cross::ExecLoop));
 }
 
 /// `v_nop` and its kind carry a hash in their fields, modifiers included; they translate to nothing.

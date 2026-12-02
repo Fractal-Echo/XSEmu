@@ -9,13 +9,9 @@
 //! - A lane mask written by a vector instruction (a compare, a carry) is the ballot of its per-lane bit and EXEC.
 //! - A 64-lane program runs as two host waves of 32, one per half (the half is bit 5 of the flattened thread index, as
 //!   the host packs 32-lane waves). A lane mask stays a register pair; each half writes its ballot into its own slot
-//!   and zero into the other's, and reads its own slot. A forward `s_cbranch_execz` is never taken: the console's
-//!   compiler only skips code that does nothing while EXEC is empty, so a half runs it with its own EXEC empty, as the
-//!   console runs it while only the other half is active (compares write zero for that half, vector writes keep their
-//!   old values). A backward `s_cbranch_execnz` loop runs per half: each half leaves when its own lanes have, and
-//!   what the loop leaves behind is merged lane by lane under EXEC. Programs with any other operation across the
-//!   halves, other whole-mask tests included ([`crate::ir::halves`]), are refused by name until
-//!   the exchange between the two waves is in.
+//!   and zero into the other's, and reads its own slot. That is exact only while nothing reaches across the halves
+//!   ([`crate::ir::halves`]): any whole-mask test, an EXEC skip or loop included, lets the halves' scalar state part,
+//!   so a program with one is refused by name until a layout that keeps the whole wave in one host wave is in.
 //!
 //! What the host binds (the shader ABI, this far): the program's user SGPRs as the constant buffer `b0, space 0`, dword
 //! `i` for `s[i]`. Memory, LDS, images and exports are refused until their binding is in: [`Refusal`] names the first
@@ -34,7 +30,7 @@ use crate::container::{HwStage, NativeProgram, StageIo, Wave};
 use crate::dxil::entry::shape;
 use crate::dxil::{Attr, BinOp, BlockId, Builder, CastOp, Class, Const, Entry, Kind, Module, Pred, Resource, Type, TypeId, Value};
 use crate::ir::cfg::CfgError;
-use crate::ir::halves::{Cross, cross_half, exec_branch};
+use crate::ir::halves::{Cross, cross_half};
 use crate::ir::{Cond, Program, Term};
 use crate::isa::{Fields, Inst, Op, Operand};
 
@@ -81,7 +77,7 @@ pub fn translate(native: &NativeProgram) -> Result<Translated> {
     let StageIo::Cs(io) = &native.io else { return Err(Refusal::Stage(native.stage)) };
     let program = Program::build(&native.code, native.stage, native.wave).map_err(Refusal::Cfg)?;
     if native.wave == Wave::W64
-        && let Some(&c) = cross_half(&program).iter().find(|&&c| !matches!(c, Cross::ExecSkip | Cross::ExecLoop))
+        && let Some(&c) = cross_half(&program).first()
     {
         return Err(Refusal::CrossHalf(c));
     }
@@ -317,8 +313,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
         match block.term {
             Term::Jump(to) => self.b.br(self.first[to as usize]),
             Term::Branch { cond, taken, next } => {
-                let skip = self.half.is_some() && exec_branch(program, i as u32) == Some(Cross::ExecSkip);
-                let c = if skip { self.b.module.i1(false) } else { self.cond(cond) };
+                let c = self.cond(cond);
                 self.b.cond_br(c, self.first[taken as usize], self.first[next as usize]);
             }
             Term::End => self.b.ret(None),
