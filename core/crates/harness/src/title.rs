@@ -377,5 +377,17 @@ mod tests {
         }
         assert!(tokens.windows(2).all(|w| w[1] > w[0]), "{tokens:?}");
         assert!((26..=34).contains(&tokens.len()), "{} frames in a second at 30 Hz", tokens.len());
+
+        let mut unflipped = Vec::new();
+        let held = Instant::now();
+        while held.elapsed() < Duration::from_millis(500) {
+            if let Some(f) = xsemu_gpu::xs::screen::next(Duration::from_millis(50)) {
+                unflipped.push(f.token);
+            }
+        }
+        assert!(unflipped.len() <= 1, "the pacing holds the title before it reuses a target the screen may still read: {unflipped:?}");
+        let last = unflipped.last().copied().unwrap_or(*tokens.last().unwrap());
+        xsemu_gpu::xs::screen::flipped(last);
+        assert!(xsemu_gpu::xs::screen::next(Duration::from_secs(1)).is_some(), "a flip frees it again");
     }
 }
