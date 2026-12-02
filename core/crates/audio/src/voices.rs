@@ -164,8 +164,17 @@ pub fn advance_read(c: Context, index: u32, blocks: u32) {
     wake();
 }
 
-/// Fills one voice's ring as far as it has room.
+/// Fills one voice's ring as far as it has room. The end of its input is reported once its last
+/// samples are in the ring, so a title that stops reading there has them all.
 fn pump(c: Context, voice: &mut Voice) {
+    fill(c, voice);
+    if voice.ended && voice.pcm.is_empty() && c.field(f::ERROR_STATUS) != READ_BUFFER_INVALID {
+        c.set_field(f::ERROR_STATUS, READ_BUFFER_INVALID);
+        c.set_field(f::ERROR_SET, 1);
+    }
+}
+
+fn fill(c: Context, voice: &mut Voice) {
     let size = c.field(f::SIZE_WRITE);
     if size == 0 {
         return;
@@ -226,8 +235,6 @@ fn decode(c: Context, voice: &mut Voice) -> bool {
                 voice.pcm.extend(tail);
             }
             voice.ended = true;
-            c.set_field(f::ERROR_STATUS, READ_BUFFER_INVALID);
-            c.set_field(f::ERROR_SET, 1);
             return !voice.pcm.is_empty();
         }
         current = 1 - current;
@@ -438,6 +445,30 @@ mod tests {
         disable(6);
         assert!(resume_carry(c).is_some());
         assert!(resume_carry(c).is_none(), "a carry is gone on from once");
+    }
+
+    /// The end of the input is reported only once the voice's last samples are in its ring: a
+    /// title that stops reading when it sees the report has had them all. Pumped here directly,
+    /// one block of ring at a time, so the check doesn't depend on the decoder thread's timing.
+    #[test]
+    fn the_end_of_the_input_is_reported_after_the_last_samples() {
+        let mut noise = xma::tests::Noise(0x5851_f42d_4c95_7f2d);
+        let (data, _) = xma::tests::noise_stream(&mut noise, 2, 4);
+        let (c, _) = set_up(8, &data, 1);
+        c.set_field(f::PTR_OVERLAP_ADD, 0);
+        let mut voice = Voice { decoder: None, pcm: VecDeque::new(), skip: 0, ended: false };
+        for _ in 0..10_000 {
+            pump(c, &mut voice);
+            if c.field(f::ERROR_STATUS) == READ_BUFFER_INVALID {
+                assert!(voice.ended && voice.pcm.is_empty(), "{} samples not yet in the ring", voice.pcm.len());
+                return;
+            }
+            if c.field(f::VALID_WRITE) == 0 {
+                // The title takes the block.
+                c.set_field(f::VALID_WRITE, 1);
+            }
+        }
+        panic!("the input never ended");
     }
 
     /// Every sample the voice decodes, taking its ring's blocks as a title takes them, until its
