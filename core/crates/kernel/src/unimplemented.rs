@@ -363,7 +363,7 @@ mod windows_tests {
     #[test]
     fn a_logged_call_returns_its_family_failure_and_last_error() {
         assert_eq!(log_hook(0, "xapu.dll!XApuTestCall"), 0x8000_4001);
-        assert_eq!(log_hook(0, "kernel32.dll!CreateProcessTestW"), 0);
+        assert_eq!(log_hook(0, "kernel32.dll!CreateProcessWithTokenW"), 0);
         // SAFETY: reads this thread's last error.
         assert_eq!(unsafe { GetLastError() }.0, ERROR_CALL_NOT_IMPLEMENTED);
         assert!(logged().iter().any(|(n, c)| n == "xapu.dll!XApuTestCall" && *c == 1));
