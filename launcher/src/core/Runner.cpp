@@ -1336,7 +1336,7 @@ QList<RunnerSpec> build()
     wn.summary = QStringLiteral("The Whiplash team's VIctory-NVIDIA fork for GeForce GPUs, with an F1 settings menu, built from its mirrored source.");
     wn.licence = QStringLiteral("GPL-3.0-or-later");
     wn.note = QStringLiteral("Built on this PC from the team's own source, mirrored on files.zortos.me and checked against its SHA-256 before anything is built; "
-                             "no prebuilt program is ever downloaded. DLSS, frame generation, console and resolution are chosen in its F1 menu in the game; "
+                             "no prebuilt program is ever downloaded. DLSS, frame generation, console and the Series S resolution are chosen in its F1 menu in the game (Series X always renders at 3840x2160 in this build); "
                              "DLSS needs NVIDIA's Streamline files in the nvidia-sdk folder of this runner's folder, which it never downloads. "
                              "It reports the game's licence as active and keeps the game offline by itself, so its own launcher's firewall rules are not added.");
     wn.windowsOnly = true;
@@ -1358,9 +1358,15 @@ QList<RunnerSpec> build()
                       {QStringLiteral("VICTORY_CACHE_DIR"), QStringLiteral("{runnerDir}/cache")},
                       {QStringLiteral("VICTORY_DATA_DIR"), QStringLiteral("{runnerDir}/data")},
                       {QStringLiteral("VICTORY_LOG"), QStringLiteral("warn")}};
-    wn.clearEnvironment = {QStringLiteral("VICTORY_CONFIG"), QStringLiteral("VICTORY_KEYS"), QStringLiteral("VICTORY_PRELOAD"), QStringLiteral("WHIPLASH_PRELOAD")};
+    // a non-empty WHIPLASH_X is copied over VICTORY_X at its start (main.rs), so a global one would win over these paths
+    wn.clearEnvironment = {QStringLiteral("VICTORY_CONFIG"), QStringLiteral("VICTORY_KEYS"), QStringLiteral("VICTORY_PRELOAD"), QStringLiteral("WHIPLASH_PRELOAD"),
+                           QStringLiteral("WHIPLASH_HOME"), QStringLiteral("WHIPLASH_CONFIG"), QStringLiteral("WHIPLASH_GAME_DIR"), QStringLiteral("WHIPLASH_CACHE_DIR"),
+                           QStringLiteral("WHIPLASH_DATA_DIR"), QStringLiteral("WHIPLASH_LOG"), QStringLiteral("WHIPLASH_STREAMLINE_DIR"), QStringLiteral("WHIPLASH_FIDELITYFX_DIR")};
+    // only the side away from Whiplash's default passes a --set: the F1 menu saves only rows changed in a
+    // run, so a --set passed at every start would undo such a change at the next one
     const auto toggle = [&set](const char* key, const char* label, const char* description, bool on, const char* name, const char* onValue, const char* offValue) {
-        return RunnerSpec::Option{QLatin1String(key), QLatin1String(label), QLatin1String(description), on, {}, set(name, onValue), set(name, offValue)};
+        return RunnerSpec::Option{QLatin1String(key), QLatin1String(label), QLatin1String(description) + QStringLiteral(" At Whiplash's default, its F1 menu's choice applies."), on, {},
+                                  on ? QStringList{} : set(name, onValue), on ? set(name, offValue) : QStringList{}};
     };
     wn.options = {toggle("fullscreen", "Borderless fullscreen", "A borderless window that covers the display (VICTORY_FULLSCREEN). Off in Whiplash.", false, "FULLSCREEN", "1", ""),
                   toggle("bvh", "Full ray-tracing BVH", "Builds the game's whole ray-tracing structure (VICTORY_BVH_BUILDER). Experimental: a few frames a second for now.", false,

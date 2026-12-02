@@ -681,13 +681,14 @@ void TestRunners::whiplashSettings()
 
     const RunnerSpec* nv = Runners::find(QStringLiteral("whiplash-nvidia"));
     const auto nvTokens = nv->tokens(QStringLiteral("C:/g"), gameExe, QStringLiteral("T"), QStringLiteral("anaconda"), 0);
-    // every NVIDIA switch is an argument both ways, since play keeps none of the environment's
+    // every NVIDIA switch is an argument, since play keeps none of the environment's, and only on the side
+    // away from Whiplash's default: a --set at every start would undo what its F1 menu saved
     for (const RunnerSpec::Option& o : nv->options) {
         QVERIFY2(o.environment.isEmpty(), qPrintable(o.key));
-        QCOMPARE(o.arguments.size(), 2);
-        QCOMPARE(o.offArguments.size(), 2);
-        QCOMPARE(o.arguments.first(), QStringLiteral("--set"));
-        QCOMPARE(o.arguments.last().section(QLatin1Char('='), 0, 0), o.offArguments.last().section(QLatin1Char('='), 0, 0));
+        const QStringList& away = o.on ? o.offArguments : o.arguments;
+        QVERIFY2((o.on ? o.arguments : o.offArguments).isEmpty(), qPrintable(o.key));
+        QCOMPARE(away.size(), 2);
+        QCOMPARE(away.first(), QStringLiteral("--set"));
     }
     for (const RunnerSpec::Setting& setting : nv->settings) {
         QVERIFY2(setting.variable.isEmpty(), qPrintable(setting.key));
@@ -703,25 +704,48 @@ void TestRunners::whiplashSettings()
         }
         return value;
     };
-    // the defaults are its F1 menu's first values
+    // at the defaults nothing but the game is passed: its F1 menu's choices (or its own defaults) apply
     const QStringList plain = nv->runArguments(nvTokens, {}, {});
-    QCOMPARE(plain.mid(0, 2), (QStringList{QStringLiteral("play"), QDir::toNativeSeparators(gameExe)}));
-    QCOMPARE(at(plain, QStringLiteral("VICTORY_FULLSCREEN")), QString());
-    QCOMPARE(at(plain, QStringLiteral("VICTORY_BVH_BUILDER")), QString());
-    QCOMPARE(at(plain, QStringLiteral("VICTORY_AMBIENT_SPECULAR")), QStringLiteral("1"));
-    QCOMPARE(at(plain, QStringLiteral("VICTORY_WATER_LIGHT")), QString());
-    QCOMPARE(at(plain, QStringLiteral("VICTORY_LEAVE_OUT")), QStringLiteral("02384a60fda6f2d0,731a39171b568298"));
-    QCOMPARE(at(plain, QStringLiteral("VICTORY_FPS_LINE")), QStringLiteral("1"));
-    QCOMPARE(at(plain, QStringLiteral("VICTORY_FRAME_INTERVAL_US")), QStringLiteral("(absent)")); // Default: the F1 menu's limit
+    QCOMPARE(plain, (QStringList{QStringLiteral("play"), QDir::toNativeSeparators(gameExe)}));
+    // each switch turned away from its default reaches the run as that row's --set
+    const QList<std::tuple<QString, QString, QString>> away = {
+        {QStringLiteral("fullscreen"), QStringLiteral("VICTORY_FULLSCREEN"), QStringLiteral("1")},
+        {QStringLiteral("bvh"), QStringLiteral("VICTORY_BVH_BUILDER"), QStringLiteral("1")},
+        {QStringLiteral("reflections"), QStringLiteral("VICTORY_AMBIENT_SPECULAR"), QString()},
+        {QStringLiteral("water"), QStringLiteral("VICTORY_WATER_LIGHT"), QStringLiteral("0")},
+        {QStringLiteral("skipHaze"), QStringLiteral("VICTORY_LEAVE_OUT"), QString()},
+        {QStringLiteral("fpsCounter"), QStringLiteral("VICTORY_FPS_LINE"), QStringLiteral("0")},
+        {QStringLiteral("mouseCapture"), QStringLiteral("VICTORY_MOUSE_CAPTURE"), QStringLiteral("1")},
+        {QStringLiteral("englishKeys"), QStringLiteral("VICTORY_IME_ENGLISH"), QStringLiteral("1")}};
+    QCOMPARE(nv->options.size(), away.size());
+    for (const auto& [key, name, value] : away) {
+        const auto o = std::find_if(nv->options.begin(), nv->options.end(), [&key](const RunnerSpec::Option& x) { return x.key == key; });
+        QVERIFY2(o != nv->options.end(), qPrintable(key));
+        const QStringList flipped = nv->runArguments(nvTokens, {{key, !o->on}}, {});
+        QCOMPARE(flipped.mid(2), (QStringList{QStringLiteral("--set"), name + QLatin1Char('=') + value}));
+        QCOMPARE(nv->runArguments(nvTokens, {{key, o->on}}, {}), plain);
+    }
     const QStringList chosen = nv->runArguments(nvTokens, {{QStringLiteral("fullscreen"), true}, {QStringLiteral("water"), false}, {QStringLiteral("fpsCounter"), false}},
                                                 {{QStringLiteral("fps"), QStringLiteral("16667")}, {QStringLiteral("ambient"), QStringLiteral("0")},
                                                  {QStringLiteral("dlssPreset"), QStringLiteral("not one it declares")}});
     QCOMPARE(at(chosen, QStringLiteral("VICTORY_FULLSCREEN")), QStringLiteral("1"));
     QCOMPARE(at(chosen, QStringLiteral("VICTORY_WATER_LIGHT")), QStringLiteral("0"));
     QCOMPARE(at(chosen, QStringLiteral("VICTORY_FPS_LINE")), QStringLiteral("0"));
+    QCOMPARE(at(chosen, QStringLiteral("VICTORY_AMBIENT_SPECULAR")), QStringLiteral("(absent)"));
     QCOMPARE(at(chosen, QStringLiteral("VICTORY_FRAME_INTERVAL_US")), QStringLiteral("16667"));
     QCOMPARE(at(chosen, QStringLiteral("VICTORY_AMBIENT")), QStringLiteral("0"));
     QCOMPARE(at(chosen, QStringLiteral("VICTORY_DLSS_PRESET")), QStringLiteral("(absent)"));
+    // a global WHIPLASH_X would be copied over the launcher's VICTORY_X at its start: none reaches it
+    const QStringList aliases = {QStringLiteral("WHIPLASH_HOME"), QStringLiteral("WHIPLASH_CONFIG"), QStringLiteral("WHIPLASH_GAME_DIR"), QStringLiteral("WHIPLASH_CACHE_DIR"),
+                                 QStringLiteral("WHIPLASH_DATA_DIR"), QStringLiteral("WHIPLASH_LOG"), QStringLiteral("WHIPLASH_STREAMLINE_DIR"), QStringLiteral("WHIPLASH_FIDELITYFX_DIR")};
+    for (const QString& name : aliases)
+        qputenv(name.toUtf8().constData(), "D:/elsewhere");
+    const QProcessEnvironment nvEnv = nv->processEnvironment(nvTokens, {}, false);
+    for (const QString& name : aliases) {
+        qunsetenv(name.toUtf8().constData());
+        QVERIFY2(!nvEnv.contains(name), qPrintable(name));
+    }
+    QCOMPARE(QDir::fromNativeSeparators(nvEnv.value(QStringLiteral("VICTORY_HOME"))), QDir::fromNativeSeparators(QDir::toNativeSeparators(Paths::runnerDir(nv->id))));
     // its pre-cache keeps its own arguments: no switch reaches a shaders or warm step
     QCOMPARE(RunnerSpec::expand(nv->precache.last().args, nvTokens), (QStringList{QStringLiteral("warm"), QStringLiteral("--used")}));
 }
