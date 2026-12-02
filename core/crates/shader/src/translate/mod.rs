@@ -108,10 +108,7 @@ fn translate_with(native: &NativeProgram, dump: &[Operand]) -> Result<Translated
         (cx.b.finish(), double_ext)
     };
     let mut entry = Entry::new(Kind::Compute, MODEL);
-    entry.threads = match layout {
-        Layout::Pairs => [io.threads.iter().product::<u32>().div_ceil(64) * 32, 1, 1],
-        _ => io.threads,
-    };
+    entry.threads = [host_threads(layout, io.threads.iter().product()), 1, 1];
     entry.wave_size = Some(32);
     if user_sgprs > 0 {
         let mut cb = Resource::new(Class::Cbv, shape::CBUFFER, 0, 0, 1);
@@ -144,6 +141,16 @@ pub fn layout(program: &Program) -> Layout {
         return Layout::Wave32;
     }
     if cross_half(program).is_empty() { Layout::Halves } else { Layout::Pairs }
+}
+
+/// The host group for a console group of `threads`: whole host waves of 32, flat. A console wave is always whole too,
+/// its threads past the group's end with their EXEC bits clear; a host group that ended in part of a wave would leave
+/// that wave's lanes for the host to drop, which not every host does alike.
+fn host_threads(layout: Layout, threads: u32) -> u32 {
+    match layout {
+        Layout::Pairs => threads.div_ceil(64) * 32,
+        _ => threads.div_ceil(32) * 32,
+    }
 }
 
 fn user_data_bytes(user_sgprs: u8) -> u32 {
@@ -296,50 +303,46 @@ impl<'m, 'p> Ctx<'m, 'p> {
         self.lane_bit = self.b.bin(BinOp::Shl, one, self.lane);
         let zero = self.i32(0);
         self.set(EXEC + 1, zero);
-        match self.layout {
-            Layout::Wave32 => {
-                let all = self.b.module.i1(true);
-                let exec = self.ballot(all);
-                self.set(EXEC, exec);
-            }
-            Layout::Halves => {
-                let flat = self.op_call("dx.op.flattenedThreadIdInGroup.i32", 96, self.t.i32, &[], RN, &[]);
-                let k = self.i32(32);
-                let bit = self.b.bin(BinOp::And, flat, k);
-                self.half = Some(self.b.cmp(Pred::INe, bit, zero));
-                let all = self.b.module.i1(true);
-                let exec = self.ballot(all);
-                self.set_mask(EXEC, exec);
-            }
-            Layout::Pairs => {
-                // Console thread 64w + 32s + l of the group is host thread 32w + l, pass s.
-                let flat = self.op_call("dx.op.flattenedThreadIdInGroup.i32", 96, self.t.i32, &[], RN, &[]);
+        // The host group is whole host waves (see `host_threads`): host threads past the console group run with their
+        // EXEC bit clear. Console thread 64w + 32s + l is host thread 32w + l, pass s, in pairs; else host thread t.
+        let flat = self.op_call("dx.op.flattenedThreadIdInGroup.i32", 96, self.t.i32, &[], RN, &[]);
+        let [x, y, z] = io.threads;
+        let count = self.i32(i64::from(x * y * z));
+        if self.layout == Layout::Halves {
+            let k = self.i32(32);
+            let bit = self.b.bin(BinOp::And, flat, k);
+            self.half = Some(self.b.cmp(Pred::INe, bit, zero));
+        }
+        let subs: u8 = if self.layout == Layout::Pairs { 2 } else { 1 };
+        for sub in 0..subs {
+            let t = if self.layout == Layout::Pairs {
                 let k = self.i32(!31);
                 let wave = self.b.bin(BinOp::And, flat, k);
                 let wave = self.b.bin(BinOp::Add, wave, wave);
-                let [x, y, z] = io.threads;
-                let count = self.i32(i64::from(x * y * z));
-                for sub in 0..2u8 {
-                    let off = self.i32(32 * i64::from(sub));
-                    let t = self.b.bin(BinOp::Add, wave, off);
-                    let t = self.b.bin(BinOp::Add, t, self.lane);
-                    let inside = self.b.cmp(Pred::IUlt, t, count);
-                    let exec = self.ballot(inside);
-                    self.set(EXEC + Slot::from(sub), exec);
-                    let (kx, kxy) = (self.i32(x.into()), self.i32(i64::from(x * y)));
-                    let ky = self.i32(y.into());
-                    let ids = [
-                        self.b.bin(BinOp::URem, t, kx),
-                        {
-                            let q = self.b.bin(BinOp::UDiv, t, kx);
-                            self.b.bin(BinOp::URem, q, ky)
-                        },
-                        self.b.bin(BinOp::UDiv, t, kxy),
-                    ];
-                    for axis in 0..io.thread_id_vgprs() {
-                        self.set(VGPR + 256 * Slot::from(sub) + Slot::from(axis), ids[usize::from(axis)]);
-                    }
-                }
+                let off = self.i32(32 * i64::from(sub));
+                let t = self.b.bin(BinOp::Add, wave, off);
+                self.b.bin(BinOp::Add, t, self.lane)
+            } else {
+                flat
+            };
+            let inside = self.b.cmp(Pred::IUlt, t, count);
+            let exec = self.ballot(inside);
+            match self.layout {
+                Layout::Halves => self.set_mask(EXEC, exec),
+                _ => self.set(EXEC + Slot::from(sub), exec),
+            }
+            let (kx, kxy) = (self.i32(x.into()), self.i32(i64::from(x * y)));
+            let ky = self.i32(y.into());
+            let ids = [
+                self.b.bin(BinOp::URem, t, kx),
+                {
+                    let q = self.b.bin(BinOp::UDiv, t, kx);
+                    self.b.bin(BinOp::URem, q, ky)
+                },
+                self.b.bin(BinOp::UDiv, t, kxy),
+            ];
+            for axis in 0..io.thread_id_vgprs() {
+                self.set(VGPR + 256 * Slot::from(sub) + Slot::from(axis), ids[usize::from(axis)]);
             }
         }
         let users = io.user_sgprs();
@@ -364,14 +367,6 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 let id = self.op_call("dx.op.groupId.i32", 94, self.t.i32, &[self.t.i32], RN, &[axis]);
                 self.set(Slot::from(*s), id);
             }
-        }
-        for axis in 0..io.thread_id_vgprs() {
-            if self.layout == Layout::Pairs {
-                break;
-            }
-            let a = self.i32(axis.into());
-            let id = self.op_call("dx.op.threadIdInGroup.i32", 95, self.t.i32, &[self.t.i32], RN, &[a]);
-            self.set(VGPR + Slot::from(axis), id);
         }
         let n = self.prologue_index();
         self.exit[n] = self.b.current();

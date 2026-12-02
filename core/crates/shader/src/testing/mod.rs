@@ -58,7 +58,8 @@ impl Case {
         (self.groups * self.threads) as usize * self.dump.len() * 4
     }
 
-    pub fn reference(&self) -> Result<Vec<u32>, String> {
+    /// The reference's dump: `None` for registers a thread never wrote.
+    pub fn reference(&self) -> Result<Vec<Option<u32>>, String> {
         reference::run(&reference::Dispatch {
             code: &self.code,
             wave: self.wave,
@@ -93,14 +94,16 @@ impl Case {
         Case { name: format!("{}@{words}", self.name), code, ..self.clone() }
     }
 
-    /// Compares a dump against the reference's, naming the first few registers that differ.
+    /// Compares a dump against the reference's, naming the first few registers that differ; registers a thread never
+    /// wrote are left out.
     pub fn check(&self, got: &[u32]) -> Result<(), String> {
         let want = self.reference()?;
         if got.len() < want.len() {
             return Err(format!("{}: {} dwords back, {} expected", self.name, got.len(), want.len()));
         }
         let per = self.dump.len();
-        let same = |k: usize, a: u32, b: u32| {
+        let same = |k: usize, a: u32, b: Option<u32>| {
+            let Some(b) = b else { return true };
             if a == b {
                 return true;
             }
@@ -118,7 +121,7 @@ impl Case {
                     t / self.threads as usize,
                     self.dump[i % per],
                     got[i],
-                    want[i]
+                    want[i].unwrap_or(0)
                 )
             })
             .collect();

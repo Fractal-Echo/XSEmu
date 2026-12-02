@@ -18,20 +18,23 @@ pub struct Dispatch<'a> {
 }
 
 /// The dump the translated program writes for the same dispatch: `dump[k]` of thread `t` of group `g` at dword
-/// `(g * threads + t) * dump.len() + k`.
-pub fn run(d: &Dispatch<'_>) -> Result<Vec<u32>, String> {
+/// `(g * threads + t) * dump.len() + k`; `None` where the program never wrote that register in that thread (its value
+/// is undefined, on the console as in the translation).
+pub fn run(d: &Dispatch<'_>) -> Result<Vec<Option<u32>>, String> {
     let lanes = if d.wave == Wave::W64 { 64 } else { 32 };
     let per = d.dump.len();
-    let mut out = vec![0u32; (d.groups * d.threads) as usize * per];
+    let mut out = vec![None; (d.groups * d.threads) as usize * per];
     for g in 0..d.groups {
         for w in 0..d.threads.div_ceil(lanes) {
             let mut st = State::new(lanes as usize);
-            st.s[..d.user_data.len()].copy_from_slice(d.user_data);
-            st.s[d.user_data.len()] = g;
+            for (i, &u) in d.user_data.iter().chain([g].iter()).enumerate() {
+                st.swrite(Operand::Sgpr(i as u8), u)?;
+            }
             let mut exec = 0u64;
             for l in 0..lanes {
                 let t = w * lanes + l;
                 st.v[l as usize][0] = t;
+                st.vdef[l as usize][0] = true;
                 if t < d.threads {
                     exec |= 1 << l;
                 }
@@ -44,7 +47,7 @@ pub fn run(d: &Dispatch<'_>) -> Result<Vec<u32>, String> {
                     continue;
                 }
                 for (k, &o) in d.dump.iter().enumerate() {
-                    out[(g * d.threads + t) as usize * per + k] = st.vread(o, l as usize)?;
+                    out[(g * d.threads + t) as usize * per + k] = st.defined(o, l as usize).then(|| st.vread(o, l as usize)).transpose()?;
                 }
             }
         }
@@ -62,6 +65,9 @@ struct State {
     s: [u32; 128],
     scc: bool,
     v: Vec<[u32; 256]>,
+    /// Which registers have been written: scalar ones, and each lane's VGPRs.
+    sdef: [bool; 128],
+    vdef: Vec<[bool; 256]>,
 }
 
 fn err<T>(what: impl std::fmt::Display) -> Result<T, String> {
@@ -129,7 +135,15 @@ fn sign_bits(x: u32) -> u32 {
 
 impl State {
     fn new(lanes: usize) -> Self {
-        State { lanes, s: [0; 128], scc: false, v: vec![[0; 256]; lanes] }
+        State { lanes, s: [0; 128], scc: false, v: vec![[0; 256]; lanes], sdef: [false; 128], vdef: vec![[false; 256]; lanes] }
+    }
+
+    fn defined(&self, o: Operand, lane: usize) -> bool {
+        match (o, reg(o)) {
+            (Operand::Vgpr(n), _) => self.vdef[lane][usize::from(n)],
+            (_, Some(r)) => self.sdef[r],
+            _ => true,
+        }
     }
 
     fn full(&self) -> u64 {
@@ -144,8 +158,10 @@ impl State {
 
     fn set_mask(&mut self, code: usize, m: u64) {
         self.s[code] = m as u32;
+        self.sdef[code] = true;
         if self.lanes == 64 {
             self.s[code + 1] = (m >> 32) as u32;
+            self.sdef[code + 1] = true;
         }
     }
 
@@ -186,6 +202,7 @@ impl State {
             (Operand::Null, _) => Ok(()),
             (_, Some(r)) => {
                 self.s[r] = v;
+                self.sdef[r] = true;
                 Ok(())
             }
             _ => err(format!("the destination {o:?}")),
@@ -198,6 +215,8 @@ impl State {
             (_, Some(r)) => {
                 self.s[r] = v as u32;
                 self.s[r + 1] = (v >> 32) as u32;
+                self.sdef[r] = true;
+                self.sdef[r + 1] = true;
                 Ok(())
             }
             _ => err(format!("the destination {o:?}")),
@@ -542,6 +561,7 @@ impl State {
                 let lane = self.sread(src(1)?)? as usize & (self.lanes - 1);
                 let x = self.sread(src(0)?)?;
                 self.v[lane][usize::from(v.vdst)] = x;
+                self.vdef[lane][usize::from(v.vdst)] = true;
                 return Ok(());
             }
             _ => {}
@@ -563,6 +583,7 @@ impl State {
         for (l, r) in results.into_iter().enumerate() {
             if let Some(r) = r {
                 self.v[l][usize::from(v.vdst)] = r;
+                self.vdef[l][usize::from(v.vdst)] = true;
             }
         }
         let mask_dst = if compare {

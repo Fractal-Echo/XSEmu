@@ -5,7 +5,7 @@ fn dump_of(case: &Case, group: u32, thread: u32) -> Vec<u32> {
     let all = case.reference().unwrap();
     let per = case.dump.len();
     let at = (group * case.threads + thread) as usize * per;
-    all[at..at + per].to_vec()
+    all[at..at + per].iter().map(|v| v.expect("every register the cases check is written")).collect()
 }
 
 #[test]
