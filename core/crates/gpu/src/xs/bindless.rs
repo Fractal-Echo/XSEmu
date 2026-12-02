@@ -3,7 +3,8 @@
 //! address resolves to a host index, and the two-level directory that maps title GPU addresses to
 //! the raw views covering them. The Windows side (`heaps.rs`) owns the host objects these index.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 
 pub use xsemu_shader::binding::UNRESOLVED;
 pub use xsemu_shader::binding::directory::{Entry, NONE, PAGE_SHIFT, TOP_SHIFT};
@@ -309,9 +310,84 @@ impl SamplerPool {
     }
 }
 
+/// Which mirrored slots name which title addresses. A slot's host views are made from the resource
+/// at the address its descriptor names, so a resource made or released over that address leaves
+/// them stale even though the slot's bytes stay the same; such slots are mirrored again.
+#[derive(Debug, Default)]
+pub struct Dependents {
+    /// (title address, slot address).
+    by_target: BTreeSet<(u64, u64)>,
+    /// Slot address -> the title address its descriptor names.
+    target_of: BTreeMap<u64, u64>,
+    stale: BTreeSet<u64>,
+}
+
+impl Dependents {
+    /// The slot at `slot` now names `target`, or nothing.
+    pub fn named(&mut self, slot: u64, target: Option<u64>) {
+        if let Some(old) = self.target_of.remove(&slot) {
+            self.by_target.remove(&(old, slot));
+        }
+        if let Some(t) = target {
+            self.target_of.insert(slot, t);
+            self.by_target.insert((t, slot));
+        }
+    }
+
+    /// A resource was made or released over `bytes` from `start`: every slot naming an address
+    /// there is stale.
+    pub fn changed(&mut self, start: u64, bytes: u64) {
+        let end = start.saturating_add(bytes.max(1));
+        self.stale.extend(self.by_target.range((start, 0)..(end, 0)).map(|&(_, slot)| slot));
+    }
+
+    /// The slots of a heap that's gone.
+    pub fn forget(&mut self, slots: Range<u64>) {
+        let gone: Vec<_> = self.target_of.range(slots.clone()).map(|(&s, &t)| (t, s)).collect();
+        for (t, s) in gone {
+            self.target_of.remove(&s);
+            self.by_target.remove(&(t, s));
+        }
+        let stale: Vec<_> = self.stale.range(slots).copied().collect();
+        for s in stale {
+            self.stale.remove(&s);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn target_of(&self, slot: u64) -> Option<u64> {
+        self.target_of.get(&slot).copied()
+    }
+
+    /// The stale slots, in address order, cleared.
+    pub fn take_stale(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.stale).into_iter().collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slots_naming_an_address_go_stale_when_a_resource_changes_there() {
+        let mut d = Dependents::default();
+        d.named(0x1000, Some(0x50_0000));
+        d.named(0x1020, Some(0x50_0400));
+        d.named(0x1040, Some(0x60_0000));
+        d.named(0x1060, None);
+        d.changed(0x50_0000, 0x1000);
+        assert_eq!(d.take_stale(), [0x1000, 0x1020]);
+        assert!(d.take_stale().is_empty(), "taken once");
+        d.named(0x1020, Some(0x60_0000));
+        d.changed(0x50_0000, 0x1000);
+        assert_eq!(d.take_stale(), [0x1000], "a slot that names another address now");
+        d.changed(0x60_0000, 1);
+        d.forget(0x1000..0x1040);
+        assert_eq!(d.take_stale(), [0x1040], "a gone heap's slots are forgotten");
+        d.changed(0x50_0000, 0x1000);
+        assert!(d.take_stale().is_empty());
+    }
 
     #[test]
     fn ranges_reuse_and_merge_what_is_freed() {

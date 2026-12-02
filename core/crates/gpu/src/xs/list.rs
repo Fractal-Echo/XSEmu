@@ -77,6 +77,7 @@ impl Recorder {
         }
         match r.stream.take() {
             Some(tx) => {
+                self.device.inner.sync_descriptors();
                 let _ = tx.send(Arc::new(segment));
             }
             None => r.closed.push(Arc::new(segment)),
@@ -120,6 +121,7 @@ impl Recorder {
         }
         match Self::cut(&mut r, &self.device, self.kind) {
             Ok(Some(s)) => {
+                self.device.inner.sync_descriptors();
                 let _ = r.stream.as_ref().expect("checked above").send(Arc::new(s));
             }
             Ok(None) => {}
