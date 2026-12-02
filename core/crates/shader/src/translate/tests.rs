@@ -172,6 +172,25 @@ fn a_64_lane_program_runs_as_two_halves() {
     p.wave = Wave::W64;
     let t = translate(&p).unwrap();
     check("wave64-halves", &t);
+    let code = assemble(vec![
+        Label("loop"),
+        vop(VCmpGtU32, ValuEnc::Vopc, 0, &[Int(16), Vgpr(0)]),
+        vop(VAddNcU32, ValuEnc::Vop2, 0, &[Int(1), Vgpr(0)]),
+        sop2(SAndn2B64, ExecLo, ExecLo, VccLo),
+        Branch(SCbranchExecnz, "loop"),
+        Item::I(sopp(SEndpgm, 0)),
+    ]);
+    let mut p = cs(code, 0);
+    p.wave = Wave::W64;
+    check("wave64-loop", &translate(&p).unwrap());
+}
+
+/// `v_nop` and its kind carry a hash in their fields, modifiers included; they translate to nothing.
+#[test]
+fn an_operand_free_operation_ignores_its_hashed_fields() {
+    let v = Valu { enc: Some(ValuEnc::Vop3), vdst: 0x55, opsel: 0b1010, abs: 3, neg: 5, clamp: true, ..Valu::default() };
+    let p = cs(assemble(vec![Item::I(inst(Op::VNop, Fields::Valu(v))), Item::I(sopp(Op::SEndpgm, 0))]), 0);
+    check("hashed-nop", &translate(&p).unwrap());
 }
 
 /// Every operation in every sample form of the decoder's tests, alone before `s_endpgm`: it is refused or translated,

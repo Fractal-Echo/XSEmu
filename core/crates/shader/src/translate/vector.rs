@@ -10,6 +10,10 @@ use crate::dxil::{BinOp, CastOp, Pred, Value};
 use crate::isa::{Op, Operand, Valu, ValuEnc};
 
 pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
+    if matches!(op, Op::VNop | Op::VPipeflush | Op::VClrexcp) {
+        // The console's compiler stores a hash in their fields; they do nothing.
+        return Ok(());
+    }
     if v.dpp.is_some() {
         return Err(Refusal::Form(op, "DPP"));
     }
