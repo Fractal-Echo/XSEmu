@@ -63,6 +63,7 @@ impl Title {
     /// start-up calls, each after the DLLs it imports from. A DLL that refused to start stays
     /// refused.
     pub fn load_dll(&self, module: &str) -> Result<u64, String> {
+        self.binder.title().host_imports(module).iter().for_each(|m| crate::host::warm(m));
         let _held = self.lock.enter();
         let loaded = self.binder.title().ensure(&self.binder, module);
         self.start_pending();
@@ -158,7 +159,9 @@ impl Title {
 }
 
 /// The title's loader lock, which one thread may take again while it holds it. The host's loader
-/// never takes it, so a host `LoadLibrary` made under it can't wait on a thread that is starting.
+/// never takes it. Host modules a load or lookup needs are loaded before it is taken
+/// ([`crate::host::warm`]), since a host load waits for starting threads, whose thread calls may
+/// run title code that waits for this lock.
 #[derive(Default)]
 struct LoadLock {
     /// The holder and how many times it took the lock.

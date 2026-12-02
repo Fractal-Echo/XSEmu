@@ -15,7 +15,7 @@ use crate::Name;
 /// Loaded host modules by lower-case name; `None` when the host doesn't have one.
 static MODULES: Mutex<Option<HashMap<String, Option<usize>>>> = Mutex::new(None);
 
-fn module(name: &str) -> Option<HMODULE> {
+fn module_handle(name: &str) -> Option<HMODULE> {
     let key = name.to_ascii_lowercase();
     let cached = |key: &str| MODULES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(key).copied();
     let handle = match cached(&key) {
@@ -41,12 +41,20 @@ fn module(name: &str) -> Option<HMODULE> {
     handle.map(|h| HMODULE(h as *mut _))
 }
 
+/// Loads the host module `module` now (never a name the title ships: the caller checks), so a later lookup under
+/// the title's loader lock finds it loaded and makes no host load there.
+pub fn warm(module: &str) {
+    if crate::is_bare_name(module) && crate::source(module, false) == crate::Source::Host {
+        let _ = module_handle(module);
+    }
+}
+
 /// The host's address of `name` in `module`, or `None` when the host doesn't have it.
 pub fn lookup(module_name: &str, name: Name<'_>) -> Option<u64> {
     if !crate::is_bare_name(module_name) {
         return None;
     }
-    let m = module(module_name)?;
+    let m = module_handle(module_name)?;
     let found = match name {
         Name::Name(n) => {
             let c = CString::new(n).ok()?;
