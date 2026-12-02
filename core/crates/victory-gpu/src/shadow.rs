@@ -5289,6 +5289,16 @@ pub(crate) fn live_copies() -> [u64; 2] {
     [LIVE[0].load(Ordering::Relaxed), LIVE[1].load(Ordering::Relaxed)]
 }
 
+/// For the memory census: the snapshot buffers kept for reuse and the bytes
+/// they reserve, and the bytes of the snapshots kept with their copies
+/// (`VICTORY_KEEP_SNAPSHOTS=1`). The pool's lock is taken for the time of a
+/// sum over at most [`snapshots_kept`] buffers, every ten seconds.
+#[cfg(windows)]
+pub(crate) fn snapshot_buffers() -> [u64; 3] {
+    let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    [pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum(), KEPT_BYTES.load(Ordering::Relaxed)]
+}
+
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
 /// buffers kept for reuse and the bytes they reserve.

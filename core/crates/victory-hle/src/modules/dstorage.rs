@@ -911,6 +911,8 @@ fn scheduler() -> Option<&'static Scheduler> {
             _ => victory_gpu::off_the_frames_cores(),
         };
         let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
+        #[cfg(windows)]
+        victory_gpu::census::holder("DirectStorage's spare buffers", || KEPT.load(Ordering::Relaxed));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()

@@ -76,6 +76,10 @@ pub(crate) struct Region {
     /// Write-combined pages (`PAGE_WRITECOMBINE`): what the card's driver maps for upload heaps
     /// and the PC's memory it shares with the card, never the layer's own heap.
     pub(crate) write_combined: bool,
+    /// A guard page (`PAGE_GUARD`): the page below a thread stack's committed part, which commits
+    /// the next page down when the stack grows into it; the census takes an allocation with one
+    /// for a stack.
+    pub(crate) guard: bool,
 }
 
 /// The committed bytes of the address space by owner.
@@ -104,7 +108,7 @@ pub(crate) struct Census {
 const POOL_BLOCK: u64 = 64 << 20;
 
 /// Which of [`Census::by_allocation`]'s sizes `bytes` is.
-fn size_class(bytes: u64) -> usize {
+pub(crate) fn size_class(bytes: u64) -> usize {
     match bytes {
         b if b >= 256 << 20 => 0,
         b if b >= 16 << 20 => 1,
@@ -205,12 +209,14 @@ fn committed_regions() -> Vec<Region> {
             };
             if let Some(kind) = kind {
                 const PAGE_WRITECOMBINE: u32 = 0x400;
+                const PAGE_GUARD: u32 = 0x100;
                 out.push(Region {
                     base: info.BaseAddress as usize,
                     size: info.RegionSize as u64,
                     kind,
                     allocation: info.AllocationBase as usize,
                     write_combined: info.Protect & PAGE_WRITECOMBINE != 0,
+                    guard: info.Protect & PAGE_GUARD != 0,
                 });
             }
         }
@@ -248,23 +254,45 @@ pub(crate) fn system_memory() -> (u64, u64) {
 /// What the process heaps hold: bytes allocated and bytes committed
 /// (the difference is free but kept), and how many heaps.
 fn heaps() -> (u64, u64, usize) {
-    use windows_sys::Win32::System::Memory::{GetProcessHeaps, HEAP_SUMMARY, HeapSummary};
+    let sums = heap_sums();
+    (sums.iter().map(|h| h.allocated).sum(), sums.iter().map(|h| h.committed).sum(), sums.len())
+}
+
+/// One process heap by `HeapSummary`: its handle (the address of its first reservation), whether
+/// it is the process's default heap (`GetProcessHeap`: Rust's allocator, `System`, and the C
+/// runtime's take from it), and its bytes allocated and committed.
+pub(crate) struct HeapSum {
+    pub(crate) handle: usize,
+    pub(crate) default: bool,
+    pub(crate) allocated: u64,
+    pub(crate) committed: u64,
+}
+
+/// Every process heap by `HeapSummary`, which takes each heap's lock for the time of its own
+/// count (no walk over the blocks); for the memory census only.
+pub(crate) fn heap_sums() -> Vec<HeapSum> {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, GetProcessHeaps, HEAP_SUMMARY, HeapSummary};
     // SAFETY: plain queries; the handle array is sized by the first call
     // (and some room for heaps made since).
     unsafe {
+        let default = GetProcessHeap() as usize;
         let n = GetProcessHeaps(0, std::ptr::null_mut()) as usize;
         let mut handles = vec![std::ptr::null_mut(); n + 8];
         let n = (GetProcessHeaps(handles.len() as u32, handles.as_mut_ptr()) as usize).min(handles.len());
-        let (mut allocated, mut committed) = (0u64, 0u64);
-        for &h in &handles[..n] {
-            let mut s: HEAP_SUMMARY = std::mem::zeroed();
-            s.cb = size_of::<HEAP_SUMMARY>() as u32;
-            if HeapSummary(h, 0, &mut s) != 0 {
-                allocated += s.cbAllocated as u64;
-                committed += s.cbCommitted as u64;
-            }
-        }
-        (allocated, committed, n)
+        handles[..n]
+            .iter()
+            .map(|&h| {
+                let mut s: HEAP_SUMMARY = std::mem::zeroed();
+                s.cb = size_of::<HEAP_SUMMARY>() as u32;
+                let ok = HeapSummary(h, 0, &mut s) != 0;
+                HeapSum {
+                    handle: h as usize,
+                    default: h as usize == default,
+                    allocated: if ok { s.cbAllocated as u64 } else { 0 },
+                    committed: if ok { s.cbCommitted as u64 } else { 0 },
+                }
+            })
+            .collect()
     }
 }
 
@@ -483,12 +511,12 @@ mod tests {
     use super::*;
 
     fn region(base: usize, size: u64, kind: Kind) -> Region {
-        Region { base, size, kind, allocation: base, write_combined: false }
+        Region { base, size, kind, allocation: base, write_combined: false, guard: false }
     }
 
     #[test]
     fn host_private_is_sorted_by_the_allocation_it_is_part_of() {
-        let part = |base, allocation, size, write_combined| Region { base, size, kind: Kind::Private, allocation, write_combined };
+        let part = |base, allocation, size, write_combined| Region { base, size, kind: Kind::Private, allocation, write_combined, guard: false };
         let c = tally(
             [
                 part(0x10_0000, 0x10_0000, 200 << 20, false),
@@ -506,7 +534,7 @@ mod tests {
 
     #[test]
     fn write_combined_is_sorted_by_allocation_and_pool_blocks_are_told_apart() {
-        let part = |base, allocation, size, write_combined| Region { base, size, kind: Kind::Private, allocation, write_combined };
+        let part = |base, allocation, size, write_combined| Region { base, size, kind: Kind::Private, allocation, write_combined, guard: false };
         let c = tally(
             [
                 part(0x1000_0000, 0x1000_0000, POOL_BLOCK, true),

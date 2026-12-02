@@ -60,7 +60,9 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    /// Its bytes, in memory or in a file until a pipeline needs them
+    /// ([`container`]).
+    container: Arc<container::Container>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -86,8 +88,10 @@ impl std::fmt::Debug for Shader {
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
-/// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// For the memory lines: containers kept and the bytes of theirs in memory
+/// (with `VICTORY_CONTAINERS_LEAN`, the others are in a file:
+/// [`container::spilled`]), translations kept and the bytes of their host
+/// code. None of them is ever let go.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table and the pipeline library keep in memory:
@@ -118,11 +122,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .entry(*full.as_bytes())
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: container::Container::new(stage, bytes, *full.as_bytes()),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
@@ -171,7 +174,7 @@ impl Shader {
                 // Time spent here is part of a slow pipeline's time
                 // (`slow-pipelines.txt`); this tells it from the driver's.
                 let began = std::time::Instant::now();
-                let done = translate(&self.container, self.masked);
+                let done = translate(self.container.bytes(), self.masked);
                 let ms = began.elapsed().as_millis() as u64;
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -179,7 +182,7 @@ impl Shader {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), self.container.bytes());
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
@@ -191,7 +194,7 @@ impl Shader {
                 if let Ok(t) = &done
                     && t.host.root_uavs.contains(&victory_shader::emit::SLOT_PAIR_MISSES)
                 {
-                    crate::pairmiss::name(&self.container, &self.hash);
+                    crate::pairmiss::name(self.container.bytes(), &self.hash);
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -231,7 +234,7 @@ impl Shader {
                 Arc::new(Shader {
                     stage: self.stage,
                     hash: format!("{}-mask", self.hash),
-                    container: self.container.clone(),
+                    container: self.container.for_twin(),
                     ambient: None,
                     mirror: self.mirror,
                     translated: OnceLock::new(),
@@ -245,7 +248,7 @@ impl Shader {
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
-        let c = Container::parse(&self.container).ok()?;
+        let c = Container::parse(self.container.bytes()).ok()?;
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
         victory_shader::native_programs(part.data).ok()
     }
@@ -356,7 +359,7 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
+    let Ok(c) = Container::parse(shader.container.bytes()) else {
         return false;
     };
     c.part(FourCC::DXIL)
@@ -1252,6 +1255,7 @@ const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::PIPELI
 
 #[cfg(windows)]
 pub(crate) mod blacklist;
+pub(crate) mod container;
 #[cfg(windows)]
 pub(crate) mod cost;
 #[cfg(windows)]
@@ -1430,7 +1434,7 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.clone()))
+            .map(|s| (s.stage, s.container.bytes().to_vec()))
             .collect()
     }
 
@@ -1699,7 +1703,7 @@ mod safety_tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.clone()))
+            .map(|s| (s.stage, s.container.bytes().to_vec()))
             .collect()
     }
 

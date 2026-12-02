@@ -86,16 +86,20 @@ impl Book {
         let mut entry = id.to_vec();
         entry.push(shaders.len() as u8);
         for s in shaders {
-            let hash = *blake3::hash(&s.container).as_bytes();
+            let hash = *s.container.full();
             let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
             entry.push(stage);
             entry.extend(hash);
-            if self.shaders.insert(hash) {
+            // A container that could not be read back from its file (`super::container`)
+            // is not written: the book's pipelines that name it are not read.
+            let bytes = if self.shaders.contains(&hash) { None } else { Some(s.container.copy()) };
+            if let Some(bytes) = bytes.filter(|b| b.len() == s.container.len()) {
+                self.shaders.insert(hash);
                 let new = &mut self.new[0];
                 new.push(stage);
                 new.extend(hash);
-                new.extend((s.container.len() as u32).to_le_bytes());
-                new.extend(&s.container);
+                new.extend((bytes.len() as u32).to_le_bytes());
+                new.extend(bytes.iter());
             }
         }
         entry.push(u8::from(state.is_some()));
@@ -854,9 +858,9 @@ mod tests {
         book.note([3; 16], &[], None);
         assert!(book.take().is_none());
         let mut shader = vec![1u8];
-        shader.extend(blake3::hash(&a.container).as_bytes());
+        shader.extend(blake3::hash(a.container.bytes()).as_bytes());
         shader.extend((a.container.len() as u32).to_le_bytes());
-        shader.extend(&a.container);
+        shader.extend(a.container.bytes());
         std::fs::write(dir.join(SHADERS), &shader).unwrap();
         let mut entry = 17u32.to_le_bytes().to_vec();
         entry.extend([1; 16]);
@@ -868,7 +872,7 @@ mod tests {
         let (_, new, added) = book.take().expect("one new pipeline");
         assert_eq!(added, 1);
         assert_eq!(new[0].len(), 37 + b.container.len());
-        assert_eq!(&new[0][1..33], blake3::hash(&b.container).as_bytes());
+        assert_eq!(&new[0][1..33], blake3::hash(b.container.bytes()).as_bytes());
         assert_eq!(&new[1][4..20], &[2; 16]);
         assert_eq!(&new[1][new[1].len() - 3..], &[1, 7, 8]);
         let _ = std::fs::remove_dir_all(&dir);

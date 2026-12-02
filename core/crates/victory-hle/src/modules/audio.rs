@@ -1179,6 +1179,8 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
 }
 
 pub(crate) fn module() -> HleModule {
+    #[cfg(windows)]
+    victory_gpu::census::holder("the APU heap's blocks", || lock(&HEAP).blocks.values().map(|b| b.layout.size() as u64).sum());
     HleModule {
         name: "audio",
         dlls: &["acphal.dll"],

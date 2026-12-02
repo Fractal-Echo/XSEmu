@@ -41,6 +41,7 @@ Read once, at the first host texture.
 | `VICTORY_VRAM_HIGH_PCT` (90) | Where a pass starts, as a whole percent of the card's budget. Also the share above which an allocation is not made on the card when the card cannot take it. |
 | `VICTORY_VRAM_LOW_PCT` | Where a pass stops: 85 for the once-a-second pass, 80 for the pass an allocation asks for. A value that is not 1 to 100, or a low that is not below the high, is refused and the defaults are used. |
 | `VICTORY_VRAM_BUDGET_MB` | Caps the budget both measure against, as before (it was already read by `Host::video_memory`). |
+| `VICTORY_CONTAINERS_LEAN` (on; `=0` off; read once, at the first shader container) | Writes each shader container that is not a compute program's to a temporary file at creation (deleted when the process ends) and keeps only its hash, length and place in the file. The first pipeline that needs it reads it back, checked against the hash, and keeps it in memory. Run 81 kept 19,126 containers (188 MB) and translated 2,704 of them. Compute programs' containers stay in memory, because every creation of their pipelines reads them again. `=0` keeps every container in memory, as before. |
 | `VICTORY_SLOT_EVICT_FOR_ROOM` (on in `victory play`; `--set VICTORY_SLOT_EVICT_FOR_ROOM=0` off; needs `VICTORY_SLOT_EVICT=1`) | While the texture pass holds textures back for room, frees about as many bytes of textures as it held back (at most `VICTORY_SLOT_EVICT_MB` a sweep), even when the card is under slot eviction's own 85% line. Without it, eviction waited for that line, which leaves out what is kept for render targets and buffer copies, so it never started while the pass refused textures. It frees only textures no shader marked and no draw's table showed for `VICTORY_SLOT_EVICT_FOR_ROOM_IDLE_MS` (10,000), the biggest first, and a texture that came back is not freed again for `VICTORY_SLOT_EVICT_FOR_ROOM_PROTECT_MS` (180,000). The 5 s line `textures let go for textures held back for room` reports what it asked for and freed. |
 
 ## The PC's own memory: the ladder
@@ -95,7 +96,7 @@ Every line a run needs is already in its log; these are this module's:
 
 Off by default. When it is unset, nothing is registered, walked or logged. Under `victory play` it
 needs `--set VICTORY_MEMORY_CENSUS=1`, because the launcher clears other `VICTORY_` variables. Every
-10 s it adds three lines:
+10 s it adds four lines:
 
 - `memory census, PC:` — the process's committed and resident bytes, the PC's commit and its limit,
   then every committed region of the address space by owner, as MB committed / MB in memory. The
@@ -112,6 +113,12 @@ needs `--set VICTORY_MEMORY_CENSUS=1`, because the launcher clears other `VICTOR
 - `memory census, card:` — the card's own memory and the PC's memory shared with it, as the system
   counts them, beside the named objects and our pools' blocks. The rest is the driver's, plus
   objects nobody names.
+- `memory census, other private:` — the PC line's other private memory at host addresses, split
+  without walking any heap's blocks: thread stacks (allocations with a guard page), each process
+  heap's own count from `HeapSummary` (the default heap, which Rust's allocator and the C runtime
+  use, apart from the others, the driver's among them), what our counters say we hold in the
+  default heap (shader containers in memory and in their file, translated shaders, snapshot
+  buffers, DirectStorage's spare buffers, the APU heap), and the rest by allocation size.
 
 `VICTORY_RAM_TRIM` and `VICTORY_WORKING_SET_TRIM_S` were removed. Neither could tell a page in use
 from one that was not: in the PC run of `1369b913` the working set went from 1,638 MB to 146 MB,

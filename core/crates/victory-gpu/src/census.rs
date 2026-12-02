@@ -1,6 +1,6 @@
 //! `VICTORY_MEMORY_CENSUS=1` (off by default; unset, nothing is
 //! registered, walked or logged): where the process's memory and the card's
-//! go, by class, every ten seconds, in three lines.
+//! go, by class, every ten seconds, in four lines.
 //!
 //! - `memory census, PC:` the address space by owner, committed and in
 //!   memory. The walk is `crate::procmem`'s; what is in memory comes from
@@ -20,6 +20,14 @@
 //!   the PC's memory shared with it, beside what the named objects and our
 //!   pools' blocks hold there; the rest is the driver's (pipelines, view
 //!   heaps, command memory, the swap chain) and objects nobody names.
+//! - `memory census, other private:` the PC line's "other private at host
+//!   addresses" (4.8 GB in run 81, which nothing named) split by what can be
+//!   told of it without a walk over the heaps' blocks: thread stacks (the
+//!   allocations with a guard page), each process heap's own count
+//!   (`HeapSummary`: the default heap, which Rust's allocator and the C
+//!   runtime take from, apart from the others, the driver's among them), what
+//!   our own counters say we hold in the default heap ([`holder`] adds the
+//!   title layer's), and the rest by the size of its allocations.
 //!
 //! An object is followed to its end by a small COM object of ours set as its
 //! private data (`SetPrivateDataInterface`), which the runtime lets go when
@@ -153,6 +161,49 @@ pub(crate) fn file_of(name: Option<&str>) -> File {
         Some(n) if n.eq_ignore_ascii_case("host-pipelines.bin") => File::Library,
         Some(_) => File::Other,
     }
+}
+
+/// The census's "other private at host addresses" ([`Place::OtherPrivate`]) by what the walk
+/// tells of it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Other {
+    pub(crate) bytes: u64,
+    /// Thread stacks: allocations with a guard page, and their committed bytes. A stack
+    /// committed whole (no guard page left) is in the rest.
+    pub(crate) stacks: (u64, u64),
+    /// Bytes of the allocations a process heap begins (a heap's handle is the address of its first
+    /// reservation). Its later segments and the blocks it gives the system's own allocations
+    /// for (large ones) lie elsewhere, so this is less than the heaps hold.
+    pub(crate) at_heaps: u64,
+    /// The rest by the size of the allocation they are part of (`crate::procmem`'s classes:
+    /// 256 MiB and more, 16 to 256 MiB, 1 to 16 MiB, under 1 MiB): bytes, and how many.
+    pub(crate) rest: [(u64, u64); 4],
+}
+
+/// Splits the committed `regions` of the other private at host addresses; `heaps` are the
+/// process heaps' handles.
+pub(crate) fn other(regions: impl IntoIterator<Item = crate::procmem::Region>, heaps: &[usize]) -> Other {
+    let mut allocations: std::collections::HashMap<usize, (u64, bool)> = std::collections::HashMap::new();
+    let mut o = Other::default();
+    for r in regions {
+        o.bytes += r.size;
+        let a = allocations.entry(r.allocation).or_default();
+        a.0 += r.size;
+        a.1 |= r.guard;
+    }
+    for (base, (bytes, guard)) in allocations {
+        if guard {
+            o.stacks.0 += 1;
+            o.stacks.1 += bytes;
+        } else if heaps.contains(&base) {
+            o.at_heaps += bytes;
+        } else {
+            let class = &mut o.rest[crate::procmem::size_class(bytes)];
+            class.0 += bytes;
+            class.1 += 1;
+        }
+    }
+    o
 }
 
 /// The owners of the PC's memory in the census, in the order of the line.
@@ -293,6 +344,21 @@ mod live {
     /// The ranges told of: start, (bytes, owner, number).
     static OWNERS: Mutex<BTreeMap<usize, (usize, Owner, u64)>> = Mutex::new(BTreeMap::new());
     static NUMBER: AtomicU64 = AtomicU64::new(1);
+    /// What other crates hold in the PC's memory, asked at each census ([`holder`]).
+    static HOLDERS: Mutex<Vec<(&'static str, fn() -> u64)>> = Mutex::new(Vec::new());
+
+    /// Tells the census of a holder of memory outside this crate (DirectStorage's spare buffers,
+    /// the APU heap): `bytes` is asked on the census's thread at each census, so it may take the
+    /// holder's lock. Nothing is kept without the census; a name told again is kept once.
+    pub fn holder(name: &'static str, bytes: fn() -> u64) {
+        if !recording() {
+            return;
+        }
+        let mut holders = HOLDERS.lock().unwrap_or_else(|e| e.into_inner());
+        if !holders.iter().any(|&(n, _)| n == name) {
+            holders.push((name, bytes));
+        }
+    }
 
     fn add(class: String, segment: Segment, bytes: u64) -> usize {
         let mut objects = OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -559,6 +625,74 @@ mod live {
         out
     }
 
+    /// The `memory census, other private:` line, over the census's regions of the other private
+    /// at host addresses (`others`).
+    fn log_other(n: u64, others: Vec<crate::procmem::Region>) {
+        let mb = |b: u64| b >> 20;
+        let heaps = crate::procmem::heap_sums();
+        let handles: Vec<usize> = heaps.iter().map(|h| h.handle).collect();
+        let o = other(others, &handles);
+        let sum = |default: bool| {
+            heaps.iter().filter(|h| h.default == default).fold((0u64, 0u64, 0u64), |(n, c, a), h| (n + 1, c + h.committed, a + h.allocated))
+        };
+        let (_, default_committed, default_allocated) = sum(true);
+        let (others_n, others_committed, others_allocated) = sum(false);
+        let [shaders, shader_bytes, translated, translated_bytes, ..] = crate::pipeline::kept();
+        let [spilled, spilled_bytes, read_back] = crate::pipeline::container::spilled();
+        let [pool, pool_bytes, kept_snapshots] = crate::shadow::snapshot_buffers();
+        let holders: Vec<String> = HOLDERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .into_iter()
+            .map(|(name, bytes)| format!(", {name} {} MB", mb(bytes())))
+            .collect();
+        let rest = o.bytes.saturating_sub(o.stacks.1 + default_committed + others_committed);
+        tracing::info!(
+            n,
+            "memory census, other private (VICTORY_MEMORY_CENSUS=1): at host addresses {} MB committed | thread stacks {} \
+             ({} MB) | the process heaps {}, by their own count: the default heap {} MB committed, {} MB allocated \
+             (Rust's allocator, the C runtime), the other {} {} MB committed, {} MB allocated (the driver's, the \
+             system's); {} MB of the bucket lie in the heaps' first reservations | held by us, in the default heap: \
+             shader containers {} ({} MB in memory), {} in their file ({} MB, {} read back), translated shaders {} ({} \
+             MB), snapshot buffers kept for reuse {} ({} MB), snapshots kept with their copies {} MB{} | the rest {} MB \
+             (the bucket less the stacks and the heaps' committed bytes: the driver's and our own allocations from the \
+             system, and the heaps' large blocks if their count leaves them out); outside the stacks and the heaps' \
+             first reservations, by allocation: {} MB in {} of 256 MB or more, {} MB in {} of 16 to 256 MB, {} MB in {} \
+             of 1 to 16 MB, {} MB in {} smaller",
+            mb(o.bytes),
+            o.stacks.0,
+            mb(o.stacks.1),
+            heaps.len(),
+            mb(default_committed),
+            mb(default_allocated),
+            others_n,
+            mb(others_committed),
+            mb(others_allocated),
+            mb(o.at_heaps),
+            shaders,
+            mb(shader_bytes),
+            spilled,
+            mb(spilled_bytes),
+            read_back,
+            translated,
+            mb(translated_bytes),
+            pool,
+            mb(pool_bytes),
+            mb(kept_snapshots),
+            holders.concat(),
+            mb(rest),
+            mb(o.rest[0].0),
+            o.rest[0].1,
+            mb(o.rest[1].0),
+            o.rest[1].1,
+            mb(o.rest[2].0),
+            o.rest[2].1,
+            mb(o.rest[3].0),
+            o.rest[3].1,
+        );
+    }
+
     /// Makes and logs a census over the committed `regions` (`crate::procmem`'s walk).
     pub(crate) fn log(regions: &[crate::procmem::Region]) {
         static N: AtomicU64 = AtomicU64::new(0);
@@ -571,6 +705,7 @@ mod live {
         let mut table = [(0u64, 0u64); PLACES.len()];
         let mut pages = Vec::new();
         let mut spans = Vec::new();
+        let mut others = Vec::new();
         for r in regions {
             let title = r.base < crate::procmem::HOST;
             let file = if r.kind == crate::procmem::Kind::Mapped && !title {
@@ -583,6 +718,9 @@ mod live {
             };
             let owner = owner_of(&owners, r.base, r.size);
             let at = place(r.kind, title, r.write_combined, owner, file);
+            if at == Place::OtherPrivate {
+                others.push(*r);
+            }
             let i = PLACES.iter().position(|&(p, _)| p == at).unwrap_or(0);
             let first = pages.len();
             pages.extend(sampled_pages(r.base, r.size, stride));
@@ -627,6 +765,7 @@ mod live {
             pages.len(),
             walked
         );
+        log_other(n, others);
         let rows: Vec<(Segment, Row)> = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(Vec::new, |o| o.rows.clone());
         let of = |s: Segment| -> Vec<Row> { rows.iter().filter(|(x, _)| *x == s).map(|(_, r)| r.clone()).collect() };
         let (card_list, card_n, card_bytes) = listed(&of(Segment::Card));
@@ -687,13 +826,49 @@ mod live {
 #[cfg(windows)]
 pub(crate) use live::{due, log, named, placed};
 #[cfg(windows)]
-pub use live::{title_pages, title_range, title_section, title_view};
+pub use live::{holder, title_pages, title_range, title_section, title_view};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::procmem::Kind;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn other_private_census_tells_stacks_and_heaps_from_the_rest() {
+        let part = |base, allocation, size, guard| crate::procmem::Region {
+            base,
+            size,
+            kind: Kind::Private,
+            allocation,
+            write_combined: false,
+            guard,
+        };
+        let o = other(
+            [
+                // A stack: its guard page and its committed part, one allocation.
+                part(0x10_0000, 0x10_0000, 4096, true),
+                part(0x10_1000, 0x10_0000, 64 << 10, false),
+                part(0x20_0000, 0x20_0000, 8 << 10, true),
+                // A heap's first reservation, in two regions.
+                part(0x40_0000, 0x40_0000, 1 << 20, false),
+                part(0x50_0000, 0x40_0000, 3 << 20, false),
+                // The rest: one of 32 MiB, one of 2 MiB.
+                part(0x100_0000, 0x100_0000, 32 << 20, false),
+                part(0x400_0000, 0x400_0000, 2 << 20, false),
+            ],
+            &[0x40_0000, 0x900_0000],
+        );
+        assert_eq!(o.stacks, (2, 4096 + (64 << 10) + (8 << 10)));
+        assert_eq!(o.at_heaps, 4 << 20);
+        assert_eq!(o.rest, [(0, 0), (32 << 20, 1), (2 << 20, 1), (0, 0)]);
+        assert_eq!(o.bytes, o.stacks.1 + o.at_heaps + (34 << 20), "every byte lands in one part");
+    }
+
+    #[test]
+    fn other_private_census_of_nothing_is_empty() {
+        assert_eq!(other([], &[1]), Other::default());
+    }
 
     #[test]
     fn numbers_in_a_name_are_one_class() {
