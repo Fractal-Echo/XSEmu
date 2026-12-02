@@ -76,9 +76,10 @@ unsafe impl Send for Pools {}
 unsafe impl Sync for Pools {}
 
 /// One stretch of a console list: a host list, recording or closed. It goes back to its pool on
-/// drop.
+/// drop, closed; a list that won't close is let go instead.
 pub struct Segment {
     list: Option<ID3D12GraphicsCommandList>,
+    recording: bool,
     kind: Kind,
     device: ComPtr<Device>,
 }
@@ -101,16 +102,30 @@ impl Segment {
             // SAFETY: a valid device and an allocator of this type; the list starts recording.
             None => unsafe { device.inner.gpu.device.CreateCommandList(0, kind.host(), allocator, None)? },
         };
-        Ok(Segment { list: Some(list), kind, device: device.clone() })
+        Ok(Segment { list: Some(list), recording: true, kind, device: device.clone() })
+    }
+
+    /// Ends recording.
+    pub fn close(&mut self) -> windows::core::Result<()> {
+        self.recording = false;
+        // SAFETY: the segment's host list, recording until now.
+        let r = unsafe { self.list().Close() };
+        if r.is_err() {
+            self.list = None;
+        }
+        r
     }
 
     pub fn list(&self) -> &ID3D12GraphicsCommandList {
-        self.list.as_ref().expect("a segment holds its list until dropped")
+        self.list.as_ref().expect("a segment holds its list until dropped or failed to close")
     }
 }
 
 impl Drop for Segment {
     fn drop(&mut self) {
+        if self.recording && self.list.is_some() && self.close().is_err() {
+            return;
+        }
         if let Some(l) = self.list.take() {
             self.device.inner.lists.free[self.kind as usize].lock().unwrap_or_else(|e| e.into_inner()).push(l);
         }
