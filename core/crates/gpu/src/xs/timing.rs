@@ -4,9 +4,7 @@
 //! has passed it, on a later submit, so nothing waits on the GPU to measure it. A submit that
 //! finds its slot still in flight goes untimed.
 
-use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::System::Threading::CreateEventW;
 use windows::core::Interface;
 use xsemu_telemetry::gpu::QueueBook;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
@@ -34,6 +32,8 @@ pub struct Timer {
     book: QueueBook,
     _heap: ID3D12QueryHeap,
     _allocator: ID3D12CommandAllocator,
+    /// The host queue, kept with the rest when its work never finishes.
+    queue: ID3D12CommandQueue,
     _charge: Charge,
 }
 
@@ -97,6 +97,7 @@ impl Timer {
                 book: QueueBook::register(name),
                 _heap: heap,
                 _allocator: allocator,
+                queue: queue.clone(),
                 _charge: charge(Owner::GpuStaging, Domain::Ram, bytes),
             }))
         }
@@ -145,15 +146,26 @@ impl Timer {
     }
 }
 
+/// How long a released queue's timer waits for its last timed submit before giving up on it.
+const RETIRE: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl Drop for Timer {
     /// The timer's lists, query heap and readback buffer stay until the GPU has run the last
-    /// submit that used them.
+    /// submit that used them. A queue stalled for good (a wait on a fence nobody signals) keeps
+    /// them, and the host queue, forever instead of blocking its release.
     fn drop(&mut self) {
-        // SAFETY: a valid fence; an unnamed auto-reset event for the wait.
-        if let Ok(event) = unsafe { CreateEventW(None, false, false, None) } {
-            let _ = d3d::wait(&self.fence, self.value, event);
-            // SAFETY: our own event.
-            let _ = unsafe { CloseHandle(event) };
+        let start = std::time::Instant::now();
+        // SAFETY: a valid fence.
+        while unsafe { self.fence.GetCompletedValue() } < self.value {
+            if start.elapsed() >= RETIRE {
+                eprintln!("xsemu-core: d3d12_xs: a released queue's GPU work hasn't finished; its timer's objects are kept");
+                for s in &self.slots {
+                    std::mem::forget((s.begin.clone(), s.end.clone()));
+                }
+                std::mem::forget((self.readback.clone(), self._heap.clone(), self._allocator.clone(), self.queue.clone()));
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         // SAFETY: unmapping the buffer this timer mapped.
         unsafe { self.readback.Unmap(0, None) };
