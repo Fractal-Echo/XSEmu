@@ -264,7 +264,7 @@ impl TextureDescriptor {
             depth: bits(d[4], 0, 13),
             base_array: bits(d[4], 16, 13),
             max_mip: bits(d[5], 4, 4),
-            uav_3d: bits(d[5], 0, 4) != 0,
+            uav_3d: bits(d[5], 0, 4) == 1,
         })
     }
 
@@ -529,6 +529,9 @@ mod tests {
             assert_eq!(TextureDescriptor::decode(&t.encode()), Some(t), "{t:?}");
             assert_eq!(TextureDescriptor::plausible(&t.encode()), Some(t), "{t:?}");
         }
+        let mut other_pitch = TextureDescriptor { kind: ImageType::D3, width: 64, height: 64, depth: 7, max_mip: 6, ..texture() }.encode();
+        other_pitch[5] |= 2;
+        assert!(!TextureDescriptor::decode(&other_pitch).unwrap().uav_3d, "only ARRAY_PITCH 1 is the write mode");
         for kind in 8..16 {
             assert_eq!(ImageType::from_bits(kind).map(|k| k as u32), Some(kind));
         }
