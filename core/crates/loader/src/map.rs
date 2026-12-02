@@ -1,6 +1,8 @@
 //! Mapping a title into this process on Windows: the image at its own base (anywhere else only if it
 //! can be relocated), laid out and bound by [`crate::load`], each section given its protection, and
 //! its unwind table registered so exceptions and stack walks work through title code. Nothing runs.
+//! The unwind table is registered last, so a mapping that fails never leaves it pointing at freed
+//! memory.
 
 use xsemu_memory::{Protect, Region};
 use xsemu_telemetry::Owner;
@@ -66,6 +68,15 @@ pub fn map(pe: &Pe, file: &[u8], resolver: &dyn Resolver) -> Result<Mapped, Erro
     // SAFETY: the whole region was just committed read-write and nothing else refers to it.
     let loaded = crate::load(pe, file, unsafe { region.bytes_mut() }, base, resolver)?;
 
+    let protect = |offset: u32, len: u32, p: Protect| region.protect(offset as usize, len as usize, p).map_err(os("protecting the image"));
+    protect(0, pe.size_of_headers.max(1), Protect::Read)?;
+    for s in &pe.sections {
+        if s.span() != 0 {
+            protect(s.virtual_address, s.span(), section_protect(s))?;
+        }
+    }
+    // SAFETY: flushes this process's instruction cache over the image just written.
+    unsafe { FlushInstructionCache(GetCurrentProcess(), Some(base as *const _), size) }.map_err(|e| Error::Os(e.to_string()))?;
     let mut table = None;
     let mut unwind_entries = 0;
     if let Some((rva, len)) = pe.dir(Dir::Exception) {
@@ -83,16 +94,6 @@ pub fn map(pe: &Pe, file: &[u8], resolver: &dyn Resolver) -> Result<Mapped, Erro
             return Err(Error::Os("registering the unwind table failed".into()));
         }
     }
-
-    let protect = |offset: u32, len: u32, p: Protect| region.protect(offset as usize, len as usize, p).map_err(os("protecting the image"));
-    protect(0, pe.size_of_headers.max(1), Protect::Read)?;
-    for s in &pe.sections {
-        if s.span() != 0 {
-            protect(s.virtual_address, s.span(), section_protect(s))?;
-        }
-    }
-    // SAFETY: flushes this process's instruction cache over the image just written.
-    unsafe { FlushInstructionCache(GetCurrentProcess(), Some(base as *const _), size) }.map_err(|e| Error::Os(e.to_string()))?;
     Ok(Mapped { loaded, at_preferred_base, unwind_entries, table, region })
 }
 
