@@ -10,6 +10,12 @@
 //! The frame decoder follows FFmpeg's `wmaprodec.c` (LGPL-2.1-or-later, used
 //! under GPL-3.0-or-later) restricted to what XMA needs: at most two
 //! channels, four subframe sizes (512 down to 128), no LFE channel.
+//!
+//! Ported from VIctory-NVIDIA's `crates/victory-formats/src/xma.rs` at tag
+//! `v2026.11.29.04` (GPL-3.0). Changed for XSEmu on 2026-12-02: moved into the
+//! audio crate, the tests' environment variables renamed (`XSEMU_XMA_*`), and
+//! the reference test checked against FFmpeg's XMA2 decode of `xma2encode`
+//! output (99 dB mono, 106 dB stereo).
 
 #[rustfmt::skip]
 mod tables;

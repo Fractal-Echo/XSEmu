@@ -537,3 +537,11 @@ The console's DirectStorage is its own API (`xcrdapi.dll`, `dstorage_xs.h`), not
 Contained runs 29 to 32 go past `DStorageGetFactory`: the title opens 12 files through the Core's DirectStorage and makes no queue before the next stop, `d3d12_xs` `ID3D12Device::GetCustomHeapProperties` (slot 26), about 5 s in.
 
 Still to come: BCPack, swizzling and physical pages when a title asks for them, GPU-only destinations through the GPU module, IoRing measured against overlapped reads, and the PC's DirectStorage.
+
+## 17. Phase 7 as built so far: audio
+
+The console's audio is hardware the title drives through console modules: `acphal` (the APU heap with its 32-bit device addresses, SHAPE contexts and the audio coprocessor's command and message queues), `xapu` (Opus decoding and rate conversion) and `chad` (the DSP's convolution). The Core does their work in software, in `core/crates/audio`, on its own audio threads.
+
+XMA2, the codec SHAPE decodes, comes first (`audio::xma`): packets and frames walked the way the hardware walks them, and the WMA Pro frame decoder, FFmpeg's as VIctory-NVIDIA ported it to Rust. Checked against FFmpeg's own decode of `xma2encode` output at 99 dB (mono) and 106 dB (stereo) SNR; a 512-sample frame decodes in about 14 µs.
+
+Still to come: the APU heap, SHAPE contexts and the coprocessor; the SHAPE units and output through WASAPI (`audio.output`); Opus; the DSP.

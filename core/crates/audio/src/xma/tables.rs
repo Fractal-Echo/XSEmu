@@ -2,6 +2,9 @@
 //! converted from FFmpeg's `libavcodec/wmaprodata.h` (LGPL-2.1-or-later,
 //! used here under GPL-3.0-or-later as that licence allows). Pairs are
 //! (symbol, code length) in canonical code order.
+//!
+//! Taken from VIctory-NVIDIA's `crates/victory-formats/src/xma/tables.rs` at tag
+//! `v2026.11.29.04` (GPL-3.0), unchanged, on 2026-12-02.
 
 pub(super) const CRITICAL_FREQ: [u16; 28] = [
     100, 200, 300, 400, 510, 630, 770, 920,
