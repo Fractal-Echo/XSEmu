@@ -65,23 +65,29 @@ fn logic(cx: &mut Ctx<'_, '_>, stem: &str, a: Value, b: Value) -> Option<Value> 
 }
 
 /// `(x >> offset) & ((1 << width) - 1)`, sign-extended from the field's top bit when `signed` (width 0 gives 0), at the
-/// width of `x`.
+/// width of `x`. A signed field that reaches past the register's top is `x >> offset`, arithmetic.
 pub(super) fn bfe(cx: &mut Ctx<'_, '_>, x: Value, offset: Value, width: Value, signed: bool) -> Value {
     let wide = cx.b.type_of(x) != cx.t.i32;
     let k = |cx: &mut Ctx<'_, '_>, v: i64| if wide { cx.i64(v) } else { cx.i32(v) };
     let bits = if wide { 64 } else { 32 };
-    let shifted = cx.b.bin(BinOp::LShr, x, offset);
     let zero = k(cx, 0);
     let is_zero = cx.b.cmp(Pred::IEq, width, zero);
     if signed {
         let total = k(cx, bits);
-        let up = cx.b.bin(BinOp::Sub, total, width);
         let mask = k(cx, bits - 1);
+        let end = cx.b.bin(BinOp::Add, offset, width);
+        let past = cx.b.cmp(Pred::IUge, end, total);
+        let up = cx.b.bin(BinOp::Sub, total, end);
         let up = cx.b.bin(BinOp::And, up, mask);
-        let l = cx.b.bin(BinOp::Shl, shifted, up);
-        let r = cx.b.bin(BinOp::AShr, l, up);
+        let down = cx.b.bin(BinOp::Sub, total, width);
+        let down = cx.b.bin(BinOp::And, down, mask);
+        let l = cx.b.bin(BinOp::Shl, x, up);
+        let inside = cx.b.bin(BinOp::AShr, l, down);
+        let beyond = cx.b.bin(BinOp::AShr, x, offset);
+        let r = cx.b.select(past, beyond, inside);
         cx.b.select(is_zero, zero, r)
     } else {
+        let shifted = cx.b.bin(BinOp::LShr, x, offset);
         let one = k(cx, 1);
         let m = cx.b.bin(BinOp::Shl, one, width);
         let m = cx.b.bin(BinOp::Sub, m, one);
@@ -364,12 +370,8 @@ fn sop1(cx: &mut Ctx<'_, '_>, name: &str, sdst: Operand, src0: Operand) -> Resul
         "flbit_i32_b32" | "flbit_i32" => {
             // The count of leading zeros (or of leading sign bits for flbit_i32); -1 when there's no such bit.
             let (code, v) = if stem == "flbit_i32" { (34, a) } else { (33, a) };
-            let hi = cx.op_call("dx.op.unaryBits.i32", code, cx.t.i32, &[cx.t.i32], super::RN, &[v]);
-            let minus = cx.i32(-1);
-            let none = cx.b.cmp(Pred::IEq, hi, minus);
-            let k31 = cx.i32(31);
-            let lz = cx.b.bin(BinOp::Sub, k31, hi);
-            (cx.b.select(none, minus, lz), None)
+            // DXIL's FirstbitHi and FirstbitSHi count from the top, and give -1 for no such bit, as the console does.
+            (cx.op_call("dx.op.unaryBits.i32", code, cx.t.i32, &[cx.t.i32], super::RN, &[v]), None)
         }
         "sext_i32_i8" | "sext_i32_i16" => {
             let k = cx.i32(if stem == "sext_i32_i8" { 24 } else { 16 });

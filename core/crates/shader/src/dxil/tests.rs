@@ -351,23 +351,29 @@ fn hash_is_the_bitcode_md5() {
     assert_eq!(part(&cs, b"HASH")[4..], md5::md5(&dxil[24..]));
 }
 
-/// Runs DXC's validator (`XSEMU_DXV`) over a container: `None` when it isn't set up, else its verdict and output.
-/// `XSEMU_DXIL_KEEP` names a folder that keeps every container validated.
+/// Runs DXC's validator (`XSEMU_DXV`) over a container: `None` when it isn't set, else its verdict and output; a
+/// validator that can't be run is a failed verdict. `XSEMU_DXIL_KEEP` names a folder that keeps every container validated.
 pub(crate) fn dxv(name: &str, bytes: &[u8]) -> Option<Result<(), String>> {
     let dxv = std::env::var_os("XSEMU_DXV")?;
-    let dir = match std::env::var_os("XSEMU_DXIL_KEEP") {
+    Some(run_dxv(&dxv, name, bytes))
+}
+
+fn run_dxv(dxv: &std::ffi::OsStr, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let keep = std::env::var_os("XSEMU_DXIL_KEEP");
+    let dir = match &keep {
         Some(keep) => std::path::PathBuf::from(keep),
         None => std::env::temp_dir().join(format!("xsemu-dxil-{}", std::process::id())),
     };
-    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(format!("{name}.dxil"));
-    std::fs::write(&path, bytes).ok()?;
-    let out = std::process::Command::new(&dxv).arg(&path).output().ok()?;
-    if std::env::var_os("XSEMU_DXIL_KEEP").is_none() {
+    std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let out = std::process::Command::new(dxv).arg(&path).output();
+    if keep.is_none() {
         std::fs::remove_file(&path).ok();
     }
+    let out = out.map_err(|e| format!("{}: {e}", dxv.to_string_lossy()))?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-    Some(if out.status.success() && text.contains("Validation succeeded") { Ok(()) } else { Err(text) })
+    if out.status.success() && text.contains("Validation succeeded") { Ok(()) } else { Err(text) }
 }
 
 /// With `XSEMU_DXV` naming DXC's validator (`dxv`), each shader must pass it. Elsewhere this prints SKIPPED.

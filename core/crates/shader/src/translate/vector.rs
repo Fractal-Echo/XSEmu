@@ -2,8 +2,7 @@
 //! where EXEC enables it; lane masks are ballots of a per-lane bit and EXEC. DPP, SDWA, 16-bit halves (`opsel`) and
 //! most 16-bit operations are refused for now.
 //!
-//! Where the host has no exact equivalent the nearest is used: `v_fma_f32` is DXIL's `FMad` (the driver may fuse it),
-//! and the packed half conversions round to nearest even, where `v_cvt_pkrtz_f16_f32` truncates.
+//! Where the host has no exact equivalent the nearest is used: `v_fma_f32` is DXIL's `FMad` (the driver may fuse it).
 
 use super::scalar::{bfe, compare};
 use super::{Ctx, EXEC, RN, Refusal, Result, Slot, VGPR};
@@ -345,8 +344,8 @@ fn float(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<bool> {
         }
         "v_cvt_pkrtz_f16_f32" => {
             let (a, b) = (f(cx, v, 0)?, f(cx, v, 1)?);
-            let lo = cx.op_call("dx.op.legacyF32ToF16", 130, cx.t.i32, &[cx.t.f32], RN, &[a]);
-            let hi = cx.op_call("dx.op.legacyF32ToF16", 130, cx.t.i32, &[cx.t.f32], RN, &[b]);
+            let lo = half_rtz(cx, a);
+            let hi = half_rtz(cx, b);
             let k16 = cx.i32(16);
             let hi = cx.b.bin(BinOp::Shl, hi, k16);
             let r = cx.b.bin(BinOp::Or, lo, hi);
@@ -427,14 +426,14 @@ fn float(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Float to integer as the console converts: NaN to 0, out of range to the nearest end.
+/// Float or double to integer as the console converts: NaN to 0, out of range to the nearest end.
 fn to_int(cx: &mut Ctx<'_, '_>, a: Value, unsigned: bool) -> Value {
     let (lo, hi, lo_v, hi_v) = if unsigned {
-        (0.0f32, 4_294_967_296.0f32, 0i64, -1i64)
+        (0.0f64, 4_294_967_296.0f64, 0i64, -1i64)
     } else {
         (-2_147_483_648.0, 2_147_483_648.0, i64::from(i32::MIN), i64::from(i32::MAX))
     };
-    let (flo, fhi) = (cx.f32(lo), cx.f32(hi));
+    let (flo, fhi) = if cx.b.type_of(a) == cx.t.f32 { (cx.f32(lo as f32), cx.f32(hi as f32)) } else { (cx.f64(lo), cx.f64(hi)) };
     let r = cx.b.cast(if unsigned { CastOp::FPToUI } else { CastOp::FPToSI }, a, cx.t.i32);
     let below = cx.b.cmp(Pred::FUlt, a, flo);
     let above = cx.b.cmp(Pred::FOge, a, fhi);
@@ -443,6 +442,19 @@ fn to_int(cx: &mut Ctx<'_, '_>, a: Value, unsigned: bool) -> Value {
     let r = cx.b.select(below, vlo, r);
     let r = cx.b.select(above, vhi, r);
     cx.b.select(nan, zero, r)
+}
+
+/// A float to half bits, rounded toward zero: the host rounds to nearest even, and a result that came out larger in
+/// magnitude than the float steps one half-ulp back toward zero (to the largest finite half for a finite float past it).
+fn half_rtz(cx: &mut Ctx<'_, '_>, a: Value) -> Value {
+    let h = cx.op_call("dx.op.legacyF32ToF16", 130, cx.t.i32, &[cx.t.f32], RN, &[a]);
+    let back = cx.op_call("dx.op.legacyF16ToF32", 131, cx.t.f32, &[cx.t.i32], RN, &[h]);
+    let abs_back = cx.op_call("dx.op.unary.f32", 6, cx.t.f32, &[cx.t.f32], RN, &[back]);
+    let abs_a = cx.op_call("dx.op.unary.f32", 6, cx.t.f32, &[cx.t.f32], RN, &[a]);
+    let away = cx.b.cmp(Pred::FOgt, abs_back, abs_a);
+    let one = cx.i32(1);
+    let toward = cx.b.bin(BinOp::Sub, h, one);
+    cx.b.select(away, toward, h)
 }
 
 /// `v_div_scale_f32 d, vcc, s0, s1 (denominator), s2 (numerator)`: scales `s0` by 2^64 or 2^-64 when the quotient
@@ -671,12 +683,8 @@ fn integer(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<bool> {
         }
         "v_ffbh_u32" | "v_ffbh_i32" => {
             let a = int(cx, v, 0)?;
-            let hi = bits_op(cx, if name == "v_ffbh_u32" { 33 } else { 34 }, a);
-            let minus = cx.i32(-1);
-            let none = cx.b.cmp(Pred::IEq, hi, minus);
-            let k31 = cx.i32(31);
-            let lz = cx.b.bin(BinOp::Sub, k31, hi);
-            cx.b.select(none, minus, lz)
+            // DXIL's FirstbitHi and FirstbitSHi count from the top, and give -1 for no such bit, as the console does.
+            bits_op(cx, if name == "v_ffbh_u32" { 33 } else { 34 }, a)
         }
         "v_min_i32" | "v_max_i32" | "v_min_u32" | "v_max_u32" => {
             let (a, b) = two(cx)?;
@@ -1129,7 +1137,7 @@ fn double(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<()> {
         "v_cvt_i32_f64" | "v_cvt_u32_f64" => {
             let a = f64_src(cx, v, 0)?;
             cx.double_ext = true;
-            let r = cx.b.cast(if name == "v_cvt_i32_f64" { CastOp::FPToSI } else { CastOp::FPToUI }, a, cx.t.i32);
+            let r = to_int(cx, a, name == "v_cvt_u32_f64");
             iout(cx, v, r)
         }
         _ => Err(Refusal::Op(cx.op)),

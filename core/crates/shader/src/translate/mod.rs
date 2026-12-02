@@ -365,6 +365,11 @@ impl<'m, 'p> Ctx<'m, 'p> {
         self.b.module.f32(v)
     }
 
+    pub fn f64(&mut self, v: f64) -> Value {
+        let ty = self.f64_ty();
+        Value::Const(self.b.module.constant(Const::Float(ty, v.to_bits())))
+    }
+
     pub fn op_call(&mut self, name: &str, opcode: i64, ret: TypeId, params: &[TypeId], attrs: &[Attr], args: &[Value]) -> Value {
         let mut types = vec![self.t.i32];
         types.extend_from_slice(params);
