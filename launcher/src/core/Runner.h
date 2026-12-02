@@ -36,7 +36,10 @@ struct RunnerSpec {
 
     QString id;
     QString name;            // "VIctory (7900 XTX)"
-    QString repo;            // "owner/name" on GitHub; empty for a runner with no Git home
+    QString repo;            // "owner/name" on its forge; empty for a runner with no Git home
+    // The forge repo is on, as its web root: empty for GitHub, else a Gitea or Forgejo server
+    // ("https://git.gtahub.st"), whose REST API is <forge>/api/v1
+    QString forge;
     QString author;          // who makes it, when repo cannot say ("the Whiplash team"); empty: repo's owner
     QString badge;           // "AMD", "Vendor-neutral · tuned on RTX 5080"; empty: none
     Vendor recommendFor = Vendor::Any; // the GPU vendor the recommendation picks it for
@@ -62,7 +65,7 @@ struct RunnerSpec {
     QString releaseTag;      //   the pinned tag or version
     QString assetName;       //   its asset file name (zip, tar.gz or standalone exe)
     QString assetSha256;     //   lowercase hex of the asset; a download that does not match is deleted
-    QString assetUrl;        //   download URL, {tag} for releaseTag; empty: the GitHub release URL
+    QString assetUrl;        //   download URL, {tag} for releaseTag; empty: the forge's release URL
     QList<QPair<QString, QString>> fileSha256; // files inside the unpacked asset that must match
     QList<QPair<QString, QString>> copyFiles;  // {from, to} inside the unpacked asset
     QString commit;          // BuildFromSource from Git: the pinned commit SHA
@@ -194,9 +197,11 @@ struct RunnerSpec {
     QString pinnedVersion() const;
     // True when the list pins something installable on this OS (a tag with asset and hash, or a commit).
     bool isPinned() const;
-    QString downloadUrl() const; // the asset or source archive: assetUrl, else the GitHub release download URL
-    QString sourceLabel() const; // where it comes from, for people: "github.com/<repo>", or the archive's host and path
-    QString cloneUrl() const;    // BuildFromSource from Git: https://github.com/<repo>.git
+    QString repoUrl() const;     // the repository's web page: https://github.com/<repo>, or <forge>/<repo>
+    QString forgeName() const;   // who answers for the repository, for people: "GitHub", or the forge's host
+    QString downloadUrl() const; // the asset or source archive: assetUrl, else the forge's release download URL
+    QString sourceLabel() const; // where it comes from, for people: "github.com/<repo>", "<forge host>/<repo>", or the archive's host and path
+    QString cloneUrl() const;    // BuildFromSource from Git: repoUrl().git
     QStringList fetchUrls() const; // remotes, else {cloneUrl()}
     QString dataDir() const;     // runners\<id>: install record, app\, and the runner's own data
     QString installDir() const;  // runners\<id>\app (release) or runners\<id>\bin (built)

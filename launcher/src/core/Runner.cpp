@@ -91,18 +91,27 @@ bool RunnerSpec::isPinned() const
     return false;
 }
 
+QString RunnerSpec::repoUrl() const
+{
+    QString root = forge.isEmpty() ? QStringLiteral("https://github.com") : forge;
+    while (root.endsWith(QLatin1Char('/')))
+        root.chop(1);
+    return root + QLatin1Char('/') + repo;
+}
+
+QString RunnerSpec::forgeName() const { return forge.isEmpty() ? QStringLiteral("GitHub") : QUrl(forge).host(); }
+
 QString RunnerSpec::downloadUrl() const
 {
     if (!assetUrl.isEmpty())
         return QString(assetUrl).replace(QLatin1String("{tag}"), releaseTag);
-    return QStringLiteral("https://github.com/%1/releases/download/%2/%3").arg(repo, releaseTag, assetName);
+    // Gitea and Forgejo serve release assets at the same path GitHub does
+    return QStringLiteral("%1/releases/download/%2/%3").arg(repoUrl(), releaseTag, assetName);
 }
 
 QString RunnerSpec::sourceLabel() const
 {
-    if (!repo.isEmpty())
-        return QStringLiteral("github.com/%1").arg(repo);
-    const QUrl url(downloadUrl());
+    const QUrl url(repo.isEmpty() ? downloadUrl() : repoUrl());
     return url.host() + url.path();
 }
 
@@ -264,7 +273,7 @@ QString RunnerSpec::cloneUrl() const
 {
     if (repo.contains(QLatin1String("://")) || QDir::isAbsolutePath(repo))
         return repo; // a feed may point at a local repository
-    return QStringLiteral("https://github.com/%1.git").arg(repo);
+    return repoUrl() + QStringLiteral(".git");
 }
 
 QStringList RunnerSpec::fetchUrls() const { return remotes.isEmpty() ? QStringList{cloneUrl()} : remotes; }
@@ -334,22 +343,25 @@ QList<RunnerSpec> build()
     RunnerSpec v1;
     v1.id = QStringLiteral("victory-7900xtx");
     v1.name = QStringLiteral("VIctory 7900 XTX");
-    v1.repo = QStringLiteral("avatarmanz/VIctory-7900XTX");
+    // the fork's GitHub repository and its author's account are gone (HTTP 404), and upstream VIctory
+    // is under a DMCA block (HTTP 451, 2026-12-01): its home is now the copy on git.gtahub.st
+    v1.forge = QStringLiteral("https://git.gtahub.st");
+    v1.repo = QStringLiteral("github/avatarmanz--VIctory-7900XTX");
+    v1.author = QStringLiteral("avatarmanz");
     v1.badge = QStringLiteral("AMD");
     v1.recommendFor = RunnerSpec::Vendor::Amd;
     v1.recommendWhy = QStringLiteral("VIctory 7900 XTX has code paths written for Radeon GPUs");
     v1.recommendMinRamBytes = 64ULL * 1024 * 1024 * 1024;
     v1.summary = QStringLiteral("VIctory fork with code paths for Radeon GPUs.");
     v1.licence = QStringLiteral("GPL-3.0");
-    v1.note = QStringLiteral("Needs 64 GB of RAM. Its GitHub repository was deleted; XSEmu Launcher builds the audited commit from the upstream VIctory repository.");
+    v1.note = QStringLiteral("Needs 64 GB of RAM. Its GitHub repository was deleted; XSEmu Launcher builds the audited commit from a copy of it on git.gtahub.st.");
     v1.windowsOnly = true;
     v1.install = RunnerSpec::Install::BuildFromSource;
     v1.commit = QStringLiteral("c9c932cbcc38defd8f1683d62dd298187f565031");
     v1.tree = QStringLiteral("2c208def544ad8df2b06a6da082522554b73f8cf");
-    // the fork's own GitHub repository (and its author's account) is gone: the pinned commit is fetched
-    // from the upstream VIctory repository, which carries it, and from a mirror of the fork
-    v1.remotes = {QStringLiteral("https://github.com/Marvisak/VIctory.git"),
-                  QStringLiteral("https://git.gtahub.st/github/avatarmanz--VIctory-7900XTX.git")};
+    // the fork's copy first, then the copy of fxceless/victory-fork (also under the DMCA block), which
+    // carries the same commit; the gtahub copy of upstream VIctory does not
+    v1.remotes = {v1.cloneUrl(), QStringLiteral("https://git.gtahub.st/github/fxceless--victory-fork.git")};
     v1.toolchains = {QStringLiteral("git"), QStringLiteral("msvc"), QStringLiteral("rust")};
     v1.buildSteps = {{QStringLiteral("cargo"), QStringLiteral("build"), QStringLiteral("--locked"), QStringLiteral("--profile"), QStringLiteral("diag"),
                       QStringLiteral("-p"), QStringLiteral("victory"), QStringLiteral("--features"), QStringLiteral("diagnostics")}};
@@ -439,10 +451,11 @@ QList<RunnerSpec> build()
     RunnerSpec v2 = v1;
     v2.id = QStringLiteral("victory-dexnom");
     v2.name = QStringLiteral("VIctory (DexNom)");
-    v2.repo = QStringLiteral("DexNom/VIctory");
-    // the 7900 XTX sources above are not this fork's: its own repository first, then upstream, which
-    // also carries 64bd58f (a deleted fork must not take the runner with it)
-    v2.remotes = {QStringLiteral("https://github.com/DexNom/VIctory.git"), QStringLiteral("https://github.com/Marvisak/VIctory.git")};
+    // DexNom/VIctory and upstream Marvisak/VIctory are under the DMCA block (HTTP 451, 2026-12-01): the
+    // copy of the fork on git.gtahub.st is the one source left that carries 64bd58f
+    v2.repo = QStringLiteral("github/DexNom--VIctory");
+    v2.author = QStringLiteral("DexNom");
+    v2.remotes.clear();
     v2.badge = QStringLiteral("AMD (tested on RX 7900 XTX)");
     v2.recommendWhy = QStringLiteral("VIctory (DexNom) is tested on a Radeon RX 7900 XTX");
     v2.recommendMinRamBytes = 0;
@@ -496,8 +509,9 @@ QList<RunnerSpec> build()
                     QStringLiteral("VICTORY_LEVELS_ON_DEMAND"), {}}};
     v2.commit = QStringLiteral("64bd58f5fb794216894bc0e33e03a3a64d19c347");
     v2.tree = QStringLiteral("34844940e7b4325f8c7cc5a202b29460d29cfa74");
-    // the BCPack format tables the build embeds, fetched from where its own setup script fetches them
-    v2.fetches = {{QStringLiteral("https://raw.githubusercontent.com/Marvisak/VIctory/2849477415a46f5a079c85cf3e64a3dff32f713c/crates/victory-formats/src/bcpack-tables.bin"),
+    // the BCPack format tables the build embeds, from the commit of upstream VIctory its own setup script
+    // fetches them from, now out of the git.gtahub.st copy of that repository
+    v2.fetches = {{QStringLiteral("https://git.gtahub.st/github/Marvisak--VIctory/raw/commit/2849477415a46f5a079c85cf3e64a3dff32f713c/crates/victory-formats/src/bcpack-tables.bin"),
                    QStringLiteral("1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b"),
                    QStringLiteral("crates/victory-formats/src/bcpack-tables.bin")}};
     v2.buildSteps = {{QStringLiteral("cargo"), QStringLiteral("build"), QStringLiteral("--locked"), QStringLiteral("--release"), QStringLiteral("-p"), QStringLiteral("victory"),
@@ -966,7 +980,10 @@ QList<RunnerSpec> build()
     RunnerSpec f;
     f.id = QStringLiteral("coolfox");
     f.name = QStringLiteral("cool_fox (codec_d)");
-    f.repo = QStringLiteral("codec-d/cool_fox");
+    // codec-d/cool_fox is gone from GitHub (HTTP 404): its home is now the copy on git.gtahub.st
+    f.forge = QStringLiteral("https://git.gtahub.st");
+    f.repo = QStringLiteral("github/codec-d--cool_fox");
+    f.author = QStringLiteral("codec-d");
     f.badge = QStringLiteral("NVIDIA \u00B7 tuned on RTX 5090 (32 GB RAM)");
     f.summary = QStringLiteral("VIctory fork tuned on a GeForce RTX 5090 with 32 GB of RAM; 64 GB recommended.");
     f.licence = QStringLiteral("GPL-3.0");
@@ -977,8 +994,8 @@ QList<RunnerSpec> build()
     f.install = RunnerSpec::Install::BuildFromSource;
     f.commit = QStringLiteral("f4b48ad766ddbec1a1867022cd42f7645b0dd55e");
     f.tree = QStringLiteral("832b1ea59576e5e2688d49c2530b67f0efae43bc");
-    f.remotes = {QStringLiteral("https://github.com/cputroll/cgbj-reupload.git"), QStringLiteral("https://git.gtahub.st/github/codec-d--cool_fox.git"),
-                 QStringLiteral("https://github.com/DoubleGhosty/cool_fox.git")};
+    f.remotes = {QStringLiteral("https://github.com/cputroll/cgbj-reupload.git"), f.cloneUrl(), QStringLiteral("https://github.com/DoubleGhosty/cool_fox.git"),
+                 QStringLiteral("https://git.gtahub.st/github/DoubleGhosty--cool_fox.git")};
     f.toolchains = {QStringLiteral("git"), QStringLiteral("msvc"), QStringLiteral("rust")};
     f.buildSteps = {{QStringLiteral("cargo"), QStringLiteral("build"), QStringLiteral("--release"), QStringLiteral("--locked"), QStringLiteral("-p"), QStringLiteral("victory")}};
     f.artifacts = {{QStringLiteral("release/victory.exe"), QStringLiteral("victory.exe")}};
@@ -1063,6 +1080,8 @@ QList<RunnerSpec> build()
                                    "or copy that folder from a PC that already has it.");
     m.commit = QStringLiteral("b589e0fe0b627cb39402c30d60a7b17da66e8023");
     m.tree = QStringLiteral("f64cf5171ad3c9d6e51bda77796e2b21f31318ff");
+    // GitHub first; the git.gtahub.st copy (under the repository's former name) carries the same commit
+    m.remotes = {m.cloneUrl(), QStringLiteral("https://git.gtahub.st/github/ubiquitarianism--leonida.git")};
     m.toolchains = {QStringLiteral("git"), QStringLiteral("msvc"), QStringLiteral("rust")};
     m.buildSteps = {{QStringLiteral("cargo"), QStringLiteral("build"), QStringLiteral("--locked"), QStringLiteral("--profile"), QStringLiteral("diag"),
                      QStringLiteral("-p"), QStringLiteral("leonida"), QStringLiteral("--features"), QStringLiteral("diagnostics,mimalloc"),
@@ -1231,6 +1250,7 @@ QList<RunnerSpec> build()
                                       "as its README's troubleshooting table says.");
     lite.commit = QStringLiteral("f702b8022a9f525787af5f804e97ec0b4cb2e5dd");
     lite.tree = QStringLiteral("9c5fa4aa2f5c9ef3510ef1fbe5cdc77918176d99");
+    lite.remotes = {lite.cloneUrl(), QStringLiteral("https://git.gtahub.st/github/vix0e0e--VIctory-LITE.git")};
     lite.toolchains = {QStringLiteral("git"), QStringLiteral("msvc"), QStringLiteral("rust")};
     lite.buildSteps = {{QStringLiteral("cargo"), QStringLiteral("build"), QStringLiteral("--locked"), QStringLiteral("--release"), QStringLiteral("-p"), QStringLiteral("victory"),
                         QStringLiteral("--features"), QStringLiteral("diagnostics"), QStringLiteral("--bins"), QStringLiteral("--target"), QStringLiteral("x86_64-pc-windows-msvc")}};
@@ -1717,6 +1737,7 @@ QList<RunnerSpec> build()
 //   "launchArgs": [...], "precache": [{"args": [...], "parser": "...", "check": true, "closeStdin": true}],
 //   "cacheDir": "..."}, "victory-dexnom": {"commit": "...", "repo": "file:///...", "buildSteps": [[...]],
 //   "artifacts": {"built": "in-bin"}}}
+// A "repo" is on GitHub unless the entry names its "forge" too.
 // {"keep": true} keeps the curated pin and only lifts the Windows-only limit.
 static void applyFeed(QList<RunnerSpec>& list)
 {
@@ -1754,7 +1775,10 @@ static void applyFeed(QList<RunnerSpec>& list)
         if (o.contains(QLatin1String("commit"))) {
             r.install = RunnerSpec::Install::BuildFromSource;
             r.commit = o.value(QLatin1String("commit")).toString();
-            r.repo = o.value(QLatin1String("repo")).toString(r.repo);
+            if (o.contains(QLatin1String("repo"))) {
+                r.repo = o.value(QLatin1String("repo")).toString();
+                r.forge = o.value(QLatin1String("forge")).toString();
+            }
             r.tree = o.value(QLatin1String("tree")).toString();
             r.remotes = strings(o.value(QLatin1String("remotes")));
         } else {
