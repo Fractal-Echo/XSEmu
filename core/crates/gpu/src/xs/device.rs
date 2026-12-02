@@ -433,6 +433,7 @@ unsafe extern "system" fn create_descriptor_heap(
     match DescriptorHeap::new(me(p), *desc) {
         // SAFETY: the title's IID and out pointer.
         Ok(h) => unsafe { hand_out(h, iid, out) },
+        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => E_OUTOFMEMORY,
         Err(_) => E_INVALIDARG,
     }
 }
