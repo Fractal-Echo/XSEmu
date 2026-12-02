@@ -68,6 +68,8 @@ private slots:
     void runnerRuntimeOnWindows10();
     void meshShaderFamilies();
     void portWatchLaunchContracts();
+    void xvalkyrieSettingsReachItsRuns();
+    void openScarlettSettingsReachItsRuns();
     void darnerReplacesVictoryNvidia();
     void darnerCarriesVictoryNvidiaSettings();
     void sandbarRunner();
@@ -344,11 +346,35 @@ void TestRunners::percyScarlett()
     QStringList env;
     for (const auto& [key, value] : p->environment)
         env << key + QLatin1Char('=') + QDir::fromNativeSeparators(RunnerSpec::expand(value, tokens));
-    QVERIFY2(env.contains(QStringLiteral("VICTORY_LEVELS_ON_DEMAND=1")), qPrintable(env.join(QLatin1Char(' '))));
     QVERIFY2(env.contains(QStringLiteral("VICTORY_GAME_DIR=") + gameDir), qPrintable(env.join(QLatin1Char(' '))));
     const QString runnerDir = QDir::fromNativeSeparators(Paths::runnerDir(p->id));
     QVERIFY2(env.contains(QStringLiteral("VICTORY_CACHE_DIR=") + runnerDir + QStringLiteral("/cache")), qPrintable(env.join(QLatin1Char(' '))));
     QVERIFY2(env.contains(QStringLiteral("VICTORY_DATA_DIR=") + runnerDir + QStringLiteral("/data")), qPrintable(env.join(QLatin1Char(' '))));
+
+    // texture levels on demand is a switch, on by default as its play.bat sets it, and the texture
+    // cap a per-game choice; both are variables its run reads, never arguments
+    QCOMPARE(p->options.size(), 1);
+    QCOMPARE(p->options.first().key, QStringLiteral("levelsOnDemand"));
+    QVERIFY(p->options.first().on);
+    QCOMPARE(p->settings.size(), 1);
+    const RunnerSpec::Setting& budget = p->settings.first();
+    QCOMPARE(budget.key, QStringLiteral("textureBudget"));
+    QCOMPARE(budget.values.first(), QString());
+    QCOMPARE(budget.labels.size(), budget.values.size());
+    const QProcessEnvironment defaults = p->processEnvironment(tokens, {}, false);
+    QCOMPARE(defaults.value(QStringLiteral("VICTORY_LEVELS_ON_DEMAND")), QStringLiteral("1"));
+    QVERIFY(!defaults.contains(QStringLiteral("VICTORY_TEXTURE_BUDGET_MB")));
+    // off also when the launcher's own environment had it, and the default cap is the card's
+    qputenv("VICTORY_LEVELS_ON_DEMAND", "1");
+    qputenv("VICTORY_TEXTURE_BUDGET_MB", "1");
+    QVERIFY(!p->processEnvironment(tokens, {}, false).contains(QStringLiteral("VICTORY_TEXTURE_BUDGET_MB")));
+    const QProcessEnvironment changed = p->processEnvironment(tokens, {{QStringLiteral("levelsOnDemand"), false}}, false, {{QStringLiteral("textureBudget"), QStringLiteral("8192")}});
+    qunsetenv("VICTORY_LEVELS_ON_DEMAND");
+    qunsetenv("VICTORY_TEXTURE_BUDGET_MB");
+    QVERIFY(!changed.contains(QStringLiteral("VICTORY_LEVELS_ON_DEMAND")));
+    QCOMPARE(changed.value(QStringLiteral("VICTORY_TEXTURE_BUDGET_MB")), QStringLiteral("8192"));
+    QCOMPARE(p->runArguments(tokens, {{QStringLiteral("levelsOnDemand"), false}}, {{QStringLiteral("textureBudget"), QStringLiteral("8192")}}),
+             RunnerSpec::expand(p->launchArgs, tokens));
 }
 
 // Mandy and VIctory-LITE: neither publishes a release, so both are pinned commits built on this PC,
@@ -406,8 +432,38 @@ void TestRunners::mandyAndVictoryLite()
     QCOMPARE(RunnerSpec::expand(m->precache.last().args, lockhart).mid(0, 2), (QStringList{QStringLiteral("warm"), QStringLiteral("--used")}));
     QCOMPARE(m->precache.last().parser, QStringLiteral("victory-warm"));
     QCOMPARE(m->precache.last().needs, QStringList{QStringLiteral("{cacheDir}/pipelines/known-pipelines.bin")});
-    QVERIFY(m->settings.isEmpty()); // no switch of its own: its F1 menu owns those
-    QVERIFY(m->options.isEmpty());
+    // its -Quality and no-vignette switches, off as in its play script, and two per-game choices; all
+    // are variables leonida.exe run reads, and at their defaults none is set
+    QStringList switches;
+    for (const RunnerSpec::Option& o : m->options) {
+        switches << o.key;
+        QVERIFY2(!o.on && o.arguments.isEmpty() && o.offArguments.isEmpty(), qPrintable(o.key));
+    }
+    QCOMPARE(switches, (QStringList{QStringLiteral("quality"), QStringLiteral("noVignette")}));
+    QStringList choices;
+    for (const RunnerSpec::Setting& setting : m->settings) {
+        choices << setting.key;
+        QCOMPARE(setting.values.first(), QString());
+        QCOMPARE(setting.labels.size(), setting.values.size());
+        QVERIFY(setting.arguments.isEmpty());
+    }
+    QCOMPARE(choices, (QStringList{QStringLiteral("fpsCap"), QStringLiteral("aspect")}));
+    const QStringList mandyVariables{QStringLiteral("LEONIDA_RELAY"), QStringLiteral("LEONIDA_CARD_STEPS"), QStringLiteral("LEONIDA_VIPATCH_NO_VIGNETTE"),
+                                     QStringLiteral("LEONIDA_FPS_CAP"), QStringLiteral("LEONIDA_ASPECT")};
+    qputenv("LEONIDA_FPS_CAP", "10"); // a stray one in the launcher's own environment is not passed on
+    const QProcessEnvironment mandyDefaults = m->processEnvironment(lockhart, {}, false);
+    qunsetenv("LEONIDA_FPS_CAP");
+    for (const QString& name : mandyVariables)
+        QVERIFY2(!mandyDefaults.contains(name), qPrintable(name));
+    const QProcessEnvironment mandyChosen = m->processEnvironment(lockhart, {{QStringLiteral("quality"), true}, {QStringLiteral("noVignette"), true}}, false,
+                                                                 {{QStringLiteral("fpsCap"), QStringLiteral("0")}, {QStringLiteral("aspect"), QStringLiteral("21:9")}});
+    QCOMPARE(mandyChosen.value(QStringLiteral("LEONIDA_RELAY")), QStringLiteral("1"));
+    QCOMPARE(mandyChosen.value(QStringLiteral("LEONIDA_CARD_STEPS")), QStringLiteral("0"));
+    QCOMPARE(mandyChosen.value(QStringLiteral("LEONIDA_VIPATCH_NO_VIGNETTE")), QStringLiteral("1"));
+    QCOMPARE(mandyChosen.value(QStringLiteral("LEONIDA_FPS_CAP")), QStringLiteral("0"));
+    QCOMPARE(mandyChosen.value(QStringLiteral("LEONIDA_ASPECT")), QStringLiteral("21:9"));
+    QCOMPARE(m->processEnvironment(lockhart, {}, false, {{QStringLiteral("aspect"), QStringLiteral("auto")}}).value(QStringLiteral("LEONIDA_ASPECT")), QStringLiteral("auto"));
+    QCOMPARE(m->runArguments(lockhart, {{QStringLiteral("quality"), true}}, {{QStringLiteral("fpsCap"), QStringLiteral("30")}}), RunnerSpec::expand(m->launchArgs, lockhart));
 
     const RunnerSpec* lite = Runners::find(QStringLiteral("victory-lite"));
     QVERIFY(lite);
@@ -655,6 +711,16 @@ void TestRunners::whiplashSettings()
     QVERIFY(!defaults.contains(QStringLiteral("VICTORY_PIPELINE_BOOK")));
     QVERIFY(!defaults.contains(QStringLiteral("VICTORY_UNDER_WIDE")));
     QVERIFY(!defaults.contains(QStringLiteral("VICTORY_OUTPUT")));
+    // what its own launcher never hands the game is not passed on from the launcher's environment
+    const QStringList stray{QStringLiteral("VICTORY_FSR_4K"), QStringLiteral("VICTORY_FIDELITYFX_DIR"), QStringLiteral("VICTORY_FFX_SCALE"),
+                            QStringLiteral("VICTORY_DISPLAY_MODE"), QStringLiteral("VICTORY_LEVELS_ON_DEMAND")};
+    for (const QString& name : stray)
+        qputenv(name.toUtf8().constData(), "1");
+    const QProcessEnvironment cleared = amd->processEnvironment(amdTokens, {}, false);
+    for (const QString& name : stray) {
+        qunsetenv(name.toUtf8().constData());
+        QVERIFY2(!cleared.contains(name), qPrintable(name));
+    }
     // a toggle off leaves its variable out, also when the launcher's own environment had it
     qputenv("VICTORY_BVH_BUILDER", "1");
     const QProcessEnvironment changed = amd->processEnvironment(
@@ -912,7 +978,83 @@ void TestRunners::portWatchLaunchContracts()
             QCOMPARE(spec->precache.first().args, QStringList{QStringLiteral("warm")});
             QCOMPARE(spec->assetName, spec->executable);
         }
+        if (spec->id == QLatin1String("xvalkyrie")) // the game's console, and always offline
+            args << QStringLiteral("--console") << QStringLiteral("series_s") << QStringLiteral("--set") << QStringLiteral("console.network_mode=offline");
         QCOMPARE(RunnerSpec::expand(spec->launchArgs, tokens), args);
+    }
+}
+
+// XValkyrie's exec flags override its window's saved settings for one run: the game's console in its
+// own spelling, offline always, and the player's choices only when they are not the default.
+void TestRunners::xvalkyrieSettingsReachItsRuns()
+{
+    const RunnerSpec* xv = Runners::find(QStringLiteral("xvalkyrie"));
+    QVERIFY(xv);
+    const QString gameExe = QStringLiteral("C:/g/game_scarlett_master.exe");
+    const QStringList lockhart = RunnerSpec::expand(xv->launchArgs, xv->tokens({}, gameExe, {}, QStringLiteral("lockhart"), 0));
+    QCOMPARE(lockhart, (QStringList{QStringLiteral("exec"), QDir::toNativeSeparators(gameExe), QStringLiteral("--console"), QStringLiteral("series_s"),
+                                    QStringLiteral("--set"), QStringLiteral("console.network_mode=offline")}));
+    const auto tokens = xv->tokens({}, gameExe, {}, QStringLiteral("anaconda"), 0);
+    const QStringList base = RunnerSpec::expand(xv->launchArgs, tokens);
+    QCOMPARE(base.mid(2, 2), (QStringList{QStringLiteral("--console"), QStringLiteral("series_x")}));
+
+    // at their defaults nothing is added, so what its own window saved applies
+    QCOMPARE(xv->runArguments(tokens, {}, {}), base);
+    QCOMPARE(xv->runArguments(tokens, {{QStringLiteral("mute"), false}}, {{QStringLiteral("backend"), QString()}, {QStringLiteral("fullscreen"), QString()}}), base);
+    QCOMPARE(xv->processEnvironment(tokens, {{QStringLiteral("mute"), true}}, false).toStringList(), QProcessEnvironment::systemEnvironment().toStringList());
+
+    QCOMPARE(xv->runArguments(tokens, {{QStringLiteral("mute"), true}}, {{QStringLiteral("backend"), QStringLiteral("d3d12")}, {QStringLiteral("fullscreen"), QStringLiteral("native")}}),
+             (base + QStringList{QStringLiteral("--mute"), QStringLiteral("--api"), QStringLiteral("d3d12"), QStringLiteral("--fullscreen"), QStringLiteral("native")}));
+    // a choice stored before the key moved to --api keeps its meaning; one it never offered is ignored
+    QCOMPARE(xv->runArguments(tokens, {}, {{QStringLiteral("backend"), QStringLiteral("vulkan")}}), (base + QStringList{QStringLiteral("--api"), QStringLiteral("vulkan")}));
+    QCOMPARE(xv->runArguments(tokens, {}, {{QStringLiteral("backend"), QStringLiteral("auto")}}), base);
+    for (const RunnerSpec::Setting& setting : xv->settings) {
+        QCOMPARE(setting.values.first(), QString());
+        QCOMPARE(setting.labels.size(), setting.values.size());
+        QVERIFY(setting.variable.isEmpty());
+    }
+}
+
+// OpenScarlett reads every switch from the environment its title inherits: its cache and saves go in
+// the runner's folder, and the frame cap, null audio and background shader builds only when chosen.
+void TestRunners::openScarlettSettingsReachItsRuns()
+{
+    const RunnerSpec* os = Runners::find(QStringLiteral("openscarlett"));
+    QVERIFY(os);
+    const QString gameExe = QStringLiteral("C:/g/game_scarlett_master.exe");
+    const auto tokens = os->tokens(QStringLiteral("C:/g"), gameExe, QStringLiteral("T"), QStringLiteral("lockhart"), 0);
+    const QString runnerDir = QDir::fromNativeSeparators(Paths::runnerDir(os->id));
+    QCOMPARE(QDir::fromNativeSeparators(os->resolvedCacheDir()), runnerDir + QStringLiteral("/cache"));
+
+    // a stray variable in the launcher's own environment is not passed on
+    qputenv("OPENSCARLETT_FCAP", "10");
+    qputenv("OPENSCARLETT_AUDIO_NULL", "1");
+    qputenv("OPENSCARLETT_ASYNC_PSO", "1");
+    const QProcessEnvironment defaults = os->processEnvironment(tokens, {}, false);
+    qunsetenv("OPENSCARLETT_FCAP");
+    qunsetenv("OPENSCARLETT_AUDIO_NULL");
+    qunsetenv("OPENSCARLETT_ASYNC_PSO");
+    QCOMPARE(QDir::fromNativeSeparators(defaults.value(QStringLiteral("OPENSCARLETT_SHADER_CACHE"))), runnerDir + QStringLiteral("/cache"));
+    QVERIFY(!defaults.contains(QStringLiteral("OPENSCARLETT_VFS_S"))); // its saves stay where earlier runs left them
+    QCOMPARE(defaults.value(QStringLiteral("OPENSCARLETT_CONSOLE_TYPE")), QStringLiteral("lockhart"));
+    for (const char* name : {"OPENSCARLETT_FCAP", "OPENSCARLETT_AUDIO_NULL", "OPENSCARLETT_ASYNC_PSO"})
+        QVERIFY2(!defaults.contains(QLatin1String(name)), name);
+    for (const RunnerSpec::Option& o : os->options)
+        QVERIFY2(!o.on && o.arguments.isEmpty() && o.offArguments.isEmpty(), qPrintable(o.key));
+
+    const QProcessEnvironment chosen = os->processEnvironment(tokens, {{QStringLiteral("nullAudio"), true}}, false,
+                                                              {{QStringLiteral("fpsCap"), QStringLiteral("0")}});
+    QCOMPARE(chosen.value(QStringLiteral("OPENSCARLETT_AUDIO_NULL")), QStringLiteral("1"));
+    QVERIFY(!chosen.contains(QStringLiteral("OPENSCARLETT_ASYNC_PSO")));
+    QCOMPARE(chosen.value(QStringLiteral("OPENSCARLETT_FCAP")), QStringLiteral("0")); // uncapped
+    QCOMPARE(os->processEnvironment(tokens, {}, false, {{QStringLiteral("fpsCap"), QStringLiteral("30")}}).value(QStringLiteral("OPENSCARLETT_FCAP")), QStringLiteral("30"));
+    // none of them is an argument; the backend still is
+    const QStringList base = RunnerSpec::expand(os->launchArgs, tokens);
+    QCOMPARE(os->runArguments(tokens, {{QStringLiteral("nullAudio"), true}}, {{QStringLiteral("fpsCap"), QStringLiteral("60")}}), base);
+    QCOMPARE(os->runArguments(tokens, {}, {{QStringLiteral("backend"), QStringLiteral("vulkan")}}), (base + QStringList{QStringLiteral("--backend"), QStringLiteral("vulkan")}));
+    for (const RunnerSpec::Setting& setting : os->settings) {
+        QCOMPARE(setting.values.first(), QString());
+        QCOMPARE(setting.labels.size(), setting.values.size());
     }
 }
 

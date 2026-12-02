@@ -1,3 +1,34 @@
-//! The console OS surface: title threads (named, mapped onto host CPU sets), synchronisation, time, the XMem front end, system services and the export tables the loader binds against.
+//! The console OS surface: title threads (named, mapped onto host CPU sets), synchronisation, time,
+//! the XMem front end, system services and the export tables the loader binds against.
 //!
-//! Empty until Phase 3 of docs/core/ARCHITECTURE.md fills it.
+//! Phase 3 starts with binding (docs/core/ARCHITECTURE.md, section 3). Every import a title makes
+//! is answered, in this order, by:
+//! 1. the Core's own implementation ([`Exports`]), which can take over single functions of any
+//!    module, a Windows one included;
+//! 2. the module the title ships in its own folder ([`Source::Title`]); mapping those is the next
+//!    step, and until then their imports trap;
+//! 3. the host's Windows ([`Source::Host`], `host.rs`): the API sets, the UCRT and the Windows DLLs;
+//! 4. a named trap (`trap.rs`): calling it stops the title with the import's name, so a missing
+//!    function is never a silent zero.
+//!
+//! Console system modules (xmem, d3d12_xs, the audio processors, ...) are [`Source::Console`]: the
+//! Core implements them or they trap. [`Binder`] applies the order and counts where imports went.
+
+mod binder;
+mod exports;
+#[cfg(windows)]
+pub mod host;
+mod modules;
+#[cfg(windows)]
+pub mod trap;
+
+pub use binder::{Binder, HostLookup, MakeTrap, Route, Tally};
+pub use exports::{Export, Exports, family};
+pub use modules::{Source, file_name, is_bare_name, shipped_dlls, source};
+
+/// An imported function, by name or by ordinal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Name<'a> {
+    Name(&'a str),
+    Ordinal(u16),
+}

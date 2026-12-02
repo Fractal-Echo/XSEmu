@@ -125,6 +125,7 @@ QList<QPair<QString, QString>> RunnerSpec::tokens(const QString& gameDir, const 
             {QStringLiteral("titleId"), titleId},
             {QStringLiteral("console"), deviceType == QLatin1String("anaconda") ? QStringLiteral("series-x") : QStringLiteral("series-s")},
             {QStringLiteral("consoleType"), deviceType == QLatin1String("anaconda") ? QStringLiteral("anaconda") : QStringLiteral("lockhart")},
+            {QStringLiteral("consoleModel"), deviceType == QLatin1String("anaconda") ? QStringLiteral("series_x") : QStringLiteral("series_s")},
             {QStringLiteral("seriesS"), deviceType == QLatin1String("anaconda") ? QString() : QStringLiteral("--series-s")},
             {QStringLiteral("runnerDir"), native(dataDir())},
             {QStringLiteral("installDir"), native(installDir())},
@@ -526,6 +527,30 @@ QList<RunnerSpec> build()
                      {QStringLiteral("VICTORY_CACHE_DIR"), QStringLiteral("{runnerDir}/cache")},
                      {QStringLiteral("VICTORY_DATA_DIR"), QStringLiteral("{runnerDir}/data")},
                      {QStringLiteral("VICTORY_LOG"), QStringLiteral("info")}};
+    // the engine runs on its own limits: Kelvaroq.exe's Automatic profile (src/launcher/Hardware.cs) and
+    // its --experimental-render (src/native.rs) only set variables before starting it, so both are here
+    k.options = {{QStringLiteral("smallPc"), QStringLiteral("Smaller-PC memory limits"),
+                  QStringLiteral("Kelvaroq's own limits for a card under 10 GB or a PC under 16 GB of RAM (VICTORY_TEXTURE_STAGE_MB, VICTORY_CARD_BUFFERS_MB, "
+                                 "VICTORY_QUEUE2_LANDING_MB): smaller texture uploads and GPU buffers per frame. Off keeps the engine's own limits."),
+                  false,
+                  {{QStringLiteral("VICTORY_TEXTURE_STAGE_MB"), QStringLiteral("64")},
+                   {QStringLiteral("VICTORY_CARD_BUFFERS_MB"), QStringLiteral("256")},
+                   {QStringLiteral("VICTORY_QUEUE2_LANDING_MB"), QStringLiteral("32")}}},
+                 {QStringLiteral("experimentalRender"), QStringLiteral("Experimental memory profile"),
+                  QStringLiteral("Kelvaroq's older test profile (--experimental-render): larger windows for VRAM transfers and small read-only resources. "
+                                 "Its authors found it no faster on an RTX 5080."),
+                  false,
+                  {{QStringLiteral("VICTORY_GPU_UPLOAD_READONLY_MB"), QStringLiteral("256")},
+                   {QStringLiteral("VICTORY_CARD_READONLY_MB"), QStringLiteral("128")},
+                   {QStringLiteral("VICTORY_RECYCLE_COMPARE_SLOTS"), QStringLiteral("1")},
+                   {QStringLiteral("VICTORY_GPU_CONSTANT_FILLS"), QStringLiteral("1")},
+                   {QStringLiteral("VICTORY_TEXTURE_NO_WAIT"), QStringLiteral("1")},
+                   {QStringLiteral("VICTORY_TEXTURE_SCOPED_REMAP"), QStringLiteral("1")},
+                   {QStringLiteral("VICTORY_DESCRIPTOR_SYNC_BATCH"), QStringLiteral("1")},
+                   {QStringLiteral("VICTORY_ROOT_BIND_CACHE"), QStringLiteral("1")},
+                   {QStringLiteral("VICTORY_RELAY_COPY_RUNS"), QStringLiteral("1")},
+                   {QStringLiteral("VICTORY_PIPELINE_EARLY_WITHOUT_LIBRARY"), QStringLiteral("1")},
+                   {QStringLiteral("VICTORY_SCOPED_CARD_BARRIERS"), QStringLiteral("1")}}}};
     k.precache = {{{QStringLiteral("precompile"), QStringLiteral("--check")}, QStringLiteral("kelvaroq"), true, RunnerSpec::PrecacheCancel::Kill, QStringLiteral("Checking what to build"),
                    {}, QStringLiteral("Play once with Kelvaroq, then warm up.")},
                   {{QStringLiteral("precompile")}, QStringLiteral("kelvaroq"), false, RunnerSpec::PrecacheCancel::CloseStdin, QStringLiteral("Building pipelines")}};
@@ -568,10 +593,22 @@ QList<RunnerSpec> build()
     // would leave them behind when the runner is moved: these two put them in the runner's own folder,
     // the way every other runner here does, and its own build errors out asking for them by name if it
     // cannot find a user directory
-    pc.environment = {{QStringLiteral("VICTORY_LEVELS_ON_DEMAND"), QStringLiteral("1")},
-                      {QStringLiteral("VICTORY_GAME_DIR"), QStringLiteral("{gameExeDir}")},
+    pc.environment = {{QStringLiteral("VICTORY_GAME_DIR"), QStringLiteral("{gameExeDir}")},
                       {QStringLiteral("VICTORY_CACHE_DIR"), QStringLiteral("{runnerDir}/cache")},
                       {QStringLiteral("VICTORY_DATA_DIR"), QStringLiteral("{runnerDir}/data")}};
+    // two of the switches its guide lists (docs/PROLOGUE.md, "Useful switches"); play.bat sets the first
+    pc.options = {{QStringLiteral("levelsOnDemand"), QStringLiteral("Load texture detail on demand"),
+                   QStringLiteral("Loads texture levels as the game needs them (VICTORY_LEVELS_ON_DEMAND): about 3 GB less VRAM, which an 8 GB card needs. "
+                                  "Turn it off only on a card with more memory."),
+                   true,
+                   {{QStringLiteral("VICTORY_LEVELS_ON_DEMAND"), QStringLiteral("1")}}}};
+    pc.settings = {{QStringLiteral("textureBudget"), QStringLiteral("Texture memory cap"),
+                    QStringLiteral("VICTORY_TEXTURE_BUDGET_MB: a fixed cap on texture memory instead of following the card's budget. "
+                                   "More shows more texture detail, but is slower once the card runs out and spills into the PC's memory."),
+                    {QStringLiteral("Default (follows the card)"), QStringLiteral("6 GB"), QStringLiteral("8 GB")},
+                    {QString(), QStringLiteral("6144"), QStringLiteral("8192")},
+                    QStringLiteral("VICTORY_TEXTURE_BUDGET_MB"), {}}};
+    pc.clearEnvironment = {QStringLiteral("VICTORY_LEVELS_ON_DEMAND"), QStringLiteral("VICTORY_TEXTURE_BUDGET_MB")};
     pc.cacheDir = QStringLiteral("{runnerDir}/cache");
     pc.stop = RunnerSpec::Stop::CloseWindow;
     pc.stopGraceMs = 10000;
@@ -846,14 +883,28 @@ QList<RunnerSpec> build()
     xv.assetName = QStringLiteral("XValkyrie-Win-x86_64-Portable.zip");
     xv.assetSha256 = QStringLiteral("ca819a7ae293a23e95059b5323a4cf3c88c2fde2b2c951a192eaf9b9f89864c6");
     xv.executable = QStringLiteral("xvboot.exe");
-    // `xvboot exec TITLE [--allow-missing] [--trace] [--mute] [--backend d3d11|vulkan]`: the backend
-    // is the one switch a player picks; without it its window's Options > Graphics choice applies.
-    xv.launchArgs = {QStringLiteral("exec"), QStringLiteral("{gameExe}")};
-    xv.settings = {{QStringLiteral("backend"), QStringLiteral("Graphics backend"),
-                    QStringLiteral("--backend: without it the choice in its own window's Options > Graphics applies. Vulkan needs the Vulkan DLLs its release ships beside xvboot.exe."),
-                    {QStringLiteral("Default (Direct3D 11)"), QStringLiteral("Direct3D 11"), QStringLiteral("Vulkan")},
-                    {QString(), QStringLiteral("d3d11"), QStringLiteral("vulkan")},
-                    {}, {QStringLiteral("--backend"), QStringLiteral("{value}")}}};
+    // `xvboot exec TITLE [--mute] [--backend B] [--api A] [--console MODEL] [--fullscreen MODE]
+    // [--set SECTION.KEY=VALUE] ...`: each flag overrides its window's saved settings (config.ini and the
+    // profile) for that run only, so a choice left at its default passes nothing and the saved one
+    // applies. The game's console is passed; the network mode is always offline (its default is
+    // xbox_live, which sends a title's other web requests to the real network).
+    xv.launchArgs = {QStringLiteral("exec"), QStringLiteral("{gameExe}"), QStringLiteral("--console"), QStringLiteral("{consoleModel}"),
+                     QStringLiteral("--set"), QStringLiteral("console.network_mode=offline")};
+    xv.options = {{QStringLiteral("mute"), QStringLiteral("Mute"), QStringLiteral("Runs the game without sound (--mute)."), false, {}, {QStringLiteral("--mute")}}};
+    // --api, not --backend: a Graphics API saved in its window beats --backend, and --api beats both
+    // (backend.cpp, effective_backend). The key stays "backend", so choices made before keep working.
+    xv.settings = {{QStringLiteral("backend"), QStringLiteral("Graphics API"),
+                    QStringLiteral("--api: overrides both Graphics choices in XValkyrie's own Options for this game's runs. "
+                                   "Without it, what was saved there applies (Direct3D 11 if nothing was)."),
+                    {QStringLiteral("Default (its own window's choice)"), QStringLiteral("Direct3D 11"), QStringLiteral("Direct3D 12"), QStringLiteral("Vulkan")},
+                    {QString(), QStringLiteral("d3d11"), QStringLiteral("d3d12"), QStringLiteral("vulkan")},
+                    {}, {QStringLiteral("--api"), QStringLiteral("{value}")}},
+                   {QStringLiteral("fullscreen"), QStringLiteral("F11 full screen"),
+                    QStringLiteral("--fullscreen: what F11 does, borderless (the window as large as the display) or native (the display handed to the game). "
+                                   "Without it, its own window's choice applies (borderless if nothing was saved)."),
+                    {QStringLiteral("Default (its own window's choice)"), QStringLiteral("Borderless"), QStringLiteral("Native")},
+                    {QString(), QStringLiteral("borderless"), QStringLiteral("native")},
+                    {}, {QStringLiteral("--fullscreen"), QStringLiteral("{value}")}}};
     list << xv;
 
     RunnerSpec os;
@@ -872,12 +923,28 @@ QList<RunnerSpec> build()
     // `run <title> [--backend d3d12|vulkan]`: Direct3D 12 unless the backend is named. It reads the
     // console from OPENSCARLETT_CONSOLE_TYPE (lockhart/anaconda), so the game's own console reaches it.
     os.launchArgs = {QStringLiteral("run"), QStringLiteral("{gameExe}")};
-    os.environment = {{QStringLiteral("OPENSCARLETT_CONSOLE_TYPE"), QStringLiteral("{consoleType}")}};
+    // Its shader cache defaults to %TEMP%, so it goes in the runner's own folder, as every other runner's
+    // does. Its saves (S:) stay where it keeps them, beside its executable: moving them would hide the
+    // progress already made there. The title inherits run's environment.
+    os.environment = {{QStringLiteral("OPENSCARLETT_CONSOLE_TYPE"), QStringLiteral("{consoleType}")},
+                      {QStringLiteral("OPENSCARLETT_SHADER_CACHE"), QStringLiteral("{runnerDir}/cache")}};
+    os.cacheDir = QStringLiteral("{runnerDir}/cache");
+    // OPENSCARLETT_ASYNC_PSO is not offered: a pipeline made before its shader compiles keeps a stand-in that
+    // draws nothing for the rest of the run (shader_cache.cpp), so a stray one is kept out too
+    os.clearEnvironment = {QStringLiteral("OPENSCARLETT_FCAP"), QStringLiteral("OPENSCARLETT_AUDIO_NULL"), QStringLiteral("OPENSCARLETT_ASYNC_PSO")};
+    os.options = {{QStringLiteral("nullAudio"), QStringLiteral("No audio device"),
+                   QStringLiteral("Runs the game silent without opening an audio device (OPENSCARLETT_AUDIO_NULL). Try it if a game stops at start-up on audio."), false,
+                   {{QStringLiteral("OPENSCARLETT_AUDIO_NULL"), QStringLiteral("1")}}}};
     os.settings = {{QStringLiteral("backend"), QStringLiteral("GPU backend"),
                     QStringLiteral("--backend: Direct3D 12 unless named. Vulkan is the alternative its own release ships."),
                     {QStringLiteral("Default (Direct3D 12)"), QStringLiteral("Direct3D 12"), QStringLiteral("Vulkan")},
                     {QString(), QStringLiteral("d3d12"), QStringLiteral("vulkan")},
-                    {}, {QStringLiteral("--backend"), QStringLiteral("{value}")}}};
+                    {}, {QStringLiteral("--backend"), QStringLiteral("{value}")}},
+                   {QStringLiteral("fpsCap"), QStringLiteral("Frame-rate cap"),
+                    QStringLiteral("OPENSCARLETT_FCAP: holds the game to this many frames a second. Default keeps the game's own pace."),
+                    {QStringLiteral("Default (the game's pace)"), QStringLiteral("30"), QStringLiteral("60"), QStringLiteral("Uncapped")},
+                    {QString(), QStringLiteral("30"), QStringLiteral("60"), QStringLiteral("0")},
+                    QStringLiteral("OPENSCARLETT_FCAP"), {}}};
     list << os;
 
     // codec_d's cool_fox at f4b48ad (tree 832b1ea), audited 2026-11-26: avatarmanz's VIctory 7900 XTX
@@ -1001,7 +1068,26 @@ QList<RunnerSpec> build()
                      {QStringLiteral("LEONIDA_DATA_DIR"), QStringLiteral("{runnerDir}/data")},
                      // runs with it write every pipeline the title creates, which `warm --used` reads
                      {QStringLiteral("LEONIDA_PIPELINE_BOOK"), QStringLiteral("1")}};
-    m.clearEnvironment = {QStringLiteral("VICTORY_CONFIG"), QStringLiteral("VICTORY_KEYS")};
+    m.clearEnvironment = {QStringLiteral("VICTORY_CONFIG"), QStringLiteral("VICTORY_KEYS"), QStringLiteral("LEONIDA_RELAY"), QStringLiteral("LEONIDA_CARD_STEPS"),
+                          QStringLiteral("LEONIDA_VIPATCH_NO_VIGNETTE"), QStringLiteral("LEONIDA_FPS_CAP"), QStringLiteral("LEONIDA_ASPECT")};
+    // switches of its play-nvidia.ps1 and F1 menu that hold on their own, at leonida.exe's defaults;
+    // leonida.exe never reads the file the F1 menu saves, so these are not overridden by it
+    m.options = {{QStringLiteral("quality"), QStringLiteral("Fewer stretched bodies"),
+                  QStringLiteral("Mandy's -Quality: fewer stretched or jumping bodies, slower (LEONIDA_RELAY=1, LEONIDA_CARD_STEPS=0)."), false,
+                  {{QStringLiteral("LEONIDA_RELAY"), QStringLiteral("1")}, {QStringLiteral("LEONIDA_CARD_STEPS"), QStringLiteral("0")}}},
+                 {QStringLiteral("noVignette"), QStringLiteral("No vignette"),
+                  QStringLiteral("Removes the dark screen edges when aiming or driving fast (LEONIDA_VIPATCH_NO_VIGNETTE)."), false,
+                  {{QStringLiteral("LEONIDA_VIPATCH_NO_VIGNETTE"), QStringLiteral("1")}}}};
+    m.settings = {{QStringLiteral("fpsCap"), QStringLiteral("Frame-rate cap"),
+                   QStringLiteral("LEONIDA_FPS_CAP: the frame-rate cap the game starts with. The F1 menu can still change it while playing."),
+                   {QStringLiteral("Default (60)"), QStringLiteral("30"), QStringLiteral("120"), QStringLiteral("Uncapped")},
+                   {QString(), QStringLiteral("30"), QStringLiteral("120"), QStringLiteral("0")},
+                   QStringLiteral("LEONIDA_FPS_CAP"), {}},
+                  {QStringLiteral("aspect"), QStringLiteral("Window shape"),
+                   QStringLiteral("LEONIDA_ASPECT: the window's shape. The game still draws 16:9, shown with black bars."),
+                   {QStringLiteral("Default (16:9)"), QStringLiteral("21:9"), QStringLiteral("32:9"), QStringLiteral("The screen's")},
+                   {QString(), QStringLiteral("21:9"), QStringLiteral("32:9"), QStringLiteral("auto")},
+                   QStringLiteral("LEONIDA_ASPECT"), {}}};
     m.configFile = QStringLiteral("{runnerDir}/data/leonida.toml");
     m.configPaths = {{QStringLiteral("game_dir"), QStringLiteral("{gameDir}"), false},
                      {QStringLiteral("cache_dir"), QStringLiteral("{runnerDir}/cache"), true},
@@ -1474,7 +1560,10 @@ QList<RunnerSpec> build()
     // leaves unset may come from the launcher's environment
     wa.clearEnvironment = {QStringLiteral("VICTORY_CONFIG"), QStringLiteral("VICTORY_KEYS"), QStringLiteral("VICTORY_BVH_BUILDER"), QStringLiteral("VICTORY_AMBIENT"),
                            QStringLiteral("VICTORY_PIPELINE_BOOK"), QStringLiteral("VICTORY_UNDER_WIDE"), QStringLiteral("VICTORY_LAND_ECHO"),
-                           QStringLiteral("VICTORY_OUTPUT"), QStringLiteral("VICTORY_RENDER_SCALE")};
+                           QStringLiteral("VICTORY_OUTPUT"), QStringLiteral("VICTORY_RENDER_SCALE"),
+                           // its launcher hands the game only its own set; VICTORY_FSR_4K would even abort runs
+                           QStringLiteral("VICTORY_FSR_4K"), QStringLiteral("VICTORY_FIDELITYFX_DIR"), QStringLiteral("VICTORY_FFX_SCALE"),
+                           QStringLiteral("VICTORY_DISPLAY_MODE"), QStringLiteral("VICTORY_LEVELS_ON_DEMAND")};
     wa.options = {{QStringLiteral("rayTracing"), QStringLiteral("Ray tracing"),
                    QStringLiteral("Builds the game's ray-tracing structures on the GPU (VICTORY_BVH_BUILDER=1). On in Whiplash's Team default; off is faster."), true,
                    {{QStringLiteral("VICTORY_BVH_BUILDER"), QStringLiteral("1")}}},
