@@ -1,6 +1,6 @@
 # XSEmu Core: architecture
 
-Status: design for the rebuild that starts 2026-12-02 (ZOR-770). Phase 1 (telemetry, the F3 overlay, live settings, the embedded harness) is built in this tree, Phase 2 is built apart from the launcher's side of protocol v2 settings (section 11), and Phases 4 and 3 are under way (sections 12 and 13); everything else is the plan. The map of folders is [AGENTS.md](../../AGENTS.md), and this doc says why the folders are cut the way they are.
+Status: design for the rebuild that starts 2026-12-02 (ZOR-770). Phase 1 (telemetry, the F3 overlay, live settings, the embedded harness) is built in this tree, Phase 2 is built (section 11), and Phases 4 and 3 are under way (sections 12 and 13); everything else is the plan. The map of folders is [AGENTS.md](../../AGENTS.md), and this doc says why the folders are cut the way they are.
 
 The XSEmu Core runs Xbox Series X|S titles on Windows PCs. The title's x64 code runs natively, and the Core supplies the console's operating system, memory, graphics, audio, input and storage on top of Windows and Direct3D 12. It's a general translation layer. It never contains code for one title: no addresses, hashes, offsets or byte patterns of a specific game. When a title shows a missing piece, the Core fixes the whole family it belongs to (an ABI, a format class, a memory path).
 
@@ -383,7 +383,7 @@ Each level is tracked per title: L0 loads (imports bound), L1 boots (first prese
 
 The other modules exist as empty crates (a `lib.rs` that says what the crate owns and which phase fills it), so the map in AGENTS.md points at real folders from day one.
 
-## 11. Phase 2 as built so far
+## 11. Phase 2 as built
 
 - `core/crates/loader`: PE32+ x64 images from bytes. `Pe::parse` reads the headers; `Pe::map_into` lays the file out in memory the caller owns; `load` relocates to the base the caller chose, reads the import, delay-import and TLS tables from the mapped image, and writes each import's address into its IAT slot. The kernel answers each import through `Resolver` with `Bound` or `Trap` (a stub that names the import when called, so nothing returns a silent zero). Delay-loaded imports are listed, not bound. The `Census` counts bound, unresolved and delay-loaded imports per module. Every read is bounds-checked: a truncated or corrupted file is an error, never a panic (tested on every truncation and on corrupted header bytes).
 - `Package::open` reads a game folder the way the launcher does (`MicrosoftGame.config` found without regard to case, UTF-8 or UTF-16, comments ignored): identity, version, display name, the listed executables, and the first of them that exists. A name that leaves the folder (`..`, a drive, a root) is refused.
@@ -392,7 +392,7 @@ The other modules exist as empty crates (a `lib.rs` that says what the crate own
 - `core/crates/shell/src/crash.rs`: the crash handler. An unhandled fault (`SetUnhandledExceptionFilter`) or a Core panic sends the launcher `{"ev":"exit","reason":"crash"}` naming the exception, the module and offset, and the thread, then the process ends as it would have (the exception code, or an abort for a panic).
 - `core/crates/core/src/title.rs`: `run` reserves the title's image range first thing in `main`, from the headers of the executable the package starts, before the window, the control pipe and the GPU driver exist. The DLLs `xsemu-core.exe` imports load before `main`, but they sit at system addresses; the driver's allocations come later, at device creation. Phase 2 only holds the reservation; Phase 3 maps into it with `map_in`. Under Wine, the Core's own exe sits at 0x140000000, the usual title base, so the title moves there; on Windows, ASLR places the Core's exe elsewhere.
 
-Still to come in Phase 2: the launcher's side of protocol v2 settings (parsing `settings`/`setting`, saving values per game, passing `--settings`).
+- The launcher's side of protocol v2 settings: it parses `settings`, `setting` and `setting_error`, saves every changed value in the title's `core-settings.toml`, and passes that file back with `run --settings`.
 
 ## 12. Phase 4 as built so far
 
