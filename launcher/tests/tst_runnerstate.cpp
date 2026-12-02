@@ -85,7 +85,7 @@ private slots:
     void dexnomReadsInstalledEverywhere();
     void changeLocationWaitsForItsRuns();
     void leftOverFilesOfferReinstallAndUninstall();
-    void coolfoxAmbientSwitchIsOffByDefault();
+    void coolfoxAmbientSwitchIsOnByDefault();
     void the7900xtxPinIsFetchedFromSourcesThatExist();
     void precacheCapabilitiesMatchInCardsAndWarmupPicker();
     void shareDefaultsKeepsItsActionsWhenTheBodyScrolls();
@@ -593,7 +593,7 @@ void TestRunnerState::leftOverFilesOfferReinstallAndUninstall()
     QVERIFY(!install->isVisibleTo(card));
 }
 
-void TestRunnerState::coolfoxAmbientSwitchIsOffByDefault()
+void TestRunnerState::coolfoxAmbientSwitchIsOnByDefault()
 {
     Services s;
     MainWindow w(s);
@@ -609,13 +609,14 @@ void TestRunnerState::coolfoxAmbientSwitchIsOffByDefault()
     QVERIFY(anyContains(shown(card), QStringLiteral("always runs the game as a Series S")));
     auto* toggle = card->findChild<QAbstractButton*>(QStringLiteral("option-coolfox-ambient"));
     QVERIFY(toggle && toggle->isVisibleTo(card));
+    QVERIFY(toggle->isChecked()); // its Play-VIctory.cmd sets the light on every run
+    QVERIFY(s.settings.runnerOptions(QStringLiteral("coolfox")).value(QStringLiteral("ambient"), true));
+    QTest::mouseClick(toggle, Qt::LeftButton);
     QVERIFY(!toggle->isChecked());
-    QVERIFY(!s.settings.runnerOptions(QStringLiteral("coolfox")).value(QStringLiteral("ambient"), false));
+    QVERIFY(!s.settings.runnerOptions(QStringLiteral("coolfox")).value(QStringLiteral("ambient"), true));
     QTest::mouseClick(toggle, Qt::LeftButton);
     QVERIFY(toggle->isChecked());
     QVERIFY(s.settings.runnerOptions(QStringLiteral("coolfox")).value(QStringLiteral("ambient"), false));
-    QTest::mouseClick(toggle, Qt::LeftButton);
-    QVERIFY(!s.settings.runnerOptions(QStringLiteral("coolfox")).value(QStringLiteral("ambient"), true));
 }
 
 void TestRunnerState::the7900xtxPinIsFetchedFromSourcesThatExist()

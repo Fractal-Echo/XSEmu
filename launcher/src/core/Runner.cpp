@@ -794,9 +794,30 @@ QList<RunnerSpec> build()
              {"THIN", "1"}, {"JOIN_PARTS", "8"}, {"UPLOAD_AHEAD", "1"}, {"LEVELS_ON_DEMAND", "1"}, {"CARD_BUFFERS_MIN_KB", "64"}})
         f.environment << qMakePair(QStringLiteral("VICTORY_") + QLatin1String(name), QString::fromLatin1(value));
     f.clearEnvironment = {QStringLiteral("VICTORY_KEYS"), QStringLiteral("VICTORY_CONFIG"), QStringLiteral("VICTORY_AMBIENT"), QStringLiteral("VICTORY_AMBIENT_AIR")};
+    // Play-VIctory.cmd:18,32 sets the light on every run, so it is on unless switched off. Ray tracing is
+    // upstream play.ps1's -RayTracing (VICTORY_BVH_BUILDER, pipeline.rs:333), which its README still names.
     f.options = {{QStringLiteral("ambient"), QStringLiteral("Author's ambient light"),
-                  QStringLiteral("The stand-in light codec_d plays with (VICTORY_AMBIENT=0.8, VICTORY_AMBIENT_AIR=1.5). Not the game's own lighting."), false,
-                  {{QStringLiteral("VICTORY_AMBIENT"), QStringLiteral("0.8")}, {QStringLiteral("VICTORY_AMBIENT_AIR"), QStringLiteral("1.5")}}}};
+                  QStringLiteral("The stand-in light codec_d plays with (VICTORY_AMBIENT=0.8, VICTORY_AMBIENT_AIR=1.5), as its Play-VIctory.cmd sets on every run. "
+                                 "Off, rooms with no lamp are black. Not the game's own lighting."),
+                  true,
+                  {{QStringLiteral("VICTORY_AMBIENT"), QStringLiteral("0.8")}, {QStringLiteral("VICTORY_AMBIENT_AIR"), QStringLiteral("1.5")}}},
+                 {QStringLiteral("rayTracing"), QStringLiteral("Ray tracing"),
+                  QStringLiteral("The title's own ray-traced indirect light (VICTORY_BVH_BUILDER=1): lit interiors, about a third slower, and this fork skips some of its ray-tracing shaders. "
+                                 "The light estimate turns itself off while it runs."),
+                  false,
+                  {{QStringLiteral("VICTORY_BVH_BUILDER"), QStringLiteral("1")}}}};
+    // its environment's VICTORY_LEVELS_ON_DEMAND=1 (Play-VIctory.cmd:36; tiles.rs:81 wants "1") and the
+    // window cap of lifecycle.rs:182, per game
+    f.settings = {{QStringLiteral("textures"), QStringLiteral("Texture loading"),
+                   QStringLiteral("VICTORY_LEVELS_ON_DEMAND: its launcher fetches detail levels as they are shown (less VRAM). All detail is sharper and needs more card memory."),
+                   {QStringLiteral("Default (on demand)"), QStringLiteral("All detail")},
+                   {QString(), QStringLiteral("0")},
+                   QStringLiteral("VICTORY_LEVELS_ON_DEMAND"), {}},
+                  {QStringLiteral("windowMax"), QStringLiteral("Window size limit"),
+                   QStringLiteral("VICTORY_WINDOW_MAX: the largest size the game's window opens at; the picture keeps the size the title renders at."),
+                   {QStringLiteral("Default (fits the screen)"), QStringLiteral("1280x720"), QStringLiteral("1920x1080"), QStringLiteral("2560x1440")},
+                   {QString(), QStringLiteral("1280x720"), QStringLiteral("1920x1080"), QStringLiteral("2560x1440")},
+                   QStringLiteral("VICTORY_WINDOW_MAX"), {}}};
     f.precache = {{{QStringLiteral("shaders"), QStringLiteral("--jobs"), QStringLiteral("{jobs}"), QStringLiteral("{gameDir}")}, QStringLiteral("coolfox-shaders"), false,
                    RunnerSpec::PrecacheCancel::Kill, QStringLiteral("Translating shaders")},
                   {{QStringLiteral("warm"), QStringLiteral("--used"), QStringLiteral("--jobs"), QStringLiteral("{jobs}")}, QStringLiteral("victory-warm"), false,

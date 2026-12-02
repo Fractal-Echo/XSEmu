@@ -56,6 +56,7 @@ private slots:
     void silentPrecacheIsNotFinished();
     void coolfoxRunsWithItsOwnEnvironment();
     void eachRunnerTakesItsOwnGameSettings();
+    void coolfoxSettingsReachItsRuns();
     void liteSettingsReachItsRuns();
     void foxhoundSettingsReachItsRuns();
     void gameRunPauseResumeStop();
@@ -527,7 +528,7 @@ void TestControllers::coolfoxRunsWithItsOwnEnvironment()
     QCOMPARE(shaders.at(0).toString(), QStringLiteral("shaders"));
     QCOMPARE(shaders.at(1).toString(), QStringLiteral("--jobs"));
     QCOMPARE(QDir::cleanPath(QDir::fromNativeSeparators(shaders.at(3).toString())), QDir::cleanPath(game.folder));
-    checkEnv(false);
+    checkEnv(true); // its Play-VIctory.cmd light, on by default
     QVERIFY(!QFileInfo::exists(QDir(spec->dataDir()).filePath(QStringLiteral("data/victory.toml"))));
 
     // after a run recorded the book: both steps
@@ -646,8 +647,6 @@ void TestControllers::eachRunnerTakesItsOwnGameSettings()
         QVERIFY2(r.options.isEmpty(), qPrintable(id));
     }
     const RunnerSpec& f = *Runners::find(QStringLiteral("coolfox"));
-    QVERIFY(f.settings.isEmpty());
-    QCOMPARE(f.options.size(), 1);
     QCOMPARE(f.options.first().key, QStringLiteral("ambient"));
     const RunnerSpec& legacy = *Runners::find(Runners::kProtocolCore);
     QVERIFY(legacy.settings.isEmpty());
@@ -747,6 +746,19 @@ void TestControllers::checkRunsGet(const QString& id, const QString& deviceType,
         check({{c.key, true}}, true);
         check({{c.key, false}}, false);
     }
+}
+
+// cool_fox: its Play-VIctory.cmd light on by default, its texture loading per game.
+void TestControllers::coolfoxSettingsReachItsRuns()
+{
+    const QString none;
+    checkRunsGet(QStringLiteral("coolfox"), QStringLiteral("lockhart"),
+                 {{QStringLiteral("textures"), QStringLiteral("0"), QStringLiteral("VICTORY_LEVELS_ON_DEMAND"), QStringLiteral("1")},
+                  {QStringLiteral("windowMax"), QStringLiteral("2560x1440"), QStringLiteral("VICTORY_WINDOW_MAX"), none}},
+                 {{QStringLiteral("ambient"), true,
+                   {{QStringLiteral("VICTORY_AMBIENT"), QStringLiteral("0.8")}, {QStringLiteral("VICTORY_AMBIENT_AIR"), QStringLiteral("1.5")}},
+                   {{QStringLiteral("VICTORY_AMBIENT"), none}, {QStringLiteral("VICTORY_AMBIENT_AIR"), none}}},
+                  {QStringLiteral("rayTracing"), false, {{QStringLiteral("VICTORY_BVH_BUILDER"), QStringLiteral("1")}}, {{QStringLiteral("VICTORY_BVH_BUILDER"), none}}}});
 }
 
 // VIctory-LITE: its Play-4GB-VRAM.cmd values stay the defaults; its HUD and its 8gb profile are switches.
