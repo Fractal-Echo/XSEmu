@@ -13,6 +13,7 @@ pub mod device;
 pub mod present;
 #[cfg(windows)]
 pub mod shader;
+pub mod xs;
 
 use xsemu_settings::{Apply, Def, Kind};
 
