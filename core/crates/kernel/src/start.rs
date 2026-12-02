@@ -275,6 +275,12 @@ mod tests {
             // A host DLL with implicit TLS of its own (on Windows), loaded after the thread was
             // prepared: the host's loader gives it an index below the title's.
             assert!(crate::host::lookup("wtsapi32.dll", Name::Name("WTSFreeMemory")).is_some());
+            if layout() == Layout::Headed {
+                let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+                let file = std::fs::read(system.join("wtsapi32.dll")).unwrap();
+                let pe = xsemu_loader::Pe::parse(&file).unwrap();
+                assert!(pe.dir(xsemu_loader::Dir::Tls).is_some(), "wtsapi32.dll has TLS of its own on Windows");
+            }
             // SAFETY: as above.
             (before, unsafe { f() })
         })
