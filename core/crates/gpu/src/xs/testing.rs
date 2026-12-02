@@ -604,6 +604,36 @@ mod resources {
         // SAFETY: WaitFrameEventX's shape: the flip, no waiting.
         assert_eq!(unsafe { wait(d.as_raw(), 2, 0, std::ptr::null(), 0, &mut none) }, S_OK, "the flip event fired");
     }
+
+    /// Each queue's GPU time reaches the telemetry books, without the queue waiting for it.
+    #[test]
+    fn queue_time_reaches_telemetry() {
+        let Some(d) = title_device() else { return };
+        let (q, f) = (queue(&d, DIRECT), fence(&d));
+        let rt = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(1024), 0x4);
+        let (_heap, rtv) = rtv_heap(&d);
+        let view: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) = call(d.as_raw(), "CreateRenderTargetView");
+        // SAFETY: CreateRenderTargetView's shape.
+        unsafe { view(d.as_raw(), rt.as_raw(), std::ptr::null(), rtv) };
+        for i in 1..=4u64 {
+            let a = allocator(&d, DIRECT);
+            let l = list(&d, DIRECT, &a);
+            let clear: unsafe extern "system" fn(*mut c_void, u64, *const [f32; 4], u32, *const c_void) =
+                call(l.as_raw(), "ClearRenderTargetView");
+            for _ in 0..16 {
+                // SAFETY: ClearRenderTargetView's shape.
+                unsafe { clear(l.as_raw(), rtv, &[0.5, 0.5, 0.5, 1.0], 0, std::ptr::null()) };
+            }
+            assert_eq!(close(&l), S_OK);
+            execute(&q, &[&l]);
+            signal(&q, &f, i);
+            wait_cpu(&f, i);
+        }
+        let loads = xsemu_telemetry::gpu::queue_loads(std::time::Instant::now(), Duration::from_secs(5));
+        let direct: Vec<_> = loads.iter().filter(|q| q.name.starts_with("direct")).collect();
+        assert!(direct.iter().any(|q| q.load > 0.0), "some direct queue was busy: {loads:?}");
+        println!("queue loads: {loads:?}");
+    }
 }
 
 /// The host resource behind a console resource.

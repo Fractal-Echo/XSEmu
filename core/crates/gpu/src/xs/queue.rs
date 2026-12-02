@@ -23,6 +23,7 @@ use super::device::Device;
 use super::fence::Fence;
 use super::frame::{PlaneParams, ScreenFrame};
 use super::list::{Batch, recorder};
+use super::timing::Timer;
 
 /// The PC-shaped queue description (`CreateCommandQueue`, `GetDesc`).
 #[repr(C)]
@@ -106,9 +107,11 @@ impl Queue {
         let (tx, rx) = channel::<Op>();
         let submit = host.clone();
         let n = QUEUES[kind as usize].fetch_add(1, Ordering::Relaxed);
-        let thread = spawn(&format!("gpu.submit/{}{n}", kind.label()), Role::GpuSubmit, move || {
+        let name = format!("{}{n}", kind.label());
+        let mut timer = Timer::new(&device.inner.gpu.device, &host, kind, &name);
+        let thread = spawn(&format!("gpu.submit/{name}"), Role::GpuSubmit, move || {
             for op in rx {
-                run(&submit, op);
+                run(&submit, &mut timer, op);
             }
         })
         .map_err(|e| windows::core::Error::new(windows::core::HRESULT(super::com::E_FAIL), e.to_string()))?;
@@ -141,7 +144,7 @@ impl Drop for Queue {
 }
 
 /// The submit thread's side of one operation.
-fn run(host: &ID3D12CommandQueue, op: Op) {
+fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, op: Op) {
     // SAFETY (whole function): a valid host queue; fences and lists are live while held here.
     match op {
         Op::Execute(batches) => {
@@ -150,14 +153,14 @@ fn run(host: &ID3D12CommandQueue, op: Op) {
                 match b {
                     Batch::Closed(segments) => ready.extend(segments),
                     Batch::Stream(rx) => {
-                        execute(host, &mut ready);
+                        execute(host, timer, &mut ready);
                         for s in rx {
-                            execute(host, &mut vec![s]);
+                            execute(host, timer, &mut vec![s]);
                         }
                     }
                 }
             }
-            execute(host, &mut ready);
+            execute(host, timer, &mut ready);
         }
         Op::Signal(f, v) => {
             // SAFETY: as above.
@@ -183,13 +186,16 @@ fn run(host: &ID3D12CommandQueue, op: Op) {
 }
 
 /// One host `ExecuteCommandLists` for the segments gathered so far.
-fn execute(host: &ID3D12CommandQueue, segments: &mut Vec<Arc<Segment>>) {
+fn execute(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, segments: &mut Vec<Arc<Segment>>) {
     if segments.is_empty() {
         return;
     }
     let lists: Vec<Option<ID3D12CommandList>> = segments.iter().map(|s| s.list().cast().ok()).collect();
-    // SAFETY: closed host lists of this queue's type.
-    unsafe { host.ExecuteCommandLists(&lists) };
+    match timer {
+        Some(t) => t.execute(host, &lists),
+        // SAFETY: closed host lists of this queue's type.
+        None => unsafe { host.ExecuteCommandLists(&lists) },
+    }
     segments.clear();
 }
 

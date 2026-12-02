@@ -31,6 +31,8 @@ mod resource;
 pub mod states;
 #[cfg(all(test, windows))]
 mod testing;
+#[cfg(windows)]
+mod timing;
 
 #[cfg(windows)]
 pub use entry::install;
