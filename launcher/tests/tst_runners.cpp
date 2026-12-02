@@ -21,6 +21,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -1005,11 +1006,14 @@ void TestRunners::sandbarRunner()
     QCOMPARE(sb->licence, QStringLiteral("GPL-3.0-or-later"));
     QCOMPARE(sb->install, RunnerSpec::Install::ReleaseAsset);
     QVERIFY(sb->isPinned());
-    QCOMPARE(sb->pinnedVersion(), QStringLiteral("v0.3.0"));
-    QCOMPARE(sb->assetName, QStringLiteral("VIctory-SandBar-0.3.0-e8d65e5a.zip"));
-    // VIctory-SandBar-0.3.0-e8d65e5a.sha256 as the release publishes it (and GitHub's digest of the zip)
-    QCOMPARE(sb->assetSha256, QStringLiteral("e10142e7df945476e5b2d5ee1f1a635bd4941b09547d8a28fb3003a2e39c93b0"));
-    QCOMPARE(sb->downloadUrl(), QStringLiteral("https://github.com/SandBar-developer/VIctory-SandBar/releases/download/v0.3.0/VIctory-SandBar-0.3.0-e8d65e5a.zip"));
+    // the pin moves with each release (pin_runners.py), so only its shape is checked: a vX.Y.Z tag, the
+    // zip named for that version and a commit, its SHA-256, and the release's download URL
+    const QRegularExpressionMatch tag = QRegularExpression(QStringLiteral("^v(\\d+\\.\\d+\\.\\d+)$")).match(sb->pinnedVersion());
+    QVERIFY2(tag.hasMatch(), qPrintable(sb->pinnedVersion()));
+    QVERIFY2(QRegularExpression(QStringLiteral("^VIctory-SandBar-%1-[0-9a-f]{8}\\.zip$").arg(QRegularExpression::escape(tag.captured(1)))).match(sb->assetName).hasMatch(),
+             qPrintable(sb->assetName));
+    QVERIFY(QRegularExpression(QStringLiteral("^[0-9a-f]{64}$")).match(sb->assetSha256).hasMatch());
+    QCOMPARE(sb->downloadUrl(), QStringLiteral("https://github.com/SandBar-developer/VIctory-SandBar/releases/download/%1/%2").arg(sb->pinnedVersion(), sb->assetName));
     QCOMPARE(sb->executable, QStringLiteral("victory.exe"));
     QCOMPARE(sb->recommendFor, RunnerSpec::Vendor::Nvidia);
     QVERIFY(sb->recommendNeedsGpuUploadHeaps);
@@ -1190,7 +1194,7 @@ void TestRunners::sandbarInstallsFromItsZip()
         QVERIFY(f.open(QIODevice::WriteOnly));
         f.write("fixture " + name.toUtf8());
     }
-    const QString zip = m_dir.filePath(QStringLiteral("VIctory-SandBar-0.3.0-e8d65e5a.zip"));
+    const QString zip = m_dir.filePath(Runners::find(QStringLiteral("sandbar"))->assetName);
 #ifdef Q_OS_WIN
     QVERIFY(run(QStringLiteral("tar"), {QStringLiteral("-a"), QStringLiteral("-c"), QStringLiteral("-f"), zip, QStringLiteral("victory.exe"), QStringLiteral("LICENSE"),
                                       QStringLiteral("SOURCE.txt"), QStringLiteral("Play-MyRig.cmd"), QStringLiteral("docs"), QStringLiteral("scripts")}, tree));
@@ -1224,7 +1228,7 @@ void TestRunners::sandbarInstallsFromItsZip()
     QFile record(QDir(spec.dataDir()).filePath(QStringLiteral("runner.json")));
     QVERIFY(record.open(QIODevice::ReadOnly));
     const auto metadata = QJsonDocument::fromJson(record.readAll()).object();
-    QCOMPARE(metadata.value(QStringLiteral("version")).toString(), QStringLiteral("v0.3.0"));
+    QCOMPARE(metadata.value(QStringLiteral("version")).toString(), spec.pinnedVersion());
     QCOMPARE(metadata.value(QStringLiteral("executable")).toString(), QStringLiteral("victory.exe"));
 }
 
