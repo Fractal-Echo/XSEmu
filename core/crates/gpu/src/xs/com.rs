@@ -556,6 +556,8 @@ pub fn set_trap_hook(hook: Option<TrapHook>) {
 
 /// Methods that return a structure of more than 8 bytes by value: on the console the caller's
 /// return buffer comes first (RCX) and the object second (RDX), the C rule (facts note, section 0).
+/// `GetDesc` on resources, heaps, descriptor heaps and queues isn't one: its slot takes an out
+/// pointer after the object (the by-value form is only a header wrapper around it).
 fn returns_struct(iface: &str, method: &str) -> bool {
     matches!(
         (iface, method),

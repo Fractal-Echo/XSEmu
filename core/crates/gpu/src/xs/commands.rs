@@ -22,8 +22,14 @@ fn rec<'a, T: List>(p: *mut Com<T>) -> &'a Recorder {
 /// The host resource behind a title's resource pointer, borrowed for one recorded command (the
 /// title keeps its resources alive until the GPU is done with them).
 fn host<'a>(raw: *mut c_void) -> Option<&'a ID3D12Resource> {
+    at(raw).map(|(r, _)| r)
+}
+
+/// The host resource and where the title's resource starts in it (a buffer placed inside a
+/// larger host buffer, see `resource.rs`).
+fn at<'a>(raw: *mut c_void) -> Option<(&'a ID3D12Resource, u64)> {
     // SAFETY: the title's resource pointer.
-    unsafe { downcast::<Resource>(raw) }.map(|r| &r.inner.host)
+    unsafe { downcast::<Resource>(raw) }.map(|r| (&r.inner.host, r.inner.offset))
 }
 
 /// An interface pointer copied without a reference, for a struct the host only reads.
@@ -32,19 +38,39 @@ fn borrow(r: &ID3D12Resource) -> ManuallyDrop<Option<ID3D12Resource>> {
     ManuallyDrop::new(Some(unsafe { std::mem::transmute_copy(r) }))
 }
 
-/// The console's barrier (the PC's 32-byte layout, resources the console's objects).
+/// The console's barrier: the PC's 32-byte layout, its resources the console's objects. After the
+/// type and flags comes a union: a transition (resource, subresource u32 at +16, states at +20 and
+/// +24), an aliasing pair (resources at +8 and +16) or a UAV barrier (resource at +8).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Barrier {
-    kind: u32,
-    flags: u32,
-    a: *mut c_void,
-    subresource_or_b: u64,
-    before: u32,
-    after: u32,
+pub struct Barrier {
+    pub kind: u32,
+    pub flags: u32,
+    pub a: *mut c_void,
+    pub b: u64,
+    pub c: u64,
 }
 
 const _: () = assert!(size_of::<Barrier>() == 32);
+
+impl Barrier {
+    #[cfg(test)]
+    pub fn transition(resource: *mut c_void, subresource: u32, before: u32, after: u32) -> Barrier {
+        Barrier { kind: 0, flags: 0, a: resource, b: u64::from(subresource) | u64::from(before) << 32, c: u64::from(after) }
+    }
+
+    fn subresource(&self) -> u32 {
+        self.b as u32
+    }
+
+    fn before(&self) -> u32 {
+        (self.b >> 32) as u32
+    }
+
+    fn after(&self) -> u32 {
+        self.c as u32
+    }
+}
 
 fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_BARRIER> {
     if list.is_null() {
@@ -57,7 +83,7 @@ fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_BARRIER> {
         let flags = D3D12_RESOURCE_BARRIER_FLAGS(states::host_barrier_flags(b.flags) as i32);
         let anon = match D3D12_RESOURCE_BARRIER_TYPE(b.kind as i32) {
             D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
-                let (before, after) = (states::host_state(b.before), states::host_state(b.after));
+                let (before, after) = (states::host_state(b.before()), states::host_state(b.after()));
                 let Some(r) = host(b.a) else { continue };
                 if before == after {
                     continue;
@@ -65,7 +91,7 @@ fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_BARRIER> {
                 D3D12_RESOURCE_BARRIER_0 {
                     Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
                         pResource: borrow(r),
-                        Subresource: b.subresource_or_b as u32,
+                        Subresource: b.subresource(),
                         StateBefore: D3D12_RESOURCE_STATES(before as i32),
                         StateAfter: D3D12_RESOURCE_STATES(after as i32),
                     }),
@@ -74,7 +100,7 @@ fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_BARRIER> {
             D3D12_RESOURCE_BARRIER_TYPE_ALIASING => D3D12_RESOURCE_BARRIER_0 {
                 Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
                     pResourceBefore: host(b.a).map(borrow).unwrap_or_default(),
-                    pResourceAfter: host(b.subresource_or_b as *mut c_void).map(borrow).unwrap_or_default(),
+                    pResourceAfter: host(b.b as *mut c_void).map(borrow).unwrap_or_default(),
                 }),
             },
             D3D12_RESOURCE_BARRIER_TYPE_UAV => D3D12_RESOURCE_BARRIER_0 {
@@ -106,13 +132,17 @@ fn rects<'a>(count: u32, rects: *const RECT) -> &'a [RECT] {
     }
 }
 
-fn unknown_view(what: &str, handle: u64) {
+fn unknown_view(what: &str, handle: u64, kind: u32) {
+    // SAFETY: the handle the title passed, already read once by `host_view`.
+    if unsafe { super::descriptors::ViewRecord::read(handle, kind) }.is_some_and(|r| r.is_null()) {
+        return;
+    }
     eprintln!("xsemu-core: d3d12_xs: {what} on a descriptor at {handle:#x} that holds no live view; skipped");
 }
 
 unsafe extern "system" fn clear_rtv(p: *mut Com<GraphicsList>, handle: u64, color: *const [f32; 4], count: u32, list: *const RECT) {
     // SAFETY: a render target view descriptor in title memory.
-    let Some((_r, h)) = (unsafe { host_view(handle, RTV) }) else { return unknown_view("ClearRenderTargetView", handle) };
+    let Some((_r, h)) = (unsafe { host_view(handle, RTV) }) else { return unknown_view("ClearRenderTargetView", handle, RTV) };
     // SAFETY: the title's colour.
     let color = unsafe { color.as_ref() }.copied().unwrap_or_default();
     let rects = rects(count, list);
@@ -130,7 +160,7 @@ unsafe extern "system" fn clear_dsv(
     list: *const RECT,
 ) {
     // SAFETY: a depth view descriptor in title memory.
-    let Some((_r, h)) = (unsafe { host_view(handle, DSV) }) else { return unknown_view("ClearDepthStencilView", handle) };
+    let Some((_r, h)) = (unsafe { host_view(handle, DSV) }) else { return unknown_view("ClearDepthStencilView", handle, DSV) };
     let rects = rects(count, list);
     // SAFETY: a live host view.
     rec(p).record(|l| unsafe {
@@ -146,9 +176,9 @@ unsafe extern "system" fn copy_buffer_region<T: List>(
     src_offset: u64,
     bytes: u64,
 ) {
-    let (Some(d), Some(s)) = (host(dst), host(src)) else { return };
+    let (Some((d, d_at)), Some((s, s_at))) = (at(dst), at(src)) else { return };
     // SAFETY: live host buffers.
-    rec(p).record(|l| unsafe { l.CopyBufferRegion(d, dst_offset, s, src_offset, bytes) });
+    rec(p).record(|l| unsafe { l.CopyBufferRegion(d, d_at + dst_offset, s, s_at + src_offset, bytes) });
 }
 
 /// The console's copy location: the PC's layout, its resource the console's object.
@@ -163,14 +193,16 @@ struct Location {
 
 const _: () = assert!(size_of::<Location>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
 
-fn location(at: *const Location) -> Option<D3D12_TEXTURE_COPY_LOCATION> {
+fn location(loc: *const Location) -> Option<D3D12_TEXTURE_COPY_LOCATION> {
     // SAFETY: the title's location, or null.
-    let l = unsafe { at.as_ref() }?;
-    let r = host(l.resource)?;
+    let l = unsafe { loc.as_ref() }?;
+    let (r, offset) = at(l.resource)?;
     let anon = if l.kind == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX.0 as u32 {
         D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: l.footprint.Offset as u32 }
     } else {
-        D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: l.footprint }
+        let mut footprint = l.footprint;
+        footprint.Offset += offset;
+        D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint }
     };
     Some(D3D12_TEXTURE_COPY_LOCATION { pResource: borrow(r), Type: D3D12_TEXTURE_COPY_TYPE(l.kind as i32), Anonymous: anon })
 }
@@ -204,10 +236,13 @@ unsafe extern "system" fn copy_texture_region_x(
     unsafe { copy_texture_region(p, dst, x, y, z, src, area) }
 }
 
+/// A buffer that starts inside its host buffer copies as a region of its own width.
 unsafe extern "system" fn copy_resource<T: List>(p: *mut Com<T>, dst: *mut c_void, src: *mut c_void) {
-    let (Some(d), Some(s)) = (host(dst), host(src)) else { return };
+    let (Some((d, d_at)), Some((s, s_at))) = (at(dst), at(src)) else { return };
+    // SAFETY: the title's resource pointer, checked above.
+    let width = unsafe { downcast::<Resource>(dst) }.map_or(0, |r| r.inner.desc.Width);
     // SAFETY: live host resources.
-    rec(p).record(|l| unsafe { l.CopyResource(d, s) });
+    rec(p).record(|l| unsafe { if d_at == 0 && s_at == 0 { l.CopyResource(d, s) } else { l.CopyBufferRegion(d, d_at, s, s_at, width) } });
 }
 
 unsafe extern "system" fn copy_resource_x(p: *mut Com<GraphicsList>, dst: *mut c_void, src: *mut c_void, _flags: u32) {
