@@ -14,6 +14,9 @@ Usage:
       \\\\.\\pipe\\<name>.
   xsemu-core harness [--settings <file>] [--warp] [--overlay]
       The harness in a window of its own, with F3 toggling the overlay.
+  xsemu-core inspect <exe>
+      What the loader makes of an executable: sections, relocations, TLS, and every import it
+      needs by module. Runs nothing.
   xsemu-core warm-up [--full] [--progress-json]
       Nothing to build yet: reports an empty, complete warm-up.
   xsemu-core --version | --help
@@ -45,6 +48,7 @@ pub enum Command {
     Help,
     WarmUp { progress_json: bool },
     Run(RunOptions),
+    Inspect(PathBuf),
 }
 
 pub fn parse(args: &[String]) -> Result<Command, String> {
@@ -53,6 +57,10 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "--version" | "-V" | "version" => Ok(Command::Version),
         "--help" | "-h" | "help" => Ok(Command::Help),
         "warm-up" => Ok(Command::WarmUp { progress_json: args.iter().any(|a| a == "--progress-json") }),
+        "inspect" => match &args[1..] {
+            [path] if !path.starts_with("--") => Ok(Command::Inspect(PathBuf::from(path))),
+            _ => Err("inspect takes one executable".into()),
+        },
         "run" | "harness" => {
             let mut o = RunOptions::default();
             let mut it = args[1..].iter();
@@ -114,5 +122,7 @@ mod tests {
         assert!(HELP.contains("--control-pipe") && HELP.contains("--progress-json"));
         assert_eq!(parse(&args(&["warm-up", "--progress-json"])), Ok(Command::WarmUp { progress_json: true }));
         assert_eq!(parse(&[]), Ok(Command::Help));
+        assert_eq!(parse(&args(&["inspect", "T.exe"])), Ok(Command::Inspect("T.exe".into())));
+        assert!(parse(&args(&["inspect"])).is_err());
     }
 }

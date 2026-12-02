@@ -1,6 +1,6 @@
 # XSEmu Core: architecture
 
-Status: design for the rebuild that starts 2026-12-02 (ZOR-770). Phase 1 (telemetry, the F3 overlay, live settings, the embedded harness) is built in this tree; everything after it is the plan. The map of folders is [AGENTS.md](../../AGENTS.md), and this doc says why the folders are cut the way they are.
+Status: design for the rebuild that starts 2026-12-02 (ZOR-770). Phase 1 (telemetry, the F3 overlay, live settings, the embedded harness) is built in this tree, and Phase 2 is under way (section 11); everything after it is the plan. The map of folders is [AGENTS.md](../../AGENTS.md), and this doc says why the folders are cut the way they are.
 
 The XSEmu Core runs Xbox Series X|S titles on Windows PCs. The title's x64 code runs natively, and the Core supplies the console's operating system, memory, graphics, audio, input and storage on top of Windows and Direct3D 12. It's a general translation layer. It never contains code for one title: no addresses, hashes, offsets or byte patterns of a specific game. When a title shows a missing piece, the Core fixes the whole family it belongs to (an ABI, a format class, a memory path).
 
@@ -382,3 +382,10 @@ Each level is tracked per title: L0 loads (imports bound), L1 boots (first prese
 - `core/crates/core`: `xsemu-core.exe`. In Phase 1, `run` starts the harness in place of a title (`run --host-hwnd … --control-pipe … <anything>`), and `harness` opens it in a window of its own for testing without the launcher.
 
 The other modules exist as empty crates (a `lib.rs` that says what the crate owns and which phase fills it), so the map in AGENTS.md points at real folders from day one.
+
+## 11. Phase 2 as built so far
+
+- `core/crates/loader`: PE32+ x64 images from bytes. `Pe::parse` reads the headers; `Pe::map_into` lays the file out in memory the caller owns; `load` relocates to the base the caller chose, reads the import, delay-import and TLS tables from the mapped image, and writes each import's address into its IAT slot. The kernel answers each import through `Resolver` with `Bound` or `Trap` (a stub that names the import when called, so nothing returns a silent zero). Delay-loaded imports are listed, not bound. The `Census` counts bound, unresolved and delay-loaded imports per module. Every read is bounds-checked: a truncated or corrupted file is an error, never a panic (tested on every truncation and on corrupted header bytes).
+- `xsemu-core inspect <exe>` prints the loader's view of an executable: sections and protections, relocations, TLS, and the census. Checked against `objdump -p` on the CI-built `xsemu-core.exe`: same base, size, entry, 6313 relocations and 170 imports in 18 modules.
+
+Still to come in Phase 2: the package layout (`MicrosoftGame.config`, the executable it names), reserving the console address space at start and mapping the image into it, and the crash handler.

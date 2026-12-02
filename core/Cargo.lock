@@ -885,6 +885,7 @@ dependencies = [
  "windows",
  "xsemu-gpu",
  "xsemu-harness",
+ "xsemu-loader",
  "xsemu-overlay",
  "xsemu-settings",
  "xsemu-shell",

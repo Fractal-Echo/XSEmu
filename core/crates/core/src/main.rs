@@ -4,6 +4,7 @@
 #[cfg(windows)]
 mod app;
 mod cli;
+mod inspect;
 #[cfg(any(windows, test))]
 mod keys;
 
@@ -58,6 +59,16 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::Run(opts)) => run(opts),
+        Ok(Command::Inspect(path)) => match inspect::run(&path) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("xsemu-core: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Err(e) => {
             eprintln!("xsemu-core: {e}\n\n{}", cli::HELP);
             ExitCode::from(2)

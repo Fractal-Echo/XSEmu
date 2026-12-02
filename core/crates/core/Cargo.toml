@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 serde_json.workspace = true
 xsemu-harness.workspace = true
+xsemu-loader.workspace = true
 xsemu-overlay.workspace = true
 xsemu-settings.workspace = true
 xsemu-shell.workspace = true

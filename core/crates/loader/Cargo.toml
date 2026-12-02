@@ -1,5 +1,6 @@
 [package]
 name = "xsemu-loader"
+description = "Title loading: PE images, relocations, TLS, import binding and the census of unresolved imports."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
