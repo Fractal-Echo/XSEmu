@@ -188,6 +188,13 @@ fn valu_short(w: &mut Words<'_>, w0: u32) -> Result<(Op, Fields)> {
     let mut v = Valu { enc: Some(enc), vdst, ..Valu::default() };
     let src0 = bits(w0, 0, 9) as u16;
     let reads = if format == Format::Vop1 { op.sources().min(1) } else { 2 };
+    if reads == 0 {
+        // The console's compiler stores a hash in the fields of operand-free operations; the length still follows src0.
+        if matches!(src0, LITERAL | DPP16 | DPP8 | DPP8_FI | SDWA) {
+            w.next()?;
+        }
+        return Ok((op, Fields::Valu(v)));
+    }
     if reads > 1 {
         v.src[1] = vsrc1.map(Operand::Vgpr);
     }
@@ -269,7 +276,7 @@ fn vop3(w: &mut Words<'_>, w0: u32) -> Result<(Op, Fields)> {
     let w1 = w.next()?;
     let codes = [bits(w1, 0, 9) as u16, bits(w1, 9, 9) as u16, bits(w1, 18, 9) as u16];
     let n = op.sources();
-    let lit = w.literal(&codes[..n])?;
+    let lit = w.literal(if n == 0 { &codes } else { &codes[..n] })?;
     let mut v = Valu {
         enc: Some(ValuEnc::Vop3),
         vdst: bits(w0, 0, 8) as u8,

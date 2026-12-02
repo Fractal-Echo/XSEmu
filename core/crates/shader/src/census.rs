@@ -140,7 +140,7 @@ impl Census {
                     self.with_loops += u64::from(!p.loops().is_empty());
                     self.indexed += u64::from(p.instructions().any(|i| effects(i, n.wave).indexed));
                 }
-                Err(e) => *self.cfg_failed.entry(cfg_key(e)).or_default() += 1,
+                Err(e) => *self.cfg_failed.entry(cfg_key(e, &n.code)).or_default() += 1,
             }
             match crate::translate::translate(n) {
                 Ok(_) => self.translated += 1,
@@ -179,14 +179,35 @@ impl Census {
     }
 }
 
-fn cfg_key(e: crate::ir::cfg::CfgError) -> String {
+fn cfg_key(e: crate::ir::cfg::CfgError, code: &[u32]) -> String {
     use crate::ir::cfg::CfgError;
     match e {
-        CfgError::Decode(_, e) => format!("undecoded {}", undecoded_key(e)),
+        CfgError::Decode(at, e) => format!("undecoded {}, {}", undecoded_key(e), where_in(code, at as usize)),
         CfgError::BadTarget(_) => "a branch into no instruction".into(),
         CfgError::Indirect(op) => format!("indirect {}", op.name()),
         e => e.to_string(),
     }
+}
+
+/// Where a reachable word that didn't decode sits, for telling a missing operation from a wrong turn: the operation a
+/// linear sweep from the start decodes just before it (or that the word falls inside of), and the quarter of the code.
+fn where_in(code: &[u32], at: usize) -> String {
+    let (mut pos, mut prev) = (0, None);
+    while pos < at {
+        match crate::isa::decode(code, pos) {
+            Ok(i) => {
+                prev = Some(i.op.name());
+                pos += usize::from(i.words);
+            }
+            Err(_) => {
+                prev = None;
+                pos += 1;
+            }
+        }
+    }
+    let before = prev.unwrap_or("an undecoded word");
+    let inside = if pos == at { "after" } else { "inside" };
+    format!("{inside} {before}, quarter {}", 1 + 4 * at / code.len().max(1))
 }
 
 fn undecoded_key(e: DecodeError) -> String {
@@ -322,7 +343,7 @@ mod tests {
         assert_eq!(census.ops.get("s_endpgm"), Some(&(1, 1)));
         assert_eq!(census.undecoded.get("encoding 0x30"), Some(&(1, 1)));
         assert_eq!(census.in_blocks, 1);
-        assert_eq!(census.cfg_failed.get("undecoded encoding 0x30"), Some(&1));
+        assert_eq!(census.cfg_failed.get("undecoded encoding 0x30, after an undecoded word, quarter 1"), Some(&1));
         assert_eq!((census.translated, census.refused.get("a 64-lane program")), (0, Some(&2)));
         let text = census.to_string();
         assert!(
@@ -331,6 +352,17 @@ mod tests {
         );
         assert!(text.contains("  s_endpgm 1 1 translated"), "{text}");
         assert!(text.starts_with("containers 3 (1 duplicates), parsed 3, failed 0"), "{text}");
+    }
+
+    #[test]
+    fn a_shell_is_its_own_form_and_a_wrong_turn_names_its_place() {
+        let shell = build::dxbc(&[(b"DXIL", &program::build::part(0, (6, 6), b"NOBC", &[]))]);
+        let mut census = Census::default();
+        census.scan(&shell);
+        assert_eq!((census.forms.get("shell"), census.failed.len()), (Some(&1), 0), "{census}");
+        let nop = 0xBF80_0000;
+        census.scan(&native_container(&[nop, nop, nop, 0xBE80_0300, 0xC000_0000, 0xBF81_0000]));
+        assert!(census.cfg_failed.keys().any(|k| k.ends_with("after s_mov_b32, quarter 3")), "{:?}", census.cfg_failed);
     }
 
     #[test]

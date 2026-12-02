@@ -176,6 +176,14 @@ impl Inst {
                 );
             }
         }
+        if let Fields::Valu(v) = &self.fields
+            && op.sources() == 0
+            && out.len() < usize::from(self.words)
+        {
+            let at = usize::from(v.enc == Some(ValuEnc::Vop3));
+            out[at] |= u32::from(LITERAL);
+            out.resize(usize::from(self.words), 0);
+        }
         out
     }
 }
