@@ -519,3 +519,17 @@ Checked under Wine: the hub alone, and in front of a stand-in for the PC's GameI
 Contained runs 23 and 24 (host) and 20 (core) both go past GameInput to the next stop, `xcrdapi.dll!DStorageGetFactory` (the console's DirectStorage), about 4 to 5 s in. Whether the PC's GameInput delivers a device's input to the confined process is not checked yet: contained runs make no input.
 
 Still to come: the keyboard and mouse as a pad for titles that read only pads, and pause gating from the launcher.
+
+## 16. Phase 7 as built so far: DirectStorage
+
+The console's DirectStorage is its own API (`xcrdapi.dll`, `dstorage_xs.h`), not the PC's `dstorage.dll`: other interfaces, another request layout, and BCPack and swizzling in the request. `DStorageGetFactory` (`storage::exports`, added by `title_exports`) hands out one `IDStorageFactoryX` (X1, X2) of the Core's per process. Whose DirectStorage answers is the setting `storage.dstorage`: `core` (default), the Core's own; `host`, the PC's behind the console's interface, isn't built yet, so the Core's answers and the log and the overlay say so.
+
+- Files open through the sandbox's path mapping (`kernel::files::read_path`), so the package is read-only and nothing outside the package and the sandbox is reached. The title's `GetHandle` gets a synchronous handle of its own.
+- A request is checked by the console's rules (reserved bits, modes, the queue's source type, sizes) and fails with the console's error when it breaks one. What the Core doesn't do yet (BCPack, swizzling, physical pages) fails with `E_NOTIMPL` and is counted by name, never guessed.
+- Reads run on the Core's own I/O threads: one issuing thread takes requests by queue priority and starts overlapped reads on one completion port, at most 64 in flight; two completion threads finish them, inflating zlib on the CPU. A destination the CPU can't write (a GPU-only resource's range among them) fails with `E_DSTORAGE_ACCESS_VIOLATION` and is counted.
+- A status, a fence signal or an event fires once every request enqueued before it completed; a status carries the first failure in enqueue order since the status before it. Fences are signalled through the GPU module.
+- Bytes read and written, requests in flight, latency and refusals are on the overlay, and in the log when the title stops.
+
+Contained runs 29 to 32 go past `DStorageGetFactory`: the title opens 12 files through the Core's DirectStorage and makes no queue before the next stop, `d3d12_xs` `ID3D12Device::GetCustomHeapProperties` (slot 26), about 5 s in.
+
+Still to come: BCPack, swizzling and physical pages when a title asks for them, GPU-only destinations through the GPU module, IoRing measured against overlapped reads, and the PC's DirectStorage.
