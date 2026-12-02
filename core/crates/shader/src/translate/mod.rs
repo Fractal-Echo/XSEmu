@@ -9,9 +9,11 @@
 //! - A lane mask written by a vector instruction (a compare, a carry) is the ballot of its per-lane bit and EXEC.
 //! - A 64-lane program runs as two host waves of 32, one per half (the half is bit 5 of the flattened thread index, as
 //!   the host packs 32-lane waves). A lane mask stays a register pair; each half writes its ballot into its own slot
-//!   and zero into the other's, and reads its own slot. Whole-mask tests (`s_cbranch_execz`) then test the half,
-//!   which skips only code whose lanes in that half are off. Programs with other operations across the halves
-//!   ([`crate::ir::halves`]) are refused by name until the exchange between the two waves is in.
+//!   and zero into the other's, and reads its own slot. A branch that skips code while EXEC is empty then skips per
+//!   half, only where all of that half's lanes are off; the console's compiler carries values out of such a region in
+//!   VGPRs, lane by lane, so skipping it in one half changes nothing the other half sees. Programs with any other
+//!   operation across the halves, other whole-mask tests included ([`crate::ir::halves`]), are refused by name until
+//!   the exchange between the two waves is in.
 //!
 //! What the host binds (the shader ABI, this far): the program's user SGPRs as the constant buffer `b0, space 0`, dword
 //! `i` for `s[i]`. Memory, LDS, images and exports are refused until their binding is in: [`Refusal`] names the first
@@ -77,7 +79,7 @@ pub fn translate(native: &NativeProgram) -> Result<Translated> {
     let StageIo::Cs(io) = &native.io else { return Err(Refusal::Stage(native.stage)) };
     let program = Program::build(&native.code, native.stage, native.wave).map_err(Refusal::Cfg)?;
     if native.wave == Wave::W64
-        && let Some(&c) = cross_half(&program).iter().find(|&&c| c != Cross::MaskTest)
+        && let Some(&c) = cross_half(&program).iter().find(|&&c| c != Cross::ExecSkip)
     {
         return Err(Refusal::CrossHalf(c));
     }

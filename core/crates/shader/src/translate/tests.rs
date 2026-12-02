@@ -138,6 +138,16 @@ fn what_isnt_translated_is_refused_by_name() {
     w64.wave = Wave::W64;
     assert_eq!(translate(&w64).unwrap_err(), Refusal::CrossHalf(crate::ir::halves::Cross::Readfirstlane));
     assert_eq!(translate(&w64).unwrap_err().to_string(), "a 64-lane program with readfirstlane across its halves");
+    let mut vccz = cs(
+        assemble(vec![
+            vop(Op::VCmpGtU32, ValuEnc::Vopc, 0, &[Operand::Int(16), Operand::Vgpr(0)]),
+            vop(Op::VMovB32, ValuEnc::Vop1, 1, &[Operand::Vccz]),
+            Item::I(sopp(Op::SEndpgm, 0)),
+        ]),
+        0,
+    );
+    vccz.wave = Wave::W64;
+    assert_eq!(translate(&vccz).unwrap_err(), Refusal::CrossHalf(crate::ir::halves::Cross::MaskTest));
 }
 
 /// A 64-lane program whose masks only steer its lanes runs as two 32-lane halves: compares and carries into register
