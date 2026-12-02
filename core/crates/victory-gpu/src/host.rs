@@ -11929,6 +11929,40 @@ impl Split {
 /// line, in every build: what its submissions spent where (the parts add up
 /// to the first number; refreshes and copies are inside the lists' steps),
 /// and its time after each sending.
+/// What keeping track of the title's writes cost a frame, all threads
+/// (`crate::watch::tracking_stats`), with `VICTORY_SUBMISSION_TIMING=1`: the
+/// guards' lock, the changes of protection both ways, the kernel's askings,
+/// and the flushes' guarding passes (`VICTORY_GUARD_FLUSH`). Counted in every
+/// build, so a release run says what the diagnostics runs 53/54 did
+/// (ZOR-750).
+fn tracking_line(frames: f64) {
+    let t = crate::watch::tracking_stats().map(|n| n as f64 / frames);
+    if !submission_timing() {
+        return;
+    }
+    tracing::info!(
+        "write tracking per frame, all threads (VICTORY_GUARD_FLUSH is {}): the guards' lock taken {:.0} times, {:.2} ms waiting \
+         for it, {:.2} ms held; {:.2} ms in {:.0} changes of protection making {:.0} blocks read-only, {:.2} ms in {:.0} opening \
+         blocks again; {:.0} kernel askings in {:.2} ms, {:.0} of them refused; {:.1} flush passes guarding {:.0} ranges, {:.0} \
+         copies' askings answered from them",
+        if crate::watch::flush_guarding() { "on" } else { "off" },
+        t[0],
+        t[1] / 1e6,
+        t[2] / 1e6,
+        t[4] / 1e6,
+        t[3],
+        t[5],
+        t[7] / 1e6,
+        t[6],
+        t[8],
+        t[9] / 1e6,
+        t[10],
+        t[11],
+        t[12],
+        t[13],
+    );
+}
+
 fn submit_split_line(frames: f64) {
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -12776,8 +12810,10 @@ impl Batch {
         let ahead_snap = &self.ahead_snap;
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         let copy_began = std::time::Instant::now();
+        let flushed = crate::watch::guard_flush(spans.iter().filter(|r| r.0.guarded_copy()).map(|r| (r.1, r.2)));
         // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
         crate::shadow::wide_each_scoped(spans.len() + due.len(), 1, &|lo, hi| {
+            let _answer = crate::watch::answering(flushed.as_ref());
             for i in lo..hi {
                 // The textures first: they are the longer pieces.
                 let Some(i) = i.checked_sub(due.len()) else {
@@ -12841,7 +12877,9 @@ impl Batch {
         }
         let before = PREPARING[0].load(Ordering::Relaxed);
         let copy_began = std::time::Instant::now();
+        let flushed = crate::watch::guard_flush(due.iter().filter(|r| r.0.guarded_copy()).map(|r| (r.1, r.2)));
         crate::shadow::wide_each(due.len(), move |i| {
+            let _answer = crate::watch::answering(flushed.as_ref());
             let (shadow, from, to) = &due[i];
             Self::update(shadow, *from, *to);
         });
@@ -12979,6 +13017,9 @@ impl Batch {
             lap = std::time::Instant::now();
         }
         let copy_began = std::time::Instant::now();
+        // The flush's copies of view memory guarded together, before any of
+        // them is taken ([`crate::watch::guard_flush`]).
+        let flushed = crate::watch::guard_flush(self.refreshes.iter().filter(|r| r.0.guarded_copy()).map(|r| (r.1, r.2)));
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
@@ -12990,6 +13031,7 @@ impl Batch {
                 // A number to a free thread, not a job to each copy.
                 let check_noop = self.refreshes.len() > FEW && !sifted && !batch;
                 crate::shadow::wide_each_scoped(self.refreshes.len(), if check_noop { 8 } else { 1 }, &|lo, hi| {
+                    let _answer = crate::watch::answering(flushed.as_ref());
                     let mut noops = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
                         if check_noop && shadow.nothing_new(*from, *to - *from) {
@@ -13014,6 +13056,7 @@ impl Batch {
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
+            let _answer = crate::watch::answering(flushed.as_ref());
             for (shadow, from, to) in self.refreshes.drain(..) {
                 Self::update(&shadow, from, to);
             }
@@ -14123,6 +14166,7 @@ impl Meter {
         spans::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
+        tracking_line(frames);
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);
@@ -16985,6 +17029,23 @@ mod refresh_tests {
                 }
             }
         });
+    }
+
+    /// [`askings_of_other_threads_beside_a_submission`] with each copy
+    /// guarding its own range, as `VICTORY_GUARD_FLUSH=0` has it: the path
+    /// the switch gives back.
+    #[test]
+    fn askings_beside_a_submission_whose_copies_guard_alone() {
+        let _alone = crate::watch::flush_alone_in_test();
+        askings_of_other_threads_beside_a_submission();
+    }
+
+    /// [`refreshed_ranges_hold_title_memory`] with each copy guarding its own
+    /// range (`VICTORY_GUARD_FLUSH=0`).
+    #[test]
+    fn refreshed_ranges_hold_title_memory_when_copies_guard_alone() {
+        let _alone = crate::watch::flush_alone_in_test();
+        refreshed_ranges_hold_title_memory();
     }
 
     /// A copy in the card's memory, with the card's side and the sends to it
