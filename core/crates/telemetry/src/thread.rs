@@ -111,7 +111,16 @@ mod tests {
 
     #[test]
     fn the_current_thread_knows_its_registered_name() {
-        let h = spawn("test/current-name", Role::Io, current_name).unwrap();
+        let lookup = || {
+            (0..10_000).find_map(|_| {
+                let name = current_name();
+                if name.is_none() {
+                    std::thread::yield_now();
+                }
+                name
+            })
+        };
+        let h = spawn("test/current-name", Role::Io, lookup).unwrap();
         assert_eq!(h.join().unwrap().as_deref(), Some("test/current-name"));
     }
 
