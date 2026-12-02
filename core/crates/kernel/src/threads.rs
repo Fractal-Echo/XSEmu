@@ -16,12 +16,13 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{GetLastError, HANDLE, SetLastError, WIN32_ERROR};
 use windows::Win32::System::Kernel::PROCESSOR_NUMBER;
 use windows::Win32::System::SystemInformation::{
-    GROUP_AFFINITY, GetLogicalProcessorInformationEx, RelationProcessorCore, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    GROUP_AFFINITY, GetLogicalProcessorInformationEx, PROCESSOR_RELATIONSHIP, RelationProcessorCore,
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 use windows::Win32::System::Threading::{
-    CreateThread, GetCurrentProcess, GetCurrentProcessorNumberEx, GetProcessAffinityMask, GetProcessId, GetThreadGroupAffinity,
-    GetThreadId, GetThreadIdealProcessorEx, ResumeThread, SetThreadGroupAffinity, SetThreadIdealProcessorEx, THREAD_CREATE_SUSPENDED,
-    THREAD_CREATION_FLAGS, TerminateThread,
+    CreateThread, GetCurrentProcess, GetCurrentProcessorNumberEx, GetCurrentThread, GetProcessAffinityMask, GetProcessId,
+    GetThreadGroupAffinity, GetThreadId, GetThreadIdealProcessorEx, ResumeThread, SetThreadGroupAffinity, SetThreadIdealProcessorEx,
+    THREAD_CREATE_SUSPENDED, THREAD_CREATION_FLAGS, TerminateThread,
 };
 use xsemu_telemetry::thread::{Role, register_current};
 
@@ -70,20 +71,26 @@ fn host_cores() -> Vec<HostCore> {
     if unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, Some(records), &mut len) }.is_err() {
         return Vec::new();
     }
+    // Each record is a header (its relationship and size, 8 bytes) and, for a core, a
+    // PROCESSOR_RELATIONSHIP with one group: shorter than the union-sized struct.
+    const HEADER: usize = 8;
+    let bytes = buf.as_ptr().cast::<u8>();
     let mut cores = Vec::new();
     let mut at = 0usize;
-    while at + std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() <= len as usize {
-        // SAFETY: each record lies inside the buffer, `Size` bytes long, as Windows wrote it.
-        let record = unsafe { &*buf.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() };
-        if record.Size == 0 {
+    while at + HEADER + size_of::<PROCESSOR_RELATIONSHIP>() <= len as usize {
+        // SAFETY: the record's header and processor payload lie inside the `len` bytes Windows
+        // wrote; both are read unaligned.
+        let (size, core) = unsafe {
+            let size = bytes.add(at + 4).cast::<u32>().read_unaligned() as usize;
+            (size, bytes.add(at + HEADER).cast::<PROCESSOR_RELATIONSHIP>().read_unaligned())
+        };
+        if size < HEADER || at + size > len as usize {
             break;
         }
-        // SAFETY: a RelationProcessorCore record holds a PROCESSOR_RELATIONSHIP, one group per core.
-        let core = unsafe { &record.Anonymous.Processor };
         let mask = core.GroupMask[0];
         let logical = (0..64u8).filter(|b| mask.Mask & (1usize << b) != 0).collect();
         cores.push(HostCore { group: mask.Group, logical, efficiency: core.EfficiencyClass });
-        at += record.Size as usize;
+        at += size;
     }
     cores
 }
@@ -288,7 +295,7 @@ extern "system" fn set_thread_ideal_processor(thread: isize, ideal: u32) -> u32 
         let mut host = PROCESSOR_NUMBER::default();
         // SAFETY: fills `host` for the thread the title named.
         let known = unsafe { GetThreadIdealProcessorEx(handle(thread), &mut host) }.is_ok() && host.Group == cpus.group();
-        if known { cpus.title_number(host.Number) } else { 0 }
+        if known { cpus.title_number(host.Number, cpus.title_mask()) } else { 0 }
     });
     if ideal == MAXIMUM_PROCESSORS {
         return before;
@@ -307,13 +314,18 @@ extern "system" fn get_current_processor_number() -> u32 {
     let cpus = cpus();
     // SAFETY: reads the calling thread's processor.
     let now = unsafe { GetCurrentProcessorNumberEx() };
-    if now.Group == cpus.group() { cpus.title_number(now.Number) } else { cpus.count() as u32 - 1 }
+    // SAFETY: the calling thread's pseudo handle.
+    let me = unsafe { GetCurrentThread() }.0 as isize;
+    let within = title_affinity(me).unwrap_or(cpus.title_mask());
+    if now.Group == cpus.group() { cpus.title_number(now.Number, within) } else { cpus.count() as u32 - 1 }
 }
 
 #[cfg(test)]
 mod tests {
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-    use windows::Win32::System::Threading::{GetCurrentThread, GetExitCodeThread, INFINITE, WaitForSingleObject};
+    use windows::Win32::System::Threading::{
+        ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetExitCodeThread, INFINITE, WaitForSingleObject,
+    };
 
     use super::*;
 
@@ -329,7 +341,9 @@ mod tests {
 
     #[test]
     fn a_title_thread_runs_on_the_title_processors_and_pins_in_title_bits() {
-        assert!(!host_cores().is_empty(), "the host reports its cores");
+        let logical: usize = host_cores().iter().map(|c| c.logical.len()).sum();
+        // SAFETY: a plain query.
+        assert_eq!(logical, unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) } as usize, "every core, the last one too");
         let mut id = 0u32;
         // SAFETY: a start routine of the right shape, created suspended and resumed below.
         let thread = unsafe { create_thread(std::ptr::null(), 0, Some(report), 3 as *mut c_void, THREAD_CREATE_SUSPENDED.0, &mut id) };

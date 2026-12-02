@@ -99,11 +99,13 @@ impl Cpus {
         self.title.iter().enumerate().filter(|(_, h)| *h & host != 0).fold(0, |m, (k, _)| m | (1 << k))
     }
 
-    /// The title processor a host processor of the title's group counts as: the first whose host
-    /// mask holds it, else the last (a processor the title doesn't have runs the Core's threads,
-    /// next to the last title cores).
-    pub fn title_number(&self, host: u8) -> u32 {
-        let found = self.title.iter().position(|h| h & (1u64 << host) != 0);
+    /// The title processor a host processor of the title's group counts as, for a thread whose
+    /// title mask is `within`: the first of its processors whose host mask holds it (title
+    /// processors can share a host core), else the first of any, else the last (a processor the
+    /// title doesn't have runs the Core's threads, next to the last title cores).
+    pub fn title_number(&self, host: u8, within: u64) -> u32 {
+        let holds = |k: &usize| self.title[*k] & (1u64 << host) != 0;
+        let found = (0..self.count()).filter(holds).find(|k| within & (1 << k) != 0).or_else(|| (0..self.count()).find(holds));
         found.unwrap_or(self.count() - 1) as u32
     }
 }
@@ -126,8 +128,8 @@ mod tests {
         assert_eq!(cpus.core_mask(), 0b11, "the first host core is the Core's");
         assert_eq!(cpus.to_title(0xffff), 0x7f);
         assert_eq!(cpus.to_title(0b11), 0, "the Core's core runs no title processor");
-        assert_eq!(cpus.title_number(15), 6);
-        assert_eq!(cpus.title_number(0), 6, "the Core's processors count as the last title core");
+        assert_eq!(cpus.title_number(15, cpus.title_mask()), 6);
+        assert_eq!(cpus.title_number(0, cpus.title_mask()), 6, "the Core's processors count as the last title core");
     }
 
     #[test]
@@ -136,7 +138,7 @@ mod tests {
         assert_eq!(cpus.count(), 14);
         assert_eq!((cpus.to_host(0b01), cpus.to_host(0b10)), (Some(0b0100), Some(0b1000)));
         assert_eq!(cpus.to_title(0b1100), 0b11);
-        assert_eq!(cpus.title_number(3), 1);
+        assert_eq!(cpus.title_number(3, cpus.title_mask()), 1);
         let one_sibling = Cpus::plan(&cores(8, 1), true);
         assert_eq!(one_sibling.to_host(0b11), Some(0b10), "without host SMT both of a pair share the core");
     }
@@ -156,6 +158,9 @@ mod tests {
         assert_eq!(cpus.to_host(0b1000), Some(0b11));
         assert_eq!(cpus.to_host(0b1_0000), Some(0b1100), "title core 4 wraps round to the first");
         assert_eq!(cpus.core_mask(), 0b1100_0000 | 0b11_0000, "title cores 5 and 6: host cores 3 and 2");
+        assert_eq!(cpus.title_number(2, cpus.title_mask()), 0, "title cores 0 and 4 share host core 1");
+        assert_eq!(cpus.title_number(2, 0b1_0000), 4, "a thread pinned to title core 4 is on 4");
+        assert_eq!(cpus.title_number(2, 0b10), 0, "pinned elsewhere, the first sharing title core");
     }
 
     #[test]
