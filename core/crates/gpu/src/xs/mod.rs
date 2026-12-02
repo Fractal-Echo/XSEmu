@@ -51,11 +51,13 @@ pub mod screen {
     /// The newest frame the title presented, waiting up to `timeout`; none before the title has
     /// a device.
     pub fn next(timeout: Duration) -> Option<ScreenFrame> {
-        match device() {
-            Some(d) => d.inner.frames.next(timeout),
-            None => {
-                std::thread::sleep(timeout);
-                None
+        let until = std::time::Instant::now() + timeout;
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            match device() {
+                Some(d) => return d.inner.frames.next(left),
+                None if left.is_zero() => return None,
+                None => std::thread::sleep(left.min(Duration::from_millis(5))),
             }
         }
     }
