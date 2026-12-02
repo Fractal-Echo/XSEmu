@@ -305,5 +305,12 @@ class VersionedAssetName(unittest.TestCase):
             self.assertIn('sb.assetName = QStringLiteral("VIctory-SandBar-0.4.0-1a2b3c4d.zip");', source.read_text())
 
 
+    def test_a_checksum_file_that_stalls_after_its_headers_reads_as_unreadable(self):
+        answer = mock.MagicMock()
+        answer.__enter__.return_value.read.side_effect = TimeoutError("timed out")
+        with mock.patch.object(pin_runners.urllib.request, "urlopen", return_value=answer):
+            self.assertIsNone(pin_runners.fetch_text("https://example.invalid/x.sha256"))
+
+
 if __name__ == "__main__":
     unittest.main()
