@@ -32,6 +32,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "gpu.log_failures",
+        group: "GPU",
+        label: "Log GPU failures",
+        help: "Log every failing result a d3d12_xs function or method returns to the title, with the method and its inputs, once per method and result.",
+        kind: Kind::Bool { default: true },
+        apply: Apply::Restart,
+    },
+    Def {
         id: "present.vsync",
         group: "Present",
         label: "Vsync",

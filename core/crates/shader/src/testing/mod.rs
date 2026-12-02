@@ -191,6 +191,34 @@ impl Asm {
         self.inst(op(name), Fields::Smem(crate::isa::Smem { sdata, sbase, offset, soffset, glc: false, dlc: false }));
     }
 
+    /// A MUBUF load: `vdata` from the V# at `srsrc`, the index in `vaddr` (`idxen`) and the offset in the VGPR after it
+    /// (`offen`), plus `soffset` and `offset`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn buffer(&mut self, name: &str, vdata: u8, vaddr: u8, srsrc: u8, soffset: Operand, offset: u16, idxen: bool, offen: bool) {
+        let b = crate::isa::Buf {
+            offset,
+            offen,
+            idxen,
+            glc: false,
+            dlc: false,
+            slc: false,
+            tfe: false,
+            lds: false,
+            vaddr,
+            vdata,
+            srsrc,
+            soffset,
+            format: None,
+        };
+        self.inst(op(name), Fields::Buf(b));
+    }
+
+    /// A GLOBAL load: `vdst` from the address in `v[addr:addr+1]`, or in `saddr` plus `v[addr]`, plus `offset`.
+    pub fn global(&mut self, name: &str, vdst: u8, addr: u8, saddr: Option<Operand>, offset: i16) {
+        let f = crate::isa::Flat { offset, dlc: false, lds: false, glc: false, slc: false, addr, data: 0, saddr, vdst };
+        self.inst(op(name), Fields::Flat(f));
+    }
+
     pub fn sopc(&mut self, name: &str, src0: Operand, src1: Operand) {
         self.inst(op(name), Fields::Sopc { src0, src1 });
     }
@@ -321,6 +349,68 @@ fn memory_cases() -> Vec<Case> {
             memory: ranges(),
         })
         .chain([mask_offsets()])
+        .chain(vector_load_cases())
+        .collect()
+}
+
+/// Vector loads, per lane: buffer loads through a V# of each OOB_SELECT (raw, structured, structured with offset,
+/// unchecked) with VGPR, SGPR and immediate offsets, global loads from a VGPR pair and from an SGPR pair plus a VGPR, all
+/// across the page boundary and past the ranges, and one load under a partial EXEC.
+fn vector_load_cases() -> Vec<Case> {
+    use Operand::*;
+    let (s, v) = (Sgpr, Vgpr);
+    let mut a = Asm::new();
+    let vsharp = |a: &mut Asm, at: u8, stride: u32, records: u32, oob: u32| {
+        a.sop1("s_mov_b32", s(at), s(0));
+        a.sop2("s_or_b32", s(at + 1), s(1), Literal(stride << 16));
+        a.sop1("s_mov_b32", s(at + 2), Literal(records));
+        a.sop1("s_mov_b32", s(at + 3), Literal(oob << 28));
+    };
+    vsharp(&mut a, 8, 0, 200, 3);
+    vsharp(&mut a, 12, 12, 15, 1);
+    vsharp(&mut a, 16, 8, 20, 0);
+    vsharp(&mut a, 20, 0, 0, 2);
+    vsharp(&mut a, 24, 0, 1, 2);
+    vsharp(&mut a, 32, 16, 16, 3);
+    vsharp(&mut a, 36, 0, 16, 3);
+    a.sopk("s_movk_i32", s(28), 8);
+    a.v("v_lshlrev_b32", 1, &[Int(2), v(0)]);
+    a.v("v_mov_b32", 2, &[v(0)]);
+    a.v("v_and_b32", 3, &[Int(3), v(0)]);
+    a.v("v_lshlrev_b32", 3, &[Int(2), v(3)]);
+    a.v("v_lshlrev_b32", 6, &[Int(3), v(0)]);
+    a.v("v_add_nc_u32", 4, &[s(0), v(6)]);
+    a.v("v_mov_b32", 5, &[s(1)]);
+    a.buffer("buffer_load_dword", 10, 1, 8, Null, 0, false, true);
+    a.buffer("buffer_load_dwordx4", 11, 1, 8, s(28), 4, false, true);
+    a.buffer("buffer_load_dwordx3", 15, 0, 12, Null, 0, true, false);
+    a.buffer("buffer_load_dwordx2", 18, 2, 16, Null, 0, true, true);
+    a.buffer("buffer_load_dword", 20, 1, 20, Null, 0, false, true);
+    a.buffer("buffer_load_dwordx2", 21, 1, 24, s(28), 0, false, true);
+    a.global("global_load_dwordx2", 23, 1, Some(s(2)), -8);
+    a.global("global_load_dwordx4", 25, 4, None, 16);
+    a.global("global_load_dword", 29, 1, Some(s(0)), 0x7FC);
+    a.buffer("buffer_load_dword", 31, 2, 32, Null, 0, true, false);
+    a.buffer("buffer_load_dword", 32, 1, 36, s(28), 0, false, true);
+    a.v("v_mov_b32", 30, &[Int(7)]);
+    a.sop1("s_mov_b32", ExecLo, Literal(0x5555_5555));
+    a.global("global_load_dword", 30, 1, Some(s(0)), 0);
+    let code = a.finish();
+    let dump: Vec<Operand> = (10..33).map(v).collect();
+    let user_data = vec![RANGE_PAGE as u32, (RANGE_PAGE >> 32) as u32, RANGE_4G as u32, (RANGE_4G >> 32) as u32];
+    [(Wave::W32, 64), (Wave::W64, 128)]
+        .into_iter()
+        .map(|(wave, threads)| Case {
+            name: format!("vector-loads-{}", if wave == Wave::W64 { 64 } else { 32 }),
+            code: code.clone(),
+            wave,
+            threads,
+            groups: 2,
+            user_data: user_data.clone(),
+            floats: vec![false; dump.len()],
+            dump: dump.clone(),
+            memory: ranges(),
+        })
         .collect()
 }
 

@@ -1,10 +1,11 @@
 //! A reference interpreter of GFX10 compute programs, for checking what the translator writes against: one console wave
 //! at a time, its scalar state and each lane's VGPRs, written from the ISA's description of each operation and not from
 //! the translator's lowering. It takes the scalar and vector ALU operations the dispatch tests use and refuses the rest
-//! by name. Waves run one after another: nothing they can do yet (no memory, no LDS) lets one wave see another.
+//! by name. Waves run one after another: nothing they can do yet (loads of title memory, no stores or LDS) lets one wave
+//! see another.
 
 use crate::container::Wave;
-use crate::isa::{Fields, Op, Operand, Smem, Valu, ValuEnc, decode};
+use crate::isa::{Buf, Fields, Flat, Op, Operand, Smem, Valu, ValuEnc, decode};
 
 /// What a dispatch runs: groups along x of `threads` console threads each, `user_data` in the user SGPRs, the group's x
 /// id in the SGPR after them and the thread's index in `v0`.
@@ -55,6 +56,26 @@ pub fn run(d: &Dispatch<'_>) -> Result<Vec<Option<u32>>, String> {
         }
     }
     Ok(out)
+}
+
+/// The dword of title memory at `a`: bytes outside `memory`'s ranges, and every address past 47 bits, read 0.
+fn dword(memory: &[(u64, Vec<u8>)], a: u64) -> u32 {
+    if a >= 1 << 47 {
+        return 0;
+    }
+    let byte = |a: u64| {
+        memory.iter().find(|(at, bytes)| a >= *at && a - at < bytes.len() as u64).map_or(0, |(at, bytes)| bytes[(a - at) as usize])
+    };
+    u32::from_le_bytes([byte(a), byte(a + 1), byte(a + 2), byte(a + 3)])
+}
+
+/// How many dwords `name` loads, for `prefix` followed by nothing or `x<n>`.
+fn load_dwords(name: &str, prefix: &str) -> Result<u64, String> {
+    match name.strip_prefix(prefix) {
+        Some("") => Ok(1),
+        Some(rest) => rest.strip_prefix('x').and_then(|n| n.parse().ok()).ok_or_else(|| missing(name)),
+        None => err(missing(name)),
+    }
 }
 
 const VCC: usize = 106;
@@ -270,6 +291,8 @@ impl State {
                 Fields::Sopc { src0, src1 } => self.sopc(name, *src0, *src1)?,
                 Fields::Valu(v) => self.valu(inst.op, v)?,
                 Fields::Smem(s) => self.smem(name, s, memory)?,
+                Fields::Buf(b) if name.starts_with("buffer_") => self.buffer(name, b, memory)?,
+                Fields::Flat(f) if name.starts_with("global_") => self.global(name, f, memory)?,
                 _ => return err(missing(name)),
             }
             pc = next;
@@ -290,15 +313,7 @@ impl State {
         };
         let b = usize::from(s.sbase);
         let base = u64::from(self.s[b]) | u64::from(self.s[b + 1] & 0xFFFF) << 32;
-        let byte = |a: u64| {
-            memory.iter().find(|(at, bytes)| a >= *at && a - at < bytes.len() as u64).map_or(0, |(at, bytes)| bytes[(a - at) as usize])
-        };
-        let dword = |a: u64| {
-            if a >= 1 << 47 {
-                return 0;
-            }
-            u32::from_le_bytes([byte(a), byte(a + 1), byte(a + 2), byte(a + 3)])
-        };
+        let dword = |a: u64| dword(memory, a);
         let values: Vec<u32> = if name.starts_with("s_buffer_") {
             let offset = (s.offset as u32).wrapping_add(soffset);
             let stride = u64::from((self.s[b + 1] >> 16) & 0x3FFF);
@@ -314,6 +329,70 @@ impl State {
             self.swrite(Operand::from_code(u16::from(s.sdata) + i as u16, 0).ok_or("an SMEM destination")?, v)?;
         }
         Ok(())
+    }
+
+    /// `buffer_load_dword*`: in each lane EXEC enables, from the V#'s base, the SGPR offset, the stride times the index
+    /// and the offsets, each dword checked as the V#'s OOB_SELECT says: a raw buffer (3) counts the SGPR offset and not
+    /// the index, the structured ones the index and the VGPR and immediate offsets.
+    fn buffer(&mut self, name: &str, b: &Buf, memory: &[(u64, Vec<u8>)]) -> Result<(), String> {
+        if matches!(name, "buffer_gl0_inv" | "buffer_gl1_inv") {
+            return Ok(());
+        }
+        let n = load_dwords(name, "buffer_load_dword")?;
+        let r = usize::from(b.srsrc);
+        let (w1, records) = (self.s[r + 1], u64::from(self.s[r + 2]));
+        let base = u64::from(self.s[r]) | u64::from(w1 & 0xFFFF) << 32;
+        let stride = u64::from((w1 >> 16) & 0x3FFF);
+        let oob = self.s[r + 3] >> 28 & 3;
+        let soffset = u64::from(self.sread(b.soffset)?);
+        let exec = self.exec();
+        for l in (0..self.lanes).filter(|l| exec >> l & 1 != 0) {
+            let index = if b.idxen { u64::from(self.v[l][usize::from(b.vaddr)]) } else { 0 };
+            let voffset = if b.offen { self.v[l][usize::from(b.vaddr + u8::from(b.idxen))] } else { 0 };
+            let offset = u64::from(voffset.wrapping_add(b.offset.into()));
+            let address = base.wrapping_add(soffset).wrapping_add(stride * index).wrapping_add(offset);
+            for i in 0..n {
+                let end = 4 * (i + 1);
+                let inside = match oob {
+                    0 => index < records && offset + end <= stride,
+                    1 => index < records,
+                    2 => records != 0,
+                    _ => offset + soffset + end <= records,
+                };
+                let v = if inside { dword(memory, address.wrapping_add(4 * i) & !3) } else { 0 };
+                self.vload(l, b.vdata + i as u8, v);
+            }
+        }
+        Ok(())
+    }
+
+    /// `global_load_dword*`: in each lane EXEC enables, from a VGPR pair's address, or an SGPR pair's plus a VGPR's.
+    fn global(&mut self, name: &str, f: &Flat, memory: &[(u64, Vec<u8>)]) -> Result<(), String> {
+        let n = load_dwords(name, "global_load_dword")?;
+        let base = match f.saddr {
+            Some(Operand::Sgpr(r)) => Some(u64::from(self.s[usize::from(r)]) | u64::from(self.s[usize::from(r) + 1]) << 32),
+            Some(o) => return err(format!("{name} with a scalar base in {o:?}")),
+            None => None,
+        };
+        let exec = self.exec();
+        for l in (0..self.lanes).filter(|l| exec >> l & 1 != 0) {
+            let v = |k: u8| u64::from(self.v[l][usize::from(f.addr + k)]);
+            let address = match base {
+                Some(b) => b.wrapping_add(v(0)),
+                None => v(0) | v(1) << 32,
+            };
+            let address = address.wrapping_add(i64::from(f.offset) as u64);
+            for i in 0..n {
+                let x = dword(memory, address.wrapping_add(4 * i) & !3);
+                self.vload(l, f.vdst + i as u8, x);
+            }
+        }
+        Ok(())
+    }
+
+    fn vload(&mut self, lane: usize, r: u8, v: u32) {
+        self.v[lane][usize::from(r)] = v;
+        self.vdef[lane][usize::from(r)] = true;
     }
 
     fn sop2(&mut self, name: &str, d: Operand, s0: Operand, s1: Operand) -> Result<(), String> {

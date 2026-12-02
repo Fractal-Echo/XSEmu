@@ -21,6 +21,7 @@ mod descriptors;
 mod device;
 #[cfg(windows)]
 mod entry;
+pub mod failures;
 #[cfg(windows)]
 mod fence;
 #[cfg(windows)]

@@ -74,20 +74,30 @@ unsafe extern "system" fn completed(p: This) -> u64 {
 
 /// With a null event the call blocks until the value is reached, as on the PC.
 unsafe extern "system" fn set_event(p: This, value: u64, event: *mut c_void) -> Hresult {
-    // SAFETY: the title's event handle (a host handle) or null.
-    match unsafe { this(p).host.SetEventOnCompletion(value, HANDLE(event)) } {
-        Ok(()) => S_OK,
-        Err(e) => e.code().0,
-    }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the title's event handle (a host handle) or null.
+        match unsafe { this(p).host.SetEventOnCompletion(value, HANDLE(event)) } {
+            Ok(()) => S_OK,
+            Err(e) => e.code().0,
+        }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Fence::SetEventOnCompletion", || format!("p = {:?}, value = {:?}, event = {:?}", p, value, event))
 }
 
 /// A CPU signal goes straight to the host fence.
 unsafe extern "system" fn signal(p: This, value: u64) -> Hresult {
-    // SAFETY: a valid host fence.
-    match unsafe { this(p).host.Signal(value) } {
-        Ok(()) => S_OK,
-        Err(e) => e.code().0,
-    }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: a valid host fence.
+        match unsafe { this(p).host.Signal(value) } {
+            Ok(()) => S_OK,
+            Err(e) => e.code().0,
+        }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Fence::Signal", || format!("p = {:?}, value = {:?}", p, value))
 }
 
 unsafe extern "system" fn creation_flags(p: This) -> u32 {

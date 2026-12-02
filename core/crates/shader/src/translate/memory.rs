@@ -7,12 +7,22 @@
 //! Scalar loads: `s_load_dword*` from an address in an SGPR pair, `s_buffer_load_dword*` from a V#'s range, each dword
 //! checked against it (bytes `num_records`, times the stride when it has one); a dword out of range, unmapped, or past
 //! the 47-bit address space reads 0.
+//!
+//! Vector loads, per lane and only in the lanes EXEC enables: `buffer_load_dword*` (MUBUF) from a V# in four SGPRs,
+//! `global_load_dword*` from a 64-bit address in a VGPR pair or an SGPR pair plus a VGPR. A buffer address is the V#'s
+//! base, the SGPR offset, the stride times the index (`idxen`) and the VGPR (`offen`) and immediate offsets; each dword
+//! is range-checked by the V#'s OOB_SELECT: 0 the index against `num_records` and the offset against the stride, 1 the
+//! index alone, 2 only `num_records` being zero, 3 (raw) the offset plus the SGPR offset against `num_records` bytes,
+//! the stride times the index moving the address but not checked (RDNA2 ISA, "Range Checking", as measured on RDNA2
+//! hardware; "offset" is the VGPR and immediate offsets). A dword out of range or unmapped reads 0. Addresses
+//! are dword-aligned, as D3D's raw buffers are. The V#'s ADD_TID and swizzle (scratch layouts) aren't modelled yet; nor
+//! are loads to LDS or with TFE, which are refused.
 
 use super::{Ctx, RN, RO, Refusal, Result, Slot, Type, Value};
 use crate::binding::{self, Bindings, directory};
 use crate::dxil::entry::shape;
 use crate::dxil::{BinOp, CastOp, Const, Pred, TypeId};
-use crate::isa::{Op, Smem};
+use crate::isa::{Buf, Fields, Flat, Op, Smem};
 
 /// The directory's views and `b1`, made in the prologue of a program that reads title memory.
 #[derive(Clone, Copy)]
@@ -31,13 +41,18 @@ struct Page {
 
 /// Whether a program reaches title memory, so its prologue binds `b1` and the directory.
 pub(super) fn uses_memory(program: &crate::ir::Program) -> bool {
-    program.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.fields, crate::isa::Fields::Smem(_)) && dwords(i.op).is_some())
+    program
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i.fields, Fields::Smem(_) | Fields::Buf(_) | Fields::Flat(_)) && dwords(i.op).is_some())
 }
 
 /// The dwords an operation loads, for the loads this module takes.
 fn dwords(op: Op) -> Option<u32> {
     let name = op.name();
-    let rest = name.strip_prefix("s_load_dword").or_else(|| name.strip_prefix("s_buffer_load_dword"))?;
+    let rest =
+        ["s_load_dword", "s_buffer_load_dword", "buffer_load_dword", "global_load_dword"].iter().find_map(|p| name.strip_prefix(p))?;
     match rest {
         "" => Some(1),
         _ => rest.strip_prefix('x')?.parse().ok(),
@@ -150,7 +165,7 @@ impl Ctx<'_, '_> {
 
     /// `n` dwords from `address` (i64) on, dword `i` read where `read(i)` holds (an i1). The dwords span at most two
     /// pages: the first dword's and the last's.
-    fn read_dwords(&mut self, address: Value, n: u32, mut read: impl FnMut(&mut Self, u32) -> Value) -> Vec<Value> {
+    fn read_dwords(&mut self, address: Value, n: u32, non_uniform: bool, mut read: impl FnMut(&mut Self, u32) -> Value) -> Vec<Value> {
         let m = self.i64(!3);
         let address = self.b.bin(BinOp::And, address, m);
         let first = self.page(address);
@@ -182,7 +197,7 @@ impl Ctx<'_, '_> {
                     _ => Page { mapped: first.mapped, srv: first.srv, uav: first.uav, offset: first.offset },
                 };
                 let r = read(self, i);
-                self.read_dword(&page, a, r, false)
+                self.read_dword(&page, a, r, non_uniform)
             })
             .collect()
     }
@@ -221,7 +236,7 @@ pub(super) fn smem(cx: &mut Ctx<'_, '_>, op: Op, s: &Smem) -> Result<()> {
         let raw = cx.b.cmp(Pred::IEq, stride, zero);
         let bytes = cx.b.select(raw, records, scaled);
         let address = cx.b.bin(BinOp::Add, address, offset);
-        cx.read_dwords(address, n, |cx, i| {
+        cx.read_dwords(address, n, false, |cx, i| {
             let k = cx.i64(i64::from(4 * i));
             let at = cx.b.bin(BinOp::Add, offset, k);
             cx.b.cmp(Pred::IUlt, at, bytes)
@@ -233,10 +248,113 @@ pub(super) fn smem(cx: &mut Ctx<'_, '_>, op: Op, s: &Smem) -> Result<()> {
         let address = cx.b.bin(BinOp::Add, address, imm);
         let address = cx.b.bin(BinOp::Add, address, soffset);
         let yes = cx.b.module.i1(true);
-        cx.read_dwords(address, n, |_, _| yes)
+        cx.read_dwords(address, n, false, |_, _| yes)
     };
     for (i, v) in values.into_iter().enumerate() {
         cx.set(Slot::from(s.sdata) + i as Slot, v);
+    }
+    Ok(())
+}
+
+/// Refuses an instruction whose `count` VGPRs from `first` on run past v255.
+fn vgprs(op: Op, first: u8, count: u32) -> Result<()> {
+    if u32::from(first) + count > 256 { Err(Refusal::Form(op, "VGPRs past v255")) } else { Ok(()) }
+}
+
+/// A MUBUF instruction: dword loads, and the cache invalidations, which have nothing to do on the host.
+pub(super) fn buffer(cx: &mut Ctx<'_, '_>, op: Op, b: &Buf) -> Result<()> {
+    if matches!(op, Op::BufferGl0Inv | Op::BufferGl1Inv) {
+        return Ok(());
+    }
+    let n = dwords(op).ok_or(Refusal::Op(op))?;
+    if b.lds || b.tfe {
+        return Err(Refusal::Form(op, "the data to LDS or TFE"));
+    }
+    vgprs(op, b.vaddr, u32::from(b.idxen) + u32::from(b.offen))?;
+    vgprs(op, b.vdata, n)?;
+    let i64_ty = cx.i64_ty();
+    let w: Vec<Value> = (0..4).map(|i| cx.get(Slot::from(b.srsrc) + i)).collect();
+    let k = cx.i32(0xFFFF);
+    let hi = cx.b.bin(BinOp::And, w[1], k);
+    let base = cx.join(w[0], hi);
+    let k = cx.i32(16);
+    let stride = cx.b.bin(BinOp::LShr, w[1], k);
+    let k = cx.i32(0x3FFF);
+    let stride = cx.b.bin(BinOp::And, stride, k);
+    let k = cx.i32(28);
+    let oob = cx.b.bin(BinOp::LShr, w[3], k);
+    let k = cx.i32(3);
+    let oob = cx.b.bin(BinOp::And, oob, k);
+    let zero = cx.i32(0);
+    let index = if b.idxen { cx.get(cx.vgpr(b.vaddr)) } else { zero };
+    let voffset = if b.offen { cx.get(cx.vgpr(b.vaddr + u8::from(b.idxen))) } else { zero };
+    let soffset = cx.src(b.soffset)?;
+    let imm = cx.i32(b.offset.into());
+    let offset = cx.b.bin(BinOp::Add, voffset, imm);
+    let offset = cx.zext(offset, i64_ty);
+    let (wide_stride, wide_index) = (cx.zext(stride, i64_ty), cx.zext(index, i64_ty));
+    let strided = cx.b.bin(BinOp::Mul, wide_stride, wide_index);
+    let at = cx.b.bin(BinOp::Add, strided, offset);
+    let soffset = cx.zext(soffset, i64_ty);
+    let address = cx.b.bin(BinOp::Add, base, soffset);
+    let address = cx.b.bin(BinOp::Add, address, at);
+    let raw_at = cx.b.bin(BinOp::Add, offset, soffset);
+    let records = cx.zext(w[2], i64_ty);
+    let index_in = cx.b.cmp(Pred::IUlt, wide_index, records);
+    let none = cx.i64(0);
+    let has_records = cx.b.cmp(Pred::INe, records, none);
+    let active = cx.active();
+    let values = cx.read_dwords(address, n, true, |cx, i| {
+        let k = cx.i64(i64::from(4 * (i + 1)));
+        let end = cx.b.bin(BinOp::Add, offset, k);
+        let in_stride = cx.b.cmp(Pred::IUle, end, wide_stride);
+        let structured_offset = cx.b.bin(BinOp::And, index_in, in_stride);
+        let end = cx.b.bin(BinOp::Add, raw_at, k);
+        let raw = cx.b.cmp(Pred::IUle, end, records);
+        let modes = [structured_offset, index_in, has_records, raw];
+        let mut ok = raw;
+        for (mode, v) in modes.into_iter().enumerate().take(3) {
+            let m = cx.i32(mode as i64);
+            let is = cx.b.cmp(Pred::IEq, oob, m);
+            ok = cx.b.select(is, v, ok);
+        }
+        cx.b.bin(BinOp::And, ok, active)
+    });
+    for (i, v) in values.into_iter().enumerate() {
+        cx.vdst(b.vdata + i as u8, v);
+    }
+    Ok(())
+}
+
+/// A GLOBAL instruction: dword loads from a 64-bit address, unchecked but for the directory.
+pub(super) fn global(cx: &mut Ctx<'_, '_>, op: Op, f: &Flat) -> Result<()> {
+    let n = dwords(op).ok_or(Refusal::Op(op))?;
+    if f.lds {
+        return Err(Refusal::Form(op, "the data to LDS"));
+    }
+    vgprs(op, f.addr, if f.saddr.is_some() { 1 } else { 2 })?;
+    vgprs(op, f.vdst, n)?;
+    let i64_ty = cx.i64_ty();
+    let address = match f.saddr {
+        Some(o) => {
+            let slot = cx.slot_of(o).ok_or(Refusal::Form(op, "a special scalar base"))?;
+            let (lo, hi) = (cx.get(slot), cx.get(slot + 1));
+            let base = cx.join(lo, hi);
+            let v = cx.get(cx.vgpr(f.addr));
+            let v = cx.zext(v, i64_ty);
+            cx.b.bin(BinOp::Add, base, v)
+        }
+        None => {
+            let (lo, hi) = (cx.get(cx.vgpr(f.addr)), cx.get(cx.vgpr(f.addr + 1)));
+            cx.join(lo, hi)
+        }
+    };
+    let imm = cx.i64(f.offset.into());
+    let address = cx.b.bin(BinOp::Add, address, imm);
+    let active = cx.active();
+    let values = cx.read_dwords(address, n, true, |_, _| active);
+    for (i, v) in values.into_iter().enumerate() {
+        cx.vdst(f.vdst + i as u8, v);
     }
     Ok(())
 }

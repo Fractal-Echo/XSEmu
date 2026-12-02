@@ -1,10 +1,11 @@
 //! Which operations the translator takes: each one in its plainest form (registers for every operand, no modifiers, its
-//! own encoding) alone in a 32-lane compute program. Scalar memory takes its base in s[0:1]; vector memory, LDS, image,
-//! export and interpolation operations have no plain form here: the translator doesn't take them yet.
+//! own encoding) alone in a 32-lane compute program. Scalar, buffer and global memory take a base in s[0:3] or v[0:1] and
+//! an offset in v0; LDS, image, export and interpolation operations have no plain form here: the translator doesn't
+//! take them yet.
 
 use crate::container::native::ComputeIo;
 use crate::container::{HwStage, NativeProgram, StageIo, Wave};
-use crate::isa::{Fields, Format, Inst, Op, Operand, Smem, Valu, ValuEnc, decode};
+use crate::isa::{Buf, Fields, Flat, Format, Inst, Op, Operand, Smem, Valu, ValuEnc, decode};
 
 use super::{Refusal, Translated, translate};
 
@@ -19,6 +20,24 @@ pub fn plain(op: Op) -> Option<Inst> {
         Format::Sopp => Fields::Sopp { simm16: 0 },
         Format::Vop1 | Format::Vop2 | Format::Vopc | Format::Vop3 | Format::Vop3p => Fields::Valu(valu(op)),
         Format::Smem => Fields::Smem(Smem { sdata: 8, sbase: 0, offset: 0, soffset: None, glc: false, dlc: false }),
+        Format::Mubuf => Fields::Buf(Buf {
+            offset: 0,
+            offen: true,
+            idxen: false,
+            glc: false,
+            dlc: false,
+            slc: false,
+            tfe: false,
+            lds: false,
+            vaddr: 0,
+            vdata: 8,
+            srsrc: 0,
+            soffset: Operand::Sgpr(4),
+            format: None,
+        }),
+        Format::Global => {
+            Fields::Flat(Flat { offset: 0, dlc: false, lds: false, glc: false, slc: false, addr: 0, data: 2, saddr: None, vdst: 8 })
+        }
         _ => return None,
     };
     decode(&Inst { op, words: 0, fields }.encode(), 0).ok()
