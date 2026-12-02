@@ -86,7 +86,7 @@ fn texture_srv(t: &Tex) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Texture2D: D3D12_TEX2D_SRV {
                     MostDetailedMip: t.first_mip,
                     MipLevels: t.mips,
-                    PlaneSlice: 0,
+                    PlaneSlice: t.plane,
                     ResourceMinLODClamp: t.min_lod,
                 },
             },
@@ -99,7 +99,7 @@ fn texture_srv(t: &Tex) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
                     MipLevels: t.mips,
                     FirstArraySlice: t.first_slice,
                     ArraySize: t.slices,
-                    PlaneSlice: 0,
+                    PlaneSlice: t.plane,
                     ResourceMinLODClamp: t.min_lod,
                 },
             },

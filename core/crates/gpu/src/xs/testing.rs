@@ -1023,6 +1023,7 @@ mod bindless {
         const CS: &str = "ByteAddressBuffer raw : register(t0); Buffer<uint> typed : register(t1); RWByteAddressBuffer o : register(u0);\n\
                           [numthreads(1, 1, 1)] void cs() { o.Store3(0, uint3(raw.Load(0), typed[0], raw.Load(4))); }";
         let Some(code) = compile_cs(CS) else {
+            assert!(under_wine(), "Windows' own compiler takes cs_5_0");
             println!("SKIPPED: this host's HLSL compiler doesn't take the test's compute shader");
             return;
         };
@@ -1088,6 +1089,16 @@ mod bindless {
         // SAFETY: the readback buffer, which the GPU is done with.
         let got = unsafe { std::slice::from_raw_parts(resources::map(&back).cast::<u32>(), 3) };
         assert_eq!(got, [0x40, 8, 0x41], "the constant buffer at +0x100, the typed buffer from element 8");
+    }
+
+    /// Whether this is Wine, whose HLSL compiler is the only one allowed to refuse the test's shader.
+    fn under_wine() -> bool {
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in a loaded module.
+        unsafe {
+            GetModuleHandleA(windows::core::s!("ntdll.dll"))
+                .is_ok_and(|n| GetProcAddress(n, windows::core::s!("wine_get_version")).is_some())
+        }
     }
 
     /// `source`'s `cs` as cs_5_0, or none where the system's compiler refuses it (Wine's doesn't

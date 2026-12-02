@@ -54,6 +54,8 @@ pub struct Tex {
     pub first_slice: u32,
     pub slices: u32,
     pub min_lod: f32,
+    /// 1 for a view of a depth-stencil format's stencil plane.
+    pub plane: u32,
 }
 
 /// One host descriptor. Buffer ranges are in bytes from the host resource's start.
@@ -104,15 +106,15 @@ fn mapping_for(dst_sel: DstSel, source: DstSel) -> u32 {
     0x1000 | (0..4).fold(0, |m, i| m | component(dst_sel[i]) << (3 * i))
 }
 
-/// The mirror of the 32-byte console slot `words`; `find` gives the live resource holding an
-/// address.
-pub fn slot(words: &[u32; 8], find: impl Fn(u64) -> Option<Target>) -> Twins {
+/// The mirror of the 32-byte console slot `words`; `find(address, buffer)` gives the live buffer
+/// holding an address, or the texture starting at it.
+pub fn slot(words: &[u32; 8], find: impl Fn(u64, bool) -> Option<Target>) -> Twins {
     if let Some(t) = TextureDescriptor::plausible(words) {
-        return texture(&t, find(t.address).filter(|r| r.viewed.address == t.address));
+        return texture(&t, find(t.address, false).filter(|r| r.viewed.address == t.address && r.viewed.dimension != DIMENSION_BUFFER));
     }
     let v: [u32; 4] = words[..4].try_into().expect("four words");
     match BufferDescriptor::plausible(&v) {
-        Some(b) => buffer(&b, find(b.address)),
+        Some(b) => buffer(&b, find(b.address, true)),
         None => Twins::NULL,
     }
 }
@@ -158,7 +160,7 @@ fn texture(t: &TextureDescriptor, target: Option<Target>) -> Twins {
     } else {
         (t.base_array.min(res_slices - 1), 1)
     };
-    let array = res_slices > 1;
+    let array = matches!(t.kind, ImageType::D1Array | ImageType::D2Array | ImageType::D2MsaaArray) || first_slice > 0;
     let msaa = v.samples > 1;
     let dim =
         match (v.dimension, t.kind) {
@@ -194,6 +196,7 @@ fn texture(t: &TextureDescriptor, target: Option<Target>) -> Twins {
         first_slice,
         slices,
         min_lod: t.min_lod as f32 / 256.0,
+        plane: u32::from(dxgi::is_stencil_view(format)),
     };
     Twins { read: View::Texture(read), write: write_texture(t, read, v) }
 }
@@ -204,6 +207,7 @@ fn write_texture(t: &TextureDescriptor, read: Tex, v: &Viewed) -> View {
     let one = Tex { mapping: DEFAULT_MAPPING, mips: 1, min_lod: 0.0, ..read };
     View::Texture(match read.dim {
         TexDim::D2Ms | TexDim::D2MsArray => return View::Null,
+        _ if read.plane != 0 => return View::Null,
         TexDim::Cube | TexDim::CubeArray => Tex { dim: TexDim::D2Array, ..one },
         TexDim::D3 => {
             let at_mip = (v.depth_or_array >> read.first_mip).max(1);
@@ -304,8 +308,8 @@ mod tests {
         Target { viewed, offset: 0, host_format: format }
     }
 
-    fn one(t: Target) -> impl Fn(u64) -> Option<Target> {
-        move |a| (a >= t.viewed.address && a < t.viewed.address + t.viewed.width.max(1)).then_some(t)
+    fn one(t: Target) -> impl Fn(u64, bool) -> Option<Target> {
+        move |a, _| (a >= t.viewed.address && a < t.viewed.address + t.viewed.width.max(1)).then_some(t)
     }
 
     fn words(d: [u32; 8]) -> [u32; 8] {
@@ -338,7 +342,7 @@ mod tests {
         );
         let odd = CbvDesc { location: r.viewed.address + 0x104, size: 64, _pad: 0 };
         assert_eq!(slot(&cbv_words(views::cbv(Some(&odd), 0)), one(r)), Twins::NULL, "a raw view starts on 16 bytes");
-        assert_eq!(slot(&cbv_words(views::cbv(Some(&d), 0)), |_| None), Twins::NULL, "no resource holds it");
+        assert_eq!(slot(&cbv_words(views::cbv(Some(&d), 0)), |_, _| None), Twins::NULL, "no resource holds it");
     }
 
     #[test]
@@ -371,6 +375,7 @@ mod tests {
             first_slice: 1,
             slices: 2,
             min_lod: 1.5,
+            plane: 0,
         };
         assert_eq!(t.read, View::Texture(read));
         assert_eq!(t.write, View::Texture(Tex { mips: 1, min_lod: 0.0, ..read }));
@@ -382,7 +387,7 @@ mod tests {
         let c = slot(&views::srv(Some(&faces.viewed), Some(&cube)), one(faces));
         assert!(matches!(c.read, View::Texture(Tex { dim: TexDim::Cube, slices: 6, .. })));
         assert!(matches!(c.write, View::Texture(Tex { dim: TexDim::D2Array, slices: 6, mips: 1, .. })), "a cube is written as an array");
-        let moved = |a: u64| one(r)(a).map(|t| Target { viewed: Viewed { address: a - 0x100, ..t.viewed }, ..t });
+        let moved = |a: u64, b: bool| one(r)(a, b).map(|t| Target { viewed: Viewed { address: a - 0x100, ..t.viewed }, ..t });
         assert_eq!(slot(&views::srv(Some(&r.viewed), None), moved), Twins::NULL, "a T# names a resource's start");
     }
 
@@ -398,6 +403,29 @@ mod tests {
         assert!(matches!(slot(&srgb, one(typeless)).read, View::Texture(Tex { format: R8G8B8A8_UNORM_SRGB, .. })));
         let typed = texture_at(DIMENSION_TEXTURE2D, 16, 16, 1, 1, R8G8B8A8_UNORM);
         assert_eq!(slot(&srgb, one(typed)), Twins::NULL, "a typed host resource takes its own format only");
+    }
+
+    #[test]
+    fn an_array_view_stays_an_array_on_one_slice_and_a_stencil_view_reads_plane_1() {
+        let one_slice = texture_at(DIMENSION_TEXTURE2D, 64, 64, 1, 1, R8G8B8A8_UNORM);
+        let mut d = SrvDesc { format: 0, dimension: 5, mapping: DEFAULT_MAPPING, ..Default::default() };
+        d.view = [0, u32::MAX, 0, 1, 0, 0];
+        let t = slot(&views::srv(Some(&one_slice.viewed), Some(&d)), one(one_slice));
+        assert!(matches!(t.read, View::Texture(Tex { dim: TexDim::D2Array, first_slice: 0, slices: 1, .. })));
+        assert!(matches!(
+            slot(&views::srv(Some(&one_slice.viewed), None), one(one_slice)).read,
+            View::Texture(Tex { dim: TexDim::D2, .. })
+        ));
+        let depth = texture_at(DIMENSION_TEXTURE2D, 64, 64, 1, 1, 44);
+        let stencil = SrvDesc { format: 47, dimension: 4, mapping: DEFAULT_MAPPING, _pad: 0, view: [0, u32::MAX, 0, 0, 0, 0] };
+        let t = slot(&views::srv(Some(&depth.viewed), Some(&stencil)), one(depth));
+        assert!(matches!(t.read, View::Texture(Tex { format: 47, plane: 1, .. })), "{t:?}");
+        assert_eq!(t.write, View::Null, "a stencil plane isn't written through a UAV");
+        let depth_view = SrvDesc { format: 46, ..stencil };
+        assert!(matches!(
+            slot(&views::srv(Some(&depth.viewed), Some(&depth_view)), one(depth)).read,
+            View::Texture(Tex { format: 46, plane: 0, .. })
+        ));
     }
 
     #[test]

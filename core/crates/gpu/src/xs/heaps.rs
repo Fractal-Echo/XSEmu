@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORM
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
-use super::bindless::{BLOCK_PAGES, Directory, Entry, NONE, Ranges, TOP_ENTRIES, Table, Tables, UNRESOLVED};
+use super::bindless::{BLOCK_PAGES, Directory, Entry, NONE, Ranges, SamplerPool, TOP_ENTRIES, Table, Tables, UNRESOLVED};
 use super::{mirror, translate};
 
 /// Fixed places in the host heap.
@@ -82,8 +82,8 @@ fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
 struct State {
     /// The heap's lower half; each index has its write twin `uav_offset` above it.
     ranges: Ranges,
-    /// Host samplers by the S# they were made from, and how many there are.
-    sampler_ids: HashMap<[u32; 4], u32>,
+    /// The host samplers the console's sampler slots name.
+    samplers_pool: SamplerPool,
     remap_ranges: Ranges,
     tables: Tables,
     samplers: Tables,
@@ -184,7 +184,7 @@ impl Bindless {
             sampler_stride,
             typed_uav: Mutex::new(HashMap::new()),
             state: Mutex::new(State {
-                sampler_ids: HashMap::new(),
+                samplers_pool: SamplerPool::new(SAMPLERS),
                 ranges: {
                     let mut r = Ranges::new(descriptors / 2);
                     r.alloc(FIRST_FREE);
@@ -259,6 +259,7 @@ impl Bindless {
         if sampler {
             s.remap_ranges.free(t.base, count);
             for i in t.base..t.base + count {
+                s.samplers_pool.release(i);
                 // SAFETY: inside the remap.
                 unsafe { self.remap.write(i as usize, NONE) };
             }
@@ -402,8 +403,8 @@ impl Bindless {
         // SAFETY: the caller's contract.
         let words = unsafe { (address as *const [u32; 8]).read_unaligned() };
         let found = RefCell::new(None);
-        let twins = translate::slot(&words, |a| {
-            let (target, host, writable) = super::resource::target_at(a)?;
+        let twins = translate::slot(&words, |a, buffer| {
+            let (target, host, writable) = super::resource::target_at(a, buffer)?;
             *found.borrow_mut() = Some((host, writable));
             Some(target)
         });
@@ -439,31 +440,26 @@ impl Bindless {
         let _scope = owner_scope(Owner::TitleGraphics);
         // SAFETY: the caller's contract.
         let words = unsafe { (address as *const [u32; 4]).read_unaligned() };
-        let host = translate::sampler(&words).map_or(0, |s| self.host_sampler(words, &s));
+        let host = match translate::sampler(&words) {
+            Some(s) => self.host_sampler(index, words, &s),
+            None => {
+                self.lock().samplers_pool.release(index);
+                0
+            }
+        };
         // SAFETY: the remap holds every remap index.
         unsafe { self.remap.write(index as usize, host) };
     }
 
-    /// The host sampler made from `words`, made now if it is new; the first one once the host heap
-    /// is full.
-    fn host_sampler(&self, words: [u32; 4], s: &translate::Sampler) -> u32 {
-        let mut st = self.lock();
-        if let Some(&i) = st.sampler_ids.get(&words) {
-            return i;
+    /// The host sampler remap index `slot` names for `words`, made now if the pool says so.
+    fn host_sampler(&self, slot: u32, words: [u32; 4], s: &translate::Sampler) -> u32 {
+        let placed = self.lock().samplers_pool.assign(slot, words);
+        if placed.make {
+            let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.sampler_start + placed.index as usize * self.sampler_stride };
+            // SAFETY: a valid description; the handle is in our sampler heap.
+            unsafe { self.device.CreateSampler(&mirror::sampler(s), handle) };
         }
-        let i = st.sampler_ids.len() as u32;
-        if i >= SAMPLERS {
-            if i == SAMPLERS {
-                eprintln!("xsemu-core: d3d12_xs: the title uses more than {SAMPLERS} distinct samplers; the rest read as the first");
-                st.sampler_ids.insert([0; 4], u32::MAX);
-            }
-            return 0;
-        }
-        st.sampler_ids.insert(words, i);
-        let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.sampler_start + i as usize * self.sampler_stride };
-        // SAFETY: a valid description; the handle is in our sampler heap.
-        unsafe { self.device.CreateSampler(&mirror::sampler(s), handle) };
-        i
+        placed.index
     }
 
     fn typed_uav(&self, format: u32) -> bool {

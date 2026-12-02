@@ -11,7 +11,7 @@
 //!   address range with no memory behind it, so its GPU address is its own; a placed one keeps the
 //!   title's address, and the title's pages under it are never touched.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -24,6 +24,7 @@ use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 use super::abi::Iface;
+use super::bindless::AddressIndex;
 use super::com::{Class, Com, ComPtr, E_INVALIDARG, Hresult, S_OK, Unknown};
 use super::descriptors::HostView;
 use super::device::Device;
@@ -132,7 +133,7 @@ enum Backing {
 static LIVE: Mutex<Option<HashMap<u64, usize>>> = Mutex::new(None);
 /// Every live resource by its title address: where it ends, its object and serial. A descriptor
 /// names memory by address, so the mirror finds the resource holding it here.
-static BY_ADDRESS: Mutex<BTreeMap<u64, (u64, usize, u64)>> = Mutex::new(BTreeMap::new());
+static BY_ADDRESS: Mutex<Option<AddressIndex<usize>>> = Mutex::new(None);
 static SERIAL: AtomicU64 = AtomicU64::new(1);
 
 /// The console resource object is just the header (16 bytes); everything here is the Core's.
@@ -366,15 +367,11 @@ impl Resource {
     }
 }
 
-/// The live resource holding title GPU address `address` (a buffer anywhere in it, a texture at
-/// its start), with what the descriptor mirror needs of it: the translation's view of it, its host
-/// resource, and whether the host lets shaders write it.
-pub fn target_at(address: u64) -> Option<(Target, ID3D12Resource, bool)> {
-    let (raw, serial) = {
-        let by_address = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner());
-        let (_, &(_, raw, serial)) = by_address.range(..=address).next_back().filter(|(_, (end, _, _))| address < *end)?;
-        (raw, serial)
-    };
+/// The live buffer holding title GPU address `address`, or with `buffer` false the texture
+/// starting there, with what the descriptor mirror needs of it: the translation's view of it, its
+/// host resource, and whether the host lets shaders write it.
+pub fn target_at(address: u64, buffer: bool) -> Option<(Target, ID3D12Resource, bool)> {
+    let (serial, raw) = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.find(address, buffer)?;
     let r = Resource::live(raw as u64, serial)?;
     let res = &r.inner;
     // SAFETY: a valid resource.
@@ -390,8 +387,13 @@ pub fn register(r: &ComPtr<Resource>) -> bool {
     let _scope = owner_scope(Owner::TitleGraphics);
     LIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(r.inner.serial, r.as_raw() as usize);
     let res = &r.inner;
-    let end = res.address + if is_buffer(&res.desc) { res.desc.Width.max(1) } else { 1 };
-    BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).insert(res.address, (end, r.as_raw() as usize, res.serial));
+    BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(AddressIndex::new).insert(
+        res.address,
+        res.desc.Width,
+        res.serial,
+        is_buffer(&res.desc),
+        r.as_raw() as usize,
+    );
     if !is_buffer(&res.desc) {
         return true;
     }
@@ -416,11 +418,9 @@ impl Drop for Resource {
         if let Some(live) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             live.remove(&self.serial);
         }
-        let mut by_address = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner());
-        if by_address.get(&self.address).is_some_and(|&(_, _, serial)| serial == self.serial) {
-            by_address.remove(&self.address);
+        if let Some(index) = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            index.remove(self.address, self.serial);
         }
-        drop(by_address);
         if let Some(b) = self.bound.lock().unwrap_or_else(|e| e.into_inner()).take() {
             self.device.inner.bindless.unmap(b);
         }

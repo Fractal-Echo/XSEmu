@@ -205,6 +205,11 @@ fn depth_target_only(dxgi: u32) -> bool {
     matches!(dxgi, 20 | 40 | 45 | 55)
 }
 
+/// A view format that reads a depth-stencil format's stencil plane (plane 1).
+pub fn is_stencil_view(dxgi: u32) -> bool {
+    matches!(dxgi, 22 | 47)
+}
+
 /// The format a shader view of a host resource in `resource` (a DXGI format) takes to read the
 /// GFX10 format `gfx10`: the resource's own, or for a typeless resource the member of its family
 /// that reads as `gfx10`. None when the host can't view the resource that way.
