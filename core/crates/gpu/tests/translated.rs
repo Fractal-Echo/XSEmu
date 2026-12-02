@@ -1,18 +1,24 @@
 //! The shader translator checked by running what it writes: every case of `xsemu_shader::testing::suite` (hand-written
-//! programs and generated ones, 32-lane and 64-lane in halves and in pairs) translated with the test dump, dispatched on
-//! WARP, and its registers compared with the reference interpreter's. Without WARP at shader model 6.6 with 32-lane
+//! programs and generated ones, 32-lane and 64-lane in halves and in pairs, and pixel programs drawn over a row of
+//! pixels) translated with the test dump, dispatched or drawn on WARP, and its registers compared with the reference
+//! interpreter's. Without WARP at shader model 6.6 with 32-lane
 //! waves, or without `dxil.dll`, it prints SKIPPED, unless `XSEMU_REQUIRE_WARP` is set (CI sets it).
 #![cfg(windows)]
 
 use std::collections::BTreeMap;
 
 use xsemu_gpu::dispatch::{TitleMemory, Warp};
-use xsemu_shader::testing::{Case, suite};
+use xsemu_shader::container::HwStage;
+use xsemu_shader::testing::{Case, draw, suite};
+use xsemu_shader::translate::PIXEL_DUMP_WIDTH;
 
 /// Runs `container` with the case's user data and title memory, and returns the dump and the memory after it.
 fn run(warp: &Warp, container: &[u8], case: &Case) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
     let memory: Vec<_> = case.memory.iter().map(|(address, bytes)| TitleMemory { address: *address, bytes }).collect();
-    warp.run_with(container, &case.user_data, &memory, case.out_bytes(), [case.groups, 1, 1])
+    match case.stage {
+        HwStage::Ps => warp.draw_with(&draw::cover(), container, &case.user_data, &memory, case.out_bytes(), [PIXEL_DUMP_WIDTH, 1]),
+        _ => warp.run_with(container, &case.user_data, &memory, case.out_bytes(), [case.groups, 1, 1]),
+    }
 }
 
 fn differs(warp: &Warp, case: &Case) -> Result<bool, String> {
@@ -61,7 +67,8 @@ fn translated_programs_compute_what_the_reference_does() {
     let mut failures = Vec::new();
     let mut with_memory = 0;
     for case in suite() {
-        let layout = format!("{:?}", case.layout().expect("every case goes into blocks"));
+        let layout = case.layout().expect("every case goes into blocks");
+        let layout = if case.stage == HwStage::Ps { format!("pixel {layout:?}") } else { format!("{layout:?}") };
         eprintln!("{} ({layout})", case.name);
         let translated = case.translate().unwrap_or_else(|e| panic!("{}: {e}", case.name));
         let verdict = run(warp, &translated.container, &case).and_then(|(dump, memory)| case.check(&dump, &memory));

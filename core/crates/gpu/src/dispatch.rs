@@ -26,13 +26,13 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{CloseHandle, HMODULE};
+use windows::Win32::Foundation::{CloseHandle, HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::Dxc::{
     CLSID_DxcValidator, DxcCreateInstanceProc, DxcValidatorFlags_InPlaceEdit, IDxcBlob, IDxcBlob_Impl, IDxcValidator,
 };
-use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, ID3DBlob};
+use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1,
     IDXGIFactory4, IDXGIFactory6,
@@ -175,7 +175,7 @@ impl Warp {
                 adapter_name, shader_model, wave_lanes.0, wave_lanes.1
             ));
         }
-        let queue_desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() };
+        let queue_desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
         // SAFETY: a valid device and description.
         let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&queue_desc) }.map_err(|e| format!("queue: {e}"))?;
         let (validator, dxil) = validator()?;
@@ -202,9 +202,37 @@ impl Warp {
         let packed = Packed::new(memory.iter().map(|m| (m.address, m.bytes.len() as u64)))?;
         let validator = self.validator.lock().map_err(|_| "the validator's lock is poisoned")?;
         let signed = sign(&validator, container)?;
-        self.dispatch(&signed, memory, &packed, Dispatch { user_data, out_bytes, groups, repeats: 0 })
+        self.dispatch(&signed, memory, &packed, Dispatch { user_data, out_bytes, groups, repeats: 0, draw: None })
             .map(|ran| (ran.dump, ran.ranges))
             .map_err(|e| format!("dispatch: {e}"))
+    }
+
+    /// Draws one triangle over a viewport of `size` pixels with the vertex shader `vertex` (three vertices, no input
+    /// layout) and the pixel shader `pixel`, which writes only the dump and title memory (no render target), with the
+    /// binding contract's root signature as [`Warp::run_with`] has it, and returns what `run_with` does. Pixel shaders
+    /// need shader model 6.7.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_with(
+        &self,
+        vertex: &[u8],
+        pixel: &[u8],
+        user_data: &[u32],
+        memory: &[TitleMemory<'_>],
+        out_bytes: usize,
+        size: [u32; 2],
+    ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
+        if self.caps.shader_model < 0x67 {
+            return Err(format!("{} has shader model {:x}; pixel shaders need 67", self.caps.adapter, self.caps.shader_model));
+        }
+        let _scope = owner_scope(Owner::GpuStaging);
+        let packed = Packed::new(memory.iter().map(|m| (m.address, m.bytes.len() as u64)))?;
+        let validator = self.validator.lock().map_err(|_| "the validator's lock is poisoned")?;
+        let (vertex, pixel) = (sign(&validator, vertex)?, sign(&validator, pixel)?);
+        drop(validator);
+        let draw = Some(Draw { vertex: &vertex, size });
+        self.dispatch(&pixel, memory, &packed, Dispatch { user_data, out_bytes, groups: [0; 3], repeats: 0, draw })
+            .map(|ran| (ran.dump, ran.ranges))
+            .map_err(|e| format!("draw: {e}"))
     }
 
     /// Dispatches as [`Warp::run_with`] does, then `repeats` more times, and returns each repeat's GPU time in
@@ -226,13 +254,13 @@ impl Warp {
         // SAFETY: a valid queue.
         let frequency = unsafe { self.queue.GetTimestampFrequency() }.map_err(|e| format!("timestamp frequency: {e}"))?;
         let ran = self
-            .dispatch(&signed, memory, &packed, Dispatch { user_data, out_bytes, groups, repeats })
+            .dispatch(&signed, memory, &packed, Dispatch { user_data, out_bytes, groups, repeats, draw: None })
             .map_err(|e| format!("dispatch: {e}"))?;
         Ok(ran.ticks.chunks(2).map(|t| t[1].saturating_sub(t[0]) as f64 * 1e6 / frequency as f64).collect())
     }
 
     fn dispatch(&self, shader: &[u8], memory: &[TitleMemory<'_>], packed: &Packed, d: Dispatch<'_>) -> windows::core::Result<Ran> {
-        let Dispatch { user_data, out_bytes, groups, repeats } = d;
+        let Dispatch { user_data, out_bytes, groups, repeats, draw } = d;
         let device = &self.device;
         let root_descriptor = |kind, register, space| D3D12_ROOT_PARAMETER1 {
             ParameterType: kind,
@@ -255,14 +283,38 @@ impl Warp {
             &params,
             D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
         )?;
-        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            // SAFETY: a bitwise copy of the interface pointer without AddRef, used while `root` is alive and never dropped.
-            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.as_ptr().cast(), BytecodeLength: shader.len() },
-            ..Default::default()
+        let bytecode = |code: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() };
+        // SAFETY: valid descriptions whose pointers outlive the calls; the root signature is a bitwise copy of the
+        // interface pointer without AddRef, used while `root` is alive and never dropped.
+        let pso: ID3D12PipelineState = unsafe {
+            match &draw {
+                None => device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: bytecode(shader),
+                    ..Default::default()
+                })?,
+                Some(draw) => {
+                    let mut blend = D3D12_BLEND_DESC::default();
+                    blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+                    device.CreateGraphicsPipelineState(&D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        VS: bytecode(draw.vertex),
+                        PS: bytecode(shader),
+                        BlendState: blend,
+                        SampleMask: u32::MAX,
+                        RasterizerState: D3D12_RASTERIZER_DESC {
+                            FillMode: D3D12_FILL_MODE_SOLID,
+                            CullMode: D3D12_CULL_MODE_NONE,
+                            DepthClipEnable: true.into(),
+                            ..Default::default()
+                        },
+                        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        ..Default::default()
+                    })?
+                }
+            }
         };
-        // SAFETY: a valid description whose pointers outlive the call.
-        let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&desc)? };
 
         let bindings = Bindings {
             directory_top: TOP,
@@ -370,18 +422,34 @@ impl Warp {
         // SAFETY: every object is valid; once the list is submitted, nothing it uses is released before the fence
         // reaches 1, and a failed wait leaks them instead.
         unsafe {
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
-            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, &pso)?;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &pso)?;
             list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
             if let Some((host, init, _)) = &title_buffers {
                 list.CopyBufferRegion(host, 0, init, 0, title_len);
                 list.ResourceBarrier(&[d3d::transition(host, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
             }
-            list.SetComputeRootSignature(&root);
-            list.SetComputeRootConstantBufferView(0, constants.GetGPUVirtualAddress());
-            list.SetComputeRootConstantBufferView(1, bindings.GetGPUVirtualAddress());
-            list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
-            list.Dispatch(groups[0], groups[1], groups[2]);
+            match &draw {
+                None => {
+                    list.SetComputeRootSignature(&root);
+                    list.SetComputeRootConstantBufferView(0, constants.GetGPUVirtualAddress());
+                    list.SetComputeRootConstantBufferView(1, bindings.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+                    list.Dispatch(groups[0], groups[1], groups[2]);
+                }
+                Some(Draw { size: [w, h], .. }) => {
+                    list.SetGraphicsRootSignature(&root);
+                    list.SetGraphicsRootConstantBufferView(0, constants.GetGPUVirtualAddress());
+                    list.SetGraphicsRootConstantBufferView(1, bindings.GetGPUVirtualAddress());
+                    list.SetGraphicsRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+                    let viewport =
+                        D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: *w as f32, Height: *h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+                    list.RSSetViewports(&[viewport]);
+                    list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: *w as i32, bottom: *h as i32 }]);
+                    list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    list.DrawInstanced(3, 1, 0, 0);
+                }
+            }
             let timestamps = 2 * repeats;
             let queries = if repeats == 0 {
                 None
@@ -453,12 +521,19 @@ impl Warp {
     }
 }
 
-/// One dispatch: its user data, dump size and groups, and how many timed repeats follow it.
+/// One dispatch: its user data, dump size and groups, and how many timed repeats follow it; or one draw instead.
 struct Dispatch<'a> {
     user_data: &'a [u32],
     out_bytes: usize,
     groups: [u32; 3],
     repeats: u32,
+    draw: Option<Draw<'a>>,
+}
+
+/// A draw of three vertices with the signed vertex shader `vertex`, over a viewport of `size` pixels.
+struct Draw<'a> {
+    vertex: &'a [u8],
+    size: [u32; 2],
 }
 
 /// What a dispatch gives back: the dump, each range of title memory after it, and the repeats' timestamps.

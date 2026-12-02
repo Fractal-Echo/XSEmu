@@ -12,6 +12,9 @@ use crate::isa::{Buf, Fields, Flat, Op, Operand, Smem, Valu, ValuEnc, decode};
 pub struct Dispatch<'a> {
     pub code: &'a [u32],
     pub wave: Wave,
+    /// A pixel program: each thread is a pixel in a wave of its own, the only lane of it in EXEC (lane-local programs
+    /// alone compute the same whatever other pixels share their wave).
+    pub pixels: bool,
     pub threads: u32,
     pub groups: u32,
     pub user_data: &'a [u32],
@@ -29,14 +32,15 @@ pub fn run(d: &Dispatch<'_>) -> Result<Ran, String> {
     let per = d.dump.len();
     let mut out = vec![None; (d.groups * d.threads) as usize * per];
     for g in 0..d.groups {
-        for w in 0..d.threads.div_ceil(lanes) {
+        let (waves, per_wave) = if d.pixels { (d.threads, 1) } else { (d.threads.div_ceil(lanes), lanes) };
+        for w in 0..waves {
             let mut st = State::new(lanes as usize);
             for (i, &u) in d.user_data.iter().chain([g].iter()).enumerate() {
                 st.swrite(Operand::Sgpr(i as u8), u)?;
             }
             let mut exec = 0u64;
-            for l in 0..lanes {
-                let t = w * lanes + l;
+            for l in 0..per_wave {
+                let t = w * per_wave + l;
                 st.v[l as usize][0] = t;
                 st.vdef[l as usize][0] = true;
                 if t < d.threads {
@@ -45,8 +49,8 @@ pub fn run(d: &Dispatch<'_>) -> Result<Ran, String> {
             }
             st.set_mask(EXEC, exec);
             st.run(d.code, &mut memory)?;
-            for l in 0..lanes {
-                let t = w * lanes + l;
+            for l in 0..per_wave {
+                let t = w * per_wave + l;
                 if t >= d.threads {
                     continue;
                 }

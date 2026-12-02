@@ -60,7 +60,8 @@ pub(super) struct Pixel {
 }
 
 impl Pixel {
-    pub fn new(program: &Program, input_addr: u32) -> Result<Pixel> {
+    /// With `dumping`, the test dump's pixel position is read too.
+    pub fn new(program: &Program, input_addr: u32, dumping: bool) -> Result<Pixel> {
         let mut p = Pixel::default();
         for inst in program.blocks.iter().flat_map(|b| &b.insts) {
             let Fields::Exp(e) = &inst.fields else { continue };
@@ -99,7 +100,7 @@ impl Pixel {
             p.vgprs.push((bit, next));
             next += count;
         }
-        let uses_position = p.vgprs.iter().any(|&(bit, _)| matches!(bit, 8..=10 | 15));
+        let uses_position = dumping || p.vgprs.iter().any(|&(bit, _)| matches!(bit, 8..=10 | 15));
         if uses_position {
             p.position = Some(p.inputs.len() as u32);
             p.inputs.push(element("SV_Position", semantic::POSITION, component::F32, interp::LINEAR_NOPERSPECTIVE, 0, 4));
@@ -177,12 +178,7 @@ impl Ctx<'_, '_> {
             self.set(EXEC + 1, zero);
         }
         self.set(VALID, yes);
-        let undef = self.b.module.undef(self.t.i32);
-        let load = |cx: &mut Self, id: u32, col: u8| {
-            let args = [cx.i32(4), cx.i32(id.into()), cx.i32(0), cx.b.module.i8(col.into()), undef];
-            let f = cx.b.module.declare("dx.op.loadInput.f32", cx.t.f32, &[cx.t.i32, cx.t.i32, cx.t.i32, cx.t.i8, cx.t.i32], super::RN);
-            cx.b.call(f, args.to_vec())
-        };
+        let load = |cx: &mut Self, id: u32, col: u8| cx.load_input(id, col);
         for &(bit, vgpr) in &p.vgprs {
             let slot = super::VGPR + Slot::from(vgpr);
             match bit {
@@ -217,6 +213,28 @@ impl Ctx<'_, '_> {
         }
     }
 
+    fn load_input(&mut self, id: u32, col: u8) -> crate::dxil::Value {
+        let undef = self.b.module.undef(self.t.i32);
+        let args = [self.i32(4), self.i32(id.into()), self.i32(0), self.b.module.i8(col.into()), undef];
+        let params = [self.t.i32, self.t.i32, self.t.i32, self.t.i8, self.t.i32];
+        let f = self.b.module.declare("dx.op.loadInput.f32", self.t.f32, &params, super::RN);
+        self.b.call(f, args.to_vec())
+    }
+
+    /// The test dump's thread for this pixel (`y * PIXEL_DUMP_WIDTH + x`), and whether it's a pixel and not a helper.
+    pub(super) fn dumped_pixel(&mut self, p: &Pixel) -> (crate::dxil::Value, crate::dxil::Value) {
+        let id = p.position.unwrap_or_default();
+        let (x, y) = (self.load_input(id, 0), self.load_input(id, 1));
+        let x = self.b.cast(CastOp::FPToUI, x, self.t.i32);
+        let y = self.b.cast(CastOp::FPToUI, y, self.t.i32);
+        let width = self.i32(super::PIXEL_DUMP_WIDTH.into());
+        let row = self.b.bin(BinOp::Mul, y, width);
+        let thread = self.b.bin(BinOp::Add, row, x);
+        let helper = self.op_call("dx.op.isHelperLane.i1", 221, self.t.i1, &[], super::RO, &[]);
+        let yes = self.b.module.i1(true);
+        (thread, self.b.bin(BinOp::Xor, helper, yes))
+    }
+
     /// `exp`: the enabled components into this lane's export slots, and a valid-mask export's kept pixels.
     pub(super) fn export(&mut self, e: &Exp) -> Result<()> {
         if !matches!(self.layout, Layout::Wave32 | Layout::Lower) {
@@ -249,6 +267,9 @@ impl Ctx<'_, '_> {
         let discard = self.b.module.declare("dx.op.discard", self.t.void, &[self.t.i32, self.t.i1], super::NU);
         let code = self.i32(82);
         self.b.call(discard, vec![code, kill]);
+        if p.outputs.is_empty() {
+            return;
+        }
         let store = self.b.module.declare(
             "dx.op.storeOutput.f32",
             self.t.void,

@@ -4,23 +4,27 @@
 //! empty-EXEC first-lane read, lane reads and writes across halves, partial waves); [`generate`] writes random programs
 //! from the operations the translator and the reference both take, in each layout.
 
+pub mod draw;
 pub mod generate;
 pub mod reference;
 #[cfg(test)]
 mod tests;
 
-use crate::container::native::ComputeIo;
+use crate::container::native::{ComputeIo, RootParam, RootType};
 use crate::container::{HwStage, NativeProgram, StageIo, Wave};
 use crate::ir::Program;
 use crate::isa::{Fields, Inst, Op, Operand, Valu, ValuEnc};
 use crate::translate::{Layout, Refusal, Translated, layout, translate_dumping};
 
 /// A compute program and its dispatch: `groups` groups along x of `threads` threads, `user_data` in the user SGPRs, the
-/// group's x id in the SGPR after them, the thread's index in `v0`.
+/// group's x id in the SGPR after them, the thread's index in `v0`. A pixel program instead draws a row of `threads`
+/// pixels (one group), [`draw::cover`] in front of it: pixel `x` gets `POS_FIXED_PT`, which is `x`, in `v0`, and the
+/// SGPR after the user data reads 0.
 #[derive(Clone, Debug)]
 pub struct Case {
     pub name: String,
     pub code: Vec<u32>,
+    pub stage: HwStage,
     pub wave: Wave,
     pub threads: u32,
     pub groups: u32,
@@ -34,15 +38,31 @@ pub struct Case {
 
 impl Case {
     pub fn native(&self) -> NativeProgram {
+        let users = self.user_data.len() as u32;
+        let (io, layout) = match self.stage {
+            HwStage::Ps => {
+                let io = StageIo::Ps { inputs: Vec::new(), input_addr: 1 << 15, db_shader_control: 0, patches: Vec::new() };
+                let user = RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: users,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                };
+                (io, vec![user])
+            }
+            _ => (StageIo::Cs(ComputeIo { rsrc2: users << 1 | 1 << 7, threads: [self.threads, 1, 1] }), Vec::new()),
+        };
         NativeProgram {
-            stage: HwStage::Cs,
+            stage: self.stage,
             wave: self.wave,
             vgprs: 256,
             sgprs: 106,
             lds_bytes: 0,
-            layout: Vec::new(),
+            layout,
             used: Vec::new(),
-            io: StageIo::Cs(ComputeIo { rsrc2: (self.user_data.len() as u32) << 1 | 1 << 7, threads: [self.threads, 1, 1] }),
+            io,
             code: self.code.clone(),
         }
     }
@@ -52,7 +72,12 @@ impl Case {
     }
 
     pub fn layout(&self) -> Option<Layout> {
-        Program::build(&self.code, HwStage::Cs, self.wave).ok().map(|p| layout(&p))
+        let program = Program::build(&self.code, self.stage, self.wave).ok()?;
+        Some(match (self.stage, self.wave) {
+            (HwStage::Ps, Wave::W64) => Layout::Lower,
+            (HwStage::Ps, _) => Layout::Wave32,
+            _ => layout(&program),
+        })
     }
 
     /// The bytes of the dump: one dword per register per thread.
@@ -65,6 +90,7 @@ impl Case {
         reference::run(&reference::Dispatch {
             code: &self.code,
             wave: self.wave,
+            pixels: self.stage == HwStage::Ps,
             threads: self.threads,
             groups: self.groups,
             user_data: &self.user_data,
@@ -320,6 +346,10 @@ pub fn suite() -> Vec<Case> {
         out.push(generate::lane_local(seed, Wave::W64, pick(&[128, 96])));
         out.push(generate::any(seed, Wave::W32, pick(&[64, 40, 96])));
         out.push(generate::any(seed, Wave::W64, pick(&[128, 40, 96])));
+        if seed < 8 {
+            out.push(generate::pixel(seed, Wave::W32, crate::translate::PIXEL_DUMP_WIDTH));
+            out.push(generate::pixel(seed, Wave::W64, crate::translate::PIXEL_DUMP_WIDTH));
+        }
     }
     out
 }
@@ -373,6 +403,7 @@ fn memory_cases() -> Vec<Case> {
     [(Wave::W32, 64), (Wave::W64, 128)]
         .into_iter()
         .map(|(wave, threads)| Case {
+            stage: HwStage::Cs,
             name: format!("scalar-loads-{}", if wave == Wave::W64 { 64 } else { 32 }),
             code: code.clone(),
             wave,
@@ -438,6 +469,7 @@ fn vector_load_cases() -> Vec<Case> {
     [(Wave::W32, 64), (Wave::W64, 128)]
         .into_iter()
         .map(|(wave, threads)| Case {
+            stage: HwStage::Cs,
             name: format!("vector-loads-{}", if wave == Wave::W64 { 64 } else { 32 }),
             code: code.clone(),
             wave,
@@ -507,6 +539,7 @@ fn store_cases() -> Vec<Case> {
     [Wave::W32, Wave::W64]
         .into_iter()
         .map(|wave| Case {
+            stage: HwStage::Cs,
             name: format!("stores-{}", if wave == Wave::W64 { 64 } else { 32 }),
             code: code.clone(),
             wave,
@@ -538,6 +571,7 @@ fn format_cases() -> Vec<Case> {
     let memory = vec![(RANGE_PAGE, (0..1024).map(|_| r.word() as u8).collect::<Vec<u8>>())];
     let user_data = vec![RANGE_PAGE as u32, (RANGE_PAGE >> 32) as u32];
     let case = |name: String, wave, code: Vec<u32>, dump: Vec<Operand>| Case {
+        stage: HwStage::Cs,
         name,
         code,
         wave,
@@ -603,6 +637,7 @@ fn mask_offsets() -> Case {
     a.smem("s_load_dwordx2", 10, 0, 0, Some(s(5)));
     let dump: Vec<Operand> = (4..12).map(s).collect();
     Case {
+        stage: HwStage::Cs,
         name: "scalar-loads-mask-offsets-64".into(),
         code: a.finish(),
         wave: Wave::W64,
@@ -638,6 +673,7 @@ pub fn cases() -> Vec<Case> {
         a.v("v_mov_b32", 2 + i, &[s(20 + i)]);
     }
     out.push(Case {
+        stage: HwStage::Cs,
         name: "readfirstlane-exec".into(),
         code: a.finish(),
         wave: Wave::W64,
@@ -665,6 +701,7 @@ pub fn cases() -> Vec<Case> {
     a.v("v_mbcnt_lo_u32_b32", 5, &[s(20), Int(0)]);
     a.v("v_mbcnt_hi_u32_b32", 5, &[s(21), v(5)]);
     out.push(Case {
+        stage: HwStage::Cs,
         name: "lanes-across-halves".into(),
         code: a.finish(),
         wave: Wave::W64,
@@ -688,6 +725,7 @@ pub fn cases() -> Vec<Case> {
         }
         a.v("v_add_nc_u32", 3, &[s(4), v(0)]);
         out.push(Case {
+            stage: HwStage::Cs,
             name: format!("partial-wave{}-{threads}", if wave == Wave::W64 { 64 } else { 32 }),
             code: a.finish(),
             wave,

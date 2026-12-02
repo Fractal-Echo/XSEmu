@@ -366,8 +366,10 @@ fn pixel_programs_translate_to_valid_dxil() {
             exp(8, 0x1, [2, 0, 0, 0], true),
             Item::I(sopp(SEndpgm, 0)),
         ]);
-        let t = translate(&ps(code, wave, addr)).unwrap();
+        let t = translate(&ps(code.clone(), wave, addr)).unwrap();
         check(&format!("pixel {wave:?}"), &t);
+        let t = translate_dumping(&ps(code, wave, addr), &[Operand::Vgpr(0), Operand::Vgpr(6), Operand::Sgpr(6)]).unwrap();
+        check(&format!("pixel {wave:?}, dumping"), &t);
     }
 }
 
