@@ -5,13 +5,15 @@ A runner the launcher installs from a release (RunnerSpec::Install::ReleaseAsset
 the asset name and the asset's SHA-256 in launcher/src/core/Runner.cpp. That pin is what a fresh
 install downloads, so a fork that publishes every day leaves it behind between launcher releases.
 
-This script reads the pins out of Runner.cpp, asks each runner's GitHub repository for its newest
-release, and moves the pin to it when, and only when, nothing else has to change:
+This script reads the pins out of Runner.cpp, asks each runner's repository for its newest release
+(on GitHub, or on the Gitea or Forgejo forge the runner's `forge` names, through <forge>/api/v1), and
+moves the pin to it when, and only when, nothing else has to change:
 
   * the pin names no file inside the asset (fileSha256), which a move would leave stale,
   * the runner installs from a release asset, or from a mirrored source archive (below), not from
     a Git commit and not custom,
-  * the newest release publishes a digest (`sha256:...`) for its asset,
+  * the newest release publishes a digest (`sha256:...`) for its asset; Gitea and Forgejo publish
+    none, so there the release's own checksum file (below) is the digest, and without one the pin stays,
   * the asset has the same file name the pin names, or the same name with the version and a commit
     id moved along (`VIctory-SandBar-0.3.0-e8d65e5a.zip` -> `VIctory-SandBar-0.4.0-1a2b3c4d.zip`);
     any other renamed asset is a layout change to review,
@@ -38,6 +40,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,12 +73,16 @@ class Pin:
     install: str
     tag_span: tuple[int, int]
     sha_span: tuple[int, int]
-    index: str = ""  # a mirrored source archive's index.json; empty: the GitHub repository's releases
+    index: str = ""  # a mirrored source archive's index.json; empty: the repository's releases
+    forge: str = ""  # the Gitea or Forgejo the repository is on (its web root); empty: GitHub
     asset_span: tuple[int, int] | None = None
     pins_inner_files: bool = False  # fileSha256: files inside the asset are pinned too, which a move would leave behind
 
     def describe(self) -> str:
-        return f"{self.runner_id} ({self.index or self.repo}) {self.tag} {self.asset}"
+        return f"{self.runner_id} ({self.index or self.repo_label()}) {self.tag} {self.asset}"
+
+    def repo_label(self) -> str:
+        return f"{self.forge.rstrip('/')}/{self.repo}" if self.forge else self.repo
 
 
 def _string_literal(value: str) -> str | None:
@@ -140,6 +147,7 @@ def read_pins(text: str) -> list[Pin]:
                 tag_span=spans[name]["releaseTag"],
                 sha_span=spans[name]["assetSha256"],
                 index=index,
+                forge=values.get("forge", ""),
                 asset_span=spans[name].get("assetName"),
                 pins_inner_files="fileSha256" in values,
             )
@@ -266,6 +274,18 @@ def checksum_asset(release: dict, asset_name: str) -> dict | None:
     return None
 
 
+def published_sha(text: str, asset_name: str) -> str | None:
+    """The SHA-256 a checksum file names for the asset: the first word of its first line that is a
+    single word or ends with the asset's name; None when no line does."""
+    for line in text.splitlines():
+        words = line.replace("*", " ").split()
+        if not words:
+            continue
+        if len(words) == 1 or words[-1] == asset_name:
+            return words[0].lower()
+    return None
+
+
 def checksum_disagrees(release: dict, asset_name: str, sha: str, fetch_text) -> str | None:
     """Why the release's own checksum file does not back the digest, or None when it does or there is
     no such file. Its first word, or the word before the asset's name on a line, is the SHA-256."""
@@ -276,15 +296,30 @@ def checksum_disagrees(release: dict, asset_name: str, sha: str, fetch_text) -> 
     text = fetch_text(url) if url else None
     if text is None:
         return f"{published.get('name')} could not be read, so the digest cannot be checked against it"
-    for line in text.splitlines():
-        words = line.replace("*", " ").split()
-        if not words:
-            continue
-        if len(words) == 1 or words[-1] == asset_name:
-            if words[0].lower() == sha:
-                return None
-            return f"{published.get('name')} names {words[0].lower()}, not the digest {sha}"
-    return f"{published.get('name')} names no SHA-256 for {asset_name}"
+    named = published_sha(text, asset_name)
+    if named is None:
+        return f"{published.get('name')} names no SHA-256 for {asset_name}"
+    if named == sha:
+        return None
+    return f"{published.get('name')} names {named}, not the digest {sha}"
+
+
+def with_checksum_digest(pin: Pin, release: dict | None, fetch_text) -> dict | None:
+    """A Gitea or Forgejo release with the digest GitHub would publish filled in for the asset that
+    stands in for the pin, from the release's own checksum file. Without a readable one that names a
+    SHA-256 the asset keeps no digest, and decide() leaves the pin."""
+    if release is None:
+        return None
+    asset = matching_asset(pin, release)
+    if asset is None or asset.get("digest"):
+        return release
+    published = checksum_asset(release, str(asset.get("name", "")))
+    url = str((published or {}).get("browser_download_url") or "")
+    text = fetch_text(url) if url else None
+    sha = published_sha(text, str(asset.get("name", ""))) if text is not None else None
+    if sha is not None and SHA256.fullmatch(sha):
+        asset["digest"] = "sha256:" + sha
+    return release
 
 
 def decide(pin: Pin, release: dict | None) -> tuple[str, str, str] | None:
@@ -311,7 +346,9 @@ def decide(pin: Pin, release: dict | None) -> tuple[str, str, str] | None:
 def refusal(pin: Pin, release: dict | None) -> str | None:
     """Why this runner is left alone, when it is worth saying."""
     if release is None:
-        return "the index did not list the archive" if pin.index else "GitHub did not answer with a release"
+        if pin.index:
+            return "the index did not list the archive"
+        return f"{urllib.parse.urlsplit(pin.forge).hostname if pin.forge else 'GitHub'} did not answer with a release"
     tag = str(release.get("tag_name", "")).strip()
     if not tag or not is_newer(tag, pin.tag):
         return None
@@ -361,10 +398,19 @@ def changed_lines_are_pins(diff: str) -> bool:
     return True
 
 
-def fetch_latest(repo: str, api: str, token: str | None) -> dict | None:
+def latest_release(pin: Pin, github_api: str, token: str | None) -> dict | None:
+    """The newest release of the pin's repository. A Gitea or Forgejo forge is asked at its own API and
+    never sees the GitHub token."""
+    if pin.forge:
+        api = pin.forge.rstrip("/") + "/api/v1"
+        return with_checksum_digest(pin, fetch_latest(pin.repo, api, None, accept="application/json"), fetch_text)
+    return fetch_latest(pin.repo, github_api, token)
+
+
+def fetch_latest(repo: str, api: str, token: str | None, accept: str = "application/vnd.github+json") -> dict | None:
     url = f"{api.rstrip('/')}/repos/{repo}/releases/latest"
     request = urllib.request.Request(url)
-    request.add_header("Accept", "application/vnd.github+json")
+    request.add_header("Accept", accept)
     request.add_header("User-Agent", "xsemu-pin-runners")
     if token:
         request.add_header("Authorization", f"BEARER {token}")
@@ -443,7 +489,7 @@ def main(argv: list[str]) -> int:
                 continue
             release = release_from_index(index, pin.asset)
         else:
-            release = fetch_latest(pin.repo, args.api, token)
+            release = latest_release(pin, args.api, token)
         decided = decide(pin, release)
         if decided is None:
             reason = refusal(pin, release)
@@ -462,7 +508,7 @@ def main(argv: list[str]) -> int:
 
     if args.report is not None:
         args.report.write_text(
-            json.dumps([{"id": pin.runner_id, "repo": pin.repo or pin.index, "from": pin.tag, "to": tag, "sha256": sha, "asset": asset}
+            json.dumps([{"id": pin.runner_id, "repo": pin.index or pin.repo_label(), "from": pin.tag, "to": tag, "sha256": sha, "asset": asset}
                         for pin, tag, sha, asset in moves], indent=1),
             encoding="utf-8",
         )

@@ -83,7 +83,7 @@ std::optional<RunnerSpec> victory(const QString& repo, const QJsonObject& source
     spec.tree = tree;
     spec.toolchains = {QStringLiteral("git"), QStringLiteral("msvc"), QStringLiteral("rust")};
     if (source.value(QStringLiteral("needsTables")).toBool()) {
-        spec.fetches = {{QStringLiteral("https://raw.githubusercontent.com/Marvisak/VIctory/2849477415a46f5a079c85cf3e64a3dff32f713c/crates/victory-formats/src/bcpack-tables.bin"),
+        spec.fetches = {{QStringLiteral("https://git.gtahub.st/github/Marvisak--VIctory/raw/commit/2849477415a46f5a079c85cf3e64a3dff32f713c/crates/victory-formats/src/bcpack-tables.bin"),
                          QStringLiteral("1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b"), QStringLiteral("crates/victory-formats/src/bcpack-tables.bin")}};
     }
     spec.buildSteps = {{QStringLiteral("cargo"), QStringLiteral("build"), QStringLiteral("--locked"), QStringLiteral("--release"), QStringLiteral("--target"),
