@@ -62,6 +62,8 @@ private slots:
     void runnerRuntimeOnWindows10();
     void meshShaderFamilies();
     void portWatchLaunchContracts();
+    void darnerReplacesVictoryNvidia();
+    void darnerCarriesVictoryNvidiaSettings();
     void bundledCoreContract();
     void recommendation();
     void parsers_data();
@@ -202,7 +204,7 @@ void TestRunners::initTestCase()
                                                                 {QStringLiteral("url"), QUrl::fromLocalFile(m_zip).toString()},
                                                                 {QStringLiteral("executable"), QStringLiteral("native/engine")}});
     feed.insert(QStringLiteral("percyscarlett"), QJsonObject{{QStringLiteral("keep"), true}});
-    for (const char* id : {"victory-nvidia", "xvalkyrie", "openscarlett", "mandy", "victory-lite", "foxhound", "whiplash-amd", "whiplash-nvidia"})
+    for (const char* id : {"darner", "victory-nvidia", "xvalkyrie", "openscarlett", "mandy", "victory-lite", "foxhound", "whiplash-amd", "whiplash-nvidia"})
         feed.insert(QLatin1String(id), QJsonObject{{QStringLiteral("keep"), true}});
     feed.insert(QStringLiteral("victory-dexnom"), QJsonObject{{QStringLiteral("commit"), m_commit.isEmpty() ? QString(40, QLatin1Char('0')) : m_commit},
                                                                {QStringLiteral("repo"), QUrl::fromLocalFile(repo).toString()},
@@ -228,7 +230,7 @@ void TestRunners::initTestCase()
 void TestRunners::curatedList()
 {
     const QList<RunnerSpec>& list = Runners::curated();
-    QCOMPARE(list.size(), 15);
+    QCOMPARE(list.size(), 16);
     // the XSEmu Core first, its legacy Core second: both ship with the launcher
     QCOMPARE(list.first().id, QString::fromLatin1(Runners::XSEmuCore));
     QCOMPARE(list.at(1).id, QString::fromLatin1(Runners::XSEmuLegacy));
@@ -790,7 +792,7 @@ void TestRunners::meshShaderFamilies()
     QCOMPARE(rec(Runners::kVendorNvidia, QStringLiteral("NVIDIA GeForce GTX 1650"), 4), QStringLiteral("victory-lite"));
     QCOMPARE(rec(Runners::kVendorAmd, QStringLiteral("AMD Radeon RX 6600"), 6), QStringLiteral("victory-lite"));
     QCOMPARE(rec(Runners::kVendorIntel, QStringLiteral("Intel Arc A770"), 6), QStringLiteral("victory-lite"));
-    QCOMPARE(rec(Runners::kVendorNvidia, QStringLiteral("NVIDIA GeForce GTX 1080"), 4), QStringLiteral("victory-nvidia"));
+    QCOMPARE(rec(Runners::kVendorNvidia, QStringLiteral("NVIDIA GeForce GTX 1080"), 4), QStringLiteral("darner"));
     QCOMPARE(rec(Runners::kVendorAmd, QStringLiteral("AMD Radeon RX 580"), 4), QStringLiteral("victory-dexnom"));
     QCOMPARE(rec(Runners::kVendorAmd, QStringLiteral("AMD Radeon RX Vega 64"), 4), QStringLiteral("victory-dexnom"));
     QCOMPARE(rec(Runners::kVendorIntel, QStringLiteral("Intel Iris Xe Graphics"), 6), QStringLiteral("xsemu"));
@@ -876,6 +878,164 @@ void TestRunners::portWatchLaunchContracts()
     }
 }
 
+// VIctory-NVIDIA's GitHub release went with the repository (HTTP 451): Darner, the same program under
+// its new name, installs in its place from Codeberg, pinned by its SHA-256, and never asks a forge for
+// a newer one. Its switches are DARNER_*, its home is its own runner folder, MFG Unlocker stays off.
+void TestRunners::darnerReplacesVictoryNvidia()
+{
+    const RunnerSpec* dn = Runners::find(QStringLiteral("darner"));
+    const RunnerSpec* nv = Runners::find(QStringLiteral("victory-nvidia"));
+    QVERIFY(dn && nv);
+    QCOMPARE(nv->replacedBy, dn->id);
+    QVERIFY(dn->replacedBy.isEmpty());
+
+    // the pin: one exe from the tag's release on Codeberg, by its SHA-256
+    QCOMPARE(dn->install, RunnerSpec::Install::ReleaseAsset);
+    QCOMPARE(dn->releaseTag, QStringLiteral("v2026.12.01.02"));
+    QCOMPARE(dn->assetSha256, QStringLiteral("58f8193edfbf0b34f1bf1fd49dcced1666bba9c7446907de11cfe4311b703c29"));
+    QCOMPARE(dn->executable, QStringLiteral("darner.exe"));
+    QCOMPARE(dn->assetName, dn->executable);
+    QCOMPARE(dn->downloadUrl(), QStringLiteral("https://codeberg.org/TrustNo1-Coder/Darner/releases/download/v2026.12.01.02/darner.exe"));
+    QCOMPARE(dn->sourceLabel(), QStringLiteral("codeberg.org/TrustNo1-Coder/Darner/releases/download/v2026.12.01.02/darner.exe"));
+    QVERIFY2(dn->repo.isEmpty(), "no repo: no update check and no daily pin move");
+
+    // its command line: the game, a Series S, and MFG Unlocker off over whatever its F1 menu saved
+    const QString game = QStringLiteral("C:/Games/My Dump/game_scarlett_master.exe");
+    const auto tokens = dn->tokens(QStringLiteral("C:/Games/My Dump"), game, QStringLiteral("T"), QStringLiteral("lockhart"), 0);
+    QCOMPARE(RunnerSpec::expand(dn->launchArgs, tokens),
+             (QStringList{QStringLiteral("play"), QDir::toNativeSeparators(game), QStringLiteral("--series-s"), QStringLiteral("--set"),
+                          QStringLiteral("DARNER_MFG_UNLOCKER=0"), QStringLiteral("--set"), QStringLiteral("DARNER_FORCE_MFG_RTX40=0")}));
+
+    // its environment: DARNER_* only, its home in its runner folder, stray old names kept out
+    qputenv("VICTORY_HOME", "C:/Users/someone/AppData/Local/victory");
+    qputenv("VICTORY_MFG_UNLOCKER", "1");
+    qputenv("DARNER_KEYS", "keys.txt");
+    const QProcessEnvironment env = dn->processEnvironment(tokens, {}, false);
+    qunsetenv("VICTORY_HOME");
+    qunsetenv("VICTORY_MFG_UNLOCKER");
+    qunsetenv("DARNER_KEYS");
+    const QString runnerDir = QDir::toNativeSeparators(Paths::runnerDir(dn->id));
+    QCOMPARE(env.value(QStringLiteral("DARNER_HOME")), runnerDir);
+    QCOMPARE(QDir::fromNativeSeparators(env.value(QStringLiteral("DARNER_CACHE_DIR"))), QDir::fromNativeSeparators(runnerDir) + QStringLiteral("/cache"));
+    QCOMPARE(QDir::fromNativeSeparators(env.value(QStringLiteral("DARNER_DATA_DIR"))), QDir::fromNativeSeparators(runnerDir) + QStringLiteral("/data"));
+    QVERIFY(QDir::fromNativeSeparators(env.value(QStringLiteral("DARNER_GAME_DIR"))).endsWith(QStringLiteral("Games/My Dump")));
+    QCOMPARE(env.value(QStringLiteral("DARNER_PIPELINE_BOOK")), QStringLiteral("1"));
+    QVERIFY(!env.contains(QStringLiteral("VICTORY_HOME")));
+    QVERIFY(!env.contains(QStringLiteral("VICTORY_MFG_UNLOCKER")));
+    QVERIFY(!env.contains(QStringLiteral("DARNER_KEYS")));
+    for (const auto& [name, value] : dn->environment)
+        QVERIFY2(name.startsWith(QLatin1String("DARNER_")), qPrintable(name));
+
+    // the per-game frame rate cap the VIctory-NVIDIA card offered, under the same key and its new name
+    QCOMPARE(dn->settings.size(), 1);
+    QCOMPARE(dn->settings.first().key, nv->settings.first().key);
+    QCOMPARE(dn->settings.first().values, nv->settings.first().values);
+    const QVariantMap thirty{{QStringLiteral("fps"), QStringLiteral("33333")}};
+    QCOMPARE(dn->runArguments(tokens, {}, thirty).mid(7), (QStringList{QStringLiteral("--set"), QStringLiteral("DARNER_FRAME_INTERVAL_US=33333")}));
+
+    // the pre-cache is its preload
+    QVERIFY(dn->supportsPrecache());
+    QCOMPARE(dn->precache.size(), 1);
+    QCOMPARE(dn->precache.first().args, QStringList{QStringLiteral("preload")});
+    QCOMPARE(dn->precache.first().parser, QStringLiteral("darner-preload"));
+    QVERIFY(dn->precache.first().needs.isEmpty());
+    QVERIFY2(dn->precache.first().label.isEmpty(), "the parser names each phase of the preload");
+
+    // the launcher: Darner installs, VIctory-NVIDIA does not any more, and neither asks for updates
+    resetLocations();
+    RunnerManager m;
+    QCOMPARE(m.status(dn->id).state, RunnerManager::State::NotInstalled);
+    QVERIFY(m.isInstallable(dn->id));
+    QCOMPARE(m.status(nv->id).state, RunnerManager::State::Unavailable);
+    QVERIFY(!m.isInstallable(nv->id));
+    QString error;
+    QVERIFY(!m.install(nv->id, &error));
+    QVERIFY2(error.contains(QStringLiteral("Darner replaces it")), qPrintable(error));
+    QVERIFY(!QFileInfo::exists(nv->installDir()));
+
+    // a download of it that failed before (its repository answers 451) leaves no Try again behind
+    QVERIFY(QDir().mkpath(nv->dataDir()));
+    {
+        QFile failed(RunnerInstall::failurePath(nv->id));
+        QVERIFY(failed.open(QIODevice::WriteOnly));
+        failed.write(QJsonDocument(QJsonObject{{QStringLiteral("error"), QStringLiteral("HTTP 451")}}).toJson());
+    }
+    QCOMPARE(m.status(nv->id).state, RunnerManager::State::Unavailable);
+    QVERIFY(m.status(nv->id).error.isEmpty());
+    QVERIFY(QFile::remove(RunnerInstall::failurePath(nv->id)));
+
+    // a copy installed before keeps running as it is: no update, no repair offered, nothing deleted
+    const QString exe = QDir(nv->installDir()).filePath(nv->executable);
+    QVERIFY(QDir().mkpath(QFileInfo(exe).absolutePath()));
+    {
+        QFile program(exe);
+        QVERIFY(program.open(QIODevice::WriteOnly));
+        program.write("fixture");
+        QFile rec(QDir(nv->dataDir()).filePath(QStringLiteral("runner.json")));
+        QVERIFY(rec.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        rec.write(QJsonDocument(QJsonObject{{QStringLiteral("id"), nv->id}, {QStringLiteral("version"), QStringLiteral("v2026.11.29.01")},
+                                            {QStringLiteral("executable"), nv->executable}})
+                      .toJson());
+    }
+    const RunnerManager::Status kept = m.status(nv->id);
+    QCOMPARE(kept.state, RunnerManager::State::Installed);
+    QVERIFY(kept.updateVersion.isEmpty());
+    QVERIFY(m.isRunnable(nv->id));
+    QVERIFY(m.isInstallable(nv->id));
+    QVERIFY(QFileInfo::exists(exe));
+    QVERIFY(QDir(nv->dataDir()).removeRecursively());
+}
+
+// VIctory-NVIDIA's F1 choices (victory-settings.txt in its runner folder) become Darner's before its
+// first run, under their new names; a file Darner already has is never replaced.
+void TestRunners::darnerCarriesVictoryNvidiaSettings()
+{
+    QCOMPARE(RunnerSpec::renamedSettings(QStringLiteral("VICTORY_MENU_RES=1440\r\n  VICTORY_TEX_PARK=1\n# VICTORY_NOTE\nOTHER=VICTORY_X\nDARNER_A=2"),
+                                         QStringLiteral("VICTORY_"), QStringLiteral("DARNER_")),
+             QStringLiteral("DARNER_MENU_RES=1440\r\n  DARNER_TEX_PARK=1\n# VICTORY_NOTE\nOTHER=VICTORY_X\nDARNER_A=2"));
+
+    resetLocations();
+    const RunnerSpec* dn = Runners::find(QStringLiteral("darner"));
+    QVERIFY(dn);
+    const QString from = QDir(Paths::runnerDir(QStringLiteral("victory-nvidia"))).filePath(QStringLiteral("victory-settings.txt"));
+    const QString to = QDir(dn->dataDir()).filePath(QStringLiteral("darner-settings.txt"));
+    QFile::remove(to);
+    const auto tokens = dn->tokens({}, {}, {}, QStringLiteral("lockhart"), 0);
+
+    // nothing to carry: nothing written, and the run goes on
+    QFile::remove(from);
+    QCOMPARE(dn->writeConfig(tokens), QString());
+    QVERIFY(!QFileInfo::exists(to));
+
+    QVERIFY(QDir().mkpath(QFileInfo(from).absolutePath()));
+    const QByteArray old("VICTORY_MENU_RES=1440\r\nVICTORY_MENU_DLSS=quality\r\nVICTORY_FRAMEGEN_X=2\r\n");
+    {
+        QFile f(from);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(old);
+    }
+    QCOMPARE(dn->writeConfig(tokens), QString());
+    QFile carried(to);
+    QVERIFY(carried.open(QIODevice::ReadOnly));
+    QCOMPARE(carried.readAll(), QByteArray("DARNER_MENU_RES=1440\r\nDARNER_MENU_DLSS=quality\r\nDARNER_FRAMEGEN_X=2\r\n"));
+    carried.close();
+
+    // the old file stays as it was, and Darner's own file, once there, is its own
+    QFile source(from);
+    QVERIFY(source.open(QIODevice::ReadOnly));
+    QCOMPARE(source.readAll(), old);
+    source.close();
+    QVERIFY(carried.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    carried.write("DARNER_MENU_RES=4k\r\n");
+    carried.close();
+    QCOMPARE(dn->writeConfig(tokens), QString());
+    QVERIFY(carried.open(QIODevice::ReadOnly));
+    QCOMPARE(carried.readAll(), QByteArray("DARNER_MENU_RES=4k\r\n"));
+    carried.close();
+    QFile::remove(from);
+    QFile::remove(to);
+}
+
 void TestRunners::recommendation()
 {
     auto all = [](const QString&) { return true; };
@@ -884,11 +1044,15 @@ void TestRunners::recommendation()
     const auto vram = [](int gigabytes) { return quint64(gigabytes) * kGb; };
     QCOMPARE(Runners::recommend(Runners::kVendorAmd, QStringLiteral("Radeon RX 7900 XTX"), vram(24), 64 * kGb, all).runnerId, QStringLiteral("victory-7900xtx"));
     QCOMPARE(Runners::recommend(Runners::kVendorAmd, QStringLiteral("Radeon RX 7800 XT"), vram(16), 32 * kGb, all).runnerId, QStringLiteral("victory-dexnom"));
+    // Darner took VIctory-NVIDIA's place: it is the NVIDIA pick, and VIctory-NVIDIA comes next only
+    // where it is still installable (in the launcher: installed already, since it is replaced)
     const auto nv = Runners::recommend(Runners::kVendorNvidia, QStringLiteral("NVIDIA GPU (sample)"), vram(12), 32 * kGb, all);
-    QCOMPARE(nv.runnerId, QStringLiteral("victory-nvidia"));
-    QVERIFY(nv.reason.contains(QStringLiteral("VIctory-NVIDIA is tuned for NVIDIA RTX")));
+    QCOMPARE(nv.runnerId, QStringLiteral("darner"));
+    QVERIFY(nv.reason.contains(QStringLiteral("Darner (formerly VIctory-NVIDIA) is tuned for NVIDIA RTX")));
     QVERIFY(nv.reason.contains(QStringLiteral("NVIDIA GPU (sample)")));
-    auto withoutVictoryNvidia = [](const QString& id) { return id != QLatin1String("victory-nvidia"); };
+    auto withoutDarner = [](const QString& id) { return id != QLatin1String("darner"); };
+    QCOMPARE(Runners::recommend(Runners::kVendorNvidia, {}, vram(12), 32 * kGb, withoutDarner).runnerId, QStringLiteral("victory-nvidia"));
+    auto withoutVictoryNvidia = [](const QString& id) { return id != QLatin1String("darner") && id != QLatin1String("victory-nvidia"); };
     QCOMPARE(Runners::recommend(Runners::kVendorNvidia, {}, vram(12), 32 * kGb, withoutVictoryNvidia).runnerId, QStringLiteral("kelvaroq"));
     QCOMPARE(Runners::recommend(Runners::kVendorNvidia, {}, vram(12), 32 * kGb, none).runnerId, core);
     QCOMPARE(Runners::recommend(Runners::kVendorIntel, QStringLiteral("Arc A770"), vram(8), 32 * kGb, all).runnerId, core);
@@ -909,10 +1073,10 @@ void TestRunners::recommendation()
     QCOMPARE(Runners::recommend(Runners::kVendorAmd, QStringLiteral("Radeon RX 6600"), vram(6), 16 * kGb, all).runnerId, QStringLiteral("victory-lite"));
     // outside the window (more VRAM, less RAM, a card too small to run the title, none reported) the
     // vendor's own fork applies, and a runner that is not installable is not recommended
-    QCOMPARE(Runners::recommend(Runners::kVendorNvidia, QStringLiteral("GeForce RTX 3060"), vram(8), 16 * kGb, all).runnerId, QStringLiteral("victory-nvidia"));
-    QCOMPARE(Runners::recommend(Runners::kVendorNvidia, QStringLiteral("GeForce GTX 1650"), vram(4), 8 * kGb, all).runnerId, QStringLiteral("victory-nvidia"));
-    QCOMPARE(Runners::recommend(Runners::kVendorNvidia, QStringLiteral("UHD Graphics 770"), vram(1), 32 * kGb, all).runnerId, QStringLiteral("victory-nvidia"));
-    QCOMPARE(Runners::recommend(Runners::kVendorNvidia, QStringLiteral("GeForce GTX 1650"), 0, 16 * kGb, all).runnerId, QStringLiteral("victory-nvidia"));
+    QCOMPARE(Runners::recommend(Runners::kVendorNvidia, QStringLiteral("GeForce RTX 3060"), vram(8), 16 * kGb, all).runnerId, QStringLiteral("darner"));
+    QCOMPARE(Runners::recommend(Runners::kVendorNvidia, QStringLiteral("GeForce GTX 1650"), vram(4), 8 * kGb, all).runnerId, QStringLiteral("darner"));
+    QCOMPARE(Runners::recommend(Runners::kVendorNvidia, QStringLiteral("UHD Graphics 770"), vram(1), 32 * kGb, all).runnerId, QStringLiteral("darner"));
+    QCOMPARE(Runners::recommend(Runners::kVendorNvidia, QStringLiteral("GeForce GTX 1650"), 0, 16 * kGb, all).runnerId, QStringLiteral("darner"));
     auto withoutLite = [](const QString& id) { return id != QLatin1String("victory-lite"); };
     QCOMPARE(Runners::recommend(Runners::kVendorAmd, QStringLiteral("Radeon RX 6500 XT"), vram(4), 16 * kGb, withoutLite).runnerId, QStringLiteral("victory-dexnom"));
 }
@@ -945,6 +1109,18 @@ void TestRunners::parsers_data()
     QTest::newRow("coolfox warm made") << "victory-warm"
                                        << "2101 made in 133 s (2 have no host pipeline, 1 ended their process); ms each: median 9.1, p90 30.2, p99 120.0, most 900, sum 40 s"
                                        << qint64(2101) << qint64(-1);
+    // Darner's preload, lines as apps/darner/src/translate.rs and warm.rs print them at v2026.12.01.02
+    QTest::newRow("darner translating") << "darner-preload" << "25000 shaders in the cache, file 812 of 2410 (33 %, 41 % of bytes), 173 s" << qint64(812) << qint64(2410);
+    QTest::newRow("darner translated") << "darner-preload" << "41906 shaders in the cache, 3 do not translate, 95 s" << qint64(-1) << qint64(-1);
+    QTest::newRow("darner build header") << "darner-preload"
+                                         << "83559 pipelines known, 83559 to warm, named in 2.1 s (12 have no host pipeline here); 21000 made before by what is in them (marks, on RTX), 40 the same as another, 3 bad; 62500 to make, 10 processes"
+                                         << qint64(0) << qint64(62500);
+    QTest::newRow("darner build tick") << "darner-preload" << "3000 of 62500, 95 s" << qint64(3000) << qint64(62500);
+    QTest::newRow("darner library") << "darner-preload" << "into the pipeline library: 5595 pipelines (loading and slow ones), 8 threads" << qint64(0) << qint64(5595);
+    QTest::newRow("darner library tick") << "darner-preload" << "1000 of 5595 in the library, 12 s" << qint64(1000) << qint64(5595);
+    QTest::newRow("darner made") << "darner-preload"
+                                 << "62490 made in 1800 s (8 have no host pipeline, 2 ended their process); ms each: median 9.1, p90 30.2, p99 120.0, most 900, sum 600 s"
+                                 << qint64(62490) << qint64(-1);
     QTest::newRow("generic") << "other" << "step 3/9" << qint64(3) << qint64(9);
 }
 
@@ -964,6 +1140,9 @@ void TestRunners::parsers()
     QCOMPARE(ProgressParsers::parse(QStringLiteral("coolfox-shaders"), QStringLiteral("25985 shaders in the cache, 12 do not translate, 340 s"))->estimate, -1);
     QCOMPARE(ProgressParsers::parse(QStringLiteral("coolfox-shaders"), QStringLiteral("     12  wave64 lane intrinsic  (e.g. 00ff13a2c4b5d6e7)"))->detail,
              QStringLiteral("12 do not translate: wave64 lane intrinsic"));
+    QCOMPARE(ProgressParsers::parse(QStringLiteral("darner-preload"), QStringLiteral("3000 of 62500, 95 s"))->phase, QStringLiteral("Building pipelines"));
+    QCOMPARE(ProgressParsers::parse(QStringLiteral("darner-preload"), QStringLiteral("1000 of 5595 in the library, 12 s"))->phase, QStringLiteral("Storing pipelines for loading"));
+    QVERIFY(!ProgressParsers::parse(QStringLiteral("darner-preload"), QStringLiteral("Preloading shaders: every shader of the title is translated")).has_value());
     QCOMPARE(ProgressParsers::parse(QStringLiteral("victory-warm"), QStringLiteral("2101 made in 133 s (2 have no host pipeline, 1 ended their process); ms each: median 9.1, p90 30.2, p99 120.0, most 900, sum 40 s"))->failed, 3);
 }
 

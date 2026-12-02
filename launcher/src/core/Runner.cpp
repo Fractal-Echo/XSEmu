@@ -204,8 +204,35 @@ QProcessEnvironment RunnerSpec::processEnvironment(const QList<QPair<QString, QS
     return env;
 }
 
+QString RunnerSpec::renamedSettings(const QString& text, const QString& oldPrefix, const QString& newPrefix)
+{
+    QStringList lines = text.split(QLatin1Char('\n'));
+    for (QString& line : lines) {
+        qsizetype indent = 0;
+        while (indent < line.size() && line.at(indent).isSpace())
+            ++indent;
+        if (QStringView(line).mid(indent).startsWith(oldPrefix))
+            line.replace(indent, oldPrefix.size(), newPrefix);
+    }
+    return lines.join(QLatin1Char('\n'));
+}
+
 QString RunnerSpec::writeConfig(const QList<QPair<QString, QString>>& values) const
 {
+    for (const SettingsCarry& carry : carrySettings) {
+        const QString to = QDir(dataDir()).filePath(carry.toFile);
+        const QString from = QDir(Paths::runnerDir(carry.fromRunner)).filePath(carry.fromFile);
+        if (QFileInfo::exists(to) || !QFileInfo::exists(from))
+            continue;
+        QFile in(from);
+        if (!in.open(QIODevice::ReadOnly))
+            continue; // the other runner's file is a convenience, never a reason to refuse a run
+        const QString text = renamedSettings(QString::fromUtf8(in.readAll()), carry.oldPrefix, carry.newPrefix);
+        QDir().mkpath(QFileInfo(to).absolutePath());
+        QSaveFile out(to);
+        if (!out.open(QIODevice::WriteOnly) || out.write(text.toUtf8()) < 0 || !out.commit())
+            return QStringLiteral("XSEmu Launcher could not write %1: %2").arg(QDir::toNativeSeparators(to), out.errorString());
+    }
     if (configFile.isEmpty())
         return {};
     const auto quoted = [](QString s) {
@@ -515,6 +542,65 @@ QList<RunnerSpec> build()
     pc.stopGraceMs = 10000;
     pc.embed = RunnerSpec::Embed::Docked;
 
+    // Darner: VIctory-NVIDIA under its new name, from the same author, on Codeberg since the GitHub
+    // repository went under a DMCA block (HTTP 451, 2026-12-01). The same program renamed: darner.exe,
+    // DARNER_* switches (VICTORY_* ones still read), its home in DARNER_HOME. With no `repo` nothing
+    // asks a forge for a newer release and the daily pin job leaves it alone: a release is vetted, then
+    // pinned here by hand.
+    RunnerSpec dn;
+    dn.id = QStringLiteral("darner");
+    dn.name = QStringLiteral("Darner");
+    dn.author = QStringLiteral("TrustNo1-Coder");
+    dn.badge = QStringLiteral("NVIDIA RTX");
+    dn.recommendFor = RunnerSpec::Vendor::Nvidia;
+    dn.recommendWhy = QStringLiteral("Darner (formerly VIctory-NVIDIA) is tuned for NVIDIA RTX GPUs");
+    dn.summary = QStringLiteral("VIctory-NVIDIA under its new name, for NVIDIA RTX, with DLSS and optional frame generation.");
+    dn.licence = QStringLiteral("GPL-3.0");
+    dn.note = QStringLiteral("Starts in Series S mode. DLSS needs NVIDIA's files, which this release does not include. "
+                             "The runner can fetch optional graphics components itself, including the Direct3D 12 runtime on Windows 10. "
+                             "MFG Unlocker, a third-party mod it can load, stays off. Its first start reads the F1 settings VIctory-NVIDIA saved.");
+    dn.windowsOnly = true;
+    dn.install = RunnerSpec::Install::ReleaseAsset;
+    dn.releaseTag = QStringLiteral("v2026.12.01.02");
+    dn.assetName = QStringLiteral("darner.exe");
+    dn.assetSha256 = QStringLiteral("58f8193edfbf0b34f1bf1fd49dcced1666bba9c7446907de11cfe4311b703c29");
+    dn.assetUrl = QStringLiteral("https://codeberg.org/TrustNo1-Coder/Darner/releases/download/{tag}/darner.exe");
+    dn.executable = dn.assetName;
+    // `--set` wins over what its F1 menu saved: MFG Unlocker (someone else's DLL, which it would
+    // download and load into the game) stays off, and so does the switch that forces it on RTX 40
+    dn.launchArgs = {QStringLiteral("play"), QStringLiteral("{gameExe}"), QStringLiteral("--series-s"),
+                     QStringLiteral("--set"), QStringLiteral("DARNER_MFG_UNLOCKER=0"),
+                     QStringLiteral("--set"), QStringLiteral("DARNER_FORCE_MFG_RTX40=0")};
+    // DARNER_HOME keeps everything it writes in its own runner folder. Without it, its first start
+    // moves %LOCALAPPDATA%\victory (where other VIctory builds keep their files) to %LOCALAPPDATA%\darner.
+    dn.environment = {{QStringLiteral("DARNER_HOME"), QStringLiteral("{runnerDir}")},
+                      {QStringLiteral("DARNER_GAME_DIR"), QStringLiteral("{gameExeDir}")},
+                      {QStringLiteral("DARNER_CACHE_DIR"), QStringLiteral("{runnerDir}/cache")},
+                      {QStringLiteral("DARNER_DATA_DIR"), QStringLiteral("{runnerDir}/data")},
+                      {QStringLiteral("DARNER_PIPELINE_BOOK"), QStringLiteral("1")},
+                      {QStringLiteral("DARNER_HOST_WAVE"), QStringLiteral("32")}};
+    // it reads a VICTORY_X it was started with as DARNER_X, so the old names are kept out too
+    dn.clearEnvironment = {QStringLiteral("DARNER_CONFIG"), QStringLiteral("DARNER_KEYS"), QStringLiteral("DARNER_MFG_UNLOCKER_DLL"),
+                           QStringLiteral("VICTORY_HOME"), QStringLiteral("VICTORY_CONFIG"), QStringLiteral("VICTORY_KEYS"),
+                           QStringLiteral("VICTORY_MFG_UNLOCKER"), QStringLiteral("VICTORY_MFG_UNLOCKER_DLL"), QStringLiteral("VICTORY_FORCE_MFG_RTX40")};
+    dn.settings = {{QStringLiteral("fps"), QStringLiteral("Frame rate cap"),
+                    QStringLiteral("DARNER_FRAME_INTERVAL_US: the rate frames begin at, over whatever the F1 menu saved. 30 is the title's own rate."),
+                    {QStringLiteral("Default (no cap)"), QStringLiteral("30"), QStringLiteral("60"), QStringLiteral("120")},
+                    {QString(), QStringLiteral("33333"), QStringLiteral("16667"), QStringLiteral("8333")},
+                    {}, {QStringLiteral("--set"), QStringLiteral("DARNER_FRAME_INTERVAL_US={value}")}}};
+    dn.cacheDir = QStringLiteral("{runnerDir}/cache");
+    // preload: every shader of the title translated, then every pipeline earlier runs created, then
+    // what loading needs stored in the pipeline library; stopped, the next one goes on from there
+    dn.precache = {{{QStringLiteral("preload")}, QStringLiteral("darner-preload"), false,
+                    RunnerSpec::PrecacheCancel::Kill, {}, {}, {}}};
+    dn.precacheNote = QStringLiteral("Translates every shader of the game, then builds the pipelines earlier runs recorded. A first preload takes a long time; stopped, the next one goes on from there.");
+    dn.precacheMethod = QStringLiteral("darner.exe preload");
+    // VIctory-NVIDIA's F1 choices (resolution, DLSS, frame generation, controls...) under their new names
+    dn.carrySettings = {{QStringLiteral("victory-nvidia"), QStringLiteral("victory-settings.txt"), QStringLiteral("darner-settings.txt"),
+                         QStringLiteral("VICTORY_"), QStringLiteral("DARNER_")}};
+
+    // VIctory-NVIDIA's GitHub repository answers HTTP 451 since 2026-12-01, so its release can no
+    // longer be downloaded: Darner takes its place. A copy already installed keeps running.
     RunnerSpec nv;
     nv.id = QStringLiteral("victory-nvidia");
     nv.name = QStringLiteral("VIctory-NVIDIA");
@@ -522,10 +608,12 @@ QList<RunnerSpec> build()
     nv.badge = QStringLiteral("NVIDIA RTX");
     nv.recommendFor = RunnerSpec::Vendor::Nvidia;
     nv.recommendWhy = QStringLiteral("VIctory-NVIDIA is tuned for NVIDIA RTX GPUs");
-    nv.summary = QStringLiteral("VIctory fork for NVIDIA RTX, with DLSS and optional frame generation.");
+    nv.summary = QStringLiteral("VIctory fork for NVIDIA RTX, with DLSS and optional frame generation. Replaced by Darner.");
     nv.licence = QStringLiteral("GPL-3.0");
     nv.note = QStringLiteral("Starts in Series S mode. DLSS needs NVIDIA's files, which this release does not include. "
-                             "The runner can fetch optional graphics components itself, including the Direct3D 12 runtime on Windows 10.");
+                             "The runner can fetch optional graphics components itself, including the Direct3D 12 runtime on Windows 10. "
+                             "Its GitHub release is no longer available: Darner, the same project under its new name, replaces it. A copy already installed keeps working.");
+    nv.replacedBy = dn.id;
     nv.windowsOnly = true;
     nv.install = RunnerSpec::Install::ReleaseAsset;
     nv.releaseTag = QStringLiteral("v2026.11.30.03");
@@ -557,7 +645,7 @@ QList<RunnerSpec> build()
                     QStringLiteral("Play once with VIctory-NVIDIA to record pipelines, then warm up.")}};
     nv.precacheNote = QStringLiteral("Builds pipelines recorded while playing with VIctory-NVIDIA. Play once before starting a pre-cache.");
     nv.precacheMethod = QStringLiteral("victory.exe warm");
-    list << nv << k << pc;
+    list << dn << nv << k << pc;
 
     RunnerSpec xv;
     xv.id = QStringLiteral("xvalkyrie");

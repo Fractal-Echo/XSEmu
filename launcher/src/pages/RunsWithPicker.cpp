@@ -46,7 +46,11 @@ QString pickerLine(Services& s, const RunnerSpec& spec)
         break;
     case S::Failed: line = QStringLiteral("The last install failed"); break;
     case S::Missing: line = QStringLiteral("Not found \u00B7 its folder is gone"); break;
-    case S::Unavailable: line = spec.windowsOnly ? QStringLiteral("Runs on Windows only") : QStringLiteral("Not available on this PC"); break;
+    case S::Unavailable:
+        line = !spec.replacedBy.isEmpty() ? QStringLiteral("Replaced by %1").arg((Runners::find(spec.replacedBy) ? Runners::find(spec.replacedBy)->name : spec.replacedBy))
+               : spec.windowsOnly         ? QStringLiteral("Runs on Windows only")
+                                          : QStringLiteral("Not available on this PC");
+        break;
     }
     if (spec.pinsConsole())
         line += QStringLiteral(" \u00B7 %1 only").arg(LaunchConfig::consoleLabel(spec.consoleOnly));

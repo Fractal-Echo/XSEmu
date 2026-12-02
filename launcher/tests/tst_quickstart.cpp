@@ -86,7 +86,7 @@ void TestQuickStart::initTestCase()
     QFile feed(m_dir.filePath(QStringLiteral("feed.json")));
     QVERIFY(feed.open(QIODevice::WriteOnly));
     feed.write(QJsonDocument(QJsonObject{
-        {QStringLiteral("victory-nvidia"), pin(QString::fromLatin1(QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex()))},
+        {QStringLiteral("darner"), pin(QString::fromLatin1(QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex()))},
         {QStringLiteral("percyscarlett"), pin(QString(64, QLatin1Char('0')))},
         {QStringLiteral("xvalkyrie"), pin({})},
         {QStringLiteral("kelvaroq"), QJsonObject{{QStringLiteral("tag"), QStringLiteral("v-fixture")},
@@ -103,7 +103,7 @@ void TestQuickStart::initTestCase()
 void TestQuickStart::installOnlyAfterConfirmationAndSaveOnlyToChosenGame()
 {
     using State = RunnerManager::State;
-    const QString nvidia = QStringLiteral("victory-nvidia");
+    const QString nvidia = QStringLiteral("darner");
     const QString percy = QStringLiteral("percyscarlett");
     const QString other = QStringLiteral("openscarlett");
     const QString global = QStringLiteral("kelvaroq");
@@ -122,7 +122,7 @@ void TestQuickStart::installOnlyAfterConfirmationAndSaveOnlyToChosenGame()
     QTRY_VERIFY(runner(page, nvidia)->isChecked());
     const auto badges = runner(page, nvidia)->parentWidget()->findChildren<Badge*>();
     for (const QString& text : {QStringLiteral("Recommended for your GPU"), QStringLiteral("NVIDIA RTX"),
-                               QStringLiteral("Precaching supported · victory.exe warm"), QStringLiteral("Not installed")}) {
+                               QStringLiteral("Precaching supported · darner.exe preload"), QStringLiteral("Not installed")}) {
         QVERIFY2(std::any_of(badges.begin(), badges.end(), [&](Badge* badge) { return badge->isVisible() && badge->text() == text; }),
                  qPrintable(text));
     }

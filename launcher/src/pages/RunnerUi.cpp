@@ -162,7 +162,10 @@ QString statusDetail(Services& s, const RunnerSpec& spec, const RunnerManager::S
     case S::NotInstalled:
         return spec.install == RunnerSpec::Install::BuildFromSource ? QStringLiteral("Builds from source on this PC; build time not measured yet.")
                                                                     : QStringLiteral("Downloads %1").arg(spec.assetName);
-    case S::Unavailable: return spec.windowsOnly ? QStringLiteral("Runs on Windows only.") : QStringLiteral("No version is pinned yet.");
+    case S::Unavailable:
+        if (!spec.replacedBy.isEmpty())
+            return QStringLiteral("Replaced by %1, which installs in its place.").arg((Runners::find(spec.replacedBy) ? Runners::find(spec.replacedBy)->name : spec.replacedBy));
+        return spec.windowsOnly ? QStringLiteral("Runs on Windows only.") : QStringLiteral("No version is pinned yet.");
     case S::Failed: return st.error;
     case S::Missing: return QStringLiteral("Its folder %1 is gone.").arg(QDir::toNativeSeparators(spec.dataDir()));
     }

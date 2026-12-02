@@ -693,7 +693,7 @@ bool DevLever::prepare(const Options& o, QString* error)
     QFile feed(root(QStringLiteral("runner-feed.json")));
     if (feed.open(QIODevice::WriteOnly))
         feed.write(R"({"victory-7900xtx": {"keep": true}, "victory-dexnom": {"keep": true}, "kelvaroq": {"keep": true}, "coolfox": {"keep": true}, )"
-                   R"("percyscarlett": {"keep": true}, "victory-nvidia": {"keep": true}, "xvalkyrie": {"keep": true}, "openscarlett": {"keep": true}, )"
+                   R"("percyscarlett": {"keep": true}, "darner": {"keep": true}, "victory-nvidia": {"keep": true}, "xvalkyrie": {"keep": true}, "openscarlett": {"keep": true}, )"
                    R"("mandy": {"keep": true}, "victory-lite": {"keep": true}, "whiplash-amd": {"keep": true}, "whiplash-nvidia": {"keep": true}})");
     feed.close();
     qputenv("XSEMU_RUNNER_FEED", feed.fileName().toUtf8());
@@ -1248,7 +1248,7 @@ void DevLever::apply(const Options& o, Services& s, MainWindow& w)
     if (st == QLatin1String("warmup-runner-picker"))
         QTimer::singleShot(0, &w, [&w, &s] {
             const RunnerManager::Status missing{RunnerManager::State::NotInstalled};
-            for (const char* id : {"victory-7900xtx", "victory-nvidia", "xvalkyrie", "openscarlett", "coolfox"})
+            for (const char* id : {"victory-7900xtx", "darner", "xvalkyrie", "openscarlett", "coolfox"})
                 s.runners.simulateForScreenshot(QString::fromLatin1(id), missing);
             if (auto* picker = w.findChild<RunsWithSelector*>(QStringLiteral("warmupRunner")))
                 picker->openPicker();

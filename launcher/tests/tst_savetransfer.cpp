@@ -50,9 +50,10 @@ private slots:
             if (target.format)
                 ++usable;
         }
-        // the legacy Core keeps the XCL layout; the bundled XSEmu Core is a VIctory-lineage profile
-        QCOMPARE(usable, 13);
-        QCOMPARE(targets.size(), 15);
+        // the legacy Core keeps the XCL layout; the bundled XSEmu Core is a VIctory-lineage profile,
+        // and so is Darner, which names its profile DARNER_DATA_DIR
+        QCOMPARE(usable, 14);
+        QCOMPARE(targets.size(), 16);
         QVERIFY(!QDir(temp.filePath(QStringLiteral("runners"))).exists());
     }
 

@@ -382,7 +382,7 @@ bool RunnerUpdate::check(const QList<const RunnerSpec*>& runners)
     QList<const RunnerSpec*> todo;
     QStringList seen;
     for (const RunnerSpec* runner : runners) {
-        if (!runner || runner->shipsWithLauncher() || seen.contains(runner->id) || githubRepo(runner->repo).isEmpty())
+        if (!runner || runner->shipsWithLauncher() || seen.contains(runner->id) || githubRepo(runner->repo).isEmpty() || !runner->replacedBy.isEmpty())
             continue;
         if (runner->install != RunnerSpec::Install::ReleaseAsset && runner->install != RunnerSpec::Install::BuildFromSource)
             continue;

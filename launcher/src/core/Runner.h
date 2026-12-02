@@ -45,6 +45,9 @@ struct RunnerSpec {
     QString summary;         // one line for the picker
     QString licence;         // SPDX id of the runner's licence
     QString note;            // behaviour the user must know about (licence handling); empty: none
+    // The id of the runner that took this one's place. A copy already installed keeps running, but
+    // nothing installs, repairs or updates this one any more and the recommendation passes it over.
+    QString replacedBy;
     // The only console preset the runner can use ("anaconda" or "lockhart"); empty when it accepts
     // either. A game that runs with it starts as that console whatever the settings say.
     QString consoleOnly;
@@ -143,6 +146,17 @@ struct RunnerSpec {
     };
     QString configFile;      // tokens allowed; empty: none
     QList<ConfigPath> configPaths;
+    // A settings file another runner keeps, copied into this one's before its first run or pre-cache
+    // while this one has none: each line whose name starts with oldPrefix gets newPrefix instead, the
+    // rest is copied as it is. The other runner's file is only read.
+    struct SettingsCarry {
+        QString fromRunner;  // "victory-nvidia": its folder, wherever the Runners page moved it
+        QString fromFile;    // "victory-settings.txt", in that folder
+        QString toFile;      // "darner-settings.txt", in this runner's folder
+        QString oldPrefix;   // "VICTORY_"
+        QString newPrefix;   // "DARNER_"
+    };
+    QList<SettingsCarry> carrySettings;
     QString windowReadyLine; // output line after which its game window may be touched; empty: when visible
     Stop stop = Stop::CloseWindow;
     int stopGraceMs = 5000;
@@ -205,8 +219,11 @@ struct RunnerSpec {
     QProcessEnvironment processEnvironment(const QList<QPair<QString, QString>>& tokens, const QHash<QString, bool>& choices,
                                            bool prepareDirectories = true, const QVariantMap& overrides = {}) const;
     static bool optionOn(const Option& option, const QHash<QString, bool>& choices) { return choices.value(option.key, option.on); }
-    // Writes configFile atomically and makes the folders it names; returns why it could not (empty: written or none).
+    // Before every run and pre-cache: carries settings over (carrySettings), then writes configFile
+    // atomically and makes the folders it names; returns why it could not (empty: done or nothing to do).
     QString writeConfig(const QList<QPair<QString, QString>>& tokens) const;
+    // `text` with every line whose name starts with oldPrefix (after its indentation) renamed to newPrefix.
+    static QString renamedSettings(const QString& text, const QString& oldPrefix, const QString& newPrefix);
 
     // Replace {token} in each argument with values[token]; unknown tokens stay as written.
     static QStringList expand(const QStringList& args, const QList<QPair<QString, QString>>& values);

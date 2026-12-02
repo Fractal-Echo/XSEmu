@@ -437,10 +437,16 @@ RunnerManager::Status RunnerManager::status(const QString& id) const
     }
     if (!rec.isEmpty() && !QFileInfo::exists(s.executable)) {
         s.state = State::Failed;
-        s.error = m_errors.value(id, QStringLiteral("Some files of %1 were left in %2. Install it again over them, or uninstall to delete them.")
-                                         .arg(spec->name, QDir::toNativeSeparators(Paths::runnerDir(id))));
+        s.error = !spec->replacedBy.isEmpty()
+            ? QStringLiteral("Some files of %1 were left in %2. %1 can no longer be installed; uninstall to delete them.")
+                  .arg(spec->name, QDir::toNativeSeparators(Paths::runnerDir(id)))
+            : m_errors.value(id, QStringLiteral("Some files of %1 were left in %2. Install it again over them, or uninstall to delete them.")
+                                     .arg(spec->name, QDir::toNativeSeparators(Paths::runnerDir(id))));
     } else if (!rec.isEmpty()) {
         s.state = s.updateVersion.isEmpty() ? State::Installed : State::UpdateAvailable;
+    } else if (!spec->replacedBy.isEmpty()) {
+        s.state = State::Unavailable; // an install of it that failed before is not offered again
+        s.error.clear();
     } else if (!s.error.isEmpty())
         s.state = State::Failed;
     else if (spec->custom && m_installedCustom.contains(id))
@@ -453,7 +459,7 @@ RunnerManager::Status RunnerManager::status(const QString& id) const
 RunnerManager::Target RunnerManager::target(const RunnerSpec& spec, const QString& installed) const
 {
     Target want;
-    if (spec.shipsWithLauncher() || !spec.isPinned())
+    if (spec.shipsWithLauncher() || !spec.isPinned() || !spec.replacedBy.isEmpty())
         return want; // nothing on this PC to install: no update can be offered either
     const QString pin = spec.pinnedVersion();
     if (installed.isEmpty()) {
@@ -639,7 +645,7 @@ bool RunnerManager::isInstallable(const QString& id) const
     if (isRunnable(id))
         return true;
     const RunnerSpec* spec = this->spec(id);
-    return spec && spec->isPinned();
+    return spec && spec->isPinned() && spec->replacedBy.isEmpty();
 }
 
 QString RunnerManager::busyId() const
@@ -675,6 +681,10 @@ bool RunnerManager::installVersion(const QString& id, const QString& installedVe
     const RunnerSpec* spec = this->spec(id);
     if (!spec || spec->shipsWithLauncher())
         return refuse(QStringLiteral("%1 comes with the launcher and has nothing to install.").arg(spec ? spec->name : QStringLiteral("The Core")));
+    if (!spec->replacedBy.isEmpty()) {
+        const RunnerSpec* successor = this->spec(spec->replacedBy);
+        return refuse(QStringLiteral("%1 can no longer be installed: %2 replaces it.").arg(spec->name, successor ? successor->name : spec->replacedBy));
+    }
     const Target want = target(*spec, installedVersion);
     if (!spec->isPinned() && !want.upstream)
         return refuse(QStringLiteral("%1 is not available yet: no release is pinned for this launcher version.").arg(spec->name));
@@ -702,6 +712,10 @@ bool RunnerManager::installChosen(const QString& id, const RunnerUpdate::Entry& 
         return refuse(QStringLiteral("%1 comes with the launcher and has nothing to install.").arg(spec ? spec->name : QStringLiteral("The Core")));
     if (spec->custom)
         return refuse(QStringLiteral("%1 is a runner you added, so it stays at the commit you imported.").arg(spec->name));
+    if (!spec->replacedBy.isEmpty()) {
+        const RunnerSpec* successor = this->spec(spec->replacedBy);
+        return refuse(QStringLiteral("%1 can no longer be installed: %2 replaces it.").arg(spec->name, successor ? successor->name : spec->replacedBy));
+    }
     if (version.version().isEmpty())
         return refuse(QStringLiteral("That version of %1 cannot be installed from here.").arg(spec->name));
     return startInstall(id, specForEntry(*spec, version), error);

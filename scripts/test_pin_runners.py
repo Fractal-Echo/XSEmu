@@ -52,6 +52,14 @@ class ReadPins(unittest.TestCase):
         self.assertEqual(pin.tag, "v2026.11.28.03")
         self.assertEqual(pin.asset, "victory.exe")
 
+    def test_a_replaced_runner_and_one_without_a_repository_are_not_pinned(self):
+        replaced = SOURCE.replace("    nv.executable = nv.assetName;\n", "    nv.executable = nv.assetName;\n    nv.replacedBy = dn.id;\n")
+        self.assertNotEqual(replaced, SOURCE)
+        self.assertEqual(pin_runners.read_pins(replaced), [])
+        unhosted = SOURCE.replace('    nv.repo = QStringLiteral("trustno1-coder/VIctory-NVIDIA");\n', "")
+        self.assertNotEqual(unhosted, SOURCE)
+        self.assertEqual(pin_runners.read_pins(unhosted), [])
+
     def test_the_spans_cover_exactly_the_two_literals(self):
         pin = pin_runners.read_pins(SOURCE)[0]
         self.assertEqual(SOURCE[pin.tag_span[0] : pin.tag_span[1]], "v2026.11.28.03")

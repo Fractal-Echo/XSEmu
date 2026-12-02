@@ -112,7 +112,7 @@ def read_pins(text: str) -> list[Pin]:
         if values.get("install") == INSTALL_SOURCE and not values.get("commit") and "{tag}" in values.get("assetUrl", ""):
             url = values["assetUrl"]
             index = url[: url.index("{tag}")] + "index.json"
-        elif values.get("install") != INSTALL_RELEASE or not values.get("repo"):
+        elif values.get("install") != INSTALL_RELEASE or not values.get("repo") or values.get("replacedBy"):
             continue
         if not values.get("releaseTag") or not values.get("assetSha256"):
             continue

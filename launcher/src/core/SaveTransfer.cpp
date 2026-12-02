@@ -71,7 +71,8 @@ QList<SaveTransfer::Target> SaveTransfer::targets(const AppSettings& settings, c
             continue;
         }
         // a runner's save layout is what its own spec declares: the VIctory lineage names
-        // VICTORY_DATA_DIR for its profile and Leonida's runtime names LEONIDA_DATA_DIR. Only a
+        // VICTORY_DATA_DIR (DARNER_DATA_DIR since Darner's rename) for its profile and Leonida's
+        // runtime names LEONIDA_DATA_DIR. Only a
         // declared entry counts — the same variable in the launcher's own environment (a standalone
         // install on the machine) is not that runner's storage, so a runner that declares none has no
         // layout to write into.
@@ -79,7 +80,8 @@ QList<SaveTransfer::Target> SaveTransfer::targets(const AppSettings& settings, c
             return std::any_of(spec->environment.cbegin(), spec->environment.cend(),
                                [&name](const QPair<QString, QString>& entry) { return entry.first == name; });
         };
-        const QString dataVariable = declares(QStringLiteral("VICTORY_DATA_DIR")) ? QStringLiteral("VICTORY_DATA_DIR")
+        const QString dataVariable = declares(QStringLiteral("VICTORY_DATA_DIR"))   ? QStringLiteral("VICTORY_DATA_DIR")
+                                     : declares(QStringLiteral("DARNER_DATA_DIR"))  ? QStringLiteral("DARNER_DATA_DIR")
                                      : declares(QStringLiteral("LEONIDA_DATA_DIR")) ? QStringLiteral("LEONIDA_DATA_DIR")
                                                                                     : QString();
         const auto tokens = spec->tokens({}, {}, titleId(), QStringLiteral("lockhart"), 0);
