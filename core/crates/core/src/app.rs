@@ -30,8 +30,9 @@ struct Keys {
     sample_hz: Key<i64>,
 }
 
-/// Runs the title whose image range `reserved` holds, or the harness when there is none.
-pub fn run(opts: RunOptions, reserved: Option<Reserved>) -> ExitCode {
+/// Runs the title whose image range `reserved` holds, or the harness when there is none. A title
+/// whose range couldn't be reserved fails the run.
+pub fn run(opts: RunOptions, reserved: Result<Option<Reserved>, String>) -> ExitCode {
     let _me = register_current("present", Role::Present);
     let pipe = match &opts.control_pipe {
         Some(name) => match Pipe::connect(name) {
@@ -52,6 +53,11 @@ pub fn run(opts: RunOptions, reserved: Option<Reserved>) -> ExitCode {
     match main_loop(&opts, reserved, pipe.as_ref(), &send) {
         Ok((reason, code)) => {
             send(protocol::exit(code, reason, ""));
+            if code != 0 {
+                // A title's exit value is 32 bits wide: the process ends with all of it. The main
+                // loop's resources are released by now.
+                std::process::exit(code);
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -75,7 +81,7 @@ enum Work {
 
 fn main_loop(
     opts: &RunOptions,
-    reserved: Option<Reserved>,
+    reserved: Result<Option<Reserved>, String>,
     pipe: Option<&Pipe>,
     send: &dyn Fn(String),
 ) -> windows::core::Result<(ExitReason, i32)> {
@@ -98,6 +104,7 @@ fn main_loop(
     let _sampler = Sampler::start(move || Duration::from_secs_f64(1.0 / sample_store.get(sample_hz).clamp(1, 20) as f64))
         .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?;
 
+    let reserved = reserved.map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?;
     let game = opts.game.as_deref().zip(reserved);
     let label = if game.is_some() { "XSEmu Core" } else { "XSEmu Core harness" };
     let window =
@@ -172,7 +179,9 @@ fn main_loop(
                         send(protocol::state(State::Stopping));
                         return Ok((ExitReason::Stopped, 0));
                     }
-                    Ok(Command::Pause) if state != State::Paused => {
+                    // Pausing a title needs its threads held, which the Core can't do yet: the
+                    // pause isn't acknowledged rather than claimed while the title runs on.
+                    Ok(Command::Pause) if state != State::Paused && matches!(work, Work::Harness { .. }) => {
                         state = State::Paused;
                         if let Work::Harness { workload, .. } = &work {
                             workload.pause();
