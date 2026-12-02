@@ -865,10 +865,10 @@ void TestRunnerUpdate::theCardPicksAVersionAndRollsBack()
     // picking a row asks about that version, then installs exactly it
     auto* pick = picker->findChild<QAbstractButton*>(QStringLiteral("versionInstall-%1-v0.2.1").arg(installId()));
     QVERIFY(pick && pick->isVisibleTo(picker));
+    QVERIFY2(pick->isEnabled(), qPrintable(QStringLiteral("a runner is busy: ") + s.runners.busyId()));
     QTest::mouseClick(pick, Qt::LeftButton);
-    QApplication::processEvents();
-    QPointer<Dialog> confirm = w.findChild<Dialog*>(QStringLiteral("confirmVersion"));
-    QVERIFY(confirm && confirm->isVisible());
+    QPointer<Dialog> confirm;
+    QTRY_VERIFY((confirm = w.findChild<Dialog*>(QStringLiteral("confirmVersion"))) && confirm->isVisible());
     QVERIFY2(anyContains(shown(confirm), QStringLiteral("Verified")), qPrintable(shown(confirm).join(QLatin1Char('|'))));
     QVERIFY(s.runners.busyId().isEmpty()); // the click only asked
     QSignalSpy installed(&s.runners, &RunnerManager::installFinished);
