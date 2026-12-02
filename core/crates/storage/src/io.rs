@@ -1,0 +1,328 @@
+//! The Core's own reads: one issuing thread and a small pool of completion threads around one I/O
+//! completion port. The issuing thread takes requests by queue priority (realtime first) and
+//! starts each file read as an overlapped `ReadFile`, up to `MAX_IN_FLIGHT` at once; a plain read
+//! goes straight into the destination, a zlib one into a staging buffer charged to storage. The
+//! completion threads finish each read (inflating on the CPU where asked) and report it to its
+//! queue. Memory sources skip the read and go to the completion threads as posted packets. A
+//! destination the CPU can't write (not committed, read-only, a GPU-only resource's range) fails
+//! the request with `E_DSTORAGE_ACCESS_VIOLATION` and is counted, never touched.
+
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
+
+use windows::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_IO_PENDING, GetLastError, HANDLE};
+use windows::Win32::Storage::FileSystem::ReadFile;
+use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED, PostQueuedCompletionStatus};
+use windows::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
+    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+};
+use windows::Win32::System::Threading::INFINITE;
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
+use xsemu_telemetry::thread::{Role, spawn};
+
+use crate::abi::{PRIORITY_COUNT, Request, S_OK, error};
+use crate::com::from_win32;
+use crate::factory::FileState;
+use crate::inflate;
+use crate::queue::QueueState;
+use crate::request::{Plan, Source, Transform};
+use crate::stats;
+
+/// Reads started and not yet finished, at most.
+const MAX_IN_FLIGHT: usize = 64;
+/// Completion threads.
+const WORKERS: usize = 2;
+/// The completion key of a file read; a memory source's packet carries `MEMORY`.
+const FILE: usize = 1;
+const MEMORY: usize = 2;
+
+/// One request on its way: what it reads, where it goes, and who to tell.
+pub struct Job {
+    pub queue: Arc<QueueState>,
+    pub seq: u64,
+    pub plan: Plan,
+    pub file: Option<Arc<FileState>>,
+    pub request: Request,
+    pub enqueued: Instant,
+}
+
+// SAFETY: the request's name pointer is only read on failure, while the title keeps it alive.
+unsafe impl Send for Job {}
+
+/// A started job: the `OVERLAPPED` first, so the completion's pointer is the whole of it.
+#[repr(C)]
+struct Started {
+    ov: OVERLAPPED,
+    job: Job,
+    staging: Vec<u8>,
+}
+
+struct Engine {
+    port: usize,
+    waiting: Mutex<Waiting>,
+    wake: Condvar,
+}
+
+struct Waiting {
+    by_priority: [VecDeque<Job>; PRIORITY_COUNT],
+    in_flight: usize,
+}
+
+static ENGINE: OnceLock<Option<&'static Engine>> = OnceLock::new();
+
+/// The engine, started the first time it is needed with its port and all its threads; `None` for
+/// the process when Windows refused any of them, so no request waits for a thread that isn't there.
+fn engine() -> Option<&'static Engine> {
+    *ENGINE.get_or_init(|| {
+        let _scope = owner_scope(Owner::Storage);
+        // SAFETY: a new port with no file.
+        let port = unsafe { CreateIoCompletionPort(HANDLE(-1isize as *mut c_void), None, 0, WORKERS as u32) }.ok()?;
+        let engine: &'static Engine = Box::leak(Box::new(Engine {
+            port: port.0 as usize,
+            waiting: Mutex::new(Waiting { by_priority: Default::default(), in_flight: 0 }),
+            wake: Condvar::new(),
+        }));
+        spawn("storage.io.issue", Role::Io, move || issue(engine)).ok()?;
+        for i in 0..WORKERS {
+            spawn(&format!("storage.io.{i}"), Role::Io, move || complete(engine)).ok()?;
+        }
+        Some(engine)
+    })
+}
+
+/// Lets `file` report its reads to the engine's port.
+pub fn associate(file: HANDLE) -> Result<(), i32> {
+    let engine = engine().ok_or(error::UNSUPPORTED_FILE)?;
+    // SAFETY: an open overlapped file and the engine's port.
+    unsafe { CreateIoCompletionPort(file, Some(HANDLE(engine.port as *mut c_void)), FILE, 0) }.map(|_| ()).map_err(|e| e.code().0)
+}
+
+/// Starts `jobs`, in order within each priority; hands them back when the engine couldn't start.
+pub fn start(jobs: Vec<Job>) -> Result<(), Vec<Job>> {
+    let Some(engine) = engine() else { return Err(jobs) };
+    let _scope = owner_scope(Owner::Storage);
+    let mut w = engine.waiting.lock().unwrap_or_else(|e| e.into_inner());
+    for job in jobs {
+        w.by_priority[job.queue.priority_index()].push_back(job);
+    }
+    drop(w);
+    engine.wake.notify_all();
+    Ok(())
+}
+
+/// Takes the jobs of `queue` that `cancel` picks and haven't started.
+pub fn cancel(queue: &Arc<QueueState>, cancel: impl Fn(u64) -> bool) -> Vec<Job> {
+    let Some(engine) = ENGINE.get().copied().flatten() else { return Vec::new() };
+    let _scope = owner_scope(Owner::Storage);
+    let mut w = engine.waiting.lock().unwrap_or_else(|e| e.into_inner());
+    let mut taken = Vec::new();
+    for q in &mut w.by_priority {
+        let (out, keep): (VecDeque<Job>, VecDeque<Job>) =
+            q.drain(..).partition(|j| Arc::ptr_eq(&j.queue, queue) && cancel(j.request.cancellation_tag));
+        *q = keep;
+        taken.extend(out);
+    }
+    taken
+}
+
+/// Reports `job` to its queue and the counters.
+fn finish(job: Job, hresult: i32, started: bool, read: u64, written: u64) {
+    let p = job.queue.priority_index();
+    let latency = job.enqueued.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+    stats::COUNTERS.moved(p, read, written);
+    stats::COUNTERS.finished(p, started, hresult < 0, latency);
+    job.queue.complete(job.seq, hresult, Some(&job));
+}
+
+fn issue(engine: &'static Engine) {
+    let _scope = owner_scope(Owner::Storage);
+    loop {
+        let job = {
+            let mut w = engine.waiting.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if w.in_flight < MAX_IN_FLIGHT
+                    && let Some(job) = w.by_priority.iter_mut().rev().find_map(VecDeque::pop_front)
+                {
+                    w.in_flight += 1;
+                    break job;
+                }
+                w = engine.wake.wait(w).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        stats::COUNTERS.started();
+        if begin(engine, job).is_err() {
+            settle(engine);
+        }
+    }
+}
+
+/// One fewer read in flight.
+fn settle(engine: &Engine) {
+    engine.waiting.lock().unwrap_or_else(|e| e.into_inner()).in_flight -= 1;
+    engine.wake.notify_one();
+}
+
+/// Starts `job`'s read, or finishes it at once when it can't run; `Err` when it is finished.
+fn begin(engine: &Engine, job: Job) -> Result<(), i32> {
+    let fail = |job: Job, hr: i32| {
+        finish(job, hr, true, 0, 0);
+        Err(hr)
+    };
+    if job.queue.is_closed() {
+        return fail(job, S_OK);
+    }
+    let plan = job.plan;
+    if !writable(plan.destination, plan.destination_size as usize) {
+        stats::COUNTERS.unwritable.fetch_add(1, Ordering::Relaxed);
+        return fail(job, error::ACCESS_VIOLATION);
+    }
+    let port = HANDLE(engine.port as *mut c_void);
+    let Source::File { offset } = plan.source else {
+        let started = Box::new(Started { ov: OVERLAPPED::default(), job, staging: Vec::new() });
+        let ov = Box::into_raw(started) as *const OVERLAPPED;
+        // SAFETY: the engine's port; the packet carries the job back to a completion thread.
+        return match unsafe { PostQueuedCompletionStatus(port, 0, MEMORY, Some(ov)) } {
+            Ok(()) => Ok(()),
+            // SAFETY: not posted, so still ours.
+            Err(e) => fail(unsafe { Box::from_raw(ov as *mut Started) }.job, e.code().0),
+        };
+    };
+    let Some(file) = job.file.clone() else { return fail(job, error::FILE_NOT_OPEN) };
+    if offset.checked_add(u64::from(plan.source_size)).is_none_or(|end| end > file.size) {
+        return fail(job, error::END_OF_FILE);
+    }
+    let Some(handle) = file.start_read() else { return fail(job, error::FILE_NOT_OPEN) };
+    let staging = match plan.transform {
+        Transform::Copy => Vec::new(),
+        Transform::Zlib => vec![0u8; plan.source_size as usize],
+    };
+    let mut started = Box::new(Started { ov: OVERLAPPED::default(), job, staging });
+    started.ov.Anonymous.Anonymous.Offset = offset as u32;
+    started.ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+    let into = match plan.transform {
+        Transform::Copy => plan.destination as *mut u8,
+        Transform::Zlib => started.staging.as_mut_ptr(),
+    };
+    let raw = Box::into_raw(started);
+    // SAFETY: `into` holds `source_size` writable bytes (checked above, or the staging buffer),
+    // kept alive by the job until the completion arrives; `raw`'s OVERLAPPED stays put until then.
+    let buffer = unsafe { std::slice::from_raw_parts_mut(into, plan.source_size as usize) };
+    // SAFETY: an open overlapped file associated with the port.
+    match unsafe { ReadFile(handle, Some(buffer), None, Some(&raw mut (*raw).ov)) } {
+        Ok(()) => Ok(()),
+        Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => Ok(()),
+        Err(e) => {
+            file.read_done();
+            // SAFETY: the read never started, so no completion comes for it.
+            fail(unsafe { Box::from_raw(raw) }.job, e.code().0)
+        }
+    }
+}
+
+fn complete(engine: &'static Engine) {
+    let _scope = owner_scope(Owner::Storage);
+    let port = HANDLE(engine.port as *mut c_void);
+    loop {
+        let (mut bytes, mut key, mut ov) = (0u32, 0usize, std::ptr::null_mut::<OVERLAPPED>());
+        // SAFETY: the engine's port and our out values.
+        let ok = unsafe { GetQueuedCompletionStatus(port, &mut bytes, &mut key, &mut ov, INFINITE) };
+        if ov.is_null() {
+            continue;
+        }
+        // SAFETY: every OVERLAPPED on this port is a `Started` the issuing thread leaked to it.
+        let started = unsafe { Box::from_raw(ov as *mut Started) };
+        let failed = match ok {
+            Ok(()) => None,
+            // SAFETY: this thread's last error, for the failed read.
+            Err(_) => Some(unsafe { GetLastError() }),
+        };
+        let file = if key == FILE { started.job.file.clone() } else { None };
+        done(*started, key, bytes, failed);
+        if let Some(f) = file {
+            f.read_done();
+        }
+        settle(engine);
+    }
+}
+
+/// Finishes a read that came back (or a memory source's packet).
+fn done(started: Started, key: usize, bytes: u32, failed: Option<windows::Win32::Foundation::WIN32_ERROR>) {
+    let Started { job, staging, .. } = started;
+    let plan = job.plan;
+    if job.queue.is_closed() {
+        return finish(job, S_OK, true, 0, 0);
+    }
+    if let Some(e) = failed {
+        let hr = if e == ERROR_HANDLE_EOF { error::END_OF_FILE } else { from_win32(e.0) };
+        return finish(job, hr, true, u64::from(bytes), 0);
+    }
+    let read = u64::from(plan.source_size);
+    if key == FILE && bytes != plan.source_size {
+        return finish(job, error::END_OF_FILE, true, u64::from(bytes), 0);
+    }
+    let source: &[u8] = match (key, plan.source) {
+        (MEMORY, Source::Memory { address }) => {
+            if !readable(address, plan.source_size as usize) {
+                stats::COUNTERS.unwritable.fetch_add(1, Ordering::Relaxed);
+                return finish(job, error::ACCESS_VIOLATION, true, 0, 0);
+            }
+            // SAFETY: committed, readable title memory (checked just now) the request names.
+            unsafe { std::slice::from_raw_parts(address as *const u8, plan.source_size as usize) }
+        }
+        _ => &staging,
+    };
+    // SAFETY: the destination's pages are committed and writable (checked before the read).
+    let dst = unsafe { std::slice::from_raw_parts_mut(plan.destination as *mut u8, plan.destination_size as usize) };
+    let result = match plan.transform {
+        Transform::Zlib => {
+            stats::COUNTERS.inflated.fetch_add(1, Ordering::Relaxed);
+            inflate::zlib(source, dst).inspect_err(|_| {
+                stats::COUNTERS.inflate_failures.fetch_add(1, Ordering::Relaxed);
+            })
+        }
+        Transform::Copy if key == MEMORY => {
+            dst.copy_from_slice(source);
+            Ok(dst.len())
+        }
+        Transform::Copy => Ok(bytes as usize),
+    };
+    match result {
+        Ok(n) => finish(job, S_OK, true, read, n as u64),
+        Err(hr) => finish(job, hr, true, read, 0),
+    }
+}
+
+/// Whether every page of `[address, address + len)` is committed and has these protections.
+fn pages(address: u64, len: usize, ok: impl Fn(u32) -> bool) -> bool {
+    let end = address.saturating_add(len as u64);
+    let mut at = address;
+    while at < end {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a query of our own address space.
+        let n = unsafe { VirtualQuery(Some(at as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if n == 0 || info.State != MEM_COMMIT || info.Protect.0 & PAGE_GUARD.0 != 0 || !ok(info.Protect.0 & 0xFF) {
+            return false;
+        }
+        let next = info.BaseAddress as u64 + info.RegionSize as u64;
+        if next <= at {
+            return false;
+        }
+        at = next;
+    }
+    true
+}
+
+fn writable(address: u64, len: usize) -> bool {
+    let w = [PAGE_READWRITE, PAGE_WRITECOPY, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY];
+    pages(address, len, |p| w.iter().any(|x| x.0 == p))
+}
+
+fn readable(address: u64, len: usize) -> bool {
+    let r = [PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY];
+    pages(address, len, |p| p != PAGE_NOACCESS.0 && r.iter().any(|x| x.0 == p))
+}

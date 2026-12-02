@@ -54,6 +54,19 @@ impl Class for Fence {
     }
 }
 
+/// Signals a title's fence from the CPU, as its `Signal` method does: for the Core's other modules
+/// that complete work for the title (DirectStorage). False when `raw` isn't one of the Core's fences.
+///
+/// # Safety
+/// `raw` is null or points to a live COM object, which stays alive during the call.
+pub unsafe fn signal_from_cpu(raw: *mut c_void, value: u64) -> bool {
+    // SAFETY: as the caller promises; `downcast` checks the object is a fence of ours.
+    unsafe { super::com::downcast::<Fence>(raw) }.is_some_and(|f| {
+        // SAFETY: a valid host fence.
+        unsafe { f.inner.host.Signal(value) }.is_ok()
+    })
+}
+
 unsafe extern "system" fn completed(p: This) -> u64 {
     // SAFETY: a valid host fence.
     unsafe { this(p).host.GetCompletedValue() }

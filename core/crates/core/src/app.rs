@@ -48,6 +48,13 @@ pub fn run(opts: RunOptions, reserved: Result<Option<Reserved>, String>) -> Exit
         None => None,
     };
     let _crash = xsemu_shell::crash::install(pipe.as_ref());
+    let crash = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        for line in xsemu_storage::status() {
+            eprintln!("xsemu-core: {line}");
+        }
+        crash(info);
+    }));
     let send = |line: String| {
         if let Some(p) = &pipe {
             p.send(&line);
@@ -140,6 +147,9 @@ fn main_loop(
             let input: Key<u32> = store.key("input.gameinput").map_err(invalid)?;
             xsemu_input::set_mode(xsemu_input::Mode::from_choice(store.get(input)));
             xsemu_input::set_title_thread(xsemu_kernel::start::ready_thread);
+            let dstorage: Key<u32> = store.key("storage.dstorage").map_err(invalid)?;
+            xsemu_storage::set_mode(xsemu_storage::Mode::from_choice(store.get(dstorage)));
+            xsemu_storage::set_fence_signal(xsemu_gpu::xs::signal_fence);
             Work::Title(
                 title::start(folder, reserved, &sandbox, confine)
                     .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?,
@@ -268,7 +278,10 @@ fn main_loop(
                 tearing: presenter.tearing(),
                 notes: match &work {
                     Work::Title(t) => {
-                        vec![format!("title: {}", t.name), format!("adapter: {}", gpu.info.name), xsemu_input::status().into()]
+                        let mut notes =
+                            vec![format!("title: {}", t.name), format!("adapter: {}", gpu.info.name), xsemu_input::status().into()];
+                        notes.extend(xsemu_storage::status());
+                        notes
                     }
                     Work::Harness { workload, gpu: work, .. } => vec![
                         format!("{} title-like threads", workload.threads()),

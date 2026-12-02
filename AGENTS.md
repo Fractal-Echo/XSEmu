@@ -74,7 +74,7 @@ each changed value in the title's `core-settings.toml` and passes it back with `
 | [`core/crates/shader/`](core/crates/shader/AGENTS.md) | Console shaders to DXIL: containers, the GFX10 instruction set, the IR, DXIL out, the translator and the census. |
 | [`core/crates/input/`](core/crates/input/AGENTS.md) | GameInput: the PC's behind the console's interface, or the Core's own with no devices. |
 | [`core/crates/audio/`](core/crates/audio/AGENTS.md) | Empty (Phase 7): audio. |
-| [`core/crates/storage/`](core/crates/storage/AGENTS.md) | The console's DirectStorage (`xcrdapi`): its ABI, requests, queue order and zlib; the objects and reads to come. |
+| [`core/crates/storage/`](core/crates/storage/AGENTS.md) | The console's DirectStorage (`xcrdapi`): the Core's own, reading title files and memory on its own I/O threads. |
 
 Rules for the Core:
 - Every allocation has an owner (`xsemu_telemetry::Owner`): explicit memory holds a `Charge`, heap
