@@ -115,7 +115,7 @@ pub fn file_name(path: &str) -> &str {
 }
 
 #[cfg(windows)]
-pub use self::win::{Installed, install};
+pub use self::win::{Installed, install, set_notes};
 
 #[cfg(windows)]
 mod win {
@@ -142,6 +142,14 @@ mod win {
 
     pub(super) static PIPE: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
     static REPORTED: AtomicBool = AtomicBool::new(false);
+    static NOTES: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+    static NOTED: AtomicBool = AtomicBool::new(false);
+
+    /// What the executable logs once when the process crashes, before the crash line: its
+    /// modules' counters for the stop.
+    pub fn set_notes(notes: fn()) {
+        NOTES.store(notes as *mut (), Ordering::SeqCst);
+    }
 
     /// While it lives, a crash is reported on the pipe. Drop it before the pipe.
     pub struct Installed(());
@@ -277,6 +285,12 @@ mod win {
 
     /// Prints the message and, once per process, sends the exit line on the pipe.
     fn report(code: u32, message: &str) {
+        let notes = NOTES.load(Ordering::SeqCst);
+        if !notes.is_null() && !NOTED.swap(true, Ordering::SeqCst) {
+            // SAFETY: only `set_notes` stores here, always a `fn()`.
+            let notes = unsafe { std::mem::transmute::<*mut (), fn()>(notes) };
+            notes();
+        }
         eprintln!("xsemu-core: crash: {message}");
         if REPORTED.swap(true, Ordering::SeqCst) {
             return;

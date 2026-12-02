@@ -3,8 +3,10 @@
 //! call is logged by name and counted, and returns its family's honest failure, so one run lists
 //! the stops ahead instead of the first one. Nothing pretends to succeed: a console module's call
 //! gets `E_NOTIMPL`, the native API's `STATUS_NOT_IMPLEMENTED`, the registry's
-//! `ERROR_CALL_NOT_IMPLEMENTED`, a file open an invalid handle, and any other Win32 call a zero
-//! (`FALSE`, `NULL`), each with `ERROR_CALL_NOT_IMPLEMENTED` as its last error where there is one.
+//! `ERROR_CALL_NOT_IMPLEMENTED`, a file open an invalid handle, and a Win32 call known to fail with
+//! a zero (`FALSE`, `NULL`, a length of 0) gets that, each with `ERROR_CALL_NOT_IMPLEMENTED` as
+//! its last error where there is one. A call whose failure isn't known to be safe (the CRT's
+//! `_open` would read a 0 as a file descriptor) still stops the title, in log mode too.
 //! In log mode a title's own `int3`, the assertion that usually follows such a failure, is logged
 //! and stepped over too.
 
@@ -106,16 +108,79 @@ impl Failure {
     }
 }
 
-/// The family failure for the import `module!function`.
-pub fn failure(name: &str) -> Failure {
+/// Win32 functions (without their `A`/`W` suffix) whose failure is a zero: `FALSE`, a `NULL`
+/// handle or instance, or a length of 0.
+const FAIL_ZERO: &[&str] = &[
+    "CreateProcess",
+    "CreateProcessAsUser",
+    "CreateProcessWithLogon",
+    "CreateProcessWithToken",
+    "CreateRemoteThread",
+    "CreateRemoteThreadEx",
+    "WriteProcessMemory",
+    "DebugActiveProcess",
+    "ShellExecute",
+    "ShellExecuteEx",
+    "WinExec",
+    "LoadModule",
+    "DeleteFile",
+    "DeleteFileTransacted",
+    "CreateDirectory",
+    "CreateDirectoryEx",
+    "CreateDirectoryTransacted",
+    "RemoveDirectory",
+    "RemoveDirectoryTransacted",
+    "SetFileAttributes",
+    "SetFileAttributesTransacted",
+    "GetFileAttributesEx",
+    "MoveFile",
+    "MoveFileEx",
+    "MoveFileWithProgress",
+    "MoveFileTransacted",
+    "CopyFile",
+    "CopyFileEx",
+    "CopyFileTransacted",
+    "ReplaceFile",
+    "CreateHardLink",
+    "CreateHardLinkTransacted",
+    "CreateSymbolicLink",
+    "CreateSymbolicLinkTransacted",
+    "GetTempFileName",
+    "GetTempPath",
+    "GetTempPath2",
+    "GetDiskFreeSpace",
+    "GetDiskFreeSpaceEx",
+    "GetFileSecurity",
+    "SetFileSecurity",
+    "SetFileShortName",
+    "GetLongPathName",
+    "GetLongPathNameTransacted",
+    "GetShortPathName",
+    "GetVolumeInformation",
+    "SetVolumeLabel",
+    "SetVolumeMountPoint",
+    "DeleteVolumeMountPoint",
+    "DefineDosDevice",
+    "EncryptFile",
+    "DecryptFile",
+    "GetBinaryType",
+    "RtlFindExportedRoutineByName",
+];
+
+/// Win32 functions that return an `HRESULT`.
+const FAIL_HRESULT: &[&str] = &["CopyFile2", "SHCreateDirectory"];
+
+/// The family failure for the import `module!function`, or `None` when no failure is known to be
+/// safe for it (the call then stops the title, in log mode too).
+pub fn failure(name: &str) -> Option<Failure> {
     let (module, function) = name.split_once('!').unwrap_or(("", name));
     let m = module.to_ascii_lowercase();
     if source(module, false) == Source::Console || m.starts_with("xgameruntime") || m.starts_with("api-ms-win-gaming") {
-        return Failure::Hresult(E_NOTIMPL);
+        return Some(Failure::Hresult(E_NOTIMPL));
     }
     let base = function.strip_suffix('W').or_else(|| function.strip_suffix('A')).unwrap_or(function);
     let starts = |prefixes: &[&str]| prefixes.iter().any(|p| function.starts_with(p));
-    if starts(&["Nt", "Zw", "Ldr", "Rtl"]) {
+    Some(if starts(&["Nt", "Zw", "Ldr"]) || base == "RtlCreateUserProcess" || base == "RtlCreateUserProcessEx" {
         Failure::Ntstatus(STATUS_NOT_IMPLEMENTED)
     } else if starts(&["Reg", "SHReg", "SHSetValue", "SHDelete", "SHCopyKey"]) {
         Failure::Code(ERROR_CALL_NOT_IMPLEMENTED)
@@ -123,9 +188,13 @@ pub fn failure(name: &str) -> Failure {
         Failure::InvalidHandle
     } else if base == "GetFileAttributes" || base == "GetFileAttributesTransacted" {
         Failure::InvalidAttributes
-    } else {
+    } else if FAIL_HRESULT.contains(&function) {
+        Failure::Hresult(E_NOTIMPL)
+    } else if FAIL_ZERO.contains(&base) || FAIL_ZERO.contains(&function) {
         Failure::Zero
-    }
+    } else {
+        return None;
+    })
 }
 
 /// Every call logged so far, in the order each was first made, with its count.
@@ -172,7 +241,9 @@ pub fn logged() -> Vec<(String, u64)> {
 
 #[cfg(windows)]
 fn log_hook(_id: u32, name: &str) -> u64 {
-    let f = failure(name);
+    let Some(f) = failure(name) else {
+        panic!("title called {name}, which the Core doesn't implement (no safe failure is known for it, so log mode stops too)");
+    };
     record(name, f);
     if let Some(e) = f.last_error() {
         // SAFETY: sets this thread's last-error value.
@@ -241,14 +312,17 @@ mod tests {
 
     #[test]
     fn each_family_gets_its_own_honest_failure() {
-        assert_eq!(failure("xapu.dll!XApuConnect"), Failure::Hresult(E_NOTIMPL));
-        assert_eq!(failure("d3d12_xs.dll!D3D12SerializeVersionedRootSignature"), Failure::Hresult(E_NOTIMPL));
-        assert_eq!(failure("ntdll.dll!NtCreateFile"), Failure::Ntstatus(STATUS_NOT_IMPLEMENTED));
-        assert_eq!(failure("advapi32.dll!RegCreateKeyExW"), Failure::Code(ERROR_CALL_NOT_IMPLEMENTED));
-        assert_eq!(failure("kernel32.dll!CreateFileTransactedW"), Failure::InvalidHandle);
-        assert_eq!(failure("kernel32.dll!GetFileAttributesW"), Failure::InvalidAttributes);
-        assert_eq!(failure("kernel32.dll!GetFileAttributesExW"), Failure::Zero);
-        assert_eq!(failure("kernel32.dll!CreateProcessW"), Failure::Zero);
+        assert_eq!(failure("xapu.dll!XApuConnect"), Some(Failure::Hresult(E_NOTIMPL)));
+        assert_eq!(failure("d3d12_xs.dll!D3D12SerializeVersionedRootSignature"), Some(Failure::Hresult(E_NOTIMPL)));
+        assert_eq!(failure("ntdll.dll!NtCreateFile"), Some(Failure::Ntstatus(STATUS_NOT_IMPLEMENTED)));
+        assert_eq!(failure("advapi32.dll!RegCreateKeyExW"), Some(Failure::Code(ERROR_CALL_NOT_IMPLEMENTED)));
+        assert_eq!(failure("kernel32.dll!CreateFileTransactedW"), Some(Failure::InvalidHandle));
+        assert_eq!(failure("kernel32.dll!GetFileAttributesW"), Some(Failure::InvalidAttributes));
+        assert_eq!(failure("kernel32.dll!GetFileAttributesExW"), Some(Failure::Zero));
+        assert_eq!(failure("kernel32.dll!CreateProcessW"), Some(Failure::Zero));
+        assert_eq!(failure("kernel32.dll!CopyFile2"), Some(Failure::Hresult(E_NOTIMPL)), "an HRESULT, so 0 would be S_OK");
+        assert_eq!(failure("ucrtbase.dll!_open"), None, "0 is a file descriptor: no safe failure, it stops");
+        assert_eq!(failure("ntdll.dll!RtlCopyMemory"), None);
         assert_eq!(Failure::Zero.last_error(), Some(ERROR_CALL_NOT_IMPLEMENTED));
         assert_eq!(Failure::Hresult(E_NOTIMPL).value(), 0x8000_4001);
         assert_eq!(Failure::InvalidHandle.value(), u64::MAX);
@@ -279,6 +353,12 @@ mod windows_tests {
     use xsemu_telemetry::Owner;
 
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "log mode stops too")]
+    fn a_call_with_no_safe_failure_stops_in_log_mode() {
+        log_hook(0, "ucrtbase.dll!_open");
+    }
 
     #[test]
     fn a_logged_call_returns_its_family_failure_and_last_error() {
