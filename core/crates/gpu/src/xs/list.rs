@@ -19,6 +19,8 @@ use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, Hresult, S_OK, Unknow
 use super::device::Device;
 use xsemu_shader::binding::{Bindings, MAX_USER_SGPRS};
 use xsemu_shader::container::native::{HwStage, RootParam};
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
 
 /// What a queue runs for one list in `ExecuteCommandLists`.
 pub enum Batch {
@@ -45,6 +47,7 @@ pub struct Recorder {
 
 impl Recorder {
     pub fn new(device: ComPtr<Device>, kind: Kind) -> Recorder {
+        let _scope = owner_scope(Owner::TitleGraphics);
         Recorder { kind, device, state: Mutex::new(Recording::default()) }
     }
 
@@ -57,6 +60,7 @@ impl Recorder {
         if allocator.inner.kind != self.kind {
             return E_INVALIDARG;
         }
+        let _scope = owner_scope(Owner::TitleGraphics);
         let mut r = self.lock();
         if r.current.is_some() || r.stream.is_some() {
             eprintln!("xsemu-core: d3d12_xs: a {} list was reset while still open; its open work is dropped", self.kind.label());
@@ -154,6 +158,7 @@ impl Recorder {
 
     /// Changes the root state of a list that's recording; a closed list's stays as it was.
     pub fn roots(&self, f: impl FnOnce(&mut Roots)) {
+        let _scope = owner_scope(Owner::TitleGraphics);
         let mut r = self.lock();
         if r.current.is_some() {
             f(&mut r.roots);

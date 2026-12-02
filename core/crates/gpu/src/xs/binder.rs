@@ -101,15 +101,28 @@ pub fn user_data(layout: &[RootParam], stage: HwStage, args: &RootArgs, roots: &
     let mut out = [0; MAX_USER_SGPRS as usize];
     let registers = user_registers(stage);
     for p in layout {
-        let words: Vec<u32> = match (p.root, args.get(usize::from(p.slot))) {
-            (RootType::Constants, Arg::Constants(c)) => c.iter().take(p.sgprs as usize).copied().collect(),
-            (RootType::Descriptor, &Arg::Address(a)) => vec![a as u32, (a >> 32) as u32],
-            (RootType::Table, &Arg::Table(h)) => vec![h as u32],
-            (RootType::ResourceHeap, _) => vec![roots.resource_heap as u32],
-            (RootType::SamplerHeap, _) => vec![roots.sampler_heap as u32],
+        let mut held = [0u32; 2];
+        let words: &[u32] = match (p.root, args.get(usize::from(p.slot))) {
+            (RootType::Constants, Arg::Constants(c)) => &c[..c.len().min(p.sgprs as usize)],
+            (RootType::Descriptor, &Arg::Address(a)) => {
+                held = [a as u32, (a >> 32) as u32];
+                &held
+            }
+            (RootType::Table, &Arg::Table(h)) => {
+                held[0] = h as u32;
+                &held[..1]
+            }
+            (RootType::ResourceHeap, _) => {
+                held[0] = roots.resource_heap as u32;
+                &held[..1]
+            }
+            (RootType::SamplerHeap, _) => {
+                held[0] = roots.sampler_heap as u32;
+                &held[..1]
+            }
             _ => continue,
         };
-        for (k, w) in words.into_iter().enumerate() {
+        for (k, &w) in words.iter().enumerate() {
             let sgpr = u32::from(stage.user_sgpr(p.user_data)) + k as u32;
             if sgpr >= registers {
                 return Err(u32::from(p.user_data) + k as u32);
