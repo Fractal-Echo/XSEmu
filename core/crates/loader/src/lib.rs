@@ -23,7 +23,7 @@ mod tls;
 
 pub use census::{Census, ModuleCensus};
 pub use exports::{Export, ExportTable};
-pub use imports::{Import, Symbol};
+pub use imports::{Import, Symbol, read as read_imports};
 pub use package::{Package, PackageError};
 pub use pe::{Dir, Error, Pe, Section};
 pub use reloc::RelocStats;

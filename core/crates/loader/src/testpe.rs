@@ -1,16 +1,24 @@
 //! A small PE32+ image built byte by byte for the tests: four sections, two imported modules (by
 //! name and by ordinal), one delay-loaded module, a TLS directory with one callback, an export
 //! directory (a function, an empty slot and a forwarder), and the relocations for every absolute
-//! address in it. Its code: the entry (a `DllMain` counting its calls at +0x210c), the TLS callback
-//! (counting at +0x2108), and at +0x1040 a function returning the first u32 of the calling
-//! thread's TLS block.
+//! address in it. Its code: the entry (a `DllMain` counting its calls by reason from
+//! [`DLL_MAIN_CALLS`]), the TLS callback (counting by reason from [`TLS_CALLBACK_CALLS`]), and at
+//! +0x1040 a function returning the first u32 of the calling thread's TLS block.
 
 pub const BASE: u64 = 0x1_4000_0000;
+/// The RVA of the `DllMain`'s call counts: a u32 per reason (1 process attach, 2 thread attach, 3
+/// thread detach).
+pub const DLL_MAIN_CALLS: u64 = 0x2110;
+/// The RVA of the TLS callback's call counts, a u32 per reason.
+pub const TLS_CALLBACK_CALLS: u64 = 0x2120;
+/// The file offset of the `DllMain`'s return value: set it to 0 and the DLL refuses to start.
+pub const DLL_MAIN_RESULT: usize = 0x40d;
 const HEADERS: u32 = 0x400;
 const SIZE_OF_IMAGE: u32 = 0x5000;
 
 pub struct Builder {
     relocs: bool,
+    tls: bool,
 }
 
 struct Image {
@@ -42,11 +50,16 @@ const SECTIONS: [(&str, u32, u32, u32, u32); 4] = [
 
 impl Builder {
     pub fn sample() -> Builder {
-        Builder { relocs: true }
+        Builder { relocs: true, tls: true }
     }
 
     pub fn without_relocations(self) -> Builder {
-        Builder { relocs: false }
+        Builder { relocs: false, ..self }
+    }
+
+    /// The sample with no TLS directory.
+    pub fn without_tls(self) -> Builder {
+        Builder { tls: false, ..self }
     }
 
     pub fn build(&self) -> Vec<u8> {
@@ -79,7 +92,9 @@ impl Builder {
         };
         dir(&mut i, 0, 0x3280, 0xa0);
         dir(&mut i, 1, 0x3000, 60);
-        dir(&mut i, 9, 0x3080, 40);
+        if self.tls {
+            dir(&mut i, 9, 0x3080, 40);
+        }
         dir(&mut i, 13, 0x3040, 64);
         if self.relocs {
             dir(&mut i, 5, 0x4000, 32);
@@ -95,10 +110,11 @@ impl Builder {
         }
 
         let at = file_of;
-        // The entry, a DllMain: counts its calls at 0x210c and returns TRUE.
-        i.bytes(at(0x1000), &[0xff, 0x05, 0x06, 0x11, 0, 0, 0xb8, 1, 0, 0, 0, 0xc3]);
-        // The TLS callback: counts its calls at 0x2108.
-        i.bytes(at(0x1020), &[0xff, 0x05, 0xe2, 0x10, 0, 0, 0xc3]);
+        // The entry, a DllMain: counts its calls by reason (mov edx, edx; lea rax, [0x2110];
+        // inc dword [rax + rdx * 4]) and returns TRUE.
+        i.bytes(at(0x1000), &[0x89, 0xd2, 0x48, 0x8d, 0x05, 0x07, 0x11, 0, 0, 0xff, 0x04, 0x90, 0xb8, 1, 0, 0, 0, 0xc3]);
+        // The TLS callback: counts its calls by reason from 0x2120.
+        i.bytes(at(0x1020), &[0x89, 0xd2, 0x48, 0x8d, 0x05, 0xf7, 0x10, 0, 0, 0xff, 0x04, 0x90, 0xc3]);
         // Reads the first u32 of this thread's TLS block: the TLS index from 0x2100, then gs:[0x58].
         i.bytes(
             at(0x1040),
