@@ -6,6 +6,8 @@
 //! (`src/packets/`, `src/formats/`, `src/rt/`).
 
 #[cfg(windows)]
+pub mod blit;
+#[cfg(windows)]
 pub mod d3d;
 #[cfg(windows)]
 pub mod device;

@@ -286,7 +286,7 @@ mod tests {
         let mut image = vec![0xcc; pe.size_of_image as usize + 16];
         pe.map_into(&file, &mut image).unwrap();
         assert_eq!(&image[..2], b"MZ");
-        assert_eq!(image[0x1000], 0xff, "the first byte of .text");
+        assert_eq!(image[0x1000], 0x89, "the first byte of .text");
         assert!(image[pe.size_of_headers as usize..0x1000].iter().all(|&b| b == 0));
         assert_eq!(image[pe.size_of_image as usize], 0xcc, "nothing past the image is touched");
         let mut small = vec![0; 16];

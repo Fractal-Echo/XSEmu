@@ -21,7 +21,7 @@ use std::sync::{Mutex, OnceLock};
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
-use super::abi::{Guid, IID_IUNKNOWN, Iface};
+use super::abi::{Edition, Guid, IID_IUNKNOWN, Iface};
 
 pub type Hresult = i32;
 
@@ -65,6 +65,7 @@ pub struct Com<T> {
 /// What the shared methods and traps know about an object's class, found through its table.
 pub struct ClassInfo {
     pub iface: Iface,
+    pub edition: Edition,
     class: std::any::TypeId,
     named: fn(*mut c_void, &[u16]),
     parent: fn(*mut c_void) -> Option<Unknown>,
@@ -84,8 +85,13 @@ pub trait Class: Sized + Send + Sync + 'static {
     /// the layout gives them, with the function to put in that slot.
     fn methods() -> Vec<(&'static str, usize)>;
 
+    /// The table generation this object is laid out in: its device's.
+    fn edition(&self) -> Edition {
+        Edition::Marked
+    }
+
     /// The object `GetDevice` answers from; `None` for the device itself and objects with no parent.
-    fn parent(&self) -> Option<&Unknown> {
+    fn parent(&self) -> Option<Unknown> {
         None
     }
 
@@ -105,7 +111,7 @@ impl<T: Class> ComPtr<T> {
     pub fn new(inner: T) -> ComPtr<T> {
         let _scope = owner_scope(Owner::TitleGraphics);
         let com = Box::new(Com {
-            vtbl: vtable::<T>(),
+            vtbl: vtable::<T>(inner.edition()),
             flags: AtomicU32::new(0),
             refs: AtomicU32::new(1),
             inner,
@@ -146,6 +152,27 @@ impl<T: Class> ComPtr<T> {
         unsafe { query_interface(self.as_raw(), iid, out) }
     }
 
+    /// A new reference to `raw` if the object still has one: for registries that hold plain
+    /// pointers and must not revive an object whose last reference is being released.
+    ///
+    /// # Safety
+    /// `raw` points to an object of class `T` whose memory is still valid (its drop hasn't
+    /// finished), which a registry entry removed in the drop guarantees.
+    pub unsafe fn upgrade(raw: *mut Com<T>) -> Option<ComPtr<T>> {
+        // SAFETY: the caller's contract.
+        let refs = unsafe { &(*raw).refs };
+        let mut n = refs.load(Ordering::Acquire);
+        loop {
+            if n == 0 {
+                return None;
+            }
+            match refs.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return NonNull::new(raw).map(ComPtr),
+                Err(now) => n = now,
+            }
+        }
+    }
+
     pub fn refs(&self) -> u32 {
         self.refs.load(Ordering::Acquire)
     }
@@ -173,6 +200,19 @@ impl<T: Class> std::ops::Deref for ComPtr<T> {
     }
 }
 
+/// Hands a new object to the title as `iid`: D3D12's creation convention, where a null `out` asks
+/// only whether the object could be made (`S_FALSE`).
+///
+/// # Safety
+/// `iid` is null or a GUID; `out` is null or writable.
+pub unsafe fn hand_out<T: Class>(object: T, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
+    if out.is_null() {
+        return S_FALSE;
+    }
+    // SAFETY: the caller's contract.
+    unsafe { ComPtr::new(object).query(iid, out) }
+}
+
 /// Our object of class `T` behind a title's pointer, or `None` when the pointer is null or names
 /// another class or someone else's object.
 ///
@@ -182,11 +222,29 @@ pub unsafe fn downcast<'a, T: Class>(raw: *mut c_void) -> Option<&'a Com<T>> {
     if raw.is_null() {
         return None;
     }
-    let ours = VTABLES[T::IFACE as usize].get()?.as_ptr().wrapping_add(1);
     // SAFETY: a COM object's first field is its vtable pointer.
     let vtbl = unsafe { *raw.cast::<*const usize>() };
+    let ours = |e: Edition| VTABLES[e as usize][T::IFACE as usize].get().is_some_and(|t| t.as_ptr().wrapping_add(1) == vtbl);
     // SAFETY: the vtable is ours for `T`, so the object is a `Com<T>`.
-    (vtbl == ours).then(|| unsafe { &*raw.cast::<Com<T>>() })
+    Edition::ALL.into_iter().any(ours).then(|| unsafe { &*raw.cast::<Com<T>>() })
+}
+
+/// The interface of one of our objects.
+///
+/// # Safety
+/// `raw` points to a live object of ours.
+pub unsafe fn iface_of(raw: *mut c_void) -> Iface {
+    // SAFETY: the caller's contract.
+    unsafe { info(raw) }.iface
+}
+
+/// The table generation one of our objects is laid out in.
+///
+/// # Safety
+/// As [`iface_of`].
+pub unsafe fn edition_of(raw: *mut c_void) -> Edition {
+    // SAFETY: the caller's contract.
+    unsafe { info(raw) }.edition
 }
 
 /// A reference to any COM object, ours or not, through its IUnknown slots.
@@ -264,23 +322,25 @@ unsafe fn slot<F: Copy>(raw: *mut c_void, index: usize) -> F {
     }
 }
 
-/// Each interface's table, with the class's [`ClassInfo`] in the entry before slot 0. One class per
-/// interface.
-static VTABLES: [OnceLock<Box<[usize]>>; Iface::COUNT] = [const { OnceLock::new() }; Iface::COUNT];
+/// Each interface's table in each edition, with the class's [`ClassInfo`] in the entry before
+/// slot 0. One class per interface.
+static VTABLES: [[OnceLock<Box<[usize]>>; Iface::COUNT]; 2] = [const { [const { OnceLock::new() }; Iface::COUNT] }; 2];
 
-fn vtable<T: Class>() -> *const usize {
-    let table = VTABLES[T::IFACE as usize].get_or_init(|| {
+fn vtable<T: Class>(edition: Edition) -> *const usize {
+    let table = VTABLES[edition as usize][T::IFACE as usize].get_or_init(|| {
         let layout = T::IFACE.layout();
+        let methods = layout.methods_in(edition);
+        let slot = |name: &str| methods.iter().position(|m| *m == name);
         let info: &'static ClassInfo = Box::leak(Box::new(ClassInfo {
             iface: T::IFACE,
+            edition,
             class: std::any::TypeId::of::<T>(),
             named: named_hook::<T>,
             parent: parent_hook::<T>,
             private_offset: std::mem::offset_of!(Com<T>, private),
         }));
         let release = release::<T> as *const () as usize;
-        let traps =
-            layout.methods.iter().enumerate().map(|(i, m)| if returns_struct(layout.name, m) { trap_ret_at(i) } else { trap_at(i) });
+        let traps = methods.iter().enumerate().map(|(i, m)| if returns_struct(layout.name, m) { trap_ret_at(i) } else { trap_at(i) });
         let mut v: Vec<usize> = std::iter::once(info as *const ClassInfo as usize).chain(traps).collect();
         let slots = &mut v[1..];
         let common: [(&str, usize); 8] = [
@@ -294,13 +354,16 @@ fn vtable<T: Class>() -> *const usize {
             ("GetDevice", get_device as *const () as usize),
         ];
         for (name, f) in common {
-            if let Some(i) = layout.slot(name) {
+            if let Some(i) = slot(name) {
                 slots[i] = f;
             }
         }
         for (name, f) in T::methods() {
-            let i = layout.slot(name).unwrap_or_else(|| panic!("{} has no method {name}", layout.name));
-            slots[i] = f;
+            match slot(name) {
+                Some(i) => slots[i] = f,
+                None if edition == Edition::Unmarked && super::abi::MARKERS.contains(&name) => {}
+                None => panic!("{} has no method {name}", layout.name),
+            }
         }
         v.into_boxed_slice()
     });
@@ -498,7 +561,7 @@ fn named_hook<T: Class>(this: *mut c_void, name: &[u16]) {
 
 fn parent_hook<T: Class>(this: *mut c_void) -> Option<Unknown> {
     // SAFETY: as above.
-    unsafe { &*this.cast::<Com<T>>() }.inner.parent().cloned()
+    unsafe { &*this.cast::<Com<T>>() }.inner.parent()
 }
 
 /// What a trap does instead of stopping the process (tests). Its return value goes back to the
@@ -525,27 +588,27 @@ fn returns_struct(iface: &str, method: &str) -> bool {
 
 unsafe extern "system" fn trap<const SLOT: usize>(this: *mut c_void) -> u64 {
     // SAFETY: the trap sits in one of our tables, so `this` is ours.
-    stop(unsafe { info(this) }.iface, SLOT)
+    stop(unsafe { info(this) }, SLOT)
 }
 
 /// The trap for a method that returns a large structure: the object is the second argument.
 unsafe extern "system" fn trap_ret<const SLOT: usize>(ret: *mut c_void, this: *mut c_void) -> *mut c_void {
     // SAFETY: as above.
-    stop(unsafe { info(this) }.iface, SLOT);
+    stop(unsafe { info(this) }, SLOT);
     ret
 }
 
-fn stop(iface: Iface, slot: usize) -> u64 {
+fn stop(info: &ClassInfo, slot: usize) -> u64 {
     match TRAP_HOOK.load(Ordering::SeqCst) {
         0 => panic!(
             "title called d3d12_xs {}::{} (slot {slot}), which the Core doesn't implement",
-            iface.layout().name,
-            iface.layout().methods.get(slot).copied().unwrap_or("?")
+            info.iface.layout().name,
+            info.iface.layout().methods_in(info.edition).get(slot).copied().unwrap_or("?")
         ),
         h => {
             // SAFETY: only `set_trap_hook` stores here, always a `TrapHook`.
             let hook = unsafe { std::mem::transmute::<usize, TrapHook>(h) };
-            hook(iface, slot)
+            hook(info.iface, slot)
         }
     }
 }
@@ -619,8 +682,8 @@ mod tests {
         fn methods() -> Vec<(&'static str, usize)> {
             Vec::new()
         }
-        fn parent(&self) -> Option<&Unknown> {
-            self.parent.as_ref()
+        fn parent(&self) -> Option<Unknown> {
+            self.parent.clone()
         }
         fn named(&self, name: &[u16]) {
             NAMES.lock().unwrap().push(String::from_utf16_lossy(name));

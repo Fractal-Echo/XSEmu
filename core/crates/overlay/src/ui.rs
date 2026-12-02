@@ -234,6 +234,14 @@ fn gpu(ui: &mut Ui, s: &Snapshot, info: &FrameInfo) {
     if load.is_finite() {
         bar(ui, load, format!("load {:.0}% · {:.2} ms a frame", load * 100.0, info.gpu_frame_ms), load_colour(load));
     }
+    for q in &s.queues {
+        let text = if s.frame.mean_ms > 0.0 {
+            format!("queue {} · {:.0}% · {:.2} ms a frame", q.name, q.load * 100.0, q.load * s.frame.mean_ms)
+        } else {
+            format!("queue {} · {:.0}%", q.name, q.load * 100.0)
+        };
+        bar(ui, q.load, text, load_colour(q.load));
+    }
     if let Some(m) = s.gpu_memory {
         let share = if m.local_budget > 0 { m.local_usage as f32 / m.local_budget as f32 } else { 0.0 };
         bar(ui, share, format!("VRAM {:.0} of {:.0} MB budget", m.local_usage as f64 / MB, m.local_budget as f64 / MB), load_colour(share));
