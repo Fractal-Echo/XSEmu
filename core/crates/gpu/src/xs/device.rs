@@ -384,7 +384,10 @@ unsafe extern "system" fn allocation_info(
         Vec::new()
     } else {
         // SAFETY: the title's array of `count` descriptions.
-        unsafe { std::slice::from_raw_parts(descs, count as usize) }.iter().map(host_desc).collect()
+        unsafe { std::slice::from_raw_parts(descs, count as usize) }
+            .iter()
+            .map(|d| host_desc(d, true, |f| this(p).bindless.typed_uav(f)))
+            .collect()
     };
     // SAFETY: a valid device; the caller's return buffer.
     unsafe {
