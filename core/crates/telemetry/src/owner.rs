@@ -1,0 +1,106 @@
+//! The closed list of memory owners. Adding one is a code change reviewed with the module that
+//! needs it, so the census never grows an "other" bucket by accident.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Owner {
+    TitleHeap,
+    TitleGraphics,
+    GpuTextures,
+    GpuTargets,
+    GpuBuffers,
+    GpuStaging,
+    GpuDescriptors,
+    GpuRaytracing,
+    ShaderCache,
+    Audio,
+    Storage,
+    Overlay,
+    Telemetry,
+    CoreHeap,
+    Harness,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Domain {
+    Ram,
+    Vram,
+}
+
+impl Domain {
+    pub const ALL: [Domain; 2] = [Domain::Ram, Domain::Vram];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Domain::Ram => "RAM",
+            Domain::Vram => "VRAM",
+        }
+    }
+}
+
+impl Owner {
+    pub const COUNT: usize = 15;
+
+    pub const ALL: [Owner; Owner::COUNT] = [
+        Owner::TitleHeap,
+        Owner::TitleGraphics,
+        Owner::GpuTextures,
+        Owner::GpuTargets,
+        Owner::GpuBuffers,
+        Owner::GpuStaging,
+        Owner::GpuDescriptors,
+        Owner::GpuRaytracing,
+        Owner::ShaderCache,
+        Owner::Audio,
+        Owner::Storage,
+        Owner::Overlay,
+        Owner::Telemetry,
+        Owner::CoreHeap,
+        Owner::Harness,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Owner::TitleHeap => "title.heap",
+            Owner::TitleGraphics => "title.graphics",
+            Owner::GpuTextures => "gpu.textures",
+            Owner::GpuTargets => "gpu.targets",
+            Owner::GpuBuffers => "gpu.buffers",
+            Owner::GpuStaging => "gpu.staging",
+            Owner::GpuDescriptors => "gpu.descriptors",
+            Owner::GpuRaytracing => "gpu.raytracing",
+            Owner::ShaderCache => "shader.cache",
+            Owner::Audio => "audio",
+            Owner::Storage => "storage",
+            Owner::Overlay => "overlay",
+            Owner::Telemetry => "telemetry",
+            Owner::CoreHeap => "core.heap",
+            Owner::Harness => "harness",
+        }
+    }
+
+    pub(crate) fn from_index(i: u8) -> Owner {
+        Owner::ALL.get(usize::from(i)).copied().unwrap_or(Owner::CoreHeap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_lists_every_owner_in_discriminant_order() {
+        for (i, o) in Owner::ALL.iter().enumerate() {
+            assert_eq!(*o as usize, i);
+            assert_eq!(Owner::from_index(i as u8), *o);
+        }
+    }
+
+    #[test]
+    fn labels_are_unique() {
+        let mut labels: Vec<_> = Owner::ALL.iter().map(|o| o.label()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), Owner::COUNT);
+    }
+}

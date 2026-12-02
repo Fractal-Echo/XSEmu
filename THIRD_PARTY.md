@@ -11,6 +11,7 @@ XSEmu Core adds its own entries here as it brings in outside code.
 
 | Source | License | What in XSEmu | How |
 |---|---|---|---|
+| Rust crates of the XSEmu Core (`core/Cargo.lock`): [egui](https://github.com/emilk/egui) (the F3 overlay's UI), [windows](https://github.com/microsoft/windows-rs) (Win32, D3D12, DXGI bindings), serde_json, toml and their dependencies | MIT or Apache-2.0 (dual), and other GPL-compatible licences listed in each crate | `core/` | Cargo dependencies, statically linked |
 | [miniz](https://github.com/richgel999/miniz) 3.1.2 | MIT | native save ZIP reading and Deflate decompression (`launcher/src/core/SaveNativeZip.cpp`) | vendored amalgamation pinned in `launcher/third_party/miniz/PROVENANCE.md` |
 | [Qt](https://www.qt.io/) 6 | LGPL-3.0 | the launcher's UI toolkit (`launcher/`) | linked dynamically; the Windows launcher bundles the Qt DLLs |
 | [Iconsax](https://github.com/rendinjast/iconsax-react) (`iconsax-reactjs`) | MIT | the launcher's line and bold icons (`launcher/resources/icons/*.svg`, except `check`, `close`, `pending`, `window`, `network-off` and `win-*`) | SVGs rendered from the package's components, recoloured at runtime |

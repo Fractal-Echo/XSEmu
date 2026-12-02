@@ -1,0 +1,27 @@
+[package]
+name = "xsemu-core"
+description = "xsemu-core.exe: process start, command line, and the wiring of every module."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "xsemu-core"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+xsemu-harness.workspace = true
+xsemu-overlay.workspace = true
+xsemu-settings.workspace = true
+xsemu-shell.workspace = true
+xsemu-telemetry.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+xsemu-gpu.workspace = true
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dxgi"] }
+
+[lints]
+workspace = true

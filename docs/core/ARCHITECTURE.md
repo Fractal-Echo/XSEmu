@@ -1,0 +1,384 @@
+# XSEmu Core: architecture
+
+Status: design for the rebuild that starts 2026-12-02 (ZOR-770). Phase 1 (telemetry, the F3 overlay, live settings, the embedded harness) is built in this tree; everything after it is the plan. The map of folders is [AGENTS.md](../../AGENTS.md), and this doc says why the folders are cut the way they are.
+
+The XSEmu Core runs Xbox Series X|S titles on Windows PCs. The title's x64 code runs natively, and the Core supplies the console's operating system, memory, graphics, audio, input and storage on top of Windows and Direct3D 12. It's a general translation layer. It never contains code for one title: no addresses, hashes, offsets or byte patterns of a specific game. When a title shows a missing piece, the Core fixes the whole family it belongs to (an ABI, a format class, a memory path).
+
+Priorities, in this order: built-in troubleshooting, performance, memory efficiency, fast texture loading, compatibility. The reference PC has 16 GB of RAM and an 8 GB card. NVIDIA (the user's RTX 3080) comes first, AMD is supported.
+
+## 1. What we learned, and what each lesson decides
+
+The old cores (XCL, the VIctory lineage, Darner) ran titles, and we measured them for a month. Each lesson below became a rule of this design. The reports are in the captain Drive.
+
+| Lesson (source) | Rule here |
+|---|---|
+| Per-frame copies of title memory cost more CPU than anything else: ~45 MB a frame, ~12 ms of copying on the submitting thread (CORE-V2-UNIFIED-MEMORY, CAPA-118) | No CPU-side copy of title memory exists by default. GPU mirrors are filled by the GPU's copy engine from the title's own pages (section 5.4). |
+| Write tracking with guard pages, a global lock and kernel asks per flush cost 30 ms of lock waits and ~216 kernel asks a frame (CAPA-118, ZOR-750) | Tracking is per page, by reader: a page only counts as dirty for the mirrors that read it, and it's sampled once per title submission, never per draw or per flush (section 5.5). |
+| The 4.8 GB of "windows" and 0.9 GB of CPU sides of buffers were host copies the console doesn't have (CORE-V2-MEMORY-DEEP-DIVE) | Title memory has exactly one copy in RAM. The census flags any owner that shadows title bytes in RAM. |
+| Reading title memory in place from the GPU only pays when the bytes are contiguous and in VRAM. Direct was 50.6 ms against 48.3 ms copied (#163, CAPA-119) | GPU-hot data lives in VRAM mirrors. In-place reads are a measured per-class policy, off by default. |
+| Command lists recorded on the title's threads with a separate sender thread are what keeps the submitting thread short (handoffs/zor-750 submit profile) | Title threads record host lists directly. One sender thread per queue does the late work and submits. |
+| A memory census was added late and still left 4.8 GB unnamed (CAPA-113, ZOR-753) | Every allocation has an owner from day one, and the census reconciles the owners against the process's own counters every second. |
+| Shader stutter came from frames waiting on compiles by policy, from loads throttled behind compiles, and from building pipelines no frame drew (CORE-V2-SHADER-ARCH) | Async pipelines, a never-wait-while-presenting rule, a durable sharded pipeline library and a draw record (section 7). |
+| Completion signals must not run ahead of the host GPU; frame pacing ended on a wall-clock tick instead of the host present (CAPA-121) | Title-visible fences only move after the host fence. Frame events come from host present statistics (section 6.5). |
+| Placed buffers sized by "room left" instead of by use put 46x slower memory under the hottest passes (CORE-V2-UNIFIED-MEMORY section 4) | Placement is decided by measured reads per frame, never by how much VRAM is free. |
+| 200 MB of VRAM went to 16-byte hash arrays that each took a 64 KiB allocation (CORE-V2-MEMORY-DEEP-DIVE) | Small GPU allocations are suballocated from owner-tagged pools. Nothing small gets its own heap. |
+
+## 2. Process model: the Core inside the launcher's window
+
+The user's rule: the Core runs inside the XSEmu launcher's window, and F3 toggles the troubleshooting overlay over it.
+
+**Recommendation: a separate Core process that renders into a child window of a launcher widget.** That's the shape the launcher already speaks (`--host-hwnd`, `--control-pipe`, [launcher-protocol.md](../launcher-protocol.md)), so the launcher side mostly exists.
+
+```mermaid
+flowchart LR
+  subgraph L[launcher process, Qt]
+    IG[InGameView<br/>host widget, native HWND]
+    EC[EmulatorController<br/>QLocalServer]
+  end
+  subgraph C[xsemu-core.exe]
+    WT[window thread<br/>child HWND, input]
+    RT[present thread<br/>swap chain, overlay pass]
+    TS[telemetry sampler]
+    ST[settings store]
+  end
+  IG -- parent of --> WT
+  EC <-- JSON lines, named pipe --> ST
+  TS -- stats once a second --> EC
+  RT -- DXGI flip model --> DWM[(DWM)]
+```
+
+The two options, weighed:
+
+| | Separate process, child HWND (chosen) | Core as a library in the launcher |
+|---|---|---|
+| Crash isolation | A title or driver crash ends the Core only. The launcher shows the exit screen and offers relaunch. | Any crash in title code (native x64), the driver or the Core takes the launcher with it. |
+| Address space | The Core reserves the console's virtual layout (low 32-bit graphics range, the title's fixed bases) before any other DLL loads. | Qt, its plugins and the GPU driver already sit in the address space, so the console layout can't be guaranteed. This alone rules the library out. |
+| Memory accounting | The process is the title's budget. The census can reconcile against the process's own commit. | Qt's few hundred MB mix into the title's numbers. |
+| Input focus | Cross-process parent and child share an input queue (Windows attaches them). A Core window thread that blocks would hang the launcher's UI. Rule: the Core's window thread only pumps messages and never takes a lock shared with render or title threads. | No issue. |
+| Latency and present | Flip-model swap chain on the child HWND. In a window, DWM composes it like any windowed game: about one refresh more latency than independent flip. In fullscreen the launcher makes its top-level window borderless on the monitor and the child covers it. Independent flip is then possible, but we measure it with PresentMon in Phase 1 instead of assuming it. | Same composition rules, since the HWND is a child either way. No gain. |
+| Shutdown | The launcher's job object kills the tree if the Core doesn't exit 5 s after `stop`. | A hung title hangs the launcher. |
+
+Child-window presentation rules we follow:
+- Swap chain: `FLIP_DISCARD`, 3 buffers, frame-latency waitable object, `ALLOW_TEARING` when the adapter supports it (VRR in fullscreen). Created with `CreateSwapChainForHwnd` on the child HWND from the present thread. The window thread owns the HWND, and the present thread owns the swap chain.
+- Resizes come from the window thread as a size message. The present thread calls `ResizeBuffers` at the start of the next frame. The window thread never waits for it.
+- The child is `WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN`, letterboxed to the title's aspect, and follows the host's client rect, as protocol v1 says.
+- If the host HWND goes away, the Core ends the title with reason `stopped`.
+
+A cross-process DirectComposition surface would avoid the shared input queue, but it adds a composition path the launcher doesn't have and changes nothing in presentation. Not now.
+
+### 2.1 Where the F3 overlay is drawn
+
+The Core draws it into its own swap chain, as the last pass before `Present`, on the present thread.
+
+Launcher-side panels can't do this job well. Qt can't paint over a foreign child HWND unless it uses a second native window stacked above it. That window would be composed separately by DWM, it would lag the frame it describes, and it could keep the game out of independent flip. The overlay also has to show the exact frame it measures. The launcher keeps its own panels (boot screen, paused card, exit screen) for when no frame is being drawn.
+
+Cost while hidden: the overlay builds no UI, tessellates nothing, uploads nothing and records no commands. It's one branch on an atomic per frame. Telemetry keeps sampling, because the launcher's `stats` line and the overlay's history need it. Its budget is under 0.1 ms of one core per frame, plus a 4 Hz sampler thread, and it reports its own cost under the `telemetry` owner so the claim is checked live. Shown, the overlay is one draw list in one pass with one pipeline state. It measures itself (CPU build time, GPU time of its pass) in its own panel.
+
+F3 handling keeps the launcher as the one owner of shortcuts, as in protocol v1. When the Core's child window has focus, it sends `{"ev":"key","key":"F3"}` and doesn't pass F3 to the title. The launcher answers with `{"cmd":"overlay"}`. When the launcher has focus, it sends `overlay` directly. A pipe round trip is well under a millisecond. With the overlay visible, the mouse goes to the overlay while the pointer is over a panel and to the title elsewhere. The keyboard goes to the overlay only while one of its fields is being edited.
+
+### 2.2 How live settings flow
+
+One schema, owned by the Core (`core/crates/settings`). Each setting has an id (`gpu.raytracing`), a type (bool, integer, float, choice), a range, a default, a label, a group, and an apply class:
+- `live`: takes effect from the next frame. The hot path reads it from a lock-free atomic, so a read costs a relaxed load.
+- `restart`: the title reads it at boot (for example ray tracing, because a title picks its renderer when it queries capabilities). The overlay shows it with "applies on relaunch", and the launcher can relaunch.
+
+```mermaid
+sequenceDiagram
+  participant O as overlay (in Core)
+  participant S as settings store (in Core)
+  participant L as launcher
+  L->>S: start: --settings <file.toml> (the game's profile)
+  S-->>L: {"ev":"settings","schema":[...],"values":{...}}
+  O->>S: user drags a slider
+  S-->>O: value visible next frame
+  S-->>L: {"ev":"setting","id":"...","value":...,"source":"overlay"}
+  L->>L: saves it in the game's profile
+  L->>S: {"cmd":"set","id":"...","value":...}
+  S-->>L: {"ev":"setting","id":"...","value":...,"source":"launcher"}
+```
+
+The launcher owns persistence, because it already owns per-game profiles. The Core never writes the user's settings files. Invalid values are clamped by the store, and the echo carries the value actually applied. Protocol v2 adds `settings`, `setting` and `set`, and both sides keep ignoring messages they don't know, so v1 launchers still work.
+
+## 3. Module map
+
+`core/` is its own Cargo workspace. One crate per module, one folder per crate, and one owner each: the module that owns a piece of state is the only one that mutates it. Others ask through its API.
+
+| Module | Folder | Owns | Talks to |
+|---|---|---|---|
+| core (binary) | `core/crates/core` | Process start, ordering, the `xsemu-core.exe` command line. Reserves the console address space before anything else loads. | everything |
+| shell | `core/crates/shell` | The child window, its input queue, the launcher protocol (control pipe), the crash handler | settings, telemetry, input |
+| loader | `core/crates/loader` | The title package layout, PE image mapping at the title's base, relocations, TLS, import binding to the kernel's export tables, the census of unresolved imports | kernel, memory |
+| kernel | `core/crates/kernel` | The console OS surface: threads (title cores onto host CPU sets), synchronisation, time, XMem front end, system services, the export tables | memory, storage, telemetry |
+| memory | `core/crates/memory` | The console address space, physical pages and bands, page protections and their coherency class, page pools, per-page reader tracking, the VRAM budget, the RAM/VRAM census | telemetry |
+| gpu | `core/crates/gpu` | D3D12.X to D3D12: device, resources, descriptors, command list translation, queues, fences, presentation and pacing. Presentation and pacing in `core/crates/gpu/src/present/`, ray tracing in `core/crates/gpu/src/rt/`, texture and tiling formats in `core/crates/gpu/src/formats/`, GPU packet decoding in `core/crates/gpu/src/packets/`. | memory, shader, telemetry |
+| shader | `core/crates/shader` | Console shader binaries to DXIL, pipeline states, the async compile pool, the durable caches (L0-L3). Ray-tracing shader stages in `core/crates/shader/src/rt/`. | gpu, telemetry |
+| audio | `core/crates/audio` | XAudio2 and the console's audio processors, XMA/Opus decode, the host voice graph | kernel |
+| input | `core/crates/input` | GameInput and controller APIs, keyboard/mouse to pad mapping, pause gating | shell |
+| storage | `core/crates/storage` | The package file system, saves (per title, outside the package), the console's streaming/decompression API, BCPack and zlib workers, optional DirectStorage | kernel, memory |
+| telemetry | `core/crates/telemetry` | Owners and the memory ledger, the thread registry, frame timeline, GPU timestamps, CPU/GPU/memory samplers, the bottleneck verdict | nothing (everything reports into it) |
+| overlay | `core/crates/overlay` | The F3 overlay: panels, the frame-time graph, live settings widgets, and its own small D3D12 renderer | telemetry, settings |
+| settings | `core/crates/settings` | The schema, the live store, the launcher's settings messages | nothing |
+| harness | `core/crates/harness` | A synthetic workload (GPU, CPU threads, memory owners) that stands in for a title until titles run | telemetry, settings, overlay |
+
+Dependency direction is one way: `telemetry` and `settings` at the bottom, then `memory`, then `kernel`/`gpu`/`shader`/`audio`/`input`/`storage`, then `loader`, `shell`, `overlay`, and `core` on top. Windows-only code sits behind `cfg(windows)` inside each crate, so the logic (verdicts, ledgers, ring buffers, schema, decoders) builds and tests on Linux CI.
+
+### 3.1 Title cores on host cores
+
+A Series X|S title sees 7 cores. The 8th belongs to the system. SMT is off by default and set per title in its game config: off gives 7 logical processors, on gives 14. The OS only runs on the last two title cores, so cores 1-5 are the title's alone. Titles pin threads with plain affinity masks (a bit per core) and set plain Win32 priorities. They name threads with the ordinary thread-description call.
+
+The kernel module mirrors that on a PC with 8-16 cores:
+- it reports 7 or 14 logical processors, following the title's SMT setting;
+- it maps the title's core bits onto a host CPU set chosen at start: one physical host core per title core where the PC has them, with the title's SMT pairs on the same host core;
+- Core threads (submit, completion, present, compile pool, audio, I/O) run on the host cores the title doesn't get, or share with the title's cores 6-7, the ones the console's OS shares too. They never share the cores the title treats as its own;
+- priorities pass through, and the console's "time-sensitive thread" flag is a per-thread flag that the overlay shows.
+
+Stack: Rust 2024, D3D12 and DXGI through `windows` (windows-rs), the D3D12 Agility SDK's runtime shipped next to the exe once we need its features. No C++ in the Core. The overlay UI is `egui` (MIT/Apache-2.0), which gives us tessellated triangles and nothing else. Its D3D12 renderer is our own, about 400 lines, so the overlay has no second graphics API and no dependency on a GPU crate we don't control. I found no reason to leave Rust + windows-rs.
+
+## 4. Telemetry contract
+
+Every subsystem reports into `core/crates/telemetry`. The contract has four parts, and a module isn't done until it reports through all that apply.
+
+### 4.1 Memory: every byte has an owner
+
+`Owner` is one closed enum, so adding an owner is a code change reviewed with the module that needs it. Each owner has a domain, RAM or VRAM. Phase 1 has:
+
+| Owner | Domain | What |
+|---|---|---|
+| `title.heap` | RAM | The title's own allocations (XMemAlloc, heaps, stacks it asked for) |
+| `title.graphics` | RAM | The title's graphics memory: the console pool as host pages |
+| `gpu.textures` | VRAM | Host textures (detiled) |
+| `gpu.targets` | VRAM | Render targets, depth, UAV textures |
+| `gpu.buffers` | VRAM | VRAM mirrors of hot title buffers |
+| `gpu.staging` | RAM | Upload and readback rings |
+| `gpu.descriptors` | VRAM | Descriptor heaps |
+| `gpu.raytracing` | VRAM | Acceleration structures and scratch (zero while RT is off) |
+| `shader.cache` | RAM | Translations and pipeline library mappings |
+| `audio` | RAM | Voices, decoded buffers |
+| `storage` | RAM | Read and decompression buffers |
+| `overlay` | RAM and VRAM | The overlay's own memory |
+| `telemetry` | RAM | Rings, histories |
+| `core.heap` | RAM | Anything else on the Rust heap |
+| `harness` | RAM and VRAM | The synthetic workload's memory |
+
+Title memory is split further by the console's own tags. Every console allocation carries an allocator id (the title's own range, the platform's range with graphics, audio, networking and others, and a middleware range) and an object type. The memory module keeps a sub-ledger of `title.heap` and `title.graphics` by allocator id and type, so the overlay can open "title.graphics" into "graphics: render targets, textures, command buffers".
+
+Two derived rows close the books: `driver and other` (process private bytes minus the ledger's RAM owners) and `unattributed VRAM` (DXGI's local usage minus the ledger's VRAM owners). If either is over 5% of its total, the overlay shows it in red, because an unnamed GB is a bug in the census.
+
+How charges are made:
+- Explicit allocations (virtual memory, D3D12 heaps and resources, staging rings) call `ledger.charge(owner, bytes)` and keep the returned `Charge`, which gives the bytes back on drop. A charge can't be forgotten or freed twice.
+- The Rust heap goes through `TaggedAlloc`, the global allocator. It charges the owner of the current thread's scope (`owner_scope(Owner::ShaderCache)`), and keeps the owner in a 16-byte header so a free always credits the owner that allocated it, on whatever thread it happens. Default owner `core.heap`. Counters are per-owner relaxed atomics. There is no lock.
+- Every second the sampler reads the process's private bytes and working set (and DXGI's local and non-local usage) and fills the derived rows.
+
+### 4.2 Threads have names and roles
+
+Every host thread the Core starts goes through `telemetry::thread::spawn(name, role, f)`. That sets the OS thread description (so PIX, debuggers and the overlay see the same name), registers its handle, and gives it a `Role`: `title`, `gpu.record`, `gpu.submit`, `gpu.complete`, `present`, `shader.compile`, `audio`, `io`, `window`, `telemetry`, `harness`. Title threads are registered by the kernel when the title creates them, named `title/<n>` plus the title's own name if it sets one. The sampler reads each registered thread's CPU time at 4 Hz, and the overlay lists the busiest threads with their share of one core.
+
+### 4.3 Frames and GPU time
+
+- Frame boundaries come from presents: `frames.present(now)` records the interval into a 512-entry ring.
+- Each queue's work is bracketed by GPU timestamp queries, one pair per host `ExecuteCommandLists` batch, written into a query heap and resolved into a readback ring that's read two frames later. No CPU wait. GPU busy time per frame is the union of the spans per queue, which gives GPU load without vendor counters.
+- Named CPU spans (`span!("gpu.submit")`) write two timestamps into a per-thread ring. The coarse ones are always on. Fine-grained spans are diagnostics, behind a switch that's off by default.
+- Titles' own PIX events are a free source of names. On the console, CPU PIX events are inlined into the title and write into a per-thread block found through a thread-environment slot, falling back to a runtime call when the block is full. The kernel gives every title thread an empty block, so every event takes the fallback, and the fallback forwards the title's ranges into the span rings (diagnostics switch, off by default). GPU markers in title lists become host PIX markers.
+
+### 4.4 The bottleneck verdict
+
+One pure function over the last second of samples, with fixed thresholds, so it's unit-tested and the same in every build. In priority order:
+
+1. VRAM over budget (DXGI local usage over the budget): the driver is paging, and nothing else matters until that's fixed.
+2. RAM pressure (available physical memory under 5% of total, or commit near the limit).
+3. GPU-bound: GPU busy over 90% of the frame interval.
+4. CPU-bound on one thread: a thread over 90% of one core. It names the thread and its role. A title thread and a Core thread are different problems, and the verdict says which.
+5. CPU-bound overall: all cores' mean load over 90%.
+6. Shader compiles: frames waiting on pipelines (counts from the shader module).
+7. Present-limited: the frame interval matches the refresh interval and nothing above holds. That means vsync, a frame cap, or a title that paces itself.
+8. Otherwise "balanced", with the largest of CPU or GPU named.
+
+The verdict carries its evidence (the numbers it decided on), and the overlay prints both.
+
+## 5. Memory model (16 GB RAM, 8 GB VRAM)
+
+### 5.1 The budget
+
+On a 16 GB PC, Windows, the launcher and a browser leave roughly 10-11 GB for the Core. The card has 8 GB, of which DXGI's budget is what we may use. The default console profile is Series S: 8 GB of title memory.
+
+| RAM, the Core's process | Budget |
+|---|---|
+| Title memory as the title commits it (heaps and graphics pool), one copy | up to the console's title budget (Series S ~8 GB), mostly not resident until touched |
+| Core overhead: shader translations, pipeline library (file-backed mappings), tables, thread stacks | 1.0 GB |
+| Staging rings (upload, readback) | 256 MB |
+| Driver (user-mode driver, command memory) | measured, ~0.7 GB on the 3080 |
+| Audio, storage buffers | 256 MB |
+
+| VRAM | Budget |
+|---|---|
+| Headroom kept free under DXGI's budget | 10% |
+| Render targets, depth, UAV textures | what the title creates |
+| Textures | everything else, managed LRU against the budget |
+| Hot buffer mirrors | measured share, capped |
+| Descriptor heaps, pipelines, overlay | ~150 MB |
+
+Two numbers that look like RAM and aren't: Windows charges commit for every VRAM allocation (the 8.4 GB "card mirror" in the old census), and section pages mapped at two addresses count twice in the working set. The census shows both separately so nobody chases them.
+
+### 5.2 The console's contract, and how the PC carries it
+
+On the console there's one physical pool, one CPU+GPU address space, and the title allocates graphics memory itself and places resources at addresses of its choosing. Coherency is a property of the page protection (write-combined, coherent, cached non-coherent, GPU-uncached), not of the API that uses it. The PC has two pools and a driver that owns VRAM placement. The Core's mapping:
+
+- Title memory is host virtual memory at the console addresses. That's the only RAM copy. The memory module records each range's coherency class from its protection.
+- GPU-only resources (render targets, depth, UAV textures) exist only in VRAM. The title's pages under them are committed (the title did that) but never touched, so they cost commit and no RAM.
+- Textures are detiled into host textures in VRAM when the title's bytes for them are written. The title's pages stay the title's.
+- Buffers the GPU reads are classified by use (5.4).
+- Command buffers and fence writeback memory (GPU-uncached) are read by the Core's sender thread, never by the GPU.
+
+### 5.3 Pages and classes
+
+The memory module tracks title memory in 64 KiB units (the console's small page). Each unit has its coherency class from the title's protection, and a reader set: which GPU mirrors were made from it. The per-unit state is 8 bytes, so 8 GB of title memory costs 1 MB of tracking.
+
+### 5.4 Buffers the GPU reads
+
+| Use, measured per buffer by the GPU module | Where the GPU reads it | How it gets there |
+|---|---|---|
+| Read more than once a frame (constants, hot vertex data) | VRAM mirror | Only the written 64 KiB units are copied, by a copy queue, from the title's pages opened as a heap (`OpenExistingHeapFromAddress`) |
+| Written by the CPU and read once (streamed vertices, dynamic data) | A staging ring slice | One CPU write-combined copy of the written range at submit, the copy the title would otherwise make the GPU fetch over PCIe anyway |
+| Read rarely, large, contiguous | In place, measured per class, off by default | No copy |
+
+The CPU never copies a whole buffer per frame. Where a copy is needed, the GPU's copy engine makes it, and the submitting thread only describes ranges. That's the lesson of CAPA-118 made structural. Opening title pages as a heap pins them, so the module opens only the ranges that have hot readers, in 2 MiB chunks, and closes them when they cool down.
+
+### 5.5 Write tracking
+
+The title's own sync points are the only moments the Core looks for writes: each queue submission, fence signal and explicit flush. At those points the sender thread asks the OS once (`GetWriteWatch` with reset) for each reservation that has GPU readers, intersects the dirty units with their reader sets, and schedules updates only for mirrors that read a dirty unit. There are no guard pages and no `VirtualProtect` on hot paths, no global lock (per-reservation state, one writer: the sender thread), and nothing per draw.
+
+Write-combined pages that the title declared GPU-read-only after upload (the streaming pattern) are hashed once when their mirror is made and re-checked only when the write watch says so.
+
+### 5.6 VRAM residency
+
+The memory module owns the VRAM budget. It reads `QueryVideoMemoryInfo` at 4 Hz and on the budget-change notification. Above 90% of the budget it evicts textures least recently used, oldest first, and never anything used in the last two frames. Small GPU allocations come from owner-tagged pools in 64 MiB blocks with best-fit placement. Free space inside blocks is a census row, and block compaction is a later lever (the old core lost 1.4 GB there).
+
+## 6. GPU path: D3D12.X to D3D12
+
+### 6.1 Objects
+
+The title gets console interface objects (device, command lists, queues, heaps, fences) with the console's own vtable layouts at GDK 261000 (CAPA-94). Each one wraps the host D3D12 object, or several. The console-only methods (placed-at-address resources, page pool mapping, console barriers, the extra indirect-argument types) are translated in the gpu module. Nothing is forwarded to the PC's D3D12 by slot arithmetic.
+
+### 6.2 Threads
+
+```mermaid
+flowchart LR
+  T1[title thread A<br/>records list 1] --> Q
+  T2[title thread B<br/>records list 2] --> Q
+  Q[[per-queue submit queue]] --> S[gpu.submit thread<br/>one per queue]
+  S --> H[(host queue)]
+  H --> C[gpu.complete thread<br/>host fence events]
+  C --> F[title-visible fences and events]
+  P[present thread] --> SW[(swap chain)]
+  S -.present request.-> P
+```
+
+- Title threads record host command lists directly, translating state as they go. One host allocator per title list, pooled per thread.
+- `ExecuteCommandLists` on a title queue pushes the batch to that queue's submit thread and returns. The submit thread does what needs the whole batch: write-tracking sample, mirror updates on the copy queue, descriptor translations whose source pages changed, fence waits between queues, then the host `ExecuteCommandLists`.
+- One completion thread waits on every host fence with one event per queue and moves the title's fences and events. No polling.
+- The present thread waits on the swap chain's waitable object, runs the overlay pass, presents, and records present statistics.
+
+Queues: a title gets one graphics queue, compute queues on the console's compute pipes (more through the console's queue-creation call, with a 7-level priority), and a DMA engine that it drives through its own DMA command list type, since the console has no standard copy lists. They map to a host direct queue, host compute queues (priority folded to the host's normal/high) and a host copy queue. The Core has its own copy queue for mirrors, so title copies never wait behind ours.
+
+Three console rules shape the submit thread:
+- Console queues aren't thread-safe. Titles serialise their own submissions, so the Core adds no lock of its own on the title's path.
+- A title may submit a list that's still open. The queue holds later work until the list closes, and a kickoff call pushes the part recorded so far. Submission is therefore a stream of segments, not one closed list per host submit. The submit thread closes a host list at each kickoff or close and keeps the order.
+- Titles signal with the console's flushing signal and fence before they free. Resource lifetime is the title's, and the Core only defers the host release until the host fence passes.
+
+Bundles closed by the title live in title memory, and "build-your-own" bundles are raw GPU packet buffers the title writes itself. The gpu module decodes those packets (`core/crates/gpu/src/packets/`, Phase 5) instead of treating them as opaque.
+
+### 6.3 Descriptors
+
+Console descriptors are bytes in title memory that the GPU reads at execution. The Core translates them into host descriptors in one shader-visible heap (1,000,000 entries on NVIDIA's tier 3) plus a sampler heap. Translations are cached by their source bytes, and the cache is invalidated by the same per-unit reader tracking as buffers, with the translation cache registered as a reader. The heap never runs out mid-frame. It's sized for the worst frame seen, and the Core grows it at a frame boundary instead of skipping draws.
+
+### 6.4 Resources and formats
+
+Placed-at-address resources are recorded by address range in the memory module. Textures are detiled by compute shaders on the GPU, with layouts from the tiling tables in `gpu/src/formats/`. BCPack and other console compression formats are decoded in `storage` workers or on the GPU, never on a title thread.
+
+### 6.5 Presentation and pacing
+
+On the console there's no swap chain. The title creates its own displayable resources, sets a frame interval (a length in microseconds snapped to whole vblanks, 120/60/40/30/20/15 Hz, and a period of 1-4 intervals), schedules where in the interval its CPU is released, waits on that frame event, and presents up to two planes with the token the wait gave it. It may run period minus one frames ahead. A late frame holds back the next origin, so latency stays bounded. Frame statistics give vsync, flip and GPU times per token.
+
+The Core:
+- runs one frame clock per output with its own vblank timeline, driven by the host present: the swap chain's waitable object and present statistics, not a wall-clock tick (CAPA-121), so the title can't run ahead of the host;
+- releases the title's frame event at the scheduled offset and holds at most period minus one frames, as the console does;
+- composes the title's planes (two at most) into the host back buffer on the present thread, then the overlay pass, then presents with sync interval 0 and the waitable object, so pacing happens once, at the frame event, and never twice;
+- fills frame statistics from real host fences (GPU process time) and the host present (vsync and flip times), monotonic per token;
+- re-arms the interval after suspend and resume, as titles expect;
+- treats a present as a scene boundary for the shader record (section 7).
+
+The 120 Hz and VRR flag (titles between 60 and 120 fps on a VRR display) map to tearing-allowed presents in fullscreen, where the launcher's window covers the monitor.
+
+## 7. Shader pipeline
+
+Titles ship console GPU binaries. The Core decodes them, builds an intermediate form, and emits DXIL that D3D12 accepts.
+
+```mermaid
+flowchart TD
+  A[title creates shader or pipeline] --> B[L0: container, content hash]
+  B --> C{drawn before?<br/>L3 record}
+  C -- no --> D[keep the key, build on first use]
+  C -- yes --> E{L2 pipeline library hit?}
+  E -- hit --> F[load inline, 1-50 ms, no queue]
+  E -- miss --> G[compile pool: predicted cost + memory permit]
+  G --> H[L1 translation if missing: decode, IR, DXIL]
+  H --> I[driver compile]
+  I --> J[store in this writer's library shard]
+```
+
+- Console shader containers come in three kinds: native GPU code only (the docs' preferred mode, and the common one), native code plus DXIL, or DXIL only. When DXIL is present, the Core uses it after rewriting console-only intrinsics, which skips the native decoder entirely. Native-only shaders go through `decode → IR → passes → DXIL emitter`. Both live in `core/crates/shader`, with no DXC at runtime. DXC is used in tests only, as a validator of emitted DXIL.
+- Titles may also ship serialized pipeline blobs and derived pipelines (variants of a base pipeline). Both resolve to the same cache keys as pipelines created from scratch, so a derived pipeline costs a library lookup, not a compile.
+- Pipelines are built asynchronously by a pool sized to the PC's cores minus the title's threads. Each compile is admitted by its predicted cost (a record of what it cost before) and by a memory permit.
+- The never-wait rule: while the title is presenting (a present in the last 250 ms), a draw whose pipeline isn't ready is skipped and counted, and no thread waits. While it isn't presenting (a load screen), waits are allowed. Library loads never queue behind compiles.
+- Caches: L0 containers by content hash, L1 translations keyed by container hash and translator version, L2 `ID3D12PipelineLibrary` shards per writer and generation, mapped (not read), saved on their own thread and keyed by adapter and driver, L3 the record of what was drawn, in what order and at what cost. Layers are invalidated independently, and never wholesale. A driver update re-pays the driver compile only.
+- The warm start must prove itself: a run with a warm cache logs its compile count, and the target is zero during gameplay.
+
+## 8. Ray tracing toggle
+
+Setting `gpu.raytracing`, default off, apply class `restart`. Series X|S hardware always has ray tracing, and the GDK doesn't require titles to handle its absence. So "off" can't rely only on the capability query. With it off:
+- the capability query reports no ray-tracing tier, so a title that checks (cross-generation titles often do) takes its raster path;
+- acceleration-structure builds, copies and ray dispatches are accepted and dropped. They're counted, so the overlay shows how much the title asked for, and their scratch memory is never allocated;
+- inline ray tracing on the console isn't a DXR ray query. Titles compile the GDK's traversal code into their shaders, and it walks the console's native BVH layout in memory. With RT off, the Core writes an empty but valid BVH root at each build's destination, so that traversal code ends at once with no hit and the shader runs unchanged;
+- no RT pipeline states are built, and `gpu.raytracing` memory stays at zero in the census.
+
+With it on, the work goes to `core/crates/gpu/src/rt/` (structure building, the console's BVH layout) and `core/crates/shader/src/rt/` (ray-tracing stages). The other heavy optional features follow the same pattern: a `restart` or `live` setting, off by default, one folder.
+
+## 9. Build order
+
+Each phase ends with `cargo check` for `x86_64-pc-windows-msvc`, clippy with warnings denied, and its unit tests passing. Features are built whole, toggles go in at the end, then one test: reference against on against off.
+
+| Phase | What | Done when |
+|---|---|---|
+| 1 | Workspace, telemetry, settings, the F3 overlay, the harness embedded in the launcher | The harness runs inside the launcher's in-game view, F3 shows the overlay, a setting changed in it changes the workload the same frame, and the census closes within 5% |
+| 2 | Shell and process: protocol v2, address-space reservation at start, crash handler, loader (package, PE mapping, imports) | A title image maps, and every import is bound or listed by the census |
+| 3 | Kernel: threads with names and roles, sync, time, XMem, files | A title runs its CPU side up to creating its D3D12 device |
+| 4 | Memory: classes, reader tracking, VRAM budget, pools | Unit tests of the tracking against synthetic write patterns; the census owns every title byte |
+| 5 | GPU without shaders: device, resources, lists, queues, fences, present, pacing | A title's clears and copies reach the screen at the title's pace |
+| 6 | Shaders and pipelines: translator, async pool, caches | First frames drawn; the warm start shows zero compiles in gameplay |
+| 7 | Formats, textures, storage, audio, input | Menus are interactive with sound |
+| 8 | Milestone 1 (below) | |
+
+Ray tracing comes after milestone 1, behind its toggle.
+
+### 9.1 What compatibility means for milestone 1
+
+Compatibility is measured, not claimed. Milestone 1 is reached when:
+- the GDK surface the reference titles import is listed by the loader's census, and every function in it is either implemented or stubbed on purpose with a counted, named stub (no silent zeros);
+- the reference titles (Series S profile, offline, no licence faked) boot to an interactive menu and into gameplay, with no title-specific code in the tree;
+- the overlay attributes at least 95% of RAM and VRAM to named owners during that run;
+- a warm run compiles no pipelines during gameplay;
+- the Core fits the reference PC: under 10.5 GB of process working set and under DXGI's VRAM budget, at the measured fps.
+
+Each level is tracked per title: L0 loads (imports bound), L1 boots (first present), L2 menus (interactive, sound), L3 in game, L4 plays through without known issues. Milestone 1 is L3 for the reference titles.
+
+## 10. Phase 1 as built
+
+- `core/crates/telemetry`: owners and ledger with the tagged global allocator, thread registry, frame ring, GPU timestamp spans, CPU (per core, per thread) and memory samplers on Windows (`NtQuerySystemInformation` processor times; every thread of the process from a Toolhelp snapshot, timed with `QueryThreadCycleTime` against the TSC rate measured over the same interval and named by `GetThreadDescription`; `GetProcessMemoryInfo`, `GlobalMemoryStatusEx`) and Linux (`/proc`, for tests), the GPU probe the gpu crate registers (adapter name, DXGI budgets), the verdict.
+- `core/crates/settings`: the schema, the atomic store, clamping, protocol v2 messages.
+- `core/crates/overlay`: egui panels (frame-time graph with 60/30 fps lines, CPU cores, busiest threads, GPU, memory by owner, verdict, live settings) and its D3D12 renderer.
+- `core/crates/gpu`: the adapter (high-performance first, software adapters last), the swap chain on the child window, two frame slots, and three GPU timestamps per frame (start, overlay start, end) read back two frames later. Phase 1 asks for feature level 11_0 only.
+- `core/crates/shell`: the child window and control pipe (protocol v1 plus v2's settings messages).
+- `core/crates/harness`: a synthetic workload whose GPU cost (shader loop count, draws), CPU threads (count, load), present-thread work, hitches, title RAM and texture VRAM are live settings, so every panel of the overlay moves when you turn a knob. Its threads are `title-sim/<n>`, and its memory is charged to `title.graphics` and `gpu.textures`, as a title's would be.
+- `core/crates/core`: `xsemu-core.exe`. In Phase 1, `run` starts the harness in place of a title (`run --host-hwnd … --control-pipe … <anything>`), and `harness` opens it in a window of its own for testing without the launcher.
+
+The other modules exist as empty crates (a `lib.rs` that says what the crate owns and which phase fills it), so the map in AGENTS.md points at real folders from day one.

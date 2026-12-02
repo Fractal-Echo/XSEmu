@@ -1,0 +1,118 @@
+//! The command line. `run` and `warm-up --progress-json` are the launcher's
+//! (docs/launcher-protocol.md); the launcher checks `--version` and `--help` before it starts a
+//! build.
+
+use std::path::PathBuf;
+
+pub const HELP: &str = "\
+XSEmu Core (Phase 1: telemetry, the F3 overlay and a synthetic workload; no titles yet)
+
+Usage:
+  xsemu-core run [--host-hwnd <hex>] [--control-pipe <name>] [--settings <file>] [--warp] <game folder> [-- args]
+      Starts the harness in place of the title. With --host-hwnd it draws inside that window
+      (the launcher's in-game view); with --control-pipe it speaks the launcher protocol on
+      \\\\.\\pipe\\<name>.
+  xsemu-core harness [--settings <file>] [--warp] [--overlay]
+      The harness in a window of its own, with F3 toggling the overlay.
+  xsemu-core warm-up [--full] [--progress-json]
+      Nothing to build yet: reports an empty, complete warm-up.
+  xsemu-core --version | --help
+
+Options:
+  --settings <file>  a TOML profile of settings ([gpu] raytracing = false, ...)
+  --warp             use the WARP software adapter instead of the GPU
+  --overlay          start with the overlay shown
+";
+
+pub fn version_line() -> String {
+    format!("XSEmu Core {} (phase 1 harness)", env!("CARGO_PKG_VERSION"))
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunOptions {
+    pub host_hwnd: Option<isize>,
+    pub control_pipe: Option<String>,
+    pub settings: Option<PathBuf>,
+    pub warp: bool,
+    pub overlay: bool,
+    /// The game folder the launcher passed. Phase 1 doesn't read it.
+    pub game: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    Version,
+    Help,
+    WarmUp { progress_json: bool },
+    Run(RunOptions),
+}
+
+pub fn parse(args: &[String]) -> Result<Command, String> {
+    let Some(first) = args.first() else { return Ok(Command::Help) };
+    match first.as_str() {
+        "--version" | "-V" | "version" => Ok(Command::Version),
+        "--help" | "-h" | "help" => Ok(Command::Help),
+        "warm-up" => Ok(Command::WarmUp { progress_json: args.iter().any(|a| a == "--progress-json") }),
+        "run" | "harness" => {
+            let mut o = RunOptions::default();
+            let mut it = args[1..].iter();
+            while let Some(a) = it.next() {
+                let mut value = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
+                match a.as_str() {
+                    "--host-hwnd" => {
+                        let v = value("--host-hwnd")?;
+                        let hex = v.trim_start_matches("0x").trim_start_matches("0X");
+                        o.host_hwnd = Some(isize::from_str_radix(hex, 16).map_err(|_| format!("--host-hwnd: {v} isn't hex"))?);
+                    }
+                    "--control-pipe" => o.control_pipe = Some(value("--control-pipe")?),
+                    "--settings" => o.settings = Some(PathBuf::from(value("--settings")?)),
+                    "--warp" => o.warp = true,
+                    "--overlay" => o.overlay = true,
+                    "--" => break,
+                    s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+                    s => {
+                        if o.game.is_none() {
+                            o.game = Some(PathBuf::from(s));
+                        }
+                    }
+                }
+            }
+            Ok(Command::Run(o))
+        }
+        other => Err(format!("unknown command {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_launchers_run_line_parses() {
+        let c = parse(&args(&["run", "--host-hwnd", "1a2b", "--control-pipe", "xsemu-42-1", r"D:\Games\T", "--", "x"])).unwrap();
+        assert_eq!(
+            c,
+            Command::Run(RunOptions {
+                host_hwnd: Some(0x1a2b),
+                control_pipe: Some("xsemu-42-1".into()),
+                game: Some(r"D:\Games\T".into()),
+                ..Default::default()
+            })
+        );
+        assert!(matches!(parse(&args(&["run", "--host-hwnd", "0xff"])), Ok(Command::Run(RunOptions { host_hwnd: Some(255), .. }))));
+        assert!(parse(&args(&["run", "--host-hwnd", "zz"])).is_err());
+        assert!(parse(&args(&["run", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn the_launcher_recognises_this_build() {
+        assert!(version_line().starts_with("XSEmu "));
+        assert!(HELP.contains("--control-pipe") && HELP.contains("--progress-json"));
+        assert_eq!(parse(&args(&["warm-up", "--progress-json"])), Ok(Command::WarmUp { progress_json: true }));
+        assert_eq!(parse(&[]), Ok(Command::Help));
+    }
+}

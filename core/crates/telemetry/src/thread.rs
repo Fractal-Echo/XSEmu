@@ -1,0 +1,121 @@
+//! Every host thread the Core starts has a name and a role. Spawning through [`spawn`] sets the OS
+//! thread description (std does that on Windows), so debuggers, PIX and the overlay agree.
+
+use std::sync::Mutex;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Role {
+    Main,
+    Title,
+    GpuRecord,
+    GpuSubmit,
+    GpuComplete,
+    Present,
+    ShaderCompile,
+    Audio,
+    Io,
+    Window,
+    Telemetry,
+    Harness,
+    /// A thread the Core didn't start: the driver's, the runtime's, a thread pool's.
+    Other,
+}
+
+impl Role {
+    pub fn label(self) -> &'static str {
+        match self {
+            Role::Main => "main",
+            Role::Title => "title",
+            Role::GpuRecord => "gpu.record",
+            Role::GpuSubmit => "gpu.submit",
+            Role::GpuComplete => "gpu.complete",
+            Role::Present => "present",
+            Role::ShaderCompile => "shader.compile",
+            Role::Audio => "audio",
+            Role::Io => "io",
+            Role::Window => "window",
+            Role::Telemetry => "telemetry",
+            Role::Harness => "harness",
+            Role::Other => "other",
+        }
+    }
+
+    /// Title threads (and the harness's stand-ins for them) against the Core's own: the verdict
+    /// treats a busy title thread and a busy Core thread as different problems.
+    pub fn is_title(self) -> bool {
+        matches!(self, Role::Title | Role::Harness)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    pub tid: u64,
+    pub name: String,
+    pub role: Role,
+}
+
+static REGISTRY: Mutex<Vec<Named>> = Mutex::new(Vec::new());
+
+fn registry() -> std::sync::MutexGuard<'static, Vec<Named>> {
+    REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Registers the calling thread until the guard drops.
+pub fn register_current(name: &str, role: Role) -> Registration {
+    let tid = crate::sys::current_tid();
+    let mut r = registry();
+    r.retain(|n| n.tid != tid);
+    r.push(Named { tid, name: name.to_owned(), role });
+    Registration { tid, _not_send: std::marker::PhantomData }
+}
+
+pub struct Registration {
+    tid: u64,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let tid = self.tid;
+        registry().retain(|n| n.tid != tid);
+    }
+}
+
+pub fn registered() -> Vec<Named> {
+    registry().clone()
+}
+
+pub fn spawn<F, T>(name: &str, role: Role, f: F) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let owned = name.to_owned();
+    std::thread::Builder::new().name(owned.clone()).spawn(move || {
+        let _registration = register_current(&owned, role);
+        f()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_spawned_thread_is_registered_while_it_runs() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let h = spawn("test/registry", Role::Io, move || {
+            tx.send(crate::sys::current_tid()).unwrap();
+            done_rx.recv().unwrap();
+        })
+        .unwrap();
+        let tid = rx.recv().unwrap();
+        let seen = registered().into_iter().find(|n| n.tid == tid).unwrap();
+        assert_eq!(seen.name, "test/registry");
+        assert_eq!(seen.role, Role::Io);
+        done_tx.send(()).unwrap();
+        h.join().unwrap();
+        assert!(registered().iter().all(|n| n.tid != tid));
+    }
+}
