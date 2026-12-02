@@ -1,6 +1,9 @@
 //! A small PE32+ image built byte by byte for the tests: four sections, two imported modules (by
-//! name and by ordinal), one delay-loaded module, a TLS directory with one callback, and the
-//! relocations for every absolute address in it.
+//! name and by ordinal), one delay-loaded module, a TLS directory with one callback, an export
+//! directory (a function, an empty slot and a forwarder), and the relocations for every absolute
+//! address in it. Its code: the entry (a `DllMain` counting its calls at +0x210c), the TLS callback
+//! (counting at +0x2108), and at +0x1040 a function returning the first u32 of the calling
+//! thread's TLS block.
 
 pub const BASE: u64 = 0x1_4000_0000;
 const HEADERS: u32 = 0x400;
@@ -74,6 +77,7 @@ impl Builder {
             i.u32(o + 112 + n * 8, rva);
             i.u32(o + 116 + n * 8, size);
         };
+        dir(&mut i, 0, 0x3280, 0xa0);
         dir(&mut i, 1, 0x3000, 60);
         dir(&mut i, 9, 0x3080, 40);
         dir(&mut i, 13, 0x3040, 64);
@@ -91,8 +95,15 @@ impl Builder {
         }
 
         let at = file_of;
-        i.file[at(0x1000) as usize] = 0xc3;
-        i.file[at(0x1020) as usize] = 0xc3;
+        // The entry, a DllMain: counts its calls at 0x210c and returns TRUE.
+        i.bytes(at(0x1000), &[0xff, 0x05, 0x06, 0x11, 0, 0, 0xb8, 1, 0, 0, 0, 0xc3]);
+        // The TLS callback: counts its calls at 0x2108.
+        i.bytes(at(0x1020), &[0xff, 0x05, 0xe2, 0x10, 0, 0, 0xc3]);
+        // Reads the first u32 of this thread's TLS block: the TLS index from 0x2100, then gs:[0x58].
+        i.bytes(
+            at(0x1040),
+            &[0x8b, 0x05, 0xba, 0x10, 0, 0, 0x65, 0x48, 0x8b, 0x0c, 0x25, 0x58, 0, 0, 0, 0x48, 0x8b, 0x04, 0xc1, 0x8b, 0x00, 0xc3],
+        );
         i.u64(at(0x2000), BASE + 0x1010);
 
         let names = [(0x3200, "kernel.dll"), (0x3210, "gfx.dll"), (0x3220, "late.dll")];
@@ -127,6 +138,24 @@ impl Builder {
         i.u32(at(0x30a0), 0x20);
         i.bytes(at(0x3100), &[7; 16]);
         i.u64(at(0x3140), BASE + 0x1020);
+
+        i.u32(at(0x3280 + 12), 0x32d0);
+        i.u32(at(0x3280 + 16), 5);
+        i.u32(at(0x3280 + 20), 3);
+        i.u32(at(0x3280 + 24), 2);
+        i.u32(at(0x3280 + 28), 0x32b0);
+        i.u32(at(0x3280 + 32), 0x32c0);
+        i.u32(at(0x3280 + 36), 0x32c8);
+        for (k, rva) in [0x1000u32, 0, 0x3300].iter().enumerate() {
+            i.u32(at(0x32b0 + k as u32 * 4), *rva);
+        }
+        i.u32(at(0x32c0), 0x32e0);
+        i.u32(at(0x32c4), 0x32f0);
+        i.u16(at(0x32c8), 0);
+        i.u16(at(0x32ca), 2);
+        for (rva, n) in [(0x32d0, "sample.dll"), (0x32e0, "Entry"), (0x32f0, "Forwarded"), (0x3300, "kernel.Implemented")] {
+            i.bytes(at(rva), n.as_bytes());
+        }
 
         let r = at(0x4000);
         i.u32(r, 0x2000);

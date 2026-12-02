@@ -246,7 +246,8 @@ mod tests {
         assert_eq!(pe.sections.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), [".text", ".data", ".rdata", ".reloc"]);
         assert_eq!(pe.sections[0].protection(), "r-x");
         assert!(pe.relocatable() && !pe.is_dll());
-        assert!(pe.dir(Dir::Import).is_some() && pe.dir(Dir::Export).is_none());
+        assert!(pe.dir(Dir::Import).is_some() && pe.dir(Dir::LoadConfig).is_none());
+        assert_eq!(pe.dir(Dir::Export), Some((0x3280, 0xa0)));
     }
 
     #[test]
@@ -285,7 +286,7 @@ mod tests {
         let mut image = vec![0xcc; pe.size_of_image as usize + 16];
         pe.map_into(&file, &mut image).unwrap();
         assert_eq!(&image[..2], b"MZ");
-        assert_eq!(image[0x1000], 0xc3);
+        assert_eq!(image[0x1000], 0xff, "the first byte of .text");
         assert!(image[pe.size_of_headers as usize..0x1000].iter().all(|&b| b == 0));
         assert_eq!(image[pe.size_of_image as usize], 0xcc, "nothing past the image is touched");
         let mut small = vec![0; 16];

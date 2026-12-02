@@ -40,15 +40,15 @@ pub fn file_name(module: &str) -> String {
     if m.ends_with(".dll") { m } else { m + ".dll" }
 }
 
-/// The lower-case file names of the DLLs in the title's folder (its root: titles ship their DLLs
-/// beside the executable).
-pub fn shipped_dlls(folder: &std::path::Path) -> std::io::Result<std::collections::HashSet<String>> {
-    let mut found = std::collections::HashSet::new();
+/// The DLLs in the title's folder by lower-case file name, with their paths. Only the folder's root:
+/// titles ship their DLLs beside the executable.
+pub fn shipped_dlls(folder: &std::path::Path) -> std::io::Result<std::collections::HashMap<String, std::path::PathBuf>> {
+    let mut found = std::collections::HashMap::new();
     for entry in std::fs::read_dir(folder)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         if name.ends_with(".dll") && entry.file_type()?.is_file() {
-            found.insert(name);
+            found.insert(name, entry.path());
         }
     }
     Ok(found)
@@ -109,6 +109,6 @@ mod tests {
         }
         let found = shipped_dlls(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(found, ["msvcp140.dll".to_owned()].into());
+        assert_eq!(found, [("msvcp140.dll".to_owned(), dir.join("MSVCP140.dll"))].into());
     }
 }

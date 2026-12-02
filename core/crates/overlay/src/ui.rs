@@ -17,17 +17,27 @@ const MB: f64 = 1024.0 * 1024.0;
 /// A derived census row above this share of its total is shown in red: an unnamed GB is a bug.
 const UNNAMED_LIMIT: f32 = 0.05;
 
+const TITLE: &str = "XSEmu troubleshooting  (F3)";
+/// The window's distance from the edges of the view.
+const MARGIN: f32 = 12.0;
+
 pub fn panels(ctx: &egui::Context, store: &Store, s: &Snapshot, info: &FrameInfo, build_ms: f32) {
-    egui::Window::new("XSEmu troubleshooting  (F3)").default_pos(egui::pos2(12.0, 12.0)).default_width(430.0).resizable(true).show(
-        ctx,
-        |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
+    let tall = (ctx.content_rect().height() - 2.0 * MARGIN).max(200.0);
+    egui::Window::new(TITLE)
+        .id(window_id())
+        .default_pos(egui::pos2(MARGIN, MARGIN))
+        .default_width(430.0)
+        .default_height(tall)
+        .max_height(tall)
+        .resizable(true)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                 verdict(ui, s);
                 ui.separator();
                 frame_graph(ui, s, info);
-                egui::CollapsingHeader::new("CPU").default_open(true).show(ui, |ui| cpu(ui, s));
-                egui::CollapsingHeader::new("GPU").default_open(true).show(ui, |ui| gpu(ui, s, info));
-                egui::CollapsingHeader::new("Memory by owner").default_open(true).show(ui, |ui| memory(ui, s));
+                section(ui, "CPU", cpu_summary(s), |ui| cpu(ui, s));
+                section(ui, "GPU", gpu_summary(s), |ui| gpu(ui, s, info));
+                section(ui, "Memory by owner", memory_summary(s), |ui| memory(ui, s));
                 egui::CollapsingHeader::new("Live settings").default_open(true).show(ui, |ui| settings(ui, store));
                 if !info.notes.is_empty() {
                     egui::CollapsingHeader::new("Workload").default_open(false).show(ui, |ui| {
@@ -42,8 +52,48 @@ pub fn panels(ctx: &egui::Context, store: &Store, s: &Snapshot, info: &FrameInfo
                     info.overlay_gpu_ms, s.sample_ms
                 ));
             });
-        },
-    );
+        });
+}
+
+pub fn window_id() -> egui::Id {
+    egui::Id::unique("xsemu.overlay")
+}
+
+/// A panel whose header carries its one-line summary, so it still says something when collapsed.
+fn section(ui: &mut Ui, name: &str, summary: String, body: impl FnOnce(&mut Ui)) {
+    let header = if summary.is_empty() { name.to_owned() } else { format!("{name} · {summary}") };
+    egui::CollapsingHeader::new(header).id_salt(name).default_open(true).show(ui, body);
+}
+
+fn cpu_summary(s: &Snapshot) -> String {
+    if s.cores.is_empty() {
+        return String::new();
+    }
+    let mean = s.cores.iter().sum::<f32>() / s.cores.len() as f32;
+    format!("{} cores, mean {:.0}%", s.cores.len(), mean * 100.0)
+}
+
+fn gpu_summary(s: &Snapshot) -> String {
+    let mut parts = Vec::new();
+    if let Some(a) = &s.adapter {
+        parts.push(a.name.clone());
+    }
+    if s.gpu_load.is_finite() {
+        parts.push(format!("{:.0}%", s.gpu_load * 100.0));
+    }
+    if let Some(m) = s.gpu_memory {
+        parts.push(format!("VRAM {:.0}/{:.0} MB", m.local_usage as f64 / MB, m.local_budget as f64 / MB));
+    }
+    parts.join(", ")
+}
+
+/// The process's private RAM and its two largest named owners.
+fn memory_summary(s: &Snapshot) -> String {
+    let mut rows: Vec<_> = s.owners.iter().filter(|r| r.domain == Domain::Ram).collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.bytes));
+    let mut parts = vec![format!("{:.0} MB private", s.process.private_bytes as f64 / MB)];
+    parts.extend(rows.iter().take(2).map(|r| format!("{} {:.0} MB", r.owner.label(), r.bytes as f64 / MB)));
+    parts.join(", ")
 }
 
 fn verdict(ui: &mut Ui, s: &Snapshot) {
@@ -110,9 +160,18 @@ fn frame_graph(ui: &mut Ui, s: &Snapshot, info: &FrameInfo) {
         Color32::from_gray(160),
     );
     ui.horizontal(|ui| {
-        ui.colored_label(GREEN, "■ frame interval");
-        ui.colored_label(BLUE, "— GPU time");
+        swatch(ui, |p, r| p.rect_filled(r.shrink(2.0), 1.0, GREEN));
+        ui.colored_label(GREEN, "frame interval");
+        swatch(ui, |p, r| p.line_segment([r.left_center(), r.right_center()], (1.5, BLUE)));
+        ui.colored_label(BLUE, "GPU time");
     });
+}
+
+/// A legend key drawn as a shape, so it never depends on a glyph the font may lack.
+fn swatch<R>(ui: &mut Ui, draw: impl FnOnce(&egui::Painter, egui::Rect) -> R) {
+    let size = ui.text_style_height(&egui::TextStyle::Body);
+    let (response, painter) = ui.allocate_painter(egui::vec2(size, size), egui::Sense::hover());
+    draw(&painter, response.rect);
 }
 
 fn bar(ui: &mut Ui, fraction: f32, text: String, colour: Color32) {

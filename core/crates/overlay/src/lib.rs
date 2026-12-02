@@ -217,6 +217,64 @@ mod tests {
         assert!(!second.primitives.is_empty(), "egui lays a new window out on its first pass and draws it from the second");
     }
 
+    fn texts(shape: &egui::Shape, out: &mut Vec<(egui::FontId, String)>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                for section in &t.galley.job.sections {
+                    out.push((
+                        section.format.font_id.clone(),
+                        t.galley.job.text[section.byte_range.start.0..section.byte_range.end.0].to_owned(),
+                    ));
+                }
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+            _ => {}
+        }
+    }
+
+    /// Runs the panels for one pass on a view of `width` x `height` points.
+    fn pass(o: &Overlay, width: f32, height: f32) -> egui::FullOutput {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height))),
+            ..Default::default()
+        };
+        let store = o.store.clone();
+        let mut out = o.ctx.run_pass(raw, |ctx| ui::panels(ctx, &store, &Snapshot::default(), &info(), 0.0));
+        out.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn every_character_drawn_has_a_glyph_in_its_font() {
+        let o = Overlay::new(store()).unwrap();
+        pass(&o, 1280.0, 720.0);
+        let mut found = Vec::new();
+        for c in pass(&o, 1280.0, 720.0).shapes {
+            texts(&c.shape, &mut found);
+        }
+        assert!(found.iter().any(|(_, t)| t == "frame interval"), "the legend is drawn");
+        for (font, text) in found {
+            for ch in text.chars().filter(|c| !c.is_whitespace()) {
+                assert!(o.ctx.fonts_mut(|f| f.has_glyph(&font, ch)), "{ch:?} in {text:?} has no glyph in {font:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_window_opens_as_tall_as_the_view_and_never_past_it() {
+        let o = Overlay::new(store()).unwrap();
+        let rect = |height: f32| {
+            o.ctx.memory_mut(|m| m.reset_areas());
+            pass(&o, 1280.0, height);
+            pass(&o, 1280.0, height);
+            o.ctx.memory(|m| m.area_rect(ui::window_id())).unwrap()
+        };
+        let tall = rect(720.0);
+        assert!(tall.height() > 600.0 && tall.bottom() <= 720.0, "{tall:?}");
+        let short = rect(400.0);
+        assert!(short.bottom() <= 400.0, "a short view scrolls instead: {short:?}");
+    }
+
     #[test]
     fn input_is_dropped_while_hidden() {
         let mut o = Overlay::new(store()).unwrap();

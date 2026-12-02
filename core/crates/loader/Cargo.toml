@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The synthetic test image, for other crates' tests.
+testpe = []
+
 [dependencies]
 xsemu-memory.workspace = true
 xsemu-telemetry.workspace = true
