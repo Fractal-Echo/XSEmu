@@ -11,8 +11,9 @@
 //! `global_load_dword*` from a 64-bit address in a VGPR pair or an SGPR pair plus a VGPR. A buffer address is the V#'s
 //! base, the SGPR offset, the stride times the index (`idxen`) and the VGPR (`offen`) and immediate offsets; each dword
 //! is range-checked by the V#'s OOB_SELECT: 0 the index against `num_records` and the offset against the stride, 1 the
-//! index alone, 2 only `num_records` being zero, 3 (raw) the stride times the index plus the offset against
-//! `num_records` bytes. The SGPR offset is never part of the check. A dword out of range or unmapped reads 0. Addresses
+//! index alone, 2 only `num_records` being zero, 3 (raw) the offset plus the SGPR offset against `num_records` bytes,
+//! the stride times the index moving the address but not checked (RDNA2 ISA, "Range Checking", as measured on RDNA2
+//! hardware; "offset" is the VGPR and immediate offsets). A dword out of range or unmapped reads 0. Addresses
 //! are dword-aligned, as D3D's raw buffers are. The V#'s ADD_TID and swizzle (scratch layouts) aren't modelled yet; nor
 //! are loads to LDS or with TFE, which are refused.
 
@@ -276,6 +277,7 @@ pub(super) fn buffer(cx: &mut Ctx<'_, '_>, op: Op, b: &Buf) -> Result<()> {
     let soffset = cx.zext(soffset, i64_ty);
     let address = cx.b.bin(BinOp::Add, base, soffset);
     let address = cx.b.bin(BinOp::Add, address, at);
+    let raw_at = cx.b.bin(BinOp::Add, offset, soffset);
     let records = cx.zext(w[2], i64_ty);
     let index_in = cx.b.cmp(Pred::IUlt, wide_index, records);
     let none = cx.i64(0);
@@ -286,7 +288,7 @@ pub(super) fn buffer(cx: &mut Ctx<'_, '_>, op: Op, b: &Buf) -> Result<()> {
         let end = cx.b.bin(BinOp::Add, offset, k);
         let in_stride = cx.b.cmp(Pred::IUle, end, wide_stride);
         let structured_offset = cx.b.bin(BinOp::And, index_in, in_stride);
-        let end = cx.b.bin(BinOp::Add, at, k);
+        let end = cx.b.bin(BinOp::Add, raw_at, k);
         let raw = cx.b.cmp(Pred::IUle, end, records);
         let modes = [structured_offset, index_in, has_records, raw];
         let mut ok = raw;

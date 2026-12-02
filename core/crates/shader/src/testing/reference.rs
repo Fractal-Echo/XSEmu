@@ -332,7 +332,8 @@ impl State {
     }
 
     /// `buffer_load_dword*`: in each lane EXEC enables, from the V#'s base, the SGPR offset, the stride times the index
-    /// and the offsets, each dword checked as the V#'s OOB_SELECT says (the SGPR offset never counts).
+    /// and the offsets, each dword checked as the V#'s OOB_SELECT says: a raw buffer (3) counts the SGPR offset and not
+    /// the index, the structured ones the index and the VGPR and immediate offsets.
     fn buffer(&mut self, name: &str, b: &Buf, memory: &[(u64, Vec<u8>)]) -> Result<(), String> {
         if matches!(name, "buffer_gl0_inv" | "buffer_gl1_inv") {
             return Ok(());
@@ -356,7 +357,7 @@ impl State {
                     0 => index < records && offset + end <= stride,
                     1 => index < records,
                     2 => records != 0,
-                    _ => stride * index + offset + end <= records,
+                    _ => offset + soffset + end <= records,
                 };
                 let v = if inside { dword(memory, address.wrapping_add(4 * i) & !3) } else { 0 };
                 self.vload(l, b.vdata + i as u8, v);

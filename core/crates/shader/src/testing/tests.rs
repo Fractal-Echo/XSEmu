@@ -103,3 +103,16 @@ fn the_reference_reads_title_memory_as_the_console_does() {
     assert_eq!(&d[30..34], &[a(4), a(5), 0, 0], "a V# of 3 records of 8 bytes");
     assert_eq!(&d[34..38], &[0, 0, 0, 0], "unmapped, and past 2^47");
 }
+
+#[test]
+fn the_reference_bounds_buffer_loads_as_the_hardware_does() {
+    let case = cases().into_iter().find(|c| c.name == "vector-loads-32").unwrap();
+    let a = |j: u32| 0xA000_0000 + j;
+    let lane = |t: u32| dump_of(&case, 0, t);
+    let (v10, v30, v31, v32) = (0, 20, 21, 22);
+    assert_eq!(lane(2)[v10], a(2), "raw, in range");
+    assert_eq!(lane(50)[v10], 0, "raw, past 200 bytes");
+    assert_eq!(lane(2)[v31], a(8), "raw with a stride: the index moves the address and isn't checked");
+    assert_eq!([lane(0)[v32], lane(1)[v32], lane(2)[v32]], [a(2), a(3), 0], "raw: the SGPR offset counts against the records");
+    assert_eq!([lane(0)[v30], lane(1)[v30]], [a(0), 7], "a disabled lane keeps its value");
+}

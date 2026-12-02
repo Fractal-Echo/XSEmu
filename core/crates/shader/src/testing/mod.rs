@@ -371,6 +371,8 @@ fn vector_load_cases() -> Vec<Case> {
     vsharp(&mut a, 16, 8, 20, 0);
     vsharp(&mut a, 20, 0, 0, 2);
     vsharp(&mut a, 24, 0, 1, 2);
+    vsharp(&mut a, 32, 16, 16, 3);
+    vsharp(&mut a, 36, 0, 16, 3);
     a.sopk("s_movk_i32", s(28), 8);
     a.v("v_lshlrev_b32", 1, &[Int(2), v(0)]);
     a.v("v_mov_b32", 2, &[v(0)]);
@@ -388,11 +390,13 @@ fn vector_load_cases() -> Vec<Case> {
     a.global("global_load_dwordx2", 23, 1, Some(s(2)), -8);
     a.global("global_load_dwordx4", 25, 4, None, 16);
     a.global("global_load_dword", 29, 1, Some(s(0)), 0x7FC);
+    a.buffer("buffer_load_dword", 31, 2, 32, Null, 0, true, false);
+    a.buffer("buffer_load_dword", 32, 1, 36, s(28), 0, false, true);
     a.v("v_mov_b32", 30, &[Int(7)]);
     a.sop1("s_mov_b32", ExecLo, Literal(0x5555_5555));
     a.global("global_load_dword", 30, 1, Some(s(0)), 0);
     let code = a.finish();
-    let dump: Vec<Operand> = (10..31).map(v).collect();
+    let dump: Vec<Operand> = (10..33).map(v).collect();
     let user_data = vec![RANGE_PAGE as u32, (RANGE_PAGE >> 32) as u32, RANGE_4G as u32, (RANGE_4G >> 32) as u32];
     [(Wave::W32, 64), (Wave::W64, 128)]
         .into_iter()
