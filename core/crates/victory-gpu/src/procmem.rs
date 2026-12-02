@@ -255,17 +255,17 @@ pub(crate) fn system_memory() -> (u64, u64) {
 /// (the difference is free but kept), and how many heaps.
 fn heaps() -> (u64, u64, usize) {
     let sums = heap_sums();
-    (sums.iter().map(|h| h.allocated).sum(), sums.iter().map(|h| h.committed).sum(), sums.len())
+    let counted = || sums.iter().filter_map(|h| h.summary);
+    (counted().map(|(a, _)| a).sum(), counted().map(|(_, c)| c).sum(), sums.len())
 }
 
 /// One process heap by `HeapSummary`: its handle (the address of its first reservation), whether
 /// it is the process's default heap (`GetProcessHeap`: Rust's allocator, `System`, and the C
-/// runtime's take from it), and its bytes allocated and committed.
+/// runtime's take from it), and its bytes allocated and committed (`None`: `HeapSummary` failed).
 pub(crate) struct HeapSum {
     pub(crate) handle: usize,
     pub(crate) default: bool,
-    pub(crate) allocated: u64,
-    pub(crate) committed: u64,
+    pub(crate) summary: Option<(u64, u64)>,
 }
 
 /// Every process heap by `HeapSummary`, which takes each heap's lock for the time of its own
@@ -288,8 +288,7 @@ pub(crate) fn heap_sums() -> Vec<HeapSum> {
                 HeapSum {
                     handle: h as usize,
                     default: h as usize == default,
-                    allocated: if ok { s.cbAllocated as u64 } else { 0 },
-                    committed: if ok { s.cbCommitted as u64 } else { 0 },
+                    summary: ok.then_some((s.cbAllocated as u64, s.cbCommitted as u64)),
                 }
             })
             .collect()
