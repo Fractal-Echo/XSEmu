@@ -1,0 +1,312 @@
+//! The sampler thread: 4 times a second by default, it reads per-core and per-thread CPU time,
+//! process and system memory, the GPU probe and the frame ring, closes the memory books, judges
+//! the bottleneck, and publishes one [`Snapshot`]. Readers take an `Arc` of the latest one.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use crate::frames::{FrameStats, Frames};
+use crate::gpu::{AdapterInfo, GpuMemory};
+use crate::ledger::LEDGER;
+use crate::owner::{Domain, Owner};
+use crate::thread::{self, Role};
+use crate::verdict::{self, ThreadLoad, Verdict};
+
+/// An owner row of the census, or one of the derived rows (no owner).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnerRow {
+    pub owner: Owner,
+    pub domain: Domain,
+    pub bytes: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessMemory {
+    pub private_bytes: u64,
+    pub working_set: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemMemory {
+    pub total: u64,
+    pub available: u64,
+    pub commit_total: u64,
+    pub commit_limit: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub cores: Vec<f32>,
+    pub threads: Vec<ThreadLoad>,
+    pub process: ProcessMemory,
+    pub system: SystemMemory,
+    pub adapter: Option<AdapterInfo>,
+    pub gpu_memory: Option<GpuMemory>,
+    /// GPU busy share of wall time over the last second, from timestamps (NaN when unknown).
+    pub gpu_load: f32,
+    pub owners: Vec<OwnerRow>,
+    /// Process private bytes the ledger doesn't name: driver, runtime and anything uncharged.
+    pub unattributed_ram: i64,
+    /// DXGI local usage the ledger doesn't name.
+    pub unattributed_vram: i64,
+    pub frame: FrameStats,
+    pub pipeline_waits: u64,
+    pub verdict: Verdict,
+    /// What this sample cost the sampler thread.
+    pub sample_ms: f32,
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Snapshot {
+            cores: Vec::new(),
+            threads: Vec::new(),
+            process: ProcessMemory::default(),
+            system: SystemMemory::default(),
+            adapter: None,
+            gpu_memory: None,
+            gpu_load: f32::NAN,
+            owners: Vec::new(),
+            unattributed_ram: 0,
+            unattributed_vram: 0,
+            frame: FrameStats::default(),
+            pipeline_waits: 0,
+            verdict: verdict::judge(&verdict::Inputs::default()),
+            sample_ms: 0.0,
+        }
+    }
+}
+
+impl Snapshot {
+    /// The share of a domain's total the ledger can't name. The total is process private bytes for
+    /// RAM and DXGI's local usage for VRAM.
+    pub fn unattributed_share(&self, domain: Domain) -> f32 {
+        let (unnamed, total) = match domain {
+            Domain::Ram => (self.unattributed_ram, self.process.private_bytes),
+            Domain::Vram => (self.unattributed_vram, self.gpu_memory.map_or(0, |m| m.local_usage)),
+        };
+        if total == 0 { 0.0 } else { unnamed.max(0) as f32 / total as f32 }
+    }
+}
+
+static FRAMES: Mutex<Option<Frames>> = Mutex::new(None);
+static LATEST: Mutex<Option<Arc<Snapshot>>> = Mutex::new(None);
+static PACE_MS_BITS: AtomicU32 = AtomicU32::new(0);
+
+/// Draws that found their pipeline not ready. The shader module adds to it; the sampler takes it.
+pub static PIPELINE_WAITS: AtomicU64 = AtomicU64::new(0);
+
+pub struct FramesGuard(MutexGuard<'static, Option<Frames>>);
+
+impl std::ops::Deref for FramesGuard {
+    type Target = Frames;
+    fn deref(&self) -> &Frames {
+        self.0.as_ref().unwrap_or_else(|| unreachable!("frames() fills the slot"))
+    }
+}
+
+impl std::ops::DerefMut for FramesGuard {
+    fn deref_mut(&mut self) -> &mut Frames {
+        self.0.as_mut().unwrap_or_else(|| unreachable!("frames() fills the slot"))
+    }
+}
+
+/// The process's frame ring. The present thread writes it; the sampler and overlay read it.
+pub fn frames() -> FramesGuard {
+    let mut g = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(Frames::new);
+    FramesGuard(g)
+}
+
+/// The interval presents are paced to (refresh or cap), or None when unpaced.
+pub fn set_pace_ms(pace: Option<f32>) {
+    PACE_MS_BITS.store(pace.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
+}
+
+fn pace_ms() -> Option<f32> {
+    Some(f32::from_bits(PACE_MS_BITS.load(Ordering::Relaxed))).filter(|p| *p > 0.0)
+}
+
+pub fn latest() -> Arc<Snapshot> {
+    LATEST.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).clone()
+}
+
+fn publish(s: Snapshot) {
+    *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(s));
+}
+
+pub struct Sampler {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Sampler {
+    /// Starts the sampler thread; `period` is read before each sleep, so a live setting changes it.
+    pub fn start(period: impl Fn() -> Duration + Send + 'static) -> std::io::Result<Sampler> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = thread::spawn("telemetry/sampler", Role::Telemetry, move || {
+            let _scope = crate::alloc::owner_scope(Owner::Telemetry);
+            let mut probe = crate::sys::Probe::new();
+            let mut waits = Waits::default();
+            while !flag.load(Ordering::Relaxed) {
+                publish(sample(&mut probe, &mut waits));
+                sleep_unless(&flag, period());
+            }
+        })?;
+        Ok(Sampler { stop, thread: Some(thread) })
+    }
+}
+
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn sleep_unless(stop: &AtomicBool, total: Duration) {
+    let end = Instant::now() + total;
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= end {
+            break;
+        }
+        std::thread::sleep((end - now).min(Duration::from_millis(50)));
+    }
+}
+
+/// Pipeline waits over a sliding second.
+#[derive(Default)]
+struct Waits {
+    history: std::collections::VecDeque<(Instant, u64)>,
+}
+
+impl Waits {
+    fn last_second(&mut self, now: Instant) -> u64 {
+        let total = PIPELINE_WAITS.load(Ordering::Relaxed);
+        self.history.push_back((now, total));
+        while self.history.len() > 1 && self.history.front().is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(1)) {
+            self.history.pop_front();
+        }
+        total - self.history.front().map_or(total, |(_, v)| *v)
+    }
+}
+
+fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits) -> Snapshot {
+    let started = Instant::now();
+    let raw = probe.sample();
+    let names = thread::registered();
+    let mut threads: Vec<ThreadLoad> = raw
+        .threads
+        .into_iter()
+        .map(|t| match names.iter().find(|n| n.tid == t.tid) {
+            Some(n) => ThreadLoad { tid: t.tid, name: n.name.clone(), role: n.role, load: t.load },
+            None => ThreadLoad { tid: t.tid, name: t.os_name.unwrap_or_else(|| format!("tid {}", t.tid)), role: Role::Other, load: t.load },
+        })
+        .collect();
+    threads.sort_by(|a, b| b.load.total_cmp(&a.load));
+
+    let gpu = crate::gpu::probe();
+    let adapter = gpu.as_ref().map(|g| g.adapter());
+    let gpu_memory = gpu.as_ref().map(|g| g.memory());
+
+    let (frame, gpu_load) = {
+        let frames = frames();
+        let stats = frames.stats(1000.0);
+        let recent = frames.recent(stats.frames);
+        let wall: f32 = recent.iter().map(|f| f.interval_ms).sum();
+        let gpu: Vec<f32> = recent.iter().map(|f| f.gpu_ms).filter(|g| g.is_finite()).collect();
+        let load = if gpu.is_empty() || wall <= 0.0 {
+            f32::NAN
+        } else {
+            (gpu.iter().sum::<f32>() / gpu.len() as f32 * stats.frames as f32 / wall).min(1.0)
+        };
+        (stats, load)
+    };
+
+    let mut owners = Vec::new();
+    for owner in Owner::ALL {
+        for domain in Domain::ALL {
+            let bytes = LEDGER.bytes(owner, domain);
+            if bytes != 0 {
+                owners.push(OwnerRow { owner, domain, bytes });
+            }
+        }
+    }
+    owners.sort_by_key(|r| std::cmp::Reverse(r.bytes));
+    let unattributed_ram = raw.process.private_bytes as i64 - LEDGER.total(Domain::Ram);
+    let unattributed_vram = gpu_memory.map_or(0, |m| m.local_usage as i64 - LEDGER.total(Domain::Vram));
+
+    let pipeline_waits = waits.last_second(started);
+    let verdict = verdict::judge(&verdict::Inputs {
+        frame,
+        pace_ms: pace_ms(),
+        gpu_ms: frame.gpu_mean_ms,
+        cores: raw.cores.clone(),
+        threads: threads.clone(),
+        gpu_memory,
+        ram_total: raw.system.total,
+        ram_available: raw.system.available,
+        commit_total: raw.system.commit_total,
+        commit_limit: raw.system.commit_limit,
+        pipeline_waits,
+    });
+
+    Snapshot {
+        cores: raw.cores,
+        threads,
+        process: raw.process,
+        system: raw.system,
+        adapter,
+        gpu_memory,
+        gpu_load,
+        owners,
+        unattributed_ram,
+        unattributed_vram,
+        frame,
+        pipeline_waits,
+        verdict,
+        sample_ms: started.elapsed().as_secs_f32() * 1000.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sample_closes_the_books_and_sees_this_thread() {
+        let _r = thread::register_current("test/sampler", Role::Io);
+        let mut probe = crate::sys::Probe::new();
+        let mut waits = Waits::default();
+        let _first = sample(&mut probe, &mut waits);
+        let spin = Instant::now();
+        while spin.elapsed() < Duration::from_millis(60) {
+            std::hint::black_box(0u64);
+        }
+        let s = sample(&mut probe, &mut waits);
+        if cfg!(any(windows, target_os = "linux")) {
+            assert!(!s.cores.is_empty());
+            assert!(s.process.private_bytes > 0);
+            assert!(s.system.total > 0);
+            assert!(s.threads.iter().any(|t| t.name == "test/sampler" && t.role == Role::Io));
+            assert_eq!(s.unattributed_ram, s.process.private_bytes as i64 - LEDGER.total(Domain::Ram));
+        }
+        assert!(s.sample_ms >= 0.0);
+    }
+
+    #[test]
+    fn waits_count_the_last_second_only() {
+        let mut w = Waits::default();
+        let t = Instant::now();
+        PIPELINE_WAITS.fetch_add(5, Ordering::Relaxed);
+        assert_eq!(w.last_second(t), 0);
+        PIPELINE_WAITS.fetch_add(3, Ordering::Relaxed);
+        assert_eq!(w.last_second(t + Duration::from_millis(500)), 3);
+        assert_eq!(w.last_second(t + Duration::from_millis(2600)), 0);
+    }
+}
