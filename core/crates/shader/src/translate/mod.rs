@@ -124,7 +124,7 @@ fn translate_with(native: &NativeProgram, dump: &[Operand]) -> Result<Translated
     if !dump.is_empty() {
         entry.resources.push(Resource::new(Class::Uav, shape::RAW_BUFFER, DUMP_SPACE, 0, 1));
     }
-    (entry.flags, entry.features) = flags(&m, double_ext);
+    (entry.flags, entry.features) = flags(&m, &entry.resources, double_ext);
     entry.metadata(&mut m, main);
     Ok(Translated { container: crate::dxil::container::build(&m, &entry), user_sgprs })
 }
@@ -163,8 +163,9 @@ fn user_data_bytes(user_sgprs: u8) -> u32 {
     u32::from(user_sgprs).div_ceil(4) * 16
 }
 
-/// The shader flags and `SFI0` features the module's types and operations need, as the validator works them out.
-fn flags(m: &Module, double_ext: bool) -> (u64, u64) {
+/// The shader flags and `SFI0` features the module's types, operations and bound resources need, as the validator
+/// works them out.
+fn flags(m: &Module, resources: &[Resource], double_ext: bool) -> (u64, u64) {
     let (mut flags, mut features) = (0u64, 0u64);
     if m.has_type(&Type::Double) {
         flags |= 1 << 2;
@@ -174,7 +175,7 @@ fn flags(m: &Module, double_ext: bool) -> (u64, u64) {
         flags |= 1 << 30;
         features |= 1 << 25;
     }
-    if m.declares(|name| name.starts_with("dx.op.buffer") || name.starts_with("dx.op.rawBuffer")) {
+    if resources.iter().any(|r| matches!(r.shape, shape::RAW_BUFFER | shape::STRUCTURED_BUFFER)) {
         flags |= 1 << 4;
     }
     if m.has_type(&Type::Int(64)) {
