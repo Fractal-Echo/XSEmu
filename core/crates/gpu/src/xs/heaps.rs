@@ -462,7 +462,9 @@ impl Bindless {
         unsafe { self.remap.write(index as usize, host) };
     }
 
-    fn typed_uav(&self, format: u32) -> bool {
+    /// Whether the host writes `format` through typed UAVs, asked once per format.
+    pub fn typed_uav(&self, format: u32) -> bool {
+        let _scope = owner_scope(Owner::TitleGraphics);
         *self.typed_uav.lock().unwrap_or_else(|e| e.into_inner()).entry(format).or_insert_with(|| {
             let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
                 Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32),

@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows::core::Interface;
 use xsemu_memory::Region;
@@ -33,6 +34,7 @@ use super::states;
 use super::translate::Target;
 use super::views::Viewed;
 use crate::formats::descriptors::SW_LINEAR;
+use crate::formats::dxgi;
 
 /// Title pages the host sees as a heap: one whole `VirtualAlloc` allocation (that is what
 /// `OpenExistingHeapFromAddress` opens). Opening pins the pages, so a chunk lives only while a
@@ -166,11 +168,20 @@ unsafe impl Send for Resource {}
 // SAFETY: as above.
 unsafe impl Sync for Resource {}
 
-/// The host's description of a console one.
-pub fn host_desc(console: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
+/// The host's description of a console one: the host's layout and flags, a depth format as its
+/// typeless family so shaders can read it, and unordered access wherever the host takes it
+/// (`typed_uav` says which formats it writes through typed UAVs; a typeless format takes them when
+/// one of its members does), so write views are real UAVs.
+pub fn host_desc(console: &D3D12_RESOURCE_DESC, gpu_only: bool, typed_uav: impl Fn(u32) -> bool) -> D3D12_RESOURCE_DESC {
+    let format = console.Format.0 as u32;
+    let flags = states::host_resource_flags(console.Flags.0 as u32);
+    let buffer = is_buffer(console);
+    let writes = || dxgi::family_members(format).map_or_else(|| typed_uav(format), |m| m.iter().any(|&f| typed_uav(f)));
+    let flags = if gpu_only { states::with_unordered_access(flags, buffer, console.SampleDesc.Count, !buffer && writes()) } else { flags };
     D3D12_RESOURCE_DESC {
         Layout: D3D12_TEXTURE_LAYOUT(states::host_texture_layout(console.Layout.0 as u32) as i32),
-        Flags: D3D12_RESOURCE_FLAGS(states::host_resource_flags(console.Flags.0 as u32) as i32),
+        Flags: D3D12_RESOURCE_FLAGS(flags as i32),
+        Format: DXGI_FORMAT(dxgi::typeless_depth(format).unwrap_or(format) as i32),
         Alignment: 0,
         ..*console
     }
@@ -243,7 +254,7 @@ impl Resource {
         state: u32,
         clear: Option<&D3D12_CLEAR_VALUE>,
     ) -> windows::core::Result<Resource> {
-        let host_desc = host_desc(&desc);
+        let host_desc = host_desc(&desc, !cpu_visible(&heap), |f| device.inner.bindless.typed_uav(f));
         let host_state = D3D12_RESOURCE_STATES(states::host_state(state) as i32);
         let gpu = &device.inner.gpu.device;
         if cpu_visible(&heap) {
@@ -284,7 +295,7 @@ impl Resource {
         state: u32,
         clear: Option<&D3D12_CLEAR_VALUE>,
     ) -> windows::core::Result<Resource> {
-        let host_desc = host_desc(&desc);
+        let host_desc = host_desc(&desc, true, |f| device.inner.bindless.typed_uav(f));
         let host_state = D3D12_RESOURCE_STATES(states::host_state(state) as i32);
         let gpu = &device.inner.gpu.device;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };

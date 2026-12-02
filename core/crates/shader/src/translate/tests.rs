@@ -134,25 +134,11 @@ fn what_isnt_translated_is_refused_by_name() {
         0,
     );
     assert_eq!(translate(&p).unwrap_err(), Refusal::Op(Op::SGetpcB64));
-    let mut w64 = cs(assemble(vec![vop(Op::VReadfirstlaneB32, ValuEnc::Vop1, 6, &[Operand::Vgpr(0)]), Item::I(sopp(Op::SEndpgm, 0))]), 0);
-    w64.wave = Wave::W64;
-    assert_eq!(translate(&w64).unwrap_err(), Refusal::CrossHalf(crate::ir::halves::Cross::Readfirstlane));
-    assert_eq!(translate(&w64).unwrap_err().to_string(), "a 64-lane program with readfirstlane across its halves");
-    let mut vccz = cs(
-        assemble(vec![
-            vop(Op::VCmpGtU32, ValuEnc::Vopc, 0, &[Operand::Int(16), Operand::Vgpr(0)]),
-            vop(Op::VMovB32, ValuEnc::Vop1, 1, &[Operand::Vccz]),
-            Item::I(sopp(Op::SEndpgm, 0)),
-        ]),
-        0,
-    );
-    vccz.wave = Wave::W64;
-    assert_eq!(translate(&vccz).unwrap_err(), Refusal::CrossHalf(crate::ir::halves::Cross::MaskTest));
 }
 
 /// A 64-lane program whose masks only steer its lanes runs as two 32-lane halves: compares and carries into register
-/// pairs, a 64-bit saveexec and restore, a select and a carry-in on the masks. A branch on EXEC, forward or back, lets
-/// the halves' scalar state part, so it is refused.
+/// pairs, a 64-bit saveexec and restore, a select and a carry-in on the masks. With a branch on EXEC, forward or back,
+/// it runs as pairs.
 #[test]
 fn a_64_lane_program_runs_as_two_halves() {
     use Item::*;
@@ -173,9 +159,13 @@ fn a_64_lane_program_runs_as_two_halves() {
         p.wave = Wave::W64;
         p
     };
-    check("wave64-halves", &translate(&body(None)).unwrap());
+    let layout_of = |p: &NativeProgram| layout(&Program::build(&p.code, p.stage, p.wave).unwrap());
+    let plain = body(None);
+    assert_eq!(layout_of(&plain), Layout::Halves);
+    check("wave64-halves", &translate(&plain).unwrap());
     let skip = body(Some(Branch(SCbranchExecz, "skip")));
-    assert_eq!(translate(&skip).unwrap_err(), Refusal::CrossHalf(crate::ir::halves::Cross::ExecSkip));
+    assert_eq!(layout_of(&skip), Layout::Pairs);
+    check("wave64-skip", &translate(&skip).unwrap());
     let code = assemble(vec![
         sop1(SMovB64, ExecLo, Int(-1)),
         Label("loop"),
@@ -186,7 +176,36 @@ fn a_64_lane_program_runs_as_two_halves() {
     ]);
     let mut p = cs(code, 0);
     p.wave = Wave::W64;
-    assert_eq!(translate(&p).unwrap_err(), Refusal::CrossHalf(crate::ir::halves::Cross::ExecLoop));
+    assert_eq!(layout_of(&p), Layout::Pairs);
+    check("wave64-loop", &translate(&p).unwrap());
+}
+
+/// A 64-lane program with operations across its halves runs as pairs, two console lanes per host thread: first-lane,
+/// lane reads and writes in both halves, `v_mbcnt` over the whole mask, a branch on VCCZ, and a mask counted.
+#[test]
+fn a_64_lane_program_with_cross_half_operations_runs_as_pairs() {
+    use Item::*;
+    use Op::*;
+    use Operand::*;
+    let code = assemble(vec![
+        vop(VCmpGtU32, ValuEnc::Vopc, 0, &[Int(40), Vgpr(0)]),
+        Branch(SCbranchVccz, "end"),
+        vop(VReadfirstlaneB32, ValuEnc::Vop1, 6, &[Vgpr(0)]),
+        vop(VReadlaneB32, ValuEnc::Vop3, 7, &[Vgpr(0), Literal(40)]),
+        vop(VWritelaneB32, ValuEnc::Vop3, 1, &[Sgpr(7), Int(33)]),
+        vop(VMbcntLoU32B32, ValuEnc::Vop3, 2, &[VccLo, Int(0)]),
+        vop(VMbcntHiU32B32, ValuEnc::Vop3, 2, &[VccHi, Vgpr(2)]),
+        sop1(SBcnt1I32B64, Sgpr(8), VccLo),
+        vop(VAddNcU32, ValuEnc::Vop2, 3, &[Sgpr(8), Vgpr(2)]),
+        Label("end"),
+        Item::I(sopp(SEndpgm, 0)),
+    ]);
+    let mut p = cs(code, 0);
+    p.wave = Wave::W64;
+    let program = Program::build(&p.code, p.stage, p.wave).unwrap();
+    assert_eq!(layout(&program), Layout::Pairs);
+    let t = translate(&p).unwrap();
+    check("wave64-pairs", &t);
 }
 
 /// `v_nop` and its kind carry a hash in their fields, modifiers included; they translate to nothing.
@@ -219,6 +238,30 @@ fn every_form_is_refused_or_valid() {
     }
     eprintln!("{done} forms translated ({} operations), {refused} refused", translated_ops.len());
     assert!(translated_ops.len() > 200, "{}", translated_ops.len());
+}
+
+/// Every sample form after a first-lane read, as a 64-lane program, so it runs as pairs: each form lowered once per
+/// console lane of a thread. What translates as a 32-lane program translates here too, and passes the validator.
+#[test]
+fn every_form_runs_as_pairs() {
+    let mut done = 0;
+    for &op in Op::ALL {
+        for (n, form) in crate::isa::sample_forms(op).into_iter().enumerate() {
+            let mut code = form.encode();
+            code.extend(sopp(Op::SEndpgm, 0).encode());
+            if translate(&cs(code.clone(), 4)).is_err() {
+                continue;
+            }
+            let Item::I(first) = vop(Op::VReadfirstlaneB32, ValuEnc::Vop1, 100, &[Operand::Vgpr(0)]) else { unreachable!() };
+            let mut p = cs([first.encode(), code].concat(), 4);
+            p.wave = Wave::W64;
+            assert_eq!(layout(&Program::build(&p.code, p.stage, p.wave).unwrap()), Layout::Pairs);
+            let t = translate(&p).unwrap_or_else(|e| panic!("{}-{n}: {e}", op.name()));
+            check(&format!("pairs-{}-{n}", op.name()), &t);
+            done += 1;
+        }
+    }
+    assert!(done > 300, "{done}");
 }
 
 /// Every operation in its plain form is refused or translated, and what is translated passes the validator when one is

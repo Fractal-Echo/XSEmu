@@ -27,6 +27,20 @@ pub fn host_resource_flags(console: u32) -> u32 {
     if console & 0x80 != 0 { common | 0x100 } else { common }
 }
 
+const FLAG_DEPTH_STENCIL: u32 = 0x2;
+const FLAG_UNORDERED_ACCESS: u32 = 0x4;
+
+/// Host resource flags with unordered access added wherever the host takes it, so a descriptor's
+/// write view is a real UAV (the binding contract): every GPU-only buffer, and a single-sample
+/// texture that isn't a depth target in a format the host writes through typed UAVs.
+pub fn with_unordered_access(host_flags: u32, buffer: bool, samples: u32, format_takes_uav: bool) -> u32 {
+    if host_flags & FLAG_DEPTH_STENCIL != 0 || samples > 1 || !(buffer || format_takes_uav) {
+        host_flags
+    } else {
+        host_flags | FLAG_UNORDERED_ACCESS
+    }
+}
+
 /// The console's texture layouts 0x100-0x11F name a swizzle mode; the host picks its own layout
 /// for those (`UNKNOWN`). The PC's own values pass.
 pub fn host_texture_layout(console: u32) -> u32 {
@@ -53,5 +67,14 @@ mod tests {
         assert_eq!(host_resource_flags(0x80), 0x100);
         assert_eq!(host_texture_layout(0x108), 0);
         assert_eq!(host_texture_layout(1), 1);
+    }
+
+    #[test]
+    fn unordered_access_is_added_where_the_host_takes_it() {
+        assert_eq!(with_unordered_access(0, true, 1, false), 0x4, "a GPU-only buffer");
+        assert_eq!(with_unordered_access(0x1, false, 1, true), 0x5, "a render target in a UAV format");
+        assert_eq!(with_unordered_access(0x1, false, 1, false), 0x1, "a format without typed UAVs");
+        assert_eq!(with_unordered_access(0x1, false, 4, true), 0x1, "MSAA");
+        assert_eq!(with_unordered_access(0x2, false, 1, true), 0x2, "a depth target");
     }
 }

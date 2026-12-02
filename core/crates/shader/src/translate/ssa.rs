@@ -2,7 +2,7 @@
 //! once all its predecessors are translated; a read in an unsealed block makes a phi whose edges are filled at sealing.
 //! The prologue is a block of its own (the last index), the only predecessor that isn't a console block.
 
-use super::{Ctx, SCC, Slot};
+use super::{Ctx, SCC, Slot, VGPR};
 use crate::dxil::Value;
 
 impl Ctx<'_, '_> {
@@ -12,6 +12,12 @@ impl Ctx<'_, '_> {
     }
 
     pub fn set(&mut self, slot: Slot, v: Value) {
+        if slot < VGPR
+            && let Some(held) = &mut self.deferred
+        {
+            held.push((slot, v));
+            return;
+        }
         self.defs.insert((slot, self.cur), v);
     }
 
