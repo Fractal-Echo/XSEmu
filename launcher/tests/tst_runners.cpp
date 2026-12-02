@@ -71,6 +71,7 @@ private slots:
     void xvalkyrieSettingsReachItsRuns();
     void openScarlettSettingsReachItsRuns();
     void darnerReplacesVictoryNvidia();
+    void aRunnerOnAForgeIsFetchedFromIt();
     void darnerCarriesVictoryNvidiaSettings();
     void sandbarRunner();
     void optionAndSettingVariablesAreNeverInherited();
@@ -240,6 +241,31 @@ void TestRunners::initTestCase()
     f.write(QJsonDocument(feed).toJson());
     f.close();
     qputenv("XSEMU_RUNNER_FEED", feedPath.toUtf8());
+}
+
+// A repository on a Gitea or Forgejo forge: its page, clone URL and release downloads are on that
+// forge, at the paths GitHub uses; with no forge they are GitHub's.
+void TestRunners::aRunnerOnAForgeIsFetchedFromIt()
+{
+    RunnerSpec r;
+    r.repo = QStringLiteral("github/owner--fork");
+    r.forge = QStringLiteral("https://git.gtahub.st/");
+    r.install = RunnerSpec::Install::ReleaseAsset;
+    r.releaseTag = QStringLiteral("v1.2");
+    r.assetName = QStringLiteral("fork-1.2-win64.zip");
+    QCOMPARE(r.repoUrl(), QStringLiteral("https://git.gtahub.st/github/owner--fork"));
+    QCOMPARE(r.forgeName(), QStringLiteral("git.gtahub.st"));
+    QCOMPARE(r.sourceLabel(), QStringLiteral("git.gtahub.st/github/owner--fork"));
+    QCOMPARE(r.cloneUrl(), QStringLiteral("https://git.gtahub.st/github/owner--fork.git"));
+    QCOMPARE(r.fetchUrls(), QStringList{r.cloneUrl()});
+    QCOMPARE(r.downloadUrl(), QStringLiteral("https://git.gtahub.st/github/owner--fork/releases/download/v1.2/fork-1.2-win64.zip"));
+
+    r.forge.clear();
+    r.repo = QStringLiteral("owner/fork");
+    QCOMPARE(r.forgeName(), QStringLiteral("GitHub"));
+    QCOMPARE(r.sourceLabel(), QStringLiteral("github.com/owner/fork"));
+    QCOMPARE(r.cloneUrl(), QStringLiteral("https://github.com/owner/fork.git"));
+    QCOMPARE(r.downloadUrl(), QStringLiteral("https://github.com/owner/fork/releases/download/v1.2/fork-1.2-win64.zip"));
 }
 
 void TestRunners::curatedList()

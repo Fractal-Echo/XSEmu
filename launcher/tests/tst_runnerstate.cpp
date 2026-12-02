@@ -621,18 +621,21 @@ void TestRunnerState::coolfoxAmbientSwitchIsOnByDefault()
 
 void TestRunnerState::the7900xtxPinIsFetchedFromSourcesThatExist()
 {
-    // The fork's own repository (and its author's account) is gone; the curated entry must therefore
-    // name the audited commit, its tree, and more than one source to fetch it from. The feed above
-    // re-pins VIctory (DexNom) only, so this reads the curated list as it ships.
+    // The fork's own GitHub repository (and its author's account) is gone, and upstream VIctory is under
+    // a DMCA block; the curated entry must therefore name the audited commit, its tree, and more than
+    // one source off GitHub to fetch it from, its own copy on its forge first. The feed above re-pins
+    // VIctory (DexNom) only, so this reads the curated list as it ships.
     const RunnerSpec* r = Runners::find(QStringLiteral("victory-7900xtx"));
     QVERIFY(r);
     QCOMPARE(r->install, RunnerSpec::Install::BuildFromSource);
     QCOMPARE(r->commit.size(), 40);
     QCOMPARE(r->tree.size(), 40);
     QVERIFY(r->remotes.size() >= 2);
+    QCOMPARE(r->fetchUrls().first(), r->cloneUrl());
+    QCOMPARE(RunnerUi::owner(*r), QStringLiteral("by avatarmanz")); // not the copy's "github/" folder
     for (const QString& url : r->fetchUrls()) {
         QVERIFY2(url.startsWith(QLatin1String("https://")) && url.endsWith(QLatin1String(".git")), qPrintable(url));
-        QVERIFY2(url != r->cloneUrl(), qPrintable(url)); // the curated repo URL is the deleted one
+        QVERIFY2(!url.startsWith(QLatin1String("https://github.com/")), qPrintable(url)); // every GitHub source is gone
     }
     // the build it pins is the fork's own: the diag profile and the diagnostics feature
     QCOMPARE(r->buildSteps.size(), 1);
