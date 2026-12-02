@@ -377,6 +377,15 @@ impl Module {
         id
     }
 
+    pub fn has_type(&self, ty: &Type) -> bool {
+        self.type_ids.contains_key(ty)
+    }
+
+    /// Whether a function declared without a body has a name `pred` accepts.
+    pub fn declares(&self, pred: impl Fn(&str) -> bool) -> bool {
+        self.functions.iter().any(|f| f.body.is_none() && pred(&f.name))
+    }
+
     pub fn function(&self, id: FuncId) -> &Function {
         &self.functions[id.0 as usize]
     }
@@ -512,6 +521,21 @@ impl Builder<'_> {
 
     pub fn phi(&mut self, ty: TypeId, incoming: Vec<(Value, BlockId)>) -> Value {
         self.push(Op::Phi(incoming), ty)
+    }
+
+    /// A phi with no incoming edges yet at the start of `block`, after the phis already there, wherever the builder is.
+    pub fn phi_at(&mut self, block: BlockId, ty: TypeId) -> Value {
+        let id = InstId(self.body.insts.len() as u32);
+        self.body.insts.push(Inst { op: Op::Phi(Vec::new()), ty });
+        let insts = &self.body.blocks[block.0 as usize];
+        let at = insts.iter().take_while(|i| matches!(self.body.insts[i.0 as usize].op, Op::Phi(_))).count();
+        self.body.blocks[block.0 as usize].insert(at, id);
+        Value::Inst(id)
+    }
+
+    /// Whether `block` already ends in a terminator.
+    pub fn terminated(&self, block: BlockId) -> bool {
+        self.body.blocks[block.0 as usize].last().is_some_and(|i| self.body.insts[i.0 as usize].op.is_terminator())
     }
 
     /// Adds an incoming edge to a phi made earlier, for loops whose back edge is built after the phi.

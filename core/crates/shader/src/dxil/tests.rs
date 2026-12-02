@@ -351,28 +351,37 @@ fn hash_is_the_bitcode_md5() {
     assert_eq!(part(&cs, b"HASH")[4..], md5::md5(&dxil[24..]));
 }
 
-/// With `XSEMU_DXV` naming DXC's validator (`dxv`), each shader must pass it; `XSEMU_DXIL_KEEP` keeps the containers.
-/// Elsewhere this prints SKIPPED.
+/// Runs DXC's validator (`XSEMU_DXV`) over a container: `None` when it isn't set up, else its verdict and output.
+/// `XSEMU_DXIL_KEEP` names a folder that keeps every container validated.
+pub(crate) fn dxv(name: &str, bytes: &[u8]) -> Option<Result<(), String>> {
+    let dxv = std::env::var_os("XSEMU_DXV")?;
+    let dir = match std::env::var_os("XSEMU_DXIL_KEEP") {
+        Some(keep) => std::path::PathBuf::from(keep),
+        None => std::env::temp_dir().join(format!("xsemu-dxil-{}", std::process::id())),
+    };
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("{name}.dxil"));
+    std::fs::write(&path, bytes).ok()?;
+    let out = std::process::Command::new(&dxv).arg(&path).output().ok()?;
+    if std::env::var_os("XSEMU_DXIL_KEEP").is_none() {
+        std::fs::remove_file(&path).ok();
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    Some(if out.status.success() && text.contains("Validation succeeded") { Ok(()) } else { Err(text) })
+}
+
+/// With `XSEMU_DXV` naming DXC's validator (`dxv`), each shader must pass it. Elsewhere this prints SKIPPED.
 #[test]
 fn validator_accepts() {
-    let Some(dxv) = std::env::var_os("XSEMU_DXV") else {
-        eprintln!("SKIPPED: XSEMU_DXV is not set");
-        return;
-    };
-    let dir = std::env::temp_dir().join(format!("xsemu-dxil-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    for (name, bytes) in
-        [("compute", compute()), ("pixel", pixel()), ("narrow", pixel_with(2)), ("looping", looping()), ("resources", resources())]
-    {
-        let path = dir.join(format!("{name}.dxil"));
-        std::fs::write(&path, &bytes).unwrap();
-        let out = std::process::Command::new(&dxv).arg(&path).output().expect("dxv runs");
-        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success() && text.contains("Validation succeeded"), "{name}: {text}");
-    }
-    if std::env::var_os("XSEMU_DXIL_KEEP").is_none() {
-        std::fs::remove_dir_all(&dir).ok();
-    } else {
-        eprintln!("kept {}", dir.display());
+    let shaders =
+        [("compute", compute()), ("pixel", pixel()), ("narrow", pixel_with(2)), ("looping", looping()), ("resources", resources())];
+    for (name, bytes) in shaders {
+        match dxv(name, &bytes) {
+            None => {
+                eprintln!("SKIPPED: XSEMU_DXV is not set");
+                return;
+            }
+            Some(verdict) => assert_eq!(verdict, Ok(()), "{name}"),
+        }
     }
 }

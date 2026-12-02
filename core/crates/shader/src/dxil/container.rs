@@ -189,7 +189,9 @@ fn psv(entry: &Entry) -> Vec<u8> {
         Kind::Pixel => info[..2].copy_from_slice(&[entry.pixel.depth_output.into(), entry.pixel.sample_frequency.into()]),
         _ => {}
     }
-    info[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+    let (min_lanes, max_lanes) = entry.wave_size.map_or((0, u32::MAX), |w| (w, w));
+    info[16..20].copy_from_slice(&min_lanes.to_le_bytes());
+    info[20..24].copy_from_slice(&max_lanes.to_le_bytes());
     let sigs = [&entry.inputs, &entry.outputs];
     let input_vectors = Entry::vectors(&entry.inputs, 0);
     let output_vectors: [u32; 4] = std::array::from_fn(|s| Entry::vectors(&entry.outputs, s as u8));

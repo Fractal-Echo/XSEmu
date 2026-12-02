@@ -5,6 +5,7 @@
 //!   compiler's index of blobs around the bitcode, among them the GFX10 machine code with its register and root layout.
 //! - [`dxil`]: DXIL out. An LLVM 3.7 module and its bitcode, the shader's metadata and the unsigned container the host's
 //!   validator signs.
+//! - [`translate`]: GFX10 programs to DXIL, through the IR; what it can't take yet is refused by name.
 //! - [`census`]: counts over a set of containers (forms, stages, wave sizes, failures), for runs on the PC that must bring
 //!   back numbers and nothing else.
 
@@ -14,6 +15,7 @@ pub mod container;
 pub mod dxil;
 pub mod ir;
 pub mod isa;
+pub mod translate;
 
 use std::fmt;
 

@@ -43,6 +43,9 @@ pub struct Census {
     pub in_blocks: u64,
     pub with_loops: u64,
     pub indexed: u64,
+    /// Native programs translated to DXIL, and the rest by the reason the translator gave.
+    pub translated: u64,
+    pub refused: BTreeMap<String, u64>,
     seen: HashSet<u64>,
 }
 
@@ -136,6 +139,10 @@ impl Census {
                     self.indexed += u64::from(p.instructions().any(|i| effects(i, n.wave).indexed));
                 }
                 Err(e) => *self.cfg_failed.entry(cfg_key(e)).or_default() += 1,
+            }
+            match crate::translate::translate(n) {
+                Ok(_) => self.translated += 1,
+                Err(e) => *self.refused.entry(e.to_string()).or_default() += 1,
             }
             if let StageIo::Ps { patches, .. } = &n.io {
                 *self.export_patches.entry(patches.len()).or_default() += 1;
@@ -239,6 +246,12 @@ impl fmt::Display for Census {
         for (k, n) in &self.cfg_failed {
             writeln!(out, "  not in blocks, {k}: {n}")?;
         }
+        writeln!(out, "translated: {} of {} native programs", self.translated, self.native_programs)?;
+        let mut refused: Vec<_> = self.refused.iter().collect();
+        refused.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        for (k, n) in refused {
+            writeln!(out, "  refused, {k}: {n}")?;
+        }
         let mut bad: Vec<_> = self.undecoded.iter().collect();
         bad.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         for (k, (n, p)) in bad {
@@ -290,6 +303,7 @@ mod tests {
         assert_eq!(census.undecoded.get("encoding 0x30"), Some(&(1, 1)));
         assert_eq!(census.in_blocks, 1);
         assert_eq!(census.cfg_failed.get("undecoded encoding 0x30"), Some(&1));
+        assert_eq!((census.translated, census.refused.get("a 64-lane program")), (0, Some(&2)));
         let text = census.to_string();
         assert!(text.starts_with("containers 3 (1 duplicates), parsed 3, failed 0"), "{text}");
     }

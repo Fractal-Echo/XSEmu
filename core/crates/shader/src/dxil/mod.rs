@@ -10,7 +10,7 @@ mod md5;
 pub mod module;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use entry::{Class, Element, Entry, Kind, Resource};
 pub use module::{Attr, BinOp, BlockId, Builder, CastOp, Const, FuncId, Md, Module, Op, Pred, RmwOp, Type, TypeId, Value};

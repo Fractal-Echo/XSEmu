@@ -188,6 +188,8 @@ pub struct Entry {
     /// In `dx.resources` order within each class: each resource's ID is its position among its class.
     pub resources: Vec<Resource>,
     pub threads: [u32; 3],
+    /// The lanes per wave the shader needs (`WaveSize`), when it depends on them.
+    pub wave_size: Option<u32>,
     /// The shader flags of the entry's metadata.
     pub flags: u64,
     /// The feature bits of the `SFI0` part.
@@ -209,6 +211,7 @@ impl Entry {
             outputs: Vec::new(),
             resources: Vec::new(),
             threads: [0; 3],
+            wave_size: None,
             flags: 0,
             features: 0,
             pixel: PixelInfo::default(),
@@ -330,6 +333,11 @@ impl Entry {
             ops.push(Some(m.md_i32(4)));
             let threads = self.threads.map(|t| Some(m.md_i32(t.into())));
             ops.push(Some(m.md_node(threads.to_vec())));
+        }
+        if let Some(lanes) = self.wave_size {
+            ops.push(Some(m.md_i32(11)));
+            let lanes = m.md_i32(lanes.into());
+            ops.push(Some(m.md_node(vec![Some(lanes)])));
         }
         (!ops.is_empty()).then(|| m.md_node(ops))
     }
