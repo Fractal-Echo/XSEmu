@@ -7,11 +7,11 @@
 //! only when the memory behind it appears or goes, never while work still reaching it is queued.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use xsemu_shader::binding::UavFormats;
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
@@ -101,8 +101,8 @@ pub struct Bindless {
     pub sampler_heap: ID3D12DescriptorHeap,
     sampler_start: usize,
     sampler_stride: usize,
-    /// Whether the host writes each DXGI format through a typed UAV, as asked.
-    typed_uav: Mutex<HashMap<u32, bool>>,
+    /// The formats the host takes typed UAVs of and loads through them, for the binder and the shader translator.
+    pub uav_formats: UavFormats,
     state: Mutex<State>,
     top: Upload,
     blocks: Upload,
@@ -121,6 +121,29 @@ pub struct Bound {
     address: u64,
     bytes: u64,
     views: Vec<u32>,
+}
+
+/// The host device's answer, format by format, to whether it takes typed UAVs and loads through them.
+fn uav_formats(device: &ID3D12Device) -> UavFormats {
+    UavFormats::new(|format| {
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32),
+            ..Default::default()
+        };
+        // SAFETY: the feature's own structure and size.
+        let asked = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&mut support as *mut D3D12_FEATURE_DATA_FORMAT_SUPPORT).cast(),
+                size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+            )
+        };
+        let asked = asked.is_ok();
+        (
+            asked && support.Support1.contains(D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW),
+            asked && support.Support2.contains(D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD),
+        )
+    })
 }
 
 impl Bindless {
@@ -182,7 +205,7 @@ impl Bindless {
             sampler_heap,
             sampler_start,
             sampler_stride,
-            typed_uav: Mutex::new(HashMap::new()),
+            uav_formats: uav_formats(device),
             state: Mutex::new(State {
                 samplers_pool: SamplerPool::new(SAMPLERS),
                 ranges: {
@@ -462,23 +485,9 @@ impl Bindless {
         unsafe { self.remap.write(index as usize, host) };
     }
 
-    /// Whether the host writes `format` through typed UAVs, asked once per format.
+    /// Whether the host writes `format` through typed UAVs.
     pub fn typed_uav(&self, format: u32) -> bool {
-        *self.typed_uav.lock().unwrap_or_else(|e| e.into_inner()).entry(format).or_insert_with(|| {
-            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32),
-                ..Default::default()
-            };
-            // SAFETY: the feature's own structure and size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_FORMAT_SUPPORT,
-                    (&mut support as *mut D3D12_FEATURE_DATA_FORMAT_SUPPORT).cast(),
-                    size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
-                )
-            };
-            asked.is_ok() && support.Support1.contains(D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)
-        })
+        self.uav_formats.typed_uav(format)
     }
 
     /// The directory entry a shader would read for `address`.

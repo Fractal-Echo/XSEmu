@@ -1010,6 +1010,20 @@ mod bindless {
         Some((d, b, host_resource(&up)))
     }
 
+    /// The device asks the host which formats load through typed UAVs; every D3D12 device loads the
+    /// three 32-bit single-channel formats, and none loads what it can't view.
+    #[test]
+    fn the_device_knows_which_formats_load_through_typed_uavs() {
+        let Some((_d, b, _)) = own_bindless() else { return };
+        for r32 in [41, 42, 43] {
+            assert!(b.uav_formats.typed_load(r32), "format {r32}");
+        }
+        assert!(!b.uav_formats.typed_uav(71), "BC1 has no typed UAVs");
+        for format in 0..xsemu_shader::binding::UavFormats::FORMATS {
+            assert!(!b.uav_formats.typed_load(format) || b.uav_formats.typed_uav(format));
+        }
+    }
+
     #[test]
     fn a_recycled_directory_block_carries_no_stale_entries_to_the_gpu() {
         let Some((_d, b, host)) = own_bindless() else { return };
