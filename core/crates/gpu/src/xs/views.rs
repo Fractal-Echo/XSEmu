@@ -129,7 +129,7 @@ pub struct Viewed {
 }
 
 impl Viewed {
-    fn mips(&self) -> u32 {
+    pub(crate) fn mips(&self) -> u32 {
         if self.mips != 0 {
             return self.mips;
         }
