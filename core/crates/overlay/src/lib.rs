@@ -221,7 +221,10 @@ mod tests {
         match shape {
             egui::Shape::Text(t) => {
                 for section in &t.galley.job.sections {
-                    out.push((section.format.font_id.clone(), t.galley.job.text[section.byte_range.start.0..section.byte_range.end.0].to_owned()));
+                    out.push((
+                        section.format.font_id.clone(),
+                        t.galley.job.text[section.byte_range.start.0..section.byte_range.end.0].to_owned(),
+                    ));
                 }
             }
             egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
