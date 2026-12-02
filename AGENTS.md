@@ -26,14 +26,14 @@ licences). No game files, console SDK headers or binaries, keys or dumps in the 
 | Path | What it is for |
 |---|---|
 | `src/main.cpp` | Entry point: services, the main window, the command-line lever (`--state`, `--grab`, `--list-states`). |
-| `src/core/` | Everything without UI, built as the `xsemu_core` library and unit tested. Runners: `Runner.{h,cpp}` (the curated runner list, pins, tokens, the recommendation), `RunnerManager` (install state, which runner a game runs with, install/update/move/uninstall), `RunnerInstall`, `RunnerUpdate`, `CustomRunner`, `Toolchains`. Running: `EmulatorController` (Play, launch checks, the control pipe), `WarmupController` (pre-cache), `ProcessGate`, `ProcessTree`, `NativeWindow`, `Protocol`, `ProgressParsers`, `LaunchConfig`, `TitleConfig`. Library and art: `Library`, `GameManifest`, `CoverArtService`. Saves: `SaveStore`, `SaveTransfer`, `SaveArchive`, `SaveImport`, `SaveNativeZip`, `SaveWgs`. Settings: `AppSettings`, `SettingsProfile`, `Paths`. Updates: `UpdateService`, `Release`. |
+| `src/core/` | Everything without UI, built as the `xsemu_core` library and unit tested. Runners: `Runner.{h,cpp}` (the curated runner list, pins, tokens, the recommendation), `RunnerManager` (install state, which runner a game runs with, install/update/move/uninstall), `RunnerInstall`, `RunnerUpdate`, `CustomRunner`, `Toolchains`. Running: `EmulatorController` (Play, launch checks, the control pipe), `WarmupController` (pre-cache), `ProcessGate`, `ProcessTree`, `NativeWindow`, `Protocol` (the launcher protocol's lines, v1 and v2's settings), `ProgressParsers`, `LaunchConfig`, `TitleConfig` (top-level scalars of `xcl.toml` and of the per-title Core settings file, `Paths::coreSettingsToml`). Library and art: `Library`, `GameManifest`, `CoverArtService`. Saves: `SaveStore`, `SaveTransfer`, `SaveArchive`, `SaveImport`, `SaveNativeZip`, `SaveWgs`. Settings: `AppSettings`, `SettingsProfile`, `Paths`. Updates: `UpdateService`, `Release`. |
 | `src/pages/` | The pages: Library, Game details, Runners (and `RunnerUi`, `RunsWithPicker`, `CustomRunnerDialog`), Warm-up (pre-cache), Saves, First launch (Quick Start), the settings share/import dialogs. `src/pages/settings/` holds one file per Settings section. |
 | `src/shell/` | The frameless main window, sidebar, floating bar, in-game view (`InGameView`) and launch-error dialogs (`LaunchErrors`). |
 | `src/widgets/` | The component kit (Button, Badge, Card, Dialog, SegmentedControl, CoverTile, ProgressBlock, …). |
 | `src/theme/` | Design tokens, light and dark palettes, the style sheet. |
 | `src/app/` | Service wiring (`Services`) and the screenshot lever (`DevLever`, dev builds only). |
 | `resources/` | Icons (SVG), the Qt resource file, Windows branding (`.rc`, icon). |
-| `tools/fake-xsemu/` | A stand-in program that speaks the launcher protocol and plays runners in tests (`FAKE_XSEMU_SCENARIO`). |
+| `tools/fake-xsemu/` | A stand-in program that speaks the launcher protocol and plays runners in tests (`FAKE_XSEMU_SCENARIO`; `settings` speaks protocol v2's settings). |
 | `third_party/miniz/` | Vendored miniz (MIT) for save ZIPs; provenance in its `PROVENANCE.md`. |
 | `tests/` | Qt Test programs (`tst_*.cpp`, registered in `tests/CMakeLists.txt`), stand-ins (`fake-cargo.cpp`, `fake-custom-runner-tools.cpp`, `reparent-helper.cpp`) and fixtures (`fixtures/games`, `fixtures/xcl-data`). |
 
@@ -54,7 +54,8 @@ harness); the crates marked "empty" hold only a `lib.rs` saying what they will o
 `xsemu-core.exe` is its own process. The launcher starts it like any protocol Core
 (`run --host-hwnd <hex> --control-pipe <name> <game folder>`) and it draws into a child window of
 the in-game view. F3 goes to the launcher as a `key` event and comes back as `overlay`. Settings
-use protocol v2's `settings`/`setting`/`set` lines (docs/launcher-protocol.md).
+use protocol v2's `settings`/`setting`/`set` lines (docs/launcher-protocol.md): the launcher saves
+each changed value in the title's `core-settings.toml` and passes it back with `run --settings`.
 
 | Path | Owns | Tests |
 |---|---|---|
@@ -65,7 +66,7 @@ use protocol v2's `settings`/`setting`/`set` lines (docs/launcher-protocol.md).
 | `core/crates/shell/` | The child window and its thread (`window.rs`), the control pipe client (`pipe.rs`), the launcher protocol lines (`protocol.rs`), the crash handler that sends the `crash` exit line for an unhandled fault or a panic (`crash.rs`), the 16:9 letterbox | `lib.rs`, `protocol.rs`, `crash.rs` |
 | `core/crates/gpu/` | D3D12.X → D3D12. Now: adapter and device, DXGI budgets (`device.rs`), swap chain, frame slots and GPU timestamps (`present.rs`), helpers (`d3d.rs`), the Core's own HLSL compile (`shader.rs`), GPU settings incl. `gpu.raytracing`. Later: `src/packets/` (console GPU packets), `src/formats/` (tiling, texture formats), `src/rt/` (ray tracing, off by default) | Windows only |
 | `core/crates/harness/` | The synthetic workload that stands in for a title: CPU threads and title RAM (`workload.rs`), GPU shader load and texture VRAM (`gpu.rs`), all live settings | `workload.rs` |
-| `core/crates/memory/` | The console address space. Now: page protections and page spans (`protect.rs`), `Region`: address space reserved at an exact address, committed and protected by page, its committed bytes charged to an owner (`region.rs`, Windows). Phase 4: coherency classes, per-64 KiB reader tracking, VRAM budget | beside each file |
+| `core/crates/memory/` | The console address space. Now: page protections and page spans (`protect.rs`), `Region`: address space reserved at an exact address, committed and protected by page, its committed bytes charged to an owner, optionally watched for writes (`region.rs`, Windows), write tracking by reader: per-64 KiB units with their coherency class and interned reader sets, turning written pages into per-mirror update ranges (`tracking.rs`). Phase 4 still to come: VRAM budget, pools | beside each file; `lib.rs` (OS write watch into the tracker, Windows) |
 | `core/crates/loader/` | Title loading (Phase 2): the package folder and its `MicrosoftGame.config` (`package.rs`, read the way the launcher reads it), PE32+ headers and layout (`pe.rs`), relocations (`reloc.rs`), import and delay-import tables (`imports.rs`), the TLS directory (`tls.rs`), the import census (`census.rs`), `load` and the kernel's `Resolver` (`lib.rs`), reserving a title's image range and mapping it into this process with section protections and its unwind table (`map.rs`, Windows) | beside each file; `testpe.rs` builds the synthetic image |
 | `core/crates/kernel/` | Empty (Phase 3): threads on host CPU sets, sync, time, XMem, system services | — |
 | `core/crates/shader/` | Empty (Phase 6): console shaders → DXIL, async pipelines, caches; ray-tracing stages in `src/rt/` | — |

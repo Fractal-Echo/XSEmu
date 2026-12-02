@@ -7,7 +7,45 @@
 mod protect;
 #[cfg(windows)]
 mod region;
+pub mod tracking;
 
 pub use protect::{PAGE, Protect, page_span};
 #[cfg(windows)]
 pub use region::Region;
+
+#[cfg(all(test, windows))]
+mod tests {
+    use xsemu_telemetry::Owner;
+
+    use crate::tracking::{ReaderId, Tracker, UNIT};
+    use crate::{Protect, Region};
+
+    #[test]
+    fn writes_the_os_saw_reach_the_mirrors_that_read_them() {
+        let len = 16 * UNIT as usize;
+        let mut region = Region::reserve_watched(None, len, Owner::TitleGraphics).unwrap();
+        region.commit(0, len, Protect::ReadWrite).unwrap();
+        let base = region.base();
+        let mut tracker = Tracker::new(base, len as u64);
+        let (constants, vertices) = (ReaderId(1), ReaderId(2));
+        tracker.add_reader(constants, base..base + UNIT);
+        tracker.add_reader(vertices, base + 4 * UNIT..base + 12 * UNIT);
+        let mut pages = Vec::new();
+        region.take_written(&mut pages).unwrap();
+        pages.clear();
+
+        // SAFETY: the whole region is committed read-write and only this test touches it.
+        let bytes = unsafe { region.bytes_mut() };
+        bytes[100] = 1;
+        for unit in [5, 6, 7, 14] {
+            bytes[unit * UNIT as usize + 0x1234] = 2;
+        }
+        region.take_written(&mut pages).unwrap();
+        let updates = tracker.written(pages.iter().copied());
+
+        assert_eq!(updates.ranges[&constants], vec![base..base + UNIT]);
+        assert_eq!(updates.ranges[&vertices], vec![base + 5 * UNIT..base + 8 * UNIT]);
+        assert_eq!(updates.unread_units, 1);
+        assert_eq!(updates.bytes(), 4 * UNIT);
+    }
+}

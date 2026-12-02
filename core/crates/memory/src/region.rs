@@ -1,15 +1,20 @@
 //! Reserved address space on Windows: `VirtualAlloc` at an exact address, committed and protected
-//! by page, released on drop. Committed bytes are charged to the region's owner.
+//! by page, released on drop. Committed bytes are charged to the region's owner. A watched region
+//! also tells which of its pages were written since the last time it was asked (`GetWriteWatch`),
+//! which is how the tracker (`tracking.rs`) learns about title writes without guard pages.
 
 use std::ffi::c_void;
 
 use windows::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS,
-    PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+    GetWriteWatch, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
+    PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc, VirtualFree, VirtualProtect,
 };
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
-use crate::protect::{Protect, page_span};
+use crate::protect::{PAGE, Protect, page_span};
+
+const WRITE_WATCH_FLAG_RESET: u32 = 1;
+const MEM_WRITE_WATCH: VIRTUAL_ALLOCATION_TYPE = VIRTUAL_ALLOCATION_TYPE(0x0020_0000);
 
 pub struct Region {
     base: *mut c_void,
@@ -37,9 +42,18 @@ fn flags(p: Protect) -> PAGE_PROTECTION_FLAGS {
 impl Region {
     /// Reserves `len` bytes at `at` exactly (64 KiB aligned), or anywhere when `at` is `None`.
     pub fn reserve(at: Option<u64>, len: usize, owner: Owner) -> std::io::Result<Region> {
+        Self::reserve_as(at, len, owner, MEM_RESERVE)
+    }
+
+    /// As [`Region::reserve`], with the OS recording which pages get written; see [`Region::take_written`].
+    pub fn reserve_watched(at: Option<u64>, len: usize, owner: Owner) -> std::io::Result<Region> {
+        Self::reserve_as(at, len, owner, MEM_RESERVE | MEM_WRITE_WATCH)
+    }
+
+    fn reserve_as(at: Option<u64>, len: usize, owner: Owner, kind: VIRTUAL_ALLOCATION_TYPE) -> std::io::Result<Region> {
         let want = at.map(|a| a as *const c_void);
         // SAFETY: a plain reservation; nothing is accessed until committed.
-        let base = unsafe { VirtualAlloc(want, len, MEM_RESERVE, PAGE_NOACCESS) };
+        let base = unsafe { VirtualAlloc(want, len, kind, PAGE_NOACCESS) };
         if base.is_null() {
             return Err(std::io::Error::last_os_error());
         }
@@ -87,6 +101,24 @@ impl Region {
         unsafe { VirtualProtect(self.base.add(s.start), s.len(), flags(p), &mut old) }.map_err(std::io::Error::other)
     }
 
+    /// Appends to `out` the address of every page written since the last call (or since the region
+    /// was reserved), and resets the record: one OS call for the whole region. Only for a region
+    /// from [`Region::reserve_watched`].
+    pub fn take_written(&self, out: &mut Vec<u64>) -> std::io::Result<()> {
+        let mut pages = vec![std::ptr::null_mut::<c_void>(); self.len.div_ceil(PAGE)];
+        let mut count = pages.len();
+        let mut granularity = 0u32;
+        // SAFETY: `pages` holds `count` entries for the OS to fill; the range is this reservation.
+        let failed = unsafe {
+            GetWriteWatch(WRITE_WATCH_FLAG_RESET, self.base, self.len, Some(pages.as_mut_ptr()), Some(&mut count), Some(&mut granularity))
+        };
+        if failed != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        out.extend(pages[..count].iter().map(|&p| p as u64));
+        Ok(())
+    }
+
     /// The region's bytes.
     ///
     /// # Safety
@@ -126,5 +158,24 @@ mod tests {
         let again = Region::reserve(Some(at), 0x10000, Owner::TitleImage).unwrap();
         assert_eq!(again.base(), at, "a released region's address can be reserved exactly");
         assert!(Region::reserve(Some(at), 0x10000, Owner::TitleImage).is_err(), "taken addresses are refused");
+    }
+
+    #[test]
+    fn a_watched_region_reports_each_written_page_once() {
+        let mut r = Region::reserve_watched(None, 0x10000, Owner::TitleGraphics).unwrap();
+        r.commit(0, 0x10000, Protect::ReadWrite).unwrap();
+        let mut seen = Vec::new();
+        r.take_written(&mut seen).unwrap();
+        seen.clear();
+        // SAFETY: the whole region is committed read-write and only this test touches it.
+        let bytes = unsafe { r.bytes_mut() };
+        bytes[0x10] = 1;
+        bytes[0x2ff0] = 2;
+        bytes[0x2ff8] = 3;
+        r.take_written(&mut seen).unwrap();
+        assert_eq!(seen, [r.base(), r.base() + 0x2000]);
+        seen.clear();
+        r.take_written(&mut seen).unwrap();
+        assert!(seen.is_empty(), "taking the record resets it");
     }
 }

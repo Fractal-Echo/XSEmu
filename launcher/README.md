@@ -65,12 +65,15 @@ use another folder. The launcher reads emulator data from `%LOCALAPPDATA%\XCL` (
 overrides it) and the shader cache from `%LOCALAPPDATA%\xcl\dxil` (`XCL_DXIL_CACHE`).
 
 A protocol Core is offered only while `XSEMU_EMULATOR` names its program (see Build). The `XCL_*`
-switches it runs with are the run profile in Settings.
+switches it runs with are the run profile in Settings. A Core that speaks protocol v2 reports its
+settings and every change to them (from its F3 overlay or the launcher); the launcher keeps each
+changed value per game in `%LOCALAPPDATA%\XCL\<title>\core-settings.toml` and starts the next run with
+`--settings` pointing at it.
 
 `fake-xsemu` (`tools/fake-xsemu`) stands in for a protocol Core in tests and the screenshot lever.
 Choose its
 behaviour with `FAKE_XSEMU_SCENARIO`: `ok`, `crash`, `device_removed`, `files_missing`,
-`slow_boot`, `warmup_fail`, `warmup_partial`, `warmup_ram_floor` or `warmup_refuse`. `FAKE_XSEMU_TICK_MS` sets
+`slow_boot`, `settings` (protocol v2: a small settings schema, `set` answered, `--settings` read back), `warmup_fail`, `warmup_partial`, `warmup_ram_floor` or `warmup_refuse`. `FAKE_XSEMU_TICK_MS` sets
 its speed, and `FAKE_XSEMU_ENV_DUMP` names a folder where it writes the `XCL_*` environment of each
 run and warm-up.
 
@@ -175,7 +178,7 @@ variables come from `LaunchConfig::runEnvironment`.
 
 | Path | Contents |
 | --- | --- |
-| `src/core` | Services without UI, built as the `xsemu_core` library and unit tested: paths, the game library, `MicrosoftGame.config` and `xcl.toml` handling, the protocol, settings, the process gate and tree, the emulator and warm-up controllers, cover art, the shader cache. |
+| `src/core` | Services without UI, built as the `xsemu_core` library and unit tested: paths, the game library, `MicrosoftGame.config`, `xcl.toml` and Core settings file handling, the protocol (v1 and v2's settings), settings, the process gate and tree, the emulator and warm-up controllers, cover art, the shader cache. |
 | `src/theme` | Design tokens, light and dark palettes, the global style sheet. |
 | `src/widgets` | The component kit: Label, Button, Badge, Toggle, SegmentedControl, SearchBox, CoverTile, ProgressBlock, Card, Dialog, InfoNote, ChoiceCard, NavItem, PageHeader, Spinner, icons and the app mark. |
 | `src/shell` | The frameless main window, title bar, sidebar, in-game view and error dialogs. |

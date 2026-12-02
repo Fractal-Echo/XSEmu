@@ -16,6 +16,9 @@ QString titleDirName(const QString& identityOrFolderName);
 
 QString titleDir(const QString& titleDirName);
 QString xclToml(const QString& titleDirName);
+// <title>\core-settings.toml: the XSEmu Core's settings for this title, which the launcher keeps from the
+// Core's v2 `setting` lines and passes back with `run --settings` (docs/launcher-protocol.md).
+QString coreSettingsToml(const QString& titleDirName);
 QString logsDir(const QString& titleDirName);    // <title>\logs (xcl.log, xcl.prev.log, report.json)
 QString cacheDir(const QString& titleDirName);   // <title>\cache (boot.json)
 QString reportJson(const QString& titleDirName); // <title>\logs\report.json

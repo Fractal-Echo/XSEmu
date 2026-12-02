@@ -393,3 +393,11 @@ The other modules exist as empty crates (a `lib.rs` that says what the crate own
 - `core/crates/core/src/title.rs`: `run` reserves the title's image range first thing in `main`, from the headers of the executable the package starts, before the window, the control pipe and the GPU driver exist. The DLLs `xsemu-core.exe` imports load before `main`, but they sit at system addresses; the driver's allocations come later, at device creation. Phase 2 only holds the reservation; Phase 3 maps into it with `map_in`. Under Wine, the Core's own exe sits at 0x140000000, the usual title base, so the title moves there; on Windows, ASLR places the Core's exe elsewhere.
 
 Still to come in Phase 2: the launcher's side of protocol v2 settings (parsing `settings`/`setting`, saving values per game, passing `--settings`).
+
+## 12. Phase 4 as built so far
+
+- `core/crates/memory/src/tracking.rs`: write tracking by reader (sections 5.3 and 5.5). A `Tracker` covers one reservation of title memory in 64 KiB units with 8 bytes each: the coherency class and the id of an interned, reference-counted reader set, so a buffer's units share one set and freed mirrors leave nothing behind (8 GB of title memory costs 1 MB). `written(pages)` turns the pages the OS saw written into, for each mirror, the merged address ranges of the units it reads, and counts written units nobody reads.
+- `Region::reserve_watched` and `take_written`: the OS records writes (`MEM_WRITE_WATCH`), and one `GetWriteWatch` call with reset per reservation and sync point reads them. No guard pages, no `VirtualProtect` on the hot path.
+- Tests: synthetic patterns (sequential, scattered, overlapping mirrors, partial units, clipping, removal), a 2000-step random sequence checked against a naive per-unit model, and on Windows real writes into a watched region reaching only the mirrors that read them.
+
+Still to come in Phase 4: the VRAM budget and residency (5.6), owner-tagged pools, and the coherency classes read from the title's own protections once the kernel's XMem front end exists (Phase 3).

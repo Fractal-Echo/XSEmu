@@ -13,7 +13,7 @@ In a tree where the binary is still `xcl` the exe is `xcl.exe`; the options and 
 ## Command lines
 
 ```
-XSEmu.exe run [--host-hwnd <hex>] [--control-pipe <name>] <game folder | file.exe> [-- game arguments]
+XSEmu.exe run [--host-hwnd <hex>] [--control-pipe <name>] [--settings <file.toml>] <game folder | file.exe> [-- game arguments]
 XSEmu.exe warm-up [--full] [--progress-json]
 ```
 
@@ -84,9 +84,10 @@ Details of the emulator side:
 ## Settings (v2)
 
 The new XSEmu Core (`core/`, docs/core/ARCHITECTURE.md section 2.2) owns one schema of settings and
-changes them live, from its F3 overlay or from the launcher. Its `hello` says `"proto":2`. A v1
-launcher ignores these lines, as it ignores every message it doesn't know; the launcher doesn't parse
-them yet.
+changes them live, from its F3 overlay or from the launcher. Its `hello` says `"proto":2`; the
+launcher accepts a `hello` with `proto` 1 or 2, and a v1 emulator just never sends these lines.
+The launcher parses them in `launcher/src/core/Protocol` and handles them in `EmulatorController`
+(for the protocol Core only), which keeps the last schema and values for a settings panel.
 
 Core → launcher, after `hello`, and again on `settings`:
 
@@ -106,7 +107,12 @@ Core → launcher, whenever a value changes, whoever changed it:
 ```
 
 `source` is `overlay` or `launcher`. The value is the one applied: the Core clamps a number into its range.
-The launcher saves it in the game's profile; the Core never writes the user's settings files.
+The launcher saves every `setting` it receives, whatever its source, in the game's Core settings file,
+`<data root>\<title>\core-settings.toml`, the per-title data folder that also holds `xcl.toml` and
+`logs\` (data root: `%XCL_DATA_ROOT%`, else `%LOCALAPPDATA%\XCL`; `Paths::coreSettingsToml`): one
+top-level line per setting changed, keyed by its quoted id (`"present.frame_cap" = 60`). Values from
+`settings` are not saved, so a setting never changed keeps following the Core's default. The Core never
+writes the user's settings files.
 
 Launcher → Core:
 
@@ -121,8 +127,13 @@ A `set` the Core can't apply (unknown id, wrong type) is answered with:
 {"ev":"setting_error","id":"present.frame_cap","message":"wrong value type for setting present.frame_cap"}
 ```
 
+The launcher writes it to the run's log (its log view and the title's `logs\launcher.log`) and saves nothing.
+
 The Core also reads a profile at start with
-`run --settings <file.toml>`: `[present]` `frame_cap = 60`, or `"present.frame_cap" = 60`.
+`run --settings <file.toml>`: `[present]` `frame_cap = 60`, or `"present.frame_cap" = 60`. When the
+game's Core settings file exists, the launcher passes it there, before the game folder:
+`run --host-hwnd <hex> --control-pipe <name> --settings <data root>\<title>\core-settings.toml <game folder>`.
+An entry the Core can't use is reported on its stderr and skipped; the rest still apply.
 
 ## Warm-up (`warm-up --progress-json`)
 

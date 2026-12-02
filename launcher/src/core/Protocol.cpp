@@ -1,7 +1,6 @@
 #include "Protocol.h"
 
 #include <QJsonDocument>
-#include <QJsonObject>
 #include <QJsonParseError>
 
 namespace Protocol {
@@ -37,6 +36,26 @@ QString str(const QJsonObject& o, const char* k)
 bool flag(const QJsonObject& o, const char* k)
 {
     return o.value(QLatin1String(k)).toBool();
+}
+
+SettingDef settingDef(const QJsonObject& o)
+{
+    SettingDef d;
+    d.id = str(o, "id");
+    d.group = str(o, "group");
+    d.label = str(o, "label");
+    d.help = str(o, "help");
+    d.rawType = str(o, "type");
+    d.type = settingTypeFromString(d.rawType);
+    const QString apply = str(o, "apply");
+    d.apply = apply == QLatin1String("live") ? SettingApply::Live : apply == QLatin1String("restart") ? SettingApply::Restart : SettingApply::Unknown;
+    d.defaultValue = o.value(QLatin1String("default"));
+    d.min = optDouble(o, "min");
+    d.max = optDouble(o, "max");
+    d.unit = str(o, "unit");
+    for (const QJsonValue& v : o.value(QLatin1String("options")).toArray())
+        d.options << v.toString();
+    return d;
 }
 
 QByteArray line(const QJsonObject& o)
@@ -95,6 +114,15 @@ QString toString(ExitReason r)
     return QStringLiteral("unknown");
 }
 
+SettingType settingTypeFromString(const QString& s)
+{
+    if (s == QLatin1String("bool")) return SettingType::Bool;
+    if (s == QLatin1String("int")) return SettingType::Int;
+    if (s == QLatin1String("float")) return SettingType::Float;
+    if (s == QLatin1String("choice")) return SettingType::Choice;
+    return SettingType::Unknown;
+}
+
 Event parse(const QByteArray& raw)
 {
     const QByteArray trimmed = raw.trimmed();
@@ -134,6 +162,19 @@ Event parse(const QByteArray& raw)
         const QString r = str(o, "reason");
         return Exit{static_cast<int>(toInt(o, "code")), exitReasonFromString(r), r, str(o, "message")};
     }
+    if (ev == QLatin1String("settings")) {
+        Settings s;
+        for (const QJsonValue& d : o.value(QLatin1String("schema")).toArray()) {
+            if (d.isObject())
+                s.schema << settingDef(d.toObject());
+        }
+        s.values = o.value(QLatin1String("values")).toObject();
+        return s;
+    }
+    if (ev == QLatin1String("setting"))
+        return Setting{str(o, "id"), o.value(QLatin1String("value")), str(o, "source")};
+    if (ev == QLatin1String("setting_error"))
+        return SettingError{str(o, "id"), str(o, "message")};
     if (ev == QLatin1String("warmup_start"))
         return WarmupStart{toInt(o, "total"), flag(o, "full"), static_cast<int>(toInt(o, "threads"))};
     if (ev == QLatin1String("warmup_progress")) {
@@ -177,6 +218,11 @@ QByteArray overlay(bool on)
 {
     return line(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("overlay")}, {QStringLiteral("on"), on}});
 }
+QByteArray set(const QString& id, const QJsonValue& value)
+{
+    return line(QJsonObject{{QStringLiteral("cmd"), QStringLiteral("set")}, {QStringLiteral("id"), id}, {QStringLiteral("value"), value}});
+}
+QByteArray settings() { return cmd("settings"); }
 }
 
 }

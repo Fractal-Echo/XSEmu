@@ -633,51 +633,51 @@ QList<RunnerSpec> build()
     // A switch's runner-default side passes nothing, so its F1 menu's own choice rules until the switch is
     // turned to the other side: the menu saves only rows changed in a run, and a \`--set\` passed at every
     // start would undo such a change at the next one.
-    const auto sbSwitch = [&victorySet](const char* key, const char* label, const char* description, bool on, const char* name, const char* other) {
+    const auto menuSwitch = [&victorySet](const char* key, const char* label, const char* description, bool on, const char* name, const char* other) {
         const QStringList set = victorySet(QLatin1String(name), QLatin1String(other));
         return RunnerSpec::Option{QLatin1String(key), QLatin1String(label), QLatin1String(description), on, {}, on ? QStringList{} : set, on ? set : QStringList{}};
     };
     // its F1 menu's Display, Lighting and Controls rows (crates/victory-gpu/src/host/menu.rs, ITEMS), with its defaults
-    sb.options = {sbSwitch("fullscreen", "Borderless fullscreen", "A borderless window that covers the screen (VICTORY_FULLSCREEN). Off: what its F1 menu chose. Alt+Enter switches it in the game.",
+    sb.options = {menuSwitch("fullscreen", "Borderless fullscreen", "A borderless window that covers the screen (VICTORY_FULLSCREEN). Off: what its F1 menu chose. Alt+Enter switches it in the game.",
                            false, "VICTORY_FULLSCREEN", "1"),
-                  sbSwitch("fpsLine", "FPS at the top", "The frame rate and frame time line at the top of the picture (VICTORY_FPS_LINE). On: what its F1 menu chose.", true,
+                  menuSwitch("fpsLine", "FPS at the top", "The frame rate and frame time line at the top of the picture (VICTORY_FPS_LINE). On: what its F1 menu chose.", true,
                            "VICTORY_FPS_LINE", "0"),
-                  sbSwitch("reflections", "Reflection estimate", "A stand-in for what reflections would show, instead of only the sky (VICTORY_AMBIENT_SPECULAR). It can take odd colours. Off: what its F1 menu chose.",
+                  menuSwitch("reflections", "Reflection estimate", "A stand-in for what reflections would show, instead of only the sky (VICTORY_AMBIENT_SPECULAR). It can take odd colours. Off: what its F1 menu chose.",
                            false, "VICTORY_AMBIENT_SPECULAR", "1"),
-                  sbSwitch("mouseKeyboard", "Mouse and keyboard", "Plays with the mouse and keyboard in place of a pad (VICTORY_MNK); keys are in bindings.ini in the runner's folder. Off: what its F1 menu chose.",
+                  menuSwitch("mouseKeyboard", "Mouse and keyboard", "Plays with the mouse and keyboard in place of a pad (VICTORY_MNK); keys are in bindings.ini in the runner's folder. Off: what its F1 menu chose.",
                            false, "VICTORY_MNK", "1"),
-                  sbSwitch("mouseCapture", "Lock cursor to window", "Keeps the mouse cursor inside the game window (VICTORY_MOUSE_CAPTURE); F9 switches it in the game. Off: what its F1 menu chose.", false,
+                  menuSwitch("mouseCapture", "Lock cursor to window", "Keeps the mouse cursor inside the game window (VICTORY_MOUSE_CAPTURE); F9 switches it in the game. Off: what its F1 menu chose.", false,
                            "VICTORY_MOUSE_CAPTURE", "1"),
-                  sbSwitch("englishKeys", "Force English keyboard layout", "Types with the English layout whatever the Windows input language is (VICTORY_IME_ENGLISH). Off: what its F1 menu chose.", false,
+                  menuSwitch("englishKeys", "Force English keyboard layout", "Types with the English layout whatever the Windows input language is (VICTORY_IME_ENGLISH). Off: what its F1 menu chose.", false,
                            "VICTORY_IME_ENGLISH", "1")};
-    const QStringList sbSetValue = {QStringLiteral("--set"), QStringLiteral("%1={value}")};
-    const auto sbSetting = [&sbSetValue](const char* key, const char* label, const char* description, QStringList labels, QStringList values, const char* name) {
+    const QStringList menuSetValue = {QStringLiteral("--set"), QStringLiteral("%1={value}")};
+    const auto menuSetting = [&menuSetValue](const char* key, const char* label, const char* description, QStringList labels, QStringList values, const char* name) {
         return RunnerSpec::Setting{QLatin1String(key), QLatin1String(label), QLatin1String(description), std::move(labels), std::move(values), {},
-                                   {sbSetValue[0], sbSetValue[1].arg(QLatin1String(name))}};
+                                   {menuSetValue[0], menuSetValue[1].arg(QLatin1String(name))}};
     };
     sb.settings = {
-        sbSetting("fps", "Frame rate cap", "VICTORY_FRAME_INTERVAL_US: the most frames a second, over the F1 menu's FRAME RATE CAP. 30 is the console's own rate.",
+        menuSetting("fps", "Frame rate cap", "VICTORY_FRAME_INTERVAL_US: the most frames a second, over the F1 menu's FRAME RATE CAP. 30 is the console's own rate.",
                   {QStringLiteral("Default (the F1 menu's)"), QStringLiteral("30"), QStringLiteral("60"), QStringLiteral("120")},
                   {QString(), QStringLiteral("33333"), QStringLiteral("16667"), QStringLiteral("8333")}, "VICTORY_FRAME_INTERVAL_US"),
-        sbSetting("vram", "Video memory limit", "VICTORY_VRAM_BUDGET_MB: the most video memory the game aims to use. Auto is what Windows says the card can give; set it below the card's size if other programs need room.",
+        menuSetting("vram", "Video memory limit", "VICTORY_VRAM_BUDGET_MB: the most video memory the game aims to use. Auto is what Windows says the card can give; set it below the card's size if other programs need room.",
                   {QStringLiteral("Default (Auto)"), QStringLiteral("4 GB"), QStringLiteral("6 GB"), QStringLiteral("8 GB"), QStringLiteral("10 GB"), QStringLiteral("12 GB")},
                   {QString(), QStringLiteral("4096"), QStringLiteral("6144"), QStringLiteral("8192"), QStringLiteral("10240"), QStringLiteral("12288")}, "VICTORY_VRAM_BUDGET_MB"),
-        sbSetting("dlssPreset", "DLSS model", "VICTORY_DLSS_PRESET: which DLSS model upscales while DLSS is on in the F1 menu. Default is the one the game ships with; Auto picks NVIDIA's choice for the mode.",
+        menuSetting("dlssPreset", "DLSS model", "VICTORY_DLSS_PRESET: which DLSS model upscales while DLSS is on in the F1 menu. Default is the one the game ships with; Auto picks NVIDIA's choice for the mode.",
                   {QStringLiteral("Default (the game's)"), QStringLiteral("Auto (by mode)"), QStringLiteral("K"), QStringLiteral("J"), QStringLiteral("M"), QStringLiteral("L")},
                   {QString(), QStringLiteral("auto"), QStringLiteral("k"), QStringLiteral("j"), QStringLiteral("m"), QStringLiteral("l")}, "VICTORY_DLSS_PRESET"),
-        sbSetting("ambient", "Light estimate", "VICTORY_AMBIENT: light for places the game lights with ray tracing, made without it. Higher is brighter indoors and in shade; off leaves them much darker.",
+        menuSetting("ambient", "Light estimate", "VICTORY_AMBIENT: light for places the game lights with ray tracing, made without it. Higher is brighter indoors and in shade; off leaves them much darker.",
                   {QStringLiteral("Default (0.8)"), QStringLiteral("1"), QStringLiteral("0.5"), QStringLiteral("Off")},
                   {QString(), QStringLiteral("1"), QStringLiteral("0.5"), QStringLiteral("0")}, "VICTORY_AMBIENT"),
-        sbSetting("fog", "Fog cap", "VICTORY_AMBIENT_AIR: how bright fog and haze may get with the light estimate. None leaves fog as the game makes it.",
+        menuSetting("fog", "Fog cap", "VICTORY_AMBIENT_AIR: how bright fog and haze may get with the light estimate. None leaves fog as the game makes it.",
                   {QStringLiteral("Default (1)"), QStringLiteral("1.5"), QStringLiteral("2"), QStringLiteral("None")},
                   {QString(), QStringLiteral("1.5"), QStringLiteral("2"), QStringLiteral("0")}, "VICTORY_AMBIENT_AIR"),
-        sbSetting("shadowLift", "Gray shadow lift", "VICTORY_SHADOW_LIFT: brightens the darkest pixels before the HUD is drawn, for scenes that look too dark on your screen.",
+        menuSetting("shadowLift", "Gray shadow lift", "VICTORY_SHADOW_LIFT: brightens the darkest pixels before the HUD is drawn, for scenes that look too dark on your screen.",
                   {QStringLiteral("Default (off)"), QStringLiteral("20%"), QStringLiteral("50%"), QStringLiteral("100%")},
                   {QString(), QStringLiteral("0.06"), QStringLiteral("0.15"), QStringLiteral("0.3")}, "VICTORY_SHADOW_LIFT"),
-        sbSetting("leaveOut", "Decal defrag and heat haze", "VICTORY_LEAVE_OUT: two passes of the game it can skip. Leave the heat haze out if characters smear with DLSS or frame generation.",
+        menuSetting("leaveOut", "Decal defrag and heat haze", "VICTORY_LEAVE_OUT: two passes of the game it can skip. Leave the heat haze out if characters smear with DLSS or frame generation.",
                   {QStringLiteral("Default (run both)"), QStringLiteral("Heat haze left out"), QStringLiteral("Both left out")},
                   {QString(), QStringLiteral("731a39171b568298"), QStringLiteral("02384a60fda6f2d0,731a39171b568298")}, "VICTORY_LEAVE_OUT"),
-        sbSetting("controls", "Controls", "VICTORY_CONTROLS: Auto mixes pad and keyboard; Keyboard emulates a pad with keys; Gamepad reads Xbox pads (Sony pads without one); DualSense reads a DualSense directly.",
+        menuSetting("controls", "Controls", "VICTORY_CONTROLS: Auto mixes pad and keyboard; Keyboard emulates a pad with keys; Gamepad reads Xbox pads (Sony pads without one); DualSense reads a DualSense directly.",
                   {QStringLiteral("Default (Auto)"), QStringLiteral("Keyboard"), QStringLiteral("Gamepad"), QStringLiteral("DualSense")},
                   {QString(), QStringLiteral("keyboard"), QStringLiteral("gamepad"), QStringLiteral("dualsense")}, "VICTORY_CONTROLS")};
     sb.cacheDir = QStringLiteral("{runnerDir}/cache");
@@ -730,11 +730,50 @@ QList<RunnerSpec> build()
     dn.clearEnvironment = {QStringLiteral("DARNER_CONFIG"), QStringLiteral("DARNER_KEYS"), QStringLiteral("DARNER_MFG_UNLOCKER_DLL"),
                            QStringLiteral("VICTORY_HOME"), QStringLiteral("VICTORY_CONFIG"), QStringLiteral("VICTORY_KEYS"),
                            QStringLiteral("VICTORY_MFG_UNLOCKER"), QStringLiteral("VICTORY_MFG_UNLOCKER_DLL"), QStringLiteral("VICTORY_FORCE_MFG_RTX40")};
-    dn.settings = {{QStringLiteral("fps"), QStringLiteral("Frame rate cap"),
-                    QStringLiteral("DARNER_FRAME_INTERVAL_US: the rate frames begin at, over whatever the F1 menu saved. 30 is the title's own rate."),
-                    {QStringLiteral("Default (no cap)"), QStringLiteral("30"), QStringLiteral("60"), QStringLiteral("120")},
-                    {QString(), QStringLiteral("33333"), QStringLiteral("16667"), QStringLiteral("8333")},
-                    {}, {QStringLiteral("--set"), QStringLiteral("DARNER_FRAME_INTERVAL_US={value}")}}};
+    // its F1 menu's Display, Lighting and Controls rows (crates/darner-gpu/src/host/menu.rs, ITEMS), with
+    // its defaults; at a switch's default nothing is passed, so what the F1 menu saved applies
+    dn.options = {menuSwitch("fullscreen", "Borderless fullscreen", "A borderless window that covers the screen (DARNER_FULLSCREEN). Off: what its F1 menu chose. Alt+Enter switches it in the game.",
+                             false, "DARNER_FULLSCREEN", "1"),
+                  menuSwitch("fpsLine", "FPS at the top", "The frame rate and frame time line at the top of the picture (DARNER_FPS_LINE). On: what its F1 menu chose.", true,
+                             "DARNER_FPS_LINE", "0"),
+                  menuSwitch("reflections", "Reflection estimate", "A stand-in for what reflections would show, instead of only the sky (DARNER_AMBIENT_SPECULAR). It can take odd colours. Off: what its F1 menu chose.",
+                             false, "DARNER_AMBIENT_SPECULAR", "1"),
+                  menuSwitch("mouseKeyboard", "Mouse and keyboard", "Plays with the mouse and keyboard in place of a pad (DARNER_MNK); keys are in bindings.ini in the runner's folder. Off: what its F1 menu chose.",
+                             false, "DARNER_MNK", "1"),
+                  menuSwitch("mouseCapture", "Lock cursor to window", "Keeps the mouse cursor inside the game window (DARNER_MOUSE_CAPTURE). Off: what its F1 menu chose.", false,
+                             "DARNER_MOUSE_CAPTURE", "1"),
+                  menuSwitch("englishKeys", "Force English keyboard layout", "Types with the English layout whatever the Windows input language is (DARNER_IME_ENGLISH). Off: what its F1 menu chose.", false,
+                             "DARNER_IME_ENGLISH", "1"),
+                  menuSwitch("vehicleCenter", "Vehicle camera auto-centre", "Turns the camera back behind a vehicle after mouse look (DARNER_VEHICLE_AUTO_CENTER). Off: what its F1 menu chose.", false,
+                             "DARNER_VEHICLE_AUTO_CENTER", "1")};
+    dn.settings = {
+        menuSetting("fps", "Frame rate cap", "DARNER_FRAME_INTERVAL_US: the rate frames begin at, over whatever the F1 menu saved. 30 is the title's own rate.",
+                    {QStringLiteral("Default (the F1 menu's)"), QStringLiteral("30"), QStringLiteral("60"), QStringLiteral("120")},
+                    {QString(), QStringLiteral("33333"), QStringLiteral("16667"), QStringLiteral("8333")}, "DARNER_FRAME_INTERVAL_US"),
+        menuSetting("textureQuality", "Texture quality", "DARNER_TEXTURE_QUALITY: smaller copies of large textures to save video memory, blurrier up close.",
+                    {QStringLiteral("Default (full)"), QStringLiteral("High"), QStringLiteral("Medium"), QStringLiteral("Half"), QStringLiteral("Low")},
+                    {QString(), QStringLiteral("high"), QStringLiteral("medium"), QStringLiteral("half"), QStringLiteral("low")}, "DARNER_TEXTURE_QUALITY"),
+        menuSetting("vram", "Video memory limit", "DARNER_VRAM_BUDGET_MB: the most video memory the game aims to use. Auto is what Windows says the card can give; set it below the card's size if other programs need room.",
+                    {QStringLiteral("Default (Auto)"), QStringLiteral("4 GB"), QStringLiteral("6 GB"), QStringLiteral("8 GB"), QStringLiteral("10 GB"), QStringLiteral("12 GB")},
+                    {QString(), QStringLiteral("4096"), QStringLiteral("6144"), QStringLiteral("8192"), QStringLiteral("10240"), QStringLiteral("12288")}, "DARNER_VRAM_BUDGET_MB"),
+        menuSetting("dlssPreset", "DLSS model", "DARNER_DLSS_PRESET: which DLSS model upscales while DLSS is on in the F1 menu. Default is the one the game ships with; Auto picks NVIDIA's choice for the mode.",
+                    {QStringLiteral("Default (the game's)"), QStringLiteral("Auto (by mode)"), QStringLiteral("K"), QStringLiteral("J"), QStringLiteral("M"), QStringLiteral("L")},
+                    {QString(), QStringLiteral("auto"), QStringLiteral("k"), QStringLiteral("j"), QStringLiteral("m"), QStringLiteral("l")}, "DARNER_DLSS_PRESET"),
+        menuSetting("sharpen", "Sharpening (NIS)", "DARNER_SHARPEN: NVIDIA image sharpening after DLSS. It does nothing while DLSS is off.",
+                    {QStringLiteral("Default (off)"), QStringLiteral("0.2"), QStringLiteral("0.35"), QStringLiteral("0.5"), QStringLiteral("0.7"), QStringLiteral("1")},
+                    {QString(), QStringLiteral("0.2"), QStringLiteral("0.35"), QStringLiteral("0.5"), QStringLiteral("0.7"), QStringLiteral("1")}, "DARNER_SHARPEN"),
+        menuSetting("ambient", "Light estimate", "DARNER_AMBIENT: light for places the game lights with ray tracing, made without it. Higher is brighter indoors and in shade; off leaves them much darker.",
+                    {QStringLiteral("Default (0.8)"), QStringLiteral("1"), QStringLiteral("0.5"), QStringLiteral("Off")},
+                    {QString(), QStringLiteral("1"), QStringLiteral("0.5"), QStringLiteral("0")}, "DARNER_AMBIENT"),
+        menuSetting("fog", "Fog cap", "DARNER_AMBIENT_AIR: how bright fog and haze may get with the light estimate. None leaves fog as the game makes it.",
+                    {QStringLiteral("Default (1)"), QStringLiteral("1.5"), QStringLiteral("2"), QStringLiteral("None")},
+                    {QString(), QStringLiteral("1.5"), QStringLiteral("2"), QStringLiteral("0")}, "DARNER_AMBIENT_AIR"),
+        menuSetting("shadowLift", "Gray shadow lift", "DARNER_SHADOW_LIFT: brightens the darkest pixels before the HUD is drawn, for scenes that look too dark on your screen.",
+                    {QStringLiteral("Default (off)"), QStringLiteral("20%"), QStringLiteral("50%"), QStringLiteral("100%")},
+                    {QString(), QStringLiteral("0.06"), QStringLiteral("0.15"), QStringLiteral("0.3")}, "DARNER_SHADOW_LIFT"),
+        menuSetting("controls", "Controls", "DARNER_CONTROLS: Auto mixes pad and keyboard; Keyboard emulates a pad with keys; Gamepad reads Xbox pads; DualSense reads a DualSense directly.",
+                    {QStringLiteral("Default (Auto)"), QStringLiteral("Keyboard"), QStringLiteral("Gamepad"), QStringLiteral("DualSense")},
+                    {QString(), QStringLiteral("keyboard"), QStringLiteral("gamepad"), QStringLiteral("dualsense")}, "DARNER_CONTROLS")};
     dn.cacheDir = QStringLiteral("{runnerDir}/cache");
     // preload: every shader of the title translated, then every pipeline earlier runs created, then
     // what loading needs stored in the pipeline library; stopped, the next one goes on from there
@@ -1496,7 +1535,7 @@ QList<RunnerSpec> build()
     wn.summary = QStringLiteral("The Whiplash team's VIctory-NVIDIA fork for GeForce GPUs, with an F1 settings menu, built from its mirrored source.");
     wn.licence = QStringLiteral("GPL-3.0-or-later");
     wn.note = QStringLiteral("Built on this PC from the team's own source, mirrored on files.zortos.me and checked against its SHA-256 before anything is built; "
-                             "no prebuilt program is ever downloaded. DLSS, frame generation, console and resolution are chosen in its F1 menu in the game; "
+                             "no prebuilt program is ever downloaded. DLSS, frame generation, console and the Series S resolution are chosen in its F1 menu in the game (Series X always renders at 3840x2160 in this build); "
                              "DLSS needs NVIDIA's Streamline files in the nvidia-sdk folder of this runner's folder, which it never downloads. "
                              "It reports the game's licence as active and keeps the game offline by itself, so its own launcher's firewall rules are not added.");
     wn.windowsOnly = true;
@@ -1518,9 +1557,15 @@ QList<RunnerSpec> build()
                       {QStringLiteral("VICTORY_CACHE_DIR"), QStringLiteral("{runnerDir}/cache")},
                       {QStringLiteral("VICTORY_DATA_DIR"), QStringLiteral("{runnerDir}/data")},
                       {QStringLiteral("VICTORY_LOG"), QStringLiteral("warn")}};
-    wn.clearEnvironment = {QStringLiteral("VICTORY_CONFIG"), QStringLiteral("VICTORY_KEYS"), QStringLiteral("VICTORY_PRELOAD"), QStringLiteral("WHIPLASH_PRELOAD")};
+    // a non-empty WHIPLASH_X is copied over VICTORY_X at its start (main.rs), so a global one would win over these paths
+    wn.clearEnvironment = {QStringLiteral("VICTORY_CONFIG"), QStringLiteral("VICTORY_KEYS"), QStringLiteral("VICTORY_PRELOAD"), QStringLiteral("WHIPLASH_PRELOAD"),
+                           QStringLiteral("WHIPLASH_HOME"), QStringLiteral("WHIPLASH_CONFIG"), QStringLiteral("WHIPLASH_GAME_DIR"), QStringLiteral("WHIPLASH_CACHE_DIR"),
+                           QStringLiteral("WHIPLASH_DATA_DIR"), QStringLiteral("WHIPLASH_LOG"), QStringLiteral("WHIPLASH_STREAMLINE_DIR"), QStringLiteral("WHIPLASH_FIDELITYFX_DIR")};
+    // only the side away from Whiplash's default passes a --set: the F1 menu saves only rows changed in a
+    // run, so a --set passed at every start would undo such a change at the next one
     const auto toggle = [&set](const char* key, const char* label, const char* description, bool on, const char* name, const char* onValue, const char* offValue) {
-        return RunnerSpec::Option{QLatin1String(key), QLatin1String(label), QLatin1String(description), on, {}, set(name, onValue), set(name, offValue)};
+        return RunnerSpec::Option{QLatin1String(key), QLatin1String(label), QLatin1String(description) + QStringLiteral(" At Whiplash's default, its F1 menu's choice applies."), on, {},
+                                  on ? QStringList{} : set(name, onValue), on ? set(name, offValue) : QStringList{}};
     };
     wn.options = {toggle("fullscreen", "Borderless fullscreen", "A borderless window that covers the display (VICTORY_FULLSCREEN). Off in Whiplash.", false, "FULLSCREEN", "1", ""),
                   toggle("bvh", "Full ray-tracing BVH", "Builds the game's whole ray-tracing structure (VICTORY_BVH_BUILDER). Experimental: a few frames a second for now.", false,
