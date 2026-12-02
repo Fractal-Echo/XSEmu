@@ -71,16 +71,17 @@ impl Bindings {
     }
 }
 
-/// The title's GPU address space (47 bits) as the shader reaches it, in two levels. The top level has one block
-/// number per 4 GiB of address; a block has one [`Entry`] per [`PAGE_BYTES`] page of those 4 GiB, naming the raw views
-/// (`ByteAddressBuffer` and `RWByteAddressBuffer`) in `ResourceDescriptorHeap` that cover the page and where the page
-/// starts in them. An address at or past 2^47 (`a >> TOP_SHIFT` of [`TOP_ENTRIES`] or more) is unmapped, and the
-/// shader tests that before it reads the top level, whose out-of-range reads would give block 0. Byte `a` of title
-/// memory otherwise: `b = top[a >> TOP_SHIFT]`, [`NONE`] for unmapped; else
-/// `e = blocks[b * BLOCK_PAGES + ((a >> PAGE_SHIFT) & (BLOCK_PAGES - 1))]`, and the byte is at
-/// `e.offset + (a & (PAGE_BYTES - 1))` of `e.srv` or `e.uav`. A view spans at most 4 GiB, the reach of its 32-bit
-/// offsets.
 pub mod directory {
+    //! The title's GPU address space (47 bits) as the shader reaches it, in two levels. The top level has one block
+    //! number per 4 GiB of address; a block has one [`Entry`] per [`PAGE_BYTES`] page of those 4 GiB, naming the raw views
+    //! (`ByteAddressBuffer` and `RWByteAddressBuffer`) in `ResourceDescriptorHeap` that cover the page and where the page
+    //! starts in them. An address at or past 2^47 (`a >> TOP_SHIFT` of [`TOP_ENTRIES`] or more) is unmapped, and the
+    //! shader tests that before it reads the top level, whose out-of-range reads would give block 0. Byte `a` of title
+    //! memory otherwise: `b = top[a >> TOP_SHIFT]`, [`NONE`] for unmapped; else
+    //! `e = blocks[b * BLOCK_PAGES + ((a >> PAGE_SHIFT) & (BLOCK_PAGES - 1))]`, and the byte is at
+    //! `e.offset + (a & (PAGE_BYTES - 1))` of `e.srv` or `e.uav`. A view spans at most 4 GiB, the reach of its 32-bit
+    //! offsets.
+
     pub const PAGE_SHIFT: u32 = 16;
     pub const PAGE_BYTES: u64 = 1 << PAGE_SHIFT;
     /// Address bits a top-level entry covers, and the top level's length (the 47-bit address space).
