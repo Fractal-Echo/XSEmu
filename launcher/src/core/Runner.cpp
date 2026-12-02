@@ -191,6 +191,16 @@ QProcessEnvironment RunnerSpec::processEnvironment(const QList<QPair<QString, QS
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     for (const QString& name : clearEnvironment)
         env.remove(name);
+    // what an option or a setting sets is the launcher's to choose: off, or at its default, a value
+    // inherited from the launcher's own environment would otherwise still reach the runner
+    for (const Option& o : options) {
+        for (const auto& [name, value] : o.environment)
+            env.remove(name);
+    }
+    for (const Setting& setting : settings) {
+        if (!setting.variable.isEmpty())
+            env.remove(setting.variable);
+    }
     QList<QPair<QString, QString>> all = environment;
     for (const Option& o : options) {
         if (optionOn(o, choices))

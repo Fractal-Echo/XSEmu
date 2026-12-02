@@ -74,6 +74,7 @@ private slots:
     void aRunnerOnAForgeIsFetchedFromIt();
     void darnerCarriesVictoryNvidiaSettings();
     void sandbarRunner();
+    void optionAndSettingVariablesAreNeverInherited();
     void sandbarSettingsReachItsRuns();
     void darnerSettingsReachItsRuns();
     void sandbarUploadHeapDetection();
@@ -1189,6 +1190,32 @@ void TestRunners::darnerReplacesVictoryNvidia()
     QVERIFY(m.isInstallable(nv->id));
     QVERIFY(QFileInfo::exists(exe));
     QVERIFY(QDir(nv->dataDir()).removeRecursively());
+}
+
+// A variable an option or a setting sets is the launcher's to choose: with the option off, or the setting
+// at its default, one in the launcher's own environment does not reach the runner.
+void TestRunners::optionAndSettingVariablesAreNeverInherited()
+{
+    RunnerSpec spec;
+    spec.id = QStringLiteral("inherit-test");
+    spec.environment = {{QStringLiteral("XSEMU_TEST_FIXED"), QStringLiteral("fixed")}};
+    spec.options = {{QStringLiteral("rt"), QStringLiteral("Ray tracing"), QStringLiteral("t"), false, {{QStringLiteral("XSEMU_TEST_RT"), QStringLiteral("1")}}, {}, {}}};
+    spec.settings = {{QStringLiteral("scale"), QStringLiteral("Scale"), QStringLiteral("t"), {QStringLiteral("Default"), QStringLiteral("Half")},
+                      {QString(), QStringLiteral("0.5")}, QStringLiteral("XSEMU_TEST_SCALE"), {}}};
+    qputenv("XSEMU_TEST_RT", "1");
+    qputenv("XSEMU_TEST_SCALE", "0.75");
+    qputenv("XSEMU_TEST_OTHER", "kept");
+    const QProcessEnvironment off = spec.processEnvironment({}, {}, false);
+    const QProcessEnvironment on = spec.processEnvironment({}, {{QStringLiteral("rt"), true}}, false, {{QStringLiteral("scale"), QStringLiteral("0.5")}});
+    qunsetenv("XSEMU_TEST_RT");
+    qunsetenv("XSEMU_TEST_SCALE");
+    qunsetenv("XSEMU_TEST_OTHER");
+    QVERIFY(!off.contains(QStringLiteral("XSEMU_TEST_RT")));
+    QVERIFY(!off.contains(QStringLiteral("XSEMU_TEST_SCALE")));
+    QCOMPARE(off.value(QStringLiteral("XSEMU_TEST_OTHER")), QStringLiteral("kept"));
+    QCOMPARE(off.value(QStringLiteral("XSEMU_TEST_FIXED")), QStringLiteral("fixed"));
+    QCOMPARE(on.value(QStringLiteral("XSEMU_TEST_RT")), QStringLiteral("1"));
+    QCOMPARE(on.value(QStringLiteral("XSEMU_TEST_SCALE")), QStringLiteral("0.5"));
 }
 
 // VIctory-SandBar: installed from its GitHub release (the zip whose SHA-256 its .sha256 publishes),
