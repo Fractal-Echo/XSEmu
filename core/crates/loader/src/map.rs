@@ -56,13 +56,53 @@ pub fn section_protect(s: &Section) -> Protect {
     Protect::from_flags(c & Section::READ != 0, c & Section::WRITE != 0, c & Section::EXECUTE != 0)
 }
 
-pub fn map(pe: &Pe, file: &[u8], resolver: &dyn Resolver) -> Result<Mapped, Error> {
+/// Address space held for a title's image: at its preferred base, or anywhere else only when the
+/// image has relocations. The Core takes it when the process starts, before the GPU driver and other
+/// DLLs can claim the title's addresses, and maps into it later.
+pub struct Reserved {
+    region: Region,
+    pub at_preferred_base: bool,
+}
+
+impl Reserved {
+    pub fn base(&self) -> u64 {
+        self.region.base()
+    }
+
+    pub fn len(&self) -> usize {
+        self.region.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.region.is_empty()
+    }
+}
+
+/// Reserves the image's address space. Needs only the headers: `Pe::parse` of the file's first
+/// bytes is enough.
+pub fn reserve(pe: &Pe) -> Result<Reserved, Error> {
     let size = pe.size_of_image as usize;
-    let (mut region, at_preferred_base) = match Region::reserve(Some(pe.image_base), size, Owner::TitleImage) {
-        Ok(r) => (r, true),
-        Err(_) if pe.relocatable() => (Region::reserve(None, size, Owner::TitleImage).map_err(os("reserving the image"))?, false),
-        Err(e) => return Err(os("reserving the image at its base")(e)),
-    };
+    match Region::reserve(Some(pe.image_base), size, Owner::TitleImage) {
+        Ok(region) => Ok(Reserved { region, at_preferred_base: true }),
+        Err(_) if pe.relocatable() => {
+            let region = Region::reserve(None, size, Owner::TitleImage).map_err(os("reserving the image"))?;
+            Ok(Reserved { region, at_preferred_base: false })
+        }
+        Err(e) => Err(os("reserving the image at its base")(e)),
+    }
+}
+
+pub fn map(pe: &Pe, file: &[u8], resolver: &dyn Resolver) -> Result<Mapped, Error> {
+    map_in(reserve(pe)?, pe, file, resolver)
+}
+
+/// Maps the image into address space reserved for it by [`reserve`].
+pub fn map_in(reserved: Reserved, pe: &Pe, file: &[u8], resolver: &dyn Resolver) -> Result<Mapped, Error> {
+    let size = pe.size_of_image as usize;
+    let Reserved { mut region, at_preferred_base } = reserved;
+    if region.len() < size {
+        return Err(Error::ImageTooSmall { need: pe.size_of_image, have: region.len() });
+    }
     region.commit(0, size, Protect::ReadWrite).map_err(os("committing the image"))?;
     let base = region.base();
     // SAFETY: the whole region was just committed read-write and nothing else refers to it.
@@ -144,7 +184,11 @@ mod tests {
         assert!(!found.is_null(), "the unwind table is registered");
         assert_eq!(image_base, base);
 
-        let b = map(&pe, &file, &Traps).unwrap();
+        let early = reserve(&pe).unwrap();
+        assert!(!early.at_preferred_base, "the first copy holds the preferred base");
+        let early_base = early.base();
+        let b = map_in(early, &pe, &file, &Traps).unwrap();
+        assert_eq!(b.loaded.base, early_base, "a reservation taken early is where the image maps");
         assert_ne!(b.loaded.base, base, "a second copy moves");
         assert!(!b.at_preferred_base);
         drop(b);

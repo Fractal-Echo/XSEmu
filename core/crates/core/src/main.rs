@@ -7,6 +7,8 @@ mod cli;
 mod inspect;
 #[cfg(any(windows, test))]
 mod keys;
+#[cfg(windows)]
+mod title;
 
 use std::process::ExitCode;
 
@@ -78,6 +80,7 @@ fn main() -> ExitCode {
 
 #[cfg(windows)]
 fn run(opts: cli::RunOptions) -> ExitCode {
+    let _title = opts.game.as_deref().and_then(title::reserve_early);
     app::run(opts)
 }
 
