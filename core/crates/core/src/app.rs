@@ -1,4 +1,5 @@
 //! The Windows main loop: window thread, present thread (this one), sampler thread, control pipe.
+//! With a title, its main thread runs beside them; without one, the harness stands in for it.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use xsemu_gpu::device::Gpu;
 use xsemu_gpu::present::Presenter;
 use xsemu_harness::gpu::GpuWork;
 use xsemu_harness::workload::Workload;
+use xsemu_loader::map::Reserved;
 use xsemu_overlay::{FrameInfo, Input, Overlay};
 use xsemu_settings::{Key, Source, Store};
 use xsemu_shell::pipe::Pipe;
@@ -18,6 +20,7 @@ use xsemu_telemetry::thread::{Role, register_current};
 
 use crate::cli::RunOptions;
 use crate::keys;
+use crate::title::{self, Running};
 
 const MB: u64 = 1 << 20;
 
@@ -27,7 +30,8 @@ struct Keys {
     sample_hz: Key<i64>,
 }
 
-pub fn run(opts: RunOptions) -> ExitCode {
+/// Runs the title whose image range `reserved` holds, or the harness when there is none.
+pub fn run(opts: RunOptions, reserved: Option<Reserved>) -> ExitCode {
     let _me = register_current("present", Role::Present);
     let pipe = match &opts.control_pipe {
         Some(name) => match Pipe::connect(name) {
@@ -45,9 +49,9 @@ pub fn run(opts: RunOptions) -> ExitCode {
             p.send(&line);
         }
     };
-    match main_loop(&opts, pipe.as_ref(), &send) {
-        Ok(reason) => {
-            send(protocol::exit(0, reason, ""));
+    match main_loop(&opts, reserved, pipe.as_ref(), &send) {
+        Ok((reason, code)) => {
+            send(protocol::exit(code, reason, ""));
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -63,7 +67,18 @@ pub fn run(opts: RunOptions) -> ExitCode {
     }
 }
 
-fn main_loop(opts: &RunOptions, pipe: Option<&Pipe>, send: &dyn Fn(String)) -> windows::core::Result<ExitReason> {
+/// The title's place in the loop: the title itself, or the harness standing in for it.
+enum Work {
+    Title(Running),
+    Harness { workload: Workload, gpu: GpuWork },
+}
+
+fn main_loop(
+    opts: &RunOptions,
+    reserved: Option<Reserved>,
+    pipe: Option<&Pipe>,
+    send: &dyn Fn(String),
+) -> windows::core::Result<(ExitReason, i32)> {
     let invalid = |e: xsemu_settings::Error| windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, e.to_string());
     let store = Arc::new(Store::new(crate::all_settings()).map_err(invalid)?);
     if let Some(path) = &opts.settings {
@@ -83,15 +98,11 @@ fn main_loop(opts: &RunOptions, pipe: Option<&Pipe>, send: &dyn Fn(String)) -> w
     let _sampler = Sampler::start(move || Duration::from_secs_f64(1.0 / sample_store.get(sample_hz).clamp(1, 20) as f64))
         .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?;
 
-    let window = Window::open(opts.host_hwnd, "XSEmu Core harness")
-        .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?;
-    send(protocol::hello(
-        std::process::id(),
-        env!("CARGO_PKG_VERSION"),
-        "XSEmu Core harness",
-        "lockhart",
-        opts.host_hwnd.map(|_| window.raw()),
-    ));
+    let game = opts.game.as_deref().zip(reserved);
+    let label = if game.is_some() { "XSEmu Core" } else { "XSEmu Core harness" };
+    let window =
+        Window::open(opts.host_hwnd, label).map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?;
+    send(protocol::hello(std::process::id(), env!("CARGO_PKG_VERSION"), label, "lockhart", opts.host_hwnd.map(|_| window.raw())));
     send(protocol::state(State::Booting));
     send(protocol::settings(store.schema_json(), store.values_json()));
 
@@ -100,8 +111,12 @@ fn main_loop(opts: &RunOptions, pipe: Option<&Pipe>, send: &dyn Fn(String)) -> w
     let mut renderer = xsemu_overlay::d3d12::Renderer::new(&gpu.device)?;
     let mut overlay = Overlay::new(store.clone()).map_err(invalid)?;
     overlay.set_visible(opts.overlay);
-    let mut workload = Workload::new(store.clone()).map_err(invalid)?;
-    let mut gpu_work = GpuWork::new(&gpu.device, &store)?;
+    let mut work = match game {
+        Some((folder, reserved)) => {
+            Work::Title(title::start(folder, reserved).map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?)
+        }
+        None => Work::Harness { workload: Workload::new(store.clone()).map_err(invalid)?, gpu: GpuWork::new(&gpu.device, &store)? },
+    };
     // Declared last so it drops first: its Drop waits for the GPU, so the renderer's and the
     // workload's resources outlive every frame that uses them, on every return path.
     let (w, h) = window.client_size();
@@ -110,9 +125,14 @@ fn main_loop(opts: &RunOptions, pipe: Option<&Pipe>, send: &dyn Fn(String)) -> w
     let mut state = State::Booting;
     let mut last_stats = Instant::now();
     loop {
+        if let Work::Title(t) = &mut work
+            && let Some(code) = t.exited()
+        {
+            return Ok((ExitReason::TitleExit, code as i32));
+        }
         for e in window.events() {
             match e {
-                Event::Closed => return Ok(ExitReason::Stopped),
+                Event::Closed => return Ok((ExitReason::Stopped, 0)),
                 Event::Resized { width, height } => presenter.resize(width, height)?,
                 Event::Key { vk, down } => {
                     if let Some(name) = keys::launcher_shortcut(vk) {
@@ -136,16 +156,18 @@ fn main_loop(opts: &RunOptions, pipe: Option<&Pipe>, send: &dyn Fn(String)) -> w
             }
         }
         if let Some(p) = pipe {
-            let Some(lines) = p.received() else { return Ok(ExitReason::Stopped) };
+            let Some(lines) = p.received() else { return Ok((ExitReason::Stopped, 0)) };
             for line in lines {
                 match protocol::parse(&line) {
                     Ok(Command::Stop) => {
                         send(protocol::state(State::Stopping));
-                        return Ok(ExitReason::Stopped);
+                        return Ok((ExitReason::Stopped, 0));
                     }
                     Ok(Command::Pause) if state != State::Paused => {
                         state = State::Paused;
-                        workload.pause();
+                        if let Work::Harness { workload, .. } = &work {
+                            workload.pause();
+                        }
                         sampler::frames().pause();
                         send(protocol::state(state));
                     }
@@ -175,10 +197,14 @@ fn main_loop(opts: &RunOptions, pipe: Option<&Pipe>, send: &dyn Fn(String)) -> w
         }
 
         let frame_started = Instant::now();
-        workload.frame();
-        gpu_work.update(&store)?;
+        if let Work::Harness { workload, gpu } = &mut work {
+            workload.frame();
+            gpu.update(&store)?;
+        }
         let frame = presenter.begin_frame()?;
-        gpu_work.record(presenter.list(), &frame, &store);
+        if let Work::Harness { gpu, .. } = &work {
+            gpu.record(presenter.list(), &frame, &store);
+        }
         presenter.mark_overlay(&frame);
         let vsync = store.get(keys.vsync);
         if overlay.visible() {
@@ -189,11 +215,14 @@ fn main_loop(opts: &RunOptions, pipe: Option<&Pipe>, send: &dyn Fn(String)) -> w
                 refresh_hz: presenter.refresh_hz(),
                 vsync,
                 tearing: presenter.tearing(),
-                notes: vec![
-                    format!("{} title-like threads", workload.threads()),
-                    format!("{} MB title RAM, {} MB texture VRAM", workload.ram_bytes() as u64 / MB, gpu_work.vram_bytes() / MB),
-                    format!("adapter: {}", gpu.info.name),
-                ],
+                notes: match &work {
+                    Work::Title(t) => vec![format!("title: {}", t.name), format!("adapter: {}", gpu.info.name)],
+                    Work::Harness { workload, gpu: work } => vec![
+                        format!("{} title-like threads", workload.threads()),
+                        format!("{} MB title RAM, {} MB texture VRAM", workload.ram_bytes() as u64 / MB, work.vram_bytes() / MB),
+                        format!("adapter: {}", gpu.info.name),
+                    ],
+                },
             };
             if let Some(out) = overlay.build(frame.width, frame.height, &sampler::latest(), &info) {
                 renderer.paint(presenter.list(), &frame, out)?;

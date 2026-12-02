@@ -5,11 +5,13 @@
 use std::path::PathBuf;
 
 pub const HELP: &str = "\
-XSEmu Core (Phase 1: telemetry, the F3 overlay and a synthetic workload; no titles yet)
+XSEmu Core (in development: runs a title's own code up to the first function the Core lacks)
 
 Usage:
   xsemu-core run [--host-hwnd <hex>] [--control-pipe <name>] [--settings <file>] [--warp] <game folder> [-- args]
-      Starts the harness in place of the title. With --host-hwnd it draws inside that window
+      Runs the title the folder's MicrosoftGame.config starts: its executable mapped, bound and
+      started, its entry point on the title's main thread. A folder with no package runs the
+      harness in its place. With --host-hwnd it draws inside that window
       (the launcher's in-game view); with --control-pipe it speaks the launcher protocol on
       \\\\.\\pipe\\<name>.
   xsemu-core harness [--settings <file>] [--warp] [--overlay]
@@ -29,7 +31,7 @@ Options:
 ";
 
 pub fn version_line() -> String {
-    format!("XSEmu Core {} (phase 1 harness)", env!("CARGO_PKG_VERSION"))
+    format!("XSEmu Core {}", env!("CARGO_PKG_VERSION"))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -39,7 +41,7 @@ pub struct RunOptions {
     pub settings: Option<PathBuf>,
     pub warp: bool,
     pub overlay: bool,
-    /// The game folder the launcher passed. Phase 1 doesn't read it.
+    /// The game folder the launcher passed: the title runs from its package.
     pub game: Option<PathBuf>,
 }
 

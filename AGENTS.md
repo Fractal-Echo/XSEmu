@@ -59,7 +59,7 @@ each changed value in the title's `core-settings.toml` and passes it back with `
 
 | Path | Owns | Tests |
 |---|---|---|
-| `core/crates/core/` | `xsemu-core.exe`: the command line (`cli.rs`), `inspect` (`inspect.rs`: the loader's view of an executable or a game folder, with its import census, where each import is bound and the title's DLLs it loaded; `--map` maps it into the process), the title's image range reserved when `run` starts, before the window, pipe and GPU driver (`title.rs`), the Windows main loop that wires every module (`app.rs`), the launcher's shortcut keys (`keys.rs`), the list of all settings | `cli.rs`, `inspect.rs`, `title.rs`, `keys.rs`, `main.rs` |
+| `core/crates/core/` | `xsemu-core.exe`: the command line (`cli.rs`), `inspect` (`inspect.rs`: the loader's view of an executable or a game folder, with its import census, where each import is bound and the title's DLLs it loaded; `--map` maps it into the process), the title (`title.rs`: its image range reserved when `run` starts, before the window, pipe and GPU driver; then mapped, bound and started, its entry point run on the title's main thread), the Windows main loop that wires every module (`app.rs`), the launcher's shortcut keys (`keys.rs`), the list of all settings | `cli.rs`, `inspect.rs`, `title.rs`, `keys.rs`, `main.rs` |
 | `core/crates/telemetry/` | The telemetry contract: memory owners (`owner.rs`) and the ledger (`ledger.rs`), the tagged global allocator (`alloc.rs`), named threads and roles (`thread.rs`), the frame ring (`frames.rs`), GPU probe and timestamp spans (`gpu.rs`), the sampler thread and `Snapshot` (`sampler.rs`), the bottleneck verdict (`verdict.rs`), platform samplers (`sys/windows.rs`, `sys/linux.rs`) | beside each file |
 | `core/crates/settings/` | The settings schema, the lock-free live store, typed keys, clamping, TOML profiles, the protocol's JSON forms | `lib.rs` |
 | `core/crates/overlay/` | The F3 overlay: panels (`ui.rs`), the frame-time graph's scale (`graph.rs`), input, and its own D3D12 renderer (`d3d12.rs`) | `lib.rs`, `graph.rs` (headless egui) |
@@ -94,8 +94,9 @@ cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D war
 
 On Windows: `cargo build --release -p xsemu-core` gives `core\target\release\xsemu-core.exe`.
 `xsemu-core harness --overlay` opens it in a window of its own; to see it inside the launcher, start
-the launcher with `XSEMU_EMULATOR` set to that exe and play any game with the "XSEmu Core" runner
-(Phase 1 runs the harness, never the game's files).
+the launcher with `XSEMU_EMULATOR` set to that exe and play a game with the "XSEmu Core" runner.
+`run` runs the game's own code until it calls a function the Core lacks, which stops it with that
+function's name; a folder with no `MicrosoftGame.config` runs the harness instead.
 
 ## Build and test
 
