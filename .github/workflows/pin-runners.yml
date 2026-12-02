@@ -5,10 +5,11 @@
 # daily leaves the pin behind between launcher releases, so a person installing the runner gets an
 # older build than upstream has while the card already offers the newer one.
 #
-# scripts/pin_runners.py asks each pinned runner's GitHub repository for its newest release and moves
-# the pin only when that release publishes a digest for the same asset name (or the same name with
-# its version and commit id moved along), a checksum file beside the asset agrees with that digest
-# when there is one, and its tag and asset name are plain strings (both are spliced into C++
+# scripts/pin_runners.py asks each pinned runner's repository (GitHub, or the Gitea or Forgejo its
+# `forge` names, which never gets the token) for its newest release and moves the pin only when that
+# release publishes a digest for the same asset name (or the same name with its version and commit id
+# moved along; on Gitea and Forgejo the release's own checksum file is the digest), a checksum file
+# beside the asset agrees with that digest when there is one, and its tag and asset name are plain strings (both are spliced into C++
 # literals, so a quote or a newline is refused: otherwise an upstream publisher could put code in
 # this repository's next build).
 #

@@ -11,7 +11,8 @@
 class QNetworkAccessManager;
 class QNetworkReply;
 
-// What a runner's own GitHub repository has published past the version installed on this PC: the
+// What a runner's own repository (on GitHub, or on the Gitea or Forgejo forge its spec names) has
+// published past the version installed on this PC: the
 // newest release for a ReleaseAsset runner (its tag and the asset to download) or the newest commit
 // on the default branch for a BuildFromSource one. The compiled pin stays the fresh-install default;
 // this only reports what upstream has, so a person can choose to update. It can also list the recent
@@ -29,13 +30,13 @@ public:
 
     struct Entry {
         Kind kind = Kind::None;
-        QString tag;       // Release: the tag as GitHub writes it ("v0.2.1")
+        QString tag;       // Release: the tag as the forge writes it ("v0.2.1")
         QString commit;    // Commit: the full sha
         QString assetName; // Release: the asset to download
         QString assetUrl;  // Release: its browser_download_url
-        QString sha256;    // Release: lowercase hex of the asset's published digest; empty: none published
+        QString sha256;    // Release: lowercase hex of the asset's published digest; empty: none published (always on Gitea/Forgejo)
         QDateTime publishedAt;
-        bool prerelease = false; // a release GitHub marks as a pre-release (listed, never offered by the check)
+        bool prerelease = false; // a release the forge marks as a pre-release (listed, never offered by the check)
 
         // The version a card shows: the tag, or "commit 1a2b3c4". Empty when there is nothing to
         // install (a release without an asset we know how to take, no commits).
@@ -49,9 +50,9 @@ public:
 
     explicit RunnerUpdate(QObject* parent = nullptr);
 
-    // The REST root: XSEMU_GITHUB_API, else https://api.github.com. Read when a pass starts, so a
-    // test can point it at its own server.
-    static QUrl apiBase();
+    // The REST root of the spec's forge: <forge>/api/v1 for a Gitea or Forgejo, else XSEMU_GITHUB_API,
+    // else https://api.github.com. Read when a pass starts, so a test can point it at its own server.
+    static QUrl apiBase(const RunnerSpec& spec);
     // True when candidate names a newer version than installed: semver order when both parse
     // ("v0.2.1" above "v0.2.0", and a release above its own pre-releases), else numeric components
     // ("v2026.11.28.03" above "v2026.11.27.09"). Equal or incomparable is not newer, so a check can
@@ -77,8 +78,8 @@ public:
     QDateTime versionsFetchedAt(const QString& id) const { return m_versionsAt.value(id); }
     QString versionsError(const QString& id) const { return m_versionsError.value(id); }
     bool versionsFetching(const QString& id) const { return m_fetches.contains(id); }
-    // Ask GitHub for that list: one request for a release runner, two for a source build (tags and
-    // commits). False when one for this runner is running, it has no GitHub repository, or a
+    // Ask its forge for that list: one request for a release runner, two for a source build (tags and
+    // commits). False when one for this runner is running, it has no repository on a forge, or a
     // screenshot fixture is showing instead. versionsChanged(id) follows.
     bool fetchVersions(const RunnerSpec& spec);
 
