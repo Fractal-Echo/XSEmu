@@ -3,6 +3,7 @@ touches the two literals and nothing else."""
 
 import contextlib
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -311,6 +312,114 @@ class VersionedAssetName(unittest.TestCase):
         with mock.patch.object(pin_runners.urllib.request, "urlopen", return_value=answer):
             self.assertIsNone(pin_runners.fetch_text("https://example.invalid/x.sha256"))
 
+
+GITEA = '''    RunnerSpec gf;
+    gf.id = QStringLiteral("forked");
+    gf.forge = QStringLiteral("https://git.example.org");
+    gf.repo = QStringLiteral("github/owner--fork");
+    gf.install = RunnerSpec::Install::ReleaseAsset;
+    gf.releaseTag = QStringLiteral("v1.0.0");
+    gf.assetName = QStringLiteral("fork-1.0.0-win64.zip");
+    gf.assetSha256 = QStringLiteral("0000000000000000000000000000000000000000000000000000000000000000");
+    list << gf;
+
+    RunnerSpec gh;
+    gh.id = QStringLiteral("hosted");
+    gh.repo = QStringLiteral("owner/hosted");
+    gh.install = RunnerSpec::Install::ReleaseAsset;
+    gh.releaseTag = QStringLiteral("v1.0.0");
+    gh.assetName = QStringLiteral("hosted.exe");
+    gh.assetSha256 = QStringLiteral("0000000000000000000000000000000000000000000000000000000000000000");
+    list << gh;
+'''
+
+
+def gitea_release(with_checksum: bool) -> dict:
+    """A release as Gitea and Forgejo write it: assets with a download URL, no digest, no state."""
+    download = "https://git.example.org/github/owner--fork/releases/download/v1.1.0/"
+    assets = [{"id": 1, "name": "fork-1.1.0-win64.zip", "size": 10, "uuid": "u1", "type": "attachment",
+               "browser_download_url": download + "fork-1.1.0-win64.zip"}]
+    if with_checksum:
+        assets.append({"id": 2, "name": "fork-1.1.0-win64.sha256", "size": 90, "uuid": "u2", "type": "attachment",
+                       "browser_download_url": download + "fork-1.1.0-win64.sha256"})
+    return {"id": 7, "tag_name": "v1.1.0", "draft": False, "prerelease": False, "assets": assets}
+
+
+GITHUB_RELEASE = {"tag_name": "v1.1.0", "draft": False,
+                  "assets": [{"name": "hosted.exe", "state": "uploaded", "digest": "sha256:" + "cd" * 32,
+                              "browser_download_url": "https://github.com/owner/hosted/releases/download/v1.1.0/hosted.exe"}]}
+
+
+class Server:
+    """urlopen against a table of URLs, keeping every request it was given."""
+
+    def __init__(self, answers: dict):
+        self.answers = answers
+        self.requests: list = []
+
+    def __call__(self, request, timeout=None):
+        self.requests.append(request)
+        url = request.full_url
+        if url not in self.answers:
+            raise pin_runners.urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        body = self.answers[url]
+        answer = mock.MagicMock()
+        answer.__enter__.return_value.read.side_effect = lambda *size: body.encode("utf-8") if isinstance(body, str) else json.dumps(body).encode("utf-8")
+        return answer
+
+
+class GiteaForge(unittest.TestCase):
+    """A runner whose repository is on a Gitea or Forgejo forge (its `forge`): asked at <forge>/api/v1,
+    never with the GitHub token, and pinned only by the release's own checksum file, since Gitea
+    publishes no digest."""
+
+    LATEST = "https://git.example.org/api/v1/repos/github/owner--fork/releases/latest"
+    CHECKSUM = "https://git.example.org/github/owner--fork/releases/download/v1.1.0/fork-1.1.0-win64.sha256"
+    GITHUB = "https://api.github.com/repos/owner/hosted/releases/latest"
+
+    def run_main(self, answers: dict) -> tuple[str, str, Server]:
+        server = Server(answers)
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d) / "Runner.cpp"
+            source.write_text(GITEA)
+            out = io.StringIO()
+            with mock.patch.object(pin_runners.urllib.request, "urlopen", server), \
+                 mock.patch.dict(pin_runners.os.environ, {"GITHUB_TOKEN": "secret-token"}), contextlib.redirect_stdout(out):
+                pin_runners.main(["--file", str(source), "--write", "--api", "https://api.github.com"])
+            return out.getvalue(), source.read_text(), server
+
+    def test_the_forge_is_read_with_the_pin(self):
+        forked, hosted = pin_runners.read_pins(GITEA)
+        self.assertEqual((forked.forge, forked.repo), ("https://git.example.org", "github/owner--fork"))
+        self.assertEqual(forked.repo_label(), "https://git.example.org/github/owner--fork")
+        self.assertEqual(hosted.forge, "")
+
+    def test_a_release_with_a_checksum_file_moves_the_pin_and_the_token_stays_with_github(self):
+        out, text, server = self.run_main({self.LATEST: gitea_release(True), self.CHECKSUM: "ef" * 32 + "  fork-1.1.0-win64.zip\n",
+                                           self.GITHUB: GITHUB_RELEASE})
+        self.assertIn("bump forked: v1.0.0 -> v1.1.0", out)
+        self.assertIn('gf.assetSha256 = QStringLiteral("' + "ef" * 32 + '");', text)
+        self.assertIn('gf.assetName = QStringLiteral("fork-1.1.0-win64.zip");', text)
+        self.assertIn('gh.assetSha256 = QStringLiteral("' + "cd" * 32 + '");', text)
+        asked = {r.full_url: r for r in server.requests}
+        self.assertIn(self.LATEST, asked)
+        self.assertIn(self.GITHUB, asked)
+        for url, request in asked.items():
+            authorization = request.get_header("Authorization")
+            if url.startswith("https://api.github.com/"):
+                self.assertEqual(authorization, "BEARER secret-token")
+            else:
+                self.assertIsNone(authorization, url)
+
+    def test_a_release_without_a_checksum_file_is_left_unverified(self):
+        out, text, _ = self.run_main({self.LATEST: gitea_release(False), self.GITHUB: GITHUB_RELEASE})
+        self.assertIn("skip forked: v1.1.0 publishes no usable SHA-256 digest", out)
+        self.assertIn('gf.releaseTag = QStringLiteral("v1.0.0");', text)
+
+    def test_a_forge_that_does_not_answer_is_named(self):
+        out, text, _ = self.run_main({self.GITHUB: GITHUB_RELEASE})
+        self.assertIn("skip forked: git.example.org did not answer with a release", out)
+        self.assertEqual(text.count("v1.0.0"), 1)
 
 if __name__ == "__main__":
     unittest.main()

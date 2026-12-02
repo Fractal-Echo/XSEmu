@@ -32,11 +32,11 @@ QString hexDigest(const QJsonValue& value)
     return s.size() == 64 && !s.contains(notHex) ? s : QString();
 }
 
-// The "owner/name" a REST path needs, from the GitHub repository a spec names. Empty for a source
-// that is not on github.com (a feed's local checkout): there is no API to ask about it.
-QString githubRepo(const QString& repo)
+// The "owner/name" a REST path needs, from the repository a spec names on its forge. Empty for a
+// source on no forge (a feed's local checkout): there is no API to ask about it.
+QString repoPath(const RunnerSpec& spec)
 {
-    QString path = repo.trimmed();
+    QString path = spec.repo.trimmed();
     if (path.startsWith(QLatin1String("https://github.com/"), Qt::CaseInsensitive))
         path = path.mid(19);
     else if (path.contains(QLatin1String("://")) || QDir::isAbsolutePath(path))
@@ -45,6 +45,41 @@ QString githubRepo(const QString& repo)
         path.chop(4);
     const QStringList parts = path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
     return parts.size() == 2 ? parts.join(QLatin1Char('/')) : QString();
+}
+
+// One GET of the repository's REST API. GitHub and Gitea/Forgejo name the same resources under
+// /repos/{owner}/{repo}/ and answer in the same shapes as far as a check reads them; they differ in
+// where the API lives (RunnerUpdate::apiBase) and how a page size is asked for.
+QNetworkRequest apiRequest(const RunnerSpec& spec, const QString& endpoint, int count)
+{
+    QUrl url = RunnerUpdate::apiBase(spec);
+    QString path = url.path();
+    if (path.endsWith(QLatin1Char('/')))
+        path.chop(1);
+    url.setPath(path + QStringLiteral("/repos/%1/%2").arg(repoPath(spec), endpoint));
+    const bool github = spec.forge.isEmpty();
+    if (count > 0) {
+        QString query = (github ? QStringLiteral("per_page=%1") : QStringLiteral("limit=%1")).arg(count);
+        if (!github && endpoint == QLatin1String("commits"))
+            query += QStringLiteral("&stat=false&verification=false&files=false"); // the ids and dates only
+        url.setQuery(query);
+    }
+    QNetworkRequest request(url);
+    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("XSEmuLauncher/%1").arg(QStringLiteral(XSEMU_VERSION)));
+    request.setRawHeader("Accept", github ? "application/vnd.github+json" : "application/json");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setTransferTimeout(kTimeoutMs);
+    return request;
+}
+
+// Why an API request was not answered, for the quiet error line.
+QString refusal(const RunnerSpec& spec, int status, const QString& errorString)
+{
+    if (status == 403 || status == 429)
+        return QStringLiteral("%1's rate limit was reached").arg(spec.forgeName());
+    if (status > 0)
+        return QStringLiteral("%1 answered %2").arg(spec.forgeName()).arg(status);
+    return errorString;
 }
 
 QString suffixOf(const QString& name)
@@ -139,7 +174,7 @@ QString readRelease(const QByteArray& body, const RunnerSpec& spec, RunnerUpdate
     QJsonParseError error{};
     const QJsonDocument doc = QJsonDocument::fromJson(body, &error);
     if (error.error != QJsonParseError::NoError || !doc.isObject())
-        return QStringLiteral("GitHub's answer was not a release");
+        return QStringLiteral("%1's answer was not a release").arg(spec.forgeName());
     const QJsonObject release = doc.object();
     const QString tag = release.value(QLatin1String("tag_name")).toString().trimmed();
     if (tag.isEmpty())
@@ -153,7 +188,8 @@ QString readRelease(const QByteArray& body, const RunnerSpec& spec, RunnerUpdate
         return {}; // a release nothing here can take: version() stays empty and no update is offered
     entry->assetName = asset.value(QLatin1String("name")).toString();
     entry->assetUrl = asset.value(QLatin1String("browser_download_url")).toString();
-    // Assets uploaded before GitHub published digests have none: the update is then unverified.
+    // Assets uploaded before GitHub published digests have none, and Gitea and Forgejo publish none:
+    // the update is then unverified.
     entry->sha256 = hexDigest(asset.value(QLatin1String("digest")));
     return {};
 }
@@ -173,11 +209,11 @@ bool readCommitObject(const QJsonObject& object, RunnerUpdate::Entry* entry)
     return true;
 }
 
-QString readCommit(const QByteArray& body, RunnerUpdate::Entry* entry)
+QString readCommit(const QByteArray& body, const RunnerSpec& spec, RunnerUpdate::Entry* entry)
 {
     const QJsonDocument doc = QJsonDocument::fromJson(body);
     if (!doc.isArray())
-        return QStringLiteral("GitHub's answer was not a list of commits");
+        return QStringLiteral("%1's answer was not a list of commits").arg(spec.forgeName());
     entry->kind = RunnerUpdate::Kind::Commit;
     const QJsonArray commits = doc.array();
     if (commits.isEmpty())
@@ -231,7 +267,7 @@ QList<RunnerUpdate::Entry> readReleaseList(const QByteArray& body, const RunnerS
 {
     const QJsonDocument doc = QJsonDocument::fromJson(body);
     if (!doc.isArray()) {
-        *why = QStringLiteral("GitHub's answer was not a list of releases");
+        *why = QStringLiteral("%1's answer was not a list of releases").arg(spec.forgeName());
         return {};
     }
     QList<RunnerUpdate::Entry> out;
@@ -259,11 +295,11 @@ QList<RunnerUpdate::Entry> readReleaseList(const QByteArray& body, const RunnerS
     return out;
 }
 
-QList<RunnerUpdate::Entry> readTagList(const QByteArray& body, QString* why)
+QList<RunnerUpdate::Entry> readTagList(const QByteArray& body, const RunnerSpec& spec, QString* why)
 {
     const QJsonDocument doc = QJsonDocument::fromJson(body);
     if (!doc.isArray()) {
-        *why = QStringLiteral("GitHub's answer was not a list of tags");
+        *why = QStringLiteral("%1's answer was not a list of tags").arg(spec.forgeName());
         return {};
     }
     QList<RunnerUpdate::Entry> out;
@@ -279,11 +315,11 @@ QList<RunnerUpdate::Entry> readTagList(const QByteArray& body, QString* why)
     return out;
 }
 
-QList<RunnerUpdate::Entry> readCommitList(const QByteArray& body, QString* why)
+QList<RunnerUpdate::Entry> readCommitList(const QByteArray& body, const RunnerSpec& spec, QString* why)
 {
     const QJsonDocument doc = QJsonDocument::fromJson(body);
     if (!doc.isArray()) {
-        *why = QStringLiteral("GitHub's answer was not a list of commits");
+        *why = QStringLiteral("%1's answer was not a list of commits").arg(spec.forgeName());
         return {};
     }
     QList<RunnerUpdate::Entry> out;
@@ -347,8 +383,14 @@ RunnerUpdate::RunnerUpdate(QObject* parent)
     load();
 }
 
-QUrl RunnerUpdate::apiBase()
+QUrl RunnerUpdate::apiBase(const RunnerSpec& spec)
 {
+    if (!spec.forge.isEmpty()) {
+        QString forge = spec.forge.trimmed();
+        while (forge.endsWith(QLatin1Char('/')))
+            forge.chop(1);
+        return QUrl(forge + QStringLiteral("/api/v1"));
+    }
     QString base = qEnvironmentVariable("XSEMU_GITHUB_API").trimmed();
     if (base.isEmpty())
         base = QStringLiteral("https://api.github.com");
@@ -419,7 +461,7 @@ bool RunnerUpdate::check(const QList<const RunnerSpec*>& runners)
     QList<const RunnerSpec*> todo;
     QStringList seen;
     for (const RunnerSpec* runner : runners) {
-        if (!runner || runner->shipsWithLauncher() || seen.contains(runner->id) || githubRepo(runner->repo).isEmpty() || !runner->replacedBy.isEmpty())
+        if (!runner || runner->shipsWithLauncher() || seen.contains(runner->id) || repoPath(*runner).isEmpty() || !runner->replacedBy.isEmpty())
             continue;
         if (runner->install != RunnerSpec::Install::ReleaseAsset && runner->install != RunnerSpec::Install::BuildFromSource)
             continue;
@@ -445,21 +487,7 @@ bool RunnerUpdate::check(const QList<const RunnerSpec*>& runners)
 
 void RunnerUpdate::ask(const RunnerSpec& spec, bool release)
 {
-    QUrl url = apiBase();
-    QString path = url.path();
-    if (path.endsWith(QLatin1Char('/')))
-        path.chop(1);
-    const QString repo = githubRepo(spec.repo);
-    url.setPath(path + (release ? QStringLiteral("/repos/%1/releases/latest").arg(repo)
-                               : QStringLiteral("/repos/%1/commits").arg(repo)));
-    if (!release)
-        url.setQuery(QStringLiteral("per_page=1"));
-    QNetworkRequest request(url);
-    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("XSEmuLauncher/%1").arg(QStringLiteral(XSEMU_VERSION)));
-    request.setRawHeader("Accept", "application/vnd.github+json");
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-    request.setTransferTimeout(kTimeoutMs);
-
+    const QNetworkRequest request = release ? apiRequest(spec, QStringLiteral("releases/latest"), 0) : apiRequest(spec, QStringLiteral("commits"), 1);
     const Pending pending{spec.id, spec};
     QNetworkReply* reply = m_net->get(request);
     ++m_outstanding;
@@ -479,19 +507,13 @@ void RunnerUpdate::answer(QNetworkReply* reply, const Pending& pending)
             m_entries.remove(pending.id);
         } else {
             m_anyFailed = true;
-            if (m_firstError.isEmpty()) {
-                if (status == 403 || status == 429)
-                    m_firstError = QStringLiteral("GitHub's rate limit was reached");
-                else if (status > 0)
-                    m_firstError = QStringLiteral("GitHub answered %1").arg(status);
-                else
-                    m_firstError = reply->errorString();
-            }
+            if (m_firstError.isEmpty())
+                m_firstError = refusal(pending.spec, status, reply->errorString());
         }
     } else {
         Entry entry;
         const QString why = pending.spec.install == RunnerSpec::Install::ReleaseAsset ? readRelease(body, pending.spec, &entry)
-                                                                                       : readCommit(body, &entry);
+                                                                                       : readCommit(body, pending.spec, &entry);
         if (!why.isEmpty()) {
             m_anyFailed = true;
             if (m_firstError.isEmpty())
@@ -513,8 +535,7 @@ bool RunnerUpdate::fetchVersions(const RunnerSpec& spec)
     // a runner the user added only ever installs the commit they imported: there is no version to pick
     if (spec.custom || m_simulated || m_fetches.contains(spec.id))
         return false;
-    const QString repo = githubRepo(spec.repo);
-    if (repo.isEmpty())
+    if (repoPath(spec).isEmpty())
         return false;
     ListFetch fetch;
     fetch.spec = spec;
@@ -533,21 +554,10 @@ bool RunnerUpdate::fetchVersions(const RunnerSpec& spec)
 
 void RunnerUpdate::askList(const RunnerSpec& spec, ListKind kind)
 {
-    QUrl url = apiBase();
-    QString path = url.path();
-    if (path.endsWith(QLatin1Char('/')))
-        path.chop(1);
-    const QString repo = githubRepo(spec.repo);
-    const QString endpoint = kind == ListKind::Releases ? QStringLiteral("/repos/%1/releases").arg(repo)
-                             : kind == ListKind::Tags   ? QStringLiteral("/repos/%1/tags").arg(repo)
-                                                        : QStringLiteral("/repos/%1/commits").arg(repo);
-    url.setPath(path + endpoint);
-    url.setQuery(QStringLiteral("per_page=20"));
-    QNetworkRequest request(url);
-    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("XSEmuLauncher/%1").arg(QStringLiteral(XSEMU_VERSION)));
-    request.setRawHeader("Accept", "application/vnd.github+json");
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-    request.setTransferTimeout(kTimeoutMs);
+    const QString endpoint = kind == ListKind::Releases ? QStringLiteral("releases")
+                             : kind == ListKind::Tags   ? QStringLiteral("tags")
+                                                        : QStringLiteral("commits");
+    const QNetworkRequest request = apiRequest(spec, endpoint, 20);
     const QString id = spec.id;
     QNetworkReply* reply = m_net->get(request);
     connect(reply, &QNetworkReply::finished, this, [this, reply, id, kind] { answerList(reply, id, kind); });
@@ -563,25 +573,17 @@ void RunnerUpdate::answerList(QNetworkReply* reply, const QString& id, ListKind 
     const QByteArray body = reply->readAll();
     if (reply->error() != QNetworkReply::NoError || status < 200 || status >= 300) {
         it->failed = true;
-        if (it->error.isEmpty()) {
-            if (status == 403 || status == 429)
-                it->error = QStringLiteral("GitHub's rate limit was reached");
-            else if (status == 404)
-                it->error = QStringLiteral("the repository was not found");
-            else if (status > 0)
-                it->error = QStringLiteral("GitHub answered %1").arg(status);
-            else
-                it->error = reply->errorString();
-        }
+        if (it->error.isEmpty())
+            it->error = status == 404 ? QStringLiteral("the repository was not found") : refusal(it->spec, status, reply->errorString());
     } else {
         QString why;
         QList<Entry> parsed;
         if (kind == ListKind::Releases)
             parsed = readReleaseList(body, it->spec, &why);
         else if (kind == ListKind::Tags)
-            parsed = readTagList(body, &why);
+            parsed = readTagList(body, it->spec, &why);
         else
-            parsed = readCommitList(body, &why);
+            parsed = readCommitList(body, it->spec, &why);
         if (!why.isEmpty()) {
             it->failed = true;
             if (it->error.isEmpty())
