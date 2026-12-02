@@ -10,6 +10,7 @@ use std::io::Read;
 use std::path::Path;
 use std::thread::JoinHandle;
 
+use xsemu_kernel::files;
 use xsemu_kernel::start::Image;
 use xsemu_kernel::title::{self, Exe};
 use xsemu_kernel::{Binder, TitleDlls};
@@ -68,11 +69,19 @@ impl Running {
 }
 
 /// Maps the game folder's executable into `reserved`, binds and starts it, and starts its main
-/// thread at its entry point. Fails before any title code runs when the image can't be mapped or
-/// bound, and afterwards when a DLL it imports from refuses to start, as Windows fails a process
-/// start. The process runs one title, so this succeeds at most once.
-pub fn start(game: &Path, reserved: Reserved) -> Result<Running, String> {
+/// thread at its entry point. Before any of the title's code runs, its file paths are mapped into
+/// `sandbox` (the package read-only), and `confine` confines the process to it: `run` passes
+/// [`files::confine`]; tests, which share their process, pass nothing that changes it.
+/// Fails before any title code runs when the image can't be mapped or bound, and afterwards when a
+/// DLL it imports from refuses to start, as Windows fails a process start. The process runs one
+/// title, so this succeeds at most once.
+pub fn start(game: &Path, reserved: Reserved, sandbox: &Path, confine: fn(&Path) -> Result<(), String>) -> Result<Running, String> {
     let package = Package::open(game).map_err(|e| e.to_string())?;
+    let folder = std::path::absolute(&package.folder).map_err(|e| format!("{}: {e}", package.folder.display()))?;
+    let sandbox = std::path::absolute(sandbox).map_err(|e| format!("{}: {e}", sandbox.display()))?;
+    files::set_sandbox(&folder, &sandbox)?;
+    std::env::set_current_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    confine(&sandbox)?;
     let name = package.exe.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let at = |e: &dyn std::fmt::Display| format!("{name}: {e}");
     let file = std::fs::read(&package.exe).map_err(|e| at(&e))?;
@@ -142,7 +151,8 @@ mod tests {
         std::fs::write(dir.join("MicrosoftGame.config"), r#"<Executable Name="Game.exe"/>"#).unwrap();
 
         let reserved = super::reserve_early(&dir).unwrap();
-        let mut running = super::start(&dir, reserved).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let mut running = super::start(&dir, reserved, &dir.join("sandbox"), |_| Ok(())).unwrap();
         let code = loop {
             match running.exited() {
                 Some(code) => break code,
@@ -150,6 +160,8 @@ mod tests {
             }
         };
         let base = xsemu_kernel::title::get().unwrap().exe().unwrap().base;
+        assert_eq!(std::env::current_dir().unwrap(), dir, "the title starts in its package folder");
+        std::env::set_current_dir(cwd).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(running.name, "Game.exe");
         assert_eq!(code, 0x0707_0707, "the main thread has the executable's TLS");

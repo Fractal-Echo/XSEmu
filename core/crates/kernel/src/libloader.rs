@@ -53,7 +53,7 @@ fn fail<T: Default>(code: u32) -> T {
 }
 
 /// A NUL-terminated UTF-16 string, or `None` for a null pointer.
-fn wide(p: *const u16) -> Option<String> {
+pub(crate) fn wide(p: *const u16) -> Option<String> {
     if p.is_null() {
         return None;
     }
@@ -64,7 +64,7 @@ fn wide(p: *const u16) -> Option<String> {
 }
 
 /// A NUL-terminated string in the ANSI code page, as the `A` functions take module names and paths.
-fn ansi(p: *const u8) -> Option<String> {
+pub(crate) fn ansi(p: *const u8) -> Option<String> {
     if p.is_null() {
         return None;
     }
@@ -244,7 +244,7 @@ extern "system" fn get_proc_address(module: u64, name: *const u8) -> u64 {
     };
     match route {
         Route::Core(a) | Route::Title(a) | Route::Host(a) => a,
-        Route::Missing(_) => fail(ERROR_PROC_NOT_FOUND),
+        Route::Missing(_) | Route::Withheld => fail(ERROR_PROC_NOT_FOUND),
     }
 }
 
@@ -255,7 +255,7 @@ fn forward(to: &str) -> u64 {
     let name = ordinal.map_or(Name::Name(function), Name::Ordinal);
     match t.locked(|| t.binder.route(&file_name(module), name)) {
         Route::Core(a) | Route::Title(a) | Route::Host(a) => a,
-        Route::Missing(_) => fail(ERROR_PROC_NOT_FOUND),
+        Route::Missing(_) | Route::Withheld => fail(ERROR_PROC_NOT_FOUND),
     }
 }
 

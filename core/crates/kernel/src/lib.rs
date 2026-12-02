@@ -19,10 +19,13 @@ pub mod cpus;
 mod dlls;
 mod exports;
 #[cfg(windows)]
+pub mod files;
+#[cfg(windows)]
 pub mod host;
 #[cfg(windows)]
 pub mod libloader;
 mod modules;
+pub mod sandbox;
 #[cfg(windows)]
 pub mod start;
 #[cfg(windows)]
@@ -31,6 +34,7 @@ pub mod threads;
 pub mod title;
 #[cfg(windows)]
 pub mod trap;
+pub mod withheld;
 
 pub use binder::{Binder, HostLookup, MakeTrap, Route, Tally};
 pub use dlls::{Found, TitleDlls};
@@ -40,7 +44,7 @@ pub use modules::{Source, file_name, is_bare_name, shipped_dlls, source};
 /// Every function the Core takes over from the modules a title imports.
 pub fn core_exports() -> Exports {
     #[cfg(windows)]
-    let entries = [libloader::exports(), threads::exports()].concat();
+    let entries = [files::exports(), libloader::exports(), threads::exports()].concat();
     #[cfg(not(windows))]
     let entries: Vec<Export> = Vec::new();
     Exports::new(&entries)
