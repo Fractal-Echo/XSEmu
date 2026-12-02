@@ -1340,6 +1340,76 @@ mod bindless {
         wait_cpu(&f, 1);
     }
 
+    /// A list's root arguments and heaps, set through its methods as a title sets them, become the
+    /// user SGPRs a program's root layout names and `b1`'s resolved tables.
+    #[test]
+    fn root_arguments_bind_through_the_binding_contract() {
+        use crate::xs::binder::Arg;
+        use xsemu_shader::container::native::{HwStage, RootParam, RootType};
+        let Some(d) = title_device() else { return };
+        let b = bindless(&d);
+        let (_rh, resources) = heap(&d, 0, 16, 1);
+        let (_sh, samplers) = heap(&d, 1, 16, 1);
+        let create: unsafe extern "system" fn(*mut c_void, u32, *const u8, usize, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateRootSignature");
+        let signature = |bytes: &[u8]| {
+            let mut out = std::ptr::null_mut();
+            // SAFETY: CreateRootSignature's shape; the blob is kept, not parsed.
+            assert_eq!(unsafe { create(d.as_raw(), 0, bytes.as_ptr(), bytes.len(), &crate::xs::abi::IID_ROOT_SIGNATURE, &mut out) }, S_OK);
+            // SAFETY: the reference it gave.
+            unsafe { Unknown::from_raw(out) }.unwrap()
+        };
+        let (one, two) = (signature(b"DXBC one"), signature(b"DXBC two"));
+        let a = allocator(&d, 0);
+        let l = list(&d, 0, &a);
+        let raw = l.as_raw();
+        let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetComputeRootSignature");
+        let set_heaps: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void) = call(raw, "SetDescriptorHeaps");
+        let set_table: unsafe extern "system" fn(*mut c_void, u32, u64) = call(raw, "SetComputeRootDescriptorTable");
+        let set_constants: unsafe extern "system" fn(*mut c_void, u32, u32, *const u32, u32) = call(raw, "SetComputeRoot32BitConstants");
+        let set_cbv: unsafe extern "system" fn(*mut c_void, u32, u64) = call(raw, "SetComputeRootConstantBufferView");
+        let heaps = [_rh.as_raw(), _sh.as_raw()];
+        // SAFETY: the methods' shapes, with the test's objects.
+        unsafe {
+            set_signature(raw, one.as_raw());
+            set_heaps(raw, 2, heaps.as_ptr());
+            set_table(raw, 0, resources + 2 * 32);
+            set_table(raw, 1, samplers + 3 * 16);
+            set_constants(raw, 2, 2, [11, 12].as_ptr(), 1);
+            set_cbv(raw, 3, 0x1_2345_6780);
+        }
+        let layout = [
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 1, slot: 1 },
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 3, base_register: 0, user_data: 2, slot: 2 },
+            RootParam { root: RootType::Descriptor, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 5, slot: 3 },
+            RootParam { root: RootType::ResourceHeap, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 7, slot: 4 },
+        ];
+        // SAFETY: a live list of ours.
+        let rec = unsafe { crate::xs::list::recorder(raw) }.unwrap();
+        let (user, bound) = rec.bind(true, &layout, HwStage::Cs).unwrap();
+        assert_eq!(user[..8], [(resources + 64) as u32, (samplers + 48) as u32, 0, 11, 12, 0x2345_6780, 1, resources as u32]);
+        assert_eq!(
+            [u64::from(user[0]), u64::from(user[1]), u64::from(user[7])],
+            [resources + 64, samplers + 48, resources],
+            "a table's one dword is its whole address"
+        );
+        assert_eq!(bound.tables[..3], [b.resolve(resources + 64), b.resolve_sampler(samplers + 48), UNRESOLVED]);
+        assert_ne!(bound.tables[0], UNRESOLVED);
+        assert_ne!(bound.tables[1], UNRESOLVED);
+        assert_eq!(bound.uav_offset, b.uav_offset);
+
+        // SAFETY: as above.
+        unsafe { set_signature(raw, one.as_raw()) };
+        assert!(rec.bind(true, &layout, HwStage::Cs).unwrap().1.tables[0] != UNRESOLVED, "the same signature keeps them");
+        // SAFETY: as above.
+        unsafe { set_signature(raw, two.as_raw()) };
+        let mut cleared = true;
+        rec.roots(|r| cleared = r.compute.get(0) == &Arg::Unset && r.resource_heap == resources);
+        assert!(cleared, "another signature drops the arguments, not the heaps");
+        assert_eq!(close(&l), S_OK);
+    }
+
     /// The point where a title's descriptor writes reach the host: an empty submit.
     fn submit(d: &Unknown) {
         super::resources::run(d, super::resources::DIRECT, |_| {});
