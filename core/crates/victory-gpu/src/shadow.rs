@@ -120,8 +120,13 @@ pub(crate) struct Shadow {
     /// of, while anything still holds them (a descriptor slot made before, a
     /// pass's kept range, a list): what is brought up to date or written
     /// through this one is through them too, so whatever reads them reads
-    /// the same bytes ([`Shadow::forward`]).
-    before_me: Mutex<Vec<std::sync::Weak<Shadow>>>,
+    /// the same bytes ([`Shadow::forward`]). Set once, when the window is
+    /// made and before anything else can see it: every refresh asks for it,
+    /// and a lock there was one more lock a draw took on every window.
+    before_me: std::sync::OnceLock<Vec<std::sync::Weak<Shadow>>>,
+    /// With [`grow`]: how many times the cell's window grew before this
+    /// one was made, this one's growth included (for the census line).
+    growths: std::sync::atomic::AtomicU32,
     /// With [`grow`]: a longer window took this one's place ([`TAKEN_OVER`]).
     taken_over: std::sync::atomic::AtomicBool,
 }
@@ -5225,6 +5230,70 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
+/// Of `windows` (bytes, the lowest and highest address asked for, whether
+/// an ask gave no length, growths): their bytes, the bytes from the lowest
+/// to the highest address asked for in each, how many were asked for
+/// without a length, and the most growths of one.
+fn window_sums(windows: impl Iterator<Item = (u64, [u64; 2], bool, u32)>) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    for (bytes, [low, high], unsized_ask, growths) in windows {
+        out[0] += bytes;
+        out[1] += high.saturating_sub(low);
+        out[2] += u64::from(unsized_ask);
+        out[3] = out[3].max(u64::from(growths));
+    }
+    out
+}
+
+/// The memory census's line on windows (`crate::census`, every ten seconds
+/// with `VICTORY_MEMORY_CENSUS=1`, whatever [`grow`] says, so that a run
+/// with it and one without compare): the CPU sides held against what was
+/// asked for in them, the card sides, and how often windows grew and slots
+/// were made again for it ([`GROWN`]). The census's objects line counts
+/// the same CPU sides as "title memory #+#".
+pub(crate) fn log_census(n: u64) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let mb = |b: u64| b >> 20;
+    let (windows, [held, asked, unsized_n, most]) = {
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        // Each copy once: a window may stand under several keys.
+        let mut seen = std::collections::HashSet::new();
+        let rows: Vec<_> = loose
+            .values()
+            .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
+            .map(|s| {
+                let asked = [s.asked[0].load(Ordering::Relaxed), s.asked[1].load(Ordering::Relaxed)];
+                (s.len, asked, s.unsized_asks.load(Ordering::Relaxed) > 0, s.growths.load(Ordering::Relaxed))
+            })
+            .collect();
+        (rows.len(), window_sums(rows.into_iter()))
+    };
+    let (taken, taken_bytes) = {
+        let map = TAKEN_OVER.read().unwrap_or_else(|e| e.into_inner());
+        (map.len(), map.values().map(|s| s.len).sum::<u64>())
+    };
+    let grown = GROWN[0].load(Ordering::Relaxed);
+    let since = grown - LAST.swap(grown, Ordering::Relaxed).min(grown);
+    tracing::info!(
+        n,
+        "memory census, windows (VICTORY_MEMORY_CENSUS=1): {windows} windows of title memory outside buffers hold {} MB \
+         of CPU sides over {} MB asked for (from the lowest to the highest address asked in each; {unsized_n} of them \
+         asked without a length too, which reads on past it); card sides {} MB, in card memory the CPU maps {} MB | \
+         VICTORY_WINDOW_GROW {}: {grown} growths (each a takeover) since the start, {since} since the last line, at \
+         most {most} for one window; {taken} taken over and still held ({} MB); slots made again: {} by the pass over \
+         the heap, {} by draws' tables, {} by the pass for showing another copy",
+        mb(held),
+        mb(asked),
+        mb(WINDOW_CARD_BYTES.load(Ordering::Relaxed)),
+        mb(WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)),
+        if grow() { "on" } else { "off" },
+        mb(taken_bytes),
+        GROWN[1].load(Ordering::Relaxed),
+        GROWN[2].load(Ordering::Relaxed),
+        GROWN[3].load(Ordering::Relaxed),
+    );
+}
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -5558,18 +5627,14 @@ impl Shadow {
         if !grow() {
             return;
         }
-        let before: Vec<Arc<Shadow>> = {
-            let mut before = self.before_me.lock().unwrap_or_else(|e| e.into_inner());
-            if before.is_empty() {
-                return;
-            }
-            before.retain(|w| w.strong_count() > 0);
-            before
-                .iter()
-                .filter_map(std::sync::Weak::upgrade)
-                .filter(|s| crate::host::references(&s.buffer) > 1)
-                .collect()
+        let Some(before) = self.before_me.get() else {
+            return;
         };
+        let before: Vec<Arc<Shadow>> = before
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|s| crate::host::references(&s.buffer) > 1)
+            .collect();
         for shadow in before {
             if let Some((from, bytes)) = overlap(address, len, shadow.start, shadow.len) {
                 f(&shadow, from, bytes);
@@ -5639,7 +5704,8 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
-            before_me: Mutex::default(),
+            before_me: std::sync::OnceLock::new(),
+            growths: Default::default(),
             taken_over: Default::default(),
         }
     }
@@ -8418,7 +8484,16 @@ fn fine() -> bool {
 }
 
 /// Whether a window covers only what was asked for in its 4 MiB cell, and
-/// grows when more is (`VICTORY_WINDOW_GROW=1`; off by default).
+/// grows when more is (`VICTORY_WINDOW_GROW`, through `toggled!`: on unless
+/// exactly `"0"`, which keeps every window its cell and [`reach`] past it,
+/// as before; ZOR-753). Read once, at the first window, and kept for the
+/// run even under `VICTORY_AB`: windows made one way are not found the
+/// other way, so the table of windows cannot change its model halfway.
+///
+/// Every window was 6 MiB, its cell and the reach (run 81: 790 windows,
+/// 4,796 MB of CPU sides in the PC's memory, and 126 of them with a side
+/// on the card, 772 MB), and the windows of neighbouring cells overlap by
+/// the reach.
 ///
 /// A window is the PC's memory, all of it, whatever is read (run
 /// nv-1127-k, RTX 5080: 727 windows, 3,100 MB, all resident; between the
@@ -8428,22 +8503,35 @@ fn fine() -> bool {
 /// it (nv-1127-l: 3,060 MB of windows over 1,746 MB of title memory).
 ///
 /// Here a cell has one window, from the lowest [`GROW_STEP`] asked for to
-/// the highest (for an ask without a length, to the cell's end and
-/// [`reach`] past it, which it reads). An ask past it makes a longer window that takes the place of
-/// the shorter one: [`find`] gives the longer one from then on, the pass
-/// over the heap remakes the slots that show the shorter one
-/// ([`taken_over`]), and until nothing holds the shorter one any more what
-/// is brought up to date or written through the longer one is through it
-/// too ([`Shadow::forward`]).
+/// the highest. An ask without a length (a root view) reads on from its
+/// address, so its window holds what it may read ([`grow_reach`]): a cell
+/// past it, and never further than the cell's window went before, so that
+/// it reads all it read then wherever it begins in the cell. An ask past
+/// the window makes a longer window that takes the place of the shorter
+/// one: [`find`] gives the longer one from then on, the pass over the heap
+/// remakes the slots that show the shorter one ([`taken_over`]), and until
+/// nothing holds the shorter one any more what is brought up to date or
+/// written through the longer one is through it too ([`Shadow::forward`]).
+///
+/// A window that grows grows by at least its length, on the side it grows
+/// to ([`widened`]): asks that walk up a cell a little each frame (an
+/// allocator filling it) made a new window, a full copy and new slots for
+/// each step; now a cell's window grows a few times at most, and each
+/// growth makes the slots that showed the shorter one again once.
 ///
 /// A slot of a draw's table made on the shorter window is made again by
 /// the next draw that reads it (`State::table_entry`), a slot the pass
 /// keeps by the next pass. Until then the two windows are two copies of the
 /// same bytes: what shaders write through one reaches the other a frame
-/// late (copy back, then refresh).
+/// late (copy back, then refresh). No shader is known to write a window
+/// (run 91: "0.0 MB compared in 0 ranges of windows", see
+/// [`window_card_most`]), but nothing stops one: window buffers allow
+/// unordered access, and a write declared on the longer window is declared
+/// on each shorter one still shown ([`Shadow::gpu_writes`]), so the title's
+/// memory gets both.
 pub(crate) fn grow() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_GROW").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::toggled!("VICTORY_WINDOW_GROW"))
 }
 
 /// The steps a growing window's ends lie on: each step it grows by is a new
@@ -8455,21 +8543,51 @@ const GROW_STEP: u64 = TAIL_STEP;
 /// A descriptor slot holds a window's buffer and not the copy: let go while
 /// a slot still showed it, the copy would be brought up to date no more,
 /// and the pass over the heap would not know the slot is to be made again.
-/// (Read by every slot of a draw's table while any is held: a reader's lock.)
+/// (Read only for a buffer whose bit is set in [`TAKEN_OVER_BITS`].)
 static TAKEN_OVER: RwLock<BTreeMap<usize, Arc<Shadow>>> = RwLock::new(BTreeMap::new());
 /// How many there are (asked by every slot the pass over the heap looks at).
 static TAKEN_OVER_N: AtomicU64 = AtomicU64::new(0);
+/// A bit for each buffer in [`TAKEN_OVER`] ([`taken_bit`]), set under its
+/// writer's lock. While any window is taken over, every slot of every
+/// draw's table asks whether it shows one; the bits answer nearly all of
+/// those asks with no lock, where each took the map's reader's lock before.
+static TAKEN_OVER_BITS: [AtomicU64; TAKEN_WORDS] = [const { AtomicU64::new(0) }; TAKEN_WORDS];
+const TAKEN_WORDS: usize = 64;
 
-/// Windows grown since the start, the slots the pass over the heap moved to
-/// the longer window, and the slots of draws' tables the draws moved.
-pub(crate) static GROWN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The word and bit of [`TAKEN_OVER_BITS`] for the host buffer at `raw`.
+fn taken_bit(raw: usize) -> (usize, u64) {
+    let hash = ((raw as u64) >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52;
+    ((hash >> 6) as usize % TAKEN_WORDS, 1 << (hash & 63))
+}
 
-/// Whether `buffer` is a window's that a longer window took the place of.
-pub(crate) fn taken_over(buffer: &ID3D12Resource) -> bool {
-    use windows::core::Interface;
-    grow()
-        && TAKEN_OVER_N.load(Ordering::Relaxed) > 0
-        && TAKEN_OVER.read().unwrap_or_else(|e| e.into_inner()).contains_key(&(buffer.as_raw() as usize))
+/// [`TAKEN_OVER_BITS`] for the buffers `raws`.
+fn taken_bits(raws: impl Iterator<Item = usize>) -> [u64; TAKEN_WORDS] {
+    let mut bits = [0; TAKEN_WORDS];
+    for raw in raws {
+        let (word, bit) = taken_bit(raw);
+        bits[word] |= bit;
+    }
+    bits
+}
+
+/// Windows grown since the start (each a takeover), the slots the pass over
+/// the heap moved to the longer window, the slots of draws' tables the
+/// draws moved, and the slots the pass made again because they showed
+/// another copy than the one it found for them. Shown by the memory
+/// census's windows line ([`log_census`]): if they rise every ten seconds
+/// in play, windows are churning.
+pub(crate) static GROWN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether the host buffer at `raw` (`Interface::as_raw`) is a window's
+/// that a longer window took the place of. By address, so that a slot's
+/// buffer need not be taken (and let go) to ask.
+pub(crate) fn taken_over(raw: usize) -> bool {
+    if !grow() || TAKEN_OVER_N.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let (word, bit) = taken_bit(raw);
+    TAKEN_OVER_BITS[word].load(Ordering::Relaxed) & bit != 0
+        && TAKEN_OVER.read().unwrap_or_else(|e| e.into_inner()).contains_key(&raw)
 }
 
 /// Of what kind host copy `buffer` is (diagnostics, for the heap pass's slots
@@ -8518,6 +8636,12 @@ fn let_go_taken_over() {
             .collect();
         let gone: Vec<Arc<Shadow>> = free.into_iter().filter_map(|key| map.remove(&key)).collect();
         TAKEN_OVER_N.store(map.len() as u64, Ordering::Relaxed);
+        if !gone.is_empty() {
+            // Word by word: a bit of a buffer still there is never cleared.
+            for (word, bits) in TAKEN_OVER_BITS.iter().zip(taken_bits(map.keys().copied())) {
+                word.store(bits, Ordering::Relaxed);
+            }
+        }
         gone
     };
     for shadow in gone {
@@ -8800,18 +8924,60 @@ fn chained<T>(before: &[std::sync::Weak<T>], old: &Arc<T>) -> Vec<std::sync::Wea
     chain
 }
 
-/// Where an ask ending at `end` in `cell` reads to. An ask without a length
-/// reads from its address to its cell's end and `reach` bytes past it, as
-/// its window does without [`grow`] ([`unsized_window`]).
-fn grow_reach(cell: u64, end: u64, unsized_ask: bool, reach: u64) -> u64 {
-    if unsized_ask { end.max(cell + WINDOW + reach) } else { end }
+/// Where an ask of `[address, end)` in `cell` reads to. An ask with a
+/// length reads what it asked for. An ask without a length (a root view)
+/// reads on from its address, as far as the program goes: a mesh's vertex
+/// block, whose streams lie up to 2.4 MB apart ([`reach`]). Its window
+/// without [`grow`] went to the cell's end and `reach` past it
+/// ([`unsized_window`]), so a root view could read from 2 MiB (at the top
+/// of the cell) to 6 MiB (at its bottom) past its address. Here it reads a
+/// cell past its address, and no further than that window went: the same
+/// for every ask in the top half of the cell (the reach's length of it),
+/// and 4 MiB from the others, which holds the longest block seen. Bounded
+/// by the address, not by the cell, so a root view low in the cell no longer
+/// makes its window the whole cell and the reach.
+/// shortcut: a block whose streams reach more than 4 MiB past a root view in
+/// the lower half of a cell reads zeros past that, where it read the next
+/// cell before; none was seen (the longest stream offset is 2.4 MB).
+fn grow_reach(cell: u64, address: u64, end: u64, unsized_ask: bool, reach: u64) -> u64 {
+    if unsized_ask { end.max((address + WINDOW).min(cell + WINDOW + reach)) } else { end }
+}
+
+/// The window (start, end) that takes the place of the cell's window `now`
+/// (start, bytes), made from `[from, to)` ([`grown_extent`]: the ask and
+/// the window it takes in, on [`GROW_STEP`]s): at least twice as long as
+/// `now`, the room added on the side it grows to (above, or below when
+/// it grows only down), and if that side ends at the cell's line below or
+/// at `most` above (the end of the cell's window without [`grow`]), on
+/// the other side up to the same line. A window that grows, grows twice as
+/// long, so a cell's window grows a handful of times at most (256 KiB to
+/// 6 MiB in five), however the asks walk; a window that never grows is
+/// only what was asked for. Never shorter than `[from, to)`: an ask that
+/// runs past `most` is held whole.
+fn widened(from: u64, to: u64, now: Option<(u64, u64)>, cell: u64, most: u64) -> (u64, u64) {
+    let Some((start, len)) = now else {
+        return (from, to);
+    };
+    let short = (2 * len).saturating_sub(to - from);
+    if short == 0 {
+        return (from, to);
+    }
+    let top = most.max(to);
+    if to > start + len {
+        let hi = (to + short).min(top);
+        (from.saturating_sub(short - (hi - to)).max(cell), hi)
+    } else {
+        let lo = from.saturating_sub(short).max(cell);
+        (lo, (to + short - (from - lo)).min(top))
+    }
 }
 
 /// [`loose`] with [`grow`]: the window of the ask's cell, grown first if it
 /// does not hold the ask.
 fn grown(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shadow)) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
-    let reach = grow_reach(cell, end, unsized_ask, reach());
+    let most = cell + WINDOW + reach();
+    let reach = grow_reach(cell, address, end, unsized_ask, reach());
     // The window that begins in the cell, if it holds the ask. Not one of
     // the cell below that reaches this far: `find` would give that one until
     // the cell has a window of its own and this one from then on, and a slot
@@ -8830,18 +8996,24 @@ fn grown(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shadow)) -> O
     // The cell's window now (one at most begins in a cell), which the new
     // one takes in.
     let now = map.range((cell, 0)..(cell + WINDOW, 0)).next().map(|(&key, shadow)| (key, shadow.clone()));
-    let (from, to) = grown_extent(address, reach, now.as_ref().map(|(key, _)| *key));
+    let now_at = now.as_ref().map(|(key, _)| *key);
+    let (from, to) = grown_extent(address, reach, now_at);
+    let (from, to) = widened(from, to, now_at, cell, most);
     let shadow = made_window(from, to - from)?;
     if let Some((key, old)) = now {
         use windows::core::Interface;
         map.remove(&key);
         // A copy, not taken: a thread that got `old` from `find` before
         // this may still bring it up to date, and must forward to them.
-        let before = chained(&old.before_me.lock().unwrap_or_else(|e| e.into_inner()), &old);
-        *shadow.before_me.lock().unwrap_or_else(|e| e.into_inner()) = before;
+        // (Set before the window is in the table: nothing else sees it yet.)
+        let _ = shadow.before_me.set(chained(old.before_me.get().map_or(&[], Vec::as_slice), &old));
+        shadow.growths.store(old.growths.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
         if !old.taken_over.swap(true, Ordering::Relaxed) {
+            let raw = old.buffer.as_raw() as usize;
             let mut taken = TAKEN_OVER.write().unwrap_or_else(|e| e.into_inner());
-            taken.insert(old.buffer.as_raw() as usize, old.clone());
+            taken.insert(raw, old.clone());
+            let (word, bit) = taken_bit(raw);
+            TAKEN_OVER_BITS[word].fetch_or(bit, Ordering::Relaxed);
             TAKEN_OVER_N.store(taken.len() as u64, Ordering::Relaxed);
         }
         shadow.asked[0].fetch_min(old.asked[0].load(Ordering::Relaxed), Ordering::Relaxed);
@@ -9561,9 +9733,9 @@ mod gpu_readonly_tests {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        GROW_STEP, WINDOW, chained, cover, default_card_limits_mb, grid, grow_reach, grown_extent, holder, holding_in,
-        longest_tail, named_window, overlap, reach_of, resolve_card_limits, tail_of, trim, unsized_window,
-        window_of,
+        GROW_STEP, TAKEN_WORDS, WINDOW, chained, cover, default_card_limits_mb, grid, grow_reach, grown_extent, holder,
+        holding_in, longest_tail, named_window, overlap, reach_of, resolve_card_limits, tail_of, taken_bit, taken_bits,
+        trim, unsized_window, widened, window_of, window_sums,
     };
     use std::collections::BTreeMap;
     use std::sync::{Arc, Weak};
@@ -9644,15 +9816,148 @@ mod window_tests {
         let cell = 0xd_1200_0000u64;
         let reach = 2 << 20;
         let ask = cell + 0x3e_0000;
-        let to = grow_reach(cell, ask + 1, true, reach);
+        let to = grow_reach(cell, ask, ask + 1, true, reach);
         assert_eq!(to, cell + WINDOW + reach);
         let (from, end) = grown_extent(ask, to, None);
         let (start, bytes) = unsized_window(ask, reach);
         assert!(from >= start && end == start + bytes, "{from:#x}..{end:#x}");
         // Reach 0: to the cell's end, as before the reach.
-        assert_eq!(grow_reach(cell, ask + 1, true, 0), cell + WINDOW);
+        assert_eq!(grow_reach(cell, ask, ask + 1, true, 0), cell + WINDOW);
         // An ask with a length reads what it asked for.
-        assert_eq!(grow_reach(cell, ask + 0x100, false, reach), ask + 0x100);
+        assert_eq!(grow_reach(cell, ask, ask + 0x100, false, reach), ask + 0x100);
+    }
+
+    /// A root view reads a cell past its address, never past where the
+    /// cell's window went without `grow`, and at least as far as that window
+    /// let a root view at the top of the cell read (the reach).
+    #[test]
+    fn window_grow_a_root_view_reads_a_cell_past_it_up_to_the_old_window() {
+        let cell = 0xd_1200_0000u64;
+        let reach = 2 << 20;
+        let old_end = |ask| {
+            let (start, bytes) = unsized_window(ask, reach);
+            start + bytes
+        };
+        // Low in the cell: 4 MiB past the ask, not the cell and the reach.
+        assert_eq!(grow_reach(cell, cell, cell + 1, true, reach), cell + WINDOW);
+        assert_eq!(grow_reach(cell, cell + 0x10_0000, cell + 0x10_0001, true, reach), cell + 0x50_0000);
+        // In the top half: what the old window held.
+        assert_eq!(grow_reach(cell, cell + 0x30_0000, cell + 0x30_0001, true, reach), cell + WINDOW + reach);
+        for ask in (cell..cell + WINDOW).step_by(0x1_0000) {
+            let to = grow_reach(cell, ask, ask + 1, true, reach);
+            assert!(to <= old_end(ask), "{ask:#x}: {to:#x} past the old window");
+            assert!(to >= ask + reach, "{ask:#x}: {to:#x} short of the reach");
+            assert!(to >= (ask + WINDOW).min(old_end(ask)), "{ask:#x}: {to:#x}");
+        }
+    }
+
+    /// A window that grows doubles, on the side it grows to, and spills to
+    /// the other side when the cell's line or the old window's end stops it.
+    #[test]
+    fn window_grow_widens_by_its_length_on_the_side_it_grows() {
+        let cell = 0xd_1200_0000u64;
+        let most = cell + WINDOW + (2 << 20);
+        let now = Some((cell + 0x10_0000, 0x4_0000));
+        // Never made before: only what was asked.
+        assert_eq!(widened(cell + 0x10_0000, cell + 0x14_0000, None, cell, most), (cell + 0x10_0000, cell + 0x14_0000));
+        // Up by one step: twice as long, above.
+        assert_eq!(widened(cell + 0x10_0000, cell + 0x18_0000, now, cell, most), (cell + 0x10_0000, cell + 0x18_0000));
+        assert_eq!(widened(cell + 0x10_0000, cell + 0x15_0000, now, cell, most), (cell + 0x10_0000, cell + 0x18_0000));
+        // Down by one step: twice as long, below.
+        assert_eq!(widened(cell + 0xc_0000, cell + 0x14_0000, now, cell, most), (cell + 0xc_0000, cell + 0x14_0000));
+        assert_eq!(widened(cell + 0xf_0000, cell + 0x14_0000, now, cell, most), (cell + 0xc_0000, cell + 0x14_0000));
+        // Already more than twice as long: as asked.
+        assert_eq!(widened(cell, cell + 0x40_0000, now, cell, most), (cell, cell + 0x40_0000));
+        // Down, stopped by the cell's line: the rest above.
+        let low = Some((cell + 0x4_0000, 0x10_0000));
+        assert_eq!(widened(cell, cell + 0x14_0000, low, cell, most), (cell, cell + 0x20_0000));
+        // Up, stopped by the old window's end: the rest below.
+        let high = Some((cell + 0x50_0000, 0xc_0000));
+        assert_eq!(widened(cell + 0x50_0000, most, high, cell, most), (cell + 0x48_0000, most));
+        // An ask past the old window's end is held whole, and twice as long
+        // already.
+        let past = most + 0x8_0000;
+        assert_eq!(widened(cell + 0x50_0000, past, high, cell, most), (cell + 0x50_0000, past));
+        let near = Some((cell + 0x58_0000, 0x8_0000));
+        assert_eq!(widened(cell + 0x58_0000, past, near, cell, most), (cell + 0x58_0000, past));
+    }
+
+    /// Asks that walk a cell a step at a time, up, down, without a length,
+    /// or anywhere: the cell's window grows five times at most (256 KiB to
+    /// 6 MiB), each window holds the one before and the ask, and none goes
+    /// past the old window's end.
+    #[test]
+    fn window_grow_converges_in_a_few_growths() {
+        let cell = 0xd_1200_0000u64;
+        let reach = 2 << 20;
+        let most = cell + WINDOW + reach;
+        // (address, length; 0 for none), as `find` is asked.
+        let up: Vec<(u64, u64)> = (0..WINDOW / 0x1_0000).map(|i| (cell + i * 0x1_0000, 0x1_0000)).collect();
+        let down: Vec<(u64, u64)> = up.iter().rev().copied().collect();
+        let roots_up: Vec<(u64, u64)> = (0..WINDOW / 0x1_0000).map(|i| (cell + i * 0x1_0000, 0)).collect();
+        let roots_down: Vec<(u64, u64)> = roots_up.iter().rev().copied().collect();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let anywhere: Vec<(u64, u64)> = (0..4000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let at = cell + (seed >> 8) % WINDOW;
+                let len = if seed & 3 == 0 { 0 } else { 0x100 + (seed >> 40) % 0x4_0000 };
+                (at, len.min(cell + WINDOW - at))
+            })
+            .collect();
+        for (name, asks) in [("up", &up), ("down", &down), ("roots up", &roots_up), ("roots down", &roots_down), ("anywhere", &anywhere)] {
+            let mut map: BTreeMap<(u64, u64), ()> = BTreeMap::new();
+            let mut growths = 0;
+            for &(address, len) in asks.iter() {
+                let unsized_ask = len <= 1;
+                let end = address + len.max(1);
+                let to = grow_reach(cell, address, end, unsized_ask, reach);
+                if holding_in(&map, cell, address, to).is_some() {
+                    continue;
+                }
+                let now = map.keys().next().copied();
+                let (from, end) = grown_extent(address, to, now);
+                let (from, end) = widened(from, end, now, cell, most);
+                assert!(from <= address && end >= to, "{name}: the window holds the ask");
+                assert!(from >= cell && end <= most, "{name}: {from:#x}..{end:#x} past the old window");
+                if let Some((start, bytes)) = now {
+                    assert!(from <= start && end >= start + bytes, "{name}: the window holds the one before");
+                    growths += 1;
+                    map.clear();
+                }
+                map.insert((from, end - from), ());
+            }
+            assert!(growths <= 5, "{name}: {growths} growths");
+        }
+    }
+
+    #[test]
+    fn window_grow_taken_bits_hold_every_buffer_taken_over() {
+        let raws: Vec<usize> = (0..300).map(|i| 0x1f2_3400_0000 + i * 0x1a0).collect();
+        let bits = taken_bits(raws.iter().copied());
+        for &raw in &raws {
+            let (word, bit) = taken_bit(raw);
+            assert!(word < TAKEN_WORDS);
+            assert_ne!(bits[word] & bit, 0, "{raw:#x}");
+        }
+        // Few enough that most other buffers are told no with no lock.
+        let set: u32 = bits.iter().map(|w| w.count_ones()).sum();
+        assert!((200..=300).contains(&set), "{set} bits");
+        assert_eq!(taken_bits(std::iter::empty()), [0; TAKEN_WORDS]);
+    }
+
+    #[test]
+    fn window_grow_census_sums_held_and_asked() {
+        let none = [u64::MAX, 0];
+        let rows = [
+            (6 << 20, [0x1000, 0x2_1000], true, 0),
+            (0x4_0000, [0x10_0000, 0x10_0100], false, 3),
+            (0x4_0000, none, false, 1),
+        ];
+        assert_eq!(window_sums(rows.into_iter()), [(6 << 20) + 0x8_0000, 0x2_0100, 1, 3]);
+        assert_eq!(window_sums(std::iter::empty()), [0; 4]);
     }
 
     #[test]

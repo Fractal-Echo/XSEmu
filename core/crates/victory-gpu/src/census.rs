@@ -647,6 +647,7 @@ mod live {
             mb(placed_bytes),
             if counted.is_empty() { "none".to_owned() } else { counted.join(", ") }
         );
+        crate::shadow::log_census(n);
         let Some([own, shared]) = crate::host::host().and_then(|h| h.video_memory_groups()) else {
             return;
         };
