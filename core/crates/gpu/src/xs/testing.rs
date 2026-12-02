@@ -1677,3 +1677,112 @@ mod device_family {
         assert_eq!(count, 0);
     }
 }
+
+/// The DXGI chain a title walks from its device: device → IDXGIDevice → adapter → output, and
+/// back up through `GetParent`.
+mod dxgi {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_DESC};
+    use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_DESC1, DXGI_OUTPUT_DESC};
+
+    use super::*;
+    use crate::xs::abi::{IID_DEVICE, IID_DXGI_ADAPTER, IID_DXGI_DEVICE, IID_DXGI_DEVICE2, IID_DXGI_FACTORY1, IID_DXGI_OUTPUT};
+    use crate::xs::com::{DXGI_ERROR_NOT_FOUND, E_NOINTERFACE};
+    use crate::xs::dxgi::{ADAPTER_NAME, HEIGHT, TITLE_MEMORY, WIDTH};
+
+    type Query = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> Hresult;
+    type Out = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult;
+    type Indexed = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> Hresult;
+
+    fn query(o: &Unknown, iid: &Guid) -> (Hresult, *mut c_void) {
+        let f: Query = call(o.as_raw(), "QueryInterface");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: QueryInterface's shape.
+        (unsafe { f(o.as_raw(), iid, &mut out) }, out)
+    }
+
+    #[test]
+    fn a_title_walks_from_its_device_to_the_display() {
+        let Some(d) = title_device() else { return };
+        let (hr, raw) = query(&d, &IID_DXGI_DEVICE);
+        let dxgi = take(hr, raw);
+        let (hr, again) = query(&d, &IID_DXGI_DEVICE2);
+        assert_eq!(again, take(hr, again).as_raw());
+        assert_eq!(again, dxgi.as_raw(), "one DXGI view per device");
+        let (hr, back) = query(&dxgi, &IID_DEVICE);
+        assert_eq!(take(hr, back).as_raw(), d.as_raw(), "the DXGI view gives the device back");
+
+        let get_adapter: Out = call(dxgi.as_raw(), "GetAdapter");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: GetAdapter's shape.
+        let adapter = take(unsafe { get_adapter(dxgi.as_raw(), &mut out) }, out);
+        let desc: unsafe extern "system" fn(*mut c_void, *mut DXGI_ADAPTER_DESC1) -> Hresult = call(adapter.as_raw(), "GetDesc1");
+        let mut a = DXGI_ADAPTER_DESC1::default();
+        // SAFETY: GetDesc1's shape.
+        assert_eq!(unsafe { desc(adapter.as_raw(), &mut a) }, S_OK);
+        let name = String::from_utf16_lossy(&a.Description);
+        assert_eq!(name.trim_end_matches('\0'), ADAPTER_NAME);
+        assert_eq!((a.VendorId, a.DedicatedVideoMemory, a.SharedSystemMemory as u64), (0x1002, 0, TITLE_MEMORY));
+
+        let enum_outputs: Indexed = call(adapter.as_raw(), "EnumOutputs");
+        // SAFETY: EnumOutputs's shape.
+        let output = take(unsafe { enum_outputs(adapter.as_raw(), 0, &mut out) }, out);
+        // SAFETY: as above, for an output that isn't there.
+        assert_eq!(unsafe { enum_outputs(adapter.as_raw(), 1, &mut out) }, DXGI_ERROR_NOT_FOUND);
+        assert!(out.is_null());
+        let (hr, same) = query(&output, &IID_DXGI_OUTPUT);
+        assert_eq!(take(hr, same).as_raw(), output.as_raw());
+
+        let get_desc: unsafe extern "system" fn(*mut c_void, *mut DXGI_OUTPUT_DESC) -> Hresult = call(output.as_raw(), "GetDesc");
+        let mut o = DXGI_OUTPUT_DESC::default();
+        // SAFETY: GetDesc's shape.
+        assert_eq!(unsafe { get_desc(output.as_raw(), &mut o) }, S_OK);
+        assert_eq!((o.DesktopCoordinates.right, o.DesktopCoordinates.bottom), (WIDTH as i32, HEIGHT as i32));
+        type Modes = unsafe extern "system" fn(*mut c_void, i32, u32, *mut u32, *mut DXGI_MODE_DESC) -> Hresult;
+        let modes: Modes = call(output.as_raw(), "GetDisplayModeList");
+        let mut count = 0;
+        // SAFETY: GetDisplayModeList's shape, asking for the count.
+        assert_eq!(unsafe { modes(output.as_raw(), DXGI_FORMAT_B8G8R8A8_UNORM.0, 0, &mut count, std::ptr::null_mut()) }, S_OK);
+        assert_eq!(count, 1);
+        let mut mode = DXGI_MODE_DESC::default();
+        // SAFETY: as above, with room for one mode.
+        assert_eq!(unsafe { modes(output.as_raw(), DXGI_FORMAT_B8G8R8A8_UNORM.0, 0, &mut count, &mut mode) }, S_OK);
+        assert_eq!((mode.Width, mode.Height, mode.RefreshRate.Numerator, mode.Format), (WIDTH, HEIGHT, 60, DXGI_FORMAT_B8G8R8A8_UNORM));
+
+        let parent: Query = call(output.as_raw(), "GetParent");
+        // SAFETY: GetParent's shape.
+        assert_eq!(take(unsafe { parent(output.as_raw(), &IID_DXGI_ADAPTER, &mut out) }, out).as_raw(), adapter.as_raw());
+        let parent: Query = call(adapter.as_raw(), "GetParent");
+        // SAFETY: as above.
+        let factory = take(unsafe { parent(adapter.as_raw(), &IID_DXGI_FACTORY1, &mut out) }, out);
+        let enum_adapters: Indexed = call(factory.as_raw(), "EnumAdapters1");
+        // SAFETY: EnumAdapters1's shape.
+        assert_eq!(take(unsafe { enum_adapters(factory.as_raw(), 0, &mut out) }, out).as_raw(), adapter.as_raw());
+        // SAFETY: as above.
+        assert_eq!(unsafe { parent(adapter.as_raw(), &IID_DEVICE, &mut out) }, E_NOINTERFACE);
+    }
+
+    #[test]
+    fn the_dxgi_device_answers_its_own_queries() {
+        let Some(d) = title_device() else { return };
+        let (hr, raw) = query(&d, &IID_DXGI_DEVICE);
+        let dxgi = take(hr, raw);
+        let set: unsafe extern "system" fn(*mut c_void, u32) -> Hresult = call(dxgi.as_raw(), "SetMaximumFrameLatency");
+        let get: unsafe extern "system" fn(*mut c_void, *mut u32) -> Hresult = call(dxgi.as_raw(), "GetMaximumFrameLatency");
+        let mut latency = 0;
+        // SAFETY: the methods' shapes.
+        unsafe {
+            assert_eq!(set(dxgi.as_raw(), 2), S_OK);
+            assert_eq!(get(dxgi.as_raw(), &mut latency), S_OK);
+        }
+        assert_eq!(latency, 2);
+        // SAFETY: as above.
+        unsafe { set(dxgi.as_raw(), 0) };
+        let residency: unsafe extern "system" fn(*mut c_void, *const *mut c_void, *mut u32, u32) -> Hresult =
+            call(dxgi.as_raw(), "QueryResourceResidency");
+        let mut status = [0u32; 2];
+        let objects = [std::ptr::null_mut(); 2];
+        // SAFETY: the method's shape, with two entries.
+        assert_eq!(unsafe { residency(dxgi.as_raw(), objects.as_ptr(), status.as_mut_ptr(), 2) }, S_OK);
+        assert_eq!(status, [1, 1]);
+    }
+}
