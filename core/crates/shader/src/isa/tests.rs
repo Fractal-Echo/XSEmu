@@ -230,7 +230,11 @@ fn vop3_forms(op: Op) -> Vec<Inst> {
     for (i, s) in SRCS.iter().take(n).enumerate() {
         src[i] = Some(*s);
     }
-    let (vdst, sdst) = if op.format() == Format::Vopc { (106, Some(Operand::VccLo)) } else { (200, None) };
+    let (vdst, sdst) = match op.format() {
+        Format::Vopc if op.name().starts_with("v_cmpx") => (106, Some(Operand::ExecLo)),
+        Format::Vopc => (106, Some(Operand::VccLo)),
+        _ => (200, None),
+    };
     let mut v = Valu { vdst, sdst, src, clamp: true, omod: 2, neg: 0b101 & ((1 << n) - 1), ..Valu::default() };
     if op.vop3b() {
         v.sdst = Some(Operand::Sgpr(100));
@@ -318,6 +322,18 @@ fn known_words_decode_to_their_instructions() {
     assert_eq!(exp.fields, Fields::Exp(Exp { enable: 0xF, target: 0, compr: false, done: true, valid_mask: true, src: [0; 4] }));
     let lit = one(&[0x7E00_02FF, 0x3F80_0000]);
     assert_eq!((lit.op, lit.words), (Op::VMovB32, 2));
+    // Three sources, the third in the second word's top field.
+    let pk = one(&[0xD55E_00FF, 0x040E_0501]);
+    assert_eq!((pk.op, pk.words), (Op::VCvtPkU8F32, 2));
+    let Fields::Valu(v) = &pk.fields else { panic!() };
+    assert_eq!(v.src, [Some(Operand::Vgpr(1)), Some(Operand::Vgpr(2)), Some(Operand::Vgpr(3))]);
+    assert_eq!(pk.encode(), vec![0xD55E_00FF, 0x040E_0501]);
+    // A VOP3 CMPX writes EXEC, whatever its destination field holds.
+    let cmpx = one(&[0xD498_0000, 0x0001_0300]);
+    assert_eq!(cmpx.op, Op::VCmpxClassF32);
+    let Fields::Valu(v) = &cmpx.fields else { panic!() };
+    assert_eq!(v.sdst, Some(Operand::ExecLo));
+    assert_eq!(cmpx.encode(), vec![0xD498_0000, 0x0001_0300]);
 }
 
 #[test]
