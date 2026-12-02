@@ -705,7 +705,7 @@ fn integer(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<bool> {
         }
         "v_min3_i32" | "v_max3_i32" | "v_min3_u32" | "v_max3_u32" => {
             let (a, b, c) = three(cx)?;
-            let code = minmax(&name.replace('3', ""));
+            let code = minmax(&name.replacen('3', "", 1));
             let t = binary_i(cx, code, a, b);
             binary_i(cx, code, t, c)
         }

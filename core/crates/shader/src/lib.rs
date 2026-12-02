@@ -18,6 +18,8 @@ pub mod container;
 pub mod dxil;
 pub mod ir;
 pub mod isa;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod translate;
 
 use std::fmt;
