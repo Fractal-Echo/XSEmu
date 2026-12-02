@@ -36,7 +36,7 @@ use crate::dxil::{Attr, BinOp, BlockId, Builder, CastOp, Class, Const, Entry, Ki
 use crate::ir::cfg::CfgError;
 use crate::ir::halves::cross_half;
 use crate::ir::{Cond, Program, Term};
-use crate::isa::{Fields, Inst, Op, Operand};
+use crate::isa::{Fields, Format, Inst, Op, Operand};
 
 /// Why a program wasn't translated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -517,23 +517,32 @@ impl<'m, 'p> Ctx<'m, 'p> {
             Fields::Sop2 { .. } | Fields::Sop1 { .. } | Fields::Sopk { .. } | Fields::Sopc { .. } => scalar::lower(self, inst),
             Fields::Sopp { .. } => self.sopp(inst.op),
             Fields::Smem(s) => memory::smem(self, inst.op, s),
-            Fields::Valu(v) if self.layout == Layout::Pairs && !vector::once(inst.op) => {
-                self.deferred = Some(Vec::new());
-                for sub in 0..2 {
-                    self.sub = sub;
-                    self.active = None;
-                    vector::lower(self, inst.op, v)?;
-                }
-                self.sub = 0;
-                self.active = None;
-                for (slot, v) in self.deferred.take().unwrap_or_default() {
-                    self.set(slot, v);
-                }
-                Ok(())
-            }
+            Fields::Valu(v) if !vector::once(inst.op) => self.per_lane(|cx| vector::lower(cx, inst.op, v)),
             Fields::Valu(v) => vector::lower(self, inst.op, v),
+            Fields::Buf(b) if inst.op.format() == Format::Mubuf => self.per_lane(|cx| memory::buffer(cx, inst.op, b)),
+            Fields::Flat(f) if inst.op.format() == Format::Global => self.per_lane(|cx| memory::global(cx, inst.op, f)),
             _ => Err(Refusal::Op(inst.op)),
         }
+    }
+
+    /// Lowers a per-lane instruction: in pairs once for each of the thread's two console lanes, its writes held until
+    /// both have read their sources.
+    fn per_lane(&mut self, mut lower: impl FnMut(&mut Self) -> Result<()>) -> Result<()> {
+        if self.layout != Layout::Pairs {
+            return lower(self);
+        }
+        self.deferred = Some(Vec::new());
+        for sub in 0..2 {
+            self.sub = sub;
+            self.active = None;
+            lower(self)?;
+        }
+        self.sub = 0;
+        self.active = None;
+        for (slot, v) in self.deferred.take().unwrap_or_default() {
+            self.set(slot, v);
+        }
+        Ok(())
     }
 
     /// Program control: branches are the block's terminator, waits and hints have nothing to do on the host.

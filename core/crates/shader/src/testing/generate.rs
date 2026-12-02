@@ -51,6 +51,8 @@ const DEPTH: usize = 2;
 /// The two ranges' addresses (`s[44:45]`, `s[46:47]`) and a V# over the first (`s[48:51]`).
 const ADDRESSES: u8 = 44;
 const VSHARP: u8 = 48;
+/// Vector load addresses: an offset, an index and the offset after it (past the loop counters, `v13` and up).
+const ADDRESS_VGPR: u8 = 16;
 
 /// A program whose operations never reach across a wave64's halves.
 pub fn lane_local(seed: u64, wave: Wave, threads: u32) -> Case {
@@ -296,7 +298,7 @@ impl Gen {
         self.a.sop1("s_mov_b32", Sgpr(VSHARP), Literal(super::RANGE_PAGE as u32));
         self.a.sop1("s_mov_b32", Sgpr(VSHARP + 1), Literal((super::RANGE_PAGE >> 32) as u32 | stride << 16));
         self.a.sop1("s_mov_b32", Sgpr(VSHARP + 2), Literal(self.r.below(80) as u32));
-        self.a.sop1("s_mov_b32", Sgpr(VSHARP + 3), Int(0));
+        self.a.sop1("s_mov_b32", Sgpr(VSHARP + 3), Literal((self.r.below(4) as u32) << 28));
         self.a.sop1("s_mov_b32", Sgpr(18), Sgpr(5));
         self.a.sop1("s_mov_b32", Sgpr(19), Sgpr(6));
         self.a.sopc("s_cmp_lt_u32", Sgpr(5), Sgpr(6));
@@ -318,6 +320,37 @@ impl Gen {
         } else {
             let base = ADDRESSES + 2 * self.r.below(2) as u8;
             self.a.smem(&format!("s_load_{name}"), dst, base, offset, soffset);
+        }
+    }
+
+    /// A vector load into the integer pool: through the V#, by an index or an offset from a pool register, or from one
+    /// of the two ranges at a pool register's offset.
+    fn vector_load(&mut self) {
+        let (name, d) = match self.r.below(3) {
+            0 => ("dword", self.int()),
+            1 => ("dwordx2", self.r.pick(&INTS[..7])),
+            _ => ("dwordx4", self.r.pick(&INTS[..5])),
+        };
+        let x = self.int();
+        self.a.v("v_and_b32", ADDRESS_VGPR, &[Literal(0x1FC), Vgpr(x)]);
+        self.a.v("v_and_b32", ADDRESS_VGPR + 1, &[Int(31), Vgpr(x)]);
+        if self.r.chance(60) {
+            let (idxen, offen) = match self.r.below(3) {
+                0 => (true, false),
+                1 => (false, true),
+                _ => (true, true),
+            };
+            let vaddr = if idxen { ADDRESS_VGPR + 1 } else { ADDRESS_VGPR };
+            if idxen && offen {
+                self.a.v("v_and_b32", ADDRESS_VGPR + 2, &[Int(12), Vgpr(x)]);
+            }
+            let soffset = if self.r.chance(30) { Sgpr(self.scalar()) } else { Null };
+            let offset = 4 * self.r.below(8) as u16;
+            self.a.buffer(&format!("buffer_load_{name}"), d, vaddr, VSHARP, soffset, offset, idxen, offen);
+        } else {
+            let base = ADDRESSES + 2 * self.r.below(2) as u8;
+            let offset = 4 * (self.r.below(24) as i16 - 8);
+            self.a.global(&format!("global_load_{name}"), d, ADDRESS_VGPR, Some(Sgpr(base)), offset);
         }
     }
 
@@ -475,7 +508,8 @@ impl Gen {
                 self.a.v(name, e, &[a, Vgpr(b)]);
             }
             8 => self.scalar_op(),
-            9 => self.load(),
+            9 if self.r.chance(50) => self.load(),
+            9 => self.vector_load(),
             10 | 11 if depth < DEPTH => self.region(depth),
             12 if depth < DEPTH => self.region(depth),
             13 => self.lane_op(),
