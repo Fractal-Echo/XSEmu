@@ -60,6 +60,16 @@ unsafe extern "system" {
     fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
     fn GetDiskFreeSpaceExW(dir: *const u16, available: *mut u64, total: *mut u64, free: *mut u64) -> i32;
     fn SetFileInformationByHandle(file: isize, class: u32, info: *const c_void, size: u32) -> i32;
+    fn DeviceIoControl(
+        device: isize,
+        code: u32,
+        input: *const c_void,
+        input_len: u32,
+        output: *mut c_void,
+        output_len: u32,
+        returned: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
     fn SetLastError(code: u32);
     fn GetCurrentProcess() -> isize;
     fn CloseHandle(handle: isize) -> i32;
@@ -87,7 +97,7 @@ unsafe extern "system" {
 
 /// The families and names these functions take over.
 pub fn exports() -> Vec<Export> {
-    let win32: [(&'static str, u64); 15] = [
+    let win32: [(&'static str, u64); 16] = [
         ("CreateFileW", create_file_w as *const () as u64),
         ("CreateFile2", create_file_2 as *const () as u64),
         ("DeleteFileW", delete_file_w as *const () as u64),
@@ -103,6 +113,7 @@ pub fn exports() -> Vec<Export> {
         ("GetTempPathW", get_temp_path_w as *const () as u64),
         ("GetTempPath2W", get_temp_path_w as *const () as u64),
         ("SetFileInformationByHandle", set_file_information_by_handle as *const () as u64),
+        ("DeviceIoControl", device_io_control as *const () as u64),
     ];
     let ucrt: [(&'static str, u64); 4] = [
         ("fopen", fopen as *const () as u64),
@@ -213,15 +224,38 @@ fn host_path(path: Option<String>, used: Use) -> Result<(Vec<u16>, Place), u32> 
         return Err(ERROR_ACCESS_DENIED);
     };
     let place = sandbox.place(&full);
-    let mapped = match &place {
+    let (mapped, base) = match &place {
         Place::Writable(p) => {
             drive_folder(sandbox, p);
-            p
+            (p, sandbox.root())
         }
-        Place::ReadOnly(p) if used == Use::Read => p,
+        Place::ReadOnly(p) if used == Use::Read => (p, sandbox.package()),
         Place::ReadOnly(_) | Place::Denied => return Err(ERROR_ACCESS_DENIED),
     };
+    if crosses_link(base, mapped) {
+        return Err(ERROR_ACCESS_DENIED);
+    }
     Ok((to_wide(mapped), place))
+}
+
+/// Whether a folder or file on the way from `base` down to `mapped` is a junction or link, which
+/// would lead outside the package or the sandbox. The title can't make one (the reparse-point
+/// controls are refused, link creation is withheld), so the ones it could meet are the PC's own.
+fn crosses_link(base: &str, mapped: &str) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let Some(rest) = mapped.get(base.len()..) else { return true };
+    let mut at = base.to_owned();
+    for part in rest.split('\\').filter(|p| !p.is_empty()) {
+        at.push('\\');
+        at.push_str(part);
+        // SAFETY: a NUL-terminated path.
+        match unsafe { GetFileAttributesW(to_wide(&at).as_ptr()) } {
+            INVALID_FILE_ATTRIBUTES => return false,
+            a if a & FILE_ATTRIBUTE_REPARSE_POINT != 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Makes the sandbox's folder for the drive `mapped` is on, once.
@@ -368,6 +402,26 @@ extern "system" fn get_temp_path_w(len: u32, buffer: *mut u16) -> u32 {
     // SAFETY: the title's buffer holds `len` >= `temp.len()` code units.
     unsafe { std::ptr::copy_nonoverlapping(temp.as_ptr(), buffer, temp.len()) };
     temp.len() as u32 - 1
+}
+
+/// The host's, except making a junction or link, which could lead outside the sandbox.
+extern "system" fn device_io_control(
+    device: isize,
+    code: u32,
+    input: *const c_void,
+    input_len: u32,
+    output: *mut c_void,
+    output_len: u32,
+    returned: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00a4;
+    const FSCTL_SET_REPARSE_POINT_EX: u32 = 0x0009_040c;
+    if matches!(code, FSCTL_SET_REPARSE_POINT | FSCTL_SET_REPARSE_POINT_EX) {
+        return fail_with(ERROR_ACCESS_DENIED, 0);
+    }
+    // SAFETY: the title's arguments, unchanged.
+    unsafe { DeviceIoControl(device, code, input, input_len, output, output_len, returned, overlapped) }
 }
 
 /// Renames by handle take a path too: an absolute one is mapped, one relative to another handle
@@ -543,6 +597,25 @@ mod tests {
         assert_eq!(wstat64(w(r"G:\data.txt").as_ptr(), stat.as_mut_ptr().cast()), 0);
         assert_eq!(remove(c"G:\\data.txt".as_ptr().cast()), -1);
         assert!(package.join("data.txt").exists());
+
+        let null = std::ptr::null_mut();
+        assert_eq!((device_io_control(0, 0x0009_00a4, null, 0, null, 0, null.cast(), null), last_error()), (0, ERROR_ACCESS_DENIED));
+        // A junction the PC put in the package leads nowhere for the title.
+        std::fs::create_dir_all(dir.join("outside")).unwrap();
+        std::fs::write(dir.join(r"outside\secret.txt"), b"x").unwrap();
+        let junction = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(package.join("linked"))
+            .arg(dir.join("outside"))
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if junction && package.join(r"linked\secret.txt").exists() {
+            let h = create_file_w(w(r"G:\linked\secret.txt").as_ptr(), 0x8000_0000, 1, std::ptr::null(), OPEN_EXISTING, 0, 0);
+            assert_eq!((h, last_error()), (INVALID_HANDLE, ERROR_ACCESS_DENIED), "no reading through a junction");
+            assert_eq!(get_file_attributes_w(w(r"G:\linked").as_ptr()), INVALID_FILE_ATTRIBUTES);
+        } else {
+            println!("SKIPPED: no junction could be made here");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

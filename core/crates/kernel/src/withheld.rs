@@ -125,6 +125,8 @@ const WIN32: &[&str] = &[
     "SHCreateDirectoryEx",
     "PrivCopyFileEx",
     "OpenEncryptedFileRaw",
+    // Looking functions up past the Core's loader would reach the withheld ones.
+    "GetProcAddressForCaller",
 ];
 
 /// ntdll's file, registry and process functions, as `Nt` names; their `Zw` twins are withheld too.
@@ -157,6 +159,19 @@ const NT: &[&str] = &[
     "NtCreateThreadEx",
     "RtlCreateUserProcess",
     "RtlCreateUserProcessEx",
+    "NtFsControlFile",
+    "NtDeviceIoControlFile",
+    // ntdll's own loader: finding functions past the Core's `GetProcAddress`.
+    "LdrGetProcedureAddress",
+    "LdrGetProcedureAddressEx",
+    "LdrGetProcedureAddressForCaller",
+    "LdrGetDllHandle",
+    "LdrGetDllHandleEx",
+    "LdrGetDllHandleByName",
+    "LdrGetDllHandleByMapping",
+    "LdrLoadDll",
+    "LdrFindEntryForAddress",
+    "LdrEnumerateLoadedModules",
 ];
 
 /// The UCRT's functions that take a path or start a process, beyond the ones the Core owns.
@@ -290,6 +305,8 @@ mod tests {
             "CopyFile2",
             "CreateSymbolicLinkW",
             "ZwCreateFile",
+            "LdrGetProcedureAddress",
+            "GetProcAddressForCaller",
             "NtSetValueKey",
             "_wsystem",
             "_wspawnvp",

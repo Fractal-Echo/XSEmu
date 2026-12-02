@@ -74,8 +74,10 @@ impl Running {
 /// DLL it imports from refuses to start, as Windows fails a process start. The process runs one
 /// title, so this succeeds at most once.
 pub fn start(game: &Path, reserved: Reserved, sandbox: &Path, confine: fn(&Path) -> Result<(), String>) -> Result<Running, String> {
-    let package = Package::open(game).map_err(|e| e.to_string())?;
-    let folder = std::path::absolute(&package.folder).map_err(|e| format!("{}: {e}", package.folder.display()))?;
+    // Absolute first: the title starts in its package folder, which changes the current folder.
+    let game = std::path::absolute(game).map_err(|e| format!("{}: {e}", game.display()))?;
+    let package = Package::open(&game).map_err(|e| e.to_string())?;
+    let folder = package.folder.clone();
     let sandbox = std::path::absolute(sandbox).map_err(|e| format!("{}: {e}", sandbox.display()))?;
     files::set_sandbox(&folder, &sandbox)?;
     std::env::set_current_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
@@ -178,7 +180,10 @@ mod tests {
 
         let reserved = super::reserve_early(&dir).unwrap().unwrap();
         let cwd = std::env::current_dir().unwrap();
-        let mut running = super::start(&dir, reserved, &dir.join("sandbox"), |_| Ok(())).unwrap();
+        // Named relative to the current folder, which the start changes to the package's.
+        std::env::set_current_dir(std::env::temp_dir()).unwrap();
+        let relative = std::path::Path::new(dir.file_name().unwrap());
+        let mut running = super::start(relative, reserved, &relative.join("sandbox"), |_| Ok(())).unwrap();
         let code = loop {
             match running.exited() {
                 Some(code) => break code,
