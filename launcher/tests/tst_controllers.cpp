@@ -55,6 +55,7 @@ private slots:
     void silentPrecacheIsNotFinished();
     void coolfoxRunsWithItsOwnEnvironment();
     void eachRunnerTakesItsOwnGameSettings();
+    void kelvaroqOptionsReachItsRuns();
     void gameRunPauseResumeStop();
     void playAndWarmupShareTheRunEnvironment();
     void gameCrash();
@@ -614,7 +615,7 @@ void TestControllers::eachRunnerTakesItsOwnGameSettings()
              QStringLiteral("lockhart"));
 
     // a fork whose pin offers none keeps none; cool_fox keeps the one switch it had
-    for (const QString& id : {QStringLiteral("kelvaroq"), QStringLiteral("percyscarlett")}) {
+    for (const QString& id : {QStringLiteral("percyscarlett")}) {
         const RunnerSpec& r = *Runners::find(id);
         QVERIFY2(r.settings.isEmpty(), qPrintable(id));
         QVERIFY2(r.options.isEmpty(), qPrintable(id));
@@ -672,6 +673,54 @@ void TestControllers::eachRunnerTakesItsOwnGameSettings()
                                 QStringLiteral("--set"), QStringLiteral("VICTORY_FRAME_INTERVAL_US=16667")}));
     QVERIFY(!got.value(QStringLiteral("env")).toObject().contains(QStringLiteral("VICTORY_OUTPUT")));
     qunsetenv("FAKE_XSEMU_RECORD");
+}
+
+// Kelvaroq's two switches are variables Kelvaroq.exe sets before it starts the engine: its smaller-PC
+// tier of the Automatic profile and its --experimental-render set. Both off leave the engine's own.
+// (Here, not in tst_runners: that test re-pins Kelvaroq at a stand-in asset, which drops its options.)
+void TestControllers::kelvaroqOptionsReachItsRuns()
+{
+    const RunnerSpec* k = Runners::find(QStringLiteral("kelvaroq"));
+    QVERIFY(k);
+    const auto tokens = k->tokens(QStringLiteral("/g"), QStringLiteral("/g/Game.exe"), QStringLiteral("T"), QStringLiteral("lockhart"), 0);
+    QStringList keys;
+    for (const RunnerSpec::Option& o : k->options) {
+        keys << o.key;
+        QVERIFY2(!o.on, qPrintable(o.key));
+        QVERIFY2(!o.description.isEmpty(), qPrintable(o.key));
+        QVERIFY2(o.arguments.isEmpty() && o.offArguments.isEmpty(), qPrintable(o.key)); // the engine's run reads its environment
+    }
+    QCOMPARE(keys, (QStringList{QStringLiteral("smallPc"), QStringLiteral("experimentalRender")}));
+    QVERIFY(k->settings.isEmpty());
+
+    const QStringList small{QStringLiteral("VICTORY_TEXTURE_STAGE_MB"), QStringLiteral("VICTORY_CARD_BUFFERS_MB"), QStringLiteral("VICTORY_QUEUE2_LANDING_MB")};
+    const QStringList flags{QStringLiteral("VICTORY_RECYCLE_COMPARE_SLOTS"), QStringLiteral("VICTORY_GPU_CONSTANT_FILLS"), QStringLiteral("VICTORY_TEXTURE_NO_WAIT"),
+                            QStringLiteral("VICTORY_TEXTURE_SCOPED_REMAP"), QStringLiteral("VICTORY_DESCRIPTOR_SYNC_BATCH"), QStringLiteral("VICTORY_ROOT_BIND_CACHE"),
+                            QStringLiteral("VICTORY_RELAY_COPY_RUNS"), QStringLiteral("VICTORY_PIPELINE_EARLY_WITHOUT_LIBRARY"), QStringLiteral("VICTORY_SCOPED_CARD_BARRIERS")};
+    const QStringList experimental = QStringList{QStringLiteral("VICTORY_GPU_UPLOAD_READONLY_MB"), QStringLiteral("VICTORY_CARD_READONLY_MB")} + flags;
+
+    const QProcessEnvironment defaults = k->processEnvironment(tokens, {}, false);
+    for (const QString& name : small + experimental)
+        QVERIFY2(!defaults.contains(name), qPrintable(name));
+
+    const QProcessEnvironment smaller = k->processEnvironment(tokens, {{QStringLiteral("smallPc"), true}}, false);
+    QCOMPARE(smaller.value(QStringLiteral("VICTORY_TEXTURE_STAGE_MB")), QStringLiteral("64"));
+    QCOMPARE(smaller.value(QStringLiteral("VICTORY_CARD_BUFFERS_MB")), QStringLiteral("256"));
+    QCOMPARE(smaller.value(QStringLiteral("VICTORY_QUEUE2_LANDING_MB")), QStringLiteral("32"));
+    for (const QString& name : experimental)
+        QVERIFY2(!smaller.contains(name), qPrintable(name));
+
+    const QProcessEnvironment tested = k->processEnvironment(tokens, {{QStringLiteral("experimentalRender"), true}}, false);
+    QCOMPARE(tested.value(QStringLiteral("VICTORY_GPU_UPLOAD_READONLY_MB")), QStringLiteral("256"));
+    QCOMPARE(tested.value(QStringLiteral("VICTORY_CARD_READONLY_MB")), QStringLiteral("128"));
+    for (const QString& name : flags)
+        QCOMPARE(tested.value(name), QStringLiteral("1"));
+    for (const QString& name : small)
+        QVERIFY2(!tested.contains(name), qPrintable(name));
+    QCOMPARE(tested.value(QStringLiteral("VICTORY_LOG")), QStringLiteral("info")); // its fixed set stays
+
+    // neither is an argument: the command line stays the engine's run line
+    QCOMPARE(k->runArguments(tokens, {{QStringLiteral("smallPc"), true}, {QStringLiteral("experimentalRender"), true}}, {}), RunnerSpec::expand(k->launchArgs, tokens));
 }
 
 void TestControllers::warmupFinishesThroughEveryPhase()

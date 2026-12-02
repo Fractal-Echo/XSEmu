@@ -440,6 +440,30 @@ QList<RunnerSpec> build()
                      {QStringLiteral("VICTORY_CACHE_DIR"), QStringLiteral("{runnerDir}/cache")},
                      {QStringLiteral("VICTORY_DATA_DIR"), QStringLiteral("{runnerDir}/data")},
                      {QStringLiteral("VICTORY_LOG"), QStringLiteral("info")}};
+    // the engine runs on its own limits: Kelvaroq.exe's Automatic profile (src/launcher/Hardware.cs) and
+    // its --experimental-render (src/native.rs) only set variables before starting it, so both are here
+    k.options = {{QStringLiteral("smallPc"), QStringLiteral("Smaller-PC memory limits"),
+                  QStringLiteral("Kelvaroq's own limits for a card under 10 GB or a PC under 16 GB of RAM (VICTORY_TEXTURE_STAGE_MB, VICTORY_CARD_BUFFERS_MB, "
+                                 "VICTORY_QUEUE2_LANDING_MB): smaller texture uploads and GPU buffers per frame. Off keeps the engine's own limits."),
+                  false,
+                  {{QStringLiteral("VICTORY_TEXTURE_STAGE_MB"), QStringLiteral("64")},
+                   {QStringLiteral("VICTORY_CARD_BUFFERS_MB"), QStringLiteral("256")},
+                   {QStringLiteral("VICTORY_QUEUE2_LANDING_MB"), QStringLiteral("32")}}},
+                 {QStringLiteral("experimentalRender"), QStringLiteral("Experimental memory profile"),
+                  QStringLiteral("Kelvaroq's older test profile (--experimental-render): larger windows for VRAM transfers and small read-only resources. "
+                                 "Its authors found it no faster on an RTX 5080."),
+                  false,
+                  {{QStringLiteral("VICTORY_GPU_UPLOAD_READONLY_MB"), QStringLiteral("256")},
+                   {QStringLiteral("VICTORY_CARD_READONLY_MB"), QStringLiteral("128")},
+                   {QStringLiteral("VICTORY_RECYCLE_COMPARE_SLOTS"), QStringLiteral("1")},
+                   {QStringLiteral("VICTORY_GPU_CONSTANT_FILLS"), QStringLiteral("1")},
+                   {QStringLiteral("VICTORY_TEXTURE_NO_WAIT"), QStringLiteral("1")},
+                   {QStringLiteral("VICTORY_TEXTURE_SCOPED_REMAP"), QStringLiteral("1")},
+                   {QStringLiteral("VICTORY_DESCRIPTOR_SYNC_BATCH"), QStringLiteral("1")},
+                   {QStringLiteral("VICTORY_ROOT_BIND_CACHE"), QStringLiteral("1")},
+                   {QStringLiteral("VICTORY_RELAY_COPY_RUNS"), QStringLiteral("1")},
+                   {QStringLiteral("VICTORY_PIPELINE_EARLY_WITHOUT_LIBRARY"), QStringLiteral("1")},
+                   {QStringLiteral("VICTORY_SCOPED_CARD_BARRIERS"), QStringLiteral("1")}}}};
     k.precache = {{{QStringLiteral("precompile"), QStringLiteral("--check")}, QStringLiteral("kelvaroq"), true, RunnerSpec::PrecacheCancel::Kill, QStringLiteral("Checking what to build"),
                    {}, QStringLiteral("Play once with Kelvaroq, then warm up.")},
                   {{QStringLiteral("precompile")}, QStringLiteral("kelvaroq"), false, RunnerSpec::PrecacheCancel::CloseStdin, QStringLiteral("Building pipelines")}};
