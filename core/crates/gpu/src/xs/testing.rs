@@ -1389,6 +1389,11 @@ mod bindless {
         let rec = unsafe { crate::xs::list::recorder(raw) }.unwrap();
         let (user, bound) = rec.bind(true, &layout, HwStage::Cs).unwrap();
         assert_eq!(user[..8], [(resources + 64) as u32, (samplers + 48) as u32, 0, 11, 12, 0x2345_6780, 1, resources as u32]);
+        assert_eq!(
+            [u64::from(user[0]), u64::from(user[1]), u64::from(user[7])],
+            [resources + 64, samplers + 48, resources],
+            "a table's one dword is its whole address"
+        );
         assert_eq!(bound.tables[..3], [b.resolve(resources + 64), b.resolve_sampler(samplers + 48), UNRESOLVED]);
         assert_ne!(bound.tables[0], UNRESOLVED);
         assert_ne!(bound.tables[1], UNRESOLVED);
