@@ -270,13 +270,15 @@ impl Worker {
         for job in jobs {
             job.staging.refresh();
         }
+        // The staging bytes the copies read, held until after the wait.
+        let mut read = Vec::with_capacity(jobs.len());
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
         unsafe {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;
             for job in jobs {
-                job.record(&self.list);
+                read.extend(job.record(&self.list));
             }
             self.list.Close()?;
             crate::host::before_send(&self.queue);
@@ -285,15 +287,21 @@ impl Worker {
             // (Without an event: this waits.)
             self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
         }
+        drop(read);
         Ok(())
     }
 }
 
 impl Job {
+    /// The staging bytes the copy reads, which the caller holds until it
+    /// has run (`None`: they went, as a list's upload landed meanwhile, and
+    /// nothing was recorded).
+    ///
     /// # Safety
     /// `list` is an open copy list, and the job lives until it has run.
-    unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
+    unsafe fn record(&self, list: &ID3D12GraphicsCommandList) -> Option<Arc<super::Bytes>> {
         let (s, texture) = (&self.staging, &self.copy.texture);
+        let bytes = s.bytes_now()?;
         for (i, footprint) in s.footprints.iter().enumerate() {
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
@@ -303,15 +311,16 @@ impl Job {
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(&s.buffer) },
+                pResource: unsafe { std::mem::transmute_copy(&bytes.buffer) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: s.base + footprint.Offset, ..*footprint },
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: bytes.base + footprint.Offset, ..*footprint },
                 },
             };
             // SAFETY: the caller's.
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
+        Some(bytes)
     }
 }
 
