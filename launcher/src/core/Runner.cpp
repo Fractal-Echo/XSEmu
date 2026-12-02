@@ -924,7 +924,26 @@ QList<RunnerSpec> build()
                      {QStringLiteral("LEONIDA_DATA_DIR"), QStringLiteral("{runnerDir}/data")},
                      // runs with it write every pipeline the title creates, which `warm --used` reads
                      {QStringLiteral("LEONIDA_PIPELINE_BOOK"), QStringLiteral("1")}};
-    m.clearEnvironment = {QStringLiteral("VICTORY_CONFIG"), QStringLiteral("VICTORY_KEYS")};
+    m.clearEnvironment = {QStringLiteral("VICTORY_CONFIG"), QStringLiteral("VICTORY_KEYS"), QStringLiteral("LEONIDA_RELAY"), QStringLiteral("LEONIDA_CARD_STEPS"),
+                          QStringLiteral("LEONIDA_VIPATCH_NO_VIGNETTE"), QStringLiteral("LEONIDA_FPS_CAP"), QStringLiteral("LEONIDA_ASPECT")};
+    // switches of its play-nvidia.ps1 and F1 menu that hold on their own, at leonida.exe's defaults;
+    // leonida.exe never reads the file the F1 menu saves, so these are not overridden by it
+    m.options = {{QStringLiteral("quality"), QStringLiteral("Fewer stretched bodies"),
+                  QStringLiteral("Mandy's -Quality: fewer stretched or jumping bodies, slower (LEONIDA_RELAY=1, LEONIDA_CARD_STEPS=0)."), false,
+                  {{QStringLiteral("LEONIDA_RELAY"), QStringLiteral("1")}, {QStringLiteral("LEONIDA_CARD_STEPS"), QStringLiteral("0")}}},
+                 {QStringLiteral("noVignette"), QStringLiteral("No vignette"),
+                  QStringLiteral("Removes the dark screen edges when aiming or driving fast (LEONIDA_VIPATCH_NO_VIGNETTE)."), false,
+                  {{QStringLiteral("LEONIDA_VIPATCH_NO_VIGNETTE"), QStringLiteral("1")}}}};
+    m.settings = {{QStringLiteral("fpsCap"), QStringLiteral("Frame-rate cap"),
+                   QStringLiteral("LEONIDA_FPS_CAP: the frame-rate cap the game starts with. The F1 menu can still change it while playing."),
+                   {QStringLiteral("Default (60)"), QStringLiteral("30"), QStringLiteral("120"), QStringLiteral("Uncapped")},
+                   {QString(), QStringLiteral("30"), QStringLiteral("120"), QStringLiteral("0")},
+                   QStringLiteral("LEONIDA_FPS_CAP"), {}},
+                  {QStringLiteral("aspect"), QStringLiteral("Window shape"),
+                   QStringLiteral("LEONIDA_ASPECT: the window's shape. The game still draws 16:9, shown with black bars."),
+                   {QStringLiteral("Default (16:9)"), QStringLiteral("21:9"), QStringLiteral("32:9"), QStringLiteral("The screen's")},
+                   {QString(), QStringLiteral("21:9"), QStringLiteral("32:9"), QStringLiteral("auto")},
+                   QStringLiteral("LEONIDA_ASPECT"), {}}};
     m.configFile = QStringLiteral("{runnerDir}/data/leonida.toml");
     m.configPaths = {{QStringLiteral("game_dir"), QStringLiteral("{gameDir}"), false},
                      {QStringLiteral("cache_dir"), QStringLiteral("{runnerDir}/cache"), true},

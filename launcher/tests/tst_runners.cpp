@@ -431,8 +431,38 @@ void TestRunners::mandyAndVictoryLite()
     QCOMPARE(RunnerSpec::expand(m->precache.last().args, lockhart).mid(0, 2), (QStringList{QStringLiteral("warm"), QStringLiteral("--used")}));
     QCOMPARE(m->precache.last().parser, QStringLiteral("victory-warm"));
     QCOMPARE(m->precache.last().needs, QStringList{QStringLiteral("{cacheDir}/pipelines/known-pipelines.bin")});
-    QVERIFY(m->settings.isEmpty()); // no switch of its own: its F1 menu owns those
-    QVERIFY(m->options.isEmpty());
+    // its -Quality and no-vignette switches, off as in its play script, and two per-game choices; all
+    // are variables leonida.exe run reads, and at their defaults none is set
+    QStringList switches;
+    for (const RunnerSpec::Option& o : m->options) {
+        switches << o.key;
+        QVERIFY2(!o.on && o.arguments.isEmpty() && o.offArguments.isEmpty(), qPrintable(o.key));
+    }
+    QCOMPARE(switches, (QStringList{QStringLiteral("quality"), QStringLiteral("noVignette")}));
+    QStringList choices;
+    for (const RunnerSpec::Setting& setting : m->settings) {
+        choices << setting.key;
+        QCOMPARE(setting.values.first(), QString());
+        QCOMPARE(setting.labels.size(), setting.values.size());
+        QVERIFY(setting.arguments.isEmpty());
+    }
+    QCOMPARE(choices, (QStringList{QStringLiteral("fpsCap"), QStringLiteral("aspect")}));
+    const QStringList mandyVariables{QStringLiteral("LEONIDA_RELAY"), QStringLiteral("LEONIDA_CARD_STEPS"), QStringLiteral("LEONIDA_VIPATCH_NO_VIGNETTE"),
+                                     QStringLiteral("LEONIDA_FPS_CAP"), QStringLiteral("LEONIDA_ASPECT")};
+    qputenv("LEONIDA_FPS_CAP", "10"); // a stray one in the launcher's own environment is not passed on
+    const QProcessEnvironment mandyDefaults = m->processEnvironment(lockhart, {}, false);
+    qunsetenv("LEONIDA_FPS_CAP");
+    for (const QString& name : mandyVariables)
+        QVERIFY2(!mandyDefaults.contains(name), qPrintable(name));
+    const QProcessEnvironment mandyChosen = m->processEnvironment(lockhart, {{QStringLiteral("quality"), true}, {QStringLiteral("noVignette"), true}}, false,
+                                                                 {{QStringLiteral("fpsCap"), QStringLiteral("0")}, {QStringLiteral("aspect"), QStringLiteral("21:9")}});
+    QCOMPARE(mandyChosen.value(QStringLiteral("LEONIDA_RELAY")), QStringLiteral("1"));
+    QCOMPARE(mandyChosen.value(QStringLiteral("LEONIDA_CARD_STEPS")), QStringLiteral("0"));
+    QCOMPARE(mandyChosen.value(QStringLiteral("LEONIDA_VIPATCH_NO_VIGNETTE")), QStringLiteral("1"));
+    QCOMPARE(mandyChosen.value(QStringLiteral("LEONIDA_FPS_CAP")), QStringLiteral("0"));
+    QCOMPARE(mandyChosen.value(QStringLiteral("LEONIDA_ASPECT")), QStringLiteral("21:9"));
+    QCOMPARE(m->processEnvironment(lockhart, {}, false, {{QStringLiteral("aspect"), QStringLiteral("auto")}}).value(QStringLiteral("LEONIDA_ASPECT")), QStringLiteral("auto"));
+    QCOMPARE(m->runArguments(lockhart, {{QStringLiteral("quality"), true}}, {{QStringLiteral("fpsCap"), QStringLiteral("30")}}), RunnerSpec::expand(m->launchArgs, lockhart));
 
     const RunnerSpec* lite = Runners::find(QStringLiteral("victory-lite"));
     QVERIFY(lite);
