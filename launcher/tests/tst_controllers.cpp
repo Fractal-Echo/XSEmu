@@ -614,12 +614,7 @@ void TestControllers::eachRunnerTakesItsOwnGameSettings()
     QCOMPARE(os.processEnvironment(os.tokens({}, {}, {}, QStringLiteral("lockhart"), 0), {}).value(QStringLiteral("OPENSCARLETT_CONSOLE_TYPE")),
              QStringLiteral("lockhart"));
 
-    // a fork whose pin offers none keeps none; cool_fox keeps the one switch it had
-    for (const QString& id : {QStringLiteral("percyscarlett")}) {
-        const RunnerSpec& r = *Runners::find(id);
-        QVERIFY2(r.settings.isEmpty(), qPrintable(id));
-        QVERIFY2(r.options.isEmpty(), qPrintable(id));
-    }
+    // cool_fox keeps the one switch it had
     const RunnerSpec& f = *Runners::find(QStringLiteral("coolfox"));
     QVERIFY(f.settings.isEmpty());
     QCOMPARE(f.options.size(), 1);

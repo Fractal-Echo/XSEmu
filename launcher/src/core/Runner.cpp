@@ -506,10 +506,22 @@ QList<RunnerSpec> build()
     // would leave them behind when the runner is moved: these two put them in the runner's own folder,
     // the way every other runner here does, and its own build errors out asking for them by name if it
     // cannot find a user directory
-    pc.environment = {{QStringLiteral("VICTORY_LEVELS_ON_DEMAND"), QStringLiteral("1")},
-                      {QStringLiteral("VICTORY_GAME_DIR"), QStringLiteral("{gameExeDir}")},
+    pc.environment = {{QStringLiteral("VICTORY_GAME_DIR"), QStringLiteral("{gameExeDir}")},
                       {QStringLiteral("VICTORY_CACHE_DIR"), QStringLiteral("{runnerDir}/cache")},
                       {QStringLiteral("VICTORY_DATA_DIR"), QStringLiteral("{runnerDir}/data")}};
+    // two of the switches its guide lists (docs/PROLOGUE.md, "Useful switches"); play.bat sets the first
+    pc.options = {{QStringLiteral("levelsOnDemand"), QStringLiteral("Load texture detail on demand"),
+                   QStringLiteral("Loads texture levels as the game needs them (VICTORY_LEVELS_ON_DEMAND): about 3 GB less VRAM, which an 8 GB card needs. "
+                                  "Turn it off only on a card with more memory."),
+                   true,
+                   {{QStringLiteral("VICTORY_LEVELS_ON_DEMAND"), QStringLiteral("1")}}}};
+    pc.settings = {{QStringLiteral("textureBudget"), QStringLiteral("Texture memory cap"),
+                    QStringLiteral("VICTORY_TEXTURE_BUDGET_MB: a fixed cap on texture memory instead of following the card's budget. "
+                                   "More shows more texture detail, but is slower once the card runs out and spills into the PC's memory."),
+                    {QStringLiteral("Default (follows the card)"), QStringLiteral("6 GB"), QStringLiteral("8 GB")},
+                    {QString(), QStringLiteral("6144"), QStringLiteral("8192")},
+                    QStringLiteral("VICTORY_TEXTURE_BUDGET_MB"), {}}};
+    pc.clearEnvironment = {QStringLiteral("VICTORY_LEVELS_ON_DEMAND"), QStringLiteral("VICTORY_TEXTURE_BUDGET_MB")};
     pc.cacheDir = QStringLiteral("{runnerDir}/cache");
     pc.stop = RunnerSpec::Stop::CloseWindow;
     pc.stopGraceMs = 10000;

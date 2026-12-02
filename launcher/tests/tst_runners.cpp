@@ -343,11 +343,35 @@ void TestRunners::percyScarlett()
     QStringList env;
     for (const auto& [key, value] : p->environment)
         env << key + QLatin1Char('=') + QDir::fromNativeSeparators(RunnerSpec::expand(value, tokens));
-    QVERIFY2(env.contains(QStringLiteral("VICTORY_LEVELS_ON_DEMAND=1")), qPrintable(env.join(QLatin1Char(' '))));
     QVERIFY2(env.contains(QStringLiteral("VICTORY_GAME_DIR=") + gameDir), qPrintable(env.join(QLatin1Char(' '))));
     const QString runnerDir = QDir::fromNativeSeparators(Paths::runnerDir(p->id));
     QVERIFY2(env.contains(QStringLiteral("VICTORY_CACHE_DIR=") + runnerDir + QStringLiteral("/cache")), qPrintable(env.join(QLatin1Char(' '))));
     QVERIFY2(env.contains(QStringLiteral("VICTORY_DATA_DIR=") + runnerDir + QStringLiteral("/data")), qPrintable(env.join(QLatin1Char(' '))));
+
+    // texture levels on demand is a switch, on by default as its play.bat sets it, and the texture
+    // cap a per-game choice; both are variables its run reads, never arguments
+    QCOMPARE(p->options.size(), 1);
+    QCOMPARE(p->options.first().key, QStringLiteral("levelsOnDemand"));
+    QVERIFY(p->options.first().on);
+    QCOMPARE(p->settings.size(), 1);
+    const RunnerSpec::Setting& budget = p->settings.first();
+    QCOMPARE(budget.key, QStringLiteral("textureBudget"));
+    QCOMPARE(budget.values.first(), QString());
+    QCOMPARE(budget.labels.size(), budget.values.size());
+    const QProcessEnvironment defaults = p->processEnvironment(tokens, {}, false);
+    QCOMPARE(defaults.value(QStringLiteral("VICTORY_LEVELS_ON_DEMAND")), QStringLiteral("1"));
+    QVERIFY(!defaults.contains(QStringLiteral("VICTORY_TEXTURE_BUDGET_MB")));
+    // off also when the launcher's own environment had it, and the default cap is the card's
+    qputenv("VICTORY_LEVELS_ON_DEMAND", "1");
+    qputenv("VICTORY_TEXTURE_BUDGET_MB", "1");
+    QVERIFY(!p->processEnvironment(tokens, {}, false).contains(QStringLiteral("VICTORY_TEXTURE_BUDGET_MB")));
+    const QProcessEnvironment changed = p->processEnvironment(tokens, {{QStringLiteral("levelsOnDemand"), false}}, false, {{QStringLiteral("textureBudget"), QStringLiteral("8192")}});
+    qunsetenv("VICTORY_LEVELS_ON_DEMAND");
+    qunsetenv("VICTORY_TEXTURE_BUDGET_MB");
+    QVERIFY(!changed.contains(QStringLiteral("VICTORY_LEVELS_ON_DEMAND")));
+    QCOMPARE(changed.value(QStringLiteral("VICTORY_TEXTURE_BUDGET_MB")), QStringLiteral("8192"));
+    QCOMPARE(p->runArguments(tokens, {{QStringLiteral("levelsOnDemand"), false}}, {{QStringLiteral("textureBudget"), QStringLiteral("8192")}}),
+             RunnerSpec::expand(p->launchArgs, tokens));
 }
 
 // Mandy and VIctory-LITE: neither publishes a release, so both are pinned commits built on this PC,
