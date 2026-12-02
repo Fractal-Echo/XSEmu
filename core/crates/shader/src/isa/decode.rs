@@ -288,7 +288,12 @@ fn vop3(w: &mut Words<'_>, w0: u32) -> Result<(Op, Fields)> {
         v.opsel = bits(w0, 11, 4) as u8;
     }
     if op.format() == Format::Vopc {
-        v.sdst = Some(Operand::scalar(v.vdst & 0x7F).expect("every 7-bit code is a scalar destination"));
+        // GFX10's CMPX writes EXEC whatever the destination field holds; `vdst` keeps the encoded bits.
+        v.sdst = Some(if op.name().starts_with("v_cmpx") {
+            Operand::ExecLo
+        } else {
+            Operand::scalar(v.vdst & 0x7F).expect("every 7-bit code is a scalar destination")
+        });
     }
     Ok((op, Fields::Valu(v)))
 }
