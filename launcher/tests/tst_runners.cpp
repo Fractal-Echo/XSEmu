@@ -1006,7 +1006,7 @@ void TestRunners::openScarlettSettingsReachItsRuns()
     qunsetenv("OPENSCARLETT_AUDIO_NULL");
     qunsetenv("OPENSCARLETT_ASYNC_PSO");
     QCOMPARE(QDir::fromNativeSeparators(defaults.value(QStringLiteral("OPENSCARLETT_SHADER_CACHE"))), runnerDir + QStringLiteral("/cache"));
-    QCOMPARE(QDir::fromNativeSeparators(defaults.value(QStringLiteral("OPENSCARLETT_VFS_S"))), runnerDir + QStringLiteral("/data"));
+    QVERIFY(!defaults.contains(QStringLiteral("OPENSCARLETT_VFS_S"))); // its saves stay where earlier runs left them
     QCOMPARE(defaults.value(QStringLiteral("OPENSCARLETT_CONSOLE_TYPE")), QStringLiteral("lockhart"));
     for (const char* name : {"OPENSCARLETT_FCAP", "OPENSCARLETT_AUDIO_NULL", "OPENSCARLETT_ASYNC_PSO"})
         QVERIFY2(!defaults.contains(QLatin1String(name)), name);

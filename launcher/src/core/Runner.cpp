@@ -798,11 +798,11 @@ QList<RunnerSpec> build()
     // `run <title> [--backend d3d12|vulkan]`: Direct3D 12 unless the backend is named. It reads the
     // console from OPENSCARLETT_CONSOLE_TYPE (lockhart/anaconda), so the game's own console reaches it.
     os.launchArgs = {QStringLiteral("run"), QStringLiteral("{gameExe}")};
-    // Its shader cache defaults to %TEMP% and its saves (S:) to a folder beside its executable; both
-    // go in the runner's own folder, as every other runner's do. The title inherits run's environment.
+    // Its shader cache defaults to %TEMP%, so it goes in the runner's own folder, as every other runner's
+    // does. Its saves (S:) stay where it keeps them, beside its executable: moving them would hide the
+    // progress already made there. The title inherits run's environment.
     os.environment = {{QStringLiteral("OPENSCARLETT_CONSOLE_TYPE"), QStringLiteral("{consoleType}")},
-                      {QStringLiteral("OPENSCARLETT_SHADER_CACHE"), QStringLiteral("{runnerDir}/cache")},
-                      {QStringLiteral("OPENSCARLETT_VFS_S"), QStringLiteral("{runnerDir}/data")}};
+                      {QStringLiteral("OPENSCARLETT_SHADER_CACHE"), QStringLiteral("{runnerDir}/cache")}};
     os.cacheDir = QStringLiteral("{runnerDir}/cache");
     // OPENSCARLETT_ASYNC_PSO is not offered: a pipeline made before its shader compiles keeps a stand-in that
     // draws nothing for the rest of the run (shader_cache.cpp), so a stray one is kept out too
