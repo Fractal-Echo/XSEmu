@@ -9,9 +9,9 @@ publish.workspace = true
 
 [dependencies]
 xsemu-loader.workspace = true
+xsemu-memory.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-xsemu-memory.workspace = true
 xsemu-telemetry.workspace = true
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_LibraryLoader", "Win32_Security", "Win32_System_Kernel", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
