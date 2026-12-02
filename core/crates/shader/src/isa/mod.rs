@@ -183,7 +183,7 @@ impl Op {
                 }
             }
             Format::Vop3 => {
-                const THREE: [&str; 33] = [
+                const THREE: [&str; 34] = [
                     "v_add3_",
                     "v_add_lshl_",
                     "v_alignbit_",
@@ -192,6 +192,7 @@ impl Op {
                     "v_bfe_",
                     "v_bfi_",
                     "v_cube",
+                    "v_cvt_pk_u8_",
                     "v_div_fixup_",
                     "v_div_fmas_",
                     "v_div_scale_",
