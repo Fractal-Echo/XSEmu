@@ -414,7 +414,7 @@ mod tests {
 
     #[test]
     fn the_heap_maps_both_ways_and_refuses_what_the_console_refuses() {
-        let heap = Heap::new(1 << 20, 1 << 16).unwrap();
+        let heap = Heap::new(4 << 20, 1 << 16).unwrap();
         let (p, apu) = heap.alloc(100, 64, ALLOC_CACHED).unwrap();
         assert_eq!(apu % 64, 0);
         assert_eq!(heap.apu_of(p), apu);
@@ -422,7 +422,7 @@ mod tests {
         assert_eq!(heap.apu_of(unsafe { p.add(99) }), apu + 99);
         assert_eq!(heap.ptr_of(apu + 50), Some(p.wrapping_add(50)));
         let (q, napu) = heap.alloc(16, 16, ALLOC_NONCACHED).unwrap();
-        assert!(napu >= MAX_ALIGN + (1 << 20));
+        assert!(napu >= MAX_ALIGN + (4 << 20));
         // Alignment holds for the APU address and the address alike, past the parts' own.
         let (big, big_apu) = heap.alloc(4, 1 << 20, ALLOC_CACHED).unwrap();
         assert_eq!((big as usize % (1 << 20), big_apu % (1 << 20)), (0, 0));
@@ -431,7 +431,7 @@ mod tests {
         assert!(heap.free(p));
         assert_eq!(heap.apu_of(p), 0);
         assert_eq!(heap.ptr_of(apu), None);
-        assert_eq!(heap.alloc(1 << 21, 4, ALLOC_CACHED), Err(E_OUTOFMEMORY));
+        assert_eq!(heap.alloc(5 << 20, 4, ALLOC_CACHED), Err(E_OUTOFMEMORY));
         assert_eq!(heap.alloc(4, 4, 3), Err(E_INVALIDARG));
         assert_eq!(heap.state(ALLOC_NONCACHED).unwrap().allocations, 1);
         assert!(heap.bytes(napu, 16).is_some());
