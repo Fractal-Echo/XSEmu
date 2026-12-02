@@ -309,6 +309,12 @@ fn drive_folder(sandbox: &Sandbox, mapped: &str) {
     }
 }
 
+/// Where a path the title reads goes on the PC, as a NUL-terminated UTF-16 path, or the Windows
+/// error to fail with: for the Core's own readers of title files (DirectStorage).
+pub fn read_path(path: &str) -> Result<Vec<u16>, u32> {
+    host_path(Some(path.to_owned()), Use::Read).map(|(p, _)| p)
+}
+
 fn read<T>(path: Option<String>, failed: T, call: impl FnOnce(*const u16) -> T) -> T {
     match host_path(path, Use::Read) {
         Ok((p, _)) => call(p.as_ptr()),

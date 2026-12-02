@@ -38,12 +38,13 @@ pub fn all_settings() -> Vec<Def> {
     defs.extend_from_slice(xsemu_input::SETTINGS);
     defs.extend_from_slice(xsemu_kernel::SETTINGS);
     defs.extend_from_slice(xsemu_overlay::SETTINGS);
+    defs.extend_from_slice(xsemu_storage::SETTINGS);
     defs.extend_from_slice(SETTINGS);
     defs
 }
 
 /// Everything the Core answers for a title's imports: the kernel's functions and, on Windows, the
-/// console's D3D12 (`d3d12_xs`: its entry points and interface IIDs).
+/// console's D3D12 (`d3d12_xs`: its entry points and interface IIDs), GameInput and DirectStorage.
 pub fn title_exports() -> xsemu_kernel::Exports {
     #[allow(unused_mut)]
     let mut all = xsemu_kernel::core_exports();
@@ -56,6 +57,9 @@ pub fn title_exports() -> xsemu_kernel::Exports {
     let input: Vec<_> =
         xsemu_input::exports().iter().map(|e| xsemu_kernel::Export { family: e.module, name: e.name, address: e.address }).collect();
     all.extend(&input);
+    let storage: Vec<_> =
+        xsemu_storage::exports().iter().map(|e| xsemu_kernel::Export { family: e.module, name: e.name, address: e.address }).collect();
+    all.extend(&storage);
     all
 }
 
