@@ -81,6 +81,11 @@ impl Workload {
         spin(work);
     }
 
+    /// Idles the workers until the next [`Workload::frame`], which restores their configured load.
+    pub fn pause(&self) {
+        self.busy_percent.store(0, Ordering::Relaxed);
+    }
+
     pub fn threads(&self) -> usize {
         self.workers.len()
     }

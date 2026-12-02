@@ -96,13 +96,15 @@ fn main_loop(opts: &RunOptions, pipe: Option<&Pipe>, send: &dyn Fn(String)) -> w
 
     let gpu = Gpu::new(opts.warp)?;
     xsemu_telemetry::gpu::register_probe(gpu.clone());
-    let (w, h) = window.client_size();
-    let mut presenter = Presenter::new(gpu.clone(), window.hwnd(), w, h)?;
     let mut renderer = xsemu_overlay::d3d12::Renderer::new(&gpu.device)?;
     let mut overlay = Overlay::new(store.clone()).map_err(invalid)?;
     overlay.set_visible(opts.overlay);
     let mut workload = Workload::new(store.clone()).map_err(invalid)?;
     let mut gpu_work = GpuWork::new(&gpu.device, &store)?;
+    // Declared last so it drops first: its Drop waits for the GPU, so the renderer's and the
+    // workload's resources outlive every frame that uses them, on every return path.
+    let (w, h) = window.client_size();
+    let mut presenter = Presenter::new(gpu.clone(), window.hwnd(), w, h)?;
 
     let mut state = State::Booting;
     let mut last_stats = Instant::now();
@@ -142,6 +144,8 @@ fn main_loop(opts: &RunOptions, pipe: Option<&Pipe>, send: &dyn Fn(String)) -> w
                     }
                     Ok(Command::Pause) if state != State::Paused => {
                         state = State::Paused;
+                        workload.pause();
+                        sampler::frames().pause();
                         send(protocol::state(state));
                     }
                     Ok(Command::Resume) if state == State::Paused => {

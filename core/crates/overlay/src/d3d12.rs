@@ -92,7 +92,8 @@ pub struct Renderer {
     textures: HashMap<egui::TextureId, Texture>,
     free_slots: Vec<u32>,
     rings: Vec<Ring>,
-    /// Textures egui freed, kept until the frames that may still read them are done.
+    /// Textures egui freed or replaced, kept with their descriptor slots until the frames that may
+    /// still read them are done; only then does the slot go back to `free_slots`.
     retired: Vec<(u64, Texture)>,
     painted: u64,
 }
@@ -180,7 +181,15 @@ impl Renderer {
         let _scope = xsemu_telemetry::alloc::owner_scope(Owner::Overlay);
         self.painted += 1;
         let painted = self.painted;
-        self.retired.retain(|(at, _)| painted < at + SLOTS as u64 + 1);
+        let mut freed = Vec::new();
+        self.retired.retain(|(at, t)| {
+            let keep = painted < at + SLOTS as u64 + 1;
+            if !keep {
+                freed.push(t.slot);
+            }
+            keep
+        });
+        self.free_slots.extend(freed);
         let ring = frame.slot;
         self.rings[ring].used = 0;
 
@@ -278,7 +287,6 @@ impl Renderer {
 
         for id in free {
             if let Some(t) = self.textures.remove(&id) {
-                self.free_slots.push(t.slot);
                 self.retired.push((painted, t));
             }
         }
@@ -301,7 +309,6 @@ impl Renderer {
         let fresh = whole && self.textures.get(&id).is_none_or(|t| t.width != w || t.height != h);
         if fresh {
             if let Some(old) = self.textures.remove(&id) {
-                self.free_slots.push(old.slot);
                 self.retired.push((self.painted, old));
             }
             let Some(slot) = self.free_slots.pop() else { return Ok(()) };

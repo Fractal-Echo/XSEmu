@@ -24,6 +24,8 @@ pub const SLOTS: usize = 2;
 const BUFFERS: u32 = 3;
 const QUERIES: u32 = 3;
 pub const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+/// A committed buffer takes at least this much, whatever its size.
+const BUFFER_PLACEMENT: u64 = 64 << 10;
 
 struct Slot {
     allocator: ID3D12CommandAllocator,
@@ -62,6 +64,7 @@ pub struct Presenter {
     pub last_gpu: GpuTimes,
     refresh_hz: Option<f32>,
     _charge: Charge,
+    _readback_charge: Charge,
 }
 
 /// The frame being recorded.
@@ -153,6 +156,7 @@ impl Presenter {
             last_gpu: GpuTimes::default(),
             refresh_hz: None,
             _charge: charge(Owner::GpuTargets, Domain::Vram, u64::from(desc.Width) * u64::from(desc.Height) * 4 * u64::from(BUFFERS)),
+            _readback_charge: charge(Owner::Telemetry, Domain::Ram, readback_bytes.next_multiple_of(BUFFER_PLACEMENT)),
         };
         p.make_targets()?;
         p.refresh_hz = p.read_refresh();

@@ -9,7 +9,7 @@ pub const STALL_MS: f32 = 100.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Frame {
-    /// Time since the previous present.
+    /// Time since the previous present; NaN for the first present and the first after a pause.
     pub interval_ms: f32,
     /// CPU time the present thread spent building this frame.
     pub cpu_ms: f32,
@@ -50,7 +50,7 @@ impl Frames {
 
     /// Records a present and returns the frame's number, for [`Frames::set_gpu`] later.
     pub fn present(&mut self, now: Instant, cpu_ms: f32) -> u64 {
-        let interval_ms = self.last.map_or(0.0, |l| now.duration_since(l).as_secs_f32() * 1000.0);
+        let interval_ms = self.last.map_or(f32::NAN, |l| now.duration_since(l).as_secs_f32() * 1000.0);
         self.last = Some(now);
         let n = self.presented;
         self.ring[slot(n)] = Frame { interval_ms, cpu_ms, gpu_ms: f32::NAN };
@@ -66,16 +66,23 @@ impl Frames {
         }
     }
 
+    /// Forgets the last present, so a deliberate pause doesn't show up as a frame interval.
+    pub fn pause(&mut self) {
+        self.last = None;
+    }
+
     pub fn presented(&self) -> u64 {
         self.presented
     }
 
-    /// The last `n` frames, oldest first. The very first present has no interval and is skipped.
+    /// The last `n` frames with an interval, oldest first: the first present, and the first after a
+    /// pause, have none and are skipped.
     pub fn recent(&self, n: usize) -> Vec<Frame> {
-        let have = self.presented.min(CAPACITY as u64) as usize;
-        let first_valid = usize::from(self.presented <= CAPACITY as u64);
-        let take = n.min(have.saturating_sub(first_valid));
-        (0..take).rev().map(|back| self.ring[slot(self.presented - 1 - back as u64)]).collect()
+        let have = self.presented.min(CAPACITY as u64);
+        let mut out: Vec<Frame> =
+            (1..=have).map(|back| self.ring[slot(self.presented - back)]).filter(|f| f.interval_ms.is_finite()).take(n).collect();
+        out.reverse();
+        out
     }
 
     /// Stats over the frames presented in the last `window_ms` of frame time.
@@ -162,6 +169,20 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].gpu_ms, 4.0);
         assert_eq!(f.stats(1000.0).gpu_mean_ms, 4.0);
+    }
+
+    #[test]
+    fn a_pause_is_not_a_frame_interval() {
+        let mut f = Frames::new();
+        let t = run(&mut f, Instant::now(), &[16, 16]);
+        f.pause();
+        let t = t + Duration::from_secs(5);
+        f.present(t, 1.0);
+        f.present(t + Duration::from_millis(16), 1.0);
+        let s = f.stats(1000.0);
+        assert_eq!(s.frames, 3);
+        assert_eq!(s.stalls, 0);
+        assert!(s.worst_ms < 20.0);
     }
 
     #[test]
