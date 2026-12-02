@@ -40,11 +40,12 @@ const NAMED: usize = 14;
 /// The longest class name kept.
 const CLASS_CHARS: usize = 72;
 
-/// Whether the census is on (`VICTORY_MEMORY_CENSUS=1`), read once.
+/// Whether the census is on (`VICTORY_MEMORY_CENSUS=1`). With `VICTORY_AB`
+/// naming it (diagnostics builds), objects named while it was off are not
+/// counted.
 #[cfg(windows)]
 pub fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_MEMORY_CENSUS").is_ok_and(|v| v.trim() == "1"))
+    crate::asked_for!("VICTORY_MEMORY_CENSUS")
 }
 
 /// Where an object's memory lies.
@@ -54,7 +55,8 @@ pub(crate) enum Segment {
     Card,
     /// The PC's memory the card reads (upload, read-back, custom heaps in L0).
     Pc,
-    /// Placed in a heap of ours or reserved: its bytes are the heap's.
+    /// Placed in a block of our pools (`crate::pool`), or reserved: its
+    /// bytes are the block's, or its tiles'.
     Placed,
     /// No bytes of its own we can know (pipeline states, allocators, lists).
     Counted,
@@ -311,6 +313,8 @@ mod live {
     }
 
     const GUID_CENSUS: GUID = GUID::from_u128(0x5c3e_8a21_7d4f_4b6e_9a0c_1f2e_3d4c_5b6a);
+    /// Set by [`placed`] on a resource placed in a pool's block.
+    const GUID_PLACED: GUID = GUID::from_u128(0x5c3e_8a21_7d4f_4b6e_9a0c_1f2e_3d4c_5b6b);
 
     static VTABLE: IUnknown_Vtbl = IUnknown_Vtbl { QueryInterface: query, AddRef: add_ref, Release: release };
 
@@ -374,7 +378,12 @@ mod live {
         // SAFETY: plain queries on a live resource.
         let desc = unsafe { r.GetDesc() };
         let mut heap = D3D12_HEAP_PROPERTIES::default();
-        let committed = unsafe { r.GetHeapProperties(Some(&mut heap), None) }.is_ok();
+        // (Placed and committed resources both answer this; a reserved one
+        // does not. One placed in a pool's block is marked: `placed`.)
+        let mut size = 1u32;
+        let mut mark = 0u8;
+        let pooled = unsafe { r.GetPrivateData(&GUID_PLACED, &mut size, Some((&mut mark as *mut u8).cast())) }.is_ok();
+        let committed = !pooled && unsafe { r.GetHeapProperties(Some(&mut heap), None) }.is_ok();
         let bytes = crate::host::host()
             .map(|h| unsafe { h.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes)
             .filter(|&b| b != u64::MAX)
@@ -419,18 +428,44 @@ mod live {
         track(&object, class, segment, bytes, at);
     }
 
-    /// With the census on: the title reserved `len` bytes at `at` for a heap.
-    pub fn title_range(at: usize, len: usize) {
-        if on() && at != 0 {
-            own(at, len, Owner::TitleHeap);
+    /// The range told of at `at` by `owner` is gone.
+    fn disown(at: usize, owner: Owner) {
+        let mut owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+        if owners.get(&at).is_some_and(|&(_, o, _)| o == owner) {
+            owners.remove(&at);
+        }
+    }
+
+    /// With the census on: the title reserved (`made`) `len` bytes at `at`
+    /// for a heap, or released the reservation at `at`.
+    pub fn title_range(at: usize, len: usize, made: bool) {
+        match (on() && at != 0, made) {
+            (false, _) => {}
+            (true, true) => {
+                own(at, len, Owner::TitleHeap);
+            }
+            (true, false) => disown(at, Owner::TitleHeap),
         }
     }
 
     /// With the census on: a view of a section of the title's pages, `len`
-    /// bytes at host address `at`.
-    pub fn title_view(at: usize, len: usize) {
-        if on() && at != 0 {
-            own(at, len, Owner::TitleView);
+    /// bytes at host address `at`, was mapped (`made`) or unmapped.
+    pub fn title_view(at: usize, len: usize, made: bool) {
+        match (on() && at != 0, made) {
+            (false, _) => {}
+            (true, true) => {
+                own(at, len, Owner::TitleView);
+            }
+            (true, false) => disown(at, Owner::TitleView),
+        }
+    }
+
+    /// Marks a resource placed in a heap of our pools (`crate::pool`), whose
+    /// bytes the pool's blocks hold: named, it counts as placed.
+    pub(crate) fn placed(r: &ID3D12Resource) {
+        if on() {
+            // SAFETY: one byte of ours, copied by the runtime.
+            let _ = unsafe { r.SetPrivateData(&GUID_PLACED, 1, Some((&1u8 as *const u8).cast())) };
         }
     }
 
@@ -590,7 +625,7 @@ mod live {
         tracing::info!(
             n,
             "memory census, objects (VICTORY_MEMORY_CENSUS=1), alive by name: on the card {card_n} ({} MB): {card_list} | \
-             in the PC's memory {pc_n} ({} MB): {pc_list} | placed in our heaps (their bytes are the heaps') {placed_n} ({} MB): \
+             in the PC's memory {pc_n} ({} MB): {pc_list} | placed in our pools' blocks (their bytes are the blocks') {placed_n} ({} MB): \
              {placed_list} | counted only: {}",
             mb(card_bytes),
             mb(pc_bytes),
@@ -635,7 +670,7 @@ mod live {
 }
 
 #[cfg(windows)]
-pub(crate) use live::{due, log, named};
+pub(crate) use live::{due, log, named, placed};
 #[cfg(windows)]
 pub use live::{title_pages, title_range, title_section, title_view};
 

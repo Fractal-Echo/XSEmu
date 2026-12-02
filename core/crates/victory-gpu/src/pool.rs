@@ -1232,6 +1232,7 @@ pub(crate) unsafe fn texture(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
+            crate::census::placed(&made);
             counted(piece, small, true);
             give_back_to(&made, piece, small, pool);
             made_now(&made);
@@ -1394,6 +1395,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
         lock(pool).give(piece, now());
         return None;
     };
+    crate::census::placed(&made);
     let mut data = std::ptr::null_mut();
     // SAFETY: the whole of a CPU-visible buffer.
     if unsafe { made.Map(0, None, Some(&mut data)) }.is_err() || data.is_null() {
