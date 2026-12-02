@@ -544,6 +544,9 @@ fn census() -> Vec<Item> {
     add("staging", "alive", Count, Within(4), staged[0]);
     add("staging", "their bytes", Bytes, Within(8 * MB), staged[1]);
     add("staging", "let go since the start", Count, Any, crate::texture::let_go()[0]);
+    let after = crate::texture::after_upload_counts();
+    add("staging", "bytes let go after their upload", Bytes, Any, after[1]);
+    add("staging", "bytes made again after that", Bytes, Any, after[3]);
     add("blocks", "of textures", Bytes, Within(0), blocks[0] * MB);
     add("blocks", "of staging", Bytes, Within(0), blocks[1] * MB);
     let textures = crate::resource::HOST_TEXTURES[0].load(Relaxed);
