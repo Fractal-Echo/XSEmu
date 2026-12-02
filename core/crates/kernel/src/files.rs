@@ -146,7 +146,8 @@ pub fn set_sandbox(package: &Path, root: &Path) -> Result<&'static Sandbox, Stri
 }
 
 /// Gives the sandbox folder a low mandatory label, inherited by everything made in it, then drops
-/// this process to low integrity: from here on the OS refuses its writes anywhere else.
+/// this process to low integrity: from here on the OS refuses its writes anywhere else. Fails if a
+/// write beside the sandbox still goes through.
 pub fn confine(root: &Path) -> Result<(), String> {
     let os = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
     let root_w = to_wide(&root.to_string_lossy());
@@ -189,7 +190,21 @@ pub fn confine(root: &Path) -> Result<(), String> {
             result
         };
         LocalFree(sid);
-        lowered
+        lowered?;
+    }
+    backstop_holds(root)
+}
+
+/// Checks that the process can no longer write beside its sandbox, where it could before.
+fn backstop_holds(root: &Path) -> Result<(), String> {
+    let Some(beside) = root.parent() else { return Ok(()) };
+    let probe = beside.join(format!(".xsemu-backstop-{}", std::process::id()));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            Err(format!("the process still writes outside its sandbox ({})", beside.display()))
+        }
+        Err(_) => Ok(()),
     }
 }
 
