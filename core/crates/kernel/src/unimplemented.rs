@@ -5,6 +5,8 @@
 //! gets `E_NOTIMPL`, the native API's `STATUS_NOT_IMPLEMENTED`, the registry's
 //! `ERROR_CALL_NOT_IMPLEMENTED`, a file open an invalid handle, and any other Win32 call a zero
 //! (`FALSE`, `NULL`), each with `ERROR_CALL_NOT_IMPLEMENTED` as its last error where there is one.
+//! In log mode a title's own `int3`, the assertion that usually follows such a failure, is logged
+//! and stepped over too.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -38,10 +40,15 @@ pub fn mode() -> Mode {
 pub fn set_mode(mode: Mode) {
     MODE.store(mode as u8, Ordering::Relaxed);
     #[cfg(windows)]
-    crate::trap::set_hook(match mode {
-        Mode::Stop => None,
-        Mode::Log => Some(log_hook),
-    });
+    {
+        crate::trap::set_hook(match mode {
+            Mode::Stop => None,
+            Mode::Log => Some(log_hook),
+        });
+        if mode == Mode::Log {
+            breakpoints::step_over();
+        }
+    }
 }
 
 pub const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
@@ -167,6 +174,59 @@ fn log_hook(_id: u32, name: &str) -> u64 {
         unsafe { windows::Win32::Foundation::SetLastError(windows::Win32::Foundation::WIN32_ERROR(e)) };
     }
     f.value()
+}
+
+/// In log mode, a title's own `int3` (an assertion that fails once a call got its failure) is
+/// logged with its address and stepped over, so the run goes on to the calls after it. Only
+/// breakpoints in title code: an address no module of the host's loader holds (the Core maps the
+/// title's images itself), at an `int3` byte.
+#[cfg(windows)]
+mod breakpoints {
+    use std::sync::Once;
+
+    use windows::Win32::Foundation::{EXCEPTION_BREAKPOINT, HMODULE};
+    use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
+    use windows::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
+    };
+    use windows::core::PCWSTR;
+
+    use super::{Failure, record};
+
+    const CONTINUE_EXECUTION: i32 = -1;
+    const CONTINUE_SEARCH: i32 = 0;
+
+    pub fn step_over() {
+        static ADDED: Once = Once::new();
+        // SAFETY: the handler has the signature Windows calls and lives for the process.
+        ADDED.call_once(|| unsafe {
+            AddVectoredExceptionHandler(1, Some(on_exception));
+        });
+    }
+
+    fn in_host_module(address: u64) -> bool {
+        let mut module = HMODULE::default();
+        let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        // SAFETY: looks up which loaded module, if any, holds an address.
+        unsafe { GetModuleHandleExW(flags, PCWSTR(address as *const u16), &mut module) }.is_ok()
+    }
+
+    unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: Windows passes a valid record and context for the duration of the call.
+        let Some((record_, context)) =
+            (unsafe { info.as_ref().and_then(|i| Some((i.ExceptionRecord.as_ref()?, i.ContextRecord.as_mut()?))) })
+        else {
+            return CONTINUE_SEARCH;
+        };
+        let at = record_.ExceptionAddress as u64;
+        // SAFETY: a breakpoint's address is code that just ran, so it is readable.
+        if record_.ExceptionCode != EXCEPTION_BREAKPOINT || in_host_module(at) || unsafe { *(at as *const u8) } != 0xCC {
+            return CONTINUE_SEARCH;
+        }
+        record(&format!("title breakpoint at {at:#x}"), Failure::Zero);
+        context.Rip = at + 1;
+        CONTINUE_EXECUTION
+    }
 }
 
 #[cfg(test)]
