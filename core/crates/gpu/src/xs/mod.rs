@@ -35,7 +35,7 @@ mod testing;
 mod timing;
 
 #[cfg(windows)]
-pub use entry::install;
+pub use entry::{install, set_title_gdk};
 #[cfg(windows)]
 pub use frame::{Plane, ScreenFrame};
 

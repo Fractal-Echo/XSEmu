@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use xsemu_memory::{Protect, Region};
 use xsemu_telemetry::Owner;
 
-use super::abi::{Guid, Iface};
+use super::abi::{Edition, Guid, Iface};
 use super::allocator::{Allocator, Kind, Pools};
 use super::com::{Class, Com, ComPtr, E_INVALIDARG, E_OUTOFMEMORY, Hresult, S_OK, hand_out};
 use super::descriptors::{DSV, DescriptorHeap, HostViews, RTV, write_view};
@@ -43,6 +43,8 @@ pub struct Device {
     pub gpu: Arc<Gpu>,
     pub params: CreateDeviceParams,
     pub raytracing: bool,
+    /// The table generation of the title's queues and lists.
+    pub edition: Edition,
     pub lists: Pools,
     pub chunks: Chunks,
     pub views: HostViews,
@@ -53,7 +55,7 @@ pub struct Device {
 const _: () = assert!(size_of::<DeviceFields>() == 0x58 - 0x10);
 
 impl Device {
-    pub fn new(gpu: Arc<Gpu>, params: CreateDeviceParams, raytracing: bool) -> Result<Device, Hresult> {
+    pub fn new(gpu: Arc<Gpu>, params: CreateDeviceParams, raytracing: bool, edition: Edition) -> Result<Device, Hresult> {
         let null_cb = (|| {
             let mut r = Region::reserve(None, 0x10000, Owner::TitleGraphics)?;
             r.commit(0, 0x10000, Protect::ReadWrite)?;
@@ -70,6 +72,7 @@ impl Device {
             gpu,
             params,
             raytracing,
+            edition,
             lists: Pools::default(),
             chunks: Chunks::default(),
             views,

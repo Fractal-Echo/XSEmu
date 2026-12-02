@@ -18,7 +18,7 @@ use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::thread::{Role, spawn};
 
-use super::abi::Iface;
+use super::abi::{Edition, Iface};
 use super::allocator::{Kind, Segment};
 use super::com::{Class, Com, ComPtr, E_INVALIDARG, Hresult, S_OK, Unknown, downcast};
 use super::device::Device;
@@ -241,6 +241,10 @@ fn this<'a>(p: This) -> &'a Queue {
 
 impl Class for Queue {
     const IFACE: Iface = Iface::CommandQueue;
+
+    fn edition(&self) -> Edition {
+        self.device.inner.edition
+    }
 
     fn methods() -> Vec<(&'static str, usize)> {
         vec![

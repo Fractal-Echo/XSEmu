@@ -446,6 +446,14 @@ The facts the GPU layer is built on were read from GDK 261000 on the user's PC a
 
 Built:
 - `core/crates/gpu/src/xs/abi.rs`: every interface a title gets, as its methods in slot order and the IIDs it answers, transcribed from the facts note. It is the source in the repository (the note is GDK-derived and stays off it), maintained by hand and held by its tests: slot counts and anchor slots per interface, unique names, the console IIDs that differ from the PC's. Nothing else in the layer writes a slot number; classes name their methods.
+  The queue and both command lists come in two generations: titles built with a GDK before April
+  2025 (GXDK edition 250400) have no `InsertGpuMarker`/`InsertTimingMarker`, so every method after
+  them sits two slots lower (`Edition::Unmarked`; every reference emulator agrees on this). Each
+  object's table is built for its device's edition. A device asked for as `ID3D12Device11` serves
+  the marked tables; otherwise the title's GXDK edition decides, which whoever loads the title
+  reads from the executable's `.xbld` section (`Edition::gdk_of_xbld`) and passes to
+  `xs::set_title_gdk` before the device is created. A title nobody describes gets the 261000
+  tables.
 - `com.rs`: `Com<T>`, the console's 16-byte header followed by the class's state (its console-visible fields first, `repr(C)`). IUnknown, private data, names and `GetDevice` are shared. Every slot a class doesn't implement holds a trap that stops the process naming the interface, method and slot (`title called d3d12_xs ID3D12Device::CreateHeap (slot 28), which the Core doesn't implement`). The table entry before slot 0 points to the class's info, so shared methods and traps work without knowing the class.
 - `entry.rs`: `D3D12XboxCreateDevice` (one device per process, on the host device the Core presents with, `install`) and `D3D12ConfigureVirtualMemoryX` (only before the device; the graphics window from 2 GiB to the end the GDK's PC runtime reported). `xs::exports()` lists them and the IID data symbols for the kernel to bind.
 - `device.rs`: the device object with its console-visible fields (a zeroed null constant buffer, the out-of-line flag set so debug-built titles call the table) and the methods that only describe it: node count, descriptor sizes, the adapter LUID, removal reason, and `CheckFeatureSupport` from the host with no ray-tracing tier while `gpu.raytracing` is off.

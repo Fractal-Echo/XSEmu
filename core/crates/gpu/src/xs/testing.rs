@@ -5,14 +5,15 @@ use std::ffi::c_void;
 use std::time::Duration;
 
 use super::abi::{Guid, IID_COMMAND_ALLOCATOR, IID_COMMAND_QUEUE, IID_FENCE, IID_GRAPHICS_COMMAND_LIST, IID_XBOX_DMA_COMMAND_LIST};
-use super::com::{E_INVALIDARG, Hresult, S_OK, Unknown, iface_of};
+use super::com::{E_INVALIDARG, Hresult, S_OK, Unknown, edition_of, iface_of};
 use super::entry::tests::title_device;
 
 /// The function in `raw`'s slot named `method`.
 pub fn call<F: Copy>(raw: *mut c_void, method: &str) -> F {
     // SAFETY: `raw` is a live object of ours.
-    let layout = unsafe { iface_of(raw) }.layout();
-    let i = layout.slot(method).unwrap_or_else(|| panic!("{} has no {method}", layout.name));
+    // SAFETY: as above.
+    let (layout, edition) = unsafe { (iface_of(raw).layout(), edition_of(raw)) };
+    let i = layout.slot_in(method, edition).unwrap_or_else(|| panic!("{} has no {method}", layout.name));
     // SAFETY: an object's first field is its table; `F` is the method's shape.
     unsafe { std::mem::transmute_copy(&*(*raw.cast::<*const usize>()).add(i)) }
 }
@@ -169,6 +170,45 @@ fn a_queue_stalled_on_a_fence_nobody_signals_still_releases() {
     let s: unsafe extern "system" fn(*mut c_void, u64) -> Hresult = call(gate.as_raw(), "Signal");
     // SAFETY: the fence's CPU Signal.
     assert_eq!(unsafe { s(gate.as_raw(), 1) }, S_OK);
+}
+
+/// The function in slot `i` of the object's table.
+fn entry(o: &Unknown, i: usize) -> usize {
+    // SAFETY: a live object of ours, and a slot inside its table.
+    unsafe { *(*o.as_raw().cast::<*const usize>()).add(i) }
+}
+
+#[test]
+fn an_unmarked_device_serves_the_older_queue_and_list_tables() {
+    use super::abi::{COMMAND_QUEUE, DMA_COMMAND_LIST, Edition, GRAPHICS_COMMAND_LIST, MARKERS};
+    use super::com::Class;
+    let (Some(new), Some(old)) = (title_device(), super::entry::tests::device_in(Edition::Unmarked)) else { return };
+    for (kind, list_layout, list_methods) in
+        [(0u32, &GRAPHICS_COMMAND_LIST, super::list::GraphicsList::methods()), (16, &DMA_COMMAND_LIST, super::list::DmaList::methods())]
+    {
+        let (q_old, q_new) = (queue(&old, kind), queue(&new, kind));
+        let (a_old, a_new) = (allocator(&old, kind), allocator(&new, kind));
+        let (l_old, l_new) = (list(&old, kind, &a_old), list(&new, kind, &a_new));
+        // SAFETY: live objects of ours.
+        assert_eq!(unsafe { (edition_of(q_old.as_raw()), edition_of(l_old.as_raw())) }, (Edition::Unmarked, Edition::Unmarked));
+        let checks = [(&q_old, &q_new, &COMMAND_QUEUE, super::queue::Queue::methods()), (&l_old, &l_new, list_layout, list_methods)];
+        for (o, n, layout, methods) in checks {
+            for (name, _) in methods.iter().filter(|(m, _)| !MARKERS.contains(m)) {
+                let (i_old, i_new) = (layout.slot_in(name, Edition::Unmarked).unwrap(), layout.slot_in(name, Edition::Marked).unwrap());
+                assert_eq!(entry(o, i_old), entry(n, i_new), "{}::{name} at {i_old} and {i_new}", layout.name);
+            }
+        }
+        assert_eq!(close(&l_old), S_OK);
+        execute(&q_old, &[&l_old]);
+        let f = fence(&old);
+        let signal: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> Hresult = {
+            // SAFETY: slot 14 of the older queue table is Signal.
+            unsafe { std::mem::transmute(entry(&q_old, 14)) }
+        };
+        // SAFETY: Signal's shape.
+        assert_eq!(unsafe { signal(q_old.as_raw(), f.as_raw(), 1) }, S_OK);
+        wait_cpu(&f, 1);
+    }
 }
 
 #[test]
