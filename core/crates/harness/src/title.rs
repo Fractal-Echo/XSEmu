@@ -54,9 +54,10 @@ struct Barrier {
     kind: u32,
     flags: u32,
     resource: Obj,
-    subresource: u64,
+    subresource: u32,
     before: u32,
     after: u32,
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -288,7 +289,7 @@ fn run(store: &Store, hz: Key<i64>, stop: &AtomicBool) -> Result<(), String> {
             check(alloc_reset(allocators[i]), "CommandAllocator::Reset")?;
             check(reset(list, allocators[i], std::ptr::null_mut()), "Reset")?;
             let target = targets[i];
-            let to = |before, after| Barrier { kind: 0, flags: 0, resource: target, subresource: 0xffff_ffff, before, after };
+            let to = |before, after| Barrier { kind: 0, flags: 0, resource: target, subresource: 0xffff_ffff, before, after, _pad: 0 };
             barrier(list, 1, &to(PRESENT, RENDER_TARGET));
             let t = frame as f32 / rate as f32;
             let colour = [0.15 + 0.1 * (t * 0.9).sin(), 0.2 + 0.1 * (t * 0.6).sin(), 0.35 + 0.15 * (t * 0.4).cos(), 1.0];
