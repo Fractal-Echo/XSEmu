@@ -373,6 +373,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 Type: D3D12_COMMAND_LIST_TYPE_COPY,
                 ..Default::default()
             })?;
+            name_it(&queue, || "victory aside copy queue".into());
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.CopyBufferRegion(&to, 0, &from, 0, 16);
@@ -452,6 +453,7 @@ pub(crate) fn with_copy_queue_sync(
                 Type: D3D12_COMMAND_LIST_TYPE_COPY,
                 ..Default::default()
             })?;
+            name_it(&queue, || "victory aside copy queue".into());
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.CopyBufferRegion(&to, 0, &from, 0, 16);
@@ -1344,8 +1346,8 @@ fn create() -> anyhow::Result<Host> {
                 tracing::info!("GPU-based validation on");
             }
         }
-        // Diagnostics: device-removed data (the command that faulted, the
-        // faulting address), read when the device is removed.
+        // Device-removed data (the command that faulted, the faulting
+        // address), read when the device is removed (`VICTORY_D3D12_DRED`).
         if dred_any() {
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
             if D3D12GetDebugInterface(&mut dred).is_ok()
@@ -1486,6 +1488,7 @@ fn create() -> anyhow::Result<Host> {
                 })
                 .context("CreateCommandQueue(DIRECT)")?,
         };
+        name_it(&queue, || "victory direct queue".into());
         let fence: ID3D12Fence = device
             .CreateFence(0, D3D12_FENCE_FLAG_NONE)
             .context("CreateFence")?;
@@ -2612,11 +2615,13 @@ fn record_twin_copy(
     }
 }
 
-/// Whether device-removed data is on (`VICTORY_D3D12_DRED`, diagnostics
-/// builds).
+/// Whether device-removed data is on (`VICTORY_D3D12_DRED`, off unless set;
+/// any build). A release build has breadcrumbs and the faulting address, as
+/// `light` has; the marker texts (one for every command a list notes) are a
+/// diagnostics build's.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DRED") && !dred_faults() && !dred_light())
+    *ON.get_or_init(|| crate::switch::on("VICTORY_D3D12_DRED") && !dred_faults() && !dred_light())
 }
 
 /// Breadcrumbs and the faulting address, but no markers and no texts
@@ -2625,9 +2630,7 @@ pub(crate) fn dred_on() -> bool {
 /// for every command is what makes the whole of it slow.
 pub(crate) fn dred_light() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "light")
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "light"))
 }
 
 /// Any of the three.
@@ -2640,9 +2643,7 @@ pub(crate) fn dred_any() -> bool {
 /// it costs next to nothing and can stay on while the title is played.
 pub(crate) fn dred_faults() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults"))
 }
 
 /// The lists alive while device-removed data is on, by the number their name
@@ -2847,7 +2848,6 @@ pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
 }
 
 fn name_with(object: &impl Interface, text: impl FnOnce() -> String) {
-    #[cfg(feature = "diagnostics")]
     if crate::book::on()
         && let Ok(resource) = object.cast::<ID3D12Resource>()
     {
@@ -6880,11 +6880,15 @@ impl Host {
             let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
             #[cfg(feature = "diagnostics")]
             let indirects = indirects::Shared::default();
-            #[cfg(feature = "diagnostics")]
-            if dred_on() || dred_light() {
+            // The breadcrumbs name a list that stopped by the name it has.
+            let number = (dred_on() || dred_light()).then(|| {
                 static NUMBER: AtomicU32 = AtomicU32::new(0);
                 let number = NUMBER.fetch_add(1, Ordering::Relaxed);
                 name(&list, || format!("victory host list {number}"));
+                number
+            });
+            #[cfg(feature = "diagnostics")]
+            if let Some(number) = number {
                 let mut all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
                 if number.is_multiple_of(256) {
                     all.retain(|_, l| l.0.strong_count() > 0);
@@ -6898,6 +6902,8 @@ impl Host {
                     ),
                 );
             }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = number;
             // The list is open and empty: its run is timed from here.
             let meter = crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw();
             Ok(HostList {
@@ -7691,6 +7697,7 @@ impl Host {
                             Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
                             ..Default::default()
                         })?;
+                        name_it(&queue, || "victory prelude copy queue".into());
                         Ok(((allocator, list), queue))
                     })()
                 };
@@ -9587,8 +9594,8 @@ impl Host {
                     }
                 }
                 text.push_str(&crate::shadow::near(va));
+                text.push_str(&pack::near(va));
                 text.push_str(&crate::descriptor::host::near_heaps(va));
-                #[cfg(feature = "diagnostics")]
                 text.push_str(&crate::book::at_loss(va));
             }
             // The plain output: the extended one (with marker texts) came
@@ -9621,8 +9628,9 @@ impl Host {
                     let history =
                         std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
                     text.push_str(&format!(
-                        "; a list stopped at command {done} of {} (op {})",
-                        p.BreadcrumbCount, history[done as usize].0
+                        "; a list stopped at command {done} of {} ({}, the first not finished)",
+                        p.BreadcrumbCount,
+                        crate::book::op_name(history[done as usize].0)
                     ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
@@ -9636,7 +9644,17 @@ impl Host {
                     .flatten()
                     .next()
                     .unwrap_or_default();
-                    text.push_str(&format!(" of \"{named}\""));
+                    let queue = [
+                        (!p.pCommandQueueDebugNameW.is_null()).then(|| p.pCommandQueueDebugNameW.to_string().unwrap_or_default()),
+                        (!p.pCommandQueueDebugNameA.is_null()).then(|| {
+                            std::ffi::CStr::from_ptr(p.pCommandQueueDebugNameA.cast()).to_string_lossy().into_owned()
+                        }),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .next()
+                    .unwrap_or_default();
+                    text.push_str(&format!(" of \"{named}\" on queue \"{queue}\""));
                     // Not one of the caller's: by the name.
                     #[cfg(feature = "diagnostics")]
                     let by_name = list_number(&named).and_then(|n| {
@@ -13763,7 +13781,6 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
-        #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer
         {
@@ -13843,7 +13860,6 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
-        #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer
         {
@@ -16051,7 +16067,6 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
-        #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer
         {
@@ -16206,7 +16221,6 @@ impl Host {
                 &mut buffer,
             )
         };
-        #[cfg(feature = "diagnostics")]
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
@@ -16324,7 +16338,13 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
             .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
             .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
             .map_or("no marker", |(_, s)| s.as_str());
-        text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
+        let finished = if i < done { "done" } else { "not finished" };
+        // Without markers (a release build) each command is its kind alone.
+        if markers.is_empty() {
+            text.push_str(&format!("; command {i} ({}, {finished})", crate::book::op_name(op.0)));
+        } else {
+            text.push_str(&format!("; command {i} ({}, {finished}): {marker}", crate::book::op_name(op.0)));
+        }
     }
     text
 }
