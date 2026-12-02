@@ -101,6 +101,7 @@ pub struct CommandSignature {
 
 /// The console's `D3D12_COMMAND_SIGNATURE_DESC`, the PC's layout.
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct CommandSignatureDesc {
     pub stride: u32,
     pub count: u32,

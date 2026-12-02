@@ -339,20 +339,28 @@ unsafe extern "system" fn get_type<T: List>(p: *mut Com<T>) -> u32 {
 }
 
 unsafe extern "system" fn close<T: List>(p: *mut Com<T>) -> Hresult {
-    rec(p).close()
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult { rec(p).close() })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "command list::Close", || format!("p = {:?}", p))
 }
 
 /// `Reset(allocator, initial pipeline)`. Pipelines arrive with Phase 6; until then a list that
 /// starts with one is refused.
 unsafe extern "system" fn reset<T: List>(p: *mut Com<T>, allocator: *mut c_void, pipeline: *mut c_void) -> Hresult {
-    if !pipeline.is_null() {
-        return E_INVALIDARG;
-    }
-    // SAFETY: the title's allocator pointer.
-    match unsafe { ComPtr::<Allocator>::from_title(allocator) } {
-        Some(a) => rec(p).reset(a),
-        None => E_INVALIDARG,
-    }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        if !pipeline.is_null() {
+            return E_INVALIDARG;
+        }
+        // SAFETY: the title's allocator pointer.
+        match unsafe { ComPtr::<Allocator>::from_title(allocator) } {
+            Some(a) => rec(p).reset(a),
+            None => E_INVALIDARG,
+        }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "command list::Reset", || format!("p = {:?}, allocator = {:?}, pipeline = {:?}", p, allocator, pipeline))
 }
 
 unsafe extern "system" fn kickoff<T: List>(p: *mut Com<T>) {

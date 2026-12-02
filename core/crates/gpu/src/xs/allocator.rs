@@ -168,9 +168,14 @@ impl Class for Allocator {
 /// The title resets an allocator once its fence says the GPU is done with it. Title fences only
 /// move after the host's, so the host allocator is free too.
 unsafe extern "system" fn reset(p: This) -> Hresult {
-    // SAFETY: the table only reaches this through our allocators.
-    match unsafe { (*p).inner.host.Reset() } {
-        Ok(()) => S_OK,
-        Err(e) => e.code().0,
-    }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the table only reaches this through our allocators.
+        match unsafe { (*p).inner.host.Reset() } {
+            Ok(()) => S_OK,
+            Err(e) => e.code().0,
+        }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12CommandAllocator::Reset", || format!("p = {:?}", p))
 }
