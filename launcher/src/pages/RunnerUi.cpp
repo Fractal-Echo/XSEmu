@@ -403,8 +403,8 @@ void openVersionPicker(QWidget* window, Services& s, const QString& runnerId)
     d->setObjectName(QStringLiteral("versionPicker"));
     d->setIcon(QStringLiteral("refresh"), int(Theme::Tone::Accent));
     d->setTitle(QStringLiteral("Versions of %1").arg(spec.name));
-    auto* lead = new Label(build ? QStringLiteral("GitHub lists these commits of github.com/%1, newest first. Building one takes as long as a first install, and the copy you have keeps working until it finishes.").arg(spec.repo)
-                                 : QStringLiteral("GitHub lists these releases of github.com/%1, newest first. The one you pick is downloaded and checked before it replaces the copy you have, which is kept for rollback.").arg(spec.repo),
+    auto* lead = new Label(build ? QStringLiteral("%1 lists these commits of %2, newest first. Building one takes as long as a first install, and the copy you have keeps working until it finishes.").arg(spec.forgeName(), spec.sourceLabel())
+                                 : QStringLiteral("%1 lists these releases of %2, newest first. The one you pick is downloaded and checked before it replaces the copy you have, which is kept for rollback.").arg(spec.forgeName(), spec.sourceLabel()),
                            Label::Style::Small, Theme::Role::Text2);
     lead->setWordWrap(true);
     d->body()->addWidget(lead);
