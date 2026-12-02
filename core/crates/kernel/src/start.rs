@@ -316,6 +316,14 @@ pub fn prepare_thread() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Readies the calling thread for title code when it isn't yet: a thread that started before the
+/// title ran, which a module calls title code on (a callback).
+pub fn ready_thread() {
+    if !prepared() {
+        let _ = prepare_thread();
+    }
+}
+
 /// The calling thread has its title TLS.
 fn prepared() -> bool {
     let Some(slot) = *SLOT.lock().unwrap_or_else(|e| e.into_inner()) else { return false };

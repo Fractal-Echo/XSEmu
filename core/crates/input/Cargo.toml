@@ -1,10 +1,24 @@
 [package]
 name = "xsemu-input"
+description = "GameInput: the PC's behind the console's interface, or the Core's own with no devices."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+xsemu-settings.workspace = true
+xsemu-telemetry.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Performance",
+  "Win32_System_Threading",
+] }
 
 [lints]
 workspace = true
