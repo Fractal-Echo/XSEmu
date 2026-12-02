@@ -26,14 +26,14 @@ licences). No game files, console SDK headers or binaries, keys or dumps in the 
 | Path | What it is for |
 |---|---|
 | `src/main.cpp` | Entry point: services, the main window, the command-line lever (`--state`, `--grab`, `--list-states`). |
-| `src/core/` | Everything without UI, built as the `xsemu_core` library and unit tested. Runners: `Runner.{h,cpp}` (the curated runner list, pins, tokens, the recommendation), `RunnerManager` (install state, which runner a game runs with, install/update/move/uninstall), `RunnerInstall`, `RunnerUpdate`, `CustomRunner`, `Toolchains`. Running: `EmulatorController` (Play, launch checks, the control pipe), `WarmupController` (pre-cache), `ProcessGate`, `ProcessTree`, `NativeWindow`, `Protocol`, `ProgressParsers`, `LaunchConfig`, `TitleConfig`. Library and art: `Library`, `GameManifest`, `CoverArtService`. Saves: `SaveStore`, `SaveTransfer`, `SaveArchive`, `SaveImport`, `SaveNativeZip`, `SaveWgs`. Settings: `AppSettings`, `SettingsProfile`, `Paths`. Updates: `UpdateService`, `Release`. |
+| `src/core/` | Everything without UI, built as the `xsemu_core` library and unit tested. Runners: `Runner.{h,cpp}` (the curated runner list, pins, tokens, the recommendation), `RunnerManager` (install state, which runner a game runs with, install/update/move/uninstall), `RunnerInstall`, `RunnerUpdate`, `CustomRunner`, `Toolchains`. Running: `EmulatorController` (Play, launch checks, the control pipe), `WarmupController` (pre-cache), `ProcessGate`, `ProcessTree`, `NativeWindow`, `Protocol` (the launcher protocol's lines, v1 and v2's settings), `ProgressParsers`, `LaunchConfig`, `TitleConfig` (top-level scalars of `xcl.toml` and of the per-title Core settings file, `Paths::coreSettingsToml`). Library and art: `Library`, `GameManifest`, `CoverArtService`. Saves: `SaveStore`, `SaveTransfer`, `SaveArchive`, `SaveImport`, `SaveNativeZip`, `SaveWgs`. Settings: `AppSettings`, `SettingsProfile`, `Paths`. Updates: `UpdateService`, `Release`. |
 | `src/pages/` | The pages: Library, Game details, Runners (and `RunnerUi`, `RunsWithPicker`, `CustomRunnerDialog`), Warm-up (pre-cache), Saves, First launch (Quick Start), the settings share/import dialogs. `src/pages/settings/` holds one file per Settings section. |
 | `src/shell/` | The frameless main window, sidebar, floating bar, in-game view (`InGameView`) and launch-error dialogs (`LaunchErrors`). |
 | `src/widgets/` | The component kit (Button, Badge, Card, Dialog, SegmentedControl, CoverTile, ProgressBlock, …). |
 | `src/theme/` | Design tokens, light and dark palettes, the style sheet. |
 | `src/app/` | Service wiring (`Services`) and the screenshot lever (`DevLever`, dev builds only). |
 | `resources/` | Icons (SVG), the Qt resource file, Windows branding (`.rc`, icon). |
-| `tools/fake-xsemu/` | A stand-in program that speaks the launcher protocol and plays runners in tests (`FAKE_XSEMU_SCENARIO`). |
+| `tools/fake-xsemu/` | A stand-in program that speaks the launcher protocol and plays runners in tests (`FAKE_XSEMU_SCENARIO`; `settings` speaks protocol v2's settings). |
 | `third_party/miniz/` | Vendored miniz (MIT) for save ZIPs; provenance in its `PROVENANCE.md`. |
 | `tests/` | Qt Test programs (`tst_*.cpp`, registered in `tests/CMakeLists.txt`), stand-ins (`fake-cargo.cpp`, `fake-custom-runner-tools.cpp`, `reparent-helper.cpp`) and fixtures (`fixtures/games`, `fixtures/xcl-data`). |
 
@@ -54,7 +54,8 @@ harness); the crates marked "empty" hold only a `lib.rs` saying what they will o
 `xsemu-core.exe` is its own process. The launcher starts it like any protocol Core
 (`run --host-hwnd <hex> --control-pipe <name> <game folder>`) and it draws into a child window of
 the in-game view. F3 goes to the launcher as a `key` event and comes back as `overlay`. Settings
-use protocol v2's `settings`/`setting`/`set` lines (docs/launcher-protocol.md).
+use protocol v2's `settings`/`setting`/`set` lines (docs/launcher-protocol.md): the launcher saves
+each changed value in the title's `core-settings.toml` and passes it back with `run --settings`.
 
 | Path | Owns | Tests |
 |---|---|---|
