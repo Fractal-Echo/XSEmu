@@ -5,11 +5,29 @@
 
 #[cfg(windows)]
 pub mod gpu;
+#[cfg(windows)]
+pub mod title;
 pub mod workload;
 
 use xsemu_settings::{Apply, Def, Kind};
 
 pub const SETTINGS: &[Def] = &[
+    Def {
+        id: "harness.title",
+        group: "Harness",
+        label: "Synthetic title",
+        help: "Run a synthetic title on the console's d3d12 (d3d12_xs) in place of the harness's own drawing: it clears and copies into its own display resources and presents them at its frame rate.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
+    },
+    Def {
+        id: "harness.title_hz",
+        group: "Harness",
+        label: "Synthetic title frame rate",
+        help: "The frame interval the synthetic title sets with SetFrameIntervalX.",
+        kind: Kind::Int { min: 15, max: 120, default: 30, unit: "Hz" },
+        apply: Apply::Live,
+    },
     Def {
         id: "harness.gpu_iterations",
         group: "Harness",

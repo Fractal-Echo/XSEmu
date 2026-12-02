@@ -4,26 +4,28 @@
 //! serialise their own calls and the Core adds no lock on that path beyond the channel.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAGS, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
-    ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
+    D3D12_FENCE_FLAG_NONE, ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
 };
 use windows::core::Interface;
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::thread::{Role, spawn};
 
-use super::abi::Iface;
+use super::abi::{Edition, Iface};
 use super::allocator::{Kind, Segment};
 use super::com::{Class, Com, ComPtr, E_INVALIDARG, Hresult, S_OK, Unknown, downcast};
 use super::device::Device;
 use super::fence::Fence;
+use super::frame::{PlaneParams, ScreenFrame};
 use super::list::{Batch, recorder};
+use super::timing::Timer;
 
 /// The PC-shaped queue description (`CreateCommandQueue`, `GetDesc`).
 #[repr(C)]
@@ -66,6 +68,7 @@ enum Op {
     Event(u32, Vec<u8>),
     Marker(u32, Vec<u8>),
     EndEvent,
+    Present(ScreenFrame, ComPtr<Device>),
 }
 
 // SAFETY: host fences are free-threaded; segments are `Send`.
@@ -83,13 +86,22 @@ pub struct Queue {
     pub fields: QueueFields,
     pub host: ID3D12CommandQueue,
     pub kind: Kind,
+    /// `direct0`, `dma1`, …: its submit thread's and its GPU time's name.
+    pub name: String,
     desc: QueueDesc,
     ops: Option<Sender<Op>>,
     thread: Option<JoinHandle<()>>,
     /// Lists executed while open, for the queue's `KickoffX`.
     streaming: Mutex<Vec<Unknown>>,
+    /// Signalled after the work before each `PresentX`: the presenter waits on it, on this
+    /// queue's own timeline.
+    present_fence: ID3D12Fence,
+    presents: AtomicU64,
     device: ComPtr<Device>,
 }
+
+/// How often an idle submit thread reads its queue's finished timestamps.
+const HARVEST: std::time::Duration = std::time::Duration::from_millis(100);
 
 static QUEUES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
@@ -103,13 +115,26 @@ impl Queue {
         };
         // SAFETY: a valid device and description.
         let host: ID3D12CommandQueue = unsafe { device.inner.gpu.device.CreateCommandQueue(&host_desc)? };
+        // SAFETY: a valid device.
+        let present_fence: ID3D12Fence = unsafe { device.inner.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
         let (tx, rx) = channel::<Op>();
         let submit = host.clone();
         let n = QUEUES[kind as usize].fetch_add(1, Ordering::Relaxed);
-        let thread = spawn(&format!("gpu.submit/{}{n}", kind.label()), Role::GpuSubmit, move || {
+        let name = format!("{}{n}", kind.label());
+        let mut timer = Timer::new(&device.inner.gpu.device, &host, kind, &name);
+        let thread_name = format!("gpu.submit/{name}");
+        let thread = spawn(&thread_name, Role::GpuSubmit, move || {
             let _scope = owner_scope(Owner::TitleGraphics);
-            for op in rx {
-                run(&submit, op);
+            loop {
+                match rx.recv_timeout(HARVEST) {
+                    Ok(op) => run(&submit, &mut timer, op),
+                    Err(RecvTimeoutError::Timeout) => {
+                        if let Some(t) = &mut timer {
+                            t.harvest();
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
             }
         })
         .map_err(|e| windows::core::Error::new(windows::core::HRESULT(super::com::E_FAIL), e.to_string()))?;
@@ -117,10 +142,13 @@ impl Queue {
             fields: QueueFields { kind: kind.console(), _pad: 0 },
             host,
             kind,
+            name,
             desc: QueueDesc { kind: kind.console(), priority: pc_priority, flags, node_mask: 0 },
             ops: Some(tx),
             thread: Some(thread),
             streaming: Mutex::new(Vec::new()),
+            present_fence,
+            presents: AtomicU64::new(0),
             device,
         })
     }
@@ -149,7 +177,7 @@ impl Drop for Queue {
 }
 
 /// The submit thread's side of one operation.
-fn run(host: &ID3D12CommandQueue, op: Op) {
+fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, op: Op) {
     // SAFETY (whole function): a valid host queue; fences and lists are live while held here.
     match op {
         Op::Execute(batches) => {
@@ -158,14 +186,14 @@ fn run(host: &ID3D12CommandQueue, op: Op) {
                 match b {
                     Batch::Closed(segments) => ready.extend(segments),
                     Batch::Stream(rx) => {
-                        execute(host, &mut ready);
+                        execute(host, timer, &mut ready);
                         for s in rx {
-                            execute(host, &mut vec![s]);
+                            execute(host, timer, &mut vec![s]);
                         }
                     }
                 }
             }
-            execute(host, &mut ready);
+            execute(host, timer, &mut ready);
         }
         Op::Signal(f, v) => {
             // SAFETY: as above.
@@ -181,17 +209,26 @@ fn run(host: &ID3D12CommandQueue, op: Op) {
         Op::Marker(meta, data) => unsafe { host.SetMarker(meta, Some(data.as_ptr().cast()), data.len() as u32) },
         // SAFETY: as above.
         Op::EndEvent => unsafe { host.EndEvent() },
+        Op::Present(frame, device) => {
+            // SAFETY: as above.
+            if unsafe { host.Signal(&frame.fence, frame.value) }.is_ok() {
+                device.inner.frames.deliver(frame);
+            }
+        }
     }
 }
 
 /// One host `ExecuteCommandLists` for the segments gathered so far.
-fn execute(host: &ID3D12CommandQueue, segments: &mut Vec<Arc<Segment>>) {
+fn execute(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, segments: &mut Vec<Arc<Segment>>) {
     if segments.is_empty() {
         return;
     }
     let lists: Vec<Option<ID3D12CommandList>> = segments.iter().map(|s| s.list().cast().ok()).collect();
-    // SAFETY: closed host lists of this queue's type.
-    unsafe { host.ExecuteCommandLists(&lists) };
+    match timer {
+        Some(t) => t.execute(host, &lists),
+        // SAFETY: closed host lists of this queue's type.
+        None => unsafe { host.ExecuteCommandLists(&lists) },
+    }
     segments.clear();
 }
 
@@ -204,6 +241,10 @@ fn this<'a>(p: This) -> &'a Queue {
 
 impl Class for Queue {
     const IFACE: Iface = Iface::CommandQueue;
+
+    fn edition(&self) -> Edition {
+        self.device.inner.edition
+    }
 
     fn methods() -> Vec<(&'static str, usize)> {
         vec![
@@ -221,6 +262,7 @@ impl Class for Queue {
             ("GetTimestampFrequency", timestamp_frequency as *const () as usize),
             ("GetClockCalibration", clock_calibration as *const () as usize),
             ("KickoffX", kickoff as *const () as usize),
+            ("PresentX", present_x as *const () as usize),
             ("GetDesc", get_desc as *const () as usize),
         ]
     }
@@ -284,6 +326,25 @@ fn payload(data: *const c_void, size: u32) -> Vec<u8> {
     }
     // SAFETY: the title's PIX payload of `size` bytes.
     unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) }.to_vec()
+}
+
+/// `PresentX(plane count, planes, parameters)`: the planes reach the screen once everything this
+/// queue ran before has finished on the host. The parameters (immediate threshold, extended
+/// descriptions, flags) tune the console's flip timing, which the Core's presenter owns.
+unsafe extern "system" fn present_x(p: This, count: u32, planes: *const PlaneParams, _params: *const c_void) -> Hresult {
+    let called = super::frame::now();
+    // SAFETY: the title's plane array.
+    let (token, planes) = match unsafe { super::frame::planes(count, planes) } {
+        Ok(v) => v,
+        Err(hr) => return hr,
+    };
+    let q = this(p);
+    let frames = &q.device.inner.frames;
+    let value = q.presents.fetch_add(1, Ordering::AcqRel) + 1;
+    let fence = q.present_fence.clone();
+    frames.presented(token, called);
+    q.send(Op::Present(ScreenFrame { token, planes, fence, value }, q.device.clone()));
+    S_OK
 }
 
 unsafe extern "system" fn set_marker(p: This, metadata: u32, data: *const c_void, size: u32) {
