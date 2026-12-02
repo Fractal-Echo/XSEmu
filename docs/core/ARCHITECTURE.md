@@ -432,5 +432,6 @@ The title's threads on the host's processors (section 3.1): `cpus.rs` plans, onc
 - `SetThreadAffinityMask`, `Get`/`SetThreadGroupAffinity` (group 0 only), `GetProcessAffinityMask` (the title's 7 or 14 bits), `SetThreadIdealProcessor` and `GetCurrentProcessorNumber` take and give title masks and numbers. Each thread's title mask and ideal processor are kept as the title set them, because the host's mask can't tell apart title processors that share a host core.
 - Priorities and `SetProcessPriorityBoost` stay the host's: the GDK documents no console difference.
 - The plan uses SMT off until `run` reads the title's `SMTEnabled` (in `VirtualMachine`, MicrosoftGame.config).
+- `GetLogicalProcessorInformation` (`sysinfo.rs`) describes the title's processors, never the PC's: 7 cores (SMT pairs with SMT on), each with a 32 KiB L1 data cache, a 32 KiB L1 instruction cache and a 512 KiB L2, an L3 of 4 MiB per cluster (title cores 0-3 and 4-6), one package and one NUMA node, with 64-byte lines. The L1 data and L2 sizes and the two clusters are the GDK's. The L1 instruction size, the associativities and the L3 size are Zen 2's: the GDK doesn't say what the console reports.
 
-Next in Phase 3: the rest of the boot set: `VirtualAlloc`/`VirtualFree`/`VirtualQuery` and xmem, `psm-appnotify`, processor and memory information; then d3d12_xs device creation.
+Next in Phase 3: the rest of the boot set: `VirtualAlloc`/`VirtualFree`/`VirtualQuery` and xmem, `psm-appnotify`, memory information; then d3d12_xs device creation.
