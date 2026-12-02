@@ -9,6 +9,7 @@
 mod bytes;
 pub mod census;
 pub mod container;
+pub mod ir;
 pub mod isa;
 
 use std::fmt;

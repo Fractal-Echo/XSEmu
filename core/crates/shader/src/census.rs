@@ -6,6 +6,7 @@ use std::fmt::{self, Write as _};
 use std::hash::{DefaultHasher, Hasher};
 
 use crate::container::{Dxbc, Shader, StageIo};
+use crate::ir::{Program, effects::effects};
 use crate::isa::{DecodeError, Decoder};
 
 #[derive(Clone, Debug, Default)]
@@ -33,6 +34,12 @@ pub struct Census {
     /// Native programs whose every word decoded.
     pub decoded_programs: u64,
     pub native_programs: u64,
+    /// Native programs that didn't go into blocks, by reason.
+    pub cfg_failed: BTreeMap<String, u64>,
+    /// Native programs in blocks, with loops, and that index their registers.
+    pub in_blocks: u64,
+    pub with_loops: u64,
+    pub indexed: u64,
     seen: HashSet<u64>,
 }
 
@@ -77,6 +84,14 @@ impl Census {
             self.native_dwords += n.code.len() as u64;
             self.native_programs += 1;
             self.decode(&n.code);
+            match Program::build(&n.code, n.stage, n.wave) {
+                Ok(p) => {
+                    self.in_blocks += 1;
+                    self.with_loops += u64::from(!p.loops().is_empty());
+                    self.indexed += u64::from(p.instructions().any(|i| effects(i, n.wave).indexed));
+                }
+                Err(e) => *self.cfg_failed.entry(cfg_key(e)).or_default() += 1,
+            }
             if let StageIo::Ps { patches, .. } = &n.io {
                 *self.export_patches.entry(patches.len()).or_default() += 1;
             }
@@ -107,6 +122,16 @@ impl Census {
             e.0 += n;
             e.1 += 1;
         }
+    }
+}
+
+fn cfg_key(e: crate::ir::cfg::CfgError) -> String {
+    use crate::ir::cfg::CfgError;
+    match e {
+        CfgError::Decode(_, e) => format!("undecoded {}", undecoded_key(e)),
+        CfgError::BadTarget(_) => "a branch into no instruction".into(),
+        CfgError::Indirect(op) => format!("indirect {}", op.name()),
+        e => e.to_string(),
     }
 }
 
@@ -160,6 +185,10 @@ impl fmt::Display for Census {
         line(&mut out, "failed", self.failed.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
         writeln!(out, "native code {} KiB", self.native_dwords * 4 / 1024)?;
         writeln!(out, "decoded: {} of {} native programs entirely", self.decoded_programs, self.native_programs)?;
+        writeln!(out, "in blocks: {} ({} with loops, {} indexing registers)", self.in_blocks, self.with_loops, self.indexed)?;
+        for (k, n) in &self.cfg_failed {
+            writeln!(out, "  not in blocks, {k}: {n}")?;
+        }
         let mut bad: Vec<_> = self.undecoded.iter().collect();
         bad.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         for (k, (n, p)) in bad {
@@ -209,6 +238,8 @@ mod tests {
         assert_eq!((census.native_programs, census.decoded_programs), (2, 1));
         assert_eq!(census.ops.get("s_endpgm"), Some(&(1, 1)));
         assert_eq!(census.undecoded.get("encoding 0x30"), Some(&(1, 1)));
+        assert_eq!(census.in_blocks, 1);
+        assert_eq!(census.cfg_failed.get("undecoded encoding 0x30"), Some(&1));
         let text = census.to_string();
         assert!(text.starts_with("containers 3 (1 duplicates), parsed 3, failed 0"), "{text}");
     }

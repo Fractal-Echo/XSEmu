@@ -31,7 +31,7 @@ fn valu(op: Op, enc: ValuEnc, v: Valu) -> Inst {
 const SRCS: [Operand; 3] = [Operand::Vgpr(201), Operand::Sgpr(33), Operand::Float(InlineFloat::NegFour)];
 
 /// Every form an operation can be written in, with fields set to values that would show a misplaced bit.
-fn forms(op: Op) -> Vec<Inst> {
+pub(crate) fn forms(op: Op) -> Vec<Inst> {
     let one = |words, fields| vec![Inst { op, words, fields }];
     let lit = Operand::Literal(0xDEAD_BEEF);
     match op.format() {

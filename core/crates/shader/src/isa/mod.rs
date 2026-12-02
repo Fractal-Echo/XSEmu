@@ -606,3 +606,6 @@ pub struct Flat {
 
 #[cfg(test)]
 mod tests;
+/// Every form an operation can take, with telltale field values (tests of other modules walk them).
+#[cfg(test)]
+pub(crate) use tests::forms as sample_forms;
