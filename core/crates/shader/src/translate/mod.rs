@@ -75,7 +75,7 @@ pub struct Translated {
 const MODEL: u32 = 6;
 
 pub fn translate(native: &NativeProgram) -> Result<Translated> {
-    translate_with(native, &[])
+    translate_with(native, &[], false)
 }
 
 /// The space of the test dump's UAV, `u0`: a raw buffer.
@@ -86,13 +86,20 @@ pub const DUMP_SPACE: u32 = 100;
 /// of the group whatever EXEC holds. Groups go along x only. For the dispatch tests.
 #[cfg(any(test, feature = "testing"))]
 pub fn translate_dumping(native: &NativeProgram, dump: &[Operand]) -> Result<Translated> {
-    translate_with(native, dump)
+    translate_with(native, dump, false)
 }
 
-fn translate_with(native: &NativeProgram, dump: &[Operand]) -> Result<Translated> {
+/// [`translate_dumping`] with a 64-lane program in pairs even where [`layout`] would run it in halves, which pairs
+/// always can: for measuring what pairs cost against halves. The translator itself only ever uses [`layout`]'s choice.
+#[cfg(any(test, feature = "testing"))]
+pub fn translate_dumping_in_pairs(native: &NativeProgram, dump: &[Operand]) -> Result<Translated> {
+    translate_with(native, dump, true)
+}
+
+fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Result<Translated> {
     let StageIo::Cs(io) = &native.io else { return Err(Refusal::Stage(native.stage)) };
     let program = Program::build(&native.code, native.stage, native.wave).map_err(Refusal::Cfg)?;
-    let layout = layout(&program);
+    let layout = if pairs && native.wave == Wave::W64 { Layout::Pairs } else { layout(&program) };
     let mut m = Module::new();
     let t = Types::new(&mut m);
     let user_sgprs = io.user_sgprs();
