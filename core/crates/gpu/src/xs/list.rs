@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
 
-use super::abi::Iface;
+use super::abi::{Edition, Iface};
 use super::allocator::{Allocator, Kind, Segment};
 use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, Hresult, S_OK, Unknown, downcast};
 use super::device::Device;
@@ -269,8 +269,14 @@ fn shared<T: List>() -> Vec<(&'static str, usize)> {
 impl Class for GraphicsList {
     const IFACE: Iface = Iface::GraphicsCommandList;
 
+    fn edition(&self) -> Edition {
+        self.rec.device.inner.edition
+    }
+
     fn methods() -> Vec<(&'static str, usize)> {
-        shared::<GraphicsList>()
+        let mut m = shared::<GraphicsList>();
+        m.extend(super::commands::graphics());
+        m
     }
 
     fn parent(&self) -> Option<Unknown> {
@@ -281,8 +287,14 @@ impl Class for GraphicsList {
 impl Class for DmaList {
     const IFACE: Iface = Iface::DmaCommandList;
 
+    fn edition(&self) -> Edition {
+        self.rec.device.inner.edition
+    }
+
     fn methods() -> Vec<(&'static str, usize)> {
-        shared::<DmaList>()
+        let mut m = shared::<DmaList>();
+        m.extend(super::commands::dma());
+        m
     }
 
     fn parent(&self) -> Option<Unknown> {

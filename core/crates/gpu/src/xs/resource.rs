@@ -1,0 +1,409 @@
+//! Resources on the memory model (docs/core/ARCHITECTURE.md, sections 5.2 and 6.4). A console
+//! resource is memory at an address, and the address is the same for the CPU and the GPU.
+//!
+//! - Memory the CPU reaches is one copy in RAM that both sides use in place; nothing copies it on
+//!   the CPU. A committed CPU-visible buffer is a host buffer on the matching host heap, mapped for
+//!   its lifetime, its address the mapping, charged to `title.graphics`. A buffer placed on the
+//!   title's own memory reaches those pages through the host's view of them as a heap ([`Chunk`],
+//!   `OpenExistingHeapFromAddress`); a host without that call (Wine's vkd3d) cannot place one.
+//! - GPU-only resources (default heaps: render targets, depth, textures, GPU buffers) exist only in
+//!   VRAM, charged to `gpu.targets`, `gpu.textures` or `gpu.buffers`. A committed one gets an
+//!   address range with no memory behind it, so its GPU address is its own; a placed one keeps the
+//!   title's address, and the title's pages under it are never touched.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+use windows::core::Interface;
+use xsemu_memory::Region;
+use xsemu_telemetry::alloc::owner_scope;
+use xsemu_telemetry::{Charge, Domain, Owner, charge};
+
+use super::abi::Iface;
+use super::com::{Class, Com, ComPtr, E_INVALIDARG, Hresult, S_OK, Unknown};
+use super::descriptors::HostView;
+use super::device::Device;
+use super::states;
+
+/// Title pages the host sees as a heap: one whole `VirtualAlloc` allocation (that is what
+/// `OpenExistingHeapFromAddress` opens). Opening pins the pages, so a chunk lives only while a
+/// resource on it does.
+pub struct Chunk {
+    pub heap: ID3D12Heap,
+    pub base: u64,
+}
+
+// SAFETY: D3D12 heaps are free-threaded.
+unsafe impl Send for Chunk {}
+// SAFETY: as above.
+unsafe impl Sync for Chunk {}
+
+/// Open chunks by allocation base, shared by the resources placed in them.
+#[derive(Default)]
+pub struct Chunks(Mutex<HashMap<u64, Weak<Chunk>>>);
+
+impl Chunks {
+    /// The chunk holding `address`.
+    pub fn open(&self, device: &ID3D12Device, address: u64) -> windows::core::Result<Arc<Chunk>> {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a query of our own address space.
+        let n = unsafe { VirtualQuery(Some(address as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if n == 0 || info.AllocationBase.is_null() {
+            return Err(windows::core::Error::new(windows::core::HRESULT(E_INVALIDARG), "no title memory at that address"));
+        }
+        let base = info.AllocationBase as u64;
+        let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = open.get(&base).and_then(Weak::upgrade) {
+            return Ok(c);
+        }
+        let d3: ID3D12Device3 = device.cast()?;
+        // SAFETY: the base of a committed allocation in this process.
+        let heap: ID3D12Heap = unsafe { d3.OpenExistingHeapFromAddress(base as *const c_void)? };
+        let c = Arc::new(Chunk { heap, base });
+        open.retain(|_, w| w.strong_count() > 0);
+        open.insert(base, Arc::downgrade(&c));
+        Ok(c)
+    }
+}
+
+/// What a resource's address is backed by; held for its lifetime.
+enum Backing {
+    /// A committed CPU-visible buffer: host memory both sides reach, mapped for the resource's
+    /// lifetime; its address is the mapping.
+    Mapped,
+    /// The title's own memory, under a placed buffer.
+    Title { _chunk: Arc<Chunk> },
+    /// An address range with nothing behind it, for a committed GPU-only resource.
+    Address { _range: Region },
+    /// The title's range, under a placed GPU-only resource.
+    TitleRange,
+}
+
+/// Every live resource by serial, so a descriptor (bytes in title memory) can name one without
+/// keeping it alive.
+static LIVE: Mutex<Option<HashMap<u64, usize>>> = Mutex::new(None);
+static SERIAL: AtomicU64 = AtomicU64::new(1);
+
+/// The console resource object is just the header (16 bytes); everything here is the Core's.
+#[repr(C)]
+pub struct Resource {
+    pub host: ID3D12Resource,
+    /// The description as the title gave it, console values and all.
+    pub desc: D3D12_RESOURCE_DESC,
+    pub address: u64,
+    /// Where the title's resource starts in `host`: a buffer placed at an address the host can't
+    /// place at (host buffers sit on 64 KiB) is the tail of a host buffer placed at the 64 KiB
+    /// boundary below it.
+    pub offset: u64,
+    pub cpu_visible: bool,
+    pub serial: u64,
+    heap: D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    /// Host views made for descriptors that name this resource, by the view's bytes.
+    pub views: Mutex<Vec<(u32, [u8; 24], HostView)>>,
+    backing: Backing,
+    _charge: Option<Charge>,
+    pub device: ComPtr<Device>,
+}
+
+// SAFETY: D3D12 resources are free-threaded; the rest is plain data and mutex-guarded state.
+unsafe impl Send for Resource {}
+// SAFETY: as above.
+unsafe impl Sync for Resource {}
+
+/// The host's description of a console one.
+pub fn host_desc(console: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Layout: D3D12_TEXTURE_LAYOUT(states::host_texture_layout(console.Layout.0 as u32) as i32),
+        Flags: D3D12_RESOURCE_FLAGS(states::host_resource_flags(console.Flags.0 as u32) as i32),
+        Alignment: 0,
+        ..*console
+    }
+}
+
+fn is_buffer(d: &D3D12_RESOURCE_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+}
+
+/// The host heap and initial state for a CPU-visible buffer: upload and readback keep the states
+/// the host requires of them, a custom heap keeps its CPU page property in the system pool.
+fn host_cpu_heap(heap: &D3D12_HEAP_PROPERTIES) -> (D3D12_HEAP_PROPERTIES, D3D12_RESOURCE_STATES) {
+    match heap.Type {
+        D3D12_HEAP_TYPE_UPLOAD => {
+            (D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }, D3D12_RESOURCE_STATE_GENERIC_READ)
+        }
+        D3D12_HEAP_TYPE_READBACK => {
+            (D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_RESOURCE_STATE_COPY_DEST)
+        }
+        _ => (
+            D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: heap.CPUPageProperty,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+            D3D12_RESOURCE_STATE_COMMON,
+        ),
+    }
+}
+
+fn cpu_visible(heap: &D3D12_HEAP_PROPERTIES) -> bool {
+    match heap.Type {
+        D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_READBACK => true,
+        D3D12_HEAP_TYPE_CUSTOM => heap.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+        _ => false,
+    }
+}
+
+/// Where a GPU-only resource's VRAM shows in the census.
+fn vram_owner(d: &D3D12_RESOURCE_DESC) -> Owner {
+    let target =
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if is_buffer(d) {
+        Owner::GpuBuffers
+    } else if d.Flags.0 & target.0 != 0 {
+        Owner::GpuTargets
+    } else {
+        Owner::GpuTextures
+    }
+}
+
+const PAGE64K: u64 = 0x10000;
+
+fn round64k(n: u64) -> u64 {
+    n.div_ceil(PAGE64K) * PAGE64K
+}
+
+fn invalid(what: &str) -> windows::core::Error {
+    windows::core::Error::new(windows::core::HRESULT(E_INVALIDARG), what)
+}
+
+impl Resource {
+    /// `CreateCommittedResource(X)`.
+    pub fn committed(
+        device: ComPtr<Device>,
+        heap: D3D12_HEAP_PROPERTIES,
+        heap_flags: D3D12_HEAP_FLAGS,
+        desc: D3D12_RESOURCE_DESC,
+        state: u32,
+        clear: Option<&D3D12_CLEAR_VALUE>,
+    ) -> windows::core::Result<Resource> {
+        let host_desc = host_desc(&desc);
+        let host_state = D3D12_RESOURCE_STATES(states::host_state(state) as i32);
+        let gpu = &device.inner.gpu.device;
+        if cpu_visible(&heap) {
+            if !is_buffer(&desc) {
+                return Err(invalid("a CPU-visible heap holds buffers only"));
+            }
+            let (host_heap, host_state) = host_cpu_heap(&heap);
+            let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: valid descriptions and out pointer.
+            unsafe { gpu.CreateCommittedResource(&host_heap, D3D12_HEAP_FLAG_NONE, &host_desc, host_state, None, &mut r)? };
+            let host = r.ok_or_else(|| invalid("no resource"))?;
+            let mut at: *mut c_void = std::ptr::null_mut();
+            // SAFETY: a CPU-visible buffer, mapped for its lifetime.
+            unsafe { host.Map(0, None, Some(&mut at))? };
+            let ram = charge(Owner::TitleGraphics, Domain::Ram, desc.Width);
+            return Ok(Self::make(device, host, desc, at as u64, true, heap, heap_flags, Backing::Mapped, Some(ram)));
+        }
+        let mut r: Option<ID3D12Resource> = None;
+        let default = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        // SAFETY: valid descriptions and out pointer.
+        unsafe {
+            gpu.CreateCommittedResource(&default, D3D12_HEAP_FLAG_NONE, &host_desc, host_state, clear.map(|c| c as *const _), &mut r)?
+        };
+        let host = r.ok_or_else(|| invalid("no resource"))?;
+        // SAFETY: a valid device and description.
+        let size = unsafe { gpu.GetResourceAllocationInfo(0, &[host_desc]) }.SizeInBytes;
+        let range = Region::reserve(None, round64k(size.max(1)) as usize, vram_owner(&desc)).map_err(|e| invalid(&e.to_string()))?;
+        let vram = charge(vram_owner(&desc), Domain::Vram, size);
+        let address = range.base();
+        Ok(Self::make(device, host, desc, address, false, heap, heap_flags, Backing::Address { _range: range }, Some(vram)))
+    }
+
+    /// `CreatePlacedResourceX`: a resource at a title address.
+    pub fn placed_at(
+        device: ComPtr<Device>,
+        address: u64,
+        desc: D3D12_RESOURCE_DESC,
+        state: u32,
+        clear: Option<&D3D12_CLEAR_VALUE>,
+    ) -> windows::core::Result<Resource> {
+        let host_desc = host_desc(&desc);
+        let host_state = D3D12_RESOURCE_STATES(states::host_state(state) as i32);
+        let gpu = &device.inner.gpu.device;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        if is_buffer(&desc) {
+            let chunk = device.inner.chunks.open(gpu, address)?;
+            let into = address - chunk.base;
+            let offset = into % PAGE64K;
+            let wide =
+                D3D12_RESOURCE_DESC { Width: host_desc.Width + offset, Flags: host_desc.Flags | cross_adapter(&chunk.heap), ..host_desc };
+            let host = placed(gpu, &chunk.heap, into - offset, &wide, host_state)?;
+            let mut r = Self::make(device, host, desc, address, true, heap, D3D12_HEAP_FLAG_NONE, Backing::Title { _chunk: chunk }, None);
+            r.offset = offset;
+            return Ok(r);
+        }
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: valid descriptions and out pointer.
+        unsafe { gpu.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &host_desc, host_state, clear.map(|c| c as *const _), &mut r)? };
+        let host = r.ok_or_else(|| invalid("no resource"))?;
+        // SAFETY: a valid device and description.
+        let size = unsafe { gpu.GetResourceAllocationInfo(0, &[host_desc]) }.SizeInBytes;
+        let vram = charge(vram_owner(&desc), Domain::Vram, size);
+        Ok(Self::make(device, host, desc, address, false, heap, D3D12_HEAP_FLAG_NONE, Backing::TitleRange, Some(vram)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make(
+        device: ComPtr<Device>,
+        host: ID3D12Resource,
+        desc: D3D12_RESOURCE_DESC,
+        address: u64,
+        cpu_visible: bool,
+        heap: D3D12_HEAP_PROPERTIES,
+        heap_flags: D3D12_HEAP_FLAGS,
+        backing: Backing,
+        charge: Option<Charge>,
+    ) -> Resource {
+        Resource {
+            host,
+            desc,
+            address,
+            offset: 0,
+            cpu_visible,
+            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+            heap,
+            heap_flags,
+            views: Mutex::new(Vec::new()),
+            backing,
+            _charge: charge,
+            device,
+        }
+    }
+
+    /// The resource a descriptor names, if it is still alive.
+    pub fn live(raw: u64, serial: u64) -> Option<ComPtr<Resource>> {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if live.as_ref()?.get(&serial) != Some(&(raw as usize)) {
+            return None;
+        }
+        // SAFETY: the entry is removed in the resource's drop, under this lock, so the object's
+        // memory is valid while we hold it.
+        unsafe { ComPtr::upgrade(raw as *mut Com<Resource>) }
+    }
+}
+
+/// Puts a new resource in the registry descriptors read; call once it has its final address.
+pub fn register(r: &ComPtr<Resource>) {
+    let _scope = owner_scope(Owner::TitleGraphics);
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(r.inner.serial, r.as_raw() as usize);
+}
+
+impl Drop for Resource {
+    fn drop(&mut self) {
+        if let Some(live) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            live.remove(&self.serial);
+        }
+        let views = std::mem::take(&mut *self.views.lock().unwrap_or_else(|e| e.into_inner()));
+        for (_, _, v) in views {
+            self.device.inner.views.free(v);
+        }
+    }
+}
+
+/// A heap opened on title memory is a cross-adapter heap, and the host places only cross-adapter
+/// resources in one.
+fn cross_adapter(heap: &ID3D12Heap) -> D3D12_RESOURCE_FLAGS {
+    // SAFETY: a valid heap.
+    let flags = unsafe { heap.GetDesc() }.Flags;
+    if flags.contains(D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER) { D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER } else { D3D12_RESOURCE_FLAG_NONE }
+}
+
+fn placed(
+    gpu: &ID3D12Device,
+    heap: &ID3D12Heap,
+    offset: u64,
+    desc: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> windows::core::Result<ID3D12Resource> {
+    let mut r: Option<ID3D12Resource> = None;
+    // SAFETY: a valid heap and description; the out pointer is ours.
+    unsafe { gpu.CreatePlacedResource(heap, offset, desc, state, None, &mut r)? };
+    r.ok_or_else(|| invalid("no resource"))
+}
+
+type This = *mut Com<Resource>;
+
+fn this<'a>(p: This) -> &'a Resource {
+    // SAFETY: the table only reaches these functions through our resources.
+    unsafe { &(*p).inner }
+}
+
+impl Class for Resource {
+    const IFACE: Iface = Iface::Resource;
+
+    fn methods() -> Vec<(&'static str, usize)> {
+        vec![
+            ("Map", map as *const () as usize),
+            ("Unmap", unmap as *const () as usize),
+            ("GetDesc", get_desc as *const () as usize),
+            ("GetGPUVirtualAddress", gpu_address as *const () as usize),
+            ("GetHeapProperties", heap_properties as *const () as usize),
+        ]
+    }
+
+    fn parent(&self) -> Option<Unknown> {
+        Some(self.device.clone().into())
+    }
+
+    fn named(&self, name: &[u16]) {
+        super::device::name_host(&self.host, name);
+    }
+}
+
+/// `Map`: CPU-visible memory is the title's own, so the pointer is the resource's address.
+unsafe extern "system" fn map(p: This, subresource: u32, _read: *const c_void, out: *mut *mut c_void) -> Hresult {
+    let r = this(p);
+    if !r.cpu_visible || subresource != 0 {
+        return E_INVALIDARG;
+    }
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = r.address as *mut c_void };
+    }
+    S_OK
+}
+
+unsafe extern "system" fn unmap(_: This, _subresource: u32, _written: *const c_void) {}
+
+unsafe extern "system" fn get_desc(p: This, out: *mut D3D12_RESOURCE_DESC) {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = this(p).desc };
+    }
+}
+
+/// The address the CPU uses too: console graphics memory is one address space.
+unsafe extern "system" fn gpu_address(p: This) -> u64 {
+    this(p).address
+}
+
+unsafe extern "system" fn heap_properties(p: This, props: *mut D3D12_HEAP_PROPERTIES, flags: *mut D3D12_HEAP_FLAGS) -> Hresult {
+    let r = this(p);
+    // SAFETY: the title's out pointers, either may be null.
+    unsafe {
+        if let Some(props) = props.as_mut() {
+            *props = r.heap;
+        }
+        if let Some(flags) = flags.as_mut() {
+            *flags = r.heap_flags;
+        }
+    }
+    S_OK
+}

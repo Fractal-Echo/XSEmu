@@ -10,20 +10,77 @@ pub mod abi;
 mod allocator;
 pub mod com;
 #[cfg(windows)]
+mod commands;
+#[cfg(windows)]
+mod descriptors;
+#[cfg(windows)]
 mod device;
 #[cfg(windows)]
 mod entry;
 #[cfg(windows)]
 mod fence;
 #[cfg(windows)]
+mod frame;
+#[cfg(windows)]
 mod list;
+pub mod pacing;
 #[cfg(windows)]
 mod queue;
+#[cfg(windows)]
+mod resource;
+pub mod states;
 #[cfg(all(test, windows))]
 mod testing;
+#[cfg(windows)]
+mod timing;
 
 #[cfg(windows)]
-pub use entry::install;
+pub use entry::{install, set_title_gdk};
+#[cfg(windows)]
+pub use frame::{Plane, ScreenFrame};
+
+/// What the title presents, for the Core's presenter: its frames in order behind their host
+/// fences, and the flips it reports back to the title's frame pacing.
+#[cfg(windows)]
+pub mod screen {
+    use std::time::Duration;
+
+    use super::ScreenFrame;
+    use super::entry::device;
+
+    /// The newest frame the title presented, waiting up to `timeout`; none before the title has
+    /// a device.
+    pub fn next(timeout: Duration) -> Option<ScreenFrame> {
+        let until = std::time::Instant::now() + timeout;
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            match device() {
+                Some(d) => return d.inner.frames.next(left),
+                None if left.is_zero() => return None,
+                None => std::thread::sleep(left.min(Duration::from_millis(5))),
+            }
+        }
+    }
+
+    /// The presenter showed the frame with `token`.
+    pub fn flipped(token: u64) {
+        if let Some(d) = device() {
+            d.inner.frames.flipped(token);
+        }
+    }
+
+    /// The display's refresh rate, for the title's vblank events; false before the title has a
+    /// device to give it to.
+    pub fn set_refresh(hz: f32) -> bool {
+        match device() {
+            Some(d) => {
+                d.inner.frames.set_refresh(hz);
+                true
+            }
+            None => false,
+        }
+    }
+}
 
 /// One function or data symbol the Core answers for a console module.
 #[derive(Clone, Copy, Debug)]
