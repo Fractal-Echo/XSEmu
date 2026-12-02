@@ -23,7 +23,7 @@ mod tests {
     #[test]
     fn writes_the_os_saw_reach_the_mirrors_that_read_them() {
         let len = 16 * UNIT as usize;
-        let mut region = Region::reserve_watched(None, len, Owner::TitleImage).unwrap();
+        let mut region = Region::reserve_watched(None, len, Owner::TitleGraphics).unwrap();
         region.commit(0, len, Protect::ReadWrite).unwrap();
         let base = region.base();
         let mut tracker = Tracker::new(base, len as u64);

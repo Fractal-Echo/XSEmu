@@ -162,7 +162,7 @@ mod tests {
 
     #[test]
     fn a_watched_region_reports_each_written_page_once() {
-        let mut r = Region::reserve_watched(None, 0x10000, Owner::TitleImage).unwrap();
+        let mut r = Region::reserve_watched(None, 0x10000, Owner::TitleGraphics).unwrap();
         r.commit(0, 0x10000, Protect::ReadWrite).unwrap();
         let mut seen = Vec::new();
         r.take_written(&mut seen).unwrap();
