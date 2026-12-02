@@ -67,7 +67,7 @@ pub fn lane_local(seed: u64, wave: Wave, threads: u32) -> Case {
 /// A [`lane_local`] program run by a pixel program over a row of `threads` pixels, its vector registers compared.
 pub fn pixel(seed: u64, wave: Wave, threads: u32) -> Case {
     let mut case = Gen::new(seed, wave, false).case(format!("pixel-{}-{seed}", lanes(wave)), threads);
-    case.stage = crate::container::HwStage::Ps;
+    case.pixel = Some(super::Pixels { input_addr: 1 << 15, ..Default::default() });
     case.groups = 1;
     let keep: Vec<bool> = case.dump.iter().map(|o| matches!(o, Vgpr(_))).collect();
     case.floats = case.floats.iter().zip(&keep).filter(|(_, k)| **k).map(|(f, _)| *f).collect();
@@ -263,7 +263,7 @@ impl Gen {
         let floats = dump.iter().map(|o| matches!(o, Vgpr(9..=12))).collect();
         Case {
             name,
-            stage: crate::container::HwStage::Cs,
+            pixel: None,
             code: self.a.finish(),
             wave: if self.wide { Wave::W64 } else { Wave::W32 },
             threads,

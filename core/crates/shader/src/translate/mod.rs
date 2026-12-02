@@ -113,10 +113,10 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Resu
             let layout = if pairs && native.wave == Wave::W64 { Layout::Pairs } else { layout(&program) };
             (layout, None, io.user_sgprs())
         }
-        StageIo::Ps { input_addr, .. } => {
+        StageIo::Ps { inputs, input_addr, .. } => {
             let layout = if native.wave == Wave::W64 { Layout::Lower } else { Layout::Wave32 };
             let users = native.layout.iter().map(|p| u32::from(native.stage.user_sgpr(p.user_data)) + p.sgprs).max().unwrap_or(0);
-            (layout, Some(pixel::Pixel::new(&program, *input_addr, !dump.is_empty())?), users.min(32) as u8)
+            (layout, Some(pixel::Pixel::new(&program, inputs, *input_addr, !dump.is_empty())?), users.min(32) as u8)
         }
         _ => return Err(Refusal::Stage(native.stage)),
     };
@@ -605,6 +605,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             }
             Fields::Flat(f) if inst.op.format() == Format::Global => self.per_lane(|cx| memory::global(cx, inst.op, f)),
             Fields::Exp(e) if self.pixel.is_some() => self.export(e),
+            Fields::Vintrp { vdst, vsrc, attr, chan } if self.pixel.is_some() => self.interp(inst.op, *vsrc, *chan, *attr, *vdst),
             _ => Err(Refusal::Op(inst.op)),
         }
     }

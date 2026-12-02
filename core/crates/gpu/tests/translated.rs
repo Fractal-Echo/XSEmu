@@ -15,8 +15,12 @@ use xsemu_shader::translate::PIXEL_DUMP_WIDTH;
 /// Runs `container` with the case's user data and title memory, and returns the dump and the memory after it.
 fn run(warp: &Warp, container: &[u8], case: &Case) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
     let memory: Vec<_> = case.memory.iter().map(|(address, bytes)| TitleMemory { address: *address, bytes }).collect();
-    match case.stage {
-        HwStage::Ps => warp.draw_with(&draw::cover(), container, &case.user_data, &memory, case.out_bytes(), [PIXEL_DUMP_WIDTH, 1]),
+    match case.stage() {
+        HwStage::Ps => {
+            let attributes = case.pixel.as_ref().map(|p| p.attributes.clone()).unwrap_or_default();
+            let vertex = draw::cover(&attributes);
+            warp.draw_with(&vertex, container, &case.user_data, &memory, case.out_bytes(), [PIXEL_DUMP_WIDTH, 1])
+        }
         _ => warp.run_with(container, &case.user_data, &memory, case.out_bytes(), [case.groups, 1, 1]),
     }
 }
@@ -68,7 +72,7 @@ fn translated_programs_compute_what_the_reference_does() {
     let mut with_memory = 0;
     for case in suite() {
         let layout = case.layout().expect("every case goes into blocks");
-        let layout = if case.stage == HwStage::Ps { format!("pixel {layout:?}") } else { format!("{layout:?}") };
+        let layout = if case.pixel.is_some() { format!("pixel {layout:?}") } else { format!("{layout:?}") };
         eprintln!("{} ({layout})", case.name);
         let translated = case.translate().unwrap_or_else(|e| panic!("{}: {e}", case.name));
         let verdict = run(warp, &translated.container, &case).and_then(|(dump, memory)| case.check(&dump, &memory));

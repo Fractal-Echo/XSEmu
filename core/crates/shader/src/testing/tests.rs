@@ -62,12 +62,12 @@ fn every_case_translates_in_its_layout() {
         }
         let layout = case.layout().unwrap();
         let want = match (case.wave, case.name.starts_with("lane-local")) {
-            (Wave::W64, _) if case.stage == crate::container::HwStage::Ps => vec![Layout::Lower],
+            (Wave::W64, _) if case.pixel.is_some() => vec![Layout::Lower],
             (Wave::W32, _) => vec![Layout::Wave32],
             (Wave::W64, true) => vec![Layout::Halves],
             (Wave::W64, false) => vec![Layout::Pairs, Layout::Halves],
         };
-        let program = Program::build(&case.code, case.stage, case.wave).unwrap();
+        let program = Program::build(&case.code, case.stage(), case.wave).unwrap();
         assert!(want.contains(&layout), "{}: {layout:?} {:?}", case.name, crate::ir::halves::cross_half(&program).first());
         *layouts.entry(format!("{layout:?}")).or_insert(0) += 1;
     }
@@ -157,7 +157,7 @@ fn the_reference_reads_typed_records_at_their_components_alignment() {
 
 #[test]
 fn the_covering_vertex_shader_is_valid_dxil() {
-    if let Some(verdict) = dxv("cover", &super::draw::cover()) {
+    if let Some(verdict) = dxv("cover", &super::draw::cover(&[[[1.0; 4]; 3]; 2])) {
         assert_eq!(verdict, Ok(()));
     }
 }
