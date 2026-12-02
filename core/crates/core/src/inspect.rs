@@ -5,7 +5,7 @@
 //! protections and its unwind table. Imports are bound by the kernel's binder: the census lists the
 //! ones that trap, a line says where every import went (the Core, the title's DLLs, the host, a
 //! trap), and the DLLs of the title's folder that its imports needed are listed with their bases
-//! (laid out at their preferred bases, or with \`--map\` mapped and bound in turn).
+//! (laid out at their preferred bases, or with `--map` mapped and bound in turn).
 
 use std::fmt::Write as _;
 use std::path::Path;

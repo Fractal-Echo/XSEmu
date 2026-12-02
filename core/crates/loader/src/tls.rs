@@ -11,7 +11,7 @@ const MAX_CALLBACKS: u32 = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tls {
-    /// The initialised part of each thread's block, as RVAs into the image; empty (\`0..0\`) when
+    /// The initialised part of each thread's block, as RVAs into the image; empty (`0..0`) when
     /// the directory only has callbacks.
     pub raw_data: Range<u32>,
     /// Zeroed bytes after the template.

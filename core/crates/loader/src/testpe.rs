@@ -1,7 +1,9 @@
 //! A small PE32+ image built byte by byte for the tests: four sections, two imported modules (by
 //! name and by ordinal), one delay-loaded module, a TLS directory with one callback, an export
 //! directory (a function, an empty slot and a forwarder), and the relocations for every absolute
-//! address in it.
+//! address in it. Its code: the entry (a `DllMain` counting its calls at +0x210c), the TLS callback
+//! (counting at +0x2108), and at +0x1040 a function returning the first u32 of the calling
+//! thread's TLS block.
 
 pub const BASE: u64 = 0x1_4000_0000;
 const HEADERS: u32 = 0x400;
@@ -93,8 +95,15 @@ impl Builder {
         }
 
         let at = file_of;
-        i.file[at(0x1000) as usize] = 0xc3;
-        i.file[at(0x1020) as usize] = 0xc3;
+        // The entry, a DllMain: counts its calls at 0x210c and returns TRUE.
+        i.bytes(at(0x1000), &[0xff, 0x05, 0x06, 0x11, 0, 0, 0xb8, 1, 0, 0, 0, 0xc3]);
+        // The TLS callback: counts its calls at 0x2108.
+        i.bytes(at(0x1020), &[0xff, 0x05, 0xe2, 0x10, 0, 0, 0xc3]);
+        // Reads the first u32 of this thread's TLS block: the TLS index from 0x2100, then gs:[0x58].
+        i.bytes(
+            at(0x1040),
+            &[0x8b, 0x05, 0xba, 0x10, 0, 0, 0x65, 0x48, 0x8b, 0x0c, 0x25, 0x58, 0, 0, 0, 0x48, 0x8b, 0x04, 0xc1, 0x8b, 0x00, 0xc3],
+        );
         i.u64(at(0x2000), BASE + 0x1010);
 
         let names = [(0x3200, "kernel.dll"), (0x3210, "gfx.dll"), (0x3220, "late.dll")];

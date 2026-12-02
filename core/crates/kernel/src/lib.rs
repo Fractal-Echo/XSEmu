@@ -21,6 +21,8 @@ mod exports;
 pub mod host;
 mod modules;
 #[cfg(windows)]
+pub mod start;
+#[cfg(windows)]
 pub mod trap;
 
 pub use binder::{Binder, HostLookup, MakeTrap, Route, Tally};

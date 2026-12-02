@@ -13,7 +13,7 @@ xsemu-loader.workspace = true
 [target.'cfg(windows)'.dependencies]
 xsemu-memory.workspace = true
 xsemu-telemetry.workspace = true
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Memory"] }
 
 [dev-dependencies]
 xsemu-loader = { workspace = true, features = ["testpe"] }

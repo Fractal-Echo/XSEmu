@@ -41,7 +41,7 @@ pub struct TitleDlls {
     how: How,
     modules: Mutex<HashMap<String, Result<Module, String>>>,
     #[cfg(windows)]
-    mapped: Mutex<Vec<xsemu_loader::map::Mapped>>,
+    mapped: Mutex<Vec<(String, xsemu_loader::map::Mapped)>>,
     /// DLLs whose mapping failed after their exports were given out, kept so those addresses stay
     /// valid memory.
     #[cfg(windows)]
@@ -104,6 +104,20 @@ impl TitleDlls {
         }
     }
 
+    /// The DLLs mapped so far, in the order their start-up runs: each after the DLLs it imports
+    /// from, since a DLL finishes mapping only after its imports are bound.
+    #[cfg(windows)]
+    pub fn images(&self) -> Vec<crate::start::Image> {
+        let mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
+        mapped
+            .iter()
+            .map(|(name, m)| {
+                let l = &m.loaded;
+                crate::start::Image { name: name.clone(), base: l.base, entry: l.entry, tls: l.tls.clone(), dll: true }
+            })
+            .collect()
+    }
+
     /// Every DLL loaded so far, by file name: its base, or why it couldn't be loaded.
     pub fn loaded(&self) -> Vec<(String, Result<u64, String>)> {
         let mut out: Vec<_> = self.lock().iter().map(|(f, m)| (f.clone(), m.as_ref().map(|m| m.base).map_err(Clone::clone))).collect();
@@ -145,7 +159,7 @@ impl TitleDlls {
         };
         self.settle(file, Ok(Module { base: staged.base(), exports: staged.exports().clone() }));
         match staged.finish(pe, binder) {
-            Ok(m) => self.mapped.lock().unwrap_or_else(|e| e.into_inner()).push(m),
+            Ok(m) => self.mapped.lock().unwrap_or_else(|e| e.into_inner()).push((file.to_owned(), m)),
             Err(held) => {
                 self.settle(file, Err(held.error.to_string()));
                 self.held.lock().unwrap_or_else(|e| e.into_inner()).push(held);
@@ -181,8 +195,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let [(file, Ok(base))] = &b.title().loaded()[..] else { panic!("{:?}", b.title().loaded()) };
         assert_eq!((file.as_str(), route), ("kernel.dll", Route::Title(base + 0x1000)));
-        // SAFETY: the sample's entry is mapped, executable and holds a \`ret\`.
-        assert_eq!(unsafe { *((base + 0x1000) as *const u8) }, 0xc3);
+        // SAFETY: the sample's entry is mapped and readable.
+        assert_eq!(unsafe { *((base + 0x1000) as *const u8) }, 0xff, "the sample's code is there");
         let t = b.tally();
         assert_eq!(t.get(Route::Missing(Source::Title)), 2, "the sample's own imports of kernel.dll looked in itself: {t}");
         assert_eq!(t.get(Route::Missing(Source::Host)), 1, "gfx.dll isn't on the host: {t}");
