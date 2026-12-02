@@ -1,3 +1,49 @@
-//! Console shader binaries to DXIL (decode, IR, passes, emitter), pipeline states, the async compile pool and the L0-L3 caches. Ray-tracing shader stages go in `src/rt/`.
+//! Console shader binaries to DXIL (decode, IR, passes, emitter), pipeline states, the async compile pool and the L0-L3 caches
+//! (docs/core/ARCHITECTURE.md, section 7). Ray-tracing shader stages go in `src/rt/`.
 //!
-//! Empty until Phase 6 of docs/core/ARCHITECTURE.md fills it.
+//! - [`container`]: what a title hands to pipeline creation. A DXBC container whose `DXIL` part may carry the console
+//!   compiler's index of blobs around the bitcode, among them the GFX10 machine code with its register and root layout.
+//! - [`census`]: counts over a set of containers (forms, stages, wave sizes, failures), for runs on the PC that must bring
+//!   back numbers and nothing else.
+
+mod bytes;
+pub mod census;
+pub mod container;
+
+use std::fmt;
+
+/// Why a shader could not be read or translated. Titles' shaders are untrusted input: every malformed byte is an error,
+/// never a panic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The bytes don't start with a DXBC header.
+    NotDxbc,
+    /// The bytes break the format: a size, offset or count that doesn't hold.
+    Malformed(&'static str),
+    /// Well formed, but a version or construct this crate doesn't read yet.
+    Unsupported(&'static str),
+}
+
+impl Error {
+    /// A short, stable label for counting failures (the census keys on it).
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Error::NotDxbc => "not a DXBC container",
+            Error::Malformed(why) | Error::Unsupported(why) => why,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::NotDxbc => f.write_str("not a DXBC container"),
+            Error::Malformed(why) => write!(f, "malformed shader: {why}"),
+            Error::Unsupported(why) => write!(f, "unsupported shader: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;

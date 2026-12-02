@@ -1,0 +1,165 @@
+//! Counts over a set of shader containers. Runs against a title's shaders happen on the PC only, and bring back these
+//! numbers and nothing else: no bytes, names or hashes of the title's shaders.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::{self, Write as _};
+use std::hash::{DefaultHasher, Hasher};
+
+use crate::container::{Dxbc, Shader, StageIo};
+
+#[derive(Clone, Debug, Default)]
+pub struct Census {
+    /// Containers found, counting each distinct one once.
+    pub containers: u64,
+    /// Containers found again with the same bytes.
+    pub duplicates: u64,
+    /// Containers that failed to parse, by reason.
+    pub failed: BTreeMap<&'static str, u64>,
+    pub forms: BTreeMap<&'static str, u64>,
+    /// Native programs by hardware stage and wave size ("cs w64").
+    pub programs: BTreeMap<String, u64>,
+    /// `XDAT` entries by kind.
+    pub index_kinds: BTreeMap<u32, u64>,
+    /// Programs by their bitcode's size class.
+    pub bitcode: BTreeMap<&'static str, u64>,
+    /// Pixel programs whose exports carry patches, and how many render targets they patch.
+    pub export_patches: BTreeMap<usize, u64>,
+    pub native_dwords: u64,
+    seen: HashSet<u64>,
+}
+
+impl Census {
+    /// Adds the one container at the start of `bytes`, and returns its size if it was one.
+    pub fn add(&mut self, bytes: &[u8]) -> Option<usize> {
+        let dxbc = Dxbc::parse(bytes).ok()?;
+        let size = dxbc.bytes.len();
+        let mut h = DefaultHasher::new();
+        h.write(dxbc.bytes);
+        if !self.seen.insert(h.finish()) {
+            self.duplicates += 1;
+            return Some(size);
+        }
+        self.containers += 1;
+        match Shader::parse(dxbc.bytes) {
+            Ok(shader) => self.tally(&shader),
+            Err(e) => *self.failed.entry(e.reason()).or_default() += 1,
+        }
+        Some(size)
+    }
+
+    /// Adds every container embedded in `bytes` (a file of them, or a binary that carries some).
+    pub fn scan(&mut self, bytes: &[u8]) {
+        let mut at = 0;
+        while let Some(found) = find(&bytes[at..], b"DXBC") {
+            at += found;
+            at += self.add(&bytes[at..]).unwrap_or(4);
+        }
+    }
+
+    fn tally(&mut self, shader: &Shader<'_>) {
+        *self.forms.entry(shader.form().label()).or_default() += 1;
+        if let Some(p) = &shader.program {
+            for e in &p.index {
+                *self.index_kinds.entry(e.kind).or_default() += 1;
+            }
+            *self.bitcode.entry(size_class(p.bitcode.len())).or_default() += 1;
+        }
+        for n in &shader.native {
+            *self.programs.entry(format!("{} w{}", n.stage.label(), n.wave.lanes())).or_default() += 1;
+            self.native_dwords += n.code.len() as u64;
+            if let StageIo::Ps { patches, .. } = &n.io {
+                *self.export_patches.entry(patches.len()).or_default() += 1;
+            }
+        }
+    }
+}
+
+fn size_class(len: usize) -> &'static str {
+    match len {
+        0 => "none",
+        1..crate::container::STUB_BITCODE_BYTES => "stub",
+        crate::container::STUB_BITCODE_BYTES..16384 => "under 16 KiB",
+        16384..262144 => "16-256 KiB",
+        _ => "256 KiB or more",
+    }
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+impl fmt::Display for Census {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut out = String::new();
+        let failed: u64 = self.failed.values().sum();
+        writeln!(
+            out,
+            "containers {} ({} duplicates), parsed {}, failed {}",
+            self.containers,
+            self.duplicates,
+            self.containers - failed,
+            failed
+        )?;
+        let line = |out: &mut String, title: &str, items: Vec<(String, u64)>| -> fmt::Result {
+            if !items.is_empty() {
+                let items: Vec<String> = items.into_iter().map(|(k, n)| format!("{k} {n}")).collect();
+                writeln!(out, "{title}: {}", items.join(", "))?;
+            }
+            Ok(())
+        };
+        line(&mut out, "forms", self.forms.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
+        line(&mut out, "native programs", self.programs.iter().map(|(k, n)| (k.clone(), *n)).collect())?;
+        line(&mut out, "bitcode", self.bitcode.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
+        line(&mut out, "index kinds", self.index_kinds.iter().map(|(k, n)| (format!("{k:#04x}"), *n)).collect())?;
+        line(&mut out, "pixel programs by patched render targets", self.export_patches.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
+        line(&mut out, "failed", self.failed.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
+        writeln!(out, "native code {} KiB", self.native_dwords * 4 / 1024)?;
+        f.write_str(&out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::container::native::build::{Stage, fssm_blob, xbch};
+    use crate::container::{HwStage, build, program};
+
+    fn native_container(code: &[u32]) -> Vec<u8> {
+        let packed = xbch(&fssm_blob(&[Stage::new(HwStage::Cs, code)]));
+        let part = program::build::part(5, (6, 5), &program::build::bitcode(64), &[(0x0d, &packed)]);
+        build::dxbc(&[(b"DXIL", &part)])
+    }
+
+    #[test]
+    fn a_scan_finds_containers_between_other_bytes_and_counts_each_once() {
+        let a = native_container(&[1, 2]);
+        let b = native_container(&[3]);
+        let pc = build::dxbc(&[(b"DXIL", &program::build::part(0, (6, 0), &program::build::bitcode(400), &[]))]);
+        let mut file = b"header DXBC but not a container ".to_vec();
+        for c in [&a, &b, &a, &pc] {
+            file.extend_from_slice(c);
+            file.extend_from_slice(b"padding");
+        }
+        let mut census = Census::default();
+        census.scan(&file);
+        assert_eq!((census.containers, census.duplicates), (3, 1));
+        assert_eq!(census.forms.get("native"), Some(&2));
+        assert_eq!(census.forms.get("dxil"), Some(&1));
+        assert_eq!(census.programs.get("cs w64"), Some(&2));
+        assert_eq!(census.index_kinds.get(&0x0d), Some(&2));
+        assert_eq!(census.bitcode.get("stub"), Some(&2));
+        assert_eq!(census.native_dwords, 3);
+        let text = census.to_string();
+        assert!(text.starts_with("containers 3 (1 duplicates), parsed 3, failed 0"), "{text}");
+    }
+
+    #[test]
+    fn containers_that_break_are_counted_by_reason() {
+        let mut bad = native_container(&[1]);
+        let at = bad.windows(4).position(|w| w == b"XBCH").unwrap();
+        bad[at + 4] = 9;
+        let mut census = Census::default();
+        census.scan(&bad);
+        assert_eq!(census.failed.get("XBCH version"), Some(&1));
+    }
+}
