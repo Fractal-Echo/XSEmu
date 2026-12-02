@@ -60,6 +60,10 @@ impl Pipe {
         Ok(Pipe { handle, write: Mutex::new(write), lines })
     }
 
+    pub(crate) fn raw(&self) -> HANDLE {
+        self.handle.0
+    }
+
     /// The lines received since the last call, or `None` once the launcher closed the pipe.
     pub fn received(&self) -> Option<Vec<String>> {
         let mut out = Vec::new();
