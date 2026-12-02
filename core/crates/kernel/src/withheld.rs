@@ -172,6 +172,9 @@ const NT: &[&str] = &[
     "LdrLoadDll",
     "LdrFindEntryForAddress",
     "LdrEnumerateLoadedModules",
+    "LdrResolveDelayLoadedAPI",
+    "LdrResolveDelayLoadsFromDll",
+    "RtlFindExportedRoutineByName",
 ];
 
 /// The UCRT's functions that take a path or start a process, beyond the ones the Core owns.
@@ -307,6 +310,8 @@ mod tests {
             "ZwCreateFile",
             "LdrGetProcedureAddress",
             "GetProcAddressForCaller",
+            "RtlFindExportedRoutineByName",
+            "LdrResolveDelayLoadedAPI",
             "NtSetValueKey",
             "_wsystem",
             "_wspawnvp",

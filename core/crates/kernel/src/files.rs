@@ -97,7 +97,7 @@ unsafe extern "system" {
 
 /// The families and names these functions take over.
 pub fn exports() -> Vec<Export> {
-    let win32: [(&'static str, u64); 16] = [
+    let win32: [(&'static str, u64); 15] = [
         ("CreateFileW", create_file_w as *const () as u64),
         ("CreateFile2", create_file_2 as *const () as u64),
         ("DeleteFileW", delete_file_w as *const () as u64),
@@ -113,8 +113,8 @@ pub fn exports() -> Vec<Export> {
         ("GetTempPathW", get_temp_path_w as *const () as u64),
         ("GetTempPath2W", get_temp_path_w as *const () as u64),
         ("SetFileInformationByHandle", set_file_information_by_handle as *const () as u64),
-        ("DeviceIoControl", device_io_control as *const () as u64),
     ];
+    let io = [("DeviceIoControl", device_io_control as *const () as u64)];
     let ucrt: [(&'static str, u64); 4] = [
         ("fopen", fopen as *const () as u64),
         ("_wfopen", wfopen as *const () as u64),
@@ -126,6 +126,7 @@ pub fn exports() -> Vec<Export> {
     };
     [
         of(&["api-ms-win-core-file", "kernel32", "kernelbase"], &win32),
+        of(&["api-ms-win-core-io", "kernel32", "kernelbase"], &io),
         of(&["api-ms-win-crt-stdio", "api-ms-win-crt-filesystem", "ucrtbase"], &ucrt),
     ]
     .concat()
@@ -599,6 +600,8 @@ mod tests {
         assert!(package.join("data.txt").exists());
 
         let null = std::ptr::null_mut();
+        let owned = |family: &str| exports().iter().any(|e| e.family == family && e.name == "DeviceIoControl");
+        assert!(["api-ms-win-core-io", "kernel32", "kernelbase"].into_iter().all(owned), "every name it goes by");
         assert_eq!((device_io_control(0, 0x0009_00a4, null, 0, null, 0, null.cast(), null), last_error()), (0, ERROR_ACCESS_DENIED));
         // A junction the PC put in the package leads nowhere for the title.
         std::fs::create_dir_all(dir.join("outside")).unwrap();
