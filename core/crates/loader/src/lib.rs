@@ -165,7 +165,7 @@ mod tests {
         let mut image = vec![0xcc; size + 16];
         assert_eq!(load(&pe, &file, &mut image, pe.image_base + 0x10000, &Kernel).unwrap_err(), Error::Truncated("relocation target"));
         assert!(image[size..].iter().all(|&b| b == 0xcc));
-        let past_the_top = pe::USER_SPACE_END - 0x1_0000;
+        let past_the_top = pe::USER_SPACE_END - 0x1000;
         assert_eq!(
             load(&pe, &file, &mut image, past_the_top, &Kernel).unwrap_err(),
             Error::Malformed("the base leaves no room for the image")
