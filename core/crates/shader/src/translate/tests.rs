@@ -371,6 +371,8 @@ fn pixel_programs_translate_to_valid_dxil() {
         let t = translate_dumping(&ps(code, wave, addr), &[Operand::Vgpr(0), Operand::Vgpr(6), Operand::Sgpr(6)]).unwrap();
         check(&format!("pixel {wave:?}, dumping"), &t);
     }
+    let null = assemble(vec![exp(9, 0, [0; 4], true), Item::I(sopp(SEndpgm, 0))]);
+    check("pixel, a null export alone", &translate(&ps(null, Wave::W64, 0)).unwrap());
 }
 
 #[test]
