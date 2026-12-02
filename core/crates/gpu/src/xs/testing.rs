@@ -180,6 +180,46 @@ fn an_open_list_holds_the_queue_until_it_closes() {
 }
 
 #[test]
+fn a_list_dropped_while_recording_is_reused_closed() {
+    let Some(d) = title_device() else { return };
+    let a = allocator(&d, 2);
+    let f: unsafe extern "system" fn(*mut c_void, *const [u32; 4], *mut c_void, *mut c_void, *const Guid, *mut *mut c_void) -> Hresult =
+        call(d.as_raw(), "CreateCommandListX");
+    // SAFETY: CreateCommandListX's shape with no out pointer: a validation call, its list dropped open.
+    assert_eq!(
+        unsafe { f(d.as_raw(), &[2, 0, 0, 0], a.as_raw(), std::ptr::null_mut(), &IID_GRAPHICS_COMMAND_LIST, std::ptr::null_mut()) },
+        1
+    );
+    drop(list(&d, 2, &a));
+    for _ in 0..2 {
+        let l = list(&d, 2, &a);
+        assert_eq!(close(&l), S_OK, "a pooled list resets and records again");
+        assert_eq!(reset(&l, &a), S_OK);
+        assert_eq!(close(&l), S_OK);
+    }
+}
+
+#[test]
+fn a_queue_goes_away_with_an_open_list_still_streaming_to_it() {
+    let Some(d) = title_device() else { return };
+    let (q, a) = (queue(&d, 0), allocator(&d, 0));
+    let l = list(&d, 0, &a);
+    execute(&q, &[&l]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (q, l) = (std::mem::ManuallyDrop::new(q), std::mem::ManuallyDrop::new(l));
+    let (q, l) = (q.as_raw() as usize, l.as_raw() as usize);
+    std::thread::spawn(move || {
+        // SAFETY: the references this test holds, released in the title's order: the list, then the queue.
+        unsafe {
+            drop(Unknown::from_raw(l as *mut c_void));
+            drop(Unknown::from_raw(q as *mut c_void));
+        }
+        let _ = tx.send(());
+    });
+    assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "the queue's teardown finished");
+}
+
+#[test]
 fn the_graphics_list_sends_every_packet_method_to_its_table() {
     let Some(d) = title_device() else { return };
     let a = allocator(&d, 0);
