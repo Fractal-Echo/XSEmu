@@ -21,6 +21,7 @@
 //! instruction a program can't take, which is what the census counts.
 
 pub mod coverage;
+mod formats;
 mod memory;
 mod scalar;
 mod ssa;
@@ -519,7 +520,9 @@ impl<'m, 'p> Ctx<'m, 'p> {
             Fields::Smem(s) => memory::smem(self, inst.op, s),
             Fields::Valu(v) if !vector::once(inst.op) => self.per_lane(|cx| vector::lower(cx, inst.op, v)),
             Fields::Valu(v) => vector::lower(self, inst.op, v),
-            Fields::Buf(b) if inst.op.format() == Format::Mubuf => self.per_lane(|cx| memory::buffer(cx, inst.op, b)),
+            Fields::Buf(b) if matches!(inst.op.format(), Format::Mubuf | Format::Mtbuf) => {
+                self.per_lane(|cx| memory::buffer(cx, inst.op, b))
+            }
             Fields::Flat(f) if inst.op.format() == Format::Global => self.per_lane(|cx| memory::global(cx, inst.op, f)),
             _ => Err(Refusal::Op(inst.op)),
         }
