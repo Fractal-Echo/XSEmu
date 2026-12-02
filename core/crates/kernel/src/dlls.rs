@@ -112,7 +112,9 @@ impl TitleDlls {
             .iter()
             .map(|(name, m)| {
                 let l = &m.loaded;
-                crate::start::Image { name: name.clone(), base: l.base, entry: l.entry, tls: l.tls.clone(), dll: true }
+                let mut imports: Vec<String> = l.imports.iter().filter(|i| !i.delay).map(|i| file_name(&i.module)).collect();
+                imports.dedup();
+                crate::start::Image { name: name.clone(), base: l.base, entry: l.entry, tls: l.tls.clone(), dll: true, imports }
             })
             .collect()
     }
@@ -190,6 +192,17 @@ impl TitleDlls {
                 self.held.lock().unwrap_or_else(|e| e.into_inner()).push(held);
             }
         }
+    }
+
+    /// Marks a loaded DLL as refused: it gives out no exports, handle or base from now on. Its
+    /// memory stays mapped, since addresses it gave out before may still be held.
+    pub fn refuse(&self, module: &str, why: &str) {
+        self.settle(&file_name(module), Err(why.to_owned()));
+    }
+
+    /// Why the shipped DLL `module` failed to load or was refused, if it was.
+    pub fn failed(&self, module: &str) -> Option<String> {
+        self.lock().get(&file_name(module)).and_then(|m| m.as_ref().err().cloned())
     }
 
     fn settle(&self, file: &str, module: Result<Module, String>) {

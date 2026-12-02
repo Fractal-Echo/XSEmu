@@ -339,7 +339,10 @@ mod tests {
         std::fs::write(dir.join("second.dll"), &sample).unwrap();
         let mut refusing = sample.clone();
         refusing[0x407] = 0;
-        std::fs::write(dir.join("refuses.dll"), &refusing).unwrap();
+        std::fs::write(dir.join("nodll.dll"), &refusing).unwrap();
+        let mut needs = sample.clone();
+        needs[0xa00..0xa0a].copy_from_slice(b"nodll.dll\0");
+        std::fs::write(dir.join("needs.dll"), &needs).unwrap();
         let binder = Binder::new(core_exports(), TitleDlls::mapped(&dir).unwrap(), crate::host::lookup, Box::new(|_| 0xdead));
         let t = title::install(binder).unwrap();
         let pe = xsemu_loader::Pe::parse(&sample).unwrap();
@@ -394,9 +397,11 @@ mod tests {
         assert_eq!(get_proc_address(0x7ff0_0000_0000, c"Entry".as_ptr().cast()), 0x7ff0_0000_1000, "the executable's own export");
         assert_eq!(get_proc_address(0x7ff0_0000_0000, 7 as *const u8), 0, "a forwarder to a module nobody has");
 
-        assert_eq!(load_library_w(w("refuses.dll").as_ptr()), 0, "its DllMain returned FALSE");
-        assert_eq!(load_library_w(w("refuses.dll").as_ptr()), 0, "and it stays refused");
-        assert_eq!(get_module_handle_w(w("refuses.dll").as_ptr()), 0);
+        assert_eq!(load_library_w(w("nodll.dll").as_ptr()), 0, "its DllMain returned FALSE");
+        assert_eq!(load_library_w(w("nodll.dll").as_ptr()), 0, "and it stays refused");
+        assert_eq!(get_module_handle_w(w("nodll.dll").as_ptr()), 0);
+        assert_eq!(t.binder.route("nodll.dll", Name::Name("Entry")), Route::Missing(Source::Title), "nor any export");
+        assert_eq!(load_library_w(w("needs.dll").as_ptr()), 0, "a DLL importing from a refused one is refused too");
 
         assert_eq!(load_library_ex_w(w("second.dll").as_ptr(), 0, 0x2), 0, "a title DLL can't be opened as data");
         assert_ne!(load_library_ex_w(w("kernel32.dll").as_ptr(), 0, 0x2), 0, "a host module can");

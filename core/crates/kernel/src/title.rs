@@ -60,8 +60,9 @@ impl Title {
     /// refused.
     pub fn load_dll(&self, module: &str) -> Result<u64, String> {
         let _held = self.lock.enter();
-        let base = self.binder.title().ensure(&self.binder, module)?;
+        let loaded = self.binder.title().ensure(&self.binder, module);
         self.start_pending();
+        let base = loaded?;
         match self.refused(base) {
             Some(why) => Err(why),
             None => Ok(base),
@@ -76,7 +77,10 @@ impl Title {
         out
     }
 
-    /// Starts every loaded image that hasn't started yet. Called under the loader lock.
+    /// Starts every loaded image that hasn't started yet, each after the DLLs it imports from. An
+    /// image that imports from a DLL that failed or refused is refused too, as Windows fails its
+    /// load. A refused DLL gives out nothing more: no handle, no exports to later bindings.
+    /// Called under the loader lock.
     fn start_pending(&self) {
         let dlls = self.binder.title();
         let pending: Vec<_> = {
@@ -87,21 +91,21 @@ impl Title {
             }
             pending
         };
-        let refuse = |bases: &[u64], why: &str| {
-            let mut started = self.state();
-            for b in bases {
-                started.insert(*b, Err(why.to_owned()));
-            }
+        let refuse = |image: &crate::start::Image, why: String| {
+            dlls.refuse(&image.name, &why);
+            self.state().insert(image.base, Err(why));
         };
         if let Err(e) = assign_tls(&pending) {
-            refuse(&pending.iter().map(|i| i.base).collect::<Vec<_>>(), &e.to_string());
-        }
-        for (n, image) in pending.iter().enumerate() {
-            if self.refused(image.base).is_some() {
-                continue;
+            for image in &pending {
+                refuse(image, e.to_string());
             }
-            if let Err(e) = attach(std::slice::from_ref(image)) {
-                refuse(&pending[n..].iter().map(|i| i.base).collect::<Vec<_>>(), &e);
+            return;
+        }
+        for image in &pending {
+            if let Some(dependency) = image.imports.iter().find(|m| dlls.failed(m).is_some()) {
+                refuse(image, format!("{}: {dependency} failed to load or start", image.name));
+            } else if let Err(e) = attach(std::slice::from_ref(image)) {
+                refuse(image, e);
             }
         }
     }

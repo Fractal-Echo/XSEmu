@@ -38,6 +38,8 @@ pub struct Image {
     pub entry: Option<u64>,
     pub tls: Option<Tls>,
     pub dll: bool,
+    /// The file names of the modules it imports from.
+    pub imports: Vec<String>,
 }
 
 /// A title image's TLS: its index and its template, by address.
