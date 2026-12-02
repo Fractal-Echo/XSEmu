@@ -483,7 +483,10 @@ mod tests {
             list2.close();
             host.execute(&[&list2]);
             assert_eq!(host.log_messages(), None, "D3D12 debug layer clean on pooled reuse");
-            assert!(UAV_SPARE_STATS[0].load(Ordering::Relaxed) >= hits_before + 3);
+            // A packed card budget (`VICTORY_SMALL_PACK`) is a slot of a shared buffer, not a
+            // pooled spare, so it scores no hit of its own.
+            let budget_hit = matches!(list2.card_budget.get(), Some(Some(pack::Small::Own(_))));
+            assert!(UAV_SPARE_STATS[0].load(Ordering::Relaxed) >= hits_before + 2 + u64::from(budget_hit));
             wait_submissions_idle();
         }
 
