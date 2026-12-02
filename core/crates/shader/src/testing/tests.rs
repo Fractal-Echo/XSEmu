@@ -87,3 +87,19 @@ fn prefixes_run_and_translate() {
         }
     }
 }
+
+#[test]
+fn the_reference_reads_title_memory_as_the_console_does() {
+    let case = cases().into_iter().find(|c| c.name == "scalar-loads-32").unwrap();
+    let d = dump_of(&case, 0, 5);
+    let a = |j: u32| 0xA000_0000 + j;
+    let b = |j: u32| 0xB000_0000 + j;
+    let x16: Vec<u32> = (8..24).map(a).collect();
+    assert_eq!(&d[..16], &x16[..], "x16 across a 64 KiB page");
+    assert_eq!(&d[16..20], &[b(4), b(5), b(6), b(7)], "x4 across 4 GiB");
+    assert_eq!(d[20], a(15), "an SGPR offset");
+    assert_eq!(&d[21..29], &[a(4), a(5), a(6), a(7), a(8), a(9), 0, 0], "a V# of 40 bytes");
+    assert_eq!(d[29], a(9));
+    assert_eq!(&d[30..34], &[a(4), a(5), 0, 0], "a V# of 3 records of 8 bytes");
+    assert_eq!(&d[34..38], &[0, 0, 0, 0], "unmapped, and past 2^47");
+}

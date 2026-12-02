@@ -4,7 +4,8 @@
 //! trip count differs per lane, `v_cmpx`, lane reads and writes, `v_mbcnt` and masks used as data, which runs as pairs.
 //!
 //! Registers: `s0`-`s3` user data, `s4` the group id, `v0` the thread; integers in `v1`-`v8`, floats in `v9`-`v12`
-//! (kept within ±65536, so nothing overflows and nothing is denormal), a scalar pool in `s5`-`s12` and `s[14:17]`, lane
+//! (kept within ±65536, so nothing overflows and nothing is denormal), a scalar pool in `s5`-`s12` and `s[14:19]`
+//! (scalar loads write it from two ranges of title memory and a V#, set up in `s[44:51]`), lane
 //! masks in VCC, `s[20:21]` and `s[22:23]`; each region depth has its own saved EXEC (from `s[24:27]` by four), loop
 //! counter (from `s40`) and loop VGPR (from `v13`).
 
@@ -47,6 +48,9 @@ const SCALARS: [u8; 8] = [5, 6, 7, 8, 9, 10, 11, 12];
 const PAIRS: [u8; 2] = [14, 16];
 const MASKS: [u8; 2] = [20, 22];
 const DEPTH: usize = 2;
+/// The two ranges' addresses (`s[44:45]`, `s[46:47]`) and a V# over the first (`s[48:51]`).
+const ADDRESSES: u8 = 44;
+const VSHARP: u8 = 48;
 
 /// A program whose operations never reach across a wave64's halves.
 pub fn lane_local(seed: u64, wave: Wave, threads: u32) -> Case {
@@ -226,6 +230,10 @@ impl Gen {
 
     fn case(mut self, name: String, threads: u32) -> Case {
         let user_data: Vec<u32> = (0..4).map(|_| self.r.word() as u32).collect();
+        let memory: Vec<(u64, Vec<u8>)> = [(super::RANGE_PAGE, 256), (super::RANGE_4G, 64)]
+            .into_iter()
+            .map(|(at, n)| (at, (0..n).map(|_| self.r.word() as u8).collect()))
+            .collect();
         self.init();
         let n = 24 + self.r.below(24);
         for _ in 0..n {
@@ -233,7 +241,7 @@ impl Gen {
         }
         let mut dump: Vec<Operand> = INTS.iter().chain(&FLOATS).map(|&n| Vgpr(n)).collect();
         dump.extend(SCALARS.iter().map(|&n| Sgpr(n)));
-        dump.extend((14..18).map(Sgpr));
+        dump.extend((14..20).map(Sgpr));
         let floats = dump.iter().map(|o| matches!(o, Vgpr(9..=12))).collect();
         Case {
             name,
@@ -244,6 +252,7 @@ impl Gen {
             user_data,
             dump,
             floats,
+            memory,
         }
     }
 
@@ -279,8 +288,37 @@ impl Gen {
         for m in MASKS {
             self.compare(Some(Sgpr(m)));
         }
+        for (i, at) in [super::RANGE_PAGE, super::RANGE_4G].into_iter().enumerate() {
+            self.a.sop1("s_mov_b32", Sgpr(ADDRESSES + 2 * i as u8), Literal(at as u32));
+            self.a.sop1("s_mov_b32", Sgpr(ADDRESSES + 2 * i as u8 + 1), Literal((at >> 32) as u32));
+        }
+        let stride = if self.r.chance(50) { 0 } else { 4 * (1 + self.r.below(4) as u32) };
+        self.a.sop1("s_mov_b32", Sgpr(VSHARP), Literal(super::RANGE_PAGE as u32));
+        self.a.sop1("s_mov_b32", Sgpr(VSHARP + 1), Literal((super::RANGE_PAGE >> 32) as u32 | stride << 16));
+        self.a.sop1("s_mov_b32", Sgpr(VSHARP + 2), Literal(self.r.below(80) as u32));
+        self.a.sop1("s_mov_b32", Sgpr(VSHARP + 3), Int(0));
+        self.a.sop1("s_mov_b32", Sgpr(18), Sgpr(5));
+        self.a.sop1("s_mov_b32", Sgpr(19), Sgpr(6));
         self.a.sopc("s_cmp_lt_u32", Sgpr(5), Sgpr(6));
         self.scc = true;
+    }
+
+    /// A scalar load into the pools: from one of the two ranges or through the V#, at an offset that may leave them.
+    fn load(&mut self) {
+        let (name, dst) = match self.r.below(4) {
+            0 => ("dword", self.scalar()),
+            1 => ("dwordx2", self.r.pick(&[6, 8, 10, 14, 16, 18])),
+            2 => ("dwordx4", self.r.pick(&[8, 12, 16])),
+            _ => ("dwordx8", 8),
+        };
+        let offset = 4 * (self.r.below(80) as i32 - 4);
+        let soffset = self.r.chance(20).then(|| Sgpr(self.scalar()));
+        if self.r.chance(30) {
+            self.a.smem(&format!("s_buffer_load_{name}"), dst, VSHARP, offset.max(0), soffset);
+        } else {
+            let base = ADDRESSES + 2 * self.r.below(2) as u8;
+            self.a.smem(&format!("s_load_{name}"), dst, base, offset, soffset);
+        }
     }
 
     fn int(&mut self) -> u8 {
@@ -436,7 +474,8 @@ impl Gen {
                 let b = self.int();
                 self.a.v(name, e, &[a, Vgpr(b)]);
             }
-            8 | 9 => self.scalar_op(),
+            8 => self.scalar_op(),
+            9 => self.load(),
             10 | 11 if depth < DEPTH => self.region(depth),
             12 if depth < DEPTH => self.region(depth),
             13 => self.lane_op(),
