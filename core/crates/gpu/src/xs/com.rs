@@ -404,25 +404,32 @@ unsafe fn private<'a>(this: *mut c_void) -> &'a Mutex<Vec<(Guid, Private)>> {
 }
 
 unsafe extern "system" fn query_interface(this: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
-    if out.is_null() {
-        return E_POINTER;
-    }
-    // SAFETY: the title's out pointer, checked above.
-    unsafe { *out = std::ptr::null_mut() };
-    if iid.is_null() {
-        return E_POINTER;
-    }
-    // SAFETY: `this` is ours (it came through our table) and `iid` is the title's GUID.
-    let (iface, iid) = unsafe { (info(this).iface, &*iid) };
-    if *iid == IID_IUNKNOWN || iface.layout().iids.contains(iid) {
-        // SAFETY: as above.
-        unsafe { header(this) }.refs.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: checked above.
-        unsafe { *out = this };
-        S_OK
-    } else {
-        E_NOINTERFACE
-    }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        if out.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: the title's out pointer, checked above.
+        unsafe { *out = std::ptr::null_mut() };
+        if iid.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: `this` is ours (it came through our table) and `iid` is the title's GUID.
+        let (iface, iid) = unsafe { (info(this).iface, &*iid) };
+        if *iid == IID_IUNKNOWN || iface.layout().iids.contains(iid) {
+            // SAFETY: as above.
+            unsafe { header(this) }.refs.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: checked above.
+            unsafe { *out = this };
+            S_OK
+        } else {
+            E_NOINTERFACE
+        }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "object::QueryInterface", || {
+        format!("this = {:?}, iid = {:?}, out = {:?}", this, (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }), out)
+    })
 }
 
 unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
@@ -441,42 +448,55 @@ unsafe extern "system" fn release<T: Class>(this: *mut c_void) -> u32 {
 }
 
 unsafe extern "system" fn get_private_data(this: *mut c_void, guid: *const Guid, size: *mut u32, data: *mut c_void) -> Hresult {
-    if guid.is_null() || size.is_null() {
-        return E_INVALIDARG;
-    }
-    // SAFETY: `this` is ours; the title's pointers were checked above.
-    let (private, guid) = unsafe { (private(this), &*guid) };
-    let private = private.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((_, value)) = private.iter().find(|(g, _)| g == guid) else {
-        // SAFETY: checked above.
-        unsafe { *size = 0 };
-        return DXGI_ERROR_NOT_FOUND;
-    };
-    let len = match value {
-        Private::Bytes(b) => b.len(),
-        Private::Unknown(_) => size_of::<usize>(),
-    } as u32;
-    // SAFETY: checked above.
-    let room = unsafe { *size };
-    // SAFETY: checked above.
-    unsafe { *size = len };
-    if data.is_null() {
-        return S_OK;
-    }
-    if room < len {
-        return DXGI_ERROR_MORE_DATA;
-    }
-    match value {
-        // SAFETY: the title's buffer holds `room >= len` bytes.
-        Private::Bytes(b) => unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), data.cast(), b.len()) },
-        Private::Unknown(u) => {
-            let p = u.clone();
-            // SAFETY: as above; the title gets a reference of its own.
-            unsafe { *data.cast::<*mut c_void>() = p.as_raw() };
-            std::mem::forget(p);
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        if guid.is_null() || size.is_null() {
+            return E_INVALIDARG;
         }
-    }
-    S_OK
+        // SAFETY: `this` is ours; the title's pointers were checked above.
+        let (private, guid) = unsafe { (private(this), &*guid) };
+        let private = private.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, value)) = private.iter().find(|(g, _)| g == guid) else {
+            // SAFETY: checked above.
+            unsafe { *size = 0 };
+            return DXGI_ERROR_NOT_FOUND;
+        };
+        let len = match value {
+            Private::Bytes(b) => b.len(),
+            Private::Unknown(_) => size_of::<usize>(),
+        } as u32;
+        // SAFETY: checked above.
+        let room = unsafe { *size };
+        // SAFETY: checked above.
+        unsafe { *size = len };
+        if data.is_null() {
+            return S_OK;
+        }
+        if room < len {
+            return DXGI_ERROR_MORE_DATA;
+        }
+        match value {
+            // SAFETY: the title's buffer holds `room >= len` bytes.
+            Private::Bytes(b) => unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), data.cast(), b.len()) },
+            Private::Unknown(u) => {
+                let p = u.clone();
+                // SAFETY: as above; the title gets a reference of its own.
+                unsafe { *data.cast::<*mut c_void>() = p.as_raw() };
+                std::mem::forget(p);
+            }
+        }
+        S_OK
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "object::GetPrivateData", || {
+        format!(
+            "this = {:?}, guid = {:?}, size = {:?}, data = {:?}",
+            this,
+            (!guid.is_null()).then(|| unsafe { guid.read_unaligned() }),
+            size,
+            data
+        )
+    })
 }
 
 fn store(this: *mut c_void, guid: Guid, value: Option<Private>) {
@@ -495,64 +515,96 @@ fn store(this: *mut c_void, guid: Guid, value: Option<Private>) {
 }
 
 unsafe extern "system" fn set_private_data(this: *mut c_void, guid: *const Guid, size: u32, data: *const c_void) -> Hresult {
-    if guid.is_null() || (size > 0 && data.is_null()) {
-        return E_INVALIDARG;
-    }
-    let _scope = owner_scope(Owner::TitleGraphics);
-    // SAFETY: checked above.
-    let guid = unsafe { *guid };
-    let value = (!data.is_null()).then(|| {
-        // SAFETY: a non-null buffer of `size` bytes, checked above.
-        Private::Bytes(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) }.to_vec())
-    });
-    store(this, guid, value);
-    S_OK
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        if guid.is_null() || (size > 0 && data.is_null()) {
+            return E_INVALIDARG;
+        }
+        let _scope = owner_scope(Owner::TitleGraphics);
+        // SAFETY: checked above.
+        let guid = unsafe { *guid };
+        let value = (!data.is_null()).then(|| {
+            // SAFETY: a non-null buffer of `size` bytes, checked above.
+            Private::Bytes(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) }.to_vec())
+        });
+        store(this, guid, value);
+        S_OK
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "object::SetPrivateData", || {
+        format!(
+            "this = {:?}, guid = {:?}, size = {:?}, data = {:?}",
+            this,
+            (!guid.is_null()).then(|| unsafe { guid.read_unaligned() }),
+            size,
+            data
+        )
+    })
 }
 
 unsafe extern "system" fn set_private_data_interface(this: *mut c_void, guid: *const Guid, unknown: *mut c_void) -> Hresult {
-    if guid.is_null() {
-        return E_INVALIDARG;
-    }
-    let _scope = owner_scope(Owner::TitleGraphics);
-    // SAFETY: checked above; `unknown` is null or a live COM object.
-    let (guid, unknown) = unsafe { (*guid, Unknown::add_ref(unknown)) };
-    store(this, guid, unknown.map(Private::Unknown));
-    S_OK
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        if guid.is_null() {
+            return E_INVALIDARG;
+        }
+        let _scope = owner_scope(Owner::TitleGraphics);
+        // SAFETY: checked above; `unknown` is null or a live COM object.
+        let (guid, unknown) = unsafe { (*guid, Unknown::add_ref(unknown)) };
+        store(this, guid, unknown.map(Private::Unknown));
+        S_OK
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "object::SetPrivateDataInterface", || {
+        format!("this = {:?}, guid = {:?}, unknown = {:?}", this, (!guid.is_null()).then(|| unsafe { guid.read_unaligned() }), unknown)
+    })
 }
 
 unsafe extern "system" fn set_name(this: *mut c_void, name: *const u16) -> Hresult {
-    if name.is_null() {
-        store(this, DEBUG_OBJECT_NAME_W, None);
-        return S_OK;
-    }
-    let _scope = owner_scope(Owner::TitleGraphics);
-    // SAFETY: the title's name is a NUL-terminated UTF-16 string.
-    let name = unsafe {
-        let len = (0..).take_while(|&i| *name.add(i) != 0).count();
-        std::slice::from_raw_parts(name, len + 1)
-    };
-    let bytes = name.iter().flat_map(|c| c.to_le_bytes()).collect();
-    store(this, DEBUG_OBJECT_NAME_W, Some(Private::Bytes(bytes)));
-    // SAFETY: `this` is ours; the class hook gets the name without its NUL.
-    (unsafe { info(this) }.named)(this, &name[..name.len() - 1]);
-    S_OK
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        if name.is_null() {
+            store(this, DEBUG_OBJECT_NAME_W, None);
+            return S_OK;
+        }
+        let _scope = owner_scope(Owner::TitleGraphics);
+        // SAFETY: the title's name is a NUL-terminated UTF-16 string.
+        let name = unsafe {
+            let len = (0..).take_while(|&i| *name.add(i) != 0).count();
+            std::slice::from_raw_parts(name, len + 1)
+        };
+        let bytes = name.iter().flat_map(|c| c.to_le_bytes()).collect();
+        store(this, DEBUG_OBJECT_NAME_W, Some(Private::Bytes(bytes)));
+        // SAFETY: `this` is ours; the class hook gets the name without its NUL.
+        (unsafe { info(this) }.named)(this, &name[..name.len() - 1]);
+        S_OK
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "object::SetName", || format!("this = {:?}, name = {:?}", this, name))
 }
 
 unsafe extern "system" fn get_device(this: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
-    if out.is_null() {
-        return E_POINTER;
-    }
-    // SAFETY: checked above.
-    unsafe { *out = std::ptr::null_mut() };
-    if iid.is_null() {
-        return E_POINTER;
-    }
-    // SAFETY: `this` is ours.
-    match (unsafe { info(this) }.parent)(this) {
-        // SAFETY: the title's IID and out pointer, checked above.
-        Some(p) => unsafe { p.query(iid, out) },
-        None => E_NOINTERFACE,
-    }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        if out.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: checked above.
+        unsafe { *out = std::ptr::null_mut() };
+        if iid.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: `this` is ours.
+        match (unsafe { info(this) }.parent)(this) {
+            // SAFETY: the title's IID and out pointer, checked above.
+            Some(p) => unsafe { p.query(iid, out) },
+            None => E_NOINTERFACE,
+        }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "object::GetDevice", || {
+        format!("this = {:?}, iid = {:?}, out = {:?}", this, (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }), out)
+    })
 }
 
 fn named_hook<T: Class>(this: *mut c_void, name: &[u16]) {

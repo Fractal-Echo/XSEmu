@@ -333,19 +333,26 @@ fn payload(data: *const c_void, size: u32) -> Vec<u8> {
 /// queue ran before has finished on the host. The parameters (immediate threshold, extended
 /// descriptions, flags) tune the console's flip timing, which the Core's presenter owns.
 unsafe extern "system" fn present_x(p: This, count: u32, planes: *const PlaneParams, _params: *const c_void) -> Hresult {
-    let called = super::frame::now();
-    // SAFETY: the title's plane array.
-    let (token, planes) = match unsafe { super::frame::planes(count, planes) } {
-        Ok(v) => v,
-        Err(hr) => return hr,
-    };
-    let q = this(p);
-    let frames = &q.device.inner.frames;
-    let value = q.presents.fetch_add(1, Ordering::AcqRel) + 1;
-    let fence = q.present_fence.clone();
-    frames.presented(token, called);
-    q.send(Op::Present(ScreenFrame { token, planes, fence, value }, q.device.clone()));
-    S_OK
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        let called = super::frame::now();
+        // SAFETY: the title's plane array.
+        let (token, planes) = match unsafe { super::frame::planes(count, planes) } {
+            Ok(v) => v,
+            Err(hr) => return hr,
+        };
+        let q = this(p);
+        let frames = &q.device.inner.frames;
+        let value = q.presents.fetch_add(1, Ordering::AcqRel) + 1;
+        let fence = q.present_fence.clone();
+        frames.presented(token, called);
+        q.send(Op::Present(ScreenFrame { token, planes, fence, value }, q.device.clone()));
+        S_OK
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12CommandQueue::PresentX", || {
+        format!("p = {:?}, count = {:?}, planes = {:?}, params = {:?}", p, count, planes, _params)
+    })
 }
 
 unsafe extern "system" fn set_marker(p: This, metadata: u32, data: *const c_void, size: u32) {
@@ -370,55 +377,89 @@ fn host_fence(fence: *mut c_void) -> Option<ID3D12Fence> {
 }
 
 unsafe extern "system" fn signal(p: This, fence: *mut c_void, value: u64) -> Hresult {
-    let Some(f) = host_fence(fence) else { return E_INVALIDARG };
-    this(p).send(Op::Signal(f, value));
-    S_OK
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        let Some(f) = host_fence(fence) else { return E_INVALIDARG };
+        this(p).send(Op::Signal(f, value));
+        S_OK
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12CommandQueue::Signal", || format!("p = {:?}, fence = {:?}, value = {:?}", p, fence, value))
 }
 
 /// `SignalX(fence, value, flush)`: the console's cache flushes before the signal are what a host
 /// signal does anyway (the queue's writes are visible to whoever sees the value).
 unsafe extern "system" fn signal_x(p: This, fence: *mut c_void, value: u64, _flush: u32) -> Hresult {
-    // SAFETY: same shape for the first three arguments.
-    unsafe { signal(p, fence, value) }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: same shape for the first three arguments.
+        unsafe { signal(p, fence, value) }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12CommandQueue::SignalX", || {
+        format!("p = {:?}, fence = {:?}, value = {:?}, flush = {:?}", p, fence, value, _flush)
+    })
 }
 
 unsafe extern "system" fn wait(p: This, fence: *mut c_void, value: u64) -> Hresult {
-    let Some(f) = host_fence(fence) else { return E_INVALIDARG };
-    this(p).send(Op::Wait(f, value));
-    S_OK
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        let Some(f) = host_fence(fence) else { return E_INVALIDARG };
+        this(p).send(Op::Wait(f, value));
+        S_OK
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12CommandQueue::Wait", || format!("p = {:?}, fence = {:?}, value = {:?}", p, fence, value))
 }
 
 /// `WaitX(fence, value, sync)`: the sync parameters name caches to invalidate after the wait,
 /// which the host's wait leaves coherent.
 unsafe extern "system" fn wait_x(p: This, fence: *mut c_void, value: u64, _sync: *mut c_void) -> Hresult {
-    // SAFETY: same shape for the first three arguments.
-    unsafe { wait(p, fence, value) }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: same shape for the first three arguments.
+        unsafe { wait(p, fence, value) }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12CommandQueue::WaitX", || {
+        format!("p = {:?}, fence = {:?}, value = {:?}, sync = {:?}", p, fence, value, _sync)
+    })
 }
 
 unsafe extern "system" fn timestamp_frequency(p: This, out: *mut u64) -> Hresult {
-    if out.is_null() {
-        return E_INVALIDARG;
-    }
-    // SAFETY: a valid host queue; the title's out pointer.
-    match unsafe { this(p).host.GetTimestampFrequency() } {
-        Ok(f) => {
-            // SAFETY: checked above.
-            unsafe { *out = f };
-            S_OK
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        if out.is_null() {
+            return E_INVALIDARG;
         }
-        Err(e) => e.code().0,
-    }
+        // SAFETY: a valid host queue; the title's out pointer.
+        match unsafe { this(p).host.GetTimestampFrequency() } {
+            Ok(f) => {
+                // SAFETY: checked above.
+                unsafe { *out = f };
+                S_OK
+            }
+            Err(e) => e.code().0,
+        }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12CommandQueue::GetTimestampFrequency", || format!("p = {:?}, out = {:?}", p, out))
 }
 
 unsafe extern "system" fn clock_calibration(p: This, gpu: *mut u64, cpu: *mut u64) -> Hresult {
-    if gpu.is_null() || cpu.is_null() {
-        return E_INVALIDARG;
-    }
-    // SAFETY: a valid host queue and the title's out pointers.
-    match unsafe { this(p).host.GetClockCalibration(gpu, cpu) } {
-        Ok(()) => S_OK,
-        Err(e) => e.code().0,
-    }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        if gpu.is_null() || cpu.is_null() {
+            return E_INVALIDARG;
+        }
+        // SAFETY: a valid host queue and the title's out pointers.
+        match unsafe { this(p).host.GetClockCalibration(gpu, cpu) } {
+            Ok(()) => S_OK,
+            Err(e) => e.code().0,
+        }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12CommandQueue::GetClockCalibration", || format!("p = {:?}, gpu = {:?}, cpu = {:?}", p, gpu, cpu))
 }
 
 /// `KickoffX` on the queue: every list executed on it while open sends what it has recorded.

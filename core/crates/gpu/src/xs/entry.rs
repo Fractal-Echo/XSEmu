@@ -120,61 +120,81 @@ unsafe extern "system" fn create_device(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    if params.is_null() {
-        return E_INVALIDARG;
-    }
-    // SAFETY: the title's parameter block, checked above.
-    let params = unsafe { *params };
-    if params.version >> 16 != SDK_MAJOR {
-        eprintln!("xsemu-core: d3d12_xs device asked for SDK version {:#x}; this layer speaks {SDK_MAJOR}.x", params.version);
-        return E_INVALIDARG;
-    }
-    let mut device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
-    if device.is_none() {
-        let mut host = HOST.lock().unwrap_or_else(|e| e.into_inner());
-        if host.is_none() {
-            match Gpu::new(false) {
-                Ok(gpu) => *host = Some(Host { gpu, raytracing: false }),
-                Err(e) => return e.code().0,
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        if params.is_null() {
+            return E_INVALIDARG;
+        }
+        // SAFETY: the title's parameter block, checked above.
+        let params = unsafe { *params };
+        if params.version >> 16 != SDK_MAJOR {
+            eprintln!("xsemu-core: d3d12_xs device asked for SDK version {:#x}; this layer speaks {SDK_MAJOR}.x", params.version);
+            return E_INVALIDARG;
+        }
+        let mut device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        if device.is_none() {
+            let mut host = HOST.lock().unwrap_or_else(|e| e.into_inner());
+            if host.is_none() {
+                match Gpu::new(false) {
+                    Ok(gpu) => *host = Some(Host { gpu, raytracing: false }),
+                    Err(e) => return e.code().0,
+                }
+            }
+            let h = host.as_ref().expect("set above");
+            // SAFETY: the title's IID, or null.
+            let edition = edition_for(unsafe { iid.as_ref() }, TITLE_GDK.load(Ordering::Acquire));
+            match Device::new(h.gpu.clone(), params, h.raytracing, edition) {
+                Ok(d) => *device = Some(ComPtr::new(d)),
+                Err(hr) => return hr,
             }
         }
-        let h = host.as_ref().expect("set above");
-        // SAFETY: the title's IID, or null.
-        let edition = edition_for(unsafe { iid.as_ref() }, TITLE_GDK.load(Ordering::Acquire));
-        match Device::new(h.gpu.clone(), params, h.raytracing, edition) {
-            Ok(d) => *device = Some(ComPtr::new(d)),
-            Err(hr) => return hr,
+        let d = device.as_ref().expect("set above");
+        if out.is_null() {
+            // The PC's convention: a null out pointer asks whether the device could be made.
+            return S_OK;
         }
-    }
-    let d = device.as_ref().expect("set above");
-    if out.is_null() {
-        // The PC's convention: a null out pointer asks whether the device could be made.
-        return S_OK;
-    }
-    if iid.is_null() {
-        return E_POINTER;
-    }
-    // SAFETY: the title's IID and out pointer, checked above.
-    unsafe { d.query(iid, out) }
+        if iid.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: the title's IID and out pointer, checked above.
+        unsafe { d.query(iid, out) }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "d3d12_xs::D3D12XboxCreateDevice", || {
+        format!(
+            "adapter = {:?}, params = {:?}, iid = {:?}, out = {:?}",
+            _adapter,
+            (!params.is_null()).then(|| unsafe { params.read_unaligned() }),
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 /// `D3D12ConfigureVirtualMemoryX(config)`: only before the device exists. Writes the console's
 /// graphics address window back.
 unsafe extern "system" fn configure_virtual_memory(config: *mut VirtualMemoryConfig) -> Hresult {
-    if config.is_null() {
-        return E_INVALIDARG;
-    }
-    // SAFETY: the title's block, checked above.
-    let config = unsafe { &mut *config };
-    config.min_valid_address = MIN_GRAPHICS_ADDRESS;
-    config.max_valid_address = MAX_GRAPHICS_ADDRESS;
-    if DEVICE.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-        return E_FAIL;
-    }
-    if config.page_table_4mb_pages > 33 {
-        return E_INVALIDARG;
-    }
-    S_OK
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        if config.is_null() {
+            return E_INVALIDARG;
+        }
+        // SAFETY: the title's block, checked above.
+        let config = unsafe { &mut *config };
+        config.min_valid_address = MIN_GRAPHICS_ADDRESS;
+        config.max_valid_address = MAX_GRAPHICS_ADDRESS;
+        if DEVICE.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return E_FAIL;
+        }
+        if config.page_table_4mb_pages > 33 {
+            return E_INVALIDARG;
+        }
+        S_OK
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "d3d12_xs::D3D12ConfigureVirtualMemoryX", || {
+        format!("config = {:?}", (!config.is_null()).then(|| unsafe { config.read_unaligned() }))
+    })
 }
 
 #[cfg(test)]

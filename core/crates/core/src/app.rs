@@ -129,6 +129,8 @@ fn main_loop(
     overlay.set_visible(opts.overlay);
     let raytracing: Key<bool> = store.key("gpu.raytracing").map_err(invalid)?;
     xsemu_gpu::xs::install(gpu.clone(), store.get(raytracing));
+    let log_failures: Key<bool> = store.key("gpu.log_failures").map_err(invalid)?;
+    xsemu_gpu::xs::failures::set_log_failures(store.get(log_failures));
     let synthetic = game.is_none() && store.get(store.key::<bool>("harness.title").map_err(invalid)?);
     // A title's frames, or the synthetic title's, are what the window shows.
     let mut screen = if game.is_some() || synthetic { Some(Screen::new(&gpu.device)?) } else { None };

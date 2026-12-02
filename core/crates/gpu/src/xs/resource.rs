@@ -500,15 +500,22 @@ impl Class for Resource {
 
 /// `Map`: CPU-visible memory is the title's own, so the pointer is the resource's address.
 unsafe extern "system" fn map(p: This, subresource: u32, _read: *const c_void, out: *mut *mut c_void) -> Hresult {
-    let r = this(p);
-    if !r.cpu_visible || subresource != 0 {
-        return E_INVALIDARG;
-    }
-    if !out.is_null() {
-        // SAFETY: the title's out pointer.
-        unsafe { *out = r.address as *mut c_void };
-    }
-    S_OK
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        let r = this(p);
+        if !r.cpu_visible || subresource != 0 {
+            return E_INVALIDARG;
+        }
+        if !out.is_null() {
+            // SAFETY: the title's out pointer.
+            unsafe { *out = r.address as *mut c_void };
+        }
+        S_OK
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Resource::Map", || {
+        format!("p = {:?}, subresource = {:?}, read = {:?}, out = {:?}", p, subresource, _read, out)
+    })
 }
 
 unsafe extern "system" fn unmap(_: This, _subresource: u32, _written: *const c_void) {}
@@ -526,15 +533,27 @@ unsafe extern "system" fn gpu_address(p: This) -> u64 {
 }
 
 unsafe extern "system" fn heap_properties(p: This, props: *mut D3D12_HEAP_PROPERTIES, flags: *mut D3D12_HEAP_FLAGS) -> Hresult {
-    let r = this(p);
-    // SAFETY: the title's out pointers, either may be null.
-    unsafe {
-        if let Some(props) = props.as_mut() {
-            *props = r.heap;
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        let r = this(p);
+        // SAFETY: the title's out pointers, either may be null.
+        unsafe {
+            if let Some(props) = props.as_mut() {
+                *props = r.heap;
+            }
+            if let Some(flags) = flags.as_mut() {
+                *flags = r.heap_flags;
+            }
         }
-        if let Some(flags) = flags.as_mut() {
-            *flags = r.heap_flags;
-        }
-    }
-    S_OK
+        S_OK
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Resource::GetHeapProperties", || {
+        format!(
+            "p = {:?}, props = {:?}, flags = {:?}",
+            p,
+            (!props.is_null()).then(|| unsafe { props.read_unaligned() }),
+            (!flags.is_null()).then(|| unsafe { flags.read_unaligned() })
+        )
+    })
 }

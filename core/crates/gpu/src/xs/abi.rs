@@ -4,7 +4,7 @@
 //! Slot numbers live only in these tables: everything else finds a method by its name.
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Guid {
     pub data1: u32,
     pub data2: u16,
@@ -15,6 +15,20 @@ pub struct Guid {
 impl Guid {
     pub const fn new(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Guid {
         Guid { data1, data2, data3, data4 }
+    }
+}
+
+/// The registry form, and the name of the interface when it is one the Core knows.
+impl std::fmt::Debug for Guid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let d = self.data4;
+        write!(f, "{{{:08x}-{:04x}-{:04x}-{:02x}{:02x}-", self.data1, self.data2, self.data3, d[0], d[1])?;
+        d[2..].iter().try_for_each(|b| write!(f, "{b:02x}"))?;
+        f.write_str("}")?;
+        match IID_EXPORTS.iter().find(|(_, g)| *g == self) {
+            Some((name, _)) => write!(f, " {name}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -995,6 +1009,8 @@ mod tests {
         let section = b"\0\0_xbld_edition_sdktype=GXDK,241000\0_xbld_other=1\0";
         assert_eq!(Edition::gdk_of_xbld(section), Some(241000));
         assert_eq!(Edition::of_gdk(241000), Edition::Unmarked);
+        assert_eq!(format!("{IID_COMMAND_QUEUE:?}"), "{0ec870a6-5d7e-4c22-8cfc-5baae07616ed} IID_ID3D12CommandQueue");
+        assert_eq!(format!("{:?}", Guid::new(1, 2, 3, [4; 8])), "{00000001-0002-0003-0404-040404040404}");
         assert_eq!(Edition::of_gdk(250400), Edition::Marked);
         assert_eq!(Edition::of_gdk(261000), Edition::Marked);
         assert_eq!(Edition::gdk_of_xbld(b"_xbld_edition_sdktype=GXDK,"), None);

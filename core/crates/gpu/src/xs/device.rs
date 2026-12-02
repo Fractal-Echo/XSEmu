@@ -265,17 +265,24 @@ unsafe extern "system" fn get_node_count(_: This) -> u32 {
 /// `CheckFeatureSupport`: the host's answers, in the layouts the console shares with the PC, with
 /// ray tracing reported absent while `gpu.raytracing` is off (docs/core/ARCHITECTURE.md, section 8).
 unsafe extern "system" fn check_feature_support(p: This, feature: u32, data: *mut c_void, size: u32) -> Hresult {
-    let d = this(p);
-    // SAFETY: the title's buffer of `size` bytes.
-    let r = unsafe { d.gpu.device.CheckFeatureSupport(D3D12_FEATURE(feature as i32), data, size) };
-    if let Err(e) = r {
-        return e.code().0;
-    }
-    if D3D12_FEATURE(feature as i32) == D3D12_FEATURE_D3D12_OPTIONS5 && !d.raytracing && size >= 12 {
-        // SAFETY: the raytracing tier is the u32 at +8, inside the `size` bytes checked above.
-        unsafe { *data.cast::<u8>().add(8).cast::<u32>() = 0 };
-    }
-    S_OK
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        let d = this(p);
+        // SAFETY: the title's buffer of `size` bytes.
+        let r = unsafe { d.gpu.device.CheckFeatureSupport(D3D12_FEATURE(feature as i32), data, size) };
+        if let Err(e) = r {
+            return e.code().0;
+        }
+        if D3D12_FEATURE(feature as i32) == D3D12_FEATURE_D3D12_OPTIONS5 && !d.raytracing && size >= 12 {
+            // SAFETY: the raytracing tier is the u32 at +8, inside the `size` bytes checked above.
+            unsafe { *data.cast::<u8>().add(8).cast::<u32>() = 0 };
+        }
+        S_OK
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CheckFeatureSupport", || {
+        format!("p = {:?}, feature = {:?}, data = {:?}, size = {:?}", p, feature, data, size)
+    })
 }
 
 unsafe extern "system" fn descriptor_size(_: This, kind: u32) -> u32 {
@@ -283,11 +290,16 @@ unsafe extern "system" fn descriptor_size(_: This, kind: u32) -> u32 {
 }
 
 unsafe extern "system" fn removed_reason(p: This) -> Hresult {
-    // SAFETY: a valid host device.
-    match unsafe { this(p).gpu.device.GetDeviceRemovedReason() } {
-        Ok(()) => S_OK,
-        Err(e) => e.code().0,
-    }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: a valid host device.
+        match unsafe { this(p).gpu.device.GetDeviceRemovedReason() } {
+            Ok(()) => S_OK,
+            Err(e) => e.code().0,
+        }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::GetDeviceRemovedReason", || format!("p = {:?}", p))
 }
 
 /// An 8-byte struct return: in RAX, as a plain C function returns it.
@@ -311,22 +323,55 @@ fn made<T: Class>(object: windows::core::Result<T>, iid: *const Guid, out: *mut 
 }
 
 unsafe extern "system" fn create_queue(p: This, desc: *const QueueDesc, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
-    // SAFETY: the title's description, or null.
-    let Some(d) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
-    let Some(kind) = Kind::from_console(d.kind) else { return E_INVALIDARG };
-    made(Queue::new(me(p), kind, d.flags, d.priority), iid, out)
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the title's description, or null.
+        let Some(d) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+        let Some(kind) = Kind::from_console(d.kind) else { return E_INVALIDARG };
+        made(Queue::new(me(p), kind, d.flags, d.priority), iid, out)
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateCommandQueue", || {
+        format!(
+            "p = {:?}, desc = {:?}, iid = {:?}, out = {:?}",
+            p,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 unsafe extern "system" fn create_queue_x(p: This, desc: *const QueueDescX, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
-    // SAFETY: the title's description, or null.
-    let Some(d) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
-    let Some(kind) = Kind::from_console(d.kind) else { return E_INVALIDARG };
-    made(Queue::new(me(p), kind, d.flags, 0), iid, out)
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the title's description, or null.
+        let Some(d) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+        let Some(kind) = Kind::from_console(d.kind) else { return E_INVALIDARG };
+        made(Queue::new(me(p), kind, d.flags, 0), iid, out)
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateCommandQueueX", || {
+        format!(
+            "p = {:?}, desc = {:?}, iid = {:?}, out = {:?}",
+            p,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 unsafe extern "system" fn create_allocator(p: This, kind: u32, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
-    let Some(kind) = Kind::from_console(kind) else { return E_INVALIDARG };
-    made(Allocator::new(me(p), kind), iid, out)
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        let Some(kind) = Kind::from_console(kind) else { return E_INVALIDARG };
+        made(Allocator::new(me(p), kind), iid, out)
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateCommandAllocator", || {
+        format!("p = {:?}, kind = {:?}, iid = {:?}, out = {:?}", p, kind, (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }), out)
+    })
 }
 
 /// A list of `kind`, recording on `allocator` when there is one.
@@ -369,14 +414,31 @@ unsafe extern "system" fn create_list(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    if allocator.is_null() {
-        return E_INVALIDARG;
-    }
-    new_list(p, kind, allocator, pipeline, iid, out)
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        if allocator.is_null() {
+            return E_INVALIDARG;
+        }
+        new_list(p, kind, allocator, pipeline, iid, out)
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateCommandList", || {
+        format!(
+            "p = {:?}, node_mask = {:?}, kind = {:?}, allocator = {:?}, pipeline = {:?}, iid = {:?}, out = {:?}",
+            p,
+            _node_mask,
+            kind,
+            allocator,
+            pipeline,
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 /// `CreateCommandListX`'s description: type, console list flags, node mask, barrier batch size.
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct ListDescX {
     pub kind: u32,
     pub flags: u32,
@@ -392,12 +454,27 @@ unsafe extern "system" fn create_list_x(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    // SAFETY: the title's description, or null.
-    let Some(d) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
-    if allocator.is_null() {
-        return E_INVALIDARG;
-    }
-    new_list(p, d.kind, allocator, pipeline, iid, out)
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the title's description, or null.
+        let Some(d) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+        if allocator.is_null() {
+            return E_INVALIDARG;
+        }
+        new_list(p, d.kind, allocator, pipeline, iid, out)
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateCommandListX", || {
+        format!(
+            "p = {:?}, desc = {:?}, allocator = {:?}, pipeline = {:?}, iid = {:?}, out = {:?}",
+            p,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            allocator,
+            pipeline,
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 /// `CreateCommandList1`: a list made closed, with no allocator yet.
@@ -409,11 +486,36 @@ unsafe extern "system" fn create_list1(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    new_list(p, kind, std::ptr::null_mut(), std::ptr::null_mut(), iid, out)
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult { new_list(p, kind, std::ptr::null_mut(), std::ptr::null_mut(), iid, out) })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateCommandList1", || {
+        format!(
+            "p = {:?}, node_mask = {:?}, kind = {:?}, flags = {:?}, iid = {:?}, out = {:?}",
+            p,
+            _node_mask,
+            kind,
+            _flags,
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 unsafe extern "system" fn create_fence(p: This, initial: u64, flags: u32, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
-    made(Fence::new(me(p), initial, flags), iid, out)
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult { made(Fence::new(me(p), initial, flags), iid, out) })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateFence", || {
+        format!(
+            "p = {:?}, initial = {:?}, flags = {:?}, iid = {:?}, out = {:?}",
+            p,
+            initial,
+            flags,
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 fn hand_resource(r: windows::core::Result<Resource>, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
@@ -449,11 +551,28 @@ unsafe extern "system" fn create_committed(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    // SAFETY: the title's descriptions, or null.
-    let (Some(heap), Some(desc)) = (unsafe { heap.as_ref() }, unsafe { desc.as_ref() }) else { return E_INVALIDARG };
-    // SAFETY: as above.
-    let clear = unsafe { clear.as_ref() };
-    hand_resource(Resource::committed(me(p), *heap, D3D12_HEAP_FLAGS(heap_flags as i32), *desc, state, clear), iid, out)
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the title's descriptions, or null.
+        let (Some(heap), Some(desc)) = (unsafe { heap.as_ref() }, unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+        // SAFETY: as above.
+        let clear = unsafe { clear.as_ref() };
+        hand_resource(Resource::committed(me(p), *heap, D3D12_HEAP_FLAGS(heap_flags as i32), *desc, state, clear), iid, out)
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateCommittedResource/CreateCommittedResourceX", || {
+        format!(
+            "p = {:?}, heap = {:?}, heap_flags = {:?}, desc = {:?}, state = {:?}, clear = {:?}, iid = {:?}, out = {:?}",
+            p,
+            (!heap.is_null()).then(|| unsafe { heap.read_unaligned() }),
+            heap_flags,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            state,
+            clear,
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 /// `CreatePlacedResourceX(address, desc, state, clear, iid, out)`: a resource at a title address.
@@ -466,14 +585,30 @@ unsafe extern "system" fn create_placed_x(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    // SAFETY: the title's description, or null.
-    let Some(desc) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
-    if address == 0 {
-        return E_INVALIDARG;
-    }
-    // SAFETY: as above.
-    let clear = unsafe { clear.as_ref() };
-    hand_resource(Resource::placed_at(me(p), address, *desc, state, clear), iid, out)
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the title's description, or null.
+        let Some(desc) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+        if address == 0 {
+            return E_INVALIDARG;
+        }
+        // SAFETY: as above.
+        let clear = unsafe { clear.as_ref() };
+        hand_resource(Resource::placed_at(me(p), address, *desc, state, clear), iid, out)
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreatePlacedResourceX", || {
+        format!(
+            "p = {:?}, address = {:?}, desc = {:?}, state = {:?}, clear = {:?}, iid = {:?}, out = {:?}",
+            p,
+            address,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            state,
+            clear,
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 /// `GetResourceAllocationInfo`, a 16-byte struct return: the caller's buffer comes first, then the
@@ -537,8 +672,15 @@ unsafe extern "system" fn accepted(_: This) -> u64 {
 
 /// Methods whose work has no host form and whose callers fall back without it: precompiled
 /// console pipelines (titles then create them from shaders) and performance counter sets.
-unsafe extern "system" fn not_implemented(_: This) -> Hresult {
-    E_NOTIMPL
+unsafe extern "system" fn not_implemented(_arg0: This) -> Hresult {
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult { E_NOTIMPL })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(
+        hr,
+        "ID3D12Device::DeserializeGraphicsPipelineStateX/DeserializeComputePipelineStateX/CreateCounterSetX",
+        || format!("arg0 = {:?}", _arg0),
+    )
 }
 
 /// `CreateCommittedResource3(heap, flags, desc1, layout, clear, session, castable count,
@@ -558,8 +700,28 @@ unsafe extern "system" fn create_committed3(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    // SAFETY: the description starts with the PC's.
-    unsafe { create_committed(p, heap, heap_flags, desc.cast(), states::state_of_layout(layout), clear, iid, out) }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the description starts with the PC's.
+        unsafe { create_committed(p, heap, heap_flags, desc.cast(), states::state_of_layout(layout), clear, iid, out) }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateCommittedResource3", || {
+        format!(
+            "p = {:?}, heap = {:?}, heap_flags = {:?}, desc = {:?}, layout = {:?}, clear = {:?}, session = {:?}, castable_count = {:?}, castable = {:?}, iid = {:?}, out = {:?}",
+            p,
+            (!heap.is_null()).then(|| unsafe { heap.read_unaligned() }),
+            heap_flags,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            layout,
+            clear,
+            _session,
+            _castable_count,
+            _castable,
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 /// `CreatePlacedResource2(heap, offset, desc1, layout, clear, castable count, castable formats,
@@ -577,8 +739,27 @@ unsafe extern "system" fn create_placed2(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    // SAFETY: the description starts with the PC's.
-    unsafe { create_placed(p, heap, offset, desc.cast(), states::state_of_layout(layout), clear, iid, out) }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the description starts with the PC's.
+        unsafe { create_placed(p, heap, offset, desc.cast(), states::state_of_layout(layout), clear, iid, out) }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreatePlacedResource2", || {
+        format!(
+            "p = {:?}, heap = {:?}, offset = {:?}, desc = {:?}, layout = {:?}, clear = {:?}, castable_count = {:?}, castable = {:?}, iid = {:?}, out = {:?}",
+            p,
+            heap,
+            offset,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            layout,
+            clear,
+            _castable_count,
+            _castable,
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 /// `CreatePlacedResourceX1(address, desc1, layout, clear, iid, out)`.
@@ -591,8 +772,24 @@ unsafe extern "system" fn create_placed_x1(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    // SAFETY: the description starts with the PC's.
-    unsafe { create_placed_x(p, address, desc.cast(), states::state_of_layout(layout), clear, iid, out) }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the description starts with the PC's.
+        unsafe { create_placed_x(p, address, desc.cast(), states::state_of_layout(layout), clear, iid, out) }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreatePlacedResourceX1", || {
+        format!(
+            "p = {:?}, address = {:?}, desc = {:?}, layout = {:?}, clear = {:?}, iid = {:?}, out = {:?}",
+            p,
+            address,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            layout,
+            clear,
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 /// A placed raw view's description: the PC's view description, then the title GPU address the
@@ -677,22 +874,46 @@ unsafe extern "system" fn create_queue1(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    // SAFETY: the same arguments without the creator.
-    unsafe { create_queue(p, desc, iid, out) }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the same arguments without the creator.
+        unsafe { create_queue(p, desc, iid, out) }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateCommandQueue1", || {
+        format!(
+            "p = {:?}, desc = {:?}, creator = {:?}, iid = {:?}, out = {:?}",
+            p,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            (!_creator.is_null()).then(|| unsafe { _creator.read_unaligned() }),
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 /// `EnqueueMakeResident(flags, count, objects, fence, value)`: title memory is always resident,
 /// so the fence is signalled at once.
 unsafe extern "system" fn enqueue_make_resident(
-    _: This,
+    _arg0: This,
     _flags: u32,
     _count: u32,
     _objects: *const *mut c_void,
     fence: *mut c_void,
     value: u64,
 ) -> Hresult {
-    // SAFETY: the title's fence, or null.
-    if unsafe { super::fence::signal_from_cpu(fence, value) } { S_OK } else { E_INVALIDARG }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the title's fence, or null.
+        if unsafe { super::fence::signal_from_cpu(fence, value) } { S_OK } else { E_INVALIDARG }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::EnqueueMakeResident", || {
+        format!(
+            "arg0 = {:?}, flags = {:?}, count = {:?}, objects = {:?}, fence = {:?}, value = {:?}",
+            _arg0, _flags, _count, _objects, fence, value
+        )
+    })
 }
 
 /// `SetEventOnMultipleFenceCompletion(fences, values, count, flags, event)`: the host's, on the
@@ -705,74 +926,102 @@ unsafe extern "system" fn event_on_fences(
     flags: u32,
     event: *mut c_void,
 ) -> Hresult {
-    if count == 0 {
-        return S_OK;
-    }
-    if fences.is_null() || values.is_null() {
-        return E_INVALIDARG;
-    }
-    // SAFETY: the title's arrays of `count` entries.
-    let (raws, values) =
-        unsafe { (std::slice::from_raw_parts(fences, count as usize), std::slice::from_raw_parts(values, count as usize)) };
-    let _scope = owner_scope(Owner::TitleGraphics);
-    let Some(host) = raws
-        .iter()
-        // SAFETY: the title's fences.
-        .map(|&f| unsafe { downcast::<Fence>(f) }.map(|f| Some(f.inner.host.clone())))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return E_INVALIDARG;
-    };
-    let Ok(d1) = this(p).gpu.device.cast::<ID3D12Device1>() else { return E_NOTIMPL };
-    // SAFETY: valid host fences and the title's event handle (a host handle) or null.
-    match unsafe {
-        d1.SetEventOnMultipleFenceCompletion(
-            host.as_ptr(),
-            values.as_ptr(),
-            count,
-            D3D12_MULTIPLE_FENCE_WAIT_FLAGS(flags as i32),
-            HANDLE(event),
-        )
-    } {
-        Ok(()) => S_OK,
-        Err(e) => e.code().0,
-    }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        if count == 0 {
+            return S_OK;
+        }
+        if fences.is_null() || values.is_null() {
+            return E_INVALIDARG;
+        }
+        // SAFETY: the title's arrays of `count` entries.
+        let (raws, values) =
+            unsafe { (std::slice::from_raw_parts(fences, count as usize), std::slice::from_raw_parts(values, count as usize)) };
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let Some(host) = raws
+            .iter()
+            // SAFETY: the title's fences.
+            .map(|&f| unsafe { downcast::<Fence>(f) }.map(|f| Some(f.inner.host.clone())))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return E_INVALIDARG;
+        };
+        let Ok(d1) = this(p).gpu.device.cast::<ID3D12Device1>() else { return E_NOTIMPL };
+        // SAFETY: valid host fences and the title's event handle (a host handle) or null.
+        match unsafe {
+            d1.SetEventOnMultipleFenceCompletion(
+                host.as_ptr(),
+                values.as_ptr(),
+                count,
+                D3D12_MULTIPLE_FENCE_WAIT_FLAGS(flags as i32),
+                HANDLE(event),
+            )
+        } {
+            Ok(()) => S_OK,
+            Err(e) => e.code().0,
+        }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::SetEventOnMultipleFenceCompletion", || {
+        format!("p = {:?}, fences = {:?}, values = {:?}, count = {:?}, flags = {:?}, event = {:?}", p, fences, values, count, flags, event)
+    })
 }
 
 /// `CreatePipelineLibrary(blob, size, iid, out)`: unsupported, as on a PC driver without
 /// pipeline libraries; titles then create their pipelines one by one.
 unsafe extern "system" fn create_pipeline_library(
-    _: This,
+    _arg0: This,
     _blob: *const c_void,
     _size: usize,
     _iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    if !out.is_null() {
-        // SAFETY: the title's out pointer.
-        unsafe { *out = std::ptr::null_mut() };
-    }
-    DXGI_ERROR_UNSUPPORTED
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        if !out.is_null() {
+            // SAFETY: the title's out pointer.
+            unsafe { *out = std::ptr::null_mut() };
+        }
+        DXGI_ERROR_UNSUPPORTED
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreatePipelineLibrary", || {
+        format!(
+            "arg0 = {:?}, blob = {:?}, size = {:?}, iid = {:?}, out = {:?}",
+            _arg0,
+            _blob,
+            _size,
+            (!_iid.is_null()).then(|| unsafe { _iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 /// `EnumerateMetaCommands(count, descs)`: there are none.
-unsafe extern "system" fn meta_commands(_: This, count: *mut u32, _descs: *mut c_void) -> Hresult {
-    if count.is_null() {
-        return E_INVALIDARG;
-    }
-    // SAFETY: the title's out pointer.
-    unsafe { *count = 0 };
-    S_OK
+unsafe extern "system" fn meta_commands(_arg0: This, count: *mut u32, _descs: *mut c_void) -> Hresult {
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        if count.is_null() {
+            return E_INVALIDARG;
+        }
+        // SAFETY: the title's out pointer.
+        unsafe { *count = 0 };
+        S_OK
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::EnumerateMetaCommands", || {
+        format!("arg0 = {:?}, count = {:?}, descs = {:?}", _arg0, count, _descs)
+    })
 }
 
 /// The console's `D3D12_RESOURCE_DESC1`: the PC's 56-byte description, then the sampler
 /// feedback mip region the Core doesn't use (72 bytes).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct ResourceDesc1 {
     pub desc: D3D12_RESOURCE_DESC,
     pub mip_region: [u32; 3],
-    _pad: u32,
+    _pad: std::mem::MaybeUninit<u32>,
 }
 
 const _: () = assert!(size_of::<ResourceDesc1>() == 72);
@@ -917,8 +1166,26 @@ unsafe extern "system" fn create_committed1(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    // SAFETY: the same arguments without the session.
-    unsafe { create_committed(p, heap, heap_flags, desc, state, clear, iid, out) }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the same arguments without the session.
+        unsafe { create_committed(p, heap, heap_flags, desc, state, clear, iid, out) }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateCommittedResource1", || {
+        format!(
+            "p = {:?}, heap = {:?}, heap_flags = {:?}, desc = {:?}, state = {:?}, clear = {:?}, session = {:?}, iid = {:?}, out = {:?}",
+            p,
+            (!heap.is_null()).then(|| unsafe { heap.read_unaligned() }),
+            heap_flags,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            state,
+            clear,
+            _session,
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 /// `CreateCommittedResource2`: as `1`, with the 72-byte description.
@@ -934,22 +1201,53 @@ unsafe extern "system" fn create_committed2(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    // SAFETY: the description starts with the PC's.
-    unsafe { create_committed(p, heap, heap_flags, desc.cast(), state, clear, iid, out) }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the description starts with the PC's.
+        unsafe { create_committed(p, heap, heap_flags, desc.cast(), state, clear, iid, out) }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateCommittedResource2", || {
+        format!(
+            "p = {:?}, heap = {:?}, heap_flags = {:?}, desc = {:?}, state = {:?}, clear = {:?}, session = {:?}, iid = {:?}, out = {:?}",
+            p,
+            (!heap.is_null()).then(|| unsafe { heap.read_unaligned() }),
+            heap_flags,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            state,
+            clear,
+            _session,
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 unsafe extern "system" fn create_heap(p: This, desc: *const D3D12_HEAP_DESC, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
-    // SAFETY: the title's description, or null.
-    let Some(desc) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
-    match Heap::new(me(p), *desc) {
-        // SAFETY: the title's IID and out pointer.
-        Ok(h) => unsafe { hand_out(h, iid, out) },
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => E_INVALIDARG,
-        Err(e) => {
-            eprintln!("xsemu-core: d3d12_xs: a heap of {:#x} bytes: {e}", desc.SizeInBytes);
-            E_OUTOFMEMORY
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the title's description, or null.
+        let Some(desc) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+        match Heap::new(me(p), *desc) {
+            // SAFETY: the title's IID and out pointer.
+            Ok(h) => unsafe { hand_out(h, iid, out) },
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => E_INVALIDARG,
+            Err(e) => {
+                eprintln!("xsemu-core: d3d12_xs: a heap of {:#x} bytes: {e}", desc.SizeInBytes);
+                E_OUTOFMEMORY
+            }
         }
-    }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateHeap", || {
+        format!(
+            "p = {:?}, desc = {:?}, iid = {:?}, out = {:?}",
+            p,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 unsafe extern "system" fn create_heap1(
@@ -959,8 +1257,22 @@ unsafe extern "system" fn create_heap1(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    // SAFETY: the same arguments without the session.
-    unsafe { create_heap(p, desc, iid, out) }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the same arguments without the session.
+        unsafe { create_heap(p, desc, iid, out) }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateHeap1", || {
+        format!(
+            "p = {:?}, desc = {:?}, session = {:?}, iid = {:?}, out = {:?}",
+            p,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            _session,
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 /// `CreatePlacedResource(heap, offset, desc, state, clear, iid, out)`: a resource at the heap's
@@ -976,18 +1288,35 @@ unsafe extern "system" fn create_placed(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    // SAFETY: the title's heap pointer and description, or null.
-    let (Some(heap), Some(desc)) = (unsafe { downcast::<Heap>(heap) }, unsafe { desc.as_ref() }) else { return E_INVALIDARG };
-    let host = host_desc(desc, true, |f| this(p).bindless.typed_uav(f));
-    // SAFETY: a valid device and description.
-    let bytes = unsafe { this(p).gpu.device.GetResourceAllocationInfo(0, &[host]) }.SizeInBytes;
-    let Some(address) = heap.inner.address(offset, bytes) else {
-        eprintln!("xsemu-core: d3d12_xs: a placed resource of {bytes:#x} bytes at {offset:#x} is past its heap's end");
-        return E_INVALIDARG;
-    };
-    // SAFETY: the title's clear value, or null.
-    let clear = unsafe { clear.as_ref() };
-    hand_resource(Resource::placed_at(me(p), address, *desc, state, clear), iid, out)
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the title's heap pointer and description, or null.
+        let (Some(heap), Some(desc)) = (unsafe { downcast::<Heap>(heap) }, unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+        let host = host_desc(desc, true, |f| this(p).bindless.typed_uav(f));
+        // SAFETY: a valid device and description.
+        let bytes = unsafe { this(p).gpu.device.GetResourceAllocationInfo(0, &[host]) }.SizeInBytes;
+        let Some(address) = heap.inner.address(offset, bytes) else {
+            eprintln!("xsemu-core: d3d12_xs: a placed resource of {bytes:#x} bytes at {offset:#x} is past its heap's end");
+            return E_INVALIDARG;
+        };
+        // SAFETY: the title's clear value, or null.
+        let clear = unsafe { clear.as_ref() };
+        hand_resource(Resource::placed_at(me(p), address, *desc, state, clear), iid, out)
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreatePlacedResource", || {
+        format!(
+            "p = {:?}, heap = {:?}, offset = {:?}, desc = {:?}, state = {:?}, clear = {:?}, iid = {:?}, out = {:?}",
+            p,
+            heap,
+            offset,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            state,
+            clear,
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1001,8 +1330,25 @@ unsafe extern "system" fn create_placed1(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    // SAFETY: the description starts with the PC's.
-    unsafe { create_placed(p, heap, offset, desc.cast(), state, clear, iid, out) }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the description starts with the PC's.
+        unsafe { create_placed(p, heap, offset, desc.cast(), state, clear, iid, out) }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreatePlacedResource1", || {
+        format!(
+            "p = {:?}, heap = {:?}, offset = {:?}, desc = {:?}, state = {:?}, clear = {:?}, iid = {:?}, out = {:?}",
+            p,
+            heap,
+            offset,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            state,
+            clear,
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 unsafe extern "system" fn create_query_heap(
@@ -1011,16 +1357,29 @@ unsafe extern "system" fn create_query_heap(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    // SAFETY: the title's description, or null.
-    let Some(desc) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
-    match QueryHeap::new(me(p), *desc) {
-        // SAFETY: the title's IID and out pointer.
-        Ok(q) => unsafe { hand_out(q, iid, out) },
-        Err(e) => {
-            eprintln!("xsemu-core: d3d12_xs: a query heap of type {} and {} queries: {e}", desc.Type.0, desc.Count);
-            e.code().0
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the title's description, or null.
+        let Some(desc) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+        match QueryHeap::new(me(p), *desc) {
+            // SAFETY: the title's IID and out pointer.
+            Ok(q) => unsafe { hand_out(q, iid, out) },
+            Err(e) => {
+                eprintln!("xsemu-core: d3d12_xs: a query heap of type {} and {} queries: {e}", desc.Type.0, desc.Count);
+                e.code().0
+            }
         }
-    }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateQueryHeap", || {
+        format!(
+            "p = {:?}, desc = {:?}, iid = {:?}, out = {:?}",
+            p,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 unsafe extern "system" fn create_command_signature(
@@ -1030,14 +1389,28 @@ unsafe extern "system" fn create_command_signature(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    // SAFETY: the title's description, or null.
-    let Some(desc) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
-    // SAFETY: the title's argument array and root signature.
-    match unsafe { CommandSignature::new(me(p), desc, root_signature) } {
-        // SAFETY: the title's IID and out pointer.
-        Some(s) => unsafe { hand_out(s, iid, out) },
-        None => E_INVALIDARG,
-    }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the title's description, or null.
+        let Some(desc) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+        // SAFETY: the title's argument array and root signature.
+        match unsafe { CommandSignature::new(me(p), desc, root_signature) } {
+            // SAFETY: the title's IID and out pointer.
+            Some(s) => unsafe { hand_out(s, iid, out) },
+            None => E_INVALIDARG,
+        }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateCommandSignature", || {
+        format!(
+            "p = {:?}, desc = {:?}, root_signature = {:?}, iid = {:?}, out = {:?}",
+            p,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            root_signature,
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 unsafe extern "system" fn create_descriptor_heap(
@@ -1046,14 +1419,27 @@ unsafe extern "system" fn create_descriptor_heap(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    // SAFETY: the title's description, or null.
-    let Some(desc) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
-    match DescriptorHeap::new(me(p), *desc) {
-        // SAFETY: the title's IID and out pointer.
-        Ok(h) => unsafe { hand_out(h, iid, out) },
-        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => E_OUTOFMEMORY,
-        Err(_) => E_INVALIDARG,
-    }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the title's description, or null.
+        let Some(desc) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+        match DescriptorHeap::new(me(p), *desc) {
+            // SAFETY: the title's IID and out pointer.
+            Ok(h) => unsafe { hand_out(h, iid, out) },
+            Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => E_OUTOFMEMORY,
+            Err(_) => E_INVALIDARG,
+        }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateDescriptorHeap", || {
+        format!(
+            "p = {:?}, desc = {:?}, iid = {:?}, out = {:?}",
+            p,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 /// `CreateRootSignature(node mask, blob, size, iid, out)`.
@@ -1065,12 +1451,27 @@ unsafe extern "system" fn create_root_signature(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    // SAFETY: the title's blob of `size` bytes.
-    match unsafe { RootSignature::new(me(p), blob, size) } {
-        // SAFETY: the title's IID and out pointer.
-        Some(s) => unsafe { hand_out(s, iid, out) },
-        None => E_INVALIDARG,
-    }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the title's blob of `size` bytes.
+        match unsafe { RootSignature::new(me(p), blob, size) } {
+            // SAFETY: the title's IID and out pointer.
+            Some(s) => unsafe { hand_out(s, iid, out) },
+            None => E_INVALIDARG,
+        }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateRootSignature", || {
+        format!(
+            "p = {:?}, node_mask = {:?}, blob = {:?}, size = {:?}, iid = {:?}, out = {:?}",
+            p,
+            _node_mask,
+            blob,
+            size,
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
 }
 
 unsafe extern "system" fn create_rtv(_: This, resource: *mut c_void, desc: *const c_void, handle: u64) {
@@ -1194,7 +1595,13 @@ unsafe extern "system" fn copy_descriptors(
 
 /// `SetFrameIntervalX(output, length_us, period, flags)`: S_FALSE, accepted for the next origin.
 unsafe extern "system" fn set_frame_interval(p: This, _output: *mut c_void, length_us: u32, period: u32, flags: u32) -> Hresult {
-    if this(p).frames.set_interval(length_us, period, flags) { super::com::S_FALSE } else { E_INVALIDARG }
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult =
+        (move || -> Hresult { if this(p).frames.set_interval(length_us, period, flags) { super::com::S_FALSE } else { E_INVALIDARG } })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::SetFrameIntervalX", || {
+        format!("p = {:?}, output = {:?}, length_us = {:?}, period = {:?}, flags = {:?}", p, _output, length_us, period, flags)
+    })
 }
 
 /// `D3D12XBOX_SCHEDULE_FRAME_OBJECT_LIST` and the wait's, which adds where to write the index.
@@ -1225,11 +1632,18 @@ fn event(kind: u32) -> Option<usize> {
 
 /// `ScheduleFrameEventX(type, offset_us, objects, flags)`; flag 1 disables the event's signal.
 unsafe extern "system" fn schedule_frame_event(p: This, kind: u32, offset_us: u32, objects: *const Objects, flags: u32) -> Hresult {
-    let Some(e) = event(kind) else { return E_INVALIDARG };
-    // SAFETY: the title's list (its third field isn't there in this shape and isn't read).
-    let Some(h) = (unsafe { handles(objects) }) else { return E_INVALIDARG };
-    this(p).frames.schedule(e, offset_us, flags & 1 == 0, h);
-    S_OK
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        let Some(e) = event(kind) else { return E_INVALIDARG };
+        // SAFETY: the title's list (its third field isn't there in this shape and isn't read).
+        let Some(h) = (unsafe { handles(objects) }) else { return E_INVALIDARG };
+        this(p).frames.schedule(e, offset_us, flags & 1 == 0, h);
+        S_OK
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::ScheduleFrameEventX", || {
+        format!("p = {:?}, kind = {:?}, offset_us = {:?}, objects = {:?}, flags = {:?}", p, kind, offset_us, objects, flags)
+    })
 }
 
 const SIGNALLED_NONE: u32 = 0xffff_ffff;
@@ -1245,45 +1659,62 @@ unsafe extern "system" fn wait_frame_event(
     flags: u32,
     token: *mut u64,
 ) -> Hresult {
-    let Some(e) = event(kind) else { return E_INVALIDARG };
-    // SAFETY: the title's list, or null.
-    let Some(h) = (unsafe { handles(objects) }) else { return E_INVALIDARG };
-    let (hr, value, index) = this(p).frames.wait(e, timeout_ms, &h, flags & 2 != 0);
-    // SAFETY: the title's out pointers, either may be null.
-    unsafe {
-        if let Some(o) = objects.as_ref().and_then(|o| o.signalled.as_mut()) {
-            *o = match (hr, index) {
-                (S_OK, Some(i)) => i,
-                (S_OK, None) => SIGNALLED_PRIMARY,
-                _ => SIGNALLED_NONE,
-            };
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        let Some(e) = event(kind) else { return E_INVALIDARG };
+        // SAFETY: the title's list, or null.
+        let Some(h) = (unsafe { handles(objects) }) else { return E_INVALIDARG };
+        let (hr, value, index) = this(p).frames.wait(e, timeout_ms, &h, flags & 2 != 0);
+        // SAFETY: the title's out pointers, either may be null.
+        unsafe {
+            if let Some(o) = objects.as_ref().and_then(|o| o.signalled.as_mut()) {
+                *o = match (hr, index) {
+                    (S_OK, Some(i)) => i,
+                    (S_OK, None) => SIGNALLED_PRIMARY,
+                    _ => SIGNALLED_NONE,
+                };
+            }
+            if let Some(t) = token.as_mut()
+                && e == ORIGIN
+                && index.is_none()
+                && value != 0
+            {
+                *t = value;
+            }
         }
-        if let Some(t) = token.as_mut()
-            && e == ORIGIN
-            && index.is_none()
-            && value != 0
-        {
-            *t = value;
-        }
-    }
-    hr
+        hr
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::WaitFrameEventX", || {
+        format!(
+            "p = {:?}, kind = {:?}, timeout_ms = {:?}, objects = {:?}, flags = {:?}, token = {:?}",
+            p, kind, timeout_ms, objects, flags, token
+        )
+    })
 }
 
 /// `GetFrameStatisticsX(token, types, count, stats)`: the entries for that frame, 56 bytes each;
 /// `count` is the room in, the entries written out. S_FALSE when there are none yet.
 unsafe extern "system" fn frame_statistics(p: This, token: u64, types: u32, count: *mut u32, stats: *mut [u64; 7]) -> Hresult {
-    // SAFETY: the title's count, or null.
-    let Some(room) = (unsafe { count.as_mut() }) else { return E_INVALIDARG };
-    let entries = this(p).frames.pacer(|pacer| pacer.statistics(token, types));
-    let n = if stats.is_null() { entries.len() } else { entries.len().min(*room as usize) };
-    for (i, e) in entries.iter().take(n).enumerate() {
-        if !stats.is_null() {
-            // SAFETY: the title's array of `room` entries.
-            unsafe { *stats.add(i) = *e };
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the title's count, or null.
+        let Some(room) = (unsafe { count.as_mut() }) else { return E_INVALIDARG };
+        let entries = this(p).frames.pacer(|pacer| pacer.statistics(token, types));
+        let n = if stats.is_null() { entries.len() } else { entries.len().min(*room as usize) };
+        for (i, e) in entries.iter().take(n).enumerate() {
+            if !stats.is_null() {
+                // SAFETY: the title's array of `room` entries.
+                unsafe { *stats.add(i) = *e };
+            }
         }
-    }
-    *room = n as u32;
-    if n == 0 { super::com::S_FALSE } else { S_OK }
+        *room = n as u32;
+        if n == 0 { super::com::S_FALSE } else { S_OK }
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::GetFrameStatisticsX", || {
+        format!("p = {:?}, token = {:?}, types = {:?}, count = {:?}, stats = {:?}", p, token, types, count, stats)
+    })
 }
 
 #[cfg(test)]
