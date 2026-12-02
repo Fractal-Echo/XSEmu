@@ -8,7 +8,7 @@ root [AGENTS.md](../../../AGENTS.md).
 
 ## Owns
 
-XMA2, the console's hardware audio codec, decoded on the CPU (`xma.rs`): packets and their headers, frames walked across packets and other streams' packets, the WMA Pro frame decoder (FFmpeg's, as VIctory-NVIDIA ported it), a decoder's carried overlap so one voice's buffers go on from each other, and the bitstream tables (`xma/tables.rs`). Still to come: the APU heap, SHAPE contexts and the audio coprocessor (`acphal`), the SHAPE units and output, Opus (`xapu`) and the DSP (`chad`).
+XMA2, the console's hardware audio codec, decoded on the CPU (`xma.rs`): packets and their headers, frames walked across packets and other streams' packets, the WMA Pro frame decoder (FFmpeg's, as VIctory-NVIDIA ported it), a decoder's carried overlap so one voice's buffers go on from each other, and the bitstream tables (`xma/tables.rs`). Its entry points allocate under `Owner::Audio`. Still to come: the APU heap, SHAPE contexts and the audio coprocessor (`acphal`), the SHAPE units and output, Opus (`xapu`) and the DSP (`chad`).
 
 ## Tests
 

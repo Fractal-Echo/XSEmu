@@ -22,6 +22,9 @@ mod tables;
 
 use std::sync::OnceLock;
 
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
+
 use tables::*;
 
 pub const PACKET_BYTES: usize = 2048;
@@ -126,6 +129,7 @@ impl Cursor<'_> {
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
 pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+    let _scope = owner_scope(Owner::Audio);
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
@@ -656,6 +660,7 @@ pub struct Decoder {
 /// the sample rate, which sets the scale factor band layout.
 impl Decoder {
     pub fn new(channels: usize, sample_rate: u32) -> Decoder {
+        let _scope = owner_scope(Owner::Audio);
         let channels = channels.clamp(1, 2);
         let rate = match sample_rate {
             r if r > 44_100 => 48_000,
@@ -729,6 +734,7 @@ impl Decoder {
     /// Decodes one frame (`frame.data`, `frame.bits`) and appends
     /// `FRAME_SAMPLES` interleaved samples per channel to `out`.
     pub fn decode(&mut self, data: &[u8], bits: usize, out: &mut Vec<i16>) -> Result<(), Error> {
+        let _scope = owner_scope(Owner::Audio);
         let mut b = Bits {
             data,
             pos: 0,
@@ -767,10 +773,11 @@ impl Decoder {
     /// chain through an overlap buffer): each channel's last block length
     /// and the half frame of overlap still to be added to.
     pub fn carry(&self) -> Carry {
+        let _scope = owner_scope(Owner::Audio);
         let mut samples = Vec::with_capacity(FRAME_SAMPLES / 2 * self.channels);
         for i in 0..FRAME_SAMPLES / 2 {
-            for c in 0..self.channels {
-                samples.push(to_i16(self.ch[c].out[i]));
+            for ch in &self.ch[..self.channels] {
+                samples.push(to_i16(ch.out[i]));
             }
         }
         Carry { block_len: [0, 1].map(|c| self.ch[c].prev_block_len as u16), samples }
@@ -779,6 +786,7 @@ impl Decoder {
     /// Goes on from what another decoder of the same channels carried
     /// ([`Decoder::carry`]); one of other channels is not taken.
     pub fn resume(&mut self, carry: &Carry) -> bool {
+        let _scope = owner_scope(Owner::Audio);
         if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels {
             return false;
         }
@@ -799,9 +807,10 @@ impl Decoder {
     /// The overlap left after the last frame, then silence: half a frame of
     /// samples per channel.
     pub fn flush(&mut self, out: &mut Vec<i16>) {
+        let _scope = owner_scope(Owner::Audio);
         for i in 0..FRAME_SAMPLES / 2 {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
+            for ch in &self.ch[..self.channels] {
+                out.push(to_i16(ch.out[i]));
             }
         }
         self.reset();
@@ -1035,9 +1044,9 @@ impl Decoder {
                 if !ch.reuse_sf {
                     ch.scale_factor_step = b.read(2) as i32 + 1;
                     let mut val = 45 / ch.scale_factor_step;
-                    for band in 0..self.num_bands {
+                    for factor in &mut ch.saved_scale_factors[target][..self.num_bands] {
                         val += codes.scale.read(b);
-                        ch.saved_scale_factors[target][band] = val;
+                        *factor = val;
                     }
                 } else {
                     let mut band = 0;
@@ -1073,8 +1082,7 @@ impl Decoder {
         let mut offset = FRAME_SAMPLES;
         let mut subframe_len = FRAME_SAMPLES;
         let mut total_samples = FRAME_SAMPLES * self.channels;
-        for c in 0..self.channels {
-            let ch = &self.ch[c];
+        for ch in &self.ch[..self.channels] {
             if offset > ch.decoded_samples {
                 offset = ch.decoded_samples;
                 subframe_len = ch.subframe_len[ch.cur_subframe.min(MAX_SUBFRAMES - 1)];
@@ -1289,10 +1297,10 @@ mod tests {
     #[test]
     fn a_carried_stream_goes_on_in_another_decoder() {
         let mut first = Decoder::new(2, 48_000);
-        for c in 0..2 {
-            first.ch[c].prev_block_len = 256 >> c;
-            for i in 0..FRAME_SAMPLES / 2 {
-                first.ch[c].out[i] = ((i as f32 / 40.0).sin() * 0.5) * if c == 0 { 1.0 } else { -0.25 };
+        for (c, ch) in first.ch.iter_mut().enumerate().take(2) {
+            ch.prev_block_len = 256 >> c;
+            for (i, out) in ch.out[..FRAME_SAMPLES / 2].iter_mut().enumerate() {
+                *out = ((i as f32 / 40.0).sin() * 0.5) * if c == 0 { 1.0 } else { -0.25 };
             }
         }
         let carry = first.carry();
