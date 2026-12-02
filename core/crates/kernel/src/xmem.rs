@@ -260,7 +260,11 @@ extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u3
         if free_type & MEM_DECOMMIT.0 != 0 {
             // Whole pages, as a decommit takes them, and within this reservation only.
             let start = address as u64 / page * page;
-            let end = if size == 0 { Some(base + len) } else { (address as u64).checked_add(size as u64).map(|e| round_up(e, page)) };
+            let end = if size == 0 {
+                Some(base + len)
+            } else {
+                (address as u64).checked_add(size as u64).and_then(|e| e.checked_next_multiple_of(page))
+            };
             let Some(end) = end.filter(|&e| e <= base + len) else { return fail(ERROR_INVALID_PARAMETER, 0) };
             return match physical::unmap_range(start, end - start) {
                 Ok(()) => 1,
@@ -905,6 +909,7 @@ mod tests {
         let next = mappable(0x10_0000, MEM_64K_PAGES, RW | GPU_RW);
         assert_eq!(xmem_map_physical_pages(next as *mut c_void, 1, &pages[2]) as u64, next);
         assert_eq!(virtual_free((a + 0xf_0000) as *mut c_void, 0x2_0000, MEM_DECOMMIT.0), 0, "a decommit past its reservation");
+        assert_eq!(virtual_free(a as *mut c_void, usize::MAX - a as usize - 1, MEM_DECOMMIT.0), 0, "an end past the address space");
         assert_eq!(virtual_free((a + 0x1000) as *mut c_void, 0x1000, MEM_DECOMMIT.0), 1, "inside a page: the whole page");
         assert_eq!(query(a).state & MEM_COMMIT.0, 0);
         assert_eq!(query(a + 0x1_0000).state & MEM_COMMIT.0, MEM_COMMIT.0, "the next page stays");
