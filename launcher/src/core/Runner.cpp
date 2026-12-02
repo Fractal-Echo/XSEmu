@@ -349,7 +349,16 @@ QList<RunnerSpec> build()
     v1.launchArgs = {QStringLiteral("run"), QStringLiteral("{gameExe}"), QStringLiteral("--execute"), QStringLiteral("--console"), QStringLiteral("{console}")};
     // runs with VICTORY_PIPELINE_BOOK=1 write every pipeline the title creates to known-pipelines.bin, and
     // the library lists those it drew with in early-pipelines.txt; "warm --used" builds keys in both
-    v1.environment = victoryEnvironment + QList<QPair<QString, QString>>{{QStringLiteral("VICTORY_PIPELINE_BOOK"), QStringLiteral("1")}};
+    v1.environment = victoryEnvironment + QList<QPair<QString, QString>>{{QStringLiteral("VICTORY_PIPELINE_BOOK"), QStringLiteral("1")},
+                                                                         {QStringLiteral("VICTORY_LOG"), QStringLiteral("warn")}};
+    // the speed profile its author runs it with: scripts/play.ps1:15-25 sets these on every run (lines
+    // 21-25 the three that -Safe leaves out, which the Safe mode switch below turns off again). Its
+    // VICTORY_AMBIENT (play.ps1:19) is the light switch; VICTORY_D3D12_DRED=light is a diagnostics switch.
+    for (const auto& [name, value] : QList<QPair<const char*, const char*>>{
+             {"TEXTURE_NO_WAIT", "1"}, {"RELAY", "2"}, {"WIDE_BACK", "1"}, {"CARD_REHASH_RUNS", "1"}, {"JOIN_COPIES", "1"}, {"INDIRECT_WINDOW", "1"},
+             {"RELAY_COPY", "1"}, {"CARD_STEPS", "2"}, {"INDIRECT_BATCH", "2"}, {"MAP_THREADS", "1"}, {"TITLE_PRIORITIES", "0"}, {"CARD_AWAKE", "1"},
+             {"SHOW_AFTER", "1"}, {"THIN", "1"}, {"JOIN_PARTS", "8"}, {"UPLOAD_AHEAD", "1"}})
+        v1.environment << qMakePair(QStringLiteral("VICTORY_") + QLatin1String(name), QString::fromLatin1(value));
     v1.configFile = QStringLiteral("{runnerDir}/data/victory.toml");
     v1.configPaths = victoryPaths;
     v1.precache = {{{QStringLiteral("shaders"), QStringLiteral("--jobs"), QStringLiteral("{jobs}"), QStringLiteral("{gameDir}")}, QStringLiteral("victory-shaders"), false,
@@ -362,17 +371,56 @@ QList<RunnerSpec> build()
     v1.precacheMethod = QStringLiteral("Shaders + warm --used");
     v1.cacheDir = victoryCache;
     // its source reads the size the title renders at (victory-loader resolution.rs, the title's own
-    // five modes) and the stand-in light of ambient.rs; neither has any interface but the environment
+    // five modes), the render scale, the frame interval and the stand-in light of ambient.rs; none has
+    // any interface but the environment, and no file of its own keeps them
     v1.settings = {{QStringLiteral("output"), QStringLiteral("Output size"),
                     QStringLiteral("VICTORY_OUTPUT: the size the title renders at, from its own list of display modes. Sharper and slower as it grows."),
-                    {QStringLiteral("Default (the title's)"), QStringLiteral("720p"), QStringLiteral("1080p"), QStringLiteral("1440p"), QStringLiteral("4K")},
-                    {QString(), QStringLiteral("1280x720"), QStringLiteral("1920x1080"), QStringLiteral("2560x1440"), QStringLiteral("3840x2160")},
-                    QStringLiteral("VICTORY_OUTPUT"), {}}};
+                    {QStringLiteral("Default (the title's)"), QStringLiteral("720p"), QStringLiteral("1664x936"), QStringLiteral("1080p"), QStringLiteral("1440p"), QStringLiteral("4K")},
+                    {QString(), QStringLiteral("1280x720"), QStringLiteral("1664x936"), QStringLiteral("1920x1080"), QStringLiteral("2560x1440"), QStringLiteral("3840x2160")},
+                    QStringLiteral("VICTORY_OUTPUT"), {}},
+                   {QStringLiteral("renderScale"), QStringLiteral("Render scale"),
+                    QStringLiteral("VICTORY_RENDER_SCALE: how large the 3D scene is drawn before the title's upscaler (Series X profile). Tested at 1.0."),
+                    {QStringLiteral("Default (the title's 2/3)"), QStringLiteral("0.5"), QStringLiteral("0.75"), QStringLiteral("1.0 (full)")},
+                    {QString(), QStringLiteral("0.5"), QStringLiteral("0.75"), QStringLiteral("1.0")},
+                    QStringLiteral("VICTORY_RENDER_SCALE"), {}},
+                   {QStringLiteral("fps"), QStringLiteral("Frame rate"),
+                    QStringLiteral("VICTORY_FRAME_INTERVAL_MS: lets the title run above its own 30 frames a second; the game clock stays right. Menus and videos reach 60."),
+                    {QStringLiteral("Default (the title's 30)"), QStringLiteral("40"), QStringLiteral("60")},
+                    {QString(), QStringLiteral("25"), QStringLiteral("16.667")},
+                    QStringLiteral("VICTORY_FRAME_INTERVAL_MS"), {}},
+                   {QStringLiteral("textures"), QStringLiteral("Texture loading"),
+                    QStringLiteral("VICTORY_LEVELS_ON_DEMAND: detail levels fetched as they are shown, for a card short of memory. Needs tiled resources tier 2."),
+                    {QStringLiteral("Default (all detail)"), QStringLiteral("On demand (less VRAM)")},
+                    {QString(), QStringLiteral("1")},
+                    QStringLiteral("VICTORY_LEVELS_ON_DEMAND"), {}},
+                   {QStringLiteral("windowMax"), QStringLiteral("Window size limit"),
+                    QStringLiteral("VICTORY_WINDOW_MAX: the largest size the game's window opens at; the picture keeps the size the title renders at."),
+                    {QStringLiteral("Default (fits the screen)"), QStringLiteral("1280x720"), QStringLiteral("1920x1080"), QStringLiteral("2560x1440")},
+                    {QString(), QStringLiteral("1280x720"), QStringLiteral("1920x1080"), QStringLiteral("2560x1440")},
+                    QStringLiteral("VICTORY_WINDOW_MAX"), {}}};
+    // play.ps1:19 sets VICTORY_AMBIENT=0.8 on every run, so the light is on unless switched off; it sets
+    // no VICTORY_AMBIENT_AIR. Its -Safe (play.ps1:21-25) and -RayTracing (play.ps1:26) are switches too.
     v1.options = {{QStringLiteral("ambient"), QStringLiteral("Author's light estimate"),
-                   QStringLiteral("A stand-in for the indirect light the title traces rays for (VICTORY_AMBIENT=0.8, VICTORY_AMBIENT_AIR=1.5). "
+                   QStringLiteral("A stand-in for the indirect light the title traces rays for (VICTORY_AMBIENT=0.8, as its play.ps1 sets on every run). "
                                   "Off, rooms with no lamp are black. Not the game's own lighting."),
+                   true,
+                   {{QStringLiteral("VICTORY_AMBIENT"), QStringLiteral("0.8")}}},
+                  {QStringLiteral("safe"), QStringLiteral("Safe mode"),
+                   QStringLiteral("Its author's first thing to try when something is wrong (play.ps1 -Safe): leaves out the newest, faster paths "
+                                  "(VICTORY_UNDER_WIDE, VICTORY_LAND_ECHO, VICTORY_THIN, VICTORY_JOIN_PARTS and VICTORY_UPLOAD_AHEAD)."),
                    false,
-                   {{QStringLiteral("VICTORY_AMBIENT"), QStringLiteral("0.8")}, {QStringLiteral("VICTORY_AMBIENT_AIR"), QStringLiteral("1.5")}}}};
+                   {{QStringLiteral("VICTORY_UNDER_WIDE"), QStringLiteral("0")}, {QStringLiteral("VICTORY_LAND_ECHO"), QStringLiteral("0")},
+                    {QStringLiteral("VICTORY_THIN"), QStringLiteral("0")}, {QStringLiteral("VICTORY_JOIN_PARTS"), QStringLiteral("1")},
+                    {QStringLiteral("VICTORY_UPLOAD_AHEAD"), QStringLiteral("0")}}},
+                  {QStringLiteral("rayTracing"), QStringLiteral("Ray tracing"),
+                   QStringLiteral("The title's own ray-traced indirect light (VICTORY_BVH_BUILDER=1): lit interiors, about a third slower. "
+                                  "The light estimate turns itself off while it runs."),
+                   false,
+                   {{QStringLiteral("VICTORY_BVH_BUILDER"), QStringLiteral("1")}}},
+                  {QStringLiteral("panel"), QStringLiteral("Performance panel (F3)"),
+                   QStringLiteral("The run's frame rate, memory and texture numbers on the picture (VICTORY_PANEL=1); F3 hides and shows it in the game."),
+                   false,
+                   {{QStringLiteral("VICTORY_PANEL"), QStringLiteral("1")}}}};
     v1.stop = RunnerSpec::Stop::SysCommandClose;
     v1.stopGraceMs = 5000;
     v1.embed = RunnerSpec::Embed::Docked;

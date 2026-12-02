@@ -56,6 +56,7 @@ private slots:
     void silentPrecacheIsNotFinished();
     void coolfoxRunsWithItsOwnEnvironment();
     void eachRunnerTakesItsOwnGameSettings();
+    void xtxSettingsReachItsRuns();
     void coolfoxSettingsReachItsRuns();
     void liteSettingsReachItsRuns();
     void foxhoundSettingsReachItsRuns();
@@ -605,10 +606,10 @@ void TestControllers::eachRunnerTakesItsOwnGameSettings()
     QVERIFY(output);
     QCOMPARE(output->variable, QStringLiteral("VICTORY_OUTPUT"));
     QVERIFY(output->arguments.isEmpty());
-    QCOMPARE(output->values, (QStringList{QString(), QStringLiteral("1280x720"), QStringLiteral("1920x1080"), QStringLiteral("2560x1440"), QStringLiteral("3840x2160")}));
-    QCOMPARE(xtx.options.size(), 1);
+    QCOMPARE(output->values, (QStringList{QString(), QStringLiteral("1280x720"), QStringLiteral("1664x936"), QStringLiteral("1920x1080"), QStringLiteral("2560x1440"),
+                                          QStringLiteral("3840x2160")}));
     QCOMPARE(xtx.options.first().key, QStringLiteral("ambient"));
-    QVERIFY(!xtx.options.first().on); // off in the fork; only its own play script sets it
+    QVERIFY(xtx.options.first().on); // its own play script sets it on every run
 
     // DexNom's 64bd58f has neither: no VICTORY_OUTPUT, and its light is VICTORY_AMBIENT_FALLBACK
     const RunnerSpec& dexnom = *Runners::find(QStringLiteral("victory-dexnom"));
@@ -746,6 +747,51 @@ void TestControllers::checkRunsGet(const QString& id, const QString& deviceType,
         check({{c.key, true}}, true);
         check({{c.key, false}}, false);
     }
+}
+
+// VIctory 7900 XTX: its author's play.ps1 profile on every run, its -Safe and -RayTracing as switches,
+// and the title-side choices of victory-loader as per-game settings.
+void TestControllers::xtxSettingsReachItsRuns()
+{
+    const QString none;
+    const QStringList profile = {QStringLiteral("VICTORY_TEXTURE_NO_WAIT=1"), QStringLiteral("VICTORY_RELAY=2"), QStringLiteral("VICTORY_WIDE_BACK=1"),
+                                 QStringLiteral("VICTORY_CARD_REHASH_RUNS=1"), QStringLiteral("VICTORY_JOIN_COPIES=1"), QStringLiteral("VICTORY_INDIRECT_WINDOW=1"),
+                                 QStringLiteral("VICTORY_RELAY_COPY=1"), QStringLiteral("VICTORY_CARD_STEPS=2"), QStringLiteral("VICTORY_INDIRECT_BATCH=2"),
+                                 QStringLiteral("VICTORY_MAP_THREADS=1"), QStringLiteral("VICTORY_TITLE_PRIORITIES=0"), QStringLiteral("VICTORY_CARD_AWAKE=1"),
+                                 QStringLiteral("VICTORY_SHOW_AFTER=1"), QStringLiteral("VICTORY_THIN=1"), QStringLiteral("VICTORY_JOIN_PARTS=8"),
+                                 QStringLiteral("VICTORY_UPLOAD_AHEAD=1"), QStringLiteral("VICTORY_LOG=warn"), QStringLiteral("VICTORY_PIPELINE_BOOK=1")};
+    const RunnerSpec* r = Runners::find(QStringLiteral("victory-7900xtx"));
+    QVERIFY(r);
+    const auto tokens = r->tokens(QStringLiteral("C:/g"), QStringLiteral("C:/g/game_scarlett_master.exe"), QStringLiteral("T"), QStringLiteral("anaconda"), 0);
+    const QProcessEnvironment env = r->processEnvironment(tokens, {}, false, {});
+    for (const QString& entry : profile) {
+        const QString name = entry.section(QLatin1Char('='), 0, 0);
+        QVERIFY2(runGets(env, name, entry.section(QLatin1Char('='), 1)), qPrintable(entry + QStringLiteral(" got ") + env.value(name)));
+    }
+    QVERIFY(!env.contains(QStringLiteral("VICTORY_D3D12_DRED"))); // a diagnostics switch, left out
+    QCOMPARE(r->runArguments(tokens, {}, {}),
+             (QStringList{QStringLiteral("run"), QDir::toNativeSeparators(QStringLiteral("C:/g/game_scarlett_master.exe")), QStringLiteral("--execute"), QStringLiteral("--console"),
+                          QStringLiteral("series-x")}));
+
+    checkRunsGet(r->id, QStringLiteral("anaconda"),
+                 {{QStringLiteral("output"), QStringLiteral("1664x936"), QStringLiteral("VICTORY_OUTPUT"), none},
+                  {QStringLiteral("renderScale"), QStringLiteral("1.0"), QStringLiteral("VICTORY_RENDER_SCALE"), none},
+                  {QStringLiteral("fps"), QStringLiteral("16.667"), QStringLiteral("VICTORY_FRAME_INTERVAL_MS"), none},
+                  {QStringLiteral("textures"), QStringLiteral("1"), QStringLiteral("VICTORY_LEVELS_ON_DEMAND"), none},
+                  {QStringLiteral("windowMax"), QStringLiteral("1920x1080"), QStringLiteral("VICTORY_WINDOW_MAX"), none}},
+                 {{QStringLiteral("ambient"), true,
+                   {{QStringLiteral("VICTORY_AMBIENT"), QStringLiteral("0.8")}, {QStringLiteral("VICTORY_AMBIENT_AIR"), none}},
+                   {{QStringLiteral("VICTORY_AMBIENT"), none}}},
+                  // -Safe: the two it turns off, and the three it leaves out back at their defaults
+                  {QStringLiteral("safe"), false,
+                   {{QStringLiteral("VICTORY_UNDER_WIDE"), QStringLiteral("0")}, {QStringLiteral("VICTORY_LAND_ECHO"), QStringLiteral("0")},
+                    {QStringLiteral("VICTORY_THIN"), QStringLiteral("0")}, {QStringLiteral("VICTORY_JOIN_PARTS"), QStringLiteral("1")},
+                    {QStringLiteral("VICTORY_UPLOAD_AHEAD"), QStringLiteral("0")}, {QStringLiteral("VICTORY_RELAY"), QStringLiteral("2")}},
+                   {{QStringLiteral("VICTORY_UNDER_WIDE"), none}, {QStringLiteral("VICTORY_LAND_ECHO"), none},
+                    {QStringLiteral("VICTORY_THIN"), QStringLiteral("1")}, {QStringLiteral("VICTORY_JOIN_PARTS"), QStringLiteral("8")},
+                    {QStringLiteral("VICTORY_UPLOAD_AHEAD"), QStringLiteral("1")}}},
+                  {QStringLiteral("rayTracing"), false, {{QStringLiteral("VICTORY_BVH_BUILDER"), QStringLiteral("1")}}, {{QStringLiteral("VICTORY_BVH_BUILDER"), none}}},
+                  {QStringLiteral("panel"), false, {{QStringLiteral("VICTORY_PANEL"), QStringLiteral("1")}}, {{QStringLiteral("VICTORY_PANEL"), none}}}});
 }
 
 // cool_fox: its Play-VIctory.cmd light on by default, its texture loading per game.
