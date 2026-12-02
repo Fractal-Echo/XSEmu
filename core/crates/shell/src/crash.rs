@@ -123,7 +123,9 @@ mod win {
 
     use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, HMODULE, WAIT_OBJECT_0};
     use windows::Win32::Storage::FileSystem::WriteFile;
-    use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, SetUnhandledExceptionFilter};
+    use windows::Win32::System::Diagnostics::Debug::{
+        CONTEXT, EXCEPTION_POINTERS, RtlLookupFunctionEntry, RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+    };
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
@@ -193,7 +195,36 @@ mod win {
             thread: thread_name(),
         };
         report(code, &fault.to_string());
+        // SAFETY: the context the system passed, valid for the call.
+        if let Some(context) = unsafe { info.as_ref().and_then(|i| i.ContextRecord.as_ref()) } {
+            let frames: Vec<String> = stack(*context).iter().map(|f| format!("0x{f:x}")).collect();
+            eprintln!("xsemu-core: crash stack: {}", frames.join(" "));
+        }
         CONTINUE_SEARCH
+    }
+
+    /// The return addresses above the fault, at most 24, unwound with each image's own unwind
+    /// table (a title image registers its own when mapped).
+    fn stack(mut context: CONTEXT) -> Vec<u64> {
+        let mut frames = Vec::new();
+        while frames.len() < 24 && context.Rip != 0 {
+            let mut base = 0u64;
+            // SAFETY: looks up the unwind entry of a code address of this process.
+            let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut base, None) };
+            if entry.is_null() {
+                // A leaf function: its return address is at the top of the stack.
+                // SAFETY: reads the faulting thread's stack, which is still there.
+                let Some(ret) = (unsafe { (context.Rsp as *const u64).as_ref() }).copied() else { break };
+                context.Rip = ret;
+                context.Rsp += 8;
+            } else {
+                let (mut handler, mut frame) = (std::ptr::null_mut(), 0u64);
+                // SAFETY: unwinds one frame of a copy of the context with its function's own entry.
+                unsafe { RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, entry, &mut context, &mut handler, &mut frame, None) };
+            }
+            frames.push(context.Rip);
+        }
+        frames
     }
 
     /// The module holding `address`, by file name, and the offset into it.
