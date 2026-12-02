@@ -425,5 +425,6 @@ The first Core-owned functions: the library loader (`libloader.rs`), registered 
 - `GetModuleHandle(NULL)` is the title's executable; a shipped DLL's handle is its base once loaded.
 - `GetProcAddress` resolves through the binder, so the title finds the Core's own functions on the host's modules too (`GetProcAddress(kernel32, "LoadLibraryW")` is the Core's).
 - `GetModuleFileName*` gives the title's own paths, truncating as Windows does; `FreeLibrary` of a title module keeps it.
+- One reentrant loader lock covers loading and starting, as on Windows; each image's start is recorded before its `DllMain` runs, so a nested load never starts it twice, and a DLL whose `DllMain` returned FALSE stays refused (no handle, no exports). `LoadLibraryEx` opens a host module as data or resources when asked; a title DLL can't be (its code would run), and `DONT_RESOLVE_DLL_REFERENCES` isn't supported. The `A` functions convert through the ANSI code page both ways. `GetProcAddress` on the executable answers from its own export table.
 
 Next in Phase 3: the rest of the boot set: `VirtualAlloc`/`VirtualFree`/`VirtualQuery` and xmem, threads and their affinity and priority, `psm-appnotify`, processor and memory information; then d3d12_xs device creation.

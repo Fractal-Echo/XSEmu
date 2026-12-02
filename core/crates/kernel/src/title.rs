@@ -1,9 +1,17 @@
 //! The running title, process-wide: the binder its images bind through, and its executable. The
 //! Core's own implementations of Windows functions (the loader functions first) answer from here,
 //! since a title calls them as plain functions with no context of ours.
+//!
+//! Loading and starting title DLLs happens under one loader lock, as on Windows. It is reentrant,
+//! because a `DllMain` may load another DLL, and each image's start is recorded before its
+//! `DllMain` runs, so a nested load never starts it twice.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::thread::ThreadId;
+
+use xsemu_loader::ExportTable;
 
 use crate::Binder;
 use crate::start::{assign_tls, attach};
@@ -11,6 +19,9 @@ use crate::start::{assign_tls, attach};
 pub struct Title {
     pub binder: Binder,
     exe: OnceLock<Exe>,
+    lock: LoaderLock,
+    /// Each started image by base: `Ok` once its start began, the reason when it refused.
+    started: Mutex<HashMap<u64, Result<(), String>>>,
 }
 
 /// The title's executable, once mapped.
@@ -18,13 +29,14 @@ pub struct Title {
 pub struct Exe {
     pub path: PathBuf,
     pub base: u64,
+    pub exports: ExportTable,
 }
 
 static TITLE: OnceLock<Title> = OnceLock::new();
 
 /// Makes `binder` the process's title. A process runs one title; a second call is refused.
 pub fn install(binder: Binder) -> Result<&'static Title, String> {
-    let mut fresh = Some(Title { binder, exe: OnceLock::new() });
+    let mut fresh = Some(Title { binder, exe: OnceLock::new(), lock: LoaderLock::default(), started: Mutex::default() });
     let title = TITLE.get_or_init(|| fresh.take().expect("taken once"));
     if fresh.is_some() { Err("a title is already installed".into()) } else { Ok(title) }
 }
@@ -42,16 +54,120 @@ impl Title {
         self.exe.get()
     }
 
-    /// Loads a DLL the title ships, as `LoadLibrary` does: mapped and bound if no import loaded it
-    /// yet, then every image that brought in gets its TLS (on threads already running too) and its
-    /// start-up calls.
+    /// Loads a DLL the title ships, as `LoadLibrary` does: mapped and bound if nothing loaded it
+    /// yet, then every image not started yet gets its TLS (on threads already running too) and its
+    /// start-up calls, each after the DLLs it imports from. A DLL that refused to start stays
+    /// refused.
     pub fn load_dll(&self, module: &str) -> Result<u64, String> {
+        let _held = self.lock.enter();
+        let base = self.binder.title().ensure(&self.binder, module)?;
+        self.start_pending();
+        match self.refused(base) {
+            Some(why) => Err(why),
+            None => Ok(base),
+        }
+    }
+
+    /// Runs `f` under the loader lock, then starts any image it loaded (a forwarder can load a DLL).
+    pub fn locked<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _held = self.lock.enter();
+        let out = f();
+        self.start_pending();
+        out
+    }
+
+    /// Starts every loaded image that hasn't started yet. Called under the loader lock.
+    fn start_pending(&self) {
         let dlls = self.binder.title();
-        let before = dlls.images().len();
-        let base = dlls.ensure(&self.binder, module)?;
-        let new = &dlls.images()[before..];
-        assign_tls(new).map_err(|e| e.to_string())?;
-        attach(new)?;
-        Ok(base)
+        let pending: Vec<_> = {
+            let mut started = self.state();
+            let pending: Vec<_> = dlls.images().into_iter().filter(|i| !started.contains_key(&i.base)).collect();
+            for i in &pending {
+                started.insert(i.base, Ok(()));
+            }
+            pending
+        };
+        let refuse = |bases: &[u64], why: &str| {
+            let mut started = self.state();
+            for b in bases {
+                started.insert(*b, Err(why.to_owned()));
+            }
+        };
+        if let Err(e) = assign_tls(&pending) {
+            refuse(&pending.iter().map(|i| i.base).collect::<Vec<_>>(), &e.to_string());
+        }
+        for (n, image) in pending.iter().enumerate() {
+            if self.refused(image.base).is_some() {
+                continue;
+            }
+            if let Err(e) = attach(std::slice::from_ref(image)) {
+                refuse(&pending[n..].iter().map(|i| i.base).collect::<Vec<_>>(), &e);
+            }
+        }
+    }
+
+    /// Why the image at `base` refused to start, if it did.
+    pub fn refused(&self, base: u64) -> Option<String> {
+        self.state().get(&base).and_then(|r| r.clone().err())
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Result<(), String>>> {
+        self.started.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// A lock one thread may take again while it holds it.
+#[derive(Default)]
+struct LoaderLock {
+    owner: Mutex<(Option<ThreadId>, usize)>,
+    free: Condvar,
+}
+
+struct Held<'a>(&'a LoaderLock);
+
+impl LoaderLock {
+    fn enter(&self) -> Held<'_> {
+        let me = std::thread::current().id();
+        let mut owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        while owner.0.is_some_and(|t| t != me) {
+            owner = self.free.wait(owner).unwrap_or_else(|e| e.into_inner());
+        }
+        *owner = (Some(me), owner.1 + 1);
+        Held(self)
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let mut owner = self.0.owner.lock().unwrap_or_else(|e| e.into_inner());
+        owner.1 -= 1;
+        if owner.1 == 0 {
+            owner.0 = None;
+            self.0.free.notify_one();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_loader_lock_is_reentrant_and_exclusive() {
+        let lock = std::sync::Arc::new(LoaderLock::default());
+        let outer = lock.enter();
+        let inner = lock.enter();
+        let other = std::sync::Arc::clone(&lock);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = xsemu_telemetry::thread::spawn("test-loader-lock", xsemu_telemetry::thread::Role::Other, move || {
+            let _h = other.enter();
+            tx.send(()).unwrap();
+        })
+        .unwrap();
+        drop(inner);
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "still held once");
+        drop(outer);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        t.join().unwrap();
     }
 }

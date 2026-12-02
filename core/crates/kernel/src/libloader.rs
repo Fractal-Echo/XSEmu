@@ -6,10 +6,21 @@
 //! functions there as well. Everything else goes to the host, by bare name from System32 only.
 
 use windows::Win32::Foundation::{FreeLibrary, HMODULE, SetLastError, WIN32_ERROR};
-use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar, WideCharToMultiByte};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleW, LOAD_LIBRARY_FLAGS, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::core::HSTRING;
+use xsemu_loader::Export as ImageExport;
 
 use crate::{Export, Name, Route, Source, file_name, is_bare_name, source, title};
+
+/// `LoadLibraryEx` flags that open a module as data or resources: no code of it runs.
+const AS_DATA: u32 = 0x2 | 0x20 | 0x40;
+/// `DONT_RESOLVE_DLL_REFERENCES`: mapped without its imports or `DllMain`. Not supported.
+const DONT_RESOLVE: u32 = 0x1;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_NOT_SUPPORTED: u32 = 50;
 
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_MOD_NOT_FOUND: u32 = 126;
@@ -51,13 +62,47 @@ fn wide(p: *const u16) -> Option<String> {
     Some(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) }))
 }
 
-/// A NUL-terminated ANSI string, read as UTF-8 (module and function names are ASCII).
-fn narrow(p: *const u8) -> Option<String> {
+/// A NUL-terminated string in the ANSI code page, as the `A` functions take module names and paths.
+fn ansi(p: *const u8) -> Option<String> {
     if p.is_null() {
         return None;
     }
     // SAFETY: the caller passed a NUL-terminated string, as the Windows function requires.
-    Some(unsafe { std::ffi::CStr::from_ptr(p.cast()) }.to_string_lossy().into_owned())
+    let bytes = unsafe { std::ffi::CStr::from_ptr(p.cast()) }.to_bytes();
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    // SAFETY: converts our byte slice into a buffer sized by the first call.
+    let wide = unsafe {
+        let n = MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None);
+        let mut out = vec![0u16; n.max(0) as usize];
+        let n = MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, Some(&mut out));
+        out.truncate(n.max(0) as usize);
+        out
+    };
+    Some(String::from_utf16_lossy(&wide))
+}
+
+/// `text` in the ANSI code page, for the `A` functions' output.
+fn to_ansi(text: &str) -> Vec<u8> {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    if wide.is_empty() {
+        return Vec::new();
+    }
+    // SAFETY: converts our UTF-16 slice into a buffer sized by the first call.
+    unsafe {
+        let n = WideCharToMultiByte(CP_ACP, 0, &wide, None, None, None);
+        let mut out = vec![0u8; n.max(0) as usize];
+        let n = WideCharToMultiByte(CP_ACP, 0, &wide, Some(&mut out), None, None);
+        out.truncate(n.max(0) as usize);
+        out
+    }
+}
+
+/// A function name: bytes, not code-page text, as export names are.
+fn function_name(p: *const u8) -> String {
+    // SAFETY: the caller passed a NUL-terminated name, as GetProcAddress requires.
+    unsafe { std::ffi::CStr::from_ptr(p.cast()) }.to_string_lossy().into_owned()
 }
 
 /// The file name a path or module name ends in.
@@ -65,37 +110,53 @@ fn leaf(name: &str) -> &str {
     name.rsplit(['\\', '/']).next().unwrap_or(name)
 }
 
-fn load(name: Option<String>) -> u64 {
-    let Some(name) = name else { return fail(ERROR_MOD_NOT_FOUND) };
+/// Loads `name` as `LoadLibraryEx` with `flags` does. A DLL the title ships runs, so it can't be
+/// opened as data; a host module may be, from System32 like any other. Search-path flags give way
+/// to System32.
+fn load(name: Option<String>, flags: u32) -> u64 {
+    let Some(name) = name else { return fail(ERROR_INVALID_PARAMETER) };
+    if flags & DONT_RESOLVE != 0 {
+        return fail(ERROR_NOT_SUPPORTED);
+    }
     if let Some(t) = title::get()
         && t.binder.title().ships(leaf(&name))
     {
+        if flags & AS_DATA != 0 {
+            return fail(ERROR_NOT_SUPPORTED);
+        }
         return t.load_dll(leaf(&name)).unwrap_or_else(|_| fail(ERROR_DLL_INIT_FAILED));
     }
     if !is_bare_name(&name) || source(&name, false) == Source::Console {
         return fail(ERROR_MOD_NOT_FOUND);
     }
+    let flags = LOAD_LIBRARY_FLAGS(flags & AS_DATA) | LOAD_LIBRARY_SEARCH_SYSTEM32;
     // SAFETY: loads a host module by bare name from System32.
-    match unsafe { LoadLibraryExW(&HSTRING::from(name.as_str()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) } {
+    match unsafe { LoadLibraryExW(&HSTRING::from(name.as_str()), None, flags) } {
         Ok(h) => h.0 as u64,
         Err(e) => fail(e.code().0 as u32 & 0xffff),
     }
 }
 
 extern "system" fn load_library_a(name: *const u8) -> u64 {
-    load(narrow(name))
+    load(ansi(name), 0)
 }
 
 extern "system" fn load_library_w(name: *const u16) -> u64 {
-    load(wide(name))
+    load(wide(name), 0)
 }
 
-extern "system" fn load_library_ex_a(name: *const u8, _file: usize, _flags: u32) -> u64 {
-    load(narrow(name))
+extern "system" fn load_library_ex_a(name: *const u8, file: usize, flags: u32) -> u64 {
+    if file != 0 {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    load(ansi(name), flags)
 }
 
-extern "system" fn load_library_ex_w(name: *const u16, _file: usize, _flags: u32) -> u64 {
-    load(wide(name))
+extern "system" fn load_library_ex_w(name: *const u16, file: usize, flags: u32) -> u64 {
+    if file != 0 {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    load(wide(name), flags)
 }
 
 fn module_handle(name: Option<String>) -> u64 {
@@ -112,7 +173,8 @@ fn module_handle(name: Option<String>) -> u64 {
             return exe.base;
         }
         if t.binder.title().ships(leaf(&name)) {
-            return t.binder.title().base(leaf(&name)).unwrap_or_else(|| fail(ERROR_MOD_NOT_FOUND));
+            let base = t.binder.title().base(leaf(&name)).filter(|&b| t.refused(b).is_none());
+            return base.unwrap_or_else(|| fail(ERROR_MOD_NOT_FOUND));
         }
     }
     if !is_bare_name(&name) {
@@ -123,7 +185,7 @@ fn module_handle(name: Option<String>) -> u64 {
 }
 
 extern "system" fn get_module_handle_a(name: *const u8) -> u64 {
-    module_handle(narrow(name))
+    module_handle(ansi(name))
 }
 
 extern "system" fn get_module_handle_w(name: *const u16) -> u64 {
@@ -152,19 +214,45 @@ fn host_file_name(module: u64) -> Option<String> {
 }
 
 extern "system" fn get_proc_address(module: u64, name: *const u8) -> u64 {
-    let Some(file) = module_name(module) else { return fail(ERROR_MOD_NOT_FOUND) };
     let owned;
     let symbol = if (name as usize) >> 16 == 0 {
         Name::Ordinal(name as usize as u16)
     } else {
-        owned = narrow(name).unwrap_or_default();
+        owned = function_name(name);
         Name::Name(&owned)
     };
-    let route = match title::get() {
-        Some(t) => t.binder.route(&file_name(&file), symbol),
+    let title = title::get();
+    if title.is_some_and(|t| t.refused(module).is_some()) {
+        return fail(ERROR_MOD_NOT_FOUND);
+    }
+    if let Some(exe) = title.and_then(|t| t.exe()).filter(|e| e.base == module) {
+        let export = match symbol {
+            Name::Name(n) => exe.exports.by_name(n),
+            Name::Ordinal(o) => exe.exports.by_ordinal(o),
+        };
+        return match export {
+            Some(ImageExport::Rva(rva)) => exe.base + u64::from(*rva),
+            Some(ImageExport::Forward(to)) => forward(to),
+            None => fail(ERROR_PROC_NOT_FOUND),
+        };
+    }
+    let Some(file) = module_name(module) else { return fail(ERROR_MOD_NOT_FOUND) };
+    let route = match title {
+        Some(t) => t.locked(|| t.binder.route(&file_name(&file), symbol)),
         None => crate::host::lookup(&file, symbol).map_or(Route::Missing(Source::Host), Route::Host),
     };
     match route {
+        Route::Core(a) | Route::Title(a) | Route::Host(a) => a,
+        Route::Missing(_) => fail(ERROR_PROC_NOT_FOUND),
+    }
+}
+
+/// Where an executable's forwarder (`module.function` or `module.#N`) leads.
+fn forward(to: &str) -> u64 {
+    let (Some(t), Some((module, function))) = (title::get(), to.rsplit_once('.')) else { return fail(ERROR_PROC_NOT_FOUND) };
+    let ordinal = function.strip_prefix('#').and_then(|n| n.parse().ok());
+    let name = ordinal.map_or(Name::Name(function), Name::Ordinal);
+    match t.locked(|| t.binder.route(&file_name(module), name)) {
         Route::Core(a) | Route::Title(a) | Route::Host(a) => a,
         Route::Missing(_) => fail(ERROR_PROC_NOT_FOUND),
     }
@@ -211,7 +299,7 @@ extern "system" fn get_module_file_name_w(module: u64, out: *mut u16, size: u32)
 
 extern "system" fn get_module_file_name_a(module: u64, out: *mut u8, size: u32) -> u32 {
     let Some(path) = module_path(module) else { return fail(ERROR_MOD_NOT_FOUND) };
-    copy_out(path.as_bytes(), out, size)
+    copy_out(&to_ansi(&path), out, size)
 }
 
 extern "system" fn free_library(module: u64) -> i32 {
@@ -249,9 +337,15 @@ mod tests {
         let sample = xsemu_loader::testpe::Builder::sample().build();
         std::fs::write(dir.join("First.dll"), &sample).unwrap();
         std::fs::write(dir.join("second.dll"), &sample).unwrap();
+        let mut refusing = sample.clone();
+        refusing[0x407] = 0;
+        std::fs::write(dir.join("refuses.dll"), &refusing).unwrap();
         let binder = Binder::new(core_exports(), TitleDlls::mapped(&dir).unwrap(), crate::host::lookup, Box::new(|_| 0xdead));
         let t = title::install(binder).unwrap();
-        t.set_exe(title::Exe { path: dir.join("Game.exe"), base: 0x7ff0_0000_0000 });
+        let pe = xsemu_loader::Pe::parse(&sample).unwrap();
+        let mut image = vec![0; pe.size_of_image as usize];
+        let exports = xsemu_loader::lay_out(&pe, &sample, &mut image, 0x7ff0_0000_0000).unwrap().exports;
+        t.set_exe(title::Exe { path: dir.join("Game.exe"), base: 0x7ff0_0000_0000, exports });
 
         // A title thread already running when a DLL with TLS is loaded.
         let (go, wait) = mpsc::channel::<u64>();
@@ -296,6 +390,17 @@ mod tests {
         assert!(second != 0 && second != first);
         go.send(second).unwrap();
         assert_eq!(reader.join().unwrap(), 0x0707_0707, "a thread already running gets the late DLL's TLS block");
+
+        assert_eq!(get_proc_address(0x7ff0_0000_0000, c"Entry".as_ptr().cast()), 0x7ff0_0000_1000, "the executable's own export");
+        assert_eq!(get_proc_address(0x7ff0_0000_0000, 7 as *const u8), 0, "a forwarder to a module nobody has");
+
+        assert_eq!(load_library_w(w("refuses.dll").as_ptr()), 0, "its DllMain returned FALSE");
+        assert_eq!(load_library_w(w("refuses.dll").as_ptr()), 0, "and it stays refused");
+        assert_eq!(get_module_handle_w(w("refuses.dll").as_ptr()), 0);
+
+        assert_eq!(load_library_ex_w(w("second.dll").as_ptr(), 0, 0x2), 0, "a title DLL can't be opened as data");
+        assert_ne!(load_library_ex_w(w("kernel32.dll").as_ptr(), 0, 0x2), 0, "a host module can");
+        assert_eq!(load_library_ex_w(w("kernel32.dll").as_ptr(), 0, 0x1), 0, "no load without its references");
 
         assert_eq!(free_library(first), 1);
         assert_eq!(load_library_w(w(r"C:\elsewhere\payload.dll").as_ptr()), 0, "never a path outside the title");
