@@ -2,7 +2,7 @@ use super::*;
 use crate::dxil::tests::dxv;
 
 fn dump_of(case: &Case, group: u32, thread: u32) -> Vec<u32> {
-    let all = case.reference().unwrap();
+    let all = case.reference().unwrap().dump;
     let per = case.dump.len();
     let at = (group * case.threads + thread) as usize * per;
     all[at..at + per].iter().map(|v| v.expect("every register the cases check is written")).collect()
@@ -115,4 +115,27 @@ fn the_reference_bounds_buffer_loads_as_the_hardware_does() {
     assert_eq!(lane(2)[v31], a(8), "raw with a stride: the index moves the address and isn't checked");
     assert_eq!([lane(0)[v32], lane(1)[v32], lane(2)[v32]], [a(2), a(3), 0], "raw: the SGPR offset counts against the records");
     assert_eq!([lane(0)[v30], lane(1)[v30]], [a(0), 7], "a disabled lane keeps its value");
+}
+
+#[test]
+fn the_reference_stores_as_the_console_does() {
+    let case = cases().into_iter().find(|c| c.name == "stores-64").unwrap();
+    let ran = case.reference().unwrap();
+    let words = |bytes: &[u8]| bytes.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<u32>>();
+    let (m, m4) = (words(&ran.memory[0]), words(&ran.memory[1]));
+    let a = |j: u32| 0xA000_0000 + j;
+    for t in 0..64u32 {
+        let j = t as usize;
+        assert_eq!(m[j], 3 * t + 1, "a store");
+        assert_eq!([m[64 + 2 * j], m[65 + 2 * j]], [3 * t + 1, !t], "an x2 store across a page");
+        assert_eq!(m[192 + j], t * 0x0101_0101, "umin");
+        assert_eq!(m[256 + j], if t % 2 == 1 { t + 7 } else { a(256 + t) }, "cmpswap, won by odd lanes");
+        let dump = dump_of(&case, 0, t);
+        assert_eq!(dump, vec![a(192 + t), a(256 + t), 3 * t + 1], "atomics with GLC return the old value; a load sees the store");
+    }
+    assert_eq!(m[320], a(320) + (1..=64).sum::<u32>(), "atomic adds from every lane");
+    assert_eq!(&m[324..328], &[1, 4, a(326), a(327)], "stores past the V#'s range are dropped");
+    assert_eq!(m[400], a(400) - 64, "atomic subs from every lane");
+    let want: Vec<u32> = (0..4).flat_map(|t| [t, t + 100, 0xDEAD_BEEF, !t]).collect();
+    assert_eq!(m4, want, "x4 stores across 4 GiB under a partial EXEC");
 }

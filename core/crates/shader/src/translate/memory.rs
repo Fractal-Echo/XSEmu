@@ -17,8 +17,14 @@
 //! hardware; "offset" is the VGPR and immediate offsets). A dword out of range or unmapped reads 0. Addresses
 //! are dword-aligned, as D3D's raw buffers are. The V#'s ADD_TID and swizzle (scratch layouts) aren't modelled yet; nor
 //! are loads to LDS or with TFE, which are refused.
+//!
+//! Vector stores and 32-bit atomics (`buffer_store_dword*`, `global_store_dword*`, `buffer_atomic_*`, `global_atomic_*`
+//! with add, sub, the mins and maxes, and, or, xor, swap and cmpswap) address memory as the loads do and go through the
+//! page's write view (Amendment 2: a page that is written is reached through its UAV). A dword out of range, unmapped
+//! or on a page without a write view is dropped; an atomic there returns 0. With GLC an atomic returns the value
+//! before it.
 
-use super::{Ctx, RN, RO, Refusal, Result, Slot, Type, Value};
+use super::{Ctx, NU, RN, RO, Refusal, Result, Slot, Type, Value};
 use crate::binding::{self, Bindings, directory};
 use crate::dxil::entry::shape;
 use crate::dxil::{BinOp, CastOp, Const, Pred, TypeId};
@@ -45,17 +51,77 @@ pub(super) fn uses_memory(program: &crate::ir::Program) -> bool {
         .blocks
         .iter()
         .flat_map(|b| &b.insts)
-        .any(|i| matches!(i.fields, Fields::Smem(_) | Fields::Buf(_) | Fields::Flat(_)) && dwords(i.op).is_some())
+        .any(|i| matches!(i.fields, Fields::Smem(_) | Fields::Buf(_) | Fields::Flat(_)) && access(i.op).is_some())
 }
 
-/// The dwords an operation loads, for the loads this module takes.
-fn dwords(op: Op) -> Option<u32> {
+/// What a memory operation this module takes does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Access {
+    /// Loads that many dwords.
+    Load(u32),
+    /// Stores that many dwords.
+    Store(u32),
+    /// A 32-bit atomic.
+    Atomic(Atomic),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Atomic {
+    /// DXIL's `AtomicBinOpCode`, with the operand negated first for a subtraction.
+    Bin(i64, bool),
+    CmpSwap,
+}
+
+impl Access {
+    /// The VGPRs its data takes, and its results.
+    fn vgprs(self) -> u32 {
+        match self {
+            Access::Load(n) | Access::Store(n) => n,
+            Access::Atomic(Atomic::CmpSwap) => 2,
+            Access::Atomic(_) => 1,
+        }
+    }
+}
+
+fn access(op: Op) -> Option<Access> {
     let name = op.name();
-    let rest =
-        ["s_load_dword", "s_buffer_load_dword", "buffer_load_dword", "global_load_dword"].iter().find_map(|p| name.strip_prefix(p))?;
-    match rest {
+    let count = |rest: &str| match rest {
         "" => Some(1),
         _ => rest.strip_prefix('x')?.parse().ok(),
+    };
+    for prefix in ["s_load_dword", "s_buffer_load_dword", "buffer_load_dword", "global_load_dword"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            return count(rest).map(Access::Load);
+        }
+    }
+    for prefix in ["buffer_store_dword", "global_store_dword"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            return count(rest).map(Access::Store);
+        }
+    }
+    let rest = name.strip_prefix("buffer_atomic_").or_else(|| name.strip_prefix("global_atomic_"))?;
+    let bin = |code, negate| Some(Access::Atomic(Atomic::Bin(code, negate)));
+    match rest {
+        "add" => bin(0, false),
+        "sub" => bin(0, true),
+        "and" => bin(1, false),
+        "or" => bin(2, false),
+        "xor" => bin(3, false),
+        "smin" => bin(4, false),
+        "smax" => bin(5, false),
+        "umin" => bin(6, false),
+        "umax" => bin(7, false),
+        "swap" => bin(8, false),
+        "cmpswap" => Some(Access::Atomic(Atomic::CmpSwap)),
+        _ => None,
+    }
+}
+
+/// The dwords a scalar load reads.
+fn dwords(op: Op) -> Option<u32> {
+    match access(op) {
+        Some(Access::Load(n)) => Some(n),
+        _ => None,
     }
 }
 
@@ -130,49 +196,85 @@ impl Ctx<'_, '_> {
         Page { mapped, srv, uav, offset }
     }
 
-    /// The dword at `address` (i64, dword-aligned) of title memory in `page`, or 0 where `read` is false or the page
-    /// is unmapped.
-    fn read_dword(&mut self, page: &Page, address: Value, read: Value, non_uniform: bool) -> Value {
-        let ok = self.b.bin(BinOp::And, read, page.mapped);
+    /// Runs `f` where `ok` holds (an i1), and gives its value there and 0 elsewhere.
+    fn guarded(&mut self, ok: Value, f: impl FnOnce(&mut Self) -> Option<Value>) -> Option<Value> {
         let (then, join) = (self.b.new_block(), self.b.new_block());
         let from = self.b.current();
         self.b.cond_br(ok, then, join);
         self.b.at(then);
-        let low = self.b.cast(CastOp::Trunc, address, self.t.i32);
-        let m = self.i32((directory::PAGE_BYTES - 1) as i64);
-        let low = self.b.bin(BinOp::And, low, m);
-        let at = self.b.bin(BinOp::Add, page.offset, low);
-        let none = self.i32(i64::from(directory::NONE));
-        let writable = self.b.cmp(Pred::INe, page.uav, none);
-        let (via_uav, via_srv, read) = (self.b.new_block(), self.b.new_block(), self.b.new_block());
-        self.b.cond_br(writable, via_uav, via_srv);
-        let mut values = Vec::new();
-        for (block, index, uav) in [(via_uav, page.uav, true), (via_srv, page.srv, false)] {
-            self.b.at(block);
-            let view = self.heap_view(index, shape::RAW_BUFFER, uav, 0, non_uniform);
-            let v = self.raw_load(view, at, None, 1);
-            values.push((self.b.extract_value(v, 0), self.b.current()));
-            self.b.br(read);
-        }
-        self.b.at(read);
-        let v = self.b.phi(self.t.i32, values);
+        let v = f(self);
         let end = self.b.current();
         self.b.br(join);
         self.b.at(join);
         let zero = self.i32(0);
-        self.b.phi(self.t.i32, vec![(v, end), (zero, from)])
+        v.map(|v| self.b.phi(self.t.i32, vec![(v, end), (zero, from)]))
     }
 
-    /// `n` dwords from `address` (i64) on, dword `i` read where `read(i)` holds (an i1). The dwords span at most two
-    /// pages: the first dword's and the last's.
-    fn read_dwords(&mut self, address: Value, n: u32, non_uniform: bool, mut read: impl FnMut(&mut Self, u32) -> Value) -> Vec<Value> {
+    /// Where `address` (i64) is in its page's views.
+    fn in_page(&mut self, page: &Page, address: Value) -> Value {
+        let low = self.b.cast(CastOp::Trunc, address, self.t.i32);
+        let m = self.i32((directory::PAGE_BYTES - 1) as i64);
+        let low = self.b.bin(BinOp::And, low, m);
+        self.b.bin(BinOp::Add, page.offset, low)
+    }
+
+    fn writable(&mut self, page: &Page) -> Value {
+        let none = self.i32(i64::from(directory::NONE));
+        self.b.cmp(Pred::INe, page.uav, none)
+    }
+
+    /// The dword at `address` (i64, dword-aligned) of title memory in `page`, or 0 where `read` is false or the page
+    /// is unmapped.
+    fn read_dword(&mut self, page: &Page, address: Value, read: Value, non_uniform: bool) -> Value {
+        let ok = self.b.bin(BinOp::And, read, page.mapped);
+        let v = self.guarded(ok, |cx| {
+            let at = cx.in_page(page, address);
+            let writable = cx.writable(page);
+            let (via_uav, via_srv, read) = (cx.b.new_block(), cx.b.new_block(), cx.b.new_block());
+            cx.b.cond_br(writable, via_uav, via_srv);
+            let mut values = Vec::new();
+            for (block, index, uav) in [(via_uav, page.uav, true), (via_srv, page.srv, false)] {
+                cx.b.at(block);
+                let view = cx.heap_view(index, shape::RAW_BUFFER, uav, 0, non_uniform);
+                let v = cx.raw_load(view, at, None, 1);
+                values.push((cx.b.extract_value(v, 0), cx.b.current()));
+                cx.b.br(read);
+            }
+            cx.b.at(read);
+            Some(cx.b.phi(cx.t.i32, values))
+        });
+        v.expect("a read gives a value")
+    }
+
+    /// The write view of `page` where `enable` holds and the page has one, for `f` to write through at `address`'s place;
+    /// what `f` gives there, and 0 elsewhere.
+    fn through_write_view(
+        &mut self,
+        page: &Page,
+        address: Value,
+        enable: Value,
+        f: impl FnOnce(&mut Self, Value, Value) -> Option<Value>,
+    ) -> Option<Value> {
+        let ok = self.b.bin(BinOp::And, enable, page.mapped);
+        let writable = self.writable(page);
+        let ok = self.b.bin(BinOp::And, ok, writable);
+        self.guarded(ok, |cx| {
+            let at = cx.in_page(page, address);
+            let view = cx.heap_view(page.uav, shape::RAW_BUFFER, true, 0, true);
+            f(cx, view, at)
+        })
+    }
+
+    /// Each of the `n` dwords from `address` (i64) on, aligned down to a dword, with its page. The dwords span at most
+    /// two pages: the first dword's and the last's.
+    fn dword_pages(&mut self, address: Value, n: u32) -> Vec<(Page, Value)> {
         let m = self.i64(!3);
         let address = self.b.bin(BinOp::And, address, m);
         let first = self.page(address);
         let last = if n > 1 {
             let k = self.i64(i64::from(4 * (n - 1)));
             let a = self.b.bin(BinOp::Add, address, k);
-            Some((self.page(a), a))
+            Some(self.page(a))
         } else {
             None
         };
@@ -183,7 +285,7 @@ impl Ctx<'_, '_> {
                 let k = self.i64(i64::from(4 * i));
                 let a = self.b.bin(BinOp::Add, address, k);
                 let page = match &last {
-                    Some((last, _)) if i > 0 => {
+                    Some(last) if i > 0 => {
                         let shift = self.i64(directory::PAGE_SHIFT.into());
                         let p = self.b.bin(BinOp::LShr, a, shift);
                         let same = self.b.cmp(Pred::IEq, p, first_page);
@@ -196,7 +298,19 @@ impl Ctx<'_, '_> {
                     }
                     _ => Page { mapped: first.mapped, srv: first.srv, uav: first.uav, offset: first.offset },
                 };
-                let r = read(self, i);
+                (page, a)
+            })
+            .collect()
+    }
+
+    /// `n` dwords from `address` (i64) on, dword `i` read where `read(i)` holds (an i1).
+    fn read_dwords(&mut self, address: Value, n: u32, non_uniform: bool, mut read: impl FnMut(&mut Self, u32) -> Value) -> Vec<Value> {
+        let pages = self.dword_pages(address, n);
+        pages
+            .into_iter()
+            .enumerate()
+            .map(|(i, (page, a))| {
+                let r = read(self, i as u32);
                 self.read_dword(&page, a, r, non_uniform)
             })
             .collect()
@@ -256,84 +370,111 @@ pub(super) fn smem(cx: &mut Ctx<'_, '_>, op: Op, s: &Smem) -> Result<()> {
     Ok(())
 }
 
+/// A buffer address: the V#'s fields and the parts of the address its range checks look at.
+struct BufferAt {
+    address: Value,
+    /// The VGPR and immediate offsets (i64).
+    offset: Value,
+    /// The offset plus the SGPR offset, which a raw buffer checks (i64).
+    raw_at: Value,
+    stride: Value,
+    records: Value,
+    index_in: Value,
+    has_records: Value,
+    oob: Value,
+}
+
+impl BufferAt {
+    fn new(cx: &mut Ctx<'_, '_>, b: &Buf) -> Result<BufferAt> {
+        let i64_ty = cx.i64_ty();
+        let w: Vec<Value> = (0..4).map(|i| cx.get(Slot::from(b.srsrc) + i)).collect();
+        let k = cx.i32(0xFFFF);
+        let hi = cx.b.bin(BinOp::And, w[1], k);
+        let base = cx.join(w[0], hi);
+        let k = cx.i32(16);
+        let stride = cx.b.bin(BinOp::LShr, w[1], k);
+        let k = cx.i32(0x3FFF);
+        let stride = cx.b.bin(BinOp::And, stride, k);
+        let k = cx.i32(28);
+        let oob = cx.b.bin(BinOp::LShr, w[3], k);
+        let k = cx.i32(3);
+        let oob = cx.b.bin(BinOp::And, oob, k);
+        let zero = cx.i32(0);
+        let index = if b.idxen { cx.get(cx.vgpr(b.vaddr)) } else { zero };
+        let voffset = if b.offen { cx.get(cx.vgpr(b.vaddr + u8::from(b.idxen))) } else { zero };
+        let soffset = cx.src(b.soffset)?;
+        let imm = cx.i32(b.offset.into());
+        let offset = cx.b.bin(BinOp::Add, voffset, imm);
+        let offset = cx.zext(offset, i64_ty);
+        let (stride, index) = (cx.zext(stride, i64_ty), cx.zext(index, i64_ty));
+        let strided = cx.b.bin(BinOp::Mul, stride, index);
+        let at = cx.b.bin(BinOp::Add, strided, offset);
+        let soffset = cx.zext(soffset, i64_ty);
+        let address = cx.b.bin(BinOp::Add, base, soffset);
+        let address = cx.b.bin(BinOp::Add, address, at);
+        let raw_at = cx.b.bin(BinOp::Add, offset, soffset);
+        let records = cx.zext(w[2], i64_ty);
+        let index_in = cx.b.cmp(Pred::IUlt, index, records);
+        let none = cx.i64(0);
+        let has_records = cx.b.cmp(Pred::INe, records, none);
+        Ok(BufferAt { address, offset, raw_at, stride, records, index_in, has_records, oob })
+    }
+
+    /// Whether dword `i` is in the V#'s range, by its OOB_SELECT.
+    fn inside(&self, cx: &mut Ctx<'_, '_>, i: u32) -> Value {
+        let k = cx.i64(i64::from(4 * (i + 1)));
+        let end = cx.b.bin(BinOp::Add, self.offset, k);
+        let in_stride = cx.b.cmp(Pred::IUle, end, self.stride);
+        let structured_offset = cx.b.bin(BinOp::And, self.index_in, in_stride);
+        let end = cx.b.bin(BinOp::Add, self.raw_at, k);
+        let raw = cx.b.cmp(Pred::IUle, end, self.records);
+        let modes = [structured_offset, self.index_in, self.has_records];
+        let mut ok = raw;
+        for (mode, v) in modes.into_iter().enumerate() {
+            let m = cx.i32(mode as i64);
+            let is = cx.b.cmp(Pred::IEq, self.oob, m);
+            ok = cx.b.select(is, v, ok);
+        }
+        ok
+    }
+}
+
 /// Refuses an instruction whose `count` VGPRs from `first` on run past v255.
 fn vgprs(op: Op, first: u8, count: u32) -> Result<()> {
     if u32::from(first) + count > 256 { Err(Refusal::Form(op, "VGPRs past v255")) } else { Ok(()) }
 }
 
-/// A MUBUF instruction: dword loads, and the cache invalidations, which have nothing to do on the host.
+/// A MUBUF instruction: dword loads and stores and 32-bit atomics, and the cache invalidations, which have nothing to
+/// do on the host.
 pub(super) fn buffer(cx: &mut Ctx<'_, '_>, op: Op, b: &Buf) -> Result<()> {
     if matches!(op, Op::BufferGl0Inv | Op::BufferGl1Inv) {
         return Ok(());
     }
-    let n = dwords(op).ok_or(Refusal::Op(op))?;
+    let access = access(op).ok_or(Refusal::Op(op))?;
     if b.lds || b.tfe {
         return Err(Refusal::Form(op, "the data to LDS or TFE"));
     }
     vgprs(op, b.vaddr, u32::from(b.idxen) + u32::from(b.offen))?;
-    vgprs(op, b.vdata, n)?;
-    let i64_ty = cx.i64_ty();
-    let w: Vec<Value> = (0..4).map(|i| cx.get(Slot::from(b.srsrc) + i)).collect();
-    let k = cx.i32(0xFFFF);
-    let hi = cx.b.bin(BinOp::And, w[1], k);
-    let base = cx.join(w[0], hi);
-    let k = cx.i32(16);
-    let stride = cx.b.bin(BinOp::LShr, w[1], k);
-    let k = cx.i32(0x3FFF);
-    let stride = cx.b.bin(BinOp::And, stride, k);
-    let k = cx.i32(28);
-    let oob = cx.b.bin(BinOp::LShr, w[3], k);
-    let k = cx.i32(3);
-    let oob = cx.b.bin(BinOp::And, oob, k);
-    let zero = cx.i32(0);
-    let index = if b.idxen { cx.get(cx.vgpr(b.vaddr)) } else { zero };
-    let voffset = if b.offen { cx.get(cx.vgpr(b.vaddr + u8::from(b.idxen))) } else { zero };
-    let soffset = cx.src(b.soffset)?;
-    let imm = cx.i32(b.offset.into());
-    let offset = cx.b.bin(BinOp::Add, voffset, imm);
-    let offset = cx.zext(offset, i64_ty);
-    let (wide_stride, wide_index) = (cx.zext(stride, i64_ty), cx.zext(index, i64_ty));
-    let strided = cx.b.bin(BinOp::Mul, wide_stride, wide_index);
-    let at = cx.b.bin(BinOp::Add, strided, offset);
-    let soffset = cx.zext(soffset, i64_ty);
-    let address = cx.b.bin(BinOp::Add, base, soffset);
-    let address = cx.b.bin(BinOp::Add, address, at);
-    let raw_at = cx.b.bin(BinOp::Add, offset, soffset);
-    let records = cx.zext(w[2], i64_ty);
-    let index_in = cx.b.cmp(Pred::IUlt, wide_index, records);
-    let none = cx.i64(0);
-    let has_records = cx.b.cmp(Pred::INe, records, none);
+    vgprs(op, b.vdata, access.vgprs())?;
+    let at = BufferAt::new(cx, b)?;
     let active = cx.active();
-    let values = cx.read_dwords(address, n, true, |cx, i| {
-        let k = cx.i64(i64::from(4 * (i + 1)));
-        let end = cx.b.bin(BinOp::Add, offset, k);
-        let in_stride = cx.b.cmp(Pred::IUle, end, wide_stride);
-        let structured_offset = cx.b.bin(BinOp::And, index_in, in_stride);
-        let end = cx.b.bin(BinOp::Add, raw_at, k);
-        let raw = cx.b.cmp(Pred::IUle, end, records);
-        let modes = [structured_offset, index_in, has_records, raw];
-        let mut ok = raw;
-        for (mode, v) in modes.into_iter().enumerate().take(3) {
-            let m = cx.i32(mode as i64);
-            let is = cx.b.cmp(Pred::IEq, oob, m);
-            ok = cx.b.select(is, v, ok);
-        }
+    vector(cx, access, at.address, b.vdata, b.vdata, b.glc, |cx, i| {
+        let ok = at.inside(cx, i);
         cx.b.bin(BinOp::And, ok, active)
     });
-    for (i, v) in values.into_iter().enumerate() {
-        cx.vdst(b.vdata + i as u8, v);
-    }
     Ok(())
 }
 
-/// A GLOBAL instruction: dword loads from a 64-bit address, unchecked but for the directory.
+/// A GLOBAL instruction: dword loads and stores and 32-bit atomics at a 64-bit address, unchecked but for the
+/// directory.
 pub(super) fn global(cx: &mut Ctx<'_, '_>, op: Op, f: &Flat) -> Result<()> {
-    let n = dwords(op).ok_or(Refusal::Op(op))?;
+    let access = access(op).ok_or(Refusal::Op(op))?;
     if f.lds {
         return Err(Refusal::Form(op, "the data to LDS"));
     }
     vgprs(op, f.addr, if f.saddr.is_some() { 1 } else { 2 })?;
-    vgprs(op, f.vdst, n)?;
+    vgprs(op, f.data, access.vgprs())?;
+    vgprs(op, f.vdst, access.vgprs())?;
     let i64_ty = cx.i64_ty();
     let address = match f.saddr {
         Some(o) => {
@@ -352,9 +493,70 @@ pub(super) fn global(cx: &mut Ctx<'_, '_>, op: Op, f: &Flat) -> Result<()> {
     let imm = cx.i64(f.offset.into());
     let address = cx.b.bin(BinOp::Add, address, imm);
     let active = cx.active();
-    let values = cx.read_dwords(address, n, true, |_, _| active);
-    for (i, v) in values.into_iter().enumerate() {
-        cx.vdst(f.vdst + i as u8, v);
-    }
+    vector(cx, access, address, f.data, f.vdst, f.glc, |_, _| active);
     Ok(())
+}
+
+/// A vector memory access at `address` (i64) in the lanes and dwords `enable` gives: data from `v[data]` on, results to
+/// `v[vdst]` on.
+fn vector(
+    cx: &mut Ctx<'_, '_>,
+    access: Access,
+    address: Value,
+    data: u8,
+    vdst: u8,
+    glc: bool,
+    mut enable: impl FnMut(&mut Ctx<'_, '_>, u32) -> Value,
+) {
+    match access {
+        Access::Load(n) => {
+            let values = cx.read_dwords(address, n, true, |cx, i| enable(cx, i));
+            for (i, v) in values.into_iter().enumerate() {
+                cx.vdst(vdst + i as u8, v);
+            }
+        }
+        Access::Store(n) => {
+            let values: Vec<Value> = (0..n).map(|i| cx.get(cx.vgpr(data + i as u8))).collect();
+            for (i, (page, a)) in cx.dword_pages(address, n).into_iter().enumerate() {
+                let e = enable(cx, i as u32);
+                cx.through_write_view(&page, a, e, |cx, view, at| {
+                    let (undef, mask) = (cx.b.module.undef(cx.t.i32), cx.b.module.i8(1));
+                    let params = [&[cx.t.handle][..], &[cx.t.i32; 6], &[cx.t.i8]].concat();
+                    let args = [view, at, undef, values[i], undef, undef, undef, mask];
+                    cx.op_call("dx.op.bufferStore.i32", 69, cx.t.void, &params, NU, &args);
+                    None
+                });
+            }
+        }
+        Access::Atomic(atomic) => {
+            let src = cx.get(cx.vgpr(data));
+            let cmp = (atomic == Atomic::CmpSwap).then(|| cx.get(cx.vgpr(data + 1)));
+            let (page, a) = cx.dword_pages(address, 1).remove(0);
+            let e = enable(cx, 0);
+            let old = cx.through_write_view(&page, a, e, |cx, view, at| {
+                let undef = cx.b.module.undef(cx.t.i32);
+                Some(match (atomic, cmp) {
+                    (Atomic::Bin(code, negate), _) => {
+                        let value = if negate {
+                            let zero = cx.i32(0);
+                            cx.b.bin(BinOp::Sub, zero, src)
+                        } else {
+                            src
+                        };
+                        let code = cx.i32(code);
+                        let params = [&[cx.t.handle][..], &[cx.t.i32; 5]].concat();
+                        cx.op_call("dx.op.atomicBinOp.i32", 78, cx.t.i32, &params, NU, &[view, code, at, undef, undef, value])
+                    }
+                    (Atomic::CmpSwap, cmp) => {
+                        let cmp = cmp.expect("a compare-swap reads its compare value");
+                        let params = [&[cx.t.handle][..], &[cx.t.i32; 5]].concat();
+                        cx.op_call("dx.op.atomicCompareExchange.i32", 79, cx.t.i32, &params, NU, &[view, at, undef, undef, cmp, src])
+                    }
+                })
+            });
+            if glc {
+                cx.vdst(vdst, old.expect("an atomic gives the value before it"));
+            }
+        }
+    }
 }

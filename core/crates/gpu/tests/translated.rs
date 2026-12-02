@@ -9,17 +9,17 @@ use std::collections::BTreeMap;
 use xsemu_gpu::dispatch::{TitleMemory, Warp};
 use xsemu_shader::testing::{Case, suite};
 
-/// Runs `container` with the case's user data and title memory, and returns the dump.
-fn run(warp: &Warp, container: &[u8], case: &Case) -> Result<Vec<u32>, String> {
+/// Runs `container` with the case's user data and title memory, and returns the dump and the memory after it.
+fn run(warp: &Warp, container: &[u8], case: &Case) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
     let memory: Vec<_> = case.memory.iter().map(|(address, bytes)| TitleMemory { address: *address, bytes }).collect();
-    warp.run_with(container, &case.user_data, &memory, case.out_bytes(), [case.groups, 1, 1]).map(|(dump, _)| dump)
+    warp.run_with(container, &case.user_data, &memory, case.out_bytes(), [case.groups, 1, 1])
 }
 
 fn differs(warp: &Warp, case: &Case) -> Result<bool, String> {
     eprintln!("  bisecting: {}", case.name);
     let translated = case.translate().map_err(|e| e.to_string())?;
     let got = run(warp, &translated.container, case)?;
-    Ok(case.check(&got).is_err())
+    Ok(case.check(&got.0, &got.1).is_err())
 }
 
 /// The first instruction after which a program's prefix differs from the reference, by bisecting the places it can end.
@@ -40,7 +40,7 @@ fn first_difference(warp: &Warp, case: &Case) -> String {
             let before = if lo > 0 { cuts[lo - 1].1.as_str() } else { "the start" };
             let detail = case.prefix(*end).translate().map_err(|e| e.to_string()).and_then(|t| {
                 let got = run(warp, &t.container, case)?;
-                Ok(case.prefix(*end).check(&got).err().unwrap_or_default())
+                Ok(case.prefix(*end).check(&got.0, &got.1).err().unwrap_or_default())
             });
             format!("first differs after `{text}` (dword {end}; before it `{before}`): {}", detail.unwrap_or_else(|e| e))
         }
@@ -64,7 +64,7 @@ fn translated_programs_compute_what_the_reference_does() {
         let layout = format!("{:?}", case.layout().expect("every case goes into blocks"));
         eprintln!("{} ({layout})", case.name);
         let translated = case.translate().unwrap_or_else(|e| panic!("{}: {e}", case.name));
-        let verdict = run(warp, &translated.container, &case).and_then(|got| case.check(&got));
+        let verdict = run(warp, &translated.container, &case).and_then(|(dump, memory)| case.check(&dump, &memory));
         if !case.memory.is_empty() {
             with_memory += 1;
         }

@@ -60,8 +60,8 @@ impl Case {
         (self.groups * self.threads) as usize * self.dump.len() * 4
     }
 
-    /// The reference's dump: `None` for registers a thread never wrote.
-    pub fn reference(&self) -> Result<Vec<Option<u32>>, String> {
+    /// The reference's dump (`None` for registers a thread never wrote) and title memory after the dispatch.
+    pub fn reference(&self) -> Result<reference::Ran, String> {
         reference::run(&reference::Dispatch {
             code: &self.code,
             wave: self.wave,
@@ -99,8 +99,19 @@ impl Case {
 
     /// Compares a dump against the reference's, naming the first few registers that differ; registers a thread never
     /// wrote are left out.
-    pub fn check(&self, got: &[u32]) -> Result<(), String> {
-        let want = self.reference()?;
+    pub fn check(&self, got: &[u32], memory: &[Vec<u8>]) -> Result<(), String> {
+        let reference::Ran { dump: want, memory: want_memory } = self.reference()?;
+        for (((at, _), got), want) in self.memory.iter().zip(memory).zip(&want_memory) {
+            if let Some(k) = (0..want.len()).find(|&k| got.get(k) != want.get(k)) {
+                return Err(format!(
+                    "{}: title memory at {:#x}: {:#04x?}, expected {:#04x?}",
+                    self.name,
+                    at + k as u64,
+                    got.get(k),
+                    want[k]
+                ));
+            }
+        }
         if got.len() < want.len() {
             return Err(format!("{}: {} dwords back, {} expected", self.name, got.len(), want.len()));
         }
@@ -213,10 +224,20 @@ impl Asm {
         self.inst(op(name), Fields::Buf(b));
     }
 
-    /// A GLOBAL load: `vdst` from the address in `v[addr:addr+1]`, or in `saddr` plus `v[addr]`, plus `offset`.
-    pub fn global(&mut self, name: &str, vdst: u8, addr: u8, saddr: Option<Operand>, offset: i16) {
-        let f = crate::isa::Flat { offset, dlc: false, lds: false, glc: false, slc: false, addr, data: 0, saddr, vdst };
+    /// A GLOBAL access: results to `vdst`, data from `data`, at the address in `v[addr:addr+1]`, or in `saddr` plus
+    /// `v[addr]`, plus `offset`.
+    pub fn global(&mut self, name: &str, vdst: u8, data: u8, addr: u8, saddr: Option<Operand>, offset: i16) {
+        let f = crate::isa::Flat { offset, dlc: false, lds: false, glc: false, slc: false, addr, data, saddr, vdst };
         self.inst(op(name), Fields::Flat(f));
+    }
+
+    /// Sets GLC on the last instruction, a buffer or global access: an atomic then returns the value before it.
+    pub fn glc(&mut self) {
+        match self.items.last_mut() {
+            Some(Item::I(Inst { fields: Fields::Buf(b), .. })) => b.glc = true,
+            Some(Item::I(Inst { fields: Fields::Flat(f), .. })) => f.glc = true,
+            _ => panic!("GLC on an instruction without it"),
+        }
     }
 
     pub fn sopc(&mut self, name: &str, src0: Operand, src1: Operand) {
@@ -299,8 +320,14 @@ pub fn suite() -> Vec<Case> {
 pub const RANGE_PAGE: u64 = 0x1_0000_FFC0;
 pub const RANGE_4G: u64 = 0xFFFF_FFE0;
 
+/// Where the generated programs store: each thread its own 16 bytes.
+pub const RANGE_STORE: u64 = 0x2_0000_0000;
+
+fn fill(n: u32, tag: u32) -> Vec<u8> {
+    (0..n).flat_map(|j| (tag + j).to_le_bytes()).collect()
+}
+
 fn ranges() -> Vec<(u64, Vec<u8>)> {
-    let fill = |n: u32, tag: u32| (0..n).flat_map(|j| (tag + j).to_le_bytes()).collect::<Vec<u8>>();
     vec![(RANGE_PAGE, fill(64, 0xA000_0000)), (RANGE_4G, fill(16, 0xB000_0000))]
 }
 
@@ -350,6 +377,7 @@ fn memory_cases() -> Vec<Case> {
         })
         .chain([mask_offsets()])
         .chain(vector_load_cases())
+        .chain(store_cases())
         .collect()
 }
 
@@ -387,14 +415,14 @@ fn vector_load_cases() -> Vec<Case> {
     a.buffer("buffer_load_dwordx2", 18, 2, 16, Null, 0, true, true);
     a.buffer("buffer_load_dword", 20, 1, 20, Null, 0, false, true);
     a.buffer("buffer_load_dwordx2", 21, 1, 24, s(28), 0, false, true);
-    a.global("global_load_dwordx2", 23, 1, Some(s(2)), -8);
-    a.global("global_load_dwordx4", 25, 4, None, 16);
-    a.global("global_load_dword", 29, 1, Some(s(0)), 0x7FC);
+    a.global("global_load_dwordx2", 23, 0, 1, Some(s(2)), -8);
+    a.global("global_load_dwordx4", 25, 0, 4, None, 16);
+    a.global("global_load_dword", 29, 0, 1, Some(s(0)), 0x7FC);
     a.buffer("buffer_load_dword", 31, 2, 32, Null, 0, true, false);
     a.buffer("buffer_load_dword", 32, 1, 36, s(28), 0, false, true);
     a.v("v_mov_b32", 30, &[Int(7)]);
     a.sop1("s_mov_b32", ExecLo, Literal(0x5555_5555));
-    a.global("global_load_dword", 30, 1, Some(s(0)), 0);
+    a.global("global_load_dword", 30, 0, 1, Some(s(0)), 0);
     let code = a.finish();
     let dump: Vec<Operand> = (10..33).map(v).collect();
     let user_data = vec![RANGE_PAGE as u32, (RANGE_PAGE >> 32) as u32, RANGE_4G as u32, (RANGE_4G >> 32) as u32];
@@ -410,6 +438,75 @@ fn vector_load_cases() -> Vec<Case> {
             floats: vec![false; dump.len()],
             dump: dump.clone(),
             memory: ranges(),
+        })
+        .collect()
+}
+
+/// Stores and atomics, a thread each to its own dwords but for atomics that don't depend on the order: dword stores
+/// of each width across a page and across 4 GiB, a load after a store, stores dropped past a V#'s range, atomics with
+/// and without GLC, and one compare-swap that only half the lanes win.
+fn store_cases() -> Vec<Case> {
+    use Operand::*;
+    let (s, v) = (Sgpr, Vgpr);
+    let mut a = Asm::new();
+    let vsharp = |a: &mut Asm, at: u8, records: u32| {
+        a.sop1("s_mov_b32", s(at), s(0));
+        a.sop1("s_mov_b32", s(at + 1), s(1));
+        a.sop1("s_mov_b32", s(at + 2), Literal(records));
+        a.sop1("s_mov_b32", s(at + 3), Literal(3 << 28));
+    };
+    vsharp(&mut a, 8, 2048);
+    vsharp(&mut a, 12, 1304);
+    a.v("v_lshlrev_b32", 1, &[Int(2), v(0)]);
+    a.v("v_mul_lo_u32", 2, &[v(0), Int(3)]);
+    a.v("v_add_nc_u32", 2, &[Int(1), v(2)]);
+    a.buffer("buffer_store_dword", 2, 1, 8, Null, 0, false, true);
+    a.buffer("buffer_load_dword", 20, 1, 8, Null, 0, false, true);
+    a.v("v_lshlrev_b32", 4, &[Int(3), v(0)]);
+    a.v("v_not_b32", 3, &[v(0)]);
+    a.buffer("buffer_store_dwordx2", 2, 4, 8, Null, 256, false, true);
+    a.v("v_mul_lo_u32", 16, &[v(0), Literal(0x0101_0101)]);
+    a.buffer("buffer_atomic_umin", 16, 1, 8, Null, 768, false, true);
+    a.glc();
+    a.v("v_add_nc_u32", 17, &[Int(7), v(0)]);
+    a.v("v_and_b32", 19, &[Int(1), v(0)]);
+    a.v("v_xor_b32", 19, &[Int(1), v(19)]);
+    a.v("v_add_nc_u32", 18, &[Literal(0xA000_0100), v(0)]);
+    a.v("v_xor_b32", 18, &[v(18), v(19)]);
+    a.v("v_add_nc_u32", 21, &[Literal(1024), v(1)]);
+    a.global("global_atomic_cmpswap", 17, 17, 21, Some(s(0)), 0);
+    a.glc();
+    a.v("v_add_nc_u32", 15, &[Int(1), v(0)]);
+    a.v("v_mov_b32", 14, &[Literal(1280)]);
+    a.buffer("buffer_atomic_add", 15, 14, 8, Null, 0, false, true);
+    a.buffer("buffer_store_dword", 2, 1, 12, Null, 1296, false, true);
+    a.v("v_mov_b32", 22, &[Int(1)]);
+    a.v("v_mov_b32", 23, &[Literal(1600)]);
+    a.global("global_atomic_sub", 0, 22, 23, Some(s(0)), 0);
+    a.sop1("s_mov_b64", s(24), ExecLo);
+    a.sop1("s_mov_b64", ExecLo, Int(15));
+    a.v("v_lshlrev_b32", 9, &[Int(4), v(0)]);
+    a.v("v_mov_b32", 10, &[v(0)]);
+    a.v("v_add_nc_u32", 11, &[Literal(100), v(0)]);
+    a.v("v_mov_b32", 12, &[Literal(0xDEAD_BEEF)]);
+    a.v("v_not_b32", 13, &[v(0)]);
+    a.global("global_store_dwordx4", 0, 10, 9, Some(s(2)), 0);
+    a.sop1("s_mov_b64", ExecLo, s(24));
+    let code = a.finish();
+    let dump: Vec<Operand> = [16, 17, 20].into_iter().map(v).collect();
+    let user_data = vec![RANGE_PAGE as u32, (RANGE_PAGE >> 32) as u32, RANGE_4G as u32, (RANGE_4G >> 32) as u32];
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| Case {
+            name: format!("stores-{}", if wave == Wave::W64 { 64 } else { 32 }),
+            code: code.clone(),
+            wave,
+            threads: 64,
+            groups: 1,
+            user_data: user_data.clone(),
+            floats: vec![false; dump.len()],
+            dump: dump.clone(),
+            memory: vec![(RANGE_PAGE, fill(512, 0xA000_0000)), (RANGE_4G, fill(16, 0xB000_0000))],
         })
         .collect()
 }
