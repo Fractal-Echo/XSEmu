@@ -67,7 +67,8 @@ const _: () = assert!(size_of::<DeviceFields>() == 0x58 - 0x10);
 
 impl Device {
     /// Brings every mirrored heap's host descriptors up to date with what the title wrote into
-    /// it, however it wrote it: the device's view methods, descriptor copies or its own stores.
+    /// it, however it wrote it (the device's view methods, descriptor copies or its own stores),
+    /// and with the resources its descriptors name.
     pub fn sync_descriptors(&self) {
         let _scope = owner_scope(Owner::TitleGraphics);
         let heaps: Vec<_> = {
@@ -75,9 +76,10 @@ impl Device {
             list.retain(|h| h.strong_count() > 0);
             list.iter().filter_map(Weak::upgrade).collect()
         };
+        let stale = self.bindless.take_stale();
         let mut pages = Vec::new();
         for heap in heaps {
-            heap.sync(&self.bindless, &mut pages);
+            heap.sync(&self.bindless, &stale, &mut pages);
         }
     }
 

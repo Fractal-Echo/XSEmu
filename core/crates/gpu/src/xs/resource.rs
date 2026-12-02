@@ -405,6 +405,7 @@ pub fn register(r: &ComPtr<Resource>) -> bool {
         is_buffer(&res.desc),
         r.as_raw() as usize,
     );
+    res.device.inner.bindless.resource_changed(res.address, res.desc.Width);
     if !is_buffer(&res.desc) {
         return true;
     }
@@ -432,6 +433,7 @@ impl Drop for Resource {
         if let Some(index) = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             index.remove(self.address, self.serial);
         }
+        self.device.inner.bindless.resource_changed(self.address, self.desc.Width);
         if let Some(b) = self.bound.lock().unwrap_or_else(|e| e.into_inner()).take() {
             self.device.inner.bindless.unmap(b);
         }

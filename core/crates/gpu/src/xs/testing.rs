@@ -1273,6 +1273,63 @@ mod bindless {
         assert_ne!(point_i, linear_i);
     }
 
+    /// A slot the title first writes with zeros, which is what the mirror's copy starts as, is
+    /// still mirrored: a zero S# is a sampler.
+    #[test]
+    fn a_fresh_slot_written_with_zeros_is_mirrored() {
+        let Some(d) = title_device() else { return };
+        let b = bindless(&d);
+        let (_h, start) = heap(&d, 1, 8, 1);
+        // SAFETY: a slot of the heap, written as a title writes it.
+        unsafe { std::ptr::write_bytes((start + 5 * 16) as *mut u8, 0, 16) };
+        submit(&d);
+        assert_ne!(b.remap_entry(b.resolve_sampler(start + 5 * 16)), NONE);
+    }
+
+    /// A mirrored slot remembers the title address its descriptor names, so the resource made or
+    /// released there sends it back to the mirror.
+    #[test]
+    fn a_mirrored_slot_depends_on_the_address_its_descriptor_names() {
+        let Some(d) = title_device() else { return };
+        let b = bindless(&d);
+        let (_h, start) = heap(&d, 0, 8, 1);
+        let up = super::resources::committed(
+            &d,
+            windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_UPLOAD,
+            &super::resources::buffer(0x1_0000),
+            0xac3,
+        );
+        let srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const crate::xs::views::SrvDesc, u64) =
+            call(d.as_raw(), "CreateShaderResourceView");
+        let typed = crate::xs::views::SrvDesc { format: 42, dimension: 1, mapping: 0x1688, _pad: 0, view: [8, 0, 4, 0, 0, 0] };
+        // SAFETY: the method's shape, on a slot of the heap.
+        unsafe { srv(d.as_raw(), up.as_raw(), &typed, start + 32) };
+        submit(&d);
+        assert_eq!(b.target_of(start + 32), Some(super::resources::gpu_address(&up) + 32));
+        assert_eq!(b.target_of(start), None, "a slot never written");
+    }
+
+    /// Work a list still open sends with `KickoffX` sees the descriptors written before it.
+    #[test]
+    fn a_kickoff_brings_the_mirror_up_to_date() {
+        let Some(d) = title_device() else { return };
+        let b = bindless(&d);
+        let (_h, start) = heap(&d, 1, 8, 1);
+        let make: unsafe extern "system" fn(*mut c_void, *const crate::xs::views::SamplerDesc, u64) = call(d.as_raw(), "CreateSampler");
+        let linear =
+            crate::xs::views::SamplerDesc { filter: 0x15, address: [1, 1, 1], max_anisotropy: 1, max_lod: 15.0, ..Default::default() };
+        let (q, a, f) = (queue(&d, 0), allocator(&d, 0), fence(&d));
+        let l = list(&d, 0, &a);
+        execute(&q, &[&l]);
+        // SAFETY: CreateSampler's shape, on a slot of the heap.
+        unsafe { make(d.as_raw(), &linear, start + 16) };
+        simple(&l, "KickoffX");
+        assert_ne!(b.remap_entry(b.resolve_sampler(start + 16)), NONE);
+        signal(&q, &f, 1);
+        assert_eq!(close(&l), S_OK);
+        wait_cpu(&f, 1);
+    }
+
     /// The point where a title's descriptor writes reach the host: an empty submit.
     fn submit(d: &Unknown) {
         super::resources::run(d, super::resources::DIRECT, |_| {});

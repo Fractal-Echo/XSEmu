@@ -18,7 +18,6 @@ use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 use super::abi::Iface;
-use super::bindless::changed_slots;
 use super::com::{Class, Com, ComPtr, Unknown};
 use super::device::{DESCRIPTOR_SIZES, Device};
 use super::heaps::Bindless;
@@ -238,7 +237,28 @@ pub struct HeapMemory {
     stride: usize,
     sampler: bool,
     /// What the mirror was made from; none for a heap with no mirror.
-    seen: Option<Mutex<Vec<u8>>>,
+    seen: Option<Mutex<Seen>>,
+}
+
+/// A mirrored heap's bytes as its mirror last saw them, and which slots it has mirrored at all: a
+/// slot the title first writes with bytes that happen to be the starting zeros is still new.
+struct Seen {
+    bytes: Vec<u8>,
+    mirrored: Vec<u64>,
+}
+
+impl Seen {
+    fn new(bytes: usize, slots: usize) -> Seen {
+        Seen { bytes: vec![0; bytes], mirrored: vec![0; slots.div_ceil(64)] }
+    }
+
+    /// Marks slot `i` mirrored; whether it already was.
+    fn mark(&mut self, i: usize) -> bool {
+        let (word, bit) = (i / 64, 1u64 << (i % 64));
+        let was = self.mirrored[word] & bit != 0;
+        self.mirrored[word] |= bit;
+        was
+    }
 }
 
 /// Console heap types: CBV/SRV/UAV, sampler, and the unbounded sampler heap.
@@ -277,7 +297,13 @@ impl DescriptorHeap {
         if mirrored && device.inner.bindless.add_heap(region.base(), desc.NumDescriptors, stride as u32, sampler).is_none() {
             return Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory));
         }
-        let memory = Arc::new(HeapMemory { region, bytes, stride, sampler, seen: mirrored.then(|| Mutex::new(vec![0; bytes])) });
+        let memory = Arc::new(HeapMemory {
+            region,
+            bytes,
+            stride,
+            sampler,
+            seen: mirrored.then(|| Mutex::new(Seen::new(bytes, desc.NumDescriptors as usize))),
+        });
         if mirrored {
             device.inner.mirrored_heaps.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&memory));
         }
@@ -290,10 +316,11 @@ impl DescriptorHeap {
 }
 
 impl HeapMemory {
-    /// Brings the host mirror up to date with the slots the title changed since the last sync:
-    /// the pages written since then, slot by slot against what the mirror was made from. Holding
-    /// the heap's lock throughout, so a submit on another queue waits until the mirror is current.
-    pub fn sync(&self, bindless: &Bindless, pages: &mut Vec<u64>) {
+    /// Brings the host mirror up to date: the `stale` slots in this heap whatever their bytes, and
+    /// the slots the title changed since the last sync, found on the pages written since then and
+    /// compared with what the mirror was made from. Holding the heap's lock throughout, so a submit
+    /// on another queue waits until the mirror is current.
+    pub fn sync(&self, bindless: &Bindless, stale: &[u64], pages: &mut Vec<u64>) {
         let Some(seen) = &self.seen else { return };
         let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
         pages.clear();
@@ -302,6 +329,20 @@ impl HeapMemory {
             return;
         }
         let base = self.region.base();
+        let slots = base..base + self.bytes as u64;
+        let first = stale.partition_point(|&a| a < slots.start);
+        for &address in stale[first..].iter().take_while(|&&a| a < slots.end) {
+            let start = (address - base) as usize;
+            if start.is_multiple_of(self.stride) {
+                let mut now = [0u8; 32];
+                let now = &mut now[..self.stride];
+                // SAFETY: a slot of this heap, read as below.
+                unsafe { std::ptr::copy_nonoverlapping(address as *const u8, now.as_mut_ptr(), now.len()) };
+                self.mirror(bindless, address, now);
+                seen.mark(start / self.stride);
+                seen.bytes[start..start + self.stride].copy_from_slice(now);
+            }
+        }
         let mut now = [0u8; PAGE];
         for &page in pages.iter() {
             let start = (page - base) as usize;
@@ -313,16 +354,22 @@ impl HeapMemory {
             // SAFETY: committed bytes of this heap. The title may be writing them as they're read;
             // its write marks the page again, so the next sync reads it once more.
             unsafe { std::ptr::copy_nonoverlapping(page as *const u8, now.as_mut_ptr(), now.len()) };
-            for offset in changed_slots(now, &seen[start..end], self.stride) {
+            for offset in (0..now.len()).step_by(self.stride) {
                 let slot = &now[offset..offset + self.stride];
-                let address = page + offset as u64;
-                if self.sampler {
-                    bindless.mirror_sampler(address, &words(slot));
-                } else {
-                    bindless.mirror(address, &words(slot));
+                let fresh = !seen.mark((start + offset) / self.stride);
+                if fresh || slot != &seen.bytes[start + offset..start + offset + self.stride] {
+                    self.mirror(bindless, page + offset as u64, slot);
                 }
             }
-            seen[start..end].copy_from_slice(now);
+            seen.bytes[start..end].copy_from_slice(now);
+        }
+    }
+
+    fn mirror(&self, bindless: &Bindless, address: u64, slot: &[u8]) {
+        if self.sampler {
+            bindless.mirror_sampler(address, &words(slot));
+        } else {
+            bindless.mirror(address, &words(slot));
         }
     }
 }

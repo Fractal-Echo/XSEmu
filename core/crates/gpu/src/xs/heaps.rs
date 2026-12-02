@@ -15,7 +15,7 @@ use xsemu_shader::binding::UavFormats;
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
-use super::bindless::{BLOCK_PAGES, Directory, Entry, NONE, Ranges, SamplerPool, TOP_ENTRIES, Table, Tables, UNRESOLVED};
+use super::bindless::{BLOCK_PAGES, Dependents, Directory, Entry, NONE, Ranges, SamplerPool, TOP_ENTRIES, Table, Tables, UNRESOLVED};
 use super::{mirror, translate};
 
 /// Fixed places in the host heap.
@@ -88,6 +88,7 @@ struct State {
     tables: Tables,
     samplers: Tables,
     directory: Directory,
+    dependents: Dependents,
 }
 
 /// The device's bindless heap and directory.
@@ -217,6 +218,7 @@ impl Bindless {
                 tables: Tables::default(),
                 samplers: Tables::default(),
                 directory: Directory::new(BLOCKS),
+                dependents: Dependents::default(),
             }),
             _charges: [
                 charge(Owner::TitleGraphics, Domain::Ram, top_bytes + block_bytes + remap_bytes),
@@ -288,7 +290,20 @@ impl Bindless {
             }
         } else {
             s.ranges.free(t.base, count);
+            s.dependents.forget(start..start + t.bytes);
         }
+    }
+
+    /// A resource was made or released over `bytes` of title memory from `start`: the slots whose
+    /// descriptors name an address there are mirrored again at the next sync.
+    pub fn resource_changed(&self, start: u64, bytes: u64) {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        self.lock().dependents.changed(start, bytes);
+    }
+
+    /// The CBV/SRV/UAV slots to mirror again whatever their bytes, cleared.
+    pub fn take_stale(&self) -> Vec<u64> {
+        self.lock().dependents.take_stale()
     }
 
     /// The host index of the CBV/SRV/UAV descriptor at `address`, or `UNRESOLVED`.
@@ -421,11 +436,18 @@ impl Bindless {
         }
         let _scope = owner_scope(Owner::TitleGraphics);
         let found = RefCell::new(None);
+        let looked = std::cell::Cell::new(false);
         let twins = translate::slot(words, |a, buffer| {
+            looked.set(true);
+            // Before the lookup, so a resource made or released after it marks the slot stale.
+            self.lock().dependents.named(address, Some(a));
             let (target, host, writable) = super::resource::target_at(a, buffer)?;
             *found.borrow_mut() = Some((host, writable));
             Some(target)
         });
+        if !looked.get() {
+            self.lock().dependents.named(address, None);
+        }
         let found = found.into_inner();
         let host = found.as_ref().map(|(h, _)| h);
         let writable = found.as_ref().is_some_and(|&(_, w)| w) && mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f));
@@ -473,6 +495,11 @@ impl Bindless {
         // SAFETY: the remap holds every remap index; written under the state lock, after the
         // sampler it names is made.
         unsafe { self.remap.write(index as usize, host) };
+    }
+
+    #[cfg(test)]
+    pub fn target_of(&self, slot: u64) -> Option<u64> {
+        self.lock().dependents.target_of(slot)
     }
 
     /// Whether the host writes `format` through typed UAVs.
