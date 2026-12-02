@@ -98,15 +98,25 @@ pub fn map(pe: &Pe, file: &[u8], resolver: &dyn Resolver) -> Result<Mapped, Erro
 
 /// Maps the image into address space reserved for it by [`reserve`].
 pub fn map_in(reserved: Reserved, pe: &Pe, file: &[u8], resolver: &dyn Resolver) -> Result<Mapped, Error> {
-    stage(reserved, pe, file)?.finish(pe, resolver)
+    stage(reserved, pe, file)?.finish(pe, resolver).map_err(|held| held.error)
 }
 
 /// An image laid out and relocated in its reservation, still read-write and unbound: its exports
-/// can answer other images' imports before its own are bound.
+/// can answer other images' imports before its own are bound. Everything the image itself could
+/// get wrong has been checked by now, so only the OS can still fail [`Staged::finish`].
 pub struct Staged {
     region: Region,
     laid: Laid,
     at_preferred_base: bool,
+    unwind: Option<(u32, u32)>,
+}
+
+/// An image whose mapping failed after it was staged. Its memory stays reserved and committed while
+/// this value lives, so addresses already given out from its exports never point at memory that
+/// was freed and reused.
+pub struct Held {
+    pub error: Error,
+    _region: Region,
 }
 
 impl Staged {
@@ -119,29 +129,47 @@ impl Staged {
     }
 
     /// Binds the imports, protects the sections and registers the unwind table.
-    pub fn finish(self, pe: &Pe, resolver: &dyn Resolver) -> Result<Mapped, Error> {
-        let Staged { mut region, laid, at_preferred_base } = self;
-        // SAFETY: \`stage\` committed the whole region read-write and only this value refers to it.
-        let loaded = laid.bind(unsafe { region.bytes_mut() }, resolver)?;
-        protect_and_register(pe, region, loaded, at_preferred_base)
+    pub fn finish(self, pe: &Pe, resolver: &dyn Resolver) -> Result<Mapped, Held> {
+        let Staged { mut region, laid, at_preferred_base, unwind } = self;
+        // SAFETY: `stage` committed the whole region read-write and only this value refers to it.
+        let loaded = match laid.bind(unsafe { region.bytes_mut() }, resolver) {
+            Ok(l) => l,
+            Err(error) => return Err(Held { error, _region: region }),
+        };
+        match protect_and_register(pe, &region, unwind) {
+            Ok(table) => Ok(Mapped { loaded, at_preferred_base, unwind_entries: unwind.map_or(0, |u| u.1), table, region }),
+            Err(error) => Err(Held { error, _region: region }),
+        }
     }
 }
 
-/// Commits the reservation and lays the image out in it.
+/// Commits the reservation, lays the image out in it and checks its unwind table.
 pub fn stage(reserved: Reserved, pe: &Pe, file: &[u8]) -> Result<Staged, Error> {
     let size = pe.size_of_image as usize;
     let Reserved { mut region, at_preferred_base } = reserved;
     if region.len() != size {
         return Err(Error::Malformed("the reservation was made for another image"));
     }
+    let unwind = unwind_table(pe)?;
     region.commit(0, size, Protect::ReadWrite).map_err(os("committing the image"))?;
     let base = region.base();
     // SAFETY: the whole region was just committed read-write and nothing else refers to it.
     let laid = crate::lay_out(pe, file, unsafe { region.bytes_mut() }, base)?;
-    Ok(Staged { region, laid, at_preferred_base })
+    Ok(Staged { region, laid, at_preferred_base, unwind })
 }
 
-fn protect_and_register(pe: &Pe, region: Region, loaded: Loaded, at_preferred_base: bool) -> Result<Mapped, Error> {
+/// The unwind table's RVA and entry count, inside the image and aligned for its entries.
+fn unwind_table(pe: &Pe) -> Result<Option<(u32, u32)>, Error> {
+    let Some((rva, len)) = pe.dir(Dir::Exception) else { return Ok(None) };
+    let end = rva.checked_add(len).filter(|&e| e <= pe.size_of_image).ok_or(Error::Malformed("exception directory"))?;
+    if rva % 4 != 0 {
+        return Err(Error::Malformed("exception directory alignment"));
+    }
+    Ok(Some((rva, (end - rva) / RUNTIME_FUNCTION_SIZE)))
+}
+
+/// Gives each section its protection, flushes the instruction cache and registers the unwind table.
+fn protect_and_register(pe: &Pe, region: &Region, unwind: Option<(u32, u32)>) -> Result<Option<*mut IMAGE_RUNTIME_FUNCTION_ENTRY>, Error> {
     let (base, size) = (region.base(), region.len());
     let protect = |offset: u32, len: u32, p: Protect| region.protect(offset as usize, len as usize, p).map_err(os("protecting the image"));
     protect(0, pe.size_of_headers.max(1), Protect::Read)?;
@@ -152,24 +180,15 @@ fn protect_and_register(pe: &Pe, region: Region, loaded: Loaded, at_preferred_ba
     }
     // SAFETY: flushes this process's instruction cache over the image just written.
     unsafe { FlushInstructionCache(GetCurrentProcess(), Some(base as *const _), size) }.map_err(|e| Error::Os(e.to_string()))?;
-    let mut table = None;
-    let mut unwind_entries = 0;
-    if let Some((rva, len)) = pe.dir(Dir::Exception) {
-        let end = rva.checked_add(len).filter(|&e| e <= pe.size_of_image).ok_or(Error::Malformed("exception directory"))?;
-        unwind_entries = (end - rva) / RUNTIME_FUNCTION_SIZE;
-        let entries = (base + u64::from(rva)) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY;
-        if !entries.is_aligned() {
-            return Err(Error::Malformed("exception directory alignment"));
-        }
-        // SAFETY: the entries lie inside the committed image, aligned, and the image outlives the
-        // registration (see Drop).
-        if unsafe { RtlAddFunctionTable(std::slice::from_raw_parts(entries, unwind_entries as usize), base) } {
-            table = Some(entries);
-        } else {
-            return Err(Error::Os("registering the unwind table failed".into()));
-        }
+    let Some((rva, count)) = unwind else { return Ok(None) };
+    let entries = (base + u64::from(rva)) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY;
+    // SAFETY: `unwind_table` checked the entries lie inside the committed image, aligned, and the
+    // image outlives the registration (see Drop).
+    if unsafe { RtlAddFunctionTable(std::slice::from_raw_parts(entries, count as usize), base) } {
+        Ok(Some(entries))
+    } else {
+        Err(Error::Os("registering the unwind table failed".into()))
     }
-    Ok(Mapped { loaded, at_preferred_base, unwind_entries, table, region })
 }
 
 #[cfg(test)]

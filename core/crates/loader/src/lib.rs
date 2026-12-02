@@ -79,6 +79,9 @@ pub fn lay_out(pe: &Pe, file: &[u8], image: &mut [u8], base: u64) -> Result<Laid
     }
     let relocations = reloc::apply(pe, image, base)?;
     let imports = imports::read(pe, image)?;
+    if imports.iter().any(|i| !i.delay && i.iat_rva.checked_add(8).is_none_or(|end| end > pe.size_of_image)) {
+        return Err(Error::Malformed("import address table"));
+    }
     let tls = tls::read(pe, image, base)?;
     let exports = exports::read(pe, image)?;
     let entry = (pe.entry_rva != 0).then(|| base + u64::from(pe.entry_rva));
@@ -154,6 +157,16 @@ mod tests {
         assert_eq!(tls.callbacks, vec![0x1020]);
         assert_eq!(tls.raw_data, 0x3100..0x3110);
         assert_eq!(tls.zero_fill, 0x20);
+    }
+
+    #[test]
+    fn an_import_slot_outside_the_image_is_refused_before_anything_binds() {
+        let mut file = Builder::sample().build();
+        // The second descriptor's IAT RVA (file offset of RVA 0x3014 + 16 in .rdata).
+        file[0x800 + 0x14 + 16..][..4].copy_from_slice(&0x4ffcu32.to_le_bytes());
+        let pe = Pe::parse(&file).unwrap();
+        let mut image = vec![0; pe.size_of_image as usize];
+        assert_eq!(lay_out(&pe, &file, &mut image, pe.image_base).unwrap_err(), Error::Malformed("import address table"));
     }
 
     #[test]

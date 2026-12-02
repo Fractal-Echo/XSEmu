@@ -42,6 +42,10 @@ pub struct TitleDlls {
     modules: Mutex<HashMap<String, Result<Module, String>>>,
     #[cfg(windows)]
     mapped: Mutex<Vec<xsemu_loader::map::Mapped>>,
+    /// DLLs whose mapping failed after their exports were given out, kept so those addresses stay
+    /// valid memory.
+    #[cfg(windows)]
+    held: Mutex<Vec<xsemu_loader::map::Held>>,
 }
 
 impl TitleDlls {
@@ -52,6 +56,8 @@ impl TitleDlls {
             modules: Mutex::default(),
             #[cfg(windows)]
             mapped: Mutex::default(),
+            #[cfg(windows)]
+            held: Mutex::default(),
         }
     }
 
@@ -140,7 +146,10 @@ impl TitleDlls {
         self.settle(file, Ok(Module { base: staged.base(), exports: staged.exports().clone() }));
         match staged.finish(pe, binder) {
             Ok(m) => self.mapped.lock().unwrap_or_else(|e| e.into_inner()).push(m),
-            Err(e) => self.settle(file, Err(e.to_string())),
+            Err(held) => {
+                self.settle(file, Err(held.error.to_string()));
+                self.held.lock().unwrap_or_else(|e| e.into_inner()).push(held);
+            }
         }
     }
 
@@ -177,5 +186,24 @@ mod tests {
         let t = b.tally();
         assert_eq!(t.get(Route::Missing(Source::Title)), 2, "the sample's own imports of kernel.dll looked in itself: {t}");
         assert_eq!(t.get(Route::Missing(Source::Host)), 1, "gfx.dll isn't on the host: {t}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_dll_the_image_itself_breaks_fails_before_its_exports_are_given_out() {
+        use crate::{Exports, Route, Source};
+        let dir = std::env::temp_dir().join(format!("xsemu-dlls-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut file = xsemu_loader::testpe::Builder::sample().build();
+        let exception_dir = 0x98 + 112 + 3 * 8;
+        file[exception_dir..exception_dir + 8].copy_from_slice(&[0xf0, 0x4f, 0, 0, 0, 1, 0, 0]);
+        std::fs::write(dir.join("kernel.dll"), file).unwrap();
+        let b = Binder::new(Exports::default(), TitleDlls::mapped(&dir).unwrap(), crate::host::lookup, Box::new(|_| 0xdead));
+        let route = b.route("kernel.dll", Name::Name("Entry"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(route, Route::Missing(Source::Title));
+        let loaded = b.title().loaded();
+        assert!(loaded[0].1.as_ref().is_err_and(|e| e.contains("exception directory")), "{loaded:?}");
+        assert_eq!(b.tally().get(Route::Missing(Source::Title)), 0, "its own imports were never bound");
     }
 }
