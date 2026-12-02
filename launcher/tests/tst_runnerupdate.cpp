@@ -41,6 +41,20 @@
 
 namespace {
 
+// A test click goes to the point in the window where the button is, and a dialog's card rises into
+// place while it fades in: wait until it has settled (the card drops its fade-in effect) and the
+// button is what lies under that point, so the press and the release both land on it.
+bool settledUnder(QAbstractButton* button)
+{
+    return button && QTest::qWaitFor([button] {
+        QWidget* card = button->parentWidget();
+        while (card && card->objectName() != QLatin1String("dialogCard"))
+            card = card->parentWidget();
+        QWidget* top = button->window();
+        return (!card || !card->graphicsEffect()) && top->childAt(top->mapFromGlobal(button->mapToGlobal(button->rect().center()))) == button;
+    }, 5000);
+}
+
 // The GitHub REST API as far as a runner check uses it: one GET per runner, answered from a table.
 class FakeGitHub : public QObject {
 public:
@@ -895,17 +909,16 @@ void TestRunnerUpdate::theCardPicksAVersionAndRollsBack()
     auto* pick = picker->findChild<QAbstractButton*>(QStringLiteral("versionInstall-%1-v0.2.1").arg(installId()));
     QVERIFY(pick && pick->isVisibleTo(picker));
     QVERIFY2(pick->isEnabled(), qPrintable(QStringLiteral("a runner is busy: ") + s.runners.busyId()));
-    // a click lands where the button is in the window: wait until the picker has finished rising into
-    // place (its card drops the fade-in effect then) and the button is what is under that point
-    QTRY_VERIFY(!picker->findChild<QWidget*>(QStringLiteral("dialogCard"))->graphicsEffect());
-    QTRY_COMPARE(w.childAt(w.mapFromGlobal(pick->mapToGlobal(pick->rect().center()))), static_cast<QWidget*>(pick));
+    QVERIFY(settledUnder(pick));
     QTest::mouseClick(pick, Qt::LeftButton);
     QPointer<Dialog> confirm;
     QTRY_VERIFY((confirm = w.findChild<Dialog*>(QStringLiteral("confirmVersion"))) && confirm->isVisible());
     QVERIFY2(anyContains(shown(confirm), QStringLiteral("Verified")), qPrintable(shown(confirm).join(QLatin1Char('|'))));
     QVERIFY(s.runners.busyId().isEmpty()); // the click only asked
     QSignalSpy installed(&s.runners, &RunnerManager::installFinished);
-    QTest::mouseClick(confirm->findChild<QAbstractButton*>(QStringLiteral("confirmVersionInstall")), Qt::LeftButton);
+    auto* confirmed = confirm->findChild<QAbstractButton*>(QStringLiteral("confirmVersionInstall"));
+    QVERIFY(settledUnder(confirmed));
+    QTest::mouseClick(confirmed, Qt::LeftButton);
     QVERIFY(installed.wait(30000));
     QVERIFY2(installed.first().at(1).toBool(), qPrintable(installed.first().at(2).toString()));
     QCOMPARE(s.runners.status(installId()).installedVersion, QStringLiteral("v0.2.1"));
@@ -1311,7 +1324,9 @@ void TestRunnerUpdate::aRepairKeepsTheInstalledRelease()
     QVERIFY2(anyContains(texts, QStringLiteral("Installed release")), qPrintable(texts.join(QLatin1Char('|'))));
     QVERIFY2(anyContains(texts, QStringLiteral("v0.2.2")), qPrintable(texts.join(QLatin1Char('|'))));
     QSignalSpy repaired(&s.runners, &RunnerManager::installFinished);
-    QTest::mouseClick(dialog->findChild<QAbstractButton*>(QStringLiteral("confirmInstall")), Qt::LeftButton);
+    auto* repair = dialog->findChild<QAbstractButton*>(QStringLiteral("confirmInstall"));
+    QVERIFY(settledUnder(repair));
+    QTest::mouseClick(repair, Qt::LeftButton);
     QVERIFY(repaired.wait(30000));
     QVERIFY2(repaired.first().at(1).toBool(), qPrintable(repaired.first().at(2).toString()));
     const RunnerManager::Status st = s.runners.status(installId());
