@@ -45,6 +45,8 @@ pub struct Snapshot {
     pub gpu_memory: Option<GpuMemory>,
     /// GPU busy share of wall time over the last second, from timestamps (NaN when unknown).
     pub gpu_load: f32,
+    /// GPU time per queue of the title's, over the last second.
+    pub queues: Vec<crate::gpu::QueueLoad>,
     pub owners: Vec<OwnerRow>,
     /// Process private bytes the ledger doesn't name: driver, runtime and anything uncharged.
     pub unattributed_ram: i64,
@@ -67,6 +69,7 @@ impl Default for Snapshot {
             adapter: None,
             gpu_memory: None,
             gpu_load: f32::NAN,
+            queues: Vec::new(),
             owners: Vec::new(),
             unattributed_ram: 0,
             unattributed_vram: 0,
@@ -264,6 +267,7 @@ fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits) -> Snapshot {
         adapter,
         gpu_memory,
         gpu_load,
+        queues: crate::gpu::queue_loads(started, Duration::from_secs(1)),
         owners,
         unattributed_ram,
         unattributed_vram,

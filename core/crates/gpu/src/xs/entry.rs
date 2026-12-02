@@ -4,10 +4,11 @@
 //! reach the swap chain without crossing devices.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::Export;
-use super::abi::Guid;
+use super::abi::{Edition, Guid, IID_DEVICE11};
 use super::com::{ComPtr, E_FAIL, E_INVALIDARG, E_POINTER, Hresult, S_OK};
 use super::device::Device;
 use crate::device::Gpu;
@@ -72,10 +73,35 @@ struct Host {
 static HOST: Mutex<Option<Host>> = Mutex::new(None);
 static DEVICE: Mutex<Option<ComPtr<Device>>> = Mutex::new(None);
 
+/// The GXDK edition the title was built with; 0 while unknown.
+static TITLE_GDK: AtomicU32 = AtomicU32::new(0);
+
+/// The GXDK edition of the title's executable (from its `.xbld` section, read with
+/// [`Edition::gdk_of_xbld`]), which picks the generation of the queue and list tables. Called
+/// before the title creates its device; a title that never says gets the 261000 tables.
+pub fn set_title_gdk(edition: u32) {
+    TITLE_GDK.store(edition, Ordering::Release);
+}
+
+/// The tables a device asked for as `iid` serves: a title that asks for `ID3D12Device11` was
+/// built with a GDK that has the markers; otherwise its GXDK edition decides.
+fn edition_for(iid: Option<&Guid>, gdk: u32) -> Edition {
+    match (iid, gdk) {
+        (Some(i), _) if *i == IID_DEVICE11 => Edition::Marked,
+        (_, 0) => Edition::Marked,
+        (_, gdk) => Edition::of_gdk(gdk),
+    }
+}
+
 /// The host device the console device is made on, and the `gpu.raytracing` setting (a restart
 /// setting, so read once). Without it, device creation makes a host device of its own.
 pub fn install(gpu: Arc<Gpu>, raytracing: bool) {
     *HOST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Host { gpu, raytracing });
+}
+
+/// The title's device, once it made one.
+pub fn device() -> Option<ComPtr<Device>> {
+    DEVICE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub(super) fn functions() -> Vec<Export> {
@@ -113,7 +139,9 @@ unsafe extern "system" fn create_device(
             }
         }
         let h = host.as_ref().expect("set above");
-        match Device::new(h.gpu.clone(), params, h.raytracing) {
+        // SAFETY: the title's IID, or null.
+        let edition = edition_for(unsafe { iid.as_ref() }, TITLE_GDK.load(Ordering::Acquire));
+        match Device::new(h.gpu.clone(), params, h.raytracing, edition) {
             Ok(d) => *device = Some(ComPtr::new(d)),
             Err(hr) => return hr,
         }
@@ -180,6 +208,24 @@ pub(crate) mod tests {
         assert_eq!(unsafe { create(std::ptr::null_mut(), &params, &IID_DEVICE, &mut out) }, S_OK);
         // SAFETY: the reference the export gave.
         unsafe { Unknown::from_raw(out) }
+    }
+
+    /// A console device of its own (not the title's) whose queues and lists use `edition`'s tables.
+    pub(crate) fn device_in(edition: Edition) -> Option<Unknown> {
+        title_device()?;
+        let gpu = HOST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().expect("made above").gpu.clone();
+        let params = CreateDeviceParams { version: 0x0002_0004, ..Default::default() };
+        Some(ComPtr::new(Device::new(gpu, params, false, edition).ok()?).into())
+    }
+
+    #[test]
+    fn device11_or_a_marked_gdk_gets_the_marked_tables() {
+        assert_eq!(edition_for(Some(&IID_DEVICE11), 0), Edition::Marked);
+        assert_eq!(edition_for(Some(&IID_DEVICE11), 241000), Edition::Marked);
+        assert_eq!(edition_for(Some(&IID_DEVICE), 241000), Edition::Unmarked);
+        assert_eq!(edition_for(Some(&IID_DEVICE), 261000), Edition::Marked);
+        assert_eq!(edition_for(Some(&IID_DEVICE), 0), Edition::Marked, "an edition nobody told us is the 261000 one");
+        assert_eq!(edition_for(None, 241000), Edition::Unmarked);
     }
 
     #[test]
