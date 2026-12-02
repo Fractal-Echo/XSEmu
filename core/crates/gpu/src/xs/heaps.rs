@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
-use xsemu_shader::binding::UavFormats;
+use xsemu_shader::binding::{Bindings, MAX_TABLES, UavFormats};
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
@@ -304,6 +304,17 @@ impl Bindless {
     /// The CBV/SRV/UAV slots to mirror again whatever their bytes, cleared.
     pub fn take_stale(&self) -> Vec<u64> {
         self.lock().dependents.take_stale()
+    }
+
+    /// `b1` before its tables: where the directory and the remap are, and the write-view offset.
+    pub fn bindings(&self) -> Bindings {
+        Bindings {
+            directory_top: TOP,
+            directory: DIRECTORY,
+            sampler_remap: REMAP,
+            uav_offset: self.uav_offset,
+            tables: [UNRESOLVED; MAX_TABLES],
+        }
     }
 
     /// The host index of the CBV/SRV/UAV descriptor at `address`, or `UNRESOLVED`.
