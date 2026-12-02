@@ -176,7 +176,13 @@ mod tests {
         assert_eq!(w.threads(), 3);
         assert_eq!(w.ram_bytes(), 2 * CHUNK);
         assert_eq!(LEDGER.bytes(Owner::TitleGraphics, Domain::Ram) - before, (2 * CHUNK) as i64, "the tagged allocator charges title RAM");
-        let names: Vec<_> = thread::registered().into_iter().filter(|n| n.role == Role::Harness).map(|n| n.name).collect();
+        // A thread registers itself once it runs, which can be after `frame` returns.
+        let harness_names = || thread::registered().into_iter().filter(|n| n.role == Role::Harness).map(|n| n.name).collect::<Vec<_>>();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !harness_names().iter().any(|n| n == "title-sim/2") && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let names = harness_names();
         assert!(names.iter().any(|n| n == "title-sim/2"), "{names:?}");
         w.store.set("harness.cpu_threads", Value::Int(1), Source::Overlay).unwrap();
         w.store.set("harness.title_ram_mb", Value::Int(0), Source::Overlay).unwrap();

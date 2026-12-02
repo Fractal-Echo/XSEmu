@@ -16,10 +16,12 @@ use super::descriptors::{DSV, DescriptorHeap, HostViews, RTV, write_view};
 use super::entry::CreateDeviceParams;
 use super::fence::Fence;
 use super::frame::Frames;
+use super::heaps::{Bindless, HEAP_DESCRIPTORS};
 use super::list::{DmaList, GraphicsList};
 use super::pacing::{EVENTS, ORIGIN};
 use super::queue::{Queue, QueueDesc, QueueDescX};
 use super::resource::{Chunks, Resource, host_desc, register};
+use super::views::{self, CbvDesc, SamplerDesc, SamplerDesc2, SamplerDescX, SrvDesc, UavDesc, Viewed};
 use crate::device::Gpu;
 
 /// Descriptor sizes on the console, by heap type: CBV/SRV/UAV, sampler, RTV, DSV, unbounded
@@ -48,6 +50,8 @@ pub struct Device {
     pub lists: Pools,
     pub chunks: Chunks,
     pub views: HostViews,
+    /// The bindless heap and the address directory translated shaders reach title memory through.
+    pub bindless: Arc<Bindless>,
     pub frames: Frames,
     _null_constant_buffer: Region,
 }
@@ -66,6 +70,7 @@ impl Device {
         let mut reserved = [0; 16];
         reserved[0] = 1;
         let views = HostViews::new(&gpu.device);
+        let bindless = Arc::new(Bindless::new(&gpu.device, HEAP_DESCRIPTORS).map_err(|e| e.code().0)?);
         let frames = Frames::new().map_err(|e| e.code().0)?;
         Ok(Device {
             fields: DeviceFields { null_constant_buffer: null_cb.base(), reserved },
@@ -76,6 +81,7 @@ impl Device {
             lists: Pools::default(),
             chunks: Chunks::default(),
             views,
+            bindless,
             frames,
             _null_constant_buffer: null_cb,
         })
@@ -113,6 +119,12 @@ impl Class for Device {
             ("CreateDescriptorHeap", create_descriptor_heap as *const () as usize),
             ("CreateRenderTargetView", create_rtv as *const () as usize),
             ("CreateDepthStencilView", create_dsv as *const () as usize),
+            ("CreateConstantBufferView", create_cbv as *const () as usize),
+            ("CreateShaderResourceView", create_srv as *const () as usize),
+            ("CreateUnorderedAccessView", create_uav as *const () as usize),
+            ("CreateSampler", create_sampler as *const () as usize),
+            ("CreateSamplerX", create_sampler_x as *const () as usize),
+            ("CreateSampler2", create_sampler2 as *const () as usize),
             ("CopyDescriptorsSimple", copy_descriptors_simple as *const () as usize),
             ("CopyDescriptors", copy_descriptors as *const () as usize),
             ("SetFrameIntervalX", set_frame_interval as *const () as usize),
@@ -299,7 +311,9 @@ fn hand_resource(r: windows::core::Result<Resource>, iid: *const Guid, out: *mut
     match r {
         Ok(r) => {
             let r = ComPtr::new(r);
-            register(&r);
+            if !register(&r) {
+                return E_OUTOFMEMORY;
+            }
             if out.is_null() {
                 return super::com::S_FALSE;
             }
@@ -398,6 +412,79 @@ unsafe extern "system" fn create_rtv(_: This, resource: *mut c_void, desc: *cons
 unsafe extern "system" fn create_dsv(_: This, resource: *mut c_void, desc: *const c_void, handle: u64) {
     // SAFETY: as above.
     unsafe { write_view(DSV, resource, desc, handle) }
+}
+
+/// The resource a view names, if it is ours.
+///
+/// # Safety
+/// `resource` is null or a live object.
+unsafe fn viewed(resource: *mut c_void, what: &str) -> Option<Viewed> {
+    // SAFETY: the caller's contract.
+    let r = unsafe { super::com::downcast::<Resource>(resource) };
+    if r.is_none() && !resource.is_null() {
+        eprintln!("xsemu-core: d3d12_xs: a {what} of no resource of ours; the descriptor is a null view");
+    }
+    r.map(|r| r.inner.viewed())
+}
+
+/// The title's description at `desc`, or none.
+///
+/// # Safety
+/// `desc` is null or points to a `T`.
+unsafe fn read_desc<T: Copy>(desc: *const T) -> Option<T> {
+    // SAFETY: the caller's contract; titles needn't align what they pass.
+    (!desc.is_null()).then(|| unsafe { desc.read_unaligned() })
+}
+
+/// Writes a console descriptor at the title's handle, a plain pointer into the heap's memory.
+///
+/// # Safety
+/// `handle` is 0 or points to a writable descriptor at least `T`'s size.
+unsafe fn put<T: Copy>(handle: u64, d: T) {
+    if handle != 0 {
+        // SAFETY: the caller's contract.
+        unsafe { std::ptr::write_unaligned(handle as *mut T, d) };
+    }
+}
+
+/// `CreateConstantBufferView`: the 16 bytes a retail title's inlined version writes.
+unsafe extern "system" fn create_cbv(p: This, desc: *const CbvDesc, handle: u64) {
+    // SAFETY: the title's arguments, in the method's shape.
+    unsafe { put(handle, views::cbv(read_desc(desc).as_ref(), this(p).fields.null_constant_buffer)) }
+}
+
+unsafe extern "system" fn create_srv(_: This, resource: *mut c_void, desc: *const SrvDesc, handle: u64) {
+    // SAFETY: as above.
+    unsafe { put(handle, views::srv(viewed(resource, "shader resource view").as_ref(), read_desc(desc).as_ref())) }
+}
+
+unsafe extern "system" fn create_uav(_: This, resource: *mut c_void, _counter: *mut c_void, desc: *const UavDesc, handle: u64) {
+    // SAFETY: as above.
+    unsafe { put(handle, views::uav(viewed(resource, "unordered access view").as_ref(), read_desc(desc).as_ref())) }
+}
+
+unsafe extern "system" fn create_sampler(_: This, desc: *const SamplerDesc, handle: u64) {
+    // SAFETY: as above.
+    if let Some(d) = unsafe { read_desc(desc) } {
+        // SAFETY: as above.
+        unsafe { put(handle, views::sampler(&d)) }
+    }
+}
+
+unsafe extern "system" fn create_sampler_x(_: This, desc: *const SamplerDescX, handle: u64) {
+    // SAFETY: as above.
+    if let Some(d) = unsafe { read_desc(desc) } {
+        // SAFETY: as above.
+        unsafe { put(handle, views::sampler_x(&d)) }
+    }
+}
+
+unsafe extern "system" fn create_sampler2(_: This, desc: *const SamplerDesc2, handle: u64) {
+    // SAFETY: as above.
+    if let Some(d) = unsafe { read_desc(desc) } {
+        // SAFETY: as above.
+        unsafe { put(handle, views::sampler2(&d)) }
+    }
 }
 
 /// Descriptors are bytes: copying them is copying bytes at the console's size, which is what a

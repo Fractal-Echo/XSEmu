@@ -5,11 +5,16 @@
 use std::path::PathBuf;
 
 pub const HELP: &str = "\
-XSEmu Core (Phase 1: telemetry, the F3 overlay and a synthetic workload; no titles yet)
+XSEmu Core (in development: runs a title's own code up to the first function the Core lacks)
 
 Usage:
-  xsemu-core run [--host-hwnd <hex>] [--control-pipe <name>] [--settings <file>] [--warp] <game folder> [-- args]
-      Starts the harness in place of the title. With --host-hwnd it draws inside that window
+  xsemu-core run [--host-hwnd <hex>] [--control-pipe <name>] [--settings <file>] [--sandbox <dir>] [--warp] <game folder> [-- args]
+      Runs the title the folder's MicrosoftGame.config starts: its executable mapped, bound and
+      started, its entry point on the title's main thread. A folder with no package runs the
+      harness in its place. The title reads its package and nothing else of the PC's: every
+      other path it names, and everything it writes, goes under the sandbox (default: run-sandbox
+      beside xsemu-core.exe), and it runs at low integrity, so Windows refuses its writes anywhere
+      else. With --host-hwnd it draws inside that window
       (the launcher's in-game view); with --control-pipe it speaks the launcher protocol on
       \\\\.\\pipe\\<name>.
   xsemu-core harness [--settings <file>] [--warp] [--overlay]
@@ -32,7 +37,7 @@ Options:
 ";
 
 pub fn version_line() -> String {
-    format!("XSEmu Core {} (phase 1 harness)", env!("CARGO_PKG_VERSION"))
+    format!("XSEmu Core {}", env!("CARGO_PKG_VERSION"))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -42,8 +47,10 @@ pub struct RunOptions {
     pub settings: Option<PathBuf>,
     pub warp: bool,
     pub overlay: bool,
-    /// The game folder the launcher passed. Phase 1 doesn't read it.
+    /// The game folder the launcher passed: the title runs from its package.
     pub game: Option<PathBuf>,
+    /// Where the title's files go: everything it writes, and every path outside its package.
+    pub sandbox: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,6 +92,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                     }
                     "--control-pipe" => o.control_pipe = Some(value("--control-pipe")?),
                     "--settings" => o.settings = Some(PathBuf::from(value("--settings")?)),
+                    "--sandbox" => o.sandbox = Some(PathBuf::from(value("--sandbox")?)),
                     "--warp" => o.warp = true,
                     "--overlay" => o.overlay = true,
                     "--" => break,
@@ -125,6 +133,10 @@ mod tests {
         assert!(matches!(parse(&args(&["run", "--host-hwnd", "0xff"])), Ok(Command::Run(RunOptions { host_hwnd: Some(255), .. }))));
         assert!(parse(&args(&["run", "--host-hwnd", "zz"])).is_err());
         assert!(parse(&args(&["run", "--bogus"])).is_err());
+        assert!(matches!(
+            parse(&args(&["run", "--sandbox", r"D:\s", r"D:\Games\T"])),
+            Ok(Command::Run(RunOptions { sandbox: Some(s), game: Some(_), .. })) if s == std::path::Path::new(r"D:\s")
+        ));
     }
 
     #[test]

@@ -21,6 +21,11 @@ pub fn call<F: Copy>(raw: *mut c_void, method: &str) -> F {
 type Create3 = unsafe extern "system" fn(*mut c_void, *const c_void, *const Guid, *mut *mut c_void) -> Hresult;
 
 fn take(hr: Hresult, out: *mut c_void) -> Unknown {
+    if hr != S_OK {
+        // SAFETY: a plain query on a live device.
+        let removed = super::entry::tests::host_device().map(|d| unsafe { d.GetDeviceRemovedReason() });
+        eprintln!("the host device's removed reason: {removed:?}");
+    }
     assert_eq!(hr, S_OK);
     // SAFETY: the reference the creation call gave.
     unsafe { Unknown::from_raw(out) }.unwrap()
@@ -307,7 +312,7 @@ mod resources {
     const DIRECT: u32 = 0;
     const DMA: u32 = 16;
 
-    fn buffer(width: u64) -> D3D12_RESOURCE_DESC {
+    pub(super) fn buffer(width: u64) -> D3D12_RESOURCE_DESC {
         D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: width,
@@ -319,6 +324,10 @@ mod resources {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         }
+    }
+
+    pub(super) fn buffer_uav(width: u64) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..buffer(width) }
     }
 
     fn target(size: u32) -> D3D12_RESOURCE_DESC {
@@ -335,7 +344,7 @@ mod resources {
         }
     }
 
-    fn committed(d: &Unknown, heap: D3D12_HEAP_TYPE, desc: &D3D12_RESOURCE_DESC, state: u32) -> Unknown {
+    pub(super) fn committed(d: &Unknown, heap: D3D12_HEAP_TYPE, desc: &D3D12_RESOURCE_DESC, state: u32) -> Unknown {
         type F = unsafe extern "system" fn(
             *mut c_void,
             *const D3D12_HEAP_PROPERTIES,
@@ -361,7 +370,7 @@ mod resources {
         at.cast()
     }
 
-    fn gpu_address(r: &Unknown) -> u64 {
+    pub(super) fn gpu_address(r: &Unknown) -> u64 {
         let f: unsafe extern "system" fn(*mut c_void) -> u64 = call(r.as_raw(), "GetGPUVirtualAddress");
         // SAFETY: GetGPUVirtualAddress's shape.
         unsafe { f(r.as_raw()) }
@@ -403,7 +412,7 @@ mod resources {
     #[test]
     fn a_cpu_visible_buffer_is_one_address_for_both_sides() {
         let Some(d) = title_device() else { return };
-        let up = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(4096), 0xac3);
+        let up = resources::committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(4096), 0xac3);
         assert_eq!(map(&up) as u64, gpu_address(&up));
         let target = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer(4096), 0);
         let (a, b) = (gpu_address(&target), committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer(4096), 0));
@@ -415,7 +424,7 @@ mod resources {
     fn copies_reach_memory_on_the_direct_and_dma_queues() {
         let Some(d) = title_device() else { return };
         for kind in [DIRECT, DMA] {
-            let up = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(4096), 0xac3);
+            let up = resources::committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(4096), 0xac3);
             let gpu = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer(4096), 0x400);
             let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(4096), 0x400);
             let bytes: Vec<u8> = (0..4096u32).map(|i| (i * 7 + kind) as u8).collect();
@@ -516,7 +525,7 @@ mod resources {
         }
         let placed = take(hr, out);
         assert_eq!(gpu_address(&placed), region.base() + 0x1000);
-        let up = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(0x1000), 0xac3);
+        let up = resources::committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(0x1000), 0xac3);
         // SAFETY: a mapped upload buffer.
         unsafe { std::ptr::write_bytes(map(&up), 0x5a, 0x1000) };
         run(&d, DMA, |l| copy_buffer(l, &placed, &up, 0x1000));
@@ -557,6 +566,111 @@ mod resources {
         // SAFETY: an 8-byte struct return.
         let first = unsafe { start(heap.as_raw()) };
         (heap, first)
+    }
+
+    fn descriptor_heap(d: &Unknown, kind: D3D12_DESCRIPTOR_HEAP_TYPE, count: u32) -> (Unknown, u64) {
+        let heap_desc =
+            D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: count, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
+        let create: unsafe extern "system" fn(*mut c_void, *const D3D12_DESCRIPTOR_HEAP_DESC, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateDescriptorHeap");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateDescriptorHeap's shape.
+        let heap = take(unsafe { create(d.as_raw(), &heap_desc, &IID_DESCRIPTOR_HEAP, &mut out) }, out);
+        let cpu: unsafe extern "system" fn(*mut c_void) -> u64 = call(heap.as_raw(), "GetCPUDescriptorHandleForHeapStart");
+        let gpu: unsafe extern "system" fn(*mut c_void) -> u64 = call(heap.as_raw(), "GetGPUDescriptorHandleForHeapStart");
+        // SAFETY: 8-byte struct returns.
+        let (first, gpu_first) = unsafe { (cpu(heap.as_raw()), gpu(heap.as_raw())) };
+        assert_eq!(first, gpu_first, "a shader-visible heap is one address for both");
+        (heap, first)
+    }
+
+    fn words<const N: usize>(at: u64) -> [u32; N] {
+        // SAFETY: a descriptor in one of the test's heaps.
+        unsafe { std::ptr::read_unaligned(at as *const [u32; N]) }
+    }
+
+    /// A title's views go into its shader-visible heap as the console's own descriptors, which a
+    /// shader (or the title) reads straight from memory.
+    #[test]
+    fn views_are_console_descriptors_in_the_heap() {
+        use crate::formats::descriptors::{
+            BufferDescriptor, ImageType, OOB_RAW, SW_LINEAR, SamplerDescriptor, TextureDescriptor, constant_buffer,
+        };
+        use crate::xs::views::{CbvDesc, SamplerDesc, SamplerDescX, SrvDesc, UavDesc};
+        let Some(d) = title_device() else { return };
+        let raw = d.as_raw();
+        let (_heap, first) = descriptor_heap(&d, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8);
+        let at = |i: u64| first + 32 * i;
+        // SAFETY: the heap's committed memory, made non-zero so null views show.
+        unsafe { std::ptr::write_bytes(first as *mut u8, 0xcd, 8 * 32) };
+
+        let up = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(0x1_0000), 0xac3);
+        let address = gpu_address(&up);
+        let tex = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &D3D12_RESOURCE_DESC { MipLevels: 0, ..target(64) }, 0);
+        let srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const SrvDesc, u64) = call(raw, "CreateShaderResourceView");
+        let uav: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const UavDesc, u64) =
+            call(raw, "CreateUnorderedAccessView");
+        let cbv: unsafe extern "system" fn(*mut c_void, *const CbvDesc, u64) = call(raw, "CreateConstantBufferView");
+        let copy: unsafe extern "system" fn(*mut c_void, u32, u64, u64, u32) = call(raw, "CopyDescriptorsSimple");
+        let typed = SrvDesc { format: 41, dimension: 1, mapping: 0x1688, _pad: 0, view: [16, 0, 64, 0, 0, 0] };
+        let structured = UavDesc { format: 0, dimension: 1, view: [0, 0, 32, 16, 0, 0, 0, 0] };
+        // SAFETY: the view methods' shapes, each into one descriptor of the heap.
+        unsafe {
+            srv(raw, up.as_raw(), &typed, at(0));
+            uav(raw, up.as_raw(), std::ptr::null_mut(), &structured, at(1));
+            cbv(raw, &CbvDesc { location: address + 0x100, size: 300, _pad: 0 }, at(2));
+            cbv(raw, std::ptr::null(), at(3));
+            srv(raw, tex.as_raw(), std::ptr::null(), at(4));
+            srv(raw, std::ptr::null_mut(), &typed, at(5));
+            srv(raw, up.as_raw(), std::ptr::null(), at(6));
+            copy(raw, 1, at(7), at(4), 0);
+        }
+
+        let v = BufferDescriptor::plausible(&words(at(0))).expect("a typed buffer V#");
+        assert_eq!((v.address, v.stride, v.records, v.format), (address + 64, 4, 64, 22));
+        let v = BufferDescriptor::plausible(&words(at(1))).expect("a structured buffer V#");
+        assert_eq!((v.address, v.stride, v.records, v.format), (address, 16, 32, 0));
+        assert_eq!(words::<4>(at(2)), as_words(constant_buffer(address + 0x100, 300)));
+        // SAFETY: the device object's null constant buffer address at +0x10.
+        let null_cb = unsafe { *raw.cast::<u8>().add(0x10).cast::<u64>() };
+        assert_eq!(words::<4>(at(3)), as_words(constant_buffer(null_cb, 1)));
+        assert_eq!(&words::<8>(at(2))[4..], &[0xcdcd_cdcd; 4], "a CBV writes 16 bytes, as the inline one does");
+        let t = TextureDescriptor::plausible(&words(at(4))).expect("a texture T#");
+        assert_eq!((t.address, t.format, t.width, t.height), (gpu_address(&tex), 56, 64, 64));
+        assert_eq!((t.kind, t.sw_mode, t.base_level, t.last_level, t.max_mip), (ImageType::D2, SW_LINEAR, 0, 6, 6));
+        assert_eq!(words::<8>(at(5)), [0; 8], "a null resource is the null descriptor");
+        let whole = BufferDescriptor::plausible(&words(at(6))).expect("a raw V#");
+        assert_eq!((whole.address, whole.size(), whole.oob), (address, 0x1_0000, OOB_RAW));
+        assert_eq!(words::<8>(at(7)), words::<8>(at(4)), "copies are byte copies");
+
+        let (_samplers, s0) = descriptor_heap(&d, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 4);
+        let sampler: unsafe extern "system" fn(*mut c_void, *const SamplerDesc, u64) = call(raw, "CreateSampler");
+        let sampler_x: unsafe extern "system" fn(*mut c_void, *const SamplerDescX, u64) = call(raw, "CreateSamplerX");
+        let linear = SamplerDesc { filter: 0x15, address: [3, 3, 3], max_lod: f32::MAX, ..Default::default() };
+        let x = SamplerDescX {
+            filter_mag: 1,
+            filter_min: 1,
+            filter_mip: 2,
+            filter_mode: 2,
+            address: [1, 1, 1],
+            max_lod: 15.0,
+            ..Default::default()
+        };
+        // SAFETY: the sampler methods' shapes, into the sampler heap.
+        unsafe {
+            sampler(raw, &linear, s0);
+            sampler_x(raw, &x, s0 + 16);
+            copy(raw, 1, s0 + 32, s0 + 16, 1);
+        }
+        let s = SamplerDescriptor::plausible(&words(s0)).expect("an S#");
+        assert_eq!((s.clamp, s.xy_mag, s.xy_min, s.mip_filter, s.max_lod), ([2; 3], 1, 1, 2, 0xf00));
+        let s = SamplerDescriptor::plausible(&words(s0 + 16)).expect("an S# from the console's description");
+        assert_eq!((s.clamp, s.filter_mode, s.mip_filter), ([0; 3], 2, 2));
+        assert_eq!(words::<4>(s0 + 32), words::<4>(s0 + 16));
+    }
+
+    fn as_words(q: [u64; 2]) -> [u32; 4] {
+        [q[0] as u32, (q[0] >> 32) as u32, q[1] as u32, (q[1] >> 32) as u32]
     }
 
     type WaitFrame = unsafe extern "system" fn(*mut c_void, u32, u32, *const c_void, u32, *mut u64) -> Hresult;
@@ -741,4 +855,133 @@ mod resources {
 fn host_resource(r: &Unknown) -> windows::Win32::Graphics::Direct3D12::ID3D12Resource {
     // SAFETY: a live resource of ours.
     unsafe { super::com::downcast::<super::resource::Resource>(r.as_raw()) }.unwrap().inner.host.clone()
+}
+
+mod bindless {
+    use super::*;
+    use crate::xs::bindless::{NONE, UNRESOLVED};
+    use crate::xs::com::downcast;
+    use crate::xs::device::Device;
+    use windows::Win32::Graphics::Direct3D12::D3D12_DESCRIPTOR_HEAP_DESC;
+
+    fn bindless(d: &Unknown) -> std::sync::Arc<crate::xs::heaps::Bindless> {
+        // SAFETY: the title's device is ours.
+        unsafe { downcast::<Device>(d.as_raw()) }.unwrap().inner.bindless.clone()
+    }
+
+    /// A console descriptor heap of `kind` through `CreateDescriptorHeap`, and its first CPU handle.
+    fn heap(d: &Unknown, kind: i32, count: u32, flags: i32) -> (Unknown, u64) {
+        let f: unsafe extern "system" fn(*mut c_void, *const D3D12_DESCRIPTOR_HEAP_DESC, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateDescriptorHeap");
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: windows::Win32::Graphics::Direct3D12::D3D12_DESCRIPTOR_HEAP_TYPE(kind),
+            NumDescriptors: count,
+            Flags: windows::Win32::Graphics::Direct3D12::D3D12_DESCRIPTOR_HEAP_FLAGS(flags),
+            NodeMask: 0,
+        };
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateDescriptorHeap's shape.
+        let h = take(unsafe { f(d.as_raw(), &desc, &crate::xs::abi::IID_DESCRIPTOR_HEAP, &mut out) }, out);
+        let start: unsafe extern "system" fn(*mut c_void) -> u64 = call(h.as_raw(), "GetCPUDescriptorHandleForHeapStart");
+        // SAFETY: the method's shape.
+        let s = unsafe { start(h.as_raw()) };
+        (h, s)
+    }
+
+    #[test]
+    fn a_shader_visible_heaps_descriptors_resolve_to_host_indices_until_it_goes() {
+        let Some(d) = title_device() else { return };
+        let b = bindless(&d);
+        let (h, start) = heap(&d, 0, 64, 1);
+        let first = b.resolve(start);
+        assert_ne!(first, UNRESOLVED);
+        assert_eq!(b.resolve(start + 5 * 32), first + 5);
+        assert_eq!(b.resolve(start + 64 * 32), UNRESOLVED, "past its end");
+        assert_eq!(b.resolve(start + 8), UNRESOLVED, "inside a descriptor");
+        let (s, sampler_start) = heap(&d, 1, 16, 1);
+        assert_ne!(b.resolve_sampler(sampler_start + 2 * 16), UNRESOLVED);
+        let (_cpu_only, cpu_start) = heap(&d, 0, 8, 0);
+        assert_eq!(b.resolve(cpu_start), UNRESOLVED, "only shader-visible heaps are mirrored");
+        drop((h, s));
+        assert_eq!(b.resolve(start), UNRESOLVED);
+        assert_eq!(b.resolve_sampler(sampler_start), UNRESOLVED);
+        let (_again, again) = heap(&d, 0, 64, 1);
+        assert_eq!(b.resolve(again), first, "its range is reused");
+    }
+
+    #[test]
+    fn buffers_with_memory_of_their_own_are_in_the_directory_while_they_live() {
+        let Some(d) = title_device() else { return };
+        let b = bindless(&d);
+        let gpu_only =
+            resources::committed(&d, windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_DEFAULT, &resources::buffer_uav(0x3_0000), 0);
+        let at = resources::gpu_address(&gpu_only);
+        for page in [at, at + 0x1_0000 + 0x40, at + 0x2_ffff] {
+            let e = b.lookup(page);
+            assert_ne!(e.srv, NONE);
+            assert_eq!(e.uav, e.srv + 1, "a GPU-only buffer that allows UAVs is writable by address");
+            assert_eq!(e.offset as u64, (page - at) & !0xffff);
+            assert_eq!(b.gpu_entry(page), e, "the GPU's copy matches");
+        }
+        assert_eq!(b.lookup(at + 0x3_0000).srv, NONE, "past its end");
+        drop(gpu_only);
+        assert_eq!(b.lookup(at).srv, NONE);
+        assert_eq!(b.gpu_entry(at).srv, NONE);
+
+        let up =
+            resources::committed(&d, windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_UPLOAD, &resources::buffer(0x1_0000), 0xac3);
+        let at = resources::gpu_address(&up);
+        if at.is_multiple_of(0x1_0000) {
+            let e = b.lookup(at);
+            assert_ne!(e.srv, NONE);
+            assert_eq!(e.uav, NONE, "upload memory is read-only to shaders");
+        } else {
+            println!("SKIPPED: this host maps upload buffers off a 64 KiB page");
+        }
+    }
+
+    /// A small bindless heap of its own on the host device, so no other test takes its directory's
+    /// blocks, and a host buffer to view.
+    fn own_bindless() -> Option<(Unknown, crate::xs::heaps::Bindless, windows::Win32::Graphics::Direct3D12::ID3D12Resource)> {
+        let d = title_device()?;
+        let b = crate::xs::heaps::Bindless::new(&crate::xs::entry::tests::host_device()?, 4096).unwrap();
+        let up =
+            resources::committed(&d, windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_UPLOAD, &resources::buffer(0x2_0000), 0xac3);
+        Some((d, b, host_resource(&up)))
+    }
+
+    #[test]
+    fn a_recycled_directory_block_carries_no_stale_entries_to_the_gpu() {
+        let Some((_d, b, host)) = own_bindless() else { return };
+        let (one, other) = (0x7100_0003_0000u64, 0x7200_0007_0000u64);
+        let first = b.map_buffer(&host, one, 0x1_0000, false).unwrap();
+        assert_ne!(b.gpu_entry(one).srv, NONE);
+        b.unmap(first);
+        let second = b.map_buffer(&host, other, 0x1_0000, false).unwrap();
+        assert_ne!(b.gpu_entry(other).srv, NONE);
+        assert_eq!(
+            b.gpu_entry(other - 0x4_0000),
+            crate::xs::bindless::Entry::UNMAPPED,
+            "page 3 of the reused block was cleared on the GPU"
+        );
+        b.unmap(second);
+    }
+
+    #[test]
+    fn a_full_directory_refuses_and_leaves_nothing_mapped() {
+        let Some((_d, b, host)) = own_bindless() else { return };
+        let region = |i: u64| (0x7300 + i) << 32;
+        let held: Vec<_> = (0..crate::xs::heaps::BLOCKS as u64).map(|i| b.map_buffer(&host, region(i), 0x1_0000, false).unwrap()).collect();
+        let last = region(crate::xs::heaps::BLOCKS as u64);
+        assert!(b.map_buffer(&host, last, 0x1_0000, false).is_none());
+        assert_eq!(b.lookup(last), crate::xs::bindless::Entry::UNMAPPED);
+        assert_eq!(b.gpu_entry(last), crate::xs::bindless::Entry::UNMAPPED);
+        let straddle = last - 0x1_0000;
+        assert!(b.map_buffer(&host, straddle, 0x2_0000, false).is_none(), "its second page needs a block there isn't");
+        assert_eq!(b.lookup(straddle).srv, NONE, "its first page was rolled back");
+        for h in held {
+            b.unmap(h);
+        }
+        assert!(b.map_buffer(&host, last, 0x1_0000, false).is_some(), "blocks come back");
+    }
 }

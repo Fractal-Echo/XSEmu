@@ -210,6 +210,12 @@ pub(crate) mod tests {
         unsafe { Unknown::from_raw(out) }
     }
 
+    /// The host device the title's device is made on.
+    pub(crate) fn host_device() -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Device> {
+        title_device()?;
+        Some(HOST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().expect("made above").gpu.device.clone())
+    }
+
     /// A console device of its own (not the title's) whose queues and lists use `edition`'s tables.
     pub(crate) fn device_in(edition: Edition) -> Option<Unknown> {
         title_device()?;

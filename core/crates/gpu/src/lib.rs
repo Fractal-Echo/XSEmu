@@ -2,8 +2,8 @@
 //!
 //! Phase 1 holds the host side the overlay and harness need: the adapter and device
 //! ([`device`]), the swap chain, frame slots and GPU timestamps ([`present`]), and the GPU
-//! settings. The console's objects, queues, packets, formats and ray tracing come in Phase 5
-//! (`src/packets/`, `src/formats/`, `src/rt/`).
+//! settings. The console's d3d12 is [`xs`], the console GPU's descriptors and formats are
+//! [`formats`]; packets and ray tracing come later (`src/packets/`, `src/rt/`).
 
 #[cfg(windows)]
 pub mod blit;
@@ -11,6 +11,7 @@ pub mod blit;
 pub mod d3d;
 #[cfg(windows)]
 pub mod device;
+pub mod formats;
 #[cfg(windows)]
 pub mod present;
 #[cfg(windows)]

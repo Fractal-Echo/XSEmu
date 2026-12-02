@@ -1,0 +1,370 @@
+//! The host objects behind the binding contract: the one large shader-visible CBV/SRV/UAV heap
+//! every translated pipeline indexes, the ranges in it that mirror the title's shader-visible
+//! heaps, the sampler remap, and the directory buffers with the raw views of every buffer a
+//! shader can reach by address. The logic lives in [`super::bindless`]; this holds the D3D12 side.
+//!
+//! The directory and the remap are upload-heap buffers the CPU writes in place: an entry changes
+//! only when the memory behind it appears or goes, never while work still reaching it is queued.
+
+use std::sync::Mutex;
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use xsemu_telemetry::alloc::owner_scope;
+use xsemu_telemetry::{Charge, Domain, Owner, charge};
+
+use super::bindless::{BLOCK_PAGES, Directory, Entry, NONE, Ranges, TOP_ENTRIES, Table, Tables};
+
+/// Fixed places in the host heap.
+pub const TOP: u32 = 0;
+pub const DIRECTORY: u32 = 1;
+pub const REMAP: u32 = 2;
+const FIRST_FREE: u32 = 3;
+
+/// The host heap's size: the most every resource binding tier allows.
+pub const HEAP_DESCRIPTORS: u32 = 1_000_000;
+/// 4 GiB regions the directory can cover at once (1 MiB of entries each).
+pub const BLOCKS: usize = 16;
+/// Console sampler slots the remap can mirror.
+pub const REMAP_ENTRIES: u32 = 1 << 16;
+/// The most a raw view covers: the reach of a 32-bit byte offset.
+const VIEW_BYTES: u64 = 1 << 32;
+const PAGE: u64 = 1 << 16;
+
+/// An upload buffer mapped for its lifetime.
+struct Upload {
+    buffer: ID3D12Resource,
+    at: *mut u8,
+}
+
+impl Upload {
+    fn new(device: &ID3D12Device, bytes: u64) -> windows::core::Result<Upload> {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let desc = buffer_desc(bytes, D3D12_RESOURCE_FLAG_NONE);
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: valid descriptions and out pointer.
+        unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r)? };
+        let buffer = r.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))?;
+        let mut at = std::ptr::null_mut();
+        // SAFETY: an upload buffer, mapped whole for its lifetime.
+        unsafe { buffer.Map(0, None, Some(&mut at))? };
+        Ok(Upload { buffer, at: at.cast() })
+    }
+
+    /// # Safety
+    /// `index` is inside the buffer, counted in `T`s.
+    unsafe fn write<T: Copy>(&self, index: usize, value: T) {
+        // SAFETY: the caller's contract; the mapping lives as long as `self`.
+        unsafe { self.at.cast::<T>().add(index).write_unaligned(value) }
+    }
+}
+
+fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+        Alignment: 0,
+    }
+}
+
+struct State {
+    ranges: Ranges,
+    remap_ranges: Ranges,
+    tables: Tables,
+    samplers: Tables,
+    directory: Directory,
+}
+
+/// The device's bindless heap and directory.
+pub struct Bindless {
+    device: ID3D12Device,
+    pub heap: ID3D12DescriptorHeap,
+    cpu_start: usize,
+    stride: usize,
+    state: Mutex<State>,
+    top: Upload,
+    blocks: Upload,
+    remap: Upload,
+    _charges: [Charge; 2],
+}
+
+// SAFETY: D3D12 objects are free-threaded; the mappings are written under the state lock.
+unsafe impl Send for Bindless {}
+// SAFETY: as above.
+unsafe impl Sync for Bindless {}
+
+/// The views and pages a buffer took in the directory; give them back with [`Bindless::unmap`].
+#[derive(Debug)]
+pub struct Bound {
+    address: u64,
+    bytes: u64,
+    views: Vec<u32>,
+}
+
+impl Bindless {
+    pub fn new(device: &ID3D12Device, descriptors: u32) -> windows::core::Result<Bindless> {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: descriptors,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        // SAFETY: a valid device and description.
+        let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc)? };
+        // SAFETY: plain queries.
+        let (cpu_start, stride) = unsafe {
+            (
+                heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+            )
+        };
+        let top_bytes = (TOP_ENTRIES * 4) as u64;
+        let block_bytes = (BLOCKS * BLOCK_PAGES * size_of::<Entry>()) as u64;
+        let remap_bytes = u64::from(REMAP_ENTRIES) * 4;
+        let (top, blocks, remap) = (Upload::new(device, top_bytes)?, Upload::new(device, block_bytes)?, Upload::new(device, remap_bytes)?);
+        // SAFETY: each index is inside its buffer.
+        unsafe {
+            for i in 0..TOP_ENTRIES {
+                top.write(i, NONE);
+            }
+            for i in 0..BLOCKS * BLOCK_PAGES {
+                blocks.write(i, Entry::UNMAPPED);
+            }
+            for i in 0..REMAP_ENTRIES as usize {
+                remap.write(i, NONE);
+            }
+        }
+        let b = Bindless {
+            device: device.clone(),
+            heap,
+            cpu_start,
+            stride,
+            state: Mutex::new(State {
+                ranges: {
+                    let mut r = Ranges::new(descriptors);
+                    r.alloc(FIRST_FREE);
+                    r
+                },
+                remap_ranges: Ranges::new(REMAP_ENTRIES),
+                tables: Tables::default(),
+                samplers: Tables::default(),
+                directory: Directory::new(BLOCKS),
+            }),
+            _charges: [
+                charge(Owner::TitleGraphics, Domain::Ram, top_bytes + block_bytes + remap_bytes),
+                charge(Owner::TitleGraphics, Domain::Vram, u64::from(descriptors) * stride as u64),
+            ],
+            top,
+            blocks,
+            remap,
+        };
+        b.structured(TOP, &b.top.buffer, TOP_ENTRIES as u32, 4);
+        b.structured(DIRECTORY, &b.blocks.buffer, (BLOCKS * BLOCK_PAGES) as u32, size_of::<Entry>() as u32);
+        b.structured(REMAP, &b.remap.buffer, REMAP_ENTRIES, 4);
+        Ok(b)
+    }
+
+    pub fn cpu_handle(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu_start + index as usize * self.stride }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn structured(&self, index: u32, buffer: &ID3D12Resource, count: u32, stride: u32) {
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: count,
+                    StructureByteStride: stride,
+                    Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                },
+            },
+        };
+        // SAFETY: a valid buffer and view; the handle is inside our heap.
+        unsafe { self.device.CreateShaderResourceView(buffer, Some(&desc), self.cpu_handle(index)) };
+    }
+
+    /// Gives a shader-visible console heap of `count` descriptors at `start` its host range (or,
+    /// for a sampler heap, its remap range); `None` when the space is used up.
+    pub fn add_heap(&self, start: u64, count: u32, stride: u32, sampler: bool) -> Option<u32> {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut s = self.lock();
+        let base = if sampler { s.remap_ranges.alloc(count)? } else { s.ranges.alloc(count)? };
+        let table = Table { bytes: u64::from(count) * u64::from(stride), stride, base };
+        if sampler {
+            s.samplers.insert(start, table)
+        } else {
+            s.tables.insert(start, table)
+        }
+        Some(base)
+    }
+
+    pub fn remove_heap(&self, start: u64, sampler: bool) {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut s = self.lock();
+        let Some(t) = (if sampler { s.samplers.remove(start) } else { s.tables.remove(start) }) else { return };
+        let count = (t.bytes / u64::from(t.stride)) as u32;
+        if sampler {
+            s.remap_ranges.free(t.base, count);
+            for i in t.base..t.base + count {
+                // SAFETY: inside the remap.
+                unsafe { self.remap.write(i as usize, NONE) };
+            }
+        } else {
+            s.ranges.free(t.base, count);
+        }
+    }
+
+    /// The host index of the CBV/SRV/UAV descriptor at `address`, or `UNRESOLVED`.
+    pub fn resolve(&self, address: u64) -> u32 {
+        self.lock().tables.resolve(address)
+    }
+
+    /// The remap index of the sampler at `address`, or `UNRESOLVED`.
+    pub fn resolve_sampler(&self, address: u64) -> u32 {
+        self.lock().samplers.resolve(address)
+    }
+
+    /// Makes `bytes` of `host` reachable by address from `address` on: raw views over it, at most
+    /// 4 GiB each, and its pages in the directory. `writable` adds the views shaders write
+    /// through. The range must be [`Bindless::reachable`] and inside `host`: the host removes its
+    /// device for a view past a buffer's end. `None`, with nothing left mapped, when the heap or
+    /// the directory is full.
+    pub fn map_buffer(&self, host: &ID3D12Resource, address: u64, bytes: u64, writable: bool) -> Option<Bound> {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        debug_assert!(Self::reachable(address, bytes));
+        // SAFETY: a plain query on a live resource.
+        debug_assert!(bytes <= unsafe { host.GetDesc() }.Width, "a view past the buffer's end");
+        let mut s = self.lock();
+        let mut bound = Bound { address, bytes, views: Vec::new() };
+        let mut at = 0;
+        while at < bytes {
+            let len = (bytes - at).min(VIEW_BYTES);
+            let Some(srv) = s.ranges.alloc(2) else {
+                drop(s);
+                self.unmap(bound);
+                return None;
+            };
+            bound.views.push(srv);
+            let uav = if writable { srv + 1 } else { NONE };
+            self.raw_views(host, at, len, srv, writable);
+            let whole = s.directory.map(address + at, len, srv, uav, 0);
+            self.write_pages(&mut s, address + at, len);
+            if !whole {
+                eprintln!("xsemu-core: d3d12_xs: the GPU address directory is full; a buffer at {:#x} can't be made", address + at);
+                drop(s);
+                self.unmap(Bound { bytes: at + len, ..bound });
+                return None;
+            }
+            at += len;
+        }
+        Some(bound)
+    }
+
+    /// Whether a buffer at `address` can be in the directory: it starts on a 64 KiB page and holds
+    /// at least one dword.
+    pub fn reachable(address: u64, bytes: u64) -> bool {
+        address.is_multiple_of(PAGE) && bytes >= 4
+    }
+
+    pub fn unmap(&self, bound: Bound) {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut s = self.lock();
+        for i in s.directory.unmap(bound.address, bound.bytes) {
+            // SAFETY: inside the blocks buffer.
+            unsafe { self.blocks.write(i, Entry::UNMAPPED) };
+        }
+        self.write_pages(&mut s, bound.address, bound.bytes);
+        for v in bound.views {
+            s.ranges.free(v, 2);
+        }
+    }
+
+    fn raw_views(&self, host: &ID3D12Resource, first: u64, bytes: u64, srv: u32, writable: bool) {
+        let elements = (bytes / 4) as u32;
+        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: first / 4,
+                    NumElements: elements,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: a valid buffer and view inside it; the handle is inside our heap.
+        unsafe { self.device.CreateShaderResourceView(host, Some(&srv_desc), self.cpu_handle(srv)) };
+        if writable {
+            let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: first / 4,
+                        NumElements: elements,
+                        StructureByteStride: 0,
+                        CounterOffsetInBytes: 0,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    },
+                },
+            };
+            // SAFETY: as above, on a buffer that allows unordered access.
+            unsafe { self.device.CreateUnorderedAccessView(host, None, Some(&uav_desc), self.cpu_handle(srv + 1)) };
+        }
+    }
+
+    /// Copies the entries of `[address, address + bytes)` (and the top level, if it changed) to
+    /// the buffers the GPU reads.
+    fn write_pages(&self, s: &mut State, address: u64, bytes: u64) {
+        if s.directory.take_top_dirty() {
+            for (i, b) in s.directory.top.iter().enumerate() {
+                // SAFETY: inside the top buffer.
+                unsafe { self.top.write(i, *b) };
+            }
+        }
+        let mut page = address & !(PAGE - 1);
+        while page < address + bytes {
+            if let Some(i) = s.directory.slot(page) {
+                // SAFETY: inside the blocks buffer: the directory never hands out more than BLOCKS blocks.
+                unsafe { self.blocks.write(i, s.directory.lookup(page)) };
+            }
+            page += PAGE;
+        }
+    }
+
+    /// The directory entry a shader would read for `address`.
+    pub fn lookup(&self, address: u64) -> Entry {
+        self.lock().directory.lookup(address)
+    }
+
+    /// The entry the GPU's copy holds for `address`, read back from the buffers it reads.
+    #[cfg(test)]
+    pub fn gpu_entry(&self, address: u64) -> Entry {
+        let (top, page) = super::bindless::split(address);
+        // SAFETY: inside the mapped buffers.
+        unsafe {
+            let b = self.top.at.cast::<u32>().add(top).read_unaligned();
+            if b == NONE {
+                return Entry::UNMAPPED;
+            }
+            self.blocks.at.cast::<Entry>().add(b as usize * BLOCK_PAGES + page).read_unaligned()
+        }
+    }
+}
