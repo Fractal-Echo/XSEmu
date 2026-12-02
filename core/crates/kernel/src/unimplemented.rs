@@ -133,6 +133,11 @@ static LOGGED: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 /// Counts a call to `name` that returned `failure`, logging its first call and each power of ten.
 pub fn record(name: &str, failure: Failure) {
+    count(name, || format!("title called {name}, which the Core doesn't implement; it got {}", failure.describe()));
+}
+
+/// Counts `name`, logging `first` on its first time and the count at each power of ten.
+fn count(name: &str, first: impl FnOnce() -> String) {
     let n = {
         let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
         match logged.iter_mut().find(|(n, _)| n == name) {
@@ -147,7 +152,7 @@ pub fn record(name: &str, failure: Failure) {
         }
     };
     if n == 1 {
-        eprintln!("xsemu-core: trap log: title called {name}, which the Core doesn't implement; it got {}", failure.describe());
+        eprintln!("xsemu-core: trap log: {}", first());
     } else if is_power_of_ten(n) {
         eprintln!("xsemu-core: trap log: {name} x{n}");
     }
@@ -191,7 +196,7 @@ mod breakpoints {
     };
     use windows::core::PCWSTR;
 
-    use super::{Failure, record};
+    use super::count;
 
     const CONTINUE_EXECUTION: i32 = -1;
     const CONTINUE_SEARCH: i32 = 0;
@@ -223,7 +228,8 @@ mod breakpoints {
         if record_.ExceptionCode != EXCEPTION_BREAKPOINT || in_host_module(at) || unsafe { *(at as *const u8) } != 0xCC {
             return CONTINUE_SEARCH;
         }
-        record(&format!("title breakpoint at {at:#x}"), Failure::Zero);
+        let name = format!("title breakpoint at {at:#x}");
+        count(&name, || format!("{name}, stepped over"));
         context.Rip = at + 1;
         CONTINUE_EXECUTION
     }
@@ -263,5 +269,38 @@ mod tests {
     fn the_setting_stops_by_default() {
         assert_eq!(Mode::from_choice(0), Mode::Stop);
         assert_eq!(Mode::from_choice(1), Mode::Log);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use windows::Win32::Foundation::GetLastError;
+    use xsemu_memory::{Protect, Region};
+    use xsemu_telemetry::Owner;
+
+    use super::*;
+
+    #[test]
+    fn a_logged_call_returns_its_family_failure_and_last_error() {
+        assert_eq!(log_hook(0, "xapu.dll!XApuTestCall"), 0x8000_4001);
+        assert_eq!(log_hook(0, "kernel32.dll!CreateProcessTestW"), 0);
+        // SAFETY: reads this thread's last error.
+        assert_eq!(unsafe { GetLastError() }.0, ERROR_CALL_NOT_IMPLEMENTED);
+        assert!(logged().iter().any(|(n, c)| n == "xapu.dll!XApuTestCall" && *c == 1));
+    }
+
+    #[test]
+    fn a_title_breakpoint_is_stepped_over() {
+        breakpoints::step_over();
+        let mut code = Region::reserve(None, 0x1_0000, Owner::TitleImage).unwrap();
+        code.commit(0, 0x1000, Protect::ReadWrite).unwrap();
+        // SAFETY: committed and writable; `int3`, `mov eax, 7`, `ret`.
+        unsafe { code.bytes_mut()[..7].copy_from_slice(&[0xCC, 0xB8, 7, 0, 0, 0, 0xC3]) };
+        code.protect(0, 0x1000, Protect::ExecuteRead).unwrap();
+        // SAFETY: the code just written, which returns normally once its breakpoint is stepped over.
+        let f: extern "system" fn() -> u32 = unsafe { std::mem::transmute(code.base() as usize) };
+        assert_eq!(f(), 7);
+        let at = format!("title breakpoint at {:#x}", code.base());
+        assert!(logged().iter().any(|(n, _)| *n == at));
     }
 }
