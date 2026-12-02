@@ -173,6 +173,7 @@ fn a_64_lane_program_runs_as_two_halves() {
     let t = translate(&p).unwrap();
     check("wave64-halves", &t);
     let code = assemble(vec![
+        sop1(SMovB64, ExecLo, Int(-1)),
         Label("loop"),
         vop(VCmpGtU32, ValuEnc::Vopc, 0, &[Int(16), Vgpr(0)]),
         vop(VAddNcU32, ValuEnc::Vop2, 0, &[Int(1), Vgpr(0)]),

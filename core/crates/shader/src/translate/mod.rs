@@ -340,7 +340,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             }
             Cond::Vccz | Cond::Vccnz | Cond::Execz | Cond::Execnz => {
                 let slot = if matches!(cond, Cond::Vccz | Cond::Vccnz) { VCC } else { EXEC };
-                let v = self.whole_mask(slot);
+                let v = self.own_mask(slot);
                 let pred = if matches!(cond, Cond::Vccz | Cond::Execz) { Pred::IEq } else { Pred::INe };
                 self.b.cmp(pred, v, zero)
             }
@@ -419,16 +419,6 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 self.b.select(h, hi, lo)
             }
         }
-    }
-
-    /// The lane mask at `slot` with its halves or'd, for testing whether it is empty.
-    fn whole_mask(&mut self, slot: Slot) -> Value {
-        let lo = self.get(slot);
-        if self.half.is_none() {
-            return lo;
-        }
-        let hi = self.get(slot + 1);
-        self.b.bin(BinOp::Or, lo, hi)
     }
 
     /// Writes this host wave's ballot as the lane mask at `slot`, the other half's bits zero.
@@ -547,7 +537,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 self.zext(scc, self.t.i32)
             }
             Operand::Vccz | Operand::Execz => {
-                let v = self.whole_mask(if o == Operand::Vccz { VCC } else { EXEC });
+                let v = self.own_mask(if o == Operand::Vccz { VCC } else { EXEC });
                 let zero = self.i32(0);
                 let z = self.b.cmp(Pred::IEq, v, zero);
                 self.zext(z, self.t.i32)
