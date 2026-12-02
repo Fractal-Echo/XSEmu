@@ -1,19 +1,14 @@
 # XSEmu Launcher
 
-`XSEmuLauncher` is the desktop front end for **XSEmu Core**, the emulator bundled next to it: a game
-library, the shader warm-up, settings, and the in-game window. It is a Qt 6 Widgets app in C++17.
+`XSEmuLauncher` is the desktop app of XSEmu: a game library, runner installs and updates, saves,
+settings, and the in-game window. It is a Qt 6 Widgets app in C++17.
 
-Two Cores ship beside it, and a game runs with one of them (its own choice, else the Core the bundle
-carries):
-
-- **XSEmu Core** — `core\XSEmuCore.exe`, built from [`core/`](../UPSTREAM.md#the-xsemu-core) (the
-  VIctory-NVIDIA tree at its pinned tag). It runs as a program of its own: the launcher starts it with
-  its own command line (`play <game> --series-s`, the paths in `VICTORY_*`), and docks its bar beside
-  its window. The game's window and its input belong to that program.
-- **XSEmu Core (legacy)** — `core\XSEmu.exe`, the XCL-based emulator in [`crates/xcl`](../crates/).
-  It is the Core the launcher has always run: it speaks the pipe and the protocol in
-  [docs/launcher-protocol.md](../docs/launcher-protocol.md), and the game runs in the launcher's own
-  view.
+Games run with **runners**: community programs the launcher installs on request, each pinned to a
+release or commit (`src/core/Runner.cpp`), plus custom runners a player adds. A game runs with its
+own choice in **Runs with**, else the default runner, else the first installed runner. With none
+installed, Play asks the player to pick one on the Runners page. No XSEmu Core ships while the new one
+is rebuilt from scratch in `core/`; a choice saved for a Core by 0.3.0 is passed over, not deleted,
+and the old Cores' save folders stay on the Saves page as transfer sources.
 
 Only one emulator process tree runs at a time: one game or one warm-up.
 
@@ -33,16 +28,12 @@ cmake --build build
 cmake --install build --prefix dist   # runs windeployqt into dist/bin
 ```
 
-A release puts both Cores in the launcher's own folder: `<launcher dir>\core\XSEmuCore.exe` (the
-XSEmu Core built from `core/`) and `<launcher dir>\core\XSEmu.exe` (the legacy Core), with the shader
-compiler the legacy one loads (`dxcompiler.dll`, `dxil.dll`) beside them, and the launcher finds them
-there.
-The legacy Core is found where it always was. For a build from source, put `XSEmu.exe` in `core\`
-next to `XSEmuLauncher.exe`, or leave it beside the launcher, or set its path in Settings: the
-launcher looks for `core\XSEmu.exe` first, then `XSEmu.exe` next to itself, and a path chosen in
-Settings or `XSEMU_EMULATOR` wins over both. The XSEmu Core is always `core\XSEmuCore.exe` beside
-the launcher, and a bundle that has that file runs games with it unless a game picks the legacy Core
-(UPSTREAM.md, "The XSEmu Core").
+A release ships the launcher alone: games run with runners, which the Runners page installs into
+`%LOCALAPPDATA%\XSEmu\runners` (or a folder you choose). No Core ships while the new XSEmu Core is
+rebuilt in `core/`. The launcher still speaks its protocol (`docs/launcher-protocol.md`): setting
+`XSEMU_EMULATOR` to a program that speaks it adds that program to the runner list as
+"XSEmu Core (development)", embedded in the launcher's window. That is how the launcher's tests run
+`fake-xsemu`, and how a Core in development is tried; players never see it.
 
 Linux (Ubuntu 24.04, development only):
 
@@ -73,12 +64,11 @@ The settings file is `settings.ini` in the app's local data folder. Set `XSEMU_L
 use another folder. The launcher reads emulator data from `%LOCALAPPDATA%\XCL` (`XCL_DATA_ROOT`
 overrides it) and the shader cache from `%LOCALAPPDATA%\xcl\dxil` (`XCL_DXIL_CACHE`).
 
-The launcher needs no wrapper script: it finds the bundled Core in `core\`, or `XSEmu.exe` next to
-itself, or the one chosen in Settings, About (or from the missing-emulator dialog); `XSEMU_EMULATOR`
-still wins over all of them. The `XCL_*` switches XSEmu Core runs with are the run profile in Settings.
+A protocol Core is offered only while `XSEMU_EMULATOR` names its program (see Build). The `XCL_*`
+switches it runs with are the run profile in Settings.
 
-On Linux the launcher looks for `core/fake-xsemu`, else `fake-xsemu` next to itself, instead of
-`XSEmu.exe`. Choose its
+`fake-xsemu` (`tools/fake-xsemu`) stands in for a protocol Core in tests and the screenshot lever.
+Choose its
 behaviour with `FAKE_XSEMU_SCENARIO`: `ok`, `crash`, `device_removed`, `files_missing`,
 `slow_boot`, `warmup_fail`, `warmup_partial`, `warmup_ram_floor` or `warmup_refuse`. `FAKE_XSEMU_TICK_MS` sets
 its speed, and `FAKE_XSEMU_ENV_DUMP` names a folder where it writes the `XCL_*` environment of each

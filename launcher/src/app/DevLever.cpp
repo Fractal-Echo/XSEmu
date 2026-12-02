@@ -697,6 +697,16 @@ bool DevLever::prepare(const Options& o, QString* error)
                    R"("mandy": {"keep": true}, "victory-lite": {"keep": true}, "whiplash-amd": {"keep": true}, "whiplash-nvidia": {"keep": true}})");
     feed.close();
     qputenv("XSEMU_RUNNER_FEED", feed.fileName().toUtf8());
+    // the in-game states embed a protocol Core, which is a runner only while XSEMU_EMULATOR names it:
+    // fake-xsemu plays it (set before the runner list is first read)
+    if (o.state.startsWith(QLatin1String("in-game")) && qEnvironmentVariableIsEmpty("XSEMU_EMULATOR")) {
+#ifdef Q_OS_WIN
+        const QString fake = QStringLiteral("fake-xsemu.exe");
+#else
+        const QString fake = QStringLiteral("fake-xsemu");
+#endif
+        qputenv("XSEMU_EMULATOR", QDir(QCoreApplication::applicationDirPath()).filePath(fake).toUtf8());
+    }
     // the state stands in for a Windows 10 PC without Microsoft's D3D12 runtime, so its cards show the
     // gate line they show there (the host here is Linux, where the line is never needed)
     if (o.state == QLatin1String("runners-mandy-victory-lite"))
@@ -1233,6 +1243,7 @@ void DevLever::apply(const Options& o, Services& s, MainWindow& w)
     if (!s.shaderCache.hasSnapshot() || !s.hardware.ready())
         loop.exec();
     if (st.startsWith(QLatin1String("in-game"))) {
+        s.settings.setGameOverride(signal.titleId(), QStringLiteral("runner"), QString::fromLatin1(Runners::kProtocolCore));
         playForReal(o, s, w, signal);
         return;
     }

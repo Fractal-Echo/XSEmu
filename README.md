@@ -2,22 +2,21 @@
 
 # XSEmu
 
-**A Windows launcher for Xbox Series X|S (GDK) games, with XSEmu Core included.**
+**A Windows launcher for Xbox Series X|S (GDK) games and the runners that play them.**
 
 **[Download XSEmu Launcher](https://github.com/zortos293/XSEmu/releases)**
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 [![Launcher: Qt 6](https://img.shields.io/badge/launcher-Qt%206-41CD52?logo=qt)](launcher/README.md)
-[![Core: Rust](https://img.shields.io/badge/core-Rust-orange?logo=rust)](Cargo.toml)
 [![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-0078D6)](#requirements)
 [![Status: experimental](https://img.shields.io/badge/status-experimental-red)](#status)
 
 </div>
 
-XSEmu Launcher is the desktop app and the usual way to use XSEmu. Add your game
-folders, browse your library, and pick which runner to use for each game. The
-launcher installs supported community runners on request, shows which ones offer
-shader warm-up, and manages updates for the launcher and Core separately.
+XSEmu Launcher is the desktop app. Add your game folders, browse your library, and pick which
+runner plays each game. The launcher installs community runners on request, each pinned to a
+release or commit and checked against its SHA-256, shows which ones offer a shader pre-cache, moves
+saves between them, and updates itself.
 
 ![XSEmu Launcher Library page with the Jump back in banner and the game grid](assets/readme/launcher-library.png)
 
@@ -28,310 +27,67 @@ shader warm-up, and manages updates for the launcher and Core separately.
 
 </details>
 
-**XSEmu Core** is the bundled runner. It uses [XCL](https://github.com/ivall/xcl)
-to run a game's x64 code on your PC and supply the console libraries that Windows
-doesn't have. It runs as a separate process from the launcher and can also be
-used from the command line. It does not emulate the console's CPU or hardware.
+**XSEmu Core** is being rebuilt from scratch as a general Xbox Series → Windows translation layer.
+Until it lands, no Core ships and every game runs with a runner. The earlier Cores (the XCL-based one
+in `crates/` and the VIctory-NVIDIA import in `core/`) were removed on 2026-12-02; git history keeps
+them (`987651c` is the last commit with both).
 
 ## Get started
 
 1. Download and extract `XSEmuLauncher-windows.zip` from
    [Releases](https://github.com/zortos293/XSEmu/releases).
-2. Open `XSEmuLauncher/bin/XSEmuLauncher.exe`. The bundle already contains
-   `bin/core/XSEmu.exe`, so you don't need to download Core separately.
-3. Add a folder with an unpacked game you own, then launch it from **Library**.
-   Use **Runners** to see other available builds.
+2. Open `XSEmuLauncher/bin/XSEmuLauncher.exe`.
+3. Add a folder with an unpacked game you own. Quick Start recommends a runner for your GPU; install
+   it, then launch the game from **Library**. **Runners** lists the others.
 
-## Contents
-
-- [Get started](#get-started)
-- [Status](#status)
-- [How it works](#how-it-works)
-- [Shader pipeline](#shader-pipeline)
-- [Requirements](#requirements)
-- [Build and test](#build-and-test)
-- [Usage](#usage)
-- [Repository layout](#repository-layout)
-- [Upstream and licence](#upstream-and-licence)
-- [Legal](#legal)
+Coming from 0.3.0: a game that was set to XSEmu Core now runs with your default runner, or the first
+runner you have installed; with none installed, Play asks you to pick one. Your settings stay as
+they were, and the old Cores' saves show on **Saves**, ready to transfer to a runner.
 
 ## Status
 
-XSEmu is experimental research software. Expect crashes, missing features and
-rendering errors. This repository makes no compatibility claims for any title.
-The [upstream README](UPSTREAM.md) records the results that XCL reported; those
-are XCL's results, not XSEmu's.
-
-## How it works
-
-XSEmu Core's `run` command maps the title's executable and DLLs into its own process and runs
-them on the host CPU. Each import goes to an XCL replacement, the title's own
-DLL, the Windows DLL of the same name, or a logged stub. Graphics calls go
-through a D3D12.X layer that creates real PC D3D12 objects.
-
-```mermaid
-flowchart TB
-    run["XSEmu run"] --> loader["PE loader<br/>loader.rs, pe.rs, tls.rs"]
-    loader -->|maps and starts| title["Title EXE and DLLs<br/>native x64 code"]
-    title -->|imports| resolver{"Resolver"}
-    resolver -->|console library| hle["HLE replacements<br/>kernelx, XGameRuntime,<br/>GameInput, XAudio2"]
-    resolver -->|title DLL| gamedll["Title's own DLLs"]
-    resolver -->|same name| windll["Windows DLLs"]
-    resolver -->|not found| stub["Logged stub"]
-    title -->|"console paths G:, GAME:, S:, T:"| vfs["VFS<br/>vfs.rs, vfs_hooks.rs"]
-    vfs -->|reads| gamefolder[("Game folder<br/>read only")]
-    vfs -->|writes| datafolder[("Title data folder<br/>overlay, saves, logs")]
-    title -->|"xcrdapi.dll"| dstorage["DirectStorage<br/>hle/dstorage.rs"]
-    dstorage -->|reads through| vfs
-    dstorage -->|"zlib, then BCPack<br/>(xcl-bcpack)"| memory[("Title memory")]
-    title -->|"d3d12_xs.dll"| d3d12x["D3D12.X layer<br/>hle/d3d12x"]
-    d3d12x -->|console shaders| recomp["Shader recompiler<br/>gpu/recomp"]
-    recomp -->|DXIL| d3d12x
-    d3d12x -->|"devices, resources,<br/>command lists, PresentX"| pcd3d12["PC D3D12 and driver"]
-    pcd3d12 --> gpu["GPU"]
-```
-
-- **PE loader and runtime shims.** The loader handles relocations, imports,
-  delay-loads, TLS callbacks and exception tables. Console libraries such as
-  `kernelx`, XGameRuntime, GameInput and XAudio2 are implemented in
-  `crates/xcl/src/hle`. Functions that behave the same as on Windows go to the
-  real Windows export.
-- **D3D12.X to D3D12.** The console's `d3d12_xs.dll` is replaced by real PC
-  D3D12 objects. Console-only device slots, descriptor heaps, command lists and
-  `PresentX` are translated to PC D3D12. GFX10 tiled textures are converted to
-  PC layouts.
-- **DirectStorage.** The console's `xcrdapi.dll` reads files through the VFS and
-  decompresses zlib and BCPack data into title memory. BCPack needs a table file
-  that is not part of this repository.
-- **Virtual file system.** Console paths map to the game folder. The game folder
-  is only read: writes, saves and logs go to a per-title data folder.
-
-## Shader pipeline
-
-Console shaders ship as RDNA2 machine code with no usable DXIL. The recompiler
-translates each program (vertex, pixel, compute, geometry and mesh/NGG stages)
-to HLSL, and a compiler turns that HLSL into DXIL. Three disk caches keep the
-work between runs, and a manifest records every pipeline the title made so that
-`XSEmu warm-up` can rebuild them before the next run.
-
-```mermaid
-flowchart TB
-    shader["Console shader<br/>RDNA2 code"] --> translated{"Translated<br/>cache"}
-    translated -->|hit| dxil["DXIL"]
-    translated -->|miss| recomp["Recompiler<br/>gpu/recomp"]
-    recomp --> hlsl["HLSL"]
-    hlsl --> dxilcache{"DXIL<br/>cache"}
-    dxilcache -->|hit| dxil
-    dxilcache -->|miss| backend{"Shader<br/>backend"}
-    backend -->|"hlsl (default)"| dxc["DXC<br/>dxcompiler.dll"]
-    backend -->|dxil| direct["Direct DXIL backend<br/>crates/xcl-dxil"]
-    direct -->|"unsupported or error"| dxc
-    direct --> dxil
-    dxc --> dxil
-    dxil --> blobcache{"Driver blob<br/>cache"}
-    blobcache -->|hit| pso["Pipeline state"]
-    blobcache -->|miss| driver["Driver compile"]
-    driver --> pso
-    driver -.->|"kept if it took 250 ms or more"| blobcache
-    pso --> manifest[("Pipeline manifest")]
-    manifest -.->|"replayed by XSEmu warm-up"| shader
-```
-
-- The **translated cache** holds the DXIL of each console program, keyed by the
-  program's bytes, its stage, a hash of the translator sources and the DXC
-  toolchain. The **DXIL cache** is keyed by the HLSL, the XCL version, the
-  compiler identity and the shader profile. A change to the translator or to the
-  DXC DLLs gives new keys, so stale entries are not used.
-  `XCL_TRANSLATED_CACHE=0` turns off the translated cache.
-- The direct DXIL backend compiles only the HLSL dialect that the recompiler
-  emits. Anything outside it goes to DXC. DXC and the direct backend never share
-  a cache entry.
-- The **driver blob cache** lives in `<DXIL cache>\driver\` and is keyed by
-  the DXIL hash and flags. A blob is kept when its driver compile took 250 ms
-  or more. The driver refuses a blob from another driver, adapter or root
-  signature, and XCL then compiles the program again. `XCL_PSO_DISK_CACHE=0` turns it off.
-- The **pipeline manifest** lives in `<DXIL cache>\pipelines\`. It keeps the console shaders
-  and the pipeline description, not the translation, so a warm-up after a
-  translator change builds every pipeline from the new translation.
-  `XCL_PSO_MANIFEST=0` turns it off.
-- On GPUs that run only 32-lane waves, console wave64 programs run as two
-  32-lane halves ([details](docs/wave64-on-wave32.md)).
-
-### Non-blocking pipeline creation
-
-A title creates thousands of pipelines while it loads, and a DXC compile takes
-from 0.2 s to several seconds. So when a pipeline's DXIL is not cached yet, the
-title gets a stand-in pipeline at once and the real one is built on a
-background worker (`hle/d3d12x/pso_async.rs`):
-
-```mermaid
-sequenceDiagram
-    participant T as Title
-    participant X as D3D12.X layer
-    participant W as Background worker
-    participant D as PC D3D12 driver
-    T->>X: Create pipeline state
-    X-->>T: Stand-in pipeline, returned at once
-    X->>W: Queue the real build
-    W->>W: Translate to HLSL, compile to DXIL
-    W->>D: Create pipeline state
-    alt Title binds before the build is done
-        T->>X: Bind pipeline
-        Note over X: The bind waits, and the build<br/>goes ahead of the others.<br/>Graphics: after the backstop or frame<br/>budget, draws are skipped until it is built.<br/>Compute: the bind keeps waiting.
-    end
-    D-->>W: Real pipeline
-    W-->>X: Real pipeline replaces the stand-in
-    T->>X: Bind pipeline
-    X->>D: Bind the real pipeline
-```
-
-A graphics bind waits at most `XCL_BIND_BACKSTOP_MS` (3000 ms by default). It
-doesn't wait at all once the thread's binds have waited
-`XCL_FRAME_STALL_BUDGET_MS` (1000 ms by default) since the last present. After
-that, draws with the pipeline are skipped until it is built. By default a
-compute bind keeps waiting, because a skipped dispatch could leave the title's
-state wrong.
-`XCL_ASYNC_PSO=0` builds every pipeline inside the create call instead.
+XSEmu is experimental software. Runners are third-party programs with their own compatibility and
+their own bugs; this repository makes no compatibility claims for any title.
 
 ## Requirements
 
-XSEmu Launcher runs on Windows 10 or 11, x64. The bundled XSEmu Core needs:
-
-- A D3D12 GPU with Shader Model 6.6 and mesh shaders. Without mesh shaders, the
-  title's geometry and NGG programs are not drawn. On Windows 10, the inbox
-  `D3D12Core.dll` stops at SM 6.5: put the D3D12 Agility SDK in `D3D12\` next
-  to `XSEmu.exe`, in `%LOCALAPPDATA%\XCL\D3D12\`, or in `%XCL_D3D12_DIR%`.
-- DXC (`dxcompiler.dll` and `dxil.dll`) from the Windows SDK. XCL looks in
-  `Windows Kits\10\bin\<version>\x64`, next to `XSEmu.exe`, and in
-  `%XCL_DXC_DIR%`. Version 1.8 or newer is recommended.
-- Gaming Services, which provides `System32\xgameruntime.dll`. Without it,
-  dialogs, text entry, invites and game streaming are missing.
-- To build: the Rust MSVC toolchain (`stable-x86_64-pc-windows-msvc`; CI uses
-  1.99.0) and the Visual Studio C++ build tools.
-- An unpacked copy of a title that you own. See [Legal](#legal).
+XSEmu Launcher runs on Windows 10 or 11, x64. Each runner lists its own needs on its card (GPU
+vendor, VRAM, the Direct3D 12 runtime on Windows 10). Runners that build from source need the
+toolchains the Runners page names (Git, Rust, the Visual Studio C++ build tools); the launcher can
+install them. You also need an unpacked copy of a title that you own. See [Legal](#legal).
 
 ## Build and test
 
-See the [launcher build and test guide](launcher/README.md#build) for the Qt
-desktop app. To build and test XSEmu Core:
-
-```powershell
-cargo build --release --locked --workspace      # target\release\xcl.exe (packaged as XSEmu.exe)
-.\scripts\test.ps1                               # cargo build + cargo test --workspace
-```
-
-The test suite builds and runs its own synthetic test title
-(`tests/testtitle`, `tests/testgamedll`). GPU tests need a physical D3D12
-adapter. When the adapter cannot run a test, the test prints
-`SKIPPED <test>: <reason>` and passes. Tests that read real title data are
-opt-in through `XCL_SAMPLE_*` variables and are skipped when those variables
-are not set.
-
-The direct DXIL backend is a separate workspace with no dependencies and no
-Windows code, so you can also build and test it on Linux:
+See the [launcher guide](launcher/README.md#build). In short, on Linux:
 
 ```sh
-cargo test --manifest-path crates/xcl-dxil/Cargo.toml
+cmake -S launcher -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build
+cd build && QT_QPA_PLATFORM=offscreen ctest --output-on-failure
+python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
 
-## Usage
-
-For the desktop app, see [Get started](#get-started). The commands below use
-XSEmu Core directly. Releases include it as `XSEmu.exe`; a Cargo build produces
-`xcl.exe`. Run it with `--help` for the full command list.
-
-```powershell
-XSEmu run <game folder | game.exe> [-- game arguments]   # run a title
-XSEmu inspect <file.exe | file.dll> [--json]              # imports and how XCL resolves each
-XSEmu disasm <file> [--hex] [--fssm FILE]                 # disassemble RDNA2 and console shader containers
-XSEmu shaders <file | folder | package.rpf> [--top N] [--recomp] [--compile N]
-XSEmu shaders <file | folder | package.rpf> --precompile [--pipelines]
-XSEmu rpf <package.rpf> [--find NAME] [--extract NAME --out DIR]
-XSEmu warm-up [--full]
-XSEmu warm-up --mesh-only [--recent-used N]
-XSEmu warm-up --giants-only --floor-mb N
-XSEmu --version
-```
-
-| Command | What it does |
-|---|---|
-| `shaders --precompile` | Translates every VS, PS, MS and CS program in a shader package and compiles it into the DXIL cache, so a title does not wait for DXC on first use. Cached programs are skipped. `--pipelines` also creates each compute pipeline on the GPU, so the driver caches its own compile. |
-| `warm-up` | Rebuilds the pipelines in the manifest, so the driver compiles less while a title loads. It stops after 20 minutes (`XCL_WARMUP_BUDGET_S`), leaves out programs over 1 MB of DXIL, and leaves out pipelines that none of the last 3 runs made. |
-| `warm-up --full` | Builds everything, with no time limit, and resumes where an earlier `--full` pass stopped. |
-| `warm-up --mesh-only` | Builds only the missing driver blobs for mesh pipelines. |
-| `warm-up --giants-only --floor-mb N` | Builds the large compute programs one at a time and keeps N MB of RAM free (N must be 1024 or more). |
-
-`warm-up` refuses to start while another `XSEmu.exe` (or an older `xcl.exe`) is running. Run one XCL
-process tree at a time.
-
-### Title data and configuration
-
-Each title gets a data folder at `%LOCALAPPDATA%\XCL\<title>\` (or
-`%XCL_DATA_ROOT%\<title>\`). It holds `xcl.toml`, the write overlay, saves,
-the title's `S:\` and `T:\` storage, caches, `logs\xcl.log` and
-`logs\report.json`. The report lists called stubs, unknown D3D12.X slots,
-shader statistics and the crash, if there was one.
-
-In `xcl.toml`, `device_type = "lockhart"` makes the title see a Series S; the
-default, `"anaconda"`, is a Series X.
-
-<details>
-<summary><strong>Environment variables</strong></summary>
-
-| Variable | Effect |
-|---|---|
-| `XCL_DATA_ROOT` | Root folder for per-title data, instead of `%LOCALAPPDATA%\XCL`. |
-| `XCL_DXC_DIR` | Folder that holds `dxcompiler.dll` and `dxil.dll`. |
-| `XCL_D3D12_DIR` | Folder that holds the D3D12 Agility SDK. |
-| `XCL_ADAPTER` | GPU to use, by index (`1`) or by name (`radeon`). |
-| `XCL_SHADER_BACKEND` | `hlsl` (default) compiles with DXC. `dxil` uses the direct DXIL backend, with DXC as the fallback. |
-| `XCL_DXIL_CACHE` | Folder of the DXIL cache, instead of `%LOCALAPPDATA%\xcl\dxil`. |
-| `XCL_TRANSLATED_CACHE=0` | Turns off the disk cache of translated shaders. |
-| `XCL_PSO_DISK_CACHE=0` | Turns off the driver blob cache. |
-| `XCL_PSO_MANIFEST=0` | Stops recording pipelines in the manifest. |
-| `XCL_ASYNC_PSO=0` | Builds every pipeline inside the create call, with no stand-in. |
-| `XCL_WARMUP_BUDGET_S` | Time limit in seconds for `XSEmu warm-up` without `--full`. |
-| `XCL_NETWORK=0` | Runs the title with no network, as on a console that is offline. Loopback still works. |
-| `XCL_STORE=offline-error` | Every store query fails with the GDK store network error. No licence is granted. |
-| `XCL_BCPACK_TABLES` | Path to the BCPack table file. The file is not part of this repository; without it, BCPack requests fail. |
-| `XCL_D3D12_DEBUG` | Turns on the D3D12 debug layer. |
-| `XCL_REQUIRE_GPU` | In tests, `wave64`, `mesh` or `wave64,mesh` makes skipped GPU tests fail. |
-
-The code reads many more `XCL_*` variables for tracing and diagnostics. See the
-source for those.
-
-</details>
+[AGENTS.md](AGENTS.md) maps the repository: what each folder is for and where its tests live.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| [`launcher/`](launcher/) | XSEmu Launcher, the Qt desktop app: game library, runner management, settings and updates. |
-| `crates/xcl` | XSEmu Core: translation layer, PE loader, VFS and runtime CLI. |
-| `crates/xcl/src/hle` | Console library replacements: `kernelx`, `xgameruntime`, `d3d12x` (D3D12.X), `dstorage`, `xaudio2`, `xma2`, `gameinput`, `bink` and others. |
-| `crates/xcl/src/gpu` | RDNA2 decoder, console shader containers, texture tiling and adapter selection. |
-| `crates/xcl/src/gpu/recomp` | RDNA2 to HLSL recompiler, DXC driver and pipeline building. |
-| `crates/xcl-dxil` | Direct DXIL backend, with the `xdxc` and `xdiff` tools. |
-| `crates/xcl-bcpack` | BCPack decoder. |
-| `tests/` | Synthetic test title, test DLL and test data. |
-| `scripts/` | Test scripts and the generators for the tables in `crates/xcl/src/gpu`. |
-| `docs/` | Design notes: [design spec](docs/specs/2026-11-20-xcl-design.md), [mesh shaders](docs/mesh-shaders.md), [wave64 on wave32](docs/wave64-on-wave32.md). |
-| `depth-uav-probe/` | Standalone D3D12 depth UAV probe. |
-
-`HANDOFF.md`, `CONTRIBUTING.md` and `UPSTREAM.md` come from upstream XCL.
+| [`launcher/`](launcher/) | XSEmu Launcher, the Qt desktop app: library, runners, saves, settings, updates. |
+| `core/` | Reserved for the new XSEmu Core (being rebuilt from scratch). |
+| [`docs/`](docs/) | The launcher protocol and the save formats. |
+| [`scripts/`](scripts/) | Release packaging, runner pinning, the PR check, the Whiplash mirror. |
+| [`tools/sgdb-proxy/`](tools/sgdb-proxy/) | The SteamGridDB proxy the launcher's cover art goes through. |
+| `assets/` | Logo and README images. |
 
 ## Upstream and licence
 
-XSEmu started from
-[XCL at `f311ca5`](https://github.com/ivall/xcl/tree/f311ca5b969ce2e7303495ccd12c1eed74668383)
-and merges general fixes from XCL's `main`. Credit for the loader, the runtime
-shims, the recompiler and the test suite goes to ivall and the XCL contributors.
-
-XSEmu is licensed under [GPL-3.0-or-later](LICENSE), the same as XCL, which moved
-from GPL-2.0-only to GPL-3.0-or-later in
-[`06f90c1`](https://github.com/xcl-dev/xcl/commit/06f90c1986f43698d0405eff3c2ab0af230e1ed9).
-Third-party sources and their licences are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
-Code ported from another project carries a provenance note in the file.
+XSEmu is licensed under [GPL-3.0-or-later](LICENSE). It started from
+[XCL](https://github.com/ivall/xcl) and later carried an import of VIctory-NVIDIA; both are gone from
+the tree now, and [UPSTREAM.md](UPSTREAM.md) says where they live in the history. Third-party sources
+and the runners the launcher fetches are listed with their licences in
+[THIRD_PARTY.md](THIRD_PARTY.md). Code ported from another project carries a provenance note in the
+file.
 
 ## Legal
 
@@ -342,5 +98,5 @@ trademark of Microsoft.
   binaries, keys, or dumps. Do not commit or share any of them.
 - Use XSEmu only with titles that you own and have unpacked yourself.
 - XSEmu does not decrypt packages and does not bypass DRM.
-- Title code runs natively on your PC, and the virtual file system is not a
-  security sandbox. Run only titles you trust.
+- Runners run title code natively on your PC and are not a security sandbox. Run only titles and
+  runners you trust.

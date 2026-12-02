@@ -1,213 +1,24 @@
-# XCL – Xbox Series X|S → Windows compatibility layer
+# Upstream
 
-[![Discord](https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white)](https://discord.gg/xcl)
-**Discord: <https://discord.gg/xcl>**
+XSEmu has no upstream in the tree today. It is the launcher (`launcher/`) and, once it lands, the new
+XSEmu Core, rebuilt from scratch in `core/` as a general Xbox Series → Windows translation layer.
 
-XCL runs Xbox Series X|S (GDK) game files on a Windows PC **without CPU emulation**: the game's
-x64 code runs natively and XCL stands in for the console libraries the PC does not have
-(`kernelx.dll`, XGameRuntime, `d3d12_xs.dll`, …) – in the spirit of Wine/Proton. The console's
-GPU code (RDNA2 machine code) is recompiled into PC shaders (HLSL → DXIL).
+Two earlier Cores came from other projects. Both were removed on 2026-12-02 (`Remove the VIctory-based
+core and the XCL core`); the history keeps them, and `987651c` is the last commit of `main` that has
+both:
 
-**Project state:** retail games run – Minecraft Preview and Unicorn Overlord are fully
-playable, Fortnite and XDefiant work as far as each game goes without its online services;
-see [Games](#games). The foundation is tested against real data from retail games
-(shader packs, texture archives, movies and the console DLLs they ship). Details, measurements and
-next steps:
-[`HANDOFF.md`](HANDOFF.md); design: [`docs/specs/2026-11-20-xcl-design.md`](docs/specs/2026-11-20-xcl-design.md).
-
-## Games
-
-| Game | Package (version) | State | What works | Limits |
-|---|---|---|---|---|
-| **Minecraft Preview** | `Microsoft.MinecraftBeta` 1.18.3064.0 | ✅ | fully playable | – |
-| **Unicorn Overlord** | `SEGAofAmericaInc.Pa253b0c1Y` 1.0.0.6 | ✅ | fully playable | – |
-| **Fortnite** | `436609B6.FortniteClient` 2.0.1461.7919 | ✅ | works fully, as far as the game allows without its online services | the game itself is online-only (multiplayer servers) |
-| **XDefiant** | `Ubisoft.XDefiant-Game` 1.0.0.186 | ✅ | works fully, as far as the game allows without its servers | the game's own servers have been shut down |
-
-## Highlights
-
-- **100 % of a retail game's shaders translate** – all 26 698 RDNA2 programs (26 503 records) of its shader pack
-  become HLSL; random samples compile to DXIL with 0 errors.
-- **The game's own console DLLs run on the PC** – its Bink 2 video codec decodes the game's
-  movies, its ray-tracing BVH builder builds acceleration structures on a PC GPU, the AMD FSR 4
-  console upscaler sets up and records its work, the GDK HTTP library initialises.
-- **Console textures decode exactly** – the GFX10 tiling and mip layout reproduce 909 of 912
-  textures of the game's texture archive byte for byte, its volume textures included.
-- **370+ automated tests**, including GPU tests that compare translated shaders against expected
-  results instruction by instruction.
-
-## What works
-
-✅ done and verified
-
-### Running the game's code
-
-| Feature | State | What it does | Verified by |
-|---|---|---|---|
-| **PE loader** | ✅ | relocations, imports by name / ordinal / delay-load, TLS callbacks, exception tables, game DLLs, data-driven import routing (HLE / Windows / stub) | the game's 16 console DLLs load with 0 unresolved imports |
-| **kernelx** | ✅ | title memory (budget from MicrosoftGame.Config, physical pages), threads on the PC's processors, modules, OS / console info | unit + end-to-end tests |
-| **Memory** | ✅ | title graphics memory shared by CPU and GPU without copies, up to 16 GB (4 GiB windows) | GPU tests: loads, stores and atomics across windows |
-| **File system** | ✅ | console paths (`GAME:`, `G:`, `D:` …) → the game folder; writes go to an overlay, the game folder is never modified; the console's drives: `S:\` (persistent local storage) and `T:\` (temp) in the title's data folder; free disk space answered for console paths | end-to-end: the test title's folder stays byte-identical; PLS and free space through the real call path |
-
-### System services
-
-| Feature | State | What it does | Verified by |
-|---|---|---|---|
-| **XGameRuntime** | ✅ | the GDK thunk protocol real titles use, laid out from a table of all 396 GDK runtime functions; offline XUser, XGameSave, persistent local storage, XPackage, XGame (title id), XSystem – the title sees an Xbox Series X / S; task queues, async, networking and dialogs through the PC's XGameRuntime | the game's libHttpClient initialises; users, saves and storage through the real call path; slot layout cross-checked against the game's own thunks |
-| **Input** | ✅ | GameInput: one gamepad – the PC's XInput controller, and keyboard and mouse as a gamepad (see [Controls](#controls)) | unit tests; an Xbox controller in Minecraft |
-| **Audio** | ✅ | XAudio2 → system XAudio2.9 (PCM / float voices; Opus 0x704F decoded via `MSOpusDecoder.dll`; XMA1 / XMA2 decoded in pure Rust) | unit + end-to-end tests |
-
-### Graphics
-
-| Feature | State | What it does | Verified by |
-|---|---|---|---|
-| **Shader recompiler** | ✅ | RDNA2 → HLSL → DXIL: VS, PS, CS, mesh (NGG), GS; atomics, LDS, scratch, images, samplers incl. static ones, wave ops, ray-tracing instructions; structured control flow; parallel DXC, disk cache | 26 698 / 26 698 programs of the retail pack; 0 DXC errors on random samples; per-instruction GPU tests |
-| **Pipelines** | ✅ | PSOs from console shaders: VS+PS, CS, MS+PS, VS+GS+PS; root signature with the shaders' static samplers; non-blocking creation – a pipeline whose shaders are not compiled yet gets a stand-in at once and is built in the background | GPU tests drawing the game's own VS / PS pairs, also built in the background |
-| **D3D12.X compute** | ✅ | console device slots, console descriptor heaps (T# / V# / S#), buffers at their console addresses, compute command lists recorded in the console format and replayed (tables, barriers, clears, copies) | the game's BVH builder and FSR 4 record and run through XCL |
-| **D3D12.X graphics** | ✅ | device, resources and heaps (also placed in title memory), pipelines; the title's graphics command lists – draws, indirect draws, graphics root arguments, barriers, copies, clears – and command lists recorded by console code, replayed; `PresentX` and frame pacing into an XCL window | Minecraft Preview plays its worlds (millions of draws, none skipped); Fortnite and XDefiant draw their screens |
-| **Textures** | ✅ | GFX10 tiling (all 14 2D swizzle modes, the 6 3D thick modes, linear), mip chains with mip tail, arrays, cubes and 3D textures → PC textures | 909 / 912 retail textures exact (the 3 volume LUTs decode smooth); GPU upload bit exact |
-| **Ray tracing** | ✅ | BLAS / TLAS built on the GPU by the game's own XboxBvhBuilder; RDNA2 BVH node format; BVH intersection instructions emulated in shaders | GPU traversal = brute force reference; the game's builder output checked on the GPU |
-| **Upscaling** | ✅ | the game's AMD FSR 4 console DLL creates its context and records its dispatches | end-to-end with the real DLL |
-
-### Media and tools
-
-| Feature | State | What it does | Verified by |
-|---|---|---|---|
-| **Video** | ✅ | the game's Bink 2 console DLL decodes its movies (720p / 1080p) on the CPU; the game's own YUV → RGB display shaders (`PS_Bink…` in its pack) translate like any other. Bink's GPU-assisted mode needs no Bink-specific support: its compute shaders ship with the game and go through the recompiler too (no game seen using it yet) | a game movie decodes frame by frame, picture checked |
-| **Tools** | ✅ | `XSEmu inspect`, `XSEmu run`, `XSEmu disasm` (RDNA2, console shader containers), `XSEmu shaders` (pack statistics, recompile / compile runs), `XSEmu rpf` | – |
-
-## Controls
-
-A **gamepad is recommended**: console games are made for one, and their menus and controls expect it.
-
-- **Gamepad:** any controller Windows sees through XInput (Xbox controllers, wired or wireless) is the
-  game's gamepad – buttons, sticks, triggers and rumble. It can be plugged in or out while the game runs.
-- **Keyboard and mouse** work too, as a gamepad: WASD the left stick, the mouse the right stick, mouse
-  buttons the triggers, the wheel the bumpers, Enter / Space A, Escape / Backspace B, arrows the D-pad,
-  E / Q Y / X, Shift / Ctrl the stick clicks, Tab View, P Menu. `keyboard_mouse` and `mouse_sensitivity` in
-  the game's `xcl.toml` turn it off or change the mouse speed. A gamepad and the keyboard / mouse can be
-  used together.
-
-## Building and usage
-
-Windows 10/11 x64, Rust (`stable-x86_64-pc-windows-msvc`), the Windows SDK (DXC: `dxcompiler.dll`
-+ `dxil.dll`, looked up in `Windows Kits\10\bin\<version>\x64`, next to `XSEmu.exe` or in
-`%XCL_DXC_DIR%`), a D3D12 GPU with Shader Model 6.6 and mesh shaders, and the system XGameRuntime
-(`System32\xgameruntime.dll`, part of Windows / Gaming Services). On **Windows 10** (22H2
-KB5029331+), inbox `D3D12Core.dll` stops at SM 6.5; place the Microsoft D3D12 Agility SDK
-(`D3D12Core.dll`, plus `d3d12SDKLayers.dll` if using `XCL_D3D12_DEBUG=1`) in `D3D12\` next to
-`XSEmu.exe`, next to `XSEmu.exe`, in `%LOCALAPPDATA%\XCL\D3D12\`, or point `%XCL_D3D12_DIR%` at it
-(for `cargo test`, use `%LOCALAPPDATA%\XCL\D3D12\` or `%XCL_D3D12_DIR%`).
-
-- **GPU:** developed on AMD RDNA4. The console's geometry and NGG programs run as a compute pass plus a
-  mesh pass, so a GPU without mesh shaders draws none of them. On GPUs with 32-lane waves only
-  (NVIDIA) console wave64 compute, geometry and mesh programs run as two 32-lane halves that exchange
-  masks and lane values ([`docs/wave64-on-wave32.md`](docs/wave64-on-wave32.md)) – slower than
-  64-lane waves, most for groups of several waves; wave64 vertex and pixel shaders that read lanes 32–63
-  can still differ there. Test results on other GPUs: [#42](https://github.com/ivall/xcl/issues/42).
-
-```powershell
-cargo build --release --workspace          # target\release\xcl.exe (packaged as XSEmu.exe)
-
-XSEmu inspect D:\Game\game.exe               # the game's imports and what XCL has for them
-XSEmu run D:\Game [-- game arguments]        # run
-XSEmu disasm <shader.bin> [--hex]            # RDNA2 disassembler (console containers too)
-XSEmu shaders D:\data\shaders.rpf --top 50   # pack statistics; --recomp / --compile N
-XSEmu rpf D:\data\shaders.rpf --extract NAME --out folder
-```
-
-- **Without a command line** (XSEmu.exe opened from Explorer) XCL shows a small menu: *Choose a
-  game…* (pick its exe or `MicrosoftGame.config`) or *Run again* (the last one). On an error the
-  window stays open until Enter.
-- XCL works on **unpacked** game files you own; it contains nothing for decrypting or
-  circumventing DRM.
-- **The game folder is never modified** – writes go to the overlay.
-- Translated shaders are reused across XCL rebuilds when the translator sources and DXC
-  toolchain are unchanged; `XCL_TRANSLATED_CACHE=0` disables that disk cache.
-- Every run writes `report.json` (called stubs, unknown D3D12.X slots and interfaces, XGameRuntime
-  classes asked for, shader statistics, audio formats, crash).
-- Title data: `%LOCALAPPDATA%\XCL\<title>\` (`%XCL_DATA_ROOT%`): `xcl.toml`, `overlay\`, `saves\`,
-  `pls\` (the title's `S:\`), `temp\` (`T:\`), `cache\`, `logs\xcl.log`, `logs\report.json` (the
-  previous run's: `xcl.prev.log`, `report.prev.json`).
-
-## The XSEmu Core
-
-The launcher runs one of two Cores, both GPL-3.0-or-later:
-
-| Core | Where it comes from | What it is |
+| Was | Came from | Where to find it |
 |---|---|---|
-| **XSEmu Core** — `core\XSEmuCore.exe` | [`core/`](core/), the source tree of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) at the tag `v2026.11.29.04`, imported with its history | the base the Core is built on from now on; XSEmu's own work is ported onto it (the memory work first, [ZOR-714](https://github.com/zortos293/XSEmu/issues/714)) |
-| **XSEmu Core (legacy)** — `core\XSEmu.exe` | [`crates/xcl`](crates/) | the XCL-based Core, kept as the fallback; the launcher offers it per game |
+| The legacy Core, `crates/xcl` (with `xcl-bcpack`, `xcl-dxil`, `xcl-cgbj`, `xcl-dlss-shim`, the root Cargo workspace, `tests/`) | [XCL](https://github.com/ivall/xcl) at [`f311ca5`](https://github.com/ivall/xcl/tree/f311ca5b969ce2e7303495ccd12c1eed74668383), with general fixes merged from XCL's `main` | `git show 987651c:UPSTREAM.md` (XCL's own README), `git show 987651c:HANDOFF.md` (its status notes) |
+| XSEmu Core, `core/` | [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) at `v2026.11.29.04`, imported as a subtree with its history; the project continues as [Darner](https://codeberg.org/TrustNo1-Coder/Darner) | `git show 987651c:core/README.md`; the import commit's second parent is upstream's tag |
 
-`core/` is upstream's tree, unmodified: every file is at `v2026.11.29.04` as it is there, with the
-project's `LICENSE`, `README.md`, `AGENTS.md` and author notices. Do not edit `core/` by hand: a
-change there comes from an upstream tag, or from a commit of ours that says what it changes and why.
-Local changes so far (one):
+Their third-party entries left `THIRD_PARTY.md` with the code (`git show 987651c:THIRD_PARTY.md`).
+Credit for the loader, the runtime shims, the recompiler and the test suite of the legacy Core goes
+to ivall and the XCL contributors; credit for VIctory-NVIDIA goes to its authors.
 
-- `core/.gitignore`, last rule: `crates/victory-formats/src/bcpack-tables.bin` is not committed
-  here (CONTRIBUTING.md keeps binaries out of the repository); upstream keeps that one file, so its
-  own exception for it is followed by this one.
+The launcher runs both projects' successors as runners: Darner is a curated runner, and so are other
+VIctory forks. They are separate programs fetched on the player's PC, never part of this repository
+(`THIRD_PARTY.md`, "Launcher runner").
 
-### Building it
-
-The toolchain is the one `core/rust-toolchain.toml` pins (Rust 1.98.1, `x86_64-pc-windows-msvc`).
-The tree needs one file that this repository does not keep in git — `crates/victory-formats/src/
-bcpack-tables.bin`, the constant tables of the BCPack texture format, which `bcpack.rs` compiles in
-with `include_bytes!` (78 KB; no binaries outside `tests/data/`, per CONTRIBUTING.md). The script
-fetches it from Darner on Codeberg, the project's home since VIctory-NVIDIA's GitHub repository went
-under a DMCA block (HTTP 451) on 2026-12-01, and checks its SHA-256:
-
-```powershell
-python scripts/fetch-core-assets.py                                  # once, and after an upstream bump
-cd core
-cargo build --release -p victory                                     # target\release\victory.exe
-```
-
-That program is the XSEmu Core; a release ships a copy of it as `core\XSEmuCore.exe`, beside the
-legacy Core, which keeps its old name `core\XSEmu.exe` (`scripts/package_release.py` puts both in the
-bundle and in the Core's archive, so a Core update replaces both). CI builds it on
-Windows and publishes the artifact `XSEmuCore-windows-x64` (`.github/workflows/core.yml`); upstream's
-own tests and clippy run on upstream's repository.
-
-### Pulling a later VIctory-NVIDIA tag
-
-`core/` is a subtree with unrelated history: the import commit's second parent is the tag's commit,
-so an upstream bump is a normal merge with the subtree shift turned on.
-
-```powershell
-git fetch https://github.com/trustno1-coder/VIctory-NVIDIA.git tag v2026.12.01.01   # the tag to move to
-git merge -X subtree=core/ v2026.12.01.01
-# expected: every changed path under core/ (git diff --stat), no path outside it that upstream does
-# not own, and no conflict in a file this repository changed (only .gitignore today)
-python scripts/fetch-core-assets.py                                  # the tables may have a new SHA-256
-```
-
-Then update the pin in three places that name it: the `COMMIT` in `scripts/fetch-core-assets.py` (with
-the new file's SHA-256), the "Core" row in `THIRD_PARTY.md`, and the runner's note in
-`launcher/src/core/Runner.cpp` (`Runners::build()`, the `xsemu-core` spec). Rebuild, and let the
-game run on it before the bump is merged: the tag is what players run.
-
-## Tests
-
-```powershell
-.\scripts\test.ps1                         # cargo build --workspace + cargo test --workspace
-```
-
-Unit tests, an end-to-end test with our own "console title" (`tests/testtitle`) and GPU tests
-(D3D12, SM 6.6; skipped without a GPU / DXC; `XCL_ADAPTER=1` or `XCL_ADAPTER=radeon` picks
-another adapter than the first high-performance one, for titles too). A GPU test that cannot run on
-the adapter (no GPU / DXC / wave64 / mesh shaders) passes too, but prints `SKIPPED <test>: <reason>`, and
-`scripts/test.ps1` counts them at the end; `XCL_REQUIRE_GPU=wave64` (or `mesh`, or `wave64,mesh`) makes
-those skips fail. Tests on real game data are opt-in through
-environment variables pointing at your own files – `XCL_SAMPLE_RPF` (shader pack),
-`XCL_SAMPLE_DLLS` (the game's console DLLs), `XCL_SAMPLE_TTPF` (texture archive),
-`XCL_SAMPLE_BK2` (a movie), `XCL_SAMPLE_BVH4`, `XCL_SAMPLE_AWC` (a sound) – described in `HANDOFF.md`; without them those
-tests pass without running anything (`scripts/test.ps1` lists the ones not set). No game data is
-part of the repository.
-
-## Licenses
-
-**GPL-3.0-or-later** (`LICENSE`); third-party sources: `THIRD_PARTY.md` (including AMD's
-machine-readable ISA, AMD addrlib swizzle patterns, LLVM disassembler tests, VIctory, FFmpeg,
-libHttpClient headers). WinDurango serves only as a reference – no code is ported from it. The
-repository contains no headers or binaries from the console SDK.
+When the new Core takes code from another project, its source, licence and provenance go into
+`THIRD_PARTY.md` and the file's header, and a section here says how to pull a later version.
