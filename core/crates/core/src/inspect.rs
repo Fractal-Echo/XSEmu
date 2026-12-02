@@ -3,13 +3,14 @@
 //! executable the title starts with. The image is laid out in a buffer at its preferred base, or
 //! with `--map` (Windows) mapped into this process as a title would be: at its base, with section
 //! protections and its unwind table. Imports are bound by the kernel's binder: the census lists the
-//! ones that trap, and a last line says where every import went (the Core, the host, a trap).
+//! ones that trap, a line says where every import went (the Core, the title's DLLs, the host, a
+//! trap), and the DLLs of the title's folder that its imports needed are listed with their bases
+//! (laid out at their preferred bases, or with \`--map\` mapped and bound in turn).
 
-use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use xsemu_kernel::{Binder, Exports};
+use xsemu_kernel::{Binder, Exports, TitleDlls};
 use xsemu_loader::{Loaded, Package, Pe};
 
 pub fn run(path: &Path, map: bool) -> Result<String, String> {
@@ -25,18 +26,18 @@ pub fn run(path: &Path, map: bool) -> Result<String, String> {
     };
     let file = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
     let folder = exe.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let shipped = xsemu_kernel::shipped_dlls(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-    out.push_str(&report(&file, map, shipped).map_err(|e| format!("{}: {e}", exe.display()))?);
+    out.push_str(&report(&file, map, folder).map_err(|e| format!("{}: {e}", exe.display()))?);
     Ok(out)
 }
 
-fn report(file: &[u8], map: bool, shipped: HashSet<String>) -> Result<String, xsemu_loader::Error> {
+fn report(file: &[u8], map: bool, folder: &Path) -> Result<String, xsemu_loader::Error> {
     let pe = Pe::parse(file)?;
     if map {
-        return mapped(&pe, file, shipped);
+        return mapped(&pe, file, folder);
     }
     // Laid out in a buffer, the image never runs: traps need no code behind them.
-    let binder = Binder::new(Exports::default(), shipped, host_lookup(), Box::new(|_| 0));
+    let title = TitleDlls::laid_out(folder).map_err(|e| xsemu_loader::Error::Os(format!("{}: {e}", folder.display())))?;
+    let binder = Binder::new(Exports::default(), title, host_lookup(), Box::new(|_| 0));
     let mut image = vec![0; pe.size_of_image as usize];
     let loaded = xsemu_loader::load(&pe, file, &mut image, pe.image_base, &binder)?;
     Ok(describe(&pe, &loaded, &binder))
@@ -53,8 +54,9 @@ fn host_lookup() -> xsemu_kernel::HostLookup {
 }
 
 #[cfg(windows)]
-fn mapped(pe: &Pe, file: &[u8], shipped: HashSet<String>) -> Result<String, xsemu_loader::Error> {
-    let binder = Binder::live(Exports::default(), shipped);
+fn mapped(pe: &Pe, file: &[u8], folder: &Path) -> Result<String, xsemu_loader::Error> {
+    let title = TitleDlls::mapped(folder).map_err(|e| xsemu_loader::Error::Os(format!("{}: {e}", folder.display())))?;
+    let binder = Binder::live(Exports::default(), title);
     let m = xsemu_loader::map::map(pe, file, &binder)?;
     let place = if m.at_preferred_base { "its preferred base" } else { "a new base: the preferred one is taken" };
     let mut s = format!("mapped: at 0x{:x}, {place}; sections protected; {} unwind entries registered\n", m.loaded.base, m.unwind_entries);
@@ -63,7 +65,7 @@ fn mapped(pe: &Pe, file: &[u8], shipped: HashSet<String>) -> Result<String, xsem
 }
 
 #[cfg(not(windows))]
-fn mapped(_: &Pe, _: &[u8], _: HashSet<String>) -> Result<String, xsemu_loader::Error> {
+fn mapped(_: &Pe, _: &[u8], _: &Path) -> Result<String, xsemu_loader::Error> {
     Err(xsemu_loader::Error::Os("--map runs on Windows only".into()))
 }
 
@@ -97,6 +99,12 @@ fn describe(pe: &Pe, l: &Loaded, binder: &Binder) -> String {
     }
     s.push_str(&l.census.to_string());
     let _ = writeln!(s, "{}", binder.tally());
+    for (dll, at) in binder.title().loaded() {
+        match at {
+            Ok(base) => _ = writeln!(s, "title dll: {dll} at 0x{base:x}"),
+            Err(e) => _ = writeln!(s, "title dll: {dll} failed: {e}"),
+        }
+    }
     s
 }
 
