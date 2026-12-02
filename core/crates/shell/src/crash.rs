@@ -1,0 +1,336 @@
+//! The crash handler. When a thread of the Core or the title faults with nothing to catch it, or
+//! a Core thread panics, the launcher gets one last line, `{"ev":"exit","reason":"crash",...}`,
+//! whose message names the exception, the module and offset it happened at, and the thread. Then
+//! the process ends as it would have: Windows' default handling for a fault (the exit code is the
+//! exception code), an abort for a panic.
+//!
+//! A stack overflow usually leaves no room to run the handler; the launcher still sees the exit
+//! code (`0xC00000FD`) without an exit line, as docs/launcher-protocol.md describes.
+
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+    Execute,
+}
+
+/// What the handler knows about a fault, read from the exception record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fault {
+    pub code: u32,
+    /// Where the faulting instruction is, as a module's file name and the offset into it.
+    pub at: Option<(String, u64)>,
+    pub address: u64,
+    /// For an access violation: what was attempted, and at which address.
+    pub access: Option<(Access, u64)>,
+    pub thread: Option<String>,
+}
+
+/// The NTSTATUS a Rust abort ends the process with on Windows (fail-fast).
+pub const ABORT_CODE: u32 = 0xC000_0409;
+
+pub fn exception_name(code: u32) -> Option<&'static str> {
+    Some(match code {
+        0x8000_0002 => "misaligned data",
+        0x8000_0003 => "breakpoint",
+        0x8000_0004 => "single step",
+        0xC000_0005 => "access violation",
+        0xC000_0006 => "in-page error",
+        0xC000_001D => "illegal instruction",
+        0xC000_0025 => "non-continuable exception",
+        0xC000_008C => "array bounds exceeded",
+        0xC000_008D => "float denormal operand",
+        0xC000_008E => "float divide by zero",
+        0xC000_008F => "float inexact result",
+        0xC000_0090 => "float invalid operation",
+        0xC000_0091 => "float overflow",
+        0xC000_0092 => "float stack check",
+        0xC000_0093 => "float underflow",
+        0xC000_0094 => "integer divide by zero",
+        0xC000_0095 => "integer overflow",
+        0xC000_0096 => "privileged instruction",
+        0xC000_00FD => "stack overflow",
+        0xC000_0374 => "heap corruption",
+        ABORT_CODE => "fail-fast",
+        0xE06D_7363 => "C++ exception",
+        _ => return None,
+    })
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match exception_name(self.code) {
+            Some(name) => f.write_str(name)?,
+            None => write!(f, "exception 0x{:08X}", self.code)?,
+        }
+        match self.access {
+            Some((Access::Read, a)) => write!(f, " reading 0x{a:x}")?,
+            Some((Access::Write, a)) => write!(f, " writing 0x{a:x}")?,
+            Some((Access::Execute, a)) => write!(f, " executing 0x{a:x}")?,
+            None => {}
+        }
+        match &self.at {
+            Some((module, offset)) => write!(f, " at {module}+0x{offset:x}")?,
+            None => write!(f, " at 0x{:x}", self.address)?,
+        }
+        if let Some(t) = &self.thread {
+            write!(f, " on thread {t}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The message for a panic: what it said, where, and on which thread.
+pub fn panic_message(payload: &str, location: Option<(&str, u32)>, thread: Option<&str>) -> String {
+    let mut s = format!("panic: {payload}");
+    if let Some((file, line)) = location {
+        s.push_str(&format!(" at {file}:{line}"));
+    }
+    if let Some(t) = thread {
+        s.push_str(&format!(" on thread {t}"));
+    }
+    s
+}
+
+/// The access-violation details from an exception record's parameters: the kind of access
+/// (0 read, 1 write, 8 execute) and the address.
+pub fn access(code: u32, params: &[usize]) -> Option<(Access, u64)> {
+    if code != 0xC000_0005 && code != 0xC000_0006 {
+        return None;
+    }
+    let kind = match params.first()? {
+        0 => Access::Read,
+        1 => Access::Write,
+        8 => Access::Execute,
+        _ => return None,
+    };
+    Some((kind, *params.get(1)? as u64))
+}
+
+/// A file name without its folders, so a message never carries a user's paths.
+pub fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+#[cfg(windows)]
+pub use self::win::{Installed, install};
+
+#[cfg(windows)]
+mod win {
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+    use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, HMODULE, WAIT_OBJECT_0};
+    use windows::Win32::Storage::FileSystem::WriteFile;
+    use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, SetUnhandledExceptionFilter};
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
+    };
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::core::PCWSTR;
+
+    use super::{ABORT_CODE, Fault, access, file_name, panic_message};
+    use crate::pipe::Pipe;
+    use crate::protocol::{self, ExitReason};
+
+    const CONTINUE_SEARCH: i32 = 0;
+
+    pub(super) static PIPE: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+
+    /// While it lives, a crash is reported on the pipe. Drop it before the pipe.
+    pub struct Installed(());
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            PIPE.store(std::ptr::null_mut(), Ordering::SeqCst);
+        }
+    }
+
+    /// Installs the unhandled-exception filter and the panic hook for the whole process.
+    pub fn install(pipe: Option<&Pipe>) -> Installed {
+        if let Some(p) = pipe {
+            PIPE.store(p.raw().0, Ordering::SeqCst);
+        }
+        // SAFETY: `on_exception` has the filter's signature and stays valid for the process.
+        unsafe { SetUnhandledExceptionFilter(Some(on_exception)) };
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            previous(info);
+            let payload = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("(no message)");
+            let thread = thread_name();
+            let location = info.location().map(|l| (l.file(), l.line()));
+            report(ABORT_CODE, &panic_message(payload, location, thread.as_deref()));
+            std::process::abort();
+        }));
+        Installed(())
+    }
+
+    fn thread_name() -> Option<String> {
+        xsemu_telemetry::thread::current_name().or_else(|| std::thread::current().name().map(str::to_owned))
+    }
+
+    pub(super) unsafe extern "system" fn on_exception(info: *const EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the system passes a valid record for the duration of the call.
+        let Some(record) = (unsafe { info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) }) else {
+            return CONTINUE_SEARCH;
+        };
+        let code = record.ExceptionCode.0 as u32;
+        let count = (record.NumberParameters as usize).min(record.ExceptionInformation.len());
+        let address = record.ExceptionAddress as u64;
+        let fault = Fault {
+            code,
+            at: module_at(address),
+            address,
+            access: access(code, &record.ExceptionInformation[..count]),
+            thread: thread_name(),
+        };
+        report(code, &fault.to_string());
+        CONTINUE_SEARCH
+    }
+
+    /// The module holding `address`, by file name, and the offset into it.
+    pub(super) fn module_at(address: u64) -> Option<(String, u64)> {
+        let mut module = HMODULE::default();
+        let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        // SAFETY: with FROM_ADDRESS the name argument is read as an address; no reference is taken.
+        unsafe { GetModuleHandleExW(flags, PCWSTR(address as *const u16), &mut module) }.ok()?;
+        let mut buf = [0u16; 520];
+        // SAFETY: writes at most buf.len() characters.
+        let len = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
+        let path = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
+        Some((file_name(&path).to_owned(), address.wrapping_sub(module.0 as u64)))
+    }
+
+    /// Prints the message and, once per process, sends the exit line on the pipe.
+    fn report(code: u32, message: &str) {
+        eprintln!("xsemu-core: crash: {message}");
+        if REPORTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let pipe = HANDLE(PIPE.load(Ordering::SeqCst));
+        if !pipe.is_invalid() && !pipe.0.is_null() {
+            send(pipe, &protocol::exit(code as i32, ExitReason::Crash, message));
+        }
+    }
+
+    /// One overlapped write with its own event and a 2 s limit. The pipe's own writer may be held
+    /// by the thread that crashed, so it isn't used.
+    pub(super) fn send(pipe: HANDLE, line: &str) -> bool {
+        // SAFETY: a manual-reset event, closed below.
+        let Ok(event) = (unsafe { CreateEventW(None, true, false, None) }) else { return false };
+        let mut ov = OVERLAPPED { hEvent: event, ..Default::default() };
+        let mut written = 0u32;
+        // SAFETY: the buffer and OVERLAPPED outlive the write: it completes, or is cancelled and
+        // waited for, before they go.
+        let ok = unsafe {
+            let started = match WriteFile(pipe, Some(line.as_bytes()), None, Some(&mut ov)) {
+                Ok(()) => true,
+                Err(e) => e.code() == ERROR_IO_PENDING.to_hresult(),
+            };
+            started && {
+                if WaitForSingleObject(event, 2000) != WAIT_OBJECT_0 {
+                    let _ = CancelIoEx(pipe, Some(&ov));
+                }
+                GetOverlappedResult(pipe, &ov, &mut written, true).is_ok() && written as usize == line.len()
+            }
+        };
+        // SAFETY: owned event, closed once.
+        let _ = unsafe { CloseHandle(event) };
+        ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_access_violation_names_the_access_the_module_and_the_thread() {
+        let f = Fault {
+            code: 0xC000_0005,
+            at: Some(("Title.exe".into(), 0x1234)),
+            address: 0x1_4000_1234,
+            access: access(0xC000_0005, &[1, 0x10]),
+            thread: Some("title/3".into()),
+        };
+        assert_eq!(f.to_string(), "access violation writing 0x10 at Title.exe+0x1234 on thread title/3");
+    }
+
+    #[test]
+    fn an_unknown_exception_in_no_module_keeps_its_code_and_address() {
+        let f = Fault { code: 0xE000_0001, at: None, address: 0xdead, access: access(0xE000_0001, &[1, 2]), thread: None };
+        assert_eq!(f.to_string(), "exception 0xE0000001 at 0xdead");
+    }
+
+    #[test]
+    fn access_kinds_are_read_from_the_record() {
+        assert_eq!(access(0xC000_0005, &[0, 8]), Some((Access::Read, 8)));
+        assert_eq!(access(0xC000_0005, &[8, 9]), Some((Access::Execute, 9)));
+        assert_eq!(access(0xC000_0005, &[3, 9]), None);
+        assert_eq!(access(0xC000_0005, &[1]), None);
+    }
+
+    #[test]
+    fn messages_carry_file_names_not_paths() {
+        assert_eq!(file_name(r"C:\Users\someone\Games\Title.exe"), "Title.exe");
+        assert_eq!(file_name("xsemu-core.exe"), "xsemu-core.exe");
+        assert_eq!(panic_message("boom", Some(("src/app.rs", 7)), Some("present")), "panic: boom at src/app.rs:7 on thread present");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_fault_is_located_in_its_module_and_reported_on_the_pipe() {
+        use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, NTSTATUS};
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
+        };
+        use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, EXCEPTION_RECORD};
+        use windows::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
+        use windows::core::HSTRING;
+
+        let here = a_fault_is_located_in_its_module_and_reported_on_the_pipe as *const () as usize as u64;
+        let (module, offset) = win::module_at(here).unwrap();
+        assert!(module.ends_with(".exe") && !module.contains('\\'), "{module}");
+        assert!(offset > 0 && offset < 1 << 32);
+
+        let name = HSTRING::from(format!(r"\\.\pipe\xsemu-crash-test-{}", std::process::id()));
+        // SAFETY: plain pipe creation and opening; both handles are closed below.
+        unsafe {
+            let server = CreateNamedPipeW(&name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 4096, 4096, 0, None);
+            assert!(!server.is_invalid());
+            let client =
+                CreateFileW(&name, (GENERIC_READ | GENERIC_WRITE).0, FILE_SHARE_NONE, None, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, None)
+                    .unwrap();
+            let mut record = EXCEPTION_RECORD {
+                ExceptionCode: NTSTATUS(0xC000_0005u32 as i32),
+                ExceptionAddress: here as *mut core::ffi::c_void,
+                NumberParameters: 2,
+                ..Default::default()
+            };
+            record.ExceptionInformation[0] = 1;
+            record.ExceptionInformation[1] = 0x10;
+            let pointers = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: std::ptr::null_mut() };
+            win::PIPE.store(client.0, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(win::on_exception(&pointers), 0, "the filter lets Windows end the process");
+            win::PIPE.store(std::ptr::null_mut(), std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 256];
+            let mut read = 0u32;
+            ReadFile(server, Some(&mut buf), Some(&mut read), None).unwrap();
+            let got: serde_json::Value = serde_json::from_slice(&buf[..read as usize]).unwrap();
+            assert_eq!(got["reason"], "crash");
+            let message = got["message"].as_str().unwrap();
+            assert!(message.starts_with("access violation writing 0x10 at ") && message.contains(".exe+0x"), "{message}");
+            assert_eq!(got["code"].as_i64(), Some(i64::from(0xC000_0005u32 as i32)));
+            let _ = CloseHandle(client);
+            let _ = CloseHandle(server);
+        }
+    }
+}

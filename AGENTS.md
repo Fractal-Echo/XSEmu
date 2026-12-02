@@ -62,7 +62,7 @@ use protocol v2's `settings`/`setting`/`set` lines (docs/launcher-protocol.md).
 | `core/crates/telemetry/` | The telemetry contract: memory owners (`owner.rs`) and the ledger (`ledger.rs`), the tagged global allocator (`alloc.rs`), named threads and roles (`thread.rs`), the frame ring (`frames.rs`), GPU probe and timestamp spans (`gpu.rs`), the sampler thread and `Snapshot` (`sampler.rs`), the bottleneck verdict (`verdict.rs`), platform samplers (`sys/windows.rs`, `sys/linux.rs`) | beside each file |
 | `core/crates/settings/` | The settings schema, the lock-free live store, typed keys, clamping, TOML profiles, the protocol's JSON forms | `lib.rs` |
 | `core/crates/overlay/` | The F3 overlay: panels (`ui.rs`), the frame-time graph's scale (`graph.rs`), input, and its own D3D12 renderer (`d3d12.rs`) | `lib.rs`, `graph.rs` (headless egui) |
-| `core/crates/shell/` | The child window and its thread (`window.rs`), the control pipe client (`pipe.rs`), the launcher protocol lines (`protocol.rs`), the 16:9 letterbox | `lib.rs`, `protocol.rs` |
+| `core/crates/shell/` | The child window and its thread (`window.rs`), the control pipe client (`pipe.rs`), the launcher protocol lines (`protocol.rs`), the crash handler that sends the `crash` exit line for an unhandled fault or a panic (`crash.rs`), the 16:9 letterbox | `lib.rs`, `protocol.rs`, `crash.rs` |
 | `core/crates/gpu/` | D3D12.X → D3D12. Now: adapter and device, DXGI budgets (`device.rs`), swap chain, frame slots and GPU timestamps (`present.rs`), helpers (`d3d.rs`), the Core's own HLSL compile (`shader.rs`), GPU settings incl. `gpu.raytracing`. Later: `src/packets/` (console GPU packets), `src/formats/` (tiling, texture formats), `src/rt/` (ray tracing, off by default) | Windows only |
 | `core/crates/harness/` | The synthetic workload that stands in for a title: CPU threads and title RAM (`workload.rs`), GPU shader load and texture VRAM (`gpu.rs`), all live settings | `workload.rs` |
 | `core/crates/memory/` | Empty (Phase 4): the console address space, coherency classes, per-64 KiB reader tracking, VRAM budget | — |
@@ -79,6 +79,7 @@ Rules for the Core:
   optional features (ray tracing first) are a setting, off by default, with their code in one folder.
 - Windows-only code sits behind `cfg(windows)`; logic that can be tested on Linux is kept out of it.
 - Diagnostics-only counters are behind a setting or switch that's off by default.
+- A panic in `xsemu-core run` ends the process: the crash handler reports it to the launcher, then aborts. Return errors for anything recoverable.
 
 Build and test (from `core/`; CI is `.github/workflows/core.yml`):
 

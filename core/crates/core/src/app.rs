@@ -39,6 +39,7 @@ pub fn run(opts: RunOptions) -> ExitCode {
         },
         None => None,
     };
+    let _crash = xsemu_shell::crash::install(pipe.as_ref());
     let send = |line: String| {
         if let Some(p) = &pipe {
             p.send(&line);

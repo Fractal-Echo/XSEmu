@@ -1,10 +1,12 @@
 //! The shell (docs/core/ARCHITECTURE.md, section 2): the Core's child window inside the launcher's
-//! in-game view, and the JSON-lines control pipe of docs/launcher-protocol.md.
+//! in-game view, the JSON-lines control pipe of docs/launcher-protocol.md, and the crash handler
+//! that sends the pipe's last line.
 //!
 //! The window lives on its own thread, which only pumps messages: a Core window and a launcher
 //! window share an input queue across processes, so a blocked window thread would hang the
 //! launcher.
 
+pub mod crash;
 #[cfg(windows)]
 pub mod pipe;
 pub mod protocol;

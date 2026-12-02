@@ -85,6 +85,14 @@ pub fn registered() -> Vec<Named> {
     registry().clone()
 }
 
+/// The calling thread's registered name, without waiting for the registry's lock: the crash
+/// handler asks while the crashed thread may be holding it.
+pub fn current_name() -> Option<String> {
+    let tid = crate::sys::current_tid();
+    let r = REGISTRY.try_lock().ok()?;
+    r.iter().find(|n| n.tid == tid).map(|n| n.name.clone())
+}
+
 pub fn spawn<F, T>(name: &str, role: Role, f: F) -> std::io::Result<std::thread::JoinHandle<T>>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -100,6 +108,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_current_thread_knows_its_registered_name() {
+        let lookup = || {
+            (0..10_000).find_map(|_| {
+                let name = current_name();
+                if name.is_none() {
+                    std::thread::yield_now();
+                }
+                name
+            })
+        };
+        let h = spawn("test/current-name", Role::Io, lookup).unwrap();
+        assert_eq!(h.join().unwrap().as_deref(), Some("test/current-name"));
+    }
 
     #[test]
     fn a_spawned_thread_is_registered_while_it_runs() {
