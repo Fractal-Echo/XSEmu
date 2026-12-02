@@ -36,9 +36,18 @@ pub struct Param {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Body {
     Table(Vec<Range>),
-    Constants { register: u32, space: u32, count: u32 },
+    Constants {
+        register: u32,
+        space: u32,
+        count: u32,
+    },
     /// A root CBV, SRV or UAV (`kind` is the parameter type).
-    Descriptor { kind: u32, register: u32, space: u32, flags: u32 },
+    Descriptor {
+        kind: u32,
+        register: u32,
+        space: u32,
+        flags: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,7 +353,13 @@ impl RootSig {
             .map(|p| match &p.body {
                 Body::Table(rs) => rs
                     .iter()
-                    .flat_map(|r| if wide { vec![r.kind, r.count, r.base, r.space, r.flags, r.offset] } else { vec![r.kind, r.count, r.base, r.space, r.offset] })
+                    .flat_map(|r| {
+                        if wide {
+                            vec![r.kind, r.count, r.base, r.space, r.flags, r.offset]
+                        } else {
+                            vec![r.kind, r.count, r.base, r.space, r.offset]
+                        }
+                    })
                     .collect(),
                 _ => Vec::new(),
             })
@@ -355,18 +370,17 @@ impl RootSig {
             .zip(&ranges)
             .map(|(p, r)| {
                 let body = match &p.body {
-                    Body::Table(rs) => BodyC { table: TableC { count: rs.len() as u32, ranges: if rs.is_empty() { std::ptr::null() } else { r.as_ptr() } } },
+                    Body::Table(rs) => BodyC {
+                        table: TableC { count: rs.len() as u32, ranges: if rs.is_empty() { std::ptr::null() } else { r.as_ptr() } },
+                    },
                     Body::Constants { register, space, count } => BodyC { words: [*register, *space, *count] },
                     Body::Descriptor { register, space, flags, .. } => BodyC { words: [*register, *space, *flags] },
                 };
                 ParamC { kind: p.body.kind(), body, visibility: p.visibility }
             })
             .collect();
-        let samplers: Vec<u32> = self
-            .samplers
-            .iter()
-            .flat_map(|s| s.words.into_iter().chain((self.version >= V1_2).then_some(s.flags)))
-            .collect();
+        let samplers: Vec<u32> =
+            self.samplers.iter().flat_map(|s| s.words.into_iter().chain((self.version >= V1_2).then_some(s.flags))).collect();
         let desc = DescC {
             num_params: params.len() as u32,
             params: if params.is_empty() { std::ptr::null() } else { params.as_ptr() },
@@ -413,7 +427,10 @@ mod tests {
                 Param { visibility: 0, body: Body::Descriptor { kind: CBV, register: 0, space: 1, flags: if wide { 0x8 } else { 0 } } },
                 Param { visibility: 1, body: Body::Table(Vec::new()) },
             ],
-            samplers: vec![Sampler { words: [0x15, 1, 1, 1, 0, 16, 2, 0, 0, 0x7f7f_ffff, 0, 0, 0], flags: if version >= V1_2 { 1 } else { 0 } }],
+            samplers: vec![Sampler {
+                words: [0x15, 1, 1, 1, 0, 16, 2, 0, 0, 0x7f7f_ffff, 0, 0, 0],
+                flags: if version >= V1_2 { 1 } else { 0 },
+            }],
         }
     }
 
@@ -433,7 +450,12 @@ mod tests {
     /// parameter, its payload, and the sampler offset after it.
     #[test]
     fn the_part_has_the_runtimes_layout() {
-        let s = RootSig { version: V1_0, flags: 0, params: vec![Param { visibility: 0, body: Body::Descriptor { kind: CBV, register: 0, space: 0, flags: 0 } }], samplers: Vec::new() };
+        let s = RootSig {
+            version: V1_0,
+            flags: 0,
+            params: vec![Param { visibility: 0, body: Body::Descriptor { kind: CBV, register: 0, space: 0, flags: 0 } }],
+            samplers: Vec::new(),
+        };
         let w: Vec<u32> = s.to_rts0().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         assert_eq!(w, [1, 1, 24, 0, 44, 0, CBV, 0, 36, 0, 0]);
     }

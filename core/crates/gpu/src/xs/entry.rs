@@ -11,6 +11,7 @@ use super::Export;
 use super::abi::{Edition, Guid, IID_DEVICE11};
 use super::com::{ComPtr, E_FAIL, E_INVALIDARG, E_POINTER, Hresult, S_OK};
 use super::device::Device;
+use super::signature;
 use crate::device::Gpu;
 
 /// The device-creation parameters (0x50 bytes).
@@ -109,6 +110,10 @@ pub(super) fn functions() -> Vec<Export> {
     vec![
         f("D3D12XboxCreateDevice", create_device as *const () as usize),
         f("D3D12ConfigureVirtualMemoryX", configure_virtual_memory as *const () as usize),
+        f("D3D12SerializeRootSignature", signature::serialize as *const () as usize),
+        f("D3D12SerializeVersionedRootSignature", signature::serialize_versioned as *const () as usize),
+        f("D3D12CreateRootSignatureDeserializer", signature::create_deserializer as *const () as usize),
+        f("D3D12CreateVersionedRootSignatureDeserializer", signature::create_versioned_deserializer as *const () as usize),
     ]
 }
 
