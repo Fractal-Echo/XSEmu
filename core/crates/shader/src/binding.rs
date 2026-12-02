@@ -12,7 +12,11 @@
 //!
 //! Descriptors come in two forms:
 //!
-//! - Heap-indexed, for a descriptor read from a table the binder resolved: `ResourceDescriptorHeap[tables[k] + slot]`,
+//! - Heap-indexed, for a descriptor read from a table the binder resolved. Each mirrored CBV/SRV/UAV slot has a read
+//!   view at `ResourceDescriptorHeap[tables[k] + slot]` (a texture or typed `Buffer` SRV, or a `ByteAddressBuffer` SRV
+//!   for a V# without a format; constant buffers are read through it too) and a write view, the same view as a UAV or
+//!   a null UAV, at `tables[k] + slot + uav_offset`. Stores and atomics use the write view, and so does every access to
+//!   a descriptor source the shader also writes through, loads included (sources it can't prove apart count as one),
 //!   where `k` is the table's root slot and `slot` is the descriptor's byte offset in the table divided by
 //!   [`RESOURCE_STRIDE`]. Samplers go through the remap: `SamplerDescriptorHeap[remap[tables[k] + slot]]` with a
 //!   [`SAMPLER_STRIDE`] slot. A table the binder couldn't resolve holds [`UNRESOLVED`].
@@ -51,7 +55,8 @@ pub struct Bindings {
     /// `ResourceDescriptorHeap` index of the sampler remap, a `StructuredBuffer<uint>` of `SamplerDescriptorHeap`
     /// indices.
     pub sampler_remap: u32,
-    pub reserved: u32,
+    /// What a slot's write view adds to its read view's index: one constant per device, half the host heap.
+    pub uav_offset: u32,
     /// Per root slot `k` holding a descriptor table: the `ResourceDescriptorHeap` index of the table's first
     /// descriptor (`host base of its heap + (address - heap start) / stride`), or for a sampler table the index of its
     /// first entry in the sampler remap; [`UNRESOLVED`] otherwise.
@@ -65,7 +70,7 @@ impl Bindings {
 
     pub fn dwords(&self) -> [u32; Self::DWORDS as usize] {
         let mut out = [0; Self::DWORDS as usize];
-        out[..4].copy_from_slice(&[self.directory_top, self.directory, self.sampler_remap, self.reserved]);
+        out[..4].copy_from_slice(&[self.directory_top, self.directory, self.sampler_remap, self.uav_offset]);
         out[4..].copy_from_slice(&self.tables);
         out
     }
@@ -127,9 +132,9 @@ mod tests {
         assert_eq!(size_of::<directory::Entry>(), 16);
         let mut tables = [UNRESOLVED; MAX_TABLES];
         tables[3] = 77;
-        let b = Bindings { directory_top: 1, directory: 2, sampler_remap: 3, reserved: 0, tables };
+        let b = Bindings { directory_top: 1, directory: 2, sampler_remap: 3, uav_offset: 4, tables };
         let d = b.dwords();
-        assert_eq!(d[..4], [1, 2, 3, 0]);
+        assert_eq!(d[..4], [1, 2, 3, 4]);
         assert_eq!(d[(Bindings::TABLES_DWORD + 3) as usize], 77);
         assert_eq!(d[Bindings::TABLES_DWORD as usize], UNRESOLVED);
     }
