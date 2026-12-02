@@ -395,7 +395,7 @@ def fetch_text(url: str) -> str | None:
     try:
         with urllib.request.urlopen(request, timeout=30) as answer:
             return answer.read(4096).decode("utf-8", "replace")
-    except (urllib.error.URLError, ValueError):
+    except (OSError, ValueError):  # URLError, and a body read that times out after the headers came
         return None
 
 
