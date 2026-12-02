@@ -22,6 +22,7 @@ xsemu-kernel = { path = "crates/kernel" }
 xsemu-input = { path = "crates/input" }
 xsemu-loader = { path = "crates/loader" }
 xsemu-storage = { path = "crates/storage" }
+xsemu-audio = { path = "crates/audio" }
 
 iced-x86 = { version = "1", default-features = false, features = ["std", "decoder"] }
 egui = { version = "0.38", default-features = false, features = ["default_fonts"] }

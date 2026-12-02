@@ -9,5 +9,8 @@ publish.workspace = true
 [dependencies]
 xsemu-telemetry.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+xsemu-memory.workspace = true
+
 [lints]
 workspace = true

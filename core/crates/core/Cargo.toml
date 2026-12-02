@@ -16,6 +16,7 @@ serde_json.workspace = true
 xsemu-harness.workspace = true
 xsemu-input.workspace = true
 xsemu-storage.workspace = true
+xsemu-audio.workspace = true
 xsemu-kernel.workspace = true
 xsemu-loader.workspace = true
 xsemu-overlay.workspace = true
