@@ -219,6 +219,9 @@ pub struct TextureDescriptor {
     pub base_array: u32,
     /// The resource's mip count - 1.
     pub max_mip: u32,
+    /// A volume bound for writes (ARRAY_PITCH 1): \`base_array\` and \`depth\` are then its first
+    /// and last slice at the bound mip, rather than the whole volume at mip 0.
+    pub uav_3d: bool,
 }
 
 impl TextureDescriptor {
@@ -236,7 +239,7 @@ impl TextureDescriptor {
                 | (self.sw_mode & 0x1f) << 20
                 | (self.kind as u32) << 28,
             (self.depth & 0x1fff) | (self.base_array & 0x1fff) << 16,
-            (self.max_mip & 0xf) << 4 | 4 << 20,
+            u32::from(self.uav_3d) | (self.max_mip & 0xf) << 4 | 4 << 20,
             0,
             0,
         ]
@@ -261,6 +264,7 @@ impl TextureDescriptor {
             depth: bits(d[4], 0, 13),
             base_array: bits(d[4], 16, 13),
             max_mip: bits(d[5], 4, 4),
+            uav_3d: bits(d[5], 0, 4) != 0,
         })
     }
 
@@ -497,6 +501,7 @@ mod tests {
             depth: 5,
             base_array: 2,
             max_mip: 10,
+            uav_3d: false,
         }
     }
 
@@ -505,6 +510,16 @@ mod tests {
         let cases = [
             texture(),
             TextureDescriptor { kind: ImageType::D3, width: 256, height: 128, depth: 63, base_array: 0, max_mip: 8, ..texture() },
+            TextureDescriptor {
+                kind: ImageType::D3,
+                width: 256,
+                height: 128,
+                depth: 11,
+                base_array: 4,
+                max_mip: 8,
+                uav_3d: true,
+                ..texture()
+            },
             TextureDescriptor { kind: ImageType::D1, width: 16384, height: 1, max_mip: 14, last_level: 14, ..texture() },
             TextureDescriptor { kind: ImageType::Cube, width: 512, height: 512, depth: 11, base_array: 6, max_mip: 9, ..texture() },
             TextureDescriptor { kind: ImageType::D2Msaa, base_level: 0, last_level: 2, max_mip: 0, depth: 0, base_array: 0, ..texture() },

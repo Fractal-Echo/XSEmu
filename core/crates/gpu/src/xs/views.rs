@@ -8,8 +8,8 @@
 
 use crate::formats::descriptors::{
     BufferDescriptor, CLAMP_BORDER, CLAMP_HALF_BORDER, CLAMP_LAST_TEXEL, CLAMP_MIRROR, CLAMP_MIRROR_ONCE_BORDER,
-    CLAMP_MIRROR_ONCE_HALF_BORDER, CLAMP_MIRROR_ONCE_LAST_TEXEL, CLAMP_WRAP, FILTER_BLEND, FILTER_MAX, FILTER_MIN, IDENTITY, ImageType,
-    MIP_LINEAR, MIP_POINT, SamplerDescriptor, TextureDescriptor, XY_ANISO_POINT, constant_buffer, max_mip_levels,
+    CLAMP_MIRROR_ONCE_HALF_BORDER, CLAMP_MIRROR_ONCE_LAST_TEXEL, CLAMP_WRAP, DstSel, FILTER_BLEND, FILTER_MAX, FILTER_MIN, IDENTITY,
+    ImageType, MIP_LINEAR, MIP_POINT, SEL_0, SEL_1, SamplerDescriptor, TextureDescriptor, XY_ANISO_POINT, constant_buffer, max_mip_levels,
 };
 use crate::formats::dxgi;
 
@@ -163,11 +163,13 @@ struct Range {
     first_slice: u32,
     slices: u32,
     min_lod: f32,
+    /// A volume bound for writes: \`first_slice\` and \`slices\` are W slices of the bound mip.
+    uav_3d: bool,
 }
 
 impl Range {
     fn whole(kind: ImageType) -> Range {
-        Range { kind, first_mip: 0, mips: ALL, first_slice: 0, slices: ALL, min_lod: 0.0 }
+        Range { kind, first_mip: 0, mips: ALL, first_slice: 0, slices: ALL, min_lod: 0.0, uav_3d: false }
     }
 }
 
@@ -175,41 +177,47 @@ fn fixed_lod(v: f32) -> u32 {
     (v.clamp(0.0, 15.0) * 256.0).round() as u32
 }
 
-/// The T# of a view of `r` in `format` (0: the resource's), through `mapping`
-/// (`D3D12_SHADER_COMPONENT_MAPPING`: three bits per component, 0-3 a memory component, 4 and 5
-/// the constants 0 and 1).
+/// The components a view reads through \`mapping\` (\`D3D12_SHADER_COMPONENT_MAPPING\`: three bits
+/// per component, 0-3 a memory component, 4 and 5 the constants 0 and 1), from memory whose
+/// components come in \`source\` order.
+fn swizzle(source: DstSel, mapping: u32) -> DstSel {
+    std::array::from_fn(|i| match (mapping >> (3 * i)) & 7 {
+        m @ 0..=3 => source[m as usize],
+        4 => SEL_0,
+        _ => SEL_1,
+    })
+}
+
+/// The T# of a view of `r` in `format` (0: the resource's), through `mapping`.
 fn texture(r: &Viewed, format: u32, v: Range, mapping: u32) -> TextureDescriptor {
     let f = dxgi::format(if format != 0 { format } else { r.format });
     let total_mips = r.mips().max(1);
     let base_level = v.first_mip.min(total_mips - 1);
     let count = if v.mips == ALL || v.mips == 0 { total_mips - base_level } else { v.mips };
     let mut last_level = (base_level + count - 1).min(total_mips - 1);
-    let total = r.depth_or_array.max(1);
-    let (depth, base_array) = if v.kind == ImageType::D3 {
-        (total - 1, 0)
-    } else {
+    let span = |total: u32| {
         let first = v.first_slice.min(total - 1);
         let n = if v.slices == ALL || v.slices == 0 { total - first } else { v.slices };
         (first.saturating_add(n).min(total) - 1, first)
+    };
+    let total = r.depth_or_array.max(1);
+    let (depth, base_array) = match v.kind {
+        ImageType::D3 if v.uav_3d => span((total >> base_level).max(1)),
+        ImageType::D3 => (total - 1, 0),
+        _ => span(total),
     };
     let mut max_mip = total_mips - 1;
     if v.kind.is_msaa() {
         last_level = r.samples.max(1).ilog2();
         max_mip = 0;
     }
-    let source = f.map_or(IDENTITY, |f| f.dst_sel);
-    let dst_sel = std::array::from_fn(|i| match (mapping >> (3 * i)) & 7 {
-        m @ 0..=3 => source[m as usize],
-        4 => 0,
-        _ => 1,
-    });
     TextureDescriptor {
         address: r.address,
         min_lod: fixed_lod(v.min_lod),
         format: f.map_or(0, |f| u32::from(f.gfx10)),
         width: r.width.clamp(1, 16384) as u32,
         height: r.height.max(1),
-        dst_sel,
+        dst_sel: swizzle(f.map_or(IDENTITY, |f| f.dst_sel), mapping),
         base_level: if v.kind.is_msaa() { 0 } else { base_level },
         last_level,
         sw_mode: r.sw_mode,
@@ -217,6 +225,7 @@ fn texture(r: &Viewed, format: u32, v: Range, mapping: u32) -> TextureDescriptor
         depth,
         base_array,
         max_mip,
+        uav_3d: v.uav_3d,
     }
 }
 
@@ -277,7 +286,8 @@ pub fn srv(resource: Option<&Viewed>, desc: Option<&SrvDesc>) -> [u32; 8] {
     let Some(r) = resource else { return [0; 8] };
     if r.dimension == DIMENSION_BUFFER {
         let b = match desc {
-            Some(d) if d.dimension == SRV_BUFFER => buffer(r.address, qword(&d.view), d.view[2], d.view[3], d.format, d.view[4]),
+            Some(d) if d.dimension == SRV_BUFFER => buffer(r.address, qword(&d.view), d.view[2], d.view[3], d.format, d.view[4])
+                .map(|b| BufferDescriptor { dst_sel: swizzle(IDENTITY, d.mapping), ..b }),
             _ => Some(BufferDescriptor::raw(r.address, r.width)),
         };
         return view_words(b);
@@ -332,8 +342,11 @@ pub fn uav(resource: Option<&Viewed>, desc: Option<&UavDesc>) -> [u32; 8] {
         UAV_TEXTURE1DARRAY => Range { first_slice: w[1], slices: w[2], ..one(ImageType::D1Array) },
         UAV_TEXTURE2D => Range { slices: 1, ..one(ImageType::D2) },
         UAV_TEXTURE2DARRAY => Range { first_slice: w[1], slices: w[2], ..one(ImageType::D2Array) },
-        UAV_TEXTURE3D => one(ImageType::D3),
-        _ => Range { mips: 1, ..Range::whole(r.default_type()) },
+        UAV_TEXTURE3D => Range { first_slice: w[1], slices: w[2], uav_3d: true, ..one(ImageType::D3) },
+        _ => {
+            let kind = r.default_type();
+            Range { mips: 1, uav_3d: kind == ImageType::D3, ..Range::whole(kind) }
+        }
     };
     texture(r, format, range, DEFAULT_MAPPING).encode()
 }
@@ -438,9 +451,7 @@ pub fn sampler_x(d: &SamplerDescX) -> [u32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formats::descriptors::{
-        BORDER_OPAQUE_WHITE, CLAMP_MIRROR_ONCE_HALF_BORDER, OOB_RAW, OOB_STRUCTURED, SEL_0, SEL_1, SW_LINEAR,
-    };
+    use crate::formats::descriptors::{BORDER_OPAQUE_WHITE, CLAMP_MIRROR_ONCE_HALF_BORDER, OOB_RAW, OOB_STRUCTURED, SEL_X, SW_LINEAR};
 
     const R8G8B8A8_UNORM: u32 = 28;
     const R32_FLOAT: u32 = 41;
@@ -487,6 +498,9 @@ mod tests {
         let strided = v4(srv(Some(&r), Some(&d)));
         assert_eq!((strided.stride, strided.format), (12, 22));
         assert_eq!(srv(Some(&r), Some(&d))[4..], [0; 4], "the entry's second half stays zero");
+        d.mapping = 0x1000 | 4 << 3 | 5 << 6 | 5 << 9;
+        let red = v4(srv(Some(&r), Some(&d)));
+        assert_eq!(red.dst_sel, [SEL_X, SEL_0, SEL_1, SEL_1], "a buffer view's mapping reaches its V#");
         let mut u = UavDesc { format: 0, dimension: UAV_BUFFER, view: [1, 0, 8, 16, 0, 0, 0, 0] };
         let uav_s = v4(uav(Some(&r), Some(&u)));
         assert_eq!((uav_s.address, uav_s.records, uav_s.stride), (r.address + 16, 8, 16));
@@ -548,7 +562,15 @@ mod tests {
         d.dimension = UAV_TEXTURE3D;
         d.view = [0; 8];
         let v = t(uav(Some(&vol), Some(&d)));
-        assert_eq!((v.kind, v.depth), (ImageType::D3, 31));
+        assert_eq!((v.kind, v.base_array, v.depth, v.uav_3d), (ImageType::D3, 0, 31, true));
+        d.view = [0, 4, 8, 0, 0, 0, 0, 0];
+        let part = t(uav(Some(&vol), Some(&d)));
+        assert_eq!((part.base_array, part.depth, part.uav_3d), (4, 11, true), "W slices 4 to 11");
+        d.view = [2, 3, ALL, 0, 0, 0, 0, 0];
+        let mip = t(uav(Some(&Viewed { mips: 0, ..vol }), Some(&d)));
+        assert_eq!((mip.base_level, mip.base_array, mip.depth), (2, 3, 7), "the rest of mip 2's 8 slices");
+        let read = t(srv(Some(&vol), None));
+        assert_eq!((read.base_array, read.depth, read.uav_3d), (0, 31, false), "a read view sees the whole volume");
     }
 
     #[test]
