@@ -922,6 +922,7 @@ dependencies = [
  "xsemu-settings",
  "xsemu-shader",
  "xsemu-shell",
+ "xsemu-storage",
  "xsemu-telemetry",
 ]
 
@@ -1025,6 +1026,9 @@ name = "xsemu-storage"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide",
+ "windows",
+ "xsemu-kernel",
+ "xsemu-settings",
  "xsemu-telemetry",
 ]
 

@@ -44,6 +44,8 @@ pub mod views;
 #[cfg(windows)]
 pub use entry::{install, set_title_gdk};
 #[cfg(windows)]
+pub use fence::signal_from_cpu as signal_fence;
+#[cfg(windows)]
 pub use frame::{Plane, ScreenFrame};
 
 /// What the title presents, for the Core's presenter: its frames in order behind their host
