@@ -5,6 +5,9 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
+
 use crate::abi::{BCPACK_MODES, E_NOTIMPL, MAX_DESTINATION_SIZE, Options, Request, SOURCE_FILE, SOURCE_MEMORY, SWIZZLE_MODES, error};
 
 /// Where a planned request's bytes come from.
@@ -149,6 +152,7 @@ impl Refusals {
 
     /// Each kind asked for at least once, with its count, in index order.
     pub fn counts(&self) -> Vec<(String, u64)> {
+        let _scope = owner_scope(Owner::Storage);
         (0..REFUSED_KINDS)
             .filter_map(|k| match self.0[k].load(Ordering::Relaxed) {
                 0 => None,

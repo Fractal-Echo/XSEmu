@@ -9,6 +9,9 @@ use miniz_oxide::inflate::core::inflate_flags::{
     TINFL_FLAG_COMPUTE_ADLER32, TINFL_FLAG_PARSE_ZLIB_HEADER, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
 };
 
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
+
 use crate::abi::error;
 
 /// Whether `src` opens with a zlib header: deflate, a window of at most 32 KiB, no preset
@@ -23,6 +26,7 @@ pub fn zlib(src: &[u8], dst: &mut [u8]) -> Result<usize, i32> {
     if !header_ok(src) {
         return Err(error::ZLIB_BAD_HEADER);
     }
+    let _scope = owner_scope(Owner::Storage);
     let mut state = Box::<DecompressorOxide>::default();
     let flags = TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF | TINFL_FLAG_COMPUTE_ADLER32;
     let (status, _, written) = decompress(&mut state, src, dst, 0, flags);

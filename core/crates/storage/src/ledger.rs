@@ -6,6 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
+
 use crate::abi::S_OK;
 
 enum Command<R, W> {
@@ -77,6 +80,7 @@ impl<R, W> Ledger<R, W> {
 
     /// Enqueues a request; its number.
     pub fn request(&mut self, request: R) -> u64 {
+        let _scope = owner_scope(Owner::Storage);
         let n = self.requests;
         self.requests += 1;
         self.outstanding += 1;
@@ -86,6 +90,7 @@ impl<R, W> Ledger<R, W> {
 
     /// Enqueues a wait: a status (which takes the failures since the status before it) or not.
     pub fn wait(&mut self, wait: W, status: bool) {
+        let _scope = owner_scope(Owner::Storage);
         self.outstanding += 1;
         self.unsubmitted.push_back(Command::Wait { wait, status });
     }
@@ -103,6 +108,7 @@ impl<R, W> Ledger<R, W> {
 
     /// Submits everything enqueued.
     pub fn submit(&mut self) -> Submitted<R, W> {
+        let _scope = owner_scope(Owner::Storage);
         let mut requests = Vec::new();
         let mut cancelled = Vec::new();
         let mut before = self.requests - self.unsubmitted.iter().filter(|c| matches!(c, Command::Request(..))).count() as u64;
@@ -130,6 +136,7 @@ impl<R, W> Ledger<R, W> {
     /// Records that request `n` completed with `hresult` (`S_OK` for a success or a cancellation);
     /// the waits that fire now, in order.
     pub fn complete(&mut self, n: u64, hresult: i32) -> Vec<Fired<W>> {
+        let _scope = owner_scope(Owner::Storage);
         debug_assert!(n >= self.done && n < self.requests && !self.beyond.contains(&n), "request {n} completes once");
         self.outstanding -= 1;
         if hresult < 0 {
