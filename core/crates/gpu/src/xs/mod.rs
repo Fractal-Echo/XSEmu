@@ -30,6 +30,8 @@ mod list;
 mod mirror;
 pub mod pacing;
 #[cfg(windows)]
+mod pageables;
+#[cfg(windows)]
 mod queue;
 #[cfg(windows)]
 mod resource;

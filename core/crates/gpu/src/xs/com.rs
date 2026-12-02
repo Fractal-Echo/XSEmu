@@ -35,6 +35,7 @@ pub const E_INVALIDARG: Hresult = 0x8007_0057_u32 as i32;
 pub const E_OUTOFMEMORY: Hresult = 0x8007_000e_u32 as i32;
 pub const DXGI_ERROR_NOT_FOUND: Hresult = 0x887a_0002_u32 as i32;
 pub const DXGI_ERROR_MORE_DATA: Hresult = 0x887a_0003_u32 as i32;
+pub const DXGI_ERROR_UNSUPPORTED: Hresult = 0x887a_0004_u32 as i32;
 
 /// The private-data key D3D12 stores an object's debug name under (`SetName`).
 pub const DEBUG_OBJECT_NAME_W: Guid = Guid::new(0x4cca5fd8, 0x921f, 0x42c8, [0x85, 0x13, 0x6c, 0x9c, 0x6a, 0x6c, 0x3b, 0x9d]);
@@ -324,7 +325,7 @@ unsafe fn slot<F: Copy>(raw: *mut c_void, index: usize) -> F {
 
 /// Each interface's table in each edition, with the class's [`ClassInfo`] in the entry before
 /// slot 0. One class per interface.
-static VTABLES: [[OnceLock<Box<[usize]>>; Iface::COUNT]; 2] = [const { [const { OnceLock::new() }; Iface::COUNT] }; 2];
+static VTABLES: [[OnceLock<Box<[usize]>>; Iface::COUNT + 1]; 2] = [const { [const { OnceLock::new() }; Iface::COUNT + 1] }; 2];
 
 fn vtable<T: Class>(edition: Edition) -> *const usize {
     let table = VTABLES[edition as usize][T::IFACE as usize].get_or_init(|| {
@@ -678,7 +679,7 @@ mod tests {
     }
 
     impl Class for Probe {
-        const IFACE: Iface = Iface::CommandSignature;
+        const IFACE: Iface = Iface::Test;
         fn methods() -> Vec<(&'static str, usize)> {
             Vec::new()
         }
@@ -799,7 +800,7 @@ mod tests {
         };
         // SAFETY: the trap reads only the object's table.
         assert_eq!(unsafe { f(p.as_raw()) }, 0x5eed);
-        assert_eq!(*HIT.lock().unwrap(), Some((Iface::CommandSignature, 42)));
+        assert_eq!(*HIT.lock().unwrap(), Some((Iface::Test, 42)));
         set_trap_hook(None);
     }
 
@@ -830,7 +831,7 @@ mod tests {
         let mut buffer = [0u8; 64];
         // SAFETY: the return buffer first, the object second; the trap reads only the object's table.
         assert_eq!(unsafe { f(buffer.as_mut_ptr().cast(), p.as_raw()) }, buffer.as_mut_ptr().cast());
-        assert_eq!(*HIT.lock().unwrap(), Some((Iface::CommandSignature, 7)));
+        assert_eq!(*HIT.lock().unwrap(), Some((Iface::Test, 7)));
         set_trap_hook(None);
     }
 

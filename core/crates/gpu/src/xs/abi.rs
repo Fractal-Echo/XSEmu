@@ -231,6 +231,10 @@ pub enum Iface {
     Blob,
     RootSignatureDeserializer,
     VersionedRootSignatureDeserializer,
+    /// The object model's own tests: a class of no interface the Core implements, in the command
+    /// signature's layout.
+    #[cfg(test)]
+    Test,
 }
 
 impl Iface {
@@ -273,6 +277,8 @@ impl Iface {
             Iface::Blob => &BLOB,
             Iface::RootSignatureDeserializer => &ROOT_SIGNATURE_DESERIALIZER,
             Iface::VersionedRootSignatureDeserializer => &VERSIONED_ROOT_SIGNATURE_DESERIALIZER,
+            #[cfg(test)]
+            Iface::Test => &COMMAND_SIGNATURE,
         }
     }
 }
