@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use xsemu_loader::{Binding, Import, Resolver, Symbol};
 
-use crate::{Exports, Name, Source, source};
+use crate::{Exports, Name, Source, file_name, is_bare_name, source};
 
 /// Finds a function on the host: `host::lookup` on Windows.
 pub type HostLookup = fn(&str, Name<'_>) -> Option<u64>;
@@ -89,9 +89,9 @@ impl Binder {
         if let Some(address) = self.exports.find(module, name) {
             return Route::Core(address);
         }
-        let file = module.to_ascii_lowercase();
-        match source(module, self.shipped.contains(&file)) {
-            Source::Host => (self.host)(module, name).map_or(Route::Missing(Source::Host), Route::Host),
+        match source(module, self.shipped.contains(&file_name(module))) {
+            Source::Host if is_bare_name(module) => (self.host)(module, name).map_or(Route::Missing(Source::Host), Route::Host),
+            Source::Host => Route::Missing(Source::Host),
             other => Route::Missing(other),
         }
     }
@@ -129,8 +129,8 @@ mod tests {
     fn host(module: &str, name: Name<'_>) -> Option<u64> {
         match (module, name) {
             ("api-ms-win-core-synch-l1-2-0.dll", Name::Name("Sleep")) => Some(0x1000),
-            ("ws2_32.dll", Name::Ordinal(3)) => Some(0x2000),
-            ("msvcp140.dll", _) => Some(0x3000),
+            (m, Name::Ordinal(3)) if m.ends_with("ws2_32.dll") => Some(0x2000),
+            (m, _) if m.starts_with("msvcp140") => Some(0x3000),
             _ => None,
         }
     }
@@ -160,21 +160,29 @@ mod tests {
             (import("xmem.dll", Symbol::Name("XMemFree".into())), Binding::Trap(0xdead_0001)),
             (import("msvcp140.dll", Symbol::Name("?_Xlength_error@std@@YAXPEBD@Z".into())), Binding::Trap(0xdead_0002)),
             (import("kernel32.dll", Symbol::Name("NotOnThisHost".into())), Binding::Trap(0xdead_0003)),
+            (import("msvcp140", Symbol::Name("?_Xout_of_range@std@@YAXPEBD@Z".into())), Binding::Trap(0xdead_0004)),
+            (import(r"c:\temp\ws2_32.dll", Symbol::Ordinal(3)), Binding::Trap(0xdead_0005)),
         ];
         for (i, (imp, want)) in cases.iter().enumerate() {
             assert_eq!(b.resolve(imp, i), *want, "{}!{}", imp.module, imp.symbol);
         }
         assert_eq!(
             *named.lock().unwrap(),
-            ["xmem.dll!XMemFree", "msvcp140.dll!?_Xlength_error@std@@YAXPEBD@Z", "kernel32.dll!NotOnThisHost"],
-            "a title's own copy wins over the host's, and every trap carries its import's name"
+            [
+                "xmem.dll!XMemFree",
+                "msvcp140.dll!?_Xlength_error@std@@YAXPEBD@Z",
+                "kernel32.dll!NotOnThisHost",
+                "msvcp140!?_Xout_of_range@std@@YAXPEBD@Z",
+                r"c:\temp\ws2_32.dll!#3",
+            ],
+            "the title's own copy wins over the host's, with or without .dll; a path never reaches the host; every trap names its import"
         );
         let t = b.tally();
         assert_eq!(t.get(Route::Core(0)), 2);
-        assert_eq!(t.get(Route::Missing(Source::Title)), 1);
+        assert_eq!(t.get(Route::Missing(Source::Title)), 2);
         assert_eq!(
             t.to_string(),
-            "bound: 2 the Core's, 1 host Windows; trapped: 1 console, 1 shipped with the title (not mapped yet), 1 missing on the host"
+            "bound: 2 the Core's, 1 host Windows; trapped: 1 console, 2 shipped with the title (not mapped yet), 2 missing on the host"
         );
         assert_eq!(Tally::default().to_string(), "bound: none; trapped: none");
     }

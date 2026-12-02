@@ -24,7 +24,7 @@ pub mod trap;
 
 pub use binder::{Binder, HostLookup, MakeTrap, Route, Tally};
 pub use exports::{Export, Exports, family};
-pub use modules::{Source, shipped_dlls, source};
+pub use modules::{Source, file_name, is_bare_name, shipped_dlls, source};
 
 /// An imported function, by name or by ordinal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

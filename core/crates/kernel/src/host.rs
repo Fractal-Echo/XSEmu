@@ -27,6 +27,9 @@ fn module(name: &str) -> Option<HMODULE> {
 
 /// The host's address of `name` in `module`, or `None` when the host doesn't have it.
 pub fn lookup(module_name: &str, name: Name<'_>) -> Option<u64> {
+    if !crate::is_bare_name(module_name) {
+        return None;
+    }
     let m = module(module_name)?;
     let found = match name {
         Name::Name(n) => {
@@ -51,5 +54,6 @@ mod tests {
         assert!(lookup("ws2_32.dll", Name::Ordinal(3)).is_some(), "closesocket by ordinal");
         assert!(lookup("kernel32.dll", Name::Name("NoSuchFunctionAnywhere")).is_none());
         assert!(lookup("xmem.dll", Name::Name("XMemAlloc")).is_none(), "console modules aren't on the host");
+        assert!(lookup(r"C:\Windows\System32\kernel32.dll", Name::Name("Sleep")).is_none(), "a path is never loaded");
     }
 }

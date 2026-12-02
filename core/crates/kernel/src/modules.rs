@@ -28,6 +28,18 @@ pub fn source(module: &str, shipped: bool) -> Source {
     if CONSOLE.contains(&m) { Source::Console } else { Source::Host }
 }
 
+/// Whether `module` is a bare file name. A name with a directory or drive in it would make the
+/// host load that file instead of searching System32, so it never reaches the host.
+pub fn is_bare_name(module: &str) -> bool {
+    !module.is_empty() && !module.contains(['\\', '/', ':'])
+}
+
+/// `module` as a lower-case file name: Windows appends `.dll` when an import names none.
+pub fn file_name(module: &str) -> String {
+    let m = module.to_ascii_lowercase();
+    if m.ends_with(".dll") { m } else { m + ".dll" }
+}
+
 /// The lower-case file names of the DLLs in the title's folder (its root: titles ship their DLLs
 /// beside the executable).
 pub fn shipped_dlls(folder: &std::path::Path) -> std::io::Result<std::collections::HashSet<String>> {
@@ -75,6 +87,16 @@ mod tests {
         assert_eq!(source("msvcp140.dll", true), Source::Title, "the title's own runtime wins");
         assert_eq!(source("libhttpclient.gdk.dll", true), Source::Title);
         assert_eq!(source("libhttpclient.gdk.dll", false), Source::Host, "not shipped: the host's, which lacks it, so it traps");
+    }
+
+    #[test]
+    fn only_bare_names_go_to_the_host_and_every_name_has_its_dll_suffix() {
+        for bad in [r"C:\temp\payload.dll", r"\\server\share\x.dll", r"..\x.dll", "dir/x.dll", "c:x.dll", ""] {
+            assert!(!is_bare_name(bad), "{bad}");
+        }
+        assert!(is_bare_name("api-ms-win-core-file-l1-1-0.dll") && is_bare_name("libhttpclient.gdk.dll"));
+        assert_eq!(file_name("MSVCP140"), "msvcp140.dll");
+        assert_eq!(file_name("msvcp140.DLL"), "msvcp140.dll");
     }
 
     #[test]
