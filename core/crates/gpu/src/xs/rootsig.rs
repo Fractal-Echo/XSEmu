@@ -81,7 +81,7 @@ impl Body {
 fn words(bytes: &[u8], at: usize, n: usize) -> Result<Vec<u32>, String> {
     let end = n.checked_mul(4).and_then(|len| at.checked_add(len)).filter(|&e| e <= bytes.len());
     let end = end.ok_or_else(|| format!("RTS0 is {} bytes; {n} words at {at:#x} are past its end", bytes.len()))?;
-    Ok(bytes[at..end].chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
+    Ok(bytes[at..end].as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect())
 }
 
 impl RootSig {
@@ -296,12 +296,10 @@ impl RootSig {
         }
         let wide = version >= V1_1;
         // SAFETY: the caller's contract; a parameter is 8 words.
-        let raw = unsafe { read(d.params.cast(), 8 * d.num_params as usize) }?;
-        let params = raw
-            .chunks_exact(8)
-            .enumerate()
-            .map(|(i, _)| {
-                // SAFETY: the parameter `i` read above.
+        unsafe { read(d.params.cast(), 8 * d.num_params as usize) }?;
+        let params = (0..d.num_params as usize)
+            .map(|i| {
+                // SAFETY: the parameter `i`, in the range checked above.
                 let p = unsafe { &*d.params.add(i) };
                 let body = match p.kind {
                     TABLE => {
