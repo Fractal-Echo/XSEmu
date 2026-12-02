@@ -316,6 +316,15 @@ pub fn prepare_thread() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Readies the calling thread for title code when it isn't yet: a thread that started before the
+/// title ran, which a module calls title code on (a callback). It gets what a thread starting now
+/// gets: its title TLS, then each started image's thread attach calls.
+pub fn ready_thread() {
+    if !prepared() {
+        on_thread(DLL_THREAD_ATTACH);
+    }
+}
+
 /// The calling thread has its title TLS.
 fn prepared() -> bool {
     let Some(slot) = *SLOT.lock().unwrap_or_else(|e| e.into_inner()) else { return false };

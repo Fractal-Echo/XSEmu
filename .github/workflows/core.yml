@@ -37,7 +37,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      # The dispatch tests run translated shaders on WARP: shader model 6.6 with 32-lane waves needs a newer WARP
+      # than Windows ships, so it comes from NuGet and is loaded by path (XSEMU_WARP_DLL); dxil.dll is the SDK's.
+      - name: WARP from NuGet
+        shell: pwsh
+        run: |
+          $version = "1.0.23"
+          $dir = Join-Path $env:RUNNER_TEMP "warp"
+          Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.warp/$version/microsoft.direct3d.warp.$version.nupkg" -OutFile "$dir.zip"
+          Expand-Archive "$dir.zip" $dir
+          "XSEMU_WARP_DLL=$dir\build\native\bin\x64\d3d10warp.dll" >> $env:GITHUB_ENV
+          "XSEMU_REQUIRE_WARP=1" >> $env:GITHUB_ENV
       - run: cargo test --workspace --locked
+      - run: cargo test -p xsemu-gpu --test dispatch --locked -- --nocapture
       - run: cargo build --release --locked -p xsemu-core
       - uses: actions/upload-artifact@v4
         with:

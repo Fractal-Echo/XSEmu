@@ -19,6 +19,7 @@ xsemu-overlay = { path = "crates/overlay" }
 xsemu-shell = { path = "crates/shell" }
 xsemu-harness = { path = "crates/harness" }
 xsemu-kernel = { path = "crates/kernel" }
+xsemu-input = { path = "crates/input" }
 xsemu-loader = { path = "crates/loader" }
 
 iced-x86 = { version = "1", default-features = false, features = ["std", "decoder"] }
@@ -27,6 +28,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
 windows = "0.62.2"
+windows-core = "0.62.2"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

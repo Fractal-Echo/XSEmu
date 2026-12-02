@@ -137,8 +137,11 @@ fn main_loop(
             };
             let runtime: Key<u32> = store.key("kernel.gameruntime").map_err(invalid)?;
             xsemu_kernel::set_game_runtime(xsemu_kernel::GameRuntime::from_choice(store.get(runtime)));
+            let input: Key<u32> = store.key("input.gameinput").map_err(invalid)?;
+            xsemu_input::set_mode(xsemu_input::Mode::from_choice(store.get(input)));
+            xsemu_input::set_title_thread(xsemu_kernel::start::ready_thread);
             Work::Title(
-                title::start(folder, reserved, &sandbox, xsemu_kernel::files::confine)
+                title::start(folder, reserved, &sandbox, confine)
                     .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?,
             )
         }
@@ -264,7 +267,9 @@ fn main_loop(
                 vsync,
                 tearing: presenter.tearing(),
                 notes: match &work {
-                    Work::Title(t) => vec![format!("title: {}", t.name), format!("adapter: {}", gpu.info.name)],
+                    Work::Title(t) => {
+                        vec![format!("title: {}", t.name), format!("adapter: {}", gpu.info.name), xsemu_input::status().into()]
+                    }
                     Work::Harness { workload, gpu: work, .. } => vec![
                         format!("{} title-like threads", workload.threads()),
                         format!("{} MB title RAM, {} MB texture VRAM", workload.ram_bytes() as u64 / MB, work.vram_bytes() / MB),
@@ -398,4 +403,13 @@ fn pace(start: Instant, interval: Duration) {
             std::hint::spin_loop();
         }
     }
+}
+
+/// Makes the title's GameInput, then confines the process to the sandbox, before any title code
+/// runs. The PC's GameInput can't be made at low integrity: loading `GameInput.dll` never returned
+/// there (contained runs 16 to 22, made from title code or just after confining), while made first
+/// it answers and keeps answering once the process is confined (runs 23 and 24).
+fn confine(sandbox: &std::path::Path) -> Result<(), String> {
+    xsemu_input::prepare();
+    xsemu_kernel::files::confine(sandbox)
 }

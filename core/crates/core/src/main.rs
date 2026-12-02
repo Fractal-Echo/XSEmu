@@ -35,6 +35,7 @@ pub fn all_settings() -> Vec<Def> {
     #[cfg(windows)]
     defs.extend_from_slice(xsemu_gpu::SETTINGS);
     defs.extend_from_slice(xsemu_harness::SETTINGS);
+    defs.extend_from_slice(xsemu_input::SETTINGS);
     defs.extend_from_slice(xsemu_kernel::SETTINGS);
     defs.extend_from_slice(xsemu_overlay::SETTINGS);
     defs.extend_from_slice(SETTINGS);
@@ -52,6 +53,9 @@ pub fn title_exports() -> xsemu_kernel::Exports {
         let xs: Vec<_> = xs.iter().map(|e| xsemu_kernel::Export { family: e.module, name: e.name, address: e.address }).collect();
         all.extend(&xs);
     }
+    let input: Vec<_> =
+        xsemu_input::exports().iter().map(|e| xsemu_kernel::Export { family: e.module, name: e.name, address: e.address }).collect();
+    all.extend(&input);
     all
 }
 
@@ -136,5 +140,7 @@ mod tests {
         assert!(exports.find("D3D12_XS", Name::Name("D3D12ConfigureVirtualMemoryX")).is_some());
         assert!(exports.find("d3d12_xs.dll", Name::Name("IID_ID3D12Device")).is_some(), "interface IIDs, as data");
         assert!(exports.find("kernel32.dll", Name::Name("LoadLibraryW")).is_some(), "with the kernel's own");
+        #[cfg(windows)]
+        assert!(exports.find("GameInput.dll", Name::Ordinal(1)).is_some(), "GameInputCreate, by ordinal");
     }
 }

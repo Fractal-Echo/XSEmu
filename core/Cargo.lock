@@ -915,6 +915,7 @@ dependencies = [
  "windows",
  "xsemu-gpu",
  "xsemu-harness",
+ "xsemu-input",
  "xsemu-kernel",
  "xsemu-loader",
  "xsemu-overlay",
@@ -929,6 +930,7 @@ name = "xsemu-gpu"
 version = "0.1.0"
 dependencies = [
  "windows",
+ "windows-core",
  "xsemu-memory",
  "xsemu-settings",
  "xsemu-shader",
@@ -948,6 +950,11 @@ dependencies = [
 [[package]]
 name = "xsemu-input"
 version = "0.1.0"
+dependencies = [
+ "windows",
+ "xsemu-settings",
+ "xsemu-telemetry",
+]
 
 [[package]]
 name = "xsemu-kernel"
