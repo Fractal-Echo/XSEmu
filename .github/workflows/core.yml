@@ -48,8 +48,9 @@ jobs:
           Expand-Archive "$dir.zip" $dir
           "XSEMU_WARP_DLL=$dir\build\native\bin\x64\d3d10warp.dll" >> $env:GITHUB_ENV
           "XSEMU_REQUIRE_WARP=1" >> $env:GITHUB_ENV
-      - run: cargo test --workspace --locked
-      - run: cargo test -p xsemu-gpu --test dispatch --locked -- --nocapture
+      - run: cargo test --workspace --locked -- --skip translated_programs_compute_what_the_reference_does
+      - run: cargo test -p xsemu-gpu --test dispatch --test translated --locked -- --nocapture
+        timeout-minutes: 20
       - run: cargo build --release --locked -p xsemu-core
       - uses: actions/upload-artifact@v4
         with:

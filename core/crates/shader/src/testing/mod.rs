@@ -1,0 +1,344 @@
+//! What the dispatch tests run: compute programs with known inputs, each translated with the test dump
+//! ([`crate::translate::translate_dumping`]) and run by the [`reference`] interpreter, so a test can dispatch the
+//! translation on a host device and compare the two dumps. Hand-written cases cover what one program can pin down (the
+//! empty-EXEC first-lane read, lane reads and writes across halves, partial waves); [`generate`] writes random programs
+//! from the operations the translator and the reference both take, in each layout.
+
+pub mod generate;
+pub mod reference;
+#[cfg(test)]
+mod tests;
+
+use crate::container::native::ComputeIo;
+use crate::container::{HwStage, NativeProgram, StageIo, Wave};
+use crate::ir::Program;
+use crate::isa::{Fields, Inst, Op, Operand, Valu, ValuEnc};
+use crate::translate::{Layout, Refusal, Translated, layout, translate_dumping};
+
+/// A compute program and its dispatch: `groups` groups along x of `threads` threads, `user_data` in the user SGPRs, the
+/// group's x id in the SGPR after them, the thread's index in `v0`.
+#[derive(Clone, Debug)]
+pub struct Case {
+    pub name: String,
+    pub code: Vec<u32>,
+    pub wave: Wave,
+    pub threads: u32,
+    pub groups: u32,
+    pub user_data: Vec<u32>,
+    /// The registers compared, and which of them hold floats (compared with both zeros equal and all NaNs equal).
+    pub dump: Vec<Operand>,
+    pub floats: Vec<bool>,
+}
+
+impl Case {
+    pub fn native(&self) -> NativeProgram {
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave: self.wave,
+            vgprs: 256,
+            sgprs: 106,
+            lds_bytes: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2: (self.user_data.len() as u32) << 1 | 1 << 7, threads: [self.threads, 1, 1] }),
+            code: self.code.clone(),
+        }
+    }
+
+    pub fn translate(&self) -> Result<Translated, Refusal> {
+        translate_dumping(&self.native(), &self.dump)
+    }
+
+    pub fn layout(&self) -> Option<Layout> {
+        Program::build(&self.code, HwStage::Cs, self.wave).ok().map(|p| layout(&p))
+    }
+
+    /// The bytes of the dump: one dword per register per thread.
+    pub fn out_bytes(&self) -> usize {
+        (self.groups * self.threads) as usize * self.dump.len() * 4
+    }
+
+    /// The reference's dump: `None` for registers a thread never wrote.
+    pub fn reference(&self) -> Result<Vec<Option<u32>>, String> {
+        reference::run(&reference::Dispatch {
+            code: &self.code,
+            wave: self.wave,
+            threads: self.threads,
+            groups: self.groups,
+            user_data: &self.user_data,
+            dump: &self.dump,
+        })
+    }
+
+    /// Where the program can end early, in order: the end of each instruction whose prefix, ended there, still goes
+    /// into blocks (no branch leaves it), with that instruction's text.
+    pub fn cuts(&self) -> Vec<(usize, String)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while let Ok(inst) = crate::isa::decode(&self.code, at) {
+            at += inst.words as usize;
+            if at >= self.code.len() {
+                break;
+            }
+            if self.prefix(at).layout().is_some() {
+                out.push((at, inst.to_string()));
+            }
+        }
+        out
+    }
+
+    /// The program's first `words` dwords, ended with `s_endpgm`.
+    pub fn prefix(&self, words: usize) -> Case {
+        let mut code = self.code[..words].to_vec();
+        code.extend(Inst { op: op("s_endpgm"), words: 0, fields: Fields::Sopp { simm16: 0 } }.encode());
+        Case { name: format!("{}@{words}", self.name), code, ..self.clone() }
+    }
+
+    /// Compares a dump against the reference's, naming the first few registers that differ; registers a thread never
+    /// wrote are left out.
+    pub fn check(&self, got: &[u32]) -> Result<(), String> {
+        let want = self.reference()?;
+        if got.len() < want.len() {
+            return Err(format!("{}: {} dwords back, {} expected", self.name, got.len(), want.len()));
+        }
+        let per = self.dump.len();
+        let same = |k: usize, a: u32, b: Option<u32>| {
+            let Some(b) = b else { return true };
+            if a == b {
+                return true;
+            }
+            let (x, y) = (f32::from_bits(a), f32::from_bits(b));
+            self.floats[k] && ((x == 0.0 && y == 0.0) || (x.is_nan() && y.is_nan()))
+        };
+        let bad: Vec<String> = (0..want.len())
+            .filter(|&i| !same(i % per, got[i], want[i]))
+            .take(8)
+            .map(|i| {
+                let t = i / per;
+                format!(
+                    "thread {} group {} {:?}: {:#010x}, expected {:#010x}",
+                    t % self.threads as usize,
+                    t / self.threads as usize,
+                    self.dump[i % per],
+                    got[i],
+                    want[i].unwrap_or(0)
+                )
+            })
+            .collect();
+        if bad.is_empty() { Ok(()) } else { Err(format!("{}:\n  {}", self.name, bad.join("\n  "))) }
+    }
+}
+
+/// The operation with this name.
+pub fn op(name: &str) -> Op {
+    *Op::ALL.iter().find(|o| o.name() == name).unwrap_or_else(|| panic!("no operation {name}"))
+}
+
+/// A small assembler: instructions in order, labels and branches to them.
+#[derive(Default)]
+pub struct Asm {
+    items: Vec<Item>,
+    labels: u32,
+}
+
+enum Item {
+    I(Inst),
+    Label(u32),
+    Branch(Op, u32),
+}
+
+pub type Label = u32;
+
+impl Asm {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn inst(&mut self, op: Op, fields: Fields) {
+        self.items.push(Item::I(Inst { op, words: 0, fields }));
+    }
+
+    pub fn label(&mut self) -> Label {
+        self.labels += 1;
+        self.labels
+    }
+
+    pub fn place(&mut self, l: Label) {
+        self.items.push(Item::Label(l));
+    }
+
+    pub fn branch(&mut self, name: &str, l: Label) {
+        self.items.push(Item::Branch(op(name), l));
+    }
+
+    pub fn sop1(&mut self, name: &str, sdst: Operand, src0: Operand) {
+        self.inst(op(name), Fields::Sop1 { sdst, src0 });
+    }
+
+    pub fn sop2(&mut self, name: &str, sdst: Operand, src0: Operand, src1: Operand) {
+        self.inst(op(name), Fields::Sop2 { sdst, src0, src1 });
+    }
+
+    pub fn sopk(&mut self, name: &str, sdst: Operand, simm16: u16) {
+        self.inst(op(name), Fields::Sopk { sdst, simm16, imm32: None });
+    }
+
+    pub fn sopc(&mut self, name: &str, src0: Operand, src1: Operand) {
+        self.inst(op(name), Fields::Sopc { src0, src1 });
+    }
+
+    /// A vector operation in its own encoding (VOP1, VOP2, VOPC writing VCC or EXEC), or in VOP3 when it has no other.
+    pub fn v(&mut self, name: &str, vdst: u8, src: &[Operand]) {
+        let o = op(name);
+        let enc = match o.format() {
+            crate::isa::Format::Vop1 => ValuEnc::Vop1,
+            crate::isa::Format::Vop2 => ValuEnc::Vop2,
+            crate::isa::Format::Vopc => ValuEnc::Vopc,
+            _ => ValuEnc::Vop3,
+        };
+        self.valu(o, enc, vdst, None, src, 0, 0);
+    }
+
+    /// A vector operation in VOP3, with a scalar destination for compares and carries and source modifiers.
+    pub fn v3(&mut self, name: &str, vdst: u8, sdst: Option<Operand>, src: &[Operand], neg: u8, abs: u8) {
+        self.valu(op(name), ValuEnc::Vop3, vdst, sdst, src, neg, abs);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn valu(&mut self, op: Op, enc: ValuEnc, vdst: u8, sdst: Option<Operand>, src: &[Operand], neg: u8, abs: u8) {
+        let mut v = Valu { enc: Some(enc), vdst, sdst, neg, abs, ..Valu::default() };
+        for (i, s) in src.iter().enumerate() {
+            v.src[i] = Some(*s);
+        }
+        if enc == ValuEnc::Vop3 && op.format() == crate::isa::Format::Vopc {
+            v.vdst = sdst.map_or(106, |s| s.code() as u8);
+        }
+        self.inst(op, Fields::Valu(v));
+    }
+
+    /// The program, ended with `s_endpgm`.
+    pub fn finish(mut self) -> Vec<u32> {
+        self.inst(op("s_endpgm"), Fields::Sopp { simm16: 0 });
+        let mut at = std::collections::HashMap::new();
+        let mut pos = 0i64;
+        for item in &self.items {
+            match item {
+                Item::I(i) => pos += i.encode().len() as i64,
+                Item::Label(l) => {
+                    at.insert(*l, pos);
+                }
+                Item::Branch(..) => pos += 1,
+            }
+        }
+        let mut out = Vec::new();
+        for item in self.items {
+            match item {
+                Item::I(i) => out.extend(i.encode()),
+                Item::Label(_) => {}
+                Item::Branch(op, l) => {
+                    let simm16 = (at[&l] - out.len() as i64 - 1) as i16 as u16;
+                    out.extend(Inst { op, words: 0, fields: Fields::Sopp { simm16 } }.encode());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Every case the dispatch tests run: the hand-written ones, then generated programs of each kind in each wave size,
+/// some with a partial last wave.
+pub fn suite() -> Vec<Case> {
+    let mut out = cases();
+    for seed in 0..24u64 {
+        let pick = |sizes: &[u32]| sizes[seed as usize % sizes.len()];
+        out.push(generate::lane_local(seed, Wave::W32, pick(&[64, 40])));
+        out.push(generate::lane_local(seed, Wave::W64, pick(&[128, 96])));
+        out.push(generate::any(seed, Wave::W32, pick(&[64, 40, 96])));
+        out.push(generate::any(seed, Wave::W64, pick(&[128, 40, 96])));
+    }
+    out
+}
+
+/// The hand-written cases.
+pub fn cases() -> Vec<Case> {
+    use Operand::*;
+    let v = Vgpr;
+    let s = Sgpr;
+    let mut out = Vec::new();
+
+    // First-lane reads of a 64-lane wave under each kind of EXEC: the lower half empty and the upper not reads the upper
+    // half's first lane, an empty EXEC reads lane 0.
+    let mut a = Asm::new();
+    a.v("v_add_nc_u32", 1, &[Literal(1000), v(0)]);
+    a.sop1("s_mov_b64", s(10), ExecLo);
+    let reads: [(u32, u32); 6] = [(0, 0xFFFF_FFFF), (0, 0x0100_0000), (0xF0, 0), (0, 0), (0x8000_0000, 1), (0xFFFF_FFFF, 0xFFFF_FFFF)];
+    for (i, &(lo, hi)) in reads.iter().enumerate() {
+        a.sop1("s_mov_b32", ExecLo, Literal(lo));
+        a.sop1("s_mov_b32", ExecHi, Literal(hi));
+        a.v("v_readfirstlane_b32", 20 + i as u8, &[v(1)]);
+    }
+    a.sop1("s_mov_b64", ExecLo, s(10));
+    for i in 0..reads.len() as u8 {
+        a.v("v_mov_b32", 2 + i, &[s(20 + i)]);
+    }
+    out.push(Case {
+        name: "readfirstlane-exec".into(),
+        code: a.finish(),
+        wave: Wave::W64,
+        threads: 128,
+        groups: 2,
+        user_data: Vec::new(),
+        dump: (2..8).map(v).collect(),
+        floats: vec![false; 6],
+    });
+
+    // Lane reads and writes across the halves, by a constant lane and by a lane in an SGPR, and v_mbcnt over a mask.
+    let mut a = Asm::new();
+    a.v("v_mul_lo_u32", 1, &[v(0), Literal(0x9E37_79B9)]);
+    a.v("v_readlane_b32", 10, &[v(1), Int(37)]);
+    a.v("v_readlane_b32", 11, &[v(1), Int(5)]);
+    a.sop1("s_mov_b32", s(12), s(0));
+    a.v("v_readlane_b32", 13, &[v(1), s(12)]);
+    a.v("v_mov_b32", 2, &[v(0)]);
+    a.v("v_writelane_b32", 2, &[s(10), Int(3)]);
+    a.v("v_writelane_b32", 2, &[s(11), Int(40)]);
+    a.v("v_mov_b32", 3, &[s(10)]);
+    a.v("v_mov_b32", 4, &[s(13)]);
+    a.v3("v_cmp_gt_u32", 0, Some(s(20)), &[v(1), Literal(0x8000_0000)], 0, 0);
+    a.v("v_mbcnt_lo_u32_b32", 5, &[s(20), Int(0)]);
+    a.v("v_mbcnt_hi_u32_b32", 5, &[s(21), v(5)]);
+    out.push(Case {
+        name: "lanes-across-halves".into(),
+        code: a.finish(),
+        wave: Wave::W64,
+        threads: 64,
+        groups: 3,
+        user_data: vec![50, 0, 0, 0],
+        dump: (2..6).map(v).collect(),
+        floats: vec![false; 4],
+    });
+
+    // A partial last wave in each wave size: threads past the group's end never run, and EXEC starts without them.
+    for (wave, threads) in [(Wave::W32, 40), (Wave::W64, 96), (Wave::W64, 40)] {
+        let mut a = Asm::new();
+        let all = if wave == Wave::W64 { "s_bcnt1_i32_b64" } else { "s_bcnt1_i32_b32" };
+        a.sop1(all, s(10), ExecLo);
+        a.v("v_mov_b32", 1, &[s(10)]);
+        a.v("v_mbcnt_lo_u32_b32", 2, &[ExecLo, Int(0)]);
+        if wave == Wave::W64 {
+            a.v("v_mbcnt_hi_u32_b32", 2, &[ExecHi, v(2)]);
+        }
+        a.v("v_add_nc_u32", 3, &[s(4), v(0)]);
+        out.push(Case {
+            name: format!("partial-wave{}-{threads}", if wave == Wave::W64 { 64 } else { 32 }),
+            code: a.finish(),
+            wave,
+            threads,
+            groups: 2,
+            user_data: vec![7, 0, 0, 0],
+            dump: vec![v(1), v(2), v(3)],
+            floats: vec![false; 3],
+        });
+    }
+    out
+}

@@ -30,5 +30,8 @@ windows = { workspace = true, features = [
 ] }
 windows-core.workspace = true
 
+[dev-dependencies]
+xsemu-shader = { workspace = true, features = ["testing"] }
+
 [lints]
 workspace = true

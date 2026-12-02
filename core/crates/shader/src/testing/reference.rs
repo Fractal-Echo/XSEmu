@@ -1,0 +1,822 @@
+//! A reference interpreter of GFX10 compute programs, for checking what the translator writes against: one console wave
+//! at a time, its scalar state and each lane's VGPRs, written from the ISA's description of each operation and not from
+//! the translator's lowering. It takes the scalar and vector ALU operations the dispatch tests use and refuses the rest
+//! by name. Waves run one after another: nothing they can do yet (no memory, no LDS) lets one wave see another.
+
+use crate::container::Wave;
+use crate::isa::{Fields, Op, Operand, Valu, ValuEnc, decode};
+
+/// What a dispatch runs: groups along x of `threads` console threads each, `user_data` in the user SGPRs, the group's x
+/// id in the SGPR after them and the thread's index in `v0`.
+pub struct Dispatch<'a> {
+    pub code: &'a [u32],
+    pub wave: Wave,
+    pub threads: u32,
+    pub groups: u32,
+    pub user_data: &'a [u32],
+    pub dump: &'a [Operand],
+}
+
+/// The dump the translated program writes for the same dispatch: `dump[k]` of thread `t` of group `g` at dword
+/// `(g * threads + t) * dump.len() + k`; `None` where the program never wrote that register in that thread (its value
+/// is undefined, on the console as in the translation).
+pub fn run(d: &Dispatch<'_>) -> Result<Vec<Option<u32>>, String> {
+    let lanes = if d.wave == Wave::W64 { 64 } else { 32 };
+    let per = d.dump.len();
+    let mut out = vec![None; (d.groups * d.threads) as usize * per];
+    for g in 0..d.groups {
+        for w in 0..d.threads.div_ceil(lanes) {
+            let mut st = State::new(lanes as usize);
+            for (i, &u) in d.user_data.iter().chain([g].iter()).enumerate() {
+                st.swrite(Operand::Sgpr(i as u8), u)?;
+            }
+            let mut exec = 0u64;
+            for l in 0..lanes {
+                let t = w * lanes + l;
+                st.v[l as usize][0] = t;
+                st.vdef[l as usize][0] = true;
+                if t < d.threads {
+                    exec |= 1 << l;
+                }
+            }
+            st.set_mask(EXEC, exec);
+            st.run(d.code)?;
+            for l in 0..lanes {
+                let t = w * lanes + l;
+                if t >= d.threads {
+                    continue;
+                }
+                for (k, &o) in d.dump.iter().enumerate() {
+                    out[(g * d.threads + t) as usize * per + k] = st.defined(o, l as usize).then(|| st.vread(o, l as usize)).transpose()?;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+const VCC: usize = 106;
+const EXEC: usize = 126;
+const STEPS: usize = 1 << 20;
+
+struct State {
+    lanes: usize,
+    /// Scalar registers by operand code: SGPRs, VCC, trap temporaries, M0, EXEC.
+    s: [u32; 128],
+    scc: bool,
+    v: Vec<[u32; 256]>,
+    /// Which registers have been written: scalar ones, and each lane's VGPRs.
+    sdef: [bool; 128],
+    vdef: Vec<[bool; 256]>,
+}
+
+fn err<T>(what: impl std::fmt::Display) -> Result<T, String> {
+    Err(what.to_string())
+}
+
+fn missing(name: &str) -> String {
+    format!("{name} isn't in the reference")
+}
+
+fn sext(x: u32, bits: u32) -> i32 {
+    ((x << (32 - bits)) as i32) >> (32 - bits)
+}
+
+fn reg(o: Operand) -> Option<usize> {
+    match o {
+        Operand::Sgpr(_) | Operand::VccLo | Operand::VccHi | Operand::Ttmp(_) | Operand::M0 | Operand::ExecLo | Operand::ExecHi => {
+            Some(o.code().into())
+        }
+        _ => None,
+    }
+}
+
+fn logic(stem: &str, a: u64, b: u64) -> Option<u64> {
+    Some(match stem {
+        "and" => a & b,
+        "or" => a | b,
+        "xor" => a ^ b,
+        "andn2" => a & !b,
+        "orn2" => a | !b,
+        "andn1" => !a & b,
+        "orn1" => !a | b,
+        "nand" => !(a & b),
+        "nor" => !(a | b),
+        "xnor" => !(a ^ b),
+        _ => return None,
+    })
+}
+
+/// A bit field of a `bits`-wide register: `width` bits from `offset`, sign-extended when `signed`. A signed field
+/// reaching past the register's top takes the register's sign bit there.
+fn bfe(x: u64, offset: u32, width: u32, signed: bool, bits: u32) -> u64 {
+    if width == 0 {
+        return 0;
+    }
+    let v = if signed { ((((x << (64 - bits)) as i64) >> (64 - bits)) >> offset) as u64 } else { x >> offset };
+    if width >= 64 {
+        return v;
+    }
+    let v = v & ((1u64 << width) - 1);
+    if signed && (v >> (width - 1)) & 1 != 0 { v | (u64::MAX << width) } else { v }
+}
+
+fn first_set(x: u32) -> u32 {
+    if x == 0 { u32::MAX } else { x.trailing_zeros() }
+}
+
+fn last_set(x: u32) -> u32 {
+    if x == 0 { u32::MAX } else { x.leading_zeros() }
+}
+
+fn sign_bits(x: u32) -> u32 {
+    if x == 0 || x == u32::MAX { u32::MAX } else { (x ^ ((x as i32 >> 31) as u32)).leading_zeros() }
+}
+
+impl State {
+    fn new(lanes: usize) -> Self {
+        State { lanes, s: [0; 128], scc: false, v: vec![[0; 256]; lanes], sdef: [false; 128], vdef: vec![[false; 256]; lanes] }
+    }
+
+    fn defined(&self, o: Operand, lane: usize) -> bool {
+        match (o, reg(o)) {
+            (Operand::Vgpr(n), _) => self.vdef[lane][usize::from(n)],
+            (_, Some(r)) => self.sdef[r],
+            _ => true,
+        }
+    }
+
+    fn full(&self) -> u64 {
+        if self.lanes == 64 { u64::MAX } else { 0xFFFF_FFFF }
+    }
+
+    /// The lane mask at register `code`: a pair in wave64, one register in wave32.
+    fn mask(&self, code: usize) -> u64 {
+        let lo = u64::from(self.s[code]);
+        if self.lanes == 64 { lo | u64::from(self.s[code + 1]) << 32 } else { lo }
+    }
+
+    fn set_mask(&mut self, code: usize, m: u64) {
+        self.s[code] = m as u32;
+        self.sdef[code] = true;
+        if self.lanes == 64 {
+            self.s[code + 1] = (m >> 32) as u32;
+            self.sdef[code + 1] = true;
+        }
+    }
+
+    fn exec(&self) -> u64 {
+        self.mask(EXEC)
+    }
+
+    fn sread(&self, o: Operand) -> Result<u32, String> {
+        if let Some(r) = reg(o) {
+            return Ok(self.s[r]);
+        }
+        Ok(match o {
+            Operand::Null => 0,
+            Operand::Int(n) => n as i32 as u32,
+            Operand::Float(f) => f.value().to_bits(),
+            Operand::Literal(v) => v,
+            Operand::Scc => self.scc.into(),
+            Operand::Vccz => (self.mask(VCC) == 0).into(),
+            Operand::Execz => (self.exec() == 0).into(),
+            o => return err(format!("the source {o:?}")),
+        })
+    }
+
+    fn sread64(&self, o: Operand, signed: bool) -> Result<u64, String> {
+        if let Some(r) = reg(o) {
+            return Ok(u64::from(self.s[r]) | u64::from(self.s[r + 1]) << 32);
+        }
+        Ok(match o {
+            Operand::Int(n) => n as i64 as u64,
+            Operand::Float(f) => f64::from(f.value()).to_bits(),
+            Operand::Literal(v) if signed => v as i32 as i64 as u64,
+            o => self.sread(o)?.into(),
+        })
+    }
+
+    fn swrite(&mut self, o: Operand, v: u32) -> Result<(), String> {
+        match (o, reg(o)) {
+            (Operand::Null, _) => Ok(()),
+            (_, Some(r)) => {
+                self.s[r] = v;
+                self.sdef[r] = true;
+                Ok(())
+            }
+            _ => err(format!("the destination {o:?}")),
+        }
+    }
+
+    fn swrite64(&mut self, o: Operand, v: u64) -> Result<(), String> {
+        match (o, reg(o)) {
+            (Operand::Null, _) => Ok(()),
+            (_, Some(r)) => {
+                self.s[r] = v as u32;
+                self.s[r + 1] = (v >> 32) as u32;
+                self.sdef[r] = true;
+                self.sdef[r + 1] = true;
+                Ok(())
+            }
+            _ => err(format!("the destination {o:?}")),
+        }
+    }
+
+    fn vread(&self, o: Operand, lane: usize) -> Result<u32, String> {
+        match o {
+            Operand::Vgpr(n) => Ok(self.v[lane][usize::from(n)]),
+            o => self.sread(o),
+        }
+    }
+
+    /// A lane-mask source: a register's mask, or a constant.
+    fn mask_src(&self, o: Operand) -> Result<u64, String> {
+        match reg(o) {
+            Some(r) => Ok(self.mask(r)),
+            None => Ok(self.sread64(o, true)? & self.full()),
+        }
+    }
+
+    fn run(&mut self, code: &[u32]) -> Result<(), String> {
+        let mut pc = 0usize;
+        for _ in 0..STEPS {
+            let inst = decode(code, pc).map_err(|e| format!("dword {pc}: {e:?}"))?;
+            let next = pc + inst.words as usize;
+            let name = inst.op.name();
+            match &inst.fields {
+                Fields::Sopp { simm16 } => {
+                    let target = (next as i64 + i64::from(*simm16 as i16)) as usize;
+                    let taken = match name {
+                        "s_endpgm" => return Ok(()),
+                        "s_branch" => true,
+                        "s_cbranch_scc0" => !self.scc,
+                        "s_cbranch_scc1" => self.scc,
+                        "s_cbranch_vccz" => self.mask(VCC) == 0,
+                        "s_cbranch_vccnz" => self.mask(VCC) != 0,
+                        "s_cbranch_execz" => self.exec() == 0,
+                        "s_cbranch_execnz" => self.exec() != 0,
+                        "s_nop" | "s_waitcnt" | "s_barrier" | "s_sleep" | "s_setprio" | "s_clause" => false,
+                        _ => return err(missing(name)),
+                    };
+                    pc = if taken { target } else { next };
+                    continue;
+                }
+                Fields::Sop2 { sdst, src0, src1 } => self.sop2(name, *sdst, *src0, *src1)?,
+                Fields::Sop1 { sdst, src0 } => self.sop1(name, *sdst, *src0)?,
+                Fields::Sopk { sdst, simm16, .. } => self.sopk(name, *sdst, *simm16)?,
+                Fields::Sopc { src0, src1 } => self.sopc(name, *src0, *src1)?,
+                Fields::Valu(v) => self.valu(inst.op, v)?,
+                _ => return err(missing(name)),
+            }
+            pc = next;
+        }
+        err("the program ran too long")
+    }
+
+    fn sop2(&mut self, name: &str, d: Operand, s0: Operand, s1: Operand) -> Result<(), String> {
+        let stem = &name[2..];
+        match stem {
+            "ashr_i64" => {
+                let (a, b) = (self.sread64(s0, true)?, self.sread(s1)?);
+                let r = ((a as i64) >> (b & 63)) as u64;
+                self.scc = r != 0;
+                return self.swrite64(d, r);
+            }
+            "bfe_u64" | "bfe_i64" => {
+                let (a, b) = (self.sread64(s0, false)?, self.sread(s1)?);
+                let r = bfe(a, b & 63, (b >> 16) & 0x7F, stem == "bfe_i64", 64);
+                self.scc = r != 0;
+                return self.swrite64(d, r);
+            }
+            "lshl_b64" | "lshr_b64" => {
+                let (a, b) = (self.sread64(s0, false)?, self.sread(s1)?);
+                let r = if stem == "lshl_b64" { a << (b & 63) } else { a >> (b & 63) };
+                self.scc = r != 0;
+                return self.swrite64(d, r);
+            }
+            "bfm_b64" => {
+                let (a, b) = (self.sread(s0)?, self.sread(s1)?);
+                return self.swrite64(d, (1u64 << (a & 63)).wrapping_sub(1) << (b & 63));
+            }
+            _ => {}
+        }
+        if let Some(op) = stem.strip_suffix("_b64") {
+            let (a, b) = (self.sread64(s0, false)?, self.sread64(s1, false)?);
+            let r = match (op, logic(op, a, b)) {
+                (_, Some(r)) => {
+                    self.scc = r != 0;
+                    r
+                }
+                ("cselect", _) => {
+                    if self.scc {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                _ => return err(missing(name)),
+            };
+            return self.swrite64(d, r);
+        }
+        let (a, b) = (self.sread(s0)?, self.sread(s1)?);
+        let (ai, bi) = (a as i32, b as i32);
+        let r = match stem {
+            "add_u32" => {
+                let t = u64::from(a) + u64::from(b);
+                self.scc = t >> 32 != 0;
+                t as u32
+            }
+            "sub_u32" => {
+                self.scc = b > a;
+                a.wrapping_sub(b)
+            }
+            "addc_u32" => {
+                let t = u64::from(a) + u64::from(b) + u64::from(self.scc);
+                self.scc = t >> 32 != 0;
+                t as u32
+            }
+            "subb_u32" => {
+                let t = u64::from(a).wrapping_sub(u64::from(b)).wrapping_sub(u64::from(self.scc));
+                self.scc = t >> 32 != 0;
+                t as u32
+            }
+            "add_i32" => {
+                let (r, o) = ai.overflowing_add(bi);
+                self.scc = o;
+                r as u32
+            }
+            "sub_i32" => {
+                let (r, o) = ai.overflowing_sub(bi);
+                self.scc = o;
+                r as u32
+            }
+            "min_i32" | "max_i32" | "min_u32" | "max_u32" => {
+                let first = match stem {
+                    "min_i32" => ai < bi,
+                    "max_i32" => ai > bi,
+                    "min_u32" => a < b,
+                    _ => a > b,
+                };
+                self.scc = first;
+                if first { a } else { b }
+            }
+            "lshl_b32" | "lshr_b32" | "ashr_i32" => {
+                let r = match stem {
+                    "lshl_b32" => a << (b & 31),
+                    "lshr_b32" => a >> (b & 31),
+                    _ => (ai >> (b & 31)) as u32,
+                };
+                self.scc = r != 0;
+                r
+            }
+            "lshl1_add_u32" | "lshl2_add_u32" | "lshl3_add_u32" | "lshl4_add_u32" => {
+                let n = u32::from(stem.as_bytes()[4] - b'0');
+                let t = (u64::from(a) << n) + u64::from(b);
+                self.scc = t >> 32 != 0;
+                t as u32
+            }
+            "bfm_b32" => (1u32 << (a & 31)).wrapping_sub(1) << (b & 31),
+            "cselect_b32" => {
+                if self.scc {
+                    a
+                } else {
+                    b
+                }
+            }
+            "mul_i32" => a.wrapping_mul(b),
+            "mul_hi_u32" => ((u64::from(a) * u64::from(b)) >> 32) as u32,
+            "mul_hi_i32" => ((i64::from(ai) * i64::from(bi)) >> 32) as u32,
+            "bfe_u32" | "bfe_i32" => {
+                let r = bfe(a.into(), b & 31, (b >> 16) & 0x7F, stem == "bfe_i32", 32) as u32;
+                self.scc = r != 0;
+                r
+            }
+            "absdiff_i32" => {
+                let r = ai.wrapping_sub(bi).unsigned_abs();
+                self.scc = r != 0;
+                r
+            }
+            "pack_ll_b32_b16" => (a & 0xFFFF) | b << 16,
+            "pack_lh_b32_b16" => (a & 0xFFFF) | (b & 0xFFFF_0000),
+            "pack_hh_b32_b16" => a >> 16 | (b & 0xFFFF_0000),
+            _ => {
+                let op = stem.strip_suffix("_b32").ok_or_else(|| missing(name))?;
+                let r = logic(op, a.into(), b.into()).ok_or_else(|| missing(name))? as u32;
+                self.scc = r != 0;
+                r
+            }
+        };
+        self.swrite(d, r)
+    }
+
+    fn sop1(&mut self, name: &str, d: Operand, s0: Operand) -> Result<(), String> {
+        let stem = &name[2..];
+        for (suffix, wide) in [("_saveexec_b64", true), ("_wrexec_b64", true), ("_saveexec_b32", false), ("_wrexec_b32", false)] {
+            let Some(op) = stem.strip_suffix(suffix) else { continue };
+            if wide != (self.lanes == 64) {
+                return err(format!("{name} in a wave of {}", self.lanes));
+            }
+            let s = if wide { self.sread64(s0, false)? } else { self.sread(s0)?.into() };
+            let old = self.exec();
+            let new = logic(op, s, old).ok_or_else(|| missing(name))? & self.full();
+            self.set_mask(EXEC, new);
+            self.scc = new != 0;
+            let written = if suffix.starts_with("_saveexec") { old } else { new };
+            return if wide { self.swrite64(d, written) } else { self.swrite(d, written as u32) };
+        }
+        match stem {
+            "mov_b64" => {
+                let a = self.sread64(s0, false)?;
+                return self.swrite64(d, a);
+            }
+            "cmov_b64" => {
+                let a = self.sread64(s0, false)?;
+                return if self.scc { self.swrite64(d, a) } else { Ok(()) };
+            }
+            "not_b64" => {
+                let r = !self.sread64(s0, false)?;
+                self.scc = r != 0;
+                return self.swrite64(d, r);
+            }
+            "bcnt1_i32_b64" | "bcnt0_i32_b64" => {
+                let a = self.sread64(s0, false)?;
+                let r = if stem.starts_with("bcnt1") { a.count_ones() } else { a.count_zeros() };
+                self.scc = r != 0;
+                return self.swrite(d, r);
+            }
+            _ => {}
+        }
+        let a = self.sread(s0)?;
+        let r = match stem {
+            "mov_b32" => a,
+            "cmov_b32" => {
+                if !self.scc {
+                    return Ok(());
+                }
+                a
+            }
+            "not_b32" | "bcnt1_i32_b32" | "bcnt0_i32_b32" | "abs_i32" => {
+                let r = match stem {
+                    "not_b32" => !a,
+                    "bcnt1_i32_b32" => a.count_ones(),
+                    "bcnt0_i32_b32" => a.count_zeros(),
+                    _ => (a as i32).unsigned_abs(),
+                };
+                self.scc = r != 0;
+                r
+            }
+            "brev_b32" => a.reverse_bits(),
+            "ff1_i32_b32" => first_set(a),
+            "ff0_i32_b32" => first_set(!a),
+            "flbit_i32_b32" => last_set(a),
+            "flbit_i32" => sign_bits(a),
+            "sext_i32_i8" => sext(a, 8) as u32,
+            "sext_i32_i16" => sext(a, 16) as u32,
+            "bitset0_b32" | "bitset1_b32" => {
+                let old = self.sread(d)?;
+                let bit = 1u32 << (a & 31);
+                if stem == "bitset1_b32" { old | bit } else { old & !bit }
+            }
+            _ => return err(missing(name)),
+        };
+        self.swrite(d, r)
+    }
+
+    fn sopk(&mut self, name: &str, d: Operand, imm: u16) -> Result<(), String> {
+        let k = imm as i16 as i32;
+        let r = match &name[2..] {
+            "movk_i32" => k as u32,
+            "cmovk_i32" => {
+                if !self.scc {
+                    return Ok(());
+                }
+                k as u32
+            }
+            "addk_i32" => {
+                let (r, o) = (self.sread(d)? as i32).overflowing_add(k);
+                self.scc = o;
+                r as u32
+            }
+            "mulk_i32" => (self.sread(d)? as i32).wrapping_mul(k) as u32,
+            _ => return err(missing(name)),
+        };
+        self.swrite(d, r)
+    }
+
+    fn sopc(&mut self, name: &str, s0: Operand, s1: Operand) -> Result<(), String> {
+        let stem = &name[2..];
+        self.scc = if let Some(rest) = stem.strip_prefix("cmp_") {
+            let (cond, ty) = rest.split_at(2);
+            let (a, b) = match ty {
+                "_u64" => (i128::from(self.sread64(s0, false)?), i128::from(self.sread64(s1, false)?)),
+                "_i32" => (i128::from(self.sread(s0)? as i32), i128::from(self.sread(s1)? as i32)),
+                _ => (i128::from(self.sread(s0)?), i128::from(self.sread(s1)?)),
+            };
+            match cond {
+                "eq" => a == b,
+                "lg" => a != b,
+                "lt" => a < b,
+                "ge" => a >= b,
+                "gt" => a > b,
+                "le" => a <= b,
+                _ => return err(missing(name)),
+            }
+        } else if let Some(rest) = stem.strip_prefix("bitcmp") {
+            let bit = if rest.ends_with("_b64") {
+                (self.sread64(s0, false)? >> (self.sread(s1)? & 63)) & 1
+            } else {
+                u64::from((self.sread(s0)? >> (self.sread(s1)? & 31)) & 1)
+            };
+            (bit != 0) == rest.starts_with('1')
+        } else {
+            return err(missing(name));
+        };
+        Ok(())
+    }
+
+    fn valu(&mut self, op: Op, v: &Valu) -> Result<(), String> {
+        let name = op.name();
+        if matches!(name, "v_nop" | "v_pipeflush" | "v_clrexcp") {
+            return Ok(());
+        }
+        if v.dpp.is_some() || v.sdwa.is_some() || v.opsel != 0 || v.clamp || v.omod != 0 {
+            return err(format!("{name} with a modifier the reference doesn't take"));
+        }
+        let src = |i: usize| v.src[i].ok_or_else(|| format!("{name} without source {i}"));
+        let sdst = || Operand::scalar(v.vdst).ok_or_else(|| format!("{name}'s destination"));
+        let exec = self.exec();
+        match name {
+            "v_readfirstlane_b32" => {
+                let lane = if exec == 0 { 0 } else { exec.trailing_zeros() as usize };
+                let x = self.vread(src(0)?, lane)?;
+                return self.swrite(sdst()?, x);
+            }
+            "v_readlane_b32" => {
+                let lane = self.sread(src(1)?)? as usize & (self.lanes - 1);
+                let x = self.vread(src(0)?, lane)?;
+                return self.swrite(sdst()?, x);
+            }
+            "v_writelane_b32" => {
+                let lane = self.sread(src(1)?)? as usize & (self.lanes - 1);
+                let x = self.sread(src(0)?)?;
+                self.v[lane][usize::from(v.vdst)] = x;
+                self.vdef[lane][usize::from(v.vdst)] = true;
+                return Ok(());
+            }
+            _ => {}
+        }
+        let compare = name.starts_with("v_cmp");
+        let mut bits = 0u64;
+        let mut results = Vec::with_capacity(self.lanes);
+        for l in 0..self.lanes {
+            if (exec >> l) & 1 == 0 {
+                results.push(None);
+                continue;
+            }
+            let (r, bit) = if compare { (None, self.cmp(name, v, l)?) } else { self.lane(name, v, l)? };
+            if bit {
+                bits |= 1 << l;
+            }
+            results.push(r);
+        }
+        for (l, r) in results.into_iter().enumerate() {
+            if let Some(r) = r {
+                self.v[l][usize::from(v.vdst)] = r;
+                self.vdef[l][usize::from(v.vdst)] = true;
+            }
+        }
+        let mask_dst = if compare {
+            match v.enc {
+                Some(ValuEnc::Vop3) => v.sdst,
+                _ => v.sdst.or(Some(Operand::VccLo)),
+            }
+        } else if name.contains("_co_") {
+            v.sdst
+        } else {
+            None
+        };
+        match mask_dst {
+            None | Some(Operand::Null) => Ok(()),
+            Some(o) => {
+                let r = reg(o).ok_or_else(|| format!("{name} writing {o:?}"))?;
+                self.set_mask(r, bits);
+                Ok(())
+            }
+        }
+    }
+
+    fn u(&self, v: &Valu, i: usize, l: usize) -> Result<u32, String> {
+        self.vread(v.src[i].ok_or("a missing source")?, l)
+    }
+
+    fn f(&self, v: &Valu, i: usize, l: usize) -> Result<f32, String> {
+        let mut x = f32::from_bits(self.u(v, i, l)?);
+        if (v.abs >> i) & 1 != 0 {
+            x = x.abs();
+        }
+        if (v.neg >> i) & 1 != 0 {
+            x = -x;
+        }
+        Ok(x)
+    }
+
+    fn cmp(&self, name: &str, v: &Valu, l: usize) -> Result<bool, String> {
+        let rest = name.strip_prefix("v_cmpx_").or_else(|| name.strip_prefix("v_cmp_")).unwrap_or(name);
+        let (cond, ty) = rest.rsplit_once('_').ok_or_else(|| missing(name))?;
+        Ok(match ty {
+            "f32" => {
+                let (a, b) = (self.f(v, 0, l)?, self.f(v, 1, l)?);
+                let un = a.is_nan() || b.is_nan();
+                match cond {
+                    "f" => false,
+                    "lt" => a < b,
+                    "eq" => a == b,
+                    "le" => a <= b,
+                    "gt" => a > b,
+                    "lg" => !un && a != b,
+                    "ge" => a >= b,
+                    "o" => !un,
+                    "u" => un,
+                    "nge" => un || a < b,
+                    "nlg" => un || a == b,
+                    "ngt" => un || a <= b,
+                    "nle" => un || a > b,
+                    "neq" => un || a != b,
+                    "nlt" => un || a >= b,
+                    "tru" => true,
+                    _ => return err(missing(name)),
+                }
+            }
+            "i32" | "u32" => {
+                let (a, b) = (self.u(v, 0, l)?, self.u(v, 1, l)?);
+                let (a, b) = if ty == "i32" { (i64::from(a as i32), i64::from(b as i32)) } else { (a.into(), b.into()) };
+                match cond {
+                    "f" => false,
+                    "t" => true,
+                    "eq" => a == b,
+                    "ne" | "lg" => a != b,
+                    "lt" => a < b,
+                    "le" => a <= b,
+                    "gt" => a > b,
+                    "ge" => a >= b,
+                    _ => return err(missing(name)),
+                }
+            }
+            _ => return err(missing(name)),
+        })
+    }
+
+    /// One lane of a vector operation: its result and its lane-mask bit (a carry out).
+    fn lane(&self, name: &str, v: &Valu, l: usize) -> Result<(Option<u32>, bool), String> {
+        let u = |i: usize| self.u(v, i, l);
+        let f = |i: usize| self.f(v, i, l);
+        let k = || v.k.map(f32::from_bits).ok_or("a missing constant");
+        let u24 = |x: u32| u64::from(x & 0xFF_FFFF);
+        let i24 = |x: u32| i64::from(sext(x & 0xFF_FFFF, 24));
+        let lane_bit = |o: Option<Operand>| -> Result<bool, String> { Ok((self.mask_src(o.ok_or("a missing mask")?)? >> l) & 1 != 0) };
+        let med3 = |a: f32, b: f32, c: f32| a.min(b).max(a.max(b).min(c));
+        let r: u32 = match name {
+            "v_mov_b32" => u(0)?,
+            "v_not_b32" => !u(0)?,
+            "v_bfrev_b32" => u(0)?.reverse_bits(),
+            "v_ffbl_b32" => first_set(u(0)?),
+            "v_ffbh_u32" => last_set(u(0)?),
+            "v_ffbh_i32" => sign_bits(u(0)?),
+            "v_add_nc_u32" | "v_add_nc_i32" => u(0)?.wrapping_add(u(1)?),
+            "v_sub_nc_u32" | "v_sub_nc_i32" => u(0)?.wrapping_sub(u(1)?),
+            "v_subrev_nc_u32" => u(1)?.wrapping_sub(u(0)?),
+            "v_mul_lo_u32" | "v_mul_lo_i32" => u(0)?.wrapping_mul(u(1)?),
+            "v_mul_hi_u32" => ((u64::from(u(0)?) * u64::from(u(1)?)) >> 32) as u32,
+            "v_mul_hi_i32" => ((i64::from(u(0)? as i32) * i64::from(u(1)? as i32)) >> 32) as u32,
+            "v_mul_u32_u24" => (u24(u(0)?) * u24(u(1)?)) as u32,
+            "v_mul_hi_u32_u24" => ((u24(u(0)?) * u24(u(1)?)) >> 32) as u32,
+            "v_mul_i32_i24" => (i24(u(0)?) * i24(u(1)?)) as u32,
+            "v_mul_hi_i32_i24" => ((i24(u(0)?) * i24(u(1)?)) >> 32) as u32,
+            "v_mad_u32_u24" => ((u24(u(0)?) * u24(u(1)?)) as u32).wrapping_add(u(2)?),
+            "v_mad_i32_i24" => ((i24(u(0)?) * i24(u(1)?)) as u32).wrapping_add(u(2)?),
+            "v_and_b32" => u(0)? & u(1)?,
+            "v_or_b32" => u(0)? | u(1)?,
+            "v_xor_b32" => u(0)? ^ u(1)?,
+            "v_xnor_b32" => !(u(0)? ^ u(1)?),
+            "v_lshlrev_b32" => u(1)? << (u(0)? & 31),
+            "v_lshrrev_b32" => u(1)? >> (u(0)? & 31),
+            "v_ashrrev_i32" => ((u(1)? as i32) >> (u(0)? & 31)) as u32,
+            "v_min_u32" => u(0)?.min(u(1)?),
+            "v_max_u32" => u(0)?.max(u(1)?),
+            "v_min_i32" => (u(0)? as i32).min(u(1)? as i32) as u32,
+            "v_max_i32" => (u(0)? as i32).max(u(1)? as i32) as u32,
+            "v_bfm_b32" => (1u32 << (u(0)? & 31)).wrapping_sub(1) << (u(1)? & 31),
+            "v_bcnt_u32_b32" => u(0)?.count_ones().wrapping_add(u(1)?),
+            "v_mbcnt_lo_u32_b32" => {
+                let m = if l >= 32 { u32::MAX } else { (1u32 << l) - 1 };
+                (u(0)? & m).count_ones().wrapping_add(u(1)?)
+            }
+            "v_mbcnt_hi_u32_b32" => {
+                let m = if l < 32 { 0 } else { (1u32 << (l - 32)) - 1 };
+                (u(0)? & m).count_ones().wrapping_add(u(1)?)
+            }
+            "v_add3_u32" => u(0)?.wrapping_add(u(1)?).wrapping_add(u(2)?),
+            "v_xor3_b32" => u(0)? ^ u(1)? ^ u(2)?,
+            "v_or3_b32" => u(0)? | u(1)? | u(2)?,
+            "v_and_or_b32" => (u(0)? & u(1)?) | u(2)?,
+            "v_lshl_or_b32" => (u(0)? << (u(1)? & 31)) | u(2)?,
+            "v_lshl_add_u32" => (u(0)? << (u(1)? & 31)).wrapping_add(u(2)?),
+            "v_add_lshl_u32" => u(0)?.wrapping_add(u(1)?) << (u(2)? & 31),
+            "v_xad_u32" => (u(0)? ^ u(1)?).wrapping_add(u(2)?),
+            "v_bfe_u32" | "v_bfe_i32" => bfe(u(0)?.into(), u(1)? & 31, u(2)? & 31, name == "v_bfe_i32", 32) as u32,
+            "v_bfi_b32" => (u(0)? & u(1)?) | (!u(0)? & u(2)?),
+            "v_alignbit_b32" => ((u64::from(u(0)?) << 32 | u64::from(u(1)?)) >> (u(2)? & 31)) as u32,
+            "v_alignbyte_b32" => ((u64::from(u(0)?) << 32 | u64::from(u(1)?)) >> ((u(2)? & 3) * 8)) as u32,
+            "v_min3_u32" => u(0)?.min(u(1)?).min(u(2)?),
+            "v_max3_u32" => u(0)?.max(u(1)?).max(u(2)?),
+            "v_med3_u32" => {
+                let (a, b, c) = (u(0)?, u(1)?, u(2)?);
+                a.min(b).max(a.max(b).min(c))
+            }
+            "v_min3_i32" => (u(0)? as i32).min(u(1)? as i32).min(u(2)? as i32) as u32,
+            "v_max3_i32" => (u(0)? as i32).max(u(1)? as i32).max(u(2)? as i32) as u32,
+            "v_med3_i32" => {
+                let (a, b, c) = (u(0)? as i32, u(1)? as i32, u(2)? as i32);
+                a.min(b).max(a.max(b).min(c)) as u32
+            }
+            "v_sad_u32" => u(0)?.abs_diff(u(1)?).wrapping_add(u(2)?),
+            "v_cndmask_b32" => {
+                if lane_bit(v.src[2])? {
+                    u(1)?
+                } else {
+                    u(0)?
+                }
+            }
+            "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" => {
+                let (mut a, mut b) = (u64::from(u(0)?), u64::from(u(1)?));
+                if name.starts_with("v_subrev") {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                let c = if name.contains("_ci_") { u64::from(lane_bit(v.src[2])?) } else { 0 };
+                let t = if name.starts_with("v_add") { a + b + c } else { a.wrapping_sub(b).wrapping_sub(c) };
+                return Ok((Some(t as u32), t >> 32 != 0));
+            }
+            "v_add_f32" => (f(0)? + f(1)?).to_bits(),
+            "v_sub_f32" => (f(0)? - f(1)?).to_bits(),
+            "v_subrev_f32" => (f(1)? - f(0)?).to_bits(),
+            "v_mul_f32" => (f(0)? * f(1)?).to_bits(),
+            "v_fma_f32" => f(0)?.mul_add(f(1)?, f(2)?).to_bits(),
+            "v_mad_f32" => (f(0)? * f(1)? + f(2)?).to_bits(),
+            "v_fmac_f32" | "v_mac_f32" => {
+                let d = f32::from_bits(self.v[l][usize::from(v.vdst)]);
+                if name == "v_fmac_f32" { f(0)?.mul_add(f(1)?, d) } else { f(0)? * f(1)? + d }.to_bits()
+            }
+            "v_madmk_f32" => (f(0)? * k()? + f(1)?).to_bits(),
+            "v_madak_f32" => (f(0)? * f(1)? + k()?).to_bits(),
+            "v_fmamk_f32" => f(0)?.mul_add(k()?, f(1)?).to_bits(),
+            "v_fmaak_f32" => f(0)?.mul_add(f(1)?, k()?).to_bits(),
+            "v_min_f32" => f(0)?.min(f(1)?).to_bits(),
+            "v_max_f32" => f(0)?.max(f(1)?).to_bits(),
+            "v_min3_f32" => f(0)?.min(f(1)?).min(f(2)?).to_bits(),
+            "v_max3_f32" => f(0)?.max(f(1)?).max(f(2)?).to_bits(),
+            "v_med3_f32" => med3(f(0)?, f(1)?, f(2)?).to_bits(),
+            "v_floor_f32" => f(0)?.floor().to_bits(),
+            "v_ceil_f32" => f(0)?.ceil().to_bits(),
+            "v_trunc_f32" => f(0)?.trunc().to_bits(),
+            "v_rndne_f32" => f(0)?.round_ties_even().to_bits(),
+            "v_fract_f32" => {
+                let x = f(0)?;
+                (x - x.floor()).min(f32::from_bits(0x3F7F_FFFF)).to_bits()
+            }
+            "v_ldexp_f32" => ((f64::from(f(0)?) * 2f64.powi(u(1)? as i32)) as f32).to_bits(),
+            "v_cvt_f32_i32" => (u(0)? as i32 as f32).to_bits(),
+            "v_cvt_f32_u32" => (u(0)? as f32).to_bits(),
+            "v_cvt_i32_f32" => f(0)? as i32 as u32,
+            "v_cvt_u32_f32" => f(0)? as u32,
+            "v_cvt_flr_i32_f32" => f(0)?.floor() as i32 as u32,
+            "v_cvt_rpi_i32_f32" => (f(0)? + 0.5).floor() as i32 as u32,
+            "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
+                let byte = u32::from(name.as_bytes()[name.len() - 1] - b'0');
+                (((u(0)? >> (8 * byte)) & 0xFF) as f32).to_bits()
+            }
+            _ => return err(missing(name)),
+        };
+        Ok((Some(r), false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bfe;
+
+    #[test]
+    fn signed_fields_past_the_top_take_the_sign_bit() {
+        assert_eq!(bfe(0x8000_0000, 31, 2, true, 32) as u32, 0xFFFF_FFFF);
+        assert_eq!(bfe(0x8000_0000, 31, 2, false, 32) as u32, 1);
+        assert_eq!(bfe(0x8000_0000, 28, 4, true, 32) as u32, 0xFFFF_FFF8);
+        assert_eq!(bfe(0x4000_0000, 30, 8, true, 32) as u32, 1);
+        assert_eq!(bfe(0x8000_0000, 4, 40, true, 32) as u32, 0xF800_0000);
+        assert_eq!(bfe(0x0000_00F0, 4, 4, true, 32) as u32, 0xFFFF_FFFF);
+        assert_eq!(bfe(0x0000_00F0, 4, 4, false, 32) as u32, 0xF);
+        assert_eq!(bfe(1 << 63, 63, 2, true, 64), u64::MAX);
+        assert_eq!(bfe(1 << 63, 63, 2, false, 64), 1);
+        assert_eq!(bfe(1 << 63, 60, 0x7F, true, 64), u64::MAX << 3);
+        assert_eq!(bfe(0xABCD, 4, 8, false, 64), 0xBC);
+    }
+}
