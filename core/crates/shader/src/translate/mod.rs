@@ -12,6 +12,7 @@
 //! `i` for `s[i]`. Memory, LDS, images and exports are refused until their binding is in: [`Refusal`] names the first
 //! instruction a program can't take, which is what the census counts.
 
+pub mod coverage;
 mod scalar;
 mod ssa;
 #[cfg(test)]

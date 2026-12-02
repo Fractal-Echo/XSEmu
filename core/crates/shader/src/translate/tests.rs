@@ -162,3 +162,26 @@ fn every_form_is_refused_or_valid() {
     eprintln!("{done} forms translated ({} operations), {refused} refused", translated_ops.len());
     assert!(translated_ops.len() > 200, "{}", translated_ops.len());
 }
+
+/// Every operation in its plain form is refused or translated, and what is translated passes the validator when one is
+/// set up. With `XSEMU_COVERAGE` set, prints each operation's verdict.
+#[test]
+fn every_operation_in_its_plain_form_is_refused_or_valid() {
+    let list = std::env::var_os("XSEMU_COVERAGE").is_some();
+    let mut done = 0;
+    for &op in Op::ALL {
+        let verdict = match super::coverage::coverage(op) {
+            Ok(t) => {
+                done += 1;
+                check(&format!("plain-{}", op.name()), &t);
+                "translated".to_owned()
+            }
+            Err(e) => e.to_string(),
+        };
+        if list {
+            eprintln!("coverage {} {:?} {verdict}", op.name(), op.format());
+        }
+    }
+    eprintln!("{done} of {} operations translated in their plain form", Op::ALL.len());
+    assert!(done > 300, "{done}");
+}

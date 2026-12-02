@@ -8,7 +8,7 @@ use std::io::{self, Read};
 
 use crate::container::{Dxbc, Shader, StageIo};
 use crate::ir::{Program, effects::effects};
-use crate::isa::{DecodeError, Decoder};
+use crate::isa::{DecodeError, Decoder, Op};
 
 #[derive(Clone, Debug, Default)]
 pub struct Census {
@@ -202,6 +202,12 @@ fn undecoded_key(e: DecodeError) -> String {
 const WINDOW: usize = 64 << 20;
 pub const MAX_CONTAINER: usize = 16 << 20;
 
+/// Why the translator doesn't take an operation alone in its plain form, or `None` when it does.
+fn coverage(name: &str) -> Option<String> {
+    let op = Op::ALL.iter().find(|op| op.name() == name)?;
+    crate::translate::coverage::coverage(*op).err().map(|e| e.to_string())
+}
+
 fn size_class(len: usize) -> &'static str {
     match len {
         0 => "none",
@@ -264,9 +270,18 @@ impl fmt::Display for Census {
         }
         let mut ops: Vec<_> = self.ops.iter().collect();
         ops.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
-        writeln!(out, "operations {} (instructions, programs):", ops.len())?;
-        for (op, (n, p)) in ops {
-            writeln!(out, "  {op} {n} {p}")?;
+        let verdicts: Vec<_> = ops.iter().map(|(name, _)| coverage(name)).collect();
+        let total: u64 = ops.iter().map(|(_, (n, _))| n).sum();
+        let taken: u64 = ops.iter().zip(&verdicts).filter(|(_, v)| v.is_none()).map(|((_, (n, _)), _)| n).sum();
+        writeln!(
+            out,
+            "operations {} (instructions, programs, and whether the translator takes it alone): {} translated, {taken} of {total} \
+             instructions",
+            ops.len(),
+            verdicts.iter().filter(|v| v.is_none()).count(),
+        )?;
+        for ((op, (n, p)), verdict) in ops.into_iter().zip(verdicts) {
+            writeln!(out, "  {op} {n} {p} {}", verdict.as_deref().unwrap_or("translated"))?;
         }
         f.write_str(&out)
     }
@@ -310,6 +325,11 @@ mod tests {
         assert_eq!(census.cfg_failed.get("undecoded encoding 0x30"), Some(&1));
         assert_eq!((census.translated, census.refused.get("a 64-lane program")), (0, Some(&2)));
         let text = census.to_string();
+        assert!(
+            text.contains("operations 1 (instructions, programs, and whether the translator takes it alone): 1 translated, 1 of 1"),
+            "{text}"
+        );
+        assert!(text.contains("  s_endpgm 1 1 translated"), "{text}");
         assert!(text.starts_with("containers 3 (1 duplicates), parsed 3, failed 0"), "{text}");
     }
 
