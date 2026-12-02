@@ -2,7 +2,7 @@
 //! trap stops the title (`trap.rs`, and the GPU module's slot traps). `log`, a diagnostic: the
 //! call is logged by name and counted, and returns its family's honest failure, so one run lists
 //! the stops ahead instead of the first one. Nothing pretends to succeed: a console module's call
-//! gets `E_NOTIMPL`, the native API's `STATUS_NOT_IMPLEMENTED`, the registry's
+//! gets `E_NOTIMPL`, the native API's `STATUS_NOT_IMPLEMENTED`, the registry's and the shell's directory calls
 //! `ERROR_CALL_NOT_IMPLEMENTED`, a file open an invalid handle, and a Win32 call known to fail with
 //! a zero (`FALSE`, `NULL`, a length of 0) gets that, each with `ERROR_CALL_NOT_IMPLEMENTED` as
 //! its last error where there is one. A call whose failure isn't known to be safe (the CRT's
@@ -168,7 +168,7 @@ const FAIL_ZERO: &[&str] = &[
 ];
 
 /// Win32 functions that return an `HRESULT`.
-const FAIL_HRESULT: &[&str] = &["CopyFile2", "SHCreateDirectory"];
+const FAIL_HRESULT: &[&str] = &["CopyFile2"];
 
 /// The family failure for the import `module!function`, or `None` when no failure is known to be
 /// safe for it (the call then stops the title, in log mode too).
@@ -182,7 +182,10 @@ pub fn failure(name: &str) -> Option<Failure> {
     let starts = |prefixes: &[&str]| prefixes.iter().any(|p| function.starts_with(p));
     Some(if starts(&["Nt", "Zw", "Ldr"]) || base == "RtlCreateUserProcess" || base == "RtlCreateUserProcessEx" {
         Failure::Ntstatus(STATUS_NOT_IMPLEMENTED)
-    } else if starts(&["Reg", "SHReg", "SHSetValue", "SHDelete", "SHCopyKey"]) {
+    } else if starts(&["Reg", "SHReg", "SHSetValue", "SHDelete", "SHCopyKey"])
+        || base == "SHCreateDirectory"
+        || base == "SHCreateDirectoryEx"
+    {
         Failure::Code(ERROR_CALL_NOT_IMPLEMENTED)
     } else if starts(&["CreateFile", "FindFirst", "ReOpenFile", "OpenFileById"]) {
         Failure::InvalidHandle
@@ -321,6 +324,11 @@ mod tests {
         assert_eq!(failure("kernel32.dll!GetFileAttributesExW"), Some(Failure::Zero));
         assert_eq!(failure("kernel32.dll!CreateProcessW"), Some(Failure::Zero));
         assert_eq!(failure("kernel32.dll!CopyFile2"), Some(Failure::Hresult(E_NOTIMPL)), "an HRESULT, so 0 would be S_OK");
+        assert_eq!(
+            failure("shell32.dll!SHCreateDirectoryExW"),
+            Some(Failure::Code(ERROR_CALL_NOT_IMPLEMENTED)),
+            "a Win32 error code, not an HRESULT"
+        );
         assert_eq!(failure("ucrtbase.dll!_open"), None, "0 is a file descriptor: no safe failure, it stops");
         assert_eq!(failure("ntdll.dll!RtlCopyMemory"), None);
         assert_eq!(Failure::Zero.last_error(), Some(ERROR_CALL_NOT_IMPLEMENTED));
