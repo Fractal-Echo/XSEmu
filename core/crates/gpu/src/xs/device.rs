@@ -5,17 +5,21 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE, D3D12_FEATURE_D3D12_OPTIONS5};
+use windows::Win32::Graphics::Direct3D12::*;
 use xsemu_memory::{Protect, Region};
 use xsemu_telemetry::Owner;
 
-use super::abi::{Guid, Iface};
+use super::abi::{Edition, Guid, Iface};
 use super::allocator::{Allocator, Kind, Pools};
 use super::com::{Class, Com, ComPtr, E_INVALIDARG, E_OUTOFMEMORY, Hresult, S_OK, hand_out};
+use super::descriptors::{DSV, DescriptorHeap, HostViews, RTV, write_view};
 use super::entry::CreateDeviceParams;
 use super::fence::Fence;
+use super::frame::Frames;
 use super::list::{DmaList, GraphicsList};
+use super::pacing::{EVENTS, ORIGIN};
 use super::queue::{Queue, QueueDesc, QueueDescX};
+use super::resource::{Chunks, Resource, host_desc, register};
 use crate::device::Gpu;
 
 /// Descriptor sizes on the console, by heap type: CBV/SRV/UAV, sampler, RTV, DSV, unbounded
@@ -39,14 +43,19 @@ pub struct Device {
     pub gpu: Arc<Gpu>,
     pub params: CreateDeviceParams,
     pub raytracing: bool,
+    /// The table generation of the title's queues and lists.
+    pub edition: Edition,
     pub lists: Pools,
+    pub chunks: Chunks,
+    pub views: HostViews,
+    pub frames: Frames,
     _null_constant_buffer: Region,
 }
 
 const _: () = assert!(size_of::<DeviceFields>() == 0x58 - 0x10);
 
 impl Device {
-    pub fn new(gpu: Arc<Gpu>, params: CreateDeviceParams, raytracing: bool) -> Result<Device, Hresult> {
+    pub fn new(gpu: Arc<Gpu>, params: CreateDeviceParams, raytracing: bool, edition: Edition) -> Result<Device, Hresult> {
         let null_cb = (|| {
             let mut r = Region::reserve(None, 0x10000, Owner::TitleGraphics)?;
             r.commit(0, 0x10000, Protect::ReadWrite)?;
@@ -56,12 +65,18 @@ impl Device {
         .map_err(|_| E_OUTOFMEMORY)?;
         let mut reserved = [0; 16];
         reserved[0] = 1;
+        let views = HostViews::new(&gpu.device);
+        let frames = Frames::new().map_err(|e| e.code().0)?;
         Ok(Device {
             fields: DeviceFields { null_constant_buffer: null_cb.base(), reserved },
             gpu,
             params,
             raytracing,
+            edition,
             lists: Pools::default(),
+            chunks: Chunks::default(),
+            views,
+            frames,
             _null_constant_buffer: null_cb,
         })
     }
@@ -91,6 +106,19 @@ impl Class for Device {
             ("CreateCommandListX", create_list_x as *const () as usize),
             ("CreateCommandList1", create_list1 as *const () as usize),
             ("CreateFence", create_fence as *const () as usize),
+            ("CreateCommittedResource", create_committed as *const () as usize),
+            ("CreateCommittedResourceX", create_committed as *const () as usize),
+            ("CreatePlacedResourceX", create_placed_x as *const () as usize),
+            ("GetResourceAllocationInfo", allocation_info as *const () as usize),
+            ("CreateDescriptorHeap", create_descriptor_heap as *const () as usize),
+            ("CreateRenderTargetView", create_rtv as *const () as usize),
+            ("CreateDepthStencilView", create_dsv as *const () as usize),
+            ("CopyDescriptorsSimple", copy_descriptors_simple as *const () as usize),
+            ("CopyDescriptors", copy_descriptors as *const () as usize),
+            ("SetFrameIntervalX", set_frame_interval as *const () as usize),
+            ("ScheduleFrameEventX", schedule_frame_event as *const () as usize),
+            ("WaitFrameEventX", wait_frame_event as *const () as usize),
+            ("GetFrameStatisticsX", frame_statistics as *const () as usize),
         ]
     }
 
@@ -265,6 +293,241 @@ unsafe extern "system" fn create_list1(
 
 unsafe extern "system" fn create_fence(p: This, initial: u64, flags: u32, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
     made(Fence::new(me(p), initial, flags), iid, out)
+}
+
+fn hand_resource(r: windows::core::Result<Resource>, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
+    match r {
+        Ok(r) => {
+            let r = ComPtr::new(r);
+            register(&r);
+            if out.is_null() {
+                return super::com::S_FALSE;
+            }
+            // SAFETY: the title's IID and out pointer.
+            unsafe { r.query(iid, out) }
+        }
+        Err(e) => {
+            eprintln!("xsemu-core: d3d12_xs: resource creation failed: {e}");
+            e.code().0
+        }
+    }
+}
+
+/// `CreateCommittedResource` and `CreateCommittedResourceX`: the same shape; the console's 0x40-byte
+/// description starts with the PC's 0x38 bytes (its DCC options sit in the PC's tail padding and
+/// are the console's own).
+unsafe extern "system" fn create_committed(
+    p: This,
+    heap: *const D3D12_HEAP_PROPERTIES,
+    heap_flags: u32,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: u32,
+    clear: *const D3D12_CLEAR_VALUE,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the title's descriptions, or null.
+    let (Some(heap), Some(desc)) = (unsafe { heap.as_ref() }, unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+    // SAFETY: as above.
+    let clear = unsafe { clear.as_ref() };
+    hand_resource(Resource::committed(me(p), *heap, D3D12_HEAP_FLAGS(heap_flags as i32), *desc, state, clear), iid, out)
+}
+
+/// `CreatePlacedResourceX(address, desc, state, clear, iid, out)`: a resource at a title address.
+unsafe extern "system" fn create_placed_x(
+    p: This,
+    address: u64,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: u32,
+    clear: *const D3D12_CLEAR_VALUE,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the title's description, or null.
+    let Some(desc) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+    if address == 0 {
+        return E_INVALIDARG;
+    }
+    // SAFETY: as above.
+    let clear = unsafe { clear.as_ref() };
+    hand_resource(Resource::placed_at(me(p), address, *desc, state, clear), iid, out)
+}
+
+/// `GetResourceAllocationInfo`, a 16-byte struct return: the caller's buffer comes first, then the
+/// device (the C rule). The host's sizes, until the console's tiling arrives (Phase 7).
+unsafe extern "system" fn allocation_info(
+    ret: *mut D3D12_RESOURCE_ALLOCATION_INFO,
+    p: This,
+    _visible: u32,
+    count: u32,
+    descs: *const D3D12_RESOURCE_DESC,
+) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
+    let host: Vec<D3D12_RESOURCE_DESC> = if descs.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: the title's array of `count` descriptions.
+        unsafe { std::slice::from_raw_parts(descs, count as usize) }.iter().map(host_desc).collect()
+    };
+    // SAFETY: a valid device; the caller's return buffer.
+    unsafe {
+        *ret = this(p).gpu.device.GetResourceAllocationInfo(0, &host);
+    }
+    ret
+}
+
+unsafe extern "system" fn create_descriptor_heap(
+    p: This,
+    desc: *const D3D12_DESCRIPTOR_HEAP_DESC,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the title's description, or null.
+    let Some(desc) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+    match DescriptorHeap::new(me(p), *desc) {
+        // SAFETY: the title's IID and out pointer.
+        Ok(h) => unsafe { hand_out(h, iid, out) },
+        Err(_) => E_INVALIDARG,
+    }
+}
+
+unsafe extern "system" fn create_rtv(_: This, resource: *mut c_void, desc: *const c_void, handle: u64) {
+    // SAFETY: the title's arguments, in the method's shape.
+    unsafe { write_view(RTV, resource, desc, handle) }
+}
+
+unsafe extern "system" fn create_dsv(_: This, resource: *mut c_void, desc: *const c_void, handle: u64) {
+    // SAFETY: as above.
+    unsafe { write_view(DSV, resource, desc, handle) }
+}
+
+/// Descriptors are bytes: copying them is copying bytes at the console's size, which is what a
+/// title built for retail does inline anyway.
+unsafe extern "system" fn copy_descriptors_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
+    let size = DESCRIPTOR_SIZES.get(kind as usize).copied().unwrap_or(0) as usize;
+    // SAFETY: the title's descriptor ranges of `count` entries; they may overlap.
+    unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, size * count as usize) };
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn copy_descriptors(
+    _: This,
+    dst_ranges: u32,
+    dst_starts: *const u64,
+    dst_sizes: *const u32,
+    src_ranges: u32,
+    src_starts: *const u64,
+    src_sizes: *const u32,
+    kind: u32,
+) {
+    let size = DESCRIPTOR_SIZES.get(kind as usize).copied().unwrap_or(0) as u64;
+    let expand = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<u64> {
+        let mut v = Vec::new();
+        for i in 0..n as usize {
+            // SAFETY: the title's arrays of `n` entries; a null sizes array means ranges of one.
+            let (start, len) = unsafe { (*starts.add(i), if sizes.is_null() { 1 } else { *sizes.add(i) }) };
+            v.extend((0..u64::from(len)).map(|j| start + j * size));
+        }
+        v
+    };
+    let (dst, src) = (expand(dst_ranges, dst_starts, dst_sizes), expand(src_ranges, src_starts, src_sizes));
+    for (d, s) in dst.iter().zip(&src) {
+        // SAFETY: one descriptor each, in the title's heaps.
+        unsafe { std::ptr::copy(*s as *const u8, *d as *mut u8, size as usize) };
+    }
+}
+
+/// `SetFrameIntervalX(output, length_us, period, flags)`: S_FALSE, accepted for the next origin.
+unsafe extern "system" fn set_frame_interval(p: This, _output: *mut c_void, length_us: u32, period: u32, flags: u32) -> Hresult {
+    if this(p).frames.set_interval(length_us, period, flags) { super::com::S_FALSE } else { E_INVALIDARG }
+}
+
+/// `D3D12XBOX_SCHEDULE_FRAME_OBJECT_LIST` and the wait's, which adds where to write the index.
+#[repr(C)]
+struct Objects {
+    count: u32,
+    handles: *const usize,
+    signalled: *mut u32,
+}
+
+/// The title's handles (at most 7), or none.
+///
+/// # Safety
+/// `list` is null or the title's object list.
+unsafe fn handles(list: *const Objects) -> Option<Vec<usize>> {
+    // SAFETY: the caller's contract.
+    let Some(l) = (unsafe { list.as_ref() }) else { return Some(Vec::new()) };
+    if l.count > 7 || (l.count > 0 && l.handles.is_null()) {
+        return None;
+    }
+    // SAFETY: an array of `count` handles.
+    Some(if l.count == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(l.handles, l.count as usize) }.to_vec() })
+}
+
+fn event(kind: u32) -> Option<usize> {
+    (kind < EVENTS as u32).then_some(kind as usize)
+}
+
+/// `ScheduleFrameEventX(type, offset_us, objects, flags)`; flag 1 disables the event's signal.
+unsafe extern "system" fn schedule_frame_event(p: This, kind: u32, offset_us: u32, objects: *const Objects, flags: u32) -> Hresult {
+    let Some(e) = event(kind) else { return E_INVALIDARG };
+    // SAFETY: the title's list (its third field isn't there in this shape and isn't read).
+    let Some(h) = (unsafe { handles(objects) }) else { return E_INVALIDARG };
+    this(p).frames.schedule(e, offset_us, flags & 1 == 0, h);
+    S_OK
+}
+
+const SIGNALLED_NONE: u32 = 0xffff_ffff;
+const SIGNALLED_PRIMARY: u32 = 0xffff_fffe;
+
+/// `WaitFrameEventX(type, timeout_ms, objects, flags, token)`: S_OK when the event (or one of the
+/// objects) signalled, S_FALSE on a timeout. An origin writes the new frame pipeline token.
+unsafe extern "system" fn wait_frame_event(
+    p: This,
+    kind: u32,
+    timeout_ms: u32,
+    objects: *const Objects,
+    flags: u32,
+    token: *mut u64,
+) -> Hresult {
+    let Some(e) = event(kind) else { return E_INVALIDARG };
+    // SAFETY: the title's list, or null.
+    let Some(h) = (unsafe { handles(objects) }) else { return E_INVALIDARG };
+    let (hr, value, index) = this(p).frames.wait(e, timeout_ms, &h, flags & 2 != 0);
+    // SAFETY: the title's out pointers, either may be null.
+    unsafe {
+        if let Some(o) = objects.as_ref().and_then(|o| o.signalled.as_mut()) {
+            *o = match (hr, index) {
+                (S_OK, Some(i)) => i,
+                (S_OK, None) => SIGNALLED_PRIMARY,
+                _ => SIGNALLED_NONE,
+            };
+        }
+        if let Some(t) = token.as_mut()
+            && e == ORIGIN
+            && index.is_none()
+            && value != 0
+        {
+            *t = value;
+        }
+    }
+    hr
+}
+
+/// `GetFrameStatisticsX(token, types, count, stats)`: the entries for that frame, 56 bytes each;
+/// `count` is the room in, the entries written out. S_FALSE when there are none yet.
+unsafe extern "system" fn frame_statistics(p: This, token: u64, types: u32, count: *mut u32, stats: *mut [u64; 7]) -> Hresult {
+    // SAFETY: the title's count, or null.
+    let Some(room) = (unsafe { count.as_mut() }) else { return E_INVALIDARG };
+    let entries = this(p).frames.pacer(|pacer| pacer.statistics(token, types));
+    let n = if stats.is_null() { entries.len() } else { entries.len().min(*room as usize) };
+    for (i, e) in entries.iter().take(n).enumerate() {
+        if !stats.is_null() {
+            // SAFETY: the title's array of `room` entries.
+            unsafe { *stats.add(i) = *e };
+        }
+    }
+    *room = n as u32;
+    if n == 0 { super::com::S_FALSE } else { S_OK }
 }
 
 #[cfg(test)]

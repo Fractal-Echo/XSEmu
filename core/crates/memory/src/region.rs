@@ -152,9 +152,14 @@ mod tests {
         r.protect(0x1000, 1, Protect::Read).unwrap();
         assert!(r.protect(0xf000, 0x2000, Protect::Read).is_err());
 
-        let at = r.base();
         drop(r);
         assert_eq!(LEDGER.bytes(Owner::TitleImage, Domain::Ram), before);
+        // An exact address far above where the host places what other tests reserve, so none of
+        // them takes it between the two reservations below.
+        let free = (0..64u64)
+            .map(|i| 0x6000_0000_0000 + i * 0x1_0000_0000)
+            .find(|&at| Region::reserve(Some(at), 0x10000, Owner::TitleImage).is_ok());
+        let at = free.expect("a free high address");
         let again = Region::reserve(Some(at), 0x10000, Owner::TitleImage).unwrap();
         assert_eq!(again.base(), at, "a released region's address can be reserved exactly");
         assert!(Region::reserve(Some(at), 0x10000, Owner::TitleImage).is_err(), "taken addresses are refused");

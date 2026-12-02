@@ -32,6 +32,49 @@ impl Layout {
     pub fn slot(&self, method: &str) -> Option<usize> {
         self.methods.iter().position(|m| *m == method)
     }
+
+    /// The methods by slot in a title of `edition`.
+    pub fn methods_in(&self, edition: Edition) -> Vec<&'static str> {
+        self.methods.iter().copied().filter(|m| edition == Edition::Marked || !MARKERS.contains(m)).collect()
+    }
+
+    pub fn slot_in(&self, method: &str, edition: Edition) -> Option<usize> {
+        self.methods_in(edition).iter().position(|m| *m == method)
+    }
+}
+
+/// The generation of the console's tables a title was built against. The queue and the two
+/// command lists of GDKs before the April 2025 one (GXDK edition 250400) have no
+/// `InsertGpuMarker` or `InsertTimingMarker`, so every method after them sits two slots lower;
+/// every other table is the same in both. `methods` lists the marked tables.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Edition {
+    Unmarked,
+    #[default]
+    Marked,
+}
+
+pub const MARKERS: [&str; 2] = ["InsertGpuMarker", "InsertTimingMarker"];
+
+/// The first GXDK edition whose tables have the markers.
+pub const FIRST_MARKED_EDITION: u32 = 250400;
+
+impl Edition {
+    pub const ALL: [Edition; 2] = [Edition::Unmarked, Edition::Marked];
+
+    /// The tables of a title built with GXDK `edition` (`250400` is April 2025).
+    pub fn of_gdk(edition: u32) -> Edition {
+        if edition >= FIRST_MARKED_EDITION { Edition::Marked } else { Edition::Unmarked }
+    }
+
+    /// The GXDK edition in an executable's `.xbld` section, where the build tools record it as
+    /// `_xbld_edition_sdktype=GXDK,<edition>`.
+    pub fn gdk_of_xbld(section: &[u8]) -> Option<u32> {
+        const KEY: &[u8] = b"_xbld_edition_sdktype=GXDK,";
+        let at = section.windows(KEY.len()).position(|w| w == KEY)? + KEY.len();
+        let digits: Vec<u8> = section[at..].iter().copied().take_while(u8::is_ascii_digit).collect();
+        std::str::from_utf8(&digits).ok()?.parse().ok()
+    }
 }
 
 pub const IID_OBJECT: Guid = Guid::new(0xc4fec28f, 0x7966, 0x4e95, [0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8]);
@@ -910,6 +953,46 @@ mod tests {
         for (layout, method, slot) in anchors {
             assert_eq!(layout.slot(method), Some(slot), "{}::{method}", layout.name);
         }
+    }
+
+    #[test]
+    fn the_unmarked_edition_moves_what_follows_the_markers_two_slots_down() {
+        let moved = [
+            (&COMMAND_QUEUE, "ExecuteCommandLists", 10, 10),
+            (&COMMAND_QUEUE, "Signal", 16, 14),
+            (&COMMAND_QUEUE, "GetDesc", 28, 26),
+            (&COMMAND_QUEUE, "SignalX", 25, 23),
+            (&COMMAND_QUEUE, "PresentX", 32, 30),
+            (&COMMAND_QUEUE, "WaitX", 37, 35),
+            (&GRAPHICS_COMMAND_LIST, "ClearRenderTargetView", 52, 52),
+            (&GRAPHICS_COMMAND_LIST, "ExecuteIndirect", 61, 59),
+            (&GRAPHICS_COMMAND_LIST, "CopyResourceX", 86, 84),
+            (&GRAPHICS_COMMAND_LIST, "ResetX", 139, 137),
+            (&DMA_COMMAND_LIST, "CopyBufferRegion", 11, 11),
+        ];
+        for (layout, method, marked, unmarked) in moved {
+            assert_eq!(layout.slot_in(method, Edition::Marked), Some(marked), "{}::{method}", layout.name);
+            assert_eq!(layout.slot_in(method, Edition::Unmarked), Some(unmarked), "{}::{method}", layout.name);
+        }
+        for iface in Iface::ALL {
+            let l = iface.layout();
+            let markers = l.methods.iter().filter(|m| MARKERS.contains(m)).count();
+            assert!(markers == 0 || markers == 2, "{}", l.name);
+            assert_eq!(l.methods_in(Edition::Unmarked).len(), l.methods.len() - markers, "{}", l.name);
+            assert_eq!(l.methods_in(Edition::Marked), l.methods, "{}", l.name);
+        }
+        assert_eq!(GRAPHICS_COMMAND_LIST.slot_in("InsertGpuMarker", Edition::Unmarked), None);
+    }
+
+    #[test]
+    fn the_edition_comes_from_the_xbld_section() {
+        let section = b"\0\0_xbld_edition_sdktype=GXDK,241000\0_xbld_other=1\0";
+        assert_eq!(Edition::gdk_of_xbld(section), Some(241000));
+        assert_eq!(Edition::of_gdk(241000), Edition::Unmarked);
+        assert_eq!(Edition::of_gdk(250400), Edition::Marked);
+        assert_eq!(Edition::of_gdk(261000), Edition::Marked);
+        assert_eq!(Edition::gdk_of_xbld(b"_xbld_edition_sdktype=GXDK,"), None);
+        assert_eq!(Edition::gdk_of_xbld(b"nothing here"), None);
     }
 
     #[test]
