@@ -14,8 +14,13 @@ use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
 
 use super::abi::{Edition, Iface};
 use super::allocator::{Allocator, Kind, Segment};
+use super::binder::{self, Roots};
 use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, Hresult, S_OK, Unknown, downcast};
 use super::device::Device;
+use xsemu_shader::binding::{Bindings, MAX_USER_SGPRS};
+use xsemu_shader::container::native::{HwStage, RootParam};
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
 
 /// What a queue runs for one list in `ExecuteCommandLists`.
 pub enum Batch {
@@ -31,6 +36,7 @@ struct Recording {
     current: Option<Segment>,
     closed: Vec<Arc<Segment>>,
     stream: Option<Sender<Arc<Segment>>>,
+    roots: Roots,
 }
 
 pub struct Recorder {
@@ -41,6 +47,7 @@ pub struct Recorder {
 
 impl Recorder {
     pub fn new(device: ComPtr<Device>, kind: Kind) -> Recorder {
+        let _scope = owner_scope(Owner::TitleGraphics);
         Recorder { kind, device, state: Mutex::new(Recording::default()) }
     }
 
@@ -53,6 +60,7 @@ impl Recorder {
         if allocator.inner.kind != self.kind {
             return E_INVALIDARG;
         }
+        let _scope = owner_scope(Owner::TitleGraphics);
         let mut r = self.lock();
         if r.current.is_some() || r.stream.is_some() {
             eprintln!("xsemu-core: d3d12_xs: a {} list was reset while still open; its open work is dropped", self.kind.label());
@@ -146,6 +154,27 @@ impl Recorder {
     /// command on a closed list is on the console).
     pub fn record<R>(&self, f: impl FnOnce(&ID3D12GraphicsCommandList) -> R) -> Option<R> {
         self.lock().current.as_ref().map(|s| f(s.list()))
+    }
+
+    /// Changes the root state of a list that's recording; a closed list's stays as it was.
+    pub fn roots(&self, f: impl FnOnce(&mut Roots)) {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut r = self.lock();
+        if r.current.is_some() {
+            f(&mut r.roots);
+        }
+    }
+
+    /// What one translated program of `stage` gets bound now, from the compute or the graphics
+    /// root arguments: `b0`'s user SGPRs and `b1`. `Err` with the user-data dword the program's
+    /// layout needs past the stage's registers (the console spills those; the Core doesn't yet).
+    #[allow(dead_code, reason = "Dispatch and the draws call it once pipelines are translated")]
+    pub fn bind(&self, compute: bool, layout: &[RootParam], stage: HwStage) -> Result<([u32; MAX_USER_SGPRS as usize], Bindings), u32> {
+        let r = self.lock();
+        let args = if compute { &r.roots.compute } else { &r.roots.graphics };
+        let user = binder::user_data(layout, stage, args, &r.roots)?;
+        let b = &self.device.inner.bindless;
+        Ok((user, binder::bindings(args, &b.bindings(), |a| b.resolve(a), |a| b.resolve_sampler(a))))
     }
 }
 
@@ -278,6 +307,7 @@ impl Class for GraphicsList {
     fn methods() -> Vec<(&'static str, usize)> {
         let mut m = shared::<GraphicsList>();
         m.extend(super::commands::graphics());
+        m.extend(super::arguments::graphics());
         m
     }
 

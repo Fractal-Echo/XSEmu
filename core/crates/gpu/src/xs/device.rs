@@ -22,6 +22,7 @@ use super::list::{DmaList, GraphicsList};
 use super::pacing::{EVENTS, ORIGIN};
 use super::queue::{Queue, QueueDesc, QueueDescX};
 use super::resource::{Chunks, Resource, host_desc, register};
+use super::signature::RootSignature;
 use super::views::{self, CbvDesc, SamplerDesc, SamplerDesc2, SamplerDescX, SrvDesc, UavDesc, Viewed};
 use crate::device::Gpu;
 
@@ -147,6 +148,7 @@ impl Class for Device {
             ("CreatePlacedResourceX", create_placed_x as *const () as usize),
             ("GetResourceAllocationInfo", allocation_info as *const () as usize),
             ("CreateDescriptorHeap", create_descriptor_heap as *const () as usize),
+            ("CreateRootSignature", create_root_signature as *const () as usize),
             ("CreateRenderTargetView", create_rtv as *const () as usize),
             ("CreateDepthStencilView", create_dsv as *const () as usize),
             ("CreateConstantBufferView", create_cbv as *const () as usize),
@@ -435,6 +437,23 @@ unsafe extern "system" fn create_descriptor_heap(
         Ok(h) => unsafe { hand_out(h, iid, out) },
         Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => E_OUTOFMEMORY,
         Err(_) => E_INVALIDARG,
+    }
+}
+
+/// `CreateRootSignature(node mask, blob, size, iid, out)`.
+unsafe extern "system" fn create_root_signature(
+    p: This,
+    _node_mask: u32,
+    blob: *const c_void,
+    size: usize,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the title's blob of `size` bytes.
+    match unsafe { RootSignature::new(me(p), blob, size) } {
+        // SAFETY: the title's IID and out pointer.
+        Some(s) => unsafe { hand_out(s, iid, out) },
+        None => E_INVALIDARG,
     }
 }
 

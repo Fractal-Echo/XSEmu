@@ -8,7 +8,7 @@ root [AGENTS.md](../../../AGENTS.md).
 
 ## Owns
 
-The child window and its thread (`window.rs`), the control pipe client (`pipe.rs`), the launcher protocol lines (`protocol.rs`), the crash handler that sends the `crash` exit line for an unhandled fault or a panic (`crash.rs`), the 16:9 letterbox
+The child window and its thread (`window.rs`), the control pipe client (`pipe.rs`), the launcher protocol lines (`protocol.rs`), the crash handler that sends the `crash` exit line for an unhandled fault or a panic, after the executable's notes for the stop (`set_notes`) (`crash.rs`), the 16:9 letterbox
 
 ## Tests
 
