@@ -126,6 +126,9 @@ pub enum Form {
     Dxil,
     /// GFX10 code in an `ACCC` part, from another compiler.
     Foreign,
+    /// A program whose code was stripped ([`program::STRIPPED`]) and no native code: the code reaches pipeline creation
+    /// some other way.
+    Shell,
     /// Neither a program nor native code (a root signature on its own, say).
     Empty,
 }
@@ -137,6 +140,7 @@ impl Form {
             Form::NativeAndDxil => "native+dxil",
             Form::Dxil => "dxil",
             Form::Foreign => "foreign",
+            Form::Shell => "shell",
             Form::Empty => "empty",
         }
     }
@@ -190,6 +194,7 @@ impl<'a> Shader<'a> {
             (false, false, false) => Form::Native,
             (false, false, true) => Form::NativeAndDxil,
             (false, true, true) => Form::Dxil,
+            (false, true, false) if self.program.as_ref().is_some_and(|p| p.bitcode == program::STRIPPED) => Form::Shell,
             (false, true, false) => Form::Empty,
         }
     }
