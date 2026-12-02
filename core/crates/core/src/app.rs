@@ -53,6 +53,9 @@ pub fn run(opts: RunOptions, reserved: Result<Option<Reserved>, String>) -> Exit
         for line in xsemu_storage::status() {
             eprintln!("xsemu-core: {line}");
         }
+        for (name, n) in xsemu_kernel::unimplemented::logged() {
+            eprintln!("xsemu-core: trap log total: {name} x{n}");
+        }
         crash(info);
     }));
     let send = |line: String| {
@@ -147,6 +150,12 @@ fn main_loop(
             let input: Key<u32> = store.key("input.gameinput").map_err(invalid)?;
             xsemu_input::set_mode(xsemu_input::Mode::from_choice(store.get(input)));
             xsemu_input::set_title_thread(xsemu_kernel::start::ready_thread);
+            let traps: Key<u32> = store.key("kernel.traps").map_err(invalid)?;
+            let traps = xsemu_kernel::unimplemented::Mode::from_choice(store.get(traps));
+            xsemu_kernel::unimplemented::set_mode(traps);
+            if traps == xsemu_kernel::unimplemented::Mode::Log {
+                xsemu_gpu::xs::com::set_trap_hook(Some(log_gpu_trap));
+            }
             let dstorage: Key<u32> = store.key("storage.dstorage").map_err(invalid)?;
             xsemu_storage::set_mode(xsemu_storage::Mode::from_choice(store.get(dstorage)));
             xsemu_storage::set_fence_signal(xsemu_gpu::xs::signal_fence);
@@ -416,6 +425,23 @@ fn pace(start: Instant, interval: Duration) {
             std::hint::spin_loop();
         }
     }
+}
+
+/// In `kernel.traps = log`: a console D3D12 slot nothing implements is logged with its method's
+/// name and returns `E_NOTIMPL` (a method returning a structure gets its buffer back unfilled).
+fn log_gpu_trap(iface: xsemu_gpu::xs::abi::Iface, slot: usize) -> u64 {
+    use xsemu_gpu::xs::abi::Edition;
+    let layout = iface.layout();
+    let (marked, unmarked) = (layout.methods_in(Edition::Marked), layout.methods_in(Edition::Unmarked));
+    let method = match (marked.get(slot), unmarked.get(slot)) {
+        (Some(a), Some(b)) if a != b => format!("{a} or {b}"),
+        (Some(a), _) | (None, Some(a)) => (*a).to_owned(),
+        (None, None) => "?".to_owned(),
+    };
+    let name = format!("d3d12_xs {}::{method} (slot {slot})", layout.name);
+    let failure = xsemu_kernel::unimplemented::Failure::Hresult(xsemu_kernel::unimplemented::E_NOTIMPL);
+    xsemu_kernel::unimplemented::record(&name, failure);
+    failure.value()
 }
 
 /// Makes the title's GameInput, then confines the process to the sandbox, before any title code
