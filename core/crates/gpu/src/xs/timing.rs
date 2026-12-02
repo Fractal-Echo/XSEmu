@@ -152,7 +152,7 @@ const RETIRE: std::time::Duration = std::time::Duration::from_secs(2);
 impl Drop for Timer {
     /// The timer's lists, query heap and readback buffer stay until the GPU has run the last
     /// submit that used them. A queue stalled for good (a wait on a fence nobody signals) keeps
-    /// them, and the host queue, forever instead of blocking its release.
+    /// them, its fence and the host queue forever instead of blocking its release.
     fn drop(&mut self) {
         let start = std::time::Instant::now();
         // SAFETY: a valid fence.
@@ -162,7 +162,13 @@ impl Drop for Timer {
                 for s in &self.slots {
                     std::mem::forget((s.begin.clone(), s.end.clone()));
                 }
-                std::mem::forget((self.readback.clone(), self._heap.clone(), self._allocator.clone(), self.queue.clone()));
+                std::mem::forget((
+                    self.readback.clone(),
+                    self._heap.clone(),
+                    self._allocator.clone(),
+                    self.queue.clone(),
+                    self.fence.clone(),
+                ));
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
