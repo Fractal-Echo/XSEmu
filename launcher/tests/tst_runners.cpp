@@ -434,8 +434,8 @@ void TestRunners::mandyAndVictoryLite()
     const auto liteTokens = lite->tokens(QStringLiteral("/g"), gameExe, QStringLiteral("T"), QStringLiteral("anaconda"), 0);
     QCOMPARE(RunnerSpec::expand(lite->launchArgs, liteTokens),
              (QStringList{QStringLiteral("run"), QDir::toNativeSeparators(gameExe), QStringLiteral("--console"), QStringLiteral("series-s"), QStringLiteral("--execute")}));
-    // the four switches are its own, each read from the environment for this game only
-    QCOMPARE(lite->settings.size(), 4);
+    // the switches are its own, each read from the environment for this game only
+    QCOMPARE(lite->settings.size(), 10);
     QStringList declared;
     for (const RunnerSpec::Setting& setting : lite->settings) {
         QCOMPARE(setting.values.first(), QString()); // Default: nothing set, the profile's value stays
@@ -444,15 +444,17 @@ void TestRunners::mandyAndVictoryLite()
         declared << setting.variable;
     }
     QCOMPARE(declared, (QStringList{QStringLiteral("VICTORY_RENDER_SCALE"), QStringLiteral("VICTORY_DISPLAY_MODE"),
-                                    QStringLiteral("VICTORY_TEXTURE_MAX_DIM"), QStringLiteral("VICTORY_TEXTURE_PRESSURE_CAP")}));
-    QVERIFY(lite->options.isEmpty());
+                                    QStringLiteral("VICTORY_TEXTURE_MAX_DIM"), QStringLiteral("VICTORY_TEXTURE_PRESSURE_CAP"), QStringLiteral("VICTORY_SHARPEN"),
+                                    QStringLiteral("VICTORY_MAX_ANISO"), QStringLiteral("VICTORY_AMBIENT"), QStringLiteral("VICTORY_MOUSE_SENS"),
+                                    QStringLiteral("VICTORY_MOUSE_INVERT_Y"), QStringLiteral("VICTORY_WINDOW_MAX")}));
+    QCOMPARE(lite->options.size(), 2); // its HUD and its 8 GB RAM profile: liteSettingsReachItsRuns
     QVERIFY(lite->settingEnvironment({}).isEmpty());
     const auto chosen = lite->settingEnvironment({{QStringLiteral("renderScale"), QStringLiteral("0.75")},
                                                   {QStringLiteral("texturePressure"), QStringLiteral("0")},
                                                   {QStringLiteral("textureMaxDim"), QStringLiteral("not a value it declares")}});
     QCOMPARE(chosen.size(), 2); // a value the runner does not declare is the runner's own default
     QVERIFY2(chosen.contains(qMakePair(QStringLiteral("VICTORY_RENDER_SCALE"), QStringLiteral("0.75"))), qPrintable(lite->settings.first().variable));
-    QVERIFY2(chosen.contains(qMakePair(QStringLiteral("VICTORY_TEXTURE_PRESSURE_CAP"), QStringLiteral("0"))), qPrintable(lite->settings.last().variable));
+    QVERIFY2(chosen.contains(qMakePair(QStringLiteral("VICTORY_TEXTURE_PRESSURE_CAP"), QStringLiteral("0"))), qPrintable(lite->settings.at(3).variable));
     // its environment is its Play-4GB-VRAM.cmd profile, so an unchanged setting keeps those values
     QStringList liteEnv;
     for (const auto& [key, value] : lite->environment)

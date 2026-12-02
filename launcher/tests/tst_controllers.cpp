@@ -56,6 +56,7 @@ private slots:
     void silentPrecacheIsNotFinished();
     void coolfoxRunsWithItsOwnEnvironment();
     void eachRunnerTakesItsOwnGameSettings();
+    void liteSettingsReachItsRuns();
     void foxhoundSettingsReachItsRuns();
     void gameRunPauseResumeStop();
     void playAndWarmupShareTheRunEnvironment();
@@ -746,6 +747,37 @@ void TestControllers::checkRunsGet(const QString& id, const QString& deviceType,
         check({{c.key, true}}, true);
         check({{c.key, false}}, false);
     }
+}
+
+// VIctory-LITE: its Play-4GB-VRAM.cmd values stay the defaults; its HUD and its 8gb profile are switches.
+void TestControllers::liteSettingsReachItsRuns()
+{
+    const QString none;
+    const RunnerSpec* lite = Runners::find(QStringLiteral("victory-lite"));
+    QVERIFY(lite);
+    // the HUD is the switch's, not the profile's, so a player can start without it
+    QVERIFY(std::none_of(lite->environment.begin(), lite->environment.end(), [](const QPair<QString, QString>& e) { return e.first == QLatin1String("VICTORY_PANEL"); }));
+    QVERIFY(!lite->settings.at(1).values.contains(QStringLiteral("1280x720"))); // the display-mode trap its README warns of
+    checkRunsGet(lite->id, QStringLiteral("lockhart"),
+                 {{QStringLiteral("renderScale"), QStringLiteral("0.75"), QStringLiteral("VICTORY_RENDER_SCALE"), QStringLiteral("0.5")},
+                  {QStringLiteral("displayMode"), QStringLiteral("2560x1440"), QStringLiteral("VICTORY_DISPLAY_MODE"), QStringLiteral("1920x1080")},
+                  {QStringLiteral("textureMaxDim"), QStringLiteral("0"), QStringLiteral("VICTORY_TEXTURE_MAX_DIM"), QStringLiteral("512")},
+                  {QStringLiteral("texturePressure"), QStringLiteral("0"), QStringLiteral("VICTORY_TEXTURE_PRESSURE_CAP"), QStringLiteral("1")},
+                  {QStringLiteral("sharpen"), QStringLiteral("0"), QStringLiteral("VICTORY_SHARPEN"), QStringLiteral("0.55")},
+                  {QStringLiteral("aniso"), QStringLiteral("16"), QStringLiteral("VICTORY_MAX_ANISO"), QStringLiteral("4")},
+                  {QStringLiteral("ambient"), QStringLiteral("0.7"), QStringLiteral("VICTORY_AMBIENT"), QStringLiteral("1.0")},
+                  {QStringLiteral("mouseSens"), QStringLiteral("1.5"), QStringLiteral("VICTORY_MOUSE_SENS"), none},
+                  {QStringLiteral("invertY"), QStringLiteral("1"), QStringLiteral("VICTORY_MOUSE_INVERT_Y"), none},
+                  {QStringLiteral("windowMax"), QStringLiteral("1280x720"), QStringLiteral("VICTORY_WINDOW_MAX"), none}},
+                 {{QStringLiteral("panel"), true, {{QStringLiteral("VICTORY_PANEL"), QStringLiteral("1")}}, {{QStringLiteral("VICTORY_PANEL"), none}}},
+                  // Play-4GB-VRAM.cmd 8gb, over the 16 GB profile's values
+                  {QStringLiteral("ram8gb"), false,
+                   {{QStringLiteral("VICTORY_DYNAMIC_SLOTS"), QStringLiteral("262144")}, {QStringLiteral("VICTORY_TEXTURE_STAGE_MB"), QStringLiteral("64")},
+                    {QStringLiteral("VICTORY_CARD_BUFFERS_MB"), QStringLiteral("128")}, {QStringLiteral("VICTORY_WINDOW_IDLE_MS"), QStringLiteral("1500")},
+                    {QStringLiteral("VICTORY_SEND_SPARE_MB"), QStringLiteral("16")}},
+                   {{QStringLiteral("VICTORY_DYNAMIC_SLOTS"), QStringLiteral("524288")}, {QStringLiteral("VICTORY_TEXTURE_STAGE_MB"), QStringLiteral("256")},
+                    {QStringLiteral("VICTORY_CARD_BUFFERS_MB"), QStringLiteral("512")}, {QStringLiteral("VICTORY_WINDOW_IDLE_MS"), QStringLiteral("2000")},
+                    {QStringLiteral("VICTORY_SEND_SPARE_MB"), QStringLiteral("32")}}}});
 }
 
 // Foxhound: the v0.8.2 base set its launcher tests, and the rest of that launcher's settings per game.
