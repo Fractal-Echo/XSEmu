@@ -706,6 +706,16 @@ void TestRunners::whiplashSettings()
     QVERIFY(!defaults.contains(QStringLiteral("VICTORY_PIPELINE_BOOK")));
     QVERIFY(!defaults.contains(QStringLiteral("VICTORY_UNDER_WIDE")));
     QVERIFY(!defaults.contains(QStringLiteral("VICTORY_OUTPUT")));
+    // what its own launcher never hands the game is not passed on from the launcher's environment
+    const QStringList stray{QStringLiteral("VICTORY_FSR_4K"), QStringLiteral("VICTORY_FIDELITYFX_DIR"), QStringLiteral("VICTORY_FFX_SCALE"),
+                            QStringLiteral("VICTORY_DISPLAY_MODE"), QStringLiteral("VICTORY_LEVELS_ON_DEMAND")};
+    for (const QString& name : stray)
+        qputenv(name.toUtf8().constData(), "1");
+    const QProcessEnvironment cleared = amd->processEnvironment(amdTokens, {}, false);
+    for (const QString& name : stray) {
+        qunsetenv(name.toUtf8().constData());
+        QVERIFY2(!cleared.contains(name), qPrintable(name));
+    }
     // a toggle off leaves its variable out, also when the launcher's own environment had it
     qputenv("VICTORY_BVH_BUILDER", "1");
     const QProcessEnvironment changed = amd->processEnvironment(

@@ -1324,7 +1324,10 @@ QList<RunnerSpec> build()
     // leaves unset may come from the launcher's environment
     wa.clearEnvironment = {QStringLiteral("VICTORY_CONFIG"), QStringLiteral("VICTORY_KEYS"), QStringLiteral("VICTORY_BVH_BUILDER"), QStringLiteral("VICTORY_AMBIENT"),
                            QStringLiteral("VICTORY_PIPELINE_BOOK"), QStringLiteral("VICTORY_UNDER_WIDE"), QStringLiteral("VICTORY_LAND_ECHO"),
-                           QStringLiteral("VICTORY_OUTPUT"), QStringLiteral("VICTORY_RENDER_SCALE")};
+                           QStringLiteral("VICTORY_OUTPUT"), QStringLiteral("VICTORY_RENDER_SCALE"),
+                           // its launcher hands the game only its own set; VICTORY_FSR_4K would even abort runs
+                           QStringLiteral("VICTORY_FSR_4K"), QStringLiteral("VICTORY_FIDELITYFX_DIR"), QStringLiteral("VICTORY_FFX_SCALE"),
+                           QStringLiteral("VICTORY_DISPLAY_MODE"), QStringLiteral("VICTORY_LEVELS_ON_DEMAND")};
     wa.options = {{QStringLiteral("rayTracing"), QStringLiteral("Ray tracing"),
                    QStringLiteral("Builds the game's ray-tracing structures on the GPU (VICTORY_BVH_BUILDER=1). On in Whiplash's Team default; off is faster."), true,
                    {{QStringLiteral("VICTORY_BVH_BUILDER"), QStringLiteral("1")}}},
