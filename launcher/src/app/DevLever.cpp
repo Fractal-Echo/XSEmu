@@ -987,21 +987,15 @@ void DevLever::apply(const Options& o, Services& s, MainWindow& w)
             UpdateService::Status shown;
             shown.state = UpdateService::State::Available;
             shown.launcherVersion = QStringLiteral(XSEMU_VERSION);
-            shown.installedCore = QStringLiteral("0.1.0-pre.1");
-            shown.corePath = QDir(s.updates.coreDir()).filePath(QStringLiteral("XSEmu.exe"));
-            shown.coreBundled = true;
-            shown.corePreviousKept = true;
             shown.launcherUpdate = true;
-            shown.coreUpdate = true;
             shown.checkedAt = QDateTime::currentDateTimeUtc();
             ReleaseInfo release;
             release.tag = QStringLiteral("v0.1.0-pre.2");
             release.version = QStringLiteral("0.1.0-pre.2");
             release.prerelease = true;
             release.launcher.version = QStringLiteral("0.1.0-pre.2");
-            release.core.version = QStringLiteral("0.1.0-pre.2");
             shown.release = release;
-            shown.message = QStringLiteral("XSEmu Launcher 0.1.0-pre.2 and XSEmu Core 0.1.0-pre.2 are available.");
+            shown.message = QStringLiteral("XSEmu Launcher 0.1.0-pre.2 is available.");
             s.updates.simulateForScreenshot(shown);
             w.settingsPage()->showSection(SettingsPage::Section::Updates);
         }

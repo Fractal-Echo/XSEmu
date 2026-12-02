@@ -9,17 +9,16 @@
 #include "widgets/Text.h"
 #include "widgets/Toggle.h"
 
-#include <QDir>
 #include <QHBoxLayout>
 #include <QPointer>
 
-// Updates: XSEmu Launcher and XSEmu Core, separately, from the releases of zortos293/XSEmu
-// (UpdateService). The switch is honoured by the startup check; Check now asks anyway.
+// Updates: XSEmu Launcher, from the releases of zortos293/XSEmu (UpdateService). The switch is
+// honoured by the startup check; Check now asks anyway.
 QWidget* SettingsSections::updates(Services& s)
 {
     const SettingsKit::Section sec = SettingsKit::makeSection(
         QStringLiteral("Updates"),
-        QStringLiteral("The launcher and XSEmu Core update separately, from this project's GitHub releases."));
+        QStringLiteral("The launcher updates itself from this project's GitHub releases."));
 
     sec.caps(QStringLiteral("XSEmu Launcher"));
     auto* launcher = SettingsKit::status({});
@@ -31,16 +30,6 @@ QWidget* SettingsSections::updates(Services& s)
     updateLauncher->setObjectName(QStringLiteral("updateLauncher"));
     sec.row(QStringLiteral("Launcher update"), QStringLiteral("Replaces the launcher's own files, then starts it again. A game or a warm-up must be stopped first."), updateLauncher);
 
-    sec.caps(QStringLiteral("XSEmu Core"));
-    auto* core = SettingsKit::status({});
-    SettingsKit::Row* coreRow = sec.row(QStringLiteral("Emulator"), QStringLiteral("The emulator the launcher runs, in its own core folder."), core);
-    coreRow->helpLabel()->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    auto* updateCore = new Button(QStringLiteral("Update XSEmu Core"), Button::Variant::Primary, Button::Size::Small, QStringLiteral("download"));
-    updateCore->setObjectName(QStringLiteral("updateCore"));
-    auto* restore = new Button(QStringLiteral("Restore previous"), Button::Variant::Secondary, Button::Size::Small);
-    restore->setObjectName(QStringLiteral("restoreCore"));
-    SettingsKit::Row* coreUpdateRow = sec.row(QStringLiteral("Core update"), QStringLiteral("Replaces only XSEmu.exe in the launcher's core folder. The previous copy is kept until the new one starts."), updateCore);
-    coreUpdateRow->addControl(restore);
     auto* note = new InfoNote({}, Theme::Tone::Neutral);
     sec.add(note, 16);
 
@@ -60,7 +49,7 @@ QWidget* SettingsSections::updates(Services& s)
     auto* checked = SettingsKit::status({});
     sec.row(QStringLiteral("Last checked"), {}, checked);
 
-    const auto sync = [&s, launcher, core, coreRow, checked, check, updateLauncher, updateCore, restore, note, automatic, prereleases] {
+    const auto sync = [&s, launcher, checked, check, updateLauncher, note, automatic, prereleases] {
         s.updates.refresh();
         const UpdateService::Status st = s.updates.status();
         const bool busy = st.busy();
@@ -70,26 +59,9 @@ QWidget* SettingsSections::updates(Services& s)
             launcher->setText(st.launcherVersion);
         launcher->setRole(st.launcherUpdate ? Theme::Role::AccentText : Theme::Role::Text2);
 
-        QStringList lines{QDir::toNativeSeparators(st.corePath)};
-        if (st.installedCore.isEmpty())
-            lines << QStringLiteral("Its version is not known yet.");
-        else
-            lines << QStringLiteral("XSEmu Core %1").arg(st.installedCore);
-        if (!st.coreBundled)
-            lines << QStringLiteral("Set to a file outside the launcher's core folder, so Core updates are off.");
-        if (st.coreUpdate && !st.coreBundled)
-            lines << QStringLiteral("XSEmu Core %1 is available with a launcher update.").arg(st.release.core.version);
-        coreRow->setHelp(lines.join(QLatin1Char('\n')));
-        core->setText(st.coreUpdate ? QStringLiteral("%1 · %2 available").arg(st.installedCore.isEmpty() ? QStringLiteral("unknown") : st.installedCore,
-                                                                          st.release.core.version)
-                                    : (st.installedCore.isEmpty() ? QStringLiteral("Version unknown") : st.installedCore));
-        core->setRole(st.coreUpdate ? Theme::Role::AccentText : Theme::Role::Text2);
-
         checked->setText(st.checkedAt.isValid() ? st.checkedAt.toLocalTime().toString(QStringLiteral("d MMM yyyy, HH:mm")) : QStringLiteral("Never"));
         check->setEnabled(!busy);
-        updateLauncher->setEnabled(s.updates.canInstall(UpdateService::Part::Launcher));
-        updateCore->setEnabled(s.updates.canInstall(UpdateService::Part::Core));
-        restore->setEnabled(st.corePreviousKept && !busy && s.gate.isFree());
+        updateLauncher->setEnabled(s.updates.canInstall());
 
         QString message = st.message;
         if (st.error.isEmpty() && message.isEmpty())
@@ -106,20 +78,11 @@ QWidget* SettingsSections::updates(Services& s)
     QObject::connect(&s.updates, &UpdateService::changed, sec.page, sync);
     QObject::connect(&s.gate, &ProcessGate::changed, sec.page, sync);
     QObject::connect(&s.settings, &AppSettings::changed, sec.page, [sync](const QString& key) {
-        if (key == QLatin1String(AppSettings::Key::EmulatorPath) || key == QLatin1String(AppSettings::Key::CheckForUpdates)
-            || key == QLatin1String(AppSettings::Key::PrereleaseUpdates))
+        if (key == QLatin1String(AppSettings::Key::CheckForUpdates) || key == QLatin1String(AppSettings::Key::PrereleaseUpdates))
             sync();
     });
     QObject::connect(check, &Button::clicked, check, [&s] { s.updates.check(true); });
-    QObject::connect(updateLauncher, &Button::clicked, updateLauncher, [&s] { s.updates.install(UpdateService::Part::Launcher); });
-    QObject::connect(updateCore, &Button::clicked, updateCore, [&s] { s.updates.install(UpdateService::Part::Core); });
-    QObject::connect(restore, &Button::clicked, restore, [&s, note] {
-        QString error;
-        if (s.updates.restorePreviousCore(&error))
-            note->setText(error.isEmpty() ? QStringLiteral("The previous XSEmu Core is back.") : error);
-        else
-            note->setText(error);
-    });
+    QObject::connect(updateLauncher, &Button::clicked, updateLauncher, [&s] { s.updates.install(); });
     SettingsKit::onShow(sec.page, sync);
 
     sec.finish();
