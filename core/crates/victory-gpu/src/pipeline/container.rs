@@ -18,8 +18,10 @@
 //! bytes back for good (a container that is read once is the one a pipeline
 //! uses, and is read again for its twin under the sample mask, for the mesh
 //! link and for the book), and checks them against the hash. The file is a
-//! temporary one, deleted when its handle is closed (at the latest when the
-//! process ends, however it ends), and Windows keeps a temporary file's pages
+//! temporary one in the system's temporary folder (refused, and the
+//! containers kept in memory, when that folder lies in the source tree:
+//! `victory_core::ensure_outside_repo`), deleted when its handle is closed
+//! (at the latest when the process ends, however it ends), and Windows keeps a temporary file's pages
 //! in its cache rather than writing them out while memory lasts: what was
 //! committed private memory of the process becomes file pages the system can
 //! drop or write out when it needs the room.
@@ -111,6 +113,12 @@ impl Container {
         Arc::new(Container { full, len: bytes.len(), here: OnceLock::from(bytes.into_boxed_slice()), at: None })
     }
 
+    /// A container said to be in the file where nothing can be read back: a test's.
+    #[cfg(test)]
+    pub(crate) fn unreadable(len: usize) -> Arc<Container> {
+        Arc::new(Container { full: [0; 32], len, here: OnceLock::new(), at: Some(u64::MAX - 1) })
+    }
+
     /// The container for a pixel shader's twin under the sample mask: this
     /// one with the switch on, a copy of its bytes (as before) without.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -179,14 +187,22 @@ pub(crate) struct Spill<F> {
 }
 
 /// The file, made on first use; `None` (said once) when no temporary file
-/// can be made, and then every container stays in memory.
+/// can be made outside the source tree, and then every container stays in
+/// memory.
 fn file() -> Option<&'static Mutex<Spill<std::fs::File>>> {
     static FILE: OnceLock<Option<Mutex<Spill<std::fs::File>>>> = OnceLock::new();
-    FILE.get_or_init(|| match tempfile::tempfile() {
-        Ok(file) => Some(Mutex::new(Spill { file, end: 0 })),
-        Err(error) => {
+    FILE.get_or_init(|| {
+        let dir = std::env::temp_dir();
+        if let Err(error) = victory_pipeline::ensure_outside_repo(&dir) {
             tracing::warn!(%error, "no file for shader containers (VICTORY_CONTAINERS_LEAN): they stay in memory");
-            None
+            return None;
+        }
+        match tempfile::tempfile_in(&dir) {
+            Ok(file) => Some(Mutex::new(Spill { file, end: 0 })),
+            Err(error) => {
+                tracing::warn!(%error, "no file for shader containers (VICTORY_CONTAINERS_LEAN): they stay in memory");
+                None
+            }
         }
     })
     .as_ref()

@@ -12,6 +12,11 @@
 mod cache;
 
 pub use cache::{Cache, CacheKey};
+/// The repository check for anything that writes derived data, for crates
+/// that depend on this one and not on `victory-core` (a new dependency of
+/// `victory-gpu` would change `Cargo.lock`, which is hashed into the
+/// translator's fingerprint and so would start every shader cache over).
+pub use victory_core::ensure_outside_repo;
 
 /// A deterministic transformation of one input into one output.
 pub trait Converter: Send + Sync {

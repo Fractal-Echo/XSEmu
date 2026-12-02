@@ -80,27 +80,35 @@ impl Book {
             self.waiting.push(Noted { id, shaders: shaders.to_vec(), state: state.map(<[u8]>::to_vec) });
             return;
         }
-        if shaders.is_empty() || !self.keys.insert(id) {
+        if shaders.is_empty() || self.keys.contains(&id) {
             return;
         }
         let mut entry = id.to_vec();
         entry.push(shaders.len() as u8);
+        let mut records: Vec<(u8, [u8; 32], std::borrow::Cow<'_, [u8]>)> = Vec::new();
         for s in shaders {
             let hash = *s.container.full();
             let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
             entry.push(stage);
             entry.extend(hash);
-            // A container that could not be read back from its file (`super::container`)
-            // is not written: the book's pipelines that name it are not read.
-            let bytes = if self.shaders.contains(&hash) { None } else { Some(s.container.copy()) };
-            if let Some(bytes) = bytes.filter(|b| b.len() == s.container.len()) {
-                self.shaders.insert(hash);
-                let new = &mut self.new[0];
-                new.push(stage);
-                new.extend(hash);
-                new.extend((bytes.len() as u32).to_le_bytes());
-                new.extend(bytes.iter());
+            if !self.shaders.contains(&hash) && !records.iter().any(|r| r.1 == hash) {
+                // A container that could not be read back from its file (`super::container`):
+                // nothing of the pipeline is written or kept, so a later note tries again.
+                let bytes = s.container.copy();
+                if bytes.len() != s.container.len() {
+                    return;
+                }
+                records.push((stage, hash, bytes));
             }
+        }
+        self.keys.insert(id);
+        for (stage, hash, bytes) in records {
+            self.shaders.insert(hash);
+            let new = &mut self.new[0];
+            new.push(stage);
+            new.extend(hash);
+            new.extend((bytes.len() as u32).to_le_bytes());
+            new.extend(bytes.iter());
         }
         entry.push(u8::from(state.is_some()));
         entry.extend(state.unwrap_or_default());
@@ -875,6 +883,31 @@ mod tests {
         assert_eq!(&new[0][1..33], blake3::hash(b.container.bytes()).as_bytes());
         assert_eq!(&new[1][4..20], &[2; 16]);
         assert_eq!(&new[1][new[1].len() - 3..], &[1, 7, 8]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn containers_lean_a_pipeline_whose_container_is_lost_is_noted_again() {
+        let lost = Arc::new(Shader {
+            stage: "pixel",
+            hash: "0000000000000000".to_owned(),
+            container: super::super::container::Container::unreadable(16),
+            ambient: None,
+            mirror: None,
+            translated: OnceLock::new(),
+            masked: false,
+            masked_twin: OnceLock::new(),
+        });
+        let mut book = Book::new(scratch("lost"));
+        book.read(HashSet::new(), HashSet::new());
+        book.note([4; 16], &[lost], None);
+        assert!(book.take().is_none(), "nothing of it is written");
+        assert!(!book.keys.contains(&[4; 16]), "nor its key kept");
+        let found = super::super::shader("pixel", b"known test found");
+        book.note([4; 16], &[found], None);
+        let (dir, new, added) = book.take().expect("noted the second time");
+        assert_eq!(added, 1);
+        assert_eq!(&new[1][4..20], &[4; 16]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

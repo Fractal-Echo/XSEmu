@@ -206,6 +206,37 @@ pub(crate) fn other(regions: impl IntoIterator<Item = crate::procmem::Region>, h
     o
 }
 
+/// The process heaps' own counts for the census's other private line.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct HeapTotals {
+    /// The default heap's, then the others': heaps counted, bytes committed, bytes allocated.
+    pub(crate) default: (u64, u64, u64),
+    pub(crate) others: (u64, u64, u64),
+    /// Heaps whose `HeapSummary` failed.
+    pub(crate) failed: u64,
+    /// The bucket less its stacks and the heaps' committed bytes; `None` when a heap could not
+    /// be counted, whose bytes would otherwise be taken for the rest's.
+    pub(crate) rest: Option<u64>,
+}
+
+/// Sums `heaps` and takes them and the `stacks` bytes from the `bucket`.
+pub(crate) fn heap_totals(heaps: &[crate::procmem::HeapSum], bucket: u64, stacks: u64) -> HeapTotals {
+    let mut t = HeapTotals::default();
+    for h in heaps {
+        match h.summary {
+            Some((allocated, committed)) => {
+                let side = if h.default { &mut t.default } else { &mut t.others };
+                side.0 += 1;
+                side.1 += committed;
+                side.2 += allocated;
+            }
+            None => t.failed += 1,
+        }
+    }
+    t.rest = (t.failed == 0).then(|| bucket.saturating_sub(stacks + t.default.1 + t.others.1));
+    t
+}
+
 /// The owners of the PC's memory in the census, in the order of the line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Place {
@@ -632,11 +663,7 @@ mod live {
         let heaps = crate::procmem::heap_sums();
         let handles: Vec<usize> = heaps.iter().map(|h| h.handle).collect();
         let o = other(others, &handles);
-        let sum = |default: bool| {
-            heaps.iter().filter(|h| h.default == default).fold((0u64, 0u64, 0u64), |(n, c, a), h| (n + 1, c + h.committed, a + h.allocated))
-        };
-        let (_, default_committed, default_allocated) = sum(true);
-        let (others_n, others_committed, others_allocated) = sum(false);
+        let t = heap_totals(&heaps, o.bytes, o.stacks.1);
         let [shaders, shader_bytes, translated, translated_bytes, ..] = crate::pipeline::kept();
         let [spilled, spilled_bytes, read_back] = crate::pipeline::container::spilled();
         let [pool, pool_bytes, kept_snapshots] = crate::shadow::snapshot_buffers();
@@ -647,15 +674,18 @@ mod live {
             .into_iter()
             .map(|(name, bytes)| format!(", {name} {} MB", mb(bytes())))
             .collect();
-        let rest = o.bytes.saturating_sub(o.stacks.1 + default_committed + others_committed);
+        let rest = match t.rest {
+            Some(rest) => format!("{} MB", mb(rest)),
+            None => format!("not derived ({} heaps not counted)", t.failed),
+        };
         tracing::info!(
             n,
             "memory census, other private (VICTORY_MEMORY_CENSUS=1): at host addresses {} MB committed | thread stacks {} \
-             ({} MB) | the process heaps {}, by their own count: the default heap {} MB committed, {} MB allocated \
+             ({} MB) | the process heaps {} ({} not counted), by their own count: the default heap {} MB committed, {} MB allocated \
              (Rust's allocator, the C runtime), the other {} {} MB committed, {} MB allocated (the driver's, the \
              system's); {} MB of the bucket lie in the heaps' first reservations | held by us, in the default heap: \
              shader containers {} ({} MB in memory), {} in their file ({} MB, {} read back), translated shaders {} ({} \
-             MB), snapshot buffers kept for reuse {} ({} MB), snapshots kept with their copies {} MB{} | the rest {} MB \
+             MB), snapshot buffers kept for reuse {} ({} MB), snapshots kept with their copies {} MB{} | the rest {} \
              (the bucket less the stacks and the heaps' committed bytes: the driver's and our own allocations from the \
              system, and the heaps' large blocks if their count leaves them out); outside the stacks and the heaps' \
              first reservations, by allocation: {} MB in {} of 256 MB or more, {} MB in {} of 16 to 256 MB, {} MB in {} \
@@ -664,11 +694,12 @@ mod live {
             o.stacks.0,
             mb(o.stacks.1),
             heaps.len(),
-            mb(default_committed),
-            mb(default_allocated),
-            others_n,
-            mb(others_committed),
-            mb(others_allocated),
+            t.failed,
+            mb(t.default.1),
+            mb(t.default.2),
+            t.others.0,
+            mb(t.others.1),
+            mb(t.others.2),
             mb(o.at_heaps),
             shaders,
             mb(shader_bytes),
@@ -681,7 +712,7 @@ mod live {
             mb(pool_bytes),
             mb(kept_snapshots),
             holders.concat(),
-            mb(rest),
+            rest,
             mb(o.rest[0].0),
             o.rest[0].1,
             mb(o.rest[1].0),
@@ -863,6 +894,25 @@ mod tests {
         assert_eq!(o.at_heaps, 4 << 20);
         assert_eq!(o.rest, [(0, 0), (32 << 20, 1), (2 << 20, 1), (0, 0)]);
         assert_eq!(o.bytes, o.stacks.1 + o.at_heaps + (34 << 20), "every byte lands in one part");
+    }
+
+    #[test]
+    fn other_private_census_heaps_are_summed_and_the_rest_derived() {
+        use crate::procmem::HeapSum;
+        let heap = |handle, default, summary| HeapSum { handle, default, summary };
+        let t = heap_totals(&[heap(1, true, Some((60, 100))), heap(2, false, Some((5, 10))), heap(3, false, Some((1, 20)))], 1000, 70);
+        assert_eq!(t.default, (1, 100, 60));
+        assert_eq!(t.others, (2, 30, 6));
+        assert_eq!((t.failed, t.rest), (0, Some(800)));
+    }
+
+    #[test]
+    fn other_private_census_leaves_the_rest_out_when_a_heap_is_not_counted() {
+        use crate::procmem::HeapSum;
+        let heap = |handle, default, summary| HeapSum { handle, default, summary };
+        let t = heap_totals(&[heap(1, true, Some((60, 100))), heap(2, false, None)], 1000, 70);
+        assert_eq!(t.others, (0, 0, 0));
+        assert_eq!((t.failed, t.rest), (1, None));
     }
 
     #[test]

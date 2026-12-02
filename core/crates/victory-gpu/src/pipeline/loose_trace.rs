@@ -231,7 +231,7 @@ fn shader_dxbc_hash(shader: &Shader) -> Option<MetadataId> {
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     *cache
         .entry(std::ptr::from_ref(shader) as usize)
-        .or_insert_with(|| dxbc_hash(shader.container.bytes()))
+        .or_insert_with(|| dxbc_hash(&shader.container.copy()))
 }
 
 #[derive(Default)]
