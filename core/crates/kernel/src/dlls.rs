@@ -6,13 +6,13 @@
 //!
 //! Not yet: running a DLL's TLS callbacks and `DllMain` before the title starts.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use xsemu_loader::{Export, ExportTable, Pe};
 
-use crate::{Binder, Name, file_name, shipped_dlls};
+use crate::{Binder, Name, Source, file_name, shipped_dlls, source};
 
 /// What a shipped DLL answers for one of its functions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,6 +109,32 @@ impl TitleDlls {
     pub fn images(&self) -> Vec<crate::start::Image> {
         let mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
         mapped.iter().map(|(name, m)| crate::start::Image::of(name.clone(), &m.loaded, true)).collect()
+    }
+
+    /// The host modules that loading `module` binds to: its own imports, and those of the shipped
+    /// DLLs it brings in that aren't loaded yet, read from their files. Delay imports bind when
+    /// first called, so they aren't here.
+    pub fn host_imports(&self, module: &str) -> Vec<String> {
+        let (mut seen, mut out) = (HashSet::new(), BTreeSet::new());
+        let mut todo = vec![file_name(module)];
+        while let Some(file) = todo.pop() {
+            if !seen.insert(file.clone()) || self.lock().contains_key(&file) {
+                continue;
+            }
+            let Some(bytes) = self.files.get(&file).and_then(|path| std::fs::read(path).ok()) else { continue };
+            let Ok(pe) = Pe::parse(&bytes) else { continue };
+            let mut image = vec![0; pe.size_of_image as usize];
+            let imports = pe.map_into(&bytes, &mut image).ok().and_then(|()| xsemu_loader::read_imports(&pe, &image).ok());
+            for import in imports.unwrap_or_default().into_iter().filter(|i| !i.delay) {
+                let module = file_name(&import.module);
+                if self.files.contains_key(&module) {
+                    todo.push(module);
+                } else if source(&module, false) == Source::Host {
+                    out.insert(module);
+                }
+            }
+        }
+        out.into_iter().collect()
     }
 
     /// Loads the shipped DLL `module` if no import or call loaded it yet; returns its base.

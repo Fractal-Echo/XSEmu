@@ -239,7 +239,12 @@ extern "system" fn get_proc_address(module: u64, name: *const u8) -> u64 {
     }
     let Some(file) = module_name(module) else { return fail(ERROR_MOD_NOT_FOUND) };
     let route = match title {
-        Some(t) => t.locked(|| t.binder.route(&file_name(&file), symbol)),
+        Some(t) => {
+            if !t.binder.title().ships(&file) {
+                crate::host::warm(&file);
+            }
+            t.locked(|| t.binder.route(&file_name(&file), symbol))
+        }
         None => crate::host::lookup(&file, symbol).map_or(Route::Missing(Source::Host), Route::Host),
     };
     match route {
@@ -253,6 +258,9 @@ fn forward(to: &str) -> u64 {
     let (Some(t), Some((module, function))) = (title::get(), to.rsplit_once('.')) else { return fail(ERROR_PROC_NOT_FOUND) };
     let ordinal = function.strip_prefix('#').and_then(|n| n.parse().ok());
     let name = ordinal.map_or(Name::Name(function), Name::Ordinal);
+    if !t.binder.title().ships(module) {
+        crate::host::warm(module);
+    }
     match t.locked(|| t.binder.route(&file_name(module), name)) {
         Route::Core(a) | Route::Title(a) | Route::Host(a) => a,
         Route::Missing(_) => fail(ERROR_PROC_NOT_FOUND),
@@ -470,6 +478,11 @@ mod tests {
         assert_eq!(get_proc_address(0x7ff0_0000_0000, c"Entry".as_ptr().cast()), 0x7ff0_0000_1000, "the executable's own export");
         assert_eq!(get_proc_address(0x7ff0_0000_0000, 7 as *const u8), 0, "a forwarder to a module nobody has");
 
+        assert_eq!(
+            t.binder.title().host_imports("needs.dll"),
+            ["gfx.dll", "kernel.dll"],
+            "the host modules a load binds to, its shipped DLL's too, read before the title's lock"
+        );
         assert_eq!(load_library_w(w("nodll.dll").as_ptr()), 0, "its DllMain returned FALSE");
         assert_eq!(load_library_w(w("nodll.dll").as_ptr()), 0, "and it stays refused");
         assert_eq!(get_module_handle_w(w("nodll.dll").as_ptr()), 0);
