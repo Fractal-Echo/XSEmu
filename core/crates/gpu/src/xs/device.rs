@@ -15,7 +15,9 @@ use super::com::{Class, Com, ComPtr, E_INVALIDARG, E_OUTOFMEMORY, Hresult, S_OK,
 use super::descriptors::{DSV, DescriptorHeap, HostViews, RTV, write_view};
 use super::entry::CreateDeviceParams;
 use super::fence::Fence;
+use super::frame::Frames;
 use super::list::{DmaList, GraphicsList};
+use super::pacing::{EVENTS, ORIGIN};
 use super::queue::{Queue, QueueDesc, QueueDescX};
 use super::resource::{Chunks, Resource, host_desc, register};
 use crate::device::Gpu;
@@ -44,6 +46,7 @@ pub struct Device {
     pub lists: Pools,
     pub chunks: Chunks,
     pub views: HostViews,
+    pub frames: Frames,
     _null_constant_buffer: Region,
 }
 
@@ -61,6 +64,7 @@ impl Device {
         let mut reserved = [0; 16];
         reserved[0] = 1;
         let views = HostViews::new(&gpu.device);
+        let frames = Frames::new(&gpu.device).map_err(|e| e.code().0)?;
         Ok(Device {
             fields: DeviceFields { null_constant_buffer: null_cb.base(), reserved },
             gpu,
@@ -69,6 +73,7 @@ impl Device {
             lists: Pools::default(),
             chunks: Chunks::default(),
             views,
+            frames,
             _null_constant_buffer: null_cb,
         })
     }
@@ -107,6 +112,10 @@ impl Class for Device {
             ("CreateDepthStencilView", create_dsv as *const () as usize),
             ("CopyDescriptorsSimple", copy_descriptors_simple as *const () as usize),
             ("CopyDescriptors", copy_descriptors as *const () as usize),
+            ("SetFrameIntervalX", set_frame_interval as *const () as usize),
+            ("ScheduleFrameEventX", schedule_frame_event as *const () as usize),
+            ("WaitFrameEventX", wait_frame_event as *const () as usize),
+            ("GetFrameStatisticsX", frame_statistics as *const () as usize),
         ]
     }
 
@@ -422,6 +431,100 @@ unsafe extern "system" fn copy_descriptors(
         // SAFETY: one descriptor each, in the title's heaps.
         unsafe { std::ptr::copy(*s as *const u8, *d as *mut u8, size as usize) };
     }
+}
+
+/// `SetFrameIntervalX(output, length_us, period, flags)`: S_FALSE, accepted for the next origin.
+unsafe extern "system" fn set_frame_interval(p: This, _output: *mut c_void, length_us: u32, period: u32, flags: u32) -> Hresult {
+    if this(p).frames.set_interval(length_us, period, flags) { super::com::S_FALSE } else { E_INVALIDARG }
+}
+
+/// `D3D12XBOX_SCHEDULE_FRAME_OBJECT_LIST` and the wait's, which adds where to write the index.
+#[repr(C)]
+struct Objects {
+    count: u32,
+    handles: *const usize,
+    signalled: *mut u32,
+}
+
+/// The title's handles (at most 7), or none.
+///
+/// # Safety
+/// `list` is null or the title's object list.
+unsafe fn handles(list: *const Objects) -> Option<Vec<usize>> {
+    // SAFETY: the caller's contract.
+    let Some(l) = (unsafe { list.as_ref() }) else { return Some(Vec::new()) };
+    if l.count > 7 || (l.count > 0 && l.handles.is_null()) {
+        return None;
+    }
+    // SAFETY: an array of `count` handles.
+    Some(if l.count == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(l.handles, l.count as usize) }.to_vec() })
+}
+
+fn event(kind: u32) -> Option<usize> {
+    (kind < EVENTS as u32).then_some(kind as usize)
+}
+
+/// `ScheduleFrameEventX(type, offset_us, objects, flags)`; flag 1 disables the event's signal.
+unsafe extern "system" fn schedule_frame_event(p: This, kind: u32, offset_us: u32, objects: *const Objects, flags: u32) -> Hresult {
+    let Some(e) = event(kind) else { return E_INVALIDARG };
+    // SAFETY: the title's list (its third field isn't there in this shape and isn't read).
+    let Some(h) = (unsafe { handles(objects) }) else { return E_INVALIDARG };
+    this(p).frames.schedule(e, offset_us, flags & 1 == 0, h);
+    S_OK
+}
+
+const SIGNALLED_NONE: u32 = 0xffff_ffff;
+const SIGNALLED_PRIMARY: u32 = 0xffff_fffe;
+
+/// `WaitFrameEventX(type, timeout_ms, objects, flags, token)`: S_OK when the event (or one of the
+/// objects) signalled, S_FALSE on a timeout. An origin writes the new frame pipeline token.
+unsafe extern "system" fn wait_frame_event(
+    p: This,
+    kind: u32,
+    timeout_ms: u32,
+    objects: *const Objects,
+    flags: u32,
+    token: *mut u64,
+) -> Hresult {
+    let Some(e) = event(kind) else { return E_INVALIDARG };
+    // SAFETY: the title's list, or null.
+    let Some(h) = (unsafe { handles(objects) }) else { return E_INVALIDARG };
+    let (hr, value, index) = this(p).frames.wait(e, timeout_ms, &h, flags & 2 != 0);
+    // SAFETY: the title's out pointers, either may be null.
+    unsafe {
+        if let Some(o) = objects.as_ref().and_then(|o| o.signalled.as_mut()) {
+            *o = match (hr, index) {
+                (S_OK, Some(i)) => i,
+                (S_OK, None) => SIGNALLED_PRIMARY,
+                _ => SIGNALLED_NONE,
+            };
+        }
+        if let Some(t) = token.as_mut()
+            && e == ORIGIN
+            && index.is_none()
+            && value != 0
+        {
+            *t = value;
+        }
+    }
+    hr
+}
+
+/// `GetFrameStatisticsX(token, types, count, stats)`: the entries for that frame, 56 bytes each;
+/// `count` is the room in, the entries written out. S_FALSE when there are none yet.
+unsafe extern "system" fn frame_statistics(p: This, token: u64, types: u32, count: *mut u32, stats: *mut [u64; 7]) -> Hresult {
+    // SAFETY: the title's count, or null.
+    let Some(room) = (unsafe { count.as_mut() }) else { return E_INVALIDARG };
+    let entries = this(p).frames.pacer(|pacer| pacer.statistics(token, types));
+    let n = if stats.is_null() { entries.len() } else { entries.len().min(*room as usize) };
+    for (i, e) in entries.iter().take(n).enumerate() {
+        if !stats.is_null() {
+            // SAFETY: the title's array of `room` entries.
+            unsafe { *stats.add(i) = *e };
+        }
+    }
+    *room = n as u32;
+    if n == 0 { super::com::S_FALSE } else { S_OK }
 }
 
 #[cfg(test)]

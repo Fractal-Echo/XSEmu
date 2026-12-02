@@ -78,6 +78,11 @@ pub fn install(gpu: Arc<Gpu>, raytracing: bool) {
     *HOST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Host { gpu, raytracing });
 }
 
+/// The title's device, once it made one.
+pub fn device() -> Option<ComPtr<Device>> {
+    DEVICE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub(super) fn functions() -> Vec<Export> {
     let f = |name, address: usize| Export { module: "d3d12_xs", name, address: address as u64 };
     vec![

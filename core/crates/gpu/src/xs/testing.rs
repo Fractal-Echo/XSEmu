@@ -199,6 +199,8 @@ mod resources {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
+    use windows::core::Interface;
+
     use super::*;
     use crate::xs::abi::{IID_DESCRIPTOR_HEAP, IID_RESOURCE};
     use crate::xs::states::STATE_PRESENT;
@@ -424,4 +426,188 @@ mod resources {
         let got = unsafe { std::slice::from_raw_parts((region.base() + 0x1000) as *const u8, 0x1000) };
         assert!(got.iter().all(|&b| b == 0x5a));
     }
+
+    /// A host render target and an RTV for it, for the presenter's side.
+    fn host_target(device: &ID3D12Device, w: u32, h: u32) -> (ID3D12Resource, ID3D12DescriptorHeap) {
+        let desc = D3D12_RESOURCE_DESC { Width: u64::from(w), Height: h, ..target(1) };
+        let mut r: Option<ID3D12Resource> = None;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        // SAFETY: valid descriptions; the out pointers are ours.
+        unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut r).unwrap();
+            let rtvs: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            let r = r.unwrap();
+            device.CreateRenderTargetView(&r, None, rtvs.GetCPUDescriptorHandleForHeapStart());
+            (r, rtvs)
+        }
+    }
+
+    fn rtv_heap(d: &Unknown) -> (Unknown, u64) {
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() };
+        let create: unsafe extern "system" fn(*mut c_void, *const D3D12_DESCRIPTOR_HEAP_DESC, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateDescriptorHeap");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateDescriptorHeap's shape.
+        let heap = take(unsafe { create(d.as_raw(), &heap_desc, &IID_DESCRIPTOR_HEAP, &mut out) }, out);
+        let start: unsafe extern "system" fn(*mut c_void) -> u64 = call(heap.as_raw(), "GetCPUDescriptorHandleForHeapStart");
+        // SAFETY: an 8-byte struct return.
+        let first = unsafe { start(heap.as_raw()) };
+        (heap, first)
+    }
+
+    type WaitFrame = unsafe extern "system" fn(*mut c_void, u32, u32, *const c_void, u32, *mut u64) -> Hresult;
+
+    #[repr(C)]
+    struct PlaneParams {
+        token: u64,
+        count: u32,
+        resources: *const *mut c_void,
+        source: *const c_void,
+        dest: *const [f32; 4],
+        color_space: u32,
+        filter: u32,
+        extended_count: u32,
+        extended: *const c_void,
+        flags: u32,
+    }
+
+    /// The whole path a title's frame takes: frame events pace it, it clears its own display
+    /// resource, presents it, the presenter draws it (here into a target it reads back), reports
+    /// the flip, and the title's statistics and flip event see it.
+    #[test]
+    fn a_paced_frame_reaches_the_screen_and_its_flip_comes_back() {
+        let Some(d) = title_device() else { return };
+        let set: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32) -> Hresult = call(d.as_raw(), "SetFrameIntervalX");
+        // SAFETY: SetFrameIntervalX's shape: 30 Hz, one interval to the screen.
+        assert_eq!(unsafe { set(d.as_raw(), std::ptr::null_mut(), 33_333, 1, 0) }, crate::xs::com::S_FALSE);
+        let wait: WaitFrame = call(d.as_raw(), "WaitFrameEventX");
+        let mut tokens = Vec::new();
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let mut token = 0u64;
+            // SAFETY: WaitFrameEventX's shape: the origin, one second at most.
+            assert_eq!(unsafe { wait(d.as_raw(), 0, 1000, std::ptr::null(), 0, &mut token) }, S_OK);
+            tokens.push(token);
+            times.push(std::time::Instant::now());
+        }
+        assert!(tokens.windows(2).all(|w| w[1] > w[0]), "a new token each origin: {tokens:?}");
+        let mean = times[4].duration_since(times[1]).as_secs_f64() / 3.0 * 1000.0;
+        assert!((25.0..45.0).contains(&mean), "origins {mean:.1} ms apart at 30 Hz");
+        let token = *tokens.last().unwrap();
+
+        let rt = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(64), 0x4);
+        let (_heap, rtv) = rtv_heap(&d);
+        let view: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) = call(d.as_raw(), "CreateRenderTargetView");
+        // SAFETY: CreateRenderTargetView's shape.
+        unsafe { view(d.as_raw(), rt.as_raw(), std::ptr::null(), rtv) };
+        let (q, a, f) = (queue(&d, DIRECT), allocator(&d, DIRECT), fence(&d));
+        let l = list(&d, DIRECT, &a);
+        let clear: unsafe extern "system" fn(*mut c_void, u64, *const [f32; 4], u32, *const c_void) =
+            call(l.as_raw(), "ClearRenderTargetView");
+        // SAFETY: ClearRenderTargetView's shape.
+        unsafe { clear(l.as_raw(), rtv, &[0.0, 1.0, 0.0, 1.0], 0, std::ptr::null()) };
+        transition(&l, &rt, 0x4, STATE_PRESENT);
+        assert_eq!(close(&l), S_OK);
+        execute(&q, &[&l]);
+        let resources = [rt.as_raw()];
+        let plane = PlaneParams {
+            token,
+            count: 1,
+            resources: resources.as_ptr(),
+            source: std::ptr::null(),
+            dest: std::ptr::null(),
+            color_space: 0,
+            filter: 0,
+            extended_count: 0,
+            extended: std::ptr::null(),
+            flags: 0,
+        };
+        let present: unsafe extern "system" fn(*mut c_void, u32, *const PlaneParams, *const c_void) -> Hresult =
+            call(q.as_raw(), "PresentX");
+        // SAFETY: PresentX's shape.
+        assert_eq!(unsafe { present(q.as_raw(), 1, &plane, std::ptr::null()) }, S_OK);
+        signal(&q, &f, 1);
+
+        let frame = crate::xs::screen::next(Duration::from_secs(2)).expect("the presented frame");
+        assert_eq!((frame.token, frame.planes.len()), (token, 1));
+        let device = crate::xs::entry::device().unwrap().inner.gpu.device.clone();
+        let (w, h) = (32u32, 18u32);
+        let (out, rtvs) = host_target(&device, w, h);
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256 * u64::from(h)), 0x400);
+        let back_host = crate::xs::testing::host_resource(&back);
+        // SAFETY: the presenter's own queue, list and fence, used on this thread only.
+        unsafe {
+            let present_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let host_list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            let mut blit = crate::blit::Blit::new(&device, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
+            blit.record(&host_list, &frame, rtvs.GetCPUDescriptorHandleForHeapStart(), w, h);
+            host_list.ResourceBarrier(&[crate::d3d::transition(
+                &out,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&out),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&back_host),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: w,
+                            Height: h,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            host_list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            host_list.Close().unwrap();
+            frame.wait_on(&present_queue).unwrap();
+            present_queue.ExecuteCommandLists(&[Some(host_list.cast().unwrap())]);
+            let done: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            present_queue.Signal(&done, 1).unwrap();
+            done.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        }
+        // SAFETY: a mapped readback buffer the GPU is done with.
+        let pixels = unsafe { std::slice::from_raw_parts(map(&back), 256 * h as usize) };
+        for y in [0usize, 9, 17] {
+            for x in [0usize, 16, 31] {
+                assert_eq!(&pixels[y * 256 + x * 4..][..4], [0, 255, 0, 255], "pixel {x},{y}");
+            }
+        }
+        wait_cpu(&f, 1);
+
+        crate::xs::screen::flipped(token);
+        let stats: unsafe extern "system" fn(*mut c_void, u64, u32, *mut u32, *mut [u64; 7]) -> Hresult =
+            call(d.as_raw(), "GetFrameStatisticsX");
+        let mut entries = [[0u64; 7]; 4];
+        let mut n = 4u32;
+        // SAFETY: GetFrameStatisticsX's shape.
+        assert_eq!(unsafe { stats(d.as_raw(), token, 0x1000 | 0x10000, &mut n, entries.as_mut_ptr()) }, S_OK);
+        assert_eq!(n, 2, "present and display");
+        assert!(entries[0][2] != 0 && entries[1][3] >= entries[0][2], "the flip follows the present");
+        let mut none = 0u64;
+        // SAFETY: WaitFrameEventX's shape: the flip, no waiting.
+        assert_eq!(unsafe { wait(d.as_raw(), 2, 0, std::ptr::null(), 0, &mut none) }, S_OK, "the flip event fired");
+    }
+}
+
+/// The host resource behind a console resource.
+fn host_resource(r: &Unknown) -> windows::Win32::Graphics::Direct3D12::ID3D12Resource {
+    // SAFETY: a live resource of ours.
+    unsafe { super::com::downcast::<super::resource::Resource>(r.as_raw()) }.unwrap().inner.host.clone()
 }

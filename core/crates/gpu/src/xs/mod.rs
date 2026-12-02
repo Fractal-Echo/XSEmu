@@ -20,7 +20,10 @@ mod entry;
 #[cfg(windows)]
 mod fence;
 #[cfg(windows)]
+mod frame;
+#[cfg(windows)]
 mod list;
+pub mod pacing;
 #[cfg(windows)]
 mod queue;
 #[cfg(windows)]
@@ -31,6 +34,44 @@ mod testing;
 
 #[cfg(windows)]
 pub use entry::install;
+#[cfg(windows)]
+pub use frame::{Plane, ScreenFrame};
+
+/// What the title presents, for the Core's presenter: its frames in order behind their host
+/// fences, and the flips it reports back to the title's frame pacing.
+#[cfg(windows)]
+pub mod screen {
+    use std::time::Duration;
+
+    use super::ScreenFrame;
+    use super::entry::device;
+
+    /// The newest frame the title presented, waiting up to `timeout`; none before the title has
+    /// a device.
+    pub fn next(timeout: Duration) -> Option<ScreenFrame> {
+        match device() {
+            Some(d) => d.inner.frames.next(timeout),
+            None => {
+                std::thread::sleep(timeout);
+                None
+            }
+        }
+    }
+
+    /// The presenter showed the frame with `token`.
+    pub fn flipped(token: u64) {
+        if let Some(d) = device() {
+            d.inner.frames.flipped(token);
+        }
+    }
+
+    /// The display's refresh rate, for the title's vblank events.
+    pub fn set_refresh(hz: f32) {
+        if let Some(d) = device() {
+            d.inner.frames.set_refresh(hz);
+        }
+    }
+}
 
 /// One function or data symbol the Core answers for a console module.
 #[derive(Clone, Copy, Debug)]

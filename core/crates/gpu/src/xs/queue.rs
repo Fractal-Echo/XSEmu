@@ -21,6 +21,7 @@ use super::allocator::{Kind, Segment};
 use super::com::{Class, Com, ComPtr, E_INVALIDARG, Hresult, S_OK, Unknown, downcast};
 use super::device::Device;
 use super::fence::Fence;
+use super::frame::{PlaneParams, ScreenFrame};
 use super::list::{Batch, recorder};
 
 /// The PC-shaped queue description (`CreateCommandQueue`, `GetDesc`).
@@ -64,6 +65,7 @@ enum Op {
     Event(u32, Vec<u8>),
     Marker(u32, Vec<u8>),
     EndEvent,
+    Present(ScreenFrame, ComPtr<Device>),
 }
 
 // SAFETY: host fences are free-threaded; segments are `Send`.
@@ -171,6 +173,12 @@ fn run(host: &ID3D12CommandQueue, op: Op) {
         Op::Marker(meta, data) => unsafe { host.SetMarker(meta, Some(data.as_ptr().cast()), data.len() as u32) },
         // SAFETY: as above.
         Op::EndEvent => unsafe { host.EndEvent() },
+        Op::Present(frame, device) => {
+            // SAFETY: as above.
+            if unsafe { host.Signal(&frame.fence, frame.value) }.is_ok() {
+                device.inner.frames.deliver(frame);
+            }
+        }
     }
 }
 
@@ -211,6 +219,7 @@ impl Class for Queue {
             ("GetTimestampFrequency", timestamp_frequency as *const () as usize),
             ("GetClockCalibration", clock_calibration as *const () as usize),
             ("KickoffX", kickoff as *const () as usize),
+            ("PresentX", present_x as *const () as usize),
             ("GetDesc", get_desc as *const () as usize),
         ]
     }
@@ -274,6 +283,24 @@ fn payload(data: *const c_void, size: u32) -> Vec<u8> {
     }
     // SAFETY: the title's PIX payload of `size` bytes.
     unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) }.to_vec()
+}
+
+/// `PresentX(plane count, planes, parameters)`: the planes reach the screen once everything this
+/// queue ran before has finished on the host. The parameters (immediate threshold, extended
+/// descriptions, flags) tune the console's flip timing, which the Core's presenter owns.
+unsafe extern "system" fn present_x(p: This, count: u32, planes: *const PlaneParams, _params: *const c_void) -> Hresult {
+    let called = super::frame::now();
+    // SAFETY: the title's plane array.
+    let (token, planes) = match unsafe { super::frame::planes(count, planes) } {
+        Ok(v) => v,
+        Err(hr) => return hr,
+    };
+    let q = this(p);
+    let frames = &q.device.inner.frames;
+    let (fence, value) = frames.next_fence();
+    frames.presented(token, called);
+    q.send(Op::Present(ScreenFrame { token, planes, fence, value }, q.device.clone()));
+    S_OK
 }
 
 unsafe extern "system" fn set_marker(p: This, metadata: u32, data: *const c_void, size: u32) {
