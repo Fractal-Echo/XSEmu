@@ -309,9 +309,26 @@ impl SamplerPool {
     }
 }
 
+/// The slots of a written stretch of a console heap whose bytes differ from what the mirror last
+/// saw, as byte offsets into it; `now` and `seen` are the stretch's bytes, slot-aligned.
+pub fn changed_slots<'a>(now: &'a [u8], seen: &'a [u8], stride: usize) -> impl Iterator<Item = usize> + 'a {
+    now.chunks_exact(stride).zip(seen.chunks_exact(stride)).enumerate().filter(|(_, (a, b))| a != b).map(move |(i, _)| i * stride)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_slots_whose_bytes_changed_are_mirrored_again() {
+        let seen = vec![0u8; 4 * 32];
+        let mut now = seen.clone();
+        now[33] = 1;
+        now[3 * 32 + 31] = 7;
+        assert_eq!(changed_slots(&now, &seen, 32).collect::<Vec<_>>(), [32, 96]);
+        assert_eq!(changed_slots(&seen, &seen, 32).count(), 0);
+        assert_eq!(changed_slots(&now, &seen, 16).collect::<Vec<_>>(), [32, 112]);
+    }
 
     #[test]
     fn ranges_reuse_and_merge_what_is_freed() {

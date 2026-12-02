@@ -309,7 +309,7 @@ mod resources {
     use crate::xs::commands::Barrier;
     use crate::xs::states::STATE_PRESENT;
 
-    const DIRECT: u32 = 0;
+    pub(super) const DIRECT: u32 = 0;
     const DMA: u32 = 16;
 
     pub(super) fn buffer(width: u64) -> D3D12_RESOURCE_DESC {
@@ -377,7 +377,7 @@ mod resources {
     }
 
     /// Runs `record` on a fresh list of `kind` and waits for the GPU to finish it.
-    fn run(d: &Unknown, kind: u32, record: impl FnOnce(&Unknown)) {
+    pub(super) fn run(d: &Unknown, kind: u32, record: impl FnOnce(&Unknown)) {
         let (q, a, f) = (queue(d, kind), allocator(d, kind), fence(d));
         let l = list(d, kind, &a);
         record(&l);
@@ -1092,6 +1092,7 @@ mod bindless {
             srv(d.as_raw(), src.as_raw(), &typed, start + 32);
             uav(d.as_raw(), out.as_raw(), std::ptr::null_mut(), std::ptr::null(), start + 64);
         }
+        submit(&d);
         let (raw_i, typed_i, out_i) = (b.resolve(start), b.resolve(start + 32), b.resolve(start + 64) + b.uav_offset);
 
         const CS: &str = "ByteAddressBuffer raw : register(t0); Buffer<uint> typed : register(t1); RWByteAddressBuffer o : register(u0);\n\
@@ -1224,9 +1225,56 @@ mod bindless {
             make(d.as_raw(), &linear, start + 16);
             make(d.as_raw(), &point, start + 32);
         }
+        submit(&d);
         let entry = |slot: u64| b.remap_entry(b.resolve_sampler(start + slot * 16));
         assert_eq!(entry(0), entry(2), "one host sampler for the same S#");
         assert_ne!(entry(0), entry(1));
         assert!(entry(0) < crate::xs::heaps::SAMPLERS && entry(1) < crate::xs::heaps::SAMPLERS);
+    }
+
+    /// A title writes descriptors with its own stores; the mirror follows at its next submit, slot
+    /// by slot, and leaves the slots it didn't change alone.
+    #[test]
+    fn descriptors_the_title_writes_itself_are_mirrored_at_its_next_submit() {
+        let Some(d) = title_device() else { return };
+        let b = bindless(&d);
+        let (_h, start) = heap(&d, 1, 4096, 1);
+        let make: unsafe extern "system" fn(*mut c_void, *const crate::xs::views::SamplerDesc, u64) = call(d.as_raw(), "CreateSampler");
+        let point = crate::xs::views::SamplerDesc {
+            filter: 0,
+            address: [1, 1, 1],
+            max_anisotropy: 1,
+            comparison: 1,
+            max_lod: 15.0,
+            ..Default::default()
+        };
+        let linear = crate::xs::views::SamplerDesc { filter: 0x15, ..point };
+        let far = start + 4000 * 16;
+        // SAFETY: CreateSampler's shape, on slots of the heap.
+        unsafe {
+            make(d.as_raw(), &point, start);
+            make(d.as_raw(), &linear, start + 16);
+        }
+        submit(&d);
+        let entry = |at: u64| b.remap_entry(b.resolve_sampler(at));
+        let (point_i, linear_i) = (entry(start), entry(start + 16));
+        assert_eq!(entry(far), NONE, "a slot never written");
+
+        // SAFETY: slots of the heap, written as a title writes them: plain stores of an S#.
+        unsafe {
+            std::ptr::copy_nonoverlapping((start + 16) as *const u8, far as *mut u8, 16);
+            std::ptr::copy_nonoverlapping((start + 16) as *const u8, start as *mut u8, 16);
+        }
+        assert_eq!(entry(far), NONE, "nothing is mirrored before the submit");
+        submit(&d);
+        assert_eq!(entry(far), linear_i, "a slot on a page of its own");
+        assert_eq!(entry(start), linear_i, "a slot rewritten");
+        assert_eq!(entry(start + 16), linear_i);
+        assert_ne!(point_i, linear_i);
+    }
+
+    /// The point where a title's descriptor writes reach the host: an empty submit.
+    fn submit(d: &Unknown) {
+        super::resources::run(d, super::resources::DIRECT, |_| {});
     }
 }

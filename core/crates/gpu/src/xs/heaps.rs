@@ -412,21 +412,16 @@ impl Bindless {
     }
 
     /// Brings the host descriptors of the console CBV/SRV/UAV slot at `address` up to date with
-    /// its bytes: the read view at its index and the write twin `uav_offset` above. Nothing for an
-    /// address in no shader-visible heap.
-    ///
-    /// # Safety
-    /// `address` is a slot of a live console heap: 32 readable bytes.
-    pub unsafe fn mirror(&self, address: u64) {
+    /// `words`, its bytes: the read view at its index and the write twin `uav_offset` above.
+    /// Nothing for an address in no shader-visible heap.
+    pub fn mirror(&self, address: u64, words: &[u32; 8]) {
         let index = self.resolve(address);
         if index == UNRESOLVED {
             return;
         }
         let _scope = owner_scope(Owner::TitleGraphics);
-        // SAFETY: the caller's contract.
-        let words = unsafe { (address as *const [u32; 8]).read_unaligned() };
         let found = RefCell::new(None);
-        let twins = translate::slot(&words, |a, buffer| {
+        let twins = translate::slot(words, |a, buffer| {
             let (target, host, writable) = super::resource::target_at(a, buffer)?;
             *found.borrow_mut() = Some((host, writable));
             Some(target)
@@ -450,24 +445,19 @@ impl Bindless {
     }
 
     /// Points the remap entry of the console sampler slot at `address` at a host sampler made
-    /// from its bytes, sharing one per distinct S#. Nothing for an address in no shader-visible
-    /// sampler heap.
-    ///
-    /// # Safety
-    /// `address` is a slot of a live console sampler heap: 16 readable bytes.
-    pub unsafe fn mirror_sampler(&self, address: u64) {
+    /// from `words`, its bytes, sharing one per distinct S#. Nothing for an address in no
+    /// shader-visible sampler heap.
+    pub fn mirror_sampler(&self, address: u64, words: &[u32; 4]) {
         let index = self.resolve_sampler(address);
         if index == UNRESOLVED {
             return;
         }
         let _scope = owner_scope(Owner::TitleGraphics);
-        // SAFETY: the caller's contract.
-        let words = unsafe { (address as *const [u32; 4]).read_unaligned() };
-        let sampler = translate::sampler(&words);
+        let sampler = translate::sampler(words);
         let mut st = self.lock();
         let host = match sampler {
             Some(s) => {
-                let placed = st.samplers_pool.assign(index, words);
+                let placed = st.samplers_pool.assign(index, *words);
                 if placed.make {
                     let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.sampler_start + placed.index as usize * self.sampler_stride };
                     // SAFETY: a valid description; the handle is in our sampler heap.
