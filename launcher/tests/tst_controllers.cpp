@@ -57,6 +57,7 @@ private slots:
     void coolfoxRunsWithItsOwnEnvironment();
     void eachRunnerTakesItsOwnGameSettings();
     void xtxSettingsReachItsRuns();
+    void dexnomSettingsReachItsRuns();
     void coolfoxSettingsReachItsRuns();
     void liteSettingsReachItsRuns();
     void foxhoundSettingsReachItsRuns();
@@ -613,9 +614,11 @@ void TestControllers::eachRunnerTakesItsOwnGameSettings()
 
     // DexNom's 64bd58f has neither: no VICTORY_OUTPUT, and its light is VICTORY_AMBIENT_FALLBACK
     const RunnerSpec& dexnom = *Runners::find(QStringLiteral("victory-dexnom"));
-    QVERIFY(dexnom.settings.isEmpty());
-    QVERIFY(dexnom.options.isEmpty());
-    QCOMPARE(dexnom.launchArgs, xtx.launchArgs + QStringList{QStringLiteral("{rtFlag}")}); // the 7900 XTX line plus its own ray-tracing switch
+    QVERIFY(setting(dexnom, QStringLiteral("output")));
+    QCOMPARE(setting(dexnom, QStringLiteral("output"))->variable, QStringLiteral("VICTORY_NATIVE_1440P"));
+    QVERIFY(setting(dexnom, QStringLiteral("ambientFill")));
+    QCOMPARE(setting(dexnom, QStringLiteral("ambientFill"))->variable, QStringLiteral("VICTORY_AMBIENT_FALLBACK"));
+    QCOMPARE(dexnom.launchArgs, xtx.launchArgs); // the 7900 XTX line; its ray tracing is a variable
 
     // VIctory-NVIDIA's `play` clears every VICTORY_* variable but its paths and reads its own
     // victory-settings.txt over its --fps/--dlss/--framegen flags, so only its `--set` (applied after
@@ -792,6 +795,38 @@ void TestControllers::xtxSettingsReachItsRuns()
                     {QStringLiteral("VICTORY_UPLOAD_AHEAD"), QStringLiteral("1")}}},
                   {QStringLiteral("rayTracing"), false, {{QStringLiteral("VICTORY_BVH_BUILDER"), QStringLiteral("1")}}, {{QStringLiteral("VICTORY_BVH_BUILDER"), none}}},
                   {QStringLiteral("panel"), false, {{QStringLiteral("VICTORY_PANEL"), QStringLiteral("1")}}, {{QStringLiteral("VICTORY_PANEL"), none}}}});
+}
+
+// VIctory (DexNom): no --no-rt on any command line, so ray tracing is VICTORY_RAY_TRACING, off unless the
+// game picks it; victory-play's other flags reach run as the variables they become.
+void TestControllers::dexnomSettingsReachItsRuns()
+{
+    const QString none;
+    const RunnerSpec* r = Runners::find(QStringLiteral("victory-dexnom"));
+    QVERIFY(r);
+    const QString gameDir = QStringLiteral("C:/g");
+    const auto tokens = r->tokens(gameDir, QStringLiteral("C:/g/game_scarlett_master.exe"), QStringLiteral("T"), QStringLiteral("anaconda"), 0);
+    QCOMPARE(r->runArguments(tokens, {}, {}),
+             (QStringList{QStringLiteral("run"), QDir::toNativeSeparators(QStringLiteral("C:/g/game_scarlett_master.exe")), QStringLiteral("--execute"), QStringLiteral("--console"),
+                          QStringLiteral("series-x")}));
+    // its warm-up reads the same variable, so it translates for the mode the game runs in
+    QCOMPARE(r->precache.size(), 1);
+    const QStringList warm = RunnerSpec::expand(r->precache.first().args, tokens);
+    QCOMPARE(warm.size(), 4);
+    QCOMPARE(warm.mid(0, 2), (QStringList{QStringLiteral("warm"), QStringLiteral("--jobs")}));
+    QCOMPARE(QDir::fromNativeSeparators(warm.last()), gameDir);
+    const QProcessEnvironment env = r->processEnvironment(tokens, {}, false, {});
+    QVERIFY(runGets(env, QStringLiteral("VICTORY_LOG"), QStringLiteral("warn")));
+
+    checkRunsGet(r->id, QStringLiteral("anaconda"),
+                 {{QStringLiteral("rayTracing"), QStringLiteral("static-bvh"), QStringLiteral("VICTORY_RAY_TRACING"), QStringLiteral("0")},
+                  {QStringLiteral("ambientFill"), QStringLiteral("0"), QStringLiteral("VICTORY_AMBIENT_FALLBACK"), none},
+                  {QStringLiteral("output"), QStringLiteral("1"), QStringLiteral("VICTORY_NATIVE_1440P"), none},
+                  {QStringLiteral("scene1080"), QStringLiteral("1"), QStringLiteral("VICTORY_RENDER_1080P"), none},
+                  {QStringLiteral("textures"), QStringLiteral("1"), QStringLiteral("VICTORY_LEVELS_ON_DEMAND"), none}},
+                 {{QStringLiteral("localGpuMemory"), false, {{QStringLiteral("VICTORY_LOCAL_GPU_INPUTS"), QStringLiteral("1")}}, {{QStringLiteral("VICTORY_LOCAL_GPU_INPUTS"), none}}},
+                  {QStringLiteral("hud"), true, {{QStringLiteral("VICTORY_DEBUG_HUD"), QStringLiteral("1")}}, {{QStringLiteral("VICTORY_DEBUG_HUD"), none}}}});
+    QVERIFY(runGets(r->processEnvironment(tokens, {}, false, {{QStringLiteral("rayTracing"), QStringLiteral("1")}}), QStringLiteral("VICTORY_RAY_TRACING"), QStringLiteral("1")));
 }
 
 // cool_fox: its Play-VIctory.cmd light on by default, its texture loading per game.

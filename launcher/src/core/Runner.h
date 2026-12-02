@@ -87,7 +87,7 @@ struct RunnerSpec {
     // Tokens in arguments and environment: {gameDir} {gameExe} {gameExeDir} {titleId} {console}
     // ("series-s"/"series-x") {consoleType} ("lockhart"/"anaconda", as xcl.toml names them)
     // {seriesS} ("--series-s" for a Series S, else nothing) {runnerDir} (runners\<id>) {installDir}
-    // {cacheDir} {jobs} {rtFlag} {hostHwnd}. An argument that comes out empty is left out.
+    // {cacheDir} {jobs} {hostHwnd}. An argument that comes out empty is left out.
     QStringList launchArgs;
     QList<QPair<QString, QString>> environment; // set for runs and pre-cache runs
     QStringList clearEnvironment; // never passed on from the launcher's own environment

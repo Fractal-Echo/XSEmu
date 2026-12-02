@@ -130,7 +130,6 @@ QList<QPair<QString, QString>> RunnerSpec::tokens(const QString& gameDir, const 
             {QStringLiteral("installDir"), native(installDir())},
             {QStringLiteral("cacheDir"), native(resolvedCacheDir())},
             {QStringLiteral("jobs"), QString::number(qMax(1, QThread::idealThreadCount()))},
-            {QStringLiteral("rtFlag"), QStringLiteral("--no-rt")},
             {QStringLiteral("hostHwnd"), QStringLiteral("0x%1").arg(hostHwnd, 0, 16)}};
 }
 
@@ -437,14 +436,53 @@ QList<RunnerSpec> build()
     v2.recommendWhy = QStringLiteral("VIctory (DexNom) is tested on a Radeon RX 7900 XTX");
     v2.recommendMinRamBytes = 0;
     v2.summary = QStringLiteral("VIctory fork tested on a Radeon RX 7900 XTX.");
-    // this fork has no Series S mode: its launch always asks the game for the Series X preset
+    // its `run --console series-s` is wired through (run.rs:120-124), but its author tested Series X only and
+    // its 1440p output refuses Series S (run.rs:67), so a game that uses it starts as Series X
     v2.consoleOnly = QStringLiteral("anaconda");
-    v2.note = QStringLiteral("Runs as Series X only: this fork has no Series S mode, so games that use it always start as Series X.");
-    v2.environment = victoryEnvironment;
+    v2.note = QStringLiteral("Runs as Series X only: its author tested only Series X, and its 1440p output refuses a Series S, so games that use it always start as Series X.");
+    // Its own victory-play passes each choice to `victory run` as a variable (play_launcher.rs:182-282), and
+    // run reads ray tracing from VICTORY_RAY_TRACING unless --rt or --no-rt is passed (main.rs:140-160,
+    // config.rs:87-91), so it is off here as a variable that the game's choice can replace. Its warm-up
+    // reads the same (translate.rs:313), so it translates for the mode the game runs in. victory-play
+    // itself logs at warn (play_launcher.rs:215-219).
+    v2.environment = victoryEnvironment + QList<QPair<QString, QString>>{{QStringLiteral("VICTORY_RAY_TRACING"), QStringLiteral("0")},
+                                                                         {QStringLiteral("VICTORY_LOG"), QStringLiteral("warn")}};
     // the 7900 XTX's switches are not this fork's: 64bd58f has no VICTORY_OUTPUT and its light is
-    // VICTORY_AMBIENT_FALLBACK, so it keeps none of them
-    v2.options.clear();
-    v2.settings.clear();
+    // VICTORY_AMBIENT_FALLBACK. Its own are victory-play's flags, as the variables they become.
+    v2.options = {{QStringLiteral("localGpuMemory"), QStringLiteral("GPU upload heap"),
+                   QStringLiteral("The title's GPU inputs in the card's own memory where the card and driver offer it, over resizable BAR (VICTORY_LOCAL_GPU_INPUTS=1). "
+                                  "Part of its author's FSR Quality profile."),
+                   false,
+                   {{QStringLiteral("VICTORY_LOCAL_GPU_INPUTS"), QStringLiteral("1")}}},
+                  {QStringLiteral("hud"), QStringLiteral("Performance HUD"),
+                   QStringLiteral("A small desktop HUD over the game's window with its frame numbers (VICTORY_DEBUG_HUD=1), on as its own victory-play starts it."),
+                   true,
+                   {{QStringLiteral("VICTORY_DEBUG_HUD"), QStringLiteral("1")}}}};
+    v2.settings = {{QStringLiteral("rayTracing"), QStringLiteral("Ray tracing"),
+                    QStringLiteral("VICTORY_RAY_TRACING: experimental. Its author's tested Radeon profile has it on, and frame times can reach seconds. Static BVH traces the prebuilt world only."),
+                    {QStringLiteral("Default (off)"), QStringLiteral("On (experimental)"), QStringLiteral("Static BVH (partial)")},
+                    {QString(), QStringLiteral("1"), QStringLiteral("static-bvh")},
+                    QStringLiteral("VICTORY_RAY_TRACING"), {}},
+                   {QStringLiteral("ambientFill"), QStringLiteral("Ambient fill"),
+                    QStringLiteral("VICTORY_AMBIENT_FALLBACK: with ray tracing off, a light diffuse fill from each material's base colour keeps interiors from going black."),
+                    {QStringLiteral("Default (on)"), QStringLiteral("Off")},
+                    {QString(), QStringLiteral("0")},
+                    QStringLiteral("VICTORY_AMBIENT_FALLBACK"), {}},
+                   {QStringLiteral("output"), QStringLiteral("Output size"),
+                    QStringLiteral("VICTORY_NATIVE_1440P: 2560x1440 in place of the Series X's 4K, lighter on the card. Needs the unchanged retail executable."),
+                    {QStringLiteral("Default (the title's 4K)"), QStringLiteral("2560x1440")},
+                    {QString(), QStringLiteral("1")},
+                    QStringLiteral("VICTORY_NATIVE_1440P"), {}},
+                   {QStringLiteral("scene1080"), QStringLiteral("1080p scene"),
+                    QStringLiteral("VICTORY_RENDER_1080P: draws the scene at 1080p and shows it at 2560x1440, which it sets up on its own. Needs the unchanged retail executable."),
+                    {QStringLiteral("Default (off)"), QStringLiteral("1080p scene, 1440p output")},
+                    {QString(), QStringLiteral("1")},
+                    QStringLiteral("VICTORY_RENDER_1080P"), {}},
+                   {QStringLiteral("textures"), QStringLiteral("Texture loading"),
+                    QStringLiteral("VICTORY_LEVELS_ON_DEMAND: detail levels fetched as they are shown, as its author's FSR Quality profile does. Needs tiled resources tier 2."),
+                    {QStringLiteral("Default (all detail)"), QStringLiteral("On demand (less VRAM)")},
+                    {QString(), QStringLiteral("1")},
+                    QStringLiteral("VICTORY_LEVELS_ON_DEMAND"), {}}};
     v2.commit = QStringLiteral("64bd58f5fb794216894bc0e33e03a3a64d19c347");
     v2.tree = QStringLiteral("34844940e7b4325f8c7cc5a202b29460d29cfa74");
     // the BCPack format tables the build embeds, fetched from where its own setup script fetches them
@@ -455,8 +493,8 @@ QList<RunnerSpec> build()
                       QStringLiteral("--features"), QStringLiteral("diagnostics"), QStringLiteral("--bins"), QStringLiteral("--target"), QStringLiteral("x86_64-pc-windows-msvc")}};
     v2.artifacts = {{QStringLiteral("x86_64-pc-windows-msvc/release/victory.exe"), QStringLiteral("victory.exe")}};
     v2.buildNote = QStringLiteral("VIctory (DexNom) is built from source on this PC. It needs Git, Rust and the Visual Studio C++ build tools (installed if missing) and can take a while; build times have not been measured yet.");
-    v2.launchArgs = {QStringLiteral("run"), QStringLiteral("{gameExe}"), QStringLiteral("--execute"), QStringLiteral("--console"), QStringLiteral("{console}"), QStringLiteral("{rtFlag}")};
-    v2.precache = {{{QStringLiteral("warm"), QStringLiteral("{rtFlag}"), QStringLiteral("--jobs"), QStringLiteral("{jobs}"), QStringLiteral("{gameDir}")}, QStringLiteral("victory-dexnom"), false,
+    v2.launchArgs = {QStringLiteral("run"), QStringLiteral("{gameExe}"), QStringLiteral("--execute"), QStringLiteral("--console"), QStringLiteral("{console}")};
+    v2.precache = {{{QStringLiteral("warm"), QStringLiteral("--jobs"), QStringLiteral("{jobs}"), QStringLiteral("{gameDir}")}, QStringLiteral("victory-dexnom"), false,
                     RunnerSpec::PrecacheCancel::Kill, QStringLiteral("Translating shaders")}};
     v2.precacheNote = QStringLiteral("Translates the game's shaders and builds its compute pipelines.");
     v2.precacheMethod = QStringLiteral("victory.exe warm");
