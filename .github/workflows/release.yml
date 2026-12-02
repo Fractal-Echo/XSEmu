@@ -78,6 +78,9 @@ jobs:
                     '--version', '${{ steps.version.outputs.version }}', '--tag', '${{ steps.version.outputs.tag }}',
                     '--notes', 'out\notes.md')
           if (Test-Path $redist) { $args += @('--vc-redist', $redist) }
+          # docs/releases/<tag>.md, when there is one, opens the release body with what is new
+          $changes = "docs\releases\$env:TAG.md"
+          if (Test-Path $changes) { $args += @('--changes', $changes) }
           python scripts/package_release.py @args
           if ($LASTEXITCODE -ne 0) { throw 'packaging failed' }
           Get-ChildItem out -File | ForEach-Object { "{0} {1} bytes" -f $_.Name, $_.Length }
