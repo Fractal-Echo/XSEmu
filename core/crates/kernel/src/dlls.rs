@@ -6,13 +6,13 @@
 //!
 //! Not yet: running a DLL's TLS callbacks and `DllMain` before the title starts.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use xsemu_loader::{Export, ExportTable, Pe};
 
-use crate::{Binder, Name, file_name, shipped_dlls};
+use crate::{Binder, Name, Source, file_name, shipped_dlls, source};
 
 /// What a shipped DLL answers for one of its functions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +117,32 @@ impl TitleDlls {
                 crate::start::Image { name: name.clone(), base: l.base, entry: l.entry, tls: l.tls.clone(), dll: true, imports }
             })
             .collect()
+    }
+
+    /// The host modules that loading `module` binds to: its own imports, and those of the shipped
+    /// DLLs it brings in that aren't loaded yet, read from their files. Delay imports bind when
+    /// first called, so they aren't here.
+    pub fn host_imports(&self, module: &str) -> Vec<String> {
+        let (mut seen, mut out) = (HashSet::new(), BTreeSet::new());
+        let mut todo = vec![file_name(module)];
+        while let Some(file) = todo.pop() {
+            if !seen.insert(file.clone()) || self.lock().contains_key(&file) {
+                continue;
+            }
+            let Some(bytes) = self.files.get(&file).and_then(|path| std::fs::read(path).ok()) else { continue };
+            let Ok(pe) = Pe::parse(&bytes) else { continue };
+            let mut image = vec![0; pe.size_of_image as usize];
+            let imports = pe.map_into(&bytes, &mut image).ok().and_then(|()| xsemu_loader::read_imports(&pe, &image).ok());
+            for import in imports.unwrap_or_default().into_iter().filter(|i| !i.delay) {
+                let module = file_name(&import.module);
+                if self.files.contains_key(&module) {
+                    todo.push(module);
+                } else if source(&module, false) == Source::Host {
+                    out.insert(module);
+                }
+            }
+        }
+        out.into_iter().collect()
     }
 
     /// Loads the shipped DLL `module` if no import or call loaded it yet; returns its base.
@@ -234,7 +260,7 @@ mod tests {
         let [(file, Ok(base))] = &b.title().loaded()[..] else { panic!("{:?}", b.title().loaded()) };
         assert_eq!((file.as_str(), route), ("kernel.dll", Route::Title(base + 0x1000)));
         // SAFETY: the sample's entry is mapped and readable.
-        assert_eq!(unsafe { *((base + 0x1000) as *const u8) }, 0xff, "the sample's code is there");
+        assert_eq!(unsafe { *((base + 0x1000) as *const u8) }, 0x89, "the sample's code is there");
         let t = b.tally();
         assert_eq!(t.get(Route::Missing(Source::Title)), 2, "the sample's own imports of kernel.dll looked in itself: {t}");
         assert_eq!(t.get(Route::Missing(Source::Host)), 1, "gfx.dll isn't on the host: {t}");

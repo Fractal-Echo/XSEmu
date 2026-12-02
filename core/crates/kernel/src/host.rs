@@ -7,7 +7,7 @@ use std::ffi::CString;
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::HMODULE;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleExW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::core::{HSTRING, PCSTR};
 
 use crate::Name;
@@ -15,14 +15,38 @@ use crate::Name;
 /// Loaded host modules by lower-case name; `None` when the host doesn't have one.
 static MODULES: Mutex<Option<HashMap<String, Option<usize>>>> = Mutex::new(None);
 
-fn module(name: &str) -> Option<HMODULE> {
-    let mut guard = MODULES.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    let handle = *map.entry(name.to_ascii_lowercase()).or_insert_with(|| {
-        // SAFETY: loads a system module by name from System32; the handle is kept for the process.
-        unsafe { LoadLibraryExW(&HSTRING::from(name), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok().map(|h| h.0 as usize)
-    });
+fn module_handle(name: &str) -> Option<HMODULE> {
+    let key = name.to_ascii_lowercase();
+    let cached = |key: &str| MODULES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(key).copied();
+    let handle = match cached(&key) {
+        Some(handle) => handle,
+        // Loaded with no lock held: the host's loader waits for threads that are starting, and a
+        // starting thread may wait for a lock of ours. Two threads may both load it; the second
+        // load only counts the module again, and it is kept for the process either way.
+        None => {
+            let name = HSTRING::from(name);
+            let mut handle = HMODULE::default();
+            // A module the process already has is only counted again, which needs no load. The
+            // handle is kept for the process.
+            // SAFETY: looks up a loaded module by name into `handle`.
+            let loaded = if unsafe { GetModuleHandleExW(0, &name, &mut handle) }.is_ok() {
+                Some(handle.0 as usize)
+            } else {
+                // SAFETY: loads a system module by name from System32.
+                unsafe { LoadLibraryExW(&name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok().map(|h| h.0 as usize)
+            };
+            *MODULES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).entry(key).or_insert(loaded)
+        }
+    };
     handle.map(|h| HMODULE(h as *mut _))
+}
+
+/// Loads the host module `module` now (never a name the title ships: the caller checks), so a later lookup under
+/// the title's loader lock finds it loaded and makes no host load there.
+pub fn warm(module: &str) {
+    if crate::is_bare_name(module) && crate::source(module, false) == crate::Source::Host {
+        let _ = module_handle(module);
+    }
 }
 
 /// The host's address of `name` in `module`, or `None` when the host doesn't have it.
@@ -30,7 +54,7 @@ pub fn lookup(module_name: &str, name: Name<'_>) -> Option<u64> {
     if !crate::is_bare_name(module_name) {
         return None;
     }
-    let m = module(module_name)?;
+    let m = module_handle(module_name)?;
     let found = match name {
         Name::Name(n) => {
             let c = CString::new(n).ok()?;
