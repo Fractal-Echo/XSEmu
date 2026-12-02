@@ -301,6 +301,7 @@ extern "system" fn connect(this: *mut Acp, commands: u32, messages: u32) -> i32 
 }
 
 fn disconnect_queues(q: &mut Queues) -> i32 {
+    let _scope = owner_scope(Owner::Audio);
     if !q.connected {
         return ACP_E_NOT_CONNECTED;
     }
