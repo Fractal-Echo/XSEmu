@@ -8,6 +8,7 @@ mod cli;
 mod inspect;
 #[cfg(any(windows, test))]
 mod keys;
+mod shaders;
 #[cfg(windows)]
 mod title;
 
@@ -34,6 +35,7 @@ pub fn all_settings() -> Vec<Def> {
     #[cfg(windows)]
     defs.extend_from_slice(xsemu_gpu::SETTINGS);
     defs.extend_from_slice(xsemu_harness::SETTINGS);
+    defs.extend_from_slice(xsemu_kernel::SETTINGS);
     defs.extend_from_slice(xsemu_overlay::SETTINGS);
     defs.extend_from_slice(SETTINGS);
     defs
@@ -77,6 +79,16 @@ fn main() -> ExitCode {
         }
         Ok(Command::Run(opts)) => run(opts),
         Ok(Command::Inspect { path, map }) => match inspect::run(&path, map) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("xsemu-core: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Command::Shaders { paths }) => match shaders::run(&paths) {
             Ok(report) => {
                 print!("{report}");
                 ExitCode::SUCCESS

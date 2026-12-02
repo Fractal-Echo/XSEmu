@@ -18,6 +18,7 @@ xsemu-kernel.workspace = true
 xsemu-loader.workspace = true
 xsemu-overlay.workspace = true
 xsemu-settings.workspace = true
+xsemu-shader.workspace = true
 xsemu-shell.workspace = true
 xsemu-telemetry.workspace = true
 
