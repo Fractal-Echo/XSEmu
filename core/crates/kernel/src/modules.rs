@@ -2,10 +2,11 @@
 //! the title ships a DLL of that name. Function-level exceptions are the Core's export table.
 
 /// Console system modules: they exist only on the console, or a PC DLL of the same name has another
-/// ABI (`xaudio2_9`, `gameinput`), so the host's never stands in for them. Every other module a title
+/// ABI (`xaudio2_9`, `gameinput`, and `xgameruntime`, which a title loads by name and asks for
+/// its API table), so the host's never stands in for them. Every other module a title
 /// doesn't ship is the host's: the API sets, the UCRT and the Windows DLLs. The list grows with each
 /// title's import census (`xsemu-core inspect`).
-const CONSOLE: &[&str] = &["acphal", "chad", "d3d12_xs", "gameinput", "xapu", "xaudio2_9", "xcrdapi", "xg_xs", "xmem"];
+const CONSOLE: &[&str] = &["acphal", "chad", "d3d12_xs", "gameinput", "xapu", "xaudio2_9", "xcrdapi", "xg_xs", "xgameruntime", "xmem"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Source {
@@ -78,9 +79,18 @@ mod tests {
         for m in host {
             assert_eq!(source(m, false), Source::Host, "{m}");
         }
-        for m in
-            ["xmem.dll", "d3d12_xs.dll", "xg_xs.dll", "xcrdapi.dll", "acphal.dll", "xapu.dll", "chad.dll", "gameinput.dll", "XAudio2_9.dll"]
-        {
+        for m in [
+            "xmem.dll",
+            "d3d12_xs.dll",
+            "xg_xs.dll",
+            "xcrdapi.dll",
+            "acphal.dll",
+            "xapu.dll",
+            "chad.dll",
+            "gameinput.dll",
+            "XAudio2_9.dll",
+            "XGameRuntime.dll",
+        ] {
             assert_eq!(source(m, false), Source::Console, "{m}");
         }
         assert_eq!(source("MSVCP140.dll", false), Source::Host);
