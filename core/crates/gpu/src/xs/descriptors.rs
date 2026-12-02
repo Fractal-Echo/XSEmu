@@ -318,16 +318,11 @@ impl DescriptorHeap {
 impl HeapMemory {
     /// Brings the host mirror up to date: the `stale` slots in this heap whatever their bytes, and
     /// the slots the title changed since the last sync, found on the pages written since then and
-    /// compared with what the mirror was made from. Holding the heap's lock throughout, so a submit
-    /// on another queue waits until the mirror is current.
+    /// compared with what the mirror was made from. Holding the heap's lock throughout, so the heap
+    /// can't go while it's synced.
     pub fn sync(&self, bindless: &Bindless, stale: &[u64], pages: &mut Vec<u64>) {
         let Some(seen) = &self.seen else { return };
         let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-        pages.clear();
-        if let Err(e) = self.region.take_written(pages) {
-            eprintln!("xsemu-core: d3d12_xs: a descriptor heap's written pages: {e}");
-            return;
-        }
         let base = self.region.base();
         let slots = base..base + self.bytes as u64;
         let first = stale.partition_point(|&a| a < slots.start);
@@ -342,6 +337,11 @@ impl HeapMemory {
                 seen.mark(start / self.stride);
                 seen.bytes[start..start + self.stride].copy_from_slice(now);
             }
+        }
+        pages.clear();
+        if let Err(e) = self.region.take_written(pages) {
+            eprintln!("xsemu-core: d3d12_xs: a descriptor heap's written pages: {e}");
+            return;
         }
         let mut now = [0u8; PAGE];
         for &page in pages.iter() {

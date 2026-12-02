@@ -60,6 +60,9 @@ pub struct Device {
     pub frames: Frames,
     /// The shader-visible heaps whose mirrors follow their memory, synced before each submit.
     pub mirrored_heaps: Mutex<Vec<Weak<HeapMemory>>>,
+    /// One sync at a time, from taking the stale slots to the last heap, so a submit on another
+    /// queue waits until the mirror is current.
+    syncing: Mutex<()>,
     _null_constant_buffer: Region,
 }
 
@@ -71,6 +74,7 @@ impl Device {
     /// and with the resources its descriptors name.
     pub fn sync_descriptors(&self) {
         let _scope = owner_scope(Owner::TitleGraphics);
+        let _one = self.syncing.lock().unwrap_or_else(|e| e.into_inner());
         let heaps: Vec<_> = {
             let mut list = self.mirrored_heaps.lock().unwrap_or_else(|e| e.into_inner());
             list.retain(|h| h.strong_count() > 0);
@@ -108,6 +112,7 @@ impl Device {
             bindless,
             frames,
             mirrored_heaps: Mutex::new(Vec::new()),
+            syncing: Mutex::new(()),
             _null_constant_buffer: null_cb,
         })
     }
