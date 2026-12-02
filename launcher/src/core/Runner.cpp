@@ -91,18 +91,27 @@ bool RunnerSpec::isPinned() const
     return false;
 }
 
+QString RunnerSpec::repoUrl() const
+{
+    QString root = forge.isEmpty() ? QStringLiteral("https://github.com") : forge;
+    while (root.endsWith(QLatin1Char('/')))
+        root.chop(1);
+    return root + QLatin1Char('/') + repo;
+}
+
+QString RunnerSpec::forgeName() const { return forge.isEmpty() ? QStringLiteral("GitHub") : QUrl(forge).host(); }
+
 QString RunnerSpec::downloadUrl() const
 {
     if (!assetUrl.isEmpty())
         return QString(assetUrl).replace(QLatin1String("{tag}"), releaseTag);
-    return QStringLiteral("https://github.com/%1/releases/download/%2/%3").arg(repo, releaseTag, assetName);
+    // Gitea and Forgejo serve release assets at the same path GitHub does
+    return QStringLiteral("%1/releases/download/%2/%3").arg(repoUrl(), releaseTag, assetName);
 }
 
 QString RunnerSpec::sourceLabel() const
 {
-    if (!repo.isEmpty())
-        return QStringLiteral("github.com/%1").arg(repo);
-    const QUrl url(downloadUrl());
+    const QUrl url(repo.isEmpty() ? downloadUrl() : repoUrl());
     return url.host() + url.path();
 }
 
@@ -254,7 +263,7 @@ QString RunnerSpec::cloneUrl() const
 {
     if (repo.contains(QLatin1String("://")) || QDir::isAbsolutePath(repo))
         return repo; // a feed may point at a local repository
-    return QStringLiteral("https://github.com/%1.git").arg(repo);
+    return repoUrl() + QStringLiteral(".git");
 }
 
 QStringList RunnerSpec::fetchUrls() const { return remotes.isEmpty() ? QStringList{cloneUrl()} : remotes; }
@@ -1707,6 +1716,7 @@ QList<RunnerSpec> build()
 //   "launchArgs": [...], "precache": [{"args": [...], "parser": "...", "check": true, "closeStdin": true}],
 //   "cacheDir": "..."}, "victory-dexnom": {"commit": "...", "repo": "file:///...", "buildSteps": [[...]],
 //   "artifacts": {"built": "in-bin"}}}
+// A "repo" is on GitHub unless the entry names its "forge" too.
 // {"keep": true} keeps the curated pin and only lifts the Windows-only limit.
 static void applyFeed(QList<RunnerSpec>& list)
 {
@@ -1744,7 +1754,10 @@ static void applyFeed(QList<RunnerSpec>& list)
         if (o.contains(QLatin1String("commit"))) {
             r.install = RunnerSpec::Install::BuildFromSource;
             r.commit = o.value(QLatin1String("commit")).toString();
-            r.repo = o.value(QLatin1String("repo")).toString(r.repo);
+            if (o.contains(QLatin1String("repo"))) {
+                r.repo = o.value(QLatin1String("repo")).toString();
+                r.forge = o.value(QLatin1String("forge")).toString();
+            }
             r.tree = o.value(QLatin1String("tree")).toString();
             r.remotes = strings(o.value(QLatin1String("remotes")));
         } else {
