@@ -60,6 +60,9 @@ pub fn title_exports() -> xsemu_kernel::Exports {
     let storage: Vec<_> =
         xsemu_storage::exports().iter().map(|e| xsemu_kernel::Export { family: e.module, name: e.name, address: e.address }).collect();
     all.extend(&storage);
+    let audio: Vec<_> =
+        xsemu_audio::exports().iter().map(|e| xsemu_kernel::Export { family: e.module, name: e.name, address: e.address }).collect();
+    all.extend(&audio);
     all
 }
 

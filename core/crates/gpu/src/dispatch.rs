@@ -15,6 +15,9 @@
 //! D3D12 (a buffer is in one state at a time), however WARP takes it. The heap's upper half, from `Bindings::uav_offset`, is empty: nothing here is
 //! mirrored from a console heap, and every descriptor table is unresolved.
 //!
+//! [`hardware`] is the same runner on the first high-performance hardware adapter, and [`Warp::time`] times repeated
+//! dispatches with GPU timestamps: for measuring what a translation costs on a real GPU, never in CI.
+//!
 //! `XSEMU_WARP_DLL` names a `d3d10warp.dll` to use instead of the system's (it is loaded before the device, so D3D12
 //! finds it already in the process); `XSEMU_DXIL_DLL` names the validator, else the newest Windows SDK's is used.
 
@@ -30,7 +33,10 @@ use windows::Win32::Graphics::Direct3D::Dxc::{
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1,
+    IDXGIFactory4, IDXGIFactory6,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{GUID, HSTRING, Interface, PCSTR, w};
@@ -55,18 +61,21 @@ pub struct TitleMemory<'a> {
     pub bytes: &'a [u8],
 }
 
-/// What the WARP device and the validator in use can do, and where they were loaded from.
+/// What the device and the validator in use can do, and where they were loaded from.
 #[derive(Clone, Debug)]
 pub struct Caps {
     /// The highest shader model, as `0x66` for 6.6.
     pub shader_model: u32,
     /// `WaveLaneCountMin`, `WaveLaneCountMax`.
     pub wave_lanes: (u32, u32),
+    /// The adapter's description.
+    pub adapter: String,
+    /// Where WARP was loaded from; empty on a hardware adapter.
     pub warp: PathBuf,
     pub dxil: PathBuf,
 }
 
-/// The WARP device, its queue and the validator, made once per process.
+/// The device (WARP, or the hardware one [`hardware`] gives), its queue and the validator, made once per process.
 pub struct Warp {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
@@ -84,10 +93,23 @@ pub fn warp() -> Result<&'static Warp, String> {
     static WARP: OnceLock<Result<Warp, String>> = OnceLock::new();
     WARP.get_or_init(|| {
         let _scope = owner_scope(Owner::GpuStaging);
-        Warp::new()
+        Warp::new(false)
     })
     .as_ref()
     .map_err(Clone::clone)
+}
+
+/// The process's runner on the first adapter by high-performance preference that isn't a software one, for measuring: an error when it can't run
+/// shader model 6.6 with 32-lane waves or there's no validator.
+pub fn hardware() -> Result<&'static Warp, String> {
+    static HARDWARE: OnceLock<Result<Warp, String>> = OnceLock::new();
+    HARDWARE
+        .get_or_init(|| {
+            let _scope = owner_scope(Owner::GpuStaging);
+            Warp::new(true)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 /// Signs `container`, dispatches `groups` with `user_data` at `b0` and an `out_bytes` raw buffer, zero-filled, at
@@ -97,22 +119,45 @@ pub fn run_compute(container: &[u8], user_data: &[u32], out_bytes: usize, groups
 }
 
 impl Warp {
-    fn new() -> Result<Warp, String> {
-        let warp_dll = std::env::var_os("XSEMU_WARP_DLL").map(PathBuf::from);
+    fn new(hardware: bool) -> Result<Warp, String> {
+        let warp_dll = std::env::var_os("XSEMU_WARP_DLL").filter(|_| !hardware).map(PathBuf::from);
         if let Some(path) = &warp_dll {
             // SAFETY: loads a DLL the caller named; it stays loaded for the process.
             unsafe { LoadLibraryW(&HSTRING::from(path.as_os_str())) }.map_err(|e| format!("{}: {e}", path.display()))?;
         }
         // SAFETY: plain factory creation and WARP enumeration.
         let adapter: IDXGIAdapter1 = unsafe {
-            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| format!("DXGI: {e}"))?;
-            factory.EnumWarpAdapter().map_err(|e| format!("no WARP adapter: {e}"))?
+            if hardware {
+                let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| format!("DXGI: {e}"))?;
+                let mut index = 0;
+                loop {
+                    let adapter: IDXGIAdapter1 = factory
+                        .EnumAdapterByGpuPreference(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+                        .map_err(|e| format!("no hardware adapter: {e}"))?;
+                    let software = adapter.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+                    if !software {
+                        break adapter;
+                    }
+                    index += 1;
+                }
+            } else {
+                let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| format!("DXGI: {e}"))?;
+                factory.EnumWarpAdapter().map_err(|e| format!("no WARP adapter: {e}"))?
+            }
         };
+        // SAFETY: a valid adapter.
+        let adapter_name = unsafe { adapter.GetDesc1() }
+            .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned())
+            .unwrap_or_default();
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: a valid adapter and out pointer.
-        unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device) }.map_err(|e| format!("WARP device: {e}"))?;
-        let device = device.ok_or("WARP device: none")?;
-        let warp = module_path(w!("d3d10warp.dll")).ok_or("d3d10warp.dll isn't loaded after creating the WARP device")?;
+        unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device) }.map_err(|e| format!("{adapter_name}: {e}"))?;
+        let device = device.ok_or_else(|| format!("{adapter_name}: no device"))?;
+        let warp = if hardware {
+            PathBuf::new()
+        } else {
+            module_path(w!("d3d10warp.dll")).ok_or("d3d10warp.dll isn't loaded after creating the WARP device")?
+        };
         if let Some(asked) = &warp_dll
             && !same_file(asked, &warp)
         {
@@ -126,18 +171,16 @@ impl Warp {
         let wave_lanes = (options.WaveLaneCountMin, options.WaveLaneCountMax);
         if shader_model < 0x66 || !(wave_lanes.0..=wave_lanes.1).contains(&32) {
             return Err(format!(
-                "WARP at {} has shader model {:x}, wave lanes {}..={}; the dispatch tests need 66 and 32 lanes",
-                warp.display(),
-                shader_model,
-                wave_lanes.0,
-                wave_lanes.1
+                "{} has shader model {:x}, wave lanes {}..={}; the dispatch tests need 66 and 32 lanes",
+                adapter_name, shader_model, wave_lanes.0, wave_lanes.1
             ));
         }
         let queue_desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() };
         // SAFETY: a valid device and description.
         let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&queue_desc) }.map_err(|e| format!("queue: {e}"))?;
         let (validator, dxil) = validator()?;
-        Ok(Warp { device, queue, validator: Mutex::new(validator), caps: Caps { shader_model, wave_lanes, warp, dxil } })
+        let caps = Caps { shader_model, wave_lanes, adapter: adapter_name, warp, dxil };
+        Ok(Warp { device, queue, validator: Mutex::new(validator), caps })
     }
 
     /// [`run_compute`] on this device.
@@ -159,18 +202,37 @@ impl Warp {
         let packed = Packed::new(memory.iter().map(|m| (m.address, m.bytes.len() as u64)))?;
         let validator = self.validator.lock().map_err(|_| "the validator's lock is poisoned")?;
         let signed = sign(&validator, container)?;
-        self.dispatch(&signed, user_data, memory, &packed, out_bytes, groups).map_err(|e| format!("dispatch: {e}"))
+        self.dispatch(&signed, memory, &packed, Dispatch { user_data, out_bytes, groups, repeats: 0 })
+            .map(|ran| (ran.dump, ran.ranges))
+            .map_err(|e| format!("dispatch: {e}"))
     }
 
-    fn dispatch(
+    /// Dispatches as [`Warp::run_with`] does, then `repeats` more times, and returns each repeat's GPU time in
+    /// microseconds, from timestamps on either side of it. The first dispatch warms the pipeline up.
+    pub fn time(
         &self,
-        shader: &[u8],
+        container: &[u8],
         user_data: &[u32],
         memory: &[TitleMemory<'_>],
-        packed: &Packed,
         out_bytes: usize,
         groups: [u32; 3],
-    ) -> windows::core::Result<(Vec<u32>, Vec<Vec<u8>>)> {
+        repeats: u32,
+    ) -> Result<Vec<f64>, String> {
+        let _scope = owner_scope(Owner::GpuStaging);
+        let packed = Packed::new(memory.iter().map(|m| (m.address, m.bytes.len() as u64)))?;
+        let validator = self.validator.lock().map_err(|_| "the validator's lock is poisoned")?;
+        let signed = sign(&validator, container)?;
+        drop(validator);
+        // SAFETY: a valid queue.
+        let frequency = unsafe { self.queue.GetTimestampFrequency() }.map_err(|e| format!("timestamp frequency: {e}"))?;
+        let ran = self
+            .dispatch(&signed, memory, &packed, Dispatch { user_data, out_bytes, groups, repeats })
+            .map_err(|e| format!("dispatch: {e}"))?;
+        Ok(ran.ticks.chunks(2).map(|t| t[1].saturating_sub(t[0]) as f64 * 1e6 / frequency as f64).collect())
+    }
+
+    fn dispatch(&self, shader: &[u8], memory: &[TitleMemory<'_>], packed: &Packed, d: Dispatch<'_>) -> windows::core::Result<Ran> {
+        let Dispatch { user_data, out_bytes, groups, repeats } = d;
         let device = &self.device;
         let root_descriptor = |kind, register, space| D3D12_ROOT_PARAMETER1 {
             ParameterType: kind,
@@ -226,8 +288,13 @@ impl Warp {
         let directory_bytes = (directory.top.len() + entries.len() * 4) as u64 * 4;
         let out_len = (out_bytes.next_multiple_of(4).max(4)) as u64;
         let title_len = title.len() as u64;
+        let timestamp_bytes = 16 * u64::from(repeats);
         let _charges = [
-            charge(Owner::GpuStaging, Domain::Ram, cb_bytes + bindings_bytes + directory_bytes + 4 + out_len + 2 * title_len),
+            charge(
+                Owner::GpuStaging,
+                Domain::Ram,
+                cb_bytes + bindings_bytes + directory_bytes + 4 + out_len + 2 * title_len + timestamp_bytes,
+            ),
             charge(Owner::GpuBuffers, Domain::Vram, out_len + title_len),
         ];
         let constants = upload(device, as_bytes(user_data), cb_bytes)?;
@@ -315,6 +382,31 @@ impl Warp {
             list.SetComputeRootConstantBufferView(1, bindings.GetGPUVirtualAddress());
             list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
             list.Dispatch(groups[0], groups[1], groups[2]);
+            let timestamps = 2 * repeats;
+            let queries = if repeats == 0 {
+                None
+            } else {
+                let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: timestamps, NodeMask: 0 };
+                let mut heap: Option<ID3D12QueryHeap> = None;
+                device.CreateQueryHeap(&desc, &mut heap)?;
+                let heap = heap.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+                let back = d3d::buffer(device, D3D12_HEAP_TYPE_READBACK, timestamp_bytes, D3D12_RESOURCE_STATE_COPY_DEST)?;
+                let barrier = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::transmute_copy(&out) }),
+                    },
+                    ..Default::default()
+                };
+                for r in 0..repeats {
+                    list.ResourceBarrier(std::slice::from_ref(&barrier));
+                    list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * r);
+                    list.Dispatch(groups[0], groups[1], groups[2]);
+                    list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * r + 1);
+                }
+                list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, timestamps, &back, 0);
+                Some((heap, back))
+            };
             list.ResourceBarrier(&[d3d::transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             list.CopyBufferRegion(&readback, 0, &out, 0, out_len);
             if let Some((host, _, back)) = &title_buffers {
@@ -330,7 +422,7 @@ impl Warp {
             let _ = CloseHandle(event);
             if let Err(e) = waited {
                 std::mem::forget((allocator, list, root, pso, (constants, bindings, top, blocks, remap), (heap, samplers), out, readback));
-                std::mem::forget((title_buffers, fence));
+                std::mem::forget((title_buffers, fence, queries));
                 return Err(e);
             }
             device.GetDeviceRemovedReason()?;
@@ -350,9 +442,30 @@ impl Warp {
                     bytes
                 })
                 .collect();
-            Ok((words, ranges))
+            let ticks = match &queries {
+                Some((_, back)) => {
+                    read_back(back, timestamps as usize * 8)?.as_chunks::<8>().0.iter().map(|t| u64::from_le_bytes(*t)).collect()
+                }
+                None => Vec::new(),
+            };
+            Ok(Ran { dump: words, ranges, ticks })
         }
     }
+}
+
+/// One dispatch: its user data, dump size and groups, and how many timed repeats follow it.
+struct Dispatch<'a> {
+    user_data: &'a [u32],
+    out_bytes: usize,
+    groups: [u32; 3],
+    repeats: u32,
+}
+
+/// What a dispatch gives back: the dump, each range of title memory after it, and the repeats' timestamps.
+struct Ran {
+    dump: Vec<u32>,
+    ranges: Vec<Vec<u8>>,
+    ticks: Vec<u64>,
 }
 
 /// A root signature over root descriptors alone, serialized at version 1.1 (the heap-indexing flags need it).

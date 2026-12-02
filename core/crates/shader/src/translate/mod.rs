@@ -21,6 +21,7 @@
 //! instruction a program can't take, which is what the census counts.
 
 pub mod coverage;
+mod formats;
 mod memory;
 mod scalar;
 mod ssa;
@@ -75,7 +76,7 @@ pub struct Translated {
 const MODEL: u32 = 6;
 
 pub fn translate(native: &NativeProgram) -> Result<Translated> {
-    translate_with(native, &[])
+    translate_with(native, &[], false)
 }
 
 /// The space of the test dump's UAV, `u0`: a raw buffer.
@@ -86,13 +87,20 @@ pub const DUMP_SPACE: u32 = 100;
 /// of the group whatever EXEC holds. Groups go along x only. For the dispatch tests.
 #[cfg(any(test, feature = "testing"))]
 pub fn translate_dumping(native: &NativeProgram, dump: &[Operand]) -> Result<Translated> {
-    translate_with(native, dump)
+    translate_with(native, dump, false)
 }
 
-fn translate_with(native: &NativeProgram, dump: &[Operand]) -> Result<Translated> {
+/// [`translate_dumping`] with a 64-lane program in pairs even where [`layout`] would run it in halves, which pairs
+/// always can: for measuring what pairs cost against halves. The translator itself only ever uses [`layout`]'s choice.
+#[cfg(any(test, feature = "testing"))]
+pub fn translate_dumping_in_pairs(native: &NativeProgram, dump: &[Operand]) -> Result<Translated> {
+    translate_with(native, dump, true)
+}
+
+fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Result<Translated> {
     let StageIo::Cs(io) = &native.io else { return Err(Refusal::Stage(native.stage)) };
     let program = Program::build(&native.code, native.stage, native.wave).map_err(Refusal::Cfg)?;
-    let layout = layout(&program);
+    let layout = if pairs && native.wave == Wave::W64 { Layout::Pairs } else { layout(&program) };
     let mut m = Module::new();
     let t = Types::new(&mut m);
     let user_sgprs = io.user_sgprs();
@@ -519,7 +527,9 @@ impl<'m, 'p> Ctx<'m, 'p> {
             Fields::Smem(s) => memory::smem(self, inst.op, s),
             Fields::Valu(v) if !vector::once(inst.op) => self.per_lane(|cx| vector::lower(cx, inst.op, v)),
             Fields::Valu(v) => vector::lower(self, inst.op, v),
-            Fields::Buf(b) if inst.op.format() == Format::Mubuf => self.per_lane(|cx| memory::buffer(cx, inst.op, b)),
+            Fields::Buf(b) if matches!(inst.op.format(), Format::Mubuf | Format::Mtbuf) => {
+                self.per_lane(|cx| memory::buffer(cx, inst.op, b))
+            }
             Fields::Flat(f) if inst.op.format() == Format::Global => self.per_lane(|cx| memory::global(cx, inst.op, f)),
             _ => Err(Refusal::Op(inst.op)),
         }

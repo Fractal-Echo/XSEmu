@@ -51,6 +51,10 @@ const DEPTH: usize = 2;
 /// The two ranges' addresses (`s[44:45]`, `s[46:47]`) and a V# over the first (`s[48:51]`).
 const ADDRESSES: u8 = 44;
 const VSHARP: u8 = 48;
+/// Each thread's 16 bytes of the store range, as an offset into it (`v19`), the V# over the range (`s[52:55]`), whose
+/// first two dwords are its address for global stores.
+const STORE_SLOT: u8 = 19;
+const STORE_VSHARP: u8 = 52;
 /// Vector load addresses: an offset, an index and the offset after it (past the loop counters, `v13` and up).
 const ADDRESS_VGPR: u8 = 16;
 
@@ -232,11 +236,11 @@ impl Gen {
 
     fn case(mut self, name: String, threads: u32) -> Case {
         let user_data: Vec<u32> = (0..4).map(|_| self.r.word() as u32).collect();
-        let memory: Vec<(u64, Vec<u8>)> = [(super::RANGE_PAGE, 256), (super::RANGE_4G, 64)]
+        let memory: Vec<(u64, Vec<u8>)> = [(super::RANGE_PAGE, 256), (super::RANGE_4G, 64), (super::RANGE_STORE, 2 * threads * 16)]
             .into_iter()
             .map(|(at, n)| (at, (0..n).map(|_| self.r.word() as u8).collect()))
             .collect();
-        self.init();
+        self.init(threads);
         let n = 24 + self.r.below(24);
         for _ in 0..n {
             self.step(0);
@@ -266,7 +270,14 @@ impl Gen {
         format!("{stem}_{}", if self.wide { "b64" } else { "b32" })
     }
 
-    fn init(&mut self) {
+    fn init(&mut self, threads: u32) {
+        self.a.v("v_mov_b32", STORE_SLOT, &[Sgpr(4)]);
+        self.a.v("v_mul_lo_u32", STORE_SLOT, &[Vgpr(STORE_SLOT), Literal(threads)]);
+        self.a.v("v_add_nc_u32", STORE_SLOT, &[Vgpr(STORE_SLOT), Vgpr(0)]);
+        self.a.v("v_lshlrev_b32", STORE_SLOT, &[Int(4), Vgpr(STORE_SLOT)]);
+        for (i, w) in [super::RANGE_STORE as u32, (super::RANGE_STORE >> 32) as u32, 2 * threads * 16, 3 << 28].into_iter().enumerate() {
+            self.a.sop1("s_mov_b32", Sgpr(STORE_VSHARP + i as u8), Literal(w));
+        }
         for &d in &INTS {
             let k = self.lit();
             self.a.v("v_xor_b32", d, &[k, Vgpr(0)]);
@@ -350,7 +361,44 @@ impl Gen {
         } else {
             let base = ADDRESSES + 2 * self.r.below(2) as u8;
             let offset = 4 * (self.r.below(24) as i16 - 8);
-            self.a.global(&format!("global_load_{name}"), d, ADDRESS_VGPR, Some(Sgpr(base)), offset);
+            self.a.global(&format!("global_load_{name}"), d, 0, ADDRESS_VGPR, Some(Sgpr(base)), offset);
+        }
+    }
+
+    /// A store or an atomic into the thread's own 16 bytes of the store range, so no order between threads shows.
+    fn store(&mut self) {
+        let slot = self.r.below(4) as u16;
+        match self.r.below(6) {
+            0 => {
+                let d = self.int();
+                self.a.buffer("buffer_store_dword", d, STORE_SLOT, STORE_VSHARP, Null, 4 * slot, false, true);
+            }
+            1 => {
+                let d = self.r.pick(&INTS[..7]);
+                self.a.buffer("buffer_store_dwordx2", d, STORE_SLOT, STORE_VSHARP, Null, 8 * (slot % 2), false, true);
+            }
+            2 => {
+                let d = self.r.pick(&INTS[..5]);
+                self.a.buffer("buffer_store_dwordx4", d, STORE_SLOT, STORE_VSHARP, Null, 0, false, true);
+            }
+            3 => {
+                let (name, d) =
+                    if self.r.chance(50) { ("global_store_dword", self.int()) } else { ("global_store_dwordx3", self.r.pick(&INTS[..6])) };
+                let offset = if name.ends_with('3') { 4 * (slot % 2) } else { 4 * slot } as i16;
+                self.a.global(name, 0, d, STORE_SLOT, Some(Sgpr(STORE_VSHARP)), offset);
+            }
+            _ => {
+                let op = self.r.pick(&["add", "sub", "and", "or", "xor", "smin", "smax", "umin", "umax", "swap", "cmpswap"]);
+                let d = if op == "cmpswap" { self.r.pick(&INTS[..7]) } else { self.int() };
+                if self.r.chance(50) {
+                    self.a.buffer(&format!("buffer_atomic_{op}"), d, STORE_SLOT, STORE_VSHARP, Null, 4 * slot, false, true);
+                } else {
+                    self.a.global(&format!("global_atomic_{op}"), d, d, STORE_SLOT, Some(Sgpr(STORE_VSHARP)), 4 * slot as i16);
+                }
+                if self.r.chance(70) {
+                    self.a.glc();
+                }
+            }
         }
     }
 
@@ -508,8 +556,11 @@ impl Gen {
                 self.a.v(name, e, &[a, Vgpr(b)]);
             }
             8 => self.scalar_op(),
-            9 if self.r.chance(50) => self.load(),
-            9 => self.vector_load(),
+            9 => match self.r.below(3) {
+                0 => self.load(),
+                1 => self.vector_load(),
+                _ => self.store(),
+            },
             10 | 11 if depth < DEPTH => self.region(depth),
             12 if depth < DEPTH => self.region(depth),
             13 => self.lane_op(),

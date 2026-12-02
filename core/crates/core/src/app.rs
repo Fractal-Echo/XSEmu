@@ -152,6 +152,7 @@ fn main_loop(
             xsemu_kernel::unimplemented::set_mode(traps);
             if traps == xsemu_kernel::unimplemented::Mode::Log {
                 xsemu_gpu::xs::com::set_trap_hook(Some(log_gpu_trap));
+                xsemu_audio::set_trap_hook(Some(log_audio_trap));
             }
             let dstorage: Key<u32> = store.key("storage.dstorage").map_err(invalid)?;
             xsemu_storage::set_mode(xsemu_storage::Mode::from_choice(store.get(dstorage)));
@@ -287,6 +288,7 @@ fn main_loop(
                         let mut notes =
                             vec![format!("title: {}", t.name), format!("adapter: {}", gpu.info.name), xsemu_input::status().into()];
                         notes.extend(xsemu_storage::status());
+                        notes.extend(xsemu_audio::status());
                         notes
                     }
                     Work::Harness { workload, gpu: work, .. } => vec![
@@ -424,10 +426,10 @@ fn pace(start: Instant, interval: Duration) {
     }
 }
 
-/// What the log says when the title stops, by a crash or by ending: DirectStorage's counters and
-/// the calls `kernel.traps = log` counted.
+/// What the log says when the title stops, by a crash or by ending: DirectStorage's and audio's
+/// counters and the calls `kernel.traps = log` counted.
 fn stop_notes() {
-    for line in xsemu_storage::status() {
+    for line in xsemu_storage::status().into_iter().chain(xsemu_audio::status()) {
         eprintln!("xsemu-core: {line}");
     }
     for (name, n) in xsemu_kernel::unimplemented::logged() {
@@ -450,6 +452,14 @@ fn log_gpu_trap(iface: xsemu_gpu::xs::abi::Iface, slot: usize) -> u64 {
     let failure = xsemu_kernel::unimplemented::Failure::Hresult(xsemu_kernel::unimplemented::E_NOTIMPL);
     xsemu_kernel::unimplemented::record(&name, failure);
     failure.value()
+}
+
+/// In `kernel.traps = log`: an audio call or command the Core doesn't do yet is logged by name and
+/// fails with `E_NOTIMPL`.
+fn log_audio_trap(name: &str) -> i32 {
+    let failure = xsemu_kernel::unimplemented::Failure::Hresult(xsemu_kernel::unimplemented::E_NOTIMPL);
+    xsemu_kernel::unimplemented::record(name, failure);
+    failure.value() as i32
 }
 
 /// Makes the title's GameInput, then confines the process to the sandbox, before any title code
