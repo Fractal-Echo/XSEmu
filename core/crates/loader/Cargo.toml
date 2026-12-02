@@ -12,6 +12,7 @@ publish.workspace = true
 testpe = []
 
 [dependencies]
+iced-x86.workspace = true
 xsemu-memory.workspace = true
 xsemu-telemetry.workspace = true
 

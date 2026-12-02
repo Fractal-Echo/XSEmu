@@ -9,19 +9,22 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use super::Program;
 use super::effects::{EXEC, Reg, VCC, effects};
+use super::{BlockId, Cond, Program, Term};
 use crate::container::Wave;
 use crate::isa::{Fields, Format, Inst, Op, Operand};
 
 /// A kind of cross-half operation, in the order the census lists them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Cross {
-    /// A branch that skips code while EXEC is empty: `s_cbranch_execz/execnz`, or a branch on the SCC of a mask
-    /// operation that writes EXEC. Run per half, each half skips only code whose lanes in it are all off.
+    /// A forward `s_cbranch_execz`: it skips code that does nothing while EXEC is empty, so a half may run that code with
+    /// its own EXEC empty instead, as the console runs it while only the other half is active.
     ExecSkip,
-    /// Any other test of whether a whole mask is empty: `s_cbranch_vccz`, VCCZ or EXECZ as a source, a mask operation's
-    /// SCC used as data or written by a mask operation into another register, `s_cmp_*_u64` on a mask.
+    /// A backward `s_cbranch_execnz`: a loop that runs while any lane is in it. Run per half, each half leaves the loop
+    /// when its own lanes have; values the loop leaves behind are merged lane by lane under EXEC.
+    ExecLoop,
+    /// Any other test of whether a whole mask is empty: `s_cbranch_vccz`, an EXEC branch of another shape, VCCZ or
+    /// EXECZ as a source, a mask operation's SCC, `s_cmp_*_u64` on a mask.
     MaskTest,
     /// A lane mask read as a number: counted, searched, shifted, compared, split into halves or moved to a VGPR.
     MaskData,
@@ -40,6 +43,7 @@ impl Cross {
     pub fn label(self) -> &'static str {
         match self {
             Cross::ExecSkip => "exec skip",
+            Cross::ExecLoop => "exec loop",
             Cross::MaskTest => "mask test",
             Cross::MaskData => "mask as data",
             Cross::Mbcnt => "mbcnt",
@@ -155,7 +159,7 @@ impl State {
         if let Some(test) = self.scc
             && e.reads.contains(&Reg::Scc)
         {
-            out.insert(if matches!(op, Op::SCbranchScc0 | Op::SCbranchScc1) { test } else { Cross::MaskTest });
+            out.insert(test);
         }
         let reads_mask = data_reads(inst, &e).into_iter().any(|s| self.mask[s]);
         let mut writes_mask = false;
@@ -185,17 +189,13 @@ impl State {
             _ if salu && reads_mask => {
                 out.insert(if matches!(name, "s_cmp_eq_u64" | "s_cmp_lg_u64") { Cross::MaskTest } else { Cross::MaskData });
             }
-            _ if matches!(op, Op::SCbranchExecz | Op::SCbranchExecnz) => {
-                out.insert(Cross::ExecSkip);
-            }
             _ if matches!(op, Op::SCbranchVccz | Op::SCbranchVccnz) => {
                 out.insert(Cross::MaskTest);
             }
             _ => {}
         }
         if e.writes.contains(&Reg::Scc) {
-            self.scc = (salu && mask_logic(op) && writes_mask)
-                .then(|| if e.writes.contains(&Reg::S(EXEC)) { Cross::ExecSkip } else { Cross::MaskTest });
+            self.scc = (salu && mask_logic(op) && writes_mask).then_some(Cross::MaskTest);
         }
         for r in &e.writes {
             if let Reg::S(s) = *r {
@@ -276,8 +276,25 @@ pub fn cross_half(program: &Program) -> BTreeSet<Cross> {
         for inst in &program.blocks[b].insts {
             s.step(inst, &mut out);
         }
+        if let Some(c) = exec_branch(program, b as BlockId) {
+            out.insert(c);
+        }
     }
     out
+}
+
+/// How a block's branch on EXEC reaches across the halves: [`Cross::ExecSkip`], [`Cross::ExecLoop`], or a
+/// [`Cross::MaskTest`] for any other shape; `None` when it doesn't branch on EXEC.
+pub fn exec_branch(program: &Program, b: BlockId) -> Option<Cross> {
+    let block = &program.blocks[b as usize];
+    let Term::Branch { cond, taken, .. } = block.term else { return None };
+    let forward = program.blocks[taken as usize].at > block.at;
+    match cond {
+        Cond::Execz if forward => Some(Cross::ExecSkip),
+        Cond::Execnz if !forward => Some(Cross::ExecLoop),
+        Cond::Execz | Cond::Execnz => Some(Cross::MaskTest),
+        _ => None,
+    }
 }
 
 /// The label of a set of cross-half operations: their labels joined with "+", or "none".
@@ -366,8 +383,18 @@ mod tests {
 
     #[test]
     fn a_skip_on_exec_is_apart_from_other_tests() {
-        let skip = [cmp(Operand::VccLo), sop1(Op::SAndSaveexecB64, Operand::Sgpr(6), Operand::VccLo), sopp(Op::SCbranchScc0, 0)];
+        let skip = [
+            cmp(Operand::VccLo),
+            sop1(Op::SAndSaveexecB64, Operand::Sgpr(6), Operand::VccLo),
+            sopp(Op::SCbranchExecz, 2),
+            cmp(Operand::VccLo),
+        ];
         assert_eq!(uses(&skip), BTreeSet::from([Cross::ExecSkip]));
+        let lp = [cmp(Operand::VccLo), sop2(Op::SAndn2B64, Operand::ExecLo, Operand::ExecLo, Operand::VccLo), sopp(Op::SCbranchExecnz, -4)];
+        assert_eq!(uses(&lp), BTreeSet::from([Cross::ExecLoop]));
+        let on_scc = [cmp(Operand::VccLo), sop1(Op::SAndSaveexecB64, Operand::Sgpr(6), Operand::VccLo), sopp(Op::SCbranchScc0, 0)];
+        assert_eq!(uses(&on_scc), BTreeSet::from([Cross::MaskTest]));
+        assert_eq!(uses(&[sopp(Op::SCbranchExecnz, 0)]), BTreeSet::from([Cross::MaskTest]));
         let test = [cmp(Operand::VccLo), sop2(Op::SAndB64, Operand::Sgpr(8), Operand::VccLo, Operand::ExecLo), sopp(Op::SCbranchScc1, 0)];
         assert_eq!(uses(&test), BTreeSet::from([Cross::MaskTest]));
         assert_eq!(uses(&[cmp(Operand::VccLo), sopp(Op::SCbranchVccz, 0)]), BTreeSet::from([Cross::MaskTest]));
