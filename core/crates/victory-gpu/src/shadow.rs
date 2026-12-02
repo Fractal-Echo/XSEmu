@@ -10535,35 +10535,45 @@ mod exact_tests {
 }
 
 /// For device-removed reports: the copy of title memory whose host range
-/// starts closest below host GPU address `va`, and where `va` is in it.
+/// holds host GPU address `va` (a window or a title buffer's copy; with a
+/// copy of two sides, its card side or its CPU side), and where in it; or the
+/// nearest copies below and above it and how far.
 pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = buffers()
-        .values()
-        .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
-        .collect();
-    all.extend(
-        LOOSE
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|s| (s.gpu, s.start, s.len)),
-    );
-    let below = all.iter().filter(|c| c.0 <= va).max();
-    let above = all.iter().filter(|c| c.0 > va).min();
-    let mut text = match below {
-        Some(&(gpu, start, len)) => format!(
-            "; the nearest title memory copy below it: {start:#x}+{len:#x} at host {gpu:#x}, offset {:#x}",
-            va - gpu
-        ),
-        None => "; no title memory copy below it".into(),
+    let side = |s: &Shadow| match (s.window, s.card.is_some()) {
+        (true, _) => "window",
+        (false, true) => "title buffer copy, the card's side",
+        (false, false) => "title buffer copy",
     };
-    if let Some(&(gpu, start, len)) = above {
-        text.push_str(&format!(
-            "; the nearest above: {start:#x}+{len:#x} at host {gpu:#x} ({} copies in all)",
-            all.len()
-        ));
+    let mut all: Vec<(u64, u64, (&'static str, u64, u64))> = Vec::new();
+    let mut add = |s: &Shadow| {
+        all.push((s.gpu, s.len, (side(s), s.start, s.len)));
+        if let Some(Card { staging: CardCpu::Shared(cpu), .. }) = &s.card {
+            // SAFETY: a live buffer.
+            all.push((unsafe { cpu.GetGPUVirtualAddress() }, s.len, ("title buffer copy, the CPU's side", s.start, s.len)));
+        }
+    };
+    for s in buffers().values().filter_map(|e| e.shadow.as_deref()) {
+        add(s);
     }
-    text
+    for s in LOOSE.read().unwrap_or_else(|e| e.into_inner()).values() {
+        add(s);
+    }
+    let n = all.len();
+    match crate::book::locate(all, va) {
+        crate::book::Spot::Inside { what: (side, start, len), offset } => {
+            format!("; in a {side} of title memory {start:#x}+{len:#x}, offset {offset:#x} ({n} copies and sides in all)")
+        }
+        crate::book::Spot::Between { below, above } => {
+            let mut text = format!("; in no copy of title memory ({n} copies and sides in all)");
+            if let Some(((side, start, len), gap)) = below {
+                text.push_str(&format!("; the nearest below: a {side} of {start:#x}+{len:#x}, ending {gap:#x} before it"));
+            }
+            if let Some(((side, start, len), gap)) = above {
+                text.push_str(&format!("; the nearest above: a {side} of {start:#x}+{len:#x}, starting {gap:#x} after it"));
+            }
+            text
+        }
+    }
 }
 
 #[cfg(test)]

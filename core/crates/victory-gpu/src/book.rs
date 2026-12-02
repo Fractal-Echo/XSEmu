@@ -1,4 +1,4 @@
-//! Who has what memory of the card, and who had it (diagnostics).
+//! Who has what memory of the card, and who had it.
 //!
 //! A device loss names a faulting address and, from a short list, what was
 //! freed there. A texture gone for minutes is in "nothing named", and which
@@ -14,15 +14,21 @@
 //! - `VICTORY_SLOT_CHECK=1`: a thread walks the view heap and says which
 //!   slots name memory that is gone, while nothing is lost yet ([`check`]).
 //!
-//! The book is kept with device-removed data on (`VICTORY_D3D12_DRED`) or the
-//! check; `VICTORY_BOOK=0` keeps none.
+//! The book is kept with device-removed data on (`VICTORY_D3D12_DRED`, in
+//! any build) or the check; `VICTORY_BOOK=0` keeps none. Unset, it costs a
+//! switch read where a buffer or texture of ours is made, and nothing on a
+//! draw. A release build keeps the buffers and textures and says who has and
+//! had the faulting address; the walk over the view heap, the root
+//! descriptors given by address and the check are a diagnostics build's.
 //!
 //! What the descriptors' bits mean is AMD's (RDNA 2 and 3); on another card
 //! nothing is decoded as an address we know, and nothing is said.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+#[cfg(feature = "diagnostics")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -61,6 +67,7 @@ struct Book {
 
 static BOOK: Mutex<Option<Book>> = Mutex::new(None);
 /// Root descriptors given by address lately: time, address, bytes.
+#[cfg(feature = "diagnostics")]
 static ROOTS: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
 /// Tests that want the book.
@@ -122,6 +129,7 @@ impl Book {
     }
 
     /// Whether something alive holds `at`.
+    #[cfg(any(test, feature = "diagnostics"))]
     fn alive(&self, at: u64) -> bool {
         let holds = |id: &u64| self.live.get(id).is_some_and(|e| at >= e.start && at - e.start < e.size);
         self.by_start
@@ -246,6 +254,7 @@ fn viewable(format: i32) -> Option<i32> {
 
 /// The address of `texture` as its descriptor has it (its first level's),
 /// if the book is kept.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn address(texture: &ID3D12Resource) -> Option<u64> {
     if !on() {
         return None;
@@ -409,6 +418,7 @@ pub(crate) fn named(object: &ID3D12Object, what: impl FnOnce() -> String) {
 }
 
 /// A root descriptor was set by address.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn root(gpu: u64, bytes: u64) {
     if on() {
         let mut roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -453,6 +463,7 @@ pub(crate) fn decode(bytes: &[u8; 32]) -> Names {
 }
 
 /// What the book says of an address: alive, gone or never there.
+#[cfg(feature = "diagnostics")]
 fn fate(at: u64) -> Fate {
     with(|b| {
         if b.alive(at) {
@@ -472,6 +483,7 @@ fn fate(at: u64) -> Fate {
     })
 }
 
+#[cfg(feature = "diagnostics")]
 enum Fate {
     Alive,
     Gone(String),
@@ -479,6 +491,7 @@ enum Fate {
 }
 
 /// The addresses a descriptor reads first.
+#[cfg(feature = "diagnostics")]
 fn bases(names: Names) -> Vec<(&'static str, u64)> {
     match names {
         Names::Nothing => Vec::new(),
@@ -492,6 +505,7 @@ fn bases(names: Names) -> Vec<(&'static str, u64)> {
 }
 
 /// Starts the thread of `VICTORY_SLOT_CHECK=1`, once.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn check() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     if !checks() || !on() {
@@ -504,8 +518,10 @@ pub(crate) fn check() {
 
 /// Slots found, since the start: looked at, naming nothing, textures,
 /// buffers, naming what is gone, naming what was never there.
+#[cfg(feature = "diagnostics")]
 static FOUND: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+#[cfg(feature = "diagnostics")]
 fn walk() {
     use Ordering::Relaxed;
     const CHUNK: u32 = 4096;
@@ -592,7 +608,7 @@ pub(crate) fn at_loss(va: u64) -> String {
     if !on() {
         return String::new();
     }
-    let mut text = with(|b| {
+    let text = with(|b| {
         let one =
             |e: &Entry| format!("{} {:#x}+{:#x} made at {:.3} s{}", e.what, e.start, e.size, e.made as f64 / 1e3, e.notes);
         let mut text = String::from("; BOOK: alive there:");
@@ -611,6 +627,16 @@ pub(crate) fn at_loss(va: u64) -> String {
         text.push_str(&format!("; now {:.3} s, submissions (begun, finished) {:?}, {} alive, {} gone", crate::host::now_ms() as f64 / 1e3, crate::host::submissions(), b.live.len(), b.gone.len()));
         text
     });
+    #[cfg(feature = "diagnostics")]
+    let text = text + &slots_at_loss(va);
+    text
+}
+
+/// The root descriptors given by address near `va` lately, and every slot of
+/// the view heap whose descriptor reaches it (diagnostics).
+#[cfg(feature = "diagnostics")]
+fn slots_at_loss(va: u64) -> String {
+    let mut text = String::new();
     {
         let roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
         let mut near: Vec<(u64, u64, u64)> = roots.iter().filter(|r| r.1 <= va && va - r.1 < 4 << 30).copied().collect();
@@ -678,9 +704,135 @@ pub(crate) fn at_loss(va: u64) -> String {
     text
 }
 
+/// What a breadcrumb's command is, by its `D3D12_AUTO_BREADCRUMB_OP` value
+/// (the runtime's names, in its order; a value past the last known is said
+/// as a number by the caller's reader).
+pub(crate) fn op_name(op: i32) -> &'static str {
+    const NAMES: [&str; 49] = [
+        "set marker",
+        "begin event",
+        "end event",
+        "draw instanced",
+        "draw indexed instanced",
+        "execute indirect",
+        "dispatch",
+        "copy buffer region",
+        "copy texture region",
+        "copy resource",
+        "copy tiles",
+        "resolve subresource",
+        "clear render target view",
+        "clear unordered access view",
+        "clear depth stencil view",
+        "resource barrier",
+        "execute bundle",
+        "present",
+        "resolve query data",
+        "begin submission",
+        "end submission",
+        "decode frame",
+        "process frames",
+        "atomic copy buffer uint",
+        "atomic copy buffer uint64",
+        "resolve subresource region",
+        "write buffer immediate",
+        "decode frame 1",
+        "set protected resource session",
+        "decode frame 2",
+        "process frames 1",
+        "build ray tracing acceleration structure",
+        "emit ray tracing acceleration structure postbuild info",
+        "copy ray tracing acceleration structure",
+        "dispatch rays",
+        "initialize meta command",
+        "execute meta command",
+        "estimate motion",
+        "resolve motion vector heap",
+        "set pipeline state 1",
+        "initialize extension command",
+        "execute extension command",
+        "dispatch mesh",
+        "encode frame",
+        "resolve encoder output metadata",
+        "barrier",
+        "begin command list",
+        "dispatch graph",
+        "set program",
+    ];
+    usize::try_from(op).ok().and_then(|i| NAMES.get(i)).copied().unwrap_or("an op unknown here")
+}
+
+/// Where an address lies among ranges of ours: in one (the one that starts
+/// last at or below it, when they nest), or between the nearest that ends
+/// at or below it and the nearest that starts above it, with the gaps.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Spot<T> {
+    Inside { what: T, offset: u64 },
+    Between { below: Option<(T, u64)>, above: Option<(T, u64)> },
+}
+
+/// Where `va` lies among `ranges` (start, bytes, what).
+pub(crate) fn locate<T>(ranges: impl IntoIterator<Item = (u64, u64, T)>, va: u64) -> Spot<T> {
+    let mut inside: Option<(u64, T)> = None;
+    let mut below: Option<(u64, T, u64)> = None;
+    let mut above: Option<(u64, T)> = None;
+    for (start, bytes, what) in ranges {
+        if va >= start && va - start < bytes {
+            if inside.as_ref().is_none_or(|(s, _)| start >= *s) {
+                inside = Some((start, what));
+            }
+        } else if start <= va {
+            let end = start.saturating_add(bytes);
+            if below.as_ref().is_none_or(|(e, _, _)| end > *e) {
+                below = Some((end, what, start));
+            }
+        } else if above.as_ref().is_none_or(|(s, _)| start < *s) {
+            above = Some((start, what));
+        }
+    }
+    match inside {
+        Some((start, what)) => Spot::Inside { what, offset: va - start },
+        None => Spot::Between {
+            below: below.map(|(end, what, _)| (what, va - end)),
+            above: above.map(|(start, what)| (what, start - va)),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dred_release_breadcrumb_ops_are_named_in_the_runtimes_order() {
+        assert_eq!(op_name(D3D12_AUTO_BREADCRUMB_OP_SETMARKER.0), "set marker");
+        assert_eq!(op_name(D3D12_AUTO_BREADCRUMB_OP_DISPATCH.0), "dispatch");
+        assert_eq!(op_name(D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER.0), "resource barrier");
+        assert_eq!(op_name(D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT.0), "execute indirect");
+        assert_eq!(op_name(D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH.0), "dispatch mesh");
+        assert_eq!(op_name(D3D12_AUTO_BREADCRUMB_OP_SETPROGRAM.0), "set program");
+        assert_eq!(op_name(D3D12_AUTO_BREADCRUMB_OP_SETPROGRAM.0 + 1), "an op unknown here");
+        assert_eq!(op_name(-1), "an op unknown here");
+    }
+
+    #[test]
+    fn dred_release_an_address_is_found_in_the_range_that_holds_it() {
+        let ranges = [(0x1000, 0x100, "a"), (0x2000, 0x1000, "b"), (0x2400, 0x100, "c")];
+        assert_eq!(locate(ranges, 0x1010), Spot::Inside { what: "a", offset: 0x10 });
+        assert_eq!(locate(ranges, 0x2000), Spot::Inside { what: "b", offset: 0 });
+        assert_eq!(locate(ranges, 0x2450), Spot::Inside { what: "c", offset: 0x50 }, "the innermost of nested ones");
+        assert_eq!(locate(ranges, 0x2fff), Spot::Inside { what: "b", offset: 0xfff });
+    }
+
+    #[test]
+    fn dred_release_an_address_outside_every_range_names_its_neighbours() {
+        let ranges = [(0x1000, 0x100, "a"), (0x2000, 0x1000, "b")];
+        assert_eq!(locate(ranges, 0x1100), Spot::Between { below: Some(("a", 0)), above: Some(("b", 0xf00)) }, "one past the end");
+        assert_eq!(locate(ranges, 0x10), Spot::Between { below: None, above: Some(("a", 0xff0)) });
+        assert_eq!(locate(ranges, 0x5000), Spot::Between { below: Some(("b", 0x2000)), above: None });
+        assert_eq!(locate(std::iter::empty::<(u64, u64, ())>(), 1), Spot::Between { below: None, above: None });
+        assert_eq!(locate([(u64::MAX - 1, 0x10, "end")], u64::MAX), Spot::Inside { what: "end", offset: 1 }, "no overflow at the top");
+    }
 
     /// The two descriptors of the card that were read (a texture of 64x64 and
     /// one of 2048x2048, RX 7900 XTX) and a raw buffer's.

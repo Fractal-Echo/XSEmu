@@ -162,6 +162,77 @@ impl<B: Clone> Slabs<B> {
     }
 }
 
+/// The slot of a shared buffer that holds an address ([`Slabs::slot_at`]).
+#[derive(Debug, PartialEq, Eq)]
+struct SlotAt {
+    /// The slot size, the buffer's place, the slot's number and its offset.
+    bytes: u64,
+    at: usize,
+    slot: u32,
+    offset: u64,
+    /// Whether the slot is taken (a slot given back behind running
+    /// submissions is taken until they finish), and how many of the buffer's
+    /// are, of how many.
+    taken: bool,
+    held: u32,
+    slots: u32,
+}
+
+impl<B> Slabs<B> {
+    /// The slot holding `va`, with `base` the first address of a buffer.
+    fn slot_at(&self, va: u64, base: impl Fn(&B) -> u64) -> Option<SlotAt> {
+        for (class, slabs) in self.classes.iter().enumerate() {
+            let bytes = slot_of(class);
+            for (at, slab) in slabs.iter().enumerate() {
+                let Some(slab) = slab else { continue };
+                let start = base(&slab.buffer);
+                if va < start || va - start >= SLAB {
+                    continue;
+                }
+                let slot = ((va - start) / bytes) as u32;
+                return Some(SlotAt {
+                    bytes,
+                    at,
+                    slot,
+                    offset: u64::from(slot) * bytes,
+                    taken: !slab.free.contains(&slot),
+                    held: slab.held,
+                    slots: (SLAB / bytes) as u32,
+                });
+            }
+        }
+        None
+    }
+}
+
+/// For device-removed reports: the slot of a shared buffer that holds host
+/// GPU address `va`, if one does, and whether it is taken; a fault in a slot
+/// given back is a read or write of a buffer let go. Empty when no shared
+/// buffer holds it. (A slot is found among the shared buffers alive now; one
+/// let go is in the device-removed data's freed allocations by its name.)
+pub(crate) fn near(va: u64) -> String {
+    for kind in [Kind::Hashes, Kind::Budgets] {
+        let Ok(slabs) = kind.slabs().try_lock() else {
+            return format!("; the {} were busy and not looked through", kind.name());
+        };
+        // SAFETY: a live buffer.
+        if let Some(s) = slabs.slot_at(va, |b| unsafe { b.GetGPUVirtualAddress() }) {
+            return format!(
+                "; in {} {}, slot {} of {} bytes at {:#x} ({}), {} of its {} slots taken",
+                kind.name(),
+                s.at,
+                s.slot,
+                s.bytes,
+                s.offset,
+                if s.taken { "taken" } else { "FREE: given back" },
+                s.held,
+                s.slots
+            );
+        }
+    }
+    String::new()
+}
+
 /// What a packed buffer is for. The kinds never share a buffer (see the
 /// module's notes on states).
 #[derive(Clone, Copy)]
@@ -291,7 +362,30 @@ pub(crate) fn take(kind: Kind, bytes: u64) -> Option<Small> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CLASSES, LEAST, MOST, SLAB, SPARE, Slabs, class_of, slot_of};
+    use super::{CLASSES, LEAST, MOST, SLAB, SPARE, SlotAt, Slabs, class_of, slot_of};
+
+    #[test]
+    fn dred_release_a_fault_address_is_found_in_its_packed_slot() {
+        let mut slabs = Slabs::<u64>::new();
+        let mut next = 0x10_0000_0000u64;
+        let mut make = || {
+            next += 0x100_0000;
+            Some(next)
+        };
+        let class = class_of(256).unwrap();
+        let (at, first, base) = slabs.take(class, &mut make).unwrap();
+        let (_, second, _) = slabs.take(class, &mut make).unwrap();
+        assert_eq!((at, first, second), (0, 0, 256));
+        let found = slabs.slot_at(base + 256 + 20, |b| *b).unwrap();
+        assert_eq!(found, SlotAt { bytes: 256, at: 0, slot: 1, offset: 256, taken: true, held: 2, slots: (SLAB / 256) as u32 });
+        assert!(!slabs.slot_at(base + 512, |b| *b).unwrap().taken, "a slot never taken is free");
+        assert_eq!(slabs.give(class, 0, 256), None);
+        let given = slabs.slot_at(base + 256, |b| *b).unwrap();
+        assert!(!given.taken, "a slot given back is free");
+        assert_eq!(given.held, 1);
+        assert_eq!(slabs.slot_at(base + SLAB, |b| *b), None, "past the buffer");
+        assert_eq!(slabs.slot_at(base - 1, |b| *b), None, "before it");
+    }
 
     #[test]
     fn small_pack_classes_round_up_to_powers_of_two_from_256_bytes() {

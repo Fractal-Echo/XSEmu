@@ -1236,9 +1236,9 @@ pub(crate) unsafe fn texture(
             counted(piece, small, true);
             give_back_to(&made, piece, small, pool);
             made_now(&made);
-            #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());
+                #[cfg(feature = "diagnostics")]
                 where_the_card_reads(&heap, &made, piece);
                 crate::book::block(&heap, &made, piece.start, BLOCK);
                 crate::book::note(made.as_raw() as usize, || {
@@ -1408,7 +1408,6 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
     }
     give_back_to(&made, piece, 0, pool);
     CUT_BUFFERS[kind as usize].fetch_add(1, Ordering::Relaxed);
-    #[cfg(feature = "diagnostics")]
     crate::book::made(&made, || match kind {
         CpuBuffer::Upload => "an upload buffer in a block".into(),
         CpuBuffer::Shared => "a shared buffer in a block".into(),

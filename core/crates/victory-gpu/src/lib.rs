@@ -52,7 +52,7 @@ pub mod dxgi;
 mod external;
 pub mod fence;
 pub mod frame;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod book;
 #[cfg(windows)]
 mod gpudetile;
