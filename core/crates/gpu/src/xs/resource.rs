@@ -363,18 +363,22 @@ impl Resource {
     /// What a shader-visible view needs of this resource: its title address and description. The
     /// Core lays resources out the host's way, so their swizzle mode is linear.
     pub fn viewed(&self) -> Viewed {
-        let d = &self.desc;
-        Viewed {
-            address: self.address,
-            dimension: d.Dimension.0 as u32,
-            width: d.Width,
-            height: d.Height,
-            depth_or_array: u32::from(d.DepthOrArraySize),
-            mips: u32::from(d.MipLevels),
-            format: d.Format.0 as u32,
-            samples: d.SampleDesc.Count,
-            sw_mode: SW_LINEAR,
-        }
+        viewed_at(&self.desc, self.address)
+    }
+}
+
+/// What a view of a resource described by `d` at title address `address` sees.
+pub fn viewed_at(d: &D3D12_RESOURCE_DESC, address: u64) -> Viewed {
+    Viewed {
+        address,
+        dimension: d.Dimension.0 as u32,
+        width: d.Width,
+        height: d.Height,
+        depth_or_array: u32::from(d.DepthOrArraySize),
+        mips: u32::from(d.MipLevels),
+        format: d.Format.0 as u32,
+        samples: d.SampleDesc.Count,
+        sw_mode: SW_LINEAR,
     }
 }
 

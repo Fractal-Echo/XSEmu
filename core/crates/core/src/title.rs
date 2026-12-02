@@ -10,6 +10,7 @@ use std::io::Read;
 use std::path::Path;
 use std::thread::JoinHandle;
 
+use xsemu_gpu::xs::abi::Edition;
 use xsemu_kernel::files;
 use xsemu_kernel::start::{Image, prepare_thread};
 use xsemu_kernel::title::{self, Exe};
@@ -86,6 +87,13 @@ pub fn start(game: &Path, reserved: Reserved, sandbox: &Path, confine: fn(&Path)
     let at = |e: &dyn std::fmt::Display| format!("{name}: {e}");
     let file = std::fs::read(&package.exe).map_err(|e| at(&e))?;
     let pe = Pe::parse(&file).map_err(|e| at(&e))?;
+    match gdk_edition(&pe, &file) {
+        Some(gdk) => {
+            xsemu_gpu::xs::set_title_gdk(gdk);
+            eprintln!("xsemu-core: {name} was built with GXDK {gdk}: the {:?} queue and list tables", Edition::of_gdk(gdk));
+        }
+        None => eprintln!("xsemu-core: {name} names no GXDK edition in .xbld: the Marked queue and list tables"),
+    }
     let folder = package.exe.parent().unwrap_or(&package.folder);
     let dlls = TitleDlls::mapped(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let title = title::install(Binder::live(crate::title_exports(), dlls))?;
@@ -136,6 +144,14 @@ pub fn start(game: &Path, reserved: Reserved, sandbox: &Path, confine: fn(&Path)
     }
 }
 
+/// The GXDK edition the executable was built with, from its `.xbld` section: it picks the
+/// generation of the console's queue and list tables.
+fn gdk_edition(pe: &Pe, file: &[u8]) -> Option<u32> {
+    let s = pe.sections.iter().find(|s| s.name == ".xbld")?;
+    let raw = file.get(s.raw_offset as usize..)?;
+    Edition::gdk_of_xbld(&raw[..raw.len().min(s.raw_size as usize)])
+}
+
 /// This process's environment block.
 fn peb() -> *mut c_void {
     let peb: *mut c_void;
@@ -146,6 +162,26 @@ fn peb() -> *mut c_void {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_gdk_edition_comes_from_the_xbld_section() {
+        use xsemu_loader::{Pe, Section};
+        let mut file = xsemu_loader::testpe::Builder::sample().build();
+        let mut pe = Pe::parse(&file).unwrap();
+        assert_eq!(super::gdk_edition(&pe, &file), None);
+        let xbld = b"_xbld_edition_sdktype=GXDK,241000\0_xbld_other=1";
+        let at = file.len() as u32;
+        file.extend_from_slice(xbld);
+        pe.sections.push(Section {
+            name: ".xbld".into(),
+            virtual_address: 0,
+            virtual_size: 0,
+            raw_offset: at,
+            raw_size: xbld.len() as u32,
+            characteristics: Section::READ,
+        });
+        assert_eq!(super::gdk_edition(&pe, &file), Some(241000));
+    }
+
     #[test]
     fn a_title_folder_reserves_its_image_range() {
         let dir = std::env::temp_dir().join(format!("xsemu-title-{}", std::process::id()));

@@ -2,17 +2,20 @@
 //! device; this file holds what a device is and the methods that only describe it. The creation
 //! methods arrive with the classes they make.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, Weak};
 
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 use xsemu_memory::{Protect, Region};
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
 use super::abi::{Edition, Guid, Iface};
 use super::allocator::{Allocator, Kind, Pools};
-use super::com::{Class, Com, ComPtr, E_INVALIDARG, E_OUTOFMEMORY, Hresult, S_OK, hand_out};
+use super::com::{Class, Com, ComPtr, DXGI_ERROR_UNSUPPORTED, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, Hresult, S_OK, downcast, hand_out};
 use super::descriptors::{DSV, DescriptorHeap, HeapMemory, HostViews, RTV, write_view};
 use super::entry::CreateDeviceParams;
 use super::fence::Fence;
@@ -20,9 +23,11 @@ use super::frame::Frames;
 use super::heaps::{Bindless, HEAP_DESCRIPTORS};
 use super::list::{DmaList, GraphicsList};
 use super::pacing::{EVENTS, ORIGIN};
+use super::pageables::{CommandSignature, CommandSignatureDesc, Heap, QueryHeap};
 use super::queue::{Queue, QueueDesc, QueueDescX};
 use super::resource::{Chunks, Resource, host_desc, register};
 use super::signature::RootSignature;
+use super::states;
 use super::views::{self, CbvDesc, SamplerDesc, SamplerDesc2, SamplerDescX, SrvDesc, UavDesc, Viewed};
 use crate::device::Gpu;
 
@@ -64,12 +69,38 @@ pub struct Device {
     /// One sync at a time, from taking the stale slots to the last heap, so a submit on another
     /// queue waits until the mirror is current.
     syncing: Mutex<()>,
+    /// The resources behind placed raw views, by address and description.
+    raw_views: Mutex<HashMap<RawView, ComPtr<Resource>>>,
     _null_constant_buffer: Region,
 }
 
 const _: () = assert!(size_of::<DeviceFields>() == 0x58 - 0x10);
 
+/// A placed raw view's address and its resource description's bytes.
+type RawView = (u64, [u64; 7]);
+
 impl Device {
+    /// Makes sure a resource of the Core's holds `address` as `desc` describes it, for a placed
+    /// raw view of title memory the title made no resource for.
+    fn raw_backing(&self, device: ComPtr<Device>, desc: &D3D12_RESOURCE_DESC, address: u64) {
+        // SAFETY: the description is 56 plain bytes.
+        let key = (address, unsafe { std::mem::transmute_copy::<D3D12_RESOURCE_DESC, [u64; 7]>(desc) });
+        let mut views = self.raw_views.lock().unwrap_or_else(|e| e.into_inner());
+        if views.contains_key(&key) {
+            return;
+        }
+        let _scope = owner_scope(Owner::TitleGraphics);
+        match Resource::placed_at(device, address, *desc, 0, None) {
+            Ok(r) => {
+                let r = ComPtr::new(r);
+                if register(&r) {
+                    views.insert(key, r);
+                }
+            }
+            Err(e) => eprintln!("xsemu-core: d3d12_xs: no resource behind a placed raw view at {address:#x}: {e}"),
+        }
+    }
+
     /// Brings every mirrored heap's host descriptors up to date with what the title wrote into
     /// it, however it wrote it (the device's view methods, descriptor copies or its own stores),
     /// and with the resources its descriptors name.
@@ -114,6 +145,7 @@ impl Device {
             frames,
             mirrored_heaps: Mutex::new(Vec::new()),
             syncing: Mutex::new(()),
+            raw_views: Mutex::new(HashMap::new()),
             _null_constant_buffer: null_cb,
         })
     }
@@ -147,6 +179,51 @@ impl Class for Device {
             ("CreateCommittedResourceX", create_committed as *const () as usize),
             ("CreatePlacedResourceX", create_placed_x as *const () as usize),
             ("GetResourceAllocationInfo", allocation_info as *const () as usize),
+            ("GetCustomHeapProperties", custom_heap_properties as *const () as usize),
+            ("GetResourceAllocationInfo1", allocation_info1 as *const () as usize),
+            ("GetResourceAllocationInfo2", allocation_info2 as *const () as usize),
+            ("GetCopyableFootprints", footprints as *const () as usize),
+            ("GetCopyableFootprints1", footprints1 as *const () as usize),
+            ("CreateCommittedResource1", create_committed1 as *const () as usize),
+            ("CreateCommittedResource2", create_committed2 as *const () as usize),
+            ("CreateHeap", create_heap as *const () as usize),
+            ("CreateHeap1", create_heap1 as *const () as usize),
+            ("CreatePlacedResource", create_placed as *const () as usize),
+            ("CreatePlacedResource1", create_placed1 as *const () as usize),
+            ("CreateQueryHeap", create_query_heap as *const () as usize),
+            ("CreateCommandSignature", create_command_signature as *const () as usize),
+            ("CreateCommittedResource3", create_committed3 as *const () as usize),
+            ("CreatePlacedResource2", create_placed2 as *const () as usize),
+            ("CreatePlacedResourceX1", create_placed_x1 as *const () as usize),
+            ("CreatePlacedRawShaderResourceViewX", create_placed_raw_srv as *const () as usize),
+            ("CreatePlacedRawUnorderedAccessViewX", create_placed_raw_uav as *const () as usize),
+            ("GetGpuHardwareConfigurationX", hardware_configuration as *const () as usize),
+            ("CreateCommandQueue1", create_queue1 as *const () as usize),
+            ("EnqueueMakeResident", enqueue_make_resident as *const () as usize),
+            ("SetEventOnMultipleFenceCompletion", event_on_fences as *const () as usize),
+            ("CreatePipelineLibrary", create_pipeline_library as *const () as usize),
+            ("EnumerateMetaCommands", meta_commands as *const () as usize),
+            ("DeserializeGraphicsPipelineStateX", not_implemented as *const () as usize),
+            ("DeserializeComputePipelineStateX", not_implemented as *const () as usize),
+            ("CreateCounterSetX", not_implemented as *const () as usize),
+            ("EnableManualGraphicsTLBInvalidationX", accepted as *const () as usize),
+            ("MakeResident", accepted as *const () as usize),
+            ("Evict", accepted as *const () as usize),
+            ("SetResidencyPriority", accepted as *const () as usize),
+            ("SetStablePowerState", accepted as *const () as usize),
+            ("SetBackgroundProcessingMode", accepted as *const () as usize),
+            ("SetDriverHintX", accepted as *const () as usize),
+            ("SetHangCallbacksX", accepted as *const () as usize),
+            ("SetDebugFlagsX", accepted as *const () as usize),
+            ("GetDebugFlagsX", accepted as *const () as usize),
+            ("SetDebugCallbackX", accepted as *const () as usize),
+            ("SetDebugErrorFilterX", accepted as *const () as usize),
+            ("SetGpuMemoryPriorityX", accepted as *const () as usize),
+            ("SetShaderRecompileCallbackX", accepted as *const () as usize),
+            ("SetCompileTimeShaderPdbPathX", accepted as *const () as usize),
+            ("AddBlobToGpuHangDumpX", accepted as *const () as usize),
+            ("EnableLiveDebuggingX", accepted as *const () as usize),
+            ("IsLiveDebugServerActiveX", accepted as *const () as usize),
             ("CreateDescriptorHeap", create_descriptor_heap as *const () as usize),
             ("CreateRootSignature", create_root_signature as *const () as usize),
             ("CreateRenderTargetView", create_rtv as *const () as usize),
@@ -424,6 +501,545 @@ unsafe extern "system" fn allocation_info(
     ret
 }
 
+/// `GetCustomHeapProperties(node mask, heap type)`, a 20-byte struct return (the C rule, as
+/// above): the custom heap a standard one is, on the console.
+unsafe extern "system" fn custom_heap_properties(
+    ret: *mut D3D12_HEAP_PROPERTIES,
+    _: This,
+    _node_mask: u32,
+    kind: u32,
+) -> *mut D3D12_HEAP_PROPERTIES {
+    let props = match states::custom_heap_properties(kind) {
+        Some((page, pool)) => D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY(page as i32),
+            MemoryPoolPreference: D3D12_MEMORY_POOL(pool as i32),
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+        },
+        None => {
+            eprintln!("xsemu-core: d3d12_xs: GetCustomHeapProperties of heap type {kind}, which isn't default, upload or readback");
+            D3D12_HEAP_PROPERTIES::default()
+        }
+    };
+    // SAFETY: the caller's return buffer.
+    unsafe { ret.write(props) };
+    ret
+}
+
+/// Methods with nothing to do on the host, answering 0: S_OK for those returning a result, no
+/// flags for `GetDebugFlagsX`, false for `IsLiveDebugServerActiveX`. Residency (title memory is
+/// always resident), power and background processing, and the console's debugging, hang and
+/// driver-hint hooks.
+unsafe extern "system" fn accepted(_: This) -> u64 {
+    0
+}
+
+/// Methods whose work has no host form and whose callers fall back without it: precompiled
+/// console pipelines (titles then create them from shaders) and performance counter sets.
+unsafe extern "system" fn not_implemented(_: This) -> Hresult {
+    E_NOTIMPL
+}
+
+/// `CreateCommittedResource3(heap, flags, desc1, layout, clear, session, castable count,
+/// castable formats, iid, out)`: as `CreateCommittedResource`, starting in the state its layout
+/// allows.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn create_committed3(
+    p: This,
+    heap: *const D3D12_HEAP_PROPERTIES,
+    heap_flags: u32,
+    desc: *const ResourceDesc1,
+    layout: u32,
+    clear: *const D3D12_CLEAR_VALUE,
+    _session: *mut c_void,
+    _castable_count: u32,
+    _castable: *const u32,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the description starts with the PC's.
+    unsafe { create_committed(p, heap, heap_flags, desc.cast(), states::state_of_layout(layout), clear, iid, out) }
+}
+
+/// `CreatePlacedResource2(heap, offset, desc1, layout, clear, castable count, castable formats,
+/// iid, out)`.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn create_placed2(
+    p: This,
+    heap: *mut c_void,
+    offset: u64,
+    desc: *const ResourceDesc1,
+    layout: u32,
+    clear: *const D3D12_CLEAR_VALUE,
+    _castable_count: u32,
+    _castable: *const u32,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the description starts with the PC's.
+    unsafe { create_placed(p, heap, offset, desc.cast(), states::state_of_layout(layout), clear, iid, out) }
+}
+
+/// `CreatePlacedResourceX1(address, desc1, layout, clear, iid, out)`.
+unsafe extern "system" fn create_placed_x1(
+    p: This,
+    address: u64,
+    desc: *const ResourceDesc1,
+    layout: u32,
+    clear: *const D3D12_CLEAR_VALUE,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the description starts with the PC's.
+    unsafe { create_placed_x(p, address, desc.cast(), states::state_of_layout(layout), clear, iid, out) }
+}
+
+/// A placed raw view's description: the PC's view description, then the title GPU address the
+/// view's resource starts at.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PlacedRaw<T> {
+    pub view: T,
+    pub address: u64,
+}
+
+const _: () = assert!(std::mem::offset_of!(PlacedRaw<SrvDesc>, address) == 40);
+const _: () = assert!(std::mem::offset_of!(PlacedRaw<UavDesc>, address) == 40);
+
+/// The resource a placed raw view sees: the title's description at the title's address, backed by
+/// a resource of the Core's at that address (made once per address and description, kept for the
+/// device's life) so the descriptor mirror finds a host resource there as for any other view.
+///
+/// # Safety
+/// `desc` is null or points to a resource description.
+unsafe fn placed_viewed(p: This, desc: *const D3D12_RESOURCE_DESC, address: u64) -> Option<Viewed> {
+    // SAFETY: the caller's contract.
+    let d = unsafe { read_desc(desc) }?;
+    if address != 0 {
+        this(p).raw_backing(me(p), &d, address);
+    }
+    Some(super::resource::viewed_at(&d, address))
+}
+
+/// `CreatePlacedRawShaderResourceViewX(resource desc, {view desc, address}, handle)`: a view of
+/// title memory with no resource object.
+unsafe extern "system" fn create_placed_raw_srv(
+    p: This,
+    resource: *const D3D12_RESOURCE_DESC,
+    desc: *const PlacedRaw<SrvDesc>,
+    handle: u64,
+) {
+    // SAFETY: the title's arguments, in the method's shape.
+    let Some(d) = (unsafe { read_desc(desc) }) else { return };
+    // SAFETY: as above.
+    unsafe { put(handle, views::srv(placed_viewed(p, resource, d.address).as_ref(), Some(&d.view))) }
+}
+
+unsafe extern "system" fn create_placed_raw_uav(
+    p: This,
+    resource: *const D3D12_RESOURCE_DESC,
+    desc: *const PlacedRaw<UavDesc>,
+    handle: u64,
+) {
+    // SAFETY: the title's arguments, in the method's shape.
+    let Some(d) = (unsafe { read_desc(desc) }) else { return };
+    // SAFETY: as above.
+    unsafe { put(handle, views::uav(placed_viewed(p, resource, d.address).as_ref(), Some(&d.view))) }
+}
+
+/// The console's `GPU_HARDWARE_CONFIGURATION`: the GPU clock and the hardware version.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HardwareConfiguration {
+    pub frequency: u64,
+    pub version: u32,
+    _pad: u32,
+}
+
+/// The Series S, the console profile the Core presents: its GPU's public clock (1.565 GHz) and
+/// its hardware version.
+pub const SERIES_S: HardwareConfiguration = HardwareConfiguration { frequency: 1_565_000_000, version: 4, _pad: 0 };
+
+unsafe extern "system" fn hardware_configuration(_: This, out: *mut HardwareConfiguration) {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { out.write_unaligned(SERIES_S) };
+    }
+}
+
+/// `CreateCommandQueue1(desc, creator, iid, out)`: the creator only groups work in the host's
+/// scheduling, which the Core doesn't use.
+unsafe extern "system" fn create_queue1(
+    p: This,
+    desc: *const QueueDesc,
+    _creator: *const Guid,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the same arguments without the creator.
+    unsafe { create_queue(p, desc, iid, out) }
+}
+
+/// `EnqueueMakeResident(flags, count, objects, fence, value)`: title memory is always resident,
+/// so the fence is signalled at once.
+unsafe extern "system" fn enqueue_make_resident(
+    _: This,
+    _flags: u32,
+    _count: u32,
+    _objects: *const *mut c_void,
+    fence: *mut c_void,
+    value: u64,
+) -> Hresult {
+    // SAFETY: the title's fence, or null.
+    if unsafe { super::fence::signal_from_cpu(fence, value) } { S_OK } else { E_INVALIDARG }
+}
+
+/// `SetEventOnMultipleFenceCompletion(fences, values, count, flags, event)`: the host's, on the
+/// host fences behind the title's.
+unsafe extern "system" fn event_on_fences(
+    p: This,
+    fences: *const *mut c_void,
+    values: *const u64,
+    count: u32,
+    flags: u32,
+    event: *mut c_void,
+) -> Hresult {
+    if count == 0 {
+        return S_OK;
+    }
+    if fences.is_null() || values.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the title's arrays of `count` entries.
+    let (raws, values) =
+        unsafe { (std::slice::from_raw_parts(fences, count as usize), std::slice::from_raw_parts(values, count as usize)) };
+    let _scope = owner_scope(Owner::TitleGraphics);
+    let Some(host) = raws
+        .iter()
+        // SAFETY: the title's fences.
+        .map(|&f| unsafe { downcast::<Fence>(f) }.map(|f| Some(f.inner.host.clone())))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return E_INVALIDARG;
+    };
+    let Ok(d1) = this(p).gpu.device.cast::<ID3D12Device1>() else { return E_NOTIMPL };
+    // SAFETY: valid host fences and the title's event handle (a host handle) or null.
+    match unsafe {
+        d1.SetEventOnMultipleFenceCompletion(
+            host.as_ptr(),
+            values.as_ptr(),
+            count,
+            D3D12_MULTIPLE_FENCE_WAIT_FLAGS(flags as i32),
+            HANDLE(event),
+        )
+    } {
+        Ok(()) => S_OK,
+        Err(e) => e.code().0,
+    }
+}
+
+/// `CreatePipelineLibrary(blob, size, iid, out)`: unsupported, as on a PC driver without
+/// pipeline libraries; titles then create their pipelines one by one.
+unsafe extern "system" fn create_pipeline_library(
+    _: This,
+    _blob: *const c_void,
+    _size: usize,
+    _iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    DXGI_ERROR_UNSUPPORTED
+}
+
+/// `EnumerateMetaCommands(count, descs)`: there are none.
+unsafe extern "system" fn meta_commands(_: This, count: *mut u32, _descs: *mut c_void) -> Hresult {
+    if count.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the title's out pointer.
+    unsafe { *count = 0 };
+    S_OK
+}
+
+/// The console's `D3D12_RESOURCE_DESC1`: the PC's 56-byte description, then the sampler
+/// feedback mip region the Core doesn't use (72 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ResourceDesc1 {
+    pub desc: D3D12_RESOURCE_DESC,
+    pub mip_region: [u32; 3],
+    _pad: u32,
+}
+
+const _: () = assert!(size_of::<ResourceDesc1>() == 72);
+
+fn host_descs(p: This, count: u32, descs: *const u8, stride: usize) -> Vec<D3D12_RESOURCE_DESC> {
+    let _scope = owner_scope(Owner::TitleGraphics);
+    if descs.is_null() {
+        return Vec::new();
+    }
+    (0..count as usize)
+        // SAFETY: the title's array of `count` descriptions `stride` bytes apart, each starting
+        // with the PC's description.
+        .map(|i| unsafe { descs.add(i * stride).cast::<D3D12_RESOURCE_DESC>().read_unaligned() })
+        .map(|d| host_desc(&d, true, |f| this(p).bindless.typed_uav(f)))
+        .collect()
+}
+
+/// `GetResourceAllocationInfo1`/`2`: the resources one after another, each at its own alignment,
+/// as D3D12 lays them out; each one's offset and size in `each` when given. The host answers for
+/// each resource alone.
+fn allocation_info_each(
+    ret: *mut D3D12_RESOURCE_ALLOCATION_INFO,
+    p: This,
+    host: &[D3D12_RESOURCE_DESC],
+    each: *mut D3D12_RESOURCE_ALLOCATION_INFO1,
+) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
+    let _scope = owner_scope(Owner::TitleGraphics);
+    let infos = host.iter().map(|d| {
+        // SAFETY: a valid device and description.
+        let i = unsafe { this(p).gpu.device.GetResourceAllocationInfo(0, std::slice::from_ref(d)) };
+        (i.SizeInBytes, i.Alignment)
+    });
+    let (laid, info) = lay_out(infos);
+    if !each.is_null() {
+        // SAFETY: the title's array of one entry per description.
+        unsafe { std::ptr::copy_nonoverlapping(laid.as_ptr(), each, laid.len()) };
+    }
+    // SAFETY: the caller's return buffer.
+    unsafe { ret.write(info) };
+    ret
+}
+
+/// Resources of (size, alignment) placed in order, each at the next offset its alignment allows;
+/// the whole is as aligned as the most aligned one, its size padded to that alignment. A resource the host can't make (size
+/// `u64::MAX`) makes the whole `u64::MAX`, as D3D12 answers.
+fn lay_out(infos: impl Iterator<Item = (u64, u64)>) -> (Vec<D3D12_RESOURCE_ALLOCATION_INFO1>, D3D12_RESOURCE_ALLOCATION_INFO) {
+    let (mut end, mut alignment, mut failed) = (0u64, 0u64, false);
+    let laid = infos
+        .map(|(size, align)| {
+            failed |= size == u64::MAX;
+            let offset = end.next_multiple_of(align.max(1));
+            end = offset.saturating_add(size);
+            alignment = alignment.max(align);
+            D3D12_RESOURCE_ALLOCATION_INFO1 { Offset: offset, Alignment: align, SizeInBytes: size }
+        })
+        .collect();
+    let size = if failed { u64::MAX } else { end.checked_next_multiple_of(alignment.max(1)).unwrap_or(u64::MAX) };
+    (laid, D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: size, Alignment: alignment })
+}
+
+unsafe extern "system" fn allocation_info1(
+    ret: *mut D3D12_RESOURCE_ALLOCATION_INFO,
+    p: This,
+    _visible: u32,
+    count: u32,
+    descs: *const D3D12_RESOURCE_DESC,
+    each: *mut D3D12_RESOURCE_ALLOCATION_INFO1,
+) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
+    allocation_info_each(ret, p, &host_descs(p, count, descs.cast(), size_of::<D3D12_RESOURCE_DESC>()), each)
+}
+
+unsafe extern "system" fn allocation_info2(
+    ret: *mut D3D12_RESOURCE_ALLOCATION_INFO,
+    p: This,
+    _visible: u32,
+    count: u32,
+    descs: *const ResourceDesc1,
+    each: *mut D3D12_RESOURCE_ALLOCATION_INFO1,
+) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
+    allocation_info_each(ret, p, &host_descs(p, count, descs.cast(), size_of::<ResourceDesc1>()), each)
+}
+
+/// `GetCopyableFootprints`: the host's footprints of the host's form of the resource, which is
+/// what the Core's copies between buffers and textures use; any out array may be null.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn footprints(
+    p: This,
+    desc: *const D3D12_RESOURCE_DESC,
+    first: u32,
+    count: u32,
+    base: u64,
+    layouts: *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: *mut u32,
+    row_bytes: *mut u64,
+    total: *mut u64,
+) {
+    // SAFETY: the title's description, or null.
+    let Some(desc) = (unsafe { desc.as_ref() }) else { return };
+    let host = host_desc(desc, true, |f| this(p).bindless.typed_uav(f));
+    // SAFETY: a valid device; the title's out arrays of `count` entries, each optional.
+    unsafe {
+        this(p).gpu.device.GetCopyableFootprints(
+            &host,
+            first,
+            count,
+            base,
+            (!layouts.is_null()).then_some(layouts),
+            (!rows.is_null()).then_some(rows),
+            (!row_bytes.is_null()).then_some(row_bytes),
+            (!total.is_null()).then_some(total),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn footprints1(
+    p: This,
+    desc: *const ResourceDesc1,
+    first: u32,
+    count: u32,
+    base: u64,
+    layouts: *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: *mut u32,
+    row_bytes: *mut u64,
+    total: *mut u64,
+) {
+    // SAFETY: the title's description, or null; the same shape after it.
+    unsafe { footprints(p, desc.cast(), first, count, base, layouts, rows, row_bytes, total) }
+}
+
+/// `CreateCommittedResource1(heap, flags, desc, state, clear, protected session, iid, out)`: no
+/// protected sessions on the console.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn create_committed1(
+    p: This,
+    heap: *const D3D12_HEAP_PROPERTIES,
+    heap_flags: u32,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: u32,
+    clear: *const D3D12_CLEAR_VALUE,
+    _session: *mut c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the same arguments without the session.
+    unsafe { create_committed(p, heap, heap_flags, desc, state, clear, iid, out) }
+}
+
+/// `CreateCommittedResource2`: as `1`, with the 72-byte description.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn create_committed2(
+    p: This,
+    heap: *const D3D12_HEAP_PROPERTIES,
+    heap_flags: u32,
+    desc: *const ResourceDesc1,
+    state: u32,
+    clear: *const D3D12_CLEAR_VALUE,
+    _session: *mut c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the description starts with the PC's.
+    unsafe { create_committed(p, heap, heap_flags, desc.cast(), state, clear, iid, out) }
+}
+
+unsafe extern "system" fn create_heap(p: This, desc: *const D3D12_HEAP_DESC, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
+    // SAFETY: the title's description, or null.
+    let Some(desc) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+    match Heap::new(me(p), *desc) {
+        // SAFETY: the title's IID and out pointer.
+        Ok(h) => unsafe { hand_out(h, iid, out) },
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => E_INVALIDARG,
+        Err(e) => {
+            eprintln!("xsemu-core: d3d12_xs: a heap of {:#x} bytes: {e}", desc.SizeInBytes);
+            E_OUTOFMEMORY
+        }
+    }
+}
+
+unsafe extern "system" fn create_heap1(
+    p: This,
+    desc: *const D3D12_HEAP_DESC,
+    _session: *mut c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the same arguments without the session.
+    unsafe { create_heap(p, desc, iid, out) }
+}
+
+/// `CreatePlacedResource(heap, offset, desc, state, clear, iid, out)`: a resource at the heap's
+/// title memory from `offset`.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn create_placed(
+    p: This,
+    heap: *mut c_void,
+    offset: u64,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: u32,
+    clear: *const D3D12_CLEAR_VALUE,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the title's heap pointer and description, or null.
+    let (Some(heap), Some(desc)) = (unsafe { downcast::<Heap>(heap) }, unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+    let host = host_desc(desc, true, |f| this(p).bindless.typed_uav(f));
+    // SAFETY: a valid device and description.
+    let bytes = unsafe { this(p).gpu.device.GetResourceAllocationInfo(0, &[host]) }.SizeInBytes;
+    let Some(address) = heap.inner.address(offset, bytes) else {
+        eprintln!("xsemu-core: d3d12_xs: a placed resource of {bytes:#x} bytes at {offset:#x} is past its heap's end");
+        return E_INVALIDARG;
+    };
+    // SAFETY: the title's clear value, or null.
+    let clear = unsafe { clear.as_ref() };
+    hand_resource(Resource::placed_at(me(p), address, *desc, state, clear), iid, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn create_placed1(
+    p: This,
+    heap: *mut c_void,
+    offset: u64,
+    desc: *const ResourceDesc1,
+    state: u32,
+    clear: *const D3D12_CLEAR_VALUE,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the description starts with the PC's.
+    unsafe { create_placed(p, heap, offset, desc.cast(), state, clear, iid, out) }
+}
+
+unsafe extern "system" fn create_query_heap(
+    p: This,
+    desc: *const D3D12_QUERY_HEAP_DESC,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the title's description, or null.
+    let Some(desc) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+    match QueryHeap::new(me(p), *desc) {
+        // SAFETY: the title's IID and out pointer.
+        Ok(q) => unsafe { hand_out(q, iid, out) },
+        Err(e) => {
+            eprintln!("xsemu-core: d3d12_xs: a query heap of type {} and {} queries: {e}", desc.Type.0, desc.Count);
+            e.code().0
+        }
+    }
+}
+
+unsafe extern "system" fn create_command_signature(
+    p: This,
+    desc: *const CommandSignatureDesc,
+    root_signature: *mut c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the title's description, or null.
+    let Some(desc) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+    // SAFETY: the title's argument array and root signature.
+    match unsafe { CommandSignature::new(me(p), desc, root_signature) } {
+        // SAFETY: the title's IID and out pointer.
+        Some(s) => unsafe { hand_out(s, iid, out) },
+        None => E_INVALIDARG,
+    }
+}
+
 unsafe extern "system" fn create_descriptor_heap(
     p: This,
     desc: *const D3D12_DESCRIPTOR_HEAP_DESC,
@@ -675,6 +1291,19 @@ mod tests {
     use super::*;
     use crate::xs::abi::DEVICE;
     use crate::xs::entry::tests::title_device;
+
+    #[test]
+    fn resources_are_laid_out_in_order_at_their_alignments() {
+        let (each, all) = lay_out([(0x3000, 0x1_0000), (0x100, 0x100), (0x2_0000, 0x40_0000)].into_iter());
+        let at: Vec<u64> = each.iter().map(|e| e.Offset).collect();
+        assert_eq!(at, [0, 0x3000, 0x40_0000]);
+        assert_eq!((all.SizeInBytes, all.Alignment), (0x80_0000, 0x40_0000));
+        let (each, all) = lay_out([(0x1_0000, 0x1_0000), (0x40_0000, 0x40_0000), (0x1_0000, 0x1_0000)].into_iter());
+        assert_eq!(each[2].Offset, 0x80_0000);
+        assert_eq!((all.SizeInBytes, all.Alignment), (0xc0_0000, 0x40_0000));
+        let (_, failed) = lay_out([(0x100, 0x100), (u64::MAX, 0x100)].into_iter());
+        assert_eq!(failed.SizeInBytes, u64::MAX);
+    }
 
     /// The function in the device's table slot named `method`, as a title would find it.
     fn slot<F: Copy>(d: *mut c_void, method: &str) -> F {

@@ -4,13 +4,16 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::OnceLock;
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use super::com::{Com, downcast};
 use super::descriptors::{DSV, RTV, host_view};
 use super::list::{DmaList, GraphicsList, List, Recorder};
+use super::pageables::QueryHeap;
 use super::resource::Resource;
 use super::states;
 
@@ -250,6 +253,113 @@ unsafe extern "system" fn copy_resource_x(p: *mut Com<GraphicsList>, dst: *mut c
     unsafe { copy_resource(p, dst, src) }
 }
 
+/// `SyncTopOfPipeX`/`SyncBottomOfPipeX(list, sync, control, address, size)`: the console's
+/// explicit pipeline sync points, where later work waits for earlier work and its caches are
+/// written back or invalidated over a range. The host has no ranged form. With enhanced barriers,
+/// each is a global barrier from all work to all work, `COMMON` access on both sides: every write
+/// before it made visible to any access after it (access bits named one by one would depend on the
+/// device's features, resolve ones on sampler feedback). Without them, it is the widest legacy
+/// pair: every UAV access, and an aliasing barrier over every placed resource.
+unsafe extern "system" fn sync_x(p: *mut Com<GraphicsList>, _sync: u32, _control: u32, _address: u64, _size: usize) {
+    rec(p).record(|l| {
+        if let Some(l7) = enhanced(l) {
+            let global = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            };
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
+            };
+            // SAFETY: one global barrier, alive for the call.
+            unsafe { l7.Barrier(&[group]) };
+            return;
+        }
+        let uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }),
+            },
+        };
+        let aliasing = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                    pResourceBefore: ManuallyDrop::new(None),
+                    pResourceAfter: ManuallyDrop::new(None),
+                }),
+            },
+        };
+        // SAFETY: barriers naming no resource.
+        unsafe { l.ResourceBarrier(&[uav, aliasing]) };
+    });
+}
+
+/// The list's enhanced-barrier interface, when the host's device supports enhanced barriers
+/// (asked once per process).
+fn enhanced(l: &ID3D12GraphicsCommandList) -> Option<ID3D12GraphicsCommandList7> {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    let supported = *SUPPORTED.get_or_init(|| {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a valid list and out pointer.
+        if unsafe { l.GetDevice(&mut device) }.is_err() {
+            return false;
+        }
+        // SAFETY: a valid device and the feature's own structure.
+        device.is_some_and(|d| {
+            unsafe { d.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut o).cast(), size_of_val(&o) as u32) }.is_ok()
+        }) && o.EnhancedBarriersSupported.as_bool()
+    });
+    if supported { l.cast().ok() } else { None }
+}
+
+fn query_heap<'a>(raw: *mut c_void) -> Option<&'a ID3D12QueryHeap> {
+    // SAFETY: the title's query heap pointer.
+    unsafe { downcast::<QueryHeap>(raw) }.map(|q| &q.inner.host)
+}
+
+unsafe extern "system" fn begin_query<T: List>(p: *mut Com<T>, heap: *mut c_void, kind: u32, index: u32) {
+    let Some(h) = query_heap(heap) else { return };
+    // SAFETY: a live host query heap.
+    rec(p).record(|l| unsafe { l.BeginQuery(h, D3D12_QUERY_TYPE(kind as i32), index) });
+}
+
+unsafe extern "system" fn end_query<T: List>(p: *mut Com<T>, heap: *mut c_void, kind: u32, index: u32) {
+    let Some(h) = query_heap(heap) else { return };
+    // SAFETY: a live host query heap.
+    rec(p).record(|l| unsafe { l.EndQuery(h, D3D12_QUERY_TYPE(kind as i32), index) });
+}
+
+/// `ResolveQueryData(heap, type, first, count, buffer, offset)`: the results as 64-bit values into
+/// the title's buffer.
+unsafe extern "system" fn resolve_query_data<T: List>(
+    p: *mut Com<T>,
+    heap: *mut c_void,
+    kind: u32,
+    first: u32,
+    count: u32,
+    dst: *mut c_void,
+    dst_offset: u64,
+) {
+    let (Some(h), Some((d, d_at))) = (query_heap(heap), at(dst)) else { return };
+    // SAFETY: a live host query heap and buffer.
+    rec(p).record(|l| unsafe { l.ResolveQueryData(h, D3D12_QUERY_TYPE(kind as i32), first, count, d, d_at + dst_offset) });
+}
+
+fn queries<T: List>() -> [(&'static str, usize); 3] {
+    [
+        ("BeginQuery", begin_query::<T> as *const () as usize),
+        ("EndQuery", end_query::<T> as *const () as usize),
+        ("ResolveQueryData", resolve_query_data::<T> as *const () as usize),
+    ]
+}
+
 pub fn graphics() -> Vec<(&'static str, usize)> {
     vec![
         ("ResourceBarrier", resource_barrier::<GraphicsList> as *const () as usize),
@@ -260,7 +370,12 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("CopyTextureRegionX", copy_texture_region_x as *const () as usize),
         ("CopyResource", copy_resource::<GraphicsList> as *const () as usize),
         ("CopyResourceX", copy_resource_x as *const () as usize),
+        ("SyncTopOfPipeX", sync_x as *const () as usize),
+        ("SyncBottomOfPipeX", sync_x as *const () as usize),
     ]
+    .into_iter()
+    .chain(queries::<GraphicsList>())
+    .collect()
 }
 
 pub fn dma() -> Vec<(&'static str, usize)> {
@@ -270,4 +385,7 @@ pub fn dma() -> Vec<(&'static str, usize)> {
         ("CopyTextureRegion", copy_texture_region::<DmaList> as *const () as usize),
         ("CopyResource", copy_resource::<DmaList> as *const () as usize),
     ]
+    .into_iter()
+    .chain(queries::<DmaList>())
+    .collect()
 }
