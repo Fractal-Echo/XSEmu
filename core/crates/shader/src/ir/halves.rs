@@ -17,7 +17,11 @@ use crate::isa::{Fields, Format, Inst, Op, Operand};
 /// A kind of cross-half operation, in the order the census lists them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Cross {
-    /// A branch or SCC that tests whether a whole mask is empty (`s_cbranch_execz`, a mask operation's SCC).
+    /// A branch that skips code while EXEC is empty: `s_cbranch_execz/execnz`, or a branch on the SCC of a mask
+    /// operation that writes EXEC. Run per half, each half skips only code whose lanes in it are all off.
+    ExecSkip,
+    /// Any other test of whether a whole mask is empty: `s_cbranch_vccz`, VCCZ or EXECZ as a source, a mask operation's
+    /// SCC used as data or written by a mask operation into another register, `s_cmp_*_u64` on a mask.
     MaskTest,
     /// A lane mask read as a number: counted, searched, shifted, compared, split into halves or moved to a VGPR.
     MaskData,
@@ -35,6 +39,7 @@ pub enum Cross {
 impl Cross {
     pub fn label(self) -> &'static str {
         match self {
+            Cross::ExecSkip => "exec skip",
             Cross::MaskTest => "mask test",
             Cross::MaskData => "mask as data",
             Cross::Mbcnt => "mbcnt",
@@ -75,12 +80,13 @@ fn mask_logic(op: Op) -> bool {
         )
 }
 
-/// Vector operations that read a mask one bit per lane.
-fn per_lane_mask(op: Op) -> bool {
-    matches!(
-        op.name(),
-        "v_cndmask_b32" | "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" | "v_div_fmas_f32" | "v_div_fmas_f64"
-    )
+/// The lane mask a vector operation reads one bit per lane: its third source, or VCC for `v_div_fmas`.
+fn per_lane_mask(op: Op, v: &crate::isa::Valu) -> Option<usize> {
+    match op.name() {
+        "v_cndmask_b32" | "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" => v.src[2].and_then(slot),
+        "v_div_fmas_f32" | "v_div_fmas_f64" => Some(usize::from(VCC)),
+        _ => None,
+    }
 }
 
 fn lane(o: Option<Operand>) -> Cross {
@@ -114,11 +120,11 @@ fn sources(inst: &Inst) -> Vec<Operand> {
     }
 }
 
-/// Which scalar slots may hold a lane mask, and whether SCC may hold a mask operation's "not empty".
+/// Which scalar slots may hold a lane mask, and which whole-mask test SCC may hold.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct State {
     mask: [bool; 128],
-    scc: bool,
+    scc: Option<Cross>,
 }
 
 impl State {
@@ -126,14 +132,14 @@ impl State {
         let mut mask = [false; 128];
         mask[usize::from(EXEC)] = true;
         mask[usize::from(EXEC) + 1] = true;
-        State { mask, scc: false }
+        State { mask, scc: None }
     }
 
     fn join(&mut self, other: &State) {
         for (a, b) in self.mask.iter_mut().zip(other.mask) {
             *a |= b;
         }
-        self.scc |= other.scc;
+        self.scc = self.scc.max(other.scc);
     }
 
     /// Steps over one instruction, adding the cross-half operations it uses to `out`.
@@ -146,26 +152,27 @@ impl State {
         if srcs.iter().any(|o| matches!(o, Operand::Vccz | Operand::Execz)) {
             out.insert(Cross::MaskTest);
         }
-        if e.reads.contains(&Reg::Scc) && self.scc {
-            out.insert(Cross::MaskTest);
+        if let Some(test) = self.scc
+            && e.reads.contains(&Reg::Scc)
+        {
+            out.insert(if matches!(op, Op::SCbranchScc0 | Op::SCbranchScc1) { test } else { Cross::MaskTest });
         }
-        let reads_mask = srcs.iter().filter_map(|&o| slot(o)).any(|s| self.mask[s]);
+        let reads_mask = data_reads(inst, &e).into_iter().any(|s| self.mask[s]);
         let mut writes_mask = false;
         match &inst.fields {
-            Fields::Valu(v) => match name {
+            Fields::Valu(_) => match name {
                 "v_readfirstlane_b32" => {
                     out.insert(Cross::Readfirstlane);
                 }
                 "v_readlane_b32" | "v_writelane_b32" => {
+                    let Fields::Valu(v) = &inst.fields else { unreachable!() };
                     out.insert(lane(v.src[1]));
                 }
                 _ if name.starts_with("v_mbcnt_") => {
                     out.insert(Cross::Mbcnt);
                 }
                 _ => {
-                    let per_lane = if per_lane_mask(op) { Some(2) } else { None };
-                    let data = v.src.iter().enumerate().filter(|&(i, _)| Some(i) != per_lane).filter_map(|(_, o)| o.and_then(slot));
-                    if data.into_iter().any(|s| self.mask[s]) {
+                    if reads_mask {
                         out.insert(Cross::MaskData);
                     }
                     writes_mask = true;
@@ -178,13 +185,17 @@ impl State {
             _ if salu && reads_mask => {
                 out.insert(if matches!(name, "s_cmp_eq_u64" | "s_cmp_lg_u64") { Cross::MaskTest } else { Cross::MaskData });
             }
-            _ if matches!(op, Op::SCbranchExecz | Op::SCbranchExecnz | Op::SCbranchVccz | Op::SCbranchVccnz) => {
+            _ if matches!(op, Op::SCbranchExecz | Op::SCbranchExecnz) => {
+                out.insert(Cross::ExecSkip);
+            }
+            _ if matches!(op, Op::SCbranchVccz | Op::SCbranchVccnz) => {
                 out.insert(Cross::MaskTest);
             }
             _ => {}
         }
         if e.writes.contains(&Reg::Scc) {
-            self.scc = salu && mask_logic(op) && reads_mask;
+            self.scc = (salu && mask_logic(op) && writes_mask)
+                .then(|| if e.writes.contains(&Reg::S(EXEC)) { Cross::ExecSkip } else { Cross::MaskTest });
         }
         for r in &e.writes {
             if let Reg::S(s) = *r {
@@ -192,6 +203,35 @@ impl State {
             }
         }
     }
+}
+
+/// The scalar slots an instruction reads as data, at the width it reads them: every slot it reads, less EXEC where only
+/// the hardware reads it, the mask a vector operation reads one bit per lane, and the mask behind a VCCZ or EXECZ source
+/// (counted as a test on its own).
+fn data_reads(inst: &Inst, e: &crate::ir::Effects) -> Vec<usize> {
+    let srcs = sources(inst);
+    let per_lane = match &inst.fields {
+        Fields::Valu(v) => per_lane_mask(inst.op, v),
+        _ => None,
+    };
+    let named = |s: usize| {
+        srcs.iter().enumerate().any(|(i, o)| {
+            let is_per_lane = matches!(&inst.fields, Fields::Valu(_)) && i == 2 && per_lane.is_some() && slot(*o) == per_lane;
+            !is_per_lane && slot(*o).is_some_and(|start| start == s || start + 1 == s)
+        })
+    };
+    let mut implicit = vec![usize::from(EXEC), usize::from(EXEC) + 1];
+    if srcs.iter().any(|o| matches!(o, Operand::Vccz)) {
+        implicit.extend([usize::from(VCC), usize::from(VCC) + 1]);
+    }
+    if let Some(p) = per_lane {
+        implicit.extend([p, p + 1]);
+    }
+    e.reads
+        .iter()
+        .filter_map(|r| if let Reg::S(s) = r { Some(usize::from(*s)) } else { None })
+        .filter(|&s| !implicit.contains(&s) || named(s))
+        .collect()
 }
 
 /// The cross-half operations of a 64-lane program. A slot may hold a mask at an instruction when it does on any path
@@ -326,6 +366,30 @@ mod tests {
     }
 
     #[test]
+    fn a_skip_on_exec_is_apart_from_other_tests() {
+        let skip = [cmp(Operand::VccLo), sop1(Op::SAndSaveexecB64, Operand::Sgpr(6), Operand::VccLo), sopp(Op::SCbranchScc0, 0)];
+        assert_eq!(uses(&skip), BTreeSet::from([Cross::ExecSkip]));
+        let test = [cmp(Operand::VccLo), sop2(Op::SAndB64, Operand::Sgpr(8), Operand::VccLo, Operand::ExecLo), sopp(Op::SCbranchScc1, 0)];
+        assert_eq!(uses(&test), BTreeSet::from([Cross::MaskTest]));
+        assert_eq!(uses(&[cmp(Operand::VccLo), sopp(Op::SCbranchVccz, 0)]), BTreeSet::from([Cross::MaskTest]));
+    }
+
+    #[test]
+    fn every_slot_an_operand_reads_is_checked() {
+        let p = [
+            cmp(Operand::Sgpr(4)),
+            sop1(Op::SMovB32, Operand::Sgpr(4), Operand::Int(0)),
+            sop1(Op::SBcnt1I32B64, Operand::Sgpr(6), Operand::Sgpr(4)),
+        ];
+        assert_eq!(uses(&p), BTreeSet::from([Cross::MaskData]));
+        let fmas = [
+            cmp(Operand::Sgpr(4)),
+            vop(Op::VDivFmasF32, 0, [Some(Operand::Vgpr(0)), Some(Operand::Vgpr(1)), Some(Operand::Sgpr(4))], None),
+        ];
+        assert_eq!(uses(&fmas), BTreeSet::from([Cross::MaskData]));
+    }
+
+    #[test]
     fn only_the_per_lane_operand_of_a_select_is_exempt() {
         let p = [vop(Op::VCndmaskB32, 0, [Some(Operand::ExecLo), Some(Operand::Int(0)), Some(Operand::Sgpr(4))], None)];
         assert_eq!(uses(&p), BTreeSet::from([Cross::MaskData]));
@@ -341,6 +405,6 @@ mod tests {
         assert_eq!(uses(&[read(Operand::Sgpr(3))]), BTreeSet::from([Cross::LaneDynamic]));
         let first = vop(Op::VReadfirstlaneB32, 0, [Some(Operand::Vgpr(0)), None, None], None);
         let mbcnt = vop(Op::VMbcntHiU32B32, 1, [Some(Operand::ExecHi), Some(Operand::Vgpr(0)), None], None);
-        assert_eq!(label(&uses(&[first, mbcnt, sopp(Op::SCbranchExecz, 0)])), "mask test + mbcnt + readfirstlane");
+        assert_eq!(label(&uses(&[first, mbcnt, sopp(Op::SCbranchExecz, 0)])), "exec skip + mbcnt + readfirstlane");
     }
 }
