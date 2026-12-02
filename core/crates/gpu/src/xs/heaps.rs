@@ -440,26 +440,26 @@ impl Bindless {
         let _scope = owner_scope(Owner::TitleGraphics);
         // SAFETY: the caller's contract.
         let words = unsafe { (address as *const [u32; 4]).read_unaligned() };
-        let host = match translate::sampler(&words) {
-            Some(s) => self.host_sampler(index, words, &s),
+        let sampler = translate::sampler(&words);
+        let mut st = self.lock();
+        let host = match sampler {
+            Some(s) => {
+                let placed = st.samplers_pool.assign(index, words);
+                if placed.make {
+                    let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.sampler_start + placed.index as usize * self.sampler_stride };
+                    // SAFETY: a valid description; the handle is in our sampler heap.
+                    unsafe { self.device.CreateSampler(&mirror::sampler(&s), handle) };
+                }
+                placed.index
+            }
             None => {
-                self.lock().samplers_pool.release(index);
+                st.samplers_pool.release(index);
                 0
             }
         };
-        // SAFETY: the remap holds every remap index.
+        // SAFETY: the remap holds every remap index; written under the state lock, after the
+        // sampler it names is made.
         unsafe { self.remap.write(index as usize, host) };
-    }
-
-    /// The host sampler remap index `slot` names for `words`, made now if the pool says so.
-    fn host_sampler(&self, slot: u32, words: [u32; 4], s: &translate::Sampler) -> u32 {
-        let placed = self.lock().samplers_pool.assign(slot, words);
-        if placed.make {
-            let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.sampler_start + placed.index as usize * self.sampler_stride };
-            // SAFETY: a valid description; the handle is in our sampler heap.
-            unsafe { self.device.CreateSampler(&mirror::sampler(s), handle) };
-        }
-        placed.index
     }
 
     fn typed_uav(&self, format: u32) -> bool {
