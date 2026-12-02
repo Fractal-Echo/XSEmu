@@ -41,6 +41,20 @@
 
 namespace {
 
+// A test click goes to the point in the window where the button is, and a dialog's card rises into
+// place while it fades in: wait until it has settled (the card drops its fade-in effect) and the
+// button is what lies under that point, so the press and the release both land on it.
+bool settledUnder(QAbstractButton* button)
+{
+    return button && QTest::qWaitFor([button] {
+        QWidget* card = button->parentWidget();
+        while (card && card->objectName() != QLatin1String("dialogCard"))
+            card = card->parentWidget();
+        QWidget* top = button->window();
+        return (!card || !card->graphicsEffect()) && top->childAt(top->mapFromGlobal(button->mapToGlobal(button->rect().center()))) == button;
+    }, 5000);
+}
+
 // The GitHub REST API as far as a runner check uses it: one GET per runner, answered from a table.
 class FakeGitHub : public QObject {
 public:
@@ -171,6 +185,33 @@ QByteArray commitsBody(const QString& sha)
         .toJson();
 }
 
+// Gitea and Forgejo answer in their own shapes: a release asset carries a download URL and no digest
+// or state, a commit carries "created" beside the commit's own dates, a tag's commit is {sha, url}.
+QJsonObject giteaRelease(const QString& tag, const QString& asset, const QString& url)
+{
+    return QJsonObject{{QStringLiteral("id"), 2415},
+                       {QStringLiteral("tag_name"), tag},
+                       {QStringLiteral("draft"), false},
+                       {QStringLiteral("prerelease"), false},
+                       {QStringLiteral("published_at"), QStringLiteral("2026-12-02T01:25:11Z")},
+                       {QStringLiteral("assets"), QJsonArray{QJsonObject{{QStringLiteral("id"), 167},
+                                                                         {QStringLiteral("name"), asset},
+                                                                         {QStringLiteral("size"), 19097088},
+                                                                         {QStringLiteral("uuid"), QStringLiteral("9fb3d53b-f357-4565-9b53-5e28c33bcb1d")},
+                                                                         {QStringLiteral("browser_download_url"), url},
+                                                                         {QStringLiteral("type"), QStringLiteral("attachment")}}}}};
+}
+
+QByteArray giteaCommits(const QStringList& shas)
+{
+    QJsonArray array;
+    for (const QString& sha : shas)
+        array.append(QJsonObject{{QStringLiteral("sha"), sha},
+                                 {QStringLiteral("created"), QStringLiteral("2026-11-30T22:33:09-06:00")},
+                                 {QStringLiteral("commit"), QJsonObject{{QStringLiteral("committer"), QJsonObject{{QStringLiteral("date"), QStringLiteral("2026-11-30T22:33:09-06:00")}}}}}});
+    return QJsonDocument(array).toJson();
+}
+
 QStringList shown(const QWidget* root)
 {
     QStringList out;
@@ -222,6 +263,8 @@ private slots:
     void aChosenReleaseInstallsAndRollsBack();
     void aSourcePickerListsTagsAndCommits();
     void aReleaseNamedForItsVersionAndCommitIsFollowed();
+    void aGiteaForgeIsAskedAtItsOwnApi();
+    void aGiteaForgeListsVersions();
 
 private:
     // A manager with no cached answers, pointed at the local API.
@@ -866,13 +909,16 @@ void TestRunnerUpdate::theCardPicksAVersionAndRollsBack()
     auto* pick = picker->findChild<QAbstractButton*>(QStringLiteral("versionInstall-%1-v0.2.1").arg(installId()));
     QVERIFY(pick && pick->isVisibleTo(picker));
     QVERIFY2(pick->isEnabled(), qPrintable(QStringLiteral("a runner is busy: ") + s.runners.busyId()));
+    QVERIFY(settledUnder(pick));
     QTest::mouseClick(pick, Qt::LeftButton);
     QPointer<Dialog> confirm;
     QTRY_VERIFY((confirm = w.findChild<Dialog*>(QStringLiteral("confirmVersion"))) && confirm->isVisible());
     QVERIFY2(anyContains(shown(confirm), QStringLiteral("Verified")), qPrintable(shown(confirm).join(QLatin1Char('|'))));
     QVERIFY(s.runners.busyId().isEmpty()); // the click only asked
     QSignalSpy installed(&s.runners, &RunnerManager::installFinished);
-    QTest::mouseClick(confirm->findChild<QAbstractButton*>(QStringLiteral("confirmVersionInstall")), Qt::LeftButton);
+    auto* confirmed = confirm->findChild<QAbstractButton*>(QStringLiteral("confirmVersionInstall"));
+    QVERIFY(settledUnder(confirmed));
+    QTest::mouseClick(confirmed, Qt::LeftButton);
     QVERIFY(installed.wait(30000));
     QVERIFY2(installed.first().at(1).toBool(), qPrintable(installed.first().at(2).toString()));
     QCOMPARE(s.runners.status(installId()).installedVersion, QStringLiteral("v0.2.1"));
@@ -1278,7 +1324,9 @@ void TestRunnerUpdate::aRepairKeepsTheInstalledRelease()
     QVERIFY2(anyContains(texts, QStringLiteral("Installed release")), qPrintable(texts.join(QLatin1Char('|'))));
     QVERIFY2(anyContains(texts, QStringLiteral("v0.2.2")), qPrintable(texts.join(QLatin1Char('|'))));
     QSignalSpy repaired(&s.runners, &RunnerManager::installFinished);
-    QTest::mouseClick(dialog->findChild<QAbstractButton*>(QStringLiteral("confirmInstall")), Qt::LeftButton);
+    auto* repair = dialog->findChild<QAbstractButton*>(QStringLiteral("confirmInstall"));
+    QVERIFY(settledUnder(repair));
+    QTest::mouseClick(repair, Qt::LeftButton);
     QVERIFY(repaired.wait(30000));
     QVERIFY2(repaired.first().at(1).toBool(), qPrintable(repaired.first().at(2).toString()));
     const RunnerManager::Status st = s.runners.status(installId());
@@ -1318,6 +1366,113 @@ void TestRunnerUpdate::aReleaseNamedForItsVersionAndCommitIsFollowed()
     // a fresh install still takes the compiled pin
     QCOMPARE(spec->pinnedVersion(), pinned);
     clearInstalledRecords();
+}
+
+// A runner whose repository is on a Gitea or Forgejo forge is asked at <forge>/api/v1, in that API's
+// terms (limit, not per_page), never at GitHub's; its release assets publish no digest, so an update
+// from there is unverified, while a commit is its own check.
+void TestRunnerUpdate::aGiteaForgeIsAskedAtItsOwnApi()
+{
+    freshManager();
+    RunnerSpec release;
+    release.id = QStringLiteral("forge-release");
+    release.forge = m_github.base() + QLatin1Char('/');
+    release.repo = QStringLiteral("github/owner--fork");
+    release.install = RunnerSpec::Install::ReleaseAsset;
+    release.releaseTag = QStringLiteral("v1.0.0");
+    release.assetName = QStringLiteral("fork-1.0.0-win64.zip");
+    RunnerSpec source;
+    source.id = QStringLiteral("forge-source");
+    source.forge = m_github.base();
+    source.repo = QStringLiteral("github/owner--source");
+    source.install = RunnerSpec::Install::BuildFromSource;
+    source.commit = QString(40, QLatin1Char('a'));
+    const QString tip = QString(40, QLatin1Char('b'));
+    const QString url = m_github.base() + QStringLiteral("/github/owner--fork/releases/download/v1.1.0/fork-1.1.0-win64.zip");
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--fork/releases/latest"),
+                           {200, QJsonDocument(giteaRelease(QStringLiteral("v1.1.0"), QStringLiteral("fork-1.1.0-win64.zip"), url)).toJson()});
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--source/commits?limit=1&stat=false&verification=false&files=false"), {200, giteaCommits({tip})});
+
+    RunnerUpdate updates;
+    QSignalSpy done(&updates, &RunnerUpdate::finished);
+    QVERIFY(updates.check({&release, &source}));
+    QVERIFY(done.wait(15000));
+    QVERIFY2(done.first().at(0).toBool(), qPrintable(done.first().at(1).toString()));
+    QCOMPARE(m_github.asked.size(), 2);
+    for (const QString& path : std::as_const(m_github.asked))
+        QVERIFY2(path.startsWith(QLatin1String("/api/v1/repos/github/")), qPrintable(path));
+
+    const RunnerUpdate::Entry offered = updates.entry(release.id);
+    QCOMPARE(offered.kind, RunnerUpdate::Kind::Release);
+    QCOMPARE(offered.version(), QStringLiteral("v1.1.0"));
+    QCOMPARE(offered.assetUrl, url);
+    QVERIFY(offered.sha256.isEmpty());
+    QVERIFY(!offered.verified());
+    QVERIFY(offered.isNewerThan(release.releaseTag));
+    const RunnerUpdate::Entry commit = updates.entry(source.id);
+    QCOMPARE(commit.commit, tip);
+    QVERIFY(commit.verified());
+    QVERIFY(commit.publishedAt.isValid());
+
+    // a refusal names the forge, not GitHub
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--fork/releases/latest"), {500, "{}"});
+    QSignalSpy failed(&updates, &RunnerUpdate::finished);
+    QVERIFY(updates.check({&release}));
+    QVERIFY(failed.wait(15000));
+    QVERIFY(!failed.first().at(0).toBool());
+    QCOMPARE(updates.quietError(), QStringLiteral("127.0.0.1 answered 500"));
+    QCOMPARE(updates.entry(release.id).version(), QStringLiteral("v1.1.0")); // the previous answer is kept
+    QFile::remove(updates.cachePath());
+}
+
+void TestRunnerUpdate::aGiteaForgeListsVersions()
+{
+    freshManager();
+    RunnerSpec release;
+    release.id = QStringLiteral("forge-release");
+    release.forge = m_github.base();
+    release.repo = QStringLiteral("github/owner--fork");
+    release.install = RunnerSpec::Install::ReleaseAsset;
+    release.releaseTag = QStringLiteral("v1.0.0");
+    release.assetName = QStringLiteral("fork-1.0.0-win64.zip");
+    const QString download = m_github.base() + QStringLiteral("/github/owner--fork/releases/download/%1/fork-%2-win64.zip");
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--fork/releases?limit=20"),
+                           {200, releasesBody({giteaRelease(QStringLiteral("v1.1.0"), QStringLiteral("fork-1.1.0-win64.zip"), download.arg(QStringLiteral("v1.1.0"), QStringLiteral("1.1.0"))),
+                                               giteaRelease(QStringLiteral("v1.0.0"), QStringLiteral("fork-1.0.0-win64.zip"), download.arg(QStringLiteral("v1.0.0"), QStringLiteral("1.0.0")))})});
+    RunnerSpec source;
+    source.id = QStringLiteral("forge-source");
+    source.forge = m_github.base();
+    source.repo = QStringLiteral("github/owner--source");
+    source.install = RunnerSpec::Install::BuildFromSource;
+    source.commit = QString(40, QLatin1Char('a'));
+    const QString tip = QString(40, QLatin1Char('b'));
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--source/commits?limit=20&stat=false&verification=false&files=false"),
+                           {200, giteaCommits({tip, source.commit})});
+    const QJsonObject tag{{QStringLiteral("name"), QStringLiteral("v2.0.0")},
+                          {QStringLiteral("id"), tip},
+                          {QStringLiteral("commit"), QJsonObject{{QStringLiteral("url"), m_github.base()}, {QStringLiteral("sha"), tip}, {QStringLiteral("created"), QStringLiteral("2026-11-30T22:33:09-06:00")}}}};
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--source/tags?limit=20"), {200, QJsonDocument(QJsonArray{tag}).toJson()});
+
+    RunnerUpdate updates;
+    QVERIFY(updates.fetchVersions(release));
+    QVERIFY(updates.fetchVersions(source));
+    QTRY_VERIFY_WITH_TIMEOUT(!updates.versionsFetching(release.id) && !updates.versionsFetching(source.id), 15000);
+    QVERIFY2(updates.versionsError(release.id).isEmpty(), qPrintable(updates.versionsError(release.id)));
+    QVERIFY2(updates.versionsError(source.id).isEmpty(), qPrintable(updates.versionsError(source.id)));
+
+    const QList<RunnerUpdate::Entry> releases = updates.versions(release.id);
+    QCOMPARE(releases.size(), 2);
+    QCOMPARE(releases.at(0).tag, QStringLiteral("v1.1.0"));
+    QCOMPARE(releases.at(0).assetUrl, download.arg(QStringLiteral("v1.1.0"), QStringLiteral("1.1.0")));
+    QVERIFY(!releases.at(0).verified());
+    const QList<RunnerUpdate::Entry> commits = updates.versions(source.id);
+    QCOMPARE(commits.size(), 2);
+    QCOMPARE(commits.at(0).commit, tip);
+    QCOMPARE(commits.at(0).tag, QStringLiteral("v2.0.0"));
+    QCOMPARE(commits.at(1).commit, source.commit);
+    for (const QString& path : std::as_const(m_github.asked))
+        QVERIFY2(path.startsWith(QLatin1String("/api/v1/repos/github/")), qPrintable(path));
+    QFile::remove(updates.cachePath());
 }
 
 QTEST_MAIN(TestRunnerUpdate)
