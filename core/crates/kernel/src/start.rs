@@ -111,19 +111,32 @@ fn layout() -> Layout {
     if wine.is_some() { Layout::Bare } else { Layout::Headed }
 }
 
-/// The title's TLS memory on one thread: its blocks, freed when the thread ends, and their charge.
+/// The title's TLS memory on one thread: the array and its blocks, with their charge. The blocks
+/// are freed when the thread ends, and their slots cleared, since the host's loader frees what is
+/// left in the array after the thread's TLS destructors ran. The array is the host loader's to free
+/// once it is installed; before that, this value frees it.
 struct Prepared {
     heap: HANDLE,
-    blocks: Vec<*mut core::ffi::c_void>,
-    _charge: Charge,
+    allocation: *mut u8,
+    array: *mut u64,
+    installed: bool,
+    blocks: Vec<(u32, *mut core::ffi::c_void)>,
+    charge: Charge,
 }
 
 impl Drop for Prepared {
     fn drop(&mut self) {
-        for &b in &self.blocks {
+        for &(index, block) in &self.blocks {
             // SAFETY: each block came from this heap in `prepare_thread` and is freed once, as the
-            // thread ends and no title code runs on it any more.
-            let _ = unsafe { HeapFree(self.heap, Default::default(), Some(b)) };
+            // thread ends and no title code runs on it any more; its slot is cleared after.
+            unsafe {
+                let _ = HeapFree(self.heap, Default::default(), Some(block));
+                *self.array.add(index as usize) = 0;
+            }
+        }
+        if !self.installed {
+            // SAFETY: the array was never installed in the TEB, so nothing else refers to it.
+            let _ = unsafe { HeapFree(self.heap, Default::default(), Some(self.allocation.cast())) };
         }
     }
 }
@@ -133,8 +146,8 @@ thread_local! {
 }
 
 /// Gives the calling thread a TLS block for every title image, keeping the host's own entries. The
-/// new array is laid out the way the host's loader expects, which frees it when the thread ends;
-/// the blocks are freed by the kernel just before. Preparing a thread twice changes nothing.
+/// new array is laid out the way the host's loader expects, which frees it when the thread ends.
+/// Preparing a thread twice changes nothing.
 pub fn prepare_thread() -> std::io::Result<()> {
     if PREPARED.with_borrow(Option::is_some) {
         return Ok(());
@@ -164,15 +177,21 @@ pub fn prepare_thread() -> std::io::Result<()> {
         if allocation.is_null() {
             return Err(std::io::Error::other("allocating a TLS array"));
         }
+        let array = allocation.add(header).cast::<u64>();
+        let mut p = Prepared {
+            heap,
+            allocation,
+            array,
+            installed: false,
+            blocks: Vec::with_capacity(blocks.len()),
+            charge: charge(Owner::TitleHeap, Domain::Ram, (header + len * 8) as u64),
+        };
         if layout == Layout::Headed {
             allocation.cast::<u32>().write(len as u32);
         }
-        let array = allocation.add(header).cast::<u64>();
         if host_len > 0 {
             std::ptr::copy_nonoverlapping(host, array, host_len);
         }
-        let mut bytes = header + len * 8;
-        let mut owned = Vec::with_capacity(blocks.len());
         for b in blocks.iter() {
             let size = (b.len + b.zero_fill).max(1);
             let block = HeapAlloc(heap, HEAP_ZERO_MEMORY, size);
@@ -181,12 +200,14 @@ pub fn prepare_thread() -> std::io::Result<()> {
             }
             std::ptr::copy_nonoverlapping(b.template as *const u8, block.cast::<u8>(), b.len);
             *array.add(b.index as usize) = block as u64;
-            owned.push(block);
-            bytes += size;
+            p.blocks.push((b.index, block));
+            let bytes = p.charge.bytes() + size as u64;
+            p.charge.resize(bytes);
         }
         // The host's array stays allocated: its loader may still hold it, and it costs a few bytes.
         *slot = array;
-        Prepared { heap, blocks: owned, _charge: charge(Owner::TitleHeap, Domain::Ram, bytes as u64) }
+        p.installed = true;
+        p
     };
     PREPARED.set(Some(prepared));
     Ok(())
