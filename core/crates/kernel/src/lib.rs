@@ -19,9 +19,13 @@ mod dlls;
 mod exports;
 #[cfg(windows)]
 pub mod host;
+#[cfg(windows)]
+pub mod libloader;
 mod modules;
 #[cfg(windows)]
 pub mod start;
+#[cfg(windows)]
+pub mod title;
 #[cfg(windows)]
 pub mod trap;
 
@@ -29,6 +33,15 @@ pub use binder::{Binder, HostLookup, MakeTrap, Route, Tally};
 pub use dlls::{Found, TitleDlls};
 pub use exports::{Export, Exports, family};
 pub use modules::{Source, file_name, is_bare_name, shipped_dlls, source};
+
+/// Every function the Core takes over from the modules a title imports.
+pub fn core_exports() -> Exports {
+    #[cfg(windows)]
+    let entries = libloader::exports();
+    #[cfg(not(windows))]
+    let entries: Vec<Export> = Vec::new();
+    Exports::new(&entries)
+}
 
 /// An imported function, by name or by ordinal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

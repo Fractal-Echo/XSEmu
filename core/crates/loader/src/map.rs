@@ -29,6 +29,12 @@ pub struct Mapped {
     region: Region,
 }
 
+// SAFETY: the unwind table pointer is only handed to `RtlDeleteFunctionTable` on drop, which any
+// thread may call; nothing else reads through it.
+unsafe impl Send for Mapped {}
+// SAFETY: as above; shared access never touches the pointer.
+unsafe impl Sync for Mapped {}
+
 impl Mapped {
     pub fn region(&self) -> &Region {
         &self.region

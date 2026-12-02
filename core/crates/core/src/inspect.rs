@@ -10,7 +10,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use xsemu_kernel::{Binder, Exports, TitleDlls};
+use xsemu_kernel::{Binder, TitleDlls};
 use xsemu_loader::{Loaded, Package, Pe};
 
 pub fn run(path: &Path, map: bool) -> Result<String, String> {
@@ -37,7 +37,7 @@ fn report(file: &[u8], map: bool, folder: &Path) -> Result<String, xsemu_loader:
     }
     // Laid out in a buffer, the image never runs: traps need no code behind them.
     let title = TitleDlls::laid_out(folder).map_err(|e| xsemu_loader::Error::Os(format!("{}: {e}", folder.display())))?;
-    let binder = Binder::new(Exports::default(), title, host_lookup(), Box::new(|_| 0));
+    let binder = Binder::new(xsemu_kernel::core_exports(), title, host_lookup(), Box::new(|_| 0));
     let mut image = vec![0; pe.size_of_image as usize];
     let loaded = xsemu_loader::load(&pe, file, &mut image, pe.image_base, &binder)?;
     Ok(describe(&pe, &loaded, &binder))
@@ -56,7 +56,7 @@ fn host_lookup() -> xsemu_kernel::HostLookup {
 #[cfg(windows)]
 fn mapped(pe: &Pe, file: &[u8], folder: &Path) -> Result<String, xsemu_loader::Error> {
     let title = TitleDlls::mapped(folder).map_err(|e| xsemu_loader::Error::Os(format!("{}: {e}", folder.display())))?;
-    let binder = Binder::live(Exports::default(), title);
+    let binder = Binder::live(xsemu_kernel::core_exports(), title);
     let m = xsemu_loader::map::map(pe, file, &binder)?;
     let place = if m.at_preferred_base { "its preferred base" } else { "a new base: the preferred one is taken" };
     let mut s = format!("mapped: at 0x{:x}, {place}; sections protected; {} unwind entries registered\n", m.loaded.base, m.unwind_entries);

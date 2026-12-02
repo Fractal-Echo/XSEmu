@@ -418,4 +418,12 @@ Starting the images (`start.rs`). A title's `thread_local` data is read through 
 
 When the host loads a DLL with TLS of its own later (`d3d12.dll` and `dxgi.dll` have it, so device creation does), its loader gives the DLL the next index, below the title's; the title's entries survive (checked in CI's Windows job: a host TLS DLL loaded on a prepared thread, the title's block still read through `gs:[0x58]`).
 
-Next in Phase 3: the first Core-owned set for boot: the loader functions, `VirtualAlloc`/`VirtualFree`/`VirtualQuery` and xmem, threads and their affinity and priority, `psm-appnotify`, processor and memory information; then d3d12_xs device creation.
+Every prepared thread's array has room for 64 title images with TLS, and the kernel keeps a list of prepared threads, so a DLL the title loads late gives each thread already running its block.
+
+The first Core-owned functions: the library loader (`libloader.rs`), registered for `kernel32`, `kernelbase` and `api-ms-win-core-libraryloader`. The host's loader never saw the title's images, so these answer for them, from the running title (`title.rs`, one per process):
+- `LoadLibrary*` of a DLL the title ships (by name, or a path ending in one) loads it through the kernel: mapped, bound, its TLS assigned on every prepared thread, its TLS callbacks and `DllMain` run. A module the title doesn't ship loads from System32 by bare name only; a console module or any other path fails with `ERROR_MOD_NOT_FOUND`.
+- `GetModuleHandle(NULL)` is the title's executable; a shipped DLL's handle is its base once loaded.
+- `GetProcAddress` resolves through the binder, so the title finds the Core's own functions on the host's modules too (`GetProcAddress(kernel32, "LoadLibraryW")` is the Core's).
+- `GetModuleFileName*` gives the title's own paths, truncating as Windows does; `FreeLibrary` of a title module keeps it.
+
+Next in Phase 3: the rest of the boot set: `VirtualAlloc`/`VirtualFree`/`VirtualQuery` and xmem, threads and their affinity and priority, `psm-appnotify`, processor and memory information; then d3d12_xs device creation.
