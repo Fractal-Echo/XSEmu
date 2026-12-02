@@ -18,6 +18,12 @@
 //! are dword-aligned, as D3D's raw buffers are. The V#'s ADD_TID and swizzle (scratch layouts) aren't modelled yet; nor
 //! are loads to LDS or with TFE, which are refused.
 //!
+//! Typed loads (`buffer_load_format_*` with the V#'s format, `tbuffer_load_format_*` with the instruction's): the
+//! element's bytes are read raw and unpacked in the shader (`formats.rs`), its range checked all or nothing for the
+//! element's bytes, its channels picked by the V#'s DST_SEL. An element only needs its components' alignment (a 16_16
+//! record may start 2 bytes into a dword), so its bytes are shifted out of the dwords around them; four dwords hold
+//! every element at its alignment, the 16-byte ones being dword-aligned.
+//!
 //! Vector stores and 32-bit atomics (`buffer_store_dword*`, `global_store_dword*`, `buffer_atomic_*`, `global_atomic_*`
 //! with add, sub, the mins and maxes, and, or, xor, swap and cmpswap) address memory as the loads do and go through the
 //! page's write view (Amendment 2: a page that is written is reached through its UAV). A dword out of range, unmapped
@@ -63,6 +69,8 @@ enum Access {
     Store(u32),
     /// A 32-bit atomic.
     Atomic(Atomic),
+    /// Loads that many channels of a typed element, unpacked from its format.
+    Format(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +84,7 @@ impl Access {
     /// The VGPRs its data takes.
     fn data(self) -> u32 {
         match self {
-            Access::Load(_) => 0,
+            Access::Load(_) | Access::Format(_) => 0,
             Access::Store(n) => n,
             Access::Atomic(Atomic::CmpSwap) => 2,
             Access::Atomic(_) => 1,
@@ -86,7 +94,7 @@ impl Access {
     /// The VGPRs its results take: an atomic returns one dword, and only with GLC.
     fn results(self, glc: bool) -> u32 {
         match self {
-            Access::Load(n) => n,
+            Access::Load(n) | Access::Format(n) => n,
             Access::Store(_) => 0,
             Access::Atomic(_) => u32::from(glc),
         }
@@ -103,6 +111,10 @@ fn access(op: Op) -> Option<Access> {
         if let Some(rest) = name.strip_prefix(prefix) {
             return count(rest).map(Access::Load);
         }
+    }
+    if let Some(rest) = name.strip_prefix("buffer_load_format_").or_else(|| name.strip_prefix("tbuffer_load_format_")) {
+        let n = ["x", "xy", "xyz", "xyzw"].iter().position(|&c| c == rest)?;
+        return Some(Access::Format(n as u32 + 1));
     }
     for prefix in ["buffer_store_dword", "global_store_dword"] {
         if let Some(rest) = name.strip_prefix(prefix) {
@@ -383,6 +395,8 @@ pub(super) fn smem(cx: &mut Ctx<'_, '_>, op: Op, s: &Smem) -> Result<()> {
 /// A buffer address: the V#'s fields and the parts of the address its range checks look at.
 struct BufferAt {
     address: Value,
+    /// The V#'s last word: its DST_SEL and format.
+    word3: Value,
     /// The VGPR and immediate offsets (i64).
     offset: Value,
     /// The offset plus the SGPR offset, which a raw buffer checks (i64).
@@ -427,12 +441,17 @@ impl BufferAt {
         let index_in = cx.b.cmp(Pred::IUlt, index, records);
         let none = cx.i64(0);
         let has_records = cx.b.cmp(Pred::INe, records, none);
-        Ok(BufferAt { address, offset, raw_at, stride, records, index_in, has_records, oob })
+        Ok(BufferAt { address, word3: w[3], offset, raw_at, stride, records, index_in, has_records, oob })
     }
 
     /// Whether dword `i` is in the V#'s range, by its OOB_SELECT.
     fn inside(&self, cx: &mut Ctx<'_, '_>, i: u32) -> Value {
         let k = cx.i64(i64::from(4 * (i + 1)));
+        self.holds(cx, k)
+    }
+
+    /// Whether the first `k` bytes (i64) are in the V#'s range, by its OOB_SELECT.
+    fn holds(&self, cx: &mut Ctx<'_, '_>, k: Value) -> Value {
         let end = cx.b.bin(BinOp::Add, self.offset, k);
         let in_stride = cx.b.cmp(Pred::IUle, end, self.stride);
         let structured_offset = cx.b.bin(BinOp::And, self.index_in, in_stride);
@@ -468,11 +487,78 @@ pub(super) fn buffer(cx: &mut Ctx<'_, '_>, op: Op, b: &Buf) -> Result<()> {
     vgprs(op, b.vdata, access.data().max(access.results(b.glc)))?;
     let at = BufferAt::new(cx, b)?;
     let active = cx.active();
+    if let Access::Format(n) = access {
+        let format = match b.format {
+            Some(f) => cx.i32(f.into()),
+            None => {
+                let k = cx.i32(12);
+                let f = cx.b.bin(BinOp::LShr, at.word3, k);
+                let k = cx.i32(0x7F);
+                cx.b.bin(BinOp::And, f, k)
+            }
+        };
+        format_load(cx, &at, format, active, n, b.vdata);
+        return Ok(());
+    }
     vector(cx, access, at.address, b.vdata, b.vdata, b.glc, |cx, i| {
         let ok = at.inside(cx, i);
         cx.b.bin(BinOp::And, ok, active)
     });
     Ok(())
+}
+
+/// A typed load: the element of `format` (i32) at the buffer address, checked all or nothing against the V#'s range,
+/// unpacked, and its first `n` channels written to `v[vdata]` on as the V#'s DST_SEL picks them. Out of range, every
+/// channel is 0 but a selected one.
+fn format_load(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, active: Value, n: u32, vdata: u8) {
+    let element = super::formats::element(cx, format);
+    let i64_ty = cx.i64_ty();
+    let bytes = cx.zext(element.bytes, i64_ty);
+    let inside = at.holds(cx, bytes);
+    let inside = cx.b.bin(BinOp::And, inside, active);
+    let low = cx.b.cast(CastOp::Trunc, at.address, cx.t.i32);
+    let k = cx.i32(3);
+    let shift = cx.b.bin(BinOp::And, low, k);
+    let end = cx.b.bin(BinOp::Add, element.bytes, shift);
+    let dwords = cx.read_dwords(at.address, 4, true, |cx, i| {
+        let k = cx.i32(i64::from(4 * i));
+        let needed = cx.b.cmp(Pred::IUlt, k, end);
+        cx.b.bin(BinOp::And, inside, needed)
+    });
+    let k = cx.i32(3);
+    let bits = cx.b.bin(BinOp::Shl, shift, k);
+    let k = cx.i32(32);
+    let rest = cx.b.bin(BinOp::Sub, k, bits);
+    let k = cx.i32(31);
+    let rest = cx.b.bin(BinOp::And, rest, k);
+    let zero = cx.i32(0);
+    let aligned = cx.b.cmp(Pred::IEq, bits, zero);
+    let element_dwords: [Value; 4] = std::array::from_fn(|i| {
+        let low = cx.b.bin(BinOp::LShr, dwords[i], bits);
+        let high = match dwords.get(i + 1) {
+            Some(&next) => cx.b.bin(BinOp::Shl, next, rest),
+            None => zero,
+        };
+        let high = cx.b.select(aligned, zero, high);
+        cx.b.bin(BinOp::Or, low, high)
+    });
+    let channels = element.unpack(cx, &element_dwords);
+    let zero = cx.i32(0);
+    let channels = channels.map(|c| cx.b.select(inside, c, zero));
+    let one = element.one(cx);
+    for k in 0..n {
+        let shift = cx.i32(i64::from(3 * k));
+        let sel = cx.b.bin(BinOp::LShr, at.word3, shift);
+        let seven = cx.i32(7);
+        let sel = cx.b.bin(BinOp::And, sel, seven);
+        let mut v = zero;
+        for (code, value) in [(1, one), (4, channels[0]), (5, channels[1]), (6, channels[2]), (7, channels[3])] {
+            let c = cx.i32(code);
+            let is = cx.b.cmp(Pred::IEq, sel, c);
+            v = cx.b.select(is, value, v);
+        }
+        cx.vdst(vdata + k as u8, v);
+    }
 }
 
 /// A GLOBAL instruction: dword loads and stores and 32-bit atomics at a 64-bit address, unchecked but for the
@@ -519,6 +605,7 @@ fn vector(
     mut enable: impl FnMut(&mut Ctx<'_, '_>, u32) -> Value,
 ) {
     match access {
+        Access::Format(_) => unreachable!("typed loads take a V#"),
         Access::Load(n) => {
             let values = cx.read_dwords(address, n, true, |cx, i| enable(cx, i));
             for (i, v) in values.into_iter().enumerate() {

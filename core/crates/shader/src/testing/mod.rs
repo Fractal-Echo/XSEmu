@@ -231,6 +231,14 @@ impl Asm {
         self.inst(op(name), Fields::Flat(f));
     }
 
+    /// Gives the last instruction, an MTBUF one, its format.
+    pub fn format(&mut self, format: u8) {
+        match self.items.last_mut() {
+            Some(Item::I(Inst { fields: Fields::Buf(b), .. })) => b.format = Some(format),
+            _ => panic!("a format on an instruction without one"),
+        }
+    }
+
     /// Sets GLC on the last instruction, a buffer or global access: an atomic then returns the value before it.
     pub fn glc(&mut self) {
         match self.items.last_mut() {
@@ -378,6 +386,7 @@ fn memory_cases() -> Vec<Case> {
         .chain([mask_offsets()])
         .chain(vector_load_cases())
         .chain(store_cases())
+        .chain(format_cases())
         .collect()
 }
 
@@ -509,6 +518,77 @@ fn store_cases() -> Vec<Case> {
             memory: vec![(RANGE_PAGE, fill(512, 0xA000_0000)), (RANGE_4G, fill(16, 0xB000_0000))],
         })
         .collect()
+}
+
+/// Typed loads: every buffer format through a V#, 16 bytes a lane with the last lane's element past the range for the
+/// wider formats; then DST_SEL picking channels and constants, an instruction's format over the V#'s, elements of one
+/// and two bytes at their own alignment, a structured buffer by index, and records of 16-bit channels 2 bytes into a
+/// dword (strides of 6 and 10).
+fn format_cases() -> Vec<Case> {
+    use Operand::*;
+    let (s, v) = (Sgpr, Vgpr);
+    let identity = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    let vsharp = |a: &mut Asm, at: u8, stride: u32, records: u32, word3: u32| {
+        a.sop1("s_mov_b32", s(at), s(0));
+        a.sop2("s_or_b32", s(at + 1), s(1), Literal(stride << 16));
+        a.sop1("s_mov_b32", s(at + 2), Literal(records));
+        a.sop1("s_mov_b32", s(at + 3), Literal(word3));
+    };
+    let mut r = generate::Rng::new(77);
+    let memory = vec![(RANGE_PAGE, (0..1024).map(|_| r.word() as u8).collect::<Vec<u8>>())];
+    let user_data = vec![RANGE_PAGE as u32, (RANGE_PAGE >> 32) as u32];
+    let case = |name: String, wave, code: Vec<u32>, dump: Vec<Operand>| Case {
+        name,
+        code,
+        wave,
+        threads: 64,
+        groups: 1,
+        user_data: user_data.clone(),
+        floats: vec![false; dump.len()],
+        dump,
+        memory: memory.clone(),
+    };
+    let mut out = Vec::new();
+    for (part, formats) in [(0, 1..=38u32), (1, 39..=77)] {
+        let mut a = Asm::new();
+        a.v("v_lshlrev_b32", 1, &[Int(4), v(0)]);
+        let n = formats.clone().count() as u8;
+        for (k, f) in formats.enumerate() {
+            vsharp(&mut a, 8, 0, 1016, f << 12 | identity | 3 << 28);
+            a.buffer("buffer_load_format_xyzw", 8 + 4 * k as u8, 1, 8, Null, 0, false, true);
+        }
+        let code = a.finish();
+        let dump: Vec<Operand> = (8..8 + 4 * n).map(v).collect();
+        for wave in [Wave::W32, Wave::W64] {
+            out.push(case(format!("formats-{part}-{}", if wave == Wave::W64 { 64 } else { 32 }), wave, code.clone(), dump.clone()));
+        }
+    }
+    let mut a = Asm::new();
+    a.v("v_lshlrev_b32", 1, &[Int(4), v(0)]);
+    a.v("v_lshlrev_b32", 2, &[Int(1), v(0)]);
+    vsharp(&mut a, 8, 0, 1016, 7 | 6 << 3 | 1 << 6 | 56 << 12 | 3 << 28);
+    a.buffer("buffer_load_format_xyzw", 8, 1, 8, Null, 0, false, true);
+    vsharp(&mut a, 12, 0, 1016, identity | 3 << 28);
+    a.buffer("tbuffer_load_format_xy", 12, 1, 12, Null, 4, false, true);
+    a.format(29);
+    a.buffer("tbuffer_load_format_x", 14, 0, 12, Null, 0, false, true);
+    a.format(6);
+    vsharp(&mut a, 16, 0, 1016, identity | 7 << 12 | 3 << 28);
+    a.buffer("buffer_load_format_x", 15, 2, 16, Null, 0, false, true);
+    vsharp(&mut a, 20, 12, 50, identity | 74 << 12 | 1 << 28);
+    a.buffer("buffer_load_format_xyz", 16, 0, 20, Null, 0, true, false);
+    vsharp(&mut a, 24, 0, 1016, 4 | 4 << 3 | 1 << 9 | 13 << 12 | 3 << 28);
+    a.buffer("buffer_load_format_xyzw", 19, 1, 24, Null, 0, false, true);
+    vsharp(&mut a, 28, 6, 100, identity | 27 << 12 | 1 << 28);
+    a.buffer("buffer_load_format_xy", 23, 0, 28, Null, 0, true, false);
+    vsharp(&mut a, 32, 10, 90, identity | 69 << 12 | 1 << 28);
+    a.buffer("buffer_load_format_xyzw", 25, 0, 32, Null, 2, true, false);
+    let code = a.finish();
+    let dump: Vec<Operand> = (8..29).map(v).collect();
+    for wave in [Wave::W32, Wave::W64] {
+        out.push(case(format!("formats-picked-{}", if wave == Wave::W64 { 64 } else { 32 }), wave, code.clone(), dump.clone()));
+    }
+    out
 }
 
 /// Scalar loads offset by lane masks a compare wrote: the whole 64-lane mask is data, so the wave runs in pairs.
