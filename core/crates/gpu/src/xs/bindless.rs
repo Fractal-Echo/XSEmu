@@ -190,6 +190,68 @@ impl Directory {
     }
 }
 
+/// Title memory ranges packed page by page into one host buffer in address order: an address keeps
+/// its offset in its page, and ranges that share a page share its host page. What the dispatch
+/// runner maps through the directory.
+#[derive(Debug, Default)]
+pub struct Packed {
+    /// Title page number -> its page in the host buffer.
+    pages: BTreeMap<u64, u64>,
+}
+
+impl Packed {
+    /// The pages `(address, bytes)` ranges touch; an error past the 47-bit address space or past
+    /// the 4 GiB one raw view reaches.
+    pub fn new(ranges: impl IntoIterator<Item = (u64, u64)>) -> Result<Packed, String> {
+        let limit = (TOP_ENTRIES as u64) << TOP_SHIFT;
+        let mut pages = BTreeMap::new();
+        for (address, bytes) in ranges.into_iter().filter(|r| r.1 > 0) {
+            let end = address.checked_add(bytes).filter(|&end| end <= limit);
+            let end = end.ok_or_else(|| format!("title memory at {address:#x} (+{bytes:#x}) passes the 47-bit address space"))?;
+            pages.extend((address >> PAGE_SHIFT..=(end - 1) >> PAGE_SHIFT).map(|p| (p, 0)));
+        }
+        if pages.len() as u64 > 1 << (32 - PAGE_SHIFT) {
+            return Err(format!("title memory touches {} pages, more than the 4 GiB one view reaches", pages.len()));
+        }
+        for (i, host) in pages.values_mut().enumerate() {
+            *host = i as u64;
+        }
+        Ok(Packed { pages })
+    }
+
+    /// The host buffer's size.
+    pub fn bytes(&self) -> u64 {
+        (self.pages.len() as u64) << PAGE_SHIFT
+    }
+
+    /// `[address, address + bytes)` cut at its pages: (host offset, offset in the range, length).
+    /// Empty unless every page was packed.
+    pub fn pieces(&self, address: u64, bytes: u64) -> Vec<(u64, u64, u64)> {
+        let mut out = Vec::new();
+        let mut at = address;
+        while at < address + bytes {
+            let Some(host) = self.pages.get(&(at >> PAGE_SHIFT)) else { return Vec::new() };
+            let in_page = at & ((1 << PAGE_SHIFT) - 1);
+            let len = ((1 << PAGE_SHIFT) - in_page).min(address + bytes - at);
+            out.push(((host << PAGE_SHIFT) + in_page, at - address, len));
+            at += len;
+        }
+        out
+    }
+
+    /// A directory with every packed page mapped to the views `srv` and `uav` of the host buffer,
+    /// and a block for each 4 GiB region the pages touch.
+    pub fn directory(&self, srv: u32, uav: u32) -> Directory {
+        let regions: BTreeSet<u64> = self.pages.keys().map(|p| p >> (TOP_SHIFT - PAGE_SHIFT)).collect();
+        let mut d = Directory::new(regions.len());
+        for (&page, &host) in &self.pages {
+            let mapped = d.map(page << PAGE_SHIFT, 1 << PAGE_SHIFT, srv, uav, (host << PAGE_SHIFT) as u32);
+            assert!(mapped, "a block for every region");
+        }
+        d
+    }
+}
+
 /// Live resources by title address, overlaps and all (titles alias placed resources): which
 /// buffer holds an address, and which texture starts at one. The newest wins where several do.
 #[derive(Debug, Default)]
@@ -436,6 +498,26 @@ mod tests {
         assert_eq!(d.lookup(start), Entry::UNMAPPED);
         assert!(d.map(0x7_0000_0000, 0x1_0000, 1, NONE, 0), "the freed block is reused");
         assert_eq!(d.blocks.len(), 2);
+    }
+
+    #[test]
+    fn packed_ranges_share_pages_and_keep_their_offsets_across_4_gib() {
+        let a = 0x1_ffff_fff0;
+        let p = Packed::new([(a, 0x80), (a + 0x80, 0x80), (0x1000, 4), (0x5_0000, 0)]).unwrap();
+        assert_eq!(p.bytes(), 3 << PAGE_SHIFT, "the page at 0, the last below 8 GiB and the first above; nothing for an empty range");
+        assert_eq!(p.pieces(0x1000, 4), vec![(0x1000, 0, 4)]);
+        assert_eq!(p.pieces(a, 0x80), vec![(0x1_fff0, 0, 0x10), (0x2_0000, 0x10, 0x70)]);
+        assert_eq!(p.pieces(a + 0x80, 0x80), vec![(0x2_0070, 0, 0x80)], "the adjacent range on the same host page");
+        assert!(p.pieces(0x5_0000, 4).is_empty());
+        let d = p.directory(3, 4);
+        assert_eq!(d.blocks.len(), 3, "a block per 4 GiB region touched");
+        assert_eq!(d.lookup(a), Entry { srv: 3, uav: 4, offset: 0x1_0000, reserved: 0 });
+        assert_eq!(d.lookup(a + 0x10).offset, 0x2_0000);
+        assert_eq!(d.lookup(0x1234), Entry { srv: 3, uav: 4, offset: 0, reserved: 0 });
+        assert_eq!(d.lookup(0x1_0000), Entry::UNMAPPED);
+        assert!(Packed::new([(0x7fff_ffff_fff0, 0x10)]).is_ok());
+        assert!(Packed::new([(0x7fff_ffff_fff0, 0x11)]).is_err());
+        assert!(Packed::new([(0, (1 << 32) + 1)]).is_err());
     }
 
     #[test]
