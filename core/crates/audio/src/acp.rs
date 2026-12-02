@@ -147,11 +147,13 @@ fn execute(p: &Pending, q: &mut Queues) -> Result<(), (i32, u32)> {
             let (index, mask, data) = (word(p, 0), word(p, 1), word(p, 2));
             let target = xma_context(index)?;
             let source = read_words::<{ xma::WORDS }>(data).ok_or((E_INVALIDARG, index))?;
-            for (bit, field) in xma::UPDATES {
-                if mask & bit != 0 {
-                    target.set_field(field, field.get(&source));
+            voices::updating(index, || {
+                for (bit, field) in xma::UPDATES {
+                    if mask & bit != 0 {
+                        target.set_field(field, field.get(&source));
+                    }
                 }
-            }
+            });
         }
         UpdateXmaReadBuffer => {
             let (index, buffer, size, change_size, change_address, address) =
@@ -162,12 +164,14 @@ fn execute(p: &Pending, q: &mut Queues) -> Result<(), (i32, u32)> {
                 1 => (xma::SIZE_READ1, xma::PTR_READ1),
                 _ => return Err((E_INVALIDARG, index)),
             };
-            if change_size != 0 {
-                target.set_field(size_field, size);
-            }
-            if change_address != 0 {
-                target.set_field(ptr_field, address);
-            }
+            voices::updating(index, || {
+                if change_size != 0 {
+                    target.set_field(size_field, size);
+                }
+                if change_address != 0 {
+                    target.set_field(ptr_field, address);
+                }
+            });
         }
         IncrementXmaWriteBufferOffsetRead => {
             let (index, increment) = (word(p, 0), word(p, 1));
@@ -228,12 +232,14 @@ fn update_xma_entries(count: u32, entries: u32, index_count: u32, indices: u32) 
         let at = entries.checked_add(pick * xma::ENTRY_BYTES as u32).ok_or((E_INVALIDARG, pick))?;
         let e = read_words::<5>(at).ok_or((E_INVALIDARG, at))?;
         let target = xma_context(e[0])?;
-        target.set_field(xma::PTR_READ0, e[1]);
-        target.set_field(xma::PTR_READ1, e[2]);
-        target.set_field(xma::SIZE_READ0, e[3] & 0xffff);
-        target.set_field(xma::SIZE_READ1, e[3] >> 16);
-        target.set_field(xma::WRITE_BUFFER_OFFSET_READ, e[4] & 0xffff);
-        target.set_field(xma::VALID_BUFFER, target.field(xma::VALID_BUFFER) | (e[4] >> 16));
+        voices::updating(e[0], || {
+            target.set_field(xma::PTR_READ0, e[1]);
+            target.set_field(xma::PTR_READ1, e[2]);
+            target.set_field(xma::SIZE_READ0, e[3] & 0xffff);
+            target.set_field(xma::SIZE_READ1, e[3] >> 16);
+            target.set_field(xma::WRITE_BUFFER_OFFSET_READ, e[4] & 0xffff);
+            target.set_field(xma::VALID_BUFFER, target.field(xma::VALID_BUFFER) | (e[4] >> 16));
+        });
     }
     Ok(())
 }

@@ -115,15 +115,17 @@ pub fn enable(index: u32) {
         return;
     };
     let _scope = owner_scope(Owner::Audio);
+    let mut voice = lock(&VOICES[index as usize]);
     c.set_field(f::ERROR_STATUS, 0);
     c.set_field(f::ERROR_SET, 0);
     let decoder = resume_carry(c);
-    *lock(&VOICES[index as usize]) = Some(Voice {
+    *voice = Some(Voice {
         decoder,
         pcm: VecDeque::new(),
         skip: c.field(f::NUM_SUBFRAMES_TO_SKIP) as usize * xma::SUBFRAME_SAMPLES,
         ended: false,
     });
+    drop(voice);
     STATS.enabled.fetch_add(1, Ordering::Relaxed);
     wake();
 }
@@ -140,6 +142,13 @@ pub fn disable(index: u32) {
 /// Every context stops: the arrays are released.
 pub fn disable_all() {
     (0..CONTEXTS as u32).for_each(disable);
+}
+
+/// A change the ACP makes to context `index`, such as a refill, made while its voice isn't
+/// decoding: both write the same words.
+pub fn updating<R>(index: u32, change: impl FnOnce() -> R) -> R {
+    let _voice = VOICES.get(index as usize).map(lock);
+    change()
 }
 
 /// `INCREMENT_XMA_WRITE_BUFFER_OFFSET_READ`: the title took `blocks` blocks, which frees room.
@@ -225,11 +234,8 @@ fn decode(c: Context, voice: &mut Voice) -> bool {
         c.set_field(f::CURRENT_BUFFER, current);
         c.set_field(f::OFFSET_READ, 0);
     }
-    let (address, packets, valid_bit) = match current {
-        0 => (c.field(f::PTR_READ0), c.field(f::SIZE_READ0), f::VALID_BUFFER0),
-        _ => (c.field(f::PTR_READ1), c.field(f::SIZE_READ1), f::VALID_BUFFER1),
-    };
-    let Some(data) = bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+    let (data, mut valid_bit) = input(c, current);
+    let Some(data) = data else {
         c.set_field(valid_bit, 0);
         return true;
     };
@@ -237,10 +243,16 @@ fn decode(c: Context, voice: &mut Voice) -> bool {
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame(data, at) else {
+    let Some((frame, crossed)) = read_frame(c, current, data, at) else {
         c.set_field(valid_bit, 0);
         return true;
     };
+    if crossed {
+        // The frame went on into the other input, which is now the current one.
+        c.set_field(valid_bit, 0);
+        c.set_field(f::CURRENT_BUFFER, 1 - current);
+        valid_bit = input(c, 1 - current).1;
+    }
     let channels = channels(c);
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, rate(c)));
     let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
@@ -273,6 +285,41 @@ fn decode(c: Context, voice: &mut Voice) -> bool {
     }
     c.set_field(f::OFFSET_READ, next as u32);
     true
+}
+
+/// Input buffer `n`'s packets and its valid bit.
+fn input<'a>(c: Context, n: u32) -> (Option<&'a mut [u8]>, crate::abi::Field) {
+    let (address, packets, valid_bit) = match n {
+        0 => (c.field(f::PTR_READ0), c.field(f::SIZE_READ0), f::VALID_BUFFER0),
+        _ => (c.field(f::PTR_READ1), c.field(f::SIZE_READ1), f::VALID_BUFFER1),
+    };
+    (bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES), valid_bit)
+}
+
+/// The frame at bit `at` of the current input. One that runs past the input's end goes on in the
+/// other input when that one is valid, as the hardware reads it: then the frame's next start is a
+/// position in the other input, and the flag is set.
+fn read_frame(c: Context, current: u32, data: &[u8], at: usize) -> Option<(xma::Frame, bool)> {
+    if let Some(frame) = xma::read_frame(data, at) {
+        return Some((frame, false));
+    }
+    if c.field(f::VALID_BUFFER) & (1 << (1 - current)) == 0 {
+        return None;
+    }
+    let other = input(c, 1 - current).0?;
+    let packet_bits = xma::PACKET_BYTES * 8;
+    let first = at / packet_bits;
+    let tail = data.get(first * xma::PACKET_BYTES..)?;
+    let mut joined = Vec::with_capacity(tail.len() + other.len());
+    joined.extend_from_slice(tail);
+    // The current input's last packet goes straight on to the other input's first.
+    joined[tail.len().checked_sub(xma::PACKET_BYTES - 3)?] = 0;
+    joined.extend_from_slice(other);
+    let tail_bits = tail.len() * 8;
+    let mut frame = xma::read_frame(&joined, at - first * packet_bits)?;
+    frame.start = at;
+    frame.next = frame.next.and_then(|n| n.checked_sub(tail_bits));
+    Some((frame, true))
 }
 
 /// One pass over the enabled voices.
@@ -393,6 +440,63 @@ mod tests {
         assert!(resume_carry(c).is_none(), "a carry is gone on from once");
     }
 
+    /// Every sample the voice decodes, taking its ring's blocks as a title takes them, until its
+    /// input runs out.
+    fn play(c: Context, index: u32, ring: *mut u8) -> Vec<i16> {
+        let blocks = c.field(f::SIZE_WRITE);
+        let mut pcm = Vec::new();
+        let mut read = 0;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < deadline, "timed out with {} samples", pcm.len());
+            let write = c.field(f::OFFSET_WRITE);
+            let full = c.field(f::VALID_WRITE) == 0;
+            let ready = if full { blocks } else { (write + blocks - read) % blocks };
+            for i in 0..ready {
+                let block = (read + i) % blocks;
+                // SAFETY: inside the ring.
+                let bytes = unsafe { std::slice::from_raw_parts(ring.add(block as usize * BLOCK_BYTES), BLOCK_BYTES) };
+                pcm.extend(bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)));
+            }
+            if ready > 0 {
+                read = (read + ready) % blocks;
+                advance_read(c, index, ready);
+            } else if c.field(f::ERROR_STATUS) == READ_BUFFER_INVALID {
+                break;
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        disable(index);
+        pcm
+    }
+
+    #[test]
+    fn a_frame_split_between_the_two_inputs_is_decoded_whole() {
+        let mut noise = xma::tests::Noise(0x2545_f491_4f6c_dd1d);
+        let (data, _) = xma::tests::noise_stream(&mut noise, 6, 4);
+        // A packet that starts with the rest of a frame begun in the one before.
+        let split = (1..6).find(|&k| xma::packet(&data, k).unwrap().first_frame_bit != 0).unwrap();
+        let (c, ring) = set_up(0, &data, 16);
+        c.set_field(f::PTR_OVERLAP_ADD, 0);
+        enable(0);
+        let whole = play(c, 0, ring);
+
+        let (c, ring) = set_up(1, &data[..split * xma::PACKET_BYTES], 16);
+        let rest = &data[split * xma::PACKET_BYTES..];
+        let (second, second_apu) = heap::heap().unwrap().alloc(rest.len() as u32, 2048, ALLOC_CACHED).unwrap();
+        // SAFETY: a block of this many bytes.
+        unsafe { std::ptr::copy_nonoverlapping(rest.as_ptr(), second, rest.len()) };
+        c.set_field(f::PTR_READ1, second_apu);
+        c.set_field(f::SIZE_READ1, (rest.len() / xma::PACKET_BYTES) as u32);
+        c.set_field(f::VALID_BUFFER, 3);
+        c.set_field(f::PTR_OVERLAP_ADD, 0);
+        enable(1);
+        let split = play(c, 1, ring);
+        assert!(whole.len() > 4 * xma::FRAME_SAMPLES);
+        assert!(whole == split, "{} samples whole, {} split", whole.len(), split.len());
+    }
+
     /// A voice's ring, taken block by block as a title takes it, against a reference decoder's
     /// 16-bit PCM of the same stream: `XSEMU_XMA_REFERENCE=<dir>` with `mono.xmadata` and
     /// `mono.ref` (made outside the repository).
@@ -407,30 +511,7 @@ mod tests {
         let (c, ring) = set_up(3, &data, BLOCKS);
         c.set_field(f::PTR_OVERLAP_ADD, 0);
         enable(3);
-        let mut pcm = Vec::new();
-        let mut read = 0;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            assert!(Instant::now() < deadline, "timed out with {} samples", pcm.len());
-            let write = c.field(f::OFFSET_WRITE);
-            let full = c.field(f::VALID_WRITE) == 0;
-            let ready = if full { BLOCKS } else { (write + BLOCKS - read) % BLOCKS };
-            for i in 0..ready {
-                let block = (read + i) % BLOCKS;
-                // SAFETY: inside the ring.
-                let bytes = unsafe { std::slice::from_raw_parts(ring.add(block as usize * BLOCK_BYTES), BLOCK_BYTES) };
-                pcm.extend(bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)));
-            }
-            if ready > 0 {
-                read = (read + ready) % BLOCKS;
-                advance_read(c, 3, ready);
-            } else if c.field(f::ERROR_STATUS) == READ_BUFFER_INVALID {
-                break;
-            } else {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-        disable(3);
+        let pcm = play(c, 3, ring);
         let best = (0..2048)
             .map(|d| {
                 let n = reference.len().min(pcm.len().saturating_sub(d));
