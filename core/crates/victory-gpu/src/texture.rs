@@ -2301,6 +2301,18 @@ impl Staging {
     /// Lets go of the bytes if they may go ([`bytes_go`]); their size if
     /// they went. Lists that hold them keep them until they are reset, so
     /// this is asked again at the next sweep.
+    ///
+    /// What goes is retired (`crate::host::retire`), not dropped: the piece
+    /// goes back to the pool once every submission begun or queued by now
+    /// has finished, and the bury lag after that. Every copy that reads the
+    /// bytes is already accounted for (a list holds them until its reset,
+    /// which comes after its submission ran; a prelude's copy pins its
+    /// submission's number, given when it is prepared, before it is sent
+    /// ahead with `VICTORY_RELAY`; an upload ahead holds them through its
+    /// fence wait), as it was for the staging buffers let go when idle,
+    /// which go back at once. These go much sooner after their last copy
+    /// and in far greater numbers, so they take the road other objects the
+    /// host lets go while submissions are in the air take.
     fn let_go_bytes(&self, finished: u64) -> Option<u64> {
         use std::sync::atomic::Ordering::Relaxed;
         let mut held = match self.held.try_lock() {
@@ -2320,7 +2332,11 @@ impl Staging {
         );
         let gone = if go { held.take() } else { None };
         drop(held);
-        gone.map(|b| b.len)
+        gone.map(|bytes| {
+            let len = bytes.len;
+            crate::host::retire(bytes);
+            len
+        })
     }
 
     /// The title memory the texture is read from: address and bytes.
