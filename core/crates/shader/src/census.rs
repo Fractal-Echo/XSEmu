@@ -6,6 +6,7 @@ use std::fmt::{self, Write as _};
 use std::hash::{DefaultHasher, Hasher};
 
 use crate::container::{Dxbc, Shader, StageIo};
+use crate::isa::{DecodeError, Decoder};
 
 #[derive(Clone, Debug, Default)]
 pub struct Census {
@@ -25,6 +26,13 @@ pub struct Census {
     /// Pixel programs whose exports carry patches, and how many render targets they patch.
     pub export_patches: BTreeMap<usize, u64>,
     pub native_dwords: u64,
+    /// Instructions of each operation, and the programs that use it.
+    pub ops: BTreeMap<&'static str, (u64, u64)>,
+    /// Words that didn't decode, by encoding and opcode (or why), in instructions and programs.
+    pub undecoded: BTreeMap<String, (u64, u64)>,
+    /// Native programs whose every word decoded.
+    pub decoded_programs: u64,
+    pub native_programs: u64,
     seen: HashSet<u64>,
 }
 
@@ -67,10 +75,47 @@ impl Census {
         for n in &shader.native {
             *self.programs.entry(format!("{} w{}", n.stage.label(), n.wave.lanes())).or_default() += 1;
             self.native_dwords += n.code.len() as u64;
+            self.native_programs += 1;
+            self.decode(&n.code);
             if let StageIo::Ps { patches, .. } = &n.io {
                 *self.export_patches.entry(patches.len()).or_default() += 1;
             }
         }
+    }
+}
+
+impl Census {
+    fn decode(&mut self, code: &[u32]) {
+        let mut ops: BTreeMap<&'static str, u64> = BTreeMap::new();
+        let mut bad: BTreeMap<String, u64> = BTreeMap::new();
+        for (_, r) in Decoder::new(code) {
+            match r {
+                Ok(i) => *ops.entry(i.op.name()).or_default() += 1,
+                Err(e) => *bad.entry(undecoded_key(e)).or_default() += 1,
+            }
+        }
+        if bad.is_empty() {
+            self.decoded_programs += 1;
+        }
+        for (op, n) in ops {
+            let e = self.ops.entry(op).or_default();
+            e.0 += n;
+            e.1 += 1;
+        }
+        for (k, n) in bad {
+            let e = self.undecoded.entry(k).or_default();
+            e.0 += n;
+            e.1 += 1;
+        }
+    }
+}
+
+fn undecoded_key(e: DecodeError) -> String {
+    match e {
+        DecodeError::Unknown(f, code) => format!("{} {code:#x}", f.label()),
+        DecodeError::Invalid(f, what) => format!("{} {what}", f.label()),
+        DecodeError::Encoding(top) => format!("encoding {top:#04x}"),
+        DecodeError::Truncated => "truncated".into(),
     }
 }
 
@@ -114,6 +159,18 @@ impl fmt::Display for Census {
         line(&mut out, "pixel programs by patched render targets", self.export_patches.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
         line(&mut out, "failed", self.failed.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
         writeln!(out, "native code {} KiB", self.native_dwords * 4 / 1024)?;
+        writeln!(out, "decoded: {} of {} native programs entirely", self.decoded_programs, self.native_programs)?;
+        let mut bad: Vec<_> = self.undecoded.iter().collect();
+        bad.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        for (k, (n, p)) in bad {
+            writeln!(out, "  undecoded {k}: {n} words in {p} programs")?;
+        }
+        let mut ops: Vec<_> = self.ops.iter().collect();
+        ops.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        writeln!(out, "operations {} (instructions, programs):", ops.len())?;
+        for (op, (n, p)) in ops {
+            writeln!(out, "  {op} {n} {p}")?;
+        }
         f.write_str(&out)
     }
 }
@@ -132,8 +189,8 @@ mod tests {
 
     #[test]
     fn a_scan_finds_containers_between_other_bytes_and_counts_each_once() {
-        let a = native_container(&[1, 2]);
-        let b = native_container(&[3]);
+        let a = native_container(&[0xBF81_0000]);
+        let b = native_container(&[0xC000_0000]);
         let pc = build::dxbc(&[(b"DXIL", &program::build::part(0, (6, 0), &program::build::bitcode(400), &[]))]);
         let mut file = b"header DXBC but not a container ".to_vec();
         for c in [&a, &b, &a, &pc] {
@@ -148,7 +205,10 @@ mod tests {
         assert_eq!(census.programs.get("cs w64"), Some(&2));
         assert_eq!(census.index_kinds.get(&0x0d), Some(&2));
         assert_eq!(census.bitcode.get("stub"), Some(&2));
-        assert_eq!(census.native_dwords, 3);
+        assert_eq!(census.native_dwords, 2);
+        assert_eq!((census.native_programs, census.decoded_programs), (2, 1));
+        assert_eq!(census.ops.get("s_endpgm"), Some(&(1, 1)));
+        assert_eq!(census.undecoded.get("encoding 0x30"), Some(&(1, 1)));
         let text = census.to_string();
         assert!(text.starts_with("containers 3 (1 duplicates), parsed 3, failed 0"), "{text}");
     }
