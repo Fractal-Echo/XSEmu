@@ -84,7 +84,9 @@ struct Reservation {
     /// The console protection it was reserved with.
     protect: u32,
     class: Class,
-    committed: Charge,
+    /// What its committed pages are charged; `None` for an internal heap, whose blocks are
+    /// charged one by one.
+    committed: Option<Charge>,
 }
 
 static RESERVATIONS: Mutex<BTreeMap<u64, Reservation>> = Mutex::new(BTreeMap::new());
@@ -134,7 +136,8 @@ fn recount(base: u64) {
         all.remove(&base);
         return;
     }
-    r.committed.resize(committed(base, r.len));
+    let Some(charge) = &mut r.committed else { return };
+    charge.resize(committed(base, r.len));
     let used = title_used();
     PEAK.fetch_max(used, Ordering::Relaxed);
 }
@@ -174,10 +177,12 @@ fn reserve(base: u64, len: u64, kind: u32, protect: u32, align: u64, highest: Op
 /// `XMemVirtualAlloc`: `VirtualAlloc` with console page sizes, `XMemFlags` and console
 /// protections.
 extern "system" fn xmem_virtual_alloc(base: *mut c_void, size: usize, allocation_type: u32, xmem_flags: u64, protect: u32) -> *mut c_void {
-    virtual_alloc(base as u64, size as u64, allocation_type, xmem_flags, protect, 0) as *mut c_void
+    virtual_alloc(base as u64, size as u64, allocation_type, xmem_flags, protect, 0, None) as *mut c_void
 }
 
-fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, protect: u32, align: u64) -> u64 {
+/// `XMemVirtualAlloc`, with the default allocator's own alignment and address limit on top of
+/// what the flags ask.
+fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, protect: u32, align: u64, below: Option<u64>) -> u64 {
     let (Some(flags), Some(split)) = (XFlags::parse(xmem_flags), ConsoleProtect::parse(protect)) else {
         return fail(ERROR_INVALID_PARAMETER, 0);
     };
@@ -187,9 +192,13 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
     if flags.mappable {
         return fail(ERROR_NOT_SUPPORTED, 0);
     }
-    let (pages, kind) = PageSize::split(allocation_type);
+    let (pages, mut kind) = PageSize::split(allocation_type);
     if kind & (MEM_RESERVE.0 | MEM_COMMIT.0) == 0 || size == 0 {
         return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    // A commit with no base reserves too, as `VirtualAlloc` does.
+    if base == 0 {
+        kind |= MEM_RESERVE.0;
     }
     if kind & MEM_RESERVE.0 == 0 {
         let page = pages.bytes();
@@ -202,15 +211,23 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
         }
         return at;
     }
-    let granule = pages.bytes().max(0x1_0000);
-    let len = round_up(size, pages.bytes().max(0x1000));
+    let align = align.max(pages.bytes()).max(if flags.align_2mb { 0x20_0000 } else { 0 });
+    let granule = align.max(0x1_0000);
     let start = base / granule * granule;
-    let at = reserve(start, len, kind, split.host, align.max(pages.bytes()), flags.highest);
+    let len = round_up(base + size, pages.bytes().max(0x1000)) - start;
+    let highest = match (flags.highest, below) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    if base != 0 && highest.is_some_and(|h| start + len - 1 > h) {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let at = reserve(start, len, kind, split.host, align, highest);
     if at == 0 {
         return 0;
     }
     let owner = if split.gpu || flags.graphics { Owner::TitleGraphics } else { Owner::TitleHeap };
-    let reservation = Reservation { len, flags, pages, protect, class: split.class, committed: charge(owner, Domain::Ram, 0) };
+    let reservation = Reservation { len, flags, pages, protect, class: split.class, committed: Some(charge(owner, Domain::Ram, 0)) };
     reservations().insert(at, reservation);
     recount(at);
     at
@@ -281,7 +298,7 @@ extern "system" fn xmem_virtual_query(process: isize, address: *const c_void, ou
         let r = &all[&base];
         info.allocation_protect = r.protect;
         if m.State == MEM_COMMIT {
-            info.protect = r.protect;
+            info.protect = current_protect(r.protect, m.Protect.0);
         }
         info.state |= r.pages.allocation_type();
         info.xmem_flags = r.flags.raw;
@@ -290,6 +307,15 @@ extern "system" fn xmem_virtual_query(process: isize, address: *const c_void, ou
     // SAFETY: the title's out-parameter.
     unsafe { out.write(info) };
     1
+}
+
+/// The console protection of committed pages: the host's current CPU protection (the title may
+/// have changed it, or a guard page may have fired), with the console's own bits (cache mode and
+/// GPU access) from the reservation. Graphics memory reserved with no CPU access keeps none.
+fn current_protect(reserved: u32, host: u32) -> u32 {
+    const HOST: u32 = 0x1ff;
+    let cpu = if reserved & 0xff == 0 { 0 } else { host & HOST };
+    cpu | (reserved & !HOST)
 }
 
 type AllocRoutine = unsafe extern "system" fn(usize, u64) -> *mut c_void;
@@ -341,14 +367,41 @@ extern "system" fn xmem_free(address: *mut c_void, attributes: u64) {
     }
 }
 
-/// The internal heap for each memory type, so each type's pages hold that type only.
-fn pool(memory_type: MemoryType) -> Option<HANDLE> {
+/// The address space each memory type's internal heap reserves.
+const POOL_SIZE: u64 = 1 << 30;
+
+/// The internal heap for each memory type, so each type's pages hold that type only. Each is one
+/// fixed-size range the host reserves up front, registered like an xmem reservation of its type,
+/// so a query on a small block reports what a large one of the same type does. Its blocks are
+/// charged as they are given, not by the pages the heap commits.
+fn pool(a: &Attributes) -> Option<HANDLE> {
     static POOLS: [OnceLock<usize>; 13] = [const { OnceLock::new() }; 13];
-    let heap = *POOLS[memory_type as usize].get_or_init(|| {
-        // SAFETY: a growable private heap, kept for the life of the process.
-        unsafe { HeapCreate(HEAP_FLAGS(0), 0, 0) }.map_or(0, |h| h.0 as usize)
+    let heap = *POOLS[a.memory_type as usize].get_or_init(|| {
+        // SAFETY: a fixed-size private heap, kept for the life of the process.
+        let Ok(heap) = (unsafe { HeapCreate(HEAP_FLAGS(0), 0, POOL_SIZE as usize) }) else { return 0 };
+        let base = heap.0 as u64;
+        let (protect, flags) = (a.memory_type.protect(), a.xmem_flags());
+        let (Some(flags), Some(split)) = (XFlags::parse(flags), ConsoleProtect::parse(protect)) else { return base as usize };
+        let pages = a.pages();
+        let pooled = Reservation { len: extent(base), flags, pages, protect, class: split.class, committed: None };
+        reservations().insert(base, pooled);
+        base as usize
     });
     (heap != 0).then_some(HANDLE(heap as *mut c_void))
+}
+
+/// The length of the host allocation that starts at `base`.
+fn extent(base: u64) -> u64 {
+    let mut at = base;
+    loop {
+        let mut m = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: queries this process's own address space into `m`.
+        let found = unsafe { VirtualQuery(Some(at as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+        if !found || m.AllocationBase as u64 != base || m.State.0 == MEM_FREE {
+            return at - base;
+        }
+        at = m.BaseAddress as u64 + m.RegionSize as u64;
+    }
 }
 
 fn owner(memory_type: MemoryType) -> Owner {
@@ -397,7 +450,7 @@ extern "system" fn xmem_alloc_default(size: usize, attributes: u64) -> *mut c_vo
             let Ok(heap) = (unsafe { GetProcessHeap() }) else { return std::ptr::null_mut() };
             heap_alloc(heap, size, 16, Owner::TitleHeap)
         }
-        Route::Pooled => match pool(a.memory_type) {
+        Route::Pooled => match pool(&a) {
             Some(heap) => heap_alloc(heap, size, a.alignment_bytes(), owner(a.memory_type)),
             None => std::ptr::null_mut(),
         },
@@ -405,7 +458,8 @@ extern "system" fn xmem_alloc_default(size: usize, attributes: u64) -> *mut c_vo
             let pages = a.pages();
             let align = if a.alignment > 16 { 0x20_0000 } else { 0 };
             let kind = MEM_RESERVE.0 | MEM_COMMIT.0 | pages.allocation_type();
-            virtual_alloc(0, round_up(size, pages.bytes()), kind, a.xmem_flags(), a.memory_type.protect(), align) as *mut c_void
+            let below = a.address_32bit.then_some(0xffff_ffff);
+            virtual_alloc(0, round_up(size, pages.bytes()), kind, a.xmem_flags(), a.memory_type.protect(), align, below) as *mut c_void
         }
     }
 }
@@ -423,7 +477,7 @@ extern "system" fn xmem_free_default(address: *mut c_void, attributes: u64) {
     let heap = match a.route(0) {
         // SAFETY: the process heap, the title's Win32 heap.
         Route::Heap => unsafe { GetProcessHeap() }.ok(),
-        Route::Pooled => pool(a.memory_type),
+        Route::Pooled => pool(&a),
         Route::Direct => None,
     };
     if let Some(heap) = heap {
@@ -470,7 +524,7 @@ extern "system" fn xmem_get_working_set_statistics(_flags: u32, out: *mut Workin
     let given = GIVEN.load(Ordering::Relaxed);
     let graphics = LEDGER.bytes(Owner::TitleGraphics, Domain::Ram).max(0) as u64;
     let stats = WorkingSet {
-        game_limit: TITLE_MEMORY - given,
+        game_limit: TITLE_MEMORY.saturating_sub(given),
         game_used: used,
         gpu_optimal_limit: GPU_OPTIMAL.saturating_sub(given),
         gpu_optimal_used: graphics,
@@ -497,12 +551,17 @@ extern "system" fn xmem_transfer_memory(kind: u32, size: usize) -> i32 {
         return fail(if kind <= 2 { ERROR_NOT_ENOUGH_MEMORY } else { ERROR_INVALID_PARAMETER }, 0);
     }
     let size = round_up(size as u64, 2 * MIB);
-    let given = GIVEN.load(Ordering::Relaxed);
-    if title_used() + given + size > TITLE_MEMORY {
-        return fail(ERROR_NOT_ENOUGH_MEMORY, 0);
+    let used = title_used();
+    let mut given = GIVEN.load(Ordering::Acquire);
+    loop {
+        if used + given + size > TITLE_MEMORY {
+            return fail(ERROR_NOT_ENOUGH_MEMORY, 0);
+        }
+        match GIVEN.compare_exchange_weak(given, given + size, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return 1,
+            Err(now) => given = now,
+        }
     }
-    GIVEN.fetch_add(size, Ordering::Relaxed);
-    1
 }
 
 #[cfg(test)]
@@ -562,6 +621,60 @@ mod tests {
             as u64;
         assert!(low != 0 && low + 0x1_0000 <= 1 << 32, "below 4 GB: {low:#x}");
         assert_eq!(virtual_free(low as *mut c_void, 0, MEM_RELEASE.0), 1);
+    }
+
+    #[test]
+    fn reservations_cover_what_was_asked_where_and_how_it_was_asked() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let both = MEM_RESERVE.0 | MEM_COMMIT.0;
+        // A fixed base past a 64 KiB boundary: the reservation starts at the boundary and still
+        // reaches the end of what was asked.
+        let free = xmem_virtual_alloc(std::ptr::null_mut(), 0x2_0000, MEM_RESERVE.0, XMEM_CPU, RW) as u64;
+        assert_eq!(virtual_free(free as *mut c_void, 0, MEM_RELEASE.0), 1);
+        let at = xmem_virtual_alloc((free + 0xf000) as *mut c_void, 0x2000, both, XMEM_CPU, RW) as u64;
+        assert_eq!(at, free);
+        // SAFETY: committed read-write above, up to free + 0x11000.
+        unsafe { ((free + 0x1_0ff8) as *mut u64).write(1) };
+        assert_eq!(virtual_free(at as *mut c_void, 0, MEM_RELEASE.0), 1);
+
+        let aligned =
+            xmem_virtual_alloc(std::ptr::null_mut(), 0x1_0000, MEM_RESERVE.0 | MEM_64K_PAGES, XMEM_GRAPHICS | 0x40, RW | GPU_RW) as u64;
+        assert!(aligned != 0 && aligned.is_multiple_of(0x20_0000), "XMEM_2MB_ALIGN: {aligned:#x}");
+        assert_eq!(virtual_free(aligned as *mut c_void, 0, MEM_RELEASE.0), 1);
+
+        let before = graphics_ram();
+        let commit_only =
+            xmem_virtual_alloc(std::ptr::null_mut(), 0x1_0000, MEM_COMMIT.0 | MEM_64K_PAGES, XMEM_GRAPHICS, RW | GPU_RW) as u64;
+        assert_ne!(commit_only, 0, "a commit with no base reserves too");
+        assert_eq!(query(commit_only).xmem_flags, XMEM_GRAPHICS);
+        assert!(graphics_ram() - before >= 0x1_0000, "and is charged");
+        assert_eq!(virtual_free(commit_only as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(graphics_ram(), before);
+
+        let none = xmem_virtual_alloc(std::ptr::null_mut(), 0x2_0000, MEM_RESERVE.0 | MEM_64K_PAGES, XMEM_GRAPHICS, 0x01 | GPU_RW) as u64;
+        assert_ne!(
+            xmem_virtual_alloc(none as *mut c_void, 0x1_0000, MEM_COMMIT.0 | MEM_64K_PAGES, XMEM_GRAPHICS, RW | GPU_RW),
+            std::ptr::null_mut()
+        );
+        assert_eq!(query(none).protect, RW | GPU_RW, "the protection it was committed with");
+        assert_eq!(query(none).allocation_protect, 0x01 | GPU_RW, "the one it was reserved with");
+        assert_eq!(virtual_free(none as *mut c_void, 0, MEM_RELEASE.0), 1);
+    }
+
+    #[test]
+    fn small_blocks_report_what_large_ones_of_their_type_do() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let write_combined = 1 << 29;
+        let small = xmem_alloc_default(40, write_combined) as u64;
+        assert_ne!(small, 0);
+        assert_eq!(query(small).xmem_flags, XMEM_GRAPHICS);
+        assert_eq!(class(small), Some(Class::WriteCombined));
+        xmem_free_default(small as *mut c_void, write_combined);
+
+        let below_4g = 1u64 << 33;
+        let cpu = xmem_alloc_default(64, below_4g) as u64;
+        assert!(cpu != 0 && cpu < 1 << 32, "a CPU block asked below 4 GB: {cpu:#x}");
+        xmem_free_default(cpu as *mut c_void, below_4g);
     }
 
     #[test]
