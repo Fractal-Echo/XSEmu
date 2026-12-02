@@ -4,6 +4,7 @@
 //! title expects its image), committed and protected page by page, with the committed bytes charged
 //! to an owner. The rest comes with Phase 4 of docs/core/ARCHITECTURE.md.
 
+pub mod console;
 mod protect;
 #[cfg(windows)]
 mod region;
