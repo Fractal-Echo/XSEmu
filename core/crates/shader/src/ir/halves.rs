@@ -121,6 +121,8 @@ fn sources(inst: &Inst) -> Vec<Operand> {
         Fields::Sop1 { src0, .. } => vec![*src0],
         Fields::Valu(v) => v.src.iter().flatten().copied().collect(),
         Fields::Smem(s) => s.soffset.into_iter().collect(),
+        Fields::Buf(b) => vec![b.soffset],
+        Fields::Flat(f) => f.saddr.into_iter().collect(),
         _ => Vec::new(),
     }
 }
@@ -395,6 +397,26 @@ mod tests {
         assert_eq!(uses(&[cmp(Operand::Sgpr(4)), load(Some(Operand::Sgpr(5)))]), BTreeSet::from([Cross::MaskData]));
         assert_eq!(uses(&[cmp(Operand::Sgpr(4)), load(Some(Operand::Sgpr(6)))]), BTreeSet::new());
         assert_eq!(uses(&[load(Some(Operand::ExecLo))]), BTreeSet::from([Cross::MaskData]));
+        let buffer = Inst {
+            op: Op::BufferLoadDword,
+            words: 2,
+            fields: Fields::Buf(crate::isa::Buf {
+                offset: 0,
+                offen: true,
+                idxen: false,
+                glc: false,
+                dlc: false,
+                slc: false,
+                tfe: false,
+                lds: false,
+                vaddr: 0,
+                vdata: 8,
+                srsrc: 0,
+                soffset: Operand::ExecHi,
+                format: None,
+            }),
+        };
+        assert_eq!(uses(&[buffer]), BTreeSet::from([Cross::MaskData]));
     }
 
     #[test]

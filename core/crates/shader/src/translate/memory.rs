@@ -48,9 +48,8 @@ pub(super) fn uses_memory(program: &crate::ir::Program) -> bool {
 /// The dwords an operation loads, for the loads this module takes.
 fn dwords(op: Op) -> Option<u32> {
     let name = op.name();
-    let rest = ["s_load_dword", "s_buffer_load_dword", "buffer_load_dword", "global_load_dword"]
-        .iter()
-        .find_map(|p| name.strip_prefix(p))?;
+    let rest =
+        ["s_load_dword", "s_buffer_load_dword", "buffer_load_dword", "global_load_dword"].iter().find_map(|p| name.strip_prefix(p))?;
     match rest {
         "" => Some(1),
         _ => rest.strip_prefix('x')?.parse().ok(),

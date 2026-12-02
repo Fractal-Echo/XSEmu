@@ -35,17 +35,9 @@ pub fn plain(op: Op) -> Option<Inst> {
             soffset: Operand::Sgpr(4),
             format: None,
         }),
-        Format::Global => Fields::Flat(Flat {
-            offset: 0,
-            dlc: false,
-            lds: false,
-            glc: false,
-            slc: false,
-            addr: 0,
-            data: 2,
-            saddr: None,
-            vdst: 8,
-        }),
+        Format::Global => {
+            Fields::Flat(Flat { offset: 0, dlc: false, lds: false, glc: false, slc: false, addr: 0, data: 2, saddr: None, vdst: 8 })
+        }
         _ => return None,
     };
     decode(&Inst { op, words: 0, fields }.encode(), 0).ok()
