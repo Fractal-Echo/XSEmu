@@ -69,7 +69,8 @@ def assemble(bundle: Path, dist: Path, vc_redist: Path | None) -> None:
         shutil.copy2(vc_redist, bin_dir / vc_redist.name)
 
 
-def build(version: str, tag: str, dist: Path, out: Path, vc_redist: Path | None, notes: Path | None) -> dict:
+def build(version: str, tag: str, dist: Path, out: Path, vc_redist: Path | None, notes: Path | None,
+          changes: Path | None = None) -> dict:
     if out.exists():
         shutil.rmtree(out)
     bundle = out / BUNDLE_DIR
@@ -92,11 +93,12 @@ def build(version: str, tag: str, dist: Path, out: Path, vc_redist: Path | None,
     }
     (out / MANIFEST_ASSET).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     if notes is not None:
-        notes.write_text(release_notes(manifest, vc_redist is not None), encoding="utf-8")
+        what_is_new = changes.read_text(encoding="utf-8").strip() if changes is not None else ""
+        notes.write_text(release_notes(manifest, vc_redist is not None, what_is_new), encoding="utf-8")
     return manifest
 
 
-def release_notes(manifest: dict, with_redist: bool) -> str:
+def release_notes(manifest: dict, with_redist: bool, what_is_new: str = "") -> str:
     launcher = manifest["launcher"]
     version = manifest["version"]
     install = [
@@ -117,6 +119,7 @@ def release_notes(manifest: dict, with_redist: bool) -> str:
         "",
         "The launcher, built from this tag by the release workflow.",
         "",
+        *([what_is_new, ""] if what_is_new else []),
         "## Install",
         "",
         *install,
@@ -147,8 +150,10 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--out", required=True, type=Path, help="where the assets are written")
     parser.add_argument("--vc-redist", type=Path, default=None, help="Microsoft's VC++ runtime installer")
     parser.add_argument("--notes", type=Path, default=None, help="write the release body here")
+    parser.add_argument("--changes", type=Path, default=None,
+                        help="what is new in this release (docs/releases/<tag>.md), put at the top of the body")
     args = parser.parse_args(argv)
-    manifest = build(args.version, args.tag, args.dist, args.out, args.vc_redist, args.notes)
+    manifest = build(args.version, args.tag, args.dist, args.out, args.vc_redist, args.notes, args.changes)
     entry = manifest["launcher"]
     print("%-48s %8d bytes  %s" % (entry["asset"], entry["size"], entry["sha256"]))
     print("%-48s %8d bytes" % (MANIFEST_ASSET, (args.out / MANIFEST_ASSET).stat().st_size))
