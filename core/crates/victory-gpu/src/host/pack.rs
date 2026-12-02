@@ -44,6 +44,21 @@
 //! made, before anything compares them, and a list zeroes its budget before
 //! each recording's first clamp.
 //!
+//! Why no list names a slot after it is given back, with the relay too
+//! (ZOR-753's device losses, checked 2026-12-02): a slot's owner is what
+//! the lists name it through. A copy's hashes are named only by our own
+//! lists of the submission that sends and compares it, recorded after the
+//! submission took its number (`STARTED`) and holding the copy until it
+//! has landed; a budget only by its own host list, which a submission takes
+//! from the title's list and keeps until it has landed, and which is let go
+//! only once what was recorded in it has run or was never sent. [`retire`] then keys the
+//! slot to the submissions begun and queued and waits [`bury_lag`] more,
+//! later than the pool of scratch buffers the budgets came from before. A
+//! buffer is let go only with every slot back. Nothing writes past a slot:
+//! the compare writes 16 bytes at each piece's number, and the pieces of a
+//! copy never pass [`crate::shadow::card_hash_bytes`] of its card side
+//! (`shadow`'s `small_pack_hash_slot_holds_every_piece_of_its_copy`).
+//!
 //! The work on the hot paths is what it was: a budget's address is read
 //! for every clamp, now a stored number; slots are taken and given back
 //! under a lock only when a copy first has shader writes declared and when
