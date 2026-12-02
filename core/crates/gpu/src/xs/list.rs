@@ -72,6 +72,7 @@ impl Recorder {
         let mut r = self.lock();
         let Some(mut segment) = r.current.take() else { return E_FAIL };
         if let Err(e) = segment.close() {
+            r.stream = None;
             return e.code().0;
         }
         match r.stream.take() {
@@ -122,7 +123,10 @@ impl Recorder {
                 let _ = r.stream.as_ref().expect("checked above").send(Arc::new(s));
             }
             Ok(None) => {}
-            Err(e) => eprintln!("xsemu-core: d3d12_xs: kickoff of a {} list failed: {e}", self.kind.label()),
+            Err(e) => {
+                r.stream = None;
+                eprintln!("xsemu-core: d3d12_xs: kickoff of a {} list failed, its queue moves on without the rest: {e}", self.kind.label());
+            }
         }
     }
 
