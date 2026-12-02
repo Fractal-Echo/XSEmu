@@ -4,9 +4,11 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::OnceLock;
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use super::com::{Com, downcast};
 use super::descriptors::{DSV, RTV, host_view};
@@ -253,16 +255,87 @@ unsafe extern "system" fn copy_resource_x(p: *mut Com<GraphicsList>, dst: *mut c
 
 /// `SyncTopOfPipeX`/`SyncBottomOfPipeX(list, sync, control, address, size)`: the console's
 /// explicit pipeline sync points, where later work waits for earlier work and its caches are
-/// flushed or invalidated over a range. The host has no partial form, so each is a full barrier
-/// between the work before and after it.
+/// written back or invalidated over a range. The host has no ranged form. With enhanced barriers,
+/// each is a global barrier from all work and every access before it to all work after it. Without
+/// them, it is the widest legacy pair: every UAV access, and an aliasing barrier over every placed
+/// resource.
 unsafe extern "system" fn sync_x(p: *mut Com<GraphicsList>, _sync: u32, _control: u32, _address: u64, _size: usize) {
-    let b = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }) },
-    };
-    // SAFETY: a barrier on every UAV access, naming no resource.
-    rec(p).record(|l| unsafe { l.ResourceBarrier(&[b]) });
+    rec(p).record(|l| {
+        if let Some(l7) = enhanced(l) {
+            let global = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: WRITES,
+                AccessAfter: D3D12_BARRIER_ACCESS(WRITES.0 | READS.0),
+            };
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
+            };
+            // SAFETY: one global barrier, alive for the call.
+            unsafe { l7.Barrier(&[group]) };
+            return;
+        }
+        let uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }),
+            },
+        };
+        let aliasing = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                    pResourceBefore: ManuallyDrop::new(None),
+                    pResourceAfter: ManuallyDrop::new(None),
+                }),
+            },
+        };
+        // SAFETY: barriers naming no resource.
+        unsafe { l.ResourceBarrier(&[uav, aliasing]) };
+    });
+}
+
+/// Every access that writes memory, and every one that reads it.
+const WRITES: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+    D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+        | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0
+        | D3D12_BARRIER_ACCESS_COPY_DEST.0
+        | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0,
+);
+const READS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+    D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+        | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+        | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+        | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+        | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+        | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0,
+);
+
+/// The list's enhanced-barrier interface, when the host's device supports enhanced barriers
+/// (asked once per process).
+fn enhanced(l: &ID3D12GraphicsCommandList) -> Option<ID3D12GraphicsCommandList7> {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    let supported = *SUPPORTED.get_or_init(|| {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a valid list and out pointer.
+        if unsafe { l.GetDevice(&mut device) }.is_err() {
+            return false;
+        }
+        // SAFETY: a valid device and the feature's own structure.
+        device.is_some_and(|d| {
+            unsafe { d.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut o).cast(), size_of_val(&o) as u32) }.is_ok()
+        }) && o.EnhancedBarriersSupported.as_bool()
+    });
+    if supported { l.cast().ok() } else { None }
 }
 
 fn query_heap<'a>(raw: *mut c_void) -> Option<&'a ID3D12QueryHeap> {

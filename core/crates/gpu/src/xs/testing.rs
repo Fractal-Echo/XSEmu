@@ -1594,7 +1594,7 @@ mod device_family {
     }
 
     #[test]
-    fn sync_points_are_barriers_between_the_work_around_them() {
+    fn sync_points_record_and_the_list_runs() {
         let Some(d) = title_device() else { return };
         let (src, dst) =
             (committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xac3), committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400));
