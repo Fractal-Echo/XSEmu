@@ -1,7 +1,8 @@
 //! Title memory, memory-addressed (`crate::binding`): a 64-bit title GPU address is looked up in the two-level
 //! directory, and the bytes are read from the raw view its page names. The directory's own views are bounds-checked
 //! (an out-of-range read of them gives 0), so only the read of title memory itself, which indexes the heap with the
-//! page's view, waits behind a branch on the page being mapped.
+//! page's view, waits behind a branch on the page being mapped. A page with a write view is read through it, never its
+//! read view: the dispatch may write it, so it stays in UNORDERED_ACCESS, where a read through an SRV is invalid.
 //!
 //! Scalar loads: `s_load_dword*` from an address in an SGPR pair, `s_buffer_load_dword*` from a V#'s range, each dword
 //! checked against it (bytes `num_records`, times the stride when it has one); a dword out of range, unmapped, or past
@@ -20,10 +21,11 @@ pub(super) struct Memory {
     blocks: Value,
 }
 
-/// A page's entry: whether it is mapped, its raw view and where the page starts in it.
+/// A page's entry: whether it is mapped, its raw read and write views and where the page starts in them.
 struct Page {
     mapped: Value,
     srv: Value,
+    uav: Value,
     offset: Value,
 }
 
@@ -105,12 +107,12 @@ impl Ctx<'_, '_> {
         let k = self.i32(directory::BLOCK_PAGES.trailing_zeros().into());
         let at = self.b.bin(BinOp::Shl, block, k);
         let at = self.b.bin(BinOp::Or, at, p);
-        let entry = self.raw_load(blocks, at, Some(zero), 0b0101);
-        let (srv, offset) = (self.b.extract_value(entry, 0), self.b.extract_value(entry, 2));
+        let entry = self.raw_load(blocks, at, Some(zero), 0b0111);
+        let (srv, uav, offset) = (self.b.extract_value(entry, 0), self.b.extract_value(entry, 1), self.b.extract_value(entry, 2));
         let has_view = self.b.cmp(Pred::INe, srv, none);
         let mapped = self.b.bin(BinOp::And, inside, has_block);
         let mapped = self.b.bin(BinOp::And, mapped, has_view);
-        Page { mapped, srv, offset }
+        Page { mapped, srv, uav, offset }
     }
 
     /// The dword at `address` (i64, dword-aligned) of title memory in `page`, or 0 where `read` is false or the page
@@ -121,13 +123,24 @@ impl Ctx<'_, '_> {
         let from = self.b.current();
         self.b.cond_br(ok, then, join);
         self.b.at(then);
-        let view = self.heap_view(page.srv, shape::RAW_BUFFER, false, 0, non_uniform);
         let low = self.b.cast(CastOp::Trunc, address, self.t.i32);
         let m = self.i32((directory::PAGE_BYTES - 1) as i64);
         let low = self.b.bin(BinOp::And, low, m);
         let at = self.b.bin(BinOp::Add, page.offset, low);
-        let v = self.raw_load(view, at, None, 1);
-        let v = self.b.extract_value(v, 0);
+        let none = self.i32(i64::from(directory::NONE));
+        let writable = self.b.cmp(Pred::INe, page.uav, none);
+        let (via_uav, via_srv, read) = (self.b.new_block(), self.b.new_block(), self.b.new_block());
+        self.b.cond_br(writable, via_uav, via_srv);
+        let mut values = Vec::new();
+        for (block, index, uav) in [(via_uav, page.uav, true), (via_srv, page.srv, false)] {
+            self.b.at(block);
+            let view = self.heap_view(index, shape::RAW_BUFFER, uav, 0, non_uniform);
+            let v = self.raw_load(view, at, None, 1);
+            values.push((self.b.extract_value(v, 0), self.b.current()));
+            self.b.br(read);
+        }
+        self.b.at(read);
+        let v = self.b.phi(self.t.i32, values);
         let end = self.b.current();
         self.b.br(join);
         self.b.at(join);
@@ -162,10 +175,11 @@ impl Ctx<'_, '_> {
                         Page {
                             mapped: self.b.select(same, first.mapped, last.mapped),
                             srv: self.b.select(same, first.srv, last.srv),
+                            uav: self.b.select(same, first.uav, last.uav),
                             offset: self.b.select(same, first.offset, last.offset),
                         }
                     }
-                    _ => Page { mapped: first.mapped, srv: first.srv, offset: first.offset },
+                    _ => Page { mapped: first.mapped, srv: first.srv, uav: first.uav, offset: first.offset },
                 };
                 let r = read(self, i);
                 self.read_dword(&page, a, r, false)
