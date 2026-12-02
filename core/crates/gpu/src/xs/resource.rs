@@ -28,6 +28,8 @@ use super::com::{Class, Com, ComPtr, E_INVALIDARG, Hresult, S_OK, Unknown};
 use super::descriptors::HostView;
 use super::device::Device;
 use super::states;
+use super::views::Viewed;
+use crate::formats::descriptors::SW_LINEAR;
 
 /// Title pages the host sees as a heap: one whole `VirtualAlloc` allocation (that is what
 /// `OpenExistingHeapFromAddress` opens). Opening pins the pages, so a chunk lives only while a
@@ -296,6 +298,23 @@ impl Resource {
         // SAFETY: the entry is removed in the resource's drop, under this lock, so the object's
         // memory is valid while we hold it.
         unsafe { ComPtr::upgrade(raw as *mut Com<Resource>) }
+    }
+
+    /// What a shader-visible view needs of this resource: its title address and description. The
+    /// Core lays resources out the host's way, so their swizzle mode is linear.
+    pub fn viewed(&self) -> Viewed {
+        let d = &self.desc;
+        Viewed {
+            address: self.address,
+            dimension: d.Dimension.0 as u32,
+            width: d.Width,
+            height: d.Height,
+            depth_or_array: u32::from(d.DepthOrArraySize),
+            mips: u32::from(d.MipLevels),
+            format: d.Format.0 as u32,
+            samples: d.SampleDesc.Count,
+            sw_mode: SW_LINEAR,
+        }
     }
 }
 
