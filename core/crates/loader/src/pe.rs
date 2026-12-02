@@ -108,8 +108,10 @@ impl Pe {
             return Err(Error::NotPe("no MZ header"));
         }
         let nt = read_u32(file, 0x3c).ok_or(Error::Truncated("DOS header"))?;
-        if read_u32(file, nt) != Some(0x0000_4550) {
-            return Err(Error::NotPe("no PE signature"));
+        match read_u32(file, nt) {
+            Some(0x0000_4550) => {}
+            Some(_) => return Err(Error::NotPe("no PE signature")),
+            None => return Err(Error::Truncated("PE signature")),
         }
         let coff = nt.checked_add(4).ok_or(Error::Malformed("NT header offset"))?;
         let head = slice(file, coff, 20).ok_or(Error::Truncated("COFF header"))?;
@@ -253,6 +255,14 @@ mod tests {
         let mut file = Builder::sample().build();
         file[0x84..0x86].copy_from_slice(&0x14cu16.to_le_bytes());
         assert_eq!(Pe::parse(&file).unwrap_err(), Error::NotX64(0x14c));
+    }
+
+    #[test]
+    fn headers_cut_short_are_truncated_not_foreign() {
+        let file = Builder::sample().build();
+        for len in [0x40, 0x81, 0xa0, 0x200] {
+            assert!(matches!(Pe::parse(&file[..len]), Err(Error::Truncated(_))), "{len:#x}");
+        }
     }
 
     #[test]

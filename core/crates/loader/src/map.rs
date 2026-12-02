@@ -100,8 +100,8 @@ pub fn map(pe: &Pe, file: &[u8], resolver: &dyn Resolver) -> Result<Mapped, Erro
 pub fn map_in(reserved: Reserved, pe: &Pe, file: &[u8], resolver: &dyn Resolver) -> Result<Mapped, Error> {
     let size = pe.size_of_image as usize;
     let Reserved { mut region, at_preferred_base } = reserved;
-    if region.len() < size {
-        return Err(Error::ImageTooSmall { need: pe.size_of_image, have: region.len() });
+    if region.len() != size {
+        return Err(Error::Malformed("the reservation was made for another image"));
     }
     region.commit(0, size, Protect::ReadWrite).map_err(os("committing the image"))?;
     let base = region.base();
@@ -188,6 +188,9 @@ mod tests {
         assert!(!early.at_preferred_base, "the first copy holds the preferred base");
         let early_base = early.base();
         let b = map_in(early, &pe, &file, &Traps).unwrap();
+        let other = Region::reserve(None, pe.size_of_image as usize + 0x10000, Owner::TitleImage).unwrap();
+        let other = Reserved { region: other, at_preferred_base: false };
+        assert_eq!(map_in(other, &pe, &file, &Traps).err(), Some(Error::Malformed("the reservation was made for another image")));
         assert_eq!(b.loaded.base, early_base, "a reservation taken early is where the image maps");
         assert_ne!(b.loaded.base, base, "a second copy moves");
         assert!(!b.at_preferred_base);
