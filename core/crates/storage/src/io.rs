@@ -73,34 +73,26 @@ struct Waiting {
     in_flight: usize,
 }
 
-static ENGINE: OnceLock<Option<Engine>> = OnceLock::new();
+static ENGINE: OnceLock<Option<&'static Engine>> = OnceLock::new();
 
-/// The engine, started the first time it is needed; `None` when Windows refused its port or threads.
+/// The engine, started the first time it is needed with its port and all its threads; `None` for
+/// the process when Windows refused any of them, so no request waits for a thread that isn't there.
 fn engine() -> Option<&'static Engine> {
-    ENGINE
-        .get_or_init(|| {
-            // SAFETY: a new port with no file.
-            let port = unsafe { CreateIoCompletionPort(HANDLE(-1isize as *mut c_void), None, 0, WORKERS as u32) }.ok()?;
-            let engine = Engine {
-                port: port.0 as usize,
-                waiting: Mutex::new(Waiting { by_priority: Default::default(), in_flight: 0 }),
-                wake: Condvar::new(),
-            };
-            Some(engine)
-        })
-        .as_ref()
-        .inspect(|_| start_threads())
-}
-
-fn start_threads() {
-    static STARTED: OnceLock<bool> = OnceLock::new();
-    STARTED.get_or_init(|| {
-        let mut ok = spawn("storage.io.issue", Role::Io, issue).is_ok();
+    *ENGINE.get_or_init(|| {
+        let _scope = owner_scope(Owner::Storage);
+        // SAFETY: a new port with no file.
+        let port = unsafe { CreateIoCompletionPort(HANDLE(-1isize as *mut c_void), None, 0, WORKERS as u32) }.ok()?;
+        let engine: &'static Engine = Box::leak(Box::new(Engine {
+            port: port.0 as usize,
+            waiting: Mutex::new(Waiting { by_priority: Default::default(), in_flight: 0 }),
+            wake: Condvar::new(),
+        }));
+        spawn("storage.io.issue", Role::Io, move || issue(engine)).ok()?;
         for i in 0..WORKERS {
-            ok &= spawn(&format!("storage.io.{i}"), Role::Io, complete).is_ok();
+            spawn(&format!("storage.io.{i}"), Role::Io, move || complete(engine)).ok()?;
         }
-        ok
-    });
+        Some(engine)
+    })
 }
 
 /// Lets `file` report its reads to the engine's port.
@@ -110,17 +102,9 @@ pub fn associate(file: HANDLE) -> Result<(), i32> {
     unsafe { CreateIoCompletionPort(file, Some(HANDLE(engine.port as *mut c_void)), FILE, 0) }.map(|_| ()).map_err(|e| e.code().0)
 }
 
-/// Starts `jobs`, in order within each priority.
-pub fn start(jobs: Vec<Job>) {
-    if jobs.is_empty() {
-        return;
-    }
-    let Some(engine) = engine() else {
-        for job in jobs {
-            finish(job, error::UNSUPPORTED_FILE, false, 0, 0);
-        }
-        return;
-    };
+/// Starts `jobs`, in order within each priority; hands them back when the engine couldn't start.
+pub fn start(jobs: Vec<Job>) -> Result<(), Vec<Job>> {
+    let Some(engine) = engine() else { return Err(jobs) };
     let _scope = owner_scope(Owner::Storage);
     let mut w = engine.waiting.lock().unwrap_or_else(|e| e.into_inner());
     for job in jobs {
@@ -128,11 +112,12 @@ pub fn start(jobs: Vec<Job>) {
     }
     drop(w);
     engine.wake.notify_all();
+    Ok(())
 }
 
 /// Takes the jobs of `queue` that `cancel` picks and haven't started.
 pub fn cancel(queue: &Arc<QueueState>, cancel: impl Fn(u64) -> bool) -> Vec<Job> {
-    let Some(engine) = ENGINE.get().and_then(Option::as_ref) else { return Vec::new() };
+    let Some(engine) = ENGINE.get().copied().flatten() else { return Vec::new() };
     let _scope = owner_scope(Owner::Storage);
     let mut w = engine.waiting.lock().unwrap_or_else(|e| e.into_inner());
     let mut taken = Vec::new();
@@ -154,9 +139,8 @@ fn finish(job: Job, hresult: i32, started: bool, read: u64, written: u64) {
     job.queue.complete(job.seq, hresult, Some(&job));
 }
 
-fn issue() {
+fn issue(engine: &'static Engine) {
     let _scope = owner_scope(Owner::Storage);
-    let Some(engine) = ENGINE.get().and_then(Option::as_ref) else { return };
     loop {
         let job = {
             let mut w = engine.waiting.lock().unwrap_or_else(|e| e.into_inner());
@@ -208,10 +192,11 @@ fn begin(engine: &Engine, job: Job) -> Result<(), i32> {
             Err(e) => fail(unsafe { Box::from_raw(ov as *mut Started) }.job, e.code().0),
         };
     };
-    let Some(file) = job.file.clone().filter(|f| !f.is_closed()) else { return fail(job, error::FILE_NOT_OPEN) };
+    let Some(file) = job.file.clone() else { return fail(job, error::FILE_NOT_OPEN) };
     if offset.checked_add(u64::from(plan.source_size)).is_none_or(|end| end > file.size) {
         return fail(job, error::END_OF_FILE);
     }
+    let Some(handle) = file.start_read() else { return fail(job, error::FILE_NOT_OPEN) };
     let staging = match plan.transform {
         Transform::Copy => Vec::new(),
         Transform::Zlib => vec![0u8; plan.source_size as usize],
@@ -228,17 +213,19 @@ fn begin(engine: &Engine, job: Job) -> Result<(), i32> {
     // kept alive by the job until the completion arrives; `raw`'s OVERLAPPED stays put until then.
     let buffer = unsafe { std::slice::from_raw_parts_mut(into, plan.source_size as usize) };
     // SAFETY: an open overlapped file associated with the port.
-    match unsafe { ReadFile(file.handle(), Some(buffer), None, Some(&raw mut (*raw).ov)) } {
+    match unsafe { ReadFile(handle, Some(buffer), None, Some(&raw mut (*raw).ov)) } {
         Ok(()) => Ok(()),
         Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => Ok(()),
-        // SAFETY: the read never started, so no completion comes for it.
-        Err(e) => fail(unsafe { Box::from_raw(raw) }.job, e.code().0),
+        Err(e) => {
+            file.read_done();
+            // SAFETY: the read never started, so no completion comes for it.
+            fail(unsafe { Box::from_raw(raw) }.job, e.code().0)
+        }
     }
 }
 
-fn complete() {
+fn complete(engine: &'static Engine) {
     let _scope = owner_scope(Owner::Storage);
-    let Some(engine) = ENGINE.get().and_then(Option::as_ref) else { return };
     let port = HANDLE(engine.port as *mut c_void);
     loop {
         let (mut bytes, mut key, mut ov) = (0u32, 0usize, std::ptr::null_mut::<OVERLAPPED>());
@@ -254,7 +241,11 @@ fn complete() {
             // SAFETY: this thread's last error, for the failed read.
             Err(_) => Some(unsafe { GetLastError() }),
         };
+        let file = if key == FILE { started.job.file.clone() } else { None };
         done(*started, key, bytes, failed);
+        if let Some(f) = file {
+            f.read_done();
+        }
         settle(engine);
     }
 }

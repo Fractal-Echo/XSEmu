@@ -20,7 +20,7 @@ use crate::abi::{
     FirstFailure, MAX_PATH, MAX_REQUEST_NAME, PRIORITY_LOW, QUEUE2, QueueDesc1, QueueInfo, QueueInfo1, Request, SOURCE_FILE, error,
 };
 use crate::com::{Object, Table};
-use crate::factory::{FILE_TABLE, FileObject, STATUS_TABLE, StatusObject, StatusState};
+use crate::factory::{FILE_TABLE, FileObject, FileState, STATUS_TABLE, StatusObject, StatusState};
 use crate::io::{self, Job};
 use crate::ledger::{Fired, Ledger};
 use crate::request::{Fails, plan};
@@ -42,9 +42,26 @@ unsafe impl Send for Entry {}
 
 pub enum Wait {
     Status(Arc<StatusState>, u32),
-    /// A title fence (a reference held) and the value to signal.
-    Signal(usize, u64),
+    /// A title fence and the value to signal.
+    Signal(TitleRef, u64),
     Event(usize),
+}
+
+/// A reference held on a title's COM object (a fence), released when dropped: whether the wait
+/// fires, the queue closes or it is dropped unsubmitted.
+pub struct TitleRef(usize);
+
+impl TitleRef {
+    fn hold(object: usize) -> TitleRef {
+        title_unknown(object, 1);
+        TitleRef(object)
+    }
+}
+
+impl Drop for TitleRef {
+    fn drop(&mut self) {
+        title_unknown(self.0, 2);
+    }
 }
 
 struct Inner {
@@ -52,6 +69,8 @@ struct Inner {
     /// Failed requests by number, kept until they complete, for the error record.
     record: Option<ErrorRecord>,
     failures: u32,
+    /// Requests handed to the I/O threads and not yet completed.
+    running: usize,
 }
 
 pub struct QueueState {
@@ -74,7 +93,7 @@ impl QueueState {
         let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map_err(|e| e.code().0)?;
         let q = Arc::new(QueueState {
             desc,
-            state: Mutex::new(Inner { ledger: Ledger::new(), record: None, failures: 0 }),
+            state: Mutex::new(Inner { ledger: Ledger::new(), record: None, failures: 0, running: 0 }),
             room: Condvar::new(),
             error_event: event.0 as usize,
             closed: AtomicBool::new(false),
@@ -104,11 +123,12 @@ impl QueueState {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Records that request `n` completed; fires what that lets fire. `job` (when it ran) names it
-    /// in an error record.
+    /// Records that request `n`, handed to the I/O threads, completed; fires what that lets fire.
+    /// `job` (when it ran) names it in an error record.
     pub fn complete(&self, n: u64, hresult: i32, job: Option<&Job>) {
         let _scope = owner_scope(Owner::Storage);
         let mut g = self.lock();
+        g.running -= 1;
         let fired = g.ledger.complete(n, hresult);
         if hresult < 0 {
             let failed = job.map(|j| (j.request, j.file.as_ref().map(|f| f.path.clone())));
@@ -135,11 +155,6 @@ impl QueueState {
     /// Fires waits in order, under the queue's lock so they land in enqueue order.
     fn fire(&self, g: &mut Inner, fired: Vec<Fired<Wait>>) {
         if self.is_closed() {
-            for f in fired {
-                if let Wait::Signal(fence, _) = f.wait {
-                    release_title(fence);
-                }
-            }
             return;
         }
         let p = self.priority_index();
@@ -151,10 +166,9 @@ impl QueueState {
                 }
                 Wait::Signal(fence, value) => {
                     stats::COUNTERS.fences[p].fetch_add(1, Ordering::Relaxed);
-                    if !signal_fence(fence as *mut c_void, value) {
+                    if !signal_fence(fence.0 as *mut c_void, value) {
                         self.fail(g, error::INVALID_FENCE, COMMAND_SIGNAL, None);
                     }
-                    release_title(fence);
                 }
                 Wait::Event(event) => {
                     // SAFETY: the title's event handle.
@@ -178,17 +192,27 @@ impl QueueState {
                 Err(hr) => failed.push((n, hr, e)),
             }
         }
-        let p = self.priority_index();
         for (n, hr, e) in failed {
-            let latency = e.enqueued.elapsed().as_nanos() as u64;
-            stats::COUNTERS.finished(p, false, true, latency);
-            let fired = g.ledger.complete(n, hr);
-            self.fail(g, hr, COMMAND_REQUEST, Some((e.request, e.file.as_ref().map(|f| f.path.clone()))));
-            self.fire(g, fired);
+            self.fail_now(g, n, hr, e.enqueued, e.request, e.file.as_ref());
         }
-        if !jobs.is_empty() {
-            io::start(jobs);
+        if jobs.is_empty() {
+            return;
         }
+        g.running += jobs.len();
+        if let Err(jobs) = io::start(jobs) {
+            g.running -= jobs.len();
+            for j in jobs {
+                self.fail_now(g, j.seq, error::UNSUPPORTED_FILE, j.enqueued, j.request, j.file.as_ref());
+            }
+        }
+    }
+
+    /// Completes request `n`, which never reached the I/O threads, as failed with `hresult`.
+    fn fail_now(&self, g: &mut Inner, n: u64, hresult: i32, enqueued: Instant, request: Request, file: Option<&Arc<FileState>>) {
+        stats::COUNTERS.finished(self.priority_index(), false, true, enqueued.elapsed().as_nanos() as u64);
+        let fired = g.ledger.complete(n, hresult);
+        self.fail(g, hresult, COMMAND_REQUEST, Some((request, file.map(|f| f.path.clone()))));
+        self.fire(g, fired);
     }
 
     /// Adds one command, making room first: a full queue submits and waits.
@@ -215,13 +239,6 @@ impl QueueState {
 impl Drop for QueueState {
     fn drop(&mut self) {
         stats::COUNTERS.queue_gone(self.priority_index());
-        let g = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
-        let left = g.ledger.submit();
-        for f in left.fired {
-            if let Wait::Signal(fence, _) = f.wait {
-                release_title(fence);
-            }
-        }
         // SAFETY: the queue's own event, closed once.
         let _ = unsafe { CloseHandle(HANDLE(self.error_event as *mut c_void)) };
     }
@@ -261,10 +278,6 @@ fn title_unknown(object: usize, slot: usize) {
         let f: unsafe extern "system" fn(usize) -> u32 = std::mem::transmute(*(*(object as *const *const usize)).add(slot));
         f(object);
     }
-}
-
-fn release_title(object: usize) {
-    title_unknown(object, 2);
 }
 
 pub static QUEUE_TABLE: Table<SLOTS> = Table([
@@ -340,11 +353,8 @@ unsafe extern "system" fn enqueue_signal(this: *const QueueObject, fence: *mut c
         q.fail(&mut g, error::INVALID_FENCE, COMMAND_SIGNAL, None);
         return;
     }
-    title_unknown(fence as usize, 1);
-    q.enqueue(|g| g.ledger.wait(Wait::Signal(fence as usize, value), false));
-    if q.is_closed() {
-        release_title(fence as usize);
-    }
+    let held = TitleRef::hold(fence as usize);
+    q.enqueue(|g| g.ledger.wait(Wait::Signal(held, value), false));
 }
 
 unsafe extern "system" fn enqueue_set_event(this: *const QueueObject, event: *mut c_void) {
@@ -360,18 +370,31 @@ unsafe extern "system" fn submit(this: *const QueueObject) {
 
 unsafe extern "system" fn cancel_requests_with_tag(this: *const QueueObject, mask: u64, value: u64) {
     let q = queue(this);
-    q.lock().ledger.cancel_unsubmitted(|e| e.request.cancellation_tag & mask == value);
+    let p = q.priority_index();
+    for e in q.lock().ledger.cancel_unsubmitted(|e| e.request.cancellation_tag & mask == value) {
+        stats::COUNTERS.finished(p, false, false, e.enqueued.elapsed().as_nanos() as u64);
+    }
     for job in io::cancel(q, |tag| tag & mask == value) {
-        let p = q.priority_index();
         stats::COUNTERS.finished(p, false, false, job.enqueued.elapsed().as_nanos() as u64);
         q.complete(job.seq, crate::abi::S_OK, None);
     }
 }
 
+/// Closes the queue whatever its count: nothing enqueued from here on runs, nothing fires, and
+/// requests not started are dropped; returns once the reads already started have finished, so the
+/// title may reuse their destinations.
 unsafe extern "system" fn close(this: *const QueueObject) {
     let q = queue(this);
     q.closed.store(true, Ordering::Release);
     q.room.notify_all();
+    for job in io::cancel(q, |_| true) {
+        stats::COUNTERS.finished(q.priority_index(), false, false, job.enqueued.elapsed().as_nanos() as u64);
+        q.complete(job.seq, crate::abi::S_OK, None);
+    }
+    let mut g = q.lock();
+    while g.running > 0 {
+        g = q.room.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
 }
 
 unsafe extern "system" fn get_error_event(this: *const QueueObject) -> *mut c_void {

@@ -4,14 +4,16 @@
 //! else under the sandbox folder.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, GetFileSizeEx, OPEN_EXISTING, ReOpenFile,
 };
 use windows::core::PCWSTR;
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
 
 use crate::abi::{
     E_INVALIDARG, E_PENDING, E_POINTER, FACTORY2, FILE, Guid, MAX_QUEUE_CAPACITY, MIN_QUEUE_CAPACITY, PRIORITY_LOW, PRIORITY_REALTIME,
@@ -47,6 +49,7 @@ static FACTORY_TABLE: Table<{ FACTORY2.slots() }> = Table([
 pub fn the_factory() -> *mut FactoryObject {
     static F: OnceLock<usize> = OnceLock::new();
     *F.get_or_init(|| {
+        let _scope = owner_scope(Owner::Storage);
         let state = FactoryState { affinity: AtomicU64::new(0), debug: AtomicU32::new(0), staging: AtomicU32::new(0) };
         Object::make(&FACTORY_TABLE, &FACTORY2, Arc::new(state)) as usize
     }) as *mut FactoryObject
@@ -74,6 +77,7 @@ pub unsafe extern "system" fn get_factory(iid: *const Guid, out: Out) -> i32 {
 }
 
 unsafe fn make_queue(desc: QueueDesc1, iid: *const Guid, out: Out) -> i32 {
+    let _scope = owner_scope(Owner::Storage);
     if out.is_null() {
         return E_POINTER;
     }
@@ -141,40 +145,71 @@ unsafe extern "system" fn get_stats(_this: *const FactoryObject, out: *mut Stats
 /// An open file: an overlapped handle the I/O threads read through, its size, and the title's
 /// path for error records.
 pub struct FileState {
-    handle: usize,
-    /// A synchronous handle on the same file, made when the title asks for one.
-    title_handle: OnceLock<usize>,
+    io: Mutex<FileIo>,
+    idle: Condvar,
     pub size: u64,
     pub path: Vec<u16>,
-    closed: AtomicBool,
+}
+
+struct FileIo {
+    /// The overlapped handle; 0 once closed.
+    handle: usize,
+    /// A synchronous handle on the same file, made when the title asks for one; 0 until then.
+    title_handle: usize,
+    /// Reads started through `handle` and not yet finished.
+    reading: usize,
 }
 
 impl FileState {
-    pub fn handle(&self) -> HANDLE {
-        HANDLE(self.handle as *mut c_void)
+    fn lock(&self) -> MutexGuard<'_, FileIo> {
+        self.io.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.lock().handle == 0
     }
 
+    /// The handle to start a read through, counted until [`FileState::read_done`]; `None` once
+    /// the file is closed.
+    pub fn start_read(&self) -> Option<HANDLE> {
+        let mut io = self.lock();
+        (io.handle != 0).then(|| {
+            io.reading += 1;
+            HANDLE(io.handle as *mut c_void)
+        })
+    }
+
+    pub fn read_done(&self) {
+        self.lock().reading -= 1;
+        self.idle.notify_all();
+    }
+
+    /// Closes the file whatever its count: waits for the reads started through it, then closes
+    /// both handles. Once only.
     fn close(&self) {
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            stats::COUNTERS.file_closed();
+        let mut io = self.lock();
+        if io.handle == 0 {
+            return;
         }
+        while io.reading > 0 {
+            io = self.idle.wait(io).unwrap_or_else(|e| e.into_inner());
+        }
+        // SAFETY: the file's own handles, closed once.
+        unsafe {
+            let _ = CloseHandle(HANDLE(io.handle as *mut c_void));
+            if io.title_handle != 0 {
+                let _ = CloseHandle(HANDLE(io.title_handle as *mut c_void));
+            }
+        }
+        io.handle = 0;
+        io.title_handle = 0;
+        stats::COUNTERS.file_closed();
     }
 }
 
 impl Drop for FileState {
     fn drop(&mut self) {
         self.close();
-        // SAFETY: the file's own handles, closed once.
-        unsafe {
-            let _ = CloseHandle(self.handle());
-            if let Some(&h) = self.title_handle.get() {
-                let _ = CloseHandle(HANDLE(h as *mut c_void));
-            }
-        }
     }
 }
 
@@ -203,6 +238,7 @@ unsafe extern "system" fn open_file(_this: *const FactoryObject, path: *const u1
     if path.is_null() || out.is_null() {
         return E_POINTER;
     }
+    let _scope = owner_scope(Owner::Storage);
     let title_path = wide_str(path);
     let host = match xsemu_kernel::files::read_path(&String::from_utf16_lossy(&title_path)) {
         Ok(h) => h,
@@ -226,11 +262,10 @@ unsafe extern "system" fn open_file(_this: *const FactoryObject, path: *const u1
     }
     stats::COUNTERS.file_opened();
     let state = FileState {
-        handle: handle.0 as usize,
-        title_handle: OnceLock::new(),
+        io: Mutex::new(FileIo { handle: handle.0 as usize, title_handle: 0, reading: 0 }),
+        idle: Condvar::new(),
         size: size as u64,
         path: title_path,
-        closed: AtomicBool::new(false),
     };
     // SAFETY: a new file object and the caller's arguments.
     unsafe { FileObject::hand_out(Object::make(&FILE_TABLE, &FILE, Arc::new(state)), iid, out) }
@@ -245,12 +280,20 @@ unsafe extern "system" fn file_close(this: *const FileObject) {
 /// own, so nothing it does with it reaches the I/O threads' port.
 unsafe extern "system" fn file_get_handle(this: *const FileObject) -> *mut c_void {
     // SAFETY: one of our files.
-    let f = &unsafe { Object::this(this) }.state;
-    *f.title_handle.get_or_init(|| {
+    let mut io = unsafe { Object::this(this) }.state.lock();
+    if io.handle == 0 {
+        return INVALID_HANDLE_VALUE.0;
+    }
+    if io.title_handle == 0 {
         // SAFETY: the file's open handle.
-        unsafe { ReOpenFile(f.handle(), GENERIC_READ.0, FILE_SHARE_READ, FILE_FLAGS_AND_ATTRIBUTES(0)) }
-            .map_or(usize::MAX, |h| h.0 as usize)
-    }) as *mut c_void
+        let reopened =
+            unsafe { ReOpenFile(HANDLE(io.handle as *mut c_void), GENERIC_READ.0, FILE_SHARE_READ, FILE_FLAGS_AND_ATTRIBUTES(0)) };
+        match reopened {
+            Ok(h) => io.title_handle = h.0 as usize,
+            Err(_) => return INVALID_HANDLE_VALUE.0,
+        }
+    }
+    io.title_handle as *mut c_void
 }
 
 /// A status array: each entry an `HRESULT`, `E_PENDING` while its requests run.
@@ -298,7 +341,7 @@ unsafe extern "system" fn create_status_array(
     if capacity == 0 {
         return E_INVALIDARG;
     }
-    let _scope = xsemu_telemetry::alloc::owner_scope(xsemu_telemetry::Owner::Storage);
+    let _scope = owner_scope(Owner::Storage);
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     // SAFETY: a new status array and the caller's arguments.
     unsafe { StatusObject::hand_out(Object::make(&STATUS_TABLE, &STATUS_ARRAY, Arc::new(StatusState { entries })), iid, out) }

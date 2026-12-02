@@ -200,3 +200,51 @@ fn a_path_outside_the_package_and_sandbox_is_refused() {
     let hr = unsafe { open(factory(), path.as_ptr(), &FILE.iid, &mut f) };
     assert!(hr < 0, "{hr:#x}");
 }
+
+#[test]
+fn close_returns_once_started_reads_have_finished() {
+    let q = queue(SOURCE_FILE);
+    let f = open("plain.bin");
+    let mut bufs: Vec<Vec<u8>> = (0..16).map(|_| vec![0u8; 4096]).collect();
+    for b in &mut bufs {
+        enqueue(q, &request(0, b, f as u64, 0, 4096));
+    }
+    let submit: unsafe extern "system" fn(Obj) = slot(q, QUEUE.slot("Submit"));
+    let close: unsafe extern "system" fn(Obj) = slot(q, QUEUE.slot("Close"));
+    // SAFETY: our queue's methods.
+    unsafe {
+        submit(q);
+        close(q);
+    }
+    let snapshot: Vec<Vec<u8>> = bufs.clone();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(bufs, snapshot, "nothing writes a destination after Close returns");
+    assert!(bufs.iter().all(|b| b.iter().all(|&x| x == 0) || *b == plain()));
+}
+
+#[test]
+fn a_closed_file_fails_its_requests() {
+    let q = queue(SOURCE_FILE);
+    let f = open("plain.bin");
+    let close: unsafe extern "system" fn(Obj) = slot(f, FILE.slot("Close"));
+    // SAFETY: our file's method.
+    unsafe { close(f) };
+    let mut d = vec![0u8; 16];
+    enqueue(q, &request(0, &mut d, f as u64, 0, 16));
+    assert_eq!(finish(q, status_array(1), 0), error::FILE_NOT_OPEN);
+}
+
+#[test]
+fn requests_cancelled_before_submit_never_run() {
+    let q = queue(SOURCE_FILE);
+    let f = open("plain.bin");
+    let mut d = vec![0u8; 16];
+    let mut r = request(0, &mut d, f as u64, 0, 16);
+    r.cancellation_tag = 0x55;
+    enqueue(q, &r);
+    let cancel: unsafe extern "system" fn(Obj, u64, u64) = slot(q, QUEUE.slot("CancelRequestsWithTag"));
+    // SAFETY: our queue's method.
+    unsafe { cancel(q, 0xFF, 0x55) };
+    assert_eq!(finish(q, status_array(1), 0), S_OK);
+    assert_eq!(d, [0u8; 16]);
+}

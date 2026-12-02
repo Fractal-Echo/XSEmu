@@ -95,15 +95,19 @@ impl<R, W> Ledger<R, W> {
         self.unsubmitted.push_back(Command::Wait { wait, status });
     }
 
-    /// Cancels the unsubmitted requests `cancel` picks: they complete when submitted, as successes.
-    pub fn cancel_unsubmitted(&mut self, cancel: impl Fn(&R) -> bool) {
+    /// Cancels the unsubmitted requests `cancel` picks: they complete when submitted, as
+    /// successes. The cancelled requests.
+    pub fn cancel_unsubmitted(&mut self, cancel: impl Fn(&R) -> bool) -> Vec<R> {
+        let _scope = owner_scope(Owner::Storage);
+        let mut taken = Vec::new();
         for c in &mut self.unsubmitted {
             if let Command::Request(_, r) = c
                 && r.as_ref().is_some_and(&cancel)
             {
-                *r = None;
+                taken.extend(r.take());
             }
         }
+        taken
     }
 
     /// Submits everything enqueued.
@@ -236,7 +240,7 @@ mod tests {
         l.request(7);
         let keep = l.request(8);
         l.wait(1, true);
-        l.cancel_unsubmitted(|&tag| tag == 7);
+        assert_eq!(l.cancel_unsubmitted(|&tag| tag == 7), [7]);
         let s = l.submit();
         assert_eq!(s.requests, [(keep, 8)]);
         assert!(s.fired.is_empty());
