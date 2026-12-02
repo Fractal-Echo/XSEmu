@@ -743,7 +743,7 @@ impl HostPipeline {
                     .get(1)
                     .map(|(pixel, _)| {
                         linked_shader(
-                            &pixel.container,
+                            pixel.container.bytes(),
                             MeshLink::Pixel { masked: pixel.masked },
                         )
                     })
@@ -751,7 +751,7 @@ impl HostPipeline {
                     .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature link failed"))
                     .ok()?;
                 let pixel_dxil = linked_ps.as_ref().map(|pixel| pixel.dxil.as_slice());
-                linked_ms = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
+                linked_ms = linked_shader(mesh_shader.container.bytes(), MeshLink::Mesh(pixel_dxil))
                     .inspect_err(|error| tracing::warn!(%error, ?shaders, "mesh signature link failed"))
                     .ok()?;
                 let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
@@ -1916,7 +1916,7 @@ mod tests {
         Arc::new(Shader {
             stage,
             hash: hash.to_owned(),
-            container: hash.as_bytes().to_vec(),
+            container: super::super::container::Container::here(hash.as_bytes().to_vec()),
             ambient: None,
             translated,
             masked: false,

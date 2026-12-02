@@ -98,7 +98,7 @@ pub(crate) struct Pending {
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
     shaders
         .iter()
-        .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+        .any(|s| s.stage == "compute" && s.container.bytes().windows(name.len()).any(|w| w == name))
 }
 
 /// The compute programs that take 7 to 30 s each to make on a cold cache,
@@ -202,7 +202,7 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
         if shader.stage != "compute" {
             continue;
         }
-        match dead_rt_kind(&shader.container) {
+        match dead_rt_kind(shader.container.bytes()) {
             Some(DeadRtKind::Skin) if policy.skip_dead => {
                 return Some("ray-tracing skinning pass without BVH, left out");
             }
@@ -2487,7 +2487,7 @@ mod tests {
             Arc::new(Shader {
                 stage: "compute",
                 hash: hash.to_owned(),
-                container: Vec::new(),
+                container: super::super::container::Container::here(Vec::new()),
                 #[cfg(windows)]
                 ambient: None,
                 #[cfg(windows)]
@@ -2880,7 +2880,7 @@ mod tests {
             Arc::new(Shader {
                 stage,
                 hash: "1122334455667788".to_owned(),
-                container: name.to_vec(),
+                container: super::super::container::Container::here(name.to_vec()),
                 ambient: None,
                 mirror: None,
                 translated: OnceLock::from(None),
