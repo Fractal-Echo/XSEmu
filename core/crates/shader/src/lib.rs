@@ -1,6 +1,8 @@
 //! Console shader binaries to DXIL (decode, IR, passes, emitter), pipeline states, the async compile pool and the L0-L3 caches
 //! (docs/core/ARCHITECTURE.md, section 7). Ray-tracing shader stages go in `src/rt/`.
 //!
+//! - [`binding`]: the contract between translated shaders and the gpu crate's binder (registers, `b1`'s layout, the
+//!   title-memory directory).
 //! - [`container`]: what a title hands to pipeline creation. A DXBC container whose `DXIL` part may carry the console
 //!   compiler's index of blobs around the bitcode, among them the GFX10 machine code with its register and root layout.
 //! - [`dxil`]: DXIL out. An LLVM 3.7 module and its bitcode, the shader's metadata and the unsigned container the host's
@@ -9,6 +11,7 @@
 //! - [`census`]: counts over a set of containers (forms, stages, wave sizes, failures), for runs on the PC that must bring
 //!   back numbers and nothing else.
 
+pub mod binding;
 mod bytes;
 pub mod census;
 pub mod container;

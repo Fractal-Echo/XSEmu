@@ -146,13 +146,16 @@ unsafe extern "system" fn title_thread(start: *mut c_void) -> u32 {
     // SAFETY: `create_thread` passes a boxed `Start` and gives up its ownership.
     let start = unsafe { Box::from_raw(start.cast::<Start>()) };
     let _registration = register_current("title", Role::Title);
+    if let Some(title) = crate::title::get() {
+        title.thread_started();
+    }
     // SAFETY: the title's own start routine, called as it asked, with its parameter.
     unsafe { (start.routine)(start.parameter as *mut c_void) }
 }
 
 /// `CreateThread`: the title's thread starts on the title's processors, registered as a title
 /// thread; the rest (stack size, security, suspended start, thread id) is the host's.
-unsafe extern "system" fn create_thread(
+pub(crate) unsafe extern "system" fn create_thread(
     attributes: *const c_void,
     stack: usize,
     routine: Option<StartRoutine>,

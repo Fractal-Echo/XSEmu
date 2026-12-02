@@ -8,6 +8,7 @@
 pub mod abi;
 #[cfg(windows)]
 mod allocator;
+pub mod bindless;
 pub mod com;
 #[cfg(windows)]
 mod commands;
@@ -22,6 +23,8 @@ mod fence;
 #[cfg(windows)]
 mod frame;
 #[cfg(windows)]
+pub mod heaps;
+#[cfg(windows)]
 mod list;
 pub mod pacing;
 #[cfg(windows)]
@@ -33,6 +36,7 @@ pub mod states;
 mod testing;
 #[cfg(windows)]
 mod timing;
+pub mod views;
 
 #[cfg(windows)]
 pub use entry::{install, set_title_gdk};

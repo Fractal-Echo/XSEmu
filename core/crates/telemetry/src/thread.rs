@@ -98,8 +98,22 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
+    spawn_with_stack(name, role, None, f)
+}
+
+/// [`spawn`] with a stack of `stack` bytes, as a title's main thread asks in its image.
+pub fn spawn_with_stack<F, T>(name: &str, role: Role, stack: Option<usize>, f: F) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
     let owned = name.to_owned();
-    std::thread::Builder::new().name(owned.clone()).spawn(move || {
+    let builder = std::thread::Builder::new().name(owned.clone());
+    let builder = match stack {
+        Some(bytes) => builder.stack_size(bytes),
+        None => builder,
+    };
+    builder.spawn(move || {
         let _registration = register_current(&owned, role);
         f()
     })

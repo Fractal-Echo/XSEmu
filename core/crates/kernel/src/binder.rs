@@ -27,6 +27,9 @@ pub enum Route {
     /// Nothing answers it: a console function the Core doesn't implement yet, a function a DLL the
     /// title ships doesn't export (or a DLL that couldn't be loaded), or one the host lacks.
     Missing(Source),
+    /// A host function the title never reaches ([`crate::withheld`]): it would start a process,
+    /// write the registry, or reach the PC's files by path.
+    Withheld,
 }
 
 impl Route {
@@ -38,12 +41,20 @@ impl Route {
             Route::Missing(Source::Console) => 3,
             Route::Missing(Source::Title) => 4,
             Route::Missing(Source::Host) => 5,
+            Route::Withheld => 6,
         }
     }
 }
 
-const LABELS: [&str; 6] =
-    ["the Core's", "the title's DLLs", "host Windows", "console", "missing in the title's DLLs", "missing on the host"];
+const LABELS: [&str; 7] = [
+    "the Core's",
+    "the title's DLLs",
+    "host Windows",
+    "console",
+    "missing in the title's DLLs",
+    "missing on the host",
+    "withheld from the host",
+];
 const BOUND: usize = 3;
 
 /// Imports by where they went, for `inspect` and the boot log.
@@ -109,6 +120,7 @@ impl Binder {
                 }
                 Found::Forward(..) | Found::Missing => Route::Missing(Source::Title),
             },
+            Source::Host if matches!(name, Name::Name(n) if crate::withheld::withheld(n)) => Route::Withheld,
             Source::Host if is_bare_name(module) => (self.host)(module, name).map_or(Route::Missing(Source::Host), Route::Host),
             other => Route::Missing(other),
         }
@@ -133,7 +145,7 @@ impl Resolver for Binder {
         self.tally.lock().unwrap_or_else(|e| e.into_inner()).0[route.slot()] += 1;
         match route {
             Route::Core(a) | Route::Title(a) | Route::Host(a) => Binding::Bound(a),
-            Route::Missing(_) => {
+            Route::Missing(_) | Route::Withheld => {
                 let mut trap = self.trap.lock().unwrap_or_else(|e| e.into_inner());
                 Binding::Trap(trap(format!("{}!{}", import.module, import.symbol)))
             }
@@ -241,5 +253,17 @@ mod tests {
         let route = b.route("kernel.dll", Name::Name("Forwarded"));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(route, Route::Missing(Source::Title), "kernel.Forwarded forwards to kernel.Implemented, which it doesn't export");
+    }
+
+    #[test]
+    fn host_functions_that_start_processes_write_the_registry_or_take_paths_are_withheld() {
+        let b = Binder::new(Exports::new(&[]), TitleDlls::none(), |_, _| Some(0x1000), Box::new(|_| 0));
+        for name in ["CreateProcessW", "RegSetValueExW", "ShellExecuteExW", "MoveFileWithProgressW", "_wsystem"] {
+            assert_eq!(b.route("kernel32.dll", Name::Name(name)), Route::Withheld, "{name}");
+        }
+        assert_eq!(b.route("advapi32.dll", Name::Name("RegOpenKeyW")), Route::Host(0x1000), "reads stay the host's");
+        let owned = Exports::new(&[Export { family: "kernel32", name: "CreateFileW", address: 0x2000 }]);
+        let b = Binder::new(owned, TitleDlls::none(), |_, _| Some(0x1000), Box::new(|_| 0));
+        assert_eq!(b.route("kernel32.dll", Name::Name("CreateFileW")), Route::Core(0x2000), "the Core's own come first");
     }
 }

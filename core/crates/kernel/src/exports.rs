@@ -43,6 +43,11 @@ impl Exports {
         Exports { map }
     }
 
+    /// Adds `entries`, which answer for their names from now on.
+    pub fn extend(&mut self, entries: &[Export]) {
+        self.map.extend(entries.iter().map(|e| ((family(e.family), e.name.to_owned()), e.address)));
+    }
+
     pub fn find(&self, module: &str, name: Name<'_>) -> Option<u64> {
         self.map.get(&(family(module), key(name))).copied()
     }
