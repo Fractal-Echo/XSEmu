@@ -333,7 +333,7 @@ void WarmupController::startRunnerStep()
 {
     const RunnerSpec::PrecacheStep& step = m_spec->precache.at(m_step);
     const QString program = m_runners->status(m_spec->id).executable;
-    const auto tokens = m_spec->tokens(m_game.folder, QDir(m_game.folder).filePath(m_game.exe), m_game.titleId(), LaunchConfig::deviceType(m_settings, m_game.titleId()), 0);
+    const auto tokens = m_spec->tokens(m_game.folder, QDir(m_game.folder).filePath(m_game.exe), m_game.titleId(), LaunchConfig::deviceType(m_settings, m_game.titleId(), *m_spec), 0);
     for (const QString& need : step.needs) {
         const QFileInfo file(RunnerSpec::expand(need, tokens));
         if (file.isFile() && file.size() > 0)

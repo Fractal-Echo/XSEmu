@@ -7,6 +7,7 @@
 #include <QVariantMap>
 
 class AppSettings;
+struct RunnerSpec;
 
 // What the launcher hands XSEmu at launch besides the command line: the xcl.toml keys Settings
 // owns, the XCL_* environment (the run profile and the variables Settings owns), and the folders those
@@ -50,6 +51,10 @@ QString pinnedDeviceType(const AppSettings& settings, const QString& titleId);
 // The console a game runs as: its runner's pinned console when it has one, else chosenDeviceType.
 // Third-party runners get it as a token; xcl.toml is XSEmu's and is not read for it.
 QString deviceType(const AppSettings& settings, const QString& titleId);
+
+// The console a game runs as with the runner it actually launches with, which can differ from the
+// saved choice when that names a removed runner (tested).
+QString deviceType(const AppSettings& settings, const QString& titleId, const RunnerSpec& runner);
 
 // "Series X" or "Series S", for a device_type value.
 QString consoleLabel(const QString& deviceType);

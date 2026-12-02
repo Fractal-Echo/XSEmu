@@ -95,6 +95,10 @@ def main():
     a.add_argument("--files", required=True)
     a.add_argument("--repo", default=os.environ.get("REPO", ""))
     a.add_argument("--local", action="store_true")
+    # main's workflow (pull_request_target always runs the default branch's) still passes these to
+    # this script when it is checked out from a base branch that has it; they no longer change anything
+    a.add_argument("--head")
+    a.add_argument("--test-only", action="store_true")
     o = a.parse_args()
     body = open(o.body, encoding="utf-8").read()
     def blob_size(sha):

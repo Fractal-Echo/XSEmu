@@ -121,6 +121,11 @@ QString pinnedDeviceType(const AppSettings& settings, const QString& titleId)
     return spec ? spec->consoleOnly : QString();
 }
 
+QString deviceType(const AppSettings& settings, const QString& titleId, const RunnerSpec& runner)
+{
+    return runner.pinsConsole() ? runner.consoleOnly : chosenDeviceType(settings, titleId);
+}
+
 QString consoleLabel(const QString& deviceType)
 {
     return deviceType == QLatin1String("anaconda") ? QStringLiteral("Series X") : QStringLiteral("Series S");
