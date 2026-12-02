@@ -158,6 +158,7 @@ pub fn effects(inst: &Inst, wave: Wave) -> Effects {
             Op::SMovkI32 | Op::SGetregB32 | Op::SVersion => e.operand(*sdst, 1, true),
             Op::SCmovkI32 => {
                 e.read(Reg::Scc);
+                e.operand(*sdst, 1, false);
                 e.operand(*sdst, 1, true);
             }
             Op::SAddkI32 | Op::SMulkI32 => {
@@ -355,6 +356,20 @@ pub fn effects(inst: &Inst, wave: Wave) -> Effects {
             }
         }
     }
+    // A zero test reads the whole mask, whatever width the instruction reads its sources at.
+    let sources: Vec<Operand> = match &inst.fields {
+        Fields::Sop2 { src0, src1, .. } | Fields::Sopc { src0, src1 } => vec![*src0, *src1],
+        Fields::Sop1 { src0, .. } => vec![*src0],
+        Fields::Valu(v) => v.src.iter().flatten().copied().collect(),
+        _ => Vec::new(),
+    };
+    for o in sources {
+        match o {
+            Operand::Vccz => e.sgprs(VCC, mask(wave), false),
+            Operand::Execz => e.exec(wave, false),
+            _ => {}
+        }
+    }
     e
 }
 
@@ -506,7 +521,7 @@ fn ds(e: &mut Effects, op: Op, d: &crate::isa::Ds, wave: Wave) {
     let name = op.name();
     e.exec(wave, false);
     let n = dwords(name);
-    let two = name.contains("2st64") || name.contains("write2") || name.contains("read2");
+    let two = name.contains("2st64") || name.contains("write2") || name.contains("read2") || name.contains("wrxchg2");
     let lane_op = matches!(op, Op::DsSwizzleB32 | Op::DsPermuteB32 | Op::DsBpermuteB32);
     let counter = matches!(op, Op::DsAppend | Op::DsConsume) || name.starts_with("ds_gws") || name.starts_with("ds_ordered");
     if counter {
@@ -539,7 +554,7 @@ fn ds(e: &mut Effects, op: Op, d: &crate::isa::Ds, wave: Wave) {
         if name.contains("d16") {
             e.vgprs(d.vdst, 1, false);
         }
-        e.vgprs(d.vdst, if two && name.starts_with("ds_read") { 2 * n } else { n }, true);
+        e.vgprs(d.vdst, if two { 2 * n } else { n }, true);
     }
 }
 
@@ -580,6 +595,21 @@ mod tests {
 
     fn of(words: &[u32], wave: Wave) -> Effects {
         effects(&decode(words, 0).unwrap(), wave)
+    }
+
+    #[test]
+    fn review_cases() {
+        // s_mov_b32 s0, vccz reads both VCC halves on wave64.
+        let e = of(&[0xBE80_03FB], Wave::W64);
+        assert!(e.reads.contains(&Reg::S(VCC)) && e.reads.contains(&Reg::S(VCC + 1)), "{:?}", e.reads);
+        // s_cmovk_i32 keeps its destination when SCC is clear, so it reads it.
+        let cmovk = Inst { op: Op::SCmovkI32, words: 1, fields: Fields::Sopk { sdst: Operand::Sgpr(5), simm16: 7, imm32: None } };
+        let e = effects(&cmovk, Wave::W32);
+        assert!(e.reads.contains(&Reg::S(5)) && e.writes.contains(&Reg::S(5)));
+        // ds_wrxchg2_rtn_b32 v[254:255], v1, v2, v3: two inputs, two results.
+        let e = of(&[0xD8B8_FF7F, 0xFE03_0201], Wave::W32);
+        assert!(e.reads.contains(&Reg::V(2)) && e.reads.contains(&Reg::V(3)), "{:?}", e.reads);
+        assert!(e.writes.contains(&Reg::V(254)) && e.writes.contains(&Reg::V(255)), "{:?}", e.writes);
     }
 
     #[test]

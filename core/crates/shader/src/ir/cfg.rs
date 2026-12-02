@@ -20,6 +20,8 @@ pub enum CfgError {
     Indirect(Op),
     /// A loop with more than one entry.
     Irreducible,
+    /// Control flow the IR doesn't model yet (the subvector loops, which branch and switch EXEC halves).
+    Unmodelled(Op),
 }
 
 impl std::fmt::Display for CfgError {
@@ -30,6 +32,7 @@ impl std::fmt::Display for CfgError {
             CfgError::FallsOff => f.write_str("control runs off the end of the code"),
             CfgError::Indirect(op) => write!(f, "{} jumps to a register", op.name()),
             CfgError::Irreducible => f.write_str("a loop with more than one entry"),
+            CfgError::Unmodelled(op) => write!(f, "{} isn't modelled yet", op.name()),
         }
     }
 }
@@ -277,6 +280,7 @@ fn flow(inst: &Inst, at: u32) -> Result<Flow, CfgError> {
         SCbranchExecz => Flow::Branch(Cond::Execz, target()?),
         SCbranchExecnz => Flow::Branch(Cond::Execnz, target()?),
         SSetpcB64 | SSwappcB64 | SCallB64 | SRfeB64 => return Err(CfgError::Indirect(inst.op)),
+        SSubvectorLoopBegin | SSubvectorLoopEnd => return Err(CfgError::Unmodelled(inst.op)),
         _ => Flow::Next,
     })
 }
@@ -374,6 +378,13 @@ mod tests {
             fields: Fields::Sop1 { sdst: crate::isa::Operand::Sgpr(0), src0: crate::isa::Operand::Sgpr(2) },
         };
         assert_eq!(build(&[setpc.encode()]).unwrap_err(), CfgError::Indirect(Op::SSetpcB64));
+        let subvector = Inst {
+            op: Op::SSubvectorLoopBegin,
+            words: 1,
+            fields: Fields::Sopk { sdst: crate::isa::Operand::Sgpr(0), simm16: 1, imm32: None },
+        };
+        let p = build(&[subvector.encode(), sopp(Op::SEndpgm, 0)]);
+        assert_eq!(p.unwrap_err(), CfgError::Unmodelled(Op::SSubvectorLoopBegin));
         // A branch into the literal of a two-word instruction.
         let lit = decode(&[0x7E00_02FF, 0x3F80_0000], 0).unwrap().encode();
         assert_eq!(build(&[sopp(Op::SCbranchScc0, 1), lit, sopp(Op::SEndpgm, 0)]).unwrap_err(), CfgError::BadTarget(2));
