@@ -10,7 +10,9 @@
 //! The CBV/SRV/UAV heap holds the directory's top level, its blocks and the sampler remap at the places the Core's own
 //! heap gives them (`xs::heaps`), then the read view and write twin of the title memory a dispatch is given: its ranges
 //! packed page by page into one buffer (`xs::bindless::Packed`), each address at its offset in its 64 KiB page. Pages
-//! no range touches stay unmapped. The heap's upper half, from `Bindings::uav_offset`, is empty: nothing here is
+//! no range touches stay unmapped. The buffer is in `UNORDERED_ACCESS` for the dispatch, since shaders may write it,
+//! so shaders read it through the write view too: a read through the read view of memory in that state is invalid
+//! D3D12 (a buffer is in one state at a time), however WARP takes it. The heap's upper half, from `Bindings::uav_offset`, is empty: nothing here is
 //! mirrored from a console heap, and every descriptor table is unresolved.
 //!
 //! `XSEMU_WARP_DLL` names a `d3d10warp.dll` to use instead of the system's (it is loaded before the device, so D3D12

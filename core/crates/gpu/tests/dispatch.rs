@@ -124,8 +124,8 @@ fn lanes_on_warp_by_group_size() {
 
 /// `[numthreads(64, 1, 1)]`, shader model 6.6: with `A` the first two dwords of `b0` (low, high), thread `t` follows
 /// the binding contract's directory by hand for `a = A + 4t` (its top level and blocks named by `b1`), stores the dword
-/// it finds there through the page's read view at dword `t` of `u0, space 100`, and writes `t` to `a` through the
-/// page's write view.
+/// it finds there through the page's write view (memory a dispatch writes is read through it) at dword `t` of
+/// `u0, space 100`, and writes `t` to `a` through the same view.
 fn title_memory_shader() -> Vec<u8> {
     let mut m = Module::new();
     let void = m.void();
@@ -161,7 +161,6 @@ fn title_memory_shader() -> Vec<u8> {
     let dump_props = props(&mut m, [0x1000 | i64::from(shape::RAW_BUFFER), 0]);
     let top_props = props(&mut m, [shape::STRUCTURED_BUFFER.into(), 4]);
     let block_props = props(&mut m, [shape::STRUCTURED_BUFFER.into(), 16]);
-    let srv_props = props(&mut m, [shape::RAW_BUFFER.into(), 0]);
     let uav_props = dump_props;
     let b0 = bound(&mut m, Class::Cbv, 0, 0);
     let b1 = bound(&mut m, Class::Cbv, 1, 0);
@@ -212,16 +211,15 @@ fn title_memory_shader() -> Vec<u8> {
     let slot = b.bin(BinOp::Or, block, page);
     let blocks = heap(&mut b, blocks_index, false, block_props);
     let entry = load_x(&mut b, blocks, slot, zero, 0xF);
-    let (srv, uav, offset) = (b.extract_value(entry, 0), b.extract_value(entry, 1), b.extract_value(entry, 2));
+    let (uav, offset) = (b.extract_value(entry, 1), b.extract_value(entry, 2));
     let at = b.bin(BinOp::Add, offset, in_page);
     let undef = b.module.undef(i32_ty);
-    let read = heap(&mut b, srv, true, srv_props);
-    let v = load_x(&mut b, read, at, undef, 1);
+    let memory = heap(&mut b, uav, true, uav_props);
+    let v = load_x(&mut b, memory, at, undef, 1);
     let v = b.extract_value(v, 0);
     let args = vec![b.module.i32(140), dump, dump_at, undef, v, undef, undef, undef, b.module.i8(1), b.module.i32(4)];
     b.call(store, args);
-    let write = heap(&mut b, uav, true, uav_props);
-    let args = vec![b.module.i32(140), write, at, undef, tid, undef, undef, undef, b.module.i8(1), b.module.i32(4)];
+    let args = vec![b.module.i32(140), memory, at, undef, tid, undef, undef, undef, b.module.i8(1), b.module.i32(4)];
     b.call(store, args);
     b.ret(None);
     let main = b.finish();
