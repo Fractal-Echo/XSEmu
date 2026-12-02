@@ -15,5 +15,8 @@ xsemu-memory.workspace = true
 xsemu-telemetry.workspace = true
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
 
+[dev-dependencies]
+xsemu-loader = { workspace = true, features = ["testpe"] }
+
 [lints]
 workspace = true

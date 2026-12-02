@@ -1,6 +1,7 @@
 //! A small PE32+ image built byte by byte for the tests: four sections, two imported modules (by
-//! name and by ordinal), one delay-loaded module, a TLS directory with one callback, and the
-//! relocations for every absolute address in it.
+//! name and by ordinal), one delay-loaded module, a TLS directory with one callback, an export
+//! directory (a function, an empty slot and a forwarder), and the relocations for every absolute
+//! address in it.
 
 pub const BASE: u64 = 0x1_4000_0000;
 const HEADERS: u32 = 0x400;
@@ -74,6 +75,7 @@ impl Builder {
             i.u32(o + 112 + n * 8, rva);
             i.u32(o + 116 + n * 8, size);
         };
+        dir(&mut i, 0, 0x3280, 0xa0);
         dir(&mut i, 1, 0x3000, 60);
         dir(&mut i, 9, 0x3080, 40);
         dir(&mut i, 13, 0x3040, 64);
@@ -127,6 +129,24 @@ impl Builder {
         i.u32(at(0x30a0), 0x20);
         i.bytes(at(0x3100), &[7; 16]);
         i.u64(at(0x3140), BASE + 0x1020);
+
+        i.u32(at(0x3280 + 12), 0x32d0);
+        i.u32(at(0x3280 + 16), 5);
+        i.u32(at(0x3280 + 20), 3);
+        i.u32(at(0x3280 + 24), 2);
+        i.u32(at(0x3280 + 28), 0x32b0);
+        i.u32(at(0x3280 + 32), 0x32c0);
+        i.u32(at(0x3280 + 36), 0x32c8);
+        for (k, rva) in [0x1000u32, 0, 0x3300].iter().enumerate() {
+            i.u32(at(0x32b0 + k as u32 * 4), *rva);
+        }
+        i.u32(at(0x32c0), 0x32e0);
+        i.u32(at(0x32c4), 0x32f0);
+        i.u16(at(0x32c8), 0);
+        i.u16(at(0x32ca), 2);
+        for (rva, n) in [(0x32d0, "sample.dll"), (0x32e0, "Entry"), (0x32f0, "Forwarded"), (0x3300, "kernel.Implemented")] {
+            i.bytes(at(rva), n.as_bytes());
+        }
 
         let r = at(0x4000);
         i.u32(r, 0x2000);

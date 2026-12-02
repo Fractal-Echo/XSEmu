@@ -13,7 +13,7 @@ use windows::Win32::System::Diagnostics::Debug::{
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 use crate::pe::{Dir, Error, Pe, Section};
-use crate::{Loaded, Resolver};
+use crate::{ExportTable, Laid, Loaded, Resolver};
 
 const RUNTIME_FUNCTION_SIZE: u32 = 12;
 
@@ -98,6 +98,37 @@ pub fn map(pe: &Pe, file: &[u8], resolver: &dyn Resolver) -> Result<Mapped, Erro
 
 /// Maps the image into address space reserved for it by [`reserve`].
 pub fn map_in(reserved: Reserved, pe: &Pe, file: &[u8], resolver: &dyn Resolver) -> Result<Mapped, Error> {
+    stage(reserved, pe, file)?.finish(pe, resolver)
+}
+
+/// An image laid out and relocated in its reservation, still read-write and unbound: its exports
+/// can answer other images' imports before its own are bound.
+pub struct Staged {
+    region: Region,
+    laid: Laid,
+    at_preferred_base: bool,
+}
+
+impl Staged {
+    pub fn base(&self) -> u64 {
+        self.region.base()
+    }
+
+    pub fn exports(&self) -> &ExportTable {
+        &self.laid.exports
+    }
+
+    /// Binds the imports, protects the sections and registers the unwind table.
+    pub fn finish(self, pe: &Pe, resolver: &dyn Resolver) -> Result<Mapped, Error> {
+        let Staged { mut region, laid, at_preferred_base } = self;
+        // SAFETY: \`stage\` committed the whole region read-write and only this value refers to it.
+        let loaded = laid.bind(unsafe { region.bytes_mut() }, resolver)?;
+        protect_and_register(pe, region, loaded, at_preferred_base)
+    }
+}
+
+/// Commits the reservation and lays the image out in it.
+pub fn stage(reserved: Reserved, pe: &Pe, file: &[u8]) -> Result<Staged, Error> {
     let size = pe.size_of_image as usize;
     let Reserved { mut region, at_preferred_base } = reserved;
     if region.len() != size {
@@ -106,8 +137,12 @@ pub fn map_in(reserved: Reserved, pe: &Pe, file: &[u8], resolver: &dyn Resolver)
     region.commit(0, size, Protect::ReadWrite).map_err(os("committing the image"))?;
     let base = region.base();
     // SAFETY: the whole region was just committed read-write and nothing else refers to it.
-    let loaded = crate::load(pe, file, unsafe { region.bytes_mut() }, base, resolver)?;
+    let laid = crate::lay_out(pe, file, unsafe { region.bytes_mut() }, base)?;
+    Ok(Staged { region, laid, at_preferred_base })
+}
 
+fn protect_and_register(pe: &Pe, region: Region, loaded: Loaded, at_preferred_base: bool) -> Result<Mapped, Error> {
+    let (base, size) = (region.base(), region.len());
     let protect = |offset: u32, len: u32, p: Protect| region.protect(offset as usize, len as usize, p).map_err(os("protecting the image"));
     protect(0, pe.size_of_headers.max(1), Protect::Read)?;
     for s in &pe.sections {
