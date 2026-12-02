@@ -10,6 +10,7 @@
 #ifdef Q_OS_WIN
 #include <windows.h>
 #include <dxgi.h>
+#include <d3d12.h>
 #endif
 
 namespace {
@@ -40,6 +41,36 @@ QString readTrimmed(const QString& path)
 }
 #endif
 
+#ifdef Q_OS_WIN
+// D3D12_OPTIONS16 of the adapter's device, the way VIctory-SandBar asks it (crates/victory-gpu/src/
+// cardpool.rs): Unknown when there is no Direct3D 12 or its runtime does not know the query. The two
+// values are from the public DirectX-Headers d3d12.h (MIT), so an older Windows SDK builds this too.
+GpuUploadHeaps askUploadHeaps(IDXGIAdapter1* adapter)
+{
+    constexpr auto kOptions16 = static_cast<D3D12_FEATURE>(45); // D3D12_FEATURE_D3D12_OPTIONS16
+    struct Options16 {
+        BOOL dynamicDepthBiasSupported;
+        BOOL gpuUploadHeapSupported;
+    };
+    const HMODULE d3d12 = LoadLibraryW(L"d3d12.dll");
+    if (!d3d12)
+        return GpuUploadHeaps::Unknown;
+    GpuUploadHeaps answer = GpuUploadHeaps::Unknown;
+    using CreateDevice = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+    if (const auto create = reinterpret_cast<CreateDevice>(reinterpret_cast<void*>(GetProcAddress(d3d12, "D3D12CreateDevice")))) {
+        ID3D12Device* device = nullptr;
+        if (SUCCEEDED(create(adapter, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) && device) {
+            Options16 options{};
+            if (SUCCEEDED(device->CheckFeatureSupport(kOptions16, &options, sizeof(options))))
+                answer = options.gpuUploadHeapSupported ? GpuUploadHeaps::Supported : GpuUploadHeaps::Unsupported;
+            device->Release();
+        }
+    }
+    FreeLibrary(d3d12);
+    return answer;
+}
+#endif
+
 }
 
 quint64 HardwareInfo::availableRam()
@@ -66,6 +97,7 @@ HardwareInfo HardwareInfo::read()
     IDXGIFactory1* factory = nullptr;
     if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory) {
         IDXGIAdapter1* adapter = nullptr;
+        UINT chosen = UINT(-1);
         for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
             DXGI_ADAPTER_DESC1 desc{};
             const bool ok = SUCCEEDED(adapter->GetDesc1(&desc));
@@ -77,7 +109,13 @@ HardwareInfo HardwareInfo::read()
                 hw.gpuName = QString::fromWCharArray(desc.Description).trimmed();
                 hw.dedicatedVramBytes = desc.DedicatedVideoMemory;
                 hw.gpuVendorId = desc.VendorId;
+                chosen = i;
             }
+        }
+        // only a runner for NVIDIA cards asks (Runners::gpuUploadHeapsProblem), so no other GPU gets a device made on it
+        if (hw.gpuVendorId == 0x10DE && chosen != UINT(-1) && SUCCEEDED(factory->EnumAdapters1(chosen, &adapter))) {
+            hw.gpuUploadHeaps = askUploadHeaps(adapter);
+            adapter->Release();
         }
         factory->Release();
     }
@@ -112,6 +150,9 @@ HardwareInfo HardwareInfo::read()
         if (!vramGb.isEmpty())
             hw.dedicatedVramBytes = vramGb.toULongLong() * 1024ULL * 1024 * 1024;
     }
+    const QString heaps = qEnvironmentVariable("XSEMU_GPU_UPLOAD_HEAPS");
+    if (!heaps.isEmpty())
+        hw.gpuUploadHeaps = heaps == QLatin1String("1") ? GpuUploadHeaps::Supported : GpuUploadHeaps::Unsupported;
     return hw;
 }
 

@@ -221,6 +221,7 @@ private slots:
     void thePickerListsTheNewestReleasesFirst();
     void aChosenReleaseInstallsAndRollsBack();
     void aSourcePickerListsTagsAndCommits();
+    void aReleaseNamedForItsVersionAndCommitIsFollowed();
 
 private:
     // A manager with no cached answers, pointed at the local API.
@@ -312,6 +313,8 @@ void TestRunnerUpdate::initTestCase()
         source.insert(QStringLiteral("artifacts"), QJsonObject{{QStringLiteral("runner.tar"), QStringLiteral("runner.tar")}});
     }
     feed.insert(sourceId(), source);
+    // VIctory-SandBar at its curated pin, only lifted off Windows
+    feed.insert(QStringLiteral("sandbar"), QJsonObject{{QStringLiteral("keep"), true}});
     const QString feedPath = m_dir.filePath(QStringLiteral("feed.json"));
     writeFile(feedPath, QJsonDocument(feed).toJson());
     qputenv("XSEMU_RUNNER_FEED", feedPath.toUtf8());
@@ -1282,6 +1285,37 @@ void TestRunnerUpdate::aRepairKeepsTheInstalledRelease()
     QCOMPARE(st.installedVersion, QStringLiteral("v0.2.2")); // the release it had, not the older pin
     QCOMPARE(st.state, RunnerManager::State::Installed);
     QVERIFY(QFileInfo::exists(st.executable));
+}
+
+// VIctory-SandBar names each release's zip for its version and commit (VIctory-SandBar-0.3.0-e8d65e5a.zip)
+// and publishes a .sha256 beside it: the check takes the zip of the newer release, with its digest.
+void TestRunnerUpdate::aReleaseNamedForItsVersionAndCommitIsFollowed()
+{
+    auto manager = freshManager();
+    const RunnerSpec* spec = Runners::find(QStringLiteral("sandbar"));
+    QVERIFY(spec);
+    installedRecord(*spec, QStringLiteral("v0.3.0"));
+    const QString zip = QStringLiteral("VIctory-SandBar-0.4.0-1a2b3c4d.zip");
+    const QString base = QStringLiteral("https://github.com/SandBar-developer/VIctory-SandBar/releases/download/v0.4.0/");
+    m_github.routes.insert(QStringLiteral("/repos/SandBar-developer/VIctory-SandBar/releases/latest"),
+                           {200, releaseBody(QStringLiteral("v0.4.0"), {releaseAsset(QStringLiteral("VIctory-SandBar-0.4.0-1a2b3c4d.sha256"), base + QStringLiteral("VIctory-SandBar-0.4.0-1a2b3c4d.sha256"),
+                                                                                     QString(64, QLatin1Char('1'))),
+                                                                        releaseAsset(zip, base + zip, QString(64, QLatin1Char('d')))})});
+    QSignalSpy done(&manager->updates(), &RunnerUpdate::finished);
+    QVERIFY(manager->checkForUpdates());
+    QVERIFY(done.wait(15000));
+
+    const RunnerManager::Status st = manager->status(QStringLiteral("sandbar"));
+    QCOMPARE(st.state, RunnerManager::State::UpdateAvailable);
+    QCOMPARE(st.updateVersion, QStringLiteral("v0.4.0"));
+    QVERIFY(st.updateVerified);
+    const RunnerUpdate::Entry entry = manager->updates().entry(QStringLiteral("sandbar"));
+    QCOMPARE(entry.assetName, zip);
+    QCOMPARE(entry.assetUrl, base + zip);
+    QCOMPARE(entry.sha256, QString(64, QLatin1Char('d')));
+    // a fresh install still takes the compiled pin
+    QCOMPARE(spec->pinnedVersion(), QStringLiteral("v0.3.0"));
+    clearInstalledRecords();
 }
 
 QTEST_MAIN(TestRunnerUpdate)

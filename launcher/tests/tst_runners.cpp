@@ -11,6 +11,8 @@
 #include "RunnerInstall.h"
 #include "RunnerManager.h"
 
+#include <algorithm>
+
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
@@ -67,6 +69,11 @@ private slots:
     void portWatchLaunchContracts();
     void darnerReplacesVictoryNvidia();
     void darnerCarriesVictoryNvidiaSettings();
+    void sandbarRunner();
+    void sandbarSettingsReachItsRuns();
+    void sandbarUploadHeapDetection();
+    void sandbarRecommendation();
+    void sandbarInstallsFromItsZip();
     void defaultRunnerFallsBackToARunner();
     void recommendation();
     void parsers_data();
@@ -207,7 +214,7 @@ void TestRunners::initTestCase()
                                                                 {QStringLiteral("url"), QUrl::fromLocalFile(m_zip).toString()},
                                                                 {QStringLiteral("executable"), QStringLiteral("native/engine")}});
     feed.insert(QStringLiteral("percyscarlett"), QJsonObject{{QStringLiteral("keep"), true}});
-    for (const char* id : {"darner", "victory-nvidia", "xvalkyrie", "openscarlett", "mandy", "victory-lite", "foxhound", "whiplash-amd", "whiplash-nvidia"})
+    for (const char* id : {"sandbar", "darner", "victory-nvidia", "xvalkyrie", "openscarlett", "mandy", "victory-lite", "foxhound", "whiplash-amd", "whiplash-nvidia"})
         feed.insert(QLatin1String(id), QJsonObject{{QStringLiteral("keep"), true}});
     feed.insert(QStringLiteral("victory-dexnom"), QJsonObject{{QStringLiteral("commit"), m_commit.isEmpty() ? QString(40, QLatin1Char('0')) : m_commit},
                                                                {QStringLiteral("repo"), QUrl::fromLocalFile(repo).toString()},
@@ -233,7 +240,7 @@ void TestRunners::initTestCase()
 void TestRunners::curatedList()
 {
     const QList<RunnerSpec>& list = Runners::curated();
-    QCOMPARE(list.size(), 14);
+    QCOMPARE(list.size(), 15);
     // runners only: no Core ships with the launcher, and the protocol Core is in the list only while
     // XSEMU_EMULATOR names a program (this test sets none)
     QVERIFY(!Runners::find(QStringLiteral("xsemu")));
@@ -985,6 +992,240 @@ void TestRunners::darnerReplacesVictoryNvidia()
     QVERIFY(m.isInstallable(nv->id));
     QVERIFY(QFileInfo::exists(exe));
     QVERIFY(QDir(nv->dataDir()).removeRecursively());
+}
+
+// VIctory-SandBar: installed from its GitHub release (the zip whose SHA-256 its .sha256 publishes),
+// started with `victory play`, its home in its own runner folder, MFG Unlocker off.
+void TestRunners::sandbarRunner()
+{
+    const RunnerSpec* sb = Runners::find(QStringLiteral("sandbar"));
+    QVERIFY(sb);
+    QCOMPARE(sb->name, QStringLiteral("VIctory-SandBar"));
+    QCOMPARE(sb->repo, QStringLiteral("SandBar-developer/VIctory-SandBar"));
+    QCOMPARE(sb->licence, QStringLiteral("GPL-3.0-or-later"));
+    QCOMPARE(sb->install, RunnerSpec::Install::ReleaseAsset);
+    QVERIFY(sb->isPinned());
+    QCOMPARE(sb->pinnedVersion(), QStringLiteral("v0.3.0"));
+    QCOMPARE(sb->assetName, QStringLiteral("VIctory-SandBar-0.3.0-e8d65e5a.zip"));
+    // VIctory-SandBar-0.3.0-e8d65e5a.sha256 as the release publishes it (and GitHub's digest of the zip)
+    QCOMPARE(sb->assetSha256, QStringLiteral("e10142e7df945476e5b2d5ee1f1a635bd4941b09547d8a28fb3003a2e39c93b0"));
+    QCOMPARE(sb->downloadUrl(), QStringLiteral("https://github.com/SandBar-developer/VIctory-SandBar/releases/download/v0.3.0/VIctory-SandBar-0.3.0-e8d65e5a.zip"));
+    QCOMPARE(sb->executable, QStringLiteral("victory.exe"));
+    QCOMPARE(sb->recommendFor, RunnerSpec::Vendor::Nvidia);
+    QVERIFY(sb->recommendNeedsGpuUploadHeaps);
+    QVERIFY(sb->disclaimer.contains(QStringLiteral("Windows 11 24H2 (build 26100)")));
+    QVERIFY(sb->disclaimer.contains(QStringLiteral("RTX 20 and GTX 16")));
+    QVERIFY(sb->replacedBy.isEmpty());
+    // ahead of Darner in the list, which stays installable and selectable
+    const QList<RunnerSpec>& list = Runners::curated();
+    const auto at = [&list](const char* id) {
+        return std::find_if(list.begin(), list.end(), [id](const RunnerSpec& r) { return r.id == QLatin1String(id); }) - list.begin();
+    };
+    QVERIFY(at("sandbar") < at("darner"));
+    QVERIFY(Runners::find(QStringLiteral("darner"))->replacedBy.isEmpty());
+
+    const QString gameExe = QStringLiteral("C:/g/game_scarlett_master.exe");
+    const auto seriesS = sb->tokens(QStringLiteral("C:/g"), gameExe, QStringLiteral("T"), QStringLiteral("lockhart"), 0);
+    const QStringList mfgOff = {QStringLiteral("--set"), QStringLiteral("VICTORY_MFG_UNLOCKER=0"), QStringLiteral("--set"), QStringLiteral("VICTORY_FORCE_MFG_RTX40=0")};
+    QCOMPARE(sb->runArguments(seriesS, {}, {}), QStringList({QStringLiteral("play"), QDir::toNativeSeparators(gameExe), QStringLiteral("--series-s")}) + mfgOff);
+    const auto seriesX = sb->tokens(QStringLiteral("C:/g"), gameExe, QStringLiteral("T"), QStringLiteral("anaconda"), 0);
+    QCOMPARE(sb->runArguments(seriesX, {}, {}), QStringList({QStringLiteral("play"), QDir::toNativeSeparators(gameExe)}) + mfgOff);
+
+    // its home is the runner folder; a launcher-wide cache folder or config never reaches it
+    qputenv("VICTORY_CACHE_DIR", "D:/elsewhere");
+    qputenv("VICTORY_CONFIG", "D:/elsewhere/victory.toml");
+    const QProcessEnvironment env = sb->processEnvironment(seriesS, {}, false);
+    qunsetenv("VICTORY_CACHE_DIR");
+    qunsetenv("VICTORY_CONFIG");
+    QCOMPARE(QDir::fromNativeSeparators(env.value(QStringLiteral("VICTORY_HOME"))), sb->dataDir());
+    QVERIFY(QDir::fromNativeSeparators(env.value(QStringLiteral("VICTORY_GAME_DIR"))).endsWith(QStringLiteral(":/g")));
+    QCOMPARE(QDir::fromNativeSeparators(env.value(QStringLiteral("VICTORY_DATA_DIR"))), sb->dataDir() + QStringLiteral("/data"));
+    QVERIFY(!env.contains(QStringLiteral("VICTORY_CACHE_DIR")));
+    QVERIFY(!env.contains(QStringLiteral("VICTORY_CONFIG")));
+    QCOMPARE(sb->resolvedCacheDir(), sb->dataDir() + QStringLiteral("/cache"));
+
+    // the pre-cache is its preload, read with Darner's parser (the same lines)
+    QVERIFY(sb->supportsPrecache());
+    QCOMPARE(sb->precache.size(), 1);
+    QCOMPARE(sb->precache.first().args, QStringList{QStringLiteral("preload")});
+    QCOMPARE(sb->precache.first().parser, QStringLiteral("darner-preload"));
+    QCOMPARE(sb->precacheMethod, QStringLiteral("victory.exe preload"));
+}
+
+// Every switch and per-game choice on SandBar's card reaches `victory play` as a --set, which wins
+// over what its F1 menu saved; at the runner's default a switch passes nothing, so the F1 menu rules.
+void TestRunners::sandbarSettingsReachItsRuns()
+{
+    const RunnerSpec* sb = Runners::find(QStringLiteral("sandbar"));
+    QVERIFY(sb);
+    const QString gameExe = QStringLiteral("C:/g/game_scarlett_master.exe");
+    const auto tokens = sb->tokens(QStringLiteral("C:/g"), gameExe, QStringLiteral("T"), QStringLiteral("lockhart"), 0);
+    const QStringList base = sb->runArguments(tokens, {}, {});
+    const auto extra = [&](const QHash<QString, bool>& choices, const QVariantMap& overrides) { return sb->runArguments(tokens, choices, overrides).mid(base.size()); };
+    const auto set = [](const QString& nameValue) { return QStringList{QStringLiteral("--set"), nameValue}; };
+
+    const QList<QPair<QString, QString>> switches = {{QStringLiteral("fullscreen"), QStringLiteral("VICTORY_FULLSCREEN=1")},
+                                                     {QStringLiteral("fpsLine"), QStringLiteral("VICTORY_FPS_LINE=0")},
+                                                     {QStringLiteral("reflections"), QStringLiteral("VICTORY_AMBIENT_SPECULAR=1")},
+                                                     {QStringLiteral("mouseKeyboard"), QStringLiteral("VICTORY_MNK=1")},
+                                                     {QStringLiteral("mouseCapture"), QStringLiteral("VICTORY_MOUSE_CAPTURE=1")},
+                                                     {QStringLiteral("englishKeys"), QStringLiteral("VICTORY_IME_ENGLISH=1")}};
+    QCOMPARE(sb->options.size(), switches.size());
+    for (const auto& [key, nameValue] : switches) {
+        const auto option = std::find_if(sb->options.begin(), sb->options.end(), [&key](const RunnerSpec::Option& o) { return o.key == key; });
+        QVERIFY2(option != sb->options.end(), qPrintable(key));
+        QVERIFY2(!option->description.isEmpty() && option->environment.isEmpty(), qPrintable(key)); // `play` clears its environment
+        // its default passes nothing; the other side passes the switch
+        QVERIFY2(extra({{key, option->on}}, {}).isEmpty(), qPrintable(key));
+        QCOMPARE(extra({{key, !option->on}}, {}), set(nameValue));
+    }
+    QVERIFY(std::find_if(sb->options.begin(), sb->options.end(), [](const RunnerSpec::Option& o) { return o.key == QLatin1String("fpsLine"); })->on);
+
+    const QList<std::tuple<QString, QString, QString>> settings = {
+        {QStringLiteral("fps"), QStringLiteral("16667"), QStringLiteral("VICTORY_FRAME_INTERVAL_US=16667")},
+        {QStringLiteral("vram"), QStringLiteral("8192"), QStringLiteral("VICTORY_VRAM_BUDGET_MB=8192")},
+        {QStringLiteral("dlssPreset"), QStringLiteral("auto"), QStringLiteral("VICTORY_DLSS_PRESET=auto")},
+        {QStringLiteral("ambient"), QStringLiteral("0"), QStringLiteral("VICTORY_AMBIENT=0")},
+        {QStringLiteral("fog"), QStringLiteral("1.5"), QStringLiteral("VICTORY_AMBIENT_AIR=1.5")},
+        {QStringLiteral("shadowLift"), QStringLiteral("0.15"), QStringLiteral("VICTORY_SHADOW_LIFT=0.15")},
+        {QStringLiteral("leaveOut"), QStringLiteral("731a39171b568298"), QStringLiteral("VICTORY_LEAVE_OUT=731a39171b568298")},
+        {QStringLiteral("controls"), QStringLiteral("gamepad"), QStringLiteral("VICTORY_CONTROLS=gamepad")}};
+    QCOMPARE(sb->settings.size(), settings.size());
+    for (const RunnerSpec::Setting& setting : sb->settings) {
+        QCOMPARE(setting.values.first(), QString());
+        QCOMPARE(setting.labels.size(), setting.values.size());
+        QVERIFY(!setting.description.isEmpty() && setting.variable.isEmpty());
+        for (const QString& value : setting.values.mid(1))
+            QVERIFY2(!value.isEmpty(), qPrintable(setting.key)); // an empty --set reads as on for some of its switches
+    }
+    for (const auto& [key, value, nameValue] : settings) {
+        QVERIFY2(extra({}, {{key, value}}) == set(nameValue), qPrintable(key));
+        // nothing reaches the environment: `play` would clear it
+        QVERIFY(sb->settingEnvironment({{key, value}}).isEmpty());
+    }
+    // a value the runner does not declare is ignored
+    QVERIFY(extra({}, {{QStringLiteral("vram"), QStringLiteral("999999")}}).isEmpty());
+}
+
+// Direct3D 12 GPU upload heaps: what Direct3D 12 answered decides; without an answer, the Windows build
+// and the card's name do.
+void TestRunners::sandbarUploadHeapDetection()
+{
+    using H = GpuUploadHeaps;
+    const quint32 nv = Runners::kVendorNvidia;
+    const QString rtx4080 = QStringLiteral("NVIDIA GeForce RTX 4080");
+    // the runtime's answer wins over everything else
+    QVERIFY(Runners::gpuUploadHeapsProblem(26100, nv, rtx4080, H::Supported).isEmpty());
+    QVERIFY(Runners::gpuUploadHeapsProblem(26200, nv, rtx4080, H::Unsupported).contains(QStringLiteral("resizable BAR")));
+    // no answer: build 26100 and up, and a GeForce RTX 30 or newer
+    QVERIFY(Runners::gpuUploadHeapsProblem(26100, nv, rtx4080, H::Unknown).isEmpty());
+    QVERIFY(Runners::gpuUploadHeapsProblem(26200, nv, QStringLiteral("NVIDIA GeForce RTX 3060 Laptop GPU"), H::Unknown).isEmpty());
+    QVERIFY(Runners::gpuUploadHeapsProblem(26100, nv, QStringLiteral("NVIDIA GeForce RTX 5090"), H::Unknown).isEmpty());
+    for (int build : {22631, 19045}) {
+        const QString why = Runners::gpuUploadHeapsProblem(build, nv, rtx4080, H::Unknown);
+        QVERIFY2(why.contains(QString::number(build)) && why.contains(QStringLiteral("26100")), qPrintable(why));
+    }
+    QVERIFY(Runners::gpuUploadHeapsProblem(0, nv, rtx4080, H::Unknown).contains(QStringLiteral("could not be read")));
+    for (const char* turing : {"NVIDIA GeForce RTX 2080 Ti", "NVIDIA GeForce RTX 2060 SUPER", "NVIDIA GeForce GTX 1660 Ti", "NVIDIA GeForce GTX 1650", "NVIDIA TITAN RTX",
+                               "Quadro RTX 5000"}) {
+        const QString why = Runners::gpuUploadHeapsProblem(26100, nv, QLatin1String(turing), H::Unknown);
+        QVERIFY2(why.contains(QStringLiteral("RTX 20 or GTX 16")), turing);
+    }
+    for (const char* older : {"NVIDIA GeForce GTX 1080", "NVIDIA GeForce GTX 970"})
+        QVERIFY2(Runners::gpuUploadHeapsProblem(26100, nv, QLatin1String(older), H::Unknown).contains(QStringLiteral("RTX 30 or newer")), older);
+    QVERIFY(!Runners::gpuUploadHeapsProblem(26100, Runners::kVendorAmd, QStringLiteral("AMD Radeon RX 7900 XTX"), H::Unknown).isEmpty());
+}
+
+// SandBar is the NVIDIA pick only where its memory model can work; elsewhere Darner is, and the reason
+// carries SandBar's disclaimer.
+void TestRunners::sandbarRecommendation()
+{
+    using H = GpuUploadHeaps;
+    auto all = [](const QString&) { return true; };
+    const auto vram = [](int gigabytes) { return quint64(gigabytes) * kGb; };
+    const QString rtx4080 = QStringLiteral("NVIDIA GeForce RTX 4080");
+    const Runners::PcFeatures win11_24h2{26100, H::Unknown};
+
+    const auto picked = Runners::recommend(Runners::kVendorNvidia, rtx4080, vram(16), 32 * kGb, all, win11_24h2);
+    QCOMPARE(picked.runnerId, QStringLiteral("sandbar"));
+    QVERIFY(picked.reason.contains(QStringLiteral("VIctory-SandBar continues VIctory-NVIDIA")));
+    QVERIFY(!picked.reason.contains(QStringLiteral("not recommended")));
+    QCOMPARE(Runners::recommend(Runners::kVendorNvidia, rtx4080, vram(16), 32 * kGb, all, {26100, H::Supported}).runnerId, QStringLiteral("sandbar"));
+
+    const RunnerSpec* sb = Runners::find(QStringLiteral("sandbar"));
+    // an older Windows, an RTX 20 card, or Direct3D 12 saying no: Darner, with the disclaimer as the reason
+    for (const auto& [pc, gpu] : QList<QPair<Runners::PcFeatures, QString>>{{{22631, H::Unknown}, rtx4080},
+                                                                          {{19045, H::Unknown}, rtx4080},
+                                                                          {win11_24h2, QStringLiteral("NVIDIA GeForce RTX 2080 SUPER")},
+                                                                          {{26100, H::Unsupported}, rtx4080}}) {
+        const auto rec = Runners::recommend(Runners::kVendorNvidia, gpu, vram(16), 32 * kGb, all, pc);
+        QCOMPARE(rec.runnerId, QStringLiteral("darner"));
+        QVERIFY2(rec.reason.contains(QStringLiteral("Darner (formerly VIctory-NVIDIA)")), qPrintable(rec.reason));
+        QVERIFY2(rec.reason.contains(QStringLiteral("VIctory-SandBar is not recommended here")), qPrintable(rec.reason));
+        QVERIFY2(rec.reason.contains(sb->disclaimer), qPrintable(rec.reason));
+    }
+    // less RAM than it asks for, or a GTX 10 card with no mesh shaders: Darner, nothing said of SandBar
+    QCOMPARE(Runners::recommend(Runners::kVendorNvidia, rtx4080, vram(16), 16 * kGb, all, win11_24h2).runnerId, QStringLiteral("darner"));
+    const auto gtx = Runners::recommend(Runners::kVendorNvidia, QStringLiteral("NVIDIA GeForce GTX 1080"), vram(8), 32 * kGb, all, win11_24h2);
+    QCOMPARE(gtx.runnerId, QStringLiteral("darner"));
+    QVERIFY(!gtx.reason.contains(QStringLiteral("SandBar")));
+    // not installable here (on Linux, or not pinned): Darner
+    auto withoutSandbar = [](const QString& id) { return id != QLatin1String("sandbar"); };
+    QCOMPARE(Runners::recommend(Runners::kVendorNvidia, rtx4080, vram(16), 32 * kGb, withoutSandbar, win11_24h2).runnerId, QStringLiteral("darner"));
+    // an AMD card never gets it
+    QVERIFY(Runners::recommend(Runners::kVendorAmd, QStringLiteral("AMD Radeon RX 7900 XTX"), vram(24), 64 * kGb, all, win11_24h2).runnerId != QLatin1String("sandbar"));
+}
+
+// Its release zip holds victory.exe at the root beside its docs: it installs as it is, checked against
+// the pinned SHA-256 first.
+void TestRunners::sandbarInstallsFromItsZip()
+{
+    if (QStandardPaths::findExecutable(QStringLiteral("unzip")).isEmpty() && QStandardPaths::findExecutable(QStringLiteral("tar")).isEmpty())
+        QSKIP("no unzip or tar to unpack a zip with");
+    const QString tree = m_dir.filePath(QStringLiteral("sandbar-zip"));
+    for (const QString& name : {QStringLiteral("victory.exe"), QStringLiteral("LICENSE"), QStringLiteral("SOURCE.txt"), QStringLiteral("Play-MyRig.cmd"),
+                                QStringLiteral("docs/settings.md"), QStringLiteral("scripts/play-rig.ps1")}) {
+        QVERIFY(QDir().mkpath(QFileInfo(QDir(tree).filePath(name)).absolutePath()));
+        QFile f(QDir(tree).filePath(name));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("fixture " + name.toUtf8());
+    }
+    const QString zip = m_dir.filePath(QStringLiteral("VIctory-SandBar-0.3.0-e8d65e5a.zip"));
+#ifdef Q_OS_WIN
+    QVERIFY(run(QStringLiteral("tar"), {QStringLiteral("-a"), QStringLiteral("-c"), QStringLiteral("-f"), zip, QStringLiteral("victory.exe"), QStringLiteral("LICENSE"),
+                                      QStringLiteral("SOURCE.txt"), QStringLiteral("Play-MyRig.cmd"), QStringLiteral("docs"), QStringLiteral("scripts")}, tree));
+#else
+    QVERIFY(run(QStringLiteral("python3"), {QStringLiteral("-c"), QStringLiteral("import shutil,sys; shutil.make_archive(sys.argv[1][:-4], 'zip', sys.argv[2])"), zip, tree}, m_dir.path()));
+#endif
+    RunnerSpec spec = *Runners::find(QStringLiteral("sandbar"));
+    spec.id = QStringLiteral("sandbar-fixture");
+    spec.windowsOnly = false;
+    spec.assetUrl = QUrl::fromLocalFile(zip).toString();
+    {
+        // the curated pin is the real release's hash: this fixture is refused, and nothing is installed
+        RunnerInstall installer(spec);
+        QSignalSpy done(&installer, &RunnerInstall::finished);
+        installer.start();
+        QVERIFY(done.count() == 1 || done.wait(30000));
+        QVERIFY(!done.first().at(0).toBool());
+        QVERIFY(done.first().at(1).toString().contains(QStringLiteral("pinned SHA-256")));
+        QVERIFY(!QFileInfo::exists(QDir(spec.installDir()).filePath(spec.executable)));
+    }
+    spec.assetSha256 = sha256(zip);
+    RunnerInstall installer(spec);
+    QSignalSpy done(&installer, &RunnerInstall::finished);
+    installer.start();
+    QVERIFY(done.count() == 1 || done.wait(30000));
+    QVERIFY2(done.first().at(0).toBool(), qPrintable(done.first().at(1).toString()));
+    QFile exe(QDir(spec.installDir()).filePath(QStringLiteral("victory.exe")));
+    QVERIFY(exe.open(QIODevice::ReadOnly));
+    QCOMPARE(exe.readAll(), QByteArray("fixture victory.exe"));
+    QVERIFY(QFileInfo::exists(QDir(spec.installDir()).filePath(QStringLiteral("docs/settings.md"))));
+    QFile record(QDir(spec.dataDir()).filePath(QStringLiteral("runner.json")));
+    QVERIFY(record.open(QIODevice::ReadOnly));
+    const auto metadata = QJsonDocument::fromJson(record.readAll()).object();
+    QCOMPARE(metadata.value(QStringLiteral("version")).toString(), QStringLiteral("v0.3.0"));
+    QCOMPARE(metadata.value(QStringLiteral("executable")).toString(), QStringLiteral("victory.exe"));
 }
 
 // VIctory-NVIDIA's F1 choices (victory-settings.txt in its runner folder) become Darner's before its

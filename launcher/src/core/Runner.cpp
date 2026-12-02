@@ -15,6 +15,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
 
 QString RunnerSpec::pinnedVersion() const
 {
@@ -490,6 +491,118 @@ QList<RunnerSpec> build()
     pc.stopGraceMs = 10000;
     pc.embed = RunnerSpec::Embed::Docked;
 
+    // SandBar-developer/VIctory-SandBar (GPL-3.0-or-later; not a GitHub fork, but it carries VIctory-NVIDIA's
+    // history up to 2026-11-29 and foxhound's work under it): VIctory-NVIDIA's `victory play`, F1 menu
+    // and switches, plus a memory model that places the title's memory in the card's own memory over
+    // resizable BAR. Each release is a zip with victory.exe at its root and a .sha256 beside it; the pin
+    // below is that file's SHA-256, which is also GitHub's digest of the asset. Asset names carry the
+    // version and the commit (VIctory-SandBar-<version>-<commit>.zip), which pin_runners.py and
+    // RunnerUpdate follow. Like VIctory-NVIDIA, `play` clears every VICTORY_* it was started with but
+    // its paths (play.rs, KEPT), and what its F1 menu saved in victory-settings.txt wins over its own
+    // flags, so every choice here is a `--set`, which wins over both (play.rs, settings()).
+    const auto victorySet = [](const QString& name, const QString& value) { return QStringList{QStringLiteral("--set"), name + QLatin1Char('=') + value}; };
+    RunnerSpec sb;
+    sb.id = QStringLiteral("sandbar");
+    sb.name = QStringLiteral("VIctory-SandBar");
+    sb.repo = QStringLiteral("SandBar-developer/VIctory-SandBar");
+    sb.badge = QStringLiteral("NVIDIA RTX \u00B7 resizable BAR");
+    sb.recommendFor = RunnerSpec::Vendor::Nvidia;
+    // its README asks for 32 GB of RAM and an RTX card (mesh shaders and shader model 6.6); a 32 GB
+    // PC reports a little under 32 GiB, so the bar is 30 GiB, as Foxhound's is
+    sb.recommendMinRamBytes = 30ULL * 1024 * 1024 * 1024;
+    sb.recommendNeedsMeshShaders = true;
+    sb.recommendNeedsGpuUploadHeaps = true;
+    // its README's requirement, as its author words it, tidied for the card
+    sb.disclaimer = QStringLiteral("VIctory-SandBar's memory model puts the title's memory in the card's own memory through resizable BAR (ReBar), using Direct3D 12 GPU upload heaps. "
+                                   "Microsoft's runtime offers them only on Windows 11 24H2 (build 26100) or newer, and only when all of the card's memory is visible through ReBar. "
+                                   "Windows 10 and Windows 11 23H2 or older never offer them, even with ReBar on. "
+                                   "NVIDIA gives GeForce RTX 20 and GTX 16 cards no ReBar support, so they cannot use it at all.");
+    sb.recommendWhy = QStringLiteral("VIctory-SandBar continues VIctory-NVIDIA with a memory model for GeForce RTX cards with resizable BAR");
+    sb.summary = QStringLiteral("VIctory-NVIDIA continued, with DLSS, frame generation and the title's memory placed in the card's memory over resizable BAR.");
+    sb.licence = QStringLiteral("GPL-3.0-or-later");
+    sb.note = QStringLiteral("Without GPU upload heaps it still runs, a little slower, and says so in a message box at the start. RTX 20 runs it without the memory model; "
+                             "GTX cards do not run it. Needs 32 GB of RAM. "
+                             "Its first start asks whether to fetch NVIDIA's DLSS files from NVIDIA's GitHub (and on Windows 10 Microsoft's Direct3D 12 runtime); "
+                             "the runner does that itself, this launcher never does. MFG Unlocker, a third-party mod it can load, stays off. "
+                             "It reports the game's licence as active. victory.exe is unsigned, so Windows and some antivirus programs warn about it.");
+    sb.windowsOnly = true;
+    sb.install = RunnerSpec::Install::ReleaseAsset;
+    sb.releaseTag = QStringLiteral("v0.3.0");
+    sb.assetName = QStringLiteral("VIctory-SandBar-0.3.0-e8d65e5a.zip");
+    sb.assetSha256 = QStringLiteral("e10142e7df945476e5b2d5ee1f1a635bd4941b09547d8a28fb3003a2e39c93b0");
+    sb.executable = QStringLiteral("victory.exe");
+    // the game's console reaches --series-s until its F1 menu saves one; MFG Unlocker (someone else's
+    // DLL, which it would download and load into the game) and the switch that forces it on RTX 40 stay off
+    sb.launchArgs = QStringList{QStringLiteral("play"), QStringLiteral("{gameExe}"), QStringLiteral("{seriesS}")}
+                    + victorySet(QStringLiteral("VICTORY_MFG_UNLOCKER"), QStringLiteral("0")) + victorySet(QStringLiteral("VICTORY_FORCE_MFG_RTX40"), QStringLiteral("0"));
+    // VICTORY_HOME keeps its F1 settings, logs, saves, caches and the NVIDIA and AMD files it fetches in its own
+    // runner folder, not in %LOCALAPPDATA%\victory, which other VIctory builds share. Its cache is left to
+    // VICTORY_HOME (cache\): with VICTORY_CACHE_DIR named it keeps the shaders of an older build after an update.
+    sb.environment = {{QStringLiteral("VICTORY_HOME"), QStringLiteral("{runnerDir}")},
+                      {QStringLiteral("VICTORY_GAME_DIR"), QStringLiteral("{gameExeDir}")},
+                      {QStringLiteral("VICTORY_DATA_DIR"), QStringLiteral("{runnerDir}/data")}};
+    // kept by `play` from its surroundings, so a launcher-wide one would point it elsewhere
+    sb.clearEnvironment = {QStringLiteral("VICTORY_CONFIG"), QStringLiteral("VICTORY_CACHE_DIR"), QStringLiteral("VICTORY_KEYS"), QStringLiteral("VICTORY_MENU_FILE"),
+                           QStringLiteral("VICTORY_MFG_UNLOCKER_DLL"), QStringLiteral("VICTORY_ALLOW_MODDED")};
+    // A switch's runner-default side passes nothing, so its F1 menu's own choice rules until the switch is
+    // turned to the other side: the menu saves only rows changed in a run, and a \`--set\` passed at every
+    // start would undo such a change at the next one.
+    const auto sbSwitch = [&victorySet](const char* key, const char* label, const char* description, bool on, const char* name, const char* other) {
+        const QStringList set = victorySet(QLatin1String(name), QLatin1String(other));
+        return RunnerSpec::Option{QLatin1String(key), QLatin1String(label), QLatin1String(description), on, {}, on ? QStringList{} : set, on ? set : QStringList{}};
+    };
+    // its F1 menu's Display, Lighting and Controls rows (crates/victory-gpu/src/host/menu.rs, ITEMS), with its defaults
+    sb.options = {sbSwitch("fullscreen", "Borderless fullscreen", "A borderless window that covers the screen (VICTORY_FULLSCREEN). Off: what its F1 menu chose. Alt+Enter switches it in the game.",
+                           false, "VICTORY_FULLSCREEN", "1"),
+                  sbSwitch("fpsLine", "FPS at the top", "The frame rate and frame time line at the top of the picture (VICTORY_FPS_LINE). On: what its F1 menu chose.", true,
+                           "VICTORY_FPS_LINE", "0"),
+                  sbSwitch("reflections", "Reflection estimate", "A stand-in for what reflections would show, instead of only the sky (VICTORY_AMBIENT_SPECULAR). It can take odd colours. Off: what its F1 menu chose.",
+                           false, "VICTORY_AMBIENT_SPECULAR", "1"),
+                  sbSwitch("mouseKeyboard", "Mouse and keyboard", "Plays with the mouse and keyboard in place of a pad (VICTORY_MNK); keys are in bindings.ini in the runner's folder. Off: what its F1 menu chose.",
+                           false, "VICTORY_MNK", "1"),
+                  sbSwitch("mouseCapture", "Lock cursor to window", "Keeps the mouse cursor inside the game window (VICTORY_MOUSE_CAPTURE); F9 switches it in the game. Off: what its F1 menu chose.", false,
+                           "VICTORY_MOUSE_CAPTURE", "1"),
+                  sbSwitch("englishKeys", "Force English keyboard layout", "Types with the English layout whatever the Windows input language is (VICTORY_IME_ENGLISH). Off: what its F1 menu chose.", false,
+                           "VICTORY_IME_ENGLISH", "1")};
+    const QStringList sbSetValue = {QStringLiteral("--set"), QStringLiteral("%1={value}")};
+    const auto sbSetting = [&sbSetValue](const char* key, const char* label, const char* description, QStringList labels, QStringList values, const char* name) {
+        return RunnerSpec::Setting{QLatin1String(key), QLatin1String(label), QLatin1String(description), std::move(labels), std::move(values), {},
+                                   {sbSetValue[0], sbSetValue[1].arg(QLatin1String(name))}};
+    };
+    sb.settings = {
+        sbSetting("fps", "Frame rate cap", "VICTORY_FRAME_INTERVAL_US: the most frames a second, over the F1 menu's FRAME RATE CAP. 30 is the console's own rate.",
+                  {QStringLiteral("Default (the F1 menu's)"), QStringLiteral("30"), QStringLiteral("60"), QStringLiteral("120")},
+                  {QString(), QStringLiteral("33333"), QStringLiteral("16667"), QStringLiteral("8333")}, "VICTORY_FRAME_INTERVAL_US"),
+        sbSetting("vram", "Video memory limit", "VICTORY_VRAM_BUDGET_MB: the most video memory the game aims to use. Auto is what Windows says the card can give; set it below the card's size if other programs need room.",
+                  {QStringLiteral("Default (Auto)"), QStringLiteral("4 GB"), QStringLiteral("6 GB"), QStringLiteral("8 GB"), QStringLiteral("10 GB"), QStringLiteral("12 GB")},
+                  {QString(), QStringLiteral("4096"), QStringLiteral("6144"), QStringLiteral("8192"), QStringLiteral("10240"), QStringLiteral("12288")}, "VICTORY_VRAM_BUDGET_MB"),
+        sbSetting("dlssPreset", "DLSS model", "VICTORY_DLSS_PRESET: which DLSS model upscales while DLSS is on in the F1 menu. Default is the one the game ships with; Auto picks NVIDIA's choice for the mode.",
+                  {QStringLiteral("Default (the game's)"), QStringLiteral("Auto (by mode)"), QStringLiteral("K"), QStringLiteral("J"), QStringLiteral("M"), QStringLiteral("L")},
+                  {QString(), QStringLiteral("auto"), QStringLiteral("k"), QStringLiteral("j"), QStringLiteral("m"), QStringLiteral("l")}, "VICTORY_DLSS_PRESET"),
+        sbSetting("ambient", "Light estimate", "VICTORY_AMBIENT: light for places the game lights with ray tracing, made without it. Higher is brighter indoors and in shade; off leaves them much darker.",
+                  {QStringLiteral("Default (0.8)"), QStringLiteral("1"), QStringLiteral("0.5"), QStringLiteral("Off")},
+                  {QString(), QStringLiteral("1"), QStringLiteral("0.5"), QStringLiteral("0")}, "VICTORY_AMBIENT"),
+        sbSetting("fog", "Fog cap", "VICTORY_AMBIENT_AIR: how bright fog and haze may get with the light estimate. None leaves fog as the game makes it.",
+                  {QStringLiteral("Default (1)"), QStringLiteral("1.5"), QStringLiteral("2"), QStringLiteral("None")},
+                  {QString(), QStringLiteral("1.5"), QStringLiteral("2"), QStringLiteral("0")}, "VICTORY_AMBIENT_AIR"),
+        sbSetting("shadowLift", "Gray shadow lift", "VICTORY_SHADOW_LIFT: brightens the darkest pixels before the HUD is drawn, for scenes that look too dark on your screen.",
+                  {QStringLiteral("Default (off)"), QStringLiteral("20%"), QStringLiteral("50%"), QStringLiteral("100%")},
+                  {QString(), QStringLiteral("0.06"), QStringLiteral("0.15"), QStringLiteral("0.3")}, "VICTORY_SHADOW_LIFT"),
+        sbSetting("leaveOut", "Decal defrag and heat haze", "VICTORY_LEAVE_OUT: two passes of the game it can skip. Leave the heat haze out if characters smear with DLSS or frame generation.",
+                  {QStringLiteral("Default (run both)"), QStringLiteral("Heat haze left out"), QStringLiteral("Both left out")},
+                  {QString(), QStringLiteral("731a39171b568298"), QStringLiteral("02384a60fda6f2d0,731a39171b568298")}, "VICTORY_LEAVE_OUT"),
+        sbSetting("controls", "Controls", "VICTORY_CONTROLS: Auto mixes pad and keyboard; Keyboard emulates a pad with keys; Gamepad reads Xbox pads (Sony pads without one); DualSense reads a DualSense directly.",
+                  {QStringLiteral("Default (Auto)"), QStringLiteral("Keyboard"), QStringLiteral("Gamepad"), QStringLiteral("DualSense")},
+                  {QString(), QStringLiteral("keyboard"), QStringLiteral("gamepad"), QStringLiteral("dualsense")}, "VICTORY_CONTROLS")};
+    sb.cacheDir = QStringLiteral("{runnerDir}/cache");
+    // `victory preload` prints what Darner's does (the same translate.rs and warm.rs lines)
+    sb.precache = {{{QStringLiteral("preload")}, QStringLiteral("darner-preload"), false, RunnerSpec::PrecacheCancel::Kill, {}, {}, {}}};
+    sb.precacheNote = QStringLiteral("Translates every shader of the game, then builds the pipelines earlier runs recorded. A first preload takes a long time; stopped, the next one goes on from there.");
+    sb.precacheMethod = QStringLiteral("victory.exe preload");
+    sb.stop = RunnerSpec::Stop::CloseWindow;
+    sb.stopGraceMs = 10000;
+    sb.embed = RunnerSpec::Embed::Docked;
+
     // Darner: VIctory-NVIDIA under its new name, from the same author, on Codeberg since the GitHub
     // repository went under a DMCA block (HTTP 451, 2026-12-01). The same program renamed: darner.exe,
     // DARNER_* switches (VICTORY_* ones still read), its home in DARNER_HOME. With no `repo` nothing
@@ -593,7 +706,7 @@ QList<RunnerSpec> build()
                     QStringLiteral("Play once with VIctory-NVIDIA to record pipelines, then warm up.")}};
     nv.precacheNote = QStringLiteral("Builds pipelines recorded while playing with VIctory-NVIDIA. Play once before starting a pre-cache.");
     nv.precacheMethod = QStringLiteral("victory.exe warm");
-    list << dn << nv << k << pc;
+    list << sb << dn << nv << k << pc;
 
     RunnerSpec xv;
     xv.id = QStringLiteral("xvalkyrie");
@@ -1410,6 +1523,27 @@ bool gpuRunsMeshShaders(quint32 vendorId, const QString& gpuName)
     case kVendorIntel: return gpuName.contains(QLatin1String("Arc"), Qt::CaseInsensitive);
     default: return false;
     }
+}
+
+QString gpuUploadHeapsProblem(int windowsBuild, quint32 vendorId, const QString& gpuName, GpuUploadHeaps reported)
+{
+    const QString gpu = gpuName.isEmpty() ? QStringLiteral("this PC's GPU") : gpuName;
+    if (reported == GpuUploadHeaps::Supported)
+        return {};
+    if (reported == GpuUploadHeaps::Unsupported)
+        return QStringLiteral("Direct3D 12 on this PC offers no GPU upload heaps for %1 (resizable BAR is off, or not all of the card's memory is visible through it).").arg(gpu);
+    if (windowsBuild < kUploadHeapsBuild)
+        return windowsBuild > 0 ? QStringLiteral("this PC runs Windows build %1, and GPU upload heaps need Windows 11 24H2 (build %2) or newer.").arg(windowsBuild).arg(kUploadHeapsBuild)
+                                : QStringLiteral("GPU upload heaps need Windows 11 24H2 (build %1) or newer, and this PC's Windows version could not be read.").arg(kUploadHeapsBuild);
+    if (vendorId != kVendorNvidia)
+        return QStringLiteral("%1 is not a GeForce RTX card.").arg(gpu);
+    static const QRegularExpression turing(QStringLiteral("\\bRTX\\s*20\\d\\d\\b|\\bGTX\\s*16\\d\\d\\b|\\bTITAN RTX\\b|\\bQuadro RTX\\b"),
+                                           QRegularExpression::CaseInsensitiveOption);
+    if (turing.match(gpuName).hasMatch())
+        return QStringLiteral("%1 is an RTX 20 or GTX 16 card, which NVIDIA gives no resizable BAR support.").arg(gpu);
+    if (!gpuRunsMeshShaders(vendorId, gpuName) || gpuName.contains(QLatin1String("GTX"), Qt::CaseInsensitive))
+        return QStringLiteral("%1 is not a GeForce RTX 30 or newer card.").arg(gpu);
+    return {};
 }
 
 QString vendorName(quint32 vendorId)

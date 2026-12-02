@@ -176,7 +176,7 @@ Runners::Recommendation recommendation(Services& s)
 {
     const HardwareInfo& hw = s.hardware.info();
     return Runners::recommend(hw.gpuVendorId, hw.gpuName, hw.dedicatedVramBytes, hw.totalRamBytes,
-                              [&s](const QString& id) { return s.runners.isInstallable(id); });
+                              [&s](const QString& id) { return s.runners.isInstallable(id); }, {Runners::windowsBuild(), hw.gpuUploadHeaps});
 }
 
 QString runtimeWarning(const RunnerSpec& spec)
@@ -285,6 +285,13 @@ void confirmInstall(QWidget* window, Services& s, const QString& runnerId, std::
         d->body()->addWidget(new InfoNote(better ? QStringLiteral("This runner is tuned for %1 GPUs. This PC has %2, so %3 is the better fit.").arg(vendor, hw.gpuNameOrUnknown(), better->name)
                                                  : QStringLiteral("This runner is tuned for %1 GPUs, and this PC has %2.").arg(vendor, hw.gpuNameOrUnknown()),
                                           Theme::Tone::Warning, QStringLiteral("warning")));
+    }
+    if (!spec->disclaimer.isEmpty()) {
+        d->body()->addSpacing(10);
+        auto* disclaimer = new InfoNote(spec->disclaimer, Theme::Tone::Warning, QStringLiteral("warning"));
+        disclaimer->setObjectName(QStringLiteral("installDisclaimer"));
+        disclaimer->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
+        d->body()->addWidget(disclaimer);
     }
     for (const QString& note : {build ? spec->buildNote : QString(), spec->note}) {
         if (note.isEmpty())

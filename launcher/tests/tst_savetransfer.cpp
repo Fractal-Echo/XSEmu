@@ -50,9 +50,10 @@ private slots:
             if (target.format)
                 ++usable;
         }
-        // every runner but two has a VIctory-lineage profile; Darner names its profile DARNER_DATA_DIR
-        QCOMPARE(usable, 12);
-        QCOMPARE(targets.size(), 14);
+        // every runner but two has a VIctory-lineage profile (VIctory-SandBar among them); Darner names its
+        // profile DARNER_DATA_DIR
+        QCOMPARE(usable, 13);
+        QCOMPARE(targets.size(), 15);
         QVERIFY(!QDir(temp.filePath(QStringLiteral("runners"))).exists());
 
         // the Cores 0.3.0 shipped are sources only, and only where their save folders exist

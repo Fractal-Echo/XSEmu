@@ -55,8 +55,35 @@ QString suffixOf(const QString& name)
     return dot > 0 ? name.mid(dot).toLower() : QString();
 }
 
+// The pinned asset's name as the release `tag` would name it: the pinned version (the tag less a
+// leading v) moved to the new one, and each commit id in it (7 to 40 hex digits between separators)
+// any commit id of the same length: VIctory-SandBar-0.3.0-e8d65e5a.zip -> VIctory-SandBar-0.4.0-<8 hex>.zip.
+// scripts/pin_runners.py (asset_pattern) follows the same rule.
+QRegularExpression assetShape(const QString& pinned, const QString& pinnedTag, const QString& tag)
+{
+    const auto plain = [](const QString& t) { return t.startsWith(QLatin1Char('v'), Qt::CaseInsensitive) ? t.mid(1) : t; };
+    static const QRegularExpression commit(QStringLiteral("(?<![0-9A-Za-z])[0-9a-f]{7,40}(?![0-9A-Za-z])"));
+    const auto shape = [](const QString& part) {
+        QString out;
+        qsizetype last = 0;
+        for (auto it = commit.globalMatch(part); it.hasNext();) {
+            const QRegularExpressionMatch m = it.next();
+            out += QRegularExpression::escape(part.mid(last, m.capturedStart() - last)) + QStringLiteral("[0-9a-f]{%1}").arg(m.capturedLength());
+            last = m.capturedEnd();
+        }
+        return out + QRegularExpression::escape(part.mid(last));
+    };
+    const QString version = plain(pinnedTag);
+    const QStringList parts = version.isEmpty() ? QStringList{pinned} : pinned.split(version);
+    QStringList shaped;
+    for (const QString& part : parts)
+        shaped << shape(part);
+    return QRegularExpression(QRegularExpression::anchoredPattern(shaped.join(QRegularExpression::escape(plain(tag)))));
+}
+
 // The asset of a release that stands in for the pinned one: the same name, else the pinned name with
-// its version replaced by the new tag, else the one asset with the pinned asset's kind of file.
+// its version replaced by the new tag, else the one name of the pinned name's shape (assetShape), else
+// the one asset with the pinned asset's kind of file.
 QJsonObject pickAsset(const QJsonArray& assets, const RunnerSpec& spec, const QString& tag)
 {
     QList<QJsonObject> usable;
@@ -82,6 +109,16 @@ QJsonObject pickAsset(const QJsonArray& assets, const RunnerSpec& spec, const QS
         expected.replace(spec.releaseTag, tag);
         if (const QJsonObject renamed = byName(expected); !renamed.isEmpty())
             return renamed;
+    }
+    if (!spec.assetName.isEmpty() && !spec.releaseTag.isEmpty()) {
+        const QRegularExpression shape = assetShape(spec.assetName, spec.releaseTag, tag);
+        QList<QJsonObject> shaped;
+        for (const QJsonObject& o : usable) {
+            if (shape.match(o.value(QLatin1String("name")).toString()).hasMatch())
+                shaped << o;
+        }
+        if (shaped.size() == 1)
+            return shaped.first();
     }
     const QString suffix = suffixOf(spec.assetName);
     if (!suffix.isEmpty()) {

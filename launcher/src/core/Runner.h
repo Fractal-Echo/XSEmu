@@ -1,5 +1,7 @@
 #pragma once
 
+#include "HardwareInfo.h"
+
 #include <QHash>
 #include <QList>
 #include <QProcessEnvironment>
@@ -42,6 +44,9 @@ struct RunnerSpec {
     QString summary;         // one line for the picker
     QString licence;         // SPDX id of the runner's licence
     QString note;            // behaviour the user must know about (licence handling); empty: none
+    // What its author says the PC needs for it to work as meant, shown on its card, before it installs
+    // and, when the recommendation passes it over for that, as the reason; empty: none
+    QString disclaimer;
     // The id of the runner that took this one's place. A copy already installed keeps running, but
     // nothing installs, repairs or updates this one any more and the recommendation passes it over.
     QString replacedBy;
@@ -133,6 +138,9 @@ struct RunnerSpec {
     // Its tuning assumes mesh shaders and shader model 6.6, so the recommendation only offers it for a
     // GPU that has them (Runners::gpuRunsMeshShaders): a 4 GB Pascal card cannot draw the world at all.
     bool recommendNeedsMeshShaders = false;
+    // Its memory model needs Direct3D 12 GPU upload heaps, so the recommendation offers it only where
+    // they can be had (Runners::gpuUploadHeapsProblem) and otherwise names the disclaimer as the reason.
+    bool recommendNeedsGpuUploadHeaps = false;
     QString cacheDir;        // its shader/pipeline cache (tokens allowed); empty: unknown
     // A config file written as TOML before every run and every pre-cache step, so the program finds
     // it wherever the runner is now: [paths] key = value for each entry (tokens allowed).
@@ -247,6 +255,21 @@ bool onWindows10();
 // up), Intel Arc. Empty names and other vendors: no.
 bool gpuRunsMeshShaders(quint32 vendorId, const QString& gpuName);
 
+// The Windows build that first offers Direct3D 12 GPU upload heaps: Windows 11 24H2.
+inline constexpr int kUploadHeapsBuild = 26100;
+// Why Direct3D 12 GPU upload heaps (the title's memory in the card's memory over resizable BAR) cannot
+// be had on this PC, as a sentence; empty when they can or may. What Direct3D 12 answered decides when
+// it answered (`reported`); otherwise the Windows build must be 26100 or newer and the GPU a GeForce
+// RTX 30 or newer: NVIDIA gives RTX 20 and GTX 16 cards (Turing) no resizable BAR, older ones are no
+// RTX at all, and other vendors are not what a runner asking this is for.
+QString gpuUploadHeapsProblem(int windowsBuild, quint32 vendorId, const QString& gpuName, GpuUploadHeaps reported);
+
+// What the recommendation knows of this PC beyond its GPU and memory.
+struct PcFeatures {
+    int windowsBuild = Runners::windowsBuild();
+    GpuUploadHeaps uploadHeaps = GpuUploadHeaps::Unknown;
+};
+
 struct Recommendation {
     QString runnerId;
     QString reason;       // a human sentence: why this runner for this PC
@@ -255,11 +278,11 @@ struct Recommendation {
 
 // The first curated runner recommended for this PC: one tuned for a GPU with this much VRAM when the
 // card has little of it, else the first for this GPU's vendor (RunnerSpec::recommendFor) that the PC
-// has the RAM for and that is installed or installable; otherwise none (runnerId empty), and the reason
-// says what to do instead. installable(id) says whether
+// has the RAM for, whose GPU runs mesh shaders when it needs them, and that is installed or
+// installable; otherwise none (runnerId empty), and the reason says what to do instead. installable(id) says whether
 // a runner is installed already or pinned so it can be installed. The reason always says why.
 template <typename Installable>
-Recommendation recommend(quint32 gpuVendorId, const QString& gpuName, quint64 vramBytes, quint64 ramBytes, Installable installable)
+Recommendation recommend(quint32 gpuVendorId, const QString& gpuName, quint64 vramBytes, quint64 ramBytes, Installable installable, const PcFeatures& pc = {})
 {
     const QString gpu = gpuName.isEmpty() ? QStringLiteral("this PC's GPU") : gpuName;
     const RunnerSpec::Vendor want = gpuVendorId == kVendorAmd      ? RunnerSpec::Vendor::Amd
@@ -280,11 +303,23 @@ Recommendation recommend(quint32 gpuVendorId, const QString& gpuName, quint64 vr
                 true};
     }
     if (want != RunnerSpec::Vendor::Any) {
+        // a runner passed over because this PC cannot give it GPU upload heaps: said after the pick
+        QString passedOver;
         for (const RunnerSpec& r : curated()) {
-            if (r.recommendFor == want && ramBytes >= r.recommendMinRamBytes && installable(r.id))
-                return {r.id, QStringLiteral("Recommended for %1: %2.").arg(gpu, r.recommendWhy)};
+            if (r.recommendFor != want || ramBytes < r.recommendMinRamBytes || !installable(r.id)
+                || (r.recommendNeedsMeshShaders && !gpuRunsMeshShaders(gpuVendorId, gpuName)))
+                continue;
+            if (r.recommendNeedsGpuUploadHeaps) {
+                if (const QString problem = gpuUploadHeapsProblem(pc.windowsBuild, gpuVendorId, gpuName, pc.uploadHeaps); !problem.isEmpty()) {
+                    if (passedOver.isEmpty())
+                        passedOver = QStringLiteral(" %1 is not recommended here: %2 %3").arg(r.name, problem, r.disclaimer).trimmed();
+                    continue;
+                }
+            }
+            return {r.id, QStringLiteral("Recommended for %1: %2.%3").arg(gpu, r.recommendWhy, passedOver.isEmpty() ? QString() : QLatin1Char(' ') + passedOver)};
         }
-        return {QString(), QStringLiteral("No runner for %1 GPUs can be installed on this PC yet. Pick one on the Runners page.").arg(vendorName(gpuVendorId))};
+        return {QString(), QStringLiteral("No runner for %1 GPUs can be installed on this PC yet. Pick one on the Runners page.%2")
+                               .arg(vendorName(gpuVendorId), passedOver.isEmpty() ? QString() : QLatin1Char(' ') + passedOver)};
     }
     if (gpuVendorId == 0)
         return {QString(), QStringLiteral("The GPU could not be identified, so no runner is recommended. Pick one on the Runners page.")};

@@ -216,7 +216,16 @@ public:
         }
         body()->addWidget(facts);
 
-        // what its author says to know before using it
+        // what its author says the PC needs, then what to know before using it
+        if (!spec.disclaimer.isEmpty()) {
+            auto* holder = new QWidget;
+            auto* hv = new QVBoxLayout(holder);
+            hv->setContentsMargins(16, 0, 16, spec.note.isEmpty() ? 16 : 8);
+            auto* disclaimer = new InfoNote(spec.disclaimer, Theme::Tone::Warning, QStringLiteral("warning"));
+            disclaimer->setObjectName(QStringLiteral("disclaimer-") + spec.id);
+            hv->addWidget(disclaimer);
+            body()->addWidget(holder);
+        }
         if (!spec.note.isEmpty()) {
             auto* holder = new QWidget;
             auto* hv = new QVBoxLayout(holder);
