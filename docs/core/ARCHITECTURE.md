@@ -442,6 +442,7 @@ xmem, the console's memory module, is the Core's (`kernel/src/xmem.rs`; the ABI 
 - Still to come: physical pages and mapping them (`XMEM_MAPPABLE` reservations fail with `ERROR_NOT_SUPPORTED` until then), and xmem's write watch and heap functions, which trap by name. Graphics memory is given out before a D3D12 device exists, where the console refuses it.
 
 Next in Phase 3: the rest of the boot set: xmem's physical pages, `psm-appnotify`, memory information; then d3d12_xs device creation.
+
 ## 14. Phase 5 as built so far
 
 The facts the GPU layer is built on were read from GDK 261000 on the user's PC and written down in our own words (captain Drive, `handoffs/ZOR-780-d3d12xs-abi.md`). They refine section 6.1:
