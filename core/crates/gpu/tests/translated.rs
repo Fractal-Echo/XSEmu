@@ -6,13 +6,19 @@
 
 use std::collections::BTreeMap;
 
-use xsemu_gpu::dispatch::Warp;
+use xsemu_gpu::dispatch::{TitleMemory, Warp};
 use xsemu_shader::testing::{Case, suite};
+
+/// Runs `container` with the case's user data and title memory, and returns the dump.
+fn run(warp: &Warp, container: &[u8], case: &Case) -> Result<Vec<u32>, String> {
+    let memory: Vec<_> = case.memory.iter().map(|(address, bytes)| TitleMemory { address: *address, bytes }).collect();
+    warp.run_with(container, &case.user_data, &memory, case.out_bytes(), [case.groups, 1, 1]).map(|(dump, _)| dump)
+}
 
 fn differs(warp: &Warp, case: &Case) -> Result<bool, String> {
     eprintln!("  bisecting: {}", case.name);
     let translated = case.translate().map_err(|e| e.to_string())?;
-    let got = warp.run(&translated.container, &case.user_data, case.out_bytes(), [case.groups, 1, 1])?;
+    let got = run(warp, &translated.container, case)?;
     Ok(case.check(&got).is_err())
 }
 
@@ -33,7 +39,7 @@ fn first_difference(warp: &Warp, case: &Case) -> String {
         Some((end, text)) => {
             let before = if lo > 0 { cuts[lo - 1].1.as_str() } else { "the start" };
             let detail = case.prefix(*end).translate().map_err(|e| e.to_string()).and_then(|t| {
-                let got = warp.run(&t.container, &case.user_data, case.out_bytes(), [case.groups, 1, 1])?;
+                let got = run(warp, &t.container, case)?;
                 Ok(case.prefix(*end).check(&got).err().unwrap_or_default())
             });
             format!("first differs after `{text}` (dword {end}; before it `{before}`): {}", detail.unwrap_or_else(|e| e))
@@ -53,12 +59,15 @@ fn translated_programs_compute_what_the_reference_does() {
     };
     let mut ran = BTreeMap::<String, (u32, u32)>::new();
     let mut failures = Vec::new();
+    let mut with_memory = 0;
     for case in suite() {
         let layout = format!("{:?}", case.layout().expect("every case goes into blocks"));
         eprintln!("{} ({layout})", case.name);
         let translated = case.translate().unwrap_or_else(|e| panic!("{}: {e}", case.name));
-        let verdict =
-            warp.run(&translated.container, &case.user_data, case.out_bytes(), [case.groups, 1, 1]).and_then(|got| case.check(&got));
+        let verdict = run(warp, &translated.container, &case).and_then(|got| case.check(&got));
+        if !case.memory.is_empty() {
+            with_memory += 1;
+        }
         let count = ran.entry(layout).or_default();
         count.0 += 1;
         if let Err(e) = verdict {
@@ -69,5 +78,7 @@ fn translated_programs_compute_what_the_reference_does() {
     for (layout, (n, failed)) in &ran {
         eprintln!("dispatch on WARP: {layout}: {n} programs, {failed} differ from the reference");
     }
+    eprintln!("dispatch on WARP: {with_memory} programs read title memory");
+    assert!(with_memory > 0, "no case reads title memory");
     assert!(failures.is_empty(), "{} programs differ from the reference:\n{}", failures.len(), failures.join("\n"));
 }

@@ -12,4 +12,4 @@ Phase 6, containers first. The binding contract between translated shaders and t
 
 ## Tests
 
-beside each file; `dxil/tests.rs`, `translate/tests.rs` (every operation in its plain form, listed with `XSEMU_COVERAGE`) and `testing/tests.rs` also run DXC's validator when `XSEMU_DXV` names it; the `testing` suite runs on WARP in `gpu/tests/translated.rs`
+beside each file; `dxil/tests.rs`, `translate/tests.rs` (every operation in its plain form, listed with `XSEMU_COVERAGE`) and `testing/tests.rs` also run DXC's validator when `XSEMU_DXV` names it; the `testing` suite runs on WARP, with its title memory, in `gpu/tests/translated.rs`
