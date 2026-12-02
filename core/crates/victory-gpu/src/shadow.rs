@@ -1501,7 +1501,31 @@ fn card_piece_runs_of(start: usize, len: usize, ranges: &[(usize, usize)]) -> Ve
 
 #[cfg(test)]
 mod card_tests {
-    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_piece_runs_of, card_span_of, joined, joined_piece_runs};
+    use super::{CardSpan, PIECE, card_hash_bytes, card_hashed_of, card_piece_of, card_piece_runs_of, card_span_of, joined, joined_piece_runs};
+
+    /// The compare writes a piece's hash at 16 bytes times its number and
+    /// its root view has no bounds; with `VICTORY_SMALL_PACK` the bytes
+    /// past a copy's hashes are another copy's slot or the shared buffer's
+    /// end, so every piece of every copy has to lie in [`card_hash_bytes`]
+    /// of its card side, whatever its skew, for card sides of the copy's own
+    /// length (windows, arenas) and of it rounded up to 64 KiB (buffers).
+    #[test]
+    fn small_pack_hash_slot_holds_every_piece_of_its_copy() {
+        let piece = PIECE as u64;
+        for skew in [0, 16, 4096, piece / 2, piece - 16, piece - 1] {
+            for len in [1, 15, 16, 288, piece - 1, piece, piece + 1, 2 * piece - 16, 3 * piece + 5, 6 << 20, (64 << 20) - 1] {
+                let start = 7 * PIECE + skew as usize;
+                for size in [len, len.next_multiple_of(piece)] {
+                    let whole = card_span_of(start, 0, len as usize);
+                    let end = u64::from(whole.first + whole.pieces) * 16;
+                    assert!(end <= card_hash_bytes(size), "skew {skew} len {len} size {size}: {end}");
+                    for run in card_piece_runs_of(start, len as usize, &[(0, len as usize)]) {
+                        assert!(u64::from(run.first + run.pieces) * 16 <= card_hash_bytes(size));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn card_piece_runs_bitset_matches_joined_piece_runs() {
