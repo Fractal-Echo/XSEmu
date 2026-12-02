@@ -85,7 +85,7 @@ pub trait Class: Sized + Send + Sync + 'static {
     fn methods() -> Vec<(&'static str, usize)>;
 
     /// The object `GetDevice` answers from; `None` for the device itself and objects with no parent.
-    fn parent(&self) -> Option<&Unknown> {
+    fn parent(&self) -> Option<Unknown> {
         None
     }
 
@@ -173,6 +173,19 @@ impl<T: Class> std::ops::Deref for ComPtr<T> {
     }
 }
 
+/// Hands a new object to the title as `iid`: D3D12's creation convention, where a null `out` asks
+/// only whether the object could be made (`S_FALSE`).
+///
+/// # Safety
+/// `iid` is null or a GUID; `out` is null or writable.
+pub unsafe fn hand_out<T: Class>(object: T, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
+    if out.is_null() {
+        return S_FALSE;
+    }
+    // SAFETY: the caller's contract.
+    unsafe { ComPtr::new(object).query(iid, out) }
+}
+
 /// Our object of class `T` behind a title's pointer, or `None` when the pointer is null or names
 /// another class or someone else's object.
 ///
@@ -187,6 +200,15 @@ pub unsafe fn downcast<'a, T: Class>(raw: *mut c_void) -> Option<&'a Com<T>> {
     let vtbl = unsafe { *raw.cast::<*const usize>() };
     // SAFETY: the vtable is ours for `T`, so the object is a `Com<T>`.
     (vtbl == ours).then(|| unsafe { &*raw.cast::<Com<T>>() })
+}
+
+/// The interface of one of our objects.
+///
+/// # Safety
+/// `raw` points to a live object of ours.
+pub unsafe fn iface_of(raw: *mut c_void) -> Iface {
+    // SAFETY: the caller's contract.
+    unsafe { info(raw) }.iface
 }
 
 /// A reference to any COM object, ours or not, through its IUnknown slots.
@@ -498,7 +520,7 @@ fn named_hook<T: Class>(this: *mut c_void, name: &[u16]) {
 
 fn parent_hook<T: Class>(this: *mut c_void) -> Option<Unknown> {
     // SAFETY: as above.
-    unsafe { &*this.cast::<Com<T>>() }.inner.parent().cloned()
+    unsafe { &*this.cast::<Com<T>>() }.inner.parent()
 }
 
 /// What a trap does instead of stopping the process (tests). Its return value goes back to the
@@ -619,8 +641,8 @@ mod tests {
         fn methods() -> Vec<(&'static str, usize)> {
             Vec::new()
         }
-        fn parent(&self) -> Option<&Unknown> {
-            self.parent.as_ref()
+        fn parent(&self) -> Option<Unknown> {
+            self.parent.clone()
         }
         fn named(&self, name: &[u16]) {
             NAMES.lock().unwrap().push(String::from_utf16_lossy(name));

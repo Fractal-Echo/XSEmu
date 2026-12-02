@@ -1,0 +1,336 @@
+//! Command lists. The title records on its own threads, straight into host lists ([`Segment`]s),
+//! translating as it goes. One [`Recorder`] serves both console list classes: the graphics list
+//! (direct and compute) and the DMA list.
+//!
+//! A title may execute a list that is still open and keep recording (section 8 of the facts note):
+//! the queue then takes the list's segments as a stream, holding its later work until the list
+//! closes, and each kickoff sends the part recorded so far.
+
+use std::ffi::c_void;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
+
+use super::abi::Iface;
+use super::allocator::{Allocator, Kind, Segment};
+use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, Hresult, S_OK, Unknown, downcast};
+use super::device::Device;
+
+/// What a queue runs for one list in `ExecuteCommandLists`.
+pub enum Batch {
+    /// A closed list: its segments, which it keeps, so it can run again.
+    Closed(Vec<Arc<Segment>>),
+    /// A list still open: its segments as the title closes them, ending when it closes.
+    Stream(Receiver<Arc<Segment>>),
+}
+
+#[derive(Default)]
+struct Recording {
+    allocator: Option<ComPtr<Allocator>>,
+    current: Option<Segment>,
+    closed: Vec<Arc<Segment>>,
+    stream: Option<Sender<Arc<Segment>>>,
+}
+
+pub struct Recorder {
+    pub kind: Kind,
+    device: ComPtr<Device>,
+    state: Mutex<Recording>,
+}
+
+impl Recorder {
+    pub fn new(device: ComPtr<Device>, kind: Kind) -> Recorder {
+        Recorder { kind, device, state: Mutex::new(Recording::default()) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Recording> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Starts recording on `allocator`. A list still open is closed and its work dropped first.
+    pub fn reset(&self, allocator: ComPtr<Allocator>) -> Hresult {
+        if allocator.inner.kind != self.kind {
+            return E_INVALIDARG;
+        }
+        let mut r = self.lock();
+        if r.current.is_some() || r.stream.is_some() {
+            eprintln!("xsemu-core: d3d12_xs: a {} list was reset while still open; its open work is dropped", self.kind.label());
+        }
+        *r = Recording::default();
+        match Segment::open(&self.device, self.kind, &allocator.inner.host) {
+            Ok(s) => {
+                r.current = Some(s);
+                r.allocator = Some(allocator);
+                S_OK
+            }
+            Err(e) => e.code().0,
+        }
+    }
+
+    pub fn close(&self) -> Hresult {
+        let mut r = self.lock();
+        let Some(mut segment) = r.current.take() else { return E_FAIL };
+        if let Err(e) = segment.close() {
+            r.stream = None;
+            return e.code().0;
+        }
+        match r.stream.take() {
+            Some(tx) => {
+                let _ = tx.send(Arc::new(segment));
+            }
+            None => r.closed.push(Arc::new(segment)),
+        }
+        S_OK
+    }
+
+    /// Ends the segment being recorded and starts the next on the same allocator.
+    fn cut(r: &mut Recording, device: &ComPtr<Device>, kind: Kind) -> windows::core::Result<Option<Segment>> {
+        let (Some(mut segment), Some(allocator)) = (r.current.take(), r.allocator.as_ref()) else { return Ok(None) };
+        segment.close()?;
+        r.current = Some(Segment::open(device, kind, &allocator.inner.host)?);
+        Ok(Some(segment))
+    }
+
+    /// What a queue's `ExecuteCommandLists` runs for this list.
+    pub fn submit(&self) -> windows::core::Result<Batch> {
+        let mut r = self.lock();
+        if r.current.is_none() {
+            return Ok(Batch::Closed(r.closed.clone()));
+        }
+        if r.stream.is_some() {
+            return Err(windows::core::Error::new(windows::core::HRESULT(E_FAIL), "an open list was executed twice"));
+        }
+        let (tx, rx) = channel();
+        for s in r.closed.drain(..) {
+            let _ = tx.send(s);
+        }
+        if let Some(s) = Self::cut(&mut r, &self.device, self.kind)? {
+            let _ = tx.send(Arc::new(s));
+        }
+        r.stream = Some(tx);
+        Ok(Batch::Stream(rx))
+    }
+
+    /// `KickoffX`: on a list executed while open, sends the part recorded so far.
+    pub fn kickoff(&self) {
+        let mut r = self.lock();
+        if r.stream.is_none() {
+            return;
+        }
+        match Self::cut(&mut r, &self.device, self.kind) {
+            Ok(Some(s)) => {
+                let _ = r.stream.as_ref().expect("checked above").send(Arc::new(s));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                r.stream = None;
+                eprintln!("xsemu-core: d3d12_xs: kickoff of a {} list failed, its queue moves on without the rest: {e}", self.kind.label());
+            }
+        }
+    }
+
+    pub fn is_streaming(&self) -> bool {
+        self.lock().stream.is_some()
+    }
+
+    /// Ends this list's stream to a queue that is going away: the work recorded after it ends
+    /// stays with the list.
+    pub fn abandon_stream(&self) {
+        self.lock().stream = None;
+    }
+
+    /// Records into the open host list; `None` when the list is closed (the call is dropped, as a
+    /// command on a closed list is on the console).
+    pub fn record<R>(&self, f: impl FnOnce(&ID3D12GraphicsCommandList) -> R) -> Option<R> {
+        self.lock().current.as_ref().map(|s| f(s.list()))
+    }
+}
+
+/// The graphics list's fields the title's inlined code reads and writes, at +0x10 (the object is
+/// 1384 bytes). The put buffer's limits stay zero, so every packet method comes to the table.
+#[repr(C)]
+pub struct ListFields {
+    pub kind: u32,
+    _pad: u32,
+    pub put_current: u64,
+    pub put_limit: u64,
+    pub put_limit_draw: u64,
+    pub put_limit_api: u64,
+    pub put_unbiased_limit_api: u64,
+    pub put_reserved: [u32; 64],
+    pub cpu_state: u32,
+    pub graphics_root_headers: [u32; 128],
+    pub compute_root_headers: [u32; 128],
+    pub pso_shadow: [u32; 8],
+    _pad2: u32,
+}
+
+const _: () = {
+    assert!(size_of::<ListFields>() == 1384 - 0x10);
+    assert!(std::mem::offset_of!(ListFields, put_limit_draw) == 0x28 - 0x10);
+    assert!(std::mem::offset_of!(ListFields, put_limit_api) == 0x30 - 0x10);
+    assert!(std::mem::offset_of!(ListFields, cpu_state) == 0x140 - 0x10);
+    assert!(std::mem::offset_of!(ListFields, compute_root_headers) == 0x344 - 0x10);
+    assert!(std::mem::offset_of!(ListFields, pso_shadow) == 0x544 - 0x10);
+};
+
+impl ListFields {
+    fn new(kind: Kind) -> ListFields {
+        ListFields {
+            kind: kind.console(),
+            _pad: 0,
+            put_current: 0,
+            put_limit: 0,
+            put_limit_draw: 0,
+            put_limit_api: 0,
+            put_unbiased_limit_api: 0,
+            put_reserved: [0; 64],
+            cpu_state: 0,
+            graphics_root_headers: [0; 128],
+            compute_root_headers: [0; 128],
+            pso_shadow: [0; 8],
+            _pad2: 0,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct GraphicsList {
+    pub fields: ListFields,
+    pub rec: Recorder,
+}
+
+/// The DMA list object is the header and its type (24 bytes); nothing is inlined against it.
+#[repr(C)]
+pub struct DmaList {
+    pub kind: u32,
+    _pad: u32,
+    pub rec: Recorder,
+}
+
+impl GraphicsList {
+    pub fn new(device: ComPtr<Device>, kind: Kind) -> GraphicsList {
+        GraphicsList { fields: ListFields::new(kind), rec: Recorder::new(device, kind) }
+    }
+}
+
+impl DmaList {
+    pub fn new(device: ComPtr<Device>) -> DmaList {
+        DmaList { kind: Kind::Dma.console(), _pad: 0, rec: Recorder::new(device, Kind::Dma) }
+    }
+}
+
+/// The recorder behind a title's list pointer, of either class.
+///
+/// # Safety
+/// `raw` is null or a live COM object.
+pub unsafe fn recorder<'a>(raw: *mut c_void) -> Option<&'a Recorder> {
+    // SAFETY: the caller's contract.
+    unsafe { downcast::<GraphicsList>(raw).map(|l| &l.inner.rec).or_else(|| downcast::<DmaList>(raw).map(|l| &l.inner.rec)) }
+}
+
+/// What the methods both list classes share need from them.
+pub trait List: Class {
+    fn rec(&self) -> &Recorder;
+}
+
+impl List for GraphicsList {
+    fn rec(&self) -> &Recorder {
+        &self.rec
+    }
+}
+
+impl List for DmaList {
+    fn rec(&self) -> &Recorder {
+        &self.rec
+    }
+}
+
+fn rec<'a, T: List>(p: *mut Com<T>) -> &'a Recorder {
+    // SAFETY: the table only reaches these functions through our lists of class `T`.
+    unsafe { (*p).inner.rec() }
+}
+
+fn shared<T: List>() -> Vec<(&'static str, usize)> {
+    vec![
+        ("GetType", get_type::<T> as *const () as usize),
+        ("Close", close::<T> as *const () as usize),
+        ("Reset", reset::<T> as *const () as usize),
+        ("KickoffX", kickoff::<T> as *const () as usize),
+        ("SetMarker", set_marker::<T> as *const () as usize),
+        ("BeginEvent", begin_event::<T> as *const () as usize),
+        ("EndEvent", end_event::<T> as *const () as usize),
+        ("InsertGpuMarker", insert_gpu_marker::<T> as *const () as usize),
+        ("InsertTimingMarker", insert_timing_marker::<T> as *const () as usize),
+    ]
+}
+
+impl Class for GraphicsList {
+    const IFACE: Iface = Iface::GraphicsCommandList;
+
+    fn methods() -> Vec<(&'static str, usize)> {
+        shared::<GraphicsList>()
+    }
+
+    fn parent(&self) -> Option<Unknown> {
+        Some(self.rec.device.clone().into())
+    }
+}
+
+impl Class for DmaList {
+    const IFACE: Iface = Iface::DmaCommandList;
+
+    fn methods() -> Vec<(&'static str, usize)> {
+        shared::<DmaList>()
+    }
+
+    fn parent(&self) -> Option<Unknown> {
+        Some(self.rec.device.clone().into())
+    }
+}
+
+unsafe extern "system" fn get_type<T: List>(p: *mut Com<T>) -> u32 {
+    rec(p).kind.console()
+}
+
+unsafe extern "system" fn close<T: List>(p: *mut Com<T>) -> Hresult {
+    rec(p).close()
+}
+
+/// `Reset(allocator, initial pipeline)`. Pipelines arrive with Phase 6; until then a list that
+/// starts with one is refused.
+unsafe extern "system" fn reset<T: List>(p: *mut Com<T>, allocator: *mut c_void, pipeline: *mut c_void) -> Hresult {
+    if !pipeline.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the title's allocator pointer.
+    match unsafe { ComPtr::<Allocator>::from_title(allocator) } {
+        Some(a) => rec(p).reset(a),
+        None => E_INVALIDARG,
+    }
+}
+
+unsafe extern "system" fn kickoff<T: List>(p: *mut Com<T>) {
+    rec(p).kickoff();
+}
+
+unsafe extern "system" fn set_marker<T: List>(p: *mut Com<T>, metadata: u32, data: *const c_void, size: u32) {
+    // SAFETY: the title's PIX data of `size` bytes, passed on as is.
+    rec(p).record(|l| unsafe { l.SetMarker(metadata, Some(data), size) });
+}
+
+unsafe extern "system" fn begin_event<T: List>(p: *mut Com<T>, metadata: u32, data: *const c_void, size: u32) {
+    // SAFETY: as above.
+    rec(p).record(|l| unsafe { l.BeginEvent(metadata, Some(data), size) });
+}
+
+unsafe extern "system" fn end_event<T: List>(p: *mut Com<T>) {
+    // SAFETY: a recording host list.
+    rec(p).record(|l| unsafe { l.EndEvent() });
+}
+
+/// The console's GPU and timing markers are for its own tools, never commands.
+unsafe extern "system" fn insert_gpu_marker<T: List>(_: *mut Com<T>, _kind: u8, _data: *const c_void, _size: u32) {}
+
+unsafe extern "system" fn insert_timing_marker<T: List>(_: *mut Com<T>, _kind: u8) {}

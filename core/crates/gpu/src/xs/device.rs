@@ -9,9 +9,13 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE, D3D12_FEATURE_D3D12_OP
 use xsemu_memory::{Protect, Region};
 use xsemu_telemetry::Owner;
 
-use super::abi::Iface;
-use super::com::{Class, Com, E_OUTOFMEMORY, Hresult, S_OK};
+use super::abi::{Guid, Iface};
+use super::allocator::{Allocator, Kind, Pools};
+use super::com::{Class, Com, ComPtr, E_INVALIDARG, E_OUTOFMEMORY, Hresult, S_OK, hand_out};
 use super::entry::CreateDeviceParams;
+use super::fence::Fence;
+use super::list::{DmaList, GraphicsList};
+use super::queue::{Queue, QueueDesc, QueueDescX};
 use crate::device::Gpu;
 
 /// Descriptor sizes on the console, by heap type: CBV/SRV/UAV, sampler, RTV, DSV, unbounded
@@ -35,6 +39,7 @@ pub struct Device {
     pub gpu: Arc<Gpu>,
     pub params: CreateDeviceParams,
     pub raytracing: bool,
+    pub lists: Pools,
     _null_constant_buffer: Region,
 }
 
@@ -56,6 +61,7 @@ impl Device {
             gpu,
             params,
             raytracing,
+            lists: Pools::default(),
             _null_constant_buffer: null_cb,
         })
     }
@@ -78,14 +84,28 @@ impl Class for Device {
             ("GetDescriptorHandleIncrementSize", descriptor_size as *const () as usize),
             ("GetDeviceRemovedReason", removed_reason as *const () as usize),
             ("GetAdapterLuid", adapter_luid as *const () as usize),
+            ("CreateCommandQueue", create_queue as *const () as usize),
+            ("CreateCommandQueueX", create_queue_x as *const () as usize),
+            ("CreateCommandAllocator", create_allocator as *const () as usize),
+            ("CreateCommandList", create_list as *const () as usize),
+            ("CreateCommandListX", create_list_x as *const () as usize),
+            ("CreateCommandList1", create_list1 as *const () as usize),
+            ("CreateFence", create_fence as *const () as usize),
         ]
     }
 
     fn named(&self, name: &[u16]) {
-        let mut z = name.to_vec();
-        z.push(0);
+        name_host(&self.gpu.device, name);
+    }
+}
+
+/// Gives a host object the title's name, so PIX and debuggers show it.
+pub(super) fn name_host<T: windows::core::Interface>(host: &T, name: &[u16]) {
+    let mut z = name.to_vec();
+    z.push(0);
+    if let Ok(o) = host.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Object>() {
         // SAFETY: a NUL-terminated name.
-        let _ = unsafe { self.gpu.device.SetName(windows::core::PCWSTR(z.as_ptr())) };
+        let _ = unsafe { o.SetName(windows::core::PCWSTR(z.as_ptr())) };
     }
 }
 
@@ -125,6 +145,126 @@ unsafe extern "system" fn removed_reason(p: This) -> Hresult {
 unsafe extern "system" fn adapter_luid(p: This) -> u64 {
     let l = this(p).gpu.luid;
     u64::from(l.LowPart) | (l.HighPart as u32 as u64) << 32
+}
+
+/// A new reference to the device a method was called on, for the objects it makes.
+fn me(p: This) -> ComPtr<Device> {
+    // SAFETY: `p` is our live device.
+    unsafe { ComPtr::from_title(p.cast()) }.expect("our device")
+}
+
+fn made<T: Class>(object: windows::core::Result<T>, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
+    match object {
+        // SAFETY: the title's IID and out pointer.
+        Ok(o) => unsafe { hand_out(o, iid, out) },
+        Err(e) => e.code().0,
+    }
+}
+
+unsafe extern "system" fn create_queue(p: This, desc: *const QueueDesc, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
+    // SAFETY: the title's description, or null.
+    let Some(d) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+    let Some(kind) = Kind::from_console(d.kind) else { return E_INVALIDARG };
+    made(Queue::new(me(p), kind, d.flags, d.priority), iid, out)
+}
+
+unsafe extern "system" fn create_queue_x(p: This, desc: *const QueueDescX, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
+    // SAFETY: the title's description, or null.
+    let Some(d) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+    let Some(kind) = Kind::from_console(d.kind) else { return E_INVALIDARG };
+    made(Queue::new(me(p), kind, d.flags, 0), iid, out)
+}
+
+unsafe extern "system" fn create_allocator(p: This, kind: u32, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
+    let Some(kind) = Kind::from_console(kind) else { return E_INVALIDARG };
+    made(Allocator::new(me(p), kind), iid, out)
+}
+
+/// A list of `kind`, recording on `allocator` when there is one.
+fn new_list(p: This, kind: u32, allocator: *mut c_void, pipeline: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
+    let Some(kind) = Kind::from_console(kind) else { return E_INVALIDARG };
+    if !pipeline.is_null() {
+        return E_INVALIDARG;
+    }
+    let device = me(p);
+    let allocator = if allocator.is_null() {
+        None
+    } else {
+        // SAFETY: the title's allocator pointer.
+        match unsafe { ComPtr::<Allocator>::from_title(allocator) } {
+            Some(a) => Some(a),
+            None => return E_INVALIDARG,
+        }
+    };
+    let start = |rec: &super::list::Recorder| allocator.map_or(S_OK, |a| rec.reset(a));
+    // SAFETY: the title's IID and out pointer.
+    unsafe {
+        if kind == Kind::Dma {
+            let l = DmaList::new(device);
+            let hr = start(&l.rec);
+            if hr < 0 { hr } else { hand_out(l, iid, out) }
+        } else {
+            let l = GraphicsList::new(device, kind);
+            let hr = start(&l.rec);
+            if hr < 0 { hr } else { hand_out(l, iid, out) }
+        }
+    }
+}
+
+unsafe extern "system" fn create_list(
+    p: This,
+    _node_mask: u32,
+    kind: u32,
+    allocator: *mut c_void,
+    pipeline: *mut c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    if allocator.is_null() {
+        return E_INVALIDARG;
+    }
+    new_list(p, kind, allocator, pipeline, iid, out)
+}
+
+/// `CreateCommandListX`'s description: type, console list flags, node mask, barrier batch size.
+#[repr(C)]
+pub struct ListDescX {
+    pub kind: u32,
+    pub flags: u32,
+    pub node_mask: u32,
+    pub barrier_batch: u32,
+}
+
+unsafe extern "system" fn create_list_x(
+    p: This,
+    desc: *const ListDescX,
+    allocator: *mut c_void,
+    pipeline: *mut c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the title's description, or null.
+    let Some(d) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+    if allocator.is_null() {
+        return E_INVALIDARG;
+    }
+    new_list(p, d.kind, allocator, pipeline, iid, out)
+}
+
+/// `CreateCommandList1`: a list made closed, with no allocator yet.
+unsafe extern "system" fn create_list1(
+    p: This,
+    _node_mask: u32,
+    kind: u32,
+    _flags: u32,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    new_list(p, kind, std::ptr::null_mut(), std::ptr::null_mut(), iid, out)
+}
+
+unsafe extern "system" fn create_fence(p: This, initial: u64, flags: u32, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
+    made(Fence::new(me(p), initial, flags), iid, out)
 }
 
 #[cfg(test)]

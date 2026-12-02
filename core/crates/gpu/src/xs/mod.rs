@@ -6,11 +6,21 @@
 //! which titles import as data.
 
 pub mod abi;
+#[cfg(windows)]
+mod allocator;
 pub mod com;
 #[cfg(windows)]
 mod device;
 #[cfg(windows)]
 mod entry;
+#[cfg(windows)]
+mod fence;
+#[cfg(windows)]
+mod list;
+#[cfg(windows)]
+mod queue;
+#[cfg(all(test, windows))]
+mod testing;
 
 #[cfg(windows)]
 pub use entry::install;
