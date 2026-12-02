@@ -256,17 +256,18 @@ unsafe extern "system" fn copy_resource_x(p: *mut Com<GraphicsList>, dst: *mut c
 /// `SyncTopOfPipeX`/`SyncBottomOfPipeX(list, sync, control, address, size)`: the console's
 /// explicit pipeline sync points, where later work waits for earlier work and its caches are
 /// written back or invalidated over a range. The host has no ranged form. With enhanced barriers,
-/// each is a global barrier from all work and every access before it to all work after it. Without
-/// them, it is the widest legacy pair: every UAV access, and an aliasing barrier over every placed
-/// resource.
+/// each is a global barrier from all work to all work, `COMMON` access on both sides: every write
+/// before it made visible to any access after it (access bits named one by one would depend on the
+/// device's features, resolve ones on sampler feedback). Without them, it is the widest legacy
+/// pair: every UAV access, and an aliasing barrier over every placed resource.
 unsafe extern "system" fn sync_x(p: *mut Com<GraphicsList>, _sync: u32, _control: u32, _address: u64, _size: usize) {
     rec(p).record(|l| {
         if let Some(l7) = enhanced(l) {
             let global = D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_ALL,
                 SyncAfter: D3D12_BARRIER_SYNC_ALL,
-                AccessBefore: WRITES,
-                AccessAfter: D3D12_BARRIER_ACCESS(WRITES.0 | READS.0),
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
             };
             let group = D3D12_BARRIER_GROUP {
                 Type: D3D12_BARRIER_TYPE_GLOBAL,
@@ -298,26 +299,6 @@ unsafe extern "system" fn sync_x(p: *mut Com<GraphicsList>, _sync: u32, _control
         unsafe { l.ResourceBarrier(&[uav, aliasing]) };
     });
 }
-
-/// Every access that writes memory, and every one that reads it.
-const WRITES: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
-    D3D12_BARRIER_ACCESS_RENDER_TARGET.0
-        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
-        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
-        | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0
-        | D3D12_BARRIER_ACCESS_COPY_DEST.0
-        | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0,
-);
-const READS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
-    D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
-        | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
-        | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
-        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
-        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
-        | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
-        | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
-        | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0,
-);
 
 /// The list's enhanced-barrier interface, when the host's device supports enhanced barriers
 /// (asked once per process).
