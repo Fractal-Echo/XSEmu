@@ -1415,3 +1415,265 @@ mod bindless {
         super::resources::run(d, super::resources::DIRECT, |_| {});
     }
 }
+
+/// The device's own methods beyond creating queues, lists and views: heaps and what is placed in
+/// them, layouts and footprints, queries, signatures, residency and the console's own queries.
+mod device_family {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    use super::resources::{DIRECT, buffer, committed, gpu_address, map, run};
+    use super::*;
+    use crate::xs::abi::{IID_COMMAND_SIGNATURE, IID_HEAP, IID_QUERY_HEAP, IID_RESOURCE};
+    use crate::xs::com::{DXGI_ERROR_UNSUPPORTED, E_NOTIMPL};
+    use crate::xs::device::{HardwareConfiguration, ResourceDesc1, SERIES_S};
+
+    fn texture(size: u32) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size),
+            Height: size,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn custom_heap_properties_come_back_through_the_callers_buffer() {
+        let Some(d) = title_device() else { return };
+        type F = unsafe extern "system" fn(*mut D3D12_HEAP_PROPERTIES, *mut c_void, u32, u32) -> *mut D3D12_HEAP_PROPERTIES;
+        let f: F = call(d.as_raw(), "GetCustomHeapProperties");
+        let mut props = D3D12_HEAP_PROPERTIES::default();
+        // SAFETY: the console's shape: the return buffer, then the device.
+        let ret = unsafe { f(&mut props, d.as_raw(), 0, D3D12_HEAP_TYPE_UPLOAD.0 as u32) };
+        assert_eq!(ret, &raw mut props);
+        assert_eq!(props.Type, D3D12_HEAP_TYPE_CUSTOM);
+        assert_eq!(props.CPUPageProperty, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK);
+        assert_eq!(props.MemoryPoolPreference, D3D12_MEMORY_POOL_L0);
+        assert_eq!((props.CreationNodeMask, props.VisibleNodeMask), (1, 1));
+        // SAFETY: as above.
+        unsafe { f(&mut props, d.as_raw(), 0, D3D12_HEAP_TYPE_DEFAULT.0 as u32) };
+        assert_eq!(props.CPUPageProperty, D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
+    }
+
+    #[test]
+    fn allocation_info_answers_for_each_resource() {
+        let Some(d) = title_device() else { return };
+        type F = unsafe extern "system" fn(
+            *mut D3D12_RESOURCE_ALLOCATION_INFO,
+            *mut c_void,
+            u32,
+            u32,
+            *const ResourceDesc1,
+            *mut D3D12_RESOURCE_ALLOCATION_INFO1,
+        ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
+        let f: F = call(d.as_raw(), "GetResourceAllocationInfo2");
+        // SAFETY: plain data.
+        let mut descs: [ResourceDesc1; 2] = unsafe { std::mem::zeroed() };
+        descs[0].desc = buffer(0x3000);
+        descs[1].desc = texture(64);
+        let mut info = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        let mut each = [D3D12_RESOURCE_ALLOCATION_INFO1::default(); 2];
+        // SAFETY: the console's shape, with two descriptions and two out entries.
+        let ret = unsafe { f(&mut info, d.as_raw(), 0, 2, descs.as_ptr(), each.as_mut_ptr()) };
+        assert_eq!(ret, &raw mut info);
+        assert!(each[0].SizeInBytes >= 0x3000 && each[1].SizeInBytes >= 64 * 64 * 4, "{each:?}");
+        assert!(each[1].Offset >= each[0].SizeInBytes);
+        assert!(info.SizeInBytes >= each[1].Offset + each[1].SizeInBytes);
+    }
+
+    #[test]
+    fn copyable_footprints_fill_whichever_arrays_the_title_passes() {
+        let Some(d) = title_device() else { return };
+        type F = unsafe extern "system" fn(
+            *mut c_void,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            u32,
+            u64,
+            *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+            *mut u32,
+            *mut u64,
+            *mut u64,
+        );
+        let f: F = call(d.as_raw(), "GetCopyableFootprints");
+        let desc = D3D12_RESOURCE_DESC { MipLevels: 2, ..texture(64) };
+        let mut layouts = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
+        let (mut rows, mut row_bytes, mut total) = ([0u32; 2], [0u64; 2], 0u64);
+        // SAFETY: the method's shape, with two entries in each array.
+        unsafe { f(d.as_raw(), &desc, 0, 2, 0x1000, layouts.as_mut_ptr(), rows.as_mut_ptr(), row_bytes.as_mut_ptr(), &mut total) };
+        assert_eq!(rows, [64, 32]);
+        assert_eq!(row_bytes, [256, 128]);
+        assert_eq!(layouts[0].Offset, 0x1000);
+        assert_eq!(layouts[0].Footprint.RowPitch, 256);
+        assert!(total >= 64 * 256 + 32 * 128);
+        let mut alone = 0u64;
+        // SAFETY: as above, with only the total asked for.
+        unsafe { f(d.as_raw(), &desc, 0, 2, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut alone) };
+        assert_eq!(alone, total);
+    }
+
+    fn create_heap(d: &Unknown, size: u64) -> Unknown {
+        let f: Create3 = call(d.as_raw(), "CreateHeap");
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            ..Default::default()
+        };
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateHeap's shape.
+        take(unsafe { f(d.as_raw(), (&raw const desc).cast(), &IID_HEAP, &mut out) }, out)
+    }
+
+    type Placed = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        u64,
+        *const D3D12_RESOURCE_DESC,
+        u32,
+        *const c_void,
+        *const Guid,
+        *mut *mut c_void,
+    ) -> Hresult;
+
+    #[test]
+    fn resources_placed_in_a_heap_take_its_memory_at_their_offset() {
+        let Some(d) = title_device() else { return };
+        let heap = create_heap(&d, 0x2_0000);
+        let get: unsafe extern "system" fn(*mut c_void, *mut D3D12_HEAP_DESC) = call(heap.as_raw(), "GetDesc");
+        let mut desc = D3D12_HEAP_DESC::default();
+        // SAFETY: GetDesc's shape: the out pointer after the heap.
+        unsafe { get(heap.as_raw(), &mut desc) };
+        assert_eq!(desc.SizeInBytes, 0x2_0000);
+        let f: Placed = call(d.as_raw(), "CreatePlacedResource");
+        let place = |offset: u64, width: u64| {
+            let mut out = std::ptr::null_mut();
+            // SAFETY: CreatePlacedResource's shape.
+            let hr = unsafe { f(d.as_raw(), heap.as_raw(), offset, &buffer(width), 0, std::ptr::null(), &IID_RESOURCE, &mut out) };
+            (hr, out)
+        };
+        let (hr, out) = place(0, 0x1_0000);
+        if hr == E_NOTIMPL {
+            println!("SKIPPED: this host's D3D12 cannot open title memory as a heap");
+            return;
+        }
+        let first = take(hr, out);
+        let (hr, out) = place(0x1_0000, 0x1_0000);
+        let second = take(hr, out);
+        assert_eq!(gpu_address(&second) - gpu_address(&first), 0x1_0000);
+        assert_eq!(place(0x1_0000, 0x1_0001).0, E_INVALIDARG);
+    }
+
+    #[test]
+    fn timestamps_resolve_into_a_buffer_in_order() {
+        let Some(d) = title_device() else { return };
+        let f: Create3 = call(d.as_raw(), "CreateQueryHeap");
+        let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 1 };
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateQueryHeap's shape.
+        let heap = take(unsafe { f(d.as_raw(), (&raw const desc).cast(), &IID_QUERY_HEAP, &mut out) }, out);
+        let readback = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(16), 0x400);
+        run(&d, DIRECT, |l| {
+            let end: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32) = call(l.as_raw(), "EndQuery");
+            let resolve: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut c_void, u64) =
+                call(l.as_raw(), "ResolveQueryData");
+            let timestamp = D3D12_QUERY_TYPE_TIMESTAMP.0 as u32;
+            // SAFETY: the methods' shapes, on our heap and buffer.
+            unsafe {
+                end(l.as_raw(), heap.as_raw(), timestamp, 0);
+                end(l.as_raw(), heap.as_raw(), timestamp, 1);
+                resolve(l.as_raw(), heap.as_raw(), timestamp, 0, 2, readback.as_raw(), 0);
+            }
+        });
+        // SAFETY: a mapped readback buffer of two values.
+        let t = unsafe { std::slice::from_raw_parts(map(&readback).cast::<u64>(), 2) };
+        assert!(t[0] != 0 && t[1] >= t[0], "{t:?}");
+    }
+
+    #[test]
+    fn sync_points_record_and_the_list_runs() {
+        let Some(d) = title_device() else { return };
+        let (src, dst) =
+            (committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xac3), committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400));
+        // SAFETY: a mapped upload buffer.
+        unsafe { std::ptr::write_bytes(map(&src), 0x3c, 256) };
+        run(&d, DIRECT, |l| {
+            type Sync = unsafe extern "system" fn(*mut c_void, u32, u32, u64, usize);
+            let (top, bottom): (Sync, Sync) = (call(l.as_raw(), "SyncTopOfPipeX"), call(l.as_raw(), "SyncBottomOfPipeX"));
+            let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) =
+                call(l.as_raw(), "CopyBufferRegion");
+            // SAFETY: the methods' shapes, on our buffers.
+            unsafe {
+                bottom(l.as_raw(), 0, 0, 0, 0);
+                copy(l.as_raw(), dst.as_raw(), 0, src.as_raw(), 0, 256);
+                top(l.as_raw(), 1, 0, gpu_address(&dst), 256);
+            }
+        });
+        // SAFETY: a mapped readback buffer.
+        assert!(unsafe { std::slice::from_raw_parts(map(&dst), 256) }.iter().all(|&b| b == 0x3c));
+    }
+
+    #[test]
+    fn a_command_signature_takes_its_arguments() {
+        let Some(d) = title_device() else { return };
+        type F = unsafe extern "system" fn(*mut c_void, *const c_void, *mut c_void, *const Guid, *mut *mut c_void) -> Hresult;
+        let f: F = call(d.as_raw(), "CreateCommandSignature");
+        let dispatch: [u32; 4] = [D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32, 0, 0, 0];
+        let desc = crate::xs::pageables::CommandSignatureDesc { stride: 12, count: 1, arguments: &dispatch, node_mask: 0 };
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateCommandSignature's shape.
+        take(unsafe { f(d.as_raw(), (&raw const desc).cast(), std::ptr::null_mut(), &IID_COMMAND_SIGNATURE, &mut out) }, out);
+        let bad = crate::xs::pageables::CommandSignatureDesc { arguments: std::ptr::null(), ..desc };
+        // SAFETY: as above, with arguments missing.
+        assert_eq!(unsafe { f(d.as_raw(), (&raw const bad).cast(), std::ptr::null_mut(), &IID_COMMAND_SIGNATURE, &mut out) }, E_INVALIDARG);
+    }
+
+    #[test]
+    fn residency_is_immediate_and_fences_wake_together() {
+        let Some(d) = title_device() else { return };
+        let (a, b) = (fence(&d), fence(&d));
+        type Enqueue = unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *mut c_void, u64) -> Hresult;
+        let enqueue: Enqueue = call(d.as_raw(), "EnqueueMakeResident");
+        // SAFETY: EnqueueMakeResident's shape, with no objects.
+        assert_eq!(unsafe { enqueue(d.as_raw(), 0, 0, std::ptr::null(), a.as_raw(), 3) }, S_OK);
+        assert_eq!(completed(&a), 3);
+        let resident: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void) -> Hresult = call(d.as_raw(), "MakeResident");
+        // SAFETY: MakeResident's shape.
+        assert_eq!(unsafe { resident(d.as_raw(), 0, std::ptr::null()) }, S_OK);
+        // SAFETY: as above.
+        unsafe { enqueue(d.as_raw(), 0, 0, std::ptr::null(), b.as_raw(), 1) };
+        type Multiple = unsafe extern "system" fn(*mut c_void, *const *mut c_void, *const u64, u32, u32, *mut c_void) -> Hresult;
+        let wait: Multiple = call(d.as_raw(), "SetEventOnMultipleFenceCompletion");
+        let (fences, values) = ([a.as_raw(), b.as_raw()], [3u64, 1]);
+        // SAFETY: the method's shape; a null event blocks until both are reached, which they are.
+        match unsafe { wait(d.as_raw(), fences.as_ptr(), values.as_ptr(), 2, 0, std::ptr::null_mut()) } {
+            E_NOTIMPL => println!("SKIPPED: this host's D3D12 has no SetEventOnMultipleFenceCompletion"),
+            hr => assert_eq!(hr, S_OK),
+        }
+    }
+
+    #[test]
+    fn the_console_reports_a_series_s_and_no_pipeline_library() {
+        let Some(d) = title_device() else { return };
+        let f: unsafe extern "system" fn(*mut c_void, *mut HardwareConfiguration) = call(d.as_raw(), "GetGpuHardwareConfigurationX");
+        // SAFETY: plain data.
+        let mut c: HardwareConfiguration = unsafe { std::mem::zeroed() };
+        // SAFETY: the method's shape.
+        unsafe { f(d.as_raw(), &mut c) };
+        assert_eq!(c, SERIES_S);
+        type Library = unsafe extern "system" fn(*mut c_void, *const c_void, usize, *const Guid, *mut *mut c_void) -> Hresult;
+        let lib: Library = call(d.as_raw(), "CreatePipelineLibrary");
+        let mut out = std::ptr::dangling_mut::<c_void>();
+        // SAFETY: the method's shape.
+        assert_eq!(unsafe { lib(d.as_raw(), std::ptr::null(), 0, &IID_RESOURCE, &mut out) }, DXGI_ERROR_UNSUPPORTED);
+        assert!(out.is_null());
+        let meta: unsafe extern "system" fn(*mut c_void, *mut u32, *mut c_void) -> Hresult = call(d.as_raw(), "EnumerateMetaCommands");
+        let mut count = 7;
+        // SAFETY: the method's shape.
+        assert_eq!(unsafe { meta(d.as_raw(), &mut count, std::ptr::null_mut()) }, S_OK);
+        assert_eq!(count, 0);
+    }
+}

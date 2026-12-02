@@ -4,7 +4,7 @@
 //! by name. Waves run one after another: nothing they can do yet (no memory, no LDS) lets one wave see another.
 
 use crate::container::Wave;
-use crate::isa::{Fields, Op, Operand, Valu, ValuEnc, decode};
+use crate::isa::{Fields, Op, Operand, Smem, Valu, ValuEnc, decode};
 
 /// What a dispatch runs: groups along x of `threads` console threads each, `user_data` in the user SGPRs, the group's x
 /// id in the SGPR after them and the thread's index in `v0`.
@@ -15,6 +15,8 @@ pub struct Dispatch<'a> {
     pub groups: u32,
     pub user_data: &'a [u32],
     pub dump: &'a [Operand],
+    /// Title memory: ranges of bytes at their GPU addresses. Every other byte reads 0.
+    pub memory: &'a [(u64, Vec<u8>)],
 }
 
 /// The dump the translated program writes for the same dispatch: `dump[k]` of thread `t` of group `g` at dword
@@ -40,7 +42,7 @@ pub fn run(d: &Dispatch<'_>) -> Result<Vec<Option<u32>>, String> {
                 }
             }
             st.set_mask(EXEC, exec);
-            st.run(d.code)?;
+            st.run(d.code, d.memory)?;
             for l in 0..lanes {
                 let t = w * lanes + l;
                 if t >= d.threads {
@@ -238,7 +240,7 @@ impl State {
         }
     }
 
-    fn run(&mut self, code: &[u32]) -> Result<(), String> {
+    fn run(&mut self, code: &[u32], memory: &[(u64, Vec<u8>)]) -> Result<(), String> {
         let mut pc = 0usize;
         for _ in 0..STEPS {
             let inst = decode(code, pc).map_err(|e| format!("dword {pc}: {e:?}"))?;
@@ -267,11 +269,51 @@ impl State {
                 Fields::Sopk { sdst, simm16, .. } => self.sopk(name, *sdst, *simm16)?,
                 Fields::Sopc { src0, src1 } => self.sopc(name, *src0, *src1)?,
                 Fields::Valu(v) => self.valu(inst.op, v)?,
+                Fields::Smem(s) => self.smem(name, s, memory)?,
                 _ => return err(missing(name)),
             }
             pc = next;
         }
         err("the program ran too long")
+    }
+
+    /// `s_load_dword*` and `s_buffer_load_dword*`.
+    fn smem(&mut self, name: &str, s: &Smem, memory: &[(u64, Vec<u8>)]) -> Result<(), String> {
+        if matches!(name, "s_dcache_inv" | "s_gl1_inv" | "s_dcache_wb" | "s_dcache_discard") {
+            return Ok(());
+        }
+        let rest = name.strip_prefix("s_load_dword").or_else(|| name.strip_prefix("s_buffer_load_dword")).ok_or_else(|| missing(name))?;
+        let n: u64 = if rest.is_empty() { 1 } else { rest[1..].parse().map_err(|_| missing(name))? };
+        let soffset = match s.soffset {
+            Some(o) => self.sread(o)?,
+            None => 0,
+        };
+        let b = usize::from(s.sbase);
+        let base = u64::from(self.s[b]) | u64::from(self.s[b + 1] & 0xFFFF) << 32;
+        let byte = |a: u64| {
+            memory.iter().find(|(at, bytes)| a >= *at && a - at < bytes.len() as u64).map_or(0, |(at, bytes)| bytes[(a - at) as usize])
+        };
+        let dword = |a: u64| {
+            if a >= 1 << 47 {
+                return 0;
+            }
+            u32::from_le_bytes([byte(a), byte(a + 1), byte(a + 2), byte(a + 3)])
+        };
+        let values: Vec<u32> = if name.starts_with("s_buffer_") {
+            let offset = (s.offset as u32).wrapping_add(soffset);
+            let stride = u64::from((self.s[b + 1] >> 16) & 0x3FFF);
+            let records = u64::from(self.s[b + 2]);
+            let bytes = if stride == 0 { records } else { records * stride };
+            let address = base.wrapping_add(offset.into()) & !3;
+            (0..n).map(|i| if u64::from(offset) + 4 * i < bytes { dword(address.wrapping_add(4 * i)) } else { 0 }).collect()
+        } else {
+            let address = base.wrapping_add(i64::from(s.offset) as u64).wrapping_add(soffset.into()) & !3;
+            (0..n).map(|i| dword(address.wrapping_add(4 * i))).collect()
+        };
+        for (i, v) in values.into_iter().enumerate() {
+            self.swrite(Operand::from_code(u16::from(s.sdata) + i as u16, 0).ok_or("an SMEM destination")?, v)?;
+        }
+        Ok(())
     }
 
     fn sop2(&mut self, name: &str, d: Operand, s0: Operand, s1: Operand) -> Result<(), String> {

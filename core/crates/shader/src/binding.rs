@@ -130,8 +130,9 @@ pub mod directory {
     //! shader tests that before it reads the top level, whose out-of-range reads would give block 0. Byte `a` of title
     //! memory otherwise: `b = top[a >> TOP_SHIFT]`, [`NONE`] for unmapped; else
     //! `e = blocks[b * BLOCK_PAGES + ((a >> PAGE_SHIFT) & (BLOCK_PAGES - 1))]`, and the byte is at
-    //! `e.offset + (a & (PAGE_BYTES - 1))` of `e.srv` or `e.uav`. A view spans at most 4 GiB, the reach of its 32-bit
-    //! offsets.
+    //! `e.offset + (a & (PAGE_BYTES - 1))` of `e.srv` or `e.uav`. A page with a write view (`e.uav` not [`NONE`]) is
+    //! read through it too: a dispatch that may write the page keeps it in UNORDERED_ACCESS, where a read through an SRV
+    //! is invalid D3D12. A view spans at most 4 GiB, the reach of its 32-bit offsets.
 
     pub const PAGE_SHIFT: u32 = 16;
     pub const PAGE_BYTES: u64 = 1 << PAGE_SHIFT;

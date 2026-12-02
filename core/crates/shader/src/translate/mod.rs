@@ -21,6 +21,7 @@
 //! instruction a program can't take, which is what the census counts.
 
 pub mod coverage;
+mod memory;
 mod scalar;
 mod ssa;
 #[cfg(test)]
@@ -115,10 +116,15 @@ fn translate_with(native: &NativeProgram, dump: &[Operand]) -> Result<Translated
         cb.size = user_data_bytes(user_sgprs);
         entry.resources.push(cb);
     }
+    if memory::uses_memory(&program) {
+        let mut cb = Resource::new(Class::Cbv, shape::CBUFFER, crate::binding::SPACE, crate::binding::BINDINGS, 1);
+        cb.size = crate::binding::Bindings::DWORDS * 4;
+        entry.resources.push(cb);
+    }
     if !dump.is_empty() {
         entry.resources.push(Resource::new(Class::Uav, shape::RAW_BUFFER, DUMP_SPACE, 0, 1));
     }
-    (entry.flags, entry.features) = flags(&m, double_ext);
+    (entry.flags, entry.features) = flags(&m, &entry.resources, double_ext);
     entry.metadata(&mut m, main);
     Ok(Translated { container: crate::dxil::container::build(&m, &entry), user_sgprs })
 }
@@ -157,14 +163,19 @@ fn user_data_bytes(user_sgprs: u8) -> u32 {
     u32::from(user_sgprs).div_ceil(4) * 16
 }
 
-/// The shader flags and `SFI0` features the module's types and operations need, as the validator works them out.
-fn flags(m: &Module, double_ext: bool) -> (u64, u64) {
+/// The shader flags and `SFI0` features the module's types, operations and bound resources need, as the validator
+/// works them out.
+fn flags(m: &Module, resources: &[Resource], double_ext: bool) -> (u64, u64) {
     let (mut flags, mut features) = (0u64, 0u64);
     if m.has_type(&Type::Double) {
         flags |= 1 << 2;
         features |= 0x1;
     }
-    if m.declares(|name| name.starts_with("dx.op.buffer")) {
+    if m.declares(|name| name == "dx.op.createHandleFromHeap") {
+        flags |= 1 << 30;
+        features |= 1 << 25;
+    }
+    if resources.iter().any(|r| matches!(r.shape, shape::RAW_BUFFER | shape::STRUCTURED_BUFFER)) {
         flags |= 1 << 4;
     }
     if m.has_type(&Type::Int(64)) {
@@ -247,6 +258,8 @@ pub(crate) struct Ctx<'m, 'p> {
     /// In [`Layout::Pairs`], the scalar writes of a vector instruction's first pass, held until its second has read
     /// its sources.
     deferred: Option<Vec<(Slot, Value)>>,
+    /// The directory's views, in a program that reads title memory.
+    memory: Option<memory::Memory>,
     /// The registers the test epilogue writes, and the console threads per group.
     dump: Vec<Operand>,
     threads: u32,
@@ -285,6 +298,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             half: None,
             sub: 0,
             deferred: None,
+            memory: None,
             dump: Vec::new(),
             threads: 0,
             op: Op::SNop,
@@ -347,7 +361,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
         }
         let users = io.user_sgprs();
         if users > 0 {
-            let handle = self.user_data_handle(user_data_bytes(users));
+            let handle = self.cbuffer_handle(crate::binding::USER_DATA, user_data_bytes(users));
             self.user_data = Some(handle);
             for i in 0..users {
                 let row = self.i32(i64::from(i / 4));
@@ -356,6 +370,9 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 let v = self.b.extract_value(row, u32::from(i % 4));
                 self.set(Slot::from(i), v);
             }
+        }
+        if memory::uses_memory(self.program) {
+            self.memory_prologue();
         }
         let (groups, info) = io.system_sgprs();
         if info.is_some() {
@@ -432,16 +449,18 @@ impl<'m, 'p> Ctx<'m, 'p> {
         }
     }
 
-    fn user_data_handle(&mut self, bytes: u32) -> Value {
+    /// The root constant buffer `b<register>, space 0` of `bytes`.
+    fn cbuffer_handle(&mut self, register: u32, bytes: u32) -> Value {
         let m = &mut *self.b.module;
         let bind_ty = m.ty(Type::Struct(Some("dx.types.ResBind".into()), vec![self.t.i32, self.t.i32, self.t.i32, self.t.i8]));
         let props_ty = m.ty(Type::Struct(Some("dx.types.ResourceProperties".into()), vec![self.t.i32, self.t.i32]));
         let int = |m: &mut Module, ty, v| m.constant(Const::Int(ty, v));
-        let bind = vec![int(m, self.t.i32, 0), int(m, self.t.i32, 0), int(m, self.t.i32, 0), int(m, self.t.i8, Class::Cbv as i64)];
+        let r = i64::from(register);
+        let bind = vec![int(m, self.t.i32, r), int(m, self.t.i32, r), int(m, self.t.i32, 0), int(m, self.t.i8, Class::Cbv as i64)];
         let bind = Value::Const(m.constant(Const::Aggregate(bind_ty, bind)));
         let props = vec![int(m, self.t.i32, shape::CBUFFER.into()), int(m, self.t.i32, bytes.into())];
         let props = Value::Const(m.constant(Const::Aggregate(props_ty, props)));
-        let index = self.i32(0);
+        let index = self.i32(r);
         let no = self.b.module.i1(false);
         let h =
             self.op_call("dx.op.createHandleFromBinding", 217, self.t.handle, &[bind_ty, self.t.i32, self.t.i1], RN, &[bind, index, no]);
@@ -497,6 +516,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
         match &inst.fields {
             Fields::Sop2 { .. } | Fields::Sop1 { .. } | Fields::Sopk { .. } | Fields::Sopc { .. } => scalar::lower(self, inst),
             Fields::Sopp { .. } => self.sopp(inst.op),
+            Fields::Smem(s) => memory::smem(self, inst.op, s),
             Fields::Valu(v) if self.layout == Layout::Pairs && !vector::once(inst.op) => {
                 self.deferred = Some(Vec::new());
                 for sub in 0..2 {

@@ -120,6 +120,7 @@ fn sources(inst: &Inst) -> Vec<Operand> {
         Fields::Sop2 { src0, src1, .. } | Fields::Sopc { src0, src1 } => vec![*src0, *src1],
         Fields::Sop1 { src0, .. } => vec![*src0],
         Fields::Valu(v) => v.src.iter().flatten().copied().collect(),
+        Fields::Smem(s) => s.soffset.into_iter().collect(),
         _ => Vec::new(),
     }
 }
@@ -191,6 +192,9 @@ impl State {
             }
             _ if matches!(op, Op::SCbranchVccz | Op::SCbranchVccnz) => {
                 out.insert(Cross::MaskTest);
+            }
+            _ if reads_mask => {
+                out.insert(Cross::MaskData);
             }
             _ => {}
         }
@@ -379,6 +383,18 @@ mod tests {
             sop1(Op::SBcnt1I32B64, Operand::Sgpr(8), Operand::Sgpr(4)),
         ];
         assert_eq!(uses(&p), BTreeSet::from([Cross::MaskData]));
+    }
+
+    #[test]
+    fn a_mask_in_a_memory_address_is_data() {
+        let load = |soffset| Inst {
+            op: Op::SLoadDword,
+            words: 2,
+            fields: Fields::Smem(crate::isa::Smem { sdata: 8, sbase: 0, offset: 0, soffset, glc: false, dlc: false }),
+        };
+        assert_eq!(uses(&[cmp(Operand::Sgpr(4)), load(Some(Operand::Sgpr(5)))]), BTreeSet::from([Cross::MaskData]));
+        assert_eq!(uses(&[cmp(Operand::Sgpr(4)), load(Some(Operand::Sgpr(6)))]), BTreeSet::new());
+        assert_eq!(uses(&[load(Some(Operand::ExecLo))]), BTreeSet::from([Cross::MaskData]));
     }
 
     #[test]

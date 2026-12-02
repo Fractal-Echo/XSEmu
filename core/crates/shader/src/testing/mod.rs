@@ -28,6 +28,8 @@ pub struct Case {
     /// The registers compared, and which of them hold floats (compared with both zeros equal and all NaNs equal).
     pub dump: Vec<Operand>,
     pub floats: Vec<bool>,
+    /// Title memory the program can read: ranges of bytes at their GPU addresses.
+    pub memory: Vec<(u64, Vec<u8>)>,
 }
 
 impl Case {
@@ -67,6 +69,7 @@ impl Case {
             groups: self.groups,
             user_data: &self.user_data,
             dump: &self.dump,
+            memory: &self.memory,
         })
     }
 
@@ -183,6 +186,11 @@ impl Asm {
         self.inst(op(name), Fields::Sopk { sdst, simm16, imm32: None });
     }
 
+    /// A scalar memory instruction: `sdata` from `sbase` (an even SGPR) at `offset` plus `soffset`.
+    pub fn smem(&mut self, name: &str, sdata: u8, sbase: u8, offset: i32, soffset: Option<Operand>) {
+        self.inst(op(name), Fields::Smem(crate::isa::Smem { sdata, sbase, offset, soffset, glc: false, dlc: false }));
+    }
+
     pub fn sopc(&mut self, name: &str, src0: Operand, src1: Operand) {
         self.inst(op(name), Fields::Sopc { src0, src1 });
     }
@@ -259,6 +267,87 @@ pub fn suite() -> Vec<Case> {
     out
 }
 
+/// Two ranges of title memory: one across a 64 KiB page boundary above 4 GiB, one across the 4 GiB boundary.
+pub const RANGE_PAGE: u64 = 0x1_0000_FFC0;
+pub const RANGE_4G: u64 = 0xFFFF_FFE0;
+
+fn ranges() -> Vec<(u64, Vec<u8>)> {
+    let fill = |n: u32, tag: u32| (0..n).flat_map(|j| (tag + j).to_le_bytes()).collect::<Vec<u8>>();
+    vec![(RANGE_PAGE, fill(64, 0xA000_0000)), (RANGE_4G, fill(16, 0xB000_0000))]
+}
+
+/// Scalar loads: every width, across a page and across 4 GiB, an SGPR offset, unmapped and past-2^47 addresses read 0,
+/// buffer loads bounded by their V#'s range with and without a stride.
+fn memory_cases() -> Vec<Case> {
+    use Operand::*;
+    let s = Sgpr;
+    let mut a = Asm::new();
+    a.smem("s_load_dwordx16", 8, 0, 0x20, None);
+    a.smem("s_load_dwordx4", 24, 2, 0x10, None);
+    a.sopk("s_movk_i32", s(29), 0x40);
+    a.smem("s_load_dword", 28, 0, -4, Some(s(29)));
+    a.sop1("s_mov_b32", s(32), Int(0));
+    a.sop1("s_mov_b32", s(33), Int(16));
+    a.smem("s_load_dwordx2", 60, 32, 0, None);
+    a.sop1("s_mov_b32", s(34), Int(0));
+    a.sop1("s_mov_b32", s(35), Literal(0x8000));
+    a.smem("s_load_dwordx2", 62, 34, 0, None);
+    a.sop1("s_mov_b32", s(36), s(0));
+    a.sop1("s_mov_b32", s(37), s(1));
+    a.sopk("s_movk_i32", s(38), 0x28);
+    a.sop1("s_mov_b32", s(39), Int(0));
+    a.smem("s_buffer_load_dwordx8", 40, 36, 0x10, None);
+    a.sopk("s_movk_i32", s(49), 0x24);
+    a.smem("s_buffer_load_dword", 48, 36, 0, Some(s(49)));
+    a.sop1("s_mov_b32", s(52), s(0));
+    a.sop2("s_or_b32", s(53), s(1), Literal(8 << 16));
+    a.sop1("s_mov_b32", s(54), Int(3));
+    a.sop1("s_mov_b32", s(55), Int(0));
+    a.smem("s_buffer_load_dwordx4", 56, 52, 0x10, None);
+    let code = a.finish();
+    let dump: Vec<Operand> = (8..29).chain(40..49).chain(56..64).map(s).collect();
+    let user_data = vec![RANGE_PAGE as u32, (RANGE_PAGE >> 32) as u32, RANGE_4G as u32, (RANGE_4G >> 32) as u32];
+    [(Wave::W32, 64), (Wave::W64, 128)]
+        .into_iter()
+        .map(|(wave, threads)| Case {
+            name: format!("scalar-loads-{}", if wave == Wave::W64 { 64 } else { 32 }),
+            code: code.clone(),
+            wave,
+            threads,
+            groups: 1,
+            user_data: user_data.clone(),
+            floats: vec![false; dump.len()],
+            dump: dump.clone(),
+            memory: ranges(),
+        })
+        .chain([mask_offsets()])
+        .collect()
+}
+
+/// Scalar loads offset by lane masks a compare wrote: the whole 64-lane mask is data, so the wave runs in pairs.
+fn mask_offsets() -> Case {
+    use Operand::*;
+    let (s, v) = (Sgpr, Vgpr);
+    let mut a = Asm::new();
+    a.v3("v_cmp_eq_u32", 0, Some(s(4)), &[v(0), Int(2)], 0, 0);
+    a.v3("v_cmp_eq_u32", 0, Some(s(6)), &[v(0), Literal(35)], 0, 0);
+    a.smem("s_load_dword", 8, 0, 0, Some(s(4)));
+    a.smem("s_load_dword", 9, 0, 0, Some(s(7)));
+    a.smem("s_load_dwordx2", 10, 0, 0, Some(s(5)));
+    let dump: Vec<Operand> = (4..12).map(s).collect();
+    Case {
+        name: "scalar-loads-mask-offsets-64".into(),
+        code: a.finish(),
+        wave: Wave::W64,
+        threads: 64,
+        groups: 1,
+        user_data: vec![RANGE_PAGE as u32, (RANGE_PAGE >> 32) as u32],
+        floats: vec![false; dump.len()],
+        dump,
+        memory: ranges(),
+    }
+}
+
 /// The hand-written cases.
 pub fn cases() -> Vec<Case> {
     use Operand::*;
@@ -290,6 +379,7 @@ pub fn cases() -> Vec<Case> {
         user_data: Vec::new(),
         dump: (2..8).map(v).collect(),
         floats: vec![false; 6],
+        memory: Vec::new(),
     });
 
     // Lane reads and writes across the halves, by a constant lane and by a lane in an SGPR, and v_mbcnt over a mask.
@@ -316,6 +406,7 @@ pub fn cases() -> Vec<Case> {
         user_data: vec![50, 0, 0, 0],
         dump: (2..6).map(v).collect(),
         floats: vec![false; 4],
+        memory: Vec::new(),
     });
 
     // A partial last wave in each wave size: threads past the group's end never run, and EXEC starts without them.
@@ -338,7 +429,9 @@ pub fn cases() -> Vec<Case> {
             user_data: vec![7, 0, 0, 0],
             dump: vec![v(1), v(2), v(3)],
             floats: vec![false; 3],
+            memory: Vec::new(),
         });
     }
+    out.extend(memory_cases());
     out
 }
