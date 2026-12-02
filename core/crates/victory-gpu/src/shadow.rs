@@ -468,6 +468,7 @@ fn carded(shadow: &Arc<Shadow>) {
     let _ = card.me.set(Arc::downgrade(shadow));
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     carded.push(Arc::downgrade(shadow));
+    CARDED_MADE.fetch_add(1, Ordering::Release);
     if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
         carded.retain(|weak| weak.strong_count() > 0);
         KEPT.store(carded.len(), Ordering::Relaxed);
@@ -1174,16 +1175,99 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
-        let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
-        let (from, to) = (dst.max(start), (dst + len).min(end));
-        if from >= to {
+    if crate::switch::lean_submit() {
+        carded_reaching(dst, len, |shadow| copied_into(shadow, dst, len));
+    } else {
+        for shadow in carded_copies() {
+            copied_into(&shadow, dst, len);
+        }
+    }
+}
+
+/// [`send_copied`] for one copy in the card's memory: the part of
+/// `[dst, dst + len)` it holds, but what its pending refreshes hold.
+fn copied_into(shadow: &Shadow, dst: usize, len: usize) {
+    let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+    let (from, to) = (dst.max(start), (dst + len).min(end));
+    if from >= to {
+        return;
+    }
+    let busy: Vec<(usize, usize)> =
+        shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+    for (a, b) in outside(from, to, busy) {
+        shadow.copy(a, b);
+    }
+}
+
+/// Copies noted in [`CARDED`] so far: an index of it made at a lower count
+/// is made again ([`carded_index`]).
+static CARDED_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// [`CARDED`] by where the copies lie (`VICTORY_LEAN_SUBMIT`). A title copy
+/// in a submission's steps ([`send_copied`]) looked at every copy in the
+/// card's memory, some 3,900 in the first gameplay area, upgrading each
+/// one's reference: 1.35 ms a frame of the preparing thread (ZOR-750, run
+/// 77) for the few the copy reaches.
+struct CardedIndex {
+    /// [`CARDED_MADE`] when it was made.
+    made: u64,
+    /// Start, end and the copy, in order of start.
+    copies: Vec<(usize, usize, std::sync::Weak<Shadow>)>,
+    /// The furthest end among each copy and those before it.
+    reach: Vec<usize>,
+}
+
+static CARDED_INDEX: Mutex<Option<Arc<CardedIndex>>> = Mutex::new(None);
+
+/// The index of [`CARDED`] as it is now: made again if a copy was noted
+/// since. (A copy let go stays in it until then; its reference finds it
+/// gone, as [`carded_copies`] does.)
+fn carded_index() -> Arc<CardedIndex> {
+    // (Read before the copies: one noted in between is in the index, which
+    // is then made again at the next call, no copy missed.)
+    let made = CARDED_MADE.load(Ordering::Acquire);
+    let mut held = CARDED_INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(index) = held.as_ref().filter(|index| index.made == made) {
+        return index.clone();
+    }
+    let mut copies: Vec<(usize, usize, std::sync::Weak<Shadow>)> = CARDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|weak| {
+            let shadow = weak.upgrade()?;
+            Some((shadow.start as usize, (shadow.start + shadow.len) as usize, weak.clone()))
+        })
+        .collect();
+    copies.sort_unstable_by_key(|copy| copy.0);
+    let reach = copies
+        .iter()
+        .scan(0usize, |far, copy| {
+            *far = (*far).max(copy.1);
+            Some(*far)
+        })
+        .collect();
+    let index = Arc::new(CardedIndex { made, copies, reach });
+    *held = Some(index.clone());
+    index
+}
+
+/// Each copy in the card's memory that holds a byte of `[dst, dst + len)`,
+/// to `each`.
+fn carded_reaching(dst: usize, len: usize, mut each: impl FnMut(&Shadow)) {
+    let index = carded_index();
+    let end = dst.saturating_add(len);
+    let before = index.copies.partition_point(|copy| copy.0 < end);
+    for i in (0..before).rev() {
+        if index.reach[i] <= dst {
+            break;
+        }
+        let (_, to, weak) = &index.copies[i];
+        if *to <= dst {
             continue;
         }
-        let busy: Vec<(usize, usize)> =
-            shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
-        for (a, b) in outside(from, to, busy) {
-            shadow.copy(a, b);
+        if let Some(shadow) = weak.upgrade() {
+            each(&shadow);
         }
     }
 }
@@ -4717,6 +4801,107 @@ fn written_in(pages: &[(usize, u64)], parts: &[u16], from: usize, to: usize) -> 
                 .sum::<usize>()
         })
         .sum()
+}
+
+#[cfg(test)]
+mod carded_index_tests {
+    use super::{Arc, Shadow, carded, carded_copies, carded_reaching};
+    use std::collections::BTreeSet;
+
+    /// The copies `[dst, dst + len)` reaches, by address, looking at every
+    /// one as [`super::send_copied`] did before the index; of those in
+    /// `[low, high)` alone (other tests note copies of their own).
+    fn every(dst: usize, len: usize, low: usize, high: usize) -> BTreeSet<usize> {
+        carded_copies()
+            .iter()
+            .filter(|s| (s.start as usize) >= low && ((s.start + s.len) as usize) <= high)
+            .filter(|s| (s.start as usize) < dst + len && ((s.start + s.len) as usize) > dst)
+            .map(|s| Arc::as_ptr(s) as usize)
+            .collect()
+    }
+
+    fn indexed(dst: usize, len: usize, low: usize, high: usize) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        carded_reaching(dst, len, |s| {
+            if (s.start as usize) >= low && ((s.start + s.len) as usize) <= high {
+                out.insert(std::ptr::from_ref(s) as usize);
+            }
+        });
+        out
+    }
+
+    /// Copies that lie over, inside and beside each other: a title copy
+    /// reaches through the index exactly the copies it reaches looking at
+    /// all of them, at their edges too, and a copy noted after the index was
+    /// made is found by the next title copy.
+    #[test]
+    fn a_title_copy_reaches_the_same_card_copies_through_the_index() {
+        // Title addresses no other test uses; the copies' CPU sides are
+        // never touched here.
+        let low = 0x6d40_0000_0000usize;
+        let high = low + (64 << 20);
+        let mut side = vec![0u8; 16];
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut made = Vec::new();
+        for _ in 0..60 {
+            let start = low + next(60 << 20);
+            let len = 1 + next(1 << 20).min(high - start - 1);
+            let copy = Shadow::unbacked(start as u64, side.as_mut_ptr(), len as u64, true);
+            carded(&copy);
+            made.push(copy);
+        }
+        // One over all, and one inside another.
+        for (start, len) in [(low, 64 << 20), (made[0].start as usize + 1, 1)] {
+            let copy = Shadow::unbacked(start as u64, side.as_mut_ptr(), len as u64, true);
+            carded(&copy);
+            made.push(copy);
+        }
+        let mut edges: Vec<(usize, usize)> = made
+            .iter()
+            .flat_map(|s| {
+                let (a, b) = (s.start as usize, (s.start + s.len) as usize);
+                [(a, 1), (a - 1, 1), (b - 1, 1), (b, 1), (a, b - a), (a - 1, 2), (b - 1, 2)]
+            })
+            .collect();
+        for _ in 0..2000 {
+            edges.push((low + next(64 << 20), 1 + next(256 << 10)));
+        }
+        for &(dst, len) in &edges {
+            assert_eq!(indexed(dst, len, low, high), every(dst, len, low, high), "a title copy of {len} bytes at {dst:#x}");
+        }
+        // Noted after the index was made: found all the same.
+        let (dst, len) = (low + (5 << 20), 4096);
+        let before = indexed(dst, len, low, high);
+        let late = Shadow::unbacked((dst + 100) as u64, side.as_mut_ptr(), 10, true);
+        carded(&late);
+        let after = indexed(dst, len, low, high);
+        assert!(after.contains(&(Arc::as_ptr(&late) as usize)));
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(after, every(dst, len, low, high));
+    }
+
+    /// A title copy that reaches no copy finds none, before and after the
+    /// copies in the card's memory and in the gaps between them.
+    #[test]
+    fn a_title_copy_beside_every_card_copy_reaches_none() {
+        let low = 0x6d80_0000_0000usize;
+        let high = low + (1 << 20);
+        let mut side = vec![0u8; 16];
+        for i in 0..4 {
+            let copy = Shadow::unbacked((low + i * 0x4000 + 0x1000) as u64, side.as_mut_ptr(), 0x1000, true);
+            carded(&copy);
+        }
+        for (dst, len) in [(low, 0x1000), (low + 0x2000, 0x3000), (low + 0x10000, 0x100), (low - 0x100, 0x100)] {
+            assert!(indexed(dst, len, low - 0x1000, high).is_empty(), "{dst:#x} + {len:#x}");
+        }
+        assert_eq!(indexed(low + 0x1fff, 2, low, high).len(), 1);
+    }
 }
 
 #[cfg(test)]

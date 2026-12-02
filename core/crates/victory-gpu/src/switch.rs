@@ -68,6 +68,24 @@ macro_rules! asked_for {
     }};
 }
 
+/// `VICTORY_LEAN_SUBMIT` (through `toggled!`: on unless exactly `"0"`, which
+/// keeps every part as it was): what the thread that prepares submissions
+/// leaves to others or no longer does (ZOR-750; run 77 profiled that thread
+/// at 42 ms a frame against the card's 27).
+/// - The sending goes to a thread of its own (`crate::host`'s `split_send`,
+///   as `VICTORY_SUBMIT_SPLIT=1` asks), and that thread also records the
+///   lists that set the textures' states ahead of each title list.
+/// - A flush's copies of view memory are guarded in one pass
+///   (`crate::watch::flush_guarding`).
+/// - The kernel is not asked about view memory it would refuse
+///   (`crate::watch`'s view blocks).
+/// - A title copy finds the copies in the card's memory it reaches through
+///   an index (`crate::shadow::send_copied`).
+#[cfg(windows)]
+pub(crate) fn lean_submit() -> bool {
+    crate::toggled!("VICTORY_LEAN_SUBMIT")
+}
+
 #[cfg(test)]
 mod tests {
     use super::value_is_on;
