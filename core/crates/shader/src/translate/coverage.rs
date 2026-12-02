@@ -1,10 +1,10 @@
 //! Which operations the translator takes: each one in its plainest form (registers for every operand, no modifiers, its
-//! own encoding) alone in a 32-lane compute program. Memory, LDS, image, export and interpolation operations have no
-//! plain form here: the translator doesn't take them yet.
+//! own encoding) alone in a 32-lane compute program. Scalar memory takes its base in s[0:1]; vector memory, LDS, image,
+//! export and interpolation operations have no plain form here: the translator doesn't take them yet.
 
 use crate::container::native::ComputeIo;
 use crate::container::{HwStage, NativeProgram, StageIo, Wave};
-use crate::isa::{Fields, Format, Inst, Op, Operand, Valu, ValuEnc, decode};
+use crate::isa::{Fields, Format, Inst, Op, Operand, Smem, Valu, ValuEnc, decode};
 
 use super::{Refusal, Translated, translate};
 
@@ -18,6 +18,7 @@ pub fn plain(op: Op) -> Option<Inst> {
         Format::Sopc => Fields::Sopc { src0: s(0), src1: s(2) },
         Format::Sopp => Fields::Sopp { simm16: 0 },
         Format::Vop1 | Format::Vop2 | Format::Vopc | Format::Vop3 | Format::Vop3p => Fields::Valu(valu(op)),
+        Format::Smem => Fields::Smem(Smem { sdata: 8, sbase: 0, offset: 0, soffset: None, glc: false, dlc: false }),
         _ => return None,
     };
     decode(&Inst { op, words: 0, fields }.encode(), 0).ok()

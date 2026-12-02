@@ -192,6 +192,9 @@ impl State {
             _ if matches!(op, Op::SCbranchVccz | Op::SCbranchVccnz) => {
                 out.insert(Cross::MaskTest);
             }
+            _ if reads_mask => {
+                out.insert(Cross::MaskData);
+            }
             _ => {}
         }
         if e.writes.contains(&Reg::Scc) {
@@ -379,6 +382,17 @@ mod tests {
             sop1(Op::SBcnt1I32B64, Operand::Sgpr(8), Operand::Sgpr(4)),
         ];
         assert_eq!(uses(&p), BTreeSet::from([Cross::MaskData]));
+    }
+
+    #[test]
+    fn a_mask_in_a_memory_address_is_data() {
+        let load = |soffset| Inst {
+            op: Op::SLoadDword,
+            words: 2,
+            fields: Fields::Smem(crate::isa::Smem { sdata: 8, sbase: 0, offset: 0, soffset, glc: false, dlc: false }),
+        };
+        assert_eq!(uses(&[cmp(Operand::Sgpr(4)), load(Some(Operand::Sgpr(5)))]), BTreeSet::from([Cross::MaskData]));
+        assert_eq!(uses(&[cmp(Operand::Sgpr(4)), load(Some(Operand::Sgpr(6)))]), BTreeSet::new());
     }
 
     #[test]

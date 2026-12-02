@@ -320,7 +320,32 @@ fn memory_cases() -> Vec<Case> {
             dump: dump.clone(),
             memory: ranges(),
         })
+        .chain([mask_offsets()])
         .collect()
+}
+
+/// Scalar loads offset by lane masks a compare wrote: the whole 64-lane mask is data, so the wave runs in pairs.
+fn mask_offsets() -> Case {
+    use Operand::*;
+    let (s, v) = (Sgpr, Vgpr);
+    let mut a = Asm::new();
+    a.v3("v_cmp_eq_u32", 0, Some(s(4)), &[v(0), Int(2)], 0, 0);
+    a.v3("v_cmp_eq_u32", 0, Some(s(6)), &[v(0), Literal(35)], 0, 0);
+    a.smem("s_load_dword", 8, 0, 0, Some(s(4)));
+    a.smem("s_load_dword", 9, 0, 0, Some(s(7)));
+    a.smem("s_load_dwordx2", 10, 0, 0, Some(s(5)));
+    let dump: Vec<Operand> = (4..12).map(s).collect();
+    Case {
+        name: "scalar-loads-mask-offsets-64".into(),
+        code: a.finish(),
+        wave: Wave::W64,
+        threads: 64,
+        groups: 1,
+        user_data: vec![RANGE_PAGE as u32, (RANGE_PAGE >> 32) as u32],
+        floats: vec![false; dump.len()],
+        dump,
+        memory: ranges(),
+    }
 }
 
 /// The hand-written cases.
