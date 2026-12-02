@@ -241,11 +241,14 @@ impl Bindless {
 
     /// Makes `bytes` of `host` reachable by address from `address` on: raw views over it, at most
     /// 4 GiB each, and its pages in the directory. `writable` adds the views shaders write
-    /// through. The range must be [`Bindless::reachable`]. `None`, with nothing left mapped, when
-    /// the heap or the directory is full.
+    /// through. The range must be [`Bindless::reachable`] and inside `host`: the host removes its
+    /// device for a view past a buffer's end. `None`, with nothing left mapped, when the heap or
+    /// the directory is full.
     pub fn map_buffer(&self, host: &ID3D12Resource, address: u64, bytes: u64, writable: bool) -> Option<Bound> {
         let _scope = owner_scope(Owner::TitleGraphics);
         debug_assert!(Self::reachable(address, bytes));
+        // SAFETY: a plain query on a live resource.
+        debug_assert!(bytes <= unsafe { host.GetDesc() }.Width, "a view past the buffer's end");
         let mut s = self.lock();
         let mut bound = Bound { address, bytes, views: Vec::new() };
         let mut at = 0;

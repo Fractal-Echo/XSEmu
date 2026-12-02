@@ -841,7 +841,7 @@ mod bindless {
         let d = title_device()?;
         let b = crate::xs::heaps::Bindless::new(&crate::xs::entry::tests::host_device()?, 4096).unwrap();
         let up =
-            resources::committed(&d, windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_UPLOAD, &resources::buffer(0x1_0000), 0xac3);
+            resources::committed(&d, windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_UPLOAD, &resources::buffer(0x2_0000), 0xac3);
         Some((d, b, host_resource(&up)))
     }
 
