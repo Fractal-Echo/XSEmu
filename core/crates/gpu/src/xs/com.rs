@@ -18,6 +18,9 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
+
 use super::abi::{Guid, IID_IUNKNOWN, Iface};
 
 pub type Hresult = i32;
@@ -100,6 +103,7 @@ unsafe impl<T: Class> Sync for ComPtr<T> {}
 
 impl<T: Class> ComPtr<T> {
     pub fn new(inner: T) -> ComPtr<T> {
+        let _scope = owner_scope(Owner::TitleGraphics);
         let com = Box::new(Com {
             vtbl: vtable::<T>(),
             flags: AtomicU32::new(0),
@@ -275,7 +279,9 @@ fn vtable<T: Class>() -> *const usize {
             private_offset: std::mem::offset_of!(Com<T>, private),
         }));
         let release = release::<T> as *const () as usize;
-        let mut v: Vec<usize> = std::iter::once(info as *const ClassInfo as usize).chain((0..layout.methods.len()).map(trap_at)).collect();
+        let traps =
+            layout.methods.iter().enumerate().map(|(i, m)| if returns_struct(layout.name, m) { trap_ret_at(i) } else { trap_at(i) });
+        let mut v: Vec<usize> = std::iter::once(info as *const ClassInfo as usize).chain(traps).collect();
         let slots = &mut v[1..];
         let common: [(&str, usize); 8] = [
             ("QueryInterface", query_interface as *const () as usize),
@@ -428,9 +434,14 @@ unsafe extern "system" fn set_private_data(this: *mut c_void, guid: *const Guid,
     if guid.is_null() || (size > 0 && data.is_null()) {
         return E_INVALIDARG;
     }
-    // SAFETY: checked above; the title's buffer holds `size` bytes.
-    let (guid, bytes) = unsafe { (*guid, std::slice::from_raw_parts(data.cast::<u8>(), if data.is_null() { 0 } else { size as usize })) };
-    store(this, guid, (!data.is_null()).then(|| Private::Bytes(bytes.to_vec())));
+    let _scope = owner_scope(Owner::TitleGraphics);
+    // SAFETY: checked above.
+    let guid = unsafe { *guid };
+    let value = (!data.is_null()).then(|| {
+        // SAFETY: a non-null buffer of `size` bytes, checked above.
+        Private::Bytes(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) }.to_vec())
+    });
+    store(this, guid, value);
     S_OK
 }
 
@@ -438,6 +449,7 @@ unsafe extern "system" fn set_private_data_interface(this: *mut c_void, guid: *c
     if guid.is_null() {
         return E_INVALIDARG;
     }
+    let _scope = owner_scope(Owner::TitleGraphics);
     // SAFETY: checked above; `unknown` is null or a live COM object.
     let (guid, unknown) = unsafe { (*guid, Unknown::add_ref(unknown)) };
     store(this, guid, unknown.map(Private::Unknown));
@@ -449,6 +461,7 @@ unsafe extern "system" fn set_name(this: *mut c_void, name: *const u16) -> Hresu
         store(this, DEBUG_OBJECT_NAME_W, None);
         return S_OK;
     }
+    let _scope = owner_scope(Owner::TitleGraphics);
     // SAFETY: the title's name is a NUL-terminated UTF-16 string.
     let name = unsafe {
         let len = (0..).take_while(|&i| *name.add(i) != 0).count();
@@ -498,19 +511,39 @@ pub fn set_trap_hook(hook: Option<TrapHook>) {
     TRAP_HOOK.store(hook.map_or(0, |h| h as usize), Ordering::SeqCst);
 }
 
+/// Methods that return a structure of more than 8 bytes by value: on the console the caller's
+/// return buffer comes first (RCX) and the object second (RDX), the C rule (facts note, section 0).
+fn returns_struct(iface: &str, method: &str) -> bool {
+    matches!(
+        (iface, method),
+        (_, "GetResourceAllocationInfo" | "GetResourceAllocationInfo1" | "GetResourceAllocationInfo2" | "GetCustomHeapProperties")
+            | ("ID3D12Resource", "GetPlacementDescX" | "GetDesc1")
+    )
+}
+
 unsafe extern "system" fn trap<const SLOT: usize>(this: *mut c_void) -> u64 {
     // SAFETY: the trap sits in one of our tables, so `this` is ours.
-    let iface = unsafe { info(this) }.iface;
+    stop(unsafe { info(this) }.iface, SLOT)
+}
+
+/// The trap for a method that returns a large structure: the object is the second argument.
+unsafe extern "system" fn trap_ret<const SLOT: usize>(ret: *mut c_void, this: *mut c_void) -> *mut c_void {
+    // SAFETY: as above.
+    stop(unsafe { info(this) }.iface, SLOT);
+    ret
+}
+
+fn stop(iface: Iface, slot: usize) -> u64 {
     match TRAP_HOOK.load(Ordering::SeqCst) {
         0 => panic!(
-            "title called d3d12_xs {}::{} (slot {SLOT}), which the Core doesn't implement",
+            "title called d3d12_xs {}::{} (slot {slot}), which the Core doesn't implement",
             iface.layout().name,
-            iface.layout().methods.get(SLOT).copied().unwrap_or("?")
+            iface.layout().methods.get(slot).copied().unwrap_or("?")
         ),
         h => {
             // SAFETY: only `set_trap_hook` stores here, always a `TrapHook`.
             let hook = unsafe { std::mem::transmute::<usize, TrapHook>(h) };
-            hook(iface, SLOT)
+            hook(iface, slot)
         }
     }
 }
@@ -519,6 +552,24 @@ macro_rules! traps {
     ($($n:literal)*) => {
         [$(trap::<$n> as *const () as usize),*]
     };
+}
+
+macro_rules! traps_ret {
+    ($($n:literal)*) => {
+        [$(trap_ret::<$n> as *const () as usize),*]
+    };
+}
+
+fn trap_ret_at(slot: usize) -> usize {
+    static TRAPS: OnceLock<[usize; MAX_SLOTS]> = OnceLock::new();
+    TRAPS.get_or_init(|| {
+        traps_ret!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39
+            40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79
+            80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114
+            115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144
+            145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174
+            175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199)
+    })[slot]
 }
 
 fn trap_at(slot: usize) -> usize {
@@ -542,6 +593,8 @@ mod tests {
     use crate::xs::abi::{COMMAND_SIGNATURE, IID_COMMAND_SIGNATURE, IID_DEVICE, IID_OBJECT, IID_PAGEABLE};
 
     static DROPPED: AtomicBool = AtomicBool::new(false);
+    /// The trap hook is process-wide: tests that set it take turns.
+    static HOOKED: StdMutex<()> = StdMutex::new(());
     static NAMES: StdMutex<Vec<String>> = StdMutex::new(Vec::new());
 
     /// A stand-in class on a small interface.
@@ -648,6 +701,9 @@ mod tests {
             let mut buf = [0u8; 3];
             assert_eq!(get(raw, &key, &mut size, buf.as_mut_ptr().cast()), S_OK);
             assert_eq!(&buf, b"abc");
+            assert_eq!(set(raw, &key, 0, std::ptr::null()), S_OK, "no data removes the entry");
+            assert_eq!(get(raw, &key, &mut size, std::ptr::null_mut()), DXGI_ERROR_NOT_FOUND);
+            assert_eq!(flags() & FLAG_PRIVATE_DATA, 0);
             let wide: Vec<u16> = "probe\0".encode_utf16().collect();
             assert_eq!(name(raw, wide.as_ptr()), S_OK);
             assert_eq!(NAMES.lock().unwrap().last().map(String::as_str), Some("probe"));
@@ -668,6 +724,7 @@ mod tests {
             *HIT.lock().unwrap() = Some((iface, slot));
             0x5eed
         }
+        let _turn = HOOKED.lock().unwrap_or_else(|e| e.into_inner());
         set_trap_hook(Some(hook));
         let p = ComPtr::new(Probe { visible: 3, parent: None });
         // Every CommandSignature slot is a shared method, so take the trap for a slot by number.
@@ -678,6 +735,37 @@ mod tests {
         // SAFETY: the trap reads only the object's table.
         assert_eq!(unsafe { f(p.as_raw()) }, 0x5eed);
         assert_eq!(*HIT.lock().unwrap(), Some((Iface::CommandSignature, 42)));
+        set_trap_hook(None);
+    }
+
+    #[test]
+    fn a_struct_returning_slot_traps_with_the_object_second() {
+        static HIT: StdMutex<Option<(Iface, usize)>> = StdMutex::new(None);
+        fn hook(iface: Iface, slot: usize) -> u64 {
+            *HIT.lock().unwrap() = Some((iface, slot));
+            0
+        }
+        for (layout, method) in [
+            (&crate::xs::abi::DEVICE, "GetResourceAllocationInfo"),
+            (&crate::xs::abi::DEVICE, "GetResourceAllocationInfo2"),
+            (&crate::xs::abi::DEVICE, "GetCustomHeapProperties"),
+            (&crate::xs::abi::RESOURCE, "GetPlacementDescX"),
+            (&crate::xs::abi::RESOURCE, "GetDesc1"),
+        ] {
+            assert!(layout.slot(method).is_some() && returns_struct(layout.name, method), "{}::{method}", layout.name);
+        }
+        assert!(!returns_struct("ID3D12Resource", "GetGPUVirtualAddress"));
+        let _turn = HOOKED.lock().unwrap_or_else(|e| e.into_inner());
+        set_trap_hook(Some(hook));
+        let p = ComPtr::new(Probe { visible: 5, parent: None });
+        let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> *mut c_void = {
+            // SAFETY: a struct-return trap's shape.
+            unsafe { std::mem::transmute(trap_ret_at(7)) }
+        };
+        let mut buffer = [0u8; 64];
+        // SAFETY: the return buffer first, the object second; the trap reads only the object's table.
+        assert_eq!(unsafe { f(buffer.as_mut_ptr().cast(), p.as_raw()) }, buffer.as_mut_ptr().cast());
+        assert_eq!(*HIT.lock().unwrap(), Some((Iface::CommandSignature, 7)));
         set_trap_hook(None);
     }
 
