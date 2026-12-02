@@ -25,9 +25,9 @@ pub mod host;
 #[cfg(windows)]
 pub mod libloader;
 mod modules;
-pub mod sandbox;
 #[cfg(windows)]
 mod physical;
+pub mod sandbox;
 #[cfg(windows)]
 pub mod start;
 #[cfg(windows)]
