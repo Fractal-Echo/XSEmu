@@ -262,7 +262,9 @@ impl Class for GraphicsList {
     const IFACE: Iface = Iface::GraphicsCommandList;
 
     fn methods() -> Vec<(&'static str, usize)> {
-        shared::<GraphicsList>()
+        let mut m = shared::<GraphicsList>();
+        m.extend(super::commands::graphics());
+        m
     }
 
     fn parent(&self) -> Option<Unknown> {
@@ -274,7 +276,9 @@ impl Class for DmaList {
     const IFACE: Iface = Iface::DmaCommandList;
 
     fn methods() -> Vec<(&'static str, usize)> {
-        shared::<DmaList>()
+        let mut m = shared::<DmaList>();
+        m.extend(super::commands::dma());
+        m
     }
 
     fn parent(&self) -> Option<Unknown> {

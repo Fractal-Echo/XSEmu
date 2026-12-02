@@ -10,6 +10,10 @@ pub mod abi;
 mod allocator;
 pub mod com;
 #[cfg(windows)]
+mod commands;
+#[cfg(windows)]
+mod descriptors;
+#[cfg(windows)]
 mod device;
 #[cfg(windows)]
 mod entry;
@@ -19,6 +23,9 @@ mod fence;
 mod list;
 #[cfg(windows)]
 mod queue;
+#[cfg(windows)]
+mod resource;
+pub mod states;
 #[cfg(all(test, windows))]
 mod testing;
 

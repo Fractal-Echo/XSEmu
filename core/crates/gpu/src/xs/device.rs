@@ -5,17 +5,19 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE, D3D12_FEATURE_D3D12_OPTIONS5};
+use windows::Win32::Graphics::Direct3D12::*;
 use xsemu_memory::{Protect, Region};
 use xsemu_telemetry::Owner;
 
 use super::abi::{Guid, Iface};
 use super::allocator::{Allocator, Kind, Pools};
 use super::com::{Class, Com, ComPtr, E_INVALIDARG, E_OUTOFMEMORY, Hresult, S_OK, hand_out};
+use super::descriptors::{DSV, DescriptorHeap, HostViews, RTV, write_view};
 use super::entry::CreateDeviceParams;
 use super::fence::Fence;
 use super::list::{DmaList, GraphicsList};
 use super::queue::{Queue, QueueDesc, QueueDescX};
+use super::resource::{Chunks, Resource, host_desc, register};
 use crate::device::Gpu;
 
 /// Descriptor sizes on the console, by heap type: CBV/SRV/UAV, sampler, RTV, DSV, unbounded
@@ -40,6 +42,8 @@ pub struct Device {
     pub params: CreateDeviceParams,
     pub raytracing: bool,
     pub lists: Pools,
+    pub chunks: Chunks,
+    pub views: HostViews,
     _null_constant_buffer: Region,
 }
 
@@ -56,12 +60,15 @@ impl Device {
         .map_err(|_| E_OUTOFMEMORY)?;
         let mut reserved = [0; 16];
         reserved[0] = 1;
+        let views = HostViews::new(&gpu.device);
         Ok(Device {
             fields: DeviceFields { null_constant_buffer: null_cb.base(), reserved },
             gpu,
             params,
             raytracing,
             lists: Pools::default(),
+            chunks: Chunks::default(),
+            views,
             _null_constant_buffer: null_cb,
         })
     }
@@ -91,6 +98,15 @@ impl Class for Device {
             ("CreateCommandListX", create_list_x as *const () as usize),
             ("CreateCommandList1", create_list1 as *const () as usize),
             ("CreateFence", create_fence as *const () as usize),
+            ("CreateCommittedResource", create_committed as *const () as usize),
+            ("CreateCommittedResourceX", create_committed as *const () as usize),
+            ("CreatePlacedResourceX", create_placed_x as *const () as usize),
+            ("GetResourceAllocationInfo", allocation_info as *const () as usize),
+            ("CreateDescriptorHeap", create_descriptor_heap as *const () as usize),
+            ("CreateRenderTargetView", create_rtv as *const () as usize),
+            ("CreateDepthStencilView", create_dsv as *const () as usize),
+            ("CopyDescriptorsSimple", copy_descriptors_simple as *const () as usize),
+            ("CopyDescriptors", copy_descriptors as *const () as usize),
         ]
     }
 
@@ -265,6 +281,147 @@ unsafe extern "system" fn create_list1(
 
 unsafe extern "system" fn create_fence(p: This, initial: u64, flags: u32, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
     made(Fence::new(me(p), initial, flags), iid, out)
+}
+
+fn hand_resource(r: windows::core::Result<Resource>, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
+    match r {
+        Ok(r) => {
+            let r = ComPtr::new(r);
+            register(&r);
+            if out.is_null() {
+                return super::com::S_FALSE;
+            }
+            // SAFETY: the title's IID and out pointer.
+            unsafe { r.query(iid, out) }
+        }
+        Err(e) => {
+            eprintln!("xsemu-core: d3d12_xs: resource creation failed: {e}");
+            e.code().0
+        }
+    }
+}
+
+/// `CreateCommittedResource` and `CreateCommittedResourceX`: the same shape; the console's 0x40-byte
+/// description starts with the PC's 0x38 bytes (its DCC options sit in the PC's tail padding and
+/// are the console's own).
+unsafe extern "system" fn create_committed(
+    p: This,
+    heap: *const D3D12_HEAP_PROPERTIES,
+    heap_flags: u32,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: u32,
+    clear: *const D3D12_CLEAR_VALUE,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the title's descriptions, or null.
+    let (Some(heap), Some(desc)) = (unsafe { heap.as_ref() }, unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+    // SAFETY: as above.
+    let clear = unsafe { clear.as_ref() };
+    hand_resource(Resource::committed(me(p), *heap, D3D12_HEAP_FLAGS(heap_flags as i32), *desc, state, clear), iid, out)
+}
+
+/// `CreatePlacedResourceX(address, desc, state, clear, iid, out)`: a resource at a title address.
+unsafe extern "system" fn create_placed_x(
+    p: This,
+    address: u64,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: u32,
+    clear: *const D3D12_CLEAR_VALUE,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the title's description, or null.
+    let Some(desc) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+    if address == 0 {
+        return E_INVALIDARG;
+    }
+    // SAFETY: as above.
+    let clear = unsafe { clear.as_ref() };
+    hand_resource(Resource::placed_at(me(p), address, *desc, state, clear), iid, out)
+}
+
+/// `GetResourceAllocationInfo`, a 16-byte struct return: the caller's buffer comes first, then the
+/// device (the C rule). The host's sizes, until the console's tiling arrives (Phase 7).
+unsafe extern "system" fn allocation_info(
+    ret: *mut D3D12_RESOURCE_ALLOCATION_INFO,
+    p: This,
+    _visible: u32,
+    count: u32,
+    descs: *const D3D12_RESOURCE_DESC,
+) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
+    let host: Vec<D3D12_RESOURCE_DESC> = if descs.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: the title's array of `count` descriptions.
+        unsafe { std::slice::from_raw_parts(descs, count as usize) }.iter().map(host_desc).collect()
+    };
+    // SAFETY: a valid device; the caller's return buffer.
+    unsafe {
+        *ret = this(p).gpu.device.GetResourceAllocationInfo(0, &host);
+    }
+    ret
+}
+
+unsafe extern "system" fn create_descriptor_heap(
+    p: This,
+    desc: *const D3D12_DESCRIPTOR_HEAP_DESC,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the title's description, or null.
+    let Some(desc) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+    match DescriptorHeap::new(me(p), *desc) {
+        // SAFETY: the title's IID and out pointer.
+        Ok(h) => unsafe { hand_out(h, iid, out) },
+        Err(_) => E_INVALIDARG,
+    }
+}
+
+unsafe extern "system" fn create_rtv(_: This, resource: *mut c_void, desc: *const c_void, handle: u64) {
+    // SAFETY: the title's arguments, in the method's shape.
+    unsafe { write_view(RTV, resource, desc, handle) }
+}
+
+unsafe extern "system" fn create_dsv(_: This, resource: *mut c_void, desc: *const c_void, handle: u64) {
+    // SAFETY: as above.
+    unsafe { write_view(DSV, resource, desc, handle) }
+}
+
+/// Descriptors are bytes: copying them is copying bytes at the console's size, which is what a
+/// title built for retail does inline anyway.
+unsafe extern "system" fn copy_descriptors_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
+    let size = DESCRIPTOR_SIZES.get(kind as usize).copied().unwrap_or(0) as usize;
+    // SAFETY: the title's descriptor ranges of `count` entries; they may overlap.
+    unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, size * count as usize) };
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn copy_descriptors(
+    _: This,
+    dst_ranges: u32,
+    dst_starts: *const u64,
+    dst_sizes: *const u32,
+    src_ranges: u32,
+    src_starts: *const u64,
+    src_sizes: *const u32,
+    kind: u32,
+) {
+    let size = DESCRIPTOR_SIZES.get(kind as usize).copied().unwrap_or(0) as u64;
+    let expand = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<u64> {
+        let mut v = Vec::new();
+        for i in 0..n as usize {
+            // SAFETY: the title's arrays of `n` entries; a null sizes array means ranges of one.
+            let (start, len) = unsafe { (*starts.add(i), if sizes.is_null() { 1 } else { *sizes.add(i) }) };
+            v.extend((0..u64::from(len)).map(|j| start + j * size));
+        }
+        v
+    };
+    let (dst, src) = (expand(dst_ranges, dst_starts, dst_sizes), expand(src_ranges, src_starts, src_sizes));
+    for (d, s) in dst.iter().zip(&src) {
+        // SAFETY: one descriptor each, in the title's heaps.
+        unsafe { std::ptr::copy(*s as *const u8, *d as *mut u8, size as usize) };
+    }
 }
 
 #[cfg(test)]

@@ -194,3 +194,234 @@ fn the_graphics_list_sends_every_packet_method_to_its_table() {
     }
     assert_eq!(close(&l), S_OK);
 }
+
+mod resources {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+
+    use super::*;
+    use crate::xs::abi::{IID_DESCRIPTOR_HEAP, IID_RESOURCE};
+    use crate::xs::states::STATE_PRESENT;
+
+    const DIRECT: u32 = 0;
+    const DMA: u32 = 16;
+
+    fn buffer(width: u64) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: width,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        }
+    }
+
+    fn target(size: u32) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size),
+            Height: size,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        }
+    }
+
+    fn committed(d: &Unknown, heap: D3D12_HEAP_TYPE, desc: &D3D12_RESOURCE_DESC, state: u32) -> Unknown {
+        type F = unsafe extern "system" fn(
+            *mut c_void,
+            *const D3D12_HEAP_PROPERTIES,
+            u32,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult;
+        let f: F = call(d.as_raw(), "CreateCommittedResourceX");
+        let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateCommittedResource's shape.
+        take(unsafe { f(d.as_raw(), &props, 0, desc, state, std::ptr::null(), &IID_RESOURCE, &mut out) }, out)
+    }
+
+    fn map(r: &Unknown) -> *mut u8 {
+        let f: unsafe extern "system" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> Hresult = call(r.as_raw(), "Map");
+        let mut at = std::ptr::null_mut();
+        // SAFETY: Map's shape.
+        assert_eq!(unsafe { f(r.as_raw(), 0, std::ptr::null(), &mut at) }, S_OK);
+        at.cast()
+    }
+
+    fn gpu_address(r: &Unknown) -> u64 {
+        let f: unsafe extern "system" fn(*mut c_void) -> u64 = call(r.as_raw(), "GetGPUVirtualAddress");
+        // SAFETY: GetGPUVirtualAddress's shape.
+        unsafe { f(r.as_raw()) }
+    }
+
+    /// Runs `record` on a fresh list of `kind` and waits for the GPU to finish it.
+    fn run(d: &Unknown, kind: u32, record: impl FnOnce(&Unknown)) {
+        let (q, a, f) = (queue(d, kind), allocator(d, kind), fence(d));
+        let l = list(d, kind, &a);
+        record(&l);
+        assert_eq!(close(&l), S_OK);
+        execute(&q, &[&l]);
+        signal(&q, &f, 1);
+        wait_cpu(&f, 1);
+    }
+
+    #[repr(C)]
+    struct Barrier {
+        kind: u32,
+        flags: u32,
+        resource: *mut c_void,
+        subresource: u64,
+        before: u32,
+        after: u32,
+    }
+
+    fn transition(l: &Unknown, r: &Unknown, before: u32, after: u32) {
+        let f: unsafe extern "system" fn(*mut c_void, u32, *const Barrier) -> u64 = call(l.as_raw(), "ResourceBarrier");
+        let b = Barrier { kind: 0, flags: 0x1_0000, resource: r.as_raw(), subresource: 0xffff_ffff, before, after };
+        // SAFETY: ResourceBarrier's shape, with the console's flag the host has no use for.
+        unsafe { f(l.as_raw(), 1, &b) };
+    }
+
+    fn copy_buffer(l: &Unknown, dst: &Unknown, src: &Unknown, bytes: u64) {
+        let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) = call(l.as_raw(), "CopyBufferRegion");
+        // SAFETY: CopyBufferRegion's shape.
+        unsafe { f(l.as_raw(), dst.as_raw(), 0, src.as_raw(), 0, bytes) };
+    }
+
+    #[test]
+    fn a_cpu_visible_buffer_is_one_address_for_both_sides() {
+        let Some(d) = title_device() else { return };
+        let up = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(4096), 0xac3);
+        assert_eq!(map(&up) as u64, gpu_address(&up));
+        let target = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer(4096), 0);
+        let (a, b) = (gpu_address(&target), committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer(4096), 0));
+        assert_ne!(a, 0);
+        assert_ne!(a, gpu_address(&b), "each GPU-only resource has its own address range");
+    }
+
+    #[test]
+    fn copies_reach_memory_on_the_direct_and_dma_queues() {
+        let Some(d) = title_device() else { return };
+        for kind in [DIRECT, DMA] {
+            let up = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(4096), 0xac3);
+            let gpu = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer(4096), 0x400);
+            let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(4096), 0x400);
+            let bytes: Vec<u8> = (0..4096u32).map(|i| (i * 7 + kind) as u8).collect();
+            // SAFETY: a mapped upload buffer of 4096 bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), map(&up), bytes.len()) };
+            run(&d, kind, |l| {
+                copy_buffer(l, &gpu, &up, 4096);
+                transition(l, &gpu, 0x400, 0x800);
+                copy_buffer(l, &back, &gpu, 4096);
+            });
+            // SAFETY: a mapped readback buffer of 4096 bytes the GPU is done with.
+            let got = unsafe { std::slice::from_raw_parts(map(&back), 4096) };
+            assert_eq!(got, &bytes[..], "queue type {kind}");
+        }
+    }
+
+    #[test]
+    fn a_clear_through_a_title_descriptor_reaches_the_target() {
+        let Some(d) = title_device() else { return };
+        let rt = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(16), 0x4);
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 4, ..Default::default() };
+        let create: unsafe extern "system" fn(*mut c_void, *const D3D12_DESCRIPTOR_HEAP_DESC, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateDescriptorHeap");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateDescriptorHeap's shape.
+        let heap = take(unsafe { create(d.as_raw(), &heap_desc, &IID_DESCRIPTOR_HEAP, &mut out) }, out);
+        let start: unsafe extern "system" fn(*mut c_void) -> u64 = call(heap.as_raw(), "GetCPUDescriptorHandleForHeapStart");
+        // SAFETY: an 8-byte struct return.
+        let first = unsafe { start(heap.as_raw()) };
+        let view: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) = call(d.as_raw(), "CreateRenderTargetView");
+        // SAFETY: CreateRenderTargetView's shape; the view lands in the second descriptor.
+        unsafe { view(d.as_raw(), rt.as_raw(), std::ptr::null(), first + 112) };
+        // A title copies descriptors as bytes; the copy names the same view.
+        // SAFETY: two descriptors of the heap.
+        unsafe { std::ptr::copy_nonoverlapping((first + 112) as *const u8, first as *mut u8, 112) };
+
+        let pitch = 256u32;
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(u64::from(pitch) * 16), 0x400);
+        let color = [1.0f32, 0.5, 0.0, 1.0];
+        run(&d, DIRECT, |l| {
+            let clear: unsafe extern "system" fn(*mut c_void, u64, *const [f32; 4], u32, *const c_void) =
+                call(l.as_raw(), "ClearRenderTargetView");
+            // SAFETY: ClearRenderTargetView's shape, through the copied descriptor.
+            unsafe { clear(l.as_raw(), first, &color, 0, std::ptr::null()) };
+            transition(l, &rt, 0x4, 0x800);
+            #[repr(C)]
+            struct Location {
+                resource: *mut c_void,
+                kind: u32,
+                pad: u32,
+                footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+            }
+            let src = Location { resource: rt.as_raw(), kind: 0, pad: 0, footprint: Default::default() };
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: 16,
+                    Height: 16,
+                    Depth: 1,
+                    RowPitch: pitch,
+                },
+            };
+            let dst = Location { resource: back.as_raw(), kind: 1, pad: 0, footprint };
+            let copy: unsafe extern "system" fn(*mut c_void, *const Location, u32, u32, u32, *const Location, *const c_void) =
+                call(l.as_raw(), "CopyTextureRegion");
+            // SAFETY: CopyTextureRegion's shape.
+            unsafe { copy(l.as_raw(), &dst, 0, 0, 0, &src, std::ptr::null()) };
+            transition(l, &rt, 0x800, STATE_PRESENT);
+        });
+        // SAFETY: a mapped readback buffer the GPU is done with.
+        let row = unsafe { std::slice::from_raw_parts(map(&back), 64) };
+        for px in row.chunks(4) {
+            assert_eq!(px, [255, 128, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn a_buffer_placed_on_title_memory_is_that_memory() {
+        let Some(d) = title_device() else { return };
+        let mut region = xsemu_memory::Region::reserve(None, 0x10000, xsemu_telemetry::Owner::TitleGraphics).unwrap();
+        region.commit(0, 0x10000, xsemu_memory::Protect::ReadWrite).unwrap();
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreatePlacedResourceX's shape, on memory we own.
+        let hr = unsafe { f(d.as_raw(), region.base() + 0x1000, &buffer(0x1000), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
+        if hr == 0x8000_4001_u32 as i32 {
+            println!("SKIPPED: this host's D3D12 cannot open title memory as a heap");
+            return;
+        }
+        let placed = take(hr, out);
+        assert_eq!(gpu_address(&placed), region.base() + 0x1000);
+        let up = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(0x1000), 0xac3);
+        // SAFETY: a mapped upload buffer.
+        unsafe { std::ptr::write_bytes(map(&up), 0x5a, 0x1000) };
+        run(&d, DMA, |l| copy_buffer(l, &placed, &up, 0x1000));
+        // SAFETY: the region's committed pages.
+        let got = unsafe { std::slice::from_raw_parts((region.base() + 0x1000) as *const u8, 0x1000) };
+        assert!(got.iter().all(|&b| b == 0x5a));
+    }
+}

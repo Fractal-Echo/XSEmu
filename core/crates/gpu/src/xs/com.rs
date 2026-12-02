@@ -142,6 +142,27 @@ impl<T: Class> ComPtr<T> {
         unsafe { query_interface(self.as_raw(), iid, out) }
     }
 
+    /// A new reference to `raw` if the object still has one: for registries that hold plain
+    /// pointers and must not revive an object whose last reference is being released.
+    ///
+    /// # Safety
+    /// `raw` points to an object of class `T` whose memory is still valid (its drop hasn't
+    /// finished), which a registry entry removed in the drop guarantees.
+    pub unsafe fn upgrade(raw: *mut Com<T>) -> Option<ComPtr<T>> {
+        // SAFETY: the caller's contract.
+        let refs = unsafe { &(*raw).refs };
+        let mut n = refs.load(Ordering::Acquire);
+        loop {
+            if n == 0 {
+                return None;
+            }
+            match refs.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return NonNull::new(raw).map(ComPtr),
+                Err(now) => n = now,
+            }
+        }
+    }
+
     pub fn refs(&self) -> u32 {
         self.refs.load(Ordering::Acquire)
     }
