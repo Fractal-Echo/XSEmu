@@ -8,10 +8,15 @@ install downloads, so a fork that publishes every day leaves it behind between l
 This script reads the pins out of Runner.cpp, asks each runner's GitHub repository for its newest
 release, and moves the pin to it when, and only when, nothing else has to change:
 
+  * the pin names no file inside the asset (fileSha256), which a move would leave stale,
   * the runner installs from a release asset, or from a mirrored source archive (below), not from
     a Git commit and not custom,
   * the newest release publishes a digest (`sha256:...`) for its asset,
-  * the asset has the same file name the pin names (a renamed asset is a layout change to review),
+  * the asset has the same file name the pin names, or the same name with the version and a commit
+    id moved along (`VIctory-SandBar-0.3.0-e8d65e5a.zip` -> `VIctory-SandBar-0.4.0-1a2b3c4d.zip`);
+    any other renamed asset is a layout change to review,
+  * when the release also publishes a checksum file for the asset (`<asset stem>.sha256`), it names
+    the same SHA-256 as the digest,
   * the newest release is newer than the pin by version order.
 
 A runner with no Git home is built from a source archive on a mirror (RunnerSpec::Install::
@@ -20,8 +25,9 @@ files.zortos.me). Its newest release is read from the index.json beside the {tag
 scripts/whiplash_mirror.py writes: the newest version that carries the pinned archive name, with that
 archive's SHA-256, under the same rules.
 
-Every other case is reported with its reason and left alone. Rewriting touches exactly two lines
-per runner, the releaseTag and the assetSha256 assignments, and nothing else in the file.
+Every other case is reported with its reason and left alone. Rewriting touches the releaseTag and
+assetSha256 assignments of a runner, and its assetName when the asset's name moved, and nothing else
+in the file.
 """
 
 from __future__ import annotations
@@ -47,6 +53,11 @@ INSTALL_SOURCE = "RunnerSpec::Install::BuildFromSource"
 # a tag holding a quote, a backslash or a newline would turn the new pin into code the next build runs.
 TAG = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+# An asset name goes into a string literal too: the same rule, with room for longer names.
+ASSET = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,127}$")
+# A commit id inside an asset name: 7 to 40 hex digits between separators.
+COMMIT_IN_NAME = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{7,40}(?![0-9A-Za-z])")
+CHECKSUM_SUFFIXES = (".tar.gz", ".zip", ".7z", ".exe")
 
 
 @dataclass
@@ -60,6 +71,8 @@ class Pin:
     tag_span: tuple[int, int]
     sha_span: tuple[int, int]
     index: str = ""  # a mirrored source archive's index.json; empty: the GitHub repository's releases
+    asset_span: tuple[int, int] | None = None
+    pins_inner_files: bool = False  # fileSha256: files inside the asset are pinned too, which a move would leave behind
 
     def describe(self) -> str:
         return f"{self.runner_id} ({self.index or self.repo}) {self.tag} {self.asset}"
@@ -101,7 +114,7 @@ def read_pins(text: str) -> list[Pin]:
         literal = _string_literal(value)
         if literal is not None:
             fields[current][key] = literal
-            if key in ("releaseTag", "assetSha256"):
+            if key in ("releaseTag", "assetSha256", "assetName"):
                 # the span of the string between its quotes
                 quote = line.index('"', line.index(value)) + 1
                 spans[current][key] = (start + quote, start + quote + len(literal))
@@ -127,6 +140,8 @@ def read_pins(text: str) -> list[Pin]:
                 tag_span=spans[name]["releaseTag"],
                 sha_span=spans[name]["assetSha256"],
                 index=index,
+                asset_span=spans[name].get("assetName"),
+                pins_inner_files="fileSha256" in values,
             )
         )
     return pins
@@ -193,20 +208,98 @@ def is_newer(candidate: str, installed: str) -> bool:
     return len(pa) > len(pb)
 
 
+def _plain_version(tag: str) -> str:
+    return tag[1:] if tag[:1] in ("v", "V") else tag
+
+
+def asset_pattern(pinned: str, old_tag: str, new_tag: str) -> re.Pattern[str]:
+    """The pinned asset's name as it would read in the release `new_tag`: the pinned version moved to
+    the new one, and each commit id in it any commit id of the same length."""
+    version = _plain_version(old_tag)
+    parts = pinned.split(version) if version else [pinned]
+    pattern = re.escape(_plain_version(new_tag)).join(
+        "".join(
+            re.escape(piece) if i % 2 == 0 else f"[0-9a-f]{{{len(piece)}}}"
+            for i, piece in enumerate(_split_commits(part))
+        )
+        for part in parts
+    )
+    return re.compile(pattern)
+
+
+def _split_commits(text: str) -> list[str]:
+    """`text` cut around its commit ids: plain, commit, plain, commit, ..., plain."""
+    pieces: list[str] = []
+    last = 0
+    for match in COMMIT_IN_NAME.finditer(text):
+        pieces += [text[last : match.start()], match.group(0)]
+        last = match.end()
+    return pieces + [text[last:]]
+
+
+def matching_asset(pin: Pin, release: dict) -> dict | None:
+    """The release's asset that stands in for the pinned one: the same name, else the one name of the
+    same shape (`asset_pattern`). None when there is none or more than one."""
+    assets = [a for a in release.get("assets") or [] if isinstance(a, dict)]
+    exact = [a for a in assets if a.get("name") == pin.asset]
+    if exact:
+        return exact[0]
+    if not pin.asset or pin.asset_span is None:
+        return None
+    tag = str(release.get("tag_name", "")).strip()
+    pattern = asset_pattern(pin.asset, pin.tag, tag)
+    shaped = [a for a in assets if pattern.fullmatch(str(a.get("name", "")))]
+    return shaped[0] if len(shaped) == 1 else None
+
+
+def checksum_asset(release: dict, asset_name: str) -> dict | None:
+    """The checksum file a release publishes beside an asset: `<asset name less its suffix>.sha256`."""
+    stem = asset_name
+    for suffix in CHECKSUM_SUFFIXES:
+        if stem.lower().endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    for candidate in (stem + ".sha256", asset_name + ".sha256"):
+        for a in release.get("assets") or []:
+            if isinstance(a, dict) and a.get("name") == candidate:
+                return a
+    return None
+
+
+def checksum_disagrees(release: dict, asset_name: str, sha: str, fetch_text) -> str | None:
+    """Why the release's own checksum file does not back the digest, or None when it does or there is
+    no such file. Its first word, or the word before the asset's name on a line, is the SHA-256."""
+    published = checksum_asset(release, asset_name)
+    if published is None:
+        return None
+    url = str(published.get("browser_download_url") or "")
+    text = fetch_text(url) if url else None
+    if text is None:
+        return f"{published.get('name')} could not be read, so the digest cannot be checked against it"
+    for line in text.splitlines():
+        words = line.replace("*", " ").split()
+        if not words:
+            continue
+        if len(words) == 1 or words[-1] == asset_name:
+            if words[0].lower() == sha:
+                return None
+            return f"{published.get('name')} names {words[0].lower()}, not the digest {sha}"
+    return f"{published.get('name')} names no SHA-256 for {asset_name}"
+
+
 def decide(pin: Pin, release: dict | None) -> tuple[str, str, str] | None:
     """(new tag, new digest, why) when the pin should move, else None with the reason in check()."""
     if release is None:
         return None
     tag = str(release.get("tag_name", "")).strip()
-    if not tag or release.get("draft") or not is_newer(tag, pin.tag):
+    if not tag or release.get("draft") or not is_newer(tag, pin.tag) or pin.pins_inner_files:
         return None
-    assets = release.get("assets") or []
-    matching = [a for a in assets if a.get("name") == pin.asset]
-    if not matching:
+    asset = matching_asset(pin, release)
+    if asset is None or not ASSET.fullmatch(str(asset.get("name", ""))):
         return None
     if not TAG.fullmatch(tag):
         return None
-    digest = str(matching[0].get("digest") or "")
+    digest = str(asset.get("digest") or "")
     if not digest.startswith("sha256:"):
         return None
     sha = digest[len("sha256:") :].strip().lower()
@@ -224,31 +317,40 @@ def refusal(pin: Pin, release: dict | None) -> str | None:
         return None
     if not TAG.fullmatch(tag):
         return f"{tag!r} is not a plain version tag, so it is never written into the source"
+    if pin.pins_inner_files:
+        return f"{tag} is newer, but the pin also names files inside its asset (fileSha256), which only a person can move"
     assets = release.get("assets") or []
-    matching = [a for a in assets if a.get("name") == pin.asset]
-    if not matching:
+    asset = matching_asset(pin, release)
+    if asset is None:
         names = ", ".join(str(a.get("name")) for a in assets) or "none"
         return f"{tag} has no {pin.asset} (assets: {names}): the layout changed, review it"
-    digest = str(matching[0].get("digest") or "")
+    if not ASSET.fullmatch(str(asset.get("name", ""))):
+        return f"{asset.get('name')!r} is not a plain file name, so it is never written into the source"
+    digest = str(asset.get("digest") or "")
     if not digest.startswith("sha256:") or not SHA256.fullmatch(digest[len("sha256:") :].strip().lower()):
         return f"{tag} publishes no usable SHA-256 digest, so it cannot be verified"
     return None
 
 
-def rewrite(text: str, moves: list[tuple[Pin, str, str]]) -> str:
-    """Replace each pin's tag and digest in place, highest offsets first."""
+def rewrite(text: str, moves: list[tuple]) -> str:
+    """Replace each pin's tag and digest in place, and its asset name when a move names another
+    ((pin, tag, sha) or (pin, tag, sha, asset)), highest offsets first."""
     edits: list[tuple[int, int, str]] = []
-    for pin, tag, sha in moves:
+    for pin, tag, sha, *rest in moves:
         edits.append((pin.tag_span[0], pin.tag_span[1], tag))
         edits.append((pin.sha_span[0], pin.sha_span[1], sha))
+        asset = rest[0] if rest else pin.asset
+        if asset != pin.asset and pin.asset_span is not None:
+            edits.append((pin.asset_span[0], pin.asset_span[1], asset))
     for start, end, value in sorted(edits, reverse=True):
         text = text[:start] + value + text[end:]
     return text
 
 
 def changed_lines_are_pins(diff: str) -> bool:
-    """Every added or removed line is a releaseTag or assetSha256 assignment, and nothing else."""
-    allowed = re.compile(r'^[+-]\s*\w+\.(releaseTag|assetSha256)\s*=\s*QStringLiteral\("[^"]*"\);$')
+    """Every added or removed line is a releaseTag, assetSha256 or assetName assignment of a plain
+    literal, and nothing else."""
+    allowed = re.compile(r'^[+-]\s*\w+\.(releaseTag|assetSha256|assetName)\s*=\s*QStringLiteral\("[0-9A-Za-z._+-]*"\);$')
     for line in diff.splitlines():
         if line.startswith(("+++", "---", "@@", "diff ", "index ")):
             continue
@@ -287,6 +389,16 @@ def release_from_index(index: dict, asset: str) -> dict | None:
     return None
 
 
+def fetch_text(url: str) -> str | None:
+    request = urllib.request.Request(url)
+    request.add_header("User-Agent", "xsemu-pin-runners")
+    try:
+        with urllib.request.urlopen(request, timeout=30) as answer:
+            return answer.read(4096).decode("utf-8", "replace")
+    except (urllib.error.URLError, ValueError):
+        return None
+
+
 def fetch_index(url: str) -> dict | None:
     request = urllib.request.Request(url)
     request.add_header("User-Agent", "xsemu-pin-runners")
@@ -320,7 +432,7 @@ def main(argv: list[str]) -> int:
         return 1
 
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    moves: list[tuple[Pin, str, str]] = []
+    moves: list[tuple[Pin, str, str, str]] = []
     for pin in pins:
         if args.only and pin.runner_id not in args.only:
             continue
@@ -341,13 +453,17 @@ def main(argv: list[str]) -> int:
                 print(f"keep {pin.runner_id}: {pin.tag} is current")
             continue
         tag, sha, why = decided
-        print(f"bump {pin.runner_id}: {pin.tag} -> {tag} ({why})")
-        moves.append((pin, tag, sha))
+        asset = str(matching_asset(pin, release)["name"])
+        if not pin.index and (disagrees := checksum_disagrees(release, asset, sha, fetch_text)):
+            print(f"skip {pin.runner_id}: {disagrees}")
+            continue
+        print(f"bump {pin.runner_id}: {pin.tag} -> {tag} ({why}{'; ' + asset if asset != pin.asset else ''})")
+        moves.append((pin, tag, sha, asset))
 
     if args.report is not None:
         args.report.write_text(
-            json.dumps([{"id": pin.runner_id, "repo": pin.repo or pin.index, "from": pin.tag, "to": tag, "sha256": sha}
-                        for pin, tag, sha in moves], indent=1),
+            json.dumps([{"id": pin.runner_id, "repo": pin.repo or pin.index, "from": pin.tag, "to": tag, "sha256": sha, "asset": asset}
+                        for pin, tag, sha, asset in moves], indent=1),
             encoding="utf-8",
         )
 

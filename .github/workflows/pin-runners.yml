@@ -6,11 +6,14 @@
 # older build than upstream has while the card already offers the newer one.
 #
 # scripts/pin_runners.py asks each pinned runner's GitHub repository for its newest release and moves
-# the pin only when that release publishes a digest for the same asset name, and only when its tag is
-# a plain version string (a tag is spliced into a C++ literal, so a tag holding a quote or a newline
-# is refused: otherwise an upstream publisher could put code in this repository's next build).
+# the pin only when that release publishes a digest for the same asset name (or the same name with
+# its version and commit id moved along), a checksum file beside the asset agrees with that digest
+# when there is one, and its tag and asset name are plain strings (both are spliced into C++
+# literals, so a quote or a newline is refused: otherwise an upstream publisher could put code in
+# this repository's next build).
 #
-# After the rewrite the diff must be nothing but those two literal lines. Only then does the job build
+# After the rewrite the diff must be nothing but those literal lines (releaseTag, assetSha256 and,
+# when it moved, assetName). Only then does the job build
 # and test it, open the day's PR and merge it itself. A wider diff is thrown away unbuilt — it means
 # the script changed behaviour, which is a human's decision, not something to compile and push.
 #
@@ -76,7 +79,7 @@ jobs:
             # to one issue so a repeated failure comments instead of filing a new one every night
             {
               echo "The daily pin run found newer upstream releases, but the rewrite touched more than the"
-              echo "releaseTag and assetSha256 lines, so it was thrown away unbuilt — code an upstream"
+              echo "releaseTag, assetSha256 and assetName lines, so it was thrown away unbuilt — code an upstream"
               echo "repository can influence is never compiled by this job."
               echo
               echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
@@ -141,15 +144,16 @@ jobs:
           import json
           moves = json.load(open("pin-report.json"))
           print("Moves the pinned release of each runner whose own repository published a newer one, "
-                "when that release publishes a SHA-256 digest for the same asset name and its tag is a "
-                "plain version string. Written by `.github/workflows/pin-runners.yml` from "
+                "when that release publishes a SHA-256 digest for the same asset (its name, or that name "
+                "with the version and commit id moved along), its own .sha256 file agrees when it has one, "
+                "and its tag is a plain version string. Written by `.github/workflows/pin-runners.yml` from "
                 "`scripts/pin_runners.py`.\n")
-          print("| Runner | Repository | Was | Now | SHA-256 |")
-          print("| --- | --- | --- | --- | --- |")
+          print("| Runner | Repository | Was | Now | Asset | SHA-256 |")
+          print("| --- | --- | --- | --- | --- | --- |")
           for m in moves:
-              print(f"| `{m['id']}` | {m['repo']} | `{m['from']}` | `{m['to']}` | `{m['sha256']}` |")
+              print(f"| `{m['id']}` | {m['repo']} | `{m['from']}` | `{m['to']}` | `{m['asset']}` | `{m['sha256']}` |")
           print("\nSkipped and left for a person: any runner whose newest release has no digest, renames "
-                "its asset, carries a tag that is not a plain version, or builds from source.\n")
+                "its asset another way, publishes a checksum file that disagrees, carries a tag that is not a plain version, or builds from source.\n")
           print("**Tested**\n\n- The launcher suite on the bumped tree in this run: configure, build with "
                 "warnings as errors, `ctest`.\n- `python3 -m unittest discover -s scripts -p "
                 "'test_pin_runners.py'`.\n\n**Not tested**\n\n- No game run: a pin says which release a fresh "

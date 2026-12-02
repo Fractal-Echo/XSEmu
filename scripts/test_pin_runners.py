@@ -218,5 +218,92 @@ class MirroredSource(unittest.TestCase):
             self.assertEqual(source.read_text(), SOURCE + MIRRORED)
 
 
+SHAPED = '''    RunnerSpec sb;
+    sb.id = QStringLiteral("sandbar");
+    sb.repo = QStringLiteral("SandBar-developer/VIctory-SandBar");
+    sb.install = RunnerSpec::Install::ReleaseAsset;
+    sb.releaseTag = QStringLiteral("v0.3.0");
+    sb.assetName = QStringLiteral("VIctory-SandBar-0.3.0-e8d65e5a.zip");
+    sb.assetSha256 = QStringLiteral("e10142e7df945476e5b2d5ee1f1a635bd4941b09547d8a28fb3003a2e39c93b0");
+    sb.executable = QStringLiteral("victory.exe");
+    list << sb;
+'''
+
+SHAPED_RELEASE = {
+    "tag_name": "v0.4.0",
+    "draft": False,
+    "assets": [
+        {"name": "VIctory-SandBar-0.4.0-1a2b3c4d.sha256", "digest": "sha256:" + "11" * 32,
+         "browser_download_url": "https://example.invalid/VIctory-SandBar-0.4.0-1a2b3c4d.sha256"},
+        {"name": "VIctory-SandBar-0.4.0-1a2b3c4d.zip", "digest": "sha256:" + "ab" * 32},
+    ],
+}
+
+
+class VersionedAssetName(unittest.TestCase):
+    """An asset named for its version and commit (VIctory-SandBar-<version>-<commit>.zip)."""
+
+    def setUp(self):
+        self.pin = pin_runners.read_pins(SHAPED)[0]
+
+    def test_the_asset_with_the_version_and_commit_moved_along_is_taken(self):
+        tag, sha, _ = pin_runners.decide(self.pin, SHAPED_RELEASE)
+        self.assertEqual((tag, sha), ("v0.4.0", "ab" * 32))
+        self.assertEqual(pin_runners.matching_asset(self.pin, SHAPED_RELEASE)["name"], "VIctory-SandBar-0.4.0-1a2b3c4d.zip")
+
+    def test_the_rewrite_moves_the_tag_the_digest_and_the_asset_name_only(self):
+        updated = pin_runners.rewrite(SHAPED, [(self.pin, "v0.4.0", "ab" * 32, "VIctory-SandBar-0.4.0-1a2b3c4d.zip")])
+        changed = [(a, b) for a, b in zip(SHAPED.splitlines(), updated.splitlines()) if a != b]
+        self.assertEqual([b.strip() for _, b in changed], [
+            'sb.releaseTag = QStringLiteral("v0.4.0");',
+            'sb.assetName = QStringLiteral("VIctory-SandBar-0.4.0-1a2b3c4d.zip");',
+            'sb.assetSha256 = QStringLiteral("' + "ab" * 32 + '");',
+        ])
+        diff = "".join(f"-{a}\n+{b}\n" for a, b in changed)
+        self.assertTrue(pin_runners.changed_lines_are_pins(diff))
+
+    def test_another_name_or_two_of_the_same_shape_are_refused(self):
+        other = dict(SHAPED_RELEASE, assets=[{"name": "SandBar-0.4.0-1a2b3c4d.zip", "digest": "sha256:" + "ab" * 32}])
+        self.assertIsNone(pin_runners.decide(self.pin, other))
+        self.assertIn("layout changed", pin_runners.refusal(self.pin, other))
+        twice = dict(SHAPED_RELEASE, assets=[{"name": "VIctory-SandBar-0.4.0-1a2b3c4d.zip", "digest": "sha256:" + "ab" * 32},
+                                             {"name": "VIctory-SandBar-0.4.0-5e6f7a8b.zip", "digest": "sha256:" + "cd" * 32}])
+        self.assertIsNone(pin_runners.decide(self.pin, twice))
+
+    def test_an_asset_name_that_would_break_out_of_the_literal_is_not_narrow(self):
+        diff = '+    sb.assetName = QStringLiteral("a\\"); system("x"); //");\n'
+        self.assertFalse(pin_runners.changed_lines_are_pins(diff))
+
+    def test_the_published_checksum_file_must_agree_with_the_digest(self):
+        name = "VIctory-SandBar-0.4.0-1a2b3c4d.zip"
+        agree = lambda url: f"{'ab' * 32}  {name}\n"
+        self.assertIsNone(pin_runners.checksum_disagrees(SHAPED_RELEASE, name, "ab" * 32, agree))
+        self.assertIn("not the digest", pin_runners.checksum_disagrees(SHAPED_RELEASE, name, "ab" * 32, lambda url: f"{'cd' * 32}  {name}\n"))
+        self.assertIn("could not be read", pin_runners.checksum_disagrees(SHAPED_RELEASE, name, "ab" * 32, lambda url: None))
+        # no checksum file: the digest alone decides
+        self.assertIsNone(pin_runners.checksum_disagrees(RELEASE, "victory.exe", "ab" * 32, lambda url: None))
+
+    def test_a_pin_that_also_names_files_inside_its_asset_is_left_to_a_person(self):
+        inner = SHAPED.replace('    sb.executable', '    sb.fileSha256 = {{QStringLiteral("victory.exe"), QStringLiteral("' + "00" * 32 + '")}};\n    sb.executable')
+        pin = pin_runners.read_pins(inner)[0]
+        self.assertIsNone(pin_runners.decide(pin, SHAPED_RELEASE))
+        self.assertIn("fileSha256", pin_runners.refusal(pin, SHAPED_RELEASE))
+
+    def test_main_skips_a_release_whose_checksum_file_disagrees(self):
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d) / "Runner.cpp"
+            source.write_text(SHAPED)
+            out = io.StringIO()
+            with mock.patch.object(pin_runners, "fetch_latest", return_value=SHAPED_RELEASE), \
+                 mock.patch.object(pin_runners, "fetch_text", return_value="cd" * 32 + "\n"), contextlib.redirect_stdout(out):
+                pin_runners.main(["--file", str(source), "--write"])
+            self.assertIn("skip sandbar:", out.getvalue())
+            self.assertEqual(source.read_text(), SHAPED)
+            with mock.patch.object(pin_runners, "fetch_latest", return_value=SHAPED_RELEASE), \
+                 mock.patch.object(pin_runners, "fetch_text", return_value="ab" * 32 + "\n"), contextlib.redirect_stdout(io.StringIO()):
+                pin_runners.main(["--file", str(source), "--write"])
+            self.assertIn('sb.assetName = QStringLiteral("VIctory-SandBar-0.4.0-1a2b3c4d.zip");', source.read_text())
+
+
 if __name__ == "__main__":
     unittest.main()
