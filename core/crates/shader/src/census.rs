@@ -145,9 +145,7 @@ impl Census {
                     self.with_loops += u64::from(!p.loops().is_empty());
                     self.indexed += u64::from(p.instructions().any(|i| effects(i, n.wave).indexed));
                     if n.wave == Wave::W64 {
-                        let mut insts: Vec<_> = p.blocks.iter().collect();
-                        insts.sort_by_key(|b| b.at);
-                        let set = cross_half(insts.into_iter().flat_map(|b| &b.insts));
+                        let set = cross_half(&p);
                         *self.cross_half.entry(format!("{}: {}", n.stage.label(), halves::label(&set))).or_default() += 1;
                         for c in set {
                             *self.cross_kinds.entry(format!("{} {c}", n.stage.label())).or_default() += 1;

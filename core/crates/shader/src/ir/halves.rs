@@ -2,12 +2,14 @@
 //! half on its own 32 lanes, so these are the operations that cost an exchange between them; everything else (vector
 //! ALU, memory, DPP, swizzles and `v_permlane*`, which stay inside 32 lanes) runs on each half as it is.
 //!
-//! The scan is linear over the program's instructions in address order. A scalar slot holds a lane mask once a vector
-//! instruction writes it (compares, carries) or a mask operation combines masks into it; EXEC starts as one.
+//! A scalar slot holds a lane mask once a vector instruction writes it (compares, carries) or a mask operation combines
+//! masks into it; EXEC starts as one. The scan follows the program's blocks, so a mask reaching an instruction on any
+//! path counts.
 
 use std::collections::BTreeSet;
 use std::fmt;
 
+use super::Program;
 use super::effects::{EXEC, Reg, VCC, effects};
 use crate::container::Wave;
 use crate::isa::{Fields, Format, Inst, Op, Operand};
@@ -83,7 +85,7 @@ fn per_lane_mask(op: Op) -> bool {
 
 fn lane(o: Option<Operand>) -> Cross {
     match o {
-        Some(Operand::Int(n)) if (0..32).contains(&n) => Cross::LaneLow,
+        Some(Operand::Int(n)) if (n & 63) < 32 => Cross::LaneLow,
         Some(Operand::Int(_)) => Cross::LaneHigh,
         Some(Operand::Literal(n)) if n % 64 < 32 => Cross::LaneLow,
         Some(Operand::Literal(_)) => Cross::LaneHigh,
@@ -91,30 +93,63 @@ fn lane(o: Option<Operand>) -> Cross {
     }
 }
 
-/// The cross-half operations of a 64-lane program's instructions, given in address order.
-pub fn cross_half<'a>(insts: impl IntoIterator<Item = &'a Inst>) -> BTreeSet<Cross> {
-    let mut out = BTreeSet::new();
-    let mut mask = [false; 128];
-    mask[usize::from(EXEC)] = true;
-    mask[usize::from(EXEC) + 1] = true;
-    let mut scc_tests_mask = false;
-    let explicit = |o: &Operand| match *o {
+/// The scalar slot an operand starts at, for the registers that can hold a lane mask.
+fn slot(o: Operand) -> Option<usize> {
+    match o {
         Operand::Sgpr(n) => Some(usize::from(n)),
         Operand::VccLo => Some(usize::from(VCC)),
         Operand::VccHi => Some(usize::from(VCC) + 1),
         Operand::ExecLo => Some(usize::from(EXEC)),
         Operand::ExecHi => Some(usize::from(EXEC) + 1),
         _ => None,
-    };
-    for inst in insts {
+    }
+}
+
+fn sources(inst: &Inst) -> Vec<Operand> {
+    match &inst.fields {
+        Fields::Sop2 { src0, src1, .. } | Fields::Sopc { src0, src1 } => vec![*src0, *src1],
+        Fields::Sop1 { src0, .. } => vec![*src0],
+        Fields::Valu(v) => v.src.iter().flatten().copied().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Which scalar slots may hold a lane mask, and whether SCC may hold a mask operation's "not empty".
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct State {
+    mask: [bool; 128],
+    scc: bool,
+}
+
+impl State {
+    fn entry() -> State {
+        let mut mask = [false; 128];
+        mask[usize::from(EXEC)] = true;
+        mask[usize::from(EXEC) + 1] = true;
+        State { mask, scc: false }
+    }
+
+    fn join(&mut self, other: &State) {
+        for (a, b) in self.mask.iter_mut().zip(other.mask) {
+            *a |= b;
+        }
+        self.scc |= other.scc;
+    }
+
+    /// Steps over one instruction, adding the cross-half operations it uses to `out`.
+    fn step(&mut self, inst: &Inst, out: &mut BTreeSet<Cross>) {
         let op = inst.op;
         let name = op.name();
         let e = effects(inst, Wave::W64);
-        let reads_mask = e.reads.iter().any(|r| matches!(r, Reg::S(s) if mask[usize::from(*s)]));
         let salu = matches!(op.format(), Format::Sop1 | Format::Sop2 | Format::Sopc | Format::Sopk);
-        if e.reads.contains(&Reg::Scc) && scc_tests_mask {
+        let srcs = sources(inst);
+        if srcs.iter().any(|o| matches!(o, Operand::Vccz | Operand::Execz)) {
             out.insert(Cross::MaskTest);
         }
+        if e.reads.contains(&Reg::Scc) && self.scc {
+            out.insert(Cross::MaskTest);
+        }
+        let reads_mask = srcs.iter().filter_map(|&o| slot(o)).any(|s| self.mask[s]);
         let mut writes_mask = false;
         match &inst.fields {
             Fields::Valu(v) => match name {
@@ -128,8 +163,9 @@ pub fn cross_half<'a>(insts: impl IntoIterator<Item = &'a Inst>) -> BTreeSet<Cro
                     out.insert(Cross::Mbcnt);
                 }
                 _ => {
-                    let reads_one = v.src.iter().flatten().filter_map(explicit).any(|s| mask[s]);
-                    if reads_one && !per_lane_mask(op) {
+                    let per_lane = if per_lane_mask(op) { Some(2) } else { None };
+                    let data = v.src.iter().enumerate().filter(|&(i, _)| Some(i) != per_lane).filter_map(|(_, o)| o.and_then(slot));
+                    if data.into_iter().any(|s| self.mask[s]) {
                         out.insert(Cross::MaskData);
                     }
                     writes_mask = true;
@@ -148,12 +184,58 @@ pub fn cross_half<'a>(insts: impl IntoIterator<Item = &'a Inst>) -> BTreeSet<Cro
             _ => {}
         }
         if e.writes.contains(&Reg::Scc) {
-            scc_tests_mask = salu && mask_logic(op) && reads_mask;
+            self.scc = salu && mask_logic(op) && reads_mask;
         }
         for r in &e.writes {
             if let Reg::S(s) = *r {
-                mask[usize::from(s)] = writes_mask || s == EXEC || s == EXEC + 1;
+                self.mask[usize::from(s)] = writes_mask || s == EXEC || s == EXEC + 1;
             }
+        }
+    }
+}
+
+/// The cross-half operations of a 64-lane program. A slot may hold a mask at an instruction when it does on any path
+/// there, found by iterating over the blocks until nothing changes.
+pub fn cross_half(program: &Program) -> BTreeSet<Cross> {
+    let n = program.blocks.len();
+    let mut exit: Vec<Option<State>> = vec![None; n];
+    let order = program.rpo();
+    let mut scratch = BTreeSet::new();
+    let entry_of = |exit: &[Option<State>], b: usize| {
+        let mut s = if b == 0 { Some(State::entry()) } else { None };
+        for &p in &program.blocks[b].preds {
+            if let Some(ps) = &exit[p as usize] {
+                match &mut s {
+                    Some(s) => s.join(ps),
+                    None => s = Some(*ps),
+                }
+            }
+        }
+        s
+    };
+    loop {
+        let mut changed = false;
+        for &b in &order {
+            let b = b as usize;
+            let Some(mut s) = entry_of(&exit, b) else { continue };
+            for inst in &program.blocks[b].insts {
+                s.step(inst, &mut scratch);
+            }
+            if exit[b] != Some(s) {
+                exit[b] = Some(s);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut out = BTreeSet::new();
+    for &b in &order {
+        let b = b as usize;
+        let Some(mut s) = entry_of(&exit, b) else { continue };
+        for inst in &program.blocks[b].insts {
+            s.step(inst, &mut out);
         }
     }
     out
@@ -170,6 +252,7 @@ pub fn label(set: &BTreeSet<Cross>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::container::HwStage;
     use crate::isa::{Valu, ValuEnc};
 
     fn sop1(op: Op, sdst: Operand, src0: Operand) -> Inst {
@@ -180,17 +263,24 @@ mod tests {
         Inst { op, words: 1, fields: Fields::Sop2 { sdst, src0, src1 } }
     }
 
-    fn sopp(op: Op) -> Inst {
-        Inst { op, words: 1, fields: Fields::Sopp { simm16: 0 } }
+    fn sopp(op: Op, simm16: i16) -> Inst {
+        Inst { op, words: 1, fields: Fields::Sopp { simm16: simm16 as u16 } }
     }
 
-    fn vop(op: Op, enc: ValuEnc, vdst: u8, src: [Option<Operand>; 3], sdst: Option<Operand>) -> Inst {
-        let v = Valu { enc: Some(enc), vdst, src, sdst, ..Valu::default() };
+    fn vop(op: Op, vdst: u8, src: [Option<Operand>; 3], sdst: Option<Operand>) -> Inst {
+        let v = Valu { enc: Some(ValuEnc::Vop3), vdst, src, sdst, ..Valu::default() };
         Inst { op, words: 2, fields: Fields::Valu(v) }
     }
 
     fn cmp(sdst: Operand) -> Inst {
-        vop(Op::VCmpLtF32, ValuEnc::Vop3, 0, [Some(Operand::Vgpr(0)), Some(Operand::Vgpr(1)), None], Some(sdst))
+        vop(Op::VCmpLtF32, sdst.code() as u8, [Some(Operand::Vgpr(0)), Some(Operand::Vgpr(1)), None], Some(sdst))
+    }
+
+    /// The program of these instructions and \`s_endpgm\`, as 64 lanes.
+    fn uses(insts: &[Inst]) -> BTreeSet<Cross> {
+        let mut code: Vec<u32> = insts.iter().flat_map(|i| i.encode()).collect();
+        code.extend(sopp(Op::SEndpgm, 0).encode());
+        cross_half(&Program::build(&code, HwStage::Cs, Wave::W64).unwrap())
     }
 
     #[test]
@@ -198,10 +288,10 @@ mod tests {
         let p = [
             cmp(Operand::Sgpr(4)),
             sop1(Op::SAndSaveexecB64, Operand::Sgpr(6), Operand::Sgpr(4)),
-            vop(Op::VCndmaskB32, ValuEnc::Vop3, 2, [Some(Operand::Vgpr(0)), Some(Operand::Vgpr(1)), Some(Operand::Sgpr(4))], None),
+            vop(Op::VCndmaskB32, 2, [Some(Operand::Vgpr(0)), Some(Operand::Vgpr(1)), Some(Operand::Sgpr(4))], None),
             sop2(Op::SOrB64, Operand::ExecLo, Operand::ExecLo, Operand::Sgpr(6)),
         ];
-        assert_eq!(label(&cross_half(&p)), "none");
+        assert_eq!(label(&uses(&p)), "none");
     }
 
     #[test]
@@ -209,28 +299,48 @@ mod tests {
         let p = [
             cmp(Operand::Sgpr(4)),
             sop2(Op::SAndB64, Operand::Sgpr(8), Operand::Sgpr(4), Operand::ExecLo),
-            sopp(Op::SCbranchScc0),
+            sop2(Op::SCselectB64, Operand::Sgpr(10), Operand::Sgpr(8), Operand::Int(0)),
             sop1(Op::SBcnt1I32B64, Operand::Sgpr(10), Operand::Sgpr(8)),
-            sop2(Op::SAddU32, Operand::Sgpr(12), Operand::Sgpr(0), Operand::Sgpr(1)),
-            sop1(Op::SBcnt1I32B64, Operand::Sgpr(14), Operand::Sgpr(12)),
         ];
-        assert_eq!(cross_half(&p), BTreeSet::from([Cross::MaskTest, Cross::MaskData]));
+        assert_eq!(uses(&p), BTreeSet::from([Cross::MaskTest, Cross::MaskData]));
         let plain = [
             sop2(Op::SAddU32, Operand::Sgpr(12), Operand::Sgpr(0), Operand::Sgpr(1)),
             sop1(Op::SBcnt1I32B64, Operand::Sgpr(14), Operand::Sgpr(12)),
         ];
-        assert!(cross_half(&plain).is_empty());
+        assert!(uses(&plain).is_empty());
+        let zero_test = [cmp(Operand::VccLo), vop(Op::VMovB32, 0, [Some(Operand::Vccz), None, None], None)];
+        assert_eq!(uses(&zero_test), BTreeSet::from([Cross::MaskTest]));
+    }
+
+    #[test]
+    fn a_mask_on_either_arm_reaches_the_join() {
+        let p = [
+            Inst { op: Op::SCmpEqU32, words: 1, fields: Fields::Sopc { src0: Operand::Sgpr(0), src1: Operand::Int(0) } },
+            sopp(Op::SCbranchScc1, 3),
+            cmp(Operand::Sgpr(4)),
+            sopp(Op::SBranch, 1),
+            sop1(Op::SMovB64, Operand::Sgpr(4), Operand::Int(0)),
+            sop1(Op::SBcnt1I32B64, Operand::Sgpr(8), Operand::Sgpr(4)),
+        ];
+        assert_eq!(uses(&p), BTreeSet::from([Cross::MaskData]));
+    }
+
+    #[test]
+    fn only_the_per_lane_operand_of_a_select_is_exempt() {
+        let p = [vop(Op::VCndmaskB32, 0, [Some(Operand::ExecLo), Some(Operand::Int(0)), Some(Operand::Sgpr(4))], None)];
+        assert_eq!(uses(&p), BTreeSet::from([Cross::MaskData]));
     }
 
     #[test]
     fn lane_operations_are_placed_by_their_lane() {
-        let read = |l: Operand| vop(Op::VReadlaneB32, ValuEnc::Vop3, 0, [Some(Operand::Vgpr(0)), Some(l), None], None);
-        assert_eq!(cross_half(&[read(Operand::Int(5))]), BTreeSet::from([Cross::LaneLow]));
-        assert_eq!(cross_half(&[read(Operand::Int(40))]), BTreeSet::from([Cross::LaneHigh]));
-        assert_eq!(cross_half(&[read(Operand::Literal(63))]), BTreeSet::from([Cross::LaneHigh]));
-        assert_eq!(cross_half(&[read(Operand::Sgpr(3))]), BTreeSet::from([Cross::LaneDynamic]));
-        let first = vop(Op::VReadfirstlaneB32, ValuEnc::Vop1, 0, [Some(Operand::Vgpr(0)), None, None], None);
-        let mbcnt = vop(Op::VMbcntHiU32B32, ValuEnc::Vop3, 1, [Some(Operand::ExecHi), Some(Operand::Vgpr(0)), None], None);
-        assert_eq!(label(&cross_half(&[first, mbcnt, sopp(Op::SCbranchExecz)])), "mask test + mbcnt + readfirstlane");
+        let read = |l: Operand| vop(Op::VReadlaneB32, 0, [Some(Operand::Vgpr(0)), Some(l), None], None);
+        assert_eq!(uses(&[read(Operand::Int(5))]), BTreeSet::from([Cross::LaneLow]));
+        assert_eq!(uses(&[read(Operand::Int(40))]), BTreeSet::from([Cross::LaneHigh]));
+        assert_eq!(uses(&[read(Operand::Int(64))]), BTreeSet::from([Cross::LaneLow]));
+        assert_eq!(uses(&[read(Operand::Literal(63))]), BTreeSet::from([Cross::LaneHigh]));
+        assert_eq!(uses(&[read(Operand::Sgpr(3))]), BTreeSet::from([Cross::LaneDynamic]));
+        let first = vop(Op::VReadfirstlaneB32, 0, [Some(Operand::Vgpr(0)), None, None], None);
+        let mbcnt = vop(Op::VMbcntHiU32B32, 1, [Some(Operand::ExecHi), Some(Operand::Vgpr(0)), None], None);
+        assert_eq!(label(&uses(&[first, mbcnt, sopp(Op::SCbranchExecz, 0)])), "mask test + mbcnt + readfirstlane");
     }
 }
