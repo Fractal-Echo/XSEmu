@@ -88,7 +88,7 @@ pub fn start(game: &Path, reserved: Reserved, sandbox: &Path, confine: fn(&Path)
     let pe = Pe::parse(&file).map_err(|e| at(&e))?;
     let folder = package.exe.parent().unwrap_or(&package.folder);
     let dlls = TitleDlls::mapped(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-    let title = title::install(Binder::live(xsemu_kernel::core_exports(), dlls))?;
+    let title = title::install(Binder::live(crate::title_exports(), dlls))?;
 
     let staged = stage(reserved, &pe, &file).map_err(|e| at(&e))?;
     title.set_exe(Exe { path: package.exe.clone(), base: staged.base(), exports: staged.exports().clone() });

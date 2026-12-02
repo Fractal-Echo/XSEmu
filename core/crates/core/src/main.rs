@@ -39,6 +39,20 @@ pub fn all_settings() -> Vec<Def> {
     defs
 }
 
+/// Everything the Core answers for a title's imports: the kernel's functions and, on Windows, the
+/// console's D3D12 (`d3d12_xs`: its entry points and interface IIDs).
+pub fn title_exports() -> xsemu_kernel::Exports {
+    #[allow(unused_mut)]
+    let mut all = xsemu_kernel::core_exports();
+    #[cfg(windows)]
+    {
+        let xs = xsemu_gpu::xs::exports();
+        let xs: Vec<_> = xs.iter().map(|e| xsemu_kernel::Export { family: e.module, name: e.name, address: e.address }).collect();
+        all.extend(&xs);
+    }
+    all
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match cli::parse(&args) {
@@ -99,5 +113,16 @@ mod tests {
         assert!(store.key::<bool>("gpu.raytracing").is_ok() || cfg!(not(windows)));
         assert!(store.key::<i64>("telemetry.sample_hz").is_ok());
         assert!(store.key::<f64>("overlay.scale").is_ok());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_title_binds_d3d12_xs_to_the_core() {
+        use xsemu_kernel::Name;
+        let exports = super::title_exports();
+        assert!(exports.find("d3d12_xs.dll", Name::Name("D3D12XboxCreateDevice")).is_some());
+        assert!(exports.find("D3D12_XS", Name::Name("D3D12ConfigureVirtualMemoryX")).is_some());
+        assert!(exports.find("d3d12_xs.dll", Name::Name("IID_ID3D12Device")).is_some(), "interface IIDs, as data");
+        assert!(exports.find("kernel32.dll", Name::Name("LoadLibraryW")).is_some(), "with the kernel's own");
     }
 }

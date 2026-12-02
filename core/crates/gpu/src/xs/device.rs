@@ -16,6 +16,7 @@ use super::descriptors::{DSV, DescriptorHeap, HostViews, RTV, write_view};
 use super::entry::CreateDeviceParams;
 use super::fence::Fence;
 use super::frame::Frames;
+use super::heaps::{Bindless, HEAP_DESCRIPTORS};
 use super::list::{DmaList, GraphicsList};
 use super::pacing::{EVENTS, ORIGIN};
 use super::queue::{Queue, QueueDesc, QueueDescX};
@@ -49,6 +50,8 @@ pub struct Device {
     pub lists: Pools,
     pub chunks: Chunks,
     pub views: HostViews,
+    /// The bindless heap and the address directory translated shaders reach title memory through.
+    pub bindless: Arc<Bindless>,
     pub frames: Frames,
     _null_constant_buffer: Region,
 }
@@ -67,6 +70,7 @@ impl Device {
         let mut reserved = [0; 16];
         reserved[0] = 1;
         let views = HostViews::new(&gpu.device);
+        let bindless = Arc::new(Bindless::new(&gpu.device, HEAP_DESCRIPTORS).map_err(|e| e.code().0)?);
         let frames = Frames::new().map_err(|e| e.code().0)?;
         Ok(Device {
             fields: DeviceFields { null_constant_buffer: null_cb.base(), reserved },
@@ -77,6 +81,7 @@ impl Device {
             lists: Pools::default(),
             chunks: Chunks::default(),
             views,
+            bindless,
             frames,
             _null_constant_buffer: null_cb,
         })
@@ -306,7 +311,9 @@ fn hand_resource(r: windows::core::Result<Resource>, iid: *const Guid, out: *mut
     match r {
         Ok(r) => {
             let r = ComPtr::new(r);
-            register(&r);
+            if !register(&r) {
+                return E_OUTOFMEMORY;
+            }
             if out.is_null() {
                 return super::com::S_FALSE;
             }
