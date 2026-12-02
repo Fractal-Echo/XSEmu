@@ -115,6 +115,7 @@ pub(crate) extern "system" fn release() -> i32 {
     let Some(made) = lock(&ARRAYS).take() else {
         return ACP_E_NOT_ALLOCATED;
     };
+    crate::voices::disable_all();
     if let Some(heap) = heap::existing() {
         made.iter().filter(|a| !a.ptr.is_null()).for_each(|a| _ = heap.free(a.ptr));
     }

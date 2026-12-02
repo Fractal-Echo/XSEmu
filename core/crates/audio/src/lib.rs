@@ -12,6 +12,7 @@ pub mod abi;
 pub mod acp;
 pub mod heap;
 pub mod shape;
+pub mod voices;
 pub mod xma;
 
 use std::sync::atomic::{AtomicUsize, Ordering};

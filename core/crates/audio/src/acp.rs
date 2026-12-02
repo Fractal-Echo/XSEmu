@@ -18,7 +18,10 @@ use crate::abi::{
     E_OUTOFMEMORY, FRAME_ASAP, FRAME_NEXT, FRAME_SAMPLES, Kind, MSG_AUDIO_FRAME_START, MSG_COMMAND_COMPLETED, MSG_DISCONNECTED, MSG_ERROR,
     MSG_MASK, Message, S_OK, SAMPLE_RATE, xma,
 };
-use crate::{heap, shape};
+use crate::{heap, shape, voices};
+
+/// The XMA contexts the enable and disable commands' bit field covers.
+const XMA_CONTEXTS: u32 = 512;
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
@@ -168,10 +171,27 @@ fn execute(p: &Pending, q: &mut Queues) -> Result<(), (i32, u32)> {
         }
         IncrementXmaWriteBufferOffsetRead => {
             let (index, increment) = (word(p, 0), word(p, 1));
-            let target = xma_context(index)?;
-            let size = target.field(xma::SIZE_WRITE).max(1);
-            let read = (target.field(xma::WRITE_BUFFER_OFFSET_READ) + increment % size) % size;
-            target.set_field(xma::WRITE_BUFFER_OFFSET_READ, read);
+            voices::advance_read(xma_context(index)?, index, increment);
+        }
+        EnableXmaContext => {
+            xma_context(word(p, 0))?;
+            voices::enable(word(p, 0));
+        }
+        DisableXmaContext => {
+            xma_context(word(p, 0))?;
+            voices::disable(word(p, 0));
+        }
+        EnableXmaContexts | DisableXmaContexts => {
+            let count = shape::count(Kind::Xma);
+            for index in (0..XMA_CONTEXTS).filter(|i| p.data[*i as usize / 32] & 1 << (i % 32) != 0) {
+                if index >= count {
+                    return Err((crate::abi::ACP_E_INVALID_XMA_CONTEXT, index));
+                }
+                match p.command {
+                    EnableXmaContexts => voices::enable(index),
+                    _ => voices::disable(index),
+                }
+            }
         }
         UpdateXmaContexts => update_xma_entries(word(p, 0), word(p, 1), word(p, 2), word(p, 3))?,
         UpdateAllContexts => update_xma_entries(word(p, 6), word(p, 13), word(p, 20), word(p, 27))?,
@@ -229,7 +249,11 @@ fn not_yet(command: Command, data: &[u32; 28]) -> Option<String> {
         | UpdateXmaContext
         | UpdateXmaReadBuffer
         | IncrementXmaWriteBufferOffsetRead
-        | UpdateXmaContexts => None,
+        | UpdateXmaContexts
+        | EnableXmaContext
+        | EnableXmaContexts
+        | DisableXmaContext
+        | DisableXmaContexts => None,
         UpdateAllContexts => {
             let kinds: Vec<&str> = ["SRC", "EQ/Comp", "Filt/Vol", "DMA read", "DMA write", "PCM"]
                 .into_iter()
@@ -587,12 +611,11 @@ mod tests {
         crate::set_trap_hook(Some(hook));
         let mut acp = std::ptr::null_mut();
         assert_eq!(create(&mut acp), S_OK);
-        let index = 0u32;
-        let r = (call(acp, |t| t.submit))(acp, Command::EnableXmaContext as u32, 0, FRAME_ASAP, &index, 0);
+        let r = (call(acp, |t| t.submit))(acp, Command::LoadShapeFlowgraph as u32, 0, FRAME_ASAP, [0u32; 4].as_ptr(), 0);
         crate::set_trap_hook(None);
         (call(acp, |t| t.release))(acp);
         assert_eq!(r, crate::abi::E_NOTIMPL);
-        assert_eq!(*lock(&SEEN), ["acphal IAcpHal::SubmitCommand(ENABLE_XMA_CONTEXT)"]);
+        assert_eq!(*lock(&SEEN), ["acphal IAcpHal::SubmitCommand(LOAD_SHAPE_FLOWGRAPH)"]);
     }
 
     #[test]
