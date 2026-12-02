@@ -8,7 +8,7 @@
 //! u32 resource count, u32 bind size, binds          (CBVs, samplers, SRVs, UAVs)
 //! version 1+: u32 string table size, strings        ("\0", arbitrary semantic names, the entry name)
 //!             u32 index count, semantic indices
-//!             u32 16, signature elements            (inputs, outputs, patch constants)
+//!             u32 16, signature elements            (inputs, outputs)
 //!             per output stream: input scalar -> output scalar dependency bits
 //! ```
 
@@ -24,9 +24,6 @@ pub fn build(module: &Module, entry: &Entry) -> Vec<u8> {
         (b"ISG1", signature(&entry.inputs, false)),
         (b"OSG1", signature(&entry.outputs, true)),
     ];
-    if matches!(entry.kind, Kind::Hull | Kind::Domain) {
-        parts.push((b"PSG1", signature(&entry.patch_constants, entry.kind == Kind::Hull)));
-    }
     parts.push((b"PSV0", psv(entry)));
     let mut hash = vec![0u8; 4];
     hash.extend_from_slice(&md5(&bitcode));
@@ -131,7 +128,8 @@ fn signature(sig: &[Element], output: bool) -> Vec<u8> {
     out.extend_from_slice(&8u32.to_le_bytes());
     for ((e, r), name) in rows.iter().zip(name_at) {
         let used = e.usage << e.start_col;
-        let rw = if output { !used & e.mask() } else { used };
+        // Outputs record the components never written, over the whole register.
+        let rw = if output { !used & 0xF } else { used };
         let register = if e.start_row == UNALLOCATED { u32::MAX } else { e.start_row + r };
         let mask = if e.start_row == UNALLOCATED { 1 } else { e.mask() };
         for word in [u32::from(e.stream), name as u32, e.indices[*r as usize], system_value(e), register_type(e.component).into(), register]
@@ -187,18 +185,17 @@ fn psv(entry: &Entry) -> Vec<u8> {
     let version = psv_version(entry.validator);
     let mut info = [0u8; 52];
     match entry.kind {
-        Kind::Vertex | Kind::Domain => info[if entry.kind == Kind::Vertex { 0 } else { 4 }] = entry.output_position.into(),
+        Kind::Vertex => info[0] = entry.output_position.into(),
         Kind::Pixel => info[..2].copy_from_slice(&[entry.pixel.depth_output.into(), entry.pixel.sample_frequency.into()]),
         _ => {}
     }
     info[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
-    let sigs = [&entry.inputs, &entry.outputs, &entry.patch_constants];
+    let sigs = [&entry.inputs, &entry.outputs];
     let input_vectors = Entry::vectors(&entry.inputs, 0);
     let output_vectors: [u32; 4] = std::array::from_fn(|s| Entry::vectors(&entry.outputs, s as u8));
     info[24] = entry.kind as u8;
     info[28] = entry.inputs.len() as u8;
     info[29] = entry.outputs.len() as u8;
-    info[30] = entry.patch_constants.len() as u8;
     info[31] = input_vectors as u8;
     for (s, v) in output_vectors.iter().enumerate() {
         info[32 + s] = *v as u8;

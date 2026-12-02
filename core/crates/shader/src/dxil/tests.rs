@@ -40,6 +40,11 @@ pub(super) fn compute() -> Vec<u8> {
 
 /// Returns `float4(uv, position.z, 1)` from `SV_Position` and `TEXCOORD0`.
 pub(super) fn pixel() -> Vec<u8> {
+    pixel_with(4)
+}
+
+/// The same shader with a target of `cols` components.
+pub(super) fn pixel_with(cols: u8) -> Vec<u8> {
     let mut m = Module::new();
     let void = m.void();
     let i32_ty = m.int(32);
@@ -57,7 +62,7 @@ pub(super) fn pixel() -> Vec<u8> {
     let v = input(&mut b, 1, 1);
     let z = input(&mut b, 0, 2);
     let one = b.module.f32(1.0);
-    for (col, value) in [u, v, z, one].into_iter().enumerate() {
+    for (col, value) in [u, v, z, one].into_iter().take(cols.into()).enumerate() {
         let args = vec![b.module.i32(5), b.module.i32(0), b.module.i32(0), b.module.i8(col as i64), value];
         b.call(store, args);
     }
@@ -78,8 +83,8 @@ pub(super) fn pixel() -> Vec<u8> {
     };
     e.inputs.push(element("SV_Position", semantic::POSITION, interp::LINEAR_NOPERSPECTIVE, 0, 4, 0b0100));
     e.inputs.push(element("TEXCOORD", semantic::ARBITRARY, interp::LINEAR, 1, 2, 0b11));
-    e.outputs.push(element("SV_Target", semantic::TARGET, interp::UNDEFINED, 0, 4, 0b1111));
-    e.dependencies = vec![0, 0, 1 << 2, 0, 1 << 0, 1 << 1];
+    e.outputs.push(element("SV_Target", semantic::TARGET, interp::UNDEFINED, 0, cols, (1 << cols) - 1));
+    e.dependencies = [0, 0, 1 << 2, 0, 1 << 0, 1 << 1].map(|d| d & ((1 << cols) - 1)).to_vec();
     e.metadata(&mut m, main);
     container::build(&m, &e)
 }
@@ -327,6 +332,17 @@ fn signatures_match_dxc() {
 }
 
 #[test]
+fn narrow_outputs_record_the_components_never_written() {
+    // DXC 1.9's OSG1 for a float2 SV_Target: mask 0x3, never written 0xc.
+    assert_eq!(
+        hex(part(&pixel_with(2), b"OSG1")),
+        "0100000008000000000000002800000000000000400000000300000000000000030c000000000000\
+         53565f546172676574000000"
+            .replace(' ', "")
+    );
+}
+
+#[test]
 fn hash_is_the_bitcode_md5() {
     let cs = compute();
     let dxil = part(&cs, b"DXIL");
@@ -345,7 +361,9 @@ fn validator_accepts() {
     };
     let dir = std::env::temp_dir().join(format!("xsemu-dxil-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    for (name, bytes) in [("compute", compute()), ("pixel", pixel()), ("looping", looping()), ("resources", resources())] {
+    for (name, bytes) in
+        [("compute", compute()), ("pixel", pixel()), ("narrow", pixel_with(2)), ("looping", looping()), ("resources", resources())]
+    {
         let path = dir.join(format!("{name}.dxil"));
         std::fs::write(&path, &bytes).unwrap();
         let out = std::process::Command::new(&dxv).arg(&path).output().expect("dxv runs");

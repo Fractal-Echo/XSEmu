@@ -5,17 +5,13 @@
 
 use super::module::{Const, FuncId, MdId, Module, Type, TypeId, Value};
 
-/// The shader's stage, with DXIL's shader kind numbers.
+/// The shader's stage, with DXIL's shader kind numbers. Geometry, tessellation, mesh and amplification stages need state
+/// of their own in the metadata and `PSV0`, and come with the translator's support for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Pixel = 0,
     Vertex = 1,
-    Geometry = 2,
-    Hull = 3,
-    Domain = 4,
     Compute = 5,
-    Mesh = 13,
-    Amplification = 14,
 }
 
 impl Kind {
@@ -23,12 +19,7 @@ impl Kind {
         match self {
             Kind::Pixel => "ps",
             Kind::Vertex => "vs",
-            Kind::Geometry => "gs",
-            Kind::Hull => "hs",
-            Kind::Domain => "ds",
             Kind::Compute => "cs",
-            Kind::Mesh => "ms",
-            Kind::Amplification => "as",
         }
     }
 }
@@ -194,7 +185,6 @@ pub struct Entry {
     pub name: String,
     pub inputs: Vec<Element>,
     pub outputs: Vec<Element>,
-    pub patch_constants: Vec<Element>,
     /// In `dx.resources` order within each class: each resource's ID is its position among its class.
     pub resources: Vec<Resource>,
     pub threads: [u32; 3],
@@ -217,7 +207,6 @@ impl Entry {
             name: "main".to_owned(),
             inputs: Vec::new(),
             outputs: Vec::new(),
-            patch_constants: Vec::new(),
             resources: Vec::new(),
             threads: [0; 3],
             flags: 0,
@@ -269,7 +258,7 @@ impl Entry {
         if let Some(state) = self.view_id_state(m) {
             m.named_md("dx.viewIdState", vec![state]);
         }
-        let sigs = [&self.inputs, &self.outputs, &self.patch_constants].map(|s| signature_md(m, s));
+        let sigs = [signature_md(m, &self.inputs), signature_md(m, &self.outputs), None];
         let sigs = sigs.iter().any(Option::is_some).then(|| m.md_node(sigs.to_vec()));
         let props = self.properties_md(m);
         let f = m.md_value(Value::Func(func));
@@ -337,7 +326,7 @@ impl Entry {
             let c = m.int_const(64, self.flags as i64);
             ops.push(Some(m.md_value(c)));
         }
-        if matches!(self.kind, Kind::Compute | Kind::Mesh | Kind::Amplification) {
+        if self.kind == Kind::Compute {
             ops.push(Some(m.md_i32(4)));
             let threads = self.threads.map(|t| Some(m.md_i32(t.into())));
             ops.push(Some(m.md_node(threads.to_vec())));
@@ -348,7 +337,7 @@ impl Entry {
     /// The serialized view-ID state: input scalars, then for the one output stream its scalars and, for each input
     /// scalar, the bit mask of the outputs it reaches.
     fn view_id_state(&self, m: &mut Module) -> Option<MdId> {
-        if matches!(self.kind, Kind::Compute | Kind::Amplification) {
+        if self.kind == Kind::Compute {
             return None;
         }
         let inputs = Self::scalars(&self.inputs);
