@@ -11,7 +11,7 @@ const GROUPS: u32 = 2;
 
 /// `[WaveSize(32)] [numthreads(64, 1, 1)]`, shader model 6.6: with `k` the first dword of `b0`, stores `tid * 3 + k`
 /// at dword `tid` of the raw buffer `u0, space 100`, and the lane index at dword `128 + tid`.
-fn shader() -> Vec<u8> {
+fn shader(threads: u32) -> Vec<u8> {
     let mut m = Module::new();
     let void = m.void();
     let i32_ty = m.int(32);
@@ -64,14 +64,14 @@ fn shader() -> Vec<u8> {
     let undef = b.module.undef(i32_ty);
     let args = vec![b.module.i32(140), uav, at, undef, v, undef, undef, undef, b.module.i8(1), b.module.i32(4)];
     b.call(store, args);
-    let lanes_at = b.module.i32(i64::from(THREADS * GROUPS * 4));
+    let lanes_at = b.module.i32(i64::from(threads * GROUPS * 4));
     let at = b.bin(BinOp::Add, at, lanes_at);
     let args = vec![b.module.i32(140), uav, at, undef, lane_index, undef, undef, undef, b.module.i8(1), b.module.i32(4)];
     b.call(store, args);
     b.ret(None);
     let main = b.finish();
     let mut e = Entry::new(Kind::Compute, 6);
-    e.threads = [THREADS, 1, 1];
+    e.threads = [threads, 1, 1];
     e.wave_size = Some(32);
     e.flags = 0x10 | 1 << 19;
     e.features = 0x4000;
@@ -94,8 +94,28 @@ fn dispatch_on_warp() {
     };
     eprintln!("dispatch runner: {:?}", warp.caps);
     let n = (THREADS * GROUPS) as usize;
-    let out = xsemu_gpu::dispatch::run_compute(&shader(), &[1], n * 2 * 4, [GROUPS, 1, 1]).unwrap();
+    let out = xsemu_gpu::dispatch::run_compute(&shader(THREADS), &[1], n * 2 * 4, [GROUPS, 1, 1]).unwrap();
     let expected: Vec<u32> = (0..n as u32).map(|t| t * 3 + 1).chain((0..n as u32).map(|t| t % 32)).collect();
     assert_eq!(out, expected);
     eprintln!("dispatch ran: {n} threads in waves of 32 on WARP");
+}
+
+/// How WARP lays a group whose size isn't a multiple of 32 into 32-lane waves: printed, for the translator's layouts.
+#[test]
+fn lanes_on_warp_by_group_size() {
+    if xsemu_gpu::dispatch::warp().is_err() {
+        eprintln!("SKIPPED");
+        return;
+    }
+    for threads in [40, 96, 100, 128] {
+        let n = (threads * GROUPS) as usize;
+        let out = xsemu_gpu::dispatch::run_compute(&shader(threads), &[1], n * 2 * 4, [GROUPS, 1, 1]).unwrap();
+        let lanes = &out[n..];
+        let off: Vec<String> =
+            (0..n).filter(|&t| lanes[t] as usize != t % threads as usize % 32).take(8).map(|t| format!("{t}:{}", lanes[t])).collect();
+        eprintln!(
+            "WARP lanes, groups of {threads}: {} threads off tid % 32 {off:?}",
+            (0..n).filter(|&t| lanes[t] as usize != t % threads as usize % 32).count()
+        );
+    }
 }

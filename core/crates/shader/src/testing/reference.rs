@@ -101,12 +101,14 @@ fn logic(stem: &str, a: u64, b: u64) -> Option<u64> {
     })
 }
 
+/// A bit field of a `bits`-wide register: `width` bits from `offset`, sign-extended when `signed`. A signed field
+/// reaching past the register's top takes the register's sign bit there.
 fn bfe(x: u64, offset: u32, width: u32, signed: bool, bits: u32) -> u64 {
     if width == 0 {
         return 0;
     }
-    let v = x >> offset;
-    if width >= bits {
+    let v = if signed { ((((x << (64 - bits)) as i64) >> (64 - bits)) >> offset) as u64 } else { x >> offset };
+    if width >= 64 {
         return v;
     }
     let v = v & ((1u64 << width) - 1);
@@ -775,5 +777,25 @@ impl State {
             _ => return err(missing(name)),
         };
         Ok((Some(r), false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bfe;
+
+    #[test]
+    fn signed_fields_past_the_top_take_the_sign_bit() {
+        assert_eq!(bfe(0x8000_0000, 31, 2, true, 32) as u32, 0xFFFF_FFFF);
+        assert_eq!(bfe(0x8000_0000, 31, 2, false, 32) as u32, 1);
+        assert_eq!(bfe(0x8000_0000, 28, 4, true, 32) as u32, 0xFFFF_FFF8);
+        assert_eq!(bfe(0x4000_0000, 30, 8, true, 32) as u32, 1);
+        assert_eq!(bfe(0x8000_0000, 4, 40, true, 32) as u32, 0xF800_0000);
+        assert_eq!(bfe(0x0000_00F0, 4, 4, true, 32) as u32, 0xFFFF_FFFF);
+        assert_eq!(bfe(0x0000_00F0, 4, 4, false, 32) as u32, 0xF);
+        assert_eq!(bfe(1 << 63, 63, 2, true, 64), u64::MAX);
+        assert_eq!(bfe(1 << 63, 63, 2, false, 64), 1);
+        assert_eq!(bfe(1 << 63, 60, 0x7F, true, 64), u64::MAX << 3);
+        assert_eq!(bfe(0xABCD, 4, 8, false, 64), 0xBC);
     }
 }

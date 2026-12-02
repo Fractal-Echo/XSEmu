@@ -73,3 +73,17 @@ fn every_case_translates_in_its_layout() {
     eprintln!("{layouts:?}");
     assert!(layouts.get("Pairs").copied().unwrap_or(0) >= 20, "{layouts:?}");
 }
+
+/// The places a program can end early are many, and each prefix runs in the reference and translates.
+#[test]
+fn prefixes_run_and_translate() {
+    for case in suite().into_iter().filter(|c| c.name.ends_with("-3")) {
+        let cuts = case.cuts();
+        assert!(cuts.len() > 20, "{}: {}", case.name, cuts.len());
+        for (end, text) in cuts {
+            let p = case.prefix(end);
+            p.reference().unwrap_or_else(|e| panic!("{} after {text}: {e}", p.name));
+            p.translate().unwrap_or_else(|e| panic!("{} after {text}: {e}", p.name));
+        }
+    }
+}

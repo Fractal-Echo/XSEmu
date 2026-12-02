@@ -69,6 +69,30 @@ impl Case {
         })
     }
 
+    /// Where the program can end early, in order: the end of each instruction whose prefix, ended there, still goes
+    /// into blocks (no branch leaves it), with that instruction's text.
+    pub fn cuts(&self) -> Vec<(usize, String)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while let Ok(inst) = crate::isa::decode(&self.code, at) {
+            at += inst.words as usize;
+            if at >= self.code.len() {
+                break;
+            }
+            if self.prefix(at).layout().is_some() {
+                out.push((at, inst.to_string()));
+            }
+        }
+        out
+    }
+
+    /// The program's first `words` dwords, ended with `s_endpgm`.
+    pub fn prefix(&self, words: usize) -> Case {
+        let mut code = self.code[..words].to_vec();
+        code.extend(Inst { op: op("s_endpgm"), words: 0, fields: Fields::Sopp { simm16: 0 } }.encode());
+        Case { name: format!("{}@{words}", self.name), code, ..self.clone() }
+    }
+
     /// Compares a dump against the reference's, naming the first few registers that differ.
     pub fn check(&self, got: &[u32]) -> Result<(), String> {
         let want = self.reference()?;
