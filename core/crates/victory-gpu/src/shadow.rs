@@ -208,8 +208,10 @@ struct Card {
     /// not the bytes themselves), in the card's memory too, with its cached
     /// GPU virtual address: set once when shader writes are first declared
     /// for the copy, and compared with hashes of the card's side, on the card,
-    /// after each submission that declares some.
-    before: std::sync::OnceLock<(ID3D12Resource, u64)>,
+    /// after each submission that declares some. A buffer of its own, or with
+    /// `VICTORY_SMALL_PACK` a slot of a shared one (`crate::host::pack`), its
+    /// address the slot's.
+    before: std::sync::OnceLock<(crate::host::pack::Small, u64)>,
     /// Serializes one-time creation of `before` in [`Shadow::card_make_before`].
     before_lock: Mutex<()>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
@@ -7243,12 +7245,11 @@ impl Shadow {
         self.card.as_ref().map_or_else(Vec::new, |c| c.dirty.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
-    /// Of a copy in the card's memory: the CPU's side (PC memory), the
-    /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(Option<&ID3D12Resource>, Option<&ID3D12Resource>, u64)> {
+    /// Of a copy in the card's memory: the CPU's side (PC memory), whether
+    /// the card side's hashes from before are made yet, and their size.
+    pub(crate) fn card_sides(&self) -> Option<(Option<&ID3D12Resource>, bool, u64)> {
         let card = self.card.as_ref()?;
-        let before = card.before.get().map(|(b, _)| b);
-        Some((card.staging.shared(), before, card.size))
+        Some((card.staging.shared(), card.before.get().is_some(), card.size))
     }
 
     /// Lock-free check for whether this card copy has its hash-comparison
@@ -7266,11 +7267,11 @@ impl Shadow {
     }
 
     /// Shader writes are declared for a copy in the card's memory: makes
-    /// its "before" twin with `make` (bytes to buffer) if it has none.
+    /// its "before" twin with `make` (copy bytes to buffer) if it has none.
     /// Whether one was made now: the caller fills it, whole, from the
     /// card's side before the submission's lists run. Without one (no
     /// memory) every piece of a declared range is fetched.
-    pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> bool {
+    pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<crate::host::pack::Small>) -> bool {
         let Some(card) = &self.card else {
             return false;
         };
@@ -7286,8 +7287,7 @@ impl Shadow {
         let Some(buf) = make(card.size) else {
             return false;
         };
-        // SAFETY: `buf` is a live D3D12 buffer created by `make`.
-        let gpu = unsafe { buf.GetGPUVirtualAddress() };
+        let gpu = buf.gpu();
         let set = card.before.set((buf, gpu));
         debug_assert!(set.is_ok());
         CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);

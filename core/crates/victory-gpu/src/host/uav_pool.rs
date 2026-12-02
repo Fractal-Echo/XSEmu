@@ -369,7 +369,14 @@ mod tests {
             let list = host.new_list().expect("new_list");
             let _budget_gpu = list.budget().expect("budget with card_budget");
             let card_ref = list.card_budget.get().and_then(|c| c.as_ref()).expect("card_budget");
-            assert_eq!(unsafe { card_ref.GetDesc() }.Width, 64 << 10);
+            // With `VICTORY_SMALL_PACK` (on by default) a slot of a shared buffer.
+            match card_ref {
+                pack::Small::Own(card) => assert_eq!(unsafe { card.GetDesc() }.Width, 64 << 10),
+                pack::Small::Packed(_) => {
+                    assert_eq!(unsafe { card_ref.buffer().GetDesc() }.Width, pack::SLAB);
+                    assert!(card_ref.offset().is_multiple_of(pack::LEAST));
+                }
+            }
 
             let ind1m = list.indirect_scratch(700 << 10).expect("indirect 1 MiB");
             assert_eq!(unsafe { ind1m.GetDesc() }.Width, 1 << 20);

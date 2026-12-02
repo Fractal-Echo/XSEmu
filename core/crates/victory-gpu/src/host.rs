@@ -1876,8 +1876,10 @@ pub(crate) struct HostList {
     budget: OnceLock<Option<Budget>>,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
-    /// first clamp, its notes copied to `budget` when the list closes.
-    card_budget: OnceLock<Option<ID3D12Resource>>,
+    /// first clamp, its notes copied to `budget` when the list closes. A
+    /// buffer of its own, or with `VICTORY_SMALL_PACK` a slot of a shared
+    /// one ([`pack`]).
+    card_budget: OnceLock<Option<pack::Small>>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
@@ -2037,7 +2039,8 @@ impl Drop for HostList {
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
         let mut uavs = Vec::new();
-        if let Some(card) = self.card_budget.take().flatten() {
+        // (A packed one's slot is given back behind the submissions running.)
+        if let Some(pack::Small::Own(card)) = self.card_budget.take().flatten() {
             uavs.push((card, uav_pool::CARD_BUDGET_BYTES));
         }
         if let Some(ind) = self.indirect_args.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
@@ -6475,6 +6478,7 @@ pub(crate) mod two_queues;
 pub(crate) mod upcheck;
 mod uav_pool;
 mod upq;
+pub(crate) mod pack;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]
@@ -7126,9 +7130,12 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
-                name(&before, || "title buffer on the card, hashes of its pieces".into());
-                Some(before)
+                let bytes = crate::shadow::card_hash_bytes(size);
+                pack::take(pack::Kind::Hashes, bytes).or_else(|| {
+                    let before = self.uav_buffer(bytes)?;
+                    name(&before, || "title buffer on the card, hashes of its pieces".into());
+                    Some(pack::Small::Own(before))
+                })
             }) {
                 whole.push(shadow.clone());
                 if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
@@ -7214,7 +7221,7 @@ impl Host {
                             upload_slot.as_ref().and_then(upq::Slot::bounce));
                     }
                     for (shadow, ranges) in &dirty {
-                        let Some((staging, before, _)) = shadow.card_sides() else {
+                        let Some((staging, hashed, _)) = shadow.card_sides() else {
                             continue;
                         };
                         if own.is_none() && !ranges.is_empty() {
@@ -7232,7 +7239,7 @@ impl Host {
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
-                        if own.is_none() && before.is_some() && !ranges.is_empty() {
+                        if own.is_none() && hashed && !ranges.is_empty() {
                             let raw = shadow.buffer.as_raw();
                             if !transitioned.contains(&raw) {
                                 transitioned.push(raw);
@@ -7390,7 +7397,7 @@ impl Host {
             let mut copies: Vec<&Arc<crate::shadow::Shadow>> = Vec::new();
             for shadow in declared.iter().map(|d| &d.0).chain(plan._synced.iter()) {
                 if lazy::on(shadow)
-                    && shadow.card_sides().is_some_and(|(_, before, _)| before.is_some())
+                    && shadow.card_sides().is_some_and(|(_, hashed, _)| hashed)
                     && !copies.iter().any(|s| Arc::ptr_eq(s, shadow))
                 {
                     copies.push(shadow);
@@ -11277,36 +11284,42 @@ impl HostList {
             }
         }
         // SAFETY: a live buffer; a packed budget lies `offset` into its own.
-        Some(unsafe { card.map_or_else(|| buffer.GetGPUVirtualAddress() + offset, |card| card.GetGPUVirtualAddress()) })
+        Some(card.map_or_else(|| unsafe { buffer.GetGPUVirtualAddress() } + offset, pack::Small::gpu))
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
-    /// the list can zero them itself (`WriteBufferImmediate`).
-    fn make_card_budget(&self) -> Option<ID3D12Resource> {
+    /// the list can zero them itself (`WriteBufferImmediate`): a slot of
+    /// [`BUDGET_SLOT`] bytes of a shared buffer ([`pack`]), else a buffer
+    /// of its own.
+    fn make_card_budget(&self) -> Option<pack::Small> {
         if !card_budget() {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+        if let Some(packed) = pack::take(pack::Kind::Budgets, BUDGET_SLOT) {
+            return Some(packed);
+        }
         let buffer = uav_pool::take_uav(host()?, uav_pool::CARD_BUDGET_BYTES)?;
         name(&buffer, || "indirect budget".to_owned());
-        Some(buffer)
+        Some(pack::Small::Own(buffer))
     }
 
     /// Records, before the list's first clamp, the zeroing of the card's
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
-    fn zero_card_budget(&self, card: &ID3D12Resource) {
+    fn zero_card_budget(&self, card: &pack::Small) {
         let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
             return;
         };
-        // SAFETY: a live buffer.
-        let at = unsafe { card.GetGPUVirtualAddress() };
+        let at = card.gpu();
+        let card = card.buffer();
         let zeros = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
-        // SAFETY: an open list; the buffer is the list's own and in the
-        // common state at the start of every recording.
+        // SAFETY: an open list; the buffer is the list's own, or shared with
+        // lists that each leave it common, and in the common state at the
+        // start of every recording.
         unsafe {
             crate::barstat::rb(&self.list, &[transition(
                 card,
@@ -11325,8 +11338,26 @@ impl HostList {
     /// Before the list closes, if this recording charged the card's copy
     /// of the budget: its notes on mesh records go to the mapped words
     /// (read at the next submission), and it goes back to common.
+    ///
+    /// A packed one ([`pack`]) goes back to common with `VICTORY_CLOSE_LEAN`
+    /// too: the next list to use its shared buffer in the same submission
+    /// finds it there.
     fn card_budget_out(&self) {
-        if !self.deferred().budget_zeroed || close_lean() >= 1 {
+        if !self.deferred().budget_zeroed {
+            return;
+        }
+        if close_lean() >= 1 {
+            if let Some(Some(card @ pack::Small::Packed(_))) = self.card_budget.get() {
+                // SAFETY: an open list; the buffer was left for unordered
+                // access by this recording's zeroing.
+                unsafe {
+                    crate::barstat::rb(&self.list, &[transition(
+                        card.buffer(),
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    )]);
+                }
+            }
             return;
         }
         let (Some(Some(card)), Some(Some(budget))) =
@@ -11335,15 +11366,17 @@ impl HostList {
             return;
         };
         let (mapped, offset) = budget.place();
-        // SAFETY: an open list; both buffers are the list's own. The
-        // mapped one is promoted from common to the copy destination.
+        let (card, from) = (card.buffer(), card.offset());
+        // SAFETY: an open list; both buffers are the list's own (the card's
+        // copy, or the slot of it in a shared buffer). The mapped one is
+        // promoted from common to the copy destination.
         unsafe {
             crate::barstat::rb(&self.list, &[transition(
                 card,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, offset + 4, card, 4, 16);
+            self.list.CopyBufferRegion(mapped, offset + 4, card, from + 4, 16);
             crate::barstat::rb(&self.list, &[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
