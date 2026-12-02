@@ -134,9 +134,67 @@ fn what_isnt_translated_is_refused_by_name() {
         0,
     );
     assert_eq!(translate(&p).unwrap_err(), Refusal::Op(Op::SGetpcB64));
-    let mut w64 = cs(vec![0xBF81_0000], 0);
+    let mut w64 = cs(assemble(vec![vop(Op::VReadfirstlaneB32, ValuEnc::Vop1, 6, &[Operand::Vgpr(0)]), Item::I(sopp(Op::SEndpgm, 0))]), 0);
     w64.wave = Wave::W64;
-    assert_eq!(translate(&w64).unwrap_err(), Refusal::Wave64);
+    assert_eq!(translate(&w64).unwrap_err(), Refusal::CrossHalf(crate::ir::halves::Cross::Readfirstlane));
+    assert_eq!(translate(&w64).unwrap_err().to_string(), "a 64-lane program with readfirstlane across its halves");
+    let mut vccz = cs(
+        assemble(vec![
+            vop(Op::VCmpGtU32, ValuEnc::Vopc, 0, &[Operand::Int(16), Operand::Vgpr(0)]),
+            vop(Op::VMovB32, ValuEnc::Vop1, 1, &[Operand::Vccz]),
+            Item::I(sopp(Op::SEndpgm, 0)),
+        ]),
+        0,
+    );
+    vccz.wave = Wave::W64;
+    assert_eq!(translate(&vccz).unwrap_err(), Refusal::CrossHalf(crate::ir::halves::Cross::MaskTest));
+}
+
+/// A 64-lane program whose masks only steer its lanes runs as two 32-lane halves: compares and carries into register
+/// pairs, a 64-bit saveexec and restore, a select and a carry-in on the masks. A branch on EXEC, forward or back, lets
+/// the halves' scalar state part, so it is refused.
+#[test]
+fn a_64_lane_program_runs_as_two_halves() {
+    use Item::*;
+    use Op::*;
+    use Operand::*;
+    let body = |branch: Option<Item>| {
+        let mut items = vec![vop(VCmpGtU32, ValuEnc::Vopc, 0, &[Int(16), Vgpr(0)]), sop1(SAndSaveexecB64, Sgpr(6), VccLo)];
+        items.extend(branch);
+        items.extend([
+            vop(VAddCoU32, ValuEnc::Vop3, 1, &[Vgpr(0), Int(-1)]),
+            vop(VAddCoCiU32, ValuEnc::Vop3, 2, &[Vgpr(0), Int(0), Sgpr(8)]),
+            Label("skip"),
+            sop2(SOrB64, ExecLo, ExecLo, Sgpr(6)),
+            vop(VCndmaskB32, ValuEnc::Vop2, 4, &[Vgpr(1), Vgpr(2)]),
+            Item::I(sopp(SEndpgm, 0)),
+        ]);
+        let mut p = cs(assemble(items), 0);
+        p.wave = Wave::W64;
+        p
+    };
+    check("wave64-halves", &translate(&body(None)).unwrap());
+    let skip = body(Some(Branch(SCbranchExecz, "skip")));
+    assert_eq!(translate(&skip).unwrap_err(), Refusal::CrossHalf(crate::ir::halves::Cross::ExecSkip));
+    let code = assemble(vec![
+        sop1(SMovB64, ExecLo, Int(-1)),
+        Label("loop"),
+        vop(VCmpGtU32, ValuEnc::Vopc, 0, &[Int(16), Vgpr(0)]),
+        sop2(SAndn2B64, ExecLo, ExecLo, VccLo),
+        Branch(SCbranchExecnz, "loop"),
+        Item::I(sopp(SEndpgm, 0)),
+    ]);
+    let mut p = cs(code, 0);
+    p.wave = Wave::W64;
+    assert_eq!(translate(&p).unwrap_err(), Refusal::CrossHalf(crate::ir::halves::Cross::ExecLoop));
+}
+
+/// `v_nop` and its kind carry a hash in their fields, modifiers included; they translate to nothing.
+#[test]
+fn an_operand_free_operation_ignores_its_hashed_fields() {
+    let v = Valu { enc: Some(ValuEnc::Vop3), vdst: 0x55, opsel: 0b1010, abs: 3, neg: 5, clamp: true, ..Valu::default() };
+    let p = cs(assemble(vec![Item::I(inst(Op::VNop, Fields::Valu(v))), Item::I(sopp(Op::SEndpgm, 0))]), 0);
+    check("hashed-nop", &translate(&p).unwrap());
 }
 
 /// Every operation in every sample form of the decoder's tests, alone before `s_endpgm`: it is refused or translated,

@@ -7,6 +7,11 @@
 //! - EXEC is data: a vector instruction writes `exec & (1 << lane) ? result : old`. Control flow only ever branches on
 //!   scalar state, so the host's lanes never diverge and wave operations always see the whole wave.
 //! - A lane mask written by a vector instruction (a compare, a carry) is the ballot of its per-lane bit and EXEC.
+//! - A 64-lane program runs as two host waves of 32, one per half (the half is bit 5 of the flattened thread index, as
+//!   the host packs 32-lane waves). A lane mask stays a register pair; each half writes its ballot into its own slot
+//!   and zero into the other's, and reads its own slot. That is exact only while nothing reaches across the halves
+//!   ([`crate::ir::halves`]): any whole-mask test, an EXEC skip or loop included, lets the halves' scalar state part,
+//!   so a program with one is refused by name until a layout that keeps the whole wave in one host wave is in.
 //!
 //! What the host binds (the shader ABI, this far): the program's user SGPRs as the constant buffer `b0, space 0`, dword
 //! `i` for `s[i]`. Memory, LDS, images and exports are refused until their binding is in: [`Refusal`] names the first
@@ -25,14 +30,15 @@ use crate::container::{HwStage, NativeProgram, StageIo, Wave};
 use crate::dxil::entry::shape;
 use crate::dxil::{Attr, BinOp, BlockId, Builder, CastOp, Class, Const, Entry, Kind, Module, Pred, Resource, Type, TypeId, Value};
 use crate::ir::cfg::CfgError;
+use crate::ir::halves::{Cross, cross_half};
 use crate::ir::{Cond, Program, Term};
 use crate::isa::{Fields, Inst, Op, Operand};
 
 /// Why a program wasn't translated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Refusal {
-    /// 64-lane programs need the host's wave size to match, or cross-wave exchange; neither is in yet.
-    Wave64,
+    /// A 64-lane program with an operation that reaches across its halves.
+    CrossHalf(Cross),
     /// A hardware stage this translator doesn't take yet.
     Stage(HwStage),
     Cfg(CfgError),
@@ -45,7 +51,7 @@ pub enum Refusal {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Refusal::Wave64 => f.write_str("a 64-lane program"),
+            Refusal::CrossHalf(c) => write!(f, "a 64-lane program with {c} across its halves"),
             Refusal::Stage(s) => write!(f, "a {} program", s.label()),
             Refusal::Cfg(e) => write!(f, "control flow: {e}"),
             Refusal::Op(op) => write!(f, "{} isn't translated yet", op.name()),
@@ -68,11 +74,13 @@ pub struct Translated {
 const MODEL: u32 = 6;
 
 pub fn translate(native: &NativeProgram) -> Result<Translated> {
-    if native.wave != Wave::W32 {
-        return Err(Refusal::Wave64);
-    }
     let StageIo::Cs(io) = &native.io else { return Err(Refusal::Stage(native.stage)) };
     let program = Program::build(&native.code, native.stage, native.wave).map_err(Refusal::Cfg)?;
+    if native.wave == Wave::W64
+        && let Some(&c) = cross_half(&program).first()
+    {
+        return Err(Refusal::CrossHalf(c));
+    }
     let mut m = Module::new();
     let t = Types::new(&mut m);
     let user_sgprs = io.user_sgprs();
@@ -182,6 +190,8 @@ pub(crate) struct Ctx<'m, 'p> {
     user_data: Option<Value>,
     /// EXEC's bit for this lane, for the current instruction.
     active: Option<Value>,
+    /// On a 64-lane program, whether this host wave is the upper half.
+    half: Option<Value>,
     /// The instruction being translated, for refusals.
     pub op: Op,
     /// Whether a conversion between doubles and integers was written (one of the double extensions).
@@ -213,6 +223,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             lane_bit: undef,
             user_data: None,
             active: None,
+            half: None,
             op: Op::SNop,
             double_ext: false,
         }
@@ -227,11 +238,18 @@ impl<'m, 'p> Ctx<'m, 'p> {
         self.lane = self.op_call("dx.op.waveGetLaneIndex", 111, self.t.i32, &[], RO, &[]);
         let one = self.i32(1);
         self.lane_bit = self.b.bin(BinOp::Shl, one, self.lane);
+        if self.program.wave == Wave::W64 {
+            let flat = self.op_call("dx.op.flattenedThreadIdInGroup.i32", 96, self.t.i32, &[], RN, &[]);
+            let k = self.i32(32);
+            let bit = self.b.bin(BinOp::And, flat, k);
+            let zero = self.i32(0);
+            self.half = Some(self.b.cmp(Pred::INe, bit, zero));
+        }
         let all = self.b.module.i1(true);
         let exec = self.ballot(all);
-        self.set(EXEC, exec);
         let zero = self.i32(0);
         self.set(EXEC + 1, zero);
+        self.set_mask(EXEC, exec);
         let users = io.user_sgprs();
         if users > 0 {
             let handle = self.user_data_handle(user_data_bytes(users));
@@ -317,7 +335,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             }
             Cond::Vccz | Cond::Vccnz | Cond::Execz | Cond::Execnz => {
                 let slot = if matches!(cond, Cond::Vccz | Cond::Vccnz) { VCC } else { EXEC };
-                let v = self.get(slot);
+                let v = self.own_mask(slot);
                 let pred = if matches!(cond, Cond::Vccz | Cond::Execz) { Pred::IEq } else { Pred::INe };
                 self.b.cmp(pred, v, zero)
             }
@@ -386,6 +404,51 @@ impl<'m, 'p> Ctx<'m, 'p> {
         self.b.extract_value(r, 0)
     }
 
+    /// This host wave's 32 bits of the lane mask at `slot`.
+    pub fn own_mask(&mut self, slot: Slot) -> Value {
+        let lo = self.get(slot);
+        match self.half {
+            None => lo,
+            Some(h) => {
+                let hi = self.get(slot + 1);
+                self.b.select(h, hi, lo)
+            }
+        }
+    }
+
+    /// Writes this host wave's ballot as the lane mask at `slot`, the other half's bits zero.
+    fn set_mask(&mut self, slot: Slot, ballot: Value) {
+        let Some(h) = self.half else { return self.set(slot, ballot) };
+        let zero = self.i32(0);
+        let lo = self.b.select(h, zero, ballot);
+        let hi = self.b.select(h, ballot, zero);
+        self.set(slot, lo);
+        self.set(slot + 1, hi);
+    }
+
+    /// A lane-mask source: this host wave's 32 bits of it.
+    pub fn mask_src(&mut self, o: Operand) -> Result<Value> {
+        if let Some(slot) = self.slot_of(o) {
+            return Ok(self.own_mask(slot));
+        }
+        let Some(h) = self.half else { return self.src(o) };
+        let v = self.src64(o, true)?;
+        let (lo, hi) = self.split(v);
+        Ok(self.b.select(h, hi, lo))
+    }
+
+    /// A lane-mask destination: this host wave's ballot.
+    pub fn mask_dst(&mut self, o: Operand, ballot: Value) -> Result<()> {
+        match o {
+            Operand::Null => Ok(()),
+            _ => {
+                let slot = self.slot_of(o).ok_or(Refusal::Form(self.op, "a special destination"))?;
+                self.set_mask(slot, ballot);
+                Ok(())
+            }
+        }
+    }
+
     pub fn lane(&self) -> Value {
         self.lane
     }
@@ -399,7 +462,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
         if let Some(a) = self.active {
             return a;
         }
-        let exec = self.get(EXEC);
+        let exec = self.own_mask(EXEC);
         let bit = self.b.bin(BinOp::And, exec, self.lane_bit);
         let zero = self.i32(0);
         let a = self.b.cmp(Pred::INe, bit, zero);
@@ -469,7 +532,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 self.zext(scc, self.t.i32)
             }
             Operand::Vccz | Operand::Execz => {
-                let v = self.get(if o == Operand::Vccz { VCC } else { EXEC });
+                let v = self.own_mask(if o == Operand::Vccz { VCC } else { EXEC });
                 let zero = self.i32(0);
                 let z = self.b.cmp(Pred::IEq, v, zero);
                 self.zext(z, self.t.i32)

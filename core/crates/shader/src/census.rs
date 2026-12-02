@@ -366,7 +366,7 @@ mod tests {
         assert_eq!(census.undecoded.get("encoding 0x30"), Some(&(1, 1)));
         assert_eq!(census.in_blocks, 1);
         assert_eq!(census.cfg_failed.get("undecoded encoding 0x30, after an undecoded word, quarter 1"), Some(&1));
-        assert_eq!((census.translated, census.refused.get("a 64-lane program")), (0, Some(&2)));
+        assert_eq!((census.translated, census.refused.values().sum::<u64>()), (1, 1));
         let text = census.to_string();
         assert!(
             text.contains("operations 1 (instructions, programs, and whether the translator takes it alone): 1 translated, 1 of 1"),

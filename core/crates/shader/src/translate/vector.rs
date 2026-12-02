@@ -10,6 +10,10 @@ use crate::dxil::{BinOp, CastOp, Pred, Value};
 use crate::isa::{Op, Operand, Valu, ValuEnc};
 
 pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
+    if matches!(op, Op::VNop | Op::VPipeflush | Op::VClrexcp) {
+        // The console's compiler stores a hash in their fields; they do nothing.
+        return Ok(());
+    }
     if v.dpp.is_some() {
         return Err(Refusal::Form(op, "DPP"));
     }
@@ -66,6 +70,15 @@ fn int(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
     cx.src(o)
 }
 
+/// A lane-mask source: this host wave's 32 bits of it.
+fn mask(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
+    if ((v.abs | v.neg) >> i) & 1 != 0 {
+        return Err(Refusal::Form(cx.op, "float modifiers on a lane mask"));
+    }
+    let o = source(cx, v, i)?;
+    cx.mask_src(o)
+}
+
 fn f(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
     let x = raw(cx, v, i)?;
     Ok(cx.bitcast(x, cx.t.f32))
@@ -116,7 +129,7 @@ fn mask_out(cx: &mut Ctx<'_, '_>, dst: Option<Operand>, bit: Value) -> Result<()
     let bit = cx.b.bin(BinOp::And, bit, active);
     let m = cx.ballot(bit);
     match dst {
-        Some(d) => cx.dst(d, m),
+        Some(d) => cx.mask_dst(d, m),
         None => Err(Refusal::Form(cx.op, "a missing mask destination")),
     }
 }
@@ -401,7 +414,7 @@ fn float(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<bool> {
         "v_div_fmas_f32" => {
             let (a, b, c) = (f(cx, v, 0)?, f(cx, v, 1)?, f(cx, v, 2)?);
             // VCC set in this lane: the quotient was scaled; undo it by c's exponent.
-            let vcc = cx.get(super::VCC);
+            let vcc = cx.own_mask(super::VCC);
             let flag = lane_of(cx, vcc);
             let t = fmad(cx, a, b, c);
             let ci = ibits(cx, c);
@@ -850,7 +863,7 @@ fn lanes(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<bool> {
         "v_nop" | "v_pipeflush" | "v_clrexcp" => {}
         "v_cndmask_b32" => {
             let (a, b) = (raw(cx, v, 0)?, raw(cx, v, 1)?);
-            let m = int(cx, v, 2)?;
+            let m = mask(cx, v, 2)?;
             let bit = lane_of(cx, m);
             let r = cx.b.select(bit, b, a);
             iout(cx, v, r)?;
@@ -866,7 +879,7 @@ fn lanes(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<bool> {
             let op = if add { BinOp::Add } else { BinOp::Sub };
             let mut t = cx.b.bin(op, wa, wb);
             if name.contains("_ci_") {
-                let m = int(cx, v, 2)?;
+                let m = mask(cx, v, 2)?;
                 let bit = lane_of(cx, m);
                 let c = cx.zext(bit, i64_ty);
                 t = cx.b.bin(op, t, c);

@@ -328,6 +328,19 @@ fn sop1(cx: &mut Ctx<'_, '_>, name: &str, sdst: Operand, src0: Operand) -> Resul
         let written = if stem.ends_with("_saveexec_b32") { exec } else { new };
         return cx.dst(sdst, written);
     }
+    if let Some(op) = stem.strip_suffix("_saveexec_b64").or_else(|| stem.strip_suffix("_wrexec_b64")) {
+        let s = cx.src64(src0, false)?;
+        let (lo, hi) = (cx.get(EXEC), cx.get(EXEC + 1));
+        let exec = cx.join(lo, hi);
+        let new = logic(cx, op, s, exec).ok_or(Refusal::Op(cx.op))?;
+        let (lo, hi) = cx.split(new);
+        cx.set(EXEC, lo);
+        cx.set(EXEC + 1, hi);
+        let scc = ne0(cx, new);
+        cx.set(SCC, scc);
+        let written = if stem.ends_with("_saveexec_b64") { exec } else { new };
+        return cx.dst64(sdst, written);
+    }
     if stem.ends_with("_b64") && !stem.starts_with("bcnt") && !stem.starts_with("ff") && !stem.starts_with("flbit") {
         return sop1_64(cx, stem, sdst, src0);
     }
