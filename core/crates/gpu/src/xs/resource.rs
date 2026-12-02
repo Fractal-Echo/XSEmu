@@ -242,7 +242,8 @@ impl Resource {
             let chunk = device.inner.chunks.open(gpu, address)?;
             let into = address - chunk.base;
             let offset = into % PAGE64K;
-            let wide = D3D12_RESOURCE_DESC { Width: host_desc.Width + offset, ..host_desc };
+            let wide =
+                D3D12_RESOURCE_DESC { Width: host_desc.Width + offset, Flags: host_desc.Flags | cross_adapter(&chunk.heap), ..host_desc };
             let host = placed(gpu, &chunk.heap, into - offset, &wide, host_state)?;
             let mut r = Self::make(device, host, desc, address, true, heap, D3D12_HEAP_FLAG_NONE, Backing::Title { _chunk: chunk }, None);
             r.offset = offset;
@@ -314,6 +315,14 @@ impl Drop for Resource {
             self.device.inner.views.free(v);
         }
     }
+}
+
+/// A heap opened on title memory is a cross-adapter heap, and the host places only cross-adapter
+/// resources in one.
+fn cross_adapter(heap: &ID3D12Heap) -> D3D12_RESOURCE_FLAGS {
+    // SAFETY: a valid heap.
+    let flags = unsafe { heap.GetDesc() }.Flags;
+    if flags.contains(D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER) { D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER } else { D3D12_RESOURCE_FLAG_NONE }
 }
 
 fn placed(
