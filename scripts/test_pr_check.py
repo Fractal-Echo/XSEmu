@@ -3,7 +3,6 @@ import sys, unittest
 from pr_check import HEAD_BYTES, check, head_of, looks_binary, read_head
 
 
-HEAD = "1234567890abcdef"
 BODY = "**Tested**\nSynthetic fixtures\n**Not tested**\nRetail titles\n**AI use**\nNone\n"
 
 
@@ -16,22 +15,14 @@ def no_patch(path, binary, size=10):
     return (path, "added", True, lambda: size, lambda: binary)
 
 
-class TestOnlyApprovalTests(unittest.TestCase):
-    def test_runtime_path_requires_smoke_until_approved(self):
-        files = [changed("crates/xcl/src/hle/d3d12x/vram.rs")]
-        problems = check(BODY, HEAD, files, lambda _: False)
-        self.assertEqual(2, len(problems))
-        self.assertTrue(all("Regression run" in problem for problem in problems))
-        self.assertEqual([], check(BODY, HEAD, files, lambda _: False, test_only=True))
-
-    def test_approval_keeps_description_and_asset_checks(self):
+class DescriptionTests(unittest.TestCase):
+    def test_sections_and_asset_checks(self):
         files = [
-            changed("crates/xcl/src/hle/d3d12x/vram.rs"),
             changed("assets/content.rpf"),
             changed("notes/attachment.txt", binary=True),
         ]
         body = "**Tested**\nSynthetic fixtures\n**AI use**\nQwen\n"
-        problems = check(body, HEAD, files, lambda _: False, test_only=True)
+        problems = check(body, files)
         self.assertEqual(3, len(problems))
         for reason in ("Not tested", "content.rpf", "attachment.txt"):
             self.assertTrue(any(reason in problem for problem in problems), problems)
@@ -39,11 +30,11 @@ class TestOnlyApprovalTests(unittest.TestCase):
     def test_model_name_in_ai_use_is_accepted(self):
         body = ("**Tested**\nSynthetic fixtures\n**Not tested**\nRetail titles\n"
                 "**AI use**\nDeepSeek V4.1 Flash wrote the code; Qwen 32B wrote the tests\n")
-        self.assertEqual([], check(body, HEAD, [], lambda _: False))
+        self.assertEqual([], check(body, []))
 
-    def test_test_paths_do_not_need_approval(self):
-        files = [changed("crates/xcl/tests/integration.rs"), changed("crates/xcl/src/gpu/recomp/tests.rs")]
-        self.assertEqual([], check(BODY, HEAD, files, lambda _: False))
+    def test_removed_files_are_not_checked(self):
+        files = [("crates/xcl/src/main.rs", "removed", True, lambda: 1 << 30, lambda: True)]
+        self.assertEqual([], check(BODY, files))
 
 
 class NoPatchTests(unittest.TestCase):
@@ -52,17 +43,17 @@ class NoPatchTests(unittest.TestCase):
 
     def test_a_large_text_file_without_a_patch_is_not_binary(self):
         files = [no_patch("core/crates/victory-gpu/src/host.rs", binary=False, size=3_000_000)]
-        self.assertEqual([], check(BODY, HEAD, files, lambda _: False))
+        self.assertEqual([], check(BODY, files))
 
     def test_a_file_without_a_patch_whose_head_is_binary_is_refused(self):
         files = [no_patch("core/crates/victory-formats/src/tables.bin", binary=True, size=77982)]
-        problems = check(BODY, HEAD, files, lambda _: False)
+        problems = check(BODY, files)
         self.assertEqual(1, len(problems))
         self.assertIn("tables.bin", problems[0])
 
     def test_a_game_data_name_is_refused_whether_or_not_it_has_a_patch(self):
         files = [no_patch("game/content.rpf", binary=False, size=10)]
-        problems = check(BODY, HEAD, files, lambda _: False)
+        problems = check(BODY, files)
         self.assertEqual(1, len(problems))
         self.assertIn("game data", problems[0])
 
@@ -74,13 +65,13 @@ class NoPatchTests(unittest.TestCase):
             return False
 
         files = [("launcher/src/core/Runner.cpp", "modified", False, lambda: 10, probe)]
-        self.assertEqual([], check(BODY, HEAD, files, lambda _: False))
+        self.assertEqual([], check(BODY, files))
         self.assertEqual([], asked)
 
     def test_a_file_that_cannot_be_read_is_not_passed(self):
         # a rate limit or a network failure must not turn a binary into a pass
         files = [("assets/logo.png", "added", True, lambda: 4096, lambda: None)]
-        problems = check(BODY, HEAD, files, lambda _: False)
+        problems = check(BODY, files)
         self.assertEqual(1, len(problems))
         self.assertIn("logo.png", problems[0])
         self.assertIn("could not be read", problems[0])
@@ -95,7 +86,7 @@ class NoPatchTests(unittest.TestCase):
             ("appxmanifest.xml", "added", True, lambda: 10, refuse_to_be_read),
             ("assets/texture.dll", "added", True, lambda: 10, refuse_to_be_read),
         ]
-        problems = check(BODY, HEAD, files, lambda _: False)
+        problems = check(BODY, files)
         self.assertEqual(3, len(problems))
 
     def test_an_error_body_is_not_the_file(self):

@@ -2,7 +2,6 @@ target*/
 
 # Game data never goes into the repository (CONTRIBUTING.md, "Licence and provenance"): game
 # packages and archives, console executables and libraries, video, audio banks, textures, dumps.
-# XCL's own synthetic test data lives in tests/data/ and is listed explicitly below.
 *.rpf
 *.xvd
 *.xvc
@@ -34,9 +33,8 @@ target*/
 MicrosoftGame.config
 appxmanifest.xml
 resources.pri
-!tests/data/testgame/MicrosoftGame.config
 
-# XCL's run output (logs, reports, frame dumps, shader dumps)
+# Run output (logs, reports, frame dumps, shader dumps)
 *.log
 gpu.csv
 report.json
@@ -47,7 +45,6 @@ report.prev.json
 /cache/
 /dumps/
 /frames/
-bcpack-tables.bin
 
 # Local archives, patch backups, and environment files
 *.gz
@@ -56,16 +53,9 @@ bcpack-tables.bin
 *.rej
 .env
 .env.*
-/depth-uav-probe/agility/
-/depth-uav-probe/retail/
-/depth-uav-probe/warp/
-/depth-uav-warp/
 /debugger-python/
 *.obj
 
 # Python bytecode of the scripts
 __pycache__/
 
-# The imported XSEmu Core's compiled-in BCPack format tables: fetched by
-# scripts/fetch-core-assets.py, never committed (CONTRIBUTING.md: no binaries outside tests/data/).
-core/crates/victory-formats/src/bcpack-tables.bin
