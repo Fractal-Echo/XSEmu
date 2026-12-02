@@ -7,15 +7,14 @@
 //! - EXEC is data: a vector instruction writes `exec & (1 << lane) ? result : old`. Control flow only ever branches on
 //!   scalar state, so the host's lanes never diverge and wave operations always see the whole wave.
 //! - A lane mask written by a vector instruction (a compare, a carry) is the ballot of its per-lane bit and EXEC.
-//! - A 64-lane program takes one of two layouts ([`Layout`], chosen in [`layout`]). One whose only operations across
-//!   its halves ([`crate::ir::halves`]) are EXEC skips and loops runs as two host waves of 32, one per half (bit 5 of
-//!   the flattened thread index, as the host packs 32-lane waves): a lane mask stays a register pair, each half writes
-//!   its ballot into its own slot and zero into the other's and reads only its own slot; a forward `s_cbranch_execz`
-//!   is never taken (the console's compiler only skips code that does nothing while EXEC is empty, so a half runs it
-//!   with its own EXEC empty, as the console runs it while only the other half is active), and a backward
-//!   `s_cbranch_execnz` loop runs per half. Any other runs as pairs: each host thread runs two console lanes, `l` and
-//!   `l + 32` of one console wave, every vector instruction twice, so a lane mask is two exact ballots and lane reads,
-//!   first-lane reads and `v_mbcnt` see the whole console wave in one host wave.
+//! - A 64-lane program takes one of two layouts ([`Layout`], chosen in [`layout`]). One with nothing reaching across
+//!   its halves ([`crate::ir::halves`]) runs as two host waves of 32, one per half (bit 5 of the flattened thread
+//!   index, as the host packs 32-lane waves): a lane mask stays a register pair, each half writes its ballot into its
+//!   own slot and zero into the other's and reads only its own slot. Any other runs as pairs: each host thread runs two
+//!   console lanes, `l` and `l + 32` of one console wave, every vector instruction twice, so a lane mask is two exact
+//!   ballots, branches test the whole wave and lane reads, first-lane reads and `v_mbcnt` see it in one host wave.
+//!   (Halves would let the scalar state of the two host waves part at any whole-mask test, EXEC skips and loops
+//!   included.)
 //!
 //! What the host binds (the shader ABI, this far): the program's user SGPRs as the constant buffer `b0, space 0`, dword
 //! `i` for `s[i]`. Memory, LDS, images and exports are refused until their binding is in: [`Refusal`] names the first
@@ -34,7 +33,7 @@ use crate::container::{HwStage, NativeProgram, StageIo, Wave};
 use crate::dxil::entry::shape;
 use crate::dxil::{Attr, BinOp, BlockId, Builder, CastOp, Class, Const, Entry, Kind, Module, Pred, Resource, Type, TypeId, Value};
 use crate::ir::cfg::CfgError;
-use crate::ir::halves::{Cross, cross_half, exec_branch};
+use crate::ir::halves::cross_half;
 use crate::ir::{Cond, Program, Term};
 use crate::isa::{Fields, Inst, Op, Operand};
 
@@ -118,13 +117,13 @@ pub enum Layout {
     Pairs,
 }
 
-/// The layout a program runs in: halves when nothing but EXEC skips and loops reaches across its halves (the cheaper
-/// one, at one console lane per host thread), else pairs.
+/// The layout a program runs in: halves when nothing reaches across its halves (the cheaper one, at one console lane
+/// per host thread), else pairs.
 pub fn layout(program: &Program) -> Layout {
     if program.wave == Wave::W32 {
         return Layout::Wave32;
     }
-    if cross_half(program).iter().all(|c| matches!(c, Cross::ExecSkip | Cross::ExecLoop)) { Layout::Halves } else { Layout::Pairs }
+    if cross_half(program).is_empty() { Layout::Halves } else { Layout::Pairs }
 }
 
 fn user_data_bytes(user_sgprs: u8) -> u32 {
@@ -381,8 +380,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
         match block.term {
             Term::Jump(to) => self.b.br(self.first[to as usize]),
             Term::Branch { cond, taken, next } => {
-                let skip = self.layout == Layout::Halves && exec_branch(program, i as u32) == Some(Cross::ExecSkip);
-                let c = if skip { self.b.module.i1(false) } else { self.cond(cond) };
+                let c = self.cond(cond);
                 self.b.cond_br(c, self.first[taken as usize], self.first[next as usize]);
             }
             Term::End => self.b.ret(None),
@@ -500,8 +498,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
         }
     }
 
-    /// The mask a branch or a VCCZ/EXECZ source tests for being empty: the whole console wave's in pairs, the half's
-    /// own in halves (its other slot holds whatever a 64-bit scalar write left).
+    /// The mask a branch or a VCCZ/EXECZ source tests for being empty: the whole console wave's in pairs.
     fn tested_mask(&mut self, slot: Slot) -> Value {
         if self.layout != Layout::Pairs {
             return self.own_mask(slot);

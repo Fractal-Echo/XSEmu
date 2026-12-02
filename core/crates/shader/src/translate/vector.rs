@@ -920,11 +920,15 @@ fn lanes(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<bool> {
             let r = if cx.layout() == Layout::Pairs {
                 let (x0, x1) = (cx.with_sub(0, |cx| int(cx, v, 0))?, cx.with_sub(1, |cx| int(cx, v, 0))?);
                 let (e0, e1) = (cx.get(EXEC), cx.get(EXEC + 1));
+                // The upper half's first lane only when the lower half has none and it has one; an empty EXEC reads
+                // console lane 0, as the hardware does.
                 let zero = cx.i32(0);
-                let low = cx.b.cmp(Pred::INe, e0, zero);
+                let none_low = cx.b.cmp(Pred::IEq, e0, zero);
+                let some_high = cx.b.cmp(Pred::INe, e1, zero);
+                let high = cx.b.bin(BinOp::And, none_low, some_high);
                 let (f0, f1) = (first_lane(cx, e0), first_lane(cx, e1));
                 let (r0, r1) = (read_lane(cx, x0, f0), read_lane(cx, x1, f1));
-                cx.b.select(low, r0, r1)
+                cx.b.select(high, r1, r0)
             } else {
                 let x = int(cx, v, 0)?;
                 let exec = cx.get(EXEC);
