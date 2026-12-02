@@ -154,7 +154,10 @@ unsafe extern "system" fn pc_stop(_: *const Pc, _: u64) {
 }
 
 unsafe extern "system" fn pc_unregister(_: *const Pc, token: u64, _: u64) -> bool {
-    PC_CALLS.fetch_add(1, Ordering::SeqCst);
+    // Counted for the forwarding test only: the early-unregister test runs beside it.
+    if token != EARLY_TOKEN {
+        PC_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
     token == PC_TOKEN || token == EARLY_TOKEN
 }
 
