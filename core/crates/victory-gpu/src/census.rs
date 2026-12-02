@@ -40,12 +40,27 @@ const NAMED: usize = 14;
 /// The longest class name kept.
 const CLASS_CHARS: usize = 72;
 
-/// Whether the census is on (`VICTORY_MEMORY_CENSUS=1`). With `VICTORY_AB`
-/// naming it (diagnostics builds), objects named while it was off are not
-/// counted.
+/// Whether the census reports now (`VICTORY_MEMORY_CENSUS=1`; with
+/// `VICTORY_AB` naming it, diagnostics builds, by phase).
 #[cfg(windows)]
 pub fn on() -> bool {
     crate::asked_for!("VICTORY_MEMORY_CENSUS")
+}
+
+/// Whether the census keeps its books, for the whole run: whenever it may
+/// report ([`on`]), whatever the phase. Objects, ranges and sections are
+/// counted from their start to their end, so the books may not follow a
+/// phase.
+#[cfg(windows)]
+pub fn recording() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(any(feature = "diagnostics", feature = "ab"))]
+        if crate::ab::bit("VICTORY_MEMORY_CENSUS").is_some() {
+            return true;
+        }
+        std::env::var("VICTORY_MEMORY_CENSUS").is_ok_and(|v| v.trim() == "1")
+    })
 }
 
 /// Where an object's memory lies.
@@ -439,7 +454,7 @@ mod live {
     /// With the census on: the title reserved (`made`) `len` bytes at `at`
     /// for a heap, or released the reservation at `at`.
     pub fn title_range(at: usize, len: usize, made: bool) {
-        match (on() && at != 0, made) {
+        match (recording() && at != 0, made) {
             (false, _) => {}
             (true, true) => {
                 own(at, len, Owner::TitleHeap);
@@ -451,7 +466,7 @@ mod live {
     /// With the census on: a view of a section of the title's pages, `len`
     /// bytes at host address `at`, was mapped (`made`) or unmapped.
     pub fn title_view(at: usize, len: usize, made: bool) {
-        match (on() && at != 0, made) {
+        match (recording() && at != 0, made) {
             (false, _) => {}
             (true, true) => {
                 own(at, len, Owner::TitleView);
@@ -463,7 +478,7 @@ mod live {
     /// Marks a resource placed in a heap of our pools (`crate::pool`), whose
     /// bytes the pool's blocks hold: named, it counts as placed.
     pub(crate) fn placed(r: &ID3D12Resource) {
-        if on() {
+        if recording() {
             // SAFETY: one byte of ours, copied by the runtime.
             let _ = unsafe { r.SetPrivateData(&GUID_PLACED, 1, Some((&1u8 as *const u8).cast())) };
         }
@@ -476,7 +491,7 @@ mod live {
     /// With the census on: a section of the title's physical pages was made
     /// (`made`), or went with `committed` bytes of it committed.
     pub fn title_section(made: bool, committed: u64) {
-        if !on() {
+        if !recording() {
             return;
         }
         if made {
@@ -490,7 +505,7 @@ mod live {
     /// With the census on: `bytes` more of a section of the title's pages
     /// were committed.
     pub fn title_pages(bytes: u64) {
-        if on() && bytes > 0 {
+        if recording() && bytes > 0 {
             SECTIONS[1].fetch_add(bytes, Relaxed);
         }
     }

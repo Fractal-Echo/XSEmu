@@ -279,7 +279,7 @@ fn on() -> bool {
 /// not doubled.
 pub(crate) fn line() {
     static WALKING: AtomicBool = AtomicBool::new(false);
-    if !(on() || crate::census::on()) || WALKING.swap(true, Relaxed) {
+    if !(on() || crate::census::recording()) || WALKING.swap(true, Relaxed) {
         return;
     }
     let started = std::thread::Builder::new().name("victory-process-memory".into()).spawn(|| {

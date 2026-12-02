@@ -2835,7 +2835,7 @@ fn gpu_times() -> bool {
 /// the frame recorder (`VICTORY_RECORD`).
 pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
     // (`VICTORY_MEMORY_CENSUS=1`: counted by its name until it goes.)
-    if crate::census::on() {
+    if crate::census::recording() {
         let text = text();
         crate::census::named(object, &text);
         return name_with(object, move || text);
