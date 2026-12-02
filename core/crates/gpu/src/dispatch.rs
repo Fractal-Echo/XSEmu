@@ -34,7 +34,8 @@ use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory4, IDXGIFactory6,
+    CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1,
+    IDXGIFactory4, IDXGIFactory6,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::CreateEventW;
@@ -98,7 +99,7 @@ pub fn warp() -> Result<&'static Warp, String> {
     .map_err(Clone::clone)
 }
 
-/// The process's runner on the first high-performance hardware adapter, for measuring: an error when it can't run
+/// The process's runner on the first adapter by high-performance preference that isn't a software one, for measuring: an error when it can't run
 /// shader model 6.6 with 32-lane waves or there's no validator.
 pub fn hardware() -> Result<&'static Warp, String> {
     static HARDWARE: OnceLock<Result<Warp, String>> = OnceLock::new();
@@ -128,9 +129,17 @@ impl Warp {
         let adapter: IDXGIAdapter1 = unsafe {
             if hardware {
                 let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| format!("DXGI: {e}"))?;
-                factory
-                    .EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
-                    .map_err(|e| format!("no hardware adapter: {e}"))?
+                let mut index = 0;
+                loop {
+                    let adapter: IDXGIAdapter1 = factory
+                        .EnumAdapterByGpuPreference(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+                        .map_err(|e| format!("no hardware adapter: {e}"))?;
+                    let software = adapter.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+                    if !software {
+                        break adapter;
+                    }
+                    index += 1;
+                }
             } else {
                 let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| format!("DXGI: {e}"))?;
                 factory.EnumWarpAdapter().map_err(|e| format!("no WARP adapter: {e}"))?
@@ -279,8 +288,13 @@ impl Warp {
         let directory_bytes = (directory.top.len() + entries.len() * 4) as u64 * 4;
         let out_len = (out_bytes.next_multiple_of(4).max(4)) as u64;
         let title_len = title.len() as u64;
+        let timestamp_bytes = 16 * u64::from(repeats);
         let _charges = [
-            charge(Owner::GpuStaging, Domain::Ram, cb_bytes + bindings_bytes + directory_bytes + 4 + out_len + 2 * title_len),
+            charge(
+                Owner::GpuStaging,
+                Domain::Ram,
+                cb_bytes + bindings_bytes + directory_bytes + 4 + out_len + 2 * title_len + timestamp_bytes,
+            ),
             charge(Owner::GpuBuffers, Domain::Vram, out_len + title_len),
         ];
         let constants = upload(device, as_bytes(user_data), cb_bytes)?;
@@ -376,7 +390,7 @@ impl Warp {
                 let mut heap: Option<ID3D12QueryHeap> = None;
                 device.CreateQueryHeap(&desc, &mut heap)?;
                 let heap = heap.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
-                let back = d3d::buffer(device, D3D12_HEAP_TYPE_READBACK, u64::from(timestamps) * 8, D3D12_RESOURCE_STATE_COPY_DEST)?;
+                let back = d3d::buffer(device, D3D12_HEAP_TYPE_READBACK, timestamp_bytes, D3D12_RESOURCE_STATE_COPY_DEST)?;
                 let barrier = D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                     Anonymous: D3D12_RESOURCE_BARRIER_0 {
