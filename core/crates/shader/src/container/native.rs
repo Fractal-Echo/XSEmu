@@ -56,7 +56,6 @@ const ABSENT: u64 = 0xDEAD_BEEF_DEAD_BEEF;
 const MAX_UNPACKED: u64 = 16 << 20;
 const RECORD: u64 = 0x54;
 const ENTRY: u64 = 20;
-const MAX_ENTRIES: u32 = 256;
 const MAX_SEMANTICS: u32 = 32;
 const RENDER_TARGETS: u64 = 8;
 const PATCH_VARIANTS: usize = 10;
@@ -480,9 +479,6 @@ fn record(payload: &[u8], stage: HwStage, start: u64) -> Result<NativeProgram> {
     }
     let table = |at, count_at| -> Result<Vec<[u8; ENTRY as usize]>> {
         let count = r32(count_at);
-        if count > MAX_ENTRIES {
-            return Err(Error::Malformed("implausible root table size"));
-        }
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -884,6 +880,18 @@ mod tests {
         assert_eq!(io.thread_id_vgprs(), 2);
         assert_eq!(io.lds_bytes(), 2048);
         assert!(!io.scratch());
+    }
+
+    #[test]
+    fn a_root_table_is_bounded_by_its_payload_not_by_a_count() {
+        let mut cs = Stage::new(HwStage::Cs, &[0xBF81_0000]);
+        cs.used = vec![[0u8; 20]; 1000];
+        let programs = fssm(&fssm_blob(&[cs])).unwrap();
+        assert_eq!(programs[0].used.len(), 1000);
+        let mut blob = fssm_blob(&[Stage::new(HwStage::Cs, &[0xBF81_0000])]);
+        let rec = blob.len() - RECORD as usize - stage_data().len();
+        blob[rec + 0x3C..rec + 0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(fssm(&blob).err(), Some(Error::Malformed("root table runs past its payload")));
     }
 
     #[test]

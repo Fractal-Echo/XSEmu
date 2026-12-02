@@ -336,6 +336,23 @@ fn known_words_decode_to_their_instructions() {
     assert_eq!(cmpx.encode(), vec![0xD498_0000, 0x0001_0300]);
 }
 
+/// The console's compiler stores a hash in the fields of operand-free operations: its src0 code still sets the length.
+#[test]
+fn an_operand_free_operation_takes_the_dword_its_src0_code_asks_for() {
+    for (src0, words) in [(0x01, 1), (0xFF, 2), (0xF9, 2), (0xFA, 2), (0xE9, 2), (0xEA, 2)] {
+        let nop = decode(&[0x7E00_0000 | (0x55 << 17) | src0, 0xFFFF_FFFF], 0).unwrap();
+        assert_eq!((nop.op, nop.words), (Op::VNop, words), "src0 {src0:#x}");
+        let Fields::Valu(v) = nop.fields else { panic!() };
+        assert_eq!((v.src, v.dpp, v.sdwa), ([None; 3], None, None), "src0 {src0:#x}");
+    }
+    let vop3 = decode(&[0xD580_0000, 0x0000_00FF, 0x1234_5678], 0).unwrap();
+    assert_eq!((vop3.op, vop3.words), (Op::VNop, 3));
+    let mut code = vec![0x7E00_00FF, 0xC000_0000];
+    code.extend(Inst { op: Op::SEndpgm, words: 1, fields: Fields::Sopp { simm16: 0 } }.encode());
+    let walked: Vec<(usize, bool)> = Decoder::new(&code).map(|(at, r)| (at, r.is_ok())).collect();
+    assert_eq!(walked, [(0, true), (2, true)]);
+}
+
 #[test]
 fn unknown_and_invalid_words_are_errors() {
     assert_eq!(decode(&[0xC000_0000], 0), Err(DecodeError::Encoding(0b11_0000)));
