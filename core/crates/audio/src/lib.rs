@@ -1,3 +1,5 @@
-//! XAudio2 and the console's audio processors, XMA and Opus decode, the host voice graph.
+//! Audio (Phase 7): the console's audio processors in software.
 //!
-//! Empty until Phase 7 of docs/core/ARCHITECTURE.md fills it.
+//! `xma`: XMA2, the console's hardware audio codec, decoded on the CPU.
+
+pub mod xma;
