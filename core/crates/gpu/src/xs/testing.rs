@@ -1275,6 +1275,16 @@ mod bindless {
 
     /// A slot the title first writes with zeros, which is what the mirror's copy starts as, is
     /// still mirrored: a zero S# is a sampler.
+    /// A shader-visible heap is below 4 GiB, where the console's 32-bit table addresses reach it.
+    #[test]
+    fn shader_visible_heaps_sit_below_4_gib() {
+        let Some(d) = title_device() else { return };
+        for kind in [0, 1, 4] {
+            let (_h, start) = heap(&d, kind, 4096, 1);
+            assert!(start + 4096 * 32 <= 1 << 32, "type {kind} at {start:#x}");
+        }
+    }
+
     #[test]
     fn a_fresh_slot_written_with_zeros_is_mirrored() {
         let Some(d) = title_device() else { return };

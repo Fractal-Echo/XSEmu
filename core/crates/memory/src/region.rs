@@ -6,8 +6,9 @@
 use std::ffi::c_void;
 
 use windows::Win32::System::Memory::{
-    GetWriteWatch, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
-    PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc, VirtualFree, VirtualProtect,
+    GetWriteWatch, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RELEASE, MEM_RESERVE,
+    MemExtendedParameterAddressRequirements, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS,
+    PAGE_READONLY, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualProtect,
 };
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
@@ -48,6 +49,26 @@ impl Region {
     /// As [`Region::reserve`], with the OS recording which pages get written; see [`Region::take_written`].
     pub fn reserve_watched(at: Option<u64>, len: usize, owner: Owner) -> std::io::Result<Region> {
         Self::reserve_as(at, len, owner, MEM_RESERVE | MEM_WRITE_WATCH)
+    }
+
+    /// Reserves `len` bytes wherever the OS picks below `highest` (the last byte's address), watched
+    /// for writes as [`Region::reserve_watched`] when `watched`.
+    pub fn reserve_below(highest: u64, len: usize, owner: Owner, watched: bool) -> std::io::Result<Region> {
+        let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: std::ptr::null_mut(),
+            HighestEndingAddress: highest as *mut c_void,
+            Alignment: 0,
+        };
+        let mut parameter = MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements.0 as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        let kind = if watched { MEM_RESERVE | MEM_WRITE_WATCH } else { MEM_RESERVE };
+        // SAFETY: a plain reservation in this process, with requirements that outlive the call.
+        let base = unsafe { VirtualAlloc2(None, None, len, kind, PAGE_NOACCESS.0, Some(&mut [parameter])) };
+        if base.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Region { base, len, committed: charge(owner, Domain::Ram, 0) })
     }
 
     fn reserve_as(at: Option<u64>, len: usize, owner: Owner, kind: VIRTUAL_ALLOCATION_TYPE) -> std::io::Result<Region> {
@@ -163,6 +184,16 @@ mod tests {
         let again = Region::reserve(Some(at), 0x10000, Owner::TitleImage).unwrap();
         assert_eq!(again.base(), at, "a released region's address can be reserved exactly");
         assert!(Region::reserve(Some(at), 0x10000, Owner::TitleImage).is_err(), "taken addresses are refused");
+    }
+
+    #[test]
+    fn a_region_reserved_below_an_address_ends_below_it() {
+        let mut r = Region::reserve_below(0xffff_ffff, 0x2_0000, Owner::TitleGraphics, true).unwrap();
+        assert!(r.base() + r.len() as u64 <= 1 << 32, "{:#x}", r.base());
+        r.commit(0, 0x2_0000, Protect::ReadWrite).unwrap();
+        let mut pages = Vec::new();
+        r.take_written(&mut pages).unwrap();
+        assert!(pages.is_empty());
     }
 
     #[test]
