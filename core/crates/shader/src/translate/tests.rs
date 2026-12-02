@@ -164,6 +164,14 @@ fn vector_memory_past_v255_is_refused() {
         let p = cs(assemble(vec![Item::I(inst(op, fields)), Item::I(sopp(Op::SEndpgm, 0))]), 0);
         assert_eq!(translate(&p).unwrap_err(), Refusal::Form(op, "VGPRs past v255"));
     }
+    let cmpswap = |data, glc| crate::isa::Flat { glc, data, ..flat(0, 255) };
+    let p = |f| cs(assemble(vec![Item::I(inst(Op::GlobalAtomicCmpswap, Fields::Flat(f))), Item::I(sopp(Op::SEndpgm, 0))]), 0);
+    assert!(translate(&p(cmpswap(2, true))).is_ok(), "a compare-swap returns one dword, which fits in v255");
+    assert_eq!(
+        translate(&p(cmpswap(255, true))).unwrap_err(),
+        Refusal::Form(Op::GlobalAtomicCmpswap, "VGPRs past v255"),
+        "its new and compare values take two"
+    );
 }
 
 /// A 64-lane program whose masks only steer its lanes runs as two 32-lane halves: compares and carries into register

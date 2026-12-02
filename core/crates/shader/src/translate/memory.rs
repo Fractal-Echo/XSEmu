@@ -73,12 +73,22 @@ enum Atomic {
 }
 
 impl Access {
-    /// The VGPRs its data takes, and its results.
-    fn vgprs(self) -> u32 {
+    /// The VGPRs its data takes.
+    fn data(self) -> u32 {
         match self {
-            Access::Load(n) | Access::Store(n) => n,
+            Access::Load(_) => 0,
+            Access::Store(n) => n,
             Access::Atomic(Atomic::CmpSwap) => 2,
             Access::Atomic(_) => 1,
+        }
+    }
+
+    /// The VGPRs its results take: an atomic returns one dword, and only with GLC.
+    fn results(self, glc: bool) -> u32 {
+        match self {
+            Access::Load(n) => n,
+            Access::Store(_) => 0,
+            Access::Atomic(_) => u32::from(glc),
         }
     }
 }
@@ -455,7 +465,7 @@ pub(super) fn buffer(cx: &mut Ctx<'_, '_>, op: Op, b: &Buf) -> Result<()> {
         return Err(Refusal::Form(op, "the data to LDS or TFE"));
     }
     vgprs(op, b.vaddr, u32::from(b.idxen) + u32::from(b.offen))?;
-    vgprs(op, b.vdata, access.vgprs())?;
+    vgprs(op, b.vdata, access.data().max(access.results(b.glc)))?;
     let at = BufferAt::new(cx, b)?;
     let active = cx.active();
     vector(cx, access, at.address, b.vdata, b.vdata, b.glc, |cx, i| {
@@ -473,8 +483,8 @@ pub(super) fn global(cx: &mut Ctx<'_, '_>, op: Op, f: &Flat) -> Result<()> {
         return Err(Refusal::Form(op, "the data to LDS"));
     }
     vgprs(op, f.addr, if f.saddr.is_some() { 1 } else { 2 })?;
-    vgprs(op, f.data, access.vgprs())?;
-    vgprs(op, f.vdst, access.vgprs())?;
+    vgprs(op, f.data, access.data())?;
+    vgprs(op, f.vdst, access.results(f.glc))?;
     let i64_ty = cx.i64_ty();
     let address = match f.saddr {
         Some(o) => {
