@@ -10,6 +10,8 @@
 mod bytes;
 mod census;
 mod imports;
+#[cfg(windows)]
+pub mod map;
 mod package;
 mod pe;
 mod reloc;

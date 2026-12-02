@@ -14,9 +14,10 @@ Usage:
       \\\\.\\pipe\\<name>.
   xsemu-core harness [--settings <file>] [--warp] [--overlay]
       The harness in a window of its own, with F3 toggling the overlay.
-  xsemu-core inspect <exe | game folder>
+  xsemu-core inspect [--map] <exe | game folder>
       What the loader makes of a title: its package (MicrosoftGame.config and the executable it
-      starts), sections, relocations, TLS, and every import it needs by module. Runs nothing.
+      starts), sections, relocations, TLS, and every import it needs by module. With --map the
+      image is mapped into this process as a title's would be. Runs nothing.
   xsemu-core warm-up [--full] [--progress-json]
       Nothing to build yet: reports an empty, complete warm-up.
   xsemu-core --version | --help
@@ -48,7 +49,7 @@ pub enum Command {
     Help,
     WarmUp { progress_json: bool },
     Run(RunOptions),
-    Inspect(PathBuf),
+    Inspect { path: PathBuf, map: bool },
 }
 
 pub fn parse(args: &[String]) -> Result<Command, String> {
@@ -58,7 +59,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "--help" | "-h" | "help" => Ok(Command::Help),
         "warm-up" => Ok(Command::WarmUp { progress_json: args.iter().any(|a| a == "--progress-json") }),
         "inspect" => match &args[1..] {
-            [path] if !path.starts_with("--") => Ok(Command::Inspect(PathBuf::from(path))),
+            [path] if !path.starts_with("--") => Ok(Command::Inspect { path: PathBuf::from(path), map: false }),
+            [flag, path] if flag == "--map" && !path.starts_with("--") => Ok(Command::Inspect { path: PathBuf::from(path), map: true }),
             _ => Err("inspect takes one executable or game folder".into()),
         },
         "run" | "harness" => {
@@ -122,7 +124,8 @@ mod tests {
         assert!(HELP.contains("--control-pipe") && HELP.contains("--progress-json"));
         assert_eq!(parse(&args(&["warm-up", "--progress-json"])), Ok(Command::WarmUp { progress_json: true }));
         assert_eq!(parse(&[]), Ok(Command::Help));
-        assert_eq!(parse(&args(&["inspect", "T.exe"])), Ok(Command::Inspect("T.exe".into())));
+        assert_eq!(parse(&args(&["inspect", "T.exe"])), Ok(Command::Inspect { path: "T.exe".into(), map: false }));
+        assert_eq!(parse(&args(&["inspect", "--map", "T"])), Ok(Command::Inspect { path: "T".into(), map: true }));
         assert!(parse(&args(&["inspect"])).is_err());
     }
 }

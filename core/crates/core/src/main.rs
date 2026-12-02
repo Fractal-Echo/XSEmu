@@ -59,7 +59,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::Run(opts)) => run(opts),
-        Ok(Command::Inspect(path)) => match inspect::run(&path) {
+        Ok(Command::Inspect { path, map }) => match inspect::run(&path, map) {
             Ok(report) => {
                 print!("{report}");
                 ExitCode::SUCCESS

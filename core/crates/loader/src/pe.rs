@@ -23,6 +23,7 @@ pub enum Error {
     ImageTooSmall { need: u32, have: usize },
     NotRelocatable,
     UnknownRelocation(u16),
+    Os(String),
 }
 
 impl fmt::Display for Error {
@@ -35,6 +36,7 @@ impl fmt::Display for Error {
             Error::ImageTooSmall { need, have } => write!(f, "the image needs 0x{need:x} bytes, the target has 0x{have:x}"),
             Error::NotRelocatable => f.write_str("the image has no relocations and can't move from its preferred base"),
             Error::UnknownRelocation(t) => write!(f, "relocation type {t} isn't one x64 images use"),
+            Error::Os(what) => f.write_str(what),
         }
     }
 }

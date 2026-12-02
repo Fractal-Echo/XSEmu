@@ -1,10 +1,17 @@
 [package]
 name = "xsemu-memory"
+description = "The console address space: reservations at fixed addresses, page protections, and (Phase 4) coherency classes, reader tracking and the VRAM budget."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+xsemu-telemetry.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_System_Memory"] }
 
 [lints]
 workspace = true

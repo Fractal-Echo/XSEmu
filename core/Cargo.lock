@@ -922,10 +922,19 @@ version = "0.1.0"
 [[package]]
 name = "xsemu-loader"
 version = "0.1.0"
+dependencies = [
+ "windows",
+ "xsemu-memory",
+ "xsemu-telemetry",
+]
 
 [[package]]
 name = "xsemu-memory"
 version = "0.1.0"
+dependencies = [
+ "windows",
+ "xsemu-telemetry",
+]
 
 [[package]]
 name = "xsemu-overlay"

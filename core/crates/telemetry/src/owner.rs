@@ -6,6 +6,7 @@
 pub enum Owner {
     TitleHeap,
     TitleGraphics,
+    TitleImage,
     GpuTextures,
     GpuTargets,
     GpuBuffers,
@@ -39,11 +40,12 @@ impl Domain {
 }
 
 impl Owner {
-    pub const COUNT: usize = 15;
+    pub const COUNT: usize = 16;
 
     pub const ALL: [Owner; Owner::COUNT] = [
         Owner::TitleHeap,
         Owner::TitleGraphics,
+        Owner::TitleImage,
         Owner::GpuTextures,
         Owner::GpuTargets,
         Owner::GpuBuffers,
@@ -63,6 +65,7 @@ impl Owner {
         match self {
             Owner::TitleHeap => "title.heap",
             Owner::TitleGraphics => "title.graphics",
+            Owner::TitleImage => "title.image",
             Owner::GpuTextures => "gpu.textures",
             Owner::GpuTargets => "gpu.targets",
             Owner::GpuBuffers => "gpu.buffers",
