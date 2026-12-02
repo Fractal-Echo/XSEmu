@@ -281,6 +281,7 @@ unsafe extern "system" fn execute_lists(p: This, count: u32, lists: *const *mut 
     if lists.is_null() {
         return;
     }
+    q.device.inner.sync_descriptors();
     // SAFETY: the title's array of `count` list pointers.
     let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
     let mut batches = Vec::with_capacity(lists.len());

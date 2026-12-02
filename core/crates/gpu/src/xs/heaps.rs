@@ -7,15 +7,15 @@
 //! only when the memory behind it appears or goes, never while work still reaching it is queued.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use xsemu_shader::binding::UavFormats;
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
-use super::bindless::{BLOCK_PAGES, Directory, Entry, NONE, Ranges, SamplerPool, TOP_ENTRIES, Table, Tables, UNRESOLVED};
+use super::bindless::{BLOCK_PAGES, Dependents, Directory, Entry, NONE, Ranges, SamplerPool, TOP_ENTRIES, Table, Tables, UNRESOLVED};
 use super::{mirror, translate};
 
 /// Fixed places in the host heap.
@@ -88,6 +88,7 @@ struct State {
     tables: Tables,
     samplers: Tables,
     directory: Directory,
+    dependents: Dependents,
 }
 
 /// The device's bindless heap and directory.
@@ -101,8 +102,8 @@ pub struct Bindless {
     pub sampler_heap: ID3D12DescriptorHeap,
     sampler_start: usize,
     sampler_stride: usize,
-    /// Whether the host writes each DXGI format through a typed UAV, as asked.
-    typed_uav: Mutex<HashMap<u32, bool>>,
+    /// The formats the host takes typed UAVs of and loads through them, for the binder and the shader translator.
+    pub uav_formats: UavFormats,
     state: Mutex<State>,
     top: Upload,
     blocks: Upload,
@@ -121,6 +122,29 @@ pub struct Bound {
     address: u64,
     bytes: u64,
     views: Vec<u32>,
+}
+
+/// The host device's answer, format by format, to whether it takes typed UAVs and loads through them.
+fn uav_formats(device: &ID3D12Device) -> UavFormats {
+    UavFormats::new(|format| {
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32),
+            ..Default::default()
+        };
+        // SAFETY: the feature's own structure and size.
+        let asked = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&mut support as *mut D3D12_FEATURE_DATA_FORMAT_SUPPORT).cast(),
+                size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+            )
+        };
+        let asked = asked.is_ok();
+        (
+            asked && support.Support1.contains(D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW),
+            asked && support.Support2.contains(D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD),
+        )
+    })
 }
 
 impl Bindless {
@@ -182,7 +206,7 @@ impl Bindless {
             sampler_heap,
             sampler_start,
             sampler_stride,
-            typed_uav: Mutex::new(HashMap::new()),
+            uav_formats: uav_formats(device),
             state: Mutex::new(State {
                 samplers_pool: SamplerPool::new(SAMPLERS),
                 ranges: {
@@ -194,6 +218,7 @@ impl Bindless {
                 tables: Tables::default(),
                 samplers: Tables::default(),
                 directory: Directory::new(BLOCKS),
+                dependents: Dependents::default(),
             }),
             _charges: [
                 charge(Owner::TitleGraphics, Domain::Ram, top_bytes + block_bytes + remap_bytes),
@@ -265,7 +290,20 @@ impl Bindless {
             }
         } else {
             s.ranges.free(t.base, count);
+            s.dependents.forget(start..start + t.bytes);
         }
+    }
+
+    /// A resource was made or released over `bytes` of title memory from `start`: the slots whose
+    /// descriptors name an address there are mirrored again at the next sync.
+    pub fn resource_changed(&self, start: u64, bytes: u64) {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        self.lock().dependents.changed(start, bytes);
+    }
+
+    /// The CBV/SRV/UAV slots to mirror again whatever their bytes, cleared.
+    pub fn take_stale(&self) -> Vec<u64> {
+        self.lock().dependents.take_stale()
     }
 
     /// The host index of the CBV/SRV/UAV descriptor at `address`, or `UNRESOLVED`.
@@ -389,25 +427,27 @@ impl Bindless {
     }
 
     /// Brings the host descriptors of the console CBV/SRV/UAV slot at `address` up to date with
-    /// its bytes: the read view at its index and the write twin `uav_offset` above. Nothing for an
-    /// address in no shader-visible heap.
-    ///
-    /// # Safety
-    /// `address` is a slot of a live console heap: 32 readable bytes.
-    pub unsafe fn mirror(&self, address: u64) {
+    /// `words`, its bytes: the read view at its index and the write twin `uav_offset` above.
+    /// Nothing for an address in no shader-visible heap.
+    pub fn mirror(&self, address: u64, words: &[u32; 8]) {
         let index = self.resolve(address);
         if index == UNRESOLVED {
             return;
         }
         let _scope = owner_scope(Owner::TitleGraphics);
-        // SAFETY: the caller's contract.
-        let words = unsafe { (address as *const [u32; 8]).read_unaligned() };
         let found = RefCell::new(None);
-        let twins = translate::slot(&words, |a, buffer| {
+        let looked = std::cell::Cell::new(false);
+        let twins = translate::slot(words, |a, buffer| {
+            looked.set(true);
+            // Before the lookup, so a resource made or released after it marks the slot stale.
+            self.lock().dependents.named(address, Some(a));
             let (target, host, writable) = super::resource::target_at(a, buffer)?;
             *found.borrow_mut() = Some((host, writable));
             Some(target)
         });
+        if !looked.get() {
+            self.lock().dependents.named(address, None);
+        }
         let found = found.into_inner();
         let host = found.as_ref().map(|(h, _)| h);
         let writable = found.as_ref().is_some_and(|&(_, w)| w) && mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f));
@@ -427,24 +467,19 @@ impl Bindless {
     }
 
     /// Points the remap entry of the console sampler slot at `address` at a host sampler made
-    /// from its bytes, sharing one per distinct S#. Nothing for an address in no shader-visible
-    /// sampler heap.
-    ///
-    /// # Safety
-    /// `address` is a slot of a live console sampler heap: 16 readable bytes.
-    pub unsafe fn mirror_sampler(&self, address: u64) {
+    /// from `words`, its bytes, sharing one per distinct S#. Nothing for an address in no
+    /// shader-visible sampler heap.
+    pub fn mirror_sampler(&self, address: u64, words: &[u32; 4]) {
         let index = self.resolve_sampler(address);
         if index == UNRESOLVED {
             return;
         }
         let _scope = owner_scope(Owner::TitleGraphics);
-        // SAFETY: the caller's contract.
-        let words = unsafe { (address as *const [u32; 4]).read_unaligned() };
-        let sampler = translate::sampler(&words);
+        let sampler = translate::sampler(words);
         let mut st = self.lock();
         let host = match sampler {
             Some(s) => {
-                let placed = st.samplers_pool.assign(index, words);
+                let placed = st.samplers_pool.assign(index, *words);
                 if placed.make {
                     let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.sampler_start + placed.index as usize * self.sampler_stride };
                     // SAFETY: a valid description; the handle is in our sampler heap.
@@ -462,24 +497,14 @@ impl Bindless {
         unsafe { self.remap.write(index as usize, host) };
     }
 
-    /// Whether the host writes `format` through typed UAVs, asked once per format.
+    #[cfg(test)]
+    pub fn target_of(&self, slot: u64) -> Option<u64> {
+        self.lock().dependents.target_of(slot)
+    }
+
+    /// Whether the host writes `format` through typed UAVs.
     pub fn typed_uav(&self, format: u32) -> bool {
-        let _scope = owner_scope(Owner::TitleGraphics);
-        *self.typed_uav.lock().unwrap_or_else(|e| e.into_inner()).entry(format).or_insert_with(|| {
-            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32),
-                ..Default::default()
-            };
-            // SAFETY: the feature's own structure and size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_FORMAT_SUPPORT,
-                    (&mut support as *mut D3D12_FEATURE_DATA_FORMAT_SUPPORT).cast(),
-                    size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
-                )
-            };
-            asked.is_ok() && support.Support1.contains(D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)
-        })
+        self.uav_formats.typed_uav(format)
     }
 
     /// The directory entry a shader would read for `address`.

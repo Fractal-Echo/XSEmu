@@ -9,17 +9,18 @@
 //! [`super::views`].
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
-use xsemu_memory::{Protect, Region};
+use xsemu_memory::{PAGE, Protect, Region};
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 use super::abi::Iface;
 use super::com::{Class, Com, ComPtr, Unknown};
 use super::device::{DESCRIPTOR_SIZES, Device};
+use super::heaps::Bindless;
 use super::resource::Resource;
 
 pub const RTV: u32 = 2;
@@ -222,10 +223,42 @@ fn depth_view(given: Option<D3D12_DEPTH_STENCIL_VIEW_DESC>, console: &D3D12_RESO
 #[repr(C)]
 pub struct DescriptorHeap {
     pub desc: D3D12_DESCRIPTOR_HEAP_DESC,
-    memory: Region,
+    memory: Arc<HeapMemory>,
     device: ComPtr<Device>,
-    /// Whether the heap has a range in the device's bindless heap.
-    mirrored: bool,
+}
+
+/// A heap's memory and, for a shader-visible CBV/SRV/UAV or sampler heap, the bytes its host
+/// mirror was last made from. Titles write descriptors inline, so the mirror follows the memory:
+/// the region is watched for writes, and [`HeapMemory::sync`] re-mirrors the slots that changed.
+pub struct HeapMemory {
+    region: Region,
+    /// The descriptors' bytes (the region is rounded up to 64 KiB).
+    bytes: usize,
+    stride: usize,
+    sampler: bool,
+    /// What the mirror was made from; none for a heap with no mirror.
+    seen: Option<Mutex<Seen>>,
+}
+
+/// A mirrored heap's bytes as its mirror last saw them, and which slots it has mirrored at all: a
+/// slot the title first writes with bytes that happen to be the starting zeros is still new.
+struct Seen {
+    bytes: Vec<u8>,
+    mirrored: Vec<u64>,
+}
+
+impl Seen {
+    fn new(bytes: usize, slots: usize) -> Seen {
+        Seen { bytes: vec![0; bytes], mirrored: vec![0; slots.div_ceil(64)] }
+    }
+
+    /// Marks slot `i` mirrored; whether it already was.
+    fn mark(&mut self, i: usize) -> bool {
+        let (word, bit) = (i / 64, 1u64 << (i % 64));
+        let was = self.mirrored[word] & bit != 0;
+        self.mirrored[word] |= bit;
+        was
+    }
 }
 
 /// Console heap types: CBV/SRV/UAV, sampler, and the unbounded sampler heap.
@@ -235,35 +268,115 @@ const UNBOUNDED_SAMPLER: i32 = 4;
 
 impl Drop for DescriptorHeap {
     fn drop(&mut self) {
-        if self.mirrored {
-            self.device.inner.bindless.remove_heap(self.memory.base(), self.desc.Type.0 != CBV_SRV_UAV);
+        if let Some(seen) = &self.memory.seen {
+            // Under the lock, so a sync in flight can't mirror into a range that's handed on.
+            let _seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+            self.device.inner.bindless.remove_heap(self.memory.region.base(), self.memory.sampler);
         }
     }
 }
 
 impl DescriptorHeap {
     pub fn new(device: ComPtr<Device>, desc: D3D12_DESCRIPTOR_HEAP_DESC) -> std::io::Result<DescriptorHeap> {
+        let _scope = owner_scope(Owner::TitleGraphics);
         let stride = DESCRIPTOR_SIZES.get(desc.Type.0 as usize).copied().unwrap_or(0) as usize;
         if stride == 0 || desc.NumDescriptors == 0 {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
-        let len = (stride * desc.NumDescriptors as usize).next_multiple_of(0x10000);
-        let mut memory = Region::reserve(None, len, Owner::TitleGraphics)?;
-        memory.commit(0, len, Protect::ReadWrite)?;
+        let bytes = stride * desc.NumDescriptors as usize;
+        let len = bytes.next_multiple_of(0x10000);
         let shader_visible = desc.Flags.0 & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 != 0;
         let mirrored = shader_visible && matches!(desc.Type.0, CBV_SRV_UAV | SAMPLER | UNBOUNDED_SAMPLER);
-        if mirrored {
-            let sampler = desc.Type.0 != CBV_SRV_UAV;
-            if device.inner.bindless.add_heap(memory.base(), desc.NumDescriptors, stride as u32, sampler).is_none() {
-                return Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory));
-            }
+        let mut region = if mirrored {
+            Region::reserve_watched(None, len, Owner::TitleGraphics)?
+        } else {
+            Region::reserve(None, len, Owner::TitleGraphics)?
+        };
+        region.commit(0, len, Protect::ReadWrite)?;
+        let sampler = desc.Type.0 != CBV_SRV_UAV;
+        if mirrored && device.inner.bindless.add_heap(region.base(), desc.NumDescriptors, stride as u32, sampler).is_none() {
+            return Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory));
         }
-        Ok(DescriptorHeap { desc, memory, device, mirrored })
+        let memory = Arc::new(HeapMemory {
+            region,
+            bytes,
+            stride,
+            sampler,
+            seen: mirrored.then(|| Mutex::new(Seen::new(bytes, desc.NumDescriptors as usize))),
+        });
+        if mirrored {
+            device.inner.mirrored_heaps.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&memory));
+        }
+        Ok(DescriptorHeap { desc, memory, device })
     }
 
     pub fn shader_visible(&self) -> bool {
         self.desc.Flags.0 & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 != 0
     }
+}
+
+impl HeapMemory {
+    /// Brings the host mirror up to date: the `stale` slots in this heap whatever their bytes, and
+    /// the slots the title changed since the last sync, found on the pages written since then and
+    /// compared with what the mirror was made from. Holding the heap's lock throughout, so the heap
+    /// can't go while it's synced.
+    pub fn sync(&self, bindless: &Bindless, stale: &[u64], pages: &mut Vec<u64>) {
+        let Some(seen) = &self.seen else { return };
+        let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        let base = self.region.base();
+        let slots = base..base + self.bytes as u64;
+        let first = stale.partition_point(|&a| a < slots.start);
+        for &address in stale[first..].iter().take_while(|&&a| a < slots.end) {
+            let start = (address - base) as usize;
+            if start.is_multiple_of(self.stride) {
+                let mut now = [0u8; 32];
+                let now = &mut now[..self.stride];
+                // SAFETY: a slot of this heap, read as below.
+                unsafe { std::ptr::copy_nonoverlapping(address as *const u8, now.as_mut_ptr(), now.len()) };
+                self.mirror(bindless, address, now);
+                seen.mark(start / self.stride);
+                seen.bytes[start..start + self.stride].copy_from_slice(now);
+            }
+        }
+        pages.clear();
+        if let Err(e) = self.region.take_written(pages) {
+            eprintln!("xsemu-core: d3d12_xs: a descriptor heap's written pages: {e}");
+            return;
+        }
+        let mut now = [0u8; PAGE];
+        for &page in pages.iter() {
+            let start = (page - base) as usize;
+            if start >= self.bytes {
+                continue;
+            }
+            let end = (start + PAGE).min(self.bytes);
+            let now = &mut now[..end - start];
+            // SAFETY: committed bytes of this heap. The title may be writing them as they're read;
+            // its write marks the page again, so the next sync reads it once more.
+            unsafe { std::ptr::copy_nonoverlapping(page as *const u8, now.as_mut_ptr(), now.len()) };
+            for offset in (0..now.len()).step_by(self.stride) {
+                let slot = &now[offset..offset + self.stride];
+                let fresh = !seen.mark((start + offset) / self.stride);
+                if fresh || slot != &seen.bytes[start + offset..start + offset + self.stride] {
+                    self.mirror(bindless, page + offset as u64, slot);
+                }
+            }
+            seen.bytes[start..end].copy_from_slice(now);
+        }
+    }
+
+    fn mirror(&self, bindless: &Bindless, address: u64, slot: &[u8]) {
+        if self.sampler {
+            bindless.mirror_sampler(address, &words(slot));
+        } else {
+            bindless.mirror(address, &words(slot));
+        }
+    }
+}
+
+/// A slot's bytes as the dwords of its descriptor.
+fn words<const N: usize>(slot: &[u8]) -> [u32; N] {
+    std::array::from_fn(|i| u32::from_le_bytes(slot[4 * i..4 * i + 4].try_into().unwrap()))
 }
 
 type This = *mut Com<DescriptorHeap>;
@@ -300,12 +413,12 @@ unsafe extern "system" fn get_desc(p: This, out: *mut D3D12_DESCRIPTOR_HEAP_DESC
 /// 8-byte struct returns, in RAX: the handle is the heap's address, for the CPU and (shader
 /// visible) the GPU alike.
 unsafe extern "system" fn cpu_start(p: This) -> u64 {
-    this(p).memory.base()
+    this(p).memory.region.base()
 }
 
 unsafe extern "system" fn gpu_start(p: This) -> u64 {
     let h = this(p);
-    if h.shader_visible() { h.memory.base() } else { 0 }
+    if h.shader_visible() { h.memory.region.base() } else { 0 }
 }
 
 /// The console's per-heap sampler border colour table: this heap has none, so samplers get the

@@ -1023,6 +1023,10 @@ dependencies = [
 [[package]]
 name = "xsemu-storage"
 version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
+ "xsemu-telemetry",
+]
 
 [[package]]
 name = "xsemu-telemetry"

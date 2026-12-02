@@ -3,16 +3,17 @@
 //! methods arrive with the classes they make.
 
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use xsemu_memory::{Protect, Region};
 use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
 
 use super::abi::{Edition, Guid, Iface};
 use super::allocator::{Allocator, Kind, Pools};
 use super::com::{Class, Com, ComPtr, E_INVALIDARG, E_OUTOFMEMORY, Hresult, S_OK, hand_out};
-use super::descriptors::{DSV, DescriptorHeap, HostViews, RTV, write_view};
+use super::descriptors::{DSV, DescriptorHeap, HeapMemory, HostViews, RTV, write_view};
 use super::entry::CreateDeviceParams;
 use super::fence::Fence;
 use super::frame::Frames;
@@ -57,12 +58,35 @@ pub struct Device {
     /// The bindless heap and the address directory translated shaders reach title memory through.
     pub bindless: Arc<Bindless>,
     pub frames: Frames,
+    /// The shader-visible heaps whose mirrors follow their memory, synced before each submit.
+    pub mirrored_heaps: Mutex<Vec<Weak<HeapMemory>>>,
+    /// One sync at a time, from taking the stale slots to the last heap, so a submit on another
+    /// queue waits until the mirror is current.
+    syncing: Mutex<()>,
     _null_constant_buffer: Region,
 }
 
 const _: () = assert!(size_of::<DeviceFields>() == 0x58 - 0x10);
 
 impl Device {
+    /// Brings every mirrored heap's host descriptors up to date with what the title wrote into
+    /// it, however it wrote it (the device's view methods, descriptor copies or its own stores),
+    /// and with the resources its descriptors name.
+    pub fn sync_descriptors(&self) {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let _one = self.syncing.lock().unwrap_or_else(|e| e.into_inner());
+        let heaps: Vec<_> = {
+            let mut list = self.mirrored_heaps.lock().unwrap_or_else(|e| e.into_inner());
+            list.retain(|h| h.strong_count() > 0);
+            list.iter().filter_map(Weak::upgrade).collect()
+        };
+        let stale = self.bindless.take_stale();
+        let mut pages = Vec::new();
+        for heap in heaps {
+            heap.sync(&self.bindless, &stale, &mut pages);
+        }
+    }
+
     pub fn new(gpu: Arc<Gpu>, params: CreateDeviceParams, raytracing: bool, edition: Edition) -> Result<Device, Hresult> {
         let null_cb = (|| {
             let mut r = Region::reserve(None, 0x10000, Owner::TitleGraphics)?;
@@ -87,6 +111,8 @@ impl Device {
             views,
             bindless,
             frames,
+            mirrored_heaps: Mutex::new(Vec::new()),
+            syncing: Mutex::new(()),
             _null_constant_buffer: null_cb,
         })
     }
@@ -454,89 +480,57 @@ unsafe fn put<T: Copy>(handle: u64, d: T) {
     }
 }
 
-/// Writes a console descriptor of `kind` (a heap type) at the title's handle and brings the
-/// slot's host mirror up to date, if its heap is shader-visible.
-///
-/// # Safety
-/// As [`put`]; a non-zero handle is a slot of a live console heap of `kind`.
-unsafe fn put_mirrored<T: Copy>(p: This, kind: u32, handle: u64, d: T) {
-    // SAFETY: the caller's contract.
-    unsafe { put(handle, d) };
-    if handle != 0 {
-        // SAFETY: as above.
-        unsafe { mirror(this(p), kind, handle) };
-    }
-}
-
-/// Brings the host mirror of the console slot of `kind` at `address` up to date.
-///
-/// # Safety
-/// `address` is a slot of a live console heap of `kind`.
-unsafe fn mirror(device: &Device, kind: u32, address: u64) {
-    match kind {
-        // SAFETY: the caller's contract.
-        0 => unsafe { device.bindless.mirror(address) },
-        // SAFETY: as above.
-        1 | 4 => unsafe { device.bindless.mirror_sampler(address) },
-        _ => {}
-    }
-}
-
 /// `CreateConstantBufferView`: the 16 bytes a retail title's inlined version writes.
 unsafe extern "system" fn create_cbv(p: This, desc: *const CbvDesc, handle: u64) {
     // SAFETY: the title's arguments, in the method's shape.
-    unsafe { put_mirrored(p, 0, handle, views::cbv(read_desc(desc).as_ref(), this(p).fields.null_constant_buffer)) }
+    unsafe { put(handle, views::cbv(read_desc(desc).as_ref(), this(p).fields.null_constant_buffer)) }
 }
 
-unsafe extern "system" fn create_srv(p: This, resource: *mut c_void, desc: *const SrvDesc, handle: u64) {
+unsafe extern "system" fn create_srv(_p: This, resource: *mut c_void, desc: *const SrvDesc, handle: u64) {
     // SAFETY: as above.
-    unsafe { put_mirrored(p, 0, handle, views::srv(viewed(resource, "shader resource view").as_ref(), read_desc(desc).as_ref())) }
+    unsafe { put(handle, views::srv(viewed(resource, "shader resource view").as_ref(), read_desc(desc).as_ref())) }
 }
 
-unsafe extern "system" fn create_uav(p: This, resource: *mut c_void, _counter: *mut c_void, desc: *const UavDesc, handle: u64) {
+unsafe extern "system" fn create_uav(_p: This, resource: *mut c_void, _counter: *mut c_void, desc: *const UavDesc, handle: u64) {
     // SAFETY: as above.
-    unsafe { put_mirrored(p, 0, handle, views::uav(viewed(resource, "unordered access view").as_ref(), read_desc(desc).as_ref())) }
+    unsafe { put(handle, views::uav(viewed(resource, "unordered access view").as_ref(), read_desc(desc).as_ref())) }
 }
 
-unsafe extern "system" fn create_sampler(p: This, desc: *const SamplerDesc, handle: u64) {
+unsafe extern "system" fn create_sampler(_p: This, desc: *const SamplerDesc, handle: u64) {
     // SAFETY: as above.
     if let Some(d) = unsafe { read_desc(desc) } {
         // SAFETY: as above.
-        unsafe { put_mirrored(p, 1, handle, views::sampler(&d)) }
+        unsafe { put(handle, views::sampler(&d)) }
     }
 }
 
-unsafe extern "system" fn create_sampler_x(p: This, desc: *const SamplerDescX, handle: u64) {
+unsafe extern "system" fn create_sampler_x(_p: This, desc: *const SamplerDescX, handle: u64) {
     // SAFETY: as above.
     if let Some(d) = unsafe { read_desc(desc) } {
         // SAFETY: as above.
-        unsafe { put_mirrored(p, 1, handle, views::sampler_x(&d)) }
+        unsafe { put(handle, views::sampler_x(&d)) }
     }
 }
 
-unsafe extern "system" fn create_sampler2(p: This, desc: *const SamplerDesc2, handle: u64) {
+unsafe extern "system" fn create_sampler2(_p: This, desc: *const SamplerDesc2, handle: u64) {
     // SAFETY: as above.
     if let Some(d) = unsafe { read_desc(desc) } {
         // SAFETY: as above.
-        unsafe { put_mirrored(p, 1, handle, views::sampler2(&d)) }
+        unsafe { put(handle, views::sampler2(&d)) }
     }
 }
 
 /// Descriptors are bytes: copying them is copying bytes at the console's size, which is what a
 /// title built for retail does inline anyway.
-unsafe extern "system" fn copy_descriptors_simple(p: This, count: u32, dst: u64, src: u64, kind: u32) {
+unsafe extern "system" fn copy_descriptors_simple(_p: This, count: u32, dst: u64, src: u64, kind: u32) {
     let size = DESCRIPTOR_SIZES.get(kind as usize).copied().unwrap_or(0) as usize;
     // SAFETY: the title's descriptor ranges of `count` entries; they may overlap.
     unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, size * count as usize) };
-    for i in 0..u64::from(count) {
-        // SAFETY: a slot just written, in the title's heap of `kind`.
-        unsafe { mirror(this(p), kind, dst + i * size as u64) };
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn copy_descriptors(
-    p: This,
+    _p: This,
     dst_ranges: u32,
     dst_starts: *const u64,
     dst_sizes: *const u32,
@@ -559,8 +553,6 @@ unsafe extern "system" fn copy_descriptors(
     for (d, s) in dst.iter().zip(&src) {
         // SAFETY: one descriptor each, in the title's heaps.
         unsafe { std::ptr::copy(*s as *const u8, *d as *mut u8, size as usize) };
-        // SAFETY: the slot just written.
-        unsafe { mirror(this(p), kind, *d) };
     }
 }
 

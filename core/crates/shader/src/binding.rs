@@ -23,6 +23,8 @@
 //! - Memory-addressed, for everything else (root descriptors, descriptors the code builds, a table [`UNRESOLVED`] or an
 //!   offset that isn't a multiple of the stride): the shader reads the console descriptor's bytes from title memory and
 //!   reaches the memory it names through the [`directory`].
+//!
+//! Typed UAV loads depend on the host: [`UavFormats`] says per device which formats load through a typed UAV.
 
 /// The register space of both root CBVs.
 pub const SPACE: u32 = 0;
@@ -76,6 +78,50 @@ impl Bindings {
     }
 }
 
+/// The DXGI formats the host device takes typed UAVs of, and those of them it can also load through a typed UAV,
+/// asked once per device by the gpu crate. A typed UAV load of a format the host can't load is lowered to a raw load
+/// and unpacked in the shader, or refused by name; it never runs as is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UavFormats {
+    uav: [u64; 4],
+    load: [u64; 4],
+}
+
+impl UavFormats {
+    /// DXGI format values this covers (every one the host defines is below it); any other has no typed UAVs.
+    pub const FORMATS: u32 = 256;
+
+    /// From the host's answer for each format: whether it takes typed UAVs, and whether it loads through them.
+    pub fn new(mut support: impl FnMut(u32) -> (bool, bool)) -> UavFormats {
+        let mut out = UavFormats::default();
+        for format in 1..Self::FORMATS {
+            let (uav, load) = support(format);
+            let bit = 1 << (format % 64);
+            if uav {
+                out.uav[format as usize / 64] |= bit;
+                if load {
+                    out.load[format as usize / 64] |= bit;
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the host takes typed UAVs of `format`: typed stores work, and the view can be made.
+    pub fn typed_uav(&self, format: u32) -> bool {
+        Self::has(&self.uav, format)
+    }
+
+    /// Whether the host loads `format` through a typed UAV.
+    pub fn typed_load(&self, format: u32) -> bool {
+        Self::has(&self.load, format)
+    }
+
+    fn has(set: &[u64; 4], format: u32) -> bool {
+        format < Self::FORMATS && set[format as usize / 64] & (1 << (format % 64)) != 0
+    }
+}
+
 pub mod directory {
     //! The title's GPU address space (47 bits) as the shader reaches it, in two levels. The top level has one block
     //! number per 4 GiB of address; a block has one [`Entry`] per [`PAGE_BYTES`] page of those 4 GiB, naming the raw views
@@ -125,6 +171,16 @@ pub mod directory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uav_formats_hold_the_hosts_answer_per_format() {
+        let f = UavFormats::new(|v| (v % 2 == 1 || v == 200, v % 3 == 0));
+        assert!(f.typed_uav(41) && f.typed_uav(200) && f.typed_uav(255));
+        assert!(!f.typed_uav(0) && !f.typed_uav(40) && !f.typed_uav(256) && !f.typed_uav(u32::MAX));
+        assert!(f.typed_load(3) && f.typed_load(129));
+        assert!(!f.typed_load(6), "a load needs the UAV itself");
+        assert!(!f.typed_load(5) && !f.typed_load(300));
+    }
 
     #[test]
     fn layouts_are_the_dwords_the_shader_reads() {

@@ -1,0 +1,254 @@
+//! One request, checked the way the console checks it, then planned: where its bytes come from and
+//! what happens to them on the way to the destination. What the Core can't do yet is refused by
+//! name, never guessed: BCPack, swizzling and physical pages fail the request with `E_NOTIMPL`,
+//! and each kind is counted ([`Refusals`]) for the log and the overlay.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
+
+use crate::abi::{BCPACK_MODES, E_NOTIMPL, MAX_DESTINATION_SIZE, Options, Request, SOURCE_FILE, SOURCE_MEMORY, SWIZZLE_MODES, error};
+
+/// Where a planned request's bytes come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The request's file, from this offset.
+    File { offset: u64 },
+    /// Title memory, at this address.
+    Memory { address: u64 },
+}
+
+/// What happens to the bytes between the source and the destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transform {
+    Copy,
+    /// An RFC 1950 (zlib) stream, inflated on the CPU.
+    Zlib,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub source: Source,
+    pub source_size: u32,
+    pub transform: Transform,
+    pub destination: u64,
+    pub destination_size: u32,
+}
+
+/// Why a request doesn't run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fails {
+    /// It breaks the console's rules: the console's error for it.
+    Invalid(i32),
+    /// It asks for what the Core doesn't do yet: the kinds it asks for.
+    Refused(Refused),
+}
+
+impl Fails {
+    pub fn hresult(self) -> i32 {
+        match self {
+            Fails::Invalid(e) => e,
+            Fails::Refused(_) => E_NOTIMPL,
+        }
+    }
+}
+
+/// The kinds of request the Core refuses, by index: BCPack BC1 to BC7, the four swizzle modes,
+/// then a destination and a source of physical pages.
+pub const REFUSED_KINDS: usize = BCPACK_MODES.len() + SWIZZLE_MODES.len() + 2;
+const DESTINATION_PAGES: usize = BCPACK_MODES.len() + SWIZZLE_MODES.len();
+const SOURCE_PAGES: usize = DESTINATION_PAGES + 1;
+
+/// The refused kinds one request asks for, as a set of bits by index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused(u32);
+
+impl Refused {
+    pub fn kinds(self) -> impl Iterator<Item = usize> {
+        (0..REFUSED_KINDS).filter(move |k| self.0 >> k & 1 != 0)
+    }
+}
+
+/// The name of a refused kind.
+pub fn refused_name(kind: usize) -> String {
+    match kind {
+        k if k < BCPACK_MODES.len() => format!("BCPack {}", BCPACK_MODES[k]),
+        k if k < DESTINATION_PAGES => format!("swizzle {}", SWIZZLE_MODES[k - BCPACK_MODES.len()]),
+        DESTINATION_PAGES => "destination in physical pages".into(),
+        _ => "source in physical pages".into(),
+    }
+}
+
+/// Checks `r` for a queue whose requests read from `queue_source` and plans it.
+pub fn plan(r: &Request, queue_source: u64) -> Result<Plan, Fails> {
+    let o = Options::decode(r.options);
+    let invalid = |e| Err(Fails::Invalid(e));
+    if o.reserved != 0 {
+        return invalid(error::RESERVED_FIELDS);
+    }
+    if usize::from(o.bcpack) > BCPACK_MODES.len() {
+        return invalid(error::INVALID_BCPACK_MODE);
+    }
+    if usize::from(o.swizzle) > SWIZZLE_MODES.len() {
+        return invalid(error::INVALID_SWIZZLE_MODE);
+    }
+    let source = if o.source_memory { SOURCE_MEMORY } else { SOURCE_FILE };
+    if source != queue_source || (o.source_pages && !o.source_memory) {
+        return invalid(error::INVALID_SOURCE_TYPE);
+    }
+    if r.destination_size > MAX_DESTINATION_SIZE {
+        return invalid(error::REQUEST_TOO_LARGE);
+    }
+    let decompresses = o.zlib || o.bcpack != 0;
+    let sized = if decompresses { r.destination_size > r.source_size } else { r.destination_size == r.source_size };
+    if !sized {
+        return invalid(error::INVALID_DESTINATION_SIZE);
+    }
+    if (r.intermediate_size != 0) != (o.zlib && o.bcpack != 0) {
+        return invalid(error::INVALID_INTERMEDIATE_SIZE);
+    }
+    if r.destination == 0 || (o.source_memory && r.source == 0) {
+        return invalid(error::ACCESS_VIOLATION);
+    }
+    let mut refused = 0u32;
+    if o.bcpack != 0 {
+        refused |= 1 << (o.bcpack - 1);
+    }
+    if o.swizzle != 0 {
+        refused |= 1 << (BCPACK_MODES.len() + usize::from(o.swizzle) - 1);
+    }
+    if o.destination_pages {
+        refused |= 1 << DESTINATION_PAGES;
+    }
+    if o.source_pages {
+        refused |= 1 << SOURCE_PAGES;
+    }
+    if refused != 0 {
+        return Err(Fails::Refused(Refused(refused)));
+    }
+    Ok(Plan {
+        source: if o.source_memory { Source::Memory { address: r.source } } else { Source::File { offset: r.file_offset } },
+        source_size: r.source_size,
+        transform: if o.zlib { Transform::Zlib } else { Transform::Copy },
+        destination: r.destination,
+        destination_size: r.destination_size,
+    })
+}
+
+/// How many requests asked for each refused kind.
+pub struct Refusals([AtomicU64; REFUSED_KINDS]);
+
+impl Refusals {
+    pub const fn new() -> Refusals {
+        Refusals([const { AtomicU64::new(0) }; REFUSED_KINDS])
+    }
+
+    pub fn count(&self, refused: Refused) {
+        for k in refused.kinds() {
+            self.0[k].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Each kind asked for at least once, with its count, in index order.
+    pub fn counts(&self) -> Vec<(String, u64)> {
+        let _scope = owner_scope(Owner::Storage);
+        (0..REFUSED_KINDS)
+            .filter_map(|k| match self.0[k].load(Ordering::Relaxed) {
+                0 => None,
+                n => Some((refused_name(k), n)),
+            })
+            .collect()
+    }
+}
+
+impl Default for Refusals {
+    fn default() -> Refusals {
+        Refusals::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(size: u32) -> Request {
+        Request {
+            options: 0,
+            destination: 0x1000,
+            destination_page_offset: 0,
+            destination_size: size,
+            source: 0x2000,
+            file_offset: 64,
+            source_size: size,
+            intermediate_size: 0,
+            cancellation_tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    #[test]
+    fn a_plain_file_read_copies() {
+        let p = plan(&file(4096), SOURCE_FILE).unwrap();
+        assert_eq!(
+            (p.source, p.transform, p.destination, p.destination_size),
+            (Source::File { offset: 64 }, Transform::Copy, 0x1000, 4096)
+        );
+    }
+
+    #[test]
+    fn zlib_inflates_into_a_larger_destination() {
+        let r = Request { options: 1, destination_size: 8192, ..file(4096) };
+        assert_eq!(plan(&r, SOURCE_FILE).unwrap().transform, Transform::Zlib);
+        let same = Request { options: 1, ..file(4096) };
+        assert_eq!(plan(&same, SOURCE_FILE), Err(Fails::Invalid(error::INVALID_DESTINATION_SIZE)));
+    }
+
+    #[test]
+    fn a_memory_request_needs_a_memory_queue() {
+        let r = Request { options: 1 << 22, ..file(16) };
+        assert_eq!(plan(&r, SOURCE_FILE), Err(Fails::Invalid(error::INVALID_SOURCE_TYPE)));
+        assert_eq!(plan(&r, SOURCE_MEMORY).unwrap().source, Source::Memory { address: 0x2000 });
+        assert_eq!(plan(&file(16), SOURCE_MEMORY), Err(Fails::Invalid(error::INVALID_SOURCE_TYPE)));
+    }
+
+    #[test]
+    fn broken_rules_get_the_consoles_errors() {
+        let cases = [
+            (Request { options: 1 << 30, ..file(16) }, error::RESERVED_FIELDS),
+            (Request { options: 8 << 1, destination_size: 32, ..file(16) }, error::INVALID_BCPACK_MODE),
+            (Request { options: 5 << 5, ..file(16) }, error::INVALID_SWIZZLE_MODE),
+            (Request { destination_size: 16, source_size: 17, ..file(16) }, error::INVALID_DESTINATION_SIZE),
+            (file(MAX_DESTINATION_SIZE + 1), error::REQUEST_TOO_LARGE),
+            (Request { intermediate_size: 4, ..file(16) }, error::INVALID_INTERMEDIATE_SIZE),
+            (Request { options: 1 | 7 << 1, destination_size: 64, ..file(16) }, error::INVALID_INTERMEDIATE_SIZE),
+            (Request { destination: 0, ..file(16) }, error::ACCESS_VIOLATION),
+        ];
+        for (r, e) in cases {
+            assert_eq!(plan(&r, SOURCE_FILE), Err(Fails::Invalid(e)), "{:#x}", r.options);
+        }
+    }
+
+    #[test]
+    fn what_the_core_lacks_is_refused_by_name_and_counted() {
+        let r = Request { options: 1 | 7 << 1 | 2 << 5, destination_size: 64, intermediate_size: 32, ..file(16) };
+        let Err(Fails::Refused(refused)) = plan(&r, SOURCE_FILE) else { panic!("refused") };
+        assert_eq!(Fails::Refused(refused).hresult(), E_NOTIMPL);
+        let paged = Request { options: 1 << 21 | 1 << 22 | 1 << 23, ..file(16) };
+        let Err(Fails::Refused(pages)) = plan(&paged, SOURCE_MEMORY) else { panic!("refused") };
+        let counts = Refusals::new();
+        counts.count(refused);
+        counts.count(refused);
+        counts.count(pages);
+        let names: Vec<_> = counts.counts();
+        assert_eq!(
+            names,
+            [
+                ("BCPack BC7".to_owned(), 2),
+                ("swizzle 4K+4K+24K".to_owned(), 2),
+                ("destination in physical pages".to_owned(), 1),
+                ("source in physical pages".to_owned(), 1)
+            ]
+        );
+    }
+}
