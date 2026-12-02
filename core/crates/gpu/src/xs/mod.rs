@@ -26,6 +26,8 @@ mod frame;
 pub mod heaps;
 #[cfg(windows)]
 mod list;
+#[cfg(windows)]
+mod mirror;
 pub mod pacing;
 #[cfg(windows)]
 mod queue;
@@ -36,6 +38,7 @@ pub mod states;
 mod testing;
 #[cfg(windows)]
 mod timing;
+pub mod translate;
 pub mod views;
 
 #[cfg(windows)]

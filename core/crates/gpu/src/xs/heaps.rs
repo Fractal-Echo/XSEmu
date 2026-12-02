@@ -6,6 +6,8 @@
 //! The directory and the remap are upload-heap buffers the CPU writes in place: an entry changes
 //! only when the memory behind it appears or goes, never while work still reaching it is queued.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -13,7 +15,8 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORM
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
-use super::bindless::{BLOCK_PAGES, Directory, Entry, NONE, Ranges, TOP_ENTRIES, Table, Tables};
+use super::bindless::{BLOCK_PAGES, Directory, Entry, NONE, Ranges, SamplerPool, TOP_ENTRIES, Table, Tables, UNRESOLVED};
+use super::{mirror, translate};
 
 /// Fixed places in the host heap.
 pub const TOP: u32 = 0;
@@ -27,6 +30,8 @@ pub const HEAP_DESCRIPTORS: u32 = 1_000_000;
 pub const BLOCKS: usize = 16;
 /// Console sampler slots the remap can mirror.
 pub const REMAP_ENTRIES: u32 = 1 << 16;
+/// The host's shader-visible sampler heap: the most D3D12 allows.
+pub const SAMPLERS: u32 = 2048;
 /// The most a raw view covers: the reach of a 32-bit byte offset.
 const VIEW_BYTES: u64 = 1 << 32;
 const PAGE: u64 = 1 << 16;
@@ -75,7 +80,10 @@ fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
 }
 
 struct State {
+    /// The heap's lower half; each index has its write twin `uav_offset` above it.
     ranges: Ranges,
+    /// The host samplers the console's sampler slots name.
+    samplers_pool: SamplerPool,
     remap_ranges: Ranges,
     tables: Tables,
     samplers: Tables,
@@ -88,11 +96,18 @@ pub struct Bindless {
     pub heap: ID3D12DescriptorHeap,
     cpu_start: usize,
     stride: usize,
+    /// Where a mirrored slot's write twin sits above its read view: half the heap.
+    pub uav_offset: u32,
+    pub sampler_heap: ID3D12DescriptorHeap,
+    sampler_start: usize,
+    sampler_stride: usize,
+    /// Whether the host writes each DXGI format through a typed UAV, as asked.
+    typed_uav: Mutex<HashMap<u32, bool>>,
     state: Mutex<State>,
     top: Upload,
     blocks: Upload,
     remap: Upload,
-    _charges: [Charge; 2],
+    _charges: [Charge; 3],
 }
 
 // SAFETY: D3D12 objects are free-threaded; the mappings are written under the state lock.
@@ -126,6 +141,22 @@ impl Bindless {
                 device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
             )
         };
+        let sampler_heap: ID3D12DescriptorHeap = unsafe {
+            // SAFETY: a valid device and description.
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                NumDescriptors: SAMPLERS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?
+        };
+        // SAFETY: plain queries.
+        let (sampler_start, sampler_stride) = unsafe {
+            (
+                sampler_heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize,
+            )
+        };
         let top_bytes = (TOP_ENTRIES * 4) as u64;
         let block_bytes = (BLOCKS * BLOCK_PAGES * size_of::<Entry>()) as u64;
         let remap_bytes = u64::from(REMAP_ENTRIES) * 4;
@@ -147,9 +178,15 @@ impl Bindless {
             heap,
             cpu_start,
             stride,
+            uav_offset: descriptors / 2,
+            sampler_heap,
+            sampler_start,
+            sampler_stride,
+            typed_uav: Mutex::new(HashMap::new()),
             state: Mutex::new(State {
+                samplers_pool: SamplerPool::new(SAMPLERS),
                 ranges: {
-                    let mut r = Ranges::new(descriptors);
+                    let mut r = Ranges::new(descriptors / 2);
                     r.alloc(FIRST_FREE);
                     r
                 },
@@ -161,6 +198,7 @@ impl Bindless {
             _charges: [
                 charge(Owner::TitleGraphics, Domain::Ram, top_bytes + block_bytes + remap_bytes),
                 charge(Owner::TitleGraphics, Domain::Vram, u64::from(descriptors) * stride as u64),
+                charge(Owner::TitleGraphics, Domain::Vram, u64::from(SAMPLERS) * sampler_stride as u64),
             ],
             top,
             blocks,
@@ -221,6 +259,7 @@ impl Bindless {
         if sampler {
             s.remap_ranges.free(t.base, count);
             for i in t.base..t.base + count {
+                s.samplers_pool.release(i);
                 // SAFETY: inside the remap.
                 unsafe { self.remap.write(i as usize, NONE) };
             }
@@ -349,9 +388,114 @@ impl Bindless {
         }
     }
 
+    /// Brings the host descriptors of the console CBV/SRV/UAV slot at `address` up to date with
+    /// its bytes: the read view at its index and the write twin `uav_offset` above. Nothing for an
+    /// address in no shader-visible heap.
+    ///
+    /// # Safety
+    /// `address` is a slot of a live console heap: 32 readable bytes.
+    pub unsafe fn mirror(&self, address: u64) {
+        let index = self.resolve(address);
+        if index == UNRESOLVED {
+            return;
+        }
+        let _scope = owner_scope(Owner::TitleGraphics);
+        // SAFETY: the caller's contract.
+        let words = unsafe { (address as *const [u32; 8]).read_unaligned() };
+        let found = RefCell::new(None);
+        let twins = translate::slot(&words, |a, buffer| {
+            let (target, host, writable) = super::resource::target_at(a, buffer)?;
+            *found.borrow_mut() = Some((host, writable));
+            Some(target)
+        });
+        let found = found.into_inner();
+        let host = found.as_ref().map(|(h, _)| h);
+        let writable = found.as_ref().is_some_and(|&(_, w)| w) && mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f));
+        match (mirror::srv(twins.read), host) {
+            // SAFETY: a view inside the live resource the descriptor names; the handle is in our heap.
+            (Some(desc), Some(h)) => unsafe { self.device.CreateShaderResourceView(h, Some(&desc), self.cpu_handle(index)) },
+            // SAFETY: a null view; the handle is in our heap.
+            _ => unsafe { self.device.CreateShaderResourceView(None, Some(&mirror::null_srv()), self.cpu_handle(index)) },
+        }
+        let twin = self.cpu_handle(index + self.uav_offset);
+        match (mirror::uav(twins.write).filter(|_| writable), host) {
+            // SAFETY: as above, on a resource that allows unordered access.
+            (Some(desc), Some(h)) => unsafe { self.device.CreateUnorderedAccessView(h, None, Some(&desc), twin) },
+            // SAFETY: a null view; the handle is in our heap.
+            _ => unsafe { self.device.CreateUnorderedAccessView(None, None, Some(&mirror::null_uav()), twin) },
+        }
+    }
+
+    /// Points the remap entry of the console sampler slot at `address` at a host sampler made
+    /// from its bytes, sharing one per distinct S#. Nothing for an address in no shader-visible
+    /// sampler heap.
+    ///
+    /// # Safety
+    /// `address` is a slot of a live console sampler heap: 16 readable bytes.
+    pub unsafe fn mirror_sampler(&self, address: u64) {
+        let index = self.resolve_sampler(address);
+        if index == UNRESOLVED {
+            return;
+        }
+        let _scope = owner_scope(Owner::TitleGraphics);
+        // SAFETY: the caller's contract.
+        let words = unsafe { (address as *const [u32; 4]).read_unaligned() };
+        let sampler = translate::sampler(&words);
+        let mut st = self.lock();
+        let host = match sampler {
+            Some(s) => {
+                let placed = st.samplers_pool.assign(index, words);
+                if placed.make {
+                    let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.sampler_start + placed.index as usize * self.sampler_stride };
+                    // SAFETY: a valid description; the handle is in our sampler heap.
+                    unsafe { self.device.CreateSampler(&mirror::sampler(&s), handle) };
+                }
+                placed.index
+            }
+            None => {
+                st.samplers_pool.release(index);
+                0
+            }
+        };
+        // SAFETY: the remap holds every remap index; written under the state lock, after the
+        // sampler it names is made.
+        unsafe { self.remap.write(index as usize, host) };
+    }
+
+    fn typed_uav(&self, format: u32) -> bool {
+        *self.typed_uav.lock().unwrap_or_else(|e| e.into_inner()).entry(format).or_insert_with(|| {
+            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32),
+                ..Default::default()
+            };
+            // SAFETY: the feature's own structure and size.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_FORMAT_SUPPORT,
+                    (&mut support as *mut D3D12_FEATURE_DATA_FORMAT_SUPPORT).cast(),
+                    size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+                )
+            };
+            asked.is_ok() && support.Support1.contains(D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)
+        })
+    }
+
     /// The directory entry a shader would read for `address`.
     pub fn lookup(&self, address: u64) -> Entry {
         self.lock().directory.lookup(address)
+    }
+
+    pub fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        // SAFETY: a plain query.
+        let start = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart() }.ptr;
+        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: start + u64::from(index) * self.stride as u64 }
+    }
+
+    /// The host sampler the remap names for remap index `index`.
+    #[cfg(test)]
+    pub fn remap_entry(&self, index: u32) -> u32 {
+        // SAFETY: inside the mapped remap.
+        unsafe { self.remap.at.cast::<u32>().add(index as usize).read_unaligned() }
     }
 
     /// The entry the GPU's copy holds for `address`, read back from the buffers it reads.

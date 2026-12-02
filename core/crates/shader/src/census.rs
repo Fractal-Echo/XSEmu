@@ -6,7 +6,8 @@ use std::fmt::{self, Write as _};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Read};
 
-use crate::container::{Dxbc, Shader, StageIo};
+use crate::container::{Dxbc, Shader, StageIo, Wave};
+use crate::ir::halves::{self, cross_half};
 use crate::ir::{Program, effects::effects};
 use crate::isa::{DecodeError, Decoder, Op};
 
@@ -48,6 +49,10 @@ pub struct Census {
     /// Native programs translated to DXIL, and the rest by the reason the translator gave.
     pub translated: u64,
     pub refused: BTreeMap<String, u64>,
+    /// 64-lane programs in blocks by stage and the set of operations that reach across their halves ("ps: mask test +
+    /// readfirstlane"), and by stage and each such operation alone.
+    pub cross_half: BTreeMap<String, u64>,
+    pub cross_kinds: BTreeMap<String, u64>,
     seen: HashSet<u64>,
 }
 
@@ -139,6 +144,13 @@ impl Census {
                     self.in_blocks += 1;
                     self.with_loops += u64::from(!p.loops().is_empty());
                     self.indexed += u64::from(p.instructions().any(|i| effects(i, n.wave).indexed));
+                    if n.wave == Wave::W64 {
+                        let set = cross_half(&p);
+                        *self.cross_half.entry(format!("{}: {}", n.stage.label(), halves::label(&set))).or_default() += 1;
+                        for c in set {
+                            *self.cross_kinds.entry(format!("{} {c}", n.stage.label())).or_default() += 1;
+                        }
+                    }
                 }
                 Err(e) => *self.cfg_failed.entry(cfg_key(e, &n.code)).or_default() += 1,
             }
@@ -284,6 +296,15 @@ impl fmt::Display for Census {
         for (k, n) in refused {
             writeln!(out, "  refused, {k}: {n}")?;
         }
+        let mut cross: Vec<_> = self.cross_half.iter().collect();
+        cross.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        if !cross.is_empty() {
+            writeln!(out, "64-lane programs in blocks by what reaches across their halves:")?;
+        }
+        for (k, n) in cross {
+            writeln!(out, "  {k}: {n}")?;
+        }
+        line(&mut out, "  each alone", self.cross_kinds.iter().map(|(k, n)| (k.clone(), *n)).collect())?;
         let mut bad: Vec<_> = self.undecoded.iter().collect();
         bad.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         for (k, (n, p)) in bad {
@@ -340,6 +361,7 @@ mod tests {
         assert_eq!(census.bitcode.get("stub"), Some(&2));
         assert_eq!(census.native_dwords, 2);
         assert_eq!((census.native_programs, census.decoded_programs), (2, 1));
+        assert_eq!(census.cross_half.get("cs: none"), Some(&1));
         assert_eq!(census.ops.get("s_endpgm"), Some(&(1, 1)));
         assert_eq!(census.undecoded.get("encoding 0x30"), Some(&(1, 1)));
         assert_eq!(census.in_blocks, 1);
