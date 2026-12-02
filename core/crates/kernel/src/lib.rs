@@ -18,7 +18,6 @@
 mod binder;
 pub mod cpus;
 mod dlls;
-pub mod exe_tls;
 mod exports;
 #[cfg(windows)]
 pub mod files;
@@ -38,6 +37,7 @@ pub mod sysinfo;
 pub mod threads;
 #[cfg(windows)]
 pub mod title;
+pub mod tls_loads;
 #[cfg(windows)]
 pub mod trap;
 pub mod withheld;

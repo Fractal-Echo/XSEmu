@@ -2,12 +2,14 @@
 //! receives the image's TLS index, and the callbacks to run on process and thread start. Its
 //! fields are virtual addresses, so they're read after relocation, against the actual base.
 //!
-//! An executable's TLS index is always 0 on Windows and on the console, so a compiler may reach
-//! an executable's own block as the first entry of the thread's TLS array, without reading the
-//! index: `mov r64, gs:[0x58]` then `[r64]`. The loads of that array in an executable's code are
-//! listed ([`ArrayLoad`]), so the kernel can point them at the index it gives the image instead.
+//! An image's code reaches its block through the thread's TLS array, `mov r64, gs:[0x58]`, at its
+//! index, which an executable's compiler may take as 0 without reading it. Those loads are listed
+//! ([`ArrayLoad`]), found by decoding each executable section from its start as one run of
+//! instructions, so the kernel can point them at the title's own array.
 
 use std::ops::Range;
+
+use iced_x86::{Code, Decoder, DecoderOptions, Instruction};
 
 use crate::bytes::{read_u32, read_u64};
 use crate::pe::{Dir, Error, Pe, Section};
@@ -24,7 +26,7 @@ pub struct Tls {
     /// Where the kernel writes the image's TLS index.
     pub index_rva: u32,
     pub callbacks: Vec<u32>,
-    /// In an executable, every load of the thread's TLS array pointer in its code.
+    /// Every load of the thread's TLS array pointer in the image's code.
     pub array_loads: Vec<ArrayLoad>,
 }
 
@@ -41,20 +43,24 @@ impl ArrayLoad {
     pub const LEN: usize = 9;
 }
 
-/// The TLS array loads in `code`, the bytes of an executable section at `rva`.
+/// The TLS array loads in `code`, the bytes of an executable section at `rva`, decoded from its
+/// start as one run of instructions: a match inside another instruction or in data the decoder
+/// steps over isn't one.
 pub fn array_loads(code: &[u8], rva: u32) -> Vec<ArrayLoad> {
+    let mut decoder = Decoder::with_ip(64, code, u64::from(rva), DecoderOptions::NONE);
     let mut found = Vec::new();
-    let mut i = 0;
-    while i + ArrayLoad::LEN <= code.len() {
-        let c = &code[i..i + ArrayLoad::LEN];
-        let rex = c[1];
-        let modrm = c[3];
+    let mut ins = Instruction::default();
+    while decoder.can_decode() {
+        decoder.decode_out(&mut ins);
+        if ins.code() != Code::Mov_r64_rm64 || ins.len() != ArrayLoad::LEN {
+            continue;
+        }
+        let at = (ins.ip() - u64::from(rva)) as usize;
+        let c = &code[at..at + ArrayLoad::LEN];
+        let (rex, modrm) = (c[1], c[3]);
         if c[0] == 0x65 && (rex == 0x48 || rex == 0x4c) && c[2] == 0x8b && modrm & 0xc7 == 0x04 && c[4..] == [0x25, 0x58, 0, 0, 0] {
             let reg = ((rex & 0x04) << 1) | ((modrm >> 3) & 7);
-            found.push(ArrayLoad { rva: rva + i as u32, reg });
-            i += ArrayLoad::LEN;
-        } else {
-            i += 1;
+            found.push(ArrayLoad { rva: ins.ip() as u32, reg });
         }
     }
     found
@@ -91,13 +97,11 @@ pub fn read(pe: &Pe, image: &[u8], base: u64) -> Result<Option<Tls>, Error> {
         }
     }
     let mut array_loads = Vec::new();
-    if !pe.is_dll() {
-        for s in pe.sections.iter().filter(|s| s.characteristics & Section::EXECUTE != 0) {
-            let start = s.virtual_address as usize;
-            let end = start.saturating_add(s.virtual_size as usize).min(image.len());
-            if start < end {
-                array_loads.extend(self::array_loads(&image[start..end], s.virtual_address));
-            }
+    for s in pe.sections.iter().filter(|s| s.characteristics & Section::EXECUTE != 0) {
+        let start = s.virtual_address as usize;
+        let end = start.saturating_add(s.virtual_size as usize).min(image.len());
+        if start < end {
+            array_loads.extend(self::array_loads(&image[start..end], s.virtual_address));
         }
     }
     Ok(Some(Tls { raw_data: start..end, zero_fill, index_rva, callbacks, array_loads }))
@@ -116,12 +120,13 @@ mod tests {
             code.extend([0x65, if reg < 8 { 0x48 } else { 0x4c }, 0x8b, 0x04 | (reg & 7) << 3, 0x25, 0x58, 0, 0, 0]);
             code.push(0xc3);
         }
-        // gs:[0x60], a fs load, a 32-bit load, an address-plus-base form: none is the array load.
+        // gs:[0x60], a fs load, a 32-bit load: none is the array load.
         code.extend([0x65, 0x48, 0x8b, 0x04, 0x25, 0x60, 0, 0, 0]);
         code.extend([0x64, 0x48, 0x8b, 0x04, 0x25, 0x58, 0, 0, 0]);
         code.extend([0x65, 0x8b, 0x04, 0x25, 0x58, 0, 0, 0]);
-        code.extend([0x65, 0x48, 0x8b, 0x44, 0x25, 0x58, 0, 0, 0]);
-        code.extend([0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0, 0]);
+        // The load's bytes inside another instruction's immediate: `mov rax, imm64`, then `ret`.
+        code.extend([0x48, 0xb8, 0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0, 0]);
+        code.extend([0x00, 0xc3]);
         assert_eq!(array_loads(&code, 0x1000), want);
     }
 }
