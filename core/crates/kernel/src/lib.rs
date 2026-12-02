@@ -28,6 +28,9 @@ pub mod start;
 pub mod title;
 #[cfg(windows)]
 pub mod trap;
+pub mod xalloc;
+#[cfg(windows)]
+pub mod xmem;
 
 pub use binder::{Binder, HostLookup, MakeTrap, Route, Tally};
 pub use dlls::{Found, TitleDlls};
@@ -37,7 +40,7 @@ pub use modules::{Source, file_name, is_bare_name, shipped_dlls, source};
 /// Every function the Core takes over from the modules a title imports.
 pub fn core_exports() -> Exports {
     #[cfg(windows)]
-    let entries = libloader::exports();
+    let entries = [libloader::exports(), xmem::exports()].concat();
     #[cfg(not(windows))]
     let entries: Vec<Export> = Vec::new();
     Exports::new(&entries)
