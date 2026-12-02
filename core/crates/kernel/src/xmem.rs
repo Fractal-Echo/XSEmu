@@ -370,13 +370,14 @@ extern "system" fn xmem_free(address: *mut c_void, attributes: u64) {
 /// The address space each memory type's internal heap reserves.
 const POOL_SIZE: u64 = 1 << 30;
 
-/// The internal heap for each memory type, so each type's pages hold that type only. Each is one
-/// fixed-size range the host reserves up front, registered like an xmem reservation of its type,
-/// so a query on a small block reports what a large one of the same type does. Its blocks are
-/// charged as they are given, not by the pages the heap commits.
+/// The internal heap for each memory type and page size, so each type's pages hold that type
+/// only. Each is one fixed-size range the host reserves up front, registered like an xmem
+/// reservation of its type, so a query on a small block reports what a large one of the same type
+/// does. Its blocks are charged as they are given, not by the pages the heap commits.
 fn pool(a: &Attributes) -> Option<HANDLE> {
-    static POOLS: [OnceLock<usize>; 13] = [const { OnceLock::new() }; 13];
-    let heap = *POOLS[a.memory_type as usize].get_or_init(|| {
+    static POOLS: [OnceLock<usize>; 26] = [const { OnceLock::new() }; 26];
+    let index = a.memory_type as usize * 2 + usize::from(a.pages() != PageSize::K4);
+    let heap = *POOLS[index].get_or_init(|| {
         // SAFETY: a fixed-size private heap, kept for the life of the process.
         let Ok(heap) = (unsafe { HeapCreate(HEAP_FLAGS(0), 0, POOL_SIZE as usize) }) else { return 0 };
         let base = heap.0 as u64;
@@ -450,18 +451,22 @@ extern "system" fn xmem_alloc_default(size: usize, attributes: u64) -> *mut c_vo
             let Ok(heap) = (unsafe { GetProcessHeap() }) else { return std::ptr::null_mut() };
             heap_alloc(heap, size, 16, Owner::TitleHeap)
         }
-        Route::Pooled => match pool(&a) {
-            Some(heap) => heap_alloc(heap, size, a.alignment_bytes(), owner(a.memory_type)),
-            None => std::ptr::null_mut(),
-        },
-        Route::Direct => {
-            let pages = a.pages();
-            let align = if a.alignment > 16 { 0x20_0000 } else { 0 };
-            let kind = MEM_RESERVE.0 | MEM_COMMIT.0 | pages.allocation_type();
-            let below = a.address_32bit.then_some(0xffff_ffff);
-            virtual_alloc(0, round_up(size, pages.bytes()), kind, a.xmem_flags(), a.memory_type.protect(), align, below) as *mut c_void
+        Route::Pooled => {
+            // A full pool hands the block its own reservation.
+            let pooled = pool(&a).map(|heap| heap_alloc(heap, size, a.alignment_bytes(), owner(a.memory_type)));
+            pooled.filter(|block| !block.is_null()).unwrap_or_else(|| direct(&a, size))
         }
+        Route::Direct => direct(&a, size),
     }
+}
+
+/// A block of its own: an xmem reservation with the block's type, page size and limits.
+fn direct(a: &Attributes, size: u64) -> *mut c_void {
+    let pages = a.pages();
+    let align = if a.alignment > 16 { 0x20_0000 } else { 0 };
+    let kind = MEM_RESERVE.0 | MEM_COMMIT.0 | pages.allocation_type();
+    let below = a.address_32bit.then_some(0xffff_ffff);
+    virtual_alloc(0, round_up(size, pages.bytes()), kind, a.xmem_flags(), a.memory_type.protect(), align, below) as *mut c_void
 }
 
 extern "system" fn xmem_free_default(address: *mut c_void, attributes: u64) {
@@ -670,6 +675,13 @@ mod tests {
         assert_eq!(query(small).xmem_flags, XMEM_GRAPHICS);
         assert_eq!(class(small), Some(Class::WriteCombined));
         xmem_free_default(small as *mut c_void, write_combined);
+
+        let (k64, k4) = (1u64 << 14, 5u64 << 24);
+        let (big_pages, small_pages) = (xmem_alloc_default(40, k64) as u64, xmem_alloc_default(40, k4) as u64);
+        assert_eq!(query(big_pages).state & MEM_64K_PAGES, MEM_64K_PAGES, "a 64 KiB-page pool");
+        assert_eq!(query(small_pages).state & MEM_64K_PAGES, 0, "and a 4 KiB-page one");
+        xmem_free_default(big_pages as *mut c_void, k64);
+        xmem_free_default(small_pages as *mut c_void, k4);
 
         let below_4g = 1u64 << 33;
         let cpu = xmem_alloc_default(64, below_4g) as u64;
