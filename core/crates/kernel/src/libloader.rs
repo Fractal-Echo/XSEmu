@@ -8,7 +8,7 @@
 use windows::Win32::Foundation::{FreeLibrary, HMODULE, SetLastError, WIN32_ERROR};
 use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar, WideCharToMultiByte};
 use windows::Win32::System::LibraryLoader::{
-    GetModuleFileNameW, GetModuleHandleW, LOAD_LIBRARY_FLAGS, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleW, LOAD_LIBRARY_FLAGS, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::core::HSTRING;
 use xsemu_loader::Export as ImageExport;
@@ -29,7 +29,7 @@ const ERROR_DLL_INIT_FAILED: u32 = 1114;
 
 /// The families and names these functions take over.
 pub fn exports() -> Vec<Export> {
-    let functions: [(&'static str, u64); 10] = [
+    let functions: [(&'static str, u64); 11] = [
         ("LoadLibraryA", load_library_a as *const () as u64),
         ("LoadLibraryW", load_library_w as *const () as u64),
         ("LoadLibraryExA", load_library_ex_a as *const () as u64),
@@ -40,6 +40,7 @@ pub fn exports() -> Vec<Export> {
         ("GetModuleFileNameA", get_module_file_name_a as *const () as u64),
         ("GetModuleFileNameW", get_module_file_name_w as *const () as u64),
         ("FreeLibrary", free_library as *const () as u64),
+        ("DisableThreadLibraryCalls", disable_thread_library_calls as *const () as u64),
     ];
     let families = ["api-ms-win-core-libraryloader", "kernel32", "kernelbase"];
     families.iter().flat_map(|&family| functions.iter().map(move |&(name, address)| Export { family, name, address })).collect()
@@ -238,7 +239,12 @@ extern "system" fn get_proc_address(module: u64, name: *const u8) -> u64 {
     }
     let Some(file) = module_name(module) else { return fail(ERROR_MOD_NOT_FOUND) };
     let route = match title {
-        Some(t) => t.locked(|| t.binder.route(&file_name(&file), symbol)),
+        Some(t) => {
+            if !t.binder.title().ships(&file) {
+                crate::host::warm(&file);
+            }
+            t.locked(|| t.binder.route(&file_name(&file), symbol))
+        }
         None => crate::host::lookup(&file, symbol).map_or(Route::Missing(Source::Host), Route::Host),
     };
     match route {
@@ -252,6 +258,9 @@ fn forward(to: &str) -> u64 {
     let (Some(t), Some((module, function))) = (title::get(), to.rsplit_once('.')) else { return fail(ERROR_PROC_NOT_FOUND) };
     let ordinal = function.strip_prefix('#').and_then(|n| n.parse().ok());
     let name = ordinal.map_or(Name::Name(function), Name::Ordinal);
+    if !t.binder.title().ships(module) {
+        crate::host::warm(module);
+    }
     match t.locked(|| t.binder.route(&file_name(module), name)) {
         Route::Core(a) | Route::Title(a) | Route::Host(a) => a,
         Route::Missing(_) => fail(ERROR_PROC_NOT_FOUND),
@@ -310,6 +319,21 @@ extern "system" fn free_library(module: u64) -> i32 {
     unsafe { FreeLibrary(HMODULE(module as *mut _)) }.map_or_else(|_| 0, |_| 1)
 }
 
+/// Turns a title image's thread calls off; a host module's go to the host.
+extern "system" fn disable_thread_library_calls(module: u64) -> i32 {
+    if let Some(t) = title::get().filter(|t| module_name_is_title(t, module)) {
+        // As on Windows, an image with TLS of its own keeps its thread calls (its TLS needs them),
+        // and the call fails.
+        if t.binder.title().images().iter().any(|i| i.base == module && i.tls.is_some()) {
+            return fail(ERROR_INVALID_PARAMETER);
+        }
+        crate::start::disable_thread_calls(module);
+        return 1;
+    }
+    // SAFETY: the host's function, given what the title passed.
+    unsafe { DisableThreadLibraryCalls(HMODULE(module as *mut _)) }.map_or_else(|_| 0, |_| 1)
+}
+
 fn module_name_is_title(t: &title::Title, module: u64) -> bool {
     t.exe().is_some_and(|e| e.base == module) || t.binder.title().at(module).is_some()
 }
@@ -318,7 +342,12 @@ fn module_name_is_title(t: &title::Title, module: u64) -> bool {
 mod tests {
     use std::sync::mpsc;
 
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{GetExitCodeThread, INFINITE, WaitForSingleObject};
+
     use super::*;
+    use xsemu_loader::testpe::{DLL_MAIN_CALLS, DLL_MAIN_RESULT, TLS_CALLBACK_CALLS};
+
     use crate::{Binder, TitleDlls, core_exports};
 
     fn w(s: &str) -> Vec<u16> {
@@ -338,11 +367,12 @@ mod tests {
         std::fs::write(dir.join("First.dll"), &sample).unwrap();
         std::fs::write(dir.join("second.dll"), &sample).unwrap();
         let mut refusing = sample.clone();
-        refusing[0x407] = 0;
+        refusing[DLL_MAIN_RESULT] = 0;
         std::fs::write(dir.join("nodll.dll"), &refusing).unwrap();
         let mut needs = sample.clone();
         needs[0xa00..0xa0a].copy_from_slice(b"nodll.dll\0");
         std::fs::write(dir.join("needs.dll"), &needs).unwrap();
+        std::fs::write(dir.join("quiet.dll"), xsemu_loader::testpe::Builder::sample().without_tls().build()).unwrap();
         let binder = Binder::new(core_exports(), TitleDlls::mapped(&dir).unwrap(), crate::host::lookup, Box::new(|_| 0xdead));
         let t = title::install(binder).unwrap();
         let pe = xsemu_loader::Pe::parse(&sample).unwrap();
@@ -365,7 +395,11 @@ mod tests {
         let first = load_library_w(w("first.dll").as_ptr());
         assert_ne!(first, 0);
         assert_eq!(load_library_ex_a(c"FIRST.DLL".as_ptr().cast(), 0, 0), first, "loaded once, any case");
-        assert_eq!((counter(first, 0x2108), counter(first, 0x210c)), (1, 1), "its TLS callback and DllMain ran once");
+        assert_eq!(
+            (counter(first, TLS_CALLBACK_CALLS + 4), counter(first, DLL_MAIN_CALLS + 4)),
+            (1, 1),
+            "its TLS callback and DllMain ran once"
+        );
 
         assert_eq!(get_module_handle_w(std::ptr::null()), 0x7ff0_0000_0000, "NULL is the title's executable");
         assert_eq!(get_module_handle_a(c"game.exe".as_ptr().cast()), 0x7ff0_0000_0000);
@@ -394,9 +428,61 @@ mod tests {
         go.send(second).unwrap();
         assert_eq!(reader.join().unwrap(), 0x0707_0707, "a thread already running gets the late DLL's TLS block");
 
+        let quiet = load_library_w(w("quiet.dll").as_ptr());
+        assert_ne!(quiet, 0);
+        assert_eq!(disable_thread_library_calls(quiet), 1);
+        assert_eq!(disable_thread_library_calls(first), 0, "an image with TLS keeps its thread calls");
+        let calls = |base: u64, reason: u64| (counter(base, DLL_MAIN_CALLS + reason * 4), counter(base, TLS_CALLBACK_CALLS + reason * 4));
+        let (attached, detached, quiet_before) = (calls(first, 2), calls(first, 3), calls(quiet, 2).0);
+        let plain = xsemu_telemetry::thread::spawn("test-plain", xsemu_telemetry::thread::Role::Title, move || {
+            // SAFETY: the sample's TLS reader, on a thread nobody prepared by hand.
+            let f: unsafe extern "system" fn() -> u32 = unsafe { std::mem::transmute((first + 0x1040) as usize) };
+            // SAFETY: as above.
+            unsafe { f() }
+        })
+        .unwrap();
+        assert_eq!(plain.join().unwrap(), 0x0707_0707, "every new thread gets the title's TLS");
+        let (now_attached, now_detached) = (calls(first, 2), calls(first, 3));
+        assert!(now_attached.0 > attached.0 && now_attached.1 > attached.1, "thread attach: {attached:?} → {now_attached:?}");
+        assert!(now_detached.0 > detached.0 && now_detached.1 > detached.1, "thread detach: {detached:?} → {now_detached:?}");
+        assert_eq!(calls(quiet, 2).0, quiet_before, "no thread calls after DisableThreadLibraryCalls");
+
+        // A title thread that starts while an image starts (a DllMain starting a worker) waits for
+        // that start, then gets the image's thread attach before its own code runs.
+        unsafe extern "system" fn attaches(base: *mut std::ffi::c_void) -> u32 {
+            counter(base as u64, DLL_MAIN_CALLS + 8)
+        }
+        let image = t.binder.title().images().into_iter().find(|i| i.base == second).unwrap();
+        let before = calls(second, 2).0;
+        let worker = t.locked(|| {
+            crate::start::starting(second);
+            // SAFETY: a start routine of the right shape, with the image's base as its parameter.
+            let worker =
+                unsafe { crate::threads::create_thread(std::ptr::null(), 0, Some(attaches), second as *mut _, 0, std::ptr::null_mut()) };
+            assert_ne!(worker, 0);
+            // SAFETY: the handle create_thread returned.
+            let waited = unsafe { WaitForSingleObject(HANDLE(worker as *mut _), 200) };
+            assert_eq!(waited, WAIT_TIMEOUT, "it waits for the start to end");
+            crate::start::started(&image, false);
+            worker
+        });
+        let mut seen = 0;
+        // SAFETY: the handle create_thread returned, waited on and closed once.
+        unsafe {
+            assert_eq!(WaitForSingleObject(HANDLE(worker as *mut _), INFINITE), WAIT_OBJECT_0);
+            GetExitCodeThread(HANDLE(worker as *mut _), &mut seen).unwrap();
+            CloseHandle(HANDLE(worker as *mut _)).unwrap();
+        }
+        assert!(seen >= before + 2, "its attach as it started and the one it missed: {before} → {seen}");
+
         assert_eq!(get_proc_address(0x7ff0_0000_0000, c"Entry".as_ptr().cast()), 0x7ff0_0000_1000, "the executable's own export");
         assert_eq!(get_proc_address(0x7ff0_0000_0000, 7 as *const u8), 0, "a forwarder to a module nobody has");
 
+        assert_eq!(
+            t.binder.title().host_imports("needs.dll"),
+            ["gfx.dll", "kernel.dll"],
+            "the host modules a load binds to, its shipped DLL's too, read before the title's lock"
+        );
         assert_eq!(load_library_w(w("nodll.dll").as_ptr()), 0, "its DllMain returned FALSE");
         assert_eq!(load_library_w(w("nodll.dll").as_ptr()), 0, "and it stays refused");
         assert_eq!(get_module_handle_w(w("nodll.dll").as_ptr()), 0);
