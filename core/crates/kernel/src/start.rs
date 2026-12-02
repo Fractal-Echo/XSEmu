@@ -94,9 +94,10 @@ fn teb() -> *mut u8 {
     teb
 }
 
-/// How the host lays out a thread's TLS array. Windows (8.1 and later) puts a 16-byte header in
-/// front of it, `{ entry count: u32, 0, previous vector: pointer }`, and frees the allocation at
-/// `array - 16` when the thread ends; Wine allocates the bare array.
+/// How the host lays out a thread's TLS array. Windows puts a 16-byte header in front of it whose
+/// first u32 is the entry count (the rest isn't ours to rely on). When the thread ends, its loader
+/// frees every non-null slot below that count, then the allocation at `array - 16`; measured on the
+/// PC, Windows 10 IoT Enterprise build 26300. Wine allocates the bare array.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layout {
     Headed,
@@ -270,10 +271,15 @@ mod tests {
             // SAFETY: the sample's TLS reader, on a thread prepared for it.
             let f: unsafe extern "system" fn() -> u32 = unsafe { std::mem::transmute((base + 0x1040) as usize) };
             // SAFETY: as above.
-            unsafe { f() }
+            let before = unsafe { f() };
+            // A host DLL with implicit TLS of its own (on Windows), loaded after the thread was
+            // prepared: the host's loader gives it an index below the title's.
+            assert!(crate::host::lookup("wtsapi32.dll", Name::Name("WTSFreeMemory")).is_some());
+            // SAFETY: as above.
+            (before, unsafe { f() })
         })
         .unwrap();
-        assert_eq!(read.join().unwrap(), 0x0707_0707, "the block holds the image's template");
+        assert_eq!(read.join().unwrap(), (0x0707_0707, 0x0707_0707), "the block holds the image's template, after a host TLS load too");
 
         attach(&images).unwrap();
         let counter = |rva: u64| unsafe { *((base + rva) as *const u32) };
