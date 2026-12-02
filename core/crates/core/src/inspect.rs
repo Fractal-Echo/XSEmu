@@ -2,21 +2,15 @@
 //! running it. Given a folder, it reads the package's `MicrosoftGame.config` first and inspects the
 //! executable the title starts with. The image is laid out in a buffer at its preferred base, or
 //! with `--map` (Windows) mapped into this process as a title would be: at its base, with section
-//! protections and its unwind table. Nothing is bound yet (the kernel's export tables come in
-//! Phase 3), so the census lists every import the title needs.
+//! protections and its unwind table. Imports are bound by the kernel's binder: the census lists the
+//! ones that trap, and a last line says where every import went (the Core, the host, a trap).
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use xsemu_loader::{Binding, Import, Loaded, Package, Pe, Resolver};
-
-struct NoKernel;
-
-impl Resolver for NoKernel {
-    fn resolve(&self, _: &Import, _: usize) -> Binding {
-        Binding::Trap(0)
-    }
-}
+use xsemu_kernel::{Binder, Exports};
+use xsemu_loader::{Loaded, Package, Pe};
 
 pub fn run(path: &Path, map: bool) -> Result<String, String> {
     let mut out = String::new();
@@ -30,35 +24,50 @@ pub fn run(path: &Path, map: bool) -> Result<String, String> {
         path.to_owned()
     };
     let file = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
-    out.push_str(&report(&file, map).map_err(|e| format!("{}: {e}", exe.display()))?);
+    let folder = exe.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let shipped = xsemu_kernel::shipped_dlls(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    out.push_str(&report(&file, map, shipped).map_err(|e| format!("{}: {e}", exe.display()))?);
     Ok(out)
 }
 
-fn report(file: &[u8], map: bool) -> Result<String, xsemu_loader::Error> {
+fn report(file: &[u8], map: bool, shipped: HashSet<String>) -> Result<String, xsemu_loader::Error> {
     let pe = Pe::parse(file)?;
     if map {
-        return mapped(&pe, file);
+        return mapped(&pe, file, shipped);
     }
+    // Laid out in a buffer, the image never runs: traps need no code behind them.
+    let binder = Binder::new(Exports::default(), shipped, host_lookup(), Box::new(|_| 0));
     let mut image = vec![0; pe.size_of_image as usize];
-    let loaded = xsemu_loader::load(&pe, file, &mut image, pe.image_base, &NoKernel)?;
-    Ok(describe(&pe, &loaded))
+    let loaded = xsemu_loader::load(&pe, file, &mut image, pe.image_base, &binder)?;
+    Ok(describe(&pe, &loaded, &binder))
 }
 
 #[cfg(windows)]
-fn mapped(pe: &Pe, file: &[u8]) -> Result<String, xsemu_loader::Error> {
-    let m = xsemu_loader::map::map(pe, file, &NoKernel)?;
+fn host_lookup() -> xsemu_kernel::HostLookup {
+    xsemu_kernel::host::lookup
+}
+
+#[cfg(not(windows))]
+fn host_lookup() -> xsemu_kernel::HostLookup {
+    |_, _| None
+}
+
+#[cfg(windows)]
+fn mapped(pe: &Pe, file: &[u8], shipped: HashSet<String>) -> Result<String, xsemu_loader::Error> {
+    let binder = Binder::live(Exports::default(), shipped);
+    let m = xsemu_loader::map::map(pe, file, &binder)?;
     let place = if m.at_preferred_base { "its preferred base" } else { "a new base: the preferred one is taken" };
     let mut s = format!("mapped: at 0x{:x}, {place}; sections protected; {} unwind entries registered\n", m.loaded.base, m.unwind_entries);
-    s.push_str(&describe(pe, &m.loaded));
+    s.push_str(&describe(pe, &m.loaded, &binder));
     Ok(s)
 }
 
 #[cfg(not(windows))]
-fn mapped(_: &Pe, _: &[u8]) -> Result<String, xsemu_loader::Error> {
+fn mapped(_: &Pe, _: &[u8], _: HashSet<String>) -> Result<String, xsemu_loader::Error> {
     Err(xsemu_loader::Error::Os("--map runs on Windows only".into()))
 }
 
-fn describe(pe: &Pe, l: &Loaded) -> String {
+fn describe(pe: &Pe, l: &Loaded, binder: &Binder) -> String {
     let mut s = String::new();
     let kind = if pe.is_dll() { "DLL" } else { "executable" };
     let _ = writeln!(s, "image: PE32+ x64 {kind}, base 0x{:x}, size 0x{:x}, subsystem {}", pe.image_base, pe.size_of_image, pe.subsystem);
@@ -87,6 +96,7 @@ fn describe(pe: &Pe, l: &Loaded) -> String {
         None => _ = writeln!(s, "tls: none"),
     }
     s.push_str(&l.census.to_string());
+    let _ = writeln!(s, "{}", binder.tally());
     s
 }
 
@@ -130,5 +140,6 @@ mod tests {
         let out = super::run(&exe, false).unwrap();
         assert!(out.contains("kernel32.dll"), "{out}");
         assert!(out.contains("relocatable"), "{out}");
+        assert!(out.contains("bound: ") && out.contains("host Windows"), "the host's own DLLs bind to the host: {out}");
     }
 }

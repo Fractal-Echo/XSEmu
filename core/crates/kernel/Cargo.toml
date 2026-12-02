@@ -1,10 +1,19 @@
 [package]
 name = "xsemu-kernel"
+description = "The console OS surface: export tables, where each imported module comes from, host passthrough, named traps; later threads, sync, time, XMem."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+xsemu-loader.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+xsemu-memory.workspace = true
+xsemu-telemetry.workspace = true
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
 
 [lints]
 workspace = true

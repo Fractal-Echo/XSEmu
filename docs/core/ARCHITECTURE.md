@@ -1,6 +1,6 @@
 # XSEmu Core: architecture
 
-Status: design for the rebuild that starts 2026-12-02 (ZOR-770). Phase 1 (telemetry, the F3 overlay, live settings, the embedded harness) is built in this tree, and Phase 2 is under way (section 11); everything after it is the plan. The map of folders is [AGENTS.md](../../AGENTS.md), and this doc says why the folders are cut the way they are.
+Status: design for the rebuild that starts 2026-12-02 (ZOR-770). Phase 1 (telemetry, the F3 overlay, live settings, the embedded harness) is built in this tree, Phase 2 is built apart from the launcher's side of protocol v2 settings (section 11), and Phases 4 and 3 are under way (sections 12 and 13); everything else is the plan. The map of folders is [AGENTS.md](../../AGENTS.md), and this doc says why the folders are cut the way they are.
 
 The XSEmu Core runs Xbox Series X|S titles on Windows PCs. The title's x64 code runs natively, and the Core supplies the console's operating system, memory, graphics, audio, input and storage on top of Windows and Direct3D 12. It's a general translation layer. It never contains code for one title: no addresses, hashes, offsets or byte patterns of a specific game. When a title shows a missing piece, the Core fixes the whole family it belongs to (an ABI, a format class, a memory path).
 
@@ -107,8 +107,8 @@ The launcher owns persistence, because it already owns per-game profiles. The Co
 |---|---|---|---|
 | core (binary) | `core/crates/core` | Process start, ordering, the `xsemu-core.exe` command line. Reserves the console address space before anything else loads. | everything |
 | shell | `core/crates/shell` | The child window, its input queue, the launcher protocol (control pipe), the crash handler | settings, telemetry, input |
-| loader | `core/crates/loader` | The title package layout, PE image mapping at the title's base, relocations, TLS, import binding to the kernel's export tables, the census of unresolved imports | kernel, memory |
-| kernel | `core/crates/kernel` | The console OS surface: threads (title cores onto host CPU sets), synchronisation, time, XMem front end, system services, the export tables | memory, storage, telemetry |
+| loader | `core/crates/loader` | The title package layout, PE image mapping at the title's base, relocations, TLS, import binding through the kernel's `Resolver`, the census of unresolved imports | memory |
+| kernel | `core/crates/kernel` | The console OS surface: threads (title cores onto host CPU sets), synchronisation, time, XMem front end, system services, the export tables and where each import is answered (the Core, a DLL the title ships, the host, a named trap) | loader, memory, storage, telemetry |
 | memory | `core/crates/memory` | The console address space, physical pages and bands, page protections and their coherency class, page pools, per-page reader tracking, the VRAM budget, the RAM/VRAM census | telemetry |
 | gpu | `core/crates/gpu` | D3D12.X to D3D12: device, resources, descriptors, command list translation, queues, fences, presentation and pacing. Presentation and pacing in `core/crates/gpu/src/present/`, ray tracing in `core/crates/gpu/src/rt/`, texture and tiling formats in `core/crates/gpu/src/formats/`, GPU packet decoding in `core/crates/gpu/src/packets/`. | memory, shader, telemetry |
 | shader | `core/crates/shader` | Console shader binaries to DXIL, pipeline states, the async compile pool, the durable caches (L0-L3). Ray-tracing shader stages in `core/crates/shader/src/rt/`. | gpu, telemetry |
@@ -120,7 +120,7 @@ The launcher owns persistence, because it already owns per-game profiles. The Co
 | settings | `core/crates/settings` | The schema, the live store, the launcher's settings messages | nothing |
 | harness | `core/crates/harness` | A synthetic workload (GPU, CPU threads, memory owners) that stands in for a title until titles run | telemetry, settings, overlay |
 
-Dependency direction is one way: `telemetry` and `settings` at the bottom, then `memory`, then `kernel`/`gpu`/`shader`/`audio`/`input`/`storage`, then `loader`, `shell`, `overlay`, and `core` on top. Windows-only code sits behind `cfg(windows)` inside each crate, so the logic (verdicts, ledgers, ring buffers, schema, decoders) builds and tests on Linux CI.
+Dependency direction is one way: `telemetry` and `settings` at the bottom, then `memory`, then `loader`, then `kernel`/`gpu`/`shader`/`audio`/`input`/`storage`, then `shell`, `overlay`, and `core` on top. The loader asks for bindings through its `Resolver` trait, and the kernel implements it. Windows-only code sits behind `cfg(windows)` inside each crate, so the logic (verdicts, ledgers, ring buffers, schema, decoders) builds and tests on Linux CI.
 
 ### 3.1 Title cores on host cores
 
@@ -401,3 +401,16 @@ Still to come in Phase 2: the launcher's side of protocol v2 settings (parsing `
 - Tests: synthetic patterns (sequential, scattered, overlapping mirrors, partial units, clipping, removal), a 2000-step random sequence checked against a naive per-unit model, and on Windows real writes into a watched region reaching only the mirrors that read them.
 
 Still to come in Phase 4: the VRAM budget and residency (5.6), owner-tagged pools, and the coherency classes read from the title's own protections once the kernel's XMem front end exists (Phase 3).
+
+## 13. Phase 3 as built so far
+
+Binding comes first, decided from the import census of a reference title and of the 16 DLLs it ships (587 imports from 68 modules in the executable, 8 of them console modules). `core/crates/kernel` answers every import in this order:
+
+1. The Core's own export table (`exports.rs`), keyed by module family and name. A family drops `.dll` and an API set's contract version, so one entry serves `api-ms-win-core-memory-l1-1-0` and `-l1-1-2`; ordinals are `#N`. The table can take over single functions of any module, a Windows one included (the loader functions, `VirtualAlloc`, threads), which is how the Core owns them while the rest of the module stays the host's.
+2. A DLL the title ships in its folder root (`shipped_dlls`): the title's own copy wins over the host's, the VC runtime included. Mapping those DLLs with the loader is the next step; until then their imports trap.
+3. The host's Windows (`host.rs`): every module that isn't a console module, loaded from System32 only, never from the title's folder or the current directory.
+4. A named trap (`trap.rs`): a 32-byte thunk per import, in executable blocks charged to `title.image`, that jumps to one handler with the import's id. The handler panics with `title called <module>!<function>, which the Core doesn't implement`, and the crash handler reports it to the launcher.
+
+Console modules (`modules.rs`: xmem, d3d12_xs, xg_xs, xcrdapi, acphal, xapu, chad, gameinput, xaudio2_9) are never the host's, even where a PC DLL has the same name, because the ABI differs: the Core implements them or they trap. The list grows with each title's census. `Binder` applies the order, implements the loader's `Resolver` and counts where imports went; `xsemu-core inspect` prints that count after the census.
+
+Next in Phase 3: mapping the DLLs a title ships (their exports and their own imports, through the same binder), then the first Core-owned set for boot: the loader functions, `VirtualAlloc`/`VirtualFree`/`VirtualQuery` and xmem, threads and their affinity and priority, `psm-appnotify`, processor and memory information; then d3d12_xs device creation.
