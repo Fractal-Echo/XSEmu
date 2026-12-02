@@ -18,6 +18,8 @@ pub struct Census {
     pub failed: BTreeMap<&'static str, u64>,
     /// `DXBC` magics whose container header doesn't hold (a broken container, or the four letters by chance), by reason.
     pub rejected: BTreeMap<&'static str, u64>,
+    /// `DXBC` magics declaring more than [`MAX_CONTAINER`] bytes, which neither scan reads.
+    pub oversized: u64,
     pub forms: BTreeMap<&'static str, u64>,
     /// Native programs by hardware stage and wave size ("cs w64").
     pub programs: BTreeMap<String, u64>,
@@ -33,11 +35,11 @@ pub struct Census {
 
 impl Census {
     /// Adds the one container at the start of `bytes`, and returns its size if it was one. A `DXBC` magic whose header
-    /// doesn't hold is counted in [`Census::rejected`], and so is one declaring more than [`MAX_CONTAINER`] bytes, so a
-    /// whole-buffer scan and a stream scan count the same containers.
+    /// doesn't hold is counted in [`Census::rejected`], and one declaring more than [`MAX_CONTAINER`] bytes in
+    /// [`Census::oversized`], so a whole-buffer scan and a stream scan count the same containers.
     pub fn add(&mut self, bytes: &[u8]) -> Option<usize> {
         if crate::bytes::u32_at(bytes, 0x18).is_some_and(|size| size as usize > MAX_CONTAINER) {
-            *self.rejected.entry("declared size over 16 MiB").or_default() += 1;
+            self.oversized += 1;
             return None;
         }
         let dxbc = match Dxbc::parse(bytes) {
@@ -163,6 +165,9 @@ impl fmt::Display for Census {
         line(&mut out, "pixel programs by patched render targets", self.export_patches.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
         line(&mut out, "failed", self.failed.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
         line(&mut out, "DXBC magic without a readable container", self.rejected.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
+        if self.oversized > 0 {
+            writeln!(out, "containers declaring over 16 MiB, not read: {}", self.oversized)?;
+        }
         writeln!(out, "native code {} KiB", self.native_dwords * 4 / 1024)?;
         f.write_str(&out)
     }
@@ -254,7 +259,9 @@ mod tests {
         streamed.scan_reader(&data[..]).unwrap();
         let mut whole = Census::default();
         whole.scan(&data);
-        assert_eq!(streamed.rejected.get("declared size over 16 MiB"), Some(&1));
+        assert_eq!((streamed.oversized, streamed.containers), (1, 0));
+        assert!(streamed.rejected.is_empty());
+        assert!(streamed.to_string().contains("containers declaring over 16 MiB, not read: 1"));
         assert_eq!(streamed.to_string(), whole.to_string());
     }
 }
