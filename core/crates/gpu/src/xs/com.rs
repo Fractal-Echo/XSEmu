@@ -98,7 +98,7 @@ pub trait Class: Sized + Send + Sync + 'static {
     }
 
     /// Another object that answers `iid` for this one (`QueryInterface` beyond the layout's IIDs),
-    /// such as the device's DXGI view.
+    /// such as the device's DXGI view. Answering `IUnknown` makes that object this one's identity.
     fn other(_me: &ComPtr<Self>, _iid: &Guid) -> Option<Unknown> {
         None
     }
@@ -431,18 +431,22 @@ unsafe extern "system" fn query_interface(this: *mut c_void, iid: *const Guid, o
         }
         // SAFETY: `this` is ours (it came through our table) and `iid` is the title's GUID.
         let (iface, iid) = unsafe { (info(this).iface, &*iid) };
-        if *iid == IID_IUNKNOWN || iface.layout().iids.contains(iid) {
+        let mine = iface.layout().iids.contains(iid);
+        if let Some(other) = (!mine)
+            .then(|| {
+                // SAFETY: as above.
+                (unsafe { info(this) }.other)(this, iid)
+            })
+            .flatten()
+        {
+            // SAFETY: as above.
+            unsafe { *out = other.into_raw() };
+            S_OK
+        } else if mine || *iid == IID_IUNKNOWN {
             // SAFETY: as above.
             unsafe { header(this) }.refs.fetch_add(1, Ordering::Relaxed);
             // SAFETY: checked above.
             unsafe { *out = this };
-            S_OK
-        } else if let Some(other) = {
-            // SAFETY: as above.
-            (unsafe { info(this) }.other)(this, iid)
-        } {
-            // SAFETY: as above.
-            unsafe { *out = other.into_raw() };
             S_OK
         } else {
             E_NOINTERFACE

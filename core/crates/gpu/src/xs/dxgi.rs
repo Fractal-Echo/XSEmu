@@ -14,7 +14,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
 use super::abi::{
-    Guid, IID_DXGI_ADAPTER, IID_DXGI_ADAPTER1, IID_DXGI_ADAPTER2, IID_DXGI_FACTORY, IID_DXGI_FACTORY1, IID_DXGI_FACTORY2, Iface,
+    Guid, IID_DXGI_ADAPTER, IID_DXGI_ADAPTER1, IID_DXGI_ADAPTER2, IID_DXGI_FACTORY, IID_DXGI_FACTORY1, IID_DXGI_FACTORY2, IID_IUNKNOWN,
+    Iface,
 };
 use super::com::{
     Class, Com, ComPtr, DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_UNSUPPORTED, E_INVALIDARG, E_NOINTERFACE, Hresult, S_OK,
@@ -91,9 +92,10 @@ impl Class for DxgiDevice {
         ]
     }
 
-    /// The D3D12 device's interfaces: asking the DXGI view for them gives the device back.
+    /// The D3D12 device's interfaces and `IUnknown`: the DXGI view is the device, so asking it for
+    /// them gives the device back.
     fn other(me: &ComPtr<Self>, iid: &Guid) -> Option<Unknown> {
-        Iface::Device.layout().iids.contains(iid).then(|| me.inner.device.clone().into())
+        (*iid == IID_IUNKNOWN || Iface::Device.layout().iids.contains(iid)).then(|| me.inner.device.clone().into())
     }
 }
 
@@ -502,14 +504,7 @@ unsafe extern "system" fn mode_list(
     })();
     // SAFETY: the title's inputs, read only to describe a failure.
     super::failures::failed(hr, "IDXGIOutput::GetDisplayModeList", || {
-        format!(
-            "p = {:?}, format = {:?}, flags = {:?}, count = {:?}, modes = {:?}",
-            _p,
-            format,
-            _flags,
-            count,
-            (!modes.is_null()).then(|| unsafe { modes.read_unaligned() })
-        )
+        format!("p = {:?}, format = {:?}, flags = {:?}, count = {:?}, modes = {:?}", _p, format, _flags, count, modes)
     })
 }
 
@@ -541,7 +536,7 @@ unsafe extern "system" fn closest_mode(
             "p = {:?}, wanted = {:?}, closest = {:?}, device = {:?}",
             _p,
             (!wanted.is_null()).then(|| unsafe { wanted.read_unaligned() }),
-            (!closest.is_null()).then(|| unsafe { closest.read_unaligned() }),
+            closest,
             _device
         )
     })

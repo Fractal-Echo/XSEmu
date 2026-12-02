@@ -1685,7 +1685,9 @@ mod dxgi {
     use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_DESC1, DXGI_OUTPUT_DESC};
 
     use super::*;
-    use crate::xs::abi::{IID_DEVICE, IID_DXGI_ADAPTER, IID_DXGI_DEVICE, IID_DXGI_DEVICE2, IID_DXGI_FACTORY1, IID_DXGI_OUTPUT};
+    use crate::xs::abi::{
+        IID_DEVICE, IID_DXGI_ADAPTER, IID_DXGI_DEVICE, IID_DXGI_DEVICE2, IID_DXGI_FACTORY1, IID_DXGI_OUTPUT, IID_IUNKNOWN,
+    };
     use crate::xs::com::{DXGI_ERROR_NOT_FOUND, E_NOINTERFACE};
     use crate::xs::dxgi::{ADAPTER_NAME, HEIGHT, TITLE_MEMORY, WIDTH};
 
@@ -1710,6 +1712,9 @@ mod dxgi {
         assert_eq!(again, dxgi.as_raw(), "one DXGI view per device");
         let (hr, back) = query(&dxgi, &IID_DEVICE);
         assert_eq!(take(hr, back).as_raw(), d.as_raw(), "the DXGI view gives the device back");
+        let (hr, a) = query(&d, &IID_IUNKNOWN);
+        let (hr2, b) = query(&dxgi, &IID_IUNKNOWN);
+        assert_eq!(take(hr, a).as_raw(), take(hr2, b).as_raw(), "one IUnknown identity for the device and its DXGI view");
 
         let get_adapter: Out = call(dxgi.as_raw(), "GetAdapter");
         let mut out = std::ptr::null_mut();
