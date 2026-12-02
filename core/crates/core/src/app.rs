@@ -48,6 +48,13 @@ pub fn run(opts: RunOptions, reserved: Result<Option<Reserved>, String>) -> Exit
         None => None,
     };
     let _crash = xsemu_shell::crash::install(pipe.as_ref());
+    let crash = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        for line in xsemu_storage::status() {
+            eprintln!("xsemu-core: {line}");
+        }
+        crash(info);
+    }));
     let send = |line: String| {
         if let Some(p) = &pipe {
             p.send(&line);
