@@ -566,8 +566,8 @@ void LibraryPage::refreshState()
         m_bannerHeld->setVisible(held > 0);
         m_bannerHeld->setText(QStringLiteral("%1 held").arg(Format::gigabytes(held)));
         m_bannerHeld->setTone(Theme::Tone::Warning);
-        m_bannerHero->setLine(paused ? QStringLiteral("A paused game keeps its memory. Warm-ups and other games wait until you stop it, because only one XSEmu Core process runs at a time.")
-                                     : QStringLiteral("Warm-ups and other games wait until you stop it, because only one XSEmu Core process runs at a time."));
+        m_bannerHero->setLine(paused ? QStringLiteral("A paused game keeps its memory. Warm-ups and other games wait until you stop it, because only one emulator runs at a time.")
+                                     : QStringLiteral("Warm-ups and other games wait until you stop it, because only one emulator runs at a time."));
         m_resume->setText(paused ? QStringLiteral("Resume") : QStringLiteral("Back to game"));
         m_resume->setIconName(paused ? QStringLiteral("play-bold") : QString());
         m_resume->setVisible(st != EmulatorController::State::Stopping);
@@ -579,7 +579,7 @@ void LibraryPage::refreshState()
             m_bannerHeld->setTone(Theme::Tone::Accent);
             m_bannerHeld->setText(runner.name);
             m_bannerHeld->setVisible(true);
-            m_bannerHero->setLine(QStringLiteral("%1 can't embed in XSEmu Core, so the game has a separate window. Pause and the overlay aren't available here; "
+            m_bannerHero->setLine(QStringLiteral("%1 can't embed in the launcher, so the game has a separate window. Pause and the overlay aren't available here; "
                                                  "Stop game ends it. Other games and warm-ups wait until it stops.").arg(runner.name));
             m_resume->setText(QStringLiteral("Show window"));
             m_resume->setIconName(QStringLiteral("play-bold"));

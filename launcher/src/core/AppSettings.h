@@ -151,10 +151,12 @@ public:
     bool windowGameBarAutoHide() const;
     void setWindowGameBarAutoHide(bool on);
 
-    // The runner a game uses unless its "runner" override names another (Runners ids; "xsemu").
+    // The runner a game uses unless its "runner" override names another, as stored: empty when none
+    // was chosen, and possibly an id no runner has any more (a removed Core). RunnerManager::runnerFor
+    // resolves what actually runs.
     QString defaultRunner() const;
     void setDefaultRunner(const QString& id);
-    // The runner this game runs with: its override, else the default.
+    // The runner this game asks for: its override, else the default, as stored (see defaultRunner).
     QString runnerFor(const QString& titleId) const;
     // Where runners are kept (empty: %LOCALAPPDATA%\XSEmu\runners; XSEMU_RUNNERS_DIR wins over it).
     QString runnersFolder() const;

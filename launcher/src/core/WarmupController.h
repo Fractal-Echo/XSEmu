@@ -69,8 +69,9 @@ public:
     ~WarmupController() override;
 
     void setRunners(RunnerManager* runners) { m_runners = runners; }
-    // The runner whose warm-up runs for this game: its "Runs with" choice (XSEmu without a game).
-    const RunnerSpec& runnerFor(const Game& game) const;
+    // The runner whose pre-cache runs for this game: what it runs with (RunnerManager::runnerFor);
+    // nullptr when there is none.
+    const RunnerSpec* runnerFor(const Game& game) const;
     // Why a warm-up for this game cannot start now (empty: it can); XSEmu's own warm-up never starts
     // while AppSettings::xsemuWarmup is off.
     QString checkStart(const Game& forGame = {}) const;

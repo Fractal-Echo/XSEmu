@@ -63,16 +63,22 @@ qint64 EmulatorController::launchNeedMb() const
     return m_settings.launchNeedMb() + kRamFloorMb;
 }
 
-const RunnerSpec& EmulatorController::runnerFor(const Game& game) const
+const RunnerSpec* EmulatorController::runnerFor(const Game& game) const
 {
-    const RunnerSpec* spec = m_runners ? m_runners->spec(m_settings.runnerFor(game.titleId())) : nullptr;
-    return spec ? *spec : Runners::defaultSpec();
+    if (!m_runners)
+        return Runners::find(m_settings.runnerFor(game.titleId()));
+    return m_runners->spec(m_runners->runnerFor(m_settings, game.titleId()));
 }
 
 const RunnerSpec& EmulatorController::runner() const
 {
-    const RunnerSpec* spec = m_runners ? m_runners->spec(m_runnerId) : nullptr;
-    return spec ? *spec : Runners::defaultSpec();
+    static const RunnerSpec none = [] {
+        RunnerSpec r;
+        r.install = RunnerSpec::Install::ReleaseAsset;
+        return r;
+    }();
+    const RunnerSpec* spec = m_runners ? m_runners->spec(m_runnerId) : Runners::find(m_runnerId);
+    return spec ? *spec : none;
 }
 
 EmulatorController::LaunchCheck EmulatorController::checkLaunch(const Game& game) const
@@ -90,10 +96,16 @@ EmulatorController::LaunchCheck EmulatorController::checkLaunch(const Game& game
         c.reason = other.reason();
         return c;
     }
-    const RunnerSpec& spec = runnerFor(game);
+    const RunnerSpec* chosen = runnerFor(game);
+    if (!chosen) {
+        c.problem = LaunchCheck::Problem::NoRunner;
+        c.reason = QStringLiteral("No runner is installed to run %1. Pick and install one on the Runners page, or choose one for this game.").arg(game.title());
+        return c;
+    }
+    const RunnerSpec& spec = *chosen;
     const QString emulator = m_settings.emulatorPath();
     if (spec.speaksCoreProtocol()) {
-        // The legacy Core: the launcher's own protocol, found through the emulator path in Settings.
+        // A protocol Core: the launcher's own protocol, found through the emulator path.
         if (!QFileInfo(emulator).isExecutable()) {
             c.problem = LaunchCheck::Problem::EmulatorMissing;
             c.reason = QStringLiteral("%1 was not found at %2.").arg(spec.name, QDir::toNativeSeparators(emulator));
@@ -104,16 +116,9 @@ EmulatorController::LaunchCheck EmulatorController::checkLaunch(const Game& game
             c.reason = build.problem();
             return c;
         }
-    } else if (!m_runners->isRunnable(spec.id)) {
+    } else if (!m_runners || !m_runners->isRunnable(spec.id)) {
         c.problem = LaunchCheck::Problem::RunnerNotInstalled;
         c.reason = QStringLiteral("%1 runs with %2, which is not installed. Install it on the Runners page, or pick another runner for this game.").arg(game.title(), spec.name);
-        return c;
-    } else if (spec.isBundled() && !QFileInfo::exists(m_runners->status(spec.id).executable)) {
-        // a program that comes with the launcher is not installed by anything: it is either beside
-        // the launcher or missing from the bundle
-        c.problem = LaunchCheck::Problem::EmulatorMissing;
-        c.reason = QStringLiteral("%1 was not found at %2. Update the launcher and its Core, or pick the legacy Core for this game.")
-                       .arg(spec.name, QDir::toNativeSeparators(m_runners->status(spec.id).executable));
         return c;
     } else if (const QString why = spec.runtimeProblem(); !why.isEmpty()) {
         // a runner that needs a Direct3D 12 runtime Windows 10 does not have beside it is refused here,
@@ -175,7 +180,7 @@ bool EmulatorController::start(const Game& game, quintptr hostWindow, QString* e
         return false;
     }
 
-    const RunnerSpec& spec = runnerFor(game);
+    const RunnerSpec& spec = *runnerFor(game);
     m_runnerId = spec.id;
     m_gameWindow = 0;
     m_windowReady = false;
@@ -541,7 +546,8 @@ void EmulatorController::setState(State s)
 void EmulatorController::simulateForScreenshot(State state, const Game& game, const Stats& stats)
 {
     m_game = game;
-    m_runnerId = runnerFor(game).id;
+    const RunnerSpec* spec = runnerFor(game);
+    m_runnerId = spec ? spec->id : QString();
     m_stats = stats;
     if (state != State::Idle && m_gate.isFree())
         m_gate.acquire(ProcessGate::Owner::Game, game.title(), [this] { simulateForScreenshot(State::Idle, m_game, {}); });

@@ -47,7 +47,7 @@ protected:
 private:
     void refresh();
     void refreshOverrides();
-    void refreshRunnerSettings(const RunnerSpec& runner);
+    void refreshRunnerSettings(const RunnerSpec* runner);
     void refreshRunProfile();
     void requestPlay();
     void onStats();
@@ -77,6 +77,7 @@ private:
     RunProfileEditor* m_profileEditor;
     Label* m_profileNote;
     QList<SegmentedControl*> m_overrideSegs; // one per override row, built on the first refresh
+    QList<QWidget*> m_overrideRows;          // the rows themselves, in the same order
     Label* m_presetNote = nullptr;           // what the active quality preset sets
     Label* m_consoleNote = nullptr;          // why the console row is pinned, when the runner has one preset
     QWidget* m_bar = nullptr;

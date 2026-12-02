@@ -383,8 +383,9 @@ void showNotEnoughRam(QWidget* window, const Game& game, const EmulatorControlle
 
 bool LaunchErrors::shadersCold(Services& s, const Game& game)
 {
-    if (!s.emulator.runnerFor(game).speaksCoreProtocol())
-        return false; // the cores built on VIctory keep their own cache; their pre-cache is optional
+    const RunnerSpec* runner = s.emulator.runnerFor(game);
+    if (!runner || !runner->speaksCoreProtocol())
+        return false; // a runner keeps its own cache; its pre-cache is optional
     switch (shownShaderState(s.settings, game.titleId(), s.settings.recentWarmups(), s.shaderCache.snapshot())) {
     case TitleShaderState::NeverWarmed:
     case TitleShaderState::LastRunIncomplete:
@@ -493,6 +494,21 @@ void LaunchErrors::showLaunchProblem(QWidget* window, Services& s, const Game& g
     case P::NotEnoughRam:
         showNotEnoughRam(window, game, check, retry);
         return;
+    case P::NoRunner: {
+        auto* d = new Dialog(window, 500);
+        begin(d, QStringLiteral("runner"), Theme::Tone::Accent, QStringLiteral("Pick a runner"));
+        d->body()->addWidget(paragraph(check.reason));
+        d->body()->addSpacing(12);
+        d->body()->addWidget(paragraph(QStringLiteral("XSEmu Launcher runs games with runners. The Runners page recommends one for this PC and installs it."),
+                                       Theme::Role::Text3, Label::Style::Small));
+        d->addButton(closeButton(d, QStringLiteral("Close")));
+        d->addButton(actionButton(d, QStringLiteral("Open Runners"), [window] {
+            if (auto* main = qobject_cast<MainWindow*>(window))
+                main->showPage(Page::Runners);
+        }, Button::Variant::Primary, QStringLiteral("runner")));
+        d->open();
+        return;
+    }
     case P::EmulatorMissing: {
         auto* d = new Dialog(window, 500);
         begin(d, QStringLiteral("file"), Theme::Tone::Danger, QStringLiteral("XSEmu.exe is missing"));
@@ -522,20 +538,20 @@ void LaunchErrors::showLaunchProblem(QWidget* window, Services& s, const Game& g
         return;
     }
     case P::RunnerNotInstalled: {
-        const RunnerSpec& runner = s.emulator.runnerFor(game);
+        const RunnerSpec& runner = *s.emulator.runnerFor(game);
         auto* d = new Dialog(window, 500);
         begin(d, QStringLiteral("download"), Theme::Tone::Accent, QStringLiteral("%1 is not installed").arg(runner.name));
         d->body()->addWidget(paragraph(check.reason));
-        d->addButton(actionButton(d, QStringLiteral("Play with XSEmu Core"), [&s, game, retry] {
-            s.settings.setGameOverride(game.titleId(), QStringLiteral("runner"), QString::fromLatin1(Runners::defaultRunnerId()));
-            retry();
+        d->addButton(actionButton(d, QStringLiteral("Open Runners"), [window] {
+            if (auto* main = qobject_cast<MainWindow*>(window))
+                main->showPage(Page::Runners);
         }, Button::Variant::Secondary));
         d->addButton(actionButton(d, QStringLiteral("Install %1").arg(runner.name), [&s, id = runner.id] { s.runners.install(id); }, Button::Variant::Primary, QStringLiteral("download")));
         d->open();
         return;
     }
     case P::RunnerRuntimeMissing: {
-        const RunnerSpec& runner = s.emulator.runnerFor(game);
+        const RunnerSpec& runner = *s.emulator.runnerFor(game);
         auto* d = new Dialog(window, 500);
         begin(d, QStringLiteral("warning"), Theme::Tone::Warning, QStringLiteral("%1 needs a newer Direct3D 12").arg(runner.name));
         d->body()->addWidget(paragraph(check.reason));

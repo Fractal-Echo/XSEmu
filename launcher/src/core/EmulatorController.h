@@ -65,7 +65,7 @@ public:
     };
 
     struct LaunchCheck {
-        enum class Problem { None, EmulatorMissing, EmulatorTooOld, RunnerNotInstalled, RunnerRuntimeMissing, GameFilesMissing, Busy, OtherEmulatorRunning, NotEnoughRam };
+        enum class Problem { None, NoRunner, EmulatorMissing, EmulatorTooOld, RunnerNotInstalled, RunnerRuntimeMissing, GameFilesMissing, Busy, OtherEmulatorRunning, NotEnoughRam };
         Problem problem = Problem::None;
         QString reason;          // a human sentence, empty when ok
         QStringList processes;   // OtherEmulatorRunning: "name pid"
@@ -78,11 +78,12 @@ public:
     EmulatorController(AppSettings& settings, ProcessGate& gate, QObject* parent = nullptr);
     ~EmulatorController() override;
 
-    // Third-party runners come from here; without it every game runs with XSEmu.
+    // Runners come from here, custom ones included; without it only the curated list is known.
     void setRunners(RunnerManager* runners) { m_runners = runners; }
-    // The runner a game would start with now (its setting, or XSEmu when that runner is unknown).
-    const RunnerSpec& runnerFor(const Game& game) const;
-    // The runner of the current (or last) run.
+    // The runner a game would start with now (RunnerManager::runnerFor); nullptr when there is none,
+    // so the player has to pick one first. Without a RunnerManager: the game's choice, if curated.
+    const RunnerSpec* runnerFor(const Game& game) const;
+    // The runner of the current (or last) run; a nameless one that runs nothing before the first run.
     const RunnerSpec& runner() const;
     bool canPause() const { return runner().canPause; }
     bool canOverlay() const { return runner().canOverlay; }
@@ -168,7 +169,7 @@ private:
     qint64 m_helloAfterMs = -1;
     qint64 m_playedMs = 0;
     RunnerManager* m_runners = nullptr;
-    QString m_runnerId = QString::fromLatin1(Runners::defaultRunnerId());
+    QString m_runnerId;
     quintptr m_gameWindow = 0;
     bool m_windowReady = false;
     QTimer m_windowTimer;

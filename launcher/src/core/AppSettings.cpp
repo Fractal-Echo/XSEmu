@@ -183,11 +183,7 @@ void AppSettings::setSteamGridDbKey(const QString& key) { write(Key::SteamGridDb
 bool AppSettings::artLookups() const { return read(Key::ArtLookups, true).toBool(); }
 void AppSettings::setArtLookups(bool on) { write(Key::ArtLookups, on); }
 
-QString AppSettings::defaultRunner() const
-{
-    // nothing stored: the Core the launcher carries (see Runners::defaultRunnerId), not a fixed id
-    return read(Key::DefaultRunner, QString::fromLatin1(Runners::defaultRunnerId())).toString();
-}
+QString AppSettings::defaultRunner() const { return read(Key::DefaultRunner).toString(); }
 void AppSettings::setDefaultRunner(const QString& id) { write(Key::DefaultRunner, id); }
 
 QString AppSettings::runnerFor(const QString& titleId) const
@@ -247,7 +243,7 @@ void AppSettings::removeCustomRunner(const QString& repo, const QString& runnerI
     }
 
     if (defaultRunner() == runnerId)
-        setDefaultRunner(fallbackRunner.isEmpty() || fallbackRunner == runnerId ? QString::fromLatin1(Runners::defaultRunnerId()) : fallbackRunner);
+        setDefaultRunner(fallbackRunner == runnerId ? QString() : fallbackRunner);
 
     QVariantMap games = readMap(Key::GameOverrides);
     bool touched = false;

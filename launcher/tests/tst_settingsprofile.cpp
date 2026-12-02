@@ -399,7 +399,7 @@ void TestSettingsProfile::applyToGameWritesTheGameOnly()
     QCOMPARE(s.defaultDeviceType(), QStringLiteral("lockhart"));
     QVERIFY(!s.overlayDefault());
     QVERIFY(s.crashDumps());
-    QCOMPARE(s.defaultRunner(), QStringLiteral("xsemu"));
+    QVERIFY(s.defaultRunner().isEmpty());
     QVERIFY(!s.xclDefault(QStringLiteral("display_mode")).isValid());
     QVERIFY(s.gameOverrides(QStringLiteral("Other")).isEmpty());
     QCOMPARE(apply(in, s, Target::Game, {}), 0);

@@ -76,14 +76,21 @@ void TestSavesPage::savesPageTransfersAndRestoresASlot()
     SaveTransfer::Target core;
     SaveTransfer::Target victory;
     for (const auto& target : SaveTransfer::targets(s.settings, s.runners.specs())) {
-        if (target.runner == QLatin1String("xsemu"))
-            core = target;
-        else if (target.runner == QLatin1String("victory-nvidia"))
+        if (target.runner == QLatin1String("victory-nvidia"))
             victory = target;
     }
-    QVERIFY(core.format && victory.format);
+    // the legacy Core 0.3.0 ran: the launcher no longer runs it, but its saves stay a source
+    QVERIFY(SaveTransfer::retiredTargets(s.settings, s.runners.specs()).isEmpty());
+    core = SaveTransfer::Target{QStringLiteral("xsemu"),
+                                QDir(roots.filePath(QStringLiteral("core"))).filePath(SaveTransfer::titleId() + QStringLiteral("/gamesave/00000000-0000-0000-0000-00007952987a")),
+                                SaveStore::Format::Core};
+    QVERIFY(victory.format);
     QString error;
     QVERIFY2(SaveStore::write(core.root, *core.format, incoming, &error), qPrintable(error));
+    const auto retired = SaveTransfer::retiredTargets(s.settings, s.runners.specs());
+    QCOMPARE(retired.size(), 1);
+    QCOMPARE(retired.first().runner, QStringLiteral("xsemu"));
+    QCOMPARE(QDir::cleanPath(retired.first().root), QDir::cleanPath(core.root));
     QVERIFY2(SaveStore::write(victory.root, *victory.format, previous, &error), qPrintable(error));
     MainWindow w(s);
     w.resize(1280, 720);
@@ -160,7 +167,8 @@ void TestSavesPage::customRunnerIsASaveSourceAndTarget()
     auto* destination = w.findChild<QComboBox*>(QStringLiteral("saveDestination"));
     QVERIFY(destination);
     QVERIFY2(destination->findData(custom->id) < 0, "a slot is not offered to its own runner");
-    QVERIFY2(destination->findData(QStringLiteral("xsemu")) >= 0, "the built-in runner is a destination");
+    QVERIFY2(destination->findData(QStringLiteral("darner")) >= 0, "a curated runner is a destination");
+    QVERIFY2(destination->findData(QStringLiteral("xsemu")) < 0, "a removed Core is never a destination");
 }
 
 QTEST_MAIN(TestSavesPage)

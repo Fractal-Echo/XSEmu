@@ -118,7 +118,9 @@ void TestQuickStart::installOnlyAfterConfirmationAndSaveOnlyToChosenGame()
     page.setStep(FirstLaunchPage::RunnerStep);
     page.show();
     QSignalSpy launches(&s.emulator, &EmulatorController::stateChanged);
-    QVERIFY(runner(page, QStringLiteral("xsemu"))->isChecked());
+    // runners only: no XSEmu Core row, and the recommended runner is picked once the GPU is known
+    QVERIFY(!runner(page, QStringLiteral("xsemu")));
+    QVERIFY(!runner(page, QStringLiteral("xsemu-core")));
     QTRY_VERIFY(runner(page, nvidia)->isChecked());
     const auto badges = runner(page, nvidia)->parentWidget()->findChildren<Badge*>();
     for (const QString& text : {QStringLiteral("Recommended for your GPU"), QStringLiteral("NVIDIA RTX"),
@@ -203,7 +205,7 @@ void TestQuickStart::canFinishWithoutAGame()
     page.setStep(FirstLaunchPage::FoldersStep);
     page.show();
     QVERIFY(click(page, QStringLiteral("Continue")));
-    QVERIFY(!runner(page, QStringLiteral("xsemu"))->isEnabled());
+    QVERIFY(!runner(page, QStringLiteral("darner"))->isEnabled());
     QVERIFY(click(page, QStringLiteral("Open library")));
     QVERIFY(s.settings.firstLaunchDone());
     QCOMPARE(s.settings.defaultRunner(), QStringLiteral("kelvaroq"));

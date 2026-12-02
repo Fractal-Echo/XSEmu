@@ -280,10 +280,10 @@ void confirmInstall(QWidget* window, Services& s, const QString& runnerId, std::
                                                                                : RunnerSpec::Vendor::Any;
     if (spec->recommendFor != RunnerSpec::Vendor::Any && spec->recommendFor != have) {
         const RunnerSpec* better = Runners::find(rec.runnerId);
+        const QString vendor = spec->recommendFor == RunnerSpec::Vendor::Amd ? QStringLiteral("AMD") : QStringLiteral("NVIDIA");
         d->body()->addSpacing(12);
-        d->body()->addWidget(new InfoNote(QStringLiteral("This runner is tuned for %1 GPUs. This PC has %2, so %3 is the better fit.")
-                                              .arg(spec->recommendFor == RunnerSpec::Vendor::Amd ? QStringLiteral("AMD") : QStringLiteral("NVIDIA"),
-                                                   hw.gpuNameOrUnknown(), better ? better->name : QStringLiteral("XSEmu Core")),
+        d->body()->addWidget(new InfoNote(better ? QStringLiteral("This runner is tuned for %1 GPUs. This PC has %2, so %3 is the better fit.").arg(vendor, hw.gpuNameOrUnknown(), better->name)
+                                                 : QStringLiteral("This runner is tuned for %1 GPUs, and this PC has %2.").arg(vendor, hw.gpuNameOrUnknown()),
                                           Theme::Tone::Warning, QStringLiteral("warning")));
     }
     for (const QString& note : {build ? spec->buildNote : QString(), spec->note}) {
@@ -697,7 +697,7 @@ bool removeCustomRunner(Services& s, const QString& runnerId, QString* error)
             *error = QStringLiteral("Only a runner you added yourself can be removed.");
         return false;
     }
-    // a default that named it goes to the runner this PC is recommended, XSEmu Core when there is none
+    // a default that named it goes to the runner this PC is recommended, or to none
     return s.runners.removeCustomRunner(runnerId, recommendation(s).runnerId, error);
 }
 

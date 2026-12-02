@@ -106,6 +106,9 @@ void TestControllers::init()
     m_settings = std::make_unique<AppSettings>(m_dir->filePath(QStringLiteral("settings.ini")));
     m_settings->setLaunchNeedMb(0);
     m_settings->setXsemuWarmup(true);
+    // these tests drive the protocol Core (fake-xsemu through XSEMU_EMULATOR): it is no default any
+    // more, so every game asks for it here unless a test picks a runner
+    m_settings->setDefaultRunner(QString::fromLatin1(Runners::kProtocolCore));
     m_gate = std::make_unique<ProcessGate>();
 }
 
@@ -146,7 +149,7 @@ void TestControllers::runnerPrecacheRunsEachStep()
     RunnerManager runners;
     WarmupController w(*m_settings, *m_gate);
     w.setRunners(&runners);
-    QCOMPARE(w.runnerFor(game).id, QStringLiteral("kelvaroq"));
+    QCOMPARE(w.runnerFor(game)->id, QStringLiteral("kelvaroq"));
     QVERIFY2(w.checkStart(game).isEmpty(), qPrintable(w.checkStart(game)));
     QStringList steps;
     connect(&w, &WarmupController::progressChanged, this, [&] {
@@ -620,7 +623,7 @@ void TestControllers::eachRunnerTakesItsOwnGameSettings()
     QVERIFY(f.settings.isEmpty());
     QCOMPARE(f.options.size(), 1);
     QCOMPARE(f.options.first().key, QStringLiteral("ambient"));
-    const RunnerSpec& legacy = *Runners::find(Runners::XSEmuLegacy);
+    const RunnerSpec& legacy = *Runners::find(Runners::kProtocolCore);
     QVERIFY(legacy.settings.isEmpty());
     QVERIFY(legacy.options.isEmpty());
 
@@ -1067,7 +1070,7 @@ void TestControllers::aRunnerWithoutPrecacheSaysSo()
     RunnerManager runners;
     WarmupController w(*m_settings, *m_gate);
     w.setRunners(&runners);
-    QCOMPARE(w.runnerFor(game).id, id);
+    QCOMPARE(w.runnerFor(game)->id, id);
     QCOMPARE(w.checkStart(game), spec->precacheUnsupportedReason());
     QString error;
     QVERIFY(!w.start(false, game, &error));

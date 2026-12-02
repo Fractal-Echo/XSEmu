@@ -27,6 +27,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -212,14 +213,9 @@ void TestRunnerState::precacheCapabilitiesMatchInCardsAndWarmupPicker()
     QVERIFY(QTest::qWaitForWindowExposed(&w));
 
     w.showPage(Page::Runners);
-    auto* core = w.findChild<QWidget*>(QStringLiteral("runner-xsemu"));
-    QVERIFY(core);
-    auto* coreBadge = core->findChild<Badge*>(QStringLiteral("runnerPrecache"));
-    QVERIFY(coreBadge);
-    QVERIFY(coreBadge->text().endsWith(QStringLiteral("(off in this build)")));
-    s.settings.setXsemuWarmup(true);
-    QVERIFY(!coreBadge->text().contains(QStringLiteral("(off in this build)")));
-    s.settings.setXsemuWarmup(false);
+    // runners only: no XSEmu Core card on the Runners page, and no row for it in any picker
+    QVERIFY(!w.findChild<QWidget*>(QStringLiteral("runner-xsemu")));
+    QVERIFY(!w.findChild<QWidget*>(QStringLiteral("runner-xsemu-core")));
 
     w.showPage(Page::Warmup);
     auto* selector = w.findChild<RunsWithSelector*>(QStringLiteral("warmupRunner"));
@@ -227,7 +223,9 @@ void TestRunnerState::precacheCapabilitiesMatchInCardsAndWarmupPicker()
     selector->openPicker();
     auto* popup = w.findChild<QWidget*>(QStringLiteral("runsWithPicker"));
     QVERIFY(popup && popup->isVisible());
-    for (const auto& [id, method] : {std::pair{"xsemu", "Built-in warm-up"}, std::pair{"kelvaroq", "Shader preload"},
+    QVERIFY(!popup->findChild<QWidget*>(QStringLiteral("runsWith-xsemu")));
+    QVERIFY(!popup->findChild<QWidget*>(QStringLiteral("runsWith-xsemu-core")));
+    for (const auto& [id, method] : {std::pair{"kelvaroq", "Shader preload"},
                                     std::pair{"victory-nvidia", "victory.exe warm"}, std::pair{"victory-dexnom", "victory.exe warm"},
                                     std::pair{"victory-7900xtx", "Shaders + warm --used"}, std::pair{"coolfox", "Shaders + warm --used"},
                                     std::pair{"percyscarlett", ""}, std::pair{"xvalkyrie", ""}, std::pair{"openscarlett", ""}}) {
@@ -354,7 +352,8 @@ void TestRunnerState::runnerPickerKeepsItsRowsAndActionsInBounds()
     QVERIFY(popup);
     const auto* card = popup->findChild<QWidget*>(QStringLiteral("runsWithCard"));
     auto* list = popup->findChild<QScrollArea*>();
-    const auto* core = popup->findChild<QWidget*>(QStringLiteral("runsWith-xsemu"));
+    const auto rows = popup->findChildren<QWidget*>(QRegularExpression(QStringLiteral("^runsWith-")));
+    const auto* core = rows.isEmpty() ? nullptr : rows.first(); // the top row
     auto* install = popup->findChild<QAbstractButton*>(QStringLiteral("runsWithInstall-coolfox"));
     const auto* manage = popup->findChild<QAbstractButton*>(QStringLiteral("manageRunners"));
     QVERIFY(card && list && core && install && manage);

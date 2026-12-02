@@ -26,6 +26,8 @@
 
 namespace {
 
+const QString kPickRunner = QStringLiteral("Pick a runner");
+
 // How a runner shows on this PC, in the picker's words.
 QString pickerLine(Services& s, const RunnerSpec& spec)
 {
@@ -263,13 +265,13 @@ void RunsWithSelector::setGame(const Game& game)
 
 QString RunsWithSelector::runnerId() const
 {
-    const QString id = m_s.settings.runnerFor(m_game.titleId());
-    return m_s.runners.spec(id) ? id : QString::fromLatin1(Runners::defaultRunnerId());
+    return m_s.runners.runnerFor(m_s.settings, m_game.titleId());
 }
 
 QString RunsWithSelector::trailing() const
 {
-    return runnerId() == m_s.settings.defaultRunner() ? QStringLiteral("Default") : QString();
+    const QString id = runnerId();
+    return !id.isEmpty() && id == m_s.runners.defaultRunner(m_s.settings) ? QStringLiteral("Default") : QString();
 }
 
 QSize RunsWithSelector::minimumSizeHint() const
@@ -283,7 +285,7 @@ QSize RunsWithSelector::sizeHint() const
 {
     const RunnerSpec* spec = m_s.runners.spec(runnerId());
     const int label = QFontMetrics(Theme::font(13)).horizontalAdvance(QStringLiteral("Runs with"));
-    const int name = QFontMetrics(Theme::font(14, 600)).horizontalAdvance(spec ? spec->name : QString());
+    const int name = QFontMetrics(Theme::font(14, 600)).horizontalAdvance(spec ? spec->name : kPickRunner);
     const QString tail = trailing();
     const int tailW = tail.isEmpty() ? 0 : 6 + QFontMetrics(Theme::font(12)).horizontalAdvance(tail);
     // the name and the "Default" tail end 8 px before the chevron, so neither runs under it; the
@@ -305,8 +307,7 @@ static QColor vendorColor(const RunnerSpec& spec)
 void RunsWithSelector::paintEvent(QPaintEvent*)
 {
     const RunnerSpec* spec = m_s.runners.spec(runnerId());
-    if (!spec)
-        return;
+    const QString title = spec ? spec->name : kPickRunner;
     const Palette& c = Theme::instance().palette();
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
@@ -325,23 +326,23 @@ void RunsWithSelector::paintEvent(QPaintEvent*)
 
     int x = int(box.left()) + 8;
     const QRect icon(x, (height() - 16) / 2, 16, 16);
-    if (spec->shipsWithLauncher())
+    if (spec && spec->shipsWithLauncher())
         p.drawPixmap(icon, Icon::appMark(16, devicePixelRatioF()));
     else
-        Icon::paint(p, QRectF(icon), QStringLiteral("runner-bold"), vendorColor(*spec), 15);
+        Icon::paint(p, QRectF(icon), QStringLiteral("runner-bold"), spec ? vendorColor(*spec) : c.warning, 15);
     x += 22;
     p.setFont(Theme::font(14, 600));
-    p.setPen(Theme::instance().isDark() ? QColor(Qt::white) : c.text);
+    p.setPen(!spec ? c.warning : Theme::instance().isDark() ? QColor(Qt::white) : c.text);
     const int chevronLeft = int(box.right()) - 22;
     const QString tail = trailing();
     const int tailW = tail.isEmpty() ? 0 : 6 + QFontMetrics(Theme::font(12)).horizontalAdvance(tail);
     const int room = chevronLeft - 8 - x; // the name and the tail end 8 px before the chevron
-    const int name = p.fontMetrics().horizontalAdvance(spec->name);
+    const int name = p.fontMetrics().horizontalAdvance(title);
     if (name + tailW > room) {
         p.drawText(QRect(x, 0, qMax(0, room), height()), Qt::AlignVCenter | Qt::AlignLeft,
-                   p.fontMetrics().elidedText(spec->name, Qt::ElideRight, qMax(0, room)));
+                   p.fontMetrics().elidedText(title, Qt::ElideRight, qMax(0, room)));
     } else {
-        p.drawText(QRect(x, 0, name + 1, height()), Qt::AlignVCenter | Qt::AlignLeft, spec->name);
+        p.drawText(QRect(x, 0, name + 1, height()), Qt::AlignVCenter | Qt::AlignLeft, title);
         if (!tail.isEmpty()) {
             x += name + 6;
             p.setFont(Theme::font(12));
@@ -404,14 +405,14 @@ void RunsWithSelector::openPicker()
     v->addWidget(scroll, 1);
 
     const QString chosen = runnerId();
-    const QString def = m_s.settings.defaultRunner();
+    const QString def = m_s.runners.defaultRunner(m_s.settings);
     const QString recommended = RunnerUi::recommendation(m_s).runnerId;
     const QString titleId = m_game.titleId();
     for (const RunnerSpec* runner : RunnerUi::displayOrder(m_s)) {
         const RunnerSpec& spec = *runner;
         const QString id = spec.id;
         auto pick = [this, pop, id, titleId, def] {
-            if (id == def)
+            if (id == def && def == m_s.settings.defaultRunner())
                 m_s.settings.clearGameOverride(titleId, QStringLiteral("runner"));
             else
                 m_s.settings.setGameOverride(titleId, QStringLiteral("runner"), id);

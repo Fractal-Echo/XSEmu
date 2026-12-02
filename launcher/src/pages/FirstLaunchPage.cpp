@@ -678,7 +678,7 @@ void FirstLaunchPage::refreshRunners()
     else if (!hasGame)
         m_runnerContext->setText(QStringLiteral("No game detected. Go back to add a folder, or choose a runner later from Game details."));
     else if (!m_s.hardware.ready())
-        m_runnerContext->setText(QStringLiteral("Detecting your GPU… XSEmu Core is selected for now unless you choose another runner."));
+        m_runnerContext->setText(QStringLiteral("Detecting your GPU… Choose a runner, or wait a moment for the recommendation."));
     else
         m_runnerContext->setText(rec.reason);
     m_runnerGame->setEnabled(hasGame && !pending && !scanning);
@@ -731,10 +731,18 @@ void FirstLaunchPage::refreshRunnerAction()
     using State = RunnerManager::State;
     const QString& id = m_runnerChoice;
     const RunnerSpec* spec = m_s.runners.spec(id);
-    if (!spec) // its catalogue entry was removed; refreshRunners() picks another one
-        return;
-    const auto status = m_s.runners.status(id);
     const bool hasGame = m_runnerGame->currentData().isValid();
+    if (!spec) {
+        // nothing recommended for this PC and nothing chosen yet: the player picks a row first
+        m_back->setEnabled(true);
+        m_skip->setText(QStringLiteral("Skip for now"));
+        m_skip->setVisible(hasGame);
+        m_next->setEnabled(!hasGame);
+        m_next->setText(hasGame ? QStringLiteral("Pick a runner") : QStringLiteral("Open library"));
+        m_runnerNotice->setVisible(false);
+        return;
+    }
+    const auto status = m_s.runners.status(id);
     const bool pending = !m_installRunner.isEmpty();
     const bool runnable = m_s.runners.isRunnable(id);
     const bool canInstall = (status.state == State::NotInstalled || status.state == State::Failed)

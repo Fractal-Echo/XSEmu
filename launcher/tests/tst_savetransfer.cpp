@@ -50,11 +50,28 @@ private slots:
             if (target.format)
                 ++usable;
         }
-        // the legacy Core keeps the XCL layout; the bundled XSEmu Core is a VIctory-lineage profile,
-        // and so is Darner, which names its profile DARNER_DATA_DIR
-        QCOMPARE(usable, 14);
-        QCOMPARE(targets.size(), 16);
+        // every runner but two has a VIctory-lineage profile; Darner names its profile DARNER_DATA_DIR
+        QCOMPARE(usable, 12);
+        QCOMPARE(targets.size(), 14);
         QVERIFY(!QDir(temp.filePath(QStringLiteral("runners"))).exists());
+
+        // the Cores 0.3.0 shipped are sources only, and only where their save folders exist
+        QVERIFY(SaveTransfer::retiredTargets(settings, curated).isEmpty());
+        const QString scid = QStringLiteral("00000000-0000-0000-0000-00007952987a");
+        const QString legacy = temp.filePath(QStringLiteral("core/") + SaveTransfer::titleId() + QStringLiteral("/gamesave/") + scid);
+        const QString bundled = QDir(Paths::runnerDir(QStringLiteral("xsemu-core"))).filePath(QStringLiteral("data/7952987A/saves/0009000000000001/") + scid);
+        QVERIFY(QDir().mkpath(legacy));
+        QVERIFY(QDir().mkpath(bundled));
+        const auto retired = SaveTransfer::retiredTargets(settings, curated);
+        QCOMPARE(retired.size(), 2);
+        QCOMPARE(retired.at(0).runner, QStringLiteral("xsemu-core"));
+        QCOMPARE(retired.at(0).format, SaveStore::Format::Victory);
+        QCOMPARE(QDir::cleanPath(retired.at(0).root), QDir::cleanPath(bundled));
+        QCOMPARE(retired.at(1).runner, QStringLiteral("xsemu"));
+        QCOMPARE(retired.at(1).format, SaveStore::Format::Core);
+        QCOMPARE(QDir::cleanPath(retired.at(1).root), QDir::cleanPath(legacy));
+        QCOMPARE(SaveTransfer::retiredName(QStringLiteral("xsemu-core")), QStringLiteral("XSEmu Core (removed)"));
+        QVERIFY(SaveTransfer::retiredName(QStringLiteral("darner")).isEmpty());
     }
 
     // A custom runner is a VIctory-lineage fork, so its profile is a save location like the curated

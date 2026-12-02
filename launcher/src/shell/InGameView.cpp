@@ -880,7 +880,7 @@ void InGameView::refresh()
     const bool live = !exit && st != S::Idle;
 
     m_title->setText(g.title());
-    m_runner->setText(m_s.emulator.runnerFor(g).name);
+    m_runner->setText(m_s.emulator.runner().name);
     m_cover->setArt(m_s.art(g.titleId(), CoverCache::Kind::Grid));
 
     m_spinner->setVisible(live && (st == S::Booting || st == S::Stopping));

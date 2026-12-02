@@ -2,7 +2,10 @@
 // asset over file:// with its SHA-256, and a source build from a local Git repository).
 #include "AppSettings.h"
 #include "DiskSpace.h"
+#include "EmulatorController.h"
+#include "Game.h"
 #include "Paths.h"
+#include "ProcessGate.h"
 #include "ProgressParsers.h"
 #include "Runner.h"
 #include "RunnerInstall.h"
@@ -64,7 +67,7 @@ private slots:
     void portWatchLaunchContracts();
     void darnerReplacesVictoryNvidia();
     void darnerCarriesVictoryNvidiaSettings();
-    void bundledCoreContract();
+    void defaultRunnerFallsBackToARunner();
     void recommendation();
     void parsers_data();
     void parsers();
@@ -230,13 +233,13 @@ void TestRunners::initTestCase()
 void TestRunners::curatedList()
 {
     const QList<RunnerSpec>& list = Runners::curated();
-    QCOMPARE(list.size(), 16);
-    // the XSEmu Core first, its legacy Core second: both ship with the launcher
-    QCOMPARE(list.first().id, QString::fromLatin1(Runners::XSEmuCore));
-    QCOMPARE(list.at(1).id, QString::fromLatin1(Runners::XSEmuLegacy));
-    QVERIFY(list.first().isBundled());
-    QVERIFY(list.at(1).speaksCoreProtocol());
+    QCOMPARE(list.size(), 14);
+    // runners only: no Core ships with the launcher, and the protocol Core is in the list only while
+    // XSEMU_EMULATOR names a program (this test sets none)
+    QVERIFY(!Runners::find(QStringLiteral("xsemu")));
+    QVERIFY(!Runners::find(QStringLiteral("xsemu-core")));
     for (const RunnerSpec& r : list) {
+        QVERIFY2(!r.shipsWithLauncher() && !r.speaksCoreProtocol(), qPrintable(r.id));
         QVERIFY2(Runners::find(r.id) == &r, qPrintable(r.id));
         QVERIFY2(r.isPinned() || r.shipsWithLauncher(), qPrintable(r.id)); // the feed re-pins the Windows-only ones here
         if (!r.speaksCoreProtocol()) {
@@ -251,12 +254,9 @@ void TestRunners::curatedList()
             QCOMPARE(r.consoleOnly, QStringLiteral("anaconda"));
         else if (r.id == QLatin1String("victory-lite"))
             QCOMPARE(r.consoleOnly, QStringLiteral("lockhart"));
-        else if (r.id == QLatin1String(Runners::XSEmuCore))
-            QCOMPARE(r.consoleOnly, QStringLiteral("lockhart")); // its command line always asks for a Series S
         else
             QVERIFY2(r.consoleOnly.isEmpty(), qPrintable(r.id));
     }
-    QVERIFY(!Runners::find(Runners::XSEmuLegacy)->pinsConsole());
     QVERIFY(Runners::find(QStringLiteral("victory-dexnom"))->pinsConsole());
     QVERIFY(Runners::find(QStringLiteral("victory-lite"))->pinsConsole());
 
@@ -795,64 +795,65 @@ void TestRunners::meshShaderFamilies()
     QCOMPARE(rec(Runners::kVendorNvidia, QStringLiteral("NVIDIA GeForce GTX 1080"), 4), QStringLiteral("darner"));
     QCOMPARE(rec(Runners::kVendorAmd, QStringLiteral("AMD Radeon RX 580"), 4), QStringLiteral("victory-dexnom"));
     QCOMPARE(rec(Runners::kVendorAmd, QStringLiteral("AMD Radeon RX Vega 64"), 4), QStringLiteral("victory-dexnom"));
-    QCOMPARE(rec(Runners::kVendorIntel, QStringLiteral("Intel Iris Xe Graphics"), 6), QStringLiteral("xsemu"));
+    QCOMPARE(rec(Runners::kVendorIntel, QStringLiteral("Intel Iris Xe Graphics"), 6), QString());
 }
 
-// The bundled XSEmu Core is the launcher's own emulator, built from core/: it ships beside the
-// launcher, runs as a program of its own, and is started with VIctory-NVIDIA's command line.
-void TestRunners::bundledCoreContract()
+// A game runs with what it chose while that names a runner, else the default. A choice that names no
+// runner any more (the XSEmu Cores 0.3.0 offered) is passed over, never rewritten: the default takes
+// its place, then the first installed runner, then none, and the stored settings stay as they were.
+void TestRunners::defaultRunnerFallsBackToARunner()
 {
-    const RunnerSpec* core = Runners::find(Runners::XSEmuCore);
-    QVERIFY(core);
-    QCOMPARE(core->install, RunnerSpec::Install::Bundled);
-    QVERIFY(core->isBundled());
-    QVERIFY(core->shipsWithLauncher());
-    QVERIFY(!core->speaksCoreProtocol());
-    QCOMPARE(core->executable, QStringLiteral("XSEmuCore.exe"));
-    QCOMPARE(core->repo, QStringLiteral("zortos293/xsemu"));
-    QVERIFY(core->windowsOnly);
-    // its command line always asks for a Series S, so the launcher says so and writes no console choice
-    QCOMPARE(core->consoleOnly, QStringLiteral("lockhart"));
-    QCOMPARE(core->stop, RunnerSpec::Stop::CloseWindow);
-    QCOMPARE(core->embed, RunnerSpec::Embed::Docked);
-    QVERIFY(!core->canPause && !core->canOverlay);
-    QCOMPARE(core->precache.size(), 1);
-    QCOMPARE(core->precache.first().args, QStringList{QStringLiteral("warm")});
+    QTemporaryDir dir;
+    const QByteArray env = qgetenv("XSEMU_RUNNERS_DIR");
+    qputenv("XSEMU_RUNNERS_DIR", dir.filePath(QStringLiteral("runners")).toUtf8());
+    Game game;
+    game.folder = dir.filePath(QStringLiteral("Signal Garden"));
+    game.identityName = QStringLiteral("Fixture.SignalGarden");
+    const QString titleId = game.titleId();
+    {
+        AppSettings settings(dir.filePath(QStringLiteral("settings.ini")));
+        settings.setDefaultRunner(QStringLiteral("xsemu-core"));
+        settings.setGameOverride(titleId, QStringLiteral("runner"), QStringLiteral("xsemu"));
+        RunnerManager m;
+        m.setSettings(&settings);
 
-    // it is a file in the launcher's own folder, not something that is installed
-    QCOMPARE(core->bundledProgram(), QDir(Paths::coreDir()).filePath(QStringLiteral("XSEmuCore.exe")));
-    QCOMPARE(core->pinnedVersion(), QString());
-    QVERIFY(!core->isPinned());
+        // nothing installed: no runner, so Play asks the player to pick one
+        QVERIFY(m.defaultRunner(settings).isEmpty());
+        QVERIFY(m.runnerFor(settings, titleId).isEmpty());
+        QVERIFY(m.runnerFor(settings, QStringLiteral("11111111")).isEmpty());
+        ProcessGate gate;
+        EmulatorController emu(settings, gate);
+        emu.setRunners(&m);
+        QVERIFY(!emu.runnerFor(game));
+        QCOMPARE(emu.checkLaunch(game).problem, EmulatorController::LaunchCheck::Problem::NoRunner);
 
-    const QString game = QDir::toNativeSeparators(QStringLiteral("C:/Games/My Dump/game_scarlett_master.exe"));
-    const auto tokens = core->tokens(QStringLiteral("C:/Games/My Dump"), game, QStringLiteral("7952987A"), QStringLiteral("lockhart"), 0);
-    QCOMPARE(core->runArguments(tokens, {}, {}), (QStringList{QStringLiteral("play"), game, QStringLiteral("--series-s")}));
-    // its frame cap is an argument: `victory play` clears the VICTORY_* variables it was started with
-    QCOMPARE(core->runArguments(tokens, {}, {{QStringLiteral("fps"), QStringLiteral("16667")}}),
-             (QStringList{QStringLiteral("play"), game, QStringLiteral("--series-s"), QStringLiteral("--set"),
-                          QStringLiteral("VICTORY_FRAME_INTERVAL_US=16667")}));
+        // one installed runner: both the game and the default fall back to it
+        const RunnerSpec* k = Runners::find(QStringLiteral("kelvaroq"));
+        QVERIFY(QDir().mkpath(QFileInfo(QDir(k->installDir()).filePath(k->executable)).absolutePath()));
+        QFile exe(QDir(k->installDir()).filePath(k->executable));
+        QVERIFY(exe.open(QIODevice::WriteOnly));
+        exe.write("engine");
+        exe.close();
+        QFile rec(QDir(k->dataDir()).filePath(QStringLiteral("runner.json")));
+        QVERIFY(rec.open(QIODevice::WriteOnly));
+        rec.write(QJsonDocument(QJsonObject{{QStringLiteral("id"), k->id}, {QStringLiteral("version"), k->pinnedVersion()}, {QStringLiteral("executable"), k->executable}}).toJson());
+        rec.close();
+        QVERIFY(m.isRunnable(k->id));
+        QCOMPARE(m.defaultRunner(settings), k->id);
+        QCOMPARE(m.runnerFor(settings, titleId), k->id);
+        QCOMPARE(emu.runnerFor(game)->id, k->id);
 
-    qputenv("VICTORY_CONFIG", "C:/somewhere/victory.toml");
-    qputenv("VICTORY_KEYS", "C:/somewhere/keys.ini");
-    const QProcessEnvironment env = core->processEnvironment(tokens, {}, false, {});
-    // {runnerDir} is native; the spec's "/cache" stays as written, as it does for the VIctory forks
-    const QString runnerDir = QDir::toNativeSeparators(Paths::runnerDir(Runners::XSEmuCore));
-    QCOMPARE(env.value(QStringLiteral("VICTORY_HOME")), runnerDir);
-    QCOMPARE(env.value(QStringLiteral("VICTORY_GAME_DIR")), QDir::toNativeSeparators(QFileInfo(game).absolutePath()));
-    QCOMPARE(env.value(QStringLiteral("VICTORY_CACHE_DIR")), runnerDir + QStringLiteral("/cache"));
-    QCOMPARE(env.value(QStringLiteral("VICTORY_DATA_DIR")), runnerDir + QStringLiteral("/data"));
-    QCOMPARE(env.value(QStringLiteral("VICTORY_PIPELINE_BOOK")), QStringLiteral("1"));
-    QCOMPARE(env.value(QStringLiteral("VICTORY_HOST_WAVE")), QStringLiteral("32"));
-    // play refuses keys it was not given and stops on a config file that is not there: neither is passed on
-    QVERIFY(!env.contains(QStringLiteral("VICTORY_CONFIG")));
-    QVERIFY(!env.contains(QStringLiteral("VICTORY_KEYS")));
-    qunsetenv("VICTORY_CONFIG");
-    qunsetenv("VICTORY_KEYS");
+        // a default the player chose wins over the fallback, installed or not
+        settings.setDefaultRunner(QStringLiteral("darner"));
+        QCOMPARE(m.runnerFor(settings, titleId), QStringLiteral("darner"));
+        settings.setDefaultRunner(QStringLiteral("xsemu-core"));
 
-    // a game runs with the Core the launcher carries: here that is the legacy Core (no core/XSEmuCore.exe
-    // beside this test binary), which is what a bundle that has not been updated to the new Core has too
-    QVERIFY(!QFileInfo::exists(core->bundledProgram()));
-    QCOMPARE(QString::fromLatin1(Runners::defaultRunnerId()), QString::fromLatin1(Runners::XSEmuLegacy));
+        // the stored choices are untouched
+        QCOMPARE(settings.defaultRunner(), QStringLiteral("xsemu-core"));
+        QCOMPARE(settings.runnerFor(titleId), QStringLiteral("xsemu"));
+    }
+    resetLocations();
+    qputenv("XSEMU_RUNNERS_DIR", env);
 }
 
 void TestRunners::portWatchLaunchContracts()
@@ -1039,8 +1040,8 @@ void TestRunners::darnerCarriesVictoryNvidiaSettings()
 void TestRunners::recommendation()
 {
     auto all = [](const QString&) { return true; };
-    const QString core = QString::fromLatin1(Runners::defaultRunnerId());
-    auto none = [core](const QString& id) { return id == core; };
+    const QString core; // nothing fits: no runner is recommended, and the reason says to pick one
+    auto none = [](const QString&) { return false; };
     const auto vram = [](int gigabytes) { return quint64(gigabytes) * kGb; };
     QCOMPARE(Runners::recommend(Runners::kVendorAmd, QStringLiteral("Radeon RX 7900 XTX"), vram(24), 64 * kGb, all).runnerId, QStringLiteral("victory-7900xtx"));
     QCOMPARE(Runners::recommend(Runners::kVendorAmd, QStringLiteral("Radeon RX 7800 XT"), vram(16), 32 * kGb, all).runnerId, QStringLiteral("victory-dexnom"));
@@ -1056,10 +1057,11 @@ void TestRunners::recommendation()
     QCOMPARE(Runners::recommend(Runners::kVendorNvidia, {}, vram(12), 32 * kGb, withoutVictoryNvidia).runnerId, QStringLiteral("kelvaroq"));
     QCOMPARE(Runners::recommend(Runners::kVendorNvidia, {}, vram(12), 32 * kGb, none).runnerId, core);
     QCOMPARE(Runners::recommend(Runners::kVendorIntel, QStringLiteral("Arc A770"), vram(8), 32 * kGb, all).runnerId, core);
-    QCOMPARE(Runners::recommend(0, {}, 0, 32 * kGb, all).runnerId, QStringLiteral("xsemu"));
+    QCOMPARE(Runners::recommend(0, {}, 0, 32 * kGb, all).runnerId, core);
     const auto blocked = Runners::recommend(Runners::kVendorAmd, QStringLiteral("Radeon"), vram(16), 64 * kGb, none);
-    QCOMPARE(blocked.runnerId, QStringLiteral("xsemu"));
+    QCOMPARE(blocked.runnerId, core);
     QVERIFY(blocked.reason.contains(QStringLiteral("AMD")));
+    QVERIFY(blocked.reason.contains(QStringLiteral("Runners page")));
 
     // A GPU with little VRAM is picked by that, not by its vendor: VIctory-LITE declares a 2-6 GB
     // VRAM window and 16 GB of RAM, so it wins over every vendor fork inside it, and nowhere else.

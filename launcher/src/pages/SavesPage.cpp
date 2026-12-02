@@ -193,7 +193,10 @@ SavesPage::SavesPage(Services& services, QWidget* parent)
 QString SavesPage::runnerName(const QString& id) const
 {
     const RunnerSpec* spec = m_s.runners.spec(id);
-    return spec ? spec->name : id;
+    if (spec)
+        return spec->name;
+    const QString retired = SaveTransfer::retiredName(id);
+    return retired.isEmpty() ? id : retired;
 }
 
 void SavesPage::showEvent(QShowEvent* event)
@@ -212,15 +215,19 @@ void SavesPage::refresh()
     m_rescan->setEnabled(false);
     const QPointer<SavesPage> self = this;
     const QString appData = Paths::launcherDataDir();
-    const auto targets = SaveTransfer::targets(m_s.settings, m_s.runners.specs());
-    QThreadPool::globalInstance()->start([self, appData, targets] {
+    const auto retired = SaveTransfer::retiredTargets(m_s.settings, m_s.runners.specs());
+    const auto targets = SaveTransfer::targets(m_s.settings, m_s.runners.specs()) + retired;
+    QThreadPool::globalInstance()->start([self, appData, targets, retiredCount = retired.size()] {
         QList<Inventory> inventory;
-        for (const auto& target : targets) {
+        for (qsizetype i = 0; i < targets.size(); ++i) {
+            const auto& target = targets[i];
             Inventory runner;
             runner.target = target;
             if (target.format) {
                 runner.entries = SaveStore::list(target.root, *target.format, &runner.warning);
-                runner.backups = SaveTransfer::backups(target, appData);
+                // a retired Core is a source only: no backup is ever restored into it
+                if (i < targets.size() - retiredCount)
+                    runner.backups = SaveTransfer::backups(target, appData);
             }
             inventory.append(std::move(runner));
         }
@@ -263,6 +270,9 @@ void SavesPage::render(const QList<Inventory>& inventory)
             label->setContentsMargins(16, 14, 16, 14);
             add(label);
         };
+        const bool retired = !m_s.runners.spec(target.runner) && !SaveTransfer::retiredName(target.runner).isEmpty();
+        if (retired)
+            note(QStringLiteral("This launcher no longer runs this Core. Its saves stay where they are; transfer them to a runner to keep playing."), Theme::Role::Text2);
         if (!target.format)
             note(QStringLiteral("Saves and transfers for %1 aren’t verified for this runner yet.").arg(game.isEmpty() ? QStringLiteral("this game") : game), Theme::Role::Text2);
         else if (count == 0 && runner.warning.isEmpty())

@@ -362,7 +362,7 @@ public:
                                      : QStringLiteral("This release publishes no SHA-256, so the download cannot be checked against the publisher's hash."));
         }
         RunnerUi::updatePrecacheBadge(m_precache, m_spec, m_s.settings.xsemuWarmup());
-        m_default->setVisible(m_s.settings.defaultRunner() == m_spec.id);
+        m_default->setVisible(m_s.runners.defaultRunner(m_s.settings) == m_spec.id);
         const Runners::Recommendation rec = RunnerUi::recommendation(m_s);
         m_recommended->setText(RunnerUi::recommendedBadge(rec));
         m_recommended->setVisible(!m_spec.shipsWithLauncher() && rec.runnerId == m_spec.id);
@@ -380,7 +380,7 @@ public:
         const QString busy = m_s.runners.busyReason(m_spec.id);
         m_uninstall->setEnabled(busy.isEmpty());
         m_uninstall->setToolTip(busy);
-        m_makeDefault->setVisible(m_s.runners.isRunnable(m_spec.id) && m_s.settings.defaultRunner() != m_spec.id);
+        m_makeDefault->setVisible(m_s.runners.isRunnable(m_spec.id) && m_s.runners.defaultRunner(m_s.settings) != m_spec.id);
         m_cancel->setVisible(st.state == S::Installing);
         m_location->setVisible(!m_spec.shipsWithLauncher() && !missing
                                && (st.state == S::NotInstalled || st.state == S::Failed || st.state == S::Installed || st.state == S::UpdateAvailable));

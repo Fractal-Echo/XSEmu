@@ -79,6 +79,14 @@ public:
 
     const RunnerSpec* spec(const QString& id) const;
     QList<const RunnerSpec*> specs() const;
+    // The runner games use when they choose none: the stored default while it names a runner in the
+    // list, else the first runnable one (one nothing replaced before one something did). Empty when no
+    // runner is runnable: the player has to pick one. A stored id no runner has (a removed Core) stays
+    // stored; it is passed over here.
+    QString defaultRunner(const AppSettings& settings) const;
+    // The runner this game runs with: its own choice while it names a runner in the list, else
+    // defaultRunner(). Empty: none, so nothing can start until the player picks one.
+    QString runnerFor(const AppSettings& settings, const QString& titleId) const;
     bool buildCustom(const QString& repo, const QJsonObject& source, QString* error);
 
     Status status(const QString& id) const;
