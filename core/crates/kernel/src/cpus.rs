@@ -110,6 +110,71 @@ impl Cpus {
     }
 }
 
+/// One `SYSTEM_LOGICAL_PROCESSOR_INFORMATION` record (x64): a mask of the title's processors, the
+/// relationship, and the relationship's data (a core's SMT flag, a cache's description).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessorRecord {
+    pub mask: u64,
+    pub relationship: u32,
+    pub data: [u32; 5],
+}
+
+const _: () = assert!(size_of::<ProcessorRecord>() == 32);
+
+const RELATION_CORE: u32 = 0;
+const RELATION_NUMA_NODE: u32 = 1;
+const RELATION_CACHE: u32 = 2;
+const RELATION_PACKAGE: u32 = 3;
+const CACHE_UNIFIED: u32 = 0;
+const CACHE_INSTRUCTION: u32 = 1;
+const CACHE_DATA: u32 = 2;
+/// Title cores per cluster: the first four share one L3, the other three the second.
+const CLUSTER_CORES: usize = 4;
+
+impl ProcessorRecord {
+    fn new(mask: u64, relationship: u32) -> ProcessorRecord {
+        ProcessorRecord { mask, relationship, data: [0; 5] }
+    }
+
+    /// A cache: level, associativity, 64-byte lines, size and type, as `CACHE_DESCRIPTOR` packs them.
+    fn cache(mask: u64, level: u8, ways: u8, size: u32, kind: u32) -> ProcessorRecord {
+        let mut r = ProcessorRecord::new(mask, RELATION_CACHE);
+        r.data[1] = u32::from(level) | u32::from(ways) << 8 | 64 << 16;
+        r.data[2] = size;
+        r.data[3] = kind;
+        r
+    }
+}
+
+impl Cpus {
+    /// What `GetLogicalProcessorInformation` tells the title: its cores (SMT pairs with SMT on),
+    /// each with a 32 KiB 8-way L1 data and instruction cache and a 512 KiB L2, an L3 of 4 MiB per
+    /// cluster of four cores, one package and one NUMA node. The L1 data and L2 sizes and the
+    /// clusters are the GDK's; the L1 instruction size, the L2 and L3 associativity and the L3
+    /// size are Zen 2's.
+    pub fn processor_information(&self) -> Vec<ProcessorRecord> {
+        let per_core = self.count() / TITLE_CORES;
+        let core_mask = |k: usize| ((1u64 << per_core) - 1) << (k * per_core);
+        let mut records = Vec::new();
+        for k in 0..TITLE_CORES {
+            let mut core = ProcessorRecord::new(core_mask(k), RELATION_CORE);
+            core.data[1] = u32::from(per_core == 2);
+            records.push(core);
+            records.push(ProcessorRecord::cache(core_mask(k), 1, 8, 32 << 10, CACHE_DATA));
+            records.push(ProcessorRecord::cache(core_mask(k), 1, 8, 32 << 10, CACHE_INSTRUCTION));
+            records.push(ProcessorRecord::cache(core_mask(k), 2, 8, 512 << 10, CACHE_UNIFIED));
+        }
+        for cluster in (0..TITLE_CORES).step_by(CLUSTER_CORES) {
+            let mask = (cluster..(cluster + CLUSTER_CORES).min(TITLE_CORES)).fold(0, |m, k| m | core_mask(k));
+            records.push(ProcessorRecord::cache(mask, 3, 16, 4 << 20, CACHE_UNIFIED));
+        }
+        records.push(ProcessorRecord::new(self.title_mask(), RELATION_PACKAGE));
+        records.push(ProcessorRecord::new(self.title_mask(), RELATION_NUMA_NODE));
+        records
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,5 +255,21 @@ mod tests {
     fn no_host_topology_gives_every_processor() {
         let cpus = Cpus::plan(&[], false);
         assert_eq!((cpus.count(), cpus.to_host(1)), (7, Some(u64::MAX)));
+    }
+
+    #[test]
+    fn the_title_sees_seven_cores_their_caches_and_two_l3_clusters() {
+        let records = Cpus::plan(&cores(8, 2), false).processor_information();
+        let of = |relationship| records.iter().filter(move |r| r.relationship == relationship);
+        assert_eq!(of(RELATION_CORE).map(|r| r.mask).collect::<Vec<_>>(), (0..7).map(|k| 1 << k).collect::<Vec<_>>());
+        assert!(of(RELATION_CORE).all(|r| r.data[1] == 0), "no SMT");
+        let l3: Vec<_> = of(RELATION_CACHE).filter(|r| r.data[1] & 0xff == 3).map(|r| (r.mask, r.data[2])).collect();
+        assert_eq!(l3, [(0b1111, 4 << 20), (0b111_0000, 4 << 20)]);
+        assert_eq!(of(RELATION_CACHE).count(), 7 * 3 + 2);
+        assert_eq!(of(RELATION_PACKAGE).next().unwrap().mask, 0x7f);
+        let smt = Cpus::plan(&cores(8, 2), true).processor_information();
+        let first = smt.iter().find(|r| r.relationship == RELATION_CORE).unwrap();
+        assert_eq!((first.mask, first.data[1]), (0b11, 1), "a core is a pair with SMT on");
+        assert_eq!(smt.iter().find(|r| r.relationship == RELATION_PACKAGE).unwrap().mask, 0x3fff);
     }
 }
