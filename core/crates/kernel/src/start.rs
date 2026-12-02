@@ -1,18 +1,17 @@
 //! Starting a title's images: implicit thread-local storage, then the start-up calls Windows would
 //! make for an image it loaded itself.
 //!
-//! A title's code reads its `thread_local` data through the thread's TLS array
-//! (`gs:[0x58]`, the TEB's `ThreadLocalStoragePointer`), at the index the loader wrote into the
-//! image. The host's loader never saw the title's images, so the kernel hands them indices of its
-//! own, from [`FIRST_INDEX`] up, far past the few the host gives its own DLLs, and gives every
-//! thread that runs title code a longer array: the host's entries first, unchanged, then a block
-//! per title image, filled from that image's template.
-//!
-//! The array is laid out the way the host's loader lays out its own (on Windows a counted header in
-//! front, see [`Layout`]), so the loader frees it when the thread ends and, since its count already
-//! covers the title's indices, only fills a slot in when a host DLL with TLS loads later. It has
-//! room for [`TITLE_SLOTS`] title images, so a title DLL loaded late gets a block on every thread
-//! already running. The title's blocks are charged to `title.heap` and freed as the thread ends.
+//! A title's code reads its `thread_local` data through the thread's TLS array: `mov r64,
+//! gs:[0x58]` (the TEB's `ThreadLocalStoragePointer`), then the entry at the image's index, which
+//! an executable's compiler may take as 0 without reading it. That array is the host loader's: it
+//! has the Core's own entry at 0, and when a host DLL with TLS loads and the array is full the
+//! loader gives every thread a new one holding only the entries it knows. So the title's TLS lives
+//! in an array of its own per thread, [`TITLE_SLOTS`] entries, the executable's block at 0 and its
+//! DLLs' from 1, reached through one dynamic TLS slot of the Core's (inline in the TEB, at
+//! `0x1480 + slot * 8`). Each image's array loads read that slot instead (same instruction, another
+//! address; [`crate::tls_loads`]), and each image's index variable holds its entry in the title's
+//! array. A title DLL loaded late gets a block on every thread already running. The title's arrays
+//! and blocks are charged to `title.heap` and freed as the thread ends.
 //!
 //! Windows calls every DLL it loaded on each thread that starts and ends, whoever created the
 //! thread. The title's images get the same from the Core's own TLS callback, which the host's
@@ -20,25 +19,25 @@
 //! each started image gets its TLS callbacks and `DllMain` with `DLL_THREAD_ATTACH`, in start
 //! order; as it ends, `DLL_THREAD_DETACH` in reverse order, then its title TLS is freed.
 
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{
-    GetProcessHeap, HEAP_ZERO_MEMORY, HeapAlloc, HeapFree, HeapSize, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect,
+    GetProcessHeap, HEAP_ZERO_MEMORY, HeapAlloc, HeapFree, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, TLS_OUT_OF_INDEXES, TlsAlloc};
 use windows::core::{s, w};
-use xsemu_loader::{Loaded, Tls};
+use xsemu_loader::{ArrayLoad, Loaded, Tls};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
-/// The first TLS index the kernel gives a title image.
-pub const FIRST_INDEX: u32 = 128;
+use crate::tls_loads;
+
 const DLL_PROCESS_ATTACH: u32 = 1;
 const DLL_THREAD_ATTACH: u32 = 2;
 const DLL_THREAD_DETACH: u32 = 3;
-/// The offset of `ThreadLocalStoragePointer` in the x64 TEB.
-const TEB_TLS_ARRAY: usize = 0x58;
 
 /// One mapped title image, as start-up needs it.
 #[derive(Clone, Debug)]
@@ -69,9 +68,39 @@ struct Block {
     zero_fill: usize,
 }
 
-/// Title images with TLS a process can have: each prepared thread's array has room for them all, so
-/// an image loaded late only fills a slot in.
+/// Title images with TLS a process can have, the executable's at 0: each prepared thread's array has
+/// room for them all, so an image loaded late only fills its entry in.
 pub const TITLE_SLOTS: u32 = 64;
+
+/// The Core's dynamic TLS slot that holds each thread's title array, once taken.
+static SLOT: Mutex<Option<u32>> = Mutex::new(None);
+
+/// The slot holding the title's array: one of the 64 the TEB holds inline, so a single `mov` reads it.
+fn slot() -> std::io::Result<u32> {
+    let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = *slot {
+        return Ok(s);
+    }
+    // SAFETY: takes a dynamic TLS slot for the life of the process.
+    let s = unsafe { TlsAlloc() };
+    if s == TLS_OUT_OF_INDEXES || s >= tls_loads::INLINE_SLOTS {
+        return Err(std::io::Error::other(format!("no inline TLS slot for the title's array (got {s:#x})")));
+    }
+    *slot = Some(s);
+    Ok(s)
+}
+
+/// The calling thread's value in the TLS slot `slot`, read from its TEB (`TlsGetValue` would clear
+/// the thread's last error, which may be the title's).
+fn slot_value(slot: u32) -> usize {
+    // SAFETY: the TEB's inline slots, of the calling thread; `slot` is below 64.
+    unsafe { *teb().add(tls_loads::TEB_TLS_SLOTS as usize + slot as usize * 8).cast::<usize>() }
+}
+
+fn set_slot_value(slot: u32, value: usize) {
+    // SAFETY: as in `slot_value`; only this thread writes its own slots.
+    unsafe { *teb().add(tls_loads::TEB_TLS_SLOTS as usize + slot as usize * 8).cast::<usize>() = value };
+}
 
 static BLOCKS: Mutex<Vec<Block>> = Mutex::new(Vec::new());
 /// Every prepared thread's TLS, so an image loaded later reaches threads that already run.
@@ -112,20 +141,24 @@ fn threads() -> std::sync::MutexGuard<'static, Vec<Arc<ThreadTls>>> {
     THREADS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Gives each image with a TLS directory its index, written where the image asks for it, keeps its
-/// template for the threads to come, and gives every thread already prepared its block.
+/// Gives each image with a TLS directory its entry in the title's array (the executable 0, DLLs from
+/// 1), points its array loads at the title's array and writes its entry into its index variable,
+/// keeps its template for the threads to come, and gives every thread already prepared its block.
 pub fn assign_tls(images: &[Image]) -> std::io::Result<()> {
     hook();
+    let slot = slot()?;
     // The loader lock comes before the lists, always: a thread starting takes them under it.
     let _loader = LoaderLock.enter();
     LIVE.store(true, Ordering::Release);
     let mut blocks = blocks();
     let threads = threads();
-    for (base, tls) in images.iter().filter_map(|i| i.tls.as_ref().map(|t| (i.base, t))) {
-        if blocks.len() as u32 == TITLE_SLOTS {
-            return Err(std::io::Error::other(format!("more than {TITLE_SLOTS} title images with TLS")));
+    for (image, tls) in images.iter().filter_map(|i| i.tls.as_ref().map(|t| (i, t))) {
+        let index = if image.dll { 1 + blocks.iter().filter(|b| b.index != 0).count() as u32 } else { 0 };
+        if index >= TITLE_SLOTS || (index == 0 && blocks.iter().any(|b| b.index == 0)) {
+            return Err(std::io::Error::other(format!("no TLS entry left for {} (room for {TITLE_SLOTS})", image.name)));
         }
-        let index = FIRST_INDEX + blocks.len() as u32;
+        let base = image.base;
+        point_loads(base, &tls.array_loads, slot)?;
         write_u32(base + u64::from(tls.index_rva), index)?;
         let block = Block {
             index,
@@ -137,6 +170,41 @@ pub fn assign_tls(images: &[Image]) -> std::io::Result<()> {
             t.fill(&block)?;
         }
         blocks.push(block);
+    }
+    Ok(())
+}
+
+/// Turns each TLS array load of the image at `base` into a load of the title's array from `slot`.
+/// Runs before any of the image's code does.
+fn point_loads(base: u64, loads: &[ArrayLoad], slot: u32) -> std::io::Result<()> {
+    let Some(last) = loads.iter().map(|l| l.rva).max() else { return Ok(()) };
+    let mut pages: Vec<u64> =
+        loads.iter().flat_map(|l| [base + u64::from(l.rva), base + u64::from(l.rva) + 8]).map(|a| a & !0xfff).collect();
+    pages.sort_unstable();
+    pages.dedup();
+    let mut old = Vec::with_capacity(pages.len());
+    // SAFETY: every page holds a load the loader decoded in the image's code, which nothing runs
+    // yet; each is made writable for the change and its protection put back.
+    unsafe {
+        for &page in &pages {
+            let mut was = PAGE_PROTECTION_FLAGS(0);
+            VirtualProtect(page as *const c_void, 0x1000, PAGE_EXECUTE_READWRITE, &mut was)?;
+            old.push(was);
+        }
+        for load in loads {
+            let site = (base + u64::from(load.rva)) as *mut u8;
+            let found = std::slice::from_raw_parts(site, ArrayLoad::LEN);
+            if xsemu_loader::array_loads(found, 0) != [ArrayLoad { rva: 0, reg: load.reg }] {
+                return Err(std::io::Error::other(format!("no TLS array load at +{:#x}", load.rva)));
+            }
+            let to = tls_loads::slot_load(load.reg, slot);
+            std::ptr::copy_nonoverlapping(to.as_ptr(), site, to.len());
+        }
+        for (&page, &was) in pages.iter().zip(&old) {
+            let mut unused = PAGE_PROTECTION_FLAGS(0);
+            VirtualProtect(page as *const c_void, 0x1000, was, &mut unused)?;
+        }
+        FlushInstructionCache(GetCurrentProcess(), Some(base as *const c_void), u64::from(last) as usize + ArrayLoad::LEN)?;
     }
     Ok(())
 }
@@ -162,24 +230,6 @@ fn teb() -> *mut u8 {
     teb
 }
 
-/// How the host lays out a thread's TLS array. Windows puts a 16-byte header in front of it whose
-/// first u32 is the entry count (the rest isn't ours to rely on). When the thread ends, its loader
-/// frees every non-null slot below that count, then the allocation at `array - 16`; measured on the
-/// PC, Windows 10 IoT Enterprise build 26300. Wine allocates the bare array.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Layout {
-    Headed,
-    Bare,
-}
-
-const HEADER: usize = 16;
-
-fn layout() -> Layout {
-    // SAFETY: looks up an export of ntdll, which every process has loaded.
-    let wine = unsafe { GetModuleHandleW(w!("ntdll.dll")).ok().and_then(|m| GetProcAddress(m, s!("wine_get_version"))) };
-    if wine.is_some() { Layout::Bare } else { Layout::Headed }
-}
-
 /// One prepared thread's title TLS: its thread, its array and the title's blocks in it, each with
 /// its charge.
 struct ThreadTls {
@@ -194,7 +244,7 @@ impl ThreadTls {
     fn fill(&self, b: &Block) -> std::io::Result<()> {
         let size = (b.len + b.zero_fill).max(1);
         // SAFETY: a fresh block from the process heap, filled from the image's template and stored
-        // in a slot of this thread's array, which has room for every title index.
+        // in this thread's title array, which has room for every title entry.
         unsafe {
             let block = HeapAlloc(GetProcessHeap()?, HEAP_ZERO_MEMORY, size);
             if block.is_null() {
@@ -208,97 +258,70 @@ impl ThreadTls {
         Ok(())
     }
 
-    /// Frees the title's blocks and, while the array is still the thread's, clears their slots,
-    /// since the host's loader frees what is left in the array when the thread ends.
-    fn release(&self, clear: bool) {
+    /// Frees the title's blocks and the array, once no title code runs on the thread any more.
+    fn release(&self) {
         // SAFETY: the process heap's handle, always valid.
         let Ok(heap) = (unsafe { GetProcessHeap() }) else { return };
-        for (index, block, _charge) in self.blocks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
-            // SAFETY: each block came from this heap in `fill` and is freed once, as the thread ends
-            // and no title code runs on it any more; its slot is cleared after, if the array lives.
+        for (_index, block, _charge) in self.blocks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            // SAFETY: each block came from this heap in `fill` and is freed once.
             unsafe {
                 let _ = HeapFree(heap, Default::default(), Some(block as *const _));
-                if clear {
-                    *(self.array as *mut u64).add(index as usize) = 0;
-                }
             }
+        }
+        // SAFETY: the array came from this heap in `prepare_thread` and is freed once, here.
+        unsafe {
+            let _ = HeapFree(heap, Default::default(), Some(self.array as *const _));
         }
     }
 }
 
-/// Gives the calling thread a TLS block for every title image, keeping the host's own entries. The
-/// new array is laid out the way the host's loader expects, which frees it when the thread ends,
-/// with room for every title index. Preparing a thread twice changes nothing.
+/// Gives the calling thread its title array, with a block for every title image, in the Core's TLS
+/// slot. Preparing a thread twice changes nothing.
 pub fn prepare_thread() -> std::io::Result<()> {
     hook();
+    let slot = slot()?;
     let _loader = LoaderLock.enter();
     let blocks = blocks();
     let mut threads = threads();
-    // SAFETY: reads the calling thread's own id and TEB.
-    let (thread, current) = unsafe { (GetCurrentThreadId(), *teb().add(TEB_TLS_ARRAY).cast::<usize>()) };
+    // SAFETY: reads the calling thread's own id.
+    let thread = unsafe { GetCurrentThreadId() };
+    let current = slot_value(slot);
     if let Some(n) = threads.iter().position(|t| t.thread == thread) {
         if threads[n].array == current {
             return Ok(());
         }
-        // A thread that ended without its detach (terminated) and whose id came back: the host
-        // freed its array, its blocks are still ours.
-        threads.swap_remove(n).release(false);
+        // A thread that ended without its detach (terminated) and whose id came back.
+        threads.swap_remove(n).release();
     }
-    let layout = layout();
-    // SAFETY: the process heap is this process's; every pointer below comes from it or from the
-    // TEB of the calling thread, which only this thread changes.
-    unsafe {
-        let heap = GetProcessHeap()?;
-        let slot = teb().add(TEB_TLS_ARRAY).cast::<*mut u64>();
-        let host = *slot;
-        let host_len = match (host.is_null(), layout) {
-            (true, _) => 0,
-            (false, Layout::Headed) => *host.cast::<u8>().sub(HEADER).cast::<u32>() as usize,
-            (false, Layout::Bare) => match HeapSize(heap, Default::default(), host.cast()) {
-                usize::MAX => return Err(std::io::Error::other("the host's TLS array isn't on the process heap")),
-                bytes => bytes / 8,
-            },
-        };
-        if host_len > FIRST_INDEX as usize {
-            return Err(std::io::Error::other(format!("the host has {host_len} TLS entries, past the title's first index")));
-        }
-        let len = (FIRST_INDEX + TITLE_SLOTS) as usize;
-        let header = if layout == Layout::Headed { HEADER } else { 0 };
-        let allocation = HeapAlloc(heap, HEAP_ZERO_MEMORY, header + len * 8).cast::<u8>();
-        if allocation.is_null() {
-            return Err(std::io::Error::other("allocating a TLS array"));
-        }
-        if layout == Layout::Headed {
-            allocation.cast::<u32>().write(len as u32);
-        }
-        let array = allocation.add(header).cast::<u64>();
-        if host_len > 0 {
-            std::ptr::copy_nonoverlapping(host, array, host_len);
-        }
-        let tls = Arc::new(ThreadTls {
-            thread,
-            array: array as usize,
-            blocks: Mutex::default(),
-            _array: charge(Owner::TitleHeap, Domain::Ram, (header + len * 8) as u64),
-        });
-        for b in blocks.iter() {
-            if let Err(e) = tls.fill(b) {
-                tls.release(true);
-                let _ = HeapFree(heap, Default::default(), Some(allocation.cast()));
-                return Err(e);
-            }
-        }
-        // The host's array stays allocated: its loader may still hold it, and it costs a few bytes.
-        *slot = array;
-        threads.push(tls);
+    let len = TITLE_SLOTS as usize * 8;
+    // SAFETY: a fresh zeroed array from the process heap, owned by the thread's `ThreadTls`.
+    let array = unsafe { HeapAlloc(GetProcessHeap()?, HEAP_ZERO_MEMORY, len) };
+    if array.is_null() {
+        return Err(std::io::Error::other("allocating a title TLS array"));
     }
+    let tls = Arc::new(ThreadTls {
+        thread,
+        array: array as usize,
+        blocks: Mutex::default(),
+        _array: charge(Owner::TitleHeap, Domain::Ram, len as u64),
+    });
+    for b in blocks.iter() {
+        if let Err(e) = tls.fill(b) {
+            tls.release();
+            return Err(e);
+        }
+    }
+    set_slot_value(slot, array as usize);
+    threads.push(tls);
     Ok(())
 }
 
 /// The calling thread has its title TLS.
 fn prepared() -> bool {
-    // SAFETY: reads the calling thread's own id and TEB.
-    let (thread, current) = unsafe { (GetCurrentThreadId(), *teb().add(TEB_TLS_ARRAY).cast::<usize>()) };
+    let Some(slot) = *SLOT.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
+    // SAFETY: reads the calling thread's own id.
+    let thread = unsafe { GetCurrentThreadId() };
+    let current = slot_value(slot);
     threads().iter().any(|t| t.thread == thread && t.array == current)
 }
 
@@ -308,7 +331,10 @@ fn end_thread() {
     let thread = unsafe { GetCurrentThreadId() };
     let mut threads = threads();
     if let Some(n) = threads.iter().position(|t| t.thread == thread) {
-        threads.swap_remove(n).release(true);
+        if let Some(slot) = *SLOT.lock().unwrap_or_else(|e| e.into_inner()) {
+            set_slot_value(slot, 0);
+        }
+        threads.swap_remove(n).release();
     }
 }
 
@@ -505,6 +531,39 @@ mod tests {
     use super::*;
     use crate::{Binder, Exports, Name, Route, TitleDlls};
 
+    fn on_wine() -> bool {
+        // SAFETY: looks up an export of ntdll, which every process has loaded.
+        unsafe { GetModuleHandleW(w!("ntdll.dll")).ok().and_then(|m| GetProcAddress(m, s!("wine_get_version"))).is_some() }
+    }
+
+    #[test]
+    fn an_array_load_reads_the_title_array_from_the_cores_slot() {
+        // A function as a compiler writes it: the TLS array, then return it.
+        let mut code = vec![0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0, 0, 0, 0xc3];
+        code.resize(0x1000, 0xcc);
+        // SAFETY: fresh memory for the function, written and then pointed at the slot before it runs.
+        let at = unsafe {
+            windows::Win32::System::Memory::VirtualAlloc(
+                None,
+                0x1000,
+                windows::Win32::System::Memory::MEM_RESERVE | windows::Win32::System::Memory::MEM_COMMIT,
+                PAGE_EXECUTE_READWRITE,
+            )
+        } as u64;
+        assert_ne!(at, 0);
+        // SAFETY: the page was just committed with room for `code`.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
+        let loads = xsemu_loader::array_loads(&code, 0);
+        assert_eq!(loads, [ArrayLoad { rva: 0, reg: 0 }]);
+        let slot = slot().unwrap();
+        point_loads(at, &loads, slot).unwrap();
+        // SAFETY: the patched function: no arguments, the slot's value in rax.
+        let f: extern "system" fn() -> u64 = unsafe { std::mem::transmute(at as usize) };
+        set_slot_value(slot, 0x1234_5678);
+        assert_eq!(f(), 0x1234_5678, "the load reads the Core's slot");
+        set_slot_value(slot, 0);
+    }
+
     #[test]
     fn a_shipped_dll_gets_its_tls_and_its_start_up_calls() {
         let dir = std::env::temp_dir().join(format!("xsemu-start-{}", std::process::id()));
@@ -521,7 +580,7 @@ mod tests {
         assign_tls(&images).unwrap();
         // SAFETY: the sample's TLS index slot, in its writable .data.
         let index = unsafe { *((base + 0x2100) as *const u32) };
-        assert!((FIRST_INDEX..FIRST_INDEX + TITLE_SLOTS).contains(&index), "{index}");
+        assert!((1..TITLE_SLOTS).contains(&index), "a DLL's entry in the title's array: {index}");
 
         let read = xsemu_telemetry::thread::spawn("test-title", xsemu_telemetry::thread::Role::Title, move || {
             prepare_thread().unwrap();
@@ -530,9 +589,21 @@ mod tests {
             // SAFETY: as above.
             let before = unsafe { f() };
             // A host DLL with implicit TLS of its own (on Windows), loaded after the thread was
-            // prepared: the host's loader gives it an index below the title's.
+            // prepared: the host's loader gives it an index, and may give the thread a new array.
             assert!(crate::host::lookup("wtsapi32.dll", Name::Name("WTSFreeMemory")).is_some());
-            if layout() == Layout::Headed {
+            // The host's loader replacing the thread's array, as it does when a full one grows,
+            // leaves the title's blocks where they are.
+            // SAFETY: the calling thread's own TEB; the host's array stays allocated and is put back.
+            let host = unsafe { *teb().add(0x58).cast::<usize>() };
+            let replaced = [0u64; 4];
+            // SAFETY: as above.
+            unsafe { *teb().add(0x58).cast::<usize>() = replaced.as_ptr() as usize };
+            // SAFETY: as above.
+            let during = unsafe { f() };
+            // SAFETY: as above.
+            unsafe { *teb().add(0x58).cast::<usize>() = host };
+            assert_eq!(during, 0x0707_0707);
+            if !on_wine() {
                 let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
                 let file = std::fs::read(system.join("wtsapi32.dll")).unwrap();
                 let pe = xsemu_loader::Pe::parse(&file).unwrap();

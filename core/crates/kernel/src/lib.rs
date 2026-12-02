@@ -38,6 +38,7 @@ pub mod sysinfo;
 pub mod threads;
 #[cfg(windows)]
 pub mod title;
+pub mod tls_loads;
 #[cfg(windows)]
 pub mod trap;
 pub mod withheld;

@@ -121,6 +121,8 @@ impl Builder {
         }
 
         let at = file_of;
+        // Code is padded with int3 between functions, as compilers pad it.
+        i.bytes(0x400, &[0xcc; 0x200]);
         // The entry, a DllMain: counts its calls by reason (mov edx, edx; lea rax, [0x2110];
         // inc dword [rax + rdx * 4]) and returns TRUE.
         i.bytes(at(0x1000), &[0x89, 0xd2, 0x48, 0x8d, 0x05, 0x07, 0x11, 0, 0, 0xff, 0x04, 0x90, 0xb8, 1, 0, 0, 0, 0xc3]);

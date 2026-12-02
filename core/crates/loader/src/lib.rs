@@ -27,7 +27,7 @@ pub use imports::{Import, Symbol, read as read_imports};
 pub use package::{Package, PackageError};
 pub use pe::{Dir, Error, Pe, Section};
 pub use reloc::RelocStats;
-pub use tls::Tls;
+pub use tls::{ArrayLoad, Tls, array_loads};
 
 /// Where an import goes. The kernel answers for each import of the title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +157,7 @@ mod tests {
         assert_eq!(tls.callbacks, vec![0x1020]);
         assert_eq!(tls.raw_data, 0x3100..0x3110);
         assert_eq!(tls.zero_fill, 0x20);
+        assert_eq!(tls.array_loads, [ArrayLoad { rva: 0x1046, reg: 1 }], "the TLS reader's load");
     }
 
     #[test]

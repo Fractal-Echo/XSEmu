@@ -375,6 +375,8 @@ mod tests {
         std::fs::write(dir.join("quiet.dll"), xsemu_loader::testpe::Builder::sample().without_tls().build()).unwrap();
         let binder = Binder::new(core_exports(), TitleDlls::mapped(&dir).unwrap(), crate::host::lookup, Box::new(|_| 0xdead));
         let t = title::install(binder).unwrap();
+        // This thread loads and starts title DLLs, whose start-up code reads their TLS: a title thread.
+        crate::start::prepare_thread().unwrap();
         let pe = xsemu_loader::Pe::parse(&sample).unwrap();
         let mut image = vec![0; pe.size_of_image as usize];
         let exports = xsemu_loader::lay_out(&pe, &sample, &mut image, 0x7ff0_0000_0000).unwrap().exports;
