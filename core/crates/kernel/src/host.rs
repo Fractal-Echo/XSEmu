@@ -16,14 +16,19 @@ use crate::Name;
 static MODULES: Mutex<Option<HashMap<String, Option<usize>>>> = Mutex::new(None);
 
 fn module(name: &str) -> Option<HMODULE> {
-    // The loader lock before the cache's: a thread loading under the loader lock may come here.
-    let _loader = crate::start::LoaderLock.enter();
-    let mut guard = MODULES.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    let handle = *map.entry(name.to_ascii_lowercase()).or_insert_with(|| {
-        // SAFETY: loads a system module by name from System32; the handle is kept for the process.
-        unsafe { LoadLibraryExW(&HSTRING::from(name), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok().map(|h| h.0 as usize)
-    });
+    let key = name.to_ascii_lowercase();
+    let cached = |key: &str| MODULES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(key).copied();
+    let handle = match cached(&key) {
+        Some(handle) => handle,
+        // Loaded with no lock held: the host's loader waits for threads that are starting, and a
+        // starting thread may wait for a lock of ours. Two threads may both load it; the second
+        // load only counts the module again, and it is kept for the process either way.
+        None => {
+            // SAFETY: loads a system module by name from System32; the handle is kept for the process.
+            let loaded = unsafe { LoadLibraryExW(&HSTRING::from(name), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok().map(|h| h.0 as usize);
+            *MODULES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).entry(key).or_insert(loaded)
+        }
+    };
     handle.map(|h| HMODULE(h as *mut _))
 }
 
