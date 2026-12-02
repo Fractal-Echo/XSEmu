@@ -63,7 +63,7 @@ See the [launcher guide](launcher/README.md#build). In short, on Linux:
 ```sh
 cmake -S launcher -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
-cd build && QT_QPA_PLATFORM=offscreen ctest --output-on-failure
+(cd build && QT_QPA_PLATFORM=offscreen ctest --output-on-failure)
 python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
 

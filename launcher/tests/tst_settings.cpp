@@ -391,6 +391,15 @@ void TestSettings::consolePinForDexNom()
     s.setDefaultRunner(QStringLiteral("victory-dexnom"));
     s.clearGameOverride(id, QStringLiteral("runner"));
     QCOMPARE(LaunchConfig::deviceType(s, id), QStringLiteral("anaconda"));
+
+    // a saved runner that was removed launches with a fallback runner, and that runner's pin applies
+    const RunnerSpec* dexnom = Runners::find(QStringLiteral("victory-dexnom"));
+    const RunnerSpec* kelvaroq = Runners::find(QStringLiteral("kelvaroq"));
+    QVERIFY(dexnom && kelvaroq);
+    s.setGameOverride(id, QStringLiteral("runner"), QStringLiteral("xsemu-core"));
+    QCOMPARE(LaunchConfig::pinnedDeviceType(s, id), QString());
+    QCOMPARE(LaunchConfig::deviceType(s, id, *dexnom), QStringLiteral("anaconda"));
+    QCOMPARE(LaunchConfig::deviceType(s, id, *kelvaroq), QStringLiteral("lockhart"));
 }
 
 void TestSettings::qualityPresets()

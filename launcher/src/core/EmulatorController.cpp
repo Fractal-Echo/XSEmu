@@ -186,7 +186,7 @@ bool EmulatorController::start(const Game& game, quintptr hostWindow, QString* e
     m_windowReady = false;
     m_recentOutput.clear();
     // a runner that has one console preset: say so in the run log when the saved setting differs
-    const QString console = LaunchConfig::deviceType(m_settings, game.titleId());
+    const QString console = LaunchConfig::deviceType(m_settings, game.titleId(), spec);
     const QString chosenConsole = LaunchConfig::chosenDeviceType(m_settings, game.titleId());
     if (!spec.consoleOnly.isEmpty() && console == spec.consoleOnly && chosenConsole != console) {
         const QString line = QStringLiteral("%1 runs as %2 only, so %3 starts as %2 instead of %4.").arg(
@@ -286,7 +286,7 @@ bool EmulatorController::startRunner(const RunnerSpec& spec, const Game& game, Q
 {
     const QString program = m_runners->status(spec.id).executable;
     const QString exe = QDir(game.folder).filePath(game.exe);
-    const auto tokens = spec.tokens(game.folder, exe, game.titleId(), LaunchConfig::deviceType(m_settings, game.titleId()), 0);
+    const auto tokens = spec.tokens(game.folder, exe, game.titleId(), LaunchConfig::deviceType(m_settings, game.titleId(), spec), 0);
     const QVariantMap overrides = m_settings.gameOverrides(game.titleId());
     if (const QString why = spec.writeConfig(tokens); !why.isEmpty()) {
         if (error)
