@@ -8514,9 +8514,8 @@ fn fine() -> bool {
 ///
 /// Here a cell has one window, from the lowest [`GROW_STEP`] asked for to
 /// the highest. An ask without a length (a root view) reads on from its
-/// address, so its window holds what it may read ([`grow_reach`]): a cell
-/// past it, and never further than the cell's window went before, so that
-/// it reads all it read then wherever it begins in the cell. An ask past
+/// address, so its window holds all its cell's window held past it before
+/// ([`grow_reach`]): to the cell's end and [`reach`] past it. An ask past
 /// the window makes a longer window that takes the place of the shorter
 /// one: [`find`] gives the longer one from then on, the pass over the heap
 /// remakes the slots that show the shorter one ([`taken_over`]), and until
@@ -8582,8 +8581,8 @@ fn taken_bits(raws: impl Iterator<Item = usize>) -> [u64; TAKEN_WORDS] {
 
 /// Windows grown since the start (each a takeover), the slots the pass over
 /// the heap moved to the longer window, the slots of draws' tables the
-/// draws moved, and the slots the pass made again because they showed
-/// another copy than the one it found for them. Shown by the memory
+/// draws moved, and the slots the pass made again because a takeover came
+/// between its look at the slot and its making of it. Shown by the memory
 /// census's windows line ([`log_census`]): if they rise every ten seconds
 /// in play, windows are churning.
 pub(crate) static GROWN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -8934,23 +8933,21 @@ fn chained<T>(before: &[std::sync::Weak<T>], old: &Arc<T>) -> Vec<std::sync::Wea
     chain
 }
 
-/// Where an ask of `[address, end)` in `cell` reads to. An ask with a
-/// length reads what it asked for. An ask without a length (a root view)
-/// reads on from its address, as far as the program goes: a mesh's vertex
-/// block, whose streams lie up to 2.4 MB apart ([`reach`]). Its window
-/// without [`grow`] went to the cell's end and `reach` past it
-/// ([`unsized_window`]), so a root view could read from 2 MiB (at the top
-/// of the cell) to 6 MiB (at its bottom) past its address. Here it reads a
-/// cell past its address, and no further than that window went: the same
-/// for every ask in the top half of the cell (the reach's length of it),
-/// and 4 MiB from the others, which holds the longest block seen. Bounded
-/// by the address, not by the cell, so a root view low in the cell no longer
-/// makes its window the whole cell and the reach.
-/// shortcut: a block whose streams reach more than 4 MiB past a root view in
-/// the lower half of a cell reads zeros past that, where it read the next
-/// cell before; none was seen (the longest stream offset is 2.4 MB).
-fn grow_reach(cell: u64, address: u64, end: u64, unsized_ask: bool, reach: u64) -> u64 {
-    if unsized_ask { end.max((address + WINDOW).min(cell + WINDOW + reach)) } else { end }
+/// Where an ask ending at `end` in `cell` reads to. An ask with a length
+/// reads what it asked for. An ask without a length (a root view) reads on
+/// from its address as far as the program goes, so its window holds all
+/// the cell's window held past it without [`grow`]: to the cell's end and
+/// `reach` past it ([`unsized_window`]). Root views of shader resources
+/// and unordered access are tables of one view cut to the window
+/// (`crate::pipeline::host::bounded_root_srvs`), whose reads past it return
+/// zeros; with `VICTORY_ROOT_SRV_DIRECT=1` they are root descriptors with
+/// no size, and a read past the window's buffer reaches whatever lies
+/// there, or nothing: a page fault, and the device is removed. A root view
+/// read 4 MiB past its address at most here once (ZOR-753); it now reads
+/// what it read before wherever it lies in the cell, and the window is cut
+/// only below the lowest ask.
+fn grow_reach(cell: u64, end: u64, unsized_ask: bool, reach: u64) -> u64 {
+    if unsized_ask { end.max(cell + WINDOW + reach) } else { end }
 }
 
 /// The window (start, end) of the cell at `cell` for an ask from `address`
@@ -9001,7 +8998,7 @@ fn widened(from: u64, to: u64, now: Option<(u64, u64)>, cell: u64, most: u64) ->
 fn grown(address: u64, end: u64, unsized_ask: bool, note: &dyn Fn(&Shadow)) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let most = cell + WINDOW + reach();
-    let reach = grow_reach(cell, address, end, unsized_ask, reach());
+    let reach = grow_reach(cell, end, unsized_ask, reach());
     // The window that begins in the cell, if it holds the ask. Not one of
     // the cell below that reaches this far: `find` would give that one until
     // the cell has a window of its own and this one from then on, and a slot
@@ -9839,38 +9836,36 @@ mod window_tests {
         let cell = 0xd_1200_0000u64;
         let reach = 2 << 20;
         let ask = cell + 0x3e_0000;
-        let to = grow_reach(cell, ask, ask + 1, true, reach);
+        let to = grow_reach(cell, ask + 1, true, reach);
         assert_eq!(to, cell + WINDOW + reach);
         let (from, end) = grown_extent(ask, to, None);
         let (start, bytes) = unsized_window(ask, reach);
         assert!(from >= start && end == start + bytes, "{from:#x}..{end:#x}");
         // Reach 0: to the cell's end, as before the reach.
-        assert_eq!(grow_reach(cell, ask, ask + 1, true, 0), cell + WINDOW);
+        assert_eq!(grow_reach(cell, ask + 1, true, 0), cell + WINDOW);
         // An ask with a length reads what it asked for.
-        assert_eq!(grow_reach(cell, ask, ask + 0x100, false, reach), ask + 0x100);
+        assert_eq!(grow_reach(cell, ask + 0x100, false, reach), ask + 0x100);
     }
 
-    /// A root view reads a cell past its address, never past where the
-    /// cell's window went without `grow`, and at least as far as that window
-    /// let a root view at the top of the cell read (the reach).
+    /// A root view reads, wherever it lies in its cell, to where the cell's
+    /// window ended without `grow`: a root descriptor has no size, and a read
+    /// past the window's buffer is a page fault.
     #[test]
-    fn window_grow_a_root_view_reads_a_cell_past_it_up_to_the_old_window() {
+    fn window_grow_a_root_view_reads_to_the_old_windows_end() {
         let cell = 0xd_1200_0000u64;
-        let reach = 2 << 20;
-        let old_end = |ask| {
-            let (start, bytes) = unsized_window(ask, reach);
-            start + bytes
-        };
-        // Low in the cell: 4 MiB past the ask, not the cell and the reach.
-        assert_eq!(grow_reach(cell, cell, cell + 1, true, reach), cell + WINDOW);
-        assert_eq!(grow_reach(cell, cell + 0x10_0000, cell + 0x10_0001, true, reach), cell + 0x50_0000);
-        // In the top half: what the old window held.
-        assert_eq!(grow_reach(cell, cell + 0x30_0000, cell + 0x30_0001, true, reach), cell + WINDOW + reach);
-        for ask in (cell..cell + WINDOW).step_by(0x1_0000) {
-            let to = grow_reach(cell, ask, ask + 1, true, reach);
-            assert!(to <= old_end(ask), "{ask:#x}: {to:#x} past the old window");
-            assert!(to >= ask + reach, "{ask:#x}: {to:#x} short of the reach");
-            assert!(to >= (ask + WINDOW).min(old_end(ask)), "{ask:#x}: {to:#x}");
+        for reach in [0, 64 << 10, 2 << 20] {
+            for ask in (cell..cell + WINDOW).step_by(0x1_0000) {
+                let (start, bytes) = unsized_window(ask, reach);
+                let to = grow_reach(cell, ask + 1, true, reach);
+                assert_eq!(to, start + bytes, "{ask:#x}, reach {reach:#x}");
+                let most = cell + WINDOW + reach;
+                let (from, end) = grown_window(ask, to, None, cell, most);
+                assert!(from <= ask && from >= start && end == start + bytes, "{ask:#x}: {from:#x}..{end:#x}");
+                // Grown from a window of an ask with a length below it, too.
+                let now = Some((cell, 0x4_0000));
+                let (from, end) = grown_window(ask, to, now, cell, most);
+                assert!(from == cell && end == start + bytes, "{ask:#x}: {from:#x}..{end:#x}");
+            }
         }
     }
 
@@ -9941,7 +9936,7 @@ mod window_tests {
             for &(address, len) in asks.iter() {
                 let unsized_ask = len <= 1;
                 let end = address + len.max(1);
-                let to = grow_reach(cell, address, end, unsized_ask, reach);
+                let to = grow_reach(cell, end, unsized_ask, reach);
                 if holding_in(&map, cell, address, to).is_some() {
                     continue;
                 }
@@ -9968,7 +9963,7 @@ mod window_tests {
         for reach in [0, 64 << 10, 128 << 10, 192 << 10, 2 << 20] {
             let most = cell + WINDOW + reach;
             let ask = cell + 0x3f_0000;
-            let to = grow_reach(cell, ask, ask + 1, true, reach);
+            let to = grow_reach(cell, ask + 1, true, reach);
             assert_eq!(to, most);
             assert_eq!(grown_window(ask, to, None, cell, most), (cell + 0x3c_0000, most), "reach {reach:#x}");
             // Growing down into it, too.

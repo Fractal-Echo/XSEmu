@@ -5569,9 +5569,9 @@ impl HostHeap {
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
-    /// resource (a buffer view's slot must show the host copy that is
-    /// brought up to date for it: with growing windows the pass over the
-    /// heap makes it again when it does not).
+    /// resource (diagnostics: the pass over the heap counts the slots that
+    /// show another copy than the one it brings up to date for them).
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
         use windows::core::Interface;
         let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());

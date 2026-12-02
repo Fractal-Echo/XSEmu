@@ -1773,13 +1773,17 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
                 HEAP_ELSEWHERE_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
             }
         }
-        // With growing windows the slot may show another copy than the one
-        // brought up to date for it: a takeover between the look above and
-        // here, a view's own bytes whose window moved (`view_home` counts
-        // from the window's start), a title buffer made or let go since the
-        // slot was. Made again once, on what is found now; what it showed is
-        // retired by `keep`.
-        if crate::shadow::grow() && host.shows(index, &shadow.buffer) == Some(false) {
+        // With growing windows a takeover between the look above and here
+        // leaves the slot on the shorter window: made again once, on what is
+        // found now; what it showed is retired by `keep`. Only then: a slot
+        // that shows another copy for any other reason (a view's own bytes
+        // let go and made again, a view that begins past its buffer and is
+        // looked up by another range than `make`'s) showed it before windows
+        // grew, and may be made again at every look that finds the other
+        // copy (run 83 counted some 300 a second in play, ZOR-753), each one
+        // a descriptor of the shader-visible heap written while submissions
+        // sent ahead may be reading it.
+        if crate::shadow::grow() && host.shows_taken_over(index) {
             host.make_again(index);
             crate::shadow::GROWN[3].fetch_add(1, Ordering::Relaxed);
             view = host.mirror(index, heap.handle(index)?, true)?;
