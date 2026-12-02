@@ -180,6 +180,46 @@ fn an_open_list_holds_the_queue_until_it_closes() {
 }
 
 #[test]
+fn a_list_dropped_while_recording_is_reused_closed() {
+    let Some(d) = title_device() else { return };
+    let a = allocator(&d, 2);
+    let f: unsafe extern "system" fn(*mut c_void, *const [u32; 4], *mut c_void, *mut c_void, *const Guid, *mut *mut c_void) -> Hresult =
+        call(d.as_raw(), "CreateCommandListX");
+    // SAFETY: CreateCommandListX's shape with no out pointer: a validation call, its list dropped open.
+    assert_eq!(
+        unsafe { f(d.as_raw(), &[2, 0, 0, 0], a.as_raw(), std::ptr::null_mut(), &IID_GRAPHICS_COMMAND_LIST, std::ptr::null_mut()) },
+        1
+    );
+    drop(list(&d, 2, &a));
+    for _ in 0..2 {
+        let l = list(&d, 2, &a);
+        assert_eq!(close(&l), S_OK, "a pooled list resets and records again");
+        assert_eq!(reset(&l, &a), S_OK);
+        assert_eq!(close(&l), S_OK);
+    }
+}
+
+#[test]
+fn a_queue_goes_away_with_an_open_list_still_streaming_to_it() {
+    let Some(d) = title_device() else { return };
+    let (q, a) = (queue(&d, 0), allocator(&d, 0));
+    let l = list(&d, 0, &a);
+    execute(&q, &[&l]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (q, l) = (std::mem::ManuallyDrop::new(q), std::mem::ManuallyDrop::new(l));
+    let (q, l) = (q.as_raw() as usize, l.as_raw() as usize);
+    std::thread::spawn(move || {
+        // SAFETY: the references this test holds, released in the title's order: the list, then the queue.
+        unsafe {
+            drop(Unknown::from_raw(l as *mut c_void));
+            drop(Unknown::from_raw(q as *mut c_void));
+        }
+        let _ = tx.send(());
+    });
+    assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "the queue's teardown finished");
+}
+
+#[test]
 fn the_graphics_list_sends_every_packet_method_to_its_table() {
     let Some(d) = title_device() else { return };
     let a = allocator(&d, 0);
@@ -203,6 +243,7 @@ mod resources {
 
     use super::*;
     use crate::xs::abi::{IID_DESCRIPTOR_HEAP, IID_RESOURCE};
+    use crate::xs::commands::Barrier;
     use crate::xs::states::STATE_PRESENT;
 
     const DIRECT: u32 = 0;
@@ -279,21 +320,20 @@ mod resources {
         wait_cpu(&f, 1);
     }
 
-    #[repr(C)]
-    struct Barrier {
-        kind: u32,
-        flags: u32,
-        resource: *mut c_void,
-        subresource: u64,
-        before: u32,
-        after: u32,
-    }
-
     fn transition(l: &Unknown, r: &Unknown, before: u32, after: u32) {
         let f: unsafe extern "system" fn(*mut c_void, u32, *const Barrier) -> u64 = call(l.as_raw(), "ResourceBarrier");
-        let b = Barrier { kind: 0, flags: 0x1_0000, resource: r.as_raw(), subresource: 0xffff_ffff, before, after };
+        let mut b = Barrier::transition(r.as_raw(), 0xffff_ffff, before, after);
+        b.flags = 0x1_0000;
         // SAFETY: ResourceBarrier's shape, with the console's flag the host has no use for.
         unsafe { f(l.as_raw(), 1, &b) };
+    }
+
+    #[test]
+    fn a_transition_barrier_has_the_pcs_layout() {
+        let b = Barrier::transition(std::ptr::null_mut(), 7, 0x4, 0x800);
+        // SAFETY: a plain 32-byte struct read as words.
+        let w: [u32; 8] = unsafe { std::mem::transmute(b) };
+        assert_eq!((w[4], w[5], w[6]), (7, 0x4, 0x800), "subresource at +16, before at +20, after at +24");
     }
 
     fn copy_buffer(l: &Unknown, dst: &Unknown, src: &Unknown, bytes: u64) {

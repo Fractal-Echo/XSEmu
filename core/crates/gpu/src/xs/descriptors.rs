@@ -11,6 +11,7 @@ use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use xsemu_memory::{Protect, Region};
+use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 use super::abi::Iface;
@@ -48,6 +49,11 @@ impl ViewRecord {
     pub unsafe fn write(&self, at: u64) {
         // SAFETY: the caller's contract; a record is smaller than either descriptor size.
         unsafe { std::ptr::write_unaligned(at as *mut ViewRecord, *self) }
+    }
+
+    /// Whether this record is a null view (no resource): commands through it do nothing.
+    pub fn is_null(&self) -> bool {
+        self.resource == 0
     }
 
     /// The record at a handle, if one of ours of `kind` is there.
@@ -102,6 +108,7 @@ impl HostViews {
     }
 
     pub fn alloc(&self, device: &ID3D12Device, kind: u32) -> windows::core::Result<HostView> {
+        let _scope = owner_scope(Owner::TitleGraphics);
         let mut s = self.slots(kind).lock().unwrap_or_else(|e| e.into_inner());
         let slot = match s.free.pop() {
             Some(i) => i,
@@ -131,6 +138,7 @@ impl HostViews {
     }
 
     pub fn free(&self, v: HostView) {
+        let _scope = owner_scope(Owner::TitleGraphics);
         self.slots(v.kind).lock().unwrap_or_else(|e| e.into_inner()).free.push(v.slot);
     }
 }
@@ -141,6 +149,7 @@ impl HostViews {
 /// # Safety
 /// `handle` points to a readable descriptor of `kind`'s console size.
 pub unsafe fn host_view(handle: u64, kind: u32) -> Option<(ComPtr<Resource>, D3D12_CPU_DESCRIPTOR_HANDLE)> {
+    let _scope = owner_scope(Owner::TitleGraphics);
     // SAFETY: the caller's contract.
     let record = unsafe { ViewRecord::read(handle, kind) }?;
     let resource = Resource::live(record.resource, record.serial)?;
@@ -250,17 +259,21 @@ unsafe extern "system" fn border_colors(_: This) -> u32 {
 /// `resource` is null or a live object; `desc` is null or a view description; `handle` points to a
 /// writable descriptor of `kind`'s console size.
 pub unsafe fn write_view(kind: u32, resource: *mut c_void, desc: *const c_void, handle: u64) {
-    // SAFETY: the caller's contract.
-    let Some(r) = (unsafe { super::com::downcast::<Resource>(resource) }) else {
-        eprintln!(
-            "xsemu-core: d3d12_xs: a {} view of no resource of ours; the descriptor stays empty",
-            if kind == RTV { "render target" } else { "depth" }
-        );
-        return;
-    };
     // SAFETY: the caller's contract: 24 bytes of view description.
     let d = (!desc.is_null()).then(|| unsafe { std::ptr::read_unaligned(desc.cast::<[u8; 24]>()) });
-    let record = ViewRecord::new(kind, r as *const Com<Resource> as u64, r.inner.serial, d);
+    // SAFETY: the caller's contract.
+    let record = match unsafe { super::com::downcast::<Resource>(resource) } {
+        Some(r) => ViewRecord::new(kind, r as *const Com<Resource> as u64, r.inner.serial, d),
+        None => {
+            if !resource.is_null() {
+                eprintln!(
+                    "xsemu-core: d3d12_xs: a {} view of no resource of ours; the descriptor is a null view",
+                    if kind == RTV { "render target" } else { "depth" }
+                );
+            }
+            ViewRecord::new(kind, 0, 0, d)
+        }
+    };
     // SAFETY: the caller's contract.
     unsafe { record.write(handle) };
 }

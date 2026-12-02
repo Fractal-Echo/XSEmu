@@ -14,6 +14,8 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
 };
 use windows::core::Interface;
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::thread::{Role, spawn};
 
 use super::abi::Iface;
@@ -107,6 +109,7 @@ impl Queue {
         let submit = host.clone();
         let n = QUEUES[kind as usize].fetch_add(1, Ordering::Relaxed);
         let thread = spawn(&format!("gpu.submit/{}{n}", kind.label()), Role::GpuSubmit, move || {
+            let _scope = owner_scope(Owner::TitleGraphics);
             for op in rx {
                 run(&submit, op);
             }
@@ -134,6 +137,13 @@ impl Queue {
 impl Drop for Queue {
     fn drop(&mut self) {
         self.ops = None;
+        let streaming = std::mem::take(&mut *self.streaming.lock().unwrap_or_else(|e| e.into_inner()));
+        for u in &streaming {
+            // SAFETY: the queue holds a reference to each.
+            if let Some(r) = unsafe { recorder(u.as_raw()) } {
+                r.abandon_stream();
+            }
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

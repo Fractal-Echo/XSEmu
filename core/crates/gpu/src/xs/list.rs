@@ -70,9 +70,8 @@ impl Recorder {
 
     pub fn close(&self) -> Hresult {
         let mut r = self.lock();
-        let Some(segment) = r.current.take() else { return E_FAIL };
-        // SAFETY: the segment's host list is recording.
-        if let Err(e) = unsafe { segment.list().Close() } {
+        let Some(mut segment) = r.current.take() else { return E_FAIL };
+        if let Err(e) = segment.close() {
             return e.code().0;
         }
         match r.stream.take() {
@@ -86,9 +85,8 @@ impl Recorder {
 
     /// Ends the segment being recorded and starts the next on the same allocator.
     fn cut(r: &mut Recording, device: &ComPtr<Device>, kind: Kind) -> windows::core::Result<Option<Segment>> {
-        let (Some(segment), Some(allocator)) = (r.current.take(), r.allocator.as_ref()) else { return Ok(None) };
-        // SAFETY: the segment's host list is recording.
-        unsafe { segment.list().Close()? };
+        let (Some(mut segment), Some(allocator)) = (r.current.take(), r.allocator.as_ref()) else { return Ok(None) };
+        segment.close()?;
         r.current = Some(Segment::open(device, kind, &allocator.inner.host)?);
         Ok(Some(segment))
     }
@@ -130,6 +128,12 @@ impl Recorder {
 
     pub fn is_streaming(&self) -> bool {
         self.lock().stream.is_some()
+    }
+
+    /// Ends this list's stream to a queue that is going away: the work recorded after it ends
+    /// stays with the list.
+    pub fn abandon_stream(&self) {
+        self.lock().stream = None;
     }
 
     /// Records into the open host list; `None` when the list is closed (the call is dropped, as a
