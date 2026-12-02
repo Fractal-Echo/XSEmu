@@ -27,6 +27,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <future>
@@ -55,6 +56,7 @@ private slots:
     void silentPrecacheIsNotFinished();
     void coolfoxRunsWithItsOwnEnvironment();
     void eachRunnerTakesItsOwnGameSettings();
+    void foxhoundSettingsReachItsRuns();
     void gameRunPauseResumeStop();
     void playAndWarmupShareTheRunEnvironment();
     void gameCrash();
@@ -70,6 +72,23 @@ private slots:
     void probeChildIsNotAnotherEmulator();
 
 private:
+    // A setting: a value it offers, its variable, and what a run gets without a choice (null: not set).
+    struct SettingCase {
+        QString key;
+        QString value;
+        QString variable;
+        QString atDefault;
+    };
+    // An option: its default, and the variables a run gets with it on and with it off (null: not set).
+    struct OptionCase {
+        QString key;
+        bool on;
+        QList<QPair<QString, QString>> whenOn;
+        QList<QPair<QString, QString>> whenOff;
+    };
+    // Every setting and option the runner declares is listed, and each reaches a run as its variable
+    // only, at its default and at a chosen value, with the run's arguments its launch line.
+    void checkRunsGet(const QString& id, const QString& deviceType, const QList<SettingCase>& settings, const QList<OptionCase>& options);
     Game fixtureGame(const QString& title) const;
     void installFakeKelvaroq() const { installFakeRunner(QStringLiteral("kelvaroq")); }
     void installFakeRunner(const QString& id) const;
@@ -553,6 +572,12 @@ void TestControllers::coolfoxRunsWithItsOwnEnvironment()
 // declaration carries the runner's own default (an empty value) and the form it reads it in, and a
 // game's choice reaches that game's run in exactly that form. Nothing is invented for a fork whose
 // pin offers no player switch.
+// What a run's environment holds for name: expected null means the variable is not set at all.
+static bool runGets(const QProcessEnvironment& env, const QString& name, const QString& expected)
+{
+    return expected.isNull() ? !env.contains(name) : env.contains(name) && env.value(name) == expected;
+}
+
 void TestControllers::eachRunnerTakesItsOwnGameSettings()
 {
     const auto setting = [](const RunnerSpec& r, const QString& key) -> const RunnerSpec::Setting* {
@@ -672,6 +697,85 @@ void TestControllers::eachRunnerTakesItsOwnGameSettings()
                                 QStringLiteral("--set"), QStringLiteral("VICTORY_FRAME_INTERVAL_US=16667")}));
     QVERIFY(!got.value(QStringLiteral("env")).toObject().contains(QStringLiteral("VICTORY_OUTPUT")));
     qunsetenv("FAKE_XSEMU_RECORD");
+}
+
+void TestControllers::checkRunsGet(const QString& id, const QString& deviceType, const QList<SettingCase>& settings, const QList<OptionCase>& options)
+{
+    const RunnerSpec* r = Runners::find(id);
+    QVERIFY2(r, qPrintable(id));
+    const auto tokens = r->tokens(QStringLiteral("C:/g"), QStringLiteral("C:/g/game_scarlett_master.exe"), QStringLiteral("T"), deviceType, 0);
+    const QStringList launch = RunnerSpec::expand(r->launchArgs, tokens);
+    const auto env = [&](const QHash<QString, bool>& choices, const QVariantMap& overrides) { return r->processEnvironment(tokens, choices, false, overrides); };
+    const auto shown = [](const QProcessEnvironment& e, const QString& name) { return name + (e.contains(name) ? QLatin1Char('=') + e.value(name) : QStringLiteral(" unset")); };
+
+    QCOMPARE(r->settings.size(), settings.size());
+    for (const SettingCase& c : settings) {
+        const auto s = std::find_if(r->settings.begin(), r->settings.end(), [&c](const RunnerSpec::Setting& each) { return each.key == c.key; });
+        QVERIFY2(s != r->settings.end(), qPrintable(c.key));
+        QCOMPARE(s->variable, c.variable);
+        QVERIFY2(s->arguments.isEmpty(), qPrintable(c.key));
+        QCOMPARE(s->values.first(), QString());
+        QCOMPARE(s->labels.size(), s->values.size());
+        QVERIFY2(s->description.contains(c.variable), qPrintable(c.key)); // the tooltip names what it sets
+        QVERIFY2(s->values.contains(c.value), qPrintable(c.key));
+        // no choice: the runner's own value, or nothing at all
+        QCOMPARE(r->runArguments(tokens, {}, {}), launch);
+        const QProcessEnvironment plain = env({}, {});
+        QVERIFY2(runGets(plain, c.variable, c.atDefault), qPrintable(c.key + QLatin1Char(' ') + shown(plain, c.variable)));
+        // a choice: the variable, and the same command line
+        const QVariantMap chosen{{c.key, c.value}};
+        QCOMPARE(r->runArguments(tokens, {}, chosen), launch);
+        const QProcessEnvironment picked = env({}, chosen);
+        QVERIFY2(runGets(picked, c.variable, c.value), qPrintable(c.key + QLatin1Char(' ') + shown(picked, c.variable)));
+    }
+
+    QCOMPARE(r->options.size(), options.size());
+    for (const OptionCase& c : options) {
+        const auto o = std::find_if(r->options.begin(), r->options.end(), [&c](const RunnerSpec::Option& each) { return each.key == c.key; });
+        QVERIFY2(o != r->options.end(), qPrintable(c.key));
+        QCOMPARE(o->on, c.on);
+        QVERIFY2(o->arguments.isEmpty() && o->offArguments.isEmpty(), qPrintable(c.key));
+        QVERIFY2(!o->label.isEmpty() && !o->description.isEmpty(), qPrintable(c.key));
+        const auto check = [&](const QHash<QString, bool>& choices, bool on) {
+            QCOMPARE(r->runArguments(tokens, choices, {}), launch);
+            const QProcessEnvironment e = env(choices, {});
+            for (const auto& [name, value] : on ? c.whenOn : c.whenOff)
+                QVERIFY2(runGets(e, name, value), qPrintable(c.key + (on ? QStringLiteral(" on: ") : QStringLiteral(" off: ")) + shown(e, name)));
+        };
+        check({}, c.on); // nothing chosen: its default
+        check({{c.key, true}}, true);
+        check({{c.key, false}}, false);
+    }
+}
+
+// Foxhound: the v0.8.2 base set its launcher tests, and the rest of that launcher's settings per game.
+void TestControllers::foxhoundSettingsReachItsRuns()
+{
+    const QString none;
+    const RunnerSpec* fh = Runners::find(QStringLiteral("foxhound"));
+    QVERIFY(fh);
+    const auto tokens = fh->tokens(QStringLiteral("C:/g"), QStringLiteral("C:/g/game_scarlett_master.exe"), QStringLiteral("T"), QStringLiteral("anaconda"), 0);
+    const QProcessEnvironment env = fh->processEnvironment(tokens, {}, false, {});
+    for (const QString& name : {QStringLiteral("VICTORY_SUBMIT_SPLIT"), QStringLiteral("VICTORY_ASK_FIRST"), QStringLiteral("VICTORY_OFF_LINE")})
+        QVERIFY2(runGets(env, name, QStringLiteral("1")), qPrintable(name));
+    const QString leaveOut = env.value(QStringLiteral("VICTORY_LEAVE_OUT"));
+    QVERIFY(!leaveOut.isEmpty());
+    const QString water = leaveOut + QStringLiteral(",5dc3b25986622949,6f225b641c5b0708"); // the profile's two, then the water's
+    checkRunsGet(fh->id, QStringLiteral("anaconda"),
+                 {{QStringLiteral("native1440"), QStringLiteral("1"), QStringLiteral("VICTORY_NATIVE_1440P"), none},
+                  {QStringLiteral("dlssMode"), QStringLiteral("ultraperformance"), QStringLiteral("VICTORY_DLSS_MODE"), QStringLiteral("quality")},
+                  {QStringLiteral("framegen"), QStringLiteral("1"), QStringLiteral("VICTORY_FRAMEGEN"), none},
+                  {QStringLiteral("fps"), QStringLiteral("25"), QStringLiteral("VICTORY_FRAME_INTERVAL_MS"), none},
+                  {QStringLiteral("vram"), QStringLiteral("8192"), QStringLiteral("VICTORY_VRAM_BUDGET_MB"), none},
+                  {QStringLiteral("textures"), QStringLiteral("1"), QStringLiteral("VICTORY_LEVELS_ON_DEMAND"), QStringLiteral("0")},
+                  {QStringLiteral("display"), QStringLiteral("fullscreen"), QStringLiteral("VICTORY_DISPLAY"), none},
+                  {QStringLiteral("ambient"), QStringLiteral("1.3"), QStringLiteral("VICTORY_AMBIENT"), QStringLiteral("0.8")},
+                  {QStringLiteral("water"), water, QStringLiteral("VICTORY_LEAVE_OUT"), leaveOut},
+                  {QStringLiteral("multiFrameGen"), QStringLiteral("4"), QStringLiteral("VICTORY_FRAMEGEN_FRAMES"), none},
+                  {QStringLiteral("scene1080"), QStringLiteral("1"), QStringLiteral("VICTORY_RENDER_1080P"), none},
+                  {QStringLiteral("adapter"), QStringLiteral("NVIDIA"), QStringLiteral("VICTORY_ADAPTER"), none},
+                  {QStringLiteral("tearing"), QStringLiteral("0"), QStringLiteral("VICTORY_TEARING"), none}},
+                 {{QStringLiteral("dlss"), true, {{QStringLiteral("VICTORY_DLSS"), QStringLiteral("1")}}, {{QStringLiteral("VICTORY_DLSS"), none}}}});
 }
 
 void TestControllers::warmupFinishesThroughEveryPhase()

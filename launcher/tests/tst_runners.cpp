@@ -527,7 +527,7 @@ void TestRunners::foxhound()
     QCOMPARE(f->options.first().key, QStringLiteral("dlss"));
     QVERIFY(f->options.first().on);
     QCOMPARE(f->options.first().environment, (QList<QPair<QString, QString>>{{QStringLiteral("VICTORY_DLSS"), QStringLiteral("1")}}));
-    QCOMPARE(f->settings.size(), 6);
+    QCOMPARE(f->settings.size(), 13);
     QStringList declared;
     for (const RunnerSpec::Setting& setting : f->settings) {
         QCOMPARE(setting.values.first(), QString()); // Default: nothing set, the profile's value stays
@@ -537,7 +537,9 @@ void TestRunners::foxhound()
         declared << setting.variable;
     }
     QCOMPARE(declared, (QStringList{QStringLiteral("VICTORY_NATIVE_1440P"), QStringLiteral("VICTORY_DLSS_MODE"), QStringLiteral("VICTORY_FRAMEGEN"),
-                                    QStringLiteral("VICTORY_FRAME_INTERVAL_MS"), QStringLiteral("VICTORY_VRAM_BUDGET_MB"), QStringLiteral("VICTORY_LEVELS_ON_DEMAND")}));
+                                    QStringLiteral("VICTORY_FRAME_INTERVAL_MS"), QStringLiteral("VICTORY_VRAM_BUDGET_MB"), QStringLiteral("VICTORY_LEVELS_ON_DEMAND"),
+                                    QStringLiteral("VICTORY_DISPLAY"), QStringLiteral("VICTORY_AMBIENT"), QStringLiteral("VICTORY_LEAVE_OUT"),
+                                    QStringLiteral("VICTORY_FRAMEGEN_FRAMES"), QStringLiteral("VICTORY_RENDER_1080P"), QStringLiteral("VICTORY_ADAPTER"), QStringLiteral("VICTORY_TEARING")}));
     QVERIFY(f->settingEnvironment({}).isEmpty());
     const auto chosen = f->settingEnvironment({{QStringLiteral("native1440"), QStringLiteral("1")},
                                                {QStringLiteral("dlssMode"), QStringLiteral("balanced")},

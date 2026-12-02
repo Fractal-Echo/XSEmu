@@ -1042,6 +1042,9 @@ QList<RunnerSpec> build()
     // in a D3D12 folder beside victory.exe: `victory get-d3d12` fetches and signature-checks it. Its environment is the switch set its own
     // launcher and play script test; the game's console reaches --console, and the 1440p output is
     // the per-game choice. The programs are unsigned, which the card says.
+    // the decal heap's defragmentation and the heat-haze pass, left out
+    const QString foxhoundLeaveOut = QStringLiteral("02384a60fda6f2d0,731a39171b568298");
+    // its launcher's Base (launcher/Launcher.cs:510-534)
     const QList<QPair<QString, QString>> foxhoundProfile = {
         {QStringLiteral("VICTORY_THIN"), QStringLiteral("1")},
         {QStringLiteral("VICTORY_JOIN_PARTS"), QStringLiteral("8")},
@@ -1074,6 +1077,11 @@ QList<RunnerSpec> build()
         {QStringLiteral("VICTORY_QUEUE_HOST_TEXTURES"), QStringLiteral("0")},
         {QStringLiteral("VICTORY_TEXSPK_PASS_MS"), QStringLiteral("8")},
         {QStringLiteral("VICTORY_PASSES_HOT"), QStringLiteral("1")},
+        // submissions prepared while the one before is sent, the write watch asked beside the first steps,
+        // card steps' slots on the sender (v0.8.2, Launcher.cs:520-522; host.rs:3422, watch.rs:736, host.rs:3349)
+        {QStringLiteral("VICTORY_SUBMIT_SPLIT"), QStringLiteral("1")},
+        {QStringLiteral("VICTORY_ASK_FIRST"), QStringLiteral("1")},
+        {QStringLiteral("VICTORY_OFF_LINE"), QStringLiteral("1")},
         {QStringLiteral("VICTORY_FAULT_UNLOCKED"), QStringLiteral("1")},
         {QStringLiteral("VICTORY_STORE_BESIDE"), QStringLiteral("1")},
         {QStringLiteral("VICTORY_GUARD_HOT"), QStringLiteral("50")},
@@ -1087,8 +1095,7 @@ QList<RunnerSpec> build()
         {QStringLiteral("VICTORY_AMBIENT_AIR"), QStringLiteral("1.5")},
         {QStringLiteral("VICTORY_AMBIENT_SPECULAR"), QStringLiteral("1")},
         {QStringLiteral("VICTORY_EARLY_DEPTH"), QStringLiteral("1")},
-        // the decal heap's defragmentation and the heat-haze pass, left out
-        {QStringLiteral("VICTORY_LEAVE_OUT"), QStringLiteral("02384a60fda6f2d0,731a39171b568298")},
+        {QStringLiteral("VICTORY_LEAVE_OUT"), foxhoundLeaveOut},
     };
     RunnerSpec fh;
     fh.id = QStringLiteral("foxhound");
@@ -1140,8 +1147,9 @@ QList<RunnerSpec> build()
          QStringLiteral("VICTORY_NATIVE_1440P"), {}},
         {QStringLiteral("dlssMode"), QStringLiteral("DLSS mode"),
          QStringLiteral("VICTORY_DLSS_MODE: the scene size DLSS renders at. Quality is the tested one; a smaller scene is faster and softer. Needs DLSS on."),
-         {QStringLiteral("Default (Quality)"), QStringLiteral("DLAA (scene at full size)"), QStringLiteral("Balanced (scene at 58%)"), QStringLiteral("Performance (scene at 50%)")},
-         {QString(), QStringLiteral("dlaa"), QStringLiteral("balanced"), QStringLiteral("performance")},
+         {QStringLiteral("Default (Quality)"), QStringLiteral("DLAA (scene at full size)"), QStringLiteral("Balanced (scene at 58%)"), QStringLiteral("Performance (scene at 50%)"),
+          QStringLiteral("Ultra Performance (scene at 33%)")},
+         {QString(), QStringLiteral("dlaa"), QStringLiteral("balanced"), QStringLiteral("performance"), QStringLiteral("ultraperformance")},
          QStringLiteral("VICTORY_DLSS_MODE"), {}},
         {QStringLiteral("framegen"), QStringLiteral("Frame Generation"),
          QStringLiteral("VICTORY_FRAMEGEN: frames between the title's made by the card (RTX 40 or later, needs DLSS on and hardware GPU scheduling). Smoother, not more responsive."),
@@ -1162,7 +1170,46 @@ QList<RunnerSpec> build()
          QStringLiteral("VICTORY_LEVELS_ON_DEMAND: detail levels fetched as they are shown, for a card short of memory; the default loads every level (sharp)."),
          {QStringLiteral("Default (all detail)"), QStringLiteral("On demand (less VRAM)")},
          {QString(), QStringLiteral("1")},
-         QStringLiteral("VICTORY_LEVELS_ON_DEMAND"), {}}};
+         QStringLiteral("VICTORY_LEVELS_ON_DEMAND"), {}},
+        // the rest of its launcher's Settings.Options (Launcher.cs:449-505) and what they set
+        // (Environment_, Launcher.cs:574-650). Its own Display default is fullscreen; here the window is
+        // docked, so the default leaves the title's window as it made it (lifecycle.rs:262-284).
+        {QStringLiteral("display"), QStringLiteral("Display"),
+         QStringLiteral("VICTORY_DISPLAY: how the game's window is shown. Full screen fills the monitor without a frame; borderless keeps the picture's size. Exclusive full screen is not available."),
+         {QStringLiteral("Default (the title's window)"), QStringLiteral("Full screen (borderless)"), QStringLiteral("Borderless window")},
+         {QString(), QStringLiteral("fullscreen"), QStringLiteral("borderless")},
+         QStringLiteral("VICTORY_DISPLAY"), {}},
+        {QStringLiteral("ambient"), QStringLiteral("Dark areas"),
+         QStringLiteral("VICTORY_AMBIENT: ray tracing is off, so an estimate stands in for indirect light. A higher share lifts dark rooms and shadows."),
+         {QStringLiteral("Default (0.8, as tested)"), QStringLiteral("Darker (0.6)"), QStringLiteral("Brighter (1.0)"), QStringLiteral("Bright (1.3)"), QStringLiteral("Brightest (1.6)")},
+         {QString(), QStringLiteral("0.6"), QStringLiteral("1.0"), QStringLiteral("1.3"), QStringLiteral("1.6")},
+         QStringLiteral("VICTORY_AMBIENT"), {}},
+        // a choice replaces the variable, so it repeats the profile's two programs (Launcher.cs:603 appends)
+        {QStringLiteral("water"), QStringLiteral("Water"),
+         QStringLiteral("VICTORY_LEAVE_OUT: leaves out the two water-light programs that show black patches on NVIDIA. No patches, darker and bluer water, about 15 ms less a frame in water scenes."),
+         {QStringLiteral("Default (with its light)"), QStringLiteral("No dark patches")},
+         {QString(), foxhoundLeaveOut + QStringLiteral(",5dc3b25986622949,6f225b641c5b0708")},
+         QStringLiteral("VICTORY_LEAVE_OUT"), {}},
+        {QStringLiteral("multiFrameGen"), QStringLiteral("Multi Frame Generation"),
+         QStringLiteral("VICTORY_FRAMEGEN_FRAMES: frames shown for each one the title makes, with Frame Generation on. RTX 50 only, and untested by its author."),
+         {QStringLiteral("Default (2x)"), QStringLiteral("3x"), QStringLiteral("4x")},
+         {QString(), QStringLiteral("3"), QStringLiteral("4")},
+         QStringLiteral("VICTORY_FRAMEGEN_FRAMES"), {}},
+        {QStringLiteral("scene1080"), QStringLiteral("1080p scene"),
+         QStringLiteral("VICTORY_RENDER_1080P: draws the scene at 1080p and presents it at 2560x1440. Series X profile only; it stops a Series S run. DLSS sets the scene's size while it is on."),
+         {QStringLiteral("Default (off)"), QStringLiteral("1080p scene, 1440p output")},
+         {QString(), QStringLiteral("1")},
+         QStringLiteral("VICTORY_RENDER_1080P"), {}},
+        {QStringLiteral("adapter"), QStringLiteral("Graphics card"),
+         QStringLiteral("VICTORY_ADAPTER: on a PC with two graphics cards, the one to run on, by part of its name. Default is the card with the most memory of its own, which a name that matches no card also gets."),
+         {QStringLiteral("Default (most VRAM)"), QStringLiteral("NVIDIA"), QStringLiteral("AMD"), QStringLiteral("Intel")},
+         {QString(), QStringLiteral("NVIDIA"), QStringLiteral("AMD"), QStringLiteral("Intel")},
+         QStringLiteral("VICTORY_ADAPTER"), {}},
+        {QStringLiteral("tearing"), QStringLiteral("Tearing"),
+         QStringLiteral("VICTORY_TEARING: off waits for the screen's refresh before a frame is shown, with no tearing and a little more delay."),
+         {QStringLiteral("Default (allowed)"), QStringLiteral("Off (wait for refresh)")},
+         {QString(), QStringLiteral("0")},
+         QStringLiteral("VICTORY_TEARING"), {}}};
     fh.precache = {{{QStringLiteral("shaders"), QStringLiteral("--jobs"), QStringLiteral("{jobs}"), QStringLiteral("{gameDir}")}, QStringLiteral("coolfox-shaders"), false,
                     RunnerSpec::PrecacheCancel::Kill, QStringLiteral("Translating shaders")},
                    {{QStringLiteral("warm"), QStringLiteral("--used"), QStringLiteral("--jobs"), QStringLiteral("{jobs}")}, QStringLiteral("victory-warm"), false,
