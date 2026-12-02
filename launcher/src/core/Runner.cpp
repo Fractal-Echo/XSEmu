@@ -798,12 +798,30 @@ QList<RunnerSpec> build()
     // `run <title> [--backend d3d12|vulkan]`: Direct3D 12 unless the backend is named. It reads the
     // console from OPENSCARLETT_CONSOLE_TYPE (lockhart/anaconda), so the game's own console reaches it.
     os.launchArgs = {QStringLiteral("run"), QStringLiteral("{gameExe}")};
-    os.environment = {{QStringLiteral("OPENSCARLETT_CONSOLE_TYPE"), QStringLiteral("{consoleType}")}};
+    // Its shader cache defaults to %TEMP% and its saves (S:) to a folder beside its executable; both
+    // go in the runner's own folder, as every other runner's do. The title inherits run's environment.
+    os.environment = {{QStringLiteral("OPENSCARLETT_CONSOLE_TYPE"), QStringLiteral("{consoleType}")},
+                      {QStringLiteral("OPENSCARLETT_SHADER_CACHE"), QStringLiteral("{runnerDir}/cache")},
+                      {QStringLiteral("OPENSCARLETT_VFS_S"), QStringLiteral("{runnerDir}/data")}};
+    os.cacheDir = QStringLiteral("{runnerDir}/cache");
+    os.clearEnvironment = {QStringLiteral("OPENSCARLETT_FCAP"), QStringLiteral("OPENSCARLETT_AUDIO_NULL"), QStringLiteral("OPENSCARLETT_ASYNC_PSO")};
+    os.options = {{QStringLiteral("nullAudio"), QStringLiteral("No audio device"),
+                   QStringLiteral("Runs the game silent without opening an audio device (OPENSCARLETT_AUDIO_NULL). Try it if a game stops at start-up on audio."), false,
+                   {{QStringLiteral("OPENSCARLETT_AUDIO_NULL"), QStringLiteral("1")}}},
+                  {QStringLiteral("asyncPso"), QStringLiteral("Build shaders in the background"),
+                   QStringLiteral("Fewer stalls on shaders not in its cache yet (OPENSCARLETT_ASYNC_PSO), but a pipeline made before its shader is ready "
+                                  "draws nothing for the rest of the run."), false,
+                   {{QStringLiteral("OPENSCARLETT_ASYNC_PSO"), QStringLiteral("1")}}}};
     os.settings = {{QStringLiteral("backend"), QStringLiteral("GPU backend"),
                     QStringLiteral("--backend: Direct3D 12 unless named. Vulkan is the alternative its own release ships."),
                     {QStringLiteral("Default (Direct3D 12)"), QStringLiteral("Direct3D 12"), QStringLiteral("Vulkan")},
                     {QString(), QStringLiteral("d3d12"), QStringLiteral("vulkan")},
-                    {}, {QStringLiteral("--backend"), QStringLiteral("{value}")}}};
+                    {}, {QStringLiteral("--backend"), QStringLiteral("{value}")}},
+                   {QStringLiteral("fpsCap"), QStringLiteral("Frame-rate cap"),
+                    QStringLiteral("OPENSCARLETT_FCAP: holds the game to this many frames a second. Default keeps the game's own pace."),
+                    {QStringLiteral("Default (the game's pace)"), QStringLiteral("30"), QStringLiteral("60"), QStringLiteral("Uncapped")},
+                    {QString(), QStringLiteral("30"), QStringLiteral("60"), QStringLiteral("0")},
+                    QStringLiteral("OPENSCARLETT_FCAP"), {}}};
     list << os;
 
     // codec_d's cool_fox at f4b48ad (tree 832b1ea), audited 2026-11-26: avatarmanz's VIctory 7900 XTX

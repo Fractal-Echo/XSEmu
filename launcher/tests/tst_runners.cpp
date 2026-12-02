@@ -69,6 +69,7 @@ private slots:
     void meshShaderFamilies();
     void portWatchLaunchContracts();
     void xvalkyrieSettingsReachItsRuns();
+    void openScarlettSettingsReachItsRuns();
     void darnerReplacesVictoryNvidia();
     void darnerCarriesVictoryNvidiaSettings();
     void sandbarRunner();
@@ -942,6 +943,49 @@ void TestRunners::xvalkyrieSettingsReachItsRuns()
         QCOMPARE(setting.values.first(), QString());
         QCOMPARE(setting.labels.size(), setting.values.size());
         QVERIFY(setting.variable.isEmpty());
+    }
+}
+
+// OpenScarlett reads every switch from the environment its title inherits: its cache and saves go in
+// the runner's folder, and the frame cap, null audio and background shader builds only when chosen.
+void TestRunners::openScarlettSettingsReachItsRuns()
+{
+    const RunnerSpec* os = Runners::find(QStringLiteral("openscarlett"));
+    QVERIFY(os);
+    const QString gameExe = QStringLiteral("C:/g/game_scarlett_master.exe");
+    const auto tokens = os->tokens(QStringLiteral("C:/g"), gameExe, QStringLiteral("T"), QStringLiteral("lockhart"), 0);
+    const QString runnerDir = QDir::fromNativeSeparators(Paths::runnerDir(os->id));
+    QCOMPARE(QDir::fromNativeSeparators(os->resolvedCacheDir()), runnerDir + QStringLiteral("/cache"));
+
+    // a stray variable in the launcher's own environment is not passed on
+    qputenv("OPENSCARLETT_FCAP", "10");
+    qputenv("OPENSCARLETT_AUDIO_NULL", "1");
+    qputenv("OPENSCARLETT_ASYNC_PSO", "1");
+    const QProcessEnvironment defaults = os->processEnvironment(tokens, {}, false);
+    qunsetenv("OPENSCARLETT_FCAP");
+    qunsetenv("OPENSCARLETT_AUDIO_NULL");
+    qunsetenv("OPENSCARLETT_ASYNC_PSO");
+    QCOMPARE(QDir::fromNativeSeparators(defaults.value(QStringLiteral("OPENSCARLETT_SHADER_CACHE"))), runnerDir + QStringLiteral("/cache"));
+    QCOMPARE(QDir::fromNativeSeparators(defaults.value(QStringLiteral("OPENSCARLETT_VFS_S"))), runnerDir + QStringLiteral("/data"));
+    QCOMPARE(defaults.value(QStringLiteral("OPENSCARLETT_CONSOLE_TYPE")), QStringLiteral("lockhart"));
+    for (const char* name : {"OPENSCARLETT_FCAP", "OPENSCARLETT_AUDIO_NULL", "OPENSCARLETT_ASYNC_PSO"})
+        QVERIFY2(!defaults.contains(QLatin1String(name)), name);
+    for (const RunnerSpec::Option& o : os->options)
+        QVERIFY2(!o.on && o.arguments.isEmpty() && o.offArguments.isEmpty(), qPrintable(o.key));
+
+    const QProcessEnvironment chosen = os->processEnvironment(tokens, {{QStringLiteral("nullAudio"), true}, {QStringLiteral("asyncPso"), true}}, false,
+                                                              {{QStringLiteral("fpsCap"), QStringLiteral("0")}});
+    QCOMPARE(chosen.value(QStringLiteral("OPENSCARLETT_AUDIO_NULL")), QStringLiteral("1"));
+    QCOMPARE(chosen.value(QStringLiteral("OPENSCARLETT_ASYNC_PSO")), QStringLiteral("1"));
+    QCOMPARE(chosen.value(QStringLiteral("OPENSCARLETT_FCAP")), QStringLiteral("0")); // uncapped
+    QCOMPARE(os->processEnvironment(tokens, {}, false, {{QStringLiteral("fpsCap"), QStringLiteral("30")}}).value(QStringLiteral("OPENSCARLETT_FCAP")), QStringLiteral("30"));
+    // none of them is an argument; the backend still is
+    const QStringList base = RunnerSpec::expand(os->launchArgs, tokens);
+    QCOMPARE(os->runArguments(tokens, {{QStringLiteral("nullAudio"), true}, {QStringLiteral("asyncPso"), true}}, {{QStringLiteral("fpsCap"), QStringLiteral("60")}}), base);
+    QCOMPARE(os->runArguments(tokens, {}, {{QStringLiteral("backend"), QStringLiteral("vulkan")}}), (base + QStringList{QStringLiteral("--backend"), QStringLiteral("vulkan")}));
+    for (const RunnerSpec::Setting& setting : os->settings) {
+        QCOMPARE(setting.values.first(), QString());
+        QCOMPARE(setting.labels.size(), setting.values.size());
     }
 }
 

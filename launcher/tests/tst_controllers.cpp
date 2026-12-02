@@ -608,7 +608,7 @@ void TestControllers::eachRunnerTakesItsOwnGameSettings()
     const RunnerSpec& os = *Runners::find(QStringLiteral("openscarlett"));
     QCOMPARE(setting(xv, QStringLiteral("backend"))->values, (QStringList{QString(), QStringLiteral("d3d11"), QStringLiteral("d3d12"), QStringLiteral("vulkan")}));
     QCOMPARE(setting(os, QStringLiteral("backend"))->values, (QStringList{QString(), QStringLiteral("d3d12"), QStringLiteral("vulkan")}));
-    QCOMPARE(os.environment, (QList<QPair<QString, QString>>{{QStringLiteral("OPENSCARLETT_CONSOLE_TYPE"), QStringLiteral("{consoleType}")}}));
+    QCOMPARE(os.environment.first(), qMakePair(QStringLiteral("OPENSCARLETT_CONSOLE_TYPE"), QStringLiteral("{consoleType}")));
     QCOMPARE(os.processEnvironment(os.tokens({}, {}, {}, QStringLiteral("anaconda"), 0), {}).value(QStringLiteral("OPENSCARLETT_CONSOLE_TYPE")),
              QStringLiteral("anaconda"));
     QCOMPARE(os.processEnvironment(os.tokens({}, {}, {}, QStringLiteral("lockhart"), 0), {}).value(QStringLiteral("OPENSCARLETT_CONSOLE_TYPE")),
