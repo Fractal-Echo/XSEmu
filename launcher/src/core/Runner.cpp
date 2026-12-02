@@ -804,14 +804,12 @@ QList<RunnerSpec> build()
                       {QStringLiteral("OPENSCARLETT_SHADER_CACHE"), QStringLiteral("{runnerDir}/cache")},
                       {QStringLiteral("OPENSCARLETT_VFS_S"), QStringLiteral("{runnerDir}/data")}};
     os.cacheDir = QStringLiteral("{runnerDir}/cache");
+    // OPENSCARLETT_ASYNC_PSO is not offered: a pipeline made before its shader compiles keeps a stand-in that
+    // draws nothing for the rest of the run (shader_cache.cpp), so a stray one is kept out too
     os.clearEnvironment = {QStringLiteral("OPENSCARLETT_FCAP"), QStringLiteral("OPENSCARLETT_AUDIO_NULL"), QStringLiteral("OPENSCARLETT_ASYNC_PSO")};
     os.options = {{QStringLiteral("nullAudio"), QStringLiteral("No audio device"),
                    QStringLiteral("Runs the game silent without opening an audio device (OPENSCARLETT_AUDIO_NULL). Try it if a game stops at start-up on audio."), false,
-                   {{QStringLiteral("OPENSCARLETT_AUDIO_NULL"), QStringLiteral("1")}}},
-                  {QStringLiteral("asyncPso"), QStringLiteral("Build shaders in the background"),
-                   QStringLiteral("Fewer stalls on shaders not in its cache yet (OPENSCARLETT_ASYNC_PSO), but a pipeline made before its shader is ready "
-                                  "draws nothing for the rest of the run."), false,
-                   {{QStringLiteral("OPENSCARLETT_ASYNC_PSO"), QStringLiteral("1")}}}};
+                   {{QStringLiteral("OPENSCARLETT_AUDIO_NULL"), QStringLiteral("1")}}}};
     os.settings = {{QStringLiteral("backend"), QStringLiteral("GPU backend"),
                     QStringLiteral("--backend: Direct3D 12 unless named. Vulkan is the alternative its own release ships."),
                     {QStringLiteral("Default (Direct3D 12)"), QStringLiteral("Direct3D 12"), QStringLiteral("Vulkan")},

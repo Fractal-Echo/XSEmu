@@ -1013,15 +1013,15 @@ void TestRunners::openScarlettSettingsReachItsRuns()
     for (const RunnerSpec::Option& o : os->options)
         QVERIFY2(!o.on && o.arguments.isEmpty() && o.offArguments.isEmpty(), qPrintable(o.key));
 
-    const QProcessEnvironment chosen = os->processEnvironment(tokens, {{QStringLiteral("nullAudio"), true}, {QStringLiteral("asyncPso"), true}}, false,
+    const QProcessEnvironment chosen = os->processEnvironment(tokens, {{QStringLiteral("nullAudio"), true}}, false,
                                                               {{QStringLiteral("fpsCap"), QStringLiteral("0")}});
     QCOMPARE(chosen.value(QStringLiteral("OPENSCARLETT_AUDIO_NULL")), QStringLiteral("1"));
-    QCOMPARE(chosen.value(QStringLiteral("OPENSCARLETT_ASYNC_PSO")), QStringLiteral("1"));
+    QVERIFY(!chosen.contains(QStringLiteral("OPENSCARLETT_ASYNC_PSO")));
     QCOMPARE(chosen.value(QStringLiteral("OPENSCARLETT_FCAP")), QStringLiteral("0")); // uncapped
     QCOMPARE(os->processEnvironment(tokens, {}, false, {{QStringLiteral("fpsCap"), QStringLiteral("30")}}).value(QStringLiteral("OPENSCARLETT_FCAP")), QStringLiteral("30"));
     // none of them is an argument; the backend still is
     const QStringList base = RunnerSpec::expand(os->launchArgs, tokens);
-    QCOMPARE(os->runArguments(tokens, {{QStringLiteral("nullAudio"), true}, {QStringLiteral("asyncPso"), true}}, {{QStringLiteral("fpsCap"), QStringLiteral("60")}}), base);
+    QCOMPARE(os->runArguments(tokens, {{QStringLiteral("nullAudio"), true}}, {{QStringLiteral("fpsCap"), QStringLiteral("60")}}), base);
     QCOMPARE(os->runArguments(tokens, {}, {{QStringLiteral("backend"), QStringLiteral("vulkan")}}), (base + QStringList{QStringLiteral("--backend"), QStringLiteral("vulkan")}));
     for (const RunnerSpec::Setting& setting : os->settings) {
         QCOMPARE(setting.values.first(), QString());
