@@ -1288,7 +1288,7 @@ fn to_i16(v: f32) -> i16 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A decoder resumed from another's carry goes on as that one would:
@@ -1769,7 +1769,7 @@ mod tests {
     }
 
     /// Deterministic noise: xorshift64, as in BCPack's noise test.
-    struct Noise(u64);
+    pub(crate) struct Noise(pub(crate) u64);
 
     impl Noise {
         fn next(&mut self) -> u64 {
@@ -1814,7 +1814,7 @@ mod tests {
     /// last has a frame start, and at most 55 do), then padding of ones.
     /// The headers count the frames that begin in each packet. Also gives
     /// the number of frames.
-    fn noise_stream(noise: &mut Noise, packets: usize, density: usize) -> (Vec<u8>, usize) {
+    pub(crate) fn noise_stream(noise: &mut Noise, packets: usize, density: usize) -> (Vec<u8>, usize) {
         const PAYLOAD: usize = PACKET_BITS - HEADER_BITS;
         let mut data = noise.bytes(packets * PACKET_BYTES, density);
         // Where payload bit `q` of the stream is in the buffer.
