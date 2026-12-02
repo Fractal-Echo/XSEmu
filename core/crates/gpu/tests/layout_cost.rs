@@ -38,12 +38,14 @@ fn files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// The 64-lane compute programs embedded in the files under `dir` that run in halves and have no loops, each once.
-fn corpus(dir: &Path) -> Vec<NativeProgram> {
+/// The 64-lane compute programs embedded in the files under `dir` that run in halves and have no loops, each once, and
+/// how many of each kind there were.
+fn corpus(dir: &Path) -> (Vec<NativeProgram>, String) {
     let mut paths = Vec::new();
     files(dir, &mut paths);
     paths.sort();
     let (mut seen, mut out) = (HashSet::new(), Vec::new());
+    let (mut w64, mut built, mut halves) = (0, 0, 0);
     for path in paths {
         let Ok(bytes) = std::fs::read(&path) else { continue };
         let mut at = 0;
@@ -59,14 +61,21 @@ fn corpus(dir: &Path) -> Vec<NativeProgram> {
                 if native.stage != HwStage::Cs || native.wave != Wave::W64 || !seen.insert(native.code.clone()) {
                     continue;
                 }
+                w64 += 1;
                 let Ok(program) = Program::build(&native.code, native.stage, native.wave) else { continue };
-                if layout(&program) == Layout::Halves && program.loops().is_empty() {
+                built += 1;
+                if layout(&program) != Layout::Halves {
+                    continue;
+                }
+                halves += 1;
+                if program.loops().is_empty() {
                     out.push(native);
                 }
             }
         }
     }
-    out
+    let stats = format!("{w64} distinct 64-lane compute programs, {built} in blocks, {halves} of them in halves, {} loop-free", out.len());
+    (out, stats)
 }
 
 /// The VGPRs `native` writes, at most 32.
@@ -89,9 +98,16 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-/// The median GPU time of `container` over 15 repeats, in microseconds.
-fn time(runner: &Warp, container: &[u8], user_sgprs: usize, out_bytes: usize, groups: u32) -> Result<f64, String> {
-    runner.time(container, &vec![0; user_sgprs], &[], out_bytes, [groups, 1, 1], 15).map(median)
+/// The median GPU times of `a` and `b`, in microseconds: five rounds of nine repeats each, taking turns, so a change
+/// in the GPU's clocks falls on both.
+fn time(runner: &Warp, a: &[u8], b: &[u8], user_sgprs: usize, out_bytes: usize, groups: u32) -> Result<(f64, f64), String> {
+    let user = vec![0; user_sgprs];
+    let (mut ta, mut tb) = (Vec::new(), Vec::new());
+    for _ in 0..5 {
+        ta.extend(runner.time(a, &user, &[], out_bytes, [groups, 1, 1], 9)?);
+        tb.extend(runner.time(b, &user, &[], out_bytes, [groups, 1, 1], 9)?);
+    }
+    Ok((median(ta), median(tb)))
 }
 
 #[test]
@@ -106,8 +122,8 @@ fn pairs_against_halves() {
         .map(|c| (format!("generated {}", c.name), c.native(), c.dump.clone()))
         .collect();
     if let Some(dir) = std::env::var_os("XSEMU_LAYOUT_CORPUS") {
-        let found = corpus(Path::new(&dir));
-        eprintln!("corpus: {} loop-free 64-lane compute programs that run in halves", found.len());
+        let (found, stats) = corpus(Path::new(&dir));
+        eprintln!("corpus: {stats}");
         programs.extend(found.into_iter().enumerate().map(|(i, n)| {
             let dump = written(&n);
             (format!("corpus #{i}"), n, dump)
@@ -126,8 +142,8 @@ fn pairs_against_halves() {
         };
         let out_bytes = groups as usize * threads * dump.len().max(1) * 4;
         let user = usize::from(io.user_sgprs());
-        match (time(runner, &halves.container, user, out_bytes, groups), time(runner, &pairs.container, user, out_bytes, groups)) {
-            (Ok(h), Ok(p)) => {
+        match time(runner, &halves.container, &pairs.container, user, out_bytes, groups) {
+            Ok((h, p)) => {
                 ratios.push(p / h);
                 eprintln!(
                     "{name}: {} dwords, {threads} threads, {} VGPRs dumped: halves {h:.1} us, pairs {p:.1} us, pairs/halves {:.2}; DXIL {} / {} bytes",
@@ -138,7 +154,7 @@ fn pairs_against_halves() {
                     pairs.container.len()
                 );
             }
-            (h, p) => eprintln!("{name}: {:?} {:?}", h.err(), p.err()),
+            Err(e) => eprintln!("{name}: {e}"),
         }
     }
     assert!(!ratios.is_empty(), "nothing was timed");
