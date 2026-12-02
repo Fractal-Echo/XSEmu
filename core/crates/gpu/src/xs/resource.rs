@@ -27,6 +27,7 @@ use super::abi::Iface;
 use super::com::{Class, Com, ComPtr, E_INVALIDARG, Hresult, S_OK, Unknown};
 use super::descriptors::HostView;
 use super::device::Device;
+use super::heaps::{Bindless, Bound};
 use super::states;
 
 /// Title pages the host sees as a heap: one whole `VirtualAlloc` allocation (that is what
@@ -35,6 +36,18 @@ use super::states;
 pub struct Chunk {
     pub heap: ID3D12Heap,
     pub base: u64,
+    /// A buffer over the whole chunk, for translated shaders that reach it by address.
+    _raw: Option<ID3D12Resource>,
+    bound: Mutex<Option<Bound>>,
+    bindless: Arc<Bindless>,
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        if let Some(b) = self.bound.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            self.bindless.unmap(b);
+        }
+    }
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
@@ -48,7 +61,7 @@ pub struct Chunks(Mutex<HashMap<u64, Weak<Chunk>>>);
 
 impl Chunks {
     /// The chunk holding `address`.
-    pub fn open(&self, device: &ID3D12Device, address: u64) -> windows::core::Result<Arc<Chunk>> {
+    pub fn open(&self, device: &ID3D12Device, bindless: &Arc<Bindless>, address: u64) -> windows::core::Result<Arc<Chunk>> {
         let _scope = owner_scope(Owner::TitleGraphics);
         let mut info = MEMORY_BASIC_INFORMATION::default();
         // SAFETY: a query of our own address space.
@@ -64,11 +77,33 @@ impl Chunks {
         let d3: ID3D12Device3 = device.cast()?;
         // SAFETY: the base of a committed allocation in this process.
         let heap: ID3D12Heap = unsafe { d3.OpenExistingHeapFromAddress(base as *const c_void)? };
-        let c = Arc::new(Chunk { heap, base });
+        // SAFETY: a valid heap.
+        let size = unsafe { heap.GetDesc() }.SizeInBytes;
+        let raw = whole_chunk(device, &heap, size)
+            .inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: title memory at {base:#x} isn't reachable by address: {e}"))
+            .ok();
+        let bound = raw.as_ref().and_then(|r| bindless.map_buffer(r, base, size, true));
+        let c = Arc::new(Chunk { heap, base, _raw: raw, bound: Mutex::new(bound), bindless: bindless.clone() });
         open.retain(|_, w| w.strong_count() > 0);
         open.insert(base, Arc::downgrade(&c));
         Ok(c)
     }
+}
+
+/// One buffer over all of a chunk, placed at its start.
+fn whole_chunk(device: &ID3D12Device, heap: &ID3D12Heap, size: u64) -> windows::core::Result<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | cross_adapter(heap),
+        ..Default::default()
+    };
+    placed(device, heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON)
 }
 
 /// What a resource's address is backed by; held for its lifetime.
@@ -106,6 +141,9 @@ pub struct Resource {
     heap_flags: D3D12_HEAP_FLAGS,
     /// Host views made for descriptors that name this resource, by the view's bytes.
     pub views: Mutex<Vec<(u32, [u8; 24], HostView)>>,
+    /// Its views and pages in the address directory, for a buffer translated shaders reach by
+    /// address on memory of its own.
+    bound: Mutex<Option<Bound>>,
     backing: Backing,
     _charge: Option<Charge>,
     pub device: ComPtr<Device>,
@@ -239,7 +277,7 @@ impl Resource {
         let gpu = &device.inner.gpu.device;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         if is_buffer(&desc) {
-            let chunk = device.inner.chunks.open(gpu, address)?;
+            let chunk = device.inner.chunks.open(gpu, &device.inner.bindless, address)?;
             let into = address - chunk.base;
             let offset = into % PAGE64K;
             let wide =
@@ -281,6 +319,7 @@ impl Resource {
             heap,
             heap_flags,
             views: Mutex::new(Vec::new()),
+            bound: Mutex::new(None),
             backing,
             _charge: charge,
             device,
@@ -303,12 +342,28 @@ impl Resource {
 pub fn register(r: &ComPtr<Resource>) {
     let _scope = owner_scope(Owner::TitleGraphics);
     LIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(r.inner.serial, r.as_raw() as usize);
+    let res = &r.inner;
+    if !is_buffer(&res.desc) {
+        return;
+    }
+    // SAFETY: a valid resource.
+    let host_flags = unsafe { res.host.GetDesc() }.Flags;
+    let writable = match res.backing {
+        Backing::Mapped if res.heap.Type == D3D12_HEAP_TYPE_UPLOAD => false,
+        Backing::Address { .. } => host_flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+        _ => return,
+    };
+    *res.bound.lock().unwrap_or_else(|e| e.into_inner()) =
+        res.device.inner.bindless.map_buffer(&res.host, res.address, res.desc.Width, writable);
 }
 
 impl Drop for Resource {
     fn drop(&mut self) {
         if let Some(live) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             live.remove(&self.serial);
+        }
+        if let Some(b) = self.bound.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            self.device.inner.bindless.unmap(b);
         }
         let views = std::mem::take(&mut *self.views.lock().unwrap_or_else(|e| e.into_inner()));
         for (_, _, v) in views {
