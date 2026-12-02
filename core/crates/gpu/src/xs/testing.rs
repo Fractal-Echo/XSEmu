@@ -154,6 +154,24 @@ fn lists_record_and_run_on_every_queue_type() {
 }
 
 #[test]
+fn a_queue_stalled_on_a_fence_nobody_signals_still_releases() {
+    let Some(d) = title_device() else { return };
+    let (q, a, gate) = (queue(&d, 0), allocator(&d, 0), fence(&d));
+    let l = list(&d, 0, &a);
+    assert_eq!(close(&l), S_OK);
+    let w: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> Hresult = call(q.as_raw(), "Wait");
+    // SAFETY: Wait's shape.
+    assert_eq!(unsafe { w(q.as_raw(), gate.as_raw(), 1) }, S_OK);
+    execute(&q, &[&l]);
+    let start = std::time::Instant::now();
+    drop(q);
+    assert!(start.elapsed() < std::time::Duration::from_secs(10), "released in {:?}", start.elapsed());
+    let s: unsafe extern "system" fn(*mut c_void, u64) -> Hresult = call(gate.as_raw(), "Signal");
+    // SAFETY: the fence's CPU Signal.
+    assert_eq!(unsafe { s(gate.as_raw(), 1) }, S_OK);
+}
+
+#[test]
 fn a_list_of_another_type_is_refused() {
     let Some(d) = title_device() else { return };
     let (direct, dma) = (allocator(&d, 0), allocator(&d, 16));
