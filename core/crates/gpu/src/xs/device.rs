@@ -1021,7 +1021,7 @@ unsafe extern "system" fn meta_commands(_arg0: This, count: *mut u32, _descs: *m
 pub struct ResourceDesc1 {
     pub desc: D3D12_RESOURCE_DESC,
     pub mip_region: [u32; 3],
-    _pad: u32,
+    _pad: std::mem::MaybeUninit<u32>,
 }
 
 const _: () = assert!(size_of::<ResourceDesc1>() == 72);
