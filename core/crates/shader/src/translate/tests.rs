@@ -134,9 +134,34 @@ fn what_isnt_translated_is_refused_by_name() {
         0,
     );
     assert_eq!(translate(&p).unwrap_err(), Refusal::Op(Op::SGetpcB64));
-    let mut w64 = cs(vec![0xBF81_0000], 0);
+    let mut w64 = cs(assemble(vec![vop(Op::VReadfirstlaneB32, ValuEnc::Vop1, 6, &[Operand::Vgpr(0)]), Item::I(sopp(Op::SEndpgm, 0))]), 0);
     w64.wave = Wave::W64;
-    assert_eq!(translate(&w64).unwrap_err(), Refusal::Wave64);
+    assert_eq!(translate(&w64).unwrap_err(), Refusal::CrossHalf(crate::ir::halves::Cross::Readfirstlane));
+    assert_eq!(translate(&w64).unwrap_err().to_string(), "a 64-lane program with readfirstlane across its halves");
+}
+
+/// A 64-lane program whose masks only steer its lanes runs as two 32-lane halves: compares and carries into register
+/// pairs, a 64-bit saveexec, a branch on the whole EXEC, a select and a carry-in on the masks.
+#[test]
+fn a_64_lane_program_runs_as_two_halves() {
+    use Item::*;
+    use Op::*;
+    use Operand::*;
+    let code = assemble(vec![
+        vop(VCmpGtU32, ValuEnc::Vopc, 0, &[Int(16), Vgpr(0)]),
+        sop1(SAndSaveexecB64, Sgpr(6), VccLo),
+        Branch(SCbranchExecz, "skip"),
+        vop(VAddCoU32, ValuEnc::Vop3, 1, &[Vgpr(0), Int(-1)]),
+        vop(VAddCoCiU32, ValuEnc::Vop3, 2, &[Vgpr(0), Int(0), Sgpr(8)]),
+        Label("skip"),
+        sop2(SOrB64, ExecLo, ExecLo, Sgpr(6)),
+        vop(VCndmaskB32, ValuEnc::Vop2, 4, &[Vgpr(1), Vgpr(2)]),
+        Item::I(sopp(SEndpgm, 0)),
+    ]);
+    let mut p = cs(code, 0);
+    p.wave = Wave::W64;
+    let t = translate(&p).unwrap();
+    check("wave64-halves", &t);
 }
 
 /// Every operation in every sample form of the decoder's tests, alone before `s_endpgm`: it is refused or translated,
