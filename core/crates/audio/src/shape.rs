@@ -69,6 +69,7 @@ pub(crate) extern "system" fn allocate(request: *mut ShapeContexts) -> i32 {
     if request.is_null() {
         return E_INVALIDARG;
     }
+    let _scope = xsemu_telemetry::alloc::owner_scope(xsemu_telemetry::Owner::Audio);
     // SAFETY: the title's request, checked non-null.
     let counts = unsafe { (*request).counts };
     if Kind::ALL.iter().any(|&k| counts[k as usize] > k.max()) {

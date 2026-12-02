@@ -8,6 +8,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
+
 use crate::abi::{
     ALLOC_CACHED, ALLOC_NONCACHED, APU_E_HEAP_ALREADY_ALLOCATED, DEFAULT_CACHED, DEFAULT_NONCACHED, E_INVALIDARG, E_OUTOFMEMORY, HeapState,
     S_OK,
@@ -26,29 +29,33 @@ struct Block {
     end: u32,
 }
 
-/// First-fit bookkeeping over offsets `0..len`: free ranges merged with their neighbours, and the
-/// blocks by the offset given out.
+/// First-fit bookkeeping over offsets `0..len` of a range that starts at APU address `base`, so
+/// alignment is the APU address's: free ranges merged with their neighbours, and the blocks by
+/// the offset given out.
 #[derive(Debug)]
 pub struct Arena {
+    base: u32,
     len: u32,
     free: BTreeMap<u32, u32>,
     blocks: BTreeMap<u32, Block>,
 }
 
 impl Arena {
-    pub fn new(len: u32) -> Arena {
+    pub fn new(base: u32, len: u32) -> Arena {
         let mut free = BTreeMap::new();
         if len > 0 {
             free.insert(0, len);
         }
-        Arena { len, free, blocks: BTreeMap::new() }
+        Arena { base, len, free, blocks: BTreeMap::new() }
     }
 
-    /// The offset of `size` bytes aligned to `align` (a power of two), sizes kept a multiple of 4.
+    /// The offset of `size` bytes whose APU address is aligned to `align` (a power of two), sizes
+    /// kept a multiple of 4.
     pub fn alloc(&mut self, size: u32, align: u32) -> Option<u32> {
         let taken = size.checked_next_multiple_of(4)?;
+        let base = self.base;
         let (start, end, at) = self.free.iter().find_map(|(&start, &end)| {
-            let at = start.checked_next_multiple_of(align)?;
+            let at = base.checked_add(start)?.checked_next_multiple_of(align)? - base;
             (at.checked_add(taken)? <= end).then_some((start, end, at))
         })?;
         self.free.remove(&start);
@@ -166,17 +173,23 @@ pub struct Heap {
     parts: [Part; 2],
 }
 
-/// The first APU address: 0 means none to the hardware.
-const APU_BASE: u32 = 0x0001_0000;
+/// Each part's APU base agrees with its address in the low 24 bits, so a block aligned in one is
+/// aligned in the other, up to this; the Core refuses larger alignments. The first part starts
+/// at or above it, so no APU address is 0, which means none to the hardware.
+pub const MAX_ALIGN: u32 = 1 << 24;
 
 impl Heap {
     fn new(cached: u32, non_cached: u32) -> Result<Heap, i32> {
-        let non_cached_apu = APU_BASE.checked_add(cached).and_then(|end| end.checked_next_multiple_of(1 << 16)).ok_or(E_OUTOFMEMORY)?;
-        non_cached_apu.checked_add(non_cached).ok_or(E_OUTOFMEMORY)?;
-        let part = |apu, len| -> Result<Part, i32> {
-            Ok(Part { apu, len, memory: Backing::new(len).ok_or(E_OUTOFMEMORY)?, arena: Mutex::new(Arena::new(len)) })
+        let part = |from: u32, len: u32| -> Result<Part, i32> {
+            let memory = Backing::new(len).ok_or(E_OUTOFMEMORY)?;
+            let phase = (memory.base as usize % MAX_ALIGN as usize) as u32;
+            let apu = from.checked_next_multiple_of(MAX_ALIGN).and_then(|a| a.checked_add(phase)).ok_or(E_OUTOFMEMORY)?;
+            apu.checked_add(len).ok_or(E_OUTOFMEMORY)?;
+            Ok(Part { apu, len, memory, arena: Mutex::new(Arena::new(apu, len)) })
         };
-        Ok(Heap { parts: [part(APU_BASE, cached)?, part(non_cached_apu, non_cached)?] })
+        let cached = part(MAX_ALIGN, cached)?;
+        let non_cached = part(cached.apu + cached.len, non_cached)?;
+        Ok(Heap { parts: [cached, non_cached] })
     }
 
     fn part(&self, flags: u32) -> Option<&Part> {
@@ -190,6 +203,10 @@ impl Heap {
     /// Allocates from one part: the block's address and its APU address.
     pub fn alloc(&self, size: u32, align: u32, flags: u32) -> Result<(*mut u8, u32), i32> {
         let part = self.part(flags).ok_or(E_INVALIDARG)?;
+        if align > MAX_ALIGN {
+            return Err(E_INVALIDARG);
+        }
+        let _scope = owner_scope(Owner::Audio);
         let at = lock(&part.arena).alloc(size, align).ok_or(E_OUTOFMEMORY)?;
         // SAFETY: inside the part's committed memory.
         let ptr = unsafe { part.memory.base.add(at as usize) };
@@ -200,6 +217,7 @@ impl Heap {
     }
 
     pub fn free(&self, ptr: *const u8) -> bool {
+        let _scope = owner_scope(Owner::Audio);
         self.parts.iter().any(|part| part.offset_of(ptr as usize).is_some_and(|at| lock(&part.arena).free(at)))
     }
 
@@ -268,6 +286,7 @@ pub fn existing() -> Option<&'static Heap> {
 }
 
 fn make(cached: u32, non_cached: u32) -> Result<(), i32> {
+    let _scope = owner_scope(Owner::Audio);
     let _making = lock(&MAKING);
     if HEAP.get().is_some() {
         return Err(APU_E_HEAP_ALREADY_ALLOCATED);
@@ -363,7 +382,7 @@ mod tests {
 
     #[test]
     fn the_arena_gives_out_first_fit_and_merges_what_comes_back() {
-        let mut a = Arena::new(0x1000);
+        let mut a = Arena::new(0x10000, 0x1000);
         let x = a.alloc(0x100, 4).unwrap();
         let y = a.alloc(0x10, 0x100).unwrap();
         let z = a.alloc(6, 4).unwrap();
@@ -383,7 +402,7 @@ mod tests {
 
     #[test]
     fn alignment_padding_counts_as_lost_and_returns_with_the_block() {
-        let mut a = Arena::new(0x1000);
+        let mut a = Arena::new(0x10000, 0x1000);
         a.alloc(4, 4).unwrap();
         let b = a.alloc(0x40, 0x800).unwrap();
         assert_eq!(b, 0x800);
@@ -403,7 +422,11 @@ mod tests {
         assert_eq!(heap.apu_of(unsafe { p.add(99) }), apu + 99);
         assert_eq!(heap.ptr_of(apu + 50), Some(p.wrapping_add(50)));
         let (q, napu) = heap.alloc(16, 16, ALLOC_NONCACHED).unwrap();
-        assert!(napu >= APU_BASE + (1 << 20));
+        assert!(napu >= MAX_ALIGN + (1 << 20));
+        // Alignment holds for the APU address and the address alike, past the parts' own.
+        let (big, big_apu) = heap.alloc(4, 1 << 20, ALLOC_CACHED).unwrap();
+        assert_eq!((big as usize % (1 << 20), big_apu % (1 << 20)), (0, 0));
+        assert_eq!(heap.alloc(4, MAX_ALIGN * 2, ALLOC_CACHED), Err(E_INVALIDARG));
         assert_eq!(heap.ptr_of(napu), Some(q));
         assert!(heap.free(p));
         assert_eq!(heap.apu_of(p), 0);

@@ -19,6 +19,8 @@ use crate::abi::{
     MSG_MASK, Message, S_OK, SAMPLE_RATE, xma,
 };
 use crate::{heap, shape};
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -101,24 +103,26 @@ impl Client {
                 return;
             }
             let p = q.commands.pop_front().unwrap_or_else(|| unreachable!());
-            match execute(&p, &mut q) {
-                Ok(()) => {
-                    if p.id != 0 {
-                        q.post(MSG_COMMAND_COMPLETED, [p.command as u32, p.id as u32, (p.id >> 32) as u32, frame as u32]);
-                    }
-                }
-                Err((code, extra)) => {
-                    STATS.errors.fetch_add(1, Ordering::Relaxed);
-                    q.post(MSG_ERROR, [code as u32, extra, 0, 0]);
-                }
-            }
-            drop(q);
+            let result = execute(&p, &mut q);
             STATS.commands.fetch_add(1, Ordering::Relaxed);
+            // The notification word is set before the completion can be seen and before a
+            // disconnect, which takes the same lock, can return: a title that frees the word once
+            // it sees either never has it written after.
             if p.notification != 0
                 && let Some(word) = heap::existing().and_then(|h| h.bytes(p.notification, 4))
             {
                 // SAFETY: a word in the heap, which the title reads as volatile.
                 unsafe { word.cast::<u32>().write_volatile(1) };
+            }
+            match result {
+                Ok(()) if p.id != 0 => {
+                    q.post(MSG_COMMAND_COMPLETED, [p.command as u32, p.id as u32, (p.id >> 32) as u32, frame as u32]);
+                }
+                Ok(()) => {}
+                Err((code, extra)) => {
+                    STATS.errors.fetch_add(1, Ordering::Relaxed);
+                    q.post(MSG_ERROR, [code as u32, extra, 0, 0]);
+                }
             }
         }
     }
@@ -265,6 +269,7 @@ fn client(this: *mut Acp) -> &'static Client {
 }
 
 extern "system" fn connect(this: *mut Acp, commands: u32, messages: u32) -> i32 {
+    let _scope = owner_scope(Owner::Audio);
     if commands == 0 {
         return E_INVALIDARG;
     }
@@ -312,6 +317,7 @@ extern "system" fn disconnect(this: *mut Acp) -> i32 {
 }
 
 extern "system" fn submit(this: *mut Acp, command: u32, id: u64, frame: u32, data: *const u32, notification: u32) -> i32 {
+    let _scope = owner_scope(Owner::Audio);
     let Some(command) = Command::from_u32(command) else {
         return ACP_E_INVALID_COMMAND_TYPE;
     };
@@ -360,6 +366,7 @@ extern "system" fn message_count(this: *mut Acp) -> u32 {
 }
 
 extern "system" fn release(this: *mut Acp) {
+    let _scope = owner_scope(Owner::Audio);
     // SAFETY: made by `create` with `Box::into_raw`; the title releases it once.
     let acp = unsafe { Box::from_raw(this) };
     let mut q = lock(&acp.client.queues);
@@ -373,6 +380,7 @@ pub(crate) extern "system" fn create(out: *mut *mut Acp) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
+    let _scope = owner_scope(Owner::Audio);
     let client = Arc::new(Client { queues: Mutex::new(Queues::default()) });
     lock(&engine().clients).push(Arc::downgrade(&client));
     // SAFETY: checked non-null.
@@ -444,6 +452,7 @@ fn engine() -> &'static Engine {
     });
     made.thread.get_or_init(|| {
         xsemu_telemetry::thread::spawn("audio.acp", xsemu_telemetry::thread::Role::Audio, || {
+            let _scope = owner_scope(Owner::Audio);
             let e = engine();
             loop {
                 e.pass();
