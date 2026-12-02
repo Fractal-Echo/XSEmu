@@ -2,6 +2,7 @@
 //! device; this file holds what a device is and the methods that only describe it. The creation
 //! methods arrive with the classes they make.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -68,12 +69,38 @@ pub struct Device {
     /// One sync at a time, from taking the stale slots to the last heap, so a submit on another
     /// queue waits until the mirror is current.
     syncing: Mutex<()>,
+    /// The resources behind placed raw views, by address and description.
+    raw_views: Mutex<HashMap<RawView, ComPtr<Resource>>>,
     _null_constant_buffer: Region,
 }
 
 const _: () = assert!(size_of::<DeviceFields>() == 0x58 - 0x10);
 
+/// A placed raw view's address and its resource description's bytes.
+type RawView = (u64, [u64; 7]);
+
 impl Device {
+    /// Makes sure a resource of the Core's holds `address` as `desc` describes it, for a placed
+    /// raw view of title memory the title made no resource for.
+    fn raw_backing(&self, device: ComPtr<Device>, desc: &D3D12_RESOURCE_DESC, address: u64) {
+        // SAFETY: the description is 56 plain bytes.
+        let key = (address, unsafe { std::mem::transmute_copy::<D3D12_RESOURCE_DESC, [u64; 7]>(desc) });
+        let mut views = self.raw_views.lock().unwrap_or_else(|e| e.into_inner());
+        if views.contains_key(&key) {
+            return;
+        }
+        let _scope = owner_scope(Owner::TitleGraphics);
+        match Resource::placed_at(device, address, *desc, 0, None) {
+            Ok(r) => {
+                let r = ComPtr::new(r);
+                if register(&r) {
+                    views.insert(key, r);
+                }
+            }
+            Err(e) => eprintln!("xsemu-core: d3d12_xs: no resource behind a placed raw view at {address:#x}: {e}"),
+        }
+    }
+
     /// Brings every mirrored heap's host descriptors up to date with what the title wrote into
     /// it, however it wrote it (the device's view methods, descriptor copies or its own stores),
     /// and with the resources its descriptors name.
@@ -118,6 +145,7 @@ impl Device {
             frames,
             mirrored_heaps: Mutex::new(Vec::new()),
             syncing: Mutex::new(()),
+            raw_views: Mutex::new(HashMap::new()),
             _null_constant_buffer: null_cb,
         })
     }
@@ -579,19 +607,25 @@ pub struct PlacedRaw<T> {
 const _: () = assert!(std::mem::offset_of!(PlacedRaw<SrvDesc>, address) == 40);
 const _: () = assert!(std::mem::offset_of!(PlacedRaw<UavDesc>, address) == 40);
 
-/// The resource a placed raw view sees: the title's description at the title's address.
+/// The resource a placed raw view sees: the title's description at the title's address, backed by
+/// a resource of the Core's at that address (made once per address and description, kept for the
+/// device's life) so the descriptor mirror finds a host resource there as for any other view.
 ///
 /// # Safety
 /// `desc` is null or points to a resource description.
-unsafe fn placed_viewed(desc: *const D3D12_RESOURCE_DESC, address: u64) -> Option<Viewed> {
+unsafe fn placed_viewed(p: This, desc: *const D3D12_RESOURCE_DESC, address: u64) -> Option<Viewed> {
     // SAFETY: the caller's contract.
-    unsafe { read_desc(desc) }.map(|d| super::resource::viewed_at(&d, address))
+    let d = unsafe { read_desc(desc) }?;
+    if address != 0 {
+        this(p).raw_backing(me(p), &d, address);
+    }
+    Some(super::resource::viewed_at(&d, address))
 }
 
 /// `CreatePlacedRawShaderResourceViewX(resource desc, {view desc, address}, handle)`: a view of
 /// title memory with no resource object.
 unsafe extern "system" fn create_placed_raw_srv(
-    _p: This,
+    p: This,
     resource: *const D3D12_RESOURCE_DESC,
     desc: *const PlacedRaw<SrvDesc>,
     handle: u64,
@@ -599,11 +633,11 @@ unsafe extern "system" fn create_placed_raw_srv(
     // SAFETY: the title's arguments, in the method's shape.
     let Some(d) = (unsafe { read_desc(desc) }) else { return };
     // SAFETY: as above.
-    unsafe { put(handle, views::srv(placed_viewed(resource, d.address).as_ref(), Some(&d.view))) }
+    unsafe { put(handle, views::srv(placed_viewed(p, resource, d.address).as_ref(), Some(&d.view))) }
 }
 
 unsafe extern "system" fn create_placed_raw_uav(
-    _p: This,
+    p: This,
     resource: *const D3D12_RESOURCE_DESC,
     desc: *const PlacedRaw<UavDesc>,
     handle: u64,
@@ -611,7 +645,7 @@ unsafe extern "system" fn create_placed_raw_uav(
     // SAFETY: the title's arguments, in the method's shape.
     let Some(d) = (unsafe { read_desc(desc) }) else { return };
     // SAFETY: as above.
-    unsafe { put(handle, views::uav(placed_viewed(resource, d.address).as_ref(), Some(&d.view))) }
+    unsafe { put(handle, views::uav(placed_viewed(p, resource, d.address).as_ref(), Some(&d.view))) }
 }
 
 /// The console's `GPU_HARDWARE_CONFIGURATION`: the GPU clock and the hardware version.
@@ -680,6 +714,7 @@ unsafe extern "system" fn event_on_fences(
     // SAFETY: the title's arrays of `count` entries.
     let (raws, values) =
         unsafe { (std::slice::from_raw_parts(fences, count as usize), std::slice::from_raw_parts(values, count as usize)) };
+    let _scope = owner_scope(Owner::TitleGraphics);
     let Some(host) = raws
         .iter()
         // SAFETY: the title's fences.
@@ -743,6 +778,7 @@ pub struct ResourceDesc1 {
 const _: () = assert!(size_of::<ResourceDesc1>() == 72);
 
 fn host_descs(p: This, count: u32, descs: *const u8, stride: usize) -> Vec<D3D12_RESOURCE_DESC> {
+    let _scope = owner_scope(Owner::TitleGraphics);
     if descs.is_null() {
         return Vec::new();
     }
@@ -763,6 +799,7 @@ fn allocation_info_each(
     host: &[D3D12_RESOURCE_DESC],
     each: *mut D3D12_RESOURCE_ALLOCATION_INFO1,
 ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
+    let _scope = owner_scope(Owner::TitleGraphics);
     let infos = host.iter().map(|d| {
         // SAFETY: a valid device and description.
         let i = unsafe { this(p).gpu.device.GetResourceAllocationInfo(0, std::slice::from_ref(d)) };
@@ -779,7 +816,7 @@ fn allocation_info_each(
 }
 
 /// Resources of (size, alignment) placed in order, each at the next offset its alignment allows;
-/// the whole is as aligned as the most aligned one. A resource the host can't make (size
+/// the whole is as aligned as the most aligned one, its size padded to that alignment. A resource the host can't make (size
 /// `u64::MAX`) makes the whole `u64::MAX`, as D3D12 answers.
 fn lay_out(infos: impl Iterator<Item = (u64, u64)>) -> (Vec<D3D12_RESOURCE_ALLOCATION_INFO1>, D3D12_RESOURCE_ALLOCATION_INFO) {
     let (mut end, mut alignment, mut failed) = (0u64, 0u64, false);
@@ -792,7 +829,7 @@ fn lay_out(infos: impl Iterator<Item = (u64, u64)>) -> (Vec<D3D12_RESOURCE_ALLOC
             D3D12_RESOURCE_ALLOCATION_INFO1 { Offset: offset, Alignment: align, SizeInBytes: size }
         })
         .collect();
-    let size = if failed { u64::MAX } else { end };
+    let size = if failed { u64::MAX } else { end.checked_next_multiple_of(alignment.max(1)).unwrap_or(u64::MAX) };
     (laid, D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: size, Alignment: alignment })
 }
 
@@ -941,7 +978,9 @@ unsafe extern "system" fn create_placed(
 ) -> Hresult {
     // SAFETY: the title's heap pointer and description, or null.
     let (Some(heap), Some(desc)) = (unsafe { downcast::<Heap>(heap) }, unsafe { desc.as_ref() }) else { return E_INVALIDARG };
-    let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { desc.Width } else { 1 };
+    let host = host_desc(desc, true, |f| this(p).bindless.typed_uav(f));
+    // SAFETY: a valid device and description.
+    let bytes = unsafe { this(p).gpu.device.GetResourceAllocationInfo(0, &[host]) }.SizeInBytes;
     let Some(address) = heap.inner.address(offset, bytes) else {
         eprintln!("xsemu-core: d3d12_xs: a placed resource of {bytes:#x} bytes at {offset:#x} is past its heap's end");
         return E_INVALIDARG;
@@ -1258,7 +1297,10 @@ mod tests {
         let (each, all) = lay_out([(0x3000, 0x1_0000), (0x100, 0x100), (0x2_0000, 0x40_0000)].into_iter());
         let at: Vec<u64> = each.iter().map(|e| e.Offset).collect();
         assert_eq!(at, [0, 0x3000, 0x40_0000]);
-        assert_eq!((all.SizeInBytes, all.Alignment), (0x42_0000, 0x40_0000));
+        assert_eq!((all.SizeInBytes, all.Alignment), (0x80_0000, 0x40_0000));
+        let (each, all) = lay_out([(0x1_0000, 0x1_0000), (0x40_0000, 0x40_0000), (0x1_0000, 0x1_0000)].into_iter());
+        assert_eq!(each[2].Offset, 0x80_0000);
+        assert_eq!((all.SizeInBytes, all.Alignment), (0xc0_0000, 0x40_0000));
         let (_, failed) = lay_out([(0x100, 0x100), (u64::MAX, 0x100)].into_iter());
         assert_eq!(failed.SizeInBytes, u64::MAX);
     }

@@ -251,6 +251,20 @@ unsafe extern "system" fn copy_resource_x(p: *mut Com<GraphicsList>, dst: *mut c
     unsafe { copy_resource(p, dst, src) }
 }
 
+/// `SyncTopOfPipeX`/`SyncBottomOfPipeX(list, sync, control, address, size)`: the console's
+/// explicit pipeline sync points, where later work waits for earlier work and its caches are
+/// flushed or invalidated over a range. The host has no partial form, so each is a full barrier
+/// between the work before and after it.
+unsafe extern "system" fn sync_x(p: *mut Com<GraphicsList>, _sync: u32, _control: u32, _address: u64, _size: usize) {
+    let b = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }) },
+    };
+    // SAFETY: a barrier on every UAV access, naming no resource.
+    rec(p).record(|l| unsafe { l.ResourceBarrier(&[b]) });
+}
+
 fn query_heap<'a>(raw: *mut c_void) -> Option<&'a ID3D12QueryHeap> {
     // SAFETY: the title's query heap pointer.
     unsafe { downcast::<QueryHeap>(raw) }.map(|q| &q.inner.host)
@@ -302,6 +316,8 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("CopyTextureRegionX", copy_texture_region_x as *const () as usize),
         ("CopyResource", copy_resource::<GraphicsList> as *const () as usize),
         ("CopyResourceX", copy_resource_x as *const () as usize),
+        ("SyncTopOfPipeX", sync_x as *const () as usize),
+        ("SyncBottomOfPipeX", sync_x as *const () as usize),
     ]
     .into_iter()
     .chain(queries::<GraphicsList>())

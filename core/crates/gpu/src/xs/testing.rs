@@ -1594,6 +1594,29 @@ mod device_family {
     }
 
     #[test]
+    fn sync_points_are_barriers_between_the_work_around_them() {
+        let Some(d) = title_device() else { return };
+        let (src, dst) =
+            (committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xac3), committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400));
+        // SAFETY: a mapped upload buffer.
+        unsafe { std::ptr::write_bytes(map(&src), 0x3c, 256) };
+        run(&d, DIRECT, |l| {
+            type Sync = unsafe extern "system" fn(*mut c_void, u32, u32, u64, usize);
+            let (top, bottom): (Sync, Sync) = (call(l.as_raw(), "SyncTopOfPipeX"), call(l.as_raw(), "SyncBottomOfPipeX"));
+            let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) =
+                call(l.as_raw(), "CopyBufferRegion");
+            // SAFETY: the methods' shapes, on our buffers.
+            unsafe {
+                bottom(l.as_raw(), 0, 0, 0, 0);
+                copy(l.as_raw(), dst.as_raw(), 0, src.as_raw(), 0, 256);
+                top(l.as_raw(), 1, 0, gpu_address(&dst), 256);
+            }
+        });
+        // SAFETY: a mapped readback buffer.
+        assert!(unsafe { std::slice::from_raw_parts(map(&dst), 256) }.iter().all(|&b| b == 0x3c));
+    }
+
+    #[test]
     fn a_command_signature_takes_its_arguments() {
         let Some(d) = title_device() else { return };
         type F = unsafe extern "system" fn(*mut c_void, *const c_void, *mut c_void, *const Guid, *mut *mut c_void) -> Hresult;
