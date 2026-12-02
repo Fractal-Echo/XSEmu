@@ -79,6 +79,7 @@ static PC_TABLE: Table<{ GAME_INPUT.slots() }> = {
     let mut t = [unused as *const (); GAME_INPUT.slots()];
     t[GAME_INPUT.slot("GetCurrentTimestamp")] = pc_timestamp as *const ();
     t[GAME_INPUT.slot("RegisterReadingCallback")] = pc_register_reading as *const ();
+    t[GAME_INPUT.slot("RegisterDeviceCallback")] = pc_register_device as *const ();
     t[GAME_INPUT.slot("RegisterGuideButtonCallback")] = pc_no_guide_button as *const ();
     t[GAME_INPUT.slot("StopCallback")] = pc_stop as *const ();
     t[GAME_INPUT.slot("UnregisterCallback")] = pc_unregister as *const ();
@@ -113,6 +114,37 @@ unsafe extern "system" fn pc_register_reading(
     S_OK
 }
 
+const EARLY_TOKEN: u64 = 9;
+
+/// Calls the device callback before it returns, as GameInput does for devices already connected.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn pc_register_device(
+    _: *const Pc,
+    _device: usize,
+    _kind: u32,
+    _filter: u32,
+    _enumeration: u32,
+    context: usize,
+    callback: usize,
+    token: *mut u64,
+) -> i32 {
+    // SAFETY: the trampoline the hub registered.
+    let callback: unsafe extern "system" fn(u64, usize, usize, u64, u32, u32) = unsafe { std::mem::transmute(callback) };
+    // SAFETY: as above, then the caller's token pointer.
+    unsafe {
+        callback(EARLY_TOKEN, context, 0xd0, 1, 1, 0);
+        *token = EARLY_TOKEN;
+    }
+    S_OK
+}
+
+/// A title device callback that unregisters itself at once: the hub is its context.
+unsafe extern "system" fn title_device_unregisters(token: u64, hub: usize, _: usize, _: u64, _: u32, _: u32) {
+    let unregister: unsafe extern "system" fn(*const c_void, u64, u64) -> bool = slot(hub as *const c_void, "UnregisterCallback");
+    // SAFETY: the hub's own method.
+    assert!(unsafe { unregister(hub as *const c_void, token, 0) });
+}
+
 unsafe extern "system" fn pc_no_guide_button(_: *const Pc, _: usize, _: usize, _: usize, _: *mut u64) -> i32 {
     E_NOTIMPL
 }
@@ -123,7 +155,7 @@ unsafe extern "system" fn pc_stop(_: *const Pc, _: u64) {
 
 unsafe extern "system" fn pc_unregister(_: *const Pc, token: u64, _: u64) -> bool {
     PC_CALLS.fetch_add(1, Ordering::SeqCst);
-    token == PC_TOKEN
+    token == PC_TOKEN || token == EARLY_TOKEN
 }
 
 static READIED: AtomicUsize = AtomicUsize::new(0);
@@ -176,7 +208,7 @@ fn in_front_of_the_pcs_it_forwards_and_stands_in_where_they_differ() {
         assert_eq!(PC_CALLS.load(Ordering::SeqCst), before, "the Core's registrations never reach the PC's");
         assert!(unregister(hub, token, 0));
         assert_eq!(PC_CALLS.load(Ordering::SeqCst), before + 1);
-        assert!(REGISTRATIONS.lock().unwrap().iter().all(|&(t, _)| t != PC_TOKEN), "freed once unregistered");
+        assert!(REGISTRATIONS.lock().unwrap().held.iter().all(|&(t, _)| t != PC_TOKEN), "freed once unregistered");
     }
 }
 
@@ -195,4 +227,18 @@ fn game_input_create_hands_out_one_hub_and_says_whose_it_is() {
         status == "GameInput: the PC's" || status.starts_with("GameInput: the Core's, no devices (the PC's isn't available"),
         "{status}"
     );
+}
+
+#[test]
+fn a_callback_unregistered_before_its_registration_returns_is_freed() {
+    let hub = Hub::new(&PC as *const Pc as usize) as *const c_void;
+    let mut token = 0;
+    let register: unsafe extern "system" fn(*const c_void, usize, u32, u32, u32, usize, usize, *mut u64) -> i32 =
+        slot(hub, "RegisterDeviceCallback");
+    // SAFETY: the hub's own method, in front of the stand-in, with the hub as the callback's context.
+    let hr = unsafe { register(hub, 0, 0x0004_0000, 1, 1, hub as usize, title_device_unregisters as *const () as usize, &mut token) };
+    assert_eq!((hr, token), (S_OK, EARLY_TOKEN));
+    let regs = REGISTRATIONS.lock().unwrap();
+    assert!(regs.held.iter().all(|&(t, _)| t != EARLY_TOKEN), "not held after it was unregistered");
+    assert!(!regs.gone.contains(&EARLY_TOKEN), "and its record freed");
 }

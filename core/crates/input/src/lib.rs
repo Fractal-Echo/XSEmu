@@ -2,7 +2,8 @@
 //! Core's `IGameInput` (`hub.rs`, Windows). Which GameInput stands behind it is the setting
 //! `input.gameinput`:
 //!
-//! - `host`: the PC's (`System32\GameInput.dll`). The console's and the PC's are the same API
+//! - `host`: the PC's (`System32\GameInput.dll`), made before the process is confined to its
+//!   sandbox (`prepare`, Windows): at low integrity, loading it never returns. The console's and the PC's are the same API
 //!   (`abi.rs`), so devices, readings and dispatchers are the PC's own objects; the Core's
 //!   `IGameInput` forwards every method and stands in only where the console and the PC differ:
 //!   callbacks run title code on GameInput's threads, so each gets the thread's title TLS first, and
@@ -11,14 +12,17 @@
 //! - `core`: the Core's own, with no devices: no readings, no devices found, callbacks registered
 //!   and never called. For PCs without GameInput and for bisecting.
 //!
-//! When the PC's GameInput isn't there or can't be created (inside the sandbox, at low integrity),
-//! the Core's answers instead, and the log and the overlay say so ([`status`]).
+//! When the PC's GameInput isn't there, can't be created or isn't the console's API, the Core's
+//! answers instead, and the log and the overlay say so ([`status`]).
 
 pub mod abi;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
 pub mod hub;
+
+#[cfg(windows)]
+pub use hub::prepare;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};

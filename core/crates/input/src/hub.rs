@@ -69,6 +69,12 @@ fn the_hub() -> *const Hub {
     }) as *const Hub
 }
 
+/// Makes the process's hub now, before the process is confined: the PC's GameInput can't be made at
+/// low integrity (`app.rs`), and a title's first `GameInputCreate` then loads nothing.
+pub fn prepare() {
+    the_hub();
+}
+
 /// `gameinput.dll!GameInputCreate` (ordinal 1): the process's `IGameInput`, with a reference for
 /// the caller.
 ///
@@ -248,8 +254,15 @@ struct Registration {
     context: usize,
 }
 
-/// The registrations the PC's GameInput holds, by token, freed once unregistered.
-static REGISTRATIONS: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
+/// The registrations the PC's GameInput holds, by token, freed once unregistered, and the tokens
+/// unregistered before their registration was recorded (a callback can run, and the title
+/// unregister it, before \`RegisterReadingCallback\` returns).
+static REGISTRATIONS: Mutex<Registrations> = Mutex::new(Registrations { held: Vec::new(), gone: Vec::new() });
+
+struct Registrations {
+    held: Vec<(u64, usize)>,
+    gone: Vec<u64>,
+}
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -286,8 +299,17 @@ fn register_through(
         drop(unsafe { Box::from_raw(r) });
         return if hr == E_NOTIMPL && core_if_missing { core_registration(token) } else { hr };
     }
+    // SAFETY: the caller's token pointer, which the PC's GameInput just wrote.
     let t = if token.is_null() { 0 } else { unsafe { *token } };
-    REGISTRATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((t, r as usize));
+    let mut regs = REGISTRATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    match regs.gone.iter().position(|&g| g == t) {
+        Some(n) => {
+            regs.gone.swap_remove(n);
+            // SAFETY: already unregistered, so nothing holds it any more.
+            drop(unsafe { Box::from_raw(r) });
+        }
+        None => regs.held.push((t, r as usize)),
+    }
     hr
 }
 
@@ -442,10 +464,13 @@ unsafe extern "system" fn unregister_callback(this: *const Hub, token: u64, time
     let done = unsafe { f(h, token, timeout_us) };
     if done {
         let mut regs = REGISTRATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = regs.iter().position(|&(t, _)| t == token) {
-            let (_, r) = regs.swap_remove(n);
-            // SAFETY: unregistered and no call running, so nothing holds it any more.
-            drop(unsafe { Box::from_raw(r as *mut Registration) });
+        match regs.held.iter().position(|&(t, _)| t == token) {
+            Some(n) => {
+                let (_, r) = regs.held.swap_remove(n);
+                // SAFETY: unregistered and no call running, so nothing holds it any more.
+                drop(unsafe { Box::from_raw(r as *mut Registration) });
+            }
+            None => regs.gone.push(token),
         }
     }
     done

@@ -141,7 +141,7 @@ fn main_loop(
             xsemu_input::set_mode(xsemu_input::Mode::from_choice(store.get(input)));
             xsemu_input::set_title_thread(xsemu_kernel::start::ready_thread);
             Work::Title(
-                title::start(folder, reserved, &sandbox, xsemu_kernel::files::confine)
+                title::start(folder, reserved, &sandbox, confine)
                     .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?,
             )
         }
@@ -403,4 +403,13 @@ fn pace(start: Instant, interval: Duration) {
             std::hint::spin_loop();
         }
     }
+}
+
+/// Makes the title's GameInput, then confines the process to the sandbox, before any title code
+/// runs. The PC's GameInput can't be made at low integrity: loading `GameInput.dll` never returned
+/// there (contained runs 16 to 22, made from title code or just after confining), while made first
+/// it answers and keeps answering once the process is confined (runs 23 and 24).
+fn confine(sandbox: &std::path::Path) -> Result<(), String> {
+    xsemu_input::prepare();
+    xsemu_kernel::files::confine(sandbox)
 }
