@@ -1077,6 +1077,36 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_command_that_asks_sets_the_result_ready_event() {
+        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        let input = ConnectInput {
+            process_type: 1,
+            max_streams: 1,
+            max_commands_per_stream: 4,
+            base_data_length: 0x1000,
+            options: RESULT_READY_EVENT,
+            ..ConnectInput::default()
+        };
+        let mut output = ConnectOutput { base_data: std::ptr::null_mut(), result_ready_event: std::ptr::null_mut() };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(connect(&input, &mut output, &mut handle), S_OK);
+        let event = HANDLE(output.result_ready_event);
+        assert!(!event.is_invalid() && !event.0.is_null());
+        // SAFETY: the connection's event, open until it disconnects.
+        let wait = |ms| unsafe { WaitForSingleObject(event, ms) };
+        let quiet = id(NOTIFY, 0);
+        run(handle, &quiet);
+        assert_eq!(wait(50), WAIT_TIMEOUT, "no command asked");
+        let asks = CommandId { options: SIGNAL_ON_COMPLETION, ..quiet };
+        assert_eq!(enqueue(handle, &asks, std::ptr::null_mut()), S_OK);
+        assert_eq!(wait(5000), WAIT_OBJECT_0);
+        assert_eq!({ next(handle).id.options }, SIGNAL_ON_COMPLETION);
+        assert_eq!(disconnect(handle), S_OK);
+    }
+
     #[test]
     fn a_disconnect_drops_what_has_not_run() {
         let (handle, _) = connect_with(1, 1, 16, 0, 0);
