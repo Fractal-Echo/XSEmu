@@ -27,6 +27,8 @@ pub mod libloader;
 mod modules;
 pub mod sandbox;
 #[cfg(windows)]
+mod physical;
+#[cfg(windows)]
 pub mod start;
 #[cfg(windows)]
 pub mod sysinfo;

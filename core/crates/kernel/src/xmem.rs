@@ -10,9 +10,9 @@
 //! `XMemVirtualAlloc` memory with `VirtualFree`, so the Core's `VirtualFree` updates those
 //! charges and passes the call on to the host.
 //!
-//! Not here yet: physical pages and mapping them (`XMEM_MAPPABLE` reservations are refused with
-//! `ERROR_NOT_SUPPORTED` until then), write watch, and the other xmem functions, which trap by
-//! name. Graphics memory is given before a D3D12 device exists, where the console refuses it.
+//! Physical pages and their mappings are `physical.rs`'s; a mappable reservation is a host
+//! placeholder, freed whole with `VirtualFree`. Not here yet: write watch, and the other xmem
+//! functions, which trap by name. Graphics memory is given before a D3D12 device exists, where the console refuses it.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -21,9 +21,10 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, SetLastError, WIN32_ERROR};
 use windows::Win32::System::Memory::{
-    GetProcessHeap, HEAP_FLAGS, HeapAlloc, HeapCreate, HeapFree, HeapSize, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements, VIRTUAL_ALLOCATION_TYPE,
-    VIRTUAL_FREE_TYPE, VirtualAlloc2, VirtualFree, VirtualQuery, VirtualQueryEx,
+    GetProcessHeap, HEAP_FLAGS, HeapAlloc, HeapCreate, HeapFree, HeapSize, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
+    MEM_EXTENDED_PARAMETER, MEM_RELEASE, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
+    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, VIRTUAL_ALLOCATION_TYPE, VIRTUAL_FREE_TYPE, VirtualAlloc2, VirtualFree,
+    VirtualQuery, VirtualQueryEx,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessId};
 use xsemu_memory::console::ConsoleProtect;
@@ -32,10 +33,10 @@ use xsemu_telemetry::ledger::LEDGER;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 use crate::Export;
+use crate::physical::{self, CLUSTER, PAGE};
 use crate::xalloc::{Attributes, MemoryType, PageSize, Route, XFlags, XMEM_CPU};
 
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
-const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const MEM_FREE: u32 = 0x1_0000;
 const MEM_PRIVATE: u32 = 0x2_0000;
@@ -47,7 +48,7 @@ const GPU_OPTIMAL: u64 = 7_904 * MIB;
 
 /// The families and names these functions take over.
 pub fn exports() -> Vec<Export> {
-    let xmem: [(&'static str, u64); 10] = [
+    let xmem: [(&'static str, u64); 14] = [
         ("XMemAlloc", xmem_alloc as *const () as u64),
         ("XMemAllocDefault", xmem_alloc_default as *const () as u64),
         ("XMemFree", xmem_free as *const () as u64),
@@ -58,6 +59,10 @@ pub fn exports() -> Vec<Export> {
         ("XMemGetWorkingSetStatistics", xmem_get_working_set_statistics as *const () as u64),
         ("XMemIsToolsMemAvailable", xmem_is_tools_mem_available as *const () as u64),
         ("XMemTransferMemory", xmem_transfer_memory as *const () as u64),
+        ("XMemAllocatePhysicalPages", xmem_allocate_physical_pages as *const () as u64),
+        ("XMemFreePhysicalPages", xmem_free_physical_pages as *const () as u64),
+        ("XMemMapPhysicalPages", xmem_map_physical_pages as *const () as u64),
+        ("XMemMapPhysicalPagesScatter", xmem_map_physical_pages_scatter as *const () as u64),
     ];
     let mut all: Vec<Export> = xmem.iter().map(|&(name, address)| Export { family: "xmem", name, address }).collect();
     for family in ["api-ms-win-core-memory", "kernel32", "kernelbase"] {
@@ -126,7 +131,7 @@ fn committed(base: u64, len: u64) -> u64 {
 /// Brings the reservation at `base`'s charge up to date, and forgets it once the host freed it.
 fn recount(base: u64) {
     let mut all = reservations();
-    let Some(r) = all.get_mut(&base) else { return };
+    let Some(r) = all.get_mut(&base).filter(|r| !r.flags.mappable) else { return };
     let mut m = MEMORY_BASIC_INFORMATION::default();
     // SAFETY: queries this process's own address space into `m`.
     let gone = unsafe { VirtualQuery(Some(base as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0
@@ -189,11 +194,11 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
     if flags.tool {
         return fail(ERROR_NOT_ENOUGH_MEMORY, 0);
     }
-    if flags.mappable {
-        return fail(ERROR_NOT_SUPPORTED, 0);
-    }
     let (pages, mut kind) = PageSize::split(allocation_type);
     if kind & (MEM_RESERVE.0 | MEM_COMMIT.0) == 0 || size == 0 {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    if flags.mappable && (kind != MEM_RESERVE.0 || pages == PageSize::K4) {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
     // A commit with no base reserves too, as `VirtualAlloc` does.
@@ -222,7 +227,9 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
     if base != 0 && highest.is_some_and(|h| start + len - 1 > h) {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
-    let at = reserve(start, len, kind, split.host, align, highest);
+    // A mappable reservation is a placeholder the physical pages' views replace piece by piece.
+    let (kind, host) = if flags.mappable { (kind | MEM_RESERVE_PLACEHOLDER.0, PAGE_NOACCESS.0) } else { (kind, split.host) };
+    let at = reserve(start, len, kind, host, align, highest);
     if at == 0 {
         return 0;
     }
@@ -241,6 +248,31 @@ pub fn class(address: u64) -> Option<Class> {
 
 /// `VirtualFree`: the host's, keeping xmem's charges right.
 extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
+    let placeholder = {
+        let all = reservations();
+        holding(&all, address as u64).filter(|b| all[b].flags.mappable).map(|b| (b, all[&b].len, all[&b].pages.bytes()))
+    };
+    if let Some((base, len, page)) = placeholder {
+        if free_type & MEM_RELEASE.0 != 0 && address as u64 == base && size == 0 {
+            reservations().remove(&base);
+            return i32::from(physical::release(base, len));
+        }
+        if free_type & MEM_DECOMMIT.0 != 0 {
+            // Whole pages, as a decommit takes them, and within this reservation only.
+            let start = address as u64 / page * page;
+            let end = if size == 0 {
+                Some(base + len)
+            } else {
+                (address as u64).checked_add(size as u64).and_then(|e| e.checked_next_multiple_of(page))
+            };
+            let Some(end) = end.filter(|&e| e <= base + len) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+            return match physical::unmap_range(start, end - start) {
+                Ok(()) => 1,
+                Err(code) => fail(code, 0),
+            };
+        }
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
     // SAFETY: the host's VirtualFree with the title's own arguments.
     let freed = unsafe { VirtualFree(address, size, VIRTUAL_FREE_TYPE(free_type)) }.is_ok();
     let held = holding(&reservations(), address as u64);
@@ -569,6 +601,99 @@ extern "system" fn xmem_transfer_memory(kind: u32, size: usize) -> i32 {
     }
 }
 
+/// The mappable reservation holding [at, at + len), with its page size and console protection.
+fn mappable(at: u64, len: u64) -> Option<(PageSize, u32)> {
+    let all = reservations();
+    let base = holding(&all, at)?;
+    let r = &all[&base];
+    (r.flags.mappable && at + len <= base + r.len).then_some((r.pages, r.protect))
+}
+
+/// The host protection and cache attribute a mapping in a reservation of console protection
+/// `protect` gets.
+fn mapping(protect: u32) -> (u32, u32) {
+    let host = ConsoleProtect::parse(protect).map_or(PAGE_NOACCESS.0, |p| p.host);
+    (host, protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE))
+}
+
+const PAGE_NOCACHE: u32 = 0x200;
+const PAGE_WRITECOMBINE: u32 = 0x400;
+const XMEM_2MB_CLUSTERS: u64 = 0x2000_0000;
+const BANDWIDTH: u64 = 0x380;
+
+/// `XMemAllocatePhysicalPages`: page numbers for 64 KiB each, as many as fit the title's budget.
+extern "system" fn xmem_allocate_physical_pages(flags: u64, count: *mut usize, pages: *mut u64) -> i32 {
+    if count.is_null() || pages.is_null() || flags & !(XMEM_2MB_CLUSTERS | BANDWIDTH) != 0 {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    // SAFETY: the title's in-out count.
+    let asked = unsafe { count.read() } as u64;
+    let budget = TITLE_MEMORY.saturating_sub(GIVEN.load(Ordering::Relaxed) + title_used());
+    match physical::allocate(asked, flags & XMEM_2MB_CLUSTERS != 0, budget) {
+        Ok(given) => {
+            // SAFETY: the title's array has room for the `asked` it passed, and `given` is no more.
+            unsafe {
+                std::ptr::copy_nonoverlapping(given.as_ptr(), pages, given.len());
+                count.write(given.len());
+            }
+            1
+        }
+        Err(code) => fail(code, 0),
+    }
+}
+
+/// `XMemFreePhysicalPages`: TRUE when every page was freed.
+extern "system" fn xmem_free_physical_pages(count: usize, pages: *const u64) -> i32 {
+    if pages.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    // SAFETY: the title's array of `count` page numbers.
+    let pages = unsafe { std::slice::from_raw_parts(pages, count) };
+    if physical::free(pages) == count { 1 } else { fail(ERROR_INVALID_PARAMETER, 0) }
+}
+
+/// `XMemMapPhysicalPages`: maps `count` entries of `pages` from `address` on: a page each in a
+/// 64 KiB-page reservation, a 2 MiB cluster each (by its first page) in a 2 MiB-page one. With no
+/// pages, unmaps the range.
+extern "system" fn xmem_map_physical_pages(address: *mut c_void, count: usize, pages: *const u64) -> *mut c_void {
+    let at = address as u64;
+    let Some((size, protect)) = mappable(at, 1) else { return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut()) };
+    let span = if size == PageSize::M2 { CLUSTER } else { 1 };
+    let step = span * PAGE;
+    if !at.is_multiple_of(step) || mappable(at, count as u64 * step).is_none() {
+        return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
+    }
+    let (host, cache) = mapping(protect);
+    for i in 0..count {
+        // SAFETY: the title's array of `count` page numbers, when it passed one.
+        let page = (!pages.is_null()).then(|| unsafe { pages.add(i).read() });
+        if let Err(code) = physical::map(at + i as u64 * step, page, span, host, cache) {
+            return fail(code, std::ptr::null_mut());
+        }
+    }
+    address
+}
+
+/// `XMemMapPhysicalPagesScatter`: each page at its own address, in 64 KiB-page reservations; a
+/// zero page, or no pages at all, unmaps.
+extern "system" fn xmem_map_physical_pages_scatter(addresses: *const u64, count: usize, pages: *const u64) -> i32 {
+    if addresses.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    for i in 0..count {
+        // SAFETY: the title's parallel arrays of `count` entries.
+        let (at, page) = unsafe { (addresses.add(i).read(), if pages.is_null() { 0 } else { pages.add(i).read() }) };
+        let Some((PageSize::K64, protect)) = mappable(at, PAGE).filter(|_| at.is_multiple_of(PAGE)) else {
+            return fail(ERROR_INVALID_PARAMETER, 0);
+        };
+        let (host, cache) = mapping(protect);
+        if let Err(code) = physical::map(at, (page != 0).then_some(page), 1, host, cache) {
+            return fail(code, 0);
+        }
+    }
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use windows::Win32::Foundation::GetLastError;
@@ -693,6 +818,9 @@ mod tests {
     fn xmem_refuses_what_a_retail_console_has_not() {
         let alloc = |flags, protect| xmem_virtual_alloc(std::ptr::null_mut(), 0x1_0000, MEM_RESERVE.0 | MEM_64K_PAGES, flags, protect);
         assert!(alloc(XMEM_GRAPHICS | 0x10, RW | GPU_RW).is_null(), "no tools memory");
+        let commit =
+            xmem_virtual_alloc(std::ptr::null_mut(), 0x1_0000, MEM_RESERVE.0 | MEM_COMMIT.0 | MEM_64K_PAGES, XMEM_GRAPHICS | 0x20, RW);
+        assert!(commit.is_null(), "a mappable reservation is never committed");
         assert!(alloc(XMEM_GRAPHICS | 0x8, RW | GPU_RW).is_null(), "an undefined flag");
         assert!(alloc(XMEM_GRAPHICS, RW | 0x80_0000).is_null(), "an undefined protection");
         assert_eq!(unsafe { GetLastError() }.0, ERROR_INVALID_PARAMETER);
@@ -747,6 +875,80 @@ mod tests {
         xmem_set_allocation_hooks(None, None);
         xmem_free(xmem_alloc(32, 0), 0);
         assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+    }
+
+    fn mappable(size: usize, pages: u32, protect: u32) -> u64 {
+        let at = xmem_virtual_alloc(std::ptr::null_mut(), size, MEM_RESERVE.0 | pages, XMEM_GRAPHICS | 0x20, protect) as u64;
+        assert_ne!(at, 0, "a mappable reservation");
+        at
+    }
+
+    #[test]
+    fn physical_pages_map_once_or_many_times_as_one_copy() {
+        let mut count = 3usize;
+        let mut pages = [0u64; 3];
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, pages.as_mut_ptr()), 1);
+        assert_eq!(count, 3);
+        assert!(pages[0] != 0 && pages[0] != pages[1] && pages[1] != pages[2]);
+
+        let a = mappable(0x10_0000, MEM_64K_PAGES, RW | GPU_RW);
+        assert_eq!(xmem_map_physical_pages(a as *mut c_void, 2, pages.as_ptr()) as u64, a);
+        // SAFETY: both pages are mapped read-write at `a`.
+        unsafe { ((a + 0x1_0000) as *mut u64).write(0x5eed) };
+        let alias = [a + 0x4_0000];
+        assert_eq!(xmem_map_physical_pages_scatter(alias.as_ptr(), 1, &pages[1]), 1);
+        // SAFETY: the same page, mapped a second time.
+        assert_eq!(unsafe { ((a + 0x4_0000) as *const u64).read() }, 0x5eed, "one copy, two addresses");
+        assert_eq!(xmem_map_physical_pages_scatter(alias.as_ptr(), 1, &0), 1, "a zero page unmaps");
+        assert_eq!(query(a + 0x4_0000).state & MEM_COMMIT.0, 0);
+
+        let wc = mappable(0x10_0000, MEM_64K_PAGES, RW | 0x400 | GPU_RW);
+        assert!(xmem_map_physical_pages(wc as *mut c_void, 1, &pages[0]).is_null(), "a second cache attribute for one page");
+        assert!(xmem_map_physical_pages((a + 0x1000) as *mut c_void, 1, &pages[2]).is_null(), "not on a page boundary");
+
+        let next = mappable(0x10_0000, MEM_64K_PAGES, RW | GPU_RW);
+        assert_eq!(xmem_map_physical_pages(next as *mut c_void, 1, &pages[2]) as u64, next);
+        assert_eq!(virtual_free((a + 0xf_0000) as *mut c_void, 0x2_0000, MEM_DECOMMIT.0), 0, "a decommit past its reservation");
+        assert_eq!(virtual_free(a as *mut c_void, usize::MAX - a as usize - 1, MEM_DECOMMIT.0), 0, "an end past the address space");
+        assert_eq!(virtual_free((a + 0x1000) as *mut c_void, 0x1000, MEM_DECOMMIT.0), 1, "inside a page: the whole page");
+        assert_eq!(query(a).state & MEM_COMMIT.0, 0);
+        assert_eq!(query(a + 0x1_0000).state & MEM_COMMIT.0, MEM_COMMIT.0, "the next page stays");
+        assert_eq!(query(next).state & MEM_COMMIT.0, MEM_COMMIT.0, "and so does the other reservation's");
+        assert_eq!(virtual_free(next as *mut c_void, 0, MEM_RELEASE.0), 1);
+        let code = mappable(0x10_0000, MEM_64K_PAGES, 0x40 | 0x1_0000);
+        assert_eq!(xmem_map_physical_pages(code as *mut c_void, 1, &pages[2]) as u64, code, "executable pages map");
+        assert_eq!(virtual_free(code as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(xmem_map_physical_pages(a as *mut c_void, 2, std::ptr::null()) as u64, a, "no pages unmaps");
+        assert_eq!(query(a).state & MEM_COMMIT.0, 0);
+        assert_eq!(xmem_free_physical_pages(3, pages.as_ptr()), 1);
+        assert_eq!(xmem_free_physical_pages(1, pages.as_ptr()), 0, "already free");
+        assert_eq!(virtual_free(a as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(virtual_free(wc as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(query(a).state, MEM_FREE);
+    }
+
+    #[test]
+    fn a_2mib_cluster_maps_whole_or_page_by_page() {
+        let mut count = 32usize;
+        let mut pages = [0u64; 32];
+        let mut odd = 33usize;
+        assert_eq!(xmem_allocate_physical_pages(0x2000_0000, &mut odd, pages.as_mut_ptr()), 0, "clusters come in 32s");
+        assert_eq!(xmem_allocate_physical_pages(0x2000_0000, &mut count, pages.as_mut_ptr()), 1);
+        assert!(pages.windows(2).all(|w| w[1] == w[0] + 1), "one contiguous cluster");
+        let big = mappable(0x40_0000, MEM_2MB_PAGES, RW | GPU_RW);
+        assert_eq!(big % 0x20_0000, 0);
+        assert_eq!(xmem_map_physical_pages(big as *mut c_void, 1, pages.as_ptr()) as u64, big, "one entry maps 2 MiB");
+        // SAFETY: the cluster is mapped read-write at `big`.
+        unsafe { ((big + 5 * PAGE) as *mut u32).write(55) };
+        let small = mappable(0x10_0000, MEM_64K_PAGES, RW | GPU_RW);
+        assert_eq!(xmem_map_physical_pages(small as *mut c_void, 1, &pages[5]) as u64, small);
+        // SAFETY: page 5 of the cluster, mapped on its own.
+        assert_eq!(unsafe { (small as *const u32).read() }, 55);
+        assert_eq!(virtual_free((big + PAGE) as *mut c_void, PAGE as usize, MEM_DECOMMIT.0), 1, "64 KiB of a 2 MiB page");
+        assert_eq!(query(big).state & MEM_COMMIT.0, 0, "takes the whole page");
+        assert_eq!(virtual_free(big as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(virtual_free(small as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(xmem_free_physical_pages(32, pages.as_ptr()), 1);
     }
 
     #[test]
