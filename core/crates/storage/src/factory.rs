@@ -158,6 +158,8 @@ struct FileIo {
     title_handle: usize,
     /// Reads started through `handle` and not yet finished.
     reading: usize,
+    /// Set by `Close`: no read starts from then on.
+    closing: bool,
 }
 
 impl FileState {
@@ -166,14 +168,15 @@ impl FileState {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.lock().handle == 0
+        let io = self.lock();
+        io.closing || io.handle == 0
     }
 
     /// The handle to start a read through, counted until [`FileState::read_done`]; `None` once
     /// the file is closed.
     pub fn start_read(&self) -> Option<HANDLE> {
         let mut io = self.lock();
-        (io.handle != 0).then(|| {
+        (io.handle != 0 && !io.closing).then(|| {
             io.reading += 1;
             HANDLE(io.handle as *mut c_void)
         })
@@ -184,13 +187,15 @@ impl FileState {
         self.idle.notify_all();
     }
 
-    /// Closes the file whatever its count: waits for the reads started through it, then closes
-    /// both handles. Once only.
+    /// Closes the file whatever its count: no read starts from then on (queued ones fail with
+    /// `E_DSTORAGE_FILE_NOT_OPEN`), it waits for the reads already started, then closes both
+    /// handles. Once only.
     fn close(&self) {
         let mut io = self.lock();
-        if io.handle == 0 {
+        if io.handle == 0 || io.closing {
             return;
         }
+        io.closing = true;
         while io.reading > 0 {
             io = self.idle.wait(io).unwrap_or_else(|e| e.into_inner());
         }
@@ -262,7 +267,7 @@ unsafe extern "system" fn open_file(_this: *const FactoryObject, path: *const u1
     }
     stats::COUNTERS.file_opened();
     let state = FileState {
-        io: Mutex::new(FileIo { handle: handle.0 as usize, title_handle: 0, reading: 0 }),
+        io: Mutex::new(FileIo { handle: handle.0 as usize, title_handle: 0, reading: 0, closing: false }),
         idle: Condvar::new(),
         size: size as u64,
         path: title_path,
@@ -281,7 +286,7 @@ unsafe extern "system" fn file_close(this: *const FileObject) {
 unsafe extern "system" fn file_get_handle(this: *const FileObject) -> *mut c_void {
     // SAFETY: one of our files.
     let mut io = unsafe { Object::this(this) }.state.lock();
-    if io.handle == 0 {
+    if io.handle == 0 || io.closing {
         return INVALID_HANDLE_VALUE.0;
     }
     if io.title_handle == 0 {
