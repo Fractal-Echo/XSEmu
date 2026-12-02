@@ -4,14 +4,14 @@
 //! serialise their own calls and the Core adds no lock on that path beyond the channel.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAGS, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
-    ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
+    D3D12_FENCE_FLAG_NONE, ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
 };
 use windows::core::Interface;
 use xsemu_telemetry::Owner;
@@ -91,6 +91,10 @@ pub struct Queue {
     thread: Option<JoinHandle<()>>,
     /// Lists executed while open, for the queue's `KickoffX`.
     streaming: Mutex<Vec<Unknown>>,
+    /// Signalled after the work before each `PresentX`: the presenter waits on it, on this
+    /// queue's own timeline.
+    present_fence: ID3D12Fence,
+    presents: AtomicU64,
     device: ComPtr<Device>,
 }
 
@@ -106,6 +110,8 @@ impl Queue {
         };
         // SAFETY: a valid device and description.
         let host: ID3D12CommandQueue = unsafe { device.inner.gpu.device.CreateCommandQueue(&host_desc)? };
+        // SAFETY: a valid device.
+        let present_fence: ID3D12Fence = unsafe { device.inner.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
         let (tx, rx) = channel::<Op>();
         let submit = host.clone();
         let n = QUEUES[kind as usize].fetch_add(1, Ordering::Relaxed);
@@ -126,6 +132,8 @@ impl Queue {
             ops: Some(tx),
             thread: Some(thread),
             streaming: Mutex::new(Vec::new()),
+            present_fence,
+            presents: AtomicU64::new(0),
             device,
         })
     }
@@ -313,7 +321,8 @@ unsafe extern "system" fn present_x(p: This, count: u32, planes: *const PlanePar
     };
     let q = this(p);
     let frames = &q.device.inner.frames;
-    let (fence, value) = frames.next_fence();
+    let value = q.presents.fetch_add(1, Ordering::AcqRel) + 1;
+    let fence = q.present_fence.clone();
     frames.presented(token, called);
     q.send(Op::Present(ScreenFrame { token, planes, fence, value }, q.device.clone()));
     S_OK

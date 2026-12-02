@@ -48,6 +48,9 @@ pub struct Schedule {
 pub struct Pacer {
     freq: u64,
     epoch: u64,
+    /// The grid index at `epoch`: indices keep counting across interval changes, so frames on
+    /// their way keep their place.
+    base: u64,
     interval: Interval,
     /// A change after the first waits for the next flip, as on the console.
     pending: Option<Interval>,
@@ -73,6 +76,7 @@ impl Pacer {
         Pacer {
             freq,
             epoch: now,
+            base: 1,
             interval: Interval { length_us: DEFAULT_LENGTH_US, period: 1, flags: 0 },
             pending: None,
             applied_once: false,
@@ -118,7 +122,7 @@ impl Pacer {
         self.interval = i;
         self.applied_once = true;
         self.epoch = now;
-        self.next_origin = 1;
+        self.base = self.next_origin;
     }
 
     /// `ScheduleFrameEventX` for one event type.
@@ -139,7 +143,7 @@ impl Pacer {
 
     /// When origin `index` is due: the end of interval `index - 1` plus the title's offset.
     fn origin_due(&self, index: u64) -> u64 {
-        self.epoch + (index - 1) * self.length() + self.ticks(self.schedules[ORIGIN].offset_us)
+        self.epoch + index.saturating_sub(self.base) * self.length() + self.ticks(self.schedules[ORIGIN].offset_us)
     }
 
     fn record(&mut self, token: u64) -> Option<&mut FrameRecord> {
@@ -170,10 +174,10 @@ impl Pacer {
             out[VBLANK] = self.fire(VBLANK);
         }
         if !self.held() && now >= self.origin_due(self.next_origin) {
-            let index = self.next_origin;
             let offset = self.ticks(self.schedules[ORIGIN].offset_us);
-            let current = now.saturating_sub(self.epoch + offset) / self.length() + 1;
-            self.next_origin = current.max(index) + 1;
+            let current = self.base + now.saturating_sub(self.epoch + offset) / self.length();
+            let index = current.max(self.next_origin);
+            self.next_origin = index + 1;
             if self.fire(ORIGIN) {
                 out[ORIGIN] = true;
                 self.issue(now, index);
@@ -242,7 +246,7 @@ impl Pacer {
 
     /// The host showed `token`'s frame: it and every earlier one are off the way (those never
     /// shown are dropped), the flip event fires, and an interval change waiting for it applies.
-    pub fn flipped(&mut self, token: u64, now: u64) {
+    pub fn flipped(&mut self, token: u64, now: u64) -> bool {
         while self.on_the_way.front().is_some_and(|t| *t <= token) {
             let t = self.on_the_way.pop_front().unwrap_or_default();
             if let Some(r) = self.record(t) {
@@ -253,10 +257,11 @@ impl Pacer {
                 }
             }
         }
-        self.fire(FLIP);
+        let fired = self.fire(FLIP);
         if let Some(i) = self.pending.take() {
             self.apply(now, i);
         }
+        fired
     }
 
     pub fn frame(&self, token: u64) -> Option<FrameRecord> {
@@ -338,6 +343,7 @@ mod tests {
         assert_eq!(p.take(ORIGIN, 0, 0), Some(1));
         assert!(p.tick(35_000)[ORIGIN]);
         assert_eq!(p.take(ORIGIN, 35_000, 35_000), Some(2), "one token for the missed origins");
+        assert_eq!(p.frame(2).unwrap().index, 4, "the token is the current interval's");
         assert_eq!(p.take(ORIGIN, 35_000, 35_000), None, "a signal is taken once");
         assert_eq!(p.next_deadline().min(p.origin_due(p.next_origin)), 40_000, "the next origin is back on the grid");
     }
@@ -399,6 +405,40 @@ mod tests {
         assert_eq!(p.early_token(20_000, 21_000), 1);
         assert_eq!(p.frame(1).unwrap().wait_return, 21_000);
         assert_eq!(p.take(VBLANK, 0, 0), Some(1));
+    }
+
+    #[test]
+    fn a_frame_from_after_missed_origins_gets_its_full_period() {
+        let mut p = Pacer::new(1_000_000, 0);
+        assert!(p.set_interval(0, 10_000, 2, 0));
+        assert!(p.tick(0)[ORIGIN]);
+        assert!(p.tick(35_000)[ORIGIN]);
+        let t = p.take(ORIGIN, 35_000, 35_000).unwrap();
+        p.presented(t, 36_000, 36_000);
+        assert!(!p.held());
+        assert!(p.tick(40_000)[ORIGIN], "one interval later the next frame may start");
+        assert!(p.held(), "two intervals after its origin the late frame holds the next");
+    }
+
+    #[test]
+    fn frames_on_their_way_keep_their_period_across_an_interval_change() {
+        let mut p = Pacer::new(1_000_000, 0);
+        assert!(p.set_interval(0, 10_000, 1, 0));
+        assert!(p.tick(0)[ORIGIN]);
+        p.presented(1, 1, 1);
+        p.flipped(1, 5_000);
+        assert!(p.tick(10_000)[ORIGIN]);
+        assert!(p.tick(20_000)[ORIGIN]);
+        p.presented(2, 11_000, 11_000);
+        p.presented(3, 21_000, 21_000);
+        assert!(p.set_interval(22_000, 20_000, 1, 0), "applies at the next flip");
+        p.flipped(2, 25_000);
+        assert_eq!(p.interval().length_us, 20_000);
+        assert!(p.held(), "frame 3 is still due before the next origin on the new grid");
+        assert!(!p.tick(60_000)[ORIGIN]);
+        p.flipped(3, 61_000);
+        assert!(p.tick(61_000)[ORIGIN]);
+        assert!(p.frame(4).unwrap().index > p.frame(3).unwrap().index, "indices keep counting");
     }
 
     #[test]
