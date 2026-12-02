@@ -100,38 +100,33 @@ build a newer commit; your runner does not track the branch automatically.
 
 ## Updates
 
-The launcher and XSEmu Core update separately from the releases of `zortos293/XSEmu`
-(`src/core/UpdateService.cpp`). Settings → Updates shows both versions, checks on request, and turns
-the automatic check and pre-release versions on or off. The automatic check runs a few seconds after
-the launcher starts when it is on; a build that is itself a pre-release (`XSEMU_LAUNCHER_VERSION`
-with `-`) offers pre-releases by default, and nothing is ever installed without the user pressing
-Update.
+The launcher updates itself from the releases of `zortos293/XSEmu` (`src/core/UpdateService.cpp`).
+A release publishes the launcher only; XSEmu Core is not updated through it. Settings → Updates shows
+the launcher's version, checks on request, and turns the automatic check and pre-release versions on
+or off. The automatic check runs a few seconds after the launcher starts when it is on; a build that
+is itself a pre-release (`XSEMU_LAUNCHER_VERSION` with `-`) offers pre-releases by default, and
+nothing is ever installed without the user pressing Update.
 
-The launcher takes each release's `xsemu-manifest.json`, checks the downloaded asset against its
-SHA-256 before unpacking it, checks every file inside the archive again, and asks a new Core
-`--version` before it goes into place. It updates nothing while a game or a warm-up runs. The
-previous Core is kept in `core.old` until the new one has started, and Settings → Updates can put it
-back. A launcher update stages the new files, starts a PowerShell script that waits for the launcher
-to exit, replaces the launcher's own files except `core/` (keeping a backup) and starts the launcher
-again; `core/` is only ever replaced by a Core update, so a launcher update cannot undo a newer Core.
-While an update runs the launcher holds the one-process gate, so a game or a warm-up cannot start
-under it, and a game started first blocks the update.
+The launcher takes each release's `xsemu-manifest.json` and checks the downloaded asset against its
+SHA-256 before unpacking it. A manifest from an older release may also carry a `core` entry; it is
+ignored. The launcher updates nothing while a game or a warm-up runs. An update stages the new files,
+starts a PowerShell script that waits for the launcher to exit, replaces the launcher's own files
+(keeping a backup) and starts the launcher again. The script leaves a `core/` folder alone, so the
+files an older install keeps there stay as they are. While an update runs the launcher holds the
+one-process gate, so a game or a warm-up cannot start under it, and a game started first blocks the
+update.
 
 Versions order by version alone: `0.1.1-pre.1` is above `0.1.0`, and a release is above its own
-pre-releases. The 0.1.0-pre.1 build answers `XSEmu 0.1.0` to `--version` and was built with the
-launcher version `0.1.0`, so the next release has to be tagged above it (`v0.1.1-pre.1`); a
-`v0.1.0-pre.2` would rank below what that build already reports and be offered to nobody.
+pre-releases. The 0.1.0-pre.1 build was built with the launcher version `0.1.0`, so the next release
+has to be tagged above it (`v0.1.1-pre.1`); a `v0.1.0-pre.2` would rank below what that build
+already reports and be offered to nobody.
 
-A Core update replaces only the files the manifest names, by default `XSEmu.exe` and
-`version.json`; the shader compiler DLLs belong to the launcher's bundle and stay. A release is
-packaged by `scripts/package_release.py` from `.github/workflows/release.yml`:
+A release is packaged by `scripts/package_release.py` from `.github/workflows/release.yml`:
 
 | Asset | What it is |
 | --- | --- |
-| `XSEmuLauncher-windows.zip` | `XSEmuLauncher/bin/`: the launcher, Qt, `dxcompiler.dll`, `dxil.dll`, `core/` |
-| `XSEmuCore-windows.zip` | `XSEmu.exe` and `version.json`: the Core alone, for a Core update |
-| `XSEmu.exe` | the emulator alone, for someone who copies it by hand |
-| `xsemu-manifest.json` | schema 1: the tag, and per part its version, asset, size, SHA-256 and files |
+| `XSEmuLauncher-windows.zip` | `XSEmuLauncher/bin/`: the launcher and Qt |
+| `xsemu-manifest.json` | schema 1: the tag, and the launcher's version, asset, size and SHA-256 |
 
 ## Screenshot lever
 

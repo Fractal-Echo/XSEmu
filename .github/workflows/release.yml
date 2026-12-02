@@ -1,8 +1,5 @@
-# A tagged release: one zip of the launcher with both Cores inside it, the Cores alone, each program
-# alone, and xsemu-manifest.json (scripts/package_release.py). The launcher updates itself and the Core
-# from these assets, separately (launcher/src/core/UpdateService.cpp). Two Cores ship, because the
-# launcher runs one of them: XSEmu Core, built from core/ (VIctory-NVIDIA, UPSTREAM.md), and the
-# XCL-based Core beside it as the fallback.
+# A tagged release: one zip of the launcher and xsemu-manifest.json (scripts/package_release.py).
+# The launcher updates itself from these assets (launcher/src/core/UpdateService.cpp).
 #
 #   git tag v0.1.0-pre.2 && git push origin v0.1.0-pre.2
 #
@@ -44,18 +41,6 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
           "prerelease=$($version.Contains('-'))" >> $env:GITHUB_OUTPUT
           Write-Host "releasing $version from $tag"
-      - name: Install Rust
-        run: rustup toolchain install 1.99.0-x86_64-pc-windows-msvc --profile minimal
-      - name: Build the legacy Core
-        run: cargo +1.99.0-x86_64-pc-windows-msvc build --release --locked -p xcl
-      - name: Install the toolchain core/ pins
-        working-directory: core
-        run: rustup toolchain install --profile minimal
-      - name: Fetch the XSEmu Core's compiled-in format tables
-        run: python scripts/fetch-core-assets.py
-      - name: Build the XSEmu Core
-        working-directory: core
-        run: cargo build --locked --release -p victory --bin victory
       - name: Install Qt 6.8 (MSVC 2022, x64)
         uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
@@ -77,23 +62,6 @@ jobs:
         run: cmake --build build
       - name: Install the launcher and deploy Qt
         run: cmake --install build --prefix dist
-      - name: Add the shader compiler the Core needs
-        shell: pwsh
-        run: |
-          # dxcompiler.dll and dxil.dll are not part of Windows. XSEmu.exe loads them from its own
-          # folder (gpu/recomp/dxc.rs), so they go into core/ beside the bundled Core; bin/ keeps a
-          # copy for someone who drops XSEmu.exe next to the launcher by hand.
-          $dxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\dxcompiler.dll" |
-            Sort-Object FullName -Descending | Select-Object -First 1
-          if ($null -eq $dxc) { throw 'no dxcompiler.dll in the Windows SDK' }
-          $dxil = Join-Path $dxc.DirectoryName 'dxil.dll'
-          if (-not (Test-Path $dxil)) { throw 'no dxil.dll beside the SDK dxcompiler.dll' }
-          New-Item -ItemType Directory -Force -Path dist\bin\core | Out-Null
-          foreach ($dir in @('dist\bin', 'dist\bin\core')) {
-            Copy-Item $dxc.FullName $dir -Force
-            Copy-Item $dxil $dir -Force
-          }
-          Write-Host "DXC from $($dxc.DirectoryName)"
       - name: Fetch Microsoft's VC++ runtime installer
         continue-on-error: true
         shell: pwsh
@@ -102,52 +70,28 @@ jobs:
             Invoke-WebRequest -UseBasicParsing -Uri 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile "$env:RUNNER_TEMP\vc_redist.x64.exe"
             Write-Host "vc_redist.x64.exe $((Get-Item "$env:RUNNER_TEMP\vc_redist.x64.exe").Length) bytes"
           } catch { Write-Warning "no vc_redist.x64.exe this run: $_" }
-      - name: Check both Cores answer --version
-        shell: pwsh
-        run: |
-          # the legacy Core names itself XSEmu; the Core built from core/ is VIctory-NVIDIA's program,
-          # which answers with its own version line
-          $legacy = 'target\release\xcl.exe'
-          $line = & $legacy --version
-          if ($LASTEXITCODE -ne 0 -or $line -notmatch '^XSEmu \d') { throw "the legacy Core does not answer --version: '$line'" }
-          Write-Host "legacy Core: $line"
-          $core = 'core\target\release\victory.exe'
-          $line = & $core --version
-          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($line)) { throw "the XSEmu Core does not answer --version: '$line'" }
-          Write-Host "XSEmu Core: $line"
       - name: Package the release
         shell: pwsh
         run: |
           $redist = "$env:RUNNER_TEMP\vc_redist.x64.exe"
-          $args = @('--dist', 'dist\bin', '--core', 'core\target\release\victory.exe',
-                    '--legacy-core', 'target\release\xcl.exe', '--out', 'out',
+          $args = @('--dist', 'dist\bin', '--out', 'out',
                     '--version', '${{ steps.version.outputs.version }}', '--tag', '${{ steps.version.outputs.tag }}',
                     '--notes', 'out\notes.md')
           if (Test-Path $redist) { $args += @('--vc-redist', $redist) }
           python scripts/package_release.py @args
           if ($LASTEXITCODE -ne 0) { throw 'packaging failed' }
           Get-ChildItem out -File | ForEach-Object { "{0} {1} bytes" -f $_.Name, $_.Length }
-      - name: Check the packaged launcher carries both Cores
+      - name: Check the packaged launcher is the launcher alone
         shell: pwsh
         run: |
           if (-not (Test-Path 'out\XSEmuLauncher\bin\XSEmuLauncher.exe')) { throw 'the bundle has no launcher' }
-          if (-not (Test-Path 'out\XSEmuLauncher\bin\core\XSEmuCore.exe')) { throw 'the bundle has no XSEmu Core' }
-          if (-not (Test-Path 'out\XSEmuLauncher\bin\core\XSEmu.exe')) { throw 'the bundle has no legacy Core' }
-          $line = & 'out\XSEmuLauncher\bin\core\XSEmuCore.exe' --version
-          if ([string]::IsNullOrWhiteSpace($line)) { throw "the bundled XSEmu Core does not answer --version: '$line'" }
-          Write-Host "bundled XSEmu Core: $line"
-          $line = & 'out\XSEmuLauncher\bin\core\XSEmu.exe' --version
-          if ($line -notmatch '^XSEmu \d') { throw "the bundled legacy Core does not answer --version: '$line'" }
-          Write-Host "bundled legacy Core: $line"
+          if (Test-Path 'out\XSEmuLauncher\bin\core') { throw 'the bundle carries a core folder' }
       - name: Upload the assets as job artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: XSEmu-${{ steps.version.outputs.version }}
           path: |
             out/XSEmuLauncher-windows.zip
-            out/XSEmuCore-windows.zip
-            out/XSEmuCore.exe
-            out/XSEmu.exe
             out/xsemu-manifest.json
             out/notes.md
           if-no-files-found: error
@@ -159,8 +103,7 @@ jobs:
           PRERELEASE: ${{ steps.version.outputs.prerelease }}
         run: |
           $tag = $env:TAG
-          $assets = @('out\XSEmuLauncher-windows.zip', 'out\XSEmuCore-windows.zip', 'out\XSEmuCore.exe',
-                      'out\XSEmu.exe', 'out\xsemu-manifest.json')
+          $assets = @('out\XSEmuLauncher-windows.zip', 'out\xsemu-manifest.json')
           # A real array, filled in place: `$flags = if (...) { @('--prerelease') } else { @() }` collapses
           # to the bare string on one branch, and splatting a string passes it one character at a time.
           $flags = @('--repo', $env:GITHUB_REPOSITORY)

@@ -1,10 +1,9 @@
-// The update service against a fake release: the version rules, the manifest parse, and a Core update
-// end to end (download, SHA-256, the staged program asked --version, the swap, the kept previous
-// copy, and the way back). Fixtures use injected metadata and loopback HTTP rather than GitHub.
+// The update service against a fake release: the version rules, the manifest parse (a launcher-only
+// manifest, and an older one whose "core" entry is ignored), and a launcher update up to the point
+// where its updater script would start (download, SHA-256, the unpacked launcher). Fixtures use
+// injected metadata and loopback HTTP rather than GitHub.
 
 #include "core/AppSettings.h"
-#include "core/EmulatorBuild.h"
-#include "core/Paths.h"
 #include "core/ProcessGate.h"
 #include "core/Release.h"
 #include "core/UpdateService.h"
@@ -18,7 +17,6 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QProcess>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
@@ -61,7 +59,7 @@ void put32(QByteArray& out, quint32 v)
 }
 
 // A stored (uncompressed) zip, which tar, unzip and Expand-Archive all read, so the test needs no zip
-// tool of its own. The entries are marked 0755 so the extracted program can be asked --version.
+// tool of its own.
 bool writeZip(const QString& path, const QList<QPair<QString, QByteArray>>& entries)
 {
     QByteArray local, central;
@@ -145,26 +143,37 @@ QJsonObject releaseJson(const QString& tag, bool prerelease, const QStringList& 
                        {QStringLiteral("assets"), list}};
 }
 
-QJsonObject partJson(const QString& version, const QString& asset, const QString& sha, qint64 size,
-                     const QJsonObject& files = {})
+QJsonObject partJson(const QString& version, const QString& asset, const QString& sha, qint64 size)
 {
-    QJsonObject o{{QStringLiteral("version"), version},
-                  {QStringLiteral("asset"), asset},
-                  {QStringLiteral("sha256"), sha},
-                  {QStringLiteral("size"), double(size)}};
-    if (!files.isEmpty())
-        o.insert(QStringLiteral("files"), files);
+    return QJsonObject{{QStringLiteral("version"), version},
+                       {QStringLiteral("asset"), asset},
+                       {QStringLiteral("sha256"), sha},
+                       {QStringLiteral("size"), double(size)}};
+}
+
+// What scripts/package_release.py writes: the launcher's entry only. A release from before the
+// launcher-only ones also carries a "core" entry, which the launcher ignores.
+QJsonObject manifestJson(const QString& tag, const QJsonObject& launcher, const QJsonObject& core = {})
+{
+    QJsonObject o{{QStringLiteral("schema"), 1},
+                  {QStringLiteral("tag"), tag},
+                  {QStringLiteral("version"), tag.mid(1)}};
+    if (!launcher.isEmpty())
+        o.insert(QStringLiteral("launcher"), launcher);
+    if (!core.isEmpty())
+        o.insert(QStringLiteral("core"), core);
     return o;
 }
 
-QJsonObject manifestJson(const QString& tag, const QJsonObject& launcher, const QJsonObject& core)
+// A release newer than the launcher under test, whatever version it was built with.
+QString nextReleaseVersion()
 {
-    return QJsonObject{{QStringLiteral("schema"), 1},
-                       {QStringLiteral("tag"), tag},
-                       {QStringLiteral("version"), tag.mid(1)},
-                       {QStringLiteral("launcher"), launcher},
-                       {QStringLiteral("core"), core}};
+    const QVersionNumber installed = qMax(QVersionNumber(0, 1, 0), QVersionNumber::fromString(QStringLiteral(XSEMU_VERSION)));
+    return QStringLiteral("%1.%2.%3-pre.1").arg(installed.majorVersion()).arg(installed.minorVersion()).arg(installed.microVersion() + 1);
 }
+
+const QString kLauncherAsset = QStringLiteral("XSEmuLauncher-windows.zip");
+const QString kLauncherProgram = QStringLiteral("XSEmuLauncher/bin/XSEmuLauncher.exe");
 
 // Progress of the run, in milliseconds: a test starting or waitFor still waiting moves it, and the
 // watchdog at the end of this file gives up only when it stops moving.
@@ -191,40 +200,109 @@ bool waitFor(const std::function<bool()>& done, int timeoutMs = 30000)
     return done();
 }
 
-// One launcher folder: <tmp>/launcher with a core/ holding the program in use and its version file.
+// One launcher folder: <tmp>/launcher, with an old install's core/ beside the launcher's files.
 struct Fixture {
     QTemporaryDir tmp;
     QString appDir;
-    QString coreDir;
     QString appSettingsIni;
 
     Fixture()
     {
         appDir = tmp.filePath(QStringLiteral("launcher"));
-        coreDir = QDir(appDir).filePath(QStringLiteral("core"));
-        QDir().mkpath(coreDir);
+        QDir().mkpath(QDir(appDir).filePath(QStringLiteral("core")));
         appSettingsIni = tmp.filePath(QStringLiteral("settings.ini"));
-        installCore(QStringLiteral("0.1.0-pre.1"));
     }
+};
 
-    void installCore(const QString& version, bool withVersionFile = true)
+// What the launcher hands its updater script: the arguments, and whether it was asked at all. The
+// worker thread writes it before it posts the result the test waits for.
+struct Updater {
+    bool started = false;
+    QStringList arguments;
+
+    QString argument(const QString& name) const { return arguments.value(arguments.indexOf(name) + 1); }
+    void attach(UpdateService& updates)
     {
-        // fake-xsemu stands in for XSEmu.exe: it answers --version as XSEmu does.
-        const QString program = QDir(coreDir).filePath(Paths::emulatorExecutableName());
-        QFile::remove(program);
-        QFile::copy(QStringLiteral(XSEMU_FAKE_EMULATOR_PATH), program);
-        QFile::setPermissions(program, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner | QFile::ReadGroup | QFile::ExeGroup
-                                           | QFile::ReadOther | QFile::ExeOther);
-        QFile::remove(QDir(coreDir).filePath(QStringLiteral("version.json")));
-        if (!withVersionFile)
-            return;
-        QFile v(QDir(coreDir).filePath(QStringLiteral("version.json")));
-        if (v.open(QIODevice::WriteOnly))
-            v.write(QJsonDocument(QJsonObject{{QStringLiteral("version"), version}}).toJson());
+        updates.setUpdaterStart([this](const QStringList& args) {
+            arguments = args;
+            started = true;
+            return true;
+        });
+    }
+};
+
+// A pre-release newer than the launcher under test, served from local files: the launcher's
+// archive and a manifest naming it.
+class Fake {
+public:
+    struct Options {
+        QList<QPair<QString, QByteArray>> entries; // the launcher archive; empty: a launcher program
+        QString shaOverride;                       // the manifest names this hash instead
+        bool legacyCoreEntry = false;              // the manifest also has a "core" entry
+    };
+
+    explicit Fake(Fixture& f) : Fake(f, Options()) {}
+    Fake(Fixture& f, const Options& options)
+        : version(nextReleaseVersion())
+        , m_dir(f.tmp.filePath(QStringLiteral("release")))
+    {
+        QDir().mkpath(m_dir);
+        const QString manifestAsset = QStringLiteral("xsemu-manifest.json");
+        const QString coreAsset = QStringLiteral("XSEmuCore-windows.zip");
+        const QString launcherZip = QDir(m_dir).filePath(kLauncherAsset);
+        writeZip(launcherZip, options.entries.isEmpty() ? QList<QPair<QString, QByteArray>>{{kLauncherProgram, QByteArray("the new launcher")}}
+                                                        : options.entries);
+        const QByteArray launcherBytes = bytesOf(launcherZip);
+        const QString launcherSha = options.shaOverride.isEmpty() ? shaOf(launcherBytes) : options.shaOverride;
+
+        const QString tag = QStringLiteral("v") + version;
+        QStringList assets{kLauncherAsset, manifestAsset};
+        if (options.legacyCoreEntry)
+            assets << coreAsset;
+        const QJsonObject release = releaseJson(tag, true, assets);
+        const QJsonObject manifest = manifestJson(
+            tag, partJson(version, kLauncherAsset, launcherSha, launcherBytes.size()),
+            options.legacyCoreEntry ? partJson(version, coreAsset, QString(64, QLatin1Char('b')), 20) : QJsonObject{});
+
+        bodies.insert(QString::fromLatin1(UpdateService::kApiReleases), QJsonDocument(QJsonArray{release}).toJson());
+        bodies.insert(releaseAssetUrl(release, manifestAsset), QJsonDocument(manifest).toJson());
+        downloads.insert(releaseAssetUrl(release, kLauncherAsset), launcherZip);
     }
 
-    QString coreProgram() const { return QDir(coreDir).filePath(Paths::emulatorExecutableName()); }
-    QString previousProgram() const { return QDir(appDir).filePath(QStringLiteral("core.old/") + Paths::emulatorExecutableName()); }
+    void attach(UpdateService& updates)
+    {
+        updates.setTransport(
+            [this](const QUrl& url, QString* error, int) -> QByteArray {
+                if (!bodies.contains(url.toString())) {
+                    if (error)
+                        *error = QStringLiteral("no fixture for %1").arg(url.toString());
+                    return {};
+                }
+                return bodies.value(url.toString());
+            },
+            [this](const QUrl& url, const QString& file, const std::function<bool(qint64, qint64)>& progress, QString* error) {
+                const QString from = downloads.value(url.toString());
+                if (from.isEmpty() || !QFile::exists(from)) {
+                    if (error)
+                        *error = QStringLiteral("no download for %1").arg(url.toString());
+                    return false;
+                }
+                if (progress && !progress(0, 1))
+                    return false;
+                QFile::remove(file);
+                const bool ok = QFile::copy(from, file);
+                if (!ok && error)
+                    *error = QStringLiteral("cannot copy the fixture");
+                return ok;
+            });
+    }
+
+    const QString version;
+
+private:
+    QString m_dir;
+    QHash<QString, QByteArray> bodies;
+    QHash<QString, QString> downloads;
 };
 
 }
@@ -271,28 +349,24 @@ private slots:
     void manifestParses()
     {
         const QJsonObject release = releaseJson(QStringLiteral("v0.1.1-pre.1"), true,
-                                                {QStringLiteral("XSEmuLauncher-windows.zip"), QStringLiteral("XSEmuCore-windows.zip"),
-                                                 QStringLiteral("xsemu-manifest.json")});
+                                                {kLauncherAsset, QStringLiteral("xsemu-manifest.json")});
         const QJsonObject manifest = manifestJson(
-            QStringLiteral("v0.1.1-pre.1"),
-            partJson(QStringLiteral("0.1.1-pre.1"), QStringLiteral("XSEmuLauncher-windows.zip"), QString(64, QLatin1Char('a')), 10),
-            partJson(QStringLiteral("0.1.1-pre.1"), QStringLiteral("XSEmuCore-windows.zip"), QString(64, QLatin1Char('b')), 20,
-                     QJsonObject{{QStringLiteral("fake-xsemu"), QString(64, QLatin1Char('c'))}}));
+            QStringLiteral("v0.1.1-pre.1"), partJson(QStringLiteral("0.1.1-pre.1"), kLauncherAsset, QString(64, QLatin1Char('a')), 10));
         QString why;
         const ReleaseInfo info = parseRelease(release, manifest, &why);
         QVERIFY2(info.hasParts(), qPrintable(why));
         QCOMPARE(info.version, QStringLiteral("0.1.1-pre.1"));
         QVERIFY(info.prerelease);
         QVERIFY(info.launcher.valid());
-        QVERIFY(info.core.valid());
-        QCOMPARE(info.core.url, QStringLiteral("https://example.invalid/v0.1.1-pre.1/XSEmuCore-windows.zip"));
-        QCOMPARE(info.core.files.size(), 1);
+        QCOMPARE(info.launcher.version, QStringLiteral("0.1.1-pre.1"));
+        QCOMPARE(info.launcher.url, QStringLiteral("https://example.invalid/v0.1.1-pre.1/XSEmuLauncher-windows.zip"));
+        QCOMPARE(info.launcher.size, qint64(10));
 
         // An asset the release does not carry is a broken manifest, not an update.
         QJsonObject wrongAsset = manifest;
-        wrongAsset.insert(QStringLiteral("core"),
-                          partJson(QStringLiteral("0.1.1-pre.1"), QStringLiteral("missing.zip"), QString(64, QLatin1Char('b')), 20));
-        QVERIFY(!parseRelease(release, wrongAsset, &why).core.valid());
+        wrongAsset.insert(QStringLiteral("launcher"),
+                          partJson(QStringLiteral("0.1.1-pre.1"), QStringLiteral("missing.zip"), QString(64, QLatin1Char('a')), 10));
+        QVERIFY(!parseRelease(release, wrongAsset, &why).hasParts());
         QVERIFY(why.contains(QStringLiteral("missing.zip")));
 
         // A manifest for another tag is not this release's.
@@ -302,17 +376,41 @@ private slots:
         QVERIFY(why.contains(QStringLiteral("v0.1.0-pre.3")));
     }
 
-    void checkFindsTheUpdateAndCoreUpdate()
+    void aManifestWithACoreEntryIsParsedWithoutIt()
+    {
+        // A release from before the launcher-only ones: the manifest still names the Core's archive.
+        const QString tag = QStringLiteral("v0.1.1-pre.1");
+        const QJsonObject release = releaseJson(tag, true,
+                                                {kLauncherAsset, QStringLiteral("XSEmuCore-windows.zip"), QStringLiteral("xsemu-manifest.json")});
+        const QJsonObject launcher = partJson(QStringLiteral("0.1.1-pre.1"), kLauncherAsset, QString(64, QLatin1Char('a')), 10);
+        QJsonObject core = partJson(QStringLiteral("0.1.1-pre.1"), QStringLiteral("XSEmuCore-windows.zip"), QString(64, QLatin1Char('b')), 20);
+        core.insert(QStringLiteral("files"), QJsonObject{{QStringLiteral("XSEmu.exe"), QString(64, QLatin1Char('c'))}});
+        QString why;
+        const ReleaseInfo info = parseRelease(release, manifestJson(tag, launcher, core), &why);
+        QVERIFY2(info.hasParts(), qPrintable(why));
+        QVERIFY(why.isEmpty());
+        QVERIFY(info.launcher.valid());
+        QCOMPARE(info.launcher.asset, kLauncherAsset);
+
+        // Not even a broken Core entry (its asset missing from the release) stands in the way.
+        const QJsonObject brokenCore = partJson(QStringLiteral("0.1.1-pre.1"), QStringLiteral("missing.zip"), QString(64, QLatin1Char('b')), 20);
+        QVERIFY(parseRelease(release, manifestJson(tag, launcher, brokenCore), &why).launcher.valid());
+        QVERIFY2(why.isEmpty(), qPrintable(why));
+
+        // A manifest with nothing but a Core entry offers nothing.
+        QVERIFY(!parseRelease(release, manifestJson(tag, {}, core), &why).hasParts());
+    }
+
+    void aLauncherOnlyManifestOffersTheLauncherUpdate()
     {
         Fixture f;
         Fake fake(f);
         AppSettings settings(f.appSettingsIni);
         settings.setPrereleaseUpdates(true);
-        settings.setEmulatorPathOverride(f.coreProgram());
         ProcessGate gate;
         UpdateService updates(settings, gate);
         updates.setReleasedBuild(true); // a build made for a tag: the launcher updates itself
-        updates.setDirectories(f.appDir, f.coreDir);
+        updates.setAppDir(f.appDir);
         fake.attach(updates);
 
         updates.check(true);
@@ -320,10 +418,32 @@ private slots:
         const UpdateService::Status st = updates.status();
         QCOMPARE(st.state, UpdateService::State::Available);
         QVERIFY2(st.launcherUpdate, qPrintable(st.message));
-        QVERIFY2(st.coreUpdate, qPrintable(st.message));
-        QVERIFY(st.coreBundled);
-        QCOMPARE(st.release.core.version, fake.version);
+        QVERIFY(st.updateAvailable());
+        QCOMPARE(st.release.launcher.version, fake.version);
+        QCOMPARE(st.message, QStringLiteral("XSEmu Launcher %1 is available.").arg(fake.version));
         QVERIFY(!settings.lastUpdateCheck().isNull());
+    }
+
+    void aReleaseWithACoreEntryStillOffersTheLauncher()
+    {
+        Fixture f;
+        Fake::Options withCore;
+        withCore.legacyCoreEntry = true;
+        Fake fake(f, withCore);
+        AppSettings settings(f.appSettingsIni);
+        settings.setPrereleaseUpdates(true);
+        ProcessGate gate;
+        UpdateService updates(settings, gate);
+        updates.setReleasedBuild(true);
+        updates.setAppDir(f.appDir);
+        fake.attach(updates);
+
+        updates.check(true);
+        QVERIFY(waitFor([&] { return !updates.status().busy(); }));
+        const UpdateService::Status st = updates.status();
+        QCOMPARE(st.state, UpdateService::State::Available);
+        QVERIFY2(st.launcherUpdate, qPrintable(st.message));
+        QVERIFY2(!st.message.contains(QStringLiteral("Core")), qPrintable(st.message));
     }
 
     void aBuildFromSourceDoesNotOfferAReleaseOfItself()
@@ -332,20 +452,17 @@ private slots:
         Fake fake(f);
         AppSettings settings(f.appSettingsIni);
         settings.setPrereleaseUpdates(true);
-        settings.setEmulatorPathOverride(f.coreProgram());
         ProcessGate gate;
         UpdateService updates(settings, gate);
         updates.setReleasedBuild(false); // the CI launcher, or one built here: no tag carries its version
-        updates.setDirectories(f.appDir, f.coreDir);
+        updates.setAppDir(f.appDir);
         fake.attach(updates);
 
         updates.check(true);
         QVERIFY(waitFor([&] { return !updates.status().busy(); }));
         const UpdateService::Status st = updates.status();
         QVERIFY2(!st.launcherUpdate, qPrintable(st.message));
-        // the Core keeps updating: its version comes from the program, not from this build
-        QVERIFY2(st.coreUpdate, qPrintable(st.message));
-        QCOMPARE(st.state, UpdateService::State::Available);
+        QCOMPARE(st.state, UpdateService::State::UpToDate);
         QVERIFY2(st.message.contains(QStringLiteral("built from source")), qPrintable(st.message));
         QVERIFY2(st.message.contains(updates.launcherVersion()), qPrintable(st.message));
     }
@@ -356,10 +473,10 @@ private slots:
         Fake fake(f);
         AppSettings settings(f.appSettingsIni);
         settings.setPrereleaseUpdates(false);
-        settings.setEmulatorPathOverride(f.coreProgram());
         ProcessGate gate;
         UpdateService updates(settings, gate);
-        updates.setDirectories(f.appDir, f.coreDir);
+        updates.setReleasedBuild(true);
+        updates.setAppDir(f.appDir);
         fake.attach(updates);
 
         updates.check(true);
@@ -368,24 +485,20 @@ private slots:
         QVERIFY(!updates.status().updateAvailable());
     }
 
-    void sameReleaseDoesNotOfferLauncherOrBundledCoreUpdate()
+    void sameReleaseOffersNoUpdate()
     {
         Fixture f;
         AppSettings settings(f.appSettingsIni);
-        settings.setEmulatorPathOverride(f.coreProgram());
         settings.setPrereleaseUpdates(true);
         ProcessGate gate;
         UpdateService updates(settings, gate);
+        updates.setReleasedBuild(true);
+        updates.setAppDir(f.appDir);
         const QString version = updates.launcherVersion();
-        f.installCore(version);
-        updates.setDirectories(f.appDir, f.coreDir);
-        QCOMPARE(EmulatorBuild::probe(f.coreProgram()).version, QStringLiteral("XSEmu 0.0.0-fake"));
-        QCOMPARE(updates.installedCoreVersion(), version);
 
         const QString tag = QStringLiteral("v") + version;
         const QJsonObject release = releaseJson(tag, version.contains(QLatin1Char('-')),
-                                                {QStringLiteral("xsemu-manifest.json"), QStringLiteral("XSEmuLauncher-windows.zip"),
-                                                 QStringLiteral("XSEmuCore-windows.zip")});
+                                                {QStringLiteral("xsemu-manifest.json"), kLauncherAsset});
         const QByteArray releases = QJsonDocument(QJsonArray{release}).toJson();
         updates.setTransport([releases](const QUrl& url, QString* error, int) {
             if (url.toString() == QLatin1String(UpdateService::kApiReleases))
@@ -398,10 +511,9 @@ private slots:
         const auto st = updates.status();
         QCOMPARE(st.state, UpdateService::State::UpToDate);
         QCOMPARE(st.launcherVersion, version);
-        QCOMPARE(st.installedCore, version);
-        QVERIFY(st.coreBundled);
         QVERIFY(!st.launcherUpdate);
-        QVERIFY(!st.coreUpdate);
+        QVERIFY(!st.updateAvailable());
+        QCOMPARE(st.message, QStringLiteral("No newer release than %1 was found.").arg(version));
     }
 
     void downloadsLargeRedirectedAsset_data()
@@ -424,14 +536,12 @@ private slots:
         QFETCH(QString, expectedError);
 
         Fixture f;
-        const QString tag = QStringLiteral("v0.2.1");
-        const QString asset = QStringLiteral("XSEmuCore-windows.zip");
-        const QString programName = Paths::emulatorExecutableName();
-        const QByteArray program = bytesOf(f.coreProgram());
-        const QByteArray versionFile = R"({"version":"0.2.1"})";
+        const QString version = nextReleaseVersion();
+        const QString tag = QStringLiteral("v") + version;
+        const QString asset = kLauncherAsset;
         const QString zip = f.tmp.filePath(asset);
-        QVERIFY(writeZip(zip, {{programName, program}, {QStringLiteral("version.json"), versionFile},
-                               {QStringLiteral("padding.bin"), QByteArray(60 * 1024 * 1024, 'a')}}));
+        QVERIFY(writeZip(zip, {{kLauncherProgram, QByteArray("the new launcher")},
+                               {QStringLiteral("XSEmuLauncher/bin/padding.bin"), QByteArray(60 * 1024 * 1024, 'a')}}));
         const qint64 fullSize = QFileInfo(zip).size();
         const QString hash = fileSha256(zip);
         QVERIFY(!hash.isEmpty());
@@ -477,20 +587,19 @@ private slots:
         const QString manifestUrl = QStringLiteral("https://example.invalid/%1/%2").arg(tag, manifestName);
         QJsonObject release = releaseJson(tag, false, {asset, manifestName});
         QJsonArray assets = release.value(QStringLiteral("assets")).toArray();
-        QJsonObject coreAsset = assets.first().toObject();
-        coreAsset.insert(QStringLiteral("browser_download_url"), QStringLiteral("http://127.0.0.1:%1/release.zip").arg(server.serverPort()));
-        assets.replace(0, coreAsset);
+        QJsonObject launcherAsset = assets.first().toObject();
+        launcherAsset.insert(QStringLiteral("browser_download_url"), QStringLiteral("http://127.0.0.1:%1/release.zip").arg(server.serverPort()));
+        assets.replace(0, launcherAsset);
         release.insert(QStringLiteral("assets"), assets);
-        const QByteArray manifest = QJsonDocument(manifestJson(
-            tag, {}, partJson(tag.mid(1), asset, hash, fullSize,
-                              {{programName, shaOf(program)}, {QStringLiteral("version.json"), shaOf(versionFile)}}))).toJson();
+        const QByteArray manifest = QJsonDocument(manifestJson(tag, partJson(version, asset, hash, fullSize))).toJson();
         const QByteArray releases = QJsonDocument(QJsonArray{release}).toJson();
 
         AppSettings settings(f.appSettingsIni);
-        settings.setEmulatorPathOverride(f.coreProgram());
+        settings.setPrereleaseUpdates(true);
         ProcessGate gate;
         UpdateService updates(settings, gate);
-        updates.setDirectories(f.appDir, f.coreDir);
+        updates.setReleasedBuild(true);
+        updates.setAppDir(f.appDir);
         updates.setTransport([&](const QUrl& url, QString* error, int) {
             if (url.toString() == QLatin1String(UpdateService::kApiReleases))
                 return releases;
@@ -499,215 +608,86 @@ private slots:
             *error = QStringLiteral("unexpected metadata URL");
             return QByteArray();
         }, {});
+        Updater updater;
+        updater.attach(updates);
+        bool ready = false;
+        connect(&updates, &UpdateService::launcherUpdateReady, this, [&ready] { ready = true; });
         updates.check(true);
         QVERIFY(waitFor([&] { return !updates.status().busy(); }));
         QCOMPARE(updates.status().state, UpdateService::State::Available);
-        updates.install(UpdateService::Part::Core);
-        QVERIFY(waitFor([&] { return !updates.status().busy(); }));
+        updates.install();
+        QVERIFY(waitFor([&] { return ready || updates.status().state == UpdateService::State::Failed; }, 60000));
         const QStringList downloadPath{QStringLiteral("/release.zip"), QStringLiteral("/storage.zip")};
         QCOMPARE(requests, status == 206 ? downloadPath + downloadPath : downloadPath);
         QCOMPARE(retriedWithoutCache, status == 206);
         const auto result = updates.status();
         if (expectedError.isEmpty()) {
             QCOMPARE(result.error, QString());
-            QCOMPARE(result.state, UpdateService::State::UpToDate);
-            QCOMPARE(updates.installedCoreVersion(), QStringLiteral("0.2.1"));
+            QVERIFY(ready);
+            QVERIFY(updater.started);
+            QVERIFY(gate.isFree());
+            const QString stage = updater.argument(QStringLiteral("-Stage"));
+            QCOMPARE(bytesOf(QDir(stage).filePath(QStringLiteral("XSEmuLauncher.exe"))), QByteArray("the new launcher"));
+            QCOMPARE(QDir::cleanPath(updater.argument(QStringLiteral("-AppDir"))), QDir::cleanPath(f.appDir));
+            QCOMPARE(updater.argument(QStringLiteral("-Program")), QStringLiteral("XSEmuLauncher.exe"));
         } else {
             QCOMPARE(result.state, UpdateService::State::Failed);
             QVERIFY2(result.error.contains(expectedError), qPrintable(result.error));
-            QCOMPARE(updates.installedCoreVersion(), QStringLiteral("0.1.0-pre.1"));
+            QVERIFY(!ready);
+            QVERIFY(!updater.started);
         }
-    }
-
-    void coreInstallsAndKeepsTheOldCopy()
-    {
-        Fixture f;
-        Fake fake(f);
-        // The installed program differs from the release's, so the swap is visible in the bytes (the
-        // stand-in would otherwise be the same file on both sides).
-        {
-            QFile marker(f.coreProgram());
-            QVERIFY(marker.open(QIODevice::Append));
-            marker.write("\nold core");
-        }
-        const QByteArray oldBytes = bytesOf(f.coreProgram());
-        QVERIFY(shaOf(oldBytes) != fake.newProgramSha);
-        // A copy kept from an earlier update is the last Core a launch proved: this update must not
-        // overwrite it with the build it is replacing.
-        const QString proven = QDir(f.appDir).filePath(QStringLiteral("core.old"));
-        QVERIFY(QDir().mkpath(proven));
-        const QByteArray provenBytes = oldBytes + "proven";
-        {
-            QFile out(QDir(proven).filePath(Paths::emulatorExecutableName()));
-            QVERIFY(out.open(QIODevice::WriteOnly));
-            out.write(provenBytes);
-        }
-        AppSettings settings(f.appSettingsIni);
-        settings.setPrereleaseUpdates(true);
-        settings.setEmulatorPathOverride(f.coreProgram());
-        ProcessGate gate;
-        UpdateService updates(settings, gate);
-        updates.setDirectories(f.appDir, f.coreDir);
-        fake.attach(updates);
-
-        updates.check(true);
-        QVERIFY(waitFor([&] { return !updates.status().busy(); }));
-        QVERIFY(updates.status().coreUpdate);
-
-        updates.install(UpdateService::Part::Core);
-        QCOMPARE(gate.owner(), ProcessGate::Owner::Update);
-        QVERIFY(waitFor([&] { return !updates.status().busy(); }));
-        QVERIFY(gate.isFree());
-        QVERIFY2(updates.status().state != UpdateService::State::Failed, qPrintable(updates.status().error));
-        QCOMPARE(updates.installedCoreVersion(), fake.version);
-        QCOMPARE(shaOf(bytesOf(f.coreProgram())), fake.newProgramSha);
-        QVERIFY2(QFileInfo::exists(f.previousProgram()), "the previous copy stays until the new Core starts");
-        QCOMPARE(shaOf(bytesOf(f.previousProgram())), shaOf(provenBytes));
-        QVERIFY2(QFileInfo::exists(QDir(f.coreDir).filePath(QStringLiteral("version.json"))), "the other files in core stay");
-
-        updates.noteEmulatorStarted();
-        QVERIFY2(!QFileInfo::exists(QDir(f.appDir).filePath(QStringLiteral("core.old"))), "a started Core retires the previous copy");
-        QVERIFY(!updates.status().corePreviousKept);
-    }
-
-    void coreRestoresThePreviousCopy()
-    {
-        Fixture f;
-        Fake fake(f);
-        AppSettings settings(f.appSettingsIni);
-        settings.setPrereleaseUpdates(true);
-        settings.setEmulatorPathOverride(f.coreProgram());
-        ProcessGate gate;
-        UpdateService updates(settings, gate);
-        updates.setDirectories(f.appDir, f.coreDir);
-        fake.attach(updates);
-
-        const QByteArray oldProgram = bytesOf(f.coreProgram());
-        updates.check(true);
-        QVERIFY(waitFor([&] { return !updates.status().busy(); }));
-        updates.install(UpdateService::Part::Core);
-        QVERIFY(waitFor([&] { return !updates.status().busy(); }));
-        QVERIFY(updates.status().corePreviousKept);
-        QVERIFY(updates.status().installedCore != QStringLiteral("0.1.0-pre.1"));
-
-        QString error;
-        QVERIFY2(updates.restorePreviousCore(&error), qPrintable(error));
-        QCOMPARE(shaOf(bytesOf(f.coreProgram())), shaOf(oldProgram));
-        QCOMPARE(updates.installedCoreVersion(), QStringLiteral("0.1.0-pre.1"));
-        QVERIFY(!QFileInfo::exists(QDir(f.appDir).filePath(QStringLiteral("core.old"))));
-    }
-
-    void coreRollbackDropsTheVersionFileTheUpdateAdded()
-    {
-        Fixture f;
-        f.installCore(QString(), false); // a Core placed by hand: no version file beside it
-        Fake fake(f);
-        AppSettings settings(f.appSettingsIni);
-        settings.setPrereleaseUpdates(true);
-        settings.setEmulatorPathOverride(f.coreProgram());
-        ProcessGate gate;
-        UpdateService updates(settings, gate);
-        updates.setDirectories(f.appDir, f.coreDir);
-        fake.attach(updates);
-
-        // Without a version file the Core's own answer stands ("XSEmu 0.0.0-fake"), which a newer
-        // release does replace; the update brings the version file the rollback has to take away.
-        EmulatorBuild::probe(f.coreProgram());
-        updates.refresh();
-        const QByteArray handPlaced = bytesOf(f.coreProgram());
-        updates.check(true);
-        QVERIFY(waitFor([&] { return !updates.status().busy(); }));
-        QVERIFY(updates.status().coreUpdate);
-        updates.install(UpdateService::Part::Core);
-        QVERIFY(waitFor([&] { return !updates.status().busy(); }));
-        QCOMPARE(updates.installedCoreVersion(), fake.version);
-        // The launcher asks the installed program which build it is (the About page, a game start) and
-        // keeps the answer under its path, size and modification time. The Core put back below has the
-        // same size by definition, so on a filesystem with a coarse file time it can carry the same
-        // time too: a kept answer must not survive the rollback.
-        const QDateTime installedAt = QFileInfo(f.coreProgram()).lastModified();
-        QVERIFY(EmulatorBuild::probe(f.coreProgram()).found);
-
-        QString error;
-        QVERIFY2(updates.restorePreviousCore(&error), qPrintable(error));
-        {
-            QFile back(f.coreProgram());
-            QVERIFY(back.open(QIODevice::ReadWrite));
-            QVERIFY(back.setFileTime(installedAt, QFileDevice::FileModificationTime));
-        }
-        QCOMPARE(shaOf(bytesOf(f.coreProgram())), shaOf(handPlaced));
-        QVERIFY2(!QFileInfo::exists(QDir(f.coreDir).filePath(QStringLiteral("version.json"))),
-                 "the version file the update brought says nothing about the Core that is back");
-        QVERIFY(updates.installedCoreVersion().isEmpty());
     }
 
     void aBadChecksumInstallsNothing()
     {
         Fixture f;
-        // The manifest names another file than the asset the release serves.
-        Fake fake(f, {}, QString(64, QLatin1Char('0')));
+        // The manifest names another hash than the asset the release serves.
+        Fake::Options wrongHash;
+        wrongHash.shaOverride = QString(64, QLatin1Char('0'));
+        Fake fake(f, wrongHash);
         AppSettings settings(f.appSettingsIni);
         settings.setPrereleaseUpdates(true);
-        settings.setEmulatorPathOverride(f.coreProgram());
         ProcessGate gate;
         UpdateService updates(settings, gate);
-        updates.setDirectories(f.appDir, f.coreDir);
+        updates.setReleasedBuild(true);
+        updates.setAppDir(f.appDir);
         fake.attach(updates);
+        Updater updater;
+        updater.attach(updates);
 
-        const QByteArray oldProgram = bytesOf(f.coreProgram());
         updates.check(true);
         QVERIFY(waitFor([&] { return !updates.status().busy(); }));
-        updates.install(UpdateService::Part::Core);
+        updates.install();
         QVERIFY(waitFor([&] { return !updates.status().busy(); }));
         QCOMPARE(updates.status().state, UpdateService::State::Failed);
         QVERIFY(updates.status().error.contains(QStringLiteral("SHA-256")));
-        QCOMPARE(shaOf(bytesOf(f.coreProgram())), shaOf(oldProgram));
-        QVERIFY(!QFileInfo::exists(QDir(f.appDir).filePath(QStringLiteral("core.old"))));
+        QVERIFY(!updater.started);
+        QVERIFY(gate.isFree());
     }
 
-    void aProgramThatDoesNotAnswerIsNotInstalled()
+    void aZipWithoutTheLauncherIsNotInstalled()
     {
         Fixture f;
-        Fake fake(f, "not a program");
+        Fake::Options noLauncher;
+        noLauncher.entries = {{QStringLiteral("XSEmuLauncher/bin/Qt6Core.dll"), QByteArray("qt")}};
+        Fake fake(f, noLauncher);
         AppSettings settings(f.appSettingsIni);
         settings.setPrereleaseUpdates(true);
-        settings.setEmulatorPathOverride(f.coreProgram());
         ProcessGate gate;
         UpdateService updates(settings, gate);
-        updates.setDirectories(f.appDir, f.coreDir);
+        updates.setReleasedBuild(true);
+        updates.setAppDir(f.appDir);
         fake.attach(updates);
+        Updater updater;
+        updater.attach(updates);
 
-        const QByteArray oldProgram = bytesOf(f.coreProgram());
         updates.check(true);
         QVERIFY(waitFor([&] { return !updates.status().busy(); }));
-        updates.install(UpdateService::Part::Core);
+        updates.install();
         QVERIFY2(waitFor([&] { return !updates.status().busy(); }, 60000), qPrintable(updates.status().message));
         QCOMPARE(updates.status().state, UpdateService::State::Failed);
-        QCOMPARE(shaOf(bytesOf(f.coreProgram())), shaOf(oldProgram));
-        QVERIFY(!QFileInfo::exists(QDir(f.appDir).filePath(QStringLiteral("core.old"))));
-    }
-
-    void aCustomCoreIsNeverReplaced()
-    {
-        Fixture f;
-        Fake fake(f);
-        AppSettings settings(f.appSettingsIni);
-        settings.setPrereleaseUpdates(true);
-        settings.setEmulatorPathOverride(f.tmp.filePath(QStringLiteral("somewhere/XSEmu.exe")));
-        ProcessGate gate;
-        UpdateService updates(settings, gate);
-        updates.setDirectories(f.appDir, f.coreDir);
-        fake.attach(updates);
-
-        updates.setReleasedBuild(true);
-        updates.check(true);
-        QVERIFY(waitFor([&] { return !updates.status().busy(); }));
-        QVERIFY(updates.status().launcherUpdate);
-        QVERIFY(!updates.status().coreUpdate);
-        QVERIFY(!updates.status().coreBundled);
-        QString why;
-        QVERIFY(!updates.canInstall(UpdateService::Part::Core, &why));
-        QVERIFY2(why.contains(QStringLiteral("outside")), qPrintable(why));
+        QVERIFY2(updates.status().error.contains(QStringLiteral("XSEmuLauncher.exe")), qPrintable(updates.status().error));
+        QVERIFY(!updater.started);
     }
 
     void aRunningGameBlocksInstalling()
@@ -716,115 +696,85 @@ private slots:
         Fake fake(f);
         AppSettings settings(f.appSettingsIni);
         settings.setPrereleaseUpdates(true);
-        settings.setEmulatorPathOverride(f.coreProgram());
         ProcessGate gate;
         UpdateService updates(settings, gate);
-        updates.setDirectories(f.appDir, f.coreDir);
+        updates.setReleasedBuild(true);
+        updates.setAppDir(f.appDir);
         fake.attach(updates);
+        Updater updater;
+        updater.attach(updates);
 
         updates.check(true);
         QVERIFY(waitFor([&] { return !updates.status().busy(); }));
-        QVERIFY(updates.status().coreUpdate);
+        QVERIFY(updates.status().launcherUpdate);
         QVERIFY(gate.acquire(ProcessGate::Owner::Game, QStringLiteral("A game"), [] {}));
         QString why;
-        QVERIFY(!updates.canInstall(UpdateService::Part::Core, &why));
+        QVERIFY(!updates.canInstall(&why));
         QVERIFY2(why.contains(QStringLiteral("Stop it")), qPrintable(why));
         gate.release(ProcessGate::Owner::Game);
-        QVERIFY(updates.canInstall(UpdateService::Part::Core));
+        QVERIFY2(updates.canInstall(&why), qPrintable(why));
     }
 
-    void testLeverInstallsTheCoreThenTheLauncher()
+    void testLeverInstallsTheLauncher()
     {
         Fixture f;
         Fake fake(f);
         AppSettings settings(f.appSettingsIni);
         settings.setPrereleaseUpdates(true);
-        settings.setEmulatorPathOverride(f.coreProgram());
         ProcessGate gate;
         UpdateService updates(settings, gate);
         updates.setReleasedBuild(true); // the lever's whole point is a launcher that replaces itself
-        updates.setDirectories(f.appDir, f.coreDir);
+        updates.setAppDir(f.appDir);
         fake.attach(updates);
+        Updater updater;
+        updater.attach(updates);
+        bool ready = false;
+        connect(&updates, &UpdateService::launcherUpdateReady, this, [&ready] { ready = true; });
 
         updates.armTestLever(QStringLiteral("install"));
         updates.check(true);
 
-        // The lever's Core half goes in, then its launcher half asks to replace the launcher with
-        // nobody clicking.
-        QVERIFY(waitFor([&] { return updates.status().state == UpdateService::State::Failed; }));
-        // A host that can replace its launcher gets as far as asking for the launcher's archive, which
-        // this fixture does not serve; this one refuses the replacement outright. Either way the
-        // failure names the launcher step, which is what says the lever reached it.
-        const QString error = updates.status().error;
-        QVERIFY2(error.contains(QStringLiteral("XSEmuLauncher-windows.zip"))
-                     || error.contains(QStringLiteral("replaces itself on Windows only")),
-                 qPrintable(error));
-        QCOMPARE(shaOf(bytesOf(f.coreProgram())), fake.newProgramSha);
-        QVERIFY2(QFileInfo::exists(f.previousProgram()), "the Core the update replaced stays in core.old");
+        // The lever asks to replace the launcher with nobody clicking, up to its updater script.
+        QVERIFY(waitFor([&] { return ready || updates.status().state == UpdateService::State::Failed; }));
+        QVERIFY2(ready, qPrintable(updates.status().error));
+        QVERIFY(updater.started);
 
         const QString text = leverLog(f);
         QVERIFY2(text.contains(QStringLiteral("armed 'install'")), qPrintable(text));
-        QVERIFY2(text.contains(QStringLiteral("install: the Core, 0.1.0-pre.1 to %1").arg(fake.version)), qPrintable(text));
-        QVERIFY2(text.contains(QStringLiteral("install: the launcher, ")), qPrintable(text));
+        QVERIFY2(text.contains(QStringLiteral("install: the launcher, %1 to %2").arg(updates.launcherVersion(), fake.version)), qPrintable(text));
     }
 
-    void testLeverStopsWhenTheCoreStepFails()
+    void testLeverStopsAfterAFailedStep()
     {
         Fixture f;
-        // The manifest names another hash than the Core the release serves, so the lever's first step
-        // fails before it can put anything in place.
-        Fake fake(f, {}, QString(64, QLatin1Char('0')));
+        Fake::Options wrongHash;
+        wrongHash.shaOverride = QString(64, QLatin1Char('0'));
+        Fake fake(f, wrongHash);
         AppSettings settings(f.appSettingsIni);
         settings.setPrereleaseUpdates(true);
-        settings.setEmulatorPathOverride(f.coreProgram());
         ProcessGate gate;
         UpdateService updates(settings, gate);
-        updates.setDirectories(f.appDir, f.coreDir);
+        updates.setReleasedBuild(true);
+        updates.setAppDir(f.appDir);
         fake.attach(updates);
+        Updater updater;
+        updater.attach(updates);
 
         updates.armTestLever(QStringLiteral("install"));
         updates.check(true);
         QVERIFY(waitFor([&] { return updates.status().state == UpdateService::State::Failed; }));
         QVERIFY2(updates.status().error.contains(QStringLiteral("SHA-256")), qPrintable(updates.status().error));
 
-        // Nothing may follow a failed step: the launcher's install empties update/, which is where a
-        // Core failure keeps its recovery copy. A later check must not pick the sequence back up.
+        // A later check must not pick the sequence back up.
         QTest::qWait(500);
         updates.check(true);
         QVERIFY(waitFor([&] { return !updates.status().busy(); }));
         QTest::qWait(500);
+        QCOMPARE(updates.status().state, UpdateService::State::Available);
         const QString text = leverLog(f);
-        QVERIFY2(text.contains(QStringLiteral("install: the Core")), qPrintable(text));
+        QCOMPARE(text.count(QStringLiteral("install: the launcher")), 1);
         QVERIFY2(text.contains(QStringLiteral("stopped after a failed step")), qPrintable(text));
-        QVERIFY2(!text.contains(QStringLiteral("install: the launcher")), qPrintable(text));
-        QVERIFY(!QFileInfo::exists(QDir(f.appDir).filePath(QStringLiteral("core.old"))));
-    }
-
-    void testLeverRestoresThePreviousCore()
-    {
-        Fixture f;
-        Fake fake(f);
-        AppSettings settings(f.appSettingsIni);
-        settings.setPrereleaseUpdates(true);
-        settings.setEmulatorPathOverride(f.coreProgram());
-        ProcessGate gate;
-        UpdateService updates(settings, gate);
-        updates.setDirectories(f.appDir, f.coreDir);
-        fake.attach(updates);
-
-        const QByteArray oldProgram = bytesOf(f.coreProgram());
-        updates.check(true);
-        QVERIFY(waitFor([&] { return !updates.status().busy(); }));
-        updates.install(UpdateService::Part::Core);
-        QVERIFY(waitFor([&] { return !updates.status().busy() && updates.status().corePreviousKept; }));
-        QCOMPARE(shaOf(bytesOf(f.coreProgram())), fake.newProgramSha);
-
-        updates.armTestLever(QStringLiteral("restore"));
-        QCOMPARE(shaOf(bytesOf(f.coreProgram())), shaOf(oldProgram));
-        QCOMPARE(updates.installedCoreVersion(), QStringLiteral("0.1.0-pre.1"));
-        const QString text = leverLog(f);
-        QVERIFY2(text.contains(QStringLiteral("armed 'restore'")), qPrintable(text));
-        QVERIFY2(text.contains(QStringLiteral("restore: the previous Core is back")), qPrintable(text));
+        QVERIFY(!updater.started);
     }
 
     void testLeverIgnoresAnyOtherValue()
@@ -833,20 +783,24 @@ private slots:
         Fake fake(f);
         AppSettings settings(f.appSettingsIni);
         settings.setPrereleaseUpdates(true);
-        settings.setEmulatorPathOverride(f.coreProgram());
         ProcessGate gate;
         UpdateService updates(settings, gate);
-        updates.setDirectories(f.appDir, f.coreDir);
+        updates.setReleasedBuild(true);
+        updates.setAppDir(f.appDir);
         fake.attach(updates);
+        Updater updater;
+        updater.attach(updates);
 
-        const QByteArray oldProgram = bytesOf(f.coreProgram());
-        updates.armTestLever(QStringLiteral("bogus"));
+        for (const QString& lever : {QStringLiteral("bogus"), QStringLiteral("restore")})
+            updates.armTestLever(lever);
         updates.check(true);
         QVERIFY(waitFor([&] { return !updates.status().busy(); }));
+        QTest::qWait(200);
         QCOMPARE(updates.status().state, UpdateService::State::Available);
-        QCOMPARE(shaOf(bytesOf(f.coreProgram())), shaOf(oldProgram));
+        QVERIFY(!updater.started);
         const QString text = leverLog(f);
-        QVERIFY2(text.contains(QStringLiteral("'bogus' is neither install nor restore")), qPrintable(text));
+        QVERIFY2(text.contains(QStringLiteral("'bogus' is not install")), qPrintable(text));
+        QVERIFY2(text.contains(QStringLiteral("'restore' is not install")), qPrintable(text));
         QVERIFY2(!text.contains(QStringLiteral("install:")), qPrintable(text));
     }
 
@@ -856,87 +810,6 @@ private:
         QFile log(QFileInfo(f.appSettingsIni).absolutePath() + QStringLiteral("/update-test.log"));
         return log.open(QIODevice::ReadOnly) ? QString::fromUtf8(log.readAll()) : QString();
     }
-
-    // A pre-release newer than the configured launcher and fixture Core, served from local files.
-    class Fake {
-    public:
-        explicit Fake(Fixture& f, const QByteArray& program = {}, const QString& shaOverride = {})
-            : version(fixtureReleaseVersion())
-            , m_dir(f.tmp.filePath(QStringLiteral("release")))
-        {
-            QDir().mkpath(m_dir);
-            m_program = program.isEmpty() ? bytesOf(f.coreProgram()) : program;
-            const QByteArray versionFile = QJsonDocument(QJsonObject{{QStringLiteral("version"), version}}).toJson();
-            const QString coreAsset = QStringLiteral("XSEmuCore-windows.zip");
-            const QString manifestAsset = QStringLiteral("xsemu-manifest.json");
-            const QString launcherAsset = QStringLiteral("XSEmuLauncher-windows.zip");
-            const QString coreZip = QDir(m_dir).filePath(coreAsset);
-            writeZip(coreZip, {{Paths::emulatorExecutableName(), m_program}, {QStringLiteral("version.json"), versionFile}});
-            const QByteArray coreBytes = bytesOf(coreZip);
-            newProgramSha = shaOf(m_program);
-            coreSha = shaOverride.isEmpty() ? shaOf(coreBytes) : shaOverride;
-
-            const QString tag = QStringLiteral("v") + version;
-            const QJsonObject release = releaseJson(tag, true, {coreAsset, manifestAsset, launcherAsset});
-            const QJsonObject manifest = manifestJson(
-                tag,
-                partJson(version, launcherAsset, QString(64, QLatin1Char('a')), 10),
-                partJson(version, coreAsset, coreSha, coreBytes.size(),
-                         QJsonObject{{Paths::emulatorExecutableName(), shaOf(m_program)},
-                                     {QStringLiteral("version.json"), shaOf(versionFile)}}));
-
-            bodies.insert(QString::fromLatin1(UpdateService::kApiReleases),
-                          QJsonDocument(QJsonArray{release}).toJson());
-            bodies.insert(releaseAssetUrl(release, manifestAsset), QJsonDocument(manifest).toJson());
-            downloads.insert(releaseAssetUrl(release, coreAsset), coreZip);
-        }
-
-        void attach(UpdateService& updates)
-        {
-            updates.setTransport(
-                [this](const QUrl& url, QString* error, int) -> QByteArray {
-                    if (!bodies.contains(url.toString())) {
-                        if (error)
-                            *error = QStringLiteral("no fixture for %1").arg(url.toString());
-                        return {};
-                    }
-                    return bodies.value(url.toString());
-                },
-                [this](const QUrl& url, const QString& file, const std::function<bool(qint64, qint64)>& progress, QString* error) {
-                    const QString from = downloads.value(url.toString());
-                    if (from.isEmpty() || !QFile::exists(from)) {
-                        if (error)
-                            *error = QStringLiteral("no download for %1").arg(url.toString());
-                        return false;
-                    }
-                    if (progress && !progress(0, 1))
-                        return false;
-                    QFile::remove(file);
-                    const bool ok = QFile::copy(from, file);
-                    if (!ok && error)
-                        *error = QStringLiteral("cannot copy the fixture");
-                    return ok;
-                });
-        }
-
-        const QString version;
-        QString newProgramSha;
-        QString coreSha;
-
-    private:
-        static QString fixtureReleaseVersion()
-        {
-            const QVersionNumber installed = qMax(QVersionNumber(0, 1, 0),
-                                                  QVersionNumber::fromString(QStringLiteral(XSEMU_VERSION)));
-            return QStringLiteral("%1.%2.%3-pre.1")
-                .arg(installed.majorVersion()).arg(installed.minorVersion()).arg(installed.microVersion() + 1);
-        }
-
-        QString m_dir;
-        QByteArray m_program;
-        QHash<QString, QByteArray> bodies;
-        QHash<QString, QString> downloads;
-    };
 };
 
 // A stall outside waitFor - a file operation or a probe that never returns on this platform - would

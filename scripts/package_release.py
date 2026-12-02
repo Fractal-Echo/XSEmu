@@ -1,32 +1,21 @@
 #!/usr/bin/env python3
-"""Package one XSEmu release: the launcher with XSEmu Core inside it, the Core alone, and the manifest.
+"""Package one XSEmu release: the launcher and the manifest.
 
-The launcher and the emulator update separately (launcher/src/core/UpdateService.cpp), so a release
-publishes two archives and a manifest that names, per part, one asset with its SHA-256:
+A release publishes the launcher only; the launcher updates itself from it
+(launcher/src/core/UpdateService.cpp). The manifest names the launcher's asset with its SHA-256:
 
-  XSEmuLauncher-windows.zip   XSEmuLauncher/bin/**  the launcher, its Qt runtime and core/ (both Cores)
-  XSEmuCore-windows.zip       core/ alone: XSEmuCore.exe, XSEmu.exe, version.json, for a Core update
-  XSEmuCore.exe               the XSEmu Core alone (built from core/, VIctory-NVIDIA's base)
-  XSEmu.exe                   the legacy Core alone (crates/xcl, for someone who copies it by hand)
-  xsemu-manifest.json         schema 1: the tag and one entry per part
-
-Two Cores ship, and the launcher runs one of them (UPSTREAM.md, "The XSEmu Core"): `core/XSEmuCore.exe`
-is the XSEmu Core, built from core/, and `core/XSEmu.exe` is the XCL-based Core, kept as the fallback
-under its old name. A Core update replaces the files of `core/`, so both are in the Core's archive.
+  XSEmuLauncher-windows.zip   XSEmuLauncher/bin/**  the launcher and its Qt runtime
+  xsemu-manifest.json         schema 1: the tag and the launcher's entry
 
 The script only assembles files; .github/workflows/release.yml builds them, then hands the result to
 `gh release create`. Run it by hand the same way:
 
-  cargo build --release -p xcl
-  python3 scripts/fetch-core-assets.py
-  (cd core && cargo build --release -p victory --bin victory)
   cmake -S launcher -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DXSEMU_LAUNCHER_VERSION=0.1.0-pre.2
   cmake --build build && cmake --install build --prefix dist
-  python3 scripts/package_release.py --dist dist/bin --core core/target/release/victory.exe \
-      --legacy-core target/release/xcl.exe --out out --version 0.1.0-pre.2 --tag v0.1.0-pre.2
+  python3 scripts/package_release.py --dist dist/bin --out out --version 0.1.0-pre.2 --tag v0.1.0-pre.2
 
-Nothing here touches game data, keys or saves: the inputs are the launcher's install tree, the
-emulator program and optionally Microsoft's VC++ runtime installer.
+Nothing here touches game data, keys or saves: the inputs are the launcher's install tree and
+optionally Microsoft's VC++ runtime installer.
 """
 
 from __future__ import annotations
@@ -40,15 +29,8 @@ import zipfile
 from pathlib import Path
 
 LAUNCHER_ASSET = "XSEmuLauncher-windows.zip"
-CORE_ASSET = "XSEmuCore-windows.zip"
-CORE_PROGRAM_ASSET = "XSEmuCore.exe"
-PROGRAM_ASSET = "XSEmu.exe"
 MANIFEST_ASSET = "xsemu-manifest.json"
 BUNDLE_DIR = "XSEmuLauncher"
-CORE_DIR = "core"
-CORE_PROGRAM = "XSEmuCore.exe"  # the XSEmu Core built from core/: what the launcher runs by default
-PROGRAM = "XSEmu.exe"           # the XCL-based Core, which keeps the file name it has always had
-VERSION_FILE = "version.json"
 # A zip entry from before 1980 upsets some unpackers; a fixed stamp also keeps the archive
 # byte-identical between runs, so the SHA-256 in the manifest is reproducible.
 STAMP = (2026, 1, 1, 0, 0, 0)
@@ -76,43 +58,25 @@ def tree_files(root: Path) -> list[Path]:
     return sorted(p for p in root.rglob("*") if p.is_file())
 
 
-def assemble(bundle: Path, dist: Path, core: Path, legacy_core: Path, version: str, tag: str,
-             vc_redist: Path | None) -> None:
+def assemble(bundle: Path, dist: Path, vc_redist: Path | None) -> None:
     bin_dir = bundle / "bin"
     if bin_dir.exists():
         shutil.rmtree(bin_dir)
     shutil.copytree(dist, bin_dir)
     if not (bin_dir / "XSEmuLauncher.exe").is_file():
         raise SystemExit(f"{dist} has no XSEmuLauncher.exe; run cmake --install first")
-    core_dir = bin_dir / CORE_DIR
-    core_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(core, core_dir / CORE_PROGRAM)
-    shutil.copy2(legacy_core, core_dir / PROGRAM)
-    (core_dir / VERSION_FILE).write_text(
-        json.dumps({"version": version, "tag": tag}, indent=2) + "\n", encoding="utf-8")
     if vc_redist is not None:
         shutil.copy2(vc_redist, bin_dir / vc_redist.name)
 
 
-def build(version: str, tag: str, dist: Path, core: Path, legacy_core: Path, out: Path,
-          vc_redist: Path | None, notes: Path | None) -> dict:
-    for program, name in ((core, "the XSEmu Core"), (legacy_core, "the legacy Core")):
-        if not program.is_file():
-            raise SystemExit(f"no {name} program at {program}")
+def build(version: str, tag: str, dist: Path, out: Path, vc_redist: Path | None, notes: Path | None) -> dict:
     if out.exists():
         shutil.rmtree(out)
     bundle = out / BUNDLE_DIR
-    assemble(bundle, dist, core, legacy_core, version, tag, vc_redist)
+    assemble(bundle, dist, vc_redist)
 
     launcher_zip = out / LAUNCHER_ASSET
     write_zip(launcher_zip, [(str(p.relative_to(out)).replace("\\", "/"), p) for p in tree_files(bundle)])
-
-    core_dir = bundle / "bin" / CORE_DIR
-    core_files = tree_files(core_dir)
-    core_zip = out / CORE_ASSET
-    write_zip(core_zip, [(p.relative_to(core_dir).as_posix(), p) for p in core_files])
-    shutil.copy2(core, out / CORE_PROGRAM_ASSET)
-    shutil.copy2(legacy_core, out / PROGRAM_ASSET)
 
     manifest = {
         "schema": 1,
@@ -125,13 +89,6 @@ def build(version: str, tag: str, dist: Path, core: Path, legacy_core: Path, out
             "sha256": sha256_of(launcher_zip),
             "size": launcher_zip.stat().st_size,
         },
-        "core": {
-            "version": version,
-            "asset": CORE_ASSET,
-            "sha256": sha256_of(core_zip),
-            "size": core_zip.stat().st_size,
-            "files": {p.relative_to(core_dir).as_posix(): sha256_of(p) for p in core_files},
-        },
     }
     (out / MANIFEST_ASSET).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     if notes is not None:
@@ -141,16 +98,11 @@ def build(version: str, tag: str, dist: Path, core: Path, legacy_core: Path, out
 
 def release_notes(manifest: dict, with_redist: bool) -> str:
     launcher = manifest["launcher"]
-    core = manifest["core"]
     version = manifest["version"]
     install = [
         "1. Unzip **%s** anywhere; it holds `%s/bin/`." % (launcher["asset"], BUNDLE_DIR),
         "2. Start `%s/bin/XSEmuLauncher.exe`." % BUNDLE_DIR,
-        "3. Add your game folder in the launcher and press Play.",
-        "",
-        "XSEmu Core is inside the launcher: `%s/bin/core/%s`, with the XCL-based Core beside it as "
-        "`%s/bin/core/%s`. There is no separate download to place, and the launcher finds them there." % (
-            BUNDLE_DIR, CORE_PROGRAM, BUNDLE_DIR, PROGRAM),
+        "3. Add your game folder in the launcher.",
     ]
     if with_redist:
         install.append("")
@@ -158,24 +110,20 @@ def release_notes(manifest: dict, with_redist: bool) -> str:
     table = [
         "| File | What it is | SHA-256 |",
         "| --- | --- | --- |",
-        "| %s | The launcher, Qt 6 / MSVC x64, with both Cores in `core/` | `%s` |" % (launcher["asset"], launcher["sha256"]),
-        "| %s | Both Cores alone, for a Core update | `%s` |" % (core["asset"], core["sha256"]),
-        "| %s | The XSEmu Core alone (built on VIctory-NVIDIA, `core/`) | - |" % CORE_PROGRAM_ASSET,
-        "| %s | The XCL-based Core alone, kept as the fallback (`crates/xcl`) | - |" % PROGRAM_ASSET,
+        "| %s | The launcher, Qt 6 / MSVC x64 | `%s` |" % (launcher["asset"], launcher["sha256"]),
     ]
     return "\n".join([
         "# XSEmu %s" % version,
         "",
-        "The launcher and XSEmu Core, built from this tag by the release workflow.",
+        "The launcher, built from this tag by the release workflow.",
         "",
         "## Install",
         "",
         *install,
         "",
-        "Updates: Settings → Updates checks this repository's releases and updates the launcher and "
-        "XSEmu Core separately. Each asset is checked against the SHA-256 below before it is used, "
-        "the previous copy is kept until the new one has started, and nothing updates while a game or "
-        "a warm-up runs.",
+        "Updates: Settings → Updates checks this repository's releases and updates the launcher. The "
+        "asset is checked against the SHA-256 below before it is used, the previous copy is kept until "
+        "the new one has started, and nothing updates while a game runs.",
         "",
         "## Assets",
         "",
@@ -185,15 +133,8 @@ def release_notes(manifest: dict, with_redist: bool) -> str:
         "",
         "The source is this repository at tag `%s`: **GPL-3.0-or-later** (`LICENSE`), and every file "
         "the project took from elsewhere, with its licence and how it is used, is listed in "
-        "`THIRD_PARTY.md`. Of those, the GPL-3.0 units that ship inside XSEmu Core are "
-        "`crates/xcl-cgbj/` (CGBJ's shader translator, copied at `f4b48ad`, GPL-3.0-or-later, with "
-        "`PROVENANCE.md` and `PROVENANCE.sha256`) and the parts of the D3D12 runtime ported from "
-        "VIctory and its forks (`title_gta6.rs`, `title_gta6_ambient.rs`, `image_writeback.rs`, "
-        "`pso_manifest.rs`, `pso_sched.rs`, `warm_children.rs`, each file's header naming its source "
-        "commit), plus the XMA2 decoder after FFmpeg's `wmaprodec.c` under the LGPL-2.1. The launcher "
-        "ships Qt 6 under the LGPL-3.0 and Microsoft's DXC (`dxcompiler.dll`, `dxil.dll`) under its "
-        "own licence. The corresponding source for everything GPL is this repository at the tag "
-        "above. No game files, keys or saves are included, and none are downloaded." % manifest["tag"],
+        "`THIRD_PARTY.md`. The launcher ships Qt 6 under the LGPL-3.0. No game files, keys or saves "
+        "are included, and none are downloaded." % manifest["tag"],
         "",
     ])
 
@@ -203,18 +144,13 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--version", required=True, help="the release's version, e.g. 0.1.0-pre.2")
     parser.add_argument("--tag", required=True, help="the release's git tag, e.g. v0.1.0-pre.2")
     parser.add_argument("--dist", required=True, type=Path, help="the launcher's install tree (…/bin)")
-    parser.add_argument("--core", required=True, type=Path,
-                        help="the XSEmu Core built from core/ (victory.exe), packaged as core/XSEmuCore.exe")
-    parser.add_argument("--legacy-core", required=True, type=Path,
-                        help="the legacy Core built from crates/xcl (xcl.exe), packaged as core/XSEmu.exe")
     parser.add_argument("--out", required=True, type=Path, help="where the assets are written")
     parser.add_argument("--vc-redist", type=Path, default=None, help="Microsoft's VC++ runtime installer")
     parser.add_argument("--notes", type=Path, default=None, help="write the release body here")
     args = parser.parse_args(argv)
-    manifest = build(args.version, args.tag, args.dist, args.core, args.legacy_core, args.out, args.vc_redist, args.notes)
-    for part in ("launcher", "core"):
-        entry = manifest[part]
-        print("%-48s %8d bytes  %s" % (entry["asset"], entry["size"], entry["sha256"]))
+    manifest = build(args.version, args.tag, args.dist, args.out, args.vc_redist, args.notes)
+    entry = manifest["launcher"]
+    print("%-48s %8d bytes  %s" % (entry["asset"], entry["size"], entry["sha256"]))
     print("%-48s %8d bytes" % (MANIFEST_ASSET, (args.out / MANIFEST_ASSET).stat().st_size))
     return 0
 

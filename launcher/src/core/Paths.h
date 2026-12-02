@@ -51,8 +51,7 @@ QString runnerDir(const QString& runnerId); // <runnerLocation(id)>\\<id>
 // The folder the launcher runs from: its own folder, which holds the Qt runtime and the bundled
 // XSEmu Core in core\.
 QString appDir();
-// The bundled XSEmu Core: <launcher dir>\core (Linux: core/fake-xsemu). A Core update replaces the
-// files in it and keeps the previous copy in core.old until the new one has started.
+// The bundled XSEmu Core: <launcher dir>\core (Linux: core/fake-xsemu).
 QString coreDir();
 // The emulator program's file name: XSEmu.exe (Linux: fake-xsemu).
 QString emulatorExecutableName();

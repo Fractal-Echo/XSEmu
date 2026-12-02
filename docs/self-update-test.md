@@ -1,22 +1,19 @@
 # Testing the self-update end to end
 
-The Windows launcher updates itself and its bundled XSEmu Core from the releases of this repository.
-Two parts move separately: `release.yml` publishes `XSEmuLauncher-windows.zip` (the launcher with the
-Core in `core/`), `XSEmuCore-windows.zip` (the Core alone) and `xsemu-manifest.json`, which names each
-part's asset and SHA-256.
+The Windows launcher updates itself from the releases of this repository. `release.yml` publishes
+`XSEmuLauncher-windows.zip` (the launcher and Qt) and `xsemu-manifest.json`, which names the
+launcher's asset and its SHA-256. A release publishes no Core.
 
 Proving that on a real Windows machine needs two releases: the launcher from release N replaces itself
-and its Core from release N+1.
+with the launcher from release N+1.
 
 ## The test lever
 
 Installing an update is a click in Settings → Updates, and the released launcher is built with
-`XSEMU_DEV_TOOLS=OFF`, so it has no other way in. `XSEMU_UPDATE_TEST` adds one, for this test only:
-
-| value | what the launcher does |
-| --- | --- |
-| `install` | takes whatever a check finds: the Core first, then the launcher, which stages itself, quits and lets its updater script replace the files and restart it. A failed step ends the sequence. It also checks whether or not the settings ask for checks. |
-| `restore` | puts the previous Core (`core.old`) back on start, then quits. |
+`XSEMU_DEV_TOOLS=OFF`, so it has no other way in. `XSEMU_UPDATE_TEST=install` adds one, for this test
+only: the launcher takes the update a check finds, stages it, quits and lets its updater script
+replace the files and restart it. A failed step ends the sequence. It also checks whether or not the
+settings ask for checks.
 
 Set it to anything else and the launcher records that it armed nothing. Unset — every normal run — the
 variable does nothing at all. Everything it does goes into `update-test.log` beside the settings file
@@ -55,19 +52,16 @@ Start-Process "$app\XSEmuLauncher.exe" -WorkingDirectory $app
 The check compares versions, so `$to` only has to exist and be newer than `$from`; nothing points the
 launcher at it.
 
-The launcher checks six seconds in, installs the Core, then the launcher, quits, and the updater script
-replaces its own files and starts it again. Watch it happen in `%TEMP%\xsemu-launcher-update.log` (the
-updater script's own log) and in the data folder's `update-test.log`.
+The launcher checks six seconds in, installs the launcher, quits, and the updater script replaces its
+files and starts it again. Watch it happen in `%TEMP%\xsemu-launcher-update.log` (the updater script's
+own log) and in the data folder's `update-test.log`.
 
 What has to be true afterwards:
 
-- `core\XSEmu.exe` is the new release's program and `core.old\XSEmu.exe` is the old one, until the new
-  Core has started once;
-- the launcher's files are the new release's, and the updater log says `keeping core\...` for every
-  staged Core file — a launcher update never replaces the Core;
-- `core\version.json` names `$to`'s version, and `XSEmu.exe --version` agrees;
-- with `XSEMU_UPDATE_TEST=restore` on a later start, `core.old` goes back and `core\XSEmu.exe` is the
-  old program again, while the launcher stays new.
+- the launcher's files are the new release's, and Settings → Updates shows `$to`'s version;
+- the data folder's `update-test.log` has `install: the launcher, <from> to <to>`;
+- a `core\` folder an older release left in `$app` is untouched: the updater log says `keeping core\...`
+  for anything staged under it, and a launcher update never replaces it.
 
 Delete the scratch folder afterwards. Nothing in this test writes outside it and `%TEMP%`, and the
 installed launcher, its settings and its saves are never opened.

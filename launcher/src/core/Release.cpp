@@ -50,14 +50,6 @@ ReleasePart partFrom(const QJsonObject& manifestPart, const QJsonObject& release
     p.asset = manifestPart.value(QLatin1String("asset")).toString().trimmed();
     p.sha256 = manifestPart.value(QLatin1String("sha256")).toString().trimmed().toLower();
     p.size = qint64(manifestPart.value(QLatin1String("size")).toDouble(-1));
-    const QJsonObject files = manifestPart.value(QLatin1String("files")).toObject();
-    for (auto it = files.begin(); it != files.end(); ++it) {
-        const QString name = it.key();
-        const QString hash = digestHex(it.value());
-        if (name.isEmpty() || hash.isEmpty())
-            continue;
-        p.files.append({name, hash});
-    }
     if (p.version.isEmpty() || p.asset.isEmpty() || p.sha256.size() != 64) {
         if (why && why->isEmpty())
             *why = QStringLiteral("the manifest's %1 entry has no version, asset or sha256").arg(manifestPart.isEmpty() ? QStringLiteral("part") : p.asset);
@@ -206,7 +198,6 @@ ReleaseInfo parseRelease(const QJsonObject& release, const QJsonObject& manifest
         return r;
     }
     r.launcher = partFrom(manifest.value(QLatin1String("launcher")).toObject(), release, why);
-    r.core = partFrom(manifest.value(QLatin1String("core")).toObject(), release, why);
     return r;
 }
 

@@ -81,12 +81,11 @@ if(XSEMU_FAKE_EMULATOR)
     add_dependencies(tst_ingame fake-xsemu)
     target_compile_definitions(tst_ingame PRIVATE XSEMU_FAKE_EMULATOR_PATH="$<TARGET_FILE:fake-xsemu>")
 
-    # page switches and stats ticks timed on a generated PC-shaped shader cache and library
-    # A Core update is proven against a copy of fake-xsemu, so this test needs it built.
+    # The launcher update needs no stand-in emulator, but it takes turns with the tests that run one
+    # (the lock below), so it is built with them.
     xsemu_test(tst_update)
-    add_dependencies(tst_update fake-xsemu)
-    target_compile_definitions(tst_update PRIVATE XSEMU_FAKE_EMULATOR_PATH="$<TARGET_FILE:fake-xsemu>")
 
+    # page switches and stats ticks timed on a generated PC-shaped shader cache and library
     xsemu_test(tst_perf)
     target_link_libraries(tst_perf PRIVATE xsemu_ui)
     add_dependencies(tst_perf fake-xsemu)
@@ -96,7 +95,7 @@ if(XSEMU_FAKE_EMULATOR)
     # The launcher allows one emulator per PC, and tst_controllers runs a stand-in named xcl.exe to
     # prove it. Every test that asks that question therefore takes turns under ctest -j: the ones that
     # start an emulator, and the ones whose page action is refused while any other test's stand-in is
-    # running (a save transfer, a Core update). Without the shared lock they read each other's
+    # running (a save transfer, a launcher update). Without the shared lock they read each other's
     # processes as another emulator and fail where a serial run passes.
     set_tests_properties(tst_controllers tst_ingame tst_perf tst_update tst_savespage
                          PROPERTIES RESOURCE_LOCK emulator_slot)
