@@ -5,9 +5,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use xsemu_gpu::blit::Blit;
 use xsemu_gpu::device::Gpu;
-use xsemu_gpu::present::Presenter;
+use xsemu_gpu::present::{Frame, Presenter, SLOTS};
+use xsemu_gpu::xs::ScreenFrame;
 use xsemu_harness::gpu::GpuWork;
+use xsemu_harness::title::SyntheticTitle;
 use xsemu_harness::workload::Workload;
 use xsemu_loader::map::Reserved;
 use xsemu_overlay::{FrameInfo, Input, Overlay};
@@ -73,10 +76,11 @@ pub fn run(opts: RunOptions, reserved: Result<Option<Reserved>, String>) -> Exit
     }
 }
 
-/// The title's place in the loop: the title itself, or the harness standing in for it.
+/// The title's place in the loop: the title itself, or the harness standing in for it, with its
+/// synthetic title when `harness.title` is on.
 enum Work {
     Title(Running),
-    Harness { workload: Workload, gpu: GpuWork },
+    Harness { workload: Workload, gpu: GpuWork, synthetic: Option<SyntheticTitle> },
 }
 
 fn main_loop(
@@ -118,10 +122,13 @@ fn main_loop(
     let mut renderer = xsemu_overlay::d3d12::Renderer::new(&gpu.device)?;
     let mut overlay = Overlay::new(store.clone()).map_err(invalid)?;
     overlay.set_visible(opts.overlay);
+    let raytracing: Key<bool> = store.key("gpu.raytracing").map_err(invalid)?;
+    xsemu_gpu::xs::install(gpu.clone(), store.get(raytracing));
+    let synthetic = game.is_none() && store.get(store.key::<bool>("harness.title").map_err(invalid)?);
+    // A title's frames, or the synthetic title's, are what the window shows.
+    let mut screen = if game.is_some() || synthetic { Some(Screen::new(&gpu.device)?) } else { None };
     let mut work = match game {
         Some((folder, reserved)) => {
-            // The console device a title creates is made on the device the Core presents with.
-            xsemu_gpu::xs::install(gpu.clone(), store.get(store.key::<bool>("gpu.raytracing").map_err(invalid)?));
             let sandbox = match &opts.sandbox {
                 Some(s) => s.clone(),
                 None => std::env::current_exe()
@@ -133,7 +140,17 @@ fn main_loop(
                     .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?,
             )
         }
-        None => Work::Harness { workload: Workload::new(store.clone()).map_err(invalid)?, gpu: GpuWork::new(&gpu.device, &store)? },
+        None => Work::Harness {
+            workload: Workload::new(store.clone()).map_err(invalid)?,
+            gpu: GpuWork::new(&gpu.device, &store)?,
+            synthetic: match synthetic {
+                true => Some(
+                    SyntheticTitle::start(store.clone())
+                        .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?,
+                ),
+                false => None,
+            },
+        },
     };
     // Declared last so it drops first: its Drop waits for the GPU, so the renderer's and the
     // workload's resources outlive every frame that uses them, on every return path.
@@ -217,13 +234,22 @@ fn main_loop(
         }
 
         let frame_started = Instant::now();
-        if let Work::Harness { workload, gpu } = &mut work {
+        if let Work::Harness { workload, .. } = &mut work {
             workload.frame();
-            gpu.update(&store)?;
         }
+        let shown = match (&mut screen, &mut work) {
+            (Some(s), _) => s.take(&presenter),
+            (None, Work::Harness { gpu, .. }) => {
+                gpu.update(&store)?;
+                None
+            }
+            (None, Work::Title(_)) => None,
+        };
         let frame = presenter.begin_frame()?;
-        if let Work::Harness { gpu, .. } = &work {
-            gpu.record(presenter.list(), &frame, &store);
+        match (&mut screen, &work) {
+            (Some(s), _) => s.draw(&presenter, &frame)?,
+            (None, Work::Harness { gpu, .. }) => gpu.record(presenter.list(), &frame, &store),
+            (None, Work::Title(_)) => {}
         }
         presenter.mark_overlay(&frame);
         let vsync = store.get(keys.vsync);
@@ -237,7 +263,7 @@ fn main_loop(
                 tearing: presenter.tearing(),
                 notes: match &work {
                     Work::Title(t) => vec![format!("title: {}", t.name), format!("adapter: {}", gpu.info.name)],
-                    Work::Harness { workload, gpu: work } => vec![
+                    Work::Harness { workload, gpu: work, .. } => vec![
                         format!("{} title-like threads", workload.threads()),
                         format!("{} MB title RAM, {} MB texture VRAM", workload.ram_bytes() as u64 / MB, work.vram_bytes() / MB),
                         format!("adapter: {}", gpu.info.name),
@@ -249,6 +275,14 @@ fn main_loop(
             }
         }
         presenter.end_frame(frame, vsync)?;
+        if let (Some(token), Some(s)) = (shown, &mut screen) {
+            s.shown(token, &presenter);
+        }
+        if let Work::Harness { synthetic: Some(t), .. } = &work
+            && let Some(e) = t.failed()
+        {
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("synthetic title: {e}")));
+        }
         if state == State::Booting {
             state = State::Running;
             send(protocol::state(state));
@@ -282,6 +316,72 @@ fn main_loop(
 }
 
 /// Sleeps until `interval` after `start`, spinning the last millisecond for accuracy.
+/// The title's side of the screen: the frames it presented, the newest drawn each frame. The last
+/// few are held so their resources outlive the GPU work that reads them (the presenter has
+/// [`SLOTS`] frames in flight).
+struct Screen {
+    blit: Blit,
+    held: std::collections::VecDeque<ScreenFrame>,
+    /// Frames drawn and not yet reported flipped: their token and the presenter's fence value
+    /// for the frame that drew them.
+    drawn: std::collections::VecDeque<(u64, u64)>,
+    refresh: Option<f32>,
+}
+
+impl Screen {
+    fn new(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> windows::core::Result<Screen> {
+        Ok(Screen {
+            blit: Blit::new(device, xsemu_gpu::present::FORMAT)?,
+            held: std::collections::VecDeque::new(),
+            drawn: std::collections::VecDeque::new(),
+            refresh: None,
+        })
+    }
+
+    /// Waits up to a tenth of a second for the title's next frame, which paces this loop at the
+    /// title's rate; returns its token when one came. While it waits, it reports each drawn frame
+    /// flipped once the GPU has finished drawing it, so the title reuses a display resource only
+    /// after the presenter is done reading it.
+    fn take(&mut self, presenter: &Presenter) -> Option<u64> {
+        let refresh = presenter.refresh_hz();
+        if refresh != self.refresh && refresh.is_none_or(xsemu_gpu::xs::screen::set_refresh) {
+            self.refresh = refresh;
+        }
+        let until = Instant::now() + Duration::from_millis(100);
+        loop {
+            let done = presenter.completed();
+            while self.drawn.front().is_some_and(|(_, v)| *v <= done) {
+                let (token, _) = self.drawn.pop_front().unwrap_or_default();
+                xsemu_gpu::xs::screen::flipped(token);
+            }
+            if let Some(f) = xsemu_gpu::xs::screen::next(Duration::from_millis(2)) {
+                let token = f.token;
+                self.held.push_back(f);
+                while self.held.len() > SLOTS + 1 {
+                    self.held.pop_front();
+                }
+                return Some(token);
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+        }
+    }
+
+    fn draw(&mut self, presenter: &Presenter, frame: &Frame) -> windows::core::Result<()> {
+        if let Some(f) = self.held.back() {
+            f.wait_on(&presenter.gpu().queue)?;
+            self.blit.record(presenter.list(), f, frame.rtv, frame.width, frame.height);
+        }
+        Ok(())
+    }
+
+    /// The frame with `token` went to the screen in the presenter's latest submit.
+    fn shown(&mut self, token: u64, presenter: &Presenter) {
+        self.drawn.push_back((token, presenter.submitted()));
+    }
+}
+
 fn pace(start: Instant, interval: Duration) {
     let end = start + interval;
     loop {
