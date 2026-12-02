@@ -230,7 +230,7 @@ pub struct Global {
     pub internal: bool,
 }
 
-/// Function attributes with LLVM's attribute kind numbers.
+/// Function attributes with LLVM's attribute kind numbers, and DXIL's string attributes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Attr {
     NoDuplicate = 12,
@@ -238,6 +238,18 @@ pub enum Attr {
     NoUnwind = 18,
     ReadNone = 20,
     ReadOnly = 21,
+    /// `waveops-include-helper-lanes` (shader model 6.7): a pixel shader's wave operations count its helper lanes.
+    WaveOpsIncludeHelperLanes = 0x100,
+}
+
+impl Attr {
+    /// The attribute's name, for one written as a string.
+    pub fn string(self) -> Option<&'static str> {
+        match self {
+            Attr::WaveOpsIncludeHelperLanes => Some("waveops-include-helper-lanes"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

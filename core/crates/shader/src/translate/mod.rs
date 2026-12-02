@@ -23,6 +23,7 @@
 pub mod coverage;
 mod formats;
 mod memory;
+mod pixel;
 mod scalar;
 mod ssa;
 #[cfg(test)]
@@ -31,6 +32,7 @@ mod vector;
 
 use std::collections::HashMap;
 
+use crate::container::native::ExportFormat;
 use crate::container::{HwStage, NativeProgram, StageIo, Wave};
 use crate::dxil::entry::shape;
 use crate::dxil::{Attr, BinOp, BlockId, Builder, CastOp, Class, Const, Entry, Kind, Module, Pred, Resource, Type, TypeId, Value};
@@ -72,8 +74,10 @@ pub struct Translated {
     pub user_sgprs: u8,
 }
 
-/// The shader model the translator writes (6.6: dynamic resources and `WaveSize`).
+/// The shader model the translator writes (6.6: dynamic resources and `WaveSize`), and for pixel programs (6.7: wave
+/// operations that count helper lanes).
 const MODEL: u32 = 6;
+const PIXEL_MODEL: u32 = 7;
 
 pub fn translate(native: &NativeProgram) -> Result<Translated> {
     translate_with(native, &[], false)
@@ -98,27 +102,63 @@ pub fn translate_dumping_in_pairs(native: &NativeProgram, dump: &[Operand]) -> R
 }
 
 fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Result<Translated> {
-    let StageIo::Cs(io) = &native.io else { return Err(Refusal::Stage(native.stage)) };
-    let program = Program::build(&native.code, native.stage, native.wave).map_err(Refusal::Cfg)?;
-    let layout = if pairs && native.wave == Wave::W64 { Layout::Pairs } else { layout(&program) };
+    let code = native.code_with_exports(|_| ExportFormat::Abgr32);
+    let program = Program::build(&code, native.stage, native.wave).map_err(Refusal::Cfg)?;
+    let (layout, pixel, user_sgprs) = match &native.io {
+        StageIo::Cs(io) => {
+            let layout = if pairs && native.wave == Wave::W64 { Layout::Pairs } else { layout(&program) };
+            (layout, None, io.user_sgprs())
+        }
+        StageIo::Ps { .. } if !dump.is_empty() => return Err(Refusal::Form(Op::Exp, "a test dump")),
+        StageIo::Ps { input_addr, .. } => {
+            let layout = if native.wave == Wave::W64 { Layout::Lower } else { Layout::Wave32 };
+            let users = native.layout.iter().map(|p| u32::from(native.stage.user_sgpr(p.user_data)) + p.sgprs).max().unwrap_or(0);
+            (layout, Some(pixel::Pixel::new(&program, *input_addr)?), users.min(32) as u8)
+        }
+        _ => return Err(Refusal::Stage(native.stage)),
+    };
     let mut m = Module::new();
     let t = Types::new(&mut m);
-    let user_sgprs = io.user_sgprs();
     let (main, double_ext) = {
-        let b = m.define("main", t.void, &[], &[]);
+        let b = m.define("main", t.void, &[], if pixel.is_some() { pixel::MAIN } else { &[] });
         let mut cx = Ctx::new(b, t, &program, layout);
         cx.dump = dump.to_vec();
-        cx.threads = io.threads.iter().product();
-        cx.prologue(io)?;
+        match (&native.io, &pixel) {
+            (StageIo::Cs(io), _) => {
+                cx.threads = io.threads.iter().product();
+                cx.prologue(io)?;
+            }
+            (_, Some(p)) => {
+                cx.pixel_prologue(p);
+                cx.common_prologue(user_sgprs);
+                cx.end_prologue();
+            }
+            _ => return Err(Refusal::Stage(native.stage)),
+        }
+        cx.pixel = pixel.clone();
         for block in program.rpo() {
             cx.block(block as usize)?;
         }
         let double_ext = cx.double_ext;
         (cx.b.finish(), double_ext)
     };
-    let mut entry = Entry::new(Kind::Compute, MODEL);
-    entry.threads = [host_threads(layout, io.threads.iter().product()), 1, 1];
-    entry.wave_size = Some(32);
+    let mut entry = match &pixel {
+        Some(p) => {
+            let mut entry = Entry::new(Kind::Pixel, PIXEL_MODEL);
+            entry.inputs = p.inputs.clone();
+            entry.outputs = p.outputs.clone();
+            entry.pixel.depth_output = p.depth_output();
+            entry.dependencies = p.dependencies();
+            entry
+        }
+        None => {
+            let mut entry = Entry::new(Kind::Compute, MODEL);
+            let StageIo::Cs(io) = &native.io else { return Err(Refusal::Stage(native.stage)) };
+            entry.threads = [host_threads(layout, io.threads.iter().product()), 1, 1];
+            entry.wave_size = Some(32);
+            entry
+        }
+    };
     if user_sgprs > 0 {
         let mut cb = Resource::new(Class::Cbv, shape::CBUFFER, 0, 0, 1);
         cb.size = user_data_bytes(user_sgprs);
@@ -133,6 +173,10 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Resu
         entry.resources.push(Resource::new(Class::Uav, shape::RAW_BUFFER, DUMP_SPACE, 0, 1));
     }
     (entry.flags, entry.features) = flags(&m, &entry.resources, double_ext);
+    if entry.inputs.iter().any(|e| e.semantic == crate::dxil::entry::semantic::BARYCENTRICS) {
+        entry.flags |= 1 << 22;
+        entry.features |= 0x20000;
+    }
     entry.metadata(&mut m, main);
     Ok(Translated { container: crate::dxil::container::build(&m, &entry), user_sgprs })
 }
@@ -146,6 +190,8 @@ pub enum Layout {
     Halves,
     /// A 64-lane program as one host wave, each host thread running two console lanes.
     Pairs,
+    /// A 64-lane pixel program as one host wave holding its lower half; its upper half has no pixels.
+    Lower,
 }
 
 /// The layout a program runs in: halves when nothing reaches across its halves (the cheaper one, at one console lane
@@ -270,6 +316,8 @@ pub(crate) struct Ctx<'m, 'p> {
     memory: Option<memory::Memory>,
     /// The registers the test epilogue writes, and the console threads per group.
     dump: Vec<Operand>,
+    /// A pixel program's signatures and exports.
+    pixel: Option<pixel::Pixel>,
     threads: u32,
     /// The instruction being translated, for refusals.
     pub op: Op,
@@ -308,6 +356,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             deferred: None,
             memory: None,
             dump: Vec::new(),
+            pixel: None,
             threads: 0,
             op: Op::SNop,
             double_ext: false,
@@ -367,7 +416,24 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 self.set(VGPR + 256 * Slot::from(sub) + Slot::from(axis), ids[usize::from(axis)]);
             }
         }
-        let users = io.user_sgprs();
+        self.common_prologue(io.user_sgprs());
+        let (groups, info) = io.system_sgprs();
+        if info.is_some() {
+            return Err(Refusal::Form(Op::SNop, "the thread-group info SGPR"));
+        }
+        for (axis, sgpr) in groups.iter().enumerate() {
+            if let Some(s) = sgpr {
+                let axis = self.i32(axis as i64);
+                let id = self.op_call("dx.op.groupId.i32", 94, self.t.i32, &[self.t.i32], RN, &[axis]);
+                self.set(Slot::from(*s), id);
+            }
+        }
+        self.end_prologue();
+        Ok(())
+    }
+
+    /// The user SGPRs from `b0`, and the directory's views in a program that reads title memory.
+    fn common_prologue(&mut self, users: u8) {
         if users > 0 {
             let handle = self.cbuffer_handle(crate::binding::USER_DATA, user_data_bytes(users));
             self.user_data = Some(handle);
@@ -382,23 +448,14 @@ impl<'m, 'p> Ctx<'m, 'p> {
         if memory::uses_memory(self.program) {
             self.memory_prologue();
         }
-        let (groups, info) = io.system_sgprs();
-        if info.is_some() {
-            return Err(Refusal::Form(Op::SNop, "the thread-group info SGPR"));
-        }
-        for (axis, sgpr) in groups.iter().enumerate() {
-            if let Some(s) = sgpr {
-                let axis = self.i32(axis as i64);
-                let id = self.op_call("dx.op.groupId.i32", 94, self.t.i32, &[self.t.i32], RN, &[axis]);
-                self.set(Slot::from(*s), id);
-            }
-        }
+    }
+
+    fn end_prologue(&mut self) {
         let n = self.prologue_index();
         self.exit[n] = self.b.current();
         self.filled[n] = true;
         self.b.br(self.first[0]);
         self.seal_ready();
-        Ok(())
     }
 
     /// The test epilogue: each console thread's `dump` registers into `u0, space 100` (see [`translate_dumping`]).
@@ -491,6 +548,9 @@ impl<'m, 'p> Ctx<'m, 'p> {
             }
             Term::End => {
                 self.write_dump();
+                if let Some(p) = self.pixel.clone() {
+                    self.pixel_epilogue(&p);
+                }
                 self.b.ret(None)
             }
         }
@@ -531,6 +591,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 self.per_lane(|cx| memory::buffer(cx, inst.op, b))
             }
             Fields::Flat(f) if inst.op.format() == Format::Global => self.per_lane(|cx| memory::global(cx, inst.op, f)),
+            Fields::Exp(e) if self.pixel.is_some() => self.export(e),
             _ => Err(Refusal::Op(inst.op)),
         }
     }
@@ -621,7 +682,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
 
     /// The mask a branch or a VCCZ/EXECZ source tests for being empty: the whole console wave's in pairs.
     fn tested_mask(&mut self, slot: Slot) -> Value {
-        if self.layout != Layout::Pairs {
+        if !matches!(self.layout, Layout::Pairs | Layout::Lower) {
             return self.own_mask(slot);
         }
         let lo = self.get(slot);
@@ -641,6 +702,11 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 self.set(slot + 1, hi);
             }
             (Layout::Pairs, _) => self.set(slot + Slot::from(self.sub), ballot),
+            (Layout::Lower, _) => {
+                let zero = self.i32(0);
+                self.set(slot, ballot);
+                self.set(slot + 1, zero);
+            }
             _ => self.set(slot, ballot),
         }
     }

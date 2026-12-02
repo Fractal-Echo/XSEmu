@@ -22,7 +22,7 @@ impl Ctx<'_, '_> {
     }
 
     fn slot_type(&self, slot: Slot) -> crate::dxil::TypeId {
-        if slot == SCC { self.t.i1 } else { self.t.i32 }
+        if slot == SCC || slot == super::pixel::VALID { self.t.i1 } else { self.t.i32 }
     }
 
     fn read(&mut self, slot: Slot, block: usize) -> Value {

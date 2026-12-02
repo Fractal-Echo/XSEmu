@@ -86,6 +86,7 @@ fn system_value(e: &Element) -> u32 {
         semantic::DEPTH => 65,
         semantic::COVERAGE => 66,
         semantic::STENCIL_REF => 69,
+        semantic::BARYCENTRICS => 23,
         _ => 0,
     }
 }
@@ -131,7 +132,7 @@ fn signature(sig: &[Element], output: bool) -> Vec<u8> {
         // Outputs record the components never written, over the whole register.
         let rw = if output { !used & 0xF } else { used };
         let register = if e.start_row == UNALLOCATED { u32::MAX } else { e.start_row + r };
-        let mask = if e.start_row == UNALLOCATED { 1 } else { e.mask() };
+        let mask = e.mask();
         for word in [u32::from(e.stream), name as u32, e.indices[*r as usize], system_value(e), register_type(e.component).into(), register]
         {
             out.extend_from_slice(&word.to_le_bytes());
@@ -209,7 +210,7 @@ fn psv(entry: &Entry) -> Vec<u8> {
     let mut indices: Vec<u32> = Vec::new();
     let mut elements = Vec::new();
     for e in sigs.iter().flat_map(|s| s.iter()) {
-        let name = if e.semantic == semantic::ARBITRARY { strings.insert(&e.name) } else { 0 };
+        let name = if e.semantic == semantic::ARBITRARY || e.start_row == UNALLOCATED { strings.insert(&e.name) } else { 0 };
         let index = find_run(&indices, &e.indices).unwrap_or_else(|| {
             indices.extend_from_slice(&e.indices);
             indices.len() - e.indices.len()
@@ -219,8 +220,8 @@ fn psv(entry: &Entry) -> Vec<u8> {
         elements.extend_from_slice(&(index as u32).to_le_bytes());
         elements.extend_from_slice(&[
             e.rows() as u8,
-            if allocated { e.start_row as u8 } else { 0xFF },
-            e.cols | if allocated { e.start_col << 4 | 1 << 6 } else { 0x30 },
+            if allocated { e.start_row as u8 } else { 0 },
+            e.cols | if allocated { e.start_col << 4 | 1 << 6 } else { 0 },
             e.semantic,
             register_type(e.component),
             e.interp,

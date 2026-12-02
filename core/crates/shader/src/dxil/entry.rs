@@ -41,6 +41,7 @@ pub mod semantic {
     pub const TARGET: u8 = 16;
     pub const DEPTH: u8 = 17;
     pub const STENCIL_REF: u8 = 20;
+    pub const BARYCENTRICS: u8 = 28;
 }
 
 /// DXIL's component types.
@@ -64,7 +65,9 @@ pub mod interp {
     pub const LINEAR: u8 = 2;
     pub const LINEAR_CENTROID: u8 = 3;
     pub const LINEAR_NOPERSPECTIVE: u8 = 4;
+    pub const LINEAR_NOPERSPECTIVE_CENTROID: u8 = 5;
     pub const LINEAR_SAMPLE: u8 = 6;
+    pub const LINEAR_NOPERSPECTIVE_SAMPLE: u8 = 7;
 }
 
 /// The start row of an element with no register, such as `SV_Depth`.
