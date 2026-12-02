@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows::core::Interface;
 use xsemu_memory::Region;
+use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 use super::abi::Iface;
@@ -48,6 +49,7 @@ pub struct Chunks(Mutex<HashMap<u64, Weak<Chunk>>>);
 impl Chunks {
     /// The chunk holding `address`.
     pub fn open(&self, device: &ID3D12Device, address: u64) -> windows::core::Result<Arc<Chunk>> {
+        let _scope = owner_scope(Owner::TitleGraphics);
         let mut info = MEMORY_BASIC_INFORMATION::default();
         // SAFETY: a query of our own address space.
         let n = unsafe { VirtualQuery(Some(address as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
@@ -94,6 +96,10 @@ pub struct Resource {
     /// The description as the title gave it, console values and all.
     pub desc: D3D12_RESOURCE_DESC,
     pub address: u64,
+    /// Where the title's resource starts in `host`: a buffer placed at an address the host can't
+    /// place at (host buffers sit on 64 KiB) is the tail of a host buffer placed at the 64 KiB
+    /// boundary below it.
+    pub offset: u64,
     pub cpu_visible: bool,
     pub serial: u64,
     heap: D3D12_HEAP_PROPERTIES,
@@ -234,8 +240,13 @@ impl Resource {
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         if is_buffer(&desc) {
             let chunk = device.inner.chunks.open(gpu, address)?;
-            let host = placed(gpu, &chunk.heap, address - chunk.base, &host_desc, host_state)?;
-            return Ok(Self::make(device, host, desc, address, true, heap, D3D12_HEAP_FLAG_NONE, Backing::Title { _chunk: chunk }, None));
+            let into = address - chunk.base;
+            let offset = into % PAGE64K;
+            let wide = D3D12_RESOURCE_DESC { Width: host_desc.Width + offset, ..host_desc };
+            let host = placed(gpu, &chunk.heap, into - offset, &wide, host_state)?;
+            let mut r = Self::make(device, host, desc, address, true, heap, D3D12_HEAP_FLAG_NONE, Backing::Title { _chunk: chunk }, None);
+            r.offset = offset;
+            return Ok(r);
         }
         let mut r: Option<ID3D12Resource> = None;
         // SAFETY: valid descriptions and out pointer.
@@ -263,6 +274,7 @@ impl Resource {
             host,
             desc,
             address,
+            offset: 0,
             cpu_visible,
             serial: SERIAL.fetch_add(1, Ordering::Relaxed),
             heap,
@@ -288,6 +300,7 @@ impl Resource {
 
 /// Puts a new resource in the registry descriptors read; call once it has its final address.
 pub fn register(r: &ComPtr<Resource>) {
+    let _scope = owner_scope(Owner::TitleGraphics);
     LIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(r.inner.serial, r.as_raw() as usize);
 }
 

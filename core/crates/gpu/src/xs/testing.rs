@@ -241,6 +241,7 @@ mod resources {
 
     use super::*;
     use crate::xs::abi::{IID_DESCRIPTOR_HEAP, IID_RESOURCE};
+    use crate::xs::commands::Barrier;
     use crate::xs::states::STATE_PRESENT;
 
     const DIRECT: u32 = 0;
@@ -317,21 +318,20 @@ mod resources {
         wait_cpu(&f, 1);
     }
 
-    #[repr(C)]
-    struct Barrier {
-        kind: u32,
-        flags: u32,
-        resource: *mut c_void,
-        subresource: u64,
-        before: u32,
-        after: u32,
-    }
-
     fn transition(l: &Unknown, r: &Unknown, before: u32, after: u32) {
         let f: unsafe extern "system" fn(*mut c_void, u32, *const Barrier) -> u64 = call(l.as_raw(), "ResourceBarrier");
-        let b = Barrier { kind: 0, flags: 0x1_0000, resource: r.as_raw(), subresource: 0xffff_ffff, before, after };
+        let mut b = Barrier::transition(r.as_raw(), 0xffff_ffff, before, after);
+        b.flags = 0x1_0000;
         // SAFETY: ResourceBarrier's shape, with the console's flag the host has no use for.
         unsafe { f(l.as_raw(), 1, &b) };
+    }
+
+    #[test]
+    fn a_transition_barrier_has_the_pcs_layout() {
+        let b = Barrier::transition(std::ptr::null_mut(), 7, 0x4, 0x800);
+        // SAFETY: a plain 32-byte struct read as words.
+        let w: [u32; 8] = unsafe { std::mem::transmute(b) };
+        assert_eq!((w[4], w[5], w[6]), (7, 0x4, 0x800), "subresource at +16, before at +20, after at +24");
     }
 
     fn copy_buffer(l: &Unknown, dst: &Unknown, src: &Unknown, bytes: u64) {
