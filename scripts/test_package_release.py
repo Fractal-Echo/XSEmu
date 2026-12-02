@@ -81,6 +81,23 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertNotIn("core/", text)
         self.assertNotIn("XSEmuCore", text)
 
+    def test_notes_open_with_what_is_new_when_given(self):
+        changes = self.root / "v0.1.0-pre.2.md"
+        changes.write_text("## What's new\n\n- Something new.\n", encoding="utf-8")
+        notes = self.root / "notes.md"
+        build("0.1.0-pre.2", "v0.1.0-pre.2", self.dist, self.out, None, notes, changes)
+        text = notes.read_text()
+        self.assertIn("- Something new.", text)
+        self.assertLess(text.index("## What's new"), text.index("## Install"))
+        _, plain = self.run_build()
+        self.assertNotIn("What's new", plain.read_text())
+
+    def test_each_release_note_is_about_the_launcher_and_its_runners(self):
+        for page in sorted((Path(__file__).resolve().parent.parent / "docs" / "releases").glob("v*.md")):
+            text = page.read_text(encoding="utf-8")
+            self.assertTrue(text.startswith("## What's new"), page.name)
+            self.assertNotIn("XSEMU_EMULATOR", text, page.name)
+
     def test_vc_redist_is_included_when_given(self):
         redist = self.root / "vc_redist.x64.exe"
         redist.write_bytes(b"redist")
