@@ -1,0 +1,230 @@
+//! The F3 troubleshooting overlay (docs/core/ARCHITECTURE.md, section 2.1).
+//!
+//! Drawn by the Core into its own swap chain as the last pass before Present. Hidden, it costs one
+//! branch: [`Overlay::build`] returns `None` without touching egui. Shown, it builds the panels
+//! from the latest telemetry snapshot, tessellates them, and [`d3d12::Renderer`] draws them in one
+//! pass with one pipeline state.
+
+#[cfg(windows)]
+pub mod d3d12;
+mod graph;
+mod ui;
+
+use std::sync::Arc;
+use std::time::Instant;
+
+pub use egui;
+use xsemu_settings::{Apply, Def, Kind, Store};
+use xsemu_telemetry::frames::Frame;
+use xsemu_telemetry::sampler::Snapshot;
+
+pub const SETTINGS: &[Def] = &[Def {
+    id: "overlay.scale",
+    group: "Overlay",
+    label: "Overlay scale",
+    help: "Size of the overlay's text and panels.",
+    kind: Kind::Float { min: 0.75, max: 2.0, default: 1.0, unit: "x" },
+    apply: Apply::Live,
+}];
+
+/// Platform-neutral input, in physical pixels of the Core's window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Input {
+    PointerMoved { x: f32, y: f32 },
+    PointerLeft,
+    Button { primary: bool, down: bool },
+    Wheel { lines: f32 },
+    Key { key: egui::Key, down: bool },
+    Text(String),
+    FocusLost,
+}
+
+/// What the overlay shows beside the snapshot: the newest frames and costs only the present
+/// thread knows.
+#[derive(Clone, Debug, Default)]
+pub struct FrameInfo {
+    pub frames: Vec<Frame>,
+    pub gpu_frame_ms: f32,
+    pub overlay_gpu_ms: f32,
+    pub refresh_hz: Option<f32>,
+    pub vsync: bool,
+    pub tearing: bool,
+    /// Free-form lines from whoever hosts the overlay (the harness describes its workload here).
+    pub notes: Vec<String>,
+}
+
+/// One frame of overlay output for the renderer, which must consume `textures` (egui checks that
+/// texture deltas are never dropped unapplied).
+pub struct Output {
+    pub primitives: Vec<egui::ClippedPrimitive>,
+    pub textures: egui::TexturesDelta,
+    pub pixels_per_point: f32,
+}
+
+pub struct Overlay {
+    ctx: egui::Context,
+    store: Arc<Store>,
+    scale: xsemu_settings::Key<f64>,
+    visible: bool,
+    events: Vec<egui::Event>,
+    pointer: Option<egui::Pos2>,
+    started: Instant,
+    /// CPU time of the last build and tessellation.
+    pub build_ms: f32,
+}
+
+impl Overlay {
+    pub fn new(store: Arc<Store>) -> Result<Overlay, xsemu_settings::Error> {
+        let scale = store.key("overlay.scale")?;
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        Ok(Overlay { ctx, store, scale, visible: false, events: Vec::new(), pointer: None, started: Instant::now(), build_ms: 0.0 })
+    }
+
+    pub fn visible(&self) -> bool {
+        self.visible
+    }
+
+    pub fn set_visible(&mut self, on: bool) {
+        self.visible = on;
+        if !on {
+            self.events.clear();
+        }
+    }
+
+    pub fn toggle(&mut self) {
+        self.set_visible(!self.visible);
+    }
+
+    /// Whether the overlay wants the pointer: over a panel or dragging one. The title gets pointer
+    /// input otherwise.
+    pub fn wants_pointer(&self) -> bool {
+        self.visible && (self.ctx.egui_wants_pointer_input() || self.ctx.is_pointer_over_egui())
+    }
+
+    /// Whether a field of the overlay is being edited, so keys go to it and not the title.
+    pub fn wants_keyboard(&self) -> bool {
+        self.visible && self.ctx.egui_wants_keyboard_input()
+    }
+
+    pub fn input(&mut self, input: Input) {
+        if !self.visible {
+            return;
+        }
+        let ppp = self.pixels_per_point();
+        let event = match input {
+            Input::PointerMoved { x, y } => {
+                let p = egui::pos2(x / ppp, y / ppp);
+                self.pointer = Some(p);
+                egui::Event::PointerMoved(p)
+            }
+            Input::PointerLeft => {
+                self.pointer = None;
+                egui::Event::PointerGone
+            }
+            Input::Button { primary, down } => {
+                let Some(pos) = self.pointer else { return };
+                egui::Event::PointerButton {
+                    pos,
+                    button: if primary { egui::PointerButton::Primary } else { egui::PointerButton::Secondary },
+                    pressed: down,
+                    modifiers: egui::Modifiers::NONE,
+                }
+            }
+            Input::Wheel { lines } => egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, lines),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            },
+            Input::Key { key, down } => {
+                egui::Event::Key { key, physical_key: None, pressed: down, repeat: false, modifiers: egui::Modifiers::NONE }
+            }
+            Input::Text(t) => egui::Event::Text(t),
+            Input::FocusLost => egui::Event::WindowFocused(false),
+        };
+        self.events.push(event);
+    }
+
+    fn pixels_per_point(&self) -> f32 {
+        self.store.get(self.scale) as f32
+    }
+
+    /// Builds this frame's overlay, or returns `None` at once while hidden.
+    pub fn build(&mut self, width: u32, height: u32, snapshot: &Snapshot, info: &FrameInfo) -> Option<Output> {
+        if !self.visible {
+            return None;
+        }
+        let started = Instant::now();
+        let _scope = xsemu_telemetry::alloc::owner_scope(xsemu_telemetry::Owner::Overlay);
+        let ppp = self.pixels_per_point();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32 / ppp, height as f32 / ppp))),
+            time: Some(self.started.elapsed().as_secs_f64()),
+            focused: true,
+            events: std::mem::take(&mut self.events),
+            ..Default::default()
+        };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+        let store = self.store.clone();
+        let build_ms = self.build_ms;
+        let out = self.ctx.run_pass(raw, |ctx| ui::panels(ctx, &store, snapshot, info, build_ms));
+        let textures = out.textures_delta;
+        let primitives = self.ctx.tessellate(out.shapes, out.pixels_per_point);
+        self.build_ms = started.elapsed().as_secs_f32() * 1000.0;
+        Some(Output { primitives, textures, pixels_per_point: out.pixels_per_point })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xsemu_telemetry::frames::Frame;
+
+    fn store() -> Arc<Store> {
+        let mut defs = SETTINGS.to_vec();
+        defs.push(Def {
+            id: "gpu.raytracing",
+            group: "GPU",
+            label: "Ray tracing",
+            help: "",
+            kind: Kind::Bool { default: false },
+            apply: Apply::Restart,
+        });
+        Arc::new(Store::new(defs).unwrap())
+    }
+
+    fn info() -> FrameInfo {
+        FrameInfo {
+            frames: (0..240).map(|i| Frame { interval_ms: 16.0 + (i % 7) as f32, cpu_ms: 3.0, gpu_ms: 9.0 }).collect(),
+            gpu_frame_ms: 9.0,
+            notes: vec!["synthetic".into()],
+            ..FrameInfo::default()
+        }
+    }
+
+    #[test]
+    fn hidden_costs_nothing_and_shown_draws_panels() {
+        let mut o = Overlay::new(store()).unwrap();
+        assert!(o.build(1280, 720, &Snapshot::default(), &info()).is_none());
+        o.toggle();
+        let mut first = o.build(1280, 720, &Snapshot::default(), &info()).unwrap();
+        assert!(!first.textures.set.is_empty(), "the first frame uploads the font atlas");
+        first.textures.clear();
+        let mut second = o.build(1280, 720, &Snapshot::default(), &info()).unwrap();
+        second.textures.clear();
+        assert!(!second.primitives.is_empty(), "egui lays a new window out on its first pass and draws it from the second");
+    }
+
+    #[test]
+    fn input_is_dropped_while_hidden() {
+        let mut o = Overlay::new(store()).unwrap();
+        o.input(Input::PointerMoved { x: 10.0, y: 10.0 });
+        assert!(o.events.is_empty());
+        o.set_visible(true);
+        o.input(Input::PointerMoved { x: 10.0, y: 10.0 });
+        o.input(Input::Button { primary: true, down: true });
+        assert_eq!(o.events.len(), 2);
+    }
+}
