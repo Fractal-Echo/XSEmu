@@ -18,6 +18,7 @@
 mod binder;
 pub mod cpus;
 mod dlls;
+pub mod exe_tls;
 mod exports;
 #[cfg(windows)]
 pub mod files;

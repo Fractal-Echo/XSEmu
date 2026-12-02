@@ -27,7 +27,7 @@ pub use imports::{Import, Symbol, read as read_imports};
 pub use package::{Package, PackageError};
 pub use pe::{Dir, Error, Pe, Section};
 pub use reloc::RelocStats;
-pub use tls::Tls;
+pub use tls::{ArrayLoad, Tls, array_loads};
 
 /// Where an import goes. The kernel answers for each import of the title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -23,14 +23,20 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use std::ffi::c_void;
+
+use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{
-    GetProcessHeap, HEAP_ZERO_MEMORY, HeapAlloc, HeapFree, HeapSize, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect,
+    GetProcessHeap, HEAP_ZERO_MEMORY, HeapAlloc, HeapFree, HeapSize, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
 use windows::core::{s, w};
-use xsemu_loader::{Loaded, Tls};
+use xsemu_loader::{ArrayLoad, Loaded, Tls};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
+
+use crate::exe_tls;
 
 /// The first TLS index the kernel gives a title image.
 pub const FIRST_INDEX: u32 = 128;
@@ -121,12 +127,20 @@ pub fn assign_tls(images: &[Image]) -> std::io::Result<()> {
     LIVE.store(true, Ordering::Release);
     let mut blocks = blocks();
     let threads = threads();
-    for (base, tls) in images.iter().filter_map(|i| i.tls.as_ref().map(|t| (i.base, t))) {
+    for (image, tls) in images.iter().filter_map(|i| i.tls.as_ref().map(|t| (i, t))) {
         if blocks.len() as u32 == TITLE_SLOTS {
             return Err(std::io::Error::other(format!("more than {TITLE_SLOTS} title images with TLS")));
         }
+        let base = image.base;
         let index = FIRST_INDEX + blocks.len() as u32;
-        write_u32(base + u64::from(tls.index_rva), index)?;
+        // An executable's array loads now lead to its entry, so its own index variable is 0.
+        let written = if !image.dll && !tls.array_loads.is_empty() {
+            redirect(base, &tls.array_loads, index)?;
+            0
+        } else {
+            index
+        };
+        write_u32(base + u64::from(tls.index_rva), written)?;
         let block = Block {
             index,
             template: base + u64::from(tls.raw_data.start),
@@ -139,6 +153,72 @@ pub fn assign_tls(images: &[Image]) -> std::io::Result<()> {
         blocks.push(block);
     }
     Ok(())
+}
+
+/// Points an executable's TLS array loads at the entry for `index` ([`crate::exe_tls`]): its
+/// thunks go on a page of their own within a call's reach of every load, then each load becomes a
+/// call to its register's thunk. Runs before any of the image's code does.
+fn redirect(base: u64, loads: &[ArrayLoad], index: u32) -> std::io::Result<()> {
+    let code = exe_tls::thunks(index);
+    let last = base + u64::from(loads.iter().map(|l| l.rva).max().unwrap_or(0));
+    let thunks = thunk_page(base, last, &code)?;
+    let mut pages: Vec<u64> =
+        loads.iter().flat_map(|l| [base + u64::from(l.rva), base + u64::from(l.rva) + 8]).map(|a| a & !0xfff).collect();
+    pages.sort_unstable();
+    pages.dedup();
+    let mut old = Vec::with_capacity(pages.len());
+    // SAFETY: every page holds a load the loader found in the image's code, which nothing runs yet;
+    // each is made writable for the patch, and its protection put back.
+    unsafe {
+        for &page in &pages {
+            let mut was = PAGE_PROTECTION_FLAGS(0);
+            VirtualProtect(page as *const c_void, 0x1000, PAGE_EXECUTE_READWRITE, &mut was)?;
+            old.push(was);
+        }
+        for load in loads {
+            let site = (base + u64::from(load.rva)) as *mut u8;
+            let found = std::slice::from_raw_parts(site, ArrayLoad::LEN);
+            if found[0] != 0x65 || found[2] != 0x8b {
+                return Err(std::io::Error::other(format!("no TLS array load at +{:#x}", load.rva)));
+            }
+            let thunk = thunks + load.reg as u64 * exe_tls::THUNK_SIZE as u64;
+            let call = exe_tls::call(site as u64, thunk).ok_or_else(|| std::io::Error::other("TLS thunks out of a call's reach"))?;
+            std::ptr::copy_nonoverlapping(call.as_ptr(), site, call.len());
+        }
+        for (&page, &was) in pages.iter().zip(&old) {
+            let mut unused = PAGE_PROTECTION_FLAGS(0);
+            VirtualProtect(page as *const c_void, 0x1000, was, &mut unused)?;
+        }
+        FlushInstructionCache(GetCurrentProcess(), Some(base as *const c_void), (last + 0x1000 - base) as usize)?;
+    }
+    Ok(())
+}
+
+/// A page with `code` on it, executable, within a call's reach of `first` and `last`: below the
+/// image first, then above it. It stays for the life of the process.
+fn thunk_page(first: u64, last: u64, code: &[u8]) -> std::io::Result<u64> {
+    const STEP: u64 = 0x1_0000;
+    let below = (1..=0x4000u64).filter_map(|k| (first & !(STEP - 1)).checked_sub(k * STEP));
+    let above = (1..=0x4000u64).map(|k| ((last + ArrayLoad::LEN as u64) & !(STEP - 1)) + k * STEP);
+    for at in below.chain(above) {
+        if exe_tls::call(first, at).is_none() || exe_tls::call(last, at + code.len() as u64).is_none() {
+            continue;
+        }
+        // SAFETY: asks for fresh memory at `at`, which fails if anything is there.
+        let page = unsafe { VirtualAlloc(Some(at as *const c_void), code.len(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        if page.is_null() {
+            continue;
+        }
+        // SAFETY: the page was just committed with room for `code`; it is made executable once written.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast::<u8>(), code.len());
+            let mut was = PAGE_PROTECTION_FLAGS(0);
+            VirtualProtect(page, code.len(), PAGE_EXECUTE_READ, &mut was)?;
+        }
+        std::mem::forget(charge(Owner::TitleImage, Domain::Ram, 0x1000));
+        return Ok(page as u64);
+    }
+    Err(std::io::Error::other("no free page within a call's reach of the executable"))
 }
 
 /// Writes `value` into a mapped image, whatever the page's protection.
@@ -504,6 +584,26 @@ fn hook() {
 mod tests {
     use super::*;
     use crate::{Binder, Exports, Name, Route, TitleDlls};
+
+    #[test]
+    fn an_executables_array_load_becomes_a_call_that_lands_on_its_index() {
+        // A function as an executable's compiler writes it: the TLS array, then return it.
+        let mut code = vec![0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0, 0, 0, 0xc3];
+        code.resize(0x1000, 0xcc);
+        // SAFETY: fresh memory for the function, written and then patched before it runs.
+        let at = unsafe { VirtualAlloc(None, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) } as u64;
+        assert_ne!(at, 0);
+        // SAFETY: the page was just committed with room for `code`.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
+        let loads = xsemu_loader::array_loads(&code, 0);
+        assert_eq!(loads.len(), 1);
+        redirect(at, &loads, FIRST_INDEX + 5).unwrap();
+        // SAFETY: the patched function: no arguments, the array entry's address in rax.
+        let f: extern "system" fn() -> u64 = unsafe { std::mem::transmute(at as usize) };
+        // SAFETY: the calling thread's own TEB.
+        let array = unsafe { *teb().add(TEB_TLS_ARRAY).cast::<u64>() };
+        assert_eq!(f(), array + u64::from(FIRST_INDEX + 5) * 8, "the executable's entry 0 is the kernel's index");
+    }
 
     #[test]
     fn a_shipped_dll_gets_its_tls_and_its_start_up_calls() {
