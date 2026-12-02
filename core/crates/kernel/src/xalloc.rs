@@ -221,6 +221,8 @@ pub struct XFlags {
     pub graphics: bool,
     pub tool: bool,
     pub mappable: bool,
+    /// `XMEM_2MB_ALIGN`: the base is 2 MiB aligned.
+    pub align_2mb: bool,
     /// The highest address the memory may end at, from a 32-bit or narrower address request.
     pub highest: Option<u64>,
     /// The 24-bit tag.
@@ -246,6 +248,7 @@ impl XFlags {
             graphics: raw & 0x2 != 0,
             tool: raw & XMEM_TOOL != 0,
             mappable: raw & XMEM_MAPPABLE != 0,
+            align_2mb: raw & XMEM_2MB_ALIGN != 0,
             highest,
             tag: (raw >> 40) as u32,
         })

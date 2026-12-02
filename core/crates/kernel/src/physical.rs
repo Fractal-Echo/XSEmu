@@ -17,7 +17,8 @@ use std::sync::Mutex;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
-    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, PAGE_READWRITE, SEC_COMMIT, UnmapViewOfFile2, VIRTUAL_FREE_TYPE, VirtualFree, VirtualQuery,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, PAGE_EXECUTE_READWRITE, SEC_COMMIT, UnmapViewOfFile2, VIRTUAL_FREE_TYPE, VirtualFree,
+    VirtualQuery,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::PCWSTR;
@@ -70,9 +71,10 @@ impl Physical {
     fn new_chunk(&mut self) -> Result<u64, u32> {
         let index = (0..).find(|i| !self.chunks.contains_key(i)).unwrap_or(0);
         // SAFETY: a pagefile-backed section of one cluster, committed at once, closed when its
-        // pages are all freed (views keep it alive until they go).
+        // pages are all freed (views keep it alive until they go). It allows every protection a
+        // view may ask, executable ones too; each view has its own.
         let section = unsafe {
-            CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT, 0, (CLUSTER * PAGE) as u32, PCWSTR::null())
+            CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_EXECUTE_READWRITE | SEC_COMMIT, 0, (CLUSTER * PAGE) as u32, PCWSTR::null())
         }
         .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
         let chunk = Chunk { section: section.0 as usize, used: 0, _charge: charge(Owner::TitleHeap, Domain::Ram, CLUSTER * PAGE) };
@@ -188,12 +190,19 @@ impl Physical {
         Ok(())
     }
 
-    /// Unmaps every view in [base, base + len).
-    fn unmap_range(&mut self, base: u64, len: u64) {
-        let inside: Vec<u64> = self.views.range(base..base + len).map(|(&a, _)| a).collect();
-        for at in inside {
+    /// Unmaps every view in [base, base + len), or none if one only partly is: a view is one
+    /// page, unmapped whole.
+    fn unmap_range(&mut self, base: u64, len: u64) -> Result<(), u32> {
+        let end = base.checked_add(len).ok_or(ERROR_INVALID_PARAMETER)?;
+        let touched: Vec<(u64, u64)> =
+            self.views.range(..end).map(|(&a, v)| (a, a + v.pages * PAGE)).filter(|&(_, view_end)| view_end > base).collect();
+        if touched.iter().any(|&(a, view_end)| a < base || view_end > end) {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        for (at, _) in touched {
             let _ = self.unmap(at);
         }
+        Ok(())
     }
 }
 
@@ -216,7 +225,7 @@ pub fn map(at: u64, page: Option<u64>, pages: u64, protect: u32, cache: u32) -> 
 
 /// Unmaps every view in a mappable reservation, then releases its placeholders, every piece.
 pub fn release(base: u64, len: u64) -> bool {
-    physical().unmap_range(base, len);
+    let _ = physical().unmap_range(base, len);
     let mut at = base;
     let mut all = true;
     while at < base + len {
@@ -232,7 +241,8 @@ pub fn release(base: u64, len: u64) -> bool {
     all
 }
 
-/// Unmaps the views in [base, base + len), as a decommit of mapped memory does.
-pub fn unmap_range(base: u64, len: u64) {
-    physical().unmap_range(base, len);
+/// Unmaps the views in [base, base + len), as a decommit of mapped memory does; none if a view
+/// is only partly in it.
+pub fn unmap_range(base: u64, len: u64) -> Result<(), u32> {
+    physical().unmap_range(base, len)
 }
