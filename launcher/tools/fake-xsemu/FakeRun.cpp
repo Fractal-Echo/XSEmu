@@ -6,12 +6,16 @@
 #include <QDir>
 #include <QFile>
 #include <QGuiApplication>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRandomGenerator>
 #include <QWindow>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <optional>
 
 #ifdef FAKE_XSEMU_XCB
 #include <xcb/xcb.h>
@@ -57,6 +61,72 @@ bool hasManifest(const QString& folder)
             return true;
     }
     return false;
+}
+
+// The settings the fake Core declares in the "settings" scenario (protocol v2).
+const QJsonArray& settingsSchema()
+{
+    static const QJsonArray schema = QJsonDocument::fromJson(R"j([
+        {"id":"present.vsync","group":"Present","label":"Vsync","help":"Wait for the display's refresh.","apply":"live","default":true,"type":"bool"},
+        {"id":"present.frame_cap","group":"Present","label":"Frame cap","help":"0: no cap.","apply":"live","default":0,"type":"int","min":0,"max":360,"unit":"fps"},
+        {"id":"overlay.corner","group":"Overlay","label":"Corner","help":"Where the overlay sits.","apply":"live","default":"left","type":"choice","options":["left","right"]}
+    ])j").array();
+    return schema;
+}
+
+std::optional<QJsonObject> settingDef(const QString& id)
+{
+    for (const QJsonValue& d : settingsSchema()) {
+        if (d.toObject().value(QStringLiteral("id")).toString() == id)
+            return d.toObject();
+    }
+    return std::nullopt;
+}
+
+// What core/crates/settings applies: a number clamped into range, a choice by its option's name.
+std::optional<QJsonValue> acceptSetting(const QJsonObject& def, const QJsonValue& v)
+{
+    const QString type = def.value(QStringLiteral("type")).toString();
+    const double min = def.value(QStringLiteral("min")).toDouble();
+    const double max = def.value(QStringLiteral("max")).toDouble();
+    if (type == QLatin1String("bool") && v.isBool())
+        return v;
+    if (type == QLatin1String("int") && v.isDouble())
+        return QJsonValue(static_cast<qint64>(std::clamp(std::round(v.toDouble()), min, max)));
+    if (type == QLatin1String("float") && v.isDouble())
+        return QJsonValue(std::clamp(v.toDouble(), min, max));
+    if (type == QLatin1String("choice") && v.isString() && def.value(QStringLiteral("options")).toArray().contains(v))
+        return v;
+    return std::nullopt;
+}
+
+// The subset of TOML a launcher's settings file uses: "group.name" = value, or [group] then name = value.
+QList<QPair<QString, QJsonValue>> readSettingsFile(const QString& path)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly))
+        return {};
+    QList<QPair<QString, QJsonValue>> out;
+    QString group;
+    for (QString line : QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'))) {
+        line = line.trimmed();
+        if (line.isEmpty() || line.startsWith(QLatin1Char('#')))
+            continue;
+        if (line.startsWith(QLatin1Char('['))) {
+            group = line.mid(1, line.indexOf(QLatin1Char(']')) - 1).trimmed();
+            continue;
+        }
+        const qsizetype eq = line.indexOf(QLatin1Char('='));
+        if (eq < 0)
+            continue;
+        QString key = line.left(eq).trimmed();
+        if (key.startsWith(QLatin1Char('"')) && key.endsWith(QLatin1Char('"')))
+            key = key.mid(1, key.size() - 2);
+        const QJsonDocument value = QJsonDocument::fromJson("[" + line.mid(eq + 1).trimmed().toUtf8() + "]");
+        if (value.isArray() && value.array().size() == 1)
+            out << qMakePair(group.isEmpty() ? key : group + QLatin1Char('.') + key, value.array().first());
+    }
+    return out;
 }
 
 }
@@ -125,7 +195,7 @@ void FakeRun::start()
             std::fprintf(stderr, "fake-xsemu: could not connect to control pipe %s\n", qPrintable(m_o.pipe));
     }
     QJsonObject hello{{QStringLiteral("ev"), QStringLiteral("hello")},
-                      {QStringLiteral("proto"), 1},
+                      {QStringLiteral("proto"), speaksSettings() ? 2 : 1},
                       {QStringLiteral("pid"), QCoreApplication::applicationPid()},
                       {QStringLiteral("version"), QStringLiteral("0.0.0-fake")}};
     if (m_o.scenario == QLatin1String("files_missing") || !hasManifest(m_o.folder)) {
@@ -143,6 +213,16 @@ void FakeRun::start()
         hello.insert(QStringLiteral("hwnd"), QString::number(static_cast<qulonglong>(m_scene->winId()), 16));
     send(hello);
     sendState("booting");
+    if (speaksSettings()) {
+        for (const QJsonValue& d : settingsSchema())
+            m_settingValues.insert(d.toObject().value(QStringLiteral("id")).toString(), d.toObject().value(QStringLiteral("default")));
+        for (const auto& [id, value] : readSettingsFile(m_o.settingsFile)) {
+            const std::optional<QJsonObject> def = settingDef(id);
+            if (const std::optional<QJsonValue> v = def ? acceptSetting(*def, value) : std::nullopt)
+                m_settingValues.insert(id, *v);
+        }
+        sendSettings();
+    }
     m_stats.start();
     const int bootMs = m_o.scenario == QLatin1String("slow_boot") ? 8000 : 1500;
     QTimer::singleShot(bootMs, this, &FakeRun::enterRunning);
@@ -159,7 +239,10 @@ void FakeRun::enterRunning()
         return;
     m_scene->setBooting(false);
     sendState("running");
-    if (m_o.scenario == QLatin1String("crash")) {
+    if (speaksSettings()) {
+        // the player turns vsync off in the F3 overlay
+        setSetting(QStringLiteral("present.vsync"), false, "overlay");
+    } else if (m_o.scenario == QLatin1String("crash")) {
         QTimer::singleShot(3000, this, [this] {
             send({{QStringLiteral("ev"), QStringLiteral("exit")}, {QStringLiteral("code"), -1073741819},
                   {QStringLiteral("reason"), QStringLiteral("crash")},
@@ -213,7 +296,37 @@ void FakeRun::onCommand(const QByteArray& line)
         m_scene->setOverlay(m_overlay);
     } else if (cmd == QLatin1String("focus")) {
         m_scene->requestActivate();
+    } else if (cmd == QLatin1String("settings") && speaksSettings()) {
+        sendSettings();
+    } else if (cmd == QLatin1String("set") && speaksSettings()) {
+        setSetting(o.value(QStringLiteral("id")).toString(), o.value(QStringLiteral("value")), "launcher");
     }
+}
+
+bool FakeRun::speaksSettings() const
+{
+    return m_o.scenario == QLatin1String("settings");
+}
+
+void FakeRun::sendSettings()
+{
+    send({{QStringLiteral("ev"), QStringLiteral("settings")}, {QStringLiteral("schema"), settingsSchema()}, {QStringLiteral("values"), m_settingValues}});
+}
+
+void FakeRun::setSetting(const QString& id, const QJsonValue& value, const char* source)
+{
+    const std::optional<QJsonObject> def = settingDef(id);
+    const std::optional<QJsonValue> applied = def ? acceptSetting(*def, value) : std::nullopt;
+    if (!applied) {
+        send({{QStringLiteral("ev"), QStringLiteral("setting_error")}, {QStringLiteral("id"), id},
+              {QStringLiteral("message"), def ? QStringLiteral("wrong value type for setting %1").arg(id) : QStringLiteral("no setting is called %1").arg(id)}});
+        return;
+    }
+    // like the Core, only a change is echoed
+    if (m_settingValues.value(id) == *applied)
+        return;
+    m_settingValues.insert(id, *applied);
+    send({{QStringLiteral("ev"), QStringLiteral("setting")}, {QStringLiteral("id"), id}, {QStringLiteral("value"), *applied}, {QStringLiteral("source"), QLatin1String(source)}});
 }
 
 void FakeRun::exitWith(const char* reason, int code, const QString& message)

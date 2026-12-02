@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QElapsedTimer>
+#include <QJsonObject>
 #include <QLocalSocket>
 #include <QObject>
 #include <QPointer>
@@ -17,7 +18,8 @@ public:
         QString folder;
         QString pipe;
         quintptr hostHwnd = 0;
-        QString scenario; // ok, crash, device_removed, files_missing, slow_boot
+        QString settingsFile; // run --settings <file.toml>
+        QString scenario;     // ok, crash, device_removed, files_missing, slow_boot, settings
     };
 
     explicit FakeRun(Options o, QObject* parent = nullptr);
@@ -31,6 +33,9 @@ private:
     void sendStats();
     void exitWith(const char* reason, int code, const QString& message);
     void followHost();
+    bool speaksSettings() const;
+    void sendSettings();
+    void setSetting(const QString& id, const QJsonValue& value, const char* source);
 
     Options m_o;
     QLocalSocket m_socket;
@@ -43,4 +48,5 @@ private:
     bool m_overlay = false;
     QElapsedTimer m_clock;
     qint64 m_pipelines = 0;
+    QJsonObject m_settingValues;
 };

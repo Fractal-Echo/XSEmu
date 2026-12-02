@@ -1,8 +1,9 @@
 // fake-xsemu: the XSEmu.exe command line of docs/launcher-protocol.md for launcher development.
-//   fake-xsemu run [--host-hwnd <hex>] [--control-pipe <name>] <game folder> [-- args]
+//   fake-xsemu run [--host-hwnd <hex>] [--control-pipe <name>] [--settings <file.toml>] <game folder> [-- args]
 //   fake-xsemu warm-up [--full] [--progress-json]
-// FAKE_XSEMU_SCENARIO = ok | crash | device_removed | files_missing | slow_boot | warmup_fail |
+// FAKE_XSEMU_SCENARIO = ok | crash | device_removed | files_missing | slow_boot | settings | warmup_fail |
 //                       warmup_partial | warmup_ram_floor | warmup_refuse
+//   settings: protocol v2, a small settings schema that --settings seeds, set/settings answered
 // FAKE_XSEMU_VERSION_DELAY_MS = how long --version takes to answer (default 0)
 // FAKE_XSEMU_ENV_DUMP = a folder: run and warm-up write their XCL_* environment, sorted, to <folder>/<run|warm-up>.env
 #include "FakeRun.h"
@@ -24,7 +25,7 @@
 
 static int usage(FILE* to = stderr)
 {
-    std::fprintf(to, "usage: fake-xsemu run [--host-hwnd <hex>] [--control-pipe <name>] <game folder> [-- args]\n"
+    std::fprintf(to, "usage: fake-xsemu run [--host-hwnd <hex>] [--control-pipe <name>] [--settings <file.toml>] <game folder> [-- args]\n"
                      "       fake-xsemu warm-up [--full] [--progress-json]\n");
     return to == stderr ? 2 : 0;
 }
@@ -81,6 +82,8 @@ int main(int argc, char** argv)
             o.hostHwnd = static_cast<quintptr>(hex.toULongLong(nullptr, 16));
         } else if (a == QLatin1String("--control-pipe") && i + 1 < args.size()) {
             o.pipe = args[++i];
+        } else if (a == QLatin1String("--settings") && i + 1 < args.size()) {
+            o.settingsFile = args[++i];
         } else {
             break;
         }

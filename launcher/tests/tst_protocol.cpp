@@ -12,6 +12,7 @@ class TestProtocol : public QObject {
     Q_OBJECT
 private slots:
     void everyExampleInTheDocParses();
+    void everyCommandIsInTheDoc();
     void hello();
     void stateAndStats();
     void statsLeavesOutWhatIsMissing();
@@ -19,31 +20,49 @@ private slots:
     void warmupLines();
     void invalidAndUnknown();
     void commands();
+    void settings();
+    void settingChangesAndErrors();
 };
 
-static QList<QByteArray> docExamples()
+static QString protocolDoc()
 {
     QFile f(QStringLiteral(XSEMU_PROTOCOL_DOC));
-    if (!f.open(QIODevice::ReadOnly))
-        return {};
-    const QString doc = QString::fromUtf8(f.readAll());
+    return f.open(QIODevice::ReadOnly | QIODevice::Text) ? QString::fromUtf8(f.readAll()) : QString();
+}
+
+// inline `{"ev":...}` examples, and the lines of the json blocks
+static QList<QByteArray> docExamples()
+{
+    const QString doc = protocolDoc();
     QList<QByteArray> out;
-    static const QRegularExpression re(QStringLiteral("`(\\{\"ev\":[^`]*\\})`"));
-    auto it = re.globalMatch(doc);
-    while (it.hasNext())
-        out << it.next().captured(1).toUtf8();
+    static const QRegularExpression inlineRe(QStringLiteral("`(\\{\"ev\":[^`]*\\})`"));
+    static const QRegularExpression blockRe(QStringLiteral("^(\\{\"ev\":.*\\})$"), QRegularExpression::MultilineOption);
+    for (const QRegularExpression* re : {&inlineRe, &blockRe}) {
+        auto it = re->globalMatch(doc);
+        while (it.hasNext())
+            out << it.next().captured(1).toUtf8();
+    }
     return out;
 }
 
 void TestProtocol::everyExampleInTheDocParses()
 {
     const QList<QByteArray> lines = docExamples();
-    QVERIFY2(lines.size() >= 9, qPrintable(QStringLiteral("found %1 examples").arg(lines.size())));
+    QVERIFY2(lines.size() >= 12, qPrintable(QStringLiteral("found %1 examples").arg(lines.size())));
     for (const QByteArray& l : lines) {
         const Event e = parse(l);
         QVERIFY2(!std::holds_alternative<Invalid>(e), l.constData());
         QVERIFY2(!std::holds_alternative<Unknown>(e), l.constData());
     }
+}
+
+void TestProtocol::everyCommandIsInTheDoc()
+{
+    const QString doc = protocolDoc();
+    QVERIFY(!doc.isEmpty());
+    for (const QByteArray& c : {Command::pause(), Command::resume(), Command::stop(), Command::focus(), Command::cancel(), Command::overlay(true),
+                                Command::set(QStringLiteral("present.frame_cap"), 60), Command::settings()})
+        QVERIFY2(doc.contains(QString::fromUtf8(c.trimmed())), c.constData());
 }
 
 void TestProtocol::hello()
@@ -58,6 +77,7 @@ void TestProtocol::hello()
     QCOMPARE(h->hwnd, QStringLiteral("1a2b3c"));
     const Event noHwnd = parse(R"j({"ev":"hello","proto":1,"pid":1})j");
     QVERIFY(std::get<Hello>(noHwnd).hwnd.isEmpty());
+    QCOMPARE(std::get<Hello>(parse(R"j({"ev":"hello","proto":2,"pid":1})j")).proto, 2);
 }
 
 void TestProtocol::stateAndStats()
@@ -151,6 +171,71 @@ void TestProtocol::commands()
     QCOMPARE(Command::cancel(), QByteArray(R"j({"cmd":"cancel"})j" "\n"));
     QCOMPARE(Command::overlay(true), QByteArray(R"j({"cmd":"overlay","on":true})j" "\n"));
     QCOMPARE(Command::overlay(false), QByteArray(R"j({"cmd":"overlay","on":false})j" "\n"));
+}
+
+void TestProtocol::settings()
+{
+    const Settings s = std::get<Settings>(parse(
+        R"j({"ev":"settings","schema":[{"id":"present.vsync","group":"Present","label":"Vsync","help":"h","apply":"live","default":true,"type":"bool"},)j"
+        R"j({"id":"present.frame_cap","group":"Present","label":"Frame cap","help":"","apply":"live","default":0,"type":"int","min":0,"max":360,"unit":"fps"},)j"
+        R"j({"id":"overlay.scale","group":"Overlay","label":"Scale","help":"","apply":"restart","default":1.0,"type":"float","min":0.5,"max":2.0,"unit":"x"},)j"
+        R"j({"id":"overlay.corner","group":"Overlay","label":"Corner","help":"","apply":"live","default":"left","type":"choice","options":["left","right"]},)j"
+        R"j({"id":"future.thing","type":"vector"}, 7],)j"
+        R"j("values":{"present.vsync":false,"present.frame_cap":60,"overlay.scale":1.5,"overlay.corner":"right"}})j"));
+    QCOMPARE(s.schema.size(), 5);
+    const SettingDef& vsync = s.schema[0];
+    QCOMPARE(vsync.id, QStringLiteral("present.vsync"));
+    QCOMPARE(vsync.group, QStringLiteral("Present"));
+    QCOMPARE(vsync.label, QStringLiteral("Vsync"));
+    QCOMPARE(vsync.help, QStringLiteral("h"));
+    QCOMPARE_ENUM(vsync.type, SettingType::Bool);
+    QCOMPARE_ENUM(vsync.apply, SettingApply::Live);
+    QCOMPARE(vsync.defaultValue, QJsonValue(true));
+    QVERIFY(!vsync.min.has_value());
+    const SettingDef& cap = s.schema[1];
+    QCOMPARE_ENUM(cap.type, SettingType::Int);
+    QCOMPARE(*cap.min, 0.0);
+    QCOMPARE(*cap.max, 360.0);
+    QCOMPARE(cap.unit, QStringLiteral("fps"));
+    QCOMPARE(cap.defaultValue.toInt(), 0);
+    const SettingDef& scale = s.schema[2];
+    QCOMPARE_ENUM(scale.type, SettingType::Float);
+    QCOMPARE_ENUM(scale.apply, SettingApply::Restart);
+    QCOMPARE(*scale.min, 0.5);
+    const SettingDef& corner = s.schema[3];
+    QCOMPARE_ENUM(corner.type, SettingType::Choice);
+    QCOMPARE(corner.options, (QStringList{QStringLiteral("left"), QStringLiteral("right")}));
+    QCOMPARE(corner.defaultValue, QJsonValue(QStringLiteral("left")));
+    // a type this launcher does not know yet is kept, with its name; a schema entry that is no object is skipped
+    QCOMPARE_ENUM(s.schema[4].type, SettingType::Unknown);
+    QCOMPARE(s.schema[4].rawType, QStringLiteral("vector"));
+    QCOMPARE_ENUM(s.schema[4].apply, SettingApply::Unknown);
+    QCOMPARE(s.values.size(), 4);
+    QCOMPARE(s.values.value(QStringLiteral("present.frame_cap")).toInt(), 60);
+    QCOMPARE(s.values.value(QStringLiteral("overlay.corner")).toString(), QStringLiteral("right"));
+
+    const Settings empty = std::get<Settings>(parse(R"j({"ev":"settings"})j"));
+    QVERIFY(empty.schema.isEmpty());
+    QVERIFY(empty.values.isEmpty());
+}
+
+void TestProtocol::settingChangesAndErrors()
+{
+    const Setting s = std::get<Setting>(parse(R"j({"ev":"setting","id":"present.frame_cap","value":60,"source":"overlay"})j"));
+    QCOMPARE(s.id, QStringLiteral("present.frame_cap"));
+    QCOMPARE(s.value, QJsonValue(60));
+    QCOMPARE(s.source, QStringLiteral("overlay"));
+    QCOMPARE(std::get<Setting>(parse(R"j({"ev":"setting","id":"overlay.corner","value":"right","source":"launcher"})j")).value, QJsonValue(QStringLiteral("right")));
+    QCOMPARE(std::get<Setting>(parse(R"j({"ev":"setting","id":"present.vsync","value":false,"source":"launcher"})j")).value, QJsonValue(false));
+    const SettingError e = std::get<SettingError>(parse(R"j({"ev":"setting_error","id":"present.nope","message":"no setting is called present.nope"})j"));
+    QCOMPARE(e.id, QStringLiteral("present.nope"));
+    QCOMPARE(e.message, QStringLiteral("no setting is called present.nope"));
+
+    QCOMPARE(Command::set(QStringLiteral("present.frame_cap"), 60), QByteArray(R"j({"cmd":"set","id":"present.frame_cap","value":60})j" "\n"));
+    QCOMPARE(Command::set(QStringLiteral("present.vsync"), false), QByteArray(R"j({"cmd":"set","id":"present.vsync","value":false})j" "\n"));
+    QCOMPARE(Command::set(QStringLiteral("overlay.scale"), 1.5), QByteArray(R"j({"cmd":"set","id":"overlay.scale","value":1.5})j" "\n"));
+    QCOMPARE(Command::set(QStringLiteral("overlay.corner"), QStringLiteral("right")), QByteArray(R"j({"cmd":"set","id":"overlay.corner","value":"right"})j" "\n"));
+    QCOMPARE(Command::settings(), QByteArray(R"j({"cmd":"settings"})j" "\n"));
 }
 
 QTEST_GUILESS_MAIN(TestProtocol)
