@@ -1,0 +1,46 @@
+# The new XSEmu Core (core/): tests and clippy on Linux (the platform-neutral logic), clippy for
+# the Windows target from Linux, and a build plus tests on Windows.
+name: core
+
+on:
+  pull_request:
+    paths: ["core/**", ".github/workflows/core.yml"]
+  push:
+    branches: [main]
+    paths: ["core/**", ".github/workflows/core.yml"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: core
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: x86_64-pc-windows-msvc
+      - run: cargo fmt --all --check
+      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p xsemu-core
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xsemu-core-windows
+          path: core/target/release/xsemu-core.exe
+          if-no-files-found: error

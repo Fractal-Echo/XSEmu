@@ -1,0 +1,142 @@
+//! A small PE32+ image built byte by byte for the tests: four sections, two imported modules (by
+//! name and by ordinal), one delay-loaded module, a TLS directory with one callback, and the
+//! relocations for every absolute address in it.
+
+pub const BASE: u64 = 0x1_4000_0000;
+const HEADERS: u32 = 0x400;
+const SIZE_OF_IMAGE: u32 = 0x5000;
+
+pub struct Builder {
+    relocs: bool,
+}
+
+struct Image {
+    file: Vec<u8>,
+}
+
+impl Image {
+    fn u16(&mut self, at: u32, v: u16) {
+        self.file[at as usize..at as usize + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    fn u32(&mut self, at: u32, v: u32) {
+        self.file[at as usize..at as usize + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, at: u32, v: u64) {
+        self.file[at as usize..at as usize + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    fn bytes(&mut self, at: u32, v: &[u8]) {
+        self.file[at as usize..at as usize + v.len()].copy_from_slice(v);
+    }
+}
+
+/// (name, RVA, file offset, raw size, characteristics)
+const SECTIONS: [(&str, u32, u32, u32, u32); 4] = [
+    (".text", 0x1000, 0x400, 0x200, 0x6000_0020),
+    (".data", 0x2000, 0x600, 0x200, 0xc000_0040),
+    (".rdata", 0x3000, 0x800, 0x400, 0x4000_0040),
+    (".reloc", 0x4000, 0xc00, 0x200, 0x4200_0040),
+];
+
+impl Builder {
+    pub fn sample() -> Builder {
+        Builder { relocs: true }
+    }
+
+    pub fn without_relocations(self) -> Builder {
+        Builder { relocs: false }
+    }
+
+    pub fn build(&self) -> Vec<u8> {
+        let mut i = Image { file: vec![0; 0xe00] };
+        let file_of = |rva: u32| SECTIONS.iter().find(|s| rva >= s.1 && rva < s.1 + 0x1000).map(|s| rva - s.1 + s.2).unwrap();
+
+        i.bytes(0, b"MZ");
+        i.u32(0x3c, 0x80);
+        i.bytes(0x80, b"PE\0\0");
+        i.u16(0x84, 0x8664);
+        i.u16(0x86, SECTIONS.len() as u16);
+        i.u16(0x94, 240);
+        i.u16(0x96, if self.relocs { 0x0022 } else { 0x0023 });
+        let o = 0x98;
+        i.u16(o, 0x20b);
+        i.u32(o + 16, 0x1000);
+        i.u64(o + 24, BASE);
+        i.u32(o + 32, 0x1000);
+        i.u32(o + 36, 0x200);
+        i.u32(o + 56, SIZE_OF_IMAGE);
+        i.u32(o + 60, HEADERS);
+        i.u16(o + 68, 3);
+        i.u16(o + 70, 0x0160);
+        i.u64(o + 72, 0x10_0000);
+        i.u64(o + 80, 0x1000);
+        i.u32(o + 108, 16);
+        let dir = |i: &mut Image, n: u32, rva: u32, size: u32| {
+            i.u32(o + 112 + n * 8, rva);
+            i.u32(o + 116 + n * 8, size);
+        };
+        dir(&mut i, 1, 0x3000, 60);
+        dir(&mut i, 9, 0x3080, 40);
+        dir(&mut i, 13, 0x3040, 64);
+        if self.relocs {
+            dir(&mut i, 5, 0x4000, 32);
+        }
+        for (n, (name, rva, raw, size, ch)) in SECTIONS.iter().enumerate() {
+            let s = 0x188 + n as u32 * 40;
+            i.bytes(s, name.as_bytes());
+            i.u32(s + 8, *size);
+            i.u32(s + 12, *rva);
+            i.u32(s + 16, *size);
+            i.u32(s + 20, *raw);
+            i.u32(s + 36, *ch);
+        }
+
+        let at = file_of;
+        i.file[at(0x1000) as usize] = 0xc3;
+        i.file[at(0x1020) as usize] = 0xc3;
+        i.u64(at(0x2000), BASE + 0x1010);
+
+        let names = [(0x3200, "kernel.dll"), (0x3210, "gfx.dll"), (0x3220, "late.dll")];
+        for (rva, n) in names {
+            i.bytes(at(rva), n.as_bytes());
+        }
+        for (rva, n) in [(0x3230, "Implemented"), (0x3250, "Missing"), (0x3260, "LateOne")] {
+            i.bytes(at(rva) + 2, n.as_bytes());
+        }
+        for (desc, names_rva, name, iat) in [(0x3000, 0x3160, 0x3200, 0x3180), (0x3014, 0x31a0, 0x3210, 0x31b0)] {
+            i.u32(at(desc), names_rva);
+            i.u32(at(desc + 12), name);
+            i.u32(at(desc + 16), iat);
+        }
+        for table in [0x3160, 0x3180] {
+            i.u64(at(table), 0x3230);
+            i.u64(at(table + 8), 0x3250);
+        }
+        for table in [0x31a0, 0x31b0] {
+            i.u64(at(table), (1 << 63) | 7);
+        }
+        i.u32(at(0x3040), 1);
+        i.u32(at(0x3044), 0x3220);
+        i.u32(at(0x304c), 0x31d0);
+        i.u32(at(0x3050), 0x31c0);
+        i.u64(at(0x31c0), 0x3260);
+
+        i.u64(at(0x3080), BASE + 0x3100);
+        i.u64(at(0x3088), BASE + 0x3110);
+        i.u64(at(0x3090), BASE + 0x2100);
+        i.u64(at(0x3098), BASE + 0x3140);
+        i.u32(at(0x30a0), 0x20);
+        i.bytes(at(0x3100), &[7; 16]);
+        i.u64(at(0x3140), BASE + 0x1020);
+
+        let r = at(0x4000);
+        i.u32(r, 0x2000);
+        i.u32(r + 4, 12);
+        i.u16(r + 8, 0xa000);
+        i.u32(r + 12, 0x3000);
+        i.u32(r + 16, 20);
+        for (k, off) in [0x080u16, 0x088, 0x090, 0x098, 0x140].iter().enumerate() {
+            i.u16(r + 20 + k as u32 * 2, 0xa000 | off);
+        }
+        i.file
+    }
+}

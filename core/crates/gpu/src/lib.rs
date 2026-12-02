@@ -1,0 +1,44 @@
+//! D3D12.X to D3D12 (docs/core/ARCHITECTURE.md, section 6).
+//!
+//! Phase 1 holds the host side the overlay and harness need: the adapter and device
+//! ([`device`]), the swap chain, frame slots and GPU timestamps ([`present`]), and the GPU
+//! settings. The console's objects, queues, packets, formats and ray tracing come in Phase 5
+//! (`src/packets/`, `src/formats/`, `src/rt/`).
+
+#[cfg(windows)]
+pub mod d3d;
+#[cfg(windows)]
+pub mod device;
+#[cfg(windows)]
+pub mod present;
+#[cfg(windows)]
+pub mod shader;
+
+use xsemu_settings::{Apply, Def, Kind};
+
+pub const SETTINGS: &[Def] = &[
+    Def {
+        id: "gpu.raytracing",
+        group: "GPU",
+        label: "Ray tracing",
+        help: "Off: the title is told there's no ray tracing, builds and ray dispatches are dropped, and traversal finds an empty structure.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
+    },
+    Def {
+        id: "present.vsync",
+        group: "Present",
+        label: "Vsync",
+        help: "Wait for the display's refresh. Off presents at once (tearing where the display allows it).",
+        kind: Kind::Bool { default: true },
+        apply: Apply::Live,
+    },
+    Def {
+        id: "present.frame_cap",
+        group: "Present",
+        label: "Frame cap",
+        help: "Highest frame rate; 0 is no cap.",
+        kind: Kind::Int { min: 0, max: 360, default: 0, unit: "fps" },
+        apply: Apply::Live,
+    },
+];

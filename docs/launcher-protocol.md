@@ -1,4 +1,4 @@
-# XSEmu launcher ↔ emulator protocol (v1)
+# XSEmu launcher ↔ emulator protocol (v1, and v2's settings messages)
 
 This is the protocol the launcher speaks to a Core it embeds. The legacy Core (`XSEmu.exe`, crate
 `xcl`) spoke it; that Core was removed on 2026-12-02 (UPSTREAM.md), and the new XSEmu Core in `core/`
@@ -52,7 +52,7 @@ Launcher → emulator:
 | `{"cmd":"pause"}` | Stop the title making progress: block its frame presentation and stop delivering keyboard, mouse and gamepad input. Answer with `state` `paused`. |
 | `{"cmd":"resume"}` | Undo pause. Answer with the `state` it returns to: `running` (`booting` if no frame was shown yet). |
 | `{"cmd":"stop"}` | End the title cleanly and exit with reason `stopped`. The launcher kills the process tree if it has not exited 5 s later. |
-| `{"cmd":"overlay","on":true}` | Show or hide the in-frame performance overlay (drawn by the emulator into its own frame: a graph of the last 120 frame times in the top-left corner, green to 60 fps, amber to 30, red slower, with a 16.7 ms line; no text). Without `on` it toggles. |
+| `{"cmd":"overlay","on":true}` | Show or hide the F3 troubleshooting overlay, which the Core draws into its own frame: frame-time graph, CPU cores and busiest threads, GPU and VRAM, memory by owner, the bottleneck verdict and live settings (docs/core/ARCHITECTURE.md, section 2.1). Without `on` it toggles. |
 | `{"cmd":"focus"}` | Take keyboard focus (`SetFocus` on the child window). Sent when the launcher shows the game view or the user clicks it. |
 
 Emulator → launcher:
@@ -80,6 +80,49 @@ Details of the emulator side:
   `XSEmu run` itself (game files missing, bad `xcl.toml`, CPU check) is sent by the outer process: its `hello`
   has that process's `pid` and no `title`.
 - When the launcher closes the pipe (or ends), the emulator ends the title.
+
+## Settings (v2)
+
+The new XSEmu Core (`core/`, docs/core/ARCHITECTURE.md section 2.2) owns one schema of settings and
+changes them live, from its F3 overlay or from the launcher. Its `hello` says `"proto":2`. A v1
+launcher ignores these lines, as it ignores every message it doesn't know; the launcher doesn't parse
+them yet.
+
+Core → launcher, after `hello`, and again on `settings`:
+
+```json
+{"ev":"settings","schema":[{"id":"present.vsync","group":"Present","label":"Vsync","help":"…","apply":"live","default":true,"type":"bool"},{"id":"present.frame_cap","group":"Present","label":"Frame cap","help":"…","apply":"live","default":0,"type":"int","min":0,"max":360,"unit":"fps"}],"values":{"present.vsync":true,"present.frame_cap":0}}
+```
+
+- `type` is `bool`, `int`, `float` (with `min`, `max`, `unit`) or `choice` (with `options`; a choice's
+  value is its option's name).
+- `apply` is `live` (from the next frame) or `restart` (read when the title starts; the change waits for
+  a relaunch).
+
+Core → launcher, whenever a value changes, whoever changed it:
+
+```json
+{"ev":"setting","id":"present.frame_cap","value":60,"source":"overlay"}
+```
+
+`source` is `overlay` or `launcher`. The value is the one applied: the Core clamps a number into its range.
+The launcher saves it in the game's profile; the Core never writes the user's settings files.
+
+Launcher → Core:
+
+```json
+{"cmd":"set","id":"present.frame_cap","value":60}
+{"cmd":"settings"}
+```
+
+A `set` the Core can't apply (unknown id, wrong type) is answered with:
+
+```json
+{"ev":"setting_error","id":"present.frame_cap","message":"wrong value type for setting present.frame_cap"}
+```
+
+The Core also reads a profile at start with
+`run --settings <file.toml>`: `[present]` `frame_cap = 60`, or `"present.frame_cap" = 60`.
 
 ## Warm-up (`warm-up --progress-json`)
 
