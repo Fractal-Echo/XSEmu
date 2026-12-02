@@ -26,6 +26,8 @@ mod modules;
 #[cfg(windows)]
 pub mod start;
 #[cfg(windows)]
+pub mod sysinfo;
+#[cfg(windows)]
 pub mod threads;
 #[cfg(windows)]
 pub mod title;
@@ -43,7 +45,7 @@ pub use modules::{Source, file_name, is_bare_name, shipped_dlls, source};
 /// Every function the Core takes over from the modules a title imports.
 pub fn core_exports() -> Exports {
     #[cfg(windows)]
-    let entries = [libloader::exports(), threads::exports(), xmem::exports()].concat();
+    let entries = [libloader::exports(), sysinfo::exports(), threads::exports(), xmem::exports()].concat();
     #[cfg(not(windows))]
     let entries: Vec<Export> = Vec::new();
     Exports::new(&entries)
