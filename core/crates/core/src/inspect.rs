@@ -1,11 +1,13 @@
-//! `xsemu-core inspect <exe>`: what the loader makes of a title's executable, without running it.
+//! `xsemu-core inspect <exe | game folder>`: what the loader makes of a title, without running it.
+//! Given a folder, it reads the package's `MicrosoftGame.config` first and inspects the executable
+//! the title starts with.
 //! Maps the image in a buffer at its preferred base and binds nothing yet (the kernel's export
 //! tables come in Phase 3), so the census lists every import the title needs.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
-use xsemu_loader::{Binding, Import, Loaded, Pe, Resolver};
+use xsemu_loader::{Binding, Import, Loaded, Package, Pe, Resolver};
 
 struct NoKernel;
 
@@ -16,8 +18,19 @@ impl Resolver for NoKernel {
 }
 
 pub fn run(path: &Path) -> Result<String, String> {
-    let file = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    report(&file).map_err(|e| format!("{}: {e}", path.display()))
+    let mut out = String::new();
+    let exe = if path.is_dir() {
+        let p = Package::open(path).map_err(|e| e.to_string())?;
+        let _ = writeln!(out, "package: {} {} ({})", p.identity, p.version, p.display_name);
+        let _ = writeln!(out, "executables: {}", p.executables.join(", "));
+        let _ = writeln!(out, "starts: {}", p.exe.strip_prefix(path).unwrap_or(&p.exe).display());
+        p.exe
+    } else {
+        path.to_owned()
+    };
+    let file = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    out.push_str(&report(&file).map_err(|e| format!("{}: {e}", exe.display()))?);
+    Ok(out)
 }
 
 fn report(file: &[u8]) -> Result<String, xsemu_loader::Error> {
@@ -68,6 +81,20 @@ mod tests {
         let err = super::run(&dir).unwrap_err();
         std::fs::remove_file(&dir).unwrap();
         assert!(err.contains("not a PE image"), "{err}");
+    }
+
+    #[test]
+    fn a_game_folder_is_inspected_through_its_package() {
+        let dir = std::env::temp_dir().join(format!("xsemu-inspect-pkg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("MicrosoftGame.config"), r#"<Identity Name="T" Version="1.0"/><Executable Name="T.exe"/>"#).unwrap();
+        std::fs::write(dir.join("T.exe"), b"MZ").unwrap();
+        let err = super::run(&dir).unwrap_err();
+        std::fs::write(dir.join("MicrosoftGame.config"), "<Game/>").unwrap();
+        let none = super::run(&dir).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(err.contains("T.exe: truncated"), "{err}");
+        assert!(none.contains("names no executable"), "{none}");
     }
 
     #[cfg(windows)]

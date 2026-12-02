@@ -1,4 +1,4 @@
-//! Title loading: PE image mapping at the title's base, relocations, TLS, and binding imports to the
+//! Title loading: the package folder and its `MicrosoftGame.config` ([`Package`]), PE image mapping at the title's base, relocations, TLS, and binding imports to the
 //! kernel's export tables, with the census of every import that isn't bound.
 //!
 //! Everything here works on bytes: [`Pe::parse`] reads the headers of the file, [`Pe::map_into`]
@@ -10,6 +10,7 @@
 mod bytes;
 mod census;
 mod imports;
+mod package;
 mod pe;
 mod reloc;
 #[cfg(test)]
@@ -18,6 +19,7 @@ mod tls;
 
 pub use census::{Census, ModuleCensus};
 pub use imports::{Import, Symbol};
+pub use package::{Package, PackageError};
 pub use pe::{Dir, Error, Pe, Section};
 pub use reloc::RelocStats;
 pub use tls::Tls;
