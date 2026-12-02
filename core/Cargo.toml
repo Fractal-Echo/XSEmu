@@ -19,6 +19,7 @@ xsemu-overlay = { path = "crates/overlay" }
 xsemu-shell = { path = "crates/shell" }
 xsemu-harness = { path = "crates/harness" }
 xsemu-kernel = { path = "crates/kernel" }
+xsemu-input = { path = "crates/input" }
 xsemu-loader = { path = "crates/loader" }
 
 iced-x86 = { version = "1", default-features = false, features = ["std", "decoder"] }

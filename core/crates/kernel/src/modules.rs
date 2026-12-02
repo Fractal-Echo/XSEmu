@@ -3,8 +3,9 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Console system modules: they exist only on the console, or a PC DLL of the same name has another
-/// ABI (`xaudio2_9`, `gameinput`), so the host's never stands in for them. Every other module a title
+/// Console system modules: they exist only on the console, a PC DLL of the same name has another
+/// ABI (`xaudio2_9`), or the Core stands in front of the PC's (`gameinput`), so the host's is never
+/// bound directly. Every other module a title
 /// doesn't ship is the host's: the API sets, the UCRT and the Windows DLLs. The list grows with each
 /// title's import census (`xsemu-core inspect`).
 const CONSOLE: &[&str] = &["acphal", "chad", "d3d12_xs", "gameinput", "xapu", "xaudio2_9", "xcrdapi", "xg_xs", "xmem"];
