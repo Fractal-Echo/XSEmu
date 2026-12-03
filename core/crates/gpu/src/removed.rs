@@ -67,7 +67,11 @@ fn report(dred: &ID3D12DeviceRemovedExtendedData) -> Vec<String> {
                         wide(n.pCommandQueueDebugNameW),
                         wide(n.pCommandListDebugNameW),
                         n.BreadcrumbCount,
-                        op_name(ops[(done % HISTORY) as usize])
+                        if u64::from(done) + u64::from(HISTORY) < u64::from(n.BreadcrumbCount) {
+                            "a command older than the 64Ki DRED keeps".into()
+                        } else {
+                            op_name(ops[(done % HISTORY) as usize])
+                        }
                     ));
                 }
                 node = n.pNext;
