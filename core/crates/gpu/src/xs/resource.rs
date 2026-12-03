@@ -22,7 +22,8 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::System::Memory::{
-    FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile, VirtualQuery,
+    MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+    MemExtendedParameterAddressRequirements, PAGE_READWRITE, UnmapViewOfFile, VIRTUAL_ALLOCATION_TYPE, VirtualQuery,
 };
 use windows::core::Interface;
 use xsemu_memory::Region;
@@ -64,7 +65,8 @@ pub struct Chunk {
     bindless: Arc<Bindless>,
     /// [`xsemu_memory::releases`] when an allocation's chunk was last found to hold its addresses.
     confirmed: AtomicU64,
-    /// A section's view the heap was opened from, unmapped after the heap and its buffer are released.
+    /// A section's view the heap was opened from, unmapped after the heap and its buffer are released: the last field,
+    /// so it drops after them.
     _view: Option<SectionView>,
 }
 
@@ -77,9 +79,26 @@ unsafe impl Send for SectionView {}
 unsafe impl Sync for SectionView {}
 
 impl SectionView {
+    /// A view of the whole section `handle`, above 4 GiB, which titles keep for their 32-bit requests.
     fn map(handle: isize) -> windows::core::Result<SectionView> {
-        // SAFETY: a pagefile section xmem keeps open while any view of it is registered.
-        let view = unsafe { MapViewOfFile(windows::Win32::Foundation::HANDLE(handle as *mut c_void), FILE_MAP_ALL_ACCESS, 0, 0, 0) };
+        let mut requirements = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: (1u64 << 32) as *mut c_void, ..Default::default() };
+        let mut parameter = MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements.0 as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        // SAFETY: a pagefile section xmem keeps open while any view of it is registered, mapped into this process with
+        // requirements that outlive the call.
+        let view = unsafe {
+            MapViewOfFile3(
+                windows::Win32::Foundation::HANDLE(handle as *mut c_void),
+                None,
+                None,
+                0,
+                0,
+                VIRTUAL_ALLOCATION_TYPE(0),
+                PAGE_READWRITE.0,
+                Some(&mut [parameter]),
+            )
+        };
         if view.Value.is_null() {
             return Err(windows::core::Error::from_thread());
         }
@@ -87,10 +106,16 @@ impl SectionView {
     }
 }
 
+/// Views of sections whose unmapping failed: each would keep its section committed until the process ends.
+pub static UNMAP_FAILURES: AtomicU64 = AtomicU64::new(0);
+
 impl Drop for SectionView {
     fn drop(&mut self) {
-        // SAFETY: our own view, mapped once and unmapped once.
-        let _ = unsafe { UnmapViewOfFile(self.0) };
+        // SAFETY: our own view, mapped once and unmapped once, after the heap opened from it is released.
+        if let Err(e) = unsafe { UnmapViewOfFile(self.0) } {
+            UNMAP_FAILURES.fetch_add(1, Ordering::Relaxed);
+            eprintln!("xsemu-core: d3d12_xs: a section's view at {:?} wasn't unmapped: {e}", self.0.Value);
+        }
     }
 }
 
@@ -255,14 +280,13 @@ impl Chunks {
 
     fn open_new(device: &ID3D12Device, bindless: &Arc<Bindless>, source: Source, handle: isize) -> windows::core::Result<Chunk> {
         let d3: ID3D12Device3 = device.cast()?;
-        let view = match source {
-            Source::Section(_) => Some(SectionView::map(handle)?),
-            Source::Allocation(_) => None,
-        };
-        let at = match (&view, source) {
-            (Some(v), _) => v.0.Value.cast_const(),
-            (None, Source::Allocation(base)) => base as *const c_void,
-            (None, Source::Section(_)) => unreachable!("a section's chunk has its view"),
+        let (view, at) = match source {
+            Source::Section(_) => {
+                let view = SectionView::map(handle)?;
+                let at = view.0.Value.cast_const();
+                (Some(view), at)
+            }
+            Source::Allocation(base) => (None, base as *const c_void),
         };
         // SAFETY: the start of a committed allocation in this process: the section's view, or the title's allocation.
         let heap: ID3D12Heap = unsafe { d3.OpenExistingHeapFromAddress(at)? };
