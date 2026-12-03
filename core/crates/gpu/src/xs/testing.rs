@@ -3347,11 +3347,10 @@ mod compute {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
-    /// A serialized graphics pipeline is made from its blocks; one with no blocks, or with the console's rectangles, is
-    /// refused with no object.
+    /// A serialized graphics pipeline is made from its blocks, for triangles and for the console's rectangles (through
+    /// the host geometry shader); one with no blocks is refused with no object.
     #[test]
     fn a_serialized_graphics_pipeline_is_made() {
-        use crate::xs::com::E_NOTIMPL;
         use crate::xs::serialized::tests::{PS_CODE, STAGE_METADATA, VS_CODE, graphics_registers, pipeline_words};
         use crate::xs::serialized::{Block, GraphicsDesc, StageBlocks};
         let Some(d) = title_device() else { return };
@@ -3381,8 +3380,9 @@ mod compute {
         let pipeline = take(unsafe { f(d.as_raw(), &desc(&triangles), &IID_PIPELINE_STATE, &mut out) }, out);
         assert!(!pipeline.as_raw().is_null());
         let mut out = std::ptr::dangling_mut::<c_void>();
-        assert_eq!(unsafe { f(d.as_raw(), &desc(&rectangles), &IID_PIPELINE_STATE, &mut out) }, E_NOTIMPL);
-        assert!(out.is_null(), "rectangles leave no object");
+        // SAFETY: as above.
+        let rect = take(unsafe { f(d.as_raw(), &desc(&rectangles), &IID_PIPELINE_STATE, &mut out) }, out);
+        assert!(!rect.as_raw().is_null(), "rectangles through the geometry shader");
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 

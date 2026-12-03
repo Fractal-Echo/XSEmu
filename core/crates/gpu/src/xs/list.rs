@@ -443,6 +443,11 @@ impl Recorder {
             state.apply(l);
             state.applied = true;
         }
+        if pipeline.inner.rectangles {
+            // SAFETY: a recording host list.
+            unsafe { l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) };
+            state.applied = false;
+        }
         // SAFETY: a recording host list; every object it is given lives until the GPU is done with it (the device's,
         // the pipeline the title keeps, the constants until the allocator's reset).
         unsafe {

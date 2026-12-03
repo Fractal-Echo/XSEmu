@@ -57,6 +57,8 @@ pub struct PipelineState {
     packet: [u32; 8],
     pub host: ID3D12PipelineState,
     pub programs: Programs,
+    /// Draws rectangle lists: the host draws them as triangle lists through its geometry shader.
+    pub rectangles: bool,
     /// The title's root signature, kept as the pipeline's identity; `None` when it gave none.
     _root_signature: Option<ComPtr<RootSignature>>,
     device: ComPtr<Device>,
@@ -98,7 +100,7 @@ impl PipelineState {
                 (s, Bound { layout, code: d.code.place(&d.gpu.device, &d.bindless, &[0xBF81_0000]).unwrap(), heap_slots: Vec::new() })
             })
             .collect();
-        PipelineState { packet: [0; 8], host, programs: Programs::Graphics(stages), _root_signature: None, device }
+        PipelineState { packet: [0; 8], host, programs: Programs::Graphics(stages), rectangles: false, _root_signature: None, device }
     }
 }
 
@@ -313,7 +315,7 @@ unsafe fn make_compute(
         pipeline_stats::time(&STATS.compiles, || unsafe { device.inner.gpu.device.CreateComputePipelineState(&desc) })
             .map_err(|e| (e.code().0, "the host refused the translated program".to_string()))?;
     let programs = Programs::Compute { program: bound(&device.inner, program)?, threads };
-    let pipeline = PipelineState { packet: [0; 8], host, programs, _root_signature: root_signature, device };
+    let pipeline = PipelineState { packet: [0; 8], host, programs, rectangles: false, _root_signature: root_signature, device };
     // SAFETY: the caller's contract.
     let hr = unsafe { hand_out(pipeline, iid, out) };
     if hr >= 0 {
@@ -322,11 +324,20 @@ unsafe fn make_compute(
     Ok(hr)
 }
 
-/// The host pipeline for `g`, its stages' DXIL in `shaders`, against the graphics root signature.
+/// The host pipeline for `g`, its stages' DXIL in `shaders`, against the graphics root signature; for rectangles, with
+/// the geometry shader that draws each as two triangles.
 pub(super) fn host_graphics(device: &Device, g: &Graphics, shaders: &[(Stage, &[u8])]) -> Result<ID3D12PipelineState, Refusal> {
     let root = graphics_root(device).map_err(|hr| (hr, "the host refused the binding contract's graphics root signature".to_string()))?;
     let at: Vec<_> = shaders.iter().map(|&(s, dxil)| (s, dxil.as_ptr() as u64, dxil.len() as u64)).collect();
-    let words = graphics::host_stream(g, root.as_raw() as u64, &at);
+    let geometry = if g.rectangles() {
+        let vertex = shaders.iter().find(|(s, _)| *s == Stage::Vertex).map(|&(_, dxil)| dxil);
+        let vertex = vertex.ok_or((E_INVALIDARG, "rectangles without a vertex program".to_string()))?;
+        Some(translate::rect_gs(vertex).map_err(|why| (E_NOTIMPL, format!("the rectangle geometry shader: {why}")))?)
+    } else {
+        None
+    };
+    let gs = geometry.as_ref().map(|gs| (gs.as_ptr() as u64, gs.len() as u64));
+    let words = graphics::host_stream(g, root.as_raw() as u64, &at, gs);
     let desc =
         D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: words.len() * 8, pPipelineStateSubobjectStream: words.as_ptr().cast_mut().cast() };
     let host: ID3D12Device2 = device.gpu.device.cast().map_err(|e| (e.code().0, "the host has no pipeline-state streams".to_string()))?;
@@ -412,7 +423,14 @@ unsafe fn make_graphics(
     let dxil: Vec<_> = programs.iter().map(|(s, p)| (*s, &p.dxil[..])).collect();
     let host = pipeline_stats::time(&STATS.compiles, || host_graphics(&device.inner, g, &dxil))?;
     let stages = programs.into_iter().map(|(s, p)| Ok((s, bound(&device.inner, p)?))).collect::<Result<_, Refusal>>()?;
-    let pipeline = PipelineState { packet: [0; 8], host, programs: Programs::Graphics(stages), _root_signature: root_signature, device };
+    let pipeline = PipelineState {
+        packet: [0; 8],
+        host,
+        programs: Programs::Graphics(stages),
+        rectangles: g.rectangles(),
+        _root_signature: root_signature,
+        device,
+    };
     // SAFETY: the caller's contract.
     let hr = unsafe { hand_out(pipeline, iid, out) };
     if hr >= 0 {
