@@ -89,6 +89,9 @@ pub fn read_only(protection: u32) -> Option<u32> {
     }
 }
 
+/// Whether a write of the Core's own that outlived its call has finished.
+type Done = Box<dyn FnMut() -> bool + Send>;
+
 /// The watched pages, by address, and the written ones among them.
 #[derive(Default)]
 pub struct Pages {
@@ -97,6 +100,9 @@ pub struct Pages {
     armed: u64,
     /// Whether this is the process's tracker, whose counts are [`STATS`].
     global: bool,
+    /// The Core's own writes still under way after their call returned (an overlapped read),
+    /// each with its pages and how to tell it is done.
+    pending: Vec<(Vec<u64>, Done)>,
 }
 
 fn span(address: u64, len: u64) -> std::ops::Range<u64> {
@@ -183,6 +189,15 @@ impl Pages {
     /// writing ([`writing`]) waits for the next time.
     pub fn take_written(&mut self, os: &impl Os, address: u64, len: u64) -> Vec<u64> {
         let _scope = owner_scope(Owner::TitleGraphics);
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.retain_mut(|(pages, done)| {
+            let finished = done();
+            if finished {
+                self.written(pages);
+            }
+            !finished
+        });
+        self.pending = pending;
         let taken: Vec<u64> = self.written.range(span(address, len)).copied().filter(|a| self.pages[a].pins == 0).collect();
         for &at in &taken {
             self.arm_page(os, at);
@@ -314,6 +329,17 @@ pub fn take_written(address: u64, len: u64) -> Vec<u64> {
 /// memory) under way; its pages are handed over once it drops.
 #[must_use]
 pub struct Writing(Vec<u64>);
+
+impl Writing {
+    /// The write goes on after the call that started it returned (an overlapped read): its pages
+    /// stay held until `done` says it finished, which [`take_written`] asks each time.
+    pub fn until(mut self, done: impl FnMut() -> bool + Send + 'static) {
+        let pages = std::mem::take(&mut self.0);
+        if !pages.is_empty() {
+            with(|p| p.pending.push((pages, Box::new(done))));
+        }
+    }
+}
 
 impl Drop for Writing {
     fn drop(&mut self) {
@@ -520,6 +546,24 @@ mod tests {
         assert_eq!(p.title_protection(0x1000), Some(0x40));
         assert_eq!(p.take_written(&fake, 0x1000, 0x2000), [0x2000], "still written");
         assert_eq!(fake.protection(0x2000), Some(RO), "with the title's protection, not armed: it isn't writable");
+    }
+
+    #[test]
+    fn a_write_still_under_way_holds_its_pages_until_it_says_it_is_done() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        let fake = os(&[(0x1000, RW)]);
+        let mut p = Pages::default();
+        p.arm(&fake, 0x1000, 0x1000);
+        let held = p.writing(&fake, 0x1000, 0x10);
+        let done = Arc::new(AtomicBool::new(false));
+        let seen = done.clone();
+        p.pending.push((held, Box::new(move || seen.load(Ordering::Relaxed))));
+        assert_eq!(p.take_written(&fake, 0x1000, 0x1000), Vec::<u64>::new(), "the read is still pending");
+        assert_eq!(fake.protection(0x1000), Some(RW));
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(p.take_written(&fake, 0x1000, 0x1000), [0x1000]);
+        assert!(p.pending.is_empty());
     }
 
     #[test]

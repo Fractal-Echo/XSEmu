@@ -42,6 +42,7 @@ const OPEN_ALWAYS: u32 = 4;
 const TRUNCATE_EXISTING: u32 = 5;
 const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 4;
+const ERROR_IO_PENDING: u32 = 997;
 const FILE_RENAME_INFO: u32 = 3;
 const FILE_RENAME_INFO_EX: u32 = 22;
 
@@ -50,6 +51,7 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn ReadFile(file: isize, buffer: *mut c_void, len: u32, read: *mut u32, overlapped: *mut c_void) -> i32;
     fn ReadFileEx(file: isize, buffer: *mut c_void, len: u32, overlapped: *mut c_void, routine: *const c_void) -> i32;
+    fn VirtualQuery(address: *const c_void, info: *mut MemoryBasicInformation, len: usize) -> usize;
     fn GetFullPathNameW(name: *const u16, len: u32, buffer: *mut u16, file_part: *mut *mut u16) -> u32;
     fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *const c_void, disposition: u32, flags: u32, template: isize) -> isize;
     fn CreateFile2(name: *const u16, access: u32, share: u32, disposition: u32, params: *const c_void) -> isize;
@@ -464,17 +466,57 @@ extern "system" fn get_temp_path_w(len: u32, buffer: *mut u16) -> u32 {
 /// The host's, except making a junction or link, which could lead outside the sandbox.
 /// `ReadFile`, the host's, with the buffer counted written first where it is watched for writes
 /// (`xsemu_memory::watch`): the OS writes it from the kernel, which can't write an armed page.
+/// A read that returns before the OS has written its buffer holds the buffer's pages until its
+/// `OVERLAPPED` says it finished.
 extern "system" fn read_file(file: isize, buffer: *mut c_void, len: u32, read: *mut u32, overlapped: *mut c_void) -> i32 {
-    let _held = xsemu_memory::watch::writing(buffer as u64, u64::from(len));
+    let held = xsemu_memory::watch::writing(buffer as u64, u64::from(len));
     // SAFETY: the host's ReadFile with the title's own arguments.
-    unsafe { ReadFile(file, buffer, len, read, overlapped) }
+    let ok = unsafe { ReadFile(file, buffer, len, read, overlapped) };
+    // SAFETY: this thread's last error, from the call just made.
+    if ok == 0 && !overlapped.is_null() && unsafe { GetLastError() } == ERROR_IO_PENDING {
+        held.until(finished(overlapped));
+    }
+    ok
 }
 
-/// `ReadFileEx`, as [`read_file`].
+/// `ReadFileEx`, as [`read_file`]: a read it starts always finishes later.
 extern "system" fn read_file_ex(file: isize, buffer: *mut c_void, len: u32, overlapped: *mut c_void, routine: *const c_void) -> i32 {
-    let _held = xsemu_memory::watch::writing(buffer as u64, u64::from(len));
+    let held = xsemu_memory::watch::writing(buffer as u64, u64::from(len));
     // SAFETY: the host's ReadFileEx with the title's own arguments.
-    unsafe { ReadFileEx(file, buffer, len, overlapped, routine) }
+    let ok = unsafe { ReadFileEx(file, buffer, len, overlapped, routine) };
+    if ok != 0 {
+        held.until(finished(overlapped));
+    }
+    ok
+}
+
+/// Whether the read an `OVERLAPPED` belongs to has finished: its status is no longer pending, or
+/// the title has given the structure's memory back.
+fn finished(overlapped: *mut c_void) -> impl FnMut() -> bool + Send + 'static {
+    const STATUS_PENDING: usize = 0x103;
+    let at = overlapped as usize;
+    move || {
+        let mut m = MemoryBasicInformation::default();
+        // SAFETY: queries this process's own address space into `m`.
+        let n = unsafe { VirtualQuery(at as *const c_void, &mut m, size_of::<MemoryBasicInformation>()) };
+        let readable = n != 0 && m.state == 0x1000 && m.protect & 0xee != 0 && m.protect & 0x100 == 0;
+        // SAFETY: the OVERLAPPED's first field, in committed readable memory (checked just now).
+        !readable || unsafe { std::ptr::read_volatile(at as *const usize) } != STATUS_PENDING
+    }
+}
+
+/// `MEMORY_BASIC_INFORMATION`.
+#[repr(C)]
+#[derive(Default)]
+struct MemoryBasicInformation {
+    base: usize,
+    allocation_base: usize,
+    allocation_protect: u32,
+    partition: u16,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    kind: u32,
 }
 
 extern "system" fn device_io_control(
