@@ -16,6 +16,17 @@ use super::pipeline_stats::STATS;
 
 static ASYNC: AtomicBool = AtomicBool::new(false);
 static SKIP: AtomicBool = AtomicBool::new(true);
+static LAZY: AtomicBool = AtomicBool::new(false);
+
+/// Builds each pipeline when a draw or dispatch first binds it from now on (`gpu.lazy_pipelines`), or in its creation
+/// call.
+pub fn set_lazy(on: bool) {
+    LAZY.store(on, Ordering::Relaxed);
+}
+
+pub fn is_lazy() -> bool {
+    LAZY.load(Ordering::Relaxed)
+}
 
 /// What a draw or dispatch whose pipeline is still compiling fails with, under [`skips`]: it is skipped, and
 /// counted rather than logged as a failure.

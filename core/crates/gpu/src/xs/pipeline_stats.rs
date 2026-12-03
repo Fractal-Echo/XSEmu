@@ -47,17 +47,18 @@ impl Timed {
 }
 
 pub struct Stats {
-    /// Pipelines made, and creation calls that failed.
+    /// Pipelines made, creation calls that failed, and pipelines a draw or dispatch has bound.
     pub made: AtomicU64,
     pub refused: AtomicU64,
+    pub bound: AtomicU64,
     /// Each creation call, on the title's thread that made it.
     pub calls: Timed,
     /// Each program translated, from its container to signed DXIL.
     pub translations: Timed,
     /// Each host pipeline's driver compile.
     pub compiles: Timed,
-    /// Each draw or dispatch that waited for its pipeline's compile, and compiles the host refused after their
-    /// pipeline was handed out.
+    /// Each draw or dispatch that waited for its pipeline's compile, and pipelines refused after they were handed out
+    /// (a compile the host refused, or a build at the first bind).
     pub waits: Timed,
     pub late_refused: AtomicU64,
     /// Draws and dispatches skipped because their pipeline was still compiling (`gpu.skip_compiling`).
@@ -67,6 +68,7 @@ pub struct Stats {
 pub static STATS: Stats = Stats {
     made: AtomicU64::new(0),
     refused: AtomicU64::new(0),
+    bound: AtomicU64::new(0),
     calls: Timed::new(),
     translations: Timed::new(),
     compiles: Timed::new(),
@@ -112,8 +114,9 @@ pub fn status() -> Vec<String> {
     let s = &STATS;
     vec![
         format!(
-            "pipelines: {} made, {} refused; creation calls {}",
+            "pipelines: {} made, {} bound, {} refused; creation calls {}",
             s.made.load(Ordering::Relaxed),
+            s.bound.load(Ordering::Relaxed),
             s.refused.load(Ordering::Relaxed),
             s.calls.describe()
         ),
