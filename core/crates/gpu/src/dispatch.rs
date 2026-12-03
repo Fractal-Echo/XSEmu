@@ -478,7 +478,7 @@ impl Warp {
         };
         // SAFETY: a valid description; the handle is the sampler heap's first.
         unsafe { device.CreateSampler(&sampler, samplers.GetCPUDescriptorHandleForHeapStart()) };
-        let textures = Textures::new(device, bound.images, memory, at)?;
+        let textures = Textures::new(device, bound.images, memory, at).map_err(context("the images"))?;
 
         // SAFETY: every object is valid; once the list is submitted, nothing it uses is released before the fence
         // reaches 1, and a failed wait leaks them instead.
@@ -554,7 +554,7 @@ impl Warp {
                 list.ResourceBarrier(&[d3d::transition(host, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 list.CopyBufferRegion(back, 0, host, 0, title_len);
             }
-            list.Close()?;
+            list.Close().map_err(context("closing the command list"))?;
             let submitted: ID3D12CommandList = list.cast()?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let event = CreateEventW(None, false, false, None)?;
@@ -575,7 +575,7 @@ impl Warp {
                 std::mem::forget((title_buffers, fence, queries, rendered, textures));
                 return Err(e);
             }
-            device.GetDeviceRemovedReason()?;
+            device.GetDeviceRemovedReason().map_err(context("the device after the dispatch"))?;
             let words = read_back(&readback, out_bytes / 4 * 4)?;
             let words = words.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
             let title = match &title_buffers {
@@ -592,7 +592,7 @@ impl Warp {
                     bytes
                 })
                 .collect();
-            textures.read(memory, &mut ranges)?;
+            textures.read(memory, &mut ranges).map_err(context("reading the images back"))?;
             let ticks = match &queries {
                 Some((_, back)) => {
                     read_back(back, timestamps as usize * 8)?.as_chunks::<8>().0.iter().map(|t| u64::from_le_bytes(*t)).collect()
@@ -717,7 +717,9 @@ impl Textures {
             // SAFETY: valid descriptions and out pointers, `footprints` holding one per subresource.
             unsafe {
                 let heap = d3d::heap(D3D12_HEAP_TYPE_DEFAULT);
-                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture)?;
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture)
+                    .map_err(context(&format!("image {i}'s texture")))?;
                 device.GetCopyableFootprints(&desc, 0, n, 0, Some(footprints.as_mut_ptr()), None, None, Some(&mut total));
             }
             let texture = texture.ok_or_else(invalid)?;
@@ -852,6 +854,11 @@ impl Textures {
         }
         Ok(())
     }
+}
+
+/// An error with what failed in front of its message.
+fn context(what: &str) -> impl Fn(windows::core::Error) -> windows::core::Error + '_ {
+    move |e| windows::core::Error::new(e.code(), format!("{what}: {}", e.message()))
 }
 
 /// `len` bytes of title memory at `address`, 0 where no range holds them.
