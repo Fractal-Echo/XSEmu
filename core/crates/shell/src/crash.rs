@@ -136,19 +136,17 @@ mod win {
         CONTEXT, CONTEXT_FULL_AMD64, EXCEPTION_POINTERS, GetThreadContext, RtlLookupFunctionEntry, RtlVirtualUnwind,
         SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
     };
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
     };
     use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
     use windows::Win32::System::Threading::{
-        CreateEventW, GetCurrentProcessId, GetCurrentThreadId, GetCurrentThreadStackLimits, GetThreadDescription, OpenThread, ResumeThread,
-        SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, WaitForSingleObject,
+        CreateEventW, GetCurrentThreadId, GetCurrentThreadStackLimits, GetThreadDescription, ResumeThread, SuspendThread,
+        WaitForSingleObject,
     };
     use windows::core::PCWSTR;
+    use xsemu_telemetry::thread::Role;
 
     use super::{ABORT_CODE, Fault, access, file_name, frame_text, panic_message};
     use crate::pipe::Pipe;
@@ -225,14 +223,13 @@ mod win {
             let frames: Vec<String> = stack(*context, 24).iter().map(|f| format!("0x{f:x}")).collect();
             eprintln!("xsemu-core: crash stack: {}", frames.join(" "));
         }
-        let registered = xsemu_telemetry::thread::try_registered().unwrap_or_default();
-        let (found, opened) = each_other_thread(16, |thread| {
-            let role = registered.iter().find(|n| n.tid == u64::from(thread.id)).map_or("-", |n| n.role.label());
+        let count = each_other_thread(16, |thread| {
             let frames: Vec<String> =
                 thread.frames.iter().map(|&f| frame_text(f, module_at(f).as_ref().map(|(m, o)| (m.as_str(), *o)))).collect();
-            eprintln!("xsemu-core: thread {} {role} \"{}\": {}", thread.id, thread.name.as_deref().unwrap_or(""), frames.join(" "));
+            let name = thread.name.as_deref().unwrap_or("");
+            eprintln!("xsemu-core: thread {} {} \"{name}\": {}", thread.id, thread.role.label(), frames.join(" "));
         });
-        eprintln!("xsemu-core: crash threads: {opened} of {found} others opened");
+        eprintln!("xsemu-core: crash: {count} other threads");
         CONTINUE_SEARCH
     }
 
@@ -305,71 +302,52 @@ mod win {
 
     /// Another thread of the process as the crash found it.
     pub(super) struct Thread {
-        pub(super) id: u32,
+        pub(super) id: u64,
+        pub(super) role: Role,
+        /// What the OS calls it, which may be the title's own name for it.
         pub(super) name: Option<String>,
         pub(super) frames: Vec<u64>,
     }
 
-    /// Every other thread of the process with its OS name and up to `depth` return addresses,
-    /// handed to `f` one at a time: what each was waiting on when the process crashed. All the
-    /// threads' registers are copied first, each thread held only while its own are, with nothing
+    /// Every other registered thread (the title's and the Core's own; `xsemu_telemetry::thread`)
+    /// with its role, OS name and up to `depth` return addresses, handed to `f` one at a time:
+    /// what each was waiting on when the process crashed. It uses the handles the threads
+    /// registered, since a confined process can't open its threads by id. All the threads'
+    /// registers are copied first, each thread held only while its own are, with nothing
     /// allocated or locked meanwhile, so a thread holding the heap's or the loader's lock can't
     /// stop this. Stacks are walked from the copies after, so a walk that faults on a thread that
-    /// moved on loses only the threads after it.
-    /// Returns how many other threads there were and how many of them could be opened.
-    pub(super) fn each_other_thread(depth: usize, mut f: impl FnMut(Thread)) -> (usize, usize) {
-        // SAFETY: plain queries of this process and thread.
-        let (pid, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
-        let ids: Vec<u32> = thread_ids(pid).into_iter().filter(|&id| id != me).collect();
-        let found = ids.len();
-        let mut copies: Vec<(u32, Option<String>, Option<Aligned>)> = Vec::with_capacity(ids.len());
-        for id in ids {
-            let access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
-            // SAFETY: opens a thread of this process; closed below.
-            let Ok(handle) = (unsafe { OpenThread(access, false, id) }) else { continue };
+    /// moved on loses only the threads after it. Returns how many threads there were.
+    pub(super) fn each_other_thread(depth: usize, mut f: impl FnMut(Thread)) -> usize {
+        // SAFETY: no preconditions.
+        let me = u64::from(unsafe { GetCurrentThreadId() });
+        let threads: Vec<_> = xsemu_telemetry::thread::try_registered().unwrap_or_default().into_iter().filter(|n| n.tid != me).collect();
+        let mut copies: Vec<(u64, Role, Option<String>, Option<Aligned>)> = Vec::with_capacity(threads.len());
+        for named in &threads {
+            let handle = HANDLE(named.handle as *mut core::ffi::c_void);
             let mut context = Aligned(CONTEXT { ContextFlags: CONTEXT_FULL_AMD64, ..Default::default() });
             // SAFETY: the thread is suspended only between these calls, and resumed whatever
             // GetThreadContext says; `context` is 16-byte aligned.
-            let copied = unsafe {
-                let held = SuspendThread(handle) != u32::MAX;
-                let copied = held && GetThreadContext(handle, &mut context.0).is_ok();
-                if held {
-                    ResumeThread(handle);
-                }
-                copied
-            };
-            let name = description(handle);
-            // SAFETY: opened above, closed once.
-            let _ = unsafe { CloseHandle(handle) };
-            copies.push((id, name, copied.then_some(context)));
+            let copied = named.handle != 0
+                && unsafe {
+                    let held = SuspendThread(handle) != u32::MAX;
+                    let copied = held && GetThreadContext(handle, &mut context.0).is_ok();
+                    if held {
+                        ResumeThread(handle);
+                    }
+                    copied
+                };
+            let name = if named.handle != 0 { description(handle) } else { None };
+            copies.push((named.tid, named.role, name, copied.then_some(context)));
         }
-        let opened = copies.len();
-        for (id, name, context) in copies {
+        let count = copies.len();
+        for (id, role, name, context) in copies {
             let frames = context.map_or_else(Vec::new, |Aligned(context)| {
                 let rest = committed_at(context.Rsp).map_or_else(Vec::new, |bounds| walk(context, depth.saturating_sub(1), bounds));
                 std::iter::once(context.Rip).chain(rest).collect()
             });
-            f(Thread { id, name, frames });
+            f(Thread { id, role, name, frames });
         }
-        (found, opened)
-    }
-
-    fn thread_ids(pid: u32) -> Vec<u32> {
-        let mut ids = Vec::new();
-        // SAFETY: a thread snapshot walked with a correctly sized entry, closed after.
-        unsafe {
-            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return ids };
-            let mut e = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
-            let mut ok = Thread32First(snap, &mut e).is_ok();
-            while ok {
-                if e.th32OwnerProcessID == pid {
-                    ids.push(e.th32ThreadID);
-                }
-                ok = Thread32Next(snap, &mut e).is_ok();
-            }
-            let _ = CloseHandle(snap);
-        }
-        ids
+        count
     }
 
     fn description(handle: HANDLE) -> Option<String> {
@@ -510,6 +488,7 @@ mod tests {
         let sleeper = std::thread::Builder::new()
             .name("crash-test-sleeper".into())
             .spawn(move || {
+                let _registered = xsemu_telemetry::thread::register_current("crash-test-sleeper", xsemu_telemetry::thread::Role::Io);
                 ready_tx.send(()).unwrap();
                 rx.recv().unwrap();
             })
@@ -519,6 +498,7 @@ mod tests {
         let mut threads = Vec::new();
         win::each_other_thread(16, |t| threads.push(t));
         let found = threads.iter().find(|t| t.name.as_deref() == Some("crash-test-sleeper")).expect("the sleeping thread is listed");
+        assert_eq!(found.role, xsemu_telemetry::thread::Role::Io);
         assert!(found.frames.len() > 2, "its stack is walked: {:x?}", found.frames);
         let in_ntdll = found.frames.iter().any(|&f| win::module_at(f).is_some_and(|(m, _)| m.eq_ignore_ascii_case("ntdll.dll")));
         assert!(in_ntdll, "it waits in the OS: {:x?}", found.frames);

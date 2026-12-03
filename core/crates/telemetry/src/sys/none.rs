@@ -15,3 +15,9 @@ impl Probe {
 pub(crate) fn current_tid() -> u64 {
     0
 }
+
+pub(crate) fn current_thread() -> u64 {
+    0
+}
+
+pub(crate) fn close_thread(_: u64) {}

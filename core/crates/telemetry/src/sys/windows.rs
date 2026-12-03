@@ -11,14 +11,15 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, GetThreadDescription, OpenThread,
+    THREAD_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
@@ -130,6 +131,25 @@ impl Drop for Probe {
 pub(crate) fn current_tid() -> u64 {
     // SAFETY: no preconditions.
     u64::from(unsafe { GetCurrentThreadId() })
+}
+
+/// A handle to the calling thread with every access, or 0. Duplicating the thread's own
+/// pseudo-handle needs no access check, so it works after the process is confined, where opening
+/// a thread by its id is refused.
+pub(crate) fn current_thread() -> u64 {
+    let mut handle = HANDLE::default();
+    // SAFETY: duplicates this thread's pseudo-handle within this process into `handle`.
+    let ok = unsafe {
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mut handle, 0, false, DUPLICATE_SAME_ACCESS)
+    };
+    if ok.is_ok() { handle.0 as u64 } else { 0 }
+}
+
+pub(crate) fn close_thread(handle: u64) {
+    if handle != 0 {
+        // SAFETY: a handle from `current_thread`, closed once by its registration.
+        let _ = unsafe { CloseHandle(HANDLE(handle as *mut core::ffi::c_void)) };
+    }
 }
 
 fn tsc() -> u64 {

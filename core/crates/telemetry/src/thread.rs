@@ -52,6 +52,9 @@ pub struct Named {
     pub tid: u64,
     pub name: String,
     pub role: Role,
+    /// A handle to the thread with every access while it is registered (Windows; 0 elsewhere),
+    /// for the crash handler to read where the thread is.
+    pub handle: u64,
 }
 
 static REGISTRY: Mutex<Vec<Named>> = Mutex::new(Vec::new());
@@ -63,9 +66,15 @@ fn registry() -> std::sync::MutexGuard<'static, Vec<Named>> {
 /// Registers the calling thread until the guard drops.
 pub fn register_current(name: &str, role: Role) -> Registration {
     let tid = crate::sys::current_tid();
+    let handle = crate::sys::current_thread();
     let mut r = registry();
-    r.retain(|n| n.tid != tid);
-    r.push(Named { tid, name: name.to_owned(), role });
+    r.retain(|n| {
+        if n.tid == tid {
+            crate::sys::close_thread(n.handle);
+        }
+        n.tid != tid
+    });
+    r.push(Named { tid, name: name.to_owned(), role, handle });
     Registration { tid, _not_send: std::marker::PhantomData }
 }
 
@@ -77,7 +86,12 @@ pub struct Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         let tid = self.tid;
-        registry().retain(|n| n.tid != tid);
+        registry().retain(|n| {
+            if n.tid == tid {
+                crate::sys::close_thread(n.handle);
+            }
+            n.tid != tid
+        });
     }
 }
 
