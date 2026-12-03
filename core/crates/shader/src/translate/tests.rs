@@ -985,7 +985,7 @@ fn cube_compared_and_offset_samples_translate_to_valid_dxil() {
 }
 
 /// `image_get_lod` of 1D, 2D, 3D, cube, 1D array and 2D array images, both channels and each alone, in pixel programs
-/// and compute programs, and beside a store of the same image: `CalculateLevelOfDetail` clamped and not, valid DXIL.
+/// and compute programs, and beside a store of the same image: worked out in the shader from quad reads, valid DXIL.
 #[test]
 fn level_of_detail_queries_translate_to_valid_dxil() {
     for wave in [Wave::W32, Wave::W64] {

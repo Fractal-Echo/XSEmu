@@ -1571,21 +1571,35 @@ impl State {
         Ok(())
     }
 
-    /// `image_get_lod` of a 1D, 2D, 1D array or 2D array T# `t` of one level, in a compute program's quads (lanes 4k to
-    /// 4k + 3, two by two): the level from the quad's coarse derivatives of the coordinates in texels, half the log2 of
-    /// the larger squared length; x that clamped to the S#'s MIN_LOD and MAX_LOD and then to the image's one level, y
-    /// the level as it is, z and w 0.
+    /// `image_get_lod` of the T# `t` and the S# in SGPRs from `ssamp`, in a compute program's quads (lanes 4k to 4k + 3,
+    /// two by two), as the translation works it out: each spatial coordinate's coarse differences across the quad (lanes
+    /// 1 and 2 less lane 0) scaled by the T#'s size (not with unnormalized coordinates), the level half the log2 of the
+    /// larger squared length less the log2 of the anisotropic ratio (the major length over the minor rounded up, at most
+    /// MAX_ANISO_RATIO's, where the S# filters anisotropically), less BASE_LEVEL; x that clamped to the S#'s MIN_LOD and
+    /// MAX_LOD, the T#'s MIN_LOD less BASE_LEVEL and the levels from BASE_LEVEL to LAST_LEVEL, y the level, z and w 0.
     fn lod_query(&mut self, m: &Mimg, t: &[u32]) -> Result<(), String> {
         let r = usize::from(m.ssamp);
         let s: Vec<u32> = (0..4).map(|k| self.s.get(r + k).copied().ok_or("an S# past the SGPRs")).collect::<Result<_, _>>()?;
-        if m.d16 || m.a16 || m.unorm || !matches!(m.dim, 0 | 1 | 4 | 5) || t[3] >> 12 & 0xFF != 0 || s[2] & 0x3FFF != 0 {
-            return err("image_get_lod in this form, of mips or with an S#'s bias isn't in the reference");
+        let spatial = match m.dim {
+            0 | 4 => 1,
+            1 | 3 | 5 => 2,
+            2 => 3,
+            _ => return err("image_get_lod of a multisampled image"),
+        };
+        if m.d16 || m.a16 {
+            return err("image_get_lod in this form isn't in the reference");
         }
         let width = (t[1] >> 30 | (t[2] & 0xFFF) << 2) + 1;
         let height = (t[2] >> 14 & 0x3FFF) + 1;
-        let size = [width as f32, height as f32];
-        let spatial = if matches!(m.dim, 0 | 4) { 1 } else { 2 };
-        let (min_lod, max_lod) = ((s[1] & 0xFFF) as f32 / 256.0, (s[1] >> 12 & 0xFFF) as f32 / 256.0);
+        let depth = (t[4] & 0x1FFF) + 1;
+        let unnormalized = m.unorm || s[0] >> 15 & 1 != 0;
+        let size = [width, height, depth].map(|x| if unnormalized { 1.0 } else { x as f32 });
+        let fixed = |w: u32, at: u32| (w >> at & 0xFFF) as f32 * (1.0 / 256.0);
+        let aniso = s[2] >> 20 & 3 >= 2 || s[2] >> 22 & 3 >= 2;
+        let ratio = if aniso { (1u32 << (s[0] >> 9 & 7).min(4)) as f32 } else { 1.0 };
+        let (base, last) = ((t[3] >> 12 & 0xF) as f32, (t[3] >> 16 & 0xF) as f32);
+        let low = fixed(s[1], 0).max(fixed(t[1], 8) - base).max(0.0);
+        let high = fixed(s[1], 12).min(last - base);
         let exec = self.exec();
         let mut results = Vec::new();
         for l in (0..self.lanes).filter(|l| exec >> l & 1 != 0) {
@@ -1593,11 +1607,19 @@ impl State {
             if (0..4).any(|k| exec >> (quad + k) & 1 == 0) {
                 return err("image_get_lod without its whole quad");
             }
-            let at = |lane: usize, c: usize| f32::from_bits(self.v[lane][usize::from(m.vaddr[0]) + c]) * size[c];
-            let length = |other: usize| (0..spatial).map(|c| (at(other, c) - at(quad, c)).powi(2)).sum::<f32>();
-            let lod = 0.5 * length(quad + 1).max(length(quad + 2)).log2();
-            let clamped = lod.max(min_lod).min(max_lod).clamp(0.0, 0.0);
-            results.push((l, [clamped.to_bits(), lod.to_bits(), 0, 0]));
+            let at = |lane: usize, c: usize| f32::from_bits(self.v[lane][usize::from(m.vaddr[0]) + c]);
+            let length = |other: usize| {
+                (0..spatial).fold(0.0f32, |sum, c| {
+                    let d = (at(other, c) - at(quad, c)) * size[c];
+                    sum + d * d
+                })
+            };
+            let (x, y) = (length(quad + 1), length(quad + 2));
+            let (major, minor) = (x.max(y), x.min(y));
+            let n = (major / minor).sqrt().ceil().min(ratio);
+            let unclamped = major.log2() * 0.5 - n.log2() - base;
+            let clamped = unclamped.max(low).min(high);
+            results.push((l, [clamped.to_bits(), unclamped.to_bits(), 0, 0]));
         }
         for (l, channels) in results {
             self.image_result(l, m, channels, true);
