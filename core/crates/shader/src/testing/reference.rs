@@ -1252,10 +1252,12 @@ impl State {
                         .collect();
                     let channel = m.dmask.trailing_zeros() as usize;
                     let value = |x: Option<u32>, y: Option<u32>| -> u32 {
-                        match (x, y) {
-                            (Some(x), Some(y)) => mapped(texel(memory, x, y, layer_at.unwrap_or(0)))[channel],
-                            _ => border[channel].to_bits(),
-                        }
+                        let texel = match (x, y) {
+                            (Some(x), Some(y)) => texel(memory, x, y, layer_at.unwrap_or(0)),
+                            _ if number.ends_with("int") => border.map(|b| b as u32),
+                            _ => border.map(f32::to_bits),
+                        };
+                        mapped(texel)[channel]
                     };
                     let [x0, x1] = corner[0];
                     let [y0, y1] = corner[1];

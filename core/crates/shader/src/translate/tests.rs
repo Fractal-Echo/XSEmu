@@ -968,10 +968,33 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     assert_eq!(
         refusal(&|a| {
             a.image("image_store", 4, 0, 8, 0, 0x1, 1);
-            gather(a, "image_gather4_lz", 16, 0x1, 1);
+            gather(a, "image_gather4_lz", 8, 0x1, 1);
         }),
-        "image_gather4_lz with a gather from an image the program may store to"
+        "image_gather4_lz with a gather from an image the program also stores to"
     );
+    for name in ["image_gather4_lz", "image_gather4_c_lz"] {
+        let beside = refusal(&|a| {
+            a.image("image_store", 4, 0, 8, 0, 0x1, 1);
+            gather(a, name, 16, 0x1, 1);
+        });
+        assert_eq!(beside, "translated", "{name} beside a store it is told apart from as the program runs");
+    }
+    for name in ["image_gather4_l", "image_gather4_c_l"] {
+        let beside = refusal(&|a| {
+            a.v("v_mov_b32", 2, &[Operand::Int(0)]);
+            a.v("v_mov_b32", 3, &[Operand::Int(0)]);
+            a.image("image_store", 4, 0, 8, 0, 0x1, 1);
+            gather(a, name, 16, 0x1, 1);
+        });
+        assert_eq!(beside, "translated", "{name} at the constant level 0 beside a store told apart as the program runs");
+    }
+    for name in ["image_gather4_lz_o", "image_gather4_c_lz_o"] {
+        let beside = refusal(&|a| {
+            a.image("image_store", 4, 0, 8, 0, 0x1, 1);
+            gather(a, name, 16, 0x1, 1);
+        });
+        assert_eq!(beside, format!("{name} with a gather with texel offsets from an image a store may reach through another descriptor"));
+    }
     assert_eq!(refusal(&|a| gather(a, "image_gather4_lz", 8, 0x3, 1)), "image_gather4_lz with a gather of other than one channel");
     assert_eq!(
         refusal(&|a| gather(a, "image_gather4_c_lz", 8, 0x1, 2)),
