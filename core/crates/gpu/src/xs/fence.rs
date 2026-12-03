@@ -221,12 +221,14 @@ unsafe extern "system" fn completed(p: This) -> u64 {
 
 /// With a null event the call blocks until the value is reached, as on the PC.
 unsafe extern "system" fn set_event(p: This, value: u64, event: *mut c_void) -> Hresult {
-    super::activity::add(super::activity::Count::FenceEvent, 1);
     #[allow(clippy::redundant_closure_call)]
     let hr: Hresult = (move || -> Hresult {
         // SAFETY: the title's event handle (a host handle) or null.
         match unsafe { this(p).host.SetEventOnCompletion(value, HANDLE(event)) } {
-            Ok(()) => S_OK,
+            Ok(()) => {
+                super::activity::add(super::activity::Count::FenceEvent, 1);
+                S_OK
+            }
             Err(e) => e.code().0,
         }
     })();

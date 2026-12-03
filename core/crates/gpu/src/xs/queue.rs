@@ -504,7 +504,6 @@ fn payload(data: *const c_void, size: u32) -> Vec<u8> {
 /// queue ran before has finished on the host. The parameters (immediate threshold, extended
 /// descriptions, flags) tune the console's flip timing, which the Core's presenter owns.
 unsafe extern "system" fn present_x(p: This, count: u32, planes: *const PlaneParams, _params: *const c_void) -> Hresult {
-    super::activity::add(super::activity::Count::Present, 1);
     #[allow(clippy::redundant_closure_call)]
     let hr: Hresult = (move || -> Hresult {
         let called = super::frame::now();
@@ -519,6 +518,7 @@ unsafe extern "system" fn present_x(p: This, count: u32, planes: *const PlanePar
         let fence = q.present_fence.clone();
         frames.presented(token, called);
         q.send(Op::Present(ScreenFrame { token, planes, fence, value }, q.device.clone()));
+        super::activity::add(super::activity::Count::Present, 1);
         S_OK
     })();
     // SAFETY: the title's inputs, read only to describe a failure.

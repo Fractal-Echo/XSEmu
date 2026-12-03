@@ -32,16 +32,18 @@ pub enum Count {
     DrawDropped,
     Dispatch,
     DispatchDropped,
-    /// Submits that filled placed textures from title memory: the textures, the written pages taken, the
-    /// milliseconds the submits spent taking those pages, untiling, and in all.
+    /// Submits that filled placed textures from title memory: the textures filled, the written pages taken, the
+    /// microseconds the submits spent taking those pages, untiling, and in all (logged as milliseconds).
     Filled,
     FillPages,
-    FillTakeMs,
-    FillUntileMs,
-    FillMs,
+    FillTakeUs,
+    FillUntileUs,
+    FillUs,
 }
 
-const COUNTS: usize = Count::FillMs as usize + 1;
+const COUNTS: usize = Count::FillUs as usize + 1;
+/// The counters kept in microseconds and logged in milliseconds.
+const MICROS: [Count; 3] = [Count::FillTakeUs, Count::FillUntileUs, Count::FillUs];
 const NAMES: [&str; COUNTS] = [
     "presents",
     "frame events",
@@ -85,8 +87,9 @@ pub fn totals() -> [u64; COUNTS] {
 pub fn line(elapsed: Duration, before: &[u64; COUNTS], now: &[u64; COUNTS], loads: &[(String, f32)]) -> String {
     let counts: Vec<String> = (0..COUNTS)
         .map(|k| {
-            let gain = now[k] - before[k];
-            if gain == now[k] { format!("{} {gain}", NAMES[k]) } else { format!("{} {gain} ({})", NAMES[k], now[k]) }
+            let scale = if MICROS.iter().any(|&c| c as usize == k) { 1000 } else { 1 };
+            let (gain, total) = ((now[k] - before[k]) / scale, now[k] / scale);
+            if before[k] == 0 { format!("{} {gain}", NAMES[k]) } else { format!("{} {gain} ({total})", NAMES[k]) }
         })
         .collect();
     let loads: Vec<String> = loads.iter().map(|(name, load)| format!("{name} {:.0}%", load * 100.0)).collect();
@@ -140,9 +143,12 @@ mod tests {
         now[Count::Present as usize] = 3;
         now[Count::Submit as usize] = 40;
         before[Count::Submit as usize] = 10;
+        now[Count::FillUs as usize] = 5_400;
+        before[Count::FillUs as usize] = 1_200;
         let line = line(Duration::from_secs(20), &before, &now, &[("direct0".into(), 0.25)]);
         assert!(line.starts_with("20 s: presents 3, frame events 0,"), "{line}");
         assert!(line.contains("submits 30 (40)"), "{line}");
+        assert!(line.contains("ms filling 4 (5)"), "microseconds logged as milliseconds: {line}");
         assert!(line.ends_with("GPU busy over the last second: direct0 25%"), "{line}");
     }
 }
