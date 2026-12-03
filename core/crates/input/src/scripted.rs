@@ -9,9 +9,10 @@
 //! Readings and devices live as long as the process, as the hub does: a script makes a few hundred.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use xsemu_telemetry::Owner;
@@ -19,12 +20,15 @@ use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::thread::{Role, spawn};
 
 use crate::abi::{
-    DEVICE, DeviceInfo, E_NOINTERFACE, E_NOTIMPL, E_POINTER, ENUMERATION_ASYNC, ENUMERATION_BLOCKING, FAMILY_HID, FAMILY_XBOX_ONE,
-    GameInputString, GamepadInfo, GamepadState, Guid, IUNKNOWN, KIND_GAMEPAD, KIND_KEYBOARD, KeyState, KeyboardInfo, LABEL_UNKNOWN,
-    READING, READING_NOT_FOUND, S_OK, STATUS_CONNECTED, STATUS_INPUT_ENABLED,
+    DEVICE, DeviceInfo, E_NOINTERFACE, E_NOTIMPL, E_POINTER, ENUMERATION_BLOCKING, ENUMERATION_NONE, FAMILY_HID, FAMILY_XBOX_ONE,
+    GameInputString, GamepadInfo, GamepadState, Guid, IUNKNOWN, KIND_GAMEPAD, KIND_KEYBOARD, KIND_UI_NAVIGATION, KeyState, KeyboardInfo,
+    LABEL_UNKNOWN, READING, READING_NOT_FOUND, S_OK, STATUS_CONNECTED, STATUS_INPUT_ENABLED,
 };
 use crate::hub::{Out, Table, timestamp};
-use crate::script::{Held, Now, Player, Script, Status, set_status, update_status};
+use windows::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, ResetEvent, SetEvent};
+
+use crate::script::{Held, Now, Player, Script, Status, set_status, ui_navigation, update_status};
 use crate::title_thread;
 
 /// What the script's devices report as their status.
@@ -36,6 +40,8 @@ pub struct Device {
     table: &'static Table<{ DEVICE.slots() }>,
     kind: u32,
     info: DeviceInfo,
+    /// Its readings so far: each reading's sequence number counts the device's own.
+    sequence: AtomicU64,
 }
 
 /// One reading of a script device, as `IGameInputReading`.
@@ -65,14 +71,126 @@ static DEVICES: OnceLock<Vec<&'static Device>> = OnceLock::new();
 /// Every reading, oldest first.
 static READINGS: Mutex<Vec<&'static Reading>> = Mutex::new(Vec::new());
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
-/// Held while the Core calls title callbacks, so unregistering waits for a call under way.
+/// Held while a title callback runs, the PC's included, so callbacks run one at a time and
+/// unregistering can wait for a call under way.
 static CALLING: Mutex<()> = Mutex::new(());
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static REFS: AtomicU32 = AtomicU32::new(1);
+/// Whether the title made a dispatcher: callbacks for the script's devices then wait in [`QUEUE`]
+/// for its `Dispatch`, as GameInput's do while a dispatcher is held.
+static DISPATCHED: AtomicBool = AtomicBool::new(false);
+static QUEUE: Mutex<VecDeque<Work>> = Mutex::new(VecDeque::new());
+/// A manual-reset event set while [`QUEUE`] has work: what the Core's dispatcher's wait handles
+/// duplicate.
+static WORK_EVENT: OnceLock<usize> = OnceLock::new();
 
 thread_local! {
-    /// Whether this thread is inside a title callback the Core called (unregistering there doesn't wait).
+    /// Whether this thread is inside a title callback (unregistering there doesn't wait).
     static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A callback owed to the title.
+#[derive(Clone, Copy)]
+enum Work {
+    Reading(Registration, &'static Reading),
+    Device(Registration, &'static Device),
+}
+
+impl Work {
+    fn token(&self) -> u64 {
+        match self {
+            Work::Reading(r, _) | Work::Device(r, _) => r.token,
+        }
+    }
+
+    /// Calls the title's callback, if it is still registered.
+    fn deliver(self) {
+        if !registered(self.token()) {
+            return;
+        }
+        match self {
+            Work::Reading(r, reading) => {
+                // SAFETY: the title's GameInputReadingCallback.
+                let f: unsafe extern "system" fn(u64, usize, *const Reading, bool) = unsafe { std::mem::transmute(r.callback) };
+                // SAFETY: as above, with a reading that lives as long as the process.
+                unsafe { f(r.token, r.context, reading, false) }
+            }
+            Work::Device(r, device) => {
+                // SAFETY: the title's GameInputDeviceCallback.
+                let f: unsafe extern "system" fn(u64, usize, *const Device, u64, u32, u32) = unsafe { std::mem::transmute(r.callback) };
+                // SAFETY: as above, with a device that lives as long as the process.
+                unsafe { f(r.token, r.context, device, timestamp(), STATUS, 0) }
+            }
+        }
+    }
+}
+
+/// Runs `f`, a title callback, on this thread readied for title code, one callback at a time.
+pub(crate) fn in_callback<R>(f: impl FnOnce() -> R) -> R {
+    title_thread();
+    if IN_CALLBACK.with(Cell::get) {
+        return f();
+    }
+    let _calling = CALLING.lock().unwrap_or_else(|e| e.into_inner());
+    IN_CALLBACK.with(|c| c.set(true));
+    let r = f();
+    IN_CALLBACK.with(|c| c.set(false));
+    r
+}
+
+/// Delivers `work` now, or queues it for the title's `Dispatch` when it holds a dispatcher.
+fn send(work: Work) {
+    if DISPATCHED.load(Ordering::Acquire) {
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(work);
+        signal(true);
+    } else {
+        in_callback(|| work.deliver());
+    }
+}
+
+fn work_event() -> Option<HANDLE> {
+    let made = *WORK_EVENT.get_or_init(|| {
+        // SAFETY: an unnamed manual-reset event, never closed.
+        unsafe { CreateEventW(None, true, false, None) }.map_or(0, |h| h.0 as usize)
+    });
+    (made != 0).then_some(HANDLE(made as *mut c_void))
+}
+
+fn signal(work: bool) {
+    if let Some(event) = work_event() {
+        // SAFETY: the Core's own event.
+        let _ = unsafe { if work { SetEvent(event) } else { ResetEvent(event) } };
+    }
+}
+
+/// The title made a dispatcher: from now on the script's callbacks run in its `Dispatch`.
+pub(crate) fn dispatcher_made() {
+    DISPATCHED.store(true, Ordering::Release);
+}
+
+/// A handle that is set while the script's callbacks wait for `Dispatch`, for the caller to close.
+pub(crate) fn wait_handle() -> windows::core::Result<HANDLE> {
+    let event = work_event().ok_or_else(windows::core::Error::from_thread)?;
+    let mut dup = HANDLE::default();
+    // SAFETY: the Core's own event, duplicated into this process for the caller.
+    unsafe { DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &mut dup, 0, false, DUPLICATE_SAME_ACCESS) }?;
+    Ok(dup)
+}
+
+/// Runs the script's queued callbacks for up to `quota_us` (0: all of them) on the calling thread;
+/// true when some are left.
+pub(crate) fn dispatch(quota_us: u64) -> bool {
+    let until = Instant::now() + Duration::from_micros(quota_us);
+    loop {
+        let next = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        let Some(work) = next else {
+            signal(false);
+            return false;
+        };
+        in_callback(|| work.deliver());
+        if quota_us != 0 && Instant::now() >= until {
+            return !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        }
+    }
 }
 
 /// What the Core counts and is told while the script plays.
@@ -84,27 +202,35 @@ pub struct Hooks {
     pub on_input: fn(),
 }
 
-/// Makes the devices `script` uses and plays it on its own thread, on the clock that started at
-/// `started`. `source` names the script for the log and the overlay. Once per process.
-pub fn play(script: Script, source: String, started: Instant, hooks: Hooks) -> std::io::Result<()> {
+/// Makes the devices `script` uses, each with its first reading at rest, so a title that looks for
+/// devices from its first instruction finds them. Before the title starts; once per process.
+pub fn install(script: &Script) {
     let (keys, pad) = script.uses();
-    let made = DEVICES.get_or_init(|| {
+    DEVICES.get_or_init(|| {
         let _scope = owner_scope(Owner::CoreHeap);
-        let mut d = Vec::new();
+        let mut made = Vec::new();
         if keys {
-            d.push(&*Box::leak(Box::new(keyboard())));
+            made.push(&*Box::leak(Box::new(keyboard())));
         }
         if pad {
-            d.push(&*Box::leak(Box::new(gamepad())));
+            made.push(&*Box::leak(Box::new(gamepad())));
         }
-        d
+        for &device in &made {
+            push(device, &Held::default(), false);
+        }
+        eprintln!("xsemu-core: input script devices: {}", describe(keys, pad));
+        made
     });
-    for &device in made {
-        push(device, &Held::default(), false);
-    }
+}
+
+/// Plays `script` on its own thread, on the clock that started at `started` (the clock `--grab-at`
+/// counts); `source` names it for the log and the overlay. Installs its devices if
+/// [`install`] hasn't.
+pub fn play(script: Script, source: String, started: Instant, hooks: Hooks) -> std::io::Result<()> {
+    install(&script);
     let steps = script.steps.len();
     set_status(Status { source: source.clone(), steps, next: script.steps.first().map(|s| s.source.clone()), ..Status::default() });
-    eprintln!("xsemu-core: input script {source}: {steps} steps, devices: {}", describe(keys, pad));
+    eprintln!("xsemu-core: input script {source}: {steps} steps");
     spawn("input.script", Role::Other, move || run(Player::new(script), started, hooks)).map(|_| ())
 }
 
@@ -135,7 +261,7 @@ fn run(mut player: Player, started: Instant, hooks: Hooks) {
             (hooks.on_input)();
         }
         for &device in DEVICES.get().into_iter().flatten() {
-            if (device.kind == KIND_KEYBOARD && changed.0) || (device.kind == KIND_GAMEPAD && changed.1) {
+            if (device.kind & KIND_KEYBOARD != 0 && changed.0) || (device.kind & KIND_GAMEPAD != 0 && changed.1) {
                 push(device, &held, true);
             }
         }
@@ -157,17 +283,17 @@ fn run(mut player: Player, started: Instant, hooks: Hooks) {
     }
 }
 
-/// A new reading of `device` holding `held`; with `call`, given to the reading callbacks that want it.
+/// A new reading of `device` holding `held`; with `call`, owed to the reading callbacks that want it.
 fn push(device: &'static Device, held: &Held, call: bool) {
     let reading: &'static Reading = {
         let _scope = owner_scope(Owner::CoreHeap);
         Box::leak(Box::new(Reading {
             table: &READING_TABLE,
             device,
-            sequence: SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1,
+            sequence: device.sequence.fetch_add(1, Ordering::Relaxed) + 1,
             timestamp: timestamp(),
-            keys: if device.kind == KIND_KEYBOARD { held.key_states() } else { Vec::new() },
-            pad: if device.kind == KIND_GAMEPAD { held.gamepad() } else { GamepadState::default() },
+            keys: if device.kind & KIND_KEYBOARD != 0 { held.key_states() } else { Vec::new() },
+            pad: if device.kind & KIND_GAMEPAD != 0 { held.gamepad() } else { GamepadState::default() },
         }))
     };
     READINGS.lock().unwrap_or_else(|e| e.into_inner()).push(reading);
@@ -183,30 +309,13 @@ fn push(device: &'static Device, held: &Held, call: bool) {
         })
         .copied()
         .collect();
-    let _calling = CALLING.lock().unwrap_or_else(|e| e.into_inner());
     for r in wanted {
-        if !registered(r.token) {
-            continue;
-        }
-        callback(|| {
-            // SAFETY: the title's GameInputReadingCallback.
-            let f: unsafe extern "system" fn(u64, usize, *const Reading, bool) = unsafe { std::mem::transmute(r.callback) };
-            // SAFETY: as above, with a reading that lives as long as the process.
-            unsafe { f(r.token, r.context, reading, false) }
-        });
+        send(Work::Reading(r, reading));
     }
 }
 
 fn registered(token: u64) -> bool {
     REGISTRATIONS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r.token == token)
-}
-
-/// Runs a title callback on this thread, readied for title code.
-fn callback(f: impl FnOnce()) {
-    title_thread();
-    IN_CALLBACK.with(|c| c.set(true));
-    f();
-    IN_CALLBACK.with(|c| c.set(false));
 }
 
 /// Whether the script's devices exist.
@@ -261,21 +370,16 @@ pub(crate) fn hand_out<T>(object: &'static T, out: Out) -> i32 {
     S_OK
 }
 
-/// The reading after (`later`) or before `reference` of `kind` on `device`.
+/// The reading after (`later`) or before `reference` of `kind` on `device`, in the order they were
+/// taken; from the oldest or the newest when `reference` isn't one of the script's.
 pub(crate) fn step(reference: usize, kind: u32, device: usize, later: bool, out: Out) -> i32 {
     let readings = READINGS.lock().unwrap_or_else(|e| e.into_inner());
-    let from = if is_reading(reference) {
-        // SAFETY: one of the script's readings.
-        unsafe { &*(reference as *const Reading) }.sequence
-    } else if later {
-        0
-    } else {
-        u64::MAX
-    };
-    let found = if later {
-        readings.iter().find(|r| r.sequence > from && matching(r, kind, device))
-    } else {
-        readings.iter().rev().find(|r| r.sequence < from && matching(r, kind, device))
+    let at = readings.iter().position(|&r| r as *const Reading as usize == reference);
+    let found = match (later, at) {
+        (true, Some(n)) => readings[n + 1..].iter().find(|r| matching(r, kind, device)),
+        (true, None) => readings.iter().find(|r| matching(r, kind, device)),
+        (false, Some(n)) => readings[..n].iter().rev().find(|r| matching(r, kind, device)),
+        (false, None) => readings.iter().rev().find(|r| matching(r, kind, device)),
     };
     match found.copied() {
         Some(r) => hand_out(r, out),
@@ -312,27 +416,15 @@ pub(crate) fn register_reading(token: u64, device: usize, kind: u32, context: us
 }
 
 /// Records a device callback on the script's devices under `token` and enumerates them to it as
-/// `enumeration` asks: now, on a thread of the Core's, or not at all.
+/// `enumeration` asks: before returning, through the Core's queue (on a thread of its own, or the
+/// title's `Dispatch`), or not at all.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn register_device(token: u64, device: usize, kind: u32, status: u32, enumeration: u32, context: usize, callback: usize) {
     let r = Registration { token, devices: true, device, kind, status, context, callback };
     REGISTRATIONS.lock().unwrap_or_else(|e| e.into_inner()).push(r);
-    if callback == 0 {
+    if callback == 0 || enumeration == ENUMERATION_NONE {
         return;
     }
-    match enumeration {
-        ENUMERATION_BLOCKING => enumerate(r, false),
-        ENUMERATION_ASYNC => {
-            if let Err(e) = spawn("input.enumerate", Role::Other, move || enumerate(r, true)) {
-                eprintln!("xsemu-core: input script: no thread to enumerate its devices ({e})");
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Tells `r`'s callback about each of the script's devices it asks for, as connected.
-fn enumerate(r: Registration, on_core_thread: bool) {
     let devices: Vec<&'static Device> = DEVICES
         .get()
         .into_iter()
@@ -340,31 +432,42 @@ fn enumerate(r: Registration, on_core_thread: bool) {
         .copied()
         .filter(|d| d.kind & r.kind != 0 && (r.device == 0 || r.device == *d as *const Device as usize) && STATUS & r.status != 0)
         .collect();
-    let _calling = on_core_thread.then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()));
-    for d in devices {
-        if !registered(r.token) {
-            return;
+    if enumeration == ENUMERATION_BLOCKING {
+        for d in devices {
+            in_callback(|| Work::Device(r, d).deliver());
         }
-        let call = || {
-            // SAFETY: the title's GameInputDeviceCallback.
-            let f: unsafe extern "system" fn(u64, usize, *const Device, u64, u32, u32) = unsafe { std::mem::transmute(r.callback) };
-            // SAFETY: as above, with a device that lives as long as the process.
-            unsafe { f(r.token, r.context, d, timestamp(), STATUS, 0) }
-        };
-        if on_core_thread { callback(call) } else { call() }
+    } else if DISPATCHED.load(Ordering::Acquire) {
+        devices.into_iter().for_each(|d| send(Work::Device(r, d)));
+    } else if let Err(e) = spawn("input.enumerate", Role::Other, move || devices.into_iter().for_each(|d| send(Work::Device(r, d)))) {
+        eprintln!("xsemu-core: input script: no thread to enumerate its devices ({e})");
     }
 }
 
-/// Forgets the callbacks under `token`; unless called from inside one, waits for a call under way.
-pub(crate) fn unregister(token: u64) {
+/// Forgets the callbacks under `token` and the calls still owed to them. With `wait`, and unless
+/// called from inside a callback, waits up to that long for a callback under way; false when one
+/// still is. Without, returns at once (`StopCallback`).
+pub(crate) fn unregister(token: u64, wait: Option<Duration>) -> bool {
     let had = {
         let mut regs = REGISTRATIONS.lock().unwrap_or_else(|e| e.into_inner());
         let before = regs.len();
         regs.retain(|r| r.token != token);
         regs.len() != before
     };
-    if had && !IN_CALLBACK.with(Cell::get) {
-        drop(CALLING.lock().unwrap_or_else(|e| e.into_inner()));
+    if !had {
+        return true;
+    }
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.token() != token);
+    let Some(wait) = wait else { return true };
+    if IN_CALLBACK.with(Cell::get) {
+        return true;
+    }
+    let until = Instant::now() + wait;
+    loop {
+        match CALLING.try_lock() {
+            Ok(_) | Err(TryLockError::Poisoned(_)) => return true,
+            Err(TryLockError::WouldBlock) if Instant::now() >= until => return false,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_micros(100)),
+        }
     }
 }
 
@@ -466,14 +569,15 @@ fn keyboard() -> Device {
         platform_subtype: 0,
         native_language: string("en-US"),
     })) as *const KeyboardInfo as usize;
-    Device { table: &DEVICE_TABLE, kind: KIND_KEYBOARD, info }
+    Device { table: &DEVICE_TABLE, kind: KIND_KEYBOARD, info, sequence: AtomicU64::new(0) }
 }
 
-/// An Xbox controller (HID usage page 1, usage 5).
+/// An Xbox controller (HID usage page 1, usage 5): a gamepad, and the UI navigation its buttons give.
 fn gamepad() -> Device {
-    let mut info = info(KIND_GAMEPAD, FAMILY_XBOX_ONE, [1, 5], 0x045E, 0x0B12, "XSEmu scripted gamepad");
+    let kind = KIND_GAMEPAD | KIND_UI_NAVIGATION;
+    let mut info = info(kind, FAMILY_XBOX_ONE, [1, 5], 0x045E, 0x0B12, "XSEmu scripted gamepad");
     info.gamepad_info = Box::leak(Box::new(GamepadInfo { labels: [LABEL_UNKNOWN; 14] })) as *const GamepadInfo as usize;
-    Device { table: &DEVICE_TABLE, kind: KIND_GAMEPAD, info }
+    Device { table: &DEVICE_TABLE, kind, info, sequence: AtomicU64::new(0) }
 }
 
 /// `QueryInterface` for an object whose own interface is `own`.
@@ -637,11 +741,23 @@ unsafe extern "system" fn no_state(_: *const Reading, _out: *mut c_void) -> bool
 unsafe extern "system" fn get_gamepad_state(this: *const Reading, out: *mut GamepadState) -> bool {
     // SAFETY: a reading.
     let r = unsafe { reading(this) };
-    if r.device.kind != KIND_GAMEPAD || out.is_null() {
+    if r.device.kind & KIND_GAMEPAD == 0 || out.is_null() {
         return false;
     }
     // SAFETY: the caller's gamepad state.
     unsafe { *out = r.pad };
+    true
+}
+
+/// `GetUiNavigationState`: the gamepad's buttons as UI navigation, as a controller gives it.
+unsafe extern "system" fn get_ui_navigation_state(this: *const Reading, out: *mut u32) -> bool {
+    // SAFETY: a reading.
+    let r = unsafe { reading(this) };
+    if r.device.kind & KIND_UI_NAVIGATION == 0 || out.is_null() {
+        return false;
+    }
+    // SAFETY: the caller's `GameInputUiNavigationState`, one set of buttons.
+    unsafe { *out = ui_navigation(&r.pad) };
     true
 }
 
@@ -670,5 +786,5 @@ static READING_TABLE: Table<{ READING.slots() }> = Table([
     no_state as *const (),     // GetFlightStickState
     get_gamepad_state as *const (),
     no_state as *const (), // GetRacingWheelState
-    no_state as *const (), // GetUiNavigationState
+    get_ui_navigation_state as *const (),
 ]);

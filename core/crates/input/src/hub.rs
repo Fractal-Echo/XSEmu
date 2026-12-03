@@ -17,7 +17,6 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::System::Threading::CreateEventW;
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
@@ -25,7 +24,7 @@ use crate::abi::{
     CORE_TOKEN, DEVICE_NOT_FOUND, DISPATCHER, E_NOINTERFACE, E_NOTIMPL, E_POINTER, GAME_INPUT, Guid, IUNKNOWN, READING, READING_NOT_FOUND,
     S_OK,
 };
-use crate::{Mode, STATUS, describe, mode, scripted, title_thread};
+use crate::{Mode, STATUS, describe, mode, scripted};
 
 pub(crate) type Out = *mut *mut c_void;
 
@@ -354,35 +353,32 @@ fn register_through(
 }
 
 /// Each trampoline readies the thread for title code, then calls the title's function with its
-/// own context and the PC's arguments.
+/// own context and the PC's arguments, one title callback at a time with the script's.
 unsafe extern "system" fn on_reading(token: u64, r: *const Registration, reading: usize, overrun: bool) {
-    title_thread();
     // SAFETY: a registration stays until it is unregistered, after which GameInput calls no more.
     let r = unsafe { &*r };
     // SAFETY: the title's GameInputReadingCallback.
     let f: unsafe extern "system" fn(u64, usize, usize, bool) = unsafe { std::mem::transmute(r.callback) };
-    // SAFETY: as above.
-    unsafe { f(token, r.context, reading, overrun) }
+    // SAFETY: as above, one callback at a time.
+    scripted::in_callback(|| unsafe { f(token, r.context, reading, overrun) })
 }
 
 unsafe extern "system" fn on_device(token: u64, r: *const Registration, device: usize, timestamp: u64, current: u32, previous: u32) {
-    title_thread();
     // SAFETY: a registration stays until it is unregistered.
     let r = unsafe { &*r };
     // SAFETY: the title's GameInputDeviceCallback.
     let f: unsafe extern "system" fn(u64, usize, usize, u64, u32, u32) = unsafe { std::mem::transmute(r.callback) };
-    // SAFETY: as above.
-    unsafe { f(token, r.context, device, timestamp, current, previous) }
+    // SAFETY: as above, one callback at a time.
+    scripted::in_callback(|| unsafe { f(token, r.context, device, timestamp, current, previous) })
 }
 
 unsafe extern "system" fn on_guide_button(token: u64, r: *const Registration, device: usize, timestamp: u64, pressed: bool) {
-    title_thread();
     // SAFETY: a registration stays until it is unregistered.
     let r = unsafe { &*r };
     // SAFETY: the title's GameInputGuideButtonCallback.
     let f: unsafe extern "system" fn(u64, usize, usize, u64, bool) = unsafe { std::mem::transmute(r.callback) };
-    // SAFETY: as above.
-    unsafe { f(token, r.context, device, timestamp, pressed) }
+    // SAFETY: as above, one callback at a time.
+    scripted::in_callback(|| unsafe { f(token, r.context, device, timestamp, pressed) })
 }
 
 unsafe extern "system" fn on_keyboard_layout(
@@ -393,13 +389,12 @@ unsafe extern "system" fn on_keyboard_layout(
     current: u32,
     previous: u32,
 ) {
-    title_thread();
     // SAFETY: a registration stays until it is unregistered.
     let r = unsafe { &*r };
     // SAFETY: the title's GameInputKeyboardLayoutCallback.
     let f: unsafe extern "system" fn(u64, usize, usize, u64, u32, u32) = unsafe { std::mem::transmute(r.callback) };
-    // SAFETY: as above.
-    unsafe { f(token, r.context, device, timestamp, current, previous) }
+    // SAFETY: as above, one callback at a time.
+    scripted::in_callback(|| unsafe { f(token, r.context, device, timestamp, current, previous) })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -504,7 +499,7 @@ unsafe extern "system" fn register_keyboard_layout_callback(
 }
 
 unsafe extern "system" fn stop_callback(this: *const Hub, token: u64) {
-    scripted::unregister(token);
+    scripted::unregister(token, None);
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
     if hub.host == 0 || token & CORE_TOKEN != 0 {
@@ -516,11 +511,11 @@ unsafe extern "system" fn stop_callback(this: *const Hub, token: u64) {
 }
 
 unsafe extern "system" fn unregister_callback(this: *const Hub, token: u64, timeout_us: u64) -> bool {
-    scripted::unregister(token);
+    let ours = scripted::unregister(token, Some(std::time::Duration::from_micros(timeout_us)));
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
     if hub.host == 0 || token & CORE_TOKEN != 0 {
-        return true;
+        return ours;
     }
     let (h, f) = host!(hub, "UnregisterCallback", unsafe extern "system" fn(usize, u64, u64) -> bool);
     // SAFETY: the PC's method, with the caller's arguments.
@@ -536,7 +531,7 @@ unsafe extern "system" fn unregister_callback(this: *const Hub, token: u64, time
             None => regs.gone.push(token),
         }
     }
-    done
+    done && ours
 }
 
 unsafe extern "system" fn create_dispatcher(this: *const Hub, out: Out) -> i32 {
@@ -546,13 +541,105 @@ unsafe extern "system" fn create_dispatcher(this: *const Hub, out: Out) -> i32 {
         return E_POINTER;
     }
     if hub.host == 0 {
+        scripted::dispatcher_made();
         // SAFETY: the caller's out pointer.
         unsafe { *out = &CORE_DISPATCHER as *const CoreDispatcher as *mut c_void };
         return S_OK;
     }
     let (h, f) = host!(hub, "CreateDispatcher", unsafe extern "system" fn(usize, Out) -> i32);
+    let mut theirs = std::ptr::null_mut();
     // SAFETY: the PC's method, with the caller's arguments.
-    unsafe { f(h, out) }
+    let hr = unsafe { f(h, &mut theirs) };
+    if hr < 0 || theirs.is_null() {
+        return none(out, if hr < 0 { hr } else { E_POINTER });
+    }
+    scripted::dispatcher_made();
+    let wrapper = {
+        let _scope = owner_scope(Owner::CoreHeap);
+        Box::into_raw(Box::new(HostDispatcher { table: &HOST_DISPATCHER_TABLE, host: theirs as usize }))
+    };
+    // SAFETY: the caller's out pointer.
+    unsafe { *out = wrapper as *mut c_void };
+    S_OK
+}
+
+/// The PC's dispatcher behind one of the Core's, so the title's `Dispatch` also runs the callbacks
+/// owed for the script's devices. It forwards everything else, its count included; the wrapper
+/// itself is never freed (a title makes one or two).
+#[repr(C)]
+struct HostDispatcher {
+    table: &'static Table<{ DISPATCHER.slots() }>,
+    host: usize,
+}
+
+static HOST_DISPATCHER_TABLE: Table<{ DISPATCHER.slots() }> = Table([
+    host_dispatcher_query as *const (),
+    host_dispatcher_add_ref as *const (),
+    host_dispatcher_release as *const (),
+    host_dispatch as *const (),
+    host_open_wait_handle as *const (),
+]);
+
+/// The PC's dispatcher's method in `slot`.
+///
+/// # Safety
+/// `this` is a [`HostDispatcher`].
+unsafe fn theirs(this: *const HostDispatcher, slot: usize) -> (usize, usize) {
+    // SAFETY: as the caller promises; the PC's dispatcher has the console's table (abi.rs).
+    unsafe {
+        let h = (*this).host;
+        (h, *(*(h as *const *const usize)).add(slot))
+    }
+}
+
+unsafe extern "system" fn host_dispatcher_query(this: *const HostDispatcher, iid: *const Guid, out: Out) -> i32 {
+    if out.is_null() || iid.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the caller's interface ID and out pointer; a wrapper.
+    unsafe {
+        if *iid == IUNKNOWN || *iid == DISPATCHER.iid {
+            host_dispatcher_add_ref(this);
+            *out = this as *mut c_void;
+            return S_OK;
+        }
+        *out = std::ptr::null_mut();
+    }
+    E_NOINTERFACE
+}
+
+unsafe extern "system" fn host_dispatcher_add_ref(this: *const HostDispatcher) -> u32 {
+    // SAFETY: a wrapper; the PC's AddRef.
+    unsafe {
+        let (h, f) = theirs(this, 1);
+        std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u32>(f)(h)
+    }
+}
+
+unsafe extern "system" fn host_dispatcher_release(this: *const HostDispatcher) -> u32 {
+    // SAFETY: a wrapper; the PC's Release.
+    unsafe {
+        let (h, f) = theirs(this, 2);
+        std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u32>(f)(h)
+    }
+}
+
+/// The script's callbacks first, then the PC's.
+unsafe extern "system" fn host_dispatch(this: *const HostDispatcher, quota_us: u64) -> bool {
+    let more = scripted::dispatch(quota_us);
+    // SAFETY: a wrapper; the PC's Dispatch.
+    unsafe {
+        let (h, f) = theirs(this, DISPATCHER.slot("Dispatch"));
+        std::mem::transmute::<usize, unsafe extern "system" fn(usize, u64) -> bool>(f)(h, quota_us) || more
+    }
+}
+
+unsafe extern "system" fn host_open_wait_handle(this: *const HostDispatcher, out: *mut HANDLE) -> i32 {
+    // SAFETY: a wrapper; the PC's OpenWaitHandle.
+    unsafe {
+        let (h, f) = theirs(this, DISPATCHER.slot("OpenWaitHandle"));
+        std::mem::transmute::<usize, unsafe extern "system" fn(usize, *mut HANDLE) -> i32>(f)(h, out)
+    }
 }
 
 unsafe extern "system" fn create_aggregate_device(this: *const Hub, kind: u32, out: Out) -> i32 {
@@ -629,7 +716,8 @@ unsafe extern "system" fn set_focus_policy(this: *const Hub, policy: u32) {
     unsafe { f(h, policy) }
 }
 
-/// The Core's `IGameInputDispatcher`, for the Core's GameInput: nothing to dispatch, ever.
+/// The Core's `IGameInputDispatcher`, for the Core's GameInput: the callbacks owed for an input
+/// script's devices, none without one.
 #[repr(C)]
 pub struct CoreDispatcher {
     table: &'static Table<{ DISPATCHER.slots() }>,
@@ -665,17 +753,16 @@ unsafe extern "system" fn static_ref(_: *const c_void) -> u32 {
     1
 }
 
-unsafe extern "system" fn dispatch(_: *const CoreDispatcher, _quota_us: u64) -> bool {
-    false
+unsafe extern "system" fn dispatch(_: *const CoreDispatcher, quota_us: u64) -> bool {
+    scripted::dispatch(quota_us)
 }
 
-/// A handle that is never signalled: there is never work to dispatch.
+/// A handle that is set while callbacks for the script's devices wait for `Dispatch`.
 unsafe extern "system" fn open_wait_handle(_: *const CoreDispatcher, out: *mut HANDLE) -> i32 {
     if out.is_null() {
         return E_POINTER;
     }
-    // SAFETY: a fresh unnamed manual-reset event, handed to the caller, who closes it.
-    match unsafe { CreateEventW(None, true, false, None) } {
+    match scripted::wait_handle() {
         Ok(event) => {
             // SAFETY: the caller's out pointer.
             unsafe { *out = event };

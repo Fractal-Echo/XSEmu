@@ -19,14 +19,17 @@
 //! When: `<s>s` is seconds from the run's start (the clock `--grab-at` counts), `+<s>s` seconds after the
 //! step before finished (its last key released), `present <n>` the title's `PresentX` calls and
 //! `frame <n>` the title's frames the Core has shown. A step fires when every condition it names holds,
-//! and never before the step before it.
+//! never before the step before it has finished and at least [`GAP`] after that, so a release always
+//! reaches the title before the next press. Once the title shows frames, each change also waits for
+//! [`FRAMES_BETWEEN`] frames since the one before (at most [`FRAME_WAIT`]), so a title that reads once a
+//! frame misses none.
 //!
 //! What: `key <name>`, `pad <control>`, `text "<characters>"`, each with `hold <s>` (default
 //! [`HOLD`]; for `text`, each character's press and the gap after it, default [`TYPE_HOLD`]).
 
 use std::time::Duration;
 
-use crate::abi::{GamepadState, KeyState, buttons};
+use crate::abi::{GamepadState, KeyState, buttons, ui};
 
 /// How long a key or button is held unless the step says.
 pub const HOLD: Duration = Duration::from_millis(200);
@@ -499,19 +502,29 @@ pub struct Fired {
     pub line: usize,
 }
 
-/// Plays a script: each poll gives the inputs due by then, in order.
+/// The least time between one step's last input and the next step's first, so the title sees a
+/// release before the next press, however soon the next step is due.
+pub const GAP: Duration = HOLD;
+/// Once the title shows frames, each change waits until this many more have been shown since the
+/// change before, so a title that reads its devices once a frame sees every change...
+pub const FRAMES_BETWEEN: u64 = 2;
+/// ...for at most this long, so input never sticks while the title shows no frames.
+pub const FRAME_WAIT: Duration = Duration::from_secs(1);
+
+/// Plays a script: each poll gives at most one change, the inputs due together, so each change is
+/// a reading of its own.
 pub struct Player {
     steps: Vec<Step>,
     next: usize,
-    /// When the step before finished: its last input's time.
-    finished: Duration,
+    /// When the latest inputs were given, and the frames shown then.
+    given: Option<(Duration, u64)>,
     /// Inputs given a time and not yet due, in time order, with their step's line.
     pending: Vec<(Duration, Input, usize)>,
 }
 
 impl Player {
     pub fn new(script: Script) -> Player {
-        Player { steps: script.steps, next: 0, finished: Duration::ZERO, pending: Vec::new() }
+        Player { steps: script.steps, next: 0, given: None, pending: Vec::new() }
     }
 
     /// The steps fired so far, and all of them.
@@ -529,33 +542,49 @@ impl Player {
         self.next == self.steps.len() && self.pending.is_empty()
     }
 
-    fn ready(&self, step: &Step, now: Now) -> bool {
-        self.pending.is_empty()
-            && now.elapsed >= step.at
-            && now.elapsed >= self.finished + step.after
-            && now.frames >= step.frame
-            && now.presents >= step.present
+    /// Whether the title has had the frames to see the latest change.
+    fn seen(&self, now: Now) -> bool {
+        self.given.is_none_or(|(at, frames)| now.frames == 0 || now.frames >= frames + FRAMES_BETWEEN || now.elapsed >= at + FRAME_WAIT)
     }
 
-    /// The inputs due by `now`: those already timed, then each step whose conditions now hold.
-    /// A step fires only once the inputs of the step before are all given.
+    /// When the step before finished: its last input given (the start for the first step).
+    fn finished(&self) -> Duration {
+        self.given.map_or(Duration::ZERO, |(at, _)| at)
+    }
+
+    fn ready(&self, step: &Step, now: Now) -> bool {
+        let gap = if self.given.is_some() { step.after.max(GAP) } else { step.after };
+        self.pending.is_empty()
+            && now.elapsed >= step.at
+            && now.elapsed >= self.finished() + gap
+            && now.frames >= step.frame
+            && now.presents >= step.present
+            && self.seen(now)
+    }
+
+    /// The next change due by `now`, if one is: the next inputs already timed, else the first of a
+    /// step whose conditions now hold. A step fires only once the step before has given all its
+    /// inputs.
     pub fn poll(&mut self, now: Now) -> Vec<Fired> {
-        let mut out = Vec::new();
         loop {
-            let due = self.pending.iter().take_while(|(t, ..)| *t <= now.elapsed).count();
-            out.extend(self.pending.drain(..due).map(|(_, input, line)| Fired { input, line }));
-            if !self.pending.is_empty() {
-                return out;
+            if let Some(&(first, ..)) = self.pending.first() {
+                if first > now.elapsed || !self.seen(now) {
+                    return Vec::new();
+                }
+                let together = self.pending.iter().take_while(|(t, ..)| *t == first).count();
+                self.given = Some((now.elapsed, now.frames));
+                return self.pending.drain(..together).map(|(_, input, line)| Fired { input, line }).collect();
             }
-            let Some(step) = self.steps.get(self.next) else { return out };
+            let Some(step) = self.steps.get(self.next) else { return Vec::new() };
             if !self.ready(step, now) {
-                return out;
+                return Vec::new();
             }
             let fired = now.elapsed;
-            let inputs = step.inputs();
-            self.finished = fired + inputs.last().map_or(Duration::ZERO, |(t, _)| *t);
-            self.pending = inputs.into_iter().map(|(t, input)| (fired + t, input, step.line)).collect();
+            self.pending = step.inputs().into_iter().map(|(t, input)| (fired + t, input, step.line)).collect();
             self.next += 1;
+            if self.pending.is_empty() {
+                self.given = Some((now.elapsed, now.frames));
+            }
         }
     }
 
@@ -566,7 +595,8 @@ impl Player {
             return Some(*t);
         }
         let step = self.steps.get(self.next)?;
-        (step.frame == 0 && step.present == 0).then(|| step.at.max(self.finished + step.after))
+        let gap = if self.given.is_some() { step.after.max(GAP) } else { step.after };
+        (step.frame == 0 && step.present == 0).then(|| step.at.max(self.finished() + gap))
     }
 }
 
@@ -640,6 +670,44 @@ impl Held {
     pub fn gamepad(&self) -> GamepadState {
         self.pad
     }
+}
+
+/// How far a stick or trigger goes before it counts as a direction or a press in UI navigation.
+const UI_THRESHOLD: f32 = 0.5;
+
+/// A gamepad state as the UI navigation an Xbox controller gives: menu and view, A to accept, B to
+/// cancel, X and Y and the stick clicks as the four contexts, the d-pad and left stick as
+/// directions, the shoulders and triggers as pages, the right stick as scrolling.
+pub fn ui_navigation(pad: &GamepadState) -> u32 {
+    let mut out = 0;
+    let pairs = [
+        (buttons::MENU, ui::MENU),
+        (buttons::VIEW, ui::VIEW),
+        (buttons::A, ui::ACCEPT),
+        (buttons::B, ui::CANCEL),
+        (buttons::X, ui::CONTEXT1),
+        (buttons::Y, ui::CONTEXT2),
+        (buttons::LEFT_THUMBSTICK, ui::CONTEXT3),
+        (buttons::RIGHT_THUMBSTICK, ui::CONTEXT4),
+        (buttons::DPAD_UP, ui::UP),
+        (buttons::DPAD_DOWN, ui::DOWN),
+        (buttons::DPAD_LEFT, ui::LEFT),
+        (buttons::DPAD_RIGHT, ui::RIGHT),
+        (buttons::LEFT_SHOULDER, ui::PAGE_LEFT),
+        (buttons::RIGHT_SHOULDER, ui::PAGE_RIGHT),
+    ];
+    for (b, u) in pairs {
+        if pad.buttons & b != 0 {
+            out |= u;
+        }
+    }
+    let past = |v: f32, bit: u32| if v >= UI_THRESHOLD { bit } else { 0 };
+    out |= past(pad.left_trigger, ui::PAGE_UP) | past(pad.right_trigger, ui::PAGE_DOWN);
+    out |= past(pad.left_thumbstick_y, ui::UP) | past(-pad.left_thumbstick_y, ui::DOWN);
+    out |= past(-pad.left_thumbstick_x, ui::LEFT) | past(pad.left_thumbstick_x, ui::RIGHT);
+    out |= past(pad.right_thumbstick_y, ui::SCROLL_UP) | past(-pad.right_thumbstick_y, ui::SCROLL_DOWN);
+    out |= past(-pad.right_thumbstick_x, ui::SCROLL_LEFT) | past(pad.right_thumbstick_x, ui::SCROLL_RIGHT);
+    out
 }
 
 /// Where the script is, for the log and the overlay.
@@ -732,21 +800,54 @@ mod tests {
         assert_eq!(names(&p.poll(at(1.0))), ["key F down"]);
         assert_eq!(p.wake(), Some(Duration::from_millis(1500)));
         assert_eq!(names(&p.poll(at(1.6))), ["key F up"]);
-        assert_eq!(p.wake(), Some(Duration::from_millis(2500)), "+1s counts from the release");
-        assert!(p.poll(at(2.4)).is_empty());
-        let fired = p.poll(at(2.5));
+        assert_eq!(p.wake(), Some(Duration::from_millis(2600)), "+1s counts from the release as given");
+        assert!(p.poll(at(2.5)).is_empty());
+        let fired = p.poll(at(2.6));
         assert_eq!((names(&fired), fired[0].line), (vec!["pad A down".to_string()], 2));
         assert_eq!(names(&p.poll(at(10.0))), ["pad A up"]);
         assert!(p.done() && p.wake().is_none());
     }
 
     #[test]
-    fn a_late_poll_gives_what_is_due_and_holds_still_count_from_the_press() {
+    fn a_late_poll_gives_one_change_and_the_next_press_waits_out_the_gap() {
         let mut p = Player::new(parse("1s key A\n1.1s key B\n").unwrap());
         assert_eq!(names(&p.poll(at(5.0))), ["key A down"], "a late press is still held for its whole hold");
-        assert_eq!(names(&p.poll(at(5.2))), ["key A up", "key B down"], "B was due long ago, and fires once A is released");
-        assert_eq!(names(&p.poll(at(5.4))), ["key B up"]);
+        assert_eq!(names(&p.poll(at(5.2))), ["key A up"], "one change a poll: the release is a reading of its own");
+        assert!(p.poll(at(5.3)).is_empty(), "B was due long ago, and waits the gap after the release");
+        assert_eq!(names(&p.poll(at(5.4))), ["key B down"]);
+        assert_eq!(names(&p.poll(at(5.6))), ["key B up"]);
         assert!(p.done());
+    }
+
+    #[test]
+    fn the_same_button_twice_is_two_presses_with_a_release_between() {
+        let mut p = Player::new(parse("1s pad A\n1.1s pad A\n+0s pad A").unwrap());
+        let mut held = Held::default();
+        let mut changes = Vec::new();
+        for ms in (0..4000).step_by(10) {
+            let fired = p.poll(at(ms as f64 / 1000.0));
+            for f in &fired {
+                held.apply(f.input);
+            }
+            if !fired.is_empty() {
+                changes.push((ms, held.gamepad().buttons));
+            }
+        }
+        let a = buttons::A;
+        assert_eq!(changes, [(1000, a), (1200, 0), (1400, a), (1600, 0), (1800, a), (2000, 0)]);
+    }
+
+    #[test]
+    fn once_frames_show_each_change_waits_for_two_of_them() {
+        let mut p = Player::new(parse("0s pad A hold 0.1\n").unwrap());
+        let frames = |s: f64, frames| Now { elapsed: Duration::from_secs_f64(s), frames, presents: 0 };
+        assert_eq!(names(&p.poll(frames(0.0, 5))), ["pad A down"]);
+        assert!(p.poll(frames(0.2, 6)).is_empty(), "one frame since the press: the title may not have read it");
+        assert_eq!(names(&p.poll(frames(0.25, 7))), ["pad A up"]);
+        let mut p = Player::new(parse("0s pad A hold 0.1\n").unwrap());
+        p.poll(frames(0.0, 5));
+        assert!(p.poll(frames(0.9, 5)).is_empty());
+        assert_eq!(names(&p.poll(frames(1.0, 5))), ["pad A up"], "never stuck while no frames come");
     }
 
     #[test]
@@ -797,6 +898,21 @@ mod tests {
         h.apply(Input::PadUp(Control::Button(buttons::A)));
         h.apply(Input::PadUp(Control::LeftStick(0.0, -1.0)));
         assert_eq!((h.gamepad().buttons, h.gamepad().left_thumbstick_y), (0, 0.0));
+    }
+
+    #[test]
+    fn the_pad_gives_ui_navigation_as_a_controller_does() {
+        let pad = |buttons, lx, ly, rt| GamepadState {
+            buttons,
+            left_thumbstick_x: lx,
+            left_thumbstick_y: ly,
+            right_trigger: rt,
+            ..GamepadState::default()
+        };
+        assert_eq!(ui_navigation(&pad(buttons::A | buttons::DPAD_DOWN, 0.0, 0.0, 0.0)), ui::ACCEPT | ui::DOWN);
+        assert_eq!(ui_navigation(&pad(buttons::B | buttons::MENU, 0.0, 0.0, 0.0)), ui::CANCEL | ui::MENU);
+        assert_eq!(ui_navigation(&pad(0, -1.0, 0.3, 1.0)), ui::LEFT | ui::PAGE_DOWN, "past half way counts, under doesn't");
+        assert_eq!(ui_navigation(&GamepadState::default()), 0);
     }
 
     #[test]

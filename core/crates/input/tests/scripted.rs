@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use xsemu_input::abi::{
-    CORE_TOKEN, DEVICE, DeviceInfo, ENUMERATION_BLOCKING, FAMILY_XBOX_ONE, GAME_INPUT, GamepadState, KIND_GAMEPAD, KIND_KEYBOARD, KeyState,
-    READING, S_OK, STATUS_CONNECTED, STATUS_INPUT_ENABLED, buttons,
+    CORE_TOKEN, DEVICE, DeviceInfo, ENUMERATION_BLOCKING, FAMILY_XBOX_ONE, GAME_INPUT, GamepadState, KIND_GAMEPAD, KIND_KEYBOARD,
+    KIND_UI_NAVIGATION, KeyState, READING, S_OK, STATUS_CONNECTED, STATUS_INPUT_ENABLED, buttons,
 };
 use xsemu_input::hub::Hub;
 use xsemu_input::script::parse;
@@ -30,15 +30,21 @@ static KEYBOARD: AtomicUsize = AtomicUsize::new(0);
 static PAD_READINGS: AtomicUsize = AtomicUsize::new(0);
 static KEY_READINGS: AtomicUsize = AtomicUsize::new(0);
 static INPUTS: AtomicU64 = AtomicU64::new(0);
+/// What a callback found wrong: asserting there would abort the process instead of failing the test.
+static WRONG: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "system" fn on_device(_: u64, context: usize, device: *const c_void, _: u64, current: u32, previous: u32) {
-    assert_eq!((current, previous), (STATUS_CONNECTED | STATUS_INPUT_ENABLED, 0), "connected, from nothing");
+    if (current, previous) != (STATUS_CONNECTED | STATUS_INPUT_ENABLED, 0) {
+        WRONG.fetch_add(1, Ordering::SeqCst);
+    }
     let seen = if context == 1 { &PAD } else { &KEYBOARD };
     seen.store(device as usize, Ordering::SeqCst);
 }
 
 unsafe extern "system" fn on_reading(_: u64, context: usize, reading: *const c_void, overrun: bool) {
-    assert!(!overrun && is_reading(reading as usize));
+    if overrun || !is_reading(reading as usize) {
+        WRONG.fetch_add(1, Ordering::SeqCst);
+    }
     let count = if context == 1 { &PAD_READINGS } else { &KEY_READINGS };
     count.fetch_add(1, Ordering::SeqCst);
 }
@@ -74,9 +80,8 @@ fn keys(reading: *const c_void) -> Vec<KeyState> {
 #[test]
 fn a_script_presses_its_gamepad_and_keyboard_as_devices_deliver_readings() {
     let hub = Hub::new(0) as *const c_void;
-    let script = parse("0.2s pad A hold 0.2\n+0.1s pad left_stick 0.5 -1 hold 0.2\n+0.1s key F hold 0.2\n").unwrap();
-    play(script, "test".into(), Instant::now(), Hooks { counts, on_input }).unwrap();
-    assert!(status().is_some_and(|s| s.steps == 3 && s.source == "test"));
+    let script = parse("1s pad A hold 0.2\n+0.1s pad left_stick 0.5 -1 hold 0.2\n+0.1s key F hold 0.2\n").unwrap();
+    xsemu_input::scripted::install(&script);
 
     let current: unsafe extern "system" fn(*const c_void, u32, usize, Out) -> i32 = slot(hub, GAME_INPUT.slot("GetCurrentReading"));
     let previous: unsafe extern "system" fn(*const c_void, usize, u32, usize, Out) -> i32 =
@@ -102,6 +107,8 @@ fn a_script_presses_its_gamepad_and_keyboard_as_devices_deliver_readings() {
         let mut r = std::ptr::null_mut();
         assert_eq!(current(hub, KIND_GAMEPAD, 0, &mut r), S_OK);
         assert_eq!(pad(r), GamepadState::default(), "the pad's first reading is at rest");
+        play(script, "test".into(), Instant::now(), Hooks { counts, on_input }).unwrap();
+        assert!(status().is_some_and(|s| s.steps == 3 && s.source == "test"));
 
         let until = Instant::now() + Duration::from_secs(5);
         let (mut saw_a, mut saw_stick, mut saw_f) = (false, false, false);
@@ -129,6 +136,15 @@ fn a_script_presses_its_gamepad_and_keyboard_as_devices_deliver_readings() {
         assert_eq!(PAD_READINGS.load(Ordering::SeqCst), 4, "A down, A up, stick out, stick back");
         assert_eq!(KEY_READINGS.load(Ordering::SeqCst), 2);
         assert_eq!(INPUTS.load(Ordering::SeqCst), 6);
+        assert_eq!(WRONG.load(Ordering::SeqCst), 0, "every callback had what GameInput gives");
+        let ui: unsafe extern "system" fn(*const c_void, *mut u32) -> bool = slot(before, READING.slot("GetUiNavigationState"));
+        let mut nav = 0u32;
+        assert!(ui(before, &mut nav), "the pad gives UI navigation too");
+        assert_eq!(
+            nav,
+            xsemu_input::abi::ui::RIGHT | xsemu_input::abi::ui::DOWN,
+            "the stick at (0.5, -1): half way right counts, and down"
+        );
 
         let mut owner = std::ptr::null_mut();
         let get_device: unsafe extern "system" fn(*const c_void, Out) = slot(r, READING.slot("GetDevice"));
@@ -138,7 +154,7 @@ fn a_script_presses_its_gamepad_and_keyboard_as_devices_deliver_readings() {
         let info = &*info(gamepad);
         assert_eq!(
             (info.info_size, info.supported_input, info.device_family, info.vendor_id),
-            (320, KIND_GAMEPAD, FAMILY_XBOX_ONE, 0x045E)
+            (320, KIND_GAMEPAD | KIND_UI_NAVIGATION, FAMILY_XBOX_ONE, 0x045E)
         );
         assert!(info.gamepad_info != 0 && info.keyboard_info == 0 && info.display_name != 0);
         let mut found = std::ptr::null_mut();

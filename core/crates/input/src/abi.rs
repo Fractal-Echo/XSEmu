@@ -191,6 +191,7 @@ pub const INSUFFICIENT_FORCE_FEEDBACK_RESOURCES: i32 = 0x838A_0006_u32 as i32;
 /// `GameInputKind` bits.
 pub const KIND_KEYBOARD: u32 = 0x0000_0010;
 pub const KIND_GAMEPAD: u32 = 0x0004_0000;
+pub const KIND_UI_NAVIGATION: u32 = 0x0100_0000;
 
 /// `GameInputDeviceStatus` bits.
 pub const STATUS_CONNECTED: u32 = 0x1;
@@ -221,6 +222,30 @@ pub mod buttons {
     pub const RIGHT_SHOULDER: u32 = 0x0800;
     pub const LEFT_THUMBSTICK: u32 = 0x1000;
     pub const RIGHT_THUMBSTICK: u32 = 0x2000;
+}
+
+/// `GameInputUiNavigationButtons` bits.
+pub mod ui {
+    pub const MENU: u32 = 0x0000_0001;
+    pub const VIEW: u32 = 0x0000_0002;
+    pub const ACCEPT: u32 = 0x0000_0004;
+    pub const CANCEL: u32 = 0x0000_0008;
+    pub const UP: u32 = 0x0000_0010;
+    pub const DOWN: u32 = 0x0000_0020;
+    pub const LEFT: u32 = 0x0000_0040;
+    pub const RIGHT: u32 = 0x0000_0080;
+    pub const CONTEXT1: u32 = 0x0000_0100;
+    pub const CONTEXT2: u32 = 0x0000_0200;
+    pub const CONTEXT3: u32 = 0x0000_0400;
+    pub const CONTEXT4: u32 = 0x0000_0800;
+    pub const PAGE_UP: u32 = 0x0000_1000;
+    pub const PAGE_DOWN: u32 = 0x0000_2000;
+    pub const PAGE_LEFT: u32 = 0x0000_4000;
+    pub const PAGE_RIGHT: u32 = 0x0000_8000;
+    pub const SCROLL_UP: u32 = 0x0001_0000;
+    pub const SCROLL_DOWN: u32 = 0x0002_0000;
+    pub const SCROLL_LEFT: u32 = 0x0004_0000;
+    pub const SCROLL_RIGHT: u32 = 0x0008_0000;
 }
 
 /// `GameInputKeyState`: one key held, as a keyboard reading lists it.

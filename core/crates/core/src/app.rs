@@ -112,6 +112,7 @@ fn main_loop(
             let script = xsemu_input::script::parse(&text).map_err(|e| {
                 windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, format!("input script {}: {e}", path.display()))
             })?;
+            xsemu_input::scripted::install(&script);
             Some((script, path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())))
         }
         None => None,
