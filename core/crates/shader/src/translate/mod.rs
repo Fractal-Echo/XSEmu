@@ -151,6 +151,7 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Resu
             entry.inputs = p.inputs.clone();
             entry.outputs = p.outputs.clone();
             entry.pixel.depth_output = p.depth_output();
+            entry.pixel.sample_frequency = p.sample_frequency();
             entry.dependencies = p.dependencies();
             entry
         }

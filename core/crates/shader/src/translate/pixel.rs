@@ -158,6 +158,11 @@ impl Pixel {
         Ok(p)
     }
 
+    /// Whether the program runs per sample: it reads barycentrics at the sample.
+    pub fn sample_frequency(&self) -> bool {
+        self.inputs.iter().any(|e| matches!(e.interp, interp::LINEAR_SAMPLE | interp::LINEAR_NOPERSPECTIVE_SAMPLE))
+    }
+
     pub fn depth_output(&self) -> bool {
         self.written[usize::from(MRTZ)] != 0
     }
