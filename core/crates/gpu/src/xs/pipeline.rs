@@ -511,7 +511,7 @@ fn host_graphics_from(device: &ComPtr<Device>, source: &Arc<Source>) -> Result<P
 
 /// `CreateDerivedGraphicsPipelineStateX(base, count, changes, iid, out)`: a pipeline running `base`'s programs with
 /// some of its state replaced. `changes` holds `count` records, each a `u32` kind and the state it replaces
-/// ([`graphics::derive`]); the kind seen so far is a blend state, one record a call. No record copies `base`; more
+/// ([`graphics::derive`]); the kinds seen so far are a depth-stencil and a blend state, one record a call. No record copies `base`; more
 /// than one, or other kinds, are refused by name.
 pub unsafe extern "system" fn create_derived_graphics_x(
     p: *mut Com<Device>,

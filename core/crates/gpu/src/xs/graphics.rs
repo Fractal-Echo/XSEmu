@@ -422,25 +422,36 @@ pub fn stream(stream: &[u8]) -> Result<Graphics, Refused> {
     check(g)
 }
 
-/// The kind of `CreateDerivedGraphicsPipelineStateX` change record that replaces the blend state: the kind, then a
-/// `D3D12_BLEND_DESC`.
+/// The kind of `CreateDerivedGraphicsPipelineStateX` change record that replaces the depth-stencil state: the kind,
+/// then a `D3D12_DEPTH_STENCIL_DESC`.
+pub const CHANGE_DEPTH_STENCIL: u32 = 0;
+/// The kind that replaces the blend state: the kind, then a `D3D12_BLEND_DESC`.
 pub const CHANGE_BLEND: u32 = 2;
 
 /// The bytes of a change record of `kind`, the kind included; `None` for a kind the Core doesn't read.
 pub fn change_bytes(kind: u32) -> Option<usize> {
-    (kind == CHANGE_BLEND).then_some(4 + size_of::<Blend>())
+    match kind {
+        CHANGE_DEPTH_STENCIL => Some(4 + 52),
+        CHANGE_BLEND => Some(4 + size_of::<Blend>()),
+        _ => None,
+    }
 }
 
-/// `g` with one `CreateDerivedGraphicsPipelineStateX` change record applied, checked as [`check`] does; a kind the
-/// Core doesn't read, or a record too short for its kind, refused by name.
+/// `g` with one `CreateDerivedGraphicsPipelineStateX` change record applied, checked as [`check`] does: a new
+/// depth-stencil state keeps `g`'s depth bounds test, which its description doesn't hold. A kind the Core doesn't
+/// read, or a record too short for its kind, is refused by name.
 pub fn derive(g: Graphics, record: &[u8]) -> Result<Graphics, Refused> {
     let Some(kind) = u32_at(record, 0) else {
         return refuse(E_INVALIDARG, "a change record with no kind");
     };
+    let short = || Refused { hr: E_INVALIDARG, why: format!("a change record of kind {kind} in {} bytes", record.len()) };
     let mut g = g;
-    match (kind, value::<Blend>(record, 4)) {
-        (CHANGE_BLEND, Some(blend)) => g.blend = blend,
-        (CHANGE_BLEND, None) => return refuse(E_INVALIDARG, format!("a blend change of {} bytes", record.len())),
+    match kind {
+        CHANGE_DEPTH_STENCIL => {
+            let ds = depth_stencil(record, 4, false).ok_or_else(short)?;
+            g.depth_stencil = DepthStencil { depth_bounds: g.depth_stencil.depth_bounds, ..ds };
+        }
+        CHANGE_BLEND => g.blend = value(record, 4).ok_or_else(short)?,
         _ => return refuse(E_NOTIMPL, format!("a change record of kind {kind}")),
     }
     check(g)
@@ -644,10 +655,26 @@ mod tests {
         );
         assert_eq!(Graphics { blend: g.blend, ..derived }, g, "only the blend state changes");
         let why = |r: &[u8]| derive(g, r).unwrap_err();
-        assert!(why(&record[..100]).why.contains("a blend change of 100 bytes"));
+        assert!(why(&record[..100]).why.contains("a change record of kind 2 in 100 bytes"));
         assert!(why(&[3, 0, 0, 0]).why.contains("a change record of kind 3"));
         assert!(why(&[2, 0]).why.contains("no kind"));
         assert_eq!(change_bytes(3), None);
+    }
+
+    #[test]
+    fn a_derived_pipeline_takes_its_change_records_depth_stencil_state() {
+        let mut g = Graphics { vs: Bytecode { at: 1, bytes: 4 }, targets: 1, ..Graphics::default() };
+        g.depth_stencil.depth_bounds = 1;
+        let words = [0u32, 0, 0, 8, 1, 0xFF, 1, 1, 7, 3, 1, 1, 1, 4];
+        let record: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(record.len(), change_bytes(CHANGE_DEPTH_STENCIL).unwrap());
+        let derived = derive(g, &record).unwrap();
+        let ds = derived.depth_stencil;
+        assert_eq!((ds.depth_enable, ds.depth_write_mask, ds.depth_func, ds.stencil_enable, ds.depth_bounds), (0, 0, 8, 1, 1));
+        let face = |f: Face| (f.fail, f.depth_fail, f.pass, f.func, f.read_mask, f.write_mask);
+        assert_eq!((face(ds.front), face(ds.back)), ((1, 1, 7, 3, 0xFF, 0), (1, 1, 1, 4, 0xFF, 0)), "INCR on EQUAL in front");
+        assert_eq!(Graphics { depth_stencil: g.depth_stencil, ..derived }, g, "only the depth-stencil state changes");
+        assert!(derive(g, &record[..40]).unwrap_err().why.contains("a change record of kind 0 in 40 bytes"));
     }
 
     #[test]
