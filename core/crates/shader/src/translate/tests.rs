@@ -809,8 +809,9 @@ fn samples_beside_stores_filter_the_write_view_in_valid_dxil() {
 }
 
 /// Samples with implicit derivatives (plain and biased, of 1D, 2D and 2D array images) beside a store in a pixel
-/// program and in a compute program (its quads shader model 6.6's), through T#s the translation tells apart from the store's only as it runs: the level they pick from the read
-/// view decides between filtering the write view at level 0 and sampling the read view.
+/// program and in a compute program (its quads shader model 6.6's), through T#s the translation tells apart from the
+/// store's only as it runs: the level they pick from the read view decides between filtering the write view at level 0
+/// and sampling the read view.
 #[test]
 fn implicit_samples_beside_stores_pick_their_view_by_level_in_valid_dxil() {
     use crate::container::native::{RootParam, RootType};
