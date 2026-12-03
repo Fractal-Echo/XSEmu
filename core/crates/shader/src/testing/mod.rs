@@ -2903,7 +2903,8 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// one names the stored image, filtered in the shader through its write view (bilinear with clamp, point with wrap,
 /// bilinear with mirror and an opaque white border, and point when magnifying and bilinear when minifying, also by
 /// `image_sample_l` at level 0 and 2.5, inside and outside the image), and one an image only read (point sampled: the
-/// host's bilinear weights off texel centres round its own way). Then each
+/// host's bilinear weights off texel centres round its own way); then gathers through the stored image's write view,
+/// gathered in the shader: with clamp, with mirror and the border, and compared (less). Then each
 /// 32-bit image atomic, returning the value before it and not, on uint, sint and float images (a
 /// float image's in compare-exchange loops), one with A16, each lane at its own texel. Gathers come before the atomics:
 /// one channel of an RGBA8 unorm and an RGBA8 uint image with wrap and with mirror and clamp, and of an R32 float 2D
@@ -3188,7 +3189,16 @@ fn image_cases() -> Vec<Case> {
             a.image("image_sample_l", d, 46, 16, 60, 0xF, 1);
         }
         a.image("image_sample_l", 28, 46, 24, 52, 0xF, 1);
-        let dump: Vec<Operand> = (4..19).chain(20..32).map(v).collect();
+        a.image("image_gather4_lz", 32, 42, 16, 48, 0x1, 1);
+        a.image("image_gather4_lz", 36, 42, 16, 56, 0x2, 1);
+        for (k, x) in [2 | 2 << 3 | 1 << 12, 0xFFF << 12, 0, 0].into_iter().enumerate() {
+            a.sop1("s_mov_b32", Sgpr(64 + k as u8), Literal(x));
+        }
+        a.v("v_mov_b32", 69, &[Literal(0.2f32.to_bits())]);
+        a.v("v_mov_b32", 70, &[v(42)]);
+        a.v("v_mov_b32", 71, &[v(43)]);
+        a.image("image_gather4_c_lz", 64, 69, 16, 64, 0x1, 1);
+        let dump: Vec<Operand> = (4..19).chain(20..40).chain(64..68).map(v).collect();
         let floats = vec![true; dump.len()];
         out.push(image_case(format!("image-samples-beside-stores-{wave:?}"), wave, a.finish(), images, dump, floats));
 

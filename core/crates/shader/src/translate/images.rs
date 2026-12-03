@@ -17,13 +17,15 @@
 //! (`Translated::samples` counts samples); a write view has no sampling, so a sample through one is filtered in the
 //! shader ([`Filter`]). `image_gather4_lz` and `image_gather4_c_lz` gather one channel of a 2D image's or 2D array's
 //! read view (`TextureGather`, `TextureGatherCmp` with the S# itself; a compared gather of an integer format gives 0,
-//! as the host compares floats only). A view's component type has to match its
+//! as the host compares floats only); one told apart from a store's T# as the program runs gathers, at the store's
+//! slot, the write view's four texels in the shader as a bilinear sample's at level 0 would read them, with the S#'s
+//! addressing, border colour and comparison. A view's component type has to match its
 //! format's, which is only known when the shader runs, so each access branches on the T#'s number format (in the SGPRs
 //! the load filled): UINT and SINT formats go through an integer view, every other format through a float one (a
 //! float image's atomics as compare-exchanges). A load gives the channels `dmask` picks, in order, to `v[vdata]` on, and a store writes
 //! the ones it picks, the rest 0; with D16 16 bits each, two to a VGPR, and with A16 the address likewise. Refused by
 //! name: `image_load_mip` from an image the program also stores to or may (a write view is one mip), a sample from an
-//! image the program also stores to, a gather from one it may store to, a gather of other than one channel, a load beside a store through a T# at an SGPR offset, cube and multisampled
+//! image the program also stores to, a gather from one it also stores to, a gather of other than one channel, a load beside a store through a T# at an SGPR offset, cube and multisampled
 //! images, TFE and LWE, 64-bit and D16 atomics, and the atomics DXIL has no operation for (`inc`, `dec` and the float
 //! ones).
 
@@ -270,8 +272,8 @@ pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut Plac
             View::WriteIfStoredAt(_) if *op == Op::ImageLoadMip => {
                 return Err(Refusal::Form(*op, "a mip load from an image a store may reach through another descriptor"));
             }
-            View::Write | View::WriteIfStoredAt(_) if gathers(*op).is_some() => {
-                return Err(Refusal::Form(*op, "a gather from an image the program may store to"));
+            View::Write if gathers(*op).is_some() => {
+                return Err(Refusal::Form(*op, "a gather from an image the program also stores to"));
             }
             View::Write if is_sample(*op) => {
                 return Err(Refusal::Form(*op, "a sample from an image the program also stores to"));
@@ -505,6 +507,12 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
                 let channel = m.dmask.trailing_zeros();
                 match (compare, float) {
                     (true, false) => vec![cx.i32(0); 4],
+                    _ if written => {
+                        let word3 = word3.expect("a write view's T# word 3");
+                        let filter = Filter::read(cx, m.ssamp);
+                        let compared = reference.filter(|_| compare).map(|r| (r, compare_func(cx, m.ssamp)));
+                        gathered_written(cx, view, &filter, &address[..coords], m.dim, channel, word3, compared, float)
+                    }
                     (true, true) => {
                         never_or_compared(cx, m.ssamp, |cx| gathered(cx, view, sampler, &address[..coords], channel, reference, true))
                     }
@@ -532,7 +540,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
                 let at: Vec<Value> = (0..3).map(|c| if c < coords { address[c] } else { undef }).collect();
                 texture_load(cx, view, mip, &at, float)
             };
-            let channels = match word3.filter(|_| written) {
+            let channels = match word3.filter(|_| written && gather.is_none()) {
                 Some(word3) => (0..4).map(|c| select(cx, word3, c, &channels, float)).collect(),
                 None => channels,
             };
@@ -831,6 +839,75 @@ fn never_or_compared(cx: &mut Ctx<'_, '_>, ssamp: u8, compared: impl FnOnce(&mut
     results.into_iter().map(|r| cx.b.phi(cx.t.i32, vec![(r, from), (zero, skip)])).collect()
 }
 
+/// A gather of channel `channel` (before the T#'s DST_SEL in `word3` picks it) through the write view `view`, gathered
+/// here as [`taps`] reads a bilinear sample at level 0 with `f`'s addressing and border colour: the four texels in
+/// D3D's order (the console's), as four i32 values. Compared (`compared`: the reference and the S#'s comparison), each
+/// is 1.0 where the comparison of the reference with the texel passes, else 0.
+#[allow(clippy::too_many_arguments)]
+fn gathered_written(
+    cx: &mut Ctx<'_, '_>,
+    view: Value,
+    f: &Filter,
+    c: &[Value],
+    dim: u8,
+    channel: u32,
+    word3: Value,
+    compared: Option<(Value, Value)>,
+    float: bool,
+) -> Vec<Value> {
+    let undef = cx.b.module.undef(cx.t.i32);
+    let taps = taps(cx, view, f, true, c, dim);
+    let border: Vec<Value> = border_colour(cx, f).into_iter().map(|b| cx.bitcast(b, cx.t.i32)).collect();
+    let texels: Vec<Value> = taps
+        .iter()
+        .map(|(at, inside, _)| {
+            let at: Vec<Value> = (0..3).map(|i| at.get(i).copied().unwrap_or(undef)).collect();
+            let texel = texture_load(cx, view, undef, &at, float);
+            let texel: Vec<Value> = match inside {
+                Some(inside) => texel.iter().zip(&border).map(|(&t, &b)| cx.b.select(*inside, t, b)).collect(),
+                None => texel,
+            };
+            select(cx, word3, channel, &texel, float)
+        })
+        .collect();
+    [1, 3, 2, 0]
+        .into_iter()
+        .map(|k| {
+            let Some((reference, func)) = compared else { return texels[k] };
+            let t = cx.bitcast(texels[k], cx.t.f32);
+            let pass = compares(cx, func, reference, t);
+            let (one, zero) = (cx.i32(0x3F80_0000), cx.i32(0));
+            cx.b.select(pass, one, zero)
+        })
+        .collect()
+}
+
+/// The S# in SGPRs from `ssamp`'s DEPTH_COMPARE_FUNC (i32).
+fn compare_func(cx: &mut Ctx<'_, '_>, ssamp: u8) -> Value {
+    let word0 = cx.get(Slot::from(ssamp));
+    let k = cx.i32(12);
+    let f = cx.b.bin(BinOp::LShr, word0, k);
+    let mask = cx.i32(7);
+    cx.b.bin(BinOp::And, f, mask)
+}
+
+/// Whether `reference` compared with `texel` under DEPTH_COMPARE_FUNC `func` passes: never, less, equal, less or
+/// equal, greater, not equal, greater or equal, always (`reference < texel` for less; not equal holds for a NaN).
+fn compares(cx: &mut Ctx<'_, '_>, func: Value, reference: Value, texel: Value) -> Value {
+    let preds = [Pred::FOlt, Pred::FOeq, Pred::FOle, Pred::FOgt, Pred::FUne, Pred::FOge];
+    let mut pass = cx.b.module.i1(false);
+    for (k, pred) in preds.into_iter().enumerate() {
+        let is = cx.i32(k as i64 + 1);
+        let is = cx.b.cmp(Pred::IEq, func, is);
+        let p = cx.b.cmp(pred, reference, texel);
+        pass = cx.b.select(is, p, pass);
+    }
+    let seven = cx.i32(7);
+    let always = cx.b.cmp(Pred::IEq, func, seven);
+    let yes = cx.b.module.i1(true);
+    cx.b.select(always, yes, pass)
+}
+
 /// `TextureGather` (`TextureGatherCmp` with `reference`) of a read view at the float coordinates `c` of a 2D image or
 /// 2D array: one channel of the four texels a bilinear sample at level 0 would read, in D3D's order (the console's), as
 /// four i32 values. A compared gather gives 1.0 where the S#'s comparison of `reference` with the texel passes.
@@ -1024,8 +1101,18 @@ fn filtered(cx: &mut Ctx<'_, '_>, view: Value, f: &Filter, c: &[Value], dim: u8,
     bilinear.into_iter().zip(point).map(|(a, b)| cx.b.select(linear, a, b)).collect()
 }
 
-/// [`filtered`] with bilinear filtering or point sampling.
-fn filtered_as(cx: &mut Ctx<'_, '_>, view: Value, f: &Filter, linear: bool, c: &[Value], dim: u8) -> Vec<Value> {
+/// The texels a sample at level 0 through `view` reads at the float coordinates `c` as `f` addresses them, point or
+/// bilinear: each one's coordinates (the layer last), whether it is inside the image where its mode has a border,
+/// and its weight where bilinear. In the order the reference interpreter sums them: the first axis outermost.
+#[allow(clippy::type_complexity)]
+fn taps(
+    cx: &mut Ctx<'_, '_>,
+    view: Value,
+    f: &Filter,
+    linear: bool,
+    c: &[Value],
+    dim: u8,
+) -> Vec<(Vec<Value>, Option<Value>, Option<Value>)> {
     let undef = cx.b.module.undef(cx.t.i32);
     let (spatial, layer) = match dim {
         0 => (1, None),
@@ -1091,7 +1178,12 @@ fn filtered_as(cx: &mut Ctx<'_, '_>, view: Value, f: &Filter, linear: bool, c: &
             tap.0.push(at);
         }
     }
-    let border: Vec<Value> = (0..4)
+    taps
+}
+
+/// The border colour `f`'s BORDER_COLOR_TYPE names, as four f32s.
+fn border_colour(cx: &mut Ctx<'_, '_>, f: &Filter) -> Vec<Value> {
+    (0..4)
         .map(|ch| {
             let mut v = cx.f32(BORDERS[0][ch]);
             for (k, b) in BORDERS.iter().enumerate().skip(1) {
@@ -1102,7 +1194,14 @@ fn filtered_as(cx: &mut Ctx<'_, '_>, view: Value, f: &Filter, linear: bool, c: &
             }
             v
         })
-        .collect();
+        .collect()
+}
+
+/// [`filtered`] with bilinear filtering or point sampling.
+fn filtered_as(cx: &mut Ctx<'_, '_>, view: Value, f: &Filter, linear: bool, c: &[Value], dim: u8) -> Vec<Value> {
+    let undef = cx.b.module.undef(cx.t.i32);
+    let taps = taps(cx, view, f, linear, c, dim);
+    let border = border_colour(cx, f);
     let mut sum: Vec<Value> = Vec::new();
     for (at, inside, w) in taps {
         let at: Vec<Value> = (0..3).map(|i| at.get(i).copied().unwrap_or(undef)).collect();
