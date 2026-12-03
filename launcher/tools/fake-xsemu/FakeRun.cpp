@@ -69,7 +69,8 @@ const QJsonArray& settingsSchema()
     static const QJsonArray schema = QJsonDocument::fromJson(R"j([
         {"id":"present.vsync","group":"Present","label":"Vsync","help":"Wait for the display's refresh.","apply":"live","default":true,"type":"bool"},
         {"id":"present.frame_cap","group":"Present","label":"Frame cap","help":"0: no cap.","apply":"live","default":0,"type":"int","min":0,"max":360,"unit":"fps"},
-        {"id":"overlay.corner","group":"Overlay","label":"Corner","help":"Where the overlay sits.","apply":"live","default":"left","type":"choice","options":["left","right"]}
+        {"id":"overlay.corner","group":"Overlay","label":"Corner","help":"Where the overlay sits.","apply":"live","default":"left","type":"choice","options":["left","right"]},
+        {"id":"console.profile","group":"System","label":"Console","help":"The console the title is told it runs on.","apply":"restart","default":"series_s","type":"choice","options":["series_s","series_x"]}
     ])j").array();
     return schema;
 }
@@ -194,6 +195,15 @@ void FakeRun::start()
         if (!m_socket.waitForConnected(3000))
             std::fprintf(stderr, "fake-xsemu: could not connect to control pipe %s\n", qPrintable(m_o.pipe));
     }
+    if (speaksSettings()) {
+        for (const QJsonValue& d : settingsSchema())
+            m_settingValues.insert(d.toObject().value(QStringLiteral("id")).toString(), d.toObject().value(QStringLiteral("default")));
+        for (const auto& [id, value] : readSettingsFile(m_o.settingsFile)) {
+            const std::optional<QJsonObject> def = settingDef(id);
+            if (const std::optional<QJsonValue> v = def ? acceptSetting(*def, value) : std::nullopt)
+                m_settingValues.insert(id, *v);
+        }
+    }
     QJsonObject hello{{QStringLiteral("ev"), QStringLiteral("hello")},
                       {QStringLiteral("proto"), speaksSettings() ? 2 : 1},
                       {QStringLiteral("pid"), QCoreApplication::applicationPid()},
@@ -208,21 +218,15 @@ void FakeRun::start()
         return;
     }
     hello.insert(QStringLiteral("title"), QDir(m_o.folder).dirName());
-    hello.insert(QStringLiteral("device_type"), QStringLiteral("lockhart"));
+    // like the Core, the hello names the console its console.profile chose when it started
+    const bool seriesX = m_settingValues.value(QStringLiteral("console.profile")) == QJsonValue(QStringLiteral("series_x"));
+    hello.insert(QStringLiteral("device_type"), seriesX ? QStringLiteral("anaconda") : QStringLiteral("lockhart"));
     if (m_o.hostHwnd != 0)
         hello.insert(QStringLiteral("hwnd"), QString::number(static_cast<qulonglong>(m_scene->winId()), 16));
     send(hello);
     sendState("booting");
-    if (speaksSettings()) {
-        for (const QJsonValue& d : settingsSchema())
-            m_settingValues.insert(d.toObject().value(QStringLiteral("id")).toString(), d.toObject().value(QStringLiteral("default")));
-        for (const auto& [id, value] : readSettingsFile(m_o.settingsFile)) {
-            const std::optional<QJsonObject> def = settingDef(id);
-            if (const std::optional<QJsonValue> v = def ? acceptSetting(*def, value) : std::nullopt)
-                m_settingValues.insert(id, *v);
-        }
+    if (speaksSettings())
         sendSettings();
-    }
     m_stats.start();
     const int bootMs = m_o.scenario == QLatin1String("slow_boot") ? 8000 : 1500;
     QTimer::singleShot(bootMs, this, &FakeRun::enterRunning);

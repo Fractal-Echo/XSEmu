@@ -27,6 +27,7 @@ private slots:
     void runProfileValidation();
     void titleConfigAtLaunch();
     void consolePinForDexNom();
+    void consoleReachesTheCoreSettingsFile();
     void qualityPresets();
     void warmupClassification();
     void warmupResume();
@@ -282,6 +283,85 @@ void TestSettings::runProfileValidation()
     QCOMPARE(bad.errors[3], QStringLiteral("Line 5: XCL_A is already set on line 1."));
     QCOMPARE(bad.errors[4], QStringLiteral("Line 6: write it as KEY=VALUE."));
     QVERIFY(bad.errors[5].startsWith(QLatin1String("Line 7: \"\"")));
+}
+
+// the Console choice reaches the XSEmu Core as console.profile in its per-title settings file, and a
+// console.profile the Core reports changed (F3) becomes the game's Console choice, so the next launch
+// writes back the same value
+void TestSettings::consoleReachesTheCoreSettingsFile()
+{
+    QTemporaryDir dir;
+    qputenv("XCL_DATA_ROOT", dir.filePath(QStringLiteral("xcl")).toUtf8());
+    AppSettings s(dir.filePath(QStringLiteral("s.ini")));
+    const QString id = QStringLiteral("Northwind.Title");
+    const QString key = QLatin1String(LaunchConfig::kConsoleProfile);
+    const RunnerSpec core; // the protocol Core runs as either console
+    TitleConfig cfg(Paths::coreSettingsToml(id));
+
+    QCOMPARE(LaunchConfig::consoleProfile(QStringLiteral("lockhart")), QStringLiteral("series_s"));
+    QCOMPARE(LaunchConfig::consoleProfile(QStringLiteral("anaconda")), QStringLiteral("series_x"));
+    QCOMPARE(LaunchConfig::deviceTypeForProfile(QStringLiteral("series_s")), QStringLiteral("lockhart"));
+    QCOMPARE(LaunchConfig::deviceTypeForProfile(QStringLiteral("series_x")), QStringLiteral("anaconda"));
+    QVERIFY(LaunchConfig::deviceTypeForProfile(QStringLiteral("series_z")).isEmpty());
+
+    // a fresh title: the file is created with the Series S default only
+    QVERIFY(!cfg.exists());
+    QVERIFY(LaunchConfig::prepareCoreSettings(s, id, core));
+    QCOMPARE(cfg.values(), (QVariantMap{{key, QStringLiteral("series_s")}}));
+
+    // the Settings default, then the game's own choice, which wins; every other line stays
+    QFile f(cfg.path());
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write("# mine\n\"present.vsync\" = false\n\"console.profile\" = \"series_s\"\n\"overlay.corner\" = \"right\"\n");
+    f.close();
+    s.setDefaultDeviceType(QStringLiteral("anaconda"));
+    QVERIFY(LaunchConfig::prepareCoreSettings(s, id, core));
+    QCOMPARE(cfg.value(key).toString(), QStringLiteral("series_x"));
+    s.setGameOverride(id, QStringLiteral("device_type"), QStringLiteral("lockhart"));
+    QVERIFY(LaunchConfig::prepareCoreSettings(s, id, core));
+    {
+        // closed before the next write: Windows can't replace a file that is still open
+        QFile written(cfg.path());
+        QVERIFY(written.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(written.readAll()),
+                 QStringLiteral("# mine\n\"present.vsync\" = false\n\"console.profile\" = \"series_s\"\n\"overlay.corner\" = \"right\"\n"));
+    }
+
+    // a hand-edited value the Core can't read is replaced
+    QVERIFY(cfg.set(key, 1));
+    QVERIFY(LaunchConfig::prepareCoreSettings(s, id, core));
+    QCOMPARE(cfg.value(key), QVariant(QStringLiteral("series_s")));
+
+    // a runner with one console preset writes that console
+    RunnerSpec pinned;
+    pinned.consoleOnly = QStringLiteral("anaconda");
+    QVERIFY(LaunchConfig::prepareCoreSettings(s, id, pinned));
+    QCOMPARE(cfg.value(key).toString(), QStringLiteral("series_x"));
+
+    // F3 picks Series X on a Series S game whose Settings default is S too: the game's Console choice
+    // follows, and the next launch keeps it
+    s.setDefaultDeviceType(QStringLiteral("lockhart"));
+    LaunchConfig::followCoreSetting(s, id, key, QStringLiteral("series_x"));
+    QCOMPARE(s.gameOverrides(id).value(QStringLiteral("device_type")).toString(), QStringLiteral("anaconda"));
+    QVERIFY(cfg.set(key, QStringLiteral("series_x")));
+    QVERIFY(LaunchConfig::prepareCoreSettings(s, id, core));
+    QCOMPARE(cfg.value(key).toString(), QStringLiteral("series_x"));
+
+    // a value that already matches the choice leaves a game on Default; other ids and unknown values change nothing
+    s.setDefaultDeviceType(QStringLiteral("anaconda"));
+    s.clearGameOverride(id, QStringLiteral("device_type"));
+    LaunchConfig::followCoreSetting(s, id, key, QStringLiteral("series_x"));
+    QVERIFY(!s.gameOverrides(id).contains(QStringLiteral("device_type")));
+    LaunchConfig::followCoreSetting(s, id, key, QStringLiteral("series_z"));
+    LaunchConfig::followCoreSetting(s, id, key, 1);
+    LaunchConfig::followCoreSetting(s, id, QStringLiteral("present.vsync"), QStringLiteral("series_s"));
+    QVERIFY(!s.gameOverrides(id).contains(QStringLiteral("device_type")));
+    LaunchConfig::followCoreSetting(s, id, key, QStringLiteral("series_s"));
+    QCOMPARE(s.gameOverrides(id).value(QStringLiteral("device_type")).toString(), QStringLiteral("lockhart"));
+    // and picking the Settings default in F3 puts the game back on Default
+    LaunchConfig::followCoreSetting(s, id, key, QStringLiteral("series_x"));
+    QVERIFY(!s.gameOverrides(id).contains(QStringLiteral("device_type")));
+    QCOMPARE(LaunchConfig::chosenDeviceType(s, id), QStringLiteral("anaconda"));
 }
 
 void TestSettings::titleConfigAtLaunch()

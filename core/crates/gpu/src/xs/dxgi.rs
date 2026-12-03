@@ -313,7 +313,7 @@ fn desc2(a: &DxgiAdapter) -> DXGI_ADAPTER_DESC2 {
     DXGI_ADAPTER_DESC2 {
         Description: name,
         VendorId: AMD,
-        SharedSystemMemory: xsemu_memory::profile::current().title_memory() as usize,
+        SharedSystemMemory: xsemu_memory::profile::budget().total as usize,
         AdapterLuid: a.device.inner.gpu.luid,
         GraphicsPreemptionGranularity: DXGI_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY,
         ComputePreemptionGranularity: DXGI_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY,

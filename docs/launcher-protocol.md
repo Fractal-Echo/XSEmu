@@ -114,6 +114,22 @@ top-level line per setting changed, keyed by its quoted id (`"present.frame_cap"
 `settings` are not saved, so a setting never changed keeps following the Core's default. The Core never
 writes the user's settings files.
 
+One setting has a second home in the launcher: `console.profile` (`series_s` or `series_x`), which is
+the game's Console choice on its details page (else Settings, Console; `lockhart` is Series S,
+`anaconda` Series X). The Core reads it only from the settings file, so that file is where the two
+meet. Before every run the launcher writes the game's Console choice there as
+`"console.profile" = "series_s"` (`LaunchConfig::prepareCoreSettings`), replacing only that line,
+so the file exists when the Core starts (a write that fails is said in the run's log). When the Core
+reports `console.profile` changed (F3, or the launcher's `set`), the launcher saves it in the file like
+any setting and also makes it the game's own Console choice, unless that already gives the same
+console; picking the Settings default puts the game back on Default (`LaunchConfig::followCoreSetting`).
+A Series X picked in F3 therefore shows on the details page and is written back unchanged on the next
+run, and a choice made on the details page between runs replaces the file's value. The Core applies
+`console.profile` on restart, so a change in F3 takes effect on the next run either way. A hand edit
+can still part them (a `[console]` table with its own `profile`, or a file that isn't valid TOML, which
+the Core ignores whole): when the `hello` of a v2 Core names another `device_type` than the game's
+Console choice, the launcher says so in the run's log.
+
 Launcher → Core:
 
 ```json
@@ -133,7 +149,8 @@ The Core also reads a profile at start with
 `run --settings <file.toml>`: `[present]` `frame_cap = 60`, or `"present.frame_cap" = 60`. When the
 game's Core settings file exists, the launcher passes it there, before the game folder:
 `run --host-hwnd <hex> --control-pipe <name> --settings <data root>\<title>\core-settings.toml <game folder>`.
-An entry the Core can't use is reported on its stderr and skipped; the rest still apply.
+An entry the Core can't use is reported on its stderr and skipped; the rest still apply. A file that
+isn't valid TOML is reported and ignored whole.
 
 ## Warm-up (`warm-up --progress-json`)
 

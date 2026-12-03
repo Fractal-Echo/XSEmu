@@ -8,8 +8,8 @@
 #include <QButtonGroup>
 #include <QHBoxLayout>
 
-// device_type: written into each title's xcl.toml at launch (LaunchConfig), unless the game has its
-// own override.
+// device_type: written into each title's xcl.toml and, as console.profile, its Core settings file at
+// launch (LaunchConfig), unless the game has its own override. The Core owns each model's memory figures.
 QWidget* SettingsSections::console(Services& s)
 {
     const SettingsKit::Section sec = SettingsKit::makeSection(
@@ -20,10 +20,10 @@ QWidget* SettingsSections::console(Services& s)
     auto* h = new QHBoxLayout(cards);
     h->setContentsMargins(0, 0, 0, 0);
     h->setSpacing(10);
-    auto* seriesS = new ChoiceCard(QStringLiteral("Series S"), QStringLiteral("lockhart · 8 GB title memory"),
+    auto* seriesS = new ChoiceCard(QStringLiteral("Series S"), QStringLiteral("lockhart"),
                                    QStringLiteral("Lower resolution targets and smaller allocations. The model XSEmu Core is tuned for."),
                                    QStringLiteral("DEFAULT"));
-    auto* seriesX = new ChoiceCard(QStringLiteral("Series X"), QStringLiteral("anaconda · 13.5 GB title memory"),
+    auto* seriesX = new ChoiceCard(QStringLiteral("Series X"), QStringLiteral("anaconda"),
                                    QStringLiteral("Higher resolution targets and bigger allocations. Needs much more RAM and VRAM."));
     auto* group = new QButtonGroup(cards);
     group->addButton(seriesS, 0);

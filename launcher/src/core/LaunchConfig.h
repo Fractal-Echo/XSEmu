@@ -59,6 +59,24 @@ QString deviceType(const AppSettings& settings, const QString& titleId, const Ru
 // "Series X" or "Series S", for a device_type value.
 QString consoleLabel(const QString& deviceType);
 
+// The XSEmu Core's setting for the console (core/crates/core/src/main.rs), and its values:
+// "series_s" for lockhart, "series_x" for anaconda. deviceTypeForProfile is empty for any other value.
+inline constexpr char kConsoleProfile[] = "console.profile";
+QString consoleProfile(const QString& deviceType);
+QString deviceTypeForProfile(const QString& profile);
+
+// The game's Console choice reaches the XSEmu Core through one file, the title's Core settings file
+// (Paths::coreSettingsToml), which the Core reads with run --settings. Before the Core starts, this
+// writes the console the game runs as with `runner` there as console.profile, when the file says
+// otherwise; every other line stays. False when the file cannot be written (tested).
+bool prepareCoreSettings(const AppSettings& settings, const QString& titleId, const RunnerSpec& runner);
+
+// A setting the Core reports changed (F3 or the launcher's set) that the launcher also keeps:
+// console.profile becomes the game's own Console choice, unless that already gives the same console,
+// so the next prepareCoreSettings writes back what the player picked in F3; picking the Settings
+// default puts the game back on Default. Other ids are ignored (tested).
+void followCoreSetting(AppSettings& settings, const QString& titleId, const QString& id, const QVariant& value);
+
 // Writes titleValues() into the title's xcl.toml where they differ, and creates the crash dump folder
 // when crash dumps are on. False when xcl.toml cannot be written.
 bool prepareTitle(const AppSettings& settings, const QString& titleId);

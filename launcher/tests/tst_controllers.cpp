@@ -65,6 +65,8 @@ private slots:
     void kelvaroqOptionsReachItsRuns();
     void gameRunPauseResumeStop();
     void coreSettingsAreKeptPerGame();
+    void consoleChoiceAndF3AgreeOnTheCoresConsole();
+    void aConsoleTheCoreDidNotTakeIsLogged();
     void playAndWarmupShareTheRunEnvironment();
     void gameCrash();
     void gameFilesMissing();
@@ -1235,7 +1237,7 @@ void TestControllers::coreSettingsAreKeptPerGame()
     QSignalSpy refused(&emu, &EmulatorController::coreSettingError);
     QString error;
     QVERIFY2(emu.start(game, 0, &error), qPrintable(error));
-    QTRY_COMPARE_WITH_TIMEOUT(emu.coreSettingsSchema().size(), 3, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(emu.coreSettingsSchema().size(), 4, 10000);
     QCOMPARE(emu.hello()->proto, 2);
     QCOMPARE(emu.coreSettingsSchema().first().id, QStringLiteral("present.vsync"));
     QCOMPARE(emu.coreSettingValues().value(QStringLiteral("present.frame_cap")), QJsonValue(0));
@@ -1258,18 +1260,106 @@ void TestControllers::coreSettingsAreKeptPerGame()
     QFile saved(file);
     QVERIFY(saved.open(QIODevice::ReadOnly));
     QCOMPARE(QString::fromUtf8(saved.readAll()),
-             QStringLiteral("\"present.vsync\" = false\n\"present.frame_cap\" = 360\n\"overlay.corner\" = \"right\"\n"));
+             QStringLiteral("\"console.profile\" = \"series_s\"\n\"present.vsync\" = false\n\"present.frame_cap\" = 360\n\"overlay.corner\" = \"right\"\n"));
     QVERIFY(!QFileInfo::exists(Paths::coreSettingsToml(other.titleId())));
     emu.stop();
     QVERIFY(exited.wait(10000));
 
     // the next run passes the file with --settings, and the Core starts with what was saved
     QVERIFY2(emu.start(game, 0, &error), qPrintable(error));
-    QTRY_COMPARE_WITH_TIMEOUT(emu.coreSettingsSchema().size(), 3, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(emu.coreSettingsSchema().size(), 4, 10000);
     const QJsonObject values = emu.coreSettingValues();
     QCOMPARE(values.value(QStringLiteral("present.vsync")), QJsonValue(false));
     QCOMPARE(values.value(QStringLiteral("present.frame_cap")), QJsonValue(360));
     QCOMPARE(values.value(QStringLiteral("overlay.corner")), QJsonValue(QStringLiteral("right")));
+    emu.stop();
+    QVERIFY(exited.wait(10000));
+}
+
+// The game's Console choice reaches the Core as console.profile in its settings file; a Series X
+// picked in F3 becomes the game's Console choice, so the next launch starts as Series X again
+void TestControllers::consoleChoiceAndF3AgreeOnTheCoresConsole()
+{
+    qputenv("FAKE_XSEMU_SCENARIO", "settings");
+    const Game game = fixtureGame(QStringLiteral("Signal Garden"));
+    const QString id = game.titleId();
+    const QString file = Paths::coreSettingsToml(id);
+    const QString profile = QLatin1String(LaunchConfig::kConsoleProfile);
+    EmulatorController emu(*m_settings, *m_gate);
+    QSignalSpy exited(&emu, &EmulatorController::exited);
+    QString error;
+    const auto run = [&](const char* device, const char* choice) {
+        QVERIFY2(emu.start(game, 0, &error), qPrintable(error));
+        QTRY_COMPARE_WITH_TIMEOUT(emu.coreSettingsSchema().size(), 4, 10000);
+        QCOMPARE(emu.hello()->deviceType, QLatin1String(device));
+        QCOMPARE(emu.coreSettingValues().value(profile), QJsonValue(QLatin1String(choice)));
+        QCOMPARE(TitleConfig(file).value(profile), QVariant(QLatin1String(choice)));
+    };
+    const auto stop = [&] {
+        emu.stop();
+        QVERIFY(exited.wait(10000));
+    };
+
+    // Game details: this game is a Series X
+    m_settings->setGameOverride(id, QStringLiteral("device_type"), QStringLiteral("anaconda"));
+    run("anaconda", "series_x");
+    if (QTest::currentTestFailed())
+        return;
+    stop();
+    if (QTest::currentTestFailed())
+        return;
+
+    // back to Series S on Game details while nothing runs: the next launch rewrites the file
+    m_settings->setGameOverride(id, QStringLiteral("device_type"), QStringLiteral("lockhart"));
+    run("lockhart", "series_s");
+    if (QTest::currentTestFailed())
+        return;
+    // F3 picks Series X (a restart setting): saved in the file and in the game's Console choice
+    emu.setCoreSetting(profile, QStringLiteral("series_x"));
+    QTRY_COMPARE_WITH_TIMEOUT(TitleConfig(file).value(profile), QVariant(QStringLiteral("series_x")), 5000);
+    QCOMPARE(m_settings->gameOverrides(id).value(QStringLiteral("device_type")).toString(), QStringLiteral("anaconda"));
+    QCOMPARE(LaunchConfig::chosenDeviceType(*m_settings, id), QStringLiteral("anaconda"));
+    stop();
+    if (QTest::currentTestFailed())
+        return;
+
+    // the next launch keeps what F3 picked instead of reverting it
+    run("anaconda", "series_x");
+    if (QTest::currentTestFailed())
+        return;
+    stop();
+    if (QTest::currentTestFailed())
+        return;
+}
+
+// A hand-edited [console] table outvotes the line the launcher writes: the Core's hello names another
+// console than the game's Console choice, and the run's log says where to look
+void TestControllers::aConsoleTheCoreDidNotTakeIsLogged()
+{
+    qputenv("FAKE_XSEMU_SCENARIO", "settings");
+    const Game game = fixtureGame(QStringLiteral("Signal Garden"));
+    const QString file = Paths::coreSettingsToml(game.titleId());
+    QVERIFY(QDir().mkpath(QFileInfo(file).absolutePath()));
+    QFile f(file);
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write("[console]\nprofile = \"series_x\"\n");
+    f.close();
+    EmulatorController emu(*m_settings, *m_gate);
+    QSignalSpy exited(&emu, &EmulatorController::exited);
+    QSignalSpy logged(&emu, &EmulatorController::logLine);
+    QString error;
+    QVERIFY2(emu.start(game, 0, &error), qPrintable(error));
+    QTRY_VERIFY_WITH_TIMEOUT(emu.hello().has_value(), 10000);
+    QCOMPARE(emu.hello()->deviceType, QStringLiteral("anaconda"));
+    QCOMPARE(TitleConfig(file).value(QLatin1String(LaunchConfig::kConsoleProfile)), QVariant(QStringLiteral("series_s")));
+    const auto mismatch = [&logged] {
+        for (const QList<QVariant>& line : logged) {
+            if (line.first().toString().startsWith(QLatin1String("XSEmu Core started as Series X, not the Series S")))
+                return true;
+        }
+        return false;
+    };
+    QVERIFY(mismatch());
     emu.stop();
     QVERIFY(exited.wait(10000));
 }

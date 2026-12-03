@@ -47,6 +47,9 @@ pub struct Package {
     pub executables: Vec<String>,
     /// The one to start: the first listed that exists.
     pub exe: PathBuf,
+    /// Whether the config asks the Series S and the Series X for Advanced title memory (`XboxLockhartTitleMemory`,
+    /// `XboxAnacondaTitleMemory`), not the default Standard.
+    pub advanced_memory: [bool; 2],
 }
 
 impl Package {
@@ -75,6 +78,8 @@ impl Package {
             title_id: text(&xml, "TitleId").map(|t| t.trim().to_ascii_uppercase()).unwrap_or_default(),
             executables,
             exe,
+            advanced_memory: ["XboxLockhartTitleMemory", "XboxAnacondaTitleMemory"]
+                .map(|tag| text(&xml, tag).is_some_and(|m| m.trim().eq_ignore_ascii_case("Advanced"))),
         })
     }
 }
@@ -213,6 +218,10 @@ mod tests {
     <Executable Name="Bin\Title.exe" TargetDeviceFamily="Scarlett" Id="Game"/>
   </ExecutableList>
   <ShellVisuals DefaultDisplayName="Title &amp; Sequel &#x2122;" PublisherDisplayName="Studio"/>
+  <VirtualMachine>
+    <!-- <XboxLockhartTitleMemory>Advanced</XboxLockhartTitleMemory> -->
+    <XboxAnacondaTitleMemory> advanced </XboxAnacondaTitleMemory>
+  </VirtualMachine>
 </Game>"#;
 
     struct Folder(PathBuf);
@@ -243,6 +252,7 @@ mod tests {
         assert_eq!(p.title_id, "1A2B3C4D");
         assert_eq!(p.executables, [r"Bin\Missing.exe", r"Bin\Title.exe"]);
         assert_eq!(p.exe, f.0.join("Bin/Title.exe"));
+        assert_eq!(p.advanced_memory, [false, true], "Standard unless asked for, per console");
     }
 
     #[test]
