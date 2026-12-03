@@ -57,6 +57,17 @@ else()
 endif()
 set_target_properties(xsemu_miniz PROPERTIES AUTOMOC OFF AUTORCC OFF COMPILE_WARNING_AS_ERROR OFF)
 
+# runners/catalog.json, built in as the runner list the launcher uses until it has fetched one
+# (RunnerCatalog::builtIn): the same file the launcher fetches from main, so there is one list.
+set(XSEMU_RUNNER_CATALOG "${CMAKE_CURRENT_SOURCE_DIR}/../runners/catalog.json")
+set(XSEMU_RUNNER_CATALOG_CPP "${CMAKE_CURRENT_BINARY_DIR}/RunnerCatalogBuiltIn.cpp")
+add_custom_command(OUTPUT "${XSEMU_RUNNER_CATALOG_CPP}"
+    COMMAND "${CMAKE_COMMAND}" "-DIN=${XSEMU_RUNNER_CATALOG}" "-DOUT=${XSEMU_RUNNER_CATALOG_CPP}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedFile.cmake"
+    DEPENDS "${XSEMU_RUNNER_CATALOG}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedFile.cmake"
+    COMMENT "Building in runners/catalog.json"
+    VERBATIM)
+set_source_files_properties("${XSEMU_RUNNER_CATALOG_CPP}" PROPERTIES SKIP_AUTOMOC ON SKIP_AUTOUIC ON)
+
 # ---- core: services without any UI (tested) ----
 add_library(xsemu_core STATIC
     src/core/AppSettings.cpp src/core/AppSettings.h
@@ -81,6 +92,7 @@ add_library(xsemu_core STATIC
     src/core/UpdateService.cpp src/core/UpdateService.h
     src/core/ProgressParsers.cpp src/core/ProgressParsers.h
     src/core/Runner.cpp src/core/Runner.h
+    src/core/RunnerCatalog.cpp src/core/RunnerCatalog.h "${XSEMU_RUNNER_CATALOG_CPP}"
     src/core/RunnerInstall.cpp src/core/RunnerInstall.h
     src/core/RunnerManager.cpp src/core/RunnerManager.h
     src/core/RunnerUpdate.cpp src/core/RunnerUpdate.h

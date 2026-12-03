@@ -7,6 +7,7 @@
 #include <QObject>
 #include <QSettings>
 #include <QStringList>
+#include <QUrl>
 #include <QVariantMap>
 
 #include <memory>
@@ -84,6 +85,7 @@ public:
         static constexpr const char* RunnerLocations = "runners/locations";
         static constexpr const char* CustomRunners = "runners/custom";
         static constexpr const char* RunnerOptions = "runners/options";
+        static constexpr const char* RunnerCatalogUrl = "runners/catalogUrl";
         static constexpr const char* StoreOfflineError = "network/storeOfflineError";
         static constexpr const char* CrashDumps = "logs/crashDumps";
         static constexpr const char* ShaderCacheDir = "shaders/cacheDir";
@@ -161,6 +163,11 @@ public:
     // Where runners are kept (empty: %LOCALAPPDATA%\XSEmu\runners; XSEMU_RUNNERS_DIR wins over it).
     QString runnersFolder() const;
     void setRunnersFolder(const QString& dir);
+    // Where the runner list is fetched from: RunnerCatalog::defaultUrl() (runners/catalog.json on this
+    // repository's main) unless the settings file names another, for testing a catalog before it lands.
+    // No page sets it. RunnerCatalog::urlProblem still applies: https, or http to this PC.
+    QUrl runnerCatalogUrl() const;
+    void setRunnerCatalogUrl(const QString& url);
     // Runners moved somewhere else: id -> the folder that holds <id>. An empty folder clears it.
     QHash<QString, QString> runnerLocations() const;
     QVariantMap customRunners() const;

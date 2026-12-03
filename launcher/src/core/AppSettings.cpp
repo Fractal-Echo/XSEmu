@@ -2,6 +2,7 @@
 
 #include "Paths.h"
 #include "Runner.h"
+#include "RunnerCatalog.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -195,6 +196,13 @@ QString AppSettings::runnerFor(const QString& titleId) const
 
 QString AppSettings::runnersFolder() const { return read(Key::RunnersFolder).toString(); }
 void AppSettings::setRunnersFolder(const QString& dir) { write(Key::RunnersFolder, dir); }
+
+QUrl AppSettings::runnerCatalogUrl() const
+{
+    const QString url = read(Key::RunnerCatalogUrl).toString().trimmed();
+    return url.isEmpty() ? RunnerCatalog::defaultUrl() : QUrl(url);
+}
+void AppSettings::setRunnerCatalogUrl(const QString& url) { write(Key::RunnerCatalogUrl, url.trimmed()); }
 
 QVariantMap AppSettings::customRunners() const { return readMap(Key::CustomRunners); }
 
