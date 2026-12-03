@@ -4,8 +4,11 @@
 //! - Memory the CPU reaches is one copy in RAM that both sides use in place; nothing copies it on
 //!   the CPU. A committed CPU-visible buffer is a host buffer on the matching host heap, mapped for
 //!   its lifetime, its address the mapping, charged to `title.graphics`. A buffer placed on the
-//!   title's own memory reaches those pages through the host's view of them as a heap ([`Chunk`],
-//!   `OpenExistingHeapFromAddress`); a host without that call (Wine's vkd3d) cannot place one.
+//!   title's own memory reaches those pages through the host's view of them as a heap ([`Chunk`]):
+//!   the whole pagefile section xmem maps that memory from (`OpenExistingHeapFromFileMapping`,
+//!   `xsemu_memory::sections`), so a buffer may span any number of the title's pieces of it, or
+//!   else the one `VirtualAlloc` allocation holding it (`OpenExistingHeapFromAddress`). A host
+//!   without those calls (Wine's vkd3d) cannot place one.
 //! - GPU-only resources (default heaps: render targets, depth, textures, GPU buffers) exist only in
 //!   VRAM, charged to `gpu.targets`, `gpu.textures` or `gpu.buffers`. A committed one gets an
 //!   address range with no memory behind it, so its GPU address is its own; a placed one keeps the
@@ -36,12 +39,14 @@ use super::views::Viewed;
 use crate::formats::descriptors::SW_LINEAR;
 use crate::formats::dxgi;
 
-/// Title pages the host sees as a heap: one whole `VirtualAlloc` allocation (that is what
-/// `OpenExistingHeapFromAddress` opens). Opening pins the pages, so a chunk lives only while a
-/// resource on it does.
+/// Title pages the host sees as a heap: a whole pagefile section, or one whole `VirtualAlloc`
+/// allocation (what `OpenExistingHeapFromAddress` opens). Opening pins the pages, so a chunk lives
+/// only while a resource on it does.
 pub struct Chunk {
     pub heap: ID3D12Heap,
+    /// The title address of the heap's first byte.
     pub base: u64,
+    pub size: u64,
     /// A buffer over the whole chunk, for translated shaders that reach it by address.
     _raw: Option<ID3D12Resource>,
     bound: Mutex<Option<Bound>>,
@@ -61,28 +66,68 @@ unsafe impl Send for Chunk {}
 // SAFETY: as above.
 unsafe impl Sync for Chunk {}
 
-/// Open chunks by allocation base, shared by the resources placed in them.
+/// What a chunk is opened from.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Source {
+    /// xmem's id for a pagefile section.
+    Section(u64),
+    /// The base of a `VirtualAlloc` allocation.
+    Allocation(u64),
+}
+
+/// Open chunks, shared by the resources placed in them.
 #[derive(Default)]
-pub struct Chunks(Mutex<HashMap<u64, Weak<Chunk>>>);
+pub struct Chunks(Mutex<HashMap<Source, Weak<Chunk>>>);
 
 impl Chunks {
-    /// The chunk holding `address`.
-    pub fn open(&self, device: &ID3D12Device, bindless: &Arc<Bindless>, address: u64) -> windows::core::Result<Arc<Chunk>> {
+    /// The chunk holding all of `[address, address + len)`: the section it is mapped from when one
+    /// is, else the allocation holding `address`.
+    pub fn open(&self, device: &ID3D12Device, bindless: &Arc<Bindless>, address: u64, len: u64) -> windows::core::Result<Arc<Chunk>> {
         let _scope = owner_scope(Owner::TitleGraphics);
-        let mut info = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: a query of our own address space.
-        let n = unsafe { VirtualQuery(Some(address as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
-        if n == 0 || info.AllocationBase.is_null() {
-            return Err(windows::core::Error::new(windows::core::HRESULT(E_INVALIDARG), "no title memory at that address"));
-        }
-        let base = info.AllocationBase as u64;
+        let (source, base, handle) = match xsemu_memory::sections::backing(address, len) {
+            Some(s) => (Source::Section(s.id), s.base, s.handle),
+            None => {
+                let mut info = MEMORY_BASIC_INFORMATION::default();
+                // SAFETY: a query of our own address space.
+                let n = unsafe { VirtualQuery(Some(address as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+                if n == 0 || info.AllocationBase.is_null() {
+                    return Err(windows::core::Error::new(windows::core::HRESULT(E_INVALIDARG), "no title memory at that address"));
+                }
+                let base = info.AllocationBase as u64;
+                (Source::Allocation(base), base, 0)
+            }
+        };
         let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = open.get(&base).and_then(Weak::upgrade) {
-            return Ok(c);
+        let chunk = match open.get(&source).and_then(Weak::upgrade) {
+            Some(c) => c,
+            None => {
+                let c = Arc::new(Self::open_new(device, bindless, source, base, handle)?);
+                open.retain(|_, w| w.strong_count() > 0);
+                open.insert(source, Arc::downgrade(&c));
+                c
+            }
+        };
+        if address + len > chunk.base + chunk.size {
+            let what = match source {
+                Source::Section(_) => "the title memory's section",
+                Source::Allocation(_) => "the one allocation of title memory the host can open there (no section maps it)",
+            };
+            return Err(windows::core::Error::new(
+                windows::core::HRESULT(E_INVALIDARG),
+                format!("{len:#x} bytes at {address:#x} run past the end of {what}, {:#x} bytes at {:#x}", chunk.size, chunk.base).as_str(),
+            ));
         }
+        Ok(chunk)
+    }
+
+    fn open_new(device: &ID3D12Device, bindless: &Arc<Bindless>, source: Source, base: u64, handle: isize) -> windows::core::Result<Chunk> {
         let d3: ID3D12Device3 = device.cast()?;
-        // SAFETY: the base of a committed allocation in this process.
-        let heap: ID3D12Heap = unsafe { d3.OpenExistingHeapFromAddress(base as *const c_void)? };
+        let heap: ID3D12Heap = match source {
+            // SAFETY: a pagefile section xmem keeps open while any view of it is registered.
+            Source::Section(_) => unsafe { d3.OpenExistingHeapFromFileMapping(windows::Win32::Foundation::HANDLE(handle as *mut c_void))? },
+            // SAFETY: the base of a committed allocation in this process.
+            Source::Allocation(base) => unsafe { d3.OpenExistingHeapFromAddress(base as *const c_void)? },
+        };
         // SAFETY: a valid heap.
         let size = unsafe { heap.GetDesc() }.SizeInBytes;
         let raw = whole_chunk(device, &heap, size)
@@ -94,10 +139,7 @@ impl Chunks {
             })?),
             None => None,
         };
-        let c = Arc::new(Chunk { heap, base, _raw: raw, bound: Mutex::new(bound), bindless: bindless.clone() });
-        open.retain(|_, w| w.strong_count() > 0);
-        open.insert(base, Arc::downgrade(&c));
-        Ok(c)
+        Ok(Chunk { heap, base, size, _raw: raw, bound: Mutex::new(bound), bindless: bindless.clone() })
     }
 }
 
@@ -300,7 +342,7 @@ impl Resource {
         let gpu = &device.inner.gpu.device;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         if is_buffer(&desc) {
-            let chunk = device.inner.chunks.open(gpu, &device.inner.bindless, address)?;
+            let chunk = device.inner.chunks.open(gpu, &device.inner.bindless, address, desc.Width.max(1))?;
             let into = address - chunk.base;
             let offset = into % PAGE64K;
             let wide =
