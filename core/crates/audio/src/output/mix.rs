@@ -166,6 +166,8 @@ struct State {
     volume: f32,
     /// Silent, keeping its volume for when it isn't.
     muted: bool,
+    /// Each channel's own volume, applied as frames are written, before they fold to stereo.
+    gains: Vec<f32>,
 }
 
 type Callback = Box<dyn Fn() + Send + Sync>;
@@ -200,8 +202,8 @@ impl Stream {
         let frames = (bytes.len() / size).min(room);
         for frame in bytes.chunks_exact(size).take(frames) {
             let mut out = [0f32; 2];
-            for (sample, w) in frame.chunks_exact(self.format.sample.bytes()).zip(&self.weights) {
-                let v = self.format.sample.read(sample);
+            for ((sample, w), g) in frame.chunks_exact(self.format.sample.bytes()).zip(&self.weights).zip(&s.gains) {
+                let v = self.format.sample.read(sample) * g;
                 out[0] += v * w[0];
                 out[1] += v * w[1];
             }
@@ -251,6 +253,19 @@ impl Stream {
 
     pub fn volume(&self) -> f32 {
         self.state().volume
+    }
+
+    /// Sets each channel's volume (clamped to 0..=1) from `gains`, one per channel; it applies to
+    /// frames written from now on.
+    pub fn set_channel_volumes(&self, gains: &[f32]) {
+        let mut s = self.state();
+        for (g, v) in s.gains.iter_mut().zip(gains) {
+            *g = v.clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn channel_volumes(&self) -> Vec<f32> {
+        self.state().gains.clone()
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -310,7 +325,7 @@ impl Mixer {
             format,
             weights: format.to_stereo(),
             capacity,
-            state: Mutex::new(State { volume: 1.0, ..State::default() }),
+            state: Mutex::new(State { volume: 1.0, gains: vec![1.0; usize::from(format.channels)], ..State::default() }),
             on_period: Mutex::new(None),
         });
         let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
@@ -397,6 +412,12 @@ mod tests {
         a.set_muted(true);
         mixer.render(&mut out);
         assert_eq!((out, a.queued(), a.volume()), ([[0.0; 2]], 0, 1.0), "muted: played silently, its volume kept");
+        a.set_muted(false);
+        a.set_channel_volumes(&[0.0, 2.0]);
+        assert_eq!(a.channel_volumes(), [0.0, 1.0]);
+        a.write(&f32s(&[0.5, 0.5]));
+        mixer.render(&mut out);
+        assert_eq!(out, [[0.0, 0.5]], "the left channel silenced, the right as it was");
         assert_eq!(c.queued(), 1, "not playing: nothing taken");
     }
 

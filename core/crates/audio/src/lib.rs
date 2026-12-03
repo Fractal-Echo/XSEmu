@@ -136,6 +136,7 @@ mod tests {
         let module = |name: &str| match &name[..4] {
             "XApu" => "xapu",
             "XDsp" => "chad",
+            "CoCr" => "api-ms-win-core-com",
             _ => "acphal",
         };
         assert!(exports().iter().all(|e| e.module == module(e.name) && e.address != 0));

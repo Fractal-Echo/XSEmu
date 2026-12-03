@@ -19,6 +19,8 @@ use windows::core::GUID;
 
 use crate::output::mix::{Format, RATE, Stream};
 use crate::output::{self, mixer};
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
 
 type Out = *mut *mut c_void;
 
@@ -89,6 +91,7 @@ struct Com<T> {
 impl<T> Com<T> {
     /// A new object with one reference, as a pointer to its interface.
     fn create<const N: usize>(table: &'static Table<N>, iids: &'static [GUID], inner: T) -> *mut c_void {
+        let _scope = owner_scope(Owner::Audio);
         Box::into_raw(Box::new(Com { table: (&raw const table.0).cast(), refs: AtomicU32::new(1), iids, inner })).cast()
     }
 }
@@ -205,8 +208,49 @@ static ENUMERATOR: Table<8> = Table([
     register_callback as *const (),
 ]);
 
+/// The device: `IMMDevice` at the object, `IMMEndpoint` at `endpoint`, one identity and count.
+#[repr(C)]
+struct Device {
+    endpoint: *const (),
+}
+
 fn new_device() -> *mut c_void {
-    Com::create(&DEVICE, &[IID_IMMDEVICE, IID_IMMENDPOINT], ())
+    Com::create(&DEVICE, &[IID_IMMDEVICE], Device { endpoint: (&raw const ENDPOINT.0).cast() })
+}
+
+/// The device an `IMMEndpoint` pointer belongs to.
+fn device_of(endpoint: *mut c_void) -> *mut c_void {
+    endpoint.cast::<u8>().wrapping_sub(std::mem::offset_of!(Com<Device>, inner)).cast()
+}
+
+unsafe extern "system" fn device_query(this: *mut c_void, iid: *const GUID, out: Out) -> i32 {
+    // SAFETY: the caller's interface ID, out pointer and device.
+    unsafe {
+        if !iid.is_null() && !out.is_null() && *iid == IID_IMMENDPOINT {
+            add_ref::<Device>(this);
+            *out = (&raw mut (*this.cast::<Com<Device>>()).inner).cast();
+            return S_OK;
+        }
+        query::<Device>(this, iid, out)
+    }
+}
+
+static ENDPOINT: Table<4> =
+    Table([endpoint_query as *const (), endpoint_add_ref as *const (), endpoint_release as *const (), get_data_flow as *const ()]);
+
+unsafe extern "system" fn endpoint_query(this: *mut c_void, iid: *const GUID, out: Out) -> i32 {
+    // SAFETY: an endpoint's device.
+    unsafe { device_query(device_of(this), iid, out) }
+}
+
+unsafe extern "system" fn endpoint_add_ref(this: *mut c_void) -> u32 {
+    // SAFETY: as above.
+    unsafe { add_ref::<Device>(device_of(this)) }
+}
+
+unsafe extern "system" fn endpoint_release(this: *mut c_void) -> u32 {
+    // SAFETY: as above.
+    unsafe { release::<Device>(device_of(this)) }
 }
 
 unsafe extern "system" fn enum_audio_endpoints(_: *mut c_void, flow: u32, state: u32, out: Out) -> i32 {
@@ -288,15 +332,14 @@ unsafe extern "system" fn collection_item(this: *mut c_void, index: u32, out: Ou
     S_OK
 }
 
-static DEVICE: Table<8> = Table([
-    query::<()> as *const (),
-    add_ref::<()> as *const (),
-    release::<()> as *const (),
+static DEVICE: Table<7> = Table([
+    device_query as *const (),
+    add_ref::<Device> as *const (),
+    release::<Device> as *const (),
     activate as *const (),
     open_property_store as *const (),
     get_id as *const (),
     get_state as *const (),
-    get_data_flow as *const (),
 ]);
 
 unsafe extern "system" fn activate(_: *mut c_void, iid: *const GUID, _context: u32, _params: *const c_void, out: Out) -> i32 {
@@ -343,7 +386,7 @@ unsafe extern "system" fn get_state(_: *mut c_void, out: *mut u32) -> i32 {
     S_OK
 }
 
-/// `IMMEndpoint::GetDataFlow`, at the slot after `IMMDevice`'s, on the same object.
+/// `IMMEndpoint::GetDataFlow`.
 unsafe extern "system" fn get_data_flow(_: *mut c_void, out: *mut u32) -> i32 {
     if out.is_null() {
         return E_POINTER;
@@ -526,6 +569,7 @@ fn open(client: &Client, mode: u32, flags: u32, duration: i64, format: *const u8
     }
     let size = frames_of(duration.max(2 * PERIOD), format.rate).min(format.rate * 2);
     output::start();
+    let _scope = owner_scope(Owner::Audio);
     let stream = mixer().open(format, size as usize);
     *playing = Some(Playing {
         stream,
@@ -688,6 +732,7 @@ unsafe extern "system" fn get_service(this: *mut c_void, iid: *const GUID, out: 
         let Ok(stream) = self::this::<Client>(this).with(|p| Ok(p.stream.clone())) else { return AUDCLNT_E_NOT_INITIALIZED };
         let iid = *iid;
         let service = |table: *const (), iids: &'static [GUID]| -> *mut c_void {
+            let _scope = owner_scope(Owner::Audio);
             add_ref::<Client>(this);
             Box::into_raw(Box::new(Com { table, refs: AtomicU32::new(1), iids, inner: Service { client: this, stream: stream.clone() } }))
                 .cast()
@@ -912,24 +957,21 @@ unsafe extern "system" fn channel_count(this: *mut c_void, out: *mut u32) -> i32
     answer!(out, Ok::<u32, i32>(u32::from(unsafe { self::this::<Service>(this) }.stream.format().channels)))
 }
 
-/// Channel volumes set one by one move the whole stream: the mixer has one volume per stream.
 unsafe extern "system" fn set_channel_volume(this: *mut c_void, channel: u32, level: f32) -> i32 {
     // SAFETY: a volume.
     let stream = &unsafe { self::this::<Service>(this) }.stream;
-    if channel >= u32::from(stream.format().channels) || !(0.0..=1.0).contains(&level) {
-        return E_INVALIDARG;
-    }
-    stream.set_volume(level);
+    let mut gains = stream.channel_volumes();
+    let Some(gain) = gains.get_mut(channel as usize).filter(|_| (0.0..=1.0).contains(&level)) else { return E_INVALIDARG };
+    *gain = level;
+    stream.set_channel_volumes(&gains);
     S_OK
 }
 
 unsafe extern "system" fn channel_volume(this: *mut c_void, channel: u32, out: *mut f32) -> i32 {
     // SAFETY: a volume.
     let stream = &unsafe { self::this::<Service>(this) }.stream;
-    if channel >= u32::from(stream.format().channels) {
-        return E_INVALIDARG;
-    }
-    answer!(out, Ok::<f32, i32>(stream.volume()))
+    let Some(&gain) = stream.channel_volumes().get(channel as usize) else { return E_INVALIDARG };
+    answer!(out, Ok::<f32, i32>(gain))
 }
 
 unsafe extern "system" fn set_all_volumes(this: *mut c_void, count: u32, levels: *const f32) -> i32 {
@@ -946,7 +988,7 @@ unsafe extern "system" fn set_all_volumes(this: *mut c_void, count: u32, levels:
     if levels.iter().any(|l| !(0.0..=1.0).contains(l)) {
         return E_INVALIDARG;
     }
-    stream.set_volume(levels.iter().copied().fold(0.0, f32::max));
+    stream.set_channel_volumes(levels);
     S_OK
 }
 
@@ -960,7 +1002,7 @@ unsafe extern "system" fn all_volumes(this: *mut c_void, count: u32, levels: *mu
         return E_INVALIDARG;
     }
     // SAFETY: the caller's room for `count` levels.
-    unsafe { std::slice::from_raw_parts_mut(levels, count as usize) }.fill(stream.volume());
+    unsafe { std::slice::from_raw_parts_mut(levels, count as usize) }.copy_from_slice(&stream.channel_volumes());
     S_OK
 }
 
@@ -1110,6 +1152,18 @@ mod tests {
             assert_eq!(count, 1);
             assert_eq!(method::<Item>(collection, 4)(collection, 1, &mut device), E_INVALIDARG);
             assert_eq!(method::<Item>(collection, 4)(collection, 0, &mut device), S_OK);
+            let mut endpoint = std::ptr::null_mut();
+            let mut flow = 9u32;
+            let mut back = std::ptr::null_mut();
+            type Query = unsafe extern "system" fn(*mut c_void, *const GUID, Out) -> i32;
+            assert_eq!(method::<Query>(device, 0)(device, &IID_IMMENDPOINT, &mut endpoint), S_OK);
+            assert_ne!(endpoint, device, "its own table");
+            assert_eq!(method::<Count>(endpoint, 3)(endpoint, &mut flow), S_OK);
+            assert_eq!(flow, RENDER);
+            assert_eq!(method::<Query>(endpoint, 0)(endpoint, &IID_IMMDEVICE, &mut back), S_OK);
+            assert_eq!(back, device, "one identity");
+            release(back);
+            release(endpoint);
             type Open = unsafe extern "system" fn(*mut c_void, u32, Out) -> i32;
             assert_eq!(method::<Open>(device, 4)(device, 0, &mut store), S_OK);
         }
