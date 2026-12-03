@@ -2196,3 +2196,289 @@ mod dxgi {
         assert_eq!(status, [1, 1]);
     }
 }
+
+mod compute {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use xsemu_shader::container::native::{ComputeIo, RootParam, RootType};
+    use xsemu_shader::container::{HwStage, NativeProgram, StageIo, Wave};
+    use xsemu_shader::isa::Operand::{Int, Sgpr, Vgpr};
+    use xsemu_shader::testing::{Asm, container};
+
+    use super::resources::{DIRECT, buffer, buffer_uav, committed, gpu_address, map};
+    use super::*;
+    use crate::xs::abi::{IID_PIPELINE_STATE, IID_ROOT_SIGNATURE};
+    use crate::xs::com::E_NOTIMPL;
+    use crate::xs::pipeline::{ComputeDesc, StreamDesc};
+
+    /// Writes `s2 + thread` to `s[0:1] + 4 * thread`, a group of 64 in 32-lane waves; its three root constants arrive
+    /// at user data 0.
+    fn store_ids() -> NativeProgram {
+        let mut a = Asm::new();
+        a.v("v_lshlrev_b32", 1, &[Int(2), Vgpr(0)]);
+        a.v("v_add_nc_u32", 2, &[Sgpr(2), Vgpr(0)]);
+        a.global("global_store_dword", 0, 2, 1, Some(Sgpr(0)), 0);
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave: Wave::W32,
+            vgprs: 8,
+            sgprs: 8,
+            lds_bytes: 0,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 3,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2: 3 << 1, threads: [64, 1, 1] }),
+            code: a.finish(),
+        }
+    }
+
+    /// Why the host can't run translated programs: they need shader model 6.6, directly indexed heaps (resource
+    /// binding tier 3) and 32-lane waves.
+    fn host_lacks() -> Option<String> {
+        let device = super::super::entry::tests::host_device()?;
+        let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        let mut options1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: each feature's own structure and size.
+        let asked = unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(), size_of_val(&sm) as u32).is_ok()
+                && device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32).is_ok()
+                && device
+                    .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut options1).cast(), size_of_val(&options1) as u32)
+                    .is_ok()
+        };
+        let lacks = !asked
+            || sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0
+            || options.ResourceBindingTier.0 < D3D12_RESOURCE_BINDING_TIER_3.0
+            || !(options1.WaveLaneCountMin..=options1.WaveLaneCountMax).contains(&32);
+        lacks.then(|| {
+            format!(
+                "shader model {:#x}, binding tier {}, wave lanes {}..={}",
+                sm.HighestShaderModel.0, options.ResourceBindingTier.0, options1.WaveLaneCountMin, options1.WaveLaneCountMax
+            )
+        })
+    }
+
+    type CreateX = unsafe extern "system" fn(*mut c_void, *const ComputeDesc, u32, *const c_void, *const Guid, *mut *mut c_void) -> Hresult;
+    type Create = unsafe extern "system" fn(*mut c_void, *const ComputeDesc, *const Guid, *mut *mut c_void) -> Hresult;
+    type FromStream = unsafe extern "system" fn(*mut c_void, *const StreamDesc, *const Guid, *mut *mut c_void) -> Hresult;
+
+    fn desc(root: &Unknown, cs: &[u8]) -> ComputeDesc {
+        ComputeDesc {
+            root_signature: root.as_raw(),
+            cs: cs.as_ptr().cast(),
+            cs_bytes: cs.len(),
+            node_mask: 0,
+            cached: std::ptr::null(),
+            cached_bytes: 0,
+            flags: 0,
+        }
+    }
+
+    /// A stream of a root signature and a compute shader, as the PC's stream helpers lay it out.
+    fn stream(root: &Unknown, cs: &[u8]) -> Vec<u64> {
+        vec![0, root.as_raw() as u64, 6, cs.as_ptr() as u64, cs.len() as u64]
+    }
+
+    fn signature(d: &Unknown) -> Unknown {
+        let create: unsafe extern "system" fn(*mut c_void, u32, *const u8, usize, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateRootSignature");
+        let blob = b"DXBC compute";
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateRootSignature's shape; the blob is kept, not parsed.
+        take(unsafe { create(d.as_raw(), 0, blob.as_ptr(), blob.len(), &IID_ROOT_SIGNATURE, &mut out) }, out)
+    }
+
+    /// What the Core can't build is refused with the method's result and nothing handed out, on any host.
+    #[test]
+    fn pipelines_the_core_cant_build_are_refused() {
+        let Some(d) = title_device() else { return };
+        let root = signature(&d);
+        let create: Create = call(d.as_raw(), "CreateComputePipelineState");
+        let dxil_only =
+            xsemu_shader::container::program::build::part(5, (6, 6), &xsemu_shader::container::program::build::bitcode(4096), &[]);
+        let dxil_only = xsemu_shader::container::build::dxbc(&[(b"DXIL", &dxil_only)]);
+        let mut out = std::ptr::null_mut();
+        // SAFETY: the method's shape.
+        assert_eq!(unsafe { create(d.as_raw(), &desc(&root, &dxil_only), &IID_PIPELINE_STATE, &mut out) }, E_NOTIMPL);
+        assert!(out.is_null());
+        // SAFETY: as above.
+        assert_eq!(unsafe { create(d.as_raw(), &desc(&root, b"junk"), &IID_PIPELINE_STATE, &mut out) }, E_INVALIDARG);
+        assert!(out.is_null());
+
+        let cs = container(&store_ids());
+        let mut graphics = stream(&root, &cs);
+        graphics.extend([1, cs.as_ptr() as u64, cs.len() as u64]);
+        let s = StreamDesc { bytes: graphics.len() * 8, stream: graphics.as_ptr().cast() };
+        let from_stream: FromStream = call(d.as_raw(), "CreatePipelineState");
+        // SAFETY: the method's shape.
+        assert_eq!(unsafe { from_stream(d.as_raw(), &s, &IID_PIPELINE_STATE, &mut out) }, E_NOTIMPL, "a graphics stream");
+        assert!(out.is_null());
+    }
+
+    /// A title's compute container becomes a pipeline through each creation method; set on a list (at its creation,
+    /// and with `SetPipelineState`) and dispatched (`Dispatch`, and `DispatchX` counting threads), it writes title
+    /// memory through the binding contract, with its root constants from the list's root arguments.
+    #[test]
+    fn a_translated_pipeline_dispatches_and_writes_title_memory() {
+        let Some(d) = title_device() else { return };
+        if let Some(lacks) = host_lacks() {
+            super::skip(&format!("the host can't run translated programs ({lacks})"));
+            return;
+        }
+        let root = signature(&d);
+        let cs = container(&store_ids());
+        let (create, create_x, from_stream): (Create, CreateX, FromStream) = (
+            call(d.as_raw(), "CreateComputePipelineState"),
+            call(d.as_raw(), "CreateComputePipelineStateX"),
+            call(d.as_raw(), "CreatePipelineState"),
+        );
+        let words = stream(&root, &cs);
+        let s = StreamDesc { bytes: words.len() * 8, stream: words.as_ptr().cast() };
+        let (mut a, mut b, mut c) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: the methods' shapes.
+        let (first, second, third) = unsafe {
+            (
+                take(create_x(d.as_raw(), &desc(&root, &cs), 0, std::ptr::null(), &IID_PIPELINE_STATE, &mut a), a),
+                take(from_stream(d.as_raw(), &s, &IID_PIPELINE_STATE, &mut b), b),
+                take(create(d.as_raw(), &desc(&root, &cs), &IID_PIPELINE_STATE, &mut c), c),
+            )
+        };
+
+        let memory = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer_uav(1024), 0x8);
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(1024), 0x400);
+        let at = gpu_address(&memory);
+        let (q, alloc, f) = (queue(&d, DIRECT), allocator(&d, DIRECT), fence(&d));
+        let make: unsafe extern "system" fn(
+            *mut c_void,
+            *const [u32; 4],
+            *mut c_void,
+            *mut c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreateCommandListX");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateCommandListX's shape, starting with the first pipeline.
+        let l = take(
+            unsafe {
+                make(d.as_raw(), &[DIRECT, 0, 0, 0], alloc.as_raw(), first.as_raw(), &crate::xs::abi::IID_GRAPHICS_COMMAND_LIST, &mut out)
+            },
+            out,
+        );
+        let raw = l.as_raw();
+        let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetComputeRootSignature");
+        let set_constants: unsafe extern "system" fn(*mut c_void, u32, u32, *const u32, u32) = call(raw, "SetComputeRoot32BitConstants");
+        let set_pipeline: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetPipelineState");
+        let dispatch: unsafe extern "system" fn(*mut c_void, u32, u32, u32) = call(raw, "Dispatch");
+        let dispatch_x: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32) = call(raw, "DispatchX");
+        let barrier: unsafe extern "system" fn(*mut c_void, u32, *const crate::xs::commands::Barrier) = call(raw, "ResourceBarrier");
+        let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) = call(raw, "CopyBufferRegion");
+        // SAFETY: the methods' shapes, with the test's objects.
+        unsafe {
+            set_signature(raw, root.as_raw());
+            set_constants(raw, 0, 3, [at as u32, (at >> 32) as u32, 100].as_ptr(), 0);
+            dispatch(raw, 1, 1, 1);
+            set_pipeline(raw, second.as_raw());
+            set_constants(raw, 0, 3, [(at + 256) as u32, ((at + 256) >> 32) as u32, 1000].as_ptr(), 0);
+            dispatch_x(raw, 64, 1, 1, 0x20);
+            set_pipeline(raw, third.as_raw());
+            set_constants(raw, 0, 3, [(at + 512) as u32, ((at + 512) >> 32) as u32, 5000].as_ptr(), 0);
+            dispatch_x(raw, 1, 1, 1, 0);
+            barrier(raw, 1, &crate::xs::commands::Barrier::transition(memory.as_raw(), 0xffff_ffff, 0x8, 0x800));
+            copy(raw, back.as_raw(), 0, memory.as_raw(), 0, 1024);
+        }
+        assert_eq!(close(&l), S_OK);
+        execute(&q, &[&l]);
+        signal(&q, &f, 1);
+        wait_cpu(&f, 1);
+        // SAFETY: a mapped readback buffer of 1024 bytes the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 256) };
+        let want: Vec<u32> = [100u32, 1000, 5000].into_iter().flat_map(|base| (0..64).map(move |i| base + i)).chain([0; 64]).collect();
+        assert_eq!(got, &want[..]);
+    }
+
+    /// A program reaching its memory as a title's does: the V# from its descriptor table, read from the heap's own
+    /// bytes through the address directory, then a buffer store through it.
+    #[test]
+    fn a_translated_pipeline_reads_its_descriptor_table() {
+        let Some(d) = title_device() else { return };
+        if let Some(lacks) = host_lacks() {
+            super::skip(&format!("the host can't run translated programs ({lacks})"));
+            return;
+        }
+        let mut a = Asm::new();
+        a.sop1("s_mov_b32", Sgpr(1), Int(0));
+        a.smem("s_load_dwordx4", 4, 0, 32, None);
+        a.v("v_lshlrev_b32", 1, &[Int(2), Vgpr(0)]);
+        a.v("v_add_nc_u32", 2, &[xsemu_shader::isa::Operand::Literal(700), Vgpr(0)]);
+        a.buffer("buffer_store_dword", 2, 1, 4, xsemu_shader::isa::Operand::Null, 0, false, true);
+        let program = NativeProgram {
+            layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 1 << 1, threads: [64, 1, 1] }),
+            code: a.finish(),
+            ..store_ids()
+        };
+        let cs = container(&program);
+        let root = signature(&d);
+        let create: Create = call(d.as_raw(), "CreateComputePipelineState");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: the method's shape.
+        let pipeline = take(unsafe { create(d.as_raw(), &desc(&root, &cs), &IID_PIPELINE_STATE, &mut out) }, out);
+
+        let memory = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer_uav(256), 0x8);
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400);
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 4,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        let make_heap: unsafe extern "system" fn(*mut c_void, *const D3D12_DESCRIPTOR_HEAP_DESC, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateDescriptorHeap");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateDescriptorHeap's shape.
+        let heap = take(unsafe { make_heap(d.as_raw(), &heap_desc, &crate::xs::abi::IID_DESCRIPTOR_HEAP, &mut out) }, out);
+        let start: unsafe extern "system" fn(*mut c_void) -> u64 = call(heap.as_raw(), "GetGPUDescriptorHandleForHeapStart");
+        // SAFETY: the method's shape.
+        let table = unsafe { start(heap.as_raw()) };
+        let uav: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const crate::xs::views::UavDesc, u64) =
+            call(d.as_raw(), "CreateUnorderedAccessView");
+        let raw = crate::xs::views::UavDesc { format: 27, dimension: 1, view: [0, 0, 64, 0, 0, 0, 1, 0] };
+        // SAFETY: the method's shape, into the table's second descriptor, which the program reads at +32.
+        unsafe { uav(d.as_raw(), memory.as_raw(), std::ptr::null_mut(), &raw, table + 32) };
+
+        let (q, alloc, f) = (queue(&d, DIRECT), allocator(&d, DIRECT), fence(&d));
+        let l = list(&d, DIRECT, &alloc);
+        let raw_list = l.as_raw();
+        let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw_list, "SetComputeRootSignature");
+        let set_heaps: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void) = call(raw_list, "SetDescriptorHeaps");
+        let set_table: unsafe extern "system" fn(*mut c_void, u32, u64) = call(raw_list, "SetComputeRootDescriptorTable");
+        let set_pipeline: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw_list, "SetPipelineState");
+        let dispatch: unsafe extern "system" fn(*mut c_void, u32, u32, u32) = call(raw_list, "Dispatch");
+        let barrier: unsafe extern "system" fn(*mut c_void, u32, *const crate::xs::commands::Barrier) = call(raw_list, "ResourceBarrier");
+        let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) = call(raw_list, "CopyBufferRegion");
+        let heaps = [heap.as_raw()];
+        // SAFETY: the methods' shapes, with the test's objects.
+        unsafe {
+            set_signature(raw_list, root.as_raw());
+            set_heaps(raw_list, 1, heaps.as_ptr());
+            set_table(raw_list, 0, table);
+            set_pipeline(raw_list, pipeline.as_raw());
+            dispatch(raw_list, 1, 1, 1);
+            barrier(raw_list, 1, &crate::xs::commands::Barrier::transition(memory.as_raw(), 0xffff_ffff, 0x8, 0x800));
+            copy(raw_list, back.as_raw(), 0, memory.as_raw(), 0, 256);
+        }
+        assert_eq!(close(&l), S_OK);
+        execute(&q, &[&l]);
+        signal(&q, &f, 1);
+        wait_cpu(&f, 1);
+        // SAFETY: a mapped readback buffer of 256 bytes the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 64) };
+        assert_eq!(got, &(700..764).collect::<Vec<u32>>()[..]);
+    }
+}

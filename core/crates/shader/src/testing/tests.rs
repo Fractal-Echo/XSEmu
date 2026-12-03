@@ -163,6 +163,26 @@ fn the_covering_vertex_shader_is_valid_dxil() {
 }
 
 #[test]
+fn a_cases_container_reads_back_as_its_program() {
+    use crate::container::native::{RootParam, RootType};
+    use crate::container::{Form, Shader};
+
+    for case in cases().iter().take(4) {
+        let mut native = case.native();
+        native.vgprs = 64;
+        native.layout =
+            vec![RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 2, base_register: 3, user_data: 0, slot: 1 }];
+        let bytes = container(&native);
+        let shader = Shader::parse(&bytes).unwrap();
+        assert_eq!(shader.form(), Form::Native, "{}", case.name);
+        let mut read = shader.native.into_iter().next().unwrap();
+        assert_eq!(read.lds_bytes, 4096, "the blob builder's");
+        read.lds_bytes = native.lds_bytes;
+        assert_eq!(read, native, "{}", case.name);
+    }
+}
+
+#[test]
 fn the_reference_reads_dpp_sources_as_rdna2_does() {
     let case = suite().into_iter().find(|c| c.name == "dpp-64").unwrap();
     assert_eq!(case.layout(), Some(crate::translate::Layout::Halves));

@@ -74,7 +74,7 @@ impl Chunk {
     /// returned [`Held`] lives. Pages already held keep their entries: the same title page is the
     /// same section bytes for every resource on it. `None` for an allocation (its whole heap is in
     /// the directory already) or a section with no views; an error when the directory is full.
-    fn hold(self: &Arc<Self>, address: u64, len: u64, offset: u64) -> windows::core::Result<Option<Held>> {
+    pub(super) fn hold(self: &Arc<Self>, address: u64, len: u64, offset: u64) -> windows::core::Result<Option<Held>> {
         let Some(views) = &self.views else { return Ok(None) };
         let start = address & !(PAGE64K - 1);
         let first = offset - (address - start);

@@ -168,8 +168,8 @@ fn index(part: &[u8], bitcode_at: u64) -> Result<Vec<IndexEntry<'_>>> {
         .collect()
 }
 
-#[cfg(test)]
-pub(crate) mod build {
+#[cfg(any(test, feature = "testing"))]
+pub mod build {
     use super::LLVM_MAGIC;
 
     /// Bitcode of `len` bytes (at least 4) that starts with the LLVM magic.

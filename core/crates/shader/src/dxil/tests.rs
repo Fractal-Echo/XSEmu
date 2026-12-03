@@ -355,10 +355,11 @@ fn hash_is_the_bitcode_md5() {
 /// validator that can't be run is a failed verdict. `XSEMU_DXIL_KEEP` names a folder that keeps every container validated.
 pub(crate) fn dxv(name: &str, bytes: &[u8]) -> Option<Result<(), String>> {
     let dxv = std::env::var_os("XSEMU_DXV")?;
-    Some(run_dxv(&dxv, name, bytes))
+    Some(run_dxv(&dxv, name, bytes, false).map(drop))
 }
 
-fn run_dxv(dxv: &std::ffi::OsStr, name: &str, bytes: &[u8]) -> Result<(), String> {
+/// Runs the validator, and with `signed` has it write the signed container, which comes back.
+fn run_dxv(dxv: &std::ffi::OsStr, name: &str, bytes: &[u8], signed: bool) -> Result<Option<Vec<u8>>, String> {
     let keep = std::env::var_os("XSEMU_DXIL_KEEP");
     let dir = match &keep {
         Some(keep) => std::path::PathBuf::from(keep),
@@ -366,14 +367,24 @@ fn run_dxv(dxv: &std::ffi::OsStr, name: &str, bytes: &[u8]) -> Result<(), String
     };
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(format!("{name}.dxil"));
+    let out_path = dir.join(format!("{name}.signed.dxil"));
     std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-    let out = std::process::Command::new(dxv).arg(&path).output();
+    let mut command = std::process::Command::new(dxv);
+    if signed {
+        command.arg(format!("-o={}", out_path.display()));
+    }
+    let out = command.arg(&path).output();
+    let written = signed.then(|| std::fs::read(&out_path));
     if keep.is_none() {
         std::fs::remove_file(&path).ok();
+        std::fs::remove_file(&out_path).ok();
     }
     let out = out.map_err(|e| format!("{}: {e}", dxv.to_string_lossy()))?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-    if out.status.success() && text.contains("Validation succeeded") { Ok(()) } else { Err(text) }
+    if !(out.status.success() && text.contains("Validation succeeded")) {
+        return Err(text);
+    }
+    written.transpose().map_err(|e| format!("{}: {e}", out_path.display()))
 }
 
 /// With `XSEMU_DXV` naming DXC's validator (`dxv`), each shader must pass it. Elsewhere this prints SKIPPED.
@@ -389,5 +400,26 @@ fn validator_accepts() {
             }
             Some(verdict) => assert_eq!(verdict, Ok(()), "{name}"),
         }
+    }
+}
+
+/// With `XSEMU_DXV` naming DXC's validator, the container [`container::sign`] signs is byte for byte the one the
+/// validator signs. Elsewhere this prints SKIPPED.
+#[test]
+fn signing_matches_the_validator() {
+    let Some(dxv) = std::env::var_os("XSEMU_DXV") else {
+        eprintln!("SKIPPED: XSEMU_DXV is not set");
+        return;
+    };
+    let shaders =
+        [("compute", compute()), ("pixel", pixel()), ("narrow", pixel_with(2)), ("looping", looping()), ("resources", resources())];
+    for (name, bytes) in shaders {
+        let theirs = run_dxv(&dxv, &format!("{name}-signed"), &bytes, true)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .expect("asked for the signed container");
+        let mut ours = bytes.clone();
+        container::sign(&mut ours);
+        assert_ne!(ours[4..20], [0; 16], "{name}");
+        assert_eq!(ours, theirs, "{name}: {} bytes", bytes.len());
     }
 }
