@@ -6,6 +6,7 @@
 
 use super::half_float as hf;
 use crate::container::Wave;
+use crate::container::native::ExportFormat;
 use crate::isa::{Buf, Dpp, Ds, Exp, Fields, Flat, Mimg, Op, Operand, Sdwa, Smem, Valu, ValuEnc, decode};
 
 /// What a dispatch runs: groups along x of `threads` console threads each, `user_data` in the user SGPRs, the group's x
@@ -46,6 +47,7 @@ pub fn run(d: &Dispatch<'_>) -> Result<Ran, String> {
             if let Some(px) = d.pixel {
                 st.attributes = px.attributes.clone();
                 st.pixel = true;
+                st.export_formats = px.exports;
             }
             let info = (d.pixel.is_none()).then_some(waves | w << 6 | w << 20);
             for (i, &u) in d.user_data.iter().chain([g].iter()).chain(info.iter()).enumerate() {
@@ -293,8 +295,9 @@ struct State {
     vdef: Vec<[bool; 256]>,
     /// A pixel program's attributes, at each vertex.
     attributes: Vec<[[f32; 4]; 3]>,
-    /// Whether this is a pixel program's wave, and its one lane's exports.
+    /// Whether this is a pixel program's wave, its colour targets' export formats, and its one lane's exports.
     pixel: bool,
+    export_formats: [ExportFormat; 8],
     exported: Exported,
     /// Source 0 of the current instruction as its DPP read it in each lane: `None` where the lane isn't written.
     dpp: Option<Vec<Option<u32>>>,
@@ -435,6 +438,7 @@ impl State {
             vdef: vec![[false; 256]; lanes],
             attributes: Vec::new(),
             pixel: false,
+            export_formats: [ExportFormat::Abgr32; 8],
             exported: Exported::default(),
             dpp: None,
             sdwa: None,
@@ -836,14 +840,26 @@ impl State {
         if !self.pixel {
             return err("exp outside a pixel program");
         }
-        if e.compr || e.target > 9 {
+        if e.target > 9 || (e.compr && e.target > 7) {
             return err(format!("exp to target {}{}", e.target, if e.compr { ", compressed" } else { "" }));
         }
         let active = self.exec() & 1 != 0;
         if active && e.target < 9 {
             for c in (0..4).filter(|c| e.enable & (1 << c) != 0) {
-                let v = usize::from(e.src[c]);
-                self.exported.values[usize::from(e.target)][c] = Some(self.v[0][v]);
+                let value = if e.compr {
+                    let half = (self.v[0][usize::from(e.src[c / 2])] >> (16 * (c % 2))) as u16;
+                    match self.export_formats[usize::from(e.target)] {
+                        ExportFormat::Fp16 => hf::widen(half).to_bits(),
+                        ExportFormat::Unorm16 => (f32::from(half) / 65535.0).to_bits(),
+                        ExportFormat::Snorm16 => (f32::from(half as i16) / 32767.0).max(-1.0).to_bits(),
+                        ExportFormat::Uint16 => half.into(),
+                        ExportFormat::Sint16 => i32::from(half as i16) as u32,
+                        f => return err(format!("a compressed export to a target exported as {f:?}")),
+                    }
+                } else {
+                    self.v[0][usize::from(e.src[c])]
+                };
+                self.exported.values[usize::from(e.target)][c] = Some(value);
             }
         }
         if e.valid_mask {

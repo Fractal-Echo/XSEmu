@@ -490,6 +490,15 @@ pub(super) fn smem(cx: &mut Ctx<'_, '_>, op: Op, s: &Smem) -> Result<()> {
         }
         None => cx.i32(0),
     };
+    let table = super::descriptors::entry(cx.program, cx.cur as u32, cx.index, s.sbase)
+        .is_some_and(|r| cx.driver_sgprs.contains(&(r, crate::container::native::RootType::VertexBuffers)));
+    if table && !op.name().starts_with("s_buffer_") {
+        let values = vertex_buffer_dwords(cx, s.offset, soffset, n);
+        for (i, v) in values.into_iter().enumerate() {
+            cx.set(Slot::from(s.sdata) + i as Slot, v);
+        }
+        return Ok(());
+    }
     let i64_ty = cx.i64_ty();
     let (w0, w1) = (cx.get(base), cx.get(base + 1));
     let k = cx.i32(0xFFFF);
@@ -530,6 +539,43 @@ pub(super) fn smem(cx: &mut Ctx<'_, '_>, op: Op, s: &Smem) -> Result<()> {
         cx.set(Slot::from(s.sdata) + i as Slot, v);
     }
     Ok(())
+}
+
+/// `n` dwords of the vertex-buffer table ([`crate::container::native::RootType::VertexBuffers`]) from byte `offset` plus
+/// `soffset`, read from `b1`'s V#s ([`Bindings::vertex_buffers`]); a dword past the table reads 0.
+fn vertex_buffer_dwords(cx: &mut Ctx<'_, '_>, offset: i32, soffset: Value, n: u32) -> Vec<Value> {
+    let b1 = cx.memory.as_ref().expect("a program with scalar loads binds b1").bindings;
+    let ret = cx.b.module.ty(Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![cx.t.i32; 4]));
+    let imm = cx.i32(offset.into());
+    let bytes = cx.b.bin(BinOp::Add, imm, soffset);
+    let two = cx.i32(2);
+    let first = cx.b.bin(BinOp::LShr, bytes, two);
+    let last = binding::VERTEX_BUFFER_SLOTS * 4 - 1;
+    (0..n)
+        .map(|i| {
+            let k = cx.i32(i.into());
+            let dword = cx.b.bin(BinOp::Add, first, k);
+            let end = cx.i32(last.into());
+            let inside = cx.b.cmp(Pred::IUle, dword, end);
+            let zero = cx.i32(0);
+            let at = cx.b.select(inside, dword, zero);
+            let two = cx.i32(2);
+            let row = cx.b.bin(BinOp::LShr, at, two);
+            let base = cx.i32((Bindings::VERTEX_BUFFERS_DWORD / 4).into());
+            let row = cx.b.bin(BinOp::Add, row, base);
+            let row = cx.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[cx.t.handle, cx.t.i32], RO, &[b1, row]);
+            let three = cx.i32(3);
+            let lane = cx.b.bin(BinOp::And, at, three);
+            let mut v = cx.b.extract_value(row, 0);
+            for c in 1..4u32 {
+                let k = cx.i32(c.into());
+                let is = cx.b.cmp(Pred::IEq, lane, k);
+                let x = cx.b.extract_value(row, c);
+                v = cx.b.select(is, x, v);
+            }
+            cx.b.select(inside, v, zero)
+        })
+        .collect()
 }
 
 /// A buffer address: the V#'s fields and the parts of the address its range checks look at.

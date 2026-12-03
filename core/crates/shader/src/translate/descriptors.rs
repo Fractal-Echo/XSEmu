@@ -85,6 +85,15 @@ fn def(program: &Program, mut block: BlockId, mut index: usize, mut reg: u8) -> 
     (Source::Many, reg)
 }
 
+/// The user SGPR whose value `reg` holds as instruction `index` of block `block` reads it, seen through copies: `None`
+/// for one the program wrote.
+pub fn entry(program: &Program, block: BlockId, index: usize, reg: u8) -> Option<u8> {
+    match def(program, block, index, reg) {
+        (Source::Entry, r) => Some(r),
+        _ => None,
+    }
+}
+
 /// The values of the `dwords` SGPRs from `first` as instruction `index` of block `block` reads them, where each is a
 /// constant the program computes in scalar operations from constants ([`folded`]): the S# a static sampler compiles
 /// to, for one.
@@ -174,6 +183,9 @@ fn root_label(root: RootType) -> &'static str {
         RootType::StaticSampler => "static sampler",
         RootType::ResourceHeap => "resource heap",
         RootType::SamplerHeap => "sampler heap",
+        RootType::VertexBuffers => "vertex-buffer table",
+        RootType::BaseVertex => "base vertex",
+        RootType::StartInstance => "start instance",
         RootType::Other(_) => "other",
     }
 }

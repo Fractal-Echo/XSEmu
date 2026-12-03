@@ -181,6 +181,10 @@ pub enum StageIo {
         /// DB_SHADER_CONTROL: depth and stencil export, kill.
         db_shader_control: u32,
         patches: Vec<ExportPatch>,
+        /// The format each colour target's export in the code is written for: [`ExportFormat::Abgr32`] for a
+        /// container's, which the translation patches to it, and the pipeline's own for code the console's driver
+        /// already finalized (no patches). A compressed (16-bit) export reads its halves in its target's 16-bit format.
+        exports: [ExportFormat; RENDER_TARGETS as usize],
     },
     Cs(ComputeIo),
     Ms(MeshIo),
@@ -246,7 +250,7 @@ pub struct VsOutput {
 }
 
 /// The export formats a pixel program's colour export can be patched for, in the stage data's variant order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ExportFormat {
     Zero,
     R32,
@@ -257,6 +261,7 @@ pub enum ExportFormat {
     Snorm16,
     Uint16,
     Sint16,
+    #[default]
     Abgr32,
 }
 
@@ -338,6 +343,14 @@ pub enum RootType {
     /// The 32-bit address of the CBV/SRV/UAV heap (dynamic resources).
     ResourceHeap,
     SamplerHeap,
+    /// The driver's own user SGPRs, which a pipeline finalized by the console's driver (a serialized pipeline) reads and
+    /// no container names. A vertex program's vertex-buffer table (two SGPRs: the address of a V# per input-assembler
+    /// slot, slot `n` 16 bytes in), which reads [`crate::binding::Bindings::vertex_buffers`]; its base vertex (one SGPR,
+    /// 0 on the host, whose vertex index already holds it); and its start instance (one SGPR,
+    /// [`crate::binding::Bindings::start_instance`]).
+    VertexBuffers,
+    BaseVertex,
+    StartInstance,
     Other(u32),
 }
 
@@ -620,7 +633,13 @@ fn ps_io(data: &[u8], code_dwords: usize) -> Result<StageIo> {
         ];
         patches.push(ExportPatch { render_target: rt as u8, at: offset, variants });
     }
-    Ok(StageIo::Ps { inputs, input_addr: stage_u32(data, 0x134)?, db_shader_control: stage_u32(data, 0x138)?, patches })
+    Ok(StageIo::Ps {
+        inputs,
+        input_addr: stage_u32(data, 0x134)?,
+        db_shader_control: stage_u32(data, 0x138)?,
+        patches,
+        exports: Default::default(),
+    })
 }
 
 fn ms_io(data: &[u8]) -> Result<StageIo> {
@@ -679,7 +698,7 @@ pub fn fspx(part: &[u8]) -> Result<NativeProgram> {
     let wave = if half(0x12)? & (1 << 4) != 0 { Wave::W32 } else { Wave::W64 };
     let granules = (field(packet, 0x14)? & 0x3F) + 1;
     let rsrc2 = field(packet, 0x18)?;
-    let (layout, used) = fspx_records(meta)?;
+    let (layout, used) = fspx_records(meta, ((rsrc2 >> 1) & 0x1F) as u8)?;
     let io = ComputeIo { rsrc2, threads: [half(0x0C)?, half(0x0E)?, half(0x10)?] };
     Ok(NativeProgram {
         stage: HwStage::Cs,
@@ -695,7 +714,10 @@ pub fn fspx(part: &[u8]) -> Result<NativeProgram> {
     })
 }
 
-fn fspx_records(meta: &[u8]) -> Result<(Vec<RootParam>, Vec<UsedResource>)> {
+/// The root layout and resources of FSPX metadata records, for a program with `user_sgprs` user SGPRs. A record's
+/// descriptor dwords aren't a root-constants parameter's SGPR count (a CBV's is 4): its constants run to the next
+/// parameter's user data, or to the last user SGPR, as the same program's FSSM layout says.
+fn fspx_records(meta: &[u8], user_sgprs: u8) -> Result<(Vec<RootParam>, Vec<UsedResource>)> {
     let mut layout: Vec<RootParam> = Vec::new();
     let mut used = Vec::new();
     for e in meta.get(0x18..).unwrap_or_default().as_chunks::<32>().0 {
@@ -718,7 +740,7 @@ fn fspx_records(meta: &[u8]) -> Result<(Vec<RootParam>, Vec<UsedResource>)> {
         let sgprs = match u.root {
             RootType::Table => 1,
             RootType::Descriptor => 2,
-            RootType::Constants => u32::from(u.dwords),
+            RootType::Constants => 1,
             RootType::StaticSampler => 0,
             _ => return Err(Error::Unsupported("FSPX resource of this root type")),
         };
@@ -733,6 +755,11 @@ fn fspx_records(meta: &[u8]) -> Result<(Vec<RootParam>, Vec<UsedResource>)> {
             });
         }
         used.push(u);
+    }
+    let starts: Vec<u8> = layout.iter().map(|p| p.user_data).collect();
+    for p in layout.iter_mut().filter(|p| p.root == RootType::Constants) {
+        let end = starts.iter().copied().filter(|&s| s > p.user_data).min().unwrap_or(user_sgprs);
+        p.sgprs = u32::from(end.saturating_sub(p.user_data)).max(1);
     }
     Ok((layout, used))
 }
@@ -1005,11 +1032,15 @@ mod tests {
     }
 
     fn fspx_part(meta_dwords: u32, records: &[[u8; 32]]) -> Vec<u8> {
+        fspx_part_with(meta_dwords, records, 1)
+    }
+
+    fn fspx_part_with(meta_dwords: u32, records: &[[u8; 32]], user_sgprs: u32) -> Vec<u8> {
         let mut packet = vec![0u8; 0x1C];
         packet[0x0C..0x12].copy_from_slice(&[8, 0, 8, 0, 1, 0]);
         packet[0x12] = 1 << 4;
         packet[0x14..0x18].copy_from_slice(&3u32.to_le_bytes());
-        packet[0x18..0x1C].copy_from_slice(&((1u32 << 1) | (1 << 7)).to_le_bytes());
+        packet[0x18..0x1C].copy_from_slice(&((user_sgprs << 1) | (1 << 7)).to_le_bytes());
         let code: Vec<u8> = [0xBF81_0000u32, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
         let mut meta = vec![0u8; 0x18];
         meta[8..12].copy_from_slice(&meta_dwords.to_le_bytes());
@@ -1060,5 +1091,24 @@ mod tests {
         for len in 0..part.len() {
             assert!(fspx(&part[..len]).is_err(), "{len}");
         }
+    }
+
+    /// A root-constants parameter's SGPRs run to the next parameter's user data or the last user SGPR, whatever its
+    /// record's descriptor dwords say.
+    #[test]
+    fn foreign_root_constants_take_the_user_sgprs_up_to_the_next_parameter() {
+        let record = |root: u8, dwords: u8, user_data: u8, slot: u8| {
+            let mut r = [0u8; 32];
+            r[0] = 0x41;
+            r[4] = 1;
+            r[5] = root;
+            r[20] = dwords;
+            r[21] = user_data;
+            r[22] = slot;
+            r
+        };
+        let p = fspx(&fspx_part_with(2, &[record(3, 8, 0, 0), record(0, 4, 1, 1), record(0, 4, 5, 2)], 6)).unwrap();
+        let sgprs: Vec<(u8, u32)> = p.layout.iter().map(|r| (r.user_data, r.sgprs)).collect();
+        assert_eq!(sgprs, [(0, 1), (1, 4), (5, 1)]);
     }
 }
