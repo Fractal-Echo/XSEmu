@@ -746,6 +746,66 @@ mod resources {
             // SAFETY: a mapped readback buffer the GPU is done with.
             let read = unsafe { std::slice::from_raw_parts(map(&back), width) };
             assert_eq!(read, got, "and comes back the same way");
+
+            // A view, a texture copy's footprint or a query resolve that crosses from the first run
+            // into the second fails by name and is counted.
+            use crate::xs::com::E_NOTIMPL;
+            use crate::xs::failures::count;
+            const VIEW: &str =
+                "ID3D12Device::CreateShaderResourceView/CreateUnorderedAccessView (a buffer view across runs of title memory)";
+            const COPY: &str = "ID3D12GraphicsCommandList::CopyTextureRegion (a footprint across runs of title memory)";
+            const RESOLVE: &str = "ID3D12GraphicsCommandList::ResolveQueryData (results across runs of title memory)";
+            let before = [VIEW, COPY, RESOLVE].map(|s| count(s, E_NOTIMPL));
+            let boundary = (PIECE + PIECE / 2) as u64;
+
+            let (_heap, slots) = descriptor_heap(&d, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1);
+            let srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const crate::xs::views::SrvDesc, u64) =
+                call(d.as_raw(), "CreateShaderResourceView");
+            let first = (boundary / 4 - 64) as u32;
+            let crossing = crate::xs::views::SrvDesc { format: 41, dimension: 1, mapping: 0x1688, _pad: 0, view: [first, 0, 128, 0, 0, 0] };
+            // SAFETY: the method's shape, on the heap's one slot.
+            unsafe { srv(d.as_raw(), placed.as_raw(), &crossing, slots) };
+            run(&d, DIRECT, |_| {});
+
+            let texture = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(64), 0);
+            let make: Create3 = call(d.as_raw(), "CreateQueryHeap");
+            let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 1 };
+            let mut out = std::ptr::null_mut();
+            // SAFETY: CreateQueryHeap's shape.
+            let queries = take(unsafe { make(d.as_raw(), (&raw const desc).cast(), &crate::xs::abi::IID_QUERY_HEAP, &mut out) }, out);
+            run(&d, DIRECT, |l| {
+                #[repr(C)]
+                struct Location {
+                    resource: *mut c_void,
+                    kind: u32,
+                    pad: u32,
+                    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+                }
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: boundary - 512,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: 64,
+                        Height: 4,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                };
+                let dst = Location { resource: placed.as_raw(), kind: 1, pad: 0, footprint };
+                let src = Location { resource: texture.as_raw(), kind: 0, pad: 0, footprint: Default::default() };
+                let copy: unsafe extern "system" fn(*mut c_void, *const Location, u32, u32, u32, *const Location, *const c_void) =
+                    call(l.as_raw(), "CopyTextureRegion");
+                let resolve: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut c_void, u64) =
+                    call(l.as_raw(), "ResolveQueryData");
+                let timestamp = D3D12_QUERY_TYPE_TIMESTAMP.0 as u32;
+                // SAFETY: the methods' shapes, on our resources.
+                unsafe {
+                    copy(l.as_raw(), &dst, 0, 0, 0, &src, std::ptr::null());
+                    resolve(l.as_raw(), queries.as_raw(), timestamp, 0, 2, placed.as_raw(), boundary - 8);
+                }
+            });
+            let after = [VIEW, COPY, RESOLVE].map(|s| count(s, E_NOTIMPL));
+            assert!(before.iter().zip(after).all(|(b, a)| a > *b), "each crossing failed by name: {before:?} -> {after:?}");
             drop(placed);
             assert_eq!(b.lookup(at).srv, crate::xs::bindless::NONE);
         }

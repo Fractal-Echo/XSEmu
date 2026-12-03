@@ -582,6 +582,7 @@ impl Resource {
     /// The host buffers holding bytes `[from, from + len)` of this resource, in order: each
     /// host buffer, where the bytes start in it, and how many of them it holds.
     pub fn pieces(&self, from: u64, len: u64) -> Vec<(&ID3D12Resource, u64, u64)> {
+        let _scope = owner_scope(Owner::TitleGraphics);
         if self.runs.is_empty() {
             return vec![(&self.host, self.offset + from, len)];
         }
@@ -598,6 +599,7 @@ impl Resource {
 
     /// Every host resource behind this one.
     pub fn hosts(&self) -> Vec<&ID3D12Resource> {
+        let _scope = owner_scope(Owner::TitleGraphics);
         if self.runs.is_empty() { vec![&self.host] } else { self.runs.iter().map(|r| &r.host).collect() }
     }
 
@@ -644,7 +646,9 @@ pub fn target_at(address: u64, buffer: bool) -> Option<(Target, ID3D12Resource, 
     if let Some(run) = res.runs.iter().find(|run| (res.address + run.at..res.address + run.at + run.len).contains(&address)) {
         // SAFETY: a valid resource.
         let host = unsafe { run.host.GetDesc() };
-        let desc = D3D12_RESOURCE_DESC { Width: run.len, ..res.desc };
+        // The rest of the console buffer from the run on, so a view running past the run keeps its
+        // size and the mirror refuses it rather than cutting it short.
+        let desc = D3D12_RESOURCE_DESC { Width: res.desc.Width - run.at, ..res.desc };
         let target = Target { viewed: viewed_at(&desc, res.address + run.at), offset: run.offset, host_format: host.Format.0 as u32 };
         return Some((target, run.host.clone(), host.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)));
     }

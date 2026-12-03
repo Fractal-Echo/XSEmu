@@ -10,12 +10,15 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-use super::com::{Com, downcast};
+use super::com::{Com, E_NOTIMPL, downcast};
 use super::descriptors::{DSV, RTV, host_view};
+use super::failures;
 use super::list::{DmaList, GraphicsList, List, Recorder};
 use super::pageables::QueryHeap;
 use super::resource::Resource;
 use super::states;
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
 
 fn rec<'a, T: List>(p: *mut Com<T>) -> &'a Recorder {
     // SAFETY: the table only reaches these functions through our lists of class `T`.
@@ -49,6 +52,7 @@ fn buffer_copies<'a>(
     src_at: u64,
     bytes: u64,
 ) -> Vec<(&'a ID3D12Resource, u64, &'a ID3D12Resource, u64, u64)> {
+    let _scope = owner_scope(Owner::TitleGraphics);
     let mut out = Vec::new();
     let mut done = 0;
     for (d, d_off, d_len) in dst.pieces(dst_at, bytes) {
@@ -105,6 +109,7 @@ impl Barrier {
 }
 
 fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_BARRIER> {
+    let _scope = owner_scope(Owner::TitleGraphics);
     if list.is_null() {
         return Vec::new();
     }
@@ -247,10 +252,38 @@ fn location(loc: *const Location) -> Option<D3D12_TEXTURE_COPY_LOCATION> {
     let (r, anon) = if l.kind == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX.0 as u32 {
         (&res.host, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: l.footprint.Offset as u32 })
     } else {
-        let (r, at, _) = *res.pieces(l.footprint.Offset, 1).first()?;
+        let need = footprint_bytes(&l.footprint.Footprint);
+        let pieces = res.pieces(l.footprint.Offset, need);
+        if pieces.len() > 1 {
+            failures::failed(E_NOTIMPL, "ID3D12GraphicsCommandList::CopyTextureRegion (a footprint across runs of title memory)", || {
+                format!("buffer at {:#x}, footprint at {:#x}, {need:#x} bytes", res.address, l.footprint.Offset)
+            });
+            return None;
+        }
+        let (r, at, _) = *pieces.first()?;
         (r, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, ..l.footprint } })
     };
     Some(D3D12_TEXTURE_COPY_LOCATION { pResource: borrow(r), Type: D3D12_TEXTURE_COPY_TYPE(l.kind as i32), Anonymous: anon })
+}
+
+/// The bytes a buffer footprint spans: every row of every slice, the last row only as wide as the
+/// texture (rows of 4x4 blocks for block-compressed formats).
+fn footprint_bytes(f: &D3D12_SUBRESOURCE_FOOTPRINT) -> u64 {
+    let block = matches!(f.Format.0, 70..=84 | 94..=99);
+    let (rows, columns) = if block { (f.Height.div_ceil(4), f.Width.div_ceil(4)) } else { (f.Height, f.Width) };
+    let element = crate::formats::dxgi::format(f.Format.0 as u32).map_or(u64::from(f.RowPitch), |x| u64::from(x.bytes));
+    let last = (u64::from(columns) * element).min(u64::from(f.RowPitch));
+    (u64::from(rows) * u64::from(f.Depth)).saturating_sub(1) * u64::from(f.RowPitch) + last
+}
+
+/// The bytes one query of `kind` resolves to.
+fn query_bytes(kind: u32) -> u64 {
+    match kind {
+        3 => 88,
+        4..=7 => 16,
+        10 => 112,
+        _ => 8,
+    }
 }
 
 unsafe extern "system" fn copy_texture_region<T: List>(
@@ -399,8 +432,16 @@ unsafe extern "system" fn resolve_query_data<T: List>(
     dst: *mut c_void,
     dst_offset: u64,
 ) {
-    let (Some(h), Some(d)) = (query_heap(heap), resource(dst)) else { return };
-    let Some(&(d, d_at, _)) = d.pieces(dst_offset, 1).first() else { return };
+    let (Some(h), Some(res)) = (query_heap(heap), resource(dst)) else { return };
+    let need = u64::from(count) * query_bytes(kind);
+    let pieces = res.pieces(dst_offset, need.max(1));
+    if pieces.len() > 1 {
+        failures::failed(E_NOTIMPL, "ID3D12GraphicsCommandList::ResolveQueryData (results across runs of title memory)", || {
+            format!("buffer at {:#x}, offset {dst_offset:#x}, {need:#x} bytes", res.address)
+        });
+        return;
+    }
+    let Some(&(d, d_at, _)) = pieces.first() else { return };
     // SAFETY: a live host query heap and buffer.
     rec(p).record(|l| unsafe { l.ResolveQueryData(h, D3D12_QUERY_TYPE(kind as i32), first, count, d, d_at) });
 }
