@@ -681,7 +681,7 @@ unsafe extern "system" fn allocation_info(
 /// logged under `gpu.log_failures`. A multisampled texture outside the console layouts the Core
 /// models takes the host's by policy, noted rather than failed: the GPU alone reads and writes its
 /// samples (the Core never fills one from title memory), and the host's size is what the Core
-/// places there.
+/// places there. A single-sample depth target, whose console layout isn't modelled either, stays a failure.
 fn allocation(p: This, d: &D3D12_RESOURCE_DESC) -> (u64, u64) {
     if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
         let desc = console_desc(d);
