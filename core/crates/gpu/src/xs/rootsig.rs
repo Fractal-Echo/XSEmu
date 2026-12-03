@@ -295,12 +295,18 @@ impl RootSig {
             return Err(format!("root signature version {version:#x}"));
         }
         let wide = version >= V1_1;
-        // SAFETY: the caller's contract; a parameter is 8 words.
-        unsafe { read(d.params.cast(), 8 * d.num_params as usize) }?;
+        if d.num_params != 0 && d.params.is_null() {
+            return Err(format!("{} parameters at a null pointer", d.num_params));
+        }
         let params = (0..d.num_params as usize)
             .map(|i| {
                 // SAFETY: the parameter `i`, in the range checked above.
                 let p = unsafe { &*d.params.add(i) };
+                let word = |k: usize| {
+                    // SAFETY: word `k` of the union, which the parameter's type and version say
+                    // the title wrote.
+                    unsafe { (&raw const p.body).cast::<u32>().add(k).read() }
+                };
                 let body = match p.kind {
                     TABLE => {
                         // SAFETY: a table parameter's union member.
@@ -318,15 +324,9 @@ impl RootSig {
                                 .collect(),
                         )
                     }
-                    CONSTANTS => {
-                        // SAFETY: the words of the union.
-                        let w = unsafe { p.body.words };
-                        Body::Constants { register: w[0], space: w[1], count: w[2] }
-                    }
+                    CONSTANTS => Body::Constants { register: word(0), space: word(1), count: word(2) },
                     kind @ (CBV | SRV | UAV) => {
-                        // SAFETY: as above.
-                        let w = unsafe { p.body.words };
-                        Body::Descriptor { kind, register: w[0], space: w[1], flags: if wide { w[2] } else { 0 } }
+                        Body::Descriptor { kind, register: word(0), space: word(1), flags: if wide { word(2) } else { 0 } }
                     }
                     kind => return Err(format!("root parameter {i} of type {kind}")),
                 };

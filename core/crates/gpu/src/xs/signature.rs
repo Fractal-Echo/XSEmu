@@ -204,6 +204,7 @@ unsafe fn serialized(sig: Result<RootSig, String>, blob: *mut *mut c_void, error
 
 /// `D3D12SerializeVersionedRootSignature(desc, blob, error)`.
 pub unsafe extern "system" fn serialize_versioned(desc: *const VersionedC, blob: *mut *mut c_void, error: *mut *mut c_void) -> Hresult {
+    let _scope = owner_scope(Owner::TitleGraphics);
     // SAFETY: the title's description, or null.
     let d = unsafe { desc.as_ref() };
     // SAFETY: the description's pointers hold their counts, as the title promises.
@@ -218,6 +219,7 @@ pub unsafe extern "system" fn serialize_versioned(desc: *const VersionedC, blob:
 
 /// `D3D12SerializeRootSignature(desc, version, blob, error)`: version 1.0 only, as on the PC.
 pub unsafe extern "system" fn serialize(desc: *const DescC, version: u32, blob: *mut *mut c_void, error: *mut *mut c_void) -> Hresult {
+    let _scope = owner_scope(Owner::TitleGraphics);
     // SAFETY: the title's description, or null.
     let d = unsafe { desc.as_ref() };
     let sig = match (d, version) {
