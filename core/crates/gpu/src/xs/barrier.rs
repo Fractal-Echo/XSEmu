@@ -152,14 +152,16 @@ fn legacy(r: &Resource, resource: *mut c_void, subresources: Option<Vec<u32>>, b
 }
 
 /// A texture barrier as legacy ones, without the buffer-only reads a layout's state names, which
-/// the host takes on a texture only as the whole of `GENERIC_READ`. On a compute list, the
-/// console's generic read is `COMMON`, which a direct queue's reads promote from and a compute
-/// queue may hold. From it, or from `UNDEFINED`, each subresource starts from its tracked state. To
-/// `UNDEFINED`, the texture stays as it is, and only unordered writes before it are ordered.
+/// the host takes on a texture only as the whole of `GENERIC_READ`. The console's generic read is
+/// `GENERIC_READ` after a direct list's barrier and `COMMON` after a compute list's, which a
+/// compute queue may hold and a direct queue's reads promote from. From it, or from `UNDEFINED`,
+/// each subresource starts from its tracked state. To `UNDEFINED`, the texture stays as it is, and
+/// only unordered writes before it are ordered.
 fn texture(t: &Texture, compute: bool) -> Vec<Barrier> {
     const BUFFER_ONLY: u32 = 0x1 | 0x2 | 0x200;
     let state = |layout: u32| match (compute, layout, states::state_of_layout(layout)) {
         (true, GENERIC_READ, _) => 0,
+        (false, GENERIC_READ, _) => states::GENERIC_READ,
         (_, _, s) if s == states::GENERIC_READ => s,
         (_, _, s) => s & !BUFFER_ONLY,
     };

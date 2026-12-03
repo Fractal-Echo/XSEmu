@@ -110,8 +110,8 @@ pub const GENERIC_READ: u32 = 0xac3;
 /// layout-based creation methods: the read and write states each layout allows; queue-specific
 /// layouts as their plain ones, except that the compute queue's hold only the reads a compute
 /// queue may (its shader resource no pixel shader read, its generic read [`COMPUTE_READ`]); the
-/// console's generic read (32) as `GENERIC_READ`, which a barrier on a compute list makes `COMMON`;
-/// and `UNDEFINED`, `COMMON`, `PRESENT` (the PC's 0 and the console's 31) and
+/// console's generic read (32), which both queues reach, as `COMMON`, which each queue's reads
+/// promote from; and `UNDEFINED`, `COMMON`, `PRESENT` (the PC's 0 and the console's 31) and
 /// video layouts as `COMMON`.
 pub fn state_of_layout(layout: u32) -> u32 {
     const SHADER_RESOURCE: u32 = 0x40 | 0x80;
@@ -122,7 +122,6 @@ pub fn state_of_layout(layout: u32) -> u32 {
     };
     match (layout, plain) {
         (24..=29, 1) => COMPUTE_READ,
-        (32, _) => GENERIC_READ,
         (24..=29, 3) => 0x40,
         (18..=29, 0) => 0,
         (18..=29, 1) => GENERIC_READ,
@@ -193,7 +192,7 @@ mod tests {
         assert_eq!(state_of_layout(29), 0x400);
         assert_eq!(state_of_layout(30), 0);
         assert_eq!(state_of_layout(31), 0, "the console's PRESENT");
-        assert_eq!(state_of_layout(32), 0xac3, "the console's generic read");
+        assert_eq!(state_of_layout(32), 0, "the console's generic read, which both queues reach");
         assert_eq!(state_of_layout(19), 0xac3);
         assert_eq!(state_of_layout(25), 0xa41, "the compute queue's generic read");
         assert_eq!(state_of_layout(0x40), 0);
