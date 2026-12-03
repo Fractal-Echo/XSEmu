@@ -317,6 +317,7 @@ pub struct Asm {
     labels: u32,
 }
 
+#[derive(Clone)]
 enum Item {
     I(Inst),
     Label(u32),
