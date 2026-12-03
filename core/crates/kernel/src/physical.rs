@@ -35,7 +35,6 @@ use windows::core::PCWSTR;
 use xsemu_memory::pages::{self, Remap, RemapError};
 use xsemu_memory::sections::{self, Section};
 use xsemu_memory::watch;
-use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 pub const PAGE: u64 = 0x1_0000;
@@ -84,6 +83,9 @@ struct View {
     cache: u32,
 }
 
+/// A view a remap replaced, with the protection the title saw on each host page of it.
+type Held = (View, [u32; 16]);
+
 #[derive(Default)]
 struct Physical {
     /// By first page number.
@@ -92,6 +94,28 @@ struct Physical {
 }
 
 static PHYSICAL: Mutex<Physical> = Mutex::new(Physical { pools: BTreeMap::new(), views: BTreeMap::new() });
+
+const HOST_PAGE: u64 = 0x1000;
+
+/// The protection the title sees on each host page of the 64 KiB page at `at`.
+fn seen(at: u64) -> [u32; 16] {
+    let mut seen = [0; 16];
+    let mut i = 0;
+    while i < seen.len() {
+        let page = at + i as u64 * HOST_PAGE;
+        let mut m = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: queries this process's own address space into `m`.
+        let end = match unsafe { VirtualQuery(Some(page as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } {
+            0 => at + PAGE,
+            _ => m.BaseAddress as u64 + m.RegionSize as u64,
+        };
+        while i < seen.len() && at + i as u64 * HOST_PAGE < end {
+            seen[i] = watch::title_protection(at + i as u64 * HOST_PAGE).unwrap_or(m.Protect.0);
+            i += 1;
+        }
+    }
+    seen
+}
 
 fn last_error() -> u32 {
     // SAFETY: reads this thread's last error.
@@ -295,12 +319,13 @@ impl Physical {
 
     /// Applies `batch`, each remap's destination pages given the host protection in `protect`,
     /// all of it or none: every source is found first, as the batch's earlier remaps leave it,
-    /// and if the host refuses a page, the ones done before it get what they had back.
+    /// and if the host refuses a page, the ones changed before it get what they had back, with
+    /// the protections the title saw.
     fn remap(&mut self, batch: &[Remap], protect: &[u32]) -> Result<(u64, u64), RemapError> {
         let mut plan: BTreeMap<u64, (Option<(u64, u32)>, u32)> = BTreeMap::new();
         for (r, &host) in batch.iter().zip(protect) {
+            let mut staged = Vec::new();
             for i in 0..r.pages {
-                let at = r.at + i * PAGE;
                 let page = match r.source(i) {
                     None => None,
                     Some(va) if !va.is_multiple_of(PAGE) => return Err(RemapError::Misaligned { at: va }),
@@ -309,23 +334,26 @@ impl Physical {
                         Some(now.ok_or(RemapError::SourceUnmapped { va })?)
                     }
                 };
-                plan.insert(at, (page, host));
+                staged.push((r.at + i * PAGE, (page, host)));
             }
+            plan.extend(staged);
         }
-        let before: Vec<(u64, Option<View>)> = plan.keys().map(|&at| (at, self.views.get(&at).copied())).collect();
         // Every section the batch maps from, or a destination page leaves, stays open until the
         // batch is done, so a page mapped later or put back still has its section.
-        let leaving = before.iter().filter_map(|(_, v)| v.map(|v| v.page));
+        let leaving = plan.keys().filter_map(|at| self.views.get(at).map(|v| v.page));
         let coming = plan.values().filter_map(|(page, _)| page.map(|(page, _)| page));
         let held: Vec<u64> = leaving.chain(coming).filter_map(|page| self.pool_of(page)).map(|(first, _)| first).collect();
         held.iter().for_each(|first| self.pools.get_mut(first).expect("found").mapped += 1);
-        let mut done = 0;
+        let mut changed: Vec<(u64, Option<Held>)> = Vec::new();
         let mut failed = None;
         let (mut mapped, mut unmapped) = (0, 0);
         for (&at, &(page, host)) in &plan {
-            let now = self.views.get(&at).map(|v| (v.page, v.cache));
+            let view = self.views.get(&at).copied();
+            if view.map(|v| (v.page, v.cache)) == page {
+                continue;
+            }
+            changed.push((at, view.map(|v| (v, seen(at)))));
             let result = match page {
-                _ if now == page => Ok(()),
                 None => self.unmap(at).inspect(|_| unmapped += 1),
                 Some((page, cache)) => self.place(at, page, 1, host, cache).inspect(|_| mapped += 1),
             };
@@ -333,14 +361,19 @@ impl Physical {
                 failed = Some(RemapError::Host { at, code });
                 break;
             }
-            done += 1;
         }
         if failed.is_some() {
-            for &(at, view) in before[..=done.min(before.len() - 1)].iter().rev() {
-                let _ = match view {
-                    Some(v) => self.place(at, v.page, v.pages, plan[&at].1, v.cache),
-                    None => self.unmap(at),
+            for (at, before) in changed.into_iter().rev() {
+                let Some((view, seen)) = before else {
+                    let _ = self.unmap(at);
+                    continue;
                 };
+                if self.place(at, view.page, view.pages, seen[0], view.cache).is_err() {
+                    continue;
+                }
+                for (i, &protection) in seen.iter().enumerate().skip(1).filter(|&(_, &p)| p != seen[0]) {
+                    let _ = watch::virtual_protect(at + i as u64 * HOST_PAGE, HOST_PAGE, protection);
+                }
             }
         }
         for first in held {
@@ -404,7 +437,6 @@ pub fn release(base: u64, len: u64) -> bool {
 /// Applies a batch of remaps for the GPU's page pools (`xsemu_memory::pages`), all or none, each
 /// remap's pages given the host protection in `protect`, under one lock.
 pub fn remap(batch: &[Remap], protect: &[u32]) -> Result<(), RemapError> {
-    let _scope = owner_scope(Owner::TitleHeap);
     let (mapped, unmapped) = physical().remap(batch, protect)?;
     pages::STATS.mapped.fetch_add(mapped, Ordering::Relaxed);
     pages::STATS.unmapped.fetch_add(unmapped, Ordering::Relaxed);

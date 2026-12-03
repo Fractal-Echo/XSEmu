@@ -31,6 +31,7 @@ use xsemu_memory::console::ConsoleProtect;
 use xsemu_memory::pages::{Remap, RemapError};
 use xsemu_memory::tracking::Class;
 use xsemu_memory::watch;
+use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::ledger::LEDGER;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
@@ -700,6 +701,7 @@ fn mappable(at: u64, len: u64) -> Option<(PageSize, u32)> {
 /// `xsemu_memory::pages::remap`, for the GPU's page pools: every destination in reservations the
 /// title made mappable with 64 KiB pages, whose pages get each reservation's protection.
 pub fn remap(batch: &[Remap]) -> Result<(), RemapError> {
+    let _scope = owner_scope(Owner::TitleHeap);
     let mut protect = Vec::with_capacity(batch.len());
     for r in batch {
         if !r.at.is_multiple_of(PAGE) {
@@ -1214,6 +1216,8 @@ mod tests {
         assert!(views.iter().all(|v| v.section.id == section.id));
         assert_eq!(views[0].offset, offset + PAGE);
 
+        assert_eq!(remap(&[Remap { at: dest + PAGE, pages: 2, from: Source::Run(dest) }]), Ok(()));
+        assert_eq!([read(dest + PAGE), read(dest + 2 * PAGE)], [101, 102], "a run onto itself takes its pages as they were");
         assert_eq!(remap(&[Remap { at: dest + PAGE, pages: 4, from: Source::Nothing }]), Ok(()));
         assert_eq!(sections::views(dest + PAGE, 4 * PAGE), None, "unmapped");
         assert_eq!(query(dest + PAGE).state & MEM_COMMIT.0, 0);
@@ -1254,11 +1258,14 @@ mod tests {
             assert_eq!(remap(&batch), Err(error));
             assert_eq!(read(dest), 2, "the first remap of a failed batch isn't applied");
         }
+        let mut old = 0u32;
+        assert_eq!(virtual_protect(dest as *const c_void, 0x1000, 0x02, &mut old), 1);
         let host = mapping(RW | GPU_RW).0;
         let batch = [Remap { at: dest, pages: 1, from: Source::Run(pool) }, Remap { at: dest + PAGE, pages: 1, from: Source::Run(pool) }];
         let refused = physical::remap(&batch, &[host, 0xdead]);
         assert!(matches!(refused, Err(RemapError::Host { at, .. }) if at == dest + PAGE), "{refused:?}");
         assert_eq!(read(dest), 2, "put back");
+        assert_eq!([query(dest).protect & 0xff, query(dest + 0x1000).protect & 0xff], [0x02, 0x04], "as the title left it");
         assert_eq!(query(dest + PAGE).state & MEM_COMMIT.0, 0, "left unmapped, as it was");
         assert_eq!(virtual_free(unmappable as *mut c_void, 0, MEM_RELEASE.0), 1);
         assert_eq!(virtual_free(dest as *mut c_void, 0, MEM_RELEASE.0), 1);
