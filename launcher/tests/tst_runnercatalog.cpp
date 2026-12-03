@@ -576,6 +576,8 @@ void TestRunnerCatalog::mirrorsAreReadAndABrokenOneLeavesTheEntryOut()
     QCOMPARE(source.fetchUrls(), (QStringList{QStringLiteral("https://github.com/owner/mirrored.git"), QStringLiteral("https://git.gtahub.st/github/owner--mirrored.git"),
                                               QStringLiteral("https://github.com/someone/mirrored.git")}));
     QCOMPARE(source.labelFor(QStringLiteral("https://github.com/someone/mirrored.git")), QStringLiteral("github.com/someone/mirrored"));
+    // a remote of the runner's own is its own home, even when a mirror names the same repository
+    QCOMPARE(source.labelFor(QStringLiteral("https://git.gtahub.st/github/owner--mirrored.git")), source.sourceLabel());
     // a remote of the runner's own that is under no home is still the runner's own home, not a mirror
     source.remotes.prepend(QStringLiteral("https://github.com/elsewhere/reupload.git"));
     QCOMPARE(source.labelFor(QStringLiteral("https://github.com/elsewhere/reupload.git")), source.sourceLabel());

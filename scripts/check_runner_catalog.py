@@ -67,11 +67,14 @@ def problems(path: Path, validator) -> list[str]:
             source = carry.get("fromRunner") if isinstance(carry, dict) else None
             if source is not None and source not in ids:
                 out.append(f"{runner_id}: carrySettings' fromRunner names {source!r}, which is not in the list")
-        homes = [((runner.get("forge") or "").rstrip("/").lower(), str(runner.get("repo") or "").lower())]
-        for mirror in runner.get("mirrors") or []:
-            if not isinstance(mirror, dict) or not mirror.get("repo"):
+        # a wrong type is the schema's finding; here it only must not stop the other checks
+        as_text = lambda value: value if isinstance(value, str) else ""  # noqa: E731
+        homes = [(as_text(runner.get("forge")).rstrip("/").lower(), as_text(runner.get("repo")).lower())]
+        mirrors = runner.get("mirrors")
+        for mirror in mirrors if isinstance(mirrors, list) else []:
+            if not isinstance(mirror, dict) or not as_text(mirror.get("repo")):
                 continue
-            home = ((mirror.get("forge") or "").rstrip("/").lower(), str(mirror["repo"]).lower())
+            home = (as_text(mirror.get("forge")).rstrip("/").lower(), mirror["repo"].lower())
             if home in homes:
                 where = f"{mirror.get('forge') or 'GitHub'} {mirror['repo']}"
                 out.append(f"{runner_id}: the mirror {where} is " + ("the runner's own repository" if home == homes[0] else "listed twice"))

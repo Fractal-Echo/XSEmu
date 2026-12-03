@@ -621,10 +621,11 @@ def latest_release(pin: Pin, github_api: str, token: str | None) -> dict | None:
     """The newest release of the pin's repository, from its own forge or else the first of its mirrors
     that answers with one (pin.via names that mirror). A Gitea or Forgejo forge is asked at its own API
     and never sees the GitHub token. A credential problem at the runner's own GitHub home is raised at
-    once. When no home answers, the first error one raised is raised (so a refusal reads as before),
+    once, and a 401/403/429 from any GitHub home is raised when no home answers. When no home answers, the first error one raised is raised (so a refusal reads as before),
     else None."""
     pin.via = ""
     first_error: Exception | None = None
+    run_ending: Exception | None = None
     for index, (forge, repo) in enumerate(pin.homes()):
         try:
             if forge:
@@ -632,13 +633,18 @@ def latest_release(pin: Pin, github_api: str, token: str | None) -> dict | None:
             else:
                 release = fetch_latest(repo, github_api, token)
         except (OSError, ValueError) as error:  # HTTPError and URLError are OSErrors; a body that is not JSON
-            if index == 0 and _is_credential_problem(error):
+            if index == 0 and not forge and _is_credential_problem(error):
                 raise  # a bad token or a spent rate limit is this job's problem, not the forge's: go red
             first_error = first_error or error
+            if not forge and isinstance(error, urllib.error.HTTPError) and error.code in RUN_ENDING_STATUS:
+                run_ending = run_ending or error
             continue
-        if release is not None:
+        # an object without a tag (an error message sent with 200) is no answer: the next home is asked
+        if release is not None and release.get("tag_name"):
             pin.via = _label(forge, repo) if index else ""
             return release
+    if run_ending is not None:
+        raise run_ending  # nothing answered and GitHub refused this job: the run goes red, as before
     if first_error is not None:
         raise first_error
     return None

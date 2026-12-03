@@ -126,6 +126,9 @@ class Check(unittest.TestCase):
         self.assertRefused(edited(mirror([twice, dict(twice, forge="https://git.gtahub.st")])), "kelvaroq", "listed twice")
         code, out = run(edited(mirror([{"assetUrl": "https://files.example.org/{tag}/k.zip"}, {"repo": "someone/kelvaroq"}])))
         self.assertEqual(code, 0, out)
+        # a wrong type is named by the schema, not a crash
+        self.assertRefused(edited(mirror([{"repo": "a/b", "forge": 123}])), "kelvaroq", "is not of type")
+        self.assertRefused(edited(mirror({"repo": "a/b"})), "kelvaroq", "is not of type")
 
     def test_a_file_that_is_not_json_is_named(self):
         code, out = run("{")

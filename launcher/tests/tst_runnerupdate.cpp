@@ -1572,6 +1572,7 @@ void TestRunnerUpdate::aRefusingForgeHandsTheVersionListToItsMirrors()
     QCOMPARE(commits.size(), 2);
     QCOMPARE(commits.at(0).commit, tip);
     QCOMPARE(commits.at(0).from, source.homes().at(1).sourceLabel());
+    QVERIFY(!commits.at(0).verified()); // a mirror could list a commit its source never had
 
     // no home lists them: the forge's refusal is the reason
     m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--copy/commits?limit=20&stat=false&verification=false&files=false"), {503, "{}"});
@@ -1628,6 +1629,17 @@ void TestRunnerUpdate::aMirrorNeverSetsAPin()
     QTRY_VERIFY_WITH_TIMEOUT(!updates.versionsFetching(release.id), 15000);
     QVERIFY2(updates.versionsError(release.id).isEmpty(), qPrintable(updates.versionsError(release.id)));
     QVERIFY(updates.versions(release.id).isEmpty());
+
+    // a copy with nothing to install does not hide that the forge failed: the check fails quietly
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--fresh/releases/latest"), {503, "{}"});
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--copy/releases/latest"),
+                           {200, QJsonDocument(giteaRelease(QStringLiteral("v1.2.0"), QStringLiteral("notes.txt"), url)).toJson()});
+    QSignalSpy assetless(&updates, &RunnerUpdate::finished);
+    QVERIFY(updates.check({&release}));
+    QVERIFY(assetless.wait(15000));
+    QVERIFY(!assetless.first().at(0).toBool());
+    QCOMPARE(updates.quietError(), QStringLiteral("127.0.0.1 answered 503"));
+    QCOMPARE(updates.entry(release.id).version(), QStringLiteral("v1.1.0")); // the previous answer stays
 
     // a download that is not https (nor plain http to this PC) is no update
     asset.insert(QStringLiteral("browser_download_url"), QStringLiteral("http://example.com/fork-1.1.0-win64.zip"));

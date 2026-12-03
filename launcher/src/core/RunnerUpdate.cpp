@@ -382,7 +382,7 @@ QString RunnerUpdate::Entry::version() const
 bool RunnerUpdate::Entry::verified() const
 {
     if (kind == Kind::Commit)
-        return commit.size() == 40;
+        return commit.size() == 40 && from.isEmpty(); // a mirror could list a commit its source never had
     return kind == Kind::Release && sha256.size() == 64;
 }
 
@@ -545,6 +545,9 @@ void RunnerUpdate::answer(QNetworkReply* reply, Pending pending)
         why = at.install == RunnerSpec::Install::ReleaseAsset ? readRelease(body, at, &entry) : readCommit(body, at, &entry);
     else if (status != 404)
         why = refusal(at, status, reply->errorString());
+    // a copy with nothing to install says nothing about the home that failed before it
+    if (answered && why.isEmpty() && entry.version().isEmpty() && pending.home > 0 && !pending.firstError.isEmpty())
+        why = QStringLiteral("%1 has no release this launcher can install").arg(at.sourceLabel());
     if (answered && why.isEmpty()) {
         if (pending.home > 0) {
             // A mirror's digest is the mirror's word, not the project's: what it offers is unverified.

@@ -338,6 +338,8 @@ void RunnerInstall::download(const QString& url, const QString& to, const QStrin
     QNetworkRequest req{QUrl(url)};
     req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("XSEmuLauncher"));
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    // a home that stops sending (a blocked host drops the packets) fails, so the next home is asked
+    req.setTransferTimeout(30000);
     m_reply = m_net->get(req);
     // the reply the callbacks below belong to: m_reply may be cleared (finished) or replaced before a
     // queued readyRead arrives, and the file is closed by then

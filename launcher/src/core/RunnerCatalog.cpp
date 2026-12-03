@@ -837,6 +837,7 @@ bool RunnerCatalogFetch::fetch(const QList<QUrl>& urls)
     m_anyRejected = false;
     m_error.clear();
     m_rejected = false;
+    m_deadline->start(); // one deadline for every address in turn
     if (!tryNext())
         return false;
     emit started();
@@ -846,6 +847,10 @@ bool RunnerCatalogFetch::fetch(const QList<QUrl>& urls)
 bool RunnerCatalogFetch::tryNext()
 {
     QUrl url;
+    if (m_index >= 0 && !m_deadline->isActive()) {
+        m_refused << QStringLiteral("No time was left to ask the next address.");
+        m_index = int(m_urls.size());
+    }
     while (++m_index < m_urls.size()) {
         const QString why = RunnerCatalog::urlProblem(m_urls.at(m_index));
         if (why.isEmpty()) {
@@ -855,6 +860,7 @@ bool RunnerCatalogFetch::tryNext()
         m_refused << why;
     }
     if (url.isEmpty()) {
+        m_deadline->stop();
         m_error = m_refused.isEmpty() ? QStringLiteral("There is no address to fetch the runner list from.") : m_refused.join(QStringLiteral("; "));
         m_rejected = m_anyRejected;
         emit finished(false, {});
@@ -893,7 +899,6 @@ bool RunnerCatalogFetch::tryNext()
         }
     });
     connect(reply, &QNetworkReply::finished, this, &RunnerCatalogFetch::answer);
-    m_deadline->start();
     return true;
 }
 
@@ -908,7 +913,6 @@ void RunnerCatalogFetch::answer()
 {
     QNetworkReply* reply = std::exchange(m_reply, nullptr);
     reply->deleteLater();
-    m_deadline->stop();
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QString host = reply->url().host();
     if (!m_abortReason.isEmpty()) {
@@ -931,6 +935,7 @@ void RunnerCatalogFetch::answer()
     }
     // The cache is what the next start uses before it can fetch: write it before using the list, and
     // whole or not at all.
+    m_deadline->stop();
     const bool saved = RunnerCatalog::save(body);
     const QByteArray digest = digestOf(body);
     Store& st = store();

@@ -329,6 +329,8 @@ QString RunnerSpec::labelFor(const QString& url) const
 {
     // Only a mirror gets its own label: the runner's own repository, its assetUrl and its remotes all
     // count as the runner's own home.
+    if (remotes.contains(url, Qt::CaseInsensitive))
+        return sourceLabel();
     const QList<RunnerSpec> all = homes();
     for (qsizetype i = 0; i < all.size(); ++i) {
         const RunnerSpec& home = all.at(i);

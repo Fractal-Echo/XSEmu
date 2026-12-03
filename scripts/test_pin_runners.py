@@ -607,6 +607,26 @@ class Mirrors(unittest.TestCase):
             with self.assertRaises(pin_runners.urllib.error.HTTPError, msg=status):
                 self.run_main(answers, refuse={self.PRIMARY: status}, headers=headers)
 
+    def test_a_gitea_primary_s_401_is_its_refusal_and_the_mirrors_are_asked(self):
+        pin = pin_runners.read_pins(WITH_MIRRORS)[0]
+        pin.forge = "https://git.example.net"
+        refused = pin_runners.urllib.error.HTTPError("https://git.example.net", 401, "No", email.message.Message(), None)
+        with mock.patch.object(pin_runners, "fetch_latest", side_effect=[refused, self.gitea_release()]), \
+             mock.patch.object(pin_runners, "with_checksum_digest", side_effect=lambda pin, release, fetch: release):
+            self.assertEqual(pin_runners.latest_release(pin, "https://api.github.com", None)["tag_name"], "v0.4.0")
+        self.assertTrue(pin.via)
+
+    def test_a_github_refusal_ends_the_run_when_nothing_answers_though_another_home_failed_first(self):
+        with self.assertRaises(pin_runners.urllib.error.HTTPError) as raised:
+            self.run_main({}, refuse={self.PRIMARY: 451, self.GITEA: 502, self.COPY: 403})
+        self.assertEqual(raised.exception.code, 403)
+
+    def test_an_error_message_sent_with_200_is_no_answer(self):
+        out, written, asked, _ = self.run_main({self.PRIMARY: {"message": "temporarily unavailable"}, self.COPY: SHAPED_RELEASE, SHAPED_SUM: "ab" * 32},
+                                               refuse={self.GITEA: 502})
+        self.assertIn("bump sandbar: v0.3.0 -> v0.4.0", out)
+        self.assertEqual(asked, [self.PRIMARY, self.GITEA, self.COPY])
+
     def test_a_rate_limit_no_mirror_answers_past_still_ends_the_run(self):
         with self.assertRaises(pin_runners.urllib.error.HTTPError):
             self.run_main({}, refuse={self.PRIMARY: 403, self.GITEA: 503, self.COPY: 403})

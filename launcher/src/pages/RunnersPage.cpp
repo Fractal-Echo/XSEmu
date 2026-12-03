@@ -433,7 +433,7 @@ public:
         const bool fromMirror = !st.installedVersion.isEmpty() && !st.installedFrom.isEmpty()
                                 && st.installedFrom.compare(m_spec.sourceLabel(), Qt::CaseInsensitive) != 0;
         m_mirror->setText(fromMirror ? QStringLiteral("%1 \u00B7 installed from this mirror").arg(st.installedFrom) : QString());
-        m_mirror->setToolTip(fromMirror ? QStringLiteral("%1 did not serve this copy, so it came from a mirror of the same repository and was checked against the same pin.").arg(m_spec.sourceLabel()) : QString());
+        m_mirror->setToolTip(fromMirror ? QStringLiteral("%1 did not serve this copy, so it came from a mirror of the same repository.").arg(m_spec.sourceLabel()) : QString());
         m_mirror->setVisible(fromMirror);
         m_mirrorCaption->setVisible(fromMirror);
         RunnerUi::updateStatusBadge(m_status, st);
