@@ -69,7 +69,7 @@ fn every_run_is_contiguous_at_the_element_addresses() {
     let mut checked = 0u64;
     for (name, plane) in planes() {
         for (slice, level, w, h) in mips(&plane) {
-            let table = plane.mip_addresses(slice, level, w, h).unwrap_or_else(|| panic!("{name} slice {slice} level {level}"));
+            let table = plane.mip_addresses(slice, level, w, h, false).unwrap_or_else(|| panic!("{name} slice {slice} level {level}"));
             swizzles.insert((plane.mips[level as usize].swizzle, plane.alignment, plane.element_bytes));
             let mut seen = vec![0u32; h as usize];
             table
@@ -125,7 +125,7 @@ fn detiled_rows_match_element_copies_bit_for_bit() {
             let tiled: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
             let element = plane.element_bytes as usize;
             let pitch = (w as usize * element).next_multiple_of(256);
-            let table = plane.mip_addresses(slice, level, w, h).unwrap();
+            let table = plane.mip_addresses(slice, level, w, h, false).unwrap();
             let mut out = vec![0xa5u8; pitch * h as usize];
             assert!(table.detile(&tiled, origin, &mut out, pitch), "{name} level {level}");
             assert!(out == reference(&plane, slice, level, w, h, &tiled, origin, pitch), "{name} slice {slice} level {level}");
@@ -141,14 +141,14 @@ fn detiled_rows_match_element_copies_bit_for_bit() {
 #[test]
 fn out_of_range_mips_have_no_table() {
     let plane = Plane::compute(&desc(28, 64, 64, 2, 1, TILE_4K, 0)).unwrap();
-    assert!(plane.mip_addresses(2, 0, 64, 64).is_none());
-    assert!(plane.mip_addresses(0, 1, 32, 32).is_none());
-    assert!(plane.mip_addresses(0, 0, 65, 64).is_none());
-    assert!(plane.mip_addresses(0, 0, 64, 65).is_none());
+    assert!(plane.mip_addresses(2, 0, 64, 64, false).is_none());
+    assert!(plane.mip_addresses(0, 1, 32, 32, false).is_none());
+    assert!(plane.mip_addresses(0, 0, 65, 64, false).is_none());
+    assert!(plane.mip_addresses(0, 0, 64, 65, false).is_none());
     let mut msaa = Desc { samples: 4, ..desc(28, 256, 256, 1, 1, 0, 0x100001) };
     msaa.flags = 0x100001;
     let msaa = Plane::compute_64k_color(&msaa).unwrap();
-    assert!(msaa.mip_addresses(0, 0, 256, 256).is_none());
+    assert!(msaa.mip_addresses(0, 0, 256, 256, false).is_none());
 }
 
 /// How the placed-texture upload used to detile: one address query per
@@ -207,7 +207,7 @@ fn detile_cost() {
             }
         });
         let mut tables = Vec::new();
-        let build = time(&mut || tables = mips.iter().map(|m| plane.mip_addresses(m.0, m.1, m.2, m.3).unwrap()).collect());
+        let build = time(&mut || tables = mips.iter().map(|m| plane.mip_addresses(m.0, m.1, m.2, m.3, false).unwrap()).collect());
         let after = time(&mut || {
             for ((_, _, _, _, origin, pitch, out), table) in mips.iter_mut().zip(&tables) {
                 assert!(table.detile(&tiled[*origin as usize..], *origin, out, *pitch));

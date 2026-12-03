@@ -8,10 +8,10 @@
 //! byte against the console's library. Anything else is refused (`E_NOTIMPL`), never guessed.
 //! Plain Rust: the `xg_xs` exports ([`crate::xg`]) and, later, GPU detiling read these tables.
 //!
-//! [`Plane`] is one plane's placement and [`Layout`] the whole `XG_RESOURCE_LAYOUT` (0x1B40 bytes);
-//! [`Plane::element_offset_in_slice`] gives an element's byte offset and [`Plane::mip_addresses`]
-//! a whole mip's, [`Plane::swizzle_pattern_info`] the swizzle equation, [`DepthStencil`] the depth
-//! and stencil planes with their HTILE.
+//! [`Surface`] is a whole texture under a hardware version: its layout, an element's byte offset
+//! ([`Surface::element_offset`]), a whole mip's ([`Surface::mip_addresses`]) and the swizzle
+//! pattern. [`Plane`] is one plane's placement and [`Layout`] the whole `XG_RESOURCE_LAYOUT`
+//! (0x1B40 bytes); [`DepthStencil`] holds the depth and stencil planes with their HTILE.
 mod addresses;
 mod element;
 mod pattern;

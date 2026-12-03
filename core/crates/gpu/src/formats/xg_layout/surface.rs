@@ -354,6 +354,17 @@ impl Surface {
         offset.map(|offset| Element { offset, bit: 0 })
     }
 
+    /// The address table of the first `width` x `rows` elements of mip `mip` in `slice` of the
+    /// data plane, under this surface's hardware version; none for multisampled colour or out of
+    /// range. Each entry agrees with [`Surface::element_offset`].
+    #[must_use]
+    pub fn mip_addresses(&self, slice: u32, mip: u32, width: u32, rows: u32) -> Option<MipAddresses> {
+        if self.depth_stencil.is_some() || self.dimension == 4 {
+            return None;
+        }
+        self.plane.mip_addresses(slice, mip, width, rows, self.version_four)
+    }
+
     /// The element whose bytes hold `offset`, as the console answers: in a linear surface, or the
     /// HTILE of a depth target as one element; none in a tiled surface or padding.
     #[must_use]

@@ -100,8 +100,8 @@ fn abi_layout_reports_the_mode_for_tail_mips() {
     assert_eq!(plane.mips[0].swizzle, 5);
     assert_ne!(plane.mips[plane.unpacked_mip_count() as usize].swizzle, 5);
     let abi = plane.into_abi();
-    for level in 0..abi.mip_count() as usize {
-        assert_eq!(abi.mips[level].swizzle, 5, "level {level}");
+    for (level, mip) in abi.mips[..abi.mip_count() as usize].iter().enumerate() {
+        assert_eq!(mip.swizzle, 5, "level {level}");
     }
     let linear = Plane::compute(&desc(28, 256, 256, 1, 1, LINEAR)).unwrap().into_abi();
     assert_eq!(linear.mips[0].swizzle, 0);
@@ -191,8 +191,8 @@ fn packed_64k_tail_keeps_the_bank_marker_and_element_offsets() {
     assert_eq!(hash(&version_four, true), 0x4828a7087247c625);
     // The ABI reports the whole plane as the 64 KiB Z swizzle.
     let abi = plane.into_abi();
-    for level in 0..abi.mip_count() as usize {
-        assert_eq!(abi.mips[level].swizzle, 27, "level {level}");
+    for (level, mip) in abi.mips[..abi.mip_count() as usize].iter().enumerate() {
+        assert_eq!(mip.swizzle, 27, "level {level}");
     }
 }
 

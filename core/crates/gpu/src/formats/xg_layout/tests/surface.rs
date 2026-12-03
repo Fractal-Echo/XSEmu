@@ -363,3 +363,34 @@ fn no_description_a_title_passes_panics() {
     }
     assert!(placed > 2000, "the stream places enough surfaces to mean something: {placed}");
 }
+
+#[test]
+fn address_tables_agree_with_element_offsets_on_both_hardware_versions() {
+    // Every 2D swizzle with a table, the 64 KiB T-swizzles and the render-target profile among them,
+    // whose bank folds differ between the versions.
+    for (layout, flags) in
+        [(LINEAR, 0), (0x101, 0), (0x102, 0), (STANDARD_4K, 0), (0, 4), (0x109, 0), (0x10a, 0), (0x111, 0), (0x112, 0), (0, 1)]
+    {
+        for format in [61u32, 49, 28, 10, 2] {
+            for hardware in BOTH {
+                let desc = desc_2d(300, 200, 3, 1, format, layout, flags);
+                let Ok(surface) = Surface::from_desc(&desc, hardware) else { continue };
+                let case = format!("format {format} layout {layout:#x} flags {flags} {hardware:?}");
+                let (w, h, _, _) = surface.plane().mip_extent(0).unwrap();
+                for slice in 0..3 {
+                    let table = surface.mip_addresses(slice, 0, w, h).unwrap_or_else(|| panic!("{case}"));
+                    let element = u64::from(surface.plane().element_bytes());
+                    table
+                        .try_for_each_run(|offset, y, x, bytes| {
+                            for k in 0..bytes as u64 / element {
+                                let expected = surface.element_offset(0, 0, u64::from(x) + k, y, slice, 0).unwrap().offset;
+                                assert_eq!(offset + k * element, expected, "{case} slice {slice} {x}+{k},{y}");
+                            }
+                            Ok::<(), ()>(())
+                        })
+                        .unwrap();
+                }
+            }
+        }
+    }
+}

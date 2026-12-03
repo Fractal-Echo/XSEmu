@@ -43,9 +43,10 @@ pub struct Terms<'a> {
 
 impl Plane {
     /// The table for the first `width` x `rows` elements of a 2D mip, or
-    /// `None` when the mip is multisampled or out of range.
+    /// `None` when the mip is multisampled or out of range. `version_four`
+    /// selects Lockhart's bank folds, as [`Plane::element_offset_for_hardware`].
     #[must_use]
-    pub fn mip_addresses(&self, slice: u32, level: u32, width: u32, rows: u32) -> Option<MipAddresses> {
+    pub fn mip_addresses(&self, slice: u32, level: u32, width: u32, rows: u32, version_four: bool) -> Option<MipAddresses> {
         if slice >= self.array_size() || level >= self.mip_count() || self.color_samples() > 1 || width == 0 || rows == 0 {
             return None;
         }
@@ -61,7 +62,7 @@ impl Plane {
             3 => (slice_base, 0xffff),
             _ => (slice_base + mip.offset, 0xfff),
         };
-        let offset = |x: u32, y: u32| self.element_offset_in_slice(slice, level, u64::from(x), y)?.checked_sub(base);
+        let offset = |x: u32, y: u32| self.element_offset_for_hardware(slice, level, u64::from(x), y, version_four)?.checked_sub(base);
         let corner = offset(0, 0)?;
         if corner & !low != 0 {
             return None;

@@ -472,3 +472,113 @@ fn no_input_a_title_passes_panics() {
     }
     assert!(made > 1000, "enough computers made to mean something: {made}");
 }
+
+type Encode = unsafe extern "system" fn(u32, *const [u8; 256], *mut [u8; 256], *mut u8, *mut u32, u32, u32, u32, *const u32) -> i32;
+type Decode = unsafe extern "system" fn(u32, *const [u8; 256], *const u8, *mut [u8; 256], u32, u32, u32, *const u32) -> i32;
+
+/// Blocks of every shape the codec tells apart: a fast clear (zero, one, a single texel), smooth
+/// gradients it compresses and noise it stores raw.
+fn dcc_blocks(rng: &mut Rng, pixel: usize) -> Vec<[u8; 256]> {
+    let mut blocks = vec![[0u8; 256], [0xff; 256]];
+    let texel: Vec<u8> = (0..pixel).map(|_| rng.next() as u8).collect();
+    blocks.push(core::array::from_fn(|i| texel[i % pixel]));
+    blocks.push(core::array::from_fn(|i| ((i / pixel) as u8).wrapping_mul(3).wrapping_add((i % pixel) as u8)));
+    blocks.push(core::array::from_fn(|i| if i % pixel == 0 { (i / pixel) as u8 } else { 0x40 }));
+    blocks.push(core::array::from_fn(|_| rng.next() as u8));
+    blocks
+}
+
+#[test]
+fn dcc_blocks_round_trip_in_place_and_apart() {
+    let encode: Encode = export("XGEncodeDCC");
+    let decode: Decode = export("XGDecodeDCC");
+    let mut rng = Rng(0x0123_4567_89ab_cdef);
+    // (format, bytes per pixel): RGBA32F, RGBA16F, RG32F, RGBA8, RG16F, R10G10B10A2, RG8, R16F, R8, BGRA8.
+    let formats = [(2u32, 16usize), (10, 8), (16, 8), (28, 4), (34, 4), (24, 4), (49, 2), (54, 2), (61, 1), (87, 4)];
+    let mut compressed = 0;
+    for (format, pixel) in formats {
+        for settings in [[0u32, 0], [1, 0], [2, 0], [0, 1], [2, 1]] {
+            let blocks = dcc_blocks(&mut rng, pixel);
+            let n = blocks.len() as u32;
+            let case = format!("format {format} settings {settings:?}");
+            let mut packed = vec![[0u8; 256]; blocks.len()];
+            let (mut keys, mut sizes) = (vec![0u8; blocks.len()], vec![0u32; blocks.len()]);
+            // SAFETY: every array holds `n` entries and the settings two DWORDs.
+            unsafe {
+                let hr =
+                    encode(n, blocks.as_ptr(), packed.as_mut_ptr(), keys.as_mut_ptr(), sizes.as_mut_ptr(), format, 0, 3, settings.as_ptr());
+                assert_eq!(hr, S_OK, "{case}");
+            }
+            for (i, (&key, &size)) in keys.iter().zip(&sizes).enumerate() {
+                assert!(size <= 256 && (key != 0xff || size == 256), "{case} block {i}: key {key:#x} size {size}");
+                compressed += usize::from(size < 256);
+            }
+            let mut back = vec![[0u8; 256]; blocks.len()];
+            // SAFETY: as above.
+            assert_eq!(unsafe { decode(n, packed.as_ptr(), keys.as_ptr(), back.as_mut_ptr(), format, 0, 3, settings.as_ptr()) }, S_OK);
+            assert_eq!(back, blocks, "{case}");
+
+            // The same through one buffer, encoded and decoded in place.
+            let mut buffer = blocks.clone();
+            let mut keys2 = vec![0u8; blocks.len()];
+            // SAFETY: as above; the codec reads each block before writing it.
+            unsafe {
+                assert_eq!(
+                    encode(n, buffer.as_ptr(), buffer.as_mut_ptr(), keys2.as_mut_ptr(), ptr::null_mut(), format, 0, 3, settings.as_ptr()),
+                    S_OK
+                );
+                assert_eq!(buffer, packed, "{case}: in place encodes the same");
+                assert_eq!(decode(n, buffer.as_ptr(), keys2.as_ptr(), buffer.as_mut_ptr(), format, 0, 3, settings.as_ptr()), S_OK);
+            }
+            assert_eq!((buffer, keys2), (blocks, keys), "{case}: in place");
+        }
+    }
+    assert!(compressed > 100, "clears and gradients compress: {compressed}");
+}
+
+#[test]
+fn dcc_refuses_what_it_does_not_model() {
+    let encode: Encode = export("XGEncodeDCC");
+    let decode: Decode = export("XGDecodeDCC");
+    let block = [[7u8; 256]];
+    let (mut out, mut key) = ([[0u8; 256]], [0u8]);
+    // SAFETY: one block each, and two DWORDs of settings where given.
+    unsafe {
+        let run = |format, swizzle, dimension, settings: *const u32, out: &mut [[u8; 256]; 1], key: &mut [u8; 1]| {
+            encode(1, block.as_ptr(), out.as_mut_ptr(), key.as_mut_ptr(), ptr::null_mut(), format, swizzle, dimension, settings)
+        };
+        assert_eq!(run(28, 0, 3, ptr::null(), &mut out, &mut key), E_INVALIDARG, "no settings");
+        assert_eq!(run(28, 0, 3, [3, 0].as_ptr(), &mut out, &mut key), E_NOTIMPL, "a block size past 256 B");
+        assert_eq!(run(28, 1, 3, [0, 0].as_ptr(), &mut out, &mut key), E_NOTIMPL, "a swizzle that isn't Z");
+        assert_eq!(run(98, 0, 3, [0, 0].as_ptr(), &mut out, &mut key), E_NOTIMPL, "BC7 has no DCC");
+        assert_eq!(run(0, 0, 3, [0, 0].as_ptr(), &mut out, &mut key), E_INVALIDARG, "no format");
+        let mut dst = [[0x5au8; 256]];
+        let bogus = [0x01u8];
+        assert_eq!(decode(1, block.as_ptr(), bogus.as_ptr(), dst.as_mut_ptr(), 28, 0, 3, [0, 0].as_ptr()), E_NOTIMPL);
+        assert_eq!(dst, [[0x5a; 256]], "a refused batch writes nothing");
+    }
+}
+
+#[test]
+fn tiling_records_skip_packed_mips_as_the_console_does() {
+    // TuxBox's library_control.cpp recorded the console's slot 10 on 64 KiB render-target chains
+    // with packed tails and three slices, at first 0, 1 and 4 and capacities 0, 1 and 8: a packed
+    // mip has no record, its entry is left as the caller had it, and the count is the records
+    // written, not the entries passed over.
+    let c = Title::create(&desc(512, 1024, 2, 11, 28, 0, 0x0010_0001)).unwrap();
+    // SAFETY: the computer is alive while the title holds it.
+    let standard = unsafe { (*c.this()).surface.plane().unpacked_mip_count() };
+    assert_eq!(standard, 3, "mips 3 to 10 share the tail");
+    let mut tilings = [[0x5au8; 12]; 16];
+    let mut count = 16;
+    let (mut total, mut packed, mut shape) = (0u32, [0u8; 12], [0u32; 3]);
+    // SAFETY: room for 16 records, and writable outputs.
+    let hr = unsafe {
+        c.slot::<Tiling>(10)(c.this(), &mut total, packed.as_mut_ptr(), shape.as_mut_ptr(), &mut count, 0, tilings.as_mut_ptr().cast())
+    };
+    assert_eq!((hr, count), (S_OK, 2 * standard));
+    let written: Vec<usize> = (0..16).filter(|&i| tilings[i] != [0x5a; 12]).collect();
+    assert_eq!(written, [0, 1, 2, 11, 12, 13], "records at their subresource's index");
+    assert_eq!((packed[0], packed[1]), (3, 8), "standard and packed mips");
+    assert_eq!(c.release(), 0);
+}
