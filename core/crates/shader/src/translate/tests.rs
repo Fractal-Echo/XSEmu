@@ -929,6 +929,46 @@ fn a_vertex_program_with_the_drivers_own_user_sgprs_translates_to_valid_dxil() {
     }
 }
 
+/// A vertex program that reads only the start instance among the driver's SGPRs, with no memory operations, still
+/// declares the `b1` it reads it from.
+#[test]
+fn a_vertex_program_reading_only_the_start_instance_declares_b1() {
+    use crate::container::native::{RootParam, RootType};
+    use Operand::*;
+    let mut a = crate::testing::Asm::new();
+    a.v("v_add_nc_u32", 3, &[Sgpr(0), Vgpr(3)]);
+    a.v("v_cvt_f32_u32", 4, &[Vgpr(3)]);
+    a.inst(
+        Op::Exp,
+        Fields::Exp(crate::isa::Exp { enable: 0xF, target: 12, compr: false, done: true, valid_mask: false, src: [4, 4, 4, 4] }),
+    );
+    let mut native = vs(a.finish(), Wave::W32, &[], 0);
+    native.layout =
+        vec![RootParam { root: RootType::StartInstance, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 }];
+    let t = translate(&native).unwrap_or_else(|e| panic!("{e}"));
+    check("vertex-start-instance", &t);
+    let psv = crate::container::Dxbc::parse(&t.container).unwrap().part(crate::container::FourCC(*b"PSV0")).unwrap().to_vec();
+    let word = |at: usize| u32::from_le_bytes(psv[at..at + 4].try_into().unwrap());
+    let at = 4 + word(0) as usize;
+    let binds: Vec<[u32; 3]> = (0..word(at) as usize).map(|k| at + 8 + 24 * k).map(|b| [word(b), word(b + 4), word(b + 8)]).collect();
+    assert!(binds.contains(&[2, crate::binding::SPACE, crate::binding::BINDINGS]), "b1 among {binds:?}");
+}
+
+/// Compressed exports to UINT16 and SINT16 targets are integer outputs, stored as integers.
+#[test]
+fn compressed_integer_exports_translate_to_valid_dxil() {
+    use crate::container::native::ExportFormat;
+    let compr = |target, src: [u8; 4], last| {
+        Item::I(inst(Op::Exp, Fields::Exp(crate::isa::Exp { enable: 0xF, target, compr: true, done: last, valid_mask: last, src })))
+    };
+    let mut p =
+        ps(assemble(vec![compr(0, [0, 1, 0, 0], false), compr(1, [1, 0, 0, 0], true), Item::I(sopp(Op::SEndpgm, 0))]), Wave::W32, 1 << 15);
+    let StageIo::Ps { exports, .. } = &mut p.io else { unreachable!() };
+    exports[..2].copy_from_slice(&[ExportFormat::Uint16, ExportFormat::Sint16]);
+    let t = translate(&p).unwrap_or_else(|e| panic!("{e}"));
+    check("compressed-integer-exports", &t);
+}
+
 /// A pixel input links to the vertex output of its semantic and index, wherever each signature puts it, and through
 /// it to the parameter that output is exported as; one no vertex output matches is named.
 #[test]

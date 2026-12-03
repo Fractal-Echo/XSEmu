@@ -150,7 +150,12 @@ impl Pixel {
             let w = p.written[usize::from(target)];
             if w != 0 {
                 let cols = 8 - w.leading_zeros() as u8;
-                let mut e = element("SV_Target", semantic::TARGET, component::F32, interp::UNDEFINED, target.into(), cols);
+                let kind = match exports[usize::from(target)] {
+                    ExportFormat::Uint16 => component::U32,
+                    ExportFormat::Sint16 => component::I32,
+                    _ => component::F32,
+                };
+                let mut e = element("SV_Target", semantic::TARGET, kind, interp::UNDEFINED, target.into(), cols);
                 e.indices = vec![target.into()];
                 e.usage = (1 << cols) - 1;
                 p.outputs.push(e);
@@ -355,17 +360,15 @@ impl Ctx<'_, '_> {
         if p.outputs.is_empty() {
             return;
         }
-        let store = self.b.module.declare(
-            "dx.op.storeOutput.f32",
-            self.t.void,
-            &[self.t.i32, self.t.i32, self.t.i32, self.t.i8, self.t.f32],
-            super::NU,
-        );
         for (id, e) in p.outputs.iter().enumerate() {
             let target = if e.semantic == semantic::DEPTH { MRTZ } else { e.indices[0] as u8 };
+            let integer = matches!(e.component, component::U32 | component::I32);
+            let (name, ty) = if integer { ("dx.op.storeOutput.i32", self.t.i32) } else { ("dx.op.storeOutput.f32", self.t.f32) };
+            let params = [self.t.i32, self.t.i32, self.t.i32, self.t.i8, ty];
+            let store = self.b.module.declare(name, self.t.void, &params, super::NU);
             for c in 0..e.cols {
                 let v = self.get(EXPORTS + 4 * Slot::from(target) + Slot::from(c));
-                let v = self.bitcast(v, self.t.f32);
+                let v = if integer { v } else { self.bitcast(v, self.t.f32) };
                 let args = vec![self.i32(5), self.i32(id as i64), self.i32(0), self.b.module.i8(c.into()), v];
                 self.b.call(store, args);
             }
