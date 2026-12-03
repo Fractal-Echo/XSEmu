@@ -9,7 +9,7 @@
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::Export;
 use crate::libloader::{ansi, wide};
@@ -181,7 +181,16 @@ pub fn confine(root: &Path) -> Result<(), String> {
         LocalFree(sid);
         lowered?;
     }
-    backstop_holds(root)
+    backstop_holds(root)?;
+    CONFINED.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Whether the process is confined to the sandbox, its backstop checked ([`confine`]).
+static CONFINED: AtomicBool = AtomicBool::new(false);
+
+pub fn confined() -> bool {
+    CONFINED.load(Ordering::Relaxed)
 }
 
 const DACL: u32 = 0x4;

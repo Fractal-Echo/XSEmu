@@ -126,8 +126,14 @@ impl Device {
         };
         let stale = self.bindless.take_stale();
         let mut pages = Vec::new();
-        for heap in heaps {
+        for heap in &heaps {
             heap.sync(&self.bindless, &stale, &mut pages);
+        }
+        let starved = self.bindless.take_starved();
+        if !starved.is_empty() {
+            for heap in &heaps {
+                heap.sync(&self.bindless, &starved, &mut pages);
+            }
         }
     }
 

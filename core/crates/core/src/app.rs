@@ -83,6 +83,7 @@ pub fn run(opts: RunOptions, reserved: Result<Option<Reserved>, String>) -> Exit
 
 /// The title's place in the loop: the title itself, or the harness standing in for it, with its
 /// synthetic title when `harness.title` is on.
+#[expect(clippy::large_enum_variant, reason = "one for the process's life")]
 enum Work {
     Title(Running),
     Harness { workload: Workload, gpu: GpuWork, synthetic: Option<SyntheticTitle> },
@@ -126,7 +127,9 @@ fn main_loop(
     xsemu_telemetry::gpu::register_probe(gpu.clone());
     let mut renderer = xsemu_overlay::d3d12::Renderer::new(&gpu.device)?;
     let mut overlay = Overlay::new(store.clone()).map_err(invalid)?;
-    overlay.set_visible(opts.overlay);
+    if opts.overlay {
+        overlay.set_visible(true);
+    }
     let raytracing: Key<bool> = store.key("gpu.raytracing").map_err(invalid)?;
     xsemu_gpu::xs::install(gpu.clone(), store.get(raytracing));
     let log_failures: Key<bool> = store.key("gpu.log_failures").map_err(invalid)?;
@@ -285,14 +288,12 @@ fn main_loop(
                 refresh_hz: presenter.refresh_hz(),
                 vsync,
                 tearing: presenter.tearing(),
+                title: match &work {
+                    Work::Title(_) => crate::panel::sections(),
+                    Work::Harness { .. } => Vec::new(),
+                },
                 notes: match &work {
-                    Work::Title(t) => {
-                        let mut notes =
-                            vec![format!("title: {}", t.name), format!("adapter: {}", gpu.info.name), xsemu_input::status().into()];
-                        notes.extend(xsemu_storage::status());
-                        notes.extend(xsemu_audio::status());
-                        notes
-                    }
+                    Work::Title(_) => Vec::new(),
                     Work::Harness { workload, gpu: work, .. } => vec![
                         format!("{} title-like threads", workload.threads()),
                         format!("{} MB title RAM, {} MB texture VRAM", workload.ram_bytes() as u64 / MB, work.vram_bytes() / MB),

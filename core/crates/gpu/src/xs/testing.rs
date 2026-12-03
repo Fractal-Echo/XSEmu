@@ -1324,7 +1324,8 @@ mod bindless {
             uav(d.as_raw(), out.as_raw(), std::ptr::null_mut(), std::ptr::null(), start + 64);
         }
         submit(&d);
-        let (raw_i, typed_i, out_i) = (b.resolve(start), b.resolve(start + 32), b.resolve(start + 64) + b.uav_offset);
+        let host = |at: u64| b.host_index(b.resolve(at));
+        let (raw_i, typed_i, out_i) = (host(start), host(start + 32), host(start + 64) + b.uav_offset);
 
         const CS: &str = "ByteAddressBuffer raw : register(t0); Buffer<uint> typed : register(t1); RWByteAddressBuffer o : register(u0);\n\
                           [numthreads(1, 1, 1)] void cs() { o.Store3(0, uint3(raw.Load(0), typed[0], raw.Load(4))); }";
@@ -1525,6 +1526,85 @@ mod bindless {
         unsafe { std::ptr::write_bytes((start + 5 * 16) as *mut u8, 0, 16) };
         submit(&d);
         assert_ne!(b.remap_entry(b.resolve_sampler(start + 5 * 16)), NONE);
+    }
+
+    /// A console heap bigger than the host heap is made, and only the slots that hold a view take
+    /// a host pair, named by their resource remap entry; a slot that goes null gives its pair back.
+    #[test]
+    fn a_console_heap_larger_than_the_host_heap_takes_pairs_only_for_its_views() {
+        use crate::xs::heaps::{HEAP_DESCRIPTORS, NULL_PAIR};
+        let Some(d) = crate::xs::entry::tests::private_device() else { return };
+        let b = bindless(&d);
+        let slots = 1_245_184u32;
+        assert!(slots > HEAP_DESCRIPTORS);
+        let (_h, start) = heap(&d, 0, slots, 1);
+        let last = start + u64::from(slots - 1) * 32;
+        assert_ne!(b.resolve(last), UNRESOLVED);
+        let up = super::resources::committed(
+            &d,
+            windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_UPLOAD,
+            &super::resources::buffer(0x1_0000),
+            0xac3,
+        );
+        let srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const crate::xs::views::SrvDesc, u64) =
+            call(d.as_raw(), "CreateShaderResourceView");
+        let typed = crate::xs::views::SrvDesc { format: 42, dimension: 1, mapping: 0x1688, _pad: 0, view: [8, 0, 4, 0, 0, 0] };
+        let before = b.pairs_in_use();
+        // SAFETY: the method's shape, on the first and last slots of the heap.
+        unsafe {
+            srv(d.as_raw(), up.as_raw(), &typed, start);
+            srv(d.as_raw(), up.as_raw(), &typed, last);
+        }
+        submit(&d);
+        assert_eq!(b.pairs_in_use(), before + 2, "two views, two pairs");
+        let pair = b.host_index(b.resolve(last));
+        assert!(pair != NULL_PAIR && pair < b.uav_offset, "{pair}");
+        assert_eq!(b.host_index(b.resolve(start + 32)), NULL_PAIR, "a slot never written names the null pair");
+
+        // SAFETY: the last slot, zeroed as a title clears it.
+        unsafe { std::ptr::write_bytes(last as *mut u8, 0, 32) };
+        submit(&d);
+        assert_eq!(b.host_index(b.resolve(last)), NULL_PAIR);
+        assert_eq!(b.pairs_in_use(), before + 1, "the cleared slot gave its pair back");
+    }
+
+    /// A view moved to an earlier slot while the pool is full gets the pair its old slot gives back
+    /// in the same sync, rather than staying null.
+    #[test]
+    fn a_slot_the_pool_was_full_for_takes_the_next_pair_given_back() {
+        use crate::xs::com::E_OUTOFMEMORY;
+        use crate::xs::failures::count;
+        use crate::xs::heaps::NULL_PAIR;
+        const FULL: &str = "ID3D12Device::CreateShaderResourceView/CreateUnorderedAccessView (the host descriptor pool is full)";
+        let Some(d) = crate::xs::entry::tests::private_device() else { return };
+        let b = bindless(&d);
+        let (_h, start) = heap(&d, 0, 4, 1);
+        let up = super::resources::committed(
+            &d,
+            windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_UPLOAD,
+            &super::resources::buffer(0x1_0000),
+            0xac3,
+        );
+        let srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const crate::xs::views::SrvDesc, u64) =
+            call(d.as_raw(), "CreateShaderResourceView");
+        let typed = crate::xs::views::SrvDesc { format: 42, dimension: 1, mapping: 0x1688, _pad: 0, view: [8, 0, 4, 0, 0, 0] };
+        let held = b.hold_pool(1);
+        // SAFETY: the method's shape, on slot 2 of the heap.
+        unsafe { srv(d.as_raw(), up.as_raw(), &typed, start + 64) };
+        submit(&d);
+        assert_ne!(b.host_index(b.resolve(start + 64)), NULL_PAIR, "the last pair");
+        let failed = count(FULL, E_OUTOFMEMORY);
+
+        // SAFETY: slots 0 and 2: the view copied to the first, the last cleared, as a title moves it.
+        unsafe {
+            std::ptr::copy_nonoverlapping((start + 64) as *const u8, start as *mut u8, 32);
+            std::ptr::write_bytes((start + 64) as *mut u8, 0, 32);
+        }
+        submit(&d);
+        assert!(count(FULL, E_OUTOFMEMORY) > failed, "slot 0 found the pool full first");
+        assert_eq!(b.host_index(b.resolve(start + 64)), NULL_PAIR);
+        assert_ne!(b.host_index(b.resolve(start)), NULL_PAIR, "and took slot 2's pair in the same sync");
+        b.give_back(held);
     }
 
     /// A mirrored slot remembers the title address its descriptor names, so the resource made or

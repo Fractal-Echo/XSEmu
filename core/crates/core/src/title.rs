@@ -53,7 +53,6 @@ pub fn reserve_early(game: &Path) -> Result<Option<Reserved>, String> {
 
 /// The title's main thread, running its entry point.
 pub struct Running {
-    pub name: String,
     main: Option<JoinHandle<u32>>,
 }
 
@@ -138,7 +137,7 @@ pub fn start(game: &Path, reserved: Reserved, sandbox: &Path, confine: fn(&Path)
     })
     .map_err(|e| at(&e))?;
     match start_result.recv() {
-        Ok(Ok(())) => Ok(Running { name, main: Some(main) }),
+        Ok(Ok(())) => Ok(Running { main: Some(main) }),
         Ok(Err(why)) => Err(why),
         Err(_) => Err(at(&"the main thread ended before the title started")),
     }
@@ -230,7 +229,6 @@ mod tests {
         assert_eq!(std::env::current_dir().unwrap(), dir, "the title starts in its package folder");
         std::env::set_current_dir(cwd).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(running.name, "Game.exe");
         assert_eq!(code, 0x0707_0707, "the main thread has the executable's TLS");
         // SAFETY: the executable stays mapped; its callback's counts are u32s by reason.
         let calls = |reason: u64| unsafe { ((base + TLS_CALLBACK_CALLS + 4 * reason) as *const u32).read_volatile() };

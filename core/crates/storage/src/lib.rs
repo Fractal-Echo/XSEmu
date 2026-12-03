@@ -101,7 +101,12 @@ fn announce() {
     ASKED.get_or_init(|| eprintln!("xsemu-core: {}", describe(mode())));
 }
 
-/// Lines for the log and the overlay: what answers, and once the title asked, what it has done.
+/// Whether the title has asked for DirectStorage.
+pub fn asked() -> bool {
+    ASKED.get().is_some()
+}
+
+/// Lines for the log: what answers, and once the title asked, what it has done.
 pub fn status() -> Vec<String> {
     if ASKED.get().is_none() {
         return vec!["DirectStorage: not asked for yet".into()];

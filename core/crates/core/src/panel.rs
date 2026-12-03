@@ -1,0 +1,245 @@
+//! The overlay's Title panel: what the title's subsystems have done, read from their own counters
+//! and states each time the overlay draws. Nothing here counts.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use xsemu_overlay::{TitleRow as Row, TitleSection as Section};
+
+const MB: f64 = 1024.0 * 1024.0;
+/// The most entries a list (traps, failing sites) shows; its summary counts them all.
+const LIST: usize = 12;
+
+pub fn sections() -> Vec<Section> {
+    let _scope = xsemu_telemetry::alloc::owner_scope(xsemu_telemetry::Owner::Overlay);
+    vec![traps(), gpu_failures(), storage(), audio(), sources()]
+}
+
+fn section(name: &str, summary: String, rows: Vec<Row>) -> Section {
+    Section { name: name.into(), summary, rows }
+}
+
+fn get(c: &AtomicU64) -> u64 {
+    c.load(Ordering::Relaxed)
+}
+
+/// `n` and `word`, plural unless `n` is 1.
+fn count(n: impl Into<u64>, word: &str) -> String {
+    let n = n.into();
+    if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") }
+}
+
+fn ms(nanos: u64) -> String {
+    format!("{:.1} ms", nanos as f64 / 1e6)
+}
+
+/// A row that is an alert when `bad`.
+fn flagged(label: &str, value: String, bad: bool) -> Row {
+    if bad { Row::alert(label, value) } else { Row::new(label, value) }
+}
+
+/// Shows at most [`LIST`] of `entries`, then how many more there are.
+fn listed(rows: &mut Vec<Row>, entries: impl ExactSizeIterator<Item = Row>) {
+    let more = entries.len().saturating_sub(LIST);
+    rows.extend(entries.take(LIST));
+    if more > 0 {
+        rows.push(Row::new("", format!("and {more} more")));
+    }
+}
+
+fn traps() -> Section {
+    use xsemu_kernel::unimplemented::{self, Mode};
+    let mut logged = unimplemented::logged();
+    let calls: u64 = logged.iter().map(|(_, n)| n).sum();
+    let (summary, mode) = match unimplemented::mode() {
+        Mode::Stop => ("kernel.traps = stop".to_owned(), "stop: the first call the Core lacks ends the run, by name"),
+        Mode::Log => (
+            format!("kernel.traps = log · {}, {}", count(logged.len() as u64, "call"), count(calls, "time")),
+            "log: a call the Core lacks gets its failure and is counted",
+        ),
+    };
+    let mut rows = vec![Row::new("mode", mode)];
+    if let Some((name, n)) = unimplemented::last() {
+        rows.push(Row::alert("latest", format!("{name} x{n}")));
+    }
+    logged.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    listed(&mut rows, logged.into_iter().map(|(name, n)| Row::alert(name, format!("x{n}"))));
+    section("Traps", summary, rows)
+}
+
+fn gpu_failures() -> Section {
+    use xsemu_gpu::xs::failures;
+    if !failures::log_failures() {
+        return section("GPU failures", "off".into(), vec![Row::new("gpu.log_failures", "off: failing calls aren't counted")]);
+    }
+    let sites = failures::sites();
+    let total: u64 = sites.iter().map(|s| s.2).sum();
+    let summary =
+        if sites.is_empty() { "none".to_owned() } else { format!("{}, {}", count(sites.len() as u64, "site"), count(total, "failure")) };
+    let mut rows = Vec::new();
+    listed(&mut rows, sites.into_iter().map(|(site, hr, n)| Row::alert(site, format!("{:#010x} x{n}", hr as u32))));
+    section("GPU failures", summary, rows)
+}
+
+fn storage() -> Section {
+    use xsemu_storage::bcpack;
+    use xsemu_storage::stats::COUNTERS as c;
+    if !xsemu_storage::asked() {
+        return section("DirectStorage", "not asked for yet".into(), Vec::new());
+    }
+    let (requests, in_flight, failed) = (get(&c.requests), get(&c.in_flight), get(&c.failures));
+    let tables = if bcpack::tables().is_some() {
+        "the Core has them"
+    } else if bcpack::modes() != 0 {
+        "on their way"
+    } else {
+        "none: BCPack is refused (storage.bcpack_tables)"
+    };
+    let unpack_failures = get(&c.unpack_failures);
+    let mut rows = vec![
+        Row::new("answers", xsemu_storage::describe(xsemu_storage::mode()).trim_start_matches("DirectStorage: ")),
+        Row::new("files", format!("{} open, {} opened, {} at most", get(&c.files_open), get(&c.files_opened), get(&c.files_max))),
+        Row::new("queues", format!("{} open", c.queues.iter().map(get).sum::<u64>())),
+        flagged("requests", format!("{requests}, {in_flight} in flight, {failed} failed"), failed > 0),
+        Row::new("moved", format!("read {:.1} MB, wrote {:.1} MB", get(&c.bytes_read) as f64 / MB, get(&c.bytes_written) as f64 / MB)),
+        flagged("zlib", format!("{} inflated, {} failed", get(&c.inflated), get(&c.inflate_failures)), get(&c.inflate_failures) > 0),
+        Row::new("BCPack tables", tables),
+        flagged(
+            "BCPack",
+            format!(
+                "{} unpacked, {:.1} MB, {unpack_failures} failed, {}",
+                get(&c.unpacked),
+                get(&c.unpacked_bytes) as f64 / MB,
+                ms(get(&c.unpack_ns))
+            ),
+            unpack_failures > 0,
+        ),
+    ];
+    rows.extend(c.refused.counts().into_iter().map(|(name, n)| Row::alert(format!("refused: {name}"), format!("x{n}"))));
+    if get(&c.unwritable) > 0 {
+        rows.push(Row::alert("refused: destination the CPU can't write", format!("x{}", get(&c.unwritable))));
+    }
+    section("DirectStorage", format!("{}, {in_flight} in flight, {failed} failed", count(requests, "request")), rows)
+}
+
+fn audio() -> Section {
+    use xsemu_audio::{acp, chad, heap, voices, xapu};
+    let (v, o, d, a) = (&voices::STATS, &xapu::STATS, &chad::STATS, &acp::STATS);
+    let voices_on = v.enabled.load(Ordering::Relaxed);
+    let busy = get(&v.decode_nanos) + get(&o.nanos) + get(&d.nanos);
+    let mut rows = vec![
+        flagged(
+            "XMA voices",
+            format!("{voices_on} enabled, {} frames ({} bad), {}", get(&v.frames), get(&v.bad_frames), ms(get(&v.decode_nanos))),
+            get(&v.bad_frames) > 0,
+        ),
+        flagged(
+            "Opus",
+            format!(
+                "{} streams, {} packets ({} bad), {} refused, {}",
+                o.streams.load(Ordering::Relaxed),
+                get(&o.packets),
+                get(&o.bad_packets),
+                get(&o.refused),
+                ms(get(&o.nanos))
+            ),
+            get(&o.bad_packets) + get(&o.refused) > 0,
+        ),
+        flagged(
+            "DSP",
+            format!(
+                "{} streams, {} blocks ({} silent, not computed), {}",
+                d.streams.load(Ordering::Relaxed),
+                get(&d.blocks),
+                get(&d.silent),
+                ms(get(&d.nanos))
+            ),
+            get(&d.silent) > 0,
+        ),
+        flagged(
+            "coprocessor",
+            format!(
+                "{} connected, {} commands, {} messages dropped, {} errors",
+                acp::connected(),
+                get(&a.commands),
+                get(&a.dropped),
+                get(&a.errors)
+            ),
+            get(&a.dropped) + get(&a.errors) > 0,
+        ),
+    ];
+    if let Some(h) = heap::existing() {
+        let [(cached, cached_used), (non_cached, non_cached_used)] = h.usage();
+        let mb = |b: u32| f64::from(b) / MB;
+        rows.push(Row::new(
+            "APU heap",
+            format!(
+                "{:.1} of {:.1} MB cached, {:.2} of {:.2} MB non-cached",
+                mb(cached_used),
+                mb(cached),
+                mb(non_cached_used),
+                mb(non_cached)
+            ),
+        ));
+    }
+    rows.push(Row::new("output", "none yet (no audio.output), so nothing to underrun"));
+    section("Audio", format!("{}, {} decoding", count(voices_on, "XMA voice"), ms(busy)), rows)
+}
+
+fn sources() -> Section {
+    use xsemu_kernel::GameRuntime;
+    let input = xsemu_input::status().trim_start_matches("GameInput: ");
+    let runtime = xsemu_kernel::game_runtime();
+    #[cfg_attr(not(windows), expect(unused_mut))]
+    let mut rows = vec![
+        Row::new("GameInput", input),
+        Row::new(
+            "game runtime",
+            match runtime {
+                GameRuntime::Host => "the PC's (Gaming Services), the Core's in front where they differ",
+                GameRuntime::Core => "the Core's only",
+            },
+        ),
+    ];
+    #[cfg(windows)]
+    rows.push(if xsemu_kernel::files::confined() {
+        Row::new("sandbox", "confined at low integrity; the backstop held at start")
+    } else {
+        Row::alert("sandbox", "not confined")
+    });
+    let input_short = input.split([',', '(']).next().unwrap_or(input).trim();
+    section("Sources", format!("GameInput {input_short}, runtime {}", GameRuntime::OPTIONS[runtime as usize]), rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find<'a>(sections: &'a [Section], name: &str) -> &'a Section {
+        sections.iter().find(|s| s.name == name).unwrap()
+    }
+
+    #[test]
+    fn each_subsystem_has_its_section_from_its_own_counters() {
+        xsemu_kernel::unimplemented::record("panel-test.dll!Missing", xsemu_kernel::unimplemented::Failure::Zero);
+        xsemu_gpu::xs::failures::failed(-5, "panel::Site", String::new);
+        let all = sections();
+        let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Traps", "GPU failures", "DirectStorage", "Audio", "Sources"]);
+        let traps = find(&all, "Traps");
+        assert!(traps.rows.iter().any(|r| r.label == "panel-test.dll!Missing" && r.value == "x1" && r.alert), "{traps:?}");
+        let gpu = find(&all, "GPU failures");
+        assert!(gpu.rows.iter().any(|r| r.label == "panel::Site" && r.value == "0xfffffffb x1"), "{gpu:?}");
+        assert_eq!(find(&all, "DirectStorage").summary, "not asked for yet");
+        assert!(find(&all, "Audio").rows.iter().any(|r| r.label == "output"));
+        assert!(find(&all, "Sources").rows.iter().any(|r| r.label == "GameInput" && r.value == "not asked for yet"));
+    }
+
+    #[test]
+    fn a_long_list_says_how_many_it_left_out() {
+        let mut rows = Vec::new();
+        listed(&mut rows, (0..LIST + 3).map(|i| Row::new(i.to_string(), "")));
+        assert_eq!((count(1u64, "site"), count(2u64, "site")), ("1 site".to_owned(), "2 sites".to_owned()));
+        assert_eq!(rows.len(), LIST + 1);
+        assert_eq!(rows[LIST].value, "and 3 more");
+    }
+}

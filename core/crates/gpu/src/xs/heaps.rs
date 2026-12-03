@@ -1,12 +1,13 @@
 //! The host objects behind the binding contract: the one large shader-visible CBV/SRV/UAV heap
-//! every translated pipeline indexes, the ranges in it that mirror the title's shader-visible
-//! heaps, the sampler remap, and the directory buffers with the raw views of every buffer a
-//! shader can reach by address. The logic lives in [`super::bindless`]; this holds the D3D12 side.
+//! every translated pipeline indexes, the resource remap that names a host view pair for each slot
+//! of the title's shader-visible heaps, the sampler remap, and the directory buffers with the raw
+//! views of every buffer a shader can reach by address. The logic lives in [`super::bindless`]; this holds the D3D12 side.
 //!
 //! The directory and the remap are upload-heap buffers the CPU writes in place: an entry changes
 //! only when the memory behind it appears or goes, never while work still reaching it is queued.
 
 use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -23,7 +24,9 @@ pub const TOP: u32 = 0;
 pub const DIRECTORY: u32 = 1;
 pub const REMAP: u32 = 2;
 pub const RESOURCE_REMAP: u32 = 3;
-const FIRST_FREE: u32 = 4;
+/// The pair every null or unmirrored console slot names: a null SRV here, a null UAV `uav_offset` above.
+pub const NULL_PAIR: u32 = 4;
+const FIRST_FREE: u32 = 5;
 
 /// The host heap's size: the most every resource binding tier allows.
 pub const HEAP_DESCRIPTORS: u32 = 1_000_000;
@@ -31,6 +34,8 @@ pub const HEAP_DESCRIPTORS: u32 = 1_000_000;
 pub const BLOCKS: usize = 16;
 /// Console sampler slots the remap can mirror.
 pub const REMAP_ENTRIES: u32 = 1 << 16;
+/// Console CBV/SRV/UAV slots the resource remap can mirror, across every shader-visible heap.
+pub const RESOURCE_REMAP_ENTRIES: u32 = 1 << 22;
 /// The host's shader-visible sampler heap: the most D3D12 allows.
 pub const SAMPLERS: u32 = 2048;
 /// The most a raw view covers: the reach of a 32-bit byte offset.
@@ -81,8 +86,18 @@ fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
 }
 
 struct State {
-    /// The heap's lower half; each index has its write twin `uav_offset` above it.
+    /// The heap's lower half: raw view pairs for the directory, and the read view of each console
+    /// slot's pair, whose write twin is `uav_offset` above it.
     ranges: Ranges,
+    /// The resource remap's entries, a range per shader-visible console CBV/SRV/UAV heap.
+    slot_ranges: Ranges,
+    /// The host pair of each resource remap entry that has one; the rest name [`NULL_PAIR`].
+    pairs: HashMap<u32, u32>,
+    /// Slots that hold a view but found the pool full, by address: mirrored again at the next
+    /// sync, and later in the same one once a pair is given back.
+    starved: BTreeSet<u64>,
+    /// Whether a pair was given back since the starved slots were last retried.
+    freed: bool,
     /// The host samplers the console's sampler slots name.
     samplers_pool: SamplerPool,
     remap_ranges: Ranges,
@@ -109,6 +124,7 @@ pub struct Bindless {
     top: Upload,
     blocks: Upload,
     remap: Upload,
+    resource_remap: Upload,
     _charges: [Charge; 3],
 }
 
@@ -201,7 +217,9 @@ impl Bindless {
         let top_bytes = (TOP_ENTRIES * 4) as u64;
         let block_bytes = (BLOCKS * BLOCK_PAGES * size_of::<Entry>()) as u64;
         let remap_bytes = u64::from(REMAP_ENTRIES) * 4;
+        let resource_remap_bytes = u64::from(RESOURCE_REMAP_ENTRIES) * 4;
         let (top, blocks, remap) = (Upload::new(device, top_bytes)?, Upload::new(device, block_bytes)?, Upload::new(device, remap_bytes)?);
+        let resource_remap = Upload::new(device, resource_remap_bytes)?;
         // SAFETY: each index is inside its buffer.
         unsafe {
             for i in 0..TOP_ENTRIES {
@@ -212,6 +230,9 @@ impl Bindless {
             }
             for i in 0..REMAP_ENTRIES as usize {
                 remap.write(i, NONE);
+            }
+            for i in 0..RESOURCE_REMAP_ENTRIES as usize {
+                resource_remap.write(i, NULL_PAIR);
             }
         }
         let b = Bindless {
@@ -232,23 +253,30 @@ impl Bindless {
                     r
                 },
                 remap_ranges: Ranges::new(REMAP_ENTRIES),
+                slot_ranges: Ranges::new(RESOURCE_REMAP_ENTRIES),
+                pairs: HashMap::new(),
+                starved: BTreeSet::new(),
+                freed: false,
                 tables: Tables::default(),
                 samplers: Tables::default(),
                 directory: Directory::new(BLOCKS),
                 dependents: Dependents::default(),
             }),
             _charges: [
-                charge(Owner::TitleGraphics, Domain::Ram, top_bytes + block_bytes + remap_bytes),
+                charge(Owner::TitleGraphics, Domain::Ram, top_bytes + block_bytes + remap_bytes + resource_remap_bytes),
                 charge(Owner::TitleGraphics, Domain::Vram, u64::from(descriptors) * stride as u64),
                 charge(Owner::TitleGraphics, Domain::Vram, u64::from(SAMPLERS) * sampler_stride as u64),
             ],
             top,
             blocks,
             remap,
+            resource_remap,
         };
         b.structured(TOP, &b.top.buffer, TOP_ENTRIES as u32, 4);
         b.structured(DIRECTORY, &b.blocks.buffer, (BLOCKS * BLOCK_PAGES) as u32, size_of::<Entry>() as u32);
         b.structured(REMAP, &b.remap.buffer, REMAP_ENTRIES, 4);
+        b.structured(RESOURCE_REMAP, &b.resource_remap.buffer, RESOURCE_REMAP_ENTRIES, 4);
+        b.null_pair(NULL_PAIR);
         Ok(b)
     }
 
@@ -278,12 +306,12 @@ impl Bindless {
         unsafe { self.device.CreateShaderResourceView(buffer, Some(&desc), self.cpu_handle(index)) };
     }
 
-    /// Gives a shader-visible console heap of `count` descriptors at `start` its host range (or,
-    /// for a sampler heap, its remap range); `None` when the space is used up.
+    /// Gives a shader-visible console heap of `count` descriptors at `start` its range of the
+    /// resource remap (or, for a sampler heap, of the sampler remap); `None` when the remap is used up.
     pub fn add_heap(&self, start: u64, count: u32, stride: u32, sampler: bool) -> Option<u32> {
         let _scope = owner_scope(Owner::TitleGraphics);
         let mut s = self.lock();
-        let base = if sampler { s.remap_ranges.alloc(count)? } else { s.ranges.alloc(count)? };
+        let base = if sampler { s.remap_ranges.alloc(count)? } else { s.slot_ranges.alloc(count)? };
         let table = Table { bytes: u64::from(count) * u64::from(stride), stride, base };
         if sampler {
             s.samplers.insert(start, table)
@@ -306,7 +334,17 @@ impl Bindless {
                 unsafe { self.remap.write(i as usize, NONE) };
             }
         } else {
-            s.ranges.free(t.base, count);
+            s.slot_ranges.free(t.base, count);
+            let end = start + t.bytes;
+            s.starved.retain(|a| !(start..end).contains(a));
+            for i in t.base..t.base + count {
+                if let Some(pair) = s.pairs.remove(&i) {
+                    s.ranges.free(pair, 1);
+                    s.freed = true;
+                    // SAFETY: inside the resource remap.
+                    unsafe { self.resource_remap.write(i as usize, NULL_PAIR) };
+                }
+            }
             s.dependents.forget(start..start + t.bytes);
         }
     }
@@ -318,9 +356,24 @@ impl Bindless {
         self.lock().dependents.changed(start, bytes);
     }
 
-    /// The CBV/SRV/UAV slots to mirror again whatever their bytes, cleared.
+    /// The CBV/SRV/UAV slots to mirror again whatever their bytes, cleared: those whose resource
+    /// changed and those the pool was full for.
     pub fn take_stale(&self) -> Vec<u64> {
-        self.lock().dependents.take_stale()
+        let mut s = self.lock();
+        s.freed = false;
+        let mut stale: BTreeSet<u64> = std::mem::take(&mut s.starved);
+        stale.extend(s.dependents.take_stale());
+        stale.into_iter().collect()
+    }
+
+    /// The slots the pool was full for, cleared, once a pair was given back since they were last
+    /// tried; none otherwise.
+    pub fn take_starved(&self) -> Vec<u64> {
+        let mut s = self.lock();
+        if !std::mem::take(&mut s.freed) {
+            return Vec::new();
+        }
+        std::mem::take(&mut s.starved).into_iter().collect()
     }
 
     /// `b1` before its tables: where the directory and the remap are, and the write-view offset.
@@ -335,7 +388,7 @@ impl Bindless {
         }
     }
 
-    /// The host index of the CBV/SRV/UAV descriptor at `address`, or `UNRESOLVED`.
+    /// The resource remap index of the CBV/SRV/UAV descriptor at `address`, or `UNRESOLVED`.
     pub fn resolve(&self, address: u64) -> u32 {
         self.lock().tables.resolve(address)
     }
@@ -515,8 +568,10 @@ impl Bindless {
     }
 
     /// Brings the host descriptors of the console CBV/SRV/UAV slot at `address` up to date with
-    /// `words`, its bytes: the read view at its index and the write twin `uav_offset` above.
-    /// Nothing for an address in no shader-visible heap.
+    /// `words`, its bytes: the read view in the slot's host pair and the write twin `uav_offset`
+    /// above, the pair taken from the pool the first time the slot holds a view and given back when
+    /// it holds none, its resource remap entry naming it (or [`NULL_PAIR`]). Nothing for an address
+    /// in no shader-visible heap.
     pub fn mirror(&self, address: u64, words: &[u32; 8]) {
         let index = self.resolve(address);
         if index == UNRESOLVED {
@@ -553,19 +608,96 @@ impl Bindless {
         }
         let host = found.as_ref().map(|(h, _)| h);
         let writable = found.as_ref().is_some_and(|&(_, w)| w) && mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f));
-        match (mirror::srv(twins.read), host) {
-            // SAFETY: a view inside the live resource the descriptor names; the handle is in our heap.
-            (Some(desc), Some(h)) => unsafe { self.device.CreateShaderResourceView(h, Some(&desc), self.cpu_handle(index)) },
-            // SAFETY: a null view; the handle is in our heap.
-            _ => unsafe { self.device.CreateShaderResourceView(None, Some(&mirror::null_srv()), self.cpu_handle(index)) },
+        let read = host.and(mirror::srv(twins.read));
+        let write = host.and(mirror::uav(twins.write).filter(|_| writable));
+        let mut s = self.lock();
+        if read.is_none() && write.is_none() {
+            s.starved.remove(&address);
+            if let Some(pair) = s.pairs.remove(&index) {
+                // SAFETY: inside the resource remap; the entry stops naming the pair before it's freed.
+                unsafe { self.resource_remap.write(index as usize, NULL_PAIR) };
+                s.ranges.free(pair, 1);
+                s.freed = true;
+            }
+            return;
         }
-        let twin = self.cpu_handle(index + self.uav_offset);
-        match (mirror::uav(twins.write).filter(|_| writable), host) {
+        let pair = match s.pairs.get(&index) {
+            Some(&pair) => pair,
+            None => match s.ranges.alloc(1) {
+                Some(pair) => {
+                    s.pairs.insert(index, pair);
+                    pair
+                }
+                None => {
+                    s.starved.insert(address);
+                    drop(s);
+                    super::failures::failed(
+                        super::com::E_OUTOFMEMORY,
+                        "ID3D12Device::CreateShaderResourceView/CreateUnorderedAccessView (the host descriptor pool is full)",
+                        || format!("slot at {address:#x}, {} pairs in use", self.lock().pairs.len()),
+                    );
+                    return;
+                }
+            },
+        };
+        s.starved.remove(&address);
+        match (read, host) {
+            // SAFETY: a view inside the live resource the descriptor names; the handle is in our heap.
+            (Some(desc), Some(h)) => unsafe { self.device.CreateShaderResourceView(h, Some(&desc), self.cpu_handle(pair)) },
+            // SAFETY: a null view; the handle is in our heap.
+            _ => unsafe { self.device.CreateShaderResourceView(None, Some(&mirror::null_srv()), self.cpu_handle(pair)) },
+        }
+        let twin = self.cpu_handle(pair + self.uav_offset);
+        match (write, host) {
             // SAFETY: as above, on a resource that allows unordered access.
             (Some(desc), Some(h)) => unsafe { self.device.CreateUnorderedAccessView(h, None, Some(&desc), twin) },
             // SAFETY: a null view; the handle is in our heap.
             _ => unsafe { self.device.CreateUnorderedAccessView(None, None, Some(&mirror::null_uav()), twin) },
         }
+        // SAFETY: inside the resource remap; written under the state lock, after the views it names are made.
+        unsafe { self.resource_remap.write(index as usize, pair) };
+    }
+
+    /// A null SRV at `index` and a null UAV `uav_offset` above it.
+    fn null_pair(&self, index: u32) {
+        // SAFETY: null views; the handles are in our heap.
+        unsafe {
+            self.device.CreateShaderResourceView(None, Some(&mirror::null_srv()), self.cpu_handle(index));
+            self.device.CreateUnorderedAccessView(None, None, Some(&mirror::null_uav()), self.cpu_handle(index + self.uav_offset));
+        }
+    }
+
+    /// The host read view the resource remap names for remap index `index`.
+    #[cfg(test)]
+    pub fn host_index(&self, index: u32) -> u32 {
+        // SAFETY: inside the mapped resource remap.
+        unsafe { self.resource_remap.at.cast::<u32>().add(index as usize).read_unaligned() }
+    }
+
+    /// Takes every free index of the pool but `leave`, for a test of a full pool; give them back
+    /// with [`Bindless::give_back`].
+    #[cfg(test)]
+    pub fn hold_pool(&self, leave: usize) -> Vec<u32> {
+        let mut s = self.lock();
+        let mut held: Vec<u32> = std::iter::from_fn(|| s.ranges.alloc(1)).collect();
+        for i in held.split_off(held.len().saturating_sub(leave)) {
+            s.ranges.free(i, 1);
+        }
+        held
+    }
+
+    #[cfg(test)]
+    pub fn give_back(&self, held: Vec<u32>) {
+        let mut s = self.lock();
+        for i in held {
+            s.ranges.free(i, 1);
+        }
+    }
+
+    /// Host view pairs console slots hold.
+    #[cfg(test)]
+    pub fn pairs_in_use(&self) -> usize {
+        self.lock().pairs.len()
     }
 
     /// Points the remap entry of the console sampler slot at `address` at a host sampler made
