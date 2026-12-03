@@ -475,9 +475,49 @@ impl Ctx<'_, '_> {
     }
 }
 
+/// Whether a program reads the clock, so its prologue starts the wave's count of reads ([`super::CLOCK`]).
+pub(super) fn reads_clock(program: &crate::ir::Program) -> bool {
+    program.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::SMemtime | Op::SMemrealtime))
+}
+
+/// `s_memtime` (or with `reference`, `s_memrealtime`) into `s[sdata:sdata+1]`: `b1`'s clock advanced by
+/// [`crate::binding::CLOCK_STEP`] for each read the wave has made, this one included; the reference clock is the same
+/// time at [`crate::binding::REALTIME_HZ`].
+fn clock(cx: &mut Ctx<'_, '_>, reference: bool, sdata: u8) {
+    use crate::binding::{CLOCK_HZ, CLOCK_STEP, REALTIME_HZ};
+    let reads = cx.get(super::CLOCK);
+    let one = cx.i32(1);
+    let reads = cx.b.bin(BinOp::Add, reads, one);
+    cx.set(super::CLOCK, reads);
+    let b1 = cx.cbuffer_handle(crate::binding::BINDINGS, Bindings::DWORDS * 4);
+    let dword = Bindings::CLOCK_DWORD;
+    let row = cx.i32((dword / 4).into());
+    let ret = cx.b.module.ty(Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![cx.t.i32; 4]));
+    let row = cx.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[cx.t.handle, cx.t.i32], RO, &[b1, row]);
+    let (lo, hi) = (cx.b.extract_value(row, dword % 4), cx.b.extract_value(row, dword % 4 + 1));
+    let base = cx.join(lo, hi);
+    let i64_ty = cx.i64_ty();
+    let reads = cx.zext(reads, i64_ty);
+    let step = cx.i64(CLOCK_STEP as i64);
+    let advanced = cx.b.bin(BinOp::Mul, reads, step);
+    let mut ticks = cx.b.bin(BinOp::Add, base, advanced);
+    if reference {
+        let (num, den) = (cx.i64((REALTIME_HZ / 1_000_000) as i64), cx.i64((CLOCK_HZ / 1_000_000) as i64));
+        let scaled = cx.b.bin(BinOp::Mul, ticks, num);
+        ticks = cx.b.bin(BinOp::UDiv, scaled, den);
+    }
+    let (lo, hi) = cx.split(ticks);
+    cx.set(Slot::from(sdata), lo);
+    cx.set(Slot::from(sdata) + 1, hi);
+}
+
 /// A scalar memory instruction.
 pub(super) fn smem(cx: &mut Ctx<'_, '_>, op: Op, s: &Smem) -> Result<()> {
     if matches!(op, Op::SDcacheInv | Op::SGl1Inv | Op::SDcacheWb | Op::SDcacheDiscard) {
+        return Ok(());
+    }
+    if matches!(op, Op::SMemtime | Op::SMemrealtime) {
+        clock(cx, op == Op::SMemrealtime, s.sdata);
         return Ok(());
     }
     let n = dwords(op).ok_or(Refusal::Op(op))?;

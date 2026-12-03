@@ -456,6 +456,8 @@ pub(crate) const VCC: Slot = 106;
 pub(crate) const EXEC: Slot = 126;
 pub(crate) const SCC: Slot = 253;
 pub(crate) const VGPR: Slot = 256;
+/// How many times the wave has read the clock (`memory::clock`), past the pixel program's export slots.
+pub(crate) const CLOCK: Slot = 1100;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Types {
@@ -713,6 +715,10 @@ impl<'m, 'p> Ctx<'m, 'p> {
         }
         if memory::uses_memory(self.program) {
             self.memory_prologue();
+        }
+        if memory::reads_clock(self.program) {
+            let zero = self.i32(0);
+            self.set(CLOCK, zero);
         }
         for (sgpr, root) in self.driver_sgprs.clone() {
             let zero = self.i32(0);
