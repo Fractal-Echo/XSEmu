@@ -341,6 +341,38 @@ fn small_float(cx: &mut Ctx<'_, '_>, u: Value, width: Value) -> Value {
 mod tests {
     use super::*;
 
+    /// [`ratio`]'s steps on the CPU, one for one.
+    fn ratio_bits(num: u32, den: u32) -> u32 {
+        if num == 0 {
+            return 0;
+        }
+        let den = den.max(1);
+        let n = u64::from(num) << 40;
+        let (q, r) = (n / u64::from(den), n % u64::from(den));
+        let (lo, hi) = (q as u32, (q >> 32) as u32);
+        let msb = if hi != 0 { 63 - hi.leading_zeros() } else { 31 - lo.leading_zeros() };
+        let shift = msb.wrapping_sub(23);
+        let m = q >> shift;
+        let below = (1u64 << shift) - 1;
+        let (rem, half) = (q & below, (below >> 1) + 1);
+        let up = rem > half || (rem == half && (r != 0 || m & 1 == 1));
+        let m = (m as u32).wrapping_add(up.into());
+        shift.wrapping_add(110).wrapping_shl(23).wrapping_add(m.wrapping_sub(1 << 23))
+    }
+
+    /// Every UNORM value of 2 to 16 bits and every SNORM magnitude: the integer conversion is IEEE division, rounded
+    /// to nearest even.
+    #[test]
+    fn the_integer_conversion_is_correctly_rounded_division() {
+        for n in 2..=16u32 {
+            for den in [(1u32 << n) - 1, (1u32 << (n - 1)) - 1] {
+                for num in 0..=den {
+                    assert_eq!(ratio_bits(num, den), (num as f32 / den as f32).to_bits(), "{num} / {den}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_format_has_a_layout_that_fits_its_tables() {
         assert_eq!(format(1), Some((1, UNORM)));
