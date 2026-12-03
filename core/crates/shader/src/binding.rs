@@ -124,8 +124,9 @@ impl Bindings {
 
 /// The DXGI formats the host device takes typed UAVs of, and those of them it can also load through a typed UAV,
 /// asked once per device by the gpu crate. A translated `image_load` from an image the program also stores to loads
-/// through the write view in whatever format the T# names, which only the binder sees: a dispatch whose image is in a
-/// format outside `load` is the binder's to fail by name.
+/// through the write view in whatever format the T# names, which is only known as it runs (`Translated::uav_loads`):
+/// such a pipeline is refused by name on a host that can't load every format it takes typed UAVs of
+/// ([`UavFormats::loads_all`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UavFormats {
     uav: [u64; 4],
@@ -160,6 +161,11 @@ impl UavFormats {
     /// Whether the host loads `format` through a typed UAV.
     pub fn typed_load(&self, format: u32) -> bool {
         Self::has(&self.load, format)
+    }
+
+    /// Whether the host loads through a typed UAV every format it takes typed UAVs of.
+    pub fn loads_all(&self) -> bool {
+        self.uav == self.load
     }
 
     fn has(set: &[u64; 4], format: u32) -> bool {
@@ -226,6 +232,8 @@ mod tests {
         assert!(f.typed_load(3) && f.typed_load(129));
         assert!(!f.typed_load(6), "a load needs the UAV itself");
         assert!(!f.typed_load(5) && !f.typed_load(300));
+        assert!(!f.loads_all());
+        assert!(UavFormats::new(|v| (v % 2 == 1, v % 2 == 1)).loads_all(), "loads of every UAV format, none of the others");
     }
 
     #[test]

@@ -141,6 +141,8 @@ pub struct Translated {
     pub heap_slots: Vec<u32>,
     /// Whether the program reads its code's address from `b0` (`crate::binding::CODE_ADDRESS_DWORD`).
     pub code_address: bool,
+    /// Whether it loads images through their write views (typed UAV loads, `crate::binding::UavFormats`).
+    pub uav_loads: bool,
 }
 
 /// The shader model the translator writes (6.6: dynamic resources and `WaveSize`), and for pixel programs (6.7: wave
@@ -280,7 +282,7 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> std:
         entry.features |= 0x20000;
     }
     entry.metadata(&mut m, main);
-    Ok(Translated { container: crate::dxil::container::build(&m, &entry), user_sgprs, code_address, heap_slots })
+    Ok(Translated { container: crate::dxil::container::build(&m, &entry), user_sgprs, code_address, heap_slots, uav_loads })
 }
 
 /// How a console wave sits on the host's 32-lane waves.

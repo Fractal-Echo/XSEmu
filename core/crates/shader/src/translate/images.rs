@@ -5,13 +5,14 @@
 //! memory-addressed form.
 //!
 //! `image_load` and `image_load_mip` read the read view and `image_store` writes the write view, of 1D, 2D, 3D and 1D
-//! and 2D array images; a load from an image the program may also store to reads the write view (a typed UAV load, so
-//! the program needs the device's additional typed UAV load formats); the T#'s DST_SEL is the view's. A view's component type has to match its format's, which is
-//! only known when the shader runs, so each access branches on the T#'s number format (in the SGPRs the load filled):
-//! UINT and SINT formats go through an integer view, every other format through a float one. A load gives the channels
-//! `dmask` picks, in order, to `v[vdata]` on. Refused by name: `image_load_mip` from an image the program also stores
-//! to (a write view is one mip), cube and multisampled images, TFE and LWE, D16 and A16, and stores of fewer than four
-//! channels.
+//! and 2D array images; the T#'s DST_SEL is the read view's mapping. A load from an image the program may also store to
+//! reads the write view instead (a typed UAV load, so the program needs the host's additional typed UAV load formats),
+//! its channels picked by DST_SEL in the shader, since a write view has no mapping. A view's component type has to match
+//! its format's, which is only known when the shader runs, so each access branches on the T#'s number format (in the
+//! SGPRs the load filled): UINT and SINT formats go through an integer view, every other format through a float one. A
+//! load gives the channels `dmask` picks, in order, to `v[vdata]` on. Refused by name: `image_load_mip` from an image
+//! the program also stores to (a write view is one mip), cube and multisampled images, TFE and LWE, D16 and A16, and
+//! stores of fewer than four channels.
 
 use std::collections::HashMap;
 
@@ -136,6 +137,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     };
     let at: [Value; 3] = std::array::from_fn(|c| if c < coords { address[c] } else { undef });
     let class = number_class(cx, m.srsrc);
+    let dst_sel = (bound.written && !store).then(|| cx.get(Slot::from(m.srsrc) + 3));
     let data: Vec<Value> = if store { (0..4).map(|c| cx.get(cx.vgpr(m.vdata + c))).collect() } else { Vec::new() };
     let active = cx.active();
 
@@ -172,6 +174,10 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
                     if float { cx.bitcast(v, cx.t.i32) } else { v }
                 })
                 .collect();
+            let channels = match dst_sel {
+                Some(word3) => (0..4).map(|c| select(cx, word3, c, &channels, float)).collect(),
+                None => channels,
+            };
             results.push((channels, cx.b.current()));
         }
         cx.b.br(join);
@@ -185,6 +191,26 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         cx.vdst(m.vdata + n as u8, v);
     }
     Ok(())
+}
+
+/// Channel `c` of a write view's load as the T#'s DST_SEL (in `word3`) picks it from the view's `channels`: 0, 1 (1.0
+/// for a float view), or one of them. A read view's mapping does this for the other loads.
+fn select(cx: &mut Ctx<'_, '_>, word3: Value, c: u32, channels: &[Value], float: bool) -> Value {
+    let k = cx.i32((3 * c).into());
+    let sel = cx.b.bin(BinOp::LShr, word3, k);
+    let k = cx.i32(7);
+    let sel = cx.b.bin(BinOp::And, sel, k);
+    let one = cx.i32(if float { 0x3F80_0000 } else { 1 });
+    let zero = cx.i32(0);
+    let k = cx.i32(1);
+    let is_one = cx.b.cmp(Pred::IEq, sel, k);
+    let mut out = cx.b.select(is_one, one, zero);
+    for (n, &v) in channels.iter().enumerate() {
+        let k = cx.i32(4 + n as i64);
+        let is = cx.b.cmp(Pred::IEq, sel, k);
+        out = cx.b.select(is, v, out);
+    }
+    out
 }
 
 /// The image-only formats (past the buffer formats) that read as integers: 142, `X24_G8_UINT`, a depth-stencil

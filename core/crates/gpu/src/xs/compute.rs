@@ -25,6 +25,8 @@ pub struct Program {
     pub code: Vec<u32>,
     /// The root slots the program reads images through, which have to resolve for a draw or dispatch.
     pub heap_slots: Vec<u32>,
+    /// Whether it loads images through their write views (`Translated::uav_loads`).
+    pub uav_loads: bool,
 }
 
 /// Why a pipeline wasn't made: the result its creation returns and the reason it logs.
@@ -69,7 +71,7 @@ pub fn prepare_stage(container: &[u8], stages: &[HwStage], what: &str) -> Result
     let mut dxil = translated.container;
     sign(&mut dxil);
     let code = native.code_with_exports(|_| ExportFormat::Abgr32).into_owned();
-    let program = Program { dxil, layout: native.layout.clone(), code, heap_slots: translated.heap_slots };
+    let program = Program { dxil, layout: native.layout.clone(), code, heap_slots: translated.heap_slots, uav_loads: translated.uav_loads };
     Ok((native.clone(), program))
 }
 

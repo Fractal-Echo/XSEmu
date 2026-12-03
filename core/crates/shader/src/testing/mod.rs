@@ -2327,7 +2327,7 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// Loads and stores of images of each dimension, the coordinates `v1 = t & 7`, `v2 = t >> 3` and `v3 = t >> 4` for
 /// thread `t`, so some fall outside each image; the T#s come from the table at `s0` through a copy of the address. Then
 /// loads from images the program stores to (typed UAV loads), each lane reading its own texel before and after its
-/// store, and one outside the image.
+/// store, and one outside the image; the first image's T# picks Z, Y, X and 1, which a write view leaves to the shader.
 fn image_cases() -> Vec<Case> {
     use Operand::*;
     let v = Vgpr;
@@ -2412,7 +2412,9 @@ fn image_cases() -> Vec<Case> {
         a.image("image_load", 36, 34, 8, 0, 0x1, 1);
         let dump: Vec<Operand> = [4, 5, 6, 7, 12, 13, 14, 15, 16, 21, 22, 23, 24, 25, 30, 31, 32, 33, 36].into_iter().map(v).collect();
         let floats = dump.iter().map(|o| matches!(o, Vgpr(22..=33))).collect();
-        out.push(image_case(format!("image-loads-of-stored-{wave:?}"), wave, a.finish(), images, dump, floats));
+        let mut case = image_case(format!("image-loads-of-stored-{wave:?}"), wave, a.finish(), images, dump, floats);
+        case.memory[0].1[12..16].copy_from_slice(&(6u32 | 5 << 3 | 4 << 6 | 1 << 9 | 9 << 28).to_le_bytes());
+        out.push(case);
     }
     out
 }
