@@ -12,4 +12,4 @@ The child window and its thread (`window.rs`), the control pipe client (`pipe.rs
 
 ## Tests
 
-`lib.rs`, `protocol.rs`, `crash.rs`
+`lib.rs`, `protocol.rs`, `crash.rs`, `window.rs` (Windows)

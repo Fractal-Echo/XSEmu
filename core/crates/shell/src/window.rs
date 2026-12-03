@@ -266,3 +266,68 @@ fn follow(hwnd: HWND, s: &mut State) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host window on a thread of its own that pumps its messages, as the launcher's view does.
+    fn host() -> (isize, std::thread::JoinHandle<()>) {
+        let (tx, rx) = channel();
+        let pump = std::thread::spawn(move || {
+            // SAFETY: a hidden window of a system class on this thread, then its message loop.
+            unsafe {
+                let h = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!("host"),
+                    WS_OVERLAPPEDWINDOW,
+                    0,
+                    0,
+                    800,
+                    450,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("a host window");
+                let _ = tx.send(h.0 as isize);
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+        });
+        (rx.recv().unwrap(), pump)
+    }
+
+    #[test]
+    fn with_a_host_the_window_is_its_child_and_never_top_level() {
+        let (parent, pump) = host();
+        let window = Window::open(Some(parent), "XSEmu Core").unwrap();
+        // SAFETY: queries of the windows just made.
+        unsafe {
+            assert_eq!(GetParent(window.hwnd()).map(|p| p.0 as isize), Ok(parent));
+            assert_eq!(GetAncestor(window.hwnd(), GA_ROOT).0 as isize, parent, "its top-level window is the host's");
+            assert_ne!(GetWindowLongPtrW(window.hwnd(), GWL_STYLE) as u32 & WS_CHILD.0, 0);
+        }
+        drop(window);
+        // SAFETY: ends the host's thread through its window.
+        unsafe {
+            let thread = GetWindowThreadProcessId(HWND(parent as *mut _), None);
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        pump.join().unwrap();
+    }
+
+    #[test]
+    fn without_a_host_the_window_is_top_level() {
+        let window = Window::open(None, "XSEmu Core").unwrap();
+        // SAFETY: queries of the window just made.
+        unsafe {
+            assert!(GetParent(window.hwnd()).is_err());
+            assert_eq!(GetAncestor(window.hwnd(), GA_ROOT), window.hwnd());
+        }
+    }
+}

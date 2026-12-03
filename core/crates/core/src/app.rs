@@ -252,11 +252,21 @@ fn main_loop(
                                 None => {}
                             }
                         }
-                    } else if let Some(key) = keys::overlay_key(vk) {
-                        overlay.input(Input::Key { key, down });
+                    } else {
+                        if let Some(key) = keys::overlay_key(vk) {
+                            overlay.input(Input::Key { key, down });
+                        }
+                        if !overlay.wants_keyboard() {
+                            xsemu_kernel::windowing::forward_key(vk, down);
+                        }
                     }
                 }
-                Event::Char(c) => overlay.input(Input::Text(c.to_string())),
+                Event::Char(c) => {
+                    overlay.input(Input::Text(c.to_string()));
+                    if !overlay.wants_keyboard() {
+                        xsemu_kernel::windowing::forward_char(c);
+                    }
+                }
                 Event::PointerMoved { x, y } => overlay.input(Input::PointerMoved { x, y }),
                 Event::PointerLeft => overlay.input(Input::PointerLeft),
                 Event::Button { primary, down } => overlay.input(Input::Button { primary, down }),

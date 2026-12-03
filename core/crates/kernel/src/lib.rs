@@ -48,6 +48,7 @@ pub mod tls_loads;
 #[cfg(windows)]
 pub mod trap;
 pub mod unimplemented;
+pub mod windowing;
 pub mod withheld;
 pub mod xalloc;
 #[cfg(windows)]
@@ -90,6 +91,7 @@ pub fn core_exports() -> Exports {
         registry::exports(),
         sysinfo::exports(),
         threads::exports(),
+        windowing::exports(),
         xmem::exports(),
     ]
     .concat();
