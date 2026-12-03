@@ -3074,7 +3074,10 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// outside the images: point with wrap, mirror and clamp, bilinear with clamp and an opaque white border, of 2D, 1D and
 /// 2D array images of float formats, at level 0 and at a level past the image's one mip, and of an integer format.
 /// Then samples like them in a pixel program at the level the derivatives pick (the images have one): `image_sample`
-/// (also of the integer image), `image_sample_b` and `image_sample_d` of the 2D array.
+/// (also of the integer image), `image_sample_b` and `image_sample_d` of the 2D array; and `image_sample` and
+/// `image_sample_b` (at levels -1 and 0.5: a constant V and half the U above) beside a store (out of the image) through
+/// a T# read at an SGPR offset that names the stored image, filtered in the shader through its write view (bilinear
+/// either way, as the reference has no derivatives to pick a level with).
 /// Then D16 and A16 loads and stores (of fewer than four channels, the rest written as 0) of unorm, uint and float
 /// images. Then samples through T#s read at SGPR offsets beside a store (out of the image, so the texels stay as filled):
 /// one names the stored image, filtered in the shader through its write view (bilinear with clamp, point with wrap,
@@ -3248,9 +3251,13 @@ fn image_cases() -> Vec<Case> {
             image(1, 22, 0, [8, 1, 1], false),
             image(2, 71, 5, [4, 4, 2], false),
             image(3, 60, 1, [4, 4, 1], false),
+            image(4, 22, 1, [4, 4, 1], true),
         ];
         let mut a = Asm::new();
-        prologue(&mut a, 4);
+        prologue(&mut a, 5);
+        a.sop1("s_mov_b32", Sgpr(6), Literal(128));
+        a.smem("s_load_dwordx8", 64, 2, 0, Some(Sgpr(6)));
+        a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
         a.sopk("s_movk_i32", Sgpr(48), 1 << 3 | 2 << 6);
         a.sop2("s_bfm_b32", Sgpr(49), Int(12), Int(12));
         a.sop1("s_mov_b64", Sgpr(50), Int(0));
@@ -3286,8 +3293,16 @@ fn image_cases() -> Vec<Case> {
         a.image("image_sample_b", 8, 60, 8, 52, 0xF, 1);
         a.image("image_sample_d", 12, 64, 24, 52, 0xF, 5);
         a.image("image_sample", 16, 42, 32, 48, 0xF, 1);
-        let dump: Vec<Operand> = (4..20).map(v).collect();
-        let floats = (4..20).map(|r| r < 16).collect();
+        a.v("v_mov_b32", 76, &[Literal(100)]);
+        a.v("v_mov_b32", 77, &[Int(0)]);
+        a.image("image_store", 76, 76, 40, 0, 0x1, 1);
+        a.v("v_mul_f32", 81, &[Float(crate::isa::InlineFloat::Half), v(42)]);
+        a.v("v_mov_b32", 82, &[Literal(0.375f32.to_bits())]);
+        a.v("v_mov_b32", 80, &[Literal(1.5f32.to_bits())]);
+        a.image("image_sample", 72, 81, 64, 52, 0xF, 1);
+        a.image("image_sample_b", 76, 80, 64, 52, 0xF, 1);
+        let dump: Vec<Operand> = (4..20).chain(72..80).map(v).collect();
+        let floats = (4..20).map(|r| r < 16).chain([true; 8]).collect();
         let mut case = image_case(format!("image-samples-derived-{wave:?}"), wave, a.finish(), images, dump, floats);
         case.pixel = Some(Pixels { input_addr: 1 << 15, ..Default::default() });
         case.threads = crate::translate::PIXEL_DUMP_WIDTH;

@@ -2472,6 +2472,36 @@ mod device_family {
     }
 
     #[test]
+    fn a_multisampled_texture_outside_the_console_layouts_is_host_sized_by_policy() {
+        let Some(d) = title_device() else { return };
+        type F = unsafe extern "system" fn(
+            *mut D3D12_RESOURCE_ALLOCATION_INFO,
+            *mut c_void,
+            u32,
+            u32,
+            *const D3D12_RESOURCE_DESC,
+        ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
+        let f: F = call(d.as_raw(), "GetResourceAllocationInfo");
+        const NOTE: &str = "ID3D12Device::GetResourceAllocationInfo (a GPU-only multisampled texture, host-sized)";
+        let noted = || crate::xs::failures::notes().into_iter().find(|n| n.0 == NOTE).map_or(0, |n| n.1);
+        let notes = noted();
+        let msaa = D3D12_RESOURCE_DESC {
+            Width: 1,
+            Height: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 4, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..texture(64)
+        };
+        let mut info = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        // SAFETY: the console's shape, with one description.
+        unsafe { f(&mut info, d.as_raw(), 0, 1, &msaa) };
+        // SAFETY: a valid device and description.
+        let host = unsafe { crate::xs::entry::device().unwrap().inner.gpu.device.GetResourceAllocationInfo(0, &[msaa]) };
+        assert_eq!((info.SizeInBytes, info.Alignment), (host.SizeInBytes, host.Alignment));
+        assert!(noted() > notes, "noted, which is instead of failing");
+    }
+
+    #[test]
     fn copyable_footprints_fill_whichever_arrays_the_title_passes() {
         let Some(d) = title_device() else { return };
         type F = unsafe extern "system" fn(
