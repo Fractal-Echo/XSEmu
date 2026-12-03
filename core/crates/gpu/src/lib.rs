@@ -61,6 +61,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "gpu.async_pipelines",
+        group: "GPU",
+        label: "Compile pipelines in the background",
+        help: "Hand the title each pipeline at once and compile it on background threads; the first draw or dispatch that uses it waits for it. Off compiles each in its creation call.",
+        kind: Kind::Bool { default: true },
+        apply: Apply::Restart,
+    },
+    Def {
         id: "gpu.dred",
         group: "GPU",
         label: "Device removal details",

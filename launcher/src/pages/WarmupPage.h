@@ -27,7 +27,8 @@ private:
     void refresh();
     void refreshGames();
     void refreshRuns();
-    void refreshRunner(const RunnerSpec& spec, const Game& picked, bool showResult, const QString& cannot);
+    void refreshRunner(const RunnerSpec& spec, const Game& picked, bool showResult);
+    void showPlayChoice(const Game& game, bool primary, bool withMenu);
     void start(bool full);
 
     Services& m_s;
@@ -40,6 +41,8 @@ private:
     Button* m_stopGame;
     ProgressBlock* m_block;
     Button* m_play;
+    Button* m_playMenu; // the attached chevron: pre-cache, or rebuild the whole pre-cache
+    QWidget* m_playSplit;
     Button* m_warm;   // idle: "Warm up <game>" (primary)
     Button* m_resume; // cancelled: "Resume warm-up"; failed: "Retry"; stopped: "Run full pass"
     Button* m_log;

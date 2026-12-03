@@ -56,6 +56,12 @@ public:
     // folder keeps its copy, because the replaced program is kept for a rollback. False when a copy
     // failed, so the caller can leave the old folder alone rather than delete the only copy.
     static bool copyPlacedRuntime(const RunnerSpec& spec, const QString& oldInstallDir);
+    // Puts the runtime back from the copy kept for a rollback (<installDir>.old) when the installed
+    // copy lost it: an update from before the carry, a crash between the swap and the copy, or a
+    // deleted file. Warm-up and launch call this before refusing on a missing runtime, so the repair
+    // is silent and offline. True when the runtime is in place afterwards; when false the caller
+    // keeps its missing-runtime message.
+    static bool ensurePlacedRuntime(const RunnerSpec& spec);
 
 signals:
     void progressChanged();
@@ -69,7 +75,12 @@ private:
     void next();
     void fail(const QString& error);
     void setStep(const QString& detail = {});
-    void download(const QString& url, const QString& to, const QString& sha256, int attempt = 0);
+    // Fetch url to the file to. When keepExisting is set, a file that appears at to while the
+    // download runs (e.g. tables the user placed into their own source folder) is kept as is:
+    // the download is discarded instead of replacing it. Applies to the first attempt and to
+    // resumed retries alike, since both land in the same completion handler.
+    void download(const QString& url, const QString& to, const QString& sha256, int attempt = 0, bool keepExisting = false,
+                  std::function<void(bool)> then = {});
     // then (when set) gets whether it exited 0 instead of the run going on or failing
     void runProcess(const QStringList& command, const QString& workDir, const QString& parser, std::function<void(bool)> then = {});
     void fetchFrom(const QString& src, int remote, QStringList refused);
@@ -78,6 +89,8 @@ private:
     void ensureGit();
     void ensureMsvc();
     void ensureRust();
+    void finishWithRuntime(const QString& stagingDir);
+    void fetchNugetRuntime(const QString& stagingDir);
     void finishInstall(const QString& appDir);
     void log(const QString& line);
 

@@ -8,6 +8,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMetaType>
 
 namespace {
 
@@ -218,6 +219,39 @@ void AppSettings::markCustomRunnerInstalled(const QString& repo)
     }
     if (changed)
         write(Key::CustomRunners, QString::fromUtf8(QJsonDocument(QJsonObject::fromVariantMap(runners)).toJson(QJsonDocument::Compact)));
+}
+
+bool AppSettings::setCustomRunnerValue(const QString& key, const QString& field, const QVariant& value)
+{
+    QVariantMap runners = customRunners();
+    for (auto it = runners.begin(); it != runners.end(); ++it) {
+        if (it.key().compare(key, Qt::CaseInsensitive) != 0)
+            continue;
+        QVariantMap entry = it.value().toMap();
+        if (value.isNull() || (value.typeId() == QMetaType::QString && value.toString().isEmpty()))
+            entry.remove(field);
+        else
+            entry.insert(field, value);
+        it.value() = entry;
+        write(Key::CustomRunners, QString::fromUtf8(QJsonDocument(QJsonObject::fromVariantMap(runners)).toJson(QJsonDocument::Compact)));
+        return true;
+    }
+    return false;
+}
+
+bool AppSettings::unsetCustomRunner(const QString& key)
+{
+    QVariantMap runners = customRunners();
+    for (auto it = runners.begin(); it != runners.end();) {
+        if (it.key().compare(key, Qt::CaseInsensitive) != 0) {
+            ++it;
+            continue;
+        }
+        it = runners.erase(it);
+        write(Key::CustomRunners, QString::fromUtf8(QJsonDocument(QJsonObject::fromVariantMap(runners)).toJson(QJsonDocument::Compact)));
+        return true;
+    }
+    return false;
 }
 
 void AppSettings::removeCustomRunner(const QString& repo, const QString& runnerId, const QString& fallbackRunner)
