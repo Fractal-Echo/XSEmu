@@ -22,7 +22,7 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{HANDLE, SetLastError, WIN32_ERROR};
 use windows::Win32::System::Memory::{
     GetProcessHeap, HEAP_FLAGS, HeapAlloc, HeapCreate, HeapFree, HeapSize, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
-    MEM_EXTENDED_PARAMETER, MEM_RELEASE, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
+    MEM_EXTENDED_PARAMETER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, VIRTUAL_ALLOCATION_TYPE, VIRTUAL_FREE_TYPE, VirtualAlloc2, VirtualFree,
     VirtualQuery, VirtualQueryEx,
 };
@@ -179,6 +179,14 @@ fn reserve(base: u64, len: u64, kind: u32, protect: u32, align: u64, highest: Op
     at as u64
 }
 
+/// Whether [base, base + len) is exactly one placeholder of this process's.
+fn is_placeholder(base: u64, len: u64) -> bool {
+    let mut m = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: queries this process's own address space into `m`.
+    let found = unsafe { VirtualQuery(Some(base as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+    found && m.AllocationBase as u64 == base && m.RegionSize as u64 == len && m.State == MEM_RESERVE && m.Type.0 == MEM_PRIVATE
+}
+
 /// `XMemVirtualAlloc`: `VirtualAlloc` with console page sizes, `XMemFlags` and console
 /// protections.
 extern "system" fn xmem_virtual_alloc(base: *mut c_void, size: usize, allocation_type: u32, xmem_flags: u64, protect: u32) -> *mut c_void {
@@ -198,7 +206,11 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
     if kind & (MEM_RESERVE.0 | MEM_COMMIT.0) == 0 || size == 0 {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
-    if flags.mappable && (kind != MEM_RESERVE.0 || pages == PageSize::K4) {
+    let replace = kind & MEM_REPLACE_PLACEHOLDER.0 != 0;
+    if replace && base == 0 {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    if flags.mappable && (kind & !MEM_REPLACE_PLACEHOLDER.0 != MEM_RESERVE.0 || pages == PageSize::K4) {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
     // A commit with no base reserves too, as `VirtualAlloc` does.
@@ -227,9 +239,25 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
     if base != 0 && highest.is_some_and(|h| start + len - 1 > h) {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
-    // A mappable reservation is a placeholder the physical pages' views replace piece by piece.
-    let (kind, host) = if flags.mappable { (kind | MEM_RESERVE_PLACEHOLDER.0, PAGE_NOACCESS.0) } else { (kind, split.host) };
-    let at = reserve(start, len, kind, host, align, highest);
+    if kind & MEM_RESERVE_PLACEHOLDER.0 != 0 {
+        // The title's own placeholder: address space only, nothing committed or charged, until
+        // it splits it (`VirtualFree` preserving the placeholder) and replaces the pieces.
+        if kind != MEM_RESERVE.0 | MEM_RESERVE_PLACEHOLDER.0 || flags.mappable {
+            return fail(ERROR_INVALID_PARAMETER, 0);
+        }
+        return reserve(start, len, kind, PAGE_NOACCESS.0, align, highest);
+    }
+    // A mappable reservation is a placeholder the physical pages' views replace piece by piece:
+    // one that replaces a placeholder of the title's keeps it as it is.
+    let at = if flags.mappable && replace {
+        if !is_placeholder(start, len) || holding(&reservations(), start).is_some() {
+            return fail(ERROR_INVALID_PARAMETER, 0);
+        }
+        start
+    } else {
+        let (kind, host) = if flags.mappable { (kind | MEM_RESERVE_PLACEHOLDER.0, PAGE_NOACCESS.0) } else { (kind, split.host) };
+        reserve(start, len, kind, host, align, highest)
+    };
     if at == 0 {
         return 0;
     }
@@ -949,6 +977,62 @@ mod tests {
         assert_eq!(virtual_free(big as *mut c_void, 0, MEM_RELEASE.0), 1);
         assert_eq!(virtual_free(small as *mut c_void, 0, MEM_RELEASE.0), 1);
         assert_eq!(xmem_free_physical_pages(32, pages.as_ptr()), 1);
+    }
+
+    /// As a title sets up its descriptor memory: a placeholder of its own below 4 GiB, split, one
+    /// piece made a mappable reservation and another committed memory, both in place.
+    #[test]
+    fn a_title_placeholder_splits_into_reservations_in_place() {
+        use windows::Win32::System::Memory::{MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER};
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let placeholder = (MEM_RESERVE | MEM_RESERVE_PLACEHOLDER).0;
+        let whole = xmem_virtual_alloc(std::ptr::null_mut(), 0x40_0000, placeholder, XMEM_GRAPHICS_32BIT_ADDRESS, 0x01) as u64;
+        assert_ne!(whole, 0);
+        assert!(whole + 0x40_0000 <= 1 << 32, "below 4 GiB, as its flags ask");
+        assert!(holding(&reservations(), whole).is_none(), "nothing to commit or charge yet");
+        assert_eq!(
+            xmem_virtual_alloc(whole as *mut c_void, 0x1000, MEM_COMMIT.0, XMEM_GRAPHICS, RW),
+            std::ptr::null_mut(),
+            "a placeholder doesn't commit"
+        );
+        let split = (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER).0;
+        assert_eq!(virtual_free(whole as *mut c_void, 0x10_0000, split), 1);
+
+        let replace = MEM_RESERVE.0 | MEM_REPLACE_PLACEHOLDER.0;
+        let mapped =
+            xmem_virtual_alloc(whole as *mut c_void, 0x10_0000, MEM_64K_PAGES | replace, XMEM_GRAPHICS_32BIT_ADDRESS | 0x20, RW | 0x1000)
+                as u64;
+        assert_eq!(mapped, whole, "the first piece, mappable, in place");
+        assert_eq!(
+            xmem_virtual_alloc(whole as *mut c_void, 0x10_0000, MEM_64K_PAGES | replace, XMEM_GRAPHICS | 0x20, RW),
+            std::ptr::null_mut(),
+            "replaced once"
+        );
+        let mut count = 1usize;
+        let mut page = 0u64;
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, &mut page), 1);
+        assert_eq!(xmem_map_physical_pages(mapped as *mut c_void, 1, &page) as u64, mapped);
+        // SAFETY: the page is mapped read-write there.
+        unsafe { (mapped as *mut u64).write(0xdec0de) };
+
+        let before = graphics_ram();
+        let rest = xmem_virtual_alloc((whole + 0x10_0000) as *mut c_void, 0x30_0000, replace | MEM_COMMIT.0, XMEM_GRAPHICS, RW) as u64;
+        assert_eq!(rest, whole + 0x10_0000, "the rest, committed, in place");
+        // SAFETY: committed read-write.
+        unsafe { ((rest + 0x2f_fff8) as *mut u64).write(1) };
+        assert_eq!(graphics_ram() - before, 0x30_0000);
+        assert_eq!(
+            xmem_virtual_alloc(std::ptr::null_mut(), 0x10_0000, MEM_64K_PAGES | replace, XMEM_GRAPHICS | 0x20, RW),
+            std::ptr::null_mut(),
+            "a replace names its placeholder"
+        );
+
+        assert_eq!(virtual_free(rest as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(graphics_ram(), before);
+        assert_eq!(xmem_map_physical_pages(mapped as *mut c_void, 1, std::ptr::null()) as u64, mapped);
+        assert_eq!(virtual_free(mapped as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(xmem_free_physical_pages(1, &page), 1);
+        assert_eq!(query(whole).state, MEM_FREE);
     }
 
     #[test]
