@@ -678,12 +678,20 @@ unsafe extern "system" fn allocation_info(
 /// One resource's size and alignment in title memory. A texture takes the console's layout
 /// ([`states::texture_surface`]), which the title's own data is tiled for; a buffer, and a texture
 /// whose layout family the Core hasn't checked against the console, take the host's, the latter
-/// logged under `gpu.log_failures`.
+/// logged under `gpu.log_failures`. A multisampled texture outside the console layouts the Core
+/// models takes the host's by policy, noted rather than failed: the GPU alone reads and writes its
+/// samples (the Core never fills one from title memory), and the host's size is what the Core
+/// places there. A single-sample depth target, whose console layout isn't modelled either, stays a failure.
 fn allocation(p: This, d: &D3D12_RESOURCE_DESC) -> (u64, u64) {
     if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
         let desc = console_desc(d);
         match states::texture_surface(desc) {
             Ok(surface) => return (surface.size(), surface.alignment()),
+            Err(super::com::E_NOTIMPL) if d.SampleDesc.Count > 1 => {
+                super::failures::noted("ID3D12Device::GetResourceAllocationInfo (a GPU-only multisampled texture, host-sized)", || {
+                    format!("{desc:?}")
+                });
+            }
             Err(hr) => {
                 super::failures::failed(hr, "ID3D12Device::GetResourceAllocationInfo", || format!("{desc:?}, the host's size instead"));
             }

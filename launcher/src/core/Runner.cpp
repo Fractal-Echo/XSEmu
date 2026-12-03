@@ -287,7 +287,65 @@ QString RunnerSpec::cloneUrl() const
     return repoUrl() + QStringLiteral(".git");
 }
 
-QStringList RunnerSpec::fetchUrls() const { return remotes.isEmpty() ? QStringList{cloneUrl()} : remotes; }
+QStringList RunnerSpec::fetchUrls() const
+{
+    QStringList urls = remotes.isEmpty() ? QStringList{cloneUrl()} : remotes;
+    for (const RunnerSpec& home : homes().mid(1)) {
+        const QString url = home.cloneUrl();
+        if (!home.repo.isEmpty() && !urls.contains(url, Qt::CaseInsensitive))
+            urls << url;
+    }
+    return urls;
+}
+
+QList<RunnerSpec> RunnerSpec::homes() const
+{
+    QList<RunnerSpec> out{*this};
+    out.first().mirrors.clear();
+    for (const Mirror& mirror : mirrors) {
+        RunnerSpec home = out.first();
+        home.forge = mirror.forge;
+        home.repo = mirror.repo;
+        home.assetUrl = mirror.assetUrl;
+        out << home;
+    }
+    return out;
+}
+
+QStringList RunnerSpec::downloadUrls() const
+{
+    QStringList urls;
+    for (const RunnerSpec& home : homes()) {
+        if (home.repo.isEmpty() && home.assetUrl.isEmpty())
+            continue;
+        const QString url = home.downloadUrl();
+        if (!urls.contains(url, Qt::CaseInsensitive))
+            urls << url;
+    }
+    return urls;
+}
+
+QString RunnerSpec::labelFor(const QString& url) const
+{
+    // Only a mirror gets its own label: the runner's own repository, its assetUrl and its remotes all
+    // count as the runner's own home.
+    if (remotes.contains(url, Qt::CaseInsensitive))
+        return sourceLabel();
+    const QList<RunnerSpec> all = homes();
+    for (qsizetype i = 0; i < all.size(); ++i) {
+        const RunnerSpec& home = all.at(i);
+        const bool served = (!home.repo.isEmpty() || !home.assetUrl.isEmpty()) && url.compare(home.downloadUrl(), Qt::CaseInsensitive) == 0;
+        const bool inRepo = !home.repo.isEmpty() && (url.startsWith(home.repoUrl() + QLatin1Char('/'), Qt::CaseInsensitive)
+                                                     || url.compare(home.cloneUrl(), Qt::CaseInsensitive) == 0);
+        if (inRepo || (served && (i == 0 || !home.repo.isEmpty())))
+            return home.sourceLabel();
+        if (served) {
+            const QUrl parsed(url); // a mirror that is only a download address
+            return parsed.host().isEmpty() ? url : parsed.host() + parsed.path();
+        }
+    }
+    return sourceLabel();
+}
 
 QString RunnerSpec::expand(const QString& arg, const QList<QPair<QString, QString>>& values)
 {

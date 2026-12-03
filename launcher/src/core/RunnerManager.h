@@ -49,6 +49,9 @@ public:
     struct Status {
         State state = State::NotInstalled;
         QString installedVersion; // what runner.json says is installed
+        // who served it (RunnerSpec::labelFor): its own forge, or the mirror the install fell back to;
+        // empty for a copy installed before the launcher wrote it
+        QString installedFrom;
         QString pinnedVersion;    // what the curated list pins
         QString executable;       // absolute path of the installed program; empty when not installed
         Progress progress;        // Installing, Moving
@@ -110,8 +113,8 @@ public:
     bool checkForUpdates();
     RunnerUpdate& updates() const; // the cached results, the last check time, and the quiet failure
 
-    // Fetch the runner list (AppSettings::runnerCatalogUrl: runners/catalog.json on main unless the
-    // settings name another). A usable answer becomes the list (RunnerCatalog.h) and emits catalogChanged
+    // Fetch the runner list (AppSettings::runnerCatalogUrls: runners/catalog.json on main, raw, else
+    // through GitHub's API, unless the settings name another address). A usable answer becomes the list (RunnerCatalog.h) and emits catalogChanged
     // for each runner it may have changed; catalogStatusChanged follows every start and end. With
     // thenCheckUpdates the installed runners' repositories are asked next (checkForUpdates), against the
     // list just fetched, whether or not the fetch worked. False when a fetch is running or the address

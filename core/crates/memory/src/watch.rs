@@ -16,6 +16,10 @@
 //! changes and tells the title its own protection, as [`title_view`] does for queries. Mapping or
 //! unmapping a view counts its pages written ([`replaced`]).
 //!
+//! A page the OS won't make read-only (memory the GPU driver holds open as a heap refuses protection
+//! changes) is watched by its bytes instead: [`take_written`] hands it over when a digest of them
+//! differs from the one taken last time.
+//!
 //! One memory can be mapped at several addresses (a physical page and its aliases). xmem says
 //! which 64 KiB page holds which memory ([`mapped`], [`unmapped`]), and while any address of a
 //! memory is watched, every other address of it is armed too, as a shadow nobody takes from: a
@@ -44,6 +48,8 @@ pub struct Stats {
     pub written: AtomicU64,
     /// Pages watched, in any state.
     pub watched: AtomicU64,
+    /// Watched pages the OS won't make read-only, watched by their bytes.
+    pub compared: AtomicU64,
 }
 
 pub static STATS: Stats = Stats {
@@ -52,6 +58,7 @@ pub static STATS: Stats = Stats {
     armed: AtomicU64::new(0),
     written: AtomicU64::new(0),
     watched: AtomicU64::new(0),
+    compared: AtomicU64::new(0),
 };
 
 /// What the OS says of a page, and what it sets.
@@ -60,6 +67,9 @@ pub trait Os {
     fn protection(&self, page: u64) -> Option<u32>;
     /// Sets the page's protection; false when the OS refused.
     fn protect(&self, page: u64, protection: u32) -> bool;
+    /// A digest of the page's bytes; `None` when they can't be read (no longer committed, or no
+    /// longer readable), found without faulting.
+    fn digest(&self, page: u64) -> Option<u64>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +80,9 @@ enum State {
     Armed,
     /// Written since it was last taken, with its write access back.
     Written,
+    /// Writable, and the OS refused to make it read-only: written when its bytes no longer have
+    /// this digest.
+    Compared(u64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -95,6 +108,15 @@ pub fn read_only(protection: u32) -> Option<u32> {
     }
 }
 
+const GUARD: u32 = 0x100;
+
+/// A digest of a page's words in order: each step is a bijection of the state, so a change to any
+/// one word always changes it.
+pub fn digest_of(words: impl Iterator<Item = u64>) -> u64 {
+    let h = words.fold(0x243f_6a88_85a3_08d3_u64, |h, w| (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95));
+    h ^ (h >> 31)
+}
+
 /// Whether a write of the Core's own that outlived its call has finished.
 type Done = Box<dyn FnMut() -> bool + Send>;
 
@@ -103,6 +125,8 @@ type Done = Box<dyn FnMut() -> bool + Send>;
 pub struct Pages {
     pages: BTreeMap<u64, Page>,
     written: BTreeSet<u64>,
+    /// The pages watched by their bytes ([`State::Compared`]).
+    compared: BTreeSet<u64>,
     armed: u64,
     /// Whether this is the process's tracker, whose counts are [`STATS`].
     global: bool,
@@ -133,10 +157,16 @@ impl Pages {
             self.armed -= 1;
         }
         page.state = to;
+        if !matches!(to, State::Compared(_)) {
+            self.compared.remove(&at);
+        }
         match to {
             State::Armed => self.armed += 1,
             State::Written => {
                 self.written.insert(at);
+            }
+            State::Compared(_) => {
+                self.compared.insert(at);
             }
             State::Unarmed => {}
         }
@@ -154,6 +184,7 @@ impl Pages {
             STATS.armed.store(self.armed, Ordering::Relaxed);
             STATS.written.store(self.written.len() as u64, Ordering::Relaxed);
             STATS.watched.store(self.pages.len() as u64, Ordering::Relaxed);
+            STATS.compared.store(self.compared.len() as u64, Ordering::Relaxed);
         }
     }
 
@@ -260,20 +291,29 @@ impl Pages {
     }
 
     /// Arms the page at `at` from what the OS says it is now; one the Core is writing stays
-    /// writable and counts as written.
+    /// writable and counts as written. One the OS won't make read-only is watched by its bytes,
+    /// and counts as written if they changed since it was last so.
     fn arm_page(&mut self, os: &impl Os, at: u64) {
+        let page = self.pages.get_mut(&at).expect("watched");
+        let was = page.state;
         let to = match os.protection(at) {
             None => State::Unarmed,
             Some(now) => {
-                self.pages.get_mut(&at).expect("watched").protection = now;
+                page.protection = now;
                 match read_only(now) {
                     Some(_) if self.held(at) => State::Written,
                     Some(ro) if os.protect(at, ro) => State::Armed,
-                    Some(_) => State::Written,
+                    Some(_) if now & GUARD != 0 => State::Written,
+                    Some(_) => os.digest(at).map_or(State::Written, State::Compared),
                     None => State::Unarmed,
                 }
             }
         };
+        if let (State::Compared(before), State::Compared(after)) = (was, to)
+            && before != after
+        {
+            self.written.insert(at);
+        }
         self.set(at, to);
     }
 
@@ -312,17 +352,34 @@ impl Pages {
         self.publish();
     }
 
-    /// The written pages of `[address, address + len)`, armed again; a page the Core is still
-    /// writing ([`writing`]) waits for the next time.
+    /// The written pages of `[address, address + len)`, armed again, and those watched by their
+    /// bytes whose bytes changed; a page the Core is still writing ([`writing`]) waits for the
+    /// next time.
     pub fn take_written(&mut self, os: &impl Os, address: u64, len: u64) -> Vec<u64> {
         let _scope = owner_scope(Owner::TitleGraphics);
         self.settle();
-        let taken: Vec<u64> =
-            self.written.range(span(address, len)).copied().filter(|&a| !self.held(a) && self.pages[&a].arms > 0).collect();
+        let range = span(address, len);
+        let takes = |a: &u64| !self.held(*a) && self.pages[a].arms > 0;
+        let mut taken: Vec<u64> = self.written.range(range.clone()).copied().filter(takes).collect();
+        let compared: Vec<u64> = self.compared.range(range).copied().filter(takes).collect();
+        let mut digests = BTreeMap::new();
+        for at in compared {
+            let now = os.digest(at);
+            digests.insert(at, now);
+            if now.map(State::Compared) != Some(self.pages[&at].state) && !self.written.contains(&at) {
+                taken.push(at);
+            }
+        }
+        taken.sort_unstable();
         for &at in &taken {
             self.written.remove(&at);
-            if self.pages[&at].state != State::Armed {
-                self.arm_page(os, at);
+            match self.pages[&at].state {
+                State::Armed => {}
+                State::Compared(_) => match digests.get(&at).copied().unwrap_or_else(|| os.digest(at)) {
+                    Some(now) => self.set(at, State::Compared(now)),
+                    None => self.arm_page(os, at),
+                },
+                _ => self.arm_page(os, at),
             }
             self.guard(os, at);
         }
@@ -583,7 +640,7 @@ pub(crate) mod windows_os {
     use std::time::Instant;
 
     use windows::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
-    use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
+    use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS, ReadProcessMemory};
     use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_PROTECTION_FLAGS, VirtualProtect, VirtualQuery};
     use windows::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows::Win32::System::Threading::GetCurrentProcess;
@@ -611,6 +668,17 @@ pub(crate) mod windows_os {
             let mut was = PAGE_PROTECTION_FLAGS::default();
             // SAFETY: changes one committed page of this process's own memory.
             unsafe { VirtualProtect(page as *const c_void, PAGE, PAGE_PROTECTION_FLAGS(protection), &mut was) }.is_ok()
+        }
+
+        /// Copied with `ReadProcessMemory`, which fails where the page can't be read instead of
+        /// faulting: the title can free or protect it without the tracker hearing first.
+        fn digest(&self, page: u64) -> Option<u64> {
+            let mut words = [0_u64; PAGE / 8];
+            let mut read = 0;
+            // SAFETY: copies one page of this process into `words`, which holds a page.
+            unsafe { ReadProcessMemory(GetCurrentProcess(), page as *const c_void, words.as_mut_ptr().cast(), PAGE, Some(&mut read)) }
+                .ok()?;
+            (read == PAGE).then(|| super::digest_of(words.into_iter()))
         }
     }
 
@@ -678,6 +746,103 @@ mod tests {
 
         fn protect(&self, page: u64, protection: u32) -> bool {
             self.0.borrow_mut().get_mut(&page).map(|p| *p = protection).is_some()
+        }
+
+        fn digest(&self, page: u64) -> Option<u64> {
+            self.protection(page).map(|_| 0)
+        }
+    }
+
+    /// Pages the OS refuses to change the protection of, as when the GPU driver holds them open
+    /// as a heap, with one word of contents each.
+    #[derive(Default)]
+    struct Pinned {
+        protections: RefCell<HashMap<u64, u32>>,
+        words: RefCell<HashMap<u64, u64>>,
+    }
+
+    impl Os for Pinned {
+        fn protection(&self, page: u64) -> Option<u32> {
+            self.protections.borrow().get(&page).copied()
+        }
+
+        fn protect(&self, _page: u64, _protection: u32) -> bool {
+            false
+        }
+
+        fn digest(&self, page: u64) -> Option<u64> {
+            self.protection(page)?;
+            Some(digest_of(self.words.borrow().get(&page).copied().into_iter()))
+        }
+    }
+
+    fn pinned(pages: &[(u64, u32)]) -> Pinned {
+        Pinned { protections: RefCell::new(pages.iter().copied().collect()), words: RefCell::default() }
+    }
+
+    #[test]
+    fn a_page_the_os_wont_protect_is_taken_when_its_bytes_change() {
+        let os = pinned(&[(0x1000, RW), (0x2000, RW), (0x3000, RO)]);
+        let mut p = Pages::default();
+        p.arm(&os, 0x1000, 0x3000);
+        assert_eq!(p.take_written(&os, 0, 0x10000), Vec::<u64>::new(), "nothing changed");
+        os.words.borrow_mut().insert(0x2000, 7);
+        assert_eq!(p.take_written(&os, 0, 0x10000), [0x2000]);
+        assert_eq!(p.take_written(&os, 0, 0x10000), Vec::<u64>::new(), "taken once");
+        os.words.borrow_mut().insert(0x2000, 8);
+        os.words.borrow_mut().insert(0x1000, 1);
+        assert_eq!(p.take_written(&os, 0x2000, 0x1000), [0x2000], "only within the range asked");
+        assert_eq!(p.take_written(&os, 0, 0x10000), [0x1000]);
+        assert!(!p.fault(&os, 0x2000), "a write to it never faults");
+    }
+
+    #[test]
+    fn a_compared_page_changed_before_it_is_armed_again_is_still_taken() {
+        let os = pinned(&[(0x1000, RW)]);
+        let mut p = Pages::default();
+        p.arm(&os, 0x1000, 0x1000);
+        os.words.borrow_mut().insert(0x1000, 3);
+        p.protected(&os, 0x1000, 0x1000);
+        assert_eq!(p.take_written(&os, 0, 0x10000), [0x1000], "the title's protection change didn't lose the write");
+        os.words.borrow_mut().insert(0x1000, 4);
+        p.replaced(&os, 0x1000, 0x1000);
+        assert_eq!(p.take_written(&os, 0, 0x10000), [0x1000]);
+        assert_eq!(p.take_written(&os, 0, 0x10000), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn a_compared_page_freed_under_the_tracker_is_taken_without_being_read() {
+        let os = pinned(&[(0x1000, RW), (0x2000, RW)]);
+        let mut p = Pages::default();
+        p.arm(&os, 0x1000, 0x2000);
+        os.protections.borrow_mut().remove(&0x2000);
+        assert_eq!(p.take_written(&os, 0, 0x10000), [0x2000], "its bytes are gone: written");
+        assert_eq!(p.take_written(&os, 0, 0x10000), Vec::<u64>::new(), "and no longer watched by them");
+        os.protections.borrow_mut().insert(0x2000, RW);
+        os.words.borrow_mut().insert(0x2000, 5);
+        p.protected(&os, 0x2000, 0x1000);
+        os.words.borrow_mut().insert(0x2000, 6);
+        assert_eq!(p.take_written(&os, 0, 0x10000), [0x2000], "watched by its bytes again once committed");
+    }
+
+    #[test]
+    fn a_guard_page_the_os_wont_protect_counts_as_written_every_time() {
+        let os = pinned(&[(0x1000, RW | GUARD)]);
+        let mut p = Pages::default();
+        p.arm(&os, 0x1000, 0x1000);
+        assert_eq!(p.take_written(&os, 0, 0x10000), [0x1000], "its bytes can't be read without firing it");
+        assert_eq!(p.take_written(&os, 0, 0x10000), [0x1000]);
+    }
+
+    #[test]
+    fn a_change_to_any_one_word_changes_a_pages_digest() {
+        let page = vec![0_u64; 512];
+        let base = digest_of(page.iter().copied());
+        for i in 0..page.len() {
+            for bit in [0, 31, 63] {
+                let changed = digest_of(page.iter().enumerate().map(|(j, &w)| if j == i { w ^ (1 << bit) } else { w }));
+                assert_ne!(changed, base, "word {i}, bit {bit}");
+            }
         }
     }
 

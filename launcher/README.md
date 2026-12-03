@@ -127,7 +127,7 @@ A release is packaged by `scripts/package_release.py` from `.github/workflows/re
 The runners the launcher offers are listed in [`runners/catalog.json`](../runners/catalog.json) on
 `main`, against the schema [`runners/catalog.schema.json`](../runners/catalog.schema.json)
 (`schemaVersion` 1). Each entry carries everything the launcher needs: id, name, where it comes from
-(`repo`, `forge`), how it installs (`install`: `release` or `source`), the pin (`releaseTag`,
+(`repo`, `forge`, and `mirrors`, below), how it installs (`install`: `release` or `source`), the pin (`releaseTag`,
 `assetName`, `assetSha256`, `assetUrl`, `fileSha256`, or `commit` and `tree`), the build, the launch
 arguments and environment (`"NAME=value"`, in order), the card's switches and per-game settings, the
 pre-cache steps, and how a run stops and embeds. `comments` holds notes for maintainers; the launcher
@@ -137,8 +137,14 @@ How the launcher gets it (`src/core/RunnerCatalog.cpp`):
 
 - At start (while Settings → Updates checks automatically) and on **Refresh list** on the Runners
   page, it fetches the file from
-  `https://raw.githubusercontent.com/zortos293/XSEmu/main/runners/catalog.json`. A usable answer
-  becomes the list at once and is saved as `<launcher data>\runner-catalog.json`.
+  `https://raw.githubusercontent.com/zortos293/XSEmu/main/runners/catalog.json`, and when that
+  fails (a network error, a timeout, any HTTP error, a document it will not use) through GitHub's
+  API, `https://api.github.com/repos/zortos293/XSEmu/contents/runners/catalog.json?ref=main`, which
+  answers from another host. A usable answer becomes the list at once and is saved as
+  `<launcher data>\runner-catalog.json`; the Runners page says when the list came from the second
+  address. When both fail, the saved or built-in copy below stays in use. The list has no mirror
+  outside GitHub on purpose: it holds every pin, so a copy someone else runs could name any download
+  with its own SHA-256.
 - A start reads that saved copy, unless it was saved under another launcher's built-in list (the
   launcher was updated since; `runner-catalog.json.builtin` records which). Without one, or when it
   cannot be read, it uses the copy built into the launcher: the same file, embedded at build time
@@ -152,8 +158,22 @@ How the launcher gets it (`src/core/RunnerCatalog.cpp`):
   for a runner (`configFile`, `cacheDir`, a made `configPaths` folder) inside `{runnerDir}/` or
   `{installDir}/`. A game that is running keeps the runner entry it started with. The download is checked against its SHA-256 before it is unpacked, as before.
 - Only https is fetched, redirects included, and a fetch has 15 seconds in all. For testing a catalog before it lands, the settings file's
-  `runners/catalogUrl` (`AppSettings::runnerCatalogUrl`) names another address; no page sets it, and it
-  must be https too, or plain http to this PC.
+  `runners/catalogUrl` (`AppSettings::runnerCatalogUrls`) names one other address, used alone; no page
+  sets it, and it must be https too, or plain http to this PC.
+
+**Mirrors.** A runner's `mirrors` lists other homes of the same repository, in the order they are
+tried: a copy kept in sync elsewhere, such as the runner's copy on [git.gtahub.st](https://gtahub.st),
+which mirrors the public projects in this field. Each is a `forge` (absent: GitHub) and `repo`, with an
+`assetUrl` when it serves the asset somewhere other than its release download URL. When the runner's
+own forge fails (a network error, a timeout, any HTTP error such as 404, 451 or a 5xx), the launcher
+tries each mirror in turn for the release download, the source clone (after `remotes`), the update
+check and the version list. A download from a mirror is held to the same `assetSha256` and `fileSha256`,
+and a clone to the same `commit` and `tree`, so a mirror can never serve other bytes for a pin. A
+mirror never sets a pin: an update or version a mirror lists is offered as unverified, whatever digest
+it publishes, and is downloaded only from that mirror; commit updates come only from the runner's own
+home, since a copy may lag behind the pin. The install record (`runner.json`, `source`) names who
+served the copy, and a card whose copy came from a mirror says which one. List a mirror only after checking that it serves the pin; launchers from before this
+field ignore it.
 
 **Adding or changing a runner** is a pull request against `runners/catalog.json` on `main`. Never remove or rename an id: a launcher that drops a runner from its list loses the card that uninstalls it. Retire a runner with `replacedBy` instead. Once it
 merges, every launcher picks it up at its next start or Refresh, without a launcher release. The
@@ -165,8 +185,9 @@ Never rename an `id`: settings, install folders and each game's **Runs with** ch
 
 The pins move by themselves: `.github/workflows/pin-runners.yml` runs `scripts/pin_runners.py` daily,
 which moves a release runner's `releaseTag`, `assetName`, `assetSha256` and `fileSha256` to the
-newest release its repository publishes with a digest, and merges the change only when nothing else
-in the file moved. A source build's commit moves by hand.
+newest release its repository publishes with a digest (asking the runner's mirrors in order when its
+own forge refuses, under the same rules), and merges the change only when nothing else in the file
+moved. A source build's commit moves by hand.
 
 ## Screenshot lever
 

@@ -163,10 +163,11 @@ public:
     // Where runners are kept (empty: %LOCALAPPDATA%\XSEmu\runners; XSEMU_RUNNERS_DIR wins over it).
     QString runnersFolder() const;
     void setRunnersFolder(const QString& dir);
-    // Where the runner list is fetched from: RunnerCatalog::defaultUrl() (runners/catalog.json on this
-    // repository's main) unless the settings file names another, for testing a catalog before it lands.
-    // No page sets it. RunnerCatalog::urlProblem still applies: https, or http to this PC.
-    QUrl runnerCatalogUrl() const;
+    // Where the runner list is fetched from, in order: RunnerCatalog::defaultUrls() (runners/catalog.json
+    // on this repository's main, then its mirror) unless the settings file names one address, for
+    // testing a catalog before it lands. No page sets it. RunnerCatalog::urlProblem still applies:
+    // https, or http to this PC.
+    QList<QUrl> runnerCatalogUrls() const;
     void setRunnerCatalogUrl(const QString& url);
     // Runners moved somewhere else: id -> the folder that holds <id>. An empty folder clears it.
     QHash<QString, QString> runnerLocations() const;

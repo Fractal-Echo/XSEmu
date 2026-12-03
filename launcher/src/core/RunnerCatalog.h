@@ -38,6 +38,7 @@ struct CatalogState {
     QDateTime at;        // when the cache or the fetch was written; invalid for the built-in copy
     QStringList skipped; // entries of that document left out, with why
     QString problem;     // a saved copy that could not be used at start, and why; empty: none
+    QString from;        // the host a fetched list came from when the first address failed; empty: the first
 };
 }
 
@@ -64,8 +65,9 @@ struct RunnerCatalog {
     // Write a fetched document as the saved copy, with the built-in list it was saved under; false
     // when it could not be written whole.
     static bool save(const QByteArray& document);
-    // raw.githubusercontent.com's copy of runners/catalog.json on main
-    static QUrl defaultUrl();
+    // Where runners/catalog.json on main is fetched from, in order: raw.githubusercontent.com, then the
+    // copy of this repository on git.gtahub.st, which is kept in sync with it
+    static QList<QUrl> defaultUrls();
     // Why the launcher will not fetch a catalog from this URL (empty when it will): https only, or plain
     // http to this PC itself, which is how the tests serve one. Every redirect is held to it too.
     static QString urlProblem(const QUrl& url);
@@ -82,19 +84,22 @@ QStringList useCatalog(const RunnerCatalog& catalog, RunnerCatalog::Source sourc
 
 }
 
-// One fetch of the catalog at a time. A usable answer is written to the cache and made the list in use
-// (Runners::useCatalog) before finished(true, ids) says which runners to show again; anything else
-// keeps the list as it is and leaves the reason in error(), something to say quietly.
+// One fetch of the catalog at a time, from the first of its addresses that answers with a usable list:
+// an address that fails (a network error, a timeout, any HTTP error, a document it will not use) hands
+// the fetch to the next. A usable answer is written to the cache and made the list in use
+// (Runners::useCatalog) before finished(true, ids) says which runners to show again; when every address
+// failed, the list stays as it is and error() names each one's reason, something to say quietly.
 class RunnerCatalogFetch : public QObject {
     Q_OBJECT
 public:
     explicit RunnerCatalogFetch(QObject* parent = nullptr);
-    // False when a fetch is running, or the URL is refused (error() says why, and finished follows).
-    bool fetch(const QUrl& url);
+    // False when a fetch is running, or every address is refused (error() says why, and finished follows).
+    bool fetch(const QList<QUrl>& urls);
     bool fetching() const { return m_reply != nullptr; }
     QString error() const { return m_error; } // the last fetch's problem; empty after a clean one
-    // The last fetch got a document it would not use (not JSON, a schemaVersion it does not read): a
-    // problem with the list itself, worth showing, where a network failure is only said quietly.
+    // The last fetch got a document it would not use (not JSON, a schemaVersion it does not read) from
+    // one of its addresses and a usable one from none: a problem with the list itself, worth showing,
+    // where a network failure is only said quietly.
     bool rejected() const { return m_rejected; }
 
 signals:
@@ -102,11 +107,17 @@ signals:
     void finished(bool ok, const QStringList& changedIds);
 
 private:
+    // Start the next address that is not refused; false, with finished(false), when none is left.
+    bool tryNext();
     void answer();
-    void fail(const QString& why, bool rejected = false);
+    void refuse(const QString& why, bool rejected = false); // this address failed: the next one is tried
 
     QNetworkAccessManager* m_net = nullptr;
     QTimer* m_deadline = nullptr;
+    QList<QUrl> m_urls;
+    int m_index = -1;      // the address being asked
+    QStringList m_refused; // each failed address's reason, in order
+    bool m_anyRejected = false;
     QString m_abortReason; // why this side cut the fetch short
     QNetworkReply* m_reply = nullptr;
     QString m_error;

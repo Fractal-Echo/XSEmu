@@ -96,11 +96,11 @@ RunnerInstall::RunnerInstall(const RunnerSpec& spec, QObject* parent)
                                     fail(QStringLiteral("Could not clear the staging folder for %1.").arg(m_spec.name));
                                     return;
                                 }
-                                download(m_spec.downloadUrl(), QDir(staging).filePath(m_spec.assetName), m_spec.assetSha256);
+                                downloadPinned(QDir(staging).filePath(m_spec.assetName));
                             }};
         } else {
             const QString archive = QDir(m_dir).filePath(QStringLiteral("download/") + spec.assetName);
-            m_steps << Step{QStringLiteral("Downloading"), [this, archive] { download(m_spec.downloadUrl(), archive, m_spec.assetSha256); }};
+            m_steps << Step{QStringLiteral("Downloading"), [this, archive] { downloadPinned(archive); }};
             m_steps << Step{QStringLiteral("Unpacking"), [this, archive, staging] {
                                 QDir(staging).removeRecursively();
                                 QDir().mkpath(staging);
@@ -132,7 +132,7 @@ RunnerInstall::RunnerInstall(const RunnerSpec& spec, QObject* parent)
                 // download() deletes an archive whose SHA-256 is not the pin and stops the install, so
                 // nothing is unpacked or built from it; the source is unpacked afresh for every build
                 const QString archive = QDir(m_dir).filePath(QStringLiteral("download/") + spec.assetName);
-                m_steps << Step{QStringLiteral("Fetching the source"), [this, archive] { download(m_spec.downloadUrl(), archive, m_spec.assetSha256); }};
+                m_steps << Step{QStringLiteral("Fetching the source"), [this, archive] { downloadPinned(archive); }};
                 m_steps << Step{QStringLiteral("Unpacking"), [this, archive, src] {
                                     if (!QDir(src).removeRecursively() || !QDir().mkpath(src)) {
                                         fail(QStringLiteral("Could not clear the source folder for %1.").arg(m_spec.name));
@@ -338,6 +338,8 @@ void RunnerInstall::download(const QString& url, const QString& to, const QStrin
     QNetworkRequest req{QUrl(url)};
     req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("XSEmuLauncher"));
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    // a home that stops sending (a blocked host drops the packets) fails, so the next home is asked
+    req.setTransferTimeout(30000);
     m_reply = m_net->get(req);
     // the reply the callbacks below belong to: m_reply may be cleared (finished) or replaced before a
     // queued readyRead arrives, and the file is closed by then
@@ -369,6 +371,7 @@ void RunnerInstall::download(const QString& url, const QString& to, const QStrin
             next();
     };
     const auto failed = [this, then](const QString& why) {
+        m_downloadError = why;
         if (then) {
             log(why);
             then(false);
@@ -384,7 +387,11 @@ void RunnerInstall::download(const QString& url, const QString& to, const QStrin
         if (reply->error() != QNetworkReply::NoError) {
             m_file.close();
             const QString why = reply->errorString();
-            if (attempt + 1 < kDownloadAttempts) {
+            // a server that answered "not here" (404, 451, 403) says the same the next time: only a
+            // dropped connection, a timeout, a 5xx, 408 or 429 is worth another attempt
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const bool refused = status >= 400 && status < 500 && status != 408 && status != 429;
+            if (attempt + 1 < kDownloadAttempts && !refused) {
                 log(QStringLiteral("The download from %1 failed (%2); trying again").arg(url, why));
                 QTimer::singleShot(1000 * (attempt + 1), this, [this, url, to, sha256, attempt, keepExisting, then] {
                     if (!m_cancelled && !m_done)
@@ -429,6 +436,28 @@ void RunnerInstall::download(const QString& url, const QString& to, const QStrin
     });
 }
 
+void RunnerInstall::downloadPinned(const QString& to, int home, QStringList refused)
+{
+    const QStringList urls = m_spec.downloadUrls();
+    if (home >= urls.size()) {
+        fail(refused.size() == 1 ? refused.first()
+                                 : QStringLiteral("No source gave %1 %2: %3").arg(m_spec.name, m_spec.pinnedVersion(), refused.join(QStringLiteral("; "))));
+        return;
+    }
+    const QString url = urls.at(home);
+    if (home > 0)
+        log(QStringLiteral("Trying the next source of %1: %2").arg(m_spec.name, m_spec.labelFor(url)));
+    m_downloadError.clear();
+    download(url, to, m_spec.assetSha256, 0, false, [this, to, home, refused, url](bool ok) {
+        if (ok) {
+            m_source = m_spec.labelFor(url);
+            next();
+            return;
+        }
+        downloadPinned(to, home + 1, refused + QStringList{m_downloadError});
+    });
+}
+
 // git fetch --depth 1 <remote> <pin>; a host that refuses a commit it does not advertise gets its HEAD
 // fetched instead. Either way FETCH_HEAD must be the pinned commit with the pinned tree, else the
 // next remote is tried.
@@ -445,6 +474,7 @@ void RunnerInstall::fetchFrom(const QString& src, int remote, QStringList refuse
     const auto check = [this, src, remote, refused, url] {
         const QString why = pinMismatch(src, QStringLiteral("FETCH_HEAD"));
         if (why.isEmpty()) {
+            m_source = m_spec.labelFor(url);
             next();
             return;
         }
@@ -851,6 +881,8 @@ void RunnerInstall::finishInstall(const QString& stagingDir)
                        {QStringLiteral("version"), m_spec.pinnedVersion()},
                        {QStringLiteral("executable"), executable},
                        {QStringLiteral("installedAt"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate)}};
+    if (!m_source.isEmpty())
+        record.insert(QStringLiteral("source"), m_source);
     if (!previous.value(QLatin1String("version")).toString().isEmpty()) {
         record.insert(QStringLiteral("previousVersion"), previous.value(QLatin1String("version")));
         record.insert(QStringLiteral("previousExecutable"), previous.value(QLatin1String("executable")).toString(m_spec.executable));

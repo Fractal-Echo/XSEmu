@@ -296,6 +296,25 @@ QString readRunner(const QJsonObject& o, RunnerSpec* out)
         if (!isHttps(remote))
             r.failField(QStringLiteral("remotes"), QStringLiteral("holds %1, which is not an https URL").arg(remote));
     }
+    for (const QJsonValue& v : r.array("mirrors")) {
+        if (!v.isObject()) {
+            r.failField(QStringLiteral("mirrors"), QStringLiteral("is not a list of objects"));
+            break;
+        }
+        Reader m(v.toObject(), QStringLiteral("mirrors[]."));
+        RunnerSpec::Mirror mirror;
+        mirror.forge = m.str("forge");
+        if (!mirror.forge.isEmpty() && !isHttps(mirror.forge))
+            m.failField(QStringLiteral("forge"), QStringLiteral("is not an https URL"));
+        mirror.repo = m.str("repo", kRepo, QStringLiteral("is not owner/name"));
+        mirror.assetUrl = m.str("assetUrl");
+        if (!mirror.assetUrl.isEmpty() && !isHttps(QString(mirror.assetUrl).replace(QLatin1String("{tag}"), QStringLiteral("t"))))
+            m.failField(QStringLiteral("assetUrl"), QStringLiteral("is not an https URL"));
+        if (m.problem().isEmpty() && mirror.repo.isEmpty() && (!mirror.forge.isEmpty() || mirror.assetUrl.isEmpty()))
+            m.fail(QStringLiteral("a mirror needs a repo, or an assetUrl alone"));
+        r.fail(m.problem());
+        s.mirrors << mirror;
+    }
     s.toolchains = r.list("toolchains");
     for (const QString& tool : std::as_const(s.toolchains)) {
         if (!kToolchains.contains(tool))
@@ -483,7 +502,8 @@ RunnerSpec protocolCore()
 //   "launchArgs": [...], "precache": [{"args": [...], "parser": "...", "check": true, "closeStdin": true}],
 //   "cacheDir": "..."}, "victory-dexnom": {"commit": "...", "repo": "file:///...", "buildSteps": [[...]],
 //   "artifacts": {"built": "in-bin"}}}
-// A "repo" is on GitHub unless the entry names its "forge" too.
+// A "repo" is on GitHub unless the entry names its "forge" too. A re-pinned runner keeps none of the
+// curated mirrors; "mirrors": [{"forge": "...", "repo": "...", "url": "file:///..."}] names its own.
 // {"keep": true} keeps the curated pin and only lifts the Windows-only limit.
 void applyFeed(QList<RunnerSpec>& list)
 {
@@ -518,6 +538,13 @@ void applyFeed(QList<RunnerSpec>& list)
         }
         if (o.value(QLatin1String("keep")).toBool())
             continue; // the curated pin as it is, on any OS: a stand-in program plays the runner
+        // the curated mirrors serve the curated pin, not this one: only the feed's own are tried
+        r.mirrors.clear();
+        for (const QJsonValue& m : o.value(QLatin1String("mirrors")).toArray()) {
+            const QJsonObject mirror = m.toObject();
+            r.mirrors << RunnerSpec::Mirror{mirror.value(QLatin1String("forge")).toString(), mirror.value(QLatin1String("repo")).toString(),
+                                            mirror.value(QLatin1String("url")).toString()};
+        }
         if (o.contains(QLatin1String("commit"))) {
             r.install = RunnerSpec::Install::BuildFromSource;
             r.commit = o.value(QLatin1String("commit")).toString();
@@ -729,7 +756,11 @@ RunnerCatalog RunnerCatalog::atStart(Runners::CatalogState* state, QByteArray* d
 
 QString RunnerCatalog::cachePath() { return QDir(Paths::launcherDataDir()).filePath(QStringLiteral("runner-catalog.json")); }
 
-QUrl RunnerCatalog::defaultUrl() { return QUrl(QStringLiteral("https://raw.githubusercontent.com/zortos293/XSEmu/main/runners/catalog.json")); }
+QList<QUrl> RunnerCatalog::defaultUrls()
+{
+    return {QUrl(QStringLiteral("https://raw.githubusercontent.com/zortos293/XSEmu/main/runners/catalog.json")),
+            QUrl(QStringLiteral("https://api.github.com/repos/zortos293/XSEmu/contents/runners/catalog.json?ref=main"))};
+}
 
 QString RunnerCatalog::urlProblem(const QUrl& url)
 {
@@ -767,6 +798,7 @@ QStringList useCatalog(const RunnerCatalog& catalog, RunnerCatalog::Source sourc
     st.state.at = at;
     st.state.skipped = catalog.skipped;
     st.state.problem.clear();
+    st.state.from.clear();
     for (const RunnerSpec& r : st.lists.back())
         changed << r.id;
     for (const RunnerSpec& r : next) {
@@ -795,21 +827,53 @@ RunnerCatalogFetch::RunnerCatalogFetch(QObject* parent)
     });
 }
 
-bool RunnerCatalogFetch::fetch(const QUrl& url)
+bool RunnerCatalogFetch::fetch(const QList<QUrl>& urls)
 {
     if (m_reply)
         return false;
-    if (const QString why = RunnerCatalog::urlProblem(url); !why.isEmpty()) {
-        fail(why);
+    m_urls = urls;
+    m_index = -1;
+    m_refused.clear();
+    m_anyRejected = false;
+    m_error.clear();
+    m_rejected = false;
+    m_deadline->start(); // one deadline for every address in turn
+    if (!tryNext())
+        return false;
+    emit started();
+    return true;
+}
+
+bool RunnerCatalogFetch::tryNext()
+{
+    QUrl url;
+    if (m_index >= 0 && !m_deadline->isActive()) {
+        m_refused << QStringLiteral("No time was left to ask the next address.");
+        m_index = int(m_urls.size());
+    }
+    while (++m_index < m_urls.size()) {
+        const QString why = RunnerCatalog::urlProblem(m_urls.at(m_index));
+        if (why.isEmpty()) {
+            url = m_urls.at(m_index);
+            break;
+        }
+        m_refused << why;
+    }
+    if (url.isEmpty()) {
+        m_deadline->stop();
+        m_error = m_refused.isEmpty() ? QStringLiteral("There is no address to fetch the runner list from.") : m_refused.join(QStringLiteral("; "));
+        m_rejected = m_anyRejected;
+        emit finished(false, {});
         return false;
     }
     QNetworkRequest request(url);
     request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("XSEmuLauncher/%1").arg(QStringLiteral(XSEMU_VERSION)));
+    // GitHub's API sends the file itself, not its description, when asked for raw
+    if (url.host() == QLatin1String("api.github.com"))
+        request.setRawHeader("Accept", "application/vnd.github.raw");
     // every hop is held to the same rule as the address itself
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::UserVerifiedRedirectPolicy);
     request.setTransferTimeout(kTimeoutMs);
-    m_error.clear();
-    m_rejected = false;
     m_abortReason.clear();
     m_reply = m_net->get(request);
     QNetworkReply* reply = m_reply;
@@ -835,45 +899,43 @@ bool RunnerCatalogFetch::fetch(const QUrl& url)
         }
     });
     connect(reply, &QNetworkReply::finished, this, &RunnerCatalogFetch::answer);
-    m_deadline->start();
-    emit started();
     return true;
 }
 
-void RunnerCatalogFetch::fail(const QString& why, bool rejected)
+void RunnerCatalogFetch::refuse(const QString& why, bool rejected)
 {
-    m_error = why;
-    m_rejected = rejected;
-    emit finished(false, {});
+    m_refused << why;
+    m_anyRejected = m_anyRejected || rejected;
+    tryNext();
 }
 
 void RunnerCatalogFetch::answer()
 {
     QNetworkReply* reply = std::exchange(m_reply, nullptr);
     reply->deleteLater();
-    m_deadline->stop();
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QString host = reply->url().host();
     if (!m_abortReason.isEmpty()) {
-        fail(m_abortReason);
+        refuse(m_abortReason);
         return;
     }
     const QByteArray body = reply->isOpen() ? reply->read(kMaxBytes + 1) : QByteArray();
     if (body.size() > kMaxBytes) {
-        fail(QStringLiteral("%1 sent more than a runner list").arg(host));
+        refuse(QStringLiteral("%1 sent more than a runner list").arg(host));
         return;
     }
     if (reply->error() != QNetworkReply::NoError || status < 200 || status >= 300) {
-        fail(status >= 300 ? QStringLiteral("%1 answered %2").arg(host).arg(status) : reply->errorString());
+        refuse(status >= 300 ? QStringLiteral("%1 answered %2").arg(host).arg(status) : reply->errorString());
         return;
     }
     const RunnerCatalog catalog = RunnerCatalog::parse(body);
     if (!catalog.usable()) {
-        fail(QStringLiteral("The runner list from %1 was not used: %2.").arg(host, catalog.error), true);
+        refuse(QStringLiteral("The runner list from %1 was not used: %2.").arg(host, catalog.error), true);
         return;
     }
     // The cache is what the next start uses before it can fetch: write it before using the list, and
     // whole or not at all.
+    m_deadline->stop();
     const bool saved = RunnerCatalog::save(body);
     const QByteArray digest = digestOf(body);
     Store& st = store();
@@ -886,7 +948,9 @@ void RunnerCatalogFetch::answer()
         st.state.at = QDateTime::currentDateTimeUtc();
         st.state.problem.clear();
     }
+    st.state.from = m_index > 0 ? host : QString();
     m_rejected = false;
+    m_error.clear();
     if (!saved)
         m_error = QStringLiteral("The runner list was fetched but could not be saved for the next start.");
     emit finished(true, changed);

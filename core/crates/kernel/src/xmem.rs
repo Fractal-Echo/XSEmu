@@ -420,7 +420,9 @@ extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u3
     if let Some((base, len, page)) = placeholder {
         if free_type & MEM_RELEASE.0 != 0 && address as u64 == base && size == 0 {
             reservations().remove(&base);
-            return i32::from(physical::release(base, len));
+            let freed = physical::release(base, len);
+            xsemu_memory::released();
+            return i32::from(freed);
         }
         if free_type & MEM_DECOMMIT.0 != 0 {
             // Whole pages, as a decommit takes them, and within this reservation only.
@@ -442,6 +444,9 @@ extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u3
     let freed = unsafe { VirtualFree(address, size, VIRTUAL_FREE_TYPE(free_type)) }.is_ok();
     if freed {
         follow_free(address as u64, size as u64, free_type);
+        if free_type & MEM_RELEASE.0 != 0 {
+            xsemu_memory::released();
+        }
     }
     let held = holding(&reservations(), address as u64);
     if let (true, Some(base)) = (freed, held) {
@@ -884,7 +889,7 @@ extern "system" fn xmem_free_physical_pages(count: usize, pages: *const u64) -> 
 
 /// `XMemMapPhysicalPages`: maps `count` entries of `pages` from `address` on: a page each in a
 /// 64 KiB-page reservation, a 2 MiB cluster each (by its first page) in a 2 MiB-page one. With no
-/// pages, unmaps the range.
+/// pages, unmaps the range; a zero entry unmaps its page.
 extern "system" fn xmem_map_physical_pages(address: *mut c_void, count: usize, pages: *const u64) -> *mut c_void {
     let at = address as u64;
     let Some((size, protect)) = mappable(at, 1) else { return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut()) };
@@ -895,8 +900,9 @@ extern "system" fn xmem_map_physical_pages(address: *mut c_void, count: usize, p
     }
     let (host, cache) = mapping(protect);
     for i in 0..count {
-        // SAFETY: the title's array of `count` page numbers, when it passed one.
-        let frame = (!pages.is_null()).then(|| unsafe { pages.add(i).read() });
+        // SAFETY: the title's array of `count` page numbers, when it passed one; a zero entry
+        // unmaps its page, as no array unmaps them all.
+        let frame = (!pages.is_null()).then(|| unsafe { pages.add(i).read() }).filter(|&f| f != 0);
         let page = match frame.map(page_of) {
             Some(None) => return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut()),
             page => page.flatten(),
@@ -986,6 +992,19 @@ mod tests {
             as u64;
         assert!(low != 0 && low + 0x1_0000 <= 1 << 32, "below 4 GB: {low:#x}");
         assert_eq!(virtual_free(low as *mut c_void, 0, MEM_RELEASE.0), 1);
+    }
+
+    /// A release is counted, so caches of which allocation holds an address know to ask again; a
+    /// decommit isn't one.
+    #[test]
+    fn a_release_is_counted_and_a_decommit_is_not() {
+        let at = title_virtual_alloc(std::ptr::null_mut(), 0x2_0000, MEM_RESERVE.0 | MEM_COMMIT.0, RW);
+        assert!(!at.is_null());
+        let before = xsemu_memory::releases();
+        assert_eq!(virtual_free(at, 0x1_0000, MEM_DECOMMIT.0), 1);
+        assert_eq!(xsemu_memory::releases(), before, "a decommit");
+        assert_eq!(virtual_free(at, 0, MEM_RELEASE.0), 1);
+        assert!(xsemu_memory::releases() > before, "a release");
     }
 
     #[test]
@@ -1347,6 +1366,22 @@ mod tests {
         assert_eq!(virtual_free(a as *mut c_void, 0, MEM_RELEASE.0), 1);
         assert_eq!(virtual_free(wc as *mut c_void, 0, MEM_RELEASE.0), 1);
         assert_eq!(query(a).state, MEM_FREE);
+    }
+
+    #[test]
+    fn a_zero_page_number_unmaps_its_page() {
+        let mut count = 2usize;
+        let mut pages = [0u64; 2];
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, pages.as_mut_ptr()), 1);
+        let a = mappable(0x10_0000, MEM_64K_PAGES, RW | GPU_RW);
+        assert_eq!(xmem_map_physical_pages(a as *mut c_void, 2, pages.as_ptr()) as u64, a);
+        let some = [pages[0], 0];
+        assert_eq!(xmem_map_physical_pages(a as *mut c_void, 2, some.as_ptr()) as u64, a, "a zero entry isn't a page");
+        assert_eq!(query(a).state & MEM_COMMIT.0, MEM_COMMIT.0, "the page named stays mapped");
+        assert_eq!(query(a + 0x1_0000).state & MEM_COMMIT.0, 0, "the zero entry's is unmapped");
+        assert_eq!(xmem_map_physical_pages((a + 0x1_0000) as *mut c_void, 1, &0) as u64, a + 0x1_0000, "and unmapping it again is fine");
+        assert_eq!(xmem_free_physical_pages(2, pages.as_ptr()), 1);
+        assert_eq!(virtual_free(a as *mut c_void, 0, MEM_RELEASE.0), 1);
     }
 
     #[test]

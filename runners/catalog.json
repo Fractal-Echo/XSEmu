@@ -323,9 +323,11 @@
         "kept by `play` from its surroundings, so a launcher-wide one would point it elsewhere",
         "A switch's runner-default side passes nothing, so its F1 menu's own choice rules until the switch is turned to the other side: the menu saves only rows changed in a run, and a \\`--set\\` passed at every start would undo such a change at the next one.",
         "its F1 menu's Display, Lighting and Controls rows (crates/victory-gpu/src/host/menu.rs, ITEMS), with its defaults",
-        "`victory preload` prints what Darner's does (the same translate.rs and warm.rs lines)"
+        "`victory preload` prints what Darner's does (the same translate.rs and warm.rs lines)",
+        "mirrors: the copy on git.gtahub.st serves the pinned zip with the same SHA-256 (checked 2026-12-03)"
       ],
       "repo": "SandBar-developer/VIctory-SandBar",
+      "mirrors": [{"forge": "https://git.gtahub.st", "repo": "github/SandBar-developer--VIctory-SandBar"}],
       "summary": "VIctory-NVIDIA continued, with DLSS, frame generation and the title's memory placed in the card's memory over resizable BAR.",
       "badge": "NVIDIA RTX · resizable BAR",
       "licence": "GPL-3.0-or-later",
@@ -517,18 +519,23 @@
       "id": "darner",
       "name": "Darner",
       "comments": [
-        "Darner: VIctory-NVIDIA under its new name, from the same author, on Codeberg since the GitHub repository went under a DMCA block (HTTP 451, 2026-12-01). The same program renamed: darner.exe, DARNER_* switches (VICTORY_* ones still read), its home in DARNER_HOME. With no `repo` nothing asks a forge for a newer release and the daily pin job leaves it alone: a release is vetted, then pinned here by hand.",
-        "Codeberg's TrustNo1-Coder/Darner is gone (HTTP 404) and the CodeFloe home its last release names shows no repository: the copy on git.gtahub.st, where the VIctory forks' copies are too, carries the same releases, darner.exe of the pin included (same SHA-256). With a repository the update check offers a newer release from it, marked Unverified (Gitea publishes no digest, and these releases carry no checksum file), and pin_runners.py names it but leaves the pin to a person.",
+        "Darner: VIctory-NVIDIA under its new name, from the same author, since the GitHub repository went under a DMCA block (HTTP 451, 2026-12-01). The same program renamed: darner.exe, DARNER_* switches (VICTORY_* ones still read), its home in DARNER_HOME.",
+        "Codeberg's TrustNo1-Coder/Darner and the CodeFloe home after it are gone (HTTP 404). Its author's repository is now git.gtahub.st/TrustNo1/Darner (its README, 2026-12-03), which has no releases yet: the pinned release comes from the mirrors below until it does. An update a mirror lists is marked Unverified, and pin_runners.py leaves a pin a mirror answered for to a person.",
         "`--set` wins over what its F1 menu saved: MFG Unlocker (someone else's DLL, which it would download and load into the game) stays off, and so does the switch that forces it on RTX 40",
         "DARNER_HOME keeps everything it writes in its own runner folder. Without it, its first start moves %LOCALAPPDATA%\\victory (where other VIctory builds keep their files) to %LOCALAPPDATA%\\darner.",
         "it reads a VICTORY_X it was started with as DARNER_X, so the old names are kept out too",
         "its F1 menu's Display, Lighting and Controls rows (crates/darner-gpu/src/host/menu.rs, ITEMS), with its defaults; at a switch's default nothing is passed, so what the F1 menu saved applies",
         "preload: every shader of the title translated, then every pipeline earlier runs created, then what loading needs stored in the pipeline library; stopped, the next one goes on from there",
-        "VIctory-NVIDIA's F1 choices (resolution, DLSS, frame generation, controls...) under their new names"
+        "VIctory-NVIDIA's F1 choices (resolution, DLSS, frame generation, controls...) under their new names",
+        "mirrors, tried in this order when the author's repository fails: the git.gtahub.st copy of its Codeberg home (gone, HTTP 404), which serves darner.exe of the pin with the same SHA-256, then tyr0nsur/Darner, an unofficial GitHub copy synced hourly whose release of the pin hashes the same (checked 2026-12-03). The git.gtahub.st copy of its CodeFloe home is not listed: its release of the pin has no darner.exe."
       ],
       "author": "TrustNo1-Coder",
       "forge": "https://git.gtahub.st",
-      "repo": "github/codeberg.org--TrustNo1-Coder--Darner",
+      "repo": "TrustNo1/Darner",
+      "mirrors": [
+        {"forge": "https://git.gtahub.st", "repo": "github/codeberg.org--TrustNo1-Coder--Darner"},
+        {"repo": "tyr0nsur/Darner"}
+      ],
       "summary": "VIctory-NVIDIA under its new name, for NVIDIA RTX, with DLSS and optional frame generation.",
       "badge": "NVIDIA RTX",
       "licence": "GPL-3.0",
@@ -757,11 +764,12 @@
       "id": "victory-nvidia",
       "name": "VIctory-NVIDIA",
       "comments": [
-        "VIctory-NVIDIA's GitHub repository answers HTTP 451 since 2026-12-01, so its release can no longer be downloaded: Darner takes its place. A copy already installed keeps running.",
+        "VIctory-NVIDIA's GitHub repository answers HTTP 451 since 2026-12-01, so its release can no longer be downloaded: Darner takes its place. Its home here is the copy on git.gtahub.st, which kept its history but not this release's victory.exe (HTTP 404, 2026-12-03). A copy already installed keeps running.",
         "The prebuilt executable asks Windows for the Agility SDK from D3D12 beside it. Provision that folder during install/update as well as at Play, so a warm-up never starts on Windows 10's shader-model-6.5 inbox runtime.",
         "`victory play` clears every other VICTORY_* variable it was started with, so a switch has to be an argument. Its F1 menu saves VICTORY_MENU_* choices to victory-settings.txt and reads them over its own --fps/--dlss/--framegen flags, so only what wins over that file is offered here: `--set` is applied after the saved choices (play.rs, settings()). DLSS and frame generation stay in its F1 menu, which is where the file those two live in is written."
       ],
-      "repo": "trustno1-coder/VIctory-NVIDIA",
+      "forge": "https://git.gtahub.st",
+      "repo": "github/trustno1-coder--VIctory-NVIDIA",
       "summary": "VIctory fork for NVIDIA RTX, with DLSS and optional frame generation. Replaced by Darner.",
       "badge": "NVIDIA RTX",
       "licence": "GPL-3.0",
@@ -822,9 +830,11 @@
       "name": "Kelvaroq",
       "comments": [
         "stellarr-studio/kelvaroq v0.2.0 (0a3c30d): vendor-neutral and capability-probed, measured on an RTX 5080. Its keyboard input needs its own top-level window in the foreground and its swap chain binds to the first visible top-level window, so it is never reparented: it keeps its own window.",
-        "the engine runs on its own limits: Kelvaroq.exe's Automatic profile (src/launcher/Hardware.cs) and its --experimental-render (src/native.rs) only set variables before starting it, so both are here"
+        "the engine runs on its own limits: Kelvaroq.exe's Automatic profile (src/launcher/Hardware.cs) and its --experimental-render (src/native.rs) only set variables before starting it, so both are here",
+        "mirrors: the copy on git.gtahub.st (under the repository's former owner) serves the pinned zip with the same SHA-256 (checked 2026-12-03)"
       ],
       "repo": "stellarr-studio/kelvaroq",
+      "mirrors": [{"forge": "https://git.gtahub.st", "repo": "github/fablinoo--kelvaroq"}],
       "summary": "Vendor-neutral; its authors measured it on a GeForce RTX 5080.",
       "badge": "Vendor-neutral · tuned on RTX 5080",
       "licence": "GPL-3.0",
@@ -1070,7 +1080,8 @@
         "codec_d's cool_fox at f4b48ad (tree 832b1ea), audited 2026-11-26: avatarmanz's VIctory 7900 XTX plus six commits for a 32 GB RTX 5090 box. The GitHub original is gone, so three copies of the same commit are tried in turn and the commit and tree ids are checked. Built from source only: never its README's prebuilt exe or its Play-VIctory.cmd, whose environment (lines 20-37, less the ambient light, which is a switch here) is set below. It reads paths from the environment and no config file, and VICTORY_KEYS (scripted key presses) is never passed on.",
         "codec-d/cool_fox is gone from GitHub (HTTP 404): its home is now the copy on git.gtahub.st",
         "Play-VIctory.cmd:18,32 sets the light on every run, so it is on unless switched off. Ray tracing is upstream play.ps1's -RayTracing (VICTORY_BVH_BUILDER, pipeline.rs:333), which its README still names.",
-        "its environment's VICTORY_LEVELS_ON_DEMAND=1 (Play-VIctory.cmd:36; tiles.rs:81 wants \"1\") and the window cap of lifecycle.rs:182, per game"
+        "its environment's VICTORY_LEVELS_ON_DEMAND=1 (Play-VIctory.cmd:36; tiles.rs:81 wants \"1\") and the window cap of lifecycle.rs:182, per game",
+        "DoubleGhosty/cool_fox is gone from GitHub too (HTTP 404, 2026-12-03): its copy on git.gtahub.st stays, and carries f4b48ad with its tree"
       ],
       "author": "codec-d",
       "forge": "https://git.gtahub.st",
@@ -1087,7 +1098,6 @@
       "remotes": [
         "https://github.com/cputroll/cgbj-reupload.git",
         "https://git.gtahub.st/github/codec-d--cool_fox.git",
-        "https://github.com/DoubleGhosty/cool_fox.git",
         "https://git.gtahub.st/github/DoubleGhosty--cool_fox.git"
       ],
       "toolchains": ["git", "msvc", "rust"],
@@ -1188,7 +1198,8 @@
         "runs with it write every pipeline the title creates, which `warm --used` reads",
         "switches of its play-nvidia.ps1 and F1 menu that hold on their own, at leonida.exe's defaults; leonida.exe never reads the file the F1 menu saves, so these are not overridden by it",
         "its script translates shaders.rpf when that file is beside the executable and the game's folder otherwise; the folder always works, and a step that needed the archive would stop the warm-up and with it the pipelines after it",
-        "vix0e0e/VIctory-LITE (v5.3, built on codec-d/cool_fox): the same VIctory runtime tuned for a 4 GB VRAM and 16 GB RAM PC. It publishes no releases, so it is built from the pinned commit. The environment is the profile its Play-4GB-VRAM.cmd sets (its author measured 6.9 frames a second on a GTX 1650 4 GB); the four switches below are the ones players change, and a game's choice replaces the script's value. Its own warning: mesh shaders are required (GTX 16xx and later)."
+        "vix0e0e/VIctory-LITE (v5.3, built on codec-d/cool_fox): the same VIctory runtime tuned for a 4 GB VRAM and 16 GB RAM PC. It publishes no releases, so it is built from the pinned commit. The environment is the profile its Play-4GB-VRAM.cmd sets (its author measured 6.9 frames a second on a GTX 1650 4 GB); the four switches below are the ones players change, and a game's choice replaces the script's value. Its own warning: mesh shaders are required (GTX 16xx and later).",
+        "mirrors: the copy on git.gtahub.st (under the repository's former name) carries the pinned commit and tree (checked 2026-12-03); the update check asks it when GitHub fails"
       ],
       "repo": "ProjectLeonida/mandy",
       "summary": "Leonida continued: the open world at 16-18 frames a second on its author's RTX 4060 Ti.",
@@ -1203,6 +1214,7 @@
         "https://github.com/ProjectLeonida/mandy.git",
         "https://git.gtahub.st/github/ubiquitarianism--leonida.git"
       ],
+      "mirrors": [{"forge": "https://git.gtahub.st", "repo": "github/ubiquitarianism--leonida"}],
       "toolchains": ["git", "msvc", "rust"],
       "buildSteps": [
         [
@@ -1323,7 +1335,8 @@
         "its base, cool_fox, ignores a close request: the window's own close command ends it",
         "readmet3xt-lab/foxhound at v0.8.2: a fork of codec_d's cool_fox (whose GitHub repository is gone) with DLSS Super Resolution and Frame Generation through NVIDIA's Streamline, a native 1440p output and speed work of its own and of VIctory-NVIDIA, tested on one RTX 4070 SUPER 12 GB and 32 GB PC. It publishes tested Windows builds, so this pins the release asset and its SHA-256; the daily pin run moves it. On Windows 10 the fork needs Microsoft's Direct3D 12 runtime in a D3D12 folder beside victory.exe: `victory get-d3d12` fetches and signature-checks it. Its environment is the switch set its own launcher and play script test; the game's console reaches --console, and the 1440p output is the per-game choice. The programs are unsigned, which the card says. the decal heap's defragmentation and the heat-haze pass, left out",
         "its launcher's Base (launcher/Launcher.cs:510-534)",
-        "submissions prepared while the one before is sent, the write watch asked beside the first steps, card steps' slots on the sender (v0.8.2, Launcher.cs:520-522; host.rs:3422, watch.rs:736, host.rs:3349)"
+        "submissions prepared while the one before is sent, the write watch asked beside the first steps, card steps' slots on the sender (v0.8.2, Launcher.cs:520-522; host.rs:3422, watch.rs:736, host.rs:3349)",
+        "mirrors: the copy on git.gtahub.st carries the pinned commit and tree (checked 2026-12-03); the update check asks it when GitHub fails"
       ],
       "repo": "vix0e0e/VIctory-LITE",
       "summary": "VIctory for 4 GB VRAM and 16 GB RAM PCs (GTX 16xx or later, RX 6000 or later, Arc): 1080p menus over a half-scale world.",
@@ -1344,6 +1357,7 @@
         "https://github.com/vix0e0e/VIctory-LITE.git",
         "https://git.gtahub.st/github/vix0e0e--VIctory-LITE.git"
       ],
+      "mirrors": [{"forge": "https://git.gtahub.st", "repo": "github/vix0e0e--VIctory-LITE"}],
       "toolchains": ["git", "msvc", "rust"],
       "buildSteps": [
         [
@@ -1608,9 +1622,11 @@
         "a choice replaces the variable, so it repeats the profile's two programs (Launcher.cs:603 appends)",
         "its base, cool_fox, ignores a close request: the window's own close command ends it",
         "The Whiplash team's two VIctory forks (GPL-3.0-or-later): Whiplash-AMD (victory.exe) and Whiplash-NVIDIA (whiplash-nvidia.exe, by way of VIctory-NVIDIA), audited 2026-11-30 (CAPA-110). They have no Git home: the team hands out one zip, so each tree is mirrored as a source archive on files.zortos.me (scripts/whiplash_mirror.py), pinned by its SHA-256 and built here with cargo in the archive's root, never from a prebuilt program. Their PowerShell launcher is not used: its firewall rules duplicate what the runtime's HLE already does (off-machine connections, DNS and proxies refused in victory-hle's net.rs), and what it sets for a run is set below. scripts/pin_runners.py moves both pins along the mirror's index.json.",
-        "its launcher's Preload shaders, as it runs them: shaders over the game, then warm --used"
+        "its launcher's Preload shaders, as it runs them: shaders over the game, then warm --used",
+        "mirrors: the copy on git.gtahub.st serves the pinned zip with the same SHA-256 (checked 2026-12-03)"
       ],
       "repo": "readmet3xt-lab/foxhound",
+      "mirrors": [{"forge": "https://git.gtahub.st", "repo": "github/readmet3xt-lab--foxhound"}],
       "summary": "VIctory fork (from cool_fox) tuned for NVIDIA RTX: DLSS, frame generation and a 1440p output.",
       "badge": "NVIDIA RTX · DLSS",
       "licence": "GPL-3.0",
@@ -1622,9 +1638,9 @@
       "recommendMinVramGiB": 8,
       "recommendNeedsMeshShaders": true,
       "install": "release",
-      "releaseTag": "v0.8.2",
+      "releaseTag": "v0.8.3.5",
       "assetName": "foxhound-windows-x64.zip",
-      "assetSha256": "cef02b7ced6347a59dde0e3088c14bb6e6255034d0451a3121804261908b72ee",
+      "assetSha256": "ee8459b799fb3400f403bb8d399684d39684f19eb61b76182994b40e52af53d4",
       "executable": "victory.exe",
       "runtimeFile": "D3D12/D3D12Core.dll",
       "runtimeHint": "On Windows 10, run victory.exe get-d3d12 once from the install folder (it fetches Microsoft's runtime from nuget.org and keeps it only when Microsoft signed it), or copy the D3D12 folder from a PC that has one.",

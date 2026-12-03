@@ -109,8 +109,26 @@ class Check(unittest.TestCase):
         def unhosted(catalog):
             del runner(catalog, "darner")["forge"], runner(catalog, "darner")["repo"]
         self.assertRefused(edited(unhosted), "darner", "must name a repo")
-        code, out = run(edited(lambda c: runner(c, "victory-nvidia").pop("repo")))
+        def replaced(catalog):
+            del runner(catalog, "victory-nvidia")["forge"], runner(catalog, "victory-nvidia")["repo"]
+        code, out = run(edited(replaced))
         self.assertEqual(code, 0, out)
+
+    def test_a_mirror_is_checked_like_the_runners_own_home(self):
+        def mirror(value):
+            return lambda c: runner(c, "kelvaroq").__setitem__("mirrors", value)
+        self.assertRefused(edited(mirror([{"forge": "http://git.example.org", "repo": "a/b"}])), "kelvaroq", "does not match")
+        self.assertRefused(edited(mirror([{"repo": "not a repo"}])), "kelvaroq", "does not match")
+        self.assertRefused(edited(mirror([{"forge": "https://git.example.org"}])), "kelvaroq", "mirrors/0")
+        self.assertRefused(edited(mirror([{"repo": "a/b", "token": "x"}])), "kelvaroq", "Additional properties")
+        self.assertRefused(edited(mirror([{"repo": "stellarr-studio/kelvaroq"}])), "kelvaroq", "the runner's own repository")
+        twice = {"forge": "https://git.gtahub.st/", "repo": "github/fablinoo--kelvaroq"}
+        self.assertRefused(edited(mirror([twice, dict(twice, forge="https://git.gtahub.st")])), "kelvaroq", "listed twice")
+        code, out = run(edited(mirror([{"assetUrl": "https://files.example.org/{tag}/k.zip"}, {"repo": "someone/kelvaroq"}])))
+        self.assertEqual(code, 0, out)
+        # a wrong type is named by the schema, not a crash
+        self.assertRefused(edited(mirror([{"repo": "a/b", "forge": 123}])), "kelvaroq", "is not of type")
+        self.assertRefused(edited(mirror({"repo": "a/b"})), "kelvaroq", "is not of type")
 
     def test_a_file_that_is_not_json_is_named(self):
         code, out = run("{")

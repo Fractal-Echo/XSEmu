@@ -197,10 +197,10 @@ QString AppSettings::runnerFor(const QString& titleId) const
 QString AppSettings::runnersFolder() const { return read(Key::RunnersFolder).toString(); }
 void AppSettings::setRunnersFolder(const QString& dir) { write(Key::RunnersFolder, dir); }
 
-QUrl AppSettings::runnerCatalogUrl() const
+QList<QUrl> AppSettings::runnerCatalogUrls() const
 {
     const QString url = read(Key::RunnerCatalogUrl).toString().trimmed();
-    return url.isEmpty() ? RunnerCatalog::defaultUrl() : QUrl(url);
+    return url.isEmpty() ? RunnerCatalog::defaultUrls() : QList<QUrl>{QUrl(url)};
 }
 void AppSettings::setRunnerCatalogUrl(const QString& url) { write(Key::RunnerCatalogUrl, url.trimmed()); }
 

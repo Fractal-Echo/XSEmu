@@ -17,6 +17,19 @@ pub use protect::{PAGE, Protect, page_span};
 #[cfg(windows)]
 pub use region::Region;
 
+static RELEASES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times the title has given address space back ([`released`]): which allocation an
+/// address is in changes only when this does.
+pub fn releases() -> u64 {
+    RELEASES.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Records that the title gave address space back (a `VirtualFree` with `MEM_RELEASE`).
+pub fn released() {
+    RELEASES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use xsemu_telemetry::Owner;
