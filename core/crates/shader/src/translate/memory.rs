@@ -41,6 +41,9 @@ use crate::isa::{Buf, Fields, Flat, Op, Smem};
 pub(super) struct Memory {
     top: Value,
     blocks: Value,
+    bindings: Value,
+    /// The resource remap's view, in a program with images.
+    remap: Option<Value>,
 }
 
 /// A page's entry: whether it is mapped, its raw read and write views and where the page starts in them.
@@ -57,7 +60,11 @@ pub(super) fn uses_memory(program: &crate::ir::Program) -> bool {
         .blocks
         .iter()
         .flat_map(|b| &b.insts)
-        .any(|i| matches!(i.fields, Fields::Smem(_) | Fields::Buf(_) | Fields::Flat(_)) && access(i.op).is_some())
+        .any(|i| (matches!(i.fields, Fields::Smem(_) | Fields::Buf(_) | Fields::Flat(_)) && access(i.op).is_some()) || has_image(i))
+}
+
+fn has_image(i: &crate::isa::Inst) -> bool {
+    matches!(i.fields, Fields::Mimg(_))
 }
 
 /// What a memory operation this module takes does.
@@ -152,15 +159,16 @@ impl Ctx<'_, '_> {
         self.b.module.ty(Type::Struct(Some("dx.types.ResRet.i32".into()), vec![self.t.i32, self.t.i32, self.t.i32, self.t.i32, self.t.i32]))
     }
 
-    /// A view of `ResourceDescriptorHeap[index]` with the given resource properties.
-    pub(super) fn heap_view(&mut self, index: Value, kind: u8, uav: bool, stride: u32, non_uniform: bool) -> Value {
+    /// A view of `ResourceDescriptorHeap[index]` with the given resource properties; `word1` is a structured buffer's
+    /// stride, or a typed view's component type and count above it.
+    pub(super) fn heap_view(&mut self, index: Value, kind: u8, uav: bool, word1: u32, non_uniform: bool) -> Value {
         let (f, nu) = (self.b.module.i1(false), self.b.module.i1(non_uniform));
         let h = self.op_call("dx.op.createHandleFromHeap", 218, self.t.handle, &[self.t.i32, self.t.i1, self.t.i1], RN, &[index, f, nu]);
         let m = &mut *self.b.module;
         let props_ty = m.ty(Type::Struct(Some("dx.types.ResourceProperties".into()), vec![self.t.i32, self.t.i32]));
         let word0 = i64::from(kind) | if uav { 1 << 12 } else { 0 };
         let w0 = m.constant(Const::Int(self.t.i32, word0));
-        let w1 = m.constant(Const::Int(self.t.i32, stride.into()));
+        let w1 = m.constant(Const::Int(self.t.i32, word1.into()));
         let props = Value::Const(m.constant(Const::Aggregate(props_ty, vec![w0, w1])));
         self.op_call("dx.op.annotateHandle", 216, self.t.handle, &[self.t.handle, props_ty], RN, &[h, props])
     }
@@ -184,12 +192,43 @@ impl Ctx<'_, '_> {
         let (top, blocks) = (self.b.extract_value(row, 0), self.b.extract_value(row, 1));
         let top = self.heap_view(top, shape::STRUCTURED_BUFFER, false, 4, false);
         let blocks = self.heap_view(blocks, shape::STRUCTURED_BUFFER, false, 16, false);
-        self.memory = Some(Memory { top, blocks });
+        let remap = self.program.blocks.iter().flat_map(|b| &b.insts).any(has_image).then(|| {
+            let dword = Bindings::TABLES_DWORD - 1;
+            let row = self.i32((dword / 4).into());
+            let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[b1, row]);
+            let remap = self.b.extract_value(row, dword % 4);
+            self.heap_view(remap, shape::STRUCTURED_BUFFER, false, 4, false)
+        });
+        self.memory = Some(Memory { top, blocks, bindings: b1, remap });
+    }
+
+    /// The `ResourceDescriptorHeap` index of console slot `slot` (i32) of root slot `k`'s table or heap, through the
+    /// resource remap, read once per wave; its write view's when `write`.
+    pub(super) fn resource_index(&mut self, k: u32, slot: Value, write: bool) -> Value {
+        let Memory { bindings, remap, .. } = self.memory.expect("the prologue binds b1 in a program with images");
+        let remap = remap.expect("the prologue binds the resource remap in a program with images");
+        let ret = self.b.module.ty(Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![self.t.i32; 4]));
+        let dword = Bindings::TABLES_DWORD + k;
+        let row = self.i32((dword / 4).into());
+        let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[bindings, row]);
+        let base = self.b.extract_value(row, dword % 4);
+        let at = self.b.bin(BinOp::Add, base, slot);
+        let zero = self.i32(0);
+        let entry = self.raw_load(remap, at, Some(zero), 1);
+        let entry = self.b.extract_value(entry, 0);
+        let entry = self.op_call("dx.op.waveReadLaneFirst.i32", 118, self.t.i32, &[self.t.i32], NU, &[entry]);
+        if !write {
+            return entry;
+        }
+        let row = self.i32(0);
+        let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[bindings, row]);
+        let offset = self.b.extract_value(row, 3);
+        self.b.bin(BinOp::Add, entry, offset)
     }
 
     /// The directory entry of the page holding `address` (i64).
     fn page(&mut self, address: Value) -> Page {
-        let Memory { top, blocks } = self.memory.expect("the prologue binds the directory of a program that reads memory");
+        let Memory { top, blocks, .. } = self.memory.expect("the prologue binds the directory of a program that reads memory");
         let limit = self.i64(1 << 47);
         let inside = self.b.cmp(Pred::IUlt, address, limit);
         let k = self.i64(directory::TOP_SHIFT.into());
@@ -347,7 +386,11 @@ pub(super) fn smem(cx: &mut Ctx<'_, '_>, op: Op, s: &Smem) -> Result<()> {
     let n = dwords(op).ok_or(Refusal::Op(op))?;
     let base = Slot::from(s.sbase);
     let soffset = match s.soffset {
-        Some(o) => cx.src(o)?,
+        Some(o) => {
+            let v = cx.src(o)?;
+            cx.soffsets.insert((cx.cur, cx.index), v);
+            v
+        }
         None => cx.i32(0),
     };
     let i64_ty = cx.i64_ty();

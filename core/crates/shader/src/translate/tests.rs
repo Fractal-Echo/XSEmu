@@ -426,3 +426,79 @@ fn interpolation_translates_to_valid_dxil() {
     }
     assert_eq!(translate(&p).unwrap_err(), Refusal::Form(Op::VInterpP1F32, "an attribute the stage data doesn't name"));
 }
+
+/// A wave32 compute program whose root layout has a table at `s4` (root slot 1) and a resource heap at `s6` (root slot
+/// 2), the console's T#s loaded from them.
+fn with_images(code: Vec<u32>) -> NativeProgram {
+    use crate::container::native::{RootParam, RootType};
+    let param = |root, user_data, slot| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot };
+    let mut p = cs(code, 8);
+    p.layout = vec![param(RootType::Table, 4, 1), param(RootType::ResourceHeap, 6, 2)];
+    p
+}
+
+/// `s[8:15]` from the table, 32 bytes in, `s[16:23]` from the heap at the slot `s0` names, and `s[24:31]` from the
+/// table, 64 bytes in.
+fn image_descriptors(a: &mut crate::testing::Asm) {
+    a.sop1("s_mov_b32", Operand::Sgpr(5), Operand::Int(0));
+    a.sop1("s_mov_b32", Operand::Sgpr(7), Operand::Int(0));
+    a.smem("s_load_dwordx8", 8, 4, 32, None);
+    a.smem("s_load_dwordx8", 16, 6, 0, Some(Operand::Sgpr(0)));
+    a.smem("s_load_dwordx8", 24, 4, 64, None);
+}
+
+#[test]
+fn images_through_a_table_and_a_heap_translate_to_valid_dxil() {
+    for wave in [Wave::W32, Wave::W64] {
+        let mut a = crate::testing::Asm::new();
+        if wave == Wave::W64 {
+            a.v("v_readfirstlane_b32", 100, &[Operand::Vgpr(0)]);
+        }
+        image_descriptors(&mut a);
+        let mut b = a.clone();
+        a.image("image_load", 4, 0, 8, 0, 0xF, 1);
+        a.image("image_load_mip", 9, 0, 8, 0, 0x2, 1);
+        a.image("image_load", 10, 0, 16, 0, 0x5, 4);
+        a.image("image_load", 10, 0, 16, 0, 0x8, 2);
+        b.image("image_load", 4, 0, 8, 0, 0xF, 5);
+        b.image("image_store", 4, 0, 24, 0, 0xF, 5);
+        b.image("image_store", 4, 0, 24, 0, 0xF, 2);
+        b.image("image_store", 4, 0, 24, 0, 0xF, 0);
+        for (name, a, slots) in [("loads", a, &[1, 2][..]), ("stores", b, &[1][..])] {
+            let mut p = with_images(a.finish());
+            p.wave = wave;
+            let t = translate(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(t.heap_slots, slots);
+            check(&format!("images-{name}-{wave:?}"), &t);
+        }
+    }
+}
+
+#[test]
+fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
+    let refusal = |f: &dyn Fn(&mut crate::testing::Asm)| {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        f(&mut a);
+        translate(&with_images(a.finish())).map_or_else(|e| e.to_string(), |_| "translated".into())
+    };
+    assert_eq!(
+        refusal(&|a| {
+            a.image("image_store", 4, 0, 8, 0, 0xF, 1);
+            a.image("image_load", 4, 0, 8, 0, 0xF, 1);
+        }),
+        "image_load with a load from an image the program also stores to"
+    );
+    assert_eq!(
+        refusal(&|a| {
+            a.image("image_store", 4, 0, 16, 0, 0xF, 1);
+            a.image("image_load", 4, 0, 8, 0, 0xF, 1);
+        }),
+        "image_load with a load from an image the program also stores to",
+        "two root slots may reach one heap"
+    );
+    assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 32, 0, 0xF, 1)), "image_load with a T# not read from a table or a resource heap");
+    assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 8, 0, 0xF, 3)), "image_load with a cube or multisampled image");
+    assert_eq!(refusal(&|a| a.image("image_store", 4, 0, 8, 0, 0x7, 1)), "image_store with a store of fewer than four channels");
+    assert_eq!(refusal(&|a| a.image("image_sample", 4, 0, 8, 0, 0xF, 1)), "image_sample isn't translated yet");
+}

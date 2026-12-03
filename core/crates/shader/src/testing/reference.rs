@@ -5,7 +5,7 @@
 //! order of the writes, so the cases keep such writes to atomics that don't depend on it.
 
 use crate::container::Wave;
-use crate::isa::{Buf, Dpp, Exp, Fields, Flat, Op, Operand, Smem, Valu, ValuEnc, decode};
+use crate::isa::{Buf, Dpp, Exp, Fields, Flat, Mimg, Op, Operand, Smem, Valu, ValuEnc, decode};
 
 /// What a dispatch runs: groups along x of `threads` console threads each, `user_data` in the user SGPRs, the group's x
 /// id in the SGPR after them and the thread's index in `v0`.
@@ -129,7 +129,7 @@ fn store(memory: &mut [(u64, Vec<u8>)], a: u64, v: u32) {
 
 /// A GFX10 buffer format (the unified 7-bit one): its channels' widths from the lowest bits up, and its number format.
 /// AMD names layouts from the top bits down, so `10_11_11` is x 11, y 11, z 10 bits.
-fn buffer_format(value: u32) -> Option<(&'static [u32], &'static str)> {
+pub(super) fn buffer_format(value: u32) -> Option<(&'static [u32], &'static str)> {
     const SIX: &[&str] = &["unorm", "snorm", "uscaled", "sscaled", "uint", "sint"];
     const SEVEN: &[&str] = &["unorm", "snorm", "uscaled", "sscaled", "uint", "sint", "float"];
     const WIDE: &[&str] = &["uint", "sint", "float"];
@@ -457,6 +457,7 @@ impl State {
                 Fields::Smem(s) => self.smem(name, s, memory)?,
                 Fields::Buf(b) if name.starts_with("buffer_") || name.starts_with("tbuffer_") => self.buffer(name, b, memory)?,
                 Fields::Flat(f) if name.starts_with("global_") => self.global(name, f, memory)?,
+                Fields::Mimg(m) => self.image(inst.op, m, memory)?,
                 Fields::Vintrp { vdst, vsrc, attr, chan } => self.interp(name, *vdst, *vsrc, *attr, *chan)?,
                 Fields::Exp(e) => self.export(e)?,
                 _ => return err(missing(name)),
@@ -593,6 +594,90 @@ impl State {
                 self.format_load(l, n, format, word3, address, inside, b.vdata, memory);
             } else {
                 self.lane_access(l, kind, address, inside, b.vdata, b.vdata, b.glc, memory);
+            }
+        }
+        Ok(())
+    }
+
+    /// `image_load`, `image_load_mip` and `image_store` of a linear image laid out as [`super::linear_pitches`] has it,
+    /// with the identity DST_SEL and one mip: in each lane EXEC enables, at the texel its address VGPRs name, nothing
+    /// outside the image. Outside it a load reads 0 in the format's channels and the defaults in the missing ones (0,
+    /// and 1 for alpha), as D3D defines it and WARP gives it; the console's hardware is assumed to agree. A load gives
+    /// the channels `dmask` picks; a store writes four, packed as integers (wrapped to the channel's width) or 32-bit
+    /// floats.
+    fn image(&mut self, op: Op, m: &Mimg, memory: &mut [(u64, Vec<u8>)]) -> Result<(), String> {
+        let name = op.name();
+        if !matches!(name, "image_load" | "image_load_mip" | "image_store") || m.nsa || m.a16 || m.d16 || m.tfe || m.lwe {
+            return err(format!("{name} in this form isn't in the reference"));
+        }
+        let r = usize::from(m.srsrc);
+        let t: Vec<u32> = (0..8).map(|k| self.s.get(r + k).copied().ok_or("a T# past the SGPRs")).collect::<Result<_, _>>()?;
+        if t[3] & 0xFFF != (4 | 5 << 3 | 6 << 6 | 7 << 9) || t[3] >> 12 & 0xFF != 0 || t[3] >> 20 & 0x1F != 0 {
+            return err("an image with a DST_SEL, mips or a swizzle mode the reference doesn't take");
+        }
+        let address = u64::from(t[0]) << 8 | u64::from(t[1] & 0xFF) << 40;
+        let format = t[1] >> 20 & 0x1FF;
+        let width = (t[1] >> 30 | (t[2] & 0xFFF) << 2) + 1;
+        let height = (t[2] >> 14 & 0x3FFF) + 1;
+        let depth = (t[4] & 0x1FFF) + 1;
+        let (widths, number) = buffer_format(format).ok_or_else(|| format!("format {format} isn't in the reference"))?;
+        let bytes = widths.iter().sum::<u32>() / 8;
+        let (row, slice) = super::linear_pitches(width, height, bytes);
+        let coords = match m.dim {
+            0 => 1,
+            1 | 4 => 2,
+            2 | 5 => 3,
+            _ => return err("a cube or multisampled image"),
+        };
+        let one = if number.ends_with("int") { 1 } else { 1.0f32.to_bits() };
+        let exec = self.exec();
+        for l in (0..self.lanes).filter(|l| exec >> l & 1 != 0) {
+            let a = |k: usize| self.v[l][usize::from(m.vaddr[0]) + k];
+            let x = a(0);
+            let (y, z) = match m.dim {
+                0 => (0, 0),
+                4 => (0, a(1)),
+                1 => (a(1), 0),
+                _ => (a(1), a(2)),
+            };
+            let mip = if name == "image_load_mip" { a(coords) } else { 0 };
+            let inside = x < width && y < height && z < depth && mip == 0;
+            let at = address + u64::from(z) * u64::from(slice) + u64::from(y) * u64::from(row) + u64::from(x) * u64::from(bytes);
+            if name == "image_store" {
+                if !inside {
+                    continue;
+                }
+                let mut bits = 0u128;
+                let mut shift = 0;
+                for (c, &w) in widths.iter().enumerate() {
+                    let v = self.v[l][usize::from(m.vdata) + c];
+                    if !(number.ends_with("int") || w == 32) {
+                        return err(format!("storing {w}-bit {number} channels isn't in the reference"));
+                    }
+                    bits |= u128::from(v & (((1u64 << w) - 1) as u32)) << shift;
+                    shift += w;
+                }
+                for k in 0..u64::from(bytes) {
+                    let b = at + k;
+                    let word = dword(memory, b & !3) & !(0xFF << (8 * (b & 3))) | ((bits >> (8 * k)) as u32 & 0xFF) << (8 * (b & 3));
+                    store(memory, b & !3, word);
+                }
+                continue;
+            }
+            let mut channels = [0, 0, 0, one];
+            let mut bits = 0u128;
+            for k in (0..u64::from(bytes)).filter(|_| inside) {
+                let b = at + k;
+                bits |= u128::from(dword(memory, b & !3) >> (8 * (b & 3)) & 0xFF) << (8 * k);
+            }
+            let mut shift = 0;
+            for (c, &w) in widths.iter().enumerate() {
+                channels[c] = convert((bits >> shift) as u32 & (((1u64 << w) - 1) as u32), w, number);
+                shift += w;
+            }
+            let picked: Vec<u32> = (0..4).filter(|c| m.dmask >> c & 1 != 0).map(|c| channels[c]).collect();
+            for (k, v) in picked.into_iter().enumerate() {
+                self.vload(l, m.vdata + k as u8, v);
             }
         }
         Ok(())

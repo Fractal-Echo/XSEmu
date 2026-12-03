@@ -33,7 +33,65 @@ pub struct Case {
     pub floats: Vec<bool>,
     /// Title memory the program can read: ranges of bytes at their GPU addresses.
     pub memory: Vec<(u64, Vec<u8>)>,
+    /// The images console slot `i` of the table at [`IMAGE_TABLE`] holds, a compute program's root parameter 0 with its
+    /// address in `s0`; their T#s and texels are in `memory`.
+    pub images: Vec<Image>,
 }
+
+/// An image a case reads or writes: a GFX10 `format`, MIMG `dim` (0 1D, 1 2D, 2 3D, 4 1D array, 5 2D array), `size`
+/// (width, height, depth or layers; 1 where the dimension has none), texels linear in title memory at `address` as
+/// [`linear_pitches`] lays them out. A `written` image is stored to, and so in `UNORDERED_ACCESS` on the host.
+#[derive(Clone, Debug)]
+pub struct Image {
+    pub format: u32,
+    pub dim: u8,
+    pub size: [u32; 3],
+    pub address: u64,
+    pub written: bool,
+}
+
+/// The tests' layout of a linear image (swizzle mode 0): rows of `width` texels padded to 256 bytes, slices and layers
+/// to 512, as D3D12's copy footprints are. Only the tests' images are laid out this way; the console's own layouts are
+/// the gpu crate's.
+pub fn linear_pitches(width: u32, height: u32, texel_bytes: u32) -> (u32, u32) {
+    let row = (width * texel_bytes).next_multiple_of(256);
+    (row, (row * height).next_multiple_of(512))
+}
+
+impl Image {
+    pub fn texel_bytes(&self) -> u32 {
+        reference::buffer_format(self.format).map_or(0, |(widths, _)| widths.iter().sum::<u32>() / 8)
+    }
+
+    /// Row and slice pitches.
+    pub fn pitches(&self) -> (u32, u32) {
+        linear_pitches(self.size[0], self.size[1], self.texel_bytes())
+    }
+
+    /// Bytes of title memory its texels span.
+    pub fn bytes(&self) -> usize {
+        (self.pitches().1 * self.size[2]) as usize
+    }
+
+    /// Its T#: linear, the identity DST_SEL, one mip, the image type of its dimension.
+    pub fn descriptor(&self) -> [u32; 8] {
+        let [w, h, d] = self.size.map(|n| n - 1);
+        [
+            (self.address >> 8) as u32,
+            (self.address >> 40) as u32 & 0xFF | self.format << 20 | (w & 3) << 30,
+            (w >> 2) & 0xFFF | h << 14 | 1 << 31,
+            4 | 5 << 3 | 6 << 6 | 7 << 9 | (8 + u32::from(self.dim)) << 28,
+            d,
+            0,
+            0,
+            0,
+        ]
+    }
+}
+
+/// Where the image cases' table of T#s is, and their texels after it, 64 KiB an image.
+pub const IMAGE_TABLE: u64 = 0x4_0000_0000;
+pub const IMAGE_TEXELS: u64 = IMAGE_TABLE + 0x1_0000;
 
 /// What a pixel case's pixels are handed: the system values `input_addr` names, from `v0` in its bit order, and the
 /// attributes the vertex shader exports, attribute `k` (input row `k`) at each of the triangle's three vertices. The
@@ -73,7 +131,11 @@ impl Case {
                     RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: users, base_register: 0, user_data: 0, slot: 0 };
                 (io, vec![user])
             }
-            None => (StageIo::Cs(ComputeIo { rsrc2: users << 1 | 1 << 7, threads: [self.threads, 1, 1] }), Vec::new()),
+            None => {
+                let table = RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 };
+                let layout = if self.images.is_empty() { Vec::new() } else { vec![table] };
+                (StageIo::Cs(ComputeIo { rsrc2: users << 1 | 1 << 7, threads: [self.threads, 1, 1] }), layout)
+            }
         };
         NativeProgram {
             stage: self.stage(),
@@ -319,12 +381,13 @@ pub fn op(name: &str) -> Op {
 }
 
 /// A small assembler: instructions in order, labels and branches to them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Asm {
     items: Vec<Item>,
     labels: u32,
 }
 
+#[derive(Clone)]
 enum Item {
     I(Inst),
     Label(u32),
@@ -642,6 +705,7 @@ fn memory_cases() -> Vec<Case> {
             floats: vec![false; dump.len()],
             dump: dump.clone(),
             memory: ranges(),
+            images: Vec::new(),
         })
         .chain([mask_offsets()])
         .chain(vector_load_cases())
@@ -708,6 +772,7 @@ fn vector_load_cases() -> Vec<Case> {
             floats: vec![false; dump.len()],
             dump: dump.clone(),
             memory: ranges(),
+            images: Vec::new(),
         })
         .collect()
 }
@@ -778,6 +843,7 @@ fn store_cases() -> Vec<Case> {
             floats: vec![false; dump.len()],
             dump: dump.clone(),
             memory: vec![(RANGE_PAGE, fill(512, 0xA000_0000)), (RANGE_4G, fill(16, 0xB000_0000))],
+            images: Vec::new(),
         })
         .collect()
 }
@@ -810,6 +876,7 @@ fn format_cases() -> Vec<Case> {
         floats: vec![false; dump.len()],
         dump,
         memory: memory.clone(),
+        images: Vec::new(),
     };
     let mut out = Vec::new();
     for (part, formats) in [(0, 1..=38u32), (1, 39..=77)] {
@@ -894,6 +961,7 @@ fn norm_cases() -> Vec<Case> {
             floats: vec![false; dump.len()],
             dump: dump.clone(),
             memory: vec![(RANGE_PAGE, bytes.clone())],
+            images: Vec::new(),
         })
         .collect()
 }
@@ -950,6 +1018,7 @@ fn dpp_cases() -> Vec<Case> {
                 floats: vec![false; dump.len()],
                 dump,
                 memory: Vec::new(),
+                images: Vec::new(),
             }
         })
         .collect()
@@ -999,6 +1068,7 @@ fn exports() -> Vec<Case> {
                 floats: dump.iter().map(|o| matches!(o, Vgpr(1..=6))).collect(),
                 dump,
                 memory: Vec::new(),
+                images: Vec::new(),
             }
         })
         .collect()
@@ -1045,6 +1115,7 @@ fn interpolation() -> Vec<Case> {
                 floats: dump.iter().map(|o| matches!(o, Vgpr(8..=18))).collect(),
                 dump,
                 memory: Vec::new(),
+                images: Vec::new(),
             }
         })
         .collect()
@@ -1071,6 +1142,7 @@ fn mask_offsets() -> Case {
         floats: vec![false; dump.len()],
         dump,
         memory: ranges(),
+        images: Vec::new(),
     }
 }
 
@@ -1107,6 +1179,7 @@ pub fn cases() -> Vec<Case> {
         dump: (2..8).map(v).collect(),
         floats: vec![false; 6],
         memory: Vec::new(),
+        images: Vec::new(),
     });
 
     // Lane reads and writes across the halves, by a constant lane and by a lane in an SGPR, and v_mbcnt over a mask.
@@ -1135,6 +1208,7 @@ pub fn cases() -> Vec<Case> {
         dump: (2..6).map(v).collect(),
         floats: vec![false; 4],
         memory: Vec::new(),
+        images: Vec::new(),
     });
 
     // A partial last wave in each wave size: threads past the group's end never run, and EXEC starts without them.
@@ -1159,10 +1233,91 @@ pub fn cases() -> Vec<Case> {
             dump: vec![v(1), v(2), v(3)],
             floats: vec![false; 3],
             memory: Vec::new(),
+            images: Vec::new(),
         });
     }
     out.extend(memory_cases());
+    out.extend(image_cases());
     out.extend(pc_relative());
+    out
+}
+
+/// A case of the images `images`: their T#s in a table at [`IMAGE_TABLE`], whose address is `s0`, and their texels after
+/// it, each texel's bytes a pattern with no float NaNs or infinities.
+fn image_case(name: String, wave: Wave, code: Vec<u32>, images: Vec<Image>, dump: Vec<Operand>, floats: Vec<bool>) -> Case {
+    let table: Vec<u8> = images.iter().flat_map(|i| i.descriptor()).flat_map(u32::to_le_bytes).collect();
+    let mut memory = vec![(IMAGE_TABLE, table)];
+    for (k, image) in images.iter().enumerate() {
+        let texels = (0..image.bytes()).map(|b| (b as u32 * 37 + k as u32 * 11 + 5) as u8 & 0x3F | 0x20).collect();
+        memory.push((image.address, texels));
+    }
+    Case { name, code, pixel: None, wave, threads: 64, groups: 1, user_data: vec![IMAGE_TABLE as u32], dump, floats, memory, images }
+}
+
+/// Image `k` of a case, its texels at [`IMAGE_TEXELS`] plus `k` times 64 KiB.
+fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
+    Image { format, dim, size, address: IMAGE_TEXELS + k * 0x1_0000, written }
+}
+
+/// Loads and stores of images of each dimension, the coordinates `v1 = t & 7`, `v2 = t >> 3` and `v3 = t >> 4` for
+/// thread `t`, so some fall outside each image; the T#s come from the table at `s0` through a copy of the address.
+fn image_cases() -> Vec<Case> {
+    use Operand::*;
+    let v = Vgpr;
+    let prologue = |a: &mut Asm, n: u8| {
+        a.sop1("s_mov_b32", Sgpr(2), Sgpr(0));
+        a.sop1("s_mov_b32", Sgpr(3), Literal((IMAGE_TABLE >> 32) as u32));
+        for k in 0..n {
+            a.smem("s_load_dwordx8", 8 + 8 * k, 2, 32 * i32::from(k), None);
+        }
+        a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
+        a.v("v_and_b32", 1, &[Int(7), v(0)]);
+        a.v("v_lshrrev_b32", 2, &[Int(3), v(0)]);
+        a.v("v_lshrrev_b32", 3, &[Int(4), v(0)]);
+    };
+    let mut out = Vec::new();
+    for wave in [Wave::W32, Wave::W64] {
+        let images = vec![
+            image(0, 56, 1, [5, 3, 1], false),
+            image(1, 20, 5, [4, 2, 3], false),
+            image(2, 71, 0, [6, 1, 1], false),
+            image(3, 64, 2, [3, 2, 2], false),
+            image(4, 60, 4, [4, 1, 2], false),
+        ];
+        let mut a = Asm::new();
+        prologue(&mut a, 5);
+        a.image("image_load", 4, 1, 8, 0, 0xF, 1);
+        a.image("image_load", 8, 1, 16, 0, 0x9, 5);
+        a.image("image_load", 10, 1, 24, 0, 0xF, 0);
+        a.image("image_load", 14, 1, 32, 0, 0x3, 2);
+        a.image("image_load", 16, 1, 40, 0, 0xC, 4);
+        a.image("image_load_mip", 18, 1, 8, 0, 0x1, 1);
+        let floats = [true, true, true, true, false, false, true, true, true, true, true, true, false, false, true];
+        out.push(image_case(format!("image-loads-{wave:?}"), wave, a.finish(), images, (4..19).map(v).collect(), floats.to_vec()));
+
+        let images = vec![
+            image(0, 75, 1, [4, 4, 1], true),
+            image(1, 60, 5, [4, 2, 2], true),
+            image(2, 22, 2, [2, 2, 2], true),
+            image(3, 20, 0, [8, 1, 1], true),
+        ];
+        let mut a = Asm::new();
+        prologue(&mut a, 4);
+        a.v("v_mov_b32", 4, &[v(0)]);
+        a.v("v_xor_b32", 5, &[Literal(0x5555), v(0)]);
+        a.v("v_or_b32", 6, &[Literal(0x8000_0000), v(0)]);
+        a.v("v_mov_b32", 7, &[Literal(0xABCD)]);
+        a.v("v_add_nc_u32", 8, &[Literal(100), v(0)]);
+        a.v("v_mov_b32", 9, &[Int(7)]);
+        a.v("v_mov_b32", 10, &[Literal(200)]);
+        a.v("v_mov_b32", 11, &[v(0)]);
+        a.v("v_cvt_f32_u32", 12, &[v(0)]);
+        a.image("image_store", 4, 1, 8, 0, 0xF, 1);
+        a.image("image_store", 8, 1, 16, 0, 0xF, 5);
+        a.image("image_store", 12, 1, 24, 0, 0xF, 2);
+        a.image("image_store", 4, 0, 32, 0, 0xF, 0);
+        out.push(image_case(format!("image-stores-{wave:?}"), wave, a.finish(), images, vec![v(4)], vec![false]));
+    }
     out
 }
 
@@ -1200,6 +1355,7 @@ fn pc_relative() -> Vec<Case> {
             dump: (1..5).map(Vgpr).collect(),
             floats: vec![false; 4],
             memory: vec![(CODE_ADDRESS, bytes.clone())],
+            images: Vec::new(),
         })
         .collect()
 }

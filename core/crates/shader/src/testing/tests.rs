@@ -107,6 +107,23 @@ fn the_reference_reads_title_memory_as_the_console_does() {
 }
 
 #[test]
+fn the_reference_reads_images_at_their_texels_and_nothing_outside() {
+    let case = cases().into_iter().find(|c| c.name == "image-loads-W32").unwrap();
+    let byte = |k: u32, b: u32| (b * 37 + k * 11 + 5) as u8 & 0x3F | 0x20;
+    let d = dump_of(&case, 0, 9);
+    let unorm: Vec<u32> = (260..264).map(|b| (f32::from(byte(0, b)) / 255.0).to_bits()).collect();
+    assert_eq!(&d[..4], &unorm[..], "RGBA8 UNORM at (1, 1): row 1 starts 256 bytes in");
+    assert_eq!(d[4], u32::from_le_bytes([260, 261, 262, 263].map(|b| byte(1, b))), "R32 UINT at (1, 1, layer 0)");
+    assert_eq!(d[5], 1, "a UINT format's missing alpha");
+    assert_eq!(d[14], d[0], "mip 0 through image_load_mip");
+    let outside = dump_of(&case, 0, 13);
+    assert_eq!(&outside[..4], &[0; 4], "x 5 is past a width of 5");
+    assert_eq!(outside[5], 1, "outside, a missing alpha still reads 1");
+    let next_mip = dump_of(&case, 0, 17);
+    assert_eq!(next_mip[14], 0, "mip 1 of a one-mip image");
+}
+
+#[test]
 fn the_reference_reads_constants_after_the_code_through_its_address() {
     for case in cases().into_iter().filter(|c| c.name.starts_with("getpc")) {
         let d = dump_of(&case, 0, 3);

@@ -16,14 +16,15 @@
 //!   (Halves would let the scalar state of the two host waves part at any whole-mask test, EXEC skips and loops
 //!   included.)
 //!
-//! What the host binds (the shader ABI, this far): the program's user SGPRs as the constant buffer `b0, space 0`, dword
-//! `i` for `s[i]`. Memory, LDS, images and exports are refused until their binding is in: [`Refusal`] names the first
-//! instruction a program can't take, which is what the census counts.
+//! What the host binds is `crate::binding`'s contract: the user SGPRs in `b0`, title memory through `b1`'s directory
+//! ([`memory`]), images through its tables and resource remap ([`images`]). LDS and sampling are refused until they're
+//! in: [`Refusal`] names the first instruction a program can't take, which is what the census counts.
 
 pub mod coverage;
 pub mod descriptors;
 mod dpp;
 mod formats;
+mod images;
 mod memory;
 mod pixel;
 mod scalar;
@@ -74,6 +75,9 @@ pub struct Translated {
     pub container: Vec<u8>,
     /// User SGPRs the program reads from `b0, space 0`.
     pub user_sgprs: u8,
+    /// The root slots whose table or heap the program indexes the heap through for images (`crate::binding`): the
+    /// binder fails a draw or dispatch by name where one of them is unresolved.
+    pub heap_slots: Vec<u32>,
     /// Whether the program reads its code's address from `b0` (`crate::binding::CODE_ADDRESS_DWORD`).
     pub code_address: bool,
 }
@@ -124,6 +128,10 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Resu
         }
         _ => return Err(Refusal::Stage(native.stage)),
     };
+    let images = images::bind(&program, native)?;
+    let mut heap_slots: Vec<u32> = images.values().map(|b| b.k).collect();
+    heap_slots.sort_unstable();
+    heap_slots.dedup();
     let code_address = reads_code_address(&program);
     let mut m = Module::new();
     let t = Types::new(&mut m);
@@ -131,6 +139,7 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Resu
         let b = m.define("main", t.void, &[], if pixel.is_some() { pixel::MAIN } else { &[] });
         let mut cx = Ctx::new(b, t, &program, layout);
         cx.dump = dump.to_vec();
+        cx.images = images;
         cx.reads_code_address = code_address;
         match (&native.io, &pixel) {
             (StageIo::Cs(io), _) => {
@@ -190,7 +199,7 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Resu
         entry.features |= 0x20000;
     }
     entry.metadata(&mut m, main);
-    Ok(Translated { container: crate::dxil::container::build(&m, &entry), user_sgprs, code_address })
+    Ok(Translated { container: crate::dxil::container::build(&m, &entry), user_sgprs, code_address, heap_slots })
 }
 
 /// How a console wave sits on the host's 32-lane waves.
@@ -311,6 +320,12 @@ pub(crate) struct Ctx<'m, 'p> {
     exit: Vec<BlockId>,
     /// The console block being translated; [`Ctx::prologue_index`] is the prologue's.
     cur: usize,
+    /// The instruction of it being translated.
+    index: usize,
+    /// Where each image instruction's T# is, by block and index.
+    images: HashMap<(usize, usize), images::Bound>,
+    /// The SGPR offset of each scalar load that has one, by block and index, for the images whose T# it read.
+    soffsets: HashMap<(usize, usize), Value>,
     defs: HashMap<(Slot, usize), Value>,
     preds: Vec<Vec<usize>>,
     filled: Vec<bool>,
@@ -366,6 +381,9 @@ impl<'m, 'p> Ctx<'m, 'p> {
             exit: vec![entry; n + 1],
             first,
             cur: n,
+            index: 0,
+            images: HashMap::new(),
+            soffsets: HashMap::new(),
             defs: HashMap::new(),
             preds,
             filled: vec![false; n + 1],
@@ -585,7 +603,8 @@ impl<'m, 'p> Ctx<'m, 'p> {
         let program = self.program;
         let block = &program.blocks[i];
         let mut next = block.at;
-        for inst in &block.insts {
+        for (index, inst) in block.insts.iter().enumerate() {
+            self.index = index;
             next += u32::from(inst.words);
             self.next = next;
             self.inst(inst)?;
@@ -641,6 +660,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 self.per_lane(|cx| memory::buffer(cx, inst.op, b))
             }
             Fields::Flat(f) if inst.op.format() == Format::Global => self.per_lane(|cx| memory::global(cx, inst.op, f)),
+            Fields::Mimg(m) => self.per_lane(|cx| images::lower(cx, inst.op, m)),
             Fields::Exp(e) if self.pixel.is_some() => self.export(e),
             Fields::Vintrp { vdst, vsrc, attr, chan } if self.pixel.is_some() => self.interp(inst.op, *vsrc, *chan, *attr, *vdst),
             _ => Err(Refusal::Op(inst.op)),
