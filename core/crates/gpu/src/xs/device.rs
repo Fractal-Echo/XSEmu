@@ -89,6 +89,9 @@ pub struct Device {
     pub page_pools: super::pages::Pools,
     /// The memory model's page remap; tests put their own.
     pub remap: Mutex<xsemu_memory::pages::Remapper>,
+    /// The host buffer standing in as `host` for buffers placed on title memory not all mapped
+    /// (`resource::Unplaced`), whose bytes are their runs; made with the first.
+    unplaced: OnceLock<(ID3D12Resource, xsemu_telemetry::Charge)>,
     _null_constant_buffer: Region,
 }
 
@@ -98,6 +101,32 @@ const _: () = assert!(size_of::<DeviceFields>() == 0x58 - 0x10);
 type RawView = (u64, [u64; 7]);
 
 impl Device {
+    /// The host buffer standing in as `host` for buffers placed on title memory not all mapped: 64 KiB of VRAM, made
+    /// the first time one is.
+    pub fn unplaced_host(&self) -> windows::core::Result<ID3D12Resource> {
+        if let Some((host, _)) = self.unplaced.get() {
+            return Ok(host.clone());
+        }
+        const BYTES: u64 = 0x1_0000;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: BYTES,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: valid descriptions and out pointer.
+        unsafe { self.gpu.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)? };
+        let host = r.ok_or_else(|| windows::core::Error::from(windows::core::HRESULT(super::com::E_OUTOFMEMORY)))?;
+        let charge = xsemu_telemetry::charge(Owner::GpuObjects, xsemu_telemetry::Domain::Vram, BYTES);
+        Ok(self.unplaced.get_or_init(|| (host, charge)).0.clone())
+    }
+
     /// The device's DXGI view; `me` is this device.
     pub fn dxgi(&self, me: &ComPtr<Device>) -> ComPtr<DxgiDevice> {
         self.dxgi.get_or_init(|| ComPtr::new(DxgiDevice::new(me.clone()))).clone()
@@ -183,6 +212,7 @@ impl Device {
             code: Default::default(),
             page_pools: Default::default(),
             remap: Mutex::new(xsemu_memory::pages::remap),
+            unplaced: OnceLock::new(),
             _null_constant_buffer: null_cb,
         })
     }

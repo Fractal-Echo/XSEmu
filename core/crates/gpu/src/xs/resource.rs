@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows::core::Interface;
 use xsemu_memory::Region;
 use xsemu_telemetry::alloc::owner_scope;
@@ -276,6 +276,8 @@ pub struct Run {
     pub host: ID3D12Resource,
     /// Where the run starts in `host` (its first byte's place in its 64 KiB page).
     pub offset: u64,
+    /// Where its first byte is in its chunk (for a section, the section offset).
+    into: u64,
     _chunk: Arc<Chunk>,
     _held: Option<Held>,
 }
@@ -297,7 +299,7 @@ fn run_at(
     let wide = D3D12_RESOURCE_DESC { Width: len + offset, Flags: host_desc.Flags | cross_adapter(&chunk.heap), ..*host_desc };
     let host = placed(gpu, &chunk.heap, into - offset, &wide, state)?;
     let held = chunk.hold(address, len, into)?;
-    Ok(Run { at: 0, len, host, offset, _chunk: chunk, _held: held })
+    Ok(Run { at: 0, len, host, offset, into, _chunk: chunk, _held: held })
 }
 
 /// The host buffers of a console buffer at `address` over `views`: one per run of a section's
@@ -366,6 +368,150 @@ enum Backing {
     /// The title's own memory, mapped out of order, under one placed buffer per run
     /// ([`Resource::runs`], which hold their chunks).
     Runs,
+    /// The title's range, not all mapped when the buffer was placed: its host buffers are the ones the pages mapped
+    /// there when a command or a view needs them call for ([`Unplaced`]).
+    Unplaced(Unplaced),
+}
+
+/// A buffer placed on title memory the title hadn't mapped all of: as on the console, it is an address range, and the
+/// pages mapped in it when the Core needs its bytes are its memory. Each run of a section's bytes in order a command
+/// or view asks for gets a host buffer placed on that section's heap, as wide as the mapping lets it run, kept until
+/// the resource goes (the title keeps it alive while the GPU uses it); a run made for pages mapped elsewhere since is
+/// no longer used.
+pub struct Unplaced {
+    host_desc: D3D12_RESOURCE_DESC,
+    /// Every run made so far, with the section of its first byte (its section offset is the run's `into`).
+    runs: Mutex<Vec<(u64, Run)>>,
+}
+
+impl Unplaced {
+    /// Host pieces of bytes `[at, at + len)` of title memory in the buffer from `base` of `width` bytes, as for
+    /// [`Resource::pieces`]: each host buffer, where the bytes start in it, how many it holds, and where they start in
+    /// the run. Empty when a byte of it has no page mapped, or the host refused a run. A run made now starts in
+    /// `state`, the host state of the buffer's state now; one made for pages mapped elsewhere since leaves the address
+    /// directory, so translated shaders reach the pages mapped there now through the new one.
+    fn pieces(
+        &self,
+        device: &ComPtr<Device>,
+        base: u64,
+        width: u64,
+        at: u64,
+        len: u64,
+        state: D3D12_RESOURCE_STATES,
+    ) -> Vec<(ID3D12Resource, u64, u64)> {
+        let Some(views) = xsemu_memory::sections::views(at, len.max(1)) else { return Vec::new() };
+        let mut groups: Vec<(u64, u64, u64, u64)> = Vec::new();
+        for v in views {
+            match groups.last_mut() {
+                Some(g) if g.2 == v.section.id && g.3 + g.1 == v.offset => g.1 += v.len,
+                _ => groups.push((v.address, v.len, v.section.id, v.offset)),
+            }
+        }
+        let _scope = owner_scope(Owner::GpuObjects);
+        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (ga, gl, id, offset) in groups {
+            let holds = |&(rid, ref r): &(u64, Run)| {
+                let start = base + r.at;
+                rid == id && start <= ga && ga + gl <= start + r.len && r.into + (ga - start) == offset
+            };
+            let index = match runs.iter().position(holds) {
+                Some(i) => i,
+                None => {
+                    let (wa, wl) = widest(base, width, ga, gl, id, offset);
+                    for (rid, r) in runs.iter_mut() {
+                        let (start, end) = (base + r.at, base + r.at + r.len);
+                        let (lo, hi) = (start.max(wa), end.min(wa + wl));
+                        let moved = lo < hi
+                            && xsemu_memory::sections::backing(lo, hi - lo).is_none_or(|(s, o)| s.id != *rid || o != r.into + (lo - start));
+                        if moved {
+                            r._held = None;
+                        }
+                    }
+                    match run_at(device, wa, wl, &self.host_desc, state) {
+                        Ok(mut run) => {
+                            run.at = wa - base;
+                            let section = xsemu_memory::sections::backing(wa, wl).map_or(id, |(s, _)| s.id);
+                            runs.push((section, run));
+                            runs.len() - 1
+                        }
+                        Err(e) => {
+                            super::failures::failed_each(e.code().0, SITE_UNPLACED, "a run the host refused", || {
+                                format!("{wl:#x} bytes at {wa:#x}: {e}")
+                            });
+                            return Vec::new();
+                        }
+                    }
+                }
+            };
+            let r = &runs[index].1;
+            out.push((r.host.clone(), r.offset + (ga - (base + r.at)), gl));
+        }
+        out
+    }
+
+    /// The run the byte at `address` is in now, made if none is: where it starts in the buffer from `base` of
+    /// `width` bytes, its host buffer and where it starts in that.
+    fn run_holding(
+        &self,
+        device: &ComPtr<Device>,
+        base: u64,
+        width: u64,
+        address: u64,
+        state: D3D12_RESOURCE_STATES,
+    ) -> Option<(u64, ID3D12Resource, u64)> {
+        let (host, ..) = self.pieces(device, base, width, address, 1, state).into_iter().next()?;
+        let runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, r) = runs.iter().find(|(_, r)| r.host == host)?;
+        Some((r.at, host, r.offset))
+    }
+}
+
+/// Whether a 64 KiB page of `[address, address + len)` has nothing mapped: no section's view, and no committed
+/// memory of another kind.
+fn not_all_mapped(address: u64, len: u64) -> bool {
+    let end = address + len.max(1);
+    let mut page = address & !(PAGE64K - 1);
+    while page < end {
+        let (from, to) = (page.max(address), (page + PAGE64K).min(end));
+        if xsemu_memory::sections::views(from, to - from).is_none() {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: a query of our own address space.
+            let n = unsafe { VirtualQuery(Some(from as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            if n == 0 || info.State != MEM_COMMIT {
+                return true;
+            }
+        }
+        page += PAGE64K;
+    }
+    false
+}
+
+const SITE_UNPLACED: &str = "ID3D12Device::CreatePlacedResource (a buffer on title memory not all mapped)";
+
+/// The widest stretch of the buffer from `base` of `width` bytes around `[at, at + len)` (section `id`'s bytes from
+/// `offset` on) whose mapped pages carry on as that section's bytes in order, a 64 KiB page at a time.
+fn widest(base: u64, width: u64, at: u64, len: u64, id: u64, offset: u64) -> (u64, u64) {
+    let in_order = |from: u64, to: u64| {
+        let want = (offset + from).checked_sub(at);
+        xsemu_memory::sections::backing(from, to - from).is_some_and(|(s, o)| s.id == id && Some(o) == want)
+    };
+    let (mut start, mut end) = (at, at + len);
+    while end < base + width {
+        let next = ((end & !(PAGE64K - 1)) + PAGE64K).min(base + width);
+        if !in_order(end, next) {
+            break;
+        }
+        end = next;
+    }
+    while start > base {
+        let before = ((start - 1) & !(PAGE64K - 1)).max(base);
+        if !in_order(before, start) {
+            break;
+        }
+        start = before;
+    }
+    (start, end - start)
 }
 
 /// Every live resource by serial, so a descriptor (bytes in title memory) can name one without
@@ -688,7 +834,19 @@ impl Resource {
                 r.runs = runs;
                 return Ok(r);
             }
-            let run = run_at(&device, address, width, &host_desc, host_state)?;
+            let run = match run_at(&device, address, width, &host_desc, host_state) {
+                Ok(run) => run,
+                Err(e) if not_all_mapped(address, width) => {
+                    super::failures::failed_each(e.code().0, SITE_UNPLACED, "placed with pages unmapped", || {
+                        format!("{width:#x} bytes at {address:#x}, its runs made as they are mapped: {e}")
+                    });
+                    let host = device.inner.unplaced_host()?;
+                    let runs = Mutex::new(Vec::new());
+                    let backing = Backing::Unplaced(Unplaced { host_desc, runs });
+                    return Ok(Self::make(device, host, desc, address, true, heap, D3D12_HEAP_FLAG_NONE, backing, None, state));
+                }
+                Err(e) => return Err(e),
+            };
             let mut r = Self::make(
                 device,
                 run.host,
@@ -756,11 +914,15 @@ impl Resource {
     }
 
     /// The host buffers holding bytes `[from, from + len)` of this resource, in order: each
-    /// host buffer, where the bytes start in it, and how many of them it holds.
-    pub fn pieces(&self, from: u64, len: u64) -> Vec<(&ID3D12Resource, u64, u64)> {
+    /// host buffer, where the bytes start in it, and how many of them it holds. For a buffer on title memory not all
+    /// mapped when it was placed, the pages mapped there now, or none when a byte of the range has none.
+    pub fn pieces(&self, from: u64, len: u64) -> Vec<(ID3D12Resource, u64, u64)> {
         let _scope = owner_scope(Owner::GpuObjects);
+        if let Backing::Unplaced(u) = &self.backing {
+            return u.pieces(&self.device, self.address, self.desc.Width, self.address + from, len, self.host_state_now());
+        }
         if self.runs.is_empty() {
-            return vec![(&self.host, self.offset + from, len)];
+            return vec![(self.host.clone(), self.offset + from, len)];
         }
         let end = from + len;
         self.runs
@@ -768,28 +930,48 @@ impl Resource {
             .filter(|r| r.at < end && r.at + r.len > from)
             .map(|r| {
                 let (lo, hi) = (from.max(r.at), end.min(r.at + r.len));
-                (&r.host, r.offset + lo - r.at, hi - lo)
+                (r.host.clone(), r.offset + lo - r.at, hi - lo)
             })
             .collect()
+    }
+
+    /// Whether `host` from `offset` holds all of this resource: not a buffer on title memory mapped out of order or
+    /// not all mapped.
+    pub fn whole(&self) -> bool {
+        self.runs.is_empty() && !matches!(self.backing, Backing::Unplaced(_))
     }
 
     /// Whether this is a buffer translated shaders can write, whose shader states are the host's
     /// `UNORDERED_ACCESS` ([`states::host_buffer_state`]).
     pub fn shader_writable(&self) -> bool {
-        // SAFETY: a plain query on a live resource.
-        is_buffer(&self.desc) && unsafe { self.host.GetDesc() }.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        is_buffer(&self.desc) && self.takes_uav()
     }
 
-    /// Whether the host resource takes unordered access.
+    /// Whether the host resource takes unordered access: for a buffer on title memory not all mapped, its runs.
     pub fn takes_uav(&self) -> bool {
-        // SAFETY: a plain query on a live resource.
-        unsafe { self.host.GetDesc() }.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        let flags = match &self.backing {
+            Backing::Unplaced(u) => u.host_desc.Flags,
+            // SAFETY: a plain query on a live resource.
+            _ => unsafe { self.host.GetDesc() }.Flags,
+        };
+        flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
     }
 
-    /// Every host resource behind this one.
-    pub fn hosts(&self) -> Vec<&ID3D12Resource> {
+    /// The host state a buffer's run made now starts in: its console state now, as barriers map it.
+    fn host_state_now(&self) -> D3D12_RESOURCE_STATES {
+        let console = self.states.each().first().copied().unwrap_or(0);
+        let host = if self.shader_writable() { states::host_buffer_state(console) } else { states::host_state(console) };
+        D3D12_RESOURCE_STATES(host as i32)
+    }
+
+    /// Every host resource behind this one: for a buffer on title memory not all mapped when it was placed, the runs
+    /// made for it so far.
+    pub fn hosts(&self) -> Vec<ID3D12Resource> {
         let _scope = owner_scope(Owner::GpuObjects);
-        if self.runs.is_empty() { vec![&self.host] } else { self.runs.iter().map(|r| &r.host).collect() }
+        if let Backing::Unplaced(u) = &self.backing {
+            return u.runs.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, r)| r.host.clone()).collect();
+        }
+        if self.runs.is_empty() { vec![self.host.clone()] } else { self.runs.iter().map(|r| r.host.clone()).collect() }
     }
 
     /// The resource a descriptor names, if it is still alive.
@@ -861,6 +1043,14 @@ pub fn target_at(address: u64, buffer: bool) -> Option<(Target, ID3D12Resource, 
     let (serial, raw) = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.find(address, buffer)?;
     let r = Resource::live(raw as u64, serial)?;
     let res = &r.inner;
+    if let Backing::Unplaced(u) = &res.backing {
+        let (at, host, offset) = u.run_holding(&res.device, res.address, res.desc.Width, address, res.host_state_now())?;
+        // SAFETY: a valid resource.
+        let h = unsafe { host.GetDesc() };
+        let desc = D3D12_RESOURCE_DESC { Width: res.desc.Width - at, ..res.desc };
+        let target = Target { viewed: viewed_at(&desc, res.address + at), offset, host_format: h.Format.0 as u32 };
+        return Some((target, host, h.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)));
+    }
     if let Some(run) = res.runs.iter().find(|run| (res.address + run.at..res.address + run.at + run.len).contains(&address)) {
         // SAFETY: a valid resource.
         let host = unsafe { run.host.GetDesc() };
@@ -985,7 +1175,9 @@ impl Class for Resource {
     }
 
     fn named(&self, name: &[u16]) {
-        super::device::name_host(&self.host, name);
+        if !matches!(self.backing, Backing::Unplaced(_)) {
+            super::device::name_host(&self.host, name);
+        }
     }
 }
 
