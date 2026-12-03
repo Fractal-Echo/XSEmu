@@ -226,12 +226,13 @@ mod win {
             eprintln!("xsemu-core: crash stack: {}", frames.join(" "));
         }
         let registered = xsemu_telemetry::thread::try_registered().unwrap_or_default();
-        each_other_thread(16, |thread| {
+        let (found, opened) = each_other_thread(16, |thread| {
             let role = registered.iter().find(|n| n.tid == u64::from(thread.id)).map_or("-", |n| n.role.label());
             let frames: Vec<String> =
                 thread.frames.iter().map(|&f| frame_text(f, module_at(f).as_ref().map(|(m, o)| (m.as_str(), *o)))).collect();
             eprintln!("xsemu-core: thread {} {role} \"{}\": {}", thread.id, thread.name.as_deref().unwrap_or(""), frames.join(" "));
         });
+        eprintln!("xsemu-core: crash threads: {opened} of {found} others opened");
         CONTINUE_SEARCH
     }
 
@@ -315,10 +316,12 @@ mod win {
     /// allocated or locked meanwhile, so a thread holding the heap's or the loader's lock can't
     /// stop this. Stacks are walked from the copies after, so a walk that faults on a thread that
     /// moved on loses only the threads after it.
-    pub(super) fn each_other_thread(depth: usize, mut f: impl FnMut(Thread)) {
+    /// Returns how many other threads there were and how many of them could be opened.
+    pub(super) fn each_other_thread(depth: usize, mut f: impl FnMut(Thread)) -> (usize, usize) {
         // SAFETY: plain queries of this process and thread.
         let (pid, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
         let ids: Vec<u32> = thread_ids(pid).into_iter().filter(|&id| id != me).collect();
+        let found = ids.len();
         let mut copies: Vec<(u32, Option<String>, Option<Aligned>)> = Vec::with_capacity(ids.len());
         for id in ids {
             let access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
@@ -340,6 +343,7 @@ mod win {
             let _ = unsafe { CloseHandle(handle) };
             copies.push((id, name, copied.then_some(context)));
         }
+        let opened = copies.len();
         for (id, name, context) in copies {
             let frames = context.map_or_else(Vec::new, |Aligned(context)| {
                 let rest = committed_at(context.Rsp).map_or_else(Vec::new, |bounds| walk(context, depth.saturating_sub(1), bounds));
@@ -347,6 +351,7 @@ mod win {
             });
             f(Thread { id, name, frames });
         }
+        (found, opened)
     }
 
     fn thread_ids(pid: u32) -> Vec<u32> {
