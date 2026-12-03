@@ -217,18 +217,43 @@ pub fn typeless_depth(dxgi: u32) -> Option<u32> {
     }
 }
 
+/// Formats the console renders to and writes through UAVs that the host does neither with, by the host format a
+/// texture of one is stored in when the title renders to or writes it: a wider format holding the same colour
+/// channels. None of them has alpha, which the console reads as 1.
+const RENDERED_AS: &[(u32, u32)] = &[(67, 10)];
+
+/// The host format a texture of `dxgi` the title renders to or writes through UAVs is stored in, where the host
+/// can do neither with `dxgi` itself; none for every other format.
+pub fn rendered_as(dxgi: u32) -> Option<u32> {
+    RENDERED_AS.iter().find(|&&(console, _)| console == dxgi).map(|&(_, host)| host)
+}
+
+/// The channels a T# selects (`dst_sel`) as a view of `view`, the format [`view_format`] gave for the GFX10 format
+/// `gfx10`, reads them: as selected, or for a texture stored as a [`rendered_as`] format with alpha, which the
+/// console's format lacks, read as 1.
+pub fn view_selects(gfx10: u32, view: u32, dst_sel: DstSel) -> DstSel {
+    let stored = RENDERED_AS.iter().any(|&(console, host)| host == view && reads_as(console, gfx10) && !reads_as(view, gfx10));
+    if stored { dst_sel.map(|s| if s == SEL_W { SEL_1 } else { s }) } else { dst_sel }
+}
+
+fn reads_as(dxgi: u32, gfx10: u32) -> bool {
+    format(dxgi).is_some_and(|f| u32::from(f.gfx10) == gfx10)
+}
+
 /// A view format that reads a depth-stencil format's stencil plane (plane 1).
 pub fn is_stencil_view(dxgi: u32) -> bool {
     matches!(dxgi, 22 | 47)
 }
 
 /// The format a shader view of a host resource in `resource` (a DXGI format) takes to read the
-/// GFX10 format `gfx10`: the resource's own, or for a typeless resource the member of its family
-/// that reads as `gfx10`. None when the host can't view the resource that way.
+/// GFX10 format `gfx10`: the resource's own, for a typeless resource the member of its family
+/// that reads as `gfx10`, or for a resource in a [`rendered_as`] format of a format that reads as `gfx10` the
+/// resource's own. None when the host can't view the resource that way.
 pub fn view_format(gfx10: u32, resource: u32) -> Option<u32> {
-    let reads = |v: u32| format(v).is_some_and(|f| u32::from(f.gfx10) == gfx10) && !depth_target_only(v);
+    let reads = |v: u32| reads_as(v, gfx10) && !depth_target_only(v);
     if FAMILIES.iter().all(|&(head, _)| head != resource) {
-        return reads(resource).then_some(resource);
+        let stored = RENDERED_AS.iter().any(|&(console, host)| host == resource && reads(console));
+        return (reads(resource) || stored).then_some(resource);
     }
     FAMILIES.iter().find(|&&(head, _)| head == resource)?.1.iter().copied().find(|&v| reads(v))
 }
@@ -253,6 +278,7 @@ mod tests {
     use super::*;
 
     const R8G8B8A8_UNORM: u32 = 28;
+    const R16G16B16A16_FLOAT: u32 = 10;
     const B8G8R8A8_UNORM: u32 = 87;
     const BC1_UNORM: u32 = 71;
     const R32_FLOAT: u32 = 41;
@@ -311,6 +337,21 @@ mod tests {
             if b != 0 {
                 assert_eq!(b, u32::from(format(dxgi).unwrap().gfx10));
             }
+        }
+    }
+
+    #[test]
+    fn a_shared_exponent_texture_the_title_renders_is_read_from_its_wider_store() {
+        assert_eq!(rendered_as(67), Some(R16G16B16A16_FLOAT));
+        assert_eq!(rendered_as(R8G8B8A8_UNORM), None);
+        assert_eq!(view_format(132, R16G16B16A16_FLOAT), Some(R16G16B16A16_FLOAT));
+        assert_eq!(view_format(132, 67), Some(67), "a texture only read stays in its own format");
+        assert_eq!(view_selects(132, R16G16B16A16_FLOAT, XYZW), [SEL_X, SEL_Y, SEL_Z, SEL_1], "no alpha: it reads as 1");
+        let own = u32::from(format(R16G16B16A16_FLOAT).unwrap().gfx10);
+        assert_eq!(view_selects(own, R16G16B16A16_FLOAT, XYZW), XYZW, "the wide format read as itself keeps its alpha");
+        assert_eq!(view_selects(132, 67, XYZW), XYZW, "a texture only read is its own format");
+        for &(console, ..) in RENDERED_AS {
+            assert_eq!(format(console).unwrap().bytes, 4, "the footprints' stand-in, R32_UINT, has 4-byte elements");
         }
     }
 

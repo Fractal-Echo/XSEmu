@@ -396,11 +396,13 @@ unsafe impl Send for Resource {}
 unsafe impl Sync for Resource {}
 
 /// The host's description of a console one: the host's layout and flags, a depth format as its
-/// typeless family so shaders can read it, and unordered access wherever the host takes it
+/// typeless family so shaders can read it, a texture the title renders to or writes in a format the host does
+/// neither with in the format it's [`rendered_as`], and unordered access wherever the host takes it
 /// (`typed_uav` says which formats it writes through typed UAVs; a typeless format takes them when
 /// one of its members does), so write views are real UAVs.
 pub fn host_desc(console: &D3D12_RESOURCE_DESC, gpu_only: bool, typed_uav: impl Fn(u32) -> bool) -> D3D12_RESOURCE_DESC {
     let format = console.Format.0 as u32;
+    let format = rendered_as(console).or_else(|| dxgi::typeless_depth(format)).unwrap_or(format);
     let flags = states::host_resource_flags(console.Flags.0 as u32);
     let buffer = is_buffer(console);
     let writes = || dxgi::family_members(format).map_or_else(|| typed_uav(format), |m| m.iter().any(|&f| typed_uav(f)));
@@ -408,10 +410,32 @@ pub fn host_desc(console: &D3D12_RESOURCE_DESC, gpu_only: bool, typed_uav: impl 
     D3D12_RESOURCE_DESC {
         Layout: D3D12_TEXTURE_LAYOUT(states::host_texture_layout(console.Layout.0 as u32) as i32),
         Flags: D3D12_RESOURCE_FLAGS(flags as i32),
-        Format: DXGI_FORMAT(dxgi::typeless_depth(format).unwrap_or(format) as i32),
+        Format: DXGI_FORMAT(format as i32),
         Alignment: 0,
         ..*console
     }
+}
+
+/// The host format a texture is stored in when the title renders to or writes it (a render target or UAV) in a
+/// format the host does neither with ([`dxgi::rendered_as`]); none for every other resource.
+pub fn rendered_as(console: &D3D12_RESOURCE_DESC) -> Option<u32> {
+    const RENDERED: u32 = 0x1 | 0x4;
+    (!is_buffer(console) && console.Flags.0 as u32 & RENDERED != 0).then(|| dxgi::rendered_as(console.Format.0 as u32)).flatten()
+}
+
+/// The clear value a host resource in `host` takes for the title's: a value in the console format of a texture
+/// stored [`rendered_as`] another names the host's, with the alpha the console's format lacks 1, as its clears give.
+fn host_clear(clear: Option<&D3D12_CLEAR_VALUE>, console: &D3D12_RESOURCE_DESC, host: &D3D12_RESOURCE_DESC) -> Option<D3D12_CLEAR_VALUE> {
+    let stored = rendered_as(console).is_some();
+    clear.map(|&c| {
+        if !stored || c.Format != console.Format {
+            return c;
+        }
+        // SAFETY: a colour format's clear value holds a colour.
+        let mut color = unsafe { c.Anonymous.Color };
+        color[3] = 1.0;
+        D3D12_CLEAR_VALUE { Format: host.Format, Anonymous: D3D12_CLEAR_VALUE_0 { Color: color } }
+    })
 }
 
 /// A console texture's description as `xg_xs` takes it: the same fields in the same order.
@@ -576,7 +600,15 @@ impl Resource {
         let default = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         // SAFETY: valid descriptions and out pointer.
         unsafe {
-            gpu.CreateCommittedResource(&default, D3D12_HEAP_FLAG_NONE, &host_desc, host_state, clear.map(|c| c as *const _), &mut r)?
+            let clear = host_clear(clear, &desc, &host_desc);
+            gpu.CreateCommittedResource(
+                &default,
+                D3D12_HEAP_FLAG_NONE,
+                &host_desc,
+                host_state,
+                clear.as_ref().map(|c| c as *const _),
+                &mut r,
+            )?
         };
         let host = r.ok_or_else(|| invalid("no resource"))?;
         // SAFETY: a valid device and description.
@@ -629,8 +661,11 @@ impl Resource {
             return Ok(r);
         }
         let mut r: Option<ID3D12Resource> = None;
+        let clear = host_clear(clear, &desc, &host_desc);
         // SAFETY: valid descriptions and out pointer.
-        unsafe { gpu.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &host_desc, host_state, clear.map(|c| c as *const _), &mut r)? };
+        unsafe {
+            gpu.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &host_desc, host_state, clear.as_ref().map(|c| c as *const _), &mut r)?
+        };
         let host = r.ok_or_else(|| invalid("no resource"))?;
         // SAFETY: a valid device and description.
         let size = unsafe { gpu.GetResourceAllocationInfo(0, &[host_desc]) }.SizeInBytes;
