@@ -40,6 +40,14 @@ impl Default for Ledger {
 /// The process's ledger.
 pub static LEDGER: Ledger = Ledger::new();
 
+/// Bytes of the pagefile-backed sections charged with [`charge_section`]: committed memory the OS
+/// counts as shared, so outside the process's private bytes.
+static SECTIONS: AtomicI64 = AtomicI64::new(0);
+
+pub fn section_bytes() -> u64 {
+    SECTIONS.load(Ordering::Relaxed).max(0) as u64
+}
+
 /// Bytes held by an owner. Dropping it gives them back, so a charge can't be leaked or freed twice.
 #[must_use = "dropping a Charge credits its bytes back at once"]
 #[derive(Debug)]
@@ -47,6 +55,7 @@ pub struct Charge {
     owner: Owner,
     domain: Domain,
     bytes: u64,
+    section: bool,
 }
 
 impl Charge {
@@ -64,20 +73,33 @@ impl Charge {
 
     /// Changes the size in place, for allocations that grow or shrink.
     pub fn resize(&mut self, bytes: u64) {
-        LEDGER.add(self.owner, self.domain, to_i64(bytes) - to_i64(self.bytes));
+        let change = to_i64(bytes) - to_i64(self.bytes);
+        LEDGER.add(self.owner, self.domain, change);
+        if self.section {
+            SECTIONS.fetch_add(change, Ordering::Relaxed);
+        }
         self.bytes = bytes;
     }
 }
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        LEDGER.add(self.owner, self.domain, -to_i64(self.bytes));
+        self.resize(0);
     }
 }
 
 pub fn charge(owner: Owner, domain: Domain, bytes: u64) -> Charge {
     LEDGER.add(owner, domain, to_i64(bytes));
-    Charge { owner, domain, bytes }
+    Charge { owner, domain, bytes, section: false }
+}
+
+/// A RAM charge for a pagefile-backed section's committed bytes, which the process's private bytes
+/// leave out; the sampler adds them back to the process's total ([`section_bytes`]).
+pub fn charge_section(owner: Owner, bytes: u64) -> Charge {
+    SECTIONS.fetch_add(to_i64(bytes), Ordering::Relaxed);
+    let mut c = charge(owner, Domain::Ram, bytes);
+    c.section = true;
+    c
 }
 
 fn to_i64(bytes: u64) -> i64 {
@@ -87,6 +109,20 @@ fn to_i64(bytes: u64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_section_charge_counts_its_bytes_apart_until_dropped() {
+        let (before, ram) = (section_bytes(), LEDGER.bytes(Owner::Harness, Domain::Ram));
+        let mut c = charge_section(Owner::Harness, 100);
+        assert_eq!((section_bytes(), LEDGER.bytes(Owner::Harness, Domain::Ram)), (before + 100, ram + 100));
+        c.resize(40);
+        assert_eq!(section_bytes(), before + 40);
+        drop(c);
+        assert_eq!((section_bytes(), LEDGER.bytes(Owner::Harness, Domain::Ram)), (before, ram));
+        let plain = charge(Owner::Harness, Domain::Ram, 10);
+        assert_eq!(section_bytes(), before, "a plain charge is private bytes");
+        drop(plain);
+    }
 
     #[test]
     fn a_ledger_sums_per_owner_and_domain() {

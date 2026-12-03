@@ -25,6 +25,15 @@ pub struct OwnerRow {
 pub struct ProcessMemory {
     pub private_bytes: u64,
     pub working_set: u64,
+    /// Pagefile-backed sections the process holds ([`crate::ledger::section_bytes`]).
+    pub sections: u64,
+}
+
+impl ProcessMemory {
+    /// Committed RAM the process holds: its private bytes and its sections.
+    pub fn committed(&self) -> u64 {
+        self.private_bytes + self.sections
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,11 +91,11 @@ impl Default for Snapshot {
 }
 
 impl Snapshot {
-    /// The share of a domain's total the ledger can't name. The total is process private bytes for
-    /// RAM and DXGI's local usage for VRAM.
+    /// The share of a domain's total the ledger can't name. The total is the process's committed
+    /// RAM (private bytes and sections) for RAM and DXGI's local usage for VRAM.
     pub fn unattributed_share(&self, domain: Domain) -> f32 {
         let (unnamed, total) = match domain {
-            Domain::Ram => (self.unattributed_ram, self.process.private_bytes),
+            Domain::Ram => (self.unattributed_ram, self.process.committed()),
             Domain::Vram => (self.unattributed_vram, self.gpu_memory.map_or(0, |m| m.local_usage)),
         };
         if total == 0 { 0.0 } else { unnamed.max(0) as f32 / total as f32 }
@@ -100,7 +109,15 @@ impl Snapshot {
             .iter()
             .map(|&domain| {
                 let (total, unnamed) = match domain {
-                    Domain::Ram => (format!("{:.0} MB private", self.process.private_bytes as f64 / MB), self.unattributed_ram),
+                    Domain::Ram => (
+                        format!(
+                            "{:.0} MB committed ({:.0} MB private, {:.0} MB in sections)",
+                            self.process.committed() as f64 / MB,
+                            self.process.private_bytes as f64 / MB,
+                            self.process.sections as f64 / MB
+                        ),
+                        self.unattributed_ram,
+                    ),
                     Domain::Vram => (
                         self.gpu_memory.map_or("no adapter".into(), |m| {
                             format!("{:.0} MB local of a {:.0} MB budget", m.local_usage as f64 / MB, m.local_budget as f64 / MB)
@@ -277,7 +294,8 @@ fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits) -> Snapshot {
         }
     }
     owners.sort_by_key(|r| std::cmp::Reverse(r.bytes));
-    let unattributed_ram = raw.process.private_bytes as i64 - LEDGER.total(Domain::Ram);
+    let process = ProcessMemory { sections: crate::ledger::section_bytes(), ..raw.process };
+    let unattributed_ram = process.committed() as i64 - LEDGER.total(Domain::Ram);
     let unattributed_vram = gpu_memory.map_or(0, |m| m.local_usage as i64 - LEDGER.total(Domain::Vram));
 
     let pipeline_waits = waits.last_second(started);
@@ -298,7 +316,7 @@ fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits) -> Snapshot {
     Snapshot {
         cores: raw.cores,
         threads,
-        process: raw.process,
+        process,
         system: raw.system,
         adapter,
         gpu_memory,
@@ -334,7 +352,7 @@ mod tests {
             assert!(s.process.private_bytes > 0);
             assert!(s.system.total > 0);
             assert!(s.threads.iter().any(|t| t.name == "test/sampler" && t.role == Role::Io));
-            assert_eq!(s.unattributed_ram, s.process.private_bytes as i64 - LEDGER.total(Domain::Ram));
+            assert_eq!(s.unattributed_ram, s.process.committed() as i64 - LEDGER.total(Domain::Ram));
         }
         assert!(s.sample_ms >= 0.0);
     }
@@ -343,7 +361,7 @@ mod tests {
     fn the_memory_lines_name_each_owner_biggest_first_and_the_unnamed_rest() {
         const MB: i64 = 1024 * 1024;
         let s = Snapshot {
-            process: ProcessMemory { private_bytes: 1000 * MB as u64, working_set: 0 },
+            process: ProcessMemory { private_bytes: 600 * MB as u64, working_set: 0, sections: 400 * MB as u64 },
             gpu_memory: Some(GpuMemory {
                 local_usage: 400 * MB as u64,
                 local_budget: 8000 * MB as u64,
@@ -363,7 +381,7 @@ mod tests {
         assert_eq!(
             s.memory_lines(),
             [
-                "memory RAM: 1000 MB private; title.heap 700.0 MB, storage 50.0 MB; unnamed 250.0 MB (25%)",
+                "memory RAM: 1000 MB committed (600 MB private, 400 MB in sections); title.heap 700.0 MB, storage 50.0 MB; unnamed 250.0 MB (25%)",
                 "memory VRAM: 400 MB local of a 8000 MB budget; gpu.textures 300.0 MB; unnamed 100.0 MB (25%)",
             ]
         );

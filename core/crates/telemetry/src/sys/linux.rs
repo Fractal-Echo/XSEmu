@@ -89,7 +89,11 @@ fn kb_field(text: &str, key: &str) -> u64 {
 
 fn read_process() -> ProcessMemory {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    ProcessMemory { private_bytes: kb_field(&status, "RssAnon:") + kb_field(&status, "VmSwap:"), working_set: kb_field(&status, "VmRSS:") }
+    ProcessMemory {
+        private_bytes: kb_field(&status, "RssAnon:") + kb_field(&status, "VmSwap:"),
+        working_set: kb_field(&status, "VmRSS:"),
+        sections: 0,
+    }
 }
 
 fn read_system() -> SystemMemory {
