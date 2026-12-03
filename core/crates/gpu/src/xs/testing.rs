@@ -4509,6 +4509,26 @@ mod first_frames {
     }
 
     #[test]
+    fn serialized_pipelines_and_counter_sets_are_refused_with_no_object() {
+        use crate::xs::abi::{IID_PIPELINE_STATE, IID_XBOX_COUNTER_SET};
+        use crate::xs::com::E_NOTIMPL;
+        let Some(d) = title_device() else { return };
+        let desc = [0u64; 8];
+        for (method, iid) in [
+            ("DeserializeGraphicsPipelineStateX", &IID_PIPELINE_STATE),
+            ("DeserializeComputePipelineStateX", &IID_PIPELINE_STATE),
+            ("CreateCounterSetX", &IID_XBOX_COUNTER_SET),
+        ] {
+            let f: unsafe extern "system" fn(*mut c_void, *const c_void, *const Guid, *mut *mut c_void) -> Hresult =
+                call(d.as_raw(), method);
+            let mut out = std::ptr::dangling_mut::<c_void>();
+            // SAFETY: the method's shape, with a description of zeros.
+            assert_eq!(unsafe { f(d.as_raw(), desc.as_ptr().cast(), iid, &mut out) }, E_NOTIMPL, "{method}");
+            assert!(out.is_null(), "{method} leaves no object");
+        }
+    }
+
+    #[test]
     fn reset_x_reopens_a_list() {
         let Some(d) = title_device() else { return };
         let a = allocator(&d, 0);

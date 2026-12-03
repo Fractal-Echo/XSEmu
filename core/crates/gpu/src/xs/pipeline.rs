@@ -401,7 +401,7 @@ fn container_id(container: &[u8]) -> String {
 }
 
 /// The title's IID, for a failure's description.
-fn iid_of(iid: *const Guid) -> Option<Guid> {
+pub(super) fn iid_of(iid: *const Guid) -> Option<Guid> {
     // SAFETY: the title's IID, or null; read only to describe a failure.
     (!iid.is_null()).then(|| unsafe { iid.read_unaligned() })
 }
@@ -534,6 +534,41 @@ pub unsafe extern "system" fn create_from_stream(
     outcome(made, "ID3D12Device::CreatePipelineState", |why| {
         format!("p = {:?}, desc = {:?}, iid = {:?}, out = {:?}: {why}", p, read(desc), iid_of(iid), out)
     })
+}
+
+/// The first words of a title's deserialize description, for its failure line.
+fn desc_words(desc: *const c_void) -> Option<[u64; 4]> {
+    // SAFETY: the title's description, read only to describe a failure.
+    (!desc.is_null()).then(|| unsafe { desc.cast::<[u64; 4]>().read_unaligned() })
+}
+
+fn refuse_deserialize(site: &'static str, p: *mut Com<Device>, desc: *const c_void, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    failed(E_NOTIMPL, site, || format!("p = {:?}, desc = {:x?}, iid = {:?}, out = {:?}", p, desc_words(desc), iid_of(iid), out))
+}
+
+/// `DeserializeGraphicsPipelineStateX(desc, iid, out)`: a pipeline from the console driver's own serialized form,
+/// which the Core can't read yet, so the title builds the pipeline from its shaders instead.
+pub unsafe extern "system" fn deserialize_graphics_x(
+    p: *mut Com<Device>,
+    desc: *const c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    refuse_deserialize("ID3D12Device::DeserializeGraphicsPipelineStateX", p, desc, iid, out)
+}
+
+/// `DeserializeComputePipelineStateX(desc, iid, out)`: as `DeserializeGraphicsPipelineStateX`.
+pub unsafe extern "system" fn deserialize_compute_x(
+    p: *mut Com<Device>,
+    desc: *const c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    refuse_deserialize("ID3D12Device::DeserializeComputePipelineStateX", p, desc, iid, out)
 }
 
 /// `GetCachedBlob(out)`: the host's blob would mean nothing to the console's deserializer, so there is none.
