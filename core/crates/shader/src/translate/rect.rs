@@ -83,9 +83,13 @@ fn element(e: &crate::container::signature::Element) -> Result<Element, String> 
         3 => component::F32,
         n => return Err(format!("the vertex output {}{} has component type {n}", e.name, e.semantic_index)),
     };
-    let start_col = e.mask.trailing_zeros() as u8;
-    let cols = 8 - e.mask.leading_zeros() as u8 - start_col;
-    if e.mask == 0 || e.mask >> start_col != (1 << cols) - 1 {
+    let mask = e.mask & 0xF;
+    if mask == 0 || mask != e.mask {
+        return Err(format!("the vertex output {}{} has mask {:#x}", e.name, e.semantic_index, e.mask));
+    }
+    let start_col = mask.trailing_zeros() as u8;
+    let cols = 8 - mask.leading_zeros() as u8 - start_col;
+    if mask >> start_col != (1 << cols) - 1 {
         return Err(format!("the vertex output {}{} has mask {:#x}", e.name, e.semantic_index, e.mask));
     }
     Ok(Element {
@@ -122,5 +126,10 @@ mod tests {
             assert_eq!(verdict, Ok(()));
         }
         assert!(rect_gs(b"not a container").is_err());
+        for mask in [0, 0b101, 0x10] {
+            let part = crate::container::signature::build::part(&[("ATTR", 0, 0, 1, mask)]);
+            let bad = crate::container::build::dxbc(&[(b"OSG1", &part)]);
+            assert!(rect_gs(&bad).unwrap_err().contains("mask"), "{mask:#x}");
+        }
     }
 }
