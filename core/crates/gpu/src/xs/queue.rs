@@ -157,7 +157,7 @@ impl Queue {
         let mut idle = Idle::new(&device.inner.gpu.device)?;
         let thread_name = format!("gpu.submit/{name}");
         let thread = spawn(&thread_name, Role::GpuSubmit, move || {
-            let _scope = owner_scope(Owner::TitleGraphics);
+            let _scope = owner_scope(Owner::GpuObjects);
             loop {
                 match rx.recv_timeout(HARVEST) {
                     Ok(op) => run(&submit, &mut timer, &mut idle, op),
@@ -530,7 +530,7 @@ unsafe extern "system" fn present_x(p: This, count: u32, planes: *const PlanePar
 /// Maps pool pages as `batches` say once the queue's work before it is done, as the console's
 /// remap waits for the work that may still use the old pages, and returns when they are mapped.
 fn remap(q: &Queue, site: &'static str, batches: &[(u64, Vec<Range>)], pool: u64, pool_pages: u64) -> Hresult {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let fail = |hr: Hresult, why: String| failures::failed(hr, site, || why);
     let remaps = match pages::plan(batches.iter().map(|(at, r)| (*at, &r[..])), pool, pool_pages) {
         Ok(r) => r,
@@ -586,7 +586,7 @@ unsafe extern "system" fn copy_page_mappings(
     _flags: u32,
 ) -> Hresult {
     const SITE: &str = "ID3D12CommandQueue::CopyPageMappingsX";
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     // SAFETY: the title's ranges.
     let Some(r) = (unsafe { ranges(ranges_at, count) }) else {
         return failures::failed(E_INVALIDARG, SITE, || format!("{count} ranges at null"));
@@ -596,7 +596,7 @@ unsafe extern "system" fn copy_page_mappings(
 
 /// `ClearPageMappingsX(destination, pages, flags)`: unmaps the pages.
 unsafe extern "system" fn clear_page_mappings(p: This, at: u64, count: u32, _flags: u32) -> Hresult {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     remap(this(p), "ID3D12CommandQueue::ClearPageMappingsX", &[(at, vec![Range { kind: 2, start: 0, count }])], 0, 0)
 }
 
@@ -610,7 +610,7 @@ unsafe extern "system" fn copy_page_mappings_batch(
     _flags: u32,
 ) -> Hresult {
     const SITE: &str = "ID3D12CommandQueue::CopyPageMappingsBatchX";
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     if count != 0 && batches.is_null() {
         return failures::failed(E_INVALIDARG, SITE, || format!("{count} batches at null"));
     }

@@ -193,7 +193,7 @@ fn buffer(b: &Buffer) -> Vec<Barrier> {
 
 /// `Barrier(group count, groups)`.
 unsafe extern "system" fn barrier(p: *mut Com<GraphicsList>, count: u32, groups: *const Group) {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     if count == 0 || groups.is_null() {
         return;
     }

@@ -31,7 +31,7 @@ pub fn failed(hr: i32, site: &'static str, inputs: impl FnOnce() -> String) -> i
 pub fn failed_in(module: &str, hr: i32, site: &'static str, inputs: impl FnOnce() -> String) -> i32 {
     if hr < 0 && ON.load(Ordering::Relaxed) {
         let n = counted(site, hr);
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         if n == 1 {
             eprintln!("xsemu-core: {module}: {site} failed with {:#010x}: {}", hr as u32, inputs());
         } else if power_of_ten(n) {
@@ -46,7 +46,7 @@ pub fn failed_in(module: &str, hr: i32, site: &'static str, inputs: impl FnOnce(
 pub fn failed_each(hr: i32, site: &'static str, why: &str, inputs: impl FnOnce() -> String) -> i32 {
     if hr < 0 && ON.load(Ordering::Relaxed) {
         let n = counted(site, hr);
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let new = REASONS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert((site, hr, why.to_owned()));
         if new {
             eprintln!("xsemu-core: d3d12_xs: {site} failed with {:#010x}: {}", hr as u32, inputs());
@@ -62,7 +62,7 @@ pub fn failed_each(hr: i32, site: &'static str, why: &str, inputs: impl FnOnce()
 /// with `inputs`, then counted.
 pub fn noted(site: &'static str, inputs: impl FnOnce() -> String) {
     if ON.load(Ordering::Relaxed) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
         let n = notes.get_or_insert_with(HashMap::new).entry(site).or_insert(0);
         *n += 1;
@@ -74,7 +74,7 @@ pub fn noted(site: &'static str, inputs: impl FnOnce() -> String) {
 
 /// Every noted site with its count, the most noted first.
 pub fn notes() -> Vec<(&'static str, u64)> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
     let mut all: Vec<_> = notes.iter().flatten().map(|(&site, &n)| (site, n)).collect();
     all.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
@@ -87,7 +87,7 @@ pub fn log_failures() -> bool {
 
 /// Every site that failed while logging was on, with its result and count, the most failed first.
 pub fn sites() -> Vec<(&'static str, i32, u64)> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let mut all: Vec<_> = seen.iter().flatten().map(|(&(site, hr), &n)| (site, hr, n)).collect();
     all.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(b.0)));
@@ -100,7 +100,7 @@ pub fn count(site: &'static str, hr: i32) -> u64 {
 }
 
 fn counted(site: &'static str, hr: i32) -> u64 {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let n = seen.get_or_insert_with(HashMap::new).entry((site, hr)).or_insert(0);
     *n += 1;

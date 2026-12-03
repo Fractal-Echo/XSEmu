@@ -39,7 +39,7 @@ static VIEWS: Mutex<BTreeMap<u64, (u64, Section, u64)>> = Mutex::new(BTreeMap::n
 pub fn insert(address: u64, len: u64, section: Section, offset: u64) -> bool {
     let end = address.checked_add(len);
     let inside = offset.checked_add(len).is_some_and(|e| len != 0 && e <= section.size);
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::CoreHeap);
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let (Some(end), true) = (end, inside) else { return false };
     if views.range(..end).next_back().is_some_and(|(_, (e, _, _))| *e > address) {
@@ -53,7 +53,7 @@ pub fn insert(address: u64, len: u64, section: Section, offset: u64) -> bool {
 /// keeps its part outside the range.
 pub fn remove(address: u64, len: u64) {
     let end = address.saturating_add(len);
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::CoreHeap);
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let hit: Vec<_> = views.range(..end).rev().map(|(&s, &v)| (s, v)).take_while(|(_, (e, _, _))| *e > address).collect();
     for (start, (stop, section, offset)) in hit {

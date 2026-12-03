@@ -179,7 +179,7 @@ pub fn host_root(device: &Device) -> Result<ID3D12RootSignature, Hresult> {
     device
         .compute_root
         .get_or_init(|| {
-            let _scope = owner_scope(Owner::TitleGraphics);
+            let _scope = owner_scope(Owner::GpuObjects);
             make_root(&device.gpu.device, &[(USER_DATA, D3D12_SHADER_VISIBILITY_ALL), (BINDINGS, D3D12_SHADER_VISIBILITY_ALL)])
                 .map_err(|e| e.code().0)
         })
@@ -192,7 +192,7 @@ pub fn graphics_root(device: &Device) -> Result<ID3D12RootSignature, Hresult> {
     device
         .graphics_root
         .get_or_init(|| {
-            let _scope = owner_scope(Owner::TitleGraphics);
+            let _scope = owner_scope(Owner::GpuObjects);
             let mut params: Vec<_> = Stage::ALL.iter().map(|&s| (USER_DATA, visibility(s))).collect();
             params.push((BINDINGS, D3D12_SHADER_VISIBILITY_ALL));
             make_root(&device.gpu.device, &params).map_err(|e| e.code().0)
@@ -326,7 +326,7 @@ unsafe fn create(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Result<Hresult, Refusal> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let call = pipeline_stats::Call::start();
     if cs.is_null() || cs_bytes == 0 {
         return Err((E_INVALIDARG, "no compute shader".into()));
@@ -435,7 +435,7 @@ unsafe fn create_graphics_from(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Result<Hresult, Refusal> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let call = pipeline_stats::Call::start();
     let g = g.map_err(refused)?;
     for code in [g.vs, g.ps, g.ds, g.hs, g.gs, g.amplification, g.mesh] {
@@ -592,7 +592,7 @@ unsafe fn derive_graphics(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Result<Hresult, Refusal> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let call = pipeline_stats::Call::start();
     // SAFETY: the caller's contract.
     let base = unsafe { super::com::downcast::<PipelineState>(base) }.ok_or((E_INVALIDARG, "no base pipeline".to_string()))?;
@@ -647,7 +647,7 @@ fn compiled(
         return pipeline_stats::time(&STATS.compiles, || compile(&host)).map(|h| Pending::ready(Ok(h)));
     }
     Ok(Pending::make(move || {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let made = pipeline_stats::time(&STATS.compiles, || compile(&host));
         if let Err((hr, why)) = &made {
             STATS.late_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -890,7 +890,7 @@ unsafe fn deserialize_compute(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Result<Hresult, Refusal> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let call = pipeline_stats::Call::start();
     let d = read(desc).ok_or((E_INVALIDARG, String::new()))?;
     // SAFETY (each block): the caller's contract.
@@ -921,7 +921,7 @@ unsafe fn deserialize_graphics(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Result<Hresult, Refusal> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let call = pipeline_stats::Call::start();
     let d = read(desc).ok_or((E_INVALIDARG, String::new()))?;
     if let Some(what) = d.unbuilt() {

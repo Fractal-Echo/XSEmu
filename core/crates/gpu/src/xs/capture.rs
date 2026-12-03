@@ -21,7 +21,7 @@ static CAPTURE: Mutex<Option<Capture>> = Mutex::new(None);
 
 /// Captures into `folder` from now on (made if missing), or stops with `None`.
 pub fn set_folder(folder: Option<PathBuf>) -> std::io::Result<()> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let capture = match folder {
         Some(folder) => {
             std::fs::create_dir_all(&folder)?;
@@ -35,7 +35,7 @@ pub fn set_folder(folder: Option<PathBuf>) -> std::io::Result<()> {
 
 /// Writes `container` to the capture folder, once per distinct container, while capturing.
 pub fn capture(container: &[u8]) {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let mut guard = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(c) = guard.as_mut() else { return };
     let name = name(container);

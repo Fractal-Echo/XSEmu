@@ -47,7 +47,7 @@ use crate::xs::com::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, 
 /// (`gpu.log_failures`) with `inputs`, which never reads the title's output buffers.
 /// The heap work of every export and method is the title's graphics memory.
 fn checked(site: &'static str, inputs: impl FnOnce() -> String, body: impl FnOnce() -> i32) -> i32 {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     crate::xs::failures::failed_in("xg_xs", body(), site, inputs)
 }
 
