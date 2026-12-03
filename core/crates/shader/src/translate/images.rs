@@ -212,7 +212,8 @@ pub(super) fn reads_sampler(op: Op) -> bool {
 /// a load beside one is refused by name, as is a mip load that may read the write view (it is one mip). A
 /// sample from the same constant descriptor as a store is refused by name. One told apart as the program runs samples
 /// the read view, or at the store's slot filters the write view's texels in the shader as its S# says as the program runs
-/// ([`Filter`]), so it must be `image_sample_lz` or `image_sample_l`; others are refused by name. Its S# is constant (a
+/// ([`Filter`]), so it must be `image_sample_lz`, `image_sample_l`, `image_sample` or `image_sample_b` (whose level is
+/// the one its derivatives pick from the read view); others are refused by name. Its S# is constant (a
 /// static sampler, which `statics` places on the host) or read from a table or a sampler heap, by one load or followed.
 pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut PlaceSampler<'_>) -> Result<(Bounds, Follows)> {
     let mut found = Vec::new();
@@ -284,7 +285,7 @@ pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut Plac
             {
                 return Err(Refusal::Form(
                     *op,
-                    "a sample with explicit derivatives, a comparison, an offset or a clamp from an image a store may reach through another descriptor",
+                    "a sample with explicit derivatives from an image a store may reach through another descriptor",
                 ));
             }
             _ => {}
@@ -472,16 +473,21 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         Some(Lod::Implicit { .. }) if matches!(bound.view, View::WriteIfStoredAt(_)) => {
             let view = cx.heap_view(read, kind, false, F32 | 4 << 8, false);
             let sampler = bound.sampler.as_ref().map(|at| sampler_of_bound(cx, at, false)).expect("a sample's sampler");
-            let spatial = coords - usize::from(matches!(m.dim, 4 | 5));
-            let lod = implicit_lod(cx, view, sampler, &address[..spatial]);
-            Some(match bias {
-                Some(bias) => cx.b.bin(BinOp::Add, lod, bias),
-                None => lod,
-            })
+            let mut lod = implicit_lod(cx, view, sampler, &address[..spatial]);
+            if let Some(bias) = bias {
+                let (low, high) = (cx.f32(-16.0), cx.f32(15.99));
+                let bias = cx.op_call("dx.op.binary.f32", 35, cx.t.f32, &[cx.t.f32, cx.t.f32], RN, &[bias, low]);
+                let bias = cx.op_call("dx.op.binary.f32", 36, cx.t.f32, &[cx.t.f32, cx.t.f32], RN, &[bias, high]);
+                lod = cx.b.bin(BinOp::Add, lod, bias);
+            }
+            let (zero, float) = (cx.i32(0), cx.f32(0.0));
+            let integer = cx.b.cmp(Pred::INe, class, zero);
+            Some(cx.b.select(integer, float, lod))
         }
         _ => None,
     };
-    let (class, views, write) = views(cx, &bound, position, read, class, m, level);
+    let quad = matches!(sampled, Some(Lod::Implicit { .. }));
+    let (class, views, write) = views(cx, &bound, position, read, class, m, level, quad);
     let word3 = (!store && views.contains(&true)).then(|| cx.get(Slot::from(m.srsrc) + 3));
     let sampler = bound.sampler.as_ref().map(|at| sampler_of_bound(cx, at, compared));
     let lod = match op.name() {
@@ -706,9 +712,12 @@ fn components(cx: &mut Ctx<'_, '_>, regs: &[u32], comps: usize, a16: bool, float
 
 /// Which views an access may take (the read view, the write view or either, as [`View`] says) and the switch value
 /// that picks a block for each: the T#'s number class, plus 3 where the write view is the one; and the write view's
-/// index where it may take it. A sample that reads past its first level ([`past_level_0`], or for `image_sample_l` at
-/// `level`, [`reads_past_level_0`]), or whose S# asks for what [`filtered`] doesn't do ([`Filter::unfiltered`]), takes the
-/// read view, as the write view holds the first level only.
+/// index where it may take it. A sample that reads past its first level ([`past_level_0`], or at `level`, its explicit
+/// one or the one its derivatives pick, [`reads_past_level_0`]), or whose S# asks for what [`filtered`] doesn't do
+/// ([`Filter::unfiltered`]), takes the read view, as the write view holds the first level only. With `quad` (a sample
+/// with implicit derivatives) every lane of a quad takes the read view where one does, so the read view's sample has
+/// the whole quad for its derivatives.
+#[allow(clippy::too_many_arguments)]
 fn views(
     cx: &mut Ctx<'_, '_>,
     bound: &Bound,
@@ -717,6 +726,7 @@ fn views(
     class: Value,
     m: &Mimg,
     level: Option<Value>,
+    quad: bool,
 ) -> (Value, &'static [bool], Option<Value>) {
     let (srsrc, ssamp) = (m.srsrc, m.ssamp);
     let write = (bound.view != View::Read).then(|| cx.write_view(read));
@@ -738,6 +748,9 @@ fn views(
                     Some(level) => reads_past_level_0(cx, srsrc, ssamp, level),
                     None => past_level_0(cx, srsrc),
                 };
+                if quad {
+                    past_level_0 = quad_any(cx, past_level_0);
+                }
                 let unfiltered = Filter::unfiltered(cx, ssamp, bound.gather);
                 past_level_0 = cx.b.bin(BinOp::Or, past_level_0, unfiltered);
                 let yes = cx.b.module.i1(true);
@@ -1117,6 +1130,19 @@ impl Filter {
 
 /// The level a sample with implicit derivatives through `view` and `sampler` picks at the float coordinates `c` (its
 /// spatial ones), before any clamp: `CalculateLevelOfDetailUnclamped`, which reads the view's size only.
+/// Whether the i1 `x` holds in any lane of the quad: it or its `QuadReadAcrossX`, `Y` or `Diagonal`.
+fn quad_any(cx: &mut Ctx<'_, '_>, x: Value) -> Value {
+    let (one, zero) = (cx.i32(1), cx.i32(0));
+    let v = cx.b.select(x, one, zero);
+    let mut any = v;
+    for kind in 0..3 {
+        let kind = cx.b.module.i8(kind);
+        let other = cx.op_call("dx.op.quadOp.i32", 123, cx.t.i32, &[cx.t.i32, cx.t.i8], NU, &[v, kind]);
+        any = cx.b.bin(BinOp::Or, any, other);
+    }
+    cx.b.cmp(Pred::INe, any, zero)
+}
+
 fn implicit_lod(cx: &mut Ctx<'_, '_>, view: Value, sampler: Value, c: &[Value]) -> Value {
     let undef = cx.b.module.undef(cx.t.f32);
     let coords: Vec<Value> = (0..3).map(|i| c.get(i).copied().unwrap_or(undef)).collect();
@@ -1342,8 +1368,8 @@ fn past_level_0(cx: &mut Ctx<'_, '_>, srsrc: u8) -> Value {
     cx.b.bin(BinOp::And, clamped, levels)
 }
 
-/// Whether `image_sample_l` at `level` (f32) through the T# in SGPRs from `srsrc` reads past its first level: the T#
-/// has more than one level, and the level or its MIN_LOD is above 0.
+/// Whether a sample at `level` (f32) through the T# in SGPRs from `srsrc` reads past its first level: the T# has more
+/// than one level, and the level or its MIN_LOD is above 0.
 fn reads_past_level_0(cx: &mut Ctx<'_, '_>, srsrc: u8, ssamp: u8, level: Value) -> Value {
     let clamped = t_min_lod(cx, srsrc);
     let above = level_above_0(cx, ssamp, level);
@@ -1352,7 +1378,7 @@ fn reads_past_level_0(cx: &mut Ctx<'_, '_>, srsrc: u8, ssamp: u8, level: Value) 
     cx.b.bin(BinOp::And, above, levels)
 }
 
-/// Whether `image_sample_l` at `level` (f32) minifies under the S# in SGPRs from `ssamp`, as D3D clamps the level to the
+/// Whether a sample at `level` (f32) minifies under the S# in SGPRs from `ssamp`, as D3D clamps the level to the
 /// S#'s MAX_LOD first: the level is above 0 or NaN (which the clamp makes MAX_LOD), and MAX_LOD is above 0.
 fn level_above_0(cx: &mut Ctx<'_, '_>, ssamp: u8, level: Value) -> Value {
     let zero = cx.f32(0.0);

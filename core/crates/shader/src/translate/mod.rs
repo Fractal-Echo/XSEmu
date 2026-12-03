@@ -467,7 +467,7 @@ fn flags(m: &Module, resources: &[Resource], double_ext: bool) -> (u64, u64) {
         flags |= 1 << 20;
         features |= 0x8000;
     }
-    if m.declares(|name| name.starts_with("dx.op.wave")) {
+    if m.declares(|name| name.starts_with("dx.op.wave") || name.starts_with("dx.op.quadOp")) {
         flags |= 1 << 19;
         features |= 0x4000;
     }

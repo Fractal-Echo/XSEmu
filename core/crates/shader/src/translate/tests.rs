@@ -920,7 +920,7 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     };
     assert_eq!(
         sample_beside("image_sample_d", [0, 0xFFF << 12, 0, 0]),
-        format!("image_sample_d with a sample with explicit derivatives, a comparison, an offset or a clamp {beside}")
+        format!("image_sample_d with a sample with explicit derivatives {beside}")
     );
     for words in [
         [1 << 9, 0xFFF << 12, 0, 0],

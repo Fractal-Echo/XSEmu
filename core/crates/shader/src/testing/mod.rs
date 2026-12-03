@@ -2898,9 +2898,9 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// 2D array images of float formats, at level 0 and at a level past the image's one mip, and of an integer format.
 /// Then samples like them in a pixel program at the level the derivatives pick (the images have one): `image_sample`
 /// (also of the integer image), `image_sample_b` and `image_sample_d` of the 2D array; and `image_sample` and
-/// `image_sample_b` (at levels -1 and 0.5) beside a store (out of the image) through a T# read at an SGPR offset
-/// that names the stored image, filtered in the shader through its write view at the level the read view's
-/// derivatives pick.
+/// `image_sample_b` (at levels -1 and 0.5: a constant V and half the U above) beside a store (out of the image) through
+/// a T# read at an SGPR offset that names the stored image, filtered in the shader through its write view (bilinear
+/// either way, as the reference has no derivatives to pick a level with).
 /// Then D16 and A16 loads and stores (of fewer than four channels, the rest written as 0) of unorm, uint and float
 /// images. Then samples through T#s read at SGPR offsets beside a store (out of the image, so the texels stay as filled):
 /// one names the stored image, filtered in the shader through its write view (bilinear with clamp, point with wrap,
@@ -3114,7 +3114,7 @@ fn image_cases() -> Vec<Case> {
         a.v("v_mov_b32", 77, &[Int(0)]);
         a.image("image_store", 76, 76, 40, 0, 0x1, 1);
         a.v("v_mul_f32", 81, &[Float(crate::isa::InlineFloat::Half), v(42)]);
-        a.v("v_mul_f32", 82, &[Float(crate::isa::InlineFloat::Half), v(43)]);
+        a.v("v_mov_b32", 82, &[Literal(0.375f32.to_bits())]);
         a.v("v_mov_b32", 80, &[Literal(1.5f32.to_bits())]);
         a.image("image_sample", 72, 81, 64, 52, 0xF, 1);
         a.image("image_sample_b", 76, 80, 64, 52, 0xF, 1);
