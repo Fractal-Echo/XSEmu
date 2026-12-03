@@ -413,6 +413,13 @@ mod tests {
     }
 
     #[test]
+    fn a_heap_takes_sizes_that_are_not_whole_pages() {
+        let heap = Heap::new((4 << 20) + 0x6e00, 0x22_6e00).unwrap();
+        assert!(heap.alloc(0x22_6e00, 4, ALLOC_NONCACHED).is_ok());
+        assert!(heap.alloc((4 << 20) + 0x6e00, 4, ALLOC_CACHED).is_ok());
+    }
+
+    #[test]
     fn the_heap_maps_both_ways_and_refuses_what_the_console_refuses() {
         let heap = Heap::new(4 << 20, 1 << 16).unwrap();
         let (p, apu) = heap.alloc(100, 64, ALLOC_CACHED).unwrap();

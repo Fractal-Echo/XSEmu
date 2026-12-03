@@ -97,7 +97,7 @@ impl Region {
 
     fn span(&self, offset: usize, len: usize) -> std::io::Result<std::ops::Range<usize>> {
         let s = page_span(offset, len);
-        if s.end > self.len {
+        if s.end > self.len.next_multiple_of(PAGE) {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "range outside the region"));
         }
         Ok(s)
@@ -186,6 +186,15 @@ mod tests {
         let again = Region::reserve(Some(at), 0x10000, Owner::TitleImage).unwrap();
         assert_eq!(again.base(), at, "a released region's address can be reserved exactly");
         assert!(Region::reserve(Some(at), 0x10000, Owner::TitleImage).is_err(), "taken addresses are refused");
+    }
+
+    #[test]
+    fn a_region_of_part_of_a_page_covers_its_last_page() {
+        let len = 0x22_6e00;
+        let mut r = Region::reserve(None, len, Owner::Audio).unwrap();
+        r.commit(0, len, Protect::ReadWrite).unwrap();
+        r.protect(len - 1, 1, Protect::Read).unwrap();
+        assert!(r.commit(len, PAGE, Protect::ReadWrite).is_err(), "nothing past the last page");
     }
 
     #[test]
