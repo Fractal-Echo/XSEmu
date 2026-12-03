@@ -10,7 +10,7 @@ both:
 | Was | Came from | Where to find it |
 |---|---|---|
 | The legacy Core, `crates/xcl` (with `xcl-bcpack`, `xcl-dxil`, `xcl-cgbj`, `xcl-dlss-shim`, the root Cargo workspace, `tests/`) | [XCL](https://github.com/xcl-dev/xcl) at [`f311ca5`](https://github.com/xcl-dev/xcl/tree/f311ca5b969ce2e7303495ccd12c1eed74668383), with general fixes merged from XCL's `main` | `git show 987651c:UPSTREAM.md` (XCL's own README), `git show 987651c:HANDOFF.md` (its status notes) |
-| XSEmu Core, `core/` | [VIctory-NVIDIA](https://git.gtahub.st/github/trustno1-coder--VIctory-NVIDIA) at `v2026.11.29.04` (its GitHub repository is under a DMCA block; this is its copy on git.gtahub.st), imported as a subtree with its history; the project continues as [Darner](https://git.gtahub.st/TrustNo1/Darner) | `git show 987651c:core/README.md`; the import commit's second parent is upstream's tag |
+| XSEmu Core, `core/` | [VIctory-NVIDIA](https://git.gtahub.st/github/trustno1-coder--VIctory-NVIDIA) at `v2026.11.29.04` (its GitHub repository is under a DMCA block; this is its copy on the community mirror), imported as a subtree with its history; the project continues as [Darner](https://git.gtahub.st/TrustNo1/Darner) | `git show 987651c:core/README.md`; the import commit's second parent is upstream's tag |
 
 Their third-party entries left `THIRD_PARTY.md` with the code (`git show 987651c:THIRD_PARTY.md`).
 Credit for the loader, the runtime shims, the recompiler and the test suite of the legacy Core goes

@@ -80,7 +80,7 @@ QString refusal(const RunnerSpec& spec, int status, const QString& errorString)
         return QStringLiteral("%1's rate limit was reached").arg(spec.forgeName());
     if (status > 0)
         return QStringLiteral("%1 answered %2").arg(spec.forgeName()).arg(status);
-    return errorString;
+    return RunnerSpec::forPeople(errorString);
 }
 
 QString suffixOf(const QString& name)
@@ -277,7 +277,7 @@ RunnerUpdate::Entry entryFromJson(const QJsonObject& o)
         entry.tag = o.value(QLatin1String("tag")).toString();
     }
     entry.publishedAt = QDateTime::fromString(o.value(QLatin1String("publishedAt")).toString(), Qt::ISODate);
-    entry.from = o.value(QLatin1String("from")).toString();
+    entry.from = RunnerSpec::forPeople(o.value(QLatin1String("from")).toString());
     return entry;
 }
 

@@ -98,7 +98,7 @@ void TestLibrary::attrsMirrorTheEmulator()
 
 void TestLibrary::titleDirName()
 {
-    QCOMPARE(Paths::titleDirName(QStringLiteral("Rockstar.Games_1-2")), QStringLiteral("Rockstar.Games_1-2"));
+    QCOMPARE(Paths::titleDirName(QStringLiteral("Contoso.Games_1-2")), QStringLiteral("Contoso.Games_1-2"));
     QCOMPARE(Paths::titleDirName(QStringLiteral("My Game: Deluxe")), QStringLiteral("My_Game__Deluxe"));
     QCOMPARE(Paths::titleDirName(QString()), QStringLiteral("title"));
     QCOMPARE(Paths::titleDirName(QString::fromUtf8("Caf\xC3\xA9")), QString::fromUtf8("Caf\xC3\xA9"));

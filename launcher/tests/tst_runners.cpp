@@ -257,16 +257,16 @@ void TestRunners::aRunnerOnAForgeIsFetchedFromIt()
 {
     RunnerSpec r;
     r.repo = QStringLiteral("github/owner--fork");
-    r.forge = QStringLiteral("https://git.gtahub.st/");
+    r.forge = QStringLiteral("https://forge.example.org/");
     r.install = RunnerSpec::Install::ReleaseAsset;
     r.releaseTag = QStringLiteral("v1.2");
     r.assetName = QStringLiteral("fork-1.2-win64.zip");
-    QCOMPARE(r.repoUrl(), QStringLiteral("https://git.gtahub.st/github/owner--fork"));
-    QCOMPARE(r.forgeName(), QStringLiteral("git.gtahub.st"));
-    QCOMPARE(r.sourceLabel(), QStringLiteral("git.gtahub.st/github/owner--fork"));
-    QCOMPARE(r.cloneUrl(), QStringLiteral("https://git.gtahub.st/github/owner--fork.git"));
+    QCOMPARE(r.repoUrl(), QStringLiteral("https://forge.example.org/github/owner--fork"));
+    QCOMPARE(r.forgeName(), QStringLiteral("forge.example.org"));
+    QCOMPARE(r.sourceLabel(), QStringLiteral("forge.example.org/github/owner--fork"));
+    QCOMPARE(r.cloneUrl(), QStringLiteral("https://forge.example.org/github/owner--fork.git"));
     QCOMPARE(r.fetchUrls(), QStringList{r.cloneUrl()});
-    QCOMPARE(r.downloadUrl(), QStringLiteral("https://git.gtahub.st/github/owner--fork/releases/download/v1.2/fork-1.2-win64.zip"));
+    QCOMPARE(r.downloadUrl(), QStringLiteral("https://forge.example.org/github/owner--fork/releases/download/v1.2/fork-1.2-win64.zip"));
 
     r.forge.clear();
     r.repo = QStringLiteral("owner/fork");
@@ -438,8 +438,7 @@ void TestRunners::mandyAndVictoryLite()
     QCOMPARE(m->artifacts.first().second, QStringLiteral("leonida.exe"));
     QVERIFY(m->fetches.isEmpty()); // the repository carries what the runtime build needs
     QVERIFY(m->buildNote.contains(QStringLiteral("long build")));
-    QVERIFY(m->note.contains(QStringLiteral("your own dump")));
-    QVERIFY(m->note.contains(QStringLiteral("never bundles")));
+    QVERIFY(m->note.contains(QStringLiteral("Nothing goes online")));
     // its own console switch takes the game's setting
     const auto lockhart = m->tokens(QStringLiteral("/g"), gameExe, QStringLiteral("T"), QStringLiteral("lockhart"), 0);
     QCOMPARE(RunnerSpec::expand(m->launchArgs, lockhart),
@@ -457,7 +456,7 @@ void TestRunners::mandyAndVictoryLite()
     QVERIFY2(env.contains(QStringLiteral("LEONIDA_DATA_DIR=") + mandyDir + QStringLiteral("/data")), qPrintable(env.join(QLatin1Char(' '))));
     QVERIFY2(env.contains(QStringLiteral("LEONIDA_PIPELINE_BOOK=1")), qPrintable(env.join(QLatin1Char(' '))));
     QCOMPARE(m->configPaths.size(), 3);
-    // its own play script translates shaders.rpf first, then builds the pipelines earlier runs drew
+    // its own play script translates the title's shader archive first, then builds the pipelines earlier runs drew
     QVERIFY(m->supportsPrecache());
     QCOMPARE(m->precache.size(), 2);
     QCOMPARE(RunnerSpec::expand(m->precache.first().args, lockhart).mid(0, 2), (QStringList{QStringLiteral("shaders"), QStringLiteral("--jobs")}));
@@ -517,7 +516,7 @@ void TestRunners::mandyAndVictoryLite()
     QCOMPARE(lite->artifacts.first().first, QStringLiteral("x86_64-pc-windows-msvc/release/victory.exe"));
     QCOMPARE(lite->artifacts.first().second, QStringLiteral("victory.exe"));
     QVERIFY(lite->buildNote.contains(QStringLiteral("long build")));
-    QVERIFY(lite->note.contains(QStringLiteral("never bundles")));
+    QVERIFY(lite->note.contains(QStringLiteral("hardware mesh shaders")));
     // its own 4 GB command line: always a Series S, as its Play-4GB-VRAM.cmd starts it, and declared
     // so the console row is pinned instead of silently ignored
     QCOMPARE(lite->consoleOnly, QStringLiteral("lockhart"));
@@ -582,7 +581,7 @@ void TestRunners::foxhound()
     QCOMPARE(f->releaseTag, QStringLiteral("v0.8.3.5"));
     QCOMPARE(f->assetName, QStringLiteral("foxhound-windows-x64.zip"));
     QCOMPARE(f->assetSha256, QStringLiteral("ee8459b799fb3400f403bb8d399684d39684f19eb61b76182994b40e52af53d4"));
-    // its copy on git.gtahub.st serves the same zip when GitHub does not
+    // its copy on the community mirror serves the same zip when GitHub does not
     QCOMPARE(f->downloadUrls(), (QStringList{QStringLiteral("https://github.com/readmet3xt-lab/foxhound/releases/download/v0.8.3.5/foxhound-windows-x64.zip"),
                                              QStringLiteral("https://git.gtahub.st/github/readmet3xt-lab--foxhound/releases/download/v0.8.3.5/foxhound-windows-x64.zip")}));
     QCOMPARE(f->executable, QStringLiteral("victory.exe"));
@@ -590,8 +589,7 @@ void TestRunners::foxhound()
     QVERIFY(f->toolchains.isEmpty()); // a release: nothing to build, and no tool notice blocks it
     QCOMPARE(f->runtimeFile, QStringLiteral("D3D12/D3D12Core.dll")); // Windows 10 needs Microsoft's runtime beside it
     QVERIFY(f->runtimeHint.contains(QStringLiteral("get-d3d12")));
-    QVERIFY(f->note.contains(QStringLiteral("your own dump")));
-    QVERIFY(f->note.contains(QStringLiteral("never bundles")));
+    QVERIFY(f->note.contains(QStringLiteral("Nothing goes online")));
     QVERIFY(f->note.contains(QStringLiteral("Windows 10")));
     QVERIFY(f->note.contains(QStringLiteral("get-d3d12")));
     QVERIFY(f->note.contains(QStringLiteral("unsigned")));
@@ -1140,7 +1138,7 @@ void TestRunners::openScarlettSettingsReachItsRuns()
 }
 
 // VIctory-NVIDIA's GitHub release went with the repository (HTTP 451): Darner, the same program under
-// its new name, installs in its place. Its author's repository is on git.gtahub.st now, with no releases
+// its new name, installs in its place. Its author's repository is on the community mirror now, with no releases
 // yet, so the pinned exe comes from its mirrors (the copy of its gone Codeberg home serves it), pinned by
 // its SHA-256, and the update check asks the same homes in the same order. Its switches are DARNER_*, its home
 // is its own runner folder, MFG Unlocker stays off.
@@ -1161,7 +1159,7 @@ void TestRunners::darnerReplacesVictoryNvidia()
     QCOMPARE(dn->downloadUrls(), (QStringList{QStringLiteral("https://git.gtahub.st/TrustNo1/Darner/releases/download/v2026.12.01.02/darner.exe"),
                                               QStringLiteral("https://git.gtahub.st/github/codeberg.org--TrustNo1-Coder--Darner/releases/download/v2026.12.01.02/darner.exe"),
                                               QStringLiteral("https://github.com/tyr0nsur/Darner/releases/download/v2026.12.01.02/darner.exe")}));
-    QCOMPARE(dn->sourceLabel(), QStringLiteral("git.gtahub.st/TrustNo1/Darner"));
+    QCOMPARE(dn->sourceLabel(), QStringLiteral("community mirror: TrustNo1/Darner"));
     // a repository on a forge: the update check asks it, so a newer Darner is offered (without a repo it never was)
     QCOMPARE(RunnerUpdate::apiBase(*dn), QUrl(QStringLiteral("https://git.gtahub.st/api/v1")));
 
@@ -1515,7 +1513,7 @@ void TestRunners::sandbarInstallsFromItsZip()
     spec.id = QStringLiteral("sandbar-fixture");
     spec.windowsOnly = false;
     spec.assetUrl = QUrl::fromLocalFile(zip).toString();
-    // the fixture stands in for every home: its mirror on git.gtahub.st would serve the real release
+    // the fixture stands in for every home: its copy on the community mirror would serve the real release
     spec.mirrors.clear();
     {
         // the curated pin is the real release's hash: this fixture is refused, and nothing is installed

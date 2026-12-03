@@ -59,7 +59,7 @@ Emulator → launcher:
 
 | Message | Meaning |
 |---|---|
-| `{"ev":"hello","proto":1,"pid":4242,"version":"0.1.0","title":"RockstarGamesInc.28872443D20A7","device_type":"lockhart","hwnd":"1a2b3c"}` | First line after connecting. `hwnd` is the child window (absent without `--host-hwnd`). |
+| `{"ev":"hello","proto":1,"pid":4242,"version":"0.1.0","title":"NorthwindInteractive.SignalGarden","device_type":"lockhart","hwnd":"1a2b3c"}` | First line after connecting. `hwnd` is the child window (absent without `--host-hwnd`). |
 | `{"ev":"state","state":"booting"}` | `booting` → `running` (first frame presented) → `paused`/`running` → `stopping`. |
 | `{"ev":"stats","fps":58.2,"frame_ms":17.2,"ram_free_mb":9830,"vram_used_mb":5222,"vram_budget_mb":8192,"stalls":0,"worst_ms":34.0,"pipelines":41906,"compiling":0}` | Once a second while booting or running. Fields the emulator cannot measure yet are left out (never invented). |
 | `{"ev":"key","key":"F1"}` | A launcher shortcut pressed while the game window has focus: `F1` (pause), `F3` (overlay), `F11` (fullscreen), `Escape`. The key is not passed to the title. |

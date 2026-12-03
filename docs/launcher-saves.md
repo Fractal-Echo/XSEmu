@@ -1,4 +1,4 @@
-# GTA VI saves in XSEmu Launcher
+# Saves in XSEmu Launcher
 
 Open **Saves** to find slots by runner. The launcher shows the container name, the display name supplied by the game, the last modification time and the size of its stored blobs. The save adapters don't decode the game's mission, completion percentage, playtime or saved game version. The time is the last write, not playtime. If your game library has one installed version, the ZIP lists it separately as the installation version.
 
@@ -10,7 +10,7 @@ Keep the game and runner closed during a transfer, import or restore. When a slo
 
 ## Import formats
 
-- **XSEmu:** Share ZIPs and native folders, including both current and legacy Core containers. If a legacy copy has no display file, keep its `gamesave/<SCID>` path or include both named GTA VI blobs, `Save Game Header` and `Save Game Data`. A loose `b/` folder on its own does not identify a save.
+- **XSEmu:** Share ZIPs and native folders, including both current and legacy Core containers. If a legacy copy has no display file, keep its `gamesave/<SCID>` path or include both of the title's named blobs, `Save Game Header` and `Save Game Data`. A loose `b/` folder on its own does not identify a save.
 - **VIctory family:** Native folders and ordinary Store or Deflate ZIP exports, including the `saves/` folder layout used by VIctory-NVIDIA with unrelated `storage/` settings beside it. Imports copy the save blobs, not the runner settings. Encrypted, split and ZIP64 archives are not supported.
 - **Xbox connected storage:** Copied Windows WGS profiles and decrypted exports with the same [version 14 index and local blob layout](launcher-wgs-format.md). The launcher does not open encrypted console volumes, fetch cloud-only data or invent missing blobs. If a listed slot is incomplete, import stops without writing any slots from that source.
 
@@ -19,9 +19,9 @@ Keep the game and runner closed during a transfer, import or restore. When a slo
 | Runner | Save location used by launcher installs | On-disk format |
 | --- | --- | --- |
 | XSEmu Core | `%LOCALAPPDATA%/XCL/<package>/gamesave/<SCID>` by default. Honors `XCL_DATA_ROOT`, including the game's launch profile. | The container's `b/~xclsave.current` names its committed snapshot. It contains the game's display name and named blobs. |
-| Kelvaroq, VIctory (DexNom), VIctory 7900 XTX, VIctory-NVIDIA, PercyScarlett, cool_fox, and custom VIctory-fork runners | `<runner folder>/data/7952987A/saves/<XUID>/<SCID>` | The container has numbered generations. Each has a manifest naming the blobs and a numbered file for each blob. Transfers preserve the names and bytes, not the source runner's file names. |
-| XValkyrie | Its generic save API uses a profile under `%APPDATA%/xvalkyrie/profiles/`. | GTA VI save discovery and transfer are unverified. The launcher doesn't expose import for it. |
-| OpenScarlett | Its generic save API uses the title's virtual `S:` mount. | GTA VI save discovery and transfer are unverified. The launcher doesn't expose import for it. |
+| Kelvaroq, VIctory (DexNom), VIctory 7900 XTX, VIctory-NVIDIA, PercyScarlett, cool_fox, and custom VIctory-fork runners | `<runner folder>/data/<title id>/saves/<XUID>/<SCID>` | The container has numbered generations. Each has a manifest naming the blobs and a numbered file for each blob. Transfers preserve the names and bytes, not the source runner's file names. |
+| XValkyrie | Its generic save API uses a profile under `%APPDATA%/xvalkyrie/profiles/`. | Save discovery and transfer are unverified. The launcher doesn't expose import for it. |
+| OpenScarlett | Its generic save API uses the title's virtual `S:` mount. | Save discovery and transfer are unverified. The launcher doesn't expose import for it. |
 
 A custom runner is a VIctory-compatible source build, so its profile is a save location like the curated ones: it appears in Saves as a transfer source and destination, and the format conversion is the same. A runner whose environment names no profile folder (XValkyrie, OpenScarlett) still has no verified layout and is not offered.
 

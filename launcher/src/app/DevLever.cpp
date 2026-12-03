@@ -1169,7 +1169,7 @@ void DevLever::apply(const Options& o, Services& s, MainWindow& w)
             });
         }
         if (st == QLatin1String("runners-mirror")) {
-            // its own forge refused the download, so the copy came from its mirror on git.gtahub.st: the card names it
+            // its own forge refused the download, so the copy came from its copy on the community mirror: the card names it
             const QString id = QStringLiteral("kelvaroq");
             const RunnerSpec* spec = Runners::find(id);
             RunnerManager::Status m;
