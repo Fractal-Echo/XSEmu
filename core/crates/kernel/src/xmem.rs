@@ -1227,7 +1227,6 @@ mod tests {
         assert_eq!(xmem_free_physical_pages(32, cluster.as_ptr()), 1);
     }
 
-<<<<<<< HEAD
     /// A watched page's aliases are watched too: a write through either address is seen at the
     /// one armed.
     #[test]
@@ -1259,8 +1258,6 @@ mod tests {
         assert_eq!(xmem_free_physical_pages(1, page.as_ptr()), 1);
     }
 
-=======
->>>>>>> origin/main
     /// A batch that can't be applied whole changes nothing, and names the first page that failed;
     /// one the host refuses partway gets the pages done before it back.
     #[test]
