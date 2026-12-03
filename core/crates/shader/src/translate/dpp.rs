@@ -145,16 +145,11 @@ fn blocks(cx: &mut Ctx<'_, '_>, x: Value, h: Value, from: Value, row: i64) -> Va
 /// `v_permlane16_b32` and `v_permlanex16_b32`: source 0 read from a lane of this lane's row of 16 (`permlane16`) or of
 /// the other row of its 32 (`permlanex16`), lane `k` of the row picking it by the 4-bit selector `k % 8` of source 1
 /// (`k < 8`) or source 2. `op_sel` bit 0 is `fetch_inactive` and bit 1 `bound_ctrl`, as in DPP: without the first, a
-/// source off in EXEC is invalid, which reads 0 with the second and leaves the lane unwritten without it.
+/// source off in EXEC is invalid, which reads 0 with the second and leaves the lane unwritten without it. The ISA
+/// reserves the other `op_sel` bits for these operations (consoles' compilers set bit 3), so they do nothing.
 pub(super) fn permlane(cx: &mut Ctx<'_, '_>, v: &crate::isa::Valu, cross: bool) -> Result<()> {
     if v.clamp || v.omod != 0 || (v.abs | v.neg) != 0 {
         return Err(Refusal::Form(cx.op, "modifiers on a lane permutation"));
-    }
-    if v.opsel & 4 != 0 {
-        return Err(Refusal::Form(cx.op, "op_sel bit 2"));
-    }
-    if v.opsel & 8 != 0 {
-        return Err(Refusal::Form(cx.op, "op_sel bit 3"));
     }
     let [Some(src0 @ Operand::Vgpr(_)), Some(s1), Some(s2)] = v.src else {
         return Err(Refusal::Form(cx.op, "a lane permutation of a source that isn't a VGPR"));

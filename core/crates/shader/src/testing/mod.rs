@@ -1187,7 +1187,7 @@ fn shift64_cases() -> Vec<Case> {
 }
 
 /// `v_permlane16_b32` and `v_permlanex16_b32` under an EXEC with gaps, with every `fetch_inactive` and `bound_ctrl`,
-/// selectors from SGPRs and from a literal, in each layout.
+/// a reserved `op_sel` bit set, selectors from SGPRs and from a literal, in each layout.
 fn permlane_cases() -> Vec<Case> {
     use Operand::*;
     let exec: u64 = (0..64).filter(|l| l % 5 != 2).map(|l| 1u64 << l).sum();
@@ -1199,7 +1199,7 @@ fn permlane_cases() -> Vec<Case> {
             a.sop1("s_mov_b32", Sgpr(4), Literal(0x7F3A_2C91));
             a.sop1("s_mov_b32", Sgpr(5), Literal(0x0E5B_D468));
             let forms = [("v_permlane16_b32", false), ("v_permlanex16_b32", true)];
-            for k in 0..5 * forms.len() as u8 {
+            for k in 0..6 * forms.len() as u8 {
                 a.v("v_mov_b32", 2 + k, &[Literal(0xDEAD_0000)]);
             }
             a.sop1("s_mov_b32", ExecLo, Literal(exec as u32));
@@ -1208,7 +1208,7 @@ fn permlane_cases() -> Vec<Case> {
             }
             let mut k = 0u8;
             for (op_name, _) in forms {
-                for (opsel, hi) in [(0, Sgpr(5)), (1, Sgpr(5)), (2, Sgpr(5)), (3, Sgpr(5)), (2, Literal(0x1032_5476))] {
+                for (opsel, hi) in [(0, Sgpr(5)), (1, Sgpr(5)), (2, Sgpr(5)), (3, Sgpr(5)), (2, Literal(0x1032_5476)), (9, Sgpr(5))] {
                     let mut v = Valu { enc: Some(ValuEnc::Vop3), vdst: 2 + k, opsel, ..Valu::default() };
                     v.src = [Some(Vgpr(1)), Some(Sgpr(4)), Some(hi)];
                     a.inst(op(op_name), Fields::Valu(v));

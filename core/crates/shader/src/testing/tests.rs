@@ -372,7 +372,9 @@ fn the_reference_permutes_lanes_within_rows_as_rdna2_does() {
             let d = dump_of(&case, 0, t);
             let mut k = 1;
             for cross in [false, true] {
-                for (opsel, hi) in [(0, 0x0E5B_D468u32), (1, 0x0E5B_D468), (2, 0x0E5B_D468), (3, 0x0E5B_D468), (2, 0x1032_5476)] {
+                for (opsel, hi) in
+                    [(0, 0x0E5B_D468u32), (1, 0x0E5B_D468), (2, 0x0E5B_D468), (3, 0x0E5B_D468), (2, 0x1032_5476), (9, 0x0E5B_D468)]
+                {
                     let j = l % 16;
                     let sel = ((if j < 8 { 0x7F3A_2C91u32 } else { hi }) >> (4 * (j % 8))) & 15;
                     let row = if cross { (l / 16) ^ 1 } else { l / 16 };
