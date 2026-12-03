@@ -149,7 +149,7 @@ fn texture(t: &TextureDescriptor, target: Option<Target>) -> Twins {
     let Some(r) = target else { return Twins::NULL };
     let v = &r.viewed;
     let Some(format) = dxgi::view_format(t.format, r.host_format) else { return Twins::NULL };
-    let source = dxgi::format(format).map_or([4, 5, 6, 7], |f| f.dst_sel);
+    let source = dxgi::view_source(t.format, format);
     let total_mips = v.mips().max(1);
     let first_mip = t.base_level.min(total_mips - 1);
     let mips = t.last_level.min(total_mips - 1).saturating_sub(first_mip) + 1;

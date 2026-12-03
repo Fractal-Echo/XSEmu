@@ -12,7 +12,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN};
 use xsemu_memory::{PAGE, Protect, Region};
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
@@ -199,6 +199,7 @@ pub unsafe fn host_view(handle: u64, kind: u32) -> Option<(ComPtr<Resource>, D3D
     unsafe {
         if kind == RTV {
             let d = (record.has_desc != 0).then(|| std::ptr::read_unaligned(record.desc.as_ptr().cast::<D3D12_RENDER_TARGET_VIEW_DESC>()));
+            let d = d.map(|d| D3D12_RENDER_TARGET_VIEW_DESC { Format: target_format(d.Format, &r.desc), ..d });
             gpu.CreateRenderTargetView(&r.host, d.as_ref().map(|d| d as *const _), v.handle);
         } else {
             let d = (record.has_desc != 0).then(|| std::ptr::read_unaligned(record.desc.as_ptr().cast::<D3D12_DEPTH_STENCIL_VIEW_DESC>()));
@@ -210,6 +211,15 @@ pub unsafe fn host_view(handle: u64, kind: u32) -> Option<(ComPtr<Resource>, D3D
     let h = v.handle;
     drop(views);
     Some((resource, h))
+}
+
+/// A render target view's format: the host's for a view in the format of a texture stored in a wider one
+/// ([`super::resource::rendered_as`]), else the title's.
+fn target_format(view: DXGI_FORMAT, console: &D3D12_RESOURCE_DESC) -> DXGI_FORMAT {
+    match super::resource::rendered_as(console) {
+        Some(host) if view == console.Format => DXGI_FORMAT(host as i32),
+        _ => view,
+    }
 }
 
 /// A depth-stencil view's description, in the console resource's format where the title gave

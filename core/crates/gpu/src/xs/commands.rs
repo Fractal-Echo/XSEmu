@@ -355,9 +355,30 @@ unsafe extern "system" fn copy_texture_region<T: List>(
     src: *const Location,
     area: *const D3D12_BOX,
 ) {
+    // SAFETY: the title's locations, or null.
+    let named = |l: *const Location| unsafe { l.as_ref() }.and_then(|l| resource(l.resource));
+    if let (Some(d), Some(s)) = (named(dst), named(src))
+        && stored_apart("ID3D12GraphicsCommandList::CopyTextureRegion", d, s)
+    {
+        return;
+    }
     let (Some(d), Some(s)) = (location(dst), location(src)) else { return };
     // SAFETY: live host resources; the title's box, or null.
     rec(p).record(|l| unsafe { l.CopyTextureRegion(&d, x, y, z, &s, (!area.is_null()).then_some(area)) });
+}
+
+/// Whether a copy between `d` and `s` is one the host can't make, logged at `site`: a texture stored in a wider
+/// format than the title's ([`super::resource::rendered_as`]) copied to or from anything not stored the same way,
+/// whose bytes are laid out in the title's format.
+fn stored_apart(site: &'static str, d: &Resource, s: &Resource) -> bool {
+    let (to, from) = (super::resource::rendered_as(&d.desc), super::resource::rendered_as(&s.desc));
+    if to == from {
+        return false;
+    }
+    failures::failed_each(E_NOTIMPL, site, "a texture stored in a wider format on the host", || {
+        format!("to {:#x} (format {}), from {:#x} (format {})", d.address, d.desc.Format.0, s.address, s.desc.Format.0)
+    });
+    true
 }
 
 /// `CopyTextureRegionX`: the console's copy flags only tune its own copy engines.
@@ -378,6 +399,9 @@ unsafe extern "system" fn copy_texture_region_x(
 /// A buffer that starts inside its host buffer copies as a region of its own width.
 unsafe extern "system" fn copy_resource<T: List>(p: *mut Com<T>, dst: *mut c_void, src: *mut c_void) {
     let (Some(dr), Some(sr)) = (resource(dst), resource(src)) else { return };
+    if stored_apart("ID3D12GraphicsCommandList::CopyResource", dr, sr) {
+        return;
+    }
     let (d, d_at, s, s_at) = (&dr.host, dr.offset, &sr.host, sr.offset);
     if d_at == 0 && s_at == 0 && dr.runs.is_empty() && sr.runs.is_empty() {
         // SAFETY: live host resources.

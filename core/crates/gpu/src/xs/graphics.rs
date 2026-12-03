@@ -568,7 +568,8 @@ impl Graphics {
 /// The host's pipeline-state stream for `g` with the root signature `root` and each stage's translated DXIL (address
 /// and size), as 8-byte words so the stream is aligned. It has no input layout, since translated vertex programs fetch
 /// their own vertices, and no topology or strip cut for a mesh pipeline. Its depth-stencil state is
-/// `D3D12_DEPTH_STENCIL_DESC1` when both faces share their masks, which every host takes, else `DESC2`.
+/// `D3D12_DEPTH_STENCIL_DESC1` when both faces share their masks, which every host takes, else `DESC2`. A target
+/// format the host doesn't render to is the one its textures are stored in (`dxgi::rendered_as`).
 pub fn host_stream(g: &Graphics, root: u64, shaders: &[(Stage, u64, u64)], geometry: Option<(u64, u64)>) -> Vec<u64> {
     fn push(s: &mut Vec<u8>, kind: u32, align: usize, value: &[u8]) {
         s.extend_from_slice(&kind.to_le_bytes());
@@ -607,7 +608,8 @@ pub fn host_stream(g: &Graphics, root: u64, shaders: &[(Stage, u64, u64)], geome
         let topology = g.expanded().topology_type().unwrap_or(g.topology);
         push(&mut s, 14, 4, &topology.to_le_bytes());
     }
-    let formats: Vec<u32> = g.target_formats.iter().copied().chain([g.targets]).collect();
+    let stored = |f: u32| crate::formats::dxgi::rendered_as(f).unwrap_or(f);
+    let formats: Vec<u32> = g.target_formats.iter().map(|&f| stored(f)).chain([g.targets]).collect();
     push(&mut s, 15, 4, &words(&formats));
     push(&mut s, 16, 4, &g.depth_format.to_le_bytes());
     push(&mut s, 17, 4, &words(&g.samples));
@@ -809,6 +811,9 @@ mod tests {
         );
         let same = Graphics { root_signature: 0x77, vs: back.vs, ps: back.ps, input_layout: (0, 0), flags: 0, ..g };
         assert_eq!(back, same, "every state the host gets is the title's");
+        let shared_exponent = Graphics { target_formats: [67, 0, 0, 0, 0, 0, 0, 0], ..g };
+        let host: Vec<u8> = host_stream(&shared_exponent, 0x77, &shaders, None).iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(stream(&host).unwrap().target_formats[0], 10, "a target the host can't render to is its textures' store");
 
         g.depth_stencil.back.write_mask = 0x3;
         g.mesh = Bytecode { at: 0xC000, bytes: 8 };

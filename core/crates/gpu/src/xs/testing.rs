@@ -450,6 +450,96 @@ mod resources {
         assert!(!flags(&up).Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), "an upload buffer can't");
     }
 
+    /// A texture the title renders to and writes in R9G9B9E5_SHAREDEXP, which the host does neither with, is stored as
+    /// R16G16B16A16_FLOAT: it is made with the title's clear value, a render target view in the title's format clears
+    /// it, shader views of the title's format read it with alpha 1, its footprints are the title's format's, and a copy
+    /// of it to a buffer is refused by name.
+    #[test]
+    fn a_texture_rendered_in_a_format_the_host_cant_render_is_stored_wider() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
+        let Some(d) = title_device() else { return };
+        let shared_exponent = DXGI_FORMAT(67);
+        let desc = D3D12_RESOURCE_DESC { Format: shared_exponent, Flags: D3D12_RESOURCE_FLAGS(0x5), ..target(64) };
+        type F = unsafe extern "system" fn(
+            *mut c_void,
+            *const D3D12_HEAP_PROPERTIES,
+            u32,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const D3D12_CLEAR_VALUE,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult;
+        let f: F = call(d.as_raw(), "CreateCommittedResourceX");
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let clear = D3D12_CLEAR_VALUE { Format: shared_exponent, Anonymous: D3D12_CLEAR_VALUE_0 { Color: [0.0; 4] } };
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateCommittedResource's shape, with a clear value.
+        let rt = take(unsafe { f(d.as_raw(), &props, 0, &desc, 0x4, &clear, &IID_RESOURCE, &mut out) }, out);
+        // SAFETY: a plain query on a live resource.
+        let host = unsafe { super::host_resource(&rt).GetDesc() };
+        assert_eq!(host.Format, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert!(host.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET));
+        let (viewed, _, _) = crate::xs::resource::target_at(gpu_address(&rt), false).unwrap();
+        assert_eq!(crate::formats::dxgi::view_format(132, viewed.host_format), Some(10), "read as the title's format");
+
+        let (_heap, rtv) = rtv_heap(&d);
+        let rtv_desc =
+            D3D12_RENDER_TARGET_VIEW_DESC { Format: shared_exponent, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
+        let view: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_RENDER_TARGET_VIEW_DESC, u64) =
+            call(d.as_raw(), "CreateRenderTargetView");
+        // SAFETY: CreateRenderTargetView's shape, in the title's format.
+        unsafe { view(d.as_raw(), rt.as_raw(), &rtv_desc, rtv) };
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256 * 64), 0x400);
+        run(&d, DIRECT, |l| {
+            let clear: unsafe extern "system" fn(*mut c_void, u64, *const [f32; 4], u32, *const c_void) =
+                call(l.as_raw(), "ClearRenderTargetView");
+            // SAFETY: ClearRenderTargetView's shape.
+            unsafe { clear(l.as_raw(), rtv, &[1.0, 2.0, 3.0, 0.0], 0, std::ptr::null()) };
+            transition(l, &rt, 0x4, 0x800);
+            #[repr(C)]
+            struct Location {
+                resource: *mut c_void,
+                kind: u32,
+                pad: u32,
+                footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+            }
+            let src = Location { resource: rt.as_raw(), kind: 0, pad: 0, footprint: Default::default() };
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: shared_exponent, Width: 64, Height: 64, Depth: 1, RowPitch: 256 },
+            };
+            let dst = Location { resource: back.as_raw(), kind: 1, pad: 0, footprint };
+            let copy: unsafe extern "system" fn(*mut c_void, *const Location, u32, u32, u32, *const Location, *const c_void) =
+                call(l.as_raw(), "CopyTextureRegion");
+            // SAFETY: CopyTextureRegion's shape.
+            unsafe { copy(l.as_raw(), &dst, 0, 0, 0, &src, std::ptr::null()) };
+        });
+        assert!(
+            crate::xs::failures::count("ID3D12GraphicsCommandList::CopyTextureRegion", crate::xs::com::E_NOTIMPL) > 0,
+            "its bytes aren't the title's"
+        );
+
+        type Footprints = unsafe extern "system" fn(
+            *mut c_void,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            u32,
+            u64,
+            *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+            *mut u32,
+            *mut u64,
+            *mut u64,
+        );
+        let footprints: Footprints = call(d.as_raw(), "GetCopyableFootprints");
+        let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut row_bytes = 0u64;
+        // SAFETY: the method's shape, one subresource.
+        unsafe { footprints(d.as_raw(), &desc, 0, 1, 0, &mut layout, std::ptr::null_mut(), &mut row_bytes, std::ptr::null_mut()) };
+        assert_eq!((layout.Footprint.Format, row_bytes), (shared_exponent, 256), "the title's format's rows");
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     #[test]
     fn a_transition_barrier_has_the_pcs_layout() {
         let b = Barrier::transition(std::ptr::null_mut(), 7, 0x4, 0x800);

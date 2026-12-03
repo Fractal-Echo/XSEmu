@@ -1191,7 +1191,10 @@ unsafe extern "system" fn allocation_info2(
 }
 
 /// `GetCopyableFootprints`: the host's footprints of the host's form of the resource, which is
-/// what the Core's copies between buffers and textures use; any out array may be null.
+/// what the Core's copies between buffers and textures use; any out array may be null. A texture stored in a wider
+/// format than its own ([`super::resource::rendered_as`]) has its own format's footprints, the bytes the title lays
+/// out (worked out for a plain format of its element size, which every host takes), and copies of it to buffers are
+/// refused.
 #[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn footprints(
     p: This,
@@ -1206,7 +1209,15 @@ unsafe extern "system" fn footprints(
 ) {
     // SAFETY: the title's description, or null.
     let Some(desc) = (unsafe { desc.as_ref() }) else { return };
-    let host = host_desc(desc, true, |f| this(p).bindless.typed_uav(f));
+    let mut host = host_desc(desc, true, |f| this(p).bindless.typed_uav(f));
+    let stored = super::resource::rendered_as(desc).is_some();
+    if stored {
+        host = D3D12_RESOURCE_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(STAND_IN as i32),
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..host
+        };
+    }
     // SAFETY: a valid device; the title's out arrays of `count` entries, each optional.
     unsafe {
         this(p).gpu.device.GetCopyableFootprints(
@@ -1220,7 +1231,17 @@ unsafe extern "system" fn footprints(
             (!total.is_null()).then_some(total),
         )
     }
+    if stored && !layouts.is_null() {
+        // SAFETY: the title's out array of `count` entries, just written.
+        for l in unsafe { std::slice::from_raw_parts_mut(layouts, count as usize) } {
+            l.Footprint.Format = desc.Format;
+        }
+    }
 }
+
+/// The plain format whose footprints a [`super::resource::rendered_as`] texture's own format has: one of its
+/// element's size (`R32_UINT`; every such format's elements are 4 bytes).
+const STAND_IN: u32 = 42;
 
 #[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn footprints1(
