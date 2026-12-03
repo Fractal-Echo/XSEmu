@@ -558,3 +558,68 @@ fn the_clock_advances_a_step_per_read_and_ends_a_wait_in_proportion() {
         }
     }
 }
+
+#[test]
+fn the_reference_scans_64_bit_values_and_replicates_bits_as_rdna2_does() {
+    let scans: [[i32; 4]; 10] = [
+        [0, -1, -1, -1],
+        [-1, 0, 0, -1],
+        [0, 63, 0, 1],
+        [0, 32, 31, 31],
+        [0, 31, 32, 32],
+        [31, 0, 0, 32],
+        [32, 0, 0, 31],
+        [1, 0, 63, 63],
+        [0, 1, 0, 63],
+        [63, 0, 1, 1],
+    ];
+    let replicated: [[u32; 2]; 10] = [
+        [0, 0],
+        [u32::MAX, u32::MAX],
+        [0, 0],
+        [0, 0],
+        [0, 0xC000_0000],
+        [u32::MAX, 0x3FFF_FFFF],
+        [u32::MAX, u32::MAX],
+        [3, 0],
+        [0xFFFF_FFFC, u32::MAX],
+        [u32::MAX, u32::MAX],
+    ];
+    let mut want = Vec::new();
+    for (s, r) in scans.iter().zip(&replicated) {
+        want.extend(s.iter().map(|&x| x as u32));
+        want.extend(r);
+    }
+    want.extend([61, 33, 33, 32, 4, 32, 0xC000_0000, 3]);
+    assert_eq!(want.len(), BIT_SCAN_VALUES.len() * 6 + BIT_SCAN_CONSTANTS.len() + 1);
+    for case in suite().into_iter().filter(|c| c.name.starts_with("bit-scan-")) {
+        for t in [0, 63] {
+            assert_eq!(dump_of(&case, 0, t), want, "{} thread {t}", case.name);
+        }
+    }
+}
+
+#[test]
+fn the_reference_takes_cube_faces_coordinates_and_major_axes_as_rdna2_does() {
+    let n = -0.0f32;
+    let want: [[f32; 4]; 8] = [
+        [4.0, 1.0, -2.0, 6.0],
+        [5.0, -1.0, -2.0, -6.0],
+        [3.0, 3.0, -1.0, -6.0],
+        [4.0, -3.0, -1.0, 6.0],
+        [1.0, 2.0, -1.0, -8.0],
+        [0.0, -2.0, -1.0, 8.0],
+        [5.0, n, n, n],
+        [0.0, -2.0, -1.0, f32::NAN],
+    ];
+    assert_eq!(want.len(), CUBE_DIRECTIONS.len());
+    for case in suite().into_iter().filter(|c| c.name.starts_with("cube-")) {
+        for t in [0, 37] {
+            let got = dump_of(&case, 0, t);
+            for (i, w) in want.iter().flatten().enumerate() {
+                let same = if w.is_nan() { f32::from_bits(got[i]).is_nan() } else { got[i] == w.to_bits() };
+                assert!(same, "{} thread {t}, result {i}: {:#x}, not {w}", case.name, got[i]);
+            }
+        }
+    }
+}

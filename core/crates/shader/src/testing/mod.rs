@@ -759,6 +759,8 @@ pub fn suite() -> Vec<Case> {
     out.extend(dpp_cases());
     out.extend(sdwa_cases());
     out.extend(shift64_cases());
+    out.extend(bit_scan_cases());
+    out.extend(cube_cases());
     out.extend(permlane_cases());
     out.extend(exports());
     out.extend(compressed_exports());
@@ -1378,6 +1380,142 @@ fn shift64_cases() -> Vec<Case> {
                 groups: 1,
                 user_data: vec![0xF00D_CAFE, 0x8123_4567],
                 floats: vec![false; dump.len()],
+                dump,
+                memory: Vec::new(),
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// What the bit-scan cases scan: zero, all ones, each end and each side of the dword boundary, of either sign.
+pub const BIT_SCAN_VALUES: [u64; 10] = [
+    0,
+    u64::MAX,
+    0x8000_0000_0000_0000,
+    0x0000_0001_0000_0000,
+    0x0000_0000_8000_0000,
+    0xFFFF_FFFF_7FFF_FFFF,
+    0xFFFF_FFFE_FFFF_FFFF,
+    1,
+    0xFFFF_FFFF_FFFF_FFFE,
+    0x7FFF_FFFF_FFFF_FFFF,
+];
+
+/// The constant sources the bit-scan cases scan after [`BIT_SCAN_VALUES`]: inline integers sign-extended, literals
+/// sign-extended for `s_flbit_i32_i64` and zero-extended otherwise.
+pub const BIT_SCAN_CONSTANTS: [(&str, Operand); 7] = [
+    ("s_flbit_i32_i64", Operand::Int(-5)),
+    ("s_flbit_i32_i64", Operand::Literal(0x4000_0000)),
+    ("s_flbit_i32_i64", Operand::Literal(0x8000_0000)),
+    ("s_ff0_i32_b64", Operand::Literal(0xFFFF_FFFF)),
+    ("s_ff1_i32_b64", Operand::Int(-16)),
+    ("s_flbit_i32_b64", Operand::Literal(0x8000_0000)),
+    ("s_bitreplicate_b64_b32", Operand::Literal(0x0001_8000)),
+];
+
+/// The 64-bit scalar bit scans (`s_ff0_i32_b64`, `s_ff1_i32_b64`, `s_flbit_i32_b64`, `s_flbit_i32_i64`) and
+/// `s_bitreplicate_b64_b32` of each of [`BIT_SCAN_VALUES`] in an SGPR pair (the low dword replicated), six dwords a
+/// value, then each of [`BIT_SCAN_CONSTANTS`].
+fn bit_scan_cases() -> Vec<Case> {
+    use Operand::*;
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let mut a = Asm::new();
+            let mut n = 1u8;
+            let mut out = |a: &mut Asm, count: u8| {
+                for k in 0..count {
+                    a.v("v_mov_b32", n + k, &[Sgpr(20 + k)]);
+                }
+                n += count;
+            };
+            for x in BIT_SCAN_VALUES {
+                a.sop1("s_mov_b32", Sgpr(10), Literal(x as u32));
+                a.sop1("s_mov_b32", Sgpr(11), Literal((x >> 32) as u32));
+                for (k, name) in ["s_ff0_i32_b64", "s_ff1_i32_b64", "s_flbit_i32_b64", "s_flbit_i32_i64"].into_iter().enumerate() {
+                    a.sop1(name, Sgpr(20 + k as u8), Sgpr(10));
+                }
+                a.sop1("s_bitreplicate_b64_b32", Sgpr(24), Sgpr(10));
+                out(&mut a, 6);
+            }
+            for (name, x) in BIT_SCAN_CONSTANTS {
+                a.sop1(name, Sgpr(20), x);
+                out(&mut a, if name == "s_bitreplicate_b64_b32" { 2 } else { 1 });
+            }
+            let dump: Vec<Operand> = (1..n).map(Vgpr).collect();
+            Case {
+                pixel: None,
+                name: format!("bit-scan-{}", wave.lanes()),
+                code: a.finish(),
+                wave,
+                threads: 64,
+                groups: 1,
+                user_data: Vec::new(),
+                floats: vec![false; dump.len()],
+                dump,
+                memory: Vec::new(),
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// What the cube cases take, each in every lane: (x, y, z) with each axis major, of each sign, ties (z over y over x),
+/// zeros of both signs and a NaN.
+pub const CUBE_DIRECTIONS: [[f32; 3]; 8] = [
+    [1.0, 2.0, 3.0],
+    [1.0, 2.0, -3.0],
+    [3.0, -3.0, 1.0],
+    [-3.0, 1.0, 3.0],
+    [-4.0, 1.0, 2.0],
+    [4.0, 1.0, 2.0],
+    [0.0, 0.0, -0.0],
+    [f32::NAN, 1.0, 2.0],
+];
+
+/// The cube-map operations, `v_cubeid_f32`, `v_cubesc_f32`, `v_cubetc_f32` and `v_cubema_f32` in that order: of each
+/// of [`CUBE_DIRECTIONS`], then of a direction each lane hashes from whole numbers in [-4, 3] (so ties and zeros come
+/// up), plain and with `neg` and `abs` on sources.
+fn cube_cases() -> Vec<Case> {
+    use Operand::*;
+    let v = Vgpr;
+    const CUBE: [&str; 4] = ["v_cubeid_f32", "v_cubesc_f32", "v_cubetc_f32", "v_cubema_f32"];
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let mut a = Asm::new();
+            let mut n = 10u8;
+            for d in CUBE_DIRECTIONS {
+                for (k, c) in d.into_iter().enumerate() {
+                    a.v("v_mov_b32", 1 + k as u8, &[Literal(c.to_bits())]);
+                }
+                for name in CUBE {
+                    a.v3(name, n, None, &[v(1), v(2), v(3)], 0, 0);
+                    n += 1;
+                }
+            }
+            a.v("v_mul_lo_u32", 4, &[v(0), Literal(0x9E37_79B9)]);
+            for k in 0..3u8 {
+                a.v3("v_bfe_i32", 1 + k, None, &[v(4), Int(20 + 3 * k as i8), Int(3)], 0, 0);
+                a.v("v_cvt_f32_i32", 1 + k, &[v(1 + k)]);
+            }
+            for (neg, abs) in [(0, 0), (0b101, 0b010)] {
+                for name in CUBE {
+                    a.v3(name, n, None, &[v(1), v(2), v(3)], neg, abs);
+                    n += 1;
+                }
+            }
+            let dump: Vec<Operand> = (10..n).map(v).collect();
+            Case {
+                pixel: None,
+                name: format!("cube-{}", wave.lanes()),
+                code: a.finish(),
+                wave,
+                threads: 64,
+                groups: 1,
+                user_data: Vec::new(),
+                floats: (10..n).map(|r| (r - 10) % 4 == 3).collect(),
                 dump,
                 memory: Vec::new(),
                 images: Vec::new(),

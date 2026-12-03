@@ -152,7 +152,7 @@ const INT3: &[&str] = &[
 ];
 const FLOAT1: &[&str] = &["v_floor_f32", "v_ceil_f32", "v_trunc_f32", "v_rndne_f32", "v_fract_f32"];
 const FLOAT2: &[&str] = &["v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_min_f32", "v_max_f32"];
-const FLOAT3: &[&str] = &["v_min3_f32", "v_max3_f32", "v_med3_f32"];
+const FLOAT3: &[&str] = &["v_min3_f32", "v_max3_f32", "v_med3_f32", "v_cubeid_f32", "v_cubesc_f32", "v_cubetc_f32", "v_cubema_f32"];
 const TO_INT: &[&str] = &["v_cvt_i32_f32", "v_cvt_u32_f32", "v_cvt_flr_i32_f32", "v_cvt_rpi_i32_f32"];
 const TO_FLOAT: &[&str] =
     &["v_cvt_f32_i32", "v_cvt_f32_u32", "v_cvt_f32_ubyte0", "v_cvt_f32_ubyte1", "v_cvt_f32_ubyte2", "v_cvt_f32_ubyte3"];
@@ -221,6 +221,7 @@ const SOP1: &[&str] = &[
     "s_sext_i32_i16",
     "s_abs_i32",
 ];
+const SOP1_64: &[&str] = &["s_ff0_i32_b64", "s_ff1_i32_b64", "s_flbit_i32_b64", "s_flbit_i32_i64", "s_bcnt1_i32_b64"];
 const SOPC: &[&str] =
     &["eq_i32", "lg_i32", "gt_i32", "ge_i32", "lt_i32", "le_i32", "eq_u32", "lg_u32", "gt_u32", "ge_u32", "lt_u32", "le_u32"];
 
@@ -242,6 +243,11 @@ fn writes_scc(name: &str) -> bool {
             | "s_ff1_i32_b32"
             | "s_flbit_i32_b32"
             | "s_flbit_i32"
+            | "s_ff0_i32_b64"
+            | "s_ff1_i32_b64"
+            | "s_flbit_i32_b64"
+            | "s_flbit_i32_i64"
+            | "s_bitreplicate_b64_b32"
             | "s_sext_i32_i8"
             | "s_sext_i32_i16"
             | "s_movk_i32"
@@ -667,6 +673,13 @@ impl Gen {
                 self.a.sop1(name, d, a);
                 self.scc |= writes_scc(name);
             }
+            4 if self.r.chance(30) => {
+                let name = self.r.pick(SOP1_64);
+                let src = if self.r.chance(80) { Sgpr(self.r.pick(&PAIRS)) } else { a };
+                self.a.sop1(name, d, src);
+                self.scc |= writes_scc(name);
+            }
+            4 if self.r.chance(15) => self.a.sop1("s_bitreplicate_b64_b32", Sgpr(self.r.pick(&PAIRS)), a),
             4 => {
                 let name = self.r.pick(SOP2_64);
                 let (pd, pa) = (Sgpr(self.r.pick(&PAIRS)), Sgpr(self.r.pick(&PAIRS)));
@@ -796,7 +809,7 @@ impl Gen {
     fn mask_data(&mut self) {
         let m = self.mask();
         let d = Sgpr(self.scalar());
-        match self.r.below(3) {
+        match self.r.below(4) {
             0 => self.a.sop1(if self.wide { "s_bcnt1_i32_b64" } else { "s_bcnt1_i32_b32" }, d, m),
             1 => {
                 let other = self.mask();
@@ -804,6 +817,10 @@ impl Gen {
                 let stem = self.r.pick(&["s_and", "s_or", "s_xor", "s_andn2"]);
                 let name = self.b(stem);
                 self.a.sop2(&name, dst, m, other);
+            }
+            2 if self.wide => {
+                let name = self.r.pick(&["s_ff1_i32_b64", "s_ff0_i32_b64", "s_flbit_i32_b64", "s_flbit_i32_i64"]);
+                self.a.sop1(name, d, m);
             }
             _ => self.a.sop1("s_ff1_i32_b32", d, if let Sgpr(n) = m { Sgpr(n + u8::from(self.r.chance(50) && self.wide)) } else { m }),
         }

@@ -428,6 +428,57 @@ fn float_result(name: &str) -> bool {
     }
 }
 
+/// A 64-bit scan's result: `found`, the bit's place, or -1 where `x` has no bit set.
+fn scan64(x: u64, found: u32) -> u32 {
+    if x == 0 { u32::MAX } else { found }
+}
+
+/// `v_cubeid_f32`, `v_cubesc_f32`, `v_cubetc_f32` and `v_cubema_f32` of the direction (x, y, z), as the ISA gives them:
+/// the major axis z where |z| >= |x| and |z| >= |y|, else y where |y| >= |x|, else x; a coordinate is negative by its
+/// sign.
+fn cube(name: &str, x: f32, y: f32, z: f32) -> f32 {
+    let neg = |c: f32| c.is_sign_negative();
+    let face = |c: f32, positive: f32| if neg(c) { positive + 1.0 } else { positive };
+    let axis = if z.abs() >= x.abs() && z.abs() >= y.abs() {
+        2
+    } else if y.abs() >= x.abs() {
+        1
+    } else {
+        0
+    };
+    match (name, axis) {
+        ("v_cubeid_f32", 2) => face(z, 4.0),
+        ("v_cubeid_f32", 1) => face(y, 2.0),
+        ("v_cubeid_f32", _) => face(x, 0.0),
+        ("v_cubesc_f32", 2) => {
+            if neg(z) {
+                -x
+            } else {
+                x
+            }
+        }
+        ("v_cubesc_f32", 1) => x,
+        ("v_cubesc_f32", _) => {
+            if neg(x) {
+                z
+            } else {
+                -z
+            }
+        }
+        ("v_cubetc_f32", 1) => {
+            if neg(y) {
+                -z
+            } else {
+                z
+            }
+        }
+        ("v_cubetc_f32", _) => -y,
+        (_, 2) => 2.0 * z,
+        (_, 1) => 2.0 * y,
+        _ => 2.0 * x,
+    }
+}
+
 fn sign_bits(x: u32) -> u32 {
     if x == 0 || x == u32::MAX { u32::MAX } else { (x ^ ((x as i32 >> 31) as u32)).leading_zeros() }
 }
@@ -1615,6 +1666,24 @@ impl State {
                 self.scc = r != 0;
                 return self.swrite(d, r);
             }
+            "ff1_i32_b64" | "ff0_i32_b64" | "flbit_i32_b64" | "flbit_i32_i64" => {
+                let a = self.sread64(s0, stem == "flbit_i32_i64")?;
+                let r = match stem {
+                    "ff1_i32_b64" => scan64(a, a.trailing_zeros()),
+                    "ff0_i32_b64" => scan64(!a, (!a).trailing_zeros()),
+                    "flbit_i32_b64" => scan64(a, a.leading_zeros()),
+                    _ => {
+                        let unlike = a ^ ((a as i64 >> 63) as u64);
+                        scan64(unlike, unlike.leading_zeros())
+                    }
+                };
+                return self.swrite(d, r);
+            }
+            "bitreplicate_b64_b32" => {
+                let a = self.sread(s0)?;
+                let r = (0..32).filter(|i| (a >> i) & 1 != 0).fold(0u64, |r, i| r | 3 << (2 * i));
+                return self.swrite64(d, r);
+            }
             _ => {}
         }
         let a = self.sread(s0)?;
@@ -2291,6 +2360,7 @@ impl State {
             "v_subrev_f32" => (f(1)? - f(0)?).to_bits(),
             "v_mul_f32" => (f(0)? * f(1)?).to_bits(),
             "v_fma_f32" => f(0)?.mul_add(f(1)?, f(2)?).to_bits(),
+            "v_cubeid_f32" | "v_cubesc_f32" | "v_cubetc_f32" | "v_cubema_f32" => cube(name, f(0)?, f(1)?, f(2)?).to_bits(),
             "v_mad_f32" => (f(0)? * f(1)? + f(2)?).to_bits(),
             "v_fmac_f32" | "v_mac_f32" => {
                 let d = self.input(self.v[l][usize::from(v.vdst)]);
