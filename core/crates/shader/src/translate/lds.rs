@@ -4,7 +4,7 @@
 //!
 //! Addresses are bytes: a dword access ignores the address's low two bits and a 16-bit one its low bit, as the console
 //! does outside unaligned mode. A byte or 16-bit write is an atomic AND and OR into its dword, so lanes writing the
-//! other bytes of a dword at once keep theirs. The 32-bit atomics LLVM has are `atomicrmw`; `cmpst` is one `cmpxchg`;
+//! other bytes of a dword at once keep theirs. The 32-bit atomics HLSL has are `atomicrmw` (`sub` as `add` of the negated data: WARP's device fails on an `atomicrmw sub`, which DXC never writes); `cmpst` is one `cmpxchg`;
 //! the rest (`rsub`, `inc`, `dec`, `mskor`, `wrap` and the float ones) are a `cmpxchg` loop.
 
 use super::{Ctx, Refusal, Result};
@@ -247,6 +247,11 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, d: &Ds) -> Result<()> {
             let a = at(cx, offset);
             let (ptr, ok) = slot(cx, a);
             let old = match atomic {
+                Atomic::Rmw(RmwOp::Sub) => {
+                    let zero = cx.i32(0);
+                    let minus = cx.b.bin(BinOp::Sub, zero, d0);
+                    cx.b.atomic_rmw(RmwOp::Add, ptr, minus)
+                }
                 Atomic::Rmw(rmw) => cx.b.atomic_rmw(rmw, ptr, d0),
                 Atomic::CmpSt => {
                     let pair = cx.b.cmpxchg(ptr, d0, d1);
