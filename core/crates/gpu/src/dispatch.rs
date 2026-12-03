@@ -44,7 +44,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{GUID, HSTRING, Interface, PCSTR, w};
-use xsemu_shader::binding::{Bindings, MAX_TABLES};
+use xsemu_shader::binding::{Bindings, MAX_TABLES, PLAIN_SAMPLERS};
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Domain, Owner, charge};
 
@@ -431,7 +431,7 @@ impl Warp {
             };
             (
                 device.CreateDescriptorHeap(&desc(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, HEAP_DESCRIPTORS))?,
-                device.CreateDescriptorHeap(&desc(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, bound.samplers.len().max(1) as u32))?,
+                device.CreateDescriptorHeap(&desc(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2 * PLAIN_SAMPLERS))?,
             )
         };
         // SAFETY: plain queries.
@@ -488,19 +488,21 @@ impl Warp {
         let (sampler_start, sampler_stride) = unsafe {
             (samplers.GetCPUDescriptorHandleForHeapStart().ptr, device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER))
         };
-        let descs = bound
-            .samplers
-            .iter()
-            .map(|words| {
-                crate::xs::translate::sampler(words)
-                    .map(|s| crate::xs::mirror::sampler(&s))
-                    .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))
-            })
-            .collect::<windows::core::Result<Vec<_>>>()?;
-        for (i, desc) in if descs.is_empty() { vec![sampler] } else { descs }.iter().enumerate() {
-            let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: sampler_start + i * sampler_stride as usize };
-            // SAFETY: a valid description; the handle is inside the sampler heap.
-            unsafe { device.CreateSampler(desc, at) };
+        let mut descs = Vec::new();
+        for words in bound.samplers {
+            let s =
+                crate::xs::translate::sampler(words).ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
+            descs.push((crate::xs::mirror::sampler(&s), crate::xs::mirror::sampler(&crate::xs::translate::without_comparison(s))));
+        }
+        if descs.is_empty() {
+            descs.push((sampler, sampler));
+        }
+        for (i, (desc, plain)) in descs.iter().enumerate() {
+            for (at, desc) in [(i as u32, desc), (i as u32 + PLAIN_SAMPLERS, plain)] {
+                let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: sampler_start + at as usize * sampler_stride as usize };
+                // SAFETY: a valid description; the handle is inside the sampler heap.
+                unsafe { device.CreateSampler(desc, at) };
+            }
         }
         let textures = Textures::new(device, bound.images, memory, at).map_err(context("the images"))?;
 
@@ -650,8 +652,8 @@ struct Dispatch<'a> {
 /// What a dispatch's `b1` resolves its descriptor tables to: `tables` as [`Bindings::tables`] has them, indexing
 /// `remap`, the resource remap, whose entries are [`MEMORY_VIEW`], [`NULL_VIEW`] or [`IMAGES`] plus an image's index
 /// in `images`. With no remap, the remap is one entry naming the null pair. `samplers` are the S#s of the program's
-/// static samplers (`Translated::samplers`), sampler `i` made at `SamplerDescriptorHeap[i]`; with none, that place
-/// holds a point sampler.
+/// static samplers (`Translated::samplers`), sampler `i` made at `SamplerDescriptorHeap[i]` and its twin without a
+/// depth comparison `PLAIN_SAMPLERS` above it; with none, both places hold a point sampler.
 #[derive(Clone, Copy, Debug)]
 pub struct Bound<'a> {
     pub tables: [u32; MAX_TABLES],

@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use super::descriptors::{Origin, constant, trace};
 use super::formats::{SINT, UINT, element};
 use super::{Ctx, NU, PlaceSampler, RN, RO, Refusal, Result, Slot, Type, Value};
-use crate::binding::{MAX_TABLES, RESOURCE_STRIDE, SAMPLER_STRIDE};
+use crate::binding::{MAX_TABLES, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE};
 use crate::container::NativeProgram;
 use crate::container::native::RootType;
 use crate::dxil::entry::shape;
@@ -312,7 +312,7 @@ fn console_slot(cx: &mut Ctx<'_, '_>, offset: i64, load: Option<(usize, usize)>,
 }
 
 /// `image_sample_lz` and `image_sample_l`: `SampleLevel` of the read view at `read` (level 0 for `_lz`), with the
-/// sampler `at` names, for an image of a float format. An integer format has no filtering on the host, so its texel
+/// twin without a depth comparison of the sampler `at` names ([`PLAIN_SAMPLERS`]), for an image of a float format. An integer format has no filtering on the host, so its texel
 /// is the one under the coordinates, clamped to the image (nearest, at the T#'s base level), through an integer view.
 #[allow(clippy::too_many_arguments)]
 fn sample(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg, kind: u8, coords: usize, regs: &[u32], read: Value, at: SamplerAt) -> Result<()> {
@@ -326,6 +326,8 @@ fn sample(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg, kind: u8, coords: usize, regs:
             cx.sampler_index(k, slot)
         }
     };
+    let plain = cx.i32(PLAIN_SAMPLERS.into());
+    let index = cx.b.bin(BinOp::Add, index, plain);
     let sampler = cx.sampler_view(index);
     let address: Vec<Value> = regs
         .iter()
