@@ -154,10 +154,9 @@ impl State {
     }
 
     /// Steps over one instruction, adding the cross-half operations it uses to `out`.
-    fn step(&mut self, inst: &Inst, out: &mut BTreeSet<Cross>) {
+    fn step(&mut self, inst: &Inst, e: &crate::ir::Effects, out: &mut BTreeSet<Cross>) {
         let op = inst.op;
         let name = op.name();
-        let e = effects(inst, Wave::W64);
         let salu = matches!(op.format(), Format::Sop1 | Format::Sop2 | Format::Sopc | Format::Sopk);
         let srcs = sources(inst);
         if srcs.iter().any(|o| matches!(o, Operand::Vccz | Operand::Execz)) {
@@ -168,7 +167,7 @@ impl State {
         {
             out.insert(test);
         }
-        let reads_mask = data_reads(inst, &e).into_iter().any(|s| self.mask[s]);
+        let reads_mask = data_reads(inst, e).into_iter().any(|s| self.mask[s]);
         let mut writes_mask = false;
         match &inst.fields {
             Fields::Valu(_) => match name {
@@ -252,6 +251,7 @@ pub fn cross_half(program: &Program) -> BTreeSet<Cross> {
     let n = program.blocks.len();
     let mut exit: Vec<Option<State>> = vec![None; n];
     let order = program.rpo();
+    let effects: Vec<Vec<_>> = program.blocks.iter().map(|b| b.insts.iter().map(|i| effects(i, Wave::W64)).collect()).collect();
     let mut scratch = BTreeSet::new();
     let entry_of = |exit: &[Option<State>], b: usize| {
         let mut s = if b == 0 { Some(State::entry()) } else { None };
@@ -270,8 +270,8 @@ pub fn cross_half(program: &Program) -> BTreeSet<Cross> {
         for &b in &order {
             let b = b as usize;
             let Some(mut s) = entry_of(&exit, b) else { continue };
-            for inst in &program.blocks[b].insts {
-                s.step(inst, &mut scratch);
+            for (inst, e) in program.blocks[b].insts.iter().zip(&effects[b]) {
+                s.step(inst, e, &mut scratch);
             }
             if exit[b] != Some(s) {
                 exit[b] = Some(s);
@@ -286,8 +286,8 @@ pub fn cross_half(program: &Program) -> BTreeSet<Cross> {
     for &b in &order {
         let b = b as usize;
         let Some(mut s) = entry_of(&exit, b) else { continue };
-        for inst in &program.blocks[b].insts {
-            s.step(inst, &mut out);
+        for (inst, e) in program.blocks[b].insts.iter().zip(&effects[b]) {
+            s.step(inst, e, &mut out);
         }
         if let Some(c) = exec_branch(program, b as BlockId) {
             out.insert(c);
