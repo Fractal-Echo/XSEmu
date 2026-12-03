@@ -63,6 +63,7 @@ fn run(warp: &Warp, translated: &Translated, case: &Case) -> Result<Drawn, Strin
 fn dxgi(gfx10: u32) -> u32 {
     match gfx10 {
         20 => 42,
+        21 => 43,
         22 => 41,
         56 => 28,
         60 => 30,
