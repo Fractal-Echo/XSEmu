@@ -7,7 +7,9 @@
 //! transitions left each subresource in ([`Tracked`]) and puts it back. Render targets, depth and
 //! UAV textures are GPU-only: their pages are never read.
 
+use std::collections::BTreeSet;
 use std::ffi::c_void;
+use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
@@ -23,6 +25,10 @@ use super::resource::{Resource, console_desc};
 use super::states;
 use super::untile::{self, Rows};
 use crate::d3d;
+use crate::formats::xg_layout::Surface;
+
+/// The host's page, the unit the write tracking reports.
+const PAGE: u64 = 0x1000;
 
 const SITE: &str = "a placed texture's fill from title memory";
 
@@ -145,23 +151,32 @@ impl Fills {
         let _scope = owner_scope(Owner::TitleGraphics);
         let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
         let fresh = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
-        let mut due = Vec::new();
+        // Every page written under any watched texture, taken once: textures can share pages.
+        let mut pages = BTreeSet::new();
+        let mut due: Vec<(ComPtr<Resource>, Option<Vec<u64>>)> = Vec::new();
         for p in &fresh {
             if let Some(r) = Resource::live(p.raw, p.serial) {
                 // The fill reads every page, so writes until now are in it.
-                let _ = written(&r);
-                due.push(r);
+                pages.extend(take_written(&r));
+                due.push((r, None));
             }
         }
         if xsemu_memory::watch::STATS.written.load(Ordering::Relaxed) != 0 {
             // Copied out: a texture the title releases meanwhile drops here, and its drop takes the lock.
             let watched = self.watched.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            for p in watched {
-                if let Some(r) = Resource::live(p.raw, p.serial)
-                    && !due.iter().any(|d| d.inner.serial == p.serial)
-                    && written(&r)
-                {
-                    due.push(r);
+            let watched: Vec<_> = watched
+                .iter()
+                .filter(|p| !due.iter().any(|(d, _)| d.inner.serial == p.serial))
+                .filter_map(|p| Resource::live(p.raw, p.serial))
+                .collect();
+            for r in &watched {
+                pages.extend(take_written(r));
+            }
+            for r in watched {
+                let bytes = r.inner.fill.as_ref().map_or(0, |t| t.bytes);
+                let under: Vec<u64> = pages.range(r.inner.address.saturating_sub(PAGE - 1)..r.inner.address + bytes).copied().collect();
+                if !under.is_empty() {
+                    due.push((r, Some(under)));
                 }
             }
         }
@@ -201,15 +216,18 @@ impl Host {
         self.flights.retain(|f| f.value > done);
     }
 
-    /// Untiles `textures` into one upload buffer and copies them into their host textures.
-    fn fill(&mut self, device: &ID3D12Device, textures: &[ComPtr<Resource>]) -> windows::core::Result<()> {
+    /// Untiles `textures` into one upload buffer and copies them into their host textures: every
+    /// subresource of a texture with no pages given, else the subresources those pages hold.
+    fn fill(&mut self, device: &ID3D12Device, textures: &[(ComPtr<Resource>, Option<Vec<u64>>)]) -> windows::core::Result<()> {
         let mut plans = Vec::new();
         let mut total = 0u64;
-        for r in textures {
+        for (r, pages) in textures {
             let Some(tracked) = &r.inner.fill else { continue };
-            let Some((surface, footprints)) = plan(device, &r.inner, total) else { continue };
-            let last = footprints.last().map_or(0, |(f, rows)| f.Offset + u64::from(f.Footprint.RowPitch) * u64::from(rows.rows));
-            total = last.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
+            let Some((surface, footprints, end)) = plan(device, &r.inner, pages.as_deref(), total) else { continue };
+            if footprints.is_empty() {
+                continue;
+            }
+            total = end;
             plans.push((r, tracked.states(), surface, footprints));
         }
         if plans.is_empty() {
@@ -225,7 +243,7 @@ impl Host {
         for (r, _, surface, footprints) in &plans {
             // SAFETY: `plan` checked that the title's bytes under the texture are readable.
             let tiled = unsafe { std::slice::from_raw_parts(r.inner.address as *const u8, surface.size() as usize) };
-            for (_, rows) in footprints {
+            for (_, _, rows) in footprints {
                 if !untile::untile(surface, tiled, rows, out) {
                     failures::failed(E_INVALIDARG, SITE, || format!("texture at {:#x}, {rows:?}", r.inner.address));
                 }
@@ -239,16 +257,14 @@ impl Host {
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
             for (r, states, _, footprints) in &plans {
                 let host = &r.inner.host;
-                let to = transitions(host, states, true);
+                let subresources: Vec<u32> = footprints.iter().map(|(i, ..)| *i).collect();
+                let to = transitions(host, states, &subresources, true);
                 if !to.is_empty() {
                     list.ResourceBarrier(&to);
                 }
-                for (i, (footprint, _)) in footprints.iter().enumerate() {
-                    let dst = location(
-                        host,
-                        D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
-                        D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    );
+                for (i, footprint, _) in footprints {
+                    let dst =
+                        location(host, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *i }, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX);
                     let src = location(
                         &upload,
                         D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
@@ -256,7 +272,7 @@ impl Host {
                     );
                     list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
                 }
-                let back = transitions(host, states, false);
+                let back = transitions(host, states, &subresources, false);
                 if !back.is_empty() {
                     list.ResourceBarrier(&back);
                 }
@@ -280,13 +296,17 @@ impl Host {
     }
 }
 
-/// A texture's console layout and each subresource's footprint in the upload buffer from `base`,
-/// or none, the reason logged, when the Core can't fill it.
+/// A texture's console layout and the footprints in the upload buffer, from `base`, of the
+/// subresources to fill: each one's index, footprint and rows; then where the next texture's
+/// start. All of them when `pages` is none, else those whose bytes `pages` (host pages) touch.
+/// None, the reason logged, when the Core can't fill it.
+#[allow(clippy::type_complexity)]
 fn plan(
     device: &ID3D12Device,
     r: &Resource,
+    pages: Option<&[u64]>,
     base: u64,
-) -> Option<(crate::formats::xg_layout::Surface, Vec<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, Rows)>)> {
+) -> Option<(Surface, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, Rows)>, u64)> {
     let surface = match states::texture_surface(console_desc(&r.desc)) {
         Ok(s) if untile::supported(&s) => s,
         Ok(_) => {
@@ -304,57 +324,68 @@ fn plan(
     }
     // SAFETY: a valid resource.
     let desc = unsafe { r.host.GetDesc() };
-    let count = u32::from(desc.MipLevels) * u32::from(desc.DepthOrArraySize);
-    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
-    let mut rows = vec![0u32; count as usize];
-    let mut row_bytes = vec![0u64; count as usize];
-    // SAFETY: arrays of `count` entries each.
-    unsafe {
-        device.GetCopyableFootprints(
-            &desc,
-            0,
-            count,
-            base,
-            Some(footprints.as_mut_ptr()),
-            Some(rows.as_mut_ptr()),
-            Some(row_bytes.as_mut_ptr()),
-            None,
-        );
-    }
     let mips = u32::from(desc.MipLevels);
-    let each = (0..count as usize).map(|i| {
-        let f = footprints[i];
-        let r = Rows {
-            mip: i as u32 % mips,
-            slice: i as u32 / mips,
-            offset: f.Offset as usize,
-            pitch: f.Footprint.RowPitch as usize,
-            rows: rows[i],
-            row_bytes: row_bytes[i] as usize,
-        };
-        (f, r)
-    });
-    Some((surface, each.collect()))
+    let count = mips * u32::from(desc.DepthOrArraySize);
+    let mut end = base;
+    let mut each = Vec::new();
+    for i in 0..count {
+        let (mip, slice) = (i % mips, i / mips);
+        if let Some(pages) = pages
+            && let Some(span) = span(&surface, slice, mip)
+            && !pages.iter().any(|&p| p < r.address + span.end && p + PAGE > r.address + span.start)
+        {
+            continue;
+        }
+        let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
+        // SAFETY: one entry each.
+        unsafe { device.GetCopyableFootprints(&desc, i, 1, end, Some(&mut f), Some(&mut rows), Some(&mut row_bytes), Some(&mut bytes)) };
+        end = (f.Offset + bytes).next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
+        let to = Rows { mip, slice, offset: f.Offset as usize, pitch: f.Footprint.RowPitch as usize, rows, row_bytes: row_bytes as usize };
+        each.push((i, f, to));
+    }
+    Some((surface, each, end))
 }
 
-/// Whether `r`'s pages were written since the last time this asked, which arms them again.
-fn written(r: &ComPtr<Resource>) -> bool {
-    r.inner.fill.as_ref().is_some_and(|t| t.bytes != 0 && !xsemu_memory::watch::take_written(r.inner.address, t.bytes).is_empty())
+/// The bytes of the resource mip `mip` of `slice` sits in: its own, or for a mip in the packed tail
+/// the whole tail's, which its elements can sit anywhere in.
+fn span(surface: &Surface, slice: u32, mip: u32) -> Option<Range<u64>> {
+    let plane = surface.plane();
+    let tail = plane.unpacked_mip_count()..plane.mip_count();
+    if !tail.contains(&mip) {
+        return plane.mip_range_in_slice(slice, mip);
+    }
+    let ranges: Vec<_> = tail.filter_map(|m| plane.mip_range_in_slice(slice, m)).collect();
+    Some(ranges.iter().map(|r| r.start).min()?..ranges.iter().map(|r| r.end).max()?)
 }
 
-/// The barriers that take a texture whose subresources are in `states` to `COPY_DEST`, or with
-/// `to_copy` false back from it: one for the whole texture when they agree.
-fn transitions(host: &ID3D12Resource, states: &[D3D12_RESOURCE_STATES], to_copy: bool) -> Vec<D3D12_RESOURCE_BARRIER> {
+/// The host pages of `r` written since the last time any texture asked; they are armed again.
+fn take_written(r: &ComPtr<Resource>) -> Vec<u64> {
+    match &r.inner.fill {
+        Some(t) if t.bytes != 0 => xsemu_memory::watch::take_written(r.inner.address, t.bytes),
+        _ => Vec::new(),
+    }
+}
+
+/// The barriers that take `subresources` of a texture whose subresources are in `states` to
+/// `COPY_DEST`, or with `to_copy` false back from it: one for the whole texture when that's all
+/// of them and they agree.
+fn transitions(
+    host: &ID3D12Resource,
+    states: &[D3D12_RESOURCE_STATES],
+    subresources: &[u32],
+    to_copy: bool,
+) -> Vec<D3D12_RESOURCE_BARRIER> {
     let copy = D3D12_RESOURCE_STATE_COPY_DEST;
     let barrier = |s: D3D12_RESOURCE_STATES| if to_copy { d3d::transition(host, s, copy) } else { d3d::transition(host, copy, s) };
-    if states.iter().all(|&s| s == states[0]) {
+    if subresources.len() == states.len() && states.iter().all(|&s| s == states[0]) {
         return if states[0] == copy { Vec::new() } else { vec![barrier(states[0])] };
     }
-    let each = states.iter().enumerate().filter(|&(_, &s)| s != copy);
-    each.map(|(i, &s)| {
+    let each = subresources.iter().filter_map(|&i| Some((i, *states.get(i as usize)?))).filter(|&(_, s)| s != copy);
+    each.map(|(i, s)| {
         let mut b = barrier(s);
         // SAFETY: a transition barrier, made just above.
-        unsafe { (*b.Anonymous.Transition).Subresource = i as u32 };
+        unsafe { (*b.Anonymous.Transition).Subresource = i };
         b
     })
     .collect()

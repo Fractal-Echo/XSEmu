@@ -206,6 +206,7 @@ fn filled_transitions(count: u32, list: *const Barrier) -> Vec<Transition> {
 
 /// `ResourceBarrier` returns the console's "barrier actions" (u64): none to report.
 unsafe extern "system" fn resource_barrier<T: List>(p: *mut Com<T>, count: u32, list: *const Barrier) -> u64 {
+    let _scope = owner_scope(Owner::TitleGraphics);
     let b = barriers(count, list);
     if !b.is_empty() {
         // SAFETY: barriers on live host resources.
