@@ -595,19 +595,11 @@ pub(crate) mod windows_os {
 
     impl Os for Host {
         /// A resident page's protection comes from its page table entry, one page's worth of work;
-        /// `VirtualQuery` walks the whole region the page is in to size it, milliseconds for a
-        /// large one, and is asked only for pages that aren't resident.
+        /// `VirtualQuery` walks on from the page to where its attributes change to size the run,
+        /// milliseconds in a large one, and is asked only for pages that aren't resident.
         fn protection(&self, page: u64) -> Option<u32> {
-            const VALID: usize = 1;
-            let mut e = PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: page as *mut c_void, ..Default::default() };
-            let size = size_of::<PSAPI_WORKING_SET_EX_INFORMATION>() as u32;
-            // SAFETY: one entry, for a page of this process; reads its own page tables.
-            if unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), (&raw mut e).cast(), size) }.as_bool() {
-                // SAFETY: every bit pattern is a valid `usize`.
-                let flags = unsafe { e.VirtualAttributes.Flags };
-                if flags & VALID != 0 {
-                    return Some(((flags >> 4) & 0x7FF) as u32);
-                }
+            if let Some(protection) = resident_protection(page) {
+                return Some(protection);
             }
             let mut m = MEMORY_BASIC_INFORMATION::default();
             // SAFETY: queries this process's own address space into `m`.
@@ -620,6 +612,20 @@ pub(crate) mod windows_os {
             // SAFETY: changes one committed page of this process's own memory.
             unsafe { VirtualProtect(page as *const c_void, PAGE, PAGE_PROTECTION_FLAGS(protection), &mut was) }.is_ok()
         }
+    }
+
+    /// The protection of the page at `page` from the working set, if the page is resident.
+    pub fn resident_protection(page: u64) -> Option<u32> {
+        const VALID: usize = 1;
+        let mut e = PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: page as *mut c_void, ..Default::default() };
+        let size = size_of::<PSAPI_WORKING_SET_EX_INFORMATION>() as u32;
+        // SAFETY: one entry, for a page of this process; reads its own page tables.
+        if !unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), (&raw mut e).cast(), size) }.as_bool() {
+            return None;
+        }
+        // SAFETY: every bit pattern is a valid `usize`.
+        let flags = unsafe { e.VirtualAttributes.Flags };
+        Some(((flags >> 4) & 0x7FF) as u32).filter(|&p| flags & VALID != 0 && p != 0)
     }
 
     pub const CONTINUE_EXECUTION: i32 = -1;
@@ -967,7 +973,7 @@ mod windows_tests {
         CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
     };
 
-    use super::windows_os::{CONTINUE_SEARCH, Host, on_exception};
+    use super::windows_os::{CONTINUE_SEARCH, Host, on_exception, resident_protection};
     use super::*;
 
     /// A view of a pagefile section, as xmem maps title memory.
@@ -1031,6 +1037,10 @@ mod windows_tests {
         for (at, what) in [(view.1, "written"), (view.1 + P, "never touched"), (view.1 + 2 * P, "read-only"), (wc, "write-combined")] {
             assert_eq!(Host.protection(at), queried(at), "{what}");
         }
+        for at in [view.1, view.1 + 2 * P, wc] {
+            assert_eq!(resident_protection(at), queried(at), "read from the working set");
+        }
+        assert_eq!(resident_protection(view.1 + P), None, "a page never touched isn't resident");
         assert_eq!(Host.protection(wc), Some(PAGE_READWRITE.0 | PAGE_WRITECOMBINE.0));
         // SAFETY: the page allocated above.
         unsafe { VirtualFree(wc as *mut c_void, 0, MEM_RELEASE).unwrap() };
