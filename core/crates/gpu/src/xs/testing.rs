@@ -644,7 +644,21 @@ mod resources {
             // SAFETY: the views' pages.
             let got = unsafe { std::slice::from_raw_parts(at as *const u8, width) };
             assert!(got.iter().all(|&b| b == 0x5a), "the copy landed in the views, across their boundaries");
+
+            let b = super::bindless_of(&d);
+            let mut out = std::ptr::null_mut();
+            // SAFETY: as above: a second buffer on the first one's last page and the next.
+            let hr =
+                unsafe { f(d.as_raw(), base + 2 * PIECE as u64, &buffer(PIECE as u64), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
+            let alias = take(hr, out);
+            let shared = at + width as u64 - 0x1_0000;
+            let entry = b.lookup(shared);
+            assert_ne!(entry.srv, crate::xs::bindless::NONE);
             drop(placed);
+            assert_eq!(b.lookup(shared), entry, "a page another live buffer holds stays in the directory");
+            assert_eq!(b.lookup(at).srv, crate::xs::bindless::NONE, "a page only the dropped buffer held goes");
+            drop(alias);
+            assert_eq!(b.lookup(shared).srv, crate::xs::bindless::NONE);
         }
         sections::remove(base, TOTAL as u64);
         // SAFETY: our views and section, which nothing uses any more.
@@ -1018,7 +1032,7 @@ mod bindless {
 
     #[test]
     fn a_shader_visible_heaps_descriptors_resolve_to_host_indices_until_it_goes() {
-        let Some(d) = title_device() else { return };
+        let Some(d) = crate::xs::entry::tests::private_device() else { return };
         let b = bindless(&d);
         let (h, start) = heap(&d, 0, 64, 1);
         let first = b.resolve(start);

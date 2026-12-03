@@ -235,6 +235,16 @@ pub(crate) mod tests {
         unsafe { Unknown::from_raw(out) }
     }
 
+    /// A console device of its own on the same host device, for a test whose assertions need
+    /// the device's heaps to itself while other tests run in parallel on the shared one.
+    pub(crate) fn private_device() -> Option<Unknown> {
+        title_device()?;
+        let gpu = HOST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().expect("made above").gpu.clone();
+        let params = CreateDeviceParams { version: 0x0002_0004, graphics_queue_ring_bytes: u32::MAX, ..Default::default() };
+        let device = ComPtr::new(Device::new(gpu, params, false, Edition::Marked).ok()?);
+        Some(device.into())
+    }
+
     /// The host device the title's device is made on.
     pub(crate) fn host_device() -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Device> {
         title_device()?;
