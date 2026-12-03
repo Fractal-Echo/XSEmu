@@ -20,17 +20,22 @@
 //! through a cube-array view (every cube T# is one on the host) at the direction its face and face coordinates name
 //! ([`cube_direction`]). An integer format has no filtering on the host, so a sample of one reads the texel under its
 //! coordinates, clamped (`Translated::samples` counts samples), and a compared or cube sample of one reads 0; a write
-//! view has no sampling, so a sample through one is filtered in the shader ([`Filter`]), one from the quad's derivatives
-//! at the level they pick from the read view, every lane of a quad taking the read view where one does, and a cube's
-//! through its write view, a 2D array of six faces a cube, across the faces' edges and corners as the console's cube
-//! wrap does ([`seamless`]), or each face alone where the S# disables the wrap ([`filtered_cube`]). The gathers at
+//! view has no sampling, so a sample through one is filtered in the shader ([`Filter`]), one from the quad's
+//! derivatives at the level they pick from the read view, every lane of a quad taking the read view where one does, and
+//! a cube's through its write view, a 2D array of six faces a cube, across the faces' edges and corners by the D3D11.3
+//! and Vulkan rule the Core follows for the console's cube wrap, unverified against RDNA2 hardware, as is the clamp of
+//! face coordinates outside [1, 2] to the face ([`seamless`]), or each face alone where the S# disables the wrap
+//! ([`filtered_cube`]). A cube sample that falls back to the read view is always seamless, as D3D12 has no non-seamless
+//! cubes, so DISABLE_CUBE_WRAP takes effect on the write view only. A cube's implicit level comes from the host's
+//! derivatives of the 3D direction, which at a face's seams differ from the console's of s and t; the WARP case doesn't
+//! check the magnifying or minifying filter implicit cube samples pick, its sampler bilinear both ways. The gathers at
 //! level 0 or at a level (`image_gather4_lz`, `_l`, compared too, each with texel offsets `_o`) gather one channel of a
-//! 2D image's or 2D array's read view (`TextureGather`, `TextureGatherCmp` with the S# itself, the offsets 6-bit signed as D3D's
-//! programmable gather offsets are; a compared gather of an integer format gives 0, as the host compares floats only);
-//! one told apart from a store's T# as the program runs gathers, at the store's slot, the write view's four texels in
-//! the shader as a bilinear sample's at level 0 would read them, with the S#'s addressing, border colour and comparison.
-//! The host gathers from the view's first level only, so a gather at a level is taken where its level is the constant
-//! 0 ([`level_is_zero`]), as a D3D or Vulkan gather's always is, and lowered as the gather at level 0.
+//! 2D image's or 2D array's read view (`TextureGather`, `TextureGatherCmp` with the S# itself, the offsets 6-bit signed
+//! as D3D's programmable gather offsets are; a compared gather of an integer format gives 0, as the host compares
+//! floats only); one told apart from a store's T# as the program runs gathers, at the store's slot, the write view's
+//! four texels in the shader as a bilinear sample's at level 0 would read them, with the S#'s addressing, border colour
+//! and comparison. The host gathers from the view's first level only, so a gather at a level is taken where its level
+//! is the constant 0 ([`level_is_zero`]), as a D3D or Vulkan gather's always is, and lowered as the gather at level 0.
 //! `image_get_resinfo` reads no view: it works the size out from the T#'s own fields in SGPRs ([`resinfo`]). A view's
 //! component type has to match its format's, which is only known when the shader runs, so each access branches on the
 //! T#'s number format (in the SGPRs the load filled): UINT and SINT formats go through an integer view, every other
@@ -1621,12 +1626,13 @@ fn filtered_cube(cx: &mut Ctx<'_, '_>, view: Value, f: &Filter, at: OnFace, mini
 /// One third, which a cube corner's missing texel's weight is multiplied by.
 const THIRD: f32 = 1.0 / 3.0;
 
-/// A float cube's sample at level 0 through the write view `view` at `at`, filtered here across the faces as the
-/// console's cube wrap does, ignoring the S#'s address modes (D3D11.3's TextureCube edge and corner handling, Vulkan's
-/// cube map edge handling): the face coordinates are clamped to it, point takes the texel under them, and of a bilinear
-/// footprint, a tap off the face in one axis reads the texel beside the edge on the face there ([`beside`]) and one off
-/// it in both, a corner the faces don't have, is dropped and its weight shared evenly among the other three, the sum
-/// taken in the order the reference interpreter takes it. Point when `linear` is false. Its four channels as raw bits.
+/// A float cube's sample at level 0 through the write view `view` at `at`, filtered here across the faces by the rule
+/// the Core follows for the console's cube wrap, D3D11.3's TextureCube edge and corner handling and Vulkan's cube map
+/// edge handling, unverified against RDNA2 hardware: the S#'s address modes ignored, the face coordinates clamped to
+/// the face (an assumption too), point the texel under them, and of a bilinear footprint, a tap off the face in one
+/// axis the texel beside the edge on the face there ([`beside`]) and one off it in both, a corner the faces don't have,
+/// dropped and its weight shared evenly among the other three, the sum taken in the order the reference interpreter
+/// takes it. Point when `linear` is false. Its four channels as raw bits.
 fn seamless(cx: &mut Ctx<'_, '_>, view: Value, linear: Value, at: OnFace) -> Vec<Value> {
     let undef = cx.b.module.undef(cx.t.i32);
     let dims_ty = cx.b.module.ty(Type::Struct(Some("dx.types.Dimensions".into()), vec![cx.t.i32; 4]));
