@@ -76,6 +76,8 @@ pub struct Device {
     raw_views: Mutex<HashMap<RawView, ComPtr<Resource>>>,
     /// The device's DXGI view, made when the title first asks for it.
     dxgi: OnceLock<ComPtr<DxgiDevice>>,
+    /// The binding contract's host root signature, made with the first pipeline (`pipeline::host_root`).
+    pub compute_root: OnceLock<Result<ID3D12RootSignature, Hresult>>,
     _null_constant_buffer: Region,
 }
 
@@ -157,6 +159,7 @@ impl Device {
             syncing: Mutex::new(()),
             raw_views: Mutex::new(HashMap::new()),
             dxgi: OnceLock::new(),
+            compute_root: OnceLock::new(),
             _null_constant_buffer: null_cb,
         })
     }
@@ -218,6 +221,9 @@ impl Class for Device {
             ("EnqueueMakeResident", enqueue_make_resident as *const () as usize),
             ("SetEventOnMultipleFenceCompletion", event_on_fences as *const () as usize),
             ("CreatePipelineLibrary", create_pipeline_library as *const () as usize),
+            ("CreateComputePipelineState", super::pipeline::create_compute as *const () as usize),
+            ("CreateComputePipelineStateX", super::pipeline::create_compute_x as *const () as usize),
+            ("CreatePipelineState", super::pipeline::create_from_stream as *const () as usize),
             ("EnumerateMetaCommands", meta_commands as *const () as usize),
             ("DeserializeGraphicsPipelineStateX", not_implemented as *const () as usize),
             ("DeserializeComputePipelineStateX", not_implemented as *const () as usize),
@@ -393,9 +399,8 @@ unsafe extern "system" fn create_allocator(p: This, kind: u32, iid: *const Guid,
 /// A list of `kind`, recording on `allocator` when there is one.
 fn new_list(p: This, kind: u32, allocator: *mut c_void, pipeline: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
     let Some(kind) = Kind::from_console(kind) else { return E_INVALIDARG };
-    if !pipeline.is_null() {
-        return E_INVALIDARG;
-    }
+    // SAFETY: the title's pipeline pointer, or null.
+    let Ok(pipeline) = (unsafe { super::list::initial_pipeline(pipeline) }) else { return E_INVALIDARG };
     let device = me(p);
     let allocator = if allocator.is_null() {
         None
@@ -406,7 +411,7 @@ fn new_list(p: This, kind: u32, allocator: *mut c_void, pipeline: *mut c_void, i
             None => return E_INVALIDARG,
         }
     };
-    let start = |rec: &super::list::Recorder| allocator.map_or(S_OK, |a| rec.reset(a));
+    let start = |rec: &super::list::Recorder| allocator.map_or(S_OK, |a| rec.reset(a, pipeline));
     // SAFETY: the title's IID and out pointer.
     unsafe {
         if kind == Kind::Dma {
