@@ -5,14 +5,14 @@
 //! memory-addressed form.
 //!
 //! `image_load` and `image_load_mip` read the read view and `image_store` writes the write view, of 1D, 2D, 3D and 1D
-//! and 2D array images; the T#'s DST_SEL is the read view's mapping. A load from an image the program may also store to
+//! and 2D array images; the T#'s DST_SEL is the read view's mapping. A load from an image the program also stores to
 //! reads the write view instead (a typed UAV load, so the program needs the host's additional typed UAV load formats),
 //! its channels picked by DST_SEL in the shader, since a write view has no mapping. A view's component type has to match
 //! its format's, which is only known when the shader runs, so each access branches on the T#'s number format (in the
 //! SGPRs the load filled): UINT and SINT formats go through an integer view, every other format through a float one. A
 //! load gives the channels `dmask` picks, in order, to `v[vdata]` on. Refused by name: `image_load_mip` from an image
-//! the program also stores to (a write view is one mip), cube and multisampled images, TFE and LWE, D16 and A16, and
-//! stores of fewer than four channels.
+//! the program also stores to (a write view is one mip), a load a store may reach through another descriptor ([`bind`]),
+//! cube and multisampled images, TFE and LWE, D16 and A16, and stores of fewer than four channels.
 
 use std::collections::HashMap;
 
@@ -29,7 +29,7 @@ use crate::ir::effects::address_count;
 use crate::isa::{Fields, Mimg, Op};
 
 /// Where an image instruction's T# is: root slot `k`, `offset` bytes in, plus the SGPR offset of the load at `load`
-/// (block and index) when it has one; `written` when the program may store to that image, so it is reached through its
+/// (block and index) when it has one; `written` when the program stores to that image, so it is reached through its
 /// write view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Bound {
@@ -50,8 +50,10 @@ fn taken(op: Op) -> bool {
 }
 
 /// The T# of every image instruction this module takes, by block and index; refuses one that isn't heap-indexed. A
-/// load is `written` unless every store is told apart from it: only two constant offsets in one root slot's table or
-/// heap are (two root slots may reach the same heap).
+/// load is `written` when a store reads its T# from the same constant offset of the same root slot. Every other store
+/// has to be told apart from it, which only a different constant offset in the same root slot is (two root slots may
+/// reach the same heap, and two descriptors the same image): a load a store may reach otherwise is refused by name, as
+/// neither view is known to read what that store wrote.
 pub(super) fn bind(program: &Program, native: &NativeProgram) -> Result<HashMap<(usize, usize), Bound>> {
     let mut found = Vec::new();
     for (b, block) in program.blocks.iter().enumerate() {
@@ -81,8 +83,14 @@ pub(super) fn bind(program: &Program, native: &NativeProgram) -> Result<HashMap<
     }
     let stores: Vec<Bound> = found.iter().filter(|(_, op, _)| op.name() == "image_store").map(|&(_, _, b)| b).collect();
     for (_, op, at) in &mut found {
-        let apart = |s: &Bound| s.k == at.k && s.load.is_none() && at.load.is_none() && s.offset != at.offset;
-        at.written |= stores.iter().any(|s| !apart(s));
+        if *op == Op::ImageStore {
+            continue;
+        }
+        let constant = |s: &Bound| s.k == at.k && s.load.is_none() && at.load.is_none();
+        if stores.iter().any(|s| !constant(s)) {
+            return Err(Refusal::Form(*op, "a load from an image a store may reach through another descriptor"));
+        }
+        at.written = stores.iter().any(|s| s.offset == at.offset);
         if *op == Op::ImageLoadMip && at.written {
             return Err(Refusal::Form(*op, "a mip load from an image the program also stores to"));
         }
