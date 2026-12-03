@@ -287,6 +287,24 @@ fn missing(name: &str) -> String {
     format!("{name} isn't in the reference")
 }
 
+/// The lane `ds_swizzle_b32` with `offset` reads for lane `i`.
+fn swizzle_source(offset: u32, i: usize) -> usize {
+    let i = i as u32;
+    let mask = offset & 0x1F;
+    let j = if offset >= 0xE000 {
+        ((i & 0x1F).reverse_bits() >> 27) >> mask.count_ones() | i & mask
+    } else if offset >= 0xC000 {
+        let rotate = offset >> 5 & 0x1F;
+        let moved = if offset & 0x400 != 0 { i.wrapping_sub(rotate) } else { i + rotate };
+        i & mask | moved & !mask & 0x1F
+    } else if offset & 0x8000 != 0 {
+        i & !3 | offset >> (2 * (i & 3)) & 3
+    } else {
+        (i & mask | offset >> 5 & 0x1F) ^ (offset >> 10 & 0x1F)
+    };
+    (j & 0x1F | i & 0x20) as usize
+}
+
 /// A VOP3P source's 32 bits with its low and high 16 bits each taken from the low or the high half.
 fn halves(x: u32, lo_high: bool, hi_high: bool) -> u32 {
     let lo = if lo_high { x >> 16 } else { x & 0xFFFF };
@@ -589,6 +607,9 @@ impl State {
         }
         let n = &name[3..];
         let offset = u32::from(d.offset1) << 8 | u32::from(d.offset0);
+        if matches!(n, "swizzle_b32" | "permute_b32" | "bpermute_b32") {
+            return self.lane_permute(n, d, offset);
+        }
         let get = |lds: &[u8], a: u32| {
             let a = (a & !3) as usize;
             lds.get(a..a + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
@@ -736,6 +757,32 @@ impl State {
                 let r = usize::from(d.vdst) + i;
                 (self.v[l][r], self.vdef[l][r]) = (v, true);
             }
+        }
+        Ok(())
+    }
+
+    /// `ds_swizzle_b32`, `ds_bpermute_b32` and `ds_permute_b32`, from the RDNA2 ISA's pseudocode: a source lane off in
+    /// EXEC reads 0, and a rotation stays within its 32 lanes, as the ISA's examples show.
+    fn lane_permute(&mut self, n: &str, d: &Ds, offset: u32) -> Result<(), String> {
+        let (lanes, exec) = (self.lanes, self.exec());
+        let data: Vec<u32> = (0..lanes).map(|l| self.v[l][usize::from(d.data0)]).collect();
+        let to: Vec<usize> = (0..lanes).map(|l| (self.v[l][usize::from(d.addr)].wrapping_add(offset) / 4) as usize % lanes).collect();
+        let valid = |j: usize| exec >> j & 1 != 0;
+        let read = |j: usize| if valid(j) { data[j] } else { 0 };
+        let out: Vec<u32> = match n {
+            "swizzle_b32" => (0..lanes).map(|i| read(swizzle_source(offset, i))).collect(),
+            "bpermute_b32" => (0..lanes).map(|i| read(to[i])).collect(),
+            _ => {
+                let mut t = vec![0; lanes];
+                for i in (0..lanes).filter(|&i| valid(i)) {
+                    t[to[i]] = data[i];
+                }
+                t
+            }
+        };
+        for (l, v) in out.into_iter().enumerate().filter(|&(l, _)| valid(l)) {
+            let r = usize::from(d.vdst);
+            (self.v[l][r], self.vdef[l][r]) = (v, true);
         }
         Ok(())
     }
@@ -1765,7 +1812,29 @@ fn whole_quads(m: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{bfe, buffer_format, convert, dot, halves};
+    use super::{bfe, buffer_format, convert, dot, halves, swizzle_source};
+
+    #[test]
+    fn swizzles_read_the_lanes_the_isas_examples_show() {
+        let out = |offset: u32| -> Vec<usize> { (0..32).map(|i| swizzle_source(offset, i) + 1).collect() };
+        let fft0 = [
+            1, 0x11, 9, 0x19, 5, 0x15, 0xd, 0x1d, 3, 0x13, 0xb, 0x1b, 7, 0x17, 0xf, 0x1f, 2, 0x12, 0xa, 0x1a, 6, 0x16, 0xe, 0x1e, 4, 0x14,
+            0xc, 0x1c, 8, 0x18, 0x10, 0x20,
+        ];
+        assert_eq!(out(0xE000), fft0);
+        let fft16 = [
+            1, 9, 5, 0xd, 3, 0xb, 7, 0xf, 2, 0xa, 6, 0xe, 4, 0xc, 8, 0x10, 0x11, 0x19, 0x15, 0x1d, 0x13, 0x1b, 0x17, 0x1f, 0x12, 0x1a,
+            0x16, 0x1e, 0x14, 0x1c, 0x18, 0x20,
+        ];
+        assert_eq!(out(0xE010), fft16);
+        assert_eq!(out(0xE01F), (1..=32).collect::<Vec<_>>(), "no swizzle");
+        assert_eq!(out(0xC000 | 1 << 5), (2..=32).chain([1]).collect::<Vec<_>>(), "rotate left by 1");
+        assert_eq!(out(0xC400 | 1 << 5), [32].into_iter().chain(1..=31).collect::<Vec<_>>(), "rotate right by 1");
+        assert_eq!(swizzle_source(0x8000 | 0b00_01_10_11, 6), 5, "lane 2 of its quad reads selector 1");
+        assert_eq!(swizzle_source(0x10 << 10 | 0x1F, 3), 19, "SWAPX16");
+        assert_eq!(swizzle_source(5 << 5 | 0x18, 13), 13, "BCASTX8 of lane 5 of each 8");
+        assert_eq!(swizzle_source(0x1F << 10 | 0x1F, 33), 62, "REVERSEX32 in the upper 32");
+    }
 
     #[test]
     fn dot_products_sum_their_elements_products_as_rdna2_says() {
