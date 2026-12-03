@@ -11,7 +11,7 @@
 //! and stepped over too.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::modules::{Source, source};
 
@@ -200,10 +200,34 @@ pub fn failure(name: &str) -> Option<Failure> {
     })
 }
 
-/// Every call logged so far, in the order each was first made, with its count.
-static LOGGED: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
-/// Where in [`LOGGED`] the latest call is, plus one; 0 before any.
-static LAST: AtomicUsize = AtomicUsize::new(0);
+/// Every call logged so far.
+static LOGGED: Mutex<Log> = Mutex::new(Log { calls: Vec::new(), last: None });
+
+/// Calls in the order each was first made, with their counts, and where the latest is.
+struct Log {
+    calls: Vec<(String, u64)>,
+    last: Option<usize>,
+}
+
+impl Log {
+    /// Counts a call to `name`; its count so far.
+    fn add(&mut self, name: &str) -> u64 {
+        let at = match self.calls.iter().position(|(n, _)| n == name) {
+            Some(at) => at,
+            None => {
+                self.calls.push((name.to_owned(), 0));
+                self.calls.len() - 1
+            }
+        };
+        self.calls[at].1 += 1;
+        self.last = Some(at);
+        self.calls[at].1
+    }
+
+    fn last(&self) -> Option<(String, u64)> {
+        self.last.and_then(|at| self.calls.get(at).cloned())
+    }
+}
 
 /// Counts a call to `name` that returned `failure`, logging its first call and each power of ten.
 pub fn record(name: &str, failure: Failure) {
@@ -212,21 +236,7 @@ pub fn record(name: &str, failure: Failure) {
 
 /// Counts `name`, logging `first` on its first time and the count at each power of ten.
 fn count(name: &str, first: impl FnOnce() -> String) {
-    let n = {
-        let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
-        let at = match logged.iter().position(|(n, _)| n == name) {
-            Some(at) => {
-                logged[at].1 += 1;
-                at
-            }
-            None => {
-                logged.push((name.to_owned(), 1));
-                logged.len() - 1
-            }
-        };
-        LAST.store(at + 1, Ordering::Relaxed);
-        logged[at].1
-    };
+    let n = LOGGED.lock().unwrap_or_else(|e| e.into_inner()).add(name);
     if n == 1 {
         eprintln!("xsemu-core: trap log: {}", first());
     } else if is_power_of_ten(n) {
@@ -243,13 +253,12 @@ fn is_power_of_ten(mut n: u64) -> bool {
 
 /// The calls logged so far, in first-call order, with their counts.
 pub fn logged() -> Vec<(String, u64)> {
-    LOGGED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    LOGGED.lock().unwrap_or_else(|e| e.into_inner()).calls.clone()
 }
 
 /// The call logged latest, with its count.
 pub fn last() -> Option<(String, u64)> {
-    let at = LAST.load(Ordering::Relaxed).checked_sub(1)?;
-    LOGGED.lock().unwrap_or_else(|e| e.into_inner()).get(at).cloned()
+    LOGGED.lock().unwrap_or_else(|e| e.into_inner()).last()
 }
 
 #[cfg(windows)]
@@ -351,11 +360,19 @@ mod tests {
         record("test-a.dll!One", Failure::Zero);
         record("test-b.dll!Two", Failure::Zero);
         record("test-a.dll!One", Failure::Zero);
-        assert_eq!(last(), Some(("test-a.dll!One".to_owned(), 2)), "the latest call, not the latest new one");
         let logged: Vec<_> = logged().into_iter().filter(|(n, _)| n.starts_with("test-")).collect();
         assert_eq!(logged, [("test-a.dll!One".to_owned(), 2), ("test-b.dll!Two".to_owned(), 1)]);
         assert!(is_power_of_ten(1) && is_power_of_ten(10) && is_power_of_ten(1000));
         assert!(!is_power_of_ten(20) && !is_power_of_ten(11));
+    }
+
+    #[test]
+    fn the_latest_call_is_the_latest_made_not_the_latest_new_one() {
+        let mut log = Log { calls: Vec::new(), last: None };
+        assert_eq!(log.last(), None);
+        assert_eq!((log.add("a!One"), log.add("b!Two"), log.add("a!One")), (1, 1, 2));
+        assert_eq!(log.last(), Some(("a!One".to_owned(), 2)));
+        assert_eq!(log.calls, [("a!One".to_owned(), 2), ("b!Two".to_owned(), 1)]);
     }
 
     #[test]

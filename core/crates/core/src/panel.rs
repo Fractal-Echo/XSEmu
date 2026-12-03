@@ -10,6 +10,7 @@ const MB: f64 = 1024.0 * 1024.0;
 const LIST: usize = 12;
 
 pub fn sections() -> Vec<Section> {
+    let _scope = xsemu_telemetry::alloc::owner_scope(xsemu_telemetry::Owner::Overlay);
     vec![traps(), gpu_failures(), storage(), audio(), sources()]
 }
 
