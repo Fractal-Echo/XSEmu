@@ -5,7 +5,7 @@
 //! order of the writes, so the cases keep such writes to atomics that don't depend on it.
 
 use crate::container::Wave;
-use crate::isa::{Buf, Dpp, Fields, Flat, Op, Operand, Smem, Valu, ValuEnc, decode};
+use crate::isa::{Buf, Dpp, Exp, Fields, Flat, Op, Operand, Smem, Valu, ValuEnc, decode};
 
 /// What a dispatch runs: groups along x of `threads` console threads each, `user_data` in the user SGPRs, the group's x
 /// id in the SGPR after them and the thread's index in `v0`.
@@ -33,12 +33,14 @@ pub fn run(d: &Dispatch<'_>) -> Result<Ran, String> {
     let mut memory = d.memory.to_vec();
     let per = d.dump.len();
     let mut out = vec![None; (d.groups * d.threads) as usize * per];
+    let mut pixels = Vec::new();
     for g in 0..d.groups {
         let (waves, per_wave) = if d.pixel.is_some() { (d.threads, 1) } else { (d.threads.div_ceil(lanes), lanes) };
         for w in 0..waves {
             let mut st = State::new(lanes as usize);
             if let Some(px) = d.pixel {
                 st.attributes = px.attributes.clone();
+                st.pixel = true;
             }
             for (i, &u) in d.user_data.iter().chain([g].iter()).enumerate() {
                 st.swrite(Operand::Sgpr(i as u8), u)?;
@@ -57,6 +59,9 @@ pub fn run(d: &Dispatch<'_>) -> Result<Ran, String> {
             }
             st.set_mask(EXEC, exec);
             st.run(d.code, &mut memory)?;
+            if d.pixel.is_some() {
+                pixels.push(st.exported.clone());
+            }
             for l in 0..per_wave {
                 let t = w * per_wave + l;
                 if t >= d.threads {
@@ -68,13 +73,29 @@ pub fn run(d: &Dispatch<'_>) -> Result<Ran, String> {
             }
         }
     }
-    Ok(Ran { dump: out, memory: memory.into_iter().map(|(_, bytes)| bytes).collect() })
+    Ok(Ran { dump: out, memory: memory.into_iter().map(|(_, bytes)| bytes).collect(), pixels })
 }
 
-/// What a dispatch leaves: the dump, and each range of title memory's bytes after it.
+/// What a dispatch leaves: the dump, each range of title memory's bytes after it, and a pixel program's exports, by
+/// pixel.
 pub struct Ran {
     pub dump: Vec<Option<u32>>,
     pub memory: Vec<Vec<u8>>,
+    pub pixels: Vec<Exported>,
+}
+
+/// What a pixel exports: each colour target's components and depth (`values[8]`), `None` where it never exported that
+/// component, and whether it's kept: in EXEC at its last export with the valid-mask bit, or kept if it has none.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Exported {
+    pub values: [[Option<u32>; 4]; 9],
+    pub kept: bool,
+}
+
+impl Default for Exported {
+    fn default() -> Self {
+        Exported { values: [[None; 4]; 9], kept: true }
+    }
 }
 
 /// The dword of title memory at `a`: bytes outside `memory`'s ranges, and every address past 47 bits, read 0.
@@ -217,6 +238,9 @@ struct State {
     vdef: Vec<[bool; 256]>,
     /// A pixel program's attributes, at each vertex.
     attributes: Vec<[[f32; 4]; 3]>,
+    /// Whether this is a pixel program's wave, and its one lane's exports.
+    pixel: bool,
+    exported: Exported,
     /// Source 0 of the current instruction as its DPP read it in each lane: `None` where the lane isn't written.
     dpp: Option<Vec<Option<u32>>>,
 }
@@ -294,6 +318,8 @@ impl State {
             sdef: [false; 128],
             vdef: vec![[false; 256]; lanes],
             attributes: Vec::new(),
+            pixel: false,
+            exported: Exported::default(),
             dpp: None,
         }
     }
@@ -431,6 +457,7 @@ impl State {
                 Fields::Buf(b) if name.starts_with("buffer_") || name.starts_with("tbuffer_") => self.buffer(name, b, memory)?,
                 Fields::Flat(f) if name.starts_with("global_") => self.global(name, f, memory)?,
                 Fields::Vintrp { vdst, vsrc, attr, chan } => self.interp(name, *vdst, *vsrc, *attr, *chan)?,
+                Fields::Exp(e) => self.export(e)?,
                 _ => return err(missing(name)),
             }
             pc = next;
@@ -475,6 +502,28 @@ impl State {
             };
             self.v[l][usize::from(vdst)] = r.to_bits();
             self.vdef[l][usize::from(vdst)] = true;
+        }
+        Ok(())
+    }
+
+    /// `exp` to a colour target, depth or null, of a pixel program's one lane: the enabled components where it's in
+    /// EXEC, and with the valid-mask bit, whether it's kept.
+    fn export(&mut self, e: &Exp) -> Result<(), String> {
+        if !self.pixel {
+            return err("exp outside a pixel program");
+        }
+        if e.compr || e.target > 9 {
+            return err(format!("exp to target {}{}", e.target, if e.compr { ", compressed" } else { "" }));
+        }
+        let active = self.exec() & 1 != 0;
+        if active && e.target < 9 {
+            for c in (0..4).filter(|c| e.enable & (1 << c) != 0) {
+                let v = usize::from(e.src[c]);
+                self.exported.values[usize::from(e.target)][c] = Some(self.v[0][v]);
+            }
+        }
+        if e.valid_mask {
+            self.exported.kept = active;
         }
         Ok(())
     }

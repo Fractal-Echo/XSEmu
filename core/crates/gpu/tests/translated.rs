@@ -1,28 +1,35 @@
 //! The shader translator checked by running what it writes: every case of `xsemu_shader::testing::suite` (hand-written
 //! programs and generated ones, 32-lane and 64-lane in halves and in pairs, and pixel programs drawn over a row of
-//! pixels) translated with the test dump, dispatched or drawn on WARP, and its registers compared with the reference
-//! interpreter's. Without WARP at shader model 6.6 with 32-lane
+//! pixels) translated with the test dump, dispatched or drawn on WARP, and its registers, and a pixel program's render
+//! targets, compared with the reference interpreter's. Without WARP at shader model 6.6 with 32-lane
 //! waves, or without `dxil.dll`, it prints SKIPPED, unless `XSEMU_REQUIRE_WARP` is set (CI sets it). With
 //! `XSEMU_DISPATCH_HARDWARE` set it runs on the first hardware adapter instead (`dispatch::hardware`), by hand.
 #![cfg(windows)]
 
 use std::collections::BTreeMap;
 
-use xsemu_gpu::dispatch::{TitleMemory, Warp};
+use xsemu_gpu::dispatch::{Drawn, Targets, TitleMemory, Warp};
 use xsemu_shader::container::HwStage;
 use xsemu_shader::testing::{Case, draw, suite};
 use xsemu_shader::translate::PIXEL_DUMP_WIDTH;
 
-/// Runs `container` with the case's user data and title memory, and returns the dump and the memory after it.
-fn run(warp: &Warp, container: &[u8], case: &Case) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
+/// Runs `container` with the case's user data and title memory, and returns the dump, the memory after it and a pixel
+/// program's render targets.
+fn run(warp: &Warp, container: &[u8], case: &Case) -> Result<Drawn, String> {
     let memory: Vec<_> = case.memory.iter().map(|(address, bytes)| TitleMemory { address: *address, bytes }).collect();
     match case.stage() {
         HwStage::Ps => {
             let attributes = case.pixel.as_ref().map(|p| p.attributes.clone()).unwrap_or_default();
             let vertex = draw::cover(&attributes);
-            warp.draw_with(&vertex, container, &case.user_data, &memory, case.out_bytes(), [PIXEL_DUMP_WIDTH, 1])
+            let (colour, depth) = case.targets();
+            let targets = Targets { colour, depth, clear_colour: draw::CLEAR_COLOUR, clear_depth: draw::CLEAR_DEPTH };
+            warp.draw_with(&vertex, container, &case.user_data, &memory, case.out_bytes(), [PIXEL_DUMP_WIDTH, 1], targets)
         }
-        _ => warp.run_with(container, &case.user_data, &memory, case.out_bytes(), [case.groups, 1, 1]),
+        _ => warp.run_with(container, &case.user_data, &memory, case.out_bytes(), [case.groups, 1, 1]).map(|(dump, ranges)| Drawn {
+            dump,
+            ranges,
+            targets: Vec::new(),
+        }),
     }
 }
 
@@ -30,7 +37,7 @@ fn differs(warp: &Warp, case: &Case) -> Result<bool, String> {
     eprintln!("  bisecting: {}", case.name);
     let translated = case.translate().map_err(|e| e.to_string())?;
     let got = run(warp, &translated.container, case)?;
-    Ok(case.check(&got.0, &got.1).is_err())
+    Ok(case.check(&got.dump, &got.ranges, &got.targets).is_err())
 }
 
 /// The first instruction after which a program's prefix differs from the reference, by bisecting the places it can end.
@@ -49,9 +56,10 @@ fn first_difference(warp: &Warp, case: &Case) -> String {
         None => "the whole program differs, no prefix does".into(),
         Some((end, text)) => {
             let before = if lo > 0 { cuts[lo - 1].1.as_str() } else { "the start" };
-            let detail = case.prefix(*end).translate().map_err(|e| e.to_string()).and_then(|t| {
-                let got = run(warp, &t.container, case)?;
-                Ok(case.prefix(*end).check(&got.0, &got.1).err().unwrap_or_default())
+            let prefix = case.prefix(*end);
+            let detail = prefix.translate().map_err(|e| e.to_string()).and_then(|t| {
+                let got = run(warp, &t.container, &prefix)?;
+                Ok(prefix.check(&got.dump, &got.ranges, &got.targets).err().unwrap_or_default())
             });
             format!("first differs after `{text}` (dword {end}; before it `{before}`): {}", detail.unwrap_or_else(|e| e))
         }
@@ -79,19 +87,22 @@ fn translated_programs_compute_what_the_reference_does() {
     }
     let mut ran = BTreeMap::<String, (u32, u32)>::new();
     let mut failures = Vec::new();
-    let mut with_memory = 0;
+    let (mut with_memory, mut with_targets) = (0, 0);
     for case in suite() {
         let layout = case.layout().expect("every case goes into blocks");
         let layout = if case.pixel.is_some() { format!("pixel {layout:?}") } else { format!("{layout:?}") };
         eprintln!("{} ({layout})", case.name);
         let translated = case.translate().unwrap_or_else(|e| panic!("{}: {e}", case.name));
         // The pixels' system values are the host's before the first instruction, so there's nothing to bisect.
-        let verdict = run(warp, &translated.container, &case).and_then(|(dump, memory)| {
-            case.check_inputs(&dump, perspective).map_err(|e| format!("{e}\n  the system values the host gave"))?;
-            case.check(&dump, &memory).map_err(|e| format!("{e}\n  {}", first_difference(warp, &case)))
+        let verdict = run(warp, &translated.container, &case).and_then(|got| {
+            case.check_inputs(&got.dump, perspective).map_err(|e| format!("{e}\n  the system values the host gave"))?;
+            case.check(&got.dump, &got.ranges, &got.targets).map_err(|e| format!("{e}\n  {}", first_difference(warp, &case)))
         });
         if !case.memory.is_empty() {
             with_memory += 1;
+        }
+        if case.targets() != (0, false) {
+            with_targets += 1;
         }
         let count = ran.entry(layout).or_default();
         count.0 += 1;
@@ -104,6 +115,8 @@ fn translated_programs_compute_what_the_reference_does() {
         eprintln!("dispatch on WARP: {layout}: {n} programs, {failed} differ from the reference");
     }
     eprintln!("dispatch on WARP: {with_memory} programs read title memory");
+    eprintln!("dispatch on WARP: {with_targets} pixel programs draw to render targets");
     assert!(with_memory > 0, "no case reads title memory");
+    assert!(with_targets > 0, "no case draws to render targets");
     assert!(failures.is_empty(), "{} programs differ from the reference:\n{}", failures.len(), failures.join("\n"));
 }
