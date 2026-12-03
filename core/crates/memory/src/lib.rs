@@ -8,6 +8,7 @@ pub mod console;
 mod protect;
 #[cfg(windows)]
 mod region;
+pub mod sections;
 pub mod tracking;
 
 pub use protect::{PAGE, Protect, page_span};
