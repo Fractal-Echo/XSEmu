@@ -897,6 +897,46 @@ mod resources {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// `Map` of a filled texture's first subresource gives its title address, and the title's writes through it fill
+    /// the host texture at the next submit. Its other subresources, a committed texture's, and a placed texture the Core
+    /// can't untile (a depth format without the depth flag) can't be mapped.
+    #[test]
+    fn a_filled_texture_maps_to_its_title_memory() {
+        let Some(d) = title_device() else { return };
+        let p = Placed::new(d.clone(), 64, 2);
+        p.write(0, 1);
+        let texture = p.place();
+        let f: unsafe extern "system" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> Hresult = call(texture.as_raw(), "Map");
+        let mut at = std::ptr::null_mut();
+        // SAFETY: Map's shape.
+        assert_eq!(unsafe { f(texture.as_raw(), 0, std::ptr::null(), &mut at) }, S_OK);
+        assert_eq!(at as u64, p.region.base());
+        p.check(&texture, 0, 1);
+        p.write(0, 2);
+        p.check(&texture, 0, 2);
+        // SAFETY: as above.
+        assert_eq!(unsafe { f(texture.as_raw(), 1, std::ptr::null(), &mut at) }, E_INVALIDARG, "mip 1");
+        let committed = resources::committed(&d, D3D12_HEAP_TYPE_DEFAULT, &p.desc(), 0x80);
+        // SAFETY: as above.
+        assert_eq!(unsafe { f(committed.as_raw(), 0, std::ptr::null(), &mut at) }, E_INVALIDARG, "VRAM only");
+        let place: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let depth = D3D12_RESOURCE_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT, MipLevels: 1, ..p.desc() };
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreatePlacedResourceX's shape, on memory we own.
+        let unfilled = take(unsafe { place(d.as_raw(), p.region.base(), &depth, 0x80, std::ptr::null(), &IID_RESOURCE, &mut out) }, out);
+        // SAFETY: as above.
+        assert_eq!(unsafe { f(unfilled.as_raw(), 0, std::ptr::null(), &mut at) }, E_INVALIDARG, "a texture the untiler can't read");
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// Only the subresources whose pages the title wrote are filled again: here mip 1, while mip 0
     /// keeps what a GPU copy put there after the first fill.
     #[test]
