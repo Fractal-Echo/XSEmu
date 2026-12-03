@@ -51,7 +51,7 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn ReadFile(file: isize, buffer: *mut c_void, len: u32, read: *mut u32, overlapped: *mut c_void) -> i32;
     fn ReadFileEx(file: isize, buffer: *mut c_void, len: u32, overlapped: *mut c_void, routine: *const c_void) -> i32;
-    fn VirtualQuery(address: *const c_void, info: *mut MemoryBasicInformation, len: usize) -> usize;
+    fn ReadProcessMemory(process: isize, from: *const c_void, into: *mut c_void, len: usize, read: *mut usize) -> i32;
     fn GetFullPathNameW(name: *const u16, len: u32, buffer: *mut u16, file_part: *mut *mut u16) -> u32;
     fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *const c_void, disposition: u32, flags: u32, template: isize) -> isize;
     fn CreateFile2(name: *const u16, access: u32, share: u32, disposition: u32, params: *const c_void) -> isize;
@@ -491,32 +491,19 @@ extern "system" fn read_file_ex(file: isize, buffer: *mut c_void, len: u32, over
 }
 
 /// Whether the read an `OVERLAPPED` belongs to has finished: its status is no longer pending, or
-/// the title has given the structure's memory back.
+/// the title has given the structure's memory back. The status is copied by the OS, which fails
+/// rather than faults where the memory is gone, even if it goes while this runs.
 fn finished(overlapped: *mut c_void) -> impl FnMut() -> bool + Send + 'static {
     const STATUS_PENDING: usize = 0x103;
     let at = overlapped as usize;
     move || {
-        let mut m = MemoryBasicInformation::default();
-        // SAFETY: queries this process's own address space into `m`.
-        let n = unsafe { VirtualQuery(at as *const c_void, &mut m, size_of::<MemoryBasicInformation>()) };
-        let readable = n != 0 && m.state == 0x1000 && m.protect & 0xee != 0 && m.protect & 0x100 == 0;
-        // SAFETY: the OVERLAPPED's first field, in committed readable memory (checked just now).
-        !readable || unsafe { std::ptr::read_volatile(at as *const usize) } != STATUS_PENDING
+        let mut status = 0usize;
+        // SAFETY: copies one word of this process's memory into `status`; the OS checks the source.
+        let ok = unsafe {
+            ReadProcessMemory(GetCurrentProcess(), at as *const c_void, (&raw mut status).cast(), size_of::<usize>(), std::ptr::null_mut())
+        };
+        ok == 0 || status != STATUS_PENDING
     }
-}
-
-/// `MEMORY_BASIC_INFORMATION`.
-#[repr(C)]
-#[derive(Default)]
-struct MemoryBasicInformation {
-    base: usize,
-    allocation_base: usize,
-    allocation_protect: u32,
-    partition: u16,
-    region_size: usize,
-    state: u32,
-    protect: u32,
-    kind: u32,
 }
 
 extern "system" fn device_io_control(

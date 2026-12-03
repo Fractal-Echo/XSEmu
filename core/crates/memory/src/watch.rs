@@ -75,8 +75,6 @@ struct Page {
     state: State,
     /// How many armed ranges hold the page.
     arms: u32,
-    /// How many of the Core's own writes ([`writing`]) are under way on it.
-    pins: u32,
 }
 
 /// The read-only form of a writable protection, other bits kept; `None` when it isn't writable.
@@ -100,9 +98,13 @@ pub struct Pages {
     armed: u64,
     /// Whether this is the process's tracker, whose counts are [`STATS`].
     global: bool,
-    /// The Core's own writes still under way after their call returned (an overlapped read),
-    /// each with its pages and how to tell it is done.
-    pending: Vec<(Vec<u64>, Done)>,
+    /// The Core's own writes under way ([`writing`]), by id: the pages each covers, watched or
+    /// not, since a range armed while one runs mustn't take its pages away.
+    writes: BTreeMap<u64, std::ops::Range<u64>>,
+    next_write: u64,
+    /// The writes still under way after their call returned (an overlapped read), each with how
+    /// to tell it is done.
+    pending: Vec<(u64, Done)>,
 }
 
 fn span(address: u64, len: u64) -> std::ops::Range<u64> {
@@ -140,13 +142,33 @@ impl Pages {
         }
     }
 
-    /// Arms the page at `at` from what the OS says it is now.
+    /// Lets go of the pending writes that have finished.
+    fn settle(&mut self) {
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.retain_mut(|(write, done)| {
+            let finished = done();
+            if finished {
+                self.written(*write);
+            }
+            !finished
+        });
+        self.pending = pending;
+    }
+
+    /// Whether one of the Core's own writes is under way on the page at `at`.
+    fn held(&self, at: u64) -> bool {
+        self.writes.values().any(|w| w.contains(&at))
+    }
+
+    /// Arms the page at `at` from what the OS says it is now; one the Core is writing stays
+    /// writable and counts as written.
     fn arm_page(&mut self, os: &impl Os, at: u64) {
         let to = match os.protection(at) {
             None => State::Unarmed,
             Some(now) => {
                 self.pages.get_mut(&at).expect("watched").protection = now;
                 match read_only(now) {
+                    Some(_) if self.held(at) => State::Written,
                     Some(ro) if os.protect(at, ro) => State::Armed,
                     Some(_) => State::Written,
                     None => State::Unarmed,
@@ -159,8 +181,9 @@ impl Pages {
     /// Watches every page of `[address, address + len)` for writes.
     pub fn arm(&mut self, os: &impl Os, address: u64, len: u64) {
         let _scope = owner_scope(Owner::TitleGraphics);
+        self.settle();
         for at in span(address, len).step_by(PAGE) {
-            let page = self.pages.entry(at).or_insert(Page { protection: 0, state: State::Unarmed, arms: 0, pins: 0 });
+            let page = self.pages.entry(at).or_insert(Page { protection: 0, state: State::Unarmed, arms: 0 });
             page.arms += 1;
             if page.arms == 1 {
                 self.arm_page(os, at);
@@ -189,16 +212,8 @@ impl Pages {
     /// writing ([`writing`]) waits for the next time.
     pub fn take_written(&mut self, os: &impl Os, address: u64, len: u64) -> Vec<u64> {
         let _scope = owner_scope(Owner::TitleGraphics);
-        let mut pending = std::mem::take(&mut self.pending);
-        pending.retain_mut(|(pages, done)| {
-            let finished = done();
-            if finished {
-                self.written(pages);
-            }
-            !finished
-        });
-        self.pending = pending;
-        let taken: Vec<u64> = self.written.range(span(address, len)).copied().filter(|a| self.pages[a].pins == 0).collect();
+        self.settle();
+        let taken: Vec<u64> = self.written.range(span(address, len)).copied().filter(|&a| !self.held(a)).collect();
         for &at in &taken {
             self.arm_page(os, at);
         }
@@ -224,29 +239,29 @@ impl Pages {
     }
 
     /// The Core is about to write `[address, address + len)` from outside the fault path (the
-    /// OS's kernel, for a read into it): its watched pages are written now, writable, and held
-    /// that way until [`Pages::written`] with the pages this returns.
-    pub fn writing(&mut self, os: &impl Os, address: u64, len: u64) -> Vec<u64> {
+    /// OS's kernel, for a read into it): its watched pages are written now, writable, and its
+    /// pages stay that way, armed later or not, until [`Pages::written`] with the id this returns.
+    pub fn writing(&mut self, os: &impl Os, address: u64, len: u64) -> u64 {
         let _scope = owner_scope(Owner::TitleGraphics);
-        let held: Vec<u64> = self.pages.range(span(address, len)).map(|(&a, _)| a).collect();
-        for &at in &held {
-            let page = self.pages.get_mut(&at).expect("watched");
-            page.pins += 1;
-            if page.state == State::Armed && os.protect(at, page.protection) {
+        self.settle();
+        let pages = span(address, len);
+        let armed: Vec<(u64, u32)> =
+            self.pages.range(pages.clone()).filter(|(_, p)| p.state == State::Armed).map(|(&a, p)| (a, p.protection)).collect();
+        for (at, protection) in armed {
+            if os.protect(at, protection) {
                 self.set(at, State::Written);
             }
         }
+        let write = self.next_write;
+        self.next_write += 1;
+        self.writes.insert(write, pages);
         self.publish();
-        held
+        write
     }
 
-    /// The Core's write to `pages` (from [`Pages::writing`]) is done.
-    pub fn written(&mut self, pages: &[u64]) {
-        for at in pages {
-            if let Some(page) = self.pages.get_mut(at) {
-                page.pins = page.pins.saturating_sub(1);
-            }
-        }
+    /// The Core's write `write` (from [`Pages::writing`]) is done.
+    pub fn written(&mut self, write: u64) {
+        self.writes.remove(&write);
     }
 
     /// The title set the protection of `[address, address + len)` itself: its watched pages
@@ -328,23 +343,24 @@ pub fn take_written(address: u64, len: u64) -> Vec<u64> {
 /// A write of the Core's own that won't fault (the kernel's, for a `ReadFile` into title
 /// memory) under way; its pages are handed over once it drops.
 #[must_use]
-pub struct Writing(Vec<u64>);
+pub struct Writing(Option<u64>);
 
 impl Writing {
     /// The write goes on after the call that started it returned (an overlapped read): its pages
-    /// stay held until `done` says it finished, which [`take_written`] asks each time.
+    /// stay held until `done` says it finished, which the next [`writing`], [`arm`] or
+    /// [`take_written`] asks.
     pub fn until(mut self, done: impl FnMut() -> bool + Send + 'static) {
-        let pages = std::mem::take(&mut self.0);
-        if !pages.is_empty() {
-            with(|p| p.pending.push((pages, Box::new(done))));
+        let _scope = owner_scope(Owner::TitleGraphics);
+        if let Some(write) = self.0.take() {
+            with(|p| p.pending.push((write, Box::new(done))));
         }
     }
 }
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        if !self.0.is_empty() {
-            with(|p| p.written(&self.0));
+        if let Some(write) = self.0 {
+            with(|p| p.written(write));
         }
     }
 }
@@ -353,10 +369,7 @@ impl Drop for Writing {
 /// the write is done.
 #[cfg(windows)]
 pub fn writing(address: u64, len: u64) -> Writing {
-    if STATS.watched.load(Ordering::Relaxed) == 0 {
-        return Writing(Vec::new());
-    }
-    Writing(with(|p| p.writing(&windows_os::Host, address, len)))
+    Writing(Some(with(|p| p.writing(&windows_os::Host, address, len))))
 }
 
 /// The title's `VirtualProtect` of `[address, address + len)` to `new`, the host's call and the
@@ -567,6 +580,30 @@ mod tests {
     }
 
     #[test]
+    fn a_range_armed_while_the_core_writes_it_waits_for_the_write() {
+        let fake = os(&[(0x1000, RW), (0x2000, RW)]);
+        let mut p = Pages::default();
+        let held = p.writing(&fake, 0x1000, 0x1010);
+        p.arm(&fake, 0x1000, 0x2000);
+        assert_eq!((fake.protection(0x1000), fake.protection(0x2000)), (Some(RW), Some(RW)), "the OS can still write both");
+        assert_eq!(p.take_written(&fake, 0x1000, 0x2000), Vec::<u64>::new(), "not handed over while written");
+        p.written(held);
+        assert_eq!(p.take_written(&fake, 0x1000, 0x2000), [0x1000, 0x2000], "counted written, then armed");
+        assert_eq!((fake.protection(0x1000), fake.protection(0x2000)), (Some(RO), Some(RO)));
+    }
+
+    #[test]
+    fn finished_writes_are_let_go_without_a_take() {
+        let fake = os(&[(0x1000, RW)]);
+        let mut p = Pages::default();
+        for _ in 0..3 {
+            let write = p.writing(&fake, 0x1000, 0x10);
+            p.pending.push((write, Box::new(|| true)));
+        }
+        assert_eq!((p.pending.len(), p.writes.len()), (1, 1), "each new write settles the ones before it");
+    }
+
+    #[test]
     fn a_query_stops_where_what_the_title_sees_changes() {
         let fake = os(&[(0x1000, RW), (0x2000, RW), (0x3000, RO), (0x4000, RO)]);
         let mut p = Pages::default();
@@ -600,7 +637,7 @@ mod tests {
         fake.0.borrow_mut().remove(&0x3000);
         assert_eq!(p.take_written(&fake, 0x1000, 0x3000), [0x3000], "the page being written waits");
         assert_eq!(fake.protection(0x1000), Some(RW), "and stays writable");
-        p.written(&held);
+        p.written(held);
         assert_eq!(p.take_written(&fake, 0x1000, 0x3000), [0x1000]);
         assert_eq!(fake.protection(0x1000), Some(RO));
         assert!(!p.fault(&fake, 0x3000), "nothing mapped there: not armed");
