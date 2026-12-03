@@ -755,6 +755,7 @@ fn memory_cases() -> Vec<Case> {
         .chain([mask_offsets()])
         .chain(vector_load_cases())
         .chain(store_cases())
+        .chain(sub_dword_cases())
         .chain(float_atomic_cases())
         .chain(lds_cases())
         .chain(dot_cases())
@@ -891,6 +892,71 @@ fn store_cases() -> Vec<Case> {
             floats: vec![false; dump.len()],
             dump: dump.clone(),
             memory: vec![(RANGE_PAGE, fill(512, 0xA000_0000)), (RANGE_4G, fill(16, 0xB000_0000))],
+            images: Vec::new(),
+        })
+        .collect()
+}
+
+/// Byte and short loads and stores, each thread 3 bytes on from the last so that every alignment comes up, shorts cross
+/// dwords and the 64 KiB page boundary in the range: global loads of each kind, the D16 ones into VGPRs holding other
+/// data, buffer loads past a raw V#'s range (a short half in it included), and stores of each kind into dwords other
+/// lanes write too, one through a V# whose range ends inside a short, one under an EXEC with gaps.
+fn sub_dword_cases() -> Vec<Case> {
+    use Operand::*;
+    let (s, v) = (Sgpr, Vgpr);
+    let mut a = Asm::new();
+    a.sop1("s_mov_b32", s(8), s(0));
+    a.sop1("s_mov_b32", s(9), s(1));
+    a.sop1("s_mov_b32", s(10), Literal(100));
+    a.sop1("s_mov_b32", s(11), Literal(3 << 28));
+    a.v("v_mul_lo_u32", 1, &[v(0), Int(3)]);
+    a.v("v_mul_lo_u32", 2, &[v(0), Literal(0x0003_0507)]);
+    a.v("v_add_nc_u32", 2, &[Literal(0x8642_1357), v(2)]);
+    for (name, r) in [("global_load_ubyte", 10), ("global_load_sbyte", 11), ("global_load_ushort", 12), ("global_load_sshort", 13)] {
+        a.global(name, r, 0, 1, Some(s(0)), 0);
+    }
+    let d16 = ["global_load_short_d16", "global_load_short_d16_hi", "global_load_ubyte_d16", "global_load_sbyte_d16_hi"];
+    for (k, name) in d16.into_iter().enumerate() {
+        let r = 14 + k as u8;
+        a.v("v_mov_b32", r, &[v(2)]);
+        a.global(name, r, 0, 1, Some(s(0)), 1);
+    }
+    a.buffer("buffer_load_ushort", 20, 1, 8, Null, 0, false, true);
+    a.buffer("buffer_load_sbyte", 21, 1, 8, Null, 0, false, true);
+    a.v("v_mov_b32", 22, &[v(2)]);
+    a.buffer("buffer_load_short_d16_hi", 22, 1, 8, Null, 0, false, true);
+    a.v("v_mov_b32", 23, &[v(2)]);
+    a.buffer("buffer_load_sbyte_d16", 23, 1, 8, Null, 0, false, true);
+    a.v("v_add_nc_u32", 3, &[Literal(512), v(1)]);
+    a.global("global_store_short", 0, 2, 3, Some(s(0)), 0);
+    a.v("v_add_nc_u32", 3, &[Literal(704), v(1)]);
+    a.global("global_store_byte_d16_hi", 0, 2, 3, Some(s(0)), 0);
+    a.v("v_add_nc_u32", 3, &[Literal(896), v(1)]);
+    a.global("global_store_short_d16_hi", 0, 2, 3, Some(s(0)), 0);
+    a.sop1("s_mov_b32", s(10), Literal(1088 + 100));
+    a.v("v_add_nc_u32", 3, &[Literal(1088), v(1)]);
+    a.buffer("buffer_store_short", 2, 3, 8, Null, 0, false, true);
+    a.sop1("s_mov_b64", s(24), ExecLo);
+    a.sop1("s_mov_b32", ExecLo, Literal(0x6DB6_DB6D));
+    a.v("v_add_nc_u32", 3, &[Literal(1280), v(1)]);
+    a.global("global_store_byte", 0, 2, 3, Some(s(0)), 0);
+    a.sop1("s_mov_b64", ExecLo, s(24));
+    let code = a.finish();
+    let dump: Vec<Operand> = (10..18).chain(20..24).map(v).collect();
+    let bytes: Vec<u8> = (0..1536u32).map(|i| (i * 151 + 7) as u8).collect();
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| Case {
+            pixel: None,
+            name: format!("sub-dword-{}", wave.lanes()),
+            code: code.clone(),
+            wave,
+            threads: 64,
+            groups: 1,
+            user_data: vec![RANGE_PAGE as u32, (RANGE_PAGE >> 32) as u32],
+            floats: vec![false; dump.len()],
+            dump: dump.clone(),
+            memory: vec![(RANGE_PAGE, bytes.clone())],
             images: Vec::new(),
         })
         .collect()

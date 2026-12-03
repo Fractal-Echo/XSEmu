@@ -170,6 +170,45 @@ fn the_reference_stores_as_the_console_does() {
 }
 
 #[test]
+fn the_reference_loads_and_stores_bytes_and_shorts_as_the_console_does() {
+    let case = cases().into_iter().find(|c| c.name == "sub-dword-64").unwrap();
+    let ran = case.reference().unwrap();
+    let byte = |i: u32| (i * 151 + 7) as u8 as u32;
+    let short = |i: u32| byte(i) | byte(i + 1) << 8;
+    let m = &ran.memory[0];
+    for t in 0..64u32 {
+        let (a, v2) = (3 * t, 0x8642_1357u32.wrapping_add(t.wrapping_mul(0x0003_0507)));
+        let sext8 = |x: u32| x as u8 as i8 as i32 as u32;
+        let want = vec![
+            byte(a),
+            sext8(byte(a)),
+            short(a),
+            short(a) as u16 as i16 as i32 as u32,
+            v2 & 0xFFFF_0000 | short(a + 1),
+            short(a + 1) << 16 | v2 & 0xFFFF,
+            v2 & 0xFFFF_0000 | byte(a + 1),
+            (sext8(byte(a + 1)) & 0xFFFF) << 16 | v2 & 0xFFFF,
+            if a + 2 <= 100 { short(a) } else { 0 },
+            if a < 100 { sext8(byte(a)) } else { 0 },
+            if a + 2 <= 100 { short(a) << 16 } else { 0 } | v2 & 0xFFFF,
+            v2 & 0xFFFF_0000 | if a < 100 { sext8(byte(a)) & 0xFFFF } else { 0 },
+        ];
+        assert_eq!(dump_of(&case, 0, t), want, "loads in lane {t}");
+        let at = |i: u32| u32::from(m[i as usize]);
+        assert_eq!([at(512 + a), at(513 + a)], [v2 & 0xFF, v2 >> 8 & 0xFF], "a short store");
+        assert_eq!(at(704 + a), v2 >> 16 & 0xFF, "a byte store from the high half");
+        assert_eq!([at(896 + a), at(897 + a)], [v2 >> 16 & 0xFF, v2 >> 24], "a short store from the high half");
+        let kept = |i: u32| if a + 2 <= 100 { v2 >> (8 * (i - 1088 - a)) & 0xFF } else { byte(i) };
+        assert_eq!([at(1088 + a), at(1089 + a)], [kept(1088 + a), kept(1089 + a)], "a short store, dropped past the range");
+        let on = t >= 32 || 0x6DB6_DB6Du32 >> t & 1 != 0;
+        assert_eq!(at(1280 + a), if on { v2 & 0xFF } else { byte(1280 + a) }, "a byte store under a partial EXEC");
+        for i in [514, 705, 706, 898, 1090, 1281, 1282] {
+            assert_eq!(at(i + a), byte(i + a), "bytes no store reaches keep theirs");
+        }
+    }
+}
+
+#[test]
 fn the_reference_reads_typed_records_at_their_components_alignment() {
     let case = cases().into_iter().find(|c| c.name == "formats-picked-32").unwrap();
     let bytes = &case.memory[0].1;
