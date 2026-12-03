@@ -1568,6 +1568,45 @@ mod bindless {
         assert_eq!(b.pairs_in_use(), before + 1, "the cleared slot gave its pair back");
     }
 
+    /// A view moved to an earlier slot while the pool is full gets the pair its old slot gives back
+    /// in the same sync, rather than staying null.
+    #[test]
+    fn a_slot_the_pool_was_full_for_takes_the_next_pair_given_back() {
+        use crate::xs::com::E_OUTOFMEMORY;
+        use crate::xs::failures::count;
+        use crate::xs::heaps::NULL_PAIR;
+        const FULL: &str = "ID3D12Device::CreateShaderResourceView/CreateUnorderedAccessView (the host descriptor pool is full)";
+        let Some(d) = crate::xs::entry::tests::private_device() else { return };
+        let b = bindless(&d);
+        let (_h, start) = heap(&d, 0, 4, 1);
+        let up = super::resources::committed(
+            &d,
+            windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_UPLOAD,
+            &super::resources::buffer(0x1_0000),
+            0xac3,
+        );
+        let srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const crate::xs::views::SrvDesc, u64) =
+            call(d.as_raw(), "CreateShaderResourceView");
+        let typed = crate::xs::views::SrvDesc { format: 42, dimension: 1, mapping: 0x1688, _pad: 0, view: [8, 0, 4, 0, 0, 0] };
+        let held = b.hold_pool(1);
+        // SAFETY: the method's shape, on slot 2 of the heap.
+        unsafe { srv(d.as_raw(), up.as_raw(), &typed, start + 64) };
+        submit(&d);
+        assert_ne!(b.host_index(b.resolve(start + 64)), NULL_PAIR, "the last pair");
+        let failed = count(FULL, E_OUTOFMEMORY);
+
+        // SAFETY: slots 0 and 2: the view copied to the first, the last cleared, as a title moves it.
+        unsafe {
+            std::ptr::copy_nonoverlapping((start + 64) as *const u8, start as *mut u8, 32);
+            std::ptr::write_bytes((start + 64) as *mut u8, 0, 32);
+        }
+        submit(&d);
+        assert!(count(FULL, E_OUTOFMEMORY) > failed, "slot 0 found the pool full first");
+        assert_eq!(b.host_index(b.resolve(start + 64)), NULL_PAIR);
+        assert_ne!(b.host_index(b.resolve(start)), NULL_PAIR, "and took slot 2's pair in the same sync");
+        b.give_back(held);
+    }
+
     /// A mirrored slot remembers the title address its descriptor names, so the resource made or
     /// released there sends it back to the mirror.
     #[test]

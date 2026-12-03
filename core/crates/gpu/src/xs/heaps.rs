@@ -7,7 +7,7 @@
 //! only when the memory behind it appears or goes, never while work still reaching it is queued.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -93,6 +93,11 @@ struct State {
     slot_ranges: Ranges,
     /// The host pair of each resource remap entry that has one; the rest name [`NULL_PAIR`].
     pairs: HashMap<u32, u32>,
+    /// Slots that hold a view but found the pool full, by address: mirrored again at the next
+    /// sync, and later in the same one once a pair is given back.
+    starved: BTreeSet<u64>,
+    /// Whether a pair was given back since the starved slots were last retried.
+    freed: bool,
     /// The host samplers the console's sampler slots name.
     samplers_pool: SamplerPool,
     remap_ranges: Ranges,
@@ -250,6 +255,8 @@ impl Bindless {
                 remap_ranges: Ranges::new(REMAP_ENTRIES),
                 slot_ranges: Ranges::new(RESOURCE_REMAP_ENTRIES),
                 pairs: HashMap::new(),
+                starved: BTreeSet::new(),
+                freed: false,
                 tables: Tables::default(),
                 samplers: Tables::default(),
                 directory: Directory::new(BLOCKS),
@@ -328,9 +335,12 @@ impl Bindless {
             }
         } else {
             s.slot_ranges.free(t.base, count);
+            let end = start + t.bytes;
+            s.starved.retain(|a| !(start..end).contains(a));
             for i in t.base..t.base + count {
                 if let Some(pair) = s.pairs.remove(&i) {
                     s.ranges.free(pair, 1);
+                    s.freed = true;
                     // SAFETY: inside the resource remap.
                     unsafe { self.resource_remap.write(i as usize, NULL_PAIR) };
                 }
@@ -346,9 +356,24 @@ impl Bindless {
         self.lock().dependents.changed(start, bytes);
     }
 
-    /// The CBV/SRV/UAV slots to mirror again whatever their bytes, cleared.
+    /// The CBV/SRV/UAV slots to mirror again whatever their bytes, cleared: those whose resource
+    /// changed and those the pool was full for.
     pub fn take_stale(&self) -> Vec<u64> {
-        self.lock().dependents.take_stale()
+        let mut s = self.lock();
+        s.freed = false;
+        let mut stale: BTreeSet<u64> = std::mem::take(&mut s.starved);
+        stale.extend(s.dependents.take_stale());
+        stale.into_iter().collect()
+    }
+
+    /// The slots the pool was full for, cleared, once a pair was given back since they were last
+    /// tried; none otherwise.
+    pub fn take_starved(&self) -> Vec<u64> {
+        let mut s = self.lock();
+        if !std::mem::take(&mut s.freed) {
+            return Vec::new();
+        }
+        std::mem::take(&mut s.starved).into_iter().collect()
     }
 
     /// `b1` before its tables: where the directory and the remap are, and the write-view offset.
@@ -587,10 +612,12 @@ impl Bindless {
         let write = host.and(mirror::uav(twins.write).filter(|_| writable));
         let mut s = self.lock();
         if read.is_none() && write.is_none() {
+            s.starved.remove(&address);
             if let Some(pair) = s.pairs.remove(&index) {
                 // SAFETY: inside the resource remap; the entry stops naming the pair before it's freed.
                 unsafe { self.resource_remap.write(index as usize, NULL_PAIR) };
                 s.ranges.free(pair, 1);
+                s.freed = true;
             }
             return;
         }
@@ -602,6 +629,7 @@ impl Bindless {
                     pair
                 }
                 None => {
+                    s.starved.insert(address);
                     drop(s);
                     super::failures::failed(
                         super::com::E_OUTOFMEMORY,
@@ -612,6 +640,7 @@ impl Bindless {
                 }
             },
         };
+        s.starved.remove(&address);
         match (read, host) {
             // SAFETY: a view inside the live resource the descriptor names; the handle is in our heap.
             (Some(desc), Some(h)) => unsafe { self.device.CreateShaderResourceView(h, Some(&desc), self.cpu_handle(pair)) },
@@ -643,6 +672,26 @@ impl Bindless {
     pub fn host_index(&self, index: u32) -> u32 {
         // SAFETY: inside the mapped resource remap.
         unsafe { self.resource_remap.at.cast::<u32>().add(index as usize).read_unaligned() }
+    }
+
+    /// Takes every free index of the pool but `leave`, for a test of a full pool; give them back
+    /// with [`Bindless::give_back`].
+    #[cfg(test)]
+    pub fn hold_pool(&self, leave: usize) -> Vec<u32> {
+        let mut s = self.lock();
+        let mut held: Vec<u32> = std::iter::from_fn(|| s.ranges.alloc(1)).collect();
+        for i in held.split_off(held.len().saturating_sub(leave)) {
+            s.ranges.free(i, 1);
+        }
+        held
+    }
+
+    #[cfg(test)]
+    pub fn give_back(&self, held: Vec<u32>) {
+        let mut s = self.lock();
+        for i in held {
+            s.ranges.free(i, 1);
+        }
     }
 
     /// Host view pairs console slots hold.
