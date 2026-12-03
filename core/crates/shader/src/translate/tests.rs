@@ -420,6 +420,13 @@ fn interpolation_translates_to_valid_dxil() {
         *inputs = vec![input(0, 1, false), input(1, 3, true)];
     }
     check("interpolation", &translate(&p).unwrap());
+    let flat = assemble(vec![interp(Op::VInterpMovF32, 0, 2, 0, 0), exp(0, 0x1, [0, 0, 0, 0], true), Item::I(sopp(Op::SEndpgm, 0))]);
+    let mut q = ps(flat, Wave::W32, 0);
+    q.io = p.io.clone();
+    if let StageIo::Ps { input_addr, .. } = &mut q.io {
+        *input_addr = 0;
+    }
+    check("flat interpolation alone", &translate(&q).unwrap());
     if let StageIo::Ps { inputs, .. } = &mut p.io {
         inputs.pop();
     }

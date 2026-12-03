@@ -231,11 +231,20 @@ impl Case {
                     let Some(slot) = self.dump.iter().position(|&o| o == Operand::Vgpr(first + k)) else { continue };
                     let v = f32::from_bits(got[t as usize * per + slot]);
                     if (v - want[1 + usize::from(k)]).abs() > 1e-4 {
+                        let row: Vec<f32> = (0..vgpr)
+                            .filter_map(|n| self.dump.iter().position(|&o| o == Operand::Vgpr(n)))
+                            .map(|slot| f32::from_bits(got[t as usize * per + slot]))
+                            .collect();
+                        let size = [crate::translate::PIXEL_DUMP_WIDTH, 1];
+                        let at = [t as f32 + 0.5, 0.5];
                         return Err(format!(
-                            "{}: pixel {t}: barycentric v{} is {v}, expected {}",
+                            "{}: pixel {t}: barycentric v{} is {v}, expected {}; the pixel's barycentric VGPRs {row:?}, \
+                             the triangle's perspective {:?} and linear {:?}",
                             self.name,
                             first + k,
-                            want[1 + usize::from(k)]
+                            want[1 + usize::from(k)],
+                            draw::barycentrics(at, size, true),
+                            draw::barycentrics(at, size, false),
                         ));
                     }
                 }
