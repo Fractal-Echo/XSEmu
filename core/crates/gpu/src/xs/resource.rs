@@ -5,10 +5,10 @@
 //!   the CPU. A committed CPU-visible buffer is a host buffer on the matching host heap, mapped for
 //!   its lifetime, its address the mapping, charged to `title.graphics`. A buffer placed on the
 //!   title's own memory reaches those pages through the host's view of them as a heap ([`Chunk`]):
-//!   the whole pagefile section xmem maps that memory from (`OpenExistingHeapFromFileMapping`,
-//!   `xsemu_memory::sections`), so a buffer may span any number of the title's pieces of it, or
-//!   else the one `VirtualAlloc` allocation holding it (`OpenExistingHeapFromAddress`). A host
-//!   without those calls (Wine's vkd3d) cannot place one.
+//!   the whole pagefile section xmem maps that memory from (`xsemu_memory::sections`), through a
+//!   view of it the Core maps for itself, so a buffer may span any number of the title's pieces of
+//!   it, or else the one `VirtualAlloc` allocation holding it; both are opened by address
+//!   (`OpenExistingHeapFromAddress`). A host without that call (Wine's vkd3d) cannot place one.
 //! - GPU-only resources (default heaps: render targets, depth, textures, GPU buffers) exist only in
 //!   VRAM, charged to `gpu.targets`, `gpu.textures` or `gpu.buffers`. A committed one gets an
 //!   address range with no memory behind it, so its GPU address is its own; a placed one keeps the
