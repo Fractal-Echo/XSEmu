@@ -202,7 +202,7 @@ fn main_loop(
     let mut presenter = Presenter::new(gpu.clone(), window.hwnd(), w, h)?;
     let grab_on = store.get(store.key::<bool>("telemetry.grab").map_err(invalid)?);
     let mut grab = match &opts.grab {
-        Some(dir) => Some(Grab::new(dir.clone(), opts.grab_at.clone())),
+        Some(folder) => Some(Grab::new(sandbox(opts)?.join(folder), opts.grab_at.clone())),
         None if grab_on => Some(Grab::new(sandbox(opts)?.join("xsemu-grabs"), opts.grab_at.clone())),
         None => None,
     };

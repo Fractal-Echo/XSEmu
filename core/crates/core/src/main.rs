@@ -37,7 +37,7 @@ pub const SETTINGS: &[Def] = &[
         id: "telemetry.grab",
         group: "Telemetry",
         label: "Frame grabs",
-        help: "Writes PNGs of the window as presented, overlay included, when the run stops and at a crash, into the sandbox's xsemu-grabs (--grab names another folder).",
+        help: "Writes PNGs of the window as presented, overlay included, when the run stops and at a crash, into the sandbox's xsemu-grabs (--grab names another of its folders).",
         kind: Kind::Bool { default: false },
         apply: Apply::Restart,
     },

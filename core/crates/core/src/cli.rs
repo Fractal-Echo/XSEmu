@@ -2,7 +2,7 @@
 //! (docs/launcher-protocol.md); the launcher checks `--version` and `--help` before it starts a
 //! build.
 
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 use std::time::Duration;
 
 pub const HELP: &str = "\
@@ -10,7 +10,7 @@ XSEmu Core (in development: runs a title's own code up to the first function the
 
 Usage:
   xsemu-core run [--host-hwnd <hex>] [--control-pipe <name>] [--settings <file>] [--sandbox <dir>] [--warp]
-                 [--grab <dir> [--grab-at <s,s,...>]] <game folder> [-- args]
+                 [--grab <folder> [--grab-at <s,s,...>]] <game folder> [-- args]
       Runs the title the folder's MicrosoftGame.config starts: its executable mapped, bound and
       started, its entry point on the title's main thread. A folder with no package runs the
       harness in its place. The title reads its package and nothing else of the PC's: every
@@ -36,9 +36,10 @@ Options:
   --settings <file>  a TOML profile of settings ([gpu] raytracing = false, ...)
   --warp             use the WARP software adapter instead of the GPU
   --overlay          start with the overlay shown
-  --grab <dir>       write PNGs of the window as presented (the title's frame and the overlay):
-                     at the --grab-at times, in seconds from the start, when the run stops, and at
-                     a crash (setting telemetry.grab: into the sandbox's xsemu-grabs)
+  --grab <folder>    write PNGs of the window as presented (the title's frame and the overlay)
+                     into this folder of the sandbox: at the --grab-at times, in seconds from the
+                     start, when the run stops, and at a crash (setting telemetry.grab: into
+                     xsemu-grabs). Only the sandbox is writable once the title runs.
 ";
 
 pub fn version_line() -> String {
@@ -56,7 +57,7 @@ pub struct RunOptions {
     pub game: Option<PathBuf>,
     /// Where the title's files go: everything it writes, and every path outside its package.
     pub sandbox: Option<PathBuf>,
-    /// Where frame grabs go, and the times into the run they are taken at.
+    /// The sandbox's folder frame grabs go in, and the times into the run they are taken at.
     pub grab: Option<PathBuf>,
     pub grab_at: Vec<Duration>,
 }
@@ -101,7 +102,14 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                     "--control-pipe" => o.control_pipe = Some(value("--control-pipe")?),
                     "--settings" => o.settings = Some(PathBuf::from(value("--settings")?)),
                     "--sandbox" => o.sandbox = Some(PathBuf::from(value("--sandbox")?)),
-                    "--grab" => o.grab = Some(PathBuf::from(value("--grab")?)),
+                    "--grab" => {
+                        let v = PathBuf::from(value("--grab")?);
+                        let inside = v.components().next().is_some() && v.components().all(|c| matches!(c, Component::Normal(_)));
+                        if !inside {
+                            return Err("--grab names a folder inside the sandbox".into());
+                        }
+                        o.grab = Some(v);
+                    }
                     "--grab-at" => o.grab_at = seconds(&value("--grab-at")?).ok_or("--grab-at takes seconds: 5,30,90")?,
                     "--warp" => o.warp = true,
                     "--overlay" => o.overlay = true,
@@ -149,10 +157,13 @@ mod tests {
         assert!(parse(&args(&["run", "--host-hwnd", "zz"])).is_err());
         assert!(parse(&args(&["run", "--bogus"])).is_err());
         assert!(matches!(
-            parse(&args(&["run", "--grab", r"D:\g", "--grab-at", "5, 0.5", "T"])),
+            parse(&args(&["run", "--grab", "grabs/run-1", "--grab-at", "5, 0.5", "T"])),
             Ok(Command::Run(RunOptions { grab: Some(_), grab_at, .. })) if grab_at == [Duration::from_secs(5), Duration::from_millis(500)]
         ));
         assert!(parse(&args(&["run", "--grab-at", "5,x", "T"])).is_err());
+        for outside in ["/g", "../g", "a/../../g", ""] {
+            assert!(parse(&args(&["run", "--grab", outside, "T"])).is_err(), "{outside}");
+        }
         assert!(parse(&args(&["run", "--grab-at", "-1", "T"])).is_err());
         assert!(matches!(
             parse(&args(&["run", "--sandbox", r"D:\s", r"D:\Games\T"])),

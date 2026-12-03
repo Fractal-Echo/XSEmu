@@ -1,6 +1,7 @@
 //! The frame grab: PNGs of the Core's window as presented, the title's frame with the overlay drawn
-//! over it, read back from the Core's own swap chain. `--grab <dir>` (or `core.grab`, into the
-//! sandbox's `xsemu-grabs`) turns it on; it grabs at the `--grab-at` times, when the run stops, and
+//! over it, read back from the Core's own swap chain, into a folder of the sandbox (the only place
+//! the confined process may write). `--grab <folder>` (or `telemetry.grab`, into `xsemu-grabs`)
+//! turns it on; it grabs at the `--grab-at` times, when the run stops, and
 //! at a crash. A crash on another thread asks the present thread for the newest finished frame and
 //! waits for it a short while; the crashing thread itself never touches the GPU.
 
