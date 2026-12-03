@@ -15,6 +15,9 @@ pub fn plain(op: Op) -> Option<Inst> {
     let fields = match op.format() {
         Format::Sop2 => Fields::Sop2 { sdst: s(8), src0: s(0), src1: s(2) },
         Format::Sop1 => Fields::Sop1 { sdst: s(8), src0: s(0) },
+        Format::Sopk if super::hwreg::accesses(op) => {
+            Fields::Sopk { sdst: s(8), simm16: 31 << 11 | 20, imm32: op.has_imm32().then_some(0) }
+        }
         Format::Sopk => Fields::Sopk { sdst: s(8), simm16: 4, imm32: op.has_imm32().then_some(0) },
         Format::Sopc => Fields::Sopc { src0: s(0), src1: s(2) },
         Format::Sopp => Fields::Sopp { simm16: 0 },

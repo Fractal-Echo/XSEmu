@@ -240,13 +240,18 @@ pub enum Attr {
     ReadOnly = 21,
     /// `waveops-include-helper-lanes` (shader model 6.7): a pixel shader's wave operations count its helper lanes.
     WaveOpsIncludeHelperLanes = 0x100,
+    /// `fp32-denorm-mode` (shader model 6.2): fp32 denormals kept, or flushed to zero on input and output.
+    Fp32DenormPreserve = 0x101,
+    Fp32DenormFtz = 0x102,
 }
 
 impl Attr {
-    /// The attribute's name, for one written as a string.
-    pub fn string(self) -> Option<&'static str> {
+    /// The attribute's name and value, for one written as a string.
+    pub fn string(self) -> Option<(&'static str, Option<&'static str>)> {
         match self {
-            Attr::WaveOpsIncludeHelperLanes => Some("waveops-include-helper-lanes"),
+            Attr::WaveOpsIncludeHelperLanes => Some(("waveops-include-helper-lanes", None)),
+            Attr::Fp32DenormPreserve => Some(("fp32-denorm-mode", Some("preserve"))),
+            Attr::Fp32DenormFtz => Some(("fp32-denorm-mode", Some("ftz"))),
             _ => None,
         }
     }
