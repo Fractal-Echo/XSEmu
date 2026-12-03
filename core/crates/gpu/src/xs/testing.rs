@@ -4253,6 +4253,19 @@ mod graphics {
             let list = unsafe { &*raw.cast::<crate::xs::com::Com<crate::xs::list::GraphicsList>>() };
             let state = list.inner.rec().draw_state_now();
             assert_eq!((state.depth_bounds, state.applied), (Some([0.25, 0.75]), true), "the range kept and applied with the draws");
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
+            // SAFETY: a feature query into a struct of its size.
+            let tested = unsafe {
+                super::super::entry::tests::host_device().unwrap().CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS2,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            }
+            .is_ok()
+                && options.DepthBoundsTestSupported.as_bool();
+            let logged = crate::xs::failures::count("ID3D12GraphicsCommandList::OMSetDepthBoundsX", super::super::com::E_NOTIMPL);
+            assert!(!tested || logged == 0, "a host with the test gets the range, not a failure");
             transition(l, &rt, 0x4, 0x800);
             #[repr(C)]
             struct Location {

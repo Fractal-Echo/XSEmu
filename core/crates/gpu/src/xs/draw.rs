@@ -87,6 +87,7 @@ impl DrawState {
                     // SAFETY: as above.
                     unsafe { l.OMSetDepthBounds(min, max) };
                 }
+                _ if min <= 0.0 && max >= 1.0 => {}
                 _ => {
                     failed(E_NOTIMPL, "ID3D12GraphicsCommandList::OMSetDepthBoundsX", || {
                         format!("[{min}, {max}]: the host has no depth-bounds test, so its draws test none")
