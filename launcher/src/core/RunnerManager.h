@@ -88,6 +88,9 @@ public:
     // defaultRunner(). Empty: none, so nothing can start until the player picks one.
     QString runnerFor(const AppSettings& settings, const QString& titleId) const;
     bool buildCustom(const QString& repo, const QJsonObject& source, QString* error);
+    bool buildCustomLocal(const QString& name, const QString& dir, const QJsonObject& source, QString* error);
+    // Change a local runner's description shown on its card; empty restores the stock line.
+    bool setCustomSummary(const QString& id, const QString& summary, QString* error = nullptr);
 
     Status status(const QString& id) const;
     bool isRunnable(const QString& id) const; // built in, or installed (an update may be pending)
@@ -212,6 +215,24 @@ private:
     // install(), resolved against installedVersion rather than the record where it now lives.
     bool installVersion(const QString& id, const QString& installedVersion, QString* error,
                         std::function<void()> starting = {});
+    // A custom runner's entry before a replacement: restoring it when the build fails or is
+    // cancelled keeps the working copy's spec, so the old program never runs with new flags.
+    struct StagedCustom {
+        QString id;
+        QString key; // as stored in AppSettings::customRunners
+        std::optional<RunnerSpec> previousSpec;
+        QVariantMap previousSettings;
+        bool hadSettings = false;
+    };
+    StagedCustom stageCustomReplacement(const QString& id, const QString& key);
+    void restoreCustomReplacement(const StagedCustom& staged);
+    // Roll the entry above back on this install's failure or cancellation (single-shot).
+    void watchCustomReplacement(const StagedCustom& staged);
+    // A local runner's CLI contract re-read from its folder: the stored entry and the
+    // in-memory spec updated when it changed. The staged previous state lets the caller
+    // roll back on install failure; nullopt when nothing changed or the folder is unreadable
+    // (the install's own source check then reports it).
+    std::optional<StagedCustom> refreshLocalContract(const QString& id);
 
     void applyLocations();
     void setLocation(const QString& id, const QString& folder);
@@ -226,6 +247,7 @@ private:
     RunnerUpdate* m_updates = nullptr;
     QPointer<RunnerInstall> m_task;
     QString m_taskId;
+    QMetaObject::Connection m_customWatch; // single-shot restore of a replaced custom entry
     QHash<QString, QString> m_errors;
     QHash<QString, Status> m_simulated;
     QHash<QString, qint64> m_sizes; // -1 while measuring

@@ -4,6 +4,7 @@
 #include "PageScaffold.h"
 #include "RunnerUi.h"
 #include "app/Services.h"
+#include "core/CustomRunner.h"
 #include "core/Format.h"
 #include "core/HardwareInfo.h"
 #include "core/LaunchConfig.h"
@@ -13,6 +14,7 @@
 #include "widgets/FlowLayout.h"
 #include "widgets/Button.h"
 #include "widgets/Card.h"
+#include "widgets/Dialog.h"
 #include "widgets/Icon.h"
 #include "widgets/InfoNote.h"
 #include "widgets/PageHeader.h"
@@ -25,6 +27,7 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
+#include <QLineEdit>
 #include <QUrl>
 #include <algorithm>
 #include <QGridLayout>
@@ -100,9 +103,19 @@ public:
         th->setSpacing(24);
         auto* about = new QVBoxLayout;
         about->setSpacing(12);
-        auto* summary = new Label(spec.summary, Label::Style::Body, Theme::Role::Text);
-        summary->setWordWrap(true);
-        about->addWidget(summary);
+        auto* summaryRow = new QWidget;
+        auto* summaryLayout = new QHBoxLayout(summaryRow);
+        summaryLayout->setContentsMargins(0, 0, 0, 0);
+        summaryLayout->setSpacing(8);
+        m_summary = new Label(spec.summary, Label::Style::Body, Theme::Role::Text);
+        m_summary->setWordWrap(true);
+        summaryLayout->addWidget(m_summary, 1);
+        m_editSummary = new Button(QStringLiteral("Edit description"), Button::Variant::Link, Button::Size::Tiny);
+        m_editSummary->setObjectName(QStringLiteral("edit-") + spec.id);
+        m_editSummary->setToolTip(QStringLiteral("Change the line under %1's name. Only runners added from a local folder have an editable description.").arg(spec.name));
+        m_editSummary->setVisible(spec.isLocal());
+        summaryLayout->addWidget(m_editSummary, 0, Qt::AlignTop);
+        about->addWidget(summaryRow);
         auto* capabilities = new FlowLayout(8, 6);
         if (Badge* b = RunnerUi::vendorBadge(spec))
             capabilities->addWidget(b);
@@ -137,10 +150,13 @@ public:
         m_locate->setObjectName(QStringLiteral("locate-") + spec.id);
         m_remove = new Button(QStringLiteral("Remove"), Button::Variant::Ghost, Button::Size::Small, QStringLiteral("trash"));
         m_remove->setObjectName(QStringLiteral("remove-") + spec.id);
+        m_rebuild = new Button(QStringLiteral("Rebuild"), Button::Variant::Ghost, Button::Size::Small, QStringLiteral("refresh"));
+        m_rebuild->setObjectName(QStringLiteral("rebuild-") + spec.id);
+        m_rebuild->setToolTip(QStringLiteral("Build %1 again from its pinned source, in place.").arg(spec.name));
         m_cancel = new Button(QStringLiteral("Cancel"), Button::Variant::Secondary, Button::Size::Small);
         m_install = new Button(QStringLiteral("Install"), Button::Variant::Primary, Button::Size::Small, QStringLiteral("download"));
         m_install->setObjectName(QStringLiteral("install-") + spec.id);
-        for (Button* b : {m_makeDefault, m_rollback, m_uninstall, m_locate, m_remove, m_cancel, m_install})
+        for (Button* b : {m_makeDefault, m_rollback, m_uninstall, m_locate, m_remove, m_rebuild, m_cancel, m_install})
             actions->addWidget(b);
         right->addLayout(actions);
         m_detail = new Label({}, Label::Style::Caption, Theme::Role::Text3);
@@ -300,6 +316,52 @@ public:
 
         connect(m_install, &Button::clicked, this, [this] { RunnerUi::confirmInstall(window(), m_s, m_spec.id); });
         connect(m_cancel, &Button::clicked, this, [this] { m_s.runners.cancel(); });
+        connect(m_rebuild, &Button::clicked, this, [this] {
+            // Play runs what is installed; this builds it again from the pinned source
+            // (a local folder as it is now) without moving anything.
+            QString error;
+            if (!m_s.runners.install(m_spec.id, &error))
+                showNote(false, error);
+        });
+        connect(m_editSummary, &Button::clicked, this, [this] {
+            const RunnerSpec* live = m_s.runners.spec(m_spec.id);
+            if (!live)
+                return;
+            auto* d = new Dialog(window(), 480);
+            d->setObjectName(QStringLiteral("editRunnerDescription"));
+            d->setTitle(QStringLiteral("Edit description"));
+            auto* lead = new Label(QStringLiteral("Shown on %1's card. Clear it to restore the stock line.").arg(m_spec.name),
+                                   Label::Style::Small, Theme::Role::Text2);
+            lead->setWordWrap(true);
+            d->body()->addWidget(lead);
+            d->body()->addSpacing(12);
+            auto* edit = new QLineEdit(live->summary);
+            edit->setProperty("framed", true);
+            edit->setMaxLength(CustomRunner::kLocalSummaryMaxLength);
+            edit->selectAll();
+            d->body()->addWidget(edit);
+            auto* save = new Button(QStringLiteral("Save"), Button::Variant::Primary, Button::Size::Small);
+            auto* cancel = new Button(QStringLiteral("Cancel"), Button::Variant::Secondary, Button::Size::Small);
+            connect(cancel, &Button::clicked, d, &Dialog::dismiss);
+            const QString id = m_spec.id;
+            RunnerManager* runners = &m_s.runners;
+            // The handler must outlive the card: saving replaces the card through catalogChanged,
+            // and a failed install in the background may have taken the entry away already. It
+            // touches only the dialog and the manager, and reports failures in the dialog itself.
+            connect(save, &Button::clicked, d, [d, edit, id, runners, lead] {
+                QString error;
+                if (runners->setCustomSummary(id, edit->text(), &error))
+                    d->dismiss();
+                else {
+                    lead->setText(error);
+                    lead->setRole(Theme::Role::Danger);
+                }
+            });
+            d->addButton(cancel);
+            d->addButton(save);
+            d->open();
+            edit->setFocus();
+        });
         connect(m_location, &Button::clicked, this, [this] { RunnerUi::changeLocation(window(), m_s, m_spec.id); });
         connect(m_locate, &Button::clicked, this, [this] { RunnerUi::locateCustomRunner(window(), m_s, m_spec.id); });
         connect(m_remove, &Button::clicked, this, [this] { RunnerUi::confirmRemoveCustomRunner(window(), m_s, m_spec.id); });
@@ -423,6 +485,13 @@ public:
                            : st.state == S::Failed         ? QStringLiteral("Try again")
                                                            : QStringLiteral("Install"));
         m_install->setIconName(st.state == S::UpdateAvailable || st.state == S::Failed ? QStringLiteral("refresh") : QStringLiteral("download"));
+        // Play runs what is installed; a source build goes stale when its folder changes, so an
+        // installed custom build offers to build it again in place (change locations to move it).
+        const bool rebuildable = m_spec.custom && m_spec.install == RunnerSpec::Install::BuildFromSource
+            && (st.state == S::Installed || st.state == S::UpdateAvailable);
+        m_rebuild->setVisible(rebuildable);
+        m_rebuild->setEnabled(rebuildable && busy.isEmpty());
+        m_rebuild->setToolTip(busy.isEmpty() ? QStringLiteral("Build %1 again from its pinned source, in place.").arg(m_spec.name) : busy);
 
         const bool failed = st.state != S::Installing && !st.error.isEmpty();
         m_steps->setVisible(st.state == S::Installing || failed);
@@ -484,10 +553,13 @@ private:
     Badge* m_default;
     Label* m_detail;
     Label* m_repo = nullptr;
+    Label* m_summary = nullptr;
+    Button* m_editSummary = nullptr;
     Button* m_makeDefault;
     Button* m_uninstall;
     Button* m_locate;
     Button* m_remove;
+    Button* m_rebuild = nullptr;
     Button* m_cancel;
     Button* m_install;
     Button* m_location;
@@ -813,10 +885,17 @@ void RunnersPage::reorder()
     m_installedCount->setText(QString::number(here.size()));
     m_availableCount->setText(QString::number(available.size()));
     m_list->addWidget(m_installedHead);
-    for (RunnerCard* c : std::as_const(here))
+    for (RunnerCard* c : std::as_const(here)) {
         m_list->addWidget(c);
+        // adding a widget reparents (and hides) it: a card (re)built after the page was
+        // shown stays invisible until it is shown again (an edited description rebuilds
+        // its card)
+        c->show();
+    }
     m_availableHead->setVisible(!available.isEmpty());
     m_list->addWidget(m_availableHead);
-    for (RunnerCard* c : std::as_const(available))
+    for (RunnerCard* c : std::as_const(available)) {
         m_list->addWidget(c);
+        c->show();
+    }
 }

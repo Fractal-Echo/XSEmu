@@ -20,6 +20,7 @@ mod code;
 pub mod com;
 #[cfg(windows)]
 mod commands;
+pub mod compile;
 pub mod compute;
 #[cfg(windows)]
 mod descriptors;
