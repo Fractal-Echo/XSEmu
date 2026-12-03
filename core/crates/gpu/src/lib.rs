@@ -40,7 +40,7 @@ pub const SETTINGS: &[Def] = &[
         id: "gpu.log_failures",
         group: "GPU",
         label: "Log GPU failures",
-        help: "Log every failing result a d3d12_xs or xg_xs function or method returns to the title, with the method and its inputs, once per method and result.",
+        help: "Log every failing result a d3d12_xs or xg_xs function or method returns to the title, with the method and its inputs, once per method and result (a pipeline's once per reason).",
         kind: Kind::Bool { default: true },
         apply: Apply::Restart,
     },
