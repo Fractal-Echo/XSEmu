@@ -219,6 +219,9 @@ bool EmulatorController::start(const Game& game, quintptr hostWindow, QString* e
     if (!spec.speaksCoreProtocol())
         return startRunner(spec, game, error);
     LaunchConfig::prepareTitle(m_settings, game.titleId());
+    if (!LaunchConfig::prepareCoreSettings(m_settings, game.titleId(), spec))
+        note(QStringLiteral("Could not write the console to %1; XSEmu Core starts with the console it last had.")
+                 .arg(QDir::toNativeSeparators(Paths::coreSettingsToml(game.titleId()))));
 
     m_pipeName = QStringLiteral("xsemu-%1-%2").arg(QCoreApplication::applicationPid()).arg(++g_pipeCounter);
     delete m_server;
@@ -356,10 +359,13 @@ void EmulatorController::note(const QString& line)
 void EmulatorController::saveCoreSetting(const QString& id, const QJsonValue& value)
 {
     const QString path = Paths::coreSettingsToml(m_game.titleId());
-    if (id.isEmpty() || !(value.isBool() || value.isDouble() || value.isString()))
+    if (id.isEmpty() || !(value.isBool() || value.isDouble() || value.isString())) {
         note(QStringLiteral("XSEmu Core reported setting \"%1\" with a value that cannot be saved.").arg(id));
-    else if (!TitleConfig(path).set(id, value.toVariant()))
+        return;
+    }
+    if (!TitleConfig(path).set(id, value.toVariant()))
         note(QStringLiteral("Could not save the XSEmu Core setting %1 to %2.").arg(id, QDir::toNativeSeparators(path)));
+    LaunchConfig::followCoreSetting(m_settings, m_game.titleId(), id, value.toVariant());
 }
 
 void EmulatorController::pollGameWindow()

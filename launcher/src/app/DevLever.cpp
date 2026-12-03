@@ -279,7 +279,7 @@ void seedLog(const Game& game, qint64 agoS)
     QFile log(file);
     if (!log.open(QIODevice::WriteOnly | QIODevice::Text))
         return;
-    QByteArray text = QStringLiteral("[boot] %1 on XSEmu Core, lockhart, 8 GB title memory\n").arg(game.title()).toUtf8();
+    QByteArray text = QStringLiteral("[boot] %1 on XSEmu Core, lockhart\n").arg(game.title()).toUtf8();
     for (int i = 0; text.size() < 420 * 1024; ++i)
         text += QByteArrayLiteral("[gpu] frame ") + QByteArray::number(i) + QByteArrayLiteral(" presented, 16.6 ms, 0 compiles waiting\n");
     log.write(text);

@@ -3,7 +3,8 @@
 //   fake-xsemu warm-up [--full] [--progress-json]
 // FAKE_XSEMU_SCENARIO = ok | crash | device_removed | files_missing | slow_boot | settings | warmup_fail |
 //                       warmup_partial | warmup_ram_floor | warmup_refuse
-//   settings: protocol v2, a small settings schema that --settings seeds, set/settings answered
+//   settings: protocol v2, a small settings schema that --settings seeds, set/settings answered;
+//             its console.profile names the hello's device_type, as the Core's does
 // FAKE_XSEMU_VERSION_DELAY_MS = how long --version takes to answer (default 0)
 // FAKE_XSEMU_ENV_DUMP = a folder: run and warm-up write their XCL_* environment, sorted, to <folder>/<run|warm-up>.env
 #include "FakeRun.h"

@@ -114,6 +114,19 @@ top-level line per setting changed, keyed by its quoted id (`"present.frame_cap"
 `settings` are not saved, so a setting never changed keeps following the Core's default. The Core never
 writes the user's settings files.
 
+One setting has a second home in the launcher: `console.profile` (`series_s` or `series_x`), which is
+the game's Console choice on its details page (else Settings, Console; `lockhart` is Series S,
+`anaconda` Series X). The Core reads it only from the settings file, so that file is where the two
+meet. Before every run the launcher writes the game's Console choice there as
+`"console.profile" = "series_s"` (`LaunchConfig::prepareCoreSettings`), replacing only that line,
+which is why the file always exists when the Core starts. When the Core reports `console.profile`
+changed (F3, or the launcher's `set`), the launcher saves it in the file like any setting and also
+makes it the game's own Console choice, unless that already gives the same console
+(`LaunchConfig::followCoreSetting`). The choice and the file therefore never disagree at launch: a
+Series X picked in F3 shows on the details page and is written back unchanged on the next run, and a
+choice made on the details page between runs replaces the file's value. The Core applies
+`console.profile` on restart, so a change in F3 takes effect on the next run either way.
+
 Launcher → Core:
 
 ```json
