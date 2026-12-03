@@ -421,6 +421,9 @@ fn take(grab: &Grab, presenter: &Presenter, name: &str) -> bool {
         Ok(()) => eprintln!("xsemu-core: grab {name}.png"),
         Err(e) => eprintln!("xsemu-core: grab {name}: {e}"),
     }
+    for line in sampler::latest().memory_lines() {
+        eprintln!("xsemu-core: {name}: {line}");
+    }
     written.is_ok()
 }
 
