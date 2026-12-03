@@ -357,6 +357,11 @@ fn sop1(cx: &mut Ctx<'_, '_>, name: &str, sdst: Operand, src0: Operand) -> Resul
             let scc = ne0(cx, r);
             (r, Some(scc))
         }
+        "wqm_b32" => {
+            let r = wqm(cx, a);
+            let scc = ne0(cx, r);
+            (r, Some(scc))
+        }
         "brev_b32" => (cx.op_call("dx.op.unary.i32", 30, cx.t.i32, &[cx.t.i32], super::RN, &[a]), None),
         "bcnt0_i32_b32" | "bcnt1_i32_b32" | "bcnt0_i32_b64" | "bcnt1_i32_b64" => {
             let count = |cx: &mut Ctx<'_, '_>, v: Value| cx.op_call("dx.op.unaryBits.i32", 31, cx.t.i32, &[cx.t.i32], super::RN, &[v]);
@@ -447,6 +452,11 @@ fn sop1_64(cx: &mut Ctx<'_, '_>, stem: &str, sdst: Operand, src0: Operand) -> Re
             let scc = ne0(cx, r);
             (r, Some(scc))
         }
+        "wqm_b64" => {
+            let r = wqm(cx, a);
+            let scc = ne0(cx, r);
+            (r, Some(scc))
+        }
         _ => return Err(Refusal::Op(cx.op)),
     };
     cx.dst64(sdst, r)?;
@@ -454,6 +464,21 @@ fn sop1_64(cx: &mut Ctx<'_, '_>, stem: &str, sdst: Operand, src0: Operand) -> Re
         cx.set(SCC, scc);
     }
     Ok(())
+}
+
+/// Whole quad mode: every lane of a quad (four bits) with any lane of it set.
+fn wqm(cx: &mut Ctx<'_, '_>, v: Value) -> Value {
+    let wide = cx.b.type_of(v) != cx.t.i32;
+    let k = |cx: &mut Ctx<'_, '_>, n: i64| if wide { cx.i64(n) } else { cx.i32(n) };
+    let (one, two) = (k(cx, 1), k(cx, 2));
+    let s = cx.b.bin(BinOp::LShr, v, one);
+    let t = cx.b.bin(BinOp::Or, v, s);
+    let s = cx.b.bin(BinOp::LShr, t, two);
+    let t = cx.b.bin(BinOp::Or, t, s);
+    let low = if wide { cx.i64(0x1111_1111_1111_1111) } else { cx.i32(0x1111_1111) };
+    let t = cx.b.bin(BinOp::And, t, low);
+    let fifteen = k(cx, 15);
+    cx.b.bin(BinOp::Mul, t, fifteen)
 }
 
 fn sopk(cx: &mut Ctx<'_, '_>, name: &str, sdst: Operand, simm16: u16) -> Result<()> {

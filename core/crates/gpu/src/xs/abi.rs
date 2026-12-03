@@ -32,6 +32,18 @@ impl std::fmt::Debug for Guid {
     }
 }
 
+pub const IID_DXGI_OBJECT: Guid = Guid::new(0xaec22fb8, 0x76f3, 0x4639, [0x9b, 0xe0, 0x28, 0xeb, 0x43, 0xa6, 0x7a, 0x2e]);
+pub const IID_DXGI_DEVICE: Guid = Guid::new(0x54ec77fa, 0x1377, 0x44e6, [0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c]);
+pub const IID_DXGI_DEVICE1: Guid = Guid::new(0x77db970f, 0x6276, 0x48ba, [0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c]);
+pub const IID_DXGI_DEVICE2: Guid = Guid::new(0x05008617, 0xfbfd, 0x4051, [0xa7, 0x90, 0x14, 0x48, 0x84, 0xb4, 0xf6, 0xa9]);
+pub const IID_DXGI_ADAPTER: Guid = Guid::new(0x2411e7e1, 0x12ac, 0x4ccf, [0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0]);
+pub const IID_DXGI_ADAPTER1: Guid = Guid::new(0x29038f61, 0x3839, 0x4626, [0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05]);
+pub const IID_DXGI_ADAPTER2: Guid = Guid::new(0x0aa1ae0a, 0xfa0e, 0x4b84, [0x86, 0x44, 0xe0, 0x5f, 0xf8, 0xe5, 0xac, 0xb5]);
+pub const IID_DXGI_FACTORY: Guid = Guid::new(0x7b7166ec, 0x21c7, 0x44ae, [0xb2, 0x1a, 0xc9, 0xae, 0x32, 0x1a, 0xe3, 0x69]);
+pub const IID_DXGI_FACTORY1: Guid = Guid::new(0x770aae78, 0xf26f, 0x4dba, [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87]);
+pub const IID_DXGI_FACTORY2: Guid = Guid::new(0x50c83a1c, 0xe072, 0x4c48, [0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0]);
+pub const IID_DXGI_OUTPUT: Guid = Guid::new(0xae02eedb, 0xc735, 0x4690, [0x8d, 0x52, 0x5a, 0x8d, 0xc2, 0x02, 0x13, 0xaa]);
+
 pub const IID_IUNKNOWN: Guid = Guid::new(0x00000000, 0x0000, 0x0000, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 
 /// One interface: its name, its methods by slot, and the IIDs `QueryInterface` answers with this
@@ -245,6 +257,10 @@ pub enum Iface {
     Blob,
     RootSignatureDeserializer,
     VersionedRootSignatureDeserializer,
+    DxgiDevice,
+    DxgiAdapter,
+    DxgiOutput,
+    DxgiFactory,
     /// The object model's own tests: a class of no interface the Core implements, in the command
     /// signature's layout.
     #[cfg(test)]
@@ -252,7 +268,7 @@ pub enum Iface {
 }
 
 impl Iface {
-    pub const COUNT: usize = 16;
+    pub const COUNT: usize = 20;
 
     pub const ALL: [Iface; Iface::COUNT] = [
         Iface::Device,
@@ -271,6 +287,10 @@ impl Iface {
         Iface::Blob,
         Iface::RootSignatureDeserializer,
         Iface::VersionedRootSignatureDeserializer,
+        Iface::DxgiDevice,
+        Iface::DxgiAdapter,
+        Iface::DxgiOutput,
+        Iface::DxgiFactory,
     ];
 
     pub fn layout(self) -> &'static Layout {
@@ -291,11 +311,122 @@ impl Iface {
             Iface::Blob => &BLOB,
             Iface::RootSignatureDeserializer => &ROOT_SIGNATURE_DESERIALIZER,
             Iface::VersionedRootSignatureDeserializer => &VERSIONED_ROOT_SIGNATURE_DESERIALIZER,
+            Iface::DxgiDevice => &DXGI_DEVICE,
+            Iface::DxgiAdapter => &DXGI_ADAPTER,
+            Iface::DxgiOutput => &DXGI_OUTPUT,
+            Iface::DxgiFactory => &DXGI_FACTORY,
             #[cfg(test)]
             Iface::Test => &COMMAND_SIGNATURE,
         }
     }
 }
+
+/// The DXGI view of the device the console hands out: `IDXGIDevice` to `IDXGIDevice2`.
+pub static DXGI_DEVICE: Layout = Layout {
+    name: "IDXGIDevice",
+    methods: &[
+        "QueryInterface",
+        "AddRef",
+        "Release",
+        "SetPrivateData",
+        "SetPrivateDataInterface",
+        "GetPrivateData",
+        "GetParent",
+        "GetAdapter",
+        "CreateSurface",
+        "QueryResourceResidency",
+        "SetGPUThreadPriority",
+        "GetGPUThreadPriority",
+        "SetMaximumFrameLatency",
+        "GetMaximumFrameLatency",
+        "OfferResources",
+        "ReclaimResources",
+        "EnqueueSetEvent",
+    ],
+    iids: &[IID_DXGI_DEVICE2, IID_DXGI_DEVICE1, IID_DXGI_DEVICE, IID_DXGI_OBJECT],
+};
+
+pub static DXGI_ADAPTER: Layout = Layout {
+    name: "IDXGIAdapter",
+    methods: &[
+        "QueryInterface",
+        "AddRef",
+        "Release",
+        "SetPrivateData",
+        "SetPrivateDataInterface",
+        "GetPrivateData",
+        "GetParent",
+        "EnumOutputs",
+        "GetDesc",
+        "CheckInterfaceSupport",
+        "GetDesc1",
+        "GetDesc2",
+    ],
+    iids: &[IID_DXGI_ADAPTER2, IID_DXGI_ADAPTER1, IID_DXGI_ADAPTER, IID_DXGI_OBJECT],
+};
+
+/// The console's `IDXGIOutput`: the PC's methods, then three of its own.
+pub static DXGI_OUTPUT: Layout = Layout {
+    name: "IDXGIOutput",
+    methods: &[
+        "QueryInterface",
+        "AddRef",
+        "Release",
+        "SetPrivateData",
+        "SetPrivateDataInterface",
+        "GetPrivateData",
+        "GetParent",
+        "GetDesc",
+        "GetDisplayModeList",
+        "FindClosestMatchingMode",
+        "WaitForVBlank",
+        "TakeOwnership",
+        "ReleaseOwnership",
+        "GetGammaControlCapabilities",
+        "SetGammaControl",
+        "GetGammaControl",
+        "SetDisplaySurface",
+        "GetDisplaySurfaceData",
+        "GetFrameStatistics",
+        "GetRefreshRate",
+        "GetAspectRatio",
+        "GetDisplayModeListX",
+    ],
+    iids: &[IID_DXGI_OUTPUT, IID_DXGI_OBJECT],
+};
+
+/// `IDXGIFactory` to `IDXGIFactory2`, the console's last.
+pub static DXGI_FACTORY: Layout = Layout {
+    name: "IDXGIFactory",
+    methods: &[
+        "QueryInterface",
+        "AddRef",
+        "Release",
+        "SetPrivateData",
+        "SetPrivateDataInterface",
+        "GetPrivateData",
+        "GetParent",
+        "EnumAdapters",
+        "MakeWindowAssociation",
+        "GetWindowAssociation",
+        "CreateSwapChain",
+        "CreateSoftwareAdapter",
+        "EnumAdapters1",
+        "IsCurrent",
+        "IsWindowedStereoEnabled",
+        "CreateSwapChainForHwnd",
+        "CreateSwapChainForCoreWindow",
+        "GetSharedResourceAdapterLuid",
+        "RegisterStereoStatusWindow",
+        "RegisterStereoStatusEvent",
+        "UnregisterStereoStatus",
+        "RegisterOcclusionStatusWindow",
+        "RegisterOcclusionStatusEvent",
+        "UnregisterOcclusionStatus",
+        "CreateSwapChainForComposition",
+    ],
+    iids: &[IID_DXGI_FACTORY2, IID_DXGI_FACTORY1, IID_DXGI_FACTORY, IID_DXGI_OBJECT],
+};
 
 pub static DEVICE: Layout = Layout {
     name: "ID3D12Device",
@@ -938,6 +1069,10 @@ mod tests {
                 (Iface::Blob, 5),
                 (Iface::RootSignatureDeserializer, 4),
                 (Iface::VersionedRootSignatureDeserializer, 5),
+                (Iface::DxgiDevice, 17),
+                (Iface::DxgiAdapter, 12),
+                (Iface::DxgiOutput, 22),
+                (Iface::DxgiFactory, 25),
             ]
         );
         let anchors = [

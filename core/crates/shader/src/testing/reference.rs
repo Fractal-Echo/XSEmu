@@ -756,8 +756,9 @@ impl State {
                 let a = self.sread64(s0, false)?;
                 return if self.scc { self.swrite64(d, a) } else { Ok(()) };
             }
-            "not_b64" => {
-                let r = !self.sread64(s0, false)?;
+            "not_b64" | "wqm_b64" => {
+                let a = self.sread64(s0, false)?;
+                let r = if stem == "not_b64" { !a } else { whole_quads(a) };
                 self.scc = r != 0;
                 return self.swrite64(d, r);
             }
@@ -778,9 +779,10 @@ impl State {
                 }
                 a
             }
-            "not_b32" | "bcnt1_i32_b32" | "bcnt0_i32_b32" | "abs_i32" => {
+            "not_b32" | "wqm_b32" | "bcnt1_i32_b32" | "bcnt0_i32_b32" | "abs_i32" => {
                 let r = match stem {
                     "not_b32" => !a,
+                    "wqm_b32" => whole_quads(a.into()) as u32,
                     "bcnt1_i32_b32" => a.count_ones(),
                     "bcnt0_i32_b32" => a.count_zeros(),
                     _ => (a as i32).unsigned_abs(),
@@ -1121,6 +1123,11 @@ impl State {
         };
         Ok((Some(r), false))
     }
+}
+
+/// Every bit of a quad (four bits) of which any is set.
+fn whole_quads(m: u64) -> u64 {
+    (0..16).filter(|q| (m >> (4 * q)) & 0xF != 0).fold(0, |r, q| r | 0xF << (4 * q))
 }
 
 #[cfg(test)]

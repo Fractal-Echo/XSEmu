@@ -324,3 +324,76 @@ fn every_operation_in_its_plain_form_is_refused_or_valid() {
     eprintln!("{done} of {} operations translated in their plain form", Op::ALL.len());
     assert!(done > 300, "{done}");
 }
+
+/// A pixel program with `input_addr`'s system values, 64 lanes or 32.
+fn ps(code: Vec<u32>, wave: Wave, input_addr: u32) -> NativeProgram {
+    NativeProgram {
+        stage: HwStage::Ps,
+        wave,
+        vgprs: 256,
+        sgprs: 106,
+        lds_bytes: 0,
+        layout: Vec::new(),
+        used: Vec::new(),
+        io: StageIo::Ps { inputs: Vec::new(), input_addr, db_shader_control: 0, patches: Vec::new() },
+        code,
+    }
+}
+
+fn exp(target: u8, enable: u8, src: [u8; 4], valid_mask: bool) -> Item {
+    Item::I(inst(Op::Exp, Fields::Exp(crate::isa::Exp { enable, target, compr: false, done: valid_mask, valid_mask, src })))
+}
+
+/// Barycentrics, the position as floats and fixed point, and coverage in; two colour targets and depth out, from a
+/// branch on EXEC, and the valid-mask export's lanes kept.
+#[test]
+fn pixel_programs_translate_to_valid_dxil() {
+    use Item::*;
+    use Op::*;
+    use Operand::*;
+    // PERSP_CENTER (v0, v1), POS_X_FLOAT (v2), POS_Y_FLOAT (v3), SAMPLE_COVERAGE (v4), POS_FIXED_PT (v5).
+    let addr = 1 << 1 | 1 << 8 | 1 << 9 | 1 << 14 | 1 << 15;
+    for wave in [Wave::W64, Wave::W32] {
+        let save = if wave == Wave::W64 { SAndSaveexecB64 } else { SAndSaveexecB32 };
+        let code = assemble(vec![
+            vop(VCmpGtF32, ValuEnc::Vopc, 0, &[Float(crate::isa::InlineFloat::Half), Vgpr(0)]),
+            sop1(save, Sgpr(6), VccLo),
+            Branch(SCbranchExecz, "skip"),
+            vop(VMulF32, ValuEnc::Vop2, 6, &[Vgpr(1), Vgpr(2)]),
+            exp(0, 0xF, [6, 3, 4, 5], false),
+            exp(2, 0x3, [0, 1, 0, 0], false),
+            Label("skip"),
+            exp(8, 0x1, [2, 0, 0, 0], true),
+            Item::I(sopp(SEndpgm, 0)),
+        ]);
+        let t = translate(&ps(code, wave, addr)).unwrap();
+        check(&format!("pixel {wave:?}"), &t);
+    }
+    let null = assemble(vec![exp(9, 0, [0; 4], true), Item::I(sopp(SEndpgm, 0))]);
+    check("pixel, a null export alone", &translate(&ps(null, Wave::W64, 0)).unwrap());
+    // PERSP_SAMPLE (v0, v1) and LINEAR_SAMPLE (v2, v3): a shader run per sample.
+    let sample = assemble(vec![exp(0, 0xF, [0, 1, 2, 3], true), Item::I(sopp(SEndpgm, 0))]);
+    check("pixel, sample barycentrics", &translate(&ps(sample, Wave::W32, 1 | 1 << 4)).unwrap());
+    // A lane write to the upper half of a 64-lane pixel program, which has no pixels, and a read from it.
+    let lanes = assemble(vec![
+        vop(VWritelaneB32, ValuEnc::Vop3, 0, &[Int(7), Literal(32)]),
+        vop(VReadlaneB32, ValuEnc::Vop3, 4, &[Vgpr(0), Literal(40)]),
+        exp(0, 0x1, [0, 0, 0, 0], true),
+        Item::I(sopp(SEndpgm, 0)),
+    ]);
+    check("pixel, upper-half lanes", &translate(&ps(lanes, Wave::W64, 0)).unwrap());
+}
+
+#[test]
+fn what_a_pixel_program_needs_and_isnt_in_is_refused_by_name() {
+    let end = || Item::I(sopp(Op::SEndpgm, 0));
+    let front_face = ps(assemble(vec![exp(0, 1, [0; 4], true), end()]), Wave::W64, 1 << 12);
+    assert_eq!(translate(&front_face).unwrap_err(), Refusal::Form(Op::SNop, "FRONT_FACE"));
+    let two = ps(assemble(vec![exp(0, 1, [0; 4], true), end()]), Wave::W64, 1 << 1 | 1 << 2);
+    assert_eq!(translate(&two).unwrap_err(), Refusal::Form(Op::SNop, "two perspective or two linear barycentric sets"));
+    let compr = Item::I(inst(
+        Op::Exp,
+        Fields::Exp(crate::isa::Exp { enable: 3, target: 0, compr: true, done: true, valid_mask: true, src: [0; 4] }),
+    ));
+    assert_eq!(translate(&ps(assemble(vec![compr, end()]), Wave::W32, 0)).unwrap_err(), Refusal::Form(Op::Exp, "16-bit exports"));
+}

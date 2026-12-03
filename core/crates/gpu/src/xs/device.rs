@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -15,8 +15,11 @@ use xsemu_telemetry::alloc::owner_scope;
 
 use super::abi::{Edition, Guid, Iface};
 use super::allocator::{Allocator, Kind, Pools};
-use super::com::{Class, Com, ComPtr, DXGI_ERROR_UNSUPPORTED, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, Hresult, S_OK, downcast, hand_out};
+use super::com::{
+    Class, Com, ComPtr, DXGI_ERROR_UNSUPPORTED, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, Hresult, S_OK, Unknown, downcast, hand_out,
+};
 use super::descriptors::{DSV, DescriptorHeap, HeapMemory, HostViews, RTV, write_view};
+use super::dxgi::DxgiDevice;
 use super::entry::CreateDeviceParams;
 use super::fence::Fence;
 use super::frame::Frames;
@@ -71,6 +74,8 @@ pub struct Device {
     syncing: Mutex<()>,
     /// The resources behind placed raw views, by address and description.
     raw_views: Mutex<HashMap<RawView, ComPtr<Resource>>>,
+    /// The device's DXGI view, made when the title first asks for it.
+    dxgi: OnceLock<ComPtr<DxgiDevice>>,
     _null_constant_buffer: Region,
 }
 
@@ -80,6 +85,11 @@ const _: () = assert!(size_of::<DeviceFields>() == 0x58 - 0x10);
 type RawView = (u64, [u64; 7]);
 
 impl Device {
+    /// The device's DXGI view; `me` is this device.
+    pub fn dxgi(&self, me: &ComPtr<Device>) -> ComPtr<DxgiDevice> {
+        self.dxgi.get_or_init(|| ComPtr::new(DxgiDevice::new(me.clone()))).clone()
+    }
+
     /// Makes sure a resource of the Core's holds `address` as `desc` describes it, for a placed
     /// raw view of title memory the title made no resource for.
     fn raw_backing(&self, device: ComPtr<Device>, desc: &D3D12_RESOURCE_DESC, address: u64) {
@@ -146,6 +156,7 @@ impl Device {
             mirrored_heaps: Mutex::new(Vec::new()),
             syncing: Mutex::new(()),
             raw_views: Mutex::new(HashMap::new()),
+            dxgi: OnceLock::new(),
             _null_constant_buffer: null_cb,
         })
     }
@@ -160,6 +171,11 @@ fn this<'a>(p: This) -> &'a Device {
 
 impl Class for Device {
     const IFACE: Iface = Iface::Device;
+
+    /// The DXGI device interfaces: the device's DXGI view, as on the console.
+    fn other(me: &ComPtr<Self>, iid: &Guid) -> Option<Unknown> {
+        Iface::DxgiDevice.layout().iids.contains(iid).then(|| me.inner.dxgi(me).into())
+    }
 
     fn methods() -> Vec<(&'static str, usize)> {
         vec![

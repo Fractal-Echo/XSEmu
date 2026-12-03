@@ -191,6 +191,7 @@ const SOP2_64: &[&str] = &[
 const SOP1: &[&str] = &[
     "s_mov_b32",
     "s_not_b32",
+    "s_wqm_b32",
     "s_brev_b32",
     "s_bcnt1_i32_b32",
     "s_bcnt0_i32_b32",

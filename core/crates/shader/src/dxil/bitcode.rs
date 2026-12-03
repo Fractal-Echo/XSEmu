@@ -84,7 +84,14 @@ fn attributes(b: &mut Bits, m: &Module) {
     for (i, set) in m.attrs.iter().enumerate() {
         let mut ops = vec![i as u64 + 1, 0xFFFF_FFFF];
         for &a in set {
-            ops.extend([0, a as u64]);
+            match a.string() {
+                Some(name) => {
+                    ops.push(3);
+                    ops.extend(name.bytes().map(u64::from));
+                    ops.push(0);
+                }
+                None => ops.extend([0, a as u64]),
+            }
         }
         b.record(3, &ops);
     }
