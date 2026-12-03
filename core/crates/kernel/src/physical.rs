@@ -122,23 +122,32 @@ impl Physical {
         Ok(first)
     }
 
-    /// Up to `count` pages (whole clusters with `clusters`): from one section with room for all of
-    /// them, else from a new one. Fewer than asked when memory runs out, and an error if none
-    /// could be had.
+    /// Up to `count` pages (whole clusters with `clusters`), all from one section: one with room
+    /// for all of them, else a new one. When the budget leaves no room for a new section that
+    /// big, the bigger of what one has free and what the budget allows; fewer than asked then,
+    /// and an error if none could be had.
     fn allocate(&mut self, count: u64, clusters: bool, budget: u64) -> Result<Vec<u64>, u32> {
         if count == 0 || (clusters && !count.is_multiple_of(CLUSTER)) {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        let roomy = (!clusters).then(|| self.pools.iter().find(|(_, p)| p.free_pages() >= count).map(|(&f, _)| f)).flatten();
-        let first = match roomy {
-            Some(first) => first,
-            None => {
-                let pages = count.next_multiple_of(CLUSTER).min(budget / PAGE / CLUSTER * CLUSTER);
-                if pages == 0 {
-                    return Err(ERROR_NOT_ENOUGH_MEMORY);
-                }
-                self.new_pool(pages)?
-            }
+        // The section with the most free pages, unless asked for whole clusters.
+        let roomiest = self
+            .pools
+            .iter()
+            .filter(|_| !clusters)
+            .map(|(&first, p)| (p.free_pages(), first))
+            .filter(|&(free, _)| free > 0)
+            .max_by_key(|&(free, first)| (free, std::cmp::Reverse(first)));
+        let fresh = count.next_multiple_of(CLUSTER).min(budget / PAGE / CLUSTER * CLUSTER);
+        let free = roomiest.map_or(0, |(free, _)| free);
+        let first = match roomiest {
+            // All of them from one, or, short of budget, more than a new section could give.
+            Some((_, first)) if free >= count || free >= fresh => first,
+            _ if fresh == 0 => return Err(ERROR_NOT_ENOUGH_MEMORY),
+            _ => match self.new_pool(fresh) {
+                Ok(first) => first,
+                Err(code) => roomiest.map(|(_, first)| first).ok_or(code)?,
+            },
         };
         let pool = self.pools.get_mut(&first).expect("found or made");
         let mut given = Vec::new();
@@ -287,4 +296,25 @@ pub fn release(base: u64, len: u64) -> bool {
 /// is only partly in it.
 pub fn unmap_range(base: u64, len: u64) -> Result<(), u32> {
     physical().unmap_range(base, len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Short of budget for a new section, pages one already has free are still given, fewer than
+    /// asked.
+    #[test]
+    fn free_pages_are_given_when_no_new_section_fits() {
+        let mut p = Physical::default();
+        let pages = p.allocate(64, false, 64 * PAGE).expect("a section of 64");
+        assert!(pages.windows(2).all(|w| w[1] == w[0] + 1));
+        let odd: Vec<u64> = pages.iter().copied().skip(1).step_by(2).collect();
+        assert_eq!(p.free(&odd), 32);
+        let again = p.allocate(64, false, 0).expect("the 32 free ones");
+        assert_eq!(again, odd);
+        assert_eq!(p.allocate(1, false, 0), Err(ERROR_NOT_ENOUGH_MEMORY), "none free, no budget");
+        assert_eq!(p.free(&pages), 64);
+        assert!(p.pools.is_empty(), "closed once all are free");
+    }
 }
