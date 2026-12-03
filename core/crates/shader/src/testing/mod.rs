@@ -105,6 +105,9 @@ pub struct Pixels {
     pub input_addr: u32,
     pub attributes: Vec<[[f32; 4]; 3]>,
     pub seeded: Vec<u8>,
+    /// Drawn as a rectangle: the triangle [`draw::RECT`], which covers half the row, through
+    /// [`crate::translate::rect_gs`], which adds the fourth corner and so the other half.
+    pub rect: bool,
     /// Drawn with a translated console vertex program of this wave size ([`draw::console_cover`]) in place of
     /// [`draw::cover`], which draws the same.
     pub console_vertex: Option<Wave>,
@@ -2087,6 +2090,12 @@ fn exports() -> Vec<Case> {
                 images: Vec::new(),
             }
         })
+        .flat_map(|case| {
+            let mut rect = case.clone();
+            rect.name = format!("{}-rect", case.name);
+            rect.pixel.as_mut().expect("a pixel case").rect = true;
+            [case, rect]
+        })
         .collect()
 }
 
@@ -2126,6 +2135,7 @@ fn interpolation() -> Vec<Case> {
                     attributes: attributes.clone(),
                     seeded: (0..5).collect(),
                     console_vertex,
+                    ..Default::default()
                 }),
                 name: match console_vertex {
                     Some(vs) => format!("interpolation-{}-vs{}", wave.lanes(), vs.lanes()),

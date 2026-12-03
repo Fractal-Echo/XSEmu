@@ -32,6 +32,7 @@ mod lds;
 mod memory;
 mod packed;
 mod pixel;
+mod rect;
 mod scalar;
 mod ssa;
 mod swizzle;
@@ -39,6 +40,8 @@ mod swizzle;
 mod tests;
 mod vector;
 mod vertex;
+
+pub use rect::rect_gs;
 
 use std::collections::HashMap;
 

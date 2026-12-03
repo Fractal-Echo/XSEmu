@@ -5,12 +5,13 @@
 
 use super::module::{Const, FuncId, MdId, Module, Type, TypeId, Value};
 
-/// The shader's stage, with DXIL's shader kind numbers. Geometry, tessellation, mesh and amplification stages need state
-/// of their own in the metadata and `PSV0`, and come with the translator's support for them.
+/// The shader's stage, with DXIL's shader kind numbers. Tessellation, mesh and amplification stages need state of their
+/// own in the metadata and `PSV0`, and come with the translator's support for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Pixel = 0,
     Vertex = 1,
+    Geometry = 2,
     Compute = 5,
 }
 
@@ -19,6 +20,7 @@ impl Kind {
         match self {
             Kind::Pixel => "ps",
             Kind::Vertex => "vs",
+            Kind::Geometry => "gs",
             Kind::Compute => "cs",
         }
     }
@@ -171,6 +173,15 @@ impl Resource {
     }
 }
 
+/// A geometry shader's state, in its metadata and `PSV0`: DXIL's input primitive (3 triangles), most vertices emitted
+/// and output topology (5 triangle strips), on stream 0 alone, one instance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GeometryInfo {
+    pub input_primitive: u32,
+    pub max_vertices: u32,
+    pub output_topology: u32,
+}
+
 /// Pixel shader facts the runtime reads from `PSV0`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PixelInfo {
@@ -198,6 +209,7 @@ pub struct Entry {
     /// The feature bits of the `SFI0` part.
     pub features: u64,
     pub pixel: PixelInfo,
+    pub geometry: GeometryInfo,
     pub output_position: bool,
     /// For each input scalar (`row * 4 + column`), the output scalars of stream 0 it contributes to.
     pub dependencies: Vec<u128>,
@@ -218,6 +230,7 @@ impl Entry {
             flags: 0,
             features: 0,
             pixel: PixelInfo::default(),
+            geometry: GeometryInfo::default(),
             output_position: false,
             dependencies: Vec::new(),
         }
@@ -230,7 +243,7 @@ impl Entry {
     }
 
     /// Scalars up to the last column any element of `sig` uses, as the view-ID state counts them.
-    pub(super) fn scalars(sig: &[Element]) -> u32 {
+    pub(crate) fn scalars(sig: &[Element]) -> u32 {
         sig.iter()
             .filter(|e| e.start_row != UNALLOCATED)
             .map(|e| (e.end_row() - 1) * 4 + u32::from(e.start_col + e.cols))
@@ -332,6 +345,12 @@ impl Entry {
             let c = m.int_const(64, self.flags as i64);
             ops.push(Some(m.md_value(c)));
         }
+        if self.kind == Kind::Geometry {
+            let g = self.geometry;
+            ops.push(Some(m.md_i32(1)));
+            let state = [g.input_primitive, g.max_vertices, 1, g.output_topology, 1].map(|v| Some(m.md_i32(v.into())));
+            ops.push(Some(m.md_node(state.to_vec())));
+        }
         if self.kind == Kind::Compute {
             ops.push(Some(m.md_i32(4)));
             let threads = self.threads.map(|t| Some(m.md_i32(t.into())));
@@ -345,8 +364,8 @@ impl Entry {
         (!ops.is_empty()).then(|| m.md_node(ops))
     }
 
-    /// The serialized view-ID state: input scalars, then for the one output stream its scalars and, for each input
-    /// scalar, the bit mask of the outputs it reaches.
+    /// The serialized view-ID state: input scalars, then for each output stream (four in a geometry shader, whose
+    /// streams past 0 are empty) its scalars and, for each input scalar, the bit mask of the outputs it reaches.
     fn view_id_state(&self, m: &mut Module) -> Option<MdId> {
         if self.kind == Kind::Compute {
             return None;
@@ -358,6 +377,9 @@ impl Entry {
         for i in 0..inputs {
             let mask = self.dependencies.get(i as usize).copied().unwrap_or(0);
             state.extend((0..words).map(|w| (mask >> (32 * w)) as u32));
+        }
+        if self.kind == Kind::Geometry {
+            state.extend([0; 3]);
         }
         let i32_ty = m.int(32);
         let ty = m.ty(Type::Array(state.len() as u64, i32_ty));
