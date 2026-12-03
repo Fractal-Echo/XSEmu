@@ -252,6 +252,9 @@ impl Store {
             .filter_map(|e| {
                 let file = e.file_name().to_str()?.to_owned();
                 if file.starts_with(HASHED) {
+                    if !e.path().join(NAME).exists() && !e.path().join("b").join(MARKER).exists() {
+                        return None;
+                    }
                     let named = self.guard(&e.path().join(NAME)).and_then(|()| Ok(std::fs::read_to_string(e.path().join(NAME))?));
                     Some(named.and_then(|n| if valid_container_name(&n) { Ok(n) } else { Err(Error::InvalidContainerName) }))
                 } else {
@@ -338,13 +341,8 @@ impl Store {
         let slot = if from.as_ref().is_some_and(|f| f.ends_with(SLOTS[0])) { SLOTS[1] } else { SLOTS[0] };
         let next = b.join(slot);
         self.guard(&next.join("b"))?;
-        match std::fs::remove_dir_all(&next) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
-        std::fs::create_dir_all(next.join("b"))?;
-        self.guard(&next.join("b"))?;
         if folder_name(container).starts_with(HASHED) {
+            std::fs::create_dir_all(&folder)?;
             self.guard(&folder.join(NAME))?;
             match std::fs::remove_file(folder.join(STAGED_NAME)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
@@ -353,6 +351,12 @@ impl Store {
             std::fs::OpenOptions::new().write(true).create_new(true).open(folder.join(STAGED_NAME))?.write_all(container.as_bytes())?;
             std::fs::rename(folder.join(STAGED_NAME), folder.join(NAME))?;
         }
+        match std::fs::remove_dir_all(&next) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        std::fs::create_dir_all(next.join("b"))?;
+        self.guard(&next.join("b"))?;
         if let Some(from) = &from {
             for blob in kept.keys() {
                 std::fs::copy(from.join("b").join(encode(blob)), next.join("b").join(encode(blob)))?;
@@ -512,6 +516,10 @@ mod tests {
         store.submit(&long, &update(None, &[("x", b"1")], &[])).unwrap();
         std::fs::remove_file(g.0.join(folder_name(&long)).join(NAME)).unwrap();
         assert!(store.submit("b", &update(None, &[("y", b"2")], &[])).is_err(), "a hashed folder with no name still counts");
+        std::fs::remove_dir_all(g.0.join(folder_name(&long))).unwrap();
+        std::fs::create_dir_all(g.0.join(folder_name(&long)).join("b").join("~xclsave.0")).unwrap();
+        store.submit("b", &update(None, &[("y", b"2")], &[])).expect("a first save cut short before its name holds nothing yet");
+        store.submit(&long, &update(None, &[("x", b"1")], &[])).expect("and the same container saves again");
     }
 
     #[test]
