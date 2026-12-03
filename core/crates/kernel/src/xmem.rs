@@ -981,6 +981,36 @@ mod tests {
         assert_eq!(xmem_free_physical_pages(100, more.as_ptr()), 1);
     }
 
+    /// Mapped pages are views of their section for the GPU: in order, one backing; out of order,
+    /// runs with their offsets; unmapped, gone. A section stays open while a view of it is mapped.
+    #[test]
+    fn mapped_pages_are_registered_as_views_of_their_section() {
+        use xsemu_memory::sections;
+        let mut count = 8usize;
+        let mut pages = [0u64; 8];
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, pages.as_mut_ptr()), 1);
+        let a = mappable(0x8_0000, MEM_64K_PAGES, RW | GPU_RW);
+        assert_eq!(xmem_map_physical_pages(a as *mut c_void, 4, pages.as_ptr()) as u64, a);
+        let (section, offset) = sections::backing(a, 0x4_0000).expect("in order");
+        assert_eq!(section.size % (CLUSTER * PAGE), 0);
+        let swapped = [pages[6], pages[7], pages[4], pages[5]];
+        assert_eq!(xmem_map_physical_pages((a + 0x4_0000) as *mut c_void, 4, swapped.as_ptr()) as u64, a + 0x4_0000);
+        assert_eq!(sections::backing(a, 0x8_0000), None, "out of order");
+        let runs = sections::views(a, 0x8_0000).expect("every byte a view");
+        let at = |address: u64| runs.iter().find(|v| v.address <= address && address < v.address + v.len).expect("covered");
+        let offset_of = |address: u64| at(address).offset + (address - at(address).address);
+        assert_eq!(offset_of(a + 0x4_0000), offset + 0x6_0000);
+        assert_eq!(offset_of(a + 0x6_0000), offset + 0x4_0000);
+        assert!(runs.iter().all(|v| v.section.id == section.id && v.section.handle == section.handle));
+
+        assert_eq!(xmem_free_physical_pages(8, pages.as_ptr()), 1);
+        // SAFETY: still mapped read-write, freed or not.
+        unsafe { (a as *mut u64).write(1) };
+        assert_eq!(sections::backing(a, 0x4_0000), Some((section, offset)), "its section stays while mapped");
+        assert_eq!(virtual_free(a as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(sections::views(a, 0x8_0000), None, "unmapped");
+    }
+
     #[test]
     fn physical_pages_map_once_or_many_times_as_one_copy() {
         let mut count = 3usize;

@@ -589,6 +589,88 @@ mod resources {
         assert!(got.iter().all(|&b| b == 0x5a));
     }
 
+    #[test]
+    fn a_buffer_placed_across_views_of_one_section_is_that_memory() {
+        use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows::Win32::System::Memory::*;
+        use xsemu_memory::sections::{self, Section};
+
+        let Some(d) = title_device() else { return };
+        const PIECE: usize = 0x10_0000;
+        const TOTAL: usize = 4 * PIECE;
+        // SAFETY: a pagefile section, a placeholder split in four and the section's views over it,
+        // all ours.
+        let (section, base) = unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT, 0, TOTAL as u32, None).unwrap();
+            let base = VirtualAlloc2(None, None, TOTAL, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None);
+            assert!(!base.is_null());
+            for i in 0..3 {
+                VirtualFree(base.add(i * PIECE), PIECE, VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | MEM_PRESERVE_PLACEHOLDER.0)).unwrap();
+            }
+            for i in 0..4 {
+                let at = base.add(i * PIECE);
+                let view =
+                    MapViewOfFile3(section, None, Some(at), (i * PIECE) as u64, PIECE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE.0, None);
+                assert_eq!(view.Value, at);
+            }
+            (section, base as u64)
+        };
+        let s = Section { id: base, handle: section.0 as isize, size: TOTAL as u64 };
+        for i in 0..4 {
+            assert!(sections::insert(base + (i * PIECE) as u64, PIECE as u64, s, (i * PIECE) as u64));
+        }
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let (at, width) = (base + (PIECE / 2) as u64, 2 * PIECE);
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreatePlacedResourceX's shape, on memory we own, across three views.
+        let hr = unsafe { f(d.as_raw(), at, &buffer(width as u64), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
+        if hr == 0x8000_4001_u32 as i32 {
+            println!("SKIPPED: this host's D3D12 cannot open a section as a heap");
+        } else {
+            let placed = take(hr, out);
+            assert_eq!(gpu_address(&placed), at);
+            let up = resources::committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(width as u64), 0xac3);
+            // SAFETY: a mapped upload buffer.
+            unsafe { std::ptr::write_bytes(map(&up), 0x5a, width) };
+            run(&d, DMA, |l| copy_buffer(l, &placed, &up, width as u64));
+            // SAFETY: the views' pages.
+            let got = unsafe { std::slice::from_raw_parts(at as *const u8, width) };
+            assert!(got.iter().all(|&b| b == 0x5a), "the copy landed in the views, across their boundaries");
+
+            let b = super::bindless_of(&d);
+            let mut out = std::ptr::null_mut();
+            // SAFETY: as above: a second buffer on the first one's last page and the next.
+            let hr =
+                unsafe { f(d.as_raw(), base + 2 * PIECE as u64, &buffer(PIECE as u64), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
+            let alias = take(hr, out);
+            let shared = at + width as u64 - 0x1_0000;
+            let entry = b.lookup(shared);
+            assert_ne!(entry.srv, crate::xs::bindless::NONE);
+            drop(placed);
+            assert_eq!(b.lookup(shared), entry, "a page another live buffer holds stays in the directory");
+            assert_eq!(b.lookup(at).srv, crate::xs::bindless::NONE, "a page only the dropped buffer held goes");
+            drop(alias);
+            assert_eq!(b.lookup(shared).srv, crate::xs::bindless::NONE);
+        }
+        sections::remove(base, TOTAL as u64);
+        // SAFETY: our views and section, which nothing uses any more.
+        unsafe {
+            for i in 0..4 {
+                let at = MEMORY_MAPPED_VIEW_ADDRESS { Value: (base as usize + i * PIECE) as *mut c_void };
+                UnmapViewOfFile2(windows::Win32::System::Threading::GetCurrentProcess(), at, UNMAP_VIEW_OF_FILE_FLAGS(0)).unwrap();
+            }
+            CloseHandle(section).unwrap();
+        }
+    }
+
     /// A host render target and an RTV for it, for the presenter's side.
     fn host_target(device: &ID3D12Device, w: u32, h: u32) -> (ID3D12Resource, ID3D12DescriptorHeap) {
         let desc = D3D12_RESOURCE_DESC { Width: u64::from(w), Height: h, ..target(1) };
@@ -950,7 +1032,7 @@ mod bindless {
 
     #[test]
     fn a_shader_visible_heaps_descriptors_resolve_to_host_indices_until_it_goes() {
-        let Some(d) = title_device() else { return };
+        let Some(d) = crate::xs::entry::tests::private_device() else { return };
         let b = bindless(&d);
         let (h, start) = heap(&d, 0, 64, 1);
         let first = b.resolve(start);

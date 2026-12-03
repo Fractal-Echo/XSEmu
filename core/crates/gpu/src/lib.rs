@@ -3,7 +3,7 @@
 //! Phase 1 holds the host side the overlay and harness need: the adapter and device
 //! ([`device`]), the swap chain, frame slots and GPU timestamps ([`present`]), and the GPU
 //! settings. The console's d3d12 is [`xs`], the console GPU's descriptors and formats are
-//! [`formats`]; packets and ray tracing come later (`src/packets/`, `src/rt/`).
+//! [`formats`], and the console's `xg_xs` layout library [`xg`]; packets and ray tracing come later (`src/packets/`, `src/rt/`).
 
 #[cfg(windows)]
 pub mod blit;
@@ -18,6 +18,7 @@ pub mod formats;
 pub mod present;
 #[cfg(windows)]
 pub mod shader;
+pub mod xg;
 pub mod xs;
 
 use xsemu_settings::{Apply, Def, Kind};
@@ -35,7 +36,7 @@ pub const SETTINGS: &[Def] = &[
         id: "gpu.log_failures",
         group: "GPU",
         label: "Log GPU failures",
-        help: "Log every failing result a d3d12_xs function or method returns to the title, with the method and its inputs, once per method and result.",
+        help: "Log every failing result a d3d12_xs or xg_xs function or method returns to the title, with the method and its inputs, once per method and result.",
         kind: Kind::Bool { default: true },
         apply: Apply::Restart,
     },
