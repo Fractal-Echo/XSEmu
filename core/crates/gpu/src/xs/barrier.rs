@@ -1,7 +1,6 @@
 //! The console's enhanced barriers (`Barrier`, list slot 146) on the host's. The console's
 //! groups, barriers and values are the PC's, except two layouts of its own: `PRESENT` is 31 (the
-//! PC's is 0) and 32 is a generic read the compute queue can reach too, which on a compute list
-//! holds only the reads a compute queue may. The Core makes and
+//! PC's is 0) and 32 is a generic read the compute queue can reach too. The Core makes and
 //! transitions resources in legacy states, and the host takes enhanced barriers on textures only
 //! in the common layout, so texture and buffer barriers become legacy ones through
 //! `ResourceBarrier`'s path: a texture's the transition between its layouts' states, a buffer's
@@ -153,12 +152,14 @@ fn legacy(r: &Resource, resource: *mut c_void, subresources: Option<Vec<u32>>, b
 }
 
 /// A texture barrier as legacy ones, without the buffer-only reads a layout's state names, which
-/// the host takes on a texture only as the whole of `GENERIC_READ`. To `UNDEFINED`, the texture
-/// stays as it is, and only unordered writes before it are ordered.
+/// the host takes on a texture only as the whole of `GENERIC_READ`. On a compute list, the
+/// console's generic read is `COMMON`, which a direct queue's reads promote from and a compute
+/// queue may hold. From it, or from `UNDEFINED`, each subresource starts from its tracked state. To
+/// `UNDEFINED`, the texture stays as it is, and only unordered writes before it are ordered.
 fn texture(t: &Texture, compute: bool) -> Vec<Barrier> {
     const BUFFER_ONLY: u32 = 0x1 | 0x2 | 0x200;
     let state = |layout: u32| match (compute, layout, states::state_of_layout(layout)) {
-        (true, GENERIC_READ, _) => states::COMPUTE_READ & !BUFFER_ONLY,
+        (true, GENERIC_READ, _) => 0,
         (_, _, s) if s == states::GENERIC_READ => s,
         (_, _, s) => s & !BUFFER_ONLY,
     };
@@ -166,7 +167,7 @@ fn texture(t: &Texture, compute: bool) -> Vec<Barrier> {
     if t.layout_after == UNDEFINED {
         return if t.layout_before != UNDEFINED && state(t.layout_before) & UNORDERED != 0 { vec![uav(t.resource)] } else { Vec::new() };
     }
-    let before = (t.layout_before != UNDEFINED).then(|| state(t.layout_before));
+    let before = (t.layout_before != UNDEFINED && t.layout_before != GENERIC_READ).then(|| state(t.layout_before));
     let slices = if r.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(r.desc.DepthOrArraySize) };
     let mips = u32::from(r.desc.MipLevels.max(1));
     legacy(r, t.resource, subresources(t.range, mips, slices), before, state(t.layout_after))
