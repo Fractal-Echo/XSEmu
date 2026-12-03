@@ -10,6 +10,7 @@
 //! the binding contract): upload memory that, like the host allocator's, lives until the title
 //! resets the allocator, which it does once its fence says the GPU is done.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
@@ -26,6 +27,7 @@ use xsemu_telemetry::{Charge, Domain, Owner, charge};
 use super::abi::Iface;
 use super::com::{Class, Com, ComPtr, Hresult, S_OK, Unknown};
 use super::device::Device;
+use super::rootsig::TableSpan;
 
 /// The console's list and queue types the Core runs, and the host type each becomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +229,9 @@ struct Stamps {
     used: u32,
 }
 
+/// The descriptors a loose table of an unbounded range is taken to hold, as far as they are readable.
+const UNBOUNDED_TABLE: u32 = 256;
+
 #[repr(C)]
 pub struct Allocator {
     pub host: ID3D12CommandAllocator,
@@ -237,6 +242,15 @@ pub struct Allocator {
     /// GPU is done with them).
     held: Mutex<Vec<Arc<super::resource::Chunk>>>,
     stamps: Mutex<Stamps>,
+    /// Descriptor tables outside the shader-visible heaps its lists bound, by address and kind: their remap range
+    /// and length, given back when the title resets it.
+    loose: Mutex<HashMap<(u64, bool), (u32, u32)>>,
+}
+
+impl Drop for Allocator {
+    fn drop(&mut self) {
+        self.free_loose();
+    }
 }
 
 impl Allocator {
@@ -245,10 +259,40 @@ impl Allocator {
         self.held.lock().unwrap_or_else(|e| e.into_inner()).push(chunk);
     }
 
+    /// The first remap index of the descriptor table at `start`, outside every shader-visible heap, that `span`
+    /// describes: mirrored the first time one of its lists binds it since the allocator was reset, then the same
+    /// for the rest. `None` when the table can't be mirrored.
+    pub fn loose_table(&self, start: u64, span: TableSpan) -> Option<u32> {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut loose = self.loose.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(base, _)) = loose.get(&(start, span.sampler)) {
+            return Some(base);
+        }
+        let count = span.descriptors.unwrap_or(UNBOUNDED_TABLE);
+        let (base, count) = self.device.inner.bindless.loose_table(start, count, span.sampler)?;
+        loose.insert((start, span.sampler), (base, count));
+        Some(base)
+    }
+
+    fn free_loose(&self) {
+        let loose = std::mem::take(&mut *self.loose.lock().unwrap_or_else(|e| e.into_inner()));
+        for ((_, sampler), (base, count)) in loose {
+            self.device.inner.bindless.free_loose(base, count, sampler);
+        }
+    }
+
     pub fn new(device: ComPtr<Device>, kind: Kind) -> windows::core::Result<Allocator> {
         // SAFETY: a valid device and type.
         let host = unsafe { device.inner.gpu.device.CreateCommandAllocator(kind.host())? };
-        Ok(Allocator { host, kind, device, constants: Mutex::default(), held: Mutex::default(), stamps: Mutex::default() })
+        Ok(Allocator {
+            host,
+            kind,
+            device,
+            constants: Mutex::default(),
+            held: Mutex::default(),
+            stamps: Mutex::default(),
+            loose: Mutex::default(),
+        })
     }
 
     /// Places each of `parts` in upload memory that lives until the allocator is reset, at a constant buffer's
@@ -333,6 +377,8 @@ unsafe extern "system" fn reset(p: This) -> Hresult {
                 unsafe { (*p).inner.constants.lock().unwrap_or_else(|e| e.into_inner()).rewind() };
                 // SAFETY: as above.
                 unsafe { (*p).inner.held.lock().unwrap_or_else(|e| e.into_inner()).clear() };
+                // SAFETY: as above.
+                unsafe { (*p).inner.free_loose() };
                 // SAFETY: as above.
                 unsafe { (*p).inner.stamps.lock().unwrap_or_else(|e| e.into_inner()).used = 0 };
                 S_OK

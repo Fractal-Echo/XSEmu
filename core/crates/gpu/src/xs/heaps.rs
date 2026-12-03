@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
-use xsemu_shader::binding::{Bindings, MAX_TABLES, PLAIN_SAMPLERS, UavFormats};
+use xsemu_shader::binding::{Bindings, MAX_TABLES, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE, UavFormats};
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::ranges::{Span, span};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
@@ -586,18 +586,27 @@ impl Bindless {
         if index == UNRESOLVED {
             return;
         }
+        self.mirror_slot(index, address, words, true);
+    }
+
+    /// [`Bindless::mirror`] into resource remap entry `index`. A `tracked` slot is in a mirrored heap: it is noted
+    /// against the memory its descriptor names, to be mirrored again when that changes, and retried once the pool has
+    /// room; a loose table's isn't, since it lives only as long as the lists that bound it.
+    fn mirror_slot(&self, index: u32, address: u64, words: &[u32; 8], tracked: bool) {
         let _scope = owner_scope(Owner::TitleGraphics);
         let found = RefCell::new(None);
         let looked = std::cell::Cell::new(false);
         let twins = translate::slot(words, |a, buffer| {
             looked.set(true);
             // Before the lookup, so a resource made or released after it marks the slot stale.
-            self.lock().dependents.named(address, Some(a));
+            if tracked {
+                self.lock().dependents.named(address, Some(a));
+            }
             let (target, host, writable) = super::resource::target_at(a, buffer)?;
             *found.borrow_mut() = Some((host, writable));
             Some(target)
         });
-        if !looked.get() {
+        if tracked && !looked.get() {
             self.lock().dependents.named(address, None);
         }
         let mut found = found.into_inner();
@@ -638,7 +647,9 @@ impl Bindless {
                     pair
                 }
                 None => {
-                    s.starved.insert(address);
+                    if tracked {
+                        s.starved.insert(address);
+                    }
                     drop(s);
                     super::failures::failed(
                         super::com::E_OUTOFMEMORY,
@@ -665,6 +676,71 @@ impl Bindless {
         }
         // SAFETY: inside the resource remap; written under the state lock, after the views it names are made.
         unsafe { self.resource_remap.write(index as usize, pair) };
+    }
+
+    /// Gives the descriptor table at `start` that no mirrored heap holds (a title writes console descriptors in its
+    /// own memory and binds them as a table) a range of the resource remap, or for a sampler table of the sampler
+    /// remap, and mirrors the descriptors it holds now into it: its first remap index and its length. The table is the
+    /// first `count` descriptors, or as many of them as are readable title memory; `None` when none are or the remap
+    /// is used up. Give it back with [`Bindless::free_loose`] once the GPU is done with every list that bound it.
+    pub fn loose_table(&self, start: u64, count: u32, sampler: bool) -> Option<(u32, u32)> {
+        let stride = u64::from(if sampler { SAMPLER_STRIDE } else { RESOURCE_STRIDE });
+        let mut count = count;
+        while count > 0 && !super::fill::readable(start, u64::from(count) * stride) {
+            count /= 2;
+        }
+        if count == 0 {
+            return None;
+        }
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let base = {
+            let mut s = self.lock();
+            if sampler { s.remap_ranges.alloc(count) } else { s.slot_ranges.alloc(count) }
+        };
+        let Some(base) = base else {
+            super::failures::failed(
+                super::com::E_OUTOFMEMORY,
+                "a descriptor table outside the shader-visible heaps (the remap is full)",
+                || format!("{count} descriptors at {start:#x}"),
+            );
+            return None;
+        };
+        for i in 0..count {
+            let at = start + u64::from(i) * stride;
+            if sampler {
+                // SAFETY: readable title memory, checked above.
+                let words = unsafe { (at as *const [u32; 4]).read_unaligned() };
+                self.mirror_sampler_slot(base + i, &words);
+            } else {
+                // SAFETY: as above.
+                let words = unsafe { (at as *const [u32; 8]).read_unaligned() };
+                self.mirror_slot(base + i, at, &words, false);
+            }
+        }
+        Some((base, count))
+    }
+
+    /// Gives back the remap range of a table [`Bindless::loose_table`] made, and the host views it held.
+    pub fn free_loose(&self, base: u32, count: u32, sampler: bool) {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut s = self.lock();
+        for i in base..base + count {
+            if sampler {
+                s.samplers_pool.release(i);
+                // SAFETY: inside the remap.
+                unsafe { self.remap.write(i as usize, NONE) };
+            } else if let Some(pair) = s.pairs.remove(&i) {
+                // SAFETY: inside the resource remap; the entry stops naming the pair before it's freed.
+                unsafe { self.resource_remap.write(i as usize, NULL_PAIR) };
+                s.ranges.free(pair, 1);
+                s.freed = true;
+            }
+        }
+        if sampler {
+            s.remap_ranges.free(base, count);
+        } else {
+            s.slot_ranges.free(base, count);
+        }
     }
 
     /// A null SRV at `index` and a null UAV `uav_offset` above it.
@@ -717,6 +793,11 @@ impl Bindless {
         if index == UNRESOLVED {
             return;
         }
+        self.mirror_sampler_slot(index, words);
+    }
+
+    /// [`Bindless::mirror_sampler`] into sampler remap entry `index`.
+    fn mirror_sampler_slot(&self, index: u32, words: &[u32; 4]) {
         let _scope = owner_scope(Owner::TitleGraphics);
         let sampler = translate::sampler(words);
         let mut st = self.lock();
