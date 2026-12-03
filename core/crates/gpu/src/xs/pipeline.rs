@@ -19,6 +19,7 @@ use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
 use super::abi::{Guid, Iface};
+use super::capture;
 use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, Hresult, Unknown, hand_out};
 use super::compute::{self, ComputeStream, Program, dispatch_groups};
 use super::device::{Device, name_host};
@@ -268,13 +269,14 @@ unsafe fn create(
     out: *mut *mut c_void,
 ) -> Result<Hresult, Refusal> {
     let _scope = owner_scope(Owner::TitleGraphics);
-    // SAFETY: the caller's contract.
-    let root_signature = unsafe { title_root(root) }?;
     if cs.is_null() || cs_bytes == 0 {
         return Err((E_INVALIDARG, "no compute shader".into()));
     }
     // SAFETY: the caller's contract.
     let container = unsafe { std::slice::from_raw_parts(cs.cast::<u8>(), cs_bytes) };
+    capture::capture(container);
+    // SAFETY: the caller's contract.
+    let root_signature = unsafe { title_root(root) }?;
     let device = device_of(p)?;
     let (program, threads) = compute::prepare(container, &mut |w| device.inner.bindless.static_sampler(w))
         .map_err(|r| (r.hr, format!("the compute shader (container {}): {}", container_id(container), r.why)))?;
@@ -320,6 +322,12 @@ unsafe fn create_graphics_from(
 ) -> Result<Hresult, Refusal> {
     let _scope = owner_scope(Owner::TitleGraphics);
     let g = g.map_err(refused)?;
+    for code in [g.vs, g.ps, g.ds, g.hs, g.gs, g.amplification, g.mesh] {
+        if code.at != 0 && code.bytes != 0 {
+            // SAFETY: the caller's contract.
+            capture::capture(unsafe { std::slice::from_raw_parts(code.at as *const u8, code.bytes as usize) });
+        }
+    }
     // SAFETY: the caller's contract.
     let root_signature = unsafe { title_root(g.root_signature as *mut c_void) }?;
     if let Some(what) = g.unbuilt() {

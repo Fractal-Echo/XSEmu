@@ -14,6 +14,7 @@ mod arguments;
 mod barrier;
 pub mod binder;
 pub mod bindless;
+pub mod capture;
 #[cfg(windows)]
 mod code;
 pub mod com;
