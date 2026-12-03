@@ -52,6 +52,8 @@ pub mod withheld;
 pub mod xalloc;
 #[cfg(windows)]
 pub mod xmem;
+#[cfg(windows)]
+mod xuser;
 
 pub use binder::{Binder, HostLookup, MakeTrap, Route, Tally};
 pub use dlls::{Found, TitleDlls};
