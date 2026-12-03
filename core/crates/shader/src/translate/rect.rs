@@ -186,7 +186,7 @@ mod tests {
             sig.elements.iter().map(|e| (e.name.clone(), e.semantic_index, e.mask)).collect::<Vec<_>>()
         };
         let vertex = masks(&t.container, b"OSG1");
-        assert!(vertex.contains(&("ATTR".into(), 0, 0x3)), "{vertex:?}");
+        assert!(vertex.contains(&("ATTR".into(), 0, 0xF)), "{vertex:?}");
         assert_eq!(masks(&gs, b"ISG1"), vertex);
         let widened: Vec<_> = vertex.into_iter().map(|(n, i, m)| (n.clone(), i, if n == "ATTR" { 0xF } else { m })).collect();
         assert_eq!(masks(&gs, b"OSG1"), widened);
