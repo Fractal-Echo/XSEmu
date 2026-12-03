@@ -116,7 +116,9 @@ public:
     std::optional<ExitInfo> lastExit() const { return m_lastExit; }
     QString pipeName() const { return m_pipeName; }
     // The protocol Core's settings (v2): its schema and current values, empty until it sends them. Every
-    // value it reports changed is saved to the game's Paths::coreSettingsToml, which the next run reads.
+    // value it reports changed is saved to the game's Paths::coreSettingsToml, which the next run reads;
+    // console.profile also becomes the game's Console choice (LaunchConfig::followCoreSetting), which
+    // start() writes into that file before every run (LaunchConfig::prepareCoreSettings).
     QList<Protocol::SettingDef> coreSettingsSchema() const { return m_coreSchema; }
     QJsonObject coreSettingValues() const { return m_coreValues; }
     // Ask the Core to change a setting; it answers with coreSettingsChanged, or coreSettingError.

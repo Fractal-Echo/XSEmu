@@ -59,7 +59,9 @@ harness); the crates marked "empty" hold only a `lib.rs` saying what they will o
 (`run --host-hwnd <hex> --control-pipe <name> <game folder>`) and it draws into a child window of
 the in-game view. F3 goes to the launcher as a `key` event and comes back as `overlay`. Settings
 use protocol v2's `settings`/`setting`/`set` lines (docs/launcher-protocol.md): the launcher saves
-each changed value in the title's `core-settings.toml` and passes it back with `run --settings`.
+each changed value in the title's `core-settings.toml` and passes it back with `run --settings`. The
+game's Console choice is written there as `console.profile` before each run, and a `console.profile`
+changed in F3 becomes the game's Console choice (`LaunchConfig::prepareCoreSettings`, `followCoreSetting`).
 
 | Crate | What it is for |
 |---|---|

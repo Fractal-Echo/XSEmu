@@ -50,10 +50,10 @@ const MIB: u64 = 1 << 20;
 
 /// The console profile's title memory, and the part of it with GPU-optimal bandwidth.
 fn title_memory() -> u64 {
-    xsemu_memory::profile::current().title_memory()
+    xsemu_memory::profile::budget().total
 }
 fn gpu_optimal() -> u64 {
-    xsemu_memory::profile::current().gpu_optimal()
+    xsemu_memory::profile::budget().gpu_optimal
 }
 
 /// The families and names these functions take over.
@@ -762,7 +762,7 @@ extern "system" fn xmem_get_working_set_statistics(_flags: u32, out: *mut Workin
     let stats = WorkingSet {
         game_limit: title_memory().saturating_sub(given),
         game_used: used,
-        gpu_optimal_limit: gpu_optimal().saturating_sub(given),
+        gpu_optimal_limit: gpu_optimal().min(title_memory().saturating_sub(given)),
         gpu_optimal_used: graphics,
         game_used_peak: peak,
         ..WorkingSet::default()

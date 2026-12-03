@@ -131,6 +131,44 @@ QString consoleLabel(const QString& deviceType)
     return deviceType == QLatin1String("anaconda") ? QStringLiteral("Series X") : QStringLiteral("Series S");
 }
 
+QString consoleProfile(const QString& deviceType)
+{
+    return deviceType == QLatin1String("anaconda") ? QStringLiteral("series_x") : QStringLiteral("series_s");
+}
+
+QString deviceTypeForProfile(const QString& profile)
+{
+    if (profile == QLatin1String("series_s"))
+        return QStringLiteral("lockhart");
+    if (profile == QLatin1String("series_x"))
+        return QStringLiteral("anaconda");
+    return {};
+}
+
+bool prepareCoreSettings(const AppSettings& settings, const QString& titleId, const RunnerSpec& runner)
+{
+    TitleConfig cfg(Paths::coreSettingsToml(titleId));
+    const QString key = QLatin1String(kConsoleProfile);
+    const QString wanted = consoleProfile(deviceType(settings, titleId, runner));
+    const QVariant current = cfg.value(key);
+    if (current.typeId() == QMetaType::QString && current.toString() == wanted)
+        return true;
+    return cfg.set(key, wanted);
+}
+
+void followCoreSetting(AppSettings& settings, const QString& titleId, const QString& id, const QVariant& value)
+{
+    if (id != QLatin1String(kConsoleProfile) || value.typeId() != QMetaType::QString)
+        return;
+    const QString picked = deviceTypeForProfile(value.toString());
+    if (picked.isEmpty() || picked == chosenDeviceType(settings, titleId))
+        return;
+    if (picked == settings.defaultDeviceType())
+        settings.clearGameOverride(titleId, QStringLiteral("device_type"));
+    else
+        settings.setGameOverride(titleId, QStringLiteral("device_type"), picked);
+}
+
 bool prepareTitle(const AppSettings& settings, const QString& titleId)
 {
     if (settings.crashDumps())

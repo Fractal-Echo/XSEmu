@@ -262,6 +262,167 @@ pub(super) fn resources() -> Vec<u8> {
     container::build(&m, &e)
 }
 
+/// A mesh shader's module: `main` reads its flattened thread ID and sets its output counts, then `body` writes its
+/// outputs.
+fn mesh_shader(e: &Entry, body: impl FnOnce(&mut Builder<'_>, Value)) -> Vec<u8> {
+    let mut m = Module::new();
+    let void = m.void();
+    let i32_ty = m.int(32);
+    let flat = m.declare("dx.op.flattenedThreadIdInGroup.i32", i32_ty, &[i32_ty], &[Attr::NoUnwind, Attr::ReadNone]);
+    let mut b = m.define("main", void, &[], &[]);
+    let args = vec![b.module.i32(96)];
+    let tid = b.call(flat, args);
+    let (vertices, primitives) = (b.module.i32(e.mesh.max_vertices.into()), b.module.i32(e.mesh.max_primitives.into()));
+    mesh::set_mesh_output_counts(&mut b, vertices, primitives);
+    body(&mut b, tid);
+    b.ret(None);
+    let main = b.finish();
+    e.metadata(&mut m, main);
+    container::build(&m, e)
+}
+
+/// Stores `rows` into the rows of vertex output `element` of vertex `tid`, from row 0.
+fn store_vertex(b: &mut Builder<'_>, element: u32, rows: &[&[Value]], tid: Value) {
+    for (row, values) in rows.iter().enumerate() {
+        let row = b.module.i32(row as i64);
+        for (col, &v) in values.iter().enumerate() {
+            mesh::store_vertex_output(b, element, row, col as u8, v, tid).unwrap();
+        }
+    }
+}
+
+/// `if (c) { body }` around the rest of the function.
+fn when(b: &mut Builder<'_>, c: Value, body: impl FnOnce(&mut Builder<'_>)) {
+    let (then, after) = (b.new_block(), b.new_block());
+    b.cond_br(c, then, after);
+    b.at(then);
+    body(b);
+    b.br(after);
+    b.at(after);
+}
+
+/// `[numthreads(128, 1, 1)]`, 64 vertices and 126 triangles: `SV_Position` and two `TEXCOORD` rows from the first 64
+/// threads, then each of the first 126 threads a triangle of three vertices in a row, culled where its ID is odd.
+pub(super) fn mesh_triangles() -> Vec<u8> {
+    let mut e = Entry::new(Kind::Mesh, 5);
+    e.threads = [128, 1, 1];
+    e.mesh = MeshInfo { max_vertices: 64, max_primitives: 126, topology: Topology::Triangle, payload_bytes: 0 };
+    e.outputs =
+        vec![mesh::position(0), mesh::attribute("TEXCOORD", 0, 1, interp::LINEAR), mesh::attribute("TEXCOORD", 1, 2, interp::LINEAR)];
+    e.primitive_outputs = vec![mesh::cull_primitive()];
+    mesh_shader(&e, |b, tid| {
+        let f32_ty = b.module.float();
+        let (v, p) = (b.module.i32(64), b.module.i32(126));
+        let c = b.cmp(Pred::IUlt, tid, v);
+        when(b, c, |b| {
+            let f = b.cast(CastOp::UIToFP, tid, f32_ty);
+            let [zero, one, two, three] = [0.0, 1.0, 2.0, 3.0].map(|x| b.module.f32(x));
+            store_vertex(b, 0, &[&[f, f, zero, one]], tid);
+            store_vertex(b, 1, &[&[f, one, two, three]], tid);
+            store_vertex(b, 2, &[&[three, two, one, f]], tid);
+        });
+        let c = b.cmp(Pred::IUlt, tid, p);
+        when(b, c, |b| {
+            let mask = b.module.i32(63);
+            let corners = [0, 1, 2].map(|k| {
+                let k = b.module.i32(k);
+                let at = b.bin(BinOp::Add, tid, k);
+                b.bin(BinOp::And, at, mask)
+            });
+            mesh::emit_indices(b, tid, corners);
+            let one = b.module.i32(1);
+            let odd = b.bin(BinOp::And, tid, one);
+            let row = b.module.i32(0);
+            mesh::store_primitive_output(b, 0, row, 0, odd, tid).unwrap();
+        });
+    })
+}
+
+/// `[numthreads(32, 1, 1)]`, a strip of 31 lines through 32 vertices, `SV_Position` alone.
+pub(super) fn mesh_lines() -> Vec<u8> {
+    let mut e = Entry::new(Kind::Mesh, 5);
+    e.threads = [32, 1, 1];
+    e.mesh = MeshInfo { max_vertices: 32, max_primitives: 31, topology: Topology::Line, payload_bytes: 0 };
+    e.outputs = vec![mesh::position(0)];
+    mesh_shader(&e, |b, tid| {
+        let f32_ty = b.module.float();
+        let x = b.cast(CastOp::UIToFP, tid, f32_ty);
+        let (zero, one) = (b.module.f32(0.0), b.module.f32(1.0));
+        store_vertex(b, 0, &[&[x, zero, zero, one]], tid);
+        let lines = b.module.i32(31);
+        let c = b.cmp(Pred::IUlt, tid, lines);
+        when(b, c, |b| {
+            let one = b.module.i32(1);
+            let next = b.bin(BinOp::Add, tid, one);
+            let unused = b.module.i32(0);
+            mesh::emit_indices(b, tid, [tid, next, unused]);
+        });
+    })
+}
+
+/// `[numthreads(64, 1, 1)]`, 64 vertices and 64 triangles with clip and cull distances, a group-shared array of 16
+/// dwords, and per primitive a `COLOR` row, its render target array index, viewport index and ID, and a `FLAT` row of
+/// integers whose first is read back from the array.
+pub(super) fn mesh_primitives() -> Vec<u8> {
+    use mesh::PrimitiveValue::*;
+    let mut e = Entry::new(Kind::Mesh, 5);
+    e.threads = [64, 1, 1];
+    e.mesh = MeshInfo { max_vertices: 64, max_primitives: 64, topology: Topology::Triangle, payload_bytes: 0 };
+    let mut clip = mesh::distance(true, 0, 2, 0, 1);
+    clip.indices = vec![0, 1];
+    e.outputs = vec![mesh::position(0), mesh::attribute("TEXCOORD", 0, 1, interp::LINEAR), clip, mesh::distance(false, 0, 2, 1, 1)];
+    e.primitive_outputs = vec![
+        mesh::primitive_attribute("COLOR", 0, 0, component::F32),
+        mesh::primitive_value(RenderTargetArrayIndex, 1, 0),
+        mesh::primitive_value(ViewportArrayIndex, 1, 1),
+        mesh::primitive_value(PrimitiveId, 1, 2),
+        mesh::primitive_attribute("FLAT", 0, 2, component::I32),
+    ];
+    mesh_shader(&e, |b, tid| {
+        let (i32_ty, f32_ty) = (b.module.int(32), b.module.float());
+        let ty = b.module.ty(Type::Array(16, i32_ty));
+        let init = b.module.constant(module::Const::Undef(ty));
+        let lds = b.module.global(module::Global {
+            name: "lds".into(),
+            ty,
+            addrspace: 3,
+            constant: false,
+            init: Some(init),
+            align: 4,
+            internal: true,
+        });
+        let [zero, one, two, three, fifteen, sixty_three] = [0, 1, 2, 3, 15, 63].map(|v| b.module.i32(v));
+        let slot = b.bin(BinOp::And, tid, fifteen);
+        let cell = b.gep(Value::Global(lds), vec![zero, slot]);
+        b.store(cell, tid, 4);
+        let f = b.cast(CastOp::UIToFP, tid, f32_ty);
+        let [f0, f1, f2, f3] = [0.0, 1.0, 2.0, 3.0].map(|x| b.module.f32(x));
+        let neg = b.bin(BinOp::Sub, f0, f);
+        store_vertex(b, 0, &[&[f, f, f0, f1]], tid);
+        store_vertex(b, 1, &[&[f, f1, f2, f3]], tid);
+        store_vertex(b, 2, &[&[f], &[neg]], tid);
+        store_vertex(b, 3, &[&[f]], tid);
+        let corners = [zero, one, two].map(|k| {
+            let at = b.bin(BinOp::Add, tid, k);
+            b.bin(BinOp::And, at, sixty_three)
+        });
+        mesh::emit_indices(b, tid, corners);
+        let layer = b.bin(BinOp::And, tid, three);
+        let viewport = b.bin(BinOp::And, tid, one);
+        let next = b.bin(BinOp::Add, tid, one);
+        let next = b.bin(BinOp::And, next, fifteen);
+        let cell = b.gep(Value::Global(lds), vec![zero, next]);
+        let read = b.load(cell, 4);
+        for (element, values) in
+            [(0, vec![f1, f, f0, f1]), (1, vec![layer]), (2, vec![viewport]), (3, vec![tid]), (4, vec![read, tid, zero, one])]
+        {
+            for (col, v) in values.into_iter().enumerate() {
+                mesh::store_primitive_output(b, element, zero, col as u8, v, tid).unwrap();
+            }
+        }
+    })
+}
+
 fn part<'a>(container: &'a [u8], tag: &[u8; 4]) -> &'a [u8] {
     crate::container::Dxbc::parse(container).expect("a container").part(crate::container::FourCC(*tag)).expect("the part")
 }
@@ -346,6 +507,126 @@ fn narrow_outputs_record_the_components_never_written() {
 }
 
 #[test]
+fn mesh_limits_are_the_validators() {
+    let mut e = Entry::new(Kind::Mesh, 5);
+    e.threads = [128, 1, 1];
+    e.mesh = MeshInfo { max_vertices: 256, max_primitives: 0, topology: Topology::Triangle, payload_bytes: 0 };
+    e.outputs = (0..8).map(|r| mesh::attribute("TEXCOORD", r, r, interp::LINEAR)).collect();
+    assert_eq!(mesh::limits(&e, 0), Ok(()));
+    assert_eq!(mesh::limits(&e, 28 * 1024 + 1), Err("a mesh shader with more than 28 KiB of group-shared memory"));
+    e.outputs.push(mesh::attribute("TEXCOORD", 8, 8, interp::LINEAR));
+    assert_eq!(mesh::limits(&e, 0), Err("mesh outputs of more than 32 KiB"));
+    e.mesh.max_vertices = 32;
+    e.primitive_outputs = (0..24).map(|r| mesh::primitive_attribute("P", r, r, component::U32)).collect();
+    assert_eq!(mesh::limits(&e, 0), Err("mesh outputs of more than 32 signature rows"));
+    e.primitive_outputs.clear();
+    e.threads = [129, 1, 1];
+    assert_eq!(mesh::limits(&e, 0), Err("a mesh group of more than 128 threads"));
+}
+
+#[test]
+fn mesh_parts_match_dxc() {
+    // DXC 1.10's parts for the same shaders written in HLSL, with `-validator-version 1.8` (PSV version 3). Its string
+    // table repeats a name each element has and holds no system value's, where this one has each name once and an
+    // unallocated element's too, which the validator doesn't compare; so of the triangles' PSV0 only the info before
+    // the entry's name is compared.
+    let tri = mesh_triangles();
+    assert_eq!(
+        hex(&part(&tri, b"PSV0")[..52]),
+        concat!("34000000", "00000000000000000000000040007e00", "00000000ffffffff", "0d000002000301000300000080000000", "0100000001000000",)
+    );
+    assert_eq!(
+        hex(part(&tri, b"OSG1")),
+        concat!(
+            "0300000008000000",
+            "000000006800000000000000010000000300000000000000",
+            "0f00000000000000",
+            "000000007400000000000000000000000300000001000000",
+            "0f00000000000000",
+            "000000007400000001000000000000000300000002000000",
+            "0f00000000000000",
+            "53565f506f736974696f6e00544558434f4f524400000000",
+        )
+    );
+    assert_eq!(
+        hex(part(&tri, b"PSG1")),
+        "01000000080000000000000028000000000000001900000001000000ffffffff010e00000000000053565f43756c6c5072696d697469766500000000"
+    );
+    let lines = mesh_lines();
+    assert_eq!(
+        hex(part(&lines, b"PSV0")),
+        concat!(
+            "34000000",
+            "0000000000000000000000002000",
+            "1f00",
+            "00000000ffffffff",
+            "0d000001000100000100000020000000",
+            "0100000001000000",
+            "01000000",
+            "00000000",
+            "08000000",
+            "006d61696e000000",
+            "01000000",
+            "00000000",
+            "10000000",
+            "00000000000000000100440303040000",
+        )
+    );
+    assert!(crate::container::Dxbc::parse(&lines).unwrap().part(crate::container::FourCC(*b"PSG1")).is_none());
+    let prims = mesh_primitives();
+    assert_eq!(
+        hex(part(&prims, b"PSV0")),
+        concat!(
+            "34000000",
+            "40000000000000000000000040004000",
+            "00000000ffffffff",
+            "0d000302000405000400000040000000",
+            "0100000001000000",
+            "15000000",
+            "00000000",
+            "1c000000",
+            "00544558434f4f524400434f4c4f5200464c4154006d61696e000000",
+            "03000000",
+            "000000000000000001000000",
+            "10000000",
+            "00000000000000000100440303040000",
+            "01000000000000000101440003020000",
+            "00000000010000000202410603020000",
+            "00000000000000000102510703020000",
+            "0a000000000000000100440003010000",
+            "00000000000000000101410401010000",
+            "00000000000000000101510501010000",
+            "00000000000000000101610a01010000",
+            "10000000000000000102440002010000",
+        )
+    );
+    assert_eq!(
+        hex(part(&prims, b"OSG1")),
+        concat!(
+            "0500000008000000",
+            "00000000a8000000000000000100000003000000000000000f00000000000000",
+            "00000000b4000000000000000000000003000000010000000f00000000000000",
+            "00000000bd00000000000000020000000300000002000000010e000000000000",
+            "00000000cd00000000000000030000000300000002000000020d000000000000",
+            "00000000bd00000001000000020000000300000003000000010e000000000000",
+            "53565f506f736974696f6e00544558434f4f52440053565f436c697044697374616e63650053565f43756c6c44697374616e636500000000",
+        )
+    );
+    assert_eq!(
+        hex(part(&prims, b"PSG1")),
+        concat!(
+            "0500000008000000",
+            "00000000a8000000000000000000000003000000000000000f00000000000000",
+            "00000000ae00000000000000040000000100000001000000010e000000000000",
+            "00000000c800000000000000050000000100000001000000020d000000000000",
+            "00000000de00000000000000070000000100000001000000040b000000000000",
+            "00000000ed000000000000000000000002000000020000000f00000000000000",
+            "434f4c4f520053565f52656e6465725461726765744172726179496e6465780053565f56696577706f72744172726179496e6465780053565f5072696d6974697665494400464c4154000000",
+        )
+    );
+}
+
+#[test]
 fn hash_is_the_bitcode_md5() {
     let cs = compute();
     let dxil = part(&cs, b"DXIL");
@@ -393,8 +674,16 @@ fn run_dxv(dxv: &std::ffi::OsStr, name: &str, bytes: &[u8], signed: bool) -> Res
 /// With `XSEMU_DXV` naming DXC's validator (`dxv`), each shader must pass it. Elsewhere this prints SKIPPED.
 #[test]
 fn validator_accepts() {
-    let shaders =
-        [("compute", compute()), ("pixel", pixel()), ("narrow", pixel_with(2)), ("looping", looping()), ("resources", resources())];
+    let shaders = [
+        ("compute", compute()),
+        ("pixel", pixel()),
+        ("narrow", pixel_with(2)),
+        ("looping", looping()),
+        ("resources", resources()),
+        ("mesh-triangles", mesh_triangles()),
+        ("mesh-lines", mesh_lines()),
+        ("mesh-primitives", mesh_primitives()),
+    ];
     for (name, bytes) in shaders {
         match dxv(name, &bytes) {
             None => {
@@ -414,8 +703,16 @@ fn signing_matches_the_validator() {
         eprintln!("SKIPPED: XSEMU_DXV is not set");
         return;
     };
-    let shaders =
-        [("compute", compute()), ("pixel", pixel()), ("narrow", pixel_with(2)), ("looping", looping()), ("resources", resources())];
+    let shaders = [
+        ("compute", compute()),
+        ("pixel", pixel()),
+        ("narrow", pixel_with(2)),
+        ("looping", looping()),
+        ("resources", resources()),
+        ("mesh-triangles", mesh_triangles()),
+        ("mesh-lines", mesh_lines()),
+        ("mesh-primitives", mesh_primitives()),
+    ];
     for (name, bytes) in shaders {
         let theirs = run_dxv(&dxv, &format!("{name}-signed"), &bytes, true)
             .unwrap_or_else(|e| panic!("{name}: {e}"))

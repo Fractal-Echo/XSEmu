@@ -77,6 +77,8 @@ pub fn start(game: &Path, reserved: Reserved, sandbox: &Path, confine: fn(&Path)
     // Absolute first: the title starts in its package folder, which changes the current folder.
     let game = std::path::absolute(game).map_err(|e| format!("{}: {e}", game.display()))?;
     let package = Package::open(&game).map_err(|e| e.to_string())?;
+    let mode = |advanced| if advanced { xsemu_memory::profile::Mode::Advanced } else { xsemu_memory::profile::Mode::Standard };
+    xsemu_memory::profile::set_modes(mode(package.advanced_memory[0]), mode(package.advanced_memory[1]));
     let folder = package.folder.clone();
     let sandbox = std::path::absolute(sandbox).map_err(|e| format!("{}: {e}", sandbox.display()))?;
     files::set_sandbox(&folder, &sandbox)?;

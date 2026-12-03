@@ -332,9 +332,9 @@ QWidget* FirstLaunchPage::buildConsole()
     QVBoxLayout* c = nullptr;
     QWidget* page = stepPage(ConsoleStep, QStringLiteral("Which console should XSEmu Core be?"),
                              QStringLiteral("Games pick their memory budget and resolution from the console model. You can change this later in Settings \u2192 Console."), &c);
-    m_seriesS = new ChoiceCard(QStringLiteral("Series S"), QStringLiteral("8 GB title memory · lower resolution targets"),
+    m_seriesS = new ChoiceCard(QStringLiteral("Series S"), QStringLiteral("Lower resolution targets"),
                                QStringLiteral("Runs on most gaming PCs. XSEmu Core only keeps 1 GB of RAM free while a game runs."), QStringLiteral("Recommended"));
-    auto* seriesX = new ChoiceCard(QStringLiteral("Series X"), QStringLiteral("13.5 GB title memory · higher targets"),
+    auto* seriesX = new ChoiceCard(QStringLiteral("Series X"), QStringLiteral("Higher resolution targets"),
                                    QStringLiteral("Needs much more RAM and VRAM. Pick it only on a 64 GB PC."));
     auto* group = new QButtonGroup(page);
     group->addButton(m_seriesS);
