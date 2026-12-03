@@ -192,7 +192,7 @@ impl Fills {
             }
         }
         self.watched.lock().unwrap_or_else(|e| e.into_inner()).extend(fresh);
-        let counted = Counted { started, textures: due.len() as u64, pages: pages.len() as u64 };
+        let counted = Counted { started, taking: started.elapsed(), textures: due.len() as u64, pages: pages.len() as u64 };
         if host.is_none() && !due.is_empty() {
             *host = Host::new(device).inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: the texture fill queue: {e}")).ok();
         }
@@ -212,6 +212,7 @@ impl Fills {
 /// A submit's fill work, added to `gpu.activity` when it ends, however it ends.
 struct Counted {
     started: std::time::Instant,
+    taking: std::time::Duration,
     textures: u64,
     pages: u64,
 }
@@ -221,6 +222,7 @@ impl Drop for Counted {
         use super::activity::{Count, add};
         add(Count::Filled, self.textures);
         add(Count::FillPages, self.pages);
+        add(Count::FillTakeMs, self.taking.as_millis() as u64);
         add(Count::FillMs, self.started.elapsed().as_millis() as u64);
     }
 }

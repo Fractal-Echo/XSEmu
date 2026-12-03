@@ -32,10 +32,11 @@ pub enum Count {
     DrawDropped,
     Dispatch,
     DispatchDropped,
-    /// Submits that filled placed textures from title memory: the textures, the written pages taken, and the
-    /// milliseconds the submits spent on it.
+    /// Submits that filled placed textures from title memory: the textures, the written pages taken, the
+    /// milliseconds the submits spent taking those pages, and in all.
     Filled,
     FillPages,
+    FillTakeMs,
     FillMs,
 }
 
@@ -56,6 +57,7 @@ const NAMES: [&str; COUNTS] = [
     "dispatches dropped",
     "textures filled",
     "pages refilled",
+    "ms taking written pages",
     "ms filling",
 ];
 /// How often the counters are logged.
@@ -98,6 +100,7 @@ pub fn start() {
     let started = Instant::now();
     let spawned = spawn("gpu.activity", Role::Telemetry, move || {
         let mut before = [0; COUNTS];
+        let (mut faults_before, mut fault_ns_before) = (0, 0);
         loop {
             std::thread::sleep(PERIOD);
             let now = totals();
@@ -105,6 +108,18 @@ pub fn start() {
                 xsemu_telemetry::gpu::queue_loads(Instant::now(), Duration::from_secs(1)).into_iter().map(|q| (q.name, q.load)).collect();
             eprintln!("xsemu-core: gpu activity: {}", line(started.elapsed(), &before, &now, &loads));
             before = now;
+            let w = &xsemu_memory::watch::STATS;
+            let faults = w.faults.load(Ordering::Relaxed);
+            let fault_ns = w.fault_ns.load(Ordering::Relaxed);
+            eprintln!(
+                "xsemu-core: gpu activity: write tracking: {} pages watched, {} armed, {} written; faults {} ({:.0} ms)",
+                w.watched.load(Ordering::Relaxed),
+                w.armed.load(Ordering::Relaxed),
+                w.written.load(Ordering::Relaxed),
+                faults - faults_before,
+                (fault_ns - fault_ns_before) as f64 / 1e6,
+            );
+            (faults_before, fault_ns_before) = (faults, fault_ns);
         }
     });
     if let Err(e) = spawned {
