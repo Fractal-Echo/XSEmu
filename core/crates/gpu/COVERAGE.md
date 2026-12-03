@@ -15,7 +15,7 @@ with `XSEMU_COVERAGE_UNBUILT=1` and `--nocapture` to list the trapped methods by
 |---|---|---|---|
 | `ID3D12Device` | 139 | 89 | 50 |
 | `ID3D12CommandQueue` | 38 | 24 | 14 |
-| `ID3D12GraphicsCommandList` | 150 | 59 | 91 |
+| `ID3D12GraphicsCommandList` | 150 | 61 | 89 |
 | `ID3D12XboxDmaCommandList` | 34 | 24 | 10 |
 | `ID3D12CommandAllocator` | 10 | 9 | 1 |
 | `ID3D12Fence` | 13 | 12 | 1 |

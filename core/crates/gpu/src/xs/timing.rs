@@ -40,6 +40,14 @@ pub struct Timer {
 // SAFETY: D3D12 objects are free-threaded; the timer is used by its queue's submit thread only.
 unsafe impl Send for Timer {}
 
+/// Whether the host times work on copy queues.
+pub fn copy_queue_timestamps(device: &ID3D12Device) -> bool {
+    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+    // SAFETY: a plain feature query into a struct of its size.
+    let ok = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o).cast(), size_of_val(&o) as u32) }.is_ok();
+    ok && o.CopyQueueTimestampQueriesSupported.as_bool()
+}
+
 impl Timer {
     /// None where the host can't time this queue type (copy queues without timestamp support).
     pub fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, kind: Kind, name: &str) -> Option<Timer> {
@@ -48,11 +56,7 @@ impl Timer {
 
     fn make(device: &ID3D12Device, queue: &ID3D12CommandQueue, kind: Kind, name: &str) -> windows::core::Result<Option<Timer>> {
         let heap_type = if kind == Kind::Dma {
-            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
-            // SAFETY: a plain feature query into a struct of its size.
-            let ok =
-                unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o).cast(), size_of_val(&o) as u32) }.is_ok();
-            if !ok || !o.CopyQueueTimestampQueriesSupported.as_bool() {
+            if !copy_queue_timestamps(device) {
                 return Ok(None);
             }
             D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP

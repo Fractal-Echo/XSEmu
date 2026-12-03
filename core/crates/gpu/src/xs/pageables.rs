@@ -69,12 +69,30 @@ pub struct QueryHeap {
 
 impl QueryHeap {
     pub fn new(device: ComPtr<Device>, desc: D3D12_QUERY_HEAP_DESC) -> windows::core::Result<QueryHeap> {
-        let host_desc = D3D12_QUERY_HEAP_DESC { NodeMask: 0, ..desc };
-        let mut host: Option<ID3D12QueryHeap> = None;
+        let host = &device.inner.gpu.device;
+        let Some(kind) = host_heap_type(desc.Type.0) else { return Err(windows::core::HRESULT(E_NOTIMPL).into()) };
+        if kind == D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP && !super::timing::copy_queue_timestamps(host) {
+            return Err(windows::core::Error::new(windows::core::HRESULT(E_NOTIMPL), "this host can't time copy queues"));
+        }
+        let host_desc = D3D12_QUERY_HEAP_DESC { Type: kind, NodeMask: 0, ..desc };
+        let mut made: Option<ID3D12QueryHeap> = None;
         // SAFETY: a valid device and description.
-        unsafe { device.inner.gpu.device.CreateQueryHeap(&host_desc, &mut host)? };
-        let host = host.ok_or_else(|| windows::core::Error::from(windows::core::HRESULT(super::com::E_FAIL)))?;
+        unsafe { host.CreateQueryHeap(&host_desc, &mut made)? };
+        let host = made.ok_or_else(|| windows::core::Error::from(windows::core::HRESULT(super::com::E_FAIL)))?;
         Ok(QueryHeap { host, device })
+    }
+}
+
+/// The host's heap type for a console query heap type. The console's no-sync heaps skip a wait the
+/// host never makes, and its DMA timestamps are the host's copy-queue timestamps, as its DMA lists
+/// are the host's copy lists.
+fn host_heap_type(console: i32) -> Option<D3D12_QUERY_HEAP_TYPE> {
+    match console {
+        0..=3 | 5 => Some(D3D12_QUERY_HEAP_TYPE(console)),
+        7 | 11 => Some(D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP),
+        9 => Some(D3D12_QUERY_HEAP_TYPE_OCCLUSION),
+        10 => Some(D3D12_QUERY_HEAP_TYPE_TIMESTAMP),
+        _ => None,
     }
 }
 

@@ -310,7 +310,7 @@ mod resources {
     use crate::xs::states::STATE_PRESENT;
 
     pub(super) const DIRECT: u32 = 0;
-    const DMA: u32 = 16;
+    pub(super) const DMA: u32 = 16;
 
     pub(super) fn buffer(width: u64) -> D3D12_RESOURCE_DESC {
         D3D12_RESOURCE_DESC {
@@ -2062,7 +2062,7 @@ mod device_family {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
-    use super::resources::{DIRECT, buffer, committed, gpu_address, map, run};
+    use super::resources::{DIRECT, DMA, buffer, committed, gpu_address, map, run};
     use super::*;
     use crate::xs::abi::{IID_COMMAND_SIGNATURE, IID_HEAP, IID_QUERY_HEAP, IID_RESOURCE};
     use crate::xs::com::{DXGI_ERROR_UNSUPPORTED, E_NOTIMPL};
@@ -2281,6 +2281,104 @@ mod device_family {
         // SAFETY: a mapped readback buffer of two values.
         let t = unsafe { std::slice::from_raw_parts(map(&readback).cast::<u64>(), 2) };
         assert!(t[0] != 0 && t[1] >= t[0], "{t:?}");
+    }
+
+    fn query_heap(d: &Unknown, kind: i32, count: u32) -> Unknown {
+        let f: Create3 = call(d.as_raw(), "CreateQueryHeap");
+        let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE(kind), Count: count, NodeMask: 1 };
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateQueryHeap's shape.
+        take(unsafe { f(d.as_raw(), (&raw const desc).cast(), &IID_QUERY_HEAP, &mut out) }, out)
+    }
+
+    type Query = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32);
+    type Resolve = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut c_void, u64);
+
+    /// The console's heap types the host lacks: no-sync timestamps and occlusion on a direct list,
+    /// DMA timestamps (with and without sync) on a DMA list.
+    #[test]
+    fn the_consoles_own_query_heaps_resolve() {
+        let Some(d) = title_device() else { return };
+        let (timestamp, occlusion) = (D3D12_QUERY_TYPE_TIMESTAMP.0 as u32, D3D12_QUERY_TYPE_OCCLUSION.0 as u32);
+        let host = crate::xs::entry::device().unwrap().inner.gpu.device.clone();
+        let dma = crate::xs::timing::copy_queue_timestamps(&host);
+        for (list, kinds) in [(DIRECT, [10, 10]), (DMA, [7, 11])].into_iter().filter(|&(list, _)| list == DIRECT || dma) {
+            let heaps = kinds.map(|k| query_heap(&d, k, 2));
+            let readback = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(32), 0x400);
+            run(&d, list, |l| {
+                let (end, resolve): (Query, Resolve) = (call(l.as_raw(), "EndQuery"), call(l.as_raw(), "ResolveQueryData"));
+                for (i, heap) in heaps.iter().enumerate() {
+                    // SAFETY: the methods' shapes, on our heaps and buffer.
+                    unsafe {
+                        end(l.as_raw(), heap.as_raw(), timestamp, 0);
+                        end(l.as_raw(), heap.as_raw(), timestamp, 1);
+                        resolve(l.as_raw(), heap.as_raw(), timestamp, 0, 2, readback.as_raw(), 16 * i as u64);
+                    }
+                }
+            });
+            // SAFETY: a mapped readback buffer of four values.
+            let t = unsafe { std::slice::from_raw_parts(map(&readback).cast::<u64>(), 4) };
+            assert!(t[0] != 0 && t[1] >= t[0] && t[2] != 0 && t[3] >= t[2], "list {list}: {t:?}");
+        }
+
+        let heap = query_heap(&d, 9, 1);
+        let readback = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(8), 0x400);
+        // SAFETY: a mapped readback buffer, seeded so the resolve shows.
+        unsafe { map(&readback).cast::<u64>().write(u64::MAX) };
+        run(&d, DIRECT, |l| {
+            let (begin, end, resolve): (Query, Query, Resolve) =
+                (call(l.as_raw(), "BeginQuery"), call(l.as_raw(), "EndQuery"), call(l.as_raw(), "ResolveQueryData"));
+            // SAFETY: the methods' shapes, on our heap and buffer.
+            unsafe {
+                begin(l.as_raw(), heap.as_raw(), occlusion, 0);
+                end(l.as_raw(), heap.as_raw(), occlusion, 0);
+                resolve(l.as_raw(), heap.as_raw(), occlusion, 0, 1, readback.as_raw(), 0);
+            }
+        });
+        // SAFETY: a mapped readback buffer.
+        assert_eq!(unsafe { map(&readback).cast::<u64>().read() }, 0, "no draws, no samples");
+
+        let f: Create3 = call(d.as_raw(), "CreateQueryHeap");
+        let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE(8), Count: 1, NodeMask: 1 };
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateQueryHeap's shape, with a type the console doesn't name.
+        assert_eq!(unsafe { f(d.as_raw(), (&raw const desc).cast(), &IID_QUERY_HEAP, &mut out) }, E_NOTIMPL);
+    }
+
+    /// Predication on a zero value skips the copy after it; on a non-zero value the copy runs, and a
+    /// null buffer turns it off.
+    #[test]
+    fn predication_skips_work_while_its_value_is_zero() {
+        let Some(d) = title_device() else { return };
+        let (src, dst) =
+            (committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xac3), committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(384), 0x400));
+        let predicate = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(16), 0xac3);
+        // SAFETY: mapped upload buffers.
+        unsafe {
+            std::ptr::write_bytes(map(&src), 0x3c, 256);
+            std::ptr::copy_nonoverlapping([1u64, 0].as_ptr(), map(&predicate).cast::<u64>(), 2);
+        }
+        run(&d, DIRECT, |l| {
+            let set: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, i32) = call(l.as_raw(), "SetPredication");
+            let perfect: unsafe extern "system" fn(*mut c_void, i32) = call(l.as_raw(), "SetPerfectOcclusionQueriesX");
+            let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) =
+                call(l.as_raw(), "CopyBufferRegion");
+            let equal_zero = D3D12_PREDICATION_OP_EQUAL_ZERO.0;
+            // SAFETY: the methods' shapes, on our buffers.
+            unsafe {
+                perfect(l.as_raw(), 1);
+                set(l.as_raw(), predicate.as_raw(), 8, equal_zero);
+                copy(l.as_raw(), dst.as_raw(), 0, src.as_raw(), 0, 128);
+                set(l.as_raw(), predicate.as_raw(), 0, equal_zero);
+                copy(l.as_raw(), dst.as_raw(), 128, src.as_raw(), 0, 128);
+                set(l.as_raw(), std::ptr::null_mut(), 0, equal_zero);
+                copy(l.as_raw(), dst.as_raw(), 256, src.as_raw(), 0, 128);
+            }
+        });
+        // SAFETY: a mapped readback buffer.
+        let out = unsafe { std::slice::from_raw_parts(map(&dst), 384) };
+        assert!(out[..128].iter().all(|&b| b == 0), "skipped while the value is zero");
+        assert!(out[128..].iter().all(|&b| b == 0x3c), "run while it isn't, and with predication off");
     }
 
     #[test]

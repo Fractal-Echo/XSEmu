@@ -327,9 +327,19 @@ fn query_bytes(kind: u32) -> u64 {
     match kind {
         3 => 88,
         4..=7 => 16,
-        10 => 112,
         _ => 8,
     }
+}
+
+/// The host's query type for a console one: the types the two share (occlusion, binary occlusion,
+/// timestamp, pipeline statistics and the four stream-output streams). The console's predication
+/// status has no host query.
+fn host_query(method: &'static str, kind: u32) -> Option<D3D12_QUERY_TYPE> {
+    if kind <= 7 {
+        return Some(D3D12_QUERY_TYPE(kind as i32));
+    }
+    failures::failed(E_NOTIMPL, method, || format!("query type {kind}"));
+    None
 }
 
 unsafe extern "system" fn copy_texture_region<T: List>(
@@ -456,15 +466,15 @@ fn query_heap<'a>(raw: *mut c_void) -> Option<&'a ID3D12QueryHeap> {
 }
 
 unsafe extern "system" fn begin_query<T: List>(p: *mut Com<T>, heap: *mut c_void, kind: u32, index: u32) {
-    let Some(h) = query_heap(heap) else { return };
+    let (Some(h), Some(kind)) = (query_heap(heap), host_query("ID3D12GraphicsCommandList::BeginQuery", kind)) else { return };
     // SAFETY: a live host query heap.
-    rec(p).record(|l| unsafe { l.BeginQuery(h, D3D12_QUERY_TYPE(kind as i32), index) });
+    rec(p).record(|l| unsafe { l.BeginQuery(h, kind, index) });
 }
 
 unsafe extern "system" fn end_query<T: List>(p: *mut Com<T>, heap: *mut c_void, kind: u32, index: u32) {
-    let Some(h) = query_heap(heap) else { return };
+    let (Some(h), Some(kind)) = (query_heap(heap), host_query("ID3D12GraphicsCommandList::EndQuery", kind)) else { return };
     // SAFETY: a live host query heap.
-    rec(p).record(|l| unsafe { l.EndQuery(h, D3D12_QUERY_TYPE(kind as i32), index) });
+    rec(p).record(|l| unsafe { l.EndQuery(h, kind, index) });
 }
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: the results as 64-bit values into
@@ -479,6 +489,7 @@ unsafe extern "system" fn resolve_query_data<T: List>(
     dst_offset: u64,
 ) {
     let (Some(h), Some(res)) = (query_heap(heap), resource(dst)) else { return };
+    let Some(host) = host_query("ID3D12GraphicsCommandList::ResolveQueryData", kind) else { return };
     let need = u64::from(count) * query_bytes(kind);
     let pieces = res.pieces(dst_offset, need.max(1));
     if pieces.len() > 1 {
@@ -489,8 +500,24 @@ unsafe extern "system" fn resolve_query_data<T: List>(
     }
     let Some(&(d, d_at, _)) = pieces.first() else { return };
     // SAFETY: a live host query heap and buffer.
-    rec(p).record(|l| unsafe { l.ResolveQueryData(h, D3D12_QUERY_TYPE(kind as i32), first, count, d, d_at) });
+    rec(p).record(|l| unsafe { l.ResolveQueryData(h, host, first, count, d, d_at) });
 }
+
+/// `SetPredication(buffer, offset, op)`: draws and dispatches skip while the 64-bit value there is
+/// zero (or not zero); a null buffer turns predication off.
+unsafe extern "system" fn set_predication(p: *mut Com<GraphicsList>, buffer: *mut c_void, offset: u64, op: i32) {
+    if buffer.is_null() {
+        rec(p).record(|l| unsafe { l.SetPredication(None, 0, D3D12_PREDICATION_OP(op)) });
+        return;
+    }
+    let Some(res) = resource(buffer) else { return };
+    let Some(&(b, at, _)) = res.pieces(offset, 8).first() else { return };
+    // SAFETY: a live host buffer.
+    rec(p).record(|l| unsafe { l.SetPredication(b, at, D3D12_PREDICATION_OP(op)) });
+}
+
+/// `SetPerfectOcclusionQueriesX(enable)`: the host's occlusion counts are always exact.
+unsafe extern "system" fn set_perfect_occlusion_queries_x(_: *mut Com<GraphicsList>, _: i32) {}
 
 fn queries<T: List>() -> [(&'static str, usize); 3] {
     [
@@ -512,6 +539,8 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("CopyResourceX", copy_resource_x as *const () as usize),
         ("SyncTopOfPipeX", sync_x as *const () as usize),
         ("SyncBottomOfPipeX", sync_x as *const () as usize),
+        ("SetPredication", set_predication as *const () as usize),
+        ("SetPerfectOcclusionQueriesX", set_perfect_occlusion_queries_x as *const () as usize),
     ]
     .into_iter()
     .chain(queries::<GraphicsList>())
