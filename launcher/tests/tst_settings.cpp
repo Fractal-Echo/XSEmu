@@ -335,7 +335,9 @@ void TestSettings::consoleReachesTheCoreSettingsFile()
     QVERIFY(LaunchConfig::prepareCoreSettings(s, id, pinned));
     QCOMPARE(cfg.value(key).toString(), QStringLiteral("series_x"));
 
-    // F3 picks Series X: the game's Console choice follows, and the next launch keeps it
+    // F3 picks Series X on a Series S game whose Settings default is S too: the game's Console choice
+    // follows, and the next launch keeps it
+    s.setDefaultDeviceType(QStringLiteral("lockhart"));
     LaunchConfig::followCoreSetting(s, id, key, QStringLiteral("series_x"));
     QCOMPARE(s.gameOverrides(id).value(QStringLiteral("device_type")).toString(), QStringLiteral("anaconda"));
     QVERIFY(cfg.set(key, QStringLiteral("series_x")));
@@ -343,6 +345,7 @@ void TestSettings::consoleReachesTheCoreSettingsFile()
     QCOMPARE(cfg.value(key).toString(), QStringLiteral("series_x"));
 
     // a value that already matches the choice leaves a game on Default; other ids and unknown values change nothing
+    s.setDefaultDeviceType(QStringLiteral("anaconda"));
     s.clearGameOverride(id, QStringLiteral("device_type"));
     LaunchConfig::followCoreSetting(s, id, key, QStringLiteral("series_x"));
     QVERIFY(!s.gameOverrides(id).contains(QStringLiteral("device_type")));
