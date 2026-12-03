@@ -25,33 +25,45 @@ impl Grab {
     }
 
     /// The name of the grab due `elapsed` into the run, if one is: the last `--grab-at` time it
-    /// reached; times it passed between two calls are skipped.
-    pub fn due(&mut self, elapsed: Duration) -> Option<String> {
-        let reached = self.at[self.next..].iter().take_while(|t| **t <= elapsed).count();
+    /// reached and not yet [`Grab::taken`]; earlier ones it passed are skipped.
+    pub fn due(&self, elapsed: Duration) -> Option<String> {
+        let reached = self.reached(elapsed);
         if reached == 0 {
             return None;
         }
-        self.next += reached;
-        let t = self.at[self.next - 1];
+        let t = self.at[self.next + reached - 1];
         Some(match t.subsec_millis() {
             0 => format!("at-{:04}s", t.as_secs()),
             ms => format!("at-{:04}.{ms:03}s", t.as_secs()),
         })
     }
 
-    /// Writes `<dir>/<name>.png` and returns its path.
+    /// Marks every time reached by `elapsed` taken.
+    pub fn taken(&mut self, elapsed: Duration) {
+        self.next += self.reached(elapsed);
+    }
+
+    fn reached(&self, elapsed: Duration) -> usize {
+        self.at[self.next..].iter().take_while(|t| **t <= elapsed).count()
+    }
+
+    /// Writes `<dir>/<name>.png` (through a temporary file, so a crash mid-write leaves no partial
+    /// picture) and returns its path.
     pub fn write(&self, name: &str, width: u32, height: u32, rgba: &[u8]) -> std::io::Result<PathBuf> {
         let _scope = owner_scope(Owner::Telemetry);
         let png = png(width, height, rgba).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a whole picture"))?;
         std::fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(format!("{name}.png"));
-        std::fs::write(&path, png)?;
+        let partial = self.dir.join(format!("{name}.png.partial"));
+        std::fs::write(&partial, png)?;
+        std::fs::rename(&partial, &path)?;
         Ok(path)
     }
 }
 
 /// An 8-bit RGB PNG of RGBA rows (alpha dropped: the swap chain ignores it), each row filtered
-/// with Sub; none when `rgba` isn't `width` × `height` pixels.
+/// with Sub and deflated at the fastest level, so a 4K grab at a crash takes well under its wait;
+/// none when `rgba` isn't `width` × `height` pixels.
 pub fn png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     let row = width as usize * 4;
     if width == 0 || height == 0 || rgba.len() != row * height as usize {
@@ -72,7 +84,7 @@ pub fn png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     header.extend(height.to_be_bytes());
     header.extend([8, 2, 0, 0, 0]);
     chunk(&mut out, b"IHDR", &header);
-    chunk(&mut out, b"IDAT", &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6));
+    chunk(&mut out, b"IDAT", &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1));
     chunk(&mut out, b"IEND", &[]);
     Some(out)
 }
@@ -92,7 +104,8 @@ fn crc32(bytes: &[u8]) -> u32 {
 
 const IDLE: u8 = 0;
 const WANTED: u8 = 1;
-const SERVED: u8 = 2;
+const BUSY: u8 = 2;
+const SERVED: u8 = 3;
 static CRASH: AtomicU8 = AtomicU8::new(IDLE);
 static ON: AtomicU8 = AtomicU8::new(0);
 
@@ -106,9 +119,14 @@ pub fn serve_crashes() {
     ON.store(1, Ordering::SeqCst);
 }
 
-/// Whether a crash asked for a grab the present thread hasn't written yet.
+/// Called on the present thread when its loop has ended: a crash from then on doesn't wait.
+pub fn stop_serving() {
+    ON.store(0, Ordering::SeqCst);
+}
+
+/// Whether a crash asked for a grab; it is the present thread's to write from then on.
 pub fn crash_wanted() -> bool {
-    CRASH.load(Ordering::SeqCst) == WANTED
+    CRASH.compare_exchange(WANTED, BUSY, Ordering::SeqCst, Ordering::SeqCst).is_ok()
 }
 
 /// Tells the crashing thread the grab is written, or couldn't be.
@@ -116,19 +134,26 @@ pub fn crash_served() {
     CRASH.store(SERVED, Ordering::SeqCst);
 }
 
-/// From the crash handler: asks the present thread for a grab and waits up to `limit` for it.
-/// Returns at once when grabs are off or the present thread is the one that crashed.
-pub fn at_crash(limit: Duration) -> bool {
+/// From the crash handler: asks the present thread for a grab, waits up to `pickup` for it to
+/// start and then up to `write` for it to be written. Returns at once when grabs are off or the
+/// present thread is the one that crashed.
+pub fn at_crash(pickup: Duration, write: Duration) -> bool {
     if ON.load(Ordering::SeqCst) == 0 || PRESENT.try_with(|p| p.get()).unwrap_or(true) {
         return false;
     }
     if CRASH.compare_exchange(IDLE, WANTED, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return false;
     }
-    let end = Instant::now() + limit;
+    let mut end = Instant::now() + pickup;
+    let mut picked = false;
     while Instant::now() < end {
-        if CRASH.load(Ordering::SeqCst) == SERVED {
-            return true;
+        match CRASH.load(Ordering::SeqCst) {
+            SERVED => return true,
+            BUSY if !picked => {
+                picked = true;
+                end = Instant::now() + write;
+            }
+            _ => {}
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -197,14 +222,19 @@ mod tests {
     #[test]
     fn grabs_come_at_their_times_once() {
         let mut g = Grab::new(PathBuf::from("g"), vec![Duration::from_secs(30), Duration::from_secs(5), Duration::from_secs(10)]);
-        assert_eq!(g.due(Duration::from_secs(4)), None);
-        assert_eq!(g.due(Duration::from_secs(5)).as_deref(), Some("at-0005s"));
-        assert_eq!(g.due(Duration::from_secs(6)), None);
-        assert_eq!(g.due(Duration::from_secs(40)).as_deref(), Some("at-0030s"));
-        assert_eq!(g.due(Duration::from_secs(400)), None);
-        let mut g = Grab::new(PathBuf::from("g"), vec![Duration::from_millis(200), Duration::from_millis(800)]);
+        let mut take = |s: u64| {
+            let name = g.due(Duration::from_secs(s));
+            g.taken(Duration::from_secs(s));
+            name
+        };
+        assert_eq!(take(4), None);
+        assert_eq!(take(5).as_deref(), Some("at-0005s"));
+        assert_eq!(take(6), None);
+        assert_eq!(take(40).as_deref(), Some("at-0030s"));
+        assert_eq!(take(400), None);
+        let g = Grab::new(PathBuf::from("g"), vec![Duration::from_millis(200), Duration::from_millis(800)]);
         assert_eq!(g.due(Duration::from_millis(300)).as_deref(), Some("at-0000.200s"));
-        assert_eq!(g.due(Duration::from_secs(1)).as_deref(), Some("at-0000.800s"));
+        assert_eq!(g.due(Duration::from_secs(1)).as_deref(), Some("at-0000.800s"), "a grab not taken stays due");
     }
 
     #[test]
@@ -220,15 +250,22 @@ mod tests {
 
     #[test]
     fn a_crash_waits_for_the_present_thread() {
-        assert!(!at_crash(Duration::from_millis(10)));
+        let ms = Duration::from_millis;
+        assert!(!at_crash(ms(10), ms(10)));
         serve_crashes();
-        assert!(!at_crash(Duration::from_millis(10)), "the present thread never waits on itself");
-        let other = xsemu_telemetry::thread::spawn("test-crash", xsemu_telemetry::thread::Role::Title, || at_crash(Duration::from_secs(5)))
+        assert!(!at_crash(ms(10), ms(10)), "the present thread never waits on itself");
+        let other = xsemu_telemetry::thread::spawn("test-crash", xsemu_telemetry::thread::Role::Title, move || at_crash(ms(300), ms(5000)))
             .unwrap();
         while !crash_wanted() {
             std::thread::yield_now();
         }
+        std::thread::sleep(ms(600));
         crash_served();
-        assert!(other.join().unwrap());
+        assert!(other.join().unwrap(), "once picked up, the write gets its own wait");
+        stop_serving();
+        let late = xsemu_telemetry::thread::spawn("test-late", xsemu_telemetry::thread::Role::Title, move || at_crash(ms(5000), ms(5000)));
+        let started = Instant::now();
+        assert!(!late.unwrap().join().unwrap());
+        assert!(started.elapsed() < ms(1000), "no wait once the loop has ended");
     }
 }

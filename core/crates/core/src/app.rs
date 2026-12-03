@@ -340,10 +340,12 @@ fn main_loop(
             }
         }
         presenter.end_frame(frame, vsync)?;
+        let elapsed = started.elapsed();
         if let Some(g) = &mut grab
-            && let Some(name) = g.due(started.elapsed())
+            && let Some(name) = g.due(elapsed)
+            && take(g, &presenter, &name)
         {
-            take(g, &presenter, &name);
+            g.taken(elapsed);
         }
         if let (Some(token), Some(s)) = (shown, &mut screen) {
             s.shown(token, &presenter);
@@ -383,9 +385,12 @@ fn main_loop(
             }));
         }
     };
+    grab::stop_serving();
     if let Some(g) = &grab {
-        presenter.idle()?;
-        take(g, &presenter, "stop");
+        match presenter.idle() {
+            Ok(()) => _ = take(g, &presenter, "stop"),
+            Err(e) => eprintln!("xsemu-core: grab stop: {e}"),
+        }
     }
     Ok(ended)
 }
@@ -400,17 +405,19 @@ fn sandbox(opts: &RunOptions) -> windows::core::Result<std::path::PathBuf> {
     }
 }
 
-/// Writes the newest frame the GPU has finished as `<name>.png` in the grab folder.
-fn take(grab: &Grab, presenter: &Presenter, name: &str) {
+/// Writes the newest frame the GPU has finished as `<name>.png` in the grab folder; false when
+/// none has finished or the write failed.
+fn take(grab: &Grab, presenter: &Presenter, name: &str) -> bool {
     let _scope = xsemu_telemetry::alloc::owner_scope(xsemu_telemetry::Owner::Telemetry);
     let written = match presenter.last_kept() {
         Some(p) => grab.write(name, p.width, p.height, &p.rgba).map(|_| ()),
         None => Err(std::io::Error::other("no frame has finished yet")),
     };
-    match written {
+    match &written {
         Ok(()) => eprintln!("xsemu-core: grab {name}.png"),
         Err(e) => eprintln!("xsemu-core: grab {name}: {e}"),
     }
+    written.is_ok()
 }
 
 /// Sleeps until `interval` after `start`, spinning the last millisecond for accuracy.
@@ -501,7 +508,7 @@ fn pace(start: Instant, interval: Duration) {
 /// `kernel.traps = log` counted.
 /// At a crash: a grab of the last frame when grabs are on, then the stop's notes.
 fn crash_notes() {
-    grab::at_crash(Duration::from_secs(2));
+    grab::at_crash(Duration::from_secs(2), Duration::from_secs(10));
     stop_notes();
 }
 
