@@ -2381,6 +2381,34 @@ mod device_family {
         assert!(out[128..].iter().all(|&b| b == 0x3c), "run while it isn't, and with predication off");
     }
 
+    /// A list executed while open goes on in a new host list, which keeps the predicate set.
+    #[test]
+    fn predication_holds_across_an_open_list_executed() {
+        let Some(d) = title_device() else { return };
+        let (src, dst) =
+            (committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xac3), committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400));
+        let predicate = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(8), 0xac3);
+        // SAFETY: mapped upload buffers.
+        unsafe {
+            std::ptr::write_bytes(map(&src), 0x3c, 256);
+            map(&predicate).cast::<u64>().write(0);
+        }
+        let (q, a, f) = (queue(&d, DIRECT), allocator(&d, DIRECT), fence(&d));
+        let l = list(&d, DIRECT, &a);
+        let set: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, i32) = call(l.as_raw(), "SetPredication");
+        let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) = call(l.as_raw(), "CopyBufferRegion");
+        // SAFETY: the methods' shapes, on our buffers.
+        unsafe { set(l.as_raw(), predicate.as_raw(), 0, D3D12_PREDICATION_OP_EQUAL_ZERO.0) };
+        execute(&q, &[&l]);
+        // SAFETY: as above.
+        unsafe { copy(l.as_raw(), dst.as_raw(), 0, src.as_raw(), 0, 256) };
+        assert_eq!(close(&l), S_OK);
+        signal(&q, &f, 1);
+        wait_cpu(&f, 1);
+        // SAFETY: a mapped readback buffer.
+        assert!(unsafe { std::slice::from_raw_parts(map(&dst), 256) }.iter().all(|&b| b == 0), "the copy after the execute is skipped");
+    }
+
     #[test]
     fn sync_points_record_and_the_list_runs() {
         let Some(d) = title_device() else { return };

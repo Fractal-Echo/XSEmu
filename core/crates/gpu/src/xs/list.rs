@@ -10,7 +10,9 @@ use std::ffi::c_void;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_PREDICATION_OP, D3D12_PREDICATION_OP_EQUAL_ZERO, ID3D12GraphicsCommandList, ID3D12Resource,
+};
 
 use super::abi::{Edition, Iface};
 use super::allocator::{Allocator, Kind, Segment};
@@ -48,6 +50,8 @@ struct Recording {
     draw: DrawState,
     /// Transitions of textures filled from title memory, applied to their states at each submit.
     transitions: Vec<Transition>,
+    /// The predicate set (`SetPredication`), carried to each segment after the first.
+    predication: Option<(ID3D12Resource, u64, D3D12_PREDICATION_OP)>,
 }
 
 pub struct Recorder {
@@ -110,9 +114,29 @@ impl Recorder {
     fn cut(r: &mut Recording, device: &ComPtr<Device>, kind: Kind) -> windows::core::Result<Option<Segment>> {
         let (Some(mut segment), Some(allocator)) = (r.current.take(), r.allocator.as_ref()) else { return Ok(None) };
         segment.close()?;
-        r.current = Some(Segment::open(device, kind, &allocator.inner.host)?);
+        let next = Segment::open(device, kind, &allocator.inner.host)?;
+        if let Some((buffer, offset, op)) = &r.predication {
+            // SAFETY: a recording host list and a live buffer.
+            unsafe { next.list().SetPredication(buffer, *offset, *op) };
+        }
+        r.current = Some(next);
         r.draw.applied = false;
         Ok(Some(segment))
+    }
+
+    /// `SetPredication` on a list that's recording: on the segment being recorded and every one
+    /// after it.
+    pub fn set_predication(&self, predicate: Option<(ID3D12Resource, u64, D3D12_PREDICATION_OP)>) {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut r = self.lock();
+        let Some(segment) = r.current.as_ref() else { return };
+        match &predicate {
+            // SAFETY: a recording host list and a live buffer.
+            Some((buffer, offset, op)) => unsafe { segment.list().SetPredication(buffer, *offset, *op) },
+            // SAFETY: a recording host list.
+            None => unsafe { segment.list().SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) },
+        }
+        r.predication = predicate;
     }
 
     /// What a queue's `ExecuteCommandLists` runs for this list.

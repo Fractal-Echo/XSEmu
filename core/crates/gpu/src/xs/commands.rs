@@ -507,13 +507,12 @@ unsafe extern "system" fn resolve_query_data<T: List>(
 /// zero (or not zero); a null buffer turns predication off.
 unsafe extern "system" fn set_predication(p: *mut Com<GraphicsList>, buffer: *mut c_void, offset: u64, op: i32) {
     if buffer.is_null() {
-        rec(p).record(|l| unsafe { l.SetPredication(None, 0, D3D12_PREDICATION_OP(op)) });
+        rec(p).set_predication(None);
         return;
     }
     let Some(res) = resource(buffer) else { return };
     let Some(&(b, at, _)) = res.pieces(offset, 8).first() else { return };
-    // SAFETY: a live host buffer.
-    rec(p).record(|l| unsafe { l.SetPredication(b, at, D3D12_PREDICATION_OP(op)) });
+    rec(p).set_predication(Some((b.clone(), at, D3D12_PREDICATION_OP(op))));
 }
 
 /// `SetPerfectOcclusionQueriesX(enable)`: the host's occlusion counts are always exact.
