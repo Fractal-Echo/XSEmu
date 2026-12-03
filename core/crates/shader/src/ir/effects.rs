@@ -269,7 +269,7 @@ pub fn effects(inst: &Inst, wave: Wave) -> Effects {
         }
         Fields::Mimg(m) => {
             e.sgprs(m.srsrc, if m.r128 || name.contains("bvh") { 4 } else { 8 }, false);
-            if name.contains("sample") || name.contains("gather") {
+            if reads_sampler(op) {
                 e.sgprs(m.ssamp, 4, false);
             }
             let addrs = address_count(op, m.dim, m.a16);
@@ -556,6 +556,19 @@ fn ds(e: &mut Effects, op: Op, d: &crate::isa::Ds, wave: Wave) {
         }
         e.vgprs(d.vdst, if two { 2 * n } else { n }, true);
     }
+}
+
+/// Whether an image operation reads an S# at `ssamp`: the samples, the gathers and the LOD query.
+pub fn reads_sampler(op: Op) -> bool {
+    let name = op.name();
+    name.contains("sample") || name.contains("gather") || name == "image_get_lod"
+}
+
+/// Whether an indexed operation writes by its index (any register of its destination's file), not only its named
+/// destination: the `movreld`, `movrelsd` and `swaprel` forms.
+pub fn writes_indexed(op: Op) -> bool {
+    use Op::*;
+    matches!(op, SMovreldB32 | SMovreldB64 | SMovrelsd2B32 | VMovreldB32 | VMovrelsdB32 | VMovrelsd2B32 | VSwaprelB32)
 }
 
 /// Address VGPRs an image operation reads, in the hardware's order: offset, bias, depth compare value, derivatives,

@@ -9,7 +9,7 @@ use std::io::{self, Read};
 use crate::container::{Dxbc, Shader, StageIo, Wave};
 use crate::ir::halves::{self, cross_half};
 use crate::ir::{Program, effects::effects};
-use crate::isa::{DecodeError, Decoder, Op};
+use crate::isa::{DecodeError, Decoder, Fields, Op};
 
 #[derive(Clone, Debug, Default)]
 pub struct Census {
@@ -53,6 +53,9 @@ pub struct Census {
     /// readfirstlane"), and by stage and each such operation alone.
     pub cross_half: BTreeMap<String, u64>,
     pub cross_kinds: BTreeMap<String, u64>,
+    /// Descriptor operands by kind and where they came from ("image T#: s_load from a table, high half a constant"), in
+    /// instructions.
+    pub descriptors: BTreeMap<String, u64>,
     seen: HashSet<u64>,
 }
 
@@ -142,6 +145,7 @@ impl Census {
             match Program::build(&n.code, n.stage, n.wave) {
                 Ok(p) => {
                     self.in_blocks += 1;
+                    self.descriptors(&p, n);
                     self.with_loops += u64::from(!p.loops().is_empty());
                     self.indexed += u64::from(p.instructions().any(|i| effects(i, n.wave).indexed));
                     if n.wave == Wave::W64 {
@@ -166,6 +170,30 @@ impl Census {
 }
 
 impl Census {
+    /// Where each image, sampler and buffer descriptor operand comes from.
+    fn descriptors(&mut self, p: &Program, n: &crate::container::native::NativeProgram) {
+        use crate::translate::descriptors::trace;
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                let mut add = |kind: &str, first: u8, dwords: u8| {
+                    let shape = trace(p, n, b as u32, i, first, dwords).shape();
+                    *self.descriptors.entry(format!("{kind}: {shape}")).or_default() += 1;
+                };
+                match &inst.fields {
+                    Fields::Mimg(m) => {
+                        add("image T#", m.srsrc, if m.r128 { 4 } else { 8 });
+                        if crate::ir::effects::reads_sampler(inst.op) {
+                            add("sampler S#", m.ssamp, 4);
+                        }
+                    }
+                    Fields::Buf(buf) => add("buffer V#", buf.srsrc, 4),
+                    Fields::Smem(s) if inst.op.name().starts_with("s_buffer_") => add("scalar buffer V#", s.sbase, 4),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn decode(&mut self, code: &[u32]) {
         let mut ops: BTreeMap<&'static str, u64> = BTreeMap::new();
         let mut bad: BTreeMap<String, u64> = BTreeMap::new();
@@ -305,6 +333,7 @@ impl fmt::Display for Census {
             writeln!(out, "  {k}: {n}")?;
         }
         line(&mut out, "  each alone", self.cross_kinds.iter().map(|(k, n)| (k.clone(), *n)).collect())?;
+        line(&mut out, "descriptor operands by origin", self.descriptors.iter().map(|(k, n)| (k.clone(), *n)).collect())?;
         let mut bad: Vec<_> = self.undecoded.iter().collect();
         bad.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         for (k, (n, p)) in bad {
@@ -374,6 +403,16 @@ mod tests {
         );
         assert!(text.contains("  s_endpgm 1 1 translated"), "{text}");
         assert!(text.starts_with("containers 3 (1 duplicates), parsed 3, failed 0"), "{text}");
+    }
+
+    #[test]
+    fn a_lod_query_counts_its_sampler() {
+        let mut a = crate::testing::Asm::new();
+        a.image("image_get_lod", 0, 2, 8, 16, 3, 1);
+        let mut census = Census::default();
+        census.scan(&native_container(&a.finish()));
+        let count = |kind: &str| census.descriptors.iter().filter(|(k, _)| k.starts_with(kind)).map(|(_, n)| n).sum::<u64>();
+        assert_eq!((count("image T#"), count("sampler S#")), (1, 1), "{:?}", census.descriptors);
     }
 
     #[test]

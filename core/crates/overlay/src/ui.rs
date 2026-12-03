@@ -6,8 +6,8 @@ use xsemu_telemetry::Domain;
 use xsemu_telemetry::sampler::Snapshot;
 use xsemu_telemetry::verdict::Kind as Verdict;
 
-use crate::FrameInfo;
 use crate::graph::{self, Band};
+use crate::{FrameInfo, TitleSection};
 
 const GREEN: Color32 = Color32::from_rgb(0x4c, 0xc2, 0x6a);
 const AMBER: Color32 = Color32::from_rgb(0xe8, 0xb3, 0x39);
@@ -34,6 +34,9 @@ pub fn panels(ctx: &egui::Context, store: &Store, s: &Snapshot, info: &FrameInfo
             egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                 verdict(ui, s);
                 ui.separator();
+                if !info.title.is_empty() {
+                    egui::CollapsingHeader::new("Title").default_open(true).show(ui, |ui| title(ui, &info.title));
+                }
                 frame_graph(ui, s, info);
                 section(ui, "CPU", cpu_summary(s), |ui| cpu(ui, s));
                 section(ui, "GPU", gpu_summary(s), |ui| gpu(ui, s, info));
@@ -260,6 +263,29 @@ fn gpu(ui: &mut Ui, s: &Snapshot, info: &FrameInfo) {
         ))
         .weak(),
     );
+}
+
+/// Each subsystem's rows, a section that has an alert in amber.
+fn title(ui: &mut Ui, sections: &[TitleSection]) {
+    for (i, part) in sections.iter().enumerate() {
+        let alert = part.rows.iter().any(|r| r.alert);
+        let name = RichText::new(&part.name).strong().color(if alert { AMBER } else { Color32::from_gray(220) });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(name);
+            ui.label(RichText::new(&part.summary).weak());
+        });
+        egui::Grid::new(("title", i)).num_columns(2).striped(true).show(ui, |ui| {
+            for row in &part.rows {
+                ui.label(RichText::new(&row.label).color(Color32::from_gray(170)));
+                if row.alert {
+                    ui.colored_label(RED, &row.value);
+                } else {
+                    ui.label(&row.value);
+                }
+                ui.end_row();
+            }
+        });
+    }
 }
 
 fn memory(ui: &mut Ui, s: &Snapshot) {
