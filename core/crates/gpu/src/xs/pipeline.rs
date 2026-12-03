@@ -36,6 +36,8 @@ pub struct PipelineState {
     /// Where the program takes its root parameters, for the binder.
     pub layout: Vec<RootParam>,
     pub threads: [u32; 3],
+    /// The program's code where it reads it; its address goes in `b0`.
+    pub code: super::code::Code,
     /// The title's root signature, kept as the pipeline's identity; `None` when it gave none.
     _root_signature: Option<ComPtr<RootSignature>>,
     device: ComPtr<Device>,
@@ -188,8 +190,22 @@ unsafe fn create(
             return e.code().0;
         }
     };
-    let pipeline =
-        PipelineState { packet: [0; 8], host, layout: program.layout, threads: program.threads, _root_signature: root_signature, device };
+    let code = match device.inner.code.place(&device.inner.gpu.device, &device.inner.bindless, &program.code) {
+        Ok(c) => c,
+        Err(e) => {
+            *why = "no memory the GPU reads for the program's code".into();
+            return e.code().0;
+        }
+    };
+    let pipeline = PipelineState {
+        packet: [0; 8],
+        host,
+        layout: program.layout,
+        threads: program.threads,
+        code,
+        _root_signature: root_signature,
+        device,
+    };
     // SAFETY: the caller's contract.
     unsafe { hand_out(pipeline, iid, out) }
 }

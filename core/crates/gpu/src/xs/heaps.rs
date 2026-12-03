@@ -43,13 +43,13 @@ const VIEW_BYTES: u64 = 1 << 32;
 const PAGE: u64 = 1 << 16;
 
 /// An upload buffer mapped for its lifetime.
-struct Upload {
-    buffer: ID3D12Resource,
-    at: *mut u8,
+pub(super) struct Upload {
+    pub(super) buffer: ID3D12Resource,
+    pub(super) at: *mut u8,
 }
 
 impl Upload {
-    fn new(device: &ID3D12Device, bytes: u64) -> windows::core::Result<Upload> {
+    pub(super) fn new(device: &ID3D12Device, bytes: u64) -> windows::core::Result<Upload> {
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
         let desc = buffer_desc(bytes, D3D12_RESOURCE_FLAG_NONE);
         let mut r: Option<ID3D12Resource> = None;

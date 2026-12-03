@@ -1528,6 +1528,27 @@ mod bindless {
         assert_ne!(b.remap_entry(b.resolve_sampler(start + 5 * 16)), NONE);
     }
 
+    /// Program code copied for translated programs to read is in the directory, read-only, at a 256-byte aligned address,
+    /// and its span is used again once the copy is dropped.
+    #[test]
+    fn program_code_is_in_the_directory_while_its_copy_lives() {
+        let Some(d) = crate::xs::entry::tests::private_device() else { return };
+        // SAFETY: the title's device is ours.
+        let device = unsafe { downcast::<Device>(d.as_raw()) }.unwrap();
+        let b = &device.inner.bindless;
+        let code: Vec<u32> = (0..100).collect();
+        let first = device.inner.code.place(&device.inner.gpu.device, b, &code).unwrap();
+        let second = device.inner.code.place(&device.inner.gpu.device, b, &code).unwrap();
+        assert!(first.address().is_multiple_of(256) && second.address().is_multiple_of(256));
+        assert!(second.address() >= first.address() + 400, "copies don't overlap");
+        let entry = b.lookup(first.address());
+        assert_ne!(entry.srv, NONE);
+        assert_eq!(entry.uav, NONE, "code is read-only to shaders");
+        let at = first.address();
+        drop(first);
+        assert_eq!(device.inner.code.place(&device.inner.gpu.device, b, &code[..10]).unwrap().address(), at, "its span is free again");
+    }
+
     /// A console heap bigger than the host heap is made, and only the slots that hold a view take
     /// a host pair, named by their resource remap entry; a slot that goes null gives its pair back.
     #[test]

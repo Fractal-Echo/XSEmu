@@ -22,6 +22,8 @@ pub struct Program {
     pub layout: Vec<RootParam>,
     /// The thread-group size.
     pub threads: [u32; 3],
+    /// The program's GFX10 code as stored, which it may read (`s_getpc_b64`).
+    pub code: Vec<u32>,
 }
 
 /// Why a pipeline wasn't made: the result its creation returns and the reason it logs.
@@ -58,7 +60,7 @@ pub fn prepare(container: &[u8]) -> Result<Program, Refused> {
     };
     let mut dxil = translated.container;
     sign(&mut dxil);
-    Ok(Program { dxil, layout: native.layout, threads: io.threads })
+    Ok(Program { dxil, layout: native.layout, threads: io.threads, code: native.code })
 }
 
 /// What a compute pipeline-state stream holds: the console root signature's pointer (0 for none) and the compute
