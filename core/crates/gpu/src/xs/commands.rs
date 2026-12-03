@@ -110,6 +110,17 @@ impl Barrier {
     }
 }
 
+/// How console states map to `r`'s host states: [`states::host_buffer_state`] for a buffer shaders write,
+/// [`states::host_state_without_uav`] for a resource the host made without unordered access, else
+/// [`states::host_state`].
+fn host_states(r: Option<&Resource>) -> fn(u32) -> u32 {
+    match r {
+        Some(r) if r.shader_writable() => states::host_buffer_state,
+        Some(r) if !r.takes_uav() => states::host_state_without_uav,
+        _ => states::host_state,
+    }
+}
+
 pub(super) fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_BARRIER> {
     let _scope = owner_scope(Owner::TitleGraphics);
     if list.is_null() {
@@ -125,8 +136,9 @@ pub(super) fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_B
                 if let Some(r) = resource(b.a) {
                     r.states.set(b.subresource(), b.after());
                 }
-                let writable = resource(b.a).is_some_and(Resource::shader_writable);
-                let map = if writable { states::host_buffer_state } else { states::host_state };
+                let r = resource(b.a);
+                let writable = r.is_some_and(Resource::shader_writable);
+                let map = host_states(r);
                 let (before, after) = (map(b.before()), map(b.after()));
                 if writable && states::shared_with_fixed_function(b.after()) {
                     failures::failed(
@@ -171,6 +183,8 @@ pub(super) fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_B
                     pResourceAfter: host(b.b as *mut c_void).map(borrow).unwrap_or_default(),
                 }),
             },
+            // A resource the host made without unordered access has no unordered accesses to order.
+            D3D12_RESOURCE_BARRIER_TYPE_UAV if resource(b.a).is_some_and(|r| !r.takes_uav()) => continue,
             D3D12_RESOURCE_BARRIER_TYPE_UAV if hosts(b.a).len() > 1 => {
                 for r in hosts(b.a) {
                     let anon = D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrow(r) }) };
@@ -202,7 +216,7 @@ pub(super) fn filled_transitions(count: u32, list: *const Barrier) -> Vec<Transi
     });
     ends.filter_map(|b| {
         let r = resource(b.a).filter(|r| r.fill.is_some())?;
-        let after = D3D12_RESOURCE_STATES(states::host_state(b.after()) as i32);
+        let after = D3D12_RESOURCE_STATES(host_states(Some(r))(b.after()) as i32);
         Some(Transition { raw: b.a as u64, serial: r.serial, subresource: b.subresource(), after })
     })
     .collect()

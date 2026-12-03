@@ -1182,6 +1182,7 @@ impl State {
                     let value = |x: Option<u32>, y: Option<u32>| -> u32 {
                         let texel = match (x, y) {
                             (Some(x), Some(y)) => texel(memory, x, y, layer_at.unwrap_or(0)),
+                            _ if number.ends_with("int") => border.map(|b| b as u32),
                             _ => border.map(f32::to_bits),
                         };
                         match dst_sel[channel] {

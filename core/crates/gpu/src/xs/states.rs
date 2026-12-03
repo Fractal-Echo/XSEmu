@@ -36,11 +36,22 @@ pub fn host_buffer_state(console: u32) -> u32 {
 }
 
 /// The host state a resource is made in from the console's: [`host_buffer_state`] for a buffer
-/// that takes unordered access, [`host_state`] otherwise.
+/// that takes unordered access, [`host_state`] for any other resource that does, and
+/// [`host_state_without_uav`] for one that doesn't.
 #[cfg(windows)]
 pub fn initial_state(console: u32, buffer: bool, host: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u32 {
     let uav = host.Flags.contains(windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    if buffer && uav { host_buffer_state(console) } else { host_state(console) }
+    match (buffer, uav) {
+        (true, true) => host_buffer_state(console),
+        (false, true) => host_state(console),
+        _ => host_state_without_uav(console),
+    }
+}
+
+/// [`host_state`] for a resource the host made without unordered access (a depth target shaders also write,
+/// [`host_resource_flags`]): it can't be in `UNORDERED_ACCESS`, so that state is dropped.
+pub fn host_state_without_uav(console: u32) -> u32 {
+    host_state(console) & !UNORDERED_ACCESS
 }
 
 /// Whether a writable buffer's console state names shader access and a fixed-function use at once,
@@ -59,10 +70,20 @@ pub fn host_barrier_flags(console: u32) -> u32 {
 
 /// Resource flags both have keep their bits (render target, depth, UAV, deny shader resource,
 /// cross-adapter, simultaneous access); the console's acceleration-structure bit (0x80) is the
-/// host's 0x100; the rest (compression and buffer-use hints) are the console's own.
+/// host's 0x100; the rest (compression and buffer-use hints) are the console's own. A depth target
+/// shaders also write ([`depth_written_by_shaders`]) keeps depth and loses unordered access, which the host
+/// can't give a depth target: its write views are null.
 pub fn host_resource_flags(console: u32) -> u32 {
-    let common = console & 0x3f;
+    let mut common = console & 0x3f;
+    if depth_written_by_shaders(console) {
+        common &= !FLAG_UNORDERED_ACCESS;
+    }
     if console & 0x80 != 0 { common | 0x100 } else { common }
+}
+
+/// Whether console resource flags ask for a depth target that shaders also write through UAVs.
+pub fn depth_written_by_shaders(console: u32) -> bool {
+    console & (FLAG_DEPTH_STENCIL | FLAG_UNORDERED_ACCESS) == FLAG_DEPTH_STENCIL | FLAG_UNORDERED_ACCESS
 }
 
 const FLAG_DEPTH_STENCIL: u32 = 0x2;
@@ -230,6 +251,10 @@ mod tests {
         assert_eq!(host_barrier_flags(0x1_0001), 1);
         assert_eq!(host_resource_flags(0x1 | 0x4 | 0x40_0000), 0x5);
         assert_eq!(host_resource_flags(0x80), 0x100);
+        assert_eq!(host_resource_flags(0x8030_0006), 0x2, "a depth target shaders write keeps depth, not unordered access");
+        assert!(depth_written_by_shaders(0x8030_0006) && !depth_written_by_shaders(0x2) && !depth_written_by_shaders(0x5));
+        assert_eq!(host_state_without_uav(0x8 | 0x10), 0x10, "depth write kept, unordered access dropped");
+        assert_eq!(host_state_without_uav(0x8), 0, "common");
         assert_eq!(host_texture_layout(0x108), 0);
         assert_eq!(host_texture_layout(1), 1);
     }
