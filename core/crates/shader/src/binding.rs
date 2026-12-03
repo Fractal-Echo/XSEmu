@@ -20,7 +20,7 @@
 //!   `r = resource_remap[tables[k] + slot]` (a texture or typed `Buffer` SRV, or a `ByteAddressBuffer` SRV for a V#
 //!   without a format; constant buffers are read through it too), and a write view, the same view as a UAV or a null
 //!   UAV, at `r + uav_offset`. Stores and atomics use the write view, and so does every access to a descriptor source
-//!   the shader also writes through, loads included (sources it can't prove apart count as one), where `k` is the root
+//!   the shader also writes through, loads included (sources the translation can't tell apart are compared by console slot as the shader runs), where `k` is the root
 //!   slot and `slot` is the descriptor's byte offset in the table or heap (the load's immediate plus its SGPR offset)
 //!   divided by [`RESOURCE_STRIDE`]. Samplers likewise: `SamplerDescriptorHeap[sampler_remap[tables[k] + slot]]` with
 //!   a [`SAMPLER_STRIDE`] slot. Every remap entry names a valid view (a slot that's null or not mirrored yet names a

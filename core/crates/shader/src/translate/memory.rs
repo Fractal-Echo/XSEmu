@@ -258,28 +258,39 @@ impl Ctx<'_, '_> {
         self.memory = Some(Memory { top, blocks, bindings: b1, remap });
     }
 
-    /// The `ResourceDescriptorHeap` index of console slot `slot` (i32) of root slot `k`'s table or heap, through the
-    /// resource remap, read once per wave; its write view's when `write`.
-    pub(super) fn resource_index(&mut self, k: u32, slot: Value, write: bool) -> Value {
-        let Memory { bindings, remap, .. } = self.memory.expect("the prologue binds b1 in a program with images");
-        let remap = remap.expect("the prologue binds the resource remap in a program with images");
+    /// Where console slot `slot` (i32) of root slot `k`'s table or heap is in the resource remap: one place per
+    /// console descriptor.
+    pub(super) fn console_slot(&mut self, k: u32, slot: Value) -> Value {
+        let Memory { bindings, .. } = self.memory.expect("the prologue binds b1 in a program with images");
         let ret = self.b.module.ty(Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![self.t.i32; 4]));
         let dword = Bindings::TABLES_DWORD + k;
         let row = self.i32((dword / 4).into());
         let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[bindings, row]);
         let base = self.b.extract_value(row, dword % 4);
-        let at = self.b.bin(BinOp::Add, base, slot);
+        self.b.bin(BinOp::Add, base, slot)
+    }
+
+    /// The `ResourceDescriptorHeap` index of console slot `slot` (i32) of root slot `k`'s table or heap, through the
+    /// resource remap, read once per wave; its write view's when `write`.
+    pub(super) fn resource_index(&mut self, k: u32, slot: Value, write: bool) -> Value {
+        let Memory { remap, .. } = self.memory.expect("the prologue binds b1 in a program with images");
+        let remap = remap.expect("the prologue binds the resource remap in a program with images");
+        let at = self.console_slot(k, slot);
         let zero = self.i32(0);
         let entry = self.raw_load(remap, at, Some(zero), 1);
         let entry = self.b.extract_value(entry, 0);
         let entry = self.op_call("dx.op.waveReadLaneFirst.i32", 118, self.t.i32, &[self.t.i32], NU, &[entry]);
-        if !write {
-            return entry;
-        }
+        if write { self.write_view(entry) } else { entry }
+    }
+
+    /// The `ResourceDescriptorHeap` index of the write view whose read view is at `read`.
+    pub(super) fn write_view(&mut self, read: Value) -> Value {
+        let Memory { bindings, .. } = self.memory.expect("the prologue binds b1 in a program with images");
+        let ret = self.b.module.ty(Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![self.t.i32; 4]));
         let row = self.i32(0);
         let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[bindings, row]);
         let offset = self.b.extract_value(row, 3);
-        self.b.bin(BinOp::Add, entry, offset)
+        self.b.bin(BinOp::Add, read, offset)
     }
 
     /// The directory entry of the page holding `address` (i64).

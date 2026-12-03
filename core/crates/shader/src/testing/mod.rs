@@ -2360,6 +2360,8 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// thread `t`, so some fall outside each image; the T#s come from the table at `s0` through a copy of the address. Then
 /// loads from images the program stores to (typed UAV loads), each lane reading its own texel before and after its
 /// store, and one outside the image; the first image's T# picks Z, Y, X and 1, which a write view leaves to the shader.
+/// Then the same through T#s read at SGPR offsets, which the translation tells apart from the store's as it runs: one
+/// names the stored image, one an image only read.
 fn image_cases() -> Vec<Case> {
     use Operand::*;
     let v = Vgpr;
@@ -2445,6 +2447,27 @@ fn image_cases() -> Vec<Case> {
         let dump: Vec<Operand> = [4, 5, 6, 7, 12, 13, 14, 15, 16, 21, 22, 23, 24, 25, 30, 31, 32, 33, 36].into_iter().map(v).collect();
         let floats = dump.iter().map(|o| matches!(o, Vgpr(22..=33))).collect();
         let mut case = image_case(format!("image-loads-of-stored-{wave:?}"), wave, a.finish(), images, dump, floats);
+        case.memory[0].1[12..16].copy_from_slice(&(6u32 | 5 << 3 | 4 << 6 | 1 << 9 | 9 << 28).to_le_bytes());
+        out.push(case);
+
+        let images = vec![image(0, 60, 1, [8, 8, 1], true), image(1, 20, 1, [8, 8, 1], false)];
+        let mut a = Asm::new();
+        prologue(&mut a, 1);
+        a.sop1("s_mov_b32", Sgpr(4), Int(0));
+        a.sop1("s_mov_b32", Sgpr(5), Int(32));
+        a.smem("s_load_dwordx8", 16, 2, 0, Some(Sgpr(4)));
+        a.smem("s_load_dwordx8", 24, 2, 0, Some(Sgpr(5)));
+        a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
+        a.image("image_load", 4, 1, 16, 0, 0xF, 1);
+        for (d, s) in [(8, 5), (9, 6), (10, 7), (11, 4)] {
+            a.v("v_mov_b32", d, &[v(s)]);
+        }
+        a.image("image_store", 8, 1, 8, 0, 0xF, 1);
+        a.image("image_load", 12, 1, 16, 0, 0xF, 1);
+        a.image("image_load", 16, 1, 24, 0, 0x1, 1);
+        let dump: Vec<Operand> = [4, 5, 6, 7, 12, 13, 14, 15, 16].into_iter().map(v).collect();
+        let floats = vec![false; dump.len()];
+        let mut case = image_case(format!("image-loads-beside-stores-{wave:?}"), wave, a.finish(), images, dump, floats);
         case.memory[0].1[12..16].copy_from_slice(&(6u32 | 5 << 3 | 4 << 6 | 1 << 9 | 9 << 28).to_le_bytes());
         out.push(case);
     }

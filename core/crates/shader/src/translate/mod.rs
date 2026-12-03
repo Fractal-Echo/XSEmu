@@ -215,7 +215,8 @@ fn translate_with(
     let mut heap_slots: Vec<u32> = images.values().map(|b| b.k).collect();
     heap_slots.sort_unstable();
     heap_slots.dedup();
-    let uav_loads = images.iter().any(|(&(b, i), bound)| bound.written && program.blocks[b].insts[i].op != Op::ImageStore);
+    let uav_loads =
+        images.iter().any(|(&(b, i), bound)| bound.view != images::View::Read && program.blocks[b].insts[i].op != Op::ImageStore);
     let code_address = reads_code_address(&program);
     let mut refused = Refusals::default();
     let mode = hwreg::scan(&program).unwrap_or_else(|e| {
