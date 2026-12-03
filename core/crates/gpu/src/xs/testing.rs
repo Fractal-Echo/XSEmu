@@ -664,6 +664,82 @@ mod resources {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// A volume placed on title memory (the console's 4 KiB standard swizzle, layout 261) is filled mip by mip, each
+    /// depth slice from where the console's layout put its elements.
+    #[test]
+    fn a_volume_placed_on_title_memory_is_filled_slice_by_slice() {
+        let Some(d) = title_device() else { return };
+        let (w, h, depth) = (32u32, 16u32, 8u32);
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            DepthOrArraySize: depth as u16,
+            Height: h,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            Layout: D3D12_TEXTURE_LAYOUT(261),
+            ..target(w)
+        };
+        let surface = crate::xs::states::texture_surface(crate::xs::resource::console_desc(&desc)).unwrap();
+        let size = (surface.size() as usize).next_multiple_of(0x10000);
+        let mut region = xsemu_memory::Region::reserve(None, size, xsemu_telemetry::Owner::TitleGraphics).unwrap();
+        region.commit(0, size, xsemu_memory::Protect::ReadWrite).unwrap();
+        let tag = |x: u32, y: u32, z: u32| [x as u8, y as u8, z as u8, 0x5a];
+        // SAFETY: the region's committed pages.
+        let tiled = unsafe { std::slice::from_raw_parts_mut(region.base() as *mut u8, size) };
+        for z in 0..depth {
+            for y in 0..h {
+                for x in 0..w {
+                    let at = surface.element_offset(0, 0, x.into(), y, z, 0).unwrap().offset as usize;
+                    tiled[at..at + 4].copy_from_slice(&tag(x, y, z));
+                }
+            }
+        }
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreatePlacedResourceX's shape, on memory we own, in PIXEL_SHADER_RESOURCE.
+        let texture = take(unsafe { f(d.as_raw(), region.base(), &desc, 0x80, std::ptr::null(), &IID_RESOURCE, &mut out) }, out);
+        let pitch = 256u32;
+        let back = resources::committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(u64::from(pitch * h * depth)), 0x400);
+        run(&d, DIRECT, |l| {
+            transition(l, &texture, 0x80, 0x800);
+            let copy: unsafe extern "system" fn(*mut c_void, *const Location, u32, u32, u32, *const Location, *const c_void) =
+                call(l.as_raw(), "CopyTextureRegion");
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: w,
+                    Height: h,
+                    Depth: depth,
+                    RowPitch: pitch,
+                },
+            };
+            let src = Location { resource: texture.as_raw(), kind: 0, pad: 0, footprint: Default::default() };
+            let dst = Location { resource: back.as_raw(), kind: 1, pad: 0, footprint };
+            // SAFETY: CopyTextureRegion's shape.
+            unsafe { copy(l.as_raw(), &dst, 0, 0, 0, &src, std::ptr::null()) };
+            transition(l, &texture, 0x800, 0x80);
+        });
+        // SAFETY: a mapped readback buffer the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back), (pitch * h * depth) as usize) };
+        for z in 0..depth {
+            for y in 0..h {
+                for x in 0..w {
+                    let at = ((z * h + y) * pitch + x * 4) as usize;
+                    assert_eq!(got[at..at + 4], tag(x, y, z), "({x}, {y}, {z})");
+                }
+            }
+        }
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// Places textures on watched title memory and copies their subresources back, for the fill tests.
     struct Placed {
         d: Unknown,
@@ -3347,11 +3423,11 @@ mod compute {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
-    /// A serialized graphics pipeline is made from its blocks; one with no blocks, or with the console's rectangles, is
-    /// refused with no object.
+    /// A serialized graphics pipeline is made from its blocks, for triangles and for the console's rectangles (through
+    /// the host geometry shader), and draws with each: a rectangle draw reaches the host as a triangle list whatever
+    /// topology the title set. One with no blocks is refused with no object.
     #[test]
     fn a_serialized_graphics_pipeline_is_made() {
-        use crate::xs::com::E_NOTIMPL;
         use crate::xs::serialized::tests::{PS_CODE, STAGE_METADATA, VS_CODE, graphics_registers, pipeline_words};
         use crate::xs::serialized::{Block, GraphicsDesc, StageBlocks};
         let Some(d) = title_device() else { return };
@@ -3375,14 +3451,43 @@ mod compute {
             pipeline: block(pipeline),
             pixel: StageBlocks { code: words(&PS_CODE), metadata: words(&STAGE_METADATA) },
             vertex: StageBlocks { code: words(&VS_CODE), metadata: words(&STAGE_METADATA) },
-            further: StageBlocks::default(),
+            ..GraphicsDesc::default()
         };
         // SAFETY (both): the method's shape, with the blocks alive for the call.
         let pipeline = take(unsafe { f(d.as_raw(), &desc(&triangles), &IID_PIPELINE_STATE, &mut out) }, out);
         assert!(!pipeline.as_raw().is_null());
         let mut out = std::ptr::dangling_mut::<c_void>();
-        assert_eq!(unsafe { f(d.as_raw(), &desc(&rectangles), &IID_PIPELINE_STATE, &mut out) }, E_NOTIMPL);
-        assert!(out.is_null(), "rectangles leave no object");
+        // SAFETY: as above.
+        let rect = take(unsafe { f(d.as_raw(), &desc(&rectangles), &IID_PIPELINE_STATE, &mut out) }, out);
+        assert!(!rect.as_raw().is_null(), "rectangles through the geometry shader");
+        let rt = super::resources::committed(&d, D3D12_HEAP_TYPE_DEFAULT, &super::resources::target(16), 0x4);
+        let (_rtvs, rtv) = super::resources::rtv_heap(&d);
+        let make_rtv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) = call(d.as_raw(), "CreateRenderTargetView");
+        // SAFETY: the method's shape.
+        unsafe { make_rtv(d.as_raw(), rt.as_raw(), std::ptr::null(), rtv) };
+        super::resources::run(&d, DIRECT, |l| {
+            let raw = l.as_raw();
+            let targets: unsafe extern "system" fn(*mut c_void, u32, *const u64, i32, *const u64) = call(raw, "OMSetRenderTargets");
+            let viewports: unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT) = call(raw, "RSSetViewports");
+            let topology: unsafe extern "system" fn(*mut c_void, u32) = call(raw, "IASetPrimitiveTopology");
+            let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetGraphicsRootSignature");
+            let set_pipeline: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetPipelineState");
+            let draw: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32) = call(raw, "DrawInstanced");
+            // SAFETY: the methods' shapes, with the test's objects. The topology is one the host doesn't have, as a
+            // title's rectangle list is: it must never reach the host.
+            unsafe {
+                targets(raw, 1, &rtv, 0, std::ptr::null());
+                viewports(raw, 1, &D3D12_VIEWPORT { Width: 16.0, Height: 16.0, MaxDepth: 1.0, ..Default::default() });
+                topology(raw, 0x13);
+                set_signature(raw, root.as_raw());
+                set_pipeline(raw, rect.as_raw());
+                draw(raw, 3, 1, 0, 0);
+                draw(raw, 6, 1, 0, 0);
+                topology(raw, 4);
+                set_pipeline(raw, pipeline.as_raw());
+                draw(raw, 3, 1, 0, 0);
+            }
+        });
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 

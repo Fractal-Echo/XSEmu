@@ -13,8 +13,9 @@
 //!        lower bound, stride, descriptor dwords | user-data dword << 8 | root parameter << 16, -1, 0
 //!   0x42 how a range is read (not needed to translate)
 //!   0x43 the end, then a hash
-//! graphics description u64 root signature, then (u64 address, u64 bytes) of: the registers, the pipeline words, the
-//!                      pixel program's code and metadata, the vertex program's code and metadata, then zeros
+//! graphics description u64 root signature, then (u64 address, u64 bytes) of: the registers (the pipeline's
+//!                      packet), the pipeline words (its metadata), then code and metadata for each of PS, VS, GS, ES,
+//!                      HS, LS and the fetch shader, zero for a stage the pipeline doesn't have
 //! registers (0x184)    VGT_SHADER_STAGES_EN at 0x0C, the VS's PGM_RSRC1/2 at 0x38, the PS's at 0x4C, then
 //!                      SPI_PS_INPUT_ENA, SPI_PS_IN_CONTROL, at 0x68 DB_SHADER_CONTROL, at 0x70 SPI_SHADER_COL_FORMAT, at
 //!                      0xD0 CB_BLEND0..7_CONTROL
@@ -28,7 +29,8 @@
 //! The graphics offsets come from one shipped pipeline, each checked against its programs (the VGPRs and user SGPRs
 //! they use, the one parameter interpolated, the 16-bit colour export); the rasterizer and depth-stencil registers
 //! aren't located yet. The vertex program fetches its own vertices, so the host input layout is empty; each pixel
-//! input `n` reads `param<n>`, in the components the vertex program writes.
+//! input `n` reads `param<n>`, in the components the vertex program writes. With an input layout, the vertex program
+//! reads the driver's vertex-buffer table from user SGPRs 0-1 and the base vertex from 2, which no metadata names.
 //!
 //! The registers and metadata are those of the `FSPX` part a container carries for code another compiler made
 //! (`xsemu_shader::container::native::fspx`). Each root parameter arrives in user SGPRs: a table's address in one,
@@ -194,7 +196,9 @@ pub struct StageBlocks {
     pub metadata: Block,
 }
 
-/// `DeserializeGraphicsPipelineStateX`'s description. The pixel program's blocks come before the vertex program's.
+/// `DeserializeGraphicsPipelineStateX`'s description: the root signature, the pipeline's register packet and its
+/// metadata (the pipeline words), then each hardware stage's blocks in the order PS, VS, GS, ES, HS, LS and the fetch
+/// shader (Microsoft's HlslCompile sample names them).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GraphicsDesc {
@@ -203,8 +207,16 @@ pub struct GraphicsDesc {
     pub pipeline: Block,
     pub pixel: StageBlocks,
     pub vertex: StageBlocks,
-    /// A further stage: empty in every pipeline seen, refused otherwise.
-    pub further: StageBlocks,
+    /// The GS, ES, HS and LS stages and the fetch shader, which the Core doesn't build yet: refused by name.
+    pub others: [StageBlocks; 5],
+}
+
+impl GraphicsDesc {
+    /// The first stage the Core doesn't build that the pipeline has, by name.
+    pub fn unbuilt(&self) -> Option<&'static str> {
+        const NAMES: [&str; 5] = ["a geometry program", "an export program", "a hull program", "a local program", "a fetch program"];
+        self.others.iter().zip(NAMES).find(|(s, _)| **s != StageBlocks::default()).map(|(_, name)| name)
+    }
 }
 
 const GRAPHICS_REGISTERS: usize = 0x184;
@@ -269,7 +281,7 @@ pub fn graphics(registers: &[u8], pipeline: &[u8], vertex: (&[u8], &[u8]), pixel
     let vs_wave = wave(r(at::STAGES) & VS_W32 != 0);
     let outputs = exported_params(&vs_code, vs_wave)?;
     let (vs_used, vs_layout) = stage_tables(vertex.1, vs_rsrc2)?;
-    let vertex = NativeProgram {
+    let mut vertex = NativeProgram {
         stage: HwStage::Vs,
         wave: vs_wave,
         vgprs: vgprs(vs_rsrc1, vs_wave),
@@ -320,7 +332,11 @@ pub fn graphics(registers: &[u8], pipeline: &[u8], vertex: (&[u8], &[u8]), pixel
         },
         code: stage_code(pixel.0)?,
     };
-    Ok(GraphicsPipeline { vertex, pixel, params, state: pipeline_state(pipeline)? })
+    let (state, elements) = pipeline_state(pipeline)?;
+    if elements > 0 {
+        vertex.layout = driver_sgprs(&vertex.layout, vs_rsrc2)?;
+    }
+    Ok(GraphicsPipeline { vertex, pixel, params, state })
 }
 
 /// Each colour target's export format, a nibble of SPI_SHADER_COL_FORMAT each, target 0 lowest.
@@ -342,6 +358,24 @@ fn export_formats(col_format: u32) -> Result<[ExportFormat; 8], String> {
             n => return Err(format!("render target {k}'s export format {n} (SPI_SHADER_COL_FORMAT = {col_format:#x})")),
         };
     }
+    Ok(out)
+}
+
+/// The vertex program's layout with the driver's own user SGPRs ahead of it: the vertex-buffer table in user SGPRs 0
+/// and 1 and the base vertex in 2, where the driver puts them for a pipeline with an input layout. A root parameter
+/// in those SGPRs, or fewer than 3 user SGPRs, contradicts that and is refused.
+fn driver_sgprs(layout: &[RootParam], rsrc2: u32) -> Result<Vec<RootParam>, String> {
+    const DRIVER: u8 = 3;
+    let user_sgprs = ((rsrc2 >> 1) & 0x1F) as u8;
+    if user_sgprs < DRIVER {
+        return Err(format!("a vertex program with an input layout and {user_sgprs} user SGPRs"));
+    }
+    if let Some(p) = layout.iter().find(|p| p.user_data < DRIVER) {
+        return Err(format!("a vertex program with an input layout whose root parameter {} is at user data {}", p.slot, p.user_data));
+    }
+    let driver = |root, user_data, sgprs| RootParam { root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot: 0 };
+    let mut out = vec![driver(RootType::VertexBuffers, 0, 2), driver(RootType::BaseVertex, 2, 1)];
+    out.extend_from_slice(layout);
     Ok(out)
 }
 
@@ -394,11 +428,12 @@ fn exported_params(code: &[u32], wave: Wave) -> Result<Vec<(u8, u8)>, String> {
 }
 
 /// The pipeline block's state, after checking its input layout fills it exactly.
-fn pipeline_state(block: &[u8]) -> Result<Graphics, String> {
+fn pipeline_state(block: &[u8]) -> Result<(Graphics, u32), String> {
     let w = |at: usize| block.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
     let short = || format!("a pipeline block of {:#x} bytes", block.len());
     let mut end = at::ELEMENTS + 4;
-    for _ in 0..w(at::ELEMENTS).ok_or_else(short)? {
+    let elements = w(at::ELEMENTS).ok_or_else(short)?;
+    for _ in 0..elements {
         end += 4 + w(end).ok_or_else(short)? as usize + 24;
     }
     if end != block.len() {
@@ -432,7 +467,7 @@ fn pipeline_state(block: &[u8]) -> Result<Graphics, String> {
     g.rasterizer = Rasterizer { fill: 3, cull: 1, depth_clip: 1, ..Rasterizer::default() };
     let face = Face { fail: 1, depth_fail: 1, pass: 1, func: 8, read_mask: 0xFF, write_mask: 0xFF, ..Face::default() };
     g.depth_stencil = DepthStencil { depth_func: 2, front: face, back: face, ..DepthStencil::default() };
-    Ok(g)
+    Ok((g, elements))
 }
 
 #[cfg(test)]
@@ -642,6 +677,8 @@ pub(crate) mod tests {
         assert_eq!((g.vertex.stage, g.vertex.wave, g.vertex.vgprs), (HwStage::Vs, Wave::W64, 8));
         assert_eq!((g.pixel.stage, g.pixel.wave, g.pixel.vgprs), (HwStage::Ps, Wave::W64, 12));
         assert_eq!(g.vertex.io, StageIo::Vs { inputs: Vec::new(), outputs: vec![vs_output(0)] });
+        let roots: Vec<_> = g.vertex.layout.iter().map(|p| (p.root, p.user_data, p.sgprs)).collect();
+        assert_eq!(roots, vec![(RootType::VertexBuffers, 0, 2), (RootType::BaseVertex, 2, 1)], "the input layout's fetch");
         let StageIo::Ps { inputs, input_addr, db_shader_control, patches, exports } = &g.pixel.io else { panic!("{:?}", g.pixel.io) };
         assert_eq!(exports[..2], [ExportFormat::Fp16, ExportFormat::Zero], "target 0's from SPI_SHADER_COL_FORMAT");
         assert_eq!((inputs.len(), inputs[0].row, inputs[0].attr, inputs[0].mask), (1, 0, 0, 0x3), "the components param0 writes");
@@ -653,6 +690,17 @@ pub(crate) mod tests {
             (s.blend.targets[0].enable, s.blend.targets[7].write_mask, s.rasterizer.cull, s.depth_stencil.depth_enable),
             (0, 0xF, 1, 0)
         );
+    }
+
+    #[test]
+    fn stages_past_the_vertex_program_are_named_as_unbuilt() {
+        let mut d = GraphicsDesc::default();
+        assert_eq!(d.unbuilt(), None);
+        d.others[4].code = Block { at: 0x1000, bytes: 0x40 };
+        assert_eq!(d.unbuilt(), Some("a fetch program"));
+        d.others[0].metadata = Block { at: 0x2000, bytes: 0x10 };
+        assert_eq!(d.unbuilt(), Some("a geometry program"));
+        assert_eq!(size_of::<GraphicsDesc>(), 33 * 8, "the root signature and sixteen pairs");
     }
 
     #[test]
@@ -681,6 +729,12 @@ pub(crate) mod tests {
         let mut format = graphics_registers();
         put(&mut format, at::COL_FORMAT, 0xA0);
         assert!(refused(&format, &words).contains("render target 1's export format 10"));
+        let mut few = graphics_registers();
+        put(&mut few, at::VS_RSRC2, 2 << 1);
+        assert!(refused(&few, &words).contains("an input layout and 2 user SGPRs"));
+        let overlap = bytes(&[GRAPHICS_RECORD, 0, 0, 0, RANGE, 0x300, 0, 0, 4, 0x108, u32::MAX, 0, END, 0, 0, 0, 0, 0, 0, 0]);
+        let r = graphics(&graphics_registers(), &words, (&vs, &overlap), (&ps, &meta)).unwrap_err();
+        assert!(r.contains("root parameter 0 is at user data 1"), "{r}");
         let compute_meta = bytes(&[0x403, 0, 0, 0, 0, 0, END, 0, 0, 0, 0, 0, 0, 0]);
         let r = graphics(&graphics_registers(), &words, (&vs, &compute_meta), (&ps, &meta)).unwrap_err();
         assert!(r.contains("stage metadata of an unknown kind"), "{r}");
