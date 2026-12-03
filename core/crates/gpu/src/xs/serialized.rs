@@ -13,7 +13,21 @@
 //!        lower bound, stride, descriptor dwords | user-data dword << 8 | root parameter << 16, -1, 0
 //!   0x42 how a range is read (not needed to translate)
 //!   0x43 the end, then a hash
+//! graphics description u64 root signature, then (u64 address, u64 bytes) of: the registers, the pipeline words, the
+//!                      pixel program's code and metadata, the vertex program's code and metadata, then zeros
+//! registers (0x184)    VGT_SHADER_STAGES_EN at 0x0C, the VS's PGM_RSRC1/2 at 0x38, the PS's at 0x4C, then
+//!                      SPI_PS_INPUT_ENA, SPI_PS_IN_CONTROL, at 0x68 DB_SHADER_CONTROL, at 0xD0 CB_BLEND0..7_CONTROL
+//! pipeline words       render targets at 0x0C, the first one's DXGI format, the sample mask at 0x1C, the primitive
+//!                      topology type (a byte) at 0x26, the sample count and quality at 0x28, at 0x4C the input
+//!                      layout's element count, then each element: u32 name length, the name, semantic index, format,
+//!                      slot, offset, slot class and step rate
+//! stage metadata       u32 2, 3 header words, then the compute entries
 //! ```
+//!
+//! The graphics offsets come from one shipped pipeline, each checked against its programs (the VGPRs and user SGPRs
+//! they use, the one parameter interpolated, the 16-bit colour export); the rasterizer and depth-stencil registers
+//! aren't located yet. The vertex program fetches its own vertices, so the host input layout is empty; each pixel
+//! input `n` reads `param<n>`, in the components the vertex program writes.
 //!
 //! The registers and metadata are those of the `FSPX` part a container carries for code another compiler made
 //! (`xsemu_shader::container::native::fspx`). Each root parameter arrives in user SGPRs: a table's address in one,
@@ -293,12 +307,7 @@ pub fn graphics(registers: &[u8], pipeline: &[u8], vertex: (&[u8], &[u8]), pixel
         lds_bytes: 0,
         layout: ps_layout,
         used: ps_used,
-        io: StageIo::Ps {
-            inputs,
-            input_addr: r(at::PS_INPUT_ENA),
-            db_shader_control: r(at::DB_SHADER_CONTROL),
-            patches: Vec::new(),
-        },
+        io: StageIo::Ps { inputs, input_addr: r(at::PS_INPUT_ENA), db_shader_control: r(at::DB_SHADER_CONTROL), patches: Vec::new() },
         code: stage_code(pixel.0)?,
     };
     Ok(GraphicsPipeline { vertex, pixel, params, state: pipeline_state(pipeline)? })
@@ -383,7 +392,17 @@ fn pipeline_state(block: &[u8]) -> Result<Graphics, String> {
     if targets == 1 {
         g.target_formats[0] = w(at::TARGET_FORMAT).ok_or_else(short)?;
     }
-    g.blend.targets = [TargetBlend { src: 2, dst: 1, op: 1, src_alpha: 2, dst_alpha: 1, op_alpha: 1, logic_op: 4, write_mask: 0xF, ..TargetBlend::default() }; 8];
+    g.blend.targets = [TargetBlend {
+        src: 2,
+        dst: 1,
+        op: 1,
+        src_alpha: 2,
+        dst_alpha: 1,
+        op_alpha: 1,
+        logic_op: 4,
+        write_mask: 0xF,
+        ..TargetBlend::default()
+    }; 8];
     g.rasterizer = Rasterizer { fill: 3, cull: 1, depth_clip: 1, ..Rasterizer::default() };
     let face = Face { fail: 1, depth_fail: 1, pass: 1, func: 8, read_mask: 0xFF, write_mask: 0xFF, ..Face::default() };
     g.depth_stencil = DepthStencil { depth_func: 2, front: face, back: face, ..DepthStencil::default() };
@@ -391,7 +410,7 @@ fn pipeline_state(block: &[u8]) -> Result<Graphics, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn bytes(words: &[u32]) -> Vec<u8> {
@@ -542,5 +561,90 @@ mod tests {
         let unended = &metadata()[..metadata().len() - 32];
         assert!(compute(&registers, unended, &code).unwrap_err().contains("no end"));
         assert!(compute(&registers, &metadata(), &code[..2]).unwrap_err().contains("code"));
+    }
+
+    fn put(block: &mut [u8], at: usize, word: u32) {
+        block[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+
+    /// A blit's registers: 9 user SGPRs a stage, one interpolated parameter, blending off.
+    pub(crate) fn graphics_registers() -> Vec<u8> {
+        let mut r = vec![0u8; GRAPHICS_REGISTERS];
+        for (at, word) in [
+            (at::VS_RSRC1, 0x002C_0041),
+            (at::VS_RSRC2, 0x12),
+            (at::PS_RSRC1, 0x002C_0042),
+            (at::PS_RSRC2, 0x12),
+            (at::PS_INPUT_ENA, 2),
+            (at::PS_IN_CONTROL, 1),
+            (at::DB_SHADER_CONTROL, 0x10),
+        ] {
+            put(&mut r, at, word);
+        }
+        for k in 0..8 {
+            put(&mut r, at::BLEND + 4 * k, 0x8000_0000);
+        }
+        r
+    }
+
+    /// The pipeline words of one R8G8B8A8_UNORM target and a one-element input layout, with topology type `topology`.
+    pub(crate) fn pipeline_words(topology: u8) -> Vec<u8> {
+        let mut b = vec![0u8; at::ELEMENTS + 4];
+        put(&mut b, at::TARGETS, 1);
+        put(&mut b, at::TARGET_FORMAT, 0x1C);
+        put(&mut b, at::SAMPLE_MASK, u32::MAX);
+        b[at::TOPOLOGY] = topology;
+        put(&mut b, at::SAMPLES, 1);
+        put(&mut b, at::ELEMENTS, 1);
+        b.extend_from_slice(&9u32.to_le_bytes());
+        b.extend_from_slice(b"POSITION\0");
+        b.extend_from_slice(&bytes(&[0, 6, 0, 0, 0, 0]));
+        b
+    }
+
+    /// `exp pos0 v[0:3] done`, `exp param0 v[4:5]` (x and y), `s_endpgm`.
+    pub(crate) const VS_CODE: [u32; 5] = [0xF800_08CF, 0x0302_0100, 0xF800_0203, 0x0000_0504, 0xBF81_0000];
+    /// `exp mrt0 v[0:3] done vm`, `s_endpgm`.
+    pub(crate) const PS_CODE: [u32; 3] = [0xF800_180F, 0x0302_0100, 0xBF81_0000];
+    pub(crate) const STAGE_METADATA: [u32; 12] = [GRAPHICS_RECORD, 0x24, 0, 0, END, 0, 0, 0, 0, 0, 0, 0];
+
+    #[test]
+    fn a_serialized_graphics_pipeline_gives_its_programs_their_link_and_its_state() {
+        let (vs, ps, meta) = (bytes(&VS_CODE), bytes(&PS_CODE), bytes(&STAGE_METADATA));
+        let g = graphics(&graphics_registers(), &pipeline_words(0x13), (&vs, &meta), (&ps, &meta)).unwrap();
+        assert_eq!((g.vertex.stage, g.vertex.wave, g.vertex.vgprs), (HwStage::Vs, Wave::W64, 8));
+        assert_eq!((g.pixel.stage, g.pixel.wave, g.pixel.vgprs), (HwStage::Ps, Wave::W64, 12));
+        assert_eq!(g.vertex.io, StageIo::Vs { inputs: Vec::new(), outputs: vec![vs_output(0)] });
+        let StageIo::Ps { inputs, input_addr, db_shader_control, patches } = &g.pixel.io else { panic!("{:?}", g.pixel.io) };
+        assert_eq!((inputs.len(), inputs[0].row, inputs[0].attr, inputs[0].mask), (1, 0, 0, 0x3), "the components param0 writes");
+        assert_eq!((*input_addr, *db_shader_control, patches.len()), (2, 0x10, 0));
+        assert_eq!(g.params, vec![(0, 0)]);
+        let s = &g.state;
+        assert_eq!((s.topology, s.targets, s.target_formats[0], s.sample_mask, s.samples), (0x13, 1, 0x1C, u32::MAX, [1, 0]));
+        assert_eq!(
+            (s.blend.targets[0].enable, s.blend.targets[7].write_mask, s.rasterizer.cull, s.depth_stencil.depth_enable),
+            (0, 0xF, 1, 0)
+        );
+    }
+
+    #[test]
+    fn graphics_pipelines_the_core_cant_read_are_refused_with_their_reason() {
+        let (vs, ps, meta) = (bytes(&VS_CODE), bytes(&PS_CODE), bytes(&STAGE_METADATA));
+        let words = pipeline_words(3);
+        let refused = |r: &[u8], p: &[u8]| graphics(r, p, (&vs, &meta), (&ps, &meta)).unwrap_err();
+        assert!(refused(&graphics_registers()[..0x180], &words).contains("registers of 0x180 bytes"));
+        let mut blend = graphics_registers();
+        put(&mut blend, at::BLEND + 8, 0xC000_0000);
+        assert!(refused(&blend, &words).contains("blending on render target 2"));
+        let mut two = graphics_registers();
+        put(&mut two, at::PS_IN_CONTROL, 2);
+        assert!(refused(&two, &words).contains("parameter 1, which the vertex program doesn't export"));
+        assert!(refused(&graphics_registers(), &words[..words.len() - 1]).contains("input layout ends at"));
+        let mut targets = words.clone();
+        put(&mut targets, at::TARGETS, 2);
+        assert!(refused(&graphics_registers(), &targets).contains("2 render targets"));
+        let compute_meta = bytes(&[0x403, 0, 0, 0, 0, 0, END, 0, 0, 0, 0, 0, 0, 0]);
+        let r = graphics(&graphics_registers(), &words, (&vs, &compute_meta), (&ps, &meta)).unwrap_err();
+        assert!(r.contains("stage metadata of an unknown kind"), "{r}");
     }
 }

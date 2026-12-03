@@ -571,20 +571,6 @@ pub unsafe extern "system" fn create_from_stream(
     })
 }
 
-/// The first words of a title's deserialize description, for its failure line.
-fn desc_words(desc: *const c_void) -> Option<[u64; 4]> {
-    // SAFETY: the title's description, read only to describe a failure.
-    (!desc.is_null()).then(|| unsafe { desc.cast::<[u64; 4]>().read_unaligned() })
-}
-
-fn refuse_deserialize(site: &'static str, p: *mut Com<Device>, desc: *const c_void, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
-    if !out.is_null() {
-        // SAFETY: the title's out pointer.
-        unsafe { *out = std::ptr::null_mut() };
-    }
-    failed(E_NOTIMPL, site, || format!("p = {:?}, desc = {:x?}, iid = {:?}, out = {:?}", p, desc_words(desc), iid_of(iid), out))
-}
-
 /// `DeserializeGraphicsPipelineStateX(desc, iid, out)`: a graphics pipeline from the console driver's serialized form
 /// (`serialized.rs`).
 pub unsafe extern "system" fn deserialize_graphics_x(

@@ -3347,6 +3347,45 @@ mod compute {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// A serialized graphics pipeline is made from its blocks; one with no blocks, or with the console's rectangles, is
+    /// refused with no object.
+    #[test]
+    fn a_serialized_graphics_pipeline_is_made() {
+        use crate::xs::com::E_NOTIMPL;
+        use crate::xs::serialized::tests::{PS_CODE, STAGE_METADATA, VS_CODE, graphics_registers, pipeline_words};
+        use crate::xs::serialized::{Block, GraphicsDesc, StageBlocks};
+        let Some(d) = title_device() else { return };
+        let f: unsafe extern "system" fn(*mut c_void, *const GraphicsDesc, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "DeserializeGraphicsPipelineStateX");
+        let mut out = std::ptr::dangling_mut::<c_void>();
+        // SAFETY: the method's shape, with a description of zeros.
+        assert_eq!(unsafe { f(d.as_raw(), &GraphicsDesc::default(), &IID_PIPELINE_STATE, &mut out) }, E_INVALIDARG);
+        assert!(out.is_null());
+        if let Some(lacks) = host_lacks() {
+            super::skip(&format!("the host can't run translated programs ({lacks})"));
+            return;
+        }
+        let root = signature(&d);
+        let (registers, triangles, rectangles) = (graphics_registers(), pipeline_words(3), pipeline_words(0x13));
+        let block = |bytes: &[u8]| Block { at: bytes.as_ptr() as u64, bytes: bytes.len() as u64 };
+        let words = |words: &[u32]| Block { at: words.as_ptr() as u64, bytes: size_of_val(words) as u64 };
+        let desc = |pipeline: &[u8]| GraphicsDesc {
+            root_signature: root.as_raw() as u64,
+            registers: block(&registers),
+            pipeline: block(pipeline),
+            pixel: StageBlocks { code: words(&PS_CODE), metadata: words(&STAGE_METADATA) },
+            vertex: StageBlocks { code: words(&VS_CODE), metadata: words(&STAGE_METADATA) },
+            further: StageBlocks::default(),
+        };
+        // SAFETY (both): the method's shape, with the blocks alive for the call.
+        let pipeline = take(unsafe { f(d.as_raw(), &desc(&triangles), &IID_PIPELINE_STATE, &mut out) }, out);
+        assert!(!pipeline.as_raw().is_null());
+        let mut out = std::ptr::dangling_mut::<c_void>();
+        assert_eq!(unsafe { f(d.as_raw(), &desc(&rectangles), &IID_PIPELINE_STATE, &mut out) }, E_NOTIMPL);
+        assert!(out.is_null(), "rectangles leave no object");
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// A title's compute container becomes a pipeline through each creation method; set on a list (at its creation,
     /// and with `SetPipelineState`) and dispatched (`Dispatch`, and `DispatchX` counting threads), it writes title
     /// memory through the binding contract, with its root constants from the list's root arguments.
@@ -4554,19 +4593,17 @@ mod first_frames {
     }
 
     #[test]
-    fn serialized_graphics_pipelines_and_counter_sets_are_refused_with_no_object() {
-        use crate::xs::abi::{IID_PIPELINE_STATE, IID_XBOX_COUNTER_SET};
+    fn counter_sets_are_refused_with_no_object() {
+        use crate::xs::abi::IID_XBOX_COUNTER_SET;
         use crate::xs::com::E_NOTIMPL;
         let Some(d) = title_device() else { return };
         let desc = [0u64; 8];
-        for (method, iid) in [("DeserializeGraphicsPipelineStateX", &IID_PIPELINE_STATE), ("CreateCounterSetX", &IID_XBOX_COUNTER_SET)] {
-            let f: unsafe extern "system" fn(*mut c_void, *const c_void, *const Guid, *mut *mut c_void) -> Hresult =
-                call(d.as_raw(), method);
-            let mut out = std::ptr::dangling_mut::<c_void>();
-            // SAFETY: the method's shape, with a description of zeros.
-            assert_eq!(unsafe { f(d.as_raw(), desc.as_ptr().cast(), iid, &mut out) }, E_NOTIMPL, "{method}");
-            assert!(out.is_null(), "{method} leaves no object");
-        }
+        let f: unsafe extern "system" fn(*mut c_void, *const c_void, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateCounterSetX");
+        let mut out = std::ptr::dangling_mut::<c_void>();
+        // SAFETY: the method's shape, with a description of zeros.
+        assert_eq!(unsafe { f(d.as_raw(), desc.as_ptr().cast(), &IID_XBOX_COUNTER_SET, &mut out) }, E_NOTIMPL);
+        assert!(out.is_null(), "no object");
     }
 
     #[test]
