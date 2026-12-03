@@ -92,6 +92,8 @@ struct Slots {
 pub struct HostViews {
     rtv: Mutex<Slots>,
     dsv: Mutex<Slots>,
+    /// Null render target views, one per description.
+    null_rtvs: Mutex<Vec<([u8; 24], D3D12_CPU_DESCRIPTOR_HANDLE)>>,
 }
 
 // SAFETY: descriptor heaps are free-threaded; the slots are mutex-guarded.
@@ -104,7 +106,11 @@ impl HostViews {
         // SAFETY: plain queries.
         let stride = |t| unsafe { device.GetDescriptorHandleIncrementSize(t) };
         let slots = |t| Mutex::new(Slots { heaps: Vec::new(), free: Vec::new(), next: 0, stride: stride(t) });
-        HostViews { rtv: slots(D3D12_DESCRIPTOR_HEAP_TYPE_RTV), dsv: slots(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) }
+        HostViews {
+            rtv: slots(D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
+            dsv: slots(D3D12_DESCRIPTOR_HEAP_TYPE_DSV),
+            null_rtvs: Mutex::new(Vec::new()),
+        }
     }
 
     fn slots(&self, kind: u32) -> &Mutex<Slots> {
@@ -139,6 +145,27 @@ impl HostViews {
         let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
         let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + ((slot % PER_HEAP) * s.stride) as usize };
         Ok(HostView { kind, slot, handle })
+    }
+
+    /// A host null render target view of the description `desc` (the PC's layout), or of a 2D RGBA8 target when the
+    /// title gave none: an unused output slot that discards what's written to it.
+    pub fn null_rtv(&self, device: &ID3D12Device, desc: Option<[u8; 24]>) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut key = [0u8; 24];
+        key[..8].copy_from_slice(&[28u32.to_le_bytes(), 4u32.to_le_bytes()].concat());
+        let key = desc.unwrap_or(key);
+        let mut nulls = self.null_rtvs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, h)) = nulls.iter().find(|(k, _)| *k == key) {
+            return Some(*h);
+        }
+        let v = self.alloc(device, RTV).ok()?;
+        // SAFETY: a valid descriptor slot; the description is the view's own bytes, in the PC layout.
+        unsafe {
+            let d = std::ptr::read_unaligned(key.as_ptr().cast::<D3D12_RENDER_TARGET_VIEW_DESC>());
+            device.CreateRenderTargetView(None, Some(&d), v.handle);
+        }
+        nulls.push((key, v.handle));
+        Some(v.handle)
     }
 
     pub fn free(&self, v: HostView) {

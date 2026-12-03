@@ -177,6 +177,10 @@ impl Recorder {
         self.lock().current.as_ref().map(|s| f(s.list()))
     }
 
+    pub fn device(&self) -> &ComPtr<Device> {
+        &self.device
+    }
+
     /// Changes the draw state of a list that's recording; a closed list's stays as it was.
     pub fn draw_state(&self, f: impl FnOnce(&mut DrawState)) {
         let _scope = owner_scope(Owner::TitleGraphics);
@@ -275,6 +279,7 @@ impl Recorder {
             r.pipeline.clone()
         };
         let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
+        let _scope = owner_scope(Owner::TitleGraphics);
         let Programs::Graphics(stages) = &pipeline.inner.programs else {
             return Err((E_INVALIDARG, "the pipeline set is a compute pipeline".into()));
         };
@@ -304,7 +309,6 @@ impl Recorder {
         bindings.start_instance = draw.start_instance;
         let root =
             graphics_root(&self.device.inner).map_err(|hr| (hr, "the host has no binding contract graphics root signature".to_string()))?;
-        let _scope = owner_scope(Owner::TitleGraphics);
         let mut r = self.lock();
         let Recording { current: Some(segment), allocator: Some(allocator), draw: state, .. } = &mut *r else { return Ok(()) };
         let mut at = Vec::with_capacity(b0s.len());

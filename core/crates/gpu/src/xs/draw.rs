@@ -7,15 +7,17 @@ use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
-use super::com::{Com, E_INVALIDARG};
-use super::descriptors::{DSV, RTV, host_view};
+use super::com::{Com, E_INVALIDARG, E_NOTIMPL};
+use super::descriptors::{DSV, RTV, ViewRecord, host_view};
 use super::device::DESCRIPTOR_SIZES;
 use super::failures::failed;
 use super::list::{Draw, GraphicsList, List, Recorder};
 use super::resource::target_at;
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
 
 /// What a draw takes from the list besides its pipeline and root arguments, as the host gets it.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct DrawState {
     pub targets: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
     pub depth: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
@@ -28,6 +30,23 @@ pub struct DrawState {
     pub index: Option<D3D12_INDEX_BUFFER_VIEW>,
     /// Whether the segment being recorded has all of it.
     pub applied: bool,
+}
+
+/// D3D12's state for a list that set none: blend factor ones, everything else zero or none.
+impl Default for DrawState {
+    fn default() -> DrawState {
+        DrawState {
+            targets: Vec::new(),
+            depth: None,
+            viewports: Vec::new(),
+            scissors: Vec::new(),
+            topology: D3D_PRIMITIVE_TOPOLOGY(0),
+            blend_factor: [1.0; 4],
+            stencil_ref: 0,
+            index: None,
+            applied: false,
+        }
+    }
 }
 
 impl DrawState {
@@ -63,26 +82,31 @@ fn items<'a, T>(count: u32, at: *const T) -> &'a [T] {
 }
 
 unsafe extern "system" fn set_topology(p: *mut Com<GraphicsList>, topology: u32) {
+    let _scope = owner_scope(Owner::TitleGraphics);
     rec(p).draw_state(|s| s.topology = D3D_PRIMITIVE_TOPOLOGY(topology as i32));
 }
 
 unsafe extern "system" fn set_viewports(p: *mut Com<GraphicsList>, count: u32, viewports: *const D3D12_VIEWPORT) {
+    let _scope = owner_scope(Owner::TitleGraphics);
     let v = items(count, viewports).to_vec();
     rec(p).draw_state(|s| s.viewports = v);
 }
 
 unsafe extern "system" fn set_scissors(p: *mut Com<GraphicsList>, count: u32, rects: *const RECT) {
+    let _scope = owner_scope(Owner::TitleGraphics);
     let r = items(count, rects).to_vec();
     rec(p).draw_state(|s| s.scissors = r);
 }
 
 unsafe extern "system" fn set_blend_factor(p: *mut Com<GraphicsList>, factor: *const [f32; 4]) {
+    let _scope = owner_scope(Owner::TitleGraphics);
     // SAFETY: the title's four floats, or null for ones.
     let f = unsafe { factor.as_ref() }.copied().unwrap_or([1.0; 4]);
     rec(p).draw_state(|s| s.blend_factor = f);
 }
 
 unsafe extern "system" fn set_stencil_ref(p: *mut Com<GraphicsList>, stencil: u32) {
+    let _scope = owner_scope(Owner::TitleGraphics);
     rec(p).draw_state(|s| s.stencil_ref = stencil);
 }
 
@@ -104,6 +128,8 @@ unsafe extern "system" fn set_render_targets(
     depth: *const u64,
 ) {
     const SITE: &str = "command list::OMSetRenderTargets";
+    let _scope = owner_scope(Owner::TitleGraphics);
+    let device = &rec(p).device().inner;
     let handles: Vec<u64> = if one_range != 0 && count > 0 && !targets.is_null() {
         // SAFETY: the title's first handle of a range of `count` views.
         let first = unsafe { *targets };
@@ -111,9 +137,17 @@ unsafe extern "system" fn set_render_targets(
     } else {
         items(count, targets).to_vec()
     };
-    let views: Option<Vec<_>> = handles.iter().map(|&h| view(SITE, h, RTV)).collect();
-    // SAFETY: the title's depth handle, or null.
-    let depth = unsafe { depth.as_ref() }.map(|&h| view(SITE, h, DSV));
+    let views: Option<Vec<_>> = handles
+        .iter()
+        // SAFETY: a render target view descriptor in title memory.
+        .map(|&h| match unsafe { ViewRecord::read(h, RTV) } {
+            Some(r) if r.is_null() => device.views.null_rtv(&device.gpu.device, (r.has_desc != 0).then_some(r.desc)),
+            _ => view(SITE, h, RTV),
+        })
+        .collect();
+    // SAFETY: the title's depth handle, or null; a null depth view is no depth buffer.
+    let depth = unsafe { depth.as_ref() }.copied().filter(|&h| !unsafe { ViewRecord::read(h, DSV) }.is_some_and(|r| r.is_null()));
+    let depth = depth.map(|h| view(SITE, h, DSV));
     let (targets, depth) = match (views, depth) {
         (Some(v), None) => (v, None),
         (Some(v), Some(Some(d))) => (v, Some(d)),
@@ -132,18 +166,32 @@ pub struct IndexView {
 }
 
 unsafe extern "system" fn set_index_buffer(p: *mut Com<GraphicsList>, view: *const IndexView) {
+    let _scope = owner_scope(Owner::TitleGraphics);
     // SAFETY: the title's view, or null for none.
     let Some(v) = (unsafe { view.as_ref() }).copied() else { return rec(p).draw_state(|s| s.index = None) };
-    let host = target_at(v.address, true).map(|(t, host, _)| {
-        let into = v.address - t.viewed.address;
-        // SAFETY: a live host buffer.
-        let at = unsafe { host.GetGPUVirtualAddress() } + t.offset + into;
-        let bytes = u64::from(v.bytes).min(t.viewed.width.saturating_sub(into)) as u32;
-        D3D12_INDEX_BUFFER_VIEW { BufferLocation: at, SizeInBytes: bytes, Format: DXGI_FORMAT(v.format as i32) }
-    });
-    if host.is_none() {
-        failed(E_INVALIDARG, "command list::IASetIndexBuffer", || format!("p = {p:?}, view = {v:?}: no buffer holds the address"));
-    }
+    const SITE: &str = "command list::IASetIndexBuffer";
+    let host = match target_at(v.address, true) {
+        Some((t, host, _)) => {
+            let into = t.offset + (v.address - t.viewed.address);
+            // SAFETY: a live host buffer.
+            let (base, width) = unsafe { (host.GetGPUVirtualAddress(), host.GetDesc().Width) };
+            let bytes = u64::from(v.bytes).min(t.viewed.width.saturating_sub(v.address - t.viewed.address));
+            if into + bytes > width {
+                failed(E_NOTIMPL, SITE, || format!("p = {p:?}, view = {v:?}: the indices run across runs of title memory"));
+                None
+            } else {
+                Some(D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: base + into,
+                    SizeInBytes: bytes as u32,
+                    Format: DXGI_FORMAT(v.format as i32),
+                })
+            }
+        }
+        None => {
+            failed(E_INVALIDARG, SITE, || format!("p = {p:?}, view = {v:?}: no buffer holds the address"));
+            None
+        }
+    };
     rec(p).draw_state(|s| s.index = host);
 }
 
