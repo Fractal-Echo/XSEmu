@@ -3014,6 +3014,7 @@ mod graphics {
                 l.RSSetViewports(&[D3D12_VIEWPORT { Width: 16.0, Height: 16.0, MaxDepth: 1.0, ..Default::default() }]);
                 l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { right: 16, bottom: 16, ..Default::default() }]);
                 l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                l.SetDescriptorHeaps(&[Some(device.bindless.heap.clone()), Some(device.bindless.sampler_heap.clone())]);
                 l.SetGraphicsRootSignature(&root);
                 let base = constants.GetGPUVirtualAddress();
                 for (param, stage) in Stage::ALL.iter().enumerate() {
