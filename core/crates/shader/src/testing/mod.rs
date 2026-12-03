@@ -1371,6 +1371,10 @@ fn lds_cases() -> Vec<Case> {
                 memory: Vec::new(),
                 images: Vec::new(),
             }
+        })
+        .collect()
+}
+
 /// The integer dot products on hashed lanes: `v_dot4c_i32_i8` accumulating into its destination from VGPRs, an SGPR and
 /// a literal; the VOP3P ones with the identity halves and with `opsel`/`opsel_hi` picking halves of a VGPR and of a
 /// literal, and an SGPR accumulator.
