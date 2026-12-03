@@ -87,8 +87,8 @@ pub struct Device {
     pub code: super::code::CodeArena,
     /// The page pools the title registered.
     pub page_pools: super::pages::Pools,
-    /// The memory model's page remap, once it has one.
-    pub remapper: Mutex<Option<Arc<dyn super::pages::Remapper>>>,
+    /// The memory model's page remap; tests put their own.
+    pub remap: Mutex<xsemu_memory::pages::Remapper>,
     _null_constant_buffer: Region,
 }
 
@@ -113,6 +113,7 @@ impl Device {
             return;
         }
         let _scope = owner_scope(Owner::TitleGraphics);
+        let _placing = super::resource::placing();
         match Resource::placed_at(device, address, *desc, 0, None) {
             Ok(r) => {
                 let r = ComPtr::new(r);
@@ -181,7 +182,7 @@ impl Device {
             graphics_root: OnceLock::new(),
             code: Default::default(),
             page_pools: Default::default(),
-            remapper: Mutex::new(None),
+            remap: Mutex::new(xsemu_memory::pages::remap),
             _null_constant_buffer: null_cb,
         })
     }
@@ -376,8 +377,8 @@ unsafe extern "system" fn create_queue(p: This, desc: *const QueueDesc, iid: *co
     let hr: Hresult = (move || -> Hresult {
         // SAFETY: the title's description, or null.
         let Some(d) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
-        let Some(kind) = Kind::from_console(d.kind) else { return E_INVALIDARG };
-        made(Queue::new(me(p), kind, d.flags, d.priority), iid, out)
+        let Some(kind) = Kind::of_queue(d.kind) else { return E_INVALIDARG };
+        made(Queue::new(me(p), kind, d.kind, d.flags, d.priority), iid, out)
     })();
     // SAFETY: the title's inputs, read only to describe a failure.
     super::failures::failed(hr, "ID3D12Device::CreateCommandQueue", || {
@@ -396,8 +397,8 @@ unsafe extern "system" fn create_queue_x(p: This, desc: *const QueueDescX, iid: 
     let hr: Hresult = (move || -> Hresult {
         // SAFETY: the title's description, or null.
         let Some(d) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
-        let Some(kind) = Kind::from_console(d.kind) else { return E_INVALIDARG };
-        made(Queue::new(me(p), kind, d.flags, 0), iid, out)
+        let Some(kind) = Kind::of_queue(d.kind) else { return E_INVALIDARG };
+        made(Queue::new(me(p), kind, d.kind, d.flags, 0), iid, out)
     })();
     // SAFETY: the title's inputs, read only to describe a failure.
     super::failures::failed(hr, "ID3D12Device::CreateCommandQueueX", || {
@@ -642,6 +643,7 @@ unsafe extern "system" fn create_placed_x(
         }
         // SAFETY: as above.
         let clear = unsafe { clear.as_ref() };
+        let _placing = super::resource::placing();
         hand_resource(Resource::placed_at(me(p), address, *desc, state, clear), iid, out)
     })();
     // SAFETY: the title's inputs, read only to describe a failure.
@@ -1381,6 +1383,7 @@ unsafe extern "system" fn create_placed(
         };
         // SAFETY: the title's clear value, or null.
         let clear = unsafe { clear.as_ref() };
+        let _placing = super::resource::placing();
         hand_resource(Resource::placed_at(me(p), address, *desc, state, clear), iid, out)
     })();
     // SAFETY: the title's inputs, read only to describe a failure.

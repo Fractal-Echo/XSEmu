@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
+use xsemu_memory::pages::{RemapError, Remapper};
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::thread::{Role, spawn};
@@ -27,7 +28,7 @@ use super::device::Device;
 use super::fence::Fence;
 use super::frame::{PlaneParams, ScreenFrame};
 use super::list::{Batch, recorder};
-use super::pages::{self, PAGE, Range, Remap, RemapError, Remapper};
+use super::pages::{self, PAGE, Range, Remap};
 use super::timing::Timer;
 use super::{failures, labels};
 
@@ -79,7 +80,7 @@ enum Op {
 /// A page remap waiting for the queue's work before it.
 struct Remapping {
     remaps: Vec<Remap>,
-    remapper: Arc<dyn Remapper>,
+    remap: Remapper,
     device: ComPtr<Device>,
     /// `PENDING` until the submit thread takes it (`RUNNING`) or its caller gives up (`CANCELLED`).
     state: Arc<AtomicU8>,
@@ -94,6 +95,10 @@ enum Remapped {
     Done,
     /// The queue's work before it didn't finish in `labels::LIMIT`; nothing was remapped.
     Busy,
+    /// A run of it lies under a live buffer placed on title memory (the run's start and the
+    /// buffer's address), whose host resources and directory entries name the old pages; nothing
+    /// was remapped.
+    UnderBuffer(u64, u64),
     Refused(RemapError),
 }
 
@@ -132,7 +137,8 @@ const HARVEST: std::time::Duration = std::time::Duration::from_millis(100);
 static QUEUES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
 impl Queue {
-    pub fn new(device: ComPtr<Device>, kind: Kind, flags: u32, pc_priority: i32) -> windows::core::Result<Queue> {
+    /// A queue of `kind` the title asked for as type `console`, which its `GetDesc` reports.
+    pub fn new(device: ComPtr<Device>, kind: Kind, console: u32, flags: u32, pc_priority: i32) -> windows::core::Result<Queue> {
         let host_desc = D3D12_COMMAND_QUEUE_DESC {
             Type: kind.host(),
             Priority: host_priority(flags, pc_priority),
@@ -167,11 +173,11 @@ impl Queue {
         })
         .map_err(|e| windows::core::Error::new(windows::core::HRESULT(super::com::E_FAIL), e.to_string()))?;
         Ok(Queue {
-            fields: QueueFields { kind: kind.console(), _pad: 0 },
+            fields: QueueFields { kind: console, _pad: 0 },
             host,
             kind,
             name,
-            desc: QueueDesc { kind: kind.console(), priority: pc_priority, flags, node_mask: 0 },
+            desc: QueueDesc { kind: console, priority: pc_priority, flags, node_mask: 0 },
             ops: Some(tx),
             thread: Some(thread),
             streaming: Mutex::new(Vec::new()),
@@ -267,7 +273,13 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, op
             if r.state.compare_exchange(PENDING, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_err() {
                 return;
             }
-            let outcome = match r.remapper.remap(&r.remaps) {
+            let _remapping = super::resource::remapping();
+            let under = r.remaps.iter().find_map(|m| Some((m.at, super::resource::title_buffer_over(m.at, m.pages * PAGE)?)));
+            if let Some((at, buffer)) = under {
+                let _ = r.done.send(Remapped::UnderBuffer(at, buffer));
+                return;
+            }
+            let outcome = match (r.remap)(&r.remaps) {
                 Ok(()) => {
                     for m in &r.remaps {
                         r.device.inner.bindless.resource_changed(m.at, m.pages * PAGE);
@@ -524,12 +536,10 @@ fn remap(q: &Queue, site: &'static str, batches: &[(u64, Vec<Range>)], pool: u64
     if remaps.is_empty() {
         return S_OK;
     }
-    let Some(remapper) = q.device.inner.remapper.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-        return fail(E_NOTIMPL, format!("page remap not available: {} runs from {:#x}", remaps.len(), remaps[0].at));
-    };
+    let remap = *q.device.inner.remap.lock().unwrap_or_else(|e| e.into_inner());
     let (done, result) = channel();
     let state = Arc::new(AtomicU8::new(PENDING));
-    q.send(Op::Remap(Remapping { remaps, remapper, device: q.device.clone(), state: state.clone(), done }));
+    q.send(Op::Remap(Remapping { remaps, remap, device: q.device.clone(), state: state.clone(), done }));
     let outcome = match result.recv_timeout(labels::LIMIT * 2) {
         Ok(o) => o,
         // Not taken yet: it never runs. Taken: it is running and answers soon.
@@ -541,7 +551,9 @@ fn remap(q: &Queue, site: &'static str, batches: &[(u64, Vec<Range>)], pool: u64
     match outcome {
         Remapped::Done => S_OK,
         Remapped::Busy => fail(E_FAIL, format!("the queue's work before the remap didn't finish in {:?}; nothing remapped", labels::LIMIT)),
-        Remapped::Refused(e) => fail(E_FAIL, format!("the memory model refused the remap: {e:?}")),
+        Remapped::UnderBuffer(at, buffer) => fail(E_NOTIMPL, format!("a remap at {at:#x} under a live buffer placed at {buffer:#x}")),
+        Remapped::Refused(RemapError::Unavailable) => fail(E_NOTIMPL, format!("{}", RemapError::Unavailable)),
+        Remapped::Refused(e) => fail(E_FAIL, format!("the memory model refused the remap: {e}")),
     }
 }
 
