@@ -126,7 +126,13 @@ pub(super) fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_B
                     r.states.set(b.subresource(), b.after());
                 }
                 let writable = resource(b.a).is_some_and(Resource::shader_writable);
-                let map = if writable { states::host_buffer_state } else { states::host_state };
+                let map = if writable {
+                    states::host_buffer_state
+                } else if resource(b.a).is_some_and(|r| !r.takes_uav()) {
+                    states::host_state_without_uav
+                } else {
+                    states::host_state
+                };
                 let (before, after) = (map(b.before()), map(b.after()));
                 if writable && states::shared_with_fixed_function(b.after()) {
                     failures::failed(
