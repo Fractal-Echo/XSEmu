@@ -337,12 +337,12 @@ impl DescriptorHeap {
         // The console names a shader-visible table by a 32-bit user SGPR, so those heaps sit below
         // 4 GiB, where that address is the whole address.
         let mut region = if shader_visible {
-            Region::reserve_below(u32::MAX.into(), len, Owner::GpuDescriptors, mirrored).map_err(|e| {
+            Region::reserve_below(u32::MAX.into(), len, Owner::TitleGraphics, mirrored).map_err(|e| {
                 eprintln!("xsemu-core: d3d12_xs: no room below 4 GiB for a shader-visible descriptor heap of {len:#x} bytes: {e}");
                 std::io::Error::from(std::io::ErrorKind::OutOfMemory)
             })?
         } else {
-            Region::reserve(None, len, Owner::GpuDescriptors)?
+            Region::reserve(None, len, Owner::TitleGraphics)?
         };
         region.commit(0, len, Protect::ReadWrite)?;
         let sampler = desc.Type.0 != CBV_SRV_UAV;
