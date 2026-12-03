@@ -772,6 +772,7 @@ fn memory_cases() -> Vec<Case> {
         .chain(int16_cases())
         .chain(f16_cases())
         .chain(f16_transcendental_cases())
+        .chain(packed_cases())
         .chain(format_cases())
         .collect()
 }
@@ -1607,6 +1608,107 @@ fn f16_transcendental_cases() -> Vec<Case> {
             floats: vec![false; dump.len()],
             dump: dump.clone(),
             memory: vec![(RANGE_PAGE, memory.clone())],
+            images: Vec::new(),
+        })
+        .collect()
+}
+
+/// The packed operations on hashed halves of every exponent but infinity's: each f16 and 16-bit integer one, with
+/// `opsel` and `opsel_hi` picking each source's halves, `neg` and `neg_hi`, `clamp`, inline and literal constants (an
+/// inline float's high half 0), VOP2's `v_pk_fmac_f16`, the fma mix forms on fp32 and half sources, and min and max of
+/// zeros of each sign, packed and not.
+fn packed_cases() -> Vec<Case> {
+    use crate::isa::InlineFloat::*;
+    use Operand::*;
+    let v = Vgpr;
+    let mut a = Asm::new();
+    for (r, k) in [(1, 0x9E37_79B9u32), (2, 0x85EB_CA6B), (3, 0xC2B2_AE35)] {
+        a.v("v_mul_lo_u32", r, &[v(0), Literal(k)]);
+        a.v("v_and_b32", r, &[Literal(0xFBFF_FBFF), v(r)]);
+    }
+    a.v("v_cvt_f32_i32", 5, &[v(2)]);
+    a.v("v_subrev_nc_u32", 6, &[Int(40), v(0)]);
+    a.v("v_ldexp_f32", 5, &[v(5), v(6)]);
+    let (x, y, z, w) = (v(1), v(2), v(3), v(5));
+    type Packed<'a> = (&'a str, &'a [Operand], u8, u8, u8, u8, bool);
+    let ops: [Packed; 34] = [
+        ("v_pk_add_f16", &[x, y], 0, 0b11, 0, 0, false),
+        ("v_pk_add_f16", &[x, Float(One)], 0b01, 0b10, 0, 0b10, true),
+        ("v_pk_mul_f16", &[x, y], 0b10, 0b01, 0b01, 0b10, false),
+        ("v_pk_mul_f16", &[x, Float(InvTwoPi)], 0, 0b11, 0b10, 0, false),
+        ("v_pk_fma_f16", &[x, y, z], 0, 0b111, 0, 0, false),
+        ("v_pk_fma_f16", &[x, y, z], 0b101, 0b011, 0b100, 0b001, true),
+        ("v_pk_min_f16", &[x, y], 0, 0b11, 0, 0, false),
+        ("v_pk_min_f16", &[x, y], 0b11, 0, 0b10, 0b01, false),
+        ("v_pk_max_f16", &[x, Float(NegFour)], 0, 0b11, 0, 0, false),
+        ("v_pk_max_f16", &[x, y], 0b01, 0b10, 0b01, 0b11, true),
+        ("v_pk_min_f16", &[Int(0), Int(0)], 0, 0b11, 0b10, 0b01, false),
+        ("v_pk_max_f16", &[Int(0), Int(0)], 0, 0b11, 0b01, 0b10, false),
+        ("v_pk_add_u16", &[x, y], 0, 0b11, 0, 0, false),
+        ("v_pk_add_u16", &[x, y], 0b01, 0b10, 0, 0, true),
+        ("v_pk_add_i16", &[x, y], 0, 0b11, 0, 0, true),
+        ("v_pk_sub_u16", &[x, y], 0, 0b11, 0, 0, true),
+        ("v_pk_sub_i16", &[x, y], 0b10, 0b11, 0, 0, true),
+        ("v_pk_sub_i16", &[x, Int(-3)], 0, 0b11, 0, 0, false),
+        ("v_pk_mul_lo_u16", &[x, y], 0, 0b11, 0, 0, false),
+        ("v_pk_mul_lo_u16", &[x, Float(Two)], 0, 0b11, 0, 0, false),
+        ("v_pk_mad_u16", &[x, y, z], 0, 0b111, 0, 0, false),
+        ("v_pk_mad_i16", &[x, y, Literal(0x8001_7FFF)], 0b100, 0b011, 0, 0, false),
+        ("v_pk_lshlrev_b16", &[x, y], 0, 0b11, 0, 0, false),
+        ("v_pk_lshrrev_b16", &[y, z], 0b01, 0b10, 0, 0, false),
+        ("v_pk_ashrrev_i16", &[z, x], 0, 0b11, 0, 0, false),
+        ("v_pk_max_u16", &[x, y], 0, 0b11, 0, 0, false),
+        ("v_pk_max_i16", &[x, Literal(0x0100_FF00)], 0, 0b11, 0, 0, false),
+        ("v_pk_min_u16", &[x, y], 0b11, 0b00, 0, 0, false),
+        ("v_pk_min_i16", &[x, Int(-16)], 0, 0b11, 0, 0, false),
+        ("v_fma_mix_f32", &[x, y, z], 0, 0b111, 0, 0, false),
+        ("v_fma_mix_f32", &[x, w, z], 0b101, 0b101, 0b010, 0b100, false),
+        ("v_fma_mix_f32", &[w, Float(Half), y], 0b100, 0b100, 0b001, 0, true),
+        ("v_fma_mixlo_f16", &[x, y, z], 0b011, 0b111, 0b100, 0b001, false),
+        ("v_fma_mixhi_f16", &[w, x, Float(NegTwo)], 0b010, 0b010, 0, 0, true),
+    ];
+    let first = 10u8;
+    let d = first + ops.len() as u8;
+    for r in first..d + 5 {
+        a.v("v_mov_b32", r, &[z]);
+    }
+    for (k, (name, src, opsel, opsel_hi, neg, neg_hi, clamp)) in ops.iter().enumerate() {
+        let mut valu = Valu {
+            enc: Some(ValuEnc::Vop3p),
+            vdst: first + k as u8,
+            opsel: *opsel,
+            opsel_hi: *opsel_hi,
+            neg: *neg,
+            neg_hi: *neg_hi,
+            clamp: *clamp,
+            ..Valu::default()
+        };
+        for (i, s) in src.iter().enumerate() {
+            valu.src[i] = Some(*s);
+        }
+        a.inst(op(name), Fields::Valu(valu));
+    }
+    a.v("v_pk_fmac_f16", d, &[x, y]);
+    a.v("v_pk_fmac_f16", d + 1, &[Float(NegHalf), y]);
+    a.v3("v_min_f16", d + 2, None, &[Int(0), Int(0)], 0b01, 0);
+    a.v3("v_max3_f16", d + 3, None, &[Int(0), Int(0), Int(0)], 0b011, 0);
+    a.v3("v_med3_f16", d + 4, None, &[Int(0), Int(0), Int(0)], 0b101, 0);
+    let code = a.finish();
+    let dump: Vec<Operand> = (first..d + 5).map(v).collect();
+    let floats = ops.iter().map(|o| o.0 == "v_fma_mix_f32").chain([false; 5]).collect::<Vec<_>>();
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| Case {
+            pixel: None,
+            name: format!("packed-{}", wave.lanes()),
+            code: code.clone(),
+            wave,
+            threads: 64,
+            groups: 1,
+            user_data: Vec::new(),
+            floats: floats.clone(),
+            dump: dump.clone(),
+            memory: Vec::new(),
             images: Vec::new(),
         })
         .collect()

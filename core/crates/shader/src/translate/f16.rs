@@ -69,21 +69,21 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
         }
         "v_min_f16" | "v_max_f16" => {
             let (a, b) = (s(cx, 0)?, s(cx, 1)?);
-            binary(cx, if name == "v_min_f16" { 36 } else { 35 }, a, b)
+            if name == "v_min_f16" { min(cx, a, b) } else { max(cx, a, b) }
         }
         "v_min3_f16" | "v_max3_f16" | "v_med3_f16" => {
             let (a, b, c) = (s(cx, 0)?, s(cx, 1)?, s(cx, 2)?);
             match name {
                 "v_min3_f16" | "v_max3_f16" => {
-                    let code = if name == "v_min3_f16" { 36 } else { 35 };
-                    let t = binary(cx, code, a, b);
-                    binary(cx, code, t, c)
+                    let f = if name == "v_min3_f16" { min } else { max };
+                    let t = f(cx, a, b);
+                    f(cx, t, c)
                 }
                 _ => {
-                    let lo = binary(cx, 36, a, b);
-                    let hi = binary(cx, 35, a, b);
-                    let t = binary(cx, 36, hi, c);
-                    binary(cx, 35, lo, t)
+                    let lo = min(cx, a, b);
+                    let hi = max(cx, a, b);
+                    let t = min(cx, hi, c);
+                    max(cx, lo, t)
                 }
             }
         }
@@ -365,7 +365,7 @@ pub(super) fn narrow(cx: &mut Ctx<'_, '_>, x: Value) -> Value {
 /// `a * b + c` of fp32 values widened from halves, its sum rounded to odd: `a * b` is exact (22 bits), the sum's
 /// rounding error is found exactly (Knuth's two-sum, every term far above fp32's denormals), and an inexact sum with an
 /// even last bit steps one unit toward the error. Narrowing that rounds as narrowing the exact value would.
-fn fma(cx: &mut Ctx<'_, '_>, a: Value, b: Value, c: Value) -> Value {
+pub(super) fn fma(cx: &mut Ctx<'_, '_>, a: Value, b: Value, c: Value) -> Value {
     let p = cx.b.bin(BinOp::Mul, a, b);
     let s = cx.b.bin(BinOp::Add, p, c);
     let bb = cx.b.bin(BinOp::Sub, s, p);
@@ -392,6 +392,27 @@ fn fma(cx: &mut Ctx<'_, '_>, a: Value, b: Value, c: Value) -> Value {
     let delta = cx.b.select(step, delta, zero);
     let bits = cx.b.bin(BinOp::Add, bits, delta);
     cx.bitcast(bits, cx.t.f32)
+}
+
+/// The smaller of fp32 `a` and `b`, -0 below +0 as on the console (the host's `FMin` may take either zero).
+pub(super) fn min(cx: &mut Ctx<'_, '_>, a: Value, b: Value) -> Value {
+    zeros(cx, BinOp::Or, 36, a, b)
+}
+
+/// The larger of fp32 `a` and `b`, +0 above -0.
+pub(super) fn max(cx: &mut Ctx<'_, '_>, a: Value, b: Value) -> Value {
+    zeros(cx, BinOp::And, 35, a, b)
+}
+
+/// `FMin` or `FMax` of `a` and `b`, but for equal ones their bits combined by `sign`, so a zero of each sign gives -0 by
+/// `Or` and +0 by `And`.
+fn zeros(cx: &mut Ctx<'_, '_>, sign: BinOp, code: i64, a: Value, b: Value) -> Value {
+    let r = binary(cx, code, a, b);
+    let equal = cx.b.cmp(Pred::FOeq, a, b);
+    let (x, y) = (cx.bitcast(a, cx.t.i32), cx.bitcast(b, cx.t.i32));
+    let both = cx.b.bin(sign, x, y);
+    let both = cx.bitcast(both, cx.t.f32);
+    cx.b.select(equal, both, r)
 }
 
 fn unary(cx: &mut Ctx<'_, '_>, code: i64, x: Value) -> Value {

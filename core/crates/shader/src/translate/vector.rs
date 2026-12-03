@@ -106,11 +106,14 @@ fn plain(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
     if super::f16::takes(op) {
         return super::f16::lower(cx, op, v);
     }
+    if super::packed::takes(op) {
+        return super::packed::lower(cx, op, v);
+    }
     let compare16 = name.starts_with("v_cmp") && (name.ends_with("_u16") || name.ends_with("_i16") || name.ends_with("_f16"));
     if v.opsel != 0 && !compare16 {
         return Err(Refusal::Form(op, "16-bit halves"));
     }
-    let half = name.contains("f16") || name.contains("16_") || name.ends_with("16") || name.starts_with("v_pk_");
+    let half = name.contains("f16") || name.contains("16_") || name.ends_with("16");
     if half && !compare16 && !matches!(name, "v_cvt_pkrtz_f16_f32" | "v_sad_u16") {
         return Err(Refusal::Op(op));
     }

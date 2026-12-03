@@ -37,7 +37,7 @@ pub fn narrow(x: f64) -> u16 {
 pub fn op(name: &str, s: &[f32; 3], d: f32, k: f32, clamp: bool) -> Option<u16> {
     let (a, b, c) = (s[0], s[1], s[2]);
     let fma = |x: f32, y: f32, z: f32| f64::from(x) * f64::from(y) + f64::from(z);
-    let med3 = |a: f32, b: f32, c: f32| a.min(b).max(a.max(b).min(c));
+    let med3 = |a: f32, b: f32, c: f32| max(min(a, b), min(max(a, b), c));
     let tau = std::f32::consts::TAU;
     let r: f64 = match &name[2..] {
         "add_f16" => (a + b).into(),
@@ -48,10 +48,10 @@ pub fn op(name: &str, s: &[f32; 3], d: f32, k: f32, clamp: bool) -> Option<u16> 
         "fmac_f16" => fma(a, b, d),
         "fmamk_f16" => fma(a, k, b),
         "fmaak_f16" => fma(a, b, k),
-        "min_f16" => a.min(b).into(),
-        "max_f16" => a.max(b).into(),
-        "min3_f16" => a.min(b).min(c).into(),
-        "max3_f16" => a.max(b).max(c).into(),
+        "min_f16" => min(a, b).into(),
+        "max_f16" => max(a, b).into(),
+        "min3_f16" => min(min(a, b), c).into(),
+        "max3_f16" => max(max(a, b), c).into(),
         "med3_f16" => med3(a, b, c).into(),
         "rcp_f16" => (1.0 / a).into(),
         "sqrt_f16" => a.sqrt().into(),
@@ -78,8 +78,35 @@ pub fn op(name: &str, s: &[f32; 3], d: f32, k: f32, clamp: bool) -> Option<u16> 
         }
         _ => return None,
     };
-    let r = if clamp { if r.is_nan() { 0.0 } else { r.clamp(0.0, 1.0) } } else { r };
+    let r = if clamp { saturate(r) } else { r };
     Some(narrow(r))
+}
+
+/// The smaller of `a` and `b`, -0 below +0.
+pub fn min(a: f32, b: f32) -> f32 {
+    if a == b && a.is_sign_negative() {
+        a
+    } else if a == b {
+        b
+    } else {
+        a.min(b)
+    }
+}
+
+/// The larger of `a` and `b`, +0 above -0.
+pub fn max(a: f32, b: f32) -> f32 {
+    if a == b && a.is_sign_positive() {
+        a
+    } else if a == b {
+        b
+    } else {
+        a.max(b)
+    }
+}
+
+/// `clamp`: `x` in [+0, 1], NaN and -0 as +0.
+pub fn saturate(x: f64) -> f64 {
+    if x.is_nan() || x <= 0.0 { 0.0 } else { x.min(1.0) }
 }
 
 /// `v_ldexp_f16`: `a` times 2 to the signed short `n`.

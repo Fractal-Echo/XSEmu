@@ -1454,8 +1454,9 @@ impl State {
         }
         let permlane = matches!(name, "v_permlane16_b32" | "v_permlanex16_b32");
         let dot = name.starts_with("v_dot") && !name.contains("f16");
-        let sixteen = integer16(name) || float16(name) || (name.starts_with("v_cmp") && name.ends_with("_f16"));
-        let saturates = matches!(name, "v_add_nc_u16" | "v_add_nc_i16" | "v_sub_nc_u16" | "v_sub_nc_i16") || float16(name);
+        let packed = name.starts_with("v_pk_") || name.starts_with("v_fma_mix");
+        let sixteen = integer16(name) || float16(name) || packed || (name.starts_with("v_cmp") && name.ends_with("_f16"));
+        let saturates = matches!(name, "v_add_nc_u16" | "v_add_nc_i16" | "v_sub_nc_u16" | "v_sub_nc_i16") || float16(name) || packed;
         if (v.opsel != 0 && !permlane && !dot && !sixteen) || (v.clamp && !saturates) || v.omod != 0 {
             return err(format!("{name} with a modifier the reference doesn't take"));
         }
@@ -1563,7 +1564,7 @@ impl State {
                         _ => (field & ones) << offset,
                     };
                 }
-                if op.half_result() && self.sdwa.is_none() {
+                if op.half_result() && self.sdwa.is_none() && !name.starts_with("v_fma_mix") {
                     let old = self.v[l][usize::from(v.vdst)];
                     r = if v.opsel & 8 != 0 { old & 0xFFFF | r << 16 } else { old & 0xFFFF_0000 | r & 0xFFFF };
                 }
@@ -1674,20 +1675,93 @@ impl State {
         Ok(x)
     }
 
+    /// A packed operation's dword: the low half from each source's half `opsel` picks, the high from the one `opsel_hi`
+    /// picks (VOP2's `v_pk_fmac_f16` the low and the high halves), with `neg` and `neg_hi` on f16 halves' signs. An inline
+    /// float is an f16 operation's half in the low half and 0 in the high one.
+    fn packed(&self, name: &str, v: &Valu, l: usize) -> Result<u32, String> {
+        let stem = &name[5..];
+        let float = name.ends_with("_f16");
+        let (opsel, opsel_hi) = if v.enc == Some(ValuEnc::Vop3p) { (v.opsel, v.opsel_hi) } else { (0, 0b111) };
+        if !float && (v.neg | v.neg_hi) != 0 {
+            return err("negated integer halves");
+        }
+        let word = |i: usize| match v.src[i] {
+            Some(Operand::Float(f)) if float => Ok(u32::from(f.half_bits())),
+            _ => self.u(v, i, l),
+        };
+        let mut out = 0;
+        for (part, picks, negs) in [(0, opsel, v.neg), (1, opsel_hi, v.neg_hi)] {
+            let mut h = [0u16; 3];
+            for (i, x) in h.iter_mut().enumerate().filter(|(i, _)| v.src[*i].is_some()) {
+                *x = (word(i)? >> if (picks >> i) & 1 != 0 { 16 } else { 0 }) as u16
+                    ^ if float && (negs >> i) & 1 != 0 { 0x8000 } else { 0 };
+            }
+            let r = if float {
+                let d = hf::widen((self.v[l][usize::from(v.vdst)] >> (16 * part)) as u16);
+                hf::op(&format!("v_{stem}"), &h.map(hf::widen), d, 0.0, v.clamp).ok_or_else(|| missing(name))?
+            } else {
+                let signed = stem.ends_with("i16");
+                let [a, b, c] = h.map(|x| if signed { i64::from(x as i16) } else { i64::from(x) });
+                let r = match stem {
+                    "add_u16" | "add_i16" => a + b,
+                    "sub_u16" | "sub_i16" => a - b,
+                    "mul_lo_u16" => a * b,
+                    "mad_u16" | "mad_i16" => a * b + c,
+                    "lshlrev_b16" => b << (a & 15),
+                    "lshrrev_b16" | "ashrrev_i16" => b >> (a & 15),
+                    "max_u16" | "max_i16" => a.max(b),
+                    "min_u16" | "min_i16" => a.min(b),
+                    _ => return err(missing(name)),
+                };
+                let r = match (v.clamp, stem.starts_with("add") || stem.starts_with("sub")) {
+                    (false, _) => r,
+                    (true, true) if signed => r.clamp(-0x8000, 0x7FFF),
+                    (true, true) => r.clamp(0, 0xFFFF),
+                    (true, false) => return err(format!("{name} with clamp")),
+                };
+                r as u16
+            };
+            out |= u32::from(r) << (16 * part);
+        }
+        Ok(out)
+    }
+
+    /// `v_fma_mix_f32` and its f16 forms: each source an fp32 register, or where `opsel_hi` sets its bit the f16 half
+    /// `opsel` picks, with `neg_hi` its `abs`; one fused multiply-add in fp32, then for mixlo and mixhi narrowed into the
+    /// destination's low or high half.
+    fn mix(&self, name: &str, v: &Valu, l: usize) -> Result<u32, String> {
+        let mut s = [0.0f32; 3];
+        for (i, x) in s.iter_mut().enumerate() {
+            let half = (v.opsel_hi >> i) & 1 != 0;
+            *x = match v.src[i] {
+                Some(Operand::Float(_)) if half => return err(format!("{name} with an inline float half")),
+                _ if half => hf::widen((self.u(v, i, l)? >> if (v.opsel >> i) & 1 != 0 { 16 } else { 0 }) as u16),
+                _ => self.input(self.u(v, i, l)?),
+            };
+            if (v.neg_hi >> i) & 1 != 0 {
+                *x = x.abs();
+            }
+            if (v.neg >> i) & 1 != 0 {
+                *x = -*x;
+            }
+        }
+        let r = s[0].mul_add(s[1], s[2]);
+        let r = if v.clamp { hf::saturate(r.into()) as f32 } else { r };
+        let old = self.v[l][usize::from(v.vdst)];
+        let h = u32::from(hf::narrow(r.into()));
+        Ok(match name {
+            "v_fma_mix_f32" => r.to_bits(),
+            "v_fma_mixlo_f16" => old & 0xFFFF_0000 | h,
+            _ => old & 0xFFFF | h << 16,
+        })
+    }
+
     /// An f16 operation's result: its 16 bits, or the 32 of the packing ones and `v_cvt_f32_f16`.
     fn f16_lane(&self, name: &str, v: &Valu, l: usize) -> Result<u32, String> {
         let w = |i: usize| -> Result<f32, String> { Ok(hf::widen(self.h16(v, i, l, true)?)) };
         let int = |r: i32| if v.clamp { err(format!("{name} with clamp")) } else { Ok(r as u32 & 0xFFFF) };
         let pack = |lo: i32, hi: i32| (lo as u32 & 0xFFFF) | (hi as u32) << 16;
-        let saturate = |x: f64| {
-            if !v.clamp {
-                x
-            } else if x.is_nan() {
-                0.0
-            } else {
-                x.clamp(0.0, 1.0)
-            }
-        };
+        let saturate = |x: f64| if v.clamp { hf::saturate(x) } else { x };
         let signed = name.contains("i16");
         Ok(match name {
             "v_ldexp_f16" => hf::narrow(saturate(hf::ldexp(w(0)?, self.h16(v, 1, l, false)? as i16))).into(),
@@ -1808,6 +1882,12 @@ impl State {
         }
         if float16(name) {
             return Ok((Some(self.f16_lane(name, v, l)?), false));
+        }
+        if name.starts_with("v_pk_") {
+            return Ok((Some(self.packed(name, v, l)?), false));
+        }
+        if name.starts_with("v_fma_mix") {
+            return Ok((Some(self.mix(name, v, l)?), false));
         }
         let r: u32 = match name {
             "v_mov_b32" => u(0)?,
