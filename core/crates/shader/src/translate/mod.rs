@@ -299,6 +299,7 @@ fn translate_with(
             .map(|p| (native.stage.user_sgpr(p.user_data), p.root))
             .collect();
         cx.lds_bytes = native.lds_bytes;
+        cx.vgprs = native.vgprs;
         cx.refused = refused;
         match (&native.io, &pixel) {
             (StageIo::Cs(io), _) => {
@@ -580,6 +581,8 @@ pub(crate) struct Ctx<'m, 'p> {
     /// The program's LDS allocation in bytes, and its groupshared array once an instruction uses it.
     lds_bytes: u32,
     lds: Option<Value>,
+    /// The program's VGPR allocation: v0 up to this, what a relative move's index is checked against.
+    vgprs: u16,
 }
 
 impl<'m, 'p> Ctx<'m, 'p> {
@@ -633,6 +636,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             double_ext: false,
             lds_bytes: 0,
             lds: None,
+            vgprs: 256,
         }
     }
 

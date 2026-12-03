@@ -91,9 +91,11 @@ impl Image {
     }
 }
 
-/// Where the image cases' table of T#s is, and their texels after it, 64 KiB an image.
 /// Every case's LDS allocation.
 pub const LDS_BYTES: u32 = 4096;
+/// Every case's VGPR allocation, which a relative move's index is checked against.
+pub const CASE_VGPRS: u16 = 256;
+/// Where the image cases' table of T#s is, and their texels after it, 64 KiB an image.
 pub const IMAGE_TABLE: u64 = 0x4_0000_0000;
 pub const IMAGE_TEXELS: u64 = IMAGE_TABLE + 0x1_0000;
 
@@ -157,7 +159,7 @@ impl Case {
         NativeProgram {
             stage: self.stage(),
             wave: self.wave,
-            vgprs: 256,
+            vgprs: CASE_VGPRS,
             sgprs: 106,
             lds_bytes: LDS_BYTES,
             layout,
@@ -761,6 +763,8 @@ pub fn suite() -> Vec<Case> {
     out.extend(shift64_cases());
     out.extend(bit_scan_cases());
     out.extend(cube_cases());
+    out.extend(perm_cases());
+    out.extend(relative_cases());
     out.extend(permlane_cases());
     out.extend(exports());
     out.extend(compressed_exports());
@@ -1651,6 +1655,107 @@ fn bit_scan_cases() -> Vec<Case> {
             Case {
                 pixel: None,
                 name: format!("bit-scan-{}", wave.lanes()),
+                code: a.finish(),
+                wave,
+                threads: 64,
+                groups: 1,
+                user_data: Vec::new(),
+                floats: vec![false; dump.len()],
+                dump,
+                memory: Vec::new(),
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// The sources of the `v_perm_b32` cases: `a`, `b`, a constant selector and one in an SGPR.
+pub const PERM_SOURCES: [u32; 4] = [0x807F_01FE, 0x0FF0_8142, 0x0C0B_0804, 0x0705_0301];
+
+/// `v_perm_b32` of [`PERM_SOURCES`]: by a selector per lane (thread `t`'s bytes `4t` to `4t + 3`, so every selector
+/// byte comes up), by the constant one and by the one in an SGPR.
+fn perm_cases() -> Vec<Case> {
+    use Operand::*;
+    let v = Vgpr;
+    let [a_bits, b_bits, constant, scalar] = PERM_SOURCES;
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let mut a = Asm::new();
+            a.v("v_mov_b32", 1, &[Literal(a_bits)]);
+            a.v("v_mov_b32", 2, &[Literal(b_bits)]);
+            a.v3("v_mul_lo_u32", 3, None, &[Literal(0x0404_0404), v(0)], 0, 0);
+            a.v("v_add_nc_u32", 3, &[Literal(0x0302_0100), v(3)]);
+            a.sop1("s_mov_b32", Sgpr(4), Literal(scalar));
+            a.v3("v_perm_b32", 10, None, &[v(1), v(2), v(3)], 0, 0);
+            a.v3("v_perm_b32", 11, None, &[v(1), v(2), Literal(constant)], 0, 0);
+            a.v3("v_perm_b32", 12, None, &[v(1), v(2), Sgpr(4)], 0, 0);
+            let dump: Vec<Operand> = (10..13).map(v).collect();
+            Case {
+                pixel: None,
+                name: format!("perm-{}", wave.lanes()),
+                code: a.finish(),
+                wave,
+                threads: 64,
+                groups: 1,
+                user_data: Vec::new(),
+                floats: vec![false; dump.len()],
+                dump,
+                memory: Vec::new(),
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// The relative moves, `v10` to `v19` holding `16t + k` in thread `t`: `v_movrels_b32` in range and past the VGPR
+/// allocation (reading v0), `v_movreld_b32` of a VGPR and of an SGPR, to v255 and past it (writing nothing), and
+/// under an EXEC of every other lane, `v_movrelsd_b32` and `v_movrelsd_2_b32`. Every destination starts as
+/// `0xDEAD`.
+fn relative_cases() -> Vec<Case> {
+    use Operand::*;
+    let v = Vgpr;
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let mut a = Asm::new();
+            a.v("v_lshlrev_b32", 1, &[Int(4), v(0)]);
+            for k in 0..10u8 {
+                a.v("v_add_nc_u32", 10 + k, &[Int(k as i8), v(1)]);
+            }
+            for d in [2, 3, 20, 21, 22, 23, 24, 31, 45, 255] {
+                a.v("v_mov_b32", d, &[Literal(0xDEAD)]);
+            }
+            let m0 = |a: &mut Asm, x: u32| a.sop1("s_mov_b32", M0, Literal(x));
+            m0(&mut a, 3);
+            a.v("v_movrels_b32", 2, &[v(10)]);
+            m0(&mut a, 300);
+            a.v("v_movrels_b32", 3, &[v(10)]);
+            m0(&mut a, 2);
+            a.v("v_movreld_b32", 20, &[v(12)]);
+            a.sop1("s_mov_b32", Sgpr(5), Literal(0x1234));
+            a.v("v_movreld_b32", 21, &[Sgpr(5)]);
+            m0(&mut a, 234);
+            a.v("v_movreld_b32", 21, &[v(15)]);
+            m0(&mut a, 235);
+            a.v("v_movreld_b32", 21, &[v(16)]);
+            a.sop1("s_mov_b32", ExecLo, Literal(0x5555_5555));
+            if wave == Wave::W64 {
+                a.sop1("s_mov_b32", ExecHi, Literal(0x5555_5555));
+            }
+            m0(&mut a, 1);
+            a.v("v_movreld_b32", 23, &[v(17)]);
+            a.sop1("s_mov_b32", ExecLo, Int(-1));
+            if wave == Wave::W64 {
+                a.sop1("s_mov_b32", ExecHi, Int(-1));
+            }
+            a.v("v_movrelsd_b32", 30, &[v(10)]);
+            m0(&mut a, 5 << 16 | 2);
+            a.v("v_movrelsd_2_b32", 40, &[v(10)]);
+            let dump: Vec<Operand> = [2, 3, 20, 21, 22, 23, 24, 31, 45, 255].into_iter().map(v).collect();
+            Case {
+                pixel: None,
+                name: format!("relative-{}", wave.lanes()),
                 code: a.finish(),
                 wave,
                 threads: 64,

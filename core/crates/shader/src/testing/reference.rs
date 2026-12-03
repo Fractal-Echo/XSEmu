@@ -1992,6 +1992,40 @@ impl State {
             }
             return Ok(());
         }
+        if matches!(name, "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32") {
+            if self.dpp.is_some() || self.sdwa.is_some() || v.abs | v.neg != 0 || v.clamp {
+                return err(format!("{name} with a modifier the reference doesn't take"));
+            }
+            let m0 = u64::from(self.sread(Operand::M0)?);
+            let (from, to) = match name {
+                "v_movrels_b32" => (Some(m0), None),
+                "v_movreld_b32" => (None, Some(m0)),
+                "v_movrelsd_b32" => (Some(m0), Some(m0)),
+                _ => (Some(m0 & 0xFF), Some(m0 >> 16 & 0x3FF)),
+            };
+            let source = src(0)?;
+            let read = match (from, source) {
+                (Some(index), Operand::Vgpr(base)) => Some(u64::from(base) + index),
+                (Some(_), _) => return err(format!("{name} of a relative source that isn't a VGPR")),
+                (None, _) => None,
+            };
+            let d = to.map_or(Some(usize::from(v.vdst)), |index| {
+                let at = u64::from(v.vdst) + index;
+                (at < super::CASE_VGPRS as u64).then_some(at as usize)
+            });
+            let exec = self.exec();
+            for l in (0..self.lanes).filter(|l| exec >> l & 1 != 0) {
+                let x = match read {
+                    Some(at) if at < super::CASE_VGPRS as u64 => self.v[l][at as usize],
+                    Some(_) => self.v[l][0],
+                    None => self.vread(source, l)?,
+                };
+                if let Some(d) = d {
+                    (self.v[l][d], self.vdef[l][d]) = (x, true);
+                }
+            }
+            return Ok(());
+        }
         if matches!(name, "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64") {
             let (exec, d) = (self.exec(), usize::from(v.vdst));
             for l in (0..self.lanes).filter(|l| (exec >> l) & 1 != 0) {
@@ -2462,6 +2496,18 @@ impl State {
                 a.min(b).max(a.max(b).min(c)) as u32
             }
             "v_sad_u32" => u(0)?.abs_diff(u(1)?).wrapping_add(u(2)?),
+            "v_perm_b32" => {
+                let (both, sel) = (u64::from(u(0)?) << 32 | u64::from(u(1)?), u(2)?);
+                (0..4).fold(0, |r, i| {
+                    let byte = match sel >> (8 * i) & 0xFF {
+                        s @ 0..=7 => (both >> (8 * s) & 0xFF) as u32,
+                        s @ 8..=11 => 0xFF * (both >> (16 * (s - 8) + 15) & 1) as u32,
+                        12 => 0,
+                        _ => 0xFF,
+                    };
+                    r | byte << (8 * i)
+                })
+            }
             "v_sad_u8" | "v_sad_hi_u8" | "v_sad_u16" => {
                 let (a, b, width) = (u(0)?, u(1)?, if name == "v_sad_u16" { 16 } else { 8 });
                 let part = |x: u32, k: u32| (x >> (width * k)) & ((1 << width) - 1);

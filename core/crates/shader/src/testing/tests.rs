@@ -668,3 +668,26 @@ fn the_reference_takes_cube_faces_coordinates_and_major_axes_as_rdna2_does() {
         }
     }
 }
+
+#[test]
+fn the_reference_permutes_bytes_by_every_selector_as_rdna2_does() {
+    assert_eq!(PERM_SOURCES[..2], [0x807F_01FE, 0x0FF0_8142]);
+    for case in suite().into_iter().filter(|c| c.name.starts_with("perm-")) {
+        for t in [0, 1, 2, 3, 4, 63] {
+            let by_lane = [0x0FF0_8142, 0x807F_01FE, 0xFF00_00FF, 0xFFFF_FF00].get(t as usize).copied().unwrap_or(u32::MAX);
+            assert_eq!(dump_of(&case, 0, t), vec![by_lane, 0x00FF_FFFE, 0x8001_0F81], "{} thread {t}", case.name);
+        }
+    }
+}
+
+#[test]
+fn the_reference_moves_relative_to_m0_and_drops_what_is_out_of_range() {
+    const OLD: u32 = 0xDEAD;
+    for case in suite().into_iter().filter(|c| c.name.starts_with("relative-")) {
+        for t in [0, 1, 30, 63] {
+            let w = 16 * t;
+            let gap = if t % 2 == 0 { w + 7 } else { OLD };
+            assert_eq!(dump_of(&case, 0, t), vec![w + 3, t, OLD, OLD, w + 2, 0x1234, gap, w + 1, w + 2, w + 5], "{} thread {t}", case.name);
+        }
+    }
+}
