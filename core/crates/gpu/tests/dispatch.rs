@@ -369,8 +369,8 @@ fn remap_shader() -> Vec<u8> {
     let main = b.finish();
     let mut e = Entry::new(Kind::Compute, 6);
     e.threads = [THREADS, 1, 1];
-    e.flags = 0x10 | 1 << 30;
-    e.features = 0x200_0000;
+    e.flags = 0x10 | 1 << 19 | 1 << 30;
+    e.features = 0x200_0000 | 0x4000;
     let mut cbvs = [0, 1].map(|register| Resource::new(Class::Cbv, shape::CBUFFER, 0, register, 1));
     for c in &mut cbvs {
         c.size = 32;
