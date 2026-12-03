@@ -344,6 +344,8 @@ pub(crate) struct Ctx<'m, 'p> {
     active: Option<Value>,
     /// Source 0 of the current instruction as its DPP read it.
     dpp: Option<Value>,
+    /// The current instruction's SDWA selections: its sources' parts as it reads them and the part of `vdst` it writes.
+    sdwa: Option<crate::isa::Sdwa>,
     layout: Layout,
     /// In [`Layout::Halves`], whether this host wave is the upper half.
     half: Option<Value>,
@@ -397,6 +399,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             next: 0,
             active: None,
             dpp: None,
+            sdwa: None,
             layout,
             half: None,
             sub: 0,
@@ -973,11 +976,15 @@ impl<'m, 'p> Ctx<'m, 'p> {
         }
     }
 
-    /// Writes `v[n]` in the lanes EXEC enables.
+    /// Writes `v[n]` in the lanes EXEC enables, into the part SDWA selects.
     pub fn vdst(&mut self, n: u8, v: Value) {
         let active = self.active();
         let slot = self.vgpr(n);
         let old = self.get(slot);
+        let v = match self.sdwa {
+            Some(s) => vector::sdwa_dst(self, s, v, old),
+            None => v,
+        };
         let v = self.b.select(active, v, old);
         self.set(slot, v);
     }

@@ -5,7 +5,7 @@
 //! order of the writes, so the cases keep such writes to atomics that don't depend on it.
 
 use crate::container::Wave;
-use crate::isa::{Buf, Dpp, Exp, Fields, Flat, Mimg, Op, Operand, Smem, Valu, ValuEnc, decode};
+use crate::isa::{Buf, Dpp, Exp, Fields, Flat, Mimg, Op, Operand, Sdwa, Smem, Valu, ValuEnc, decode};
 
 /// What a dispatch runs: groups along x of `threads` console threads each, `user_data` in the user SGPRs, the group's x
 /// id in the SGPR after them and the thread's index in `v0`.
@@ -243,6 +243,8 @@ struct State {
     exported: Exported,
     /// Source 0 of the current instruction as its DPP read it in each lane: `None` where the lane isn't written.
     dpp: Option<Vec<Option<u32>>>,
+    /// The current instruction's SDWA selections.
+    sdwa: Option<Sdwa>,
 }
 
 fn err<T>(what: impl std::fmt::Display) -> Result<T, String> {
@@ -304,6 +306,28 @@ fn last_set(x: u32) -> u32 {
     if x == 0 { u32::MAX } else { x.leading_zeros() }
 }
 
+/// `x` as a half when a normal half (or zero) holds it exactly.
+fn exact_half(x: f32) -> Option<u32> {
+    let bits = x.to_bits();
+    let sign = (bits >> 16) & 0x8000;
+    if x == 0.0 {
+        return Some(sign);
+    }
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    let mant = bits & 0x7F_FFFF;
+    ((1..=30).contains(&exp) && mant & 0x1FFF == 0).then(|| sign | (exp as u32) << 10 | mant >> 13)
+}
+
+/// An SDWA selection's bit offset and width: bytes 0-3, words 0-1, the dword.
+fn sdwa_part(sel: u8) -> Result<(u32, u32), String> {
+    match sel {
+        0..=3 => Ok((8 * u32::from(sel), 8)),
+        4 | 5 => Ok((16 * u32::from(sel - 4), 16)),
+        6 => Ok((0, 32)),
+        _ => err(format!("SDWA selection {sel}")),
+    }
+}
+
 fn sign_bits(x: u32) -> u32 {
     if x == 0 || x == u32::MAX { u32::MAX } else { (x ^ ((x as i32 >> 31) as u32)).leading_zeros() }
 }
@@ -321,6 +345,7 @@ impl State {
             pixel: false,
             exported: Exported::default(),
             dpp: None,
+            sdwa: None,
         }
     }
 
@@ -1066,10 +1091,14 @@ impl State {
         if matches!(name, "v_nop" | "v_pipeflush" | "v_clrexcp") {
             return Ok(());
         }
-        if v.sdwa.is_some() || v.opsel != 0 || v.clamp || v.omod != 0 {
+        if v.opsel != 0 || v.clamp || v.omod != 0 {
             return err(format!("{name} with a modifier the reference doesn't take"));
         }
         self.dpp = None;
+        self.sdwa = v.sdwa;
+        if v.sdwa.is_some() && (name.contains("f64") || name.contains("lane")) {
+            return err(format!("{name} with SDWA isn't in the reference"));
+        }
         if let Some(dpp) = &v.dpp {
             let vop = matches!(v.enc, Some(ValuEnc::Vop1 | ValuEnc::Vop2));
             if !vop || name.contains("_co_") || name.contains("lane") || name.contains("f64") {
@@ -1116,7 +1145,17 @@ impl State {
             results.push(r);
         }
         for (l, r) in results.into_iter().enumerate() {
-            if let Some(r) = r {
+            if let Some(mut r) = r {
+                if let Some(s) = self.sdwa {
+                    let (offset, width) = sdwa_part(s.dst_sel)?;
+                    let field = bfe(u64::from(r), 0, width, s.dst_unused == 1, 32) as u32;
+                    let ones = if width == 32 { u32::MAX } else { (1 << width) - 1 };
+                    r = match s.dst_unused {
+                        2 => (field & ones) << offset | self.v[l][usize::from(v.vdst)] & !(ones << offset),
+                        1 => field << offset,
+                        _ => (field & ones) << offset,
+                    };
+                }
                 self.v[l][usize::from(v.vdst)] = r;
                 self.vdef[l][usize::from(v.vdst)] = true;
             }
@@ -1141,11 +1180,16 @@ impl State {
         }
     }
 
+    /// Source `i` of lane `l`: as DPP read it, or the byte or word SDWA selects, zero- or sign-extended.
     fn u(&self, v: &Valu, i: usize, l: usize) -> Result<u32, String> {
-        match &self.dpp {
-            Some(d) if i == 0 => d[l].ok_or_else(|| "a lane DPP doesn't write".into()),
-            _ => self.vread(v.src[i].ok_or("a missing source")?, l),
-        }
+        let x = match &self.dpp {
+            Some(d) if i == 0 => d[l].ok_or("a lane DPP doesn't write")?,
+            _ => self.vread(v.src[i].ok_or("a missing source")?, l)?,
+        };
+        let Some(s) = self.sdwa.filter(|_| i < 2) else { return Ok(x) };
+        let (sel, sext) = if i == 0 { (s.src0_sel, s.src0_sext) } else { (s.src1_sel, s.src1_sext) };
+        let (offset, width) = sdwa_part(sel)?;
+        Ok(bfe(u64::from(x), offset, width, sext, 32) as u32)
     }
 
     /// DPP's source 0 in each lane, from the RDNA2 ISA: DPP16 reads within rows of 16 lanes by its control, a source
@@ -1190,6 +1234,9 @@ impl State {
     }
 
     fn f(&self, v: &Valu, i: usize, l: usize) -> Result<f32, String> {
+        if self.sdwa.is_some_and(|s| [s.src0_sext, s.src1_sext].get(i) == Some(&true)) {
+            return err("SDWA sign extension of a float source");
+        }
         let mut x = f32::from_bits(self.u(v, i, l)?);
         if (v.abs >> i) & 1 != 0 {
             x = x.abs();
@@ -1366,6 +1413,8 @@ impl State {
             "v_ldexp_f32" => ((f64::from(f(0)?) * 2f64.powi(u(1)? as i32)) as f32).to_bits(),
             "v_cvt_f32_i32" => (u(0)? as i32 as f32).to_bits(),
             "v_cvt_f32_u32" => (u(0)? as f32).to_bits(),
+            "v_cvt_f32_f16" => convert(u(0)? & 0xFFFF, 16, "float"),
+            "v_cvt_f16_f32" => exact_half(f(0)?).ok_or("v_cvt_f16_f32 of a value no normal half holds exactly")?,
             "v_cvt_i32_f32" => f(0)? as i32 as u32,
             "v_cvt_u32_f32" => f(0)? as u32,
             "v_cvt_flr_i32_f32" => f(0)?.floor() as i32 as u32,

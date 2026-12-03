@@ -130,6 +130,33 @@ fn what_isnt_translated_is_refused_by_name() {
     assert_eq!(translate(&p).unwrap_err(), Refusal::Op(Op::SSendmsg));
 }
 
+/// SDWA forms the translator doesn't take are refused by what they are.
+#[test]
+fn sdwa_it_cant_take_is_refused_by_form() {
+    use Op::*;
+    use Operand::*;
+    let sdwa = |op, enc, sdst, src: &[Operand], s: crate::isa::Sdwa| {
+        let mut v = Valu { enc: Some(enc), vdst: 2, sdst, sdwa: Some(s), ..Valu::default() };
+        for (i, o) in src.iter().enumerate() {
+            v.src[i] = Some(*o);
+        }
+        Item::I(inst(op, Fields::Valu(v)))
+    };
+    let s = |src0_sel, src0_sext| crate::isa::Sdwa { dst_sel: 6, dst_unused: 0, src0_sel, src0_sext, src1_sel: 6, src1_sext: false };
+    let cases = [
+        (sdwa(VAddF32, ValuEnc::Vop2, None, &[Vgpr(0), Vgpr(1)], s(1, true)), "SDWA sign extension of a float source"),
+        (sdwa(VCmpxGtU32, ValuEnc::Vopc, Some(Sgpr(4)), &[Vgpr(0), Vgpr(1)], s(0, false)), "SDWA v_cmpx with a scalar destination"),
+        (sdwa(VReadfirstlaneB32, ValuEnc::Vop1, None, &[Vgpr(0)], s(0, false)), "SDWA on a double or a once-per-wave operation"),
+        (sdwa(VMovB32, ValuEnc::Vop1, None, &[Vgpr(0)], s(7, false)), "an SDWA selection past the dword"),
+    ];
+    for (item, why) in cases {
+        let Item::I(i) = &item else { unreachable!() };
+        let op = i.op;
+        let p = cs(assemble(vec![item, Item::I(sopp(SEndpgm, 0))]), 0);
+        assert_eq!(translate(&p).unwrap_err(), Refusal::Form(op, why));
+    }
+}
+
 #[test]
 fn vector_memory_past_v255_is_refused() {
     let buf = |vaddr, vdata| crate::isa::Buf {

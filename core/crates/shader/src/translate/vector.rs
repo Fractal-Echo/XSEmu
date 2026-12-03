@@ -1,6 +1,8 @@
 //! Vector ALU instructions (VOP1, VOP2, VOPC, VOP3). Each host lane computes its own console lane and writes it only
-//! where EXEC enables it; lane masks are ballots of a per-lane bit and EXEC. DPP, SDWA, 16-bit halves (`opsel`) and
-//! most 16-bit operations are refused for now.
+//! where EXEC enables it; lane masks are ballots of a per-lane bit and EXEC. SDWA reads a byte or word of each source,
+//! zero- or sign-extended, before the source modifiers, and writes the result's low byte or word into a part of the
+//! destination, the rest zeroed, sign-extended from it or kept. 16-bit halves (`opsel`) and most 16-bit operations are
+//! refused for now.
 //!
 //! Where the host has no exact equivalent the nearest is used: `v_fma_f32` is DXIL's `FMad` (the driver may fuse it).
 
@@ -30,14 +32,66 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
         cx.dpp = None;
         return r;
     }
+    if let Some(s) = v.sdwa {
+        let name = op.name();
+        if name.contains("f64") || once(op) {
+            return Err(Refusal::Form(op, "SDWA on a double or a once-per-wave operation"));
+        }
+        if name.starts_with("v_cmpx") && v.sdst.is_some_and(|d| d != Operand::ExecLo) {
+            return Err(Refusal::Form(op, "SDWA v_cmpx with a scalar destination"));
+        }
+        if [s.dst_sel, s.src0_sel, s.src1_sel].iter().any(|&sel| sel > 6) || s.dst_unused > 2 {
+            return Err(Refusal::Form(op, "an SDWA selection past the dword"));
+        }
+        cx.sdwa = Some(s);
+        let r = plain(cx, op, v);
+        cx.sdwa = None;
+        return r;
+    }
     plain(cx, op, v)
+}
+
+/// A byte or word selection's bit offset and width.
+fn part(sel: u8) -> (i64, i64) {
+    match sel {
+        0..=3 => (8 * i64::from(sel), 8),
+        4 | 5 => (16 * i64::from(sel - 4), 16),
+        _ => (0, 32),
+    }
+}
+
+/// The source part an SDWA selection reads, zero- or sign-extended.
+fn sdwa_src(cx: &mut Ctx<'_, '_>, x: Value, sel: u8, sext: bool) -> Value {
+    let (offset, width) = part(sel);
+    if width == 32 {
+        return x;
+    }
+    let (up, down) = (cx.i32(32 - offset - width), cx.i32(32 - width));
+    let x = cx.b.bin(BinOp::Shl, x, up);
+    cx.b.bin(if sext { BinOp::AShr } else { BinOp::LShr }, x, down)
+}
+
+/// `x`'s low byte or word in the part of the destination SDWA selects, the rest zeroed (`UNUSED_PAD`), sign-extended
+/// above it with zeros below (`UNUSED_SEXT`) or kept from `old` (`UNUSED_PRESERVE`).
+pub(super) fn sdwa_dst(cx: &mut Ctx<'_, '_>, s: crate::isa::Sdwa, x: Value, old: Value) -> Value {
+    let (offset, width) = part(s.dst_sel);
+    if width == 32 {
+        return x;
+    }
+    let (up, down) = (cx.i32(32 - width), cx.i32(32 - width - offset));
+    let top = cx.b.bin(BinOp::Shl, x, up);
+    let shift = if s.dst_unused == 1 { BinOp::AShr } else { BinOp::LShr };
+    let placed = cx.b.bin(shift, top, down);
+    if s.dst_unused != 2 {
+        return placed;
+    }
+    let keep = cx.i32(i64::from(!((u32::MAX >> (32 - width)) << offset)));
+    let kept = cx.b.bin(BinOp::And, old, keep);
+    cx.b.bin(BinOp::Or, placed, kept)
 }
 
 /// An operation with its sources as their registers hold them (or source 0 as DPP read it).
 fn plain(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
-    if v.sdwa.is_some() {
-        return Err(Refusal::Form(op, "SDWA"));
-    }
     if v.opsel != 0 {
         return Err(Refusal::Form(op, "16-bit halves"));
     }
@@ -86,15 +140,18 @@ fn int(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
     read(cx, v, i)
 }
 
-/// Source `i`'s bits: DPP's read of source 0 when there is one.
+/// Source `i`'s bits: DPP's read of source 0 when there is one, the part SDWA selects when it selects one.
 fn read(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
-    match cx.dpp {
-        Some(x) if i == 0 => Ok(x),
-        _ => {
-            let o = source(cx, v, i)?;
-            cx.src(o)
-        }
+    if let Some(x) = cx.dpp.filter(|_| i == 0) {
+        return Ok(x);
     }
+    let o = source(cx, v, i)?;
+    let x = cx.src(o)?;
+    Ok(match (cx.sdwa, i) {
+        (Some(s), 0) => sdwa_src(cx, x, s.src0_sel, s.src0_sext),
+        (Some(s), 1) => sdwa_src(cx, x, s.src1_sel, s.src1_sext),
+        _ => x,
+    })
 }
 
 /// A lane-mask source: this host wave's 32 bits of it.
@@ -107,6 +164,9 @@ fn mask(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
 }
 
 fn f(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
+    if cx.sdwa.is_some_and(|s| [s.src0_sext, s.src1_sext].get(i) == Some(&true)) {
+        return Err(Refusal::Form(cx.op, "SDWA sign extension of a float source"));
+    }
     let x = raw(cx, v, i)?;
     Ok(cx.bitcast(x, cx.t.f32))
 }

@@ -266,3 +266,58 @@ fn the_reference_exports_under_exec_and_keeps_the_valid_mask() {
         assert_eq!(f(p.values[8][0]), (x % 8 != 1).then_some(0.05 * xf - 1.0), "pixel {x}");
     }
 }
+
+#[test]
+fn the_reference_reads_and_writes_sdwa_parts_as_rdna2_does() {
+    let part = |x: u32, sel: u32, sext: bool| -> u32 {
+        let (off, w) = match sel {
+            0..=3 => (8 * sel, 8),
+            4 | 5 => (16 * (sel - 4), 16),
+            _ => return x,
+        };
+        let f = (x >> off) & ((1 << w) - 1);
+        if sext && f >> (w - 1) == 1 { f | !((1 << w) - 1) } else { f }
+    };
+    let s0 = 0x8A3C_F1E4u32;
+    for case in suite().into_iter().filter(|c| c.name.starts_with("sdwa-")) {
+        for t in [0u32, 5, 37, 63] {
+            let d = dump_of(&case, 1, t);
+            let (v1, v2) = (t.wrapping_mul(0x9E37_79B9), (t + 7).wrapping_mul(0x85EB_CA6B));
+            assert_eq!(&d[..2], &[v1, v2]);
+            let mut want = Vec::new();
+            for sel in 0..7 {
+                for sext in [false, true] {
+                    want.push((part(v1, sel, sext) as i32 as f32).to_bits());
+                }
+            }
+            want.push((part(s0, 1, false) as f32).to_bits());
+            want.push((part(v2, 5, false) as f32).to_bits());
+            let sum = part(v1, 2, true).wrapping_add(part(v2, 5, false));
+            for sel in 0..7 {
+                for unused in 0..3 {
+                    want.push(match (sel, unused) {
+                        (6, _) => sum,
+                        (0..=3, 0) => (sum & 0xFF) << (8 * sel),
+                        (0..=3, 1) => ((sum as u8 as i8 as i32) << (8 * sel)) as u32,
+                        (0..=3, _) => (sum & 0xFF) << (8 * sel) | v2 & !(0xFF << (8 * sel)),
+                        (_, 0) => (sum & 0xFFFF) << (16 * (sel - 4)),
+                        (_, 1) => ((sum as u16 as i16 as i32) << (16 * (sel - 4))) as u32,
+                        _ => (sum & 0xFFFF) << (16 * (sel - 4)) | v2 & !(0xFFFF << (16 * (sel - 4))),
+                    });
+                }
+            }
+            want.push((s0 & 0xFF).wrapping_sub(part(v1, 3, true)));
+            want.push((((v2 >> 24) as u8 as i8 as i32) << 16) as u32);
+            let halves = 0x3C00_4400 + (t << 17 | t);
+            want.push(f32::from_bits(0x4080_0000 + (t << 13)).to_bits());
+            want.push(f32::from_bits(0x3F80_0000 + (2 * t << 13)).to_bits());
+            assert_eq!(halves & 0xFFFF, 0x4400 + t);
+            let neg = -0.75 * t as f32;
+            let h = if t == 0 { 0x8000 } else { 0x8000 | ((neg.abs().to_bits() >> 23) - 112) << 10 | (neg.to_bits() >> 13) & 0x3FF };
+            want.push(h << 16 | v1 & 0xFFFF);
+            want.push(u32::from((v1 & 0xFF) > ((v2 >> 8) & 0xFF)));
+            want.push(u32::from(part(v1, 4, true) != (s0 >> 8) & 0xFF));
+            assert_eq!(&d[2..], &want[..], "{} thread {t}", case.name);
+        }
+    }
+}

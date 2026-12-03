@@ -539,6 +539,24 @@ impl Asm {
         self.inst(op, Fields::Valu(v));
     }
 
+    /// A VOP1, VOP2 or VOPC operation with SDWA selections; a compare writes `sdst` (VCC without one).
+    pub fn sdwa(&mut self, name: &str, vdst: u8, sdst: Option<Operand>, src: &[Operand], sdwa: crate::isa::Sdwa) {
+        let o = op(name);
+        let enc = match o.format() {
+            crate::isa::Format::Vop1 => ValuEnc::Vop1,
+            crate::isa::Format::Vop2 => ValuEnc::Vop2,
+            _ => ValuEnc::Vopc,
+        };
+        let mut v = Valu { enc: Some(enc), vdst, sdst, sdwa: Some(sdwa), ..Valu::default() };
+        if enc == ValuEnc::Vopc && sdst.is_none() {
+            v.sdst = Some(Operand::VccLo);
+        }
+        for (i, s) in src.iter().enumerate() {
+            v.src[i] = Some(*s);
+        }
+        self.inst(o, Fields::Valu(v));
+    }
+
     /// A VOP1 or VOP2 operation whose source 0 is read through `dpp`.
     pub fn dpp(&mut self, name: &str, vdst: u8, src: &[Operand], dpp: crate::isa::Dpp) {
         let o = op(name);
@@ -627,6 +645,7 @@ pub fn suite() -> Vec<Case> {
     let mut out = cases();
     out.extend(interpolation());
     out.extend(dpp_cases());
+    out.extend(sdwa_cases());
     out.extend(exports());
     for seed in 0..24u64 {
         let pick = |sizes: &[u32]| sizes[seed as usize % sizes.len()];
@@ -970,6 +989,97 @@ fn norm_cases() -> Vec<Case> {
 /// under an EXEC of the lanes with `l % 3 != 1` (so some sources are inactive), over destinations that start as a
 /// marker (so unwritten lanes show): in 32 lanes, 64 lanes in halves, and 64 lanes in pairs (a lane read across the
 /// halves puts it there).
+/// SDWA on VOP1, VOP2 and VOPC: every source selection, zero- and sign-extended, from VGPRs and an SGPR, and every
+/// destination part with the rest zeroed, sign-extended or kept; a half read and written by the f16 conversions, and
+/// compares into VCC and into an SGPR pair. The halves are ones every conversion holds exactly. No selection feeds an fp32 operation: a byte or word of a float's bits is
+/// a denormal, which hosts flush or keep as they like.
+fn sdwa_cases() -> Vec<Case> {
+    use crate::isa::Sdwa;
+    use Operand::*;
+    let v = Vgpr;
+    let sel = |src0_sel, src0_sext, src1_sel, src1_sext, dst_sel, dst_unused| Sdwa {
+        dst_sel,
+        dst_unused,
+        src0_sel,
+        src0_sext,
+        src1_sel,
+        src1_sext,
+    };
+    let src = |s0, x0| sel(s0, x0, 6, false, 6, 0);
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let mut a = Asm::new();
+            a.v("v_mul_lo_u32", 1, &[v(0), Literal(0x9E37_79B9)]);
+            a.v("v_add_nc_u32", 2, &[Literal(7), v(0)]);
+            a.v("v_mul_lo_u32", 2, &[v(2), Literal(0x85EB_CA6B)]);
+            let mut dump = vec![v(1), v(2)];
+            let mut floats = vec![false, false];
+            let mut next = 10u8;
+            let mut put = |dump: &mut Vec<Operand>, floats: &mut Vec<bool>, float| {
+                let r = next;
+                next += 1;
+                dump.push(v(r));
+                floats.push(float);
+                r
+            };
+            for s in 0..7 {
+                for sext in [false, true] {
+                    let r = put(&mut dump, &mut floats, true);
+                    a.sdwa("v_cvt_f32_i32", r, None, &[v(1)], src(s, sext));
+                }
+            }
+            let r = put(&mut dump, &mut floats, true);
+            a.sdwa("v_cvt_f32_u32", r, None, &[Sgpr(0)], src(1, false));
+            let r = put(&mut dump, &mut floats, true);
+            a.sdwa("v_cvt_f32_u32", r, None, &[v(2)], src(5, false));
+            for dst_sel in 0..7 {
+                for dst_unused in 0..3 {
+                    let r = put(&mut dump, &mut floats, false);
+                    a.v("v_mov_b32", r, &[v(2)]);
+                    a.sdwa("v_add_nc_u32", r, None, &[v(1), v(2)], sel(2, true, 5, false, dst_sel, dst_unused));
+                }
+            }
+            let r = put(&mut dump, &mut floats, false);
+            a.sdwa("v_sub_nc_u32", r, None, &[Sgpr(0), v(1)], sel(0, false, 3, true, 6, 0));
+            let r = put(&mut dump, &mut floats, false);
+            a.v("v_mov_b32", r, &[v(1)]);
+            a.sdwa("v_mov_b32", r, None, &[v(2)], sel(3, true, 6, false, 5, 1));
+            a.v("v_cvt_f32_u32", 3, &[v(0)]);
+            a.v("v_mul_f32", 4, &[Literal(0xBF40_0000), v(3)]);
+            a.v("v_lshlrev_b32", 6, &[Int(17), v(0)]);
+            a.v("v_or_b32", 6, &[v(6), v(0)]);
+            a.v("v_add_nc_u32", 5, &[Literal(0x3C00_4400), v(6)]);
+            for s in [4, 5] {
+                let r = put(&mut dump, &mut floats, true);
+                a.sdwa("v_cvt_f32_f16", r, None, &[v(5)], src(s, false));
+            }
+            let r = put(&mut dump, &mut floats, false);
+            a.v("v_mov_b32", r, &[v(1)]);
+            a.sdwa("v_cvt_f16_f32", r, None, &[v(4)], sel(6, false, 6, false, 5, 2));
+            a.sdwa("v_cmp_gt_u32", 0, None, &[v(1), v(2)], sel(0, false, 1, false, 6, 0));
+            let r = put(&mut dump, &mut floats, false);
+            a.v3("v_cndmask_b32", r, None, &[Int(0), Int(1), VccLo], 0, 0);
+            a.sdwa("v_cmp_ne_u32", 0, Some(Sgpr(20)), &[v(1), Sgpr(0)], sel(4, true, 1, false, 6, 0));
+            let r = put(&mut dump, &mut floats, false);
+            a.v3("v_cndmask_b32", r, None, &[Int(0), Int(1), Sgpr(20)], 0, 0);
+            Case {
+                pixel: None,
+                name: format!("sdwa-{}", wave.lanes()),
+                code: a.finish(),
+                wave,
+                threads: 64,
+                groups: 2,
+                user_data: vec![0x8A3C_F1E4],
+                dump,
+                floats,
+                memory: Vec::new(),
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
 fn dpp_cases() -> Vec<Case> {
     use crate::isa::Dpp;
     use Operand::*;
