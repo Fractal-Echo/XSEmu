@@ -671,8 +671,20 @@ impl Image {
 /// A dispatch's images: each texture with its upload and readback buffers and the footprint of each subresource in
 /// them.
 struct Textures {
-    each: Vec<(Image, ID3D12Resource, ID3D12Resource, ID3D12Resource, Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, usize)>,
+    each: Vec<Texture>,
     _charges: [xsemu_telemetry::Charge; 2],
+}
+
+/// One image's texture, its upload and readback buffers of `total` bytes, each subresource's footprint in them, and the
+/// bytes of a row of its texels.
+struct Texture {
+    image: Image,
+    texture: ID3D12Resource,
+    up: ID3D12Resource,
+    back: ID3D12Resource,
+    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+    row_bytes: usize,
+    total: u64,
 }
 
 impl Textures {
@@ -779,12 +791,15 @@ impl Textures {
                 device.CreateShaderResourceView(&texture, Some(&srv), at(place));
                 device.CreateUnorderedAccessView(&texture, None, Some(&uav), at(place + UAV_OFFSET));
             }
-            each.push((*image, texture, up, back, footprints, row_bytes));
+            each.push(Texture { image: *image, texture, up, back, footprints, row_bytes, total });
         }
         let vram = each
             .iter()
-            .map(|(.., f, _)| {
-                f.iter().map(|f| u64::from(f.Footprint.RowPitch) * u64::from(f.Footprint.Height * f.Footprint.Depth)).sum::<u64>()
+            .map(|t| {
+                t.footprints
+                    .iter()
+                    .map(|f| u64::from(f.Footprint.RowPitch) * u64::from(f.Footprint.Height * f.Footprint.Depth))
+                    .sum::<u64>()
             })
             .sum();
         Ok(Textures { each, _charges: [charge(Owner::GpuBuffers, Domain::Vram, vram), charge(Owner::GpuStaging, Domain::Ram, staged)] })
@@ -803,7 +818,7 @@ impl Textures {
     /// # Safety
     /// `list` is open, and the textures outlive its execution.
     unsafe fn fill(&self, list: &ID3D12GraphicsCommandList) {
-        for (image, texture, up, _, footprints, _) in &self.each {
+        for Texture { image, texture, up, footprints, .. } in &self.each {
             // SAFETY: bitwise copies of live interface pointers without AddRef, never dropped, used while `self` lives.
             unsafe {
                 for (sub, f) in footprints.iter().enumerate() {
@@ -819,7 +834,7 @@ impl Textures {
     /// # Safety
     /// As [`Textures::fill`].
     unsafe fn copy(&self, list: &ID3D12GraphicsCommandList) {
-        for (image, texture, _, back, footprints, _) in &self.each {
+        for Texture { image, texture, back, footprints, .. } in &self.each {
             // SAFETY: as in `fill`.
             unsafe {
                 list.ResourceBarrier(&[d3d::transition(texture, Self::state(image), D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -832,11 +847,8 @@ impl Textures {
 
     /// Writes each image's texels, once the copies have finished, into the ranges of title memory that hold them.
     fn read(&self, memory: &[TitleMemory<'_>], ranges: &mut [Vec<u8>]) -> windows::core::Result<()> {
-        for (image, _, _, back, footprints, row_bytes) in &self.each {
-            let total = footprints
-                .last()
-                .map_or(0, |f| f.Offset as usize + (f.Footprint.RowPitch * f.Footprint.Height * f.Footprint.Depth) as usize);
-            let bytes = read_back(back, total)?;
+        for Texture { image, back, footprints, row_bytes, total, .. } in &self.each {
+            let bytes = read_back(back, *total as usize)?;
             for (sub, f) in footprints.iter().enumerate() {
                 for z in 0..f.Footprint.Depth {
                     for y in 0..f.Footprint.Height {
