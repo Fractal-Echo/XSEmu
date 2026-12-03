@@ -125,15 +125,12 @@ fn span(address: u64, len: u64) -> std::ops::Range<u64> {
 }
 
 impl Pages {
-    /// Moves the page at `at` to `to`, keeping the counts.
+    /// Moves the page at `at` to `to`, keeping the counts; a page written there is written until
+    /// it is taken, whatever its state is later (an alias's arming can make it read-only again).
     fn set(&mut self, at: u64, to: State) {
         let Some(page) = self.pages.get_mut(&at) else { return };
-        match page.state {
-            State::Armed => self.armed -= 1,
-            State::Written => {
-                self.written.remove(&at);
-            }
-            State::Unarmed => {}
+        if page.state == State::Armed {
+            self.armed -= 1;
         }
         page.state = to;
         match to {
@@ -143,6 +140,13 @@ impl Pages {
             }
             State::Unarmed => {}
         }
+    }
+
+    /// Stops tracking the page at `at`, as it is.
+    fn forget(&mut self, at: u64) {
+        self.set(at, State::Unarmed);
+        self.written.remove(&at);
+        self.pages.remove(&at);
     }
 
     fn publish(&self) {
@@ -181,9 +185,11 @@ impl Pages {
         self.pending = pending;
     }
 
-    /// Whether one of the Core's own writes is under way on the page at `at`.
+    /// Whether one of the Core's own writes is under way on the page at `at`, through any address
+    /// of its memory.
     fn held(&self, at: u64) -> bool {
-        self.writes.values().any(|w| w.contains(&at))
+        let twins = self.twins(at);
+        self.writes.values().any(|w| w.contains(&at) || twins.iter().any(|t| w.contains(t)))
     }
 
     /// The other addresses of the memory at the page `at`.
@@ -200,7 +206,7 @@ impl Pages {
     }
 
     /// Every address of the memory at `at`, watched: one nobody armed becomes a shadow, and one
-    /// back at its own protection is made read-only again, written or not.
+    /// open since a write is armed again, still written for whoever armed it.
     fn guard(&mut self, os: &impl Os, at: u64) {
         for page in std::iter::once(at).chain(self.twins(at)) {
             match self.pages.get(&page).copied() {
@@ -208,21 +214,26 @@ impl Pages {
                     self.pages.insert(page, Page { protection: 0, state: State::Unarmed, arms: 0 });
                     self.arm_page(os, page);
                 }
-                Some(p) if p.arms == 0 && p.state != State::Armed => self.arm_page(os, page),
-                Some(p) => {
-                    if let Some(ro) = read_only(p.protection).filter(|_| os.protection(page) == Some(p.protection) && !self.held(page)) {
-                        os.protect(page, ro);
+                Some(p) if p.state == State::Written && !self.held(page) => {
+                    if p.arms == 0 {
+                        self.written.remove(&page);
+                        self.arm_page(os, page);
+                    } else if let Some(ro) = read_only(p.protection).filter(|_| os.protection(page) == Some(p.protection)) {
+                        if os.protect(page, ro) {
+                            self.set(page, State::Armed);
+                        }
                     }
                 }
+                Some(_) => {}
             }
         }
     }
 
-    /// The page at `at` was written: so was every watched address of its memory.
+    /// The page at `at` was written: so was every watched address of its memory, read-only or not.
     fn written_through(&mut self, at: u64) {
         for twin in self.twins(at) {
             if self.pages.get(&twin).is_some_and(|p| p.arms > 0 && p.state != State::Unarmed) {
-                self.set(twin, State::Written);
+                self.written.insert(twin);
             }
         }
     }
@@ -233,8 +244,7 @@ impl Pages {
         if page.state == State::Armed {
             os.protect(at, page.protection);
         }
-        self.set(at, State::Unarmed);
-        self.pages.remove(&at);
+        self.forget(at);
     }
 
     /// Lets the shadows of the memory at `at` go once none of its addresses is watched.
@@ -255,14 +265,10 @@ impl Pages {
         let to = match os.protection(at) {
             None => State::Unarmed,
             Some(now) => {
-                let page = self.pages.get_mut(&at).expect("watched");
-                // Written, and read-only again only because another address of its memory is
-                // watched ([`Pages::guard`]): its own protection is still the one it had.
-                let own = if page.state == State::Written && read_only(page.protection) == Some(now) { page.protection } else { now };
-                page.protection = own;
-                match read_only(own) {
+                self.pages.get_mut(&at).expect("watched").protection = now;
+                match read_only(now) {
                     Some(_) if self.held(at) => State::Written,
-                    Some(ro) if now == ro || os.protect(at, ro) => State::Armed,
+                    Some(ro) if os.protect(at, ro) => State::Armed,
                     Some(_) => State::Written,
                     None => State::Unarmed,
                 }
@@ -279,8 +285,10 @@ impl Pages {
             let page = self.pages.entry(at).or_insert(Page { protection: 0, state: State::Unarmed, arms: 0 });
             page.arms += 1;
             if page.arms == 1 {
-                // A shadow already armed stays as it is.
-                if page.state != State::Armed {
+                // A shadow already armed stays as it is, and starts with nothing written.
+                let armed = page.state == State::Armed;
+                self.written.remove(&at);
+                if !armed {
                     self.arm_page(os, at);
                 }
                 self.guard(os, at);
@@ -312,7 +320,10 @@ impl Pages {
         let taken: Vec<u64> =
             self.written.range(span(address, len)).copied().filter(|&a| !self.held(a) && self.pages[&a].arms > 0).collect();
         for &at in &taken {
-            self.arm_page(os, at);
+            self.written.remove(&at);
+            if self.pages[&at].state != State::Armed {
+                self.arm_page(os, at);
+            }
             self.guard(os, at);
         }
         self.publish();
@@ -325,20 +336,16 @@ impl Pages {
         let _scope = owner_scope(Owner::TitleGraphics);
         let at = address & !(P - 1);
         let Some(page) = self.pages.get(&at).copied() else { return false };
-        let now = os.protection(at);
-        let first = match page.state {
-            State::Armed => true,
-            // Written through another address of its memory, and still read-only here.
-            State::Written => now.is_some() && now == read_only(page.protection),
-            State::Unarmed => false,
-        };
-        if first && os.protect(at, page.protection) {
-            self.set(at, State::Written);
-            self.written_through(at);
-            self.publish();
-            return true;
+        match page.state {
+            State::Armed if os.protect(at, page.protection) => {
+                self.set(at, State::Written);
+                self.written_through(at);
+                self.publish();
+                true
+            }
+            State::Written => os.protection(at).is_some_and(|p| read_only(p).is_some()),
+            _ => false,
         }
-        page.state == State::Written && now.is_some_and(|p| read_only(p).is_some())
     }
 
     /// The Core is about to write `[address, address + len)` from outside the fault path (the
@@ -450,8 +457,7 @@ impl Pages {
             }
             for at in (unit..unit + UNIT).step_by(PAGE) {
                 if self.pages.get(&at).is_some_and(|p| p.arms == 0) {
-                    self.set(at, State::Unarmed);
-                    self.pages.remove(&at);
+                    self.forget(at);
                 }
                 if let Some(other) = other {
                     self.drop_shadows(os, other + (at - unit));
@@ -871,6 +877,45 @@ mod tests {
         p.disarm(&fake, B, 0x1000);
         assert!(p.pages.is_empty());
         assert_eq!((fake.protection(A), fake.protection(B)), (Some(RW), Some(RW)));
+    }
+
+    #[test]
+    fn a_page_written_through_its_alias_is_still_the_trackers_to_give_back() {
+        let (fake, mut p) = aliased();
+        p.arm(&fake, A, 0x1000);
+        assert!(p.fault(&fake, B));
+        assert_eq!(fake.protection(A), Some(RO), "written, still armed");
+        assert_eq!(p.title_protection(A), Some(RW), "the title is told its own protection");
+        let held = p.writing(&fake, A, 0x10);
+        assert_eq!(fake.protection(A), Some(RW), "the OS can write it");
+        p.written(held);
+        p.disarm(&fake, A, 0x1000);
+        assert_eq!((fake.protection(A), fake.protection(B)), (Some(RW), Some(RW)), "disarmed written, both writable again");
+        assert!(p.pages.is_empty() && p.written.is_empty());
+    }
+
+    #[test]
+    fn a_write_under_way_through_an_alias_holds_the_watched_page() {
+        let (fake, mut p) = aliased();
+        p.arm(&fake, A, 0x1000);
+        let held = p.writing(&fake, B, 0x10);
+        assert_eq!(p.take_written(&fake, A, 0x1000), Vec::<u64>::new(), "waits for the write through B");
+        p.written(held);
+        assert_eq!(p.take_written(&fake, A, 0x1000), [A]);
+    }
+
+    #[test]
+    fn the_title_protecting_a_page_written_through_its_alias_keeps_it_watched() {
+        let (fake, mut p) = aliased();
+        p.arm(&fake, A, 0x1000);
+        p.arm(&fake, B, 0x1000);
+        assert!(p.fault(&fake, A));
+        assert_eq!(p.take_written(&fake, B, 0x1000), [B]);
+        assert_eq!(fake.protection(A), Some(RO), "armed again by B's take");
+        fake.protect(A, RW);
+        p.protected(&fake, A, 0x1000);
+        assert_eq!(fake.protection(A), Some(RO), "the title's change keeps it armed");
+        assert_eq!(p.take_written(&fake, A, 0x1000), [A], "and still written");
     }
 
     #[test]
