@@ -152,10 +152,16 @@ fn legacy(r: &Resource, resource: *mut c_void, subresources: Option<Vec<u32>>, b
     out
 }
 
-/// A texture barrier as legacy ones. To `UNDEFINED`, the texture stays as it is, and only unordered
-/// writes before it are ordered.
+/// A texture barrier as legacy ones, without the buffer-only reads a layout's state names, which
+/// the host takes on a texture only as the whole of `GENERIC_READ`. To `UNDEFINED`, the texture
+/// stays as it is, and only unordered writes before it are ordered.
 fn texture(t: &Texture, compute: bool) -> Vec<Barrier> {
-    let state = |layout: u32| if compute && layout == GENERIC_READ { states::COMPUTE_READ } else { states::state_of_layout(layout) };
+    const BUFFER_ONLY: u32 = 0x1 | 0x2 | 0x200;
+    let state = |layout: u32| match (compute, layout, states::state_of_layout(layout)) {
+        (true, GENERIC_READ, _) => states::COMPUTE_READ & !BUFFER_ONLY,
+        (_, _, s) if s == states::GENERIC_READ => s,
+        (_, _, s) => s & !BUFFER_ONLY,
+    };
     let Some(r) = resource(t.resource) else { return Vec::new() };
     if t.layout_after == UNDEFINED {
         return if t.layout_before != UNDEFINED && state(t.layout_before) & UNORDERED != 0 { vec![uav(t.resource)] } else { Vec::new() };

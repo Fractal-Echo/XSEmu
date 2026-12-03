@@ -103,6 +103,8 @@ pub fn custom_heap_properties(kind: u32) -> Option<(u32, u32)> {
 /// The reads a compute queue may hold: vertex and constant buffer, non-pixel shader resource,
 /// indirect argument and copy source.
 pub const COMPUTE_READ: u32 = 0x1 | 0x40 | 0x200 | 0x800;
+/// Every read: `D3D12_RESOURCE_STATE_GENERIC_READ`.
+pub const GENERIC_READ: u32 = 0xac3;
 
 /// The resource state a resource created in barrier layout `layout` starts in, for the
 /// layout-based creation methods: the read and write states each layout allows; queue-specific
@@ -112,7 +114,6 @@ pub const COMPUTE_READ: u32 = 0x1 | 0x40 | 0x200 | 0x800;
 /// [`COMPUTE_READ`]; and `UNDEFINED`, `COMMON`, `PRESENT` (the PC's 0 and the console's 31) and
 /// video layouts as `COMMON`.
 pub fn state_of_layout(layout: u32) -> u32 {
-    const GENERIC_READ: u32 = 0xac3;
     const SHADER_RESOURCE: u32 = 0x40 | 0x80;
     let plain = match layout {
         18..=23 => layout - 18,
