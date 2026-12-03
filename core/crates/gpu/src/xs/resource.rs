@@ -460,11 +460,14 @@ fn host_clear(clear: Option<&D3D12_CLEAR_VALUE>, console: &D3D12_RESOURCE_DESC, 
     let stored = rendered_as(console).is_some();
     clear.map(|&c| {
         if !stored || c.Format != console.Format {
-            return c;
+            let depth = DXGI_FORMAT(dxgi::host_depth(c.Format.0 as u32) as i32);
+            return D3D12_CLEAR_VALUE { Format: depth, ..c };
         }
         // SAFETY: a colour format's clear value holds a colour.
         let mut color = unsafe { c.Anonymous.Color };
-        color[3] = 1.0;
+        if dxgi::stored_without_alpha(console.Format.0 as u32) {
+            color[3] = 1.0;
+        }
         D3D12_CLEAR_VALUE { Format: host.Format, Anonymous: D3D12_CLEAR_VALUE_0 { Color: color } }
     })
 }

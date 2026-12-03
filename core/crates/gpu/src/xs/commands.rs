@@ -256,7 +256,7 @@ unsafe extern "system" fn clear_rtv(p: *mut Com<GraphicsList>, handle: u64, colo
     let Some((r, h)) = (unsafe { host_view(handle, RTV) }) else { return unknown_view("ClearRenderTargetView", handle, RTV) };
     // SAFETY: the title's colour.
     let mut color = unsafe { color.as_ref() }.copied().unwrap_or_default();
-    if super::resource::rendered_as(&r.inner.desc).is_some() {
+    if super::resource::rendered_as(&r.inner.desc).is_some() && crate::formats::dxgi::stored_without_alpha(r.inner.desc.Format.0 as u32) {
         color[3] = 1.0;
     }
     let rects = rects(count, list);

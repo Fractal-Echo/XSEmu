@@ -1221,7 +1221,7 @@ unsafe extern "system" fn footprints(
     let stored = super::resource::rendered_as(desc).is_some();
     if stored {
         host = D3D12_RESOURCE_DESC {
-            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(STAND_IN as i32),
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(stand_in(desc.Format.0 as u32) as i32),
             Flags: D3D12_RESOURCE_FLAG_NONE,
             ..host
         };
@@ -1247,9 +1247,11 @@ unsafe extern "system" fn footprints(
     }
 }
 
-/// The plain format whose footprints a [`super::resource::rendered_as`] texture's own format has: one of its
-/// element's size (`R32_UINT`; every such format's elements are 4 bytes).
-const STAND_IN: u32 = 42;
+/// The plain format whose footprints a [`super::resource::rendered_as`] texture's own format `dxgi` has: one of its
+/// element's size, `R16_UINT` or `R32_UINT`.
+fn stand_in(dxgi: u32) -> u32 {
+    if crate::formats::dxgi::format(dxgi).is_some_and(|f| f.bytes == 2) { 57 } else { 42 }
+}
 
 #[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn footprints1(
