@@ -17,7 +17,7 @@ use super::fill::Transition;
 use super::labels::Wait;
 use super::list::{DmaList, GraphicsList, List, Recorder};
 use super::pageables::QueryHeap;
-use super::resource::{Chunk, Resource, target_at};
+use super::resource::{Chunk, Resource, buffer_at};
 use super::states;
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
@@ -519,26 +519,33 @@ unsafe extern "system" fn set_predication(p: *mut Com<GraphicsList>, buffer: *mu
 /// `SetPerfectOcclusionQueriesX(enable)`: the host's occlusion counts are always exact.
 unsafe extern "system" fn set_perfect_occlusion_queries_x(_: *mut Com<GraphicsList>, _: i32) {}
 
-/// The host buffer and offset under `len` bytes at title GPU address `address`, for the GPU to
-/// read or with `write` to write: the title's buffer there, else the title memory there seen as a
-/// heap, which the list's allocator keeps open.
-fn host_span(rec: &Recorder, address: u64, len: u64, write: bool) -> Result<(ID3D12Resource, u64, Option<Arc<Chunk>>), String> {
-    if let Some((t, host, _)) = target_at(address, true) {
-        let at = address - t.viewed.address;
-        if at + len > t.viewed.width {
-            return Err(format!("{len} bytes at {address:#x} run past the buffer there"));
+/// Host buffer pieces in order: each buffer, where the bytes start in it, and how many it holds.
+type Pieces = Vec<(ID3D12Resource, u64, u64)>;
+
+/// The host buffers under `len` bytes at title GPU address `address`, for the GPU to read or with
+/// `write` to write: the pieces of the title's buffer there (one per run of a buffer mapped out of
+/// order), else the title memory there seen as a heap, which the list's allocator keeps open.
+fn host_spans(rec: &Recorder, address: u64, len: u64, write: bool) -> Result<(Pieces, Option<Arc<Chunk>>), String> {
+    if let Some(r) = buffer_at(address) {
+        let res = &r.inner;
+        let at = address - res.address;
+        if at + len > res.desc.Width {
+            return Err(format!("{len:#x} bytes at {address:#x} run past the buffer there"));
         }
-        let mut heap = D3D12_HEAP_PROPERTIES::default();
-        // SAFETY: a live host resource and an out struct.
-        if write && unsafe { host.GetHeapProperties(Some(&mut heap), None) }.is_ok() && heap.Type == D3D12_HEAP_TYPE_UPLOAD {
-            return Err(format!("{address:#x} is in an upload-heap buffer, which the host's GPU can't write"));
+        let pieces: Pieces = res.pieces(at, len).into_iter().map(|(h, o, n)| (h.clone(), o, n)).collect();
+        for (host, ..) in &pieces {
+            let mut heap = D3D12_HEAP_PROPERTIES::default();
+            // SAFETY: a live host resource and an out struct.
+            if write && unsafe { host.GetHeapProperties(Some(&mut heap), None) }.is_ok() && heap.Type == D3D12_HEAP_TYPE_UPLOAD {
+                return Err(format!("{address:#x} is in an upload-heap buffer, which the host's GPU can't write"));
+            }
         }
-        return Ok((host, t.offset + at, None));
+        return Ok((pieces, None));
     }
     let d = &rec.device().inner;
     let (chunk, at) = d.chunks.open(&d.gpu.device, &d.bindless, address, len).map_err(|e| e.message())?;
     let raw = chunk.raw().cloned().ok_or_else(|| format!("the host has no buffer over the title memory at {address:#x}"))?;
-    Ok((raw, at, Some(chunk)))
+    Ok((vec![(raw, at, len)], Some(chunk)))
 }
 
 /// Writes `value` (one or two dwords) to title GPU address `address` once the work before it gets
@@ -553,16 +560,26 @@ fn write_value<T: List>(p: *mut Com<T>, site: &'static str, address: u64, value:
         super::fence::watch(&fence, value);
         return;
     }
-    let (host, at, chunk) = match host_span(rec, address, len, true) {
-        Ok(span) => span,
+    let (pieces, chunk) = match host_spans(rec, address, len, true) {
+        Ok(spans) => spans,
         Err(why) => {
             failures::failed(E_NOTIMPL, site, || why);
             return;
         }
     };
-    // SAFETY: a live host buffer.
-    let to = unsafe { host.GetGPUVirtualAddress() } + at;
-    let words = [(to, value as u32), (to + 4, (value >> 32) as u32)];
+    // The host address of byte `k` of the span: a 64-bit word may straddle two runs.
+    let host_at = |k: u64| {
+        let mut start = 0;
+        for (host, at, n) in &pieces {
+            if k < start + n {
+                // SAFETY: a live host buffer.
+                return unsafe { host.GetGPUVirtualAddress() } + at + (k - start);
+            }
+            start += n;
+        }
+        unreachable!("the pieces cover the span")
+    };
+    let words = [(host_at(0), value as u32), (if wide { host_at(4) } else { 0 }, (value >> 32) as u32)];
     let params = words.map(|(d, v)| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: d, Value: v });
     let modes = [mode; 2];
     let n = if wide { 2 } else { 1 };
@@ -663,16 +680,32 @@ unsafe extern "system" fn copy_memory<T: List>(p: *mut Com<T>, dst: u64, src: u6
         return;
     }
     let rec = rec(p);
-    let spans = host_span(rec, dst, bytes, true).and_then(|d| Ok((d, host_span(rec, src, bytes, false)?)));
-    let ((d, d_at, d_chunk), (s, s_at, s_chunk)) = match spans {
+    let spans = host_spans(rec, dst, bytes, true).and_then(|d| Ok((d, host_spans(rec, src, bytes, false)?)));
+    let ((d, d_chunk), (s, s_chunk)) = match spans {
         Ok(spans) => spans,
         Err(why) => {
             failures::failed(E_NOTIMPL, SITE, || format!("{bytes:#x} bytes from {src:#x} to {dst:#x}: {why}"));
             return;
         }
     };
-    // SAFETY: live host buffers.
-    rec.record_holding(d_chunk.into_iter().chain(s_chunk), |l| unsafe { l.CopyBufferRegion(&d, d_at, &s, s_at, bytes) });
+    rec.record_holding(d_chunk.into_iter().chain(s_chunk), |l| {
+        // One copy per stretch that lies in one piece on both sides.
+        let (mut di, mut si, mut d_used, mut s_used) = (0, 0, 0, 0);
+        while di < d.len() && si < s.len() {
+            let ((dh, d_at, dn), (sh, s_at, sn)) = (&d[di], &s[si]);
+            let n = (dn - d_used).min(sn - s_used);
+            // SAFETY: live host buffers.
+            unsafe { l.CopyBufferRegion(dh, d_at + d_used, sh, s_at + s_used, n) };
+            d_used += n;
+            s_used += n;
+            if d_used == *dn {
+                (di, d_used) = (di + 1, 0);
+            }
+            if s_used == *sn {
+                (si, s_used) = (si + 1, 0);
+            }
+        }
+    });
 }
 
 /// The bytes of fill pattern staged at once: the copies that repeat it each cover this much.
@@ -690,14 +723,17 @@ fn fill<T: List>(p: *mut Com<T>, site: &'static str, dst: u64, bytes: u64, value
         return;
     }
     let rec = rec(p);
-    let (d, d_at, chunk) = match host_span(rec, dst, bytes, true) {
-        Ok(span) => span,
+    let (pieces, chunk) = match host_spans(rec, dst, bytes, true) {
+        Ok(spans) => spans,
         Err(why) => {
             failures::failed(E_NOTIMPL, site, || format!("{bytes:#x} bytes at {dst:#x}: {why}"));
             return;
         }
     };
-    let pattern: Vec<u32> = value.iter().copied().cycle().take((bytes.min(PATTERN) / 4) as usize).collect();
+    let pattern: Vec<u32> = {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        value.iter().copied().cycle().take(((bytes.min(PATTERN) + unit) / 4) as usize).collect()
+    };
     let (s, s_at) = match rec.staged(&pattern) {
         Some(Ok(staged)) => staged,
         Some(Err(e)) => {
@@ -707,12 +743,19 @@ fn fill<T: List>(p: *mut Com<T>, site: &'static str, dst: u64, bytes: u64, value
         None => return,
     };
     rec.record_holding(chunk, |l| {
-        let mut done = 0;
-        while done < bytes {
-            let n = (bytes - done).min(PATTERN);
-            // SAFETY: live host buffers.
-            unsafe { l.CopyBufferRegion(&d, d_at + done, &s, s_at, n) };
-            done += n;
+        // Each piece reads the pattern from its own phase in it: a piece may start mid-value. The
+        // pattern is one value longer than any copy, for that.
+        let mut start = 0;
+        for (d, d_at, len) in &pieces {
+            let phase = start % unit;
+            let mut done = 0;
+            while done < *len {
+                let n = (len - done).min(PATTERN);
+                // SAFETY: live host buffers.
+                unsafe { l.CopyBufferRegion(d, d_at + done, &s, s_at + phase, n) };
+                done += n;
+            }
+            start += len;
         }
     });
 }

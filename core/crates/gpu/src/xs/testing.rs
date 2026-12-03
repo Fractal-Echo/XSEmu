@@ -1054,6 +1054,31 @@ mod resources {
             let read = unsafe { std::slice::from_raw_parts(map(&back), width) };
             assert_eq!(read, got, "and comes back the same way");
 
+            // A fill and a memory copy across the runs' boundary land on both sides of it, the fill
+            // in phase though the boundary falls mid-value.
+            let edge = base + 2 * PIECE as u64;
+            let src = gpu_address(&up);
+            run(&d, DIRECT, |l| {
+                transition(l, &placed, 0x800, 0x400);
+                let fill: unsafe extern "system" fn(*mut c_void, u64, u64, *const [u32; 4], u32) =
+                    call(l.as_raw(), "FillMemoryWith128BitValueX");
+                let copy: unsafe extern "system" fn(*mut c_void, u64, u64, u64, u32) = call(l.as_raw(), "CopyMemoryToMemoryX");
+                // SAFETY: the methods' shapes, within the placed buffer and our upload buffer.
+                unsafe {
+                    copy(l.as_raw(), edge - 0x800, src + 0x1_0000, 0x1000, 0);
+                    fill(l.as_raw(), edge - 0x104, 0x210, &[1, 2, 3, 4], 0);
+                }
+            });
+            // SAFETY: the views' pages.
+            let word = |a: u64| unsafe { (a as *const u32).read_volatile() };
+            for k in 0..0x210 / 4 {
+                assert_eq!(word(edge - 0x104 + 4 * k), [1, 2, 3, 4][k as usize % 4], "fill word {k}");
+            }
+            // SAFETY: as above.
+            let bytes = |a: u64, n: u64| unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
+            assert!(bytes(edge - 0x800, 0x800 - 0x104).iter().all(|&b| b == 1 ^ 0x5a), "the copy before the fill");
+            assert!(bytes(edge + 0x10c, 0x800 - 0x10c).iter().all(|&b| b == 1 ^ 0x5a), "the copy after it");
+
             // A view, a texture copy's footprint or a query resolve that crosses from the first run
             // into the second fails by name and is counted.
             use crate::xs::com::E_NOTIMPL;

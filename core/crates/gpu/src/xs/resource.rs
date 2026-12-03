@@ -675,6 +675,12 @@ pub fn viewed_at(d: &D3D12_RESOURCE_DESC, address: u64) -> Viewed {
     }
 }
 
+/// The live buffer holding title GPU address `address`.
+pub fn buffer_at(address: u64) -> Option<ComPtr<Resource>> {
+    let (serial, raw) = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.find(address, true)?;
+    Resource::live(raw as u64, serial)
+}
+
 /// The live buffer holding title GPU address `address`, or with `buffer` false the texture
 /// starting there, with what the descriptor mirror needs of it: the translation's view of it, its
 /// host resource, and whether the host lets shaders write it.
