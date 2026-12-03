@@ -1250,7 +1250,7 @@ pub fn hwreg(id: u16, offset: u16, size: u16) -> u16 {
 
 /// The float mode set in the prologue, by `s_setreg_imm32_b32` and by `s_denorm_mode`, and read back by
 /// `s_getreg_b32`: fp32 denormals made by a multiply and an add, and read by both, flush to zero or stay as the mode
-/// says. The flat scratch base is set as consoles' compilers do, which nothing here reads. No multiply is by 1: the
+/// says, accumulators and constants included. The flat scratch base is set as consoles' compilers do, which nothing here reads. No multiply is by 1: the
 /// RTX 3080's driver drops it under `ftz` and passes the denormal through.
 fn mode_cases() -> Vec<Case> {
     use Operand::*;
@@ -1284,6 +1284,20 @@ fn mode_cases() -> Vec<Case> {
         a.v("v_add_f32", 5, &[v(3), v(3)]);
         a.v("v_or_b32", 6, &[Literal(0x0080_0000), v(0)]);
         a.v("v_mul_f32", 7, &[Literal(0x3F00_0000), v(6)]);
+        a.v("v_mov_b32", 8, &[Literal(0x0040_0000)]);
+        a.v("v_mov_b32", 9, &[Literal(0x4000_0000)]);
+        a.v("v_fmac_f32", 8, &[Literal(0x0080_0000), v(9)]);
+        a.v("v_mov_b32", 11, &[Literal(0x0080_0000)]);
+        a.inst(
+            op("v_fmaak_f32"),
+            Fields::Valu(Valu {
+                enc: Some(ValuEnc::Vop2),
+                vdst: 10,
+                src: [Some(v(11)), Some(v(9)), None],
+                k: Some(0x0040_0000),
+                ..Valu::default()
+            }),
+        );
         out.push(Case {
             pixel: None,
             name: format!("mode-{name}"),
@@ -1292,8 +1306,8 @@ fn mode_cases() -> Vec<Case> {
             threads: 64,
             groups: 1,
             user_data: Vec::new(),
-            dump: vec![v(1), v(2), v(4), v(5), v(7)],
-            floats: vec![false, false, true, true, true],
+            dump: vec![v(1), v(2), v(4), v(5), v(7), v(8), v(10)],
+            floats: vec![false, false, true, true, true, true, true],
             memory: Vec::new(),
             images: Vec::new(),
         });

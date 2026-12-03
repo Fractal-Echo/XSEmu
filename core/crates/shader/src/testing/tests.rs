@@ -275,9 +275,9 @@ fn the_reference_flushes_fp32_denormals_as_the_mode_says() {
             let denorm = t << 4;
             let half = f32::from_bits(0x0080_0000 | t) * 0.5;
             let want = if flush {
-                vec![0xC0, 0, 0, 0, if half.is_subnormal() { 0 } else { half.to_bits() }]
+                vec![0xC0, 0, 0, 0, if half.is_subnormal() { 0 } else { half.to_bits() }, 0x0100_0000, 0x0100_0000]
             } else {
-                vec![0xF0, 3, 3 * denorm, 2 * denorm, half.to_bits()]
+                vec![0xF0, 3, 3 * denorm, 2 * denorm, half.to_bits(), 0x0120_0000, 0x0120_0000]
             };
             assert_eq!(dump_of(&case, 0, t), want, "{} thread {t}", case.name);
         }

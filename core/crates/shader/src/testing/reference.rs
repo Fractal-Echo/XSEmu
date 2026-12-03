@@ -508,8 +508,8 @@ impl State {
             if exec & (1 << l) == 0 {
                 continue;
             }
-            let s = f32::from_bits(self.v[l][usize::from(vsrc)]);
-            let d = f32::from_bits(self.v[l][usize::from(vdst)]);
+            let s = self.input(self.v[l][usize::from(vsrc)]);
+            let d = self.input(self.v[l][usize::from(vdst)]);
             let r = match (name, vsrc) {
                 ("v_interp_p1_f32", _) => p10.mul_add(s, p0),
                 ("v_interp_p2_f32", _) => p20.mul_add(s, d),
@@ -1076,6 +1076,12 @@ impl State {
         Ok(false)
     }
 
+    /// An fp32 operand as an operation reads it: flushed to zero where the mode says.
+    fn input(&self, bits: u32) -> f32 {
+        let x = f32::from_bits(bits);
+        if self.flushes() && x.is_subnormal() { 0.0f32.copysign(x) } else { x }
+    }
+
     /// Whether fp32 denormals flush to zero.
     fn flushes(&self) -> bool {
         self.mode_known & 0x30 == 0x30 && self.mode & 0x30 == 0
@@ -1244,10 +1250,7 @@ impl State {
     }
 
     fn f(&self, v: &Valu, i: usize, l: usize) -> Result<f32, String> {
-        let mut x = f32::from_bits(self.u(v, i, l)?);
-        if self.flushes() && x.is_subnormal() {
-            x = 0.0f32.copysign(x);
-        }
+        let mut x = self.input(self.u(v, i, l)?);
         if (v.abs >> i) & 1 != 0 {
             x = x.abs();
         }
@@ -1307,7 +1310,7 @@ impl State {
     fn lane(&self, name: &str, v: &Valu, l: usize) -> Result<(Option<u32>, bool), String> {
         let u = |i: usize| self.u(v, i, l);
         let f = |i: usize| self.f(v, i, l);
-        let k = || v.k.map(f32::from_bits).ok_or("a missing constant");
+        let k = || v.k.map(|k| self.input(k)).ok_or("a missing constant");
         let u24 = |x: u32| u64::from(x & 0xFF_FFFF);
         let i24 = |x: u32| i64::from(sext(x & 0xFF_FFFF, 24));
         let lane_bit = |o: Option<Operand>| -> Result<bool, String> { Ok((self.mask_src(o.ok_or("a missing mask")?)? >> l) & 1 != 0) };
@@ -1400,7 +1403,7 @@ impl State {
             "v_fma_f32" => f(0)?.mul_add(f(1)?, f(2)?).to_bits(),
             "v_mad_f32" => (f(0)? * f(1)? + f(2)?).to_bits(),
             "v_fmac_f32" | "v_mac_f32" => {
-                let d = f32::from_bits(self.v[l][usize::from(v.vdst)]);
+                let d = self.input(self.v[l][usize::from(v.vdst)]);
                 if name == "v_fmac_f32" { f(0)?.mul_add(f(1)?, d) } else { f(0)? * f(1)? + d }.to_bits()
             }
             "v_madmk_f32" => (f(0)? * k()? + f(1)?).to_bits(),
