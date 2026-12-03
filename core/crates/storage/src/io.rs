@@ -139,7 +139,8 @@ pub fn cancel(queue: &Arc<QueueState>, cancel: impl Fn(u64) -> bool) -> Vec<Job>
 }
 
 /// Reports `job` to its queue and the counters.
-fn finish(job: Job, hresult: i32, started: bool, read: u64, written: u64) {
+fn finish(mut job: Job, hresult: i32, started: bool, read: u64, written: u64) {
+    drop(job.writing.take());
     let p = job.queue.priority_index();
     let latency = job.enqueued.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
     stats::COUNTERS.moved(p, read, written);
