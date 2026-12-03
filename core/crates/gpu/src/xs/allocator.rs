@@ -10,7 +10,7 @@
 //! the binding contract): upload memory that, like the host allocator's, lives until the title
 //! resets the allocator, which it does once its fence says the GPU is done.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -86,6 +86,10 @@ unsafe impl Sync for Pools {}
 /// drop, closed; a list that won't close is let go instead.
 pub struct Segment {
     list: Option<ID3D12GraphicsCommandList>,
+    /// What the queue waits for in title memory before it runs this segment.
+    pub wait: Option<super::labels::Wait>,
+    /// Title memory the segment's commands reach as a heap, open until the segment is let go.
+    pub _held: Vec<Arc<super::resource::Chunk>>,
     recording: bool,
     kind: Kind,
     device: ComPtr<Device>,
@@ -109,7 +113,7 @@ impl Segment {
             // SAFETY: a valid device and an allocator of this type; the list starts recording.
             None => unsafe { device.inner.gpu.device.CreateCommandList(0, kind.host(), allocator, None)? },
         };
-        Ok(Segment { list: Some(list), recording: true, kind, device: device.clone() })
+        Ok(Segment { list: Some(list), wait: None, _held: Vec::new(), recording: true, kind, device: device.clone() })
     }
 
     /// Ends recording.

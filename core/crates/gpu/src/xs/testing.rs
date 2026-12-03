@@ -2409,6 +2409,99 @@ mod device_family {
         assert!(unsafe { std::slice::from_raw_parts(map(&dst), 256) }.iter().all(|&b| b == 0), "the copy after the execute is skipped");
     }
 
+    type Write32 = unsafe extern "system" fn(*mut c_void, u64, u32, u32, u32);
+    type Write64 = unsafe extern "system" fn(*mut c_void, u64, u64, u32, u32);
+
+    /// Every write lands in its word: bottom and top of pipe, bottom of shader, on both list classes.
+    #[test]
+    fn labels_are_written_into_title_buffers() {
+        let Some(d) = title_device() else { return };
+        let labels = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(64), 0x400);
+        let at = gpu_address(&labels);
+        run(&d, DIRECT, |l| {
+            let (w32, w64): (Write32, Write64) =
+                (call(l.as_raw(), "Write32BitValueBottomOfPipeX"), call(l.as_raw(), "Write64BitValueBottomOfPipeX"));
+            let (t32, t64): (Write32, Write64) =
+                (call(l.as_raw(), "Write32BitValueTopOfPipeX"), call(l.as_raw(), "Write64BitValueTopOfPipeX"));
+            let shader: Write32 = call(l.as_raw(), "Write32BitValueBottomOfShaderX");
+            // SAFETY: the methods' shapes, into our buffer.
+            unsafe {
+                w32(l.as_raw(), at, 0x11, 0, 0);
+                w64(l.as_raw(), at + 8, 0x2222_0000_3333, 0, 0);
+                t32(l.as_raw(), at + 16, 0x44, 0, 0);
+                t64(l.as_raw(), at + 24, 0x5555_0000_6666, 0, 0);
+                shader(l.as_raw(), at + 32, 0x77, 0, 0);
+            }
+        });
+        run(&d, DMA, |l| {
+            let w64: Write64 = call(l.as_raw(), "Write64BitValueBottomOfPipeX");
+            // SAFETY: as above.
+            unsafe { w64(l.as_raw(), at + 40, 0x8888_0000_9999, 0, 0) };
+        });
+        // SAFETY: a mapped readback buffer of six words.
+        let got = unsafe { std::slice::from_raw_parts(map(&labels).cast::<u64>(), 6) };
+        assert_eq!(got, [0x11, 0x2222_0000_3333, 0x44, 0x5555_0000_6666, 0x77, 0x8888_0000_9999]);
+    }
+
+    /// A word in title memory no buffer covers is written through the memory seen as a heap.
+    #[test]
+    fn labels_are_written_into_plain_title_memory() {
+        let Some(d) = title_device() else { return };
+        let mut region = xsemu_memory::Region::reserve(None, 0x10000, xsemu_telemetry::Owner::TitleGraphics).unwrap();
+        region.commit(0, 0x10000, xsemu_memory::Protect::ReadWrite).unwrap();
+        let dev = &crate::xs::entry::device().unwrap().inner;
+        if dev.chunks.open(&dev.gpu.device, &dev.bindless, region.base(), 8).is_err() {
+            skip("this host's D3D12 cannot open title memory as a heap");
+            return;
+        }
+        run(&d, DIRECT, |l| {
+            let w64: Write64 = call(l.as_raw(), "Write64BitValueBottomOfPipeX");
+            // SAFETY: the method's shape, into our committed region.
+            unsafe { w64(l.as_raw(), region.base() + 0x100, 0xabcd_0000_1234, 0, 0) };
+        });
+        // SAFETY: the region's committed pages.
+        assert_eq!(unsafe { ((region.base() + 0x100) as *const u64).read_volatile() }, 0xabcd_0000_1234);
+    }
+
+    /// The work after a wait runs only once the word passes: 32 bits masked on a direct list, 64 on
+    /// a DMA list.
+    #[test]
+    fn a_wait_holds_the_work_after_it_until_the_word_passes() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let Some(d) = title_device() else { return };
+        for kind in [DIRECT, DMA] {
+            let word = Box::new(AtomicU64::new(0x100));
+            let (src, dst) =
+                (committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xac3), committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400));
+            // SAFETY: a mapped upload buffer.
+            unsafe { std::ptr::write_bytes(map(&src), 0x3c, 256) };
+            let (q, a, f) = (queue(&d, kind), allocator(&d, kind), fence(&d));
+            let l = list(&d, kind, &a);
+            let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) =
+                call(l.as_raw(), "CopyBufferRegion");
+            // SAFETY: the methods' shapes, on our word and buffers.
+            unsafe {
+                if kind == DIRECT {
+                    let wait: unsafe extern "system" fn(*mut c_void, u64, u32, u32, u32, u32) = call(l.as_raw(), "Wait32BitValueX");
+                    wait(l.as_raw(), word.as_ptr() as u64, D3D12_COMPARISON_FUNC_EQUAL.0 as u32, 1, 0xff, 0);
+                } else {
+                    let wait: unsafe extern "system" fn(*mut c_void, u64, u32, u64, u32) = call(l.as_raw(), "Wait64BitValueX");
+                    wait(l.as_raw(), word.as_ptr() as u64, D3D12_COMPARISON_FUNC_GREATER_EQUAL.0 as u32, 0x101, 0);
+                }
+                copy(l.as_raw(), dst.as_raw(), 0, src.as_raw(), 0, 256);
+            }
+            assert_eq!(close(&l), S_OK);
+            execute(&q, &[&l]);
+            signal(&q, &f, 1);
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(completed(&f), 0, "list {kind}: held while the word fails");
+            word.store(0x101, Ordering::Release);
+            wait_cpu(&f, 1);
+            // SAFETY: a mapped readback buffer.
+            assert!(unsafe { std::slice::from_raw_parts(map(&dst), 256) }.iter().all(|&b| b == 0x3c), "list {kind}");
+        }
+    }
+
     #[test]
     fn sync_points_record_and_the_list_runs() {
         let Some(d) = title_device() else { return };

@@ -22,9 +22,11 @@ use super::device::Device;
 use super::draw::DrawState;
 use super::fill::Transition;
 use super::graphics::Stage;
+use super::labels::Wait;
 use super::pipeline::{
     BINDINGS_PARAM, GRAPHICS_BINDINGS_PARAM, PipelineState, Programs, USER_DATA_PARAM, graphics_root, host_root, user_data_param,
 };
+use super::resource::Chunk;
 use xsemu_shader::binding::{Bindings, CODE_ADDRESS_DWORD, MAX_USER_SGPRS, UNRESOLVED};
 use xsemu_shader::container::native::{HwStage, RootParam};
 use xsemu_telemetry::Owner;
@@ -122,6 +124,33 @@ impl Recorder {
         r.current = Some(next);
         r.draw.applied = false;
         Ok(Some(segment))
+    }
+
+    /// `Wait32BitValueX` and `Wait64BitValueX`: ends the segment being recorded, and the queue
+    /// runs the next only once `wait` holds.
+    pub fn wait(&self, wait: Wait) -> windows::core::Result<()> {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut r = self.lock();
+        let Some(done) = Self::cut(&mut r, &self.device, self.kind)? else { return Ok(()) };
+        if let Some(next) = r.current.as_mut() {
+            next.wait = Some(wait);
+        }
+        match r.stream.as_ref() {
+            Some(tx) => {
+                self.device.inner.sync_descriptors();
+                let _ = tx.send(Arc::new(done));
+            }
+            None => r.closed.push(Arc::new(done)),
+        }
+        Ok(())
+    }
+
+    /// Records into the open host list, keeping `chunk` open as long as the segment.
+    pub fn record_holding<R>(&self, chunk: Option<Arc<Chunk>>, f: impl FnOnce(&ID3D12GraphicsCommandList) -> R) -> Option<R> {
+        let mut r = self.lock();
+        let segment = r.current.as_mut()?;
+        segment._held.extend(chunk);
+        Some(f(segment.list()))
     }
 
     /// `SetPredication` on a list that's recording: on the segment being recorded and every one

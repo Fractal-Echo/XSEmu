@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -14,9 +14,10 @@ use super::com::{Com, E_NOTIMPL, downcast};
 use super::descriptors::{DSV, RTV, host_view};
 use super::failures;
 use super::fill::Transition;
+use super::labels::Wait;
 use super::list::{DmaList, GraphicsList, List, Recorder};
 use super::pageables::QueryHeap;
-use super::resource::Resource;
+use super::resource::{Chunk, Resource, target_at};
 use super::states;
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
@@ -518,6 +519,108 @@ unsafe extern "system" fn set_predication(p: *mut Com<GraphicsList>, buffer: *mu
 /// `SetPerfectOcclusionQueriesX(enable)`: the host's occlusion counts are always exact.
 unsafe extern "system" fn set_perfect_occlusion_queries_x(_: *mut Com<GraphicsList>, _: i32) {}
 
+/// The host buffer and offset under `len` bytes at title GPU address `address`: the title's buffer
+/// there, else the title memory there seen as a heap, which the segment keeps open.
+fn host_span(rec: &Recorder, address: u64, len: u64) -> Result<(ID3D12Resource, u64, Option<Arc<Chunk>>), String> {
+    if let Some((t, host, _)) = target_at(address, true) {
+        let at = address - t.viewed.address;
+        if at + len > t.viewed.width {
+            return Err(format!("{len} bytes at {address:#x} run past the buffer there"));
+        }
+        let mut heap = D3D12_HEAP_PROPERTIES::default();
+        // SAFETY: a live host resource and an out struct.
+        if unsafe { host.GetHeapProperties(Some(&mut heap), None) }.is_ok() && heap.Type == D3D12_HEAP_TYPE_UPLOAD {
+            return Err(format!("{address:#x} is in an upload-heap buffer, which the host's GPU can't write"));
+        }
+        return Ok((host, t.offset + at, None));
+    }
+    let d = &rec.device().inner;
+    let (chunk, at) = d.chunks.open(&d.gpu.device, &d.bindless, address, len).map_err(|e| e.message())?;
+    let raw = chunk.raw().cloned().ok_or_else(|| format!("the host has no buffer over the title memory at {address:#x}"))?;
+    Ok((raw, at, Some(chunk)))
+}
+
+/// Writes `value` (one or two dwords) to title GPU address `address` once the work before it gets
+/// to `mode`'s point.
+fn write_value<T: List>(p: *mut Com<T>, site: &'static str, address: u64, value: u64, wide: bool, mode: D3D12_WRITEBUFFERIMMEDIATE_MODE) {
+    let len = if wide { 8 } else { 4 };
+    let rec = rec(p);
+    let (host, at, chunk) = match host_span(rec, address, len) {
+        Ok(span) => span,
+        Err(why) => {
+            failures::failed(E_NOTIMPL, site, || why);
+            return;
+        }
+    };
+    // SAFETY: a live host buffer.
+    let to = unsafe { host.GetGPUVirtualAddress() } + at;
+    let words = [(to, value as u32), (to + 4, (value >> 32) as u32)];
+    let params = words.map(|(d, v)| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: d, Value: v });
+    let modes = [mode; 2];
+    let n = if wide { 2 } else { 1 };
+    rec.record_holding(chunk, |l| {
+        let Ok(l2) = l.cast::<ID3D12GraphicsCommandList2>() else { return };
+        // SAFETY: parameters and modes of `n` entries, alive for the call.
+        unsafe { l2.WriteBufferImmediate(n, params.as_ptr(), Some(modes.as_ptr())) };
+    });
+}
+
+/// `Write32BitValueBottomOfPipeX(address, value, flush, flags)`: after all the work before it.
+unsafe extern "system" fn write32_bottom<T: List>(p: *mut Com<T>, address: u64, value: u32, _flush: u32, flags: u32) {
+    const SITE: &str = "ID3D12GraphicsCommandList::Write32BitValueBottomOfPipeX";
+    if flags != 0 {
+        failures::failed(E_NOTIMPL, SITE, || format!("write flags {flags:#x}"));
+        return;
+    }
+    write_value(p, SITE, address, u64::from(value), false, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
+}
+
+/// `Write64BitValueBottomOfPipeX(address, value, flush, flags)`; flags ask for a timestamp, which
+/// isn't built yet.
+unsafe extern "system" fn write64_bottom<T: List>(p: *mut Com<T>, address: u64, value: u64, _flush: u32, flags: u32) {
+    const SITE: &str = "ID3D12GraphicsCommandList::Write64BitValueBottomOfPipeX";
+    if flags != 0 {
+        failures::failed(E_NOTIMPL, SITE, || format!("write flags {flags:#x}"));
+        return;
+    }
+    write_value(p, SITE, address, value, true, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
+}
+
+/// `Write32BitValueTopOfPipeX(address, value)`: once the work before it has started.
+unsafe extern "system" fn write32_top(p: *mut Com<GraphicsList>, address: u64, value: u32, _flags: u32) {
+    const SITE: &str = "ID3D12GraphicsCommandList::Write32BitValueTopOfPipeX";
+    write_value(p, SITE, address, u64::from(value), false, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
+}
+
+unsafe extern "system" fn write64_top(p: *mut Com<GraphicsList>, address: u64, value: u64, _flags: u32) {
+    const SITE: &str = "ID3D12GraphicsCommandList::Write64BitValueTopOfPipeX";
+    write_value(p, SITE, address, value, true, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
+}
+
+/// `Write32BitValueBottomOfShaderX(address, value, stage)`: once the shaders before it are done,
+/// which the host only promises at the bottom of the pipe.
+unsafe extern "system" fn write32_shader(p: *mut Com<GraphicsList>, address: u64, value: u32, _stage: u32) {
+    const SITE: &str = "ID3D12GraphicsCommandList::Write32BitValueBottomOfShaderX";
+    write_value(p, SITE, address, u64::from(value), false, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
+}
+
+fn wait_value<T: List>(p: *mut Com<T>, site: &'static str, wait: Wait) {
+    if let Err(e) = rec(p).wait(wait) {
+        failures::failed(e.code().0, site, || format!("{wait:?}: {e}"));
+    }
+}
+
+/// `Wait32BitValueX(address, func, reference, mask, flags)`.
+unsafe extern "system" fn wait32<T: List>(p: *mut Com<T>, address: u64, func: u32, reference: u32, mask: u32, _flags: u32) {
+    let w = Wait::new(address, false, func, u64::from(reference), u64::from(mask));
+    wait_value(p, "ID3D12GraphicsCommandList::Wait32BitValueX", w);
+}
+
+/// `Wait64BitValueX(address, func, reference, flags)`.
+unsafe extern "system" fn wait64<T: List>(p: *mut Com<T>, address: u64, func: u32, reference: u64, _flags: u32) {
+    wait_value(p, "ID3D12GraphicsCommandList::Wait64BitValueX", Wait::new(address, true, func, reference, 0));
+}
+
 fn queries<T: List>() -> [(&'static str, usize); 3] {
     [
         ("BeginQuery", begin_query::<T> as *const () as usize),
@@ -540,6 +643,13 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("SyncBottomOfPipeX", sync_x as *const () as usize),
         ("SetPredication", set_predication as *const () as usize),
         ("SetPerfectOcclusionQueriesX", set_perfect_occlusion_queries_x as *const () as usize),
+        ("Write32BitValueBottomOfPipeX", write32_bottom::<GraphicsList> as *const () as usize),
+        ("Write64BitValueBottomOfPipeX", write64_bottom::<GraphicsList> as *const () as usize),
+        ("Write32BitValueTopOfPipeX", write32_top as *const () as usize),
+        ("Write64BitValueTopOfPipeX", write64_top as *const () as usize),
+        ("Write32BitValueBottomOfShaderX", write32_shader as *const () as usize),
+        ("Wait32BitValueX", wait32::<GraphicsList> as *const () as usize),
+        ("Wait64BitValueX", wait64::<GraphicsList> as *const () as usize),
     ]
     .into_iter()
     .chain(queries::<GraphicsList>())
@@ -552,6 +662,8 @@ pub fn dma() -> Vec<(&'static str, usize)> {
         ("CopyBufferRegion", copy_buffer_region::<DmaList> as *const () as usize),
         ("CopyTextureRegion", copy_texture_region::<DmaList> as *const () as usize),
         ("CopyResource", copy_resource::<DmaList> as *const () as usize),
+        ("Write64BitValueBottomOfPipeX", write64_bottom::<DmaList> as *const () as usize),
+        ("Wait64BitValueX", wait64::<DmaList> as *const () as usize),
     ]
     .into_iter()
     .chain(queries::<DmaList>())

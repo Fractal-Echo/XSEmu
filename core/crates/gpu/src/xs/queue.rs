@@ -20,12 +20,13 @@ use xsemu_telemetry::thread::{Role, spawn};
 
 use super::abi::{Edition, Iface};
 use super::allocator::{Kind, Segment};
-use super::com::{Class, Com, ComPtr, E_INVALIDARG, Hresult, S_OK, Unknown, downcast};
+use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, Hresult, S_OK, Unknown, downcast};
 use super::device::Device;
 use super::fence::Fence;
 use super::frame::{PlaneParams, ScreenFrame};
 use super::list::{Batch, recorder};
 use super::timing::Timer;
+use super::{failures, labels};
 
 /// The PC-shaped queue description (`CreateCommandQueue`, `GetDesc`).
 #[repr(C)]
@@ -184,11 +185,16 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, op: Op) {
             let mut ready: Vec<Arc<Segment>> = Vec::new();
             for b in batches {
                 match b {
-                    Batch::Closed(segments) => ready.extend(segments),
+                    Batch::Closed(segments) => {
+                        for s in segments {
+                            add(host, timer, &mut ready, s);
+                        }
+                    }
                     Batch::Stream(rx) => {
                         execute(host, timer, &mut ready);
                         for s in rx {
-                            execute(host, timer, &mut vec![s]);
+                            add(host, timer, &mut ready, s);
+                            execute(host, timer, &mut ready);
                         }
                     }
                 }
@@ -219,6 +225,20 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, op: Op) {
 }
 
 /// One host `ExecuteCommandLists` for the segments gathered so far.
+/// Adds a segment to the work about to run; one that waits on title memory runs the work before it
+/// first, then waits.
+fn add(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, ready: &mut Vec<Arc<Segment>>, s: Arc<Segment>) {
+    if let Some(w) = s.wait {
+        execute(host, timer, ready);
+        if !w.until(labels::LIMIT) {
+            failures::failed(E_FAIL, "ID3D12GraphicsCommandList::Wait*BitValueX (the word never passed; the queue runs on)", || {
+                format!("{w:?}")
+            });
+        }
+    }
+    ready.push(s);
+}
+
 fn execute(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, segments: &mut Vec<Arc<Segment>>) {
     if segments.is_empty() {
         return;
@@ -257,6 +277,7 @@ impl Class for Queue {
             ("InsertTimingMarker", insert_timing_marker as *const () as usize),
             ("Signal", signal as *const () as usize),
             ("SignalX", signal_x as *const () as usize),
+            ("Signal2X", signal_2x as *const () as usize),
             ("Wait", wait as *const () as usize),
             ("WaitX", wait_x as *const () as usize),
             ("GetTimestampFrequency", timestamp_frequency as *const () as usize),
@@ -388,6 +409,13 @@ unsafe extern "system" fn signal(p: This, fence: *mut c_void, value: u64) -> Hre
     })();
     // SAFETY: the title's inputs, read only to describe a failure.
     super::failures::failed(hr, "ID3D12CommandQueue::Signal", || format!("p = {:?}, fence = {:?}, value = {:?}", p, fence, value))
+}
+
+/// `Signal2X(fence, value, bottom of pipe, top of pipe)`: the sync parameters name caches to flush
+/// and when; a host signal comes after all the queue's work, its writes visible.
+unsafe extern "system" fn signal_2x(p: This, fence: *mut c_void, value: u64, _bottom: *const c_void, _top: *const c_void) -> Hresult {
+    // SAFETY: Signal's arguments, passed on.
+    unsafe { signal(p, fence, value) }
 }
 
 /// `SignalX(fence, value, flush)`: the console's cache flushes before the signal are what a host

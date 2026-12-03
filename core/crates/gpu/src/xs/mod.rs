@@ -38,6 +38,7 @@ mod frame;
 pub mod graphics;
 #[cfg(windows)]
 pub mod heaps;
+pub mod labels;
 #[cfg(windows)]
 mod list;
 #[cfg(windows)]

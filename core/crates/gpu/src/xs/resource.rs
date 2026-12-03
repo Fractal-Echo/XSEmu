@@ -147,6 +147,13 @@ enum Source {
 #[derive(Default)]
 pub struct Chunks(Mutex<HashMap<Source, Weak<Chunk>>>);
 
+impl Chunk {
+    /// The buffer over the whole heap, where the host could make one.
+    pub fn raw(&self) -> Option<&ID3D12Resource> {
+        self._raw.as_ref()
+    }
+}
+
 impl Chunks {
     /// The chunk holding all of `[address, address + len)` as one run of its heap, and the heap
     /// offset of `address`: the section the range is mapped from, in order, when it is; else the
