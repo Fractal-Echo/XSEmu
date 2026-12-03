@@ -4,23 +4,26 @@
 //! empty-EXEC first-lane read, lane reads and writes across halves, partial waves); [`generate`] writes random programs
 //! from the operations the translator and the reference both take, in each layout.
 
+pub mod draw;
 pub mod generate;
 pub mod reference;
 #[cfg(test)]
 mod tests;
 
-use crate::container::native::ComputeIo;
+use crate::container::native::{ComputeIo, PsInput, RootParam, RootType, Usage};
 use crate::container::{HwStage, NativeProgram, StageIo, Wave};
 use crate::ir::Program;
 use crate::isa::{Fields, Inst, Op, Operand, Valu, ValuEnc};
 use crate::translate::{Layout, Refusal, Translated, layout, translate_dumping};
 
 /// A compute program and its dispatch: `groups` groups along x of `threads` threads, `user_data` in the user SGPRs, the
-/// group's x id in the SGPR after them, the thread's index in `v0`.
+/// group's x id in the SGPR after them, the thread's index in `v0`. A pixel program ([`Case::pixel`]) instead draws a
+/// row of `threads` pixels (one group) behind [`draw::cover`], and the SGPR after the user data reads 0.
 #[derive(Clone, Debug)]
 pub struct Case {
     pub name: String,
     pub code: Vec<u32>,
+    pub pixel: Option<Pixels>,
     pub wave: Wave,
     pub threads: u32,
     pub groups: u32,
@@ -32,17 +35,55 @@ pub struct Case {
     pub memory: Vec<(u64, Vec<u8>)>,
 }
 
+/// What a pixel case's pixels are handed: the system values `input_addr` names, from `v0` in its bit order, and the
+/// attributes the vertex shader exports, attribute `k` (input row `k`) at each of the triangle's three vertices. The
+/// VGPRs in `seeded` (barycentrics, whose last bits are the rasterizer's) start the reference with what the host's
+/// pixels held, taken from the dump: the program must not write them. `POS_FIXED_PT` alone, in `v0`, is `x`.
+#[derive(Clone, Debug, Default)]
+pub struct Pixels {
+    pub input_addr: u32,
+    pub attributes: Vec<[[f32; 4]; 3]>,
+    pub seeded: Vec<u8>,
+}
+
 impl Case {
+    pub fn stage(&self) -> HwStage {
+        if self.pixel.is_some() { HwStage::Ps } else { HwStage::Cs }
+    }
+
     pub fn native(&self) -> NativeProgram {
+        let users = self.user_data.len() as u32;
+        let (io, layout) = match &self.pixel {
+            Some(px) => {
+                let inputs = (0..px.attributes.len() as u8)
+                    .map(|k| PsInput {
+                        usage: Usage::Generic,
+                        row: k,
+                        mask: 0xF,
+                        attr: k,
+                        flat: false,
+                        linear: false,
+                        fp16: false,
+                        pack2: false,
+                        row2: 0,
+                    })
+                    .collect();
+                let io = StageIo::Ps { inputs, input_addr: px.input_addr, db_shader_control: 0, patches: Vec::new() };
+                let user =
+                    RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: users, base_register: 0, user_data: 0, slot: 0 };
+                (io, vec![user])
+            }
+            None => (StageIo::Cs(ComputeIo { rsrc2: users << 1 | 1 << 7, threads: [self.threads, 1, 1] }), Vec::new()),
+        };
         NativeProgram {
-            stage: HwStage::Cs,
+            stage: self.stage(),
             wave: self.wave,
             vgprs: 256,
             sgprs: 106,
             lds_bytes: 0,
-            layout: Vec::new(),
+            layout,
             used: Vec::new(),
-            io: StageIo::Cs(ComputeIo { rsrc2: (self.user_data.len() as u32) << 1 | 1 << 7, threads: [self.threads, 1, 1] }),
+            io,
             code: self.code.clone(),
         }
     }
@@ -52,7 +93,12 @@ impl Case {
     }
 
     pub fn layout(&self) -> Option<Layout> {
-        Program::build(&self.code, HwStage::Cs, self.wave).ok().map(|p| layout(&p))
+        let program = Program::build(&self.code, self.stage(), self.wave).ok()?;
+        Some(match (self.stage(), self.wave) {
+            (HwStage::Ps, Wave::W64) => Layout::Lower,
+            (HwStage::Ps, _) => Layout::Wave32,
+            _ => layout(&program),
+        })
     }
 
     /// The bytes of the dump: one dword per register per thread.
@@ -60,11 +106,19 @@ impl Case {
         (self.groups * self.threads) as usize * self.dump.len() * 4
     }
 
-    /// The reference's dump (`None` for registers a thread never wrote) and title memory after the dispatch.
+    /// The reference's dump (`None` for registers a thread never wrote) and title memory after the dispatch; a pixel
+    /// case's seeded VGPRs are 0.
     pub fn reference(&self) -> Result<reference::Ran, String> {
+        self.reference_after(None)
+    }
+
+    /// [`Case::reference`], a pixel case's seeded VGPRs taken from `got`, the host's dump.
+    fn reference_after(&self, got: Option<&[u32]>) -> Result<reference::Ran, String> {
         reference::run(&reference::Dispatch {
             code: &self.code,
             wave: self.wave,
+            pixel: self.pixel.as_ref(),
+            got,
             threads: self.threads,
             groups: self.groups,
             user_data: &self.user_data,
@@ -100,7 +154,7 @@ impl Case {
     /// Compares a dump against the reference's, naming the first few registers that differ; registers a thread never
     /// wrote are left out.
     pub fn check(&self, got: &[u32], memory: &[Vec<u8>]) -> Result<(), String> {
-        let reference::Ran { dump: want, memory: want_memory } = self.reference()?;
+        let reference::Ran { dump: want, memory: want_memory } = self.reference_after(Some(got))?;
         for (((at, _), got), want) in self.memory.iter().zip(memory).zip(&want_memory) {
             if let Some(k) = (0..want.len()).find(|&k| got.get(k) != want.get(k)) {
                 return Err(format!(
@@ -140,6 +194,61 @@ impl Case {
             })
             .collect();
         if bad.is_empty() { Ok(()) } else { Err(format!("{}:\n  {}", self.name, bad.join("\n  "))) }
+    }
+
+    /// A pixel case's system values against what the triangle gives each pixel: the barycentrics at its centre, to
+    /// 1e-4 (the perspective-correct ones only with `perspective`), and its fixed-point position.
+    pub fn check_inputs(&self, got: &[u32], perspective: bool) -> Result<(), String> {
+        let Some(px) = &self.pixel else { return Ok(()) };
+        let per = self.dump.len();
+        let fixed = (0..15).filter(|b| px.input_addr & (1 << b) != 0).map(|b| [2u8, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1][b]).sum();
+        if px.input_addr & (1 << 15) != 0
+            && let Some(slot) = self.dump.iter().position(|&o| o == Operand::Vgpr(fixed))
+        {
+            for t in 0..self.threads {
+                let v = got[t as usize * per + slot];
+                if v != t {
+                    return Err(format!("{}: pixel {t}: POS_FIXED_PT v{fixed} is {v:#x}", self.name));
+                }
+            }
+        }
+        let sets = [(1, true), (5, false)].into_iter().filter(|&(bit, p)| px.input_addr & (1 << bit) != 0 && (perspective || !p));
+        let mut vgpr = 0u8;
+        let mut at = Vec::new();
+        for (bit, count) in [2u8, 2, 2, 3, 2, 2, 2].iter().enumerate() {
+            if px.input_addr & (1 << bit) != 0 {
+                at.push((bit, vgpr));
+                vgpr += count;
+            }
+        }
+        for (bit, perspective) in sets {
+            let first = at.iter().find(|(b, _)| *b == bit).map(|&(_, v)| v).unwrap_or(0);
+            for t in 0..self.threads {
+                let want = draw::barycentrics([t as f32 + 0.5, 0.5], [crate::translate::PIXEL_DUMP_WIDTH, 1], perspective);
+                for k in 0..2 {
+                    let Some(slot) = self.dump.iter().position(|&o| o == Operand::Vgpr(first + k)) else { continue };
+                    let v = f32::from_bits(got[t as usize * per + slot]);
+                    if (v - want[1 + usize::from(k)]).abs() > 1e-4 {
+                        let row: Vec<f32> = (0..vgpr)
+                            .filter_map(|n| self.dump.iter().position(|&o| o == Operand::Vgpr(n)))
+                            .map(|slot| f32::from_bits(got[t as usize * per + slot]))
+                            .collect();
+                        let size = [crate::translate::PIXEL_DUMP_WIDTH, 1];
+                        let at = [t as f32 + 0.5, 0.5];
+                        return Err(format!(
+                            "{}: pixel {t}: barycentric v{} is {v}, expected {}; the pixel's barycentric VGPRs {row:?}, \
+                             the triangle's perspective {:?} and linear {:?}",
+                            self.name,
+                            first + k,
+                            want[1 + usize::from(k)],
+                            draw::barycentrics(at, size, true),
+                            draw::barycentrics(at, size, false),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -314,12 +423,17 @@ impl Asm {
 /// some with a partial last wave.
 pub fn suite() -> Vec<Case> {
     let mut out = cases();
+    out.extend(interpolation());
     for seed in 0..24u64 {
         let pick = |sizes: &[u32]| sizes[seed as usize % sizes.len()];
         out.push(generate::lane_local(seed, Wave::W32, pick(&[64, 40])));
         out.push(generate::lane_local(seed, Wave::W64, pick(&[128, 96])));
         out.push(generate::any(seed, Wave::W32, pick(&[64, 40, 96])));
         out.push(generate::any(seed, Wave::W64, pick(&[128, 40, 96])));
+        if seed < 8 {
+            out.push(generate::pixel(seed, Wave::W32, crate::translate::PIXEL_DUMP_WIDTH));
+            out.push(generate::pixel(seed, Wave::W64, crate::translate::PIXEL_DUMP_WIDTH));
+        }
     }
     out
 }
@@ -373,6 +487,7 @@ fn memory_cases() -> Vec<Case> {
     [(Wave::W32, 64), (Wave::W64, 128)]
         .into_iter()
         .map(|(wave, threads)| Case {
+            pixel: None,
             name: format!("scalar-loads-{}", if wave == Wave::W64 { 64 } else { 32 }),
             code: code.clone(),
             wave,
@@ -438,6 +553,7 @@ fn vector_load_cases() -> Vec<Case> {
     [(Wave::W32, 64), (Wave::W64, 128)]
         .into_iter()
         .map(|(wave, threads)| Case {
+            pixel: None,
             name: format!("vector-loads-{}", if wave == Wave::W64 { 64 } else { 32 }),
             code: code.clone(),
             wave,
@@ -507,6 +623,7 @@ fn store_cases() -> Vec<Case> {
     [Wave::W32, Wave::W64]
         .into_iter()
         .map(|wave| Case {
+            pixel: None,
             name: format!("stores-{}", if wave == Wave::W64 { 64 } else { 32 }),
             code: code.clone(),
             wave,
@@ -538,6 +655,7 @@ fn format_cases() -> Vec<Case> {
     let memory = vec![(RANGE_PAGE, (0..1024).map(|_| r.word() as u8).collect::<Vec<u8>>())];
     let user_data = vec![RANGE_PAGE as u32, (RANGE_PAGE >> 32) as u32];
     let case = |name: String, wave, code: Vec<u32>, dump: Vec<Operand>| Case {
+        pixel: None,
         name,
         code,
         wave,
@@ -592,6 +710,51 @@ fn format_cases() -> Vec<Case> {
 }
 
 /// Scalar loads offset by lane masks a compare wrote: the whole 64-lane mask is data, so the wave runs in pairs.
+/// Interpolation in both waves: two attributes through `v_interp_p1`/`p2` on the perspective and the linear
+/// barycentrics and `v_interp_mov` of `P0`, `P10` and `P20`, after an `s_wqm` that isn't compared (which pixels share a
+/// wave is the host's). The barycentrics and the fixed-point position are seeded, and checked against the triangle's.
+fn interpolation() -> Vec<Case> {
+    use Operand::*;
+    let attributes = vec![
+        [[1.0, 2.0, -3.0, 0.25], [5.0, -6.0, 7.5, 8.0], [-9.0, 10.0, 11.0, -12.5]],
+        [[0.5, 100.0, 3.0, -1.0], [2.5, 50.0, -3.0, 1.0], [4.5, 25.0, 9.0, 0.0]],
+    ];
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let mut a = Asm::new();
+            let interp = |a: &mut Asm, name: &str, vdst, vsrc, attr, chan| {
+                a.inst(op(name), Fields::Vintrp { vdst, vsrc, attr, chan });
+            };
+            let exec = if wave == Wave::W64 { "s_wqm_b64" } else { "s_wqm_b32" };
+            a.sop1(exec, Sgpr(20), ExecLo);
+            for (k, chan) in (0..4).enumerate() {
+                let (vdst, attr) = (8 + 2 * k as u8, (k % 2) as u8);
+                interp(&mut a, "v_interp_p1_f32", vdst, 0, attr, chan);
+                interp(&mut a, "v_interp_p2_f32", vdst, 1, attr, chan);
+                interp(&mut a, "v_interp_p1_f32", vdst + 1, 2, attr, chan);
+                interp(&mut a, "v_interp_p2_f32", vdst + 1, 3, attr, chan);
+            }
+            for (k, param) in (0..3).enumerate() {
+                interp(&mut a, "v_interp_mov_f32", 16 + k as u8, param, 1, (k + 1) as u8);
+            }
+            let dump: Vec<Operand> = (0..5).chain(8..19).map(Vgpr).collect();
+            Case {
+                pixel: Some(Pixels { input_addr: 1 << 1 | 1 << 5 | 1 << 15, attributes: attributes.clone(), seeded: (0..5).collect() }),
+                name: format!("interpolation-{}", if wave == Wave::W64 { 64 } else { 32 }),
+                code: a.finish(),
+                wave,
+                threads: crate::translate::PIXEL_DUMP_WIDTH,
+                groups: 1,
+                user_data: Vec::new(),
+                floats: dump.iter().map(|o| matches!(o, Vgpr(8..=18))).collect(),
+                dump,
+                memory: Vec::new(),
+            }
+        })
+        .collect()
+}
+
 fn mask_offsets() -> Case {
     use Operand::*;
     let (s, v) = (Sgpr, Vgpr);
@@ -603,6 +766,7 @@ fn mask_offsets() -> Case {
     a.smem("s_load_dwordx2", 10, 0, 0, Some(s(5)));
     let dump: Vec<Operand> = (4..12).map(s).collect();
     Case {
+        pixel: None,
         name: "scalar-loads-mask-offsets-64".into(),
         code: a.finish(),
         wave: Wave::W64,
@@ -638,6 +802,7 @@ pub fn cases() -> Vec<Case> {
         a.v("v_mov_b32", 2 + i, &[s(20 + i)]);
     }
     out.push(Case {
+        pixel: None,
         name: "readfirstlane-exec".into(),
         code: a.finish(),
         wave: Wave::W64,
@@ -665,6 +830,7 @@ pub fn cases() -> Vec<Case> {
     a.v("v_mbcnt_lo_u32_b32", 5, &[s(20), Int(0)]);
     a.v("v_mbcnt_hi_u32_b32", 5, &[s(21), v(5)]);
     out.push(Case {
+        pixel: None,
         name: "lanes-across-halves".into(),
         code: a.finish(),
         wave: Wave::W64,
@@ -688,6 +854,7 @@ pub fn cases() -> Vec<Case> {
         }
         a.v("v_add_nc_u32", 3, &[s(4), v(0)]);
         out.push(Case {
+            pixel: None,
             name: format!("partial-wave{}-{threads}", if wave == Wave::W64 { 64 } else { 32 }),
             code: a.finish(),
             wave,

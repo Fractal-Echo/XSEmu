@@ -13,8 +13,9 @@
 //! Colour exports are read in their unconverted 32-bit form (`ExportFormat::Abgr32`); the render target converts.
 
 use super::{Ctx, EXEC, Layout, Refusal, Result, Slot};
+use crate::container::native::PsInput;
 use crate::dxil::entry::{Element, UNALLOCATED, component, interp, semantic};
-use crate::dxil::{Attr, BinOp, CastOp};
+use crate::dxil::{Attr, BinOp, CastOp, Value};
 use crate::ir::Program;
 use crate::isa::{Exp, Fields, Op};
 
@@ -57,12 +58,23 @@ pub(super) struct Pixel {
     /// The input signature's elements: `SV_Position`, and the perspective and linear barycentrics.
     position: Option<u32>,
     barycentrics: [Option<u32>; 2],
+    /// The input signature's element for each attribute `v_interp` reads, by attribute.
+    attributes: Vec<(u8, u32)>,
 }
 
 impl Pixel {
-    pub fn new(program: &Program, input_addr: u32) -> Result<Pixel> {
+    /// With `dumping`, the test dump's pixel position is read too.
+    pub fn new(program: &Program, inputs: &[PsInput], input_addr: u32, dumping: bool) -> Result<Pixel> {
         let mut p = Pixel::default();
+        let mut read: Vec<(u8, u8)> = Vec::new();
         for inst in program.blocks.iter().flat_map(|b| &b.insts) {
+            if let Fields::Vintrp { attr, chan, .. } = inst.fields {
+                match read.iter_mut().find(|(a, _)| *a == attr) {
+                    Some((_, mask)) => *mask |= 1 << chan,
+                    None => read.push((attr, 1 << chan)),
+                }
+                continue;
+            }
             let Fields::Exp(e) = &inst.fields else { continue };
             if e.compr {
                 return Err(Refusal::Form(Op::Exp, "16-bit exports"));
@@ -99,10 +111,25 @@ impl Pixel {
             p.vgprs.push((bit, next));
             next += count;
         }
-        let uses_position = p.vgprs.iter().any(|&(bit, _)| matches!(bit, 8..=10 | 15));
+        let uses_position = dumping || p.vgprs.iter().any(|&(bit, _)| matches!(bit, 8..=10 | 15));
         if uses_position {
             p.position = Some(p.inputs.len() as u32);
             p.inputs.push(element("SV_Position", semantic::POSITION, component::F32, interp::LINEAR_NOPERSPECTIVE, 0, 4));
+        }
+        read.sort();
+        for (attr, mask) in read {
+            let input = inputs
+                .iter()
+                .find(|i| i.attr == attr)
+                .ok_or(Refusal::Form(Op::VInterpP1F32, "an attribute the stage data doesn't name"))?;
+            if input.fp16 || input.pack2 {
+                return Err(Refusal::Form(Op::VInterpP1F32, "a 16-bit attribute"));
+            }
+            p.attributes.push((attr, p.inputs.len() as u32));
+            let mut e = element("ATTR", semantic::ARBITRARY, component::F32, interp::CONSTANT, u32::from(input.row) + 1, 4);
+            e.indices = vec![input.row.into()];
+            e.usage = mask;
+            p.inputs.push(e);
         }
         for (set, mode) in bary.iter().enumerate() {
             if let Some(mode) = *mode {
@@ -182,12 +209,7 @@ impl Ctx<'_, '_> {
             self.set(EXEC + 1, zero);
         }
         self.set(VALID, yes);
-        let undef = self.b.module.undef(self.t.i32);
-        let load = |cx: &mut Self, id: u32, col: u8| {
-            let args = [cx.i32(4), cx.i32(id.into()), cx.i32(0), cx.b.module.i8(col.into()), undef];
-            let f = cx.b.module.declare("dx.op.loadInput.f32", cx.t.f32, &[cx.t.i32, cx.t.i32, cx.t.i32, cx.t.i8, cx.t.i32], super::RN);
-            cx.b.call(f, args.to_vec())
-        };
+        let load = |cx: &mut Self, id: u32, col: u8| cx.load_input(id, col);
         for &(bit, vgpr) in &p.vgprs {
             let slot = super::VGPR + Slot::from(vgpr);
             match bit {
@@ -220,6 +242,68 @@ impl Ctx<'_, '_> {
                 }
             }
         }
+    }
+
+    fn load_input(&mut self, id: u32, col: u8) -> crate::dxil::Value {
+        let undef = self.b.module.undef(self.t.i32);
+        let args = [self.i32(4), self.i32(id.into()), self.i32(0), self.b.module.i8(col.into()), undef];
+        let params = [self.t.i32, self.t.i32, self.t.i32, self.t.i8, self.t.i32];
+        let f = self.b.module.declare("dx.op.loadInput.f32", self.t.f32, &params, super::RN);
+        self.b.call(f, args.to_vec())
+    }
+
+    /// The test dump's thread for this pixel (`y * PIXEL_DUMP_WIDTH + x`), and whether it's a pixel and not a helper.
+    pub(super) fn dumped_pixel(&mut self, p: &Pixel) -> (crate::dxil::Value, crate::dxil::Value) {
+        let id = p.position.unwrap_or_default();
+        let (x, y) = (self.load_input(id, 0), self.load_input(id, 1));
+        let x = self.b.cast(CastOp::FPToUI, x, self.t.i32);
+        let y = self.b.cast(CastOp::FPToUI, y, self.t.i32);
+        let width = self.i32(super::PIXEL_DUMP_WIDTH.into());
+        let row = self.b.bin(BinOp::Mul, y, width);
+        let thread = self.b.bin(BinOp::Add, row, x);
+        let helper = self.op_call("dx.op.isHelperLane.i1", 221, self.t.i1, &[], super::RO, &[]);
+        let yes = self.b.module.i1(true);
+        (thread, self.b.bin(BinOp::Xor, helper, yes))
+    }
+
+    /// `v_interp_p1_f32` (`P0 + i * P10`), `v_interp_p2_f32` (`D + j * P20`) and `v_interp_mov_f32` (`P10`, `P20` or
+    /// `P0`), from the attribute's value at each of the triangle's vertices: `P10 = V1 - V0`, `P20 = V2 - V0`.
+    pub(super) fn interp(&mut self, op: Op, vsrc: u8, chan: u8, attr: u8, vdst: u8) -> Result<()> {
+        let p = self.pixel.as_ref().ok_or(Refusal::Op(op))?;
+        let id = p.attributes.iter().find(|(a, _)| *a == attr).map(|&(_, id)| id).ok_or(Refusal::Op(op))?;
+        let vertex = |cx: &mut Self, k: i64| {
+            let args = [cx.i32(137), cx.i32(id.into()), cx.i32(0), cx.b.module.i8(chan.into()), cx.b.module.i8(k)];
+            let params = [cx.t.i32, cx.t.i32, cx.t.i32, cx.t.i8, cx.t.i8];
+            let f = cx.b.module.declare("dx.op.attributeAtVertex.f32", cx.t.f32, &params, super::RN);
+            cx.b.call(f, args.to_vec())
+        };
+        let p0 = vertex(self, 0);
+        let delta = |cx: &mut Self, v: Value| cx.b.bin(BinOp::Sub, v, p0);
+        let r = match (op, vsrc) {
+            (Op::VInterpMovF32, 2) => p0,
+            (Op::VInterpMovF32, 0 | 1) => {
+                let v = vertex(self, 1 + i64::from(vsrc));
+                delta(self, v)
+            }
+            (Op::VInterpP1F32 | Op::VInterpP2F32, _) => {
+                let p1 = op == Op::VInterpP1F32;
+                let v = vertex(self, if p1 { 1 } else { 2 });
+                let d = delta(self, v);
+                let s = self.get(self.vgpr(vsrc));
+                let s = self.bitcast(s, self.t.f32);
+                let base = if p1 {
+                    p0
+                } else {
+                    let old = self.get(self.vgpr(vdst));
+                    self.bitcast(old, self.t.f32)
+                };
+                self.op_call("dx.op.tertiary.f32", 46, self.t.f32, &[self.t.f32; 3], super::RN, &[d, s, base])
+            }
+            _ => return Err(Refusal::Form(op, "a reserved parameter")),
+        };
+        let r = self.bitcast(r, self.t.i32);
+        self.vdst(vdst, r);
+        Ok(())
     }
 
     /// `exp`: the enabled components into this lane's export slots, and a valid-mask export's kept pixels.
