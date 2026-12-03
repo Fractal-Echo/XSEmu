@@ -33,13 +33,15 @@ fn run(warp: &Warp, translated: &Translated, case: &Case) -> Result<Drawn, Strin
     let remap: Vec<u32> = (0..images.len() as u32).map(|i| IMAGES + i).collect();
     let mut bound = Bound { remap: &remap, images: &images, samplers: &translated.samplers, ..Bound::default() };
     bound.tables[0] = 0;
+    let vertex_buffers = case.vertex_buffers();
     let bound = if images.is_empty() { Bound::default() } else { bound };
+    let bound = Bound { vertex_buffers: &vertex_buffers, ..bound };
     match case.stage() {
         HwStage::Ps => {
             let attributes = case.pixel.as_ref().map(|p| p.attributes.clone()).unwrap_or_default();
             let rect = case.pixel.as_ref().is_some_and(|p| p.rect);
-            let vertex = match case.vertex() {
-                Some(vs) => xsemu_shader::translate::translate(&vs).map_err(|e| format!("the console vertex program: {e}"))?.container,
+            let vertex = match case.translate_vertex() {
+                Some(vs) => vs.map_err(|e| format!("the console vertex program: {e}"))?.container,
                 None if rect => draw::cover_at(&draw::RECT, &attributes),
                 None => draw::cover(&attributes),
             };

@@ -449,11 +449,16 @@ unsafe fn create_graphics_from(
         .map(|(stage, shader)| Ok((*stage, shader, compute::program_of(shader, stage.hardware(), stage.name()).map_err(named(*stage))?)))
         .collect::<Result<Vec<_>, Refusal>>()?;
     let params = linked_parameters(&natives)?;
+    // SAFETY: the caller's contract.
+    let attributes = unsafe { fetched_attributes(&g, &natives) }?;
     let mut programs = Vec::new();
     for &(stage, _, native) in &natives {
-        let params = (stage == Stage::Vertex).then_some(&params[..]);
+        let (params, attributes) = match stage {
+            Stage::Vertex => (Some(&params[..]), &attributes[..]),
+            _ => (None, &[][..]),
+        };
         let program = pipeline_stats::time(&STATS.translations, || {
-            let translated = xsemu_shader::cache::translate(native, params, &mut |w| device.inner.bindless.static_sampler(w));
+            let translated = xsemu_shader::cache::translate(native, params, attributes, &mut |w| device.inner.bindless.static_sampler(w));
             compute::finish(native, translated)
         });
         programs.push((stage, program.map_err(named(stage))?));
@@ -636,6 +641,44 @@ fn linked_parameters(natives: &[(Stage, &Shader<'_>, &NativeProgram)]) -> Result
     let (StageIo::Vs { outputs, .. }, StageIo::Ps { inputs, .. }) = (&vs_native.io, &ps_native.io) else { return Ok(Vec::new()) };
     translate::link(&vs.outputs, outputs, &ps.inputs, inputs)
         .map_err(|why| (E_NOTIMPL, format!("the vertex and pixel shaders don't link: {why}")))
+}
+
+/// What the vertex program's fetch loads for each of its inputs, from `g`'s input layout; none for a vertex program
+/// without inputs.
+///
+/// # Safety
+/// `g.input_layout` names readable `D3D12_INPUT_ELEMENT_DESC`s whose semantic names are readable C strings.
+unsafe fn fetched_attributes(g: &Graphics, natives: &[(Stage, &Shader<'_>, &NativeProgram)]) -> Result<Vec<translate::Attribute>, Refusal> {
+    let Some((_, shader, native)) = natives.iter().find(|(s, ..)| *s == Stage::Vertex) else { return Ok(Vec::new()) };
+    let StageIo::Vs { inputs, .. } = &native.io else { return Ok(Vec::new()) };
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (at, count) = g.input_layout;
+    if at == 0 && count != 0 {
+        return Err((E_INVALIDARG, "the input layout has elements at a null address".to_string()));
+    }
+    let layout = (0..count as usize)
+        .map(|k| {
+            // SAFETY: the caller's contract.
+            let e = unsafe { (at as *const D3D12_INPUT_ELEMENT_DESC).add(k).read_unaligned() };
+            let name = match e.SemanticName.is_null() {
+                true => String::new(),
+                // SAFETY: as above.
+                false => unsafe { std::ffi::CStr::from_ptr(e.SemanticName.0.cast()) }.to_string_lossy().into_owned(),
+            };
+            translate::LayoutElement {
+                name,
+                index: e.SemanticIndex,
+                format: e.Format.0 as u32,
+                slot: e.InputSlot,
+                offset: e.AlignedByteOffset,
+                per_instance: e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+                step_rate: e.InstanceDataStepRate,
+            }
+        })
+        .collect::<Vec<_>>();
+    translate::attributes(&shader.inputs, inputs, &layout).map_err(|why| (E_NOTIMPL, format!("the vertex shader's input layout: {why}")))
 }
 
 /// A container's own hash (the 16 bytes after `DXBC`), naming its program in a failure's description.
@@ -837,7 +880,7 @@ unsafe fn deserialize_compute(
     let device = device_of(p)?;
     let StageIo::Cs(io) = native.io else { unreachable!("a serialized compute program has dispatch settings") };
     let program = pipeline_stats::time(&STATS.translations, || {
-        compute::finish(&native, xsemu_shader::cache::translate(&native, None, &mut |w| device.inner.bindless.static_sampler(w)))
+        compute::finish(&native, xsemu_shader::cache::translate(&native, None, &[], &mut |w| device.inner.bindless.static_sampler(w)))
     })
     .map_err(|r| (r.hr, format!("the serialized compute program: {}", r.why)))?;
     // SAFETY: the caller's contract.
@@ -884,7 +927,7 @@ unsafe fn deserialize_graphics(
     let stages = [(Stage::Vertex, Some(&s.vertex), Some(&s.params[..])), (Stage::Pixel, s.pixel.as_ref(), None)];
     for (stage, native, params) in stages.into_iter().filter_map(|(stage, native, params)| Some((stage, native?, params))) {
         let program = pipeline_stats::time(&STATS.translations, || {
-            compute::finish(native, xsemu_shader::cache::translate(native, params, &mut |w| device.inner.bindless.static_sampler(w)))
+            compute::finish(native, xsemu_shader::cache::translate(native, params, &[], &mut |w| device.inner.bindless.static_sampler(w)))
         });
         match program {
             Ok(program) => programs.push((stage, program)),

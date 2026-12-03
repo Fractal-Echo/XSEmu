@@ -64,11 +64,11 @@ struct Page {
 
 /// Whether a program reaches title memory, so its prologue binds `b1` and the directory.
 pub(super) fn uses_memory(program: &crate::ir::Program) -> bool {
-    program
-        .blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .any(|i| (matches!(i.fields, Fields::Smem(_) | Fields::Buf(_) | Fields::Flat(_)) && access(i.op).is_some()) || has_image(i))
+    program.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        (matches!(i.fields, Fields::Smem(_) | Fields::Buf(_) | Fields::Flat(_)) && access(i.op).is_some())
+            || has_image(i)
+            || i.op == Op::SSwappcB64
+    })
 }
 
 fn has_image(i: &crate::isa::Inst) -> bool {
@@ -636,8 +636,18 @@ struct BufferAt {
 
 impl BufferAt {
     fn new(cx: &mut Ctx<'_, '_>, b: &Buf) -> Result<BufferAt> {
-        let i64_ty = cx.i64_ty();
         let w: Vec<Value> = (0..4).map(|i| cx.get(Slot::from(b.srsrc) + i)).collect();
+        let zero = cx.i32(0);
+        let index = if b.idxen { cx.get(cx.vgpr(b.vaddr)) } else { zero };
+        let voffset = if b.offen { cx.get(cx.vgpr(b.vaddr + u8::from(b.idxen))) } else { zero };
+        let soffset = cx.src(b.soffset)?;
+        Ok(BufferAt::of(cx, &w, index, voffset, soffset, b.offset))
+    }
+
+    /// The address of the V# `w` at `index`, the VGPR offset `voffset`, the SGPR offset `soffset` and the immediate
+    /// `imm`.
+    fn of(cx: &mut Ctx<'_, '_>, w: &[Value], index: Value, voffset: Value, soffset: Value, imm: u16) -> BufferAt {
+        let i64_ty = cx.i64_ty();
         let k = cx.i32(0xFFFF);
         let hi = cx.b.bin(BinOp::And, w[1], k);
         let base = cx.join(w[0], hi);
@@ -649,11 +659,7 @@ impl BufferAt {
         let oob = cx.b.bin(BinOp::LShr, w[3], k);
         let k = cx.i32(3);
         let oob = cx.b.bin(BinOp::And, oob, k);
-        let zero = cx.i32(0);
-        let index = if b.idxen { cx.get(cx.vgpr(b.vaddr)) } else { zero };
-        let voffset = if b.offen { cx.get(cx.vgpr(b.vaddr + u8::from(b.idxen))) } else { zero };
-        let soffset = cx.src(b.soffset)?;
-        let imm = cx.i32(b.offset.into());
+        let imm = cx.i32(imm.into());
         let offset = cx.b.bin(BinOp::Add, voffset, imm);
         let offset = cx.zext(offset, i64_ty);
         let (stride, index) = (cx.zext(stride, i64_ty), cx.zext(index, i64_ty));
@@ -667,7 +673,7 @@ impl BufferAt {
         let index_in = cx.b.cmp(Pred::IUlt, index, records);
         let none = cx.i64(0);
         let has_records = cx.b.cmp(Pred::INe, records, none);
-        Ok(BufferAt { address, word3: w[3], offset, raw_at, stride, records, index_in, has_records, oob })
+        BufferAt { address, word3: w[3], offset, raw_at, stride, records, index_in, has_records, oob }
     }
 
     /// Whether dword `i` is in the V#'s range, by its OOB_SELECT.
@@ -738,6 +744,32 @@ pub(super) fn buffer(cx: &mut Ctx<'_, '_>, op: Op, b: &Buf) -> Result<()> {
         cx.b.bin(BinOp::And, ok, active)
     });
     Ok(())
+}
+
+/// One input of a vertex program's fetch ([`super::fetch`]): `a`'s element of the vertex at `index` in its slot's
+/// V# in `b1`, its first `channels` channels as `a` selects them into `v[vdata]` on. The element is at byte
+/// `index * stride + offset`, kept in 64 bits as the V#'s raw range check's offset, so an element past 4 GiB reads 0
+/// with no check of its own (one an NVIDIA driver failed to compile a vertex shader with).
+pub(super) fn fetch_element(cx: &mut Ctx<'_, '_>, a: &super::fetch::Attribute, index: Value, vdata: u8, channels: u32) {
+    let zero = cx.i32(0);
+    let w = vertex_buffer_dwords(cx, 16 * i32::from(a.slot), zero, 4);
+    let k = cx.i32(16);
+    let stride = cx.b.bin(BinOp::LShr, w[1], k);
+    let k = cx.i32(0x3FFF);
+    let stride = cx.b.bin(BinOp::And, stride, k);
+    let i64_ty = cx.i64_ty();
+    let (index, stride) = (cx.zext(index, i64_ty), cx.zext(stride, i64_ty));
+    let offset = cx.b.bin(BinOp::Mul, index, stride);
+    let k = cx.i64(a.offset.into());
+    let offset = cx.b.bin(BinOp::Add, offset, k);
+    let mut at = BufferAt::of(cx, &w, zero, zero, zero, 0);
+    at.address = cx.b.bin(BinOp::Add, at.address, offset);
+    (at.offset, at.raw_at) = (offset, offset);
+    let select = a.select.iter().enumerate().fold(0u32, |s, (c, &x)| s | u32::from(x) << (3 * c));
+    at.word3 = cx.i32(select.into());
+    let format = cx.i32(a.format.into());
+    let active = cx.active();
+    format_load(cx, &at, format, active, channels, vdata);
 }
 
 /// A typed load: the element of `format` (i32) at the buffer address, checked all or nothing against the V#'s range,

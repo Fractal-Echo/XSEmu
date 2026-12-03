@@ -183,6 +183,9 @@ private:
     qint64 m_playedMs = 0;
     RunnerManager* m_runners = nullptr;
     QString m_runnerId;
+    // the runner's spec as it was when the game started: a runner list fetched mid-run changes nothing
+    // about how this run stops or when its window counts as ready
+    std::optional<RunnerSpec> m_runnerSpec;
     quintptr m_gameWindow = 0;
     bool m_windowReady = false;
     QTimer m_windowTimer;

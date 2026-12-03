@@ -391,9 +391,14 @@ impl Recorder {
     }
 
     /// A draw of the graphics pipeline set, which `issue` records on the host list after each stage's `b0` from its
-    /// program's layout and the graphics root arguments, `b1` with the draw's first instance `start_instance`, and
-    /// the draw state the segment doesn't have yet.
-    pub fn draw(&self, start_instance: u32, issue: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<(), (Hresult, String)> {
+    /// program's layout and the graphics root arguments, `b1` with the draw's first instance `start_instance` and
+    /// first vertex `first_vertex`, and the draw state the segment doesn't have yet.
+    pub fn draw(
+        &self,
+        start_instance: u32,
+        first_vertex: i32,
+        issue: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> Result<(), (Hresult, String)> {
         let pipeline = {
             let r = self.lock();
             if r.current.is_none() {
@@ -431,6 +436,7 @@ impl Recorder {
         }
         let Some(mut bindings) = shared else { return Err((E_INVALIDARG, "the pipeline has no stages".into())) };
         bindings.start_instance = start_instance;
+        bindings.first_vertex = first_vertex;
         let root =
             graphics_root(&self.device.inner).map_err(|hr| (hr, "the host has no binding contract graphics root signature".to_string()))?;
         let mut r = self.lock();

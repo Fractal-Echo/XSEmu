@@ -58,7 +58,7 @@ pub fn prepare_stage(
 ) -> Result<(NativeProgram, Program), Refused> {
     let shader = parse(container)?;
     let native = program_of(&shader, stages, what)?;
-    Ok((native.clone(), finish(native, xsemu_shader::cache::translate(native, None, place))?))
+    Ok((native.clone(), finish(native, xsemu_shader::cache::translate(native, None, &[], place))?))
 }
 
 /// A container's shader, refused when it holds no GFX10 code the Core can take.

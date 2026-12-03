@@ -4,7 +4,8 @@
 settings, and the in-game window. It is a Qt 6 Widgets app in C++17.
 
 Games run with **runners**: community programs the launcher installs on request, each pinned to a
-release or commit (`src/core/Runner.cpp`), plus custom runners a player adds. A game runs with its
+release or commit in the runner catalog (`runners/catalog.json`, see [The runner catalog](#the-runner-catalog)),
+plus custom runners a player adds. A game runs with its
 own choice in **Runs with**, else the default runner, else the first installed runner. With none
 installed, Play asks the player to pick one on the Runners page. No XSEmu Core ships while the new one
 is rebuilt from scratch in `core/`; a choice saved for a Core by 0.3.0 is passed over, not deleted,
@@ -121,6 +122,52 @@ A release is packaged by `scripts/package_release.py` from `.github/workflows/re
 | `XSEmuLauncher-windows.zip` | `XSEmuLauncher/bin/`: the launcher and Qt |
 | `xsemu-manifest.json` | schema 1: the tag, and the launcher's version, asset, size and SHA-256 |
 
+## The runner catalog
+
+The runners the launcher offers are listed in [`runners/catalog.json`](../runners/catalog.json) on
+`main`, against the schema [`runners/catalog.schema.json`](../runners/catalog.schema.json)
+(`schemaVersion` 1). Each entry carries everything the launcher needs: id, name, where it comes from
+(`repo`, `forge`), how it installs (`install`: `release` or `source`), the pin (`releaseTag`,
+`assetName`, `assetSha256`, `assetUrl`, `fileSha256`, or `commit` and `tree`), the build, the launch
+arguments and environment (`"NAME=value"`, in order), the card's switches and per-game settings, the
+pre-cache steps, and how a run stops and embeds. `comments` holds notes for maintainers; the launcher
+ignores it.
+
+How the launcher gets it (`src/core/RunnerCatalog.cpp`):
+
+- At start (while Settings → Updates checks automatically) and on **Refresh list** on the Runners
+  page, it fetches the file from
+  `https://raw.githubusercontent.com/zortos293/XSEmu/main/runners/catalog.json`. A usable answer
+  becomes the list at once and is saved as `<launcher data>\runner-catalog.json`.
+- A start reads that saved copy, unless it was saved under another launcher's built-in list (the
+  launcher was updated since; `runner-catalog.json.builtin` records which). Without one, or when it
+  cannot be read, it uses the copy built into the launcher: the same file, embedded at build time
+  (`launcher/cmake/EmbedFile.cmake`). There is no other list in the code.
+- A document that is not JSON or has a `schemaVersion` this launcher does not read changes nothing;
+  the Runners page names why. Inside a usable document, an entry that breaks a rule is left out and
+  named on the Runners page, and the runner the launcher had for that id stays; the rest are used. A
+  document with no usable entry is refused, so a broken list never takes every runner away. A runner
+  is downloaded and run, so every download and clone URL must be https, every pin a full lowercase
+  SHA-256 or commit id, every path inside an install relative, and every path the launcher writes
+  for a runner (`configFile`, `cacheDir`, a made `configPaths` folder) inside `{runnerDir}/` or
+  `{installDir}/`. A game that is running keeps the runner entry it started with. The download is checked against its SHA-256 before it is unpacked, as before.
+- Only https is fetched, redirects included, and a fetch has 15 seconds in all. For testing a catalog before it lands, the settings file's
+  `runners/catalogUrl` (`AppSettings::runnerCatalogUrl`) names another address; no page sets it, and it
+  must be https too, or plain http to this PC.
+
+**Adding or changing a runner** is a pull request against `runners/catalog.json` on `main`. Never remove or rename an id: a launcher that drops a runner from its list loses the card that uninstalls it. Retire a runner with `replacedBy` instead. Once it
+merges, every launcher picks it up at its next start or Refresh, without a launcher release. The
+`Launcher` check runs `scripts/check_runner_catalog.py`: the schema, unique ids, references between
+entries, a repository for every release runner, and the file written the canonical way
+(`scripts/runner_catalog.py`, two-space indents). Run it yourself with `jsonschema` installed
+(`python3 -m venv .venv && .venv/bin/pip install jsonschema==4.23.0 && .venv/bin/python scripts/check_runner_catalog.py`).
+Never rename an `id`: settings, install folders and each game's **Runs with** choice name it.
+
+The pins move by themselves: `.github/workflows/pin-runners.yml` runs `scripts/pin_runners.py` daily,
+which moves a release runner's `releaseTag`, `assetName`, `assetSha256` and `fileSha256` to the
+newest release its repository publishes with a digest, and merges the change only when nothing else
+in the file moved. A source build's commit moves by hand.
+
 ## Screenshot lever
 
 Developer builds can put the window into a design state on fixture data and save a grab, so a state
@@ -184,6 +231,7 @@ variables come from `LaunchConfig::runEnvironment`.
 | `src/shell` | The frameless main window, title bar, sidebar, in-game view and error dialogs. |
 | `src/pages` | Library, Warm-up, Settings, Game details and First launch. Each Settings section is a file in `src/pages/settings`. |
 | `src/app` | Service wiring and the screenshot lever. |
+| `cmake` | `EmbedFile.cmake`, which builds `runners/catalog.json` into the launcher. |
 | `resources` | Line icons as SVG, the Qt resource file and the Windows `.rc`. The app logo comes from `assets/logo` at the repository root. |
 | `tools/fake-xsemu` | The protocol stand-in used by the tests and on Linux. |
 | `tests` | Unit tests, controller tests against `fake-xsemu`, and text fixtures. |

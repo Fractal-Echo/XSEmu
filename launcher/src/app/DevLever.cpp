@@ -12,6 +12,7 @@
 #include "core/EmulatorController.h"
 #include "core/Paths.h"
 #include "core/Runner.h"
+#include "core/RunnerCatalog.h"
 #include "core/RunnerManager.h"
 #include "core/RunnerUpdate.h"
 #include "core/Toolchains.h"
@@ -44,6 +45,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLineEdit>
@@ -611,7 +613,7 @@ QStringList DevLever::states()
         QStringLiteral("details-runs-with-whiplash-amd"), QStringLiteral("details-runs-with-whiplash-nvidia"),
         QStringLiteral("runners-mandy-victory-lite"), QStringLiteral("details-runs-with-victory-lite"),
         QStringLiteral("runners-install-error"), QStringLiteral("runners-change-location"), QStringLiteral("runners-update-available"),
-        QStringLiteral("runners-versions"), QStringLiteral("runners-rollback"),
+        QStringLiteral("runners-versions"), QStringLiteral("runners-rollback"), QStringLiteral("runners-catalog-skipped"),
         QStringLiteral("runners-custom-not-found"), QStringLiteral("runners-custom-remove-confirm"),
         QStringLiteral("runners-toolchains-ready"), QStringLiteral("runners-toolchains-rust-missing"),
         QStringLiteral("runners-toolchains-rust-no-default"), QStringLiteral("runners-toolchains-msvc-missing"),
@@ -712,6 +714,25 @@ bool DevLever::prepare(const Options& o, QString* error)
     // gate line they show there (the host here is Linux, where the line is never needed)
     if (o.state == QLatin1String("runners-mandy-victory-lite"))
         qputenv("XSEMU_WINDOWS_BUILD", "19045");
+    // a saved runner list with one entry the launcher leaves out (a download over plain http): the
+    // Runners page names it under the list's line
+    if (o.state == QLatin1String("runners-catalog-skipped")) {
+        QJsonObject catalog = QJsonDocument::fromJson(RunnerCatalog::builtIn()).object();
+        QJsonArray runners = catalog.value(QStringLiteral("runners")).toArray();
+        QJsonObject odd = runners.first().toObject();
+        odd.insert(QStringLiteral("id"), QStringLiteral("example-runner"));
+        odd.insert(QStringLiteral("install"), QStringLiteral("release"));
+        odd.insert(QStringLiteral("releaseTag"), QStringLiteral("v1.0.0"));
+        odd.insert(QStringLiteral("assetName"), QStringLiteral("example.zip"));
+        odd.insert(QStringLiteral("assetSha256"), QString(64, QLatin1Char('a')));
+        odd.insert(QStringLiteral("assetUrl"), QStringLiteral("http://example.com/{tag}/example.zip"));
+        runners.append(odd);
+        catalog.insert(QStringLiteral("runners"), runners);
+        QDir().mkpath(Paths::launcherDataDir());
+        QFile saved(RunnerCatalog::cachePath());
+        if (saved.open(QIODevice::WriteOnly))
+            saved.write(QJsonDocument(catalog).toJson());
+    }
     seedRunners();
     // a switch away from its default on the Whiplash NVIDIA card: borderless fullscreen on
     if (o.state == QLatin1String("runners-whiplash-nvidia"))

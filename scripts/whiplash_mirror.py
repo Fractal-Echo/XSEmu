@@ -27,8 +27,8 @@ Publishing a new version (after the new zip has been audited):
   done
   python3 scripts/pin_runners.py --only whiplash-nvidia --only whiplash-amd --write
 
-pin_runners.py reads index.json and moves the two catalog pins (releaseTag and assetSha256) to the
-newest version that carries their archive.
+pin_runners.py reads index.json and moves the two pins in runners/catalog.json (releaseTag and
+assetSha256) to the newest version that carries their archive.
 """
 
 from __future__ import annotations

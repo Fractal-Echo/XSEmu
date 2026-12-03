@@ -1,11 +1,13 @@
 //! Basic blocks from a native program. Decoding follows control flow from the entry, so bytes after an unconditional
 //! end (padding, `s_code_end`, data) are never decoded. Indirect jumps and calls are refused: their targets aren't known
-//! from the code.
+//! from the code. The one exception is a vertex program's `s_swappc_b64 s[4:5], s[4:5]`: the call to the fetch
+//! subroutine the driver builds from the input layout and hands it in s[4:5], which returns to the next instruction (the translation does its work itself,
+//! `translate::fetch`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::container::{HwStage, Wave};
-use crate::isa::{DecodeError, Fields, Inst, Op, decode};
+use crate::isa::{DecodeError, Fields, Inst, Op, Operand, decode};
 
 /// Why a program can't be put into blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -91,11 +93,11 @@ pub struct Program {
 
 impl Program {
     pub fn build(code: &[u32], stage: HwStage, wave: Wave) -> Result<Program, CfgError> {
-        let insts = discover(code)?;
+        let insts = discover(code, stage)?;
         let mut starts: BTreeSet<u32> = BTreeSet::from([0]);
         for (&at, inst) in &insts {
             let next = at + u32::from(inst.words);
-            match flow(inst, at)? {
+            match flow(inst, at, stage)? {
                 Flow::Next => {}
                 Flow::End => {
                     starts.insert(next);
@@ -120,7 +122,7 @@ impl Program {
             let term = loop {
                 let inst = insts.get(&at).ok_or(CfgError::FallsOff)?.clone();
                 let next = at + u32::from(inst.words);
-                let f = flow(&inst, at)?;
+                let f = flow(&inst, at, stage)?;
                 body.push(inst);
                 match f {
                     Flow::End => break Term::End,
@@ -263,7 +265,7 @@ enum Flow {
 }
 
 /// What an instruction does to control, with branch targets as dword offsets.
-fn flow(inst: &Inst, at: u32) -> Result<Flow, CfgError> {
+fn flow(inst: &Inst, at: u32, stage: HwStage) -> Result<Flow, CfgError> {
     use Op::*;
     let target = || {
         let Fields::Sopp { simm16 } = inst.fields else { unreachable!("branches are SOPP") };
@@ -279,6 +281,7 @@ fn flow(inst: &Inst, at: u32) -> Result<Flow, CfgError> {
         SCbranchVccnz => Flow::Branch(Cond::Vccnz, target()?),
         SCbranchExecz => Flow::Branch(Cond::Execz, target()?),
         SCbranchExecnz => Flow::Branch(Cond::Execnz, target()?),
+        SSwappcB64 if stage == HwStage::Vs && inst.fields == Fields::Sop1 { sdst: Operand::Sgpr(4), src0: Operand::Sgpr(4) } => Flow::Next,
         SSetpcB64 | SSwappcB64 | SCallB64 | SRfeB64 => return Err(CfgError::Indirect(inst.op)),
         SSubvectorLoopBegin | SSubvectorLoopEnd => return Err(CfgError::Unmodelled(inst.op)),
         _ => Flow::Next,
@@ -286,7 +289,7 @@ fn flow(inst: &Inst, at: u32) -> Result<Flow, CfgError> {
 }
 
 /// Decodes every instruction control can reach from dword 0.
-fn discover(code: &[u32]) -> Result<BTreeMap<u32, Inst>, CfgError> {
+fn discover(code: &[u32], stage: HwStage) -> Result<BTreeMap<u32, Inst>, CfgError> {
     let mut insts = BTreeMap::new();
     let mut work = vec![0u32];
     while let Some(mut at) = work.pop() {
@@ -299,7 +302,7 @@ fn discover(code: &[u32]) -> Result<BTreeMap<u32, Inst>, CfgError> {
             }
             let inst = decode(code, at as usize).map_err(|e| CfgError::Decode(at, e))?;
             let next = at + u32::from(inst.words);
-            let f = flow(&inst, at)?;
+            let f = flow(&inst, at, stage)?;
             insts.insert(at, inst);
             match f {
                 Flow::Next => at = next,
@@ -378,6 +381,14 @@ mod tests {
             fields: Fields::Sop1 { sdst: crate::isa::Operand::Sgpr(0), src0: crate::isa::Operand::Sgpr(2) },
         };
         assert_eq!(build(&[setpc.encode()]).unwrap_err(), CfgError::Indirect(Op::SSetpcB64));
+        let swappc = Inst {
+            op: Op::SSwappcB64,
+            words: 1,
+            fields: Fields::Sop1 { sdst: crate::isa::Operand::Sgpr(4), src0: crate::isa::Operand::Sgpr(4) },
+        };
+        assert_eq!(build(&[swappc.encode(), sopp(Op::SEndpgm, 0)]).unwrap_err(), CfgError::Indirect(Op::SSwappcB64));
+        let fetch = Program::build(&[swappc.encode(), sopp(Op::SEndpgm, 0)].concat(), HwStage::Vs, Wave::W64).unwrap();
+        assert_eq!((fetch.blocks.len(), fetch.blocks[0].insts.len()), (1, 2), "a vertex program's fetch call returns");
         let subvector = Inst {
             op: Op::SSubvectorLoopBegin,
             words: 1,

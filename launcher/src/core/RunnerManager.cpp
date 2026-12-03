@@ -16,6 +16,8 @@
 #include <QSaveFile>
 #include <QThreadPool>
 
+#include <utility>
+
 namespace {
 
 QJsonObject readJson(const QString& path)
@@ -61,8 +63,22 @@ Tree measure(const QString& dir)
 RunnerManager::RunnerManager(QObject* parent)
     : QObject(parent)
     , m_updates(new RunnerUpdate(this))
+    , m_catalog(new RunnerCatalogFetch(this))
 {
     connect(m_updates, &RunnerUpdate::changed, this, &RunnerManager::updatesChanged);
+    connect(m_catalog, &RunnerCatalogFetch::started, this, &RunnerManager::catalogStatusChanged);
+    connect(m_catalog, &RunnerCatalogFetch::finished, this, [this](bool, const QStringList& ids) {
+        // every page that shows a runner follows one of these three: the cards, Runs with, Game details,
+        // Warm-up, the sidebar's update count
+        for (const QString& id : ids) {
+            emit catalogChanged(id);
+            emit changed(id);
+            emit stateChanged(id);
+        }
+        emit catalogStatusChanged();
+        if (std::exchange(m_checkAfterCatalog, false))
+            checkForUpdates();
+    });
 }
 
 RunnerManager::~RunnerManager()
@@ -915,6 +931,14 @@ bool RunnerManager::checkForUpdates()
 }
 
 RunnerUpdate& RunnerManager::updates() const { return *m_updates; }
+
+bool RunnerManager::refreshCatalog(bool thenCheckUpdates)
+{
+    if (m_catalog->fetching())
+        return false;
+    m_checkAfterCatalog = thenCheckUpdates;
+    return m_catalog->fetch(m_settings ? m_settings->runnerCatalogUrl() : RunnerCatalog::defaultUrl());
+}
 
 bool RunnerManager::isRunnable(const QString& id) const
 {

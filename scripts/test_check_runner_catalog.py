@@ -1,0 +1,130 @@
+"""Tests for scripts/check_runner_catalog.py: the real catalog passes, and each kind of broken entry is
+refused with the runner it is in named."""
+
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import check_runner_catalog  # noqa: E402
+import runner_catalog  # noqa: E402
+
+try:
+    import jsonschema  # noqa: F401
+    HAVE_JSONSCHEMA = True
+except ImportError:
+    HAVE_JSONSCHEMA = False
+
+NEEDS_JSONSCHEMA = "jsonschema is not installed (CI installs it; locally: pip install jsonschema==4.23.0)"
+
+
+def run(text: str) -> tuple[int, str]:
+    """check_runner_catalog's exit code and output for a catalog file holding `text`."""
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "catalog.json"
+        path.write_text(text, encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = check_runner_catalog.main([str(path)])
+        return code, out.getvalue()
+
+
+def edited(change) -> str:
+    """The real catalog with `change` applied to it, in canonical form."""
+    catalog = runner_catalog.load()
+    change(catalog)
+    return runner_catalog.dumps(catalog)
+
+
+def runner(catalog: dict, runner_id: str) -> dict:
+    return next(r for r in catalog["runners"] if r["id"] == runner_id)
+
+
+@unittest.skipUnless(HAVE_JSONSCHEMA, NEEDS_JSONSCHEMA)
+class Check(unittest.TestCase):
+    def assertRefused(self, text: str, runner_id: str, words: str):
+        code, out = run(text)
+        self.assertEqual(code, 1, out)
+        self.assertTrue(any(line.startswith(runner_id + ": ") and words in line for line in out.splitlines()), out)
+
+    def test_the_real_catalog_passes(self):
+        code, out = run(runner_catalog.CATALOG.read_text(encoding="utf-8"))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out, f"ok: {len(runner_catalog.load()['runners'])} runners\n")
+
+    def test_a_duplicate_id_is_refused(self):
+        def twice(catalog):
+            catalog["runners"].append(dict(runner(catalog, "sandbar")))
+        self.assertRefused(edited(twice), "sandbar", "more than one runner")
+
+    def test_a_sha256_that_is_not_hex_is_refused(self):
+        self.assertRefused(edited(lambda c: runner(c, "sandbar").update(assetSha256="zz" * 32)), "sandbar", "assetSha256")
+
+    def test_a_sha256_inside_the_asset_that_is_too_short_is_refused(self):
+        self.assertRefused(edited(lambda c: runner(c, "kelvaroq").update(fileSha256={"native/kelvaroq-engine.exe": "ab"})),
+                           "kelvaroq", "fileSha256")
+
+    def test_a_plain_http_url_is_refused(self):
+        self.assertRefused(edited(lambda c: runner(c, "whiplash-amd").update(
+            assetUrl="http://files.zortos.me/whiplash/{tag}/whiplash-amd-source.zip")), "whiplash-amd", "assetUrl")
+
+    def test_an_asset_url_without_a_tag_is_fine(self):
+        code, out = run(edited(lambda c: runner(c, "whiplash-amd").update(
+            assetUrl="https://files.zortos.me/whiplash/2026.11.30/whiplash-amd-source.zip")))
+        self.assertEqual(code, 0, out)
+
+    def test_an_unknown_install_is_refused(self):
+        self.assertRefused(edited(lambda c: runner(c, "sandbar").update(install="custom")), "sandbar", "install")
+
+    def test_a_file_not_in_canonical_form_is_refused(self):
+        code, out = run(json.dumps(runner_catalog.load(), indent=4) + "\n")
+        self.assertEqual(code, 1, out)
+        self.assertIn("canonical form", out)
+
+    def test_replaced_by_a_runner_not_in_the_list_is_refused(self):
+        self.assertRefused(edited(lambda c: runner(c, "victory-nvidia").update(replacedBy="nobody")), "victory-nvidia", "nobody")
+
+    def test_carry_settings_from_a_runner_not_in_the_list_is_refused(self):
+        self.assertRefused(edited(lambda c: runner(c, "darner")["carrySettings"][0].update(fromRunner="nobody")), "darner", "nobody")
+
+    def test_a_path_the_launcher_writes_outside_the_runners_folders_is_refused(self):
+        self.assertRefused(edited(lambda c: runner(c, "mandy").update(configFile="{runnerDir}/../../Startup/x.cmd")), "mandy", "configFile")
+        self.assertRefused(edited(lambda c: runner(c, "sandbar").update(cacheDir="{gameDir}/cache")), "sandbar", "cacheDir")
+        self.assertRefused(edited(lambda c: runner(c, "mandy")["configPaths"][0].update(value="C:/Windows", create=True)),
+                           "mandy", "configPaths")
+        self.assertRefused(edited(lambda c: runner(c, "mandy")["configPaths"][0].update(create=True)), "mandy", "configPaths")
+        self.assertRefused(edited(lambda c: runner(c, "mandy")["configPaths"][0].update(key="x\n[run]")), "mandy", "configPaths")
+
+    def test_the_launchers_own_ids_are_refused(self):
+        self.assertRefused(edited(lambda c: runner(c, "sandbar").update(id="xsemu")), "xsemu", "id")
+        self.assertRefused(edited(lambda c: runner(c, "sandbar").update(id="custom-0123456789abcdef0123")), "custom-0123456789abcdef0123", "id")
+
+    def test_a_release_runner_without_a_repo_is_refused_unless_it_is_replaced(self):
+        def unhosted(catalog):
+            del runner(catalog, "darner")["forge"], runner(catalog, "darner")["repo"]
+        self.assertRefused(edited(unhosted), "darner", "must name a repo")
+        code, out = run(edited(lambda c: runner(c, "victory-nvidia").pop("repo")))
+        self.assertEqual(code, 0, out)
+
+    def test_a_file_that_is_not_json_is_named(self):
+        code, out = run("{")
+        self.assertEqual(code, 1)
+        self.assertIn("not JSON", out)
+
+
+class WithoutJsonschema(unittest.TestCase):
+    def test_a_missing_jsonschema_is_said_and_never_passes(self):
+        with mock.patch.dict(sys.modules, {"jsonschema": None}):
+            code, out = run(runner_catalog.CATALOG.read_text(encoding="utf-8"))
+        self.assertEqual(code, 2)
+        self.assertIn("jsonschema is not installed", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

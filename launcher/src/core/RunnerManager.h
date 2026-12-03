@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Runner.h"
+#include "RunnerCatalog.h"
 #include "RunnerUpdate.h"
 
 #include <QDateTime>
@@ -53,7 +54,7 @@ public:
         Progress progress;        // Installing, Moving
         QString error;            // why the last install stopped (Failed, or a failed update of an installed copy)
         // What Update would install, when it is more than the installed copy has: a release tag, or
-        // "commit 1a2b3c4". Empty when nothing newer is known (the compiled pin, or an upstream result
+        // "commit 1a2b3c4". Empty when nothing newer is known (the catalog's pin, or an upstream result
         // from RunnerUpdate); state is UpdateAvailable exactly when this is not empty.
         QString updateVersion;
         bool updateFromUpstream = false; // a newer release or commit from the runner's own repository
@@ -109,7 +110,16 @@ public:
     bool checkForUpdates();
     RunnerUpdate& updates() const; // the cached results, the last check time, and the quiet failure
 
-    // Install, or update to the newest version there is: the compiled pin, or a newer release or
+    // Fetch the runner list (AppSettings::runnerCatalogUrl: runners/catalog.json on main unless the
+    // settings name another). A usable answer becomes the list (RunnerCatalog.h) and emits catalogChanged
+    // for each runner it may have changed; catalogStatusChanged follows every start and end. With
+    // thenCheckUpdates the installed runners' repositories are asked next (checkForUpdates), against the
+    // list just fetched, whether or not the fetch worked. False when a fetch is running or the address
+    // is refused (catalogFetch().error() says why).
+    bool refreshCatalog(bool thenCheckUpdates = false);
+    const RunnerCatalogFetch& catalogFetch() const { return *m_catalog; }
+
+    // Install, or update to the newest version there is: the catalog's pin, or a newer release or
     // commit the update check found. Returns false with *error when it cannot start now. `starting`
     // runs once the install is accepted, immediately before its first step: a synchronous failure
     // reports installFinished inside this call, so a caller that records the install for its progress
@@ -182,6 +192,8 @@ signals:
     // A runner update check started, found something, failed quietly, or ended: what the Runners page
     // and every card showing Update follow.
     void updatesChanged();
+    // A runner list fetch started or ended (Runners::catalogState, catalogFetch()).
+    void catalogStatusChanged();
     // A relocate() or locate() ended; note or error says what to tell the user (empty when there is nothing).
     void relocated(const QString& id, bool ok, const QString& message);
     // An uninstall() ended; error says what is left when files were in use.
@@ -245,6 +257,8 @@ private:
     QSet<QString> m_installedCustom; // user-added runners that have finished an install once
     std::function<QString(const QString&)> m_inUse;
     RunnerUpdate* m_updates = nullptr;
+    RunnerCatalogFetch* m_catalog = nullptr;
+    bool m_checkAfterCatalog = false;
     QPointer<RunnerInstall> m_task;
     QString m_taskId;
     QMetaObject::Connection m_customWatch; // single-shot restore of a replaced custom entry

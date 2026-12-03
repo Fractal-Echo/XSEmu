@@ -300,9 +300,10 @@ pub(super) fn draw_with(
     p: *mut Com<GraphicsList>,
     site: &'static str,
     start_instance: u32,
+    first_vertex: i32,
     issue: impl FnOnce(&ID3D12GraphicsCommandList),
 ) {
-    if let Err((hr, why)) = rec(p).draw(start_instance, issue) {
+    if let Err((hr, why)) = rec(p).draw(start_instance, first_vertex, issue) {
         failed(hr, site, || format!("p = {p:?}: {why}; the draw is dropped"));
     }
 }
@@ -310,7 +311,7 @@ pub(super) fn draw_with(
 unsafe extern "system" fn draw_instanced(p: *mut Com<GraphicsList>, vertices: u32, instances: u32, start_vertex: u32, start_instance: u32) {
     // SAFETY: a recording host list.
     let issue = |l: &ID3D12GraphicsCommandList| unsafe { l.DrawInstanced(vertices, instances, start_vertex, start_instance) };
-    draw_with(p, "command list::DrawInstanced", start_instance, issue);
+    draw_with(p, "command list::DrawInstanced", start_instance, start_vertex as i32, issue);
 }
 
 unsafe extern "system" fn draw_indexed_instanced(
@@ -324,7 +325,7 @@ unsafe extern "system" fn draw_indexed_instanced(
     // SAFETY: a recording host list.
     let issue =
         |l: &ID3D12GraphicsCommandList| unsafe { l.DrawIndexedInstanced(indices, instances, start_index, base_vertex, start_instance) };
-    draw_with(p, "command list::DrawIndexedInstanced", start_instance, issue);
+    draw_with(p, "command list::DrawIndexedInstanced", start_instance, base_vertex, issue);
 }
 
 /// A title buffer's host buffer and the offset `at` bytes into it lands at, for the host to read; `None` for a
@@ -337,7 +338,8 @@ fn host_buffer<'a>(raw: *mut c_void, at: u64) -> Option<(&'a ID3D12Resource, u64
 
 /// `ExecuteIndirect(signature, max commands, arguments, offset, count buffer, offset)`: a single draw, indexed draw or
 /// dispatch per command, run as the host's own with the pipeline set bound as for a direct one. Each command's own
-/// first instance stays in GPU memory, so `b1` gives 0 for it.
+/// first instance and first vertex stay in GPU memory, so `b1` gives 0 for both: a vertex program's vertex index and
+/// its per-instance fetches read as if the command started at vertex and instance 0.
 unsafe extern "system" fn execute_indirect(
     p: *mut Com<GraphicsList>,
     signature: *mut c_void,
@@ -382,7 +384,7 @@ unsafe extern "system" fn execute_indirect(
     // SAFETY: a recording host list; the buffers are the title's, live until the GPU is done with them.
     let issue = |l: &ID3D12GraphicsCommandList| unsafe { l.ExecuteIndirect(&host, max, args, args_at, count, count_at) };
     match kind {
-        Indirect::Draw | Indirect::DrawIndexed => draw_with(p, SITE, 0, issue),
+        Indirect::Draw | Indirect::DrawIndexed => draw_with(p, SITE, 0, 0, issue),
         Indirect::Dispatch => {
             if let Err((hr, why)) = rec(p).dispatch(|l, _| issue(l)) {
                 failed(hr, SITE, || format!("p = {p:?}: {why}; the dispatch is dropped"));

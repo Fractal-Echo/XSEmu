@@ -14,7 +14,7 @@ class QNetworkReply;
 // What a runner's own repository (on GitHub, or on the Gitea or Forgejo forge its spec names) has
 // published past the version installed on this PC: the
 // newest release for a ReleaseAsset runner (its tag and the asset to download) or the newest commit
-// on the default branch for a BuildFromSource one. The compiled pin stays the fresh-install default;
+// on the default branch for a BuildFromSource one. The catalog's pin stays the fresh-install default;
 // this only reports what upstream has, so a person can choose to update. It can also list the recent
 // versions of a runner for the version picker, fetched when the picker opens.
 //

@@ -1,0 +1,2188 @@
+{
+  "$schema": "./catalog.schema.json",
+  "schemaVersion": 1,
+  "runners": [
+    {
+      "id": "victory-7900xtx",
+      "name": "VIctory 7900 XTX",
+      "comments": [
+        "Third-party runners, read from each repository at the pinned commit or release. Both VIctory forks publish no releases: they are built on this PC from the pinned commit (we never redistribute builds). Neither may be reparented: the game's top-level window lives on its game thread, which stalls for seconds, and keyboard input is gated on it being the foreground window. Both read [paths] from VICTORY_CONFIG and stop when it names a file that is not there, and both refuse keys they do not know: only game_dir, cache_dir and data_dir are written. The cache and data sit beside the install (bin\\), so they move with the runner.",
+        "the fork's GitHub repository and its author's account are gone (HTTP 404), and upstream VIctory is under a DMCA block (HTTP 451, 2026-12-01): its home is now the copy on git.gtahub.st",
+        "the fork's copy first, then the copy of fxceless/victory-fork (also under the DMCA block), which carries the same commit; the gtahub copy of upstream VIctory does not",
+        "runs with VICTORY_PIPELINE_BOOK=1 write every pipeline the title creates to known-pipelines.bin, and the library lists those it drew with in early-pipelines.txt; \"warm --used\" builds keys in both",
+        "the speed profile its author runs it with: scripts/play.ps1:15-25 sets these on every run (lines 21-25 the three that -Safe leaves out, which the Safe mode switch below turns off again). Its VICTORY_AMBIENT (play.ps1:19) is the light switch; VICTORY_D3D12_DRED=light is a diagnostics switch.",
+        "its source reads the size the title renders at (victory-loader resolution.rs, the title's own five modes), the render scale, the frame interval and the stand-in light of ambient.rs; none has any interface but the environment, and no file of its own keeps them",
+        "play.ps1:19 sets VICTORY_AMBIENT=0.8 on every run, so the light is on unless switched off; it sets no VICTORY_AMBIENT_AIR. Its -Safe (play.ps1:21-25) and -RayTracing (play.ps1:26) are switches too."
+      ],
+      "author": "avatarmanz",
+      "forge": "https://git.gtahub.st",
+      "repo": "github/avatarmanz--VIctory-7900XTX",
+      "summary": "VIctory fork with code paths for Radeon GPUs.",
+      "badge": "AMD",
+      "licence": "GPL-3.0",
+      "note": "Needs 64 GB of RAM. Its GitHub repository was deleted; XSEmu Launcher builds the audited commit from a copy of it on git.gtahub.st.",
+      "windowsOnly": true,
+      "recommendFor": "amd",
+      "recommendWhy": "VIctory 7900 XTX has code paths written for Radeon GPUs",
+      "recommendMinRamGiB": 64,
+      "install": "source",
+      "commit": "c9c932cbcc38defd8f1683d62dd298187f565031",
+      "tree": "2c208def544ad8df2b06a6da082522554b73f8cf",
+      "remotes": [
+        "https://git.gtahub.st/github/avatarmanz--VIctory-7900XTX.git",
+        "https://git.gtahub.st/github/fxceless--victory-fork.git"
+      ],
+      "toolchains": ["git", "msvc", "rust"],
+      "buildSteps": [["cargo", "build", "--locked", "--profile", "diag", "-p", "victory", "--features", "diagnostics"]],
+      "artifacts": [{"from": "diag/victory.exe", "to": "victory.exe"}],
+      "buildNote": "VIctory 7900 XTX is built from source on this PC. It needs Git, Rust and the Visual Studio C++ build tools (installed if missing) and can take a while; build times have not been measured yet.",
+      "executable": "victory.exe",
+      "launchArgs": ["run", "{gameExe}", "--execute", "--console", "{console}"],
+      "environment": [
+        "VICTORY_CONFIG={runnerDir}/data/victory.toml",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data",
+        "VICTORY_PIPELINE_BOOK=1",
+        "VICTORY_LOG=warn",
+        "VICTORY_TEXTURE_NO_WAIT=1",
+        "VICTORY_RELAY=2",
+        "VICTORY_WIDE_BACK=1",
+        "VICTORY_CARD_REHASH_RUNS=1",
+        "VICTORY_JOIN_COPIES=1",
+        "VICTORY_INDIRECT_WINDOW=1",
+        "VICTORY_RELAY_COPY=1",
+        "VICTORY_CARD_STEPS=2",
+        "VICTORY_INDIRECT_BATCH=2",
+        "VICTORY_MAP_THREADS=1",
+        "VICTORY_TITLE_PRIORITIES=0",
+        "VICTORY_CARD_AWAKE=1",
+        "VICTORY_SHOW_AFTER=1",
+        "VICTORY_THIN=1",
+        "VICTORY_JOIN_PARTS=8",
+        "VICTORY_UPLOAD_AHEAD=1"
+      ],
+      "options": [
+        {
+          "key": "ambient",
+          "label": "Author's light estimate",
+          "description": "A stand-in for the indirect light the title traces rays for (VICTORY_AMBIENT=0.8, as its play.ps1 sets on every run). Off, rooms with no lamp are black. Not the game's own lighting.",
+          "on": true,
+          "environment": ["VICTORY_AMBIENT=0.8"]
+        },
+        {
+          "key": "safe",
+          "label": "Safe mode",
+          "description": "Its author's first thing to try when something is wrong (play.ps1 -Safe): leaves out the newest, faster paths (VICTORY_UNDER_WIDE, VICTORY_LAND_ECHO, VICTORY_THIN, VICTORY_JOIN_PARTS and VICTORY_UPLOAD_AHEAD).",
+          "on": false,
+          "environment": [
+            "VICTORY_UNDER_WIDE=0",
+            "VICTORY_LAND_ECHO=0",
+            "VICTORY_THIN=0",
+            "VICTORY_JOIN_PARTS=1",
+            "VICTORY_UPLOAD_AHEAD=0"
+          ]
+        },
+        {
+          "key": "rayTracing",
+          "label": "Ray tracing",
+          "description": "The title's own ray-traced indirect light (VICTORY_BVH_BUILDER=1): lit interiors, about a third slower. The light estimate turns itself off while it runs.",
+          "on": false,
+          "environment": ["VICTORY_BVH_BUILDER=1"]
+        },
+        {
+          "key": "panel",
+          "label": "Performance panel (F3)",
+          "description": "The run's frame rate, memory and texture numbers on the picture (VICTORY_PANEL=1); F3 hides and shows it in the game.",
+          "on": false,
+          "environment": ["VICTORY_PANEL=1"]
+        }
+      ],
+      "settings": [
+        {
+          "key": "output",
+          "label": "Output size",
+          "description": "VICTORY_OUTPUT: the size the title renders at, from its own list of display modes. Sharper and slower as it grows.",
+          "choices": [
+            {"label": "Default (the title's)", "value": ""},
+            {"label": "720p", "value": "1280x720"},
+            {"label": "1664x936", "value": "1664x936"},
+            {"label": "1080p", "value": "1920x1080"},
+            {"label": "1440p", "value": "2560x1440"},
+            {"label": "4K", "value": "3840x2160"}
+          ],
+          "variable": "VICTORY_OUTPUT"
+        },
+        {
+          "key": "renderScale",
+          "label": "Render scale",
+          "description": "VICTORY_RENDER_SCALE: how large the 3D scene is drawn before the title's upscaler (Series X profile). Tested at 1.0.",
+          "choices": [
+            {"label": "Default (the title's 2/3)", "value": ""},
+            {"label": "0.5", "value": "0.5"},
+            {"label": "0.75", "value": "0.75"},
+            {"label": "1.0 (full)", "value": "1.0"}
+          ],
+          "variable": "VICTORY_RENDER_SCALE"
+        },
+        {
+          "key": "fps",
+          "label": "Frame rate",
+          "description": "VICTORY_FRAME_INTERVAL_MS: lets the title run above its own 30 frames a second; the game clock stays right. Menus and videos reach 60.",
+          "choices": [
+            {"label": "Default (the title's 30)", "value": ""},
+            {"label": "40", "value": "25"},
+            {"label": "60", "value": "16.667"}
+          ],
+          "variable": "VICTORY_FRAME_INTERVAL_MS"
+        },
+        {
+          "key": "textures",
+          "label": "Texture loading",
+          "description": "VICTORY_LEVELS_ON_DEMAND: detail levels fetched as they are shown, for a card short of memory. Needs tiled resources tier 2.",
+          "choices": [{"label": "Default (all detail)", "value": ""}, {"label": "On demand (less VRAM)", "value": "1"}],
+          "variable": "VICTORY_LEVELS_ON_DEMAND"
+        },
+        {
+          "key": "windowMax",
+          "label": "Window size limit",
+          "description": "VICTORY_WINDOW_MAX: the largest size the game's window opens at; the picture keeps the size the title renders at.",
+          "choices": [
+            {"label": "Default (fits the screen)", "value": ""},
+            {"label": "1280x720", "value": "1280x720"},
+            {"label": "1920x1080", "value": "1920x1080"},
+            {"label": "2560x1440", "value": "2560x1440"}
+          ],
+          "variable": "VICTORY_WINDOW_MAX"
+        }
+      ],
+      "precache": [
+        {
+          "label": "Translating shaders",
+          "args": ["shaders", "--jobs", "{jobs}", "{gameDir}"],
+          "parser": "victory-shaders"
+        },
+        {
+          "label": "Building pipelines",
+          "args": ["warm", "--used", "--jobs", "{jobs}"],
+          "parser": "victory-warm",
+          "needs": ["{cacheDir}/pipelines/known-pipelines.bin", "{cacheDir}/pipelines/early-pipelines.txt"],
+          "nothingNote": "Play once with VIctory 7900 XTX to record pipelines; the next warm-up builds them."
+        }
+      ],
+      "precacheMethod": "Shaders + warm --used",
+      "precacheNote": "Translates every shader in the game, then builds the pipelines earlier runs used. Its warm-up wants 64 GB of RAM.",
+      "cacheDir": "{runnerDir}/cache",
+      "configFile": "{runnerDir}/data/victory.toml",
+      "configPaths": [
+        {"key": "game_dir", "value": "{gameDir}"},
+        {"key": "cache_dir", "value": "{runnerDir}/cache", "create": true},
+        {"key": "data_dir", "value": "{runnerDir}/data", "create": true}
+      ],
+      "stop": "sysCommandClose",
+      "embed": "docked"
+    },
+    {
+      "id": "victory-dexnom",
+      "name": "VIctory (DexNom)",
+      "comments": [
+        "DexNom/VIctory and upstream Marvisak/VIctory are under the DMCA block (HTTP 451, 2026-12-01): the copy of the fork on git.gtahub.st is the one source left that carries 64bd58f",
+        "its `run --console series-s` is wired through (run.rs:120-124), but its author tested Series X only and its 1440p output refuses Series S (run.rs:67), so a game that uses it starts as Series X",
+        "Its own victory-play passes each choice to `victory run` as a variable (play_launcher.rs:182-282), and run reads ray tracing from VICTORY_RAY_TRACING unless --rt or --no-rt is passed (main.rs:140-160, config.rs:87-91), so it is off here as a variable that the game's choice can replace. Its warm-up reads the same (translate.rs:313), so it translates for the mode the game runs in. victory-play itself logs at warn (play_launcher.rs:215-219).",
+        "the 7900 XTX's switches are not this fork's: 64bd58f has no VICTORY_OUTPUT and its light is VICTORY_AMBIENT_FALLBACK. Its own are victory-play's flags, as the variables they become.",
+        "the BCPack format tables the build embeds, from the commit of upstream VIctory its own setup script fetches them from, now out of the git.gtahub.st copy of that repository"
+      ],
+      "author": "DexNom",
+      "forge": "https://git.gtahub.st",
+      "repo": "github/DexNom--VIctory",
+      "summary": "VIctory fork tested on a Radeon RX 7900 XTX.",
+      "badge": "AMD (tested on RX 7900 XTX)",
+      "licence": "GPL-3.0",
+      "note": "Runs as Series X only: its author tested only Series X, and its 1440p output refuses a Series S, so games that use it always start as Series X.",
+      "consoleOnly": "anaconda",
+      "windowsOnly": true,
+      "recommendFor": "amd",
+      "recommendWhy": "VIctory (DexNom) is tested on a Radeon RX 7900 XTX",
+      "install": "source",
+      "commit": "64bd58f5fb794216894bc0e33e03a3a64d19c347",
+      "tree": "34844940e7b4325f8c7cc5a202b29460d29cfa74",
+      "toolchains": ["git", "msvc", "rust"],
+      "fetches": [
+        {
+          "url": "https://git.gtahub.st/github/Marvisak--VIctory/raw/commit/2849477415a46f5a079c85cf3e64a3dff32f713c/crates/victory-formats/src/bcpack-tables.bin",
+          "sha256": "1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b",
+          "to": "crates/victory-formats/src/bcpack-tables.bin"
+        }
+      ],
+      "buildSteps": [
+        [
+          "cargo",
+          "build",
+          "--locked",
+          "--release",
+          "-p",
+          "victory",
+          "--features",
+          "diagnostics",
+          "--bins",
+          "--target",
+          "x86_64-pc-windows-msvc"
+        ]
+      ],
+      "artifacts": [{"from": "x86_64-pc-windows-msvc/release/victory.exe", "to": "victory.exe"}],
+      "buildNote": "VIctory (DexNom) is built from source on this PC. It needs Git, Rust and the Visual Studio C++ build tools (installed if missing) and can take a while; build times have not been measured yet.",
+      "executable": "victory.exe",
+      "launchArgs": ["run", "{gameExe}", "--execute", "--console", "{console}"],
+      "environment": [
+        "VICTORY_CONFIG={runnerDir}/data/victory.toml",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data",
+        "VICTORY_RAY_TRACING=0",
+        "VICTORY_LOG=warn"
+      ],
+      "options": [
+        {
+          "key": "localGpuMemory",
+          "label": "GPU upload heap",
+          "description": "The title's GPU inputs in the card's own memory where the card and driver offer it, over resizable BAR (VICTORY_LOCAL_GPU_INPUTS=1). Part of its author's FSR Quality profile.",
+          "on": false,
+          "environment": ["VICTORY_LOCAL_GPU_INPUTS=1"]
+        },
+        {
+          "key": "hud",
+          "label": "Performance HUD",
+          "description": "A small desktop HUD over the game's window with its frame numbers (VICTORY_DEBUG_HUD=1), on as its own victory-play starts it.",
+          "on": true,
+          "environment": ["VICTORY_DEBUG_HUD=1"]
+        }
+      ],
+      "settings": [
+        {
+          "key": "rayTracing",
+          "label": "Ray tracing",
+          "description": "VICTORY_RAY_TRACING: experimental. Its author's tested Radeon profile has it on, and frame times can reach seconds. Static BVH traces the prebuilt world only.",
+          "choices": [
+            {"label": "Default (off)", "value": ""},
+            {"label": "On (experimental)", "value": "1"},
+            {"label": "Static BVH (partial)", "value": "static-bvh"}
+          ],
+          "variable": "VICTORY_RAY_TRACING"
+        },
+        {
+          "key": "ambientFill",
+          "label": "Ambient fill",
+          "description": "VICTORY_AMBIENT_FALLBACK: with ray tracing off, a light diffuse fill from each material's base colour keeps interiors from going black.",
+          "choices": [{"label": "Default (on)", "value": ""}, {"label": "Off", "value": "0"}],
+          "variable": "VICTORY_AMBIENT_FALLBACK"
+        },
+        {
+          "key": "output",
+          "label": "Output size",
+          "description": "VICTORY_NATIVE_1440P: 2560x1440 in place of the Series X's 4K, lighter on the card. Needs the unchanged retail executable.",
+          "choices": [{"label": "Default (the title's 4K)", "value": ""}, {"label": "2560x1440", "value": "1"}],
+          "variable": "VICTORY_NATIVE_1440P"
+        },
+        {
+          "key": "scene1080",
+          "label": "1080p scene",
+          "description": "VICTORY_RENDER_1080P: draws the scene at 1080p and shows it at 2560x1440, which it sets up on its own. Needs the unchanged retail executable.",
+          "choices": [{"label": "Default (off)", "value": ""}, {"label": "1080p scene, 1440p output", "value": "1"}],
+          "variable": "VICTORY_RENDER_1080P"
+        },
+        {
+          "key": "textures",
+          "label": "Texture loading",
+          "description": "VICTORY_LEVELS_ON_DEMAND: detail levels fetched as they are shown, as its author's FSR Quality profile does. Needs tiled resources tier 2.",
+          "choices": [{"label": "Default (all detail)", "value": ""}, {"label": "On demand (less VRAM)", "value": "1"}],
+          "variable": "VICTORY_LEVELS_ON_DEMAND"
+        }
+      ],
+      "precache": [
+        {"label": "Translating shaders", "args": ["warm", "--jobs", "{jobs}", "{gameDir}"], "parser": "victory-dexnom"}
+      ],
+      "precacheMethod": "victory.exe warm",
+      "precacheNote": "Translates the game's shaders and builds its compute pipelines.",
+      "cacheDir": "{runnerDir}/cache",
+      "configFile": "{runnerDir}/data/victory.toml",
+      "configPaths": [
+        {"key": "game_dir", "value": "{gameDir}"},
+        {"key": "cache_dir", "value": "{runnerDir}/cache", "create": true},
+        {"key": "data_dir", "value": "{runnerDir}/data", "create": true}
+      ],
+      "stop": "sysCommandClose",
+      "embed": "docked"
+    },
+    {
+      "id": "sandbar",
+      "name": "VIctory-SandBar",
+      "comments": [
+        "SandBar-developer/VIctory-SandBar (GPL-3.0-or-later; not a GitHub fork, but it carries VIctory-NVIDIA's history up to 2026-11-29 and foxhound's work under it): VIctory-NVIDIA's `victory play`, F1 menu and switches, plus a memory model that places the title's memory in the card's own memory over resizable BAR. Each release is a zip with victory.exe at its root and a .sha256 beside it; the pin below is that file's SHA-256, which is also GitHub's digest of the asset. Asset names carry the version and the commit (VIctory-SandBar-<version>-<commit>.zip), which pin_runners.py and RunnerUpdate follow. Like VIctory-NVIDIA, `play` clears every VICTORY_* it was started with but its paths (play.rs, KEPT), and what its F1 menu saved in victory-settings.txt wins over its own flags, so every choice here is a `--set`, which wins over both (play.rs, settings()).",
+        "its README asks for 32 GB of RAM and an RTX card (mesh shaders and shader model 6.6); a 32 GB PC reports a little under 32 GiB, so the bar is 30 GiB, as Foxhound's is",
+        "its README's requirement, as its author words it, tidied for the card",
+        "the game's console reaches --series-s until its F1 menu saves one; MFG Unlocker (someone else's DLL, which it would download and load into the game) and the switch that forces it on RTX 40 stay off",
+        "VICTORY_HOME keeps its F1 settings, logs, saves, caches and the NVIDIA and AMD files it fetches in its own runner folder, not in %LOCALAPPDATA%\\victory, which other VIctory builds share. Its cache is left to VICTORY_HOME (cache\\): with VICTORY_CACHE_DIR named it keeps the shaders of an older build after an update.",
+        "kept by `play` from its surroundings, so a launcher-wide one would point it elsewhere",
+        "A switch's runner-default side passes nothing, so its F1 menu's own choice rules until the switch is turned to the other side: the menu saves only rows changed in a run, and a \\`--set\\` passed at every start would undo such a change at the next one.",
+        "its F1 menu's Display, Lighting and Controls rows (crates/victory-gpu/src/host/menu.rs, ITEMS), with its defaults",
+        "`victory preload` prints what Darner's does (the same translate.rs and warm.rs lines)"
+      ],
+      "repo": "SandBar-developer/VIctory-SandBar",
+      "summary": "VIctory-NVIDIA continued, with DLSS, frame generation and the title's memory placed in the card's memory over resizable BAR.",
+      "badge": "NVIDIA RTX · resizable BAR",
+      "licence": "GPL-3.0-or-later",
+      "note": "Without GPU upload heaps it still runs, a little slower, and says so in a message box at the start. RTX 20 runs it without the memory model; GTX cards do not run it. Needs 32 GB of RAM. Its first start asks whether to fetch NVIDIA's DLSS files from NVIDIA's GitHub (and on Windows 10 Microsoft's Direct3D 12 runtime); the runner does that itself, this launcher never does. MFG Unlocker, a third-party mod it can load, stays off. It reports the game's licence as active. victory.exe is unsigned, so Windows and some antivirus programs warn about it.",
+      "disclaimer": "VIctory-SandBar's memory model puts the title's memory in the card's own memory through resizable BAR (ReBar), using Direct3D 12 GPU upload heaps. Microsoft's runtime offers them only on Windows 11 24H2 (build 26100) or newer, and only when all of the card's memory is visible through ReBar. Windows 10 and Windows 11 23H2 or older never offer them, even with ReBar on. NVIDIA gives GeForce RTX 20 and GTX 16 cards no ReBar support, so they cannot use it at all.",
+      "windowsOnly": true,
+      "recommendFor": "nvidia",
+      "recommendWhy": "VIctory-SandBar continues VIctory-NVIDIA with a memory model for GeForce RTX cards with resizable BAR",
+      "recommendMinRamGiB": 30,
+      "recommendNeedsMeshShaders": true,
+      "recommendNeedsGpuUploadHeaps": true,
+      "install": "release",
+      "releaseTag": "v0.3.1",
+      "assetName": "VIctory-SandBar-0.3.1-d16230da.zip",
+      "assetSha256": "6b1806b97a2add033956f7943fc260f04930e66b3672101d52a117ef0c3e388e",
+      "executable": "victory.exe",
+      "launchArgs": [
+        "play",
+        "{gameExe}",
+        "{seriesS}",
+        "--set",
+        "VICTORY_MFG_UNLOCKER=0",
+        "--set",
+        "VICTORY_FORCE_MFG_RTX40=0"
+      ],
+      "environment": ["VICTORY_HOME={runnerDir}", "VICTORY_GAME_DIR={gameExeDir}", "VICTORY_DATA_DIR={runnerDir}/data"],
+      "clearEnvironment": [
+        "VICTORY_CONFIG",
+        "VICTORY_CACHE_DIR",
+        "VICTORY_KEYS",
+        "VICTORY_MENU_FILE",
+        "VICTORY_MFG_UNLOCKER_DLL",
+        "VICTORY_ALLOW_MODDED"
+      ],
+      "options": [
+        {
+          "key": "fullscreen",
+          "label": "Borderless fullscreen",
+          "description": "A borderless window that covers the screen (VICTORY_FULLSCREEN). Off: what its F1 menu chose. Alt+Enter switches it in the game.",
+          "on": false,
+          "arguments": ["--set", "VICTORY_FULLSCREEN=1"]
+        },
+        {
+          "key": "fpsLine",
+          "label": "FPS at the top",
+          "description": "The frame rate and frame time line at the top of the picture (VICTORY_FPS_LINE). On: what its F1 menu chose.",
+          "on": true,
+          "offArguments": ["--set", "VICTORY_FPS_LINE=0"]
+        },
+        {
+          "key": "reflections",
+          "label": "Reflection estimate",
+          "description": "A stand-in for what reflections would show, instead of only the sky (VICTORY_AMBIENT_SPECULAR). It can take odd colours. Off: what its F1 menu chose.",
+          "on": false,
+          "arguments": ["--set", "VICTORY_AMBIENT_SPECULAR=1"]
+        },
+        {
+          "key": "mouseKeyboard",
+          "label": "Mouse and keyboard",
+          "description": "Plays with the mouse and keyboard in place of a pad (VICTORY_MNK); keys are in bindings.ini in the runner's folder. Off: what its F1 menu chose.",
+          "on": false,
+          "arguments": ["--set", "VICTORY_MNK=1"]
+        },
+        {
+          "key": "mouseCapture",
+          "label": "Lock cursor to window",
+          "description": "Keeps the mouse cursor inside the game window (VICTORY_MOUSE_CAPTURE); F9 switches it in the game. Off: what its F1 menu chose.",
+          "on": false,
+          "arguments": ["--set", "VICTORY_MOUSE_CAPTURE=1"]
+        },
+        {
+          "key": "englishKeys",
+          "label": "Force English keyboard layout",
+          "description": "Types with the English layout whatever the Windows input language is (VICTORY_IME_ENGLISH). Off: what its F1 menu chose.",
+          "on": false,
+          "arguments": ["--set", "VICTORY_IME_ENGLISH=1"]
+        }
+      ],
+      "settings": [
+        {
+          "key": "fps",
+          "label": "Frame rate cap",
+          "description": "VICTORY_FRAME_INTERVAL_US: the most frames a second, over the F1 menu's FRAME RATE CAP. 30 is the console's own rate.",
+          "choices": [
+            {"label": "Default (the F1 menu's)", "value": ""},
+            {"label": "30", "value": "33333"},
+            {"label": "60", "value": "16667"},
+            {"label": "120", "value": "8333"}
+          ],
+          "arguments": ["--set", "VICTORY_FRAME_INTERVAL_US={value}"]
+        },
+        {
+          "key": "vram",
+          "label": "Video memory limit",
+          "description": "VICTORY_VRAM_BUDGET_MB: the most video memory the game aims to use. Auto is what Windows says the card can give; set it below the card's size if other programs need room.",
+          "choices": [
+            {"label": "Default (Auto)", "value": ""},
+            {"label": "4 GB", "value": "4096"},
+            {"label": "6 GB", "value": "6144"},
+            {"label": "8 GB", "value": "8192"},
+            {"label": "10 GB", "value": "10240"},
+            {"label": "12 GB", "value": "12288"}
+          ],
+          "arguments": ["--set", "VICTORY_VRAM_BUDGET_MB={value}"]
+        },
+        {
+          "key": "dlssPreset",
+          "label": "DLSS model",
+          "description": "VICTORY_DLSS_PRESET: which DLSS model upscales while DLSS is on in the F1 menu. Default is the one the game ships with; Auto picks NVIDIA's choice for the mode.",
+          "choices": [
+            {"label": "Default (the game's)", "value": ""},
+            {"label": "Auto (by mode)", "value": "auto"},
+            {"label": "K", "value": "k"},
+            {"label": "J", "value": "j"},
+            {"label": "M", "value": "m"},
+            {"label": "L", "value": "l"}
+          ],
+          "arguments": ["--set", "VICTORY_DLSS_PRESET={value}"]
+        },
+        {
+          "key": "ambient",
+          "label": "Light estimate",
+          "description": "VICTORY_AMBIENT: light for places the game lights with ray tracing, made without it. Higher is brighter indoors and in shade; off leaves them much darker.",
+          "choices": [
+            {"label": "Default (0.8)", "value": ""},
+            {"label": "1", "value": "1"},
+            {"label": "0.5", "value": "0.5"},
+            {"label": "Off", "value": "0"}
+          ],
+          "arguments": ["--set", "VICTORY_AMBIENT={value}"]
+        },
+        {
+          "key": "fog",
+          "label": "Fog cap",
+          "description": "VICTORY_AMBIENT_AIR: how bright fog and haze may get with the light estimate. None leaves fog as the game makes it.",
+          "choices": [
+            {"label": "Default (1)", "value": ""},
+            {"label": "1.5", "value": "1.5"},
+            {"label": "2", "value": "2"},
+            {"label": "None", "value": "0"}
+          ],
+          "arguments": ["--set", "VICTORY_AMBIENT_AIR={value}"]
+        },
+        {
+          "key": "shadowLift",
+          "label": "Gray shadow lift",
+          "description": "VICTORY_SHADOW_LIFT: brightens the darkest pixels before the HUD is drawn, for scenes that look too dark on your screen.",
+          "choices": [
+            {"label": "Default (off)", "value": ""},
+            {"label": "20%", "value": "0.06"},
+            {"label": "50%", "value": "0.15"},
+            {"label": "100%", "value": "0.3"}
+          ],
+          "arguments": ["--set", "VICTORY_SHADOW_LIFT={value}"]
+        },
+        {
+          "key": "leaveOut",
+          "label": "Decal defrag and heat haze",
+          "description": "VICTORY_LEAVE_OUT: two passes of the game it can skip. Leave the heat haze out if characters smear with DLSS or frame generation.",
+          "choices": [
+            {"label": "Default (run both)", "value": ""},
+            {"label": "Heat haze left out", "value": "731a39171b568298"},
+            {"label": "Both left out", "value": "02384a60fda6f2d0,731a39171b568298"}
+          ],
+          "arguments": ["--set", "VICTORY_LEAVE_OUT={value}"]
+        },
+        {
+          "key": "controls",
+          "label": "Controls",
+          "description": "VICTORY_CONTROLS: Auto mixes pad and keyboard; Keyboard emulates a pad with keys; Gamepad reads Xbox pads (Sony pads without one); DualSense reads a DualSense directly.",
+          "choices": [
+            {"label": "Default (Auto)", "value": ""},
+            {"label": "Keyboard", "value": "keyboard"},
+            {"label": "Gamepad", "value": "gamepad"},
+            {"label": "DualSense", "value": "dualsense"}
+          ],
+          "arguments": ["--set", "VICTORY_CONTROLS={value}"]
+        }
+      ],
+      "precache": [{"args": ["preload"], "parser": "darner-preload"}],
+      "precacheMethod": "victory.exe preload",
+      "precacheNote": "Translates every shader of the game, then builds the pipelines earlier runs recorded. A first preload takes a long time; stopped, the next one goes on from there.",
+      "cacheDir": "{runnerDir}/cache",
+      "stop": "closeWindow",
+      "stopGraceMs": 10000,
+      "embed": "docked"
+    },
+    {
+      "id": "darner",
+      "name": "Darner",
+      "comments": [
+        "Darner: VIctory-NVIDIA under its new name, from the same author, on Codeberg since the GitHub repository went under a DMCA block (HTTP 451, 2026-12-01). The same program renamed: darner.exe, DARNER_* switches (VICTORY_* ones still read), its home in DARNER_HOME. With no `repo` nothing asks a forge for a newer release and the daily pin job leaves it alone: a release is vetted, then pinned here by hand.",
+        "Codeberg's TrustNo1-Coder/Darner is gone (HTTP 404) and the CodeFloe home its last release names shows no repository: the copy on git.gtahub.st, where the VIctory forks' copies are too, carries the same releases, darner.exe of the pin included (same SHA-256). With a repository the update check offers a newer release from it, marked Unverified (Gitea publishes no digest, and these releases carry no checksum file), and pin_runners.py names it but leaves the pin to a person.",
+        "`--set` wins over what its F1 menu saved: MFG Unlocker (someone else's DLL, which it would download and load into the game) stays off, and so does the switch that forces it on RTX 40",
+        "DARNER_HOME keeps everything it writes in its own runner folder. Without it, its first start moves %LOCALAPPDATA%\\victory (where other VIctory builds keep their files) to %LOCALAPPDATA%\\darner.",
+        "it reads a VICTORY_X it was started with as DARNER_X, so the old names are kept out too",
+        "its F1 menu's Display, Lighting and Controls rows (crates/darner-gpu/src/host/menu.rs, ITEMS), with its defaults; at a switch's default nothing is passed, so what the F1 menu saved applies",
+        "preload: every shader of the title translated, then every pipeline earlier runs created, then what loading needs stored in the pipeline library; stopped, the next one goes on from there",
+        "VIctory-NVIDIA's F1 choices (resolution, DLSS, frame generation, controls...) under their new names"
+      ],
+      "author": "TrustNo1-Coder",
+      "forge": "https://git.gtahub.st",
+      "repo": "github/codeberg.org--TrustNo1-Coder--Darner",
+      "summary": "VIctory-NVIDIA under its new name, for NVIDIA RTX, with DLSS and optional frame generation.",
+      "badge": "NVIDIA RTX",
+      "licence": "GPL-3.0",
+      "note": "Starts in Series S mode. DLSS needs NVIDIA's files, which this release does not include. The runner can fetch optional graphics components itself, including the Direct3D 12 runtime on Windows 10. MFG Unlocker, a third-party mod it can load, stays off. Its first start reads the F1 settings VIctory-NVIDIA saved.",
+      "windowsOnly": true,
+      "recommendFor": "nvidia",
+      "recommendWhy": "Darner (formerly VIctory-NVIDIA) is tuned for NVIDIA RTX GPUs",
+      "install": "release",
+      "releaseTag": "v2026.12.01.02",
+      "assetName": "darner.exe",
+      "assetSha256": "58f8193edfbf0b34f1bf1fd49dcced1666bba9c7446907de11cfe4311b703c29",
+      "executable": "darner.exe",
+      "launchArgs": [
+        "play",
+        "{gameExe}",
+        "--series-s",
+        "--set",
+        "DARNER_MFG_UNLOCKER=0",
+        "--set",
+        "DARNER_FORCE_MFG_RTX40=0"
+      ],
+      "environment": [
+        "DARNER_HOME={runnerDir}",
+        "DARNER_GAME_DIR={gameExeDir}",
+        "DARNER_CACHE_DIR={runnerDir}/cache",
+        "DARNER_DATA_DIR={runnerDir}/data",
+        "DARNER_PIPELINE_BOOK=1",
+        "DARNER_HOST_WAVE=32"
+      ],
+      "clearEnvironment": [
+        "DARNER_CONFIG",
+        "DARNER_KEYS",
+        "DARNER_MFG_UNLOCKER_DLL",
+        "VICTORY_HOME",
+        "VICTORY_CONFIG",
+        "VICTORY_KEYS",
+        "VICTORY_MFG_UNLOCKER",
+        "VICTORY_MFG_UNLOCKER_DLL",
+        "VICTORY_FORCE_MFG_RTX40"
+      ],
+      "options": [
+        {
+          "key": "fullscreen",
+          "label": "Borderless fullscreen",
+          "description": "A borderless window that covers the screen (DARNER_FULLSCREEN). Off: what its F1 menu chose. Alt+Enter switches it in the game.",
+          "on": false,
+          "arguments": ["--set", "DARNER_FULLSCREEN=1"]
+        },
+        {
+          "key": "fpsLine",
+          "label": "FPS at the top",
+          "description": "The frame rate and frame time line at the top of the picture (DARNER_FPS_LINE). On: what its F1 menu chose.",
+          "on": true,
+          "offArguments": ["--set", "DARNER_FPS_LINE=0"]
+        },
+        {
+          "key": "reflections",
+          "label": "Reflection estimate",
+          "description": "A stand-in for what reflections would show, instead of only the sky (DARNER_AMBIENT_SPECULAR). It can take odd colours. Off: what its F1 menu chose.",
+          "on": false,
+          "arguments": ["--set", "DARNER_AMBIENT_SPECULAR=1"]
+        },
+        {
+          "key": "mouseKeyboard",
+          "label": "Mouse and keyboard",
+          "description": "Plays with the mouse and keyboard in place of a pad (DARNER_MNK); keys are in bindings.ini in the runner's folder. Off: what its F1 menu chose.",
+          "on": false,
+          "arguments": ["--set", "DARNER_MNK=1"]
+        },
+        {
+          "key": "mouseCapture",
+          "label": "Lock cursor to window",
+          "description": "Keeps the mouse cursor inside the game window (DARNER_MOUSE_CAPTURE). Off: what its F1 menu chose.",
+          "on": false,
+          "arguments": ["--set", "DARNER_MOUSE_CAPTURE=1"]
+        },
+        {
+          "key": "englishKeys",
+          "label": "Force English keyboard layout",
+          "description": "Types with the English layout whatever the Windows input language is (DARNER_IME_ENGLISH). Off: what its F1 menu chose.",
+          "on": false,
+          "arguments": ["--set", "DARNER_IME_ENGLISH=1"]
+        },
+        {
+          "key": "vehicleCenter",
+          "label": "Vehicle camera auto-centre",
+          "description": "Turns the camera back behind a vehicle after mouse look (DARNER_VEHICLE_AUTO_CENTER). Off: what its F1 menu chose.",
+          "on": false,
+          "arguments": ["--set", "DARNER_VEHICLE_AUTO_CENTER=1"]
+        }
+      ],
+      "settings": [
+        {
+          "key": "fps",
+          "label": "Frame rate cap",
+          "description": "DARNER_FRAME_INTERVAL_US: the rate frames begin at, over whatever the F1 menu saved. 30 is the title's own rate.",
+          "choices": [
+            {"label": "Default (the F1 menu's)", "value": ""},
+            {"label": "30", "value": "33333"},
+            {"label": "60", "value": "16667"},
+            {"label": "120", "value": "8333"}
+          ],
+          "arguments": ["--set", "DARNER_FRAME_INTERVAL_US={value}"]
+        },
+        {
+          "key": "textureQuality",
+          "label": "Texture quality",
+          "description": "DARNER_TEXTURE_QUALITY: smaller copies of large textures to save video memory, blurrier up close.",
+          "choices": [
+            {"label": "Default (full)", "value": ""},
+            {"label": "High", "value": "high"},
+            {"label": "Medium", "value": "medium"},
+            {"label": "Half", "value": "half"},
+            {"label": "Low", "value": "low"}
+          ],
+          "arguments": ["--set", "DARNER_TEXTURE_QUALITY={value}"]
+        },
+        {
+          "key": "vram",
+          "label": "Video memory limit",
+          "description": "DARNER_VRAM_BUDGET_MB: the most video memory the game aims to use. Auto is what Windows says the card can give; set it below the card's size if other programs need room.",
+          "choices": [
+            {"label": "Default (Auto)", "value": ""},
+            {"label": "4 GB", "value": "4096"},
+            {"label": "6 GB", "value": "6144"},
+            {"label": "8 GB", "value": "8192"},
+            {"label": "10 GB", "value": "10240"},
+            {"label": "12 GB", "value": "12288"}
+          ],
+          "arguments": ["--set", "DARNER_VRAM_BUDGET_MB={value}"]
+        },
+        {
+          "key": "dlssPreset",
+          "label": "DLSS model",
+          "description": "DARNER_DLSS_PRESET: which DLSS model upscales while DLSS is on in the F1 menu. Default is the one the game ships with; Auto picks NVIDIA's choice for the mode.",
+          "choices": [
+            {"label": "Default (the game's)", "value": ""},
+            {"label": "Auto (by mode)", "value": "auto"},
+            {"label": "K", "value": "k"},
+            {"label": "J", "value": "j"},
+            {"label": "M", "value": "m"},
+            {"label": "L", "value": "l"}
+          ],
+          "arguments": ["--set", "DARNER_DLSS_PRESET={value}"]
+        },
+        {
+          "key": "sharpen",
+          "label": "Sharpening (NIS)",
+          "description": "DARNER_SHARPEN: NVIDIA image sharpening after DLSS. It does nothing while DLSS is off.",
+          "choices": [
+            {"label": "Default (off)", "value": ""},
+            {"label": "0.2", "value": "0.2"},
+            {"label": "0.35", "value": "0.35"},
+            {"label": "0.5", "value": "0.5"},
+            {"label": "0.7", "value": "0.7"},
+            {"label": "1", "value": "1"}
+          ],
+          "arguments": ["--set", "DARNER_SHARPEN={value}"]
+        },
+        {
+          "key": "ambient",
+          "label": "Light estimate",
+          "description": "DARNER_AMBIENT: light for places the game lights with ray tracing, made without it. Higher is brighter indoors and in shade; off leaves them much darker.",
+          "choices": [
+            {"label": "Default (0.8)", "value": ""},
+            {"label": "1", "value": "1"},
+            {"label": "0.5", "value": "0.5"},
+            {"label": "Off", "value": "0"}
+          ],
+          "arguments": ["--set", "DARNER_AMBIENT={value}"]
+        },
+        {
+          "key": "fog",
+          "label": "Fog cap",
+          "description": "DARNER_AMBIENT_AIR: how bright fog and haze may get with the light estimate. None leaves fog as the game makes it.",
+          "choices": [
+            {"label": "Default (1)", "value": ""},
+            {"label": "1.5", "value": "1.5"},
+            {"label": "2", "value": "2"},
+            {"label": "None", "value": "0"}
+          ],
+          "arguments": ["--set", "DARNER_AMBIENT_AIR={value}"]
+        },
+        {
+          "key": "shadowLift",
+          "label": "Gray shadow lift",
+          "description": "DARNER_SHADOW_LIFT: brightens the darkest pixels before the HUD is drawn, for scenes that look too dark on your screen.",
+          "choices": [
+            {"label": "Default (off)", "value": ""},
+            {"label": "20%", "value": "0.06"},
+            {"label": "50%", "value": "0.15"},
+            {"label": "100%", "value": "0.3"}
+          ],
+          "arguments": ["--set", "DARNER_SHADOW_LIFT={value}"]
+        },
+        {
+          "key": "controls",
+          "label": "Controls",
+          "description": "DARNER_CONTROLS: Auto mixes pad and keyboard; Keyboard emulates a pad with keys; Gamepad reads Xbox pads; DualSense reads a DualSense directly.",
+          "choices": [
+            {"label": "Default (Auto)", "value": ""},
+            {"label": "Keyboard", "value": "keyboard"},
+            {"label": "Gamepad", "value": "gamepad"},
+            {"label": "DualSense", "value": "dualsense"}
+          ],
+          "arguments": ["--set", "DARNER_CONTROLS={value}"]
+        }
+      ],
+      "precache": [{"args": ["preload"], "parser": "darner-preload"}],
+      "precacheMethod": "darner.exe preload",
+      "precacheNote": "Translates every shader of the game, then builds the pipelines earlier runs recorded. A first preload takes a long time; stopped, the next one goes on from there.",
+      "cacheDir": "{runnerDir}/cache",
+      "carrySettings": [
+        {
+          "fromRunner": "victory-nvidia",
+          "fromFile": "victory-settings.txt",
+          "toFile": "darner-settings.txt",
+          "oldPrefix": "VICTORY_",
+          "newPrefix": "DARNER_"
+        }
+      ],
+      "stop": "closeWindow",
+      "embed": "docked"
+    },
+    {
+      "id": "victory-nvidia",
+      "name": "VIctory-NVIDIA",
+      "comments": [
+        "VIctory-NVIDIA's GitHub repository answers HTTP 451 since 2026-12-01, so its release can no longer be downloaded: Darner takes its place. A copy already installed keeps running.",
+        "The prebuilt executable asks Windows for the Agility SDK from D3D12 beside it. Provision that folder during install/update as well as at Play, so a warm-up never starts on Windows 10's shader-model-6.5 inbox runtime.",
+        "`victory play` clears every other VICTORY_* variable it was started with, so a switch has to be an argument. Its F1 menu saves VICTORY_MENU_* choices to victory-settings.txt and reads them over its own --fps/--dlss/--framegen flags, so only what wins over that file is offered here: `--set` is applied after the saved choices (play.rs, settings()). DLSS and frame generation stay in its F1 menu, which is where the file those two live in is written."
+      ],
+      "repo": "trustno1-coder/VIctory-NVIDIA",
+      "summary": "VIctory fork for NVIDIA RTX, with DLSS and optional frame generation. Replaced by Darner.",
+      "badge": "NVIDIA RTX",
+      "licence": "GPL-3.0",
+      "note": "Starts in Series S mode. DLSS needs NVIDIA's files, which this release does not include. The runner can fetch optional graphics components itself, including the Direct3D 12 runtime on Windows 10. Its GitHub release is no longer available: Darner, the same project under its new name, replaces it. A copy already installed keeps working.",
+      "replacedBy": "darner",
+      "windowsOnly": true,
+      "recommendFor": "nvidia",
+      "recommendWhy": "VIctory-NVIDIA is tuned for NVIDIA RTX GPUs",
+      "install": "release",
+      "releaseTag": "v2026.11.30.03",
+      "assetName": "victory.exe",
+      "assetSha256": "d178c927334740e0b49fdd81f0c12a332c29fe41c938ac5f6dd8412fcfea3711",
+      "executable": "victory.exe",
+      "runtimeFile": "D3D12/D3D12Core.dll",
+      "runtimeHint": "Run victory.exe get-d3d12 in the D3D12 folder named above, or put Microsoft's D3D12Core.dll there. The fork's getter fetches the Agility SDK version it was tested with (1.614.1).",
+      "runtimeFetchArgs": ["get-d3d12"],
+      "launchArgs": ["play", "{gameExe}", "--series-s"],
+      "environment": [
+        "VICTORY_HOME={runnerDir}",
+        "VICTORY_GAME_DIR={gameExeDir}",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data",
+        "VICTORY_PIPELINE_BOOK=1",
+        "VICTORY_HOST_WAVE=32"
+      ],
+      "clearEnvironment": ["VICTORY_CONFIG", "VICTORY_KEYS"],
+      "settings": [
+        {
+          "key": "fps",
+          "label": "Frame rate cap",
+          "description": "VICTORY_FRAME_INTERVAL_US: the rate frames begin at, over whatever the F1 menu saved. 30 is the title's own rate.",
+          "choices": [
+            {"label": "Default (no cap)", "value": ""},
+            {"label": "30", "value": "33333"},
+            {"label": "60", "value": "16667"},
+            {"label": "120", "value": "8333"}
+          ],
+          "arguments": ["--set", "VICTORY_FRAME_INTERVAL_US={value}"]
+        }
+      ],
+      "precache": [
+        {
+          "label": "Building pipelines",
+          "args": ["warm"],
+          "parser": "victory-warm",
+          "needs": ["{cacheDir}/pipelines/known-pipelines.bin"],
+          "nothingNote": "Play once with VIctory-NVIDIA to record pipelines, then warm up."
+        }
+      ],
+      "precacheMethod": "victory.exe warm",
+      "precacheNote": "Builds pipelines recorded while playing with VIctory-NVIDIA. Play once before starting a pre-cache.",
+      "cacheDir": "{runnerDir}/cache",
+      "stop": "closeWindow",
+      "embed": "docked"
+    },
+    {
+      "id": "kelvaroq",
+      "name": "Kelvaroq",
+      "comments": [
+        "stellarr-studio/kelvaroq v0.2.0 (0a3c30d): vendor-neutral and capability-probed, measured on an RTX 5080. Its keyboard input needs its own top-level window in the foreground and its swap chain binds to the first visible top-level window, so it is never reparented: it keeps its own window.",
+        "the engine runs on its own limits: Kelvaroq.exe's Automatic profile (src/launcher/Hardware.cs) and its --experimental-render (src/native.rs) only set variables before starting it, so both are here"
+      ],
+      "repo": "stellarr-studio/kelvaroq",
+      "summary": "Vendor-neutral; its authors measured it on a GeForce RTX 5080.",
+      "badge": "Vendor-neutral · tuned on RTX 5080",
+      "licence": "GPL-3.0",
+      "note": "Kelvaroq reports the game's licence as active and always runs offline.",
+      "windowsOnly": true,
+      "recommendFor": "nvidia",
+      "recommendWhy": "Kelvaroq is vendor-neutral and was tuned on an RTX 5080",
+      "install": "release",
+      "releaseTag": "v0.2.0",
+      "assetName": "Kelvaroq-0.2.0-windows-x64.zip",
+      "assetSha256": "c2f99a3cdaab06bcf025d0f5a1b0c25143dd8ce7edfd4362edbfd84f9d1d5885",
+      "fileSha256": {"native/kelvaroq-engine.exe": "1b3efe68185bd2dc8c7bf36fa8c087c6459dacb09dc61db4881970c9c84d6eae"},
+      "copyFiles": [{"from": "vcruntime140.dll", "to": "native/vcruntime140.dll"}],
+      "executable": "native/kelvaroq-engine.exe",
+      "launchArgs": ["run", "{gameExe}", "--console", "{console}", "--execute"],
+      "environment": [
+        "VICTORY_GAME_DIR={gameExeDir}",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data",
+        "VICTORY_LOG=info"
+      ],
+      "options": [
+        {
+          "key": "smallPc",
+          "label": "Smaller-PC memory limits",
+          "description": "Kelvaroq's own limits for a card under 10 GB or a PC under 16 GB of RAM (VICTORY_TEXTURE_STAGE_MB, VICTORY_CARD_BUFFERS_MB, VICTORY_QUEUE2_LANDING_MB): smaller texture uploads and GPU buffers per frame. Off keeps the engine's own limits.",
+          "on": false,
+          "environment": ["VICTORY_TEXTURE_STAGE_MB=64", "VICTORY_CARD_BUFFERS_MB=256", "VICTORY_QUEUE2_LANDING_MB=32"]
+        },
+        {
+          "key": "experimentalRender",
+          "label": "Experimental memory profile",
+          "description": "Kelvaroq's older test profile (--experimental-render): larger windows for VRAM transfers and small read-only resources. Its authors found it no faster on an RTX 5080.",
+          "on": false,
+          "environment": [
+            "VICTORY_GPU_UPLOAD_READONLY_MB=256",
+            "VICTORY_CARD_READONLY_MB=128",
+            "VICTORY_RECYCLE_COMPARE_SLOTS=1",
+            "VICTORY_GPU_CONSTANT_FILLS=1",
+            "VICTORY_TEXTURE_NO_WAIT=1",
+            "VICTORY_TEXTURE_SCOPED_REMAP=1",
+            "VICTORY_DESCRIPTOR_SYNC_BATCH=1",
+            "VICTORY_ROOT_BIND_CACHE=1",
+            "VICTORY_RELAY_COPY_RUNS=1",
+            "VICTORY_PIPELINE_EARLY_WITHOUT_LIBRARY=1",
+            "VICTORY_SCOPED_CARD_BARRIERS=1"
+          ]
+        }
+      ],
+      "precache": [
+        {
+          "label": "Checking what to build",
+          "args": ["precompile", "--check"],
+          "parser": "kelvaroq",
+          "check": true,
+          "nothingNote": "Play once with Kelvaroq, then warm up."
+        },
+        {"label": "Building pipelines", "args": ["precompile"], "parser": "kelvaroq", "cancel": "closeStdin"}
+      ],
+      "precacheMethod": "Shader preload",
+      "precacheNote": "Kelvaroq learns which pipelines a game needs while it plays, so its pre-cache has work only after the game ran once with it.",
+      "cacheDir": "{runnerDir}/cache",
+      "windowReadyLine": "presenting to a window",
+      "stop": "sysCommandClose",
+      "stopGraceMs": 10000,
+      "embed": "docked"
+    },
+    {
+      "id": "percyscarlett",
+      "name": "PercyScarlett",
+      "comments": [
+        "rpatty-dev/PercyScarlett v1.0.0: a VIctory-lineage runtime (credits fxceless's victory-fork, ScarlettPort and XCL) for an 8 GB NVIDIA card, measured on an RTX 2060 SUPER. The release is a zip with one top-level folder and Windows-style separators; its play.bat is the documented entry and the command line below is that bat's, verbatim. It declares no pre-cache: its first visit to a scene compiles that scene's pipelines, and the cache is reused after that (its `victory.exe warm` needs a hash list from a prior run, so wiring it needs a run first).",
+        "its runtime defaults its cache and its persistent title storage to %LOCALAPPDATA%\\victory, which would leave them behind when the runner is moved: these two put them in the runner's own folder, the way every other runner here does, and its own build errors out asking for them by name if it cannot find a user directory",
+        "two of the switches its guide lists (docs/PROLOGUE.md, \"Useful switches\"); play.bat sets the first"
+      ],
+      "repo": "rpatty-dev/PercyScarlett",
+      "summary": "VIctory lineage for 8 GB NVIDIA cards: reaches the opening prison scene, a few frames a second.",
+      "badge": "NVIDIA · 8 GB card",
+      "licence": "GPL-3.0",
+      "note": "PercyScarlett always runs the game as a Series S, whatever the game's console setting (its play.bat passes --console series-s). Its first visit to a scene compiles that scene's pipelines, so the picture can be dark or incomplete for the first minutes; the cache is kept for later runs. It reports the game's licence as active.",
+      "windowsOnly": true,
+      "recommendFor": "nvidia",
+      "recommendWhy": "PercyScarlett was tuned on an 8 GB RTX 2060 SUPER",
+      "recommendMinRamGiB": 16,
+      "install": "release",
+      "releaseTag": "v1.0.0",
+      "assetName": "PercyScarlett_v1.0.0_runtime_Win64.zip",
+      "assetSha256": "776770c03bed58b58141b59f97dc6062b6e252804eca91454871996a97531fad",
+      "fileSha256": {"victory.exe": "45a8140d3bde7ce45c436d300406b1b8b4ea54f28ed115f340e007eea8702531"},
+      "executable": "victory.exe",
+      "launchArgs": ["run", "{gameExe}", "--execute", "--console", "series-s"],
+      "environment": [
+        "VICTORY_GAME_DIR={gameExeDir}",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data"
+      ],
+      "clearEnvironment": ["VICTORY_LEVELS_ON_DEMAND", "VICTORY_TEXTURE_BUDGET_MB"],
+      "options": [
+        {
+          "key": "levelsOnDemand",
+          "label": "Load texture detail on demand",
+          "description": "Loads texture levels as the game needs them (VICTORY_LEVELS_ON_DEMAND): about 3 GB less VRAM, which an 8 GB card needs. Turn it off only on a card with more memory.",
+          "on": true,
+          "environment": ["VICTORY_LEVELS_ON_DEMAND=1"]
+        }
+      ],
+      "settings": [
+        {
+          "key": "textureBudget",
+          "label": "Texture memory cap",
+          "description": "VICTORY_TEXTURE_BUDGET_MB: a fixed cap on texture memory instead of following the card's budget. More shows more texture detail, but is slower once the card runs out and spills into the PC's memory.",
+          "choices": [
+            {"label": "Default (follows the card)", "value": ""},
+            {"label": "6 GB", "value": "6144"},
+            {"label": "8 GB", "value": "8192"}
+          ],
+          "variable": "VICTORY_TEXTURE_BUDGET_MB"
+        }
+      ],
+      "cacheDir": "{runnerDir}/cache",
+      "stop": "closeWindow",
+      "stopGraceMs": 10000,
+      "embed": "docked"
+    },
+    {
+      "id": "xvalkyrie",
+      "name": "XValkyrie",
+      "comments": [
+        "`xvboot exec TITLE [--mute] [--backend B] [--api A] [--console MODEL] [--fullscreen MODE] [--set SECTION.KEY=VALUE] ...`: each flag overrides its window's saved settings (config.ini and the profile) for that run only, so a choice left at its default passes nothing and the saved one applies. The game's console is passed; the network mode is always offline (its default is xbox_live, which sends a title's other web requests to the real network).",
+        "--api, not --backend: a Graphics API saved in its window beats --backend, and --api beats both (backend.cpp, effective_backend). The key stays \"backend\", so choices made before keep working."
+      ],
+      "repo": "sammwyy/xvalkyrie",
+      "summary": "Xbox One and Series compatibility layer. GTA VI playability has not been verified.",
+      "badge": "Experimental",
+      "licence": "GPL-3.0",
+      "windowsOnly": true,
+      "install": "release",
+      "releaseTag": "0.1.0",
+      "assetName": "XValkyrie-Win-x86_64-Portable.zip",
+      "assetSha256": "ca819a7ae293a23e95059b5323a4cf3c88c2fde2b2c951a192eaf9b9f89864c6",
+      "executable": "xvboot.exe",
+      "launchArgs": ["exec", "{gameExe}", "--console", "{consoleModel}", "--set", "console.network_mode=offline"],
+      "options": [
+        {
+          "key": "mute",
+          "label": "Mute",
+          "description": "Runs the game without sound (--mute).",
+          "on": false,
+          "arguments": ["--mute"]
+        }
+      ],
+      "settings": [
+        {
+          "key": "backend",
+          "label": "Graphics API",
+          "description": "--api: overrides both Graphics choices in XValkyrie's own Options for this game's runs. Without it, what was saved there applies (Direct3D 11 if nothing was).",
+          "choices": [
+            {"label": "Default (its own window's choice)", "value": ""},
+            {"label": "Direct3D 11", "value": "d3d11"},
+            {"label": "Direct3D 12", "value": "d3d12"},
+            {"label": "Vulkan", "value": "vulkan"}
+          ],
+          "arguments": ["--api", "{value}"]
+        },
+        {
+          "key": "fullscreen",
+          "label": "F11 full screen",
+          "description": "--fullscreen: what F11 does, borderless (the window as large as the display) or native (the display handed to the game). Without it, its own window's choice applies (borderless if nothing was saved).",
+          "choices": [
+            {"label": "Default (its own window's choice)", "value": ""},
+            {"label": "Borderless", "value": "borderless"},
+            {"label": "Native", "value": "native"}
+          ],
+          "arguments": ["--fullscreen", "{value}"]
+        }
+      ],
+      "stop": "closeWindow",
+      "embed": "docked"
+    },
+    {
+      "id": "openscarlett",
+      "name": "OpenScarlett",
+      "comments": [
+        "`run <title> [--backend d3d12|vulkan]`: Direct3D 12 unless the backend is named. It reads the console from OPENSCARLETT_CONSOLE_TYPE (lockhart/anaconda), so the game's own console reaches it.",
+        "Its shader cache defaults to %TEMP%, so it goes in the runner's own folder, as every other runner's does. Its saves (S:) stay where it keeps them, beside its executable: moving them would hide the progress already made there. The title inherits run's environment.",
+        "OPENSCARLETT_ASYNC_PSO is not offered: a pipeline made before its shader compiles keeps a stand-in that draws nothing for the rest of the run (shader_cache.cpp), so a stray one is kept out too"
+      ],
+      "repo": "californiaAlmonds/OpenScarlett",
+      "summary": "Early alpha for Xbox Series titles. GTA VI playability has not been verified.",
+      "badge": "Experimental",
+      "licence": "MIT",
+      "windowsOnly": true,
+      "install": "release",
+      "releaseTag": "v0.6.0-alpha",
+      "assetName": "OpenScarlett-v0.6.0-alpha-win64.zip",
+      "assetSha256": "9d846a59db9cd2d87d9f531ff2d45b2ddb4b7bf0a6a9a47b3c907769e9090c14",
+      "executable": "openscarlett.exe",
+      "launchArgs": ["run", "{gameExe}"],
+      "environment": ["OPENSCARLETT_CONSOLE_TYPE={consoleType}", "OPENSCARLETT_SHADER_CACHE={runnerDir}/cache"],
+      "clearEnvironment": ["OPENSCARLETT_FCAP", "OPENSCARLETT_AUDIO_NULL", "OPENSCARLETT_ASYNC_PSO"],
+      "options": [
+        {
+          "key": "nullAudio",
+          "label": "No audio device",
+          "description": "Runs the game silent without opening an audio device (OPENSCARLETT_AUDIO_NULL). Try it if a game stops at start-up on audio.",
+          "on": false,
+          "environment": ["OPENSCARLETT_AUDIO_NULL=1"]
+        }
+      ],
+      "settings": [
+        {
+          "key": "backend",
+          "label": "GPU backend",
+          "description": "--backend: Direct3D 12 unless named. Vulkan is the alternative its own release ships.",
+          "choices": [
+            {"label": "Default (Direct3D 12)", "value": ""},
+            {"label": "Direct3D 12", "value": "d3d12"},
+            {"label": "Vulkan", "value": "vulkan"}
+          ],
+          "arguments": ["--backend", "{value}"]
+        },
+        {
+          "key": "fpsCap",
+          "label": "Frame-rate cap",
+          "description": "OPENSCARLETT_FCAP: holds the game to this many frames a second. Default keeps the game's own pace.",
+          "choices": [
+            {"label": "Default (the game's pace)", "value": ""},
+            {"label": "30", "value": "30"},
+            {"label": "60", "value": "60"},
+            {"label": "Uncapped", "value": "0"}
+          ],
+          "variable": "OPENSCARLETT_FCAP"
+        }
+      ],
+      "cacheDir": "{runnerDir}/cache",
+      "stop": "closeWindow",
+      "embed": "docked"
+    },
+    {
+      "id": "coolfox",
+      "name": "cool_fox (codec_d)",
+      "comments": [
+        "codec_d's cool_fox at f4b48ad (tree 832b1ea), audited 2026-11-26: avatarmanz's VIctory 7900 XTX plus six commits for a 32 GB RTX 5090 box. The GitHub original is gone, so three copies of the same commit are tried in turn and the commit and tree ids are checked. Built from source only: never its README's prebuilt exe or its Play-VIctory.cmd, whose environment (lines 20-37, less the ambient light, which is a switch here) is set below. It reads paths from the environment and no config file, and VICTORY_KEYS (scripted key presses) is never passed on.",
+        "codec-d/cool_fox is gone from GitHub (HTTP 404): its home is now the copy on git.gtahub.st",
+        "Play-VIctory.cmd:18,32 sets the light on every run, so it is on unless switched off. Ray tracing is upstream play.ps1's -RayTracing (VICTORY_BVH_BUILDER, pipeline.rs:333), which its README still names.",
+        "its environment's VICTORY_LEVELS_ON_DEMAND=1 (Play-VIctory.cmd:36; tiles.rs:81 wants \"1\") and the window cap of lifecycle.rs:182, per game"
+      ],
+      "author": "codec-d",
+      "forge": "https://git.gtahub.st",
+      "repo": "github/codec-d--cool_fox",
+      "summary": "VIctory fork tuned on a GeForce RTX 5090 with 32 GB of RAM; 64 GB recommended.",
+      "badge": "NVIDIA · tuned on RTX 5090 (32 GB RAM)",
+      "licence": "GPL-3.0",
+      "note": "cool_fox reports the game's licence as active. It signs the DXIL it makes without validating it, and skips some of the title's ray-tracing shaders by name. It always runs the game as a Series S, whatever the game's console setting. Its GitHub repository was deleted; XSEmu Launcher builds the audited commit. Needs 32 GB of RAM.",
+      "windowsOnly": true,
+      "recommendMinRamGiB": 32,
+      "install": "source",
+      "commit": "f4b48ad766ddbec1a1867022cd42f7645b0dd55e",
+      "tree": "832b1ea59576e5e2688d49c2530b67f0efae43bc",
+      "remotes": [
+        "https://github.com/cputroll/cgbj-reupload.git",
+        "https://git.gtahub.st/github/codec-d--cool_fox.git",
+        "https://github.com/DoubleGhosty/cool_fox.git",
+        "https://git.gtahub.st/github/DoubleGhosty--cool_fox.git"
+      ],
+      "toolchains": ["git", "msvc", "rust"],
+      "buildSteps": [["cargo", "build", "--release", "--locked", "-p", "victory"]],
+      "artifacts": [{"from": "release/victory.exe", "to": "victory.exe"}],
+      "buildNote": "cool_fox is built from source on this PC, from a commit that was checked for malware. It needs Git, Rust and the Visual Studio C++ build tools (installed if missing) and can take a while; build times have not been measured yet.",
+      "executable": "victory.exe",
+      "launchArgs": ["run", "{gameExe}", "--console", "series-s", "--execute"],
+      "environment": [
+        "VICTORY_GAME_DIR={gameDir}",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data",
+        "VICTORY_LOG=warn",
+        "VICTORY_PIPELINE_BOOK=1",
+        "VICTORY_TEXTURE_NO_WAIT=1",
+        "VICTORY_RELAY=2",
+        "VICTORY_WIDE_BACK=1",
+        "VICTORY_CARD_REHASH_RUNS=1",
+        "VICTORY_JOIN_COPIES=1",
+        "VICTORY_INDIRECT_WINDOW=1",
+        "VICTORY_RELAY_COPY=1",
+        "VICTORY_CARD_STEPS=2",
+        "VICTORY_INDIRECT_BATCH=2",
+        "VICTORY_MAP_THREADS=1",
+        "VICTORY_CARD_AWAKE=1",
+        "VICTORY_SHOW_AFTER=1",
+        "VICTORY_THIN=1",
+        "VICTORY_JOIN_PARTS=8",
+        "VICTORY_UPLOAD_AHEAD=1",
+        "VICTORY_LEVELS_ON_DEMAND=1",
+        "VICTORY_CARD_BUFFERS_MIN_KB=64"
+      ],
+      "clearEnvironment": ["VICTORY_KEYS", "VICTORY_CONFIG", "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR"],
+      "options": [
+        {
+          "key": "ambient",
+          "label": "Author's ambient light",
+          "description": "The stand-in light codec_d plays with (VICTORY_AMBIENT=0.8, VICTORY_AMBIENT_AIR=1.5), as its Play-VIctory.cmd sets on every run. Off, rooms with no lamp are black. Not the game's own lighting.",
+          "on": true,
+          "environment": ["VICTORY_AMBIENT=0.8", "VICTORY_AMBIENT_AIR=1.5"]
+        },
+        {
+          "key": "rayTracing",
+          "label": "Ray tracing",
+          "description": "The title's own ray-traced indirect light (VICTORY_BVH_BUILDER=1): lit interiors, about a third slower, and this fork skips some of its ray-tracing shaders. The light estimate turns itself off while it runs.",
+          "on": false,
+          "environment": ["VICTORY_BVH_BUILDER=1"]
+        }
+      ],
+      "settings": [
+        {
+          "key": "textures",
+          "label": "Texture loading",
+          "description": "VICTORY_LEVELS_ON_DEMAND: its launcher fetches detail levels as they are shown (less VRAM). All detail is sharper and needs more card memory.",
+          "choices": [{"label": "Default (on demand)", "value": ""}, {"label": "All detail", "value": "0"}],
+          "variable": "VICTORY_LEVELS_ON_DEMAND"
+        },
+        {
+          "key": "windowMax",
+          "label": "Window size limit",
+          "description": "VICTORY_WINDOW_MAX: the largest size the game's window opens at; the picture keeps the size the title renders at.",
+          "choices": [
+            {"label": "Default (fits the screen)", "value": ""},
+            {"label": "1280x720", "value": "1280x720"},
+            {"label": "1920x1080", "value": "1920x1080"},
+            {"label": "2560x1440", "value": "2560x1440"}
+          ],
+          "variable": "VICTORY_WINDOW_MAX"
+        }
+      ],
+      "precache": [
+        {
+          "label": "Translating shaders",
+          "args": ["shaders", "--jobs", "{jobs}", "{gameDir}"],
+          "parser": "coolfox-shaders"
+        },
+        {
+          "label": "Building pipelines",
+          "args": ["warm", "--used", "--jobs", "{jobs}"],
+          "parser": "victory-warm",
+          "needs": ["{cacheDir}/pipelines/known-pipelines.bin"],
+          "nothingNote": "Play once with cool_fox to record pipelines; the next warm-up builds them."
+        }
+      ],
+      "precacheMethod": "Shaders + warm --used",
+      "precacheNote": "Translates every shader in the game (about 26,000), then builds the pipelines earlier runs drew with.",
+      "cacheDir": "{runnerDir}/cache",
+      "stop": "sysCommandClose",
+      "embed": "docked"
+    },
+    {
+      "id": "mandy",
+      "name": "Mandy",
+      "comments": [
+        "ProjectLeonida/mandy (the continuation of ItsNotRexed/Leonida, with its full history): GTA VI's Xbox Series build loaded and run natively, its graphics programs translated for Direct3D 12. The playable program is the d3d12/ cargo workspace (leonida.exe, from trustno1-coder/VIctory-NVIDIA and the VIctory forks). Build.bat/make_game.py is the separate shader-and-asset pipeline (about 400 GB of work space, Python 3.12+, the .NET 8 SDK, the Vulkan SDK, LLVM, and the third_party/rpf9-explorer submodule) and is not needed to play: its own README says so, and the runtime translates the game's shaders itself. So the runner builds d3d12/ alone, from the checkout root with --manifest-path (the launcher runs build steps there, and cargo does not read the d3d12/rust-toolchain.toml pin from outside it: this builds with the launcher's Rust stable).",
+        "Windows 10's own Direct3D 12 stops at shader model 6.5 and refuses its translated pipelines; its own Get-D3D12.cmd fetches Microsoft's Agility runtime into this folder (-To takes the folder)",
+        "GitHub first; the git.gtahub.st copy (under the repository's former name) carries the same commit",
+        "runs with it write every pipeline the title creates, which `warm --used` reads",
+        "switches of its play-nvidia.ps1 and F1 menu that hold on their own, at leonida.exe's defaults; leonida.exe never reads the file the F1 menu saves, so these are not overridden by it",
+        "its script translates shaders.rpf when that file is beside the executable and the game's folder otherwise; the folder always works, and a step that needed the archive would stop the warm-up and with it the pipelines after it",
+        "vix0e0e/VIctory-LITE (v5.3, built on codec-d/cool_fox): the same VIctory runtime tuned for a 4 GB VRAM and 16 GB RAM PC. It publishes no releases, so it is built from the pinned commit. The environment is the profile its Play-4GB-VRAM.cmd sets (its author measured 6.9 frames a second on a GTX 1650 4 GB); the four switches below are the ones players change, and a game's choice replaces the script's value. Its own warning: mesh shaders are required (GTX 16xx and later)."
+      ],
+      "repo": "ProjectLeonida/mandy",
+      "summary": "Leonida continued: the open world at 16-18 frames a second on its author's RTX 4060 Ti.",
+      "badge": "Direct3D 12 · tuned on RTX 4060 Ti",
+      "licence": "GPL-3.0",
+      "note": "Plays your own dump of the Xbox Series package (1.0.2.1); it never bundles, downloads or points at game files, and nothing goes online. The first setup is a long build, and its first start translates every shader in the game before the title runs. On Windows 10, copy the Direct3D 12 runtime from its own d3d12\\Get-D3D12.cmd into a D3D12 folder beside leonida.exe first: Windows 10's own Direct3D 12 refuses the game's shader model 6.6 pipelines, and this launcher does not fetch it.",
+      "windowsOnly": true,
+      "install": "source",
+      "commit": "b589e0fe0b627cb39402c30d60a7b17da66e8023",
+      "tree": "f64cf5171ad3c9d6e51bda77796e2b21f31318ff",
+      "remotes": [
+        "https://github.com/ProjectLeonida/mandy.git",
+        "https://git.gtahub.st/github/ubiquitarianism--leonida.git"
+      ],
+      "toolchains": ["git", "msvc", "rust"],
+      "buildSteps": [
+        [
+          "cargo",
+          "build",
+          "--locked",
+          "--profile",
+          "diag",
+          "-p",
+          "leonida",
+          "--features",
+          "diagnostics,mimalloc",
+          "--manifest-path",
+          "d3d12/Cargo.toml"
+        ]
+      ],
+      "artifacts": [{"from": "diag/leonida.exe", "to": "leonida.exe"}],
+      "buildNote": "Mandy is built from source on this PC: the first setup compiles its Direct3D 12 runtime (a long build) and needs Git, Rust and the Visual Studio C++ build tools (installed if missing). Build and shader-translation times have not been measured yet.",
+      "executable": "leonida.exe",
+      "runtimeFile": "D3D12/D3D12Core.dll",
+      "runtimeHint": "Run its own d3d12\\Get-D3D12.cmd -To the D3D12 folder named above once (it fetches Microsoft's runtime, about 22 MB), or copy that folder from a PC that already has it.",
+      "launchArgs": ["run", "{gameExe}", "--execute", "--console", "{console}"],
+      "environment": [
+        "LEONIDA_CONFIG={runnerDir}/data/leonida.toml",
+        "LEONIDA_GAME_DIR={gameDir}",
+        "LEONIDA_CACHE_DIR={runnerDir}/cache",
+        "LEONIDA_DATA_DIR={runnerDir}/data",
+        "LEONIDA_PIPELINE_BOOK=1"
+      ],
+      "clearEnvironment": [
+        "VICTORY_CONFIG",
+        "VICTORY_KEYS",
+        "LEONIDA_RELAY",
+        "LEONIDA_CARD_STEPS",
+        "LEONIDA_VIPATCH_NO_VIGNETTE",
+        "LEONIDA_FPS_CAP",
+        "LEONIDA_ASPECT"
+      ],
+      "options": [
+        {
+          "key": "quality",
+          "label": "Fewer stretched bodies",
+          "description": "Mandy's -Quality: fewer stretched or jumping bodies, slower (LEONIDA_RELAY=1, LEONIDA_CARD_STEPS=0).",
+          "on": false,
+          "environment": ["LEONIDA_RELAY=1", "LEONIDA_CARD_STEPS=0"]
+        },
+        {
+          "key": "noVignette",
+          "label": "No vignette",
+          "description": "Removes the dark screen edges when aiming or driving fast (LEONIDA_VIPATCH_NO_VIGNETTE).",
+          "on": false,
+          "environment": ["LEONIDA_VIPATCH_NO_VIGNETTE=1"]
+        }
+      ],
+      "settings": [
+        {
+          "key": "fpsCap",
+          "label": "Frame-rate cap",
+          "description": "LEONIDA_FPS_CAP: the frame-rate cap the game starts with. The F1 menu can still change it while playing.",
+          "choices": [
+            {"label": "Default (60)", "value": ""},
+            {"label": "30", "value": "30"},
+            {"label": "120", "value": "120"},
+            {"label": "Uncapped", "value": "0"}
+          ],
+          "variable": "LEONIDA_FPS_CAP"
+        },
+        {
+          "key": "aspect",
+          "label": "Window shape",
+          "description": "LEONIDA_ASPECT: the window's shape. The game still draws 16:9, shown with black bars.",
+          "choices": [
+            {"label": "Default (16:9)", "value": ""},
+            {"label": "21:9", "value": "21:9"},
+            {"label": "32:9", "value": "32:9"},
+            {"label": "The screen's", "value": "auto"}
+          ],
+          "variable": "LEONIDA_ASPECT"
+        }
+      ],
+      "precache": [
+        {
+          "label": "Translating shaders",
+          "args": ["shaders", "--jobs", "{jobs}", "{gameDir}"],
+          "parser": "victory-shaders"
+        },
+        {
+          "label": "Building pipelines",
+          "args": ["warm", "--used", "--jobs", "{jobs}"],
+          "parser": "victory-warm",
+          "needs": ["{cacheDir}/pipelines/known-pipelines.bin"],
+          "nothingNote": "Play once with Mandy to record pipelines; the next warm-up builds them."
+        }
+      ],
+      "precacheMethod": "Shaders + warm --used",
+      "precacheNote": "Translates every shader in the game, then builds the pipelines earlier runs drew with, so the title starts seconds after instead of minutes.",
+      "cacheDir": "{runnerDir}/cache",
+      "configFile": "{runnerDir}/data/leonida.toml",
+      "configPaths": [
+        {"key": "game_dir", "value": "{gameDir}"},
+        {"key": "cache_dir", "value": "{runnerDir}/cache", "create": true},
+        {"key": "data_dir", "value": "{runnerDir}/data", "create": true}
+      ],
+      "stop": "closeWindow",
+      "stopGraceMs": 10000,
+      "embed": "docked"
+    },
+    {
+      "id": "victory-lite",
+      "name": "VIctory-LITE",
+      "comments": [
+        "a low-VRAM card picks this one whatever its vendor: the other forks are full-size forks",
+        "its own README asks for 16 GB of RAM; a 16 GB PC reports about 15 to 16 GB of usable memory, so the bar is 14 GiB rather than a number only a 32 GB PC would meet",
+        "its own 4 GB launcher always starts a Series S; declared here so the console row and the run log say so",
+        "no 1280x720: its README calls that \"the 1280x720 display-mode trap\" (README.md:9)",
+        "the rest of what its README and Play-4GB-VRAM.cmd set, each a choice its sources read: compose.rs:90, sampler.rs:16, ambient.rs, gameinput.rs:152,165 and lifecycle.rs:182",
+        "its launcher's performance HUD (Play-4GB-VRAM.cmd:168) and its \"8gb\" profile (lines 5-12), which replaces five of the profile's values; an option's environment comes after the profile's",
+        "its base, cool_fox, ignores a close request: the window's own close command ends it",
+        "readmet3xt-lab/foxhound at v0.8.2: a fork of codec_d's cool_fox (whose GitHub repository is gone) with DLSS Super Resolution and Frame Generation through NVIDIA's Streamline, a native 1440p output and speed work of its own and of VIctory-NVIDIA, tested on one RTX 4070 SUPER 12 GB and 32 GB PC. It publishes tested Windows builds, so this pins the release asset and its SHA-256; the daily pin run moves it. On Windows 10 the fork needs Microsoft's Direct3D 12 runtime in a D3D12 folder beside victory.exe: `victory get-d3d12` fetches and signature-checks it. Its environment is the switch set its own launcher and play script test; the game's console reaches --console, and the 1440p output is the per-game choice. The programs are unsigned, which the card says. the decal heap's defragmentation and the heat-haze pass, left out",
+        "its launcher's Base (launcher/Launcher.cs:510-534)",
+        "submissions prepared while the one before is sent, the write watch asked beside the first steps, card steps' slots on the sender (v0.8.2, Launcher.cs:520-522; host.rs:3422, watch.rs:736, host.rs:3349)"
+      ],
+      "repo": "vix0e0e/VIctory-LITE",
+      "summary": "VIctory for 4 GB VRAM and 16 GB RAM PCs (GTX 16xx or later, RX 6000 or later, Arc): 1080p menus over a half-scale world.",
+      "badge": "Low VRAM · 4 GB card",
+      "licence": "GPL-3.0",
+      "note": "Plays your own dump; it never bundles, downloads or points at game files. The first setup is a long build, and its first start translates the game's shaders (minutes with a black screen) unless you warm up first. Needs a GPU with hardware mesh shaders and shader model 6.6 (GTX 16xx, RTX 20xx and later, RX 6000 and later, or Arc). Always runs the game as a Series S, as its own 4 GB launcher does. On Windows 10, put Microsoft's D3D12Core.dll (Agility SDK 1.620.2) in a D3D12 folder beside victory.exe first, as its README's troubleshooting table says; this launcher does not place it.",
+      "consoleOnly": "lockhart",
+      "windowsOnly": true,
+      "recommendWhy": "VIctory-LITE is tuned for a 4 GB VRAM, 16 GB RAM PC and needs hardware mesh shaders (GTX 16xx or later, RX 6000 or later, or Arc)",
+      "recommendMinRamGiB": 14,
+      "recommendMinVramGiB": 2,
+      "recommendMaxVramGiB": 6,
+      "recommendNeedsMeshShaders": true,
+      "install": "source",
+      "commit": "f702b8022a9f525787af5f804e97ec0b4cb2e5dd",
+      "tree": "9c5fa4aa2f5c9ef3510ef1fbe5cdc77918176d99",
+      "remotes": [
+        "https://github.com/vix0e0e/VIctory-LITE.git",
+        "https://git.gtahub.st/github/vix0e0e--VIctory-LITE.git"
+      ],
+      "toolchains": ["git", "msvc", "rust"],
+      "buildSteps": [
+        [
+          "cargo",
+          "build",
+          "--locked",
+          "--release",
+          "-p",
+          "victory",
+          "--features",
+          "diagnostics",
+          "--bins",
+          "--target",
+          "x86_64-pc-windows-msvc"
+        ]
+      ],
+      "artifacts": [{"from": "x86_64-pc-windows-msvc/release/victory.exe", "to": "victory.exe"}],
+      "buildNote": "VIctory-LITE is built from source on this PC: the first setup compiles it (a long build) and needs Git, Rust and the Visual Studio C++ build tools (installed if missing). Build and first-start times have not been measured yet.",
+      "executable": "victory.exe",
+      "runtimeFile": "D3D12/D3D12Core.dll",
+      "runtimeHint": "Put Microsoft's D3D12Core.dll (Agility SDK 1.620.2, from nuget.org) in the D3D12 folder named above, as its README's troubleshooting table says.",
+      "launchArgs": ["run", "{gameExe}", "--console", "series-s", "--execute"],
+      "environment": [
+        "VICTORY_CONFIG={runnerDir}/data/victory.toml",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data",
+        "VICTORY_GAME_DIR={gameDir}",
+        "VICTORY_DYNAMIC_SLOTS=524288",
+        "VICTORY_TEXTURE_STAGE_MB=256",
+        "VICTORY_CARD_BUFFERS_MB=512",
+        "VICTORY_WINDOW_IDLE_MS=2000",
+        "VICTORY_SEND_SPARE_MB=32",
+        "VICTORY_DISPLAY_MODE=1920x1080",
+        "VICTORY_RENDER_SCALE=0.5",
+        "VICTORY_OWN_UPSCALER=1",
+        "VICTORY_TEXTURE_MAX_DIM=512",
+        "VICTORY_TEXTURE_MAX_DIM_AUX=256",
+        "VICTORY_TEXTURE_DROP_MIPS=0",
+        "VICTORY_TEXTURE_PRESSURE_CAP=1",
+        "VICTORY_TEXTURE_ROOM_PERCENT=94",
+        "VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024",
+        "VICTORY_CARD_BUFFERS_MIN_KB=64",
+        "VICTORY_CARD_WINDOWS_MB=0",
+        "VICTORY_MEMORY_CARD_MB=0",
+        "VICTORY_WINDOW_KB=512",
+        "VICTORY_WINDOW_TAILS=1",
+        "VICTORY_POOL_BLOCK_MB=4",
+        "VICTORY_POOL_MAX_KB=512",
+        "VICTORY_TARGET_SWEEP=1",
+        "VICTORY_LIBRARY_IDLE_MS=120000",
+        "VICTORY_SNAPSHOT_POOL_MB=128",
+        "VICTORY_EXACT_TRIM=1",
+        "VICTORY_DSTORAGE_RAM_ACCOUNTING=1",
+        "VICTORY_SCRATCH_SPARE_MB=32",
+        "VICTORY_POOL_IDLE_BLOCKS=2",
+        "VICTORY_STAGING_SPARES=2",
+        "VICTORY_STAGING_PACK=1",
+        "VICTORY_TILE_IDLE_RELEASE=1",
+        "VICTORY_KEEP_FREED=0",
+        "VICTORY_BURY_LAG=8",
+        "VICTORY_RIPE_BLOCKS=0",
+        "VICTORY_TEXTURE_STAGE_MS=450",
+        "VICTORY_EARLY_TEXTURES_MS=100",
+        "VICTORY_MAP_THREADS=auto",
+        "VICTORY_UPLOAD_AHEAD=1",
+        "VICTORY_SHOW_AFTER=1",
+        "VICTORY_LEVELS_ON_DEMAND=0",
+        "VICTORY_TEXTURE_NO_WAIT=1",
+        "VICTORY_TEXTURE_BACK=1",
+        "VICTORY_NO_WATCHDOG=1",
+        "VICTORY_BVH_MISS=1",
+        "VICTORY_PIPELINE_WAIT_MS=5000",
+        "VICTORY_PIPELINE_WORKERS=10",
+        "VICTORY_PIPELINE_LOWEST=0",
+        "VICTORY_RELAY=2",
+        "VICTORY_CARD_STEPS=2",
+        "VICTORY_WIDE_BACK=1",
+        "VICTORY_CARD_REHASH_RUNS=1",
+        "VICTORY_JOIN_COPIES=1",
+        "VICTORY_JOIN_BARRIERS=1",
+        "VICTORY_INDIRECT_WINDOW=1",
+        "VICTORY_RELAY_COPY=1",
+        "VICTORY_INDIRECT_BATCH=2",
+        "VICTORY_CARD_AWAKE=1",
+        "VICTORY_MAX_ANISO=4",
+        "VICTORY_WC_NO_BACK=1",
+        "VICTORY_WC_NO_BACK_MIN_KB=1024",
+        "VICTORY_THIN=1",
+        "VICTORY_JOIN_PARTS=8",
+        "VICTORY_PORT_CONSTANTS=1",
+        "VICTORY_KBM_GTA=1",
+        "VICTORY_HELPER_PRIORITY=1",
+        "VICTORY_RAW_VIEW_CLAMP=1",
+        "VICTORY_VRAM_STATS=1",
+        "VICTORY_SKIP_PIPELINES=02384a60fda6f2d0,731a39171b568298,6b39336022e5e663,81dc252c4d183e30,ced45910ad577dcb,2cb480030989538a,207bf7d2f14a87e6,3cf39f4495b908d0,c7aef9c89f12051f,cb90a66c7fe122aa,96d1ef386a0ddcfb,ca2c77616107b128,822e62ded676ef45,c7213dc64c67638b,d28b4922384831fe,cd34b8dd52ee5c0c,9db486cee396e315,82a2ad6d07417d36,827b309e779552d7,90a0692af4320129,9ffcaff533995118,904e7a51e3fab26c,b8e420aac4197681,dd24ff46af3ae6ee,60b09004fef7f2f1,8f9eb68d0c6dd5cf,71ab19b0a4669299,d3022ba8427bc72c,77edaab306206e9a,4518151afe8c6c09,c968414adaaeb93d,e06a21f3cea46973,b5a672a450b321e2,f16876929fa64f9f,878933b499cfa14d,75bd00da58a1615c,023439f44041b689,aff8936db59182b7,a567b9ef845fb680,409e2cddc90b6d0d,952fd529dd779b27,1a77e876755eff12,64fe9fa3cb71d57f,ce33eeaaf36bce05,cfd83392ec9ae408,3592426e3e9142d8,4a1a6cda9de2974b,14264103296aa43a",
+        "VICTORY_AMBIENT=1.0",
+        "VICTORY_AMBIENT_FLOOR=0.05",
+        "VICTORY_AMBIENT_ONCE=1",
+        "VICTORY_AMBIENT_SHADE=0.5,0.5",
+        "VICTORY_AMBIENT_AIR=2.0",
+        "VICTORY_AMBIENT_MOST=3",
+        "VICTORY_AMBIENT_SPECULAR=1.0",
+        "VICTORY_SHADOW_LIFT=0.8",
+        "VICTORY_SHARPEN=0.55",
+        "VICTORY_LOG=warn"
+      ],
+      "options": [
+        {
+          "key": "panel",
+          "label": "Performance HUD (F3)",
+          "description": "Frame rate, frame times and memory over the picture (VICTORY_PANEL=1), on as its own launcher starts it; F3 hides and shows it in the game.",
+          "on": true,
+          "environment": ["VICTORY_PANEL=1"]
+        },
+        {
+          "key": "ram8gb",
+          "label": "8 GB RAM profile",
+          "description": "Its launcher's ultra-low memory profile for 8 GB PCs (Play-4GB-VRAM.cmd 8gb): fewer slots and smaller staging and card buffers. Also needs a 32 to 40 GB page file on an SSD.",
+          "on": false,
+          "environment": [
+            "VICTORY_DYNAMIC_SLOTS=262144",
+            "VICTORY_TEXTURE_STAGE_MB=64",
+            "VICTORY_CARD_BUFFERS_MB=128",
+            "VICTORY_WINDOW_IDLE_MS=1500",
+            "VICTORY_SEND_SPARE_MB=16"
+          ]
+        }
+      ],
+      "settings": [
+        {
+          "key": "renderScale",
+          "label": "Render scale",
+          "description": "VICTORY_RENDER_SCALE: how much of the picture the 3D world is drawn at (0.2 to 1.0); menus and loading screens stay at the display size. Sharper and slower as it grows.",
+          "choices": [
+            {"label": "Default (0.5)", "value": ""},
+            {"label": "0.4", "value": "0.4"},
+            {"label": "0.75", "value": "0.75"},
+            {"label": "1.0 (full)", "value": "1.0"}
+          ],
+          "variable": "VICTORY_RENDER_SCALE"
+        },
+        {
+          "key": "displayMode",
+          "label": "Display size",
+          "description": "VICTORY_DISPLAY_MODE: the screen size the game reports to the title. 1920x1080 keeps its menus and HUD at 1080p while the world draws at the render scale.",
+          "choices": [
+            {"label": "Default (1920x1080)", "value": ""},
+            {"label": "2560x1440", "value": "2560x1440"},
+            {"label": "3840x2160", "value": "3840x2160"}
+          ],
+          "variable": "VICTORY_DISPLAY_MODE"
+        },
+        {
+          "key": "textureMaxDim",
+          "label": "World texture cap",
+          "description": "VICTORY_TEXTURE_MAX_DIM: the largest edge a BC world texture keeps, in pixels; 512 is its 4 GB default. Off loads them full size.",
+          "choices": [
+            {"label": "Default (512)", "value": ""},
+            {"label": "256", "value": "256"},
+            {"label": "1024", "value": "1024"},
+            {"label": "Off", "value": "0"}
+          ],
+          "variable": "VICTORY_TEXTURE_MAX_DIM"
+        },
+        {
+          "key": "texturePressure",
+          "label": "VRAM pressure cap",
+          "description": "VICTORY_TEXTURE_PRESSURE_CAP: at 90% of VRAM the world texture cap halves for a moment instead of a scene stall. On by default.",
+          "choices": [{"label": "Default (on)", "value": ""}, {"label": "Off", "value": "0"}],
+          "variable": "VICTORY_TEXTURE_PRESSURE_CAP"
+        },
+        {
+          "key": "sharpen",
+          "label": "Sharpening",
+          "description": "VICTORY_SHARPEN: contrast-adaptive sharpening on the 3D scene only; menus stay untouched.",
+          "choices": [
+            {"label": "Default (0.55)", "value": ""},
+            {"label": "Off", "value": "0"},
+            {"label": "Light (0.3)", "value": "0.3"},
+            {"label": "Strong (0.8)", "value": "0.8"}
+          ],
+          "variable": "VICTORY_SHARPEN"
+        },
+        {
+          "key": "aniso",
+          "label": "Texture filtering",
+          "description": "VICTORY_MAX_ANISO: the most anisotropic filtering the title's samplers get. 4 is its 4 GB default; 16 is sharper at an angle and a little slower.",
+          "choices": [
+            {"label": "Default (4x)", "value": ""},
+            {"label": "8x", "value": "8"},
+            {"label": "16x", "value": "16"}
+          ],
+          "variable": "VICTORY_MAX_ANISO"
+        },
+        {
+          "key": "ambient",
+          "label": "Dark areas",
+          "description": "VICTORY_AMBIENT: the share of the indirect-light estimate that stands in for ray tracing. Higher lifts dark rooms, and nights with them.",
+          "choices": [
+            {"label": "Default (1.0)", "value": ""},
+            {"label": "Darker (0.7)", "value": "0.7"},
+            {"label": "Brighter (1.3)", "value": "1.3"}
+          ],
+          "variable": "VICTORY_AMBIENT"
+        },
+        {
+          "key": "mouseSens",
+          "label": "Mouse sensitivity",
+          "description": "VICTORY_MOUSE_SENS: how far the camera turns for a mouse movement, with its keyboard and mouse controls.",
+          "choices": [
+            {"label": "Default (1.0)", "value": ""},
+            {"label": "0.5", "value": "0.5"},
+            {"label": "1.5", "value": "1.5"},
+            {"label": "2.0", "value": "2.0"}
+          ],
+          "variable": "VICTORY_MOUSE_SENS"
+        },
+        {
+          "key": "invertY",
+          "label": "Invert mouse Y",
+          "description": "VICTORY_MOUSE_INVERT_Y: moving the mouse forward looks down, with its keyboard and mouse controls.",
+          "choices": [{"label": "Default (off)", "value": ""}, {"label": "On", "value": "1"}],
+          "variable": "VICTORY_MOUSE_INVERT_Y"
+        },
+        {
+          "key": "windowMax",
+          "label": "Window size limit",
+          "description": "VICTORY_WINDOW_MAX: the largest size the game's window opens at; the picture keeps the size the title renders at.",
+          "choices": [
+            {"label": "Default (fits the screen)", "value": ""},
+            {"label": "1280x720", "value": "1280x720"},
+            {"label": "1920x1080", "value": "1920x1080"},
+            {"label": "2560x1440", "value": "2560x1440"}
+          ],
+          "variable": "VICTORY_WINDOW_MAX"
+        }
+      ],
+      "precache": [
+        {
+          "label": "Translating shaders",
+          "args": ["shaders", "--jobs", "{jobs}", "{gameDir}"],
+          "parser": "victory-shaders"
+        }
+      ],
+      "precacheMethod": "victory.exe shaders",
+      "precacheNote": "Translates every shader in the game; its first start otherwise does that while a black screen plays. Its own README recommends this once.",
+      "cacheDir": "{runnerDir}/cache",
+      "configFile": "{runnerDir}/data/victory.toml",
+      "configPaths": [
+        {"key": "game_dir", "value": "{gameDir}"},
+        {"key": "cache_dir", "value": "{runnerDir}/cache", "create": true},
+        {"key": "data_dir", "value": "{runnerDir}/data", "create": true}
+      ],
+      "stop": "sysCommandClose",
+      "embed": "docked"
+    },
+    {
+      "id": "foxhound",
+      "name": "Foxhound",
+      "comments": [
+        "the rest of its launcher's Settings.Options (Launcher.cs:449-505) and what they set (Environment_, Launcher.cs:574-650). Its own Display default is fullscreen; here the window is docked, so the default leaves the title's window as it made it (lifecycle.rs:262-284).",
+        "a choice replaces the variable, so it repeats the profile's two programs (Launcher.cs:603 appends)",
+        "its base, cool_fox, ignores a close request: the window's own close command ends it",
+        "The Whiplash team's two VIctory forks (GPL-3.0-or-later): Whiplash-AMD (victory.exe) and Whiplash-NVIDIA (whiplash-nvidia.exe, by way of VIctory-NVIDIA), audited 2026-11-30 (CAPA-110). They have no Git home: the team hands out one zip, so each tree is mirrored as a source archive on files.zortos.me (scripts/whiplash_mirror.py), pinned by its SHA-256 and built here with cargo in the archive's root, never from a prebuilt program. Their PowerShell launcher is not used: its firewall rules duplicate what the runtime's HLE already does (off-machine connections, DNS and proxies refused in victory-hle's net.rs), and what it sets for a run is set below. scripts/pin_runners.py moves both pins along the mirror's index.json.",
+        "its launcher's Preload shaders, as it runs them: shaders over the game, then warm --used"
+      ],
+      "repo": "readmet3xt-lab/foxhound",
+      "summary": "VIctory fork (from cool_fox) tuned for NVIDIA RTX: DLSS, frame generation and a 1440p output.",
+      "badge": "NVIDIA RTX · DLSS",
+      "licence": "GPL-3.0",
+      "note": "Plays your own dump of the Xbox Series package (1.0.2.1); it never bundles, downloads or points at game files, and nothing goes online. Reports the game's licence as active; ray tracing is off (an estimate stands in). The programs are unsigned, so SmartScreen warns once; official downloads are this repository's releases only. DLSS and Frame Generation need NVIDIA's Streamline SDK, which is not shipped: unpack it so that runners\\foxhound\\streamline\\bin\\x64\\sl.interposer.dll exists. On Windows 10 run victory.exe get-d3d12 once first (the card says how). The first start translates the game's shaders (minutes) unless you warm up first. Needs an RTX 20xx or later (mesh shaders and shader model 6.6) and 32 GB of RAM; the 1440p output and DLSS need the unchanged retail executable.",
+      "windowsOnly": true,
+      "recommendFor": "nvidia",
+      "recommendWhy": "Foxhound is tuned on an NVIDIA RTX 4070 SUPER with DLSS and needs an RTX 20xx or later for mesh shaders",
+      "recommendMinRamGiB": 30,
+      "recommendMinVramGiB": 8,
+      "recommendNeedsMeshShaders": true,
+      "install": "release",
+      "releaseTag": "v0.8.2",
+      "assetName": "foxhound-windows-x64.zip",
+      "assetSha256": "cef02b7ced6347a59dde0e3088c14bb6e6255034d0451a3121804261908b72ee",
+      "executable": "victory.exe",
+      "runtimeFile": "D3D12/D3D12Core.dll",
+      "runtimeHint": "On Windows 10, run victory.exe get-d3d12 once from the install folder (it fetches Microsoft's runtime from nuget.org and keeps it only when Microsoft signed it), or copy the D3D12 folder from a PC that has one.",
+      "launchArgs": ["run", "{gameExe}", "--execute", "--console", "{console}"],
+      "environment": [
+        "VICTORY_GAME_DIR={gameDir}",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data",
+        "VICTORY_STREAMLINE_DIR={runnerDir}/streamline/bin/x64",
+        "VICTORY_DLSS_MODE=quality",
+        "VICTORY_LOG=warn",
+        "VICTORY_HOST_WAVE=32",
+        "VICTORY_PIPELINE_BOOK=1",
+        "VICTORY_THIN=1",
+        "VICTORY_JOIN_PARTS=8",
+        "VICTORY_RELAY=2",
+        "VICTORY_RELAY_COPY=1",
+        "VICTORY_WIDE_BACK=1",
+        "VICTORY_CARD_REHASH_RUNS=1",
+        "VICTORY_JOIN_COPIES=1",
+        "VICTORY_CARD_STEPS=2",
+        "VICTORY_CARD_AWAKE=1",
+        "VICTORY_CARD_BUFFERS_MIN_KB=64",
+        "VICTORY_INDIRECT_WINDOW=1",
+        "VICTORY_INDIRECT_BATCH=2",
+        "VICTORY_UPLOAD_AHEAD=1",
+        "VICTORY_SHOW_AFTER=1",
+        "VICTORY_MAP_THREADS=1",
+        "VICTORY_WC_NO_BACK=1",
+        "VICTORY_WC_NO_BACK_MIN_KB=1024",
+        "VICTORY_SOFT_VIEWS=copies",
+        "VICTORY_TEXTURE_POOL=1",
+        "VICTORY_RIPE_BLOCKS=0",
+        "VICTORY_TEXTURE_NO_WAIT=1",
+        "VICTORY_TEXTURE_CATCHUP=0",
+        "VICTORY_TEXTURE_STAGE_MS=16",
+        "VICTORY_LEVELS_ON_DEMAND=0",
+        "VICTORY_PRELUDE_UPLOADS=1",
+        "VICTORY_SHOW_NEW_LATER=1",
+        "VICTORY_POOL_SMALL=0",
+        "VICTORY_TABLED_REREAD=1",
+        "VICTORY_QUEUE_HOST_TEXTURES=0",
+        "VICTORY_TEXSPK_PASS_MS=8",
+        "VICTORY_PASSES_HOT=1",
+        "VICTORY_SUBMIT_SPLIT=1",
+        "VICTORY_ASK_FIRST=1",
+        "VICTORY_OFF_LINE=1",
+        "VICTORY_FAULT_UNLOCKED=1",
+        "VICTORY_STORE_BESIDE=1",
+        "VICTORY_GUARD_HOT=50",
+        "VICTORY_HEAP_SYNC_FIRST=1",
+        "VICTORY_SYNC_IN_PLACE=1",
+        "VICTORY_SPANS_QUICK=1",
+        "VICTORY_SYNC_FINE=1",
+        "VICTORY_HEAP_SYNC_AT_SUBMIT=1",
+        "VICTORY_HELPER_PRIORITY=1",
+        "VICTORY_AMBIENT=0.8",
+        "VICTORY_AMBIENT_AIR=1.5",
+        "VICTORY_AMBIENT_SPECULAR=1",
+        "VICTORY_EARLY_DEPTH=1",
+        "VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298"
+      ],
+      "clearEnvironment": ["VICTORY_CONFIG", "VICTORY_KEYS", "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR"],
+      "options": [
+        {
+          "key": "dlss",
+          "label": "DLSS",
+          "description": "DLSS Super Resolution in place of the title's upscaling, through NVIDIA's Streamline: needs the SDK folder the card describes, and an RTX card.",
+          "on": true,
+          "environment": ["VICTORY_DLSS=1"]
+        }
+      ],
+      "settings": [
+        {
+          "key": "native1440",
+          "label": "1440p output",
+          "description": "VICTORY_NATIVE_1440P: presents at 2560x1440 instead of the Series X's 4K, lighter on the card. Series X profile only; it stops a Series S run. Needs the unchanged retail executable.",
+          "choices": [
+            {"label": "Default (the title's own output)", "value": ""},
+            {"label": "2560x1440 (Series X)", "value": "1"}
+          ],
+          "variable": "VICTORY_NATIVE_1440P"
+        },
+        {
+          "key": "dlssMode",
+          "label": "DLSS mode",
+          "description": "VICTORY_DLSS_MODE: the scene size DLSS renders at. Quality is the tested one; a smaller scene is faster and softer. Needs DLSS on.",
+          "choices": [
+            {"label": "Default (Quality)", "value": ""},
+            {"label": "DLAA (scene at full size)", "value": "dlaa"},
+            {"label": "Balanced (scene at 58%)", "value": "balanced"},
+            {"label": "Performance (scene at 50%)", "value": "performance"},
+            {"label": "Ultra Performance (scene at 33%)", "value": "ultraperformance"}
+          ],
+          "variable": "VICTORY_DLSS_MODE"
+        },
+        {
+          "key": "framegen",
+          "label": "Frame Generation",
+          "description": "VICTORY_FRAMEGEN: frames between the title's made by the card (RTX 40 or later, needs DLSS on and hardware GPU scheduling). Smoother, not more responsive.",
+          "choices": [{"label": "Default (off)", "value": ""}, {"label": "On", "value": "1"}],
+          "variable": "VICTORY_FRAMEGEN"
+        },
+        {
+          "key": "fps",
+          "label": "Frame rate",
+          "description": "VICTORY_FRAME_INTERVAL_MS: the interval frames begin at, whatever the title asks (its own is 30). 30 is the stable choice.",
+          "choices": [
+            {"label": "Default (the title's 30)", "value": ""},
+            {"label": "40", "value": "25"},
+            {"label": "60", "value": "16.667"}
+          ],
+          "variable": "VICTORY_FRAME_INTERVAL_MS"
+        },
+        {
+          "key": "vram",
+          "label": "VRAM limit",
+          "description": "VICTORY_VRAM_BUDGET_MB: the most video memory the layer plans with; Auto is what Windows reports for the card.",
+          "choices": [
+            {"label": "Auto", "value": ""},
+            {"label": "6 GB", "value": "6144"},
+            {"label": "8 GB", "value": "8192"},
+            {"label": "10 GB", "value": "10240"},
+            {"label": "12 GB", "value": "12288"},
+            {"label": "16 GB", "value": "16384"},
+            {"label": "20 GB", "value": "20480"},
+            {"label": "24 GB", "value": "24576"}
+          ],
+          "variable": "VICTORY_VRAM_BUDGET_MB"
+        },
+        {
+          "key": "textures",
+          "label": "Texture loading",
+          "description": "VICTORY_LEVELS_ON_DEMAND: detail levels fetched as they are shown, for a card short of memory; the default loads every level (sharp).",
+          "choices": [{"label": "Default (all detail)", "value": ""}, {"label": "On demand (less VRAM)", "value": "1"}],
+          "variable": "VICTORY_LEVELS_ON_DEMAND"
+        },
+        {
+          "key": "display",
+          "label": "Display",
+          "description": "VICTORY_DISPLAY: how the game's window is shown. Full screen fills the monitor without a frame; borderless keeps the picture's size. Exclusive full screen is not available.",
+          "choices": [
+            {"label": "Default (the title's window)", "value": ""},
+            {"label": "Full screen (borderless)", "value": "fullscreen"},
+            {"label": "Borderless window", "value": "borderless"}
+          ],
+          "variable": "VICTORY_DISPLAY"
+        },
+        {
+          "key": "ambient",
+          "label": "Dark areas",
+          "description": "VICTORY_AMBIENT: ray tracing is off, so an estimate stands in for indirect light. A higher share lifts dark rooms and shadows.",
+          "choices": [
+            {"label": "Default (0.8, as tested)", "value": ""},
+            {"label": "Darker (0.6)", "value": "0.6"},
+            {"label": "Brighter (1.0)", "value": "1.0"},
+            {"label": "Bright (1.3)", "value": "1.3"},
+            {"label": "Brightest (1.6)", "value": "1.6"}
+          ],
+          "variable": "VICTORY_AMBIENT"
+        },
+        {
+          "key": "water",
+          "label": "Water",
+          "description": "VICTORY_LEAVE_OUT: leaves out the two water-light programs that show black patches on NVIDIA. No patches, darker and bluer water, about 15 ms less a frame in water scenes.",
+          "choices": [
+            {"label": "Default (with its light)", "value": ""},
+            {"label": "No dark patches", "value": "02384a60fda6f2d0,731a39171b568298,5dc3b25986622949,6f225b641c5b0708"}
+          ],
+          "variable": "VICTORY_LEAVE_OUT"
+        },
+        {
+          "key": "multiFrameGen",
+          "label": "Multi Frame Generation",
+          "description": "VICTORY_FRAMEGEN_FRAMES: frames shown for each one the title makes, with Frame Generation on. RTX 50 only, and untested by its author.",
+          "choices": [
+            {"label": "Default (2x)", "value": ""},
+            {"label": "3x", "value": "3"},
+            {"label": "4x", "value": "4"}
+          ],
+          "variable": "VICTORY_FRAMEGEN_FRAMES"
+        },
+        {
+          "key": "scene1080",
+          "label": "1080p scene",
+          "description": "VICTORY_RENDER_1080P: draws the scene at 1080p and presents it at 2560x1440. Series X profile only; it stops a Series S run. DLSS sets the scene's size while it is on.",
+          "choices": [{"label": "Default (off)", "value": ""}, {"label": "1080p scene, 1440p output", "value": "1"}],
+          "variable": "VICTORY_RENDER_1080P"
+        },
+        {
+          "key": "adapter",
+          "label": "Graphics card",
+          "description": "VICTORY_ADAPTER: on a PC with two graphics cards, the one to run on, by part of its name. Default is the card with the most memory of its own, which a name that matches no card also gets.",
+          "choices": [
+            {"label": "Default (most VRAM)", "value": ""},
+            {"label": "NVIDIA", "value": "NVIDIA"},
+            {"label": "AMD", "value": "AMD"},
+            {"label": "Intel", "value": "Intel"}
+          ],
+          "variable": "VICTORY_ADAPTER"
+        },
+        {
+          "key": "tearing",
+          "label": "Tearing",
+          "description": "VICTORY_TEARING: off waits for the screen's refresh before a frame is shown, with no tearing and a little more delay.",
+          "choices": [{"label": "Default (allowed)", "value": ""}, {"label": "Off (wait for refresh)", "value": "0"}],
+          "variable": "VICTORY_TEARING"
+        }
+      ],
+      "precache": [
+        {
+          "label": "Translating shaders",
+          "args": ["shaders", "--jobs", "{jobs}", "{gameDir}"],
+          "parser": "coolfox-shaders"
+        },
+        {
+          "label": "Building pipelines",
+          "args": ["warm", "--used", "--jobs", "{jobs}"],
+          "parser": "victory-warm",
+          "needs": ["{cacheDir}/pipelines/known-pipelines.bin"],
+          "nothingNote": "Play once with Foxhound to record pipelines; the next warm-up builds them."
+        }
+      ],
+      "precacheMethod": "Shaders + warm --used",
+      "precacheNote": "Translates every shader in the game, then builds the pipelines earlier runs drew with, so the title starts seconds after instead of minutes.",
+      "cacheDir": "{runnerDir}/cache",
+      "stop": "sysCommandClose",
+      "embed": "docked"
+    },
+    {
+      "id": "whiplash-amd",
+      "name": "Whiplash (AMD)",
+      "comments": [
+        "its launcher's Team default preset (lib/Core.ps1, Get-TeamSwitches), less the ambient light, which is a switch here, and the log at warn, as its launcher keeps it while run logs are off",
+        "its launcher starts the runtime with no VICTORY_* variable but its own: none that a switch here leaves unset may come from the launcher's environment",
+        "its launcher hands the game only its own set; VICTORY_FSR_4K would even abort runs",
+        "its launcher's Resolution list is these two variables together (lib/Core.ps1, Get-WhiplashResolutions)",
+        "whiplash-nvidia.exe play is VIctory-NVIDIA's: it clears every VICTORY_* variable but its paths and log (play.rs, KEPT) and starts from its own switch set, and its F1 menu saves choices to victory-settings.txt in VICTORY_HOME. Its DLSS, frame generation, console and resolution are read from that file over its flags, so they stay in the F1 menu (only --series-s, for a game set to Series S, is passed until the menu saves a console). Every other switch it offers is set with --set, which wins over the file: the toggles and choices below are its F1 menu's Graphics, Lighting, Overlay and Input rows (host/menu.rs), with its defaults; its Advanced rows are left to the F1 menu."
+      ],
+      "author": "the Whiplash team",
+      "summary": "The Whiplash team's VIctory fork for Radeon GPUs, built from its mirrored source.",
+      "badge": "AMD Radeon",
+      "licence": "GPL-3.0-or-later",
+      "note": "Built on this PC from the team's own source, mirrored on files.zortos.me and checked against its SHA-256 before anything is built; no prebuilt program is ever downloaded. It reports the game's licence as active and keeps the game offline by itself. Its own launcher's firewall rules are not added: they need administrator approval, and the runtime already refuses every off-machine connection.",
+      "windowsOnly": true,
+      "recommendFor": "amd",
+      "recommendWhy": "Whiplash (AMD) is the Whiplash team's fork for Radeon GPUs",
+      "install": "source",
+      "releaseTag": "2026.11.30",
+      "assetName": "whiplash-amd-source.zip",
+      "assetSha256": "fd915f09763d0aae072e6ca3af4490d22b74abf20e59ddecf21eac5c24588b15",
+      "assetUrl": "https://files.zortos.me/whiplash/{tag}/whiplash-amd-source.zip",
+      "toolchains": ["msvc", "rust"],
+      "buildSteps": [
+        ["cargo", "build", "--locked", "--release", "-p", "victory", "--bins", "--target", "x86_64-pc-windows-msvc"]
+      ],
+      "artifacts": [{"from": "x86_64-pc-windows-msvc/release/victory.exe", "to": "victory.exe"}],
+      "buildNote": "Whiplash (AMD) is built from source on this PC. It needs Rust and the Visual Studio C++ build tools (installed if missing), and cargo fetches its crates during the build; build times have not been measured yet.",
+      "executable": "victory.exe",
+      "runtimeFile": "D3D12/D3D12Core.dll",
+      "runtimeHint": "The launcher fetches Microsoft's D3D12 Agility SDK into the D3D12 folder named above on Windows 10. If that fails, put Microsoft's D3D12Core.dll there by hand.",
+      "runtimeFetchFromNuget": true,
+      "launchArgs": ["run", "{gameExe}", "--console", "{console}", "--execute"],
+      "environment": [
+        "VICTORY_GAME_DIR={gameExeDir}",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data",
+        "VICTORY_LOG=warn",
+        "VICTORY_TEXTURE_NO_WAIT=1",
+        "VICTORY_RELAY=2",
+        "VICTORY_WIDE_BACK=1",
+        "VICTORY_CARD_REHASH_RUNS=1",
+        "VICTORY_JOIN_COPIES=1",
+        "VICTORY_INDIRECT_WINDOW=1",
+        "VICTORY_RELAY_COPY=1",
+        "VICTORY_CARD_STEPS=2",
+        "VICTORY_INDIRECT_BATCH=2",
+        "VICTORY_MAP_THREADS=1",
+        "VICTORY_TITLE_PRIORITIES=0",
+        "VICTORY_CARD_AWAKE=1",
+        "VICTORY_SHOW_AFTER=1",
+        "VICTORY_THIN=1",
+        "VICTORY_JOIN_PARTS=8",
+        "VICTORY_UPLOAD_AHEAD=1"
+      ],
+      "clearEnvironment": [
+        "VICTORY_CONFIG",
+        "VICTORY_KEYS",
+        "VICTORY_BVH_BUILDER",
+        "VICTORY_AMBIENT",
+        "VICTORY_PIPELINE_BOOK",
+        "VICTORY_UNDER_WIDE",
+        "VICTORY_LAND_ECHO",
+        "VICTORY_OUTPUT",
+        "VICTORY_RENDER_SCALE",
+        "VICTORY_FSR_4K",
+        "VICTORY_FIDELITYFX_DIR",
+        "VICTORY_FFX_SCALE",
+        "VICTORY_DISPLAY_MODE",
+        "VICTORY_LEVELS_ON_DEMAND"
+      ],
+      "options": [
+        {
+          "key": "rayTracing",
+          "label": "Ray tracing",
+          "description": "Builds the game's ray-tracing structures on the GPU (VICTORY_BVH_BUILDER=1). On in Whiplash's Team default; off is faster.",
+          "on": true,
+          "environment": ["VICTORY_BVH_BUILDER=1"]
+        },
+        {
+          "key": "ambient",
+          "label": "Ambient light estimate",
+          "description": "The team's stand-in for light the title traces rays for (VICTORY_AMBIENT=0.8). Off, rooms with no lamp go dark.",
+          "on": true,
+          "environment": ["VICTORY_AMBIENT=0.8"]
+        },
+        {
+          "key": "safeMode",
+          "label": "Team safe mode",
+          "description": "Whiplash's safe preset: without the newer, faster submission paths (thin lists, joined parts, uploads ahead). Try it if a scene breaks.",
+          "on": false,
+          "environment": [
+            "VICTORY_UNDER_WIDE=0",
+            "VICTORY_LAND_ECHO=0",
+            "VICTORY_THIN=0",
+            "VICTORY_JOIN_PARTS=1",
+            "VICTORY_UPLOAD_AHEAD=0"
+          ]
+        },
+        {
+          "key": "recordPipelines",
+          "label": "Record pipelines",
+          "description": "Writes down every pipeline the game makes (VICTORY_PIPELINE_BOOK=1), so a warm-up can build them before the next start.",
+          "on": false,
+          "environment": ["VICTORY_PIPELINE_BOOK=1"]
+        }
+      ],
+      "settings": [
+        {
+          "key": "output",
+          "label": "Output size",
+          "description": "VICTORY_OUTPUT: the picture the title renders to. Unset it is the Series X's 4K, drawn at two thirds of it.",
+          "choices": [
+            {"label": "Default (4K)", "value": ""},
+            {"label": "720p", "value": "1280x720"},
+            {"label": "1080p", "value": "1920x1080"},
+            {"label": "1440p", "value": "2560x1440"}
+          ],
+          "variable": "VICTORY_OUTPUT"
+        },
+        {
+          "key": "renderScale",
+          "label": "Render scale",
+          "description": "VICTORY_RENDER_SCALE: how much of the output the world is drawn at. Native draws every pixel: sharper and slower.",
+          "choices": [{"label": "Default (two thirds)", "value": ""}, {"label": "Native", "value": "1.0"}],
+          "variable": "VICTORY_RENDER_SCALE"
+        },
+        {
+          "key": "log",
+          "label": "Log detail",
+          "description": "VICTORY_LOG: warnings only, or info, which adds the frame rate and loading lines to the run log.",
+          "choices": [{"label": "Default (warnings)", "value": ""}, {"label": "Info", "value": "info"}],
+          "variable": "VICTORY_LOG"
+        }
+      ],
+      "precache": [
+        {"label": "Translating shaders", "args": ["shaders", "{gameDir}"], "parser": "victory-shaders"},
+        {
+          "label": "Building pipelines",
+          "args": ["warm", "--used"],
+          "parser": "victory-warm",
+          "needs": ["{cacheDir}/pipelines/known-pipelines.bin"],
+          "nothingNote": "Play once with Whiplash (AMD) with pipelines recorded, then warm up."
+        }
+      ],
+      "precacheMethod": "Shaders + warm --used",
+      "precacheNote": "Translates every shader in the game, then builds the pipelines earlier runs recorded (turn on Record pipelines and play once first).",
+      "cacheDir": "{runnerDir}/cache",
+      "stop": "sysCommandClose",
+      "embed": "docked"
+    },
+    {
+      "id": "whiplash-nvidia",
+      "name": "Whiplash (NVIDIA)",
+      "comments": [
+        "VICTORY_HOME puts its F1 menu's file, its logs and the nvidia-sdk folder in the runner's own folder",
+        "a non-empty WHIPLASH_X is copied over VICTORY_X at its start (main.rs), so a global one would win over these paths",
+        "only the side away from Whiplash's default passes a --set: the F1 menu saves only rows changed in a run, so a --set passed at every start would undo such a change at the next one"
+      ],
+      "author": "the Whiplash team",
+      "summary": "The Whiplash team's VIctory-NVIDIA fork for GeForce GPUs, with an F1 settings menu, built from its mirrored source.",
+      "badge": "NVIDIA GeForce",
+      "licence": "GPL-3.0-or-later",
+      "note": "Built on this PC from the team's own source, mirrored on files.zortos.me and checked against its SHA-256 before anything is built; no prebuilt program is ever downloaded. DLSS, frame generation, console and the Series S resolution are chosen in its F1 menu in the game (Series X always renders at 3840x2160 in this build); DLSS needs NVIDIA's Streamline files in the nvidia-sdk folder of this runner's folder, which it never downloads. It reports the game's licence as active and keeps the game offline by itself, so its own launcher's firewall rules are not added.",
+      "windowsOnly": true,
+      "recommendFor": "nvidia",
+      "recommendWhy": "Whiplash (NVIDIA) is the Whiplash team's fork for GeForce GPUs",
+      "install": "source",
+      "releaseTag": "2026.11.30",
+      "assetName": "whiplash-nvidia-source.zip",
+      "assetSha256": "7e73b51eee094225e1a9fd2a3acf89557b5bbc3dba7c24e4abd5b880662f36bf",
+      "assetUrl": "https://files.zortos.me/whiplash/{tag}/whiplash-nvidia-source.zip",
+      "toolchains": ["msvc", "rust"],
+      "buildSteps": [
+        ["cargo", "build", "--locked", "--release", "-p", "victory", "--bins", "--target", "x86_64-pc-windows-msvc"]
+      ],
+      "artifacts": [{"from": "x86_64-pc-windows-msvc/release/whiplash-nvidia.exe", "to": "whiplash-nvidia.exe"}],
+      "buildNote": "Whiplash (NVIDIA) is built from source on this PC. It needs Rust and the Visual Studio C++ build tools (installed if missing), and cargo fetches its crates during the build; build times have not been measured yet.",
+      "executable": "whiplash-nvidia.exe",
+      "runtimeFile": "D3D12/D3D12Core.dll",
+      "runtimeHint": "The launcher fetches Microsoft's D3D12 Agility SDK into the D3D12 folder named above on Windows 10. If that fails, put Microsoft's D3D12Core.dll there by hand.",
+      "runtimeFetchFromNuget": true,
+      "launchArgs": ["play", "{gameExe}", "{seriesS}"],
+      "environment": [
+        "VICTORY_HOME={runnerDir}",
+        "VICTORY_GAME_DIR={gameExeDir}",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data",
+        "VICTORY_LOG=warn"
+      ],
+      "clearEnvironment": [
+        "VICTORY_CONFIG",
+        "VICTORY_KEYS",
+        "VICTORY_PRELOAD",
+        "WHIPLASH_PRELOAD",
+        "WHIPLASH_HOME",
+        "WHIPLASH_CONFIG",
+        "WHIPLASH_GAME_DIR",
+        "WHIPLASH_CACHE_DIR",
+        "WHIPLASH_DATA_DIR",
+        "WHIPLASH_LOG",
+        "WHIPLASH_STREAMLINE_DIR",
+        "WHIPLASH_FIDELITYFX_DIR"
+      ],
+      "options": [
+        {
+          "key": "fullscreen",
+          "label": "Borderless fullscreen",
+          "description": "A borderless window that covers the display (VICTORY_FULLSCREEN). Off in Whiplash. At Whiplash's default, its F1 menu's choice applies.",
+          "on": false,
+          "arguments": ["--set", "VICTORY_FULLSCREEN=1"]
+        },
+        {
+          "key": "bvh",
+          "label": "Full ray-tracing BVH",
+          "description": "Builds the game's whole ray-tracing structure (VICTORY_BVH_BUILDER). Experimental: a few frames a second for now. At Whiplash's default, its F1 menu's choice applies.",
+          "on": false,
+          "arguments": ["--set", "VICTORY_BVH_BUILDER=1"]
+        },
+        {
+          "key": "reflections",
+          "label": "Reflection fallback",
+          "description": "Approximate specular reflections where the title would trace rays (VICTORY_AMBIENT_SPECULAR). At Whiplash's default, its F1 menu's choice applies.",
+          "on": true,
+          "offArguments": ["--set", "VICTORY_AMBIENT_SPECULAR="]
+        },
+        {
+          "key": "water",
+          "label": "Water lighting",
+          "description": "The water's own tiled lighting passes (VICTORY_WATER_LIGHT). Off leaves them out. At Whiplash's default, its F1 menu's choice applies.",
+          "on": true,
+          "offArguments": ["--set", "VICTORY_WATER_LIGHT=0"]
+        },
+        {
+          "key": "skipHaze",
+          "label": "Skip heat haze and decal defrag",
+          "description": "Leaves out two effects that are expensive for now (VICTORY_LEAVE_OUT). On in Whiplash: faster. At Whiplash's default, its F1 menu's choice applies.",
+          "on": true,
+          "offArguments": ["--set", "VICTORY_LEAVE_OUT="]
+        },
+        {
+          "key": "fpsCounter",
+          "label": "FPS counter",
+          "description": "The frame rate in the top-left corner (VICTORY_FPS_LINE). At Whiplash's default, its F1 menu's choice applies.",
+          "on": true,
+          "offArguments": ["--set", "VICTORY_FPS_LINE=0"]
+        },
+        {
+          "key": "mouseCapture",
+          "label": "Lock cursor to window",
+          "description": "Confines the mouse cursor to the game window (VICTORY_MOUSE_CAPTURE). At Whiplash's default, its F1 menu's choice applies.",
+          "on": false,
+          "arguments": ["--set", "VICTORY_MOUSE_CAPTURE=1"]
+        },
+        {
+          "key": "englishKeys",
+          "label": "Force English keyboard layout",
+          "description": "Types with the English layout whatever the Windows input language is (VICTORY_IME_ENGLISH). At Whiplash's default, its F1 menu's choice applies.",
+          "on": false,
+          "arguments": ["--set", "VICTORY_IME_ENGLISH=1"]
+        }
+      ],
+      "settings": [
+        {
+          "key": "fps",
+          "label": "Frame rate cap",
+          "description": "VICTORY_FRAME_INTERVAL_US: the rate frames begin at, over the F1 menu's FPS limit. 30 is the console's own.",
+          "choices": [
+            {"label": "Default (the F1 menu's)", "value": ""},
+            {"label": "30", "value": "33333"},
+            {"label": "60", "value": "16667"},
+            {"label": "120", "value": "8333"}
+          ],
+          "arguments": ["--set", "VICTORY_FRAME_INTERVAL_US={value}"]
+        },
+        {
+          "key": "ambient",
+          "label": "Ambient light fallback",
+          "description": "VICTORY_AMBIENT: an approximate ambient light where the title would trace rays; the number is its strength. Default is 0.8.",
+          "choices": [
+            {"label": "Default (0.8)", "value": ""},
+            {"label": "Brighter (1.0)", "value": "1"},
+            {"label": "Dimmer (0.5)", "value": "0.5"},
+            {"label": "Off", "value": "0"}
+          ],
+          "arguments": ["--set", "VICTORY_AMBIENT={value}"]
+        },
+        {
+          "key": "fog",
+          "label": "Fog brightness clamp",
+          "description": "VICTORY_AMBIENT_AIR: how bright volumetric fog may get with the ambient fallback. Default is 1.5.",
+          "choices": [
+            {"label": "Default (1.5)", "value": ""},
+            {"label": "1", "value": "1"},
+            {"label": "2", "value": "2"}
+          ],
+          "arguments": ["--set", "VICTORY_AMBIENT_AIR={value}"]
+        },
+        {
+          "key": "dlssPreset",
+          "label": "DLSS model preset",
+          "description": "VICTORY_DLSS_PRESET: which DLSS model runs while DLSS is on in the F1 menu. Default lets the installed DLSS choose.",
+          "choices": [
+            {"label": "Default (DLSS's)", "value": ""},
+            {"label": "K", "value": "k"},
+            {"label": "J", "value": "j"},
+            {"label": "M", "value": "m"},
+            {"label": "L", "value": "l"}
+          ],
+          "arguments": ["--set", "VICTORY_DLSS_PRESET={value}"]
+        }
+      ],
+      "precache": [
+        {"label": "Translating shaders", "args": ["shaders", "{gameDir}"], "parser": "victory-shaders"},
+        {
+          "label": "Building pipelines",
+          "args": ["warm", "--used"],
+          "parser": "victory-warm",
+          "needs": ["{cacheDir}/pipelines/known-pipelines.bin"],
+          "nothingNote": "Play once with Whiplash (NVIDIA) with pipelines recorded, then warm up."
+        }
+      ],
+      "precacheMethod": "Shaders + warm --used",
+      "precacheNote": "Translates every shader in the game, then builds the pipelines earlier runs recorded (it records them while playing).",
+      "cacheDir": "{runnerDir}/cache",
+      "stop": "closeWindow",
+      "stopGraceMs": 10000,
+      "embed": "docked"
+    }
+  ]
+}

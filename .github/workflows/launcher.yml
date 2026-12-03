@@ -9,6 +9,12 @@ on:
       - scripts/package_release.py
       - scripts/test_package_release.py
       - scripts/configure-launcher-release.ps1
+      - runners/**
+      - scripts/runner_catalog.py
+      - scripts/check_runner_catalog.py
+      - scripts/test_check_runner_catalog.py
+      - scripts/pin_runners.py
+      - scripts/test_pin_runners.py
       - .github/workflows/launcher.yml
   push:
     branches: [main]
@@ -19,6 +25,12 @@ on:
       - scripts/package_release.py
       - scripts/test_package_release.py
       - scripts/configure-launcher-release.ps1
+      - runners/**
+      - scripts/runner_catalog.py
+      - scripts/check_runner_catalog.py
+      - scripts/test_check_runner_catalog.py
+      - scripts/pin_runners.py
+      - scripts/test_pin_runners.py
       - .github/workflows/launcher.yml
   workflow_dispatch:
 
@@ -188,8 +200,14 @@ jobs:
           sudo apt-get update
           # unzip: tst_update unpacks a launcher update's archive the way the launcher does
           sudo apt-get install -y --no-install-recommends cmake ninja-build g++ qt6-base-dev qt6-svg-dev qt6-qpa-plugins libgl-dev libxcb1-dev pkg-config xvfb xauth unzip
-      - name: Test the release packaging script
-        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+      - name: Install jsonschema for the runner catalog checks
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install jsonschema==4.23.0
+      - name: Check the runner catalog
+        run: .venv/bin/python scripts/check_runner_catalog.py
+      - name: Test the scripts (release packaging, runner pins, runner catalog)
+        run: .venv/bin/python -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Configure
         run: cmake -S launcher -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
       - name: Build

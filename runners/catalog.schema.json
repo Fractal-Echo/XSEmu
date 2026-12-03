@@ -1,0 +1,297 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/zortos293/XSEmu/main/runners/catalog.schema.json",
+  "title": "XSEmu Launcher runner catalog",
+  "description": "The runners the launcher offers. The launcher reads runners/catalog.json from main at start and on Refresh, keeps the last good copy, and falls back to the copy built into it. An entry that breaks a rule here is skipped by name; a schemaVersion it does not know is not used at all.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "runners"],
+  "properties": {
+    "$schema": {"type": "string"},
+    "schemaVersion": {
+      "const": 1,
+      "description": "Raised only when a launcher that reads the old version would misread the new one."
+    },
+    "runners": {"type": "array", "items": {"$ref": "#/$defs/runner"}}
+  },
+  "$defs": {
+    "runner": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "summary", "licence", "install", "executable"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+          "description": "Stable id: settings, install folders and Runs with choices name it. Never rename one. Not xsemu or custom-*, which are the launcher's own.",
+          "not": {"anyOf": [{"const": "xsemu"}, {"pattern": "^custom-"}]}
+        },
+        "name": {"type": "string", "minLength": 1},
+        "comments": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "Notes for maintainers (why a pin, where a setting comes from). The launcher ignores them."
+        },
+        "author": {"type": "string"},
+        "forge": {
+          "type": "string",
+          "pattern": "^https://[^\\s]+$",
+          "description": "Web root of the Gitea or Forgejo server the repo is on; absent: GitHub."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$",
+          "description": "owner/name on the forge. The update check and scripts/pin_runners.py ask it for newer releases or commits."
+        },
+        "summary": {"type": "string", "minLength": 1},
+        "badge": {"type": "string"},
+        "licence": {"type": "string", "minLength": 1},
+        "note": {"type": "string"},
+        "disclaimer": {"type": "string"},
+        "replacedBy": {"type": "string", "description": "Id of the runner that took this one's place."},
+        "consoleOnly": {"enum": ["anaconda", "lockhart"]},
+        "windowsOnly": {"type": "boolean"},
+        "recommendFor": {"enum": ["amd", "nvidia"]},
+        "recommendWhy": {"type": "string"},
+        "recommendMinRamGiB": {"type": "integer", "minimum": 0, "maximum": 4096},
+        "recommendMinVramGiB": {"type": "integer", "minimum": 0, "maximum": 4096},
+        "recommendMaxVramGiB": {"type": "integer", "minimum": 0, "maximum": 4096},
+        "recommendNeedsMeshShaders": {"type": "boolean"},
+        "recommendNeedsGpuUploadHeaps": {"type": "boolean"},
+        "install": {
+          "enum": ["release", "source"],
+          "description": "release: download releaseTag's asset; source: build the pinned commit (or a mirrored source archive) on the PC."
+        },
+        "releaseTag": {"type": "string", "pattern": "^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$"},
+        "assetName": {"type": "string", "pattern": "^[0-9A-Za-z][0-9A-Za-z._+-]{0,127}$"},
+        "assetSha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "assetUrl": {
+          "type": "string",
+          "pattern": "^https://[^\\s]+$",
+          "description": "Download URL, {tag} for releaseTag; absent: the forge's release download URL."
+        },
+        "fileSha256": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$)).+$"
+          },
+          "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "description": "Files inside the unpacked asset that must hash to these."
+        },
+        "copyFiles": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["from", "to"],
+            "properties": {
+              "from": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$)).+$"
+              },
+              "to": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$)).+$"
+              }
+            }
+          }
+        },
+        "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "tree": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "remotes": {"type": "array", "items": {"type": "string", "pattern": "^https://[^\\s]+$"}},
+        "toolchains": {"type": "array", "items": {"enum": ["git", "msvc", "rust", "cmake", "ninja"]}},
+        "fetches": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url", "sha256", "to"],
+            "properties": {
+              "url": {"type": "string", "pattern": "^https://[^\\s]+$"},
+              "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+              "to": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$)).+$"
+              }
+            }
+          }
+        },
+        "buildSteps": {"type": "array", "items": {"type": "array", "items": {"type": "string"}, "minItems": 1}},
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["from", "to"],
+            "properties": {
+              "from": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$)).+$"
+              },
+              "to": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$)).+$"
+              }
+            }
+          }
+        },
+        "buildNote": {"type": "string"},
+        "executable": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$)).+$"
+        },
+        "runtimeFile": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$)).+$"
+        },
+        "runtimeHint": {"type": "string"},
+        "runtimeFetchArgs": {"type": "array", "items": {"type": "string"}},
+        "runtimeFetchFromNuget": {"type": "boolean"},
+        "launchArgs": {"type": "array", "items": {"type": "string"}},
+        "environment": {
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*="},
+          "description": "NAME=value, in order; tokens such as {runnerDir} allowed in the value."
+        },
+        "clearEnvironment": {"type": "array", "items": {"type": "string"}},
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "label", "on"],
+            "properties": {
+              "key": {"type": "string", "minLength": 1},
+              "label": {"type": "string", "minLength": 1},
+              "description": {"type": "string"},
+              "on": {"type": "boolean"},
+              "environment": {
+                "type": "array",
+                "items": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*="},
+                "description": "NAME=value, in order; tokens such as {runnerDir} allowed in the value."
+              },
+              "arguments": {"type": "array", "items": {"type": "string"}},
+              "offArguments": {"type": "array", "items": {"type": "string"}}
+            }
+          }
+        },
+        "settings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "label", "choices"],
+            "properties": {
+              "key": {"type": "string", "minLength": 1},
+              "label": {"type": "string", "minLength": 1},
+              "description": {"type": "string"},
+              "variable": {"type": "string"},
+              "arguments": {"type": "array", "items": {"type": "string"}},
+              "choices": {
+                "type": "array",
+                "minItems": 2,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["label", "value"],
+                  "properties": {"label": {"type": "string", "minLength": 1}, "value": {"type": "string"}}
+                }
+              }
+            }
+          }
+        },
+        "precache": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["args", "parser"],
+            "properties": {
+              "label": {"type": "string"},
+              "args": {"type": "array", "items": {"type": "string"}},
+              "rebuildArgs": {"type": "array", "items": {"type": "string"}},
+              "parser": {"type": "string", "minLength": 1},
+              "check": {"type": "boolean"},
+              "cancel": {"enum": ["kill", "closeStdin"]},
+              "needs": {"type": "array", "items": {"type": "string"}},
+              "nothingNote": {"type": "string"}
+            }
+          }
+        },
+        "precacheMethod": {"type": "string"},
+        "precacheNote": {"type": "string"},
+        "cacheDir": {"type": "string", "pattern": "^\\{(runnerDir|installDir)\\}/(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$))[^{]+$", "description": "Inside {runnerDir}/ or {installDir}/."},
+        "configFile": {"type": "string", "pattern": "^\\{(runnerDir|installDir)\\}/(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$))[^{]+$", "description": "Inside {runnerDir}/ or {installDir}/."},
+        "configPaths": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "value"],
+            "properties": {
+              "key": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+$"},
+              "value": {
+                "type": "string",
+                "anyOf": [{"enum": ["{gameDir}", "{gameExeDir}"]}, {"pattern": "^\\{(runnerDir|installDir)\\}/(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$))[^{]+$"}],
+                "description": "The game's folder (named, never made), or a path inside {runnerDir}/ or {installDir}/."
+              },
+              "create": {"type": "boolean", "description": "Make the folder first: only for a path inside the runner's own folders."}
+            },
+            "if": {"required": ["create"], "properties": {"create": {"const": true}}},
+            "then": {"properties": {"value": {"pattern": "^\\{(runnerDir|installDir)\\}/(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$))[^{]+$"}}}
+          }
+        },
+        "carrySettings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["fromRunner", "fromFile", "toFile", "oldPrefix", "newPrefix"],
+            "properties": {
+              "fromRunner": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"},
+              "fromFile": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$)).+$"
+              },
+              "toFile": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$)).+$"
+              },
+              "oldPrefix": {"type": "string"},
+              "newPrefix": {"type": "string"}
+            }
+          }
+        },
+        "windowReadyLine": {"type": "string"},
+        "stop": {"enum": ["controlPipe", "closeWindow", "sysCommandClose", "kill"]},
+        "stopGraceMs": {"type": "integer", "minimum": 0, "maximum": 600000},
+        "embed": {"enum": ["hostHandle", "reparent", "docked"]},
+        "canPause": {"type": "boolean"},
+        "canOverlay": {"type": "boolean"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"install": {"const": "release"}}},
+          "then": {"required": ["releaseTag", "assetName", "assetSha256"]}
+        },
+        {"if": {"properties": {"install": {"const": "source"}}, "required": ["commit"]}, "then": {"required": ["repo"]}},
+        {
+          "if": {"properties": {"install": {"const": "source"}}, "not": {"required": ["commit"]}},
+          "then": {"required": ["releaseTag", "assetName", "assetSha256", "assetUrl"]}
+        },
+        {"if": {"required": ["forge"]}, "then": {"required": ["repo"]}}
+      ]
+    }
+  }
+}

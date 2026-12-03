@@ -79,6 +79,8 @@ const RunnerSpec& EmulatorController::runner() const
         r.install = RunnerSpec::Install::ReleaseAsset;
         return r;
     }();
+    if (m_runnerSpec)
+        return *m_runnerSpec;
     const RunnerSpec* spec = m_runners ? m_runners->spec(m_runnerId) : Runners::find(m_runnerId);
     return spec ? *spec : none;
 }
@@ -189,6 +191,7 @@ bool EmulatorController::start(const Game& game, quintptr hostWindow, QString* e
 
     const RunnerSpec& spec = *runnerFor(game);
     m_runnerId = spec.id;
+    m_runnerSpec = spec;
     m_gameWindow = 0;
     m_windowReady = false;
     m_recentOutput.clear();
@@ -587,6 +590,7 @@ void EmulatorController::simulateForScreenshot(State state, const Game& game, co
     m_game = game;
     const RunnerSpec* spec = runnerFor(game);
     m_runnerId = spec ? spec->id : QString();
+    m_runnerSpec = spec ? std::optional<RunnerSpec>(*spec) : std::nullopt;
     m_stats = stats;
     if (state != State::Idle && m_gate.isFree())
         m_gate.acquire(ProcessGate::Owner::Game, game.title(), [this] { simulateForScreenshot(State::Idle, m_game, {}); });

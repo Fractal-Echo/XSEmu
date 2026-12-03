@@ -8,6 +8,7 @@
 #include "core/Format.h"
 #include "core/HardwareInfo.h"
 #include "core/LaunchConfig.h"
+#include "core/RunnerCatalog.h"
 #include "core/RunnerUpdate.h"
 #include "core/Toolchains.h"
 #include "widgets/Badge.h"
@@ -429,7 +430,7 @@ public:
             m_verify->setTone(st.updateVerified ? Theme::Tone::Success : Theme::Tone::Warning);
             m_verify->setToolTip(st.updateVerified
                                      ? (st.updateFromUpstream ? QStringLiteral("The release publishes its SHA-256, and the download must match it before it is installed.")
-                                                              : QStringLiteral("The pinned release's SHA-256 is compiled into the launcher."))
+                                                              : QStringLiteral("The pinned release's SHA-256 is in the launcher's runner list."))
                                      : QStringLiteral("This release publishes no SHA-256, so the download cannot be checked against the publisher's hash."));
         }
         RunnerUi::updatePrecacheBadge(m_precache, m_spec, m_s.settings.xsemuWarmup());
@@ -608,14 +609,59 @@ RunnersPage::RunnersPage(Services& services, QWidget* parent)
     gl->addWidget(gpuName);
     page.header->addAction(gpu);
 
-    // how old the cached answers are, small and right-aligned above the cards
+    // where the runner list came from, with its Refresh, on the left; how old the cached update answers
+    // are on the right; both small, above the cards
+    auto* catalogLine = new Label({}, Label::Style::Caption, Theme::Role::Text3);
+    catalogLine->setObjectName(QStringLiteral("runnerCatalogStatus"));
+    auto* refreshList = new Button(QStringLiteral("Refresh list"), Button::Variant::Ghost, Button::Size::Tiny, QStringLiteral("refresh"));
+    refreshList->setObjectName(QStringLiteral("refreshRunnerCatalog"));
+    refreshList->setToolTip(QStringLiteral("Fetches the runner list from XSEmu's repository: new runners and newer pins. "
+                                           "Then asks the installed runners' repositories for updates. Nothing is installed without a click."));
     auto* checked = new Label({}, Label::Style::Caption, Theme::Role::Text3);
     checked->setObjectName(QStringLiteral("runnerUpdateChecked"));
     checked->setAlignment(Qt::AlignRight);
     auto* checkedRow = new QHBoxLayout;
+    checkedRow->setSpacing(6);
+    checkedRow->addWidget(catalogLine, 0, Qt::AlignLeft | Qt::AlignVCenter);
+    checkedRow->addWidget(refreshList, 0, Qt::AlignVCenter);
     checkedRow->addStretch(1);
     checkedRow->addWidget(checked, 0, Qt::AlignRight | Qt::AlignVCenter);
     page.content->addLayout(checkedRow);
+    // a list entry left out, a list that was not used, or a saved list that could not be read: named
+    auto* catalogNote = new InfoNote({}, Theme::Tone::Warning, QStringLiteral("warning"));
+    catalogNote->setObjectName(QStringLiteral("runnerCatalogNotice"));
+    catalogNote->hide();
+    page.content->addWidget(catalogNote);
+    const auto refreshCatalog = [this, catalogLine, refreshList, catalogNote] {
+        const RunnerCatalogFetch& fetch = m_s.runners.catalogFetch();
+        const Runners::CatalogState& state = Runners::catalogState();
+        QString line;
+        if (fetch.fetching())
+            line = QStringLiteral("Fetching the runner list...");
+        else if (state.source == RunnerCatalog::Source::BuiltIn)
+            line = QStringLiteral("Runner list built into this launcher");
+        else if (state.source == RunnerCatalog::Source::Cache)
+            line = QStringLiteral("Runner list saved %1").arg(Format::ago(state.at.toLocalTime()).toLower());
+        else
+            line = QStringLiteral("Runner list fetched %1").arg(Format::ago(state.at.toLocalTime()).toLower());
+        if (!fetch.fetching() && !fetch.error().isEmpty() && !fetch.rejected())
+            line += QStringLiteral(" \u00B7 couldn't refresh");
+        catalogLine->setText(line);
+        catalogLine->setToolTip(fetch.error());
+        refreshList->setEnabled(!fetch.fetching());
+        QStringList notes;
+        if (fetch.rejected())
+            notes << fetch.error();
+        if (!state.problem.isEmpty())
+            notes << state.problem;
+        if (!state.skipped.isEmpty())
+            notes << QStringLiteral("Left out of the runner list: %1.").arg(state.skipped.join(QStringLiteral("; ")));
+        catalogNote->setText(notes.join(QLatin1Char(' ')));
+        catalogNote->setVisible(!notes.isEmpty());
+    };
+    refreshCatalog();
+    connect(refreshList, &Button::clicked, this, [this] { m_s.runners.refreshCatalog(true); });
+    connect(&m_s.runners, &RunnerManager::catalogStatusChanged, this, refreshCatalog);
     // What a source build needs from this PC, said before anyone starts a download: one notice naming
     // each missing tool and the runners it blocks, the pages that fix it, and Check again.
     m_toolRow = new QWidget;

@@ -10,8 +10,9 @@
 #include <QVariantMap>
 
 // A runner is a program that can run a game for the launcher: a third-party port that
-// we start as a separate program (we never link or copy their code). The list is curated and compiled
-// in: every third-party runner is pinned to one release asset (with its SHA-256) or one commit, which
+// we start as a separate program (we never link or copy their code). The list is curated in
+// runners/catalog.json (RunnerCatalog: fetched from main, cached, built in as the fallback): every
+// third-party runner is pinned to one release asset (with its SHA-256) or one commit, which
 // is what a fresh install takes. "Update available" is either a pin this launcher moved or a newer
 // release or commit the runner's own repository has (RunnerUpdate); a check never offers a downgrade.
 //
@@ -262,6 +263,8 @@ namespace Runners {
 // program, for development and the launcher's own tests. Players choose among runners only.
 inline constexpr const char* kProtocolCore = "xsemu";
 
+// The runners of the catalog in use (RunnerCatalog.h), after the protocol Core when it is on. A newer
+// catalog replaces the list; a pointer into an older one stays valid.
 const QList<RunnerSpec>& curated();
 const RunnerSpec* find(const QString& id);
 

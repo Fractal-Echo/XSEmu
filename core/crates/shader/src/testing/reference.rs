@@ -46,6 +46,7 @@ pub fn run(d: &Dispatch<'_>) -> Result<Ran, String> {
             let mut st = State::new(lanes as usize);
             if let Some(px) = d.pixel {
                 st.attributes = px.attributes.clone();
+                st.flat = px.flat;
                 st.pixel = true;
                 st.export_formats = px.exports;
             }
@@ -295,6 +296,8 @@ struct State {
     vdef: Vec<[bool; 256]>,
     /// A pixel program's attributes, at each vertex.
     attributes: Vec<[[f32; 4]; 3]>,
+    /// The attributes shaded flat, a bit each: the provoking vertex's value at all three.
+    flat: u32,
     /// Whether this is a pixel program's wave, its colour targets' export formats, and its one lane's exports.
     pixel: bool,
     export_formats: [ExportFormat; 8],
@@ -439,6 +442,7 @@ impl State {
             sdef: [false; 128],
             vdef: vec![[false; 256]; lanes],
             attributes: Vec::new(),
+            flat: 0,
             pixel: false,
             export_formats: [ExportFormat::Abgr32; 8],
             exported: Exported::default(),
@@ -811,11 +815,14 @@ impl State {
     }
 
     /// `v_interp_p1_f32`, `v_interp_p2_f32` and `v_interp_mov_f32` from the attribute at the three vertices, as the
-    /// console's parameter cache holds it: `P0`, `P10 = V1 - V0`, `P20 = V2 - V0`.
+    /// console's parameter cache holds it: `P0`, `P10 = V1 - V0`, `P20 = V2 - V0`, or for a flat one `V0` at all three.
     fn interp(&mut self, name: &str, vdst: u8, vsrc: u8, attr: u8, chan: u8) -> Result<(), String> {
         let a = self.attributes.get(usize::from(attr)).ok_or_else(|| format!("{name} of attribute {attr}, which isn't there"))?;
         let c = usize::from(chan);
-        let (p0, p10, p20) = (a[0][c], a[1][c] - a[0][c], a[2][c] - a[0][c]);
+        let (p0, p10, p20) = match self.flat >> attr & 1 {
+            0 => (a[0][c], a[1][c] - a[0][c], a[2][c] - a[0][c]),
+            _ => (a[0][c], 0.0, 0.0),
+        };
         let exec = self.exec();
         for l in 0..self.lanes {
             if exec & (1 << l) == 0 {

@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Keep the launcher's pinned runner releases current.
 
-A runner the launcher installs from a release (RunnerSpec::Install::ReleaseAsset) carries the tag,
-the asset name and the asset's SHA-256 in launcher/src/core/Runner.cpp. That pin is what a fresh
-install downloads, so a fork that publishes every day leaves it behind between launcher releases.
+A runner the launcher installs from a release (install "release") carries the tag, the asset name and
+the asset's SHA-256 in runners/catalog.json. That pin is what a fresh install downloads, so a fork that
+publishes every day leaves it behind until someone moves it.
 
-This script reads the pins out of Runner.cpp, asks each runner's repository for its newest release
+This script reads the pins out of the catalog, asks each runner's repository for its newest release
 (on GitHub, or on the Gitea or Forgejo forge the runner's `forge` names, through <forge>/api/v1), and
 moves the pin to it when, and only when, nothing else has to change:
 
   * the runner installs from a release asset, or from a mirrored source archive (below), not from
-    a Git commit and not custom,
+    a Git commit,
   * the newest release publishes a digest (`sha256:...`) for its asset; Gitea and Forgejo publish
     none, so there the release's own checksum file (below) is the digest, and without one the pin stays,
   * the asset has the same file name the pin names, or the same name with the version and a commit
@@ -20,11 +20,10 @@ moves the pin to it when, and only when, nothing else has to change:
     the same SHA-256 as the digest,
   * the newest release is newer than the pin by version order.
 
-A runner with no Git home is built from a source archive on a mirror (RunnerSpec::Install::
-BuildFromSource with no commit, its assetUrl a literal with {tag} in it, such as Whiplash on
-files.zortos.me). Its newest release is read from the index.json beside the {tag} folders, which
-scripts/whiplash_mirror.py writes: the newest version that carries the pinned archive name, with that
-archive's SHA-256, under the same rules.
+A runner with no Git home is built from a source archive on a mirror (install "source" with no
+commit, its assetUrl holding {tag}, such as Whiplash on files.zortos.me). Its newest release is read
+from the index.json beside the {tag} folders, which scripts/whiplash_mirror.py writes: the newest
+version that carries the pinned archive name, with that archive's SHA-256, under the same rules.
 
 A pin that also names files inside its asset (fileSha256) moves with them: the new asset is
 downloaded, must hash to the digest the rules above accepted, and each named file is hashed out of it.
@@ -40,14 +39,17 @@ something that is not a release is reported for that runner and the pass goes on
 reporting that nothing is behind. A release runner that names no repository and no
 mirror index is reported too: nothing can look for a newer release of it.
 
-Every other case is reported with its reason and left alone. Rewriting touches the releaseTag and
-assetSha256 assignments of a runner, its assetName when the asset's name moved, and the SHA-256s of
-its fileSha256 line when it has one, and nothing else in the file.
+Every other case is reported with its reason and left alone. A rewrite changes the values of a
+runner's releaseTag and assetSha256, its assetName when the asset's name moved, and the SHA-256s in
+its fileSha256, and nothing else; the file is written with runner_catalog.dumps, so the diff is those
+lines. --verify-change compares two catalogs and passes only a change of that kind, which is how the
+daily workflow refuses anything wider before it builds.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -59,29 +61,26 @@ import zipfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-RUNNER_SOURCE = Path(__file__).resolve().parent.parent / "launcher" / "src" / "core" / "Runner.cpp"
+import runner_catalog
 
-# `RunnerSpec nv;` starts a block; the assignments below it are the fields, one per line.
-SPEC_START = re.compile(r"^\s*RunnerSpec\s+(\w+)\s*;\s*$")
-FIELD = re.compile(r'^\s*(\w+)\.(\w+)\s*=\s*(.+);\s*$')
-INSTALL_RELEASE = "RunnerSpec::Install::ReleaseAsset"
-INSTALL_SOURCE = "RunnerSpec::Install::BuildFromSource"
-# A tag is spliced into a C++ string literal, so only characters that cannot end it are accepted:
-# a tag holding a quote, a backslash or a newline would turn the new pin into code the next build runs.
+INSTALL_RELEASE = "release"
+INSTALL_SOURCE = "source"
+# A tag ends up in download URLs and folder names, so only a plain version string is accepted: a tag
+# holding a slash, a quote or a newline could point an install somewhere else.
 TAG = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
-# An asset name goes into a string literal too: the same rule, with room for longer names.
+# An asset name becomes a URL piece and a file name too: the same rule, with room for longer names.
 ASSET = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,127}$")
 # A commit id inside an asset name: 7 to 40 hex digits between separators.
 COMMIT_IN_NAME = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{7,40}(?![0-9A-Za-z])")
 CHECKSUM_SUFFIXES = (".tar.gz", ".zip", ".7z", ".exe")
-# `k.fileSha256 = {{QStringLiteral("dir/a.exe"), QStringLiteral("<hex>")}, ...};` on one line
-INNER_FILES = re.compile(r'^\s*(\w+)\.fileSha256\s*=')
-INNER_FILE = re.compile(r'\{QStringLiteral\("([0-9A-Za-z._+/-]+)"\),\s*QStringLiteral\("([0-9a-f]{64})"\)\}')
-INNER_LINE = re.compile(r'^\{(\{QStringLiteral\("[0-9A-Za-z._+/-]+"\),\s*QStringLiteral\("[0-9a-f]{64}"\)\}(,\s*)?)+\}$')
+# A path inside an asset that fileSha256 may name and this script may move.
+INNER_PATH = re.compile(r"^[0-9A-Za-z._+/-]+$")
+# The fields a pin move may change; every other value of the catalog stays as it was.
+PIN_FIELDS = ("releaseTag", "assetSha256", "assetName", "fileSha256")
 # An asset downloaded to hash the files inside it: runner releases are tens of MB, so this is room enough
 MAX_ASSET_BYTES = 1 << 30
 # What one file inside it, and the archive as a whole, may take to read: a few deflated GB of zeros would
@@ -89,10 +88,6 @@ MAX_ASSET_BYTES = 1 << 30
 MAX_MEMBER_BYTES = 1 << 29
 MAX_ARCHIVE_MEMBERS = 100_000
 MAX_ARCHIVE_BYTES = 4 << 30
-# `k.copyFiles = {{QStringLiteral("from"), QStringLiteral("to")}, ...};` on one line
-COPY_FILES = re.compile(r'^\s*(\w+)\.copyFiles\s*=')
-COPY_FILE = re.compile(r'\{QStringLiteral\("([0-9A-Za-z._+/-]+)"\),\s*QStringLiteral\("[0-9A-Za-z._+/-]+"\)\}')
-COPY_LINE = re.compile(r'^\{(\{QStringLiteral\("[0-9A-Za-z._+/-]+"\),\s*QStringLiteral\("[0-9A-Za-z._+/-]+"\)\}(,\s*)?)+\}$')
 # a pin's error that says nothing about one runner: a bad token or a rate limit
 RUN_ENDING_STATUS = (401, 403, 429)
 
@@ -105,16 +100,13 @@ class Pin:
     asset: str
     sha256: str
     install: str
-    tag_span: tuple[int, int]
-    sha_span: tuple[int, int]
     index: str = ""  # a mirrored source archive's index.json; empty: the repository's releases
     forge: str = ""  # the Gitea or Forgejo the repository is on (its web root); empty: GitHub
-    asset_span: tuple[int, int] | None = None
     pins_inner_files: bool = False  # fileSha256: files inside the asset are pinned too, and move with it
-    # each fileSha256 entry: (path inside the asset, its SHA-256, the span of that SHA-256); empty while
-    # pins_inner_files is set means the line could not be read, so the pin cannot move
-    inner_files: tuple[tuple[str, str, tuple[int, int]], ...] = ()
-    executable: str | None = None  # the runner's program inside the asset; None when not a literal
+    # each fileSha256 entry, path inside the asset -> its SHA-256; empty while pins_inner_files is set
+    # means the entries are not all plain paths and hashes, so the pin cannot move
+    inner_files: dict[str, str] = field(default_factory=dict)
+    executable: str = ""  # the runner's program inside the asset; empty: not a plain path
     copy_from: tuple[str, ...] | None = ()  # files copyFiles takes from the asset; None: unreadable
 
     def describe(self) -> str:
@@ -124,85 +116,43 @@ class Pin:
         return f"{self.forge.rstrip('/')}/{self.repo}" if self.forge else self.repo
 
 
-def _string_literal(value: str) -> str | None:
-    match = re.fullmatch(r'QStringLiteral\("([^"]*)"\)', value.strip())
-    return match.group(1) if match else None
+def _runners(catalog: dict) -> list[dict]:
+    runners = catalog.get("runners") if isinstance(catalog, dict) else None
+    return [r for r in runners if isinstance(r, dict)] if isinstance(runners, list) else []
 
 
-def _inner_files(line: str, start: int, value: str) -> tuple[tuple[str, str, tuple[int, int]], ...]:
-    """The fileSha256 entries of one assignment, each with the span of its SHA-256; empty unless the
-    whole value is a list of plain {path, hex} pairs."""
-    if not INNER_LINE.fullmatch(value.strip()):
+def _inner_path(value) -> str:
+    """A path inside the asset when it is a plain one, else empty."""
+    return value if isinstance(value, str) and INNER_PATH.fullmatch(value) and ".." not in value.split("/") else ""
+
+
+def _copy_from(value) -> tuple[str, ...] | None:
+    """The files a copyFiles list takes from the asset; None unless every entry is a plain from/to."""
+    if value is None:
         return ()
-    base = start + line.index(value)
-    return tuple((m.group(1), m.group(2), (base + m.start(2), base + m.end(2))) for m in INNER_FILE.finditer(value))
+    if not isinstance(value, list):
+        return None
+    froms = tuple(_inner_path(entry.get("from")) if isinstance(entry, dict) else "" for entry in value)
+    return froms if all(froms) else None
 
 
-def read_runners(text: str) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, tuple[int, int]]], dict[str, tuple], dict[str, dict]]:
-    """Each `RunnerSpec x;` block's fields (literals unquoted), the spans of its pin literals, its
-    fileSha256 entries, and what it says about the asset's layout: its executable when that is a
-    literal, and the files its copyFiles takes (None when that line cannot be read)."""
-    fields: dict[str, dict[str, str]] = {}
-    spans: dict[str, dict[str, tuple[int, int]]] = {}
-    inner: dict[str, tuple] = {}
-    layout: dict[str, dict] = {}
-    current: str | None = None
-    offset = 0
-    for line in text.splitlines(keepends=True):
-        start = offset
-        offset += len(line)
-        started = SPEC_START.match(line)
-        if started:
-            current = started.group(1)
-            fields[current] = {}
-            spans[current] = {}
-            layout[current] = {"executable": None, "copy_from": ()}
-            continue
-        if current is None:
-            continue
-        if line.lstrip().startswith("list <<"):
-            current = None
-            continue
-        field = FIELD.match(line)
-        if not field:
-            # a continued string, a comment or a blank line inside the block; a fileSha256 that goes
-            # on past its line is still a pin on inner files, one this script cannot move
-            started_inner = INNER_FILES.match(line)
-            if started_inner and started_inner.group(1) == current:
-                fields[current]["fileSha256"] = ""
-            started_copy = COPY_FILES.match(line)
-            if started_copy and started_copy.group(1) == current:
-                layout[current]["copy_from"] = None
-            continue
-        name, key, value = field.groups()
-        if name != current:
-            continue
-        if key == "fileSha256":
-            inner[current] = _inner_files(line, start, value)
-        if key == "copyFiles":
-            layout[current]["copy_from"] = tuple(COPY_FILE.findall(value)) if COPY_LINE.fullmatch(value.strip()) else None
-        literal = _string_literal(value)
-        if key == "executable":
-            layout[current]["executable"] = literal
-        if literal is not None:
-            fields[current][key] = literal
-            if key in ("releaseTag", "assetSha256", "assetName"):
-                # the span of the string between its quotes
-                quote = line.index('"', line.index(value)) + 1
-                spans[current][key] = (start + quote, start + quote + len(literal))
-        else:
-            fields[current][key] = value.strip()
-    return fields, spans, inner, layout
+def _inner_files(value) -> dict[str, str]:
+    """A fileSha256 object's entries; empty unless every one is a plain path with a SHA-256."""
+    if not isinstance(value, dict) or not value:
+        return {}
+    if not all(isinstance(path, str) and INNER_PATH.fullmatch(path) and isinstance(sha, str) and SHA256.fullmatch(sha)
+               for path, sha in value.items()):
+        return {}
+    return dict(value)
 
 
-def read_pins(text: str) -> list[Pin]:
-    """Every runner the source pins to a release, with the spans to rewrite."""
+def read_pins(catalog: dict) -> list[Pin]:
+    """Every runner the catalog pins to a release or a mirrored source archive."""
     pins: list[Pin] = []
-    fields, spans, inner, layout = read_runners(text)
-    for name, values in fields.items():
+    for values in _runners(catalog):
         index = ""
-        if values.get("install") == INSTALL_SOURCE and not values.get("commit") and "{tag}" in values.get("assetUrl", ""):
-            url = values["assetUrl"]
+        url = str(values.get("assetUrl") or "")
+        if values.get("install") == INSTALL_SOURCE and not values.get("commit") and "{tag}" in url:
             index = url[: url.index("{tag}")] + "index.json"
         elif values.get("install") != INSTALL_RELEASE or not values.get("repo") or values.get("replacedBy"):
             continue
@@ -210,35 +160,28 @@ def read_pins(text: str) -> list[Pin]:
             continue
         pins.append(
             Pin(
-                runner_id=values.get("id", name),
-                repo=values.get("repo", ""),
-                tag=values["releaseTag"],
-                asset=values.get("assetName", ""),
-                sha256=values["assetSha256"],
-                install=values["install"],
-                tag_span=spans[name]["releaseTag"],
-                sha_span=spans[name]["assetSha256"],
+                runner_id=str(values.get("id", "")),
+                repo=str(values.get("repo") or ""),
+                tag=str(values["releaseTag"]),
+                asset=str(values.get("assetName") or ""),
+                sha256=str(values["assetSha256"]),
+                install=str(values["install"]),
                 index=index,
-                forge=values.get("forge", ""),
-                asset_span=spans[name].get("assetName"),
+                forge=str(values.get("forge") or ""),
                 pins_inner_files="fileSha256" in values,
-                inner_files=inner.get(name, ()),
-                executable=layout[name]["executable"],
-                copy_from=layout[name]["copy_from"],
+                inner_files=_inner_files(values.get("fileSha256")),
+                executable=_inner_path(values.get("executable")),
+                copy_from=_copy_from(values.get("copyFiles")),
             )
         )
     return pins
 
 
-def unhosted(text: str) -> list[str]:
+def unhosted(catalog: dict) -> list[str]:
     """Release runners that name no repository and no mirror index (and are not replaced): nothing can
     look for a newer release of them, so their pin only ever moves by hand."""
-    fields, _, _, _ = read_runners(text)
-    out = []
-    for name, values in fields.items():
-        if values.get("install") == INSTALL_RELEASE and not values.get("repo") and not values.get("replacedBy"):
-            out.append(values.get("id", name))
-    return out
+    return [str(values.get("id", "")) for values in _runners(catalog)
+            if values.get("install") == INSTALL_RELEASE and not values.get("repo") and not values.get("replacedBy")]
 
 
 VERSION = re.compile(r"^[vV]?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?$")
@@ -338,7 +281,7 @@ def matching_asset(pin: Pin, release: dict) -> dict | None:
     exact = [a for a in assets if a.get("name") == pin.asset]
     if exact:
         return exact[0]
-    if not pin.asset or pin.asset_span is None:
+    if not pin.asset:
         return None
     tag = str(release.get("tag_name", "")).strip()
     pattern = asset_pattern(pin.asset, pin.tag, tag)
@@ -439,16 +382,16 @@ def refusal(pin: Pin, release: dict | None) -> str | None:
     if not tag or not is_newer(tag, pin.tag):
         return None
     if not TAG.fullmatch(tag):
-        return f"{tag!r} is not a plain version tag, so it is never written into the source"
+        return f"{tag!r} is not a plain version tag, so it is never written into the catalog"
     if pin.pins_inner_files and not pin.inner_files:
-        return f"{tag} is newer, but the pin's fileSha256 is not one line of plain {{path, SHA-256}} pairs, so only a person can move it"
+        return f"{tag} is newer, but the pin's fileSha256 is not all plain paths with SHA-256s, so only a person can move it"
     assets = release.get("assets") or []
     asset = matching_asset(pin, release)
     if asset is None:
         names = ", ".join(str(a.get("name")) for a in assets) or "none"
         return f"{tag} has no {pin.asset} (assets: {names}): the layout changed, review it"
     if not ASSET.fullmatch(str(asset.get("name", ""))):
-        return f"{asset.get('name')!r} is not a plain file name, so it is never written into the source"
+        return f"{asset.get('name')!r} is not a plain file name, so it is never written into the catalog"
     digest = str(asset.get("digest") or "")
     if not digest.startswith("sha256:") or not SHA256.fullmatch(digest[len("sha256:") :].strip().lower()):
         return f"{tag} publishes no usable SHA-256 digest, so it cannot be verified"
@@ -566,7 +509,7 @@ def fetch_asset(url: str, sha: str, into: Path) -> str | None:
 def moved_inner_files(pin: Pin, asset: dict, sha: str) -> dict[str, str] | str:
     """The new SHA-256 of each file the pin names inside its asset, from the downloaded new asset."""
     if not pin.executable or pin.copy_from is None:
-        return "the pin's executable or copyFiles is not a plain literal, so where the launcher reads the asset is unknown"
+        return "the pin's executable or copyFiles is not a plain path, so where the launcher reads the asset is unknown"
     url = str(asset.get("browser_download_url") or "")
     if not url.startswith("https://"):
         return "the new asset has no https download URL, so the files it pins inside cannot be hashed"
@@ -575,44 +518,81 @@ def moved_inner_files(pin: Pin, asset: dict, sha: str) -> dict[str, str] | str:
         why = fetch_asset(url, sha, archive)
         if why:
             return why
-        return inner_hashes(archive, str(asset.get("name", "")), pin.executable or "", [path for path, _, _ in pin.inner_files], pin.copy_from or ())
+        return inner_hashes(archive, str(asset.get("name", "")), pin.executable, list(pin.inner_files), pin.copy_from or ())
 
 
-def rewrite(text: str, moves: list[tuple]) -> str:
-    """Replace each pin's tag and digest in place, its asset name when a move names another, and the
-    SHA-256s of its fileSha256 entries when a move carries them ((pin, tag, sha), (pin, tag, sha,
-    asset) or (pin, tag, sha, asset, {path: sha})), highest offsets first."""
-    edits: list[tuple[int, int, str]] = []
+def rewrite(catalog: dict, moves: list[tuple]) -> dict:
+    """A copy of the catalog with each pin's tag and digest moved, its asset name when a move names
+    another, and the SHA-256s of its fileSha256 entries when a move carries them ((pin, tag, sha),
+    (pin, tag, sha, asset) or (pin, tag, sha, asset, {path: sha})). Nothing else changes, keys keep
+    their order, and runner_catalog.dumps writes the result."""
+    updated = copy.deepcopy(catalog)
+    entries = {str(r.get("id", "")): r for r in _runners(updated)}
     for pin, tag, sha, *rest in moves:
-        edits.append((pin.tag_span[0], pin.tag_span[1], tag))
-        edits.append((pin.sha_span[0], pin.sha_span[1], sha))
+        entry = entries[pin.runner_id]
+        entry["releaseTag"] = tag
+        entry["assetSha256"] = sha
         asset = rest[0] if rest else pin.asset
-        if asset != pin.asset and pin.asset_span is not None:
-            edits.append((pin.asset_span[0], pin.asset_span[1], asset))
+        if asset != pin.asset and "assetName" in entry:
+            entry["assetName"] = asset
         inner = rest[1] if len(rest) > 1 else {}
-        for path, old, span in pin.inner_files:
+        for path, old in pin.inner_files.items():
             if inner.get(path, old) != old:
-                edits.append((span[0], span[1], inner[path]))
-    for start, end, value in sorted(edits, reverse=True):
-        text = text[:start] + value + text[end:]
-    return text
+                entry["fileSha256"][path] = inner[path]
+    return updated
 
 
-def changed_lines_are_pins(diff: str) -> bool:
-    """Every added or removed line is a releaseTag, assetSha256 or assetName assignment of a plain
-    literal, and nothing else."""
-    allowed = re.compile(r'^[+-]\s*\w+\.(releaseTag|assetSha256|assetName)\s*=\s*QStringLiteral\("[0-9A-Za-z._+-]*"\);$')
-    inner = re.compile(r'^[+-]\s*\w+\.fileSha256\s*=\s*(.+);$')
-    for line in diff.splitlines():
-        if line.startswith(("+++", "---", "@@", "diff ", "index ")):
-            continue
-        if not line:
-            continue
-        if allowed.match(line):
-            continue
-        files = inner.match(line)
-        if not files or not INNER_LINE.fullmatch(files.group(1)):
+def _refuse_duplicates(pairs: list[tuple]) -> dict:
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("a key appears twice in one object")
+    return dict(pairs)
+
+
+def _without_pins(runner: dict) -> dict:
+    """The runner with each pin field's value blanked, its keys still in their places."""
+    return {key: (None if key in PIN_FIELDS else value) for key, value in runner.items()}
+
+
+def _tag_numbers(tag: str) -> tuple[int, ...]:
+    """The numbers in a tag, in order: v0.3.1 and 2026.11.30 compare the way their releases came."""
+    return tuple(int(n) for n in re.findall(r"\d+", tag))
+
+
+def change_is_pins(old_text: str, new_text: str) -> bool:
+    """True when both catalogs parse, list the same runners in the same order, and differ only in the
+    values of releaseTag, assetSha256, assetName and fileSha256 (the same paths), each changed value a
+    plain tag, asset name or SHA-256, and no tag moved to an older one."""
+    try:
+        old = json.loads(old_text, object_pairs_hook=_refuse_duplicates)
+        new = json.loads(new_text, object_pairs_hook=_refuse_duplicates)
+    except ValueError:
+        return False
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return False
+    old_runners, new_runners = old.get("runners"), new.get("runners")
+    if not isinstance(old_runners, list) or not isinstance(new_runners, list) or len(old_runners) != len(new_runners):
+        return False
+    if not all(isinstance(r, dict) for r in old_runners + new_runners):
+        return False
+    # everything but the pin values, ids and order and key order included, must read the same
+    def blanked(catalog):
+        return json.dumps(dict(catalog, runners=[_without_pins(r) for r in catalog["runners"]]))
+    if blanked(old) != blanked(new):
+        return False
+    plain = {"releaseTag": TAG, "assetSha256": SHA256, "assetName": ASSET}
+    for before, after in zip(old_runners, new_runners):
+        for key, pattern in plain.items():
+            if key in after and after[key] != before[key] and not (isinstance(after[key], str) and pattern.fullmatch(after[key])):
+                return False
+        if "releaseTag" in after and after["releaseTag"] != before["releaseTag"] and _tag_numbers(after["releaseTag"]) < _tag_numbers(before["releaseTag"]):
             return False
+        if "fileSha256" in after and after["fileSha256"] != before["fileSha256"]:
+            files, was = after["fileSha256"], before["fileSha256"]
+            if not isinstance(files, dict) or not isinstance(was, dict) or list(files) != list(was):
+                return False
+            if not all(isinstance(sha, str) and SHA256.fullmatch(sha) for sha in files.values()):
+                return False
     return True
 
 
@@ -677,29 +657,30 @@ def fetch_index(url: str) -> dict | None:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Move the launcher's runner pins to their newest release.")
-    parser.add_argument("--file", type=Path, default=RUNNER_SOURCE, help="the Runner.cpp to read and rewrite")
+    parser.add_argument("--file", type=Path, default=runner_catalog.CATALOG, help="the catalog.json to read and rewrite")
     parser.add_argument("--api", default=os.environ.get("GITHUB_API_URL", "https://api.github.com"))
     parser.add_argument("--write", action="store_true", help="rewrite the file instead of only reporting")
     parser.add_argument("--only", action="append", default=None, help="restrict to this runner id (repeatable)")
     parser.add_argument("--report", type=Path, default=None, help="write the bumps as JSON here")
-    parser.add_argument("--verify-diff", type=Path, default=None,
-                        help="read a unified diff and exit 0 only when every changed line is a pin")
+    parser.add_argument("--verify-change", type=Path, nargs=2, default=None, metavar=("OLD", "NEW"),
+                        help="compare two catalogs and exit 0 only when the change is pin values alone")
     args = parser.parse_args(argv)
 
-    if args.verify_diff is not None:
-        narrow = changed_lines_are_pins(args.verify_diff.read_text(encoding="utf-8"))
+    if args.verify_change is not None:
+        old, new = args.verify_change
+        narrow = change_is_pins(old.read_text(encoding="utf-8"), new.read_text(encoding="utf-8"))
         print("narrow" if narrow else "wide")
         return 0 if narrow else 1
 
-    text = args.file.read_text(encoding="utf-8")
-    pins = read_pins(text)
+    catalog = runner_catalog.load(args.file)
+    pins = read_pins(catalog)
     if not pins:
         print("no pinned runners found; nothing to do")
         return 1
 
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     moves: list[tuple[Pin, str, str, str, dict[str, str]]] = []
-    for runner_id in unhosted(text):
+    for runner_id in unhosted(catalog):
         if not args.only or runner_id in args.only:
             print(f"skip {runner_id}: it names no repository, so nothing can look for a newer release")
     for pin in pins:
@@ -760,9 +741,9 @@ def main(argv: list[str]) -> int:
     if not moves:
         print("nothing to bump")
         return 0
-    updated = rewrite(text, moves)
+    updated = rewrite(catalog, moves)
     if args.write:
-        args.file.write_text(updated, encoding="utf-8")
+        args.file.write_text(runner_catalog.dumps(updated), encoding="utf-8")
         print(f"wrote {len(moves)} pin(s) to {args.file}")
     else:
         print("dry run: pass --write to apply")

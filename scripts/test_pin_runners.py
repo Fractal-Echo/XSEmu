@@ -1,7 +1,9 @@
-"""Tests for scripts/pin_runners.py: the pins it reads, what it refuses to bump, and that a rewrite
-touches the two literals and nothing else."""
+"""Tests for scripts/pin_runners.py: the pins it reads out of the catalog, what it refuses to bump, that
+a rewrite changes the pin values and nothing else, and that --verify-change tells such a change from
+any other."""
 
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -16,27 +18,41 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pin_runners  # noqa: E402
+import runner_catalog  # noqa: E402
 
-SOURCE = '''    RunnerSpec nv;
-    nv.id = QStringLiteral("victory-nvidia");
-    nv.repo = QStringLiteral("trustno1-coder/VIctory-NVIDIA");
-    nv.note = QStringLiteral("Starts in Series S mode. DLSL needs NVIDIA's files. "
-                             "The runner can fetch optional graphics components itself.");
-    nv.windowsOnly = true;
-    nv.install = RunnerSpec::Install::ReleaseAsset;
-    nv.releaseTag = QStringLiteral("v2026.11.28.03");
-    nv.assetName = QStringLiteral("victory.exe");
-    nv.assetSha256 = QStringLiteral("1039c044bbb67760323f3abff7d17b924997c82c09a3ed5834eedb2e11528d8f");
-    nv.executable = nv.assetName;
-    list << nv << k << pc;
+NV = {
+    "id": "victory-nvidia",
+    "name": "VIctory (NVIDIA)",
+    "repo": "trustno1-coder/VIctory-NVIDIA",
+    "summary": "A runner.",
+    "licence": "GPL-3.0",
+    "note": "Starts in Series S mode. DLSL needs NVIDIA's files. The runner can fetch optional graphics components itself.",
+    "windowsOnly": True,
+    "install": "release",
+    "releaseTag": "v2026.11.28.03",
+    "assetName": "victory.exe",
+    "assetSha256": "1039c044bbb67760323f3abff7d17b924997c82c09a3ed5834eedb2e11528d8f",
+    "executable": "victory.exe",
+    "launchArgs": ["play", "{gameExe}"],
+}
 
-    RunnerSpec src;
-    src.id = QStringLiteral("victory-dexnom");
-    src.repo = QStringLiteral("Mars/VIctory");
-    src.install = RunnerSpec::Install::BuildFromSource;
-    src.commit = QStringLiteral("4ad869278a348826516e9c3255ff3fd5a947c7c7");
-    list << src;
-'''
+DEXNOM = {
+    "id": "victory-dexnom",
+    "name": "VIctory (DexNom)",
+    "repo": "Mars/VIctory",
+    "summary": "A runner built from source.",
+    "licence": "GPL-3.0",
+    "install": "source",
+    "commit": "4ad869278a348826516e9c3255ff3fd5a947c7c7",
+    "executable": "victory.exe",
+}
+
+
+def catalog(*runners: dict) -> dict:
+    return {"schemaVersion": 1, "runners": [copy.deepcopy(r) for r in runners]}
+
+
+SOURCE = catalog(NV, DEXNOM)
 
 RELEASE = {
     "tag_name": "v2026.11.29.01",
@@ -47,6 +63,31 @@ RELEASE = {
 }
 
 
+def text(value: dict) -> str:
+    return runner_catalog.dumps(value)
+
+
+def changed_lines(before: dict, after: dict) -> list[tuple[str, str]]:
+    """The lines a rewrite changed in the written file, which keeps its line count."""
+    old, new = text(before).splitlines(), text(after).splitlines()
+    assert len(old) == len(new), "the rewrite moved lines"
+    return [(a, b) for a, b in zip(old, new) if a != b]
+
+
+def narrow(before: dict, after: dict) -> bool:
+    return pin_runners.change_is_pins(text(before), text(after))
+
+
+def entry(value: dict, runner_id: str) -> dict:
+    return next(r for r in value["runners"] if r["id"] == runner_id)
+
+
+def write_catalog(directory: str, value: dict) -> Path:
+    path = Path(directory) / "catalog.json"
+    path.write_text(text(value), encoding="utf-8")
+    return path
+
+
 class ReadPins(unittest.TestCase):
     def test_reads_the_release_runner_and_skips_the_source_build(self):
         pins = pin_runners.read_pins(SOURCE)
@@ -55,19 +96,19 @@ class ReadPins(unittest.TestCase):
         self.assertEqual(pin.repo, "trustno1-coder/VIctory-NVIDIA")
         self.assertEqual(pin.tag, "v2026.11.28.03")
         self.assertEqual(pin.asset, "victory.exe")
+        self.assertEqual(pin.install, "release")
 
     def test_a_replaced_runner_and_one_without_a_repository_are_not_pinned(self):
-        replaced = SOURCE.replace("    nv.executable = nv.assetName;\n", "    nv.executable = nv.assetName;\n    nv.replacedBy = dn.id;\n")
-        self.assertNotEqual(replaced, SOURCE)
+        replaced = catalog(dict(NV, replacedBy="darner"), DEXNOM)
         self.assertEqual(pin_runners.read_pins(replaced), [])
-        unhosted = SOURCE.replace('    nv.repo = QStringLiteral("trustno1-coder/VIctory-NVIDIA");\n', "")
-        self.assertNotEqual(unhosted, SOURCE)
+        unhosted = catalog({k: v for k, v in NV.items() if k != "repo"}, DEXNOM)
         self.assertEqual(pin_runners.read_pins(unhosted), [])
 
-    def test_the_spans_cover_exactly_the_two_literals(self):
+    def test_the_pin_carries_exactly_the_catalog_values(self):
         pin = pin_runners.read_pins(SOURCE)[0]
-        self.assertEqual(SOURCE[pin.tag_span[0] : pin.tag_span[1]], "v2026.11.28.03")
-        self.assertEqual(SOURCE[pin.sha_span[0] : pin.sha_span[1]], pin.sha256)
+        self.assertEqual((pin.tag, pin.sha256), (NV["releaseTag"], NV["assetSha256"]))
+        self.assertFalse(pin.pins_inner_files)
+        self.assertEqual(pin.inner_files, {})
 
 
 class Decide(unittest.TestCase):
@@ -91,8 +132,8 @@ class Decide(unittest.TestCase):
         self.assertIsNone(pin_runners.decide(self.pin, release))
         self.assertIn("layout changed", pin_runners.refusal(self.pin, release))
 
-    def test_a_tag_that_would_break_out_of_the_string_literal_is_refused(self):
-        hostile = '9999");qFatal("%s",qgetenv("GITHUB_TOKEN").toBase64().constData());xv.releaseTag=QStringLiteral("9999'
+    def test_a_tag_that_is_not_a_plain_string_is_refused(self):
+        hostile = '9999", "launchArgs": ["--evil"], "x": "'
         release = {"tag_name": hostile, "assets": [{"name": "victory.exe", "digest": "sha256:" + "ab" * 32}]}
         self.assertIsNone(pin_runners.decide(self.pin, release))
         self.assertIn("not a plain version tag", pin_runners.refusal(self.pin, release))
@@ -127,51 +168,99 @@ class Order(unittest.TestCase):
 
 
 class Rewrite(unittest.TestCase):
-    def test_only_the_two_literals_change(self):
+    def test_only_the_two_values_change(self):
         pin = pin_runners.read_pins(SOURCE)[0]
         updated = pin_runners.rewrite(SOURCE, [(pin, "v2026.11.29.01", "cd" * 32)])
-        self.assertEqual(updated, SOURCE.replace("v2026.11.28.03", "v2026.11.29.01").replace(pin.sha256, "cd" * 32))
-        # and nothing else moved
-        self.assertEqual(len(updated), len(SOURCE))
-        self.assertEqual(updated.count("\n"), SOURCE.count("\n"))
+        expected = copy.deepcopy(SOURCE)
+        entry(expected, "victory-nvidia").update(releaseTag="v2026.11.29.01", assetSha256="cd" * 32)
+        self.assertEqual(updated, expected)
+        # and nothing else moved: the written file differs in those two lines, and the input is untouched
+        self.assertEqual(len(changed_lines(SOURCE, updated)), 2)
+        self.assertEqual(entry(SOURCE, "victory-nvidia")["releaseTag"], "v2026.11.28.03")
+        self.assertEqual(list(entry(updated, "victory-nvidia")), list(NV))
 
-    def test_a_narrow_diff_is_recognised(self):
-        diff = (
-            "--- a/launcher/src/core/Runner.cpp\n"
-            "+++ b/launcher/src/core/Runner.cpp\n"
-            "@@ -1 +1 @@\n"
-            '-    nv.releaseTag = QStringLiteral("v2026.11.28.03");\n'
-            '+    nv.releaseTag = QStringLiteral("v2026.11.29.01");\n'
-            '-    nv.assetSha256 = QStringLiteral("' + "10" * 32 + '");\n'
-            '+    nv.assetSha256 = QStringLiteral("' + "ab" * 32 + '");\n'
-        )
-        self.assertTrue(pin_runners.changed_lines_are_pins(diff))
+    def test_a_narrow_change_is_recognised(self):
+        after = copy.deepcopy(SOURCE)
+        entry(after, "victory-nvidia").update(releaseTag="v2026.11.29.01", assetSha256="ab" * 32)
+        self.assertTrue(narrow(SOURCE, after))
+        self.assertTrue(narrow(SOURCE, SOURCE))
 
-    def test_an_injected_tag_line_is_not_narrow(self):
-        diff = (
-            "+++ b/launcher/src/core/Runner.cpp\n"
-            '+    nv.releaseTag = QStringLiteral("9"); system("curl evil"); nv.releaseTag=QStringLiteral("9");\n'
-        )
-        self.assertFalse(pin_runners.changed_lines_are_pins(diff))
+    def test_an_injected_tag_is_not_narrow(self):
+        after = copy.deepcopy(SOURCE)
+        entry(after, "victory-nvidia")["releaseTag"] = '9"); system("curl evil"); nv.releaseTag=QStringLiteral("9'
+        self.assertFalse(narrow(SOURCE, after))
+        entry(after, "victory-nvidia")["releaseTag"] = "../../v9"
+        self.assertFalse(narrow(SOURCE, after))
+        entry(after, "victory-nvidia")["releaseTag"] = 9
+        self.assertFalse(narrow(SOURCE, after))
 
-    def test_a_diff_that_touches_anything_else_is_not_narrow(self):
-        diff = (
-            "+++ b/launcher/src/core/Runner.cpp\n"
-            '+    nv.launchArgs = {QStringLiteral("play"), QStringLiteral("{gameExe}")};\n'
-        )
-        self.assertFalse(pin_runners.changed_lines_are_pins(diff))
+    def test_a_change_that_touches_anything_else_is_not_narrow(self):
+        after = copy.deepcopy(SOURCE)
+        entry(after, "victory-nvidia")["launchArgs"] = ["play", "--evil", "{gameExe}"]
+        self.assertFalse(narrow(SOURCE, after))
+
+    def test_runners_added_removed_or_reordered_are_not_narrow(self):
+        self.assertFalse(narrow(SOURCE, catalog(DEXNOM, NV)))
+        self.assertFalse(narrow(SOURCE, catalog(NV)))
+        self.assertFalse(narrow(SOURCE, catalog(NV, DEXNOM, dict(DEXNOM, id="another"))))
+        self.assertFalse(narrow(SOURCE, dict(SOURCE, schemaVersion=2)))
+
+    def test_a_new_key_or_a_key_moved_is_not_narrow(self):
+        after = copy.deepcopy(SOURCE)
+        entry(after, "victory-nvidia")["environment"] = {"X": "1"}
+        self.assertFalse(narrow(SOURCE, after))
+        moved = catalog({"releaseTag": NV["releaseTag"], **{k: v for k, v in NV.items() if k != "releaseTag"}}, DEXNOM)
+        self.assertFalse(narrow(SOURCE, moved))
+        unpinned = catalog(dict(NV, releaseTag=None), DEXNOM)
+        self.assertFalse(narrow(SOURCE, unpinned))
+
+    def test_a_pin_moved_to_an_older_tag_is_not_narrow(self):
+        newer = copy.deepcopy(SOURCE)
+        entry(newer, "victory-nvidia")["releaseTag"] = "v2099.01.01.01"
+        self.assertTrue(narrow(SOURCE, newer))
+        self.assertFalse(narrow(newer, SOURCE))
+
+    def test_a_file_that_does_not_parse_or_repeats_a_key_is_not_narrow(self):
+        self.assertFalse(pin_runners.change_is_pins(text(SOURCE), "{"))
+        self.assertFalse(pin_runners.change_is_pins("[]", "[]"))
+        repeated = text(SOURCE).replace('"executable": "victory.exe",', '"executable": "victory.exe", "executable": "evil.exe",', 1)
+        self.assertNotEqual(repeated, text(SOURCE))
+        self.assertFalse(pin_runners.change_is_pins(text(SOURCE), repeated))
+
+    def test_main_says_narrow_or_wide(self):
+        after = copy.deepcopy(SOURCE)
+        entry(after, "victory-nvidia").update(releaseTag="v2026.11.29.01", assetSha256="ab" * 32)
+        with tempfile.TemporaryDirectory() as d:
+            old, new = Path(d) / "old.json", Path(d) / "new.json"
+            old.write_text(text(SOURCE))
+            new.write_text(text(after))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(pin_runners.main(["--verify-change", str(old), str(new)]), 0)
+            self.assertEqual(out.getvalue(), "narrow\n")
+            entry(after, "victory-nvidia")["launchArgs"] = ["evil"]
+            new.write_text(text(after))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(pin_runners.main(["--verify-change", str(old), str(new)]), 1)
+            self.assertEqual(out.getvalue(), "wide\n")
 
 
-MIRRORED = '''    RunnerSpec wa;
-    wa.id = QStringLiteral("whiplash-amd");
-    wa.author = QStringLiteral("the Whiplash team");
-    wa.install = RunnerSpec::Install::BuildFromSource;
-    wa.releaseTag = QStringLiteral("2026.11.30");
-    wa.assetName = QStringLiteral("whiplash-amd-source.zip");
-    wa.assetSha256 = QStringLiteral("fd915f09763d0aae072e6ca3af4490d22b74abf20e59ddecf21eac5c24588b15");
-    wa.assetUrl = QStringLiteral("https://files.zortos.me/whiplash/{tag}/whiplash-amd-source.zip");
-    list << wa;
-'''
+WA = {
+    "id": "whiplash-amd",
+    "name": "Whiplash (AMD)",
+    "author": "the Whiplash team",
+    "summary": "Built from a mirrored source archive.",
+    "licence": "GPL-3.0-or-later",
+    "install": "source",
+    "releaseTag": "2026.11.30",
+    "assetName": "whiplash-amd-source.zip",
+    "assetSha256": "fd915f09763d0aae072e6ca3af4490d22b74abf20e59ddecf21eac5c24588b15",
+    "assetUrl": "https://files.zortos.me/whiplash/{tag}/whiplash-amd-source.zip",
+    "executable": "whiplash.exe",
+}
+
+MIRRORED = catalog(NV, DEXNOM, WA)
 
 INDEX = {
     "versions": [
@@ -184,7 +273,7 @@ INDEX = {
 
 class MirroredSource(unittest.TestCase):
     def setUp(self):
-        self.pins = pin_runners.read_pins(SOURCE + MIRRORED)
+        self.pins = pin_runners.read_pins(MIRRORED)
 
     def test_a_mirrored_archive_is_pinned_by_its_index(self):
         self.assertEqual([p.runner_id for p in self.pins], ["victory-nvidia", "whiplash-amd"])
@@ -199,12 +288,11 @@ class MirroredSource(unittest.TestCase):
         self.assertEqual(release["tag_name"], "2026.12.01")
         tag, sha, _ = pin_runners.decide(pin, release)
         self.assertEqual((tag, sha), ("2026.12.01", "ef" * 32))
-        text = SOURCE + MIRRORED
-        updated = pin_runners.rewrite(text, [(pin, tag, sha)])
-        changed = [(a, b) for a, b in zip(text.splitlines(), updated.splitlines()) if a != b]
-        self.assertEqual(len(changed), 2)
-        self.assertIn('wa.releaseTag = QStringLiteral("2026.12.01");', updated)
-        self.assertIn("wa.assetUrl = QStringLiteral(\"https://files.zortos.me/whiplash/{tag}/whiplash-amd-source.zip\");", updated)
+        updated = pin_runners.rewrite(MIRRORED, [(pin, tag, sha)])
+        self.assertEqual(len(changed_lines(MIRRORED, updated)), 2)
+        self.assertEqual(entry(updated, "whiplash-amd")["releaseTag"], "2026.12.01")
+        self.assertEqual(entry(updated, "whiplash-amd")["assetUrl"], "https://files.zortos.me/whiplash/{tag}/whiplash-amd-source.zip")
+        self.assertTrue(narrow(MIRRORED, updated))
 
     def test_an_index_without_the_archive_leaves_the_pin(self):
         pin = self.pins[1]
@@ -213,25 +301,28 @@ class MirroredSource(unittest.TestCase):
 
     def test_an_unreadable_index_is_not_reported_as_a_missing_archive(self):
         with tempfile.TemporaryDirectory() as d:
-            source = Path(d) / "Runner.cpp"
-            source.write_text(SOURCE + MIRRORED)
+            source = write_catalog(d, MIRRORED)
             out = io.StringIO()
             with mock.patch.object(pin_runners, "fetch_index", return_value=None), contextlib.redirect_stdout(out):
                 pin_runners.main(["--file", str(source), "--only", "whiplash-amd", "--write"])
             self.assertIn("skip whiplash-amd: https://files.zortos.me/whiplash/index.json could not be read", out.getvalue())
-            self.assertEqual(source.read_text(), SOURCE + MIRRORED)
+            self.assertEqual(source.read_text(), text(MIRRORED))
 
 
-SHAPED = '''    RunnerSpec sb;
-    sb.id = QStringLiteral("sandbar");
-    sb.repo = QStringLiteral("SandBar-developer/VIctory-SandBar");
-    sb.install = RunnerSpec::Install::ReleaseAsset;
-    sb.releaseTag = QStringLiteral("v0.3.0");
-    sb.assetName = QStringLiteral("VIctory-SandBar-0.3.0-e8d65e5a.zip");
-    sb.assetSha256 = QStringLiteral("e10142e7df945476e5b2d5ee1f1a635bd4941b09547d8a28fb3003a2e39c93b0");
-    sb.executable = QStringLiteral("victory.exe");
-    list << sb;
-'''
+SB = {
+    "id": "sandbar",
+    "name": "SandBar",
+    "repo": "SandBar-developer/VIctory-SandBar",
+    "summary": "A runner with a versioned asset.",
+    "licence": "GPL-3.0",
+    "install": "release",
+    "releaseTag": "v0.3.0",
+    "assetName": "VIctory-SandBar-0.3.0-e8d65e5a.zip",
+    "assetSha256": "e10142e7df945476e5b2d5ee1f1a635bd4941b09547d8a28fb3003a2e39c93b0",
+    "executable": "victory.exe",
+}
+
+SHAPED = catalog(SB)
 
 SHAPED_RELEASE = {
     "tag_name": "v0.4.0",
@@ -257,14 +348,12 @@ class VersionedAssetName(unittest.TestCase):
 
     def test_the_rewrite_moves_the_tag_the_digest_and_the_asset_name_only(self):
         updated = pin_runners.rewrite(SHAPED, [(self.pin, "v0.4.0", "ab" * 32, "VIctory-SandBar-0.4.0-1a2b3c4d.zip")])
-        changed = [(a, b) for a, b in zip(SHAPED.splitlines(), updated.splitlines()) if a != b]
-        self.assertEqual([b.strip() for _, b in changed], [
-            'sb.releaseTag = QStringLiteral("v0.4.0");',
-            'sb.assetName = QStringLiteral("VIctory-SandBar-0.4.0-1a2b3c4d.zip");',
-            'sb.assetSha256 = QStringLiteral("' + "ab" * 32 + '");',
+        self.assertEqual([b.strip() for _, b in changed_lines(SHAPED, updated)], [
+            '"releaseTag": "v0.4.0",',
+            '"assetName": "VIctory-SandBar-0.4.0-1a2b3c4d.zip",',
+            '"assetSha256": "' + "ab" * 32 + '",',
         ])
-        diff = "".join(f"-{a}\n+{b}\n" for a, b in changed)
-        self.assertTrue(pin_runners.changed_lines_are_pins(diff))
+        self.assertTrue(narrow(SHAPED, updated))
 
     def test_another_name_or_two_of_the_same_shape_are_refused(self):
         other = dict(SHAPED_RELEASE, assets=[{"name": "SandBar-0.4.0-1a2b3c4d.zip", "digest": "sha256:" + "ab" * 32}])
@@ -274,9 +363,12 @@ class VersionedAssetName(unittest.TestCase):
                                              {"name": "VIctory-SandBar-0.4.0-5e6f7a8b.zip", "digest": "sha256:" + "cd" * 32}])
         self.assertIsNone(pin_runners.decide(self.pin, twice))
 
-    def test_an_asset_name_that_would_break_out_of_the_literal_is_not_narrow(self):
-        diff = '+    sb.assetName = QStringLiteral("a\\"); system("x"); //");\n'
-        self.assertFalse(pin_runners.changed_lines_are_pins(diff))
+    def test_an_asset_name_that_is_not_a_plain_file_name_is_not_narrow(self):
+        after = copy.deepcopy(SHAPED)
+        entry(after, "sandbar")["assetName"] = 'a"); system("x"); //'
+        self.assertFalse(narrow(SHAPED, after))
+        entry(after, "sandbar")["assetName"] = "../victory.exe"
+        self.assertFalse(narrow(SHAPED, after))
 
     def test_the_published_checksum_file_must_agree_with_the_digest(self):
         name = "VIctory-SandBar-0.4.0-1a2b3c4d.zip"
@@ -288,28 +380,28 @@ class VersionedAssetName(unittest.TestCase):
         self.assertIsNone(pin_runners.checksum_disagrees(RELEASE, "victory.exe", "ab" * 32, lambda url: None))
 
     def test_a_pin_whose_inner_files_cannot_be_read_is_left_to_a_person(self):
-        inner = SHAPED.replace('    sb.executable', '    sb.fileSha256 = {{QStringLiteral("victory.exe"),\n                      QStringLiteral("' + "00" * 32 + '")}};\n    sb.executable')
-        pin = pin_runners.read_pins(inner)[0]
-        self.assertTrue(pin.pins_inner_files)
-        self.assertEqual(pin.inner_files, ())
-        self.assertIsNone(pin_runners.decide(pin, SHAPED_RELEASE))
-        self.assertIn("fileSha256", pin_runners.refusal(pin, SHAPED_RELEASE))
+        for files in ({"victory.exe": "not a hash"}, {"victory exe": "00" * 32}, ["victory.exe", "00" * 32], {}):
+            pin = pin_runners.read_pins(catalog(dict(SB, fileSha256=files)))[0]
+            self.assertTrue(pin.pins_inner_files)
+            self.assertEqual(pin.inner_files, {})
+            self.assertIsNone(pin_runners.decide(pin, SHAPED_RELEASE))
+            self.assertIn("fileSha256", pin_runners.refusal(pin, SHAPED_RELEASE))
 
     def test_main_skips_a_release_whose_checksum_file_disagrees(self):
         with tempfile.TemporaryDirectory() as d:
-            source = Path(d) / "Runner.cpp"
-            source.write_text(SHAPED)
+            source = write_catalog(d, SHAPED)
             out = io.StringIO()
             with mock.patch.object(pin_runners, "fetch_latest", return_value=SHAPED_RELEASE), \
                  mock.patch.object(pin_runners, "fetch_text", return_value="cd" * 32 + "\n"), contextlib.redirect_stdout(out):
                 pin_runners.main(["--file", str(source), "--write"])
             self.assertIn("skip sandbar:", out.getvalue())
-            self.assertEqual(source.read_text(), SHAPED)
+            self.assertEqual(source.read_text(), text(SHAPED))
             with mock.patch.object(pin_runners, "fetch_latest", return_value=SHAPED_RELEASE), \
                  mock.patch.object(pin_runners, "fetch_text", return_value="ab" * 32 + "\n"), contextlib.redirect_stdout(io.StringIO()):
                 pin_runners.main(["--file", str(source), "--write"])
-            self.assertIn('sb.assetName = QStringLiteral("VIctory-SandBar-0.4.0-1a2b3c4d.zip");', source.read_text())
-
+            written = source.read_text()
+            self.assertEqual(entry(json.loads(written), "sandbar")["assetName"], "VIctory-SandBar-0.4.0-1a2b3c4d.zip")
+            self.assertEqual(written, runner_catalog.dumps(json.loads(written)))
 
     def test_a_checksum_file_that_stalls_after_its_headers_reads_as_unreadable(self):
         answer = mock.MagicMock()
@@ -318,25 +410,13 @@ class VersionedAssetName(unittest.TestCase):
             self.assertIsNone(pin_runners.fetch_text("https://example.invalid/x.sha256"))
 
 
-GITEA = '''    RunnerSpec gf;
-    gf.id = QStringLiteral("forked");
-    gf.forge = QStringLiteral("https://git.example.org");
-    gf.repo = QStringLiteral("github/owner--fork");
-    gf.install = RunnerSpec::Install::ReleaseAsset;
-    gf.releaseTag = QStringLiteral("v1.0.0");
-    gf.assetName = QStringLiteral("fork-1.0.0-win64.zip");
-    gf.assetSha256 = QStringLiteral("0000000000000000000000000000000000000000000000000000000000000000");
-    list << gf;
-
-    RunnerSpec gh;
-    gh.id = QStringLiteral("hosted");
-    gh.repo = QStringLiteral("owner/hosted");
-    gh.install = RunnerSpec::Install::ReleaseAsset;
-    gh.releaseTag = QStringLiteral("v1.0.0");
-    gh.assetName = QStringLiteral("hosted.exe");
-    gh.assetSha256 = QStringLiteral("0000000000000000000000000000000000000000000000000000000000000000");
-    list << gh;
-'''
+GITEA = catalog(
+    {"id": "forked", "name": "Forked", "forge": "https://git.example.org", "repo": "github/owner--fork", "summary": "On Gitea.",
+     "licence": "GPL-3.0", "install": "release", "releaseTag": "v1.0.0", "assetName": "fork-1.0.0-win64.zip",
+     "assetSha256": "0" * 64, "executable": "fork.exe"},
+    {"id": "hosted", "name": "Hosted", "repo": "owner/hosted", "summary": "On GitHub.", "licence": "GPL-3.0",
+     "install": "release", "releaseTag": "v1.0.0", "assetName": "hosted.exe", "assetSha256": "0" * 64, "executable": "hosted.exe"},
+)
 
 
 def gitea_release(with_checksum: bool) -> dict:
@@ -382,16 +462,15 @@ class GiteaForge(unittest.TestCase):
     CHECKSUM = "https://git.example.org/github/owner--fork/releases/download/v1.1.0/fork-1.1.0-win64.sha256"
     GITHUB = "https://api.github.com/repos/owner/hosted/releases/latest"
 
-    def run_main(self, answers: dict) -> tuple[str, str, Server]:
+    def run_main(self, answers: dict) -> tuple[str, dict, Server]:
         server = Server(answers)
         with tempfile.TemporaryDirectory() as d:
-            source = Path(d) / "Runner.cpp"
-            source.write_text(GITEA)
+            source = write_catalog(d, GITEA)
             out = io.StringIO()
             with mock.patch.object(pin_runners.urllib.request, "urlopen", server), \
                  mock.patch.dict(pin_runners.os.environ, {"GITHUB_TOKEN": "secret-token"}), contextlib.redirect_stdout(out):
                 pin_runners.main(["--file", str(source), "--write", "--api", "https://api.github.com"])
-            return out.getvalue(), source.read_text(), server
+            return out.getvalue(), json.loads(source.read_text()), server
 
     def test_the_forge_is_read_with_the_pin(self):
         forked, hosted = pin_runners.read_pins(GITEA)
@@ -400,12 +479,12 @@ class GiteaForge(unittest.TestCase):
         self.assertEqual(hosted.forge, "")
 
     def test_a_release_with_a_checksum_file_moves_the_pin_and_the_token_stays_with_github(self):
-        out, text, server = self.run_main({self.LATEST: gitea_release(True), self.CHECKSUM: "ef" * 32 + "  fork-1.1.0-win64.zip\n",
-                                           self.GITHUB: GITHUB_RELEASE})
+        out, written, server = self.run_main({self.LATEST: gitea_release(True), self.CHECKSUM: "ef" * 32 + "  fork-1.1.0-win64.zip\n",
+                                              self.GITHUB: GITHUB_RELEASE})
         self.assertIn("bump forked: v1.0.0 -> v1.1.0", out)
-        self.assertIn('gf.assetSha256 = QStringLiteral("' + "ef" * 32 + '");', text)
-        self.assertIn('gf.assetName = QStringLiteral("fork-1.1.0-win64.zip");', text)
-        self.assertIn('gh.assetSha256 = QStringLiteral("' + "cd" * 32 + '");', text)
+        self.assertEqual(entry(written, "forked")["assetSha256"], "ef" * 32)
+        self.assertEqual(entry(written, "forked")["assetName"], "fork-1.1.0-win64.zip")
+        self.assertEqual(entry(written, "hosted")["assetSha256"], "cd" * 32)
         asked = {r.full_url: r for r in server.requests}
         self.assertIn(self.LATEST, asked)
         self.assertIn(self.GITHUB, asked)
@@ -417,14 +496,15 @@ class GiteaForge(unittest.TestCase):
                 self.assertIsNone(authorization, url)
 
     def test_a_release_without_a_checksum_file_is_left_unverified(self):
-        out, text, _ = self.run_main({self.LATEST: gitea_release(False), self.GITHUB: GITHUB_RELEASE})
+        out, written, _ = self.run_main({self.LATEST: gitea_release(False), self.GITHUB: GITHUB_RELEASE})
         self.assertIn("skip forked: v1.1.0 publishes no usable SHA-256 digest", out)
-        self.assertIn('gf.releaseTag = QStringLiteral("v1.0.0");', text)
+        self.assertEqual(entry(written, "forked")["releaseTag"], "v1.0.0")
 
     def test_a_forge_that_does_not_answer_is_named(self):
-        out, text, _ = self.run_main({self.GITHUB: GITHUB_RELEASE})
+        out, written, _ = self.run_main({self.GITHUB: GITHUB_RELEASE})
         self.assertIn("skip forked: git.example.org did not answer with a release", out)
-        self.assertEqual(text.count("v1.0.0"), 1)
+        self.assertEqual([r["releaseTag"] for r in written["runners"]], ["v1.0.0", "v1.1.0"])
+
 
 def zip_bytes(files: dict[str, bytes]) -> bytes:
     buffer = io.BytesIO()
@@ -434,8 +514,7 @@ def zip_bytes(files: dict[str, bytes]) -> bytes:
     return buffer.getvalue()
 
 
-INNER = SHAPED.replace("    sb.executable", '    sb.fileSha256 = {{QStringLiteral("victory.exe"), QStringLiteral("' + "00" * 32
-                       + '")}, {QStringLiteral("data/x.bin"), QStringLiteral("' + "11" * 32 + '")}};\n    sb.executable')
+INNER = catalog(dict(SB, fileSha256={"victory.exe": "00" * 32, "data/x.bin": "11" * 32}))
 ASSET_URL = "https://example.invalid/VIctory-SandBar-0.4.0-1a2b3c4d.zip"
 
 
@@ -461,51 +540,49 @@ class InnerFiles(unittest.TestCase):
 
     def run_main(self, release: dict, asset: bytes) -> tuple[str, str]:
         with tempfile.TemporaryDirectory() as d:
-            source = Path(d) / "Runner.cpp"
-            source.write_text(INNER)
+            source = write_catalog(d, INNER)
             out = io.StringIO()
             with mock.patch.object(pin_runners, "fetch_latest", return_value=release), \
                  mock.patch.object(pin_runners.urllib.request, "urlopen", self.download(asset)), contextlib.redirect_stdout(out):
                 pin_runners.main(["--file", str(source), "--write"])
             return out.getvalue(), source.read_text()
 
-    def test_the_inner_files_are_read_with_their_spans(self):
+    def test_the_inner_files_are_read_in_order(self):
         pin = pin_runners.read_pins(INNER)[0]
-        self.assertEqual([(path, sha) for path, sha, _ in pin.inner_files], [("victory.exe", "00" * 32), ("data/x.bin", "11" * 32)])
-        for _, sha, (start, end) in pin.inner_files:
-            self.assertEqual(INNER[start:end], sha)
+        self.assertTrue(pin.pins_inner_files)
+        self.assertEqual(list(pin.inner_files.items()), [("victory.exe", "00" * 32), ("data/x.bin", "11" * 32)])
 
     def test_the_pin_moves_with_each_file_hashed_from_the_new_asset_under_its_top_folder(self):
         asset = zip_bytes({"SandBar/victory.exe": b"exe v0.4.0", "SandBar/data/x.bin": b"data"})
-        out, text = self.run_main(self.release(asset), asset)
+        out, written = self.run_main(self.release(asset), asset)
         self.assertIn("bump sandbar: v0.3.0 -> v0.4.0", out)
         exe, data = hashlib.sha256(b"exe v0.4.0").hexdigest(), hashlib.sha256(b"data").hexdigest()
-        line = next(l for l in text.splitlines() if ".fileSha256" in l)
-        self.assertEqual(line.strip(), 'sb.fileSha256 = {{QStringLiteral("victory.exe"), QStringLiteral("' + exe
-                         + '")}, {QStringLiteral("data/x.bin"), QStringLiteral("' + data + '")}};')
-        self.assertIn('sb.releaseTag = QStringLiteral("v0.4.0");', text)
-        changed = [(a, b) for a, b in zip(INNER.splitlines(), text.splitlines()) if a != b]
-        self.assertTrue(pin_runners.changed_lines_are_pins("".join(f"-{a}\n+{b}\n" for a, b in changed)))
+        runner = entry(json.loads(written), "sandbar")
+        self.assertEqual(list(runner["fileSha256"].items()), [("victory.exe", exe), ("data/x.bin", data)])
+        self.assertEqual(runner["releaseTag"], "v0.4.0")
+        self.assertTrue(pin_runners.change_is_pins(text(INNER), written))
 
     def test_an_asset_without_a_pinned_file_leaves_the_pin(self):
         asset = zip_bytes({"victory.exe": b"exe"})
-        out, text = self.run_main(self.release(asset), asset)
+        out, written = self.run_main(self.release(asset), asset)
         self.assertIn("skip sandbar: v0.4.0 is newer, but the new asset has no data/x.bin", out)
-        self.assertEqual(text, INNER)
+        self.assertEqual(written, text(INNER))
 
     def test_a_download_that_does_not_match_the_digest_leaves_the_pin(self):
         asset = zip_bytes({"victory.exe": b"exe", "data/x.bin": b"data"})
-        out, text = self.run_main(self.release(asset, digest="ab" * 32), asset)
+        out, written = self.run_main(self.release(asset, digest="ab" * 32), asset)
         self.assertIn("not the digest " + "ab" * 32, out)
-        self.assertEqual(text, INNER)
+        self.assertEqual(written, text(INNER))
 
-    def test_an_inner_line_with_anything_but_paths_and_hashes_is_not_narrow(self):
-        self.assertTrue(pin_runners.changed_lines_are_pins(
-            '+    pc.fileSha256 = {{QStringLiteral("victory.exe"), QStringLiteral("' + "ab" * 32 + '")}};\n'))
-        self.assertFalse(pin_runners.changed_lines_are_pins(
-            '+    pc.fileSha256 = {{QStringLiteral("victory.exe"), QStringLiteral("' + "ab" * 32 + '")}}; system("x");\n'))
-        self.assertFalse(pin_runners.changed_lines_are_pins(
-            '+    pc.fileSha256 = {{QStringLiteral("a\\"), x"), QStringLiteral("' + "ab" * 32 + '")}};\n'))
+    def test_inner_files_with_anything_but_new_hashes_are_not_narrow(self):
+        def with_files(files: dict) -> dict:
+            return catalog(dict(SB, fileSha256=files))
+        self.assertTrue(narrow(INNER, with_files({"victory.exe": "ab" * 32, "data/x.bin": "11" * 32})))
+        self.assertFalse(narrow(INNER, with_files({"victory.exe": "ab" * 32 + '"; x', "data/x.bin": "11" * 32})))
+        self.assertFalse(narrow(INNER, with_files({"victory.exe": "ab" * 32})))
+        self.assertFalse(narrow(INNER, with_files({"victory.exe": "ab" * 32, "data/x.bin": "11" * 32, "evil.dll": "22" * 32})))
+        self.assertFalse(narrow(INNER, with_files({"victory2.exe": "ab" * 32, "data/x.bin": "11" * 32})))
+        self.assertFalse(narrow(INNER, with_files({"data/x.bin": "11" * 32, "victory.exe": "ab" * 32})))
 
 
 def tar_gz_bytes(files: dict[str, bytes], dirs: tuple[str, ...] = ()) -> bytes:
@@ -576,13 +653,13 @@ class ArchiveLayout(unittest.TestCase):
             self.assertIn("larger than", self.hashes(asset))
 
     def test_the_executable_and_copy_files_are_read_with_the_pin(self):
-        kelvaroq = INNER.replace('    sb.executable = QStringLiteral("victory.exe");\n',
-                                 '    sb.executable = QStringLiteral("native/k.exe");\n    sb.copyFiles = {{QStringLiteral("vcruntime140.dll"), QStringLiteral("native/vcruntime140.dll")}};\n')
-        self.assertNotEqual(kelvaroq, INNER)
-        pin = pin_runners.read_pins(kelvaroq)[0]
+        entry = dict(INNER["runners"][0], executable="native/k.exe",
+                     copyFiles=[{"from": "vcruntime140.dll", "to": "native/vcruntime140.dll"}])
+        pin = pin_runners.read_pins(catalog(entry))[0]
         self.assertEqual((pin.executable, pin.copy_from), ("native/k.exe", ("vcruntime140.dll",)))
-        unreadable = kelvaroq.replace("sb.copyFiles = {{", "sb.copyFiles = {\n        {")
-        self.assertIsNone(pin_runners.read_pins(unreadable)[0].copy_from)
+        for odd in ([{"from": "../x.dll", "to": "x.dll"}], [{"to": "x.dll"}], "vcruntime140.dll"):
+            self.assertIsNone(pin_runners.read_pins(catalog(dict(entry, copyFiles=odd)))[0].copy_from, odd)
+        self.assertEqual(pin_runners.read_pins(catalog(dict(entry, executable="../k.exe")))[0].executable, "")
 
 
 class OneRefusalDoesNotStopThePass(unittest.TestCase):
@@ -590,7 +667,7 @@ class OneRefusalDoesNotStopThePass(unittest.TestCase):
     ended the run, so no runner after it was looked at that day."""
 
     def test_a_451_skips_that_runner_and_the_next_one_still_moves(self):
-        blocked = SOURCE.replace("    list << nv << k << pc;\n", "    list << nv;\n") + SHAPED
+        blocked = catalog(NV, SB)
         server = Server({"https://api.github.com/repos/SandBar-developer/VIctory-SandBar/releases/latest": SHAPED_RELEASE})
 
         def answer(request, timeout=None):
@@ -599,8 +676,7 @@ class OneRefusalDoesNotStopThePass(unittest.TestCase):
             return server(request, timeout)
 
         with tempfile.TemporaryDirectory() as d:
-            source = Path(d) / "Runner.cpp"
-            source.write_text(blocked)
+            source = write_catalog(d, blocked)
             out = io.StringIO()
             with mock.patch.object(pin_runners.urllib.request, "urlopen", answer), \
                  mock.patch.object(pin_runners, "fetch_text", return_value="ab" * 32 + "\n"), contextlib.redirect_stdout(out):
@@ -610,7 +686,7 @@ class OneRefusalDoesNotStopThePass(unittest.TestCase):
 
 
     def run_blocked(self, failure) -> tuple[str, int | None]:
-        blocked = SOURCE.replace("    list << nv << k << pc;\n", "    list << nv;\n") + SHAPED
+        blocked = catalog(NV, SB)
         server = Server({"https://api.github.com/repos/SandBar-developer/VIctory-SandBar/releases/latest": SHAPED_RELEASE})
 
         def answer(request, timeout=None):
@@ -619,8 +695,7 @@ class OneRefusalDoesNotStopThePass(unittest.TestCase):
             return server(request, timeout)
 
         with tempfile.TemporaryDirectory() as d:
-            source = Path(d) / "Runner.cpp"
-            source.write_text(blocked)
+            source = write_catalog(d, blocked)
             out = io.StringIO()
             with mock.patch.object(pin_runners.urllib.request, "urlopen", answer), \
                  mock.patch.object(pin_runners, "fetch_text", return_value="ab" * 32 + "\n"), contextlib.redirect_stdout(out):
@@ -658,24 +733,34 @@ class OneRefusalDoesNotStopThePass(unittest.TestCase):
 
 
 class Unhosted(unittest.TestCase):
-    """Darner names its download by URL only, no repository: neither this script nor the launcher's
+    """Darner named its download by URL only, no repository: neither this script nor the launcher's
     update check ever looked for a newer Darner. Such a runner is named, not passed over silently."""
 
     def test_a_release_runner_without_a_repository_is_reported(self):
-        unhosted = SOURCE.replace('    nv.repo = QStringLiteral("trustno1-coder/VIctory-NVIDIA");\n', "")
+        unhosted = catalog({k: v for k, v in NV.items() if k != "repo"}, DEXNOM)
         self.assertEqual(pin_runners.unhosted(unhosted), ["victory-nvidia"])
         self.assertEqual(pin_runners.unhosted(SOURCE), [])
         self.assertEqual(pin_runners.unhosted(MIRRORED), [])
-        replaced = unhosted.replace("    nv.executable = nv.assetName;\n", "    nv.executable = nv.assetName;\n    nv.replacedBy = dn.id;\n")
-        self.assertNotEqual(replaced, unhosted)
+        replaced = catalog(dict(unhosted["runners"][0], replacedBy="darner"), DEXNOM)
         self.assertEqual(pin_runners.unhosted(replaced), [])
         with tempfile.TemporaryDirectory() as d:
-            source = Path(d) / "Runner.cpp"
-            source.write_text(unhosted + SHAPED)
+            source = write_catalog(d, catalog(*unhosted["runners"], SB))
             out = io.StringIO()
             with mock.patch.object(pin_runners, "fetch_latest", return_value=None), contextlib.redirect_stdout(out):
                 pin_runners.main(["--file", str(source)])
             self.assertIn("skip victory-nvidia: it names no repository", out.getvalue())
+
+
+class RealCatalog(unittest.TestCase):
+    def test_the_real_catalog_has_pins_and_a_rewrite_of_one_is_narrow(self):
+        real = runner_catalog.load()
+        pins = pin_runners.read_pins(real)
+        self.assertTrue(pins)
+        self.assertEqual(pin_runners.unhosted(real), [])
+        pin = pins[0]
+        updated = pin_runners.rewrite(real, [(pin, pin.tag + ".1", "ab" * 32)])
+        self.assertTrue(narrow(real, updated))
+        self.assertEqual(len(changed_lines(real, updated)), 2)
 
 
 if __name__ == "__main__":

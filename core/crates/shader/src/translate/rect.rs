@@ -116,11 +116,14 @@ fn widened(e: &Element) -> Element {
     out
 }
 
-/// A vertex output as the geometry shader takes and gives it: a position or an arbitrary semantic, 32-bit.
+/// A vertex output as the geometry shader takes and gives it: a position, a clip or cull distance or an arbitrary
+/// semantic, 32-bit.
 fn element(e: &crate::container::signature::Element) -> Result<Element, String> {
     let semantic = match e.system_value {
         0 => semantic::ARBITRARY,
         1 => semantic::POSITION,
+        2 => semantic::CLIP_DISTANCE,
+        3 => semantic::CULL_DISTANCE,
         n => {
             return Err(format!(
                 "the vertex output {}{} is system value {n}, which the rectangle shader doesn't take",
