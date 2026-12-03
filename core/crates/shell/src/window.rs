@@ -31,7 +31,8 @@ const WM_APP_FOCUS: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02a3;
 const FOLLOW_TIMER: usize = 1;
 const ASPECT: f64 = 16.0 / 9.0;
-/// The size a window of its own is made with.
+/// The size a window of its own is made with, frame included, and a child's host is taken to have
+/// while it has none.
 const SIZE: (i32, i32) = (1280, 720);
 
 struct State {
@@ -70,7 +71,8 @@ impl Window {
         self.events.try_iter()
     }
 
-    /// Its client area, or the size it is made with while it has none (started minimized).
+    /// Its client area, or [`SIZE`] while it has none (started minimized); the window's first
+    /// `Resized` corrects it.
     pub fn client_size(&self) -> (u32, u32) {
         let mut r = RECT::default();
         // SAFETY: GetClientRect may be called from any thread.
@@ -118,7 +120,8 @@ fn run(parent: Option<HWND>, title: &str, tx: Sender<Event>, hwnd_tx: Sender<Opt
             Some(p) => {
                 let mut r = RECT::default();
                 let _ = GetClientRect(p, &mut r);
-                let (x, y, w, h) = letterbox(r.right - r.left, r.bottom - r.top, ASPECT);
+                let (pw, ph) = if r.right > r.left && r.bottom > r.top { (r.right - r.left, r.bottom - r.top) } else { SIZE };
+                let (x, y, w, h) = letterbox(pw, ph, ASPECT);
                 (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, x, y, w.max(1), h.max(1))
             }
             None => (WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, SIZE.0, SIZE.1),
@@ -252,7 +255,7 @@ fn follow(hwnd: HWND, s: &mut State) {
         let mut r = RECT::default();
         let _ = GetClientRect(parent, &mut r);
         if r.right <= r.left || r.bottom <= r.top {
-            // A minimized parent has no client area: the window keeps its place and size.
+            // A host with no client area (collapsed to nothing) leaves the window where it is.
             return;
         }
         let placed = letterbox(r.right - r.left, r.bottom - r.top, ASPECT);
