@@ -117,8 +117,10 @@ pub struct Graphics {
     pub flags: u32,
 }
 
-/// The console's primitive topology types the PC doesn't have: rectangles and quads.
+/// The console's primitive topology types the PC doesn't have: rectangles (drawn as triangles through a geometry
+/// shader that adds each one's fourth corner) and quads.
 const TOPOLOGY_RECT: u32 = 0x13;
+const TOPOLOGY_TRIANGLE: u32 = 3;
 const TOPOLOGY_QUAD: u32 = 0x20;
 /// The PC's last stencil operation, `DECR`; the console's `ONE` to `XNOR` follow it.
 const LAST_PC_STENCIL_OP: u32 = 8;
@@ -390,9 +392,8 @@ pub fn stream(stream: &[u8]) -> Result<Graphics, Refused> {
 
 /// `g`, or the reason the host can't build it: a value only the console has, or stages that don't make a pipeline.
 pub fn check(g: Graphics) -> Result<Graphics, Refused> {
-    if matches!(g.topology, TOPOLOGY_RECT | TOPOLOGY_QUAD) {
-        let name = if g.topology == TOPOLOGY_RECT { "rectangles" } else { "quads" };
-        return refuse(E_NOTIMPL, format!("the console's primitive topology type {:#x} ({name})", g.topology));
+    if g.topology == TOPOLOGY_QUAD {
+        return refuse(E_NOTIMPL, format!("the console's primitive topology type {:#x} (quads)", g.topology));
     }
     let ds = &g.depth_stencil;
     if ds.stencil_enable != 0 {
@@ -476,6 +477,11 @@ impl Graphics {
 
     /// Why the Core can't build it yet, a valid pipeline the host could make: tessellation, geometry shaders, stream
     /// output and view instancing.
+    /// Whether the pipeline draws the console's rectangle lists.
+    pub fn rectangles(&self) -> bool {
+        self.topology == TOPOLOGY_RECT
+    }
+
     pub fn unbuilt(&self) -> Option<&'static str> {
         if [self.hs, self.ds].iter().any(|s| s.at != 0) {
             Some("tessellation stages")
@@ -495,7 +501,7 @@ impl Graphics {
 /// and size), as 8-byte words so the stream is aligned. It has no input layout, since translated vertex programs fetch
 /// their own vertices, and no topology or strip cut for a mesh pipeline. Its depth-stencil state is
 /// `D3D12_DEPTH_STENCIL_DESC1` when both faces share their masks, which every host takes, else `DESC2`.
-pub fn host_stream(g: &Graphics, root: u64, shaders: &[(Stage, u64, u64)]) -> Vec<u64> {
+pub fn host_stream(g: &Graphics, root: u64, shaders: &[(Stage, u64, u64)], geometry: Option<(u64, u64)>) -> Vec<u64> {
     fn push(s: &mut Vec<u8>, kind: u32, align: usize, value: &[u8]) {
         s.extend_from_slice(&kind.to_le_bytes());
         s.resize(s.len().next_multiple_of(align), 0);
@@ -512,6 +518,9 @@ pub fn host_stream(g: &Graphics, root: u64, shaders: &[(Stage, u64, u64)]) -> Ve
     for &(stage, at, bytes) in shaders {
         push(&mut s, stage.host_subobject(), 8, &[at.to_le_bytes(), bytes.to_le_bytes()].concat());
     }
+    if let Some((at, bytes)) = geometry {
+        push(&mut s, subobject::GS, 8, &[at.to_le_bytes(), bytes.to_le_bytes()].concat());
+    }
     push(&mut s, 8, 4, raw(&g.blend));
     push(&mut s, 9, 4, &g.sample_mask.to_le_bytes());
     push(&mut s, 10, 4, raw(&g.rasterizer));
@@ -527,7 +536,8 @@ pub fn host_stream(g: &Graphics, root: u64, shaders: &[(Stage, u64, u64)]) -> Ve
     }
     if g.mesh.at == 0 {
         push(&mut s, 13, 4, &g.strip_cut.to_le_bytes());
-        push(&mut s, 14, 4, &g.topology.to_le_bytes());
+        let topology = if g.rectangles() { TOPOLOGY_TRIANGLE } else { g.topology };
+        push(&mut s, 14, 4, &topology.to_le_bytes());
     }
     let formats: Vec<u32> = g.target_formats.iter().copied().chain([g.targets]).collect();
     push(&mut s, 15, 4, &words(&formats));
@@ -664,10 +674,22 @@ mod tests {
     }
 
     #[test]
+    fn rectangles_reach_the_host_as_triangles_through_the_geometry_shader() {
+        let mut d = described();
+        put(&mut d, at::TOPOLOGY, &[TOPOLOGY_RECT]);
+        let g = desc(&d).unwrap();
+        assert!(g.rectangles());
+        let shaders = [(Stage::Vertex, 0xA000, 100), (Stage::Pixel, 0xB000, 60)];
+        let host: Vec<u8> = host_stream(&g, 0x77, &shaders, Some((0xD000, 40))).iter().flat_map(|w| w.to_le_bytes()).collect();
+        let back = stream(&host).unwrap();
+        assert_eq!((back.topology, back.gs), (TOPOLOGY_TRIANGLE, Bytecode { at: 0xD000, bytes: 40 }));
+    }
+
+    #[test]
     fn the_host_stream_reads_back_as_the_same_pipeline() {
         let mut g = desc(&described()).unwrap();
         let shaders = [(Stage::Vertex, 0xA000, 100), (Stage::Pixel, 0xB000, 60)];
-        let host: Vec<u8> = host_stream(&g, 0x77, &shaders).iter().flat_map(|w| w.to_le_bytes()).collect();
+        let host: Vec<u8> = host_stream(&g, 0x77, &shaders, None).iter().flat_map(|w| w.to_le_bytes()).collect();
         let back = stream(&host).unwrap();
         assert_eq!(
             (back.root_signature, back.vs, back.ps),
@@ -678,7 +700,7 @@ mod tests {
 
         g.depth_stencil.back.write_mask = 0x3;
         g.mesh = Bytecode { at: 0xC000, bytes: 8 };
-        let host: Vec<u8> = host_stream(&g, 0, &[(Stage::Mesh, 0xC000, 8)]).iter().flat_map(|w| w.to_le_bytes()).collect();
+        let host: Vec<u8> = host_stream(&g, 0, &[(Stage::Mesh, 0xC000, 8)], None).iter().flat_map(|w| w.to_le_bytes()).collect();
         let mut kinds = Vec::new();
         let mut at = 0;
         while at < host.len() {

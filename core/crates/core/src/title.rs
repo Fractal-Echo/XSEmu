@@ -80,6 +80,12 @@ pub fn start(game: &Path, reserved: Reserved, sandbox: &Path, confine: fn(&Path)
     let folder = package.folder.clone();
     let sandbox = std::path::absolute(sandbox).map_err(|e| format!("{}: {e}", sandbox.display()))?;
     files::set_sandbox(&folder, &sandbox)?;
+    // The title's saves, per title id: without one, the save classes fail.
+    let id = if package.title_id.is_empty() { &package.identity } else { &package.title_id };
+    if !id.is_empty() && !id.starts_with('.') && id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+        // One title per process: a second start keeps the first title's folder.
+        let _ = xsemu_kernel::gameruntime::set_folder(sandbox.clone(), sandbox.join("saves").join(id));
+    }
     std::env::set_current_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     confine(&sandbox)?;
     let name = package.exe.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());

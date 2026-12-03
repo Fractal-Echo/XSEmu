@@ -22,6 +22,7 @@ pub mod errors;
 mod exports;
 #[cfg(windows)]
 pub mod files;
+pub mod gameruntime;
 #[cfg(windows)]
 pub mod host;
 #[cfg(windows)]
@@ -81,6 +82,7 @@ pub fn core_exports() -> Exports {
     let entries = [
         errors::exports(),
         files::exports(),
+        gameruntime::exports(),
         libloader::exports(),
         registry::exports(),
         sysinfo::exports(),
