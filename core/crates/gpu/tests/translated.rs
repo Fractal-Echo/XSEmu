@@ -67,6 +67,7 @@ fn run(warp: &Warp, translated: &Translated, case: &Case) -> Result<Drawn, Strin
 /// The typed DXGI format of each GFX10 format the image cases use.
 fn dxgi(gfx10: u32) -> u32 {
     match gfx10 {
+        7 => 56,
         20 => 42,
         21 => 43,
         22 => 41,

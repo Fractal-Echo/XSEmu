@@ -129,6 +129,21 @@ fn the_reference_reads_images_at_their_texels_and_nothing_outside() {
     assert_eq!(next_mip[14], 0, "mip 1 of a one-mip image");
 }
 
+/// The compared samples beside a store in the reference, by the one lane that runs them: each texel compared and then
+/// weighted (bilinear off the texels' centres, so each weight shows), a border's red compared, and a UNORM image's
+/// reference clamped to [0, 1] and compared as the format's integers.
+#[test]
+fn the_reference_compares_each_texel_before_it_filters() {
+    for case in cases().into_iter().filter(|c| c.name.starts_with("image-samples-beside-stores")) {
+        let d = dump_of(&case, 0, 0);
+        let got: Vec<f32> = d[d.len() - 8..].iter().map(|&v| f32::from_bits(v)).collect();
+        for (k, want) in [0.3, 0.79, 1.0, 1.0, 1.0, 1.0, 1.0].into_iter().enumerate() {
+            assert!((got[k] - want).abs() < 1e-6, "{} v{}: {} for {want}", case.name, 100 + k, got[k]);
+        }
+        assert!((0.0..=1.0).contains(&got[7]), "{}: {}", case.name, got[7]);
+    }
+}
+
 #[test]
 fn the_reference_reads_constants_after_the_code_through_its_address() {
     for case in cases().into_iter().filter(|c| c.name.starts_with("getpc")) {

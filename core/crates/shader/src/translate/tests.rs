@@ -808,6 +808,36 @@ fn samples_beside_stores_filter_the_write_view_in_valid_dxil() {
     }
 }
 
+/// Compared samples at level 0 and at a level beside a store, of each image kind D3D compares, through a T# the
+/// translation tells apart from the store's only as it runs, under every comparison and address mode, point and
+/// bilinear: where it names the stored image, each of the write view's texels is compared and then filtered in the
+/// shader.
+#[test]
+fn compared_samples_beside_stores_filter_the_write_view_in_valid_dxil() {
+    for dim in [0, 1, 4, 5] {
+        for (filtering, filter) in [("point", 0), ("bilinear", 1 << 20 | 1 << 22)] {
+            let mut a = crate::testing::Asm::new();
+            image_descriptors(&mut a);
+            for k in 0..8u32 {
+                let words = [k | k << 3 | k << 6 | k << 12, 0xFFF << 12, filter, (k % 3) << 30];
+                for (n, &x) in words.iter().enumerate() {
+                    a.sop1("s_mov_b32", Operand::Sgpr(48 + 4 * k as u8 + n as u8), Operand::Literal(x));
+                }
+            }
+            a.image("image_store", 4, 0, 8, 0, 0x1, dim);
+            for k in 0..8u8 {
+                let name = if k % 2 == 0 { "image_sample_c_lz" } else { "image_sample_c_l" };
+                a.image(name, 8 + k, 0, 16, 48 + 4 * k, 0x1, dim);
+            }
+            let name = format!("compared-samples-beside-stores-{dim}-{filtering}");
+            let t = translate(&with_images(a.finish())).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((t.samplers.len(), t.samples), (8, 8), "{name}");
+            assert!(t.uav_loads, "{name}");
+            check(&name, &t);
+        }
+    }
+}
+
 /// Cube samples of every level form (from the quad's derivatives, with a bias, given derivatives, level 0, a level) and
 /// compared ones, a compared sample from the quad's derivatives of a 2D array, and offset gathers, in a pixel program;
 /// and a compared sample at a level in a compute program, which takes shader model 6.7.
@@ -932,11 +962,14 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
             a.image(name, 8, 0, 16, 48, 0xF, 1);
         })
     };
-    for name in ["image_sample_d", "image_sample_c_lz", "image_sample_c_l", "image_sample_lz_o"] {
+    for name in ["image_sample_d", "image_sample_c", "image_sample_b", "image_sample_lz_o"] {
         assert_eq!(
             sample_beside(name, [0, 0xFFF << 12, 0, 0]),
-            format!("{name} with a sample other than a plain one at level 0 or at a level {beside}")
+            format!("{name} with a sample other than a plain or compared one at level 0 or at a level {beside}")
         );
+    }
+    for name in ["image_sample_c_lz", "image_sample_c_l"] {
+        assert_eq!(sample_beside(name, [3 << 12, 0xFFF << 12, 0, 0]), "translated", "{name}");
     }
     assert_eq!(
         refusal(&|a| {

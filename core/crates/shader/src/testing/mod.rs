@@ -3083,7 +3083,12 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// host's bilinear weights off texel centres round its own way); then gathers through the stored image's write view,
 /// gathered in the shader: with clamp, with mirror and the border, and compared (less); and, by one lane in each wave
 /// alone, four texels of a third image stored and then gathered through another T# of it, which only the write view
-/// sees (a read view needn't see a store from the same dispatch). Then each
+/// sees (a read view needn't see a store from the same dispatch), and compared samples of them filtered in the shader
+/// (bilinear with clamp and less, off the texels' centres so each weight shows, at level 0 and at the level 0; point
+/// with an opaque white border and less or equal, outside the image and on a texel equal to the reference); then,
+/// through another T# of a fourth image (R16 UNORM) stored to outside it, compared samples that show the reference
+/// clamped to [0, 1] (at an opaque white and an opaque black border) and both it and the texels compared as the
+/// format's integers (equal to a texel's value plus 0.3 of a step), and a bilinear one. Then each
 /// 32-bit image atomic, returning the value before it and not, on uint, sint and float images (a
 /// float image's in compare-exchange loops), one with A16, each lane at its own texel. Gathers come before the atomics:
 /// one channel of an RGBA8 unorm and an RGBA8 uint image with wrap and with mirror and clamp, and of an R32 float 2D
@@ -3334,7 +3339,12 @@ fn image_cases() -> Vec<Case> {
         let floats = dump.iter().map(|o| *o == v(16)).collect();
         out.push(image_case(format!("image-d16-a16-{wave:?}"), wave, a.finish(), images, dump, floats));
 
-        let images = vec![image(0, 22, 1, [4, 4, 1], true), image(1, 56, 1, [4, 4, 1], false), image(2, 22, 1, [4, 4, 1], true)];
+        let images = vec![
+            image(0, 22, 1, [4, 4, 1], true),
+            image(1, 56, 1, [4, 4, 1], false),
+            image(2, 22, 1, [4, 4, 1], true),
+            image(3, 7, 1, [4, 4, 1], true),
+        ];
         let mut a = Asm::new();
         prologue(&mut a, 1);
         a.sop1("s_mov_b32", Sgpr(4), Int(0));
@@ -3387,7 +3397,7 @@ fn image_cases() -> Vec<Case> {
         a.smem("s_load_dwordx8", 72, 2, 0, Some(Sgpr(6)));
         a.smem("s_load_dwordx8", 80, 2, 64, None);
         a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
-        for r in 72..76 {
+        for r in (72..76).chain(100..108) {
             a.v("v_mov_b32", r, &[Literal((-1.0f32).to_bits())]);
         }
         let exec = if wave == Wave::W32 { "s_mov_b32" } else { "s_mov_b64" };
@@ -3402,8 +3412,41 @@ fn image_cases() -> Vec<Case> {
         a.v("v_mov_b32", 76, &[Literal(0.25f32.to_bits())]);
         a.v("v_mov_b32", 77, &[Literal(0.25f32.to_bits())]);
         a.image("image_gather4_lz", 72, 76, 72, 48, 0x1, 1);
+        let compared = [
+            (92, [2 | 2 << 3 | 1 << 12, 0xFFF << 12, 1 << 20 | 1 << 22, 0]),
+            (96, [6 | 2 << 3 | 3 << 12, 0xFFF << 12, 0, 2 << 30]),
+            (100, [6 | 2 << 3 | 6 << 12, 0xFFF << 12, 0, 1 << 30]),
+            (64, [2 | 2 << 3 | 2 << 12, 0xFFF << 12, 0, 0]),
+        ];
+        for (at, words) in compared {
+            for (k, x) in words.into_iter().enumerate() {
+                a.sop1("s_mov_b32", Sgpr(at + k as u8), Literal(x));
+            }
+        }
+        let sample = |a: &mut Asm, name: &str, vdst: u8, ssamp: u8, reference: f32, x: f32, y: f32| {
+            for (r, value) in [(90, reference), (91, x), (92, y), (93, 0.0)] {
+                a.v("v_mov_b32", r, &[Literal(value.to_bits())]);
+            }
+            a.image(name, vdst, 90, 72, ssamp, 0x1, 1);
+        };
+        sample(&mut a, "image_sample_c_lz", 100, 92, 3.0, 0.3, 0.2);
+        sample(&mut a, "image_sample_c_l", 101, 92, 2.0, 0.3, 0.2);
+        sample(&mut a, "image_sample_c_lz", 102, 96, 1.0, -0.1, 0.2);
+        sample(&mut a, "image_sample_c_l", 103, 96, 2.5, 0.3, 0.2);
+        a.smem("s_load_dwordx8", 80, 2, 96, None);
+        a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
+        a.image("image_store", 78, 40, 80, 0, 0x1, 1);
+        a.sop1("s_mov_b32", Sgpr(6), Literal(96));
+        a.smem("s_load_dwordx8", 72, 2, 0, Some(Sgpr(6)));
+        a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
+        let (row, _) = linear_pitches(4, 4, 2);
+        let texel = u32::from(texel_byte(3, row + 2)) | u32::from(texel_byte(3, row + 3)) << 8;
+        sample(&mut a, "image_sample_c_lz", 104, 96, 1.5, -0.1, 0.2);
+        sample(&mut a, "image_sample_c_lz", 105, 100, -0.5, -0.1, 0.2);
+        sample(&mut a, "image_sample_c_lz", 106, 64, (texel as f32 + 0.3) / 65535.0, 0.375, 0.375);
+        sample(&mut a, "image_sample_c_l", 107, 92, 0.25, 0.3, 0.2);
         a.sop1(exec, ExecLo, Sgpr(88));
-        let dump: Vec<Operand> = (4..19).chain(20..40).chain(64..68).chain(72..76).map(v).collect();
+        let dump: Vec<Operand> = (4..19).chain(20..40).chain(64..68).chain(72..76).chain(100..108).map(v).collect();
         let floats = vec![true; dump.len()];
         out.push(image_case(format!("image-samples-beside-stores-{wave:?}"), wave, a.finish(), images, dump, floats));
 

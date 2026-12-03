@@ -20,12 +20,14 @@
 //! through a cube-array view (every cube T# is one on the host) at the direction its face and face coordinates name
 //! ([`cube_direction`]). An integer format has no filtering on the host, so a sample of one reads the texel under its
 //! coordinates, clamped (`Translated::samples` counts samples), and a compared or cube sample of one reads 0; a write
-//! view has no sampling, so a sample through one is filtered in the shader ([`Filter`]). The gathers at level 0 or at
-//! a level (`image_gather4_lz`, `_l`, compared too, each with texel offsets `_o`) gather one channel of a 2D image's or
-//! 2D array's read view (`TextureGather`, `TextureGatherCmp` with the S# itself, the offsets 6-bit signed as D3D's
-//! programmable gather offsets are; a compared gather of an integer format gives 0, as the host compares floats only);
-//! one told apart from a store's T# as the program runs gathers, at the store's slot, the write view's four texels in
-//! the shader as a bilinear sample's at level 0 would read them, with the S#'s addressing, border colour and comparison.
+//! view has no sampling, so a sample through one is filtered in the shader ([`Filter`]), a compared one as D3D's
+//! comparison filter does: each texel compared, in the format's precision ([`Against`]), and then the results filtered.
+//! The gathers at level 0 or at a level (`image_gather4_lz`, `_l`, compared too, each with texel offsets `_o`) gather
+//! one channel of a 2D image's or 2D array's read view (`TextureGather`, `TextureGatherCmp` with the S# itself, the
+//! offsets 6-bit signed as D3D's programmable gather offsets are; a compared gather of an integer format gives 0, as
+//! the host compares floats only); one told apart from a store's T# as the program runs gathers, at the store's slot,
+//! the write view's four texels in the shader as a bilinear sample's at level 0 would read them, with the S#'s
+//! addressing, border colour and comparison.
 //! The host gathers from the view's first level only, so a gather at a level is taken where its level is the constant
 //! 0 ([`level_is_zero`]), as a D3D or Vulkan gather's always is, and lowered as the gather at level 0.
 //! `image_get_resinfo` reads no view: it works the size out from the T#'s own fields in SGPRs ([`resinfo`]). A view's
@@ -35,19 +37,18 @@
 //! in order, to `v[vdata]` on, and a store writes the ones it picks, the rest 0; with D16 16 bits each, two to a VGPR,
 //! and with A16 the address likewise; a compared sample's one result is each channel it picks. Refused by name:
 //! `image_load_mip` from an image the program also stores to or may (a write view is one mip), a sample from an image
-//! the program also stores to, a sample other than a plain one at level 0 or at a level, and a cube sample, from one a
-//! store may reach through another descriptor, a gather from one it also stores to, a gather with texel offsets from
-//! one a store may reach through another descriptor, a gather of other than one channel,
-//! at a level other than the constant 0 or at a level from derivatives or a bias, a sample with texel offsets, a
-//! compared sample with a bias or derivatives (shader model 6.8), a compared or offset access with A16 addresses, a
-//! load beside a store through a T# at an SGPR offset, loads and stores of cube images and every access to a
-//! multisampled one, TFE and LWE, 64-bit and D16 atomics, and the atomics DXIL has no operation for (`inc`, `dec` and
-//! the float ones).
+//! the program also stores to, a sample other than a plain or compared one at level 0 or at a level, and a cube sample,
+//! from one a store may reach through another descriptor, a gather from one it also stores to, a gather with texel
+//! offsets from one a store may reach through another descriptor, a gather of other than one channel, at a level other
+//! than the constant 0 or at a level from derivatives or a bias, a sample with texel offsets, a compared sample with a
+//! bias or derivatives (shader model 6.8), a compared or offset access with A16 addresses, a load beside a store
+//! through a T# at an SGPR offset, loads and stores of cube images and every access to a multisampled one, TFE and LWE,
+//! 64-bit and D16 atomics, and the atomics DXIL has no operation for (`inc`, `dec` and the float ones).
 
 use std::collections::HashMap;
 
 use super::descriptors::{Bank, Follows, Origin, constant, follow, trace};
-use super::formats::{SINT, UINT, element};
+use super::formats::{SINT, UINT, UNORM, element};
 use super::{Ctx, NU, PlaceSampler, RN, RO, Refusal, Result, Slot, Type, Value};
 use crate::binding::{MAX_TABLES, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE};
 use crate::container::HwStage;
@@ -191,9 +192,12 @@ fn sampling(op: Op) -> Option<Sampling> {
     Some(Sampling { lod, compare, offset, gather })
 }
 
-/// `image_sample_lz`: the one sample a write view's texels are filtered in the shader for ([`Filter`]).
+/// `image_sample_lz`, `image_sample_l` and their compared forms: the samples a write view's texels are filtered in the
+/// shader for ([`Filter`]).
 const PLAIN_LZ: Sampling = Sampling { lod: Lod::Zero, compare: false, offset: false, gather: false };
 const PLAIN_L: Sampling = Sampling { lod: Lod::Level, ..PLAIN_LZ };
+const COMPARED_LZ: Sampling = Sampling { compare: true, ..PLAIN_LZ };
+const COMPARED_L: Sampling = Sampling { compare: true, ..PLAIN_L };
 
 /// What a 32-bit image atomic does: DXIL's `AtomicBinOp` code, and whether its operand is negated first (`sub` as an
 /// add), or a compare-swap.
@@ -250,8 +254,9 @@ pub(super) fn reads_sampler(op: Op) -> bool {
 /// a load beside one is refused by name, as is a mip load that may read the write view (it is one mip). A
 /// sample from the same constant descriptor as a store is refused by name. One told apart as the program runs samples
 /// the read view, or at the store's slot filters the write view's texels in the shader as its S# says as the program runs
-/// ([`Filter`]), so it must be `image_sample_lz` or `image_sample_l`; others are refused by name. Its S# is constant (a
-/// static sampler, which `statics` places on the host) or read from a table or a sampler heap, by one load or followed.
+/// ([`Filter`]), so it must be `image_sample_lz` or `image_sample_l`, or their compared forms; others are refused by
+/// name. Its S# is constant (a static sampler, which `statics` places on the host) or read from a table or a sampler
+/// heap, by one load or followed.
 pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut PlaceSampler<'_>) -> Result<(Bounds, Follows)> {
     let mut found = Vec::new();
     let mut follows = Follows::default();
@@ -323,17 +328,18 @@ pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut Plac
             View::WriteIfStoredAt(_) if is_sample(*op) && *dim == 3 => {
                 return Err(Refusal::Form(*op, "a cube sample from an image a store may reach through another descriptor"));
             }
-            View::WriteIfStoredAt(_) if is_sample(*op) && !matches!(sampling(*op), Some(PLAIN_LZ | PLAIN_L)) => {
-                return Err(Refusal::Form(
-                    *op,
-                    "a sample other than a plain one at level 0 or at a level from an image a store may reach through another descriptor",
-                ));
+            View::WriteIfStoredAt(_) if is_sample(*op) && !matches!(sampling(*op), Some(PLAIN_LZ | PLAIN_L | COMPARED_LZ | COMPARED_L)) => {
+                return Err(Refusal::Form(*op, BESIDE_REFUSED));
             }
             _ => {}
         }
     }
     Ok((found.into_iter().map(|(at, _, _, b)| (at, b)).collect(), follows))
 }
+
+/// Why a sample beside a store that isn't one [`Filter`] filters is refused.
+const BESIDE_REFUSED: &str =
+    "a sample other than a plain or compared one at level 0 or at a level from an image a store may reach through another descriptor";
 
 /// Why a T# of constant zeros is refused: a null descriptor, which the hardware reads as 0 and writes nowhere through.
 const NULL_T: &str = "a T# of constant zeros (a null descriptor)";
@@ -542,7 +548,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         let at: Vec<Value> = (0..3).map(|c| if c < coords { address[c] } else { undef }).collect();
         return image_atomic(cx, m, a, kind, write, class, &at);
     }
-    let level = (op == Op::ImageSampleL).then(|| address[coords]);
+    let level = sampled.filter(|s| !s.gather && s.lod == Lod::Level).map(|_| address[coords]);
     let (class, views, write) = views(cx, &bound, position, read, class, m, level);
     let word3 = (!store && views.contains(&true)).then(|| cx.get(Slot::from(m.srsrc) + 3));
     let sampler = bound.sampler.as_ref().map(|at| sampler_of_bound(cx, at, compared));
@@ -590,8 +596,8 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
                     _ if written => {
                         let word3 = word3.expect("a write view's T# word 3");
                         let filter = Filter::read(cx, m.ssamp);
-                        let against = reference.filter(|_| compared).map(|r| (r, compare_func(cx, m.ssamp)));
-                        gathered_written(cx, view, &filter, at, m.dim, channel, word3, against, float)
+                        let against = reference.filter(|_| compared).map(|r| Against::read(cx, m, r));
+                        gathered_written(cx, view, &filter, at, m.dim, channel, word3, against.as_ref(), float)
                     }
                     (true, true) => never_or_compared(cx, m.ssamp, |cx| gathered(cx, view, sampler, at, offsets, channel, reference, true)),
                     (false, _) => gathered(cx, view, sampler, at, offsets, channel, None, float),
@@ -618,7 +624,8 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
                     let above = level_above_0(cx, m.ssamp, level);
                     minified = cx.b.bin(BinOp::Or, minified, above);
                 }
-                filtered(cx, view, &filter, &address[..coords], m.dim, minified)
+                let against = reference.map(|r| (Against::read(cx, m, r), word3.expect("a write view's T# word 3")));
+                filtered(cx, view, &filter, &address[..coords], m.dim, minified, against.as_ref().map(|(a, w)| (a, *w)))
             } else if sampling {
                 nearest(cx, view, written, &address[..coords], m.dim, float)
             } else {
@@ -626,7 +633,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
                 let at: Vec<Value> = (0..3).map(|c| if c < coords { address[c] } else { undef }).collect();
                 texture_load(cx, view, mip, &at, float)
             };
-            let channels = match word3.filter(|_| written && gather.is_none()) {
+            let channels = match word3.filter(|_| written && gather.is_none() && !compared) {
                 Some(word3) => (0..4).map(|c| select(cx, word3, c, &channels, float)).collect(),
                 None => channels,
             };
@@ -897,8 +904,8 @@ fn components(cx: &mut Ctx<'_, '_>, regs: &[u32], comps: usize, a16: bool, float
 
 /// Which views an access may take (the read view, the write view or either, as [`View`] says) and the switch value
 /// that picks a block for each: the T#'s number class, plus 3 where the write view is the one; and the write view's
-/// index where it may take it. A sample that reads past its first level ([`past_level_0`], or for `image_sample_l` at
-/// `level`, [`reads_past_level_0`]), or whose S# asks for what [`filtered`] doesn't do ([`Filter::unfiltered`]), takes the
+/// index where it may take it. A sample that reads past its first level ([`past_level_0`], or for a sample at `level`,
+/// [`reads_past_level_0`]), or whose S# asks for what [`filtered`] doesn't do ([`Filter::unfiltered`]), takes the
 /// read view, as the write view holds the first level only.
 fn views(
     cx: &mut Ctx<'_, '_>,
@@ -1048,8 +1055,7 @@ fn never_or_compared(cx: &mut Ctx<'_, '_>, ssamp: u8, compared: impl FnOnce(&mut
 
 /// A gather of channel `channel` (before the T#'s DST_SEL in `word3` picks it) through the write view `view`, gathered
 /// here as [`taps`] reads a bilinear sample at level 0 with `f`'s addressing and border colour: the four texels in
-/// D3D's order (the console's), as four i32 values. Compared (`compared`: the reference and the S#'s comparison), each
-/// is 1.0 where the comparison of the reference with the texel passes, else 0.
+/// D3D's order (the console's), as four i32 values. Compared, each is 1.0 where `compared` passes the texel, else 0.
 #[allow(clippy::too_many_arguments)]
 fn gathered_written(
     cx: &mut Ctx<'_, '_>,
@@ -1059,7 +1065,7 @@ fn gathered_written(
     dim: u8,
     channel: u32,
     word3: Value,
-    compared: Option<(Value, Value)>,
+    compared: Option<&Against>,
     float: bool,
 ) -> Vec<Value> {
     let undef = cx.b.module.undef(cx.t.i32);
@@ -1083,13 +1089,74 @@ fn gathered_written(
     [1, 3, 2, 0]
         .into_iter()
         .map(|k| {
-            let Some((reference, func)) = compared else { return texels[k] };
+            let Some(against) = compared else { return texels[k] };
             let t = cx.bitcast(texels[k], cx.t.f32);
-            let pass = compares(cx, func, reference, t);
+            let pass = against.passes(cx, t);
             let (one, zero) = (cx.i32(0x3F80_0000), cx.i32(0));
             cx.b.select(pass, one, zero)
         })
         .collect()
+}
+
+/// What a compared sample or gather through a write view compares each texel with, as D3D's comparison filter does: the
+/// reference, under the S#'s DEPTH_COMPARE_FUNC, in the T#'s format's precision. For a UNORM format (`scale` 2^n - 1
+/// for its first channel's n bits) the reference is clamped to [0, 1] (a NaN to 0) and both it and the texel are scaled
+/// to the format's integers and rounded to nearest even, as D3D quantizes the reference to the format; any other
+/// format compares the floats as they are.
+struct Against {
+    /// The reference, quantized for a UNORM format (f32).
+    reference: Value,
+    func: Value,
+    /// 2^n - 1 for a UNORM format of n bits, else 0 (f32).
+    scale: Value,
+    /// Whether the format is UNORM (i1).
+    unorm: Value,
+}
+
+impl Against {
+    /// The comparison of `reference` (f32) of the access `m`, with its T# and S# in SGPRs.
+    fn read(cx: &mut Ctx<'_, '_>, m: &Mimg, reference: Value) -> Against {
+        let word1 = cx.get(Slot::from(m.srsrc) + 1);
+        let k = cx.i32(20);
+        let format = cx.b.bin(BinOp::LShr, word1, k);
+        let k = cx.i32(0x1FF);
+        let format = cx.b.bin(BinOp::And, format, k);
+        let element = element(cx, format);
+        let width = element.first_width(cx);
+        let k = cx.i32(UNORM.into());
+        let is_unorm = cx.b.cmp(Pred::IEq, element.nf, k);
+        let zero = cx.i32(0);
+        let has = cx.b.cmp(Pred::INe, width, zero);
+        let unorm = cx.b.bin(BinOp::And, is_unorm, has);
+        let k = cx.i32(31);
+        let width = cx.b.bin(BinOp::And, width, k);
+        let one = cx.i32(1);
+        let top = cx.b.bin(BinOp::Shl, one, width);
+        let max = cx.b.bin(BinOp::Sub, top, one);
+        let max = cx.b.cast(CastOp::UIToFP, max, cx.t.f32);
+        let none = cx.f32(0.0);
+        let scale = cx.b.select(unorm, max, none);
+        let (low, high) = (cx.f32(0.0), cx.f32(1.0));
+        let clamped = cx.op_call("dx.op.binary.f32", 35, cx.t.f32, &[cx.t.f32, cx.t.f32], RN, &[reference, low]);
+        let clamped = cx.op_call("dx.op.binary.f32", 36, cx.t.f32, &[cx.t.f32, cx.t.f32], RN, &[clamped, high]);
+        let quantized = quantized(cx, clamped, scale);
+        let reference = cx.b.select(unorm, quantized, reference);
+        let func = compare_func(cx, m.ssamp);
+        Against { reference, func, scale, unorm }
+    }
+
+    /// Whether `texel` (f32) passes.
+    fn passes(&self, cx: &mut Ctx<'_, '_>, texel: Value) -> Value {
+        let quantized = quantized(cx, texel, self.scale);
+        let texel = cx.b.select(self.unorm, quantized, texel);
+        compares(cx, self.func, self.reference, texel)
+    }
+}
+
+/// `x` times `scale` rounded to nearest even (f32s).
+fn quantized(cx: &mut Ctx<'_, '_>, x: Value, scale: Value) -> Value {
+    let x = cx.b.bin(BinOp::Mul, x, scale);
+    cx.op_call("dx.op.unary.f32", 26, cx.t.f32, &[cx.t.f32], RN, &[x])
 }
 
 /// The S# in SGPRs from `ssamp`'s DEPTH_COMPARE_FUNC (i32).
@@ -1392,11 +1459,23 @@ impl Filter {
 /// A float image's sample at level 0 through the write view `view`, filtered here as `f` says, at the float coordinates
 /// `c`: each axis's one or two texels addressed by its mode, outside the image the border colour, weighted and summed
 /// in the order the reference interpreter sums them, both ways and the one the filter picks kept. A layer is the
-/// nearest one. Its four channels as raw bits.
-fn filtered(cx: &mut Ctx<'_, '_>, view: Value, f: &Filter, c: &[Value], dim: u8, minified: Value) -> Vec<Value> {
+/// nearest one. Its four channels as raw bits. Compared (`compared`, with the T#'s word 3), each texel is the channel
+/// DST_SEL's x picks, outside the image the border colour's red, and is 1.0 where the comparison passes it, else 0,
+/// before it is weighted: percentage-closer filtering, as D3D's comparison filter compares each texel and then
+/// filters, its one result in each channel.
+fn filtered(
+    cx: &mut Ctx<'_, '_>,
+    view: Value,
+    f: &Filter,
+    c: &[Value],
+    dim: u8,
+    minified: Value,
+    compared: Option<(&Against, Value)>,
+) -> Vec<Value> {
     let [mag, min] = f.linear;
     let linear = cx.b.select(minified, min, mag);
-    let (bilinear, point) = (filtered_as(cx, view, f, true, c, dim), filtered_as(cx, view, f, false, c, dim));
+    let bilinear = filtered_as(cx, view, f, true, c, dim, compared);
+    let point = filtered_as(cx, view, f, false, c, dim, compared);
     bilinear.into_iter().zip(point).map(|(a, b)| cx.b.select(linear, a, b)).collect()
 }
 
@@ -1497,7 +1576,16 @@ fn border_colour(cx: &mut Ctx<'_, '_>, f: &Filter) -> Vec<Value> {
 }
 
 /// [`filtered`] with bilinear filtering or point sampling.
-fn filtered_as(cx: &mut Ctx<'_, '_>, view: Value, f: &Filter, linear: bool, c: &[Value], dim: u8) -> Vec<Value> {
+#[allow(clippy::too_many_arguments)]
+fn filtered_as(
+    cx: &mut Ctx<'_, '_>,
+    view: Value,
+    f: &Filter,
+    linear: bool,
+    c: &[Value],
+    dim: u8,
+    compared: Option<(&Against, Value)>,
+) -> Vec<Value> {
     let undef = cx.b.module.undef(cx.t.i32);
     let taps = taps(cx, view, f, linear, c, dim);
     let border = border_colour(cx, f);
@@ -1505,11 +1593,25 @@ fn filtered_as(cx: &mut Ctx<'_, '_>, view: Value, f: &Filter, linear: bool, c: &
     for (at, inside, w) in taps {
         let at: Vec<Value> = (0..3).map(|i| at.get(i).copied().unwrap_or(undef)).collect();
         let texel = texture_load(cx, view, undef, &at, true);
-        let values: Vec<Value> = (0..4)
-            .map(|ch| {
-                let v = cx.bitcast(texel[ch], cx.t.f32);
+        let texel: Vec<Value> = match compared {
+            Some((_, word3)) => vec![select(cx, word3, 0, &texel, true)],
+            None => texel,
+        };
+        let values: Vec<Value> = texel
+            .iter()
+            .enumerate()
+            .map(|(ch, &t)| {
+                let v = cx.bitcast(t, cx.t.f32);
                 let v = match inside {
                     Some(inside) => cx.b.select(inside, v, border[ch]),
+                    None => v,
+                };
+                let v = match compared {
+                    Some((against, _)) => {
+                        let pass = against.passes(cx, v);
+                        let (one, zero) = (cx.f32(1.0), cx.f32(0.0));
+                        cx.b.select(pass, one, zero)
+                    }
                     None => v,
                 };
                 match w {
@@ -1520,7 +1622,7 @@ fn filtered_as(cx: &mut Ctx<'_, '_>, view: Value, f: &Filter, linear: bool, c: &
             .collect();
         sum = if sum.is_empty() { values } else { sum.iter().zip(values).map(|(&s, v)| cx.b.bin(BinOp::Add, s, v)).collect() };
     }
-    sum.into_iter().map(|v| cx.bitcast(v, cx.t.i32)).collect()
+    (0..4).map(|ch| cx.bitcast(sum[ch % sum.len()], cx.t.i32)).collect()
 }
 
 /// Texel `i` of an axis `n` texels long under SQ_TEX_CLAMP `mode`, as the host addresses it, and for a border mode

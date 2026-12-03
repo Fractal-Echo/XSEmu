@@ -154,6 +154,15 @@ impl Element {
         cx.b.bin(BinOp::Or, a, b)
     }
 
+    /// Its first channel's width in bits (i32), 0 with none.
+    pub fn first_width(&self, cx: &mut Ctx<'_, '_>) -> Value {
+        let k = cx.i64(15);
+        let field = cx.b.bin(BinOp::LShr, self.layout, k);
+        let field = cx.b.cast(CastOp::Trunc, field, cx.t.i32);
+        let k = cx.i32(0x3F);
+        cx.b.bin(BinOp::And, field, k)
+    }
+
     /// The four channels (i32 bits) of the element in `dwords` (its first byte at bit 0): the missing ones x, y and z 0
     /// and alpha one.
     pub fn unpack(&self, cx: &mut Ctx<'_, '_>, dwords: &[Value; 4]) -> [Value; 4] {

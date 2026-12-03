@@ -1095,7 +1095,8 @@ impl State {
     /// outside the image. Outside it a load reads 0 in the format's channels and the defaults in the missing ones (0,
     /// and 1 for alpha), as D3D defines it and WARP gives it; the console's hardware is assumed to agree. A load gives
     /// the channels `dmask` picks; a store writes four, packed as integers (wrapped to the channel's width) or 32-bit
-    /// floats.
+    /// floats. A compared sample or gather compares in the format's precision, as D3D's comparison filter does: for a
+    /// UNORM format the reference clamped to [0, 1], and it and each texel as the format's integers.
     fn image(&mut self, op: Op, m: &Mimg, memory: &mut [(u64, Vec<u8>)]) -> Result<(), String> {
         let name = op.name();
         let form = sample_form(name);
@@ -1207,15 +1208,25 @@ impl State {
                     false => f32::from_bits(self.v[l][base + lead + k]),
                 };
                 let reference = f32::from_bits(self.v[l][base + offset + bias]);
-                let passes = |t: f32| match compare {
-                    0 => false,
-                    1 => reference < t,
-                    2 => reference == t,
-                    3 => reference <= t,
-                    4 => reference > t,
-                    5 => reference != t,
-                    6 => reference >= t,
-                    _ => true,
+                let passes = |t: f32| {
+                    let (reference, t) = match number {
+                        "unorm" => {
+                            let max = ((1u64 << widths[0]) - 1) as f32;
+                            let clamped = if reference > 0.0 { reference.min(1.0) } else { 0.0 };
+                            ((clamped * max).round_ties_even(), (t * max).round_ties_even())
+                        }
+                        _ => (reference, t),
+                    };
+                    match compare {
+                        0 => false,
+                        1 => reference < t,
+                        2 => reference == t,
+                        3 => reference <= t,
+                        4 => reference > t,
+                        5 => reference != t,
+                        6 => reference >= t,
+                        _ => true,
+                    }
                 };
                 let shift = if form.offset {
                     let o = self.v[l][base];
