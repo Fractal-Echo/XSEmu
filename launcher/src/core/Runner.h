@@ -9,6 +9,8 @@
 #include <QStringList>
 #include <QVariantMap>
 
+class QUrl;
+
 // A runner is a program that can run a game for the launcher: a third-party port that
 // we start as a separate program (we never link or copy their code). The list is curated in
 // runners/catalog.json (RunnerCatalog: fetched from main, cached, built in as the fallback): every
@@ -84,7 +86,7 @@ struct RunnerSpec {
     QStringList remotes;     //   fetched from in order until one has the pin; empty: cloneUrl()
     // Other homes of the same repository, tried in order when its own forge fails (a network error, a
     // timeout, any HTTP error such as 404, 451 or a 5xx): a copy kept in sync elsewhere, such as the one
-    // on git.gtahub.st. They serve the same releases and commits, so a download, a clone or an update
+    // on the community mirror. They serve the same releases and commits, so a download, a clone or an update
     // check from one is held to the same pins (assetSha256, fileSha256, commit, tree).
     struct Mirror {
         QString forge;    // its web root: empty for GitHub, else a Gitea or Forgejo server
@@ -227,9 +229,9 @@ struct RunnerSpec {
     // True when the list pins something installable on this OS (a tag with asset and hash, or a commit).
     bool isPinned() const;
     QString repoUrl() const;     // the repository's web page: https://github.com/<repo>, or <forge>/<repo>
-    QString forgeName() const;   // who answers for the repository, for people: "GitHub", or the forge's host
+    QString forgeName() const;   // who answers for the repository, for people: "GitHub", a named forge's name, or the forge's host
     QString downloadUrl() const; // the asset or source archive: assetUrl, else the forge's release download URL
-    QString sourceLabel() const; // where it comes from, for people: "github.com/<repo>", "<forge host>/<repo>", or the archive's host and path
+    QString sourceLabel() const; // where it comes from, for people: placeLabel() of its repository, or of its archive
     QString cloneUrl() const;    // BuildFromSource from Git: repoUrl().git
     QStringList fetchUrls() const; // remotes, else {cloneUrl()}; then each mirror's clone URL not among them
     // The spec as each of its homes serves it, in the order they are tried: itself, then a copy per
@@ -239,6 +241,12 @@ struct RunnerSpec {
     // Who served this URL, for people: the sourceLabel() of the mirror it came from, else the runner's
     // own sourceLabel() (its repository, its assetUrl and its remotes).
     QString labelFor(const QString& url) const;
+    // A place for people: "<host><path>", or for a forge people know by a name (the community mirror)
+    // "<name>: <path>", so its host is shown only where the full address is (a tooltip).
+    static QString placeLabel(const QUrl& url);
+    // The text with every address and "<host>/<path>" label on a named forge put as placeLabel(): for
+    // log lines, errors and install records that hold one (written by tools or by older launchers).
+    static QString forPeople(const QString& text);
     QString dataDir() const;     // runners\<id>: install record, app\, and the runner's own data
     QString installDir() const;  // runners\<id>\app (release) or runners\<id>\bin (built)
     QString checkoutDir() const; // runners\<id>\s: the source checkout (short: deep paths break some builds)

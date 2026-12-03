@@ -162,7 +162,7 @@ How the launcher gets it (`src/core/RunnerCatalog.cpp`):
   sets it, and it must be https too, or plain http to this PC.
 
 **Mirrors.** A runner's `mirrors` lists other homes of the same repository, in the order they are
-tried: a copy kept in sync elsewhere, such as the runner's copy on [git.gtahub.st](https://gtahub.st),
+tried: a copy kept in sync elsewhere, such as the runner's copy on [the community mirror](https://gtahub.st),
 which mirrors the public projects in this field. Each is a `forge` (absent: GitHub) and `repo`, with an
 `assetUrl` when it serves the asset somewhere other than its release download URL. When the runner's
 own forge fails (a network error, a timeout, any HTTP error such as 404, 451 or a 5xx), the launcher

@@ -430,6 +430,7 @@ public:
         const bool newerRelease = known.kind == RunnerUpdate::Kind::Release && !m_spec.custom && !known.tag.isEmpty()
                                   && RunnerUpdate::isNewerTag(known.tag, m_spec.pinnedVersion());
         m_repo->setText(RunnerUi::repoLine(m_spec, newerRelease ? known.tag : QString()));
+        m_repo->setToolTip(m_spec.isLocal() ? QString() : m_spec.repo.isEmpty() ? m_spec.downloadUrl() : m_spec.repoUrl());
         const bool fromMirror = !st.installedVersion.isEmpty() && !st.installedFrom.isEmpty()
                                 && st.installedFrom.compare(m_spec.sourceLabel(), Qt::CaseInsensitive) != 0;
         m_mirror->setText(fromMirror ? QStringLiteral("%1 \u00B7 installed from this mirror").arg(st.installedFrom) : QString());

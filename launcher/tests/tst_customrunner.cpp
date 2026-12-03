@@ -346,7 +346,7 @@ void TestCustomRunner::pinSurvivesRestartWithoutChangingRecommendations()
     QCOMPARE(spec->pinnedVersion(), spec->commit);
     QCOMPARE(spec->artifacts.first().second, QStringLiteral("victory.exe"));
     QCOMPARE(spec->fetches.size(), 1);
-    // the tables come from the git.gtahub.st copy of upstream VIctory: GitHub's is under a DMCA block
+    // the tables come from the community mirror's copy of upstream VIctory: GitHub's is under a DMCA block
     QVERIFY2(spec->fetches.first().url.startsWith(QLatin1String("https://git.gtahub.st/")), qPrintable(spec->fetches.first().url));
     // the fork's own CLI, read at import, decides the pre-cache command: a "warm" fork gets warm
     QVERIFY(spec->supportsPrecache());

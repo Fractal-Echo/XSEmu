@@ -17,6 +17,7 @@
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QUrl>
 
 #include <algorithm>
 
@@ -120,6 +121,8 @@ private slots:
     void mirrorsAreReadAndABrokenOneLeavesTheEntryOut();
     void aFailingAddressHandsTheFetchToTheNext();
     void everyAddressFailingKeepsTheListAndNamesEach();
+    void theCommunityMirrorIsShownByItsName();
+    void whatPeopleSeeOfABuiltInRunnerNeverShowsTheMirrorsHost();
 
 private:
     QTemporaryDir m_dir;
@@ -566,7 +569,7 @@ void TestRunnerCatalog::mirrorsAreReadAndABrokenOneLeavesTheEntryOut()
                                             QStringLiteral("https://git.gtahub.st/github/owner--mirrored/releases/download/v1.0.0/mirrored.zip"),
                                             QStringLiteral("https://github.com/someone/mirrored/releases/download/v1.0.0/mirrored.zip"),
                                             QStringLiteral("https://files.example.com/v1.0.0/mirrored.zip")}));
-    QCOMPARE(r.labelFor(r.downloadUrls().at(1)), QStringLiteral("git.gtahub.st/github/owner--mirrored"));
+    QCOMPARE(r.labelFor(r.downloadUrls().at(1)), QStringLiteral("community mirror: github/owner--mirrored"));
     QCOMPARE(r.labelFor(r.downloadUrls().at(0)), r.sourceLabel());
     QCOMPARE(r.labelFor(r.downloadUrls().at(3)), QStringLiteral("files.example.com/v1.0.0/mirrored.zip"));
     // a source build clones its remotes, then each mirror that is not among them already
@@ -680,6 +683,63 @@ void TestRunnerCatalog::everyAddressFailingKeepsTheListAndNamesEach()
     QVERIFY(!fetch.fetch({QUrl(QStringLiteral("http://example.com/c.json"))}));
     QCOMPARE(done.size(), 1);
     QVERIFY(!fetch.fetching());
+}
+
+// The community mirror is named for people by what it is, not by its host: its host shows only in the
+// full address of a tooltip. Labels written by tools or older launchers are put the same way.
+void TestRunnerCatalog::theCommunityMirrorIsShownByItsName()
+{
+    const QString host = QUrl(QStringLiteral("https://git.gtahub.st")).host();
+    RunnerSpec r;
+    r.repo = QStringLiteral("github/owner--fork");
+    r.forge = QStringLiteral("https://git.gtahub.st/");
+    QCOMPARE(r.forgeName(), QStringLiteral("the community mirror"));
+    QCOMPARE(r.sourceLabel(), QStringLiteral("community mirror: github/owner--fork"));
+    QVERIFY(r.repoUrl().contains(host)); // the address itself is unchanged
+    QCOMPARE(RunnerSpec::placeLabel(QUrl(QStringLiteral("https://git.gtahub.st"))), QStringLiteral("community mirror"));
+    QCOMPARE(RunnerSpec::placeLabel(QUrl(QStringLiteral("https://codeberg.org/owner/name"))), QStringLiteral("codeberg.org/owner/name"));
+    QCOMPARE(RunnerSpec::forPeople(QStringLiteral("GET https://git.gtahub.st/github/a--b/releases/download/v1/b.zip (attempt 2)")),
+             QStringLiteral("GET community mirror: github/a--b/releases/download/v1/b.zip (attempt 2)"));
+    QCOMPARE(RunnerSpec::forPeople(QStringLiteral("fatal: unable to access 'https://GIT.GTAHUB.ST/github/a--b.git/': 404")),
+             QStringLiteral("fatal: unable to access 'community mirror: github/a--b.git/': 404"));
+    QCOMPARE(RunnerSpec::forPeople(QStringLiteral("git.gtahub.st/TrustNo1/Darner")), QStringLiteral("community mirror: TrustNo1/Darner"));
+    QCOMPARE(RunnerSpec::forPeople(QStringLiteral("from git.gtahub.st")), QStringLiteral("from community mirror"));
+    const QString untouched = QStringLiteral("GET https://github.com/owner/name and https://example.git.gtahub.st.example.org/x");
+    QCOMPARE(RunnerSpec::forPeople(untouched), untouched);
+}
+
+// Every text a built-in runner shows (its card, picker, dialogs, the labels of each place it is
+// fetched from) holds no address or host of the community mirror; the catalog's addresses do.
+void TestRunnerCatalog::whatPeopleSeeOfABuiltInRunnerNeverShowsTheMirrorsHost()
+{
+    const QString host = QUrl(QStringLiteral("https://git.gtahub.st")).host();
+    const QList<RunnerSpec> runners = RunnerCatalog::parse(RunnerCatalog::builtIn()).runners;
+    QVERIFY(!runners.isEmpty());
+    bool anyOnTheMirror = false;
+    for (const RunnerSpec& r : runners) {
+        QStringList shown{r.name, r.author, r.badge, r.recommendWhy, r.summary, r.note, r.disclaimer, r.buildNote, r.runtimeHint,
+                          r.precacheNote, r.forgeName(), r.sourceLabel()};
+        for (const RunnerSpec::Option& o : r.options)
+            shown << o.label << o.description;
+        for (const RunnerSpec::Setting& s : r.settings)
+            shown << s.label << s.description << s.labels;
+        for (const RunnerSpec::PrecacheStep& p : r.precache)
+            shown << p.label << p.nothingNote;
+        for (const RunnerSpec& home : r.homes())
+            shown << home.sourceLabel() << home.forgeName();
+        QStringList addresses = r.downloadUrls();
+        if (r.install == RunnerSpec::Install::BuildFromSource)
+            addresses << r.fetchUrls();
+        for (const RunnerSpec::Fetch& f : r.fetches)
+            addresses << f.url;
+        for (const QString& url : addresses) {
+            anyOnTheMirror = anyOnTheMirror || url.contains(host, Qt::CaseInsensitive);
+            shown << r.labelFor(url) << RunnerSpec::forPeople(url);
+        }
+        for (const QString& text : shown)
+            QVERIFY2(!text.contains(host, Qt::CaseInsensitive), qPrintable(r.id + QStringLiteral(": ") + text));
+    }
+    QVERIFY(anyOnTheMirror); // the catalog still fetches from it
 }
 
 QTEST_GUILESS_MAIN(TestRunnerCatalog)

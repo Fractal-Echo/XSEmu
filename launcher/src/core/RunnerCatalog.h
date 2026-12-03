@@ -66,7 +66,7 @@ struct RunnerCatalog {
     // when it could not be written whole.
     static bool save(const QByteArray& document);
     // Where runners/catalog.json on main is fetched from, in order: raw.githubusercontent.com, then the
-    // copy of this repository on git.gtahub.st, which is kept in sync with it
+    // copy of this repository on the community mirror, which is kept in sync with it
     static QList<QUrl> defaultUrls();
     // Why the launcher will not fetch a catalog from this URL (empty when it will): https only, or plain
     // http to this PC itself, which is how the tests serve one. Every redirect is held to it too.

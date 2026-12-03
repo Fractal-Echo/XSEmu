@@ -796,27 +796,27 @@ void TestControllers::xtxSettingsReachItsRuns()
 }
 
 // The runners whose GitHub homes are gone (404, or the DMCA block's 451) come from their copies on
-// git.gtahub.st: the repository the card names and asks for updates, every Git source, and the files a
+// the community mirror: the repository the card names and asks for updates, every Git source, and the files a
 // build fetches. The runners GitHub still serves keep it first, with the copy after it. This feed keeps
 // every curated source as it ships.
 void TestControllers::runnersGitHubLostComeFromTheirCopies()
 {
-    const QString gtahub = QStringLiteral("https://git.gtahub.st/");
+    const QString mirror = QStringLiteral("https://git.gtahub.st/");
     for (const char* id : {"victory-7900xtx", "victory-dexnom", "coolfox"}) {
         const RunnerSpec* r = Runners::find(QLatin1String(id));
         QVERIFY2(r, id);
         QCOMPARE(r->forge, QStringLiteral("https://git.gtahub.st"));
-        QVERIFY2(r->sourceLabel().startsWith(QLatin1String("git.gtahub.st/github/")), qPrintable(r->sourceLabel()));
-        QVERIFY2(r->cloneUrl().startsWith(gtahub), qPrintable(r->cloneUrl()));
+        QVERIFY2(r->sourceLabel().startsWith(QLatin1String("community mirror: github/")), qPrintable(r->sourceLabel()));
+        QVERIFY2(r->cloneUrl().startsWith(mirror), qPrintable(r->cloneUrl()));
         QVERIFY2(r->fetchUrls().contains(r->cloneUrl()), id);
         QVERIFY2(!r->author.isEmpty(), id); // the copy's path ("github/<owner>--<name>") names no owner to show
         for (const RunnerSpec::Fetch& fetch : r->fetches)
-            QVERIFY2(fetch.url.startsWith(gtahub), qPrintable(fetch.url));
+            QVERIFY2(fetch.url.startsWith(mirror), qPrintable(fetch.url));
     }
     // GitHub has no source of these two left: every one is a copy
     for (const char* id : {"victory-7900xtx", "victory-dexnom"}) {
         for (const QString& url : Runners::find(QLatin1String(id))->fetchUrls())
-            QVERIFY2(url.startsWith(gtahub), qPrintable(url));
+            QVERIFY2(url.startsWith(mirror), qPrintable(url));
     }
     QCOMPARE(Runners::find(QStringLiteral("victory-dexnom"))->fetches.size(), 1);
     for (const char* id : {"mandy", "victory-lite"}) {
@@ -826,7 +826,7 @@ void TestControllers::runnersGitHubLostComeFromTheirCopies()
         QCOMPARE(urls.size(), 2);
         QCOMPARE(urls.first(), r->cloneUrl());
         QVERIFY2(urls.first().startsWith(QLatin1String("https://github.com/")), qPrintable(urls.first()));
-        QVERIFY2(urls.last().startsWith(gtahub), qPrintable(urls.last()));
+        QVERIFY2(urls.last().startsWith(mirror), qPrintable(urls.last()));
     }
 }
 

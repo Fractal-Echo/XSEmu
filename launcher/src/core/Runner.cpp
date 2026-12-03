@@ -100,7 +100,67 @@ QString RunnerSpec::repoUrl() const
     return root + QLatin1Char('/') + repo;
 }
 
-QString RunnerSpec::forgeName() const { return forge.isEmpty() ? QStringLiteral("GitHub") : QUrl(forge).host(); }
+namespace {
+
+// Forges people know by a name rather than their host. The community mirror keeps copies of runners
+// whose own homes are gone.
+struct NamedForge {
+    QString host;
+    QString name;
+};
+
+const QList<NamedForge>& namedForges()
+{
+    static const QList<NamedForge> forges{{QUrl(QStringLiteral("https://git.gtahub.st")).host(), QStringLiteral("community mirror")}};
+    return forges;
+}
+
+QString forgeAlias(const QString& host)
+{
+    for (const NamedForge& forge : namedForges())
+        if (host.compare(forge.host, Qt::CaseInsensitive) == 0)
+            return forge.name;
+    return {};
+}
+
+} // namespace
+
+QString RunnerSpec::forgeName() const
+{
+    if (forge.isEmpty())
+        return QStringLiteral("GitHub");
+    const QString host = QUrl(forge).host();
+    const QString alias = forgeAlias(host);
+    return alias.isEmpty() ? host : QStringLiteral("the %1").arg(alias);
+}
+
+QString RunnerSpec::placeLabel(const QUrl& url)
+{
+    const QString alias = forgeAlias(url.host());
+    if (alias.isEmpty())
+        return url.host() + url.path();
+    const QString path = url.path().mid(1);
+    return path.isEmpty() ? alias : QStringLiteral("%1: %2").arg(alias, path);
+}
+
+QString RunnerSpec::forPeople(const QString& text)
+{
+    QString out = text;
+    for (const NamedForge& forge : namedForges()) {
+        const QRegularExpression address(QStringLiteral(R"((?<![\w.-])(?:https?://)?%1(?![\w-]|\.\w)(/[^\s'"<>]*)?)").arg(QRegularExpression::escape(forge.host)),
+                                         QRegularExpression::CaseInsensitiveOption);
+        QString replaced;
+        qsizetype at = 0;
+        for (auto it = address.globalMatch(out); it.hasNext();) {
+            const QRegularExpressionMatch m = it.next();
+            replaced += out.mid(at, m.capturedStart() - at);
+            replaced += placeLabel(QUrl(QStringLiteral("https://") + forge.host + m.captured(1)));
+            at = m.capturedEnd();
+        }
+        out = replaced + out.mid(at);
+    }
+    return out;
+}
 
 QString RunnerSpec::downloadUrl() const
 {
@@ -114,8 +174,7 @@ QString RunnerSpec::sourceLabel() const
 {
     if (isLocal())
         return QDir::toNativeSeparators(localSource);
-    const QUrl url(repo.isEmpty() ? downloadUrl() : repoUrl());
-    return url.host() + url.path();
+    return placeLabel(QUrl(repo.isEmpty() ? downloadUrl() : repoUrl()));
 }
 
 QString RunnerSpec::dataDir() const { return Paths::runnerDir(id); }
@@ -341,7 +400,7 @@ QString RunnerSpec::labelFor(const QString& url) const
             return home.sourceLabel();
         if (served) {
             const QUrl parsed(url); // a mirror that is only a download address
-            return parsed.host().isEmpty() ? url : parsed.host() + parsed.path();
+            return parsed.host().isEmpty() ? url : placeLabel(parsed);
         }
     }
     return sourceLabel();

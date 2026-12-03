@@ -632,7 +632,7 @@ RunnerManager::Status RunnerManager::status(const QString& id) const
     const QJsonObject rec = installRecord(id);
     if (!rec.isEmpty()) {
         s.installedVersion = rec.value(QLatin1String("version")).toString();
-        s.installedFrom = rec.value(QLatin1String("source")).toString();
+        s.installedFrom = RunnerSpec::forPeople(rec.value(QLatin1String("source")).toString());
         s.executable = QDir(spec->installDir()).filePath(rec.value(QLatin1String("executable")).toString());
         if (QFileInfo(spec->installDir() + QStringLiteral(".old")).isDir())
             s.previousVersion = rec.value(QLatin1String("previousVersion")).toString();
@@ -659,7 +659,7 @@ RunnerManager::Status RunnerManager::status(const QString& id) const
     }
     s.error = m_errors.value(id);
     if (s.error.isEmpty())
-        s.error = readJson(RunnerInstall::failurePath(id)).value(QLatin1String("error")).toString();
+        s.error = RunnerSpec::forPeople(readJson(RunnerInstall::failurePath(id)).value(QLatin1String("error")).toString());
     s.updateCheckedAt = m_updates->checkedAt();
     s.updateCheckFailed = m_updates->failed();
     if (!rec.isEmpty()) {

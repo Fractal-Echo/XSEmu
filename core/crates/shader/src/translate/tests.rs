@@ -271,7 +271,7 @@ fn vector_memory_past_v255_is_refused() {
     assert_eq!(
         translate(&p(cmpswap(255, true))).unwrap_err(),
         Refusal::Form(Op::GlobalAtomicCmpswap, "VGPRs past v255"),
-        "its new and compare values take two"
+        "its new and compare values need two"
     );
 }
 

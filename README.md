@@ -17,7 +17,7 @@ XSEmu Launcher is the desktop app. Add your game folders, browse your library, a
 runner plays each game. The launcher installs community runners on request, each pinned to a
 release or commit and checked against its SHA-256, shows which ones offer a shader pre-cache, moves
 saves between them, and updates itself. When a runner's GitHub or Codeberg home is down, blocked or
-gone, the launcher fetches it from that project's mirror on [gtahub.st](https://gtahub.st) instead,
+gone, the launcher fetches it from that project's copy on [the community mirror](https://gtahub.st) instead,
 held to the same SHA-256 or commit.
 
 ![XSEmu Launcher Library page with the Jump back in banner and the game grid](assets/readme/launcher-library.png)
@@ -39,7 +39,7 @@ them (`987651c` is the last commit with both).
 1. Download and extract `XSEmuLauncher-windows.zip` from
    [Releases](https://github.com/zortos293/XSEmu/releases).
 2. Open `XSEmuLauncher/bin/XSEmuLauncher.exe`.
-3. Add a folder with an unpacked game you own. Quick Start recommends a runner for your GPU; install
+3. Add a game folder. Quick Start recommends a runner for your GPU; install
    it, then launch the game from **Library**. **Runners** lists the others.
 
 Coming from 0.3.0: a game that was set to XSEmu Core now runs with your default runner, or the first
@@ -56,7 +56,7 @@ their own bugs; this repository makes no compatibility claims for any title.
 XSEmu Launcher runs on Windows 10 or 11, x64. Each runner lists its own needs on its card (GPU
 vendor, VRAM, the Direct3D 12 runtime on Windows 10). Runners that build from source need the
 toolchains the Runners page names (Git, Rust, the Visual Studio C++ build tools); the launcher can
-install them. You also need an unpacked copy of a title that you own. See [Legal](#legal).
+install them.
 
 ## Build and test
 
@@ -98,7 +98,6 @@ trademark of Microsoft.
 
 - This repository contains no game files, console firmware, SDK headers or
   binaries, keys, or dumps. Do not commit or share any of them.
-- Use XSEmu only with titles that you own and have unpacked yourself.
 - XSEmu does not decrypt packages and does not bypass DRM.
 - Runners run title code natively on your PC and are not a security sandbox. Run only titles and
   runners you trust.

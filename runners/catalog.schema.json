@@ -45,7 +45,7 @@
         },
         "mirrors": {
           "type": "array",
-          "description": "Other homes of the same repository (a copy kept in sync, such as the one on git.gtahub.st), tried in order when the runner's own forge fails: a network error, a timeout, any HTTP error such as 404, 451 or a 5xx. Downloads, clones, the update check and scripts/pin_runners.py all fall back to them, and a download from one is held to the same assetSha256, fileSha256, commit and tree. List only a copy that serves the pin. Launchers older than this field ignore it.",
+          "description": "Other homes of the same repository (a copy kept in sync, such as the one on the community mirror), tried in order when the runner's own forge fails: a network error, a timeout, any HTTP error such as 404, 451 or a 5xx. Downloads, clones, the update check and scripts/pin_runners.py all fall back to them, and a download from one is held to the same assetSha256, fileSha256, commit and tree. List only a copy that serves the pin. Launchers older than this field ignore it.",
           "items": {
             "type": "object",
             "additionalProperties": false,

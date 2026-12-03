@@ -1683,8 +1683,9 @@ void TestRunnerUpdate::theCardNamesTheMirrorACopyCameFrom()
         record.insert(QStringLiteral("source"), source);
         writeFile(runnerJson(spec->id), QJsonDocument(record).toJson());
     };
+    // a record an older launcher wrote names the mirror by its host; the card names it as people know it
     recordFrom(QStringLiteral("git.gtahub.st/github/owner--kelvaroq"));
-    QCOMPARE(s.runners.status(installId()).installedFrom, QStringLiteral("git.gtahub.st/github/owner--kelvaroq"));
+    QCOMPARE(s.runners.status(installId()).installedFrom, QStringLiteral("community mirror: github/owner--kelvaroq"));
     MainWindow w(s);
     w.resize(1280, 800);
     w.show();
@@ -1694,7 +1695,7 @@ void TestRunnerUpdate::theCardNamesTheMirrorACopyCameFrom()
     auto* mirror = w.findChild<QLabel*>(QStringLiteral("runnerMirror-") + installId());
     QVERIFY(mirror);
     QTRY_VERIFY(mirror->isVisible());
-    QVERIFY2(mirror->text().startsWith(QStringLiteral("git.gtahub.st/github/owner--kelvaroq")), qPrintable(mirror->text()));
+    QVERIFY2(mirror->text().startsWith(QStringLiteral("community mirror: github/owner--kelvaroq")), qPrintable(mirror->text()));
 
     // a copy its own forge served names no mirror
     recordFrom(spec->sourceLabel());

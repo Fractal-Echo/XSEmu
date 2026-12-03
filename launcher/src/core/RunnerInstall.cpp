@@ -246,7 +246,7 @@ void RunnerInstall::log(const QString& line)
 {
     if (!m_log.isOpen())
         return;
-    m_log.write(line.toUtf8());
+    m_log.write(RunnerSpec::forPeople(line).toUtf8());
     if (!line.endsWith(QLatin1Char('\n')))
         m_log.write("\n");
     m_log.flush();
@@ -291,10 +291,11 @@ void RunnerInstall::next()
     m_steps[m_index].run();
 }
 
-void RunnerInstall::fail(const QString& error)
+void RunnerInstall::fail(const QString& reason)
 {
     if (m_done)
         return;
+    const QString error = RunnerSpec::forPeople(reason);
     m_done = true;
     if (m_process && m_process->state() != QProcess::NotRunning)
         m_process->killTree();

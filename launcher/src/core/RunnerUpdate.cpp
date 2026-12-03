@@ -277,7 +277,7 @@ RunnerUpdate::Entry entryFromJson(const QJsonObject& o)
         entry.tag = o.value(QLatin1String("tag")).toString();
     }
     entry.publishedAt = QDateTime::fromString(o.value(QLatin1String("publishedAt")).toString(), Qt::ISODate);
-    entry.from = o.value(QLatin1String("from")).toString();
+    entry.from = RunnerSpec::forPeople(o.value(QLatin1String("from")).toString());
     return entry;
 }
 

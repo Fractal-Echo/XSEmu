@@ -33,7 +33,7 @@ stays when the asset is not a zip or a tar.gz, lacks the executable, a pinned fi
 runner copies (copyFiles), names a member outside the archive or the same member twice, or would take
 more than MAX_MEMBER_BYTES per file or MAX_ARCHIVE_MEMBERS members to read.
 
-A runner's `mirrors` (other homes of the same repository, such as its copy on git.gtahub.st) are
+A runner's `mirrors` (other homes of the same repository, such as its copy on the community mirror) are
 asked in order when its own forge fails: an HTTP error (a DMCA block's 451, a 404, a 5xx), no answer,
 or an answer that is not a release. The first home that answers with a release is the answer, under
 the same rules as above (a Gitea mirror needs its checksum file), and the report names the mirror.

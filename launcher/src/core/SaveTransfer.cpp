@@ -151,7 +151,7 @@ bool SaveTransfer::install(const Target& target, const Saves::Snapshot& snapshot
                            const Saves::Progress& progress, QString* error)
 {
     if (!target.format)
-        return fail(error, QStringLiteral("This runner doesn't have a verified GTA VI save format."));
+        return fail(error, QStringLiteral("This runner doesn't have a verified save format for this title."));
     if (SaveStore::exists(target.root, *target.format, snapshot.name)) {
         const auto old = SaveStore::read(target.root, *target.format, snapshot.name, error);
         if (!old)
