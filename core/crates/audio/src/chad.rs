@@ -30,7 +30,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -130,6 +130,9 @@ pub struct Stream {
     pending: Mutex<VecDeque<(u32, Command)>>,
     /// Touched by \`audio.dsp\` only, and held while it processes a block.
     engine: Mutex<Option<Vec<Convolver>>>,
+    /// Set by \`XDspDeactivate\` while it holds \`engine\`: after that \`audio.dsp\` touches none of
+    /// the title's buffers for this stream.
+    closed: AtomicBool,
 }
 
 static CONNECTIONS: Mutex<Vec<Arc<Connection>>> = Mutex::new(Vec::new());
@@ -228,6 +231,7 @@ pub(crate) extern "system" fn activate(
         status: Box::default(),
         pending: Mutex::new(VecDeque::with_capacity(QUEUE)),
         engine: Mutex::new(convolvers),
+        closed: AtomicBool::new(false),
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -239,13 +243,13 @@ pub(crate) extern "system" fn activate(
     S_OK
 }
 
-/// \`XDspDeactivate\`: after the commands it has, which the DSP finishes first.
+/// \`XDspDeactivate\`: after the commands it has, which the DSP finishes first. It returns once
+/// \`audio.dsp\` is done with the stream, as the title may free its buffers then.
 pub(crate) extern "system" fn deactivate(handle: *mut c_void) -> i32 {
     let Some(stream) = find(&STREAMS, handle) else {
         return E_INVALIDARG;
     };
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while !lock(&stream.pending).is_empty() && Instant::now() < deadline {
+    while !lock(&stream.pending).is_empty() {
         wake();
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -256,7 +260,10 @@ pub(crate) extern "system" fn deactivate(handle: *mut c_void) -> i32 {
         };
         all.swap_remove(at);
     }
-    drop(lock(&stream.engine));
+    let engine = lock(&stream.engine);
+    stream.closed.store(true, Ordering::Release);
+    lock(&stream.pending).clear();
+    drop(engine);
     stream.connection.active.fetch_sub(1, Ordering::AcqRel);
     STATS.streams.fetch_sub(1, Ordering::Relaxed);
     S_OK
@@ -290,6 +297,7 @@ fn wake() {
     static THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
     THREAD
         .get_or_init(|| {
+            let _scope = owner_scope(Owner::Audio);
             xsemu_telemetry::thread::spawn("audio.dsp", xsemu_telemetry::thread::Role::Audio, || {
                 let _scope = owner_scope(Owner::Audio);
                 loop {
@@ -309,7 +317,7 @@ fn process_submitted() {
         let mut ran = false;
         for stream in live {
             let mut engine = lock(&stream.engine);
-            loop {
+            while !stream.closed.load(Ordering::Acquire) {
                 let next = lock(&stream.pending).front().copied();
                 let Some((sequence, command)) = next else {
                     break;
@@ -683,6 +691,38 @@ mod tests {
         assert_eq!(disconnect(dsp), NOT_ALL_HANDLES_DEACTIVATED);
         assert_eq!(deactivate(s), S_OK);
         assert_eq!(deactivate(s), E_INVALIDARG);
+        assert_eq!(disconnect(dsp), S_OK);
+    }
+
+    /// Deactivation returns only after the DSP has run every command it had, as the title frees
+    /// the buffers then.
+    #[test]
+    fn deactivation_waits_for_the_commands_it_has() {
+        let (dsp, _base) = connect_one(1);
+        let response = layout(&vec![1e-3; 96_000], 1024);
+        let a = Activation {
+            kind: CONVOLUTION,
+            block_frames: 1024,
+            channels: 1,
+            response_floats: response.len() as u32,
+            response: response.as_ptr() as u64,
+            ..Activation::default()
+        };
+        let (s, _status) = stream(dsp, &a);
+        let input = vec![1.0f32; 1024];
+        let mut outputs = vec![vec![f32::NAN; 1024]; 8];
+        for output in &mut outputs {
+            let command = Command {
+                begin_scale: 1.0,
+                end_scale: 1.0,
+                input: input.as_ptr() as u64,
+                output: output.as_mut_ptr() as u64,
+                block_buffer_multiplier: 0,
+            };
+            assert_eq!(submit(s, &command, std::ptr::null_mut()), S_OK);
+        }
+        assert_eq!(deactivate(s), S_OK);
+        assert!(outputs.iter().all(|o| o.iter().all(|v| !v.is_nan())), "every block ran before it returned");
         assert_eq!(disconnect(dsp), S_OK);
     }
 
