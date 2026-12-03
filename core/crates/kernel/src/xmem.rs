@@ -995,7 +995,7 @@ mod tests {
             std::ptr::null_mut(),
             "a placeholder doesn't commit"
         );
-        let split = (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER).0;
+        let split = MEM_RELEASE.0 | MEM_PRESERVE_PLACEHOLDER.0;
         assert_eq!(virtual_free(whole as *mut c_void, 0x10_0000, split), 1);
 
         let replace = MEM_RESERVE.0 | MEM_REPLACE_PLACEHOLDER.0;
