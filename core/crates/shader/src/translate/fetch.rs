@@ -16,7 +16,7 @@ use crate::container::native::VsInput;
 use crate::dxil::BinOp;
 use crate::ir::Program;
 use crate::ir::effects::{Reg, effects};
-use crate::isa::Op;
+use crate::isa::{Format, Op};
 
 /// `D3D12_APPEND_ALIGNED_ELEMENT`: the element starts where the slot's previous one ends.
 pub const APPEND_ALIGNED: u32 = u32::MAX;
@@ -159,7 +159,7 @@ pub fn attributes(signature: &Signature, inputs: &[VsInput], layout: &[LayoutEle
 }
 
 /// Checks that a vertex program calls the fetch at most once, and with inputs, where its loads can stand for it: in its
-/// first block, after no VGPR is written, the inputs' VGPRs below v256.
+/// first block, which no branch returns to, after no VGPR or memory is written, the inputs' VGPRs below v256.
 pub(super) fn check_call(program: &Program, inputs: &[VsInput]) -> Result<()> {
     let calls = program.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.op == Op::SSwappcB64).count();
     if calls > 1 {
@@ -171,6 +171,9 @@ pub(super) fn check_call(program: &Program, inputs: &[VsInput]) -> Result<()> {
     if inputs.iter().any(|i| u32::from(i.vgpr) + 8 - i.mask.leading_zeros() > 256) {
         return Err(Refusal::Form(Op::SSwappcB64, "vertex inputs past v255"));
     }
+    if program.blocks.first().is_some_and(|b| !b.preds.is_empty()) {
+        return Err(Refusal::Form(Op::SSwappcB64, "a fetch call in a block a branch returns to"));
+    }
     let first = program.blocks.first().map_or(&[][..], |b| &b.insts[..]);
     for inst in first {
         if inst.op == Op::SSwappcB64 {
@@ -179,22 +182,35 @@ pub(super) fn check_call(program: &Program, inputs: &[VsInput]) -> Result<()> {
         if effects(inst, program.wave).writes.iter().any(|r| matches!(r, Reg::V(_))) {
             return Err(Refusal::Form(Op::SSwappcB64, "a fetch call after the program writes a VGPR"));
         }
+        if writes_memory(inst.op) {
+            return Err(Refusal::Form(Op::SSwappcB64, "a fetch call after the program writes memory"));
+        }
     }
     Err(Refusal::Form(Op::SSwappcB64, "vertex inputs with no fetch call in the program's first block"))
+}
+
+/// Whether `op` can write memory: a vector memory instruction that writes no VGPR (any that does is refused before
+/// this asks), or a scalar store or atomic.
+fn writes_memory(op: Op) -> bool {
+    match op.format() {
+        Format::Mubuf | Format::Mtbuf | Format::Mimg | Format::Flat | Format::Global | Format::Scratch => true,
+        Format::Smem => op.name().contains("store") || op.name().contains("atomic"),
+        _ => false,
+    }
 }
 
 impl Ctx<'_, '_> {
     /// Loads each input's attribute into its VGPRs; after the system values, in a prologue that binds `b1`.
     pub(super) fn fetch(&mut self, fetched: &[(VsInput, Attribute)]) {
+        let (vertex, instance) = (self.get(VGPR), self.get(VGPR + 3));
         for (input, a) in fetched {
             let index = match a.instance_rate {
-                None => self.get(VGPR),
+                None => vertex,
                 Some(rate) => {
                     let start = self.start_instance();
                     if rate == 0 {
                         start
                     } else {
-                        let instance = self.get(VGPR + 3);
                         let k = self.i32(rate.into());
                         let step = self.b.bin(BinOp::UDiv, instance, k);
                         self.b.bin(BinOp::Add, start, step)

@@ -338,7 +338,8 @@ fn host_buffer<'a>(raw: *mut c_void, at: u64) -> Option<(&'a ID3D12Resource, u64
 
 /// `ExecuteIndirect(signature, max commands, arguments, offset, count buffer, offset)`: a single draw, indexed draw or
 /// dispatch per command, run as the host's own with the pipeline set bound as for a direct one. Each command's own
-/// first instance stays in GPU memory, so `b1` gives 0 for it.
+/// first instance and first vertex stay in GPU memory, so `b1` gives 0 for both: a vertex program's vertex index and
+/// its per-instance fetches read as if the command started at vertex and instance 0.
 unsafe extern "system" fn execute_indirect(
     p: *mut Com<GraphicsList>,
     signature: *mut c_void,

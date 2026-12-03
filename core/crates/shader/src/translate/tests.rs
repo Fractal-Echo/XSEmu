@@ -1116,6 +1116,19 @@ fn a_vertex_program_that_calls_its_fetch_translates_to_valid_dxil() {
     };
     let written = vs(code(&|a| a.v("v_mov_b32", 9, &[Int(1)])), Wave::W64, &[(0, 0), (1, 1)], 3);
     assert_eq!(refused(&written), "s_swappc_b64 with a fetch call after the program writes a VGPR");
+    let stored = vs(code(&|a| a.buffer("buffer_store_dword", 0, 0, 8, Int(0), 0, true, false)), Wave::W64, &[(0, 0), (1, 1)], 3);
+    assert_eq!(refused(&stored), "s_swappc_b64 with a fetch call after the program writes memory");
+    let looped = vs(
+        code(&|a| {
+            let top = a.label();
+            a.place(top);
+            a.branch("s_cbranch_scc1", top);
+        }),
+        Wave::W64,
+        &[(0, 0), (1, 1)],
+        3,
+    );
+    assert_eq!(refused(&looped), "s_swappc_b64 with a fetch call in a block a branch returns to");
     let mut a = crate::testing::Asm::new();
     a.inst(
         Op::Exp,
