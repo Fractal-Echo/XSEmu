@@ -143,7 +143,7 @@ impl<K: Hash + Eq, T: PartialEq> Shared<K, T> {
     }
 
     fn get(&self, key: K, value: T) -> Arc<T> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut alive = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let alive = alive.get_or_insert_with(HashMap::new);
         if let Some(kept) = alive.get(&key).and_then(Weak::upgrade).filter(|k| **k == value) {

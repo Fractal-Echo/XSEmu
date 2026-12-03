@@ -149,9 +149,10 @@ Every subsystem reports into `core/crates/telemetry`. The contract has four part
 | `gpu.textures` | VRAM | Host textures (detiled) |
 | `gpu.targets` | VRAM | Render targets, depth, UAV textures |
 | `gpu.buffers` | VRAM | VRAM mirrors of hot title buffers |
-| `gpu.staging` | RAM | Upload and readback rings |
-| `gpu.descriptors` | VRAM | Descriptor heaps |
+| `gpu.staging` | RAM | Upload and readback rings: root constants, texture fills |
+| `gpu.descriptors` | RAM and VRAM | The host's descriptor heaps and the bindless tables (the title's own descriptor heaps are `title.graphics`) |
 | `gpu.raytracing` | VRAM | Acceleration structures and scratch (zero while RT is off) |
+| `gpu.objects` | RAM | The Core's own state behind the title's D3D12 objects: pipelines and their programs and code, lists, views, fences; never the title's memory, so never counted against its budget |
 | `shader.cache` | RAM | Translations and pipeline library mappings |
 | `audio` | RAM | Voices, decoded buffers |
 | `storage` | RAM | Read and decompression buffers |

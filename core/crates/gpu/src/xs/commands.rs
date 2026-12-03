@@ -55,7 +55,7 @@ fn buffer_copies<'a>(
     src_at: u64,
     bytes: u64,
 ) -> Vec<(&'a ID3D12Resource, u64, &'a ID3D12Resource, u64, u64)> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let mut out = Vec::new();
     let mut done = 0;
     for (d, d_off, d_len) in dst.pieces(dst_at, bytes) {
@@ -122,7 +122,7 @@ fn host_states(r: Option<&Resource>) -> fn(u32) -> u32 {
 }
 
 pub(super) fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_BARRIER> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     if list.is_null() {
         return Vec::new();
     }
@@ -224,7 +224,7 @@ pub(super) fn filled_transitions(count: u32, list: *const Barrier) -> Vec<Transi
 
 /// `ResourceBarrier` returns the console's "barrier actions" (u64): none to report.
 unsafe extern "system" fn resource_barrier<T: List>(p: *mut Com<T>, count: u32, list: *const Barrier) -> u64 {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let b = barriers(count, list);
     if !b.is_empty() {
         // SAFETY: barriers on live host resources.
@@ -574,7 +574,7 @@ type Pieces = Vec<(ID3D12Resource, u64, u64)>;
 /// `write` to write: the pieces of the title's buffer there (one per run of a buffer mapped out of
 /// order), else the title memory there seen as a heap, which the list's allocator keeps open.
 fn host_spans(rec: &Recorder, address: u64, len: u64, write: bool) -> Result<(Pieces, Option<Arc<Chunk>>), String> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     if let Some(r) = buffer_at(address) {
         let res = &r.inner;
         let at = address - res.address;
@@ -670,7 +670,7 @@ unsafe extern "system" fn write64_bottom<T: List>(p: *mut Com<T>, address: u64, 
     if flags != 0 {
         static SEEN: AtomicU32 = AtomicU32::new(0);
         if SEEN.fetch_or(flags, Ordering::Relaxed) & flags == 0 {
-            let _scope = owner_scope(Owner::TitleGraphics);
+            let _scope = owner_scope(Owner::GpuObjects);
             eprintln!("xsemu-core: d3d12_xs: {SITE}: timestamp flags {flags:#x}, the GPU's timestamp");
         }
         write_stamp(p, SITE, address);
@@ -851,7 +851,7 @@ fn fill<T: List>(p: *mut Com<T>, site: &'static str, dst: u64, bytes: u64, value
         }
     };
     let pattern: Vec<u32> = {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         value.iter().copied().cycle().take(((bytes.min(PATTERN) + unit) / 4) as usize).collect()
     };
     let (s, s_at) = match rec.staged(&pattern) {

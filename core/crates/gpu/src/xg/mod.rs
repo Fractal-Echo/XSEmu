@@ -2,7 +2,7 @@
 // licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
 // Changed for XSEmu on 2026-12-03: HRESULTs and paths for the Core; module docs, `exports()` for
 // the kernel instead of DLL export attributes, failure logging under `gpu.log_failures` and the
-// title-graphics owner scope (`checked`), the computer holding a `Surface`.
+// gpu.objects owner scope (`checked`), the computer holding a `Surface`.
 // Part of XSEmu, GPL-3.0-or-later; see THIRD_PARTY.md.
 //! The console's `xg_xs` library: texture and buffer layouts and the texture address computer
 //! (`CTextureAddressComputer`), as the console computes them for Series S (hardware version 4) by
@@ -45,9 +45,9 @@ use crate::xs::com::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, 
 
 /// Passes back what `body` returns, logging a failing result the first time `site` returns it
 /// (`gpu.log_failures`) with `inputs`, which never reads the title's output buffers.
-/// The heap work of every export and method is the title's graphics memory.
+/// The heap work of every export and method is the Core's (`gpu.objects`).
 fn checked(site: &'static str, inputs: impl FnOnce() -> String, body: impl FnOnce() -> i32) -> i32 {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     crate::xs::failures::failed_in("xg_xs", body(), site, inputs)
 }
 

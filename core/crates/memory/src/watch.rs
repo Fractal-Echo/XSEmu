@@ -204,7 +204,7 @@ impl Pages {
     /// `write` goes on after its call returned, until `done`; one still held for the same `owner`
     /// has finished, since the owner is in use again.
     pub fn pending(&mut self, write: u64, owner: u64, done: Done) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::CoreHeap);
         let mut pending = std::mem::take(&mut self.pending);
         pending.retain(|&(earlier, of, _)| {
             if of == owner {
@@ -319,7 +319,7 @@ impl Pages {
 
     /// Watches every page of `[address, address + len)` for writes.
     pub fn arm(&mut self, os: &impl Os, address: u64, len: u64) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::CoreHeap);
         self.settle();
         for at in span(address, len).step_by(PAGE) {
             let page = self.pages.entry(at).or_insert(Page { protection: 0, state: State::Unarmed, arms: 0 });
@@ -356,7 +356,7 @@ impl Pages {
     /// bytes whose bytes changed; a page the Core is still writing ([`writing`]) waits for the
     /// next time.
     pub fn take_written(&mut self, os: &impl Os, address: u64, len: u64) -> Vec<u64> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::CoreHeap);
         self.settle();
         let range = span(address, len);
         let takes = |a: &u64| !self.held(*a) && self.pages[a].arms > 0;
@@ -390,7 +390,7 @@ impl Pages {
     /// A write to `address` faulted: true when it was the first write to an armed page, which is
     /// now written and writable again, so the write can run again.
     pub fn fault(&mut self, os: &impl Os, address: u64) -> bool {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::CoreHeap);
         let at = address & !(P - 1);
         let Some(page) = self.pages.get(&at).copied() else { return false };
         match page.state {
@@ -409,7 +409,7 @@ impl Pages {
     /// OS's kernel, for a read into it): its watched pages are written now, writable, and its
     /// pages stay that way, armed later or not, until [`Pages::written`] with the id this returns.
     pub fn writing(&mut self, os: &impl Os, address: u64, len: u64) -> u64 {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::CoreHeap);
         self.settle();
         let pages = span(address, len);
         let armed: Vec<(u64, u32)> =
@@ -439,7 +439,7 @@ impl Pages {
     /// that aren't written are armed again from what they are now, and written ones keep it as
     /// the protection they get back.
     pub fn protected(&mut self, os: &impl Os, address: u64, len: u64) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::CoreHeap);
         let hit: Vec<(u64, State)> = self.pages.range(span(address, len)).map(|(&a, p)| (a, p.state)).collect();
         for (at, state) in hit {
             if state == State::Written {
@@ -473,7 +473,7 @@ impl Pages {
     /// One armed since (a take between the OS's change and this call) gets its access back,
     /// where it is still what the arming made it.
     pub fn replaced(&mut self, os: &impl Os, address: u64, len: u64) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::CoreHeap);
         let hit: Vec<(u64, State, u32)> = self.pages.range(span(address, len)).map(|(&a, p)| (a, p.state, p.protection)).collect();
         for (at, state, protection) in hit {
             if state == State::Armed && os.protection(at).is_some_and(|now| Some(now) == read_only(protection)) {
@@ -487,7 +487,7 @@ impl Pages {
     /// `[address, address + len)` now holds the memory `memory` (a physical page's own address
     /// space, one per 64 KiB, the same wherever it is mapped).
     pub fn mapped(&mut self, os: &impl Os, address: u64, len: u64, memory: u64) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::CoreHeap);
         for offset in (0..len).step_by(UNIT as usize) {
             let unit = address + offset;
             self.memory.insert(unit, memory + offset);
@@ -503,7 +503,7 @@ impl Pages {
 
     /// `[address, address + len)` no longer holds what [`Pages::mapped`] said.
     pub fn unmapped(&mut self, os: &impl Os, address: u64, len: u64) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::CoreHeap);
         for unit in (address..address.saturating_add(len)).step_by(UNIT as usize) {
             let Some(memory) = self.memory.remove(&unit) else { continue };
             let units = self.units.get_mut(&memory).expect("grouped");
@@ -561,7 +561,7 @@ impl Writing {
     /// `owner`, its `OVERLAPPED`): its pages stay held until `done` says it finished, which the
     /// next [`writing`], [`arm`] or [`take_written`] asks, or until `owner` starts another.
     pub fn until(mut self, owner: u64, done: impl FnMut() -> bool + Send + 'static) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::CoreHeap);
         if let Some(write) = self.0.take() {
             with(|p| p.pending(write, owner, Box::new(done)));
         }

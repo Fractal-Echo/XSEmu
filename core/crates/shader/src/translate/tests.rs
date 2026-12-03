@@ -487,11 +487,24 @@ fn pixel_programs_translate_to_valid_dxil() {
     check("pixel, upper-half lanes", &translate(&ps(lanes, Wave::W64, 0)).unwrap());
 }
 
+/// The line stipple coordinate, W, the front face and the ancillary word, read into a colour export, in both wave
+/// sizes; and the front face and the ancillary word (its sample index) in a program that runs per sample.
+#[test]
+fn pixel_system_values_translate_to_valid_dxil() {
+    for wave in [Wave::W32, Wave::W64] {
+        let code = assemble(vec![exp(0, 0xF, [2, 3, 4, 5], true), Item::I(sopp(Op::SEndpgm, 0))]);
+        let p = ps(code.clone(), wave, 1 << 1 | 1 << 7 | 1 << 11 | 1 << 12 | 1 << 13);
+        check(&format!("pixel system values {wave:?}"), &translate(&p).unwrap());
+        let per_sample = ps(code, wave, 1 << 0 | 1 << 12 | 1 << 13);
+        check(&format!("pixel system values per sample {wave:?}"), &translate(&per_sample).unwrap());
+    }
+}
+
 #[test]
 fn what_a_pixel_program_needs_and_isnt_in_is_refused_by_name() {
     let end = || Item::I(sopp(Op::SEndpgm, 0));
-    let front_face = ps(assemble(vec![exp(0, 1, [0; 4], true), end()]), Wave::W64, 1 << 12);
-    assert_eq!(translate(&front_face).unwrap_err(), Refusal::Form(Op::SNop, "FRONT_FACE"));
+    let pull_model = ps(assemble(vec![exp(0, 1, [0; 4], true), end()]), Wave::W64, 1 << 3);
+    assert_eq!(translate(&pull_model).unwrap_err(), Refusal::Form(Op::SNop, "PERSP_PULL_MODEL"));
     let two = ps(assemble(vec![exp(0, 1, [0; 4], true), end()]), Wave::W64, 1 << 1 | 1 << 2);
     assert_eq!(translate(&two).unwrap_err(), Refusal::Form(Op::SNop, "two perspective or two linear barycentric sets"));
     let compr = Item::I(inst(
