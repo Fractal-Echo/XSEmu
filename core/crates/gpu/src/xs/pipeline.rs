@@ -495,8 +495,13 @@ unsafe extern "system" fn set_pipeline_state(p: List, pipeline: *mut c_void) {
 }
 
 fn dispatch_with(p: List, site: &'static str, groups: impl FnOnce([u32; 3]) -> [u32; 3]) {
+    let issue = |l: &ID3D12GraphicsCommandList, threads| {
+        let [x, y, z] = groups(threads);
+        // SAFETY: a recording host list.
+        unsafe { l.Dispatch(x, y, z) }
+    };
     // SAFETY: the table only reaches these functions through our graphics lists.
-    if let Err((hr, why)) = unsafe { (*p).inner.rec.dispatch(groups) } {
+    if let Err((hr, why)) = unsafe { (*p).inner.rec.dispatch(issue) } {
         failed(hr, site, || format!("p = {p:?}: {why}; the dispatch is dropped"));
     }
 }

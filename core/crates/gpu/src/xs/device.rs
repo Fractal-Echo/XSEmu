@@ -33,6 +33,7 @@ use super::signature::RootSignature;
 use super::states;
 use super::views::{self, CbvDesc, SamplerDesc, SamplerDesc2, SamplerDescX, SrvDesc, UavDesc, Viewed};
 use crate::device::Gpu;
+use crate::formats::xg_layout;
 
 /// Descriptor sizes on the console, by heap type: CBV/SRV/UAV, sampler, RTV, DSV, unbounded
 /// sampler. Titles compute handles with them (and may assume them), so they are the console's,
@@ -647,7 +648,7 @@ unsafe extern "system" fn create_placed_x(
 }
 
 /// `GetResourceAllocationInfo`, a 16-byte struct return: the caller's buffer comes first, then the
-/// device (the C rule). The host's sizes, until the console's tiling arrives (Phase 7).
+/// device (the C rule). The resources one after another, as [`allocation_info_each`] lays them.
 unsafe extern "system" fn allocation_info(
     ret: *mut D3D12_RESOURCE_ALLOCATION_INFO,
     p: This,
@@ -655,20 +656,39 @@ unsafe extern "system" fn allocation_info(
     count: u32,
     descs: *const D3D12_RESOURCE_DESC,
 ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
-    let host: Vec<D3D12_RESOURCE_DESC> = if descs.is_null() {
-        Vec::new()
-    } else {
-        // SAFETY: the title's array of `count` descriptions.
-        unsafe { std::slice::from_raw_parts(descs, count as usize) }
-            .iter()
-            .map(|d| host_desc(d, true, |f| this(p).bindless.typed_uav(f)))
-            .collect()
-    };
-    // SAFETY: a valid device; the caller's return buffer.
-    unsafe {
-        *ret = this(p).gpu.device.GetResourceAllocationInfo(0, &host);
+    allocation_info_each(ret, p, &title_descs(count, descs.cast(), size_of::<D3D12_RESOURCE_DESC>()), std::ptr::null_mut())
+}
+
+/// One resource's size and alignment in title memory. A texture takes the console's layout
+/// ([`states::texture_surface`]), which the title's own data is tiled for; a buffer, and a texture
+/// whose layout family the Core hasn't checked against the console, take the host's, the latter
+/// logged under `gpu.log_failures`.
+fn allocation(p: This, d: &D3D12_RESOURCE_DESC) -> (u64, u64) {
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        let desc = xg_layout::Desc {
+            dimension: d.Dimension.0 as u32,
+            alignment: d.Alignment,
+            width: d.Width,
+            height: d.Height,
+            slices: d.DepthOrArraySize,
+            mips: d.MipLevels,
+            format: d.Format.0 as u32,
+            samples: d.SampleDesc.Count,
+            quality: d.SampleDesc.Quality,
+            layout: d.Layout.0 as u32,
+            flags: d.Flags.0 as u32,
+        };
+        match states::texture_surface(desc) {
+            Ok(surface) => return (surface.size(), surface.alignment()),
+            Err(hr) => {
+                super::failures::failed(hr, "ID3D12Device::GetResourceAllocationInfo", || format!("{desc:?}, the host's size instead"));
+            }
+        }
     }
-    ret
+    let host = host_desc(d, true, |f| this(p).bindless.typed_uav(f));
+    // SAFETY: a valid device and description.
+    let i = unsafe { this(p).gpu.device.GetResourceAllocationInfo(0, &[host]) };
+    (i.SizeInBytes, i.Alignment)
 }
 
 /// `GetCustomHeapProperties(node mask, heap type)`, a 20-byte struct return (the C rule, as
@@ -1061,7 +1081,7 @@ pub struct ResourceDesc1 {
 
 const _: () = assert!(size_of::<ResourceDesc1>() == 72);
 
-fn host_descs(p: This, count: u32, descs: *const u8, stride: usize) -> Vec<D3D12_RESOURCE_DESC> {
+fn title_descs(count: u32, descs: *const u8, stride: usize) -> Vec<D3D12_RESOURCE_DESC> {
     let _scope = owner_scope(Owner::TitleGraphics);
     if descs.is_null() {
         return Vec::new();
@@ -1070,26 +1090,20 @@ fn host_descs(p: This, count: u32, descs: *const u8, stride: usize) -> Vec<D3D12
         // SAFETY: the title's array of `count` descriptions `stride` bytes apart, each starting
         // with the PC's description.
         .map(|i| unsafe { descs.add(i * stride).cast::<D3D12_RESOURCE_DESC>().read_unaligned() })
-        .map(|d| host_desc(&d, true, |f| this(p).bindless.typed_uav(f)))
         .collect()
 }
 
 /// `GetResourceAllocationInfo1`/`2`: the resources one after another, each at its own alignment,
-/// as D3D12 lays them out; each one's offset and size in `each` when given. The host answers for
-/// each resource alone.
+/// as D3D12 lays them out; each one's offset and size in `each` when given, each sized by
+/// [`allocation`].
 fn allocation_info_each(
     ret: *mut D3D12_RESOURCE_ALLOCATION_INFO,
     p: This,
-    host: &[D3D12_RESOURCE_DESC],
+    descs: &[D3D12_RESOURCE_DESC],
     each: *mut D3D12_RESOURCE_ALLOCATION_INFO1,
 ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
     let _scope = owner_scope(Owner::TitleGraphics);
-    let infos = host.iter().map(|d| {
-        // SAFETY: a valid device and description.
-        let i = unsafe { this(p).gpu.device.GetResourceAllocationInfo(0, std::slice::from_ref(d)) };
-        (i.SizeInBytes, i.Alignment)
-    });
-    let (laid, info) = lay_out(infos);
+    let (laid, info) = lay_out(descs.iter().map(|d| allocation(p, d)));
     if !each.is_null() {
         // SAFETY: the title's array of one entry per description.
         unsafe { std::ptr::copy_nonoverlapping(laid.as_ptr(), each, laid.len()) };
@@ -1107,7 +1121,7 @@ fn lay_out(infos: impl Iterator<Item = (u64, u64)>) -> (Vec<D3D12_RESOURCE_ALLOC
     let laid = infos
         .map(|(size, align)| {
             failed |= size == u64::MAX;
-            let offset = end.next_multiple_of(align.max(1));
+            let offset = end.checked_next_multiple_of(align.max(1)).unwrap_or(u64::MAX);
             end = offset.saturating_add(size);
             alignment = alignment.max(align);
             D3D12_RESOURCE_ALLOCATION_INFO1 { Offset: offset, Alignment: align, SizeInBytes: size }
@@ -1125,7 +1139,7 @@ unsafe extern "system" fn allocation_info1(
     descs: *const D3D12_RESOURCE_DESC,
     each: *mut D3D12_RESOURCE_ALLOCATION_INFO1,
 ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
-    allocation_info_each(ret, p, &host_descs(p, count, descs.cast(), size_of::<D3D12_RESOURCE_DESC>()), each)
+    allocation_info_each(ret, p, &title_descs(count, descs.cast(), size_of::<D3D12_RESOURCE_DESC>()), each)
 }
 
 unsafe extern "system" fn allocation_info2(
@@ -1136,7 +1150,7 @@ unsafe extern "system" fn allocation_info2(
     descs: *const ResourceDesc1,
     each: *mut D3D12_RESOURCE_ALLOCATION_INFO1,
 ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
-    allocation_info_each(ret, p, &host_descs(p, count, descs.cast(), size_of::<ResourceDesc1>()), each)
+    allocation_info_each(ret, p, &title_descs(count, descs.cast(), size_of::<ResourceDesc1>()), each)
 }
 
 /// `GetCopyableFootprints`: the host's footprints of the host's form of the resource, which is
@@ -1327,9 +1341,7 @@ unsafe extern "system" fn create_placed(
     let hr: Hresult = (move || -> Hresult {
         // SAFETY: the title's heap pointer and description, or null.
         let (Some(heap), Some(desc)) = (unsafe { downcast::<Heap>(heap) }, unsafe { desc.as_ref() }) else { return E_INVALIDARG };
-        let host = host_desc(desc, true, |f| this(p).bindless.typed_uav(f));
-        // SAFETY: a valid device and description.
-        let bytes = unsafe { this(p).gpu.device.GetResourceAllocationInfo(0, &[host]) }.SizeInBytes;
+        let bytes = allocation(p, desc).0;
         let Some(address) = heap.inner.address(offset, bytes) else {
             eprintln!("xsemu-core: d3d12_xs: a placed resource of {bytes:#x} bytes at {offset:#x} is past its heap's end");
             return E_INVALIDARG;
@@ -1769,6 +1781,8 @@ mod tests {
         assert_eq!((all.SizeInBytes, all.Alignment), (0xc0_0000, 0x40_0000));
         let (_, failed) = lay_out([(0x100, 0x100), (u64::MAX, 0x100)].into_iter());
         assert_eq!(failed.SizeInBytes, u64::MAX);
+        let (each, failed) = lay_out([(u64::MAX, 0x100), (0x1_0000, 0x1_0000)].into_iter());
+        assert_eq!((each[1].Offset, failed.SizeInBytes), (u64::MAX, u64::MAX), "a resource after one the host can't make");
     }
 
     /// The function in the device's table slot named `method`, as a title would find it.

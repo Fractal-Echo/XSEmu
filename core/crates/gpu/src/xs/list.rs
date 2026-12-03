@@ -47,16 +47,6 @@ struct Recording {
     draw: DrawState,
 }
 
-/// One draw's counts: vertices or indices, instances, the first vertex or index, the base vertex of an indexed draw.
-#[derive(Clone, Copy, Debug)]
-pub struct Draw {
-    pub count: u32,
-    pub instances: u32,
-    pub start: u32,
-    pub base_vertex: Option<i32>,
-    pub start_instance: u32,
-}
-
 pub struct Recorder {
     pub kind: Kind,
     device: ComPtr<Device>,
@@ -220,10 +210,11 @@ impl Recorder {
         }
     }
 
-    /// Records a dispatch of the pipeline set, `groups` given its thread-group size: the host pipeline and root
-    /// signature, the bindless heaps, `b0` and `b1` from the compute root arguments by the program's root layout. A
-    /// closed list drops it, as the console does; `Err` says why an open list couldn't record it.
-    pub fn dispatch(&self, groups: impl FnOnce([u32; 3]) -> [u32; 3]) -> Result<(), (Hresult, String)> {
+    /// Records a dispatch of the pipeline set, which `issue` records on the host list given the program's thread-group
+    /// size, after the host pipeline and root signature, the bindless heaps, `b0` and `b1` from the compute root
+    /// arguments by the program's root layout. A closed list drops it, as the console does; `Err` says why an open
+    /// list couldn't record it.
+    pub fn dispatch(&self, issue: impl FnOnce(&ID3D12GraphicsCommandList, [u32; 3])) -> Result<(), (Hresult, String)> {
         let pipeline = {
             let r = self.lock();
             if r.current.is_none() {
@@ -242,7 +233,6 @@ impl Recorder {
         if let Some(k) = binder::unresolved_image_slot(&bindings, &program.heap_slots) {
             return Err((E_INVALIDARG, format!("the program reads images through root slot {k}, which names no shader-visible heap")));
         }
-        let groups = groups(*threads);
         let root = host_root(&self.device.inner).map_err(|hr| (hr, "the host has no binding contract root signature".to_string()))?;
         let _scope = owner_scope(Owner::TitleGraphics);
         let r = self.lock();
@@ -262,15 +252,15 @@ impl Recorder {
             l.SetPipelineState(&pso.host);
             l.SetComputeRootConstantBufferView(USER_DATA_PARAM, b0);
             l.SetComputeRootConstantBufferView(BINDINGS_PARAM, b1);
-            l.Dispatch(groups[0], groups[1], groups[2]);
         }
+        issue(l, *threads);
         Ok(())
     }
 
-    /// `DrawInstanced` or `DrawIndexedInstanced` with the graphics pipeline set: each stage's `b0` from its program's
-    /// layout and the graphics root arguments, `b1` with the draw's first instance, and the draw state the segment
-    /// doesn't have yet.
-    pub fn draw(&self, draw: Draw) -> Result<(), (Hresult, String)> {
+    /// A draw of the graphics pipeline set, which `issue` records on the host list after each stage's `b0` from its
+    /// program's layout and the graphics root arguments, `b1` with the draw's first instance `start_instance`, and
+    /// the draw state the segment doesn't have yet.
+    pub fn draw(&self, start_instance: u32, issue: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<(), (Hresult, String)> {
         let pipeline = {
             let r = self.lock();
             if r.current.is_none() {
@@ -306,7 +296,7 @@ impl Recorder {
             }
         }
         let Some(mut bindings) = shared else { return Err((E_INVALIDARG, "the pipeline has no stages".into())) };
-        bindings.start_instance = draw.start_instance;
+        bindings.start_instance = start_instance;
         let root =
             graphics_root(&self.device.inner).map_err(|hr| (hr, "the host has no binding contract graphics root signature".to_string()))?;
         let mut r = self.lock();
@@ -337,11 +327,8 @@ impl Recorder {
                 l.SetGraphicsRootConstantBufferView(user_data_param(stage), a);
             }
             l.SetGraphicsRootConstantBufferView(GRAPHICS_BINDINGS_PARAM, b1);
-            match draw.base_vertex {
-                None => l.DrawInstanced(draw.count, draw.instances, draw.start, draw.start_instance),
-                Some(base) => l.DrawIndexedInstanced(draw.count, draw.instances, draw.start, base, draw.start_instance),
-            }
         }
+        issue(l);
         Ok(())
     }
 }
