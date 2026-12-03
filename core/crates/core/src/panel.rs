@@ -109,15 +109,21 @@ fn background_compiles() -> Row {
 /// Draws and dispatches skipped while their pipeline compiles: in all, and per second over the last second or more.
 fn skipped_compiling() -> Row {
     use xsemu_gpu::xs::{compile, pipeline_stats::STATS as s};
+    if !compile::is_async() {
+        return Row::new("skipped while compiling", "none: pipelines compile in their creation call");
+    }
     if !compile::skips() {
-        return Row::new("skipped while compiling", "off (gpu.skip_compiling): draws wait for their compile");
+        return Row::new("skipped while compiling", "off (gpu.skip_compiling): draws and dispatches wait for their compile");
     }
     static LAST: std::sync::Mutex<Option<(std::time::Instant, u64, f64)>> = std::sync::Mutex::new(None);
     let now = get(&s.skipped);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let (at, then, rate) = last.get_or_insert((std::time::Instant::now(), now, 0.0));
     let elapsed = at.elapsed().as_secs_f64();
-    if elapsed >= 1.0 {
+    if elapsed > 5.0 {
+        // The overlay was closed meanwhile: start over rather than average over the time it was hidden.
+        (*at, *then, *rate) = (std::time::Instant::now(), now, 0.0);
+    } else if elapsed >= 1.0 {
         *rate = (now - *then) as f64 / elapsed;
         (*at, *then) = (std::time::Instant::now(), now);
     }
