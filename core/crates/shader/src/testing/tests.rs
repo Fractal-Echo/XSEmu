@@ -202,6 +202,38 @@ fn the_reference_takes_16_bit_halves_and_keeps_the_other_half() {
 }
 
 #[test]
+fn the_reference_takes_packed_halves_by_opsel_and_opsel_hi() {
+    use super::half_float::{narrow, widen};
+    let case = cases().into_iter().find(|c| c.name == "packed-32").unwrap();
+    for t in [0u32, 1, 5, 17, 31, 40, 63] {
+        let [x, y, z] = [0x9E37_79B9u32, 0x85EB_CA6B, 0xC2B2_AE35].map(|k| t.wrapping_mul(k) & 0xFBFF_FBFF);
+        let (lo, hi) = (|w: u32| w & 0xFFFF, |w: u32| w >> 16);
+        let s16 = |w: u32| i32::from(w as u16 as i16);
+        let h = |w: u32| widen(w as u16);
+        let d = dump_of(&case, 0, t);
+        assert_eq!(d[10], (lo(x) + lo(y)) & 0xFFFF | ((hi(x) + hi(y)) & 0xFFFF) << 16, "wrapping adds of each half");
+        assert_eq!(d[11], (hi(x) + lo(y)).min(0xFFFF) | (lo(x) + hi(y)).min(0xFFFF) << 16, "crossed halves, clamped");
+        assert_eq!(
+            d[15],
+            (s16(lo(x)) + 3) as u32 & 0xFFFF | ((s16(hi(x)) + 1) as u32 & 0xFFFF) << 16,
+            "an inline integer is sign-extended to 32 bits, so its high half is -1"
+        );
+        assert_eq!(d[17], ((hi(x) * 0x4000) & 0xFFFF) << 16, "an integer operation reads an inline float as its fp32 bits");
+        let one = narrow((f64::from(h(hi(x))) + 1.0).clamp(0.0, 1.0));
+        assert_eq!(
+            d[1],
+            u32::from(one) | u32::from(narrow(f64::from(h(lo(x))).clamp(0.0, 1.0))) << 16,
+            "an f16 inline float's high half is 0"
+        );
+        let mix = f64::from(h(hi(x)).abs().mul_add(h(hi(y)), -h(lo(z))));
+        assert_eq!(d[30], z & 0xFFFF_0000 | u32::from(narrow(mix)), "v_fma_mixlo_f16 keeps the high half");
+        let fmac = |a: u32, b: u32, c: u32| u32::from(narrow(f64::from(h(a).mul_add(h(b), h(c)))));
+        assert_eq!(d[32], fmac(lo(x), lo(y), lo(z)) | fmac(hi(x), hi(y), hi(z)) << 16, "VOP2's v_pk_fmac_f16");
+        assert_eq!(h(hi(d[33])), h(hi(z)), "v_pk_fmac_f16's inline float is 0 in the high half");
+    }
+}
+
+#[test]
 fn the_reference_loads_and_stores_bytes_and_shorts_as_the_console_does() {
     let case = cases().into_iter().find(|c| c.name == "sub-dword-64").unwrap();
     let ran = case.reference().unwrap();
