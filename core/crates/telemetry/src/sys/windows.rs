@@ -19,7 +19,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows::Win32::System::Memory::{
-    GetProcessHeaps, HEAP_SUMMARY, HeapSummary, MEM_COMMIT, MEM_FREE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+    GetProcessHeaps, HEAP_SUMMARY, HeapSummary, MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -245,8 +245,14 @@ fn read_process() -> ProcessMemory {
     ProcessMemory { private_bytes: c.PrivateUsage as u64, working_set: c.WorkingSetSize as u64, ..Default::default() }
 }
 
-/// The private bytes of the allocations that meet none of the Core's ranges, and the committed
-/// bytes of the process heaps outside them.
+/// Whether an image page with this protection is charged to the process's commit: a writable or
+/// copy-on-write page of a DLL's data.
+fn private_image(protect: u32) -> bool {
+    matches!(protect & 0xff, 0x04 | 0x08 | 0x40 | 0x80)
+}
+
+/// The private bytes of the allocations that meet none of the Core's ranges (host DLLs' writable
+/// data among them), and the committed bytes of the process heaps outside them.
 fn read_host() -> (u64, u64) {
     let spans = crate::ranges::held();
     let mut outside = 0;
@@ -274,7 +280,7 @@ fn read_host() -> (u64, u64) {
                 allocation = (m.AllocationBase as u64, end, 0);
             }
             allocation.1 = end;
-            if m.State == MEM_COMMIT && m.Type == MEM_PRIVATE {
+            if m.State == MEM_COMMIT && (m.Type == MEM_PRIVATE || (m.Type == MEM_IMAGE && private_image(m.Protect.0))) {
                 allocation.2 += m.RegionSize as u64;
             }
         }

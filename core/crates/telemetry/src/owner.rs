@@ -23,7 +23,7 @@ pub enum Owner {
     /// Measured, never charged: the process heaps that aren't the Core's, less its Rust heap.
     HostHeaps,
     /// Measured, never charged: private memory outside the Core's ranges and the heaps, the GPU
-    /// driver's and the D3D12 runtime's.
+    /// driver's and the D3D12 runtime's, and the host DLLs' writable data.
     HostDriver,
 }
 

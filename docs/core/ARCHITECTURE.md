@@ -160,7 +160,7 @@ Every subsystem reports into `core/crates/telemetry`. The contract has four part
 | `core.heap` | RAM | Anything else on the Rust heap |
 | `harness` | RAM and VRAM | The synthetic workload's memory |
 | `host.heaps` | RAM | Measured, never charged: the process heaps outside the Core's ranges, less the Core's own blocks in them (the title's Win32 heap and C runtime, the host DLLs') |
-| `host.driver` | RAM | Measured, never charged: private memory outside the Core's ranges and those heaps, which the GPU driver and the D3D12 runtime allocate on their own |
+| `host.driver` | RAM | Measured, never charged: private memory outside the Core's ranges and those heaps, which the GPU driver and the D3D12 runtime allocate on their own, and the host DLLs' writable data |
 
 Title memory is split further by the console's own tags. Every console allocation carries an allocator id (the title's own range, the platform's range with graphics, audio, networking and others, and a middleware range) and an object type. The memory module keeps a sub-ledger of `title.heap` and `title.graphics` by allocator id and type, so the overlay can open "title.graphics" into "graphics: render targets, textures, command buffers".
 
