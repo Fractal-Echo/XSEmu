@@ -399,8 +399,39 @@ impl Module {
         id
     }
 
+    /// `ty`'s id, where the module has it.
+    pub fn type_id(&self, ty: &Type) -> Option<TypeId> {
+        self.type_ids.get(ty).copied()
+    }
+
     pub fn has_type(&self, ty: &Type) -> bool {
         self.type_ids.contains_key(ty)
+    }
+
+    /// Whether an instruction of a function's body gives a value of type `ty` or takes a constant of it.
+    pub fn computes(&self, ty: &Type) -> bool {
+        let Some(&id) = self.type_ids.get(ty) else { return false };
+        let constant = |v: &Value| matches!(v, Value::Const(c) if self.const_type(*c) == id);
+        self.any_placed(|_, i| {
+            i.ty == id
+                || match &i.op {
+                    Op::Bin(_, a, b, _) | Op::Cmp(_, a, b) => constant(a) || constant(b),
+                    Op::Cast(_, v) | Op::Store { value: v, .. } | Op::AtomicRmw { value: v, .. } => constant(v),
+                    Op::Select { then, other, .. } => constant(then) || constant(other),
+                    Op::Call(_, args) => args.iter().any(constant),
+                    Op::CmpXchg { cmp, new, .. } => constant(cmp) || constant(new),
+                    Op::Phi(incoming) => incoming.iter().any(|(v, _)| constant(v)),
+                    _ => false,
+                }
+        })
+    }
+
+    /// Whether `pred` holds for an instruction in a block of a function's body, given the type of each of its operands.
+    pub fn any_placed(&self, pred: impl Fn(&dyn Fn(Value) -> TypeId, &Inst) -> bool) -> bool {
+        self.functions.iter().enumerate().filter_map(|(f, func)| Some((FuncId(f as u32), func.body.as_ref()?))).any(|(f, body)| {
+            let type_of = |v: Value| self.value_type(Some((f, body)), v);
+            body.blocks.iter().flatten().any(|i| pred(&type_of, &body.insts[i.0 as usize]))
+        })
     }
 
     /// Whether a function declared without a body has a name `pred` accepts.
@@ -473,7 +504,7 @@ impl Module {
     pub fn define(&mut self, name: &str, ret: TypeId, params: &[TypeId], attrs: &[Attr]) -> Builder<'_> {
         let func = self.declare(name, ret, params, attrs);
         let body = Body { insts: Vec::new(), blocks: vec![Vec::new()] };
-        Builder { module: self, func, body, block: BlockId(0) }
+        Builder { module: self, func, body, block: BlockId(0), made: FxMap::default() }
     }
 }
 
@@ -483,6 +514,19 @@ pub struct Builder<'m> {
     func: FuncId,
     body: Body,
     block: BlockId,
+    /// The pure instructions made so far in each block, so a second one with the same operands in the same block is
+    /// the first one again.
+    made: FxMap<(BlockId, Pure), Value>,
+}
+
+/// A pure instruction's operation and operands, the key [`Builder::made`] finds it by.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Pure {
+    Bin(u8, Value, Value),
+    Cast(u8, Value, TypeId),
+    Cmp(u8, Value, Value),
+    Select(Value, Value, Value),
+    Extract(Value, u32),
 }
 
 impl Builder<'_> {
@@ -514,23 +558,130 @@ impl Builder<'_> {
         Value::Inst(id)
     }
 
+    /// `op`, or the same pure instruction made earlier in this block.
+    fn pure(&mut self, key: Pure, op: Op, ty: TypeId) -> Value {
+        if let Some(&v) = self.made.get(&(self.block, key)) {
+            return v;
+        }
+        let v = self.push(op, ty);
+        self.made.insert((self.block, key), v);
+        v
+    }
+
+    /// The width and value (sign-extended from it) of an integer constant.
+    fn int_of(&self, v: Value) -> Option<(u32, i64)> {
+        let Value::Const(c) = v else { return None };
+        match self.module.consts[c.0 as usize] {
+            Const::Int(ty, i) => match self.module.type_of_id(ty) {
+                Type::Int(bits) => Some((*bits, i)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub fn bin(&mut self, op: BinOp, a: Value, b: Value) -> Value {
+        if let Some(v) = self.fold_bin(op, a, b) {
+            return v;
+        }
         let ty = self.type_of(a);
-        self.push(Op::Bin(op, a, b, 0), ty)
+        self.pure(Pure::Bin(op as u8, a, b), Op::Bin(op, a, b, 0), ty)
+    }
+
+    /// `op` on two integer constants, or on one where the other leaves the result plain: what LLVM gives, and nothing
+    /// where its result would be poison or undefined.
+    fn fold_bin(&mut self, op: BinOp, a: Value, b: Value) -> Option<Value> {
+        let (x, y) = (self.int_of(a), self.int_of(b));
+        if let Some((bits, k)) = y {
+            let ones = k == -1 || bits == 1 && k != 0;
+            match op {
+                BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor | BinOp::Shl | BinOp::LShr | BinOp::AShr if k == 0 => return Some(a),
+                BinOp::Mul | BinOp::UDiv | BinOp::SDiv if k == 1 && bits > 1 => return Some(a),
+                BinOp::And if ones => return Some(a),
+                BinOp::And | BinOp::Mul if k == 0 => return Some(b),
+                _ => {}
+            }
+        }
+        if let Some((bits, k)) = x {
+            let ones = k == -1 || bits == 1 && k != 0;
+            match op {
+                BinOp::Add | BinOp::Or | BinOp::Xor if k == 0 => return Some(b),
+                BinOp::Mul if k == 1 && bits > 1 => return Some(b),
+                BinOp::And if ones => return Some(b),
+                BinOp::And | BinOp::Mul if k == 0 => return Some(a),
+                _ => {}
+            }
+        }
+        let ((bits, x), (_, y)) = (x?, y?);
+        let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        let (ux, uy) = (x as u64 & mask, y as u64 & mask);
+        let r: u64 = match op {
+            BinOp::Add => ux.wrapping_add(uy),
+            BinOp::Sub => ux.wrapping_sub(uy),
+            BinOp::Mul => ux.wrapping_mul(uy),
+            BinOp::And => ux & uy,
+            BinOp::Or => ux | uy,
+            BinOp::Xor => ux ^ uy,
+            BinOp::UDiv if uy != 0 => ux / uy,
+            BinOp::URem if uy != 0 => ux % uy,
+            BinOp::SDiv if y != 0 && !(y == -1 && x == i64::MIN >> (64 - bits)) => (x / y) as u64,
+            BinOp::SRem if y != 0 && !(y == -1 && x == i64::MIN >> (64 - bits)) => (x % y) as u64,
+            BinOp::Shl if uy < u64::from(bits) => ux << uy,
+            BinOp::LShr if uy < u64::from(bits) => ux >> uy,
+            BinOp::AShr if uy < u64::from(bits) => (x >> uy) as u64,
+            _ => return None,
+        };
+        Some(self.module.int_const(bits, r as i64))
     }
 
     pub fn cast(&mut self, op: CastOp, v: Value, to: TypeId) -> Value {
-        self.push(Op::Cast(op, v), to)
+        if let (Some((bits, k)), Type::Int(to_bits)) = (self.int_of(v), self.module.type_of_id(to).clone()) {
+            let folded = match op {
+                CastOp::Trunc | CastOp::SExt => Some(k),
+                CastOp::ZExt => Some((k as u64 & if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 }) as i64),
+                _ => None,
+            };
+            if let Some(k) = folded {
+                return self.module.int_const(to_bits, k);
+            }
+        }
+        self.pure(Pure::Cast(op as u8, v, to), Op::Cast(op, v), to)
     }
 
     pub fn cmp(&mut self, pred: Pred, a: Value, b: Value) -> Value {
+        if let (Some((bits, x)), Some((_, y))) = (self.int_of(a), self.int_of(b)) {
+            let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+            let (ux, uy) = (x as u64 & mask, y as u64 & mask);
+            let r = match pred {
+                Pred::IEq => Some(x == y),
+                Pred::INe => Some(x != y),
+                Pred::IUgt => Some(ux > uy),
+                Pred::IUge => Some(ux >= uy),
+                Pred::IUlt => Some(ux < uy),
+                Pred::IUle => Some(ux <= uy),
+                Pred::ISgt => Some(x > y),
+                Pred::ISge => Some(x >= y),
+                Pred::ISlt => Some(x < y),
+                Pred::ISle => Some(x <= y),
+                _ => None,
+            };
+            if let Some(r) = r {
+                return self.module.i1(r);
+            }
+        }
         let ty = self.module.int(1);
-        self.push(Op::Cmp(pred, a, b), ty)
+        self.pure(Pure::Cmp(pred as u8, a, b), Op::Cmp(pred, a, b), ty)
     }
 
     pub fn select(&mut self, cond: Value, then: Value, other: Value) -> Value {
+        if then == other {
+            return then;
+        }
+        if let Some((_, k)) = self.int_of(cond) {
+            return if k != 0 { then } else { other };
+        }
         let ty = self.type_of(then);
-        self.push(Op::Select { cond, then, other }, ty)
+        self.pure(Pure::Select(cond, then, other), Op::Select { cond, then, other }, ty)
     }
 
     pub fn call(&mut self, f: FuncId, args: Vec<Value>) -> Value {
@@ -630,7 +781,7 @@ impl Builder<'_> {
             Type::Array(_, e) => *e,
             _ => panic!("extractvalue from a scalar"),
         };
-        self.push(Op::ExtractValue(agg, vec![index]), ty)
+        self.pure(Pure::Extract(agg, index), Op::ExtractValue(agg, vec![index]), ty)
     }
 
     fn terminate(&mut self, op: Op) {
@@ -658,8 +809,50 @@ impl Builder<'_> {
         self.terminate(Op::Unreachable);
     }
 
-    pub fn finish(self) -> FuncId {
+    pub fn finish(mut self) -> FuncId {
+        self.drop_unused();
         self.module.functions[self.func.0 as usize].body = Some(self.body);
         self.func
+    }
+
+    /// Takes out the pure instructions nothing uses, until none is left: folding leaves some behind.
+    fn drop_unused(&mut self) {
+        loop {
+            let mut used = vec![false; self.body.insts.len()];
+            let mut mark = |v: &Value| {
+                if let Value::Inst(id) = v {
+                    used[id.0 as usize] = true;
+                }
+            };
+            for i in self.body.blocks.iter().flatten() {
+                match &self.body.insts[i.0 as usize].op {
+                    Op::Bin(_, a, b, _) | Op::Cmp(_, a, b) => [a, b].into_iter().for_each(&mut mark),
+                    Op::Cast(_, v) | Op::ExtractValue(v, _) | Op::Load { ptr: v, .. } => mark(v),
+                    Op::Select { cond, then, other } => [cond, then, other].into_iter().for_each(&mut mark),
+                    Op::Call(_, args) => args.iter().for_each(&mut mark),
+                    Op::Alloca { count, .. } => mark(count),
+                    Op::Store { ptr, value, .. } | Op::AtomicRmw { ptr, value, .. } => [ptr, value].into_iter().for_each(&mut mark),
+                    Op::Gep { ptr, indices, .. } => std::iter::once(ptr).chain(indices).for_each(&mut mark),
+                    Op::CmpXchg { ptr, cmp, new } => [ptr, cmp, new].into_iter().for_each(&mut mark),
+                    Op::Phi(incoming) => incoming.iter().for_each(|(v, _)| mark(v)),
+                    Op::CondBr { cond, .. } => mark(cond),
+                    Op::Switch { value, .. } => mark(value),
+                    Op::Ret(v) => v.iter().for_each(&mut mark),
+                    Op::Br(_) | Op::Unreachable => {}
+                }
+            }
+            let insts = &self.body.insts;
+            let unused = |i: &InstId| {
+                !used[i.0 as usize]
+                    && matches!(insts[i.0 as usize].op, Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select { .. } | Op::ExtractValue(..))
+            };
+            let before: usize = self.body.blocks.iter().map(Vec::len).sum();
+            for block in &mut self.body.blocks {
+                block.retain(|i| !unused(i));
+            }
+            if self.body.blocks.iter().map(Vec::len).sum::<usize>() == before {
+                return;
+            }
+        }
     }
 }

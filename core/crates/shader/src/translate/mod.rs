@@ -275,7 +275,7 @@ fn translate_with(
     let attrs: Vec<Attr> = pixel.iter().flat_map(|_| pixel::MAIN.iter().copied()).chain(mode.denorm()).collect();
     let mut m = Module::new();
     let t = Types::new(&mut m);
-    let (main, double_ext) = {
+    let main = {
         let b = m.define("main", t.void, &[], &attrs);
         let mut cx = Ctx::new(b, t, &sources, layout);
         cx.dump = dump.to_vec();
@@ -319,8 +319,7 @@ fn translate_with(
         if !cx.refused.0.is_empty() {
             return Err(std::mem::take(&mut cx.refused));
         }
-        let double_ext = cx.double_ext;
-        (cx.b.finish(), double_ext)
+        cx.b.finish()
     };
     let mut entry = match (&pixel, &vertex) {
         (_, Some(v)) => {
@@ -365,7 +364,7 @@ fn translate_with(
     if !dump.is_empty() {
         entry.resources.push(Resource::new(Class::Uav, shape::RAW_BUFFER, DUMP_SPACE, 0, 1));
     }
-    (entry.flags, entry.features) = flags(&m, &entry.resources, double_ext);
+    (entry.flags, entry.features) = flags(&m, &entry.resources);
     if uav_loads {
         entry.flags |= 1 << 13;
         entry.features |= 0x800;
@@ -432,9 +431,9 @@ fn reads_code_address(program: &Program) -> bool {
 
 /// The shader flags and `SFI0` features the module's types, operations and bound resources need, as the validator
 /// works them out.
-fn flags(m: &Module, resources: &[Resource], double_ext: bool) -> (u64, u64) {
+fn flags(m: &Module, resources: &[Resource]) -> (u64, u64) {
     let (mut flags, mut features) = (0u64, 0u64);
-    if m.has_type(&Type::Double) {
+    if m.computes(&Type::Double) {
         flags |= 1 << 2;
         features |= 0x1;
     }
@@ -449,7 +448,7 @@ fn flags(m: &Module, resources: &[Resource], double_ext: bool) -> (u64, u64) {
     if resources.iter().any(|r| matches!(r.shape, shape::RAW_BUFFER | shape::STRUCTURED_BUFFER)) {
         flags |= 1 << 4;
     }
-    if m.has_type(&Type::Int(64)) {
+    if m.computes(&Type::Int(64)) {
         flags |= 1 << 20;
         features |= 0x8000;
     }
@@ -457,6 +456,14 @@ fn flags(m: &Module, resources: &[Resource], double_ext: bool) -> (u64, u64) {
         flags |= 1 << 19;
         features |= 0x4000;
     }
+    let double = m.type_id(&Type::Double);
+    let double_ext = double.is_some_and(|d| {
+        m.any_placed(|type_of, i| match i.op {
+            crate::dxil::Op::Cast(CastOp::SIToFP | CastOp::UIToFP, _) => i.ty == d,
+            crate::dxil::Op::Cast(CastOp::FPToSI | CastOp::FPToUI, v) => type_of(v) == d,
+            _ => false,
+        })
+    });
     if double_ext || m.declares(|name| name == "dx.op.tertiary.f64") {
         flags |= 1 << 6;
         features |= 0x20;
@@ -564,8 +571,6 @@ pub(crate) struct Ctx<'m, 'p> {
     threads: u32,
     /// The instruction being translated, for refusals.
     pub op: Op,
-    /// Whether a conversion between doubles and integers was written (one of the double extensions).
-    pub double_ext: bool,
     /// The program's LDS allocation in bytes, and its groupshared array once an instruction uses it.
     lds_bytes: u32,
     lds: Option<Value>,
@@ -619,7 +624,6 @@ impl<'m, 'p> Ctx<'m, 'p> {
             vertex: None,
             threads: 0,
             op: Op::SNop,
-            double_ext: false,
             lds_bytes: 0,
             lds: None,
         }
