@@ -25,7 +25,7 @@ use crate::container::native::{ExportFormat, PsInput};
 use crate::dxil::entry::{Element, UNALLOCATED, component, interp, semantic};
 use crate::dxil::{Attr, BinOp, CastOp, Pred, Value};
 use crate::ir::Program;
-use crate::isa::{Exp, Fields, Op};
+use crate::isa::{Exp, Fields, Op, Operand, Valu};
 
 /// Export slots: `EXPORTS + 4 * target + component`, targets 0-7 the colour targets and [`MRTZ`] depth.
 pub(super) const EXPORTS: Slot = 1024;
@@ -82,7 +82,12 @@ impl Pixel {
         let mut p = Pixel { exports: *exports, ..Pixel::default() };
         let mut read: Vec<(u8, u8)> = Vec::new();
         for inst in program.blocks.iter().flat_map(|b| &b.insts) {
-            if let Fields::Vintrp { attr, chan, .. } = inst.fields {
+            let interpolated = match &inst.fields {
+                Fields::Vintrp { attr, chan, .. } => Some((*attr, *chan)),
+                Fields::Valu(v) if is_interp16(inst.op) => v.src[0].map(|o| attribute16(o.code()).0),
+                _ => None,
+            };
+            if let Some((attr, chan)) = interpolated {
                 match read.iter_mut().find(|(a, _)| *a == attr) {
                     Some((_, mask)) => *mask |= 1 << chan,
                     None => read.push((attr, 1 << chan)),
@@ -136,8 +141,8 @@ impl Pixel {
                 .iter()
                 .find(|i| i.attr == attr)
                 .ok_or(Refusal::Form(Op::VInterpP1F32, "an attribute the stage data doesn't name"))?;
-            if input.fp16 || input.pack2 {
-                return Err(Refusal::Form(Op::VInterpP1F32, "a 16-bit attribute"));
+            if input.pack2 && input.row2 != input.row {
+                return Err(Refusal::Form(Op::VInterpP1F32, "a 16-bit attribute whose halves are in two registers"));
             }
             p.attributes.push((attr, p.inputs.len() as u32, input.flat));
             let mut e = element("ATTR", semantic::ARBITRARY, component::F32, interp::CONSTANT, u32::from(input.row) + 1, 4);
@@ -386,6 +391,56 @@ impl Ctx<'_, '_> {
         Ok(())
     }
 
+    /// `v_interp_p1ll_f16` and `v_interp_p2_f16` (VOP3, `_hi` with `opsel` bit 3): the 16-bit half of channel `chan` of
+    /// attribute `attr` that `high` picks ([`attribute16`], from src0's field), interpolated as the 32-bit pair is but
+    /// from halves widened to fp32: `p1ll` gives fp32 P0 + P10 * i, `p2` its fp32 src2 + P20 * j narrowed to the half of
+    /// the destination `opsel` bit 3 names, the other kept. A flat attribute's deltas are 0. `v_interp_p1lv_f16` (P0
+    /// from a VGPR) and source modifiers are refused by name.
+    pub(super) fn interp16(&mut self, op: Op, v: &Valu) -> Result<()> {
+        let p = self.pixel.as_ref().ok_or(Refusal::Op(op))?;
+        let ((attr, chan), high) = attribute16(v.src[0].ok_or(Refusal::Op(op))?.code());
+        let (id, flat) = p.attributes.iter().find(|(a, ..)| *a == attr).map(|&(_, id, flat)| (id, flat)).ok_or(Refusal::Op(op))?;
+        let p2 = op == Op::VInterpP2F16;
+        if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 || v.opsel & !if p2 { 8 } else { 0 } != 0 {
+            return Err(Refusal::Form(op, "modifiers on a 16-bit interpolation"));
+        }
+        let vgpr = |cx: &mut Self, i: usize| match v.src[i] {
+            Some(Operand::Vgpr(r)) => {
+                let x = cx.get(cx.vgpr(r));
+                Ok(cx.bitcast(x, cx.t.f32))
+            }
+            _ => Err(Refusal::Form(op, "a 16-bit interpolation's coordinate or partial result not in a VGPR")),
+        };
+        let half = |cx: &mut Self, k: i64| {
+            let args = [cx.i32(137), cx.i32(id.into()), cx.i32(0), cx.b.module.i8(chan.into()), cx.b.module.i8(k)];
+            let params = [cx.t.i32, cx.t.i32, cx.t.i32, cx.t.i8, cx.t.i8];
+            let f = cx.b.module.declare("dx.op.attributeAtVertex.f32", cx.t.f32, &params, super::RN);
+            let dword = cx.b.call(f, args.to_vec());
+            let mut bits = cx.bitcast(dword, cx.t.i32);
+            if high {
+                let k = cx.i32(16);
+                bits = cx.b.bin(BinOp::LShr, bits, k);
+            }
+            let m = cx.i32(0xFFFF);
+            let h = cx.b.bin(BinOp::And, bits, m);
+            super::f16::widen(cx, h)
+        };
+        let p0 = half(self, 0);
+        let other = half(self, if p2 { 2 } else { 1 });
+        let delta = if flat { self.b.module.f32(0.0) } else { self.b.bin(BinOp::Sub, other, p0) };
+        let s = vgpr(self, 1)?;
+        let base = if p2 { vgpr(self, 2)? } else { p0 };
+        let r = self.op_call("dx.op.tertiary.f32", 46, self.t.f32, &[self.t.f32; 3], super::RN, &[delta, s, base]);
+        if p2 {
+            let h = super::f16::narrow(self, r);
+            super::half::out16(self, v, h);
+        } else {
+            let r = self.bitcast(r, self.t.i32);
+            self.vdst(v.vdst, r);
+        }
+        Ok(())
+    }
+
     /// `exp`: the enabled components into this lane's export slots, and a valid-mask export's kept pixels.
     pub(super) fn export(&mut self, e: &Exp) -> Result<()> {
         if !matches!(self.layout, Layout::Wave32 | Layout::Lower) {
@@ -482,3 +537,14 @@ fn unpack_16(cx: &mut Ctx<'_, '_>, half: Value, format: ExportFormat) -> Value {
 
 /// The attributes a pixel shader's `main` carries.
 pub(super) const MAIN: &[Attr] = &[Attr::WaveOpsIncludeHelperLanes];
+
+/// The 16-bit interpolations [`Ctx::interp16`] lowers.
+pub(super) fn is_interp16(op: Op) -> bool {
+    matches!(op, Op::VInterpP1llF16 | Op::VInterpP1lvF16 | Op::VInterpP2F16)
+}
+
+/// A VOP3 interpolation's src0 field: the attribute and channel it reads (bits 0-5 and 6-7), and whether it reads
+/// their high halves (bit 8).
+fn attribute16(field: u16) -> ((u8, u8), bool) {
+    (((field & 0x3F) as u8, ((field >> 6) & 3) as u8), field & 0x100 != 0)
+}

@@ -36,7 +36,9 @@
 //! masks), with the depth-stencil format set wherever depth or stencil is on; the block's length follows the pixel
 //! inputs in every one. The target mask and depth bias aren't located: every colour channel is written, with no bias.
 //! The vertex program fetches its own vertices, so the host input layout is empty; each pixel input reads the
-//! parameter its SPI_PS_INPUT_CNTL names, in the components the vertex program writes. With an input layout, the vertex program
+//! parameter its SPI_PS_INPUT_CNTL names, in the components the vertex program writes, as two 16-bit values a channel
+//! where FP16_INTERP_MODE is set (each half the vertex program packed, interpolated as a half by `v_interp_p1ll_f16` and
+//! `v_interp_p2_f16`). With an input layout, the vertex program
 //! reads the driver's vertex-buffer table from user SGPRs 0-1 and the base vertex from 2, which no metadata names.
 //!
 //! The registers and metadata are those of the `FSPX` part a container carries for code another compiler made
@@ -284,6 +286,11 @@ const BACKFACE_ENABLE: u32 = 1 << 7;
 /// SPI_PS_INPUT_CNTL_n.OFFSET (a parameter, or a default value from 0x20) and FLAT_SHADE.
 const INPUT_OFFSET: u32 = 0x3F;
 const INPUT_FLAT: u32 = 1 << 10;
+/// SPI_PS_INPUT_CNTL_n.FP16_INTERP_MODE, ATTR0_VALID and ATTR1_VALID: a parameter of two 16-bit values in each channel,
+/// interpolated as halves, its low halves read with ATTR0_VALID and its high ones with ATTR1_VALID.
+const INPUT_FP16: u32 = 1 << 19;
+const INPUT_ATTR0: u32 = 1 << 24;
+const INPUT_ATTR1: u32 = 1 << 25;
 /// `exp param0`.
 const PARAM0: u8 = 32;
 
@@ -342,7 +349,7 @@ pub fn graphics(
     for n in 0..count as u8 {
         let cntl = r(at::PS_INPUT_CNTL + 4 * usize::from(n));
         let param = (cntl & INPUT_OFFSET) as u8;
-        if cntl & !(INPUT_OFFSET | INPUT_FLAT) != 0 || param >= 0x20 {
+        if cntl & !(INPUT_OFFSET | INPUT_FLAT | INPUT_FP16 | INPUT_ATTR0 | INPUT_ATTR1) != 0 || param >= 0x20 {
             return Err(format!("pixel input {n}'s SPI_PS_INPUT_CNTL {cntl:#x}, which the Core doesn't read yet"));
         }
         let &(_, mask) = outputs
@@ -359,9 +366,9 @@ pub fn graphics(
             attr: n,
             flat: cntl & INPUT_FLAT != 0,
             linear: false,
-            fp16: false,
-            pack2: false,
-            row2: 0,
+            fp16: cntl & INPUT_FP16 != 0,
+            pack2: cntl & INPUT_FP16 != 0 && cntl & INPUT_ATTR1 != 0,
+            row2: n,
         });
         params.push((param, n));
     }
@@ -958,6 +965,12 @@ pub(crate) mod tests {
         put(&mut r, at::PS_INPUT_CNTL + 8, 1);
         let g = graphics(&r, &pipeline_words(3), (&vs, &meta), Some((&ps, &meta))).unwrap();
         assert_eq!(g.params.len(), 3, "three inputs, padded to four");
+        put(&mut r, at::PS_INPUT_CNTL, 0x308_0002);
+        put(&mut r, at::PS_INPUT_CNTL + 4, 0x108_0000);
+        let g = graphics(&r, &pipeline_words(3), (&vs, &meta), Some((&ps, &meta))).unwrap();
+        let StageIo::Ps { inputs, .. } = &g.pixel.unwrap().io else { panic!() };
+        let halves: Vec<_> = inputs.iter().map(|i| (i.fp16, i.pack2, i.row2)).collect();
+        assert_eq!(halves, vec![(true, true, 0), (true, false, 1), (false, false, 2)], "16-bit inputs, both halves or the low");
     }
 
     #[test]
