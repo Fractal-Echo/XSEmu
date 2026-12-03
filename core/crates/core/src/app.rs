@@ -100,7 +100,8 @@ fn end(code: i32) -> ! {
     // SAFETY: ends this process with the title's exit value.
     let _ =
         unsafe { windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), code as u32) };
-    std::process::exit(code)
+    // SAFETY: as above, should terminating fail: no C runtime exit, so still no title exit handlers.
+    unsafe { windows::Win32::System::Threading::ExitProcess(code as u32) }
 }
 
 /// The title's place in the loop: the title itself, or the harness standing in for it, with its
