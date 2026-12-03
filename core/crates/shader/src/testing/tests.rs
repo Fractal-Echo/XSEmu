@@ -293,6 +293,51 @@ fn the_reference_reads_typed_records_at_their_components_alignment() {
 }
 
 #[test]
+fn the_reference_packs_typed_stores_and_keeps_what_they_dont_write() {
+    let case = cases().into_iter().find(|c| c.name == "typed-stores-picked-64").unwrap();
+    let ran = case.reference().unwrap();
+    let (before, m) = (&case.memory[0].1, &ran.memory[0]);
+    let bits = |i: usize| u32::from_le_bytes(before[0x100 + 4 * i..][..4].try_into().unwrap());
+    let float = |i: usize| f32::from_bits(bits(i));
+    let unorm8 = |x: f32| if x.is_nan() { 0 } else { (f64::from(x).clamp(0.0, 1.0) * 255.0).round_ties_even() as u8 };
+    let u16_at = |at: usize| u16::from_le_bytes([m[at], m[at + 1]]);
+    for t in 0..64usize {
+        assert_eq!(m[0x20 + t], if t < 60 { unorm8(float(4 * t)) } else { before[0x20 + t] }, "UNORM8 bytes, four lanes a dword, lane {t}");
+        let at = 0x501 + 3 * t;
+        let want = if t < 63 { [bits(4 * t + 1) as u8, bits(4 * t + 2) as u8] } else { [before[at], before[at + 1]] };
+        assert_eq!([m[at], m[at + 1]], want, "8_8_SINT wraps, off a dword, lane {t}");
+        assert_eq!(m[0x500 + 3 * t], before[0x500 + 3 * t], "the byte between 8_8 elements is kept");
+        let bgra = [float(4 * t + 2), float(4 * t + 1), float(4 * t), float(4 * t + 3)].map(unorm8);
+        assert_eq!(m[0x800 + 4 * t..][..4], bgra, "DST_SEL Z, Y, X, W sends data x to the element's z");
+        let at = 0x900 + 8 * t;
+        let want = [bits(4 * t) as u16, bits(4 * t + 3) as u16, 0, 0];
+        assert_eq!([0, 2, 4, 6].map(|k| u16_at(at + k)), want, "DST_SEL X, 1, 0, Y: channels no data reaches are 0");
+        assert_eq!(u16_at(0xB00 + 8 * t + 6), 0, "a store of three channels writes the fourth as 0");
+        let on = if t < 32 { 0x5555_5555u32 >> t & 1 } else { 0x0F0F_0F0F >> (t - 32) & 1 } != 0;
+        if !on {
+            assert_eq!(m[0x1B00 + 4 * t..][..4], before[0x1B00 + 4 * t..][..4], "lanes EXEC leaves out don't store");
+        }
+        let half = |at: usize| u32::from(u16::from_le_bytes([before[at], before[at + 1]]));
+        assert_eq!(
+            m[0x1600 + 2 * t..][..2],
+            if t < 63 { before[0xE00 + 16 * t + 12..][..2].to_vec() } else { before[0x1600 + 2 * t..][..2].to_vec() },
+            "D16 SINT16"
+        );
+        let d = dump_of(&case, 0, t as u32);
+        let marker = |r: u32| 0xA5A5_0000 | r << 8 | t as u32;
+        if t >= 60 {
+            assert_eq!(&d[0..2], &[0, 0], "a D16 load past the range reads 0");
+        }
+        assert_eq!(d[3] >> 16, marker(23) >> 16, "D16 xyz keeps its last VGPR's high half");
+        assert_eq!([d[6] & 0xFFFF, d[6] >> 16], [marker(26) & 0xFFFF, half(0x1C00 + 2 * t)], "D16_HI: a UINT16 into the high half");
+        assert_eq!(d[7] >> 16, 0x3C00, "a DST_SEL 1 is a half 1.0 in a float format");
+        assert_eq!(d[8] & 0xFFFF, 0, "a DST_SEL 0 is 0");
+        let y = u32::from_le_bytes(before[0x1C00 + 16 * t + 4..][..4].try_into().unwrap());
+        assert_eq!(d[9], y & 0xFFFF | 1 << 16, "an integer format's D16 channel is its low 16 bits, its 1 an integer");
+    }
+}
+
+#[test]
 fn the_covering_vertex_shader_is_valid_dxil() {
     if let Some(verdict) = dxv("cover", &super::draw::cover(&[[[1.0; 4]; 3]; 2])) {
         assert_eq!(verdict, Ok(()));
@@ -555,6 +600,71 @@ fn the_clock_advances_a_step_per_read_and_ends_a_wait_in_proportion() {
     for case in cases().into_iter().filter(|c| c.name.starts_with("clock-")) {
         for (group, thread) in [(0, 0), (1, 63)] {
             assert_eq!(dump_of(&case, group, thread), [64, 0, 10, 640, 49, 0], "{} {group} {thread}", case.name);
+        }
+    }
+}
+
+#[test]
+fn the_reference_scans_64_bit_values_and_replicates_bits_as_rdna2_does() {
+    let scans: [[i32; 4]; 10] = [
+        [0, -1, -1, -1],
+        [-1, 0, 0, -1],
+        [0, 63, 0, 1],
+        [0, 32, 31, 31],
+        [0, 31, 32, 32],
+        [31, 0, 0, 32],
+        [32, 0, 0, 31],
+        [1, 0, 63, 63],
+        [0, 1, 0, 63],
+        [63, 0, 1, 1],
+    ];
+    let replicated: [[u32; 2]; 10] = [
+        [0, 0],
+        [u32::MAX, u32::MAX],
+        [0, 0],
+        [0, 0],
+        [0, 0xC000_0000],
+        [u32::MAX, 0x3FFF_FFFF],
+        [u32::MAX, u32::MAX],
+        [3, 0],
+        [0xFFFF_FFFC, u32::MAX],
+        [u32::MAX, u32::MAX],
+    ];
+    let mut want = Vec::new();
+    for (s, r) in scans.iter().zip(&replicated) {
+        want.extend(s.iter().map(|&x| x as u32));
+        want.extend(r);
+    }
+    want.extend([61, 33, 33, 32, 4, 32, 0xC000_0000, 3]);
+    assert_eq!(want.len(), BIT_SCAN_VALUES.len() * 6 + BIT_SCAN_CONSTANTS.len() + 1);
+    for case in suite().into_iter().filter(|c| c.name.starts_with("bit-scan-")) {
+        for t in [0, 63] {
+            assert_eq!(dump_of(&case, 0, t), want, "{} thread {t}", case.name);
+        }
+    }
+}
+
+#[test]
+fn the_reference_takes_cube_faces_coordinates_and_major_axes_as_rdna2_does() {
+    let n = -0.0f32;
+    let want: [[f32; 4]; 8] = [
+        [4.0, 1.0, -2.0, 6.0],
+        [5.0, -1.0, -2.0, -6.0],
+        [3.0, 3.0, -1.0, -6.0],
+        [4.0, -3.0, -1.0, 6.0],
+        [1.0, 2.0, -1.0, -8.0],
+        [0.0, -2.0, -1.0, 8.0],
+        [5.0, n, n, n],
+        [0.0, -2.0, -1.0, f32::NAN],
+    ];
+    assert_eq!(want.len(), CUBE_DIRECTIONS.len());
+    for case in suite().into_iter().filter(|c| c.name.starts_with("cube-")) {
+        for t in [0, 37] {
+            let got = dump_of(&case, 0, t);
+            for (i, w) in want.iter().flatten().enumerate() {
+                let same = if w.is_nan() { f32::from_bits(got[i]).is_nan() } else { got[i] == w.to_bits() };
+                assert!(same, "{} thread {t}, result {i}: {:#x}, not {w}", case.name, got[i]);
+            }
         }
     }
 }
