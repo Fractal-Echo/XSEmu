@@ -648,7 +648,8 @@ mod resources {
             let b = super::bindless_of(&d);
             let mut out = std::ptr::null_mut();
             // SAFETY: as above: a second buffer on the first one's last page and the next.
-            let hr = unsafe { f(d.as_raw(), base + 2 * PIECE as u64, &buffer(PIECE as u64), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
+            let hr =
+                unsafe { f(d.as_raw(), base + 2 * PIECE as u64, &buffer(PIECE as u64), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
             let alias = take(hr, out);
             let shared = at + width as u64 - 0x1_0000;
             let entry = b.lookup(shared);
