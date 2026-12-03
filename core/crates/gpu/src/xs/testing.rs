@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::abi::{Guid, IID_COMMAND_ALLOCATOR, IID_COMMAND_QUEUE, IID_FENCE, IID_GRAPHICS_COMMAND_LIST, IID_XBOX_DMA_COMMAND_LIST};
 use super::com::{E_INVALIDARG, Hresult, S_OK, Unknown, edition_of, iface_of};
-use super::entry::tests::title_device;
+use super::entry::tests::{skip, title_device};
 
 /// The function in `raw`'s slot named `method`.
 pub fn call<F: Copy>(raw: *mut c_void, method: &str) -> F {
@@ -575,7 +575,7 @@ mod resources {
         // SAFETY: CreatePlacedResourceX's shape, on memory we own.
         let hr = unsafe { f(d.as_raw(), region.base() + 0x1000, &buffer(0x1000), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
         if hr == 0x8000_4001_u32 as i32 {
-            println!("SKIPPED: this host's D3D12 cannot open title memory as a heap");
+            skip("this host's D3D12 cannot open title memory as a heap");
             return;
         }
         let placed = take(hr, out);
@@ -633,7 +633,7 @@ mod resources {
         // SAFETY: CreatePlacedResourceX's shape, on memory we own, across three views.
         let hr = unsafe { f(d.as_raw(), at, &buffer(width as u64), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
         if hr == 0x8000_4001_u32 as i32 {
-            println!("SKIPPED: this host's D3D12 cannot open a section as a heap");
+            skip("this host's D3D12 cannot open a section as a heap");
         } else {
             let placed = take(hr, out);
             assert_eq!(gpu_address(&placed), at);
@@ -718,7 +718,7 @@ mod resources {
         // SAFETY: CreatePlacedResourceX's shape, on memory we own.
         let hr = unsafe { f(d.as_raw(), at, &buffer(width as u64), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
         if hr == 0x8000_4001_u32 as i32 {
-            println!("SKIPPED: this host's D3D12 cannot open a section as a heap");
+            skip("this host's D3D12 cannot open a section as a heap");
         } else {
             let placed = take(hr, out);
             assert_eq!(gpu_address(&placed), at);
@@ -1788,7 +1788,7 @@ mod device_family {
         };
         let (hr, out) = place(0, 0x1_0000);
         if hr == E_NOTIMPL {
-            println!("SKIPPED: this host's D3D12 cannot open title memory as a heap");
+            skip("this host's D3D12 cannot open title memory as a heap");
             return;
         }
         let first = take(hr, out);
@@ -1881,7 +1881,7 @@ mod device_family {
         let (fences, values) = ([a.as_raw(), b.as_raw()], [3u64, 1]);
         // SAFETY: the method's shape; a null event blocks until both are reached, which they are.
         match unsafe { wait(d.as_raw(), fences.as_ptr(), values.as_ptr(), 2, 0, std::ptr::null_mut()) } {
-            E_NOTIMPL => println!("SKIPPED: this host's D3D12 has no SetEventOnMultipleFenceCompletion"),
+            E_NOTIMPL => skip("this host's D3D12 has no SetEventOnMultipleFenceCompletion"),
             hr => assert_eq!(hr, S_OK),
         }
     }
