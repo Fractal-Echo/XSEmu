@@ -232,12 +232,13 @@ impl Pages {
 
     /// A view of `[address, address + len)` was mapped or unmapped: its watched pages hold
     /// something else from now on, so they count as written, and are armed again when taken.
-    /// One armed since (a take between the OS's change and this call) gets its access back.
+    /// One armed since (a take between the OS's change and this call) gets its access back,
+    /// where it is still what the arming made it.
     pub fn replaced(&mut self, os: &impl Os, address: u64, len: u64) {
         let _scope = owner_scope(Owner::TitleGraphics);
         let hit: Vec<(u64, State, u32)> = self.pages.range(span(address, len)).map(|(&a, p)| (a, p.state, p.protection)).collect();
         for (at, state, protection) in hit {
-            if state == State::Armed {
+            if state == State::Armed && os.protection(at).is_some_and(|now| Some(now) == read_only(protection)) {
                 os.protect(at, protection);
             }
             self.set(at, State::Written);
@@ -469,6 +470,10 @@ mod tests {
         p.replaced(&fake, 0x3000, 0x1000);
         assert_eq!(fake.protection(0x3000), Some(RW), "armed by a take before the remap's notice: writable again");
         assert!(p.fault(&fake, 0x3000), "a write racing it runs again");
+        assert_eq!(p.take_written(&fake, 0x3000, 0x1000), [0x3000]);
+        fake.protect(0x3000, 0x01);
+        p.replaced(&fake, 0x3000, 0x1000);
+        assert_eq!(fake.protection(0x3000), Some(0x01), "a new view's own protection isn't overwritten with an old one");
     }
 }
 
