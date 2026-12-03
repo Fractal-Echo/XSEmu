@@ -60,6 +60,16 @@ pub trait Os {
     fn protection(&self, page: u64) -> Option<u32>;
     /// Sets the page's protection; false when the OS refused.
     fn protect(&self, page: u64, protection: u32) -> bool;
+    /// Sets `pages` pages from `page` on to `protection`, in one call where the OS can; false
+    /// when any of them refused.
+    fn protect_run(&self, page: u64, pages: u64, protection: u32) -> bool {
+        (0..pages).filter(|i| !self.protect(page + i * P, protection)).count() == 0
+    }
+    /// The page's protection, as [`Os::protection`], and the end of the run of pages from it
+    /// that have the same.
+    fn region(&self, page: u64) -> (Option<u32>, u64) {
+        (self.protection(page), page + P)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +126,19 @@ pub struct Pages {
     /// The memory each mapped 64 KiB unit holds, and the units holding each memory.
     memory: BTreeMap<u64, u64>,
     units: BTreeMap<u64, Vec<u64>>,
+}
+
+/// The runs of consecutive pages in `pages`, which are in address order: each first page and
+/// how many.
+fn runs(pages: &[u64]) -> Vec<(u64, u64)> {
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for &at in pages {
+        match runs.last_mut() {
+            Some((start, count)) if *start + *count * P == at => *count += 1,
+            _ => runs.push((at, 1)),
+        }
+    }
+    runs
 }
 
 fn span(address: u64, len: u64) -> std::ops::Range<u64> {
@@ -277,22 +300,65 @@ impl Pages {
         self.set(at, to);
     }
 
+    /// [`Pages::arm_page`] for each of `pages`, in address order: one query for each run the OS
+    /// reports alike and one protection change for each run of pages arming together.
+    fn arm_pages(&mut self, os: &impl Os, pages: &[u64]) {
+        let mut i = 0;
+        while i < pages.len() {
+            let (now, end) = os.region(pages[i]);
+            let mut j = i + 1;
+            while j < pages.len() && pages[j] == pages[j - 1] + P && pages[j] < end {
+                j += 1;
+            }
+            let run = &pages[i..j];
+            i = j;
+            let Some((now, ro)) = now.and_then(|now| Some((now, read_only(now)?))) else {
+                for &at in run {
+                    if let Some(now) = now {
+                        self.pages.get_mut(&at).expect("watched").protection = now;
+                    }
+                    self.set(at, State::Unarmed);
+                }
+                continue;
+            };
+            let mut free = Vec::with_capacity(run.len());
+            for &at in run {
+                self.pages.get_mut(&at).expect("watched").protection = now;
+                if self.held(at) { self.set(at, State::Written) } else { free.push(at) }
+            }
+            for (start, count) in runs(&free) {
+                if os.protect_run(start, count, ro) {
+                    (0..count).for_each(|k| self.set(start + k * P, State::Armed));
+                } else {
+                    for at in (0..count).map(|k| start + k * P) {
+                        let to = if os.protect(at, ro) { State::Armed } else { State::Written };
+                        self.set(at, to);
+                    }
+                }
+            }
+        }
+    }
+
     /// Watches every page of `[address, address + len)` for writes.
     pub fn arm(&mut self, os: &impl Os, address: u64, len: u64) {
         let _scope = owner_scope(Owner::TitleGraphics);
         self.settle();
+        let (mut first, mut fresh) = (Vec::new(), Vec::new());
         for at in span(address, len).step_by(PAGE) {
             let page = self.pages.entry(at).or_insert(Page { protection: 0, state: State::Unarmed, arms: 0 });
             page.arms += 1;
             if page.arms == 1 {
                 // A shadow already armed stays as it is, and starts with nothing written.
-                let armed = page.state == State::Armed;
-                self.written.remove(&at);
-                if !armed {
-                    self.arm_page(os, at);
+                if page.state != State::Armed {
+                    fresh.push(at);
                 }
-                self.guard(os, at);
+                self.written.remove(&at);
+                first.push(at);
             }
+        }
+        self.arm_pages(os, &fresh);
+        for at in first {
+            self.guard(os, at);
         }
         self.publish();
     }
@@ -319,11 +385,12 @@ impl Pages {
         self.settle();
         let taken: Vec<u64> =
             self.written.range(span(address, len)).copied().filter(|&a| !self.held(a) && self.pages[&a].arms > 0).collect();
+        let open: Vec<u64> = taken.iter().copied().filter(|a| self.pages[a].state != State::Armed).collect();
+        for at in &taken {
+            self.written.remove(at);
+        }
+        self.arm_pages(os, &open);
         for &at in &taken {
-            self.written.remove(&at);
-            if self.pages[&at].state != State::Armed {
-                self.arm_page(os, at);
-            }
             self.guard(os, at);
         }
         self.publish();
@@ -357,10 +424,22 @@ impl Pages {
         let pages = span(address, len);
         let armed: Vec<(u64, u32)> =
             self.pages.range(pages.clone()).filter(|(_, p)| p.state == State::Armed).map(|(&a, p)| (a, p.protection)).collect();
-        for (at, protection) in armed {
-            if os.protect(at, protection) {
-                self.set(at, State::Written);
+        let mut from = 0;
+        while from < armed.len() {
+            let protection = armed[from].1;
+            let to = from + armed[from..].iter().take_while(|&&(_, p)| p == protection).count();
+            for (start, count) in runs(&armed[from..to].iter().map(|&(a, _)| a).collect::<Vec<_>>()) {
+                if os.protect_run(start, count, protection) {
+                    (0..count).for_each(|k| self.set(start + k * P, State::Written));
+                } else {
+                    for at in (0..count).map(|k| start + k * P) {
+                        if os.protect(at, protection) {
+                            self.set(at, State::Written);
+                        }
+                    }
+                }
             }
+            from = to;
         }
         let watched: Vec<u64> = self.pages.range(pages.clone()).map(|(&a, _)| a).collect();
         for at in watched {
@@ -604,6 +683,26 @@ pub(crate) mod windows_os {
             // SAFETY: changes one committed page of this process's own memory.
             unsafe { VirtualProtect(page as *const c_void, PAGE, PAGE_PROTECTION_FLAGS(protection), &mut was) }.is_ok()
         }
+
+        /// One call for the run; one per page where the run crosses views, which a single call
+        /// can't.
+        fn protect_run(&self, page: u64, pages: u64, protection: u32) -> bool {
+            let mut was = PAGE_PROTECTION_FLAGS::default();
+            // SAFETY: changes committed pages of this process's own memory.
+            let whole =
+                unsafe { VirtualProtect(page as *const c_void, PAGE * pages as usize, PAGE_PROTECTION_FLAGS(protection), &mut was) };
+            whole.is_ok() || (0..pages).filter(|i| !self.protect(page + i * PAGE as u64, protection)).count() == 0
+        }
+
+        fn region(&self, page: u64) -> (Option<u32>, u64) {
+            let mut m = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: queries this process's own address space into `m`.
+            let n = unsafe { VirtualQuery(Some(page as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            if n == 0 {
+                return (None, page + PAGE as u64);
+            }
+            ((m.State == MEM_COMMIT).then_some(m.Protect.0), m.BaseAddress as u64 + m.RegionSize as u64)
+        }
     }
 
     pub const CONTINUE_EXECUTION: i32 = -1;
@@ -830,6 +929,51 @@ mod tests {
         fake.protect(0x3000, 0x01);
         p.replaced(&fake, 0x3000, 0x1000);
         assert_eq!(fake.protection(0x3000), Some(0x01), "a new view's own protection isn't overwritten with an old one");
+    }
+
+    /// The fake OS, counting protection changes, with runs set in one call.
+    struct Counting(Fake, std::cell::Cell<u32>);
+
+    impl Os for Counting {
+        fn protection(&self, page: u64) -> Option<u32> {
+            self.0.protection(page)
+        }
+
+        fn protect(&self, page: u64, protection: u32) -> bool {
+            self.1.set(self.1.get() + 1);
+            self.0.protect(page, protection)
+        }
+
+        fn protect_run(&self, page: u64, pages: u64, protection: u32) -> bool {
+            self.1.set(self.1.get() + 1);
+            (0..pages).filter(|i| !self.0.protect(page + i * P, protection)).count() == 0
+        }
+
+        fn region(&self, page: u64) -> (Option<u32>, u64) {
+            let now = self.0.protection(page);
+            let mut end = page + P;
+            while now.is_some() && self.0.protection(end) == now {
+                end += P;
+            }
+            (now, end)
+        }
+    }
+
+    #[test]
+    fn runs_of_pages_change_protection_in_one_call() {
+        let pages: Vec<(u64, u32)> = (0..16).map(|i| (0x10_0000 + i * P, RW)).chain([(0x20_0000, RW)]).collect();
+        let fake = Counting(os(&pages), std::cell::Cell::new(0));
+        let mut p = Pages::default();
+        p.arm(&fake, 0x10_0000, 16 * P);
+        p.arm(&fake, 0x20_0000, P);
+        assert_eq!(fake.1.get(), 2, "one for the 16 pages, one for the page apart");
+        let held = p.writing(&fake, 0x10_0000, 16 * P);
+        assert_eq!(fake.1.get(), 3, "given back in one");
+        assert_eq!(fake.protection(0x10_f000), Some(RW));
+        p.written(held);
+        assert_eq!(p.take_written(&fake, 0x10_0000, 16 * P).len(), 16);
+        assert_eq!(fake.1.get(), 4, "armed again in one");
+        assert_eq!(fake.protection(0x10_8000), Some(RO));
     }
 
     const A: u64 = 0x1_0000;
