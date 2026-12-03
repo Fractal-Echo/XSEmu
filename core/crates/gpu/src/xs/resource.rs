@@ -454,17 +454,28 @@ pub fn rendered_as(console: &D3D12_RESOURCE_DESC) -> Option<u32> {
     (!is_buffer(console) && console.Flags.0 as u32 & RENDERED != 0).then(|| dxgi::rendered_as(console.Format.0 as u32)).flatten()
 }
 
+/// The host format a texture is stored in whose bytes aren't laid out as the title's format lays them: one
+/// [`rendered_as`] a wider format, or the console's `D16_UNORM_S8_UINT` depth stored as `R24G8_TYPELESS`; none for
+/// every other resource.
+pub fn stored_form(console: &D3D12_RESOURCE_DESC) -> Option<u32> {
+    let depth = !is_buffer(console) && console.Format.0 as u32 == dxgi::D16_UNORM_S8_UINT;
+    rendered_as(console).or_else(|| depth.then(|| dxgi::typeless_depth(dxgi::D16_UNORM_S8_UINT)).flatten())
+}
+
 /// The clear value a host resource in `host` takes for the title's: a value in the console format of a texture
 /// stored [`rendered_as`] another names the host's, with the alpha the console's format lacks 1, as its clears give.
 fn host_clear(clear: Option<&D3D12_CLEAR_VALUE>, console: &D3D12_RESOURCE_DESC, host: &D3D12_RESOURCE_DESC) -> Option<D3D12_CLEAR_VALUE> {
     let stored = rendered_as(console).is_some();
     clear.map(|&c| {
         if !stored || c.Format != console.Format {
-            return c;
+            let depth = DXGI_FORMAT(dxgi::host_depth(c.Format.0 as u32) as i32);
+            return D3D12_CLEAR_VALUE { Format: depth, ..c };
         }
         // SAFETY: a colour format's clear value holds a colour.
         let mut color = unsafe { c.Anonymous.Color };
-        color[3] = 1.0;
+        if dxgi::stored_without_alpha(console.Format.0 as u32) {
+            color[3] = 1.0;
+        }
         D3D12_CLEAR_VALUE { Format: host.Format, Anonymous: D3D12_CLEAR_VALUE_0 { Color: color } }
     })
 }

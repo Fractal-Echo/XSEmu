@@ -256,7 +256,7 @@ unsafe extern "system" fn clear_rtv(p: *mut Com<GraphicsList>, handle: u64, colo
     let Some((r, h)) = (unsafe { host_view(handle, RTV) }) else { return unknown_view("ClearRenderTargetView", handle, RTV) };
     // SAFETY: the title's colour.
     let mut color = unsafe { color.as_ref() }.copied().unwrap_or_default();
-    if super::resource::rendered_as(&r.inner.desc).is_some() {
+    if super::resource::rendered_as(&r.inner.desc).is_some() && crate::formats::dxgi::stored_without_alpha(r.inner.desc.Format.0 as u32) {
         color[3] = 1.0;
     }
     let rects = rects(count, list);
@@ -384,15 +384,15 @@ unsafe extern "system" fn copy_texture_region<T: List>(
     rec(p).record(|l| unsafe { l.CopyTextureRegion(&d, x, y, z, &s, (!area.is_null()).then_some(area)) });
 }
 
-/// Whether a copy between `d` and `s` is one the host can't make, logged at `site`: a texture stored in a wider
-/// format than the title's ([`super::resource::rendered_as`]) copied to or from anything not stored the same way,
+/// Whether a copy between `d` and `s` is one the host can't make, logged at `site`: a texture stored in another
+/// format than the title's ([`super::resource::stored_form`]) copied to or from anything not stored the same way,
 /// whose bytes are laid out in the title's format.
 fn stored_apart(site: &'static str, d: &Resource, s: &Resource) -> bool {
-    let (to, from) = (super::resource::rendered_as(&d.desc), super::resource::rendered_as(&s.desc));
+    let (to, from) = (super::resource::stored_form(&d.desc), super::resource::stored_form(&s.desc));
     if to == from {
         return false;
     }
-    failures::failed_each(E_NOTIMPL, site, "a texture stored in a wider format on the host", || {
+    failures::failed_each(E_NOTIMPL, site, "a texture stored in another format on the host", || {
         format!("to {:#x} (format {}), from {:#x} (format {})", d.address, d.desc.Format.0, s.address, s.desc.Format.0)
     });
     true
