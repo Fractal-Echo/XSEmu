@@ -86,6 +86,7 @@ pub fn plan<'a>(batches: impl IntoIterator<Item = (u64, &'a [Range])>, pool: u64
     if !pool.is_multiple_of(PAGE) {
         return Err(Refused::Misaligned(pool));
     }
+    pool_pages.checked_mul(PAGE).and_then(|bytes| pool.checked_add(bytes)).ok_or(Refused::Overflow)?;
     let mut out = Vec::new();
     for (at, ranges) in batches {
         if !at.is_multiple_of(PAGE) {
@@ -95,10 +96,13 @@ pub fn plan<'a>(batches: impl IntoIterator<Item = (u64, &'a [Range])>, pool: u64
         for r in ranges {
             let pages = u64::from(r.count);
             let past = || Refused::PastPool { start: r.start, count: r.count, pool_pages };
-            let source = pool + u64::from(r.start) * PAGE;
+            let start = u64::from(r.start);
+            // Inside the pool, whose end was checked above.
+            let source = || pool + start * PAGE;
             let from = match r.kind {
-                0 if u64::from(r.start) + pages <= pool_pages => From::Run(source),
-                1 if pages == 0 || u64::from(r.start) < pool_pages => From::Repeat(source),
+                0 if start + pages <= pool_pages => From::Run(source()),
+                1 if start < pool_pages => From::Repeat(source()),
+                1 if pages == 0 => From::Nothing,
                 0 | 1 => return Err(past()),
                 2 => From::Nothing,
                 3 => {
@@ -170,6 +174,7 @@ mod tests {
         assert_eq!(plan([(AT, &[r(4, 0, 1)][..])], POOL, 8), Err(Refused::Kind(4)));
         assert_eq!(plan([(AT + 0x1000, &[r(2, 0, 1)][..])], POOL, 8), Err(Refused::Misaligned(AT + 0x1000)));
         assert_eq!(plan([(u64::MAX - PAGE + 1, &[r(3, 0, 2)][..])], POOL, 8), Err(Refused::Overflow));
+        assert_eq!(plan([(AT, &[r(0, 1, 1)][..])], u64::MAX - PAGE + 1, 2), Err(Refused::Overflow), "a pool past the address space");
     }
 
     #[test]

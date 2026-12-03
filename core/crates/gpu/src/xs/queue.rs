@@ -4,7 +4,7 @@
 //! serialise their own calls and the Core adds no lock on that path beyond the channel.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -81,7 +81,20 @@ struct Remapping {
     remaps: Vec<Remap>,
     remapper: Arc<dyn Remapper>,
     device: ComPtr<Device>,
-    done: Sender<Result<(), RemapError>>,
+    /// `PENDING` until the submit thread takes it (`RUNNING`) or its caller gives up (`CANCELLED`).
+    state: Arc<AtomicU8>,
+    done: Sender<Remapped>,
+}
+
+const PENDING: u8 = 0;
+const RUNNING: u8 = 1;
+const CANCELLED: u8 = 2;
+
+enum Remapped {
+    Done,
+    /// The queue's work before it didn't finish in `labels::LIMIT`; nothing was remapped.
+    Busy,
+    Refused(RemapError),
 }
 
 // SAFETY: host fences are free-threaded; segments are `Send`.
@@ -244,16 +257,26 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, op
             }
         }
         Op::Remap(r) => {
+            if r.state.load(Ordering::Acquire) == CANCELLED {
+                return;
+            }
             if !idle.wait(host) {
-                eprintln!("xsemu-core: d3d12_xs: a page remap ran before the queue's work ahead of it finished ({:?})", labels::LIMIT);
+                let _ = r.done.send(Remapped::Busy);
+                return;
             }
-            let result = r.remapper.remap(&r.remaps);
-            if result.is_ok() {
-                for m in &r.remaps {
-                    r.device.inner.bindless.resource_changed(m.at, m.pages * PAGE);
+            if r.state.compare_exchange(PENDING, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                return;
+            }
+            let outcome = match r.remapper.remap(&r.remaps) {
+                Ok(()) => {
+                    for m in &r.remaps {
+                        r.device.inner.bindless.resource_changed(m.at, m.pages * PAGE);
+                    }
+                    Remapped::Done
                 }
-            }
-            let _ = r.done.send(result);
+                Err(e) => Remapped::Refused(e),
+            };
+            let _ = r.done.send(outcome);
         }
     }
 }
@@ -492,6 +515,7 @@ unsafe extern "system" fn present_x(p: This, count: u32, planes: *const PlanePar
 /// Maps pool pages as `batches` say once the queue's work before it is done, as the console's
 /// remap waits for the work that may still use the old pages, and returns when they are mapped.
 fn remap(q: &Queue, site: &'static str, batches: &[(u64, Vec<Range>)], pool: u64, pool_pages: u64) -> Hresult {
+    let _scope = owner_scope(Owner::TitleGraphics);
     let fail = |hr: Hresult, why: String| failures::failed(hr, site, || why);
     let remaps = match pages::plan(batches.iter().map(|(at, r)| (*at, &r[..])), pool, pool_pages) {
         Ok(r) => r,
@@ -504,11 +528,20 @@ fn remap(q: &Queue, site: &'static str, batches: &[(u64, Vec<Range>)], pool: u64
         return fail(E_NOTIMPL, format!("page remap not available: {} runs from {:#x}", remaps.len(), remaps[0].at));
     };
     let (done, result) = channel();
-    q.send(Op::Remap(Remapping { remaps, remapper, device: q.device.clone(), done }));
-    match result.recv_timeout(labels::LIMIT * 2) {
-        Ok(Ok(())) => S_OK,
-        Ok(Err(e)) => fail(E_FAIL, format!("the memory model refused the remap: {e:?}")),
-        Err(_) => fail(E_FAIL, format!("the queue didn't reach the remap in {:?}; it runs when it does", labels::LIMIT * 2)),
+    let state = Arc::new(AtomicU8::new(PENDING));
+    q.send(Op::Remap(Remapping { remaps, remapper, device: q.device.clone(), state: state.clone(), done }));
+    let outcome = match result.recv_timeout(labels::LIMIT * 2) {
+        Ok(o) => o,
+        // Not taken yet: it never runs. Taken: it is running and answers soon.
+        Err(_) if state.compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
+            return fail(E_FAIL, format!("the queue didn't reach the remap in {:?}; cancelled", labels::LIMIT * 2));
+        }
+        Err(_) => result.recv().unwrap_or(Remapped::Busy),
+    };
+    match outcome {
+        Remapped::Done => S_OK,
+        Remapped::Busy => fail(E_FAIL, format!("the queue's work before the remap didn't finish in {:?}; nothing remapped", labels::LIMIT)),
+        Remapped::Refused(e) => fail(E_FAIL, format!("the memory model refused the remap: {e:?}")),
     }
 }
 
@@ -538,6 +571,7 @@ unsafe extern "system" fn copy_page_mappings(
     _flags: u32,
 ) -> Hresult {
     const SITE: &str = "ID3D12CommandQueue::CopyPageMappingsX";
+    let _scope = owner_scope(Owner::TitleGraphics);
     // SAFETY: the title's ranges.
     let Some(r) = (unsafe { ranges(ranges_at, count) }) else {
         return failures::failed(E_INVALIDARG, SITE, || format!("{count} ranges at null"));
@@ -547,6 +581,7 @@ unsafe extern "system" fn copy_page_mappings(
 
 /// `ClearPageMappingsX(destination, pages, flags)`: unmaps the pages.
 unsafe extern "system" fn clear_page_mappings(p: This, at: u64, count: u32, _flags: u32) -> Hresult {
+    let _scope = owner_scope(Owner::TitleGraphics);
     remap(this(p), "ID3D12CommandQueue::ClearPageMappingsX", &[(at, vec![Range { kind: 2, start: 0, count }])], 0, 0)
 }
 
@@ -560,6 +595,7 @@ unsafe extern "system" fn copy_page_mappings_batch(
     _flags: u32,
 ) -> Hresult {
     const SITE: &str = "ID3D12CommandQueue::CopyPageMappingsBatchX";
+    let _scope = owner_scope(Owner::TitleGraphics);
     if count != 0 && batches.is_null() {
         return failures::failed(E_INVALIDARG, SITE, || format!("{count} batches at null"));
     }

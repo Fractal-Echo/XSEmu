@@ -735,6 +735,7 @@ unsafe extern "system" fn register_page_pool(p: This, base: u64, pages: u32, out
         if out.is_null() {
             return E_INVALIDARG;
         }
+        let _scope = owner_scope(Owner::TitleGraphics);
         let Some(handle) = this(p).page_pools.register(base, pages) else { return E_INVALIDARG };
         // SAFETY: the title's out pointer, checked above.
         unsafe { out.write_unaligned(handle) };

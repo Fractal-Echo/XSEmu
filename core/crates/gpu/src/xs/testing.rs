@@ -4354,12 +4354,13 @@ mod page_pools {
         assert_eq!(unsafe { w(q.as_raw(), gate.as_raw(), 1) }, S_OK);
         signal(&q, &done, 5);
         let raw = gate.as_raw() as usize;
-        let open = std::thread::spawn(move || {
+        let open = xsemu_telemetry::thread::spawn("test.gate", xsemu_telemetry::thread::Role::Title, move || {
             std::thread::sleep(Duration::from_millis(300));
             let s: unsafe extern "system" fn(*mut c_void, u64) -> Hresult = call(raw as *mut c_void, "Signal");
             // SAFETY: the fence's CPU Signal; the test holds the fence until this thread is joined.
             unsafe { s(raw as *mut c_void, 1) }
-        });
+        })
+        .unwrap();
         // SAFETY: the method's shape.
         assert_eq!(unsafe { batched(q.as_raw(), 1, batches.as_ptr(), POOL, 4, 0) }, S_OK);
         assert_eq!(open.join().unwrap(), S_OK);
