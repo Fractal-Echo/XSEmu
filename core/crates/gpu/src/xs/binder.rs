@@ -244,7 +244,7 @@ mod tests {
             resource_remap: 4,
             tables: [0; MAX_TABLES],
             start_instance: 0,
-            vertex_buffers: 0,
+            vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
         };
         let resolve = |a| if a == 0x1000 { 40 } else { UNRESOLVED };
         let resolve_sampler = |a| if a == 0x9000 { 7 } else { UNRESOLVED };
@@ -263,7 +263,7 @@ mod tests {
             resource_remap: 4,
             tables: [0; MAX_TABLES],
             start_instance: 0,
-            vertex_buffers: 0,
+            vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
         };
         let layout = [param(RootType::ResourceHeap, 1, 0, 4), param(RootType::SamplerHeap, 1, 1, 5), param(RootType::Table, 1, 2, 6)];
         let resolve = |a| if a == 0x3000_0000 { 900 } else { UNRESOLVED };

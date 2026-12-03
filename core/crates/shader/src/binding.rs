@@ -56,7 +56,7 @@ pub const UNRESOLVED: u32 = u32::MAX;
 /// The input-assembler slots a pipeline's input layout can name, and so the V#s in [`Bindings::vertex_buffers`].
 pub const VERTEX_BUFFER_SLOTS: u32 = 32;
 
-/// The V# of an input-assembler slot, as the binder writes it at `vertex_buffers + 16 * slot` from
+/// The V# of an input-assembler slot, as the binder writes it in [`Bindings::vertex_buffers`] from
 /// `IASetVertexBuffers` (all zero for a slot that has none): `address`, `stride` in its STRIDE field, `size` bytes as
 /// NUM_RECORDS with OOB_SELECT 3, the identity DST_SEL and no format. A translated vertex program's fetch reads an
 /// element of the input layout at byte `index * stride + AlignedByteOffset` (the index being `SV_VertexID` for
@@ -97,26 +97,27 @@ pub struct Bindings {
     pub tables: [u32; MAX_TABLES],
     /// A draw's `StartInstanceLocation` (`SV_InstanceID` starts at 0 whatever it is); 0 for a dispatch.
     pub start_instance: u32,
-    /// A draw's table of [`VERTEX_BUFFER_SLOTS`] V#s, one per input-assembler slot ([`vertex_buffer`]), as a GPU
-    /// address the directory maps; 0 for a dispatch.
-    pub vertex_buffers: u64,
+    /// A draw's [`VERTEX_BUFFER_SLOTS`] V#s, one per input-assembler slot ([`vertex_buffer`]), each in a 16-byte row of
+    /// `b1` so a fetch reads one with a single constant-buffer load; all zero for a dispatch.
+    pub vertex_buffers: [[u32; 4]; VERTEX_BUFFER_SLOTS as usize],
 }
 
 impl Bindings {
     /// The dword where [`Bindings::tables`] starts.
     pub const TABLES_DWORD: u32 = 5;
-    /// The dwords of [`Bindings::start_instance`] and [`Bindings::vertex_buffers`] (low, then high).
+    /// The dword of [`Bindings::start_instance`], and where [`Bindings::vertex_buffers`] starts, at the next 16-byte row
+    /// (the two dwords between are zero).
     pub const START_INSTANCE_DWORD: u32 = Self::TABLES_DWORD + MAX_TABLES as u32;
-    pub const VERTEX_BUFFERS_DWORD: u32 = Self::START_INSTANCE_DWORD + 1;
-    pub const DWORDS: u32 = Self::VERTEX_BUFFERS_DWORD + 2;
+    pub const VERTEX_BUFFERS_DWORD: u32 = (Self::START_INSTANCE_DWORD + 1).next_multiple_of(4);
+    pub const DWORDS: u32 = Self::VERTEX_BUFFERS_DWORD + 4 * VERTEX_BUFFER_SLOTS;
 
     pub fn dwords(&self) -> [u32; Self::DWORDS as usize] {
         let mut out = [0; Self::DWORDS as usize];
         let head = [self.directory_top, self.directory, self.sampler_remap, self.uav_offset, self.resource_remap];
         out[..Self::TABLES_DWORD as usize].copy_from_slice(&head);
         out[Self::TABLES_DWORD as usize..Self::START_INSTANCE_DWORD as usize].copy_from_slice(&self.tables);
-        let tail = [self.start_instance, self.vertex_buffers as u32, (self.vertex_buffers >> 32) as u32];
-        out[Self::START_INSTANCE_DWORD as usize..].copy_from_slice(&tail);
+        out[Self::START_INSTANCE_DWORD as usize] = self.start_instance;
+        out[Self::VERTEX_BUFFERS_DWORD as usize..].copy_from_slice(self.vertex_buffers.as_flattened());
         out
     }
 }
@@ -228,11 +229,12 @@ mod tests {
 
     #[test]
     fn layouts_are_the_dwords_the_shader_reads() {
-        assert_eq!(size_of::<Bindings>(), Bindings::DWORDS as usize * 4);
+        assert_eq!(size_of::<Bindings>() + 8, Bindings::DWORDS as usize * 4, "all but the two dwords before the V#s");
+        assert_eq!((Bindings::START_INSTANCE_DWORD, Bindings::VERTEX_BUFFERS_DWORD, Bindings::DWORDS), (69, 72, 200));
         assert_eq!(size_of::<directory::Entry>(), 16);
         let mut tables = [UNRESOLVED; MAX_TABLES];
         tables[3] = 77;
-        let b = Bindings {
+        let mut b = Bindings {
             directory_top: 1,
             directory: 2,
             sampler_remap: 3,
@@ -240,13 +242,15 @@ mod tests {
             resource_remap: 5,
             tables,
             start_instance: 9,
-            vertex_buffers: 0x1_2345_6780,
+            vertex_buffers: [[0; 4]; VERTEX_BUFFER_SLOTS as usize],
         };
+        b.vertex_buffers[31] = vertex_buffer(0x1_2345_6780, 4096, 24);
         let d = b.dwords();
         assert_eq!(d[..5], [1, 2, 3, 4, 5]);
         assert_eq!(d[(Bindings::TABLES_DWORD + 3) as usize], 77);
         assert_eq!(d[Bindings::TABLES_DWORD as usize], UNRESOLVED);
-        assert_eq!(d[Bindings::START_INSTANCE_DWORD as usize..], [9, 0x2345_6780, 1]);
+        assert_eq!(d[Bindings::START_INSTANCE_DWORD as usize..Bindings::VERTEX_BUFFERS_DWORD as usize], [9, 0, 0]);
+        assert_eq!(d[196..], [0x2345_6780, 24 << 16 | 1, 4096, 0x3100_0FAC]);
         assert_eq!(vertex_buffer(0x1_2345_6780, 4096, 24), [0x2345_6780, 24 << 16 | 1, 4096, 0x3100_0FAC]);
     }
 
