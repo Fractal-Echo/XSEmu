@@ -134,37 +134,37 @@ fn items<'a, T>(count: u32, at: *const T) -> &'a [T] {
 }
 
 unsafe extern "system" fn set_topology(p: *mut Com<GraphicsList>, topology: u32) {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     rec(p).draw_state(|s| s.topology = D3D_PRIMITIVE_TOPOLOGY(topology as i32));
 }
 
 unsafe extern "system" fn set_viewports(p: *mut Com<GraphicsList>, count: u32, viewports: *const D3D12_VIEWPORT) {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let v = items(count, viewports).to_vec();
     rec(p).draw_state(|s| s.viewports = v);
 }
 
 unsafe extern "system" fn set_scissors(p: *mut Com<GraphicsList>, count: u32, rects: *const RECT) {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let r = items(count, rects).to_vec();
     rec(p).draw_state(|s| s.scissors = r);
 }
 
 unsafe extern "system" fn set_blend_factor(p: *mut Com<GraphicsList>, factor: *const [f32; 4]) {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     // SAFETY: the title's four floats, or null for ones.
     let f = unsafe { factor.as_ref() }.copied().unwrap_or([1.0; 4]);
     rec(p).draw_state(|s| s.blend_factor = f);
 }
 
 unsafe extern "system" fn set_stencil_ref(p: *mut Com<GraphicsList>, stencil: u32) {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     rec(p).draw_state(|s| s.stencil_ref = stencil);
 }
 
 /// `OMSetDepthBoundsX(min, max)`: the PC's `OMSetDepthBounds`.
 unsafe extern "system" fn set_depth_bounds(p: *mut Com<GraphicsList>, min: f32, max: f32) {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     rec(p).draw_state(|s| s.depth_bounds = Some([min, max]));
 }
 
@@ -198,7 +198,7 @@ unsafe extern "system" fn set_render_targets(
     depth: *const u64,
 ) {
     const SITE: &str = "command list::OMSetRenderTargets";
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let device = &rec(p).device().inner;
     let handles: Vec<u64> = if one_range != 0 && count > 0 && !targets.is_null() {
         // SAFETY: the title's first handle of a range of `count` views.
@@ -242,7 +242,7 @@ pub struct IndexView {
 }
 
 unsafe extern "system" fn set_index_buffer(p: *mut Com<GraphicsList>, view: *const IndexView) {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     // SAFETY: the title's view, or null for none.
     let Some(v) = (unsafe { view.as_ref() }).copied() else { return rec(p).draw_state(|s| s.index = None) };
     const SITE: &str = "command list::IASetIndexBuffer";
@@ -281,7 +281,7 @@ pub struct VertexView {
 }
 
 unsafe extern "system" fn set_vertex_buffers(p: *mut Com<GraphicsList>, start: u32, count: u32, views: *const VertexView) {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     if start.saturating_add(count) > VERTEX_BUFFER_SLOTS {
         failed(E_INVALIDARG, "command list::IASetVertexBuffers", || {
             format!("p = {p:?}, slots {start}..{}: past the {VERTEX_BUFFER_SLOTS} input-assembler slots", start.saturating_add(count))
@@ -355,7 +355,7 @@ unsafe extern "system" fn execute_indirect(
     count_at: u64,
 ) {
     const SITE: &str = "command list::ExecuteIndirect";
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let inputs =
         || format!("p = {p:?}, signature = {signature:?}, max = {max}, arguments = {arguments:?}+{at:#x}, count = {count:?}+{count_at:#x}");
     // SAFETY: the title's signature pointer.

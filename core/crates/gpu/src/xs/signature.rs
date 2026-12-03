@@ -15,12 +15,14 @@ use super::abi::{Guid, IID_BLOB, Iface};
 use super::com::{Class, Com, ComPtr, E_INVALIDARG, E_POINTER, Hresult, S_OK, Unknown, hand_out};
 use super::device::Device;
 use super::failures::failed;
-use super::rootsig::{DescC, Described, RootSig, V1_0, V1_2, VersionedC};
+use super::rootsig::{DescC, Described, RootSig, TableSpan, V1_0, V1_2, VersionedC};
 
 pub struct RootSignature {
     /// The serialized root signature, a container with its `RTS0` part or the part alone.
     #[allow(dead_code, reason = "pipeline creation reads it")]
     pub blob: Vec<u8>,
+    /// What each root parameter's descriptor table spans, from the blob; empty when it doesn't parse.
+    pub tables: Vec<Option<TableSpan>>,
     device: ComPtr<Device>,
 }
 
@@ -31,10 +33,11 @@ impl RootSignature {
         if blob.is_null() || size == 0 {
             return None;
         }
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         // SAFETY: the caller's contract.
         let blob = unsafe { std::slice::from_raw_parts(blob.cast::<u8>(), size) }.to_vec();
-        Some(RootSignature { blob, device })
+        let tables = RootSig::parse(&blob).map(|r| r.tables()).unwrap_or_default();
+        Some(RootSignature { blob, tables, device })
     }
 }
 
@@ -62,7 +65,7 @@ impl Blob {
 
     /// An error message, null-terminated as D3D's error blobs are.
     fn message(text: &str) -> Blob {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut bytes = text.as_bytes().to_vec();
         bytes.push(0);
         Blob { bytes }
@@ -97,7 +100,7 @@ pub struct Deserializer {
 
 impl Deserializer {
     fn new(blob: &[u8]) -> Result<Deserializer, String> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let sig = RootSig::parse(blob)?;
         let unconverted = sig.described();
         Ok(Deserializer { sig, unconverted, converted: Mutex::new(HashMap::new()) })
@@ -107,7 +110,7 @@ impl Deserializer {
         if version == self.sig.version {
             return &*self.unconverted.versioned;
         }
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut converted = self.converted.lock().unwrap_or_else(|e| e.into_inner());
         &*converted.entry(version).or_insert_with(|| self.sig.at_version(version).described()).versioned
     }
@@ -186,7 +189,7 @@ unsafe fn serialized(sig: Result<RootSig, String>, blob: *mut *mut c_void, error
     match sig {
         Ok(s) => {
             let bytes = {
-                let _scope = owner_scope(Owner::TitleGraphics);
+                let _scope = owner_scope(Owner::GpuObjects);
                 s.to_container()
             };
             // SAFETY: as above.
@@ -204,7 +207,7 @@ unsafe fn serialized(sig: Result<RootSig, String>, blob: *mut *mut c_void, error
 
 /// `D3D12SerializeVersionedRootSignature(desc, blob, error)`.
 pub unsafe extern "system" fn serialize_versioned(desc: *const VersionedC, blob: *mut *mut c_void, error: *mut *mut c_void) -> Hresult {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     // SAFETY: the title's description, or null.
     let d = unsafe { desc.as_ref() };
     // SAFETY: the description's pointers hold their counts, as the title promises.
@@ -219,7 +222,7 @@ pub unsafe extern "system" fn serialize_versioned(desc: *const VersionedC, blob:
 
 /// `D3D12SerializeRootSignature(desc, version, blob, error)`: version 1.0 only, as on the PC.
 pub unsafe extern "system" fn serialize(desc: *const DescC, version: u32, blob: *mut *mut c_void, error: *mut *mut c_void) -> Hresult {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     // SAFETY: the title's description, or null.
     let d = unsafe { desc.as_ref() };
     let sig = match (d, version) {

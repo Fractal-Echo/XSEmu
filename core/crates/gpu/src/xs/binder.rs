@@ -8,6 +8,8 @@
 use xsemu_shader::binding::{Bindings, MAX_TABLES, MAX_USER_SGPRS, UNRESOLVED};
 use xsemu_shader::container::native::{HwStage, RootParam, RootType};
 
+use super::rootsig::TableSpan;
+
 /// Root parameters a root signature can have.
 pub const ROOT_PARAMS: usize = MAX_TABLES;
 /// Dwords of root constants one parameter can hold.
@@ -167,6 +169,27 @@ pub fn bindings(
     b
 }
 
+/// Points each root slot a program reaches images or samplers through (`heap_slots`) that `b` left [`UNRESOLVED`],
+/// and whose argument is a table, at the table `loose` mirrors from its address and the span the root signature
+/// gives it (`spans`, by root parameter): a title may write console descriptors anywhere and bind them as a table.
+pub fn bind_loose_tables(
+    b: &mut Bindings,
+    args: &RootArgs,
+    heap_slots: &[u32],
+    spans: &[Option<TableSpan>],
+    mut loose: impl FnMut(u64, TableSpan) -> Option<u32>,
+) {
+    for &k in heap_slots {
+        let k = k as usize;
+        let (Some(t), &Arg::Table(start), Some(&Some(span))) = (b.tables.get_mut(k), args.get(k), spans.get(k)) else { continue };
+        if *t == UNRESOLVED
+            && let Some(base) = loose(start, span)
+        {
+            *t = base;
+        }
+    }
+}
+
 /// The first root slot a program reaches images through (`heap_slots`) that `b` left
 /// [`UNRESOLVED`]: images have no memory-addressed form, so that draw or dispatch can't run.
 pub fn unresolved_image_slot(b: &Bindings, heap_slots: &[u32]) -> Option<u32> {
@@ -284,5 +307,47 @@ mod tests {
         let none = bindings(&RootArgs::default(), &Roots::default(), &layout, &base, resolve, resolve_sampler);
         assert_eq!(unresolved_image_slot(&none, &[4]), Some(4), "no heap set");
         assert_eq!(unresolved_image_slot(&none, &[70]), Some(70), "past the tables");
+    }
+
+    /// An image or sampler slot no heap resolved, holding a table the root signature spans, becomes the table its
+    /// address mirrors as; resolved slots, slots the program reads no images through, slots that aren't tables, and
+    /// tables the root signature doesn't describe stay as they were, as does one the mirror can't make.
+    #[test]
+    fn unresolved_image_tables_become_loose_tables() {
+        let mut args = RootArgs::default();
+        args.set_table(0, 0x1000);
+        args.set_table(1, 0x3d3c_f340);
+        args.set_table(2, 0x5000);
+        args.set_address(3, 0x6000);
+        args.set_table(4, 0x7000);
+        args.set_table(5, 0x8000);
+        let mut b = Bindings {
+            directory_top: 1,
+            directory: 2,
+            sampler_remap: 3,
+            uav_offset: 500,
+            resource_remap: 4,
+            tables: [UNRESOLVED; MAX_TABLES],
+            start_instance: 0,
+            clock: 0,
+            first_vertex: 0,
+            null_view: 0,
+            reserved: [0; 2],
+            vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
+        };
+        b.tables[0] = 40;
+        let span = |descriptors, sampler| Some(TableSpan { descriptors, sampler });
+        let spans = [span(Some(4), false), span(Some(8), false), span(Some(16), true), None, None, span(None, false)];
+        let mut asked = Vec::new();
+        bind_loose_tables(&mut b, &args, &[0, 1, 2, 3, 4, 5, 6], &spans, |start, span| {
+            asked.push((start, span));
+            (start != 0x8000).then_some(start as u32 / 0x1000)
+        });
+        assert_eq!(b.tables[..7], [40, 0x3d3c_f340 / 0x1000, 5, UNRESOLVED, UNRESOLVED, UNRESOLVED, UNRESOLVED]);
+        assert_eq!(
+            asked,
+            [(0x3d3c_f340, spans[1].unwrap()), (0x5000, spans[2].unwrap()), (0x8000, spans[5].unwrap())],
+            "only unresolved tables the root signature spans are mirrored"
+        );
     }
 }

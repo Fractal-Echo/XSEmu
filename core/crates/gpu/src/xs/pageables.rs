@@ -24,7 +24,7 @@ pub struct Heap {
 
 impl Heap {
     pub fn new(device: ComPtr<Device>, desc: D3D12_HEAP_DESC) -> std::io::Result<Heap> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let len = usize::try_from(desc.SizeInBytes).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
         if len == 0 {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
@@ -161,7 +161,7 @@ impl CommandSignature {
         if desc.count > 0 && desc.arguments.is_null() {
             return None;
         }
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let arguments = if desc.count == 0 {
             Vec::new()
         } else {
@@ -191,7 +191,7 @@ impl CommandSignature {
     pub fn host(&self) -> Result<ID3D12CommandSignature, Hresult> {
         self.host
             .get_or_init(|| {
-                let _scope = owner_scope(Owner::TitleGraphics);
+                let _scope = owner_scope(Owner::GpuObjects);
                 let kind = match self.indirect() {
                     Ok(Indirect::Draw) => D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
                     Ok(Indirect::DrawIndexed) => D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,

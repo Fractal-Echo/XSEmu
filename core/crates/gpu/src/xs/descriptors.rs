@@ -118,7 +118,7 @@ impl HostViews {
     }
 
     pub fn alloc(&self, device: &ID3D12Device, kind: u32) -> windows::core::Result<HostView> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut s = self.slots(kind).lock().unwrap_or_else(|e| e.into_inner());
         let slot = match s.free.pop() {
             Some(i) => i,
@@ -151,7 +151,7 @@ impl HostViews {
     /// title gave none: an unused output slot that discards what's written to it. A format the host doesn't render to
     /// is the one its textures are stored in (`dxgi::rendered_as`), as the pipeline's is.
     pub fn null_rtv(&self, device: &ID3D12Device, desc: Option<[u8; 24]>) -> windows::core::Result<D3D12_CPU_DESCRIPTOR_HANDLE> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut key = [0u8; 24];
         key[..8].copy_from_slice(&[28u32.to_le_bytes(), 4u32.to_le_bytes()].concat());
         let mut key = desc.unwrap_or(key);
@@ -174,7 +174,7 @@ impl HostViews {
     }
 
     pub fn free(&self, v: HostView) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         self.slots(v.kind).lock().unwrap_or_else(|e| e.into_inner()).free.push(v.slot);
     }
 }
@@ -185,7 +185,7 @@ impl HostViews {
 /// # Safety
 /// `handle` points to a readable descriptor of `kind`'s console size.
 pub unsafe fn host_view(handle: u64, kind: u32) -> Option<(ComPtr<Resource>, D3D12_CPU_DESCRIPTOR_HANDLE)> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     // SAFETY: the caller's contract.
     let record = unsafe { ViewRecord::read(handle, kind) }?;
     let resource = Resource::live(record.resource, record.serial)?;
@@ -325,7 +325,7 @@ impl Drop for DescriptorHeap {
 
 impl DescriptorHeap {
     pub fn new(device: ComPtr<Device>, desc: D3D12_DESCRIPTOR_HEAP_DESC) -> std::io::Result<DescriptorHeap> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let stride = DESCRIPTOR_SIZES.get(desc.Type.0 as usize).copied().unwrap_or(0) as usize;
         if stride == 0 || desc.NumDescriptors == 0 {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));

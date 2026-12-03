@@ -112,7 +112,7 @@ impl Device {
         if views.contains_key(&key) {
             return;
         }
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let _placing = super::resource::placing();
         match Resource::placed_at(device, address, *desc, 0, None) {
             Ok(r) => {
@@ -129,7 +129,7 @@ impl Device {
     /// it, however it wrote it (the device's view methods, descriptor copies or its own stores),
     /// and with the resources its descriptors name.
     pub fn sync_descriptors(&self) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let _one = self.syncing.lock().unwrap_or_else(|e| e.into_inner());
         let heaps: Vec<_> = {
             let mut list = self.mirrored_heaps.lock().unwrap_or_else(|e| e.into_inner());
@@ -151,7 +151,7 @@ impl Device {
 
     pub fn new(gpu: Arc<Gpu>, params: CreateDeviceParams, raytracing: bool, edition: Edition) -> Result<Device, Hresult> {
         let null_cb = (|| {
-            let mut r = Region::reserve(None, 0x10000, Owner::TitleGraphics)?;
+            let mut r = Region::reserve(None, 0x10000, Owner::GpuObjects)?;
             r.commit(0, 0x10000, Protect::ReadWrite)?;
             r.protect(0, 0x10000, Protect::Read)?;
             std::io::Result::Ok(r)
@@ -747,7 +747,7 @@ unsafe extern "system" fn register_page_pool(p: This, base: u64, pages: u32, out
         if out.is_null() {
             return E_INVALIDARG;
         }
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let Some(handle) = this(p).page_pools.register(base, pages) else { return E_INVALIDARG };
         // SAFETY: the title's out pointer, checked above.
         unsafe { out.write_unaligned(handle) };
@@ -1037,7 +1037,7 @@ unsafe extern "system" fn event_on_fences(
         // SAFETY: the title's arrays of `count` entries.
         let (raws, values) =
             unsafe { (std::slice::from_raw_parts(fences, count as usize), std::slice::from_raw_parts(values, count as usize)) };
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let Some(host) = raws
             .iter()
             // SAFETY: the title's fences.
@@ -1127,7 +1127,7 @@ pub struct ResourceDesc1 {
 const _: () = assert!(size_of::<ResourceDesc1>() == 72);
 
 fn title_descs(count: u32, descs: *const u8, stride: usize) -> Vec<D3D12_RESOURCE_DESC> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     if descs.is_null() {
         return Vec::new();
     }
@@ -1147,7 +1147,7 @@ fn allocation_info_each(
     descs: &[D3D12_RESOURCE_DESC],
     each: *mut D3D12_RESOURCE_ALLOCATION_INFO1,
 ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let (laid, info) = lay_out(descs.iter().map(|d| allocation(p, d)));
     if !each.is_null() {
         // SAFETY: the title's array of one entry per description.

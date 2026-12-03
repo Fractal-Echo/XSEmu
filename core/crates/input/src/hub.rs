@@ -47,7 +47,7 @@ pub struct Hub {
 impl Hub {
     /// A hub over the PC's `IGameInput` at `host` (0 for none). It lives as long as the process.
     pub fn new(host: usize) -> *const Hub {
-        let _scope = owner_scope(Owner::TitleHeap);
+        let _scope = owner_scope(Owner::CoreHeap);
         Box::into_raw(Box::new(Hub { table: &HUB_TABLE, host, refs: AtomicU32::new(1) }))
     }
 }
@@ -290,7 +290,7 @@ fn register_through(
         return register(context, 0);
     }
     let r = {
-        let _scope = owner_scope(Owner::TitleHeap);
+        let _scope = owner_scope(Owner::CoreHeap);
         Box::into_raw(Box::new(Registration { callback, context }))
     };
     let hr = register(r as usize, trampoline);

@@ -187,6 +187,17 @@ impl RootSig {
         xsemu_shader::dxil::container::assemble(&[(b"RTS0", self.to_rts0())])
     }
 
+    /// What each root parameter's descriptor table spans, `None` for a parameter that isn't a table.
+    pub fn tables(&self) -> Vec<Option<TableSpan>> {
+        self.params
+            .iter()
+            .map(|p| match &p.body {
+                Body::Table(ranges) => Some(TableSpan::of(ranges)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The same root signature described at `version`, as D3D12's deserializer converts it: going
     /// up, 1.0's ranges are volatile (descriptors, and data except for samplers) and its root
     /// descriptors' data volatile; going down, the flags a version lacks are dropped.
@@ -220,6 +231,34 @@ impl RootSig {
             s.samplers.iter_mut().for_each(|x| x.flags = 0);
         }
         s
+    }
+}
+
+/// A descriptor table's extent: the descriptors its ranges reach from its start, `None` when a range is unbounded,
+/// and whether it holds samplers (a table holds one kind or the other).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableSpan {
+    pub descriptors: Option<u32>,
+    pub sampler: bool,
+}
+
+const UNBOUNDED: u32 = u32::MAX;
+const APPEND: u32 = u32::MAX;
+
+impl TableSpan {
+    fn of(ranges: &[Range]) -> TableSpan {
+        let mut next = Some(0u32);
+        let mut end = Some(0u32);
+        for r in ranges {
+            let start = if r.offset == APPEND { next } else { Some(r.offset) };
+            let stop = match (start, r.count) {
+                (_, UNBOUNDED) | (None, _) => None,
+                (Some(s), n) => Some(s.saturating_add(n)),
+            };
+            next = stop;
+            end = end.zip(stop).map(|(e, s)| e.max(s));
+        }
+        TableSpan { descriptors: end, sampler: ranges.first().is_some_and(|r| r.kind == RANGE_SAMPLER) }
     }
 }
 
@@ -442,6 +481,32 @@ mod tests {
             // SAFETY: the description and the arrays `d` owns.
             assert_eq!(unsafe { RootSig::from_desc(v, &d.versioned.desc) }, Ok(s), "version {v} described");
         }
+    }
+
+    /// A table spans its ranges' furthest descriptor, an appended range starting where the one before ends; an
+    /// unbounded range leaves it unbounded; a sampler table says so; other parameters span nothing.
+    #[test]
+    fn a_table_spans_the_descriptors_its_ranges_reach() {
+        let range = |kind, count, offset| Range { kind, count, base: 0, space: 0, flags: 0, offset };
+        let table = |ranges: Vec<Range>| Param { visibility: 0, body: Body::Table(ranges) };
+        let s = RootSig {
+            version: V1_1,
+            flags: 0,
+            params: vec![
+                table(vec![range(0, 4, 0), range(1, 2, APPEND), range(2, 1, 10)]),
+                table(vec![range(0, 8, 2), range(1, 3, 0)]),
+                table(vec![range(0, 1, 0), range(0, UNBOUNDED, APPEND)]),
+                table(vec![range(RANGE_SAMPLER, 16, 0)]),
+                Param { visibility: 0, body: Body::Constants { register: 0, space: 0, count: 4 } },
+                table(Vec::new()),
+            ],
+            samplers: Vec::new(),
+        };
+        let span = |descriptors, sampler| Some(TableSpan { descriptors, sampler });
+        assert_eq!(
+            s.tables(),
+            [span(Some(11), false), span(Some(10), false), span(None, false), span(Some(16), true), None, span(Some(0), false)]
+        );
     }
 
     /// The bytes D3D12's serializer writes for one root CBV at b0 (1.0): the header, the

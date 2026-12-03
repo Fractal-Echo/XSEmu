@@ -29,6 +29,7 @@ use super::failures::{failed, failed_each};
 use super::graphics::{self, Expanded, Graphics, Stage};
 use super::list::GraphicsList;
 use super::pipeline_stats::{self, STATS};
+use super::rootsig::TableSpan;
 use super::serialized;
 use super::signature::RootSignature;
 use windows::core::Interface;
@@ -62,8 +63,8 @@ pub struct PipelineState {
     pub programs: Arc<Programs>,
     /// The console's primitives its draws expand through its geometry shader.
     pub expanded: Expanded,
-    /// The title's root signature, kept as the pipeline's identity; `None` when it gave none.
-    _root_signature: Option<ComPtr<RootSignature>>,
+    /// The title's root signature, kept as the pipeline's identity and for its tables' spans; `None` when it gave none.
+    root_signature: Option<ComPtr<RootSignature>>,
     /// What a graphics pipeline was built from, for the pipelines derived from it; `None` for compute.
     source: Option<Arc<Source>>,
     device: ComPtr<Device>,
@@ -104,7 +105,7 @@ impl PipelineState {
             host,
             programs: Arc::new(Programs::Graphics(Vec::new())),
             expanded: Expanded::None,
-            _root_signature: None,
+            root_signature: None,
             source: None,
             device,
         }
@@ -129,7 +130,7 @@ impl PipelineState {
             host: Pending::ready(Ok(host)),
             programs: Arc::new(Programs::Graphics(stages)),
             expanded: Expanded::None,
-            _root_signature: None,
+            root_signature: None,
             source: None,
             device,
         }
@@ -137,6 +138,11 @@ impl PipelineState {
 }
 
 impl PipelineState {
+    /// What each of its root signature's parameters spans as a descriptor table; nothing without one.
+    pub fn table_spans(&self) -> &[Option<TableSpan>] {
+        self.root_signature.as_ref().map_or(&[], |r| &r.inner.tables)
+    }
+
     /// The host pipeline; `Err` when the host refused it. While its compile runs, `Err` with [`compile::COMPILING`],
     /// counted, under [`compile::skips`], else it waits for the compile.
     pub fn host(&self) -> Result<&ID3D12PipelineState, Refusal> {
@@ -179,7 +185,7 @@ pub fn host_root(device: &Device) -> Result<ID3D12RootSignature, Hresult> {
     device
         .compute_root
         .get_or_init(|| {
-            let _scope = owner_scope(Owner::TitleGraphics);
+            let _scope = owner_scope(Owner::GpuObjects);
             make_root(&device.gpu.device, &[(USER_DATA, D3D12_SHADER_VISIBILITY_ALL), (BINDINGS, D3D12_SHADER_VISIBILITY_ALL)])
                 .map_err(|e| e.code().0)
         })
@@ -192,7 +198,7 @@ pub fn graphics_root(device: &Device) -> Result<ID3D12RootSignature, Hresult> {
     device
         .graphics_root
         .get_or_init(|| {
-            let _scope = owner_scope(Owner::TitleGraphics);
+            let _scope = owner_scope(Owner::GpuObjects);
             let mut params: Vec<_> = Stage::ALL.iter().map(|&s| (USER_DATA, visibility(s))).collect();
             params.push((BINDINGS, D3D12_SHADER_VISIBILITY_ALL));
             make_root(&device.gpu.device, &params).map_err(|e| e.code().0)
@@ -326,7 +332,7 @@ unsafe fn create(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Result<Hresult, Refusal> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let call = pipeline_stats::Call::start();
     if cs.is_null() || cs_bytes == 0 {
         return Err((E_INVALIDARG, "no compute shader".into()));
@@ -375,7 +381,7 @@ unsafe fn make_compute(
         host,
         programs: Arc::new(programs),
         expanded: Expanded::None,
-        _root_signature: root_signature,
+        root_signature,
         source: None,
         device,
     };
@@ -435,7 +441,7 @@ unsafe fn create_graphics_from(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Result<Hresult, Refusal> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let call = pipeline_stats::Call::start();
     let g = g.map_err(refused)?;
     for code in [g.vs, g.ps, g.ds, g.hs, g.gs, g.amplification, g.mesh] {
@@ -513,7 +519,7 @@ unsafe fn make_graphics(
         host,
         programs: Arc::new(Programs::Graphics(stages)),
         expanded: g.expanded(),
-        _root_signature: root_signature,
+        root_signature,
         source: Some(source),
         device,
     };
@@ -592,7 +598,7 @@ unsafe fn derive_graphics(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Result<Hresult, Refusal> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let call = pipeline_stats::Call::start();
     // SAFETY: the caller's contract.
     let base = unsafe { super::com::downcast::<PipelineState>(base) }.ok_or((E_INVALIDARG, "no base pipeline".to_string()))?;
@@ -620,7 +626,7 @@ unsafe fn derive_graphics(
         host,
         programs: base.inner.programs.clone(),
         expanded: base.inner.expanded,
-        _root_signature: base.inner._root_signature.clone(),
+        root_signature: base.inner.root_signature.clone(),
         source: Some(source),
         device,
     };
@@ -647,7 +653,7 @@ fn compiled(
         return pipeline_stats::time(&STATS.compiles, || compile(&host)).map(|h| Pending::ready(Ok(h)));
     }
     Ok(Pending::make(move || {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let made = pipeline_stats::time(&STATS.compiles, || compile(&host));
         if let Err((hr, why)) = &made {
             STATS.late_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -890,7 +896,7 @@ unsafe fn deserialize_compute(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Result<Hresult, Refusal> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let call = pipeline_stats::Call::start();
     let d = read(desc).ok_or((E_INVALIDARG, String::new()))?;
     // SAFETY (each block): the caller's contract.
@@ -921,7 +927,7 @@ unsafe fn deserialize_graphics(
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Result<Hresult, Refusal> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let call = pipeline_stats::Call::start();
     let d = read(desc).ok_or((E_INVALIDARG, String::new()))?;
     if let Some(what) = d.unbuilt() {
