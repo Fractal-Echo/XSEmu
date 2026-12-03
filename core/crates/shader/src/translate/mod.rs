@@ -163,7 +163,7 @@ pub struct Translated {
     /// `SamplerDescriptorHeap[i]`; [`translate_on_host`] places them where its caller says.
     pub samplers: Vec<[u32; 4]>,
     /// Its sample instructions. Each reads an image of an integer format, which the host doesn't filter, as the texel
-    /// under its coordinates, clamped to the image, whatever its sampler says.
+    /// under its coordinates, clamped to the image, whatever its sampler says; a compared or cube sample of one reads 0.
     pub samples: u32,
 }
 
@@ -171,6 +171,9 @@ pub struct Translated {
 /// operations that count helper lanes).
 const MODEL: u32 = 6;
 const PIXEL_MODEL: u32 = 7;
+/// The shader model of a program with `SampleCmpLevel` (a compared sample at a level), whatever its stage; it also
+/// needs the host's advanced texture operations (`D3D12_OPTIONS14`).
+const SAMPLE_CMP_LEVEL_MODEL: u32 = 7;
 
 pub use fetch::{APPEND_ALIGNED, Attribute, LayoutElement, attributes};
 pub use vertex::link;
@@ -300,6 +303,7 @@ fn translate_with(
             .map(|p| (native.stage.user_sgpr(p.user_data), p.root))
             .collect();
         cx.lds_bytes = native.lds_bytes;
+        cx.vgprs = native.vgprs;
         cx.refused = refused;
         match (&native.io, &pixel) {
             (StageIo::Cs(io), _) => {
@@ -376,6 +380,9 @@ fn translate_with(
     }
     if !dump.is_empty() {
         entry.resources.push(Resource::new(Class::Uav, shape::RAW_BUFFER, DUMP_SPACE, 0, 1));
+    }
+    if m.declares(|name| name == "dx.op.sampleCmpLevel.f32") {
+        entry.model = entry.model.max(SAMPLE_CMP_LEVEL_MODEL);
     }
     (entry.flags, entry.features) = flags(&m, &entry.resources, double_ext);
     if uav_loads {
@@ -472,6 +479,10 @@ fn flags(m: &Module, resources: &[Resource], double_ext: bool) -> (u64, u64) {
     if double_ext || m.declares(|name| name == "dx.op.tertiary.f64") {
         flags |= 1 << 6;
         features |= 0x20;
+    }
+    if m.declares(|name| name == "dx.op.sampleCmpLevel.f32") {
+        flags |= 1 << 34;
+        features |= 1 << 29;
     }
     (flags, features)
 }
@@ -586,6 +597,8 @@ pub(crate) struct Ctx<'m, 'p> {
     /// The program's LDS allocation in bytes, and its groupshared array once an instruction uses it.
     lds_bytes: u32,
     lds: Option<Value>,
+    /// The program's VGPR allocation: v0 up to this, what a relative move's index is checked against.
+    vgprs: u16,
 }
 
 impl<'m, 'p> Ctx<'m, 'p> {
@@ -640,6 +653,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             double_ext: false,
             lds_bytes: 0,
             lds: None,
+            vgprs: 256,
         }
     }
 
