@@ -8,7 +8,7 @@ root [AGENTS.md](../../../AGENTS.md).
 
 ## Owns
 
-The telemetry contract: memory owners (`owner.rs`) and the ledger (`ledger.rs`), the tagged global allocator (`alloc.rs`), named threads and roles (`thread.rs`), the frame ring (`frames.rs`), GPU probe, timestamp spans and GPU time per queue (`gpu.rs`), the sampler thread and `Snapshot` (`sampler.rs`), the bottleneck verdict (`verdict.rs`), platform samplers (`sys/windows.rs`, `sys/linux.rs`)
+The telemetry contract: memory owners (`owner.rs`) and the ledger (`ledger.rs`), the tagged global allocator (`alloc.rs`), named threads and roles (`thread.rs`), the frame ring (`frames.rs`), GPU probe, timestamp spans and GPU time per queue (`gpu.rs`), the sampler thread and `Snapshot`, with its memory books as log lines (`sampler.rs`), the bottleneck verdict (`verdict.rs`), platform samplers (`sys/windows.rs`, `sys/linux.rs`)
 
 ## Tests
 
