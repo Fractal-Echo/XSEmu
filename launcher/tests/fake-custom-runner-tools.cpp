@@ -14,7 +14,9 @@ int main(int argc, char** argv)
         if (args.value(0) == QLatin1String("fetch"))
             return args.contains(QStringLiteral("https://github.com/fixture/victory.git")) && args.last() == QString(40, QLatin1Char('a')) ? 0 : 1;
         if (args.value(0) == QLatin1String("rev-parse")) {
-            QTextStream(stdout) << QString(40, args.last().endsWith(QLatin1String("^{tree}")) ? QLatin1Char('b') : QLatin1Char('a')) << Qt::endl;
+            if (args.last().contains(QLatin1Char('{')))
+                return 1;
+            QTextStream(stdout) << QString(40, args.last().endsWith(QLatin1String(":")) ? QLatin1Char('b') : QLatin1Char('a')) << Qt::endl;
             return 0;
         }
         return args.value(0) == QLatin1String("clean") || (args.value(0) == QLatin1String("checkout") && args.last() == QString(40, QLatin1Char('a'))) ? 0 : 1;

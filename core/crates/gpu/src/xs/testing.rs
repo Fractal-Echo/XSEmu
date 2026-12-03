@@ -4478,6 +4478,76 @@ mod page_pools {
     }
 }
 
+/// What a title's first frames reach: the pool's copy queue, `ResetX`, shading rates, scratch space
+/// and allocator callbacks.
+mod first_frames {
+    use super::resources::DMA;
+    use super::*;
+
+    #[test]
+    fn a_copy_queue_takes_dma_lists_and_reports_its_type() {
+        let Some(d) = title_device() else { return };
+        let create: unsafe extern "system" fn(*mut c_void, *const [u32; 4], *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateCommandQueue");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateCommandQueue's shape: type 3 (copy), priority 0, flags 0, node mask 1.
+        let q = take(unsafe { create(d.as_raw(), &[3, 0, 0, 1], &IID_COMMAND_QUEUE, &mut out) }, out);
+        let desc: unsafe extern "system" fn(*mut c_void, *mut [u32; 4]) = call(q.as_raw(), "GetDesc");
+        let mut got = [0u32; 4];
+        // SAFETY: GetDesc's shape.
+        unsafe { desc(q.as_raw(), &mut got) };
+        assert_eq!(got[0], 3);
+        let a = allocator(&d, DMA);
+        let l = list(&d, DMA, &a);
+        assert_eq!(close(&l), S_OK);
+        execute(&q, &[&l]);
+        let f = fence(&d);
+        signal(&q, &f, 1);
+        wait_cpu(&f, 1);
+    }
+
+    #[test]
+    fn reset_x_reopens_a_list() {
+        let Some(d) = title_device() else { return };
+        let a = allocator(&d, 0);
+        let l = list(&d, 0, &a);
+        assert_eq!(close(&l), S_OK);
+        let reset_x: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, u32) -> Hresult = call(l.as_raw(), "ResetX");
+        // SAFETY: ResetX's shape, with the console's don't-sync flags.
+        assert_eq!(unsafe { reset_x(l.as_raw(), a.as_raw(), std::ptr::null_mut(), 0x6) }, S_OK);
+        assert_eq!(close(&l), S_OK, "open again after ResetX");
+    }
+
+    #[test]
+    fn shading_rates_scratch_space_and_allocator_callbacks_are_taken() {
+        let Some(d) = title_device() else { return };
+        let a = allocator(&d, 0);
+        let callback: unsafe extern "system" fn(*mut c_void, *const c_void, u64) = call(a.as_raw(), "SetAllocatorCallbackX");
+        // SAFETY: SetAllocatorCallbackX's shape; the callback is never called.
+        unsafe { callback(a.as_raw(), std::ptr::null(), 7) };
+        let l = list(&d, 0, &a);
+        let rate: unsafe extern "system" fn(*mut c_void, u32, *const u32) = call(l.as_raw(), "RSSetShadingRate");
+        let rate_x: unsafe extern "system" fn(*mut c_void, *const c_void) = call(l.as_raw(), "RSSetShadingRateX");
+        let scratch: unsafe extern "system" fn(*mut c_void, u32, u64, u64, u32) = call(l.as_raw(), "SetShaderScratchSpaceX");
+        // SAFETY (all below): the methods' shapes.
+        unsafe {
+            rate(l.as_raw(), 0x5, [0u32, 1].as_ptr());
+            rate(l.as_raw(), 0x0, std::ptr::null());
+            rate(l.as_raw(), 0xa, [1u32, 2].as_ptr());
+            rate(l.as_raw(), 0x3, std::ptr::null());
+            rate_x(l.as_raw(), std::ptr::null());
+            scratch(l.as_raw(), 0, 0x1_0000, 0x1_0000, 4);
+        }
+        assert_eq!(close(&l), S_OK);
+        let q = queue(&d, 0);
+        execute(&q, &[&l]);
+        let f = fence(&d);
+        signal(&q, &f, 1);
+        wait_cpu(&f, 1);
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+}
+
 mod coverage {
     use super::super::com::{Class, coverage};
     use super::super::{allocator, descriptors, device, dxgi, fence, list, pageables, pipeline, queue, resource, signature};
