@@ -225,7 +225,10 @@ unsafe extern "system" fn set_event(p: This, value: u64, event: *mut c_void) -> 
     let hr: Hresult = (move || -> Hresult {
         // SAFETY: the title's event handle (a host handle) or null.
         match unsafe { this(p).host.SetEventOnCompletion(value, HANDLE(event)) } {
-            Ok(()) => S_OK,
+            Ok(()) => {
+                super::activity::add(super::activity::Count::FenceEvent, 1);
+                S_OK
+            }
             Err(e) => e.code().0,
         }
     })();

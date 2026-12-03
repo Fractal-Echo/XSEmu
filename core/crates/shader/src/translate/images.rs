@@ -174,9 +174,9 @@ pub(super) fn reads_sampler(op: Op) -> bool {
 /// hazard D3D12 forbids, so a different slot reads the read view. A store at an SGPR offset can't be compared from a
 /// load, so a load beside one is refused by name, as is a mip load that may read the write view (it is one mip). A
 /// sample from the same constant descriptor as a store is refused by name. One told apart as the program runs samples
-/// the read view, or at the store's slot filters the write view's texels in the shader ([`Filter`]), so it must be
-/// `image_sample_lz` with a static S# the shader can filter; others are refused by name. Its S# is constant (a static
-/// sampler, which `statics` places on the host) or read from a table or a sampler heap.
+/// the read view, or at the store's slot filters the write view's texels in the shader as its S# says as the program runs
+/// ([`Filter`]), so it must be `image_sample_lz` or `image_sample_l`; others are refused by name. Its S# is constant (a
+/// static sampler, which `statics` places on the host) or read from a table or a sampler heap.
 pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut PlaceSampler<'_>) -> Result<HashMap<(usize, usize), Bound>> {
     let mut found = Vec::new();
     for (b, block) in sources.program.blocks.iter().enumerate() {
@@ -234,23 +234,12 @@ pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut Plac
             View::Write if is_sample(*op) => {
                 return Err(Refusal::Form(*op, "a sample from an image the program also stores to"));
             }
-            View::WriteIfStoredAt(_) if *op != Op::ImageSampleLz && is_sample(*op) => {
+            View::WriteIfStoredAt(_) if !matches!(*op, Op::ImageSampleLz | Op::ImageSampleL) && is_sample(*op) => {
                 return Err(Refusal::Form(
                     *op,
                     "a sample at other than level 0 from an image a store may reach through another descriptor",
                 ));
             }
-            View::WriteIfStoredAt(_) if is_sample(*op) => match at.sampler {
-                Some(SamplerAt::Static(_, words)) => {
-                    Filter::of(words).map_err(|reason| Refusal::Form(*op, reason))?;
-                }
-                _ => {
-                    return Err(Refusal::Form(
-                        *op,
-                        "a sample from an image a store may reach through another descriptor, its S# not constant",
-                    ));
-                }
-            },
             _ => {}
         }
     }
@@ -371,7 +360,8 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         let at: Vec<Value> = (0..3).map(|c| if c < coords { address[c] } else { undef }).collect();
         return image_atomic(cx, m, a, kind, write, class, &at);
     }
-    let (class, views, write) = views(cx, &bound, slot, read, class, m.srsrc);
+    let level = (op == Op::ImageSampleL).then(|| address[coords]);
+    let (class, views, write) = views(cx, &bound, slot, read, class, m, level);
     let word3 = (!store && views.contains(&true)).then(|| cx.get(Slot::from(m.srsrc) + 3));
     let sampler = bound.sampler.map(|at| sampler_of_bound(cx, at, compared));
     let lod = match op.name() {
@@ -426,11 +416,12 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
                 };
                 sampled_at(cx, view, sampler.expect("a sample's sampler"), &address[..coords], m.dim, level)
             } else if sampling && float {
-                let Some(SamplerAt::Static(_, words)) = bound.sampler else {
-                    unreachable!("a sample through a write view has a static S#")
-                };
-                let filter = Filter::of(words).expect("bind checked the S#");
-                let minified = t_min_lod(cx, m.srsrc);
+                let filter = Filter::read(cx, m.ssamp);
+                let mut minified = t_min_lod(cx, m.srsrc);
+                if let Some(level) = level {
+                    let above = level_above_0(cx, m.ssamp, level);
+                    minified = cx.b.bin(BinOp::Or, minified, above);
+                }
                 filtered(cx, view, &filter, &address[..coords], m.dim, minified)
             } else if sampling {
                 nearest(cx, view, written, &address[..coords], m.dim, float)
@@ -589,16 +580,19 @@ fn components(cx: &mut Ctx<'_, '_>, regs: &[u32], comps: usize, a16: bool, float
 
 /// Which views an access may take (the read view, the write view or either, as [`View`] says) and the switch value
 /// that picks a block for each: the T#'s number class, plus 3 where the write view is the one; and the write view's
-/// index where it may take it. A sample whose T# reads past its first level ([`past_level_0`]) takes the read view, as
-/// the write view holds that level only.
+/// index where it may take it. A sample that reads past its first level ([`past_level_0`], or for `image_sample_l` at
+/// `level`, [`reads_past_level_0`]), or whose S# asks for what [`filtered`] doesn't do ([`Filter::unfiltered`]), takes the
+/// read view, as the write view holds the first level only.
 fn views(
     cx: &mut Ctx<'_, '_>,
     bound: &Bound,
     slot: Value,
     read: Value,
     class: Value,
-    srsrc: u8,
+    m: &Mimg,
+    level: Option<Value>,
 ) -> (Value, &'static [bool], Option<Value>) {
+    let (srsrc, ssamp) = (m.srsrc, m.ssamp);
     let write = (bound.view != View::Read).then(|| cx.write_view(read));
     match &bound.view {
         View::Read => (class, &[false], write),
@@ -614,7 +608,12 @@ fn views(
             }
             let mut hit = hit.expect("a store to compare with");
             if bound.sampler.is_some() {
-                let past_level_0 = past_level_0(cx, srsrc);
+                let mut past_level_0 = match level {
+                    Some(level) => reads_past_level_0(cx, srsrc, ssamp, level),
+                    None => past_level_0(cx, srsrc),
+                };
+                let unfiltered = Filter::unfiltered(cx, ssamp);
+                past_level_0 = cx.b.bin(BinOp::Or, past_level_0, unfiltered);
                 let yes = cx.b.module.i1(true);
                 let within = cx.b.bin(BinOp::Xor, past_level_0, yes);
                 hit = cx.b.bin(BinOp::And, hit, within);
@@ -843,51 +842,84 @@ fn nearest(cx: &mut Ctx<'_, '_>, view: Value, written: bool, c: &[Value], dim: u
     texture_load(cx, view, level, &texel, float)
 }
 
-/// What a sample at level 0 does with a static S#, as the host's sampler made from it does: point or bilinear, by the
-/// magnifying filter, or the minifying one where the T#'s MIN_LOD clamps the LOD above 0 (its one level), each axis's
-/// addressing as the host's (the half-border modes as the border, the mirror-once modes as mirror once and clamp)
-/// and a constant border colour. A write view can't be sampled, so a sample through one filters its texels in the shader.
+/// What a sample at level 0 does as the S# in SGPRs says when the program runs, as the host's sampler made from it
+/// does: point or bilinear by the magnifying filter, or the minifying one where the T#'s MIN_LOD or the sample's level
+/// is above 0 (an anisotropic filter as bilinear), each axis's addressing as the host's (the half-border modes as the
+/// border, the mirror-once modes as mirror once and clamp) and the border colour its BORDER_COLOR_TYPE names. A write
+/// view can't be sampled, so a sample through one filters its texels in the shader; one whose S# asks for what this
+/// doesn't do ([`Filter::unfiltered`]) takes the read view, which may read the level as it was before this dispatch's
+/// stores (D3D12 leaves that read undefined; the console's texture cache isn't coherent with them either). An
+/// anisotropic filter on either axis makes both bilinear, as the host's sampler does; FORCE_UNNORMALIZED isn't read.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Filter {
-    /// Bilinear when magnifying and when minifying.
-    linear: [bool; 2],
-    clamp: [u32; 3],
-    border: [f32; 4],
+    /// Bilinear when magnifying and when minifying (i1s).
+    linear: [Value; 2],
+    /// Each axis's SQ_TEX_CLAMP mode (i32s).
+    clamp: [Value; 3],
+    /// BORDER_COLOR_TYPE: an index into [`BORDERS`] (i32).
+    border: Value,
 }
 
+/// The border colours BORDER_COLOR_TYPE names but the table's.
+const BORDERS: [[f32; 4]; 3] = [[0.0; 4], [0.0, 0.0, 0.0, 1.0], [1.0; 4]];
+
 impl Filter {
-    fn of(s: [u32; 4]) -> std::result::Result<Filter, &'static str> {
-        let (aniso, reduction) = (s[0] >> 9 & 7, s[0] >> 29 & 3);
-        let (min_lod, bias, mag, min) = (s[1] & 0xFFF, s[2] & 0x3FFF, s[2] >> 20 & 3, s[2] >> 22 & 3);
-        if aniso != 0 || mag > 1 || min > 1 {
-            return Err("an anisotropic sample from an image a store may reach through another descriptor");
-        }
-        if reduction != 0 {
-            return Err("a min or max filtered sample from an image a store may reach through another descriptor");
-        }
-        if min_lod != 0 || bias != 0 {
-            return Err("a sample past level 0 from an image a store may reach through another descriptor");
-        }
-        let border = match s[3] >> 30 {
-            0 => [0.0; 4],
-            1 => [0.0, 0.0, 0.0, 1.0],
-            2 => [1.0; 4],
-            _ => return Err("a sample with a border colour from the table from an image a store may reach through another descriptor"),
+    /// The filter of the S# in SGPRs from `ssamp`.
+    fn read(cx: &mut Ctx<'_, '_>, ssamp: u8) -> Filter {
+        let word = |cx: &mut Ctx<'_, '_>, k: u16| cx.get(Slot::from(ssamp) + k);
+        let field = |cx: &mut Ctx<'_, '_>, w: Value, shift: u32, mask: u32| {
+            let s = cx.i32(shift.into());
+            let v = cx.b.bin(BinOp::LShr, w, s);
+            let m = cx.i32(mask.into());
+            cx.b.bin(BinOp::And, v, m)
         };
-        Ok(Filter { linear: [mag == 1, min == 1], clamp: [s[0] & 7, s[0] >> 3 & 7, s[0] >> 6 & 7], border })
+        let (w0, w2, w3) = (word(cx, 0), word(cx, 2), word(cx, 3));
+        let [mag, min] = [20, 22].map(|shift| field(cx, w2, shift, 3));
+        let (one, two) = (cx.i32(1), cx.i32(2));
+        let aniso_mag = cx.b.cmp(Pred::IUge, mag, two);
+        let aniso_min = cx.b.cmp(Pred::IUge, min, two);
+        let aniso = cx.b.bin(BinOp::Or, aniso_mag, aniso_min);
+        let linear = [mag, min].map(|f| {
+            let f = cx.b.cmp(Pred::IUge, f, one);
+            cx.b.bin(BinOp::Or, f, aniso)
+        });
+        let clamp = [0, 3, 6].map(|shift| field(cx, w0, shift, 7));
+        let border = field(cx, w3, 30, 3);
+        Filter { linear, clamp, border }
+    }
+
+    /// Whether the S# in SGPRs from `ssamp` asks for what [`filtered`] doesn't do: a MIN_LOD or LOD bias above 0, a min
+    /// or max reduction, or the border colour table.
+    fn unfiltered(cx: &mut Ctx<'_, '_>, ssamp: u8) -> Value {
+        let word = |cx: &mut Ctx<'_, '_>, k: u16| cx.get(Slot::from(ssamp) + k);
+        let (w0, w1, w2, w3) = (word(cx, 0), word(cx, 1), word(cx, 2), word(cx, 3));
+        let any = |cx: &mut Ctx<'_, '_>, w: Value, mask: u32| {
+            let m = cx.i32(i64::from(mask));
+            let v = cx.b.bin(BinOp::And, w, m);
+            let zero = cx.i32(0);
+            cx.b.cmp(Pred::INe, v, zero)
+        };
+        let reduction = any(cx, w0, 3 << 29);
+        let min_lod = any(cx, w1, 0xFFF);
+        let bias = any(cx, w2, 0x3FFF);
+        let mask = cx.i32(3 << 30);
+        let table = cx.b.bin(BinOp::And, w3, mask);
+        let table = cx.b.cmp(Pred::IEq, table, mask);
+        let a = cx.b.bin(BinOp::Or, reduction, min_lod);
+        let b = cx.b.bin(BinOp::Or, bias, table);
+        cx.b.bin(BinOp::Or, a, b)
     }
 }
 
 /// A float image's sample at level 0 through the write view `view`, filtered here as `f` says, at the float coordinates
 /// `c`: each axis's one or two texels addressed by its mode, outside the image the border colour, weighted and summed
-/// in the order the reference interpreter sums them. A layer is the nearest one. Its four channels as raw bits.
+/// in the order the reference interpreter sums them, both ways and the one the filter picks kept. A layer is the
+/// nearest one. Its four channels as raw bits.
 fn filtered(cx: &mut Ctx<'_, '_>, view: Value, f: &Filter, c: &[Value], dim: u8, minified: Value) -> Vec<Value> {
     let [mag, min] = f.linear;
-    if mag == min {
-        return filtered_as(cx, view, f, mag, c, dim);
-    }
-    let (magnified, minified_) = (filtered_as(cx, view, f, mag, c, dim), filtered_as(cx, view, f, min, c, dim));
-    magnified.into_iter().zip(minified_).map(|(a, b)| cx.b.select(minified, b, a)).collect()
+    let linear = cx.b.select(minified, min, mag);
+    let (bilinear, point) = (filtered_as(cx, view, f, true, c, dim), filtered_as(cx, view, f, false, c, dim));
+    bilinear.into_iter().zip(point).map(|(a, b)| cx.b.select(linear, a, b)).collect()
 }
 
 /// [`filtered`] with bilinear filtering or point sampling.
@@ -926,7 +958,7 @@ fn filtered_as(cx: &mut Ctx<'_, '_>, view: Value, f: &Filter, linear: bool, c: &
         let along: Vec<(Value, Option<Value>, Option<Value>)> = along
             .into_iter()
             .map(|(i, w)| {
-                let (at, inside) = place(cx, mode, i, n);
+                let (at, inside) = place_read(cx, mode, i, n);
                 (at, inside, w)
             })
             .collect();
@@ -957,7 +989,18 @@ fn filtered_as(cx: &mut Ctx<'_, '_>, view: Value, f: &Filter, linear: bool, c: &
             tap.0.push(at);
         }
     }
-    let border: Vec<Value> = f.border.iter().map(|&b| cx.f32(b)).collect();
+    let border: Vec<Value> = (0..4)
+        .map(|ch| {
+            let mut v = cx.f32(BORDERS[0][ch]);
+            for (k, b) in BORDERS.iter().enumerate().skip(1) {
+                let is = cx.i32(k as i64);
+                let is = cx.b.cmp(Pred::IEq, f.border, is);
+                let b = cx.f32(b[ch]);
+                v = cx.b.select(is, b, v);
+            }
+            v
+        })
+        .collect();
     let mut sum: Vec<Value> = Vec::new();
     for (at, inside, w) in taps {
         let at: Vec<Value> = (0..3).map(|i| at.get(i).copied().unwrap_or(undef)).collect();
@@ -1017,6 +1060,34 @@ fn place(cx: &mut Ctx<'_, '_>, mode: u32, i: Value, n: Value) -> (Value, Option<
     }
 }
 
+/// [`place`] under the mode `mode` (i32) holds as the program runs.
+fn place_read(cx: &mut Ctx<'_, '_>, mode: Value, i: Value, n: Value) -> (Value, Option<Value>) {
+    let (wrap, _) = place(cx, 0, i, n);
+    let (mirror, _) = place(cx, 1, i, n);
+    let (clamp, _) = place(cx, 2, i, n);
+    let (once, _) = place(cx, 3, i, n);
+    let (border, inside) = place(cx, 4, i, n);
+    let inside = inside.expect("a border mode's inside");
+    let is = |cx: &mut Ctx<'_, '_>, k: i64| {
+        let k = cx.i32(k);
+        cx.b.cmp(Pred::IEq, mode, k)
+    };
+    let (one, low) = (cx.i32(1), cx.i32(3));
+    let odd = cx.b.bin(BinOp::And, mode, one);
+    let odd = cx.b.cmp(Pred::IEq, odd, one);
+    let high = cx.b.cmp(Pred::IUgt, mode, low);
+    let yes = cx.b.module.i1(true);
+    let bordered = cx.b.bin(BinOp::Xor, odd, yes);
+    let bordered = cx.b.bin(BinOp::And, high, bordered);
+    let mut at = cx.b.select(bordered, border, once);
+    let picks = [(2, clamp), (1, mirror), (0, wrap)];
+    for (k, v) in picks {
+        let c = is(cx, k);
+        at = cx.b.select(c, v, at);
+    }
+    (at, Some(cx.b.select(bordered, inside, yes)))
+}
+
 /// Whether the T# in SGPRs from `srsrc` clamps a sample's LOD above 0 (its MIN_LOD).
 fn t_min_lod(cx: &mut Ctx<'_, '_>, srsrc: u8) -> Value {
     let word1 = cx.get(Slot::from(srsrc) + 1);
@@ -1030,6 +1101,35 @@ fn t_min_lod(cx: &mut Ctx<'_, '_>, srsrc: u8) -> Value {
 /// LOD above 0 and it has more than one level. The write view holds the first level only.
 fn past_level_0(cx: &mut Ctx<'_, '_>, srsrc: u8) -> Value {
     let clamped = t_min_lod(cx, srsrc);
+    let levels = more_than_one_level(cx, srsrc);
+    cx.b.bin(BinOp::And, clamped, levels)
+}
+
+/// Whether `image_sample_l` at `level` (f32) through the T# in SGPRs from `srsrc` reads past its first level: the T#
+/// has more than one level, and the level or its MIN_LOD is above 0.
+fn reads_past_level_0(cx: &mut Ctx<'_, '_>, srsrc: u8, ssamp: u8, level: Value) -> Value {
+    let clamped = t_min_lod(cx, srsrc);
+    let above = level_above_0(cx, ssamp, level);
+    let above = cx.b.bin(BinOp::Or, clamped, above);
+    let levels = more_than_one_level(cx, srsrc);
+    cx.b.bin(BinOp::And, above, levels)
+}
+
+/// Whether `image_sample_l` at `level` (f32) minifies under the S# in SGPRs from `ssamp`, as D3D clamps the level to the
+/// S#'s MAX_LOD first: the level is above 0 or NaN (which the clamp makes MAX_LOD), and MAX_LOD is above 0.
+fn level_above_0(cx: &mut Ctx<'_, '_>, ssamp: u8, level: Value) -> Value {
+    let zero = cx.f32(0.0);
+    let above = cx.b.cmp(Pred::FUgt, level, zero);
+    let word1 = cx.get(Slot::from(ssamp) + 1);
+    let mask = cx.i32(0xFFF << 12);
+    let max_lod = cx.b.bin(BinOp::And, word1, mask);
+    let none = cx.i32(0);
+    let max_lod = cx.b.cmp(Pred::INe, max_lod, none);
+    cx.b.bin(BinOp::And, above, max_lod)
+}
+
+/// Whether the T# in SGPRs from `srsrc` has more than one level: its BASE_LEVEL and LAST_LEVEL differ.
+fn more_than_one_level(cx: &mut Ctx<'_, '_>, srsrc: u8) -> Value {
     let word3 = cx.get(Slot::from(srsrc) + 3);
     let (k, mask) = (cx.i32(12), cx.i32(0xF));
     let base = cx.b.bin(BinOp::LShr, word3, k);
@@ -1037,8 +1137,7 @@ fn past_level_0(cx: &mut Ctx<'_, '_>, srsrc: u8) -> Value {
     let k = cx.i32(16);
     let last = cx.b.bin(BinOp::LShr, word3, k);
     let last = cx.b.bin(BinOp::And, last, mask);
-    let levels = cx.b.cmp(Pred::INe, base, last);
-    cx.b.bin(BinOp::And, clamped, levels)
+    cx.b.cmp(Pred::INe, base, last)
 }
 
 /// `x` clamped to [0, last].
