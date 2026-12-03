@@ -48,6 +48,8 @@ const FILE_RENAME_INFO_EX: u32 = 22;
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLastError() -> u32;
+    fn ReadFile(file: isize, buffer: *mut c_void, len: u32, read: *mut u32, overlapped: *mut c_void) -> i32;
+    fn ReadFileEx(file: isize, buffer: *mut c_void, len: u32, overlapped: *mut c_void, routine: *const c_void) -> i32;
     fn GetFullPathNameW(name: *const u16, len: u32, buffer: *mut u16, file_part: *mut *mut u16) -> u32;
     fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *const c_void, disposition: u32, flags: u32, template: isize) -> isize;
     fn CreateFile2(name: *const u16, access: u32, share: u32, disposition: u32, params: *const c_void) -> isize;
@@ -117,6 +119,7 @@ pub fn exports() -> Vec<Export> {
         ("SetFileInformationByHandle", set_file_information_by_handle as *const () as u64),
     ];
     let io = [("DeviceIoControl", device_io_control as *const () as u64)];
+    let reads = [("ReadFile", read_file as *const () as u64), ("ReadFileEx", read_file_ex as *const () as u64)];
     let ucrt: [(&'static str, u64); 4] = [
         ("fopen", fopen as *const () as u64),
         ("_wfopen", wfopen as *const () as u64),
@@ -129,6 +132,7 @@ pub fn exports() -> Vec<Export> {
     [
         of(&["api-ms-win-core-file", "kernel32", "kernelbase"], &win32),
         of(&["api-ms-win-core-io", "kernel32", "kernelbase"], &io),
+        of(&["api-ms-win-core-file", "kernel32", "kernelbase"], &reads),
         of(&["api-ms-win-crt-stdio", "api-ms-win-crt-filesystem", "ucrtbase"], &ucrt),
     ]
     .concat()
@@ -458,6 +462,21 @@ extern "system" fn get_temp_path_w(len: u32, buffer: *mut u16) -> u32 {
 }
 
 /// The host's, except making a junction or link, which could lead outside the sandbox.
+/// `ReadFile`, the host's, with the buffer counted written first where it is watched for writes
+/// (`xsemu_memory::watch`): the OS writes it from the kernel, which can't write an armed page.
+extern "system" fn read_file(file: isize, buffer: *mut c_void, len: u32, read: *mut u32, overlapped: *mut c_void) -> i32 {
+    xsemu_memory::watch::writing(buffer as u64, u64::from(len));
+    // SAFETY: the host's ReadFile with the title's own arguments.
+    unsafe { ReadFile(file, buffer, len, read, overlapped) }
+}
+
+/// `ReadFileEx`, as [`read_file`].
+extern "system" fn read_file_ex(file: isize, buffer: *mut c_void, len: u32, overlapped: *mut c_void, routine: *const c_void) -> i32 {
+    xsemu_memory::watch::writing(buffer as u64, u64::from(len));
+    // SAFETY: the host's ReadFileEx with the title's own arguments.
+    unsafe { ReadFileEx(file, buffer, len, overlapped, routine) }
+}
+
 extern "system" fn device_io_control(
     device: isize,
     code: u32,
@@ -596,6 +615,25 @@ mod tests {
         std::io::Error::last_os_error().raw_os_error().unwrap_or_default() as u32
     }
 
+    #[test]
+    fn a_title_read_into_memory_watched_for_writes_goes_through_and_is_seen() {
+        use std::os::windows::io::AsRawHandle;
+        use xsemu_memory::watch;
+        let path = std::env::temp_dir().join(format!("xsemu-read-{}", std::process::id()));
+        std::fs::write(&path, [6u8; 32]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let mut buffer = vec![0u8; 0x3000];
+        let at = (buffer.as_mut_ptr() as u64).next_multiple_of(0x1000);
+        watch::arm(at, 0x1000);
+        let mut read = 0u32;
+        let ok = read_file(file.as_raw_handle() as isize, at as *mut c_void, 32, &mut read, std::ptr::null_mut());
+        assert_eq!((ok, read), (1, 32), "error {}", last_error());
+        assert_eq!(watch::take_written(at, 0x1000), [at]);
+        watch::disarm(at, 0x1000);
+        assert_eq!(buffer[(at - buffer.as_ptr() as u64) as usize], 6);
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn the_package_reads_and_everything_else_lands_in_the_sandbox() {
         let dir = std::env::temp_dir().join(format!("xsemu-files-{}", std::process::id()));

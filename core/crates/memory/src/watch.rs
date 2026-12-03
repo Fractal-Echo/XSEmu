@@ -202,6 +202,29 @@ impl Pages {
         self.publish();
     }
 
+    /// The title set the protection of `[address, address + len)` itself: its watched pages
+    /// that aren't written are armed again from what they are now, and written ones keep it as
+    /// the protection they get back.
+    pub fn protected(&mut self, os: &impl Os, address: u64, len: u64) {
+        let hit: Vec<(u64, State)> = self.pages.range(span(address, len)).map(|(&a, p)| (a, p.state)).collect();
+        for (at, state) in hit {
+            if state == State::Written {
+                if let Some(now) = os.protection(at) {
+                    self.pages.get_mut(&at).expect("watched").protection = now;
+                }
+            } else {
+                self.arm_page(os, at);
+            }
+        }
+        self.publish();
+    }
+
+    /// The protection the title gave the page at `address`, where arming changed what the OS
+    /// says; `None` where it didn't.
+    pub fn title_protection(&self, address: u64) -> Option<u32> {
+        self.pages.get(&(address & !(P - 1))).filter(|p| p.state == State::Armed).map(|p| p.protection)
+    }
+
     /// A view of `[address, address + len)` was mapped or unmapped: its watched pages hold
     /// something else from now on, so they count as written, and are armed again when taken.
     pub fn replaced(&mut self, address: u64, len: u64) {
@@ -247,6 +270,20 @@ pub fn writing(address: u64, len: u64) {
         return;
     }
     with(|p| p.writing(&windows_os::Host, address, len));
+}
+
+/// The title changed the protection of `[address, address + len)` through the Core's
+/// `VirtualProtect`.
+#[cfg(windows)]
+pub fn protected(address: u64, len: u64) {
+    if PAGES.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        with(|p| p.protected(&windows_os::Host, address, len));
+    }
+}
+
+/// What the title should be told the page at `address` is protected as, where arming changed it.
+pub fn title_protection(address: u64) -> Option<u32> {
+    PAGES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.title_protection(address))
 }
 
 /// xmem mapped or unmapped a view at `[address, address + len)`.
@@ -382,6 +419,27 @@ mod tests {
         fake.protect(0x1000, RO);
         assert!(p.fault(&fake, 0x1000), "the guard fired (the OS cleared it), then the write faulted");
         assert_eq!(fake.protection(0x1000), Some(RW | GUARD), "the protection it had before arming");
+    }
+
+    #[test]
+    fn the_titles_own_protection_changes_keep_the_arming() {
+        let fake = os(&[(0x1000, RW), (0x2000, RW)]);
+        let mut p = Pages::default();
+        p.arm(&fake, 0x1000, 0x2000);
+        assert!(p.fault(&fake, 0x2000));
+        assert_eq!(p.title_protection(0x1000), Some(RW), "the title sees its own protection");
+        assert_eq!(p.title_protection(0x2000), None, "a written page has it already");
+        fake.protect(0x1000, RO);
+        p.protected(&fake, 0x1000, 0x1000);
+        assert_eq!(p.title_protection(0x1000), None, "made read-only by the title: not armed");
+        assert!(!p.fault(&fake, 0x1000), "so its writes are real faults");
+        fake.protect(0x1000, 0x40);
+        fake.protect(0x2000, RO);
+        p.protected(&fake, 0x1000, 0x2000);
+        assert_eq!(fake.protection(0x1000), Some(0x20), "writable again: armed again");
+        assert_eq!(p.title_protection(0x1000), Some(0x40));
+        assert_eq!(p.take_written(&fake, 0x1000, 0x2000), [0x2000], "still written");
+        assert_eq!(fake.protection(0x2000), Some(RO), "with the title's protection, not armed: it isn't writable");
     }
 
     #[test]
