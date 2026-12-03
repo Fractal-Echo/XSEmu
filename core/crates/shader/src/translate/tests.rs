@@ -896,7 +896,7 @@ fn vertex_programs_translate_to_valid_dxil() {
 
 /// A vertex program the console's driver finalized: it fetches its own vertices through the vertex-buffer table in
 /// `s[0:1]` (slot 0's V#, copied and its high half masked as the driver does), adds the base vertex in `s2` and the start
-/// instance in `s3`, and reads a constant in `s4`. Each load from the table reads `b1`'s V#s, and the base vertex is 0.
+/// instance in `s3`, and reads a constant in `s4`. Each load from the table reads `b1`'s V#s, and the base vertex `b1`'s first vertex.
 #[test]
 fn a_vertex_program_with_the_drivers_own_user_sgprs_translates_to_valid_dxil() {
     use crate::container::native::{RootParam, RootType};
@@ -1086,6 +1086,26 @@ fn a_vertex_program_that_calls_its_fetch_translates_to_valid_dxil() {
         check(&format!("vertex-fetch-{wave:?}"), &t);
     }
     assert_eq!(attributes(&signature, inputs, &layout(29)).unwrap_err(), "COLOR1 has DXGI format 29");
+    let mut packed = layout(35);
+    packed.insert(1, LayoutElement { name: "BLENDWEIGHT".into(), format: 85, offset: 12, ..packed[1].clone() });
+    packed[2].offset = 13;
+    packed.insert(3, LayoutElement { name: "TANGENT".into(), format: 61, offset: APPEND_ALIGNED, slot: 1, ..packed[1].clone() });
+    packed.insert(4, LayoutElement { name: "BINORMAL".into(), format: 41, offset: APPEND_ALIGNED, slot: 1, ..packed[1].clone() });
+    let offsets = |l: &[LayoutElement]| attributes(&signature, inputs, l).map(|a| a.iter().map(|a| a.offset).collect::<Vec<_>>());
+    assert_eq!(offsets(&packed), Ok(vec![0, 13, 8]), "an element of a format the fetch lacks that no input reads is no matter");
+    packed[2].offset = APPEND_ALIGNED;
+    assert_eq!(offsets(&packed).unwrap_err(), "color0 is appended after an element of a format the fetch doesn't take");
+    let slot1 = attributes(
+        &signature,
+        inputs,
+        &[
+            layout(35)[0].clone(),
+            packed[3].clone(),
+            LayoutElement { name: "COLOR".into(), index: 0, ..packed[4].clone() },
+            layout(35)[2].clone(),
+        ],
+    );
+    assert_eq!(slot1.unwrap()[1].offset, 4, "appended after an R8_UNORM, an R32_FLOAT starts 4-byte aligned");
     assert_eq!(attributes(&signature, inputs, &layout(35)[..2]).unwrap_err(), "the input layout has no COLOR1");
     let refused = |native: &NativeProgram| {
         super::translate_vertex(native, &[(0, 0), (1, 1)], &fetched).map_or_else(|e| e.to_string(), |_| "translated".into())
@@ -1099,4 +1119,13 @@ fn a_vertex_program_that_calls_its_fetch_translates_to_valid_dxil() {
     );
     let uncalled = vs(a.finish(), Wave::W64, &[], 3);
     assert_eq!(refused(&uncalled), "s_swappc_b64 with vertex inputs with no fetch call in the program's first block");
+    let twice = vs(code(&|a| a.sop1("s_swappc_b64", Sgpr(4), Sgpr(4))), Wave::W64, &[(0, 0), (1, 1)], 3);
+    assert_eq!(refused(&twice), "s_swappc_b64 with more than one fetch call");
+    let elsewhere = vs(code(&|a| a.sop1("s_swappc_b64", Sgpr(6), Sgpr(6))), Wave::W64, &[(0, 0), (1, 1)], 3);
+    assert_eq!(refused(&elsewhere), "control flow: s_swappc_b64 jumps to a register");
+    let mut high = vs(code(&|_| {}), Wave::W64, &[(0, 0), (1, 1)], 3);
+    if let StageIo::Vs { inputs, .. } = &mut high.io {
+        inputs[2].vgpr = 253;
+    }
+    assert_eq!(refused(&high), "s_swappc_b64 with vertex inputs past v255");
 }

@@ -41,12 +41,10 @@ impl Vertex {
     /// `params` pairs each parameter a pixel program reads with the input row it reads it at ([`super::link`]);
     /// `attributes` has what the fetch loads for each of `inputs`.
     pub fn new(program: &Program, inputs: &[VsInput], params: &[(u8, u8)], attributes: &[Attribute]) -> Result<Vertex> {
-        if !inputs.is_empty() {
-            if attributes.len() != inputs.len() {
-                return Err(Refusal::Form(Op::SSwappcB64, "vertex inputs with no input layout to fetch them from"));
-            }
-            super::fetch::check_call(program)?;
+        if !inputs.is_empty() && attributes.len() != inputs.len() {
+            return Err(Refusal::Form(Op::SSwappcB64, "vertex inputs with no input layout to fetch them from"));
         }
+        super::fetch::check_call(program, inputs)?;
         let mut written = [0u8; 64];
         for inst in program.blocks.iter().flat_map(|b| &b.insts) {
             let Fields::Exp(e) = &inst.fields else { continue };
@@ -179,12 +177,7 @@ impl Ctx<'_, '_> {
             self.set(EXEC + 1, zero);
         }
         let (vertex, instance) = (self.vertex_input(0), self.vertex_input(1));
-        let b1 = self.cbuffer_handle(crate::binding::BINDINGS, crate::binding::Bindings::DWORDS * 4);
-        let dword = crate::binding::Bindings::FIRST_VERTEX_DWORD;
-        let row = self.i32((dword / 4).into());
-        let ret = self.b.module.ty(crate::dxil::Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![self.t.i32; 4]));
-        let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], super::RO, &[b1, row]);
-        let first = self.b.extract_value(row, dword % 4);
+        let first = self.first_vertex();
         let vertex = self.b.bin(BinOp::Add, vertex, first);
         let zero = self.i32(0);
         for (k, v) in [vertex, zero, zero, instance].into_iter().enumerate() {

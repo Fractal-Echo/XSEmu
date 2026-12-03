@@ -346,7 +346,7 @@ pub enum RootType {
     /// The driver's own user SGPRs, which a pipeline finalized by the console's driver (a serialized pipeline) reads and
     /// no container names. A vertex program's vertex-buffer table (two SGPRs: the address of a V# per input-assembler
     /// slot, slot `n` 16 bytes in), which reads [`crate::binding::Bindings::vertex_buffers`]; its base vertex (one SGPR,
-    /// 0 on the host, whose vertex index already holds it); and its start instance (one SGPR,
+    /// [`crate::binding::Bindings::first_vertex`], which the vertex index holds too); and its start instance (one SGPR,
     /// [`crate::binding::Bindings::start_instance`]).
     VertexBuffers,
     BaseVertex,

@@ -1,13 +1,13 @@
 //! Basic blocks from a native program. Decoding follows control flow from the entry, so bytes after an unconditional
 //! end (padding, `s_code_end`, data) are never decoded. Indirect jumps and calls are refused: their targets aren't known
-//! from the code. The one exception is a vertex program's `s_swappc_b64`: the call to the fetch subroutine the driver
-//! builds from the input layout, which returns to the next instruction (the translation does its work itself,
+//! from the code. The one exception is a vertex program's `s_swappc_b64 s[4:5], s[4:5]`: the call to the fetch
+//! subroutine the driver builds from the input layout and hands it in s[4:5], which returns to the next instruction (the translation does its work itself,
 //! `translate::fetch`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::container::{HwStage, Wave};
-use crate::isa::{DecodeError, Fields, Inst, Op, decode};
+use crate::isa::{DecodeError, Fields, Inst, Op, Operand, decode};
 
 /// Why a program can't be put into blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -281,7 +281,7 @@ fn flow(inst: &Inst, at: u32, stage: HwStage) -> Result<Flow, CfgError> {
         SCbranchVccnz => Flow::Branch(Cond::Vccnz, target()?),
         SCbranchExecz => Flow::Branch(Cond::Execz, target()?),
         SCbranchExecnz => Flow::Branch(Cond::Execnz, target()?),
-        SSwappcB64 if stage == HwStage::Vs => Flow::Next,
+        SSwappcB64 if stage == HwStage::Vs && inst.fields == Fields::Sop1 { sdst: Operand::Sgpr(4), src0: Operand::Sgpr(4) } => Flow::Next,
         SSetpcB64 | SSwappcB64 | SCallB64 | SRfeB64 => return Err(CfgError::Indirect(inst.op)),
         SSubvectorLoopBegin | SSubvectorLoopEnd => return Err(CfgError::Unmodelled(inst.op)),
         _ => Flow::Next,

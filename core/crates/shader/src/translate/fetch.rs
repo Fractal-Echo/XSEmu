@@ -106,17 +106,26 @@ fn vertex_format(dxgi: u32) -> Option<(u8, bool)> {
     Some((buffer_format(layout, number)?, bgra))
 }
 
+/// A buffer format's channel layout.
+fn format_layout(format: u8) -> u8 {
+    super::formats::format(format.into()).expect("a format from the table").0
+}
+
 /// The attribute each of a vertex program's `inputs` loads: the element of `layout` whose semantic name (in any case)
-/// and index are those of the input's register in the program's input `signature`.
+/// and index are those of the input's register in the program's input `signature`. An appended element starts where its
+/// slot's previous one ends, aligned to its size up to 4 bytes.
 pub fn attributes(signature: &Signature, inputs: &[VsInput], layout: &[LayoutElement]) -> std::result::Result<Vec<Attribute>, String> {
-    let mut ends = [0u32; crate::binding::VERTEX_BUFFER_SLOTS as usize];
+    // Where each slot's last element ends, unknown after an element whose format the fetch doesn't take.
+    let mut ends = [Some(0u32); crate::binding::VERTEX_BUFFER_SLOTS as usize];
     let mut placed = Vec::with_capacity(layout.len());
     for e in layout {
         let end = ends.get_mut(e.slot as usize).ok_or_else(|| format!("{}{} is in input slot {}", e.name, e.index, e.slot))?;
-        let (format, _) = vertex_format(e.format).ok_or_else(|| format!("{}{} has DXGI format {}", e.name, e.index, e.format))?;
-        let (layout, _) = super::formats::format(format.into()).expect("a format from the table");
-        let offset = if e.offset == APPEND_ALIGNED { *end } else { e.offset };
-        *end = offset.saturating_add(super::formats::bytes(layout));
+        let bytes = vertex_format(e.format).map(|(format, _)| super::formats::bytes(format_layout(format)));
+        let offset = match e.offset {
+            APPEND_ALIGNED => end.zip(bytes).map(|(end, bytes)| end.next_multiple_of(bytes.min(4))),
+            offset => Some(offset),
+        };
+        *end = offset.zip(bytes).map(|(offset, bytes)| offset.saturating_add(bytes));
         placed.push(offset);
     }
     inputs
@@ -132,9 +141,10 @@ pub fn attributes(signature: &Signature, inputs: &[VsInput], layout: &[LayoutEle
                 .enumerate()
                 .find(|(_, e)| e.name.eq_ignore_ascii_case(&s.name) && e.index == s.semantic_index)
                 .ok_or_else(|| format!("the input layout has no {}{}", s.name, s.semantic_index))?;
-            let (format, bgra) = vertex_format(e.format).expect("checked above");
-            let (layout, _) = super::formats::format(format.into()).expect("a format from the table");
-            let channels = LAYOUTS[usize::from(layout)].len() as u8;
+            let (format, bgra) = vertex_format(e.format).ok_or_else(|| format!("{}{} has DXGI format {}", e.name, e.index, e.format))?;
+            let offset = placed[k]
+                .ok_or_else(|| format!("{}{} is appended after an element of a format the fetch doesn't take", e.name, e.index))?;
+            let channels = LAYOUTS[usize::from(format_layout(format))].len() as u8;
             let mut select: [u8; 4] = std::array::from_fn(|c| match c as u8 {
                 c if c < channels => 4 + c,
                 3 => 1,
@@ -143,14 +153,24 @@ pub fn attributes(signature: &Signature, inputs: &[VsInput], layout: &[LayoutEle
             if bgra {
                 select.swap(0, 2);
             }
-            Ok(Attribute { slot: e.slot as u8, offset: placed[k], format, select, instance_rate: e.per_instance.then_some(e.step_rate) })
+            Ok(Attribute { slot: e.slot as u8, offset, format, select, instance_rate: e.per_instance.then_some(e.step_rate) })
         })
         .collect()
 }
 
-/// Checks that a vertex program with inputs calls the fetch where its loads can stand for it: in its first block,
-/// after no VGPR is written.
-pub(super) fn check_call(program: &Program) -> Result<()> {
+/// Checks that a vertex program calls the fetch at most once, and with inputs, where its loads can stand for it: in its
+/// first block, after no VGPR is written, the inputs' VGPRs below v256.
+pub(super) fn check_call(program: &Program, inputs: &[VsInput]) -> Result<()> {
+    let calls = program.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.op == Op::SSwappcB64).count();
+    if calls > 1 {
+        return Err(Refusal::Form(Op::SSwappcB64, "more than one fetch call"));
+    }
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    if inputs.iter().any(|i| u32::from(i.vgpr) + 8 - i.mask.leading_zeros() > 256) {
+        return Err(Refusal::Form(Op::SSwappcB64, "vertex inputs past v255"));
+    }
     let first = program.blocks.first().map_or(&[][..], |b| &b.insts[..]);
     for inst in first {
         if inst.op == Op::SSwappcB64 {

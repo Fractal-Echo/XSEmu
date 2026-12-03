@@ -749,6 +749,10 @@ impl<'m, 'p> Ctx<'m, 'p> {
                     let v = self.start_instance();
                     self.set(Slot::from(sgpr), v);
                 }
+                RootType::BaseVertex => {
+                    let v = self.first_vertex();
+                    self.set(Slot::from(sgpr), v);
+                }
                 _ => self.set(Slot::from(sgpr), zero),
             }
         }
@@ -756,8 +760,17 @@ impl<'m, 'p> Ctx<'m, 'p> {
 
     /// The draw's first instance, from `b1`.
     fn start_instance(&mut self) -> Value {
+        self.bindings_dword(crate::binding::Bindings::START_INSTANCE_DWORD)
+    }
+
+    /// The draw's first vertex, from `b1`.
+    pub(super) fn first_vertex(&mut self) -> Value {
+        self.bindings_dword(crate::binding::Bindings::FIRST_VERTEX_DWORD)
+    }
+
+    /// Dword `dword` of `b1`.
+    fn bindings_dword(&mut self, dword: u32) -> Value {
         let b1 = self.cbuffer_handle(crate::binding::BINDINGS, crate::binding::Bindings::DWORDS * 4);
-        let dword = crate::binding::Bindings::START_INSTANCE_DWORD;
         let row = self.i32((dword / 4).into());
         let ret = self.b.module.ty(Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![self.t.i32; 4]));
         let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[b1, row]);
