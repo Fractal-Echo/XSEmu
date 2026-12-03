@@ -361,7 +361,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         return image_atomic(cx, m, a, kind, write, class, &at);
     }
     let level = (op == Op::ImageSampleL).then(|| address[coords]);
-    let (class, views, write) = views(cx, &bound, slot, read, class, m.srsrc, m.ssamp, level);
+    let (class, views, write) = views(cx, &bound, slot, read, class, m, level);
     let word3 = (!store && views.contains(&true)).then(|| cx.get(Slot::from(m.srsrc) + 3));
     let sampler = bound.sampler.map(|at| sampler_of_bound(cx, at, compared));
     let lod = match op.name() {
@@ -582,17 +582,18 @@ fn components(cx: &mut Ctx<'_, '_>, regs: &[u32], comps: usize, a16: bool, float
 /// Which views an access may take (the read view, the write view or either, as [`View`] says) and the switch value
 /// that picks a block for each: the T#'s number class, plus 3 where the write view is the one; and the write view's
 /// index where it may take it. A sample that reads past its first level ([`past_level_0`], or for `image_sample_l` at
-/// `level`, [`reads_past_level_0`]) takes the read view, as the write view holds that level only.
+/// `level`, [`reads_past_level_0`]), or whose S# asks for what [`filtered`] doesn't do ([`Filter::unfiltered`]), takes the
+/// read view, as the write view holds the first level only.
 fn views(
     cx: &mut Ctx<'_, '_>,
     bound: &Bound,
     slot: Value,
     read: Value,
     class: Value,
-    srsrc: u8,
-    ssamp: u8,
+    m: &Mimg,
     level: Option<Value>,
 ) -> (Value, &'static [bool], Option<Value>) {
+    let (srsrc, ssamp) = (m.srsrc, m.ssamp);
     let write = (bound.view != View::Read).then(|| cx.write_view(read));
     match &bound.view {
         View::Read => (class, &[false], write),
@@ -985,11 +986,11 @@ fn filtered_as(cx: &mut Ctx<'_, '_>, view: Value, f: &Filter, linear: bool, c: &
     }
     let border: Vec<Value> = (0..4)
         .map(|ch| {
-            let mut v = cx.f32(BORDERS[0][ch].into());
+            let mut v = cx.f32(BORDERS[0][ch]);
             for (k, b) in BORDERS.iter().enumerate().skip(1) {
                 let is = cx.i32(k as i64);
                 let is = cx.b.cmp(Pred::IEq, f.border, is);
-                let b = cx.f32(b[ch].into());
+                let b = cx.f32(b[ch]);
                 v = cx.b.select(is, b, v);
             }
             v
