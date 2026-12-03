@@ -29,6 +29,7 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessId};
 use xsemu_memory::console::ConsoleProtect;
 use xsemu_memory::tracking::Class;
+use xsemu_memory::watch;
 use xsemu_telemetry::ledger::LEDGER;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
@@ -68,6 +69,7 @@ pub fn exports() -> Vec<Export> {
     let mut all: Vec<Export> = xmem.iter().map(|&(name, address)| Export { family: "xmem", name, address }).collect();
     for family in ["api-ms-win-core-memory", "kernel32", "kernelbase"] {
         all.push(Export { family, name: "VirtualFree", address: virtual_free as *const () as u64 });
+        all.push(Export { family, name: "VirtualProtect", address: virtual_protect as *const () as u64 });
     }
     all
 }
@@ -313,6 +315,19 @@ pub fn class(address: u64) -> Option<Class> {
     holding(&all, address).map(|b| all[&b].class)
 }
 
+/// `VirtualProtect`: the host's, keeping the pages armed for write tracking (`xsemu_memory::watch`)
+/// armed, and telling the title the protection it gave a page rather than the arming's.
+extern "system" fn virtual_protect(address: *const c_void, size: usize, new: u32, old: *mut u32) -> i32 {
+    const ERROR_NOACCESS: u32 = 998;
+    if old.is_null() {
+        return fail(ERROR_NOACCESS, 0);
+    }
+    let Ok(before) = watch::virtual_protect(address as u64, size as u64, new) else { return 0 };
+    // SAFETY: the title's out-parameter, checked non-null.
+    unsafe { old.write(before) };
+    1
+}
+
 /// `VirtualFree`: the host's, keeping xmem's charges right.
 extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
     let placeholder = {
@@ -400,7 +415,9 @@ extern "system" fn xmem_virtual_query(process: isize, address: *const c_void, ou
         let r = &all[&base];
         info.allocation_protect = r.protect;
         if m.State == MEM_COMMIT {
-            info.protect = current_protect(r.protect, m.Protect.0);
+            let (seen, len) = watch::title_view(m.BaseAddress as u64, m.RegionSize as u64, m.Protect.0);
+            info.protect = current_protect(r.protect, seen);
+            info.region_size = len;
         }
         info.state |= r.pages.allocation_type();
         info.xmem_flags = r.flags.raw;
@@ -1034,6 +1051,35 @@ mod tests {
         watch::disarm(a, 0x2_0000);
         assert_eq!(virtual_free(a as *mut c_void, 0, MEM_RELEASE.0), 1);
         assert_eq!(xmem_free_physical_pages(2, pages.as_ptr()), 1);
+    }
+
+    /// The title changing a watched page's protection itself keeps it watched, and the title is
+    /// told its own protections, not the arming's.
+    #[test]
+    fn the_titles_virtual_protect_keeps_its_pages_armed() {
+        use xsemu_memory::watch;
+        let mut count = 1usize;
+        let mut page = [0u64; 1];
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, page.as_mut_ptr()), 1);
+        let a = mappable(0x1_0000, MEM_64K_PAGES, RW | GPU_RW);
+        assert_eq!(xmem_map_physical_pages(a as *mut c_void, 1, page.as_ptr()) as u64, a);
+        watch::arm(a, 0x1_0000);
+        let mut info = BasicInformation::default();
+        assert_eq!(xmem_virtual_query(-1, a as *const c_void, &mut info), 1);
+        assert_eq!(info.protect & 0xff, 0x04, "read-write to the title, armed or not");
+        let mut old = 0u32;
+        assert_eq!(virtual_protect(a as *const c_void, 0x1000, 0x02, &mut old), 1);
+        assert_eq!(old, 0x04);
+        assert_eq!(virtual_protect(a as *const c_void, 0x1000, 0x04, &mut old), 1);
+        assert_eq!(old, 0x02, "what the title set");
+        assert_eq!(watch::title_protection(a), Some(0x04), "armed again");
+        // SAFETY: read-write for the title; armed, the write faults once and runs again.
+        unsafe { (a as *mut u8).write_volatile(9) };
+        assert_eq!(watch::take_written(a, 0x1000), [a]);
+        assert_eq!(virtual_protect(a as *const c_void, 0x1000, 0x04, std::ptr::null_mut()), 0, "as the host: no old protection, no change");
+        watch::disarm(a, 0x1_0000);
+        assert_eq!(virtual_free(a as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(xmem_free_physical_pages(1, page.as_ptr()), 1);
     }
 
     #[test]

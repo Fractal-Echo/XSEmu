@@ -42,12 +42,16 @@ const OPEN_ALWAYS: u32 = 4;
 const TRUNCATE_EXISTING: u32 = 5;
 const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 4;
+const ERROR_IO_PENDING: u32 = 997;
 const FILE_RENAME_INFO: u32 = 3;
 const FILE_RENAME_INFO_EX: u32 = 22;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLastError() -> u32;
+    fn ReadFile(file: isize, buffer: *mut c_void, len: u32, read: *mut u32, overlapped: *mut c_void) -> i32;
+    fn ReadFileEx(file: isize, buffer: *mut c_void, len: u32, overlapped: *mut c_void, routine: *const c_void) -> i32;
+    fn ReadProcessMemory(process: isize, from: *const c_void, into: *mut c_void, len: usize, read: *mut usize) -> i32;
     fn GetFullPathNameW(name: *const u16, len: u32, buffer: *mut u16, file_part: *mut *mut u16) -> u32;
     fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *const c_void, disposition: u32, flags: u32, template: isize) -> isize;
     fn CreateFile2(name: *const u16, access: u32, share: u32, disposition: u32, params: *const c_void) -> isize;
@@ -117,6 +121,7 @@ pub fn exports() -> Vec<Export> {
         ("SetFileInformationByHandle", set_file_information_by_handle as *const () as u64),
     ];
     let io = [("DeviceIoControl", device_io_control as *const () as u64)];
+    let reads = [("ReadFile", read_file as *const () as u64), ("ReadFileEx", read_file_ex as *const () as u64)];
     let ucrt: [(&'static str, u64); 4] = [
         ("fopen", fopen as *const () as u64),
         ("_wfopen", wfopen as *const () as u64),
@@ -129,6 +134,7 @@ pub fn exports() -> Vec<Export> {
     [
         of(&["api-ms-win-core-file", "kernel32", "kernelbase"], &win32),
         of(&["api-ms-win-core-io", "kernel32", "kernelbase"], &io),
+        of(&["api-ms-win-core-file", "kernel32", "kernelbase"], &reads),
         of(&["api-ms-win-crt-stdio", "api-ms-win-crt-filesystem", "ucrtbase"], &ucrt),
     ]
     .concat()
@@ -458,6 +464,49 @@ extern "system" fn get_temp_path_w(len: u32, buffer: *mut u16) -> u32 {
 }
 
 /// The host's, except making a junction or link, which could lead outside the sandbox.
+/// `ReadFile`, the host's, with the buffer counted written first where it is watched for writes
+/// (`xsemu_memory::watch`): the OS writes it from the kernel, which can't write an armed page.
+/// A read that returns before the OS has written its buffer holds the buffer's pages until its
+/// `OVERLAPPED` says it finished, or is used for another read (which it can only be once this
+/// one finished).
+extern "system" fn read_file(file: isize, buffer: *mut c_void, len: u32, read: *mut u32, overlapped: *mut c_void) -> i32 {
+    let held = xsemu_memory::watch::writing(buffer as u64, u64::from(len));
+    // SAFETY: the host's ReadFile with the title's own arguments.
+    let ok = unsafe { ReadFile(file, buffer, len, read, overlapped) };
+    // SAFETY: this thread's last error, from the call just made.
+    if ok == 0 && !overlapped.is_null() && unsafe { GetLastError() } == ERROR_IO_PENDING {
+        held.until(overlapped as u64, finished(overlapped));
+    }
+    ok
+}
+
+/// `ReadFileEx`, as [`read_file`]: a read it starts always finishes later.
+extern "system" fn read_file_ex(file: isize, buffer: *mut c_void, len: u32, overlapped: *mut c_void, routine: *const c_void) -> i32 {
+    let held = xsemu_memory::watch::writing(buffer as u64, u64::from(len));
+    // SAFETY: the host's ReadFileEx with the title's own arguments.
+    let ok = unsafe { ReadFileEx(file, buffer, len, overlapped, routine) };
+    if ok != 0 {
+        held.until(overlapped as u64, finished(overlapped));
+    }
+    ok
+}
+
+/// Whether the read an `OVERLAPPED` belongs to has finished: its status is no longer pending, or
+/// the title has given the structure's memory back. The status is copied by the OS, which fails
+/// rather than faults where the memory is gone, even if it goes while this runs.
+fn finished(overlapped: *mut c_void) -> impl FnMut() -> bool + Send + 'static {
+    const STATUS_PENDING: usize = 0x103;
+    let at = overlapped as usize;
+    move || {
+        let mut status = 0usize;
+        // SAFETY: copies one word of this process's memory into `status`; the OS checks the source.
+        let ok = unsafe {
+            ReadProcessMemory(GetCurrentProcess(), at as *const c_void, (&raw mut status).cast(), size_of::<usize>(), std::ptr::null_mut())
+        };
+        ok == 0 || status != STATUS_PENDING
+    }
+}
+
 extern "system" fn device_io_control(
     device: isize,
     code: u32,
@@ -596,6 +645,25 @@ mod tests {
         std::io::Error::last_os_error().raw_os_error().unwrap_or_default() as u32
     }
 
+    #[test]
+    fn a_title_read_into_memory_watched_for_writes_goes_through_and_is_seen() {
+        use std::os::windows::io::AsRawHandle;
+        use xsemu_memory::watch;
+        let path = std::env::temp_dir().join(format!("xsemu-read-{}", std::process::id()));
+        std::fs::write(&path, [6u8; 32]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let mut buffer = vec![0u8; 0x3000];
+        let at = (buffer.as_mut_ptr() as u64).next_multiple_of(0x1000);
+        watch::arm(at, 0x1000);
+        let mut read = 0u32;
+        let ok = read_file(file.as_raw_handle() as isize, at as *mut c_void, 32, &mut read, std::ptr::null_mut());
+        assert_eq!((ok, read), (1, 32), "error {}", last_error());
+        assert_eq!(watch::take_written(at, 0x1000), [at]);
+        watch::disarm(at, 0x1000);
+        assert_eq!(buffer[(at - buffer.as_ptr() as u64) as usize], 6);
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn the_package_reads_and_everything_else_lands_in_the_sandbox() {
         let dir = std::env::temp_dir().join(format!("xsemu-files-{}", std::process::id()));

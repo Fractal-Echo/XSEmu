@@ -199,6 +199,11 @@ enum Kind {
     Atomic(fn(u32, u32, u32) -> u32),
     /// A typed load of that many channels.
     Format(usize),
+    /// A byte or short load: its bytes, whether it sign-extends, and the half it goes to (none for the whole VGPR, else
+    /// whether the high one).
+    Part(u64, bool, Option<bool>),
+    /// A byte or short store: its bytes, and whether from the VGPR's high half.
+    StorePart(u64, bool),
 }
 
 fn kind(name: &str, unit: &str) -> Result<Kind, String> {
@@ -214,6 +219,26 @@ fn kind(name: &str, unit: &str) -> Result<Kind, String> {
     }
     if let Some(rest) = op.strip_prefix("load_dword") {
         return count(rest).map(Kind::Load);
+    }
+    let part = match op {
+        "load_ubyte" => Some(Kind::Part(1, false, None)),
+        "load_sbyte" => Some(Kind::Part(1, true, None)),
+        "load_ushort" => Some(Kind::Part(2, false, None)),
+        "load_sshort" => Some(Kind::Part(2, true, None)),
+        "load_ubyte_d16" => Some(Kind::Part(1, false, Some(false))),
+        "load_ubyte_d16_hi" => Some(Kind::Part(1, false, Some(true))),
+        "load_sbyte_d16" => Some(Kind::Part(1, true, Some(false))),
+        "load_sbyte_d16_hi" => Some(Kind::Part(1, true, Some(true))),
+        "load_short_d16" => Some(Kind::Part(2, false, Some(false))),
+        "load_short_d16_hi" => Some(Kind::Part(2, false, Some(true))),
+        "store_byte" => Some(Kind::StorePart(1, false)),
+        "store_byte_d16_hi" => Some(Kind::StorePart(1, true)),
+        "store_short" => Some(Kind::StorePart(2, false)),
+        "store_short_d16_hi" => Some(Kind::StorePart(2, true)),
+        _ => None,
+    };
+    if let Some(part) = part {
+        return Ok(part);
     }
     if let Some(rest) = op.strip_prefix("store_dword") {
         return count(rest).map(Kind::Store);
@@ -994,6 +1019,31 @@ impl State {
             Kind::Store(n) => {
                 for i in (0..n).filter(|&i| inside(4 * (i + 1))) {
                     store(memory, at(i), self.v[l][usize::from(data) + i as usize]);
+                }
+            }
+            Kind::Part(bytes, signed, half) => {
+                let mut v = 0u32;
+                for k in (0..bytes).filter(|_| inside(bytes)) {
+                    let b = address.wrapping_add(k);
+                    v |= (dword(memory, b & !3) >> (8 * (b & 3)) & 0xFF) << (8 * k);
+                }
+                let up = 32 - 8 * bytes as u32;
+                let v = if signed { ((v << up) as i32 >> up) as u32 } else { v };
+                let old = self.v[l][usize::from(vdst)];
+                let v = match half {
+                    None => v,
+                    Some(false) => old & 0xFFFF_0000 | v & 0xFFFF,
+                    Some(true) => old & 0xFFFF | v << 16,
+                };
+                self.vload(l, vdst, v);
+            }
+            Kind::StorePart(bytes, high) => {
+                let v = self.v[l][usize::from(data)] >> if high { 16 } else { 0 };
+                for k in (0..bytes).filter(|_| inside(bytes)) {
+                    let b = address.wrapping_add(k);
+                    let shift = 8 * (b & 3);
+                    let word = dword(memory, b & !3) & !(0xFF << shift) | (v >> (8 * k) & 0xFF) << shift;
+                    store(memory, b & !3, word);
                 }
             }
             Kind::Atomic(f) => {
