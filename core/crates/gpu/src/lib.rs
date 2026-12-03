@@ -45,6 +45,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "gpu.capture_shaders",
+        group: "GPU",
+        label: "Capture shaders",
+        help: "Diagnostics: write each distinct shader container the title hands to pipeline creation to xsemu-captured-shaders in the run's sandbox, for xsemu-core shaders to count.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
+    },
+    Def {
         id: "gpu.dred",
         group: "GPU",
         label: "Device removal details",

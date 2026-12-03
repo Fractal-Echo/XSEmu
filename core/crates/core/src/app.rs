@@ -150,6 +150,12 @@ fn main_loop(
                     .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?
                     .with_file_name("run-sandbox"),
             };
+            if store.get(store.key::<bool>("gpu.capture_shaders").map_err(invalid)?) {
+                let folder = std::path::absolute(sandbox.join("xsemu-captured-shaders"));
+                if let Err(e) = folder.and_then(|f| xsemu_gpu::xs::capture::set_folder(Some(f))) {
+                    eprintln!("xsemu-core: gpu.capture_shaders: {e}");
+                }
+            }
             let runtime: Key<u32> = store.key("kernel.gameruntime").map_err(invalid)?;
             xsemu_kernel::set_game_runtime(xsemu_kernel::GameRuntime::from_choice(store.get(runtime)));
             let input: Key<u32> = store.key("input.gameinput").map_err(invalid)?;
