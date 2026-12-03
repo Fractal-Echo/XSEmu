@@ -635,7 +635,7 @@ fn samples_translate_to_valid_dxil() {
 }
 
 /// Gathers of one channel at level 0, plain and compared, of a 2D image and a 2D array, with D16 results and A16
-/// addresses, with a static S# and one from a sampler heap.
+/// addresses, with a static S# and one from a sampler heap; a compared gather whose S# compares with NEVER gives 0.
 #[test]
 fn gathers_translate_to_valid_dxil() {
     use crate::container::native::{RootParam, RootType};
@@ -652,6 +652,10 @@ fn gathers_translate_to_valid_dxil() {
         a.image("image_gather4_lz", 8, 0, 24, 48, 0x8, 5);
         a.image("image_gather4_c_lz", 12, 0, 8, 40, 0x1, 1);
         a.image("image_gather4_c_lz", 16, 0, 16, 48, 0x2, 5);
+        for (k, x) in [2 | 2 << 3, 0xFFF << 12, 0, 0].into_iter().enumerate() {
+            a.sop1("s_mov_b32", Operand::Sgpr(52 + k as u8), Operand::Literal(x));
+        }
+        a.image("image_gather4_c_lz", 24, 0, 8, 52, 0x1, 1);
         let mut b = a.clone();
         let m = crate::isa::Mimg {
             dmask: 0x4,
@@ -682,7 +686,7 @@ fn gathers_translate_to_valid_dxil() {
                 param(RootType::ResourceHeap, 6, 2),
             ];
             let t = translate(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert_eq!((t.samplers.len(), t.samples), (1, 0), "{name}");
+            assert_eq!((t.samplers.len(), t.samples), (2, 0), "{name}");
             assert!(!t.uav_loads, "{name}");
             check(&format!("{name}-{wave:?}"), &t);
         }

@@ -365,7 +365,10 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
                 let channel = m.dmask.trailing_zeros();
                 match (compare, float) {
                     (true, false) => vec![cx.i32(0); 4],
-                    _ => gathered(cx, view, sampler, &address[..coords], channel, reference, float),
+                    (true, true) => {
+                        never_or_compared(cx, m.ssamp, |cx| gathered(cx, view, sampler, &address[..coords], channel, reference, true))
+                    }
+                    (false, _) => gathered(cx, view, sampler, &address[..coords], channel, None, float),
                 }
             } else if sampling && float && !written {
                 sample_level(cx, view, sampler.expect("a sample's sampler"), &address[..coords], m.dim, lod)
@@ -654,6 +657,24 @@ fn sampler_of_bound(cx: &mut Ctx<'_, '_>, at: SamplerAt, compared: bool) -> Valu
     let plain = cx.i32(PLAIN_SAMPLERS.into());
     let index = cx.b.bin(BinOp::Add, index, plain);
     cx.sampler_view(index, false)
+}
+
+/// A compared gather's four results: 0 where the S# in SGPRs from `ssamp` compares with NEVER, which the host makes as
+/// a sampler without a comparison that `TextureGatherCmp` can't take, else `compared`'s.
+fn never_or_compared(cx: &mut Ctx<'_, '_>, ssamp: u8, compared: impl FnOnce(&mut Ctx<'_, '_>) -> Vec<Value>) -> Vec<Value> {
+    let word0 = cx.get(Slot::from(ssamp));
+    let k = cx.i32(7 << 12);
+    let func = cx.b.bin(BinOp::And, word0, k);
+    let zero = cx.i32(0);
+    let never = cx.b.cmp(Pred::IEq, func, zero);
+    let (gather, skip, join) = (cx.b.new_block(), cx.b.current(), cx.b.new_block());
+    cx.b.cond_br(never, join, gather);
+    cx.b.at(gather);
+    let results = compared(cx);
+    let from = cx.b.current();
+    cx.b.br(join);
+    cx.b.at(join);
+    results.into_iter().map(|r| cx.b.phi(cx.t.i32, vec![(r, from), (zero, skip)])).collect()
 }
 
 /// `TextureGather` (`TextureGatherCmp` with `reference`) of a read view at the float coordinates `c` of a 2D image or
