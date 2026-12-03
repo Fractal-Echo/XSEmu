@@ -3,6 +3,8 @@
 //! (`compute::subobject`); a value only the console has, which the host can't express, is refused by name.
 
 use super::com::{E_INVALIDARG, E_NOTIMPL};
+use xsemu_shader::container::HwStage;
+
 use super::compute::{Refused, subobject};
 
 /// A shader's bytecode as the title passes it: its address and size, 0 for none.
@@ -416,6 +418,124 @@ fn check(g: Graphics) -> Result<Graphics, Refused> {
     Ok(g)
 }
 
+/// The graphics stages the Core builds, each with the root parameter of the host's graphics root signature that holds
+/// its `b0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Vertex,
+    Pixel,
+    Mesh,
+    Amplification,
+}
+
+impl Stage {
+    pub const ALL: [Stage; 4] = [Stage::Vertex, Stage::Pixel, Stage::Mesh, Stage::Amplification];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::Vertex => "vertex",
+            Stage::Pixel => "pixel",
+            Stage::Mesh => "mesh",
+            Stage::Amplification => "amplification",
+        }
+    }
+
+    /// The hardware stages a container for this stage holds its program as, in the order the Core looks for them: a
+    /// vertex program may be compiled as a primitive shader (NGG), which runs as the merged GS stage.
+    pub fn hardware(self) -> &'static [HwStage] {
+        match self {
+            Stage::Vertex => &[HwStage::Vs, HwStage::Gs],
+            Stage::Pixel => &[HwStage::Ps],
+            Stage::Mesh => &[HwStage::Ms],
+            Stage::Amplification => &[HwStage::Cs],
+        }
+    }
+
+    /// The host stream subobject that carries this stage's DXIL (the PC's numbering).
+    fn host_subobject(self) -> u32 {
+        match self {
+            Stage::Vertex => 1,
+            Stage::Pixel => 2,
+            Stage::Amplification => 0x18,
+            Stage::Mesh => 0x19,
+        }
+    }
+}
+
+impl Graphics {
+    /// The stages it has, with their bytecode.
+    pub fn stages(&self) -> Vec<(Stage, Bytecode)> {
+        let of = |s| match s {
+            Stage::Vertex => self.vs,
+            Stage::Pixel => self.ps,
+            Stage::Mesh => self.mesh,
+            Stage::Amplification => self.amplification,
+        };
+        Stage::ALL.into_iter().map(|s| (s, of(s))).filter(|(_, b)| b.at != 0).collect()
+    }
+
+    /// Why the Core can't build it yet, a valid pipeline the host could make: tessellation, geometry shaders, stream
+    /// output and view instancing.
+    pub fn unbuilt(&self) -> Option<&'static str> {
+        if [self.hs, self.ds].iter().any(|s| s.at != 0) {
+            Some("tessellation stages")
+        } else if self.gs.at != 0 {
+            Some("a geometry shader")
+        } else if self.stream_output_entries != 0 {
+            Some("stream output")
+        } else if self.view_instances != 0 {
+            Some("view instancing")
+        } else {
+            None
+        }
+    }
+}
+
+/// The host's pipeline-state stream for `g` with the root signature `root` and each stage's translated DXIL (address
+/// and size), as 8-byte words so the stream is aligned. It has no input layout, since translated vertex programs fetch
+/// their own vertices, and no topology or strip cut for a mesh pipeline. Its depth-stencil state is
+/// `D3D12_DEPTH_STENCIL_DESC1` when both faces share their masks, which every host takes, else `DESC2`.
+pub fn host_stream(g: &Graphics, root: u64, shaders: &[(Stage, u64, u64)]) -> Vec<u64> {
+    fn push(s: &mut Vec<u8>, kind: u32, align: usize, value: &[u8]) {
+        s.extend_from_slice(&kind.to_le_bytes());
+        s.resize(s.len().next_multiple_of(align), 0);
+        s.extend_from_slice(value);
+        s.resize(s.len().next_multiple_of(8), 0);
+    }
+    fn raw<T: Copy>(v: &T) -> &[u8] {
+        // SAFETY: a plain value's bytes, for its size.
+        unsafe { std::slice::from_raw_parts((v as *const T).cast::<u8>(), size_of::<T>()) }
+    }
+    let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    let mut s = Vec::new();
+    push(&mut s, 0, 8, &root.to_le_bytes());
+    for &(stage, at, bytes) in shaders {
+        push(&mut s, stage.host_subobject(), 8, &[at.to_le_bytes(), bytes.to_le_bytes()].concat());
+    }
+    push(&mut s, 8, 4, raw(&g.blend));
+    push(&mut s, 9, 4, &g.sample_mask.to_le_bytes());
+    push(&mut s, 10, 4, raw(&g.rasterizer));
+    let ds = &g.depth_stencil;
+    let (f, b) = (&ds.front, &ds.back);
+    if (f.read_mask, f.write_mask) == (b.read_mask, b.write_mask) {
+        let masks = u32::from(f.read_mask) | u32::from(f.write_mask) << 8;
+        let head = [ds.depth_enable, ds.depth_write_mask, ds.depth_func, ds.stencil_enable, masks];
+        let faces = [f.fail, f.depth_fail, f.pass, f.func, b.fail, b.depth_fail, b.pass, b.func, ds.depth_bounds];
+        push(&mut s, 21, 4, &words(&[&head[..], &faces[..]].concat()));
+    } else {
+        push(&mut s, 0x1a, 4, raw(ds));
+    }
+    if g.mesh.at == 0 {
+        push(&mut s, 13, 4, &g.strip_cut.to_le_bytes());
+        push(&mut s, 14, 4, &g.topology.to_le_bytes());
+    }
+    let formats: Vec<u32> = g.target_formats.iter().copied().chain([g.targets]).collect();
+    push(&mut s, 15, 4, &words(&formats));
+    push(&mut s, 16, 4, &g.depth_format.to_le_bytes());
+    push(&mut s, 17, 4, &words(&g.samples));
+    s.chunks(8).map(|c| u64::from_le_bytes(c.try_into().expect("8-byte padded"))).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,5 +661,36 @@ mod tests {
         assert_eq!(refused(&[(0x1b, 4, &[0])]).hr, E_NOTIMPL, "the console's graphics shader limits");
         assert_eq!(refused(&[(0x40, 4, &[0])]).hr, E_INVALIDARG);
         assert_eq!(stream(&s[..s.len() - 6]).unwrap_err().hr, E_INVALIDARG, "cut inside the flags");
+    }
+
+    #[test]
+    fn the_host_stream_reads_back_as_the_same_pipeline() {
+        let mut g = desc(&described()).unwrap();
+        let shaders = [(Stage::Vertex, 0xA000, 100), (Stage::Pixel, 0xB000, 60)];
+        let host: Vec<u8> = host_stream(&g, 0x77, &shaders).iter().flat_map(|w| w.to_le_bytes()).collect();
+        let back = stream(&host).unwrap();
+        assert_eq!(
+            (back.root_signature, back.vs, back.ps),
+            (0x77, Bytecode { at: 0xA000, bytes: 100 }, Bytecode { at: 0xB000, bytes: 60 })
+        );
+        let same = Graphics { root_signature: 0x77, vs: back.vs, ps: back.ps, input_layout: (0, 0), flags: 0, ..g };
+        assert_eq!(back, same, "every state the host gets is the title's");
+
+        g.depth_stencil.back.write_mask = 0x3;
+        g.mesh = Bytecode { at: 0xC000, bytes: 8 };
+        let host: Vec<u8> = host_stream(&g, 0, &[(Stage::Mesh, 0xC000, 8)]).iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut kinds = Vec::new();
+        let mut at = 0;
+        while at < host.len() {
+            let kind = u32_at(&host, at).unwrap();
+            let (size, align) = match kind {
+                0x19 => (16, 8),
+                0x1a => (60, 4),
+                k => shape(k).unwrap(),
+            };
+            kinds.push(kind);
+            at = ((at + 4).next_multiple_of(align) + size).next_multiple_of(8);
+        }
+        assert_eq!(kinds, [0, 0x19, 8, 9, 10, 0x1a, 15, 16, 17], "the PC's MS and depth-stencil 2, no topology");
     }
 }

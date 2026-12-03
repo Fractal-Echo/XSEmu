@@ -7,24 +7,23 @@
 //! isn't built (docs/core/ARCHITECTURE.md, section 7). Translation is synchronous for now; the compile pool and the
 //! caches of section 7 come later.
 
-use xsemu_shader::container::native::RootParam;
-use xsemu_shader::container::{Form, HwStage, Shader, StageIo};
+use xsemu_shader::container::native::{ExportFormat, RootParam};
+use xsemu_shader::container::{Form, HwStage, NativeProgram, Shader, StageIo};
 use xsemu_shader::dxil::container::sign;
 use xsemu_shader::translate::translate;
 
 use super::com::{E_INVALIDARG, E_NOTIMPL, Hresult};
 
-/// A compute program ready for the host: its DXIL, signed, and what binding and dispatching it needs.
+/// A program ready for the host: its DXIL, signed, and what binding it needs.
 #[derive(Clone, Debug)]
 pub struct Program {
     pub dxil: Vec<u8>,
     /// Where the root parameters arrive, in user-data dwords.
     pub layout: Vec<RootParam>,
-    /// The thread-group size.
-    pub threads: [u32; 3],
-    /// The program's GFX10 code as stored, which it may read (`s_getpc_b64`).
+    /// The program's GFX10 code as stored, which it may read (`s_getpc_b64`); a pixel program's with its exports
+    /// patched as the translation exports.
     pub code: Vec<u32>,
-    /// The root slots the program reads images through, which have to resolve for a dispatch.
+    /// The root slots the program reads images through, which have to resolve for a draw or dispatch.
     pub heap_slots: Vec<u32>,
 }
 
@@ -39,9 +38,17 @@ fn refuse<T>(hr: Hresult, why: impl Into<String>) -> Result<T, Refused> {
     Err(Refused { hr, why: why.into() })
 }
 
-/// The compute program in a container: `E_INVALIDARG` for a container that is broken or holds no compute program,
-/// `E_NOTIMPL` for one whose program the Core can't take yet, with the reason.
-pub fn prepare(container: &[u8]) -> Result<Program, Refused> {
+/// The compute program in a container and its thread-group size: `E_INVALIDARG` for a container that is broken or
+/// holds no compute program, `E_NOTIMPL` for one whose program the Core can't take yet, with the reason.
+pub fn prepare(container: &[u8]) -> Result<(Program, [u32; 3]), Refused> {
+    let (native, program) = prepare_stage(container, &[HwStage::Cs], "compute")?;
+    let StageIo::Cs(io) = native.io else { return refuse(E_INVALIDARG, "the compute program has no dispatch settings") };
+    Ok((program, io.threads))
+}
+
+/// The first program of a container of the hardware stages `stages` (`what` names them for a refusal), translated
+/// and signed, with the program as the container holds it.
+pub fn prepare_stage(container: &[u8], stages: &[HwStage], what: &str) -> Result<(NativeProgram, Program), Refused> {
     let shader = match Shader::parse(container) {
         Ok(s) => s,
         Err(e) => return refuse(E_INVALIDARG, format!("the shader container doesn't read: {e}")),
@@ -52,17 +59,18 @@ pub fn prepare(container: &[u8]) -> Result<Program, Refused> {
         Form::Shell => return refuse(E_NOTIMPL, "the container's code was stripped and arrives some other way"),
         Form::Empty => return refuse(E_INVALIDARG, "the container holds no program"),
     }
-    let Some(native) = shader.native.into_iter().find(|p| p.stage == HwStage::Cs) else {
-        return refuse(E_INVALIDARG, "the container holds no compute program");
+    let Some(native) = stages.iter().find_map(|&s| shader.native.iter().find(|p| p.stage == s)) else {
+        return refuse(E_INVALIDARG, format!("the container holds no {what} program"));
     };
-    let StageIo::Cs(io) = native.io else { return refuse(E_INVALIDARG, "the compute program has no dispatch settings") };
-    let translated = match translate(&native) {
+    let translated = match translate(native) {
         Ok(t) => t,
         Err(r) => return refuse(E_NOTIMPL, format!("the translator refused the program: {r}")),
     };
     let mut dxil = translated.container;
     sign(&mut dxil);
-    Ok(Program { dxil, layout: native.layout, threads: io.threads, code: native.code, heap_slots: translated.heap_slots })
+    let code = native.code_with_exports(|_| ExportFormat::Abgr32).into_owned();
+    let program = Program { dxil, layout: native.layout.clone(), code, heap_slots: translated.heap_slots };
+    Ok((native.clone(), program))
 }
 
 /// What a compute pipeline-state stream holds: the console root signature's pointer (0 for none) and the compute
@@ -161,9 +169,9 @@ mod tests {
         let mut native = case.native();
         native.layout =
             vec![RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 0, slot: 0 }];
-        let p = prepare(&container(&native)).unwrap();
+        let (p, threads) = prepare(&container(&native)).unwrap();
         assert_eq!(p.layout, native.layout);
-        assert_eq!(p.threads, [case.threads, 1, 1]);
+        assert_eq!(threads, [case.threads, 1, 1]);
         assert!(Shader::parse(&p.dxil).is_ok());
         assert_ne!(p.dxil[4..20], [0; 16]);
         let mut resigned = p.dxil.clone();
