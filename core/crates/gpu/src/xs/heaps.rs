@@ -205,7 +205,7 @@ fn uav_formats(device: &ID3D12Device) -> UavFormats {
 
 impl Bindless {
     pub fn new(device: &ID3D12Device, descriptors: u32) -> windows::core::Result<Bindless> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             NumDescriptors: descriptors,
@@ -286,9 +286,9 @@ impl Bindless {
                 dependents: Dependents::default(),
             }),
             _charges: [
-                charge(Owner::TitleGraphics, Domain::Ram, top_bytes + block_bytes + remap_bytes + resource_remap_bytes),
-                charge(Owner::TitleGraphics, Domain::Vram, u64::from(descriptors) * stride as u64),
-                charge(Owner::TitleGraphics, Domain::Vram, u64::from(SAMPLERS) * sampler_stride as u64),
+                charge(Owner::GpuDescriptors, Domain::Ram, top_bytes + block_bytes + remap_bytes + resource_remap_bytes),
+                charge(Owner::GpuDescriptors, Domain::Vram, u64::from(descriptors) * stride as u64),
+                charge(Owner::GpuDescriptors, Domain::Vram, u64::from(SAMPLERS) * sampler_stride as u64),
             ],
             top,
             blocks,
@@ -333,7 +333,7 @@ impl Bindless {
     /// Gives a shader-visible console heap of `count` descriptors at `start` its range of the
     /// resource remap (or, for a sampler heap, of the sampler remap); `None` when the remap is used up.
     pub fn add_heap(&self, start: u64, count: u32, stride: u32, sampler: bool) -> Option<u32> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut s = self.lock();
         let base = if sampler { s.remap_ranges.alloc(count)? } else { s.slot_ranges.alloc(count)? };
         let table = Table { bytes: u64::from(count) * u64::from(stride), stride, base };
@@ -346,7 +346,7 @@ impl Bindless {
     }
 
     pub fn remove_heap(&self, start: u64, sampler: bool) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut s = self.lock();
         let Some(t) = (if sampler { s.samplers.remove(start) } else { s.tables.remove(start) }) else { return };
         let count = (t.bytes / u64::from(t.stride)) as u32;
@@ -381,7 +381,7 @@ impl Bindless {
     /// A resource was made or released over `bytes` of title memory from `start`: the slots whose
     /// descriptors name an address there are mirrored again at the next sync.
     pub fn resource_changed(&self, start: u64, bytes: u64) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         self.lock().dependents.changed(start, bytes);
     }
 
@@ -437,7 +437,7 @@ impl Bindless {
     /// directory page yet: for [`Bindless::map_pages`] to point pages at. `None` when the heap is
     /// full.
     pub fn views_over(&self, host: &ID3D12Resource, bytes: u64) -> Option<Views> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut s = self.lock();
         let mut views = Views(Vec::new());
         let mut at = 0;
@@ -467,7 +467,7 @@ impl Bindless {
     /// byte `offset` of their buffer. `address` and `offset` are on 64 KiB pages. False when the
     /// directory is full; the pages mapped so far stay, for [`Bindless::unmap_pages`].
     pub fn map_pages(&self, views: &Views, address: u64, bytes: u64, offset: u64) -> bool {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut s = self.lock();
         let mut at = 0;
         let mut whole = true;
@@ -483,7 +483,7 @@ impl Bindless {
     }
 
     pub fn unmap_pages(&self, address: u64, bytes: u64) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut s = self.lock();
         for i in s.directory.unmap(address, bytes) {
             // SAFETY: inside the blocks buffer.
@@ -498,7 +498,7 @@ impl Bindless {
     /// device for a view past a buffer's end. `None`, with nothing left mapped, when the heap or
     /// the directory is full.
     pub fn map_buffer(&self, host: &ID3D12Resource, address: u64, bytes: u64, writable: bool) -> Option<Bound> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         debug_assert!(Self::reachable(address, bytes));
         // SAFETY: a plain query on a live resource.
         debug_assert!(bytes <= unsafe { host.GetDesc() }.Width, "a view past the buffer's end");
@@ -535,7 +535,7 @@ impl Bindless {
     }
 
     pub fn unmap(&self, bound: Bound) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut s = self.lock();
         for i in s.directory.unmap(bound.address, bound.bytes) {
             // SAFETY: inside the blocks buffer.
@@ -619,7 +619,7 @@ impl Bindless {
     /// against the memory its descriptor names, to be mirrored again when that changes, and retried once the pool has
     /// room; a loose table's isn't, since it lives only as long as the lists that bound it.
     fn mirror_slot(&self, index: u32, address: u64, words: &[u32; 8], tracked: bool) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let found = RefCell::new(None);
         let looked = std::cell::Cell::new(false);
         let twins = translate::slot(words, |a, buffer| {
@@ -716,7 +716,7 @@ impl Bindless {
         if count == 0 {
             return None;
         }
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuDescriptors);
         let resources = self.resources_released.load(Ordering::Relaxed);
         let base = {
             let mut s = self.lock();
@@ -758,7 +758,7 @@ impl Bindless {
     /// Gives back the remap range of a table [`Bindless::loose_table`] made, and the host views it held.
     pub fn free_loose(&self, t: &LooseTable) {
         let LooseTable { base, count, sampler, .. } = *t;
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuDescriptors);
         let mut s = self.lock();
         for i in base..base + count {
             if sampler {
@@ -834,7 +834,7 @@ impl Bindless {
 
     /// [`Bindless::mirror_sampler`] into sampler remap entry `index`.
     fn mirror_sampler_slot(&self, index: u32, words: &[u32; 4]) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let sampler = translate::sampler(words);
         let mut st = self.lock();
         let host = match sampler {
@@ -859,7 +859,7 @@ impl Bindless {
     /// with every slot and program of the same S#); `None` for an S# the host can't make or with every host sampler in
     /// use.
     pub fn static_sampler(&self, words: &[u32; 4]) -> Option<u32> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let sampler = translate::sampler(words)?;
         let mut st = self.lock();
         let placed = st.samplers_pool.pin(*words)?;

@@ -117,7 +117,7 @@ unsafe impl<T: Class> Sync for ComPtr<T> {}
 
 impl<T: Class> ComPtr<T> {
     pub fn new(inner: T) -> ComPtr<T> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let com = Box::new(Com {
             vtbl: vtable::<T>(inner.edition()),
             flags: AtomicU32::new(0),
@@ -559,7 +559,7 @@ unsafe extern "system" fn set_private_data(this: *mut c_void, guid: *const Guid,
         if guid.is_null() || (size > 0 && data.is_null()) {
             return E_INVALIDARG;
         }
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         // SAFETY: checked above.
         let guid = unsafe { *guid };
         let value = (!data.is_null()).then(|| {
@@ -587,7 +587,7 @@ unsafe extern "system" fn set_private_data_interface(this: *mut c_void, guid: *c
         if guid.is_null() {
             return E_INVALIDARG;
         }
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         // SAFETY: checked above; `unknown` is null or a live COM object.
         let (guid, unknown) = unsafe { (*guid, Unknown::add_ref(unknown)) };
         store(this, guid, unknown.map(Private::Unknown));
@@ -606,7 +606,7 @@ unsafe extern "system" fn set_name(this: *mut c_void, name: *const u16) -> Hresu
             store(this, DEBUG_OBJECT_NAME_W, None);
             return S_OK;
         }
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         // SAFETY: the title's name is a NUL-terminated UTF-16 string.
         let name = unsafe {
             let len = (0..).take_while(|&i| *name.add(i) != 0).count();

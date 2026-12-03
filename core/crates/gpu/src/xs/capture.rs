@@ -38,7 +38,7 @@ static FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Captures into `folder` from now on (made if missing), or stops with `None`.
 pub fn set_folder(folder: Option<PathBuf>) -> std::io::Result<()> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let capture = match folder {
         Some(folder) => {
             std::fs::create_dir_all(&folder)?;
@@ -63,7 +63,7 @@ pub fn capture(container: &[u8]) {
     if !enabled() {
         return;
     }
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     if let Some(path) = claim(format!("{}.dxbc", name(container))) {
         write(path, container);
     }
@@ -74,7 +74,7 @@ pub fn capture_pipeline(pipeline: &Pipeline<'_>) {
     if !enabled() {
         return;
     }
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     if let Some(path) = claim(pipeline.file_name()) {
         write(path, &pipeline.encode());
     }

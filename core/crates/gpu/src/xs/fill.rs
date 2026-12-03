@@ -70,7 +70,7 @@ impl Tracked {
             }
             return None;
         }
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let surface = states::texture_surface(console_desc(desc)).ok();
         let bytes = surface.as_ref().map_or(0, |s| s.size());
         if bytes != 0 {
@@ -144,7 +144,7 @@ pub struct Fills {
 impl Fills {
     /// Fills `r` at the next submit, and again after each write to its pages.
     pub fn add(&self, r: &ComPtr<Resource>) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let p = Pending { raw: r.as_raw() as u64, serial: r.inner.serial };
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(p);
     }
@@ -160,7 +160,7 @@ impl Fills {
     /// fence and value to wait for, or none. The textures are taken under the queue's lock, so a
     /// submit on another queue meanwhile waits for this fill too.
     pub fn run(&self, device: &ID3D12Device) -> Option<(ID3D12Fence, u64)> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
         let started = std::time::Instant::now();
         let fresh = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
@@ -268,7 +268,7 @@ impl Host {
             return Ok(());
         }
         let upload = d3d::buffer(device, D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_STATE_GENERIC_READ)?;
-        let ram = charge(Owner::TitleGraphics, Domain::Ram, total);
+        let ram = charge(Owner::GpuStaging, Domain::Ram, total);
         let mut at: *mut c_void = std::ptr::null_mut();
         // SAFETY: a new upload buffer, mapped whole.
         unsafe { upload.Map(0, None, Some(&mut at))? };

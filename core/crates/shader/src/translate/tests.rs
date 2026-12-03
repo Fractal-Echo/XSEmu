@@ -501,11 +501,24 @@ fn pixel_programs_translate_to_valid_dxil() {
     check("pixel, upper-half lanes", &translate(&ps(lanes, Wave::W64, 0)).unwrap());
 }
 
+/// The line stipple coordinate, W, the front face and the ancillary word, read into a colour export, in both wave
+/// sizes; and the front face and the ancillary word (its sample index) in a program that runs per sample.
+#[test]
+fn pixel_system_values_translate_to_valid_dxil() {
+    for wave in [Wave::W32, Wave::W64] {
+        let code = assemble(vec![exp(0, 0xF, [2, 3, 4, 5], true), Item::I(sopp(Op::SEndpgm, 0))]);
+        let p = ps(code.clone(), wave, 1 << 1 | 1 << 7 | 1 << 11 | 1 << 12 | 1 << 13);
+        check(&format!("pixel system values {wave:?}"), &translate(&p).unwrap());
+        let per_sample = ps(code, wave, 1 << 0 | 1 << 12 | 1 << 13);
+        check(&format!("pixel system values per sample {wave:?}"), &translate(&per_sample).unwrap());
+    }
+}
+
 #[test]
 fn what_a_pixel_program_needs_and_isnt_in_is_refused_by_name() {
     let end = || Item::I(sopp(Op::SEndpgm, 0));
-    let front_face = ps(assemble(vec![exp(0, 1, [0; 4], true), end()]), Wave::W64, 1 << 12);
-    assert_eq!(translate(&front_face).unwrap_err(), Refusal::Form(Op::SNop, "FRONT_FACE"));
+    let pull_model = ps(assemble(vec![exp(0, 1, [0; 4], true), end()]), Wave::W64, 1 << 3);
+    assert_eq!(translate(&pull_model).unwrap_err(), Refusal::Form(Op::SNop, "PERSP_PULL_MODEL"));
     let two = ps(assemble(vec![exp(0, 1, [0; 4], true), end()]), Wave::W64, 1 << 1 | 1 << 2);
     assert_eq!(translate(&two).unwrap_err(), Refusal::Form(Op::SNop, "two perspective or two linear barycentric sets"));
     let compr = Item::I(inst(
@@ -1049,7 +1062,7 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
             a.place(join);
             a.image("image_store", 4, 0, 32, 0, 0xF, 1);
         }),
-        "image_store with a T# not read from a table or a resource heap"
+        "image_store with a T# not read from a table or a resource heap: several definitions, one of them user SGPRs (no parameter)"
     );
     assert_eq!(
         refusal(&|a| {
@@ -1207,14 +1220,17 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     }
     assert_eq!(refusal(&|a| gather(a, "image_sample_l", 8, 0x1, 6)), "image_sample_l with a sample or gather of a multisampled image");
     assert_eq!(refusal(&|a| gather(a, "image_sample_c_cl", 8, 0x1, 1)), "image_sample_c_cl isn't translated yet");
-    assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 32, 0, 0xF, 1)), "image_load with a T# not read from a table or a resource heap");
+    assert_eq!(
+        refusal(&|a| a.image("image_load", 4, 0, 32, 0, 0xF, 1)),
+        "image_load with a T# not read from a table or a resource heap: user SGPRs (no parameter)"
+    );
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 8, 0, 0xF, 3)), "image_load with a cube or multisampled image");
     assert_eq!(refusal(&|a| a.image("image_store", 4, 0, 8, 0, 0x7, 1)), "translated", "a store of fewer than four channels");
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 8, 0, 0, 1)), "image_load with no channels");
     assert_eq!(refusal(&|a| gather(a, "image_sample", 8, 0xF, 1)), "translated", "a compute program's quads are the console's");
     assert_eq!(
         refusal(&|a| a.image("image_sample_c", 4, 0, 8, 0, 0xF, 1)),
-        "image_sample_c with an S# neither constant nor read from a table or a sampler heap"
+        "image_sample_c with an S# neither constant nor read from a table or a sampler heap: user SGPRs (no parameter)"
     );
 }
 

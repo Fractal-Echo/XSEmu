@@ -13,6 +13,9 @@ pub enum Owner {
     GpuStaging,
     GpuDescriptors,
     GpuRaytracing,
+    /// The Core's own state behind the title's D3D12 objects: pipelines and their programs, lists,
+    /// views, fences and the rest of the GPU module's heap work.
+    GpuObjects,
     ShaderCache,
     Audio,
     Storage,
@@ -45,7 +48,7 @@ impl Domain {
 }
 
 impl Owner {
-    pub const COUNT: usize = 18;
+    pub const COUNT: usize = 19;
 
     pub const ALL: [Owner; Owner::COUNT] = [
         Owner::TitleHeap,
@@ -57,6 +60,7 @@ impl Owner {
         Owner::GpuStaging,
         Owner::GpuDescriptors,
         Owner::GpuRaytracing,
+        Owner::GpuObjects,
         Owner::ShaderCache,
         Owner::Audio,
         Owner::Storage,
@@ -79,6 +83,7 @@ impl Owner {
             Owner::GpuStaging => "gpu.staging",
             Owner::GpuDescriptors => "gpu.descriptors",
             Owner::GpuRaytracing => "gpu.raytracing",
+            Owner::GpuObjects => "gpu.objects",
             Owner::ShaderCache => "shader.cache",
             Owner::Audio => "audio",
             Owner::Storage => "storage",

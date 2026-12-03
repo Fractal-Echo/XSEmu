@@ -12,7 +12,7 @@
 //! [`REMEMBERED_BYTES`] of DXIL with the oldest forgotten first, so a program that several pipelines share is translated
 //! or read once a launch. Plain Rust.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -124,19 +124,6 @@ fn remember(key: [u8; 16], kept: Kept) {
 /// Forgets every remembered translation, so the next of each is made or read back again.
 pub fn forget() {
     *REMEMBERED.lock().unwrap_or_else(|e| e.into_inner()) = None;
-}
-
-/// A refusal's text as a `'static` one, each distinct text kept once for the process.
-fn interned(text: &str) -> &'static str {
-    static TEXTS: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-    let mut guard = TEXTS.lock().unwrap_or_else(|e| e.into_inner());
-    let texts = guard.get_or_insert_with(HashSet::new);
-    if let Some(&t) = texts.get(text) {
-        return t;
-    }
-    let t: &'static str = Box::leak(text.to_owned().into_boxed_str());
-    texts.insert(t);
-    t
 }
 
 fn add_ns(counter: &AtomicU64, since: Instant) {
@@ -387,7 +374,7 @@ fn decode(b: &[u8]) -> Option<Kept> {
                 return None;
             }
             let text = std::str::from_utf8(r.take(len)?).ok()?;
-            reasons.push((Refusal::Kept(interned(text)), r.u32()?));
+            reasons.push((Refusal::Kept(crate::translate::interned(text)), r.u32()?));
         }
         return (r.at == b.len() && !reasons.is_empty()).then_some(Kept::Refused(Refusals(reasons)));
     }
@@ -530,6 +517,16 @@ mod tests {
         assert_eq!(run(&program, None, 8).1, [0, 1, 0, 1], "a damaged file");
         set_folder(None).unwrap();
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn an_untraced_descriptors_shape_reads_back_with_its_refusal() {
+        let why = crate::translate::interned("a T# not read from a table or a resource heap: user SGPRs (constants)");
+        let refused = Refusals(vec![(Refusal::Form(crate::isa::Op::ImageLoad, why), 2)]);
+        let text = refused.to_string();
+        let Some(Kept::Refused(back)) = decode(&encode(&Kept::Refused(refused))) else { panic!("not read back") };
+        assert_eq!(back.to_string(), text);
+        assert!(text.ends_with("heap: user SGPRs (constants) (2)"), "{text}");
     }
 
     #[test]

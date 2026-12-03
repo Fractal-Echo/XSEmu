@@ -189,7 +189,7 @@ impl Constants {
                 self.used = 0;
             }
             if self.chunk == self.chunks.len() {
-                let _scope = owner_scope(Owner::TitleGraphics);
+                let _scope = owner_scope(Owner::GpuObjects);
                 let buffer = crate::d3d::buffer(
                     &device.inner.gpu.device,
                     D3D12_HEAP_TYPE_UPLOAD,
@@ -201,7 +201,7 @@ impl Constants {
                 unsafe { buffer.Map(0, None, Some(&mut at))? };
                 // SAFETY: a plain query.
                 let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                let _charge = charge(Owner::TitleGraphics, Domain::Ram, CONSTANTS_CHUNK);
+                let _charge = charge(Owner::GpuStaging, Domain::Ram, CONSTANTS_CHUNK);
                 self.chunks.push(Chunk { buffer, _span: span(at as u64, CONSTANTS_CHUNK), at: at.cast(), gpu, _charge });
             }
         }
@@ -260,7 +260,7 @@ impl Drop for Allocator {
 
 impl Allocator {
     pub fn hold(&self, chunk: Arc<super::resource::Chunk>) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         self.held.lock().unwrap_or_else(|e| e.into_inner()).push(chunk);
     }
 
@@ -269,7 +269,7 @@ impl Allocator {
     /// fresh range when a later bind finds it longer, its bytes changed or a resource made or released since; the
     /// range it replaces stays until the reset, for the lists already recorded. `None` when it can't be mirrored.
     pub fn loose_table(&self, start: u64, span: TableSpan) -> Option<u32> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuDescriptors);
         let bindless = &self.device.inner.bindless;
         let count = loose_length(span);
         let mut loose = self.loose.lock().unwrap_or_else(|e| e.into_inner());
@@ -329,7 +329,7 @@ impl Allocator {
 
     /// A timestamp query of its own until the allocator is reset: its heap and index.
     pub fn stamp(&self) -> windows::core::Result<(ID3D12QueryHeap, u32)> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut s = self.stamps.lock().unwrap_or_else(|e| e.into_inner());
         let (heap, index) = ((s.used / STAMPS) as usize, s.used % STAMPS);
         if heap == s.heaps.len() {

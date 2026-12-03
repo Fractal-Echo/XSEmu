@@ -9,17 +9,23 @@
 //! (a compared sample at a level, `SampleCmpLevel`, in any stage); nothing checks the host for them before creation,
 //! which fails on a host without them.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+
 use xsemu_shader::container::native::{ExportFormat, RootParam};
 use xsemu_shader::container::{Form, HwStage, NativeProgram, Shader, StageIo};
 use xsemu_shader::dxil::container::sign;
 use xsemu_shader::translate::{PlaceSampler, Refusals, Translated};
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
 
 use super::com::{E_INVALIDARG, E_NOTIMPL, Hresult};
 
 /// A program ready for the host: its DXIL, signed, and what binding it needs.
 #[derive(Clone, Debug)]
 pub struct Program {
-    pub dxil: Vec<u8>,
+    /// Shared by every pipeline running the same translation ([`shared`]).
+    pub dxil: Arc<Vec<u8>>,
     /// Where the root parameters arrive, in user-data dwords.
     pub layout: Vec<RootParam>,
     /// The program's GFX10 code as stored, which it may read (`s_getpc_b64`); a pixel program's with its exports
@@ -99,7 +105,34 @@ pub fn finish(native: &NativeProgram, translated: Result<Translated, Refusals>) 
     let mut dxil = translated.container;
     sign(&mut dxil);
     let code = native.code_with_exports(|_| ExportFormat::Abgr32).into_owned();
-    Ok(Program { dxil, layout: native.layout.clone(), code, heap_slots: translated.heap_slots, uav_loads: translated.uav_loads })
+    Ok(Program {
+        dxil: shared(dxil),
+        layout: native.layout.clone(),
+        code,
+        heap_slots: translated.heap_slots,
+        uav_loads: translated.uav_loads,
+    })
+}
+
+/// The one copy of `dxil`, a signed container, that every pipeline running it holds: the first one alive with the
+/// same digest and bytes, else `dxil` itself, kept for the next. Pipelines share most of their programs, so this
+/// keeps one copy of each program rather than one per pipeline.
+fn shared(dxil: Vec<u8>) -> Arc<Vec<u8>> {
+    type ByDigest = HashMap<[u8; 16], Weak<Vec<u8>>>;
+    static ALIVE: Mutex<Option<ByDigest>> = Mutex::new(None);
+    let Some(digest) = dxil.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()) else { return Arc::new(dxil) };
+    let _scope = owner_scope(Owner::TitleGraphics);
+    let mut alive = ALIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let alive = alive.get_or_insert_with(HashMap::new);
+    if let Some(kept) = alive.get(&digest).and_then(Weak::upgrade).filter(|k| k[..] == dxil[..]) {
+        return kept;
+    }
+    if alive.len() >= 1024 && alive.len().is_power_of_two() {
+        alive.retain(|_, w| w.strong_count() > 0);
+    }
+    let kept = Arc::new(dxil);
+    alive.insert(digest, Arc::downgrade(&kept));
+    kept
 }
 
 /// What a compute pipeline-state stream holds: the console root signature's pointer (0 for none) and the compute
@@ -203,9 +236,9 @@ mod tests {
         assert_eq!(threads, [case.threads, 1, 1]);
         assert!(Shader::parse(&p.dxil).is_ok());
         assert_ne!(p.dxil[4..20], [0; 16]);
-        let mut resigned = p.dxil.clone();
+        let mut resigned = p.dxil.to_vec();
         sign(&mut resigned);
-        assert_eq!(resigned, p.dxil, "signed over the final bytes");
+        assert_eq!(resigned[..], p.dxil[..], "signed over the final bytes");
     }
 
     #[test]
@@ -272,5 +305,25 @@ mod tests {
         assert_eq!(dispatch_groups([5, 2, 1], 0, [64, 1, 1]), [5, 2, 1]);
         assert_eq!(dispatch_groups([65, 3, 1], DISPATCH_THREADS, [64, 2, 1]), [2, 2, 1]);
         assert_eq!(dispatch_groups([0, 1, 1], DISPATCH_THREADS | 1, [8, 8, 0]), [0, 1, 1]);
+    }
+
+    #[test]
+    fn programs_with_the_same_signed_bytes_share_one_copy_until_the_last_holder_goes() {
+        let signed = |body: u8| {
+            let mut c = vec![body; 64];
+            c[..4].copy_from_slice(b"DXBC");
+            sign(&mut c);
+            c
+        };
+        let (a, b) = (shared(signed(1)), shared(signed(1)));
+        assert!(Arc::ptr_eq(&a, &b), "one copy");
+        let mut twin = signed(2);
+        twin[4..20].copy_from_slice(&a[4..20]);
+        let other = shared(twin.clone());
+        assert!(!Arc::ptr_eq(&a, &other), "the same digest over other bytes is a copy of its own");
+        assert_eq!(other[..], twin[..]);
+        let weak = Arc::downgrade(&a);
+        drop((a, b, other));
+        assert!(weak.upgrade().is_none(), "freed with its last holder");
     }
 }

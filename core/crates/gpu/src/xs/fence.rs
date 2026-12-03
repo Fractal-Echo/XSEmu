@@ -92,7 +92,7 @@ fn words() -> &'static Words {
         let w = Words { regions: Mutex::new(Vec::new()), free: Mutex::new(Vec::new()), fences: Mutex::new(HashMap::new()), event };
         let raw = event.map(|e| e.0 as usize);
         let started = spawn("gpu.fence-words", Role::GpuComplete, move || {
-            let _scope = owner_scope(Owner::TitleGraphics);
+            let _scope = owner_scope(Owner::GpuObjects);
             loop {
                 match raw {
                     // SAFETY: the event lives for the process.
@@ -122,10 +122,10 @@ unsafe fn store(at: u64, value: u64) {
 
 impl Words {
     fn take(&self, fence: &ID3D12Fence) -> Option<u64> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
         if free.is_empty() {
-            let mut region = Region::reserve(None, 0x10000, Owner::TitleGraphics).ok()?;
+            let mut region = Region::reserve(None, 0x10000, Owner::GpuObjects).ok()?;
             region.commit(0, 0x10000, Protect::ReadWrite).ok()?;
             let base = region.base();
             free.extend((0..WORDS_PER_REGION as u64).rev().map(|i| base + 8 * i));
@@ -140,7 +140,7 @@ impl Words {
     }
 
     fn free(&self, at: u64) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         self.fences.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
         self.free.lock().unwrap_or_else(|e| e.into_inner()).push(at);
     }

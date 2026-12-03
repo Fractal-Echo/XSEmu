@@ -121,7 +121,7 @@ impl Frames {
         let shared = Arc::new(Shared { state: Mutex::new(state), changed: Condvar::new(), wake, freq });
         let clock = shared.clone();
         let thread = spawn("gpu.pacing", Role::Present, move || {
-            let _scope = owner_scope(Owner::TitleGraphics);
+            let _scope = owner_scope(Owner::GpuObjects);
             pace(&clock)
         })
         .map_err(|e| windows::core::Error::new(windows::core::HRESULT(super::com::E_FAIL), e.to_string()))?;
@@ -135,7 +135,7 @@ impl Frames {
     }
 
     pub fn schedule(&self, event: usize, offset_us: u32, enabled: bool, handles: Vec<usize>) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut s = self.shared.lock();
         s.pacer.schedule(event, offset_us, enabled);
         s.handles[event] = handles;
@@ -146,7 +146,7 @@ impl Frames {
     /// `WaitFrameEventX`: S_OK with what the wait took, or S_FALSE on a timeout. `objects` are
     /// handles that may end the wait too; the index of the one that did, or `None` for the event.
     pub fn wait(&self, event: usize, timeout_ms: u32, objects: &[usize], token_on_timeout: bool) -> (Hresult, u64, Option<u32>) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let called = now();
         let deadline = (timeout_ms != INFINITE).then(|| called + u64::from(timeout_ms) * self.shared.freq / 1000);
         let mut s = self.shared.lock();
@@ -175,14 +175,14 @@ impl Frames {
 
     /// `PresentX`'s call on the title's thread: the pacing learns the frame is on its way.
     pub fn presented(&self, token: u64, called: u64) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         self.shared.lock().pacer.presented(token, called, now());
         self.shared.poke();
     }
 
     /// The presenting side of the submit thread, once the host queue has the fence signal.
     pub fn deliver(&self, frame: ScreenFrame) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         self.shared.lock().screen.push_back(frame);
         self.shared.changed.notify_all();
     }
@@ -199,7 +199,7 @@ impl Frames {
 
     /// The presenter showed `token`'s frame.
     pub fn flipped(&self, token: u64) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut s = self.shared.lock();
         if s.pacer.flipped(token, now()) {
             set_all(&s.handles[FLIP]);

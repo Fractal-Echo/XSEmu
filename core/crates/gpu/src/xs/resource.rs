@@ -83,7 +83,7 @@ impl Chunk {
         let start = address & !(PAGE64K - 1);
         let first = offset - (address - start);
         let pages = (address + len - start).div_ceil(PAGE64K);
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         let mut fresh = Vec::new();
         for p in 0..pages {
@@ -117,7 +117,7 @@ pub struct Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut held = self.chunk.held.lock().unwrap_or_else(|e| e.into_inner());
         for p in 0..self.pages {
             let page = self.start + p * PAGE64K;
@@ -168,7 +168,7 @@ impl Chunks {
         address: u64,
         len: u64,
     ) -> windows::core::Result<(Arc<Chunk>, u64)> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let releases = xsemu_memory::releases();
         let (source, handle, into) = match xsemu_memory::sections::backing(address, len) {
             Some((s, offset)) => (Source::Section(s.id), s.handle, offset),
@@ -310,7 +310,7 @@ fn runs_on(
     host_desc: &D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> windows::core::Result<Vec<Run>> {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     let mut groups: Vec<(u64, u64)> = Vec::new();
     let mut last: Option<xsemu_memory::sections::View> = None;
     for v in views {
@@ -747,7 +747,7 @@ impl Resource {
     /// The host buffers holding bytes `[from, from + len)` of this resource, in order: each
     /// host buffer, where the bytes start in it, and how many of them it holds.
     pub fn pieces(&self, from: u64, len: u64) -> Vec<(&ID3D12Resource, u64, u64)> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         if self.runs.is_empty() {
             return vec![(&self.host, self.offset + from, len)];
         }
@@ -777,7 +777,7 @@ impl Resource {
 
     /// Every host resource behind this one.
     pub fn hosts(&self) -> Vec<&ID3D12Resource> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         if self.runs.is_empty() { vec![&self.host] } else { self.runs.iter().map(|r| &r.host).collect() }
     }
 
@@ -869,7 +869,7 @@ pub fn target_at(address: u64, buffer: bool) -> Option<(Target, ID3D12Resource, 
 /// the address directory; call once it has its final address. False when the directory has no
 /// room for it: the resource can't be made.
 pub fn register(r: &ComPtr<Resource>) -> bool {
-    let _scope = owner_scope(Owner::TitleGraphics);
+    let _scope = owner_scope(Owner::GpuObjects);
     LIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(r.inner.serial, r.as_raw() as usize);
     let res = &r.inner;
     BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(AddressIndex::new).insert(

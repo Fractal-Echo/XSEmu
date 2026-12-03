@@ -74,7 +74,7 @@ pub struct Recorder {
 
 impl Recorder {
     pub fn new(device: ComPtr<Device>, kind: Kind) -> Recorder {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         Recorder { kind, device, state: Mutex::new(Recording::default()) }
     }
 
@@ -94,7 +94,7 @@ impl Recorder {
         if allocator.inner.kind != self.kind || (pipeline.is_some() && self.kind == Kind::Dma) {
             return E_INVALIDARG;
         }
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut r = self.lock();
         if r.current.is_some() || r.stream.is_some() {
             eprintln!("xsemu-core: d3d12_xs: a {} list was reset while still open; its open work is dropped", self.kind.label());
@@ -159,7 +159,7 @@ impl Recorder {
 
     /// Ends the segment being recorded and marks the next with what the queue does between them.
     fn boundary(&self, mark: impl FnOnce(&mut Segment)) -> windows::core::Result<()> {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut r = self.lock();
         let Some(done) = Self::cut(&mut r, &self.device, self.kind)? else { return Ok(()) };
         if let Some(next) = r.current.as_mut() {
@@ -216,7 +216,7 @@ impl Recorder {
     /// `SetPredication` on a list that's recording: on the segment being recorded and every one
     /// after it.
     pub fn set_predication(&self, predicate: Option<(ID3D12Resource, u64, D3D12_PREDICATION_OP)>) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut r = self.lock();
         let Some(segment) = r.current.as_ref() else { return };
         match &predicate {
@@ -306,7 +306,7 @@ impl Recorder {
 
     /// Changes the draw state of a list that's recording; a closed list's stays as it was.
     pub fn draw_state(&self, f: impl FnOnce(&mut DrawState)) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut r = self.lock();
         if r.current.is_some() {
             f(&mut r.draw);
@@ -316,7 +316,7 @@ impl Recorder {
 
     /// Changes the root state of a list that's recording; a closed list's stays as it was.
     pub fn roots(&self, f: impl FnOnce(&mut Roots)) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut r = self.lock();
         if r.current.is_some() {
             f(&mut r.roots);
@@ -347,7 +347,7 @@ impl Recorder {
 
     /// `SetPipelineState` on a list that's recording.
     pub fn set_pipeline(&self, pipeline: ComPtr<PipelineState>) {
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let mut r = self.lock();
         if r.current.is_some() {
             r.pipeline = Some(pipeline);
@@ -379,7 +379,7 @@ impl Recorder {
             return Err((E_INVALIDARG, format!("the program reads images through root slot {k}, which names no shader-visible heap")));
         }
         let root = host_root(&self.device.inner).map_err(|hr| (hr, "the host has no binding contract root signature".to_string()))?;
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let r = self.lock();
         let (Some(segment), Some(allocator)) = (r.current.as_ref(), r.allocator.as_ref()) else { return Ok(()) };
         let b0 = user_data(&user, program.code.address());
@@ -419,7 +419,7 @@ impl Recorder {
             r.pipeline.clone()
         };
         let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
-        let _scope = owner_scope(Owner::TitleGraphics);
+        let _scope = owner_scope(Owner::GpuObjects);
         let Programs::Graphics(stages) = &*pipeline.inner.programs else {
             return Err((E_INVALIDARG, "the pipeline set is a compute pipeline".into()));
         };
