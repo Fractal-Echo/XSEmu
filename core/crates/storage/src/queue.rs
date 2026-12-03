@@ -188,7 +188,15 @@ impl QueueState {
         let mut failed = Vec::new();
         for (n, e) in s.requests {
             match e.work {
-                Ok(plan) => jobs.push(Job { queue: self.clone(), seq: n, plan, file: e.file, request: e.request, enqueued: e.enqueued }),
+                Ok(plan) => jobs.push(Job {
+                    queue: self.clone(),
+                    seq: n,
+                    plan,
+                    file: e.file,
+                    request: e.request,
+                    enqueued: e.enqueued,
+                    writing: None,
+                }),
                 Err(hr) => failed.push((n, hr, e)),
             }
         }

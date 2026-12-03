@@ -9,8 +9,8 @@
 //!
 //! The handler catches writes from every thread, the Core's own included. A write the OS makes
 //! from the kernel (`ReadFile` into an armed page) doesn't fault: it fails. The Core's own
-//! such writers call [`writing`] first, which counts the range written and gives it its write
-//! access back. Mapping or unmapping a view counts its pages written ([`replaced`]). A page that
+//! such writers hold a [`writing`] guard across the write: the range counts as written, gets its
+//! write access back, and isn't handed over or armed again until the guard drops. Mapping or unmapping a view counts its pages written ([`replaced`]). A page that
 //! two views alias is only watched at the addresses that were armed.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,10 +34,17 @@ pub struct Stats {
     pub armed: AtomicU64,
     /// Pages currently written and not yet taken.
     pub written: AtomicU64,
+    /// Pages watched, in any state.
+    pub watched: AtomicU64,
 }
 
-pub static STATS: Stats =
-    Stats { faults: AtomicU64::new(0), fault_ns: AtomicU64::new(0), armed: AtomicU64::new(0), written: AtomicU64::new(0) };
+pub static STATS: Stats = Stats {
+    faults: AtomicU64::new(0),
+    fault_ns: AtomicU64::new(0),
+    armed: AtomicU64::new(0),
+    written: AtomicU64::new(0),
+    watched: AtomicU64::new(0),
+};
 
 /// What the OS says of a page, and what it sets.
 pub trait Os {
@@ -64,6 +71,8 @@ struct Page {
     state: State,
     /// How many armed ranges hold the page.
     arms: u32,
+    /// How many of the Core's own writes ([`writing`]) are under way on it.
+    pins: u32,
 }
 
 /// The read-only form of a writable protection, other bits kept; `None` when it isn't writable.
@@ -82,6 +91,8 @@ pub struct Pages {
     pages: BTreeMap<u64, Page>,
     written: BTreeSet<u64>,
     armed: u64,
+    /// Whether this is the process's tracker, whose counts are [`STATS`].
+    global: bool,
 }
 
 fn span(address: u64, len: u64) -> std::ops::Range<u64> {
@@ -112,8 +123,11 @@ impl Pages {
     }
 
     fn publish(&self) {
-        STATS.armed.store(self.armed, Ordering::Relaxed);
-        STATS.written.store(self.written.len() as u64, Ordering::Relaxed);
+        if self.global {
+            STATS.armed.store(self.armed, Ordering::Relaxed);
+            STATS.written.store(self.written.len() as u64, Ordering::Relaxed);
+            STATS.watched.store(self.pages.len() as u64, Ordering::Relaxed);
+        }
     }
 
     /// Arms the page at `at` from what the OS says it is now.
@@ -136,7 +150,7 @@ impl Pages {
     pub fn arm(&mut self, os: &impl Os, address: u64, len: u64) {
         let _scope = owner_scope(Owner::TitleGraphics);
         for at in span(address, len).step_by(PAGE) {
-            let page = self.pages.entry(at).or_insert(Page { protection: 0, state: State::Unarmed, arms: 0 });
+            let page = self.pages.entry(at).or_insert(Page { protection: 0, state: State::Unarmed, arms: 0, pins: 0 });
             page.arms += 1;
             if page.arms == 1 {
                 self.arm_page(os, at);
@@ -161,10 +175,11 @@ impl Pages {
         self.publish();
     }
 
-    /// The written pages of `[address, address + len)`, armed again.
+    /// The written pages of `[address, address + len)`, armed again; a page the Core is still
+    /// writing ([`writing`]) waits for the next time.
     pub fn take_written(&mut self, os: &impl Os, address: u64, len: u64) -> Vec<u64> {
         let _scope = owner_scope(Owner::TitleGraphics);
-        let taken: Vec<u64> = self.written.range(span(address, len)).copied().collect();
+        let taken: Vec<u64> = self.written.range(span(address, len)).copied().filter(|a| self.pages[a].pins == 0).collect();
         for &at in &taken {
             self.arm_page(os, at);
         }
@@ -184,30 +199,47 @@ impl Pages {
                 self.publish();
                 true
             }
-            State::Written => true,
+            State::Written => os.protection(at).is_some_and(|p| read_only(p).is_some()),
             _ => false,
         }
     }
 
     /// The Core is about to write `[address, address + len)` from outside the fault path (the
-    /// OS's kernel, for a read into it): its armed pages are written now and writable.
-    pub fn writing(&mut self, os: &impl Os, address: u64, len: u64) {
-        let armed: Vec<(u64, u32)> =
-            self.pages.range(span(address, len)).filter(|(_, p)| p.state == State::Armed).map(|(&a, p)| (a, p.protection)).collect();
-        for (at, protection) in armed {
-            if os.protect(at, protection) {
+    /// OS's kernel, for a read into it): its watched pages are written now, writable, and held
+    /// that way until [`Pages::written`] with the pages this returns.
+    pub fn writing(&mut self, os: &impl Os, address: u64, len: u64) -> Vec<u64> {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let held: Vec<u64> = self.pages.range(span(address, len)).map(|(&a, _)| a).collect();
+        for &at in &held {
+            let page = self.pages.get_mut(&at).expect("watched");
+            page.pins += 1;
+            if page.state == State::Armed && os.protect(at, page.protection) {
                 self.set(at, State::Written);
             }
         }
         self.publish();
+        held
+    }
+
+    /// The Core's write to `pages` (from [`Pages::writing`]) is done.
+    pub fn written(&mut self, pages: &[u64]) {
+        for at in pages {
+            if let Some(page) = self.pages.get_mut(at) {
+                page.pins = page.pins.saturating_sub(1);
+            }
+        }
     }
 
     /// A view of `[address, address + len)` was mapped or unmapped: its watched pages hold
     /// something else from now on, so they count as written, and are armed again when taken.
-    pub fn replaced(&mut self, address: u64, len: u64) {
+    /// One armed since (a take between the OS's change and this call) gets its access back.
+    pub fn replaced(&mut self, os: &impl Os, address: u64, len: u64) {
         let _scope = owner_scope(Owner::TitleGraphics);
-        let hit: Vec<u64> = self.pages.range(span(address, len)).map(|(&a, _)| a).collect();
-        for at in hit {
+        let hit: Vec<(u64, State, u32)> = self.pages.range(span(address, len)).map(|(&a, p)| (a, p.state, p.protection)).collect();
+        for (at, state, protection) in hit {
+            if state == State::Armed {
+                os.protect(at, protection);
+            }
             self.set(at, State::Written);
         }
         self.publish();
@@ -218,7 +250,7 @@ static PAGES: Mutex<Option<Pages>> = Mutex::new(None);
 
 fn with<R>(f: impl FnOnce(&mut Pages) -> R) -> R {
     let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-    f(pages.get_or_insert_with(Pages::default))
+    f(pages.get_or_insert_with(|| Pages { global: true, ..Pages::default() }))
 }
 
 /// Watches `[address, address + len)` for writes, until [`disarm`]; ranges may overlap.
@@ -240,19 +272,34 @@ pub fn take_written(address: u64, len: u64) -> Vec<u64> {
     with(|p| p.take_written(&windows_os::Host, address, len))
 }
 
-/// The Core's own write that won't fault (a `ReadFile` into title memory) is about to happen.
-#[cfg(windows)]
-pub fn writing(address: u64, len: u64) {
-    if STATS.armed.load(Ordering::Relaxed) == 0 {
-        return;
+/// A write of the Core's own that won't fault (the kernel's, for a `ReadFile` into title
+/// memory) under way; its pages are handed over once it drops.
+#[must_use]
+pub struct Writing(Vec<u64>);
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            with(|p| p.written(&self.0));
+        }
     }
-    with(|p| p.writing(&windows_os::Host, address, len));
+}
+
+/// The Core is about to write `[address, address + len)` without faulting: hold the guard until
+/// the write is done.
+#[cfg(windows)]
+pub fn writing(address: u64, len: u64) -> Writing {
+    if STATS.watched.load(Ordering::Relaxed) == 0 {
+        return Writing(Vec::new());
+    }
+    Writing(with(|p| p.writing(&windows_os::Host, address, len)))
 }
 
 /// xmem mapped or unmapped a view at `[address, address + len)`.
+#[cfg(windows)]
 pub fn replaced(address: u64, len: u64) {
-    if PAGES.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-        with(|p| p.replaced(address, len));
+    if STATS.watched.load(Ordering::Relaxed) != 0 {
+        with(|p| p.replaced(&windows_os::Host, address, len));
     }
 }
 
@@ -366,6 +413,9 @@ mod tests {
         assert!(p.fault(&fake, 0x2010), "the first write");
         assert_eq!(fake.protection(0x2000), Some(RW), "writable again");
         assert!(p.fault(&fake, 0x2020), "a racing write on the same page runs again");
+        fake.protect(0x2000, 0x01);
+        assert!(!p.fault(&fake, 0x2020), "unless the page isn't writable: then it's a real fault");
+        fake.protect(0x2000, RW);
         assert!(!p.fault(&fake, 0x3000), "a page that was read-only before arming is a real fault");
         assert!(!p.fault(&fake, 0x9000), "and so is one nobody armed");
         assert_eq!(p.take_written(&fake, 0, 0x10000), [0x2000]);
@@ -402,17 +452,23 @@ mod tests {
         let fake = os(&[(0x1000, RW), (0x2000, RW), (0x3000, RW)]);
         let mut p = Pages::default();
         p.arm(&fake, 0x1000, 0x3000);
-        p.writing(&fake, 0x1000, 0x10);
+        let held = p.writing(&fake, 0x1000, 0x10);
         assert_eq!(fake.protection(0x1000), Some(RW), "the OS can write it now");
-        p.replaced(0x3000, 0x1000);
+        p.replaced(&fake, 0x3000, 0x1000);
         fake.0.borrow_mut().remove(&0x3000);
-        assert_eq!(p.take_written(&fake, 0x1000, 0x3000), [0x1000, 0x3000]);
+        assert_eq!(p.take_written(&fake, 0x1000, 0x3000), [0x3000], "the page being written waits");
+        assert_eq!(fake.protection(0x1000), Some(RW), "and stays writable");
+        p.written(&held);
+        assert_eq!(p.take_written(&fake, 0x1000, 0x3000), [0x1000]);
         assert_eq!(fake.protection(0x1000), Some(RO));
         assert!(!p.fault(&fake, 0x3000), "nothing mapped there: not armed");
         fake.0.borrow_mut().insert(0x3000, RW);
-        p.replaced(0x3000, 0x1000);
+        p.replaced(&fake, 0x3000, 0x1000);
         assert_eq!(p.take_written(&fake, 0x3000, 0x1000), [0x3000], "mapped again: new contents");
         assert_eq!(fake.protection(0x3000), Some(RO), "and armed");
+        p.replaced(&fake, 0x3000, 0x1000);
+        assert_eq!(fake.protection(0x3000), Some(RW), "armed by a take before the remap's notice: writable again");
+        assert!(p.fault(&fake, 0x3000), "a write racing it runs again");
     }
 }
 
@@ -473,10 +529,11 @@ mod windows_tests {
         view.write(10, 1);
         view.write(20, 2);
         let at = base + 5 * P + 7;
-        std::thread::spawn(move || {
+        xsemu_telemetry::thread::spawn("memory.watch-test", xsemu_telemetry::thread::Role::Other, move || {
             // SAFETY: inside the view, which outlives this thread (joined below).
             unsafe { (at as *mut u8).write_volatile(3) };
         })
+        .unwrap()
         .join()
         .unwrap();
         assert!(STATS.faults.load(Ordering::Relaxed) >= faults + 2, "one fault per page");
@@ -503,10 +560,12 @@ mod windows_tests {
         arm(base, 2 * P);
         // SAFETY: a synchronous read of an open file into memory this test owns.
         assert!(unsafe { ReadFile(file, Some(into), None, None) }.is_err(), "the kernel can't write a read-only page");
-        writing(base, 64);
+        let held = writing(base, 64);
+        assert_eq!(take_written(base, 2 * P), Vec::<u64>::new(), "not handed over while the Core writes it");
         // SAFETY: as above.
         unsafe { ReadFile(file, Some(into), None, None) }.unwrap();
         assert_eq!(into[63], 7);
+        drop(held);
         assert_eq!(take_written(base, 2 * P), [base]);
         disarm(base, 2 * P);
         drop(opened);
