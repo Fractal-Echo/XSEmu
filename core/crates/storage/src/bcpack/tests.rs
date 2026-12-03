@@ -402,3 +402,25 @@ fn the_real_tables_parse_and_round_trip() {
         decode(mode_of(format), &src, &mut dst, &t).unwrap();
     }
 }
+
+#[test]
+fn work_waits_for_the_tables_on_their_way() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let ran = Arc::new(AtomicUsize::new(0));
+    let count = |ran: &Arc<AtomicUsize>| {
+        let ran = ran.clone();
+        Box::new(move || {
+            ran.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    expect();
+    assert_ne!(modes(), 0, "planned while they are on their way");
+    when_ready(count(&ran));
+    when_ready(count(&ran));
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    arrived(None);
+    assert_eq!(ran.load(Ordering::SeqCst), 2, "run once they won't come");
+    when_ready(count(&ran));
+    assert_eq!(ran.load(Ordering::SeqCst), 3, "run at once after");
+}

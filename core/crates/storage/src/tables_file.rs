@@ -2,9 +2,11 @@
 //! format that its decompressor carries; this repository keeps none of them. With `fetch` (the
 //! default) the Core reads them from its data folder (`%LOCALAPPDATA%\XSEmu\core`), and the first
 //! time downloads them from the source the project has used since 2026-11-23 and keeps them
-//! there, on a thread of its own while the title starts; a BCPack request waits for them. A file is used only when its SHA-256 is [`SHA256`]. With `off`,
-//! or without the file, BCPack requests are refused by name.
+//! there, on a thread of its own while the title starts; a BCPack request waits for them. A file
+//! is used only when its SHA-256 is [`SHA256`]. With `off`, or without the file, BCPack requests are
+//! refused by name.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Networking::WinHttp::{
@@ -36,47 +38,53 @@ const SOURCES: [(&str, &str); 2] = [
 ];
 const FILE: &str = "bcpack-tables.bin";
 
-/// Readies the tables for `storage.bcpack_tables` (`fetch` true, or `off`) on a thread of its
-/// own, and logs what came of it. Before the title starts: the folder is written before the
-/// process is confined to the sandbox, or the tables are kept in memory only.
+/// Readies the tables for `storage.bcpack_tables` (`fetch` true, or `off`) and logs what came of
+/// it. Before the title starts, while the process may still write its data folder: the cached file
+/// is read here, and when it is missing the file is opened here and written by the thread that
+/// downloads it, once the process is confined to the sandbox.
 pub fn start(fetch: bool) {
+    let log = |line: String| eprintln!("xsemu-core: {line}");
     if !fetch {
-        eprintln!("xsemu-core: BCPack: off (storage.bcpack_tables); BCPack requests are refused");
-        return;
+        return log("BCPack: off (storage.bcpack_tables); BCPack requests are refused".into());
     }
+    let Some(folder) = folder() else { return log("BCPack: no data folder (LOCALAPPDATA); BCPack requests are refused".into()) };
+    let path = folder.join(FILE);
+    let _scope = owner_scope(Owner::Storage);
+    if let Some(bytes) = cached(&path) {
+        return log(install(&bytes, "tables from the data folder"));
+    }
+    let file = std::fs::create_dir_all(&folder).and_then(|()| std::fs::File::create(&path)).ok();
     bcpack::expect();
-    let started = spawn("storage.bcpack-tables", Role::Io, || {
-        let (tables, line) = prepare();
-        bcpack::arrived(tables);
-        eprintln!("xsemu-core: {line}");
+    let started = spawn("storage.bcpack-tables", Role::Io, move || {
+        let _scope = owner_scope(Owner::Storage);
+        log(match download() {
+            Ok(bytes) => {
+                let kept = file.is_some_and(|mut f| f.write_all(&bytes).is_ok());
+                install(&bytes, if kept { "tables fetched and kept in the data folder" } else { "tables fetched, kept in memory only" })
+            }
+            Err(e) => {
+                bcpack::arrived(None);
+                format!("BCPack: the tables couldn't be fetched ({e}); BCPack requests are refused")
+            }
+        });
     });
     if started.is_err() {
         bcpack::arrived(None);
-        eprintln!("xsemu-core: BCPack: no thread to fetch the tables; BCPack requests are refused");
+        log("BCPack: no thread to fetch the tables; BCPack requests are refused".into());
     }
 }
 
-/// The tables, and what came of looking for them.
-fn prepare() -> (Option<Tables>, String) {
-    let Some(folder) = folder() else { return (None, "BCPack: no data folder (LOCALAPPDATA); BCPack requests are refused".into()) };
-    let path = folder.join(FILE);
-    let _scope = owner_scope(Owner::Storage);
-    let (bytes, how) = match cached(&path) {
-        Some(bytes) => (bytes, "tables from the data folder"),
-        None => match download() {
-            Ok(bytes) => {
-                let part = path.with_extension("part");
-                let kept = std::fs::create_dir_all(&folder).is_ok()
-                    && std::fs::write(&part, &bytes).is_ok()
-                    && std::fs::rename(&part, &path).is_ok();
-                (bytes, if kept { "tables fetched and kept in the data folder" } else { "tables fetched, kept in memory only" })
-            }
-            Err(e) => return (None, format!("BCPack: the tables couldn't be fetched ({e}); BCPack requests are refused")),
-        },
-    };
-    match Tables::parse(&bytes) {
-        Ok(t) => (Some(t), format!("BCPack: {how}; BC1 and BC3 to BC7 unpack on the CPU")),
-        Err(e) => (None, format!("BCPack: the tables don't parse ({e}); BCPack requests are refused")),
+/// Gives the Core the tables in `bytes`, found `how`, and says what came of it.
+fn install(bytes: &[u8], how: &str) -> String {
+    match Tables::parse(bytes) {
+        Ok(t) => {
+            bcpack::arrived(Some(t));
+            format!("BCPack: {how}; BC1 and BC3 to BC7 unpack on the CPU")
+        }
+        Err(e) => {
+            bcpack::arrived(None);
+            format!("BCPack: the tables don't parse ({e}); BCPack requests are refused")
+        }
     }
 }
 

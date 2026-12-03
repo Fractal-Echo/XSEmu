@@ -25,43 +25,53 @@ mod tests;
 pub use tables::{TABLES_BYTES, Tables};
 
 use std::fmt;
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
 /// The format's tables, once the Core has them (`storage.bcpack_tables`, `tables_file.rs`).
 static LOADED: OnceLock<Tables> = OnceLock::new();
-/// Whether the tables are on their way, and its change.
-static COMING: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+/// Work to run once the Core has the tables or knows it won't.
+type Then = Box<dyn FnOnce() + Send>;
+/// The work waiting for the tables, while they are on their way (`Some`).
+static COMING: Mutex<Option<Vec<Then>>> = Mutex::new(None);
 
-/// The tables are on their way: requests plan to unpack and wait for them ([`wait_tables`]).
+/// The tables are on their way: requests plan to unpack and wait for them ([`when_ready`]).
 pub fn expect() {
-    *COMING.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    COMING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default();
 }
 
-/// The tables arrived (`Some`) or won't (`None`); whoever waits for them goes on.
+/// The tables arrived (`Some`) or won't (`None`); the work waiting for them runs, on this thread.
 pub fn arrived(tables: Option<Tables>) {
     if let Some(t) = tables {
         let _ = LOADED.set(t);
     }
-    *COMING.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
-    COMING.1.notify_all();
+    let waiting = COMING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    waiting.into_iter().flatten().for_each(|then| then());
 }
 
-/// The tables, waiting while they are on their way; `None` when the Core doesn't have them.
-pub fn wait_tables() -> Option<&'static Tables> {
-    let mut coming = COMING.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *coming && LOADED.get().is_none() {
-        coming = COMING.1.wait(coming).unwrap_or_else(|e| e.into_inner());
+/// Runs `then` once the Core has the tables or knows it won't: now, or on the thread that
+/// brings them.
+pub fn when_ready(then: Then) {
+    let mut coming = COMING.lock().unwrap_or_else(|e| e.into_inner());
+    match coming.as_mut() {
+        Some(waiting) => waiting.push(then),
+        None => {
+            drop(coming);
+            then();
+        }
     }
+}
+
+pub fn tables() -> Option<&'static Tables> {
     LOADED.get()
 }
 
 /// The modes the Core unpacks, bit `m - 1` for mode `m`: every one but BC2 once it has the
 /// tables or while they are on their way, none otherwise.
 pub fn modes() -> u8 {
-    let coming = *COMING.0.lock().unwrap_or_else(|e| e.into_inner());
+    let coming = COMING.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     if LOADED.get().is_some() || coming { 0b111_1101 } else { 0 }
 }
 

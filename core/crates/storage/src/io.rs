@@ -244,7 +244,12 @@ fn complete(engine: &'static Engine) {
             Err(_) => Some(unsafe { GetLastError() }),
         };
         let file = if key == FILE { started.job.file.clone() } else { None };
-        done(*started, key, bytes, failed);
+        let Started { job, staging, .. } = *started;
+        if matches!(job.plan.transform, Transform::Bcpack { .. } | Transform::ZlibBcpack { .. }) {
+            bcpack::when_ready(Box::new(move || done(job, staging, key, bytes, failed)));
+        } else {
+            done(job, staging, key, bytes, failed);
+        }
         if let Some(f) = file {
             f.read_done();
         }
@@ -252,9 +257,9 @@ fn complete(engine: &'static Engine) {
     }
 }
 
-/// Finishes a read that came back (or a memory source's packet).
-fn done(started: Started, key: usize, bytes: u32, failed: Option<windows::Win32::Foundation::WIN32_ERROR>) {
-    let Started { job, staging, .. } = started;
+/// Finishes a read that came back (or a memory source's packet). BCPack's run once the Core has
+/// the tables or won't ([`bcpack::when_ready`]).
+fn done(job: Job, staging: Vec<u8>, key: usize, bytes: u32, failed: Option<windows::Win32::Foundation::WIN32_ERROR>) {
     let plan = job.plan;
     if job.queue.is_closed() {
         return finish(job, S_OK, true, 0, 0);
@@ -321,7 +326,7 @@ fn done(started: Started, key: usize, bytes: u32, failed: Option<windows::Win32:
 fn unpack(mode: u8, src: &[u8], dst: &mut [u8]) -> Result<usize, i32> {
     let start = Instant::now();
     let _scope = owner_scope(Owner::Storage);
-    let result = match bcpack::wait_tables() {
+    let result = match bcpack::tables() {
         Some(tables) => bcpack::decode(mode, src, dst, tables).map(|()| dst.len()).map_err(|_| error::DECOMPRESSION_ERROR),
         None => Err(error::DECOMPRESSION_ERROR),
     };
