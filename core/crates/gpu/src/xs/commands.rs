@@ -108,7 +108,7 @@ impl Barrier {
     }
 }
 
-fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_BARRIER> {
+pub(super) fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_BARRIER> {
     let _scope = owner_scope(Owner::TitleGraphics);
     if list.is_null() {
         return Vec::new();
@@ -120,8 +120,31 @@ fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_BARRIER> {
         let flags = D3D12_RESOURCE_BARRIER_FLAGS(states::host_barrier_flags(b.flags) as i32);
         let anon = match D3D12_RESOURCE_BARRIER_TYPE(b.kind as i32) {
             D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
-                let (before, after) = (states::host_state(b.before()), states::host_state(b.after()));
+                let writable = resource(b.a).is_some_and(Resource::shader_writable);
+                let map = if writable { states::host_buffer_state } else { states::host_state };
+                let (before, after) = (map(b.before()), map(b.after()));
+                if writable && states::shared_with_fixed_function(b.after()) {
+                    failures::failed(
+                        E_NOTIMPL,
+                        "ID3D12GraphicsCommandList::ResourceBarrier (a writable buffer read by shaders and fixed-function units in one state)",
+                        || format!("state {:#x}, kept as {after:#x}", b.after()),
+                    );
+                }
                 if before == after {
+                    // Two shader uses the host holds as one state still order the title's work: the second waits
+                    // for the first's writes. The end of a split barrier stands for the whole.
+                    let begin_only = flags.contains(D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY);
+                    if writable && before == D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32 && b.before() != b.after() && !begin_only {
+                        for r in hosts(b.a) {
+                            let anon =
+                                D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrow(r) }) };
+                            out.push(D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: anon,
+                            });
+                        }
+                    }
                     continue;
                 }
                 for r in hosts(b.a) {

@@ -468,7 +468,7 @@ impl Resource {
         clear: Option<&D3D12_CLEAR_VALUE>,
     ) -> windows::core::Result<Resource> {
         let host_desc = host_desc(&desc, !cpu_visible(&heap), |f| device.inner.bindless.typed_uav(f));
-        let host_state = D3D12_RESOURCE_STATES(states::host_state(state) as i32);
+        let host_state = D3D12_RESOURCE_STATES(states::initial_state(state, is_buffer(&desc), &host_desc) as i32);
         let gpu = &device.inner.gpu.device;
         if cpu_visible(&heap) {
             if !is_buffer(&desc) {
@@ -509,7 +509,7 @@ impl Resource {
         clear: Option<&D3D12_CLEAR_VALUE>,
     ) -> windows::core::Result<Resource> {
         let host_desc = host_desc(&desc, true, |f| device.inner.bindless.typed_uav(f));
-        let host_state = D3D12_RESOURCE_STATES(states::host_state(state) as i32);
+        let host_state = D3D12_RESOURCE_STATES(states::initial_state(state, is_buffer(&desc), &host_desc) as i32);
         let gpu = &device.inner.gpu.device;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         if is_buffer(&desc) {
@@ -595,6 +595,13 @@ impl Resource {
                 (&r.host, r.offset + lo - r.at, hi - lo)
             })
             .collect()
+    }
+
+    /// Whether this is a buffer translated shaders can write, whose shader states are the host's
+    /// `UNORDERED_ACCESS` ([`states::host_buffer_state`]).
+    pub fn shader_writable(&self) -> bool {
+        // SAFETY: a plain query on a live resource.
+        is_buffer(&self.desc) && unsafe { self.host.GetDesc() }.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
     }
 
     /// Every host resource behind this one.

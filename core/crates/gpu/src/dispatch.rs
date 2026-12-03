@@ -93,6 +93,8 @@ pub struct Warp {
     queue: ID3D12CommandQueue,
     validator: Mutex<IDxcValidator>,
     pub caps: Caps,
+    /// The debug layer's errors, with `XSEMU_D3D12_DEBUG`: a dispatch the runtime reported one for fails with it.
+    info: Option<crate::debug_layer::Info>,
 }
 
 // SAFETY: D3D12 devices and queues are free-threaded; the validator is only used under its lock.
@@ -161,10 +163,14 @@ impl Warp {
         let adapter_name = unsafe { adapter.GetDesc1() }
             .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned())
             .unwrap_or_default();
+        if crate::debug_layer::wanted() {
+            crate::debug_layer::enable()?;
+        }
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: a valid adapter and out pointer.
         unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device) }.map_err(|e| format!("{adapter_name}: {e}"))?;
         let device = device.ok_or_else(|| format!("{adapter_name}: no device"))?;
+        let info = crate::debug_layer::wanted().then(|| crate::debug_layer::Info::new(&device));
         let warp = if hardware {
             PathBuf::new()
         } else {
@@ -192,7 +198,7 @@ impl Warp {
         let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&queue_desc) }.map_err(|e| format!("queue: {e}"))?;
         let (validator, dxil) = validator()?;
         let caps = Caps { shader_model, wave_lanes, adapter: adapter_name, warp, dxil };
-        Ok(Warp { device, queue, validator: Mutex::new(validator), caps })
+        Ok(Warp { device, queue, validator: Mutex::new(validator), caps, info })
     }
 
     /// [`run_compute`] on this device.
@@ -603,6 +609,10 @@ impl Warp {
                 Some(r) => r.read()?,
                 None => Vec::new(),
             };
+            if let Some(errors) = self.info.as_ref().map(crate::debug_layer::Info::take).filter(|e| !e.is_empty()) {
+                eprintln!("the D3D12 debug layer reported:\n{}", errors.join("\n"));
+                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+            }
             Ok(Ran { dump: words, ranges, ticks, targets })
         }
     }
