@@ -391,7 +391,8 @@ impl Bindless {
             start_instance: 0,
             clock: xsemu_shader::binding::clock(),
             first_vertex: 0,
-            reserved: [0; 3],
+            null_view: NULL_PAIR,
+            reserved: [0; 2],
             vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
         }
     }

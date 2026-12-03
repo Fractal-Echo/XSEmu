@@ -124,8 +124,12 @@ pub struct Bindings {
     /// A draw's `StartVertexLocation` or `BaseVertexLocation`, which the console adds to the vertex index a vertex
     /// program gets and D3D leaves out of `SV_VertexID`; 0 for a dispatch.
     pub first_vertex: i32,
+    /// `ResourceDescriptorHeap` index of a null raw read view, its null write view at [`Bindings::uav_offset`] past it:
+    /// what a memory access the directory doesn't map, or a lane that doesn't take part, reads 0 from and writes
+    /// nothing through, so it needs no branch.
+    pub null_view: u32,
     /// Zero: keeps [`Bindings::vertex_buffers`] on a 16-byte row.
-    pub reserved: [u32; 3],
+    pub reserved: [u32; 2],
     /// A draw's [`VERTEX_BUFFER_SLOTS`] V#s, one per input-assembler slot ([`vertex_buffer`]), each in a 16-byte row of
     /// `b1` so a fetch reads one with a single constant-buffer load; all zero for a dispatch.
     pub vertex_buffers: [[u32; 4]; VERTEX_BUFFER_SLOTS as usize],
@@ -135,11 +139,13 @@ impl Bindings {
     /// The dword where [`Bindings::tables`] starts.
     pub const TABLES_DWORD: u32 = 5;
     /// The dword of [`Bindings::start_instance`], then [`Bindings::clock`]'s two (low, then high), then
-    /// [`Bindings::first_vertex`], and where [`Bindings::vertex_buffers`] starts, at the next 16-byte row.
+    /// [`Bindings::first_vertex`], [`Bindings::null_view`], and where [`Bindings::vertex_buffers`] starts, at the next
+    /// 16-byte row.
     pub const START_INSTANCE_DWORD: u32 = Self::TABLES_DWORD + MAX_TABLES as u32;
     pub const CLOCK_DWORD: u32 = Self::START_INSTANCE_DWORD + 1;
     pub const FIRST_VERTEX_DWORD: u32 = Self::CLOCK_DWORD + 2;
-    pub const VERTEX_BUFFERS_DWORD: u32 = (Self::FIRST_VERTEX_DWORD + 1).next_multiple_of(4);
+    pub const NULL_VIEW_DWORD: u32 = Self::FIRST_VERTEX_DWORD + 1;
+    pub const VERTEX_BUFFERS_DWORD: u32 = (Self::NULL_VIEW_DWORD + 1).next_multiple_of(4);
     pub const DWORDS: u32 = Self::VERTEX_BUFFERS_DWORD + 4 * VERTEX_BUFFER_SLOTS;
 
     pub fn dwords(&self) -> [u32; Self::DWORDS as usize] {
@@ -151,6 +157,7 @@ impl Bindings {
         out[Self::CLOCK_DWORD as usize] = self.clock as u32;
         out[Self::CLOCK_DWORD as usize + 1] = (self.clock >> 32) as u32;
         out[Self::FIRST_VERTEX_DWORD as usize] = self.first_vertex as u32;
+        out[Self::NULL_VIEW_DWORD as usize] = self.null_view;
         out[Self::VERTEX_BUFFERS_DWORD as usize..].copy_from_slice(self.vertex_buffers.as_flattened());
         out
     }
@@ -297,7 +304,8 @@ mod tests {
             start_instance: 9,
             clock: 0x1234_5678_9ABC_DEF0,
             first_vertex: -3,
-            reserved: [0; 3],
+            null_view: 6,
+            reserved: [0; 2],
             vertex_buffers: [[0; 4]; VERTEX_BUFFER_SLOTS as usize],
         };
         b.vertex_buffers[31] = vertex_buffer(0x1_2345_6780, 4096, 24);
@@ -307,7 +315,7 @@ mod tests {
         assert_eq!(d[Bindings::TABLES_DWORD as usize], UNRESOLVED);
         assert_eq!(
             d[Bindings::START_INSTANCE_DWORD as usize..Bindings::VERTEX_BUFFERS_DWORD as usize],
-            [9, 0x9ABC_DEF0, 0x1234_5678, -3i32 as u32, 0, 0, 0]
+            [9, 0x9ABC_DEF0, 0x1234_5678, -3i32 as u32, 6, 0, 0]
         );
         assert_eq!(d[200..], [0x2345_6780, 24 << 16 | 1, 4096, 0x3100_0FAC]);
         assert_eq!(vertex_buffer(0x1_2345_6780, 4096, 24), [0x2345_6780, 24 << 16 | 1, 4096, 0x3100_0FAC]);

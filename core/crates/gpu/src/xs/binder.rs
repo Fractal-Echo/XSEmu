@@ -246,7 +246,8 @@ mod tests {
             start_instance: 0,
             clock: 0,
             first_vertex: 0,
-            reserved: [0; 3],
+            null_view: 0,
+            reserved: [0; 2],
             vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
         };
         let resolve = |a| if a == 0x1000 { 40 } else { UNRESOLVED };
@@ -268,7 +269,8 @@ mod tests {
             start_instance: 0,
             clock: 0,
             first_vertex: 0,
-            reserved: [0; 3],
+            null_view: 0,
+            reserved: [0; 2],
             vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
         };
         let layout = [param(RootType::ResourceHeap, 1, 0, 4), param(RootType::SamplerHeap, 1, 1, 5), param(RootType::Table, 1, 2, 6)];

@@ -1,8 +1,11 @@
 //! Title memory, memory-addressed (`crate::binding`): a 64-bit title GPU address is looked up in the two-level
 //! directory, and the bytes are read from the raw view its page names. The directory's own views are bounds-checked
-//! (an out-of-range read of them gives 0), so only the read of title memory itself, which indexes the heap with the
-//! page's view, waits behind a branch on the page being mapped. A page with a write view is read through it, never its
-//! read view: the dispatch may write it, so it stays in UNORDERED_ACCESS, where a read through an SRV is invalid.
+//! (an out-of-range read of them gives 0). An access with no view to go through (an unmapped page, a lane or dword
+//! that doesn't take part, a write to a page without a write view) goes through the null views
+//! (`Bindings::null_view`), which read 0 and drop writes, so no access waits behind a branch: branches in every load
+//! and store made programs the host's compiler took tens of seconds over. A page with a write view is read through
+//! it, never its read view: the dispatch may write it, so it stays in UNORDERED_ACCESS, where a read through an SRV
+//! is invalid. A read loads through both views, the one it doesn't use being the null one, and ORs them.
 //!
 //! Scalar loads: `s_load_dword*` from an address in an SGPR pair, `s_buffer_load_dword*` from a V#'s range, each dword
 //! checked against it (bytes `num_records`, times the stride when it has one); a dword out of range, unmapped, or past
@@ -52,6 +55,9 @@ pub(super) struct Memory {
     remap: Option<Value>,
     /// The sampler remap's view, in a program that samples.
     samplers: Option<Value>,
+    /// The null raw read and write views' indices ([`Bindings::null_view`]).
+    null_srv: Value,
+    null_uav: Value,
 }
 
 /// A page's entry: whether it is mapped, its raw read and write views and where the page starts in them.
@@ -261,7 +267,15 @@ impl Ctx<'_, '_> {
             let remap = self.b.extract_value(row, 2);
             self.heap_view(remap, shape::STRUCTURED_BUFFER, false, 4, false)
         });
-        self.memory = Some(Memory { top, blocks, bindings: b1, remap, samplers });
+        let null_srv = {
+            let dword = Bindings::NULL_VIEW_DWORD;
+            let row = self.i32((dword / 4).into());
+            let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[b1, row]);
+            self.b.extract_value(row, dword % 4)
+        };
+        let uav_offset = self.b.extract_value(row, 3);
+        let null_uav = self.b.bin(BinOp::Add, null_srv, uav_offset);
+        self.memory = Some(Memory { top, blocks, bindings: b1, remap, samplers, null_srv, null_uav });
     }
 
     /// Where console slot `slot` (i32) of root slot `k`'s table or heap is in the resource remap: one place per
@@ -384,24 +398,23 @@ impl Ctx<'_, '_> {
     /// The dword at `address` (i64, dword-aligned) of title memory in `page`, or 0 where `read` is false or the page
     /// is unmapped.
     fn read_dword(&mut self, page: &Page, address: Value, read: Value, non_uniform: bool) -> Value {
+        let Memory { null_srv, null_uav, .. } = self.memory.expect("the prologue binds the directory of a program that reads memory");
         let ok = self.b.bin(BinOp::And, read, page.mapped);
-        let v = self.guarded(ok, |cx| {
-            let at = cx.in_page(page, address);
-            let writable = cx.writable(page);
-            let (via_uav, via_srv, read) = (cx.b.new_block(), cx.b.new_block(), cx.b.new_block());
-            cx.b.cond_br(writable, via_uav, via_srv);
-            let mut values = Vec::new();
-            for (block, index, uav) in [(via_uav, page.uav, true), (via_srv, page.srv, false)] {
-                cx.b.at(block);
-                let view = cx.heap_view(index, shape::RAW_BUFFER, uav, 0, non_uniform);
-                let v = cx.raw_load(view, at, None, 1);
-                values.push((cx.b.extract_value(v, 0), cx.b.current()));
-                cx.b.br(read);
-            }
-            cx.b.at(read);
-            Some(cx.b.phi(cx.t.i32, values))
-        });
-        v.expect("a read gives a value")
+        let writable = self.writable(page);
+        let through_uav = self.b.bin(BinOp::And, ok, writable);
+        let yes = self.b.module.i1(true);
+        let read_only = self.b.bin(BinOp::Xor, writable, yes);
+        let through_srv = self.b.bin(BinOp::And, ok, read_only);
+        let at = self.in_page(page, address);
+        let mut value = None;
+        for (through, index, null, uav) in [(through_uav, page.uav, null_uav, true), (through_srv, page.srv, null_srv, false)] {
+            let index = self.b.select(through, index, null);
+            let view = self.heap_view(index, shape::RAW_BUFFER, uav, 0, non_uniform);
+            let v = self.raw_load(view, at, None, 1);
+            let v = self.b.extract_value(v, 0);
+            value = Some(value.map_or(v, |other| self.b.bin(BinOp::Or, other, v)));
+        }
+        value.expect("two views")
     }
 
     /// The write view of `page` where `enable` holds and the page has one, for `f` to write through at `address`'s place;
@@ -413,14 +426,16 @@ impl Ctx<'_, '_> {
         enable: Value,
         f: impl FnOnce(&mut Self, Value, Value) -> Option<Value>,
     ) -> Option<Value> {
+        let Memory { null_uav, .. } = self.memory.expect("the prologue binds the directory of a program that reads memory");
         let ok = self.b.bin(BinOp::And, enable, page.mapped);
         let writable = self.writable(page);
         let ok = self.b.bin(BinOp::And, ok, writable);
-        self.guarded(ok, |cx| {
-            let at = cx.in_page(page, address);
-            let view = cx.heap_view(page.uav, shape::RAW_BUFFER, true, 0, true);
-            f(cx, view, at)
-        })
+        let index = self.b.select(ok, page.uav, null_uav);
+        let at = self.in_page(page, address);
+        let view = self.heap_view(index, shape::RAW_BUFFER, true, 0, true);
+        let v = f(self, view, at)?;
+        let zero = self.i32(0);
+        Some(self.b.select(ok, v, zero))
     }
 
     /// Each of the `n` dwords from `address` (i64) on, aligned down to a dword, with its page. The dwords span at most
