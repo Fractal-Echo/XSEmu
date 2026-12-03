@@ -29,9 +29,10 @@ pub(super) fn rec<'a, T: List>(p: *mut Com<T>) -> &'a Recorder {
 }
 
 /// The host resource behind a title's resource pointer, borrowed for one recorded command (the
-/// title keeps its resources alive until the GPU is done with them).
+/// title keeps its resources alive until the GPU is done with them); none for a buffer whose bytes are several host
+/// buffers ([`Resource::whole`]).
 fn host<'a>(raw: *mut c_void) -> Option<&'a ID3D12Resource> {
-    resource(raw).map(|r| &r.host)
+    resource(raw).filter(|r| r.whole()).map(|r| &r.host)
 }
 
 /// The title's resource behind a pointer.
@@ -42,28 +43,28 @@ pub(super) fn resource<'a>(raw: *mut c_void) -> Option<&'a Resource> {
 
 /// Every host resource behind a title's resource pointer: one, or one per run of a buffer on title
 /// memory mapped out of order.
-pub(super) fn hosts<'a>(raw: *mut c_void) -> Vec<&'a ID3D12Resource> {
+pub(super) fn hosts(raw: *mut c_void) -> Vec<ID3D12Resource> {
     resource(raw).map(Resource::hosts).unwrap_or_default()
 }
 
 /// Bytes `[dst_at, dst_at + bytes)` of `dst` from `[src_at, ..)` of `src` as host buffer copies,
 /// split wherever either side moves to another host buffer.
-fn buffer_copies<'a>(
-    dst: &'a Resource,
+fn buffer_copies(
+    dst: &Resource,
     dst_at: u64,
-    src: &'a Resource,
+    src: &Resource,
     src_at: u64,
     bytes: u64,
-) -> Vec<(&'a ID3D12Resource, u64, &'a ID3D12Resource, u64, u64)> {
+) -> Vec<(ID3D12Resource, u64, ID3D12Resource, u64, u64)> {
     let _scope = owner_scope(Owner::GpuObjects);
     let mut out = Vec::new();
     let mut done = 0;
     for (d, d_off, d_len) in dst.pieces(dst_at, bytes) {
         let mut taken = 0;
         while taken < d_len {
-            let Some(&(s, s_off, s_len)) = src.pieces(src_at + done, d_len - taken).first() else { return out };
+            let Some((s, s_off, s_len)) = src.pieces(src_at + done, d_len - taken).into_iter().next() else { return out };
             let n = s_len.min(d_len - taken);
-            out.push((d, d_off + taken, s, s_off, n));
+            out.push((d.clone(), d_off + taken, s, s_off, n));
             taken += n;
             done += n;
         }
@@ -154,7 +155,7 @@ pub(super) fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_B
                     if writable && before == D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32 && b.before() != b.after() && !begin_only {
                         for r in hosts(b.a) {
                             let anon =
-                                D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrow(r) }) };
+                                D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrow(&r) }) };
                             out.push(D3D12_RESOURCE_BARRIER {
                                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                                 Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -167,7 +168,7 @@ pub(super) fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_B
                 for r in hosts(b.a) {
                     let anon = D3D12_RESOURCE_BARRIER_0 {
                         Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                            pResource: borrow(r),
+                            pResource: borrow(&r),
                             Subresource: b.subresource(),
                             StateBefore: D3D12_RESOURCE_STATES(before as i32),
                             StateAfter: D3D12_RESOURCE_STATES(after as i32),
@@ -185,9 +186,9 @@ pub(super) fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_B
             },
             // A resource the host made without unordered access has no unordered accesses to order.
             D3D12_RESOURCE_BARRIER_TYPE_UAV if resource(b.a).is_some_and(|r| !r.takes_uav()) => continue,
-            D3D12_RESOURCE_BARRIER_TYPE_UAV if hosts(b.a).len() > 1 => {
+            D3D12_RESOURCE_BARRIER_TYPE_UAV if resource(b.a).is_some_and(|r| !r.whole()) => {
                 for r in hosts(b.a) {
-                    let anon = D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrow(r) }) };
+                    let anon = D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrow(&r) }) };
                     out.push(D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE(b.kind as i32), Flags: flags, Anonymous: anon });
                 }
                 continue;
@@ -293,9 +294,9 @@ unsafe extern "system" fn copy_buffer_region<T: List>(
     let (Some(d), Some(s)) = (resource(dst), resource(src)) else { return };
     let copies = buffer_copies(d, dst_offset, s, src_offset, bytes);
     rec(p).record(|l| {
-        for &(d, d_at, s, s_at, n) in &copies {
+        for (d, d_at, s, s_at, n) in &copies {
             // SAFETY: live host buffers.
-            unsafe { l.CopyBufferRegion(d, d_at, s, s_at, n) };
+            unsafe { l.CopyBufferRegion(d, *d_at, s, *s_at, *n) };
         }
     });
 }
@@ -317,7 +318,7 @@ fn location(loc: *const Location) -> Option<D3D12_TEXTURE_COPY_LOCATION> {
     let l = unsafe { loc.as_ref() }?;
     let res = resource(l.resource)?;
     let (r, anon) = if l.kind == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX.0 as u32 {
-        (&res.host, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: l.footprint.Offset as u32 })
+        (res.host.clone(), D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: l.footprint.Offset as u32 })
     } else {
         let need = footprint_bytes(&l.footprint.Footprint);
         let pieces = res.pieces(l.footprint.Offset, need);
@@ -327,10 +328,11 @@ fn location(loc: *const Location) -> Option<D3D12_TEXTURE_COPY_LOCATION> {
             });
             return None;
         }
-        let (r, at, _) = *pieces.first()?;
+        let (r, at, _) = pieces.into_iter().next()?;
         (r, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, ..l.footprint } })
     };
-    Some(D3D12_TEXTURE_COPY_LOCATION { pResource: borrow(r), Type: D3D12_TEXTURE_COPY_TYPE(l.kind as i32), Anonymous: anon })
+    // The resource (or its run) keeps the host resource alive past this clone, for the recorded command.
+    Some(D3D12_TEXTURE_COPY_LOCATION { pResource: borrow(&r), Type: D3D12_TEXTURE_COPY_TYPE(l.kind as i32), Anonymous: anon })
 }
 
 /// The bytes a buffer footprint spans: every row of every slice, the last row only as wide as the
@@ -420,16 +422,16 @@ unsafe extern "system" fn copy_resource<T: List>(p: *mut Com<T>, dst: *mut c_voi
         return;
     }
     let (d, d_at, s, s_at) = (&dr.host, dr.offset, &sr.host, sr.offset);
-    if d_at == 0 && s_at == 0 && dr.runs.is_empty() && sr.runs.is_empty() {
+    if d_at == 0 && s_at == 0 && dr.whole() && sr.whole() {
         // SAFETY: live host resources.
         rec(p).record(|l| unsafe { l.CopyResource(d, s) });
         return;
     }
     let copies = buffer_copies(dr, 0, sr, 0, dr.desc.Width);
     rec(p).record(|l| {
-        for &(d, d_at, s, s_at, n) in &copies {
+        for (d, d_at, s, s_at, n) in &copies {
             // SAFETY: live host buffers.
-            unsafe { l.CopyBufferRegion(d, d_at, s, s_at, n) };
+            unsafe { l.CopyBufferRegion(d, *d_at, s, *s_at, *n) };
         }
     });
 }
@@ -547,9 +549,9 @@ unsafe extern "system" fn resolve_query_data<T: List>(
         });
         return;
     }
-    let Some(&(d, d_at, _)) = pieces.first() else { return };
+    let Some((d, d_at, _)) = pieces.into_iter().next() else { return };
     // SAFETY: a live host query heap and buffer.
-    rec(p).record(|l| unsafe { l.ResolveQueryData(h, host, first, count, d, d_at) });
+    rec(p).record(|l| unsafe { l.ResolveQueryData(h, host, first, count, &d, d_at) });
 }
 
 /// `SetPredication(buffer, offset, op)`: draws and dispatches skip while the 64-bit value there is
@@ -560,8 +562,8 @@ unsafe extern "system" fn set_predication(p: *mut Com<GraphicsList>, buffer: *mu
         return;
     }
     let Some(res) = resource(buffer) else { return };
-    let Some(&(b, at, _)) = res.pieces(offset, 8).first() else { return };
-    rec(p).set_predication(Some((b.clone(), at, D3D12_PREDICATION_OP(op))));
+    let Some((b, at, _)) = res.pieces(offset, 8).into_iter().next() else { return };
+    rec(p).set_predication(Some((b, at, D3D12_PREDICATION_OP(op))));
 }
 
 /// `SetPerfectOcclusionQueriesX(enable)`: the host's occlusion counts are always exact.
@@ -573,7 +575,7 @@ type Pieces = Vec<(ID3D12Resource, u64, u64)>;
 /// The host buffers under `len` bytes at title GPU address `address`, for the GPU to read or with
 /// `write` to write: the pieces of the title's buffer there (one per run of a buffer mapped out of
 /// order), else the title memory there seen as a heap, which the list's allocator keeps open.
-fn host_spans(rec: &Recorder, address: u64, len: u64, write: bool) -> Result<(Pieces, Option<Arc<Chunk>>), String> {
+pub(super) fn host_spans(rec: &Recorder, address: u64, len: u64, write: bool) -> Result<(Pieces, Option<Arc<Chunk>>), String> {
     let _scope = owner_scope(Owner::GpuObjects);
     if let Some(r) = buffer_at(address) {
         let res = &r.inner;
@@ -581,7 +583,7 @@ fn host_spans(rec: &Recorder, address: u64, len: u64, write: bool) -> Result<(Pi
         if at + len > res.desc.Width {
             return Err(format!("{len:#x} bytes at {address:#x} run past the buffer there"));
         }
-        let pieces: Pieces = res.pieces(at, len).into_iter().map(|(h, o, n)| (h.clone(), o, n)).collect();
+        let pieces: Pieces = res.pieces(at, len);
         for (host, ..) in &pieces {
             let mut heap = D3D12_HEAP_PROPERTIES::default();
             // SAFETY: a live host resource and an out struct.
@@ -918,7 +920,7 @@ unsafe extern "system" fn resolve_subresource(
 
 /// `DiscardResource(resource, region)`: the region's layout is the PC's.
 unsafe extern "system" fn discard_resource(p: *mut Com<GraphicsList>, res: *mut c_void, region: *const D3D12_DISCARD_REGION) {
-    let Some(r) = resource(res) else { return };
+    let Some(r) = resource(res).filter(|r| r.whole()) else { return };
     // SAFETY: a live host resource and the title's region, or null.
     rec(p).record(|l| unsafe { l.DiscardResource(&r.host, (!region.is_null()).then_some(region)) });
 }
