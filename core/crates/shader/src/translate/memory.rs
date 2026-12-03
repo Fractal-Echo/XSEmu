@@ -88,8 +88,8 @@ enum Atomic {
     /// `fmin` or `fmax` of fp32 values, as integer atomics: a non-negative value orders as a signed integer and a
     /// negative one as an unsigned integer in reverse, so a value of each sign takes one integer minimum or maximum
     /// (-0 below +0). A NaN value leaves memory as it is. A NaN already in memory
-    /// is replaced by a compare-swap from the value the atomic returned; when another lane changed it first, the integer
-    /// atomic runs again.
+    /// that the integer atomic kept is replaced by a compare-swap from the value it returned; when another lane changed it
+    /// first, the integer atomic runs again and its value before is the one returned.
     Float {
         max: bool,
     },
@@ -728,7 +728,11 @@ fn vector(
                         let old = both(cx, t);
                         let old_magnitude = cx.b.bin(BinOp::And, old, k);
                         let old_nan = cx.b.cmp(Pred::IUgt, old_magnitude, inf);
+                        let kept_signed = cx.b.cmp(if max { Pred::ISge } else { Pred::ISle }, old, signed);
+                        let kept_unsigned = cx.b.cmp(if max { Pred::IUle } else { Pred::IUge }, old, src);
+                        let kept = cx.b.select(unsigned, kept_unsigned, kept_signed);
                         let repair = cx.b.bin(BinOp::And, old_nan, not_nan);
+                        let repair = cx.b.bin(BinOp::And, repair, kept);
                         let swapped = cx.guarded(repair, |cx| {
                             let params = [&[cx.t.handle][..], &[cx.t.i32; 5]].concat();
                             Some(cx.op_call(
@@ -743,8 +747,8 @@ fn vector(
                         let swapped = swapped.expect("a compare-swap gives the value before it");
                         let lost = cx.b.cmp(Pred::INe, swapped, old);
                         let retry = cx.b.bin(BinOp::And, repair, lost);
-                        both(cx, retry);
-                        old
+                        let before = both(cx, retry);
+                        cx.b.select(retry, before, old)
                     }
                     (Atomic::CmpSwap, cmp) => {
                         let cmp = cmp.expect("a compare-swap reads its compare value");
