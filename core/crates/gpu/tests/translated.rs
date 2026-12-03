@@ -56,9 +56,10 @@ fn first_difference(warp: &Warp, case: &Case) -> String {
         None => "the whole program differs, no prefix does".into(),
         Some((end, text)) => {
             let before = if lo > 0 { cuts[lo - 1].1.as_str() } else { "the start" };
-            let detail = case.prefix(*end).translate().map_err(|e| e.to_string()).and_then(|t| {
-                let got = run(warp, &t.container, case)?;
-                Ok(case.prefix(*end).check(&got.dump, &got.ranges, &got.targets).err().unwrap_or_default())
+            let prefix = case.prefix(*end);
+            let detail = prefix.translate().map_err(|e| e.to_string()).and_then(|t| {
+                let got = run(warp, &t.container, &prefix)?;
+                Ok(prefix.check(&got.dump, &got.ranges, &got.targets).err().unwrap_or_default())
             });
             format!("first differs after `{text}` (dword {end}; before it `{before}`): {}", detail.unwrap_or_else(|e| e))
         }
