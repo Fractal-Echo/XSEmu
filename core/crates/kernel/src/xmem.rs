@@ -287,8 +287,7 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
                 return fail(ERROR_INVALID_PARAMETER, 0);
             }
             let (host, cache) = mapping(protect);
-            let budget = TITLE_MEMORY.saturating_sub(GIVEN.load(Ordering::Relaxed) + title_used());
-            return match physical::commit(start, stop - start, host, cache, budget) {
+            return match physical::commit(start, stop - start, host, cache) {
                 Ok(()) => {
                     PEAK.fetch_max(title_used(), Ordering::Relaxed);
                     start
