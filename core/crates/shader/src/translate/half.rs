@@ -37,7 +37,6 @@ pub(super) fn takes(op: Op) -> bool {
             | VMadI16
             | VMadU32U16
             | VMadI32I16
-            | VSadU16
     )
 }
 
@@ -107,22 +106,14 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
             let p = bin(cx, BinOp::Mul, a, b);
             bin(cx, BinOp::Add, p, c)
         }
-        Op::VMadU32U16 | Op::VMadI32I16 | Op::VSadU16 => {
+        Op::VMadU32U16 | Op::VMadI32I16 => {
             if v.opsel & 8 != 0 {
                 return Err(Refusal::Form(op, "the high half of a 32-bit result"));
             }
             let (a, b) = (s(cx, 0)?, s(cx, 1)?);
             let c = super::vector::int(cx, v, 2)?;
-            let r = if op == Op::VSadU16 {
-                let d = bin(cx, BinOp::Sub, a, b);
-                let zero = cx.i32(0);
-                let neg = bin(cx, BinOp::Sub, zero, d);
-                let below = cx.b.cmp(Pred::ISlt, d, zero);
-                cx.b.select(below, neg, d)
-            } else {
-                bin(cx, BinOp::Mul, a, b)
-            };
-            let r = bin(cx, BinOp::Add, r, c);
+            let p = bin(cx, BinOp::Mul, a, b);
+            let r = bin(cx, BinOp::Add, p, c);
             cx.vdst(v.vdst, r);
             return Ok(());
         }

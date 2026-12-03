@@ -1664,7 +1664,7 @@ impl State {
         Ok(if signed { i64::from(x as u16 as i16) } else { i64::from(x as u16) })
     }
 
-    /// A 16-bit integer operation's result: its 16 bits, or the 32 of `v_mad_u32_u16`, `v_mad_i32_i16` and `v_sad_u16`.
+    /// A 16-bit integer operation's result: its 16 bits, or the 32 of `v_mad_u32_u16` and `v_mad_i32_i16`.
     fn int16(&self, name: &str, v: &Valu, l: usize) -> Result<u32, String> {
         let signed = name.contains("i16");
         let h = |i: usize| self.half16(v, i, l, signed);
@@ -1688,7 +1688,6 @@ impl State {
             "med3_u16" | "med3_i16" => sorted()?[1],
             "mad_u16" | "mad_i16" => h(0)? * h(1)? + h(2)?,
             "mad_u32_u16" | "mad_i32_i16" => h(0)? * h(1)? + i64::from(self.u(v, 2, l)?),
-            "sad_u16" => (h(0)? - h(1)?).abs() + i64::from(self.u(v, 2, l)?),
             _ => return err(missing(name)),
         };
         Ok(r as u32)
@@ -1845,6 +1844,12 @@ impl State {
                 a.min(b).max(a.max(b).min(c)) as u32
             }
             "v_sad_u32" => u(0)?.abs_diff(u(1)?).wrapping_add(u(2)?),
+            "v_sad_u8" | "v_sad_hi_u8" | "v_sad_u16" => {
+                let (a, b, width) = (u(0)?, u(1)?, if name == "v_sad_u16" { 16 } else { 8 });
+                let part = |x: u32, k: u32| (x >> (width * k)) & ((1 << width) - 1);
+                let sum: u32 = (0..32 / width).map(|k| part(a, k).abs_diff(part(b, k))).sum();
+                (if name == "v_sad_hi_u8" { sum << 16 } else { sum }).wrapping_add(u(2)?)
+            }
             "v_cndmask_b32" => {
                 if lane_bit(v.src[2])? {
                     u(1)?
@@ -1938,7 +1943,6 @@ fn integer16(name: &str) -> bool {
         "mad_i16",
         "mad_u32_u16",
         "mad_i32_i16",
-        "sad_u16",
     ];
     compare || name.strip_prefix("v_").is_some_and(|n| ops.contains(&n))
 }

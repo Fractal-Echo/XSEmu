@@ -1452,7 +1452,7 @@ fn lds_cases() -> Vec<Case> {
 }
 
 /// The 16-bit integer operations on hashed lanes, with `opsel` picking each source's half and the destination's, which
-/// keeps its other half; the adds and subtractions with `clamp` too, inline and literal constants, and the 16-bit
+/// keeps its other half; the adds and subtractions with `clamp` too, inline and literal constants, the SADs, and the 16-bit
 /// compares into SGPRs (read back per lane), VCC and EXEC.
 fn int16_cases() -> Vec<Case> {
     use Operand::*;
@@ -1463,7 +1463,7 @@ fn int16_cases() -> Vec<Case> {
     a.v("v_mul_lo_u32", 3, &[v(0), Literal(0xC2B2_AE35)]);
     a.v("v_and_b32", 4, &[Int(3), v(0)]);
     let (x, y, z) = (v(1), v(2), v(3));
-    let ops: [(&str, &[Operand], u8, bool); 27] = [
+    let ops: [(&str, &[Operand], u8, bool); 28] = [
         ("v_add_nc_u16", &[x, y], 0, false),
         ("v_add_nc_u16", &[x, y], 0, true),
         ("v_add_nc_i16", &[x, y], 0b1011, true),
@@ -1489,8 +1489,9 @@ fn int16_cases() -> Vec<Case> {
         ("v_mad_i16", &[x, y, Literal(0xFFFF_8001)], 0, false),
         ("v_mad_u32_u16", &[x, y, z], 0b0011, false),
         ("v_mad_i32_i16", &[x, y, z], 0b0001, false),
-        ("v_sad_u16", &[x, y, z], 0b0010, false),
-        ("v_sad_u16", &[x, Int(5), Int(-1)], 0b0001, false),
+        ("v_sad_u16", &[x, y, z], 0, false),
+        ("v_sad_u8", &[x, Int(5), Int(-1)], 0, false),
+        ("v_sad_hi_u8", &[x, y, z], 0, false),
     ];
     let first = 10u8;
     for d in first..first + ops.len() as u8 + 1 {

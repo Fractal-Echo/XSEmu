@@ -107,7 +107,7 @@ fn plain(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
         return Err(Refusal::Form(op, "16-bit halves"));
     }
     let half = name.contains("f16") || name.contains("16_") || name.ends_with("16") || name.starts_with("v_pk_");
-    if half && !compare16 && !matches!(name, "v_cvt_f32_f16" | "v_cvt_f16_f32" | "v_cvt_pkrtz_f16_f32") {
+    if half && !compare16 && !matches!(name, "v_cvt_f32_f16" | "v_cvt_f16_f32" | "v_cvt_pkrtz_f16_f32" | "v_sad_u16") {
         return Err(Refusal::Op(op));
     }
     if let Some(rest) = name.strip_prefix("v_cmpx_").or_else(|| name.strip_prefix("v_cmp_")) {
@@ -919,6 +919,27 @@ fn integer(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<bool> {
                     cx.b.bin(BinOp::Add, t, c)
                 }
             }
+        }
+        "v_sad_u8" | "v_sad_hi_u8" | "v_sad_u16" => {
+            let (a, b, c) = three(cx)?;
+            let width = if name == "v_sad_u16" { 16 } else { 8 };
+            let mut sum = cx.i32(0);
+            for k in 0..32 / width {
+                let (shift, mask) = (cx.i32(i64::from(width * k)), cx.i32((1 << width) - 1));
+                let x = cx.b.bin(BinOp::LShr, a, shift);
+                let x = cx.b.bin(BinOp::And, x, mask);
+                let y = cx.b.bin(BinOp::LShr, b, shift);
+                let y = cx.b.bin(BinOp::And, y, mask);
+                let hi = binary_i(cx, 39, x, y);
+                let lo = binary_i(cx, 40, x, y);
+                let d = cx.b.bin(BinOp::Sub, hi, lo);
+                sum = cx.b.bin(BinOp::Add, sum, d);
+            }
+            if name == "v_sad_hi_u8" {
+                let k = cx.i32(16);
+                sum = cx.b.bin(BinOp::Shl, sum, k);
+            }
+            cx.b.bin(BinOp::Add, sum, c)
         }
         "v_sad_u32" => {
             let (a, b, c) = three(cx)?;

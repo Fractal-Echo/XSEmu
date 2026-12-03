@@ -187,13 +187,17 @@ fn the_reference_takes_16_bit_halves_and_keeps_the_other_half() {
         assert_eq!(d[3], z & 0xFFFF_0000 | (hi(x) as i32 - lo(y) as i32).max(0) as u32, "an unsigned subtraction clamped at 0");
         assert_eq!(d[8], z & 0xFFFF_0000 | hi(x) >> 3, "a shift of the high half by 19 & 15");
         assert_eq!(d[23], (hi(x) * hi(y)).wrapping_add(z), "v_mad_u32_u16 writes 32 bits");
-        assert_eq!(d[26], (hi(x) as i32 - 5).unsigned_abs().wrapping_add(u32::MAX), "v_sad_u16 with inline constants");
+        assert_eq!(d[25], (hi(x).abs_diff(hi(y)) + lo(x).abs_diff(lo(y))).wrapping_add(z), "v_sad_u16 sums both halves");
+        let byte = |w: u32, k: u32| (w >> (8 * k)) & 0xFF;
+        let sad8 = |a: u32, b: u32| (0..4).map(|k| byte(a, k).abs_diff(byte(b, k))).sum::<u32>();
+        assert_eq!(d[26], sad8(x, 5).wrapping_add(u32::MAX), "v_sad_u8 with inline constants");
+        assert_eq!(d[27], (sad8(x, y) << 16).wrapping_add(z), "v_sad_hi_u8");
         assert_eq!(d[14], z & 0xFFFF_0000 | lo(x).min(hi(0xC000_0000)), "an integer operation reads an inline float as its fp32 bits");
-        let (cmp_vcc, kept) = (d[28], d[27]);
+        let (cmp_vcc, kept) = (d[29], d[28]);
         assert_eq!(cmp_vcc, if t & 3 == 1 { 9 } else { 0 }, "v_cmp_eq_u16 into VCC");
         assert_eq!(kept, if t & 3 != 2 { 7 } else { z }, "v_cmpx_ne_u16 into EXEC");
-        assert_eq!(d[29], u32::from(s16(hi(x)) < s16(hi(y))), "v_cmp_lt_i16 of the high halves into an SGPR pair");
-        assert_eq!(d[30], u32::from(lo(x) >= 0x7000), "v_cmp_ge_u16 against a literal");
+        assert_eq!(d[30], u32::from(s16(hi(x)) < s16(hi(y))), "v_cmp_lt_i16 of the high halves into an SGPR pair");
+        assert_eq!(d[31], u32::from(lo(x) >= 0x7000), "v_cmp_ge_u16 against a literal");
     }
 }
 
