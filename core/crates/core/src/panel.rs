@@ -11,12 +11,12 @@ const LIST: usize = 12;
 
 pub fn sections() -> Vec<Section> {
     let _scope = xsemu_telemetry::alloc::owner_scope(xsemu_telemetry::Owner::Overlay);
-    let mut all = vec![traps(), gpu_failures(), pipelines(), storage(), audio(), write_tracking(), page_remaps(), sources()];
-    all.extend(xsemu_input::script::status().map(|s| scripted_input(&s)));
+    let mut all: Vec<Section> = xsemu_input::script::status().map(|s| scripted_input(&s)).into_iter().collect();
+    all.extend([traps(), gpu_failures(), pipelines(), storage(), audio(), write_tracking(), page_remaps(), sources()]);
     all
 }
 
-/// The input script, while one plays and after.
+/// The input script, while one plays and after: first, so a grab of a scripted run shows it.
 fn scripted_input(s: &xsemu_input::script::Status) -> Section {
     let state = if s.done { "finished" } else { "playing" };
     let mut rows = vec![
