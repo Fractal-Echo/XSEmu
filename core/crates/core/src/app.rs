@@ -285,14 +285,12 @@ fn main_loop(
                 refresh_hz: presenter.refresh_hz(),
                 vsync,
                 tearing: presenter.tearing(),
+                title: match &work {
+                    Work::Title(t) => crate::panel::sections(&t.name),
+                    Work::Harness { .. } => Vec::new(),
+                },
                 notes: match &work {
-                    Work::Title(t) => {
-                        let mut notes =
-                            vec![format!("title: {}", t.name), format!("adapter: {}", gpu.info.name), xsemu_input::status().into()];
-                        notes.extend(xsemu_storage::status());
-                        notes.extend(xsemu_audio::status());
-                        notes
-                    }
+                    Work::Title(_) => Vec::new(),
                     Work::Harness { workload, gpu: work, .. } => vec![
                         format!("{} title-like threads", workload.threads()),
                         format!("{} MB title RAM, {} MB texture VRAM", workload.ram_bytes() as u64 / MB, work.vram_bytes() / MB),

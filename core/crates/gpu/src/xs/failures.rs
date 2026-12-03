@@ -36,6 +36,19 @@ pub fn failed_in(module: &str, hr: i32, site: &'static str, inputs: impl FnOnce(
     hr
 }
 
+pub fn log_failures() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+/// Every site that failed while logging was on, with its result and count, the most failed first.
+pub fn sites() -> Vec<(&'static str, i32, u64)> {
+    let _scope = owner_scope(Owner::TitleGraphics);
+    let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all: Vec<_> = seen.iter().flatten().map(|(&(site, hr), &n)| (site, hr, n)).collect();
+    all.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(b.0)));
+    all
+}
+
 /// How many times `site` has failed with `hr` while logging was on.
 pub fn count(site: &'static str, hr: i32) -> u64 {
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&(site, hr)).copied()).unwrap_or(0)
@@ -74,6 +87,8 @@ mod tests {
         assert_eq!(failed(1, "test::B", &mut ask), 1);
         assert_eq!(asked, 2, "success never logs; a repeat doesn't");
         assert_eq!((count("test::A", -1), count("test::A", -2), count("test::B", 0)), (2, 1, 0));
+        let ours: Vec<_> = sites().into_iter().filter(|s| s.0.starts_with("test::")).collect();
+        assert_eq!(ours, [("test::A", -1, 2), ("test::A", -2, 1)], "the most failed first");
         assert!([1, 10, 100, 1000].into_iter().all(power_of_ten));
         assert!(![0, 2, 11, 20, 110].into_iter().any(power_of_ten));
     }

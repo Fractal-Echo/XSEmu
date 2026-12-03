@@ -11,7 +11,7 @@
 //! and stepped over too.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use crate::modules::{Source, source};
 
@@ -202,6 +202,8 @@ pub fn failure(name: &str) -> Option<Failure> {
 
 /// Every call logged so far, in the order each was first made, with its count.
 static LOGGED: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+/// Where in [`LOGGED`] the latest call is, plus one; 0 before any.
+static LAST: AtomicUsize = AtomicUsize::new(0);
 
 /// Counts a call to `name` that returned `failure`, logging its first call and each power of ten.
 pub fn record(name: &str, failure: Failure) {
@@ -212,16 +214,18 @@ pub fn record(name: &str, failure: Failure) {
 fn count(name: &str, first: impl FnOnce() -> String) {
     let n = {
         let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
-        match logged.iter_mut().find(|(n, _)| n == name) {
-            Some((_, count)) => {
-                *count += 1;
-                *count
+        let at = match logged.iter().position(|(n, _)| n == name) {
+            Some(at) => {
+                logged[at].1 += 1;
+                at
             }
             None => {
                 logged.push((name.to_owned(), 1));
-                1
+                logged.len() - 1
             }
-        }
+        };
+        LAST.store(at + 1, Ordering::Relaxed);
+        logged[at].1
     };
     if n == 1 {
         eprintln!("xsemu-core: trap log: {}", first());
@@ -240,6 +244,12 @@ fn is_power_of_ten(mut n: u64) -> bool {
 /// The calls logged so far, in first-call order, with their counts.
 pub fn logged() -> Vec<(String, u64)> {
     LOGGED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The call logged latest, with its count.
+pub fn last() -> Option<(String, u64)> {
+    let at = LAST.load(Ordering::Relaxed).checked_sub(1)?;
+    LOGGED.lock().unwrap_or_else(|e| e.into_inner()).get(at).cloned()
 }
 
 #[cfg(windows)]
@@ -341,6 +351,7 @@ mod tests {
         record("test-a.dll!One", Failure::Zero);
         record("test-b.dll!Two", Failure::Zero);
         record("test-a.dll!One", Failure::Zero);
+        assert_eq!(last(), Some(("test-a.dll!One".to_owned(), 2)), "the latest call, not the latest new one");
         let logged: Vec<_> = logged().into_iter().filter(|(n, _)| n.starts_with("test-")).collect();
         assert_eq!(logged, [("test-a.dll!One".to_owned(), 2), ("test-b.dll!Two".to_owned(), 1)]);
         assert!(is_power_of_ten(1) && is_power_of_ten(10) && is_power_of_ten(1000));
