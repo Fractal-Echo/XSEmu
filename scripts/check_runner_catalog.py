@@ -9,6 +9,7 @@ schema cannot say:
   * replacedBy and carrySettings' fromRunner name a runner in the list,
   * a release runner that is not replaced names a repo: otherwise nothing (the launcher's update
     check, scripts/pin_runners.py) can look for a newer release of it,
+  * a mirror is not the runner's own repository, and no mirror is listed twice,
   * the file is exactly what runner_catalog.dumps writes for it, so every change is the lines it
     changes and nothing else.
 
@@ -66,6 +67,18 @@ def problems(path: Path, validator) -> list[str]:
             source = carry.get("fromRunner") if isinstance(carry, dict) else None
             if source is not None and source not in ids:
                 out.append(f"{runner_id}: carrySettings' fromRunner names {source!r}, which is not in the list")
+        # a wrong type is the schema's finding; here it only must not stop the other checks
+        as_text = lambda value: value if isinstance(value, str) else ""  # noqa: E731
+        homes = [(as_text(runner.get("forge")).rstrip("/").lower(), as_text(runner.get("repo")).lower())]
+        mirrors = runner.get("mirrors")
+        for mirror in mirrors if isinstance(mirrors, list) else []:
+            if not isinstance(mirror, dict) or not as_text(mirror.get("repo")):
+                continue
+            home = (as_text(mirror.get("forge")).rstrip("/").lower(), mirror["repo"].lower())
+            if home in homes:
+                where = f"{mirror.get('forge') or 'GitHub'} {mirror['repo']}"
+                out.append(f"{runner_id}: the mirror {where} is " + ("the runner's own repository" if home == homes[0] else "listed twice"))
+            homes.append(home)
         if runner.get("install") == "release" and not runner.get("repo") and not replaced_by:
             out.append(f"{runner_id}: a release runner that is not replaced must name a repo, "
                        "or nothing can look for a newer release")

@@ -16,7 +16,9 @@
 XSEmu Launcher is the desktop app. Add your game folders, browse your library, and pick which
 runner plays each game. The launcher installs community runners on request, each pinned to a
 release or commit and checked against its SHA-256, shows which ones offer a shader pre-cache, moves
-saves between them, and updates itself.
+saves between them, and updates itself. When a runner's GitHub or Codeberg home is down, blocked or
+gone, the launcher fetches it from that project's mirror on [gtahub.st](https://gtahub.st) instead,
+held to the same SHA-256 or commit.
 
 ![XSEmu Launcher Library page with the Jump back in banner and the game grid](assets/readme/launcher-library.png)
 
@@ -83,7 +85,7 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 ## Upstream and licence
 
 XSEmu is licensed under [GPL-3.0-or-later](LICENSE). It started from
-[XCL](https://github.com/ivall/xcl) and later carried an import of VIctory-NVIDIA; both are gone from
+[XCL](https://github.com/xcl-dev/xcl) and later carried an import of VIctory-NVIDIA; both are gone from
 the tree now, and [UPSTREAM.md](UPSTREAM.md) says where they live in the history. Third-party sources
 and the runners the launcher fetches are listed with their licences in
 [THIRD_PARTY.md](THIRD_PARTY.md). Code ported from another project carries a provenance note in the

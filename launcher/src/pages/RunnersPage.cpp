@@ -201,12 +201,20 @@ public:
             caption->setFixedWidth(72);
             fg->addWidget(caption, r, 0, Qt::AlignTop);
             fg->addWidget(value, r, 1);
+            return caption;
         };
         // filled by refresh(): the pin, and the newest release when the check knows one
         m_repo = new Label({}, Label::Style::Mono, Theme::Role::Text2);
         m_repo->setObjectName(QStringLiteral("runnerSource-") + spec.id);
         m_repo->setWordWrap(true);
         fact(QStringLiteral("Source"), m_repo);
+        // filled by refresh(): the mirror the installed copy came from, when its own forge did not serve it
+        m_mirror = new Label({}, Label::Style::Mono, Theme::Role::Text2);
+        m_mirror->setObjectName(QStringLiteral("runnerMirror-") + spec.id);
+        m_mirror->setWordWrap(true);
+        m_mirrorCaption = fact(QStringLiteral("Mirror"), m_mirror);
+        m_mirror->hide();
+        m_mirrorCaption->hide();
         if (!spec.shipsWithLauncher()) {
             auto* made = new Label(RunnerUi::provenance(spec), Label::Style::Small, Theme::Role::Text2);
             made->setWordWrap(true);
@@ -422,6 +430,12 @@ public:
         const bool newerRelease = known.kind == RunnerUpdate::Kind::Release && !m_spec.custom && !known.tag.isEmpty()
                                   && RunnerUpdate::isNewerTag(known.tag, m_spec.pinnedVersion());
         m_repo->setText(RunnerUi::repoLine(m_spec, newerRelease ? known.tag : QString()));
+        const bool fromMirror = !st.installedVersion.isEmpty() && !st.installedFrom.isEmpty()
+                                && st.installedFrom.compare(m_spec.sourceLabel(), Qt::CaseInsensitive) != 0;
+        m_mirror->setText(fromMirror ? QStringLiteral("%1 \u00B7 installed from this mirror").arg(st.installedFrom) : QString());
+        m_mirror->setToolTip(fromMirror ? QStringLiteral("%1 did not serve this copy, so it came from a mirror of the same repository.").arg(m_spec.sourceLabel()) : QString());
+        m_mirror->setVisible(fromMirror);
+        m_mirrorCaption->setVisible(fromMirror);
         RunnerUi::updateStatusBadge(m_status, st);
         const bool update = st.state == S::UpdateAvailable;
         m_verify->setVisible(update);
@@ -554,6 +568,8 @@ private:
     Badge* m_default;
     Label* m_detail;
     Label* m_repo = nullptr;
+    Label* m_mirror = nullptr;
+    Label* m_mirrorCaption = nullptr;
     Label* m_summary = nullptr;
     Button* m_editSummary = nullptr;
     Button* m_makeDefault;
@@ -642,8 +658,10 @@ RunnersPage::RunnersPage(Services& services, QWidget* parent)
             line = QStringLiteral("Runner list built into this launcher");
         else if (state.source == RunnerCatalog::Source::Cache)
             line = QStringLiteral("Runner list saved %1").arg(Format::ago(state.at.toLocalTime()).toLower());
-        else
+        else if (state.from.isEmpty())
             line = QStringLiteral("Runner list fetched %1").arg(Format::ago(state.at.toLocalTime()).toLower());
+        else
+            line = QStringLiteral("Runner list fetched %1 from %2").arg(Format::ago(state.at.toLocalTime()).toLower(), state.from);
         if (!fetch.fetching() && !fetch.error().isEmpty() && !fetch.rejected())
             line += QStringLiteral(" \u00B7 couldn't refresh");
         catalogLine->setText(line);

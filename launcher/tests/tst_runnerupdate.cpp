@@ -265,6 +265,10 @@ private slots:
     void aReleaseNamedForItsVersionAndCommitIsFollowed();
     void aGiteaForgeIsAskedAtItsOwnApi();
     void aGiteaForgeListsVersions();
+    void aRefusingForgeHandsTheCheckToItsMirrors();
+    void aRefusingForgeHandsTheVersionListToItsMirrors();
+    void theCardNamesTheMirrorACopyCameFrom();
+    void aMirrorNeverSetsAPin();
 
 private:
     // A manager with no cached answers, pointed at the local API.
@@ -1473,6 +1477,229 @@ void TestRunnerUpdate::aGiteaForgeListsVersions()
     for (const QString& path : std::as_const(m_github.asked))
         QVERIFY2(path.startsWith(QLatin1String("/api/v1/repos/github/")), qPrintable(path));
     QFile::remove(updates.cachePath());
+}
+
+// A runner's own forge refusing (a DMCA block's 451, a 5xx, a 404) hands the check to its mirrors in
+// order: the first that answers is the answer, and the entry names it. 404 everywhere is "no releases".
+void TestRunnerUpdate::aRefusingForgeHandsTheCheckToItsMirrors()
+{
+    freshManager();
+    RunnerSpec release;
+    release.id = QStringLiteral("mirrored-release");
+    release.forge = m_github.base();
+    release.repo = QStringLiteral("github/owner--blocked");
+    release.install = RunnerSpec::Install::ReleaseAsset;
+    release.releaseTag = QStringLiteral("v1.0.0");
+    release.assetName = QStringLiteral("fork-1.0.0-win64.zip");
+    release.mirrors = {RunnerSpec::Mirror{m_github.base(), QStringLiteral("github/owner--down"), {}},
+                       RunnerSpec::Mirror{m_github.base(), QStringLiteral("github/owner--copy"), {}}};
+    const QString blocked = QStringLiteral("/api/v1/repos/github/owner--blocked/releases/latest");
+    const QString down = QStringLiteral("/api/v1/repos/github/owner--down/releases/latest");
+    const QString copy = QStringLiteral("/api/v1/repos/github/owner--copy/releases/latest");
+    const QString url = m_github.base() + QStringLiteral("/github/owner--copy/releases/download/v1.1.0/fork-1.1.0-win64.zip");
+    m_github.routes.insert(down, {502, "{}"});
+    m_github.routes.insert(copy, {200, QJsonDocument(giteaRelease(QStringLiteral("v1.1.0"), QStringLiteral("fork-1.1.0-win64.zip"), url)).toJson()});
+    RunnerUpdate updates;
+    for (const int status : {451, 503, 404}) {
+        m_github.asked.clear();
+        m_github.routes.insert(blocked, {status, "{}"});
+        QSignalSpy done(&updates, &RunnerUpdate::finished);
+        QVERIFY(updates.check({&release}));
+        QVERIFY(done.wait(15000));
+        QVERIFY2(done.first().at(0).toBool(), qPrintable(done.first().at(1).toString()));
+        QCOMPARE(m_github.asked, (QStringList{blocked, down, copy}));
+        const RunnerUpdate::Entry offered = updates.entry(release.id);
+        QCOMPARE(offered.version(), QStringLiteral("v1.1.0"));
+        QCOMPARE(offered.assetUrl, url);
+        QCOMPARE(offered.from, release.homes().at(2).sourceLabel());
+        QVERIFY(!offered.verified());
+    }
+
+    // the forge answering is the answer: no mirror is asked, and the entry names none
+    m_github.asked.clear();
+    m_github.routes.insert(blocked, {200, QJsonDocument(giteaRelease(QStringLiteral("v1.2.0"), QStringLiteral("fork-1.2.0-win64.zip"), url)).toJson()});
+    QSignalSpy answered(&updates, &RunnerUpdate::finished);
+    QVERIFY(updates.check({&release}));
+    QVERIFY(answered.wait(15000));
+    QCOMPARE(m_github.asked, QStringList{blocked});
+    QCOMPARE(updates.entry(release.id).version(), QStringLiteral("v1.2.0"));
+    QVERIFY(updates.entry(release.id).from.isEmpty());
+
+    // every home failing keeps the previous answer and names the first refusal, quietly
+    m_github.routes.insert(blocked, {451, "{}"});
+    m_github.routes.insert(copy, {500, "{}"});
+    QSignalSpy failed(&updates, &RunnerUpdate::finished);
+    QVERIFY(updates.check({&release}));
+    QVERIFY(failed.wait(15000));
+    QVERIFY(!failed.first().at(0).toBool());
+    QCOMPARE(updates.quietError(), QStringLiteral("127.0.0.1 answered 451"));
+    QCOMPARE(updates.entry(release.id).version(), QStringLiteral("v1.2.0"));
+
+    // no releases anywhere is an answer, not a failure
+    m_github.routes.insert(blocked, {404, "{}"});
+    m_github.routes.insert(down, {404, "{}"});
+    m_github.routes.insert(copy, {404, "{}"});
+    QSignalSpy none(&updates, &RunnerUpdate::finished);
+    QVERIFY(updates.check({&release}));
+    QVERIFY(none.wait(15000));
+    QVERIFY(none.first().at(0).toBool());
+    QVERIFY(updates.entry(release.id).version().isEmpty());
+    QFile::remove(updates.cachePath());
+}
+
+void TestRunnerUpdate::aRefusingForgeHandsTheVersionListToItsMirrors()
+{
+    freshManager();
+    RunnerSpec source;
+    source.id = QStringLiteral("mirrored-source");
+    source.forge = m_github.base();
+    source.repo = QStringLiteral("github/owner--blocked");
+    source.install = RunnerSpec::Install::BuildFromSource;
+    source.commit = QString(40, QLatin1Char('a'));
+    source.mirrors = {RunnerSpec::Mirror{m_github.base(), QStringLiteral("github/owner--copy"), {}}};
+    const QString tip = QString(40, QLatin1Char('b'));
+    // the forge lists its tags but refuses its commits: both lists come from the mirror
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--blocked/tags?limit=20"), {200, "[]"});
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--blocked/commits?limit=20&stat=false&verification=false&files=false"), {451, "{}"});
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--copy/tags?limit=20"), {200, "[]"});
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--copy/commits?limit=20&stat=false&verification=false&files=false"),
+                           {200, giteaCommits({tip, source.commit})});
+    RunnerUpdate updates;
+    QVERIFY(updates.fetchVersions(source));
+    QTRY_VERIFY_WITH_TIMEOUT(!updates.versionsFetching(source.id), 15000);
+    QVERIFY2(updates.versionsError(source.id).isEmpty(), qPrintable(updates.versionsError(source.id)));
+    const QList<RunnerUpdate::Entry> commits = updates.versions(source.id);
+    QCOMPARE(commits.size(), 2);
+    QCOMPARE(commits.at(0).commit, tip);
+    QCOMPARE(commits.at(0).from, source.homes().at(1).sourceLabel());
+    QVERIFY(!commits.at(0).verified()); // a mirror could list a commit its source never had
+
+    // no home lists them: the forge's refusal is the reason
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--copy/commits?limit=20&stat=false&verification=false&files=false"), {503, "{}"});
+    QVERIFY(updates.fetchVersions(source));
+    QTRY_VERIFY_WITH_TIMEOUT(!updates.versionsFetching(source.id), 15000);
+    QCOMPARE(updates.versionsError(source.id), QStringLiteral("127.0.0.1 answered 451"));
+    QCOMPARE(updates.versions(source.id).size(), 2); // the previous list is kept
+    QFile::remove(updates.cachePath());
+}
+
+// A mirror serves pins but never sets one: a digest it publishes is its own word, so what it offers is
+// unverified; a copy's newest commit may be older than the pin, so commits come only from the runner's
+// own home; and an answer naming a download that is not https offers nothing.
+void TestRunnerUpdate::aMirrorNeverSetsAPin()
+{
+    freshManager();
+    RunnerSpec release;
+    release.id = QStringLiteral("mirror-pin-release");
+    release.forge = m_github.base();
+    release.repo = QStringLiteral("github/owner--fresh");
+    release.install = RunnerSpec::Install::ReleaseAsset;
+    release.releaseTag = QStringLiteral("v1.0.0");
+    release.assetName = QStringLiteral("fork-1.0.0-win64.zip");
+    release.mirrors = {RunnerSpec::Mirror{m_github.base(), QStringLiteral("github/owner--copy"), {}}};
+    const QString url = m_github.base() + QStringLiteral("/github/owner--copy/releases/download/v1.1.0/fork-1.1.0-win64.zip");
+    QJsonObject signed_ = giteaRelease(QStringLiteral("v1.1.0"), QStringLiteral("fork-1.1.0-win64.zip"), url);
+    QJsonArray assets = signed_.value(QStringLiteral("assets")).toArray();
+    QJsonObject asset = assets.first().toObject();
+    asset.insert(QStringLiteral("digest"), QStringLiteral("sha256:") + QString(64, QLatin1Char('c')));
+    assets.replace(0, asset);
+    signed_.insert(QStringLiteral("assets"), assets);
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--fresh/releases/latest"), {404, "{}"});
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--copy/releases/latest"), {200, QJsonDocument(signed_).toJson()});
+    RunnerUpdate updates;
+    QSignalSpy done(&updates, &RunnerUpdate::finished);
+    QVERIFY(updates.check({&release}));
+    QVERIFY(done.wait(15000));
+    QCOMPARE(updates.entry(release.id).version(), QStringLiteral("v1.1.0"));
+    QVERIFY(updates.entry(release.id).sha256.isEmpty());
+    QVERIFY(!updates.entry(release.id).verified());
+
+    // the version list moves on past a home with no releases yet, and the copy's entries are unverified too
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--fresh/releases?limit=20"), {200, "[]"});
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--copy/releases?limit=20"), {200, QJsonDocument(QJsonArray{signed_}).toJson()});
+    QVERIFY(updates.fetchVersions(release));
+    QTRY_VERIFY_WITH_TIMEOUT(!updates.versionsFetching(release.id), 15000);
+    QVERIFY2(updates.versionsError(release.id).isEmpty(), qPrintable(updates.versionsError(release.id)));
+    QCOMPARE(updates.versions(release.id).size(), 1);
+    QCOMPARE(updates.versions(release.id).first().from, release.homes().at(1).sourceLabel());
+    QVERIFY(!updates.versions(release.id).first().verified());
+    // no home with releases, one failing: an empty list, not the failure
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--copy/releases?limit=20"), {503, "{}"});
+    QVERIFY(updates.fetchVersions(release));
+    QTRY_VERIFY_WITH_TIMEOUT(!updates.versionsFetching(release.id), 15000);
+    QVERIFY2(updates.versionsError(release.id).isEmpty(), qPrintable(updates.versionsError(release.id)));
+    QVERIFY(updates.versions(release.id).isEmpty());
+
+    // a copy with nothing to install does not hide that the forge failed: the check fails quietly
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--fresh/releases/latest"), {503, "{}"});
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--copy/releases/latest"),
+                           {200, QJsonDocument(giteaRelease(QStringLiteral("v1.2.0"), QStringLiteral("notes.txt"), url)).toJson()});
+    QSignalSpy assetless(&updates, &RunnerUpdate::finished);
+    QVERIFY(updates.check({&release}));
+    QVERIFY(assetless.wait(15000));
+    QVERIFY(!assetless.first().at(0).toBool());
+    QCOMPARE(updates.quietError(), QStringLiteral("127.0.0.1 answered 503"));
+    QCOMPARE(updates.entry(release.id).version(), QStringLiteral("v1.1.0")); // the previous answer stays
+
+    // a download that is not https (nor plain http to this PC) is no update
+    asset.insert(QStringLiteral("browser_download_url"), QStringLiteral("http://example.com/fork-1.1.0-win64.zip"));
+    assets.replace(0, asset);
+    signed_.insert(QStringLiteral("assets"), assets);
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--fresh/releases/latest"), {200, QJsonDocument(signed_).toJson()});
+    QSignalSpy plain(&updates, &RunnerUpdate::finished);
+    QVERIFY(updates.check({&release}));
+    QVERIFY(plain.wait(15000));
+    QVERIFY(updates.entry(release.id).version().isEmpty());
+
+    // a source runner whose forge refuses is not asked of its mirror
+    RunnerSpec source = release;
+    source.id = QStringLiteral("mirror-pin-source");
+    source.install = RunnerSpec::Install::BuildFromSource;
+    source.commit = QString(40, QLatin1Char('a'));
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--fresh/commits?limit=1&stat=false&verification=false&files=false"), {451, "{}"});
+    m_github.routes.insert(QStringLiteral("/api/v1/repos/github/owner--copy/commits?limit=1&stat=false&verification=false&files=false"),
+                           {200, giteaCommits({QString(40, QLatin1Char('d'))})});
+    m_github.asked.clear();
+    QSignalSpy commits(&updates, &RunnerUpdate::finished);
+    QVERIFY(updates.check({&source}));
+    QVERIFY(commits.wait(15000));
+    QCOMPARE(m_github.asked, QStringList{QStringLiteral("/api/v1/repos/github/owner--fresh/commits?limit=1&stat=false&verification=false&files=false")});
+    QVERIFY(updates.entry(source.id).version().isEmpty());
+    QFile::remove(updates.cachePath());
+}
+
+void TestRunnerUpdate::theCardNamesTheMirrorACopyCameFrom()
+{
+    freshManager();
+    Services s;
+    s.settings.setFirstLaunchDone(true);
+    const RunnerSpec* spec = Runners::find(installId());
+    installedRecord(*spec, QStringLiteral("v0.2.0"));
+    const auto recordFrom = [this, spec](const QString& source) {
+        QFile f(runnerJson(spec->id));
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QJsonObject record = QJsonDocument::fromJson(f.readAll()).object();
+        f.close();
+        record.insert(QStringLiteral("source"), source);
+        writeFile(runnerJson(spec->id), QJsonDocument(record).toJson());
+    };
+    recordFrom(QStringLiteral("git.gtahub.st/github/owner--kelvaroq"));
+    QCOMPARE(s.runners.status(installId()).installedFrom, QStringLiteral("git.gtahub.st/github/owner--kelvaroq"));
+    MainWindow w(s);
+    w.resize(1280, 800);
+    w.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&w));
+    w.showPage(Page::Runners);
+    QApplication::processEvents();
+    auto* mirror = w.findChild<QLabel*>(QStringLiteral("runnerMirror-") + installId());
+    QVERIFY(mirror);
+    QTRY_VERIFY(mirror->isVisible());
+    QVERIFY2(mirror->text().startsWith(QStringLiteral("git.gtahub.st/github/owner--kelvaroq")), qPrintable(mirror->text()));
+
+    // a copy its own forge served names no mirror
+    recordFrom(spec->sourceLabel());
+    emit s.runners.changed(installId());
+    QTRY_VERIFY(!mirror->isVisible());
 }
 
 QTEST_MAIN(TestRunnerUpdate)

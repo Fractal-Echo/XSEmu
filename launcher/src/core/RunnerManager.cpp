@@ -632,6 +632,7 @@ RunnerManager::Status RunnerManager::status(const QString& id) const
     const QJsonObject rec = installRecord(id);
     if (!rec.isEmpty()) {
         s.installedVersion = rec.value(QLatin1String("version")).toString();
+        s.installedFrom = rec.value(QLatin1String("source")).toString();
         s.executable = QDir(spec->installDir()).filePath(rec.value(QLatin1String("executable")).toString());
         if (QFileInfo(spec->installDir() + QStringLiteral(".old")).isDir())
             s.previousVersion = rec.value(QLatin1String("previousVersion")).toString();
@@ -937,7 +938,7 @@ bool RunnerManager::refreshCatalog(bool thenCheckUpdates)
     if (m_catalog->fetching())
         return false;
     m_checkAfterCatalog = thenCheckUpdates;
-    return m_catalog->fetch(m_settings ? m_settings->runnerCatalogUrl() : RunnerCatalog::defaultUrl());
+    return m_catalog->fetch(m_settings ? m_settings->runnerCatalogUrls() : RunnerCatalog::defaultUrls());
 }
 
 bool RunnerManager::isRunnable(const QString& id) const
@@ -1063,6 +1064,9 @@ RunnerSpec RunnerManager::specForEntry(const RunnerSpec& spec, const RunnerUpdat
     // empty when the release published no digest: the dialog says Unverified and the install unpacks
     // and checks the program before it replaces anything
     chosen.assetSha256 = version.sha256;
+    // with nothing to check a copy against, the release comes only from where it was found
+    if (chosen.assetSha256.isEmpty())
+        chosen.mirrors.clear();
     // the pinned release's per-file hashes belong to that release, not to another one
     chosen.fileSha256.clear();
     return chosen;

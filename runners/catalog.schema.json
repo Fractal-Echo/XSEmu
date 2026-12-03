@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/zortos293/XSEmu/main/runners/catalog.schema.json",
   "title": "XSEmu Launcher runner catalog",
-  "description": "The runners the launcher offers. The launcher reads runners/catalog.json from main at start and on Refresh, keeps the last good copy, and falls back to the copy built into it. An entry that breaks a rule here is skipped by name; a schemaVersion it does not know is not used at all.",
+  "description": "The runners the launcher offers. The launcher reads runners/catalog.json from main at start and on Refresh (from GitHub: raw, else through its API), keeps the last good copy, and falls back to the copy built into it. An entry that breaks a rule here is skipped by name; a schemaVersion it does not know is not used at all.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "runners"],
@@ -42,6 +42,28 @@
           "type": "string",
           "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$",
           "description": "owner/name on the forge. The update check and scripts/pin_runners.py ask it for newer releases or commits."
+        },
+        "mirrors": {
+          "type": "array",
+          "description": "Other homes of the same repository (a copy kept in sync, such as the one on git.gtahub.st), tried in order when the runner's own forge fails: a network error, a timeout, any HTTP error such as 404, 451 or a 5xx. Downloads, clones, the update check and scripts/pin_runners.py all fall back to them, and a download from one is held to the same assetSha256, fileSha256, commit and tree. List only a copy that serves the pin. Launchers older than this field ignore it.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "forge": {
+                "type": "string",
+                "pattern": "^https://[^\\s]+$",
+                "description": "Web root of the Gitea or Forgejo server the copy is on; absent: GitHub."
+              },
+              "repo": {"type": "string", "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$", "description": "owner/name of the copy there."},
+              "assetUrl": {
+                "type": "string",
+                "pattern": "^https://[^\\s]+$",
+                "description": "Where the copy serves the asset when not at its forge's release download URL, {tag} for releaseTag. Alone: a download mirror with no repository."
+              }
+            },
+            "anyOf": [{"required": ["repo"]}, {"required": ["assetUrl"], "not": {"required": ["forge"]}}]
+          }
         },
         "summary": {"type": "string", "minLength": 1},
         "badge": {"type": "string"},

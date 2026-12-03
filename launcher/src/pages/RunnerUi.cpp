@@ -298,23 +298,33 @@ void confirmInstall(QWidget* window, Services& s, const QString& runnerId, std::
     g->setContentsMargins(14, 12, 14, 12);
     g->setHorizontalSpacing(16);
     g->setVerticalSpacing(8);
-    QList<QPair<QString, QString>> rows{{QStringLiteral("Source"), spec->sourceLabel()},
+    const RunnerUpdate::Entry known = s.runners.updates().entry(runnerId);
+    const QString source = upstream && !known.from.isEmpty() ? QStringLiteral("%1 (mirror)").arg(known.from) : spec->sourceLabel();
+    QList<QPair<QString, QString>> rows{{QStringLiteral("Source"), source},
                                         {QStringLiteral("%1 %2").arg(newer ? QStringLiteral("New") : repair ? QStringLiteral("Installed") : QStringLiteral("Pinned"),
                                                                      spec->buildsFromArchive() ? QStringLiteral("source") : build ? QStringLiteral("commit") : QStringLiteral("release")),
                                          target},
                                         {QStringLiteral("Licence"), spec->custom ? QStringLiteral("See the source repository") : spec->licence}};
+    // an unverified update has nothing to check a copy against, so it comes only from where it was found
+    if (!spec->mirrors.isEmpty() && (!upstream || st.updateVerified)) {
+        QStringList mirrors;
+        for (const RunnerSpec& home : spec->homes().mid(1))
+            mirrors << home.sourceLabel();
+        rows.insert(1, qMakePair(QStringLiteral("Mirrors"), mirrors.join(QLatin1Char('\n'))));
+    }
     if (build)
         rows << qMakePair(QStringLiteral("Build time"), QStringLiteral("Not measured yet"));
     else if (upstream || repair)
         rows << qMakePair(QStringLiteral("Integrity"), (upstream ? st.updateVerified : st.repairVerified)
                                                          ? QStringLiteral("Verified \u00B7 the release publishes its SHA-256")
-                                                         : QStringLiteral("Unverified \u00B7 no SHA-256 published"));
+                                                         : upstream && !known.from.isEmpty() ? QStringLiteral("Unverified \u00B7 found on a mirror, which cannot set a pin")
+                                                                                              : QStringLiteral("Unverified \u00B7 no SHA-256 published"));
     else
         rows << qMakePair(QStringLiteral("SHA-256"), spec->assetSha256.left(16) + QStringLiteral("\u2026"));
     rows << qMakePair(QStringLiteral("Installs to"), QDir::toNativeSeparators(spec->dataDir()));
     for (int i = 0; i < rows.size(); ++i) {
         g->addWidget(new Label(rows[i].first, Label::Style::Small, Theme::Role::Text3), i, 0);
-        const bool code = i != 2 && rows[i].first != QLatin1String("Build time") && rows[i].first != QLatin1String("Integrity");
+        const bool code = rows[i].first != QLatin1String("Licence") && rows[i].first != QLatin1String("Build time") && rows[i].first != QLatin1String("Integrity");
         auto* v = new Label(rows[i].second, code ? Label::Style::Mono : Label::Style::Small, Theme::Role::Text);
         v->setTextInteractionFlags(Qt::TextSelectableByMouse);
         g->addWidget(v, i, 1, Qt::AlignRight);
@@ -560,11 +570,12 @@ void confirmVersion(QWidget* window, Services& s, const QString& runnerId, const
     g->setContentsMargins(14, 12, 14, 12);
     g->setHorizontalSpacing(16);
     g->setVerticalSpacing(8);
-    const QList<QPair<QString, QString>> rows{{QStringLiteral("Source"), spec.sourceLabel()},
+    const QList<QPair<QString, QString>> rows{{QStringLiteral("Source"), version.from.isEmpty() ? spec.sourceLabel() : QStringLiteral("%1 (mirror)").arg(version.from)},
                                               {QStringLiteral("Version"), label},
-                                              {QStringLiteral("Integrity"), build ? QStringLiteral("The commit id is its own check")
-                                                                                  : version.verified() ? QStringLiteral("Verified \u00B7 the release publishes its SHA-256")
-                                                                                                       : QStringLiteral("Unverified \u00B7 no SHA-256 published")},
+                                              {QStringLiteral("Integrity"), !version.from.isEmpty() && !version.verified() ? QStringLiteral("Unverified \u00B7 found on a mirror, which cannot set a pin")
+                                                                            : build                                      ? QStringLiteral("The commit id is its own check")
+                                                                            : version.verified()                         ? QStringLiteral("Verified \u00B7 the release publishes its SHA-256")
+                                                                                                                         : QStringLiteral("Unverified \u00B7 no SHA-256 published")},
                                               {QStringLiteral("Installed now"), have.isEmpty() ? QStringLiteral("Nothing yet") : have},
                                               {QStringLiteral("Licence"), spec.custom ? QStringLiteral("See the source repository") : spec.licence},
                                               {QStringLiteral("Installs to"), QDir::toNativeSeparators(spec.dataDir())}};

@@ -14,7 +14,9 @@
 #
 # A pin that also names files inside its asset (fileSha256) moves with them: the script downloads the
 # new asset, checks it against the digest and hashes those files out of it. A forge that refuses one
-# runner (a DMCA block's 451) skips that runner only.
+# runner (a DMCA block's 451) hands the question to the runner's mirrors (its `mirrors`, such as its copy
+# on git.gtahub.st), under the same rules, and skips that runner only when none of them answers. A PR
+# with a pin a mirror answered for is never merged by the job: a person checks it first.
 #
 # After the rewrite catalog.json must be the only file changed, and `pin_runners.py --verify-change`
 # must find nothing changed in it but the values of releaseTag, assetSha256, assetName and the
@@ -165,7 +167,12 @@ jobs:
           print("| Runner | Repository | Was | Now | Asset | SHA-256 |")
           print("| --- | --- | --- | --- | --- | --- |")
           for m in moves:
-              print(f"| `{m['id']}` | {m['repo']} | `{m['from']}` | `{m['to']}` | `{m['asset']}` | `{m['sha256']}` |")
+              repo = m['repo'] + (f" (answered by the mirror {m['via']})" if m.get('via') else "")
+              print(f"| `{m['id']}` | {repo} | `{m['from']}` | `{m['to']}` | `{m['asset']}` | `{m['sha256']}` |")
+          if any(m.get("via") for m in moves):
+              print("\n**A person merges this one**: a pin in it was answered by a mirror because the runner's own "
+                    "repository did not answer, and a mirror's release and digest are its own word. Check the move "
+                    "against the runner's own home before merging.\n")
           print("\nSkipped and left for a person: any runner whose newest release has no digest, renames "
                 "its asset another way, publishes a checksum file that disagrees, carries a tag that is not a plain version, or builds from a Git commit.\n")
           print("**Tested**\n\n- `python3 scripts/check_runner_catalog.py` on the bumped catalog.\n"
@@ -215,6 +222,11 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          # A pin a mirror answered for is that mirror's word, not the project's: a person reads it first.
+          if python3 -c 'import json, sys; sys.exit(0 if any(m.get("via") for m in json.load(open("pin-report.json"))) else 1)'; then
+            echo "left ${{ steps.pr.outputs.url }} open: a pin in it came from a mirror, so a person merges it" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if gh pr merge "${{ steps.pr.outputs.url }}" --squash --delete-branch; then
             echo "merged ${{ steps.pr.outputs.url }}" >> "$GITHUB_STEP_SUMMARY"
           else

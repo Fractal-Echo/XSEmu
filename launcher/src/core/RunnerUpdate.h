@@ -18,6 +18,10 @@ class QNetworkReply;
 // this only reports what upstream has, so a person can choose to update. It can also list the recent
 // versions of a runner for the version picker, fetched when the picker opens.
 //
+// A runner's own forge failing (a network error, a timeout, any HTTP error, an answer that is not a
+// release) hands the question to each of its mirrors in turn (RunnerSpec::homes); an answer from one
+// names it (Entry::from). 404 from every home means no releases, not a failure.
+//
 // Nothing is downloaded or installed here. One pass makes one unauthenticated request per runner and
 // caches the answers in <launcher data>\runner-updates.json with the time of the last clean check, so
 // a start reads them without a request. A 403/429 rate limit or a network failure keeps the previous
@@ -37,6 +41,9 @@ public:
         QString sha256;    // Release: lowercase hex of the asset's published digest; empty: none published (always on Gitea/Forgejo)
         QDateTime publishedAt;
         bool prerelease = false; // a release the forge marks as a pre-release (listed, never offered by the check)
+        // the mirror that answered (RunnerSpec::sourceLabel of that home) when the runner's own forge
+        // did not; empty: its own forge
+        QString from;
 
         // The version a card shows: the tag, or "commit 1a2b3c4". Empty when there is nothing to
         // install (a release without an asset we know how to take, no commits).
@@ -99,10 +106,16 @@ private:
     struct Pending {
         QString id;
         RunnerSpec spec;
+        int home = 0;            // which of spec.homes() is asked
+        bool allNotFound = true; // every home asked so far answered 404: no releases, not a failure
+        QString firstError;      // the first refusal that was not a 404
     };
     enum class ListKind { Releases, Tags, Commits };
     struct ListFetch {
         RunnerSpec spec;
+        int home = 0; // which of spec.homes() is asked; the lists of one answer come from one home
+        QString firstError;
+        bool answeredEmpty = false; // a home listed no releases, so a later failure is not the answer
         int outstanding = 0;
         bool failed = false;
         QString error;
@@ -110,10 +123,13 @@ private:
         QList<Entry> tags;
         QList<Entry> commits;
     };
-    void ask(const RunnerSpec& spec, bool release);
-    void answer(QNetworkReply* reply, const Pending& pending);
+    void ask(const Pending& pending);
+    // Ask the next home that has a repository on a forge; false when none is left.
+    bool askNext(Pending pending);
+    void answer(QNetworkReply* reply, Pending pending);
     void finishPass();
-    void askList(const RunnerSpec& spec, ListKind kind);
+    void askLists(const QString& id);
+    void askList(const RunnerSpec& at, const QString& id, ListKind kind);
     void answerList(QNetworkReply* reply, const QString& id, ListKind kind);
     void finishList(const QString& id);
     void save() const;

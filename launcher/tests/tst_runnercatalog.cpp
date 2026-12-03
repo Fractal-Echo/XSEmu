@@ -117,6 +117,9 @@ private slots:
     void aPinMovedInTheCatalogIsOfferedWithoutALauncherRelease();
     void aFetchedListThatLeavesRunnersOutKeepsThem();
     void aRedirectIsHeldToTheSameRule();
+    void mirrorsAreReadAndABrokenOneLeavesTheEntryOut();
+    void aFailingAddressHandsTheFetchToTheNext();
+    void everyAddressFailingKeepsTheListAndNamesEach();
 
 private:
     QTemporaryDir m_dir;
@@ -315,8 +318,13 @@ void TestRunnerCatalog::aStartUsesTheSavedCopyElseTheBuiltInOne()
 
 void TestRunnerCatalog::onlyHttpsOrThisPcIsFetched()
 {
-    QVERIFY(RunnerCatalog::urlProblem(RunnerCatalog::defaultUrl()).isEmpty());
-    QCOMPARE(RunnerCatalog::defaultUrl().toString(), QStringLiteral("https://raw.githubusercontent.com/zortos293/XSEmu/main/runners/catalog.json"));
+    // main on GitHub, raw first, then through GitHub's API: both are this repository's own main
+    const QList<QUrl> urls = RunnerCatalog::defaultUrls();
+    QCOMPARE(urls.size(), 2);
+    QCOMPARE(urls.at(0).toString(), QStringLiteral("https://raw.githubusercontent.com/zortos293/XSEmu/main/runners/catalog.json"));
+    QCOMPARE(urls.at(1).toString(), QStringLiteral("https://api.github.com/repos/zortos293/XSEmu/contents/runners/catalog.json?ref=main"));
+    for (const QUrl& url : urls)
+        QVERIFY(RunnerCatalog::urlProblem(url).isEmpty());
     QVERIFY(RunnerCatalog::urlProblem(QUrl(QStringLiteral("http://127.0.0.1:8080/c.json"))).isEmpty());
     QVERIFY(RunnerCatalog::urlProblem(QUrl(QStringLiteral("http://localhost/c.json"))).isEmpty());
     QVERIFY(!RunnerCatalog::urlProblem(QUrl(QStringLiteral("http://example.com/c.json"))).isEmpty());
@@ -324,7 +332,7 @@ void TestRunnerCatalog::onlyHttpsOrThisPcIsFetched()
     QVERIFY(!RunnerCatalog::urlProblem(QUrl(QStringLiteral("ftp://example.com/c.json"))).isEmpty());
 
     AppSettings settings(m_dir.filePath(QStringLiteral("refused.ini")));
-    QCOMPARE(settings.runnerCatalogUrl(), RunnerCatalog::defaultUrl());
+    QCOMPARE(settings.runnerCatalogUrls(), RunnerCatalog::defaultUrls());
     settings.setRunnerCatalogUrl(QStringLiteral("http://example.com/c.json"));
     RunnerManager manager;
     manager.setSettings(&settings);
@@ -516,6 +524,162 @@ void TestRunnerCatalog::aRedirectIsHeldToTheSameRule()
     QVERIFY(!manager.spec(QStringLiteral("swapped")));
     m_server.status = 200;
     m_server.headers.clear();
+}
+
+void TestRunnerCatalog::mirrorsAreReadAndABrokenOneLeavesTheEntryOut()
+{
+    const QJsonArray mirrors{QJsonObject{{QStringLiteral("forge"), QStringLiteral("https://git.gtahub.st")}, {QStringLiteral("repo"), QStringLiteral("github/owner--mirrored")}},
+                             QJsonObject{{QStringLiteral("repo"), QStringLiteral("someone/mirrored")}},
+                             QJsonObject{{QStringLiteral("assetUrl"), QStringLiteral("https://files.example.com/{tag}/mirrored.zip")}}};
+    const QJsonObject entry = with(releaseRunner(QStringLiteral("mirrored")), QStringLiteral("mirrors"), mirrors);
+    const auto broken = [](const QString& id, const QJsonObject& mirror) {
+        return with(releaseRunner(id), QStringLiteral("mirrors"), QJsonArray{mirror});
+    };
+    const QList<QPair<QJsonObject, QString>> bad = {
+        {broken(QStringLiteral("http-mirror"), {{QStringLiteral("forge"), QStringLiteral("http://git.example.com")}, {QStringLiteral("repo"), QStringLiteral("a/b")}}), QStringLiteral("mirrors[].forge is not an https URL")},
+        {broken(QStringLiteral("odd-repo"), {{QStringLiteral("repo"), QStringLiteral("not a repo")}}), QStringLiteral("mirrors[].repo is not owner/name")},
+        {broken(QStringLiteral("forge-alone"), {{QStringLiteral("forge"), QStringLiteral("https://git.example.com")}}), QStringLiteral("a mirror needs a repo")},
+        {broken(QStringLiteral("empty-mirror"), {}), QStringLiteral("a mirror needs a repo")},
+        {broken(QStringLiteral("http-asset"), {{QStringLiteral("assetUrl"), QStringLiteral("http://files.example.com/{tag}/a.zip")}}), QStringLiteral("mirrors[].assetUrl is not an https URL")},
+        {with(releaseRunner(QStringLiteral("not-objects")), QStringLiteral("mirrors"), QJsonArray{QStringLiteral("a/b")}), QStringLiteral("mirrors is not a list of objects")},
+    };
+    QJsonArray runners{entry};
+    for (const auto& [e, why] : bad)
+        runners << e;
+    const RunnerCatalog c = RunnerCatalog::parse(document(runners));
+    QVERIFY2(c.usable(), qPrintable(c.error));
+    QCOMPARE(c.runners.size(), 1);
+    QCOMPARE(c.skipped.size(), bad.size());
+    for (int i = 0; i < bad.size(); ++i)
+        QVERIFY2(c.skipped.at(i).contains(bad.at(i).second), qPrintable(c.skipped.at(i)));
+
+    // each home in order, the pins the same in all of them
+    const RunnerSpec& r = c.runners.first();
+    const QList<RunnerSpec> homes = r.homes();
+    QCOMPARE(homes.size(), 4);
+    for (const RunnerSpec& home : homes) {
+        QCOMPARE(home.assetSha256, r.assetSha256);
+        QCOMPARE(home.releaseTag, r.releaseTag);
+        QVERIFY(home.mirrors.isEmpty());
+    }
+    QCOMPARE(r.downloadUrls(), (QStringList{QStringLiteral("https://github.com/owner/mirrored/releases/download/v1.0.0/mirrored.zip"),
+                                            QStringLiteral("https://git.gtahub.st/github/owner--mirrored/releases/download/v1.0.0/mirrored.zip"),
+                                            QStringLiteral("https://github.com/someone/mirrored/releases/download/v1.0.0/mirrored.zip"),
+                                            QStringLiteral("https://files.example.com/v1.0.0/mirrored.zip")}));
+    QCOMPARE(r.labelFor(r.downloadUrls().at(1)), QStringLiteral("git.gtahub.st/github/owner--mirrored"));
+    QCOMPARE(r.labelFor(r.downloadUrls().at(0)), r.sourceLabel());
+    QCOMPARE(r.labelFor(r.downloadUrls().at(3)), QStringLiteral("files.example.com/v1.0.0/mirrored.zip"));
+    // a source build clones its remotes, then each mirror that is not among them already
+    RunnerSpec source = r;
+    source.install = RunnerSpec::Install::BuildFromSource;
+    source.remotes = {QStringLiteral("https://github.com/owner/mirrored.git"), QStringLiteral("https://git.gtahub.st/github/owner--mirrored.git")};
+    QCOMPARE(source.fetchUrls(), (QStringList{QStringLiteral("https://github.com/owner/mirrored.git"), QStringLiteral("https://git.gtahub.st/github/owner--mirrored.git"),
+                                              QStringLiteral("https://github.com/someone/mirrored.git")}));
+    QCOMPARE(source.labelFor(QStringLiteral("https://github.com/someone/mirrored.git")), QStringLiteral("github.com/someone/mirrored"));
+    // a remote of the runner's own is its own home, even when a mirror names the same repository
+    QCOMPARE(source.labelFor(QStringLiteral("https://git.gtahub.st/github/owner--mirrored.git")), source.sourceLabel());
+    // a remote of the runner's own that is under no home is still the runner's own home, not a mirror
+    source.remotes.prepend(QStringLiteral("https://github.com/elsewhere/reupload.git"));
+    QCOMPARE(source.labelFor(QStringLiteral("https://github.com/elsewhere/reupload.git")), source.sourceLabel());
+}
+
+void TestRunnerCatalog::aFailingAddressHandsTheFetchToTheNext()
+{
+    FakeServer primary;
+    FakeServer mirror;
+    QTcpServer closed;
+    QVERIFY(closed.listen(QHostAddress::LocalHost));
+    const QUrl nobody(QStringLiteral("http://127.0.0.1:%1/runners/catalog.json").arg(closed.serverPort()));
+    closed.close();
+    mirror.body = document({releaseRunner(QStringLiteral("from-mirror"))});
+    RunnerCatalogFetch fetch;
+    QSignalSpy done(&fetch, &RunnerCatalogFetch::finished);
+
+    // the primary refusing (a DMCA block's 451, a 5xx, a document it will not use) or not there at all
+    struct Case {
+        int status;
+        QByteArray body;
+    };
+    for (const Case& c : {Case{451, QByteArray()}, Case{503, QByteArray()}, Case{404, QByteArray()}, Case{200, QByteArray("<html>a login page</html>")}}) {
+        primary.status = c.status;
+        primary.body = c.body;
+        const int before = primary.requests;
+        done.clear();
+        QVERIFY(fetch.fetch({primary.url(), mirror.url()}));
+        QVERIFY(done.wait(10000));
+        QVERIFY2(done.first().at(0).toBool(), qPrintable(fetch.error()));
+        QCOMPARE(primary.requests, before + 1);
+        QVERIFY2(fetch.error().isEmpty(), qPrintable(fetch.error()));
+        QVERIFY(!fetch.rejected());
+        QVERIFY(Runners::find(QStringLiteral("from-mirror")));
+        QCOMPARE(Runners::catalogState().source, RunnerCatalog::Source::Fetched);
+        QCOMPARE(Runners::catalogState().from, QStringLiteral("127.0.0.1"));
+        QCOMPARE(readFile(RunnerCatalog::cachePath()), mirror.body);
+    }
+    done.clear();
+    QVERIFY(fetch.fetch({nobody, mirror.url()}));
+    QVERIFY(done.wait(10000));
+    QVERIFY(done.first().at(0).toBool());
+
+    // a primary that answers is the only address asked, and the list says it came from no mirror
+    primary.status = 200;
+    primary.body = document({releaseRunner(QStringLiteral("from-primary"))});
+    const int mirrorAsked = mirror.requests;
+    done.clear();
+    QVERIFY(fetch.fetch({primary.url(), mirror.url()}));
+    QVERIFY(done.wait(10000));
+    QVERIFY(done.first().at(0).toBool());
+    QCOMPARE(mirror.requests, mirrorAsked);
+    QVERIFY(Runners::find(QStringLiteral("from-primary")));
+    QVERIFY(Runners::catalogState().from.isEmpty());
+
+    // an address the launcher never fetches from is passed over too
+    done.clear();
+    QVERIFY(fetch.fetch({QUrl(QStringLiteral("http://example.com/runners/catalog.json")), mirror.url()}));
+    QVERIFY(done.wait(10000));
+    QVERIFY(done.first().at(0).toBool());
+    QVERIFY(Runners::find(QStringLiteral("from-mirror")));
+}
+
+void TestRunnerCatalog::everyAddressFailingKeepsTheListAndNamesEach()
+{
+    FakeServer primary;
+    FakeServer mirror;
+    primary.body = document({releaseRunner(QStringLiteral("kept-list"))});
+    RunnerCatalogFetch fetch;
+    QSignalSpy done(&fetch, &RunnerCatalogFetch::finished);
+    QVERIFY(fetch.fetch({primary.url()}));
+    QVERIFY(done.wait(10000));
+    QVERIFY(Runners::find(QStringLiteral("kept-list")));
+    const QByteArray saved = readFile(RunnerCatalog::cachePath());
+
+    primary.status = 451;
+    mirror.status = 502;
+    done.clear();
+    QVERIFY(fetch.fetch({primary.url(), mirror.url()}));
+    QVERIFY(done.wait(10000));
+    QVERIFY(!done.first().at(0).toBool());
+    QVERIFY2(fetch.error().contains(QStringLiteral("451")) && fetch.error().contains(QStringLiteral("502")), qPrintable(fetch.error()));
+    QVERIFY(!fetch.rejected());
+    QVERIFY(Runners::find(QStringLiteral("kept-list")));
+    QCOMPARE(readFile(RunnerCatalog::cachePath()), saved);
+
+    // a list for a newer launcher at the mirror is a problem with the list itself, said as one
+    mirror.status = 200;
+    mirror.body = document({releaseRunner(QStringLiteral("future"))}, RunnerCatalog::kSchemaVersion + 1);
+    done.clear();
+    QVERIFY(fetch.fetch({primary.url(), mirror.url()}));
+    QVERIFY(done.wait(10000));
+    QVERIFY(!done.first().at(0).toBool());
+    QVERIFY(fetch.rejected());
+    QVERIFY2(fetch.error().contains(QStringLiteral("newer launcher")), qPrintable(fetch.error()));
+    QVERIFY(!Runners::find(QStringLiteral("future")));
+
+    // with no address it may fetch from, nothing starts
+    done.clear();
+    QVERIFY(!fetch.fetch({QUrl(QStringLiteral("http://example.com/c.json"))}));
+    QCOMPARE(done.size(), 1);
+    QVERIFY(!fetch.fetching());
 }
 
 QTEST_GUILESS_MAIN(TestRunnerCatalog)
