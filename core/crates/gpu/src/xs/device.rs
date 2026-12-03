@@ -250,9 +250,9 @@ impl Class for Device {
             ("CreateComputePipelineStateX", super::pipeline::create_compute_x as *const () as usize),
             ("CreatePipelineState", super::pipeline::create_from_stream as *const () as usize),
             ("EnumerateMetaCommands", meta_commands as *const () as usize),
-            ("DeserializeGraphicsPipelineStateX", not_implemented as *const () as usize),
-            ("DeserializeComputePipelineStateX", not_implemented as *const () as usize),
-            ("CreateCounterSetX", not_implemented as *const () as usize),
+            ("DeserializeGraphicsPipelineStateX", super::pipeline::deserialize_graphics_x as *const () as usize),
+            ("DeserializeComputePipelineStateX", super::pipeline::deserialize_compute_x as *const () as usize),
+            ("CreateCounterSetX", create_counter_set as *const () as usize),
             ("EnableManualGraphicsTLBInvalidationX", accepted as *const () as usize),
             ("MakeResident", accepted as *const () as usize),
             ("Evict", accepted as *const () as usize),
@@ -762,15 +762,15 @@ unsafe extern "system" fn unregister_page_pool(p: This, handle: u64) -> Hresult 
     super::failures::failed(hr, "ID3D12Device::UnregisterPagePoolX", || format!("p = {:?}, handle = {:#x}", p, handle))
 }
 
-unsafe extern "system" fn not_implemented(_arg0: This) -> Hresult {
-    #[allow(clippy::redundant_closure_call)]
-    let hr: Hresult = (move || -> Hresult { E_NOTIMPL })();
-    // SAFETY: the title's inputs, read only to describe a failure.
-    super::failures::failed(
-        hr,
-        "ID3D12Device::DeserializeGraphicsPipelineStateX/DeserializeComputePipelineStateX/CreateCounterSetX",
-        || format!("arg0 = {:?}", _arg0),
-    )
+/// `CreateCounterSetX(desc, iid, out)`: the console GPU's performance counters, which the host doesn't have.
+unsafe extern "system" fn create_counter_set(p: *mut Com<Device>, desc: *const c_void, iid: *const Guid, out: *mut *mut c_void) -> Hresult {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    super::failures::failed(E_NOTIMPL, "ID3D12Device::CreateCounterSetX", || {
+        format!("p = {:?}, desc = {:?}, iid = {:?}, out = {:?}", p, desc, super::pipeline::iid_of(iid), out)
+    })
 }
 
 /// `CreateCommittedResource3(heap, flags, desc1, layout, clear, session, castable count,
