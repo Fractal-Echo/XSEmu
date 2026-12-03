@@ -92,7 +92,7 @@ fn read_process() -> ProcessMemory {
     ProcessMemory {
         private_bytes: kb_field(&status, "RssAnon:") + kb_field(&status, "VmSwap:"),
         working_set: kb_field(&status, "VmRSS:"),
-        sections: 0,
+        ..Default::default()
     }
 }
 

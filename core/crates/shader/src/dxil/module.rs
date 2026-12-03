@@ -2,7 +2,7 @@
 //! basic blocks, function attributes and metadata. Only what the emitter produces is modelled; [`super::bitcode`] writes
 //! it.
 
-use std::collections::HashMap;
+use crate::hash::FxMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TypeId(pub(super) u32);
@@ -273,15 +273,15 @@ pub enum Md {
 #[derive(Debug)]
 pub struct Module {
     pub(super) types: Vec<Type>,
-    type_ids: HashMap<Type, TypeId>,
+    type_ids: FxMap<Type, TypeId>,
     pub(super) consts: Vec<Const>,
-    const_ids: HashMap<Const, ConstId>,
+    const_ids: FxMap<Const, ConstId>,
     pub(super) globals: Vec<Global>,
     pub(super) functions: Vec<Function>,
-    function_ids: HashMap<String, FuncId>,
+    function_ids: FxMap<String, FuncId>,
     pub(super) attrs: Vec<Vec<Attr>>,
     pub(super) metadata: Vec<Md>,
-    md_ids: HashMap<Md, MdId>,
+    md_ids: FxMap<Md, MdId>,
     pub(super) named: Vec<(String, Vec<MdId>)>,
 }
 
@@ -298,15 +298,15 @@ impl Module {
     pub fn new() -> Self {
         Module {
             types: Vec::new(),
-            type_ids: HashMap::new(),
+            type_ids: FxMap::default(),
             consts: Vec::new(),
-            const_ids: HashMap::new(),
+            const_ids: FxMap::default(),
             globals: Vec::new(),
             functions: Vec::new(),
-            function_ids: HashMap::new(),
+            function_ids: FxMap::default(),
             attrs: Vec::new(),
             metadata: Vec::new(),
-            md_ids: HashMap::new(),
+            md_ids: FxMap::default(),
             named: Vec::new(),
         }
     }

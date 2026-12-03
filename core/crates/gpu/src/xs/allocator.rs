@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12Fence, ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource,
 };
 use xsemu_telemetry::alloc::owner_scope;
+use xsemu_telemetry::ranges::{Span, span};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 use super::abi::Iface;
@@ -160,6 +161,7 @@ struct Chunk {
     at: *mut u8,
     gpu: u64,
     _charge: Charge,
+    _span: Span,
 }
 
 /// Root constant buffers, handed out in order from chunks that are reused after a reset.
@@ -196,7 +198,7 @@ impl Constants {
                 // SAFETY: a plain query.
                 let gpu = unsafe { buffer.GetGPUVirtualAddress() };
                 let _charge = charge(Owner::TitleGraphics, Domain::Ram, CONSTANTS_CHUNK);
-                self.chunks.push(Chunk { buffer, at: at.cast(), gpu, _charge });
+                self.chunks.push(Chunk { buffer, _span: span(at as u64, CONSTANTS_CHUNK), at: at.cast(), gpu, _charge });
             }
         }
         let c = &self.chunks[self.chunk];

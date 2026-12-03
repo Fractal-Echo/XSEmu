@@ -159,6 +159,8 @@ Every subsystem reports into `core/crates/telemetry`. The contract has four part
 | `telemetry` | RAM | Rings, histories |
 | `core.heap` | RAM | Anything else on the Rust heap |
 | `harness` | RAM and VRAM | The synthetic workload's memory |
+| `host.heaps` | RAM | Measured, never charged: the process heaps outside the Core's ranges, less the Core's own blocks in them (the title's Win32 heap and C runtime, the host DLLs') |
+| `host.driver` | RAM | Measured, never charged: private memory outside the Core's ranges and those heaps, which the GPU driver and the D3D12 runtime allocate on their own, and the host DLLs' writable data |
 
 Title memory is split further by the console's own tags. Every console allocation carries an allocator id (the title's own range, the platform's range with graphics, audio, networking and others, and a middleware range) and an object type. The memory module keeps a sub-ledger of `title.heap` and `title.graphics` by allocator id and type, so the overlay can open "title.graphics" into "graphics: render targets, textures, command buffers".
 
@@ -168,6 +170,7 @@ How charges are made:
 - Explicit allocations (virtual memory, D3D12 heaps and resources, staging rings) call `ledger.charge(owner, bytes)` and keep the returned `Charge`, which gives the bytes back on drop. A charge can't be forgotten or freed twice.
 - The Rust heap goes through `TaggedAlloc`, the global allocator. It charges the owner of the current thread's scope (`owner_scope(Owner::ShaderCache)`), and keeps the owner in a 16-byte header so a free always credits the owner that allocated it, on whatever thread it happens. Default owner `core.heap`. Counters are per-owner relaxed atomics. There is no lock.
 - Every second the sampler reads the process's private bytes and working set (and DXGI's local and non-local usage) and fills the derived rows.
+- The Core's address ranges (xmem's reservations, regions, and the D3D12 buffers it maps and charges) are held as `telemetry::ranges::Span`s. Every 2 s the sampler walks the address space with `VirtualQuery`, counts the private memory in allocations no span meets, and takes the process heaps' committed bytes (`HeapSummary`) among it. That is `host.heaps` and `host.driver`, so the unnamed row is left with the Core's own slack. On one title (December 2026), 836 MB went unnamed: 436 MB of write-combined chunks the driver made as the title created D3D12 objects, 138 MB committed in a 1 GiB reservation made during D3D12 device creation, about 120 MB of other host chunks, and the process heap.
 
 ### 4.2 Threads have names and roles
 
