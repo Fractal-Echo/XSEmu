@@ -148,12 +148,17 @@ impl HostViews {
     }
 
     /// A host null render target view of the description `desc` (the PC's layout), or of a 2D RGBA8 target when the
-    /// title gave none: an unused output slot that discards what's written to it.
+    /// title gave none: an unused output slot that discards what's written to it. A format the host doesn't render to
+    /// is the one its textures are stored in (`dxgi::rendered_as`), as the pipeline's is.
     pub fn null_rtv(&self, device: &ID3D12Device, desc: Option<[u8; 24]>) -> windows::core::Result<D3D12_CPU_DESCRIPTOR_HANDLE> {
         let _scope = owner_scope(Owner::TitleGraphics);
         let mut key = [0u8; 24];
         key[..8].copy_from_slice(&[28u32.to_le_bytes(), 4u32.to_le_bytes()].concat());
-        let key = desc.unwrap_or(key);
+        let mut key = desc.unwrap_or(key);
+        let format = u32::from_le_bytes(key[..4].try_into().expect("4 bytes"));
+        if let Some(host) = crate::formats::dxgi::rendered_as(format) {
+            key[..4].copy_from_slice(&host.to_le_bytes());
+        }
         let mut nulls = self.null_rtvs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, h)) = nulls.iter().find(|(k, _)| *k == key) {
             return Ok(*h);

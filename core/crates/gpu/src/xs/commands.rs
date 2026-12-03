@@ -239,9 +239,12 @@ fn unknown_view(what: &str, handle: u64, kind: u32) {
 
 unsafe extern "system" fn clear_rtv(p: *mut Com<GraphicsList>, handle: u64, color: *const [f32; 4], count: u32, list: *const RECT) {
     // SAFETY: a render target view descriptor in title memory.
-    let Some((_r, h)) = (unsafe { host_view(handle, RTV) }) else { return unknown_view("ClearRenderTargetView", handle, RTV) };
+    let Some((r, h)) = (unsafe { host_view(handle, RTV) }) else { return unknown_view("ClearRenderTargetView", handle, RTV) };
     // SAFETY: the title's colour.
-    let color = unsafe { color.as_ref() }.copied().unwrap_or_default();
+    let mut color = unsafe { color.as_ref() }.copied().unwrap_or_default();
+    if super::resource::rendered_as(&r.inner.desc).is_some() {
+        color[3] = 1.0;
+    }
     let rects = rects(count, list);
     // SAFETY: a live host view.
     rec(p).record(|l| unsafe { l.ClearRenderTargetView(h, &color, (!rects.is_empty()).then_some(rects)) });
@@ -903,7 +906,11 @@ unsafe extern "system" fn resolve_subresource(
     format: u32,
 ) {
     let (Some(d), Some(s)) = (resource(dst), resource(src)) else { return };
-    let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32);
+    if stored_apart("ID3D12GraphicsCommandList::ResolveSubresource", d, s) {
+        return;
+    }
+    let stored = super::resource::rendered_as(&d.desc).and_then(|_| crate::formats::dxgi::rendered_as(format));
+    let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(stored.unwrap_or(format) as i32);
     // SAFETY: live host textures.
     rec(p).record(|l| unsafe { l.ResolveSubresource(&d.host, dst_sub, &s.host, src_sub, format) });
 }

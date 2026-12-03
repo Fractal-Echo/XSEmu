@@ -424,10 +424,18 @@ pub fn rendered_as(console: &D3D12_RESOURCE_DESC) -> Option<u32> {
 }
 
 /// The clear value a host resource in `host` takes for the title's: a value in the console format of a texture
-/// stored [`rendered_as`] another names the host's.
+/// stored [`rendered_as`] another names the host's, with the alpha the console's format lacks 1, as its clears give.
 fn host_clear(clear: Option<&D3D12_CLEAR_VALUE>, console: &D3D12_RESOURCE_DESC, host: &D3D12_RESOURCE_DESC) -> Option<D3D12_CLEAR_VALUE> {
     let stored = rendered_as(console).is_some();
-    clear.map(|c| D3D12_CLEAR_VALUE { Format: if stored && c.Format == console.Format { host.Format } else { c.Format }, ..*c })
+    clear.map(|&c| {
+        if !stored || c.Format != console.Format {
+            return c;
+        }
+        // SAFETY: a colour format's clear value holds a colour.
+        let mut color = unsafe { c.Anonymous.Color };
+        color[3] = 1.0;
+        D3D12_CLEAR_VALUE { Format: host.Format, Anonymous: D3D12_CLEAR_VALUE_0 { Color: color } }
+    })
 }
 
 /// A console texture's description as `xg_xs` takes it: the same fields in the same order.

@@ -218,21 +218,22 @@ pub fn typeless_depth(dxgi: u32) -> Option<u32> {
 }
 
 /// Formats the console renders to and writes through UAVs that the host does neither with, by the host format a
-/// texture of one is stored in when the title renders to or writes it, and how that format's channels read as the
-/// console's: a wider format holding the same channels, the ones the console's format lacks reading as 1.
-const RENDERED_AS: &[(u32, u32, DstSel)] = &[(67, 10, [SEL_X, SEL_Y, SEL_Z, SEL_1])];
+/// texture of one is stored in when the title renders to or writes it: a wider format holding the same colour
+/// channels. None of them has alpha, which the console reads as 1.
+const RENDERED_AS: &[(u32, u32)] = &[(67, 10)];
 
 /// The host format a texture of `dxgi` the title renders to or writes through UAVs is stored in, where the host
 /// can do neither with `dxgi` itself; none for every other format.
 pub fn rendered_as(dxgi: u32) -> Option<u32> {
-    RENDERED_AS.iter().find(|&&(console, ..)| console == dxgi).map(|&(_, host, _)| host)
+    RENDERED_AS.iter().find(|&&(console, _)| console == dxgi).map(|&(_, host)| host)
 }
 
-/// Where a view of `view`, the format [`view_format`] gave for the GFX10 format `gfx10`, takes each channel from:
-/// the format's own channels, or for a texture stored as a [`rendered_as`] format the console format's channels.
-pub fn view_source(gfx10: u32, view: u32) -> DstSel {
-    let substitute = RENDERED_AS.iter().find(|&&(console, host, _)| host == view && reads_as(console, gfx10) && !reads_as(view, gfx10));
-    substitute.map_or_else(|| format(view).map_or(XYZW, |f| f.dst_sel), |&(.., sel)| sel)
+/// The channels a T# selects (`dst_sel`) as a view of `view`, the format [`view_format`] gave for the GFX10 format
+/// `gfx10`, reads them: as selected, or for a texture stored as a [`rendered_as`] format with alpha, which the
+/// console's format lacks, read as 1.
+pub fn view_selects(gfx10: u32, view: u32, dst_sel: DstSel) -> DstSel {
+    let stored = RENDERED_AS.iter().any(|&(console, host)| host == view && reads_as(console, gfx10) && !reads_as(view, gfx10));
+    if stored { dst_sel.map(|s| if s == SEL_W { SEL_1 } else { s }) } else { dst_sel }
 }
 
 fn reads_as(dxgi: u32, gfx10: u32) -> bool {
@@ -251,7 +252,7 @@ pub fn is_stencil_view(dxgi: u32) -> bool {
 pub fn view_format(gfx10: u32, resource: u32) -> Option<u32> {
     let reads = |v: u32| reads_as(v, gfx10) && !depth_target_only(v);
     if FAMILIES.iter().all(|&(head, _)| head != resource) {
-        let stored = RENDERED_AS.iter().any(|&(console, host, _)| host == resource && reads(console));
+        let stored = RENDERED_AS.iter().any(|&(console, host)| host == resource && reads(console));
         return (reads(resource) || stored).then_some(resource);
     }
     FAMILIES.iter().find(|&&(head, _)| head == resource)?.1.iter().copied().find(|&v| reads(v))
@@ -345,9 +346,10 @@ mod tests {
         assert_eq!(rendered_as(R8G8B8A8_UNORM), None);
         assert_eq!(view_format(132, R16G16B16A16_FLOAT), Some(R16G16B16A16_FLOAT));
         assert_eq!(view_format(132, 67), Some(67), "a texture only read stays in its own format");
-        assert_eq!(view_source(132, R16G16B16A16_FLOAT), [SEL_X, SEL_Y, SEL_Z, SEL_1], "no alpha: it reads as 1");
+        assert_eq!(view_selects(132, R16G16B16A16_FLOAT, XYZW), [SEL_X, SEL_Y, SEL_Z, SEL_1], "no alpha: it reads as 1");
         let own = u32::from(format(R16G16B16A16_FLOAT).unwrap().gfx10);
-        assert_eq!(view_source(own, R16G16B16A16_FLOAT), XYZW, "the wide format read as itself keeps its alpha");
+        assert_eq!(view_selects(own, R16G16B16A16_FLOAT, XYZW), XYZW, "the wide format read as itself keeps its alpha");
+        assert_eq!(view_selects(132, 67, XYZW), XYZW, "a texture only read is its own format");
         for &(console, ..) in RENDERED_AS {
             assert_eq!(format(console).unwrap().bytes, 4, "the footprints' stand-in, R32_UINT, has 4-byte elements");
         }
