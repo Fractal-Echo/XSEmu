@@ -96,6 +96,9 @@ struct Reservation {
     pages: PageSize,
     /// The console protection it was reserved with.
     protect: u32,
+    /// A host placeholder whose 64 KiB pieces the GPU's page pools may remap: every mappable
+    /// reservation, and every one reserved with 64 KiB pages and nothing committed. A commit into one replaces its placeholder pieces with private memory.
+    remappable: bool,
     class: Class,
     /// What its committed pages are charged; `None` for an internal heap, whose blocks are
     /// charged one by one.
@@ -118,7 +121,8 @@ fn holding(all: &BTreeMap<u64, Reservation>, address: u64) -> Option<u64> {
     (address < base + r.len).then_some(base)
 }
 
-/// The committed bytes of [base, base + len), as the host has them.
+/// The private committed bytes of [base, base + len), as the host has them; physical pages
+/// mapped there are charged as their sections.
 fn committed(base: u64, len: u64) -> u64 {
     let mut at = base;
     let mut bytes = 0;
@@ -129,7 +133,7 @@ fn committed(base: u64, len: u64) -> u64 {
             break;
         }
         let end = (m.BaseAddress as u64 + m.RegionSize as u64).min(base + len);
-        if m.State == MEM_COMMIT {
+        if m.State == MEM_COMMIT && m.Type.0 == MEM_PRIVATE {
             bytes += end - at;
         }
         at = end;
@@ -145,7 +149,7 @@ fn recount(base: u64) {
     // SAFETY: queries this process's own address space into `m`.
     let gone = unsafe { VirtualQuery(Some(base as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0
         || m.State.0 == MEM_FREE
-        || m.AllocationBase as u64 != base;
+        || (m.AllocationBase as u64 != base && !r.remappable);
     if gone {
         all.remove(&base);
         return;
@@ -275,8 +279,16 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
         let page = pages.bytes();
         let start = base / page * page;
         let len = round_up(base + size, page) - start;
-        let at = reserve(start, len, kind, split.host, 0, None);
         let held = holding(&reservations(), start);
+        let into = held.and_then(|b| reservations().get(&b).map(|r| (b + r.len, r.remappable && !r.flags.mappable)));
+        let at = match into {
+            Some((end, true)) if start + len <= end => match physical::commit(start, len, split.host) {
+                Ok(()) => start,
+                Err(code) => fail(code, 0),
+            },
+            Some((_, true)) => fail(ERROR_INVALID_PARAMETER, 0),
+            _ => reserve(start, len, kind, split.host, 0, None),
+        };
         if let (true, Some(r)) = (at != 0, held) {
             recount(r);
         }
@@ -305,15 +317,16 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
         }
         return at;
     }
-    // A mappable reservation is a placeholder the physical pages' views replace piece by piece:
+    // A remappable reservation is a placeholder the physical pages' views replace piece by piece:
     // one that replaces a placeholder of the title's keeps it as it is.
+    let remappable = flags.mappable || (kind & MEM_COMMIT.0 == 0 && pages == PageSize::K64 && !replace);
     let at = if flags.mappable && replace {
         if placeholders().get(&start) != Some(&len) {
             return fail(ERROR_INVALID_PARAMETER, 0);
         }
         start
     } else {
-        let (kind, host) = if flags.mappable { (kind | MEM_RESERVE_PLACEHOLDER.0, PAGE_NOACCESS.0) } else { (kind, split.host) };
+        let (kind, host) = if remappable { (kind | MEM_RESERVE_PLACEHOLDER.0, PAGE_NOACCESS.0) } else { (kind, split.host) };
         reserve(start, len, kind, host, align, highest)
     };
     if at == 0 {
@@ -328,6 +341,7 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
         flags,
         pages,
         protect,
+        remappable,
         class: split.class,
         committed: Some(charge(owner, Domain::Ram, 0)),
         _span: span(at, len),
@@ -360,9 +374,9 @@ extern "system" fn virtual_protect(address: *const c_void, size: usize, new: u32
 extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
     let placeholder = {
         let all = reservations();
-        holding(&all, address as u64).filter(|b| all[b].flags.mappable).map(|b| (b, all[&b].len, all[&b].pages.bytes()))
+        holding(&all, address as u64).filter(|b| all[b].remappable).map(|b| (b, all[&b].len, all[&b].pages.bytes(), all[&b].flags.mappable))
     };
-    if let Some((base, len, page)) = placeholder {
+    if let Some((base, len, page, mappable)) = placeholder {
         if free_type & MEM_RELEASE.0 != 0 && address as u64 == base && size == 0 {
             reservations().remove(&base);
             return i32::from(physical::release(base, len));
@@ -376,7 +390,9 @@ extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u3
                 (address as u64).checked_add(size as u64).and_then(|e| e.checked_next_multiple_of(page))
             };
             let Some(end) = end.filter(|&e| e <= base + len) else { return fail(ERROR_INVALID_PARAMETER, 0) };
-            return match physical::unmap_range(start, end - start) {
+            let done = if mappable { physical::unmap_range(start, end - start) } else { physical::decommit(start, end - start) };
+            recount(base);
+            return match done {
                 Ok(()) => 1,
                 Err(code) => fail(code, 0),
             };
@@ -441,6 +457,7 @@ extern "system" fn xmem_virtual_query(process: isize, address: *const c_void, ou
     let all = reservations();
     if let Some(base) = holding(&all, address as u64).filter(|_| ours) {
         let r = &all[&base];
+        info.allocation_base = base;
         info.allocation_protect = r.protect;
         if m.State == MEM_COMMIT {
             let (seen, len) = watch::title_view(m.BaseAddress as u64, m.RegionSize as u64, m.Protect.0);
@@ -531,8 +548,16 @@ fn pool(a: &Attributes) -> Option<HANDLE> {
         let (protect, flags) = (a.memory_type.protect(), a.xmem_flags());
         let (Some(flags), Some(split)) = (XFlags::parse(flags), ConsoleProtect::parse(protect)) else { return base as usize };
         let pages = a.pages();
-        let pooled =
-            Reservation { len: extent(base), flags, pages, protect, class: split.class, committed: None, _span: span(base, extent(base)) };
+        let pooled = Reservation {
+            len: extent(base),
+            flags,
+            pages,
+            protect,
+            remappable: false,
+            class: split.class,
+            committed: None,
+            _span: span(base, extent(base)),
+        };
         reservations().insert(base, pooled);
         base as usize
     });
@@ -735,8 +760,8 @@ fn mappable(at: u64, len: u64) -> Option<(PageSize, u32)> {
     (r.flags.mappable && at + len <= base + r.len).then_some((r.pages, r.protect))
 }
 
-/// `xsemu_memory::pages::remap`, for the GPU's page pools: every destination in reservations the
-/// title made mappable with 64 KiB pages, whose pages get each reservation's protection.
+/// `xsemu_memory::pages::remap`, for the GPU's page pools: every destination in a remappable
+/// reservation of 64 KiB pages, whose pages get the reservation's protection.
 pub fn remap(batch: &[Remap]) -> Result<(), RemapError> {
     let _scope = owner_scope(Owner::TitleHeap);
     let mut protect = Vec::with_capacity(batch.len());
@@ -746,7 +771,7 @@ pub fn remap(batch: &[Remap]) -> Result<(), RemapError> {
         }
         let end = r.pages.checked_mul(PAGE).and_then(|len| r.at.checked_add(len));
         let all = reservations();
-        let held = holding(&all, r.at).map(|base| (base, &all[&base])).filter(|(_, v)| v.flags.mappable && v.pages == PageSize::K64);
+        let held = holding(&all, r.at).map(|base| (base, &all[&base])).filter(|(_, v)| v.remappable && v.pages == PageSize::K64);
         let Some((base, reservation)) = held else { return Err(RemapError::NotMappable { at: r.at }) };
         let limit = base + reservation.len;
         if end.is_none_or(|end| end > limit) {
@@ -1389,6 +1414,55 @@ mod tests {
         assert_eq!(watch::take_written(pool, 0x1_0000), [pool + 0x5000], "and the other way");
         watch::disarm(pool, 0x1_0000);
         assert_eq!(virtual_free(dest as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(virtual_free(pool as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(xmem_free_physical_pages(1, page.as_ptr()), 1);
+    }
+
+    /// A reservation of 64 KiB pages with nothing committed, mappable or not, takes the page
+    /// pools' remaps; commits into it are the title's own memory beside them, and a decommitted
+    /// piece takes remaps again.
+    #[test]
+    fn a_reserved_graphics_range_takes_remaps_and_commits() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        use xsemu_memory::pages::Source;
+        let mut count = 1usize;
+        let mut page = [0u64; 1];
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, page.as_mut_ptr()), 1);
+        let pool = mappable(0x1_0000, MEM_64K_PAGES, RW | GPU_RW);
+        assert_eq!(xmem_map_physical_pages(pool as *mut c_void, 1, page.as_ptr()) as u64, pool);
+        // SAFETY: the pool page is mapped read-write.
+        unsafe { (pool as *mut u64).write(42) };
+        let before = graphics_ram();
+        let dest =
+            xmem_virtual_alloc(std::ptr::null_mut(), 0x8_0000, MEM_RESERVE.0 | MEM_64K_PAGES, XMEM_GRAPHICS | 0x3, 0x01 | 0x800) as u64;
+        assert_ne!(dest, 0, "reserved");
+
+        assert_eq!(remap(&[Remap { at: dest + PAGE, pages: 2, from: Source::Repeat(pool) }]), Ok(()));
+        assert_eq!([read(dest + PAGE), read(dest + 2 * PAGE)], [42, 42]);
+        let commit = |at: u64, len: usize| {
+            xmem_virtual_alloc(at as *mut c_void, len, MEM_COMMIT.0 | MEM_64K_PAGES, XMEM_GRAPHICS, RW | GPU_RW) as u64
+        };
+        assert_eq!(commit(dest + 4 * PAGE, 0x2_0000), dest + 4 * PAGE);
+        // SAFETY: committed read-write above.
+        unsafe { ((dest + 5 * PAGE + 8) as *mut u64).write(9) };
+        assert_eq!(read(dest + 5 * PAGE + 8), 9);
+        assert_eq!(commit(dest + 4 * PAGE, 0x1_0000), dest + 4 * PAGE, "committed again in place");
+        assert_eq!(read(dest + 5 * PAGE + 8), 9, "keeping its contents");
+        assert_eq!(graphics_ram() - before, 0x2_0000, "commits charged, remapped pages not");
+        assert_eq!(commit(dest, 0x2_0000), 0, "not over a remapped page");
+        assert_eq!(query(dest + 4 * PAGE).allocation_base, dest);
+        assert_eq!(query(dest + PAGE).allocation_base, dest);
+
+        assert_eq!(virtual_free((dest + 4 * PAGE) as *mut c_void, 0x2_0000, MEM_DECOMMIT.0), 1);
+        assert_eq!(graphics_ram(), before);
+        assert_eq!(remap(&[Remap { at: dest + 5 * PAGE, pages: 1, from: Source::Run(pool) }]), Ok(()), "a placeholder again");
+        assert_eq!(read(dest + 5 * PAGE), 42);
+        assert_eq!(virtual_free((dest + PAGE) as *mut c_void, PAGE as usize, MEM_DECOMMIT.0), 1);
+        assert_eq!(query(dest + PAGE).state & MEM_COMMIT.0, 0, "unmapped");
+        assert_eq!(read(dest + 2 * PAGE), 42, "the rest stays");
+
+        assert_eq!(virtual_free(dest as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(graphics_ram(), before);
         assert_eq!(virtual_free(pool as *mut c_void, 0, MEM_RELEASE.0), 1);
         assert_eq!(xmem_free_physical_pages(1, page.as_ptr()), 1);
     }
