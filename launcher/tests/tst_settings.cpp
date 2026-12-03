@@ -319,10 +319,13 @@ void TestSettings::consoleReachesTheCoreSettingsFile()
     QCOMPARE(cfg.value(key).toString(), QStringLiteral("series_x"));
     s.setGameOverride(id, QStringLiteral("device_type"), QStringLiteral("lockhart"));
     QVERIFY(LaunchConfig::prepareCoreSettings(s, id, core));
-    QFile written(cfg.path());
-    QVERIFY(written.open(QIODevice::ReadOnly));
-    QCOMPARE(QString::fromUtf8(written.readAll()),
-             QStringLiteral("# mine\n\"present.vsync\" = false\n\"console.profile\" = \"series_s\"\n\"overlay.corner\" = \"right\"\n"));
+    {
+        // closed before the next write: Windows can't replace a file that is still open
+        QFile written(cfg.path());
+        QVERIFY(written.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(written.readAll()),
+                 QStringLiteral("# mine\n\"present.vsync\" = false\n\"console.profile\" = \"series_s\"\n\"overlay.corner\" = \"right\"\n"));
+    }
 
     // a hand-edited value the Core can't read is replaced
     QVERIFY(cfg.set(key, 1));
