@@ -383,6 +383,7 @@ pub(crate) extern "system" fn enqueue(handle: *mut c_void, command: *const Comma
         DEACTIVATE | NOTIFY | RESET => Command::Other(id),
         _ => return INVALID_COMMAND,
     };
+    let _scope = owner_scope(Owner::Audio);
     let mut queue = lock(&connection.queue);
     let Some(queued) = queue.queued.get_mut(id.stream as usize) else {
         return INVALID_STREAM_INDEX;
@@ -596,12 +597,9 @@ impl Stream {
             result.error = E_INVALIDARG;
             return;
         }
+        // The input is read whole before the output is made: a title may give overlapping ranges.
         // SAFETY: inside the base data, checked above.
         let input = unsafe { std::slice::from_raw_parts(input, p.input_length as usize) };
-        // SAFETY: inside the base data, checked above; written as bytes, as it need not be aligned.
-        let output = unsafe { std::slice::from_raw_parts_mut(output, p.max_output_length as usize) };
-        let channels = self.channels;
-        let deinterleaved = connection.options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
         let frames = match self.frames(connection, p, input) {
             Ok(f) => f.into_owned(),
             Err(e) => {
@@ -609,6 +607,11 @@ impl Stream {
                 return;
             }
         };
+        // SAFETY: inside the base data, checked above, and no other slice of it is alive; written
+        // as bytes, as it need not be aligned.
+        let output = unsafe { std::slice::from_raw_parts_mut(output, p.max_output_length as usize) };
+        let channels = self.channels;
+        let deinterleaved = connection.options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
         let Some(converter) = &mut self.converter else {
             let count = (frames.len() / channels).min(output.len() / (4 * channels));
             write(output, &frames[..count * channels], count, if deinterleaved { Some(count) } else { None });
@@ -704,6 +707,10 @@ impl Converter {
         let frames = self.input.len() / channels;
         let target = if target.is_finite() { target.clamp(*PITCHES.start(), *PITCHES.end()) } else { self.pitch };
         let ramp = ramp.abs();
+        if ramp == 0.0 {
+            // No ramp: the target from this command's first frame.
+            self.pitch = target;
+        }
         while (self.pos as usize) + 1 < frames {
             let i = self.pos as usize;
             let t = (self.pos - i as f64) as f32;
@@ -712,7 +719,6 @@ impl Converter {
                 self.output.push_back(a + (b - a) * t);
             }
             self.pos += f64::from(self.pitch);
-            // No ramp: straight to the target.
             self.pitch = if ramp == 0.0 {
                 target
             } else if self.pitch < target {
@@ -904,6 +910,12 @@ mod tests {
         c.input.extend(std::iter::repeat_n(0.0, 500));
         c.run(1.5, 0.01);
         assert_eq!(c.pitch, 1.5);
+        // Without a ramp, a target other than the stream's pitch holds from the first frame:
+        // activated at 2, 257 frames at 1 are 256 out.
+        let mut c = Converter::new(1, 2.0);
+        c.input.extend((0..257).map(|i| i as f32));
+        c.run(1.0, 0.0);
+        assert_eq!(c.output.iter().copied().collect::<Vec<_>>(), (0..256).map(|i| i as f32).collect::<Vec<_>>());
         // Pitches outside 1/8 to 8 are taken to the nearest.
         assert_eq!(Converter::new(1, 20.0).pitch, 8.0);
     }
