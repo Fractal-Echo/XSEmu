@@ -9,12 +9,14 @@
 //! Every other key goes to the host's registry as before; writes are withheld
 //! ([`crate::withheld`]).
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::sync::Mutex;
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_SUCCESS, ERROR_UNSUPPORTED_TYPE};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, REG_ROUTINE_FLAGS, REG_SAM_FLAGS, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RegCloseKey, RegGetValueA, RegGetValueW,
-    RegOpenKeyA, RegOpenKeyExA, RegOpenKeyExW, RegOpenKeyW, RegQueryValueExA, RegQueryValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, REG_ROUTINE_FLAGS, REG_SAM_FLAGS, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RRF_ZEROONFAILURE, RegCloseKey,
+    RegGetValueA, RegGetValueW, RegOpenKeyA, RegOpenKeyExA, RegOpenKeyExW, RegOpenKeyW, RegQueryValueExA, RegQueryValueExW,
 };
 use windows::core::{PCSTR, PCWSTR};
 
@@ -49,14 +51,46 @@ fn console_key(key: HKEY) -> Option<&'static Key> {
 /// The console key at `path` under `parent`, if `parent` is `HKEY_LOCAL_MACHINE` or one of its
 /// keys; an empty path is the key itself.
 fn find(parent: HKEY, path: &str) -> Option<usize> {
-    let path = path.trim_matches('\\');
-    let full = match console_key(parent) {
-        Some(key) if path.is_empty() => key.path.to_owned(),
-        Some(key) => format!(r"{}\{path}", key.path),
-        None if parent == HKEY_LOCAL_MACHINE => path.to_owned(),
-        None => return None,
-    };
+    let full = path_of(parent, path)?;
     KEYS.iter().position(|k| k.path.eq_ignore_ascii_case(&full))
+}
+
+/// Host keys the title opened on the way to a console key, by handle, with their paths under
+/// `HKEY_LOCAL_MACHINE`, so a console key opened relative to one is still the console's.
+static ANCESTORS: Mutex<BTreeMap<usize, String>> = Mutex::new(BTreeMap::new());
+
+fn ancestors() -> std::sync::MutexGuard<'static, BTreeMap<usize, String>> {
+    ANCESTORS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The path under `HKEY_LOCAL_MACHINE` of `path` under `parent`, when the Core knows where
+/// `parent` is.
+fn path_of(parent: HKEY, path: &str) -> Option<String> {
+    let path = path.trim_matches('\\');
+    let base = match console_key(parent) {
+        Some(key) => key.path.to_owned(),
+        None if parent == HKEY_LOCAL_MACHINE => String::new(),
+        None => ancestors().get(&(parent.0 as usize))?.clone(),
+    };
+    Some(match (base.is_empty(), path.is_empty()) {
+        (true, _) => path.to_owned(),
+        (false, true) => base,
+        (false, false) => format!(r"{base}\{path}"),
+    })
+}
+
+/// Remembers the host key the title just opened, when a console key is under it.
+fn remember(parent: HKEY, path: Option<String>, status: u32, out: *mut HKEY) -> u32 {
+    if status != ERROR_SUCCESS.0 || out.is_null() {
+        return status;
+    }
+    let Some(full) = path_of(parent, path.as_deref().unwrap_or("")) else { return status };
+    let prefix = format!(r"{}\", full.to_ascii_lowercase());
+    if KEYS.iter().any(|k| k.path.to_ascii_lowercase().starts_with(&prefix)) {
+        // SAFETY: the handle the host just wrote to the title's out-parameter.
+        ancestors().insert(unsafe { out.read() }.0 as usize, full);
+    }
+    status
 }
 
 fn wide(s: PCWSTR) -> Option<String> {
@@ -118,39 +152,55 @@ fn query(key: &Key, name: Option<String>, kind: *mut u32, data: *mut u8, size: *
 }
 
 /// `RegGetValue`'s type filter: a DWORD passes any filter with `RRF_RT_REG_DWORD` in it.
+/// With `RRF_ZEROONFAILURE`, a failure clears the buffer the title passed.
 fn get(key: &Key, name: Option<String>, flags: u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> u32 {
-    let Some(v) = value(key, name) else { return ERROR_FILE_NOT_FOUND.0 };
-    if flags & RRF_RT_REG_DWORD.0 == 0 {
-        return ERROR_UNSUPPORTED_TYPE.0;
+    // SAFETY: the title's in-out size, read before the answer changes it.
+    let room = if size.is_null() { 0 } else { unsafe { size.read() } };
+    let status = match value(key, name) {
+        None => ERROR_FILE_NOT_FOUND.0,
+        Some(_) if flags & RRF_RT_REG_DWORD.0 == 0 => ERROR_UNSUPPORTED_TYPE.0,
+        Some(v) => answer(v, kind, data, size),
+    };
+    if status != ERROR_SUCCESS.0 && flags & RRF_ZEROONFAILURE.0 != 0 && !data.is_null() {
+        // SAFETY: the title's buffer of `room` bytes.
+        unsafe { data.write_bytes(0, room as usize) };
     }
-    answer(v, kind, data, size)
+    status
 }
 
 extern "system" fn reg_open_key_w(parent: HKEY, path: PCWSTR, out: *mut HKEY) -> u32 {
-    open(parent, wide(path), out).unwrap_or_else(|| {
+    let name = wide(path);
+    open(parent, name.clone(), out).unwrap_or_else(|| {
         // SAFETY: the host's function with the title's arguments.
-        unsafe { RegOpenKeyW(parent, path, out) }.0
+        let status = unsafe { RegOpenKeyW(parent, path, out) }.0;
+        remember(parent, name, status, out)
     })
 }
 
 extern "system" fn reg_open_key_a(parent: HKEY, path: PCSTR, out: *mut HKEY) -> u32 {
-    open(parent, narrow(path), out).unwrap_or_else(|| {
-        // SAFETY: as above.
-        unsafe { RegOpenKeyA(parent, path, out) }.0
+    let name = narrow(path);
+    open(parent, name.clone(), out).unwrap_or_else(|| {
+        // SAFETY: the host's function with the title's arguments.
+        let status = unsafe { RegOpenKeyA(parent, path, out) }.0;
+        remember(parent, name, status, out)
     })
 }
 
 extern "system" fn reg_open_key_ex_w(parent: HKEY, path: PCWSTR, options: u32, sam: u32, out: *mut HKEY) -> u32 {
-    open(parent, wide(path), out).unwrap_or_else(|| {
-        // SAFETY: as above.
-        unsafe { RegOpenKeyExW(parent, path, Some(options), REG_SAM_FLAGS(sam), out) }.0
+    let name = wide(path);
+    open(parent, name.clone(), out).unwrap_or_else(|| {
+        // SAFETY: the host's function with the title's arguments.
+        let status = unsafe { RegOpenKeyExW(parent, path, Some(options), REG_SAM_FLAGS(sam), out) }.0;
+        remember(parent, name, status, out)
     })
 }
 
 extern "system" fn reg_open_key_ex_a(parent: HKEY, path: PCSTR, options: u32, sam: u32, out: *mut HKEY) -> u32 {
-    open(parent, narrow(path), out).unwrap_or_else(|| {
-        // SAFETY: as above.
-        unsafe { RegOpenKeyExA(parent, path, Some(options), REG_SAM_FLAGS(sam), out) }.0
+    let name = narrow(path);
+    open(parent, name.clone(), out).unwrap_or_else(|| {
+        // SAFETY: the host's function with the title's arguments.
+        let status = unsafe { RegOpenKeyExA(parent, path, Some(options), REG_SAM_FLAGS(sam), out) }.0;
+        remember(parent, name, status, out)
     })
 }
 
@@ -217,6 +267,7 @@ extern "system" fn reg_get_value_a(
 }
 
 extern "system" fn reg_close_key(key: HKEY) -> u32 {
+    ancestors().remove(&(key.0 as usize));
     match console_key(key) {
         Some(_) => ERROR_SUCCESS.0,
         // SAFETY: as above.
@@ -289,6 +340,40 @@ mod tests {
         assert_eq!((read, mode), (0, CONSOLE_MODE_SERIES_S));
         let wrong = reg_get_value_a(key, PCSTR::null(), s!("ConsoleMode"), 0x2, &mut kind, (&raw mut mode).cast(), &mut size);
         assert_eq!(wrong, ERROR_UNSUPPORTED_TYPE.0, "asked for a string");
+    }
+
+    #[test]
+    fn the_key_opened_under_its_parent_is_still_the_consoles() {
+        let mut parent = HKEY::default();
+        assert_eq!(reg_open_key_ex_w(HKEY_LOCAL_MACHINE, w!(r"Software\Microsoft\Windows NT\CurrentVersion"), 0, 0x2_0019, &mut parent), 0);
+        let mut key = HKEY::default();
+        assert_eq!(reg_open_key_w(parent, w!("OEM"), &mut key), 0);
+        assert!(console_key(key).is_some());
+        let (mut kind, mut mode, mut size) = (0u32, 0u32, 4u32);
+        assert_eq!(
+            reg_get_value_w(parent, w!("OEM"), w!("ConsoleMode"), RRF_RT_REG_DWORD.0, &mut kind, (&raw mut mode).cast(), &mut size),
+            0
+        );
+        assert_eq!(mode, CONSOLE_MODE_SERIES_S);
+        assert_eq!(reg_close_key(parent), 0);
+        assert!(!ancestors().contains_key(&(parent.0 as usize)), "forgotten once closed");
+    }
+
+    #[test]
+    fn a_failed_get_clears_the_buffer_when_asked() {
+        let mut key = HKEY::default();
+        assert_eq!(reg_open_key_w(HKEY_LOCAL_MACHINE, w!(r"Software\Microsoft\Windows NT\CurrentVersion\OEM"), &mut key), 0);
+        let (mut kind, mut data, mut size) = (0u32, [0xffu8; 8], 8u32);
+        let read = reg_get_value_w(
+            key,
+            PCWSTR::null(),
+            w!("Missing"),
+            RRF_RT_REG_DWORD.0 | RRF_ZEROONFAILURE.0,
+            &mut kind,
+            data.as_mut_ptr().cast(),
+            &mut size,
+        );
+        assert_eq!((read, data), (ERROR_FILE_NOT_FOUND.0, [0; 8]));
     }
 
     #[test]
