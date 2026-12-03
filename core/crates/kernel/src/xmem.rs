@@ -814,7 +814,7 @@ mod tests {
     const GPU_RW: u32 = 0x2000;
     const COHERENT: u32 = 0x2_0000;
 
-    /// The tests that count `title.graphics` bytes run one at a time.
+    /// The tests that count `title.graphics` bytes, or page remaps, run one at a time.
     static SERIAL: Mutex<()> = Mutex::new(());
 
     fn graphics_ram() -> i64 {
@@ -1182,6 +1182,7 @@ mod tests {
     /// with its section and offset for the GPU.
     #[test]
     fn page_pools_remap_as_aliases_of_one_copy() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         use xsemu_memory::pages::{self, Source};
         use xsemu_memory::sections;
         let mut count = 32usize;
@@ -1226,6 +1227,7 @@ mod tests {
     /// one the host refuses partway gets the pages done before it back.
     #[test]
     fn a_batch_that_fails_changes_nothing() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         use xsemu_memory::pages::Source;
         let mut count = 2usize;
         let mut two = [0u64; 2];
