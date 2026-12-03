@@ -517,9 +517,19 @@ impl Asm {
             crate::isa::Format::Vop1 => ValuEnc::Vop1,
             crate::isa::Format::Vop2 => ValuEnc::Vop2,
             crate::isa::Format::Vopc => ValuEnc::Vopc,
+            crate::isa::Format::Vop3p => return self.vp(name, vdst, src, 0, 7),
             _ => ValuEnc::Vop3,
         };
         self.valu(o, enc, vdst, None, src, 0, 0);
+    }
+
+    /// A VOP3P operation, each source's low and high 16 bits taken from the halves `opsel` and `opsel_hi` pick.
+    pub fn vp(&mut self, name: &str, vdst: u8, src: &[Operand], opsel: u8, opsel_hi: u8) {
+        let mut v = Valu { enc: Some(ValuEnc::Vop3p), vdst, opsel, opsel_hi, ..Valu::default() };
+        for (i, s) in src.iter().enumerate() {
+            v.src[i] = Some(*s);
+        }
+        self.inst(op(name), Fields::Valu(v));
     }
 
     /// A vector operation in VOP3, with a scalar destination for compares and carries and source modifiers.
@@ -732,6 +742,7 @@ fn memory_cases() -> Vec<Case> {
         .chain(vector_load_cases())
         .chain(store_cases())
         .chain(float_atomic_cases())
+        .chain(dot_cases())
         .chain(format_cases())
         .collect()
 }
@@ -1195,6 +1206,58 @@ fn shift64_cases() -> Vec<Case> {
                 memory: Vec::new(),
                 images: Vec::new(),
             }
+        })
+        .collect()
+}
+
+/// The integer dot products on hashed lanes: `v_dot4c_i32_i8` accumulating into its destination from VGPRs, an SGPR and
+/// a literal; the VOP3P ones with the identity halves and with `opsel`/`opsel_hi` picking halves of a VGPR and of a
+/// literal, and an SGPR accumulator.
+fn dot_cases() -> Vec<Case> {
+    use Operand::*;
+    let mut a = Asm::new();
+    a.v("v_mul_lo_u32", 1, &[Vgpr(0), Literal(0x9E37_79B9)]);
+    a.v("v_mul_lo_u32", 2, &[Vgpr(0), Literal(0x85EB_CA6B)]);
+    a.v("v_mul_lo_u32", 3, &[Vgpr(0), Literal(0xC2B2_AE35)]);
+    a.sop1("s_mov_b32", Sgpr(4), Literal(0x80FF_7F01));
+    for d in 10..13 {
+        a.v("v_mov_b32", d, &[Vgpr(3)]);
+    }
+    a.v("v_dot4c_i32_i8", 10, &[Vgpr(1), Vgpr(2)]);
+    a.v("v_dot4c_i32_i8", 11, &[Sgpr(4), Vgpr(2)]);
+    a.v("v_dot4c_i32_i8", 12, &[Literal(0x7F80_01FF), Vgpr(1)]);
+    let mut d = 13;
+    for (name, src, opsel, opsel_hi) in [
+        ("v_dot4_i32_i8", [Vgpr(1), Vgpr(2), Vgpr(3)], 0, 7),
+        ("v_dot4_i32_i8", [Vgpr(1), Literal(0x0102_FF80), Vgpr(3)], 2, 5),
+        ("v_dot4_i32_i8", [Vgpr(1), Literal(0x0102_FF80), Vgpr(3)], 0, 5),
+        ("v_dot4_i32_i8", [Vgpr(1), Vgpr(2), Vgpr(3)], 5, 2),
+        ("v_dot4_i32_i8", [Vgpr(1), Sgpr(4), Sgpr(4)], 0, 7),
+        ("v_dot4_u32_u8", [Vgpr(1), Vgpr(2), Vgpr(3)], 0, 7),
+        ("v_dot2_i32_i16", [Vgpr(1), Vgpr(2), Vgpr(3)], 0, 7),
+        ("v_dot2_u32_u16", [Vgpr(1), Vgpr(2), Vgpr(3)], 1, 6),
+        ("v_dot8_i32_i4", [Vgpr(1), Vgpr(2), Vgpr(3)], 0, 7),
+        ("v_dot8_u32_u4", [Vgpr(1), Vgpr(2), Vgpr(3)], 0, 7),
+    ] {
+        a.vp(name, d, &src, opsel, opsel_hi);
+        d += 1;
+    }
+    let code = a.finish();
+    let dump: Vec<Operand> = (10..d).map(Vgpr).collect();
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| Case {
+            pixel: None,
+            name: format!("dots-{}", wave.lanes()),
+            code: code.clone(),
+            wave,
+            threads: 64,
+            groups: 1,
+            user_data: Vec::new(),
+            floats: vec![false; dump.len()],
+            dump: dump.clone(),
+            memory: Vec::new(),
+            images: Vec::new(),
         })
         .collect()
 }

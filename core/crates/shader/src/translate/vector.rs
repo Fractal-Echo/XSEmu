@@ -1,4 +1,4 @@
-//! Vector ALU instructions (VOP1, VOP2, VOPC, VOP3). Each host lane computes its own console lane and writes it only
+//! Vector ALU instructions (VOP1, VOP2, VOPC, VOP3, and VOP3P's integer dot products). Each host lane computes its own console lane and writes it only
 //! where EXEC enables it; lane masks are ballots of a per-lane bit and EXEC. SDWA reads a byte or word of each source,
 //! zero- or sign-extended, before the source modifiers, and writes the result's low byte or word into a part of the
 //! destination, the rest zeroed, sign-extended from it or kept. 16-bit halves (`opsel`) and most 16-bit operations are
@@ -95,10 +95,13 @@ fn plain(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
     if matches!(op, Op::VPermlane16B32 | Op::VPermlanex16B32) {
         return super::dpp::permlane(cx, v, op == Op::VPermlanex16B32);
     }
+    let name = op.name();
+    if let Some(&(_, width, signed)) = DOTS.iter().find(|d| d.0 == name) {
+        return dot(cx, v, width, signed);
+    }
     if v.opsel != 0 {
         return Err(Refusal::Form(op, "16-bit halves"));
     }
-    let name = op.name();
     let half = name.contains("f16") || name.contains("16_") || name.ends_with("16") || name.starts_with("v_pk_");
     if half && !matches!(name, "v_cvt_f32_f16" | "v_cvt_f16_f32" | "v_cvt_pkrtz_f16_f32") {
         return Err(Refusal::Op(op));
@@ -116,6 +119,72 @@ fn plain(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
         return Err(Refusal::Op(op));
     }
     Ok(())
+}
+
+/// The integer dot products: name, element width in bits and whether the elements are signed.
+const DOTS: [(&str, u32, bool); 7] = [
+    ("v_dot4c_i32_i8", 8, true),
+    ("v_dot4_i32_i8", 8, true),
+    ("v_dot4_u32_u8", 8, false),
+    ("v_dot2_i32_i16", 16, true),
+    ("v_dot2_u32_u16", 16, false),
+    ("v_dot8_i32_i4", 4, true),
+    ("v_dot8_u32_u4", 4, false),
+];
+
+/// An integer dot product: the sum of the products of the packed elements of sources 0 and 1, added to source 2 (or to
+/// the destination for `v_dot4c`), wrapping. In VOP3P each source's low and high 16 bits are taken from the halves
+/// `opsel` and `opsel_hi` pick. Bytes go through DXIL's packed 8-bit dot products, other widths element by element.
+fn dot(cx: &mut Ctx<'_, '_>, v: &Valu, width: u32, signed: bool) -> Result<()> {
+    if (v.neg | v.neg_hi) != 0 {
+        return Err(Refusal::Form(cx.op, "negated dot product sources"));
+    }
+    if v.clamp {
+        return Err(Refusal::Form(cx.op, "a saturating dot product"));
+    }
+    let halves = |cx: &mut Ctx<'_, '_>, i: usize| -> Result<Value> {
+        let x = int(cx, v, i)?;
+        if v.enc != Some(ValuEnc::Vop3p) {
+            return Ok(x);
+        }
+        let (lo_high, hi_high) = ((v.opsel >> i) & 1 != 0, (v.opsel_hi >> i) & 1 != 0);
+        if !lo_high && hi_high {
+            return Ok(x);
+        }
+        let k16 = cx.i32(16);
+        let lo = if lo_high { cx.b.bin(BinOp::LShr, x, k16) } else { x };
+        let hi = if hi_high { x } else { cx.b.bin(BinOp::Shl, x, k16) };
+        let (lo_mask, hi_mask) = (cx.i32(0xFFFF), cx.i32(0xFFFF_0000u32 as i32 as i64));
+        let lo = cx.b.bin(BinOp::And, lo, lo_mask);
+        let hi = cx.b.bin(BinOp::And, hi, hi_mask);
+        Ok(cx.b.bin(BinOp::Or, lo, hi))
+    };
+    let (a, b) = (halves(cx, 0)?, halves(cx, 1)?);
+    let acc = if cx.op == Op::VDot4cI32I8 {
+        let d = cx.vgpr(v.vdst);
+        cx.get(d)
+    } else {
+        halves(cx, 2)?
+    };
+    let r = if width == 8 {
+        let code = if signed { 163 } else { 164 };
+        cx.op_call("dx.op.dot4AddPacked.i32", code, cx.t.i32, &[cx.t.i32; 3], RN, &[acc, a, b])
+    } else {
+        let mut sum = acc;
+        for k in 0..32 / width {
+            let element = |cx: &mut Ctx<'_, '_>, x: Value| {
+                let up = cx.i32(i64::from(32 - width * (k + 1)));
+                let down = cx.i32(i64::from(32 - width));
+                let x = cx.b.bin(BinOp::Shl, x, up);
+                cx.b.bin(if signed { BinOp::AShr } else { BinOp::LShr }, x, down)
+            };
+            let (x, y) = (element(cx, a), element(cx, b));
+            let p = cx.b.bin(BinOp::Mul, x, y);
+            sum = cx.b.bin(BinOp::Add, sum, p);
+        }
+        sum
+    };
+    iout(cx, v, r)
 }
 
 // Sources and results.

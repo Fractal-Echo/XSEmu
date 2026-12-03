@@ -273,6 +273,24 @@ fn missing(name: &str) -> String {
     format!("{name} isn't in the reference")
 }
 
+/// A VOP3P source's 32 bits with its low and high 16 bits each taken from the low or the high half.
+fn halves(x: u32, lo_high: bool, hi_high: bool) -> u32 {
+    let lo = if lo_high { x >> 16 } else { x & 0xFFFF };
+    let hi = if hi_high { x >> 16 } else { x & 0xFFFF };
+    hi << 16 | lo
+}
+
+/// The RDNA2 ISA's integer dot products: `acc` plus the products of the `width`-bit elements of `a` and `b`, wrapping.
+fn dot(a: u32, b: u32, acc: u32, width: u32, signed: bool) -> u32 {
+    (0..32 / width).fold(acc, |sum, k| {
+        let element = |x: u32| {
+            let x = x >> (k * width) & (u32::MAX >> (32 - width));
+            if signed { sext(x, width) } else { x as i32 }
+        };
+        sum.wrapping_add(element(a).wrapping_mul(element(b)) as u32)
+    })
+}
+
 fn sext(x: u32, bits: u32) -> i32 {
     ((x << (32 - bits)) as i32) >> (32 - bits)
 }
@@ -1164,7 +1182,8 @@ impl State {
             return Ok(());
         }
         let permlane = matches!(name, "v_permlane16_b32" | "v_permlanex16_b32");
-        if (v.opsel != 0 && !permlane) || v.clamp || v.omod != 0 {
+        let dot = name.starts_with("v_dot") && !name.contains("f16");
+        if (v.opsel != 0 && !permlane && !dot) || v.clamp || v.omod != 0 {
             return err(format!("{name} with a modifier the reference doesn't take"));
         }
         self.dpp = None;
@@ -1434,6 +1453,16 @@ impl State {
             "v_mul_hi_u32_u24" => ((u24(u(0)?) * u24(u(1)?)) >> 32) as u32,
             "v_mul_i32_i24" => (i24(u(0)?) * i24(u(1)?)) as u32,
             "v_mul_hi_i32_i24" => ((i24(u(0)?) * i24(u(1)?)) >> 32) as u32,
+            "v_dot4c_i32_i8" => dot(u(0)?, u(1)?, self.vread(Operand::Vgpr(v.vdst), l)?, 8, true),
+            "v_dot4_i32_i8" | "v_dot4_u32_u8" | "v_dot2_i32_i16" | "v_dot2_u32_u16" | "v_dot8_i32_i4" | "v_dot8_u32_u4" => {
+                let h = |i: usize| -> Result<u32, String> { Ok(halves(u(i)?, (v.opsel >> i) & 1 != 0, (v.opsel_hi >> i) & 1 != 0)) };
+                let width = match name.as_bytes()[5] {
+                    b'2' => 16,
+                    b'4' => 8,
+                    _ => 4,
+                };
+                dot(h(0)?, h(1)?, h(2)?, width, name.contains("_i32_"))
+            }
             "v_mad_u32_u24" => ((u24(u(0)?) * u24(u(1)?)) as u32).wrapping_add(u(2)?),
             "v_mad_i32_i24" => ((i24(u(0)?) * i24(u(1)?)) as u32).wrapping_add(u(2)?),
             "v_and_b32" => u(0)? & u(1)?,
@@ -1551,7 +1580,22 @@ fn whole_quads(m: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{bfe, buffer_format, convert};
+    use super::{bfe, buffer_format, convert, dot, halves};
+
+    #[test]
+    fn dot_products_sum_their_elements_products_as_rdna2_says() {
+        let (a, b) = (0x80FF_7F01, 0x7F80_01FF);
+        assert_eq!(dot(a, b, 5, 8, true) as i32, -1 + 127 + 128 - 128 * 127 + 5, "bytes 1, 127, -1, -128 by -1, 1, -128, 127");
+        assert_eq!(dot(a, b, 5, 8, false), 255 + 127 + 255 * 128 + 128 * 127 + 5, "the same bytes unsigned");
+        assert_eq!(dot(0xFFFF_0002, 0x0003_0004, 0, 16, true), 5);
+        assert_eq!(dot(0xF000_0001, 0x1000_0001, 0, 4, true), 0);
+        assert_eq!(dot(0xF000_0001, 0x1000_0001, 0, 4, false), 16);
+        assert_eq!(dot(0x7F7F_7F7F, 0x7F7F_7F7F, u32::MAX - 1, 8, true), (4 * 127 * 127 - 2) as u32, "wrapping");
+        assert_eq!(halves(0x1234_5678, false, true), 0x1234_5678);
+        assert_eq!(halves(0x1234_5678, true, false), 0x5678_1234);
+        assert_eq!(halves(0x1234_5678, true, true), 0x1234_1234);
+        assert_eq!(halves(0x1234_5678, false, false), 0x5678_5678);
+    }
 
     #[test]
     fn channels_convert_as_their_number_formats_say() {
