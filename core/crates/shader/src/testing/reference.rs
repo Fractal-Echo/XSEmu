@@ -928,7 +928,7 @@ impl State {
     fn image(&mut self, op: Op, m: &Mimg, memory: &mut [(u64, Vec<u8>)]) -> Result<(), String> {
         let name = op.name();
         let sampling = matches!(name, "image_sample_lz" | "image_sample_l");
-        if !(sampling || matches!(name, "image_load" | "image_load_mip" | "image_store")) || m.nsa || m.a16 || m.d16 || m.tfe || m.lwe {
+        if !(sampling || matches!(name, "image_load" | "image_load_mip" | "image_store")) || m.nsa || m.tfe || m.lwe {
             return err(format!("{name} in this form isn't in the reference"));
         }
         let r = usize::from(m.srsrc);
@@ -996,7 +996,10 @@ impl State {
             let size = [width, height, depth];
             let exec = self.exec();
             for l in (0..self.lanes).filter(|l| exec >> l & 1 != 0) {
-                let f = |k: usize| f32::from_bits(self.v[l][usize::from(m.vaddr[0]) + k]);
+                let f = |k: usize| match m.a16 {
+                    true => hf::widen((self.v[l][usize::from(m.vaddr[0]) + k / 2] >> (16 * (k % 2))) as u16),
+                    false => f32::from_bits(self.v[l][usize::from(m.vaddr[0]) + k]),
+                };
                 let lod = if name == "image_sample_l" { f(coords) } else { 0.0 };
                 let linear = filters[usize::from(lod > 0.0)] == 1;
                 let layer_at = layer.map(|k| (f(k).round_ties_even().max(0.0) as u32).min(depth - 1));
@@ -1053,16 +1056,16 @@ impl State {
                     1 => one,
                     s => channels[s as usize - 4],
                 });
-                let picked: Vec<u32> = (0..4).filter(|c| m.dmask >> c & 1 != 0).map(|c| channels[c]).collect();
-                for (k, v) in picked.into_iter().enumerate() {
-                    self.vload(l, m.vdata + k as u8, v);
-                }
+                self.image_result(l, m, channels, !number.ends_with("int"));
             }
             return Ok(());
         }
         let exec = self.exec();
         for l in (0..self.lanes).filter(|l| exec >> l & 1 != 0) {
-            let a = |k: usize| self.v[l][usize::from(m.vaddr[0]) + k];
+            let a = |k: usize| match m.a16 {
+                true => self.v[l][usize::from(m.vaddr[0]) + k / 2] >> (16 * (k % 2)) & 0xFFFF,
+                false => self.v[l][usize::from(m.vaddr[0]) + k],
+            };
             let x = a(0);
             let (y, z) = match m.dim {
                 0 => (0, 0),
@@ -1077,10 +1080,23 @@ impl State {
                 if !inside {
                     continue;
                 }
+                let mut data = [0u32; 4];
+                for (next, (_, d)) in data.iter_mut().enumerate().filter(|(c, _)| m.dmask >> c & 1 != 0).enumerate() {
+                    let v = match m.d16 {
+                        true => self.v[l][usize::from(m.vdata) + next / 2] >> (16 * (next % 2)) & 0xFFFF,
+                        false => self.v[l][usize::from(m.vdata) + next],
+                    };
+                    *d = match (m.d16, number) {
+                        (false, _) => v,
+                        (true, "sint") => ((v << 16) as i32 >> 16) as u32,
+                        (true, "uint") => v,
+                        (true, _) => hf::widen(v as u16).to_bits(),
+                    };
+                }
                 let mut bits = 0u128;
                 let mut shift = 0;
                 for (c, &w) in widths.iter().enumerate() {
-                    let v = self.v[l][usize::from(m.vdata) + c];
+                    let v = data[c];
                     if !(number.ends_with("int") || w == 32) {
                         return err(format!("storing {w}-bit {number} channels isn't in the reference"));
                     }
@@ -1110,12 +1126,26 @@ impl State {
                 1 => one,
                 s => channels[s as usize - 4],
             });
-            let picked: Vec<u32> = (0..4).filter(|c| m.dmask >> c & 1 != 0).map(|c| channels[c]).collect();
+            self.image_result(l, m, channels, !number.ends_with("int"));
+        }
+        Ok(())
+    }
+
+    /// Lane `l`'s image result: the channels `dmask` picks, from `v[vdata]` on; with D16 16 bits each, two to a VGPR,
+    /// the first in the low half (a float format's as the nearest half, an integer one's low 16 bits).
+    fn image_result(&mut self, l: usize, m: &Mimg, channels: [u32; 4], float: bool) {
+        let picked: Vec<u32> = (0..4).filter(|c| m.dmask >> c & 1 != 0).map(|c| channels[c]).collect();
+        if !m.d16 {
             for (k, v) in picked.into_iter().enumerate() {
                 self.vload(l, m.vdata + k as u8, v);
             }
+            return;
         }
-        Ok(())
+        let half = |v: u32| if float { u32::from(hf::narrow(f64::from(f32::from_bits(v)))) } else { v & 0xFFFF };
+        for (k, pair) in picked.chunks(2).enumerate() {
+            let hi = pair.get(1).map_or(0, |&v| half(v));
+            self.vload(l, m.vdata + k as u8, half(pair[0]) | hi << 16);
+        }
     }
 
     /// `global_load_dword*`, `global_store_dword*` and `global_atomic_*`: in each lane EXEC enables, at a VGPR pair's

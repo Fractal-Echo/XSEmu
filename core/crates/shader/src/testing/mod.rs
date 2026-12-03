@@ -2365,6 +2365,9 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// `s_movk_i32`, `s_bfm_b32`, `s_mov_b64` and `s_mov_b32` of constants) at texel centres, inside and
 /// outside the images: point with wrap, mirror and clamp, bilinear with clamp and an opaque white border, of 2D, 1D and
 /// 2D array images of float formats, at level 0 and at a level past the image's one mip, and of an integer format.
+/// Then D16 and A16 loads and stores (of fewer than four channels, the rest written as 0) of unorm, uint and float
+/// images; and samples through T#s read at SGPR offsets beside a store, one naming the stored image (its nearest texel
+/// through the write view) and one an image only read.
 fn image_cases() -> Vec<Case> {
     use Operand::*;
     let v = Vgpr;
@@ -2512,6 +2515,75 @@ fn image_cases() -> Vec<Case> {
         let dump: Vec<Operand> = (4..21).map(v).collect();
         let floats = (4..21).map(|r| r < 17).collect();
         out.push(image_case(format!("image-samples-{wave:?}"), wave, a.finish(), images, dump, floats));
+
+        let images = vec![
+            image(0, 56, 1, [8, 8, 1], false),
+            image(1, 60, 1, [8, 8, 1], false),
+            image(2, 22, 1, [8, 8, 1], true),
+            image(3, 75, 1, [8, 8, 1], true),
+        ];
+        let mut a = Asm::new();
+        prologue(&mut a, 4);
+        a.v("v_lshlrev_b32", 50, &[Int(16), v(2)]);
+        a.v("v_or_b32", 50, &[v(1), v(50)]);
+        let d16 = |a: &mut Asm, name: &str, vdata: u8, srsrc: u8, dmask: u8, d16: bool| {
+            let m = crate::isa::Mimg {
+                dmask,
+                dim: 1,
+                unorm: false,
+                glc: false,
+                dlc: false,
+                slc: false,
+                r128: false,
+                tfe: false,
+                lwe: false,
+                a16: true,
+                d16,
+                vaddr: vec![50],
+                nsa: false,
+                vdata,
+                srsrc,
+                ssamp: 0,
+            };
+            a.inst(op(name), Fields::Mimg(m));
+        };
+        d16(&mut a, "image_load", 4, 8, 0x7, true);
+        d16(&mut a, "image_load", 6, 16, 0xB, true);
+        d16(&mut a, "image_store", 4, 24, 0x1, true);
+        d16(&mut a, "image_store", 6, 32, 0x9, true);
+        d16(&mut a, "image_load", 12, 32, 0xF, false);
+        d16(&mut a, "image_load", 16, 24, 0x1, false);
+        let dump: Vec<Operand> = [4, 5, 6, 7, 12, 13, 14, 15, 16].into_iter().map(v).collect();
+        let floats = dump.iter().map(|o| *o == v(16)).collect();
+        out.push(image_case(format!("image-d16-a16-{wave:?}"), wave, a.finish(), images, dump, floats));
+
+        let images = vec![image(0, 22, 1, [4, 4, 1], true), image(1, 56, 1, [4, 4, 1], false)];
+        let mut a = Asm::new();
+        prologue(&mut a, 1);
+        a.sop1("s_mov_b32", Sgpr(4), Int(0));
+        a.sop1("s_mov_b32", Sgpr(5), Int(32));
+        a.smem("s_load_dwordx8", 16, 2, 0, Some(Sgpr(4)));
+        a.smem("s_load_dwordx8", 24, 2, 0, Some(Sgpr(5)));
+        a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
+        for (k, x) in [0, 0xFFF << 12, 0, 0].into_iter().enumerate() {
+            a.sop1("s_mov_b32", Sgpr(48 + k as u8), Literal(x));
+        }
+        a.v("v_and_b32", 40, &[Int(3), v(0)]);
+        a.v("v_lshrrev_b32", 41, &[Int(2), v(0)]);
+        a.v("v_and_b32", 41, &[Int(3), v(41)]);
+        a.v("v_mad_u32_u24", 4, &[v(41), Int(4), v(40)]);
+        a.v("v_cvt_f32_u32", 4, &[v(4)]);
+        a.image("image_store", 4, 40, 8, 0, 0x1, 1);
+        for (d, s) in [(42, 40), (43, 41)] {
+            a.v("v_cvt_f32_u32", d, &[v(s)]);
+            a.v("v_add_f32", d, &[Float(crate::isa::InlineFloat::Half), v(d)]);
+            a.v("v_mul_f32", d, &[Literal(0.25f32.to_bits()), v(d)]);
+        }
+        a.image("image_sample_lz", 8, 42, 16, 48, 0x1, 1);
+        a.image("image_sample_lz", 9, 42, 24, 48, 0xF, 1);
+        let dump: Vec<Operand> = (8..13).map(v).collect();
+        let floats = vec![true; dump.len()];
+        out.push(image_case(format!("image-samples-beside-stores-{wave:?}"), wave, a.finish(), images, dump, floats));
     }
     out
 }
