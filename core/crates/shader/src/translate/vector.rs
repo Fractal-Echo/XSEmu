@@ -950,6 +950,14 @@ fn lanes(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<bool> {
                 let zero = cx.i32(0);
                 let high = cx.b.cmp(Pred::INe, bit, zero);
                 cx.b.select(high, r1, r0)
+            } else if cx.layout() == Layout::Lower {
+                // The upper half has no pixels: its registers read 0.
+                let x = int(cx, v, 0)?;
+                let r = read_lane(cx, x, low);
+                let (k, zero) = (cx.i32(32), cx.i32(0));
+                let bit = cx.b.bin(BinOp::And, lane, k);
+                let high = cx.b.cmp(Pred::INe, bit, zero);
+                cx.b.select(high, zero, r)
             } else {
                 let x = int(cx, v, 0)?;
                 read_lane(cx, x, low)
@@ -964,7 +972,14 @@ fn lanes(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<bool> {
             let m = cx.i32(31);
             let low = cx.b.bin(BinOp::And, lane, m);
             let here = cx.lane();
-            let mine = cx.b.cmp(Pred::IEq, here, low);
+            let mut mine = cx.b.cmp(Pred::IEq, here, low);
+            if cx.layout() == Layout::Lower {
+                // A write to the upper half, which has no pixels, goes nowhere.
+                let (k, zero) = (cx.i32(32), cx.i32(0));
+                let bit = cx.b.bin(BinOp::And, lane, k);
+                let low_half = cx.b.cmp(Pred::IEq, bit, zero);
+                mine = cx.b.bin(BinOp::And, mine, low_half);
+            }
             let subs: &[u8] = if cx.layout() == Layout::Pairs { &[0, 1] } else { &[0] };
             for &sub in subs {
                 let mine = if cx.layout() == Layout::Pairs {

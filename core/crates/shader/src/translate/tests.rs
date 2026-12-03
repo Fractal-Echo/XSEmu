@@ -371,6 +371,17 @@ fn pixel_programs_translate_to_valid_dxil() {
     }
     let null = assemble(vec![exp(9, 0, [0; 4], true), Item::I(sopp(SEndpgm, 0))]);
     check("pixel, a null export alone", &translate(&ps(null, Wave::W64, 0)).unwrap());
+    // PERSP_SAMPLE (v0, v1) and LINEAR_SAMPLE (v2, v3): a shader run per sample.
+    let sample = assemble(vec![exp(0, 0xF, [0, 1, 2, 3], true), Item::I(sopp(SEndpgm, 0))]);
+    check("pixel, sample barycentrics", &translate(&ps(sample, Wave::W32, 1 | 1 << 4)).unwrap());
+    // A lane write to the upper half of a 64-lane pixel program, which has no pixels, and a read from it.
+    let lanes = assemble(vec![
+        vop(VWritelaneB32, ValuEnc::Vop3, 0, &[Int(7), Literal(32)]),
+        vop(VReadlaneB32, ValuEnc::Vop3, 4, &[Vgpr(0), Literal(40)]),
+        exp(0, 0x1, [0, 0, 0, 0], true),
+        Item::I(sopp(SEndpgm, 0)),
+    ]);
+    check("pixel, upper-half lanes", &translate(&ps(lanes, Wave::W64, 0)).unwrap());
 }
 
 #[test]
