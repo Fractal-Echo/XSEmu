@@ -51,6 +51,14 @@ pub const SETTINGS: &[Def] = &[
         kind: Kind::Choice { options: BCPACK_TABLES, default: 0 },
         apply: Apply::Restart,
     },
+    Def {
+        id: "storage.stage_times",
+        group: "Storage",
+        label: "DirectStorage stage times",
+        help: "Time each request through its stages (held, queued, starting, reading, waiting, decoding) and show each stage's average and longest in the overlay and the log.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
+    },
 ];
 
 /// The choices of `storage.bcpack_tables`.
