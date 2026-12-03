@@ -81,6 +81,12 @@ impl Recorder {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The draw state the list holds now.
+    #[cfg(test)]
+    pub fn draw_state_now(&self) -> DrawState {
+        self.lock().draw.clone()
+    }
+
     /// Starts recording on `allocator`, with `pipeline` set when there is one. A list still open is closed and its
     /// work dropped first.
     pub fn reset(&self, allocator: ComPtr<Allocator>, pipeline: Option<ComPtr<PipelineState>>) -> Hresult {
