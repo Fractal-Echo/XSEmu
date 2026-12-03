@@ -2814,6 +2814,7 @@ fn image_cases() -> Vec<Case> {
             [2 | 2 << 3, 0xFFF << 12, 1 << 20 | 1 << 22, 0],
             [0, 0xFFF << 12, 0, 0],
             [1 | 6 << 3, 0xFFF << 12, 1 << 20 | 1 << 22, 2 << 30],
+            [2 | 2 << 3, 0xFFF << 12, 1 << 22, 0],
         ];
         for (k, x) in samplers.into_iter().flatten().enumerate() {
             a.sop1("s_mov_b32", Sgpr(48 + k as u8), Literal(x));
@@ -2834,7 +2835,14 @@ fn image_cases() -> Vec<Case> {
         a.image("image_sample_lz", 8, 42, 16, 52, 0xF, 1);
         a.image("image_sample_lz", 12, 42, 16, 56, 0xF, 1);
         a.image("image_sample_lz", 16, 42, 24, 52, 0x7, 1);
-        let dump: Vec<Operand> = (4..19).map(v).collect();
+        for (d, lod) in [(20u8, 0.0f32), (24, 2.5)] {
+            a.v("v_mov_b32", 46, &[v(42)]);
+            a.v("v_mov_b32", 47, &[v(43)]);
+            a.v("v_mov_b32", 48, &[Literal(lod.to_bits())]);
+            a.image("image_sample_l", d, 46, 16, 60, 0xF, 1);
+        }
+        a.image("image_sample_l", 28, 46, 24, 60, 0xF, 1);
+        let dump: Vec<Operand> = (4..19).chain(20..32).map(v).collect();
         let floats = vec![true; dump.len()];
         out.push(image_case(format!("image-samples-beside-stores-{wave:?}"), wave, a.finish(), images, dump, floats));
 

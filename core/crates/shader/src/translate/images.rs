@@ -231,7 +231,7 @@ pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut Plac
             View::Write if is_sample(*op) => {
                 return Err(Refusal::Form(*op, "a sample from an image the program also stores to"));
             }
-            View::WriteIfStoredAt(_) if *op != Op::ImageSampleLz && is_sample(*op) => {
+            View::WriteIfStoredAt(_) if !matches!(*op, Op::ImageSampleLz | Op::ImageSampleL) && is_sample(*op) => {
                 return Err(Refusal::Form(
                     *op,
                     "a sample at other than level 0 from an image a store may reach through another descriptor",
@@ -368,7 +368,8 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         let at: Vec<Value> = (0..3).map(|c| if c < coords { address[c] } else { undef }).collect();
         return image_atomic(cx, m, a, kind, write, class, &at);
     }
-    let (class, views, write) = views(cx, &bound, slot, read, class, m.srsrc);
+    let level = (op == Op::ImageSampleL).then(|| address[coords]);
+    let (class, views, write) = views(cx, &bound, slot, read, class, m.srsrc, level);
     let word3 = (!store && views.contains(&true)).then(|| cx.get(Slot::from(m.srsrc) + 3));
     let sampler = bound.sampler.map(|at| sampler_of_bound(cx, at, compared));
     let lod = match op.name() {
@@ -427,7 +428,12 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
                     unreachable!("a sample through a write view has a static S#")
                 };
                 let filter = Filter::of(words).expect("bind checked the S#");
-                let minified = t_min_lod(cx, m.srsrc);
+                let mut minified = t_min_lod(cx, m.srsrc);
+                if let Some(level) = level {
+                    let zero = cx.f32(0.0);
+                    let above = cx.b.cmp(Pred::FOgt, level, zero);
+                    minified = cx.b.bin(BinOp::Or, minified, above);
+                }
                 filtered(cx, view, &filter, &address[..coords], m.dim, minified)
             } else if sampling {
                 nearest(cx, view, written, &address[..coords], m.dim, float)
@@ -586,8 +592,8 @@ fn components(cx: &mut Ctx<'_, '_>, regs: &[u32], comps: usize, a16: bool, float
 
 /// Which views an access may take (the read view, the write view or either, as [`View`] says) and the switch value
 /// that picks a block for each: the T#'s number class, plus 3 where the write view is the one; and the write view's
-/// index where it may take it. A sample whose T# reads past its first level ([`past_level_0`]) takes the read view, as
-/// the write view holds that level only.
+/// index where it may take it. A sample that reads past its first level ([`past_level_0`], or for `image_sample_l` at
+/// `level`, [`reads_past_level_0`]) takes the read view, as the write view holds that level only.
 fn views(
     cx: &mut Ctx<'_, '_>,
     bound: &Bound,
@@ -595,6 +601,7 @@ fn views(
     read: Value,
     class: Value,
     srsrc: u8,
+    level: Option<Value>,
 ) -> (Value, &'static [bool], Option<Value>) {
     let write = (bound.view != View::Read).then(|| cx.write_view(read));
     match &bound.view {
@@ -611,7 +618,10 @@ fn views(
             }
             let mut hit = hit.expect("a store to compare with");
             if bound.sampler.is_some() {
-                let past_level_0 = past_level_0(cx, srsrc);
+                let past_level_0 = match level {
+                    Some(level) => reads_past_level_0(cx, srsrc, level),
+                    None => past_level_0(cx, srsrc),
+                };
                 let yes = cx.b.module.i1(true);
                 let within = cx.b.bin(BinOp::Xor, past_level_0, yes);
                 hit = cx.b.bin(BinOp::And, hit, within);
@@ -1027,6 +1037,23 @@ fn t_min_lod(cx: &mut Ctx<'_, '_>, srsrc: u8) -> Value {
 /// LOD above 0 and it has more than one level. The write view holds the first level only.
 fn past_level_0(cx: &mut Ctx<'_, '_>, srsrc: u8) -> Value {
     let clamped = t_min_lod(cx, srsrc);
+    let levels = more_than_one_level(cx, srsrc);
+    cx.b.bin(BinOp::And, clamped, levels)
+}
+
+/// Whether `image_sample_l` at `level` (f32) through the T# in SGPRs from `srsrc` reads past its first level: the T#
+/// has more than one level, and the level or its MIN_LOD is above 0.
+fn reads_past_level_0(cx: &mut Ctx<'_, '_>, srsrc: u8, level: Value) -> Value {
+    let clamped = t_min_lod(cx, srsrc);
+    let zero = cx.f32(0.0);
+    let above = cx.b.cmp(Pred::FOgt, level, zero);
+    let above = cx.b.bin(BinOp::Or, clamped, above);
+    let levels = more_than_one_level(cx, srsrc);
+    cx.b.bin(BinOp::And, above, levels)
+}
+
+/// Whether the T# in SGPRs from `srsrc` has more than one level: its BASE_LEVEL and LAST_LEVEL differ.
+fn more_than_one_level(cx: &mut Ctx<'_, '_>, srsrc: u8) -> Value {
     let word3 = cx.get(Slot::from(srsrc) + 3);
     let (k, mask) = (cx.i32(12), cx.i32(0xF));
     let base = cx.b.bin(BinOp::LShr, word3, k);
@@ -1034,8 +1061,7 @@ fn past_level_0(cx: &mut Ctx<'_, '_>, srsrc: u8) -> Value {
     let k = cx.i32(16);
     let last = cx.b.bin(BinOp::LShr, word3, k);
     let last = cx.b.bin(BinOp::And, last, mask);
-    let levels = cx.b.cmp(Pred::INe, base, last);
-    cx.b.bin(BinOp::And, clamped, levels)
+    cx.b.cmp(Pred::INe, base, last)
 }
 
 /// `x` clamped to [0, last].

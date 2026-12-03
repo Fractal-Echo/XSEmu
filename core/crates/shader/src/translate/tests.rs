@@ -754,7 +754,6 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     );
     let beside = "from an image a store may reach through another descriptor";
     for (name, words, why) in [
-        ("image_sample_l", [0, 0xFFF << 12, 0, 0], "a sample at other than level 0"),
         ("image_sample_d", [0, 0xFFF << 12, 0, 0], "a sample at other than level 0"),
         ("image_sample_lz", [1 << 9, 0xFFF << 12, 0, 0], "an anisotropic sample"),
         ("image_sample_lz", [0, 0xFFF << 12, 2 << 20, 0], "an anisotropic sample"),
