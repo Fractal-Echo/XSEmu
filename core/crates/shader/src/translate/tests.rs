@@ -808,6 +808,33 @@ fn samples_beside_stores_filter_the_write_view_in_valid_dxil() {
     }
 }
 
+/// Cube samples whose T# a store may reach through another descriptor (the store through the cube's T# as a 2D array,
+/// as the write view is), filtered through the write view where it does: point, bilinear and the two apart, with the
+/// S#'s cube wrap (and its address modes, which the wrap ignores) and without it (each mode), at level 0 and at a level.
+#[test]
+fn cube_samples_beside_stores_filter_the_write_view_in_valid_dxil() {
+    for (filtering, filter) in [("point", 0), ("bilinear", 1 << 20 | 1 << 22), ("point-bilinear", 1 << 22)] {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        for mode in 0..8u32 {
+            let words = [mode | mode << 3 | mode << 6 | (mode & 1) << 28, 0xFFF << 12, filter, (mode % 3) << 30];
+            for (k, &x) in words.iter().enumerate() {
+                a.sop1("s_mov_b32", Operand::Sgpr(48 + 4 * mode as u8 + k as u8), Operand::Literal(x));
+            }
+        }
+        a.image("image_store", 4, 0, 8, 0, 0x1, 5);
+        for mode in 0..8u8 {
+            let name = if mode < 4 { "image_sample_lz" } else { "image_sample_l" };
+            a.image(name, 8 + 4 * mode, 0, 16, 48 + 4 * mode, 0xF, 3);
+        }
+        let name = format!("cube-samples-beside-stores-{filtering}");
+        let t = translate(&with_images(a.finish())).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((t.samplers.len(), t.samples), (8, 8), "{name}");
+        assert!(t.uav_loads, "{name}");
+        check(&name, &t);
+    }
+}
+
 /// Cube samples of every level form (from the quad's derivatives, with a bias, given derivatives, level 0, a level) and
 /// compared ones, a compared sample from the quad's derivatives of a 2D array, and offset gathers, in a pixel program;
 /// and a compared sample at a level in a compute program, which takes shader model 6.7.
@@ -938,15 +965,30 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
             format!("{name} with a sample other than a plain one at level 0 or at a level {beside}")
         );
     }
+    let cube_beside = |name: &str| {
+        refusal(&|a| {
+            for (k, x) in [0, 0xFFF << 12, 0, 0].into_iter().enumerate() {
+                a.sop1("s_mov_b32", Operand::Sgpr(48 + k as u8), Operand::Literal(x));
+            }
+            a.image("image_store", 4, 0, 8, 0, 0x1, 5);
+            a.image(name, 8, 0, 16, 48, 0xF, 3);
+        })
+    };
+    for name in ["image_sample_lz", "image_sample_l"] {
+        assert_eq!(cube_beside(name), "translated", "a cube {name} beside a store");
+    }
+    for name in ["image_sample", "image_sample_d", "image_sample_c_lz"] {
+        assert_eq!(cube_beside(name), format!("{name} with a sample other than a plain one at level 0 or at a level {beside}"));
+    }
     assert_eq!(
         refusal(&|a| {
             for (k, x) in [0, 0xFFF << 12, 0, 0].into_iter().enumerate() {
                 a.sop1("s_mov_b32", Operand::Sgpr(48 + k as u8), Operand::Literal(x));
             }
-            a.image("image_store", 4, 0, 8, 0, 0x1, 1);
-            a.image("image_sample_lz", 8, 0, 16, 48, 0xF, 3);
+            a.image("image_store", 4, 0, 8, 0, 0x1, 5);
+            a.image("image_sample_lz", 8, 0, 8, 48, 0xF, 3);
         }),
-        format!("image_sample_lz with a cube sample {beside}")
+        "image_sample_lz with a sample from an image the program also stores to"
     );
     for words in [
         [1 << 9, 0xFFF << 12, 0, 0],

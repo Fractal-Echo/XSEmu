@@ -20,7 +20,9 @@
 //! through a cube-array view (every cube T# is one on the host) at the direction its face and face coordinates name
 //! ([`cube_direction`]). An integer format has no filtering on the host, so a sample of one reads the texel under its
 //! coordinates, clamped (`Translated::samples` counts samples), and a compared or cube sample of one reads 0; a write
-//! view has no sampling, so a sample through one is filtered in the shader ([`Filter`]). The gathers at level 0 or at
+//! view has no sampling, so a sample through one is filtered in the shader ([`Filter`]), a cube's through its write
+//! view, a 2D array of six faces a cube, across the faces' edges and corners as the console's cube wrap does
+//! ([`seamless`]), or each face alone where the S# disables the wrap ([`filtered_cube`]). The gathers at level 0 or at
 //! a level (`image_gather4_lz`, `_l`, compared too, each with texel offsets `_o`) gather one channel of a 2D image's or
 //! 2D array's read view (`TextureGather`, `TextureGatherCmp` with the S# itself, the offsets 6-bit signed as D3D's
 //! programmable gather offsets are; a compared gather of an integer format gives 0, as the host compares floats only);
@@ -35,14 +37,13 @@
 //! in order, to `v[vdata]` on, and a store writes the ones it picks, the rest 0; with D16 16 bits each, two to a VGPR,
 //! and with A16 the address likewise; a compared sample's one result is each channel it picks. Refused by name:
 //! `image_load_mip` from an image the program also stores to or may (a write view is one mip), a sample from an image
-//! the program also stores to, a sample other than a plain one at level 0 or at a level, and a cube sample, from one a
-//! store may reach through another descriptor, a gather from one it also stores to, a gather with texel offsets from
-//! one a store may reach through another descriptor, a gather of other than one channel,
-//! at a level other than the constant 0 or at a level from derivatives or a bias, a sample with texel offsets, a
-//! compared sample with a bias or derivatives (shader model 6.8), a compared or offset access with A16 addresses, a
-//! load beside a store through a T# at an SGPR offset, loads and stores of cube images and every access to a
-//! multisampled one, TFE and LWE, 64-bit and D16 atomics, and the atomics DXIL has no operation for (`inc`, `dec` and
-//! the float ones).
+//! the program also stores to, a sample other than a plain one at level 0 or at a level from one a store may reach
+//! through another descriptor, a gather from one it also stores to, a gather with texel offsets from one a store may
+//! reach through another descriptor, a gather of other than one channel, at a level other than the constant 0 or at a
+//! level from derivatives or a bias, a sample with texel offsets, a compared sample with a bias or derivatives (shader
+//! model 6.8), a compared or offset access with A16 addresses, a load beside a store through a T# at an SGPR offset,
+//! loads and stores of cube images and every access to a multisampled one, TFE and LWE, 64-bit and D16 atomics, and
+//! the atomics DXIL has no operation for (`inc`, `dec` and the float ones).
 
 use std::collections::HashMap;
 
@@ -275,11 +276,11 @@ pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut Plac
                 true => Some(sampler_of(sources, native, (b, i), inst.op, m.ssamp, statics, &mut follows)?),
                 false => None,
             };
-            found.push(((b, i), inst.op, m.dim, Bound { place, view, sampler, gather: is_gather(inst.op) }));
+            found.push(((b, i), inst.op, Bound { place, view, sampler, gather: is_gather(inst.op) }));
         }
     }
-    let stores: Vec<Bound> = found.iter().filter(|(_, op, _, _)| writes(*op)).map(|(_, _, _, b)| b.clone()).collect();
-    for (_, op, dim, at) in &mut found {
+    let stores: Vec<Bound> = found.iter().filter(|(_, op, _)| writes(*op)).map(|(_, _, b)| b.clone()).collect();
+    for (_, op, at) in &mut found {
         if writes(*op) {
             continue;
         }
@@ -320,9 +321,6 @@ pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut Plac
             View::Write if is_sample(*op) => {
                 return Err(Refusal::Form(*op, "a sample from an image the program also stores to"));
             }
-            View::WriteIfStoredAt(_) if is_sample(*op) && *dim == 3 => {
-                return Err(Refusal::Form(*op, "a cube sample from an image a store may reach through another descriptor"));
-            }
             View::WriteIfStoredAt(_) if is_sample(*op) && !matches!(sampling(*op), Some(PLAIN_LZ | PLAIN_L)) => {
                 return Err(Refusal::Form(
                     *op,
@@ -332,7 +330,7 @@ pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut Plac
             _ => {}
         }
     }
-    Ok((found.into_iter().map(|(at, _, _, b)| (at, b)).collect(), follows))
+    Ok((found.into_iter().map(|(at, _, b)| (at, b)).collect(), follows))
 }
 
 /// Why a T# of constant zeros is refused: a null descriptor, which the hardware reads as 0 and writes nowhere through.
@@ -528,13 +526,16 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     let reference = compared.then(|| float_at(cx, regs[lead - 1]));
     let gradients: Vec<Value> = regs[lead..lead + gradients].iter().map(|&r| float_at(cx, r)).collect();
     let address = components(cx, &regs[lead + gradients.len()..], comps, m.a16, sampling);
-    let (address, gradients) = match cube {
-        true => {
-            let word4 = cx.get(Slot::from(m.srsrc) + 4);
-            cube_direction(cx, &address, &gradients, word4)
-        }
-        false => (address, gradients),
+    let on_face = cube.then(|| {
+        let word4 = cx.get(Slot::from(m.srsrc) + 4);
+        let (face, cube) = cube_face(cx, address[2], word4);
+        OnFace { s: address[0], t: address[1], face, cube }
+    });
+    let (address, gradients) = match on_face {
+        Some(at) => cube_direction(cx, &address, &gradients, at),
+        None => (address, gradients),
     };
+    let sample_coords = if cube { 4 } else { coords };
     let undef = cx.b.module.undef(cx.t.i32);
     let class = number_class(cx, m.srsrc);
     if let Some(a) = atomic(op) {
@@ -542,11 +543,10 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         let at: Vec<Value> = (0..3).map(|c| if c < coords { address[c] } else { undef }).collect();
         return image_atomic(cx, m, a, kind, write, class, &at);
     }
-    let level = (op == Op::ImageSampleL).then(|| address[coords]);
+    let level = (op == Op::ImageSampleL).then(|| address[sample_coords]);
     let (class, views, write) = views(cx, &bound, position, read, class, m, level);
     let word3 = (!store && views.contains(&true)).then(|| cx.get(Slot::from(m.srsrc) + 3));
     let sampler = bound.sampler.as_ref().map(|at| sampler_of_bound(cx, at, compared));
-    let sample_coords = if cube { 4 } else { coords };
     let lod = match lod {
         Some(Lod::Level) => address[sample_coords],
         _ if sampling => cx.f32(0.0),
@@ -571,7 +571,8 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         cx.b.at(block);
         let float = ty == F32;
         let index = if written { write.expect("a write view's index") } else { read };
-        let view = cx.heap_view(index, kind, written, ty | 4 << 8, false);
+        let view_kind = if written && cube { shape::TEXTURE_2D_ARRAY } else { kind };
+        let view = cx.heap_view(index, view_kind, written, ty | 4 << 8, false);
         if store {
             let (value_ty, suffix) = if float { (cx.t.f32, "f32") } else { (cx.t.i32, "i32") };
             let values: Vec<Value> = data.iter().map(|&d| store_value(cx, d, ty, m.d16)).collect();
@@ -618,7 +619,10 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
                     let above = level_above_0(cx, m.ssamp, level);
                     minified = cx.b.bin(BinOp::Or, minified, above);
                 }
-                filtered(cx, view, &filter, &address[..coords], m.dim, minified)
+                match on_face {
+                    Some(at) => filtered_cube(cx, view, &filter, at, minified),
+                    None => filtered(cx, view, &filter, &address[..coords], m.dim, minified),
+                }
             } else if sampling {
                 nearest(cx, view, written, &address[..coords], m.dim, float)
             } else {
@@ -1214,24 +1218,13 @@ fn sampled_at(
         .collect()
 }
 
-/// A cube sample's address as the host's cube-array views take it. The console gives a face's coordinates `s` and
-/// `t`, each in [1, 2] across the face (`v_cubesc`/`v_cubetc` over twice the major axis, plus 1.5), and the face,
-/// eight to a layer of a cube array (`v_cubeid` plus 8 times the layer), its nearest integer read; a face past 5 reads
-/// as 5. The face's slice, six to a layer from the T#'s first one, is clamped to its last whole cube's last slice
-/// (`word4`, the T#'s fourth word, holds its first and last slices), so a layer past the last cube reads that cube's
-/// face 5 as the console clamps the slice, where the host would clamp the cube and keep the face. The host takes a direction and the cube: the major axis ±1 and the other two 2(s - 1.5) and 2(t - 1.5),
-/// signed as `v_cubesc` and `v_cubetc` sign them, exact for s and t in [1, 2], so the host's projection gives the face
-/// and coordinates back. Derivatives of s and t become the direction's, twice them along the face's axes and 0 along
-/// the major one, which the same projection turns back into them. Returns x, y, z and the cube, then the address's
-/// level if it has one; and the direction's derivatives, three along x then three along y.
-fn cube_direction(cx: &mut Ctx<'_, '_>, a: &[Value], g: &[Value], word4: Value) -> (Vec<Value>, Vec<Value>) {
-    let (half, two, one, minus_one, zero) = (cx.f32(1.5), cx.f32(2.0), cx.f32(1.0), cx.f32(-1.0), cx.f32(0.0));
-    let along = |cx: &mut Ctx<'_, '_>, x: Value| {
-        let x = cx.b.bin(BinOp::Sub, x, half);
-        cx.b.bin(BinOp::Mul, x, two)
-    };
-    let (sc, tc) = (along(cx, a[0]), along(cx, a[1]));
-    let id = cx.op_call("dx.op.unary.f32", 26, cx.t.f32, &[cx.t.f32], RN, &[a[2]]);
+/// A cube sample's face and cube (i32s) from the face the console gives, eight to a layer of a cube array (`v_cubeid`
+/// plus 8 times the layer), its nearest integer read; a face past 5 reads as 5. The face's slice, six to a layer from
+/// the T#'s first one, is clamped to its last whole cube's last slice (`word4`, the T#'s fourth word, holds its first
+/// and last slices), so a layer past the last cube reads that cube's face 5 as the console clamps the slice, where the
+/// host would clamp the cube and keep the face.
+fn cube_face(cx: &mut Ctx<'_, '_>, id: Value, word4: Value) -> (Value, Value) {
+    let id = cx.op_call("dx.op.unary.f32", 26, cx.t.f32, &[cx.t.f32], RN, &[id]);
     let id = cx.b.cast(CastOp::FPToSI, id, cx.t.i32);
     let zero_i = cx.i32(0);
     let id = cx.op_call("dx.op.binary.i32", 37, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[id, zero_i]);
@@ -1252,9 +1245,34 @@ fn cube_direction(cx: &mut Ctx<'_, '_>, a: &[Value], g: &[Value], word4: Value) 
     let end = cx.b.bin(BinOp::Sub, end, one_i);
     let slice = cx.op_call("dx.op.binary.i32", 38, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[slice, end]);
     let slice = cx.op_call("dx.op.binary.i32", 37, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[slice, zero_i]);
-    let face = cx.b.bin(BinOp::URem, slice, six);
-    let layer = cx.b.bin(BinOp::UDiv, slice, six);
-    let layer = cx.b.cast(CastOp::UIToFP, layer, cx.t.f32);
+    (cx.b.bin(BinOp::URem, slice, six), cx.b.bin(BinOp::UDiv, slice, six))
+}
+
+/// Where a cube sample is on the console: the face's coordinates `s` and `t` (f32s), each in [1, 2] across the face
+/// (`v_cubesc`/`v_cubetc` over twice the major axis, plus 1.5), and the face and cube [`cube_face`] reads (i32s).
+#[derive(Clone, Copy)]
+struct OnFace {
+    s: Value,
+    t: Value,
+    face: Value,
+    cube: Value,
+}
+
+/// A cube sample's address as the host's cube-array views take it, from where it is on the console (`at`; `a` the
+/// address, the level after its first three). The host takes a direction and the cube: the major axis ±1 and the other
+/// two 2(s - 1.5) and 2(t - 1.5), signed as `v_cubesc` and `v_cubetc` sign them, exact for s and t in [1, 2], so the
+/// host's projection gives the face and coordinates back. Derivatives of s and t become the direction's, twice them
+/// along the face's axes and 0 along the major one, which the same projection turns back into them. Returns x, y, z and
+/// the cube, then the address's level if it has one; and the direction's derivatives, three along x then three along y.
+fn cube_direction(cx: &mut Ctx<'_, '_>, a: &[Value], g: &[Value], at: OnFace) -> (Vec<Value>, Vec<Value>) {
+    let (half, two, one, minus_one, zero) = (cx.f32(1.5), cx.f32(2.0), cx.f32(1.0), cx.f32(-1.0), cx.f32(0.0));
+    let along = |cx: &mut Ctx<'_, '_>, x: Value| {
+        let x = cx.b.bin(BinOp::Sub, x, half);
+        cx.b.bin(BinOp::Mul, x, two)
+    };
+    let (sc, tc) = (along(cx, at.s), along(cx, at.t));
+    let face = at.face;
+    let layer = cx.b.cast(CastOp::UIToFP, at.cube, cx.t.f32);
     let is: Vec<Value> = (0..5)
         .map(|f| {
             let k = cx.i32(f);
@@ -1330,6 +1348,8 @@ struct Filter {
     clamp: [Value; 3],
     /// BORDER_COLOR_TYPE: an index into [`BORDERS`] (i32).
     border: Value,
+    /// Whether a cube's footprint wraps onto the faces beside it: DISABLE_CUBE_WRAP (word 0, bit 28) clear (i1).
+    wrap: Value,
 }
 
 /// The border colours BORDER_COLOR_TYPE names but the table's.
@@ -1357,7 +1377,10 @@ impl Filter {
         });
         let clamp = [0, 3, 6].map(|shift| field(cx, w0, shift, 7));
         let border = field(cx, w3, 30, 3);
-        Filter { linear, clamp, border }
+        let disabled = field(cx, w0, 28, 1);
+        let zero = cx.i32(0);
+        let wrap = cx.b.cmp(Pred::IEq, disabled, zero);
+        Filter { linear, clamp, border, wrap }
     }
 
     /// Whether the S# in SGPRs from `ssamp` asks for what [`filtered`] or [`gathered_written`] doesn't do: unnormalized
@@ -1521,6 +1544,164 @@ fn filtered_as(cx: &mut Ctx<'_, '_>, view: Value, f: &Filter, linear: bool, c: &
         sum = if sum.is_empty() { values } else { sum.iter().zip(values).map(|(&s, v)| cx.b.bin(BinOp::Add, s, v)).collect() };
     }
     sum.into_iter().map(|v| cx.bitcast(v, cx.t.i32)).collect()
+}
+
+/// A float cube's sample at level 0 through the write view `view`, a 2D array of six faces a cube, filtered here as
+/// `f` says at `at`. With the S#'s cube wrap, as the console's cube addressing does ([`seamless`]); without it
+/// (DISABLE_CUBE_WRAP, which RADV sets for Vulkan's non-seamless cube maps), each face alone as a 2D array's slice with
+/// the S#'s addressing and border colour ([`filtered`]). Its four channels as raw bits.
+fn filtered_cube(cx: &mut Ctx<'_, '_>, view: Value, f: &Filter, at: OnFace, minified: Value) -> Vec<Value> {
+    let [mag, min] = f.linear;
+    let linear = cx.b.select(minified, min, mag);
+    let wrapped = seamless(cx, view, linear, at);
+    let one = cx.f32(1.0);
+    let (u, v) = (cx.b.bin(BinOp::Sub, at.s, one), cx.b.bin(BinOp::Sub, at.t, one));
+    let six = cx.i32(6);
+    let slice = cx.b.bin(BinOp::Mul, at.cube, six);
+    let slice = cx.b.bin(BinOp::Add, slice, at.face);
+    let slice = cx.b.cast(CastOp::UIToFP, slice, cx.t.f32);
+    let alone = filtered(cx, view, f, &[u, v, slice], 5, minified);
+    wrapped.into_iter().zip(alone).map(|(a, b)| cx.b.select(f.wrap, a, b)).collect()
+}
+
+/// One third, which a cube corner's missing texel's weight is multiplied by.
+const THIRD: f32 = 1.0 / 3.0;
+
+/// A float cube's sample at level 0 through the write view `view` at `at`, filtered here across the faces as the
+/// console's cube wrap does, ignoring the S#'s address modes (D3D11.3's TextureCube edge and corner handling, Vulkan's
+/// cube map edge handling): the face coordinates are clamped to it, point takes the texel under them, and of a bilinear
+/// footprint, a tap off the face in one axis reads the texel beside the edge on the face there ([`beside`]) and one off
+/// it in both, a corner the faces don't have, is dropped and its weight shared evenly among the other three, the sum
+/// taken in the order the reference interpreter takes it. Point when `linear` is false. Its four channels as raw bits.
+fn seamless(cx: &mut Ctx<'_, '_>, view: Value, linear: Value, at: OnFace) -> Vec<Value> {
+    let undef = cx.b.module.undef(cx.t.i32);
+    let dims_ty = cx.b.module.ty(Type::Struct(Some("dx.types.Dimensions".into()), vec![cx.t.i32; 4]));
+    let dims = cx.op_call("dx.op.getDimensions", 72, dims_ty, &[cx.t.handle, cx.t.i32], RO, &[view, undef]);
+    let n = cx.b.extract_value(dims, 0);
+    let nf = cx.b.cast(CastOp::UIToFP, n, cx.t.f32);
+    let (zero, one, half) = (cx.f32(0.0), cx.f32(1.0), cx.f32(0.5));
+    let six = cx.i32(6);
+    let base = cx.b.bin(BinOp::Mul, at.cube, six);
+    let floor = |cx: &mut Ctx<'_, '_>, x: Value| cx.op_call("dx.op.unary.f32", 27, cx.t.f32, &[cx.t.f32], RN, &[x]);
+    let across = |cx: &mut Ctx<'_, '_>, c: Value| {
+        let x = cx.b.bin(BinOp::Sub, c, one);
+        let x = cx.op_call("dx.op.binary.f32", 35, cx.t.f32, &[cx.t.f32, cx.t.f32], RN, &[x, zero]);
+        let x = cx.op_call("dx.op.binary.f32", 36, cx.t.f32, &[cx.t.f32, cx.t.f32], RN, &[x, one]);
+        cx.b.bin(BinOp::Mul, x, nf)
+    };
+    let (x, y) = (across(cx, at.s), across(cx, at.t));
+    let load = |cx: &mut Ctx<'_, '_>, face: Value, i: Value, j: Value| {
+        let slice = cx.b.bin(BinOp::Add, base, face);
+        texture_load(cx, view, undef, &[i, j, slice], true).into_iter().map(|t| cx.bitcast(t, cx.t.f32)).collect::<Vec<_>>()
+    };
+    let one_i = cx.i32(1);
+    let last = cx.b.bin(BinOp::Sub, n, one_i);
+    let near = |cx: &mut Ctx<'_, '_>, x: Value| {
+        let i = floor(cx, x);
+        let i = cx.b.cast(CastOp::FPToSI, i, cx.t.i32);
+        clamped(cx, i, last)
+    };
+    let (i, j) = (near(cx, x), near(cx, y));
+    let point = load(cx, at.face, i, j);
+    let corner = |cx: &mut Ctx<'_, '_>, x: Value| {
+        let x = cx.b.bin(BinOp::Sub, x, half);
+        let below = floor(cx, x);
+        let fraction = cx.b.bin(BinOp::Sub, x, below);
+        let rest = cx.b.bin(BinOp::Sub, one, fraction);
+        let i = cx.b.cast(CastOp::FPToSI, below, cx.t.i32);
+        let next = cx.b.bin(BinOp::Add, i, one_i);
+        [(i, rest), (next, fraction)]
+    };
+    let (xs, ys) = (corner(cx, x), corner(cx, y));
+    let mut taps = Vec::new();
+    for &(i, wx) in &xs {
+        for &(j, wy) in &ys {
+            let w = cx.b.bin(BinOp::Mul, wx, wy);
+            let off_i = cx.b.cmp(Pred::IUge, i, n);
+            let off_j = cx.b.cmp(Pred::IUge, j, n);
+            let missing = cx.b.bin(BinOp::And, off_i, off_j);
+            let (face, i, j) = beside(cx, n, at.face, i, j);
+            let texel = load(cx, face, i, j);
+            taps.push((w, missing, texel));
+        }
+    }
+    let mut missing_weight = zero;
+    for &(w, missing, _) in &taps {
+        let w = cx.b.select(missing, w, zero);
+        missing_weight = cx.b.bin(BinOp::Add, missing_weight, w);
+    }
+    let third = cx.f32(THIRD);
+    let share = cx.b.bin(BinOp::Mul, missing_weight, third);
+    let mut sum: Vec<Value> = Vec::new();
+    for (w, missing, texel) in taps {
+        let w = cx.b.bin(BinOp::Add, w, share);
+        let values: Vec<Value> = texel
+            .into_iter()
+            .map(|t| {
+                let v = cx.b.bin(BinOp::Mul, w, t);
+                cx.b.select(missing, zero, v)
+            })
+            .collect();
+        sum = if sum.is_empty() { values } else { sum.iter().zip(values).map(|(&s, v)| cx.b.bin(BinOp::Add, s, v)).collect() };
+    }
+    sum.into_iter()
+        .zip(point)
+        .map(|(b, p)| {
+            let v = cx.b.select(linear, b, p);
+            cx.bitcast(v, cx.t.i32)
+        })
+        .collect()
+}
+
+/// The face and texel (i32s) a cube's texel `i`, `j` of face `face`, `n` texels square, is: itself on the face, and off
+/// it in one axis the texel beside the edge on the face there. The texel's centre, in units of half a texel from the
+/// face's centre, is the direction (2i + 1 - n, 2j + 1 - n) along the face's axes and n along its major one, as
+/// `v_cubesc` and `v_cubetc` sign them; its major axis, which `v_cubeid` picks, is the face it is on, and its
+/// coordinates there turn back into a texel, the old major axis's ±n the edge's row or column.
+fn beside(cx: &mut Ctx<'_, '_>, n: Value, face: Value, i: Value, j: Value) -> (Value, Value, Value) {
+    let (one, two, zero) = (cx.i32(1), cx.i32(2), cx.i32(0));
+    let centre = |cx: &mut Ctx<'_, '_>, i: Value| {
+        let x = cx.b.bin(BinOp::Mul, i, two);
+        let x = cx.b.bin(BinOp::Add, x, one);
+        cx.b.bin(BinOp::Sub, x, n)
+    };
+    let (sc, tc) = (centre(cx, i), centre(cx, j));
+    let neg = |cx: &mut Ctx<'_, '_>, x: Value| cx.b.bin(BinOp::Sub, zero, x);
+    let (nsc, ntc, nn) = (neg(cx, sc), neg(cx, tc), neg(cx, n));
+    let pick = |cx: &mut Ctx<'_, '_>, face: Value, by_face: [Value; 6]| {
+        (0..5).rev().fold(by_face[5], |r, f| {
+            let k = cx.i32(f as i64);
+            let is = cx.b.cmp(Pred::IEq, face, k);
+            cx.b.select(is, by_face[f], r)
+        })
+    };
+    let x = pick(cx, face, [n, nn, sc, sc, sc, nsc]);
+    let y = pick(cx, face, [ntc, ntc, n, nn, ntc, ntc]);
+    let z = pick(cx, face, [nsc, sc, tc, ntc, n, nn]);
+    let (nx, ny, nz) = (neg(cx, x), neg(cx, y), neg(cx, z));
+    let abs = |cx: &mut Ctx<'_, '_>, v: Value, nv: Value| cx.op_call("dx.op.binary.i32", 37, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[v, nv]);
+    let (ax, ay, az) = (abs(cx, x, nx), abs(cx, y, ny), abs(cx, z, nz));
+    let sign = |cx: &mut Ctx<'_, '_>, v: Value, positive: i64| {
+        let is = cx.b.cmp(Pred::ISlt, v, zero);
+        let (p, m) = (cx.i32(positive), cx.i32(positive + 1));
+        cx.b.select(is, m, p)
+    };
+    let z_over_x = cx.b.cmp(Pred::ISge, az, ax);
+    let z_over_y = cx.b.cmp(Pred::ISge, az, ay);
+    let z_major = cx.b.bin(BinOp::And, z_over_x, z_over_y);
+    let y_major = cx.b.cmp(Pred::ISge, ay, ax);
+    let (fz, fy, fx) = (sign(cx, z, 4), sign(cx, y, 2), sign(cx, x, 0));
+    let to = cx.b.select(y_major, fy, fx);
+    let to = cx.b.select(z_major, fz, to);
+    let s = pick(cx, to, [nz, z, x, x, x, nx]);
+    let t = pick(cx, to, [ny, ny, z, nz, ny, ny]);
+    let last = cx.b.bin(BinOp::Sub, n, one);
+    let texel = |cx: &mut Ctx<'_, '_>, c: Value| {
+        let x = cx.b.bin(BinOp::Add, c, last);
+        let x = cx.b.bin(BinOp::AShr, x, one);
+        clamped(cx, x, last)
+    };
+    (to, texel(cx, s), texel(cx, t))
 }
 
 /// Texel `i` of an axis `n` texels long under SQ_TEX_CLAMP `mode`, as the host addresses it, and for a border mode
