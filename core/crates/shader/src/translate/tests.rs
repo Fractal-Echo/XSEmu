@@ -126,14 +126,8 @@ fn loops_and_divergence_translate_to_valid_dxil() {
 
 #[test]
 fn what_isnt_translated_is_refused_by_name() {
-    let p = cs(
-        assemble(vec![
-            Item::I(inst(Op::SGetpcB64, Fields::Sop1 { sdst: Operand::Sgpr(0), src0: Operand::Null })),
-            Item::I(sopp(Op::SEndpgm, 0)),
-        ]),
-        0,
-    );
-    assert_eq!(translate(&p).unwrap_err(), Refusal::Op(Op::SGetpcB64));
+    let p = cs(assemble(vec![Item::I(sopp(Op::SSendmsg, 0)), Item::I(sopp(Op::SEndpgm, 0))]), 0);
+    assert_eq!(translate(&p).unwrap_err(), Refusal::Op(Op::SSendmsg));
 }
 
 #[test]

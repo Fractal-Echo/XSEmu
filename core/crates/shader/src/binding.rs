@@ -5,7 +5,8 @@
 //! Every translated pipeline has the same root signature, so a pipeline is a cache key of its shaders alone:
 //!
 //! - [`USER_DATA`] (`b0, space 0`): a root CBV per stage, holding that stage's user SGPRs as the console would have
-//!   loaded them from its user-data writes, dword `i` for `s[i]` ([`MAX_USER_SGPRS`] at most).
+//!   loaded them from its user-data writes, dword `i` for `s[i]` ([`MAX_USER_SGPRS`] at most), and at
+//!   [`CODE_ADDRESS_DWORD`] the GPU address of the stage's code, which `s_getpc_b64` reads.
 //! - [`BINDINGS`] (`b1, space 0`): a root CBV shared by all stages, holding [`Bindings`]: where the directory's two
 //!   levels and the two remaps are, and one resolved remap index per descriptor-table root parameter.
 //! - Every resource is reached through SM 6.6's `ResourceDescriptorHeap` and `SamplerDescriptorHeap`.
@@ -38,6 +39,11 @@ pub const USER_DATA: u32 = 0;
 pub const BINDINGS: u32 = 1;
 /// User SGPRs a stage can be given (GFX10's user-data registers per stage).
 pub const MAX_USER_SGPRS: u32 = 32;
+/// The `b0` dwords (low, then high) holding the GPU address of the stage's first code dword: the binder's copy of the
+/// program's code as stored (a pixel program's with its exports patched, `NativeProgram::code_with_exports`), data
+/// after `s_endpgm` included, mapped in the directory for as long as the pipeline lives. A program reads it when
+/// `Translated::code_address` says so; in the translation alone it would key the cache on where the copy sits.
+pub const CODE_ADDRESS_DWORD: u32 = MAX_USER_SGPRS;
 
 /// Root parameters a console root signature can have, and so the length of [`Bindings::tables`].
 pub const MAX_TABLES: usize = 64;
