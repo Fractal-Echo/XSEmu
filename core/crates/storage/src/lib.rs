@@ -11,6 +11,7 @@
 //! answers and the log and the overlay say so ([`status`]).
 
 pub mod abi;
+pub mod bcpack;
 #[cfg(windows)]
 mod com;
 #[cfg(windows)]

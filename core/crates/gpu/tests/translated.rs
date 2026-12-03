@@ -71,6 +71,7 @@ fn translated_programs_compute_what_the_reference_does() {
     let device =
         if std::env::var_os("XSEMU_DISPATCH_HARDWARE").is_some() { xsemu_gpu::dispatch::hardware() } else { xsemu_gpu::dispatch::warp() };
     eprintln!("device: {}", device.as_ref().map_or("none", |d| d.caps.adapter.as_str()));
+    eprintln!("cpu: {}", std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_default());
     let warp = match device {
         Ok(warp) => warp,
         Err(e) if std::env::var_os("XSEMU_REQUIRE_WARP").is_none() => {
