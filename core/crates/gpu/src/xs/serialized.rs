@@ -16,7 +16,8 @@
 //! graphics description u64 root signature, then (u64 address, u64 bytes) of: the registers, the pipeline words, the
 //!                      pixel program's code and metadata, the vertex program's code and metadata, then zeros
 //! registers (0x184)    VGT_SHADER_STAGES_EN at 0x0C, the VS's PGM_RSRC1/2 at 0x38, the PS's at 0x4C, then
-//!                      SPI_PS_INPUT_ENA, SPI_PS_IN_CONTROL, at 0x68 DB_SHADER_CONTROL, at 0xD0 CB_BLEND0..7_CONTROL
+//!                      SPI_PS_INPUT_ENA, SPI_PS_IN_CONTROL, at 0x68 DB_SHADER_CONTROL, at 0x70 SPI_SHADER_COL_FORMAT, at
+//!                      0xD0 CB_BLEND0..7_CONTROL
 //! pipeline words       render targets at 0x0C, the first one's DXGI format, the sample mask at 0x1C, the primitive
 //!                      topology type (a byte) at 0x26, the sample count and quality at 0x28, at 0x4C the input
 //!                      layout's element count, then each element: u32 name length, the name, semantic index, format,
@@ -34,7 +35,7 @@
 //! root constants in those up to the next parameter's; a static sampler's words are in the code.
 
 use super::graphics::{DepthStencil, Face, Graphics, Rasterizer, TargetBlend};
-use xsemu_shader::container::native::{ComputeIo, PsInput, ResourceKind, RootParam, RootType, Usage, UsedResource, VsOutput};
+use xsemu_shader::container::native::{ComputeIo, ExportFormat, PsInput, ResourceKind, RootParam, RootType, Usage, UsedResource, VsOutput};
 use xsemu_shader::container::{HwStage, NativeProgram, StageIo, Wave};
 use xsemu_shader::ir::Program;
 use xsemu_shader::isa::Fields;
@@ -220,6 +221,8 @@ mod at {
     pub const PS_INPUT_ENA: usize = 0x58;
     pub const PS_IN_CONTROL: usize = 0x5C;
     pub const DB_SHADER_CONTROL: usize = 0x68;
+    /// SPI_SHADER_COL_FORMAT.
+    pub const COL_FORMAT: usize = 0x70;
     /// CB_BLEND0_CONTROL to CB_BLEND7_CONTROL.
     pub const BLEND: usize = 0xD0;
     /// The pipeline block: its render targets, the first one's format, the sample mask, the primitive topology type
@@ -308,10 +311,38 @@ pub fn graphics(registers: &[u8], pipeline: &[u8], vertex: (&[u8], &[u8]), pixel
         lds_bytes: 0,
         layout: ps_layout,
         used: ps_used,
-        io: StageIo::Ps { inputs, input_addr: r(at::PS_INPUT_ENA), db_shader_control: r(at::DB_SHADER_CONTROL), patches: Vec::new() },
+        io: StageIo::Ps {
+            inputs,
+            input_addr: r(at::PS_INPUT_ENA),
+            db_shader_control: r(at::DB_SHADER_CONTROL),
+            patches: Vec::new(),
+            exports: export_formats(r(at::COL_FORMAT))?,
+        },
         code: stage_code(pixel.0)?,
     };
     Ok(GraphicsPipeline { vertex, pixel, params, state: pipeline_state(pipeline)? })
+}
+
+/// Each colour target's export format, a nibble of SPI_SHADER_COL_FORMAT each, target 0 lowest.
+fn export_formats(col_format: u32) -> Result<[ExportFormat; 8], String> {
+    use ExportFormat::*;
+    let mut out = [Zero; 8];
+    for (k, f) in out.iter_mut().enumerate() {
+        *f = match (col_format >> (4 * k)) & 0xF {
+            0 => Zero,
+            1 => R32,
+            2 => Gr32,
+            3 => Ar32,
+            4 => Fp16,
+            5 => Unorm16,
+            6 => Snorm16,
+            7 => Uint16,
+            8 => Sint16,
+            9 => Abgr32,
+            n => return Err(format!("render target {k}'s export format {n} (SPI_SHADER_COL_FORMAT = {col_format:#x})")),
+        };
+    }
+    Ok(out)
 }
 
 fn vs_output(param: u8) -> VsOutput {
@@ -573,6 +604,7 @@ pub(crate) mod tests {
             (at::PS_INPUT_ENA, 2),
             (at::PS_IN_CONTROL, 1),
             (at::DB_SHADER_CONTROL, 0x10),
+            (at::COL_FORMAT, 4),
         ] {
             put(&mut r, at, word);
         }
@@ -610,7 +642,8 @@ pub(crate) mod tests {
         assert_eq!((g.vertex.stage, g.vertex.wave, g.vertex.vgprs), (HwStage::Vs, Wave::W64, 8));
         assert_eq!((g.pixel.stage, g.pixel.wave, g.pixel.vgprs), (HwStage::Ps, Wave::W64, 12));
         assert_eq!(g.vertex.io, StageIo::Vs { inputs: Vec::new(), outputs: vec![vs_output(0)] });
-        let StageIo::Ps { inputs, input_addr, db_shader_control, patches } = &g.pixel.io else { panic!("{:?}", g.pixel.io) };
+        let StageIo::Ps { inputs, input_addr, db_shader_control, patches, exports } = &g.pixel.io else { panic!("{:?}", g.pixel.io) };
+        assert_eq!(exports[..2], [ExportFormat::Fp16, ExportFormat::Zero], "target 0's from SPI_SHADER_COL_FORMAT");
         assert_eq!((inputs.len(), inputs[0].row, inputs[0].attr, inputs[0].mask), (1, 0, 0, 0x3), "the components param0 writes");
         assert_eq!((*input_addr, *db_shader_control, patches.len()), (2, 0x10, 0));
         assert_eq!(g.params, vec![(0, 0)]);
@@ -645,6 +678,9 @@ pub(crate) mod tests {
         let mut targets = words.clone();
         put(&mut targets, at::TARGETS, 2);
         assert!(refused(&graphics_registers(), &targets).contains("2 render targets"));
+        let mut format = graphics_registers();
+        put(&mut format, at::COL_FORMAT, 0xA0);
+        assert!(refused(&format, &words).contains("render target 1's export format 10"));
         let compute_meta = bytes(&[0x403, 0, 0, 0, 0, 0, END, 0, 0, 0, 0, 0, 0, 0]);
         let r = graphics(&graphics_registers(), &words, (&vs, &compute_meta), (&ps, &meta)).unwrap_err();
         assert!(r.contains("stage metadata of an unknown kind"), "{r}");
