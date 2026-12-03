@@ -18,6 +18,12 @@ pub struct Counters {
     pub completed: AtomicU64,
     pub inflated: AtomicU64,
     pub inflate_failures: AtomicU64,
+    /// BCPack requests (zlib first or not), those that failed, the bytes they wrote and the time
+    /// spent unpacking them.
+    pub unpacked: AtomicU64,
+    pub unpack_failures: AtomicU64,
+    pub unpacked_bytes: AtomicU64,
+    pub unpack_ns: AtomicU64,
     /// Destinations the CPU can't write: not committed, read-only, or a GPU-only resource's range.
     pub unwritable: AtomicU64,
     pub files_open: AtomicU64,
@@ -77,6 +83,10 @@ impl Counters {
             completed: Z,
             inflated: Z,
             inflate_failures: Z,
+            unpacked: Z,
+            unpack_failures: Z,
+            unpacked_bytes: Z,
+            unpack_ns: Z,
             unwritable: Z,
             files_open: Z,
             files_max: Z,
@@ -168,8 +178,8 @@ impl Counters {
         s.pending_storage_requests = get32(&self.in_flight);
         s.total_storage_requests = get32(&self.requests);
         s.storage_errors = get32(&self.failures);
-        s.total_decompression_requests = get32(&self.inflated);
-        s.decompression_errors = get32(&self.inflate_failures);
+        s.total_decompression_requests = get32(&self.inflated).saturating_add(get32(&self.unpacked));
+        s.decompression_errors = get32(&self.inflate_failures).saturating_add(get32(&self.unpack_failures));
         s.current_open_files = get32(&self.files_open);
         s.max_open_files = get32(&self.files_max);
         s.cumulative_open_files = get32(&self.files_opened);
@@ -200,6 +210,17 @@ impl Counters {
                 get(&self.latency_max_ns) as f64 / 1e6
             ),
         ];
+        let unpacked = get(&self.unpacked);
+        if unpacked > 0 {
+            let secs = get(&self.unpack_ns) as f64 / 1e9;
+            let bytes = get(&self.unpacked_bytes) as f64;
+            let rate = if secs > 0.0 { bytes / MB / secs } else { 0.0 };
+            lines.push(format!(
+                "BCPack: {unpacked} unpacked, {:.1} MB, {rate:.0} MB/s a worker, {} failed",
+                bytes / MB,
+                get(&self.unpack_failures)
+            ));
+        }
         let mut refused: Vec<String> = self.refused.counts().into_iter().map(|(name, n)| format!("{name} x{n}")).collect();
         if get(&self.unwritable) > 0 {
             refused.push(format!("destination the CPU can't write x{}", get(&self.unwritable)));
@@ -239,7 +260,7 @@ mod tests {
             cancellation_tag: 0,
             name: std::ptr::null(),
         };
-        let Err(Fails::Refused(refused)) = plan(&r, SOURCE_FILE) else { panic!("refused") };
+        let Err(Fails::Refused(refused)) = plan(&r, SOURCE_FILE, 0) else { panic!("refused") };
         c.refuse(refused);
         c.finished(1, false, true, 0);
         let lines = c.summary();

@@ -28,15 +28,17 @@ use xsemu_telemetry::thread::{Role, spawn};
 use crate::abi::{PRIORITY_COUNT, Request, S_OK, error};
 use crate::com::from_win32;
 use crate::factory::FileState;
-use crate::inflate;
 use crate::queue::QueueState;
 use crate::request::{Plan, Source, Transform};
 use crate::stats;
+use crate::{bcpack, inflate};
 
 /// Reads started and not yet finished, at most.
 const MAX_IN_FLIGHT: usize = 64;
-/// Completion threads.
-const WORKERS: usize = 2;
+/// Completion threads, which also inflate and unpack: half the PC's logical processors, 2 to 8.
+fn workers() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8))
+}
 /// The completion key of a file read; a memory source's packet carries `MEMORY`.
 const FILE: usize = 1;
 const MEMORY: usize = 2;
@@ -81,14 +83,14 @@ fn engine() -> Option<&'static Engine> {
     *ENGINE.get_or_init(|| {
         let _scope = owner_scope(Owner::Storage);
         // SAFETY: a new port with no file.
-        let port = unsafe { CreateIoCompletionPort(HANDLE(-1isize as *mut c_void), None, 0, WORKERS as u32) }.ok()?;
+        let port = unsafe { CreateIoCompletionPort(HANDLE(-1isize as *mut c_void), None, 0, workers() as u32) }.ok()?;
         let engine: &'static Engine = Box::leak(Box::new(Engine {
             port: port.0 as usize,
             waiting: Mutex::new(Waiting { by_priority: Default::default(), in_flight: 0 }),
             wake: Condvar::new(),
         }));
         spawn("storage.io.issue", Role::Io, move || issue(engine)).ok()?;
-        for i in 0..WORKERS {
+        for i in 0..workers() {
             spawn(&format!("storage.io.{i}"), Role::Io, move || complete(engine)).ok()?;
         }
         Some(engine)
@@ -199,14 +201,14 @@ fn begin(engine: &Engine, job: Job) -> Result<(), i32> {
     let Some(handle) = file.start_read() else { return fail(job, error::FILE_NOT_OPEN) };
     let staging = match plan.transform {
         Transform::Copy => Vec::new(),
-        Transform::Zlib => vec![0u8; plan.source_size as usize],
+        _ => vec![0u8; plan.source_size as usize],
     };
     let mut started = Box::new(Started { ov: OVERLAPPED::default(), job, staging });
     started.ov.Anonymous.Anonymous.Offset = offset as u32;
     started.ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
     let into = match plan.transform {
         Transform::Copy => plan.destination as *mut u8,
-        Transform::Zlib => started.staging.as_mut_ptr(),
+        _ => started.staging.as_mut_ptr(),
     };
     let raw = Box::into_raw(started);
     // SAFETY: `into` holds `source_size` writable bytes (checked above, or the staging buffer),
@@ -285,6 +287,20 @@ fn done(started: Started, key: usize, bytes: u32, failed: Option<windows::Win32:
                 stats::COUNTERS.inflate_failures.fetch_add(1, Ordering::Relaxed);
             })
         }
+        Transform::Bcpack { mode } => unpack(mode, source, dst),
+        Transform::ZlibBcpack { mode, intermediate } => {
+            let _scope = owner_scope(Owner::Storage);
+            let mut packed = vec![0u8; intermediate as usize];
+            stats::COUNTERS.inflated.fetch_add(1, Ordering::Relaxed);
+            match inflate::zlib(source, &mut packed) {
+                Ok(n) if n == packed.len() => unpack(mode, &packed, dst),
+                Ok(_) => Err(error::INVALID_INTERMEDIATE_SIZE),
+                Err(hr) => {
+                    stats::COUNTERS.inflate_failures.fetch_add(1, Ordering::Relaxed);
+                    Err(hr)
+                }
+            }
+        }
         Transform::Copy if key == MEMORY => {
             dst.copy_from_slice(source);
             Ok(dst.len())
@@ -295,6 +311,24 @@ fn done(started: Started, key: usize, bytes: u32, failed: Option<windows::Win32:
         Ok(n) => finish(job, S_OK, true, read, n as u64),
         Err(hr) => finish(job, hr, true, read, 0),
     }
+}
+
+/// Unpacks BCPack `src` in `mode` into all of `dst`, with the tables the plan was made for.
+fn unpack(mode: u8, src: &[u8], dst: &mut [u8]) -> Result<usize, i32> {
+    let start = Instant::now();
+    let _scope = owner_scope(Owner::Storage);
+    let result = match bcpack::tables() {
+        Some(tables) => bcpack::decode(mode, src, dst, tables).map(|()| dst.len()).map_err(|_| error::DECOMPRESSION_ERROR),
+        None => Err(error::DECOMPRESSION_ERROR),
+    };
+    let c = &stats::COUNTERS;
+    c.unpacked.fetch_add(1, Ordering::Relaxed);
+    c.unpack_ns.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    match result {
+        Ok(n) => c.unpacked_bytes.fetch_add(n as u64, Ordering::Relaxed),
+        Err(_) => c.unpack_failures.fetch_add(1, Ordering::Relaxed),
+    };
+    result
 }
 
 /// Whether every page of `[address, address + len)` is committed and has these protections.
