@@ -600,8 +600,10 @@ impl State {
 
     /// `image_load`, `image_load_mip` and `image_store` of a linear image laid out as [`super::linear_pitches`] has it,
     /// with the identity DST_SEL and one mip: in each lane EXEC enables, at the texel its address VGPRs name, nothing
-    /// outside the image (a load reads 0 in every channel there). A load gives the channels `dmask` picks; a store
-    /// writes four, packed as integers (wrapped to the channel's width) or 32-bit floats.
+    /// outside the image. Outside it a load reads 0 in the format's channels and the defaults in the missing ones (0,
+    /// and 1 for alpha), as D3D defines it and WARP gives it; the console's hardware is assumed to agree. A load gives
+    /// the channels `dmask` picks; a store writes four, packed as integers (wrapped to the channel's width) or 32-bit
+    /// floats.
     fn image(&mut self, op: Op, m: &Mimg, memory: &mut [(u64, Vec<u8>)]) -> Result<(), String> {
         let name = op.name();
         if !matches!(name, "image_load" | "image_load_mip" | "image_store") || m.nsa || m.a16 || m.d16 || m.tfe || m.lwe {
@@ -661,19 +663,16 @@ impl State {
                 }
                 continue;
             }
-            let mut channels = [0; 4];
-            if inside {
-                channels = [0, 0, 0, one];
-                let mut bits = 0u128;
-                for k in 0..u64::from(bytes) {
-                    let b = at + k;
-                    bits |= u128::from(dword(memory, b & !3) >> (8 * (b & 3)) & 0xFF) << (8 * k);
-                }
-                let mut shift = 0;
-                for (c, &w) in widths.iter().enumerate() {
-                    channels[c] = convert((bits >> shift) as u32 & (((1u64 << w) - 1) as u32), w, number);
-                    shift += w;
-                }
+            let mut channels = [0, 0, 0, one];
+            let mut bits = 0u128;
+            for k in (0..u64::from(bytes)).filter(|_| inside) {
+                let b = at + k;
+                bits |= u128::from(dword(memory, b & !3) >> (8 * (b & 3)) & 0xFF) << (8 * k);
+            }
+            let mut shift = 0;
+            for (c, &w) in widths.iter().enumerate() {
+                channels[c] = convert((bits >> shift) as u32 & (((1u64 << w) - 1) as u32), w, number);
+                shift += w;
             }
             let picked: Vec<u32> = (0..4).filter(|c| m.dmask >> c & 1 != 0).map(|c| channels[c]).collect();
             for (k, v) in picked.into_iter().enumerate() {

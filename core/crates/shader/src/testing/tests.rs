@@ -118,7 +118,7 @@ fn the_reference_reads_images_at_their_texels_and_nothing_outside() {
     assert_eq!(d[14], d[0], "mip 0 through image_load_mip");
     let outside = dump_of(&case, 0, 13);
     assert_eq!(&outside[..4], &[0; 4], "x 5 is past a width of 5");
-    assert_eq!(outside[5], 0, "outside, alpha too reads 0");
+    assert_eq!(outside[5], 1, "outside, a missing alpha still reads 1");
     let next_mip = dump_of(&case, 0, 17);
     assert_eq!(next_mip[14], 0, "mip 1 of a one-mip image");
 }
