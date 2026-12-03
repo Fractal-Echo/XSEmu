@@ -13,6 +13,7 @@ use super::device::DESCRIPTOR_SIZES;
 use super::failures::failed;
 use super::list::{Draw, GraphicsList, List, Recorder};
 use super::resource::target_at;
+use xsemu_shader::binding::{VERTEX_BUFFER_SLOTS, vertex_buffer};
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
@@ -28,6 +29,8 @@ pub struct DrawState {
     pub stencil_ref: u32,
     /// The index buffer at its host address.
     pub index: Option<D3D12_INDEX_BUFFER_VIEW>,
+    /// Each input-assembler slot's V#, for `b1`: translated vertex programs fetch their own vertices.
+    pub vertex_buffers: [[u32; 4]; VERTEX_BUFFER_SLOTS as usize],
     /// Whether the segment being recorded has all of it.
     pub applied: bool,
 }
@@ -44,6 +47,7 @@ impl Default for DrawState {
             blend_factor: [1.0; 4],
             stencil_ref: 0,
             index: None,
+            vertex_buffers: [[0; 4]; VERTEX_BUFFER_SLOTS as usize],
             applied: false,
         }
     }
@@ -201,6 +205,31 @@ unsafe extern "system" fn set_index_buffer(p: *mut Com<GraphicsList>, view: *con
     rec(p).draw_state(|s| s.index = host);
 }
 
+/// `D3D12_VERTEX_BUFFER_VIEW`, at its console address.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VertexView {
+    pub address: u64,
+    pub bytes: u32,
+    pub stride: u32,
+}
+
+unsafe extern "system" fn set_vertex_buffers(p: *mut Com<GraphicsList>, start: u32, count: u32, views: *const VertexView) {
+    let _scope = owner_scope(Owner::TitleGraphics);
+    if start.saturating_add(count) > VERTEX_BUFFER_SLOTS {
+        failed(E_INVALIDARG, "command list::IASetVertexBuffers", || {
+            format!("p = {p:?}, slots {start}..{}: past the {VERTEX_BUFFER_SLOTS} input-assembler slots", start.saturating_add(count))
+        });
+        return;
+    }
+    let given = items(count, views);
+    rec(p).draw_state(|s| {
+        for k in 0..count as usize {
+            s.vertex_buffers[start as usize + k] = given.get(k).map_or([0; 4], |v| vertex_buffer(v.address, v.bytes, v.stride));
+        }
+    });
+}
+
 fn draw_with(p: *mut Com<GraphicsList>, site: &'static str, draw: Draw) {
     if let Err((hr, why)) = rec(p).draw(draw) {
         failed(hr, site, || format!("p = {p:?}: {why}; the draw is dropped"));
@@ -234,6 +263,7 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("OMSetStencilRef", set_stencil_ref as *const () as usize),
         ("OMSetRenderTargets", set_render_targets as *const () as usize),
         ("IASetIndexBuffer", set_index_buffer as *const () as usize),
+        ("IASetVertexBuffers", set_vertex_buffers as *const () as usize),
         ("DrawInstanced", draw_instanced as *const () as usize),
         ("DrawIndexedInstanced", draw_indexed_instanced as *const () as usize),
     ]
