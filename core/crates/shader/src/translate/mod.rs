@@ -342,7 +342,7 @@ fn translate_with(
         cb.size = user_data_bytes(user_sgprs, code_address);
         entry.resources.push(cb);
     }
-    if memory::uses_memory(&program) || native.layout.iter().any(|p| p.root == RootType::StartInstance) {
+    if memory::uses_memory(&program) || memory::reads_clock(&program) || native.layout.iter().any(|p| p.root == RootType::StartInstance) {
         let mut cb = Resource::new(Class::Cbv, shape::CBUFFER, crate::binding::SPACE, crate::binding::BINDINGS, 1);
         cb.size = crate::binding::Bindings::DWORDS * 4;
         entry.resources.push(cb);
