@@ -3803,3 +3803,57 @@ mod graphics {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 }
+
+/// `COVERAGE.md`'s table is the tables the Core hands out: per interface, the slots a method of
+/// the Core's answers and the slots that hold their named trap.
+#[cfg(test)]
+mod coverage {
+    use super::super::com::{Class, coverage};
+    use super::super::{allocator, descriptors, device, dxgi, fence, list, pageables, pipeline, queue, resource, signature};
+
+    fn row<T: Class>() -> (String, Vec<&'static str>) {
+        let slots = coverage::<T>();
+        let built = slots.iter().filter(|(_, b)| *b).count();
+        let unbuilt: Vec<_> = slots.iter().filter(|(_, b)| !b).map(|(m, _)| *m).collect();
+        (format!("| `{}` | {} | {} | {} |", T::IFACE.layout().name, slots.len(), built, unbuilt.len()), unbuilt)
+    }
+
+    #[test]
+    fn the_coverage_table_is_the_tables_the_core_hands_out() {
+        let rows = [
+            row::<device::Device>(),
+            row::<queue::Queue>(),
+            row::<list::GraphicsList>(),
+            row::<list::DmaList>(),
+            row::<allocator::Allocator>(),
+            row::<fence::Fence>(),
+            row::<resource::Resource>(),
+            row::<pageables::Heap>(),
+            row::<descriptors::DescriptorHeap>(),
+            row::<signature::RootSignature>(),
+            row::<pipeline::PipelineState>(),
+            row::<pageables::QueryHeap>(),
+            row::<pageables::CommandSignature>(),
+            row::<signature::Blob>(),
+            row::<signature::RootSignatureDeserializer>(),
+            row::<signature::VersionedRootSignatureDeserializer>(),
+            row::<dxgi::DxgiDevice>(),
+            row::<dxgi::DxgiAdapter>(),
+            row::<dxgi::DxgiOutput>(),
+            row::<dxgi::DxgiFactory>(),
+        ];
+        let mut table = String::from("| Interface | Slots | Built | Trapped |\n|---|---|---|---|\n");
+        for (line, unbuilt) in &rows {
+            table.push_str(line);
+            table.push('\n');
+            if std::env::var_os("XSEMU_COVERAGE_UNBUILT").is_some() {
+                println!("{line} {unbuilt:?}");
+            }
+        }
+        let (functions, iids) = (super::super::entry::functions().len(), super::super::abi::IID_EXPORTS.len());
+        table.push_str(&format!("\n`d3d12_xs` exports the kernel binds: {functions} functions and {iids} IIDs.\n"));
+        let doc = include_str!("../../COVERAGE.md");
+        let between = doc.split("<!-- table -->").nth(1).unwrap_or_default().replace("\r\n", "\n");
+        assert_eq!(between.trim(), table.trim(), "COVERAGE.md's table is stale; it is now:\n{table}");
+    }
+}
