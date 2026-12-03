@@ -2199,24 +2199,28 @@ fn interpolation() -> Vec<Case> {
         .collect()
 }
 
-/// The thread-group info SGPR (`s1`, after the group id) in every wave of groups with a whole and a partial last wave.
+/// The thread-group info SGPR (`s1`, after the group id) in every wave of groups with a whole and a partial last wave,
+/// and in a 64-lane program that reads across its halves (so runs in pairs).
 fn group_info_cases() -> Vec<Case> {
     let mut a = Asm::new();
     a.v("v_mov_b32", 1, &[Operand::Sgpr(1)]);
     a.v("v_mov_b32", 2, &[Operand::Sgpr(0)]);
-    let code = a.finish();
-    [(Wave::W32, 256), (Wave::W32, 100), (Wave::W64, 256), (Wave::W64, 100)]
+    let mut whole = a.clone();
+    whole.v("v_readfirstlane_b32", 20, &[Operand::Vgpr(0)]);
+    whole.v("v_mov_b32", 3, &[Operand::Sgpr(20)]);
+    let (code, whole) = (a.finish(), whole.finish());
+    [(Wave::W32, 256, false), (Wave::W32, 100, false), (Wave::W64, 256, false), (Wave::W64, 100, false), (Wave::W64, 100, true)]
         .into_iter()
-        .map(|(wave, threads)| Case {
+        .map(|(wave, threads, pairs)| Case {
             pixel: None,
-            name: format!("group-info-{}-{threads}", if wave == Wave::W64 { 64 } else { 32 }),
-            code: code.clone(),
+            name: format!("group-info-{}-{threads}{}", if wave == Wave::W64 { 64 } else { 32 }, if pairs { "-whole-wave" } else { "" }),
+            code: if pairs { whole.clone() } else { code.clone() },
             wave,
             threads,
             groups: 2,
             user_data: Vec::new(),
-            floats: vec![false; 2],
-            dump: vec![Operand::Vgpr(1), Operand::Vgpr(2)],
+            floats: vec![false; 3],
+            dump: vec![Operand::Vgpr(1), Operand::Vgpr(2), Operand::Vgpr(if pairs { 3 } else { 1 })],
             memory: Vec::new(),
             images: Vec::new(),
         })
