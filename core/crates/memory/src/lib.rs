@@ -6,6 +6,7 @@
 
 pub mod console;
 pub mod pages;
+pub mod profile;
 mod protect;
 #[cfg(windows)]
 mod region;
