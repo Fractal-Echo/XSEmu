@@ -85,8 +85,11 @@ fn translated_programs_compute_what_the_reference_does() {
         let layout = if case.pixel.is_some() { format!("pixel {layout:?}") } else { format!("{layout:?}") };
         eprintln!("{} ({layout})", case.name);
         let translated = case.translate().unwrap_or_else(|e| panic!("{}: {e}", case.name));
-        let verdict = run(warp, &translated.container, &case)
-            .and_then(|(dump, memory)| case.check_inputs(&dump, perspective).and_then(|()| case.check(&dump, &memory)));
+        // The pixels' system values are the host's before the first instruction, so there's nothing to bisect.
+        let verdict = run(warp, &translated.container, &case).and_then(|(dump, memory)| {
+            case.check_inputs(&dump, perspective).map_err(|e| format!("{e}\n  the system values the host gave"))?;
+            case.check(&dump, &memory).map_err(|e| format!("{e}\n  {}", first_difference(warp, &case)))
+        });
         if !case.memory.is_empty() {
             with_memory += 1;
         }
@@ -94,7 +97,7 @@ fn translated_programs_compute_what_the_reference_does() {
         count.0 += 1;
         if let Err(e) = verdict {
             count.1 += 1;
-            failures.push(format!("{e}\n  {}", first_difference(warp, &case)));
+            failures.push(e);
         }
     }
     for (layout, (n, failed)) in &ran {
