@@ -395,6 +395,102 @@ mod resources {
         unsafe { f(l.as_raw(), 1, &b) };
     }
 
+    /// The console's 16-bit BGR targets are made as RGBA8 and its D16_UNORM_S8_UINT depth as D24_UNORM_S8_UINT, each
+    /// with the title's clear value, and the depth's views in the title's format clear it.
+    #[test]
+    fn the_consoles_sixteen_bit_targets_and_depth_are_made_in_formats_the_host_takes() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R24G8_TYPELESS};
+        let Some(d) = title_device() else { return };
+        type F = unsafe extern "system" fn(
+            *mut c_void,
+            *const D3D12_HEAP_PROPERTIES,
+            u32,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const D3D12_CLEAR_VALUE,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult;
+        let f: F = call(d.as_raw(), "CreateCommittedResourceX");
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let make = |format: u32, flags: i32, state: u32, clear: D3D12_CLEAR_VALUE_0| {
+            let desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT(format as i32), Flags: D3D12_RESOURCE_FLAGS(flags), ..target(64) };
+            let clear = D3D12_CLEAR_VALUE { Format: desc.Format, Anonymous: clear };
+            let mut out = std::ptr::null_mut();
+            // SAFETY: CreateCommittedResource's shape, with a clear value.
+            take(unsafe { f(d.as_raw(), &props, 0, &desc, state, &clear, &IID_RESOURCE, &mut out) }, out)
+        };
+        let colour = D3D12_CLEAR_VALUE_0 { Color: [0.0, 0.0, 0.0, 1.0] };
+        for (format, flags) in [(85, 0x1), (86, 0x5), (115, 0x1)] {
+            let rt = make(format, flags, 0x4, colour);
+            // SAFETY: a plain query on a live resource.
+            let host = unsafe { super::host_resource(&rt).GetDesc() };
+            assert_eq!(host.Format, DXGI_FORMAT_R8G8B8A8_UNORM, "format {format}");
+            assert!(host.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET));
+        }
+
+        let depth_clear = D3D12_CLEAR_VALUE_0 { DepthStencil: D3D12_DEPTH_STENCIL_VALUE { Depth: 1.0, Stencil: 0 } };
+        let depth = make(118, 0x2, 0x10, depth_clear);
+        // SAFETY: a plain query on a live resource.
+        assert_eq!(unsafe { super::host_resource(&depth).GetDesc() }.Format, DXGI_FORMAT_R24G8_TYPELESS);
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: 2, ..Default::default() };
+        let create: unsafe extern "system" fn(*mut c_void, *const D3D12_DESCRIPTOR_HEAP_DESC, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateDescriptorHeap");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateDescriptorHeap's shape.
+        let heap = take(unsafe { create(d.as_raw(), &heap_desc, &IID_DESCRIPTOR_HEAP, &mut out) }, out);
+        let start: unsafe extern "system" fn(*mut c_void) -> u64 = call(heap.as_raw(), "GetCPUDescriptorHandleForHeapStart");
+        // SAFETY: an 8-byte struct return.
+        let first = unsafe { start(heap.as_raw()) };
+        let stride: unsafe extern "system" fn(*mut c_void, u32) -> u32 = call(d.as_raw(), "GetDescriptorHandleIncrementSize");
+        // SAFETY: GetDescriptorHandleIncrementSize's shape.
+        let second = first + u64::from(unsafe { stride(d.as_raw(), 3) });
+        let described =
+            D3D12_DEPTH_STENCIL_VIEW_DESC { Format: DXGI_FORMAT(118), ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D, ..Default::default() };
+        let view: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_DEPTH_STENCIL_VIEW_DESC, u64) =
+            call(d.as_raw(), "CreateDepthStencilView");
+        // SAFETY: CreateDepthStencilView's shape, undescribed and in the title's format.
+        unsafe {
+            view(d.as_raw(), depth.as_raw(), std::ptr::null(), first);
+            view(d.as_raw(), depth.as_raw(), &described, second);
+        }
+        run(&d, DIRECT, |l| {
+            let clear: unsafe extern "system" fn(*mut c_void, u64, u32, f32, u8, u32, *const c_void) =
+                call(l.as_raw(), "ClearDepthStencilView");
+            // SAFETY: ClearDepthStencilView's shape: depth and stencil, the whole view.
+            unsafe {
+                clear(l.as_raw(), first, 3, 0.5, 1, 0, std::ptr::null());
+                clear(l.as_raw(), second, 3, 1.0, 0, 0, std::ptr::null());
+            }
+        });
+        crate::xs::entry::tests::assert_no_debug_errors();
+
+        type Footprints = unsafe extern "system" fn(
+            *mut c_void,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            u32,
+            u64,
+            *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+            *mut u32,
+            *mut u64,
+            *mut u64,
+        );
+        let footprints: Footprints = call(d.as_raw(), "GetCopyableFootprints");
+        let desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT(118), Flags: D3D12_RESOURCE_FLAGS(0x2), ..target(64) };
+        let mut layouts = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
+        let (mut rows, mut row_bytes, mut total) = ([0u32; 2], [0u64; 2], 0u64);
+        // SAFETY: GetCopyableFootprints' shape, with out arrays of two entries.
+        unsafe { footprints(d.as_raw(), &desc, 0, 2, 0, layouts.as_mut_ptr(), rows.as_mut_ptr(), row_bytes.as_mut_ptr(), &mut total) };
+        assert_eq!(row_bytes, [128, 64], "2-byte depth, then 1-byte stencil");
+        assert_eq!(rows, [64, 64]);
+        let [depth_plane, stencil_plane] = layouts;
+        assert_eq!(depth_plane.Offset, 0);
+        assert_eq!(stencil_plane.Offset, (u64::from(depth_plane.Footprint.RowPitch) * 63 + 128).next_multiple_of(512));
+        assert_eq!(total, stencil_plane.Offset + u64::from(stencil_plane.Footprint.RowPitch) * 63 + 64);
+        assert_eq!((depth_plane.Footprint.Format.0, stencil_plane.Footprint.Format.0), (118, 118));
+    }
+
     /// Depth targets are typeless on the host, so shaders can read them, and a depth view the title
     /// leaves undescribed still clears; GPU-only resources take UAVs where the host allows.
     #[test]
@@ -1165,6 +1261,130 @@ mod resources {
         // SAFETY: the region's committed pages.
         let got = unsafe { std::slice::from_raw_parts((region.base() + 0x1000) as *const u8, 0x1000) };
         assert!(got.iter().all(|&b| b == 0x5a));
+    }
+
+    /// A buffer placed on title memory the title hasn't mapped all of is made anyway, and its bytes are the pages mapped
+    /// under it when a command reaches them: copies into the mapped part land, a copy over a page with nothing mapped
+    /// is dropped, and once a page is mapped again elsewhere in the section, the copy lands in the section's new bytes.
+    #[test]
+    fn a_buffer_placed_on_title_memory_not_all_mapped_follows_its_mapping() {
+        use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows::Win32::System::Memory::*;
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        use xsemu_memory::sections::{self, Section};
+
+        let Some(d) = title_device() else { return };
+        const PIECE: usize = 0x10_0000;
+        const TOTAL: usize = 4 * PIECE;
+        // SAFETY: a pagefile section and a placeholder split in four, all ours.
+        let (section, base) = unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT, 0, TOTAL as u32, None).unwrap();
+            let base = VirtualAlloc2(None, None, TOTAL, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None);
+            assert!(!base.is_null());
+            for i in 0..3 {
+                VirtualFree(base.add(i * PIECE), PIECE, VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | MEM_PRESERVE_PLACEHOLDER.0)).unwrap();
+            }
+            (section, base as u64)
+        };
+        let s = Section { id: base, handle: section.0 as isize, size: TOTAL as u64 };
+        let piece = |i: usize| base + (i * PIECE) as u64;
+        let view = |i: usize, offset: usize| {
+            // SAFETY: the section's bytes from `offset` over placeholder piece `i`, ours.
+            let v = unsafe {
+                MapViewOfFile3(
+                    section,
+                    None,
+                    Some(piece(i) as *const c_void),
+                    offset as u64,
+                    PIECE,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE.0,
+                    None,
+                )
+            };
+            assert_eq!(v.Value as u64, piece(i));
+            assert!(sections::insert(piece(i), PIECE as u64, s, offset as u64));
+        };
+        let unview = |i: usize| {
+            sections::remove(piece(i), PIECE as u64);
+            let at = MEMORY_MAPPED_VIEW_ADDRESS { Value: piece(i) as *mut c_void };
+            // SAFETY: our view, put back as a placeholder.
+            unsafe { UnmapViewOfFile2(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER).unwrap() };
+        };
+        view(0, 0);
+        view(1, PIECE);
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreatePlacedResourceX's shape, over the first piece, all mapped.
+        let hr = unsafe { f(d.as_raw(), base, &buffer(PIECE as u64), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
+        if hr == 0x8000_4001_u32 as i32 {
+            skip("this host's D3D12 cannot open a section as a heap");
+        } else {
+            drop(take(hr, out));
+            let mut out = std::ptr::null_mut();
+            // SAFETY: as above, over four pieces, two of them mapped.
+            let hr = unsafe { f(d.as_raw(), base, &buffer(TOTAL as u64), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
+            let placed = take(hr, out);
+            assert_eq!(gpu_address(&placed), base);
+            let up = resources::committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(TOTAL as u64), 0xac3);
+            let fill = |byte: u8| {
+                // SAFETY: a mapped upload buffer.
+                unsafe { std::ptr::write_bytes(map(&up), byte, TOTAL) };
+            };
+            let copy = |at: usize, bytes: usize| {
+                run(&d, DMA, |l| {
+                    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) =
+                        call(l.as_raw(), "CopyBufferRegion");
+                    // SAFETY: CopyBufferRegion's shape.
+                    unsafe { f(l.as_raw(), placed.as_raw(), at as u64, up.as_raw(), 0, bytes as u64) };
+                });
+            };
+            // SAFETY: reads of mapped views.
+            let bytes_at = |address: u64| unsafe { std::slice::from_raw_parts(address as *const u8, PIECE) }.to_vec();
+            fill(0x5a);
+            copy(0, 2 * PIECE);
+            assert!(bytes_at(piece(0)).iter().chain(&bytes_at(piece(1))).all(|&b| b == 0x5a), "the mapped part, across both views");
+            fill(0x11);
+            copy(PIECE, 2 * PIECE);
+            assert!(bytes_at(piece(1)).iter().all(|&b| b == 0x5a), "a copy reaching a page with nothing mapped is dropped");
+
+            view(2, 2 * PIECE);
+            copy(PIECE, 2 * PIECE);
+            assert!(bytes_at(piece(1)).iter().chain(&bytes_at(piece(2))).all(|&b| b == 0x11), "the page mapped since");
+            let directory = super::bindless_of(&d);
+            assert_eq!(u64::from(directory.lookup(piece(1)).offset), PIECE as u64, "shaders reach the page's section bytes");
+
+            unview(1);
+            view(1, 3 * PIECE);
+            view(3, 3 * PIECE);
+            fill(0x77);
+            copy(PIECE, PIECE);
+            assert!(bytes_at(piece(3)).iter().all(|&b| b == 0x77), "the copy lands in the section bytes mapped there now");
+            assert!(bytes_at(piece(2)).iter().all(|&b| b == 0x11), "and nowhere else");
+            assert_eq!(u64::from(directory.lookup(piece(1)).offset), 3 * PIECE as u64, "and shaders reach the bytes mapped there now");
+            drop(placed);
+            crate::xs::entry::tests::assert_no_debug_errors();
+        }
+        for i in 0..4 {
+            if sections::views(piece(i), PIECE as u64).is_some() {
+                unview(i);
+            }
+        }
+        // SAFETY: our section and placeholder pieces, which nothing uses any more.
+        unsafe {
+            CloseHandle(section).unwrap();
+            for i in 0..4 {
+                let _ = VirtualFree(piece(i) as *mut c_void, 0, MEM_RELEASE);
+            }
+        }
     }
 
     #[test]
@@ -3332,7 +3552,7 @@ mod dxgi {
         IID_DEVICE, IID_DXGI_ADAPTER, IID_DXGI_DEVICE, IID_DXGI_DEVICE2, IID_DXGI_FACTORY1, IID_DXGI_OUTPUT, IID_IUNKNOWN,
     };
     use crate::xs::com::{DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND, E_NOINTERFACE};
-    use crate::xs::dxgi::{ADAPTER_NAME, ConsoleMode, HEIGHT, REFRESH_HZ, TITLE_MEMORY, WIDTH};
+    use crate::xs::dxgi::{ConsoleMode, HEIGHT, REFRESH_HZ, WIDTH, adapter_name};
 
     type Query = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> Hresult;
     type Out = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult;
@@ -3368,8 +3588,8 @@ mod dxgi {
         // SAFETY: GetDesc1's shape.
         assert_eq!(unsafe { desc(adapter.as_raw(), &mut a) }, S_OK);
         let name = String::from_utf16_lossy(&a.Description);
-        assert_eq!(name.trim_end_matches('\0'), ADAPTER_NAME);
-        assert_eq!((a.VendorId, a.DedicatedVideoMemory, a.SharedSystemMemory as u64), (0x1002, 0, TITLE_MEMORY));
+        assert_eq!(name.trim_end_matches('\0'), adapter_name());
+        assert_eq!((a.VendorId, a.DedicatedVideoMemory, a.SharedSystemMemory as u64), (0x1002, 0, 7_998 << 20));
 
         let enum_outputs: Indexed = call(adapter.as_raw(), "EnumOutputs");
         // SAFETY: EnumOutputs's shape.

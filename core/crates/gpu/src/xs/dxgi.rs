@@ -1,5 +1,5 @@
 //! The console's DXGI view of the device, which titles reach by asking the device for
-//! `IDXGIDevice`: the device, its adapter (the console's GPU: a Series S with its title memory),
+//! `IDXGIDevice`: the device, its adapter (the console's GPU: the console profile's, with its title memory),
 //! the adapter's one output (the console's display) and the factory. Titles walk device → adapter
 //! → output and hand the output to the frame interval and frame event methods. Every object holds
 //! the device and finds the others through it, so they live as long as it does.
@@ -30,12 +30,12 @@ pub const REFRESH_HZ: u32 = 60;
 
 const DXGI_ERROR_INVALID_CALL: Hresult = 0x887a_0001_u32 as i32;
 
-/// The adapter's name, as the console's GPU.
-pub const ADAPTER_NAME: &str = "Xbox Series S GPU";
 const AMD: u32 = 0x1002;
-/// The title's share of the console's memory, which is shared between CPU and GPU (the Series S
-/// profile's, as `xmem` budgets it).
-pub const TITLE_MEMORY: u64 = 7_998 << 20;
+
+/// The adapter's name, as the console profile's GPU.
+pub fn adapter_name() -> String {
+    format!("{} GPU", xsemu_memory::profile::current().name())
+}
 
 /// `IDXGIDevice2`: the device's DXGI side.
 pub struct DxgiDevice {
@@ -303,17 +303,17 @@ unsafe extern "system" fn enum_outputs(p: *mut Com<DxgiAdapter>, index: u32, out
     super::failures::failed(hr, "IDXGIAdapter::EnumOutputs", || format!("p = {:?}, index = {:?}, out = {:?}", p, index, out))
 }
 
-/// The console GPU's description: an AMD GPU named as the Series S's, with no memory of its own
-/// and the title's memory shared, under the host adapter's LUID (the device the Core made).
+/// The console GPU's description: an AMD GPU named as the console profile's, with no memory of its
+/// own and the title's memory (the profile's, as `xmem` budgets it) shared, under the host adapter's LUID (the device the Core made).
 fn desc2(a: &DxgiAdapter) -> DXGI_ADAPTER_DESC2 {
     let mut name = [0u16; 128];
-    for (d, s) in name.iter_mut().zip(ADAPTER_NAME.encode_utf16()) {
+    for (d, s) in name.iter_mut().zip(adapter_name().encode_utf16()) {
         *d = s;
     }
     DXGI_ADAPTER_DESC2 {
         Description: name,
         VendorId: AMD,
-        SharedSystemMemory: TITLE_MEMORY as usize,
+        SharedSystemMemory: xsemu_memory::profile::current().title_memory() as usize,
         AdapterLuid: a.device.inner.gpu.luid,
         GraphicsPreemptionGranularity: DXGI_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY,
         ComputePreemptionGranularity: DXGI_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY,

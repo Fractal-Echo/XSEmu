@@ -89,6 +89,9 @@ pub struct Device {
     pub page_pools: super::pages::Pools,
     /// The memory model's page remap; tests put their own.
     pub remap: Mutex<xsemu_memory::pages::Remapper>,
+    /// The host buffer standing in as `host` for buffers placed on title memory not all mapped
+    /// (`resource::Unplaced`), whose bytes are their runs; made with the first.
+    unplaced: OnceLock<(ID3D12Resource, xsemu_telemetry::Charge)>,
     _null_constant_buffer: Region,
 }
 
@@ -98,6 +101,32 @@ const _: () = assert!(size_of::<DeviceFields>() == 0x58 - 0x10);
 type RawView = (u64, [u64; 7]);
 
 impl Device {
+    /// The host buffer standing in as `host` for buffers placed on title memory not all mapped: 64 KiB of VRAM, made
+    /// the first time one is.
+    pub fn unplaced_host(&self) -> windows::core::Result<ID3D12Resource> {
+        if let Some((host, _)) = self.unplaced.get() {
+            return Ok(host.clone());
+        }
+        const BYTES: u64 = 0x1_0000;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: BYTES,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: valid descriptions and out pointer.
+        unsafe { self.gpu.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)? };
+        let host = r.ok_or_else(|| windows::core::Error::from(windows::core::HRESULT(super::com::E_OUTOFMEMORY)))?;
+        let charge = xsemu_telemetry::charge(Owner::GpuObjects, xsemu_telemetry::Domain::Vram, BYTES);
+        Ok(self.unplaced.get_or_init(|| (host, charge)).0.clone())
+    }
+
     /// The device's DXGI view; `me` is this device.
     pub fn dxgi(&self, me: &ComPtr<Device>) -> ComPtr<DxgiDevice> {
         self.dxgi.get_or_init(|| ComPtr::new(DxgiDevice::new(me.clone()))).clone()
@@ -183,6 +212,7 @@ impl Device {
             code: Default::default(),
             page_pools: Default::default(),
             remap: Mutex::new(xsemu_memory::pages::remap),
+            unplaced: OnceLock::new(),
             _null_constant_buffer: null_cb,
         })
     }
@@ -1202,7 +1232,7 @@ unsafe extern "system" fn allocation_info2(
 /// what the Core's copies between buffers and textures use; any out array may be null. A texture stored in a wider
 /// format than its own ([`super::resource::rendered_as`]) has its own format's footprints, the bytes the title lays
 /// out (worked out for a plain format of its element size, which every host takes), and copies of it to buffers are
-/// refused.
+/// refused; so does the console's `D16_UNORM_S8_UINT` ([`depth_and_stencil_footprints`]).
 #[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn footprints(
     p: This,
@@ -1218,10 +1248,15 @@ unsafe extern "system" fn footprints(
     // SAFETY: the title's description, or null.
     let Some(desc) = (unsafe { desc.as_ref() }) else { return };
     let mut host = host_desc(desc, true, |f| this(p).bindless.typed_uav(f));
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && desc.Format.0 as u32 == crate::formats::dxgi::D16_UNORM_S8_UINT {
+        let out = Footprints { layouts, rows, row_bytes, total };
+        // SAFETY: the caller's out arrays of `count` entries, each optional.
+        return unsafe { depth_and_stencil_footprints(&this(p).gpu.device, &host, desc, first, count, base, out) };
+    }
     let stored = super::resource::rendered_as(desc).is_some();
     if stored {
         host = D3D12_RESOURCE_DESC {
-            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(STAND_IN as i32),
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(stand_in(desc.Format.0 as u32) as i32),
             Flags: D3D12_RESOURCE_FLAG_NONE,
             ..host
         };
@@ -1247,9 +1282,84 @@ unsafe extern "system" fn footprints(
     }
 }
 
-/// The plain format whose footprints a [`super::resource::rendered_as`] texture's own format has: one of its
-/// element's size (`R32_UINT`; every such format's elements are 4 bytes).
-const STAND_IN: u32 = 42;
+/// `GetCopyableFootprints`' out arrays, each optional.
+struct Footprints {
+    layouts: *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: *mut u32,
+    row_bytes: *mut u64,
+    total: *mut u64,
+}
+
+/// The footprints of the console's `D16_UNORM_S8_UINT`, the bytes the title lays out: its depth plane's subresources
+/// with 2-byte elements, then its stencil plane's with 1-byte ones (worked out for `R16_UINT` and `R8_UINT`), each
+/// at the next placement boundary after the one before. `host` is the host's form of `desc`, for its layout.
+///
+/// # Safety
+/// `out`'s arrays hold `count` entries each, or are null.
+unsafe fn depth_and_stencil_footprints(
+    gpu: &ID3D12Device,
+    host: &D3D12_RESOURCE_DESC,
+    desc: &D3D12_RESOURCE_DESC,
+    first: u32,
+    count: u32,
+    base: u64,
+    out: Footprints,
+) {
+    let extent = desc.Width.max(u64::from(desc.Height)).max(1);
+    let mips = if desc.MipLevels == 0 { extent.ilog2() + 1 } else { u32::from(desc.MipLevels) };
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize).max(1) };
+    let per_plane = mips * slices;
+    let mut end = base;
+    for k in 0..count {
+        let i = first + k;
+        let format = if i < per_plane { 57 } else { 62 };
+        let plane = D3D12_RESOURCE_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format),
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..*host
+        };
+        let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
+        let at = end.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
+        // SAFETY: a valid device and description, and out values of one entry each.
+        unsafe {
+            gpu.GetCopyableFootprints(
+                &plane,
+                i % per_plane,
+                1,
+                at,
+                Some(&mut layout),
+                Some(&mut rows),
+                Some(&mut row_bytes),
+                Some(&mut bytes),
+            )
+        };
+        layout.Footprint.Format = desc.Format;
+        // SAFETY: the caller's arrays of `count` entries, each optional.
+        unsafe {
+            if !out.layouts.is_null() {
+                out.layouts.add(k as usize).write(layout);
+            }
+            if !out.rows.is_null() {
+                out.rows.add(k as usize).write(rows);
+            }
+            if !out.row_bytes.is_null() {
+                out.row_bytes.add(k as usize).write(row_bytes);
+            }
+        }
+        end = if bytes == u64::MAX { u64::MAX } else { at.saturating_add(bytes) };
+    }
+    if !out.total.is_null() {
+        // SAFETY: the caller's out value.
+        unsafe { out.total.write(if end == u64::MAX { u64::MAX } else { end - base }) };
+    }
+}
+
+/// The plain format whose footprints a [`super::resource::rendered_as`] texture's own format `dxgi` has: one of its
+/// element's size, `R16_UINT` or `R32_UINT`.
+fn stand_in(dxgi: u32) -> u32 {
+    if crate::formats::dxgi::format(dxgi).is_some_and(|f| f.bytes == 2) { 57 } else { 42 }
+}
 
 #[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn footprints1(

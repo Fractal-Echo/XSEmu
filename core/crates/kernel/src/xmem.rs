@@ -47,10 +47,14 @@ const MEM_FREE: u32 = 0x1_0000;
 const MEM_PRIVATE: u32 = 0x2_0000;
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 const MIB: u64 = 1 << 20;
-/// The title memory of the default console profile, Series S in Standard mode, and the part of it
-/// with GPU-optimal bandwidth.
-const TITLE_MEMORY: u64 = 7_998 * MIB;
-const GPU_OPTIMAL: u64 = 7_904 * MIB;
+
+/// The console profile's title memory, and the part of it with GPU-optimal bandwidth.
+fn title_memory() -> u64 {
+    xsemu_memory::profile::current().title_memory()
+}
+fn gpu_optimal() -> u64 {
+    xsemu_memory::profile::current().gpu_optimal()
+}
 
 /// The families and names these functions take over.
 pub fn exports() -> Vec<Export> {
@@ -287,7 +291,7 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
                 return fail(ERROR_INVALID_PARAMETER, 0);
             }
             let (host, cache) = mapping(protect);
-            let budget = TITLE_MEMORY.saturating_sub(GIVEN.load(Ordering::Relaxed) + title_used());
+            let budget = title_memory().saturating_sub(GIVEN.load(Ordering::Relaxed) + title_used());
             return match physical::commit(start, stop - start, host, cache, budget) {
                 Ok(()) => {
                     PEAK.fetch_max(title_used(), Ordering::Relaxed);
@@ -756,9 +760,9 @@ extern "system" fn xmem_get_working_set_statistics(_flags: u32, out: *mut Workin
     let given = GIVEN.load(Ordering::Relaxed);
     let graphics = LEDGER.bytes(Owner::TitleGraphics, Domain::Ram).max(0) as u64;
     let stats = WorkingSet {
-        game_limit: TITLE_MEMORY.saturating_sub(given),
+        game_limit: title_memory().saturating_sub(given),
         game_used: used,
-        gpu_optimal_limit: GPU_OPTIMAL.saturating_sub(given),
+        gpu_optimal_limit: gpu_optimal().saturating_sub(given),
         gpu_optimal_used: graphics,
         game_used_peak: peak,
         ..WorkingSet::default()
@@ -786,7 +790,7 @@ extern "system" fn xmem_transfer_memory(kind: u32, size: usize) -> i32 {
     let used = title_used();
     let mut given = GIVEN.load(Ordering::Acquire);
     loop {
-        if used + given + size > TITLE_MEMORY {
+        if used + given + size > title_memory() {
             return fail(ERROR_NOT_ENOUGH_MEMORY, 0);
         }
         match GIVEN.compare_exchange_weak(given, given + size, Ordering::AcqRel, Ordering::Acquire) {
@@ -860,7 +864,7 @@ extern "system" fn xmem_allocate_physical_pages(flags: u64, count: *mut usize, p
     }
     // SAFETY: the title's in-out count.
     let asked = unsafe { count.read() } as u64;
-    let budget = TITLE_MEMORY.saturating_sub(GIVEN.load(Ordering::Relaxed) + title_used());
+    let budget = title_memory().saturating_sub(GIVEN.load(Ordering::Relaxed) + title_used());
     match physical::allocate(asked, size == PageSize::M2, budget) {
         Ok(given) => {
             // SAFETY: the title's array has room for the `asked` it passed, and `given` is no more.
@@ -1696,7 +1700,7 @@ mod tests {
     fn the_working_set_is_the_series_s_budget() {
         let mut stats = WorkingSet::default();
         assert_eq!(xmem_get_working_set_statistics(0x2000_0001, &mut stats), 1);
-        assert_eq!((stats.game_limit, stats.gpu_optimal_limit, stats.tools_limit), (TITLE_MEMORY, GPU_OPTIMAL, 0));
+        assert_eq!((stats.game_limit, stats.gpu_optimal_limit, stats.tools_limit), (7_998 * MIB, 7_904 * MIB, 0));
         assert!(stats.game_used_peak >= stats.game_used);
     }
 }

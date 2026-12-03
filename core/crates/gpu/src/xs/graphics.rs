@@ -565,10 +565,10 @@ impl Graphics {
     }
 }
 
-/// `g`'s blending with the alpha of each target stored in a wider format than its own (`dxgi::rendered_as`) left
-/// unwritten: the console's format has no alpha, which reads as 1 from the clear the Core gives those targets.
+/// `g`'s blending with the alpha of each target stored in a wider format than its own (`dxgi::rendered_as`) whose
+/// own format has no alpha left unwritten: it reads as 1 from the clear the Core gives those targets.
 fn host_blend(g: &Graphics) -> Blend {
-    let stored = |k: usize| crate::formats::dxgi::rendered_as(g.target_formats[k]).is_some();
+    let stored = |k: usize| crate::formats::dxgi::stored_without_alpha(g.target_formats[k]);
     let mut b = g.blend;
     if !(0..8).any(stored) {
         return b;
@@ -589,7 +589,8 @@ fn host_blend(g: &Graphics) -> Blend {
 /// and size), as 8-byte words so the stream is aligned. It has no input layout, since translated vertex programs fetch
 /// their own vertices, and no topology or strip cut for a mesh pipeline. Its depth-stencil state is
 /// `D3D12_DEPTH_STENCIL_DESC1` when both faces share their masks, which every host takes, else `DESC2`. A target
-/// format the host doesn't render to is the one its textures are stored in (`dxgi::rendered_as`).
+/// format the host doesn't render to is the one its textures are stored in (`dxgi::rendered_as`), and a depth format
+/// the host lacks the one its depth textures are (`dxgi::host_depth`).
 pub fn host_stream(g: &Graphics, root: u64, shaders: &[(Stage, u64, u64)], geometry: Option<(u64, u64)>) -> Vec<u64> {
     fn push(s: &mut Vec<u8>, kind: u32, align: usize, value: &[u8]) {
         s.extend_from_slice(&kind.to_le_bytes());
@@ -631,7 +632,7 @@ pub fn host_stream(g: &Graphics, root: u64, shaders: &[(Stage, u64, u64)], geome
     let stored = |f: u32| crate::formats::dxgi::rendered_as(f).unwrap_or(f);
     let formats: Vec<u32> = g.target_formats.iter().map(|&f| stored(f)).chain([g.targets]).collect();
     push(&mut s, 15, 4, &words(&formats));
-    push(&mut s, 16, 4, &g.depth_format.to_le_bytes());
+    push(&mut s, 16, 4, &crate::formats::dxgi::host_depth(g.depth_format).to_le_bytes());
     push(&mut s, 17, 4, &words(&g.samples));
     s.chunks(8).map(|c| u64::from_le_bytes(c.try_into().expect("8-byte padded"))).collect()
 }
@@ -840,6 +841,13 @@ mod tests {
             (1, 0x7, g.blend.targets[0].write_mask),
             "its alpha, which the console's format lacks, unwritten"
         );
+
+        let bgr5a1 = Graphics { target_formats: [86, 0, 0, 0, 0, 0, 0, 0], depth_format: 118, ..g };
+        let host: Vec<u8> = host_stream(&bgr5a1, 0x77, &shaders, None).iter().flat_map(|w| w.to_le_bytes()).collect();
+        let back = stream(&host).unwrap();
+        assert_eq!(back.target_formats[0], 28, "a 16-bit BGR target is its textures' RGBA8 store");
+        assert_eq!(back.blend, g.blend, "its alpha is the console format's own, so blending keeps it");
+        assert_eq!(back.depth_format, 45, "the console's D16_UNORM_S8_UINT is its textures' D24_UNORM_S8_UINT");
 
         g.depth_stencil.back.write_mask = 0x3;
         g.mesh = Bytecode { at: 0xC000, bytes: 8 };
