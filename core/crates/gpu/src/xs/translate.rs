@@ -6,7 +6,9 @@
 //! A slot is translated from its bytes alone, since titles write descriptors inline: a T# is a
 //! typed texture view, a V# with a format a typed buffer view, any other V# (constant buffers
 //! included) a raw view over its range. A cube T# is a cube-array view, one cube an array of one, so a
-//! translated shader samples every cube through the one shape. A descriptor that names memory no live resource holds, or
+//! translated shader samples every cube through the one shape. That binds any future path that runs a title's own DXIL:
+//! its `TextureCube` declarations would meet cube-array views, so it has to declare them as cube arrays too, or get
+//! views of its own. A descriptor that names memory no live resource holds, or
 //! that the host can't view the way the console would, mirrors as a null view.
 
 use crate::formats::descriptors::{

@@ -744,6 +744,7 @@ fn cube_compared_and_offset_samples_translate_to_valid_dxil() {
         a.image("image_sample_c_l", 8, 0, 24, 40, 0x1, 3);
         a.image("image_sample_c", 9, 0, 24, 40, 0x1, 5);
         a.image("image_gather4_lz_o", 10, 0, 8, 40, 0x2, 1);
+        a.v("v_mov_b32", 5, &[Operand::Int(0)]);
         a.image("image_gather4_c_l_o", 14, 0, 24, 40, 0x1, 5);
         let e = crate::isa::Exp { enable: 0xF, target: 0, compr: false, done: true, valid_mask: true, src: [4, 6, 8, 10] };
         a.inst(Op::Exp, Fields::Exp(e));
@@ -831,7 +832,38 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
         refusal(&|a| gather(a, "image_gather4_c_lz", 8, 0x1, 2)),
         "image_gather4_c_lz with a gather of other than a 2D image or 2D array"
     );
-    assert_eq!(refusal(&|a| gather(a, "image_gather4_l", 8, 0x1, 1)), "translated");
+    let at_level = |a: &mut crate::testing::Asm, level: Operand| {
+        a.sop1("s_mov_b32", Operand::Sgpr(60), Operand::Int(0));
+        a.v("v_mov_b32", 2, &[level]);
+    };
+    for zero in [Operand::Int(0), Operand::Literal(0x8000_0000), Operand::Sgpr(60)] {
+        assert_eq!(
+            refusal(&|a| {
+                at_level(a, zero);
+                gather(a, "image_gather4_l", 8, 0x1, 1);
+            }),
+            "translated",
+            "{zero:?}"
+        );
+    }
+    let deeper = "image_gather4_l with a gather at a level other than 0";
+    assert_eq!(refusal(&|a| gather(a, "image_gather4_l", 8, 0x1, 1)), deeper);
+    assert_eq!(
+        refusal(&|a| {
+            at_level(a, Operand::Float(crate::isa::InlineFloat::One));
+            gather(a, "image_gather4_l", 8, 0x1, 1);
+        }),
+        deeper
+    );
+    assert_eq!(
+        refusal(&|a| {
+            at_level(a, Operand::Int(0));
+            a.sop1("s_mov_b32", Operand::ExecLo, Operand::Int(1));
+            gather(a, "image_gather4_l", 8, 0x1, 1);
+        }),
+        deeper,
+        "a level written under another EXEC"
+    );
     assert_eq!(refusal(&|a| gather(a, "image_gather4", 8, 0x1, 1)), "image_gather4 with a gather at a level from derivatives or a bias");
     assert_eq!(refusal(&|a| gather(a, "image_gather4_c_lz_o", 8, 0x1, 3)), "image_gather4_c_lz_o with a cube or multisampled image");
     assert_eq!(refusal(&|a| gather(a, "image_sample_o", 8, 0xF, 1)), "image_sample_o with a sample with texel offsets");

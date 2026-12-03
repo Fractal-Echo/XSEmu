@@ -5,7 +5,9 @@
 //! A container's GFX10 program is what the console runs, so it is translated whether or not DXIL travels beside it.
 //! A DXIL-only container is refused: its bitcode calls the console's own intrinsics, and rewriting them into the host's
 //! isn't built (docs/core/ARCHITECTURE.md, section 7). Translation is synchronous for now; the compile pool and the
-//! caches of section 7 come later.
+//! caches of section 7 come later. A translation may need shader model 6.7 and the host's advanced texture operations
+//! (a compared sample at a level, `SampleCmpLevel`, in any stage); nothing checks the host for them before creation,
+//! which fails on a host without them.
 
 use xsemu_shader::container::native::{ExportFormat, RootParam};
 use xsemu_shader::container::{Form, HwStage, NativeProgram, Shader, StageIo};

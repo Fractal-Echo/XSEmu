@@ -1711,7 +1711,8 @@ fn perm_cases() -> Vec<Case> {
 
 /// The relative moves, `v10` to `v19` holding `16t + k` in thread `t`: `v_movrels_b32` in range and past the VGPR
 /// allocation (reading v0), `v_movreld_b32` of a VGPR and of an SGPR, to v255 and past it (writing nothing), and
-/// under an EXEC of every other lane, `v_movrelsd_b32` and `v_movrelsd_2_b32`. Every destination starts as
+/// under an EXEC of every other lane, `v_movrelsd_b32` and `v_movrelsd_2_b32` (its source index M0's bits 0-9, so one
+/// with bit 8 set reads past the allocation). Every destination starts as
 /// `0xDEAD`.
 fn relative_cases() -> Vec<Case> {
     use Operand::*;
@@ -1724,7 +1725,7 @@ fn relative_cases() -> Vec<Case> {
             for k in 0..10u8 {
                 a.v("v_add_nc_u32", 10 + k, &[Int(k as i8), v(1)]);
             }
-            for d in [2, 3, 20, 21, 22, 23, 24, 31, 45, 255] {
+            for d in [2, 3, 20, 21, 22, 23, 24, 31, 45, 55, 255] {
                 a.v("v_mov_b32", d, &[Literal(0xDEAD)]);
             }
             let m0 = |a: &mut Asm, x: u32| a.sop1("s_mov_b32", M0, Literal(x));
@@ -1753,7 +1754,9 @@ fn relative_cases() -> Vec<Case> {
             a.v("v_movrelsd_b32", 30, &[v(10)]);
             m0(&mut a, 5 << 16 | 2);
             a.v("v_movrelsd_2_b32", 40, &[v(10)]);
-            let dump: Vec<Operand> = [2, 3, 20, 21, 22, 23, 24, 31, 45, 255].into_iter().map(v).collect();
+            m0(&mut a, 5 << 16 | 0x102);
+            a.v("v_movrelsd_2_b32", 50, &[v(10)]);
+            let dump: Vec<Operand> = [2, 3, 20, 21, 22, 23, 24, 31, 45, 55, 255].into_iter().map(v).collect();
             Case {
                 pixel: None,
                 name: format!("relative-{}", wave.lanes()),
@@ -3044,10 +3047,16 @@ fn image_case(name: String, wave: Wave, code: Vec<u32>, images: Vec<Image>, dump
     let table: Vec<u8> = images.iter().flat_map(|i| i.descriptor()).flat_map(u32::to_le_bytes).collect();
     let mut memory = vec![(IMAGE_TABLE, table)];
     for (k, image) in images.iter().enumerate() {
-        let texels = (0..image.bytes()).map(|b| (b as u32 * 37 + k as u32 * 11 + 5) as u8 & 0x3F | 0x20).collect();
+        let texels = (0..image.bytes()).map(|b| texel_byte(k as u32, b as u32)).collect();
         memory.push((image.address, texels));
     }
     Case { name, code, pixel: None, wave, threads: 64, groups: 1, user_data: vec![IMAGE_TABLE as u32], dump, floats, memory, images }
+}
+
+/// Byte `b` of image `k`'s texels in an [`image_case`]: 0x20 to 0x5F, so no float is a NaN or an infinity, and
+/// different at the same place of another 64, 1024 or 4096 bytes, so a test tells rows, slices and faces apart.
+pub fn texel_byte(k: u32, b: u32) -> u8 {
+    (b * 37 + (b >> 6) * 23 + (b >> 10) * 41 + (b >> 12) * 13 + k * 11 + 5) as u8 & 0x3F | 0x20
 }
 
 /// Image `k` of a case, its texels at [`IMAGE_TEXELS`] plus `k` times 64 KiB.
@@ -3077,8 +3086,9 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// Then samples of two cubes (RGBA8 unorm and R32 float) at the face and coordinates `v_cubeid`, `v_cubesc` and
 /// `v_cubetc` give each thread's [`cube_sample_directions`] entry, at texel centres: point and bilinear at level 0, at a
 /// level, from the quad's and from given derivatives (a compute program's quads), and compared (less, and less or
-/// equal) at level 0, at a level and from the quad's derivatives. Then gathers with 6-bit texel offsets over the whole
-/// range (wrapping), at level 0 and at a level, plain and compared, and compared samples of a 2D array.
+/// equal) at level 0, at a level and from the quad's derivatives, eight lanes to a layer, so most layers are past the
+/// last cube and read its last slice, face 5. Then gathers with 6-bit texel offsets over the whole range (wrapping), at level 0 and at a level the program
+/// sets to the constant 0, plain and compared, and compared samples of a 2D array.
 fn image_cases() -> Vec<Case> {
     use Operand::*;
     let v = Vgpr;
@@ -3416,7 +3426,7 @@ fn image_cases() -> Vec<Case> {
             a.v("v_mul_f32", d, &[Literal(0.25f32.to_bits()), v(s)]);
             a.v("v_add_f32", d, &[Literal(1.5f32.to_bits()), v(d)]);
         }
-        a.v("v_lshrrev_b32", 33, &[Int(5), v(0)]);
+        a.v("v_lshrrev_b32", 33, &[Int(3), v(0)]);
         a.v("v_lshlrev_b32", 33, &[Int(3), v(33)]);
         a.v("v_cvt_f32_u32", 33, &[v(33)]);
         a.v("v_add_f32", 32, &[v(26), v(33)]);
@@ -3478,13 +3488,15 @@ fn image_cases() -> Vec<Case> {
         a.v("v_mul_f32", 43, &[Literal(0.125f32.to_bits()), v(43)]);
         a.v("v_and_b32", 44, &[Int(1), v(0)]);
         a.v("v_cvt_f32_u32", 44, &[v(44)]);
-        a.v("v_mov_b32", 45, &[Literal(2.5f32.to_bits())]);
         for (d, s) in [(50, 40), (51, 41), (52, 42), (53, 43), (54, 44)] {
             a.v("v_mov_b32", d, &[v(s)]);
         }
-        for (d, s) in [(56, 41), (57, 42), (58, 43), (59, 44), (60, 45), (70, 40), (71, 42), (72, 43), (73, 45)] {
+        for (d, s) in [(56, 41), (57, 42), (58, 43), (59, 44), (70, 40), (71, 42), (72, 43), (74, 41), (75, 42), (76, 43), (77, 44)] {
             a.v("v_mov_b32", d, &[v(s)]);
         }
+        a.v("v_mov_b32", 60, &[Int(0)]);
+        a.v("v_mov_b32", 73, &[Literal(0x8000_0000)]);
+        a.v("v_mov_b32", 78, &[Literal(2.5f32.to_bits())]);
         a.image("image_gather4_lz_o", 4, 70, 8, 48, 0x1, 1);
         a.image("image_gather4_lz_o", 8, 70, 8, 52, 0x4, 1);
         a.image("image_gather4_l", 12, 71, 8, 48, 0x2, 1);
@@ -3492,7 +3504,7 @@ fn image_cases() -> Vec<Case> {
         a.image("image_gather4_c_lz_o", 20, 50, 16, 56, 0x1, 5);
         a.image("image_gather4_c_l", 24, 56, 16, 60, 0x1, 5);
         a.image("image_sample_c_lz", 28, 56, 16, 56, 0x1, 5);
-        a.image("image_sample_c_l", 29, 56, 16, 60, 0x1, 5);
+        a.image("image_sample_c_l", 29, 74, 16, 60, 0x1, 5);
         a.image("image_sample_c", 30, 56, 16, 60, 0x1, 5);
         a.image("image_sample", 31, 42, 8, 52, 0xF, 1);
         let dump: Vec<Operand> = (4..35).map(v).collect();

@@ -22,8 +22,8 @@
 //! a level (`image_gather4_lz`, `_l`, compared too, each with texel offsets `_o`) gather one channel of a 2D image's or
 //! 2D array's read view (`TextureGather`, `TextureGatherCmp` with the S# itself, the offsets 6-bit signed as D3D's
 //! programmable gather offsets are; a compared gather of an integer format gives 0, as the host compares floats only).
-//! The host gathers from the view's first level only, so a gather at a level reads that one: exact where the level
-//! picks it (a one-level image, or a level a D3D or Vulkan gather gives, always 0) and not otherwise.
+//! The host gathers from the view's first level only, so a gather at a level is taken where its level is the constant
+//! 0 ([`level_is_zero`]), as a D3D or Vulkan gather's always is, and lowered as the gather at level 0.
 //! `image_get_resinfo` reads no view: it works the size out from the T#'s own fields in SGPRs ([`resinfo`]). A view's
 //! component type has to match its format's, which is only known when the shader runs, so each access branches on the
 //! T#'s number format (in the SGPRs the load filled): UINT and SINT formats go through an integer view, every other
@@ -31,8 +31,8 @@
 //! in order, to `v[vdata]` on, and a store writes the ones it picks, the rest 0; with D16 16 bits each, two to a VGPR,
 //! and with A16 the address likewise; a compared sample's one result is each channel it picks. Refused by name:
 //! `image_load_mip` from an image the program also stores to or may (a write view is one mip), a sample from an image
-//! the program also stores to, a gather from one it may store to, a gather of other than one channel or at a level from
-//! derivatives or a bias, a sample with texel offsets, a compared sample with a bias or derivatives (shader model 6.8),
+//! the program also stores to, a gather from one it may store to, a gather of other than one channel, at a level other
+//! than the constant 0 or at a level from derivatives or a bias, a sample with texel offsets, a compared sample with a bias or derivatives (shader model 6.8),
 //! a compared or offset access with A16 addresses, a load beside a store through a T# at an SGPR offset, loads and
 //! stores of cube images and every access to a multisampled one, TFE and LWE, 64-bit and D16 atomics, and the atomics
 //! DXIL has no operation for (`inc`, `dec` and the float ones).
@@ -50,7 +50,7 @@ use crate::dxil::entry::shape;
 use crate::dxil::{BinOp, CastOp, Const, Pred};
 use crate::ir::effects::address_count;
 use crate::ir::sources::Sources;
-use crate::isa::{Fields, Mimg, Op};
+use crate::isa::{Fields, Mimg, Op, Operand};
 
 /// Why a static sampler is refused where the host can't place it, which may change from one creation to the next.
 pub(super) const UNPLACED: &str = "a static sampler the host can't make";
@@ -403,6 +403,13 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     if regs.len() < n || regs.iter().any(|&r| r > 255) || u32::from(m.vdata) + data_regs > 256 {
         return Err(Refusal::Form(op, "VGPRs past v255"));
     }
+    if let Some(s) = gather.filter(|s| s.lod == Lod::Level) {
+        let lead = usize::from(s.offset) + usize::from(s.compare);
+        let at = if m.a16 { (regs[lead + coords / 2], Some(coords as u32 % 2)) } else { (regs[lead + coords], None) };
+        if !level_is_zero(cx, at.0, at.1) {
+            return Err(Refusal::Form(op, "a gather at a level other than 0"));
+        }
+    }
     let bound = cx.images.get(&(cx.cur, cx.index)).cloned().ok_or(Refusal::Form(op, "a T# not read from a table or a resource heap"))?;
     let slot = console_slot(cx, bound.offset, bound.load, RESOURCE_STRIDE);
     let read = cx.resource_index(bound.k, slot, false);
@@ -421,7 +428,13 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     let reference = compared.then(|| float_at(cx, regs[lead - 1]));
     let gradients: Vec<Value> = regs[lead..lead + gradients].iter().map(|&r| float_at(cx, r)).collect();
     let address = components(cx, &regs[lead + gradients.len()..], comps, m.a16, sampling);
-    let (address, gradients) = if cube { cube_direction(cx, &address, &gradients) } else { (address, gradients) };
+    let (address, gradients) = match cube {
+        true => {
+            let word4 = cx.get(Slot::from(m.srsrc) + 4);
+            cube_direction(cx, &address, &gradients, word4)
+        }
+        false => (address, gradients),
+    };
     let undef = cx.b.module.undef(cx.t.i32);
     let class = number_class(cx, m.srsrc);
     if let Some(a) = atomic(op) {
@@ -716,6 +729,32 @@ fn updated(cx: &mut Ctx<'_, '_>, code: i64, old: Value, value: Value) -> Value {
     }
 }
 
+/// Whether `v[reg]` (its half `half` with A16) holds the constant 0 (or -0) in every lane the instruction being
+/// translated runs in: the one write reaching it is a plain `v_mov_b32` of a constant (inline, literal or an SGPR the
+/// program makes from constants) that is 0 there, under the same EXEC as the instruction.
+fn level_is_zero(cx: &Ctx<'_, '_>, reg: u32, half: Option<u32>) -> bool {
+    use crate::ir::effects::Reg;
+    use crate::ir::sources::Source;
+    let (block, index) = (cx.cur as u32, cx.index);
+    let Source::At(b, i) = cx.sources.source(block, index, Reg::V(reg as u8)) else { return false };
+    let same_exec = [126, 127].iter().all(|&e| cx.sources.source(block, index, Reg::S(e)) == cx.sources.source(b, i, Reg::S(e)));
+    let inst = &cx.sources.program.blocks[b as usize].insts[i];
+    let Fields::Valu(v) = &inst.fields else { return false };
+    let plain = v.dpp.is_none() && v.sdwa.is_none() && v.abs | v.neg == 0 && !v.clamp && v.omod == 0;
+    let bits = match v.src[0] {
+        Some(Operand::Int(n)) => Some(n as u32),
+        Some(Operand::Literal(x)) => Some(x),
+        Some(Operand::Float(f)) => Some(f.value().to_bits()),
+        Some(Operand::Sgpr(r)) => constant(cx.sources, b, i, r, 1).map(|w| w[0]),
+        _ => None,
+    };
+    let zero = |x: u32| match half {
+        Some(h) => x >> (16 * h) & 0x7FFF == 0,
+        None => x & 0x7FFF_FFFF == 0,
+    };
+    inst.op == Op::VMovB32 && plain && same_exec && bits.is_some_and(zero)
+}
+
 /// The texel offsets in `v[reg]`: x in bits 0-5 and y in bits 8-13, each 6-bit signed, as D3D's programmable gather
 /// offsets take them.
 fn texel_offsets(cx: &mut Ctx<'_, '_>, reg: u32) -> (Value, Value) {
@@ -990,12 +1029,14 @@ fn sampled_at(
 /// A cube sample's address as the host's cube-array views take it. The console gives a face's coordinates `s` and
 /// `t`, each in [1, 2] across the face (`v_cubesc`/`v_cubetc` over twice the major axis, plus 1.5), and the face,
 /// eight to a layer of a cube array (`v_cubeid` plus 8 times the layer), its nearest integer read; a face past 5 reads
-/// as 5. The host takes a direction and the cube: the major axis ±1 and the other two 2(s - 1.5) and 2(t - 1.5),
+/// as 5. The face's slice, six to a layer from the T#'s first one, is clamped to its last whole cube's last slice
+/// (`word4`, the T#'s fourth word, holds its first and last slices), so a layer past the last cube reads that cube's
+/// face 5 as the console clamps the slice, where the host would clamp the cube and keep the face. The host takes a direction and the cube: the major axis ±1 and the other two 2(s - 1.5) and 2(t - 1.5),
 /// signed as `v_cubesc` and `v_cubetc` sign them, exact for s and t in [1, 2], so the host's projection gives the face
 /// and coordinates back. Derivatives of s and t become the direction's, twice them along the face's axes and 0 along
 /// the major one, which the same projection turns back into them. Returns x, y, z and the cube, then the address's
 /// level if it has one; and the direction's derivatives, three along x then three along y.
-fn cube_direction(cx: &mut Ctx<'_, '_>, a: &[Value], g: &[Value]) -> (Vec<Value>, Vec<Value>) {
+fn cube_direction(cx: &mut Ctx<'_, '_>, a: &[Value], g: &[Value], word4: Value) -> (Vec<Value>, Vec<Value>) {
     let (half, two, one, minus_one, zero) = (cx.f32(1.5), cx.f32(2.0), cx.f32(1.0), cx.f32(-1.0), cx.f32(0.0));
     let along = |cx: &mut Ctx<'_, '_>, x: Value| {
         let x = cx.b.bin(BinOp::Sub, x, half);
@@ -1010,6 +1051,21 @@ fn cube_direction(cx: &mut Ctx<'_, '_>, a: &[Value], g: &[Value]) -> (Vec<Value>
     let face = cx.b.bin(BinOp::And, id, seven);
     let face = cx.op_call("dx.op.binary.i32", 40, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[face, five]);
     let layer = cx.b.bin(BinOp::LShr, id, three);
+    let (six, mask, sixteen, one_i) = (cx.i32(6), cx.i32(0x1FFF), cx.i32(16), cx.i32(1));
+    let slice = cx.b.bin(BinOp::Mul, layer, six);
+    let slice = cx.b.bin(BinOp::Add, slice, face);
+    let last = cx.b.bin(BinOp::And, word4, mask);
+    let first = cx.b.bin(BinOp::LShr, word4, sixteen);
+    let first = cx.b.bin(BinOp::And, first, mask);
+    let slices = cx.b.bin(BinOp::Sub, last, first);
+    let slices = cx.b.bin(BinOp::Add, slices, one_i);
+    let cubes = cx.b.bin(BinOp::SDiv, slices, six);
+    let end = cx.b.bin(BinOp::Mul, cubes, six);
+    let end = cx.b.bin(BinOp::Sub, end, one_i);
+    let slice = cx.op_call("dx.op.binary.i32", 38, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[slice, end]);
+    let slice = cx.op_call("dx.op.binary.i32", 37, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[slice, zero_i]);
+    let face = cx.b.bin(BinOp::URem, slice, six);
+    let layer = cx.b.bin(BinOp::UDiv, slice, six);
     let layer = cx.b.cast(CastOp::UIToFP, layer, cx.t.f32);
     let is: Vec<Value> = (0..5)
         .map(|f| {

@@ -115,7 +115,7 @@ fn the_reference_reads_title_memory_as_the_console_does() {
 #[test]
 fn the_reference_reads_images_at_their_texels_and_nothing_outside() {
     let case = cases().into_iter().find(|c| c.name == "image-loads-W32").unwrap();
-    let byte = |k: u32, b: u32| (b * 37 + k * 11 + 5) as u8 & 0x3F | 0x20;
+    let byte = texel_byte;
     let d = dump_of(&case, 0, 9);
     let unorm: Vec<u32> = (260..264).map(|b| (f32::from(byte(0, b)) / 255.0).to_bits()).collect();
     assert_eq!(&d[..4], &unorm[..], "RGBA8 UNORM at (1, 1): row 1 starts 256 bytes in");
@@ -687,7 +687,12 @@ fn the_reference_moves_relative_to_m0_and_drops_what_is_out_of_range() {
         for t in [0, 1, 30, 63] {
             let w = 16 * t;
             let gap = if t % 2 == 0 { w + 7 } else { OLD };
-            assert_eq!(dump_of(&case, 0, t), vec![w + 3, t, OLD, OLD, w + 2, 0x1234, gap, w + 1, w + 2, w + 5], "{} thread {t}", case.name);
+            assert_eq!(
+                dump_of(&case, 0, t),
+                vec![w + 3, t, OLD, OLD, w + 2, 0x1234, gap, w + 1, w + 2, t, w + 5],
+                "{} thread {t}",
+                case.name
+            );
         }
     }
 }
@@ -712,10 +717,6 @@ fn the_reference_takes_image_sizes_from_the_t_sharp_as_the_hardware_does() {
 }
 
 /// Byte `offset` of image `k`'s texels in the image cases.
-fn texel_byte(k: u32, offset: u32) -> u8 {
-    (offset * 37 + k * 11 + 5) as u8 & 0x3F | 0x20
-}
-
 /// The face (+x, -x, +y, -y, +z, -z) and the coordinates on it, each in [0, 1], that D3D's cube addressing gives a
 /// direction.
 fn d3d_cube_face(d: [f32; 3]) -> (u32, f32, f32) {
@@ -739,7 +740,7 @@ fn the_reference_samples_the_cube_face_d3d_names_from_the_cube_operations_coordi
         for t in [0u32, 1, 4, 13, 22, 35, 47, 63] {
             let (face, u, v) = d3d_cube_face(directions[t as usize]);
             let (x, y) = ((u * 4.0).floor() as u32, (v * 4.0).floor() as u32);
-            let layer = (t >> 5 & 1) * 6 + face;
+            let layer = ((t >> 3) * 6 + face).min(11);
             let at = layer * 1024 + y * 256 + x * 4;
             let rgba: Vec<u32> = (0..4).map(|c| (f32::from(texel_byte(0, at + c)) / 255.0).to_bits()).collect();
             let got = dump_of(&case, 0, t);

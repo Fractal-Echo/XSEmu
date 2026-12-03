@@ -1231,6 +1231,9 @@ impl State {
                     })
                 };
                 if form.gather {
+                    if form.lod == "l" && f(coords) != 0.0 {
+                        return err("a gather at a level other than 0, which the host doesn't gather from");
+                    }
                     let layer_at = layer.map(|k| (f(k).round_ties_even().max(0.0) as u32).min(depth - 1));
                     let corner: Vec<[Option<u32>; 2]> = (0..2)
                         .map(|d| {
@@ -1268,11 +1271,12 @@ impl State {
                 let lod = if form.lod == "l" { f(if cube { 3 } else { coords }) } else { 0.0 };
                 let linear = filters[usize::from(lod > 0.0)] == 1;
                 // A cube's face and layer: the third coordinate's nearest integer, eight to a layer, past face 5 face
-                // 5; s and t run from 1 to 2 across the face, and a tap off the face isn't in the reference unless it
-                // weighs nothing.
+                // 5; its slice, six to a layer, clamped to the last whole cube's last slice, so a layer past the last
+                // cube reads that cube's face 5; s and t run from 1 to 2 across the face, and a tap off the face isn't
+                // in the reference unless it weighs nothing.
                 let (at, layer_at) = if cube {
                     let id = f(2).round_ties_even().max(0.0) as u32;
-                    let z = ((id >> 3) * 6 + (id & 7).min(5)).min(depth - 1);
+                    let z = ((id >> 3) * 6 + (id & 7).min(5)).min((depth / 6 * 6).max(1) - 1);
                     ([f(0) - 1.0, f(1) - 1.0], Some(z))
                 } else {
                     ([f(0), f(1)], layer.map(|k| (f(k).round_ties_even().max(0.0) as u32).min(depth - 1)))
@@ -2094,7 +2098,7 @@ impl State {
                 "v_movrels_b32" => (Some(m0), None),
                 "v_movreld_b32" => (None, Some(m0)),
                 "v_movrelsd_b32" => (Some(m0), Some(m0)),
-                _ => (Some(m0 & 0xFF), Some(m0 >> 16 & 0x3FF)),
+                _ => (Some(m0 & 0x3FF), Some(m0 >> 16 & 0x3FF)),
             };
             let source = src(0)?;
             let read = match (from, source) {

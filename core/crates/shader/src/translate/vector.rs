@@ -1151,7 +1151,8 @@ fn perm_by(cx: &mut Ctx<'_, '_>, both: Value, sel: Value) -> Value {
 // Relative moves.
 
 /// `v_movrels_b32` (`v[d] = v[s + M0]`), `v_movreld_b32` (`v[d + M0] = s`), `v_movrelsd_b32` (both by M0) and
-/// `v_movrelsd_2_b32` (the source by M0's bits 0-7, the destination by bits 16-25). An index past the program's VGPR
+/// `v_movrelsd_2_b32` (the source by M0's bits 0-9, the destination by bits 16-25, as the ISA's pseudocode has them;
+/// its summary table says bits 0-7 for the source). An index past the program's VGPR
 /// allocation is out of range, as RDNA2 defines it: a source there reads v0, and a destination there isn't written.
 /// A relative source must be a VGPR.
 fn relative(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<()> {
@@ -1169,7 +1170,7 @@ fn relative(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<()> {
         "v_movrels_b32" => (Some(m0), None),
         "v_movreld_b32" => (None, Some(m0)),
         "v_movrelsd_b32" => (Some(m0), Some(m0)),
-        _ => (Some(field(cx, 0, 0xFF)), Some(field(cx, 16, 0x3FF))),
+        _ => (Some(field(cx, 0, 0x3FF)), Some(field(cx, 16, 0x3FF))),
     };
     let x = match from {
         Some(index) => {
