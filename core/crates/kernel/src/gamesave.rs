@@ -4,9 +4,9 @@
 //! in sync. Asynchronous calls do the same work on the title's queue, through the PC runtime's
 //! XAsync (`XAsyncBegin` with a provider of the Core's).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::GUID;
 use xsemu_telemetry::Owner;
@@ -21,6 +21,7 @@ const INTERFACES: [u128; 3] = [XGAMESAVE, 0x704c3f58_e629_4cc2_b197_30511b996ee2
 
 const E_GS_INVALID_CONTAINER_NAME: Hresult = 0x8083_0001_u32 as i32;
 const E_GS_OUT_OF_LOCAL_STORAGE: Hresult = 0x8083_0003_u32 as i32;
+const E_GS_NO_ACCESS: Hresult = 0x8083_0002_u32 as i32;
 const E_GS_UPDATE_TOO_BIG: Hresult = 0x8083_0005_u32 as i32;
 const E_GS_QUOTA_EXCEEDED: Hresult = 0x8083_0006_u32 as i32;
 const E_GS_PROVIDED_BUFFER_TOO_SMALL: Hresult = 0x8083_0007_u32 as i32;
@@ -45,10 +46,54 @@ fn hresult(e: &Error) -> Hresult {
     }
 }
 
-/// A provider: one SCID's containers. Commits are one at a time.
-struct Provider {
-    store: Store,
-    commits: Mutex<()>,
+/// A provider: one SCID's containers. Every provider of a folder shares its store, so their
+/// commits are one at a time and a read sees one commit whole.
+type Provider = Store;
+
+fn store_for(root: std::path::PathBuf) -> Arc<Store> {
+    static STORES: OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<Store>>>> = OnceLock::new();
+    let mut stores = STORES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    stores.entry(root.clone()).or_insert_with(|| Arc::new(Store::new(root))).clone()
+}
+
+/// The one player whose saves the Core keeps. The save folder isn't per user, so a second user's
+/// provider is refused rather than given the first one's saves.
+struct Player(Mutex<Option<usize>>);
+
+impl Player {
+    /// Admits `user` if it is the first user or the same one: `same` compares two handles, and
+    /// `keep` makes a handle to hold on to.
+    fn admit(&self, user: *mut c_void, same: impl Fn(usize, usize) -> bool, keep: impl Fn(usize) -> Option<usize>) -> Result<(), Hresult> {
+        if user.is_null() {
+            return Err(E_INVALIDARG);
+        }
+        let mut player = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match *player {
+            Some(p) if p == user as usize || same(p, user as usize) => Ok(()),
+            Some(_) => Err(E_GS_NO_ACCESS),
+            None => {
+                *player = Some(keep(user as usize).ok_or(E_FAIL)?);
+                Ok(())
+            }
+        }
+    }
+}
+
+static PLAYER: Player = Player(Mutex::new(None));
+
+fn admit(user: *mut c_void) -> Result<(), Hresult> {
+    if cfg!(test) {
+        return PLAYER.admit(user, |_, _| false, Some);
+    }
+    let users = crate::gameruntime::win::users();
+    PLAYER.admit(
+        user,
+        |a, b| users.is_some_and(|u| u.same(a as *mut c_void, b as *mut c_void)),
+        |u| match users {
+            Some(users) => users.duplicate(u as *mut c_void).map(|d| d as usize),
+            None => Some(u),
+        },
+    )
 }
 
 struct ContainerHandle {
@@ -74,12 +119,13 @@ fn scid_folder(scid: &str) -> Option<&str> {
     (!scid.is_empty() && scid.len() <= 64 && scid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then_some(scid)
 }
 
-fn open_provider(scid: *const c_char) -> Result<Arc<Provider>, Hresult> {
+fn open_provider(user: *mut c_void, scid: *const c_char) -> Result<Arc<Provider>, Hresult> {
+    admit(user)?;
     // SAFETY: the title's string.
     let scid = unsafe { text(scid) }.ok_or(E_INVALIDARG)?;
     let folder = scid_folder(&scid).ok_or(E_GS_NO_SERVICE_CONFIGURATION)?;
     let root = save_folder(&["gamesave", folder]).ok_or(E_FAIL)?;
-    Ok(Arc::new(Provider { store: Store::new(root), commits: Mutex::new(()) }))
+    Ok(store_for(root))
 }
 
 /// # Safety
@@ -104,14 +150,13 @@ unsafe fn update<'a>(handle: *mut c_void) -> Option<&'a UpdateHandle> {
 }
 
 fn remaining(p: &Provider) -> i64 {
-    QUOTA.saturating_sub(p.store.used()) as i64
+    QUOTA.saturating_sub(p.used()) as i64
 }
 
 fn submit(u: &UpdateHandle) -> Hresult {
     let _scope = owner_scope(Owner::Storage);
-    let _one = u.provider.commits.lock().unwrap_or_else(|e| e.into_inner());
     let update = u.update.lock().unwrap_or_else(|e| e.into_inner());
-    match u.provider.store.submit(&u.container, &update) {
+    match u.provider.submit(&u.container, &update) {
         Ok(()) => S_OK,
         Err(e) => hresult(&e),
     }
@@ -174,17 +219,9 @@ struct Blobs(Vec<(CString, Vec<u8>)>);
 impl Blobs {
     fn read(c: &ContainerHandle, names: Option<Vec<String>>) -> Result<Blobs, Hresult> {
         let _scope = owner_scope(Owner::Storage);
-        let all = c.provider.store.container(&c.name);
-        let names = match names {
-            Some(n) => n,
-            None => all.iter().flat_map(|c| c.blobs.keys().cloned()).collect(),
-        };
-        let mut out = Vec::with_capacity(names.len());
-        for name in names {
-            let bytes = c.provider.store.read(&c.name, &name).map_err(|e| hresult(&e))?;
-            out.push((CString::new(name).map_err(|_| E_INVALIDARG)?, bytes));
-        }
-        Ok(Blobs(out))
+        let read = c.provider.read(&c.name, names.as_deref()).map_err(|e| hresult(&e))?;
+        let named = read.into_iter().map(|(name, bytes)| CString::new(name).map(|n| (n, bytes)));
+        Ok(Blobs(named.collect::<Result<_, _>>().map_err(|_| E_INVALIDARG)?))
     }
 
     fn size(&self) -> usize {
@@ -348,12 +385,12 @@ unsafe extern "system" fn release(_: This) -> u32 {
 
 unsafe extern "system" fn initialize_provider(
     _: This,
-    _user: *mut c_void,
+    user: *mut c_void,
     scid: *const c_char,
     _sync: u8,
     out: *mut *mut c_void,
 ) -> Hresult {
-    match open_provider(scid) {
+    match open_provider(user, scid) {
         Ok(p) => {
             out!(out, Box::into_raw(Box::new(p)).cast());
             S_OK
@@ -364,12 +401,12 @@ unsafe extern "system" fn initialize_provider(
 
 unsafe extern "system" fn initialize_provider_async(
     _: This,
-    _user: *mut c_void,
+    user: *mut c_void,
     scid: *const c_char,
     _sync: u8,
     block: *mut c_void,
 ) -> Hresult {
-    let provider = open_provider(scid);
+    let provider = open_provider(user, scid);
     run_async(
         block,
         initialize_provider_result as *const c_void,
@@ -419,8 +456,7 @@ unsafe extern "system" fn get_remaining_quota_result(_: This, block: *mut c_void
 }
 
 fn delete(p: &Provider, name: &str) -> Hresult {
-    let _one = p.commits.lock().unwrap_or_else(|e| e.into_inner());
-    p.store.delete(name).map_or_else(|e| hresult(&e), |()| S_OK)
+    p.delete(name).map_or_else(|e| hresult(&e), |()| S_OK)
 }
 
 unsafe extern "system" fn delete_container(_: This, handle: *mut c_void, name: *const c_char) -> Hresult {
@@ -452,7 +488,7 @@ unsafe extern "system" fn get_container_info(
     if !saves::valid_container_name(&name) {
         return E_GS_INVALID_CONTAINER_NAME;
     }
-    each_container(&p.store.container(&name).into_iter().collect::<Vec<_>>(), context, callback);
+    each_container(&p.container(&name).into_iter().collect::<Vec<_>>(), context, callback);
     S_OK
 }
 
@@ -464,7 +500,7 @@ unsafe extern "system" fn enumerate_container_info(
 ) -> Hresult {
     // SAFETY: the title's provider.
     let (Some(p), Some(callback)) = (unsafe { provider(handle) }, callback) else { return E_INVALIDARG };
-    each_container(&p.store.containers(), context, callback);
+    each_container(&p.containers(), context, callback);
     S_OK
 }
 
@@ -479,7 +515,7 @@ unsafe extern "system" fn enumerate_container_info_by_name(
     let (Some(p), Some(callback)) = (unsafe { provider(handle) }, callback) else { return E_INVALIDARG };
     // SAFETY: as above.
     let prefix = unsafe { text(prefix) }.unwrap_or_default();
-    let all: Vec<Container> = p.store.containers().into_iter().filter(|c| c.name.starts_with(&prefix)).collect();
+    let all: Vec<Container> = p.containers().into_iter().filter(|c| c.name.starts_with(&prefix)).collect();
     each_container(&all, context, callback);
     S_OK
 }
@@ -502,7 +538,7 @@ unsafe extern "system" fn close_container(_: This, handle: *mut c_void) {
 }
 
 fn each_blob(c: &ContainerHandle, prefix: &str, context: *mut c_void, callback: BlobCallback) {
-    let blobs: BTreeMap<String, u64> = c.provider.store.container(&c.name).map(|c| c.blobs).unwrap_or_default();
+    let blobs: BTreeMap<String, u64> = c.provider.container(&c.name).map(|c| c.blobs).unwrap_or_default();
     for (name, size) in blobs.iter().filter(|(n, _)| n.starts_with(prefix)) {
         let Ok(name) = CString::new(name.as_str()) else { continue };
         let info = BlobInfo { name: name.as_ptr(), size: *size as u32 };
@@ -669,6 +705,7 @@ unsafe extern "system" fn submit_update(_: This, handle: *mut c_void) -> Hresult
 unsafe extern "system" fn submit_update_async(_: This, handle: *mut c_void, block: *mut c_void) -> Hresult {
     // SAFETY: the title's update.
     let Some(u) = (unsafe { update(handle) }) else { return E_INVALIDARG };
+    let _scope = owner_scope(Owner::Storage);
     let snapshot = UpdateHandle {
         provider: u.provider.clone(),
         container: u.container.clone(),
@@ -682,7 +719,8 @@ unsafe extern "system" fn submit_update_result(_: This, block: *mut c_void) -> H
 }
 
 /// `XGameSaveFiles`: a plain folder per SCID, with no UI.
-fn files_folder(scid: *const c_char) -> Result<String, Hresult> {
+fn files_folder(user: *mut c_void, scid: *const c_char) -> Result<String, Hresult> {
+    admit(user)?;
     // SAFETY: the title's string.
     let scid = unsafe { text(scid) }.ok_or(E_INVALIDARG)?;
     let folder = scid_folder(&scid).ok_or(E_GS_NO_SERVICE_CONFIGURATION)?;
@@ -690,8 +728,8 @@ fn files_folder(scid: *const c_char) -> Result<String, Hresult> {
     path.to_str().map(str::to_owned).ok_or(E_FAIL)
 }
 
-unsafe extern "system" fn files_get_folder_with_ui_async(_: This, _user: *mut c_void, scid: *const c_char, block: *mut c_void) -> Hresult {
-    let folder = files_folder(scid);
+unsafe extern "system" fn files_get_folder_with_ui_async(_: This, user: *mut c_void, scid: *const c_char, block: *mut c_void) -> Hresult {
+    let folder = files_folder(user, scid);
     run_async(
         block,
         files_get_folder_with_ui_result as *const c_void,
@@ -709,8 +747,8 @@ unsafe extern "system" fn files_get_folder_with_ui_result(_: This, block: *mut c
     async_result(block, files_get_folder_with_ui_result as *const c_void, size, out.cast(), std::ptr::null_mut())
 }
 
-unsafe extern "system" fn files_get_remaining_quota(_: This, _user: *mut c_void, scid: *const c_char, out: *mut i64) -> Hresult {
-    match files_folder(scid) {
+unsafe extern "system" fn files_get_remaining_quota(_: This, user: *mut c_void, scid: *const c_char, out: *mut i64) -> Hresult {
+    match files_folder(user, scid) {
         Ok(f) => {
             out!(out, QUOTA.saturating_sub(crate::gameruntime::used(std::path::Path::new(&f))) as i64);
             S_OK
@@ -822,6 +860,8 @@ mod tests {
     use super::*;
 
     const SCID: &CStr = c"00000000-0000-0000-0000-00006a1b2c3d";
+    /// The one user of every test in the process: a handle only compared, never used.
+    const USER: *mut c_void = 0x1000 as *mut c_void;
 
     fn this() -> This {
         object(XGAMESAVE).unwrap()
@@ -864,11 +904,8 @@ mod tests {
         let mut provider = std::ptr::null_mut();
         // SAFETY: the object, handles and buffers of this test.
         unsafe {
-            assert_eq!(
-                (t.initialize_provider)(this, std::ptr::null_mut(), c"../outside".as_ptr(), 0, &mut provider),
-                E_GS_NO_SERVICE_CONFIGURATION
-            );
-            assert_eq!((t.initialize_provider)(this, std::ptr::null_mut(), SCID.as_ptr(), 0, &mut provider), S_OK);
+            assert_eq!((t.initialize_provider)(this, USER, c"../outside".as_ptr(), 0, &mut provider), E_GS_NO_SERVICE_CONFIGURATION);
+            assert_eq!((t.initialize_provider)(this, USER, SCID.as_ptr(), 0, &mut provider), S_OK);
             let mut quota = 0;
             assert_eq!((t.get_remaining_quota)(this, provider, &mut quota), S_OK);
             assert_eq!(quota, QUOTA as i64);
@@ -936,15 +973,38 @@ mod tests {
     }
 
     #[test]
+    fn saves_are_one_players() {
+        let player = Player(Mutex::new(None));
+        let (a, b, c) = (0x10 as *mut c_void, 0x20 as *mut c_void, 0x30 as *mut c_void);
+        let same = |x: usize, y: usize| (x, y) == (0x10, 0x20);
+        assert_eq!(player.admit(std::ptr::null_mut(), same, Some), Err(E_INVALIDARG));
+        assert_eq!(player.admit(a, same, Some), Ok(()), "the first user");
+        assert_eq!(player.admit(a, same, Some), Ok(()));
+        assert_eq!(player.admit(b, same, Some), Ok(()), "another handle of the same user");
+        assert_eq!(player.admit(c, same, Some), Err(E_GS_NO_ACCESS), "never another user's saves");
+        let none = Player(Mutex::new(None));
+        assert_eq!(none.admit(a, same, |_| None), Err(E_FAIL), "no handle to keep");
+        assert_eq!(none.admit(c, same, Some), Ok(()));
+    }
+
+    #[test]
+    fn providers_of_one_folder_share_a_store() {
+        crate::gameruntime::win::tests::test_folder();
+        let (a, b) = (open_provider(USER, SCID.as_ptr()).unwrap(), open_provider(USER, SCID.as_ptr()).unwrap());
+        assert!(Arc::ptr_eq(&a, &b), "one store, so one commit at a time");
+        assert!(!Arc::ptr_eq(&a, &open_provider(USER, c"00000000-0000-0000-0000-0000ffffffff".as_ptr()).unwrap()));
+    }
+
+    #[test]
     fn an_asynchronous_call_needs_a_block() {
         crate::gameruntime::win::tests::test_folder();
         let t = SAVE.table;
         let mut provider = std::ptr::null_mut();
         // SAFETY: the object and handles of this test.
         unsafe {
-            assert_eq!((t.initialize_provider)(this(), std::ptr::null_mut(), SCID.as_ptr(), 0, &mut provider), S_OK);
+            assert_eq!((t.initialize_provider)(this(), USER, SCID.as_ptr(), 0, &mut provider), S_OK);
             assert_eq!((t.get_remaining_quota_async)(this(), provider, std::ptr::null_mut()), E_INVALIDARG);
-            assert_eq!((t.initialize_provider_async)(this(), std::ptr::null_mut(), SCID.as_ptr(), 0, std::ptr::null_mut()), E_INVALIDARG);
+            assert_eq!((t.initialize_provider_async)(this(), USER, SCID.as_ptr(), 0, std::ptr::null_mut()), E_INVALIDARG);
             assert_eq!((t.unknown[0])(this()), E_NOTIMPL);
             (t.close_provider)(this(), provider);
         }

@@ -20,6 +20,8 @@ const PLS_INTERFACES: [u128; 3] = [XPERSISTENTLOCALSTORAGE, 0xd29411df_0794_4553
 pub(crate) const IUNKNOWN: u128 = 0x00000000_0000_0000_c000_000000000046;
 /// The threading class, the PC runtime's XAsync, which completes the Core's asynchronous calls.
 const XTHREADING: u128 = 0x073b7dcb_1fcf_4030_94be_e3c9eb623428;
+/// The user class, the PC runtime's: the Core's saves keep one user's.
+const XUSER: u128 = 0x01acd177_91f9_4763_a38e_ccbb55ce32e0;
 
 /// Who answers a class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,6 +316,58 @@ pub(crate) mod win {
         pub(crate) buffer_size: usize,
         pub(crate) buffer: *mut c_void,
         pub(crate) context: *mut c_void,
+    }
+
+    /// The PC runtime's users (`IXUserImpl`), which the Core's saves compare handles with.
+    pub(crate) struct Users(*mut *const usize);
+
+    // SAFETY: the PC runtime's user object, which it keeps for the process.
+    unsafe impl Send for Users {}
+    // SAFETY: as above.
+    unsafe impl Sync for Users {}
+
+    /// `IXUserImpl`'s slots after `IUnknown`: `XUserDuplicateHandle`, `XUserCloseHandle`,
+    /// `XUserCompare`.
+    const USER_DUPLICATE: usize = 3;
+    const USER_COMPARE: usize = 5;
+
+    pub(crate) fn users() -> Option<&'static Users> {
+        static USERS: OnceLock<Option<Users>> = OnceLock::new();
+        USERS
+            .get_or_init(|| {
+                let host = host_query()?;
+                let mut object = std::ptr::null_mut();
+                let class = GUID::from_u128(XUSER);
+                // SAFETY: asks the PC runtime for its user object.
+                let hr = unsafe { host(&class, &class, &mut object) };
+                (hr >= 0 && !object.is_null()).then(|| Users(object.cast()))
+            })
+            .as_ref()
+    }
+
+    impl Users {
+        /// # Safety
+        /// `slot` holds a method of this signature.
+        unsafe fn method<F: Copy>(&self, slot: usize) -> F {
+            // SAFETY: the object's first field is its table; the caller names the slot's type.
+            unsafe { std::mem::transmute_copy(&*(*self.0).add(slot)) }
+        }
+
+        /// Whether two of the title's user handles are one user (`XUserCompare` is 0).
+        pub(crate) fn same(&self, a: *mut c_void, b: *mut c_void) -> bool {
+            type Compare = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32;
+            // SAFETY: `XUserCompare`'s slot, with the title's handles.
+            unsafe { self.method::<Compare>(USER_COMPARE)(self.0.cast(), a, b) == 0 }
+        }
+
+        /// A handle of the Core's own to the same user, kept after the title closes its own.
+        pub(crate) fn duplicate(&self, user: *mut c_void) -> Option<*mut c_void> {
+            type Duplicate = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> Hresult;
+            let mut out = std::ptr::null_mut();
+            // SAFETY: `XUserDuplicateHandle`'s slot, with the title's handle and an out-pointer.
+            let hr = unsafe { self.method::<Duplicate>(USER_DUPLICATE)(self.0.cast(), user, &mut out) };
+            (hr >= 0 && !out.is_null()).then_some(out)
+        }
     }
 
     pub(crate) fn threading() -> Option<&'static Threading> {

@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::SystemTime;
 
 /// What one provider (a title, a user, a SCID) may store.
@@ -118,65 +119,170 @@ pub fn decode(file: &str) -> Option<String> {
     String::from_utf8(bytes).ok().filter(|s| !s.contains('\0'))
 }
 
-/// One provider's containers.
+/// A container folder's name: the encoded name, or for a name whose encoding is too long for one
+/// path component, `~n` and a hash of it, with the name itself in the folder's `name` file. An
+/// encoded name never starts with `~`.
+fn folder_name(container: &str) -> String {
+    let encoded = encode(container);
+    if encoded.len() <= MAX_FOLDER_NAME {
+        return encoded;
+    }
+    let fnv = |seed: u64| container.bytes().fold(seed, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{HASHED}{:016x}{:016x}", fnv(0xcbf2_9ce4_8422_2325), fnv(0x6c62_272e_07bb_0142))
+}
+
+const MAX_FOLDER_NAME: usize = 240;
+const HASHED: &str = "~n";
+const NAME: &str = "name";
+
+/// Whether `path` is a link, or on Windows any reparse point (junctions included).
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+/// One provider's containers. Commits and deletions are one at a time; a read sees one commit
+/// whole, never part of the next.
 pub struct Store {
     root: PathBuf,
+    lock: RwLock<()>,
 }
 
 impl Store {
     pub fn new(root: PathBuf) -> Store {
-        Store { root }
+        Store { root, lock: RwLock::new(()) }
+    }
+
+    fn shared(&self) -> RwLockReadGuard<'_, ()> {
+        self.lock.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn exclusive(&self) -> RwLockWriteGuard<'_, ()> {
+        self.lock.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Refuses a path under the root that passes through a link or junction: a save never leads
+    /// out of its folder. The parts that don't exist yet are fine.
+    fn guard(&self, path: &Path) -> Result<(), Error> {
+        let rest = path.strip_prefix(&self.root).map_err(|_| Error::Io(io::ErrorKind::PermissionDenied))?;
+        let mut at = self.root.clone();
+        for part in rest.components() {
+            at.push(part);
+            match std::fs::symlink_metadata(&at) {
+                Ok(meta) if is_link(&meta) => return Err(Error::Io(io::ErrorKind::PermissionDenied)),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
     }
 
     fn folder(&self, container: &str) -> PathBuf {
-        self.root.join(encode(container))
+        self.root.join(folder_name(container))
     }
 
-    /// The committed snapshot's folder, if the container has one.
-    fn committed(&self, container: &str) -> Option<PathBuf> {
-        let b = self.folder(container).join("b");
-        let slot = std::fs::read_to_string(b.join(MARKER)).ok()?;
-        SLOTS.contains(&slot.as_str()).then(|| b.join(slot)).filter(|p| p.is_dir())
+    /// The committed snapshot's folder: None for a container that isn't there, an error for one
+    /// that can't be read or isn't this name's (a hashed folder of another name).
+    fn committed(&self, container: &str) -> Result<Option<PathBuf>, Error> {
+        let folder = self.folder(container);
+        let b = folder.join("b");
+        self.guard(&b.join(MARKER))?;
+        let slot = match std::fs::read_to_string(b.join(MARKER)) {
+            Ok(slot) => slot,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if folder_name(container).starts_with(HASHED) && std::fs::read_to_string(folder.join(NAME))? != container {
+            return Err(Error::InvalidContainerName);
+        }
+        let snapshot = SLOTS.contains(&slot.as_str()).then(|| b.join(slot)).ok_or(Error::Io(io::ErrorKind::InvalidData))?;
+        self.guard(&snapshot.join("b"))?;
+        Ok(Some(snapshot))
+    }
+
+    /// The committed snapshot, read whole: an error when any of it can't be read.
+    fn inventory(&self, name: &str) -> Result<Option<Container>, Error> {
+        let Some(snapshot) = self.committed(name)? else { return Ok(None) };
+        let display = match std::fs::read_to_string(snapshot.join("display")) {
+            Ok(d) => d,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => name.to_owned(),
+            Err(e) => return Err(e.into()),
+        };
+        let mut blobs = BTreeMap::new();
+        let mut modified = std::fs::metadata(&snapshot)?.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        for entry in std::fs::read_dir(snapshot.join("b"))? {
+            let entry = entry?;
+            let meta = std::fs::symlink_metadata(entry.path())?;
+            let blob = entry.file_name().to_str().and_then(decode);
+            match blob {
+                Some(blob) if meta.is_file() && !is_link(&meta) => {
+                    modified = modified.max(meta.modified().unwrap_or(modified));
+                    blobs.insert(blob, meta.len());
+                }
+                _ => return Err(Error::Io(io::ErrorKind::InvalidData)),
+            }
+        }
+        Ok(Some(Container { name: name.to_owned(), display, blobs, modified }))
     }
 
     pub fn container(&self, name: &str) -> Option<Container> {
-        let snapshot = self.committed(name)?;
-        let display = std::fs::read_to_string(snapshot.join("display")).unwrap_or_else(|_| name.to_owned());
-        let mut blobs = BTreeMap::new();
-        let mut modified = std::fs::metadata(&snapshot).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-        for entry in std::fs::read_dir(snapshot.join("b")).ok()?.flatten() {
-            let (Some(blob), Ok(meta)) = (entry.file_name().to_str().and_then(decode), entry.metadata()) else { continue };
-            if meta.is_file() {
-                modified = modified.max(meta.modified().unwrap_or(modified));
-                blobs.insert(blob, meta.len());
-            }
-        }
-        Some(Container { name: name.to_owned(), display, blobs, modified })
+        let _read = self.shared();
+        self.inventory(name).ok().flatten()
+    }
+
+    fn all(&self) -> Vec<Container> {
+        let Ok(entries) = std::fs::read_dir(&self.root) else { return Vec::new() };
+        let mut all: Vec<Container> = entries
+            .flatten()
+            .filter_map(|e| {
+                let file = e.file_name().to_str()?.to_owned();
+                if file.starts_with(HASHED) {
+                    self.guard(&e.path().join(NAME)).ok()?;
+                    std::fs::read_to_string(e.path().join(NAME)).ok()
+                } else {
+                    decode(&file)
+                }
+            })
+            .filter(|n| valid_container_name(n))
+            .filter_map(|n| self.inventory(&n).ok().flatten())
+            .collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all
     }
 
     /// Every container with a committed snapshot, by name.
     pub fn containers(&self) -> Vec<Container> {
-        let Ok(entries) = std::fs::read_dir(&self.root) else { return Vec::new() };
-        let mut all: Vec<Container> = entries
-            .flatten()
-            .filter_map(|e| e.file_name().to_str().and_then(decode))
-            .filter(|n| valid_container_name(n))
-            .filter_map(|n| self.container(&n))
-            .collect();
-        all.sort_by(|a, b| a.name.cmp(&b.name));
-        all
+        let _read = self.shared();
+        self.all()
     }
 
     pub fn used(&self) -> u64 {
         self.containers().iter().map(Container::total).sum()
     }
 
-    pub fn read(&self, container: &str, blob: &str) -> Result<Vec<u8>, Error> {
-        let snapshot = self.committed(container).ok_or(Error::BlobNotFound)?;
-        std::fs::read(snapshot.join("b").join(encode(blob))).map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => Error::BlobNotFound,
-            k => Error::Io(k),
-        })
+    /// Blobs of one commit: those named, or every blob when `names` is None.
+    pub fn read(&self, container: &str, names: Option<&[String]>) -> Result<Vec<(String, Vec<u8>)>, Error> {
+        let _read = self.shared();
+        let Some(c) = self.inventory(container)? else { return Err(Error::BlobNotFound) };
+        let snapshot = self.committed(container)?.ok_or(Error::BlobNotFound)?;
+        let names: Vec<String> = names.map_or_else(|| c.blobs.keys().cloned().collect(), <[String]>::to_vec);
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            if !c.blobs.contains_key(&name) {
+                return Err(Error::BlobNotFound);
+            }
+            let bytes = std::fs::read(snapshot.join("b").join(encode(&name)))?;
+            out.push((name, bytes));
+        }
+        Ok(out)
     }
 
     /// Writes the update as the container's next snapshot and commits it.
@@ -191,7 +297,8 @@ impl Store {
         if written > MAX_UPDATE {
             return Err(Error::UpdateTooBig);
         }
-        let current = self.container(container);
+        let _write = self.exclusive();
+        let current = self.inventory(container)?;
         let kept: BTreeMap<&String, u64> = current
             .iter()
             .flat_map(|c| &c.blobs)
@@ -199,19 +306,25 @@ impl Store {
             .map(|(b, &n)| (b, n))
             .collect();
         let after = kept.values().sum::<u64>() + written;
-        let others = self.used() - current.as_ref().map_or(0, Container::total);
+        let others = self.all().iter().filter(|c| c.name != container).map(Container::total).sum::<u64>();
         if others + after > QUOTA {
             return Err(Error::QuotaExceeded);
         }
-        let b = self.folder(container).join("b");
-        let from = self.committed(container);
+        let folder = self.folder(container);
+        let b = folder.join("b");
+        let from = self.committed(container)?;
         let slot = if from.as_ref().is_some_and(|f| f.ends_with(SLOTS[0])) { SLOTS[1] } else { SLOTS[0] };
         let next = b.join(slot);
+        self.guard(&next.join("b"))?;
         match std::fs::remove_dir_all(&next) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }
         std::fs::create_dir_all(next.join("b"))?;
+        self.guard(&next.join("b"))?;
+        if folder_name(container).starts_with(HASHED) {
+            std::fs::write(folder.join(NAME), container)?;
+        }
         if let Some(from) = &from {
             for blob in kept.keys() {
                 std::fs::copy(from.join("b").join(encode(blob)), next.join("b").join(encode(blob)))?;
@@ -234,7 +347,13 @@ impl Store {
         if !valid_container_name(container) {
             return Err(Error::InvalidContainerName);
         }
-        match std::fs::remove_dir_all(self.folder(container)) {
+        let _write = self.exclusive();
+        let folder = self.folder(container);
+        self.guard(&folder)?;
+        if folder_name(container).starts_with(HASHED) && std::fs::read_to_string(folder.join(NAME)).is_ok_and(|n| n != container) {
+            return Err(Error::InvalidContainerName);
+        }
+        match std::fs::remove_dir_all(folder) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         }
@@ -309,15 +428,77 @@ mod tests {
         assert!(!b.join("~xclsave.0").exists(), "the old snapshot is gone once the new one is committed");
         let c = store.container("slot1").unwrap();
         assert_eq!((c.display.as_str(), c.total()), ("Slot 1", 10));
-        assert_eq!(store.read("slot1", "Header").unwrap(), b"h1", "kept");
-        assert_eq!(store.read("slot1", "Data").unwrap(), b"data-two");
+        assert_eq!(store.read("slot1", Some(&["Header".to_owned()])).unwrap(), [("Header".to_owned(), b"h1".to_vec())], "kept");
+        assert_eq!(store.read("slot1", None).unwrap(), [("Data".to_owned(), b"data-two".to_vec()), ("Header".to_owned(), b"h1".to_vec())]);
 
         store.submit("slot1", &update(None, &[], &["Header"])).unwrap();
-        assert_eq!(store.read("slot1", "Header"), Err(Error::BlobNotFound));
+        assert_eq!(store.read("slot1", Some(&["Header".to_owned()])), Err(Error::BlobNotFound));
         assert_eq!(store.containers().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["slot1"]);
         store.delete("slot1").unwrap();
         assert!(store.containers().is_empty());
         store.delete("slot1").unwrap();
+    }
+
+    #[test]
+    fn a_name_too_long_for_a_folder_is_hashed_and_kept_beside_it() {
+        let f = Folder::new("long");
+        let store = Store::new(f.0.clone());
+        let long = format!("{}/x", "a/".repeat(100));
+        assert!(valid_container_name(&long) && encode(&long).len() > MAX_FOLDER_NAME);
+        store.submit(&long, &update(None, &[("d", b"1")], &[])).unwrap();
+        let folder = folder_name(&long);
+        assert!(folder.starts_with(HASHED) && folder.len() < 64);
+        assert_eq!(std::fs::read_to_string(f.0.join(&folder).join(NAME)).unwrap(), long);
+        assert_eq!(store.containers().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), [long.as_str()]);
+        assert_eq!(store.read(&long, None).unwrap(), [("d".to_owned(), b"1".to_vec())]);
+        std::fs::write(f.0.join(&folder).join(NAME), "another").unwrap();
+        assert_eq!(store.read(&long, None), Err(Error::InvalidContainerName), "a hash of another name");
+        assert_eq!(store.submit(&long, &update(None, &[], &[])), Err(Error::InvalidContainerName));
+    }
+
+    #[test]
+    fn an_update_never_drops_blobs_it_couldnt_read() {
+        let f = Folder::new("unreadable");
+        let store = Store::new(f.0.clone());
+        store.submit("s", &update(None, &[("keep", b"k")], &[])).unwrap();
+        let blobs = f.0.join("s").join("b").join("~xclsave.0").join("b");
+        std::fs::create_dir(blobs.join("not-a-blob")).unwrap();
+        assert!(store.submit("s", &update(None, &[("new", b"n")], &[])).is_err(), "refused, not committed without `keep`");
+        assert_eq!(std::fs::read_to_string(f.0.join("s").join("b").join(MARKER)).unwrap(), "~xclsave.0");
+    }
+
+    #[test]
+    fn a_save_never_follows_a_link_out_of_its_folder() {
+        let f = Folder::new("link");
+        let outside = Folder::new("link-outside");
+        let store = Store::new(f.0.clone());
+        let inner = Store::new(outside.0.clone());
+        inner.submit("s", &update(None, &[("secret", b"x")], &[])).unwrap();
+        std::fs::create_dir_all(&f.0).unwrap();
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(f.0.join("s"))
+            .arg(outside.0.join("s"))
+            .status()
+            .unwrap()
+            .success();
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(outside.0.join("s"), f.0.join("s")).is_ok();
+        assert!(made, "the link");
+        assert_eq!(store.container("s"), None);
+        assert!(store.containers().is_empty());
+        assert!(store.read("s", None).is_err());
+        assert!(store.submit("s", &update(None, &[("w", b"w")], &[])).is_err());
+        assert!(!outside.0.join("s").join("b").join("~xclsave.1").exists(), "nothing written through the link");
+        assert!(store.delete("s").is_err());
+        assert!(outside.0.join("s").exists(), "nor deleted");
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(f.0.join("s"));
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(f.0.join("s"));
     }
 
     #[test]
