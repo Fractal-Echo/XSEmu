@@ -54,18 +54,26 @@ pub struct Named {
     pub role: Role,
 }
 
-static REGISTRY: Mutex<Vec<Named>> = Mutex::new(Vec::new());
+/// A registered thread and a handle to it with every access (Windows; 0 elsewhere), which its
+/// registration owns.
+struct Entry {
+    named: Named,
+    handle: u64,
+}
 
-fn registry() -> std::sync::MutexGuard<'static, Vec<Named>> {
+static REGISTRY: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+
+fn registry() -> std::sync::MutexGuard<'static, Vec<Entry>> {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Registers the calling thread until the guard drops.
 pub fn register_current(name: &str, role: Role) -> Registration {
     let tid = crate::sys::current_tid();
+    let handle = crate::sys::current_thread();
     let mut r = registry();
-    r.retain(|n| n.tid != tid);
-    r.push(Named { tid, name: name.to_owned(), role });
+    forget(&mut r, tid);
+    r.push(Entry { named: Named { tid, name: name.to_owned(), role }, handle });
     Registration { tid, _not_send: std::marker::PhantomData }
 }
 
@@ -76,13 +84,49 @@ pub struct Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let tid = self.tid;
-        registry().retain(|n| n.tid != tid);
+        forget(&mut registry(), self.tid);
     }
 }
 
+fn forget(r: &mut Vec<Entry>, tid: u64) {
+    r.retain(|e| {
+        if e.named.tid == tid {
+            crate::sys::close_thread(e.handle);
+        }
+        e.named.tid != tid
+    });
+}
+
 pub fn registered() -> Vec<Named> {
-    registry().clone()
+    registry().iter().map(|e| e.named.clone()).collect()
+}
+
+/// A registered thread with a handle of its own to it, open until this drops, so the thread can
+/// be read even if it ends meanwhile.
+pub struct Held {
+    pub named: Named,
+    handle: u64,
+}
+
+impl Held {
+    /// A handle to the thread with every access (Windows; 0 elsewhere, or where duplicating it
+    /// failed).
+    pub fn handle(&self) -> u64 {
+        self.handle
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        crate::sys::close_thread(self.handle);
+    }
+}
+
+/// The registered threads with handles of their own, without waiting for the registry's lock
+/// (the crash handler asks): `None` while it is held.
+pub fn try_held() -> Option<Vec<Held>> {
+    let r = REGISTRY.try_lock().ok()?;
+    Some(r.iter().map(|e| Held { named: e.named.clone(), handle: crate::sys::duplicate_thread(e.handle) }).collect())
 }
 
 /// The calling thread's registered name, without waiting for the registry's lock: the crash
@@ -90,7 +134,7 @@ pub fn registered() -> Vec<Named> {
 pub fn current_name() -> Option<String> {
     let tid = crate::sys::current_tid();
     let r = REGISTRY.try_lock().ok()?;
-    r.iter().find(|n| n.tid == tid).map(|n| n.name.clone())
+    r.iter().find(|e| e.named.tid == tid).map(|e| e.named.name.clone())
 }
 
 pub fn spawn<F, T>(name: &str, role: Role, f: F) -> std::io::Result<std::thread::JoinHandle<T>>
