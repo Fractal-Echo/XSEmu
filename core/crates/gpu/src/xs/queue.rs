@@ -296,6 +296,11 @@ impl Drop for Idle {
 /// Adds a segment to the work about to run. One that waits on title memory first runs the work
 /// before it and lets it finish, as the console's wait comes after it, then waits for the word.
 fn add(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, ready: &mut Vec<Arc<Segment>>, s: Arc<Segment>) {
+    if let Some((fence, value)) = &s.signal {
+        execute(host, timer, ready);
+        // SAFETY: a valid queue and fence.
+        let _ = unsafe { host.Signal(fence, *value) };
+    }
     if let Some(w) = s.wait {
         execute(host, timer, ready);
         if !idle.wait(host) {
@@ -483,8 +488,10 @@ fn host_fence(fence: *mut c_void) -> Option<ID3D12Fence> {
 unsafe extern "system" fn signal(p: This, fence: *mut c_void, value: u64) -> Hresult {
     #[allow(clippy::redundant_closure_call)]
     let hr: Hresult = (move || -> Hresult {
-        let Some(f) = host_fence(fence) else { return E_INVALIDARG };
-        this(p).send(Op::Signal(f, value));
+        // SAFETY: the title's fence pointer.
+        let Some(f) = (unsafe { downcast::<Fence>(fence) }) else { return E_INVALIDARG };
+        this(p).send(Op::Signal(f.inner.host.clone(), value));
+        f.inner.signalled(value);
         S_OK
     })();
     // SAFETY: the title's inputs, read only to describe a failure.
