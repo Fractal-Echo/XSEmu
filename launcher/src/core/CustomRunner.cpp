@@ -120,7 +120,7 @@ QString gitHubRepo(const QString& dir)
 // Shown on a fresh local runner until the user writes their own.
 QString defaultLocalSummary()
 {
-    return QStringLiteral("Local Victory-compatible source build.");
+    return QStringLiteral("Local community-runtime source build.");
 }
 
 bool matchesVictory(const QJsonObject& tree, bool* needsTables)

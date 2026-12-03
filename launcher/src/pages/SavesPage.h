@@ -39,10 +39,10 @@ private:
     void syncTitles();
     void refresh();
     void render(const QList<Inventory>& inventory);
-    void exportZip(const SaveTransfer::Target& source, const SaveStore::Entry& entry);
+    void exportZip(const SaveTransfer::Title& title, const SaveTransfer::Target& source, const SaveStore::Entry& entry);
     void chooseImportSource();
     void importSaves(bool folder);
-    void chooseTarget(const QString& title, const QString& description, const QString& excludedRunner,
+    void chooseTarget(const SaveTransfer::Title& game, const QString& title, const QString& description, const QString& excludedRunner,
                       std::function<void(SaveTransfer::Target)> choose);
     void runJob(const QString& title, const QString& success, const QStringList& involved, Job job);
     void showProgress(qint64 done, qint64 total);

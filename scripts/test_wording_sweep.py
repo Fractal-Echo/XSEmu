@@ -61,6 +61,10 @@ class Rules(unittest.TestCase):
         raw = 'QRegularExpression(QStringLiteral(R"((?<![\\w.-])x(/[^\\s\'"<>]*)?)")); /* "skipped" */ u"after"_s;'
         self.assertEqual(wording_sweep.cpp_string_literals(raw), ['(?<![\\w.-])x(/[^\\s\'"<>]*)?', "after"])
 
+    def test_prefixed_raw_strings_and_digit_separators(self) -> None:
+        source = 'int n = 1\'000; f(u8R"x(a"b)x", LR"(c)"); g("d");'
+        self.assertEqual(wording_sweep.cpp_string_literals(source), ['a"b', "c", "d"])
+
     def test_project_names_stay_in_addresses_but_not_in_what_people_see(self) -> None:
         name = next(r["name"] for r in catalog()["runners"] if r["id"] == "mandy")
         self.assertEqual(wording_sweep.display_name_hits(name), [])

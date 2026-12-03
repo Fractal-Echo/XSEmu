@@ -58,7 +58,7 @@ PROJECT_NAMES = _decode(r"yrbavqn", r"(?-v:IVpgbel)")
 USER_VISIBLE = _decode(r"tgn", r"tenaq\f*gursg")
 # project names built from the title's terms: they stay in ids, repositories and URLs, but no runner
 # name or other text people see uses them
-DISPLAY_NAMES = _decode(r"(?-v:IVpgbel)", r"(?-v:Yrbavqn)")
+DISPLAY_NAMES = _decode(r"(?-v:IVpgbel)", r"(?-v:Ivpgbel)(?![\j.])", r"(?-v:Yrbavqn)")
 # the title's package identity name and title id, which the save code needs to find its save folders
 TITLE_IDENTIFIERS = _decode(r"ebpxfgnetnzrfvap\.28872443q20n7", r"7952987n")
 
@@ -73,7 +73,7 @@ CATALOG_DATA_KEYS = {"environment", "variable", "arguments", "args", "launchArgs
 # runner catalog keys the launcher shows people
 CATALOG_SHOWN_KEYS = {
     "name", "author", "badge", "summary", "note", "disclaimer", "recommendWhy", "buildNote", "runtimeHint",
-    "precacheNote", "nothingNote", "label", "description",
+    "precacheNote", "nothingNote", "precacheMethod", "label", "description",
 }
 
 
@@ -153,7 +153,7 @@ def catalog_texts(catalog: object, key: str = "") -> list[tuple[str, str]]:
     return [(key, catalog)] if isinstance(catalog, str) else []
 
 
-CPP_RAW_STRING = re.compile(r'R"([^(\s]{0,16})\(')
+CPP_RAW_STRING = re.compile(r'(?:u8|u|U|L)?R"([^(\s]{0,16})\(')
 
 
 def cpp_string_literals(source: str) -> list[str]:
@@ -173,6 +173,8 @@ def cpp_string_literals(source: str) -> list[str]:
             end = n if end < 0 else end
             out.append(source[raw.end() : end])
             i = end + len(close)
+        elif source[i] == "'" and i > 0 and source[i - 1] in "0123456789abcdefABCDEF" and i + 1 < n and source[i + 1].isalnum():
+            i += 1  # a digit separator (1'000), not a char literal
         elif source[i] in "\"'":
             quote, j = source[i], i + 1
             while j < n and source[j] != quote and source[j] != "\n":

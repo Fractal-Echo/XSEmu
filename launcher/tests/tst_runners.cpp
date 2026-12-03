@@ -1460,7 +1460,7 @@ void TestRunners::sandbarRecommendation()
 
     const auto picked = Runners::recommend(Runners::kVendorNvidia, rtx4080, vram(16), 32 * kGb, all, win11_24h2);
     QCOMPARE(picked.runnerId, QStringLiteral("sandbar"));
-    QVERIFY(picked.reason.contains(QStringLiteral("SandBar continues TrustNo1 NVIDIA")));
+    QVERIFY(picked.reason.contains(QStringLiteral("SandBar continues the TrustNo1 NVIDIA fork")));
     QVERIFY(!picked.reason.contains(QStringLiteral("not recommended")));
     QCOMPARE(Runners::recommend(Runners::kVendorNvidia, rtx4080, vram(16), 32 * kGb, all, {26100, H::Supported}).runnerId, QStringLiteral("sandbar"));
 
@@ -1472,7 +1472,7 @@ void TestRunners::sandbarRecommendation()
                                                                           {{26100, H::Unsupported}, rtx4080}}) {
         const auto rec = Runners::recommend(Runners::kVendorNvidia, gpu, vram(16), 32 * kGb, all, pc);
         QCOMPARE(rec.runnerId, QStringLiteral("darner"));
-        QVERIFY2(rec.reason.contains(QStringLiteral("Darner (formerly TrustNo1 NVIDIA)")), qPrintable(rec.reason));
+        QVERIFY2(rec.reason.contains(QStringLiteral("Darner (formerly the TrustNo1 NVIDIA fork)")), qPrintable(rec.reason));
         QVERIFY2(rec.reason.contains(QStringLiteral("SandBar is not recommended here")), qPrintable(rec.reason));
         QVERIFY2(rec.reason.contains(sb->disclaimer), qPrintable(rec.reason));
     }
@@ -1604,7 +1604,7 @@ void TestRunners::recommendation()
     // where it is still installable (in the launcher: installed already, since it is replaced)
     const auto nv = Runners::recommend(Runners::kVendorNvidia, QStringLiteral("NVIDIA GPU (sample)"), vram(12), 32 * kGb, all);
     QCOMPARE(nv.runnerId, QStringLiteral("darner"));
-    QVERIFY(nv.reason.contains(QStringLiteral("Darner (formerly TrustNo1 NVIDIA) is tuned for NVIDIA RTX")));
+    QVERIFY(nv.reason.contains(QStringLiteral("Darner (formerly the TrustNo1 NVIDIA fork) is tuned for NVIDIA RTX")));
     QVERIFY(nv.reason.contains(QStringLiteral("NVIDIA GPU (sample)")));
     auto withoutDarner = [](const QString& id) { return id != QLatin1String("darner"); };
     QCOMPARE(Runners::recommend(Runners::kVendorNvidia, {}, vram(12), 32 * kGb, withoutDarner).runnerId, QStringLiteral("victory-nvidia"));
