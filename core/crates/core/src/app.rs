@@ -127,7 +127,9 @@ fn main_loop(
     xsemu_telemetry::gpu::register_probe(gpu.clone());
     let mut renderer = xsemu_overlay::d3d12::Renderer::new(&gpu.device)?;
     let mut overlay = Overlay::new(store.clone()).map_err(invalid)?;
-    overlay.set_visible(opts.overlay);
+    if opts.overlay {
+        overlay.set_visible(true);
+    }
     let raytracing: Key<bool> = store.key("gpu.raytracing").map_err(invalid)?;
     xsemu_gpu::xs::install(gpu.clone(), store.get(raytracing));
     let log_failures: Key<bool> = store.key("gpu.log_failures").map_err(invalid)?;
