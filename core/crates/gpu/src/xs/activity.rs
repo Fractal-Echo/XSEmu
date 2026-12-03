@@ -1,0 +1,154 @@
+//! `gpu.activity`: what the title asks of the GPU over time, for finding where a title that runs
+//! shows nothing. Off by default; when on, each counted call adds to a counter and a
+//! `gpu.activity` thread logs what each counter gained every [`PERIOD`] and the host queues' load.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use xsemu_telemetry::thread::{Role, spawn};
+
+/// What is counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Count {
+    /// `PresentX` calls.
+    Present,
+    /// `WaitFrameEventX` calls that returned with their event (or an object) signalled.
+    FrameEvent,
+    /// `WaitFrameEventX` calls that timed out.
+    FrameTimeout,
+    /// `SetFrameIntervalX` calls.
+    FrameInterval,
+    /// `ExecuteCommandLists(2X)` calls.
+    Submit,
+    /// The lists those calls ran.
+    SubmittedList,
+    /// Fence signals and waits a queue was given.
+    QueueSignal,
+    QueueWait,
+    /// `SetEventOnCompletion` calls on the title's fences.
+    FenceEvent,
+    /// Draws and dispatches recorded (direct or indirect), and those dropped.
+    Draw,
+    DrawDropped,
+    Dispatch,
+    DispatchDropped,
+    /// Submits that filled placed textures from title memory: the textures filled, the written pages taken, the
+    /// microseconds the submits spent taking those pages, untiling, and in all (logged as milliseconds).
+    Filled,
+    FillPages,
+    FillTakeUs,
+    FillUntileUs,
+    FillUs,
+}
+
+const COUNTS: usize = Count::FillUs as usize + 1;
+/// The counters kept in microseconds and logged in milliseconds.
+const MICROS: [Count; 3] = [Count::FillTakeUs, Count::FillUntileUs, Count::FillUs];
+const NAMES: [&str; COUNTS] = [
+    "presents",
+    "frame events",
+    "frame timeouts",
+    "frame intervals",
+    "submits",
+    "lists",
+    "queue signals",
+    "queue waits",
+    "fence events",
+    "draws",
+    "draws dropped",
+    "dispatches",
+    "dispatches dropped",
+    "textures filled",
+    "pages refilled",
+    "ms taking written pages",
+    "ms untiling",
+    "ms filling",
+];
+/// How often the counters are logged.
+pub const PERIOD: Duration = Duration::from_secs(10);
+
+static ON: AtomicBool = AtomicBool::new(false);
+static TOTALS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+
+/// Adds `n` to `count` while counting is on.
+pub fn add(count: Count, n: u64) {
+    if ON.load(Ordering::Relaxed) {
+        TOTALS[count as usize].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Every counter's total so far.
+pub fn totals() -> [u64; COUNTS] {
+    std::array::from_fn(|k| TOTALS[k].load(Ordering::Relaxed))
+}
+
+/// One log line: each counter's gain since `before` (its total in brackets where they differ), then
+/// each queue's busy share of the last second.
+pub fn line(elapsed: Duration, before: &[u64; COUNTS], now: &[u64; COUNTS], loads: &[(String, f32)]) -> String {
+    let counts: Vec<String> = (0..COUNTS)
+        .map(|k| {
+            let scale = if MICROS.iter().any(|&c| c as usize == k) { 1000 } else { 1 };
+            let (gain, total) = ((now[k] - before[k]) / scale, now[k] / scale);
+            if before[k] == 0 { format!("{} {gain}", NAMES[k]) } else { format!("{} {gain} ({total})", NAMES[k]) }
+        })
+        .collect();
+    let loads: Vec<String> = loads.iter().map(|(name, load)| format!("{name} {:.0}%", load * 100.0)).collect();
+    let loads = if loads.is_empty() { "no queues".to_string() } else { loads.join(", ") };
+    format!("{:.0} s: {}; GPU busy over the last second: {loads}", elapsed.as_secs_f64(), counts.join(", "))
+}
+
+/// Turns counting on and starts the thread that logs it, once.
+pub fn start() {
+    if ON.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let started = Instant::now();
+    let spawned = spawn("gpu.activity", Role::Telemetry, move || {
+        let mut before = [0; COUNTS];
+        let (mut faults_before, mut fault_ns_before) = (0, 0);
+        loop {
+            std::thread::sleep(PERIOD);
+            let now = totals();
+            let loads: Vec<(String, f32)> =
+                xsemu_telemetry::gpu::queue_loads(Instant::now(), Duration::from_secs(1)).into_iter().map(|q| (q.name, q.load)).collect();
+            eprintln!("xsemu-core: gpu activity: {}", line(started.elapsed(), &before, &now, &loads));
+            before = now;
+            let w = &xsemu_memory::watch::STATS;
+            let faults = w.faults.load(Ordering::Relaxed);
+            let fault_ns = w.fault_ns.load(Ordering::Relaxed);
+            eprintln!(
+                "xsemu-core: gpu activity: write tracking: {} pages watched, {} armed, {} written; faults {} ({:.0} ms)",
+                w.watched.load(Ordering::Relaxed),
+                w.armed.load(Ordering::Relaxed),
+                w.written.load(Ordering::Relaxed),
+                faults - faults_before,
+                (fault_ns - fault_ns_before) as f64 / 1e6,
+            );
+            (faults_before, fault_ns_before) = (faults, fault_ns);
+        }
+    });
+    if let Err(e) = spawned {
+        eprintln!("xsemu-core: gpu activity: no thread to log it ({e})");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_gives_each_gain_with_its_total_and_each_queues_load() {
+        let mut before = [0; COUNTS];
+        let mut now = [0; COUNTS];
+        now[Count::Present as usize] = 3;
+        now[Count::Submit as usize] = 40;
+        before[Count::Submit as usize] = 10;
+        now[Count::FillUs as usize] = 5_400;
+        before[Count::FillUs as usize] = 1_200;
+        let line = line(Duration::from_secs(20), &before, &now, &[("direct0".into(), 0.25)]);
+        assert!(line.starts_with("20 s: presents 3, frame events 0,"), "{line}");
+        assert!(line.contains("submits 30 (40)"), "{line}");
+        assert!(line.contains("ms filling 4 (5)"), "microseconds logged as milliseconds: {line}");
+        assert!(line.ends_with("GPU busy over the last second: direct0 25%"), "{line}");
+    }
+}

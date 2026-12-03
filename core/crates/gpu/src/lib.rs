@@ -45,6 +45,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "gpu.activity",
+        group: "GPU",
+        label: "Log GPU activity",
+        help: "Diagnostics: every 10 seconds, log how many presents, frame events, frame intervals, submits, fence signals and waits, draws and dispatches the title made since the last line, what filling placed textures from title memory cost, write tracking's pages and faults, and the host queues' load.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
+    },
+    Def {
         id: "gpu.capture_shaders",
         group: "GPU",
         label: "Capture shaders",
