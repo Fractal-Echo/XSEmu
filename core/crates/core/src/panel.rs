@@ -9,9 +9,8 @@ const MB: f64 = 1024.0 * 1024.0;
 /// The most entries a list (traps, failing sites) shows; its summary counts them all.
 const LIST: usize = 12;
 
-/// The panel for the title whose executable is `exe`.
-pub fn sections(exe: &str) -> Vec<Section> {
-    vec![traps(), gpu_failures(), storage(), audio(), sources(exe)]
+pub fn sections() -> Vec<Section> {
+    vec![traps(), gpu_failures(), storage(), audio(), sources()]
 }
 
 fn section(name: &str, summary: String, rows: Vec<Row>) -> Section {
@@ -178,13 +177,12 @@ fn audio() -> Section {
     section("Audio", format!("{voices_on} XMA voices, {} decoding", ms(busy)), rows)
 }
 
-fn sources(exe: &str) -> Section {
+fn sources() -> Section {
     use xsemu_kernel::GameRuntime;
     let input = xsemu_input::status().trim_start_matches("GameInput: ");
     let runtime = xsemu_kernel::game_runtime();
     #[cfg_attr(not(windows), expect(unused_mut))]
     let mut rows = vec![
-        Row::new("executable", exe),
         Row::new("GameInput", input),
         Row::new(
             "game runtime",
@@ -216,7 +214,7 @@ mod tests {
     fn each_subsystem_has_its_section_from_its_own_counters() {
         xsemu_kernel::unimplemented::record("panel-test.dll!Missing", xsemu_kernel::unimplemented::Failure::Zero);
         xsemu_gpu::xs::failures::failed(-5, "panel::Site", String::new);
-        let all = sections("Game.exe");
+        let all = sections();
         let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["Traps", "GPU failures", "DirectStorage", "Audio", "Sources"]);
         let traps = find(&all, "Traps");

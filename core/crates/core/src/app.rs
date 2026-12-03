@@ -83,6 +83,7 @@ pub fn run(opts: RunOptions, reserved: Result<Option<Reserved>, String>) -> Exit
 
 /// The title's place in the loop: the title itself, or the harness standing in for it, with its
 /// synthetic title when `harness.title` is on.
+#[expect(clippy::large_enum_variant, reason = "one for the process's life")]
 enum Work {
     Title(Running),
     Harness { workload: Workload, gpu: GpuWork, synthetic: Option<SyntheticTitle> },
@@ -286,7 +287,7 @@ fn main_loop(
                 vsync,
                 tearing: presenter.tearing(),
                 title: match &work {
-                    Work::Title(t) => crate::panel::sections(&t.name),
+                    Work::Title(_) => crate::panel::sections(),
                     Work::Harness { .. } => Vec::new(),
                 },
                 notes: match &work {
