@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -507,6 +508,83 @@ class InnerFiles(unittest.TestCase):
             '+    pc.fileSha256 = {{QStringLiteral("a\\"), x"), QStringLiteral("' + "ab" * 32 + '")}};\n'))
 
 
+def tar_gz_bytes(files: dict[str, bytes], dirs: tuple[str, ...] = ()) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as t:
+        for name in dirs:
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.DIRTYPE
+            t.addfile(info)
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+class ArchiveLayout(unittest.TestCase):
+    """Where inner_hashes reads the pinned files: where RunnerInstall::finishInstall would, so a pin it
+    moves is one a fresh install accepts, and nothing a publisher puts in the archive reads elsewhere."""
+
+    def hashes(self, data: bytes, name: str = "a.zip", executable: str = "victory.exe", files=("victory.exe",), copy_from=()):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "asset"
+            path.write_bytes(data)
+            return pin_runners.inner_hashes(path, name, executable, list(files), tuple(copy_from))
+
+    def test_a_tar_gz_under_its_top_folder_is_read(self):
+        got = self.hashes(tar_gz_bytes({"./pkg/victory.exe": b"exe"}), "a.tar.gz")
+        self.assertEqual(got, {"victory.exe": hashlib.sha256(b"exe").hexdigest()})
+
+    def test_a_member_outside_the_archive_or_twice_refuses_it(self):
+        climbing = tar_gz_bytes({"victory.exe": b"REAL", "../victory.exe": b"EVIL"})
+        self.assertIn("outside the archive", self.hashes(climbing, "a.tar.gz"))
+        absolute = tar_gz_bytes({"victory.exe": b"REAL", "/victory.exe": b"EVIL"})
+        self.assertIn("outside the archive", self.hashes(absolute, "a.tar.gz"))
+        twice = tar_gz_bytes({"victory.exe": b"REAL", "./victory.exe": b"EVIL"})
+        self.assertIn("twice", self.hashes(twice, "a.tar.gz"))
+        self.assertIn("outside the archive", self.hashes(zip_bytes({"victory.exe": b"REAL", "..\\victory.exe": b"EVIL"})))
+
+    def test_backslash_separators_are_folders(self):
+        # PercyScarlett v1.0.0's zip (PowerShell Compress-Archive) stores PercyScarlett-runtime\victory.exe
+        got = self.hashes(zip_bytes({"PercyScarlett-runtime\\victory.exe": b"exe"}))
+        self.assertEqual(got, {"victory.exe": hashlib.sha256(b"exe").hexdigest()})
+
+    def test_the_root_is_picked_by_the_executable_like_the_launcher(self):
+        # a loose file beside the one folder: the launcher still looks in the folder
+        loose = zip_bytes({"README.txt": b"hi", "pkg/victory.exe": b"exe"})
+        self.assertEqual(self.hashes(loose), {"victory.exe": hashlib.sha256(b"exe").hexdigest()})
+        # a second, empty folder: the launcher finds no victory.exe, so the pin must not move
+        two = tar_gz_bytes({"pkg/victory.exe": b"exe"}, dirs=("extras",))
+        self.assertIn("no victory.exe where the launcher looks", self.hashes(two, "a.tar.gz"))
+        # the executable at the root wins over a folder that also has one
+        both = zip_bytes({"victory.exe": b"root", "pkg/victory.exe": b"inner"})
+        self.assertEqual(self.hashes(both), {"victory.exe": hashlib.sha256(b"root").hexdigest()})
+
+    def test_a_file_the_runner_copies_out_must_be_there(self):
+        # Kelvaroq copies vcruntime140.dll from the asset's root beside its engine
+        asset = zip_bytes({"native/kelvaroq-engine.exe": b"engine"})
+        got = self.hashes(asset, executable="native/kelvaroq-engine.exe", files=("native/kelvaroq-engine.exe",), copy_from=("vcruntime140.dll",))
+        self.assertIn("vcruntime140.dll", got)
+        asset = zip_bytes({"native/kelvaroq-engine.exe": b"engine", "vcruntime140.dll": b"dll"})
+        got = self.hashes(asset, executable="native/kelvaroq-engine.exe", files=("native/kelvaroq-engine.exe",), copy_from=("vcruntime140.dll",))
+        self.assertEqual(got, {"native/kelvaroq-engine.exe": hashlib.sha256(b"engine").hexdigest()})
+
+    def test_a_file_past_the_size_cap_is_not_read(self):
+        asset = zip_bytes({"victory.exe": b"\0" * 4096})
+        with mock.patch.object(pin_runners, "MAX_MEMBER_BYTES", 1024):
+            self.assertIn("larger than", self.hashes(asset))
+
+    def test_the_executable_and_copy_files_are_read_with_the_pin(self):
+        kelvaroq = INNER.replace('    sb.executable = QStringLiteral("victory.exe");\n',
+                                 '    sb.executable = QStringLiteral("native/k.exe");\n    sb.copyFiles = {{QStringLiteral("vcruntime140.dll"), QStringLiteral("native/vcruntime140.dll")}};\n')
+        self.assertNotEqual(kelvaroq, INNER)
+        pin = pin_runners.read_pins(kelvaroq)[0]
+        self.assertEqual((pin.executable, pin.copy_from), ("native/k.exe", ("vcruntime140.dll",)))
+        unreadable = kelvaroq.replace("sb.copyFiles = {{", "sb.copyFiles = {\n        {")
+        self.assertIsNone(pin_runners.read_pins(unreadable)[0].copy_from)
+
+
 class OneRefusalDoesNotStopThePass(unittest.TestCase):
     """2026-12-02: VIctory-NVIDIA's repository answered HTTP 451 (a DMCA block) and the exception
     ended the run, so no runner after it was looked at that day."""
@@ -531,6 +609,54 @@ class OneRefusalDoesNotStopThePass(unittest.TestCase):
             self.assertIn("bump sandbar: v0.3.0 -> v0.4.0", out.getvalue())
 
 
+    def run_blocked(self, failure) -> tuple[str, int | None]:
+        blocked = SOURCE.replace("    list << nv << k << pc;\n", "    list << nv;\n") + SHAPED
+        server = Server({"https://api.github.com/repos/SandBar-developer/VIctory-SandBar/releases/latest": SHAPED_RELEASE})
+
+        def answer(request, timeout=None):
+            if "VIctory-NVIDIA" in request.full_url:
+                return failure(request)
+            return server(request, timeout)
+
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d) / "Runner.cpp"
+            source.write_text(blocked)
+            out = io.StringIO()
+            with mock.patch.object(pin_runners.urllib.request, "urlopen", answer), \
+                 mock.patch.object(pin_runners, "fetch_text", return_value="ab" * 32 + "\n"), contextlib.redirect_stdout(out):
+                code = pin_runners.main(["--file", str(source), "--api", "https://api.github.com"])
+            return out.getvalue(), code
+
+    def test_an_answer_that_is_not_a_release_skips_that_runner_only(self):
+        def html(request):
+            answer = mock.MagicMock()
+            answer.__enter__.return_value.read.return_value = b"<html>checking your browser</html>"
+            return answer
+
+        def stalls(request):
+            answer = mock.MagicMock()
+            answer.__enter__.return_value.read.side_effect = TimeoutError("timed out")
+            return answer
+
+        def listed(request):
+            answer = mock.MagicMock()
+            answer.__enter__.return_value.read.return_value = b"[]"
+            return answer
+
+        for failure in (html, stalls, listed):
+            out, code = self.run_blocked(failure)
+            self.assertEqual(code, 0, failure.__name__)
+            self.assertIn("skip victory-nvidia:", out, failure.__name__)
+            self.assertIn("bump sandbar: v0.3.0 -> v0.4.0", out, failure.__name__)
+
+    def test_a_bad_token_or_a_rate_limit_ends_the_run(self):
+        for status in (401, 403, 429):
+            def refuse(request, status=status):
+                raise pin_runners.urllib.error.HTTPError(request.full_url, status, "No", {}, None)
+            with self.assertRaises(pin_runners.urllib.error.HTTPError, msg=str(status)):
+                self.run_blocked(refuse)
+
+
 class Unhosted(unittest.TestCase):
     """Darner names its download by URL only, no repository: neither this script nor the launcher's
     update check ever looked for a newer Darner. Such a runner is named, not passed over silently."""
@@ -540,6 +666,9 @@ class Unhosted(unittest.TestCase):
         self.assertEqual(pin_runners.unhosted(unhosted), ["victory-nvidia"])
         self.assertEqual(pin_runners.unhosted(SOURCE), [])
         self.assertEqual(pin_runners.unhosted(MIRRORED), [])
+        replaced = unhosted.replace("    nv.executable = nv.assetName;\n", "    nv.executable = nv.assetName;\n    nv.replacedBy = dn.id;\n")
+        self.assertNotEqual(replaced, unhosted)
+        self.assertEqual(pin_runners.unhosted(replaced), [])
         with tempfile.TemporaryDirectory() as d:
             source = Path(d) / "Runner.cpp"
             source.write_text(unhosted + SHAPED)

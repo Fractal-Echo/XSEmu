@@ -773,8 +773,10 @@ QList<RunnerSpec> build()
     dn.id = QStringLiteral("darner");
     dn.name = QStringLiteral("Darner");
     // Codeberg's TrustNo1-Coder/Darner is gone (HTTP 404) and the CodeFloe home its last release names
-    // shows no repository: the copy on git.gtahub.st carries the same releases, darner.exe of the pin
-    // included (same SHA-256). With a repository the update check and pin_runners.py look for newer ones.
+    // shows no repository: the copy on git.gtahub.st, where the VIctory forks' copies are too, carries
+    // the same releases, darner.exe of the pin included (same SHA-256). With a repository the update
+    // check offers a newer release from it, marked Unverified (Gitea publishes no digest, and these
+    // releases carry no checksum file), and pin_runners.py names it but leaves the pin to a person.
     dn.forge = QStringLiteral("https://git.gtahub.st");
     dn.repo = QStringLiteral("github/codeberg.org--TrustNo1-Coder--Darner");
     dn.author = QStringLiteral("TrustNo1-Coder");

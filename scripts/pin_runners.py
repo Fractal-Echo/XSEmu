@@ -27,12 +27,17 @@ scripts/whiplash_mirror.py writes: the newest version that carries the pinned ar
 archive's SHA-256, under the same rules.
 
 A pin that also names files inside its asset (fileSha256) moves with them: the new asset is
-downloaded, must hash to the digest the rules above accepted, and each named file is hashed out of it
-(at the archive's root, or under its one top-level folder, as the launcher looks for them). An asset
-that is not a zip or a tar.gz, or lacks one of the files, leaves the pin.
+downloaded, must hash to the digest the rules above accepted, and each named file is hashed out of it.
+The files are looked for where the launcher's install looks: the archive's root when the runner's
+executable is there, else the archive's one top-level folder when the executable is in it. The pin
+stays when the asset is not a zip or a tar.gz, lacks the executable, a pinned file or a file the
+runner copies (copyFiles), names a member outside the archive or the same member twice, or would take
+more than MAX_MEMBER_BYTES per file or MAX_ARCHIVE_MEMBERS members to read.
 
-A forge that refuses one runner (HTTP 451 for a repository under a DMCA block, a 5xx) is reported for
-that runner and the pass goes on with the rest. A release runner that names no repository and no
+A forge that refuses one runner (HTTP 451 for a repository under a DMCA block, a 5xx) or answers with
+something that is not a release is reported for that runner and the pass goes on with the rest. A
+401, 403 or 429 (a bad token, a rate limit) still ends the run, so the job goes red rather than
+reporting that nothing is behind. A release runner that names no repository and no
 mirror index is reported too: nothing can look for a newer release of it.
 
 Every other case is reported with its reason and left alone. Rewriting touches the releaseTag and
@@ -79,6 +84,17 @@ INNER_FILE = re.compile(r'\{QStringLiteral\("([0-9A-Za-z._+/-]+)"\),\s*QStringLi
 INNER_LINE = re.compile(r'^\{(\{QStringLiteral\("[0-9A-Za-z._+/-]+"\),\s*QStringLiteral\("[0-9a-f]{64}"\)\}(,\s*)?)+\}$')
 # An asset downloaded to hash the files inside it: runner releases are tens of MB, so this is room enough
 MAX_ASSET_BYTES = 1 << 30
+# What one file inside it, and the archive as a whole, may take to read: a few deflated GB of zeros would
+# otherwise hold the job past its timeout
+MAX_MEMBER_BYTES = 1 << 29
+MAX_ARCHIVE_MEMBERS = 100_000
+MAX_ARCHIVE_BYTES = 4 << 30
+# `k.copyFiles = {{QStringLiteral("from"), QStringLiteral("to")}, ...};` on one line
+COPY_FILES = re.compile(r'^\s*(\w+)\.copyFiles\s*=')
+COPY_FILE = re.compile(r'\{QStringLiteral\("([0-9A-Za-z._+/-]+)"\),\s*QStringLiteral\("[0-9A-Za-z._+/-]+"\)\}')
+COPY_LINE = re.compile(r'^\{(\{QStringLiteral\("[0-9A-Za-z._+/-]+"\),\s*QStringLiteral\("[0-9A-Za-z._+/-]+"\)\}(,\s*)?)+\}$')
+# a pin's error that says nothing about one runner: a bad token or a rate limit
+RUN_ENDING_STATUS = (401, 403, 429)
 
 
 @dataclass
@@ -98,6 +114,8 @@ class Pin:
     # each fileSha256 entry: (path inside the asset, its SHA-256, the span of that SHA-256); empty while
     # pins_inner_files is set means the line could not be read, so the pin cannot move
     inner_files: tuple[tuple[str, str, tuple[int, int]], ...] = ()
+    executable: str | None = None  # the runner's program inside the asset; None when not a literal
+    copy_from: tuple[str, ...] | None = ()  # files copyFiles takes from the asset; None: unreadable
 
     def describe(self) -> str:
         return f"{self.runner_id} ({self.index or self.repo_label()}) {self.tag} {self.asset}"
@@ -120,12 +138,14 @@ def _inner_files(line: str, start: int, value: str) -> tuple[tuple[str, str, tup
     return tuple((m.group(1), m.group(2), (base + m.start(2), base + m.end(2))) for m in INNER_FILE.finditer(value))
 
 
-def read_runners(text: str) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, tuple[int, int]]], dict[str, tuple]]:
-    """Each `RunnerSpec x;` block's fields (literals unquoted), the spans of its pin literals and its
-    fileSha256 entries."""
+def read_runners(text: str) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, tuple[int, int]]], dict[str, tuple], dict[str, dict]]:
+    """Each `RunnerSpec x;` block's fields (literals unquoted), the spans of its pin literals, its
+    fileSha256 entries, and what it says about the asset's layout: its executable when that is a
+    literal, and the files its copyFiles takes (None when that line cannot be read)."""
     fields: dict[str, dict[str, str]] = {}
     spans: dict[str, dict[str, tuple[int, int]]] = {}
     inner: dict[str, tuple] = {}
+    layout: dict[str, dict] = {}
     current: str | None = None
     offset = 0
     for line in text.splitlines(keepends=True):
@@ -136,6 +156,7 @@ def read_runners(text: str) -> tuple[dict[str, dict[str, str]], dict[str, dict[s
             current = started.group(1)
             fields[current] = {}
             spans[current] = {}
+            layout[current] = {"executable": None, "copy_from": ()}
             continue
         if current is None:
             continue
@@ -149,13 +170,20 @@ def read_runners(text: str) -> tuple[dict[str, dict[str, str]], dict[str, dict[s
             started_inner = INNER_FILES.match(line)
             if started_inner and started_inner.group(1) == current:
                 fields[current]["fileSha256"] = ""
+            started_copy = COPY_FILES.match(line)
+            if started_copy and started_copy.group(1) == current:
+                layout[current]["copy_from"] = None
             continue
         name, key, value = field.groups()
         if name != current:
             continue
         if key == "fileSha256":
             inner[current] = _inner_files(line, start, value)
+        if key == "copyFiles":
+            layout[current]["copy_from"] = tuple(COPY_FILE.findall(value)) if COPY_LINE.fullmatch(value.strip()) else None
         literal = _string_literal(value)
+        if key == "executable":
+            layout[current]["executable"] = literal
         if literal is not None:
             fields[current][key] = literal
             if key in ("releaseTag", "assetSha256", "assetName"):
@@ -164,13 +192,13 @@ def read_runners(text: str) -> tuple[dict[str, dict[str, str]], dict[str, dict[s
                 spans[current][key] = (start + quote, start + quote + len(literal))
         else:
             fields[current][key] = value.strip()
-    return fields, spans, inner
+    return fields, spans, inner, layout
 
 
 def read_pins(text: str) -> list[Pin]:
     """Every runner the source pins to a release, with the spans to rewrite."""
     pins: list[Pin] = []
-    fields, spans, inner = read_runners(text)
+    fields, spans, inner, layout = read_runners(text)
     for name, values in fields.items():
         index = ""
         if values.get("install") == INSTALL_SOURCE and not values.get("commit") and "{tag}" in values.get("assetUrl", ""):
@@ -195,6 +223,8 @@ def read_pins(text: str) -> list[Pin]:
                 asset_span=spans[name].get("assetName"),
                 pins_inner_files="fileSha256" in values,
                 inner_files=inner.get(name, ()),
+                executable=layout[name]["executable"],
+                copy_from=layout[name]["copy_from"],
             )
         )
     return pins
@@ -203,7 +233,7 @@ def read_pins(text: str) -> list[Pin]:
 def unhosted(text: str) -> list[str]:
     """Release runners that name no repository and no mirror index (and are not replaced): nothing can
     look for a newer release of them, so their pin only ever moves by hand."""
-    fields, _, _ = read_runners(text)
+    fields, _, _, _ = read_runners(text)
     out = []
     for name, values in fields.items():
         if values.get("install") == INSTALL_RELEASE and not values.get("repo") and not values.get("replacedBy"):
@@ -425,35 +455,88 @@ def refusal(pin: Pin, release: dict | None) -> str | None:
     return None
 
 
-def inner_hashes(archive: Path, asset_name: str, files: list[str]) -> dict[str, str] | str:
-    """The SHA-256 of each of `files` inside the downloaded asset, found at the archive's root or under
-    its one top-level folder (where the launcher's install looks); a reason string when it cannot be."""
+def _member_name(name: str) -> str | None:
+    """A member's path with / separators and no leading ./ or trailing /; None when it is absolute or
+    climbs out of the archive (the launcher's unpacker refuses or places those elsewhere)."""
+    name = name.replace("\\", "/")
+    while name.startswith("./"):
+        name = name[2:]
+    if name.startswith("/") or re.match(r"^[A-Za-z]:", name) or ".." in name.split("/"):
+        return None
+    return name.rstrip("/")
+
+
+def inner_hashes(archive: Path, asset_name: str, executable: str, files: list[str], copy_from: tuple[str, ...] = ()) -> dict[str, str] | str:
+    """The SHA-256 of each of `files` inside the downloaded asset, read from where the launcher's
+    install reads them (RunnerInstall::finishInstall): the archive's root when `executable` is there,
+    else its one top-level folder when `executable` is in that; a reason string when it cannot be."""
     lower = asset_name.lower()
     try:
         if lower.endswith(".zip"):
             with zipfile.ZipFile(archive) as z:
-                members = {i.filename.rstrip("/"): i for i in z.infolist() if not i.is_dir()}
-                return _hash_members(members, files, lambda m: z.open(m))
+                infos = z.infolist()
+                if len(infos) > MAX_ARCHIVE_MEMBERS:
+                    return f"{asset_name} has more than {MAX_ARCHIVE_MEMBERS} members"
+                listed = [(i.filename, i.is_dir(), i.file_size, i) for i in infos]
+                return _hash_listed(listed, asset_name, executable, files, copy_from, z.open)
         if lower.endswith((".tar.gz", ".tgz")):
             with tarfile.open(archive, "r:gz") as t:
-                members = {m.name.lstrip("./"): m for m in t.getmembers() if m.isfile()}
-                return _hash_members(members, files, lambda m: t.extractfile(m))
-    except (OSError, zipfile.BadZipFile, tarfile.TarError) as error:
+                listed = []
+                total = 0
+                for m in t:  # one header at a time, never the whole list at once
+                    total += m.size
+                    if len(listed) >= MAX_ARCHIVE_MEMBERS or total > MAX_ARCHIVE_BYTES:
+                        return f"{asset_name} is larger than this script reads"
+                    if m.isfile() or m.isdir():
+                        listed.append((m.name, m.isdir(), m.size, m))
+                    elif m.name:
+                        listed.append((m.name, False, 0, None))  # a link or device: present, never hashed
+                return _hash_listed(listed, asset_name, executable, files, copy_from, t.extractfile)
+    except (OSError, EOFError, zipfile.BadZipFile, tarfile.TarError) as error:
         return f"{asset_name} could not be opened ({error})"
     return f"{asset_name} is not a zip or a tar.gz, so the files it pins inside cannot be hashed"
 
 
-def _hash_members(members: dict, files: list[str], open_member) -> dict[str, str] | str:
-    tops = {name.split("/", 1)[0] for name in members}
-    prefix = next(iter(tops)) + "/" if len(tops) == 1 and all("/" in name for name in members) else ""
+def _hash_listed(listed: list, asset_name: str, executable: str, files: list[str], copy_from: tuple[str, ...], open_member) -> dict[str, str] | str:
+    members: dict[str, tuple] = {}
+    top_dirs: set[str] = set()
+    for raw, is_dir, size, handle in listed:
+        name = _member_name(raw)
+        if name is None:
+            return f"{asset_name} names {raw!r}, which is outside the archive"
+        if not name:
+            continue
+        if "/" in name:
+            top_dirs.add(name.split("/", 1)[0])
+        if is_dir:
+            top_dirs.add(name.split("/", 1)[0])
+            continue
+        if name in members:
+            return f"{asset_name} holds {name} twice"
+        members[name] = (size, handle)
+    if executable in members:
+        root = ""
+    elif len(top_dirs) == 1 and f"{next(iter(top_dirs))}/{executable}" in members:
+        root = next(iter(top_dirs)) + "/"
+    else:
+        return f"the new asset has no {executable} where the launcher looks for it"
+    for source in copy_from:
+        if root + source not in members:
+            return f"the new asset has no {source}, which the runner copies out of it"
     out: dict[str, str] = {}
     for file in files:
-        member = members.get(file) or (members.get(prefix + file) if prefix else None)
-        if member is None:
+        size, handle = members.get(root + file, (0, None))
+        if handle is None:
             return f"the new asset has no {file}, which the pin names inside it"
+        if size > MAX_MEMBER_BYTES:
+            return f"{file} in the new asset is larger than {MAX_MEMBER_BYTES >> 20} MB"
         digest = hashlib.sha256()
-        with open_member(member) as f:
+        read = 0
+        with open_member(handle) as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
+                read += len(chunk)
+                if read > MAX_MEMBER_BYTES:
+                    return f"{file} in the new asset is larger than {MAX_MEMBER_BYTES >> 20} MB"
                 digest.update(chunk)
         out[file] = digest.hexdigest()
     return out
@@ -482,6 +565,8 @@ def fetch_asset(url: str, sha: str, into: Path) -> str | None:
 
 def moved_inner_files(pin: Pin, asset: dict, sha: str) -> dict[str, str] | str:
     """The new SHA-256 of each file the pin names inside its asset, from the downloaded new asset."""
+    if not pin.executable or pin.copy_from is None:
+        return "the pin's executable or copyFiles is not a plain literal, so where the launcher reads the asset is unknown"
     url = str(asset.get("browser_download_url") or "")
     if not url.startswith("https://"):
         return "the new asset has no https download URL, so the files it pins inside cannot be hashed"
@@ -490,7 +575,7 @@ def moved_inner_files(pin: Pin, asset: dict, sha: str) -> dict[str, str] | str:
         why = fetch_asset(url, sha, archive)
         if why:
             return why
-        return inner_hashes(archive, str(asset.get("name", "")), [path for path, _, _ in pin.inner_files])
+        return inner_hashes(archive, str(asset.get("name", "")), pin.executable or "", [path for path, _, _ in pin.inner_files], pin.copy_from or ())
 
 
 def rewrite(text: str, moves: list[tuple]) -> str:
@@ -549,13 +634,15 @@ def fetch_latest(repo: str, api: str, token: str | None, accept: str = "applicat
         request.add_header("Authorization", f"BEARER {token}")
     try:
         with urllib.request.urlopen(request, timeout=30) as answer:
-            return json.loads(answer.read().decode("utf-8"))
+            release = json.loads(answer.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return None
         raise
     except urllib.error.URLError:
         return None
+    # an HTML challenge page or a list is not a release: the caller reports "did not answer"
+    return release if isinstance(release, dict) else None
 
 
 def release_from_index(index: dict, asset: str) -> dict | None:
@@ -628,8 +715,14 @@ def main(argv: list[str]) -> int:
             else:
                 release = latest_release(pin, args.api, token)
         except urllib.error.HTTPError as error:
+            if error.code in RUN_ENDING_STATUS:
+                raise  # a bad token or a rate limit says nothing about this runner: the job goes red
             # one repository refused (a DMCA block's 451, a forge's 5xx): the others still get asked
             print(f"skip {pin.runner_id}: {urllib.parse.urlsplit(error.url or '').hostname or 'its forge'} answered HTTP {error.code}")
+            continue
+        except (OSError, ValueError) as error:
+            # a body that is not JSON, or a read that stalled after the headers
+            print(f"skip {pin.runner_id}: its forge's answer could not be read ({error.__class__.__name__}: {error})")
             continue
         decided = decide(pin, release)
         if decided is None:
