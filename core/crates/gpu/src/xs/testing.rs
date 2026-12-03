@@ -4496,6 +4496,7 @@ mod first_frames {
         unsafe {
             rate(l.as_raw(), 0x5, [0u32, 1].as_ptr());
             rate(l.as_raw(), 0x0, std::ptr::null());
+            rate(l.as_raw(), 0xa, [1u32, 2].as_ptr());
             rate(l.as_raw(), 0x3, std::ptr::null());
             rate_x(l.as_raw(), std::ptr::null());
             scratch(l.as_raw(), 0, 0x1_0000, 0x1_0000, 4);
@@ -4545,6 +4546,13 @@ mod first_frames {
             assert_eq!(map(placed.as_raw(), 1, std::ptr::null(), &mut at), E_INVALIDARG);
         }
         assert_eq!(at as u64, region.base());
+        let target = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..texture };
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreatePlacedResourceX's shape, on memory we own.
+        let drawn = take(unsafe { f(d.as_raw(), region.base() + 0x8000, &target, 0x4, std::ptr::null(), &IID_RESOURCE, &mut out) }, out);
+        let map: unsafe extern "system" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> Hresult = call(drawn.as_raw(), "Map");
+        // SAFETY: Map's shape.
+        assert_eq!(unsafe { map(drawn.as_raw(), 0, std::ptr::null(), &mut at) }, E_INVALIDARG, "a render target lives only in VRAM");
     }
 }
 

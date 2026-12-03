@@ -816,13 +816,14 @@ impl Class for Resource {
 }
 
 /// `Map`: CPU-visible memory is the title's own, so the pointer is the resource's address; a
-/// texture placed on title memory maps that memory, its bytes in the console's layout, as on the
-/// console. A committed GPU-only resource has no memory behind its address.
+/// texture filled from title memory maps that memory, its bytes in the console's layout, which the
+/// fills follow. A texture the GPU writes lives only in VRAM, and a committed GPU-only resource has
+/// no memory behind its address.
 unsafe extern "system" fn map(p: This, subresource: u32, _read: *const c_void, out: *mut *mut c_void) -> Hresult {
     #[allow(clippy::redundant_closure_call)]
     let hr: Hresult = (move || -> Hresult {
         let r = this(p);
-        let title_memory = r.cpu_visible || matches!(r.backing, Backing::TitleRange);
+        let title_memory = r.cpu_visible || r.fill.is_some();
         if !title_memory || subresource != 0 {
             return E_INVALIDARG;
         }
