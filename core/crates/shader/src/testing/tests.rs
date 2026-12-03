@@ -202,3 +202,20 @@ fn the_reference_reads_dpp_sources_as_rdna2_does() {
         assert_eq!(d[11], at(l / 8 * 8 + sel), "dpp8 fetch_inactive, lane {t}");
     }
 }
+
+#[test]
+fn the_reference_exports_under_exec_and_keeps_the_valid_mask() {
+    let case = suite().into_iter().find(|c| c.name == "exports-64").unwrap();
+    assert_eq!(case.targets(), (2, true));
+    let pixels = case.reference().unwrap().pixels;
+    assert_eq!(pixels.len(), crate::translate::PIXEL_DUMP_WIDTH as usize);
+    for (x, p) in pixels.iter().enumerate() {
+        let f = |v: Option<u32>| v.map(f32::from_bits);
+        let xf = x as f32;
+        assert_eq!(p.kept, x % 8 != 1, "pixel {x}");
+        assert_eq!(p.values[0].map(f), [Some(xf), Some(0.25 * xf), Some(xf - 3.5), Some(-1e30 * xf)]);
+        let mrt1 = if x % 4 != 0 { [Some(xf - 3.5), None, Some(1.5), None] } else { [None; 4] };
+        assert_eq!(p.values[1].map(f), mrt1, "pixel {x}");
+        assert_eq!(f(p.values[8][0]), (x % 8 != 1).then_some(0.05 * xf - 1.0), "pixel {x}");
+    }
+}

@@ -76,7 +76,10 @@ pub(super) fn source(cx: &mut Ctx<'_, '_>, src0: Operand, dpp: &Dpp) -> Result<(
         }
     };
     let x = cx.src(src0)?;
-    let x = super::vector::read_lane(cx, x, from);
+    let x = match dpp {
+        Dpp::Row { ctrl: 0x101..=0x12F, .. } => blocks(cx, x, h, from),
+        _ => super::vector::read_lane(cx, x, from),
+    };
     let valid = if fetch_inactive {
         valid
     } else {
@@ -116,6 +119,25 @@ pub(super) fn source(cx: &mut Ctx<'_, '_>, src0: Operand, dpp: &Dpp) -> Result<(
         }
     }
     Ok((x, write))
+}
+
+/// `x` at lane `from` of this lane's row, read as two reads in which each block of 8 lanes reads one block: its own
+/// and the other of its row. A row shift or rotation's sources span both blocks of a row, and WARP's shuffle, on hosts
+/// where it runs a wave in blocks of 8 lanes, reads such a block's sources from one block only (measured in CI: lane 2
+/// of `row_shl:3` read lane 13).
+fn blocks(cx: &mut Ctx<'_, '_>, x: Value, h: Value, from: Value) -> Value {
+    let low = and(cx, from, 7);
+    let own = and(cx, h, !7);
+    let own = cx.b.bin(BinOp::Or, own, low);
+    let eight = cx.i32(8);
+    let other = cx.b.bin(BinOp::Xor, own, eight);
+    let a = super::vector::read_lane(cx, x, own);
+    let b = super::vector::read_lane(cx, x, other);
+    let apart = cx.b.bin(BinOp::Xor, from, h);
+    let apart = and(cx, apart, 8);
+    let zero = cx.i32(0);
+    let same = cx.b.cmp(Pred::IEq, apart, zero);
+    cx.b.select(same, a, b)
 }
 
 /// Whether this lane's console row of 16 is on in `row_mask`.

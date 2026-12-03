@@ -151,10 +151,30 @@ impl Case {
         Case { name: format!("{}@{words}", self.name), code, ..self.clone() }
     }
 
-    /// Compares a dump against the reference's, naming the first few registers that differ; registers a thread never
-    /// wrote are left out.
-    pub fn check(&self, got: &[u32], memory: &[Vec<u8>]) -> Result<(), String> {
-        let reference::Ran { dump: want, memory: want_memory } = self.reference_after(Some(got))?;
+    /// The render targets a pixel case draws to: as many colour targets as the highest it exports to needs, and
+    /// whether it exports depth.
+    pub fn targets(&self) -> (u32, bool) {
+        let (mut colour, mut depth) = (0, false);
+        let mut at = 0;
+        while let Ok(inst) = crate::isa::decode(&self.code, at) {
+            at += inst.words as usize;
+            if let Fields::Exp(e) = inst.fields {
+                match e.target {
+                    0..8 => colour = colour.max(u32::from(e.target) + 1),
+                    8 => depth = true,
+                    _ => {}
+                }
+            }
+        }
+        (colour, depth)
+    }
+
+    /// Compares a dump and a pixel case's render targets ([`Case::targets`], each colour target's pixels as four
+    /// floats, then depth's as one) against the reference's, naming the first few registers or pixels that differ;
+    /// registers a thread never wrote, and components a kept pixel never exported, are left out.
+    pub fn check(&self, got: &[u32], memory: &[Vec<u8>], targets: &[Vec<u32>]) -> Result<(), String> {
+        let reference::Ran { dump: want, memory: want_memory, pixels } = self.reference_after(Some(got))?;
+        self.check_targets(targets, &pixels)?;
         for (((at, _), got), want) in self.memory.iter().zip(memory).zip(&want_memory) {
             if let Some(k) = (0..want.len()).find(|&k| got.get(k) != want.get(k)) {
                 return Err(format!(
@@ -193,6 +213,39 @@ impl Case {
                 )
             })
             .collect();
+        if bad.is_empty() { Ok(()) } else { Err(format!("{}:\n  {}", self.name, bad.join("\n  "))) }
+    }
+
+    /// A pixel case's render targets against its pixels' exports: a pixel that isn't kept leaves the clear values,
+    /// and depth is clamped to the viewport's range.
+    fn check_targets(&self, targets: &[Vec<u32>], pixels: &[reference::Exported]) -> Result<(), String> {
+        let (colour, depth) = self.targets();
+        let expected = colour as usize + usize::from(depth);
+        if targets.len() != expected {
+            return Err(format!("{}: {} render targets back, {expected} expected", self.name, targets.len()));
+        }
+        let mut bad = Vec::new();
+        for (t, e) in pixels.iter().enumerate() {
+            let mut compare = |what: String, got: Option<&u32>, want: Option<f32>| {
+                let Some(want) = want else { return };
+                let got = got.map(|&g| f32::from_bits(g));
+                let same = got.is_some_and(|g| g.to_bits() == want.to_bits() || g == want || (g.is_nan() && want.is_nan()));
+                if !same {
+                    bad.push(format!("pixel {t} {what}: {got:?}, expected {want:?} ({})", if e.kept { "kept" } else { "discarded" }));
+                }
+            };
+            for (k, (target, values)) in targets.iter().zip(&e.values).take(colour as usize).enumerate() {
+                for (c, value) in values.iter().enumerate() {
+                    let want = if e.kept { value.map(f32::from_bits) } else { Some(draw::CLEAR_COLOUR) };
+                    compare(format!("mrt{k}.{}", b"xyzw"[c] as char), target.get(t * 4 + c), want);
+                }
+            }
+            if depth {
+                let want = if e.kept { e.values[8][0].map(|v| f32::from_bits(v).clamp(0.0, 1.0)) } else { Some(draw::CLEAR_DEPTH) };
+                compare("depth".into(), targets[colour as usize].get(t), want);
+            }
+        }
+        bad.truncate(8);
         if bad.is_empty() { Ok(()) } else { Err(format!("{}:\n  {}", self.name, bad.join("\n  "))) }
     }
 
@@ -436,6 +489,7 @@ pub fn suite() -> Vec<Case> {
     let mut out = cases();
     out.extend(interpolation());
     out.extend(dpp_cases());
+    out.extend(exports());
     for seed in 0..24u64 {
         let pick = |sizes: &[u32]| sizes[seed as usize % sizes.len()];
         out.push(generate::lane_local(seed, Wave::W32, pick(&[64, 40])));
@@ -815,6 +869,55 @@ fn dpp_cases() -> Vec<Case> {
                 groups: 1,
                 user_data: Vec::new(),
                 floats: vec![false; dump.len()],
+                dump,
+                memory: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// Exports through render targets in both waves: every component of `mrt0`; `x` and `z` of `mrt1` under an EXEC of
+/// the pixels with `x % 4 != 0`; depth, out of the viewport's range at both ends, with the valid-mask bit under an EXEC
+/// of the pixels with `x % 8 != 1`, which discards the rest.
+fn exports() -> Vec<Case> {
+    use Operand::*;
+    let exp = |a: &mut Asm, target, enable, src: [u8; 4], last| {
+        let e = crate::isa::Exp { enable, target, compr: false, done: last, valid_mask: last, src };
+        a.inst(op("exp"), Fields::Exp(e));
+    };
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let (b, exec, vcc) = (if wave == Wave::W64 { "b64" } else { "b32" }, ExecLo, VccLo);
+            let mut a = Asm::new();
+            a.v("v_cvt_f32_u32", 1, &[Vgpr(0)]);
+            a.v("v_mul_f32", 2, &[Literal(0.25f32.to_bits()), Vgpr(1)]);
+            a.v("v_add_f32", 3, &[Literal((-3.5f32).to_bits()), Vgpr(1)]);
+            a.v("v_mul_f32", 4, &[Literal((-1e30f32).to_bits()), Vgpr(1)]);
+            a.v("v_mov_b32", 5, &[Literal(1.5f32.to_bits())]);
+            a.v("v_mul_f32", 6, &[Literal(0.05f32.to_bits()), Vgpr(1)]);
+            a.v("v_add_f32", 6, &[Literal((-1.0f32).to_bits()), Vgpr(6)]);
+            exp(&mut a, 0, 0xF, [1, 2, 3, 4], false);
+            a.sop1(&format!("s_mov_{b}"), Sgpr(20), exec);
+            a.v("v_and_b32", 7, &[Int(3), Vgpr(0)]);
+            a.v("v_cmp_ne_u32", 0, &[Int(0), Vgpr(7)]);
+            a.sop2(&format!("s_and_{b}"), exec, exec, vcc);
+            exp(&mut a, 1, 0b0101, [3, 0, 5, 0], false);
+            a.sop1(&format!("s_mov_{b}"), exec, Sgpr(20));
+            a.v("v_and_b32", 8, &[Int(7), Vgpr(0)]);
+            a.v("v_cmp_ne_u32", 0, &[Int(1), Vgpr(8)]);
+            a.sop2(&format!("s_and_{b}"), exec, exec, vcc);
+            exp(&mut a, 8, 1, [6, 0, 0, 0], true);
+            let dump: Vec<Operand> = (0..9).map(Vgpr).collect();
+            Case {
+                pixel: Some(Pixels { input_addr: 1 << 15, ..Default::default() }),
+                name: format!("exports-{}", if wave == Wave::W64 { 64 } else { 32 }),
+                code: a.finish(),
+                wave,
+                threads: crate::translate::PIXEL_DUMP_WIDTH,
+                groups: 1,
+                user_data: Vec::new(),
+                floats: dump.iter().map(|o| matches!(o, Vgpr(1..=6))).collect(),
                 dump,
                 memory: Vec::new(),
             }

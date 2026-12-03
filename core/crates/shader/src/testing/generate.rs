@@ -12,6 +12,7 @@
 use super::{Asm, Case};
 use crate::container::Wave;
 use crate::isa::Dpp;
+use crate::isa::Fields;
 use crate::isa::Operand::{self, *};
 
 /// A small deterministic generator (SplitMix64).
@@ -55,6 +56,8 @@ const VSHARP: u8 = 48;
 /// Each thread's 16 bytes of the store range, as an offset into it (`v19`), the V# over the range (`s[52:55]`), whose
 /// first two dwords are its address for global stores.
 const STORE_SLOT: u8 = 19;
+/// A VGPR the exports' valid mask is worked out in.
+const SCRATCH: u8 = 30;
 const STORE_VSHARP: u8 = 52;
 /// Vector load addresses: an offset, an index and the offset after it (past the loop counters, `v13` and up).
 const ADDRESS_VGPR: u8 = 16;
@@ -67,7 +70,9 @@ pub fn lane_local(seed: u64, wave: Wave, threads: u32) -> Case {
 /// A program with operations that reach across lanes.
 /// A [`lane_local`] program run by a pixel program over a row of `threads` pixels, its vector registers compared.
 pub fn pixel(seed: u64, wave: Wave, threads: u32) -> Case {
-    let mut case = Gen::new(seed, wave, false).case(format!("pixel-{}-{seed}", lanes(wave)), threads);
+    let mut g = Gen::new(seed, wave, false);
+    g.exports = true;
+    let mut case = g.case(format!("pixel-{}-{seed}", lanes(wave)), threads);
     case.pixel = Some(super::Pixels { input_addr: 1 << 15, ..Default::default() });
     case.groups = 1;
     let keep: Vec<bool> = case.dump.iter().map(|o| matches!(o, Vgpr(_))).collect();
@@ -91,6 +96,8 @@ struct Gen {
     cross: bool,
     /// Whether SCC holds a value every lane agrees on.
     scc: bool,
+    /// Whether the program ends with a pixel program's exports.
+    exports: bool,
 }
 
 const INT1: &[&str] = &["v_mov_b32", "v_not_b32", "v_bfrev_b32", "v_ffbl_b32", "v_ffbh_u32", "v_ffbh_i32"];
@@ -244,7 +251,7 @@ fn writes_scc(name: &str) -> bool {
 
 impl Gen {
     fn new(seed: u64, wave: Wave, cross: bool) -> Self {
-        Gen { r: Rng::new(seed), a: Asm::new(), wide: wave == Wave::W64, cross, scc: false }
+        Gen { r: Rng::new(seed), a: Asm::new(), wide: wave == Wave::W64, cross, scc: false, exports: false }
     }
 
     fn case(mut self, name: String, threads: u32) -> Case {
@@ -257,6 +264,9 @@ impl Gen {
         let n = 24 + self.r.below(24);
         for _ in 0..n {
             self.step(0);
+        }
+        if self.exports {
+            self.export();
         }
         let mut dump: Vec<Operand> = INTS.iter().chain(&FLOATS).map(|&n| Vgpr(n)).collect();
         dump.extend(SCALARS.iter().map(|&n| Sgpr(n)));
@@ -274,6 +284,26 @@ impl Gen {
             floats,
             memory,
         }
+    }
+
+    /// Some float registers to `mrt0`, sometimes one to depth, then the valid mask: the pixels whose random integer
+    /// register's low two bits aren't 0.
+    fn export(&mut self) {
+        let exp = |a: &mut Asm, target, enable, src: [u8; 4], last| {
+            let e = crate::isa::Exp { enable, target, compr: false, done: last, valid_mask: last, src };
+            a.inst(super::op("exp"), Fields::Exp(e));
+        };
+        let enable = 1 + self.r.below(15) as u8;
+        exp(&mut self.a, 0, enable, FLOATS, false);
+        if self.r.below(2) == 0 {
+            exp(&mut self.a, 8, 1, [FLOATS[self.r.below(4)], 0, 0, 0], false);
+        }
+        let int = INTS[self.r.below(INTS.len())];
+        self.a.v("v_and_b32", SCRATCH, &[Int(3), Vgpr(int)]);
+        self.a.v("v_cmp_ne_u32", 0, &[Int(0), Vgpr(SCRATCH)]);
+        let and = self.b("s_and");
+        self.a.sop2(&and, ExecLo, ExecLo, VccLo);
+        exp(&mut self.a, 9, 0, [0; 4], true);
     }
 
     fn lit(&mut self) -> Operand {
