@@ -327,7 +327,7 @@ extern "system" fn get_current_processor_number() -> u32 {
 mod tests {
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{
-        ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetExitCodeThread, INFINITE, WaitForSingleObject,
+        ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentThreadId, GetExitCodeThread, INFINITE, WaitForSingleObject,
     };
 
     use super::*;
@@ -335,7 +335,8 @@ mod tests {
     unsafe extern "system" fn report(parameter: *mut c_void) -> u32 {
         let me = unsafe { GetCurrentThread() }.0 as isize;
         let affinity = title_affinity(me).unwrap() as u32;
-        let named = xsemu_telemetry::thread::current_name().as_deref() == Some("title");
+        let tid = u64::from(unsafe { GetCurrentThreadId() });
+        let named = xsemu_telemetry::thread::registered().iter().any(|n| n.tid == tid && n.name == "title");
         let on_title = (get_current_processor_number() as usize) < cpus().count();
         assert_eq!(set_thread_affinity_mask(me, 0b10), affinity as usize, "the previous mask, in title bits");
         let pinned = title_affinity(me).unwrap() as u32;
