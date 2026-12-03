@@ -772,6 +772,13 @@ QList<RunnerSpec> build()
     RunnerSpec dn;
     dn.id = QStringLiteral("darner");
     dn.name = QStringLiteral("Darner");
+    // Codeberg's TrustNo1-Coder/Darner is gone (HTTP 404) and the CodeFloe home its last release names
+    // shows no repository: the copy on git.gtahub.st, where the VIctory forks' copies are too, carries
+    // the same releases, darner.exe of the pin included (same SHA-256). With a repository the update
+    // check offers a newer release from it, marked Unverified (Gitea publishes no digest, and these
+    // releases carry no checksum file), and pin_runners.py names it but leaves the pin to a person.
+    dn.forge = QStringLiteral("https://git.gtahub.st");
+    dn.repo = QStringLiteral("github/codeberg.org--TrustNo1-Coder--Darner");
     dn.author = QStringLiteral("TrustNo1-Coder");
     dn.badge = QStringLiteral("NVIDIA RTX");
     dn.recommendFor = RunnerSpec::Vendor::Nvidia;
@@ -786,7 +793,6 @@ QList<RunnerSpec> build()
     dn.releaseTag = QStringLiteral("v2026.12.01.02");
     dn.assetName = QStringLiteral("darner.exe");
     dn.assetSha256 = QStringLiteral("58f8193edfbf0b34f1bf1fd49dcced1666bba9c7446907de11cfe4311b703c29");
-    dn.assetUrl = QStringLiteral("https://codeberg.org/TrustNo1-Coder/Darner/releases/download/{tag}/darner.exe");
     dn.executable = dn.assetName;
     // `--set` wins over what its F1 menu saved: MFG Unlocker (someone else's DLL, which it would
     // download and load into the game) stays off, and so does the switch that forces it on RTX 40

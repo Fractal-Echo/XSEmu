@@ -10,6 +10,7 @@
 #include "Runner.h"
 #include "RunnerInstall.h"
 #include "RunnerManager.h"
+#include "RunnerUpdate.h"
 
 #include <algorithm>
 
@@ -1132,8 +1133,9 @@ void TestRunners::openScarlettSettingsReachItsRuns()
 }
 
 // VIctory-NVIDIA's GitHub release went with the repository (HTTP 451): Darner, the same program under
-// its new name, installs in its place from Codeberg, pinned by its SHA-256, and never asks a forge for
-// a newer one. Its switches are DARNER_*, its home is its own runner folder, MFG Unlocker stays off.
+// its new name, installs in its place from the git.gtahub.st copy (its Codeberg home is gone), pinned by
+// its SHA-256, and the update check asks that forge for a newer one. Its switches are DARNER_*, its home
+// is its own runner folder, MFG Unlocker stays off.
 void TestRunners::darnerReplacesVictoryNvidia()
 {
     const RunnerSpec* dn = Runners::find(QStringLiteral("darner"));
@@ -1142,15 +1144,16 @@ void TestRunners::darnerReplacesVictoryNvidia()
     QCOMPARE(nv->replacedBy, dn->id);
     QVERIFY(dn->replacedBy.isEmpty());
 
-    // the pin: one exe from the tag's release on Codeberg, by its SHA-256
+    // the pin: one exe from the tag's release on the git.gtahub.st copy (Codeberg's is gone), by its SHA-256
     QCOMPARE(dn->install, RunnerSpec::Install::ReleaseAsset);
     QCOMPARE(dn->releaseTag, QStringLiteral("v2026.12.01.02"));
     QCOMPARE(dn->assetSha256, QStringLiteral("58f8193edfbf0b34f1bf1fd49dcced1666bba9c7446907de11cfe4311b703c29"));
     QCOMPARE(dn->executable, QStringLiteral("darner.exe"));
     QCOMPARE(dn->assetName, dn->executable);
-    QCOMPARE(dn->downloadUrl(), QStringLiteral("https://codeberg.org/TrustNo1-Coder/Darner/releases/download/v2026.12.01.02/darner.exe"));
-    QCOMPARE(dn->sourceLabel(), QStringLiteral("codeberg.org/TrustNo1-Coder/Darner/releases/download/v2026.12.01.02/darner.exe"));
-    QVERIFY2(dn->repo.isEmpty(), "no repo: no update check and no daily pin move");
+    QCOMPARE(dn->downloadUrl(), QStringLiteral("https://git.gtahub.st/github/codeberg.org--TrustNo1-Coder--Darner/releases/download/v2026.12.01.02/darner.exe"));
+    QCOMPARE(dn->sourceLabel(), QStringLiteral("git.gtahub.st/github/codeberg.org--TrustNo1-Coder--Darner"));
+    // a repository on a forge: the update check asks it, so a newer Darner is offered (without a repo it never was)
+    QCOMPARE(RunnerUpdate::apiBase(*dn), QUrl(QStringLiteral("https://git.gtahub.st/api/v1")));
 
     // its command line: the game, a Series S, and MFG Unlocker off over whatever its F1 menu saved
     const QString game = QStringLiteral("C:/Games/My Dump/game_scarlett_master.exe");
