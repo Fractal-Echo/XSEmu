@@ -14,8 +14,8 @@
 //!   0x43 the end, then a hash
 //! ```
 //!
-//! Each range arrives as a root parameter of its own: a table's address in one user SGPR, a static sampler's words
-//! in the code.
+//! Each range arrives as a root parameter of its own: a table's address in one user SGPR, root constants in the user
+//! SGPRs up to the next parameter's, a static sampler's words in the code.
 
 use xsemu_shader::container::native::{ComputeIo, ResourceKind, RootParam, RootType, UsedResource};
 use xsemu_shader::container::{HwStage, NativeProgram, StageIo, Wave};
@@ -77,7 +77,7 @@ pub fn compute(registers: &[u8], metadata: &[u8], code: &[u8]) -> Result<NativeP
         vgprs: (((rsrc1 & 0x3F) + 1) * 4) as u16,
         sgprs: ((((rsrc1 >> 6) & 0xF) + 1) * 8) as u16,
         lds_bytes: io.lds_bytes(),
-        layout: used.iter().map(param_of).collect::<Result<_, _>>()?,
+        layout: used.iter().map(|u| param_of(u, &used, io.user_sgprs())).collect::<Result<_, _>>()?,
         used,
         io: StageIo::Cs(io),
         code: dwords(code),
@@ -107,6 +107,7 @@ fn range(e: &[u32]) -> Result<UsedResource, String> {
         k => return Err(format!("a range of resource type {k}")),
     };
     let root = match (e[1] >> 8) & 0xFF {
+        0 => RootType::Constants,
         1 => RootType::Descriptor,
         3 => RootType::Table,
         4 => RootType::StaticSampler,
@@ -126,12 +127,21 @@ fn range(e: &[u32]) -> Result<UsedResource, String> {
     })
 }
 
-/// The root parameter a range arrives in: an address in user SGPRs, or a static sampler's words in the code.
-fn param_of(u: &UsedResource) -> Result<RootParam, String> {
+/// The root parameter a range arrives in: an address in user SGPRs, root constants in the user SGPRs up to the next
+/// parameter's (or the last user SGPR), or a static sampler's words in the code.
+fn param_of(u: &UsedResource, all: &[UsedResource], user_sgprs: u8) -> Result<RootParam, String> {
     let sgprs = match u.root {
         RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap => 1,
         RootType::Descriptor => 2,
         RootType::StaticSampler => 0,
+        RootType::Constants => {
+            let next = all.iter().map(|o| o.user_data).filter(|&d| d > u.user_data).min().unwrap_or(user_sgprs);
+            u32::from(
+                next.checked_sub(u.user_data)
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| format!("root constants at user data {} of {user_sgprs} user SGPRs", u.user_data))?,
+            )
+        }
         other => return Err(format!("a range under {other:?}")),
     };
     Ok(RootParam {
@@ -238,6 +248,47 @@ mod tests {
         assert_eq!(p.layout[1], table);
         assert_eq!(p.layout[2], RootParam { table_offset_dwords: 8, base_register: 0x17, ..table });
         assert_eq!(p.layout[0].sgprs, 0, "a static sampler's words are in the code");
+    }
+
+    #[test]
+    fn root_constants_take_the_user_sgprs_up_to_the_next_parameter() {
+        let registers = bytes(&[0, 0, 0, 8 | 8 << 16, 1, 0x402C_0341, 0x98C]);
+        let metadata = bytes(&[
+            0x403,
+            0x84,
+            0x50,
+            0,
+            0,
+            0x2_0440, //
+            RANGE,
+            0x303,
+            0,
+            0x37,
+            4,
+            0x408,
+            u32::MAX,
+            0, //
+            RANGE,
+            0x002,
+            0,
+            0x1F6,
+            0,
+            0x1_0504,
+            u32::MAX,
+            0, //
+            END,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        let p = compute(&registers, &metadata, &bytes(&[0xBF81_0000])).unwrap();
+        let constants =
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0x1F6, user_data: 5, slot: 1 };
+        assert_eq!(p.layout[1], constants, "user data 5 of 6 user SGPRs");
     }
 
     #[test]
