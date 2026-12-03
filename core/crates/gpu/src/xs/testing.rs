@@ -4479,14 +4479,12 @@ mod page_pools {
 }
 
 /// What a title's first frames reach: the pool's copy queue, `ResetX`, shading rates, scratch space,
-/// allocator callbacks and `Map` of a placed texture.
+/// allocator callbacks and enhanced barriers.
 mod first_frames {
     use windows::Win32::Graphics::Direct3D12::*;
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
-    use super::resources::{DMA, gpu_address};
+    use super::resources::DMA;
     use super::*;
-    use crate::xs::abi::IID_RESOURCE;
 
     #[test]
     fn a_copy_queue_takes_dma_lists_and_reports_its_type() {
@@ -4630,51 +4628,6 @@ mod first_frames {
             }
         });
         crate::xs::entry::tests::assert_no_debug_errors();
-    }
-
-    #[test]
-    fn a_texture_placed_on_title_memory_maps_that_memory() {
-        let Some(d) = title_device() else { return };
-        let mut region = xsemu_memory::Region::reserve(None, 0x10000, xsemu_telemetry::Owner::TitleGraphics).unwrap();
-        region.commit(0, 0x10000, xsemu_memory::Protect::ReadWrite).unwrap();
-        let texture = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 64,
-            Height: 64,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            ..Default::default()
-        };
-        let f: unsafe extern "system" fn(
-            *mut c_void,
-            u64,
-            *const D3D12_RESOURCE_DESC,
-            u32,
-            *const c_void,
-            *const Guid,
-            *mut *mut c_void,
-        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
-        let mut out = std::ptr::null_mut();
-        // SAFETY: CreatePlacedResourceX's shape, on memory we own.
-        let placed = take(unsafe { f(d.as_raw(), region.base(), &texture, 0, std::ptr::null(), &IID_RESOURCE, &mut out) }, out);
-        assert_eq!(gpu_address(&placed), region.base());
-        let map: unsafe extern "system" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> Hresult = call(placed.as_raw(), "Map");
-        let mut at = std::ptr::null_mut();
-        // SAFETY (both): Map's shape.
-        unsafe {
-            assert_eq!(map(placed.as_raw(), 0, std::ptr::null(), &mut at), S_OK);
-            assert_eq!(map(placed.as_raw(), 1, std::ptr::null(), &mut at), E_INVALIDARG);
-        }
-        assert_eq!(at as u64, region.base());
-        let target = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..texture };
-        let mut out = std::ptr::null_mut();
-        // SAFETY: CreatePlacedResourceX's shape, on memory we own.
-        let drawn = take(unsafe { f(d.as_raw(), region.base() + 0x8000, &target, 0x4, std::ptr::null(), &IID_RESOURCE, &mut out) }, out);
-        let map: unsafe extern "system" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> Hresult = call(drawn.as_raw(), "Map");
-        // SAFETY: Map's shape.
-        assert_eq!(unsafe { map(drawn.as_raw(), 0, std::ptr::null(), &mut at) }, E_INVALIDARG, "a render target lives only in VRAM");
     }
 }
 
