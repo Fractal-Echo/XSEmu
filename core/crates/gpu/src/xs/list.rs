@@ -426,7 +426,7 @@ impl Recorder {
         };
         let mut b0s = Vec::with_capacity(stages.len());
         let mut shared: Option<Bindings> = None;
-        for (stage, program) in stages {
+        for (stage, program) in stages.iter() {
             let (user, bindings) = self
                 .bind(false, &program.layout, hardware(*stage), &program.heap_slots, pipeline.inner.table_spans())
                 .map_err(|dword| {

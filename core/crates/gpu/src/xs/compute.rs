@@ -9,6 +9,7 @@
 //! (a compared sample at a level, `SampleCmpLevel`, in any stage); nothing checks the host for them before creation,
 //! which fails on a host without them.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, Weak};
@@ -121,38 +122,39 @@ pub fn finish(native: &NativeProgram, translated: Result<Translated, Refusals>) 
 fn shared(dxil: Vec<u8>) -> Arc<Vec<u8>> {
     static ALIVE: Shared<[u8; 16], Vec<u8>> = Shared::new();
     match dxil.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()) {
-        Some(digest) => ALIVE.get(digest, dxil),
+        Some(digest) => ALIVE.get(digest, Cow::Owned(dxil)),
         None => Arc::new(dxil),
     }
 }
 
-/// The one copy of `native` that every pipeline holding it keeps until it is built, likewise.
-pub fn shared_native(native: NativeProgram) -> Arc<NativeProgram> {
+/// The one copy of `native` that every pipeline made from it keeps for its build, likewise.
+pub fn shared_native(native: &NativeProgram) -> Arc<NativeProgram> {
     static ALIVE: Shared<(u64, usize), NativeProgram> = Shared::new();
     let mut hash = std::hash::DefaultHasher::new();
     native.code.hash(&mut hash);
-    ALIVE.get((hash.finish(), native.code.len()), native)
+    ALIVE.get((hash.finish(), native.code.len()), Cow::Borrowed(native))
 }
 
-/// One copy of each value alive under its key: a value equal to one alive is dropped for it.
+/// One copy of each value alive under its key: a value equal to one alive is dropped for it, and a borrowed one is
+/// copied only when none is.
 struct Shared<K, T>(Mutex<Option<HashMap<K, Weak<T>>>>);
 
-impl<K: Hash + Eq, T: PartialEq> Shared<K, T> {
+impl<K: Hash + Eq, T: PartialEq + Clone> Shared<K, T> {
     const fn new() -> Self {
         Shared(Mutex::new(None))
     }
 
-    fn get(&self, key: K, value: T) -> Arc<T> {
+    fn get(&self, key: K, value: Cow<'_, T>) -> Arc<T> {
         let _scope = owner_scope(Owner::GpuObjects);
         let mut alive = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let alive = alive.get_or_insert_with(HashMap::new);
-        if let Some(kept) = alive.get(&key).and_then(Weak::upgrade).filter(|k| **k == value) {
+        if let Some(kept) = alive.get(&key).and_then(Weak::upgrade).filter(|k| **k == *value) {
             return kept;
         }
         if alive.len() >= 1024 && alive.len().is_power_of_two() {
             alive.retain(|_, w| w.strong_count() > 0);
         }
-        let kept = Arc::new(value);
+        let kept = Arc::new(value.into_owned());
         alive.insert(key, Arc::downgrade(&kept));
         kept
     }

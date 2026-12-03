@@ -105,7 +105,10 @@ fn pipelines() -> Section {
 /// Pipelines a draw or dispatch has bound, and when pipelines are built.
 fn bound() -> Row {
     use xsemu_gpu::xs::{compile, pipeline_stats::STATS as s};
-    let when = if compile::is_lazy() { "built when first bound" } else { "built in their creation call (gpu.lazy_pipelines off)" };
+    let when = match compile::is_lazy() {
+        true => format!("built when first bound, {} refused then or in their compile", get(&s.late_refused)),
+        false => "built in their creation call (gpu.lazy_pipelines off)".to_string(),
+    };
     Row::new("bound", format!("{} of {} made; {when}", get(&s.bound), get(&s.made)))
 }
 
