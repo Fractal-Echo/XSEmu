@@ -1005,8 +1005,12 @@ fn dispatch_with(p: List, site: &'static str, groups: impl FnOnce([u32; 3]) -> [
         unsafe { l.Dispatch(x, y, z) }
     };
     // SAFETY: the table only reaches these functions through our graphics lists.
-    if let Err((hr, why)) = unsafe { (*p).inner.rec.dispatch(issue) } {
-        failed(hr, site, || format!("p = {p:?}: {why}; the dispatch is dropped"));
+    match unsafe { (*p).inner.rec.dispatch(issue) } {
+        Ok(()) => super::activity::add(super::activity::Count::Dispatch, 1),
+        Err((hr, why)) => {
+            super::activity::add(super::activity::Count::DispatchDropped, 1);
+            failed(hr, site, || format!("p = {p:?}: {why}; the dispatch is dropped"));
+        }
     }
 }
 

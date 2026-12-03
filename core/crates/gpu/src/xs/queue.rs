@@ -447,6 +447,8 @@ unsafe extern "system" fn execute_lists(p: This, count: u32, lists: *const *mut 
     if lists.is_null() {
         return;
     }
+    super::activity::add(super::activity::Count::Submit, 1);
+    super::activity::add(super::activity::Count::SubmittedList, u64::from(count));
     q.device.inner.sync_descriptors();
     if let Some((fence, value)) = q.device.inner.fills.run(&q.device.inner.gpu.device) {
         q.send(Op::Wait(fence, value));
@@ -502,6 +504,7 @@ fn payload(data: *const c_void, size: u32) -> Vec<u8> {
 /// queue ran before has finished on the host. The parameters (immediate threshold, extended
 /// descriptions, flags) tune the console's flip timing, which the Core's presenter owns.
 unsafe extern "system" fn present_x(p: This, count: u32, planes: *const PlaneParams, _params: *const c_void) -> Hresult {
+    super::activity::add(super::activity::Count::Present, 1);
     #[allow(clippy::redundant_closure_call)]
     let hr: Hresult = (move || -> Hresult {
         let called = super::frame::now();
@@ -650,6 +653,7 @@ unsafe extern "system" fn signal(p: This, fence: *mut c_void, value: u64) -> Hre
     let hr: Hresult = (move || -> Hresult {
         // SAFETY: the title's fence pointer.
         let Some(f) = (unsafe { downcast::<Fence>(fence) }) else { return E_INVALIDARG };
+        super::activity::add(super::activity::Count::QueueSignal, 1);
         this(p).send(Op::Signal(f.inner.host.clone(), value));
         f.inner.signalled(value);
         S_OK
@@ -683,6 +687,7 @@ unsafe extern "system" fn wait(p: This, fence: *mut c_void, value: u64) -> Hresu
     #[allow(clippy::redundant_closure_call)]
     let hr: Hresult = (move || -> Hresult {
         let Some(f) = host_fence(fence) else { return E_INVALIDARG };
+        super::activity::add(super::activity::Count::QueueWait, 1);
         this(p).send(Op::Wait(f, value));
         S_OK
     })();

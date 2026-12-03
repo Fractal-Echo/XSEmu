@@ -1701,6 +1701,7 @@ unsafe extern "system" fn copy_descriptors(
 
 /// `SetFrameIntervalX(output, length_us, period, flags)`: S_FALSE, accepted for the next origin.
 unsafe extern "system" fn set_frame_interval(p: This, _output: *mut c_void, length_us: u32, period: u32, flags: u32) -> Hresult {
+    super::activity::add(super::activity::Count::FrameInterval, 1);
     #[allow(clippy::redundant_closure_call)]
     let hr: Hresult =
         (move || -> Hresult { if this(p).frames.set_interval(length_us, period, flags) { super::com::S_FALSE } else { E_INVALIDARG } })();
@@ -1771,6 +1772,8 @@ unsafe extern "system" fn wait_frame_event(
         // SAFETY: the title's list, or null.
         let Some(h) = (unsafe { handles(objects) }) else { return E_INVALIDARG };
         let (hr, value, index) = this(p).frames.wait(e, timeout_ms, &h, flags & 2 != 0);
+        let waited = if hr == S_OK { super::activity::Count::FrameEvent } else { super::activity::Count::FrameTimeout };
+        super::activity::add(waited, 1);
         // SAFETY: the title's out pointers, either may be null.
         unsafe {
             if let Some(o) = objects.as_ref().and_then(|o| o.signalled.as_mut()) {

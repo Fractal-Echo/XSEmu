@@ -6,6 +6,7 @@
 //! which titles import as data.
 
 pub mod abi;
+pub mod activity;
 #[cfg(windows)]
 mod allocator;
 #[cfg(windows)]
