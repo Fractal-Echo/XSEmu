@@ -134,6 +134,9 @@ fn folder_name(container: &str) -> String {
 const MAX_FOLDER_NAME: usize = 240;
 const HASHED: &str = "~n";
 const NAME: &str = "name";
+/// The name file as it is written, then renamed over `name`: a rename replaces a link where a write
+/// would follow it.
+const STAGED_NAME: &str = "~name.tmp";
 
 /// Whether `path` is a link, or on Windows any reparse point (junctions included).
 fn is_link(meta: &std::fs::Metadata) -> bool {
@@ -200,7 +203,9 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        if folder_name(container).starts_with(HASHED) && std::fs::read_to_string(folder.join(NAME))? != container {
+        if folder_name(container).starts_with(HASHED)
+            && self.guard(&folder.join(NAME)).and_then(|()| Ok(std::fs::read_to_string(folder.join(NAME))?))? != container
+        {
             return Err(Error::InvalidContainerName);
         }
         let snapshot = SLOTS.contains(&slot.as_str()).then(|| b.join(slot)).ok_or(Error::Io(io::ErrorKind::InvalidData))?;
@@ -238,9 +243,10 @@ impl Store {
         self.inventory(name).ok().flatten()
     }
 
-    fn all(&self) -> Vec<Container> {
+    /// The containers' names, from their folders.
+    fn names(&self) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir(&self.root) else { return Vec::new() };
-        let mut all: Vec<Container> = entries
+        entries
             .flatten()
             .filter_map(|e| {
                 let file = e.file_name().to_str()?.to_owned();
@@ -252,10 +258,23 @@ impl Store {
                 }
             })
             .filter(|n| valid_container_name(n))
-            .filter_map(|n| self.inventory(&n).ok().flatten())
-            .collect();
+            .collect()
+    }
+
+    fn all(&self) -> Vec<Container> {
+        let mut all: Vec<Container> = self.names().iter().filter_map(|n| self.inventory(n).ok().flatten()).collect();
         all.sort_by(|a, b| a.name.cmp(&b.name));
         all
+    }
+
+    /// What every other container holds: an error when one of them can't be read whole, so the
+    /// quota is never checked against less than is stored.
+    fn others(&self, container: &str) -> Result<u64, Error> {
+        let mut total = 0;
+        for name in self.names().iter().filter(|n| *n != container) {
+            total += self.inventory(name)?.as_ref().map_or(0, Container::total);
+        }
+        Ok(total)
     }
 
     /// Every container with a committed snapshot, by name.
@@ -306,7 +325,7 @@ impl Store {
             .map(|(b, &n)| (b, n))
             .collect();
         let after = kept.values().sum::<u64>() + written;
-        let others = self.all().iter().filter(|c| c.name != container).map(Container::total).sum::<u64>();
+        let others = self.others(container)?;
         if others + after > QUOTA {
             return Err(Error::QuotaExceeded);
         }
@@ -323,7 +342,9 @@ impl Store {
         std::fs::create_dir_all(next.join("b"))?;
         self.guard(&next.join("b"))?;
         if folder_name(container).starts_with(HASHED) {
-            std::fs::write(folder.join(NAME), container)?;
+            self.guard(&folder.join(NAME))?;
+            std::fs::write(folder.join(STAGED_NAME), container)?;
+            std::fs::rename(folder.join(STAGED_NAME), folder.join(NAME))?;
         }
         if let Some(from) = &from {
             for blob in kept.keys() {
@@ -350,7 +371,9 @@ impl Store {
         let _write = self.exclusive();
         let folder = self.folder(container);
         self.guard(&folder)?;
-        if folder_name(container).starts_with(HASHED) && std::fs::read_to_string(folder.join(NAME)).is_ok_and(|n| n != container) {
+        if folder_name(container).starts_with(HASHED)
+            && (self.guard(&folder.join(NAME)).is_err() || std::fs::read_to_string(folder.join(NAME)).is_ok_and(|n| n != container))
+        {
             return Err(Error::InvalidContainerName);
         }
         match std::fs::remove_dir_all(folder) {
@@ -465,6 +488,16 @@ mod tests {
         std::fs::create_dir(blobs.join("not-a-blob")).unwrap();
         assert!(store.submit("s", &update(None, &[("new", b"n")], &[])).is_err(), "refused, not committed without `keep`");
         assert_eq!(std::fs::read_to_string(f.0.join("s").join("b").join(MARKER)).unwrap(), "~xclsave.0");
+    }
+
+    #[test]
+    fn the_quota_counts_every_container_or_refuses() {
+        let f = Folder::new("quota");
+        let store = Store::new(f.0.clone());
+        store.submit("a", &update(None, &[("x", b"1")], &[])).unwrap();
+        std::fs::create_dir(f.0.join("a").join("b").join("~xclsave.0").join("b").join("not-a-blob")).unwrap();
+        assert!(store.submit("b", &update(None, &[("y", b"2")], &[])).is_err(), "a's size is unknown, so b can't be checked");
+        assert_eq!(store.container("b"), None);
     }
 
     #[test]
