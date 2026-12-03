@@ -310,51 +310,6 @@ impl Warp {
         Ok(ran.ticks.chunks(2).map(|t| t[1].saturating_sub(t[0]) as f64 * 1e6 / frequency as f64).collect())
     }
 
-    /// Signs a compute `container` and makes its pipeline under this runner's root signature, timing the driver's
-    /// compile alone.
-    pub fn compile(&self, container: &[u8]) -> Result<std::time::Duration, String> {
-        let _scope = owner_scope(Owner::GpuStaging);
-        let validator = self.validator.lock().map_err(|_| "the validator's lock is poisoned")?;
-        let signed = sign(&validator, container)?;
-        drop(validator);
-        let device = &self.device;
-        let root_descriptor = |kind, register, space| D3D12_ROOT_PARAMETER1 {
-            ParameterType: kind,
-            Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                    ShaderRegister: register,
-                    RegisterSpace: space,
-                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
-                },
-            },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        };
-        let params = [
-            root_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 0, 0),
-            root_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 1, 0),
-            root_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 100),
-        ];
-        let root = root_signature(
-            device,
-            &params,
-            D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
-        )
-        .map_err(|e| format!("root signature: {e}"))?;
-        let started = std::time::Instant::now();
-        // SAFETY: a valid description whose pointers outlive the call; the root signature is a bitwise copy of the
-        // interface pointer without AddRef, used while `root` is alive and never dropped.
-        let pso: windows::core::Result<ID3D12PipelineState> = unsafe {
-            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: signed.as_ptr().cast(), BytecodeLength: signed.len() },
-                ..Default::default()
-            })
-        };
-        let took = started.elapsed();
-        pso.map_err(|e| format!("pipeline: {e}"))?;
-        Ok(took)
-    }
-
     fn dispatch(&self, shader: &[u8], memory: &[TitleMemory<'_>], packed: &Packed, d: Dispatch<'_>) -> windows::core::Result<Ran> {
         let Dispatch { user_data, out_bytes, groups, repeats, draw, bound } = d;
         let device = &self.device;
