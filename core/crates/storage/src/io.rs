@@ -244,21 +244,25 @@ fn complete(engine: &'static Engine) {
             Err(_) => Some(unsafe { GetLastError() }),
         };
         let file = if key == FILE { started.job.file.clone() } else { None };
+        let bcpack_transform = matches!(started.job.plan.transform, Transform::Bcpack { .. } | Transform::ZlibBcpack { .. });
         let Started { job, staging, .. } = *started;
-        if matches!(job.plan.transform, Transform::Bcpack { .. } | Transform::ZlibBcpack { .. }) {
-            bcpack::when_ready(Box::new(move || done(job, staging, key, bytes, failed)));
-        } else {
+        let finished = move || {
             done(job, staging, key, bytes, failed);
+            if let Some(f) = file {
+                f.read_done();
+            }
+            settle(engine);
+        };
+        if bcpack_transform {
+            bcpack::when_ready(Box::new(finished));
+        } else {
+            finished();
         }
-        if let Some(f) = file {
-            f.read_done();
-        }
-        settle(engine);
     }
 }
 
 /// Finishes a read that came back (or a memory source's packet). BCPack's run once the Core has
-/// the tables or won't ([`bcpack::when_ready`]).
+/// the tables or won't ([`bcpack::when_ready`]), holding their place in flight until then.
 fn done(job: Job, staging: Vec<u8>, key: usize, bytes: u32, failed: Option<windows::Win32::Foundation::WIN32_ERROR>) {
     let plan = job.plan;
     if job.queue.is_closed() {
