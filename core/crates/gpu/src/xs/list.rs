@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_PREDICATION_OP, D3D12_PREDICATION_OP_EQUAL_ZERO, ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_PREDICATION_OP, D3D12_PREDICATION_OP_EQUAL_ZERO, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 
 use super::abi::{Edition, Iface};
@@ -129,11 +129,22 @@ impl Recorder {
     /// `Wait32BitValueX` and `Wait64BitValueX`: ends the segment being recorded, and the queue
     /// runs the next only once `wait` holds.
     pub fn wait(&self, wait: Wait) -> windows::core::Result<()> {
+        self.boundary(|next| next.wait = Some(wait))
+    }
+
+    /// A title's GPU write to a fence's word: ends the segment being recorded, and the queue
+    /// signals the fence after it.
+    pub fn signal(&self, fence: ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        self.boundary(|next| next.signal = Some((fence, value)))
+    }
+
+    /// Ends the segment being recorded and marks the next with what the queue does between them.
+    fn boundary(&self, mark: impl FnOnce(&mut Segment)) -> windows::core::Result<()> {
         let _scope = owner_scope(Owner::TitleGraphics);
         let mut r = self.lock();
         let Some(done) = Self::cut(&mut r, &self.device, self.kind)? else { return Ok(()) };
         if let Some(next) = r.current.as_mut() {
-            next.wait = Some(wait);
+            mark(next);
         }
         match r.stream.as_ref() {
             Some(tx) => {

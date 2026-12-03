@@ -218,10 +218,10 @@ impl Pages {
                     if p.arms == 0 {
                         self.written.remove(&page);
                         self.arm_page(os, page);
-                    } else if let Some(ro) = read_only(p.protection).filter(|_| os.protection(page) == Some(p.protection)) {
-                        if os.protect(page, ro) {
-                            self.set(page, State::Armed);
-                        }
+                    } else if let Some(ro) = read_only(p.protection).filter(|_| os.protection(page) == Some(p.protection))
+                        && os.protect(page, ro)
+                    {
+                        self.set(page, State::Armed);
                     }
                 }
                 Some(_) => {}

@@ -564,6 +564,7 @@ fn images_through_a_table_and_a_heap_translate_to_valid_dxil() {
         image_descriptors(&mut a);
         let mut b = a.clone();
         let mut c = a.clone();
+        let mut d = a.clone();
         a.image("image_load", 4, 0, 8, 0, 0xF, 1);
         a.image("image_load_mip", 9, 0, 8, 0, 0x2, 1);
         a.image("image_load", 10, 0, 16, 0, 0x5, 4);
@@ -575,11 +576,21 @@ fn images_through_a_table_and_a_heap_translate_to_valid_dxil() {
         c.image("image_store", 4, 0, 8, 0, 0xF, 1);
         c.image("image_load", 4, 0, 8, 0, 0xF, 1);
         c.image("image_load", 8, 0, 24, 0, 0x3, 5);
-        for (name, a, slots) in [("loads", a, &[1, 2][..]), ("stores", b, &[1][..]), ("loads-of-stored", c, &[1][..])] {
+        d.image("image_store", 4, 0, 8, 0, 0xF, 1);
+        d.image("image_load", 4, 0, 16, 0, 0xF, 1);
+        d.image("image_load", 8, 0, 24, 0, 0x3, 1);
+        let cases = [
+            ("loads", a, &[1, 2][..], false),
+            ("stores", b, &[1][..], false),
+            ("loads-of-stored", c, &[1][..], true),
+            ("loads-beside-stores", d, &[1, 2][..], true),
+        ];
+        for (name, a, slots, uav_loads) in cases {
             let mut p = with_images(a.finish());
             p.wave = wave;
             let t = translate(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(t.heap_slots, slots);
+            assert_eq!(t.uav_loads, uav_loads, "{name}");
             check(&format!("images-{name}-{wave:?}"), &t);
         }
     }
@@ -605,8 +616,14 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
             a.image("image_store", 4, 0, 16, 0, 0xF, 1);
             a.image("image_load", 4, 0, 8, 0, 0xF, 1);
         }),
-        "image_load with a load from an image a store may reach through another descriptor",
-        "two root slots may reach one heap"
+        "image_load with a load beside a store through a T# at an SGPR offset"
+    );
+    assert_eq!(
+        refusal(&|a| {
+            a.image("image_store", 4, 0, 8, 0, 0xF, 1);
+            a.image("image_load_mip", 4, 0, 16, 0, 0xF, 1);
+        }),
+        "image_load_mip with a mip load from an image a store may reach through another descriptor"
     );
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 32, 0, 0xF, 1)), "image_load with a T# not read from a table or a resource heap");
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 8, 0, 0xF, 3)), "image_load with a cube or multisampled image");

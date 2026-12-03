@@ -7,11 +7,12 @@
 //! `image_load` and `image_load_mip` read the read view and `image_store` writes the write view, of 1D, 2D, 3D and 1D
 //! and 2D array images; the T#'s DST_SEL is the read view's mapping. A load from an image the program also stores to
 //! reads the write view instead (a typed UAV load, so the program needs the host's additional typed UAV load formats),
-//! its channels picked by DST_SEL in the shader, since a write view has no mapping. A view's component type has to match
+//! its channels picked by DST_SEL in the shader, since a write view has no mapping; where a load's descriptor can't be
+//! told apart from a store's as the program is translated, it is as the program runs ([`bind`]). A view's component type has to match
 //! its format's, which is only known when the shader runs, so each access branches on the T#'s number format (in the
 //! SGPRs the load filled): UINT and SINT formats go through an integer view, every other format through a float one. A
 //! load gives the channels `dmask` picks, in order, to `v[vdata]` on. Refused by name: `image_load_mip` from an image
-//! the program also stores to (a write view is one mip), a load a store may reach through another descriptor ([`bind`]),
+//! the program also stores to or may (a write view is one mip), a load beside a store through a T# at an SGPR offset,
 //! cube and multisampled images, TFE and LWE, D16 and A16, and stores of fewer than four channels.
 
 use std::collections::HashMap;
@@ -29,14 +30,24 @@ use crate::ir::effects::address_count;
 use crate::isa::{Fields, Mimg, Op};
 
 /// Where an image instruction's T# is: root slot `k`, `offset` bytes in, plus the SGPR offset of the load at `load`
-/// (block and index) when it has one; `written` when the program stores to that image, so it is reached through its
-/// write view.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// (block and index) when it has one; and which of the image's views it goes through.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Bound {
     pub k: u32,
     offset: i64,
     load: Option<(usize, usize)>,
-    pub written: bool,
+    pub view: View,
+}
+
+/// The view an image instruction goes through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum View {
+    Read,
+    /// A store, or a load from the same descriptor as a store.
+    Write,
+    /// The write view when the T#'s console slot is one of these stores' (root slot and byte offset) as the program
+    /// runs, else the read view.
+    WriteIfStoredAt(Vec<(u32, i64)>),
 }
 
 /// DXIL's component types for a view's properties.
@@ -50,10 +61,12 @@ fn taken(op: Op) -> bool {
 }
 
 /// The T# of every image instruction this module takes, by block and index; refuses one that isn't heap-indexed. A
-/// load is `written` when a store reads its T# from the same constant offset of the same root slot. Every other store
-/// has to be told apart from it, which only a different constant offset in the same root slot is (two root slots may
-/// reach the same heap, and two descriptors the same image): a load a store may reach otherwise is refused by name, as
-/// neither view is known to read what that store wrote.
+/// load goes through the write view when a store reads its T# from the same constant offset of the same root slot,
+/// and through the read view when every store's is a different constant offset of that root slot. Otherwise (another
+/// root slot, which may reach the same heap, or an SGPR offset) the two are told apart as the program runs, by console
+/// slot: the same slot is the same descriptor. Two descriptors of one image that a dispatch reads and writes are a
+/// hazard D3D12 forbids, so a different slot reads the read view. A store at an SGPR offset can't be compared from a
+/// load, so a load beside one is refused by name, as is a mip load that may read the write view (it is one mip).
 pub(super) fn bind(program: &Program, native: &NativeProgram) -> Result<HashMap<(usize, usize), Bound>> {
     let mut found = Vec::new();
     for (b, block) in program.blocks.iter().enumerate() {
@@ -77,22 +90,34 @@ pub(super) fn bind(program: &Program, native: &NativeProgram) -> Result<HashMap<
                 return Err(Refusal::Form(inst.op, "a T# between heap slots"));
             }
             let load = soffset.map(|_| (load.0 as usize, load.1));
-            let written = inst.op.name() == "image_store";
-            found.push(((b, i), inst.op, Bound { k, offset, load, written }));
+            let view = if inst.op == Op::ImageStore { View::Write } else { View::Read };
+            found.push(((b, i), inst.op, Bound { k, offset, load, view }));
         }
     }
-    let stores: Vec<Bound> = found.iter().filter(|(_, op, _)| op.name() == "image_store").map(|&(_, _, b)| b).collect();
+    let stores: Vec<Bound> = found.iter().filter(|(_, op, _)| *op == Op::ImageStore).map(|(_, _, b)| b.clone()).collect();
     for (_, op, at) in &mut found {
         if *op == Op::ImageStore {
             continue;
         }
         let constant = |s: &Bound| s.k == at.k && s.load.is_none() && at.load.is_none();
-        if stores.iter().any(|s| !constant(s)) {
-            return Err(Refusal::Form(*op, "a load from an image a store may reach through another descriptor"));
-        }
-        at.written = stores.iter().any(|s| s.offset == at.offset);
-        if *op == Op::ImageLoadMip && at.written {
-            return Err(Refusal::Form(*op, "a mip load from an image the program also stores to"));
+        let maybe: Vec<&Bound> = stores.iter().filter(|s| !constant(s) || s.offset == at.offset).collect();
+        at.view = if maybe.iter().any(|s| constant(s)) {
+            View::Write
+        } else if maybe.is_empty() {
+            View::Read
+        } else if maybe.iter().any(|s| s.load.is_some()) {
+            return Err(Refusal::Form(*op, "a load beside a store through a T# at an SGPR offset"));
+        } else {
+            View::WriteIfStoredAt(maybe.iter().map(|s| (s.k, s.offset)).collect())
+        };
+        match at.view {
+            View::Write if *op == Op::ImageLoadMip => {
+                return Err(Refusal::Form(*op, "a mip load from an image the program also stores to"));
+            }
+            View::WriteIfStoredAt(_) if *op == Op::ImageLoadMip => {
+                return Err(Refusal::Form(*op, "a mip load from an image a store may reach through another descriptor"));
+            }
+            _ => {}
         }
     }
     Ok(found.into_iter().map(|(at, _, b)| (at, b)).collect())
@@ -127,25 +152,41 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     if regs.len() < usize::from(n) || regs.iter().any(|&r| r > 255) || u32::from(m.vdata) + channels > 256 {
         return Err(Refusal::Form(op, "VGPRs past v255"));
     }
-    let bound = *cx.images.get(&(cx.cur, cx.index)).ok_or(Refusal::Form(op, "a T# not read from a table or a resource heap"))?;
+    let bound = cx.images.get(&(cx.cur, cx.index)).cloned().ok_or(Refusal::Form(op, "a T# not read from a table or a resource heap"))?;
     let mut offset = cx.i32(bound.offset);
     if let Some(load) = bound.load {
         let s = cx.soffsets[&load];
         offset = cx.b.bin(BinOp::Add, offset, s);
     }
-    let k = cx.i32(RESOURCE_STRIDE.trailing_zeros().into());
+    let shift = RESOURCE_STRIDE.trailing_zeros();
+    let k = cx.i32(shift.into());
     let slot = cx.b.bin(BinOp::LShr, offset, k);
-    let index = cx.resource_index(bound.k, slot, bound.written);
+    let read = cx.resource_index(bound.k, slot, false);
+    let write = (bound.view != View::Read).then(|| cx.write_view(read));
     let address: Vec<Value> = regs.iter().map(|&r| cx.get(cx.vgpr(r as u8))).collect();
     let undef = cx.b.module.undef(cx.t.i32);
-    let mip = match op {
-        _ if bound.written => undef,
-        Op::ImageLoadMip => address[coords],
-        _ => cx.i32(0),
-    };
+    let mip = if op == Op::ImageLoadMip { address[coords] } else { cx.i32(0) };
     let at: [Value; 3] = std::array::from_fn(|c| if c < coords { address[c] } else { undef });
-    let class = number_class(cx, m.srsrc);
-    let dst_sel = (bound.written && !store).then(|| cx.get(Slot::from(m.srsrc) + 3));
+    let mut class = number_class(cx, m.srsrc);
+    let word3 = (!store && bound.view != View::Read).then(|| cx.get(Slot::from(m.srsrc) + 3));
+    let views: &[bool] = match &bound.view {
+        View::Read => &[false],
+        View::Write => &[true],
+        View::WriteIfStoredAt(stores) => {
+            let mine = cx.console_slot(bound.k, slot);
+            let mut hit = None;
+            for &(k, offset) in stores {
+                let theirs = cx.i32(offset >> shift);
+                let theirs = cx.console_slot(k, theirs);
+                let same = cx.b.cmp(Pred::IEq, mine, theirs);
+                hit = Some(hit.map_or(same, |h| cx.b.bin(BinOp::Or, h, same)));
+            }
+            let (three, zero) = (cx.i32(3), cx.i32(0));
+            let add = cx.b.select(hit.expect("a store to compare with"), three, zero);
+            class = cx.b.bin(BinOp::Add, class, add);
+            &[false, true]
+        }
+    };
     let data: Vec<Value> = if store { (0..4).map(|c| cx.get(cx.vgpr(m.vdata + c))).collect() } else { Vec::new() };
     let active = cx.active();
 
@@ -155,15 +196,18 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         cx.b.cond_br(active, body, join);
         cx.b.at(body);
     }
-    let blocks = [cx.b.new_block(), cx.b.new_block(), cx.b.new_block()];
-    let cases = vec![1, 2].into_iter().map(|c| (cx.b.module.constant(Const::Int(cx.t.i32, c)), blocks[c as usize])).collect();
+    let kinds: Vec<(bool, u32)> = views.iter().flat_map(|&w| [F32, U32, I32].map(|ty| (w, ty))).collect();
+    let blocks: Vec<_> = kinds.iter().map(|_| cx.b.new_block()).collect();
+    let cases = (1..blocks.len()).map(|c| (cx.b.module.constant(Const::Int(cx.t.i32, c as i64)), blocks[c])).collect();
     cx.b.switch(class, blocks[0], cases);
     let mut results = Vec::new();
-    for (block, ty) in blocks.into_iter().zip([F32, U32, I32]) {
+    for (&block, &(written, ty)) in blocks.iter().zip(&kinds) {
         cx.b.at(block);
         let float = ty == F32;
         let (value_ty, suffix) = if float { (cx.t.f32, "f32") } else { (cx.t.i32, "i32") };
-        let view = cx.heap_view(index, kind, bound.written, ty | 4 << 8, false);
+        let index = if written { write.expect("a write view's index") } else { read };
+        let mip = if written { undef } else { mip };
+        let view = cx.heap_view(index, kind, written, ty | 4 << 8, false);
         if store {
             let values: Vec<Value> = data.iter().map(|&d| if float { cx.bitcast(d, value_ty) } else { d }).collect();
             let mask = cx.b.module.i8(0xF);
@@ -182,7 +226,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
                     if float { cx.bitcast(v, cx.t.i32) } else { v }
                 })
                 .collect();
-            let channels = match dst_sel {
+            let channels = match word3.filter(|_| written) {
                 Some(word3) => (0..4).map(|c| select(cx, word3, c, &channels, float)).collect(),
                 None => channels,
             };

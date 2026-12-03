@@ -3,7 +3,8 @@
 //! `acphal`, the console's audio hardware: the APU heap with its 32-bit APU addresses (`heap`),
 //! SHAPE's context arrays (`shape`), and the audio coprocessor that takes the title's commands
 //! and gives back messages on the console's audio clock (`acp`). Their ABI is in `abi`. XMA2, the
-//! codec SHAPE decodes, is in `xma`.
+//! codec SHAPE decodes, is in `xma`. The title's sound leaves through the Core's MMDevice API
+//! (`endpoint`) into the Core's mixer and output (`output`).
 //!
 //! What the Core doesn't do yet stops the title with its name, or, with a trap hook set
 //! (`kernel.traps = log`), is logged and fails with `E_NOTIMPL`.
@@ -11,6 +12,8 @@
 pub mod abi;
 pub mod acp;
 pub mod chad;
+#[cfg(windows)]
+pub mod endpoint;
 pub mod heap;
 pub mod output;
 pub mod shape;
@@ -52,7 +55,8 @@ pub fn exports() -> Vec<Export> {
     let export = |name, address: *const ()| Export { module: "acphal", name, address: address as u64 };
     let decoder = |name, address: *const ()| Export { module: "xapu", name, address: address as u64 };
     let dsp = |name, address: *const ()| Export { module: "chad", name, address: address as u64 };
-    vec![
+    #[allow(unused_mut)]
+    let mut all = vec![
         export("ApuCreateHeap", heap::create_heap as *const ()),
         export("ApuAlloc", heap::alloc as *const ()),
         export("ApuFree", heap::free as *const ()),
@@ -73,7 +77,10 @@ pub fn exports() -> Vec<Export> {
         dsp("XDspActivate", chad::activate as *const ()),
         dsp("XDspDeactivate", chad::deactivate as *const ()),
         dsp("XDspSubmitCommand", chad::submit as *const ()),
-    ]
+    ];
+    #[cfg(windows)]
+    all.push(Export { module: "api-ms-win-core-com", name: "CoCreateInstance", address: endpoint::co_create_instance as *const () as u64 });
+    all
 }
 
 /// What audio has done, for the overlay and the log; nothing until the title touches it.
@@ -129,6 +136,7 @@ mod tests {
         let module = |name: &str| match &name[..4] {
             "XApu" => "xapu",
             "XDsp" => "chad",
+            "CoCr" => "api-ms-win-core-com",
             _ => "acphal",
         };
         assert!(exports().iter().all(|e| e.module == module(e.name) && e.address != 0));

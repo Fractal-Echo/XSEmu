@@ -46,6 +46,7 @@ mod mirror;
 pub mod pacing;
 #[cfg(windows)]
 mod pageables;
+pub mod pages;
 #[cfg(windows)]
 mod pipeline;
 #[cfg(windows)]
