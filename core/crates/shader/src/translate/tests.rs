@@ -436,7 +436,7 @@ fn ps(code: Vec<u32>, wave: Wave, input_addr: u32) -> NativeProgram {
         lds_bytes: 0,
         layout: Vec::new(),
         used: Vec::new(),
-        io: StageIo::Ps { inputs: Vec::new(), input_addr, db_shader_control: 0, patches: Vec::new() },
+        io: StageIo::Ps { inputs: Vec::new(), input_addr, db_shader_control: 0, patches: Vec::new(), exports: Default::default() },
         code,
     }
 }
@@ -498,7 +498,10 @@ fn what_a_pixel_program_needs_and_isnt_in_is_refused_by_name() {
         Op::Exp,
         Fields::Exp(crate::isa::Exp { enable: 3, target: 0, compr: true, done: true, valid_mask: true, src: [0; 4] }),
     ));
-    assert_eq!(translate(&ps(assemble(vec![compr, end()]), Wave::W32, 0)).unwrap_err(), Refusal::Form(Op::Exp, "16-bit exports"));
+    assert_eq!(
+        translate(&ps(assemble(vec![compr, end()]), Wave::W32, 0)).unwrap_err(),
+        Refusal::Form(Op::Exp, "a 16-bit export to a target without a 16-bit export format")
+    );
 }
 
 /// `v_interp_p1`/`p2` and `v_interp_mov` of two attributes, one flat, into a colour export.
@@ -884,6 +887,86 @@ fn vertex_programs_translate_to_valid_dxil() {
     a.inst(Op::Exp, Fields::Exp(crate::isa::Exp { enable: 0x1, target: 33, compr: false, done: true, valid_mask: false, src: [1; 4] }));
     let two = vs(a.finish(), Wave::W32, &[(0, 0), (1, 0)], 0);
     assert_eq!(refused(&two), "exp with two parameters linked to one pixel input");
+}
+
+/// A vertex program the console's driver finalized: it fetches its own vertices through the vertex-buffer table in
+/// `s[0:1]` (slot 0's V#, copied and its high half masked as the driver does), adds the base vertex in `s2` and the start
+/// instance in `s3`, and reads a constant in `s4`. Each load from the table reads `b1`'s V#s, and the base vertex is 0.
+#[test]
+fn a_vertex_program_with_the_drivers_own_user_sgprs_translates_to_valid_dxil() {
+    use crate::container::native::{RootParam, RootType};
+    use Operand::*;
+    let mut a = crate::testing::Asm::new();
+    a.sop1("s_mov_b64", Sgpr(8), Sgpr(0));
+    a.sop2("s_bfe_u32", Sgpr(9), Sgpr(9), Literal(0x80000));
+    a.smem("s_load_dwordx4", 8, 8, 0, None);
+    a.smem("s_load_dwordx4", 12, 8, 16, None);
+    a.v("v_add_nc_u32", 0, &[Sgpr(2), Vgpr(0)]);
+    a.v("v_add_nc_u32", 3, &[Sgpr(3), Vgpr(3)]);
+    a.buffer("buffer_load_dwordx3", 4, 0, 8, Int(0), 0, true, false);
+    a.buffer("buffer_load_dwordx2", 7, 3, 12, Int(0), 16, true, false);
+    a.v("v_mov_b32", 9, &[Sgpr(4)]);
+    a.inst(
+        Op::Exp,
+        Fields::Exp(crate::isa::Exp { enable: 0xF, target: 12, compr: false, done: true, valid_mask: false, src: [4, 5, 6, 9] }),
+    );
+    a.inst(
+        Op::Exp,
+        Fields::Exp(crate::isa::Exp { enable: 0x3, target: 32, compr: false, done: false, valid_mask: false, src: [7, 8, 0, 0] }),
+    );
+    let param = |root, user_data, sgprs| RootParam { root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot: 0 };
+    for wave in [Wave::W32, Wave::W64] {
+        let mut native = vs(a.clone().finish(), wave, &[(0, 0)], 0);
+        native.layout = vec![
+            param(RootType::VertexBuffers, 0, 2),
+            param(RootType::BaseVertex, 2, 1),
+            param(RootType::StartInstance, 3, 1),
+            param(RootType::Constants, 4, 1),
+        ];
+        let t = translate(&native).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(t.user_sgprs, 5);
+        check(&format!("vertex-driver-sgprs-{wave:?}"), &t);
+    }
+}
+
+/// A vertex program that reads only the start instance among the driver's SGPRs, with no memory operations, still
+/// declares the `b1` it reads it from.
+#[test]
+fn a_vertex_program_reading_only_the_start_instance_declares_b1() {
+    use crate::container::native::{RootParam, RootType};
+    use Operand::*;
+    let mut a = crate::testing::Asm::new();
+    a.v("v_add_nc_u32", 3, &[Sgpr(0), Vgpr(3)]);
+    a.v("v_cvt_f32_u32", 4, &[Vgpr(3)]);
+    a.inst(
+        Op::Exp,
+        Fields::Exp(crate::isa::Exp { enable: 0xF, target: 12, compr: false, done: true, valid_mask: false, src: [4, 4, 4, 4] }),
+    );
+    let mut native = vs(a.finish(), Wave::W32, &[], 0);
+    native.layout =
+        vec![RootParam { root: RootType::StartInstance, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 }];
+    let t = translate(&native).unwrap_or_else(|e| panic!("{e}"));
+    check("vertex-start-instance", &t);
+    let psv = crate::container::Dxbc::parse(&t.container).unwrap().part(crate::container::FourCC(*b"PSV0")).unwrap().to_vec();
+    let word = |at: usize| u32::from_le_bytes(psv[at..at + 4].try_into().unwrap());
+    let at = 4 + word(0) as usize;
+    let binds: Vec<[u32; 3]> = (0..word(at) as usize).map(|k| at + 8 + 24 * k).map(|b| [word(b), word(b + 4), word(b + 8)]).collect();
+    assert!(binds.contains(&[2, crate::binding::SPACE, crate::binding::BINDINGS]), "b1 among {binds:?}");
+}
+
+/// Compressed exports to UINT16 and SINT16 targets are integer outputs, stored as integers.
+#[test]
+fn compressed_integer_exports_translate_to_valid_dxil() {
+    use crate::container::native::ExportFormat;
+    let compr = |target, src: [u8; 4], last| {
+        Item::I(inst(Op::Exp, Fields::Exp(crate::isa::Exp { enable: 0xF, target, compr: true, done: last, valid_mask: last, src })))
+    };
+    let mut p =
+        ps(assemble(vec![compr(0, [0, 1, 0, 0], false), compr(1, [1, 0, 0, 0], true), Item::I(sopp(Op::SEndpgm, 0))]), Wave::W32, 1 << 15);
+    let StageIo::Ps { exports, .. } = &mut p.io else { unreachable!() };
+    exports[..2].copy_from_slice(&[ExportFormat::Uint16, ExportFormat::Sint16]);
+    let t = translate(&p).unwrap_or_else(|e| panic!("{e}"));
+    check("compressed-integer-exports", &t);
 }
 
 /// A pixel input links to the vertex output of its semantic and index, wherever each signature puts it, and through

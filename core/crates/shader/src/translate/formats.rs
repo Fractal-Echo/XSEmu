@@ -236,7 +236,7 @@ impl Element {
 
 /// `num / den` as f32 bits, rounded to nearest even as the console's conversion is, for `num <= den < 2^16` (a UNORM or
 /// SNORM channel), in integers: a host's float division may be off by an ulp or two.
-fn ratio(cx: &mut Ctx<'_, '_>, num: Value, den: Value) -> Value {
+pub(super) fn ratio(cx: &mut Ctx<'_, '_>, num: Value, den: Value) -> Value {
     let (zero, one) = (cx.i32(0), cx.i32(1));
     let none = cx.b.cmp(Pred::IEq, den, zero);
     let den = cx.b.select(none, one, den);

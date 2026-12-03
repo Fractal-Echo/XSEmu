@@ -10,12 +10,16 @@
 //!
 //! What it exports: `exp mrt0`..`mrt7` and `exp mrtz` write per-lane export slots under EXEC, stored once at the end
 //! as `SV_Target<n>` and `SV_Depth`; the lanes outside EXEC at an export with the valid-mask bit are discarded.
-//! Colour exports are read in their unconverted 32-bit form (`ExportFormat::Abgr32`); the render target converts.
+//! Colour exports are read in their unconverted 32-bit form (`ExportFormat::Abgr32`); the render target converts. Code
+//! the console's driver already finalized for its targets' formats may export a target compressed (`compr`): two
+//! 16-bit components to a VGPR, red and green in the first, blue and alpha in the second, low half first, which are
+//! read in the target's 16-bit export format (`StageIo::Ps::exports`): FP16 as halves, UNORM16 and SNORM16 as
+//! normalized, UINT16 and SINT16 as integers.
 
 use super::{Ctx, EXEC, Layout, Refusal, Result, Slot};
-use crate::container::native::PsInput;
+use crate::container::native::{ExportFormat, PsInput};
 use crate::dxil::entry::{Element, UNALLOCATED, component, interp, semantic};
-use crate::dxil::{Attr, BinOp, CastOp, Value};
+use crate::dxil::{Attr, BinOp, CastOp, Pred, Value};
 use crate::ir::Program;
 use crate::isa::{Exp, Fields, Op};
 
@@ -53,6 +57,8 @@ pub(super) struct Pixel {
     pub outputs: Vec<Element>,
     /// The components each export target is written in, targets 0-7 and depth.
     written: [u8; 9],
+    /// Each colour target's export format.
+    exports: [ExportFormat; 8],
     /// For each enabled `SPI_PS_INPUT_ADDR` input, its first VGPR.
     vgprs: Vec<(usize, u8)>,
     /// The input signature's elements: `SV_Position`, and the perspective and linear barycentrics.
@@ -64,8 +70,8 @@ pub(super) struct Pixel {
 
 impl Pixel {
     /// With `dumping`, the test dump's pixel position is read too.
-    pub fn new(program: &Program, inputs: &[PsInput], input_addr: u32, dumping: bool) -> Result<Pixel> {
-        let mut p = Pixel::default();
+    pub fn new(program: &Program, inputs: &[PsInput], input_addr: u32, exports: &[ExportFormat; 8], dumping: bool) -> Result<Pixel> {
+        let mut p = Pixel { exports: *exports, ..Pixel::default() };
         let mut read: Vec<(u8, u8)> = Vec::new();
         for inst in program.blocks.iter().flat_map(|b| &b.insts) {
             if let Fields::Vintrp { attr, chan, .. } = inst.fields {
@@ -76,8 +82,8 @@ impl Pixel {
                 continue;
             }
             let Fields::Exp(e) = &inst.fields else { continue };
-            if e.compr {
-                return Err(Refusal::Form(Op::Exp, "16-bit exports"));
+            if e.compr && e.target != NULL && !exports.get(usize::from(e.target)).is_some_and(|&f| is_16(f)) {
+                return Err(Refusal::Form(Op::Exp, "a 16-bit export to a target without a 16-bit export format"));
             }
             match e.target {
                 0..=7 => p.written[usize::from(e.target)] |= e.enable,
@@ -144,7 +150,12 @@ impl Pixel {
             let w = p.written[usize::from(target)];
             if w != 0 {
                 let cols = 8 - w.leading_zeros() as u8;
-                let mut e = element("SV_Target", semantic::TARGET, component::F32, interp::UNDEFINED, target.into(), cols);
+                let kind = match exports[usize::from(target)] {
+                    ExportFormat::Uint16 => component::U32,
+                    ExportFormat::Sint16 => component::I32,
+                    _ => component::F32,
+                };
+                let mut e = element("SV_Target", semantic::TARGET, kind, interp::UNDEFINED, target.into(), cols);
                 e.indices = vec![target.into()];
                 e.usage = (1 << cols) - 1;
                 p.outputs.push(e);
@@ -318,7 +329,15 @@ impl Ctx<'_, '_> {
                     continue;
                 }
                 let slot = EXPORTS + 4 * Slot::from(e.target) + Slot::from(c);
-                let v = self.get(self.vgpr(e.src[usize::from(c)]));
+                let v = if e.compr {
+                    let format = self.pixel.as_ref().map_or(ExportFormat::Abgr32, |p| p.exports[usize::from(e.target)]);
+                    let pair = self.get(self.vgpr(e.src[usize::from(c / 2)]));
+                    let shift = self.i32(16 * i64::from(c % 2));
+                    let half = self.b.bin(BinOp::LShr, pair, shift);
+                    unpack_16(self, half, format)
+                } else {
+                    self.get(self.vgpr(e.src[usize::from(c)]))
+                };
                 let old = self.get(slot);
                 let v = self.b.select(active, v, old);
                 self.set(slot, v);
@@ -341,21 +360,54 @@ impl Ctx<'_, '_> {
         if p.outputs.is_empty() {
             return;
         }
-        let store = self.b.module.declare(
-            "dx.op.storeOutput.f32",
-            self.t.void,
-            &[self.t.i32, self.t.i32, self.t.i32, self.t.i8, self.t.f32],
-            super::NU,
-        );
         for (id, e) in p.outputs.iter().enumerate() {
             let target = if e.semantic == semantic::DEPTH { MRTZ } else { e.indices[0] as u8 };
+            let integer = matches!(e.component, component::U32 | component::I32);
+            let (name, ty) = if integer { ("dx.op.storeOutput.i32", self.t.i32) } else { ("dx.op.storeOutput.f32", self.t.f32) };
+            let params = [self.t.i32, self.t.i32, self.t.i32, self.t.i8, ty];
+            let store = self.b.module.declare(name, self.t.void, &params, super::NU);
             for c in 0..e.cols {
                 let v = self.get(EXPORTS + 4 * Slot::from(target) + Slot::from(c));
-                let v = self.bitcast(v, self.t.f32);
+                let v = if integer { v } else { self.bitcast(v, self.t.f32) };
                 let args = vec![self.i32(5), self.i32(id as i64), self.i32(0), self.b.module.i8(c.into()), v];
                 self.b.call(store, args);
             }
         }
+    }
+}
+
+fn is_16(f: ExportFormat) -> bool {
+    matches!(f, ExportFormat::Fp16 | ExportFormat::Unorm16 | ExportFormat::Snorm16 | ExportFormat::Uint16 | ExportFormat::Sint16)
+}
+
+/// A compressed export's component, the low 16 bits of `half`, in `format` as i32 bits: f32 bits for FP16 and the
+/// normalized formats, the integer for UINT16 and SINT16.
+fn unpack_16(cx: &mut Ctx<'_, '_>, half: Value, format: ExportFormat) -> Value {
+    let mask = cx.i32(0xFFFF);
+    let u = cx.b.bin(BinOp::And, half, mask);
+    let k16 = cx.i32(16);
+    let up = cx.b.bin(BinOp::Shl, half, k16);
+    let s = cx.b.bin(BinOp::AShr, up, k16);
+    match format {
+        ExportFormat::Fp16 => {
+            let f = cx.op_call("dx.op.legacyF16ToF32", 131, cx.t.f32, &[cx.t.i32], super::RN, &[u]);
+            cx.bitcast(f, cx.t.i32)
+        }
+        ExportFormat::Unorm16 => super::formats::ratio(cx, u, mask),
+        ExportFormat::Snorm16 => {
+            let (zero, max) = (cx.i32(0), cx.i32(0x7FFF));
+            let negative = cx.b.cmp(Pred::ISlt, s, zero);
+            let minus = cx.b.bin(BinOp::Sub, zero, s);
+            let magnitude = cx.b.select(negative, minus, s);
+            let over = cx.b.cmp(Pred::IUgt, magnitude, max);
+            let magnitude = cx.b.select(over, max, magnitude);
+            let r = super::formats::ratio(cx, magnitude, max);
+            let sign = cx.i32(i64::from(i32::MIN));
+            let signed = cx.b.bin(BinOp::Or, r, sign);
+            cx.b.select(negative, signed, r)
+        }
+        ExportFormat::Sint16 => s,
+        _ => u,
     }
 }
 

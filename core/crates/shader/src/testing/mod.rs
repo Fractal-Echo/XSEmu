@@ -18,8 +18,9 @@ use crate::isa::{Fields, Inst, Op, Operand, Valu, ValuEnc};
 use crate::translate::{Layout, Refusals, Translated, layout, translate_dumping};
 
 /// A compute program and its dispatch: `groups` groups along x of `threads` threads, `user_data` in the user SGPRs, the
-/// group's x id in the SGPR after them, the thread's index in `v0`. A pixel program ([`Case::pixel`]) instead draws a
-/// row of `threads` pixels (one group) behind [`draw::cover`], and the SGPR after the user data reads 0.
+/// group's x id in the SGPR after them and the thread-group info (TG_SIZE) in the next, the thread's index in `v0`. A
+/// pixel program ([`Case::pixel`]) instead draws a row of `threads` pixels (one group) behind [`draw::cover`], and the
+/// SGPR after the user data reads 0.
 #[derive(Clone, Debug)]
 pub struct Case {
     pub name: String,
@@ -105,6 +106,8 @@ pub struct Pixels {
     pub input_addr: u32,
     pub attributes: Vec<[[f32; 4]; 3]>,
     pub seeded: Vec<u8>,
+    /// The format each colour target's export is written for ([`crate::container::native::StageIo::Ps`]'s `exports`).
+    pub exports: [crate::container::native::ExportFormat; 8],
     /// Drawn as a rectangle: the triangle [`draw::RECT`], which covers half the row, through
     /// [`crate::translate::rect_gs`], which adds the fourth corner and so the other half.
     pub rect: bool,
@@ -135,7 +138,7 @@ impl Case {
                         row2: 0,
                     })
                     .collect();
-                let io = StageIo::Ps { inputs, input_addr: px.input_addr, db_shader_control: 0, patches: Vec::new() };
+                let io = StageIo::Ps { inputs, input_addr: px.input_addr, db_shader_control: 0, patches: Vec::new(), exports: px.exports };
                 let user =
                     RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: users, base_register: 0, user_data: 0, slot: 0 };
                 (io, vec![user])
@@ -143,7 +146,7 @@ impl Case {
             None => {
                 let table = RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 };
                 let layout = if self.images.is_empty() { Vec::new() } else { vec![table] };
-                (StageIo::Cs(ComputeIo { rsrc2: users << 1 | 1 << 7, threads: [self.threads, 1, 1] }), layout)
+                (StageIo::Cs(ComputeIo { rsrc2: users << 1 | 1 << 7 | 1 << 10, threads: [self.threads, 1, 1] }), layout)
             }
         };
         NativeProgram {
@@ -681,6 +684,9 @@ pub fn container(native: &NativeProgram) -> Vec<u8> {
                 RootType::StaticSampler => 4,
                 RootType::ResourceHeap => 5,
                 RootType::SamplerHeap => 6,
+                RootType::VertexBuffers | RootType::BaseVertex | RootType::StartInstance => {
+                    panic!("the driver's SGPRs have no container form")
+                }
                 RootType::Other(n) => n,
             };
             let mut e = [0u8; 20];
@@ -709,6 +715,7 @@ pub fn suite() -> Vec<Case> {
     out.extend(shift64_cases());
     out.extend(permlane_cases());
     out.extend(exports());
+    out.extend(compressed_exports());
     for seed in 0..24u64 {
         let pick = |sizes: &[u32]| sizes[seed as usize % sizes.len()];
         out.push(generate::lane_local(seed, Wave::W32, pick(&[64, 40])));
@@ -789,6 +796,7 @@ fn memory_cases() -> Vec<Case> {
             images: Vec::new(),
         })
         .chain([mask_offsets()])
+        .chain(group_info_cases())
         .chain(vector_load_cases())
         .chain(store_cases())
         .chain(sub_dword_cases())
@@ -2099,6 +2107,51 @@ fn exports() -> Vec<Case> {
         .collect()
 }
 
+/// Compressed (16-bit) exports of code finalized for its targets' formats, in both waves: FP16 to `mrt0` (infinities
+/// and NaNs included), UNORM16 to three components of `mrt1`, SNORM16 to `mrt2` (-32768 clamped to -1).
+fn compressed_exports() -> Vec<Case> {
+    use crate::container::native::ExportFormat::{Abgr32, Fp16, Snorm16, Unorm16};
+    use Operand::*;
+    let exp = |a: &mut Asm, target, enable, src: [u8; 2], last| {
+        let e = crate::isa::Exp { enable, target, compr: true, done: last, valid_mask: last, src: [src[0], src[1], 0, 0] };
+        a.inst(op("exp"), Fields::Exp(e));
+    };
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let mut a = Asm::new();
+            a.v("v_add_nc_u32", 10, &[Literal(0x3C00_BC00), Vgpr(0)]);
+            a.v("v_lshlrev_b32", 1, &[Int(16), Vgpr(0)]);
+            a.v("v_add_nc_u32", 11, &[Literal(0x7BFF_0001), Vgpr(1)]);
+            a.v("v_mul_u32_u24", 2, &[Literal(0x0101), Vgpr(0)]);
+            a.v("v_lshlrev_b32", 3, &[Int(16), Vgpr(2)]);
+            a.v("v_or_b32", 12, &[Vgpr(2), Vgpr(3)]);
+            a.v("v_add_nc_u32", 13, &[Literal(0xFFFF_0000), Vgpr(0)]);
+            a.v("v_xor_b32", 14, &[Literal(0x8000_7FFF), Vgpr(0)]);
+            a.v("v_add_nc_u32", 15, &[Literal(0xFFFF_8001), Vgpr(0)]);
+            exp(&mut a, 0, 0xF, [10, 11], false);
+            exp(&mut a, 1, 0b1011, [12, 13], false);
+            exp(&mut a, 2, 0xF, [14, 15], true);
+            let dump: Vec<Operand> = (10..16).map(Vgpr).collect();
+            let mut exports = [Abgr32; 8];
+            exports[..3].copy_from_slice(&[Fp16, Unorm16, Snorm16]);
+            Case {
+                pixel: Some(Pixels { input_addr: 1 << 15, exports, ..Default::default() }),
+                name: format!("compressed-exports-{}", if wave == Wave::W64 { 64 } else { 32 }),
+                code: a.finish(),
+                wave,
+                threads: crate::translate::PIXEL_DUMP_WIDTH,
+                groups: 1,
+                user_data: Vec::new(),
+                floats: vec![false; dump.len()],
+                dump,
+                memory: Vec::new(),
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
 /// Scalar loads offset by lane masks a compare wrote: the whole 64-lane mask is data, so the wave runs in pairs.
 /// Interpolation in both waves: two attributes through `v_interp_p1`/`p2` on the perspective and the linear
 /// barycentrics and `v_interp_mov` of `P0`, `P10` and `P20`, after an `s_wqm` that isn't compared (which pixels share a
@@ -2151,6 +2204,34 @@ fn interpolation() -> Vec<Case> {
                 memory: Vec::new(),
                 images: Vec::new(),
             }
+        })
+        .collect()
+}
+
+/// The thread-group info SGPR (`s1`, after the group id) in every wave of groups with a whole and a partial last wave,
+/// and in a 64-lane program that reads across its halves (so runs in pairs).
+fn group_info_cases() -> Vec<Case> {
+    let mut a = Asm::new();
+    a.v("v_mov_b32", 1, &[Operand::Sgpr(1)]);
+    a.v("v_mov_b32", 2, &[Operand::Sgpr(0)]);
+    let mut whole = a.clone();
+    whole.v("v_readfirstlane_b32", 20, &[Operand::Vgpr(0)]);
+    whole.v("v_mov_b32", 3, &[Operand::Sgpr(20)]);
+    let (code, whole) = (a.finish(), whole.finish());
+    [(Wave::W32, 256, false), (Wave::W32, 100, false), (Wave::W64, 256, false), (Wave::W64, 100, false), (Wave::W64, 100, true)]
+        .into_iter()
+        .map(|(wave, threads, pairs)| Case {
+            pixel: None,
+            name: format!("group-info-{}-{threads}{}", if wave == Wave::W64 { 64 } else { 32 }, if pairs { "-whole-wave" } else { "" }),
+            code: if pairs { whole.clone() } else { code.clone() },
+            wave,
+            threads,
+            groups: 2,
+            user_data: Vec::new(),
+            floats: vec![false; 3],
+            dump: vec![Operand::Vgpr(1), Operand::Vgpr(2), Operand::Vgpr(if pairs { 3 } else { 1 })],
+            memory: Vec::new(),
+            images: Vec::new(),
         })
         .collect()
 }

@@ -45,7 +45,7 @@ pub use rect::rect_gs;
 
 use std::collections::HashMap;
 
-use crate::container::native::ExportFormat;
+use crate::container::native::{ExportFormat, RootType};
 use crate::container::{HwStage, NativeProgram, StageIo, Wave};
 use crate::dxil::entry::shape;
 use crate::dxil::{Attr, BinOp, BlockId, Builder, CastOp, Class, Const, Entry, Kind, Module, Pred, Resource, Type, TypeId, Value};
@@ -224,8 +224,8 @@ fn translate_with(
             let layout = if pairs && native.wave == Wave::W64 { Layout::Pairs } else { layout(&program) };
             (layout, None, None, io.user_sgprs())
         }
-        StageIo::Ps { inputs, input_addr, .. } => {
-            (graphics_layout, Some(pixel::Pixel::new(&program, inputs, *input_addr, !dump.is_empty())?), None, graphics_users)
+        StageIo::Ps { inputs, input_addr, exports, .. } => {
+            (graphics_layout, Some(pixel::Pixel::new(&program, inputs, *input_addr, exports, !dump.is_empty())?), None, graphics_users)
         }
         StageIo::Vs { inputs, outputs } if native.stage == HwStage::Vs => {
             let own = vertex::own_rows(outputs);
@@ -271,6 +271,12 @@ fn translate_with(
         cx.dump = dump.to_vec();
         cx.images = images;
         cx.reads_code_address = code_address;
+        cx.driver_sgprs = native
+            .layout
+            .iter()
+            .filter(|p| matches!(p.root, RootType::VertexBuffers | RootType::BaseVertex | RootType::StartInstance))
+            .map(|p| (native.stage.user_sgpr(p.user_data), p.root))
+            .collect();
         cx.lds_bytes = native.lds_bytes;
         cx.refused = refused;
         match (&native.io, &pixel) {
@@ -336,7 +342,7 @@ fn translate_with(
         cb.size = user_data_bytes(user_sgprs, code_address);
         entry.resources.push(cb);
     }
-    if memory::uses_memory(&program) {
+    if memory::uses_memory(&program) || native.layout.iter().any(|p| p.root == RootType::StartInstance) {
         let mut cb = Resource::new(Class::Cbv, shape::CBUFFER, crate::binding::SPACE, crate::binding::BINDINGS, 1);
         cb.size = crate::binding::Bindings::DWORDS * 4;
         entry.resources.push(cb);
@@ -506,6 +512,8 @@ pub(crate) struct Ctx<'m, 'p> {
     user_data: Option<Value>,
     /// Whether the program reads its code's address, and the address (i64) once the prologue has read it.
     reads_code_address: bool,
+    /// The driver's own user SGPRs ([`RootType::VertexBuffers`] and the rest): the first SGPR of each and its kind.
+    driver_sgprs: Vec<(u8, RootType)>,
     /// The float mode bits written so far, in program order ([`hwreg`]).
     pub mode: hwreg::Mode,
     code_address: Option<Value>,
@@ -573,6 +581,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             lane_bit: undef,
             user_data: None,
             reads_code_address: false,
+            driver_sgprs: Vec::new(),
             mode: hwreg::Mode::default(),
             code_address: None,
             next: 0,
@@ -651,8 +660,24 @@ impl<'m, 'p> Ctx<'m, 'p> {
         }
         self.common_prologue(io.user_sgprs());
         let (groups, info) = io.system_sgprs();
-        if info.is_some() {
-            return Err(Refusal::Form(Op::SNop, "the thread-group info SGPR"));
+        if let Some(s) = info {
+            // GFX10.3's TG_SIZE: the group's wave count in bits 0-5, the wave's ordered id (its index, with ordered
+            // append off) in bits 6-11 and its index in bits 20-24. Host thread t is in console wave t / 64 in
+            // halves, else in console wave t / 32 (in pairs, host wave w holds console wave w).
+            let (per_wave, lanes) = match self.layout {
+                Layout::Halves => (64, 64),
+                Layout::Pairs => (32, 64),
+                _ => (32, 32),
+            };
+            let k = self.i32(per_wave);
+            let wave = self.b.bin(BinOp::UDiv, flat, k);
+            let (six, twenty) = (self.i32(6), self.i32(20));
+            let ordered = self.b.bin(BinOp::Shl, wave, six);
+            let index = self.b.bin(BinOp::Shl, wave, twenty);
+            let ids = self.b.bin(BinOp::Or, ordered, index);
+            let waves = self.i32(i64::from((x * y * z).div_ceil(lanes)));
+            let value = self.b.bin(BinOp::Or, ids, waves);
+            self.set(Slot::from(s), value);
         }
         for (axis, sgpr) in groups.iter().enumerate() {
             if let Some(s) = sgpr {
@@ -688,6 +713,25 @@ impl<'m, 'p> Ctx<'m, 'p> {
         }
         if memory::uses_memory(self.program) {
             self.memory_prologue();
+        }
+        for (sgpr, root) in self.driver_sgprs.clone() {
+            let zero = self.i32(0);
+            match root {
+                RootType::VertexBuffers => {
+                    self.set(Slot::from(sgpr), zero);
+                    self.set(Slot::from(sgpr) + 1, zero);
+                }
+                RootType::StartInstance => {
+                    let b1 = self.cbuffer_handle(crate::binding::BINDINGS, crate::binding::Bindings::DWORDS * 4);
+                    let dword = crate::binding::Bindings::START_INSTANCE_DWORD;
+                    let row = self.i32((dword / 4).into());
+                    let ret = self.b.module.ty(Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![self.t.i32; 4]));
+                    let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[b1, row]);
+                    let v = self.b.extract_value(row, dword % 4);
+                    self.set(Slot::from(sgpr), v);
+                }
+                _ => self.set(Slot::from(sgpr), zero),
+            }
         }
     }
 
