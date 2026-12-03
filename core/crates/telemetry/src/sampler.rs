@@ -27,6 +27,10 @@ pub struct ProcessMemory {
     pub working_set: u64,
     /// Pagefile-backed sections the process holds ([`crate::ledger::section_bytes`]).
     pub sections: u64,
+    /// Private bytes in allocations outside the Core's ranges ([`crate::ranges`]).
+    pub outside: u64,
+    /// The committed bytes of the process heaps among them.
+    pub heaps: u64,
 }
 
 impl ProcessMemory {
@@ -293,8 +297,13 @@ fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits) -> Snapshot {
             }
         }
     }
-    owners.sort_by_key(|r| std::cmp::Reverse(r.bytes));
     let process = ProcessMemory { sections: crate::ledger::section_bytes(), ..raw.process };
+    let host = [
+        (Owner::HostHeaps, process.heaps.saturating_sub(crate::alloc::heap_bytes())),
+        (Owner::HostDriver, process.outside.saturating_sub(process.heaps)),
+    ];
+    owners.extend(host.into_iter().filter(|(_, b)| *b > 0).map(|(owner, b)| OwnerRow { owner, domain: Domain::Ram, bytes: b as i64 }));
+    owners.sort_by_key(|r| std::cmp::Reverse(r.bytes));
     let named = |domain| owners.iter().filter(|r| r.domain == domain).map(|r| r.bytes).sum::<i64>();
     let unattributed_ram = process.committed() as i64 - named(Domain::Ram);
     let unattributed_vram = gpu_memory.map_or(0, |m| m.local_usage as i64 - named(Domain::Vram));
@@ -363,7 +372,7 @@ mod tests {
     fn the_memory_lines_name_each_owner_biggest_first_and_the_unnamed_rest() {
         const MB: i64 = 1024 * 1024;
         let s = Snapshot {
-            process: ProcessMemory { private_bytes: 600 * MB as u64, working_set: 0, sections: 400 * MB as u64 },
+            process: ProcessMemory { private_bytes: 600 * MB as u64, sections: 400 * MB as u64, ..Default::default() },
             gpu_memory: Some(GpuMemory {
                 local_usage: 400 * MB as u64,
                 local_budget: 8000 * MB as u64,

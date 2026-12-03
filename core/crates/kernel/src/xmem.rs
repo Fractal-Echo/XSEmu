@@ -34,6 +34,7 @@ use xsemu_memory::tracking::Class;
 use xsemu_memory::watch;
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::ledger::LEDGER;
+use xsemu_telemetry::ranges::{Span, span};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 use crate::Export;
@@ -99,6 +100,7 @@ struct Reservation {
     /// What its committed pages are charged; `None` for an internal heap, whose blocks are
     /// charged one by one.
     committed: Option<Charge>,
+    _span: Span,
 }
 
 static RESERVATIONS: Mutex<BTreeMap<u64, Reservation>> = Mutex::new(BTreeMap::new());
@@ -321,7 +323,15 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
         placeholders().remove(&start);
     }
     let owner = if split.gpu || flags.graphics { Owner::TitleGraphics } else { Owner::TitleHeap };
-    let reservation = Reservation { len, flags, pages, protect, class: split.class, committed: Some(charge(owner, Domain::Ram, 0)) };
+    let reservation = Reservation {
+        len,
+        flags,
+        pages,
+        protect,
+        class: split.class,
+        committed: Some(charge(owner, Domain::Ram, 0)),
+        _span: span(at, len),
+    };
     reservations().insert(at, reservation);
     recount(at);
     at
@@ -521,7 +531,8 @@ fn pool(a: &Attributes) -> Option<HANDLE> {
         let (protect, flags) = (a.memory_type.protect(), a.xmem_flags());
         let (Some(flags), Some(split)) = (XFlags::parse(flags), ConsoleProtect::parse(protect)) else { return base as usize };
         let pages = a.pages();
-        let pooled = Reservation { len: extent(base), flags, pages, protect, class: split.class, committed: None };
+        let pooled =
+            Reservation { len: extent(base), flags, pages, protect, class: split.class, committed: None, _span: span(base, extent(base)) };
         reservations().insert(base, pooled);
         base as usize
     });
@@ -556,7 +567,7 @@ fn heap_alloc(heap: HANDLE, size: u64, align: u64, owner: Owner) -> *mut c_void 
         return fail(ERROR_NOT_ENOUGH_MEMORY, std::ptr::null_mut());
     }
     // SAFETY: `raw` is a live block of this heap.
-    LEDGER.add(owner, Domain::Ram, unsafe { HeapSize(heap, HEAP_FLAGS(0), raw) } as i64);
+    charge_block(heap, owner, unsafe { HeapSize(heap, HEAP_FLAGS(0), raw) } as i64);
     if extra == 0 {
         return raw;
     }
@@ -566,12 +577,22 @@ fn heap_alloc(heap: HANDLE, size: u64, align: u64, owner: Owner) -> *mut c_void 
     block as *mut c_void
 }
 
+/// Charges a block's bytes; a block of the process heap is also the Core's in that heap, which the
+/// books leave out of `host.heaps`.
+fn charge_block(heap: HANDLE, owner: Owner, bytes: i64) {
+    LEDGER.add(owner, Domain::Ram, bytes);
+    // SAFETY: a plain query.
+    if unsafe { GetProcessHeap() }.is_ok_and(|process| process == heap) {
+        xsemu_telemetry::alloc::add_heap_bytes(bytes);
+    }
+}
+
 fn heap_free(heap: HANDLE, block: *mut c_void, align: u64, owner: Owner) {
     // SAFETY: `block` came from `heap_alloc` with the same alignment, so the heap's own pointer
     // is the block itself or just before it.
     unsafe {
         let raw = if align > 16 { ((block as u64 - 8) as *const u64).read_unaligned() as *mut c_void } else { block };
-        LEDGER.add(owner, Domain::Ram, -(HeapSize(heap, HEAP_FLAGS(0), raw) as i64));
+        charge_block(heap, owner, -(HeapSize(heap, HEAP_FLAGS(0), raw) as i64));
         let _ = HeapFree(heap, HEAP_FLAGS(0), Some(raw));
     }
 }
