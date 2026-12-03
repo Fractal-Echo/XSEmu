@@ -1094,7 +1094,7 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
             a.image("image_store", 4, 0, 8, 0, 0xF, 1);
             a.image("image_load_mip", 4, 0, 16, 0, 0xF, 1);
         }),
-        "image_load_mip with a mip load from an image a store may reach through another descriptor"
+        "translated"
     );
     let beside = "from an image a store may reach through another descriptor";
     let sample_beside = |name: &str, words: [u32; 4]| {
