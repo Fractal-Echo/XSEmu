@@ -286,7 +286,7 @@ fn store_vertex(b: &mut Builder<'_>, element: u32, rows: &[&[Value]], tid: Value
     for (row, values) in rows.iter().enumerate() {
         let row = b.module.i32(row as i64);
         for (col, &v) in values.iter().enumerate() {
-            mesh::store_vertex_output(b, element, row, col as u8, v, tid);
+            mesh::store_vertex_output(b, element, row, col as u8, v, tid).unwrap();
         }
     }
 }
@@ -333,7 +333,7 @@ pub(super) fn mesh_triangles() -> Vec<u8> {
             let one = b.module.i32(1);
             let odd = b.bin(BinOp::And, tid, one);
             let row = b.module.i32(0);
-            mesh::store_primitive_output(b, 0, row, 0, odd, tid);
+            mesh::store_primitive_output(b, 0, row, 0, odd, tid).unwrap();
         });
     })
 }
@@ -417,7 +417,7 @@ pub(super) fn mesh_primitives() -> Vec<u8> {
             [(0, vec![f1, f, f0, f1]), (1, vec![layer]), (2, vec![viewport]), (3, vec![tid]), (4, vec![read, tid, zero, one])]
         {
             for (col, v) in values.into_iter().enumerate() {
-                mesh::store_primitive_output(b, element, zero, col as u8, v, tid);
+                mesh::store_primitive_output(b, element, zero, col as u8, v, tid).unwrap();
             }
         }
     })
@@ -504,6 +504,24 @@ fn narrow_outputs_record_the_components_never_written() {
          53565f546172676574000000"
             .replace(' ', "")
     );
+}
+
+#[test]
+fn mesh_limits_are_the_validators() {
+    let mut e = Entry::new(Kind::Mesh, 5);
+    e.threads = [128, 1, 1];
+    e.mesh = MeshInfo { max_vertices: 256, max_primitives: 0, topology: Topology::Triangle, payload_bytes: 0 };
+    e.outputs = (0..8).map(|r| mesh::attribute("TEXCOORD", r, r, interp::LINEAR)).collect();
+    assert_eq!(mesh::limits(&e, 0), Ok(()));
+    assert_eq!(mesh::limits(&e, 28 * 1024 + 1), Err("a mesh shader with more than 28 KiB of group-shared memory"));
+    e.outputs.push(mesh::attribute("TEXCOORD", 8, 8, interp::LINEAR));
+    assert_eq!(mesh::limits(&e, 0), Err("mesh outputs of more than 32 KiB"));
+    e.mesh.max_vertices = 32;
+    e.primitive_outputs = (0..24).map(|r| mesh::primitive_attribute("P", r, r, component::U32)).collect();
+    assert_eq!(mesh::limits(&e, 0), Err("mesh outputs of more than 32 signature rows"));
+    e.primitive_outputs.clear();
+    e.threads = [129, 1, 1];
+    assert_eq!(mesh::limits(&e, 0), Err("a mesh group of more than 128 threads"));
 }
 
 #[test]
