@@ -25,7 +25,15 @@
 //! element's bytes are read raw and unpacked in the shader (`formats.rs`), its range checked all or nothing for the
 //! element's bytes, its channels picked by the V#'s DST_SEL. An element only needs its components' alignment (a 16_16
 //! record may start 2 bytes into a dword), so its bytes are shifted out of the dwords around them; four dwords hold
-//! every element at its alignment, the 16-byte ones being dword-aligned.
+//! every element at its alignment, the 16-byte ones being dword-aligned. The D16 forms give 16 bits a channel, two to a
+//! VGPR from the low half on (a float format's value narrowed to the nearest even half, an integer one's low 16 bits),
+//! the other half of a VGPR they write only part of kept, and `d16_hi_x` the one channel in the high half.
+//!
+//! Typed stores (`buffer_store_format_*`, `tbuffer_store_format_*`, their D16 forms) take DST_SEL from the V# as the
+//! loads do, data channel `k` going to the element's channel entry `k` selects so a load through the same V# reads it
+//! back, and the channels none reaches written as 0; they pack the channels into the element's format (`formats.rs`)
+//! and write its bytes where the element is in range, all or nothing. A dword the element fills is stored whole; one it
+//! covers part of changes only its bytes, with an atomic AND and an atomic OR, as the byte and short stores do.
 //!
 //! Vector stores and 32-bit atomics (`buffer_store_dword*`, `global_store_dword*`, `buffer_atomic_*`, `global_atomic_*`
 //! with add, sub, the mins and maxes, and, or, xor, swap and cmpswap) address memory as the loads do and go through the
@@ -90,8 +98,12 @@ enum Access {
     Store(u32),
     /// A 32-bit atomic.
     Atomic(Atomic),
-    /// Loads that many channels of a typed element, unpacked from its format.
-    Format(u32),
+    /// Loads that many channels of a typed element, unpacked from its format: 32 bits each, or with D16 16 bits each,
+    /// two to a VGPR, from its low half on or (D16_HI) into its high half.
+    Format(u32, Place),
+    /// Stores that many channels as a typed element, packed into its format: 32 bits each, or with D16 16 bits each, two
+    /// to a VGPR, from its low half on or (D16_HI) from its high half.
+    StoreFormat(u32, Place),
     /// Loads a byte or a short (`bytes`), zero- or sign-extended into the VGPR or into the half of it `place` names.
     Part { bytes: u32, signed: bool, place: Place },
     /// Stores the low byte or short (`bytes`) of the VGPR, or of its high half.
@@ -99,12 +111,20 @@ enum Access {
 }
 
 /// Where a byte or short load puts its value: the whole VGPR, or its low or high half (D16, D16_HI) with the other half
-/// kept.
+/// kept. For typed loads and stores, where their channels are: a VGPR each, or 16 bits each from the low half of the
+/// first VGPR on, or the one channel in the high half.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Place {
     Whole,
     Low,
     High,
+}
+
+impl Place {
+    /// The VGPRs `n` channels take.
+    fn vgprs(self, n: u32) -> u32 {
+        if self == Place::Whole { n } else { n.div_ceil(2) }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,8 +146,9 @@ impl Access {
     /// The VGPRs its data takes.
     fn data(self) -> u32 {
         match self {
-            Access::Load(_) | Access::Format(_) | Access::Part { .. } => 0,
+            Access::Load(_) | Access::Format(..) | Access::Part { .. } => 0,
             Access::Store(n) => n,
+            Access::StoreFormat(n, place) => place.vgprs(n),
             Access::StorePart { .. } => 1,
             Access::Atomic(Atomic::CmpSwap) => 2,
             Access::Atomic(_) => 1,
@@ -137,9 +158,10 @@ impl Access {
     /// The VGPRs its results take: an atomic returns one dword, and only with GLC.
     fn results(self, glc: bool) -> u32 {
         match self {
-            Access::Load(n) | Access::Format(n) => n,
+            Access::Load(n) => n,
+            Access::Format(n, place) => place.vgprs(n),
             Access::Part { .. } => 1,
-            Access::Store(_) | Access::StorePart { .. } => 0,
+            Access::Store(_) | Access::StorePart { .. } | Access::StoreFormat(..) => 0,
             Access::Atomic(_) => u32::from(glc),
         }
     }
@@ -156,9 +178,17 @@ fn access(op: Op) -> Option<Access> {
             return count(rest).map(Access::Load);
         }
     }
-    if let Some(rest) = name.strip_prefix("buffer_load_format_").or_else(|| name.strip_prefix("tbuffer_load_format_")) {
-        let n = ["x", "xy", "xyz", "xyzw"].iter().position(|&c| c == rest)?;
-        return Some(Access::Format(n as u32 + 1));
+    let unit = name.strip_prefix("buffer_").or_else(|| name.strip_prefix("tbuffer_"));
+    for (prefix, typed) in [("load_format_", Access::Format as fn(u32, Place) -> Access), ("store_format_", Access::StoreFormat)] {
+        if let Some(rest) = unit.and_then(|u| u.strip_prefix(prefix)) {
+            let (place, rest) = match (rest.strip_prefix("d16_hi_"), rest.strip_prefix("d16_")) {
+                (Some(rest), _) => (Place::High, rest),
+                (None, Some(rest)) => (Place::Low, rest),
+                (None, None) => (Place::Whole, rest),
+            };
+            let n = ["x", "xy", "xyz", "xyzw"].iter().position(|&c| c == rest)? as u32 + 1;
+            return (place != Place::High || n == 1).then_some(typed(n, place));
+        }
     }
     if let Some(part) = name.strip_prefix("buffer_").or_else(|| name.strip_prefix("global_")).and_then(part) {
         return Some(part);
@@ -734,7 +764,7 @@ pub(super) fn buffer(cx: &mut Ctx<'_, '_>, op: Op, b: &Buf) -> Result<()> {
     vgprs(op, b.vdata, access.data().max(access.results(b.glc)))?;
     let at = BufferAt::new(cx, b)?;
     let active = cx.active();
-    if let Access::Format(n) = access {
+    if let Access::Format(n, place) | Access::StoreFormat(n, place) = access {
         let format = match b.format {
             Some(f) => cx.i32(f.into()),
             None => {
@@ -744,7 +774,11 @@ pub(super) fn buffer(cx: &mut Ctx<'_, '_>, op: Op, b: &Buf) -> Result<()> {
                 cx.b.bin(BinOp::And, f, k)
             }
         };
-        format_load(cx, &at, format, active, n, b.vdata);
+        if let Access::Format(..) = access {
+            format_load(cx, &at, format, active, n, place, b.vdata);
+        } else {
+            format_store(cx, &at, format, b.format, active, n, place, b.vdata);
+        }
         return Ok(());
     }
     if let Access::Part { bytes, .. } | Access::StorePart { bytes, .. } = access {
@@ -784,13 +818,14 @@ pub(super) fn fetch_element(cx: &mut Ctx<'_, '_>, a: &super::fetch::Attribute, i
     at.word3 = cx.i32(select.into());
     let format = cx.i32(a.format.into());
     let active = cx.active();
-    format_load(cx, &at, format, active, channels, vdata);
+    format_load(cx, &at, format, active, channels, Place::Whole, vdata);
 }
 
 /// A typed load: the element of `format` (i32) at the buffer address, checked all or nothing against the V#'s range,
-/// unpacked, and its first `n` channels written to `v[vdata]` on as the V#'s DST_SEL picks them. Out of range, every
-/// channel is 0 but a selected one.
-fn format_load(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, active: Value, n: u32, vdata: u8) {
+/// unpacked, and its first `n` channels written to `v[vdata]` on as the V#'s DST_SEL picks them, in `place`. Out of
+/// range, every channel is 0 but a selected one. A D16 channel is a float format's value narrowed to the nearest even
+/// half, or an integer format's low 16 bits.
+fn format_load(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, active: Value, n: u32, place: Place, vdata: u8) {
     let element = super::formats::element(cx, format);
     let i64_ty = cx.i64_ty();
     let bytes = cx.zext(element.bytes, i64_ty);
@@ -826,6 +861,8 @@ fn format_load(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, active: Value
     let zero = cx.i32(0);
     let channels = channels.map(|c| cx.b.select(inside, c, zero));
     let one = element.one(cx);
+    let integer = (place != Place::Whole).then(|| element.integer(cx));
+    let mut picked = Vec::new();
     for k in 0..n {
         let shift = cx.i32(i64::from(3 * k));
         let sel = cx.b.bin(BinOp::LShr, at.word3, shift);
@@ -837,7 +874,179 @@ fn format_load(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, active: Value
             let is = cx.b.cmp(Pred::IEq, sel, c);
             v = cx.b.select(is, value, v);
         }
-        cx.vdst(vdata + k as u8, v);
+        if let Some(integer) = integer {
+            let k = cx.i32(0xFFFF);
+            let low = cx.b.bin(BinOp::And, v, k);
+            let f = cx.bitcast(v, cx.t.f32);
+            let half = super::f16::narrow(cx, f);
+            v = cx.b.select(integer, low, half);
+        }
+        picked.push(v);
+    }
+    let (keep, k16) = (cx.i32(0xFFFF), cx.i32(16));
+    match place {
+        Place::Whole => {
+            for (k, v) in picked.into_iter().enumerate() {
+                cx.vdst(vdata + k as u8, v);
+            }
+        }
+        Place::High => {
+            let old = cx.get(cx.vgpr(vdata));
+            let kept = cx.b.bin(BinOp::And, old, keep);
+            let high = cx.b.bin(BinOp::Shl, picked[0], k16);
+            let v = cx.b.bin(BinOp::Or, kept, high);
+            cx.vdst(vdata, v);
+        }
+        Place::Low => {
+            for (k, pair) in picked.chunks(2).enumerate() {
+                let high = match pair.get(1) {
+                    Some(&h) => cx.b.bin(BinOp::Shl, h, k16),
+                    None => {
+                        let old = cx.get(cx.vgpr(vdata + k as u8));
+                        let k = cx.i32(0xFFFF_0000);
+                        cx.b.bin(BinOp::And, old, k)
+                    }
+                };
+                let v = cx.b.bin(BinOp::Or, pair[0], high);
+                cx.vdst(vdata + k as u8, v);
+            }
+        }
+    }
+}
+
+/// A typed store: the first `n` channels from `v[vdata]` on, in `place`, each to the element's channel the V#'s DST_SEL
+/// gives it (so a load through the same V# reads them back where they were), the channels none reaches 0, packed into
+/// the element of `format` (i32; `fixed` when the instruction gives it) and written at the buffer address where the
+/// element is in the V#'s range, all or nothing. A D16 channel is an f16 widened for a float format, the 16 bits zero-
+/// or sign-extended for an integer one. The element sits at its components' alignment, so it spans at most four dwords;
+/// a dword it fills is stored whole, one it covers part of has its bytes cleared with an atomic AND and set with an
+/// atomic OR, since other lanes may write the rest of the dword. With the format fixed, the dwords and the ways of
+/// writing them the element can't take are left out.
+#[allow(clippy::too_many_arguments)]
+fn format_store(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, fixed: Option<u8>, active: Value, n: u32, place: Place, vdata: u8) {
+    use super::formats::{self, SINT, UINT};
+    let element = formats::element(cx, format);
+    let (k16, k_half) = (cx.i32(16), cx.i32(0xFFFF));
+    let (uint, sint) = (cx.i32(UINT.into()), cx.i32(SINT.into()));
+    let is_uint = cx.b.cmp(Pred::IEq, element.nf, uint);
+    let is_sint = cx.b.cmp(Pred::IEq, element.nf, sint);
+    let data: Vec<Value> = (0..n)
+        .map(|k| {
+            let (r, high) = match place {
+                Place::Whole => return cx.get(cx.vgpr(vdata + k as u8)),
+                Place::Low => (vdata + (k / 2) as u8, k % 2 == 1),
+                Place::High => (vdata, true),
+            };
+            let mut v = cx.get(cx.vgpr(r));
+            if high {
+                v = cx.b.bin(BinOp::LShr, v, k16);
+            }
+            let zext = cx.b.bin(BinOp::And, v, k_half);
+            let up = cx.b.bin(BinOp::Shl, v, k16);
+            let sext = cx.b.bin(BinOp::AShr, up, k16);
+            let wide = super::f16::widen(cx, zext);
+            let float = cx.bitcast(wide, cx.t.i32);
+            let v = cx.b.select(is_uint, zext, float);
+            cx.b.select(is_sint, sext, v)
+        })
+        .collect();
+    let zero = cx.i32(0);
+    let channels: [Value; 4] = std::array::from_fn(|c| {
+        let mut v = zero;
+        for (k, &d) in data.iter().enumerate() {
+            let shift = cx.i32(3 * k as i64);
+            let sel = cx.b.bin(BinOp::LShr, at.word3, shift);
+            let seven = cx.i32(7);
+            let sel = cx.b.bin(BinOp::And, sel, seven);
+            let code = cx.i32(4 + c as i64);
+            let is = cx.b.cmp(Pred::IEq, sel, code);
+            v = cx.b.select(is, d, v);
+        }
+        v
+    });
+    let packed = element.pack(cx, &channels);
+    let i64_ty = cx.i64_ty();
+    let bytes = cx.zext(element.bytes, i64_ty);
+    let inside = at.holds(cx, bytes);
+    let inside = cx.b.bin(BinOp::And, inside, active);
+    let (ones, k4, k8) = (cx.i32(-1), cx.i32(4), cx.i32(8));
+    let masks: [Value; 4] = std::array::from_fn(|i| {
+        let start = cx.i32(4 * i as i64);
+        let left = cx.b.bin(BinOp::Sub, element.bytes, start);
+        let full = cx.b.cmp(Pred::ISge, left, k4);
+        let none = cx.b.cmp(Pred::ISle, left, zero);
+        let one = cx.i32(1);
+        let bits = cx.b.bin(BinOp::Mul, left, k8);
+        let k31 = cx.i32(31);
+        let bits = cx.b.bin(BinOp::And, bits, k31);
+        let part = cx.b.bin(BinOp::Shl, one, bits);
+        let part = cx.b.bin(BinOp::Sub, part, one);
+        let m = cx.b.select(full, ones, part);
+        cx.b.select(none, zero, m)
+    });
+    let low = cx.b.cast(CastOp::Trunc, at.address, cx.t.i32);
+    let k = cx.i32(3);
+    let shift = cx.b.bin(BinOp::And, low, k);
+    let bits = cx.b.bin(BinOp::Shl, shift, k);
+    let k = cx.i32(32);
+    let rest = cx.b.bin(BinOp::Sub, k, bits);
+    let k = cx.i32(31);
+    let rest = cx.b.bin(BinOp::And, rest, k);
+    let aligned = cx.b.cmp(Pred::IEq, bits, zero);
+    let shifted = |cx: &mut Ctx<'_, '_>, words: &[Value; 4], i: usize| {
+        let here = cx.b.bin(BinOp::Shl, words[i], bits);
+        if i == 0 {
+            return here;
+        }
+        let carried = cx.b.bin(BinOp::LShr, words[i - 1], rest);
+        let carried = cx.b.select(aligned, zero, carried);
+        cx.b.bin(BinOp::Or, here, carried)
+    };
+    let (dwords, whole, part) = match fixed.and_then(|f| formats::format(f.into())) {
+        Some((layout, _)) => {
+            let bytes = formats::bytes(layout);
+            let widths: Vec<u8> = formats::LAYOUTS[usize::from(layout)].iter().map(|&(_, w)| w).collect();
+            let align = match widths.first() {
+                Some(&w) if matches!(w, 8 | 16) && widths.iter().all(|&x| x == w) => u32::from(w / 8),
+                _ => 4,
+            };
+            ((bytes + 4 - align).div_ceil(4).min(4), bytes >= 4, !bytes.is_multiple_of(4) || align < 4)
+        }
+        None => (4, true, true),
+    };
+    let pages = cx.dword_pages(at.address, dwords);
+    for (i, (page, a)) in pages.into_iter().enumerate() {
+        let value = shifted(cx, &packed, i);
+        let mask = shifted(cx, &masks, i);
+        let value = cx.b.bin(BinOp::And, value, mask);
+        let filled = cx.b.cmp(Pred::IEq, mask, ones);
+        if whole {
+            let enable = cx.b.bin(BinOp::And, inside, filled);
+            cx.through_write_view(&page, a, enable, |cx, view, at| {
+                let (undef, m) = (cx.b.module.undef(cx.t.i32), cx.b.module.i8(1));
+                let params = [&[cx.t.handle][..], &[cx.t.i32; 6], &[cx.t.i8]].concat();
+                let args = [view, at, undef, value, undef, undef, undef, m];
+                cx.op_call("dx.op.bufferStore.i32", 69, cx.t.void, &params, NU, &args);
+                None
+            });
+        }
+        if part {
+            let touched = cx.b.cmp(Pred::INe, mask, zero);
+            let yes = cx.b.module.i1(true);
+            let not_filled = cx.b.bin(BinOp::Xor, filled, yes);
+            let enable = cx.b.bin(BinOp::And, inside, touched);
+            let enable = cx.b.bin(BinOp::And, enable, not_filled);
+            let clear = cx.b.bin(BinOp::Xor, mask, ones);
+            cx.through_write_view(&page, a, enable, |cx, view, at| {
+                let undef = cx.b.module.undef(cx.t.i32);
+                let params = [&[cx.t.handle][..], &[cx.t.i32; 5]].concat();
+                for (code, operand) in [(1, clear), (2, value)] {
+                    let code = cx.i32(code);
+                    cx.op_call("dx.op.atomicBinOp.i32", 78, cx.t.i32, &params, NU, &[view, code, at, undef, undef, operand]);
+                }
+                None
+            });
+        }
     }
 }
 
@@ -978,7 +1187,7 @@ fn vector(
     mut enable: impl FnMut(&mut Ctx<'_, '_>, u32) -> Value,
 ) {
     match access {
-        Access::Format(_) => unreachable!("typed loads take a V#"),
+        Access::Format(..) | Access::StoreFormat(..) => unreachable!("typed loads and stores take a V#"),
         Access::Part { .. } | Access::StorePart { .. } => unreachable!("bytes and shorts take `sub_dword`"),
         Access::Load(n) => {
             let values = cx.read_dwords(address, n, true, |cx, i| enable(cx, i));
