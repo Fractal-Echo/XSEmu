@@ -911,6 +911,7 @@ impl Drop for Resource {
             index.remove(self.address, self.serial);
         }
         self.device.inner.bindless.resource_changed(self.address, self.desc.Width);
+        self.device.inner.bindless.resource_released();
         if let Some(b) = self.bound.lock().unwrap_or_else(|e| e.into_inner()).take() {
             self.device.inner.bindless.unmap(b);
         }

@@ -10,6 +10,7 @@
 //! the binding contract): upload memory that, like the host allocator's, lives until the title
 //! resets the allocator, which it does once its fence says the GPU is done.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
@@ -24,8 +25,11 @@ use xsemu_telemetry::ranges::{Span, span};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 use super::abi::Iface;
+use super::bindless::loose_length;
 use super::com::{Class, Com, ComPtr, Hresult, S_OK, Unknown};
 use super::device::Device;
+use super::heaps::LooseTable;
+use super::rootsig::TableSpan;
 
 /// The console's list and queue types the Core runs, and the host type each becomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +231,12 @@ struct Stamps {
     used: u32,
 }
 
+#[derive(Default)]
+struct Loose {
+    newest: HashMap<(u64, bool), LooseTable>,
+    replaced: Vec<LooseTable>,
+}
+
 #[repr(C)]
 pub struct Allocator {
     pub host: ID3D12CommandAllocator,
@@ -237,6 +247,15 @@ pub struct Allocator {
     /// GPU is done with them).
     held: Mutex<Vec<Arc<super::resource::Chunk>>>,
     stamps: Mutex<Stamps>,
+    /// Descriptor tables outside the shader-visible heaps its lists bound: the newest by address and kind, and the
+    /// ones they replaced, which lists recorded before may still read; all given back when the title resets it.
+    loose: Mutex<Loose>,
+}
+
+impl Drop for Allocator {
+    fn drop(&mut self) {
+        self.free_loose();
+    }
 }
 
 impl Allocator {
@@ -245,10 +264,47 @@ impl Allocator {
         self.held.lock().unwrap_or_else(|e| e.into_inner()).push(chunk);
     }
 
+    /// The first remap index of the descriptor table at `start`, outside every shader-visible heap, that `span`
+    /// describes. Mirrored the first time one of its lists binds it since the allocator was reset, and again into a
+    /// fresh range when a later bind finds it longer, its bytes changed or a resource made or released since; the
+    /// range it replaces stays until the reset, for the lists already recorded. `None` when it can't be mirrored.
+    pub fn loose_table(&self, start: u64, span: TableSpan) -> Option<u32> {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let bindless = &self.device.inner.bindless;
+        let count = loose_length(span);
+        let mut loose = self.loose.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = loose.newest.get(&(start, span.sampler))
+            && bindless.loose_current(t, start, count)
+        {
+            return Some(t.base);
+        }
+        let t = bindless.loose_table(start, count, span.sampler)?;
+        let base = t.base;
+        if let Some(old) = loose.newest.insert((start, span.sampler), t) {
+            loose.replaced.push(old);
+        }
+        Some(base)
+    }
+
+    fn free_loose(&self) {
+        let loose = std::mem::take(&mut *self.loose.lock().unwrap_or_else(|e| e.into_inner()));
+        for t in loose.newest.into_values().chain(loose.replaced) {
+            self.device.inner.bindless.free_loose(&t);
+        }
+    }
+
     pub fn new(device: ComPtr<Device>, kind: Kind) -> windows::core::Result<Allocator> {
         // SAFETY: a valid device and type.
         let host = unsafe { device.inner.gpu.device.CreateCommandAllocator(kind.host())? };
-        Ok(Allocator { host, kind, device, constants: Mutex::default(), held: Mutex::default(), stamps: Mutex::default() })
+        Ok(Allocator {
+            host,
+            kind,
+            device,
+            constants: Mutex::default(),
+            held: Mutex::default(),
+            stamps: Mutex::default(),
+            loose: Mutex::default(),
+        })
     }
 
     /// Places each of `parts` in upload memory that lives until the allocator is reset, at a constant buffer's
@@ -333,6 +389,8 @@ unsafe extern "system" fn reset(p: This) -> Hresult {
                 unsafe { (*p).inner.constants.lock().unwrap_or_else(|e| e.into_inner()).rewind() };
                 // SAFETY: as above.
                 unsafe { (*p).inner.held.lock().unwrap_or_else(|e| e.into_inner()).clear() };
+                // SAFETY: as above.
+                unsafe { (*p).inner.free_loose() };
                 // SAFETY: as above.
                 unsafe { (*p).inner.stamps.lock().unwrap_or_else(|e| e.into_inner()).used = 0 };
                 S_OK

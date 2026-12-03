@@ -2323,7 +2323,7 @@ mod bindless {
         ];
         // SAFETY: a live list of ours.
         let rec = unsafe { crate::xs::list::recorder(raw) }.unwrap();
-        let (user, bound) = rec.bind(true, &layout, HwStage::Cs).unwrap();
+        let (user, bound) = rec.bind(true, &layout, HwStage::Cs, &[], &[]).unwrap();
         assert_eq!(user[..8], [(resources + 64) as u32, (samplers + 48) as u32, 0, 11, 12, 0x2345_6780, 1, resources as u32]);
         assert_eq!(
             [u64::from(user[0]), u64::from(user[1]), u64::from(user[7])],
@@ -2337,7 +2337,7 @@ mod bindless {
 
         // SAFETY: as above.
         unsafe { set_signature(raw, one.as_raw()) };
-        assert!(rec.bind(true, &layout, HwStage::Cs).unwrap().1.tables[0] != UNRESOLVED, "the same signature keeps them");
+        assert!(rec.bind(true, &layout, HwStage::Cs, &[], &[]).unwrap().1.tables[0] != UNRESOLVED, "the same signature keeps them");
         // SAFETY: as above.
         unsafe { set_signature(raw, two.as_raw()) };
         let mut cleared = true;
@@ -4268,6 +4268,146 @@ mod compute {
         for (t, texel) in got.chunks(4).enumerate() {
             assert!(texel.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-6), "thread {t}: {texel:?}, not {want:?}");
         }
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
+    /// A program that reaches its images through a descriptor table the title wrote in its own memory, in no
+    /// shader-visible heap, reads the texture whose view the table holds: the table is mirrored for the lists that bind
+    /// it, its length from the root signature's range. A root signature that doesn't describe the table leaves the
+    /// dispatch failing by name.
+    #[test]
+    fn a_translated_pipeline_reads_images_through_a_table_in_title_memory() {
+        use crate::xs::failures::count;
+        use crate::xs::rootsig::{Body, Param, Range, RootSig, V1_1};
+        let Some(d) = title_device() else { return };
+        if let Some(lacks) = host_lacks() {
+            super::skip(&format!("the host can't run translated programs ({lacks})"));
+            return;
+        }
+        let param = |root, sgprs, user_data, slot| RootParam { root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot };
+        let program =
+            NativeProgram { layout: vec![param(RootType::Constants, 2, 0, 0), param(RootType::Table, 1, 2, 1)], ..load_from_the_heap() };
+        let cs = container(&program);
+        let described = RootSig {
+            version: V1_1,
+            flags: 0,
+            params: vec![
+                Param { visibility: 0, body: Body::Constants { register: 0, space: 0, count: 2 } },
+                Param { visibility: 0, body: Body::Table(vec![Range { kind: 0, count: 2, base: 0, space: 0, flags: 0, offset: 0 }]) },
+            ],
+            samplers: Vec::new(),
+        }
+        .to_container();
+        let make_root: unsafe extern "system" fn(*mut c_void, u32, *const u8, usize, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateRootSignature");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateRootSignature's shape.
+        let root = take(unsafe { make_root(d.as_raw(), 0, described.as_ptr(), described.len(), &IID_ROOT_SIGNATURE, &mut out) }, out);
+        let create: Create = call(d.as_raw(), "CreateComputePipelineState");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: the method's shape.
+        let pipeline = take(unsafe { create(d.as_raw(), &desc(&root, &cs), &IID_PIPELINE_STATE, &mut out) }, out);
+        let undescribed = signature(&d);
+        let mut out = std::ptr::null_mut();
+        // SAFETY: as above.
+        let blind = take(unsafe { create(d.as_raw(), &desc(&undescribed, &cs), &IID_PIPELINE_STATE, &mut out) }, out);
+
+        let memory = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer_uav(1024), 0x8);
+        let at = gpu_address(&memory);
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(1024), 0x400);
+        let colors = [[1.0f32, 0.0, 0.0, 1.0], [0.25, 0.5, 0.75, 1.0]];
+        let textures = colors.map(|_| committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(8), 0x4));
+        let rtvs = [rtv_heap(&d), rtv_heap(&d)];
+        let make_rtv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) = call(d.as_raw(), "CreateRenderTargetView");
+        let (_heap, first) = descriptor_heap(&d, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2);
+        let make_srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) =
+            call(d.as_raw(), "CreateShaderResourceView");
+        for (k, (t, (_, rtv))) in textures.iter().zip(&rtvs).enumerate() {
+            // SAFETY: the methods' shapes; the views of image `k` land in its RTV heap and in slot `k` of the heap.
+            unsafe {
+                make_rtv(d.as_raw(), t.as_raw(), std::ptr::null(), *rtv);
+                make_srv(d.as_raw(), t.as_raw(), std::ptr::null(), first + 32 * k as u64);
+            }
+        }
+        let mut own = xsemu_memory::Region::reserve_below(u32::MAX.into(), 0x10000, xsemu_telemetry::Owner::TitleGraphics, false).unwrap();
+        own.commit(0, 0x10000, xsemu_memory::Protect::ReadWrite).unwrap();
+        let table = own.base() + 0x340;
+        // SAFETY: the heap's two descriptors, copied into committed memory of our own, as titles copy them.
+        unsafe { std::ptr::copy_nonoverlapping(first as *const u8, table as *mut u8, 64) };
+
+        let record = |l: &Unknown, pipeline: &Unknown, root: &Unknown| {
+            let raw = l.as_raw();
+            let clear: unsafe extern "system" fn(*mut c_void, u64, *const [f32; 4], u32, *const c_void) =
+                call(raw, "ClearRenderTargetView");
+            let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetComputeRootSignature");
+            let set_table: unsafe extern "system" fn(*mut c_void, u32, u64) = call(raw, "SetComputeRootDescriptorTable");
+            let set_constants: unsafe extern "system" fn(*mut c_void, u32, u32, *const u32, u32) =
+                call(raw, "SetComputeRoot32BitConstants");
+            let set_pipeline: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetPipelineState");
+            let dispatch: unsafe extern "system" fn(*mut c_void, u32, u32, u32) = call(raw, "Dispatch");
+            let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) = call(raw, "CopyBufferRegion");
+            for ((t, (_, rtv)), color) in textures.iter().zip(&rtvs).zip(&colors) {
+                // SAFETY: ClearRenderTargetView's shape, through the texture's view.
+                unsafe { clear(raw, *rtv, color, 0, std::ptr::null()) };
+                transition(l, t, 0x4, 0x40);
+            }
+            // SAFETY: the methods' shapes, with the test's objects; the second dispatch binds the table again.
+            unsafe {
+                set_signature(raw, root.as_raw());
+                set_constants(raw, 0, 2, [at as u32, (at >> 32) as u32].as_ptr(), 0);
+                set_table(raw, 1, table);
+                set_pipeline(raw, pipeline.as_raw());
+                dispatch(raw, 1, 1, 1);
+                dispatch(raw, 1, 1, 1);
+            }
+            for t in &textures {
+                transition(l, t, 0x40, 0x4);
+            }
+            transition(l, &memory, 0x8, 0x800);
+            // SAFETY: CopyBufferRegion's shape.
+            unsafe { copy(raw, back.as_raw(), 0, memory.as_raw(), 0, 1024) };
+            transition(l, &memory, 0x800, 0x8);
+        };
+        // SAFETY: a mapped readback buffer of 1024 bytes the GPU is done with.
+        let read = || unsafe { std::slice::from_raw_parts(map(&back).cast::<f32>(), 256) }.to_vec();
+        let texel = |k: usize| colors[k].map(|c| (c * 255.0).round() / 255.0);
+        let check = |got: &[f32], k: usize, what: &str| {
+            let want = texel(k);
+            for (t, x) in got.chunks(4).enumerate() {
+                assert!(x.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-6), "{what}, thread {t}: {x:?}, not {want:?}");
+            }
+        };
+
+        const SITE: &str = "command list::Dispatch";
+        let refused = count(SITE, E_INVALIDARG);
+        run(&d, DIRECT, |l| record(l, &blind, &undescribed));
+        assert!(count(SITE, E_INVALIDARG) > refused, "a table the root signature doesn't describe fails by name");
+        assert!(read().iter().all(|&x| x == 0.0), "and runs nothing");
+
+        let (q, a, f) = (queue(&d, DIRECT), allocator(&d, DIRECT), fence(&d));
+        let mut fenced = 0;
+        let mut round = |what: &str, k: usize| {
+            let l = list(&d, DIRECT, &a);
+            record(&l, &pipeline, &root);
+            assert_eq!(close(&l), S_OK);
+            execute(&q, &[&l]);
+            fenced += 1;
+            signal(&q, &f, fenced);
+            wait_cpu(&f, fenced);
+            check(&read(), k, what);
+        };
+        let set_slot = |k: u64| {
+            // SAFETY: descriptor `k` of the heap into the table's second slot, both in committed memory.
+            unsafe { std::ptr::copy_nonoverlapping((first + 32 * k) as *const u8, (table + 32) as *mut u8, 32) };
+        };
+        round("the table as written", 1);
+        set_slot(0);
+        round("the table rewritten, on the same allocator", 0);
+        let reset: unsafe extern "system" fn(*mut c_void) -> Hresult = call(a.as_raw(), "Reset");
+        // SAFETY: Reset's shape; the GPU is done with the allocator's lists.
+        assert_eq!(unsafe { reset(a.as_raw()) }, S_OK);
+        set_slot(1);
+        round("after the allocator's reset", 1);
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 }
