@@ -526,6 +526,7 @@ type Pieces = Vec<(ID3D12Resource, u64, u64)>;
 /// `write` to write: the pieces of the title's buffer there (one per run of a buffer mapped out of
 /// order), else the title memory there seen as a heap, which the list's allocator keeps open.
 fn host_spans(rec: &Recorder, address: u64, len: u64, write: bool) -> Result<(Pieces, Option<Arc<Chunk>>), String> {
+    let _scope = owner_scope(Owner::TitleGraphics);
     if let Some(r) = buffer_at(address) {
         let res = &r.inner;
         let at = address - res.address;
