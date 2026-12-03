@@ -45,6 +45,9 @@ pub fn modes() -> u8 {
     if LOADED.get().is_some() { 0b111_1101 } else { 0 }
 }
 
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// The request's BcpackMode is not BC1, BC3, BC4, BC5, BC6H or BC7.
@@ -61,6 +64,8 @@ pub enum Error {
     TableSize(usize),
     /// A model in the table file has an empty bucket or does not sum to 65536.
     TableModel(usize),
+    /// A BC7 control word in the table file names no block BC7 can write.
+    TableControl(usize),
 }
 
 impl fmt::Display for Error {
@@ -73,6 +78,7 @@ impl fmt::Display for Error {
             Error::Bc7Control(c) => write!(f, "BC7 control code {c} is unused"),
             Error::TableSize(n) => write!(f, "table file has {n} bytes, expected {TABLES_BYTES}"),
             Error::TableModel(m) => write!(f, "table model {m} is malformed"),
+            Error::TableControl(c) => write!(f, "table BC7 control {c} is malformed"),
         }
     }
 }
@@ -141,6 +147,7 @@ impl Format {
 /// that runs out first is an error. On error `dst` holds partial output.
 pub fn decode(mode: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     let format = Format::from_mode(mode)?;
+    let _scope = owner_scope(Owner::Storage);
     let block = format.block_bytes();
     if dst.is_empty() || !dst.len().is_multiple_of(block) {
         return Err(Error::DestinationSize(dst.len()));

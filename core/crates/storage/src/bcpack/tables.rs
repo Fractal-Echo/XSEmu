@@ -10,6 +10,9 @@
 //!    16 i16 indices; a BC7 entry is a u16 control word, 24 u16 endpoints, 2 index widths and
 //!    32 i16 indices.
 
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
+
 use super::Error;
 use super::bc6::{Bc6Endpoints, Bc6Indices};
 use super::bc7::{Bc7Endpoints, Bc7Indices};
@@ -75,6 +78,7 @@ impl Cursor<'_> {
 impl Tables {
     /// Reads and validates a table file's bytes.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
+        let _scope = owner_scope(Owner::Storage);
         if bytes.len() != TABLES_BYTES {
             return Err(Error::TableSize(bytes.len()));
         }
@@ -108,6 +112,9 @@ impl Tables {
         let rank_bc5 = c.take();
         let mut bc7_controls = [0u16; 512];
         bc7_controls.iter_mut().for_each(|w| *w = c.word());
+        if let Some(bad) = bc7_controls.iter().position(|&w| w != 0 && !super::bc7::valid_control(w)) {
+            return Err(Error::TableControl(bad));
+        }
 
         let mut plain = |endpoints: usize, indices: usize| -> Vec<PlainBlock> {
             (0..DICTIONARY)
