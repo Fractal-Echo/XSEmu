@@ -9,6 +9,9 @@
 //! (a compared sample at a level, `SampleCmpLevel`, in any stage); nothing checks the host for them before creation,
 //! which fails on a host without them.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+
 use xsemu_shader::container::native::{ExportFormat, RootParam};
 use xsemu_shader::container::{Form, HwStage, NativeProgram, Shader, StageIo};
 use xsemu_shader::dxil::container::sign;
@@ -19,7 +22,8 @@ use super::com::{E_INVALIDARG, E_NOTIMPL, Hresult};
 /// A program ready for the host: its DXIL, signed, and what binding it needs.
 #[derive(Clone, Debug)]
 pub struct Program {
-    pub dxil: Vec<u8>,
+    /// Shared by every pipeline running the same translation ([`shared`]).
+    pub dxil: Arc<[u8]>,
     /// Where the root parameters arrive, in user-data dwords.
     pub layout: Vec<RootParam>,
     /// The program's GFX10 code as stored, which it may read (`s_getpc_b64`); a pixel program's with its exports
@@ -99,7 +103,33 @@ pub fn finish(native: &NativeProgram, translated: Result<Translated, Refusals>) 
     let mut dxil = translated.container;
     sign(&mut dxil);
     let code = native.code_with_exports(|_| ExportFormat::Abgr32).into_owned();
-    Ok(Program { dxil, layout: native.layout.clone(), code, heap_slots: translated.heap_slots, uav_loads: translated.uav_loads })
+    Ok(Program {
+        dxil: shared(dxil),
+        layout: native.layout.clone(),
+        code,
+        heap_slots: translated.heap_slots,
+        uav_loads: translated.uav_loads,
+    })
+}
+
+/// The one copy of `dxil`, a signed container, that every pipeline running it holds: the first one alive with the
+/// same digest and bytes, else `dxil` itself, kept for the next. Pipelines share most of their programs, so this
+/// keeps one copy of each program rather than one per pipeline.
+fn shared(dxil: Vec<u8>) -> Arc<[u8]> {
+    type ByDigest = HashMap<[u8; 16], Weak<[u8]>>;
+    static ALIVE: Mutex<Option<ByDigest>> = Mutex::new(None);
+    let Some(digest) = dxil.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()) else { return dxil.into() };
+    let mut alive = ALIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let alive = alive.get_or_insert_with(HashMap::new);
+    if let Some(kept) = alive.get(&digest).and_then(Weak::upgrade).filter(|k| k[..] == dxil[..]) {
+        return kept;
+    }
+    if alive.len() >= 1024 && alive.len().is_power_of_two() {
+        alive.retain(|_, w| w.strong_count() > 0);
+    }
+    let kept: Arc<[u8]> = dxil.into();
+    alive.insert(digest, Arc::downgrade(&kept));
+    kept
 }
 
 /// What a compute pipeline-state stream holds: the console root signature's pointer (0 for none) and the compute
@@ -203,9 +233,9 @@ mod tests {
         assert_eq!(threads, [case.threads, 1, 1]);
         assert!(Shader::parse(&p.dxil).is_ok());
         assert_ne!(p.dxil[4..20], [0; 16]);
-        let mut resigned = p.dxil.clone();
+        let mut resigned = p.dxil.to_vec();
         sign(&mut resigned);
-        assert_eq!(resigned, p.dxil, "signed over the final bytes");
+        assert_eq!(resigned[..], p.dxil[..], "signed over the final bytes");
     }
 
     #[test]

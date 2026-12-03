@@ -72,7 +72,7 @@ pub struct PipelineState {
 /// A graphics pipeline's state and its programs' DXIL, which its host pipeline was compiled from.
 pub struct Source {
     g: Graphics,
-    dxil: Arc<Vec<(Stage, Vec<u8>)>>,
+    dxil: Arc<Vec<(Stage, Arc<[u8]>)>>,
 }
 
 /// A translated program as a pipeline binds it.
@@ -504,7 +504,7 @@ unsafe fn make_graphics(
     mut call: pipeline_stats::Call,
 ) -> Result<Hresult, Refusal> {
     let mut programs = programs;
-    let dxil: Vec<(Stage, Vec<u8>)> = programs.iter_mut().map(|(s, p)| (*s, std::mem::take(&mut p.dxil))).collect();
+    let dxil: Vec<(Stage, Arc<[u8]>)> = programs.iter_mut().map(|(s, p)| (*s, std::mem::take(&mut p.dxil))).collect();
     let source = Arc::new(Source { g: *g, dxil: Arc::new(dxil) });
     let host = host_graphics_from(&device, &source)?;
     let stages = programs.into_iter().map(|(s, p)| Ok((s, bound(&device.inner, p)?))).collect::<Result<_, Refusal>>()?;
