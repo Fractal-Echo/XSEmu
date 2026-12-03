@@ -127,7 +127,7 @@ pub fn forget() {
 }
 
 /// A refusal's text as a `'static` one, each distinct text kept once for the process.
-fn interned(text: &str) -> &'static str {
+pub(crate) fn interned(text: &str) -> &'static str {
     static TEXTS: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
     let mut guard = TEXTS.lock().unwrap_or_else(|e| e.into_inner());
     let texts = guard.get_or_insert_with(HashSet::new);
