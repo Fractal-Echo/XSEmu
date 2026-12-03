@@ -24,6 +24,8 @@ mod exports;
 pub mod files;
 pub mod gameruntime;
 #[cfg(windows)]
+mod gamesave;
+#[cfg(windows)]
 pub mod host;
 #[cfg(windows)]
 pub mod libloader;
@@ -33,6 +35,7 @@ mod physical;
 #[cfg(windows)]
 mod registry;
 pub mod sandbox;
+pub mod saves;
 #[cfg(windows)]
 pub mod start;
 #[cfg(windows)]
