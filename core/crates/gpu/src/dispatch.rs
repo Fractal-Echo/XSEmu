@@ -239,13 +239,14 @@ impl Warp {
     }
 
     /// Draws one triangle over a viewport of `size` pixels with the vertex shader `vertex` (three vertices, no input
-    /// layout) and the pixel shader `pixel` into `targets`, with the binding contract's root signature as
+    /// layout), through the geometry shader `geometry` if there is one, and the pixel shader `pixel` into `targets`, with the binding contract's root signature as
     /// [`Warp::run_with`] has it, and returns what `run_with` does and the targets' pixels. Pixel shaders need shader
     /// model 6.7.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_with(
         &self,
         vertex: &[u8],
+        geometry: Option<&[u8]>,
         pixel: &[u8],
         user_data: &[u32],
         memory: &[TitleMemory<'_>],
@@ -260,8 +261,9 @@ impl Warp {
         let packed = Packed::new(memory.iter().map(|m| (m.address, m.bytes.len() as u64)))?;
         let validator = self.validator.lock().map_err(|_| "the validator's lock is poisoned")?;
         let (vertex, pixel) = (sign(&validator, vertex)?, sign(&validator, pixel)?);
+        let geometry = geometry.map(|g| sign(&validator, g)).transpose()?;
         drop(validator);
-        let draw = Some(Draw { vertex: &vertex, size, targets });
+        let draw = Some(Draw { vertex: &vertex, geometry: geometry.as_deref(), size, targets });
         self.dispatch(&pixel, memory, &packed, Dispatch { user_data, out_bytes, groups: [0; 3], repeats: 0, draw, bound: Bound::default() })
             .map(|ran| Drawn { dump: ran.dump, ranges: ran.ranges, targets: ran.targets })
             .map_err(|e| format!("draw: {e}"))
@@ -344,6 +346,7 @@ impl Warp {
                         DepthStencilState: depth,
                         pRootSignature: std::mem::transmute_copy(&root),
                         VS: bytecode(draw.vertex),
+                        GS: draw.geometry.map(bytecode).unwrap_or_default(),
                         PS: bytecode(shader),
                         BlendState: blend,
                         SampleMask: u32::MAX,
@@ -947,9 +950,11 @@ unsafe fn placed(buffer: &ID3D12Resource, footprint: D3D12_PLACED_SUBRESOURCE_FO
     }
 }
 
-/// A draw of three vertices with the signed vertex shader `vertex`, over a viewport of `size` pixels into `targets`.
+/// A draw of three vertices with the signed vertex shader `vertex` and geometry shader `geometry` if any, over a
+/// viewport of `size` pixels into `targets`.
 struct Draw<'a> {
     vertex: &'a [u8],
+    geometry: Option<&'a [u8]>,
     size: [u32; 2],
     targets: Targets,
 }

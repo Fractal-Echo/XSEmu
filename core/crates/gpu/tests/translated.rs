@@ -23,13 +23,16 @@ fn run(warp: &Warp, translated: &Translated, case: &Case) -> Result<Drawn, Strin
     match case.stage() {
         HwStage::Ps => {
             let attributes = case.pixel.as_ref().map(|p| p.attributes.clone()).unwrap_or_default();
+            let rect = case.pixel.as_ref().is_some_and(|p| p.rect);
             let vertex = match case.vertex() {
                 Some(vs) => xsemu_shader::translate::translate(&vs).map_err(|e| format!("the console vertex program: {e}"))?.container,
+                None if rect => draw::cover_at(&draw::RECT, &attributes),
                 None => draw::cover(&attributes),
             };
+            let geometry = rect.then(|| xsemu_shader::translate::rect_gs(&vertex)).transpose()?;
             let (colour, depth) = case.targets();
             let targets = Targets { colour, depth, clear_colour: draw::CLEAR_COLOUR, clear_depth: draw::CLEAR_DEPTH };
-            warp.draw_with(&vertex, container, &case.b0(), &memory, case.out_bytes(), [PIXEL_DUMP_WIDTH, 1], targets)
+            warp.draw_with(&vertex, geometry.as_deref(), container, &case.b0(), &memory, case.out_bytes(), [PIXEL_DUMP_WIDTH, 1], targets)
         }
         _ if !case.images.is_empty() => {
             let images: Vec<Image> = case

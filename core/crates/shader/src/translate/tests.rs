@@ -818,7 +818,7 @@ fn lds_up_to_the_hosts_32_kib_translates_and_past_it_is_refused() {
 }
 
 /// A 64-lane or 32-lane vertex program with the stage data's `outputs` (param, row) and `inputs` vertex inputs.
-fn vs(code: Vec<u32>, wave: Wave, outputs: &[(u8, u8)], inputs: usize) -> NativeProgram {
+pub(super) fn vs(code: Vec<u32>, wave: Wave, outputs: &[(u8, u8)], inputs: usize) -> NativeProgram {
     use crate::container::native::{RootParam, RootType, Usage, VsInput, VsOutput};
     let outputs = outputs
         .iter()

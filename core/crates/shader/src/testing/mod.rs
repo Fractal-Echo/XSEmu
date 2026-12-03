@@ -108,6 +108,9 @@ pub struct Pixels {
     pub seeded: Vec<u8>,
     /// The format each colour target's export is written for ([`crate::container::native::StageIo::Ps`]'s `exports`).
     pub exports: [crate::container::native::ExportFormat; 8],
+    /// Drawn as a rectangle: the triangle [`draw::RECT`], which covers half the row, through
+    /// [`crate::translate::rect_gs`], which adds the fourth corner and so the other half.
+    pub rect: bool,
     /// Drawn with a translated console vertex program of this wave size ([`draw::console_cover`]) in place of
     /// [`draw::cover`], which draws the same.
     pub console_vertex: Option<Wave>,
@@ -2094,6 +2097,12 @@ fn exports() -> Vec<Case> {
                 memory: Vec::new(),
                 images: Vec::new(),
             }
+        })
+        .flat_map(|case| {
+            let mut rect = case.clone();
+            rect.name = format!("{}-rect", case.name);
+            rect.pixel.as_mut().expect("a pixel case").rect = true;
+            [case, rect]
         })
         .collect()
 }

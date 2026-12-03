@@ -202,6 +202,14 @@ fn psv(entry: &Entry) -> Vec<u8> {
     match entry.kind {
         Kind::Vertex => info[0] = entry.output_position.into(),
         Kind::Pixel => info[..2].copy_from_slice(&[entry.pixel.depth_output.into(), entry.pixel.sample_frequency.into()]),
+        Kind::Geometry => {
+            let g = entry.geometry;
+            for (k, v) in [g.input_primitive, g.output_topology, 1].into_iter().enumerate() {
+                info[4 * k..4 * k + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            info[12] = entry.output_position.into();
+            info[26..28].copy_from_slice(&(g.max_vertices as u16).to_le_bytes());
+        }
         _ => {}
     }
     let (min_lanes, max_lanes) = entry.wave_size.map_or((0, u32::MAX), |w| (w, w));
