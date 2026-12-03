@@ -22,15 +22,16 @@ use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
 use crate::abi::{
-    CORE_TOKEN, DEVICE_NOT_FOUND, DISPATCHER, E_NOINTERFACE, E_NOTIMPL, E_POINTER, GAME_INPUT, Guid, IUNKNOWN, READING_NOT_FOUND, S_OK,
+    CORE_TOKEN, DEVICE_NOT_FOUND, DISPATCHER, E_NOINTERFACE, E_NOTIMPL, E_POINTER, GAME_INPUT, Guid, IUNKNOWN, READING, READING_NOT_FOUND,
+    S_OK,
 };
-use crate::{Mode, STATUS, describe, mode, title_thread};
+use crate::{Mode, STATUS, describe, mode, scripted, title_thread};
 
-type Out = *mut *mut c_void;
+pub(crate) type Out = *mut *mut c_void;
 
 /// A table of slots, each an `extern "system"` function.
 #[repr(transparent)]
-pub struct Table<const N: usize>([*const (); N]);
+pub struct Table<const N: usize>(pub(crate) [*const (); N]);
 
 // SAFETY: the table only holds function addresses, never written after it is built.
 unsafe impl<const N: usize> Sync for Table<N> {}
@@ -183,6 +184,15 @@ fn micros() -> u64 {
     (now as u128 * 1_000_000 / freq.max(1) as u128) as u64
 }
 
+/// Now on GameInput's clock: the hub's, once there is one.
+pub(crate) fn timestamp() -> u64 {
+    match HUB.get() {
+        // SAFETY: the process's hub.
+        Some(&h) => unsafe { get_current_timestamp(h as *const Hub) },
+        None => micros(),
+    }
+}
+
 unsafe extern "system" fn get_current_timestamp(this: *const Hub) -> u64 {
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
@@ -195,7 +205,7 @@ unsafe extern "system" fn get_current_timestamp(this: *const Hub) -> u64 {
 }
 
 /// No object: `out` (when given) is cleared and `error` returned.
-fn none(out: Out, error: i32) -> i32 {
+pub(crate) fn none(out: Out, error: i32) -> i32 {
     if !out.is_null() {
         // SAFETY: the caller's out pointer.
         unsafe { *out = std::ptr::null_mut() };
@@ -206,6 +216,27 @@ fn none(out: Out, error: i32) -> i32 {
 unsafe extern "system" fn get_current_reading(this: *const Hub, kind: u32, device: usize, out: Out) -> i32 {
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
+    if scripted::answers(kind, device) {
+        let Some(ours) = scripted::current(kind, device) else { return none(out, READING_NOT_FOUND) };
+        if device == 0 && hub.host != 0 && !out.is_null() {
+            let (h, f) = host!(hub, "GetCurrentReading", unsafe extern "system" fn(usize, u32, usize, Out) -> i32);
+            let mut theirs = std::ptr::null_mut();
+            // SAFETY: the PC's method; a reading it hands out is the PC's object, with the console's table.
+            unsafe {
+                if f(h, kind, 0, &mut theirs) >= 0 && !theirs.is_null() {
+                    let table = *(theirs as *const *const usize);
+                    let at: unsafe extern "system" fn(*mut c_void) -> u64 = std::mem::transmute(*table.add(READING.slot("GetTimestamp")));
+                    if at(theirs) > ours.timestamp() {
+                        *out = theirs;
+                        return S_OK;
+                    }
+                    let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*table.add(2));
+                    release(theirs);
+                }
+            }
+        }
+        return scripted::hand_out(ours, out);
+    }
     if hub.host == 0 {
         return none(out, READING_NOT_FOUND);
     }
@@ -217,6 +248,9 @@ unsafe extern "system" fn get_current_reading(this: *const Hub, kind: u32, devic
 unsafe extern "system" fn get_next_reading(this: *const Hub, reference: usize, kind: u32, device: usize, out: Out) -> i32 {
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
+    if scripted::is_reading(reference) || scripted::is_device(device) {
+        return scripted::step(reference, kind, device, true, out);
+    }
     if hub.host == 0 {
         return none(out, READING_NOT_FOUND);
     }
@@ -228,6 +262,9 @@ unsafe extern "system" fn get_next_reading(this: *const Hub, reference: usize, k
 unsafe extern "system" fn get_previous_reading(this: *const Hub, reference: usize, kind: u32, device: usize, out: Out) -> i32 {
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
+    if scripted::is_reading(reference) || scripted::is_device(device) {
+        return scripted::step(reference, kind, device, false, out);
+    }
     if hub.host == 0 {
         return none(out, READING_NOT_FOUND);
     }
@@ -239,6 +276,9 @@ unsafe extern "system" fn get_previous_reading(this: *const Hub, reference: usiz
 unsafe extern "system" fn get_temporal_reading(this: *const Hub, timestamp: u64, device: usize, out: Out) -> i32 {
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
+    if scripted::is_device(device) {
+        return scripted::temporal(timestamp, device, out);
+    }
     if hub.host == 0 {
         return none(out, READING_NOT_FOUND);
     }
@@ -374,14 +414,28 @@ unsafe extern "system" fn register_reading_callback(
 ) -> i32 {
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
-    if hub.host == 0 {
-        return core_registration(token);
+    let scripted = scripted::answers(kind, device);
+    let hr = if hub.host == 0 || scripted::is_device(device) {
+        core_registration(token)
+    } else {
+        let (h, f) =
+            host!(hub, "RegisterReadingCallback", unsafe extern "system" fn(usize, usize, u32, f32, usize, usize, *mut u64) -> i32);
+        // SAFETY: the PC's method, with the caller's arguments and the trampoline in front.
+        let hr = register_through(token, callback, context, on_reading as *const () as usize, false, |c, t| unsafe {
+            f(h, device, kind, threshold, c, t, token)
+        });
+        if hr < 0 && scripted { core_registration(token) } else { hr }
+    };
+    if scripted && hr >= 0 {
+        scripted::register_reading(written(token), device, kind, context, callback);
     }
-    let (h, f) = host!(hub, "RegisterReadingCallback", unsafe extern "system" fn(usize, usize, u32, f32, usize, usize, *mut u64) -> i32);
-    // SAFETY: the PC's method, with the caller's arguments and the trampoline in front.
-    register_through(token, callback, context, on_reading as *const () as usize, false, |c, t| unsafe {
-        f(h, device, kind, threshold, c, t, token)
-    })
+    hr
+}
+
+/// The token a registration wrote, 0 when the caller gave nowhere to write it.
+fn written(token: *mut u64) -> u64 {
+    // SAFETY: the caller's token pointer, just written.
+    if token.is_null() { 0 } else { unsafe { *token } }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -397,15 +451,22 @@ unsafe extern "system" fn register_device_callback(
 ) -> i32 {
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
-    if hub.host == 0 {
-        return core_registration(token);
+    let scripted = scripted::answers(kind, device);
+    let hr = if hub.host == 0 || scripted::is_device(device) {
+        core_registration(token)
+    } else {
+        let (h, f) =
+            host!(hub, "RegisterDeviceCallback", unsafe extern "system" fn(usize, usize, u32, u32, u32, usize, usize, *mut u64) -> i32);
+        // SAFETY: the PC's method, with the caller's arguments and the trampoline in front.
+        let hr = register_through(token, callback, context, on_device as *const () as usize, false, |c, t| unsafe {
+            f(h, device, kind, status_filter, enumeration, c, t, token)
+        });
+        if hr < 0 && scripted { core_registration(token) } else { hr }
+    };
+    if scripted && hr >= 0 {
+        scripted::register_device(written(token), device, kind, status_filter, enumeration, context, callback);
     }
-    let (h, f) =
-        host!(hub, "RegisterDeviceCallback", unsafe extern "system" fn(usize, usize, u32, u32, u32, usize, usize, *mut u64) -> i32);
-    // SAFETY: the PC's method, with the caller's arguments and the trampoline in front.
-    register_through(token, callback, context, on_device as *const () as usize, false, |c, t| unsafe {
-        f(h, device, kind, status_filter, enumeration, c, t, token)
-    })
+    hr
 }
 
 unsafe extern "system" fn register_guide_button_callback(
@@ -417,7 +478,7 @@ unsafe extern "system" fn register_guide_button_callback(
 ) -> i32 {
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
-    if hub.host == 0 {
+    if hub.host == 0 || scripted::is_device(device) {
         return core_registration(token);
     }
     let (h, f) = host!(hub, "RegisterGuideButtonCallback", unsafe extern "system" fn(usize, usize, usize, usize, *mut u64) -> i32);
@@ -434,7 +495,7 @@ unsafe extern "system" fn register_keyboard_layout_callback(
 ) -> i32 {
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
-    if hub.host == 0 {
+    if hub.host == 0 || scripted::is_device(device) {
         return core_registration(token);
     }
     let (h, f) = host!(hub, "RegisterKeyboardLayoutCallback", unsafe extern "system" fn(usize, usize, usize, usize, *mut u64) -> i32);
@@ -443,6 +504,7 @@ unsafe extern "system" fn register_keyboard_layout_callback(
 }
 
 unsafe extern "system" fn stop_callback(this: *const Hub, token: u64) {
+    scripted::unregister(token);
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
     if hub.host == 0 || token & CORE_TOKEN != 0 {
@@ -454,6 +516,7 @@ unsafe extern "system" fn stop_callback(this: *const Hub, token: u64) {
 }
 
 unsafe extern "system" fn unregister_callback(this: *const Hub, token: u64, timeout_us: u64) -> bool {
+    scripted::unregister(token);
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
     if hub.host == 0 || token & CORE_TOKEN != 0 {
@@ -518,10 +581,21 @@ fn find_device(this: *const Hub, method: usize, value: usize, out: Out) -> i32 {
 }
 
 unsafe extern "system" fn find_device_from_id(this: *const Hub, id: usize, out: Out) -> i32 {
+    if let Some(d) = scripted::by_id(id) {
+        return scripted::hand_out(d, out);
+    }
     find_device(this, GAME_INPUT.slot("FindDeviceFromId"), id, out)
 }
 
 unsafe extern "system" fn find_device_from_object(this: *const Hub, object: usize, out: Out) -> i32 {
+    if scripted::is_device(object) {
+        if out.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: the caller's out pointer; the script's devices live as long as the process.
+        unsafe { *out = object as *mut c_void };
+        return S_OK;
+    }
     find_device(this, GAME_INPUT.slot("FindDeviceFromObject"), object, out)
 }
 

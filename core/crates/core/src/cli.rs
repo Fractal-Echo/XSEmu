@@ -40,6 +40,10 @@ Options:
                      into this folder of the sandbox: at the --grab-at times, in seconds from the
                      start, when the run stops, and at a crash (setting telemetry.grab: into
                      xsemu-grabs). Only the sandbox is writable once the title runs.
+  --input-script <file>
+                     press the Core's own gamepad and keyboard as the file says, one step a line:
+                     `5s pad A`, `+2s pad dpad_down hold 0.5`, `present 900 key Enter`,
+                     `80s text \"abc\"`; seconds count from the start, as --grab-at's do
 ";
 
 pub fn version_line() -> String {
@@ -60,6 +64,8 @@ pub struct RunOptions {
     /// The sandbox's folder frame grabs go in, and the times into the run they are taken at.
     pub grab: Option<PathBuf>,
     pub grab_at: Vec<Duration>,
+    /// A script of gamepad and keyboard input to play into the Core's GameInput.
+    pub input_script: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,6 +116,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                         }
                         o.grab = Some(v);
                     }
+                    "--input-script" => o.input_script = Some(PathBuf::from(value("--input-script")?)),
                     "--grab-at" => o.grab_at = seconds(&value("--grab-at")?).ok_or("--grab-at takes seconds: 5,30,90")?,
                     "--warp" => o.warp = true,
                     "--overlay" => o.overlay = true,
@@ -160,6 +167,11 @@ mod tests {
             parse(&args(&["run", "--grab", "grabs/run-1", "--grab-at", "5, 0.5", "T"])),
             Ok(Command::Run(RunOptions { grab: Some(_), grab_at, .. })) if grab_at == [Duration::from_secs(5), Duration::from_millis(500)]
         ));
+        assert!(matches!(
+            parse(&args(&["run", "--input-script", r"D:\core-next\menus.txt", "--grab-at", "5", "T"])),
+            Ok(Command::Run(RunOptions { input_script: Some(f), grab_at, .. })) if f == std::path::Path::new(r"D:\core-next\menus.txt") && grab_at.len() == 1
+        ));
+        assert!(parse(&args(&["run", "--input-script"])).is_err());
         assert!(parse(&args(&["run", "--grab-at", "5,x", "T"])).is_err());
         assert!(parse(&args(&["run", "--grab-at", "1e30", "T"])).is_err());
         assert!(parse(&args(&["run", "--grab-at", "inf", "T"])).is_err());

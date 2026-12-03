@@ -136,6 +136,14 @@ const HARVEST: std::time::Duration = std::time::Duration::from_millis(100);
 
 static QUEUES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
+/// `PresentX` calls on every queue, since the process started.
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+/// The title's presents so far.
+pub fn presents() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
+}
+
 impl Queue {
     /// A queue of `kind` the title asked for as type `console`, which its `GetDesc` reports.
     pub fn new(device: ComPtr<Device>, kind: Kind, console: u32, flags: u32, pc_priority: i32) -> windows::core::Result<Queue> {
@@ -515,6 +523,7 @@ unsafe extern "system" fn present_x(p: This, count: u32, planes: *const PlanePar
         let q = this(p);
         let frames = &q.device.inner.frames;
         let value = q.presents.fetch_add(1, Ordering::AcqRel) + 1;
+        PRESENTS.fetch_add(1, Ordering::Relaxed);
         let fence = q.present_fence.clone();
         frames.presented(token, called);
         q.send(Op::Present(ScreenFrame { token, planes, fence, value }, q.device.clone()));
