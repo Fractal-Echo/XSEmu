@@ -246,6 +246,8 @@ fn table_file_is_validated() {
     let at = MODELS * BUCKETS * 2 + 704 + 2 * 5;
     control[at..at + 2].copy_from_slice(&0x00c8u16.to_le_bytes());
     assert_eq!(Tables::parse(&control).err(), Some(Error::TableControl(5)), "mode 0 with a rotation");
+    control[at..at + 2].copy_from_slice(&0x4044u16.to_le_bytes());
+    assert!(Tables::parse(&control).is_ok(), "bits 14 and 15 are not the partition's, as the decoder reads it");
     assert_eq!(TABLES_BYTES, 77_982);
 }
 
