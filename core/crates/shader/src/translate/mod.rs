@@ -23,6 +23,7 @@
 pub mod coverage;
 pub mod descriptors;
 mod dpp;
+mod f16;
 mod formats;
 mod half;
 pub mod hwreg;

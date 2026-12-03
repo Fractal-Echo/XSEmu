@@ -4,6 +4,7 @@
 //! by name. Waves run one after another, lanes in order: a program whose lanes or waves write the same memory gets one
 //! order of the writes, so the cases keep such writes to atomics that don't depend on it.
 
+use super::half_float as hf;
 use crate::container::Wave;
 use crate::isa::{Buf, Dpp, Ds, Exp, Fields, Flat, Mimg, Op, Operand, Sdwa, Smem, Valu, ValuEnc, decode};
 
@@ -397,18 +398,6 @@ fn first_set(x: u32) -> u32 {
 
 fn last_set(x: u32) -> u32 {
     if x == 0 { u32::MAX } else { x.leading_zeros() }
-}
-
-/// `x` as a half when a normal half (or zero) holds it exactly.
-fn exact_half(x: f32) -> Option<u32> {
-    let bits = x.to_bits();
-    let sign = (bits >> 16) & 0x8000;
-    if x == 0.0 {
-        return Some(sign);
-    }
-    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
-    let mant = bits & 0x7F_FFFF;
-    ((1..=30).contains(&exp) && mant & 0x1FFF == 0).then_some(sign | (exp as u32) << 10 | mant >> 13)
 }
 
 /// An SDWA selection's bit offset and width: bytes 0-3, words 0-1, the dword.
@@ -1465,9 +1454,9 @@ impl State {
         }
         let permlane = matches!(name, "v_permlane16_b32" | "v_permlanex16_b32");
         let dot = name.starts_with("v_dot") && !name.contains("f16");
-        let int16 = integer16(name);
-        let saturates = matches!(name, "v_add_nc_u16" | "v_add_nc_i16" | "v_sub_nc_u16" | "v_sub_nc_i16");
-        if (v.opsel != 0 && !permlane && !dot && !int16) || (v.clamp && !saturates) || v.omod != 0 {
+        let sixteen = integer16(name) || float16(name) || (name.starts_with("v_cmp") && name.ends_with("_f16"));
+        let saturates = matches!(name, "v_add_nc_u16" | "v_add_nc_i16" | "v_sub_nc_u16" | "v_sub_nc_i16") || float16(name);
+        if (v.opsel != 0 && !permlane && !dot && !sixteen) || (v.clamp && !saturates) || v.omod != 0 {
             return err(format!("{name} with a modifier the reference doesn't take"));
         }
         self.dpp = None;
@@ -1664,6 +1653,64 @@ impl State {
         Ok(if signed { i64::from(x as u16 as i16) } else { i64::from(x as u16) })
     }
 
+    /// Source `i`'s half bits: the half `opsel` picks, an inline float as its half, with `abs` and `neg` on the sign bit
+    /// where `float`.
+    fn h16(&self, v: &Valu, i: usize, l: usize, float: bool) -> Result<u16, String> {
+        let x = match v.src[i] {
+            Some(Operand::Float(f)) => u32::from(f.half_bits()),
+            _ => self.u(v, i, l)?,
+        };
+        let mut x = (x >> if (v.opsel >> i) & 1 != 0 { 16 } else { 0 }) as u16;
+        let (abs, neg) = ((v.abs >> i) & 1 != 0, (v.neg >> i) & 1 != 0);
+        if (abs || neg) && !float {
+            return err("float modifiers on a 16-bit integer source");
+        }
+        if abs {
+            x &= 0x7FFF;
+        }
+        if neg {
+            x ^= 0x8000;
+        }
+        Ok(x)
+    }
+
+    /// An f16 operation's result: its 16 bits, or the 32 of the packing ones and `v_cvt_f32_f16`.
+    fn f16_lane(&self, name: &str, v: &Valu, l: usize) -> Result<u32, String> {
+        let w = |i: usize| -> Result<f32, String> { Ok(hf::widen(self.h16(v, i, l, true)?)) };
+        let int = |r: i32| if v.clamp { err(format!("{name} with clamp")) } else { Ok(r as u32 & 0xFFFF) };
+        let pack = |lo: i32, hi: i32| (lo as u32 & 0xFFFF) | (hi as u32) << 16;
+        let saturate = |x: f64| {
+            if !v.clamp {
+                x
+            } else if x.is_nan() {
+                0.0
+            } else {
+                x.clamp(0.0, 1.0)
+            }
+        };
+        let signed = name.contains("i16");
+        Ok(match name {
+            "v_ldexp_f16" => hf::narrow(saturate(hf::ldexp(w(0)?, self.h16(v, 1, l, false)? as i16))).into(),
+            "v_frexp_exp_i16_f16" => int(hf::frexp_exp(w(0)?))?,
+            "v_cvt_f16_u16" | "v_cvt_f16_i16" => hf::narrow(saturate(self.half16(v, 0, l, signed)? as f64)).into(),
+            "v_cvt_u16_f16" | "v_cvt_i16_f16" => int(hf::to_int16(w(0)?, signed))?,
+            "v_cvt_norm_i16_f16" | "v_cvt_norm_u16_f16" => int(hf::norm(w(0)?, signed))?,
+            "v_cvt_pknorm_i16_f16" | "v_cvt_pknorm_u16_f16" => pack(hf::norm(w(0)?, signed), hf::norm(w(1)?, signed)),
+            "v_pack_b32_f16" => u32::from(self.h16(v, 0, l, true)?) | u32::from(self.h16(v, 1, l, true)?) << 16,
+            "v_cvt_f16_f32" => hf::narrow(saturate(self.f(v, 0, l)?.into())).into(),
+            "v_cvt_f32_f16" => (saturate(w(0)?.into()) as f32).to_bits(),
+            _ => {
+                let mut s = [0.0; 3];
+                for (i, x) in s.iter_mut().enumerate().filter(|(i, _)| v.src[*i].is_some()) {
+                    *x = w(i)?;
+                }
+                let d = hf::widen(self.v[l][usize::from(v.vdst)] as u16);
+                let k = hf::widen(v.k.unwrap_or(0) as u16);
+                hf::op(name, &s, d, k, v.clamp).ok_or_else(|| missing(name))?.into()
+            }
+        })
+    }
+
     /// A 16-bit integer operation's result: its 16 bits, or the 32 of `v_mad_u32_u16` and `v_mad_i32_i16`.
     fn int16(&self, name: &str, v: &Valu, l: usize) -> Result<u32, String> {
         let signed = name.contains("i16");
@@ -1713,26 +1760,15 @@ impl State {
         Ok(match ty {
             "f32" => {
                 let (a, b) = (self.f(v, 0, l)?, self.f(v, 1, l)?);
-                let un = a.is_nan() || b.is_nan();
-                match cond {
-                    "f" => false,
-                    "lt" => a < b,
-                    "eq" => a == b,
-                    "le" => a <= b,
-                    "gt" => a > b,
-                    "lg" => !un && a != b,
-                    "ge" => a >= b,
-                    "o" => !un,
-                    "u" => un,
-                    "nge" => un || a < b,
-                    "nlg" => un || a == b,
-                    "ngt" => un || a <= b,
-                    "nle" => un || a > b,
-                    "neq" => un || a != b,
-                    "nlt" => un || a >= b,
-                    "tru" => true,
-                    _ => return err(missing(name)),
-                }
+                float_compare(cond, a, b).ok_or_else(|| missing(name))?
+            }
+            "f16" if cond == "class" => {
+                let m = self.h16(v, 1, l, false)?;
+                (m >> hf::class(self.h16(v, 0, l, true)?)) & 1 != 0
+            }
+            "f16" => {
+                let (a, b) = (hf::widen(self.h16(v, 0, l, true)?), hf::widen(self.h16(v, 1, l, true)?));
+                float_compare(cond, a, b).ok_or_else(|| missing(name))?
             }
             "i32" | "u32" | "i16" | "u16" => {
                 let (a, b) = if ty.ends_with("16") {
@@ -1768,6 +1804,9 @@ impl State {
         let med3 = |a: f32, b: f32, c: f32| a.min(b).max(a.max(b).min(c));
         if integer16(name) && !name.starts_with("v_cmp") {
             return Ok((Some(self.int16(name, v, l)?), false));
+        }
+        if float16(name) {
+            return Ok((Some(self.f16_lane(name, v, l)?), false));
         }
         let r: u32 = match name {
             "v_mov_b32" => u(0)?,
@@ -1896,8 +1935,6 @@ impl State {
             "v_ldexp_f32" => ((f64::from(f(0)?) * 2f64.powi(u(1)? as i32)) as f32).to_bits(),
             "v_cvt_f32_i32" => (u(0)? as i32 as f32).to_bits(),
             "v_cvt_f32_u32" => (u(0)? as f32).to_bits(),
-            "v_cvt_f32_f16" => convert(u(0)? & 0xFFFF, 16, "float"),
-            "v_cvt_f16_f32" => exact_half(f(0)?).ok_or("v_cvt_f16_f32 of a value no normal half holds exactly")?,
             "v_cvt_i32_f32" => f(0)? as i32 as u32,
             "v_cvt_u32_f32" => f(0)? as u32,
             "v_cvt_flr_i32_f32" => f(0)?.floor() as i32 as u32,
@@ -1915,6 +1952,42 @@ impl State {
 /// Every bit of a quad (four bits) of which any is set.
 fn whole_quads(m: u64) -> u64 {
     (0..16).filter(|q| (m >> (4 * q)) & 0xF != 0).fold(0, |r, q| r | 0xF << (4 * q))
+}
+
+/// A float compare by its condition, `None` for one there isn't.
+fn float_compare(cond: &str, a: f32, b: f32) -> Option<bool> {
+    let un = a.is_nan() || b.is_nan();
+    Some(match cond {
+        "f" => false,
+        "lt" => a < b,
+        "eq" => a == b,
+        "le" => a <= b,
+        "gt" => a > b,
+        "lg" => !un && a != b,
+        "ge" => a >= b,
+        "o" => !un,
+        "u" => un,
+        "nge" => un || a < b,
+        "nlg" => un || a == b,
+        "ngt" => un || a <= b,
+        "nle" => un || a > b,
+        "neq" => un || a != b,
+        "nlt" => un || a >= b,
+        "tru" => true,
+        _ => return None,
+    })
+}
+
+/// The f16 operations, which read halves as the translator's `f16.rs` takes them.
+fn float16(name: &str) -> bool {
+    name.contains("f16")
+        && !name.starts_with("v_cmp")
+        && !name.contains("pkrtz")
+        && !name.starts_with("v_pk_")
+        && !name.contains("mix")
+        && !name.starts_with("v_dot")
+        && !name.starts_with("v_interp")
+        && name != "v_div_fixup_f16"
 }
 
 /// The 16-bit integer operations: their sources are halves, zero- or sign-extended.

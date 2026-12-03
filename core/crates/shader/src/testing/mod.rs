@@ -6,6 +6,7 @@
 
 pub mod draw;
 pub mod generate;
+mod half_float;
 pub mod reference;
 #[cfg(test)]
 mod tests;
@@ -769,6 +770,8 @@ fn memory_cases() -> Vec<Case> {
         .chain(lane_permute_cases())
         .chain(dot_cases())
         .chain(int16_cases())
+        .chain(f16_cases())
+        .chain(f16_transcendental_cases())
         .chain(format_cases())
         .collect()
 }
@@ -1449,6 +1452,176 @@ fn lds_cases() -> Vec<Case> {
             }
         })
         .collect()
+}
+
+/// The f16 operations on hashed halves with every exponent but infinity's and NaN's, so denormals, zeros and results
+/// past the largest half come up and no NaN is made: `opsel` on sources and destination, `abs`/`neg`, `clamp`, inline
+/// float constants as halves, the `k` forms, conversions both ways (an fp32 spread across the half's whole range by
+/// `v_ldexp_f32`), the packing ones, and compares (`class` too) read back per lane.
+fn f16_cases() -> Vec<Case> {
+    use crate::isa::InlineFloat::*;
+    use Operand::*;
+    let (s, v) = (Sgpr, Vgpr);
+    let mut a = Asm::new();
+    for (r, k) in [(1, 0x9E37_79B9u32), (2, 0x85EB_CA6B), (3, 0xC2B2_AE35)] {
+        a.v("v_mul_lo_u32", r, &[v(0), Literal(k)]);
+        a.v("v_and_b32", r, &[Literal(0xFBFF_FBFF), v(r)]);
+    }
+    a.v("v_subrev_nc_u32", 4, &[Int(32), v(0)]);
+    a.v("v_cvt_f32_i32", 5, &[v(2)]);
+    a.v("v_subrev_nc_u32", 6, &[Int(40), v(0)]);
+    a.v("v_ldexp_f32", 5, &[v(5), v(6)]);
+    let (x, y, z) = (v(1), v(2), v(3));
+    let ops: [(&str, &[Operand], u8, u8, bool); 33] = [
+        ("v_add_f16", &[x, y], 0, 0, false),
+        ("v_add_f16", &[x, y], 0b1011, 0, true),
+        ("v_sub_f16", &[x, y], 0b0001, 0b01, false),
+        ("v_subrev_f16", &[x, Float(One)], 0, 0, false),
+        ("v_mul_f16", &[x, y], 0b0110, 0, false),
+        ("v_mul_f16", &[x, Float(InvTwoPi)], 0b1000, 0, false),
+        ("v_fma_f16", &[x, y, z], 0, 0, false),
+        ("v_fma_f16", &[x, y, z], 0b0101, 0b100, false),
+        ("v_min_f16", &[x, y], 0b0011, 0, false),
+        ("v_max_f16", &[x, Float(NegFour)], 0, 0b01, false),
+        ("v_min3_f16", &[x, y, z], 0b0110, 0, false),
+        ("v_max3_f16", &[x, y, z], 0b1001, 0, false),
+        ("v_med3_f16", &[x, y, z], 0b0010, 0, false),
+        ("v_ldexp_f16", &[x, v(4)], 0b0001, 0, false),
+        ("v_floor_f16", &[x], 0, 0, false),
+        ("v_ceil_f16", &[x], 0b0001, 0, false),
+        ("v_trunc_f16", &[y], 0, 0, false),
+        ("v_rndne_f16", &[y], 0b0001, 0, false),
+        ("v_fract_f16", &[z], 0, 0, false),
+        ("v_frexp_mant_f16", &[z], 0b0001, 0, false),
+        ("v_frexp_exp_i16_f16", &[x], 0, 0, false),
+        ("v_cvt_f16_u16", &[v(0)], 0, 0, false),
+        ("v_cvt_f16_i16", &[x], 0b0001, 0, false),
+        ("v_cvt_u16_f16", &[y], 0, 0, false),
+        ("v_cvt_i16_f16", &[y], 0b0001, 0, false),
+        ("v_cvt_norm_i16_f16", &[z], 0, 0, false),
+        ("v_cvt_norm_u16_f16", &[z], 0b0001, 0, false),
+        ("v_cvt_pknorm_i16_f16", &[x, y], 0b0010, 0, false),
+        ("v_cvt_pknorm_u16_f16", &[x, y], 0, 0, false),
+        ("v_pack_b32_f16", &[x, y], 0b0001, 0b10, false),
+        ("v_cvt_f16_f32", &[v(5)], 0, 0, false),
+        ("v_cvt_f16_f32", &[v(5)], 0b1000, 0b01, false),
+        ("v_cvt_f32_f16", &[x], 0b0001, 0, false),
+    ];
+    let first = 10u8;
+    for d in first..first + ops.len() as u8 + 6 {
+        a.v("v_mov_b32", d, &[z]);
+    }
+    for (k, (name, src, opsel, neg, clamp)) in ops.iter().enumerate() {
+        a.v3(name, first + k as u8, None, src, *neg, 0);
+        a.opsel(*opsel, *clamp);
+    }
+    let mut d = first + ops.len() as u8;
+    a.v("v_fmac_f16", d, &[x, y]);
+    let k = |a: &mut Asm, name: &str, vdst: u8, k: u32| {
+        let valu = Valu { enc: Some(ValuEnc::Vop2), vdst, src: [Some(x), Some(y), None], k: Some(k), ..Valu::default() };
+        a.inst(op(name), Fields::Valu(valu));
+    };
+    k(&mut a, "v_fmamk_f16", d + 1, 0xBC00_3A00);
+    k(&mut a, "v_fmaak_f16", d + 2, 0x0000_0201);
+    d += 3;
+    a.v3("v_cmp_lt_f16", 0, Some(s(20)), &[x, y], 0, 0);
+    a.opsel(0b10, false);
+    a.v3("v_cndmask_b32", d, None, &[Int(0), Int(1), s(20)], 0, 0);
+    a.v3("v_cmp_class_f16", 0, Some(s(22)), &[x, Literal(0x2A5)], 0, 0);
+    a.v3("v_cndmask_b32", d + 1, None, &[Int(0), Int(1), s(22)], 0, 0);
+    a.sop1("s_mov_b64", s(24), Operand::ExecLo);
+    a.v("v_cmpx_ngt_f16", 0, &[y, x]);
+    a.v("v_mov_b32", d + 2, &[Int(7)]);
+    a.sop1("s_mov_b64", Operand::ExecLo, s(24));
+    let code = a.finish();
+    let dump: Vec<Operand> = (first..d + 3).map(v).collect();
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| Case {
+            pixel: None,
+            name: format!("f16-{}", wave.lanes()),
+            code: code.clone(),
+            wave,
+            threads: 64,
+            groups: 1,
+            user_data: Vec::new(),
+            floats: vec![false; dump.len()],
+            dump: dump.clone(),
+            memory: Vec::new(),
+            images: Vec::new(),
+        })
+        .collect()
+}
+
+/// The transcendental f16 operations on inputs from title memory, each lane's chosen so the exact result is at least
+/// 1/16 of a half's unit from a rounding midpoint (and, for the periodic and logarithmic ones, at least 1/16 from 0),
+/// so a host's fp32 function, a few fp32 units off, narrows to the same half as the exact value does.
+fn f16_transcendental_cases() -> Vec<Case> {
+    use Operand::*;
+    type Exact = fn(f64) -> f64;
+    let ops: [(&str, Exact, fn(u32) -> f64); 7] = [
+        ("v_rcp_f16", |x| 1.0 / x, |h| f64::from(h % 4096) / 64.0 - 32.0),
+        ("v_sqrt_f16", f64::sqrt, |h| f64::from(h % 60000) / 8.0),
+        ("v_rsq_f16", |x| 1.0 / x.sqrt(), |h| f64::from(h % 60000 + 1) / 64.0),
+        ("v_log_f16", f64::log2, |h| f64::from(h % 30000 + 1) / 256.0),
+        ("v_exp_f16", f64::exp2, |h| f64::from(h % 3000) / 100.0 - 15.0),
+        ("v_sin_f16", |x| (x * std::f64::consts::TAU).sin(), |h| f64::from(h % 4000) / 1000.0 - 2.0),
+        ("v_cos_f16", |x| (x * std::f64::consts::TAU).cos(), |h| f64::from(h % 4000) / 1000.0 - 2.0),
+    ];
+    let mut inputs = vec![[0u16; 8]; 64];
+    for (k, (_, exact, pick)) in ops.iter().enumerate() {
+        let mut seed = 0x1234_5678u32.wrapping_add((k as u32).wrapping_mul(0x9E37_79B9));
+        for lane in inputs.iter_mut() {
+            lane[k] = loop {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let h = half_float::narrow(pick(seed >> 8));
+                let r = exact(f64::from(half_float::widen(h)));
+                if let Some(true) = clear_of_midpoints(r, k >= 3) {
+                    break h;
+                }
+            };
+        }
+    }
+    let memory: Vec<u8> = inputs.iter().flat_map(|l| l.iter().flat_map(|h| h.to_le_bytes())).collect();
+    let mut a = Asm::new();
+    a.v("v_lshlrev_b32", 1, &[Int(4), Vgpr(0)]);
+    a.global("global_load_dwordx4", 2, 0, 1, Some(Sgpr(0)), 0);
+    for (k, (name, _, _)) in ops.iter().enumerate() {
+        a.v("v_mov_b32", 10 + k as u8, &[Literal(0xA5A5_0000)]);
+        a.v3(name, 10 + k as u8, None, &[Vgpr(2 + k as u8 / 2)], 0, 0);
+        a.opsel((k % 2) as u8, false);
+    }
+    let code = a.finish();
+    let dump: Vec<Operand> = (10..17).map(Vgpr).collect();
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| Case {
+            pixel: None,
+            name: format!("f16-transcendental-{}", wave.lanes()),
+            code: code.clone(),
+            wave,
+            threads: 64,
+            groups: 1,
+            user_data: vec![RANGE_PAGE as u32, (RANGE_PAGE >> 32) as u32],
+            floats: vec![false; dump.len()],
+            dump: dump.clone(),
+            memory: vec![(RANGE_PAGE, memory.clone())],
+            images: Vec::new(),
+        })
+        .collect()
+}
+
+/// Whether exact `r` is at least 1/16 of a half's unit from the midpoints between halves (and, with `away_from_0`, at
+/// least 1/16 from 0); `None` past the halves' range.
+fn clear_of_midpoints(r: f64, away_from_0: bool) -> Option<bool> {
+    let a = r.abs();
+    if !r.is_finite() || a >= 65504.0 || (away_from_0 && a < 1.0 / 16.0) {
+        return None;
+    }
+    let binade = ((a.to_bits() >> 52) & 0x7FF) as i32 - 1023;
+    let unit = if a >= 2f64.powi(-14) { 2f64.powi(binade - 10) } else { 2f64.powi(-24) };
+    let frac = (a / unit).fract();
+    Some((frac - 0.5).abs() >= 1.0 / 16.0)
 }
 
 /// The 16-bit integer operations on hashed lanes, with `opsel` picking each source's half and the destination's, which

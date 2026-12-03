@@ -327,6 +327,21 @@ impl InlineFloat {
         InlineFloat::InvTwoPi,
     ];
 
+    /// The constant as a half, as an f16 operation reads it.
+    pub fn half_bits(self) -> u16 {
+        match self {
+            InlineFloat::Half => 0x3800,
+            InlineFloat::NegHalf => 0xB800,
+            InlineFloat::One => 0x3C00,
+            InlineFloat::NegOne => 0xBC00,
+            InlineFloat::Two => 0x4000,
+            InlineFloat::NegTwo => 0xC000,
+            InlineFloat::Four => 0x4400,
+            InlineFloat::NegFour => 0xC400,
+            InlineFloat::InvTwoPi => 0x3118,
+        }
+    }
+
     pub fn value(self) -> f32 {
         match self {
             InlineFloat::Half => 0.5,

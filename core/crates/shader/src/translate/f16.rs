@@ -1,0 +1,456 @@
+//! The f16 VALU operations. An f16 source is the half `opsel` picks (the low one in VOP1 and VOP2), an inline float
+//! constant being its half-precision value (LLVM's `getInlineEncodingV216`: "for F16 instructions: corresponding
+//! half-precision float values in the LSBs, 0 in the MSBs"), with `abs` and `neg` on its sign bit. The host has no
+//! 16-bit floats, so a value is widened to fp32 exactly, computed there and narrowed back to the nearest even half in
+//! integer arithmetic, NaNs quieted with their payload's top bits kept. One fp32 operation and that rounding give the
+//! correctly rounded half for addition, subtraction, multiplication, division and square root (24 bits are at least
+//! 2 * 11 + 2); a fused multiply-add's sum is rounded to odd in fp32 first (its error found exactly), which narrows
+//! correctly too. The transcendental ones are the host's fp32 function, narrowed. fp16 denormals are kept: a program
+//! that flushes them is refused (`hwreg.rs`). The result goes to a half of the destination as `half.rs`'s do; `clamp`
+//! saturates it; output modifiers are refused but on `v_cvt_f32_f16`'s fp32 result. Under SDWA a source is the part it
+//! selects and the result goes to the part it names.
+
+use super::half::{int16, out16};
+use super::vector::{acc_bits, read, source};
+use super::{Ctx, RN, Refusal, Result};
+use crate::dxil::{BinOp, CastOp, Pred, Value};
+use crate::isa::{Op, Operand, Valu};
+
+/// The f16 operations this module lowers.
+pub(super) fn takes(op: Op) -> bool {
+    let name = op.name();
+    name.contains("f16")
+        && !name.starts_with("v_cmp")
+        && !name.contains("pkrtz")
+        && !name.starts_with("v_pk_")
+        && !name.contains("mix")
+        && !name.starts_with("v_dot")
+        && !name.starts_with("v_interp")
+        && op != Op::VDivFixupF16
+}
+
+pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
+    let name = op.name();
+    let s = |cx: &mut Ctx<'_, '_>, i| src(cx, v, i);
+    let r = match name {
+        "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" => {
+            let (a, b) = (s(cx, 0)?, s(cx, 1)?);
+            match name {
+                "v_add_f16" => cx.b.bin(BinOp::Add, a, b),
+                "v_sub_f16" => cx.b.bin(BinOp::Sub, a, b),
+                "v_subrev_f16" => cx.b.bin(BinOp::Sub, b, a),
+                _ => cx.b.bin(BinOp::Mul, a, b),
+            }
+        }
+        "v_fma_f16" | "v_fmac_f16" | "v_fmamk_f16" | "v_fmaak_f16" => {
+            let (a, b) = (s(cx, 0)?, s(cx, 1)?);
+            let k = || v.k.map(|k| k & 0xFFFF).ok_or(Refusal::Form(op, "a missing constant"));
+            let (a, b, c) = match name {
+                "v_fma_f16" => (a, b, s(cx, 2)?),
+                "v_fmac_f16" => {
+                    let d = acc_bits(cx, v);
+                    let m = cx.i32(0xFFFF);
+                    let d = cx.b.bin(BinOp::And, d, m);
+                    (a, b, widen(cx, d))
+                }
+                "v_fmamk_f16" => {
+                    let k = cx.i32(k()?.into());
+                    (a, widen(cx, k), b)
+                }
+                _ => {
+                    let k = cx.i32(k()?.into());
+                    (a, b, widen(cx, k))
+                }
+            };
+            fma(cx, a, b, c)
+        }
+        "v_min_f16" | "v_max_f16" => {
+            let (a, b) = (s(cx, 0)?, s(cx, 1)?);
+            binary(cx, if name == "v_min_f16" { 36 } else { 35 }, a, b)
+        }
+        "v_min3_f16" | "v_max3_f16" | "v_med3_f16" => {
+            let (a, b, c) = (s(cx, 0)?, s(cx, 1)?, s(cx, 2)?);
+            match name {
+                "v_min3_f16" | "v_max3_f16" => {
+                    let code = if name == "v_min3_f16" { 36 } else { 35 };
+                    let t = binary(cx, code, a, b);
+                    binary(cx, code, t, c)
+                }
+                _ => {
+                    let lo = binary(cx, 36, a, b);
+                    let hi = binary(cx, 35, a, b);
+                    let t = binary(cx, 36, hi, c);
+                    binary(cx, 35, lo, t)
+                }
+            }
+        }
+        "v_ldexp_f16" => {
+            let a = s(cx, 0)?;
+            let n = bits(cx, v, 1, false)?;
+            let k = cx.i32(16);
+            let n = cx.b.bin(BinOp::Shl, n, k);
+            let n = cx.b.bin(BinOp::AShr, n, k);
+            let (lo, hi) = (cx.i32(-64), cx.i32(64));
+            let n = cx.op_call("dx.op.binary.i32", 37, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[n, lo]);
+            let n = cx.op_call("dx.op.binary.i32", 38, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[n, hi]);
+            let bias = cx.i32(127);
+            let e = cx.b.bin(BinOp::Add, n, bias);
+            let k = cx.i32(23);
+            let e = cx.b.bin(BinOp::Shl, e, k);
+            let p = cx.bitcast(e, cx.t.f32);
+            cx.b.bin(BinOp::Mul, a, p)
+        }
+        "v_rcp_f16" => {
+            let a = s(cx, 0)?;
+            let one = cx.f32(1.0);
+            cx.b.bin(BinOp::SDiv, one, a)
+        }
+        "v_sqrt_f16" | "v_rsq_f16" | "v_log_f16" | "v_exp_f16" | "v_floor_f16" | "v_ceil_f16" | "v_trunc_f16" | "v_rndne_f16" => {
+            let a = s(cx, 0)?;
+            let code = match name {
+                "v_sqrt_f16" => 24,
+                "v_rsq_f16" => 25,
+                "v_log_f16" => 23,
+                "v_exp_f16" => 21,
+                "v_floor_f16" => 27,
+                "v_ceil_f16" => 28,
+                "v_trunc_f16" => 29,
+                _ => 26,
+            };
+            unary(cx, code, a)
+        }
+        "v_fract_f16" => {
+            let a = s(cx, 0)?;
+            let floor = unary(cx, 27, a);
+            cx.b.bin(BinOp::Sub, a, floor)
+        }
+        "v_sin_f16" | "v_cos_f16" => {
+            let a = s(cx, 0)?;
+            let k = cx.f32(std::f32::consts::TAU);
+            let rad = cx.b.bin(BinOp::Mul, a, k);
+            unary(cx, if name == "v_sin_f16" { 13 } else { 12 }, rad)
+        }
+        "v_frexp_mant_f16" => {
+            let a = s(cx, 0)?;
+            let b = cx.bitcast(a, cx.t.i32);
+            let (k, exp, zero) = (cx.i32(0x7F80_0000), cx.i32(0x7FFF_FFFF), cx.i32(0));
+            let e = cx.b.bin(BinOp::And, b, k);
+            let special = cx.b.cmp(Pred::IEq, e, k);
+            let magnitude = cx.b.bin(BinOp::And, b, exp);
+            let is_zero = cx.b.cmp(Pred::IEq, magnitude, zero);
+            let keep = cx.b.bin(BinOp::Or, special, is_zero);
+            let m = cx.i32(0x807F_FFFFu32 as i32 as i64);
+            let mant = cx.b.bin(BinOp::And, b, m);
+            let half = cx.i32(0x3F00_0000);
+            let mant = cx.b.bin(BinOp::Or, mant, half);
+            let r = cx.b.select(keep, b, mant);
+            cx.bitcast(r, cx.t.f32)
+        }
+        "v_frexp_exp_i16_f16" => {
+            let a = s(cx, 0)?;
+            let b = cx.bitcast(a, cx.t.i32);
+            let k = cx.i32(23);
+            let e = cx.b.bin(BinOp::LShr, b, k);
+            let m = cx.i32(0xFF);
+            let e = cx.b.bin(BinOp::And, e, m);
+            let bias = cx.i32(126);
+            let r = cx.b.bin(BinOp::Sub, e, bias);
+            let (zero, max) = (cx.i32(0), cx.i32(0xFF));
+            let none = cx.b.cmp(Pred::IEq, e, zero);
+            let special = cx.b.cmp(Pred::IEq, e, max);
+            let none = cx.b.bin(BinOp::Or, none, special);
+            let r = cx.b.select(none, zero, r);
+            return int_out(cx, v, r);
+        }
+        "v_cvt_f16_u16" | "v_cvt_f16_i16" => {
+            let signed = name == "v_cvt_f16_i16";
+            let x = int16(cx, v, 0, signed)?;
+            cx.b.cast(if signed { CastOp::SIToFP } else { CastOp::UIToFP }, x, cx.t.f32)
+        }
+        "v_cvt_u16_f16" | "v_cvt_i16_f16" => {
+            let a = s(cx, 0)?;
+            let r = to_int16(cx, a, name == "v_cvt_i16_f16");
+            return int_out(cx, v, r);
+        }
+        "v_cvt_norm_i16_f16" | "v_cvt_norm_u16_f16" => {
+            let a = s(cx, 0)?;
+            let r = norm(cx, a, name == "v_cvt_norm_i16_f16");
+            return int_out(cx, v, r);
+        }
+        "v_cvt_pknorm_i16_f16" | "v_cvt_pknorm_u16_f16" => {
+            let signed = name == "v_cvt_pknorm_i16_f16";
+            let (a, b) = (s(cx, 0)?, s(cx, 1)?);
+            let (lo, hi) = (norm(cx, a, signed), norm(cx, b, signed));
+            return packed(cx, v, op, lo, hi);
+        }
+        "v_pack_b32_f16" => {
+            let (lo, hi) = (bits(cx, v, 0, true)?, bits(cx, v, 1, true)?);
+            return packed(cx, v, op, lo, hi);
+        }
+        "v_cvt_f16_f32" => super::vector::f(cx, v, 0)?,
+        "v_cvt_f32_f16" => {
+            let a = s(cx, 0)?;
+            if v.opsel & 8 != 0 {
+                return Err(Refusal::Form(op, "the high half of a 32-bit result"));
+            }
+            return super::vector::fout(cx, v, a);
+        }
+        _ => return Err(Refusal::Op(op)),
+    };
+    if v.omod != 0 {
+        return Err(Refusal::Form(op, "an output modifier on a 16-bit result"));
+    }
+    let r = if v.clamp { cx.op_call("dx.op.unary.f32", 7, cx.t.f32, &[cx.t.f32], RN, &[r]) } else { r };
+    let h = narrow(cx, r);
+    out16(cx, v, h);
+    Ok(())
+}
+
+/// Writes a 16-bit integer result; `clamp` there is refused.
+fn int_out(cx: &mut Ctx<'_, '_>, v: &Valu, r: Value) -> Result<()> {
+    if v.clamp || v.omod != 0 {
+        return Err(Refusal::Form(cx.op, "an integer clamp or output modifier"));
+    }
+    out16(cx, v, r);
+    Ok(())
+}
+
+/// Writes two 16-bit results packed into the whole destination, `lo` in the low half.
+fn packed(cx: &mut Ctx<'_, '_>, v: &Valu, op: Op, lo: Value, hi: Value) -> Result<()> {
+    if v.clamp || v.omod != 0 || v.opsel & 8 != 0 {
+        return Err(Refusal::Form(op, "a clamp, an output modifier or a high half on a packed result"));
+    }
+    let m = cx.i32(0xFFFF);
+    let lo = cx.b.bin(BinOp::And, lo, m);
+    let k = cx.i32(16);
+    let hi = cx.b.bin(BinOp::Shl, hi, k);
+    let r = cx.b.bin(BinOp::Or, lo, hi);
+    cx.vdst(v.vdst, r);
+    Ok(())
+}
+
+/// Source `i`'s half bits (an i32, zero-extended): the half `opsel` picks, an inline float as its half, with `abs` and
+/// `neg` on the sign bit where `float` (and refused otherwise).
+pub(super) fn bits(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize, float: bool) -> Result<Value> {
+    let x = match source(cx, v, i)? {
+        Operand::Float(f) => cx.i32(f.half_bits().into()),
+        _ => read(cx, v, i)?,
+    };
+    let x = if (v.opsel >> i) & 1 != 0 {
+        let k = cx.i32(16);
+        cx.b.bin(BinOp::LShr, x, k)
+    } else {
+        x
+    };
+    let m = cx.i32(0xFFFF);
+    let mut x = cx.b.bin(BinOp::And, x, m);
+    let (abs, neg) = ((v.abs >> i) & 1 != 0, (v.neg >> i) & 1 != 0);
+    if (abs || neg) && !float {
+        return Err(Refusal::Form(cx.op, "float modifiers on an integer source"));
+    }
+    if abs {
+        let m = cx.i32(0x7FFF);
+        x = cx.b.bin(BinOp::And, x, m);
+    }
+    if neg {
+        let m = cx.i32(0x8000);
+        x = cx.b.bin(BinOp::Xor, x, m);
+    }
+    Ok(x)
+}
+
+/// Source `i` as an f16 widened to fp32.
+pub(super) fn src(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
+    let h = bits(cx, v, i, true)?;
+    Ok(widen(cx, h))
+}
+
+/// The fp32 value of half bits `h` (an i32 holding them in its low 16 bits), exactly: a denormal half is a normal
+/// float, its significand times 2^-24.
+pub(super) fn widen(cx: &mut Ctx<'_, '_>, h: Value) -> Value {
+    let k = |cx: &mut Ctx<'_, '_>, x: i64| cx.i32(x);
+    let (k16, k10, k13, k23) = (k(cx, 16), k(cx, 10), k(cx, 13), k(cx, 23));
+    let sign = k(cx, 0x8000);
+    let sign = cx.b.bin(BinOp::And, h, sign);
+    let sign = cx.b.bin(BinOp::Shl, sign, k16);
+    let e = cx.b.bin(BinOp::LShr, h, k10);
+    let m31 = k(cx, 31);
+    let e = cx.b.bin(BinOp::And, e, m31);
+    let m = k(cx, 0x3FF);
+    let m = cx.b.bin(BinOp::And, h, m);
+    let mant = cx.b.bin(BinOp::Shl, m, k13);
+    let bias = k(cx, 112);
+    let biased = cx.b.bin(BinOp::Add, e, bias);
+    let biased = cx.b.bin(BinOp::Shl, biased, k23);
+    let normal = cx.b.bin(BinOp::Or, biased, mant);
+    let inf = k(cx, 0x7F80_0000);
+    let special = cx.b.bin(BinOp::Or, inf, mant);
+    let tiny = cx.b.cast(CastOp::UIToFP, m, cx.t.f32);
+    let scale = cx.f32(1.0 / 16_777_216.0);
+    let tiny = cx.b.bin(BinOp::Mul, tiny, scale);
+    let tiny = cx.bitcast(tiny, cx.t.i32);
+    let zero = k(cx, 0);
+    let is_tiny = cx.b.cmp(Pred::IEq, e, zero);
+    let is_special = cx.b.cmp(Pred::IEq, e, m31);
+    let r = cx.b.select(is_tiny, tiny, normal);
+    let r = cx.b.select(is_special, special, r);
+    let r = cx.b.bin(BinOp::Or, r, sign);
+    cx.bitcast(r, cx.t.f32)
+}
+
+/// The half nearest fp32 `x` (ties to even), as bits in an i32: past the largest half it is infinity, below the
+/// smallest denormal's half 0; a NaN stays a NaN, quieted, with its payload's top 9 bits.
+pub(super) fn narrow(cx: &mut Ctx<'_, '_>, x: Value) -> Value {
+    let k = |cx: &mut Ctx<'_, '_>, x: i64| cx.i32(x);
+    let b = cx.bitcast(x, cx.t.i32);
+    let k16 = k(cx, 16);
+    let sign = cx.b.bin(BinOp::LShr, b, k16);
+    let m = k(cx, 0x8000);
+    let sign = cx.b.bin(BinOp::And, sign, m);
+    let m = k(cx, 0x7FFF_FFFF);
+    let a = cx.b.bin(BinOp::And, b, m);
+    let k13 = k(cx, 13);
+    let payload = cx.b.bin(BinOp::LShr, a, k13);
+    let m = k(cx, 0x1FF);
+    let payload = cx.b.bin(BinOp::And, payload, m);
+    let quiet = k(cx, 0x7E00);
+    let nan = cx.b.bin(BinOp::Or, quiet, payload);
+    let odd = cx.b.bin(BinOp::LShr, a, k13);
+    let one = k(cx, 1);
+    let odd = cx.b.bin(BinOp::And, odd, one);
+    let round = k(cx, 0xFFF);
+    let r = cx.b.bin(BinOp::Add, a, round);
+    let r = cx.b.bin(BinOp::Add, r, odd);
+    let rebias = k(cx, 0x3800_0000);
+    let r = cx.b.bin(BinOp::Sub, r, rebias);
+    let normal = cx.b.bin(BinOp::LShr, r, k13);
+    let k23 = k(cx, 23);
+    let e = cx.b.bin(BinOp::LShr, a, k23);
+    let m = k(cx, 0x7F_FFFF);
+    let mant = cx.b.bin(BinOp::And, a, m);
+    let implicit = k(cx, 0x80_0000);
+    let mant = cx.b.bin(BinOp::Or, mant, implicit);
+    let k126 = k(cx, 126);
+    let shift = cx.b.bin(BinOp::Sub, k126, e);
+    let k31 = k(cx, 31);
+    let shift = cx.op_call("dx.op.binary.i32", 38, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[shift, k31]);
+    let q = cx.b.bin(BinOp::LShr, mant, shift);
+    let unit = cx.b.bin(BinOp::Shl, one, shift);
+    let below = cx.b.bin(BinOp::Sub, unit, one);
+    let rest = cx.b.bin(BinOp::And, mant, below);
+    let half = cx.b.bin(BinOp::LShr, unit, one);
+    let over = cx.b.cmp(Pred::IUgt, rest, half);
+    let tie = cx.b.cmp(Pred::IEq, rest, half);
+    let q_odd = cx.b.bin(BinOp::And, q, one);
+    let zero = k(cx, 0);
+    let q_odd = cx.b.cmp(Pred::INe, q_odd, zero);
+    let tie_up = cx.b.bin(BinOp::And, tie, q_odd);
+    let up = cx.b.bin(BinOp::Or, over, tie_up);
+    let up = cx.zext(up, cx.t.i32);
+    let tiny = cx.b.bin(BinOp::Add, q, up);
+    let (k_nan, k_inf, k_normal) = (k(cx, 0x7F80_0000), k(cx, 0x477F_F000), k(cx, 0x3880_0000));
+    let is_normal = cx.b.cmp(Pred::IUge, a, k_normal);
+    let h = cx.b.select(is_normal, normal, tiny);
+    let is_inf = cx.b.cmp(Pred::IUge, a, k_inf);
+    let inf = k(cx, 0x7C00);
+    let h = cx.b.select(is_inf, inf, h);
+    let is_nan = cx.b.cmp(Pred::IUgt, a, k_nan);
+    let h = cx.b.select(is_nan, nan, h);
+    cx.b.bin(BinOp::Or, h, sign)
+}
+
+/// `a * b + c` of fp32 values widened from halves, its sum rounded to odd: `a * b` is exact (22 bits), the sum's
+/// rounding error is found exactly (Knuth's two-sum, every term far above fp32's denormals), and an inexact sum with an
+/// even last bit steps one unit toward the error. Narrowing that rounds as narrowing the exact value would.
+fn fma(cx: &mut Ctx<'_, '_>, a: Value, b: Value, c: Value) -> Value {
+    let p = cx.b.bin(BinOp::Mul, a, b);
+    let s = cx.b.bin(BinOp::Add, p, c);
+    let bb = cx.b.bin(BinOp::Sub, s, p);
+    let back = cx.b.bin(BinOp::Sub, s, bb);
+    let ep = cx.b.bin(BinOp::Sub, p, back);
+    let ec = cx.b.bin(BinOp::Sub, c, bb);
+    let err = cx.b.bin(BinOp::Add, ep, ec);
+    let bits = cx.bitcast(s, cx.t.i32);
+    let (one, zero) = (cx.i32(1), cx.i32(0));
+    let last = cx.b.bin(BinOp::And, bits, one);
+    let even = cx.b.cmp(Pred::IEq, last, zero);
+    let fz = cx.f32(0.0);
+    let inexact = cx.b.cmp(Pred::FOne, err, fz);
+    let m = cx.i32(0x7F80_0000);
+    let e = cx.b.bin(BinOp::And, bits, m);
+    let finite = cx.b.cmp(Pred::INe, e, m);
+    let step = cx.b.bin(BinOp::And, even, inexact);
+    let step = cx.b.bin(BinOp::And, step, finite);
+    let s_neg = cx.b.cmp(Pred::FOlt, s, fz);
+    let e_neg = cx.b.cmp(Pred::FOlt, err, fz);
+    let away = cx.b.cmp(Pred::IEq, s_neg, e_neg);
+    let minus = cx.i32(-1);
+    let delta = cx.b.select(away, one, minus);
+    let delta = cx.b.select(step, delta, zero);
+    let bits = cx.b.bin(BinOp::Add, bits, delta);
+    cx.bitcast(bits, cx.t.f32)
+}
+
+fn unary(cx: &mut Ctx<'_, '_>, code: i64, x: Value) -> Value {
+    cx.op_call("dx.op.unary.f32", code, cx.t.f32, &[cx.t.f32], RN, &[x])
+}
+
+fn binary(cx: &mut Ctx<'_, '_>, code: i64, a: Value, b: Value) -> Value {
+    cx.op_call("dx.op.binary.f32", code, cx.t.f32, &[cx.t.f32, cx.t.f32], RN, &[a, b])
+}
+
+/// fp32 `a` truncated to a signed or unsigned short, saturating, a NaN giving 0.
+fn to_int16(cx: &mut Ctx<'_, '_>, a: Value, signed: bool) -> Value {
+    let (lo, hi) = if signed { (-32768.0, 32767.0) } else { (0.0, 65535.0) };
+    let (lo, hi) = (cx.f32(lo), cx.f32(hi));
+    let x = binary(cx, 35, a, lo);
+    let x = binary(cx, 36, x, hi);
+    let x = cx.b.cast(CastOp::FPToSI, x, cx.t.i32);
+    let nan = cx.b.cmp(Pred::FUno, a, a);
+    let zero = cx.i32(0);
+    cx.b.select(nan, zero, x)
+}
+
+/// fp32 `a` as a normalized short: clamped to [-1, 1] (or [0, 1]), scaled by 32767 (or 65535) and rounded to nearest
+/// even, as `v_cvt_pknorm_i16_f32` does.
+fn norm(cx: &mut Ctx<'_, '_>, a: Value, signed: bool) -> Value {
+    let (lo, scale) = if signed { (-1.0, 32767.0) } else { (0.0, 65535.0) };
+    let (lo, hi, scale) = (cx.f32(lo), cx.f32(1.0), cx.f32(scale));
+    let x = binary(cx, 35, a, lo);
+    let x = binary(cx, 36, x, hi);
+    let x = cx.b.bin(BinOp::Mul, x, scale);
+    let x = unary(cx, 26, x);
+    cx.b.cast(CastOp::FPToSI, x, cx.t.i32)
+}
+
+/// `v_cmp_class_f16`: whether `h`'s class (as `vector::class` numbers them) is in the mask.
+pub(super) fn class(cx: &mut Ctx<'_, '_>, h: Value, mask: Value) -> Value {
+    let k = |cx: &mut Ctx<'_, '_>, x: i64| cx.i32(x);
+    let (k10, k15, k31, k9, zero, one) = (k(cx, 10), k(cx, 15), k(cx, 31), k(cx, 9), k(cx, 0), k(cx, 1));
+    let e = cx.b.bin(BinOp::LShr, h, k10);
+    let e = cx.b.bin(BinOp::And, e, k31);
+    let m = k(cx, 0x3FF);
+    let mant = cx.b.bin(BinOp::And, h, m);
+    let neg = cx.b.bin(BinOp::LShr, h, k15);
+    let neg = cx.b.bin(BinOp::And, neg, one);
+    let neg = cx.b.cmp(Pred::INe, neg, zero);
+    let e_max = cx.b.cmp(Pred::IEq, e, k31);
+    let e_zero = cx.b.cmp(Pred::IEq, e, zero);
+    let m_zero = cx.b.cmp(Pred::IEq, mant, zero);
+    let quiet = cx.b.bin(BinOp::LShr, mant, k9);
+    let pick = |cx: &mut Ctx<'_, '_>, c: Value, a: i64, b: i64| {
+        let (a, b) = (cx.i32(a), cx.i32(b));
+        cx.b.select(c, a, b)
+    };
+    let normal = pick(cx, neg, 3, 8);
+    let denorm = pick(cx, neg, 4, 7);
+    let zero_c = pick(cx, neg, 5, 6);
+    let inf = pick(cx, neg, 2, 9);
+    let small = cx.b.select(m_zero, zero_c, denorm);
+    let r = cx.b.select(e_zero, small, normal);
+    let special = cx.b.select(m_zero, inf, quiet);
+    let r = cx.b.select(e_max, special, r);
+    let bit = cx.b.bin(BinOp::Shl, one, r);
+    let hit = cx.b.bin(BinOp::And, bit, mask);
+    cx.b.cmp(Pred::INe, hit, zero)
+}
