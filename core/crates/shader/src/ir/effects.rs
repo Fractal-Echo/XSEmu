@@ -558,15 +558,22 @@ fn ds(e: &mut Effects, op: Op, d: &crate::isa::Ds, wave: Wave) {
     }
 }
 
-/// Address VGPRs an image operation reads, in the hardware's order: offset, bias, depth compare value, derivatives,
-/// coordinates, then the LOD or clamp. `a16` makes the coordinates (with the LOD or clamp) 16-bit, two to a VGPR; `g16`
-/// does the same to each direction's derivatives. Ray intersections take a fixed count.
 /// Whether an image operation reads an S# at `ssamp`: the samples, the gathers and the LOD query.
 pub fn reads_sampler(op: Op) -> bool {
     let name = op.name();
     name.contains("sample") || name.contains("gather") || name == "image_get_lod"
 }
 
+/// Whether an indexed operation writes by its index (any register of its destination's file), not only its named
+/// destination: the `movreld`, `movrelsd` and `swaprel` forms.
+pub fn writes_indexed(op: Op) -> bool {
+    use Op::*;
+    matches!(op, SMovreldB32 | SMovreldB64 | SMovrelsd2B32 | VMovreldB32 | VMovrelsdB32 | VMovrelsd2B32 | VSwaprelB32)
+}
+
+/// Address VGPRs an image operation reads, in the hardware's order: offset, bias, depth compare value, derivatives,
+/// coordinates, then the LOD or clamp. `a16` makes the coordinates (with the LOD or clamp) 16-bit, two to a VGPR; `g16`
+/// does the same to each direction's derivatives. Ray intersections take a fixed count.
 pub fn address_count(op: Op, dim: u8, a16: bool) -> u8 {
     let name = op.name();
     if name.contains("bvh64") {

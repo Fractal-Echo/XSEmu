@@ -2,7 +2,7 @@
 //! from the entry, the program's start (a user SGPR or a system value the hardware loaded), or several. The translator
 //! uses it to trace a descriptor's SGPRs back to the load that read them; the census counts what it finds.
 
-use super::effects::{Reg, effects};
+use super::effects::{Reg, effects, writes_indexed};
 use super::{BlockId, Program};
 
 /// The definition of a register that reaches an instruction.
@@ -28,7 +28,7 @@ pub fn source(program: &Program, block: BlockId, index: usize, reg: Reg) -> Sour
 fn last_write(program: &Program, insts: &[crate::isa::Inst], reg: Reg) -> Option<usize> {
     insts.iter().rposition(|i| {
         let e = effects(i, program.wave);
-        e.writes.contains(&reg) || (e.indexed && e.writes.iter().any(|&w| same_file(w, reg)))
+        e.writes.contains(&reg) || (writes_indexed(i.op) && e.writes.iter().any(|&w| same_file(w, reg)))
     })
 }
 
@@ -98,7 +98,7 @@ mod tests {
     }
 
     #[test]
-    fn an_indexed_write_may_be_any_register_of_its_file() {
+    fn an_indexed_write_may_be_any_register_of_its_file_and_an_indexed_read_writes_its_destination() {
         use Operand::*;
         let mut a = Asm::new();
         a.sop1("s_mov_b32", Sgpr(8), Literal(1));
@@ -107,6 +107,12 @@ mod tests {
         let p = program(&a.finish());
         assert_eq!(source(&p, 0, 2, Reg::S(8)), Source::At(0, 1));
         assert_eq!(source(&p, 0, 2, Reg::V(8)), Source::Entry);
+        let mut a = Asm::new();
+        a.sop1("s_movrels_b32", Sgpr(10), Sgpr(0));
+        a.sop1("s_mov_b32", Sgpr(9), Sgpr(4));
+        let p = program(&a.finish());
+        assert_eq!(source(&p, 0, 1, Reg::S(4)), Source::Entry, "an indexed read writes only its destination");
+        assert_eq!(source(&p, 0, 1, Reg::S(10)), Source::At(0, 0));
     }
 
     #[test]
