@@ -702,6 +702,31 @@ unsafe extern "system" fn write32_shader(p: *mut Com<GraphicsList>, address: u64
     write_value(p, SITE, address, u64::from(value), false, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
 }
 
+/// `RSSetShadingRate(rate, combiners)`: the host's, where it shades at variable rates; elsewhere
+/// every pixel is shaded, which costs only time. The combiners may be null (both passthrough).
+unsafe extern "system" fn rs_set_shading_rate(p: *mut Com<GraphicsList>, rate: u32, combiners: *const u32) {
+    const RATES: [u32; 7] = [0x0, 0x1, 0x4, 0x5, 0x6, 0x9, 0xa];
+    let c = if combiners.is_null() {
+        [0, 0]
+    } else {
+        // SAFETY: the title's two combiners.
+        unsafe { [combiners.read_unaligned(), combiners.add(1).read_unaligned()] }
+    };
+    if !RATES.contains(&rate) || c.iter().any(|&c| c > 4) {
+        failures::failed(E_INVALIDARG, "ID3D12GraphicsCommandList::RSSetShadingRate", || format!("rate {rate:#x}, combiners {c:?}"));
+        return;
+    }
+    rec(p).set_shading_rate((D3D12_SHADING_RATE(rate as i32), c.map(|c| D3D12_SHADING_RATE_COMBINER(c as i32))));
+}
+
+/// `RSSetShadingRateX(settings)`: the console's own shading-rate controls. Every pixel is shaded,
+/// which costs only time.
+unsafe extern "system" fn rs_set_shading_rate_x(_: *mut Com<GraphicsList>, _settings: *const c_void) {}
+
+/// `SetShaderScratchSpaceX(flags, address, bytes, waves)`: memory for the console's shaders to
+/// spill into; the host's driver gives its own shaders theirs.
+unsafe extern "system" fn set_shader_scratch_space_x(_: *mut Com<GraphicsList>, _flags: u32, _address: u64, _bytes: u64, _waves: u32) {}
+
 /// Whether the CPU can read `len` bytes at `address`: memory a GPU-only resource has only reserved
 /// can't be polled.
 fn readable(address: u64, len: u64) -> bool {
@@ -897,6 +922,9 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("FillMemoryWith128BitValueX", fill128 as *const () as usize),
         ("ResolveSubresource", resolve_subresource as *const () as usize),
         ("DiscardResource", discard_resource as *const () as usize),
+        ("RSSetShadingRate", rs_set_shading_rate as *const () as usize),
+        ("RSSetShadingRateX", rs_set_shading_rate_x as *const () as usize),
+        ("SetShaderScratchSpaceX", set_shader_scratch_space_x as *const () as usize),
     ]
     .into_iter()
     .chain(queries::<GraphicsList>())

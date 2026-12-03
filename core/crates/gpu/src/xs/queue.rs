@@ -137,7 +137,8 @@ const HARVEST: std::time::Duration = std::time::Duration::from_millis(100);
 static QUEUES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
 impl Queue {
-    pub fn new(device: ComPtr<Device>, kind: Kind, flags: u32, pc_priority: i32) -> windows::core::Result<Queue> {
+    /// A queue of `kind` the title asked for as type `console`, which its `GetDesc` reports.
+    pub fn new(device: ComPtr<Device>, kind: Kind, console: u32, flags: u32, pc_priority: i32) -> windows::core::Result<Queue> {
         let host_desc = D3D12_COMMAND_QUEUE_DESC {
             Type: kind.host(),
             Priority: host_priority(flags, pc_priority),
@@ -172,11 +173,11 @@ impl Queue {
         })
         .map_err(|e| windows::core::Error::new(windows::core::HRESULT(super::com::E_FAIL), e.to_string()))?;
         Ok(Queue {
-            fields: QueueFields { kind: kind.console(), _pad: 0 },
+            fields: QueueFields { kind: console, _pad: 0 },
             host,
             kind,
             name,
-            desc: QueueDesc { kind: kind.console(), priority: pc_priority, flags, node_mask: 0 },
+            desc: QueueDesc { kind: console, priority: pc_priority, flags, node_mask: 0 },
             ops: Some(tx),
             thread: Some(thread),
             streaming: Mutex::new(Vec::new()),

@@ -377,8 +377,8 @@ unsafe extern "system" fn create_queue(p: This, desc: *const QueueDesc, iid: *co
     let hr: Hresult = (move || -> Hresult {
         // SAFETY: the title's description, or null.
         let Some(d) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
-        let Some(kind) = Kind::from_console(d.kind) else { return E_INVALIDARG };
-        made(Queue::new(me(p), kind, d.flags, d.priority), iid, out)
+        let Some(kind) = Kind::of_queue(d.kind) else { return E_INVALIDARG };
+        made(Queue::new(me(p), kind, d.kind, d.flags, d.priority), iid, out)
     })();
     // SAFETY: the title's inputs, read only to describe a failure.
     super::failures::failed(hr, "ID3D12Device::CreateCommandQueue", || {
@@ -397,8 +397,8 @@ unsafe extern "system" fn create_queue_x(p: This, desc: *const QueueDescX, iid: 
     let hr: Hresult = (move || -> Hresult {
         // SAFETY: the title's description, or null.
         let Some(d) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
-        let Some(kind) = Kind::from_console(d.kind) else { return E_INVALIDARG };
-        made(Queue::new(me(p), kind, d.flags, 0), iid, out)
+        let Some(kind) = Kind::of_queue(d.kind) else { return E_INVALIDARG };
+        made(Queue::new(me(p), kind, d.kind, d.flags, 0), iid, out)
     })();
     // SAFETY: the title's inputs, read only to describe a failure.
     super::failures::failed(hr, "ID3D12Device::CreateCommandQueueX", || {
