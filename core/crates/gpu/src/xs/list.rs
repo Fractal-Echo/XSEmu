@@ -353,6 +353,7 @@ impl Recorder {
         let Programs::Compute { program, threads } = &pso.programs else {
             return Err((E_INVALIDARG, "the pipeline set is a graphics pipeline".into()));
         };
+        let host = pso.host()?;
         let (user, bindings) = self.bind(true, &program.layout, HwStage::Cs).map_err(|dword| {
             (E_NOTIMPL, format!("the program's root layout reaches user-data dword {dword}, past the compute stage's registers"))
         })?;
@@ -375,7 +376,7 @@ impl Recorder {
         unsafe {
             l.SetDescriptorHeaps(&[Some(bindless.heap.clone()), Some(bindless.sampler_heap.clone())]);
             l.SetComputeRootSignature(&root);
-            l.SetPipelineState(&pso.host);
+            l.SetPipelineState(host);
             l.SetComputeRootConstantBufferView(USER_DATA_PARAM, b0);
             l.SetComputeRootConstantBufferView(BINDINGS_PARAM, b1);
         }
@@ -399,6 +400,7 @@ impl Recorder {
         let Programs::Graphics(stages) = &pipeline.inner.programs else {
             return Err((E_INVALIDARG, "the pipeline set is a compute pipeline".into()));
         };
+        let host = pipeline.inner.host()?;
         let mut b0s = Vec::with_capacity(stages.len());
         let mut shared: Option<Bindings> = None;
         for (stage, program) in stages {
@@ -448,7 +450,7 @@ impl Recorder {
         unsafe {
             l.SetDescriptorHeaps(&[Some(bindless.heap.clone()), Some(bindless.sampler_heap.clone())]);
             l.SetGraphicsRootSignature(&root);
-            l.SetPipelineState(&pipeline.inner.host);
+            l.SetPipelineState(host);
             for (stage, a) in at {
                 l.SetGraphicsRootConstantBufferView(user_data_param(stage), a);
             }
