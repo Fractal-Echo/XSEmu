@@ -967,7 +967,8 @@ impl State {
             "image_gather4_c_lz" => Some(true),
             _ => None,
         };
-        let sampling = matches!(name, "image_sample_lz" | "image_sample_l") || gather.is_some();
+        let sampling =
+            matches!(name, "image_sample_lz" | "image_sample_l" | "image_sample" | "image_sample_b" | "image_sample_d") || gather.is_some();
         let atomic = name.strip_prefix("image_atomic_");
         if !(sampling || atomic.is_some() || matches!(name, "image_load" | "image_load_mip" | "image_store")) || m.nsa || m.tfe || m.lwe {
             return err(format!("{name} in this form isn't in the reference"));
@@ -1037,11 +1038,18 @@ impl State {
                 _ => (2, Some(2)),
             };
             let size = [width, height, depth];
+            // A sample whose level comes from derivatives reads the image's one level, filtered as both filters say
+            // alike; its bias and derivatives come before the coordinates.
+            let derived = matches!(name, "image_sample" | "image_sample_b" | "image_sample_d");
+            if derived && (filters[0] != filters[1] || m.a16) {
+                return err("a sample with derivatives the reference can't place on the image's one level");
+            }
+            let lead = usize::from(name == "image_sample_b") + if name == "image_sample_d" { 2 * spatial } else { 0 };
             let exec = self.exec();
             for l in (0..self.lanes).filter(|l| exec >> l & 1 != 0) {
                 let f = |k: usize| match m.a16 {
                     true => hf::widen((self.v[l][usize::from(m.vaddr[0]) + k / 2] >> (16 * (k % 2))) as u16),
-                    false => f32::from_bits(self.v[l][usize::from(m.vaddr[0]) + k]),
+                    false => f32::from_bits(self.v[l][usize::from(m.vaddr[0]) + lead + k]),
                 };
                 if let Some(compared) = gather {
                     let at = |k: usize| f(k + usize::from(compared));

@@ -123,6 +123,7 @@ impl Case {
 
     pub fn native(&self) -> NativeProgram {
         let users = self.user_data.len() as u32;
+        let table = RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 };
         let (io, layout) = match &self.pixel {
             Some(px) => {
                 let inputs = (0..px.attributes.len() as u8)
@@ -141,10 +142,9 @@ impl Case {
                 let io = StageIo::Ps { inputs, input_addr: px.input_addr, db_shader_control: 0, patches: Vec::new(), exports: px.exports };
                 let user =
                     RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: users, base_register: 0, user_data: 0, slot: 0 };
-                (io, vec![user])
+                (io, vec![if self.images.is_empty() { user } else { table }])
             }
             None => {
-                let table = RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 };
                 let layout = if self.images.is_empty() { Vec::new() } else { vec![table] };
                 (StageIo::Cs(ComputeIo { rsrc2: users << 1 | 1 << 7 | 1 << 10, threads: [self.threads, 1, 1] }), layout)
             }
@@ -2495,6 +2495,8 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// `s_movk_i32`, `s_bfm_b32`, `s_mov_b64` and `s_mov_b32` of constants) at texel centres, inside and
 /// outside the images: point with wrap, mirror and clamp, bilinear with clamp and an opaque white border, of 2D, 1D and
 /// 2D array images of float formats, at level 0 and at a level past the image's one mip, and of an integer format.
+/// Then samples like them in a pixel program at the level the derivatives pick (the images have one): `image_sample`
+/// (also of the integer image), `image_sample_b` and `image_sample_d` of the 2D array.
 /// Then D16 and A16 loads and stores (of fewer than four channels, the rest written as 0) of unorm, uint and float
 /// images. Then samples through T#s read at SGPR offsets beside a store (out of the image, so the texels stay as filled):
 /// one names the stored image, filtered in the shader through its write view (bilinear with clamp, point with wrap,
@@ -2650,6 +2652,55 @@ fn image_cases() -> Vec<Case> {
         let dump: Vec<Operand> = (4..21).map(v).collect();
         let floats = (4..21).map(|r| r < 17).collect();
         out.push(image_case(format!("image-samples-{wave:?}"), wave, a.finish(), images, dump, floats));
+        let images = vec![
+            image(0, 56, 1, [4, 4, 1], false),
+            image(1, 22, 0, [8, 1, 1], false),
+            image(2, 71, 5, [4, 4, 2], false),
+            image(3, 60, 1, [4, 4, 1], false),
+        ];
+        let mut a = Asm::new();
+        prologue(&mut a, 4);
+        a.sopk("s_movk_i32", Sgpr(48), 1 << 3 | 2 << 6);
+        a.sop2("s_bfm_b32", Sgpr(49), Int(12), Int(12));
+        a.sop1("s_mov_b64", Sgpr(50), Int(0));
+        let bilinear = [2 | 6 << 3, 0xFFF << 12, 1 << 20 | 1 << 22, 2 << 30];
+        for (k, x) in bilinear.into_iter().enumerate() {
+            a.sop1("s_mov_b32", Sgpr(52 + k as u8), Literal(x));
+        }
+        a.v("v_and_b32", 40, &[Int(15), v(0)]);
+        a.v("v_add_nc_u32", 40, &[Int(-4), v(40)]);
+        a.v("v_lshrrev_b32", 41, &[Int(4), v(0)]);
+        a.v("v_add_nc_u32", 41, &[Int(-1), v(41)]);
+        for (d, s, scale) in [(42, 40, 0.25f32), (43, 41, 0.25), (44, 40, 0.125)] {
+            a.v("v_cvt_f32_i32", d, &[v(s)]);
+            a.v("v_add_f32", d, &[Float(crate::isa::InlineFloat::Half), v(d)]);
+            a.v("v_mul_f32", d, &[Literal(scale.to_bits()), v(d)]);
+        }
+        a.v("v_mov_b32", 45, &[Float(crate::isa::InlineFloat::One)]);
+        a.v("v_mov_b32", 46, &[v(42)]);
+        a.v("v_mov_b32", 47, &[v(43)]);
+        a.v("v_and_b32", 48, &[Int(1), v(0)]);
+        a.v("v_cvt_f32_u32", 48, &[v(48)]);
+        a.v("v_add_f32", 48, &[Literal(0.4f32.to_bits()), v(48)]);
+        a.v("v_mov_b32", 60, &[Literal(1.5f32.to_bits())]);
+        a.v("v_mov_b32", 61, &[v(42)]);
+        a.v("v_mov_b32", 62, &[v(43)]);
+        for (k, x) in [0.25f32, 0.0, -0.125, 0.5].into_iter().enumerate() {
+            a.v("v_mov_b32", 64 + k as u8, &[Literal(x.to_bits())]);
+        }
+        a.v("v_mov_b32", 68, &[v(46)]);
+        a.v("v_mov_b32", 69, &[v(47)]);
+        a.v("v_mov_b32", 70, &[v(48)]);
+        a.image("image_sample", 4, 42, 8, 48, 0xF, 1);
+        a.image("image_sample_b", 8, 60, 8, 52, 0xF, 1);
+        a.image("image_sample_d", 12, 64, 24, 52, 0xF, 5);
+        a.image("image_sample", 16, 42, 32, 48, 0xF, 1);
+        let dump: Vec<Operand> = (4..20).map(v).collect();
+        let floats = (4..20).map(|r| r < 16).collect();
+        let mut case = image_case(format!("image-samples-derived-{wave:?}"), wave, a.finish(), images, dump, floats);
+        case.pixel = Some(Pixels { input_addr: 1 << 15, ..Default::default() });
+        case.threads = crate::translate::PIXEL_DUMP_WIDTH;
+        out.push(case);
 
         let images = vec![
             image(0, 56, 1, [8, 8, 1], false),
