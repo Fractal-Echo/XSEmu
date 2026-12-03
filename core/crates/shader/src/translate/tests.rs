@@ -1117,6 +1117,9 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
         refusal(&|a| gather(a, "image_sample_c_d", 8, 0x1, 1)),
         "image_sample_c_d with a compared sample with a bias or derivatives"
     );
+    for name in ["image_sample_c_lz", "image_sample_c_l", "image_sample_c"] {
+        assert_eq!(refusal(&|a| gather(a, name, 8, 0x1, 2)), format!("{name} with a compared sample of a 3D image"));
+    }
     assert_eq!(refusal(&|a| gather(a, "image_sample_l", 8, 0x1, 6)), "image_sample_l with a sample or gather of a multisampled image");
     assert_eq!(refusal(&|a| gather(a, "image_sample_c_cl", 8, 0x1, 1)), "image_sample_c_cl isn't translated yet");
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 32, 0, 0xF, 1)), "image_load with a T# not read from a table or a resource heap");

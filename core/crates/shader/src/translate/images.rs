@@ -22,7 +22,7 @@
 //! coordinates, clamped (`Translated::samples` counts samples), and a compared or cube sample of one reads 0; a write
 //! view has no sampling, so a sample through one is filtered in the shader ([`Filter`]), one from the quad's
 //! derivatives at the level they pick from the read view, every lane of a quad taking the read view where one does, and
-//! a compared one as D3D's comparison filter does: each texel compared, in the format's precision ([`Against`]), and
+//! a compared one as D3D's comparison filter does: each texel compared, a UNORM one as its integers ([`Against`]), and
 //! then the results filtered. The gathers at level 0 or at a level (`image_gather4_lz`, `_l`, compared too, each with
 //! texel offsets `_o`) gather one channel of a 2D image's or 2D array's read view (`TextureGather`, `TextureGatherCmp`
 //! with the S# itself, the offsets 6-bit signed as D3D's programmable gather offsets are; a compared gather of an
@@ -483,6 +483,9 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         }
         if s.compare && matches!(s.lod, Lod::Implicit { bias: true } | Lod::Gradients) {
             return Err(Refusal::Form(op, "a compared sample with a bias or derivatives"));
+        }
+        if s.compare && !s.gather && m.dim == 2 {
+            return Err(Refusal::Form(op, "a compared sample of a 3D image"));
         }
         if (s.compare || s.offset) && m.a16 {
             return Err(Refusal::Form(op, "a compared or offset sample or gather with A16 addresses"));
@@ -1134,17 +1137,20 @@ fn gathered_written(
 }
 
 /// What a compared sample or gather through a write view compares each texel with, as D3D's comparison filter does: the
-/// reference, under the S#'s DEPTH_COMPARE_FUNC, in the T#'s format's precision. For a UNORM format (`scale` 2^n - 1
-/// for its first channel's n bits) the reference is clamped to [0, 1] (a NaN to 0) and both it and the texel are scaled
-/// to the format's integers and rounded to nearest even, as D3D quantizes the reference to the format; any other
-/// format compares the floats as they are.
+/// reference, under the S#'s DEPTH_COMPARE_FUNC. D3D quantizes the reference to the format first, clamped to its range;
+/// for a UNORM format (`scale` 2^n - 1 for the n bits of the channel DST_SEL's x picks) the reference is clamped to
+/// [0, 1] (a NaN to 0) and both it and the texel are scaled to the format's integers and rounded, which gives the same
+/// integers as D3D's FLOAT->UNORM conversion within its tolerance. Only the formats of the buffer table (1-77) have a
+/// width to quantize to: the image-only depth formats (8_24, 24_8) aren't quantized, as the gpu crate makes no views of
+/// them. SNORM and the small floats aren't modelled either; any format but UNORM, and a DST_SEL x of 0 or 1, compares
+/// the floats as they are.
 struct Against {
     /// The reference, quantized for a UNORM format (f32).
     reference: Value,
     func: Value,
-    /// 2^n - 1 for a UNORM format of n bits, else 0 (f32).
+    /// 2^n - 1 for a UNORM channel of n bits, else 0 (f32).
     scale: Value,
-    /// Whether the format is UNORM (i1).
+    /// Whether it compares as a UNORM channel's integers (i1).
     unorm: Value,
 }
 
@@ -1157,12 +1163,22 @@ impl Against {
         let k = cx.i32(0x1FF);
         let format = cx.b.bin(BinOp::And, format, k);
         let element = element(cx, format);
-        let width = element.first_width(cx);
+        let word3 = cx.get(Slot::from(m.srsrc) + 3);
+        let k = cx.i32(7);
+        let sel = cx.b.bin(BinOp::And, word3, k);
+        let k = cx.i32(4);
+        let channel = cx.b.bin(BinOp::Sub, sel, k);
+        let k = cx.i32(3);
+        let channel = cx.b.bin(BinOp::And, channel, k);
+        let width = element.width(cx, channel);
+        let k = cx.i32(4);
+        let picks = cx.b.cmp(Pred::IUge, sel, k);
         let k = cx.i32(UNORM.into());
         let is_unorm = cx.b.cmp(Pred::IEq, element.nf, k);
         let zero = cx.i32(0);
         let has = cx.b.cmp(Pred::INe, width, zero);
         let unorm = cx.b.bin(BinOp::And, is_unorm, has);
+        let unorm = cx.b.bin(BinOp::And, unorm, picks);
         let k = cx.i32(31);
         let width = cx.b.bin(BinOp::And, width, k);
         let one = cx.i32(1);
@@ -1518,10 +1534,10 @@ fn implicit_lod(cx: &mut Ctx<'_, '_>, view: Value, sampler: Value, c: &[Value]) 
 /// A float image's sample at level 0 through the write view `view`, filtered here as `f` says, at the float coordinates
 /// `c`: each axis's one or two texels addressed by its mode, outside the image the border colour, weighted and summed
 /// in the order the reference interpreter sums them, both ways and the one the filter picks kept. A layer is the
-/// nearest one. Its four channels as raw bits. Compared (`compared`, with the T#'s word 3), each texel is the channel
-/// DST_SEL's x picks, outside the image the border colour's red, and is 1.0 where the comparison passes it, else 0,
-/// before it is weighted: percentage-closer filtering, as D3D's comparison filter compares each texel and then
-/// filters, its one result in each channel.
+/// nearest one. Its four channels as raw bits. Compared (`compared`, with the T#'s word 3), each texel (the border colour
+/// outside the image) is the channel DST_SEL's x picks, as [`gathered_written`] picks it, and is 1.0 where the
+/// comparison passes it, else 0, before it is weighted: percentage-closer filtering, as D3D's comparison filter
+/// compares each texel and then filters, its one result in each channel.
 fn filtered(
     cx: &mut Ctx<'_, '_>,
     view: Value,
@@ -1652,19 +1668,26 @@ fn filtered_as(
     for (at, inside, w) in taps {
         let at: Vec<Value> = (0..3).map(|i| at.get(i).copied().unwrap_or(undef)).collect();
         let texel = texture_load(cx, view, undef, &at, true);
+        let texel: Vec<Value> = texel
+            .iter()
+            .zip(&border)
+            .map(|(&t, &b)| {
+                let v = cx.bitcast(t, cx.t.f32);
+                let v = match inside {
+                    Some(inside) => cx.b.select(inside, v, b),
+                    None => v,
+                };
+                cx.bitcast(v, cx.t.i32)
+            })
+            .collect();
         let texel: Vec<Value> = match compared {
             Some((_, word3)) => vec![select(cx, word3, 0, &texel, true)],
             None => texel,
         };
         let values: Vec<Value> = texel
             .iter()
-            .enumerate()
-            .map(|(ch, &t)| {
+            .map(|&t| {
                 let v = cx.bitcast(t, cx.t.f32);
-                let v = match inside {
-                    Some(inside) => cx.b.select(inside, v, border[ch]),
-                    None => v,
-                };
                 let v = match compared {
                     Some((against, _)) => {
                         let pass = against.passes(cx, v);

@@ -131,17 +131,22 @@ fn the_reference_reads_images_at_their_texels_and_nothing_outside() {
 
 /// The compared samples beside a store in the reference, by the one lane that runs them: each texel compared and then
 /// weighted (bilinear off the texels' centres, so each weight shows), a border's red compared, and a UNORM image's
-/// reference clamped to [0, 1] and compared as the format's integers.
+/// reference clamped to [0, 1] and compared as the format's integers; then, in every lane, a UNORM image's read view
+/// compared likewise by a sample and a gather.
 #[test]
 fn the_reference_compares_each_texel_before_it_filters() {
     for case in cases().into_iter().filter(|c| c.name.starts_with("image-samples-beside-stores")) {
-        let d = dump_of(&case, 0, 0);
-        let got: Vec<f32> = d[d.len() - 9..].iter().map(|&v| f32::from_bits(v)).collect();
-        for (k, want) in [0.3, 0.79, 1.0, 1.0, 1.0, 1.0, 1.0].into_iter().enumerate() {
+        let lane = |t: u32| {
+            let d = dump_of(&case, 0, t);
+            d[d.len() - 19..].iter().map(|&v| f32::from_bits(v)).collect::<Vec<f32>>()
+        };
+        let want = [0.3, 0.79, 1.0, 1.0, 1.0, 1.0, 1.0, 0.91, 0.3];
+        let read = [1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0];
+        let got = lane(0);
+        for (k, want) in want.into_iter().chain(read).enumerate() {
             assert!((got[k] - want).abs() < 1e-6, "{} v{}: {} for {want}", case.name, 100 + k, got[k]);
         }
-        assert!((0.0..=1.0).contains(&got[7]), "{}: {}", case.name, got[7]);
-        assert!((got[8] - 0.3).abs() < 1e-6, "{} v108 from the quad's derivatives: {}", case.name, got[8]);
+        assert_eq!(lane(5)[9..], read, "{}", case.name);
     }
 }
 

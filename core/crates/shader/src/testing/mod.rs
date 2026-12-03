@@ -3092,7 +3092,10 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// with an opaque white border and less or equal, outside the image and on a texel equal to the reference); then,
 /// through another T# of a fourth image (R16 UNORM) stored to outside it, compared samples that show the reference
 /// clamped to [0, 1] (at an opaque white and an opaque black border) and both it and the texels compared as the
-/// format's integers (equal to a texel's value plus 0.3 of a step), and a bilinear one. Then each
+/// format's integers (equal to a texel's value plus 0.3 of a step), and a bilinear one; last, through a fifth image
+/// (R16 UNORM, one texel 1.0) only read, the host's own compared sample and gather of its read view, equal to a texel
+/// plus 0.3 of a step and less or equal from 1.5 to the 1.0 texel, which the reference models as D3D quantizes and
+/// clamps the reference. Then each
 /// 32-bit image atomic, returning the value before it and not, on uint, sint and float images (a
 /// float image's in compare-exchange loops), one with A16, each lane at its own texel. Gathers come before the atomics:
 /// one channel of an RGBA8 unorm and an RGBA8 uint image with wrap and with mirror and clamp, and of an R32 float 2D
@@ -3360,6 +3363,7 @@ fn image_cases() -> Vec<Case> {
             image(1, 56, 1, [4, 4, 1], false),
             image(2, 22, 1, [4, 4, 1], true),
             image(3, 7, 1, [4, 4, 1], true),
+            image(4, 7, 1, [4, 4, 1], false),
         ];
         let mut a = Asm::new();
         prologue(&mut a, 1);
@@ -3461,11 +3465,22 @@ fn image_cases() -> Vec<Case> {
         sample(&mut a, "image_sample_c_lz", 104, 96, 1.5, -0.1, 0.2);
         sample(&mut a, "image_sample_c_lz", 105, 100, -0.5, -0.1, 0.2);
         sample(&mut a, "image_sample_c_lz", 106, 64, (texel as f32 + 0.3) / 65535.0, 0.375, 0.375);
-        sample(&mut a, "image_sample_c_l", 107, 92, 0.25, 0.3, 0.2);
+        sample(&mut a, "image_sample_c_l", 107, 92, 0.16, 0.3, 0.2);
         a.sop1(exec, ExecLo, Sgpr(88));
-        let dump: Vec<Operand> = (4..19).chain(20..40).chain(64..68).chain(72..76).chain(100..109).map(v).collect();
+        a.smem("s_load_dwordx8", 72, 2, 128, None);
+        a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
+        let texel = u32::from(texel_byte(4, row + 2)) | u32::from(texel_byte(4, row + 3)) << 8;
+        let step = (texel as f32 + 0.3) / 65535.0;
+        sample(&mut a, "image_sample_c_lz", 109, 64, step, 0.375, 0.375);
+        sample(&mut a, "image_sample_c_lz", 110, 96, 1.5, 0.625, 0.375);
+        sample(&mut a, "image_gather4_c_lz", 111, 64, step, 0.5, 0.5);
+        sample(&mut a, "image_gather4_c_lz", 115, 96, 1.5, 0.5, 0.5);
+        let dump: Vec<Operand> = (4..19).chain(20..40).chain(64..68).chain(72..76).chain(100..119).map(v).collect();
         let floats = vec![true; dump.len()];
-        out.push(image_case(format!("image-samples-beside-stores-{wave:?}"), wave, a.finish(), images, dump, floats));
+        let mut case = image_case(format!("image-samples-beside-stores-{wave:?}"), wave, a.finish(), images, dump, floats);
+        let four = case.memory.iter_mut().find(|(at, _)| *at == IMAGE_TEXELS + 4 * 0x1_0000).expect("the fourth image's texels");
+        four.1[row as usize + 4..row as usize + 6].fill(0xFF);
+        out.push(case);
 
         let images = vec![image(0, 56, 1, [4, 4, 1], false), image(1, 60, 1, [4, 4, 1], false), image(2, 22, 5, [4, 4, 2], false)];
         let mut a = Asm::new();

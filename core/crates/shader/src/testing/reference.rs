@@ -1095,8 +1095,9 @@ impl State {
     /// outside the image. Outside it a load reads 0 in the format's channels and the defaults in the missing ones (0,
     /// and 1 for alpha), as D3D defines it and WARP gives it; the console's hardware is assumed to agree. A load gives
     /// the channels `dmask` picks; a store writes four, packed as integers (wrapped to the channel's width) or 32-bit
-    /// floats. A compared sample or gather compares in the format's precision, as D3D's comparison filter does: for a
-    /// UNORM format the reference clamped to [0, 1], and it and each texel as the format's integers.
+    /// floats. A compared sample or gather compares as D3D's comparison filter does: for a UNORM format, the reference
+    /// clamped to [0, 1], and it and each texel as the integers of the channel DST_SEL's x picks; a compared sample's
+    /// border colour is picked by DST_SEL as a texel is.
     fn image(&mut self, op: Op, m: &Mimg, memory: &mut [(u64, Vec<u8>)]) -> Result<(), String> {
         let name = op.name();
         let form = sample_form(name);
@@ -1209,9 +1210,10 @@ impl State {
                 };
                 let reference = f32::from_bits(self.v[l][base + offset + bias]);
                 let passes = |t: f32| {
-                    let (reference, t) = match number {
-                        "unorm" => {
-                            let max = ((1u64 << widths[0]) - 1) as f32;
+                    let width = dst_sel[0].checked_sub(4).and_then(|c| widths.get(c as usize));
+                    let (reference, t) = match (number, width) {
+                        ("unorm", Some(&width)) => {
+                            let max = ((1u64 << width) - 1) as f32;
                             let clamped = if reference > 0.0 { reference.min(1.0) } else { 0.0 };
                             ((clamped * max).round_ties_even(), (t * max).round_ties_even())
                         }
@@ -1336,7 +1338,11 @@ impl State {
                     Some(mapped(texel(memory, x, y, z)))
                 };
                 let as_float = |t: Option<[u32; 4]>| -> [f32; 4] {
-                    let t = t.map_or(border, |t| t.map(f32::from_bits));
+                    let t = match t {
+                        Some(t) => t.map(f32::from_bits),
+                        None if form.compare => mapped(border.map(f32::to_bits)).map(f32::from_bits),
+                        None => border,
+                    };
                     if form.compare { [if passes(t[0]) { 1.0 } else { 0.0 }; 4] } else { t }
                 };
                 let channels: [u32; 4] = if integer {

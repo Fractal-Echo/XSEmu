@@ -154,10 +154,15 @@ impl Element {
         cx.b.bin(BinOp::Or, a, b)
     }
 
-    /// Its first channel's width in bits (i32), 0 with none.
-    pub fn first_width(&self, cx: &mut Ctx<'_, '_>) -> Value {
-        let k = cx.i64(15);
-        let field = cx.b.bin(BinOp::LShr, self.layout, k);
+    /// The width in bits of its channel `c` (i32, below 4), 0 past its channels.
+    pub fn width(&self, cx: &mut Ctx<'_, '_>, c: Value) -> Value {
+        let k = cx.i32(13);
+        let shift = cx.b.bin(BinOp::Mul, c, k);
+        let k = cx.i32(15);
+        let shift = cx.b.bin(BinOp::Add, shift, k);
+        let i64_ty = cx.i64_ty();
+        let shift = cx.zext(shift, i64_ty);
+        let field = cx.b.bin(BinOp::LShr, self.layout, shift);
         let field = cx.b.cast(CastOp::Trunc, field, cx.t.i32);
         let k = cx.i32(0x3F);
         cx.b.bin(BinOp::And, field, k)
