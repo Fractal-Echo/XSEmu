@@ -5,7 +5,7 @@
 //! order of the writes, so the cases keep such writes to atomics that don't depend on it.
 
 use crate::container::Wave;
-use crate::isa::{Buf, Fields, Flat, Op, Operand, Smem, Valu, ValuEnc, decode};
+use crate::isa::{Buf, Dpp, Fields, Flat, Op, Operand, Smem, Valu, ValuEnc, decode};
 
 /// What a dispatch runs: groups along x of `threads` console threads each, `user_data` in the user SGPRs, the group's x
 /// id in the SGPR after them and the thread's index in `v0`.
@@ -217,6 +217,8 @@ struct State {
     vdef: Vec<[bool; 256]>,
     /// A pixel program's attributes, at each vertex.
     attributes: Vec<[[f32; 4]; 3]>,
+    /// Source 0 of the current instruction as its DPP read it in each lane: `None` where the lane isn't written.
+    dpp: Option<Vec<Option<u32>>>,
 }
 
 fn err<T>(what: impl std::fmt::Display) -> Result<T, String> {
@@ -292,6 +294,7 @@ impl State {
             sdef: [false; 128],
             vdef: vec![[false; 256]; lanes],
             attributes: Vec::new(),
+            dpp: None,
         }
     }
 
@@ -928,8 +931,16 @@ impl State {
         if matches!(name, "v_nop" | "v_pipeflush" | "v_clrexcp") {
             return Ok(());
         }
-        if v.dpp.is_some() || v.sdwa.is_some() || v.opsel != 0 || v.clamp || v.omod != 0 {
+        if v.sdwa.is_some() || v.opsel != 0 || v.clamp || v.omod != 0 {
             return err(format!("{name} with a modifier the reference doesn't take"));
+        }
+        self.dpp = None;
+        if let Some(dpp) = &v.dpp {
+            let vop = matches!(v.enc, Some(ValuEnc::Vop1 | ValuEnc::Vop2));
+            if !vop || name.contains("_co_") || name.contains("lane") || name.contains("f64") {
+                return err(format!("{name} with DPP isn't in the reference"));
+            }
+            self.dpp = Some(self.dpp_source(dpp, v.src[0].ok_or("DPP without source 0")?)?);
         }
         let src = |i: usize| v.src[i].ok_or_else(|| format!("{name} without source {i}"));
         let sdst = || Operand::scalar(v.vdst).ok_or_else(|| format!("{name}'s destination"));
@@ -958,7 +969,8 @@ impl State {
         let mut bits = 0u64;
         let mut results = Vec::with_capacity(self.lanes);
         for l in 0..self.lanes {
-            if (exec >> l) & 1 == 0 {
+            let written = self.dpp.as_ref().is_none_or(|d| d[l].is_some());
+            if (exec >> l) & 1 == 0 || !written {
                 results.push(None);
                 continue;
             }
@@ -995,7 +1007,51 @@ impl State {
     }
 
     fn u(&self, v: &Valu, i: usize, l: usize) -> Result<u32, String> {
-        self.vread(v.src[i].ok_or("a missing source")?, l)
+        match &self.dpp {
+            Some(d) if i == 0 => d[l].ok_or_else(|| "a lane DPP doesn't write".into()),
+            _ => self.vread(v.src[i].ok_or("a missing source")?, l),
+        }
+    }
+
+    /// DPP's source 0 in each lane, from the RDNA2 ISA: DPP16 reads within rows of 16 lanes by its control, a source
+    /// past the row or off in EXEC without `fetch_inactive` reading 0 with `bound_ctrl` and leaving the lane unwritten
+    /// without it, and lanes off in `row_mask` or `bank_mask` unwritten; DPP8 reads within groups of 8 by 3-bit
+    /// selectors and writes every lane, an inactive source reading 0 without `fetch_inactive`.
+    fn dpp_source(&self, dpp: &Dpp, src0: Operand) -> Result<Vec<Option<u32>>, String> {
+        let Operand::Vgpr(r) = src0 else { return err("DPP of a source that isn't a VGPR") };
+        let exec = self.exec();
+        let mut out = Vec::with_capacity(self.lanes);
+        for l in 0..self.lanes {
+            let (row, i) = (l / 16, l % 16);
+            let (from, fetch_inactive, zero, written) = match *dpp {
+                Dpp::Lanes { selectors, fetch_inactive } => {
+                    (Some(l / 8 * 8 + (selectors as usize >> (3 * (l % 8)) & 7)), fetch_inactive, true, true)
+                }
+                Dpp::Row { ctrl, fetch_inactive, bound_ctrl, bank_mask, row_mask } => {
+                    let n = usize::from(ctrl & 15);
+                    let from = match ctrl {
+                        0..=0xFF => Some(l / 4 * 4 + (usize::from(ctrl) >> (2 * (l % 4)) & 3)),
+                        0x101..=0x10F => (i + n < 16).then_some(l + n),
+                        0x111..=0x11F => (i >= n).then(|| l - n),
+                        0x121..=0x12F => Some(row * 16 + (i + 16 - n) % 16),
+                        0x140 => Some(row * 16 + 15 - i),
+                        0x141 => Some(l / 8 * 8 + 7 - l % 8),
+                        0x150..=0x15F => Some(row * 16 + n),
+                        0x160..=0x16F => Some(row * 16 + (i ^ n)),
+                        _ => return err(format!("DPP control {ctrl:#x}")),
+                    };
+                    let written = (row_mask >> row) & 1 != 0 && (bank_mask >> (i / 4)) & 1 != 0;
+                    (from, fetch_inactive, bound_ctrl, written)
+                }
+            };
+            let valid = from.filter(|&f| fetch_inactive || (exec >> f) & 1 != 0);
+            let value = match valid {
+                Some(f) => Some(self.v[f][usize::from(r)]),
+                None => zero.then_some(0),
+            };
+            out.push(if written { value } else { None });
+        }
+        Ok(out)
     }
 
     fn f(&self, v: &Valu, i: usize, l: usize) -> Result<f32, String> {
