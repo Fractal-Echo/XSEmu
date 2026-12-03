@@ -1250,7 +1250,8 @@ pub fn hwreg(id: u16, offset: u16, size: u16) -> u16 {
 
 /// The float mode set in the prologue, by `s_setreg_imm32_b32` and by `s_denorm_mode`, and read back by
 /// `s_getreg_b32`: fp32 denormals made by a multiply and an add, and read by both, flush to zero or stay as the mode
-/// says. The flat scratch base is set as consoles' compilers do, which nothing here reads.
+/// says. The flat scratch base is set as consoles' compilers do, which nothing here reads. No multiply is by 1: the
+/// RTX 3080's driver drops it under `ftz` and passes the denormal through.
 fn mode_cases() -> Vec<Case> {
     use Operand::*;
     let v = Vgpr;
@@ -1279,7 +1280,7 @@ fn mode_cases() -> Vec<Case> {
         a.v("v_mov_b32", 1, &[Sgpr(10)]);
         a.v("v_mov_b32", 2, &[Sgpr(11)]);
         a.v("v_lshlrev_b32", 3, &[Int(4), v(0)]);
-        a.v("v_mul_f32", 4, &[Literal(0x3F80_0000), v(3)]);
+        a.v("v_mul_f32", 4, &[Literal(0x4040_0000), v(3)]);
         a.v("v_add_f32", 5, &[v(3), v(3)]);
         a.v("v_or_b32", 6, &[Literal(0x0080_0000), v(0)]);
         a.v("v_mul_f32", 7, &[Literal(0x3F00_0000), v(6)]);

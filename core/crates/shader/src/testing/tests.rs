@@ -277,7 +277,7 @@ fn the_reference_flushes_fp32_denormals_as_the_mode_says() {
             let want = if flush {
                 vec![0xC0, 0, 0, 0, if half.is_subnormal() { 0 } else { half.to_bits() }]
             } else {
-                vec![0xF0, 3, denorm, 2 * denorm, half.to_bits()]
+                vec![0xF0, 3, 3 * denorm, 2 * denorm, half.to_bits()]
             };
             assert_eq!(dump_of(&case, 0, t), want, "{} thread {t}", case.name);
         }
