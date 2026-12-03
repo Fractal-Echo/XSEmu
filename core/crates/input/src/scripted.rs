@@ -387,6 +387,20 @@ pub(crate) fn step(reference: usize, kind: u32, device: usize, later: bool, out:
     }
 }
 
+/// The timestamp of `reading`, one of the script's.
+pub(crate) fn reading_timestamp(reading: usize) -> u64 {
+    // SAFETY: as the caller promises (`is_reading`); readings are never freed.
+    unsafe { &*(reading as *const Reading) }.timestamp
+}
+
+/// The script's first reading of `kind` after `at` (`later`), or its last before, on any of its
+/// devices.
+pub(crate) fn around(at: u64, kind: u32, later: bool) -> Option<&'static Reading> {
+    let readings = READINGS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut wanted = readings.iter().filter(|r| matching(r, kind, 0));
+    if later { wanted.find(|r| r.timestamp > at) } else { wanted.rev().find(|r| r.timestamp < at) }.copied()
+}
+
 /// The newest reading of `device` taken at or before `at`.
 pub(crate) fn temporal(at: u64, device: usize, out: Out) -> i32 {
     let found = READINGS
