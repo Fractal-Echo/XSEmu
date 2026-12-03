@@ -5,12 +5,11 @@
 //! are followed as the program runs, in a shadow register beside each SGPR and spill lane they pass through
 //! ([`Origin::Followed`], [`shadow`], `Ctx::follow`); anything else is named for the refusal and the census.
 //!
-//! A dword's loads have to put the same descriptors' dwords there as the first dword's: the same root parameter, the
-//! same place less 4 bytes a dword and the same SGPR offset. A descriptor is taken whole from the place its first
-//! dword's load read it, so a program that mixed two descriptors' dwords on one path and the other on another would
-//! read the first dword's; compilers move descriptors whole.
+//! Every other dword comes from the first dword's own loads, each the next dword of what it read, or, where the first
+//! dword is read from one place on every path with no SGPR offset, from loads of that place's next dwords (a descriptor
+//! split across loads); a descriptor split across loads is never followed.
 
-use super::{Ctx, Slot};
+use super::{Ctx, SHADOWS, Slot};
 use crate::binding::{RESOURCE_STRIDE, SAMPLER_STRIDE};
 use crate::container::native::{NativeProgram, RootType};
 use crate::dxil::BinOp;
@@ -69,6 +68,9 @@ pub fn trace(sources: &Sources, native: &NativeProgram, block: BlockId, index: u
         Ok(w) => w,
         Err(s) => return Origin::Other(s),
     };
+    if lead.made.is_empty() {
+        return Origin::Other("no definition".into());
+    }
     let several = lead.made.len() > 1;
     let mut loads = Vec::new();
     for &m in &lead.made {
@@ -78,38 +80,37 @@ pub fn trace(sources: &Sources, native: &NativeProgram, block: BlockId, index: u
             Err(s) => return Origin::Other(s),
         }
     }
-    let keys: Vec<Key> = loads.iter().map(|(l, _)| key(sources, l, 0)).collect();
+    let own: Vec<(BlockId, usize, u8)> = loads.iter().map(|(l, _)| (l.at.0, l.at.1, l.dword)).collect();
+    let place = |l: &Load, dword: u8| l.soffset.is_none().then_some((l.param, l.offset - 4 * i64::from(dword)));
+    let lead_place = loads.first().and_then(|(l, _)| place(l, 0));
+    let one_place = lead_place.is_some() && loads.iter().all(|(l, _)| place(l, 0) == lead_place);
     for k in 1..dwords {
-        let covered = loads.iter().all(|(l, _)| l.dword + k < loaded(&sources.program.blocks[l.at.0 as usize].insts[l.at.1]).unwrap_or(0));
-        let theirs: Option<Vec<Key>> = walk(sources, block, index, first.wrapping_add(k))
+        let reg = first.wrapping_add(k);
+        let same_loads = |d: &[Source]| {
+            d.iter().all(|s| matches!(*s, Source::At(b, i) if own.iter().any(|&(ob, oi, _)| (ob, oi) == (b, i))))
+                && own.iter().all(|&(b, i, _)| d.contains(&Source::At(b, i)))
+        };
+        if lead.moves.is_empty() && sources.definitions(block, index, Reg::S(reg)).is_some_and(|d| same_loads(&d)) {
+            continue;
+        }
+        let theirs: Option<Vec<Load>> = walk(sources, block, index, reg)
             .ok()
-            .and_then(|w| w.made.iter().map(|&m| load_of(sources, native, m).ok().map(|(l, _)| key(sources, &l, k))).collect());
-        let same = theirs.is_some_and(|t| t.iter().all(|x| keys.contains(x)) && keys.iter().all(|x| t.contains(x)));
-        if !same {
+            .and_then(|w| w.made.iter().map(|&m| load_of(sources, native, m).ok().map(|(l, _)| l)).collect());
+        let theirs = theirs.unwrap_or_default();
+        let from_own = !theirs.is_empty()
+            && theirs.iter().all(|l| own.contains(&(l.at.0, l.at.1, l.dword.wrapping_sub(k))))
+            && own.iter().all(|&(b, i, d)| theirs.iter().any(|l| l.at == (b, i) && l.dword == d + k));
+        let from_the_place = one_place && !theirs.is_empty() && theirs.iter().all(|l| place(l, k) == lead_place);
+        if !from_own && !from_the_place {
+            let covered = own.iter().all(|&(b, i, d)| d + k < loaded(&sources.program.blocks[b as usize].insts[i]).unwrap_or(0));
             return Origin::Other(if covered { "its dwords from different definitions" } else { "split across loads" }.into());
         }
     }
-    let one_place = keys.iter().all(|k| *k == keys[0]) && keys[0].2.is_none();
     if loads.len() == 1 || one_place {
         let (l, high) = loads.swap_remove(0);
         return Origin::Indexed { param: l.param, root: l.root, load: l.at, offset: l.offset, soffset: l.soffset, high };
     }
     Origin::Followed { loads: loads.into_iter().map(|(l, _)| l).collect(), moves: lead.moves }
-}
-
-/// What makes two dwords' loads read the same descriptor: the root parameter, the descriptor's place (less 4 bytes a
-/// dword) and the SGPR offset with the definition that reaches the load.
-type Key = (usize, i64, Option<(Operand, Option<(Source, u8)>)>);
-
-fn key(sources: &Sources, l: &Load, dword: u8) -> Key {
-    let soffset = l.soffset.map(|o| {
-        let made = match o {
-            Operand::Sgpr(x) => Some(def(sources, l.at.0, l.at.1, x)),
-            _ => None,
-        };
-        (o, made)
-    });
-    (l.param, l.offset - 4 * i64::from(dword), soffset)
 }
 
 /// Where a register's value was made: an instruction (block, index and the register it wrote), or the program's start
@@ -128,7 +129,7 @@ struct Walk {
 
 /// How many holders a walk looks at before it gives up: untrusted code can give a register as many definitions as it
 /// has instructions.
-const MAX_WALK: usize = 256;
+const MAX_WALK: usize = 64;
 
 /// Where SGPR `reg`'s value, as instruction `index` of block `block` reads it, was made on every path, seen through
 /// [`moved_from`]'s moves.
@@ -149,7 +150,10 @@ fn walk(sources: &Sources, block: BlockId, index: usize, reg: u8) -> Result<Walk
             Holder::Sgpr(r) => Reg::S(r),
             Holder::Lane(v, _) => Reg::V(v),
         };
-        for s in sources.definitions(block, index, reg) {
+        let Some(definitions) = sources.definitions(block, index, reg) else {
+            return Err("definitions past the walk's limit".into());
+        };
+        for s in definitions {
             let (b, i) = match (s, holder) {
                 (Source::At(b, i), _) => (b, i),
                 (_, Holder::Sgpr(r)) => {
@@ -394,10 +398,9 @@ pub(super) enum Follow {
 /// The shadow registers' writes, by instruction (block and index).
 pub(super) type Follows = crate::hash::FxMap<(usize, usize), Vec<Follow>>;
 
-/// Where shadow registers start: past every console register and the translator's own.
-const SHADOWS: Slot = 2048;
 /// Shadow registers in each bank: one per SGPR code, then one per lane of each VGPR.
 const BANK_SHADOWS: Slot = 256 + 256 * 64;
+const _: () = assert!(SHADOWS as u32 + 2 * BANK_SHADOWS as u32 <= Slot::MAX as u32 + 1);
 
 /// The shadow register that holds, for `bank`, the remap position of the descriptor whose first dword `holder` holds.
 pub(super) fn shadow(holder: Holder, bank: Bank) -> Slot {
@@ -651,6 +654,38 @@ mod tests {
         a.sop1("s_mov_b32", Sgpr(5), Literal(0x1234));
         a.smem("s_load_dwordx4", 8, 4, 0x40, None);
         a.smem("s_load_dwordx4", 12, 4, 0x60, None);
+        assert_eq!(traced(a, 8, 8), Origin::Other("split across loads".into()));
+    }
+
+    #[test]
+    fn a_descriptor_split_across_loads_at_sgpr_offsets_or_across_paths_is_refused() {
+        let mut a = Asm::new();
+        a.sop1("s_mov_b32", Sgpr(5), Literal(0x1234));
+        for (dst, offset, values) in [(8, 0x40, [16, 32]), (12, 0x50, [48, 64])] {
+            let (other, join) = (a.label(), a.label());
+            a.sopc("s_cmp_eq_u32", Sgpr(0), Int(0));
+            a.branch("s_cbranch_scc1", other);
+            a.sop1("s_mov_b32", Sgpr(3), Int(values[0]));
+            a.branch("s_branch", join);
+            a.place(other);
+            a.sop1("s_mov_b32", Sgpr(3), Int(values[1]));
+            a.place(join);
+            a.smem("s_load_dwordx4", dst, 4, offset, Some(Sgpr(3)));
+        }
+        assert_eq!(traced(a, 8, 8), Origin::Other("split across loads".into()));
+
+        let mut a = Asm::new();
+        a.sop1("s_mov_b32", Sgpr(5), Literal(0x1234));
+        let (other, join) = (a.label(), a.label());
+        a.sopc("s_cmp_eq_u32", Sgpr(0), Int(0));
+        a.branch("s_cbranch_scc1", other);
+        a.smem("s_load_dwordx4", 8, 4, 0x40, None);
+        a.smem("s_load_dwordx4", 12, 4, 0x70, None);
+        a.branch("s_branch", join);
+        a.place(other);
+        a.smem("s_load_dwordx4", 8, 4, 0x60, None);
+        a.smem("s_load_dwordx4", 12, 4, 0x50, None);
+        a.place(join);
         assert_eq!(traced(a, 8, 8), Origin::Other("split across loads".into()));
     }
 

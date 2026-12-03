@@ -20,23 +20,74 @@ pub enum Source {
     Many,
 }
 
-/// Where register values come from in one program, worked out once: each instruction's writes, and for each register
-/// asked about, the definition reaching each block's start.
+/// Where register values come from in one program, worked out once: each register's writes in each block, and for
+/// each register asked about, the definition reaching each block's start, and the definitions where several do.
 pub struct Sources<'p> {
     pub program: &'p Program,
-    /// Per block, per instruction: the registers it writes, and whether it writes by an index.
-    writes: Vec<Vec<(Vec<Reg>, bool)>>,
+    /// Per block, the instructions that write each register, in order.
+    writes: Vec<HashMap<Reg, Vec<usize>>>,
+    /// Per block, the instructions that write by an index, in order, with whether they write SGPRs and VGPRs.
+    indexed: Vec<Vec<(usize, bool, bool)>>,
     reaching: RefCell<HashMap<Reg, Vec<Option<Source>>>>,
+    definitions: RefCell<HashMap<Reg, Vec<Definitions>>>,
+}
+
+/// The most definitions [`Sources::definitions`] lists for one register at one place; past it, none.
+pub const MAX_DEFINITIONS: usize = 16;
+
+/// The definitions reaching a block's start: not yet known, some, or more than [`MAX_DEFINITIONS`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Definitions {
+    Unreached,
+    Some(Vec<Source>),
+    Past,
+}
+
+impl Definitions {
+    /// Adds `other`'s definitions.
+    fn join(&mut self, other: &Definitions) {
+        match (&mut *self, other) {
+            (_, Definitions::Unreached) | (Definitions::Past, _) => {}
+            (_, Definitions::Past) => *self = Definitions::Past,
+            (Definitions::Unreached, Definitions::Some(o)) => *self = Definitions::Some(o.clone()),
+            (Definitions::Some(v), Definitions::Some(o)) => {
+                for &x in o {
+                    if !v.contains(&x) {
+                        v.push(x);
+                    }
+                }
+                if v.len() > MAX_DEFINITIONS {
+                    *self = Definitions::Past;
+                }
+            }
+        }
+    }
 }
 
 impl<'p> Sources<'p> {
     pub fn new(program: &'p Program) -> Self {
-        let writes = program
-            .blocks
-            .iter()
-            .map(|b| b.insts.iter().map(|i| (effects(i, program.wave).writes, writes_indexed(i.op))).collect())
-            .collect();
-        Sources { program, writes, reaching: RefCell::new(HashMap::new()) }
+        let mut writes = Vec::with_capacity(program.blocks.len());
+        let mut indexed = Vec::with_capacity(program.blocks.len());
+        for b in &program.blocks {
+            let mut by_reg: HashMap<Reg, Vec<usize>> = HashMap::new();
+            let mut by_index = Vec::new();
+            for (i, inst) in b.insts.iter().enumerate() {
+                let regs = effects(inst, program.wave).writes;
+                if writes_indexed(inst.op) {
+                    let file = |f: fn(&Reg) -> bool| regs.iter().any(f);
+                    by_index.push((i, file(|r| matches!(r, Reg::S(_))), file(|r| matches!(r, Reg::V(_)))));
+                }
+                for r in regs {
+                    let at = by_reg.entry(r).or_default();
+                    if at.last() != Some(&i) {
+                        at.push(i);
+                    }
+                }
+            }
+            writes.push(by_reg);
+            indexed.push(by_index);
+        }
+        Sources { program, writes, indexed, reaching: RefCell::new(HashMap::new()), definitions: RefCell::new(HashMap::new()) }
     }
 
     /// The definition of `reg` that reaches instruction `index` of block `block` (before it runs).
@@ -51,40 +102,32 @@ impl<'p> Sources<'p> {
 
     /// Every definition of `reg` that reaches instruction `index` of block `block` on some path: the instructions whose
     /// writes reach it, and [`Source::Entry`] where a path from the program's start writes nothing; each once, never
-    /// [`Source::Many`].
-    pub fn definitions(&self, block: BlockId, index: usize, reg: Reg) -> Vec<Source> {
-        if let Some(i) = self.last_write(block, index, reg) {
-            return vec![Source::At(block, i)];
+    /// [`Source::Many`]. `None` past [`MAX_DEFINITIONS`] of them.
+    pub fn definitions(&self, block: BlockId, index: usize, reg: Reg) -> Option<Vec<Source>> {
+        let one = self.source(block, index, reg);
+        if one != Source::Many {
+            return Some(vec![one]);
         }
-        let blocks = &self.program.blocks;
-        let mut seen = vec![false; blocks.len()];
-        let mut out = Vec::new();
-        let mut stack = vec![block];
-        seen[block as usize] = true;
-        while let Some(b) = stack.pop() {
-            if b == 0 && !out.contains(&Source::Entry) {
-                out.push(Source::Entry);
-            }
-            for &p in &blocks[b as usize].preds {
-                match self.last_write(p, blocks[p as usize].insts.len(), reg) {
-                    Some(i) if !out.contains(&Source::At(p, i)) => out.push(Source::At(p, i)),
-                    Some(_) => {}
-                    None if !seen[p as usize] => {
-                        seen[p as usize] = true;
-                        stack.push(p);
-                    }
-                    None => {}
-                }
-            }
+        let mut cache = self.definitions.borrow_mut();
+        let start = cache.entry(reg).or_insert_with(|| self.reaching_definitions(reg));
+        match &start[block as usize] {
+            Definitions::Some(v) => Some(v.clone()),
+            Definitions::Unreached | Definitions::Past => None,
         }
-        out
     }
 
     /// The last of block `block`'s first `end` instructions that writes `reg`.
     fn last_write(&self, block: BlockId, end: usize, reg: Reg) -> Option<usize> {
-        self.writes[block as usize][..end]
-            .iter()
-            .rposition(|(writes, indexed)| writes.contains(&reg) || (*indexed && writes.iter().any(|&w| same_file(w, reg))))
+        let before = |v: &[usize]| v.partition_point(|&i| i < end).checked_sub(1).map(|k| v[k]);
+        let own = self.writes[block as usize].get(&reg).and_then(|v| before(v));
+        let indexed = &self.indexed[block as usize];
+        let file = |&(_, s, v): &(usize, bool, bool)| match reg {
+            Reg::S(_) => s,
+            Reg::V(_) => v,
+            _ => false,
+        };
+        let by_index = indexed[..indexed.partition_point(|&(i, ..)| i < end)].iter().rev().find(|w| file(w)).map(|w| w.0);
+        own.max(by_index)
     }
 
     /// The definition reaching each block's start, by forward dataflow to a fixed point: `None` until a path reaches it.
@@ -119,11 +162,36 @@ impl<'p> Sources<'p> {
         }
         start
     }
-}
 
-/// Whether an indexed write to `w` may land on `reg`: anywhere in the same register file.
-fn same_file(w: Reg, reg: Reg) -> bool {
-    matches!((w, reg), (Reg::S(_), Reg::S(_)) | (Reg::V(_), Reg::V(_)))
+    /// The definitions reaching each block's start, by the same dataflow as [`Sources::reaching`] with sets for its
+    /// values, each capped at [`MAX_DEFINITIONS`].
+    fn reaching_definitions(&self, reg: Reg) -> Vec<Definitions> {
+        let program = self.program;
+        let n = program.blocks.len();
+        let out_own: Vec<Option<Definitions>> = (0..n)
+            .map(|b| {
+                let last = self.last_write(b as BlockId, program.blocks[b].insts.len(), reg);
+                last.map(|i| Definitions::Some(vec![Source::At(b as BlockId, i)]))
+            })
+            .collect();
+        let mut start = vec![Definitions::Unreached; n];
+        let rpo = program.rpo();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &rpo {
+                let mut s = if b == 0 { Definitions::Some(vec![Source::Entry]) } else { Definitions::Unreached };
+                for &p in &program.blocks[b as usize].preds {
+                    s.join(out_own[p as usize].as_ref().unwrap_or(&start[p as usize]));
+                }
+                if s != start[b as usize] {
+                    start[b as usize] = s;
+                    changed = true;
+                }
+            }
+        }
+        start
+    }
 }
 
 #[cfg(test)]
@@ -155,9 +223,32 @@ mod tests {
         assert_eq!(Sources::new(&p).source(last, 0, Reg::S(0)), Source::Entry);
         assert_eq!(Sources::new(&p).source(0, 0, Reg::S(4)), Source::Entry);
         let s = Sources::new(&p);
-        assert_eq!(s.definitions(last, 0, Reg::S(5)), vec![Source::At(1, 0), Source::Entry]);
-        assert_eq!(s.definitions(last, 0, Reg::S(4)), vec![Source::At(0, 0)]);
-        assert_eq!(s.definitions(last, 0, Reg::S(0)), vec![Source::Entry]);
+        assert_eq!(s.definitions(last, 0, Reg::S(5)), Some(vec![Source::Entry, Source::At(1, 0)]));
+        assert_eq!(s.definitions(last, 0, Reg::S(4)), Some(vec![Source::At(0, 0)]));
+        assert_eq!(s.definitions(last, 0, Reg::S(0)), Some(vec![Source::Entry]));
+    }
+
+    #[test]
+    fn definitions_past_the_cap_are_none() {
+        use Operand::*;
+        let diamonds = |n: usize| {
+            let mut a = Asm::new();
+            for k in 0..n {
+                let skip = a.label();
+                a.sopc("s_cmp_eq_u32", Sgpr(0), Literal(k as u32));
+                a.branch("s_cbranch_scc1", skip);
+                a.sop1("s_mov_b32", Sgpr(4), Literal(k as u32));
+                a.place(skip);
+            }
+            a.sop1("s_mov_b32", Sgpr(6), Sgpr(4));
+            program(&a.finish())
+        };
+        let p = diamonds(MAX_DEFINITIONS - 1);
+        let last = p.blocks.len() as BlockId - 1;
+        assert_eq!(Sources::new(&p).definitions(last, 0, Reg::S(4)).map(|d| d.len()), Some(MAX_DEFINITIONS));
+        let p = diamonds(MAX_DEFINITIONS);
+        let last = p.blocks.len() as BlockId - 1;
+        assert_eq!(Sources::new(&p).definitions(last, 0, Reg::S(4)), None);
     }
 
     #[test]
@@ -194,6 +285,6 @@ mod tests {
         assert_eq!(Sources::new(&p).source(0, 2, Reg::S(4)), Source::At(0, 1));
         assert_eq!(Sources::new(&p).source(0, 0, Reg::S(0)), Source::Entry);
         let s = Sources::new(&p);
-        assert_eq!(s.definitions(0, 0, Reg::S(4)), vec![Source::Entry, Source::At(0, 1)]);
+        assert_eq!(s.definitions(0, 0, Reg::S(4)), Some(vec![Source::Entry, Source::At(0, 1)]));
     }
 }

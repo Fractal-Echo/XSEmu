@@ -199,8 +199,8 @@ pub(super) fn reads_sampler(op: Op) -> bool {
 }
 
 /// The T# of every image instruction this module takes, by block and index, and what following the descriptors chosen
-/// as the program runs takes; refuses one that isn't heap-indexed. A load goes through the write view when a store
-/// reads its T# from the same constant offset of the same root slot, and through the read view when every place the
+/// as the program runs takes; refuses one that isn't heap-indexed. A load goes through the write view when every place
+/// its T# may be is a constant offset of a root slot one store's may be at, and through the read view when every place the
 /// load's may be is a different constant offset of the root slot of every place each store's may be. Otherwise
 /// (another root slot, which may reach the same heap, an SGPR offset or a T# followed as the program runs) the two are
 /// told apart as the program runs, by console slot: the same slot is the same descriptor, and a store followed from
@@ -248,8 +248,11 @@ pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut Plac
             _ => false,
         };
         let maybe: Vec<&Bound> = stores.iter().filter(|s| !apart(s)).collect();
-        let one = mine.as_ref().filter(|m| m.len() == 1);
-        at.view = if maybe.iter().any(|s| one.is_some_and(|m| s.place.candidates().as_ref() == Some(m))) {
+        let among = |s: &Bound| match (&mine, s.place.candidates()) {
+            (Some(mine), Some(theirs)) => mine.iter().all(|m| theirs.contains(m)),
+            _ => false,
+        };
+        at.view = if maybe.iter().any(|s| among(s)) {
             View::Write
         } else if maybe.is_empty() {
             View::Read

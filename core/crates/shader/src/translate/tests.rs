@@ -1296,3 +1296,78 @@ fn position_exports_past_pos0_are_the_clip_and_cull_distances_the_register_names
     assert_eq!(outputs(0).unwrap(), [position]);
     assert_eq!(outputs(1 << 22 | 1 << 18).unwrap_err(), "exp with a render target or viewport index from the vertex program");
 }
+
+/// A program of about `insts` instructions with one image load per 25 of them, each in a block of its own behind a
+/// branch: the T# loaded once at the start, read back from VGPR lanes before each load where `spill`.
+fn readers(insts: usize, spill: bool) -> NativeProgram {
+    let mut a = crate::testing::Asm::new();
+    image_descriptors(&mut a);
+    if spill {
+        for k in 0..8u8 {
+            a.v("v_writelane_b32", 60, &[Operand::Sgpr(8 + k), Operand::Int(k as i8)]);
+        }
+    }
+    let pad = if spill { 25 - 12 } else { 25 - 4 };
+    for r in 0..insts / 25 {
+        let skip = a.label();
+        a.sopc("s_cmp_eq_u32", Operand::Sgpr(11), Operand::Literal(r as u32));
+        a.branch("s_cbranch_scc1", skip);
+        for _ in 0..pad {
+            a.v("v_add_nc_u32", 1, &[Operand::Int(1), Operand::Vgpr(1)]);
+        }
+        a.place(skip);
+        if spill {
+            for k in 0..8u8 {
+                a.v("v_readlane_b32", 32 + k, &[Operand::Vgpr(60), Operand::Int(k as i8)]);
+            }
+        }
+        a.image("image_load", 4, 0, if spill { 32 } else { 8 }, 0, 0x1, 1);
+    }
+    with_images(a.finish())
+}
+
+/// Traces every image load's T# in a [`readers`] program, returning how many and the time it took.
+fn trace_readers(n: &NativeProgram) -> (usize, std::time::Duration) {
+    let p = crate::ir::Program::build(&n.code, n.stage, n.wave).unwrap();
+    let start = std::time::Instant::now();
+    let sources = crate::ir::sources::Sources::new(&p);
+    let mut count = 0;
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            if let crate::isa::Fields::Mimg(m) = &inst.fields {
+                std::hint::black_box(descriptors::trace(&sources, n, b as u32, i, m.srsrc, 8));
+                count += 1;
+            }
+        }
+    }
+    (count, start.elapsed())
+}
+
+/// Tracing every T# of a program grows with its size, not its square: 4x the instructions and readers take well under 8x
+/// the time (the fastest of three runs each), with spill lanes and without.
+#[test]
+fn descriptor_tracing_grows_linearly() {
+    for spill in [false, true] {
+        let fastest = |insts| {
+            let n = readers(insts, spill);
+            (0..3).map(|_| trace_readers(&n).1).min().unwrap_or_default()
+        };
+        let (small, large) = (fastest(6_000), fastest(24_000));
+        assert!(large < small * 8, "spill {spill}: {small:?} for 6k instructions, {large:?} for 24k");
+    }
+}
+
+#[test]
+#[ignore = "timings, by hand: cargo test --release -p xsemu-shader --features testing -- --ignored descriptor_tracing_timings --nocapture"]
+fn descriptor_tracing_timings() {
+    for spill in [false, true] {
+        for insts in [6_000, 12_000, 25_000] {
+            let n = readers(insts, spill);
+            let (count, traced) = trace_readers(&n);
+            let start = std::time::Instant::now();
+            let t = translate(&n);
+            let whole = start.elapsed();
+            println!("spill {spill} insts {insts} readers {count}: trace {traced:?}, translate {whole:?} ({})", t.is_ok());
+        }
+    }
+}

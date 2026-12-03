@@ -485,6 +485,9 @@ pub(crate) const SCC: Slot = 253;
 pub(crate) const VGPR: Slot = 256;
 /// How many times the wave has read the clock (`memory::clock`), past the pixel program's export slots.
 pub(crate) const CLOCK: Slot = 1100;
+/// Where the shadow registers that follow descriptors start ([`descriptors::shadow`]): past every other slot.
+pub(crate) const SHADOWS: Slot = 2048;
+const _: () = assert!(SHADOWS > CLOCK && SHADOWS > pixel::VALID && SHADOWS > VGPR + 2 * 256);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Types {
