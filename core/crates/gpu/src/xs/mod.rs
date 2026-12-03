@@ -20,6 +20,8 @@ mod descriptors;
 #[cfg(windows)]
 mod device;
 #[cfg(windows)]
+mod dxgi;
+#[cfg(windows)]
 mod entry;
 pub mod failures;
 #[cfg(windows)]

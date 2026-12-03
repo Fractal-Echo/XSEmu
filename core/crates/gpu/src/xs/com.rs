@@ -70,6 +70,7 @@ pub struct ClassInfo {
     class: std::any::TypeId,
     named: fn(*mut c_void, &[u16]),
     parent: fn(*mut c_void) -> Option<Unknown>,
+    other: fn(*mut c_void, &Guid) -> Option<Unknown>,
     private_offset: usize,
 }
 
@@ -93,6 +94,12 @@ pub trait Class: Sized + Send + Sync + 'static {
 
     /// The object `GetDevice` answers from; `None` for the device itself and objects with no parent.
     fn parent(&self) -> Option<Unknown> {
+        None
+    }
+
+    /// Another object that answers `iid` for this one (`QueryInterface` beyond the layout's IIDs),
+    /// such as the device's DXGI view. Answering `IUnknown` makes that object this one's identity.
+    fn other(_me: &ComPtr<Self>, _iid: &Guid) -> Option<Unknown> {
         None
     }
 
@@ -279,6 +286,13 @@ impl Unknown {
         NonNull::new(raw).map(Unknown)
     }
 
+    /// The reference this holds, handed to the caller.
+    pub fn into_raw(self) -> *mut c_void {
+        let raw = self.0.as_ptr();
+        std::mem::forget(self);
+        raw
+    }
+
     pub fn as_raw(&self) -> *mut c_void {
         self.0.as_ptr()
     }
@@ -338,6 +352,7 @@ fn vtable<T: Class>(edition: Edition) -> *const usize {
             class: std::any::TypeId::of::<T>(),
             named: named_hook::<T>,
             parent: parent_hook::<T>,
+            other: other_hook::<T>,
             private_offset: std::mem::offset_of!(Com<T>, private),
         }));
         let release = release::<T> as *const () as usize;
@@ -416,7 +431,18 @@ unsafe extern "system" fn query_interface(this: *mut c_void, iid: *const Guid, o
         }
         // SAFETY: `this` is ours (it came through our table) and `iid` is the title's GUID.
         let (iface, iid) = unsafe { (info(this).iface, &*iid) };
-        if *iid == IID_IUNKNOWN || iface.layout().iids.contains(iid) {
+        let mine = iface.layout().iids.contains(iid);
+        if let Some(other) = (!mine)
+            .then(|| {
+                // SAFETY: as above.
+                (unsafe { info(this) }.other)(this, iid)
+            })
+            .flatten()
+        {
+            // SAFETY: as above.
+            unsafe { *out = other.into_raw() };
+            S_OK
+        } else if mine || *iid == IID_IUNKNOWN {
             // SAFETY: as above.
             unsafe { header(this) }.refs.fetch_add(1, Ordering::Relaxed);
             // SAFETY: checked above.
@@ -610,6 +636,11 @@ unsafe extern "system" fn get_device(this: *mut c_void, iid: *const Guid, out: *
 fn named_hook<T: Class>(this: *mut c_void, name: &[u16]) {
     // SAFETY: called only for objects whose header says class `T`.
     unsafe { &*this.cast::<Com<T>>() }.inner.named(name)
+}
+
+fn other_hook<T: Class>(this: *mut c_void, iid: &Guid) -> Option<Unknown> {
+    // SAFETY: as above.
+    T::other(&unsafe { ComPtr::from_title(this) }?, iid)
 }
 
 fn parent_hook<T: Class>(this: *mut c_void) -> Option<Unknown> {
