@@ -555,6 +555,10 @@ fn write_value<T: List>(p: *mut Com<T>, site: &'static str, address: u64, value:
     let len = if wide { 8 } else { 4 };
     let rec = rec(p);
     if let Some(fence) = super::fence::at_word(address) {
+        if !wide {
+            failures::failed(E_NOTIMPL, site, || format!("a 32-bit write to the 64-bit word of the fence at {address:#x}"));
+            return;
+        }
         if let Err(e) = rec.signal(fence.clone(), value) {
             failures::failed(e.code().0, site, || format!("a signal of the fence at {address:#x}: {e}"));
         }

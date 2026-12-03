@@ -46,9 +46,11 @@ impl Fence {
         }
     }
 
-    /// The word now, from the host fence: after a CPU signal.
+    /// The word now, from the host fence: after a CPU signal. Under the words' lock, as every
+    /// store of a word is, so a sample taken before can't land after it.
     fn refresh(&self) {
         if let Some(at) = self.word.get().copied().flatten() {
+            let _fences = words().fences.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: a valid host fence; the word is ours.
             unsafe { store(at, self.host.GetCompletedValue()) };
         }
@@ -66,13 +68,14 @@ impl Drop for Fence {
 /// Words handed out per page of the Core's memory for them.
 const WORDS_PER_REGION: usize = 0x10000 / 8;
 
-/// Every fence word: the memory, the free ones, which fence each belongs to, and the event host
-/// fences set when they pass a value the watcher should see.
+/// Every fence word: the memory, the free ones, which fence each belongs to (whose lock every
+/// store of a word holds), and the event host fences set when they pass a value the watcher should
+/// see; without one, the watcher looks every millisecond.
 struct Words {
     regions: Mutex<Vec<Region>>,
     free: Mutex<Vec<u64>>,
     fences: Mutex<HashMap<u64, ID3D12Fence>>,
-    event: HANDLE,
+    event: Option<HANDLE>,
 }
 
 // SAFETY: host fences are free-threaded; the event is a kernel handle.
@@ -84,14 +87,20 @@ fn words() -> &'static Words {
     static WORDS: OnceLock<Words> = OnceLock::new();
     WORDS.get_or_init(|| {
         // SAFETY: a plain auto-reset event, alive for the process.
-        let event = unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default();
+        let event =
+            unsafe { CreateEventW(None, false, false, None) }.inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: fence words: {e}")).ok();
         let w = Words { regions: Mutex::new(Vec::new()), free: Mutex::new(Vec::new()), fences: Mutex::new(HashMap::new()), event };
-        let raw = event.0 as usize;
+        let raw = event.map(|e| e.0 as usize);
         let started = spawn("gpu.fence-words", Role::GpuComplete, move || {
             let _scope = owner_scope(Owner::TitleGraphics);
             loop {
-                // SAFETY: the event lives for the process.
-                unsafe { WaitForSingleObject(HANDLE(raw as *mut c_void), 100) };
+                match raw {
+                    // SAFETY: the event lives for the process.
+                    Some(e) => unsafe {
+                        WaitForSingleObject(HANDLE(e as *mut c_void), 100);
+                    },
+                    None => std::thread::sleep(std::time::Duration::from_millis(1)),
+                }
                 words().update();
             }
         });
@@ -123,7 +132,8 @@ impl Words {
             self.regions.lock().unwrap_or_else(|e| e.into_inner()).push(region);
         }
         let at = free.pop()?;
-        self.fences.lock().unwrap_or_else(|e| e.into_inner()).insert(at, fence.clone());
+        let mut fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
+        fences.insert(at, fence.clone());
         // SAFETY: a valid fence; a word of ours.
         unsafe { store(at, fence.GetCompletedValue()) };
         Some(at)
@@ -147,8 +157,12 @@ impl Words {
 
 /// Moves the word of `fence` once the host fence passes `value`.
 pub fn watch(fence: &ID3D12Fence, value: u64) {
-    // SAFETY: a valid fence and the watcher's event, alive for the process.
-    let _ = unsafe { fence.SetEventOnCompletion(value, words().event) };
+    // A null event would make the call wait for the value here: without an event the watcher
+    // looks on its own.
+    if let Some(event) = words().event {
+        // SAFETY: a valid fence and the watcher's event, alive for the process.
+        let _ = unsafe { fence.SetEventOnCompletion(value, event) };
+    }
 }
 
 /// The host fence whose word is at `address`, for a title's GPU write to it.
