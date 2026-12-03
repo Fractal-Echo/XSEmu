@@ -145,7 +145,13 @@ unsafe extern "system" fn set_render_targets(
         .iter()
         // SAFETY: a render target view descriptor in title memory.
         .map(|&h| match unsafe { ViewRecord::read(h, RTV) } {
-            Some(r) if r.is_null() => device.views.null_rtv(&device.gpu.device, (r.has_desc != 0).then_some(r.desc)),
+            Some(r) if r.is_null() => match device.views.null_rtv(&device.gpu.device, (r.has_desc != 0).then_some(r.desc)) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    failed(e.code().0, SITE, || format!("no host descriptor for the null view at {h:#x}; the list keeps no targets"));
+                    None
+                }
+            },
             _ => view(SITE, h, RTV),
         })
         .collect();
