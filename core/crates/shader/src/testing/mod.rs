@@ -889,7 +889,7 @@ fn float_atomic_cases() -> Vec<Case> {
         0x7FC0_0000,
         0xFFC0_0000,
     ];
-    let targets: Vec<u8> = (0..3 * 64).flat_map(|i: usize| specials[(i * 5 + i / 64) % 10].to_le_bytes()).collect();
+    let targets: Vec<u8> = (0..3 * 64).flat_map(|i: usize| specials[(i * 5 + i / 64) % 12].to_le_bytes()).collect();
     let data: Vec<u8> = (0..64usize).flat_map(|t| specials[(t * 7) % 12].to_le_bytes()).collect();
     let (s, v) = (Sgpr, Vgpr);
     let mut a = Asm::new();
@@ -906,8 +906,11 @@ fn float_atomic_cases() -> Vec<Case> {
     a.sop1("s_mov_b32", s(10), Literal(2048));
     a.sop1("s_mov_b32", s(11), Literal(3 << 28));
     a.buffer("buffer_atomic_fmin", 2, 1, 8, Null, 512, false, true);
+    a.global("global_load_dword", 12, 0, 1, Some(s(0)), 0);
+    a.global("global_load_dword", 13, 0, 1, Some(s(0)), 256);
+    a.global("global_load_dword", 14, 0, 1, Some(s(0)), 512);
     let code = a.finish();
-    let dump = vec![v(2), v(10), v(11)];
+    let dump = vec![v(2), v(10), v(11), v(12), v(13), v(14)];
     let mut memory = targets;
     memory.resize(1024, 0);
     memory.extend(data);
