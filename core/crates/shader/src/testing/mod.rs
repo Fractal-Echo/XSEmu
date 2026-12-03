@@ -40,8 +40,8 @@ pub struct Case {
     pub images: Vec<Image>,
 }
 
-/// An image a case reads or writes: a GFX10 `format`, MIMG `dim` (0 1D, 1 2D, 2 3D, 4 1D array, 5 2D array), `size`
-/// (width, height, depth or layers; 1 where the dimension has none), texels linear in title memory at `address` as
+/// An image a case reads or writes: a GFX10 `format`, MIMG `dim` (0 1D, 1 2D, 2 3D, 3 cube, 4 1D array, 5 2D array),
+/// `size` (width, height, depth or layers, six a cube; 1 where the dimension has none), texels linear in title memory at `address` as
 /// [`linear_pitches`] lays them out. A `written` image is stored to, and so in `UNORDERED_ACCESS` on the host.
 #[derive(Clone, Debug)]
 pub struct Image {
@@ -91,9 +91,11 @@ impl Image {
     }
 }
 
-/// Where the image cases' table of T#s is, and their texels after it, 64 KiB an image.
 /// Every case's LDS allocation.
 pub const LDS_BYTES: u32 = 4096;
+/// Every case's VGPR allocation, which a relative move's index is checked against.
+pub const CASE_VGPRS: u16 = 256;
+/// Where the image cases' table of T#s is, and their texels after it, 64 KiB an image.
 pub const IMAGE_TABLE: u64 = 0x4_0000_0000;
 pub const IMAGE_TEXELS: u64 = IMAGE_TABLE + 0x1_0000;
 
@@ -157,7 +159,7 @@ impl Case {
         NativeProgram {
             stage: self.stage(),
             wave: self.wave,
-            vgprs: 256,
+            vgprs: CASE_VGPRS,
             sgprs: 106,
             lds_bytes: LDS_BYTES,
             layout,
@@ -761,6 +763,9 @@ pub fn suite() -> Vec<Case> {
     out.extend(shift64_cases());
     out.extend(bit_scan_cases());
     out.extend(cube_cases());
+    out.extend(perm_cases());
+    out.extend(relative_cases());
+    out.extend(resinfo_cases());
     out.extend(permlane_cases());
     out.extend(exports());
     out.extend(compressed_exports());
@@ -1651,6 +1656,172 @@ fn bit_scan_cases() -> Vec<Case> {
             Case {
                 pixel: None,
                 name: format!("bit-scan-{}", wave.lanes()),
+                code: a.finish(),
+                wave,
+                threads: 64,
+                groups: 1,
+                user_data: Vec::new(),
+                floats: vec![false; dump.len()],
+                dump,
+                memory: Vec::new(),
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// The sources of the `v_perm_b32` cases: `a`, `b`, a constant selector and one in an SGPR.
+pub const PERM_SOURCES: [u32; 4] = [0x807F_01FE, 0x0FF0_8142, 0x0C0B_0804, 0x0705_0301];
+
+/// `v_perm_b32` of [`PERM_SOURCES`]: by a selector per lane (thread `t`'s bytes `4t` to `4t + 3`, so every selector
+/// byte comes up), by the constant one and by the one in an SGPR.
+fn perm_cases() -> Vec<Case> {
+    use Operand::*;
+    let v = Vgpr;
+    let [a_bits, b_bits, constant, scalar] = PERM_SOURCES;
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let mut a = Asm::new();
+            a.v("v_mov_b32", 1, &[Literal(a_bits)]);
+            a.v("v_mov_b32", 2, &[Literal(b_bits)]);
+            a.v3("v_mul_lo_u32", 3, None, &[Literal(0x0404_0404), v(0)], 0, 0);
+            a.v("v_add_nc_u32", 3, &[Literal(0x0302_0100), v(3)]);
+            a.sop1("s_mov_b32", Sgpr(4), Literal(scalar));
+            a.v3("v_perm_b32", 10, None, &[v(1), v(2), v(3)], 0, 0);
+            a.v3("v_perm_b32", 11, None, &[v(1), v(2), Literal(constant)], 0, 0);
+            a.v3("v_perm_b32", 12, None, &[v(1), v(2), Sgpr(4)], 0, 0);
+            let dump: Vec<Operand> = (10..13).map(v).collect();
+            Case {
+                pixel: None,
+                name: format!("perm-{}", wave.lanes()),
+                code: a.finish(),
+                wave,
+                threads: 64,
+                groups: 1,
+                user_data: Vec::new(),
+                floats: vec![false; dump.len()],
+                dump,
+                memory: Vec::new(),
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// The relative moves, `v10` to `v19` holding `16t + k` in thread `t`: `v_movrels_b32` in range and past the VGPR
+/// allocation (reading v0), `v_movreld_b32` of a VGPR and of an SGPR, to v255 and past it (writing nothing), and
+/// under an EXEC of every other lane, `v_movrelsd_b32` and `v_movrelsd_2_b32` (its source index M0's bits 0-9, so one
+/// with bit 8 set reads past the allocation). Every destination starts as
+/// `0xDEAD`.
+fn relative_cases() -> Vec<Case> {
+    use Operand::*;
+    let v = Vgpr;
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let mut a = Asm::new();
+            a.v("v_lshlrev_b32", 1, &[Int(4), v(0)]);
+            for k in 0..10u8 {
+                a.v("v_add_nc_u32", 10 + k, &[Int(k as i8), v(1)]);
+            }
+            for d in [2, 3, 20, 21, 22, 23, 24, 31, 45, 55, 255] {
+                a.v("v_mov_b32", d, &[Literal(0xDEAD)]);
+            }
+            let m0 = |a: &mut Asm, x: u32| a.sop1("s_mov_b32", M0, Literal(x));
+            m0(&mut a, 3);
+            a.v("v_movrels_b32", 2, &[v(10)]);
+            m0(&mut a, 300);
+            a.v("v_movrels_b32", 3, &[v(10)]);
+            m0(&mut a, 2);
+            a.v("v_movreld_b32", 20, &[v(12)]);
+            a.sop1("s_mov_b32", Sgpr(5), Literal(0x1234));
+            a.v("v_movreld_b32", 21, &[Sgpr(5)]);
+            m0(&mut a, 234);
+            a.v("v_movreld_b32", 21, &[v(15)]);
+            m0(&mut a, 235);
+            a.v("v_movreld_b32", 21, &[v(16)]);
+            a.sop1("s_mov_b32", ExecLo, Literal(0x5555_5555));
+            if wave == Wave::W64 {
+                a.sop1("s_mov_b32", ExecHi, Literal(0x5555_5555));
+            }
+            m0(&mut a, 1);
+            a.v("v_movreld_b32", 23, &[v(17)]);
+            a.sop1("s_mov_b32", ExecLo, Int(-1));
+            if wave == Wave::W64 {
+                a.sop1("s_mov_b32", ExecHi, Int(-1));
+            }
+            a.v("v_movrelsd_b32", 30, &[v(10)]);
+            m0(&mut a, 5 << 16 | 2);
+            a.v("v_movrelsd_2_b32", 40, &[v(10)]);
+            m0(&mut a, 5 << 16 | 0x102);
+            a.v("v_movrelsd_2_b32", 50, &[v(10)]);
+            let dump: Vec<Operand> = [2, 3, 20, 21, 22, 23, 24, 31, 45, 55, 255].into_iter().map(v).collect();
+            Case {
+                pixel: None,
+                name: format!("relative-{}", wave.lanes()),
+                code: a.finish(),
+                wave,
+                threads: 64,
+                groups: 1,
+                user_data: Vec::new(),
+                floats: vec![false; dump.len()],
+                dump,
+                memory: Vec::new(),
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// The T#s of the `image_get_resinfo` cases, with the MIMG dimension each is queried as: width, height, DEPTH (a 3D
+/// image's depth or an array's last layer), BASE_ARRAY, BASE_LEVEL, LAST_LEVEL and TYPE. A 2D image from its second
+/// level, a 3D image, a 2D array from its third layer, a 1D array, a cube, a null T# and a multisampled image.
+pub const RESINFO_IMAGES: [(u8, [u32; 7]); 7] = [
+    (1, [13, 7, 0, 0, 1, 3, 9]),
+    (2, [9, 5, 3, 0, 0, 2, 10]),
+    (5, [4, 4, 6, 2, 0, 0, 13]),
+    (4, [16, 1, 3, 0, 0, 0, 12]),
+    (3, [8, 8, 11, 0, 0, 0, 11]),
+    (1, [0, 0, 0, 0, 0, 0, 0]),
+    (6, [6, 6, 0, 0, 0, 2, 14]),
+];
+
+/// `image_get_resinfo` of each of [`RESINFO_IMAGES`] (T#s built in SGPRs, word 1 zero for the null one) at the level
+/// `t & 7` in thread `t`, every channel, then the first one's width and depth alone.
+fn resinfo_cases() -> Vec<Case> {
+    use Operand::*;
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let mut a = Asm::new();
+            a.v("v_and_b32", 1, &[Int(7), Vgpr(0)]);
+            let mut n = 10u8;
+            for (k, (dim, [w, h, depth, base_array, base_level, last_level, kind])) in RESINFO_IMAGES.into_iter().enumerate() {
+                let (w, h) = (w.saturating_sub(1), h.saturating_sub(1));
+                let t = [
+                    0x1000,
+                    if kind == 0 { 0 } else { 56 << 20 | (w & 3) << 30 },
+                    w >> 2 | h << 14,
+                    4 | 5 << 3 | 6 << 6 | 7 << 9 | base_level << 12 | last_level << 16 | kind << 28,
+                    depth | base_array << 16,
+                    0,
+                    0,
+                    0,
+                ];
+                for (j, x) in t.into_iter().enumerate() {
+                    a.sop1("s_mov_b32", Sgpr(8 + j as u8), Literal(x));
+                }
+                a.image("image_get_resinfo", n, 1, 8, 0, 0xF, dim);
+                n += 4;
+                if k == 0 {
+                    a.image("image_get_resinfo", 50, 1, 8, 0, 0x5, dim);
+                }
+            }
+            let dump: Vec<Operand> = (10..n).chain(50..52).map(Vgpr).collect();
+            Case {
+                pixel: None,
+                name: format!("resinfo-{}", wave.lanes()),
                 code: a.finish(),
                 wave,
                 threads: 64,
@@ -2876,10 +3047,16 @@ fn image_case(name: String, wave: Wave, code: Vec<u32>, images: Vec<Image>, dump
     let table: Vec<u8> = images.iter().flat_map(|i| i.descriptor()).flat_map(u32::to_le_bytes).collect();
     let mut memory = vec![(IMAGE_TABLE, table)];
     for (k, image) in images.iter().enumerate() {
-        let texels = (0..image.bytes()).map(|b| (b as u32 * 37 + k as u32 * 11 + 5) as u8 & 0x3F | 0x20).collect();
+        let texels = (0..image.bytes()).map(|b| texel_byte(k as u32, b as u32)).collect();
         memory.push((image.address, texels));
     }
     Case { name, code, pixel: None, wave, threads: 64, groups: 1, user_data: vec![IMAGE_TABLE as u32], dump, floats, memory, images }
+}
+
+/// Byte `b` of image `k`'s texels in an [`image_case`]: 0x20 to 0x5F, so no float is a NaN or an infinity, and
+/// different at the same place of another 64, 1024 or 4096 bytes, so a test tells rows, slices and faces apart.
+pub fn texel_byte(k: u32, b: u32) -> u8 {
+    (b * 37 + (b >> 6) * 23 + (b >> 10) * 41 + (b >> 12) * 13 + k * 11 + 5) as u8 & 0x3F | 0x20
 }
 
 /// Image `k` of a case, its texels at [`IMAGE_TEXELS`] plus `k` times 64 KiB.
@@ -2911,6 +3088,12 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// float image's in compare-exchange loops), one with A16, each lane at its own texel. Gathers come before the atomics:
 /// one channel of an RGBA8 unorm and an RGBA8 uint image with wrap and with mirror and clamp, and of an R32 float 2D
 /// array, plain and compared (less, and never) with a reference per lane, at coordinates inside and outside the images.
+/// Then samples of two cubes (RGBA8 unorm and R32 float) at the face and coordinates `v_cubeid`, `v_cubesc` and
+/// `v_cubetc` give each thread's [`cube_sample_directions`] entry, at texel centres: point and bilinear at level 0, at a
+/// level, from the quad's and from given derivatives (a compute program's quads), and compared (less, and less or
+/// equal) at level 0, at a level and from the quad's derivatives, eight lanes to a layer, so most layers are past the
+/// last cube and read its last slice, face 5. Then gathers with 6-bit texel offsets over the whole range (wrapping), at
+/// level 0 and at a level the program sets to the constant 0, plain and compared, and compared samples of a 2D array.
 /// Last, in two groups, T#s loaded on paths each group takes differently ([`descriptor_paths`]), a load's and a store's,
 /// and one split across two loads; then T#s spilled to VGPR lanes and read back, one loaded once and one on each path.
 fn image_cases() -> Vec<Case> {
@@ -3264,6 +3447,114 @@ fn image_cases() -> Vec<Case> {
         let floats = (4..28).map(|r| !(12..16).contains(&r)).collect();
         out.push(image_case(format!("image-gathers-{wave:?}"), wave, a.finish(), images, dump, floats));
 
+        let images = vec![image(0, 56, 3, [4, 4, 12], false), image(1, 22, 3, [4, 4, 12], false)];
+        let mut a = Asm::new();
+        prologue(&mut a, 2);
+        let samplers = [
+            [2 | 2 << 3 | 2 << 6, 0xFFF << 12, 0, 0],
+            [2 | 2 << 3 | 2 << 6, 0xFFF << 12, 1 << 20 | 1 << 22, 0],
+            [2 | 2 << 3 | 2 << 6 | 1 << 12, 0xFFF << 12, 0, 0],
+            [2 | 2 << 3 | 2 << 6 | 3 << 12, 0xFFF << 12, 1 << 20 | 1 << 22, 0],
+        ];
+        for (k, x) in samplers.into_iter().flatten().enumerate() {
+            a.sop1("s_mov_b32", Sgpr(48 + k as u8), Literal(x));
+        }
+        a.v("v_lshlrev_b32", 25, &[Int(4), v(0)]);
+        a.v("v_add_nc_u32", 25, &[Literal(CUBE_TABLE_OFFSET), v(25)]);
+        a.global("global_load_dwordx3", 20, 0, 25, Some(Sgpr(2)), 0);
+        a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
+        for (k, name) in ["v_cubeid_f32", "v_cubesc_f32", "v_cubetc_f32"].into_iter().enumerate() {
+            a.v3(name, 26 + k as u8, None, &[v(20), v(21), v(22)], 0, 0);
+        }
+        for (d, s) in [(30, 27), (31, 28)] {
+            a.v("v_mul_f32", d, &[Literal(0.25f32.to_bits()), v(s)]);
+            a.v("v_add_f32", d, &[Literal(1.5f32.to_bits()), v(d)]);
+        }
+        a.v("v_lshrrev_b32", 33, &[Int(3), v(0)]);
+        a.v("v_lshlrev_b32", 33, &[Int(3), v(33)]);
+        a.v("v_cvt_f32_u32", 33, &[v(33)]);
+        a.v("v_add_f32", 32, &[v(26), v(33)]);
+        a.v("v_mov_b32", 33, &[Literal(0.75f32.to_bits())]);
+        a.v("v_lshlrev_b32", 29, &[Int(20), v(0)]);
+        a.v("v_add_nc_u32", 29, &[Literal(0x2C00_0000), v(29)]);
+        for (k, x) in [0.01f32, -0.02, 0.03, 0.01].into_iter().enumerate() {
+            a.v("v_mov_b32", 40 + k as u8, &[Literal(x.to_bits())]);
+        }
+        for k in 0..3 {
+            a.v("v_mov_b32", 44 + k, &[v(30 + k)]);
+        }
+        a.image("image_sample_lz", 4, 30, 8, 48, 0xF, 3);
+        a.image("image_sample_lz", 8, 30, 8, 52, 0xF, 3);
+        a.image("image_sample_l", 12, 30, 8, 52, 0x1, 3);
+        a.image("image_sample_c_lz", 13, 29, 16, 56, 0x1, 3);
+        a.image("image_sample_c_l", 14, 29, 16, 60, 0x1, 3);
+        a.image("image_sample", 15, 30, 8, 52, 0x2, 3);
+        a.image("image_sample_d", 16, 40, 8, 52, 0x4, 3);
+        a.image("image_sample_c", 17, 29, 16, 60, 0x1, 3);
+        let dump: Vec<Operand> = (4..18).map(v).collect();
+        let floats = vec![true; dump.len()];
+        let mut case = image_case(format!("image-cubes-{wave:?}"), wave, a.finish(), images, dump, floats);
+        let directions: Vec<u8> =
+            cube_sample_directions().into_iter().flat_map(|d| [d[0], d[1], d[2], 0.0]).flat_map(f32::to_le_bytes).collect();
+        case.memory.push((IMAGE_TABLE + u64::from(CUBE_TABLE_OFFSET), directions));
+        out.push(case);
+
+        let images = vec![image(0, 56, 1, [4, 4, 1], false), image(1, 22, 5, [4, 4, 2], false)];
+        let mut a = Asm::new();
+        prologue(&mut a, 2);
+        let samplers = [
+            [0, 0xFFF << 12, 0, 0],
+            [1 | 2 << 3, 0xFFF << 12, 0, 0],
+            [2 | 2 << 3 | 1 << 12, 0xFFF << 12, 0, 0],
+            [2 | 2 << 3 | 3 << 12, 0xFFF << 12, 1 << 20 | 1 << 22, 0],
+        ];
+        for (k, x) in samplers.into_iter().flatten().enumerate() {
+            a.sop1("s_mov_b32", Sgpr(48 + k as u8), Literal(x));
+        }
+        a.v("v_and_b32", 41, &[Int(63), v(0)]);
+        a.v("v_add_nc_u32", 41, &[Literal(-32i32 as u32), v(41)]);
+        a.v("v_and_b32", 41, &[Literal(0x3F), v(41)]);
+        a.v("v_lshrrev_b32", 42, &[Int(3), v(0)]);
+        a.v("v_add_nc_u32", 42, &[Int(-4), v(42)]);
+        a.v("v_and_b32", 42, &[Literal(0x3F), v(42)]);
+        a.v("v_lshlrev_b32", 42, &[Int(8), v(42)]);
+        a.v("v_or_b32", 40, &[v(41), v(42)]);
+        a.v("v_lshlrev_b32", 41, &[Int(20), v(0)]);
+        a.v("v_add_nc_u32", 41, &[Literal(0x2C00_0000), v(41)]);
+        a.v("v_and_b32", 42, &[Int(7), v(0)]);
+        a.v("v_cvt_f32_u32", 42, &[v(42)]);
+        a.v("v_add_f32", 42, &[Float(crate::isa::InlineFloat::Half), v(42)]);
+        a.v("v_mul_f32", 42, &[Literal(0.125f32.to_bits()), v(42)]);
+        a.v("v_lshrrev_b32", 43, &[Int(3), v(0)]);
+        a.v("v_and_b32", 43, &[Int(7), v(43)]);
+        a.v("v_cvt_f32_u32", 43, &[v(43)]);
+        a.v("v_add_f32", 43, &[Float(crate::isa::InlineFloat::Half), v(43)]);
+        a.v("v_mul_f32", 43, &[Literal(0.125f32.to_bits()), v(43)]);
+        a.v("v_and_b32", 44, &[Int(1), v(0)]);
+        a.v("v_cvt_f32_u32", 44, &[v(44)]);
+        for (d, s) in [(50, 40), (51, 41), (52, 42), (53, 43), (54, 44)] {
+            a.v("v_mov_b32", d, &[v(s)]);
+        }
+        for (d, s) in [(56, 41), (57, 42), (58, 43), (59, 44), (70, 40), (71, 42), (72, 43), (74, 41), (75, 42), (76, 43), (77, 44)] {
+            a.v("v_mov_b32", d, &[v(s)]);
+        }
+        a.v("v_mov_b32", 60, &[Int(0)]);
+        a.v("v_mov_b32", 73, &[Literal(0x8000_0000)]);
+        a.v("v_mov_b32", 78, &[Literal(2.5f32.to_bits())]);
+        a.image("image_gather4_lz_o", 4, 70, 8, 48, 0x1, 1);
+        a.image("image_gather4_lz_o", 8, 70, 8, 52, 0x4, 1);
+        a.image("image_gather4_l", 12, 71, 8, 48, 0x2, 1);
+        a.image("image_gather4_l_o", 16, 70, 8, 52, 0x8, 1);
+        a.image("image_gather4_c_lz_o", 20, 50, 16, 56, 0x1, 5);
+        a.image("image_gather4_c_l", 24, 56, 16, 60, 0x1, 5);
+        a.image("image_sample_c_lz", 28, 56, 16, 56, 0x1, 5);
+        a.image("image_sample_c_l", 29, 74, 16, 60, 0x1, 5);
+        a.image("image_sample_c", 30, 56, 16, 60, 0x1, 5);
+        a.image("image_sample", 31, 42, 8, 52, 0xF, 1);
+        let dump: Vec<Operand> = (4..35).map(v).collect();
+        let floats = vec![true; dump.len()];
+        out.push(image_case(format!("image-offsets-and-compares-{wave:?}"), wave, a.finish(), images, dump, floats));
+
         let images = vec![image(0, 20, 1, [8, 8, 1], true), image(1, 21, 1, [8, 8, 1], true), image(2, 22, 1, [8, 8, 1], true)];
         let mut a = Asm::new();
         prologue(&mut a, 3);
@@ -3399,6 +3690,26 @@ fn image_cases() -> Vec<Case> {
         out.push(case);
     }
     out
+}
+
+/// Where the cube case's directions are, past the T#s at [`IMAGE_TABLE`]: 16 bytes a thread.
+pub const CUBE_TABLE_OFFSET: u32 = 0x8000;
+
+/// The direction thread `t` of the cube case samples in: its major axis `t % 3`, of length 2 and negative for odd
+/// `t / 3`, the other two (in x, y, z order) `((t >> 1) & 3) - 1.5` and `((t >> 3) & 3) - 1.5`, each a texel's centre on
+/// a face 4 texels wide.
+pub fn cube_sample_directions() -> Vec<[f32; 3]> {
+    (0..64u32)
+        .map(|t| {
+            let (axis, sign) = (t % 3, if (t / 3) % 2 == 0 { 2.0 } else { -2.0 });
+            let (a, b) = (((t >> 1) & 3) as f32 - 1.5, ((t >> 3) & 3) as f32 - 1.5);
+            match axis {
+                0 => [sign, a, b],
+                1 => [a, sign, b],
+                _ => [a, b, sign],
+            }
+        })
+        .collect()
 }
 
 /// T#s loaded on two paths, picked by the group (`s1`): group 0's `s[8:15]` is the table's image 0 and `s[16:23]` its

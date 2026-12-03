@@ -85,6 +85,9 @@ pub struct Caps {
     /// Where WARP was loaded from; empty on a hardware adapter.
     pub warp: PathBuf,
     pub dxil: PathBuf,
+    /// Whether the device has shader model 6.7's advanced texture operations (`D3D12_OPTIONS14`), which a translated
+    /// `SampleCmpLevel` needs.
+    pub advanced_texture_ops: bool,
 }
 
 /// The device (WARP, or the hardware one [`hardware`] gives), its queue and the validator, made once per process.
@@ -197,7 +200,14 @@ impl Warp {
         // SAFETY: a valid device and description.
         let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&queue_desc) }.map_err(|e| format!("queue: {e}"))?;
         let (validator, dxil) = validator()?;
-        let caps = Caps { shader_model, wave_lanes, adapter: adapter_name, warp, dxil };
+        let mut options14 = D3D12_FEATURE_DATA_D3D12_OPTIONS14::default();
+        // SAFETY: the matching structure and size; a runtime that doesn't know OPTIONS14 fails the query.
+        let advanced_texture_ops = unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS14, (&raw mut options14).cast(), size_of_val(&options14) as u32)
+        }
+        .is_ok()
+            && options14.AdvancedTextureOpsSupported.as_bool();
+        let caps = Caps { shader_model, wave_lanes, adapter: adapter_name, warp, dxil, advanced_texture_ops };
         Ok(Warp { device, queue, validator: Mutex::new(validator), caps, info })
     }
 
@@ -284,6 +294,25 @@ impl Warp {
         self.dispatch(&pixel, memory, &packed, Dispatch { user_data, out_bytes, groups: [0; 3], repeats: 0, draw, bound })
             .map(|ran| Drawn { dump: ran.dump, ranges: ran.ranges, targets: ran.targets })
             .map_err(|e| format!("draw: {e}"))
+    }
+
+    /// Why this device can't run a translated program's DXIL container, if it can't: the shader model the program
+    /// declares is past the device's, or its features (`SFI0`) ask for advanced texture operations the device lacks.
+    /// Every stage alike; a test skips such a program rather than fail on it.
+    pub fn lacks(&self, container: &[u8]) -> Option<String> {
+        let dxbc = xsemu_shader::container::Dxbc::parse(container).ok()?;
+        let program = dxbc.part(xsemu_shader::container::FourCC::DXIL)?;
+        let version = u32::from_le_bytes(program.get(..4)?.try_into().ok()?);
+        let model = version & 0xFF;
+        if model > self.caps.shader_model {
+            return Some(format!("{} has shader model {:x}; the program needs {model:x}", self.caps.adapter, self.caps.shader_model));
+        }
+        let features = dxbc
+            .part(xsemu_shader::container::FourCC::SFI0)
+            .and_then(|f| f.get(..8))
+            .map_or(0, |f| u64::from_le_bytes(f.try_into().expect("8 bytes")));
+        (features & ADVANCED_TEXTURE_OPS != 0 && !self.caps.advanced_texture_ops)
+            .then(|| format!("{} has no advanced texture operations; the program needs them", self.caps.adapter))
     }
 
     /// Dispatches as [`Warp::run_with`] does, then `repeats` more times, and returns each repeat's GPU time in
@@ -701,8 +730,8 @@ impl Default for Bound<'_> {
     }
 }
 
-/// An image a dispatch reads or writes: a texture of DXGI `format` and MIMG dimension `dim` (0 1D, 1 2D, 2 3D, 4 1D
-/// array, 5 2D array), `size` its width, height (1 for 1D) and depth or layers (1 for neither), whose texels are the
+/// An image a dispatch reads or writes: a texture of DXGI `format` and MIMG dimension `dim` (0 1D, 1 2D, 2 3D, 3 cube,
+/// its layers six faces a cube and read as a cube array, 4 1D array, 5 2D array), `size` its width, height (1 for 1D) and depth or layers (1 for neither), whose texels are the
 /// title memory at `address`: `texel_bytes` each, rows `row_pitch` apart, slices or layers `slice_pitch` apart. What
 /// the dispatch leaves in it is that memory after it. A `written` image is in `UNORDERED_ACCESS` for the dispatch, any
 /// other in the shader-resource states.
@@ -720,7 +749,7 @@ pub struct Image {
 
 impl Image {
     fn arrayed(&self) -> bool {
-        matches!(self.dim, 4 | 5)
+        matches!(self.dim, 3..=5)
     }
 
     /// The texture's subresources: one per layer, or one.
@@ -771,7 +800,7 @@ impl Textures {
             let [w, h, d] = image.size;
             let (dimension, height) = match image.dim {
                 0 | 4 => (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1),
-                1 | 5 => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, h),
+                1 | 3 | 5 => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, h),
                 2 => (D3D12_RESOURCE_DIMENSION_TEXTURE3D, h),
                 _ => return Err(invalid()),
             };
@@ -837,6 +866,12 @@ impl Textures {
                     srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                     srv.Anonymous.Texture2D = D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() };
                     uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                }
+                3 => {
+                    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+                    srv.Anonymous.TextureCubeArray = D3D12_TEXCUBE_ARRAY_SRV { MipLevels: 1, NumCubes: layers / 6, ..Default::default() };
+                    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                    uav.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV { ArraySize: layers, ..Default::default() };
                 }
                 5 => {
                     srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
@@ -1232,6 +1267,9 @@ fn read_back(buffer: &ID3D12Resource, bytes: usize) -> windows::core::Result<Vec
         Ok(out)
     }
 }
+
+/// `SFI0`'s bit for shader model 6.7's advanced texture operations (`D3D_SHADER_FEATURE_ADVANCED_TEXTURE_OPS`).
+const ADVANCED_TEXTURE_OPS: u64 = 0x2000_0000;
 
 /// The bytes of plain values with no padding (dwords, directory entries).
 fn as_bytes<T: Copy>(values: &[T]) -> &[u8] {

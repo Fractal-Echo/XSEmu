@@ -3,7 +3,8 @@
 //! zero- or sign-extended, before the source modifiers, and writes the result's low byte or word into a part of the
 //! destination, the rest zeroed, sign-extended from it or kept. The 16-bit integer operations are `half.rs`'s and the
 //! f16 ones `f16.rs`'s, and the 16-bit compares read their halves there; `opsel` elsewhere and the packed operations
-//! are refused for now.
+//! are refused for now. The relative moves (`v_movrel*`) read and write the VGPR their index in M0 names, an index past
+//! the program's VGPR allocation reading v0 and writing nothing.
 //!
 //! Where the host has no exact equivalent the nearest is used: `v_fma_f32` is DXIL's `FMad` (the driver may fuse it).
 
@@ -125,6 +126,9 @@ fn plain(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
     }
     if matches!(name, "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64") {
         return shift64(cx, v, name);
+    }
+    if matches!(name, "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32") {
+        return relative(cx, v, name);
     }
     if !float(cx, v, name)? && !integer(cx, v, name)? && !lanes(cx, v, name)? {
         return Err(Refusal::Op(op));
@@ -1055,16 +1059,19 @@ fn to24(cx: &mut Ctx<'_, '_>, x: Value, signed: bool) -> Value {
     cx.b.bin(if signed { BinOp::AShr } else { BinOp::LShr }, t, k8)
 }
 
-/// `v_perm_b32 d, a, b, selector`: each result byte picks a byte of `{a, b}` (b is bytes 0-3), a sign-replicated
-/// byte, zero or 0xff. The selector must be a constant.
+/// `v_perm_b32 d, a, b, selector`: each result byte picks a byte of `{a, b}` (b is bytes 0-3) by its selector byte:
+/// 0-7 that byte, 8-11 the sign of byte 1, 3, 5 or 7 replicated, 12 zero and 13-255 0xff.
 fn perm(cx: &mut Ctx<'_, '_>, v: &Valu) -> Result<Value> {
     let sel = match source(cx, v, 2)? {
         Operand::Literal(x) => x,
         Operand::Int(n) => n as u32,
-        _ => return Err(Refusal::Form(cx.op, "a selector that isn't constant")),
+        _ => {
+            let (a, b, sel) = (int(cx, v, 0)?, int(cx, v, 1)?, int(cx, v, 2)?);
+            let both = cx.join(b, a);
+            return Ok(perm_by(cx, both, sel));
+        }
     };
     let (a, b) = (int(cx, v, 0)?, int(cx, v, 1)?);
-    let i64_ty = cx.i64_ty();
     let both = cx.join(b, a);
     let mut r = cx.i32(0);
     for i in 0..4 {
@@ -1095,8 +1102,126 @@ fn perm(cx: &mut Ctx<'_, '_>, v: &Valu) -> Result<Value> {
         let byte = cx.b.bin(BinOp::Shl, byte, k);
         r = cx.b.bin(BinOp::Or, r, byte);
     }
-    let _ = i64_ty;
     Ok(r)
+}
+
+/// [`perm`] of the 64 bits `both` by a selector known only as the shader runs: each byte's four outcomes worked out
+/// and the one its selector byte names picked.
+fn perm_by(cx: &mut Ctx<'_, '_>, both: Value, sel: Value) -> Value {
+    let i64_ty = cx.i64_ty();
+    let mut r = cx.i32(0);
+    for i in 0..4 {
+        let k = cx.i32(8 * i);
+        let s = cx.b.bin(BinOp::LShr, sel, k);
+        let ff = cx.i32(0xff);
+        let s = cx.b.bin(BinOp::And, s, ff);
+        let seven = cx.i32(7);
+        let at = cx.b.bin(BinOp::And, s, seven);
+        let three = cx.i32(3);
+        let at = cx.b.bin(BinOp::Shl, at, three);
+        let at = cx.zext(at, i64_ty);
+        let t = cx.b.bin(BinOp::LShr, both, at);
+        let t = cx.b.cast(CastOp::Trunc, t, cx.t.i32);
+        let byte = cx.b.bin(BinOp::And, t, ff);
+        let low = cx.b.bin(BinOp::And, s, three);
+        let four = cx.i32(4);
+        let bit = cx.b.bin(BinOp::Shl, low, four);
+        let fifteen = cx.i32(15);
+        let bit = cx.b.bin(BinOp::Add, bit, fifteen);
+        let bit = cx.zext(bit, i64_ty);
+        let t = cx.b.bin(BinOp::LShr, both, bit);
+        let t = cx.b.cast(CastOp::Trunc, t, cx.t.i32);
+        let one = cx.i32(1);
+        let t = cx.b.bin(BinOp::And, t, one);
+        let sign = cx.b.bin(BinOp::Mul, t, ff);
+        let (eight, twelve) = (cx.i32(8), cx.i32(12));
+        let zero = cx.i32(0);
+        let is_twelve = cx.b.cmp(Pred::IEq, s, twelve);
+        let constant = cx.b.select(is_twelve, zero, ff);
+        let below_twelve = cx.b.cmp(Pred::IUlt, s, twelve);
+        let x = cx.b.select(below_twelve, sign, constant);
+        let below_eight = cx.b.cmp(Pred::IUlt, s, eight);
+        let x = cx.b.select(below_eight, byte, x);
+        let x = cx.b.bin(BinOp::Shl, x, k);
+        r = cx.b.bin(BinOp::Or, r, x);
+    }
+    r
+}
+
+// Relative moves.
+
+/// `v_movrels_b32` (`v[d] = v[s + M0]`), `v_movreld_b32` (`v[d + M0] = s`), `v_movrelsd_b32` (both by M0) and
+/// `v_movrelsd_2_b32` (the source by M0's bits 0-9, the destination by bits 16-25, as the ISA's pseudocode has them;
+/// its summary table says bits 0-7 for the source). An index past the program's VGPR
+/// allocation is out of range, as RDNA2 defines it: a source there reads v0, and a destination there isn't written.
+/// A relative source must be a VGPR.
+fn relative(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<()> {
+    if cx.dpp.is_some() || cx.sdwa.is_some() {
+        return Err(Refusal::Form(cx.op, "DPP or SDWA on a relative move"));
+    }
+    let m0 = cx.src(Operand::M0)?;
+    let field = |cx: &mut Ctx<'_, '_>, shift: i64, mask: i64| {
+        let k = cx.i32(shift);
+        let x = cx.b.bin(BinOp::LShr, m0, k);
+        let mask = cx.i32(mask);
+        cx.b.bin(BinOp::And, x, mask)
+    };
+    let (from, to) = match name {
+        "v_movrels_b32" => (Some(m0), None),
+        "v_movreld_b32" => (None, Some(m0)),
+        "v_movrelsd_b32" => (Some(m0), Some(m0)),
+        _ => (Some(field(cx, 0, 0x3FF)), Some(field(cx, 16, 0x3FF))),
+    };
+    let x = match from {
+        Some(index) => {
+            let Operand::Vgpr(base) = source(cx, v, 0)? else {
+                return Err(Refusal::Form(cx.op, "a relative source that isn't a VGPR"));
+            };
+            if ((v.abs | v.neg) & 1) != 0 {
+                return Err(Refusal::Form(cx.op, "float modifiers on an integer source"));
+            }
+            relative_read(cx, base, index)
+        }
+        None => int(cx, v, 0)?,
+    };
+    match to {
+        None => iout(cx, v, x),
+        Some(index) => {
+            if v.clamp || v.omod != 0 {
+                return Err(Refusal::Form(cx.op, "an integer clamp or output modifier"));
+            }
+            relative_write(cx, v.vdst, index, x);
+            Ok(())
+        }
+    }
+}
+
+/// `v[base + index]`, or v0 where that is past the VGPR allocation.
+fn relative_read(cx: &mut Ctx<'_, '_>, base: u8, index: Value) -> Value {
+    let k = cx.i32(base.into());
+    let at = cx.b.bin(BinOp::Add, k, index);
+    let mut x = cx.get(cx.vgpr(0));
+    for n in u16::from(base)..cx.vgprs.min(256) {
+        let k = cx.i32(n.into());
+        let hit = cx.b.cmp(Pred::IEq, at, k);
+        let r = cx.get(cx.vgpr(n as u8));
+        x = cx.b.select(hit, r, x);
+    }
+    x
+}
+
+/// Writes `x` to `v[base + index]` in the lanes EXEC enables, and nowhere where that is past the VGPR allocation. A
+/// sum that wraps past 2^32 is below `base`, so it writes nothing either.
+fn relative_write(cx: &mut Ctx<'_, '_>, base: u8, index: Value, x: Value) {
+    let k = cx.i32(base.into());
+    let at = cx.b.bin(BinOp::Add, k, index);
+    for n in u16::from(base)..cx.vgprs.min(256) {
+        let k = cx.i32(n.into());
+        let hit = cx.b.cmp(Pred::IEq, at, k);
+        let old = cx.get(cx.vgpr(n as u8));
+        let r = cx.b.select(hit, x, old);
+        cx.vdst(n as u8, r);
+    }
 }
 
 // Lane masks and cross-lane operations.
