@@ -1162,7 +1162,9 @@ impl State {
         let form = sample_form(name);
         let sampling = form.is_some();
         let atomic = name.strip_prefix("image_atomic_");
-        if !(sampling || atomic.is_some() || matches!(name, "image_load" | "image_load_mip" | "image_store" | "image_get_resinfo"))
+        if !(sampling
+            || atomic.is_some()
+            || matches!(name, "image_load" | "image_load_mip" | "image_store" | "image_get_resinfo" | "image_get_lod"))
             || m.nsa
             || m.tfe
             || m.lwe
@@ -1173,6 +1175,9 @@ impl State {
         let t: Vec<u32> = (0..8).map(|k| self.s.get(r + k).copied().ok_or("a T# past the SGPRs")).collect::<Result<_, _>>()?;
         if name == "image_get_resinfo" {
             return self.resinfo(m, &t);
+        }
+        if name == "image_get_lod" {
+            return self.lod_query(m, &t);
         }
         let dst_sel: [u32; 4] = std::array::from_fn(|c| t[3] >> (3 * c) & 7);
         if dst_sel.iter().any(|&s| matches!(s, 2 | 3)) || t[3] >> 12 & 0xFF != 0 || t[3] >> 20 & 0x1F != 0 {
@@ -1562,6 +1567,40 @@ impl State {
             for (k, v) in picked.into_iter().enumerate() {
                 self.vload(l, m.vdata + k as u8, v);
             }
+        }
+        Ok(())
+    }
+
+    /// `image_get_lod` of a 1D, 2D, 1D array or 2D array T# `t` of one level, in a compute program's quads (lanes 4k to
+    /// 4k + 3, two by two): the level from the quad's coarse derivatives of the coordinates in texels, half the log2 of
+    /// the larger squared length; x that clamped to the S#'s MIN_LOD and MAX_LOD and then to the image's one level, y
+    /// the level as it is, z and w 0.
+    fn lod_query(&mut self, m: &Mimg, t: &[u32]) -> Result<(), String> {
+        let r = usize::from(m.ssamp);
+        let s: Vec<u32> = (0..4).map(|k| self.s.get(r + k).copied().ok_or("an S# past the SGPRs")).collect::<Result<_, _>>()?;
+        if m.d16 || m.a16 || m.unorm || !matches!(m.dim, 0 | 1 | 4 | 5) || t[3] >> 12 & 0xFF != 0 || s[2] & 0x3FFF != 0 {
+            return err("image_get_lod in this form, of mips or with an S#'s bias isn't in the reference");
+        }
+        let width = (t[1] >> 30 | (t[2] & 0xFFF) << 2) + 1;
+        let height = (t[2] >> 14 & 0x3FFF) + 1;
+        let size = [width as f32, height as f32];
+        let spatial = if matches!(m.dim, 0 | 4) { 1 } else { 2 };
+        let (min_lod, max_lod) = ((s[1] & 0xFFF) as f32 / 256.0, (s[1] >> 12 & 0xFFF) as f32 / 256.0);
+        let exec = self.exec();
+        let mut results = Vec::new();
+        for l in (0..self.lanes).filter(|l| exec >> l & 1 != 0) {
+            let quad = l & !3;
+            if (0..4).any(|k| exec >> (quad + k) & 1 == 0) {
+                return err("image_get_lod without its whole quad");
+            }
+            let at = |lane: usize, c: usize| f32::from_bits(self.v[lane][usize::from(m.vaddr[0]) + c]) * size[c];
+            let length = |other: usize| (0..spatial).map(|c| (at(other, c) - at(quad, c)).powi(2)).sum::<f32>();
+            let lod = 0.5 * length(quad + 1).max(length(quad + 2)).log2();
+            let clamped = lod.max(min_lod).min(max_lod).clamp(0.0, 0.0);
+            results.push((l, [clamped.to_bits(), lod.to_bits(), 0, 0]));
+        }
+        for (l, channels) in results {
+            self.image_result(l, m, channels, true);
         }
         Ok(())
     }

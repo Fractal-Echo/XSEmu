@@ -3180,6 +3180,8 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// level 0 and at a level the program sets to the constant 0, plain and compared, and compared samples of a 2D array.
 /// Last, in two groups, T#s loaded on paths each group takes differently ([`descriptor_paths`]), a load's and a store's,
 /// and one split across two loads; then T#s spilled to VGPR lanes and read back, one loaded once and one on each path.
+/// Then `image_get_lod` of a 2D and a 1D image of one level in a compute program's quads, each quad's coordinates a
+/// texel step of 0.5, 1, 2 or 4 apart (levels -1 to 3, clamped to the one level).
 fn image_cases() -> Vec<Case> {
     use Operand::*;
     let v = Vgpr;
@@ -3769,6 +3771,26 @@ fn image_cases() -> Vec<Case> {
         let dump: Vec<Operand> = (4..35).map(v).collect();
         let floats = vec![true; dump.len()];
         out.push(image_case(format!("image-offsets-and-compares-{wave:?}"), wave, a.finish(), images, dump, floats));
+
+        let images = vec![image(0, 56, 1, [16, 16, 1], false), image(1, 56, 0, [32, 1, 1], false)];
+        let mut a = Asm::new();
+        prologue(&mut a, 2);
+        for (k, x) in [0, 0xFFF << 12, 1 << 20 | 1 << 22, 0].into_iter().enumerate() {
+            a.sop1("s_mov_b32", Sgpr(48 + k as u8), Literal(x));
+        }
+        a.v("v_and_b32", 20, &[Int(1), v(0)]);
+        a.v("v_bfe_u32", 21, &[v(0), Int(1), Int(1)]);
+        a.v("v_bfe_u32", 22, &[v(0), Int(2), Int(2)]);
+        for r in [20, 21] {
+            a.v("v_lshlrev_b32", r, &[v(22), v(r)]);
+            a.v("v_cvt_f32_u32", r, &[v(r)]);
+            a.v("v_mul_f32", r, &[Literal((1.0f32 / 32.0).to_bits()), v(r)]);
+            a.v("v_add_f32", r, &[Literal(0.3125f32.to_bits()), v(r)]);
+        }
+        a.image("image_get_lod", 4, 20, 8, 48, 0x3, 1);
+        a.image("image_get_lod", 6, 20, 16, 48, 0x2, 0);
+        let dump: Vec<Operand> = (4..7).map(v).collect();
+        out.push(image_case(format!("image-lod-queries-{wave:?}"), wave, a.finish(), images, dump, vec![true; 3]));
 
         let images = vec![image(0, 20, 1, [8, 8, 1], true), image(1, 21, 1, [8, 8, 1], true), image(2, 22, 1, [8, 8, 1], true)];
         let mut a = Asm::new();

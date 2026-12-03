@@ -37,7 +37,10 @@
 //! gathers, at the store's slot, the write view's four texels in the shader as a bilinear sample's at level 0 would
 //! read them, with the S#'s addressing, border colour and comparison. The host gathers from the view's first level
 //! only, so a gather at a level is taken where its level is the constant 0 ([`level_is_zero`]), as a D3D or Vulkan
-//! gather's always is, and lowered as the gather at level 0.
+//! gather's always is, and lowered as the gather at level 0. `image_get_lod` gives the level a sample from the quad's
+//! derivatives would take, x clamped and y not (`CalculateLevelOfDetail` and its unclamped form through the read view
+//! and the S#, as Mesa's ACO lowers a `textureQueryLod` to it), z and w 0, computed before the per-format switch so the
+//! derivatives run in the quad's own control flow.
 //! `image_get_resinfo` reads no view: it works the size out from the T#'s own fields in SGPRs ([`resinfo`]). A view's
 //! component type has to match its format's, which is only known when the shader runs, so each access branches on the
 //! T#'s number format (in the SGPRs the load filled): UINT and SINT formats go through an integer view, every other
@@ -171,11 +174,16 @@ struct Sampling {
     offset: bool,
     /// A gather of one channel's four texels, not a filtered sample.
     gather: bool,
+    /// `image_get_lod`: the level a sample from the quad's derivatives would take, clamped and not, not a sample.
+    query: bool,
 }
 
 /// The forms this module recognises; the rest (`_cl`, `_cd`, `_g16`, `gather4h`) are other operations to it.
 fn sampling(op: Op) -> Option<Sampling> {
     let name = op.name();
+    if name == "image_get_lod" {
+        return Some(Sampling { query: true, ..PLAIN });
+    }
     let (gather, rest) = match name.strip_prefix("image_gather4") {
         Some(rest) => (true, rest),
         None => (false, name.strip_prefix("image_sample")?),
@@ -197,13 +205,13 @@ fn sampling(op: Op) -> Option<Sampling> {
         ["l"] => Lod::Level,
         _ => return None,
     };
-    Some(Sampling { lod, compare, offset, gather })
+    Some(Sampling { lod, compare, offset, gather, query: false })
 }
 
 /// `image_sample_lz`, `image_sample_l`, `image_sample` and `image_sample_b`, and the compared `image_sample_c_lz`,
 /// `image_sample_c_l` and `image_sample_c`: the samples a write view's texels are filtered in the shader for
 /// ([`Filter`]), those from the quad's derivatives at the level they pick from the read view.
-const PLAIN_LZ: Sampling = Sampling { lod: Lod::Zero, compare: false, offset: false, gather: false };
+const PLAIN_LZ: Sampling = Sampling { lod: Lod::Zero, compare: false, offset: false, gather: false, query: false };
 const PLAIN_L: Sampling = Sampling { lod: Lod::Level, ..PLAIN_LZ };
 const PLAIN: Sampling = Sampling { lod: Lod::Implicit { bias: false }, ..PLAIN_LZ };
 const PLAIN_B: Sampling = Sampling { lod: Lod::Implicit { bias: true }, ..PLAIN_LZ };
@@ -298,7 +306,7 @@ pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut Plac
     }
     let stores: Vec<Bound> = found.iter().filter(|(_, op, _)| writes(*op)).map(|(_, _, b)| b.clone()).collect();
     for (_, op, at) in &mut found {
-        if writes(*op) {
+        if writes(*op) || sampling(*op).is_some_and(|s| s.query) {
             continue;
         }
         let mine = at.place.candidates();
@@ -502,6 +510,9 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     if matches!(lod, Some(Lod::Implicit { .. })) && !matches!(cx.program.stage, HwStage::Ps | HwStage::Cs) {
         return Err(Refusal::Form(op, "a sample with implicit derivatives outside a pixel or compute program"));
     }
+    if sampled.is_some_and(|s| s.query) && m.d16 {
+        return Err(Refusal::Form(op, "a level-of-detail query with D16 data"));
+    }
     let sampling = sampled.is_some();
     if sampling && m.unorm {
         return Err(Refusal::Form(op, "unnormalized coordinates"));
@@ -587,6 +598,21 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         }
         _ => None,
     };
+    let queried = sampled.filter(|s| s.query).map(|_| {
+        let view = cx.heap_view(read, kind, false, F32 | 4 << 8, false);
+        let sampler = bound.sampler.as_ref().map(|at| sampler_of_bound(cx, at, false)).expect("a query's sampler");
+        let at = &address[..if cube { 3 } else { spatial }];
+        let mut levels: Vec<Value> = [true, false]
+            .into_iter()
+            .map(|clamped| {
+                let lod = calculate_lod(cx, view, sampler, at, clamped);
+                cx.bitcast(lod, cx.t.i32)
+            })
+            .collect();
+        let zero = cx.i32(0);
+        levels.extend([zero, zero]);
+        levels
+    });
     let (class, views, write) = views(cx, &bound, position, read, class, m, level, quad);
     let word3 = (!store && views.contains(&true)).then(|| cx.get(Slot::from(m.srsrc) + 3));
     let sampler = bound.sampler.as_ref().map(|at| sampler_of_bound(cx, at, compared));
@@ -640,6 +666,8 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
                     (true, true) => never_or_compared(cx, m.ssamp, |cx| gathered(cx, view, sampler, at, offsets, channel, reference, true)),
                     (false, _) => gathered(cx, view, sampler, at, offsets, channel, None, float),
                 }
+            } else if let Some(levels) = &queried {
+                levels.clone()
             } else if sampling && (compared || cube) && !float {
                 vec![cx.i32(0); 4]
             } else if let Some(s) = sampled.filter(|_| float && !written) {
@@ -675,7 +703,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
                 let at: Vec<Value> = (0..3).map(|c| if c < coords { address[c] } else { undef }).collect();
                 texture_load(cx, view, mip, &at, float)
             };
-            let channels = match word3.filter(|_| written && gather.is_none() && !compared) {
+            let channels = match word3.filter(|_| written && gather.is_none() && !compared && queried.is_none()) {
                 Some(word3) => (0..4).map(|c| select(cx, word3, c, &channels, float)).collect(),
                 None => channels,
             };
@@ -1553,9 +1581,15 @@ fn quad_any(cx: &mut Ctx<'_, '_>, x: Value) -> Value {
 }
 
 fn implicit_lod(cx: &mut Ctx<'_, '_>, view: Value, sampler: Value, c: &[Value]) -> Value {
+    calculate_lod(cx, view, sampler, c, false)
+}
+
+/// `CalculateLevelOfDetail` (`clamped`, to the sampler's and the view's levels) or its unclamped form through `view`
+/// and `sampler` at the float coordinates `c`.
+fn calculate_lod(cx: &mut Ctx<'_, '_>, view: Value, sampler: Value, c: &[Value], clamped: bool) -> Value {
     let undef = cx.b.module.undef(cx.t.f32);
     let coords: Vec<Value> = (0..3).map(|i| c.get(i).copied().unwrap_or(undef)).collect();
-    let clamped = cx.b.module.i1(false);
+    let clamped = cx.b.module.i1(clamped);
     let params = [&[cx.t.handle, cx.t.handle][..], &[cx.t.f32; 3], &[cx.t.i1]].concat();
     let args = [&[view, sampler][..], &coords, &[clamped]].concat();
     cx.op_call("dx.op.calculateLOD.f32", 81, cx.t.f32, &params, RO, &args)

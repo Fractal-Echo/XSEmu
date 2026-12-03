@@ -984,6 +984,31 @@ fn cube_compared_and_offset_samples_translate_to_valid_dxil() {
     check("compared-at-a-level", &t);
 }
 
+/// `image_get_lod` of 1D, 2D, 3D, cube, 1D array and 2D array images, both channels and each alone, in pixel programs
+/// and compute programs, and beside a store of the same image: `CalculateLevelOfDetail` clamped and not, valid DXIL.
+#[test]
+fn level_of_detail_queries_translate_to_valid_dxil() {
+    for wave in [Wave::W32, Wave::W64] {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        for (k, x) in [2 | 2 << 3 | 1 << 12, 0xFFF << 12, 1 << 20 | 1 << 22, 0].into_iter().enumerate() {
+            a.sop1("s_mov_b32", Operand::Sgpr(40 + k as u8), Operand::Literal(x));
+        }
+        a.image("image_store", 4, 0, 8, 0, 0x1, 1);
+        for (k, dim) in [0u8, 1, 2, 3, 4, 5].into_iter().enumerate() {
+            a.image("image_get_lod", 8 + 2 * k as u8, 0, 16, 40, [0x3, 0x1, 0x2][k % 3], dim);
+        }
+        let code = a.finish();
+        let t = translate(&with_images(code.clone())).unwrap_or_else(|e| panic!("compute {wave:?}: {e}"));
+        check(&format!("lod-queries-compute-{wave:?}"), &t);
+        let mut p = with_images(code);
+        let q = ps(Vec::new(), wave, 1);
+        (p.stage, p.wave, p.io) = (q.stage, wave, q.io);
+        let t = translate(&p).unwrap_or_else(|e| panic!("pixel {wave:?}: {e}"));
+        check(&format!("lod-queries-pixel-{wave:?}"), &t);
+    }
+}
+
 #[test]
 fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     let refusal = |f: &dyn Fn(&mut crate::testing::Asm)| {
