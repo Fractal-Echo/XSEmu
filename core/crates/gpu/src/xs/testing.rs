@@ -2468,6 +2468,48 @@ mod device_family {
         assert_eq!(got, [0x11, 0x2222_0000_3333, 0x44, 0x5555_0000_6666, 0x77, 0x8888_0000_9999]);
     }
 
+    /// A GPU timestamp flag writes the GPU's timestamp instead of the value, in either encoding; the
+    /// system clock's flags, and flags that ask for two things, write nothing.
+    #[test]
+    fn timestamps_are_written_after_the_work_before_them() {
+        let Some(d) = title_device() else { return };
+        let stamps = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(64), 0x400);
+        let at = gpu_address(&stamps);
+        // SAFETY: a mapped readback buffer of eight words; the GPU writes none of them yet.
+        unsafe { (0..3).for_each(|i| map(&stamps).cast::<u64>().add(2 + i).write(0x5a5a)) };
+        for (i, flags) in [1u32, 4, 2, 8, 5].into_iter().enumerate() {
+            run(&d, DIRECT, |l| {
+                let w64: Write64 = call(l.as_raw(), "Write64BitValueBottomOfPipeX");
+                // SAFETY: the method's shape, into our buffer.
+                unsafe { w64(l.as_raw(), at + 8 * i as u64, 0x1234, 0, flags) };
+            });
+        }
+        // SAFETY: a mapped readback buffer of five words.
+        let got = unsafe { std::slice::from_raw_parts(map(&stamps).cast::<u64>(), 5) };
+        assert!(got[..2].iter().all(|&t| t != 0 && t != 0x1234), "{got:x?}");
+        assert!(got[0] <= got[1], "in submit order: {got:x?}");
+        assert_eq!(got[2..], [0x5a5a; 3], "the system clock's flags, and two flags at once");
+    }
+
+    #[test]
+    fn dma_lists_write_timestamps_where_the_host_times_copy_queues() {
+        let Some(d) = title_device() else { return };
+        let Some(host) = super::super::entry::tests::host_device() else { return };
+        if !crate::xs::timing::copy_queue_timestamps(&host) {
+            skip("this host has no timestamps on copy queues");
+            return;
+        }
+        let stamps = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(64), 0x400);
+        let at = gpu_address(&stamps);
+        run(&d, DMA, |l| {
+            let w64: Write64 = call(l.as_raw(), "Write64BitValueBottomOfPipeX");
+            // SAFETY: the method's shape, into our buffer.
+            unsafe { w64(l.as_raw(), at, 0, 0, 1) };
+        });
+        // SAFETY: a mapped readback buffer.
+        assert_ne!(unsafe { map(&stamps).cast::<u64>().read() }, 0);
+    }
+
     /// A word in title memory no buffer covers is written through the memory seen as a heap.
     #[test]
     fn labels_are_written_into_plain_title_memory() {

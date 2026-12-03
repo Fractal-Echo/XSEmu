@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_PREDICATION_OP, D3D12_PREDICATION_OP_EQUAL_ZERO, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_PREDICATION_OP, D3D12_PREDICATION_OP_EQUAL_ZERO, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource,
 };
 
 use super::abi::{Edition, Iface};
@@ -175,6 +175,13 @@ impl Recorder {
         let r = self.lock();
         r.current.as_ref()?;
         Some(r.allocator.as_ref()?.inner.staged(data))
+    }
+
+    /// A timestamp query of the list's allocator; `None` on a closed list.
+    pub fn stamp(&self) -> Option<windows::core::Result<(ID3D12QueryHeap, u32)>> {
+        let r = self.lock();
+        r.current.as_ref()?;
+        Some(r.allocator.as_ref()?.inner.stamp())
     }
 
     /// `SetPredication` on a list that's recording: on the segment being recorded and every one

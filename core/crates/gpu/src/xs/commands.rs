@@ -4,6 +4,7 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Foundation::RECT;
@@ -606,15 +607,69 @@ unsafe extern "system" fn write32_bottom<T: List>(p: *mut Com<T>, address: u64, 
     write_value(p, SITE, address, u64::from(value), false, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
 }
 
-/// `Write64BitValueBottomOfPipeX(address, value, flush, flags)`; flags ask for a timestamp, which
-/// isn't built yet.
+/// The flags of `Write64BitValueBottomOfPipeX` that write the GPU's timestamp instead of the
+/// value: the references give 1 (and 2 for the system clock's), or 0x4 (and 0x8).
+const GPU_STAMP_FLAGS: u32 = 0x1 | 0x4;
+
+/// `Write64BitValueBottomOfPipeX(address, value, flush, flags)`: with a GPU timestamp flag, the
+/// GPU's timestamp once the work before it is done, in the ticks `GetTimestampFrequency` reports.
+/// The system clock's timestamp is the CPU's clock at that point, which the host's GPU can't write.
 unsafe extern "system" fn write64_bottom<T: List>(p: *mut Com<T>, address: u64, value: u64, _flush: u32, flags: u32) {
     const SITE: &str = "ID3D12GraphicsCommandList::Write64BitValueBottomOfPipeX";
-    if flags != 0 {
+    if flags & !GPU_STAMP_FLAGS != 0 || flags.count_ones() > 1 {
         failures::failed(E_NOTIMPL, SITE, || format!("write flags {flags:#x}"));
         return;
     }
+    if flags != 0 {
+        static SEEN: AtomicU32 = AtomicU32::new(0);
+        if SEEN.fetch_or(flags, Ordering::Relaxed) & flags == 0 {
+            let _scope = owner_scope(Owner::TitleGraphics);
+            eprintln!("xsemu-core: d3d12_xs: {SITE}: timestamp flags {flags:#x}, the GPU's timestamp");
+        }
+        write_stamp(p, SITE, address);
+        return;
+    }
     write_value(p, SITE, address, value, true, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
+}
+
+/// Writes the GPU's timestamp to the 8 bytes at title GPU address `address` once the work before it
+/// is done: a timestamp query of the list's allocator, resolved there.
+fn write_stamp<T: List>(p: *mut Com<T>, site: &'static str, address: u64) {
+    let rec = rec(p);
+    if address & 7 != 0 || super::fence::at_word(address).is_some() {
+        failures::failed(E_NOTIMPL, site, || format!("a timestamp at {address:#x}, unaligned or a fence's word"));
+        return;
+    }
+    let (pieces, chunk) = match host_spans(rec, address, 8, true) {
+        Ok(spans) => spans,
+        Err(why) => {
+            failures::failed(E_NOTIMPL, site, || why);
+            return;
+        }
+    };
+    let [(host, at, _)] = &pieces[..] else {
+        failures::failed(E_NOTIMPL, site, || format!("a timestamp at {address:#x} across runs of title memory"));
+        return;
+    };
+    if at & 7 != 0 {
+        failures::failed(E_NOTIMPL, site, || format!("a timestamp at {address:#x}, {at:#x} into its host buffer"));
+        return;
+    }
+    let (heap, index) = match rec.stamp() {
+        Some(Ok(s)) => s,
+        Some(Err(e)) => {
+            failures::failed(e.code().0, site, || format!("a timestamp at {address:#x}: {e}"));
+            return;
+        }
+        None => return,
+    };
+    rec.record_holding(chunk, |l| {
+        // SAFETY: a query heap the allocator holds until it's reset, and a live host buffer.
+        unsafe {
+            l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, index);
+            l.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, index, 1, host, *at);
+        }
+    });
 }
 
 /// `Write32BitValueBottomOfPipe2X(address, value, sync, control, flags)`: the sync flags name

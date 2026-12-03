@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT,
-    D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, ID3D12CommandAllocator,
-    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, D3D12_HEAP_TYPE_UPLOAD, D3D12_QUERY_HEAP_DESC,
+    D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_RESOURCE_STATE_GENERIC_READ, ID3D12CommandAllocator,
+    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource,
 };
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
@@ -207,6 +208,17 @@ impl Constants {
     }
 }
 
+/// Timestamp queries per heap of [`Stamps`].
+const STAMPS: u32 = 256;
+
+/// The host timestamp queries an allocator's lists end for the title's timestamp writes: heaps of
+/// [`STAMPS`], used in order and again after a reset.
+#[derive(Default)]
+struct Stamps {
+    heaps: Vec<ID3D12QueryHeap>,
+    used: u32,
+}
+
 #[repr(C)]
 pub struct Allocator {
     pub host: ID3D12CommandAllocator,
@@ -216,6 +228,7 @@ pub struct Allocator {
     /// Title memory its lists' commands reach as a heap, open until the title resets it (when the
     /// GPU is done with them).
     held: Mutex<Vec<Arc<super::resource::Chunk>>>,
+    stamps: Mutex<Stamps>,
 }
 
 impl Allocator {
@@ -227,7 +240,7 @@ impl Allocator {
     pub fn new(device: ComPtr<Device>, kind: Kind) -> windows::core::Result<Allocator> {
         // SAFETY: a valid device and type.
         let host = unsafe { device.inner.gpu.device.CreateCommandAllocator(kind.host())? };
-        Ok(Allocator { host, kind, device, constants: Mutex::default(), held: Mutex::default() })
+        Ok(Allocator { host, kind, device, constants: Mutex::default(), held: Mutex::default(), stamps: Mutex::default() })
     }
 
     /// Places each of `parts` in upload memory that lives until the allocator is reset, at a constant buffer's
@@ -248,6 +261,33 @@ impl Allocator {
         let mut c = self.constants.lock().unwrap_or_else(|e| e.into_inner());
         let (chunk, offset) = c.push(&self.device, data)?;
         Ok((chunk.buffer.clone(), offset))
+    }
+
+    /// A timestamp query of its own until the allocator is reset: its heap and index.
+    pub fn stamp(&self) -> windows::core::Result<(ID3D12QueryHeap, u32)> {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut s = self.stamps.lock().unwrap_or_else(|e| e.into_inner());
+        let (heap, index) = ((s.used / STAMPS) as usize, s.used % STAMPS);
+        if heap == s.heaps.len() {
+            let gpu = &self.device.inner.gpu.device;
+            let kind = if self.kind == Kind::Dma {
+                if !super::timing::copy_queue_timestamps(gpu) {
+                    return Err(windows::core::Error::new(
+                        windows::core::HRESULT(super::com::E_NOTIMPL),
+                        "the host has no timestamps on copy queues",
+                    ));
+                }
+                D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP
+            } else {
+                D3D12_QUERY_HEAP_TYPE_TIMESTAMP
+            };
+            let mut h: Option<ID3D12QueryHeap> = None;
+            // SAFETY: a valid device and description.
+            unsafe { gpu.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: kind, Count: STAMPS, NodeMask: 0 }, &mut h)? };
+            s.heaps.push(h.ok_or_else(|| windows::core::Error::from(windows::core::HRESULT(super::com::E_FAIL)))?);
+        }
+        s.used += 1;
+        Ok((s.heaps[heap].clone(), index))
     }
 }
 
@@ -281,6 +321,8 @@ unsafe extern "system" fn reset(p: This) -> Hresult {
                 unsafe { (*p).inner.constants.lock().unwrap_or_else(|e| e.into_inner()).rewind() };
                 // SAFETY: as above.
                 unsafe { (*p).inner.held.lock().unwrap_or_else(|e| e.into_inner()).clear() };
+                // SAFETY: as above.
+                unsafe { (*p).inner.stamps.lock().unwrap_or_else(|e| e.into_inner()).used = 0 };
                 S_OK
             }
             Err(e) => e.code().0,
