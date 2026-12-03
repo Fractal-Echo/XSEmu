@@ -5,7 +5,9 @@
 //! waves, or without `dxil.dll`, it prints SKIPPED, unless `XSEMU_REQUIRE_WARP` is set (CI sets it). With
 //! `XSEMU_DISPATCH_HARDWARE` set it runs on the first hardware adapter instead (`dispatch::hardware`), by hand.
 //! WARP on a host with AVX-512 skips the lane-permute cases (`avx512_warp_skips`), with `XSEMU_REQUIRE_WARP` too: WARP runs
-//! there and every other case is checked, and the summary counts the skipped ones.
+//! there and every other case is checked, and the summary counts the skipped ones. A case whose translation needs more
+//! than the device has (a later shader model, or advanced texture operations for `SampleCmpLevel`: `Warp::lacks`) is
+//! skipped and counted the same way, in every stage.
 #![cfg(windows)]
 
 use std::collections::BTreeMap;
@@ -151,6 +153,11 @@ fn translated_programs_compute_what_the_reference_does() {
         let layout = if case.pixel.is_some() { format!("pixel {layout:?}") } else { format!("{layout:?}") };
         eprintln!("{} ({layout})", case.name);
         let translated = case.translate().unwrap_or_else(|e| panic!("{}: {e}", case.name));
+        if let Some(why) = warp.lacks(&translated.container) {
+            eprintln!("{}: skipped: {why}", case.name);
+            skipped += 1;
+            continue;
+        }
         // The pixels' system values are the host's before the first instruction, so there's nothing to bisect.
         let verdict = run(warp, &translated, &case).and_then(|got| {
             case.check_inputs(&got.dump, perspective).map_err(|e| format!("{e}\n  the system values the host gave"))?;

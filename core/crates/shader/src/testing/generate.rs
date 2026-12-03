@@ -149,6 +149,7 @@ const INT3: &[&str] = &[
     "v_sad_u32",
     "v_mad_u32_u24",
     "v_mad_i32_i24",
+    "v_perm_b32",
 ];
 const FLOAT1: &[&str] = &["v_floor_f32", "v_ceil_f32", "v_trunc_f32", "v_rndne_f32", "v_fract_f32"];
 const FLOAT2: &[&str] = &["v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_min_f32", "v_max_f32"];
