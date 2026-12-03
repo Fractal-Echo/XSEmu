@@ -4552,7 +4552,8 @@ mod first_frames {
     }
 
     /// Enhanced barriers of every type: a render target to a shader resource and back, a buffer, a
-    /// global one, and a texture barrier with no resource (every texture).
+    /// global one, a texture barrier with no resource (every texture), and one from `UNDEFINED`,
+    /// which starts from the state the last transition left.
     #[test]
     fn enhanced_barriers_of_every_type_are_recorded() {
         use crate::xs::barrier::{Buffer, Global, Group, Texture};
@@ -4591,6 +4592,23 @@ mod first_frames {
             ..to_read
         };
         let every = Texture { resource: std::ptr::null_mut(), ..to_read };
+        let discard = Texture {
+            sync: sync(D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_COPY_DEST),
+            layout_before: u32::MAX,
+            layout_after: D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32,
+            ..to_read
+        };
+        let drawn = Texture {
+            sync: sync(
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_SYNC_RENDER_TARGET,
+                D3D12_BARRIER_ACCESS_COPY_DEST,
+                D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            ),
+            layout_before: D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32,
+            layout_after: D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32,
+            ..to_read
+        };
         let all_work = sync(D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COMMON);
         let buffer = Buffer { sync: all_work, resource: buf.as_raw(), offset: 0, size: u64::MAX };
         super::resources::run(&d, 0, |l| {
@@ -4606,6 +4624,8 @@ mod first_frames {
                 ];
                 f(l.as_raw(), 3, mixed.as_ptr());
                 f(l.as_raw(), 1, &group(1, 1, (&raw const back).cast()));
+                f(l.as_raw(), 1, &group(1, 1, (&raw const discard).cast()));
+                f(l.as_raw(), 1, &group(1, 1, (&raw const drawn).cast()));
                 f(l.as_raw(), 0, std::ptr::null());
             }
         });

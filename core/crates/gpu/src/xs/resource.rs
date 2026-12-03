@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -382,6 +382,9 @@ pub struct Resource {
     pub runs: Vec<Run>,
     /// For a texture placed on title memory that is filled from it, its watched bytes and states.
     pub fill: Option<fill::Tracked>,
+    /// The console state its last recorded transition left it in, or the one it was made in: what a
+    /// barrier from `UNDEFINED` transitions it from on a host that tracks states.
+    pub state: AtomicU32,
     _charge: Option<Charge>,
     pub device: ComPtr<Device>,
 }
@@ -524,7 +527,9 @@ impl Resource {
         let range = Region::reserve(None, round64k(size.max(1)) as usize, vram_owner(&desc)).map_err(|e| invalid(&e.to_string()))?;
         let vram = charge(vram_owner(&desc), Domain::Vram, size);
         let address = range.base();
-        Ok(Self::make(device, host, desc, address, false, heap, heap_flags, Backing::Address { _range: range }, Some(vram)))
+        let r = Self::make(device, host, desc, address, false, heap, heap_flags, Backing::Address { _range: range }, Some(vram));
+        r.state.store(state, Ordering::Relaxed);
+        Ok(r)
     }
 
     /// `CreatePlacedResourceX`: a resource at a title address.
@@ -574,6 +579,7 @@ impl Resource {
         let size = unsafe { gpu.GetResourceAllocationInfo(0, &[host_desc]) }.SizeInBytes;
         let vram = charge(vram_owner(&desc), Domain::Vram, size);
         let mut r = Self::make(device, host, desc, address, false, heap, D3D12_HEAP_FLAG_NONE, Backing::TitleRange, Some(vram));
+        r.state.store(state, Ordering::Relaxed);
         // SAFETY: a valid resource.
         let subresources = u32::from(unsafe { r.host.GetDesc() }.MipLevels) * u32::from(desc.DepthOrArraySize);
         r.fill = fill::Tracked::new(&desc, address, subresources, host_state);
@@ -606,6 +612,7 @@ impl Resource {
             backing,
             runs: Vec::new(),
             fill: None,
+            state: AtomicU32::new(0),
             _charge: charge,
             device,
         }

@@ -122,6 +122,9 @@ pub(super) fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_B
         let flags = D3D12_RESOURCE_BARRIER_FLAGS(states::host_barrier_flags(b.flags) as i32);
         let anon = match D3D12_RESOURCE_BARRIER_TYPE(b.kind as i32) {
             D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                if let Some(r) = resource(b.a) {
+                    r.state.store(b.after(), Ordering::Relaxed);
+                }
                 let writable = resource(b.a).is_some_and(Resource::shader_writable);
                 let map = if writable { states::host_buffer_state } else { states::host_state };
                 let (before, after) = (map(b.before()), map(b.after()));
