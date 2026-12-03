@@ -1,6 +1,6 @@
-//! `gpu.log_failures`: every failing HRESULT a `d3d12_xs` entry point or method returns is logged
-//! with the slot it was called through and its inputs, once per slot and result. On by default
-//! while titles are brought up. Plain Rust.
+//! `gpu.log_failures`: every failing HRESULT a `d3d12_xs` or `xg_xs` entry point or method returns
+//! is logged with the slot it was called through and its inputs, once per slot and result. On by
+//! default while titles are brought up. Plain Rust.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -18,9 +18,14 @@ pub fn set_log_failures(on: bool) {
 
 /// Passes `hr` back, logging it the first time `site` fails with it.
 pub fn failed(hr: i32, site: &'static str, inputs: impl FnOnce() -> String) -> i32 {
+    failed_in("d3d12_xs", hr, site, inputs)
+}
+
+/// [`failed`] for a site of the console module `module`.
+pub fn failed_in(module: &str, hr: i32, site: &'static str, inputs: impl FnOnce() -> String) -> i32 {
     if hr < 0 && ON.load(Ordering::Relaxed) && first(site, hr) {
         let _scope = owner_scope(Owner::TitleGraphics);
-        eprintln!("xsemu-core: d3d12_xs: {site} failed with {:#010x}: {}", hr as u32, inputs());
+        eprintln!("xsemu-core: {module}: {site} failed with {:#010x}: {}", hr as u32, inputs());
     }
     hr
 }
