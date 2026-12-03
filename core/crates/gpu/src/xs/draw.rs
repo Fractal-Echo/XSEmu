@@ -3,7 +3,7 @@
 //! bind each stage's `b0` and the shared `b1` from the binder (`Recorder::draw`), and `ExecuteIndirect`.
 
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
@@ -13,6 +13,7 @@ use super::com::{Com, ComPtr, E_INVALIDARG, E_NOTIMPL, downcast};
 use super::descriptors::{DSV, RTV, ViewRecord, host_view};
 use super::device::DESCRIPTOR_SIZES;
 use super::failures::failed;
+use super::graphics::Expanded;
 use super::list::{GraphicsList, List, Recorder};
 use super::pageables::{CommandSignature, Indirect};
 use super::resource::Resource;
@@ -37,8 +38,8 @@ pub struct DrawState {
     pub vertex_buffers: [[u32; 4]; VERTEX_BUFFER_SLOTS as usize],
     /// Whether the segment being recorded has all of it.
     pub applied: bool,
-    /// Whether it was applied for a pipeline drawing rectangles, as triangle lists.
-    pub applied_rectangles: bool,
+    /// The expansion of the pipeline it was applied for, whose draws take the host topology it names.
+    pub applied_expansion: Expanded,
 }
 
 /// D3D12's state for a list that set none: blend factor ones, everything else zero or none.
@@ -55,16 +56,16 @@ impl Default for DrawState {
             index: None,
             vertex_buffers: [[0; 4]; VERTEX_BUFFER_SLOTS as usize],
             applied: false,
-            applied_rectangles: false,
+            applied_expansion: Expanded::None,
         }
     }
 }
 
 impl DrawState {
-    /// Gives the host list all of it, for a pipeline that draws `rectangles` or not: the host draws a rectangle list
-    /// as a triangle list, whatever topology the title set.
-    pub fn apply(&mut self, l: &ID3D12GraphicsCommandList, rectangles: bool) {
-        let topology = if rectangles { D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST } else { self.topology };
+    /// Gives the host list all of it, for a pipeline whose draws expand `expanded`: the host draws a rectangle or quad
+    /// list in the topology its geometry shader takes, whatever topology the title set.
+    pub fn apply(&mut self, l: &ID3D12GraphicsCommandList, expanded: Expanded) {
+        let topology = expanded.draw_topology().map_or(self.topology, D3D_PRIMITIVE_TOPOLOGY);
         let targets = (!self.targets.is_empty()).then_some(self.targets.as_ptr());
         // SAFETY: a recording host list; the views are the title's, live until the GPU is done with them.
         unsafe {
@@ -77,7 +78,7 @@ impl DrawState {
             l.IASetIndexBuffer(self.index.as_ref().map(|v| v as *const _));
         }
         self.applied = true;
-        self.applied_rectangles = rectangles;
+        self.applied_expansion = expanded;
     }
 }
 

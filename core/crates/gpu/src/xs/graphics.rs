@@ -117,11 +117,43 @@ pub struct Graphics {
     pub flags: u32,
 }
 
-/// The console's primitive topology types the PC doesn't have: rectangles (drawn as triangles through a geometry
-/// shader that adds each one's fourth corner) and quads.
+/// The console's primitive topology types the PC doesn't have, rectangles and quads: [`Expanded`].
 const TOPOLOGY_RECT: u32 = 0x13;
-const TOPOLOGY_TRIANGLE: u32 = 3;
 const TOPOLOGY_QUAD: u32 = 0x20;
+const TOPOLOGY_LINE: u32 = 2;
+const TOPOLOGY_TRIANGLE: u32 = 3;
+
+/// The console's primitives the host draws through a geometry shader: a rectangle list as a triangle list, each
+/// rectangle's fourth corner added; a quad list as a line list with adjacency, four vertices a primitive, indexed or
+/// not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Expanded {
+    #[default]
+    None,
+    Rectangles,
+    Quads,
+}
+
+impl Expanded {
+    /// The host's primitive topology type for the pipeline.
+    fn topology_type(self) -> Option<u32> {
+        match self {
+            Expanded::None => None,
+            Expanded::Rectangles => Some(TOPOLOGY_TRIANGLE),
+            Expanded::Quads => Some(TOPOLOGY_LINE),
+        }
+    }
+
+    /// The host's `D3D_PRIMITIVE_TOPOLOGY` for its draws, whatever the title set: none keeps the title's.
+    pub fn draw_topology(self) -> Option<i32> {
+        match self {
+            Expanded::None => None,
+            Expanded::Rectangles => Some(4),
+            Expanded::Quads => Some(10),
+        }
+    }
+}
+
 /// The PC's last stencil operation, `DECR`; the console's `ONE` to `XNOR` follow it.
 const LAST_PC_STENCIL_OP: u32 = 8;
 
@@ -392,9 +424,6 @@ pub fn stream(stream: &[u8]) -> Result<Graphics, Refused> {
 
 /// `g`, or the reason the host can't build it: a value only the console has, or stages that don't make a pipeline.
 pub fn check(g: Graphics) -> Result<Graphics, Refused> {
-    if g.topology == TOPOLOGY_QUAD {
-        return refuse(E_NOTIMPL, format!("the console's primitive topology type {:#x} (quads)", g.topology));
-    }
     let ds = &g.depth_stencil;
     if ds.stencil_enable != 0 {
         for (side, f) in [("front", &ds.front), ("back", &ds.back)] {
@@ -475,13 +504,17 @@ impl Graphics {
         Stage::ALL.into_iter().map(|s| (s, of(s))).filter(|(_, b)| b.at != 0).collect()
     }
 
-    /// Why the Core can't build it yet, a valid pipeline the host could make: tessellation, geometry shaders, stream
-    /// output and view instancing.
-    /// Whether the pipeline draws the console's rectangle lists.
-    pub fn rectangles(&self) -> bool {
-        self.topology == TOPOLOGY_RECT
+    /// Which of the console's primitives the host draws through a geometry shader for the pipeline, if any.
+    pub fn expanded(&self) -> Expanded {
+        match self.topology {
+            TOPOLOGY_RECT => Expanded::Rectangles,
+            TOPOLOGY_QUAD => Expanded::Quads,
+            _ => Expanded::None,
+        }
     }
 
+    /// Why the Core can't build it yet, a valid pipeline the host could make: tessellation, geometry shaders, stream
+    /// output and view instancing.
     pub fn unbuilt(&self) -> Option<&'static str> {
         if [self.hs, self.ds].iter().any(|s| s.at != 0) {
             Some("tessellation stages")
@@ -536,7 +569,7 @@ pub fn host_stream(g: &Graphics, root: u64, shaders: &[(Stage, u64, u64)], geome
     }
     if g.mesh.at == 0 {
         push(&mut s, 13, 4, &g.strip_cut.to_le_bytes());
-        let topology = if g.rectangles() { TOPOLOGY_TRIANGLE } else { g.topology };
+        let topology = g.expanded().topology_type().unwrap_or(g.topology);
         push(&mut s, 14, 4, &topology.to_le_bytes());
     }
     let formats: Vec<u32> = g.target_formats.iter().copied().chain([g.targets]).collect();
@@ -607,8 +640,7 @@ mod tests {
     fn values_only_the_console_has_are_refused_by_name() {
         let mut d = described();
         put(&mut d, at::TOPOLOGY, &[TOPOLOGY_QUAD]);
-        let r = desc(&d).unwrap_err();
-        assert_eq!((r.hr, r.why.as_str()), (E_NOTIMPL, "the console's primitive topology type 0x20 (quads)"));
+        assert_eq!(desc(&d).unwrap().expanded(), Expanded::Quads, "quads are drawn, not refused");
         let mut d = described();
         put(&mut d, at::DEPTH_STENCIL + 36, &[1, 0xC]);
         let r = desc(&d).unwrap_err();
@@ -674,15 +706,23 @@ mod tests {
     }
 
     #[test]
-    fn rectangles_reach_the_host_as_triangles_through_the_geometry_shader() {
+    fn rectangles_and_quads_reach_the_host_through_the_geometry_shader() {
         let mut d = described();
         put(&mut d, at::TOPOLOGY, &[TOPOLOGY_RECT]);
         let g = desc(&d).unwrap();
-        assert!(g.rectangles());
+        assert_eq!(g.expanded(), Expanded::Rectangles);
         let shaders = [(Stage::Vertex, 0xA000, 100), (Stage::Pixel, 0xB000, 60)];
         let host: Vec<u8> = host_stream(&g, 0x77, &shaders, Some((0xD000, 40))).iter().flat_map(|w| w.to_le_bytes()).collect();
         let back = stream(&host).unwrap();
         assert_eq!((back.topology, back.gs), (TOPOLOGY_TRIANGLE, Bytecode { at: 0xD000, bytes: 40 }));
+        put(&mut d, at::TOPOLOGY, &[TOPOLOGY_QUAD]);
+        let g = desc(&d).unwrap();
+        let host: Vec<u8> = host_stream(&g, 0x77, &shaders, Some((0xD000, 40))).iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(stream(&host).unwrap().topology, TOPOLOGY_LINE, "quads as lines with adjacency");
+        assert_eq!(
+            (Expanded::Rectangles.draw_topology(), Expanded::Quads.draw_topology(), Expanded::None.draw_topology()),
+            (Some(4), Some(10), None)
+        );
     }
 
     #[test]
