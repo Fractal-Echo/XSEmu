@@ -17,6 +17,9 @@ pub struct Wait {
     pub func: u32,
     pub reference: u64,
     pub mask: u64,
+    /// A word the CPU can't read (a GPU-only resource's): the queue waits for its own work before
+    /// the wait, which covers this queue's writes to it, and can't see other queues'.
+    pub gpu_only: bool,
 }
 
 impl Wait {
@@ -24,7 +27,7 @@ impl Wait {
     pub fn new(address: u64, wide: bool, func: u32, reference: u64, mask: u64) -> Wait {
         let all = if wide { u64::MAX } else { u64::from(u32::MAX) };
         let mask = if mask == 0 { all } else { mask & all };
-        Wait { address, wide, func, reference: reference & all, mask }
+        Wait { address, wide, func, reference: reference & all, mask, gpu_only: false }
     }
 
     /// Whether `value` lets the work after the wait run.
