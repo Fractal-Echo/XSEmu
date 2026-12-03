@@ -32,9 +32,14 @@ pub enum Count {
     DrawDropped,
     Dispatch,
     DispatchDropped,
+    /// Submits that filled placed textures from title memory: the textures, the written pages taken, and the
+    /// milliseconds the submits spent on it.
+    Filled,
+    FillPages,
+    FillMs,
 }
 
-const COUNTS: usize = Count::DispatchDropped as usize + 1;
+const COUNTS: usize = Count::FillMs as usize + 1;
 const NAMES: [&str; COUNTS] = [
     "presents",
     "frame events",
@@ -49,6 +54,9 @@ const NAMES: [&str; COUNTS] = [
     "draws dropped",
     "dispatches",
     "dispatches dropped",
+    "textures filled",
+    "pages refilled",
+    "ms filling",
 ];
 /// How often the counters are logged.
 pub const PERIOD: Duration = Duration::from_secs(10);

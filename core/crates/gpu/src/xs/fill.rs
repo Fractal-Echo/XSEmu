@@ -159,6 +159,7 @@ impl Fills {
     /// submit on another queue meanwhile waits for this fill too.
     pub fn run(&self, device: &ID3D12Device) -> Option<(ID3D12Fence, u64)> {
         let _scope = owner_scope(Owner::TitleGraphics);
+        let started = std::time::Instant::now();
         let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
         let fresh = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
         // Every page written under any watched texture, taken once: textures can share pages.
@@ -191,6 +192,7 @@ impl Fills {
             }
         }
         self.watched.lock().unwrap_or_else(|e| e.into_inner()).extend(fresh);
+        let counted = Counted { started, textures: due.len() as u64, pages: pages.len() as u64 };
         if host.is_none() && !due.is_empty() {
             *host = Host::new(device).inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: the texture fill queue: {e}")).ok();
         }
@@ -201,8 +203,25 @@ impl Fills {
         {
             eprintln!("xsemu-core: d3d12_xs: filling placed textures: {e}");
         }
+        drop(counted);
         // SAFETY: a valid fence.
         (unsafe { host.fence.GetCompletedValue() } < host.value).then(|| (host.fence.clone(), host.value))
+    }
+}
+
+/// A submit's fill work, added to `gpu.activity` when it ends, however it ends.
+struct Counted {
+    started: std::time::Instant,
+    textures: u64,
+    pages: u64,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        use super::activity::{Count, add};
+        add(Count::Filled, self.textures);
+        add(Count::FillPages, self.pages);
+        add(Count::FillMs, self.started.elapsed().as_millis() as u64);
     }
 }
 
