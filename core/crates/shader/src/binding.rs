@@ -123,8 +123,9 @@ impl Bindings {
 }
 
 /// The DXGI formats the host device takes typed UAVs of, and those of them it can also load through a typed UAV,
-/// asked once per device by the gpu crate. A typed UAV load of a format the host can't load is lowered to a raw load
-/// and unpacked in the shader, or refused by name; it never runs as is.
+/// asked once per device by the gpu crate. A translated `image_load` from an image the program also stores to loads
+/// through the write view in whatever format the T# names, which only the binder sees: a dispatch whose image is in a
+/// format outside `load` is the binder's to fail by name.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UavFormats {
     uav: [u64; 4],

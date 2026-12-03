@@ -193,6 +193,7 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> std:
     let mut heap_slots: Vec<u32> = images.values().map(|b| b.k).collect();
     heap_slots.sort_unstable();
     heap_slots.dedup();
+    let uav_loads = images.iter().any(|(&(b, i), bound)| bound.written && program.blocks[b].insts[i].op != Op::ImageStore);
     let code_address = reads_code_address(&program);
     let mut refused = Refusals::default();
     let mode = hwreg::scan(&program).unwrap_or_else(|e| {
@@ -268,6 +269,10 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> std:
         entry.resources.push(Resource::new(Class::Uav, shape::RAW_BUFFER, DUMP_SPACE, 0, 1));
     }
     (entry.flags, entry.features) = flags(&m, &entry.resources, double_ext);
+    if uav_loads {
+        entry.flags |= 1 << 13;
+        entry.features |= 0x800;
+    }
     if entry.inputs.iter().any(|e| e.semantic == crate::dxil::entry::semantic::BARYCENTRICS)
         || m.declares(|name| name == "dx.op.attributeAtVertex.f32")
     {

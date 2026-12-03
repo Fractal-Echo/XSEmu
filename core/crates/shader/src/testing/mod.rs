@@ -2325,7 +2325,9 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 }
 
 /// Loads and stores of images of each dimension, the coordinates `v1 = t & 7`, `v2 = t >> 3` and `v3 = t >> 4` for
-/// thread `t`, so some fall outside each image; the T#s come from the table at `s0` through a copy of the address.
+/// thread `t`, so some fall outside each image; the T#s come from the table at `s0` through a copy of the address. Then
+/// loads from images the program stores to (typed UAV loads), each lane reading its own texel before and after its
+/// store, and one outside the image.
 fn image_cases() -> Vec<Case> {
     use Operand::*;
     let v = Vgpr;
@@ -2382,6 +2384,35 @@ fn image_cases() -> Vec<Case> {
         a.image("image_store", 12, 1, 24, 0, 0xF, 2);
         a.image("image_store", 4, 0, 32, 0, 0xF, 0);
         out.push(image_case(format!("image-stores-{wave:?}"), wave, a.finish(), images, vec![v(4)], vec![false]));
+
+        let images = vec![image(0, 60, 1, [8, 8, 1], true), image(1, 20, 1, [8, 8, 1], true), image(2, 75, 0, [64, 1, 1], true)];
+        let mut a = Asm::new();
+        prologue(&mut a, 3);
+        a.image("image_load", 4, 1, 8, 0, 0xF, 1);
+        for (d, s) in [(8, 5), (9, 6), (10, 7), (11, 4)] {
+            a.v("v_mov_b32", d, &[v(s)]);
+        }
+        a.image("image_store", 8, 1, 8, 0, 0xF, 1);
+        a.image("image_load", 12, 1, 8, 0, 0xF, 1);
+        a.image("image_load", 16, 1, 16, 0, 0x1, 1);
+        a.v("v_add_nc_u32", 17, &[v(16), v(0)]);
+        for d in 18..21 {
+            a.v("v_mov_b32", d, &[v(17)]);
+        }
+        a.image("image_store", 17, 1, 16, 0, 0xF, 1);
+        a.image("image_load", 21, 1, 16, 0, 0x1, 1);
+        a.image("image_load", 22, 0, 24, 0, 0xF, 0);
+        for c in 0..4 {
+            a.v("v_mul_f32", 26 + c, &[Float(crate::isa::InlineFloat::Two), v(22 + c)]);
+        }
+        a.image("image_store", 26, 0, 24, 0, 0xF, 0);
+        a.image("image_load", 30, 0, 24, 0, 0xF, 0);
+        a.v("v_add_nc_u32", 34, &[Int(8), v(1)]);
+        a.v("v_mov_b32", 35, &[v(2)]);
+        a.image("image_load", 36, 34, 8, 0, 0x1, 1);
+        let dump: Vec<Operand> = [4, 5, 6, 7, 12, 13, 14, 15, 16, 21, 22, 23, 24, 25, 30, 31, 32, 33, 36].into_iter().map(v).collect();
+        let floats = dump.iter().map(|o| matches!(o, Vgpr(22..=33))).collect();
+        out.push(image_case(format!("image-loads-of-stored-{wave:?}"), wave, a.finish(), images, dump, floats));
     }
     out
 }
