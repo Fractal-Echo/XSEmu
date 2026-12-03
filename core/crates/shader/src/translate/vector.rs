@@ -601,10 +601,64 @@ fn float(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<bool> {
             let (q, d, n) = (f(cx, v, 0)?, f(cx, v, 1)?, f(cx, v, 2)?);
             div_fixup(cx, q, d, n)
         }
+        "v_cubeid_f32" | "v_cubesc_f32" | "v_cubetc_f32" | "v_cubema_f32" => cube(cx, v, name)?,
         _ => return Ok(false),
     };
     fout(cx, v, r)?;
     Ok(true)
+}
+
+/// The cube-map operations on the direction (x, y, z) in sources 0-2. The major axis is the one of largest magnitude,
+/// z over y over x on a tie (and x where a NaN leaves no comparison true); a coordinate is negative by its sign bit.
+/// `v_cubeid_f32` is the face, 0-5 for +x, -x, +y, -y, +z, -z; `v_cubesc_f32` and `v_cubetc_f32` the face's s and t
+/// before division (s: -z, z, x, x, x, -x; t: -y, -y, z, -z, -y, -y); `v_cubema_f32` twice the major coordinate.
+fn cube(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<Value> {
+    let bits = [raw(cx, v, 0)?, raw(cx, v, 1)?, raw(cx, v, 2)?];
+    let (magnitude, sign, zero) = (cx.i32(0x7fff_ffff), cx.i32(i64::from(0x8000_0000u32)), cx.i32(0));
+    let mut abs = [zero; 3];
+    let mut neg = [zero; 3];
+    let mut flip = [zero; 3];
+    for i in 0..3 {
+        let a = cx.b.bin(BinOp::And, bits[i], magnitude);
+        abs[i] = cx.bitcast(a, cx.t.f32);
+        neg[i] = cx.b.cmp(Pred::ISlt, bits[i], zero);
+        flip[i] = cx.b.bin(BinOp::Xor, bits[i], sign);
+    }
+    let [x, y, z] = bits;
+    let zx = cx.b.cmp(Pred::FOge, abs[2], abs[0]);
+    let zy = cx.b.cmp(Pred::FOge, abs[2], abs[1]);
+    let z_major = cx.b.bin(BinOp::And, zx, zy);
+    let y_major = cx.b.cmp(Pred::FOge, abs[1], abs[0]);
+    let pick = |cx: &mut Ctx<'_, '_>, on_z: Value, on_y: Value, on_x: Value| {
+        let rest = cx.b.select(y_major, on_y, on_x);
+        cx.b.select(z_major, on_z, rest)
+    };
+    if name == "v_cubeid_f32" {
+        let mut face = [zero; 3];
+        for (i, f) in face.iter_mut().enumerate() {
+            let (negative, positive) = (cx.f32(2.0 * i as f32 + 1.0), cx.f32(2.0 * i as f32));
+            *f = cx.b.select(neg[i], negative, positive);
+        }
+        return Ok(pick(cx, face[2], face[1], face[0]));
+    }
+    let r = match name {
+        "v_cubesc_f32" => {
+            let on_z = cx.b.select(neg[2], flip[0], x);
+            let on_x = cx.b.select(neg[0], z, flip[2]);
+            pick(cx, on_z, x, on_x)
+        }
+        "v_cubetc_f32" => {
+            let on_y = cx.b.select(neg[1], flip[2], z);
+            pick(cx, flip[1], on_y, flip[1])
+        }
+        _ => pick(cx, z, y, x),
+    };
+    let r = cx.bitcast(r, cx.t.f32);
+    if name == "v_cubema_f32" {
+        let two = cx.f32(2.0);
+        return Ok(cx.b.bin(BinOp::Mul, r, two));
+    }
+    Ok(r)
 }
 
 /// Float or double to integer as the console converts: NaN to 0, out of range to the nearest end.

@@ -347,7 +347,18 @@ fn sop1(cx: &mut Ctx<'_, '_>, name: &str, sdst: Operand, src0: Operand) -> Resul
         let pc = cx.b.bin(BinOp::Add, base, k);
         return cx.dst64(sdst, pc);
     }
-    if stem.ends_with("_b64") && !stem.starts_with("bcnt") && !stem.starts_with("ff") && !stem.starts_with("flbit") {
+    if matches!(stem, "ff0_i32_b64" | "ff1_i32_b64" | "flbit_i32_b64" | "flbit_i32_i64") {
+        return scan64(cx, stem, sdst, src0);
+    }
+    if stem == "bitreplicate_b64_b32" {
+        let a = cx.src(src0)?;
+        let k16 = cx.i32(16);
+        let high = cx.b.bin(BinOp::LShr, a, k16);
+        let (lo, hi) = (spread(cx, a), spread(cx, high));
+        let r = cx.join(lo, hi);
+        return cx.dst64(sdst, r);
+    }
+    if stem.ends_with("_b64") && !stem.starts_with("bcnt") {
         return sop1_64(cx, stem, sdst, src0);
     }
     let a = cx.src(src0)?;
@@ -442,6 +453,58 @@ fn next(o: Operand) -> Option<Operand> {
         Operand::Ttmp(n) => Operand::Ttmp(n + 1),
         _ => return None,
     })
+}
+
+/// A 64-bit scalar source as its low and high dwords: a register pair as its two registers, a constant extended as
+/// [`Ctx::src64`] extends it.
+fn dwords(cx: &mut Ctx<'_, '_>, o: Operand, signed: bool) -> Result<(Value, Value)> {
+    if let Some(h) = next(o) {
+        return Ok((cx.src(o)?, cx.src(h)?));
+    }
+    let v = cx.src64(o, signed)?;
+    Ok(cx.split(v))
+}
+
+/// The 64-bit bit scans on the two dwords: `s_ff0_i32_b64` and `s_ff1_i32_b64` count from the low bit, `s_flbit_i32_b64`
+/// from the high bit, and `s_flbit_i32_i64` from the high bit for the first bit unlike the sign bit. The dword scanned
+/// first answers where it has such a bit, else the other dword answers 32 more, else the result is -1.
+fn scan64(cx: &mut Ctx<'_, '_>, stem: &str, sdst: Operand, src0: Operand) -> Result<()> {
+    let (mut lo, mut hi) = dwords(cx, src0, stem.ends_with("_i64"))?;
+    if stem == "ff0_i32_b64" {
+        lo = not(cx, lo);
+        hi = not(cx, hi);
+    } else if stem == "flbit_i32_i64" {
+        let k31 = cx.i32(31);
+        let sign = cx.b.bin(BinOp::AShr, hi, k31);
+        lo = cx.b.bin(BinOp::Xor, lo, sign);
+        hi = cx.b.bin(BinOp::Xor, hi, sign);
+    }
+    let (first, second, code) = if stem.starts_with("ff") { (lo, hi, 32) } else { (hi, lo, 33) };
+    let a = cx.op_call("dx.op.unaryBits.i32", code, cx.t.i32, &[cx.t.i32], super::RN, &[first]);
+    let b = cx.op_call("dx.op.unaryBits.i32", code, cx.t.i32, &[cx.t.i32], super::RN, &[second]);
+    let (zero, k32, none) = (cx.i32(0), cx.i32(32), cx.i32(-1));
+    let b = cx.b.bin(BinOp::Add, b, k32);
+    let in_second = cx.b.cmp(Pred::INe, second, zero);
+    let b = cx.b.select(in_second, b, none);
+    let in_first = cx.b.cmp(Pred::INe, first, zero);
+    let r = cx.b.select(in_first, a, b);
+    cx.dst(sdst, r)
+}
+
+/// The low 16 bits of `x` spread to the even bits and copied to the odd ones: bit `i` to bits `2i` and `2i + 1`.
+fn spread(cx: &mut Ctx<'_, '_>, x: Value) -> Value {
+    let mask = cx.i32(0xFFFF);
+    let mut x = cx.b.bin(BinOp::And, x, mask);
+    for (shift, mask) in [(8, 0x00FF_00FF), (4, 0x0F0F_0F0F), (2, 0x3333_3333), (1, 0x5555_5555)] {
+        let k = cx.i32(shift);
+        let up = cx.b.bin(BinOp::Shl, x, k);
+        let both = cx.b.bin(BinOp::Or, x, up);
+        let m = cx.i32(mask);
+        x = cx.b.bin(BinOp::And, both, m);
+    }
+    let one = cx.i32(1);
+    let odd = cx.b.bin(BinOp::Shl, x, one);
+    cx.b.bin(BinOp::Or, x, odd)
 }
 
 fn sop1_64(cx: &mut Ctx<'_, '_>, stem: &str, sdst: Operand, src0: Operand) -> Result<()> {
