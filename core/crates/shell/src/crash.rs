@@ -337,43 +337,58 @@ mod win {
         pub(super) frames: Vec<u64>,
     }
 
-    /// How much of another thread's stack, from its stack pointer up, a crash copies.
-    const STACK_COPY: usize = 128 << 10;
-
     /// Every other registered thread (the title's and the Core's own; `xsemu_telemetry::thread`)
     /// with its role, OS name and up to `depth` return addresses, handed to `f` one at a time:
     /// what each was waiting on when the process crashed. It uses handles duplicated from the
     /// threads' registrations, since a confined process can't open its threads by id. Each
-    /// thread is suspended only while its registers and the top of its stack are copied, into
-    /// room allocated before, with no call that takes a lock; the stacks are walked from the
-    /// copies after every thread runs again, so neither a thread holding the heap's lock nor
-    /// one holding the unwinder's can stop this. Returns how many threads there were.
+    /// thread is suspended only while its registers and its whole committed stack above its stack
+    /// pointer are copied, into room allocated before, with no call that takes a lock (where the
+    /// room turns out too small, the thread runs again, more is allocated and it is tried
+    /// again); the stack is walked from the copy once the thread runs again, so neither a thread
+    /// holding the heap's lock nor one holding the unwinder's can stop this, and the walk can't
+    /// read past what the thread's own walk could. Returns how many threads there were.
     pub(super) fn each_other_thread(depth: usize, mut f: impl FnMut(Thread)) -> usize {
         // SAFETY: no preconditions.
         let me = u64::from(unsafe { GetCurrentThreadId() });
         let held: Vec<_> = xsemu_telemetry::thread::try_held().unwrap_or_default().into_iter().filter(|h| h.named.tid != me).collect();
         let count = held.len();
-        let room = STACK_COPY / 8 + 512;
+        /// Zeroed room past the copy, for an unwind that reads just above the stack's top.
+        const SLACK: usize = 512;
         for h in held {
             let handle = HANDLE(h.handle() as *mut core::ffi::c_void);
             let name = if h.handle() != 0 { description(handle) } else { None };
-            let mut copy = vec![0u64; room];
+            let mut copy: Vec<u64> = vec![0; (64 << 10) / 8 + SLACK];
             let mut frames = Vec::with_capacity(depth);
             let mut context = Aligned(CONTEXT { ContextFlags: CONTEXT_FULL_AMD64, ..Default::default() });
             let mut copied = None;
-            // SAFETY: a handle of our own to a thread of this process, resumed whatever happens
-            // in between. While it is suspended its stack can't change or go away, so the
-            // committed bytes from its stack pointer up are read as they are.
-            if h.handle() != 0 && unsafe { SuspendThread(handle) } != u32::MAX {
-                if unsafe { GetThreadContext(handle, &mut context.0) }.is_ok() {
-                    let sp = context.0.Rsp;
-                    if let Some((_, top)) = committed_at(sp).filter(|_| sp.is_multiple_of(8)) {
-                        let len = (top - sp).min(STACK_COPY as u64);
-                        unsafe { std::ptr::copy_nonoverlapping(sp as *const u8, copy.as_mut_ptr().cast::<u8>(), len as usize) };
-                        copied = Some((sp, len));
+            for _ in 0..4 {
+                let mut wanted = None;
+                // SAFETY: a handle of our own to a thread of this process, resumed whatever
+                // happens in between. While it is suspended its stack can't change or go away,
+                // so its committed bytes from its stack pointer up are read as they are; the copy
+                // has room for them, checked first.
+                unsafe {
+                    if h.handle() == 0 || SuspendThread(handle) == u32::MAX {
+                        break;
                     }
+                    if GetThreadContext(handle, &mut context.0).is_ok() {
+                        let sp = context.0.Rsp;
+                        if let Some((_, top)) = committed_at(sp).filter(|_| sp.is_multiple_of(8)) {
+                            let len = (top - sp) as usize;
+                            if len <= (copy.len() - SLACK) * 8 {
+                                std::ptr::copy_nonoverlapping(sp as *const u8, copy.as_mut_ptr().cast::<u8>(), len);
+                                copied = Some((sp, len as u64));
+                            } else {
+                                wanted = Some(len);
+                            }
+                        }
+                    }
+                    ResumeThread(handle);
                 }
-                unsafe { ResumeThread(handle) };
+                match wanted {
+                    Some(len) => copy = vec![0; len.div_ceil(8) + (64 << 10) / 8 + SLACK],
+                    None => break,
+                }
             }
             let context = context.0;
             if context.Rip != 0 {
