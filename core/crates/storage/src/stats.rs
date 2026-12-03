@@ -3,6 +3,7 @@
 //! what it refused. Plain counters, updated from the title's threads and the I/O threads.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use crate::abi::{PRIORITY_COUNT, PriorityStats, Stats};
 use crate::request::{Refusals, Refused};
@@ -39,6 +40,43 @@ pub struct Counters {
     pub source_bytes: [AtomicU64; PRIORITY_COUNT],
     pub destination_bytes: [AtomicU64; PRIORITY_COUNT],
     pub refused: Refusals,
+    /// Each stage's total and longest time, and how many requests reached it ([`Stage`]).
+    pub stage_ns: [AtomicU64; STAGES],
+    pub stage_max_ns: [AtomicU64; STAGES],
+    pub stage_count: [AtomicU64; STAGES],
+}
+
+/// Where a request's time goes between its enqueue and its completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Enqueued, until the title submits it.
+    Held,
+    /// Submitted, until the issuing thread starts it: waiting for room among the reads in
+    /// flight, or behind higher priorities.
+    Queued,
+    /// Its file read, from start to completion.
+    Reading,
+    /// Read, until a completion thread starts inflating or unpacking it (for BCPack, the tables
+    /// too).
+    Waiting,
+    /// Inflating, unpacking or copying, until it is reported.
+    Decoding,
+}
+
+pub const STAGES: usize = 5;
+
+impl Stage {
+    pub const ALL: [Stage; STAGES] = [Stage::Held, Stage::Queued, Stage::Reading, Stage::Waiting, Stage::Decoding];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Stage::Held => "held",
+            Stage::Queued => "queued",
+            Stage::Reading => "reading",
+            Stage::Waiting => "waiting",
+            Stage::Decoding => "decoding",
+        }
+    }
 }
 
 /// The process's counters.
@@ -101,7 +139,50 @@ impl Counters {
             source_bytes: [Z; PRIORITY_COUNT],
             destination_bytes: [Z; PRIORITY_COUNT],
             refused: Refusals::new(),
+            stage_ns: [Z; STAGES],
+            stage_max_ns: [Z; STAGES],
+            stage_count: [Z; STAGES],
         }
+    }
+
+    pub fn stage(&self, stage: Stage, ns: u64) {
+        let i = stage as usize;
+        add(&self.stage_ns[i], ns);
+        add(&self.stage_count[i], 1);
+        self.stage_max_ns[i].fetch_max(ns, Ordering::Relaxed);
+    }
+
+    /// Splits a finished request's time into the stages it reached.
+    pub fn staged(
+        &self,
+        enqueued: Instant,
+        submitted: Instant,
+        issued: Option<Instant>,
+        arrived: Option<Instant>,
+        decoding: Option<Instant>,
+        now: Instant,
+    ) {
+        let span = |from: Instant, to: Instant| to.saturating_duration_since(from).as_nanos().min(u128::from(u64::MAX)) as u64;
+        self.stage(Stage::Held, span(enqueued, submitted));
+        let Some(issued) = issued else { return };
+        self.stage(Stage::Queued, span(submitted, issued));
+        let Some(arrived) = arrived else { return };
+        self.stage(Stage::Reading, span(issued, arrived));
+        let Some(decoding) = decoding else { return };
+        self.stage(Stage::Waiting, span(arrived, decoding));
+        self.stage(Stage::Decoding, span(decoding, now));
+    }
+
+    /// Each stage reached: its label, average and longest time in ms.
+    pub fn stages(&self) -> Vec<(&'static str, f64, f64)> {
+        Stage::ALL
+            .iter()
+            .filter_map(|&s| {
+                let i = s as usize;
+                let n = get(&self.stage_count[i]);
+                (n > 0).then(|| (s.label(), get(&self.stage_ns[i]) as f64 / n as f64 / 1e6, get(&self.stage_max_ns[i]) as f64 / 1e6))
+            })
+            .collect()
     }
 
     /// A request entered a queue at priority index `p`.
@@ -210,6 +291,11 @@ impl Counters {
                 get(&self.latency_max_ns) as f64 / 1e6
             ),
         ];
+        let stages = self.stages();
+        if !stages.is_empty() {
+            let parts: Vec<String> = stages.iter().map(|(label, avg, max)| format!("{label} {avg:.2}/{max:.2}")).collect();
+            lines.push(format!("stages, ms avg/max: {}", parts.join(", ")));
+        }
         let unpacked = get(&self.unpacked);
         if unpacked > 0 {
             let secs = get(&self.unpack_ns) as f64 / 1e9;
@@ -237,6 +323,22 @@ mod tests {
     use super::*;
     use crate::abi::{Request, SOURCE_FILE};
     use crate::request::{Fails, plan};
+
+    #[test]
+    fn a_requests_time_is_split_into_the_stages_it_reached() {
+        use std::time::Duration;
+        let c = Counters::default();
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        c.staged(t, ms(1), Some(ms(3)), Some(ms(6)), Some(ms(10)), ms(15));
+        c.staged(t, ms(2), None, None, None, ms(2));
+        let stages = c.stages();
+        let labels: Vec<&str> = stages.iter().map(|s| s.0).collect();
+        assert_eq!(labels, ["held", "queued", "reading", "waiting", "decoding"]);
+        let rounded: Vec<(f64, f64)> = stages.iter().map(|s| ((s.1 * 10.0).round() / 10.0, (s.2 * 10.0).round() / 10.0)).collect();
+        assert_eq!(rounded, [(1.5, 2.0), (2.0, 2.0), (3.0, 3.0), (4.0, 4.0), (5.0, 5.0)], "a request not started counts only as held");
+        assert!(c.summary().iter().any(|l| l.starts_with("stages, ms avg/max: held 1.50/2.00, queued 2.00/2.00")));
+    }
 
     #[test]
     fn the_summary_names_traffic_latency_and_refusals() {

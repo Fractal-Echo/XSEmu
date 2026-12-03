@@ -186,6 +186,7 @@ impl QueueState {
         self.fire(g, s.fired);
         let mut jobs = Vec::new();
         let mut failed = Vec::new();
+        let submitted = Instant::now();
         for (n, e) in s.requests {
             match e.work {
                 Ok(plan) => jobs.push(Job {
@@ -195,6 +196,10 @@ impl QueueState {
                     file: e.file,
                     request: e.request,
                     enqueued: e.enqueued,
+                    submitted,
+                    issued: None,
+                    arrived: None,
+                    decoding: None,
                     writing: None,
                 }),
                 Err(hr) => failed.push((n, hr, e)),

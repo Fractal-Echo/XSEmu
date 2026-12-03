@@ -51,6 +51,12 @@ pub struct Job {
     pub file: Option<Arc<FileState>>,
     pub request: Request,
     pub enqueued: Instant,
+    /// When the title submitted it, the issuing thread started it, its read came back and its
+    /// inflating or unpacking started: the stages of its latency ([`stats::Stage`]).
+    pub submitted: Instant,
+    pub issued: Option<Instant>,
+    pub arrived: Option<Instant>,
+    pub decoding: Option<Instant>,
     /// Its destination held writable for write tracking from its start until it is finished
     /// (`xsemu_memory::watch`): the OS's kernel writes a file read there.
     pub writing: Option<xsemu_memory::watch::Writing>,
@@ -143,6 +149,7 @@ fn finish(mut job: Job, hresult: i32, started: bool, read: u64, written: u64) {
     drop(job.writing.take());
     let p = job.queue.priority_index();
     let latency = job.enqueued.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+    stats::COUNTERS.staged(job.enqueued, job.submitted, job.issued, job.arrived, job.decoding, Instant::now());
     stats::COUNTERS.moved(p, read, written);
     stats::COUNTERS.finished(p, started, hresult < 0, latency);
     job.queue.complete(job.seq, hresult, Some(&job));
@@ -209,6 +216,7 @@ fn begin(engine: &Engine, mut job: Job) -> Result<(), i32> {
         finish(job, hr, true, 0, 0);
         Err(hr)
     };
+    job.issued = Some(Instant::now());
     if job.queue.is_closed() {
         return fail(job, S_OK);
     }
@@ -279,7 +287,8 @@ fn complete(engine: &'static Engine) {
             Err(_) => Some(unsafe { GetLastError() }),
         };
         let file = if key == FILE { started.job.file.clone() } else { None };
-        let Started { job, staging, .. } = *started;
+        let Started { mut job, staging, .. } = *started;
+        job.arrived = Some(Instant::now());
         if unpacks(&job.plan) {
             if let Some(f) = file {
                 f.read_done();
@@ -301,7 +310,7 @@ fn complete(engine: &'static Engine) {
 
 /// Finishes a read that came back (or a memory source's packet). BCPack's run once the Core has
 /// the tables or won't ([`bcpack::when_ready`]), counted as unpacking until then.
-fn done(job: Job, staging: Vec<u8>, key: usize, bytes: u32, failed: Option<windows::Win32::Foundation::WIN32_ERROR>) {
+fn done(mut job: Job, staging: Vec<u8>, key: usize, bytes: u32, failed: Option<windows::Win32::Foundation::WIN32_ERROR>) {
     let plan = job.plan;
     if job.queue.is_closed() {
         return finish(job, S_OK, true, 0, 0);
@@ -325,6 +334,7 @@ fn done(job: Job, staging: Vec<u8>, key: usize, bytes: u32, failed: Option<windo
         }
         _ => &staging,
     };
+    job.decoding = Some(Instant::now());
     // SAFETY: the destination's pages are committed and writable (checked before the read).
     let dst = unsafe { std::slice::from_raw_parts_mut(plan.destination as *mut u8, plan.destination_size as usize) };
     let result = match plan.transform {
