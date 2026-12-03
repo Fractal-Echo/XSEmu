@@ -116,12 +116,24 @@ unsafe impl Send for Bindless {}
 // SAFETY: as above.
 unsafe impl Sync for Bindless {}
 
-/// The views and pages a buffer took in the directory; give them back with [`Bindless::unmap`].
-#[derive(Debug)]
 /// Raw views over a buffer that pages point at through [`Bindless::map_pages`]; give them back
 /// with [`Bindless::free_views`] once no page does.
 pub struct Views(Vec<u32>);
 
+/// Where a buffer view ends in its host buffer, in bytes; `None` for a texture or null view.
+fn buffer_view_end(view: translate::View) -> Option<u64> {
+    match view {
+        translate::View::Raw { first_byte, bytes } => Some(first_byte + bytes),
+        translate::View::Typed { format, first, count, .. } => {
+            let element = crate::formats::dxgi::format(format).map_or(4, |f| u64::from(f.bytes));
+            Some((first + u64::from(count)) * element)
+        }
+        _ => None,
+    }
+}
+
+/// The views and pages a buffer took in the directory; give them back with [`Bindless::unmap`].
+#[derive(Debug)]
 pub struct Bound {
     address: u64,
     bytes: u64,
@@ -522,7 +534,21 @@ impl Bindless {
         if !looked.get() {
             self.lock().dependents.named(address, None);
         }
-        let found = found.into_inner();
+        let mut found = found.into_inner();
+        if let Some((h, _)) = &found
+            && let Some(end) = [twins.read, twins.write].into_iter().filter_map(buffer_view_end).max()
+        {
+            // SAFETY: a plain query on a live resource.
+            let width = unsafe { h.GetDesc() }.Width;
+            if end > width {
+                super::failures::failed(
+                    super::com::E_NOTIMPL,
+                    "ID3D12Device::CreateShaderResourceView/CreateUnorderedAccessView (a buffer view across runs of title memory)",
+                    || format!("slot at {address:#x}, view to byte {end:#x} of a host buffer of {width:#x}"),
+                );
+                found = None;
+            }
+        }
         let host = found.as_ref().map(|(h, _)| h);
         let writable = found.as_ref().is_some_and(|&(_, w)| w) && mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f));
         match (mirror::srv(twins.read), host) {
