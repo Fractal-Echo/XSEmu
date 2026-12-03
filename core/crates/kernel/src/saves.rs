@@ -6,7 +6,7 @@
 //! other snapshot whole, then switches the marker, so a crash leaves the last commit standing.
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::SystemTime;
@@ -243,26 +243,26 @@ impl Store {
         self.inventory(name).ok().flatten()
     }
 
-    /// The containers' names, from their folders.
-    fn names(&self) -> Vec<String> {
+    /// The containers' names, from their folders: an error for a hashed folder whose name can't be
+    /// read, which may still hold a container.
+    fn names(&self) -> Vec<Result<String, Error>> {
         let Ok(entries) = std::fs::read_dir(&self.root) else { return Vec::new() };
         entries
             .flatten()
             .filter_map(|e| {
                 let file = e.file_name().to_str()?.to_owned();
                 if file.starts_with(HASHED) {
-                    self.guard(&e.path().join(NAME)).ok()?;
-                    std::fs::read_to_string(e.path().join(NAME)).ok()
+                    let named = self.guard(&e.path().join(NAME)).and_then(|()| Ok(std::fs::read_to_string(e.path().join(NAME))?));
+                    Some(named.and_then(|n| if valid_container_name(&n) { Ok(n) } else { Err(Error::InvalidContainerName) }))
                 } else {
-                    decode(&file)
+                    decode(&file).filter(|n| valid_container_name(n)).map(Ok)
                 }
             })
-            .filter(|n| valid_container_name(n))
             .collect()
     }
 
     fn all(&self) -> Vec<Container> {
-        let mut all: Vec<Container> = self.names().iter().filter_map(|n| self.inventory(n).ok().flatten()).collect();
+        let mut all: Vec<Container> = self.names().into_iter().flatten().filter_map(|n| self.inventory(&n).ok().flatten()).collect();
         all.sort_by(|a, b| a.name.cmp(&b.name));
         all
     }
@@ -271,8 +271,11 @@ impl Store {
     /// quota is never checked against less than is stored.
     fn others(&self, container: &str) -> Result<u64, Error> {
         let mut total = 0;
-        for name in self.names().iter().filter(|n| *n != container) {
-            total += self.inventory(name)?.as_ref().map_or(0, Container::total);
+        for name in self.names() {
+            let name = name?;
+            if name != container {
+                total += self.inventory(&name)?.as_ref().map_or(0, Container::total);
+            }
         }
         Ok(total)
     }
@@ -343,7 +346,11 @@ impl Store {
         self.guard(&next.join("b"))?;
         if folder_name(container).starts_with(HASHED) {
             self.guard(&folder.join(NAME))?;
-            std::fs::write(folder.join(STAGED_NAME), container)?;
+            match std::fs::remove_file(folder.join(STAGED_NAME)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+            std::fs::OpenOptions::new().write(true).create_new(true).open(folder.join(STAGED_NAME))?.write_all(container.as_bytes())?;
             std::fs::rename(folder.join(STAGED_NAME), folder.join(NAME))?;
         }
         if let Some(from) = &from {
@@ -498,6 +505,13 @@ mod tests {
         std::fs::create_dir(f.0.join("a").join("b").join("~xclsave.0").join("b").join("not-a-blob")).unwrap();
         assert!(store.submit("b", &update(None, &[("y", b"2")], &[])).is_err(), "a's size is unknown, so b can't be checked");
         assert_eq!(store.container("b"), None);
+
+        let g = Folder::new("quota-hashed");
+        let store = Store::new(g.0.clone());
+        let long = format!("{}/x", "a/".repeat(100));
+        store.submit(&long, &update(None, &[("x", b"1")], &[])).unwrap();
+        std::fs::remove_file(g.0.join(folder_name(&long)).join(NAME)).unwrap();
+        assert!(store.submit("b", &update(None, &[("y", b"2")], &[])).is_err(), "a hashed folder with no name still counts");
     }
 
     #[test]
