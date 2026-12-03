@@ -311,6 +311,7 @@ impl Recorder {
             graphics_root(&self.device.inner).map_err(|hr| (hr, "the host has no binding contract graphics root signature".to_string()))?;
         let mut r = self.lock();
         let Recording { current: Some(segment), allocator: Some(allocator), draw: state, .. } = &mut *r else { return Ok(()) };
+        bindings.vertex_buffers = state.vertex_buffers;
         let mut at = Vec::with_capacity(b0s.len());
         for (stage, b0) in &b0s {
             let [a] = allocator.inner.constants([b0]).map_err(|e| (e.code().0, "no upload memory for the root constants".to_string()))?;
