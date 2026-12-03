@@ -208,6 +208,79 @@ pub(crate) mod tests {
     use crate::xs::abi::{IID_DEVICE, IID_DEVICE8, IID_GRAPHICS_COMMAND_LIST};
     use crate::xs::com::{E_NOINTERFACE, Unknown};
 
+    /// The D3D12 debug layer under the test device, with `XSEMU_D3D12_DEBUG` set (Windows CI): the
+    /// runtime checks every call the Core makes, and [`assert_no_debug_errors`] fails a test on any
+    /// error or corruption it reported. The tests share one device, so an error may surface in a
+    /// test other than the one that caused it; the message names the call.
+    mod debug_layer {
+        use std::sync::Mutex;
+
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+
+        pub(super) struct Queue(pub(super) ID3D12InfoQueue);
+        // SAFETY: the info queue is free-threaded; it's used under the mutex.
+        unsafe impl Send for Queue {}
+
+        pub(super) static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+
+        pub(super) fn enable() {
+            let mut debug: Option<ID3D12Debug> = None;
+            // SAFETY: a plain query; the layer applies to devices made after it.
+            match unsafe { D3D12GetDebugInterface(&mut debug) } {
+                // SAFETY: a valid debug interface.
+                Ok(()) => unsafe { debug.expect("given on success").EnableDebugLayer() },
+                Err(e) => panic!("XSEMU_D3D12_DEBUG is set, but the D3D12 debug layer isn't installed: {e}"),
+            }
+        }
+
+        pub(super) fn watch(device: &ID3D12Device) {
+            let queue: ID3D12InfoQueue = device.cast().expect("a device made under the debug layer has an info queue");
+            let mut severities = [D3D12_MESSAGE_SEVERITY_CORRUPTION, D3D12_MESSAGE_SEVERITY_ERROR];
+            let filter = D3D12_INFO_QUEUE_FILTER {
+                AllowList: D3D12_INFO_QUEUE_FILTER_DESC {
+                    NumSeverities: severities.len() as u32,
+                    pSeverityList: severities.as_mut_ptr(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            // SAFETY: a valid filter for the call.
+            unsafe { queue.PushStorageFilter(&filter) }.expect("the storage filter is taken");
+            *QUEUE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Queue(queue));
+        }
+
+        /// The errors the debug layer stored since the last call, cleared.
+        pub(super) fn take() -> Vec<String> {
+            let guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(Queue(queue)) = guard.as_ref() else { return Vec::new() };
+            // SAFETY: reads of the queue's own messages into buffers of the sizes it gives.
+            unsafe {
+                let out = (0..queue.GetNumStoredMessages())
+                    .filter_map(|i| {
+                        let mut len = 0;
+                        queue.GetMessage(i, None, &mut len).ok()?;
+                        let mut bytes = vec![0u64; len.div_ceil(8)];
+                        let message = bytes.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                        queue.GetMessage(i, Some(message), &mut len).ok()?;
+                        let m = &*message;
+                        let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1));
+                        Some(format!("{:?} {}: {}", m.Severity, m.ID.0, String::from_utf8_lossy(text)))
+                    })
+                    .collect();
+                queue.ClearStoredMessages();
+                out
+            }
+        }
+    }
+
+    /// Fails the test on any error the D3D12 debug layer reported (with `XSEMU_D3D12_DEBUG`);
+    /// nothing without it.
+    pub(crate) fn assert_no_debug_errors() {
+        let errors = debug_layer::take();
+        assert!(errors.is_empty(), "the D3D12 debug layer reported:\n{}", errors.join("\n"));
+    }
+
     /// Prints SKIPPED with `why`, for a test this host can't run; fails the test instead where
     /// `XSEMU_REQUIRE_WARP` is set (Windows CI), so a skip there never passes as a run.
     pub(crate) fn skip(why: &str) {
@@ -230,8 +303,17 @@ pub(crate) mod tests {
                         panic!("XSEMU_WARP_DLL ({}) doesn't load: {e}", path.to_string_lossy());
                     }
                 }
+                let debug = std::env::var_os("XSEMU_D3D12_DEBUG").is_some();
+                if debug {
+                    debug_layer::enable();
+                }
                 match Gpu::new(true).or_else(|_| Gpu::new(false)) {
-                    Ok(gpu) => *host = Some(Host { gpu, raytracing: false }),
+                    Ok(gpu) => {
+                        if debug {
+                            debug_layer::watch(&gpu.device);
+                        }
+                        *host = Some(Host { gpu, raytracing: false })
+                    }
                     Err(e) => {
                         skip(&format!("no D3D12 adapter ({e})"));
                         return None;

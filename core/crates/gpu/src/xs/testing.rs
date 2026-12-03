@@ -818,6 +818,7 @@ mod resources {
             }
             CloseHandle(section).unwrap();
         }
+        crate::xs::entry::tests::assert_no_debug_errors();
     }
 
     /// A host render target and an RTV for it, for the presenter's side.
@@ -2501,6 +2502,7 @@ mod compute {
         let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 256) };
         let want: Vec<u32> = [100u32, 1000, 5000].into_iter().flat_map(|base| (0..64).map(move |i| base + i)).chain([0; 64]).collect();
         assert_eq!(got, &want[..]);
+        crate::xs::entry::tests::assert_no_debug_errors();
     }
 
     /// A program reading the constant placed after its own code, as consoles' compilers place them: `s_getpc_b64`, an
@@ -2565,6 +2567,7 @@ mod compute {
         // SAFETY: a mapped readback buffer of 256 bytes the GPU is done with.
         let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 64) };
         assert!(got.iter().all(|&w| w == 0xC0DE_1234), "{got:x?}");
+        crate::xs::entry::tests::assert_no_debug_errors();
     }
 
     /// A GPU-only buffer filled by a copy, moved to a shader-resource state as a title moves it, and read by a translated
@@ -2661,6 +2664,7 @@ mod compute {
         let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 64) };
         let want: Vec<u32> = (0..64).map(|i| 1001 + i).collect();
         assert_eq!(got, &want[..]);
+        crate::xs::entry::tests::assert_no_debug_errors();
     }
 
     /// A program reaching its memory as a title's does: the V# from its descriptor table, read from the heap's own
@@ -2741,5 +2745,6 @@ mod compute {
         // SAFETY: a mapped readback buffer of 256 bytes the GPU is done with.
         let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 64) };
         assert_eq!(got, &(700..764).collect::<Vec<u32>>()[..]);
+        crate::xs::entry::tests::assert_no_debug_errors();
     }
 }
