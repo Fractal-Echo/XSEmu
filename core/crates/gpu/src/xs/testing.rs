@@ -4509,6 +4509,53 @@ mod first_frames {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// Enhanced barriers of every type: a render target to a shader resource and back, a buffer, a
+    /// global one, and a texture barrier with no resource (every texture).
+    #[test]
+    fn enhanced_barriers_of_every_type_are_recorded() {
+        use crate::xs::barrier::{Buffer, Global, Group, Texture};
+        let Some(d) = title_device() else { return };
+        let rt = super::resources::committed(&d, D3D12_HEAP_TYPE_DEFAULT, &super::resources::target(64), 0x4);
+        let buf = super::resources::committed(&d, D3D12_HEAP_TYPE_DEFAULT, &super::resources::buffer(256), 0);
+        let sync = |sb: D3D12_BARRIER_SYNC, sa: D3D12_BARRIER_SYNC, ab: D3D12_BARRIER_ACCESS, aa: D3D12_BARRIER_ACCESS| Global {
+            sync_before: sb.0 as u32,
+            sync_after: sa.0 as u32,
+            access_before: ab.0 as u32,
+            access_after: aa.0 as u32,
+        };
+        let all = [u32::MAX, 0, 0, 0, 0, 0];
+        let to_read = Texture {
+            sync: sync(D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+            layout_before: D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32,
+            layout_after: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32,
+            resource: rt.as_raw(),
+            range: all,
+            flags: 0,
+        };
+        let back = Texture {
+            sync: sync(D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET),
+            layout_before: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32,
+            layout_after: D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32,
+            ..to_read
+        };
+        let every = Texture { resource: std::ptr::null_mut(), ..to_read };
+        let all_work = sync(D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COMMON);
+        let buffer = Buffer { sync: all_work, resource: buf.as_raw(), offset: 0, size: u64::MAX };
+        super::resources::run(&d, 0, |l| {
+            let f: unsafe extern "system" fn(*mut c_void, u32, *const Group) = call(l.as_raw(), "Barrier");
+            let group = |kind: u32, count: u32, at: *const c_void| Group { kind, count, barriers: at };
+            // SAFETY (all below): Barrier's shape, with barriers alive for each call.
+            unsafe {
+                f(l.as_raw(), 1, &group(1, 1, (&raw const to_read).cast()));
+                let mixed = [group(0, 1, (&raw const all_work).cast()), group(2, 1, (&raw const buffer).cast()), group(1, 1, (&raw const every).cast())];
+                f(l.as_raw(), 3, mixed.as_ptr());
+                f(l.as_raw(), 1, &group(1, 1, (&raw const back).cast()));
+                f(l.as_raw(), 0, std::ptr::null());
+            }
+        });
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     #[test]
     fn a_texture_placed_on_title_memory_maps_that_memory() {
         let Some(d) = title_device() else { return };
