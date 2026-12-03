@@ -13,6 +13,7 @@
 
 pub mod binding;
 mod bytes;
+pub mod cache;
 pub mod census;
 pub mod container;
 pub mod dxil;

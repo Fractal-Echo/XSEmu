@@ -138,6 +138,32 @@ fn a_file_queue_reads_plain_and_zlib_data() {
 }
 
 #[test]
+fn a_burst_past_the_reads_in_flight_completes_every_request_of_every_queue() {
+    let (plain_file, packed_file) = (open("plain.bin"), open("packed.bin"));
+    let packed_len = std::fs::metadata(package().join("packed.bin")).unwrap().len() as u32;
+    let queues = [queue(SOURCE_FILE), queue(SOURCE_FILE)];
+    const EACH: usize = 100;
+    let mut plain_out: Vec<Vec<u8>> = (0..2 * EACH).map(|_| vec![0u8; 32]).collect();
+    let mut packed_out: Vec<Vec<u8>> = (0..2 * EACH / 10).map(|_| vec![0u8; 65536]).collect();
+    let mut packed = packed_out.iter_mut();
+    for (i, d) in plain_out.iter_mut().enumerate() {
+        let q = queues[i % 2];
+        enqueue(q, &request(0, d, plain_file as u64, (i * 16 % 4064) as u64, 32));
+        if i % 10 == 0 {
+            enqueue(q, &request(1, packed.next().unwrap(), packed_file as u64, 0, packed_len));
+        }
+    }
+    let status = status_array(2);
+    assert_eq!(finish(queues[0], status, 0), S_OK);
+    assert_eq!(finish(queues[1], status, 1), S_OK);
+    for (i, d) in plain_out.iter().enumerate() {
+        let at = i * 16 % 4064;
+        assert_eq!(d[..], plain()[at..at + 32], "request {i}");
+    }
+    assert!(packed_out.iter().all(|d| *d == big()));
+}
+
+#[test]
 fn a_memory_queue_copies() {
     let q = queue(SOURCE_MEMORY);
     let src = plain();
