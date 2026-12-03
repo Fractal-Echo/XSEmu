@@ -554,9 +554,10 @@ fn host_spans(rec: &Recorder, address: u64, len: u64, write: bool) -> Result<(Pi
 fn write_value<T: List>(p: *mut Com<T>, site: &'static str, address: u64, value: u64, wide: bool, mode: D3D12_WRITEBUFFERIMMEDIATE_MODE) {
     let len = if wide { 8 } else { 4 };
     let rec = rec(p);
-    if let Some(fence) = super::fence::at_word(address) {
-        if !wide {
-            failures::failed(E_NOTIMPL, site, || format!("a 32-bit write to the 64-bit word of the fence at {address:#x}"));
+    let words = [address & !7, (address + len - 1) & !7];
+    if let Some(fence) = words.iter().find_map(|&w| super::fence::at_word(w)) {
+        if !wide || address & 7 != 0 {
+            failures::failed(E_NOTIMPL, site, || format!("a {}-bit write at {address:#x}, part of a fence's 64-bit word", 8 * len));
             return;
         }
         if let Err(e) = rec.signal(fence.clone(), value) {
