@@ -362,7 +362,7 @@ pub(super) fn narrow(cx: &mut Ctx<'_, '_>, x: Value) -> Value {
 /// `a * b + c` of fp32 values widened from halves, its sum rounded to odd: `a * b` is exact (22 bits), the sum's
 /// rounding error is found exactly (Knuth's two-sum, every term far above fp32's denormals), and an inexact sum with an
 /// even last bit steps one unit toward the error. Narrowing that rounds as narrowing the exact value would.
-fn fma(cx: &mut Ctx<'_, '_>, a: Value, b: Value, c: Value) -> Value {
+pub(super) fn fma(cx: &mut Ctx<'_, '_>, a: Value, b: Value, c: Value) -> Value {
     let p = cx.b.bin(BinOp::Mul, a, b);
     let s = cx.b.bin(BinOp::Add, p, c);
     let bb = cx.b.bin(BinOp::Sub, s, p);

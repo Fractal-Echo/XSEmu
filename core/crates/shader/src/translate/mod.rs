@@ -30,6 +30,7 @@ pub mod hwreg;
 mod images;
 mod lds;
 mod memory;
+mod packed;
 mod pixel;
 mod scalar;
 mod ssa;
