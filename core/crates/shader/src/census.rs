@@ -59,6 +59,9 @@ pub struct Census {
     /// Hardware register reads and writes by operation, register, bit field and written constant
     /// ("s_setreg_imm32_b32 hwreg 1 [4:8] = 0x3"), in instructions.
     pub hwregs: BTreeMap<String, u64>,
+    /// Programs that set the flat scratch base: how many, their memory instructions by operation, their buffer V#s by
+    /// origin, and what the translator refuses them for.
+    pub flat_scratch: BTreeMap<String, u64>,
     seen: HashSet<u64>,
 }
 
@@ -145,8 +148,10 @@ impl Census {
             self.native_dwords += n.code.len() as u64;
             self.native_programs += 1;
             self.decode(&n.code);
+            let translated = crate::translate::translate(n);
             match Program::build(&n.code, n.stage, n.wave) {
                 Ok(p) => {
+                    self.scratch(&p, n, &translated);
                     self.in_blocks += 1;
                     self.descriptors(&p, n);
                     self.with_loops += u64::from(!p.loops().is_empty());
@@ -161,7 +166,7 @@ impl Census {
                 }
                 Err(e) => *self.cfg_failed.entry(cfg_key(e, &n.code)).or_default() += 1,
             }
-            match crate::translate::translate(n) {
+            match translated {
                 Ok(_) => self.translated += 1,
                 Err(e) => *self.refused.entry(e.to_string()).or_default() += 1,
             }
@@ -173,6 +178,35 @@ impl Census {
 }
 
 impl Census {
+    fn scratch(
+        &mut self,
+        p: &Program,
+        n: &crate::container::native::NativeProgram,
+        translated: &crate::translate::Result<crate::translate::Translated>,
+    ) {
+        use crate::translate::hwreg::{FLAT_SCR_HI, FLAT_SCR_LO, written};
+        if !p.instructions().any(|i| written(i).is_some_and(|(f, _)| matches!(f.id, FLAT_SCR_LO | FLAT_SCR_HI))) {
+            return;
+        }
+        let mut add = |k: String| *self.flat_scratch.entry(k).or_default() += 1;
+        add("programs".into());
+        if let Err(e) = translated {
+            add(format!("refused, {e}"));
+        }
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                let name = inst.op.name();
+                if ["scratch_", "flat_", "global_", "buffer_", "tbuffer_", "ds_"].iter().any(|s| name.starts_with(s)) {
+                    add(format!("op {name}"));
+                }
+                if let Fields::Buf(buf) = &inst.fields {
+                    let shape = crate::translate::descriptors::trace(p, n, b as u32, i, buf.srsrc, 4).shape();
+                    add(format!("buffer V#: {shape}"));
+                }
+            }
+        }
+    }
+
     /// Where each image, sampler and buffer descriptor operand comes from.
     fn descriptors(&mut self, p: &Program, n: &crate::container::native::NativeProgram) {
         use crate::translate::descriptors::trace;
@@ -347,6 +381,7 @@ impl fmt::Display for Census {
         line(&mut out, "  each alone", self.cross_kinds.iter().map(|(k, n)| (k.clone(), *n)).collect())?;
         line(&mut out, "descriptor operands by origin", self.descriptors.iter().map(|(k, n)| (k.clone(), *n)).collect())?;
         line(&mut out, "hardware register accesses", self.hwregs.iter().map(|(k, n)| (k.clone(), *n)).collect())?;
+        line(&mut out, "programs setting the flat scratch base", self.flat_scratch.iter().map(|(k, n)| (k.clone(), *n)).collect())?;
         let mut bad: Vec<_> = self.undecoded.iter().collect();
         bad.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         for (k, (n, p)) in bad {
