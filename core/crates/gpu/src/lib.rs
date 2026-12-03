@@ -10,6 +10,8 @@ pub mod blit;
 #[cfg(windows)]
 pub mod d3d;
 #[cfg(windows)]
+pub mod debug_layer;
+#[cfg(windows)]
 pub mod device;
 #[cfg(windows)]
 pub mod dispatch;
