@@ -18,6 +18,7 @@ use super::binder::{self, Roots};
 use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, Hresult, S_OK, Unknown, downcast};
 use super::device::Device;
 use super::draw::DrawState;
+use super::fill::Transition;
 use super::graphics::Stage;
 use super::pipeline::{
     BINDINGS_PARAM, GRAPHICS_BINDINGS_PARAM, PipelineState, Programs, USER_DATA_PARAM, graphics_root, host_root, user_data_param,
@@ -45,6 +46,8 @@ struct Recording {
     /// The pipeline draws and dispatches run.
     pipeline: Option<ComPtr<PipelineState>>,
     draw: DrawState,
+    /// Transitions of textures filled from title memory, applied to their states at each submit.
+    transitions: Vec<Transition>,
 }
 
 pub struct Recorder {
@@ -115,6 +118,9 @@ impl Recorder {
     /// What a queue's `ExecuteCommandLists` runs for this list.
     pub fn submit(&self) -> windows::core::Result<Batch> {
         let mut r = self.lock();
+        for t in &r.transitions {
+            t.apply();
+        }
         if r.current.is_none() {
             return Ok(Batch::Closed(r.closed.clone()));
         }
@@ -165,6 +171,20 @@ impl Recorder {
     /// command on a closed list is on the console).
     pub fn record<R>(&self, f: impl FnOnce(&ID3D12GraphicsCommandList) -> R) -> Option<R> {
         self.lock().current.as_ref().map(|s| f(s.list()))
+    }
+
+    /// Notes transitions of filled textures: at once on a list already executed while open,
+    /// otherwise when it's submitted.
+    pub fn transitions(&self, t: Vec<Transition>) {
+        if t.is_empty() {
+            return;
+        }
+        let mut r = self.lock();
+        if r.stream.is_some() {
+            t.iter().for_each(Transition::apply);
+        } else if r.current.is_some() {
+            r.transitions.extend(t);
+        }
     }
 
     pub fn device(&self) -> &ComPtr<Device> {

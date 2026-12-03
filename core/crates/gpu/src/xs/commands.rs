@@ -13,6 +13,7 @@ use windows::core::Interface;
 use super::com::{Com, E_NOTIMPL, downcast};
 use super::descriptors::{DSV, RTV, host_view};
 use super::failures;
+use super::fill::Transition;
 use super::list::{DmaList, GraphicsList, List, Recorder};
 use super::pageables::QueryHeap;
 use super::resource::Resource;
@@ -183,12 +184,34 @@ pub(super) fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_B
     out
 }
 
+/// The transitions among `list` that end on a texture filled from title memory, for its
+/// [`Tracked`](super::fill::Tracked) state once the list is submitted.
+fn filled_transitions(count: u32, list: *const Barrier) -> Vec<Transition> {
+    if list.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the title's array of `count` barriers.
+    let list = unsafe { std::slice::from_raw_parts(list, count as usize) };
+    let ends = list.iter().filter(|b| {
+        D3D12_RESOURCE_BARRIER_TYPE(b.kind as i32) == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+            && !D3D12_RESOURCE_BARRIER_FLAGS(states::host_barrier_flags(b.flags) as i32).contains(D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
+    });
+    ends.filter_map(|b| {
+        let r = resource(b.a).filter(|r| r.fill.is_some())?;
+        let after = D3D12_RESOURCE_STATES(states::host_state(b.after()) as i32);
+        Some(Transition { raw: b.a as u64, serial: r.serial, subresource: b.subresource(), after })
+    })
+    .collect()
+}
+
 /// `ResourceBarrier` returns the console's "barrier actions" (u64): none to report.
 unsafe extern "system" fn resource_barrier<T: List>(p: *mut Com<T>, count: u32, list: *const Barrier) -> u64 {
+    let _scope = owner_scope(Owner::TitleGraphics);
     let b = barriers(count, list);
     if !b.is_empty() {
         // SAFETY: barriers on live host resources.
         rec(p).record(|l| unsafe { l.ResourceBarrier(&b) });
+        rec(p).transitions(filled_transitions(count, list));
     }
     0
 }

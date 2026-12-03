@@ -373,8 +373,8 @@ pub struct Resource {
     /// For a buffer on title memory mapped out of order, its host buffers run by run; `host` and
     /// `offset` are the first run's. Empty otherwise.
     pub runs: Vec<Run>,
-    /// For a texture placed on title memory that is filled from it, the host state it was made in.
-    fill: Option<D3D12_RESOURCE_STATES>,
+    /// For a texture placed on title memory that is filled from it, its watched bytes and states.
+    pub fill: Option<fill::Tracked>,
     _charge: Option<Charge>,
     pub device: ComPtr<Device>,
 }
@@ -567,7 +567,9 @@ impl Resource {
         let size = unsafe { gpu.GetResourceAllocationInfo(0, &[host_desc]) }.SizeInBytes;
         let vram = charge(vram_owner(&desc), Domain::Vram, size);
         let mut r = Self::make(device, host, desc, address, false, heap, D3D12_HEAP_FLAG_NONE, Backing::TitleRange, Some(vram));
-        r.fill = fill::filled(&desc).then_some(host_state);
+        // SAFETY: a valid resource.
+        let subresources = u32::from(unsafe { r.host.GetDesc() }.MipLevels) * u32::from(desc.DepthOrArraySize);
+        r.fill = fill::Tracked::new(&desc, address, subresources, host_state);
         Ok(r)
     }
 
@@ -704,8 +706,8 @@ pub fn register(r: &ComPtr<Resource>) -> bool {
     );
     res.device.inner.bindless.resource_changed(res.address, res.desc.Width);
     if !is_buffer(&res.desc) {
-        if let Some(state) = res.fill {
-            res.device.inner.fills.add(r, state);
+        if res.fill.is_some() {
+            res.device.inner.fills.add(r);
         }
         return true;
     }
@@ -740,6 +742,12 @@ impl Drop for Resource {
         let views = std::mem::take(&mut *self.views.lock().unwrap_or_else(|e| e.into_inner()));
         for (_, _, v) in views {
             self.device.inner.views.free(v);
+        }
+        if let Some(t) = &self.fill {
+            self.device.inner.fills.forget(self.serial);
+            if t.bytes != 0 {
+                xsemu_memory::watch::disarm(self.address, t.bytes);
+            }
         }
     }
 }

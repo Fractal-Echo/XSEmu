@@ -664,6 +664,206 @@ mod resources {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// Places textures on watched title memory and copies their subresources back, for the fill tests.
+    struct Placed {
+        d: Unknown,
+        region: xsemu_memory::Region,
+        surface: crate::formats::xg_layout::Surface,
+        back: Unknown,
+    }
+
+    #[repr(C)]
+    struct Location {
+        resource: *mut c_void,
+        kind: u32,
+        pad: u32,
+        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    }
+
+    impl Placed {
+        fn new(d: Unknown, size: u32, mips: u16) -> Placed {
+            use crate::formats::xg_layout::Desc;
+            let console = Desc {
+                dimension: 3,
+                alignment: 0,
+                width: size.into(),
+                height: size,
+                slices: 1,
+                mips,
+                format: 28,
+                samples: 1,
+                quality: 0,
+                layout: 0,
+                flags: 0,
+            };
+            let surface = crate::xs::states::texture_surface(console).unwrap();
+            let bytes = (surface.size() as usize).next_multiple_of(0x10000);
+            let mut region = xsemu_memory::Region::reserve(None, bytes, xsemu_telemetry::Owner::TitleGraphics).unwrap();
+            region.commit(0, bytes, xsemu_memory::Protect::ReadWrite).unwrap();
+            let back = resources::committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(u64::from(size) * u64::from(size) * 4), 0x400);
+            Placed { d, region, surface, back }
+        }
+
+        fn desc(&self) -> D3D12_RESOURCE_DESC {
+            let (w, h, _) = self.surface.plane().image_extent();
+            D3D12_RESOURCE_DESC {
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                Width: w.into(),
+                Height: h,
+                MipLevels: self.surface.plane().mip_count() as u16,
+                ..target(1)
+            }
+        }
+
+        /// A texture over the whole region, in `PIXEL_SHADER_RESOURCE`.
+        fn place(&self) -> Unknown {
+            let f: unsafe extern "system" fn(
+                *mut c_void,
+                u64,
+                *const D3D12_RESOURCE_DESC,
+                u32,
+                *const c_void,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> Hresult = call(self.d.as_raw(), "CreatePlacedResourceX");
+            let mut out = std::ptr::null_mut();
+            // SAFETY: CreatePlacedResourceX's shape, on memory we own.
+            take(unsafe { f(self.d.as_raw(), self.region.base(), &self.desc(), 0x80, std::ptr::null(), &IID_RESOURCE, &mut out) }, out)
+        }
+
+        fn side(&self, mip: u32) -> u32 {
+            self.surface.plane().image_extent().0 >> mip
+        }
+
+        /// Writes `v` into every element of `mip` at its console address, as the title would.
+        fn write(&self, mip: u32, v: u8) {
+            for y in 0..self.side(mip) {
+                for x in 0..self.side(mip) {
+                    let at = self.region.base() + self.surface.element_offset(0, mip, x.into(), y, 0, 0).unwrap().offset;
+                    // SAFETY: the region's committed pages, watched by the Core: the first write to each faults once.
+                    unsafe { std::ptr::write_volatile(at as *mut [u8; 4], [x as u8, y as u8, v, 0xa5]) };
+                }
+            }
+        }
+
+        /// Records a copy of `mip` of `texture` into the readback buffer, rows `side * 4` apart.
+        fn copy(&self, l: &Unknown, texture: &Unknown, mip: u32) {
+            let copy: unsafe extern "system" fn(*mut c_void, *const Location, u32, u32, u32, *const Location, *const c_void) =
+                call(l.as_raw(), "CopyTextureRegion");
+            let side = self.side(mip);
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: side,
+                    Height: side,
+                    Depth: 1,
+                    RowPitch: (side * 4).max(256),
+                },
+            };
+            let src = Location {
+                resource: texture.as_raw(),
+                kind: 0,
+                pad: 0,
+                footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: mip.into(), ..Default::default() },
+            };
+            let dst = Location { resource: self.back.as_raw(), kind: 1, pad: 0, footprint };
+            // SAFETY: CopyTextureRegion's shape.
+            unsafe { copy(l.as_raw(), &dst, 0, 0, 0, &src, std::ptr::null()) };
+        }
+
+        /// Copies `mip` of `texture` back from `PIXEL_SHADER_RESOURCE` and checks every texel is write `v`.
+        fn check(&self, texture: &Unknown, mip: u32, v: u8) {
+            run(&self.d, DIRECT, |l| {
+                transition(l, texture, 0x80, 0x800);
+                self.copy(l, texture, mip);
+                transition(l, texture, 0x800, 0x80);
+            });
+            self.check_back(mip, v);
+        }
+
+        fn check_back(&self, mip: u32, v: u8) {
+            let side = self.side(mip) as usize;
+            let pitch = (side * 4).max(256);
+            // SAFETY: a mapped readback buffer the GPU is done with.
+            let got = unsafe { std::slice::from_raw_parts(map(&self.back), pitch * side) };
+            for y in 0..side {
+                for x in 0..side {
+                    let at = y * pitch + x * 4;
+                    assert_eq!(got[at..at + 4], [x as u8, y as u8, v, 0xa5], "mip {mip}, write {v} at ({x}, {y})");
+                }
+            }
+        }
+    }
+
+    /// A filled texture is filled again at the submit after the title writes its pages, from the
+    /// state the title's submitted transitions left it in: here `COPY_SOURCE`, which the title then
+    /// copies from without another transition. A second texture on the same pages is filled again
+    /// too.
+    #[test]
+    fn a_filled_texture_is_filled_again_after_the_title_writes_it() {
+        let Some(d) = title_device() else { return };
+        let p = Placed::new(d.clone(), 64, 1);
+        p.write(0, 1);
+        let (texture, alias) = (p.place(), p.place());
+        p.check(&texture, 0, 1);
+        p.write(0, 2);
+        p.check(&texture, 0, 2);
+        p.check(&alias, 0, 2);
+        run(&d, DIRECT, |l| transition(l, &texture, 0x80, 0x800));
+        p.write(0, 3);
+        run(&d, DIRECT, |l| {
+            p.copy(l, &texture, 0);
+            transition(l, &texture, 0x800, 0x80);
+        });
+        p.check_back(0, 3);
+        drop((texture, alias));
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
+    /// Only the subresources whose pages the title wrote are filled again: here mip 1, while mip 0
+    /// keeps what a GPU copy put there after the first fill.
+    #[test]
+    fn a_fill_after_a_write_copies_only_the_subresources_written() {
+        let Some(d) = title_device() else { return };
+        let p = Placed::new(d.clone(), 256, 2);
+        p.write(0, 1);
+        p.write(1, 1);
+        let texture = p.place();
+        p.check(&texture, 1, 1);
+        let up = resources::committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(1024 * 256), 0xac3);
+        // SAFETY: a mapped upload buffer, as wide as mip 0's rows.
+        let rows = unsafe { std::slice::from_raw_parts_mut(map(&up).cast::<[u8; 4]>(), 256 * 256) };
+        for (i, px) in rows.iter_mut().enumerate() {
+            *px = [(i % 256) as u8, (i / 256) as u8, 9, 0xa5];
+        }
+        run(&d, DIRECT, |l| {
+            transition(l, &texture, 0x80, 0x400);
+            let copy: unsafe extern "system" fn(*mut c_void, *const Location, u32, u32, u32, *const Location, *const c_void) =
+                call(l.as_raw(), "CopyTextureRegion");
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: 256,
+                    Height: 256,
+                    Depth: 1,
+                    RowPitch: 1024,
+                },
+            };
+            let src = Location { resource: up.as_raw(), kind: 1, pad: 0, footprint };
+            let dst = Location { resource: texture.as_raw(), kind: 0, pad: 0, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default() };
+            // SAFETY: CopyTextureRegion's shape.
+            unsafe { copy(l.as_raw(), &dst, 0, 0, 0, &src, std::ptr::null()) };
+            transition(l, &texture, 0x400, 0x80);
+        });
+        p.write(1, 2);
+        p.check(&texture, 1, 2);
+        p.check(&texture, 0, 9);
+        drop(texture);
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     #[test]
     fn a_buffer_placed_on_title_memory_is_that_memory() {
         let Some(d) = title_device() else { return };
