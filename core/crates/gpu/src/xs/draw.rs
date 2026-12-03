@@ -6,6 +6,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::Interface;
 
 use std::ffi::c_void;
 
@@ -32,6 +33,8 @@ pub struct DrawState {
     pub topology: D3D_PRIMITIVE_TOPOLOGY,
     pub blend_factor: [f32; 4],
     pub stencil_ref: u32,
+    /// The depth-bounds test's range (`OMSetDepthBoundsX`), `None` while the title hasn't set one.
+    pub depth_bounds: Option<[f32; 2]>,
     /// The index buffer at its host address.
     pub index: Option<D3D12_INDEX_BUFFER_VIEW>,
     /// Each input-assembler slot's V#, for `b1`: translated vertex programs fetch their own vertices.
@@ -53,6 +56,7 @@ impl Default for DrawState {
             topology: D3D_PRIMITIVE_TOPOLOGY(0),
             blend_factor: [1.0; 4],
             stencil_ref: 0,
+            depth_bounds: None,
             index: None,
             vertex_buffers: [[0; 4]; VERTEX_BUFFER_SLOTS as usize],
             applied: false,
@@ -77,9 +81,41 @@ impl DrawState {
             l.OMSetStencilRef(self.stencil_ref);
             l.IASetIndexBuffer(self.index.as_ref().map(|v| v as *const _));
         }
+        if let Some([min, max]) = self.depth_bounds {
+            match l.cast::<ID3D12GraphicsCommandList1>() {
+                Ok(l) if depth_bounds_tested(&l) => {
+                    // SAFETY: as above.
+                    unsafe { l.OMSetDepthBounds(min, max) };
+                }
+                _ if min <= 0.0 && max >= 1.0 => {}
+                _ => {
+                    failed(E_NOTIMPL, "ID3D12GraphicsCommandList::OMSetDepthBoundsX", || {
+                        format!("[{min}, {max}]: the host has no depth-bounds test, so its draws test none")
+                    });
+                }
+            }
+        }
         self.applied = true;
         self.applied_expansion = expanded;
     }
+}
+
+/// Whether the host device has the depth-bounds test (`D3D12_OPTIONS2`), asked once: the process has one host device.
+fn depth_bounds_tested(l: &ID3D12GraphicsCommandList1) -> bool {
+    static TESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TESTED.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a recording host list's device, and a feature query into a struct of its size.
+        let asked = unsafe {
+            l.GetDevice(&mut device).is_ok()
+                && device.is_some_and(|d| {
+                    let out = (&raw mut options).cast();
+                    d.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, out, size_of_val(&options) as u32).is_ok()
+                })
+        };
+        asked && options.DepthBoundsTestSupported.as_bool()
+    })
 }
 
 fn rec<'a>(p: *mut Com<GraphicsList>) -> &'a Recorder {
@@ -125,6 +161,24 @@ unsafe extern "system" fn set_stencil_ref(p: *mut Com<GraphicsList>, stencil: u3
     let _scope = owner_scope(Owner::TitleGraphics);
     rec(p).draw_state(|s| s.stencil_ref = stencil);
 }
+
+/// `OMSetDepthBoundsX(min, max)`: the PC's `OMSetDepthBounds`.
+unsafe extern "system" fn set_depth_bounds(p: *mut Com<GraphicsList>, min: f32, max: f32) {
+    let _scope = owner_scope(Owner::TitleGraphics);
+    rec(p).draw_state(|s| s.depth_bounds = Some([min, max]));
+}
+
+/// `OMSetSampleMaskX(mask)`: the host takes the sample mask from the pipeline only, so a mask that leaves samples out
+/// is logged and draws with the pipeline's.
+unsafe extern "system" fn set_sample_mask(_: *mut Com<GraphicsList>, mask: u32) {
+    if mask != u32::MAX {
+        failed(E_NOTIMPL, "ID3D12GraphicsCommandList::OMSetSampleMaskX", || format!("mask {mask:#x}; the pipeline's draws instead"));
+    }
+}
+
+/// `SetPixelShaderDepthForceZOrderX(force)`: when the GPU tests depth for a pixel program that writes it, a scheduling
+/// choice the host makes itself.
+unsafe extern "system" fn set_pixel_shader_depth_force_z_order(_: *mut Com<GraphicsList>, _force: u32) {}
 
 /// A view descriptor's host view, failing by name for one that holds no live view.
 fn view(site: &'static str, handle: u64, kind: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
@@ -345,6 +399,9 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("RSSetScissorRects", set_scissors as *const () as usize),
         ("OMSetBlendFactor", set_blend_factor as *const () as usize),
         ("OMSetStencilRef", set_stencil_ref as *const () as usize),
+        ("OMSetDepthBoundsX", set_depth_bounds as *const () as usize),
+        ("OMSetSampleMaskX", set_sample_mask as *const () as usize),
+        ("SetPixelShaderDepthForceZOrderX", set_pixel_shader_depth_force_z_order as *const () as usize),
         ("OMSetRenderTargets", set_render_targets as *const () as usize),
         ("IASetIndexBuffer", set_index_buffer as *const () as usize),
         ("IASetVertexBuffers", set_vertex_buffers as *const () as usize),
