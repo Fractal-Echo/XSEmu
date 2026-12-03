@@ -19,7 +19,8 @@ use crate::translate::{Layout, Refusals, Translated, layout, translate_dumping};
 
 /// A compute program and its dispatch: `groups` groups along x of `threads` threads, `user_data` in the user SGPRs, the
 /// group's x id in the SGPR after them and the thread-group info (TG_SIZE) in the next, the thread's index in `v0`. A
-/// pixel program ([`Case::pixel`]) instead draws a row of `threads` pixels (one group) behind [`draw::cover`], and the SGPR after the user data reads 0.
+/// pixel program ([`Case::pixel`]) instead draws a row of `threads` pixels (one group) behind [`draw::cover`], and the
+/// SGPR after the user data reads 0.
 #[derive(Clone, Debug)]
 pub struct Case {
     pub name: String,
