@@ -10,6 +10,7 @@
 //! which fails on a host without them.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, Weak};
 
 use xsemu_shader::container::native::{ExportFormat, RootParam};
@@ -118,21 +119,43 @@ pub fn finish(native: &NativeProgram, translated: Result<Translated, Refusals>) 
 /// same digest and bytes, else `dxil` itself, kept for the next. Pipelines share most of their programs, so this
 /// keeps one copy of each program rather than one per pipeline.
 fn shared(dxil: Vec<u8>) -> Arc<Vec<u8>> {
-    type ByDigest = HashMap<[u8; 16], Weak<Vec<u8>>>;
-    static ALIVE: Mutex<Option<ByDigest>> = Mutex::new(None);
-    let Some(digest) = dxil.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()) else { return Arc::new(dxil) };
-    let _scope = owner_scope(Owner::TitleGraphics);
-    let mut alive = ALIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let alive = alive.get_or_insert_with(HashMap::new);
-    if let Some(kept) = alive.get(&digest).and_then(Weak::upgrade).filter(|k| k[..] == dxil[..]) {
-        return kept;
+    static ALIVE: Shared<[u8; 16], Vec<u8>> = Shared::new();
+    match dxil.get(4..20).and_then(|d| <[u8; 16]>::try_from(d).ok()) {
+        Some(digest) => ALIVE.get(digest, dxil),
+        None => Arc::new(dxil),
     }
-    if alive.len() >= 1024 && alive.len().is_power_of_two() {
-        alive.retain(|_, w| w.strong_count() > 0);
+}
+
+/// The one copy of `native` that every pipeline holding it keeps until it is built, likewise.
+pub fn shared_native(native: NativeProgram) -> Arc<NativeProgram> {
+    static ALIVE: Shared<(u64, usize), NativeProgram> = Shared::new();
+    let mut hash = std::hash::DefaultHasher::new();
+    native.code.hash(&mut hash);
+    ALIVE.get((hash.finish(), native.code.len()), native)
+}
+
+/// One copy of each value alive under its key: a value equal to one alive is dropped for it.
+struct Shared<K, T>(Mutex<Option<HashMap<K, Weak<T>>>>);
+
+impl<K: Hash + Eq, T: PartialEq> Shared<K, T> {
+    const fn new() -> Self {
+        Shared(Mutex::new(None))
     }
-    let kept = Arc::new(dxil);
-    alive.insert(digest, Arc::downgrade(&kept));
-    kept
+
+    fn get(&self, key: K, value: T) -> Arc<T> {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut alive = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let alive = alive.get_or_insert_with(HashMap::new);
+        if let Some(kept) = alive.get(&key).and_then(Weak::upgrade).filter(|k| **k == value) {
+            return kept;
+        }
+        if alive.len() >= 1024 && alive.len().is_power_of_two() {
+            alive.retain(|_, w| w.strong_count() > 0);
+        }
+        let kept = Arc::new(value);
+        alive.insert(key, Arc::downgrade(&kept));
+        kept
+    }
 }
 
 /// What a compute pipeline-state stream holds: the console root signature's pointer (0 for none) and the compute
