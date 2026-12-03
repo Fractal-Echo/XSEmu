@@ -2366,7 +2366,10 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// outside the images: point with wrap, mirror and clamp, bilinear with clamp and an opaque white border, of 2D, 1D and
 /// 2D array images of float formats, at level 0 and at a level past the image's one mip, and of an integer format.
 /// Then D16 and A16 loads and stores (of fewer than four channels, the rest written as 0) of unorm, uint and float
-/// images. Then each 32-bit image atomic, returning the value before it and not, on uint, sint and float images (a
+/// images. Then samples through T#s read at SGPR offsets beside a store (out of the image, so the texels stay as filled):
+/// one names the stored image, filtered in the shader through its write view (bilinear with clamp, point with wrap,
+/// bilinear with mirror and an opaque white border, inside and outside the image), and one an image only read. Then each
+/// 32-bit image atomic, returning the value before it and not, on uint, sint and float images (a
 /// float image's in compare-exchange loops), one with A16, each lane at its own texel.
 fn image_cases() -> Vec<Case> {
     use Operand::*;
@@ -2556,6 +2559,42 @@ fn image_cases() -> Vec<Case> {
         let dump: Vec<Operand> = [4, 5, 6, 7, 12, 13, 14, 15, 16].into_iter().map(v).collect();
         let floats = dump.iter().map(|o| *o == v(16)).collect();
         out.push(image_case(format!("image-d16-a16-{wave:?}"), wave, a.finish(), images, dump, floats));
+
+        let images = vec![image(0, 22, 1, [4, 4, 1], true), image(1, 56, 1, [4, 4, 1], false)];
+        let mut a = Asm::new();
+        prologue(&mut a, 1);
+        a.sop1("s_mov_b32", Sgpr(4), Int(0));
+        a.sop1("s_mov_b32", Sgpr(5), Int(32));
+        a.smem("s_load_dwordx8", 16, 2, 0, Some(Sgpr(4)));
+        a.smem("s_load_dwordx8", 24, 2, 0, Some(Sgpr(5)));
+        a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
+        let samplers = [
+            [2 | 2 << 3, 0xFFF << 12, 1 << 20 | 1 << 22, 0],
+            [0, 0xFFF << 12, 0, 0],
+            [1 | 6 << 3, 0xFFF << 12, 1 << 20 | 1 << 22, 2 << 30],
+        ];
+        for (k, x) in samplers.into_iter().flatten().enumerate() {
+            a.sop1("s_mov_b32", Sgpr(48 + k as u8), Literal(x));
+        }
+        a.v("v_mov_b32", 40, &[Literal(100)]);
+        a.v("v_mov_b32", 41, &[Int(0)]);
+        a.image("image_store", 40, 40, 8, 0, 0x1, 1);
+        a.v("v_and_b32", 42, &[Int(7), v(0)]);
+        a.v("v_add_nc_u32", 42, &[Int(-2), v(42)]);
+        a.v("v_lshrrev_b32", 43, &[Int(3), v(0)]);
+        a.v("v_and_b32", 43, &[Int(3), v(43)]);
+        a.v("v_add_nc_u32", 43, &[Int(-1), v(43)]);
+        for (d, scale) in [(42, 0.375f32), (43, 0.3125)] {
+            a.v("v_cvt_f32_i32", d, &[v(d)]);
+            a.v("v_mul_f32", d, &[Literal(scale.to_bits()), v(d)]);
+        }
+        a.image("image_sample_lz", 4, 42, 16, 48, 0xF, 1);
+        a.image("image_sample_lz", 8, 42, 16, 52, 0xF, 1);
+        a.image("image_sample_lz", 12, 42, 16, 56, 0xF, 1);
+        a.image("image_sample_lz", 16, 42, 24, 52, 0x7, 1);
+        let dump: Vec<Operand> = (4..19).map(v).collect();
+        let floats = vec![true; dump.len()];
+        out.push(image_case(format!("image-samples-beside-stores-{wave:?}"), wave, a.finish(), images, dump, floats));
 
         let images = vec![image(0, 20, 1, [8, 8, 1], true), image(1, 21, 1, [8, 8, 1], true), image(2, 22, 1, [8, 8, 1], true)];
         let mut a = Asm::new();

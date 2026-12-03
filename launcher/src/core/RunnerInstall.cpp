@@ -404,12 +404,12 @@ QString RunnerInstall::pinMismatch(const QString& src, const QString& rev)
         git.start(resolveProgram(m_git, m_env), {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("-q"), what});
         return git.waitForFinished(30000) && git.exitCode() == 0 ? QString::fromLatin1(git.readAllStandardOutput()).trimmed() : QString();
     };
-    const QString commit = parse(rev + QStringLiteral("^{commit}"));
+    const QString commit = parse(rev + QStringLiteral("^0"));
     if (commit != m_spec.commit)
         return QStringLiteral("it has commit %1, not %2").arg(commit.isEmpty() ? QStringLiteral("none") : commit, m_spec.commit);
     if (m_spec.tree.isEmpty())
         return {};
-    const QString tree = parse(rev + QStringLiteral("^{tree}"));
+    const QString tree = parse(rev + QStringLiteral(":"));
     if (tree != m_spec.tree)
         return QStringLiteral("commit %1 has tree %2, not %3").arg(commit.left(7), tree.isEmpty() ? QStringLiteral("none") : tree, m_spec.tree);
     return {};

@@ -634,6 +634,33 @@ fn samples_translate_to_valid_dxil() {
     }
 }
 
+/// Samples whose T# a store may reach through another descriptor, filtered through the write view where it does: each
+/// address mode, point, bilinear and the two apart (magnifying and minifying), a constant border colour, of each dimension.
+#[test]
+fn samples_beside_stores_filter_the_write_view_in_valid_dxil() {
+    for dim in [0, 1, 2, 4, 5] {
+        for (filtering, filter) in [("point", 0), ("bilinear", 1 << 20 | 1 << 22), ("point-bilinear", 1 << 22)] {
+            let mut a = crate::testing::Asm::new();
+            image_descriptors(&mut a);
+            for mode in 0..8u32 {
+                let words = [mode | mode << 3 | mode << 6, 0xFFF << 12, filter, (mode % 3) << 30];
+                for (k, &x) in words.iter().enumerate() {
+                    a.sop1("s_mov_b32", Operand::Sgpr(48 + 4 * mode as u8 + k as u8), Operand::Literal(x));
+                }
+            }
+            a.image("image_store", 4, 0, 8, 0, 0x1, dim);
+            for mode in 0..8u8 {
+                a.image("image_sample_lz", 8 + 4 * mode, 0, 16, 48 + 4 * mode, 0xF, dim);
+            }
+            let name = format!("samples-beside-stores-{dim}-{filtering}");
+            let t = translate(&with_images(a.finish())).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((t.samplers.len(), t.samples), (8, 8), "{name}");
+            assert!(t.uav_loads, "{name}");
+            check(&name, &t);
+        }
+    }
+}
+
 #[test]
 fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     let refusal = |f: &dyn Fn(&mut crate::testing::Asm)| {
@@ -663,16 +690,26 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
         }),
         "image_load_mip with a mip load from an image a store may reach through another descriptor"
     );
-    assert_eq!(
-        refusal(&|a| {
-            for (k, x) in [0, 0xFFF << 12, 0, 0].into_iter().enumerate() {
+    let beside = "from an image a store may reach through another descriptor";
+    for (name, words, why) in [
+        ("image_sample_l", [0, 0xFFF << 12, 0, 0], "a sample at an explicit LOD"),
+        ("image_sample_lz", [1 << 9, 0xFFF << 12, 0, 0], "an anisotropic sample"),
+        ("image_sample_lz", [0, 0xFFF << 12, 2 << 20, 0], "an anisotropic sample"),
+        ("image_sample_lz", [0, 0xFFF << 12, 2 << 22, 0], "an anisotropic sample"),
+        ("image_sample_lz", [1 << 29, 0xFFF << 12, 0, 0], "a min or max filtered sample"),
+        ("image_sample_lz", [0, 0xFFF << 12 | 0x100, 0, 0], "a sample past level 0"),
+        ("image_sample_lz", [0, 0xFFF << 12, 0x80, 0], "a sample past level 0"),
+        ("image_sample_lz", [0, 0xFFF << 12, 0, 3 << 30], "a sample with a border colour from the table"),
+    ] {
+        let refused = refusal(&|a| {
+            for (k, &x) in words.iter().enumerate() {
                 a.sop1("s_mov_b32", Operand::Sgpr(48 + k as u8), Operand::Literal(x));
             }
             a.image("image_store", 4, 0, 8, 0, 0x1, 1);
-            a.image("image_sample_lz", 8, 0, 16, 48, 0xF, 1);
-        }),
-        "image_sample_lz with a sample from an image a store may reach through another descriptor"
-    );
+            a.image(name, 8, 0, 16, 48, 0xF, 1);
+        });
+        assert_eq!(refused, format!("{name} with {why} {beside}"));
+    }
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 32, 0, 0xF, 1)), "image_load with a T# not read from a table or a resource heap");
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 8, 0, 0xF, 3)), "image_load with a cube or multisampled image");
     assert_eq!(refusal(&|a| a.image("image_store", 4, 0, 8, 0, 0x7, 1)), "translated", "a store of fewer than four channels");
