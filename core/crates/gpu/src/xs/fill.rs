@@ -271,6 +271,7 @@ impl Host {
         unsafe { upload.Map(0, None, Some(&mut at))? };
         // SAFETY: the mapping is `total` bytes and nothing else uses it until the copy is recorded.
         let out = unsafe { std::slice::from_raw_parts_mut(at.cast::<u8>(), total as usize) };
+        let untiling = std::time::Instant::now();
         for (r, _, surface, footprints) in &plans {
             // SAFETY: `plan` checked that the title's bytes under the texture are readable.
             let tiled = unsafe { std::slice::from_raw_parts(r.inner.address as *const u8, surface.size() as usize) };
@@ -280,6 +281,7 @@ impl Host {
                 }
             }
         }
+        super::activity::add(super::activity::Count::FillUntileMs, untiling.elapsed().as_millis() as u64);
         // SAFETY: as above.
         unsafe { upload.Unmap(0, None) };
         // SAFETY: a valid device; the list records only resources alive until its flight retires.

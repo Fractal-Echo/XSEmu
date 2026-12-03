@@ -33,10 +33,11 @@ pub enum Count {
     Dispatch,
     DispatchDropped,
     /// Submits that filled placed textures from title memory: the textures, the written pages taken, the
-    /// milliseconds the submits spent taking those pages, and in all.
+    /// milliseconds the submits spent taking those pages, untiling, and in all.
     Filled,
     FillPages,
     FillTakeMs,
+    FillUntileMs,
     FillMs,
 }
 
@@ -58,6 +59,7 @@ const NAMES: [&str; COUNTS] = [
     "textures filled",
     "pages refilled",
     "ms taking written pages",
+    "ms untiling",
     "ms filling",
 ];
 /// How often the counters are logged.
