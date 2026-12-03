@@ -19,6 +19,7 @@ pub fn rect_gs(vertex: &[u8]) -> Result<Vec<u8>, String> {
     let part = dxbc.part(FourCC(*b"OSG1")).ok_or("the vertex program's container has no output signature")?;
     let sig = Signature::parse(part).map_err(|e| format!("the vertex program's output signature: {e}"))?;
     let elements = sig.elements.iter().map(element).collect::<Result<Vec<_>, String>>()?;
+    let outputs: Vec<Element> = elements.iter().map(widened).collect();
     let mut m = Module::new();
     let t = Types::new(&mut m);
     let main = {
@@ -38,6 +39,10 @@ pub fn rect_gs(vertex: &[u8]) -> Result<Vec<u8>, String> {
                 let fourth = b.bin(BinOp::Sub, sum, corners[0]);
                 values.push((id, c, ty, [corners[0], corners[1], corners[2], fourth]));
             }
+            for c in e.cols..outputs[id].cols {
+                let zero = if ty == t.f32 { b.module.f32(0.0) } else { b.module.i32(0) };
+                values.push((id, c, ty, [zero; 4]));
+            }
         }
         let emit = b.module.declare("dx.op.emitStream", t.void, &[t.i32, t.i8], NU);
         for k in 0..4 {
@@ -55,7 +60,7 @@ pub fn rect_gs(vertex: &[u8]) -> Result<Vec<u8>, String> {
     };
     let mut entry = Entry::new(Kind::Geometry, MODEL);
     entry.inputs = elements.clone();
-    entry.outputs = elements;
+    entry.outputs = outputs;
     entry.output_position = entry.outputs.iter().any(|e| e.semantic == semantic::POSITION);
     entry.geometry = GeometryInfo { input_primitive: TRIANGLE, max_vertices: 4, output_topology: TRIANGLE_STRIP };
     entry.dependencies = (0..Entry::scalars(&entry.inputs)).map(|i| 1u128 << i).collect();
@@ -63,6 +68,18 @@ pub fn rect_gs(vertex: &[u8]) -> Result<Vec<u8>, String> {
     let mut container = crate::dxil::container::build(&m, &entry);
     crate::dxil::container::sign(&mut container);
     Ok(container)
+}
+
+/// The output the geometry shader gives for the vertex output `e`: an arbitrary semantic runs to the register's last
+/// column, 0 in the columns the vertex program doesn't write, because the pixel program declares its `ATTR` inputs
+/// whole and the runtime checks a geometry shader's outputs against them by register mask.
+fn widened(e: &Element) -> Element {
+    let mut out = e.clone();
+    if e.semantic == semantic::ARBITRARY {
+        out.cols = 4 - e.start_col;
+        out.usage = (1 << out.cols) - 1;
+    }
+    out
 }
 
 /// A vertex output as the geometry shader takes and gives it: a position or an arbitrary semantic, 32-bit.
@@ -125,6 +142,16 @@ mod tests {
         if let Some(verdict) = crate::dxil::tests::dxv("rect-gs", &gs) {
             assert_eq!(verdict, Ok(()));
         }
+        let masks = |c: &[u8], part: &[u8; 4]| {
+            let dxbc = Dxbc::parse(c).unwrap();
+            let sig = Signature::parse(dxbc.part(FourCC(*part)).unwrap()).unwrap();
+            sig.elements.iter().map(|e| (e.name.clone(), e.semantic_index, e.mask)).collect::<Vec<_>>()
+        };
+        let vertex = masks(&t.container, b"OSG1");
+        assert!(vertex.contains(&("ATTR".into(), 0, 0x3)), "{vertex:?}");
+        assert_eq!(masks(&gs, b"ISG1"), vertex);
+        let widened: Vec<_> = vertex.into_iter().map(|(n, i, m)| (n.clone(), i, if n == "ATTR" { 0xF } else { m })).collect();
+        assert_eq!(masks(&gs, b"OSG1"), widened);
         assert!(rect_gs(b"not a container").is_err());
         for mask in [0, 0b101, 0x10] {
             let part = crate::container::signature::build::part(&[("ATTR", 0, 0, 1, mask)]);
