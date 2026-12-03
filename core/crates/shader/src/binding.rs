@@ -8,7 +8,8 @@
 //!   loaded them from its user-data writes, dword `i` for `s[i]` ([`MAX_USER_SGPRS`] at most), and at
 //!   [`CODE_ADDRESS_DWORD`] the GPU address of the stage's code, which `s_getpc_b64` reads.
 //! - [`BINDINGS`] (`b1, space 0`): a root CBV shared by all stages, holding [`Bindings`]: where the directory's two
-//!   levels and the two remaps are, and one resolved remap index per descriptor-table root parameter.
+//!   levels and the two remaps are, one resolved remap index per descriptor-table root parameter, and for a draw its
+//!   vertex buffers and first instance.
 //! - Every resource is reached through SM 6.6's `ResourceDescriptorHeap` and `SamplerDescriptorHeap`.
 //!
 //! Descriptors come in two forms:
@@ -52,6 +53,20 @@ pub const MAX_TABLES: usize = 64;
 /// A table entry the binder couldn't resolve to a registered heap: the shader takes the memory-addressed form.
 pub const UNRESOLVED: u32 = u32::MAX;
 
+/// The input-assembler slots a pipeline's input layout can name, and so the V#s in [`Bindings::vertex_buffers`].
+pub const VERTEX_BUFFER_SLOTS: u32 = 32;
+
+/// The V# of an input-assembler slot, as the binder writes it at `vertex_buffers + 16 * slot` from
+/// `IASetVertexBuffers` (all zero for a slot that has none): `address`, `stride` in its STRIDE field, `size` bytes as
+/// NUM_RECORDS with OOB_SELECT 3, the identity DST_SEL and no format. A translated vertex program's fetch reads an
+/// element of the input layout at byte `index * stride + AlignedByteOffset` (the index being `SV_VertexID` for
+/// per-vertex data, `start_instance + SV_InstanceID / step rate` for per-instance) as a typed load in the element's
+/// format with that byte offset in a VGPR, so an element past `size` reads 0 as D3D's does.
+pub fn vertex_buffer(address: u64, size: u32, stride: u32) -> [u32; 4] {
+    let sel = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    [address as u32, (address >> 32) as u32 & 0xFFFF | (stride & 0x3FFF) << 16, size, sel | 1 << 24 | 3 << 28]
+}
+
 /// Bytes per descriptor in a console CBV/SRV/UAV heap, and in a sampler heap (types 1 and 4).
 pub const RESOURCE_STRIDE: u32 = 32;
 pub const SAMPLER_STRIDE: u32 = 16;
@@ -80,18 +95,28 @@ pub struct Bindings {
     /// stride`, a heap's address being its start), the resource remap for CBV/SRV/UAVs and the sampler remap for
     /// samplers; [`UNRESOLVED`] otherwise.
     pub tables: [u32; MAX_TABLES],
+    /// A draw's `StartInstanceLocation` (`SV_InstanceID` starts at 0 whatever it is); 0 for a dispatch.
+    pub start_instance: u32,
+    /// A draw's table of [`VERTEX_BUFFER_SLOTS`] V#s, one per input-assembler slot ([`vertex_buffer`]), as a GPU
+    /// address the directory maps; 0 for a dispatch.
+    pub vertex_buffers: u64,
 }
 
 impl Bindings {
     /// The dword where [`Bindings::tables`] starts.
     pub const TABLES_DWORD: u32 = 5;
-    pub const DWORDS: u32 = Self::TABLES_DWORD + MAX_TABLES as u32;
+    /// The dwords of [`Bindings::start_instance`] and [`Bindings::vertex_buffers`] (low, then high).
+    pub const START_INSTANCE_DWORD: u32 = Self::TABLES_DWORD + MAX_TABLES as u32;
+    pub const VERTEX_BUFFERS_DWORD: u32 = Self::START_INSTANCE_DWORD + 1;
+    pub const DWORDS: u32 = Self::VERTEX_BUFFERS_DWORD + 2;
 
     pub fn dwords(&self) -> [u32; Self::DWORDS as usize] {
         let mut out = [0; Self::DWORDS as usize];
         let head = [self.directory_top, self.directory, self.sampler_remap, self.uav_offset, self.resource_remap];
         out[..Self::TABLES_DWORD as usize].copy_from_slice(&head);
-        out[Self::TABLES_DWORD as usize..].copy_from_slice(&self.tables);
+        out[Self::TABLES_DWORD as usize..Self::START_INSTANCE_DWORD as usize].copy_from_slice(&self.tables);
+        let tail = [self.start_instance, self.vertex_buffers as u32, (self.vertex_buffers >> 32) as u32];
+        out[Self::START_INSTANCE_DWORD as usize..].copy_from_slice(&tail);
         out
     }
 }
@@ -207,11 +232,22 @@ mod tests {
         assert_eq!(size_of::<directory::Entry>(), 16);
         let mut tables = [UNRESOLVED; MAX_TABLES];
         tables[3] = 77;
-        let b = Bindings { directory_top: 1, directory: 2, sampler_remap: 3, uav_offset: 4, resource_remap: 5, tables };
+        let b = Bindings {
+            directory_top: 1,
+            directory: 2,
+            sampler_remap: 3,
+            uav_offset: 4,
+            resource_remap: 5,
+            tables,
+            start_instance: 9,
+            vertex_buffers: 0x1_2345_6780,
+        };
         let d = b.dwords();
         assert_eq!(d[..5], [1, 2, 3, 4, 5]);
         assert_eq!(d[(Bindings::TABLES_DWORD + 3) as usize], 77);
         assert_eq!(d[Bindings::TABLES_DWORD as usize], UNRESOLVED);
+        assert_eq!(d[Bindings::START_INSTANCE_DWORD as usize..], [9, 0x2345_6780, 1]);
+        assert_eq!(vertex_buffer(0x1_2345_6780, 4096, 24), [0x2345_6780, 24 << 16 | 1, 4096, 0x3100_0FAC]);
     }
 
     #[test]
