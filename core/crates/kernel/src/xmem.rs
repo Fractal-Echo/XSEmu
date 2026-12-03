@@ -889,7 +889,7 @@ extern "system" fn xmem_free_physical_pages(count: usize, pages: *const u64) -> 
 
 /// `XMemMapPhysicalPages`: maps `count` entries of `pages` from `address` on: a page each in a
 /// 64 KiB-page reservation, a 2 MiB cluster each (by its first page) in a 2 MiB-page one. With no
-/// pages, unmaps the range.
+/// pages, unmaps the range; a zero entry unmaps its page.
 extern "system" fn xmem_map_physical_pages(address: *mut c_void, count: usize, pages: *const u64) -> *mut c_void {
     let at = address as u64;
     let Some((size, protect)) = mappable(at, 1) else { return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut()) };
