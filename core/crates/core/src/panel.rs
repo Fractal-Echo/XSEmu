@@ -181,8 +181,26 @@ fn audio() -> Section {
             ),
         ));
     }
-    rows.push(Row::new("output", "none yet (no audio.output), so nothing to underrun"));
+    rows.push(output());
     section("Audio", format!("{}, {} decoding", count(voices_on, "XMA voice"), ms(busy)), rows)
+}
+
+fn output() -> Row {
+    use xsemu_audio::output;
+    let s = &output::mixer().stats;
+    let (underruns, failures) = (get(&s.underruns), get(&output::STATS.failures));
+    let text = match output::status() {
+        None => "not open".to_owned(),
+        Some(_) => format!(
+            "{}: {}, {:.1} s mixed, {}, {}",
+            output::mode_name(),
+            count(u64::from(s.streams.load(Ordering::Relaxed)), "stream"),
+            get(&s.frames) as f64 / f64::from(output::mix::RATE),
+            count(underruns, "underrun"),
+            count(failures, "device failure"),
+        ),
+    };
+    flagged("output", text, underruns + failures > 0)
 }
 
 fn write_tracking() -> Section {

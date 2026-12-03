@@ -165,6 +165,8 @@ fn main_loop(
             let dstorage: Key<u32> = store.key("storage.dstorage").map_err(invalid)?;
             xsemu_storage::set_mode(xsemu_storage::Mode::from_choice(store.get(dstorage)));
             xsemu_storage::set_fence_signal(xsemu_gpu::xs::signal_fence);
+            let output: Key<u32> = store.key("audio.output").map_err(invalid)?;
+            xsemu_audio::output::set_mode(xsemu_audio::output::Mode::from_choice(store.get(output)));
             let bcpack: Key<u32> = store.key("storage.bcpack_tables").map_err(invalid)?;
             xsemu_storage::tables_file::start(store.get(bcpack) == 0);
             Work::Title(
@@ -470,11 +472,13 @@ fn log_audio_trap(name: &str) -> i32 {
     failure.value() as i32
 }
 
-/// Makes the title's GameInput, then confines the process to the sandbox, before any title code
-/// runs. The PC's GameInput can't be made at low integrity: loading `GameInput.dll` never returned
-/// there (contained runs 16 to 22, made from title code or just after confining), while made first
-/// it answers and keeps answering once the process is confined (runs 23 and 24).
+/// Makes the title's GameInput and opens the audio output, then confines the process to the
+/// sandbox, before any title code runs. The PC's GameInput can't be made at low integrity: loading
+/// `GameInput.dll` never returned there (contained runs 16 to 22, made from title code or just
+/// after confining), while made first it answers and keeps answering once the process is confined
+/// (runs 23 and 24). The PC's audio device is opened first for the same reason.
 fn confine(sandbox: &std::path::Path) -> Result<(), String> {
     xsemu_input::prepare();
+    xsemu_audio::output::start();
     xsemu_kernel::files::confine(sandbox)
 }
