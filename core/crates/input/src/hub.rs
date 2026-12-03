@@ -63,6 +63,7 @@ fn the_hub() -> *const Hub {
             Mode::Core => None,
         };
         let status = describe(mode(), made.as_ref().map(|r| r.as_ref().map(|_| ()).map_err(Clone::clone)).as_ref());
+        let status = if scripted::active() { format!("{status}, and the input script's devices") } else { status };
         eprintln!("xsemu-core: {status}");
         let _ = STATUS.set(status);
         Hub::new(made.and_then(Result::ok).unwrap_or(0)) as usize
