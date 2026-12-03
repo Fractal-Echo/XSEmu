@@ -607,6 +607,7 @@ impl Class for GraphicsList {
         let mut m = shared::<GraphicsList>();
         m.push(("ResetX", reset_x as *const () as usize));
         m.extend(super::commands::graphics());
+        m.extend(super::barrier::graphics());
         m.extend(super::arguments::graphics());
         m.extend(super::pipeline::graphics());
         m.extend(super::draw::graphics());

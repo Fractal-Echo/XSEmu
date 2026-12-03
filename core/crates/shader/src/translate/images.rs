@@ -11,14 +11,17 @@
 //! load's descriptor can't be told apart from a store's as the program is translated, it is as the program runs
 //! ([`bind`]). `image_sample_lz` and `image_sample_l` sample the read view with an S# from a table or sampler heap
 //! through the sampler remap, or a static sampler: one the code builds from constants, placed by the caller. An
-//! integer format has no filtering on the host, and a write view no sampling, so a sample of either reads the texel
-//! under its coordinates, clamped (`Translated::samples` counts samples). A view's component type has to match its
+//! integer format has no filtering on the host, so a sample of one reads the texel under its coordinates, clamped
+//! (`Translated::samples` counts samples); a write view has no sampling, so a sample through one is filtered in the
+//! shader ([`Filter`]). `image_gather4_lz` and `image_gather4_c_lz` gather one channel of a 2D image's or 2D array's
+//! read view (`TextureGather`, `TextureGatherCmp` with the S# itself; a compared gather of an integer format gives 0,
+//! as the host compares floats only). A view's component type has to match its
 //! format's, which is only known when the shader runs, so each access branches on the T#'s number format (in the SGPRs
-//! the load filled): UINT and SINT formats go through an integer view, every other format through a float one (an
-//! atomic through a uint one). A load gives the channels `dmask` picks, in order, to `v[vdata]` on, and a store writes
+//! the load filled): UINT and SINT formats go through an integer view, every other format through a float one (a
+//! float image's atomics as compare-exchanges). A load gives the channels `dmask` picks, in order, to `v[vdata]` on, and a store writes
 //! the ones it picks, the rest 0; with D16 16 bits each, two to a VGPR, and with A16 the address likewise. Refused by
 //! name: `image_load_mip` from an image the program also stores to or may (a write view is one mip), a sample from an
-//! image the program also stores to, a load beside a store through a T# at an SGPR offset, cube and multisampled
+//! image the program also stores to, a gather from one it may store to, a gather of other than one channel, a load beside a store through a T# at an SGPR offset, cube and multisampled
 //! images, TFE and LWE, 64-bit and D16 atomics, and the atomics DXIL has no operation for (`inc`, `dec` and the float
 //! ones).
 
@@ -44,8 +47,10 @@ pub(super) struct Bound {
     offset: i64,
     load: Option<(usize, usize)>,
     pub view: View,
-    /// A sample's S#.
+    /// A sample's or a gather's S#.
     pub sampler: Option<SamplerAt>,
+    /// Whether it is a gather.
+    pub gather: bool,
 }
 
 /// Where a sample's S# is.
@@ -77,7 +82,9 @@ const U32: u32 = 5;
 
 /// The operations this module takes.
 fn taken(op: Op) -> bool {
-    matches!(op.name(), "image_load" | "image_load_mip" | "image_store" | "image_sample_lz" | "image_sample_l") || atomic(op).is_some()
+    matches!(op.name(), "image_load" | "image_load_mip" | "image_store" | "image_sample_lz" | "image_sample_l")
+        || gathers(op).is_some()
+        || atomic(op).is_some()
 }
 
 /// What a 32-bit image atomic does: DXIL's `AtomicBinOp` code, and whether its operand is negated first (`sub` as an
@@ -115,6 +122,20 @@ fn is_sample(op: Op) -> bool {
     op.name().starts_with("image_sample")
 }
 
+/// For a gather this module takes (at level 0, of one channel's four texels), whether it compares them.
+fn gathers(op: Op) -> Option<bool> {
+    match op.name() {
+        "image_gather4_lz" => Some(false),
+        "image_gather4_c_lz" => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether an image instruction reads an S#: a sample or a gather.
+pub(super) fn reads_sampler(op: Op) -> bool {
+    is_sample(op) || gathers(op).is_some()
+}
+
 /// The T# of every image instruction this module takes, by block and index; refuses one that isn't heap-indexed. A
 /// load goes through the write view when a store reads its T# from the same constant offset of the same root slot,
 /// and through the read view when every store's is a different constant offset of that root slot. Otherwise (another
@@ -150,8 +171,8 @@ pub(super) fn bind(program: &Program, native: &NativeProgram, statics: &mut Plac
             }
             let load = soffset.map(|_| (load.0 as usize, load.1));
             let view = if writes(inst.op) { View::Write } else { View::Read };
-            let sampler = if is_sample(inst.op) { Some(sampler_of(program, native, (b, i), inst.op, m.ssamp, statics)?) } else { None };
-            found.push(((b, i), inst.op, Bound { k, offset, load, view, sampler }));
+            let sampler = if reads_sampler(inst.op) { Some(sampler_of(program, native, (b, i), inst.op, m.ssamp, statics)?) } else { None };
+            found.push(((b, i), inst.op, Bound { k, offset, load, view, sampler, gather: gathers(inst.op).is_some() }));
         }
     }
     let stores: Vec<Bound> = found.iter().filter(|(_, op, _)| writes(*op)).map(|(_, _, b)| b.clone()).collect();
@@ -176,6 +197,9 @@ pub(super) fn bind(program: &Program, native: &NativeProgram, statics: &mut Plac
             }
             View::WriteIfStoredAt(_) if *op == Op::ImageLoadMip => {
                 return Err(Refusal::Form(*op, "a mip load from an image a store may reach through another descriptor"));
+            }
+            View::Write | View::WriteIfStoredAt(_) if gathers(*op).is_some() => {
+                return Err(Refusal::Form(*op, "a gather from an image the program may store to"));
             }
             View::Write if is_sample(*op) => {
                 return Err(Refusal::Form(*op, "a sample from an image the program also stores to"));
@@ -248,7 +272,17 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         5 => (shape::TEXTURE_2D_ARRAY, 3),
         _ => return Err(Refusal::Form(op, "a cube or multisampled image")),
     };
-    let sampling = is_sample(op);
+    let gather = gathers(op);
+    let sampling = is_sample(op) || gather.is_some();
+    if gather.is_some() && !matches!(m.dim, 1 | 5) {
+        return Err(Refusal::Form(op, "a gather of other than a 2D image or 2D array"));
+    }
+    if gather.is_some() && m.dmask.count_ones() != 1 {
+        return Err(Refusal::Form(op, "a gather of other than one channel"));
+    }
+    if gather == Some(true) && m.a16 {
+        return Err(Refusal::Form(op, "a compared gather with A16 addresses"));
+    }
     if sampling && m.unorm {
         return Err(Refusal::Form(op, "unnormalized coordinates"));
     }
@@ -261,7 +295,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         true => m.vaddr.iter().take(n).map(|&r| r.into()).collect(),
         false => (0..n as u32).map(|i| u32::from(m.vaddr[0]) + i).collect(),
     };
-    let channels = m.dmask.count_ones();
+    let channels = if gather.is_some() { 4 } else { m.dmask.count_ones() };
     let data_regs = if m.d16 { channels.div_ceil(2) } else { channels };
     if let Some(a) = atomic(op) {
         let dmask = if a == Atomic::CmpSwap { 0x3 } else { 0x1 };
@@ -276,7 +310,12 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     let slot = console_slot(cx, bound.offset, bound.load, RESOURCE_STRIDE);
     let read = cx.resource_index(bound.k, slot, false);
     let comps = coords + usize::from(matches!(op.name(), "image_load_mip" | "image_sample_l"));
-    let address = components(cx, &regs, comps, m.a16, sampling);
+    let compared = gather == Some(true);
+    let address = components(cx, &regs[usize::from(compared)..], comps, m.a16, sampling);
+    let reference = compared.then(|| {
+        let v = cx.get(cx.vgpr(regs[0] as u8));
+        cx.bitcast(v, cx.t.f32)
+    });
     let undef = cx.b.module.undef(cx.t.i32);
     let class = number_class(cx, m.srsrc);
     if let Some(a) = atomic(op) {
@@ -286,7 +325,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     }
     let (class, views, write) = views(cx, &bound, slot, read, class, m.srsrc);
     let word3 = (!store && views.contains(&true)).then(|| cx.get(Slot::from(m.srsrc) + 3));
-    let sampler = bound.sampler.map(|at| sampler_of_bound(cx, at));
+    let sampler = bound.sampler.map(|at| sampler_of_bound(cx, at, compared));
     let lod = match op.name() {
         "image_sample_l" => address[coords],
         _ if sampling => cx.f32(0.0),
@@ -321,7 +360,17 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
             let args = [&[view][..], &at, &values, &[mask]].concat();
             cx.op_call(&format!("dx.op.textureStore.{suffix}"), 67, cx.t.void, &params, NU, &args);
         } else {
-            let channels = if sampling && float && !written {
+            let channels = if let Some(compare) = gather {
+                let sampler = sampler.expect("a gather's sampler");
+                let channel = m.dmask.trailing_zeros();
+                match (compare, float) {
+                    (true, false) => vec![cx.i32(0); 4],
+                    (true, true) => {
+                        never_or_compared(cx, m.ssamp, |cx| gathered(cx, view, sampler, &address[..coords], channel, reference, true))
+                    }
+                    (false, _) => gathered(cx, view, sampler, &address[..coords], channel, None, float),
+                }
+            } else if sampling && float && !written {
                 sample_level(cx, view, sampler.expect("a sample's sampler"), &address[..coords], m.dim, lod)
             } else if sampling && float {
                 let Some(SamplerAt::Static(_, words)) = bound.sampler else {
@@ -348,7 +397,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     }
     cx.b.at(join);
     let picked: Vec<Value> = (0..4)
-        .filter(|c| !store && m.dmask & (1 << c) != 0)
+        .filter(|c| !store && (gather.is_some() || m.dmask & (1 << c) != 0))
         .map(|c| cx.b.phi(cx.t.i32, results.iter().map(|(r, b)| (r[c], *b)).collect()))
         .collect();
     if m.d16 {
@@ -594,7 +643,7 @@ fn texture_load(cx: &mut Ctx<'_, '_>, view: Value, mip: Value, at: &[Value], flo
 }
 
 /// The `SamplerDescriptorHeap` handle of a sample's sampler's twin without a depth comparison ([`PLAIN_SAMPLERS`]).
-fn sampler_of_bound(cx: &mut Ctx<'_, '_>, at: SamplerAt) -> Value {
+fn sampler_of_bound(cx: &mut Ctx<'_, '_>, at: SamplerAt, compared: bool) -> Value {
     let index = match at {
         SamplerAt::Static(i, _) => cx.i32(i.into()),
         SamplerAt::Heap { k, offset, load } => {
@@ -602,9 +651,66 @@ fn sampler_of_bound(cx: &mut Ctx<'_, '_>, at: SamplerAt) -> Value {
             cx.sampler_index(k, slot)
         }
     };
+    if compared {
+        return cx.sampler_view(index, true);
+    }
     let plain = cx.i32(PLAIN_SAMPLERS.into());
     let index = cx.b.bin(BinOp::Add, index, plain);
-    cx.sampler_view(index)
+    cx.sampler_view(index, false)
+}
+
+/// A compared gather's four results: 0 where the S# in SGPRs from `ssamp` compares with NEVER, which the host makes as
+/// a sampler without a comparison that `TextureGatherCmp` can't take, else `compared`'s.
+fn never_or_compared(cx: &mut Ctx<'_, '_>, ssamp: u8, compared: impl FnOnce(&mut Ctx<'_, '_>) -> Vec<Value>) -> Vec<Value> {
+    let word0 = cx.get(Slot::from(ssamp));
+    let k = cx.i32(7 << 12);
+    let func = cx.b.bin(BinOp::And, word0, k);
+    let zero = cx.i32(0);
+    let never = cx.b.cmp(Pred::IEq, func, zero);
+    let (gather, skip, join) = (cx.b.new_block(), cx.b.current(), cx.b.new_block());
+    cx.b.cond_br(never, join, gather);
+    cx.b.at(gather);
+    let results = compared(cx);
+    let from = cx.b.current();
+    cx.b.br(join);
+    cx.b.at(join);
+    results.into_iter().map(|r| cx.b.phi(cx.t.i32, vec![(r, from), (zero, skip)])).collect()
+}
+
+/// `TextureGather` (`TextureGatherCmp` with `reference`) of a read view at the float coordinates `c` of a 2D image or
+/// 2D array: one channel of the four texels a bilinear sample at level 0 would read, in D3D's order (the console's), as
+/// four i32 values. A compared gather gives 1.0 where the S#'s comparison of `reference` with the texel passes.
+fn gathered(
+    cx: &mut Ctx<'_, '_>,
+    view: Value,
+    sampler: Value,
+    c: &[Value],
+    channel: u32,
+    reference: Option<Value>,
+    float: bool,
+) -> Vec<Value> {
+    let undef_f = cx.b.module.undef(cx.t.f32);
+    let (value_ty, suffix) = if float { (cx.t.f32, "f32") } else { (cx.t.i32, "i32") };
+    let ret = res_ret(cx, value_ty, suffix);
+    let coords: Vec<Value> = (0..4).map(|i| c.get(i).copied().unwrap_or(undef_f)).collect();
+    let zero = cx.i32(0);
+    let channel = cx.i32(channel.into());
+    let base = [&[cx.t.handle, cx.t.handle][..], &[cx.t.f32; 4], &[cx.t.i32; 3]].concat();
+    let args = [&[view, sampler][..], &coords, &[zero, zero, channel]].concat();
+    let r = match reference {
+        Some(reference) => {
+            let params = [&base[..], &[cx.t.f32]].concat();
+            let args = [&args[..], &[reference]].concat();
+            cx.op_call(&format!("dx.op.textureGatherCmp.{suffix}"), 74, ret, &params, RO, &args)
+        }
+        None => cx.op_call(&format!("dx.op.textureGather.{suffix}"), 73, ret, &base, RO, &args),
+    };
+    (0..4)
+        .map(|i| {
+            let v = cx.b.extract_value(r, i);
+            if float { cx.bitcast(v, cx.t.i32) } else { v }
+        })
+        .collect()
 }
 
 /// `SampleLevel` of a float read view at the float coordinates `c`, at `lod`, as four i32 channels.

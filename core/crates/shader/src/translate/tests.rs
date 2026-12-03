@@ -634,6 +634,65 @@ fn samples_translate_to_valid_dxil() {
     }
 }
 
+/// Gathers of one channel at level 0, plain and compared, of a 2D image and a 2D array, with D16 results and A16
+/// addresses, with a static S# and one from a sampler heap; a compared gather whose S# compares with NEVER gives 0.
+#[test]
+fn gathers_translate_to_valid_dxil() {
+    use crate::container::native::{RootParam, RootType};
+    let param = |root, user_data, slot| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot };
+    for wave in [Wave::W32, Wave::W64] {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        for (k, x) in [2 | 2 << 3 | 1 << 12, 0xFFF << 12, 0, 0].into_iter().enumerate() {
+            a.sop1("s_mov_b32", Operand::Sgpr(40 + k as u8), Operand::Literal(x));
+        }
+        a.sop1("s_mov_b32", Operand::Sgpr(3), Operand::Int(0));
+        a.smem("s_load_dwordx4", 48, 2, 0, Some(Operand::Sgpr(10)));
+        a.image("image_gather4_lz", 4, 0, 8, 40, 0x1, 1);
+        a.image("image_gather4_lz", 8, 0, 24, 48, 0x8, 5);
+        a.image("image_gather4_c_lz", 12, 0, 8, 40, 0x1, 1);
+        a.image("image_gather4_c_lz", 16, 0, 16, 48, 0x2, 5);
+        for (k, x) in [2 | 2 << 3, 0xFFF << 12, 0, 0].into_iter().enumerate() {
+            a.sop1("s_mov_b32", Operand::Sgpr(52 + k as u8), Operand::Literal(x));
+        }
+        a.image("image_gather4_c_lz", 24, 0, 8, 52, 0x1, 1);
+        let mut b = a.clone();
+        let m = crate::isa::Mimg {
+            dmask: 0x4,
+            dim: 1,
+            unorm: false,
+            glc: false,
+            dlc: false,
+            slc: false,
+            r128: false,
+            tfe: false,
+            lwe: false,
+            a16: true,
+            d16: true,
+            vaddr: vec![0],
+            nsa: false,
+            vdata: 20,
+            srsrc: 8,
+            ssamp: 40,
+        };
+        b.inst(crate::isa::Op::ImageGather4Lz, crate::isa::Fields::Mimg(m));
+        for (name, a) in [("gathers", a), ("gathers-d16-a16", b)] {
+            let mut p = cs(a.finish(), 8);
+            p.wave = wave;
+            p.layout = vec![
+                param(RootType::Table, 0, 0),
+                param(RootType::SamplerHeap, 2, 3),
+                param(RootType::Table, 4, 1),
+                param(RootType::ResourceHeap, 6, 2),
+            ];
+            let t = translate(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((t.samplers.len(), t.samples), (2, 0), "{name}");
+            assert!(!t.uav_loads, "{name}");
+            check(&format!("{name}-{wave:?}"), &t);
+        }
+    }
+}
+
 /// Samples whose T# a store may reach through another descriptor, filtered through the write view where it does: each
 /// address mode, point, bilinear and the two apart (magnifying and minifying), a constant border colour, of each dimension.
 #[test]
@@ -710,6 +769,25 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
         });
         assert_eq!(refused, format!("{name} with {why} {beside}"));
     }
+    let gather = |a: &mut crate::testing::Asm, name: &str, srsrc: u8, dmask: u8, dim: u8| {
+        for (k, x) in [0, 0xFFF << 12, 0, 0].into_iter().enumerate() {
+            a.sop1("s_mov_b32", Operand::Sgpr(48 + k as u8), Operand::Literal(x));
+        }
+        a.image(name, 8, 0, srsrc, 48, dmask, dim);
+    };
+    assert_eq!(
+        refusal(&|a| {
+            a.image("image_store", 4, 0, 8, 0, 0x1, 1);
+            gather(a, "image_gather4_lz", 16, 0x1, 1);
+        }),
+        "image_gather4_lz with a gather from an image the program may store to"
+    );
+    assert_eq!(refusal(&|a| gather(a, "image_gather4_lz", 8, 0x3, 1)), "image_gather4_lz with a gather of other than one channel");
+    assert_eq!(
+        refusal(&|a| gather(a, "image_gather4_c_lz", 8, 0x1, 2)),
+        "image_gather4_c_lz with a gather of other than a 2D image or 2D array"
+    );
+    assert_eq!(refusal(&|a| gather(a, "image_gather4_l", 8, 0x1, 1)), "image_gather4_l isn't translated yet");
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 32, 0, 0xF, 1)), "image_load with a T# not read from a table or a resource heap");
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 8, 0, 0xF, 3)), "image_load with a cube or multisampled image");
     assert_eq!(refusal(&|a| a.image("image_store", 4, 0, 8, 0, 0x7, 1)), "translated", "a store of fewer than four channels");
