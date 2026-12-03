@@ -341,7 +341,8 @@ fn small_float(cx: &mut Ctx<'_, '_>, u: Value, width: Value) -> Value {
 mod tests {
     use super::*;
 
-    /// [`ratio`]'s steps on the CPU, one for one.
+    /// [`ratio`]'s steps on the CPU, one for one: a mirror that must be kept in step with it. The emitted IR is checked
+    /// by the `norm-values` dispatch cases, which run every 8- and 16-bit value through it.
     fn ratio_bits(num: u32, den: u32) -> u32 {
         if num == 0 {
             return 0;
@@ -360,8 +361,8 @@ mod tests {
         shift.wrapping_add(110).wrapping_shl(23).wrapping_add(m.wrapping_sub(1 << 23))
     }
 
-    /// Every UNORM value of 2 to 16 bits and every SNORM magnitude: the integer conversion is IEEE division, rounded
-    /// to nearest even.
+    /// Every UNORM value of 2 to 16 bits and every SNORM magnitude: the method [`ratio`] emits (through its mirror) is
+    /// IEEE division, rounded to nearest even.
     #[test]
     fn the_integer_conversion_is_correctly_rounded_division() {
         for n in 2..=16u32 {

@@ -710,38 +710,28 @@ fn format_cases() -> Vec<Case> {
     out
 }
 
-/// Every 8-bit UNORM and SNORM value, and 1792 16-bit and 512 10-bit ones, through typed loads: the conversion must
-/// be exact (a host's float division isn't, on NVIDIA).
+/// Every 8- and 16-bit UNORM and SNORM value, and every even 10-bit one, through typed loads of 128 KiB of sequential
+/// 16-bit words, four channels a thread over 256 groups: the conversion must be exact (a host's float division isn't,
+/// on NVIDIA).
 fn norm_cases() -> Vec<Case> {
     use Operand::*;
     let (s, v) = (Sgpr, Vgpr);
     let identity = 4 | 5 << 3 | 6 << 6 | 7 << 9;
-    let mut r = generate::Rng::new(78);
-    let bytes: Vec<u8> = (0..4096u32).map(|i| if i < 256 { i as u8 } else { r.word() as u8 }).collect();
+    let bytes: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
     let mut a = Asm::new();
-    a.v("v_lshlrev_b32", 1, &[Int(2), v(0)]);
-    a.v("v_lshlrev_b32", 2, &[Int(3), v(0)]);
+    a.v("v_mov_b32", 3, &[s(2)]);
+    a.v("v_lshlrev_b32", 3, &[Int(6), v(3)]);
+    a.v("v_add_nc_u32", 3, &[v(3), v(0)]);
+    a.v("v_lshlrev_b32", 1, &[Int(2), v(3)]);
+    a.v("v_lshlrev_b32", 2, &[Int(3), v(3)]);
     let mut next = 8u8;
-    // 8_8_8_8 UNORM and SNORM over bytes 0-255; 16_16_16_16 over 256-3839; 10_10_10_2 over 3840-4095.
-    let loads: [(u32, u8, u16); 11] = [
-        (56, 1, 0),
-        (57, 1, 0),
-        (65, 2, 256),
-        (65, 2, 768),
-        (65, 2, 1280),
-        (65, 2, 1792),
-        (66, 2, 2304),
-        (66, 2, 2816),
-        (66, 2, 3328),
-        (50, 1, 3840),
-        (51, 1, 3840),
-    ];
-    for (format, vaddr, offset) in loads {
+    // 8_8_8_8 and 10_10_10_2 over the first 64 KiB, 16_16_16_16 over all of it; UNORM, then SNORM.
+    for (format, vaddr) in [(56, 1), (57, 1), (50, 1), (51, 1), (65, 2), (66, 2)] {
         a.sop1("s_mov_b32", s(8), s(0));
         a.sop1("s_mov_b32", s(9), s(1));
-        a.sop1("s_mov_b32", s(10), Literal(4096));
+        a.sop1("s_mov_b32", s(10), Literal(bytes.len() as u32));
         a.sop1("s_mov_b32", s(11), Literal(format << 12 | identity | 3 << 28));
-        a.buffer("buffer_load_format_xyzw", next, vaddr, 8, Null, offset, false, true);
+        a.buffer("buffer_load_format_xyzw", next, vaddr, 8, Null, 0, false, true);
         next += 4;
     }
     let code = a.finish();
@@ -754,7 +744,7 @@ fn norm_cases() -> Vec<Case> {
             code: code.clone(),
             wave,
             threads: 64,
-            groups: 1,
+            groups: 256,
             user_data: vec![RANGE_PAGE as u32, (RANGE_PAGE >> 32) as u32],
             floats: vec![false; dump.len()],
             dump: dump.clone(),
