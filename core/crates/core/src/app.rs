@@ -104,6 +104,19 @@ fn main_loop(
             Err(e) => eprintln!("xsemu-core: settings file {}: {e}", path.display()),
         }
     }
+    let input_script = match &opts.input_script {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|e| {
+                windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, format!("input script {}: {e}", path.display()))
+            })?;
+            let script = xsemu_input::script::parse(&text).map_err(|e| {
+                windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, format!("input script {}: {e}", path.display()))
+            })?;
+            xsemu_input::scripted::install(&script);
+            Some((script, path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())))
+        }
+        None => None,
+    };
     let profile = store.get(store.key::<u32>("console.profile").map_err(invalid)?);
     xsemu_memory::profile::set(xsemu_memory::profile::Profile::from_choice(profile));
     let keys = Keys {
@@ -224,6 +237,15 @@ fn main_loop(
         grab::serve_crashes();
     }
     let started = Instant::now();
+    if let Some((script, name)) = input_script {
+        if matches!(work, Work::Title(_)) {
+            let hooks = xsemu_input::scripted::Hooks { counts: title_counts, on_input: count_scripted_input };
+            xsemu_input::scripted::play(script, name, started, hooks)
+                .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, format!("input script: {e}")))?;
+        } else {
+            eprintln!("xsemu-core: input script {name}: no title to play it to");
+        }
+    }
 
     let mut state = State::Booting;
     let mut last_stats = Instant::now();
@@ -336,6 +358,9 @@ fn main_loop(
             }
             (None, Work::Title(_)) => None,
         };
+        if shown.is_some() {
+            SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let frame = presenter.begin_frame()?;
         match (&mut screen, &work) {
             (Some(s), _) => s.draw(&presenter, &frame)?,
@@ -453,6 +478,18 @@ fn take(grab: &Grab, presenter: &Presenter, name: &str) -> bool {
         Err(e) => eprintln!("xsemu-core: grab {name}: {e}"),
     }
     written.is_ok()
+}
+
+/// The title's frames the window has shown.
+static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What an input script's `frame` and `present` wait on: the title's frames shown, and its presents.
+fn title_counts() -> (u64, u64) {
+    (SHOWN.load(std::sync::atomic::Ordering::Relaxed), xsemu_gpu::xs::presents())
+}
+
+fn count_scripted_input() {
+    xsemu_gpu::xs::activity::add(xsemu_gpu::xs::activity::Count::ScriptedInput, 1);
 }
 
 /// Sleeps until `interval` after `start`, spinning the last millisecond for accuracy.

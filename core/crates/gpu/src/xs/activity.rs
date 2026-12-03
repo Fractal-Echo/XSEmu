@@ -41,9 +41,11 @@ pub enum Count {
     FillTakeUs,
     FillUntileUs,
     FillUs,
+    /// Presses and releases a `--input-script` gave the title.
+    ScriptedInput,
 }
 
-const COUNTS: usize = Count::FillUs as usize + 1;
+const COUNTS: usize = Count::ScriptedInput as usize + 1;
 /// The counters kept in microseconds and logged in milliseconds.
 const MICROS: [Count; 3] = [Count::FillTakeUs, Count::FillUntileUs, Count::FillUs];
 const NAMES: [&str; COUNTS] = [
@@ -66,6 +68,7 @@ const NAMES: [&str; COUNTS] = [
     "ms taking written pages",
     "ms untiling",
     "ms filling",
+    "scripted inputs",
 ];
 /// How often the counters are logged.
 pub const PERIOD: Duration = Duration::from_secs(10);

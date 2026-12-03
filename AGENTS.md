@@ -76,7 +76,7 @@ changed in F3 becomes the game's Console choice (`LaunchConfig::prepareCoreSetti
 | [`core/crates/loader/`](core/crates/loader/AGENTS.md) | Title loading: the package, PE images, relocations, imports, TLS, exports and the import census. |
 | [`core/crates/kernel/`](core/crates/kernel/AGENTS.md) | The console OS surface: where each import is answered, starting the images and their TLS, and the Core's own Windows functions. |
 | [`core/crates/shader/`](core/crates/shader/AGENTS.md) | Console shaders to DXIL: containers, the GFX10 instruction set, the IR, DXIL out, the translator and the census. |
-| [`core/crates/input/`](core/crates/input/AGENTS.md) | GameInput: the PC's behind the console's interface, or the Core's own with no devices. |
+| [`core/crates/input/`](core/crates/input/AGENTS.md) | GameInput: the PC's behind the console's interface, or the Core's own with no devices; scripted input (`--input-script`): a gamepad and keyboard of the Core's own, pressed by a script on the run's clock. |
 | [`core/crates/audio/`](core/crates/audio/AGENTS.md) | Audio (Phase 7): the console's audio hardware in software: the APU heap, SHAPE's contexts, the audio coprocessor, XMA2 decoding, `xapu` (Opus and rate conversion) and `chad` (the DSP's convolution). |
 | [`core/crates/storage/`](core/crates/storage/AGENTS.md) | The console's DirectStorage (`xcrdapi`): the Core's own, reading title files and memory on its own I/O threads. |
 
@@ -103,7 +103,7 @@ cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D war
 On Windows: `cargo build --release -p xsemu-core` gives `core\target\release\xsemu-core.exe`.
 `xsemu-core harness --overlay` opens it in a window of its own; to see it inside the launcher, start
 the launcher with `XSEMU_EMULATOR` set to that exe and play a game with the "XSEmu Core" runner.
-`run` runs the game's own code until it calls a function the Core lacks, which stops it with that
+`run --input-script <file>` presses the Core's own gamepad (and keyboard) as the file says, one step a line (`5s pad A`, `+2s pad dpad_down hold 0.5`, `present 900 pad menu`), beside `--grab-at` so a run can press through menus and grab each screen; the format is in [core/crates/input/AGENTS.md](core/crates/input/AGENTS.md). Never input through the OS. `run` runs the game's own code until it calls a function the Core lacks, which stops it with that
 function's name; a folder with no `MicrosoftGame.config` runs the harness instead. With
 `harness.title = true` in the settings file, the harness runs its synthetic title instead and the window shows that title's frames at its own frame rate.
 
