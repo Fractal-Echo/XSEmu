@@ -295,8 +295,9 @@ fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits) -> Snapshot {
     }
     owners.sort_by_key(|r| std::cmp::Reverse(r.bytes));
     let process = ProcessMemory { sections: crate::ledger::section_bytes(), ..raw.process };
-    let unattributed_ram = process.committed() as i64 - LEDGER.total(Domain::Ram);
-    let unattributed_vram = gpu_memory.map_or(0, |m| m.local_usage as i64 - LEDGER.total(Domain::Vram));
+    let named = |domain| owners.iter().filter(|r| r.domain == domain).map(|r| r.bytes).sum::<i64>();
+    let unattributed_ram = process.committed() as i64 - named(Domain::Ram);
+    let unattributed_vram = gpu_memory.map_or(0, |m| m.local_usage as i64 - named(Domain::Vram));
 
     let pipeline_waits = waits.last_second(started);
     let verdict = verdict::judge(&verdict::Inputs {
@@ -352,7 +353,8 @@ mod tests {
             assert!(s.process.private_bytes > 0);
             assert!(s.system.total > 0);
             assert!(s.threads.iter().any(|t| t.name == "test/sampler" && t.role == Role::Io));
-            assert_eq!(s.unattributed_ram, s.process.committed() as i64 - LEDGER.total(Domain::Ram));
+            let named: i64 = s.owners.iter().filter(|r| r.domain == Domain::Ram).map(|r| r.bytes).sum();
+            assert_eq!(s.unattributed_ram, s.process.committed() as i64 - named);
         }
         assert!(s.sample_ms >= 0.0);
     }
