@@ -4,8 +4,8 @@
 //! that follows a write to its pages (`xsemu_memory::watch`), its bytes are untiled on the CPU into
 //! an upload buffer and copied into the host texture on the Core's own queue, which every queue's
 //! submits wait for until it's done. The copy starts from the state the title's submitted
-//! transitions left each subresource in ([`Tracked`]) and puts it back. Render targets, depth and
-//! UAV textures are GPU-only: their pages are never read.
+//! transitions left each subresource in ([`Tracked`]) and puts it back. A volume's subresources are its mips, each
+//! untiled slice by slice. Render targets, depth and UAV textures are GPU-only: their pages are never read.
 
 use std::collections::BTreeSet;
 use std::ffi::c_void;
@@ -58,6 +58,11 @@ impl Tracked {
     /// with `subresources` subresources; its pages are watched for writes until it's dropped.
     pub fn new(desc: &D3D12_RESOURCE_DESC, address: u64, subresources: u32, state: D3D12_RESOURCE_STATES) -> Option<Tracked> {
         if !filled(desc) {
+            if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && desc.Flags.0 as u32 & GPU_ONLY == 0 {
+                failures::failed(E_NOTIMPL, SITE, || {
+                    format!("texture at {address:#x}: {} samples, which the host can't copy texels into", desc.SampleDesc.Count)
+                });
+            }
             return None;
         }
         let _scope = owner_scope(Owner::TitleGraphics);
@@ -310,7 +315,13 @@ fn plan(
     let surface = match states::texture_surface(console_desc(&r.desc)) {
         Ok(s) if untile::supported(&s) => s,
         Ok(_) => {
-            failures::failed(E_NOTIMPL, SITE, || format!("texture at {:#x}: volumes, depth and multisampled", r.address));
+            let d = &r.desc;
+            failures::failed(E_NOTIMPL, SITE, || {
+                format!(
+                    "texture at {:#x} (dimension {}, format {}, {} samples, flags {:#x}): untiling depth and multisampled textures",
+                    r.address, d.Dimension.0, d.Format.0, d.SampleDesc.Count, d.Flags.0
+                )
+            });
             return None;
         }
         Err(hr) => {
@@ -325,13 +336,14 @@ fn plan(
     // SAFETY: a valid resource.
     let desc = unsafe { r.host.GetDesc() };
     let mips = u32::from(desc.MipLevels);
-    let count = mips * u32::from(desc.DepthOrArraySize);
+    let volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let count = if volume { mips } else { mips * u32::from(desc.DepthOrArraySize) };
     let mut end = base;
     let mut each = Vec::new();
     for i in 0..count {
         let (mip, slice) = (i % mips, i / mips);
         if let Some(pages) = pages
-            && let Some(span) = span(&surface, slice, mip)
+            && let Some(span) = if volume { Some(0..surface.size()) } else { span(&surface, slice, mip) }
             && !pages.iter().any(|&p| p < r.address + span.end && p + PAGE > r.address + span.start)
         {
             continue;
@@ -341,7 +353,15 @@ fn plan(
         // SAFETY: one entry each.
         unsafe { device.GetCopyableFootprints(&desc, i, 1, end, Some(&mut f), Some(&mut rows), Some(&mut row_bytes), Some(&mut bytes)) };
         end = (f.Offset + bytes).next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
-        let to = Rows { mip, slice, offset: f.Offset as usize, pitch: f.Footprint.RowPitch as usize, rows, row_bytes: row_bytes as usize };
+        let to = Rows {
+            mip,
+            slice,
+            offset: f.Offset as usize,
+            pitch: f.Footprint.RowPitch as usize,
+            rows,
+            row_bytes: row_bytes as usize,
+            depth: f.Footprint.Depth,
+        };
         each.push((i, f, to));
     }
     Some((surface, each, end))
