@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -119,6 +120,22 @@ QRegularExpression assetShape(const QString& pinned, const QString& pinnedTag, c
 // The asset of a release that stands in for the pinned one: the same name, else the pinned name with
 // its version replaced by the new tag, else the one name of the pinned name's shape (assetShape), else
 // the one asset with the pinned asset's kind of file.
+// The download address an answer names: https, or this machine (a file, or plain http to it: the
+// tests' servers). Anything else leaves the release without an asset, so no update is offered from it.
+QString downloadable(const QJsonValue& value)
+{
+    const QString text = value.toString();
+    const QUrl url(text);
+    if (url.isValid() && url.isLocalFile())
+        return text;
+    if (!url.isValid() || url.host().isEmpty())
+        return {};
+    if (url.scheme() == QLatin1String("https"))
+        return text;
+    const bool local = url.host() == QLatin1String("localhost") || QHostAddress(url.host()).isLoopback();
+    return url.scheme() == QLatin1String("http") && local ? text : QString();
+}
+
 QJsonObject pickAsset(const QJsonArray& assets, const RunnerSpec& spec, const QString& tag)
 {
     QList<QJsonObject> usable;
@@ -187,7 +204,7 @@ QString readRelease(const QByteArray& body, const RunnerSpec& spec, RunnerUpdate
     if (asset.isEmpty())
         return {}; // a release nothing here can take: version() stays empty and no update is offered
     entry->assetName = asset.value(QLatin1String("name")).toString();
-    entry->assetUrl = asset.value(QLatin1String("browser_download_url")).toString();
+    entry->assetUrl = downloadable(asset.value(QLatin1String("browser_download_url")));
     // Assets uploaded before GitHub published digests have none, and Gitea and Forgejo publish none:
     // the update is then unverified.
     entry->sha256 = hexDigest(asset.value(QLatin1String("digest")));
@@ -290,7 +307,7 @@ QList<RunnerUpdate::Entry> readReleaseList(const QByteArray& body, const RunnerS
         entry.prerelease = release.value(QLatin1String("prerelease")).toBool();
         entry.publishedAt = QDateTime::fromString(release.value(QLatin1String("published_at")).toString(), Qt::ISODate);
         entry.assetName = asset.value(QLatin1String("name")).toString();
-        entry.assetUrl = asset.value(QLatin1String("browser_download_url")).toString();
+        entry.assetUrl = downloadable(asset.value(QLatin1String("browser_download_url")));
         entry.sha256 = hexDigest(asset.value(QLatin1String("digest")));
         if (!entry.version().isEmpty())
             out << entry;
@@ -500,6 +517,10 @@ void RunnerUpdate::ask(const Pending& pending)
 
 bool RunnerUpdate::askNext(Pending pending)
 {
+    // A copy lags its source, so its newest commit may be older than the pin: commits are only taken
+    // from the runner's own home.
+    if (pending.spec.install != RunnerSpec::Install::ReleaseAsset)
+        return false;
     const QList<RunnerSpec> homes = pending.spec.homes();
     while (++pending.home < homes.size()) {
         if (!repoPath(homes.at(pending.home)).isEmpty()) {
@@ -525,8 +546,11 @@ void RunnerUpdate::answer(QNetworkReply* reply, Pending pending)
     else if (status != 404)
         why = refusal(at, status, reply->errorString());
     if (answered && why.isEmpty()) {
-        if (pending.home > 0)
+        if (pending.home > 0) {
+            // A mirror's digest is the mirror's word, not the project's: what it offers is unverified.
             entry.from = at.sourceLabel();
+            entry.sha256.clear();
+        }
         if (entry.version().isEmpty())
             m_entries.remove(pending.id);
         else
@@ -645,13 +669,18 @@ void RunnerUpdate::answerList(QNetworkReply* reply, const QString& id, ListKind 
 
 void RunnerUpdate::finishList(const QString& id)
 {
-    if (ListFetch& asking = m_fetches[id]; asking.failed) {
-        // the next home with a repository on a forge is asked for the whole list again
+    ListFetch& asking = m_fetches[id];
+    const bool empty = !asking.failed && asking.spec.install == RunnerSpec::Install::ReleaseAsset && asking.releases.isEmpty();
+    asking.answeredEmpty = asking.answeredEmpty || empty;
+    if (asking.failed || empty) {
+        // the next home with a repository on a forge is asked for the whole list again, and so is it
+        // when this one has no releases (a new home before its first release, as the update check's 404)
         if (asking.firstError.isEmpty())
             asking.firstError = asking.error;
         const QList<RunnerSpec> homes = asking.spec.homes();
-        while (++asking.home < homes.size()) {
-            if (!repoPath(homes.at(asking.home)).isEmpty()) {
+        for (int next = asking.home + 1; next < homes.size(); ++next) {
+            if (!repoPath(homes.at(next)).isEmpty()) {
+                asking.home = next;
                 askLists(id);
                 emit versionsChanged(id);
                 return;
@@ -659,6 +688,10 @@ void RunnerUpdate::finishList(const QString& id)
         }
     }
     ListFetch fetch = m_fetches.take(id);
+    if (fetch.failed && fetch.answeredEmpty) {
+        fetch.failed = false;
+        fetch.releases.clear();
+    }
     if (fetch.failed) {
         const QString why = fetch.firstError.isEmpty() ? fetch.error : fetch.firstError;
         m_versionsError.insert(id, why.isEmpty() ? QStringLiteral("the list could not be fetched") : why);
@@ -668,8 +701,10 @@ void RunnerUpdate::finishList(const QString& id)
     if (fetch.home > 0) {
         const QString from = fetch.spec.homes().at(fetch.home).sourceLabel();
         for (QList<Entry>* list : {&fetch.releases, &fetch.tags, &fetch.commits}) {
-            for (Entry& entry : *list)
+            for (Entry& entry : *list) {
                 entry.from = from;
+                entry.sha256.clear();
+            }
         }
     }
     QList<Entry> list;

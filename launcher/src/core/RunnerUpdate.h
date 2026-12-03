@@ -115,6 +115,7 @@ private:
         RunnerSpec spec;
         int home = 0; // which of spec.homes() is asked; the lists of one answer come from one home
         QString firstError;
+        bool answeredEmpty = false; // a home listed no releases, so a later failure is not the answer
         int outstanding = 0;
         bool failed = false;
         QString error;

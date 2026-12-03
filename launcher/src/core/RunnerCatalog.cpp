@@ -759,7 +759,7 @@ QString RunnerCatalog::cachePath() { return QDir(Paths::launcherDataDir()).fileP
 QList<QUrl> RunnerCatalog::defaultUrls()
 {
     return {QUrl(QStringLiteral("https://raw.githubusercontent.com/zortos293/XSEmu/main/runners/catalog.json")),
-            QUrl(QStringLiteral("https://git.gtahub.st/github/zortos293--XSEmu/raw/branch/main/runners/catalog.json"))};
+            QUrl(QStringLiteral("https://api.github.com/repos/zortos293/XSEmu/contents/runners/catalog.json?ref=main"))};
 }
 
 QString RunnerCatalog::urlProblem(const QUrl& url)
@@ -862,6 +862,9 @@ bool RunnerCatalogFetch::tryNext()
     }
     QNetworkRequest request(url);
     request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("XSEmuLauncher/%1").arg(QStringLiteral(XSEMU_VERSION)));
+    // GitHub's API sends the file itself, not its description, when asked for raw
+    if (url.host() == QLatin1String("api.github.com"))
+        request.setRawHeader("Accept", "application/vnd.github.raw");
     // every hop is held to the same rule as the address itself
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::UserVerifiedRedirectPolicy);
     request.setTransferTimeout(kTimeoutMs);

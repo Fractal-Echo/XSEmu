@@ -520,20 +520,19 @@
       "name": "Darner",
       "comments": [
         "Darner: VIctory-NVIDIA under its new name, from the same author, since the GitHub repository went under a DMCA block (HTTP 451, 2026-12-01). The same program renamed: darner.exe, DARNER_* switches (VICTORY_* ones still read), its home in DARNER_HOME.",
-        "Codeberg's TrustNo1-Coder/Darner and the CodeFloe home after it are gone (HTTP 404). Its author's repository is now git.gtahub.st/TrustNo1/Darner (its README, 2026-12-03), which has no releases yet: the pinned release and the update check come from the mirrors below until it does. Gitea publishes no digest and these releases carry no checksum file, so an update the check finds there is marked Unverified and pin_runners.py names it but leaves the pin to a person.",
+        "Codeberg's TrustNo1-Coder/Darner and the CodeFloe home after it are gone (HTTP 404). Its author's repository is now git.gtahub.st/TrustNo1/Darner (its README, 2026-12-03), which has no releases yet: the pinned release comes from the mirrors below until it does. An update a mirror lists is marked Unverified, and pin_runners.py leaves a pin a mirror answered for to a person.",
         "`--set` wins over what its F1 menu saved: MFG Unlocker (someone else's DLL, which it would download and load into the game) stays off, and so does the switch that forces it on RTX 40",
         "DARNER_HOME keeps everything it writes in its own runner folder. Without it, its first start moves %LOCALAPPDATA%\\victory (where other VIctory builds keep their files) to %LOCALAPPDATA%\\darner.",
         "it reads a VICTORY_X it was started with as DARNER_X, so the old names are kept out too",
         "its F1 menu's Display, Lighting and Controls rows (crates/darner-gpu/src/host/menu.rs, ITEMS), with its defaults; at a switch's default nothing is passed, so what the F1 menu saved applies",
         "preload: every shader of the title translated, then every pipeline earlier runs created, then what loading needs stored in the pipeline library; stopped, the next one goes on from there",
         "VIctory-NVIDIA's F1 choices (resolution, DLSS, frame generation, controls...) under their new names",
-        "mirrors, tried in this order when the author's repository fails: the git.gtahub.st copies of its CodeFloe and Codeberg homes (both gone, HTTP 404), the second of which serves darner.exe of the pin with the same SHA-256, then tyr0nsur/Darner, an unofficial GitHub copy synced hourly whose release of the pin hashes the same (checked 2026-12-03)"
+        "mirrors, tried in this order when the author's repository fails: the git.gtahub.st copy of its Codeberg home (gone, HTTP 404), which serves darner.exe of the pin with the same SHA-256, then tyr0nsur/Darner, an unofficial GitHub copy synced hourly whose release of the pin hashes the same (checked 2026-12-03). The git.gtahub.st copy of its CodeFloe home is not listed: its release of the pin has no darner.exe."
       ],
       "author": "TrustNo1-Coder",
       "forge": "https://git.gtahub.st",
       "repo": "TrustNo1/Darner",
       "mirrors": [
-        {"forge": "https://git.gtahub.st", "repo": "github/codefloe.com--TrustNo1--Darner"},
         {"forge": "https://git.gtahub.st", "repo": "github/codeberg.org--TrustNo1-Coder--Darner"},
         {"repo": "tyr0nsur/Darner"}
       ],

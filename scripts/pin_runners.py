@@ -620,8 +620,9 @@ def change_is_pins(old_text: str, new_text: str) -> bool:
 def latest_release(pin: Pin, github_api: str, token: str | None) -> dict | None:
     """The newest release of the pin's repository, from its own forge or else the first of its mirrors
     that answers with one (pin.via names that mirror). A Gitea or Forgejo forge is asked at its own API
-    and never sees the GitHub token. When no home answers, the first error one raised is raised (so a
-    refusal reads as before), else None."""
+    and never sees the GitHub token. A credential problem at the runner's own GitHub home is raised at
+    once. When no home answers, the first error one raised is raised (so a refusal reads as before),
+    else None."""
     pin.via = ""
     first_error: Exception | None = None
     for index, (forge, repo) in enumerate(pin.homes()):
@@ -631,6 +632,8 @@ def latest_release(pin: Pin, github_api: str, token: str | None) -> dict | None:
             else:
                 release = fetch_latest(repo, github_api, token)
         except (OSError, ValueError) as error:  # HTTPError and URLError are OSErrors; a body that is not JSON
+            if index == 0 and _is_credential_problem(error):
+                raise  # a bad token or a spent rate limit is this job's problem, not the forge's: go red
             first_error = first_error or error
             continue
         if release is not None:
@@ -639,6 +642,16 @@ def latest_release(pin: Pin, github_api: str, token: str | None) -> dict | None:
     if first_error is not None:
         raise first_error
     return None
+
+
+def _is_credential_problem(error: Exception) -> bool:
+    """A 401, a 429, or a 403 that says the rate limit is spent. Any other 403 (a repository GitHub has
+    disabled) is the forge refusing that runner, which the mirrors may answer."""
+    if not isinstance(error, urllib.error.HTTPError):
+        return False
+    if error.code in (401, 429):
+        return True
+    return error.code == 403 and error.headers is not None and error.headers.get("X-RateLimit-Remaining") == "0"
 
 
 def fetch_latest(repo: str, api: str, token: str | None, accept: str = "application/vnd.github+json") -> dict | None:

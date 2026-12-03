@@ -38,7 +38,7 @@ struct CatalogState {
     QDateTime at;        // when the cache or the fetch was written; invalid for the built-in copy
     QStringList skipped; // entries of that document left out, with why
     QString problem;     // a saved copy that could not be used at start, and why; empty: none
-    QString from;        // the mirror's host a fetched list came from when the first address failed; empty: the first
+    QString from;        // the host a fetched list came from when the first address failed; empty: the first
 };
 }
 

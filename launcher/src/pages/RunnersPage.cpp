@@ -661,7 +661,7 @@ RunnersPage::RunnersPage(Services& services, QWidget* parent)
         else if (state.from.isEmpty())
             line = QStringLiteral("Runner list fetched %1").arg(Format::ago(state.at.toLocalTime()).toLower());
         else
-            line = QStringLiteral("Runner list fetched %1 from the %2 mirror").arg(Format::ago(state.at.toLocalTime()).toLower(), state.from);
+            line = QStringLiteral("Runner list fetched %1 from %2").arg(Format::ago(state.at.toLocalTime()).toLower(), state.from);
         if (!fetch.fetching() && !fetch.error().isEmpty() && !fetch.rejected())
             line += QStringLiteral(" \u00B7 couldn't refresh");
         catalogLine->setText(line);

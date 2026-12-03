@@ -138,12 +138,13 @@ How the launcher gets it (`src/core/RunnerCatalog.cpp`):
 - At start (while Settings → Updates checks automatically) and on **Refresh list** on the Runners
   page, it fetches the file from
   `https://raw.githubusercontent.com/zortos293/XSEmu/main/runners/catalog.json`, and when that
-  fails (a network error, a timeout, any HTTP error, a document it will not use) from this
-  repository's copy on git.gtahub.st,
-  `https://git.gtahub.st/github/zortos293--XSEmu/raw/branch/main/runners/catalog.json`, which is kept
-  in sync with `main`. A usable answer becomes the list at once and is saved as
-  `<launcher data>\runner-catalog.json`; the Runners page says when the list came from the mirror.
-  When both fail, the saved or built-in copy below stays in use.
+  fails (a network error, a timeout, any HTTP error, a document it will not use) through GitHub's
+  API, `https://api.github.com/repos/zortos293/XSEmu/contents/runners/catalog.json?ref=main`, which
+  answers from another host. A usable answer becomes the list at once and is saved as
+  `<launcher data>\runner-catalog.json`; the Runners page says when the list came from the second
+  address. When both fail, the saved or built-in copy below stays in use. The list has no mirror
+  outside GitHub on purpose: it holds every pin, so a copy someone else runs could name any download
+  with its own SHA-256.
 - A start reads that saved copy, unless it was saved under another launcher's built-in list (the
   launcher was updated since; `runner-catalog.json.builtin` records which). Without one, or when it
   cannot be read, it uses the copy built into the launcher: the same file, embedded at build time
@@ -167,9 +168,11 @@ which mirrors the public projects in this field. Each is a `forge` (absent: GitH
 own forge fails (a network error, a timeout, any HTTP error such as 404, 451 or a 5xx), the launcher
 tries each mirror in turn for the release download, the source clone (after `remotes`), the update
 check and the version list. A download from a mirror is held to the same `assetSha256` and `fileSha256`,
-and a clone to the same `commit` and `tree`, so a mirror can never serve other bytes. The install
-record (`runner.json`, `source`) names who served the copy, and a card whose copy came from a mirror
-says which one. List a mirror only after checking that it serves the pin; launchers from before this
+and a clone to the same `commit` and `tree`, so a mirror can never serve other bytes for a pin. A
+mirror never sets a pin: an update or version a mirror lists is offered as unverified, whatever digest
+it publishes, and is downloaded only from that mirror; commit updates come only from the runner's own
+home, since a copy may lag behind the pin. The install record (`runner.json`, `source`) names who
+served the copy, and a card whose copy came from a mirror says which one. List a mirror only after checking that it serves the pin; launchers from before this
 field ignore it.
 
 **Adding or changing a runner** is a pull request against `runners/catalog.json` on `main`. Never remove or rename an id: a launcher that drops a runner from its list loses the card that uninstalls it. Retire a runner with `replacedBy` instead. Once it

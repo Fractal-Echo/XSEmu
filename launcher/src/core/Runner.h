@@ -236,8 +236,8 @@ struct RunnerSpec {
     // mirror with that mirror's forge, repo and assetUrl in place (and no mirrors of its own).
     QList<RunnerSpec> homes() const;
     QStringList downloadUrls() const; // downloadUrl() of each home, without repeats
-    // Who served this URL, for people: the sourceLabel() of the home whose repository it is under, else
-    // its host and path (a git remote less its .git).
+    // Who served this URL, for people: the sourceLabel() of the mirror it came from, else the runner's
+    // own sourceLabel() (its repository, its assetUrl and its remotes).
     QString labelFor(const QString& url) const;
     QString dataDir() const;     // runners\<id>: install record, app\, and the runner's own data
     QString installDir() const;  // runners\<id>\app (release) or runners\<id>\bin (built)

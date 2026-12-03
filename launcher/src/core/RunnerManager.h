@@ -113,8 +113,8 @@ public:
     bool checkForUpdates();
     RunnerUpdate& updates() const; // the cached results, the last check time, and the quiet failure
 
-    // Fetch the runner list (AppSettings::runnerCatalogUrls: runners/catalog.json on main, else its
-    // mirror, unless the settings name another address). A usable answer becomes the list (RunnerCatalog.h) and emits catalogChanged
+    // Fetch the runner list (AppSettings::runnerCatalogUrls: runners/catalog.json on main, raw, else
+    // through GitHub's API, unless the settings name another address). A usable answer becomes the list (RunnerCatalog.h) and emits catalogChanged
     // for each runner it may have changed; catalogStatusChanged follows every start and end. With
     // thenCheckUpdates the installed runners' repositories are asked next (checkForUpdates), against the
     // list just fetched, whether or not the fetch worked. False when a fetch is running or the address

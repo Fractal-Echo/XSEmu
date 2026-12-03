@@ -1159,7 +1159,6 @@ void TestRunners::darnerReplacesVictoryNvidia()
     QCOMPARE(dn->executable, QStringLiteral("darner.exe"));
     QCOMPARE(dn->assetName, dn->executable);
     QCOMPARE(dn->downloadUrls(), (QStringList{QStringLiteral("https://git.gtahub.st/TrustNo1/Darner/releases/download/v2026.12.01.02/darner.exe"),
-                                              QStringLiteral("https://git.gtahub.st/github/codefloe.com--TrustNo1--Darner/releases/download/v2026.12.01.02/darner.exe"),
                                               QStringLiteral("https://git.gtahub.st/github/codeberg.org--TrustNo1-Coder--Darner/releases/download/v2026.12.01.02/darner.exe"),
                                               QStringLiteral("https://github.com/tyr0nsur/Darner/releases/download/v2026.12.01.02/darner.exe")}));
     QCOMPARE(dn->sourceLabel(), QStringLiteral("git.gtahub.st/TrustNo1/Darner"));

@@ -4,6 +4,7 @@ any other."""
 
 import contextlib
 import copy
+import email.message
 import hashlib
 import io
 import json
@@ -514,6 +515,13 @@ WITH_MIRRORS = catalog(dict(SB, mirrors=[{"forge": "https://git.example.org", "r
 SHAPED_SUM = "https://example.invalid/VIctory-SandBar-0.4.0-1a2b3c4d.sha256"
 
 
+def _headers(values: dict) -> email.message.Message:
+    message = email.message.Message()
+    for key, value in values.items():
+        message[key] = value
+    return message
+
+
 class Mirrors(unittest.TestCase):
     """A runner's mirrors (its `mirrors`): asked in order when its own forge fails, under the same rules,
     and named in the report when one answered."""
@@ -530,14 +538,14 @@ class Mirrors(unittest.TestCase):
                 "assets": [{"name": "VIctory-SandBar-0.4.0-1a2b3c4d.zip", "browser_download_url": base + "VIctory-SandBar-0.4.0-1a2b3c4d.zip"},
                            {"name": "VIctory-SandBar-0.4.0-1a2b3c4d.sha256", "browser_download_url": base + "VIctory-SandBar-0.4.0-1a2b3c4d.sha256"}]}
 
-    def run_main(self, answers: dict, refuse: dict | None = None) -> tuple[str, dict, list[str], list[dict]]:
+    def run_main(self, answers: dict, refuse: dict | None = None, headers: dict | None = None) -> tuple[str, dict, list[str], list[dict]]:
         server = Server(answers)
         asked: list[str] = []
 
         def answer(request, timeout=None):
             asked.append(request.full_url)
             if request.full_url in (refuse or {}):
-                raise pin_runners.urllib.error.HTTPError(request.full_url, refuse[request.full_url], "No", {}, None)
+                raise pin_runners.urllib.error.HTTPError(request.full_url, refuse[request.full_url], "No", email.message.Message() if headers is None else _headers(headers), None)
             return server(request, timeout)
 
         with tempfile.TemporaryDirectory() as d:
@@ -592,6 +600,12 @@ class Mirrors(unittest.TestCase):
         self.assertEqual(entry(written, "sandbar")["releaseTag"], "v0.3.0")
         out, _, _, _ = self.run_main({})
         self.assertIn("skip sandbar: GitHub did not answer with a release, and neither did its mirrors", out)
+
+    def test_a_bad_token_or_a_spent_rate_limit_ends_the_run_though_a_mirror_would_answer(self):
+        answers = {self.GITEA: self.gitea_release(), self.GITEA_SUM: "ef" * 32 + "\n"}
+        for status, headers in ((401, {}), (429, {}), (403, {"X-RateLimit-Remaining": "0"})):
+            with self.assertRaises(pin_runners.urllib.error.HTTPError, msg=status):
+                self.run_main(answers, refuse={self.PRIMARY: status}, headers=headers)
 
     def test_a_rate_limit_no_mirror_answers_past_still_ends_the_run(self):
         with self.assertRaises(pin_runners.urllib.error.HTTPError):

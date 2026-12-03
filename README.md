@@ -18,7 +18,7 @@ runner plays each game. The launcher installs community runners on request, each
 release or commit and checked against its SHA-256, shows which ones offer a shader pre-cache, moves
 saves between them, and updates itself. When a runner's GitHub or Codeberg home is down, blocked or
 gone, the launcher fetches it from that project's mirror on [gtahub.st](https://gtahub.st) instead,
-held to the same SHA-256 or commit; the runner list itself has a mirror there too.
+held to the same SHA-256 or commit.
 
 ![XSEmu Launcher Library page with the Jump back in banner and the game grid](assets/readme/launcher-library.png)
 

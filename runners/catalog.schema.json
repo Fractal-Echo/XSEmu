@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/zortos293/XSEmu/main/runners/catalog.schema.json",
   "title": "XSEmu Launcher runner catalog",
-  "description": "The runners the launcher offers. The launcher reads runners/catalog.json from main at start and on Refresh (from GitHub, else from this repository's copy on git.gtahub.st), keeps the last good copy, and falls back to the copy built into it. An entry that breaks a rule here is skipped by name; a schemaVersion it does not know is not used at all.",
+  "description": "The runners the launcher offers. The launcher reads runners/catalog.json from main at start and on Refresh (from GitHub: raw, else through its API), keeps the last good copy, and falls back to the copy built into it. An entry that breaks a rule here is skipped by name; a schemaVersion it does not know is not used at all.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "runners"],
