@@ -73,6 +73,9 @@ struct Engine {
 struct Waiting {
     by_priority: [VecDeque<Job>; PRIORITY_COUNT],
     in_flight: usize,
+    /// BCPack jobs started and not finished, at most `MAX_IN_FLIGHT`: their reads may wait for
+    /// the tables after they leave the flight.
+    unpacking: usize,
 }
 
 static ENGINE: OnceLock<Option<&'static Engine>> = OnceLock::new();
@@ -86,7 +89,7 @@ fn engine() -> Option<&'static Engine> {
         let port = unsafe { CreateIoCompletionPort(HANDLE(-1isize as *mut c_void), None, 0, workers() as u32) }.ok()?;
         let engine: &'static Engine = Box::leak(Box::new(Engine {
             port: port.0 as usize,
-            waiting: Mutex::new(Waiting { by_priority: Default::default(), in_flight: 0 }),
+            waiting: Mutex::new(Waiting { by_priority: Default::default(), in_flight: 0, unpacking: 0 }),
             wake: Condvar::new(),
         }));
         spawn("storage.io.issue", Role::Io, move || issue(engine)).ok()?;
@@ -148,7 +151,7 @@ fn issue(engine: &'static Engine) {
             let mut w = engine.waiting.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if w.in_flight < MAX_IN_FLIGHT
-                    && let Some(job) = w.by_priority.iter_mut().rev().find_map(VecDeque::pop_front)
+                    && let Some(job) = next(&mut w)
                 {
                     w.in_flight += 1;
                     break job;
@@ -157,10 +160,37 @@ fn issue(engine: &'static Engine) {
             }
         };
         stats::COUNTERS.started();
+        let unpacks = unpacks(&job.plan);
         if begin(engine, job).is_err() {
             settle(engine);
+            if unpacks {
+                unpacked(engine);
+            }
         }
     }
+}
+
+/// The next job by priority; a BCPack one only while fewer than `MAX_IN_FLIGHT` are unpacking.
+fn next(w: &mut Waiting) -> Option<Job> {
+    let room = w.unpacking < MAX_IN_FLIGHT;
+    let job = w.by_priority.iter_mut().rev().find_map(|q| {
+        let at = q.iter().position(|j| room || !unpacks(&j.plan))?;
+        q.remove(at)
+    })?;
+    if unpacks(&job.plan) {
+        w.unpacking += 1;
+    }
+    Some(job)
+}
+
+fn unpacks(plan: &Plan) -> bool {
+    matches!(plan.transform, Transform::Bcpack { .. } | Transform::ZlibBcpack { .. })
+}
+
+/// One fewer BCPack job unpacking.
+fn unpacked(engine: &Engine) {
+    engine.waiting.lock().unwrap_or_else(|e| e.into_inner()).unpacking -= 1;
+    engine.wake.notify_one();
 }
 
 /// One fewer read in flight.
@@ -244,25 +274,28 @@ fn complete(engine: &'static Engine) {
             Err(_) => Some(unsafe { GetLastError() }),
         };
         let file = if key == FILE { started.job.file.clone() } else { None };
-        let bcpack_transform = matches!(started.job.plan.transform, Transform::Bcpack { .. } | Transform::ZlibBcpack { .. });
         let Started { job, staging, .. } = *started;
-        let finished = move || {
-            done(job, staging, key, bytes, failed);
+        if unpacks(&job.plan) {
             if let Some(f) = file {
                 f.read_done();
             }
             settle(engine);
-        };
-        if bcpack_transform {
-            bcpack::when_ready(Box::new(finished));
-        } else {
-            finished();
+            bcpack::when_ready(Box::new(move || {
+                done(job, staging, key, bytes, failed);
+                unpacked(engine);
+            }));
+            continue;
         }
+        done(job, staging, key, bytes, failed);
+        if let Some(f) = file {
+            f.read_done();
+        }
+        settle(engine);
     }
 }
 
 /// Finishes a read that came back (or a memory source's packet). BCPack's run once the Core has
-/// the tables or won't ([`bcpack::when_ready`]), holding their place in flight until then.
+/// the tables or won't ([`bcpack::when_ready`]), counted as unpacking until then.
 fn done(job: Job, staging: Vec<u8>, key: usize, bytes: u32, failed: Option<windows::Win32::Foundation::WIN32_ERROR>) {
     let plan = job.plan;
     if job.queue.is_closed() {
