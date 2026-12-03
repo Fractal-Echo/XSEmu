@@ -389,7 +389,7 @@ pub fn stream(stream: &[u8]) -> Result<Graphics, Refused> {
 }
 
 /// `g`, or the reason the host can't build it: a value only the console has, or stages that don't make a pipeline.
-fn check(g: Graphics) -> Result<Graphics, Refused> {
+pub fn check(g: Graphics) -> Result<Graphics, Refused> {
     if matches!(g.topology, TOPOLOGY_RECT | TOPOLOGY_QUAD) {
         let name = if g.topology == TOPOLOGY_RECT { "rectangles" } else { "quads" };
         return refuse(E_NOTIMPL, format!("the console's primitive topology type {:#x} ({name})", g.topology));

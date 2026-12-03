@@ -19,8 +19,10 @@
 //! (`xsemu_shader::container::native::fspx`). Each root parameter arrives in user SGPRs: a table's address in one,
 //! root constants in those up to the next parameter's; a static sampler's words are in the code.
 
-use xsemu_shader::container::native::{ComputeIo, ResourceKind, RootParam, RootType, UsedResource};
+use super::graphics::{DepthStencil, Face, Graphics, Rasterizer, TargetBlend};
+use xsemu_shader::container::native::{ComputeIo, PsInput, ResourceKind, RootParam, RootType, Usage, UsedResource, VsOutput};
 use xsemu_shader::container::{HwStage, NativeProgram, StageIo, Wave};
+use xsemu_shader::isa::{Fields, Op, decode};
 
 /// A (pointer, size) pair of the description.
 #[repr(C)]
@@ -166,6 +168,226 @@ fn layout(used: &[UsedResource], user_sgprs: u8) -> Result<Vec<RootParam>, Strin
         }
     }
     Ok(layout)
+}
+
+/// A stage's (code, metadata) pair in a graphics description.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageBlocks {
+    pub code: Block,
+    pub metadata: Block,
+}
+
+/// `DeserializeGraphicsPipelineStateX`'s description. The pixel program's blocks come before the vertex program's.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GraphicsDesc {
+    pub root_signature: u64,
+    pub registers: Block,
+    pub pipeline: Block,
+    pub pixel: StageBlocks,
+    pub vertex: StageBlocks,
+    /// A further stage: empty in every pipeline seen, refused otherwise.
+    pub further: StageBlocks,
+}
+
+const GRAPHICS_REGISTERS: usize = 0x184;
+const GRAPHICS_RECORD: u32 = 2;
+const GRAPHICS_HEADER: usize = 4;
+/// Byte offsets of the registers in a graphics pipeline's register block.
+mod at {
+    /// VGT_SHADER_STAGES_EN.
+    pub const STAGES: usize = 0x0C;
+    pub const VS_RSRC1: usize = 0x38;
+    pub const VS_RSRC2: usize = 0x3C;
+    pub const PS_RSRC1: usize = 0x4C;
+    pub const PS_RSRC2: usize = 0x50;
+    pub const PS_INPUT_ENA: usize = 0x58;
+    pub const PS_IN_CONTROL: usize = 0x5C;
+    pub const DB_SHADER_CONTROL: usize = 0x68;
+    /// CB_BLEND0_CONTROL to CB_BLEND7_CONTROL.
+    pub const BLEND: usize = 0xD0;
+    /// The pipeline block: its render targets, the first one's format, the sample mask, the primitive topology type
+    /// (a byte), the sample count and quality, and the input layout's element count, its elements following.
+    pub const TARGETS: usize = 0x0C;
+    pub const TARGET_FORMAT: usize = 0x10;
+    pub const SAMPLE_MASK: usize = 0x1C;
+    pub const TOPOLOGY: usize = 0x26;
+    pub const SAMPLES: usize = 0x28;
+    pub const ELEMENTS: usize = 0x4C;
+}
+/// VGT_SHADER_STAGES_EN.VS_W32_EN and SPI_PS_IN_CONTROL.PS_W32_EN.
+const VS_W32: u32 = 1 << 23;
+const PS_W32: u32 = 1 << 15;
+/// CB_BLENDn_CONTROL.ENABLE.
+const BLEND_ENABLE: u32 = 1 << 30;
+/// `exp param0`.
+const PARAM0: u8 = 32;
+
+/// What a serialized graphics pipeline holds: its two programs, which pixel input row each vertex parameter feeds, and
+/// the pipeline state (whose `vs` and `ps` the caller fills).
+#[derive(Debug)]
+pub struct GraphicsPipeline {
+    pub vertex: NativeProgram,
+    pub pixel: NativeProgram,
+    pub params: Vec<(u8, u8)>,
+    pub state: Graphics,
+}
+
+/// The programs and state of a serialized graphics pipeline. `vertex` and `pixel` are each stage's (code, metadata).
+/// The rasterizer and depth-stencil registers aren't located yet: the state has culling, depth and stencil off.
+pub fn graphics(registers: &[u8], pipeline: &[u8], vertex: (&[u8], &[u8]), pixel: (&[u8], &[u8])) -> Result<GraphicsPipeline, String> {
+    if registers.len() != GRAPHICS_REGISTERS {
+        return Err(format!("registers of {:#x} bytes, not {GRAPHICS_REGISTERS:#x}", registers.len()));
+    }
+    let r = |at: usize| u32::from_le_bytes(registers[at..at + 4].try_into().expect("in the block"));
+    let blend: [u32; 8] = std::array::from_fn(|k| r(at::BLEND + 4 * k));
+    if let Some(k) = blend.iter().position(|&b| b & BLEND_ENABLE != 0) {
+        return Err(format!("blending on render target {k} (CB_BLEND{k}_CONTROL = {:#x}), which the Core doesn't read yet", blend[k]));
+    }
+    let wave = |w32: bool| if w32 { Wave::W32 } else { Wave::W64 };
+    let vs_code = stage_code(vertex.0)?;
+    let outputs = exported_params(&vs_code)?;
+    let (vs_rsrc1, vs_rsrc2) = (r(at::VS_RSRC1), r(at::VS_RSRC2));
+    let vs_wave = wave(r(at::STAGES) & VS_W32 != 0);
+    let (vs_used, vs_layout) = stage_tables(vertex.1, vs_rsrc2)?;
+    let vertex = NativeProgram {
+        stage: HwStage::Vs,
+        wave: vs_wave,
+        vgprs: vgprs(vs_rsrc1, vs_wave),
+        sgprs: 106,
+        lds_bytes: 0,
+        layout: vs_layout,
+        used: vs_used,
+        io: StageIo::Vs { inputs: Vec::new(), outputs: outputs.iter().map(|&(param, _)| vs_output(param)).collect() },
+        code: vs_code,
+    };
+    let (ps_rsrc1, ps_rsrc2, control) = (r(at::PS_RSRC1), r(at::PS_RSRC2), r(at::PS_IN_CONTROL));
+    let ps_wave = wave(control & PS_W32 != 0);
+    let mut inputs = Vec::new();
+    let mut params = Vec::new();
+    for n in 0..(control & 0x3F) as u8 {
+        let &(_, mask) = outputs
+            .iter()
+            .find(|&&(param, _)| param == n)
+            .ok_or_else(|| format!("the pixel program reads parameter {n}, which the vertex program doesn't export"))?;
+        inputs.push(PsInput {
+            usage: Usage::Generic,
+            row: n,
+            mask,
+            attr: n,
+            flat: false,
+            linear: false,
+            fp16: false,
+            pack2: false,
+            row2: 0,
+        });
+        params.push((n, n));
+    }
+    let (ps_used, ps_layout) = stage_tables(pixel.1, ps_rsrc2)?;
+    let pixel = NativeProgram {
+        stage: HwStage::Ps,
+        wave: ps_wave,
+        vgprs: vgprs(ps_rsrc1, ps_wave),
+        sgprs: 106,
+        lds_bytes: 0,
+        layout: ps_layout,
+        used: ps_used,
+        io: StageIo::Ps {
+            inputs,
+            input_addr: r(at::PS_INPUT_ENA),
+            db_shader_control: r(at::DB_SHADER_CONTROL),
+            patches: Vec::new(),
+        },
+        code: stage_code(pixel.0)?,
+    };
+    Ok(GraphicsPipeline { vertex, pixel, params, state: pipeline_state(pipeline)? })
+}
+
+fn vs_output(param: u8) -> VsOutput {
+    VsOutput { usage: Usage::Generic, row: param, param, per_primitive: false, fp16: false, pack2: false }
+}
+
+fn vgprs(rsrc1: u32, wave: Wave) -> u16 {
+    let granule = if wave == Wave::W64 { 4 } else { 8 };
+    (((rsrc1 & 0x3F) + 1) * granule).min(256) as u16
+}
+
+fn stage_code(code: &[u8]) -> Result<Vec<u32>, String> {
+    if code.is_empty() || !code.len().is_multiple_of(4) {
+        return Err(format!("code of {:#x} bytes", code.len()));
+    }
+    Ok(dwords(code))
+}
+
+/// A graphics stage's descriptor ranges and the root parameters they arrive in.
+fn stage_tables(metadata: &[u8], rsrc2: u32) -> Result<(Vec<UsedResource>, Vec<RootParam>), String> {
+    let meta = dwords(metadata);
+    match meta.first() {
+        Some(&GRAPHICS_RECORD) => {}
+        other => return Err(format!("stage metadata of an unknown kind ({other:#x?})")),
+    }
+    let used = ranges(meta.get(GRAPHICS_HEADER..).unwrap_or_default())?;
+    let layout = layout(&used, ((rsrc2 >> 1) & 0x1F) as u8)?;
+    Ok((used, layout))
+}
+
+/// The parameters a vertex program exports (`exp param<n>`), each with the components it writes.
+fn exported_params(code: &[u32]) -> Result<Vec<(u8, u8)>, String> {
+    let mut params: Vec<(u8, u8)> = Vec::new();
+    let (mut at, mut ended) = (0, false);
+    while at < code.len() {
+        let inst = match decode(code, at) {
+            Ok(inst) => inst,
+            Err(_) if ended => break,
+            Err(e) => return Err(format!("the vertex program at dword {at}: {e:?}")),
+        };
+        ended |= inst.op == Op::SEndpgm;
+        if let Fields::Exp(e) = &inst.fields
+            && e.target >= PARAM0
+        {
+            let param = e.target - PARAM0;
+            match params.iter_mut().find(|(p, _)| *p == param) {
+                Some((_, mask)) => *mask |= e.enable,
+                None => params.push((param, e.enable)),
+            }
+        }
+        at += usize::from(inst.words);
+    }
+    params.sort_unstable();
+    Ok(params)
+}
+
+/// The pipeline block's state, after checking its input layout fills it exactly.
+fn pipeline_state(block: &[u8]) -> Result<Graphics, String> {
+    let w = |at: usize| block.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+    let short = || format!("a pipeline block of {:#x} bytes", block.len());
+    let mut end = at::ELEMENTS + 4;
+    for _ in 0..w(at::ELEMENTS).ok_or_else(short)? {
+        end += 4 + w(end).ok_or_else(short)? as usize + 24;
+    }
+    if end != block.len() {
+        return Err(format!("a pipeline block of {:#x} bytes whose input layout ends at {end:#x}", block.len()));
+    }
+    let targets = w(at::TARGETS).ok_or_else(short)?;
+    if targets > 1 {
+        return Err(format!("{targets} render targets, whose formats the Core hasn't seen laid out"));
+    }
+    let mut g = Graphics {
+        sample_mask: w(at::SAMPLE_MASK).ok_or_else(short)?,
+        topology: u32::from(block[at::TOPOLOGY]),
+        targets,
+        samples: [w(at::SAMPLES).ok_or_else(short)?, w(at::SAMPLES + 4).ok_or_else(short)?],
+        ..Graphics::default()
+    };
+    if targets == 1 {
+        g.target_formats[0] = w(at::TARGET_FORMAT).ok_or_else(short)?;
+    }
+    g.blend.targets = [TargetBlend { src: 2, dst: 1, op: 1, src_alpha: 2, dst_alpha: 1, op_alpha: 1, logic_op: 4, write_mask: 0xF, ..TargetBlend::default() }; 8];
+    g.rasterizer = Rasterizer { fill: 3, cull: 1, depth_clip: 1, ..Rasterizer::default() };
+    let face = Face { fail: 1, depth_fail: 1, pass: 1, func: 8, read_mask: 0xFF, write_mask: 0xFF, ..Face::default() };
+    g.depth_stencil = DepthStencil { depth_func: 2, front: face, back: face, ..DepthStencil::default() };
+    Ok(g)
 }
 
 #[cfg(test)]

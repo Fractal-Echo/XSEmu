@@ -347,7 +347,7 @@ unsafe fn create_graphics_from(
     out: *mut *mut c_void,
 ) -> Result<Hresult, Refusal> {
     let _scope = owner_scope(Owner::TitleGraphics);
-    let mut call = pipeline_stats::Call::start();
+    let call = pipeline_stats::Call::start();
     let g = g.map_err(refused)?;
     for code in [g.vs, g.ps, g.ds, g.hs, g.gs, g.amplification, g.mesh] {
         if code.at != 0 && code.bytes != 0 {
@@ -392,8 +392,25 @@ unsafe fn create_graphics_from(
         });
         programs.push((stage, program.map_err(named(stage))?));
     }
+    // SAFETY: the caller's contract.
+    unsafe { make_graphics(device, root_signature, &g, programs, iid, out, call) }
+}
+
+/// Makes the host pipeline for `g` from its translated programs and hands it out as `iid`.
+///
+/// # Safety
+/// `iid` and `out` are as for [`hand_out`].
+unsafe fn make_graphics(
+    device: ComPtr<Device>,
+    root_signature: Option<ComPtr<RootSignature>>,
+    g: &Graphics,
+    programs: Vec<(Stage, Program)>,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+    mut call: pipeline_stats::Call,
+) -> Result<Hresult, Refusal> {
     let dxil: Vec<_> = programs.iter().map(|(s, p)| (*s, &p.dxil[..])).collect();
-    let host = pipeline_stats::time(&STATS.compiles, || host_graphics(&device.inner, &g, &dxil))?;
+    let host = pipeline_stats::time(&STATS.compiles, || host_graphics(&device.inner, g, &dxil))?;
     let stages = programs.into_iter().map(|(s, p)| Ok((s, bound(&device.inner, p)?))).collect::<Result<_, Refusal>>()?;
     let pipeline = PipelineState { packet: [0; 8], host, programs: Programs::Graphics(stages), _root_signature: root_signature, device };
     // SAFETY: the caller's contract.
@@ -568,15 +585,24 @@ fn refuse_deserialize(site: &'static str, p: *mut Com<Device>, desc: *const c_vo
     failed(E_NOTIMPL, site, || format!("p = {:?}, desc = {:x?}, iid = {:?}, out = {:?}", p, desc_words(desc), iid_of(iid), out))
 }
 
-/// `DeserializeGraphicsPipelineStateX(desc, iid, out)`: a pipeline from the console driver's own serialized form
-/// (`serialized.rs`), which the Core doesn't read for graphics yet. A title has no other way to that pipeline.
+/// `DeserializeGraphicsPipelineStateX(desc, iid, out)`: a graphics pipeline from the console driver's serialized form
+/// (`serialized.rs`).
 pub unsafe extern "system" fn deserialize_graphics_x(
     p: *mut Com<Device>,
     desc: *const c_void,
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    refuse_deserialize("ID3D12Device::DeserializeGraphicsPipelineStateX", p, desc, iid, out)
+    let desc = desc.cast::<serialized::GraphicsDesc>();
+    // SAFETY: the title's description and out pointer.
+    let made = unsafe { deserialize_graphics(p, desc, iid, out) };
+    if made.is_err() && !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    outcome(made, "ID3D12Device::DeserializeGraphicsPipelineStateX", |why| {
+        format!("p = {:?}, desc = {:x?}, iid = {:?}, out = {:?}: {why}", p, read(desc), iid_of(iid), out)
+    })
 }
 
 /// Largest block of a serialized pipeline the Core reads.
@@ -617,11 +643,61 @@ unsafe fn deserialize_compute(
     let device = device_of(p)?;
     let StageIo::Cs(io) = native.io else { unreachable!("a serialized compute program has dispatch settings") };
     let program = pipeline_stats::time(&STATS.translations, || {
-        compute::finish(&native, translate::translate_on_host(&native, None, &mut |w| device.inner.bindless.static_sampler(w)))
+        compute::finish(&native, xsemu_shader::cache::translate(&native, None, &mut |w| device.inner.bindless.static_sampler(w)))
     })
     .map_err(|r| (r.hr, format!("the serialized compute program: {}", r.why)))?;
     // SAFETY: the caller's contract.
     unsafe { make_compute(device, root_signature, program, io.threads, iid, out, call) }
+}
+
+/// Makes a graphics pipeline from a serialized one: both programs translated as containers' would be, and the state
+/// its blocks give. A refusal names every reason found: each program's and the state's.
+///
+/// # Safety
+/// `desc` is null or the title's description, whose blocks are readable; `iid` and `out` are as for [`hand_out`].
+unsafe fn deserialize_graphics(
+    p: *mut Com<Device>,
+    desc: *const serialized::GraphicsDesc,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Result<Hresult, Refusal> {
+    let _scope = owner_scope(Owner::TitleGraphics);
+    let call = pipeline_stats::Call::start();
+    let d = read(desc).ok_or((E_INVALIDARG, String::new()))?;
+    if d.further != serialized::StageBlocks::default() {
+        return Err((E_NOTIMPL, "the serialized pipeline has a third stage, which the Core doesn't read yet".into()));
+    }
+    // SAFETY (each block): the caller's contract.
+    let s = unsafe {
+        serialized::graphics(
+            serialized_block(d.registers, "registers")?,
+            serialized_block(d.pipeline, "pipeline words")?,
+            (serialized_block(d.vertex.code, "vertex code")?, serialized_block(d.vertex.metadata, "vertex metadata")?),
+            (serialized_block(d.pixel.code, "pixel code")?, serialized_block(d.pixel.metadata, "pixel metadata")?),
+        )
+    }
+    .map_err(|why| (E_NOTIMPL, format!("the serialized pipeline: {why}")))?;
+    // SAFETY: the caller's contract.
+    let root_signature = unsafe { title_root(d.root_signature as *mut c_void) }?;
+    let device = device_of(p)?;
+    let mut programs = Vec::new();
+    let mut refusals: Vec<Refusal> = Vec::new();
+    for (stage, native, params) in [(Stage::Vertex, &s.vertex, Some(&s.params[..])), (Stage::Pixel, &s.pixel, None)] {
+        let program = pipeline_stats::time(&STATS.translations, || {
+            compute::finish(native, xsemu_shader::cache::translate(native, params, &mut |w| device.inner.bindless.static_sampler(w)))
+        });
+        match program {
+            Ok(program) => programs.push((stage, program)),
+            Err(r) => refusals.push((r.hr, format!("the serialized {} program: {}", stage.name(), r.why))),
+        }
+    }
+    let code = |b: serialized::Block| graphics::Bytecode { at: b.at, bytes: b.bytes };
+    let state = graphics::Graphics { vs: code(d.vertex.code), ps: code(d.pixel.code), ..s.state };
+    let g = graphics::check(state).map_err(|r| refusals.push(refused(r))).ok();
+    match (g, refusals.first()) {
+        (Some(g), None) => unsafe { make_graphics(device, root_signature, &g, programs, iid, out, call) },
+        _ => Err((refusals[0].0, refusals.into_iter().map(|(_, why)| why).collect::<Vec<_>>().join("; "))),
+    }
 }
 
 /// `DeserializeComputePipelineStateX(desc, iid, out)`: a compute pipeline from the console driver's serialized form
