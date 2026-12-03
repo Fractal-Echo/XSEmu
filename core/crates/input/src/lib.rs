@@ -14,12 +14,18 @@
 //!
 //! When the PC's GameInput isn't there, can't be created or isn't the console's API, the Core's
 //! answers instead, and the log and the overlay say so ([`status`]).
+//!
+//! In either mode, an input script (`script.rs`, played by `scripted.rs`) adds a gamepad and a
+//! keyboard of the Core's own that the title finds and reads as it does a real device's.
 
 pub mod abi;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
 pub mod hub;
+pub mod script;
+#[cfg(windows)]
+pub mod scripted;
 
 #[cfg(windows)]
 pub use hub::prepare;
