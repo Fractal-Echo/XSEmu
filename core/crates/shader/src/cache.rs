@@ -29,6 +29,9 @@ pub const BUILD: &str = env!("XSEMU_SHADER_BUILD");
 const MAGIC: &[u8; 4] = b"XSL1";
 const REFUSED_MAGIC: &[u8; 4] = b"XSR1";
 
+/// The longest refusal reason read back.
+const MAX_REASON: usize = 512;
+
 /// DXIL bytes the process remembers translations for.
 pub const REMEMBERED_BYTES: usize = 256 << 20;
 
@@ -36,14 +39,18 @@ pub const REMEMBERED_BYTES: usize = 256 << 20;
 pub struct Stats {
     /// Translations and refusals found in memory, this process having made or read them already.
     pub remembered: AtomicU64,
-    /// Translations read back, made because none was kept, and made again because a kept one was stale.
+    /// Translations read back, and refusals read back.
     pub hits: AtomicU64,
+    pub refusals_read: AtomicU64,
+    /// Programs translated because none was kept (or nothing is kept on the PC), and because a kept one was stale; of
+    /// those, the ones translated and the ones refused.
     pub misses: AtomicU64,
     pub stale: AtomicU64,
-    /// Refusals read back, and translations made that ended refused.
-    pub refusals_read: AtomicU64,
+    pub made: AtomicU64,
     pub refused: AtomicU64,
-    /// Translations and refusals kept, and ones that couldn't be written.
+    /// Refusals not kept because they may change: a static sampler the host couldn't place.
+    pub passing: AtomicU64,
+    /// Translations and refusals kept on the PC, and ones that couldn't be written.
     pub kept: AtomicU64,
     pub unwritten: AtomicU64,
     /// Nanoseconds spent reading back, making translations, and making translations that ended refused.
@@ -55,10 +62,12 @@ pub struct Stats {
 pub static STATS: Stats = Stats {
     remembered: AtomicU64::new(0),
     hits: AtomicU64::new(0),
+    refusals_read: AtomicU64::new(0),
     misses: AtomicU64::new(0),
     stale: AtomicU64::new(0),
-    refusals_read: AtomicU64::new(0),
+    made: AtomicU64::new(0),
     refused: AtomicU64::new(0),
+    passing: AtomicU64::new(0),
     kept: AtomicU64::new(0),
     unwritten: AtomicU64::new(0),
     read_ns: AtomicU64::new(0),
@@ -87,29 +96,27 @@ fn recall(key: &[u8; 16]) -> Option<Arc<Kept>> {
     REMEMBERED.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.by_key.get(key).cloned()
 }
 
-fn remember(key: [u8; 16], kept: Kept) {
-    let size = match &kept {
+/// The bytes a remembered entry counts for: its DXIL, or a refusal's reasons at a nominal size each.
+fn size(kept: &Kept) -> usize {
+    match kept {
         Kept::Made(t, _) => t.container.len(),
-        Kept::Refused(_) => 0,
-    };
+        Kept::Refused(r) => r.0.len() * 64,
+    }
+}
+
+fn remember(key: [u8; 16], kept: Kept) {
     let mut guard = REMEMBERED.lock().unwrap_or_else(|e| e.into_inner());
     let r = guard.get_or_insert_with(Remembered::default);
+    r.bytes += size(&kept);
     match r.by_key.insert(key, Arc::new(kept)) {
-        Some(old) => {
-            if let Kept::Made(t, _) = &*old {
-                r.bytes -= t.container.len();
-            }
-        }
+        Some(old) => r.bytes -= size(&old),
         None => r.order.push_back(key),
     }
-    r.bytes += size;
     while r.bytes > REMEMBERED_BYTES
         && let Some(old) = r.order.pop_front()
     {
-        if let Some(k) = r.by_key.remove(&old)
-            && let Kept::Made(t, _) = &*k
-        {
-            r.bytes -= t.container.len();
+        if let Some(k) = r.by_key.remove(&old) {
+            r.bytes -= size(&k);
         }
     }
 }
@@ -156,24 +163,27 @@ pub fn enabled() -> bool {
 /// took; and what it kept on the PC, or that it keeps nothing there.
 pub fn describe() -> String {
     let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
-    let secs = |n: &AtomicU64| format!("{:.1} s", get(n) as f64 / 1e9);
+    let ms = |n: &AtomicU64| format!("{:.0} ms", get(n) as f64 / 1e6);
     let s = &STATS;
     let mut text = format!(
-        "{} from memory; {} read back in {}; {} new and {} stale, made in {}; {} refusals read back, {} refused in {}",
+        "{} from memory; {} translations and {} refusals read back in {}; {} new and {} stale: {} translated in {}, {} \
+         refused in {} ({} of them may change)",
         get(&s.remembered),
         get(&s.hits),
-        secs(&s.read_ns),
+        get(&s.refusals_read),
+        ms(&s.read_ns),
         get(&s.misses),
         get(&s.stale),
-        secs(&s.made_ns),
-        get(&s.refusals_read),
+        get(&s.made),
+        ms(&s.made_ns),
         get(&s.refused),
-        secs(&s.refused_ns),
+        ms(&s.refused_ns),
+        get(&s.passing),
     );
     if enabled() {
         text += &format!("; {} kept, {} not written", get(&s.kept), get(&s.unwritten));
     } else {
-        text += "; none kept on the PC (gpu.shader_cache off)";
+        text += "; none kept on the PC";
     }
     text
 }
@@ -221,6 +231,8 @@ pub fn translate(
             Some(Kept::Made(..)) => STATS.stale.fetch_add(1, Ordering::Relaxed),
             None => STATS.misses.fetch_add(1, Ordering::Relaxed),
         };
+    } else {
+        STATS.misses.fetch_add(1, Ordering::Relaxed);
     }
     let mut placed = Vec::new();
     let started = Instant::now();
@@ -234,25 +246,29 @@ pub fn translate(
     let kept = match &made {
         Ok(t) => {
             add_ns(&STATS.made_ns, started);
+            STATS.made.fetch_add(1, Ordering::Relaxed);
             let at: Option<Vec<u32>> = t.samplers.iter().map(|w| placed.iter().find(|(p, _)| p == w).map(|&(_, at)| at)).collect();
             at.map(|at| Kept::Made(t.clone(), at))
         }
         Err(r) => {
             add_ns(&STATS.refused_ns, started);
             STATS.refused.fetch_add(1, Ordering::Relaxed);
-            r.0.iter().all(|(r, _)| r.lasting()).then(|| Kept::Refused(r.clone()))
+            let lasting = r.0.iter().all(|(r, _)| r.lasting());
+            if !lasting {
+                STATS.passing.fetch_add(1, Ordering::Relaxed);
+            }
+            lasting.then(|| Kept::Refused(r.clone()))
         }
     };
     if let Some(kept) = kept {
         if let Some(path) = &path {
-            let tmp = path.with_extension("tmp");
+            static WRITES: AtomicU64 = AtomicU64::new(0);
+            let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
             let written = std::fs::write(&tmp, encode(&kept)).and_then(|()| std::fs::rename(&tmp, path)).is_ok();
             let counter = if written { &STATS.kept } else { &STATS.unwritten };
             counter.fetch_add(1, Ordering::Relaxed);
         }
         remember(key, kept);
-    } else if path.is_some() {
-        STATS.unwritten.fetch_add(1, Ordering::Relaxed);
     }
     made
 }
@@ -367,6 +383,9 @@ fn decode(b: &[u8]) -> Option<Kept> {
         let mut reasons = Vec::with_capacity(count);
         for _ in 0..count {
             let len = r.count(1)?;
+            if len > MAX_REASON {
+                return None;
+            }
             let text = std::str::from_utf8(r.take(len)?).ok()?;
             reasons.push((Refusal::Kept(interned(text)), r.u32()?));
         }
@@ -531,10 +550,10 @@ mod tests {
         assert_eq!(refused(), first, "the same reasons");
         assert_eq!((get(&STATS.refusals_read) - read, get(&STATS.refused) - made), (1, 1), "read back, not made again");
         let unplaced = sampling(0x0009_0003);
-        let unwritten = get(&STATS.unwritten);
+        let (passing, unwritten) = (get(&STATS.passing), get(&STATS.unwritten));
         let why = translate(&unplaced, None, &[], &mut |_| None).map(|_| ()).unwrap_err().to_string();
         assert!(why.ends_with("a static sampler the host can't make"), "{why}");
-        assert_eq!(get(&STATS.unwritten) - unwritten, 1, "a refusal that may change isn't kept");
+        assert_eq!((get(&STATS.passing) - passing, get(&STATS.unwritten) - unwritten), (1, 0), "a refusal that may change isn't kept");
         assert!(translate(&unplaced, None, &[], &mut |_| Some(2)).is_ok(), "placed later, it translates");
         set_folder(None).unwrap();
         let _ = std::fs::remove_dir_all(&folder);
