@@ -465,14 +465,14 @@ extern "system" fn get_temp_path_w(len: u32, buffer: *mut u16) -> u32 {
 /// `ReadFile`, the host's, with the buffer counted written first where it is watched for writes
 /// (`xsemu_memory::watch`): the OS writes it from the kernel, which can't write an armed page.
 extern "system" fn read_file(file: isize, buffer: *mut c_void, len: u32, read: *mut u32, overlapped: *mut c_void) -> i32 {
-    xsemu_memory::watch::writing(buffer as u64, u64::from(len));
+    let _held = xsemu_memory::watch::writing(buffer as u64, u64::from(len));
     // SAFETY: the host's ReadFile with the title's own arguments.
     unsafe { ReadFile(file, buffer, len, read, overlapped) }
 }
 
 /// `ReadFileEx`, as [`read_file`].
 extern "system" fn read_file_ex(file: isize, buffer: *mut c_void, len: u32, overlapped: *mut c_void, routine: *const c_void) -> i32 {
-    xsemu_memory::watch::writing(buffer as u64, u64::from(len));
+    let _held = xsemu_memory::watch::writing(buffer as u64, u64::from(len));
     // SAFETY: the host's ReadFileEx with the title's own arguments.
     unsafe { ReadFileEx(file, buffer, len, overlapped, routine) }
 }

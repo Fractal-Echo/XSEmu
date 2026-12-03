@@ -23,8 +23,8 @@ use windows::Win32::Foundation::{HANDLE, SetLastError, WIN32_ERROR};
 use windows::Win32::System::Memory::{
     GetProcessHeap, HEAP_FLAGS, HeapAlloc, HeapCreate, HeapFree, HeapSize, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
     MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
-    MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, VIRTUAL_ALLOCATION_TYPE,
-    VIRTUAL_FREE_TYPE, VirtualAlloc2, VirtualFree, VirtualProtect, VirtualQuery, VirtualQueryEx,
+    MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, VIRTUAL_ALLOCATION_TYPE, VIRTUAL_FREE_TYPE,
+    VirtualAlloc2, VirtualFree, VirtualQuery, VirtualQueryEx,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessId};
 use xsemu_memory::console::ConsoleProtect;
@@ -322,15 +322,9 @@ extern "system" fn virtual_protect(address: *const c_void, size: usize, new: u32
     if old.is_null() {
         return fail(ERROR_NOACCESS, 0);
     }
-    let before = watch::title_protection(address as u64);
-    let mut was = PAGE_PROTECTION_FLAGS::default();
-    // SAFETY: the host's VirtualProtect with the title's own arguments.
-    if unsafe { VirtualProtect(address, size, PAGE_PROTECTION_FLAGS(new), &mut was) }.is_err() {
-        return 0;
-    }
-    watch::protected(address as u64, size as u64);
+    let Ok(before) = watch::virtual_protect(address as u64, size as u64, new) else { return 0 };
     // SAFETY: the title's out-parameter, checked non-null.
-    unsafe { old.write(before.unwrap_or(was.0)) };
+    unsafe { old.write(before) };
     1
 }
 
@@ -421,8 +415,9 @@ extern "system" fn xmem_virtual_query(process: isize, address: *const c_void, ou
         let r = &all[&base];
         info.allocation_protect = r.protect;
         if m.State == MEM_COMMIT {
-            let host = watch::title_protection(address as u64).unwrap_or(m.Protect.0);
-            info.protect = current_protect(r.protect, host);
+            let (seen, len) = watch::title_view(m.BaseAddress as u64, m.RegionSize as u64, m.Protect.0);
+            info.protect = current_protect(r.protect, seen);
+            info.region_size = len;
         }
         info.state |= r.pages.allocation_type();
         info.xmem_flags = r.flags.raw;
