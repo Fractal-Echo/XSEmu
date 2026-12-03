@@ -38,63 +38,63 @@
       "buildNote": "VIctory 7900 XTX is built from source on this PC. It needs Git, Rust and the Visual Studio C++ build tools (installed if missing) and can take a while; build times have not been measured yet.",
       "executable": "victory.exe",
       "launchArgs": ["run", "{gameExe}", "--execute", "--console", "{console}"],
-      "environment": {
-        "VICTORY_CONFIG": "{runnerDir}/data/victory.toml",
-        "VICTORY_CACHE_DIR": "{runnerDir}/cache",
-        "VICTORY_DATA_DIR": "{runnerDir}/data",
-        "VICTORY_PIPELINE_BOOK": "1",
-        "VICTORY_LOG": "warn",
-        "VICTORY_TEXTURE_NO_WAIT": "1",
-        "VICTORY_RELAY": "2",
-        "VICTORY_WIDE_BACK": "1",
-        "VICTORY_CARD_REHASH_RUNS": "1",
-        "VICTORY_JOIN_COPIES": "1",
-        "VICTORY_INDIRECT_WINDOW": "1",
-        "VICTORY_RELAY_COPY": "1",
-        "VICTORY_CARD_STEPS": "2",
-        "VICTORY_INDIRECT_BATCH": "2",
-        "VICTORY_MAP_THREADS": "1",
-        "VICTORY_TITLE_PRIORITIES": "0",
-        "VICTORY_CARD_AWAKE": "1",
-        "VICTORY_SHOW_AFTER": "1",
-        "VICTORY_THIN": "1",
-        "VICTORY_JOIN_PARTS": "8",
-        "VICTORY_UPLOAD_AHEAD": "1"
-      },
+      "environment": [
+        "VICTORY_CONFIG={runnerDir}/data/victory.toml",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data",
+        "VICTORY_PIPELINE_BOOK=1",
+        "VICTORY_LOG=warn",
+        "VICTORY_TEXTURE_NO_WAIT=1",
+        "VICTORY_RELAY=2",
+        "VICTORY_WIDE_BACK=1",
+        "VICTORY_CARD_REHASH_RUNS=1",
+        "VICTORY_JOIN_COPIES=1",
+        "VICTORY_INDIRECT_WINDOW=1",
+        "VICTORY_RELAY_COPY=1",
+        "VICTORY_CARD_STEPS=2",
+        "VICTORY_INDIRECT_BATCH=2",
+        "VICTORY_MAP_THREADS=1",
+        "VICTORY_TITLE_PRIORITIES=0",
+        "VICTORY_CARD_AWAKE=1",
+        "VICTORY_SHOW_AFTER=1",
+        "VICTORY_THIN=1",
+        "VICTORY_JOIN_PARTS=8",
+        "VICTORY_UPLOAD_AHEAD=1"
+      ],
       "options": [
         {
           "key": "ambient",
           "label": "Author's light estimate",
           "description": "A stand-in for the indirect light the title traces rays for (VICTORY_AMBIENT=0.8, as its play.ps1 sets on every run). Off, rooms with no lamp are black. Not the game's own lighting.",
           "on": true,
-          "environment": {"VICTORY_AMBIENT": "0.8"}
+          "environment": ["VICTORY_AMBIENT=0.8"]
         },
         {
           "key": "safe",
           "label": "Safe mode",
           "description": "Its author's first thing to try when something is wrong (play.ps1 -Safe): leaves out the newest, faster paths (VICTORY_UNDER_WIDE, VICTORY_LAND_ECHO, VICTORY_THIN, VICTORY_JOIN_PARTS and VICTORY_UPLOAD_AHEAD).",
           "on": false,
-          "environment": {
-            "VICTORY_UNDER_WIDE": "0",
-            "VICTORY_LAND_ECHO": "0",
-            "VICTORY_THIN": "0",
-            "VICTORY_JOIN_PARTS": "1",
-            "VICTORY_UPLOAD_AHEAD": "0"
-          }
+          "environment": [
+            "VICTORY_UNDER_WIDE=0",
+            "VICTORY_LAND_ECHO=0",
+            "VICTORY_THIN=0",
+            "VICTORY_JOIN_PARTS=1",
+            "VICTORY_UPLOAD_AHEAD=0"
+          ]
         },
         {
           "key": "rayTracing",
           "label": "Ray tracing",
           "description": "The title's own ray-traced indirect light (VICTORY_BVH_BUILDER=1): lit interiors, about a third slower. The light estimate turns itself off while it runs.",
           "on": false,
-          "environment": {"VICTORY_BVH_BUILDER": "1"}
+          "environment": ["VICTORY_BVH_BUILDER=1"]
         },
         {
           "key": "panel",
           "label": "Performance panel (F3)",
           "description": "The run's frame rate, memory and texture numbers on the picture (VICTORY_PANEL=1); F3 hides and shows it in the game.",
           "on": false,
-          "environment": {"VICTORY_PANEL": "1"}
+          "environment": ["VICTORY_PANEL=1"]
         }
       ],
       "settings": [
@@ -232,27 +232,27 @@
       "buildNote": "VIctory (DexNom) is built from source on this PC. It needs Git, Rust and the Visual Studio C++ build tools (installed if missing) and can take a while; build times have not been measured yet.",
       "executable": "victory.exe",
       "launchArgs": ["run", "{gameExe}", "--execute", "--console", "{console}"],
-      "environment": {
-        "VICTORY_CONFIG": "{runnerDir}/data/victory.toml",
-        "VICTORY_CACHE_DIR": "{runnerDir}/cache",
-        "VICTORY_DATA_DIR": "{runnerDir}/data",
-        "VICTORY_RAY_TRACING": "0",
-        "VICTORY_LOG": "warn"
-      },
+      "environment": [
+        "VICTORY_CONFIG={runnerDir}/data/victory.toml",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data",
+        "VICTORY_RAY_TRACING=0",
+        "VICTORY_LOG=warn"
+      ],
       "options": [
         {
           "key": "localGpuMemory",
           "label": "GPU upload heap",
           "description": "The title's GPU inputs in the card's own memory where the card and driver offer it, over resizable BAR (VICTORY_LOCAL_GPU_INPUTS=1). Part of its author's FSR Quality profile.",
           "on": false,
-          "environment": {"VICTORY_LOCAL_GPU_INPUTS": "1"}
+          "environment": ["VICTORY_LOCAL_GPU_INPUTS=1"]
         },
         {
           "key": "hud",
           "label": "Performance HUD",
           "description": "A small desktop HUD over the game's window with its frame numbers (VICTORY_DEBUG_HUD=1), on as its own victory-play starts it.",
           "on": true,
-          "environment": {"VICTORY_DEBUG_HUD": "1"}
+          "environment": ["VICTORY_DEBUG_HUD=1"]
         }
       ],
       "settings": [
@@ -351,11 +351,7 @@
         "--set",
         "VICTORY_FORCE_MFG_RTX40=0"
       ],
-      "environment": {
-        "VICTORY_HOME": "{runnerDir}",
-        "VICTORY_GAME_DIR": "{gameExeDir}",
-        "VICTORY_DATA_DIR": "{runnerDir}/data"
-      },
+      "environment": ["VICTORY_HOME={runnerDir}", "VICTORY_GAME_DIR={gameExeDir}", "VICTORY_DATA_DIR={runnerDir}/data"],
       "clearEnvironment": [
         "VICTORY_CONFIG",
         "VICTORY_CACHE_DIR",
@@ -554,14 +550,14 @@
         "--set",
         "DARNER_FORCE_MFG_RTX40=0"
       ],
-      "environment": {
-        "DARNER_HOME": "{runnerDir}",
-        "DARNER_GAME_DIR": "{gameExeDir}",
-        "DARNER_CACHE_DIR": "{runnerDir}/cache",
-        "DARNER_DATA_DIR": "{runnerDir}/data",
-        "DARNER_PIPELINE_BOOK": "1",
-        "DARNER_HOST_WAVE": "32"
-      },
+      "environment": [
+        "DARNER_HOME={runnerDir}",
+        "DARNER_GAME_DIR={gameExeDir}",
+        "DARNER_CACHE_DIR={runnerDir}/cache",
+        "DARNER_DATA_DIR={runnerDir}/data",
+        "DARNER_PIPELINE_BOOK=1",
+        "DARNER_HOST_WAVE=32"
+      ],
       "clearEnvironment": [
         "DARNER_CONFIG",
         "DARNER_KEYS",
@@ -783,14 +779,14 @@
       "runtimeHint": "Run victory.exe get-d3d12 in the D3D12 folder named above, or put Microsoft's D3D12Core.dll there. The fork's getter fetches the Agility SDK version it was tested with (1.614.1).",
       "runtimeFetchArgs": ["get-d3d12"],
       "launchArgs": ["play", "{gameExe}", "--series-s"],
-      "environment": {
-        "VICTORY_HOME": "{runnerDir}",
-        "VICTORY_GAME_DIR": "{gameExeDir}",
-        "VICTORY_CACHE_DIR": "{runnerDir}/cache",
-        "VICTORY_DATA_DIR": "{runnerDir}/data",
-        "VICTORY_PIPELINE_BOOK": "1",
-        "VICTORY_HOST_WAVE": "32"
-      },
+      "environment": [
+        "VICTORY_HOME={runnerDir}",
+        "VICTORY_GAME_DIR={gameExeDir}",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data",
+        "VICTORY_PIPELINE_BOOK=1",
+        "VICTORY_HOST_WAVE=32"
+      ],
       "clearEnvironment": ["VICTORY_CONFIG", "VICTORY_KEYS"],
       "settings": [
         {
@@ -844,42 +840,38 @@
       "copyFiles": [{"from": "vcruntime140.dll", "to": "native/vcruntime140.dll"}],
       "executable": "native/kelvaroq-engine.exe",
       "launchArgs": ["run", "{gameExe}", "--console", "{console}", "--execute"],
-      "environment": {
-        "VICTORY_GAME_DIR": "{gameExeDir}",
-        "VICTORY_CACHE_DIR": "{runnerDir}/cache",
-        "VICTORY_DATA_DIR": "{runnerDir}/data",
-        "VICTORY_LOG": "info"
-      },
+      "environment": [
+        "VICTORY_GAME_DIR={gameExeDir}",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data",
+        "VICTORY_LOG=info"
+      ],
       "options": [
         {
           "key": "smallPc",
           "label": "Smaller-PC memory limits",
           "description": "Kelvaroq's own limits for a card under 10 GB or a PC under 16 GB of RAM (VICTORY_TEXTURE_STAGE_MB, VICTORY_CARD_BUFFERS_MB, VICTORY_QUEUE2_LANDING_MB): smaller texture uploads and GPU buffers per frame. Off keeps the engine's own limits.",
           "on": false,
-          "environment": {
-            "VICTORY_TEXTURE_STAGE_MB": "64",
-            "VICTORY_CARD_BUFFERS_MB": "256",
-            "VICTORY_QUEUE2_LANDING_MB": "32"
-          }
+          "environment": ["VICTORY_TEXTURE_STAGE_MB=64", "VICTORY_CARD_BUFFERS_MB=256", "VICTORY_QUEUE2_LANDING_MB=32"]
         },
         {
           "key": "experimentalRender",
           "label": "Experimental memory profile",
           "description": "Kelvaroq's older test profile (--experimental-render): larger windows for VRAM transfers and small read-only resources. Its authors found it no faster on an RTX 5080.",
           "on": false,
-          "environment": {
-            "VICTORY_GPU_UPLOAD_READONLY_MB": "256",
-            "VICTORY_CARD_READONLY_MB": "128",
-            "VICTORY_RECYCLE_COMPARE_SLOTS": "1",
-            "VICTORY_GPU_CONSTANT_FILLS": "1",
-            "VICTORY_TEXTURE_NO_WAIT": "1",
-            "VICTORY_TEXTURE_SCOPED_REMAP": "1",
-            "VICTORY_DESCRIPTOR_SYNC_BATCH": "1",
-            "VICTORY_ROOT_BIND_CACHE": "1",
-            "VICTORY_RELAY_COPY_RUNS": "1",
-            "VICTORY_PIPELINE_EARLY_WITHOUT_LIBRARY": "1",
-            "VICTORY_SCOPED_CARD_BARRIERS": "1"
-          }
+          "environment": [
+            "VICTORY_GPU_UPLOAD_READONLY_MB=256",
+            "VICTORY_CARD_READONLY_MB=128",
+            "VICTORY_RECYCLE_COMPARE_SLOTS=1",
+            "VICTORY_GPU_CONSTANT_FILLS=1",
+            "VICTORY_TEXTURE_NO_WAIT=1",
+            "VICTORY_TEXTURE_SCOPED_REMAP=1",
+            "VICTORY_DESCRIPTOR_SYNC_BATCH=1",
+            "VICTORY_ROOT_BIND_CACHE=1",
+            "VICTORY_RELAY_COPY_RUNS=1",
+            "VICTORY_PIPELINE_EARLY_WITHOUT_LIBRARY=1",
+            "VICTORY_SCOPED_CARD_BARRIERS=1"
+          ]
         }
       ],
       "precache": [
@@ -924,11 +916,11 @@
       "fileSha256": {"victory.exe": "45a8140d3bde7ce45c436d300406b1b8b4ea54f28ed115f340e007eea8702531"},
       "executable": "victory.exe",
       "launchArgs": ["run", "{gameExe}", "--execute", "--console", "series-s"],
-      "environment": {
-        "VICTORY_GAME_DIR": "{gameExeDir}",
-        "VICTORY_CACHE_DIR": "{runnerDir}/cache",
-        "VICTORY_DATA_DIR": "{runnerDir}/data"
-      },
+      "environment": [
+        "VICTORY_GAME_DIR={gameExeDir}",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data"
+      ],
       "clearEnvironment": ["VICTORY_LEVELS_ON_DEMAND", "VICTORY_TEXTURE_BUDGET_MB"],
       "options": [
         {
@@ -936,7 +928,7 @@
           "label": "Load texture detail on demand",
           "description": "Loads texture levels as the game needs them (VICTORY_LEVELS_ON_DEMAND): about 3 GB less VRAM, which an 8 GB card needs. Turn it off only on a card with more memory.",
           "on": true,
-          "environment": {"VICTORY_LEVELS_ON_DEMAND": "1"}
+          "environment": ["VICTORY_LEVELS_ON_DEMAND=1"]
         }
       ],
       "settings": [
@@ -1031,7 +1023,7 @@
       "assetSha256": "9d846a59db9cd2d87d9f531ff2d45b2ddb4b7bf0a6a9a47b3c907769e9090c14",
       "executable": "openscarlett.exe",
       "launchArgs": ["run", "{gameExe}"],
-      "environment": {"OPENSCARLETT_CONSOLE_TYPE": "{consoleType}", "OPENSCARLETT_SHADER_CACHE": "{runnerDir}/cache"},
+      "environment": ["OPENSCARLETT_CONSOLE_TYPE={consoleType}", "OPENSCARLETT_SHADER_CACHE={runnerDir}/cache"],
       "clearEnvironment": ["OPENSCARLETT_FCAP", "OPENSCARLETT_AUDIO_NULL", "OPENSCARLETT_ASYNC_PSO"],
       "options": [
         {
@@ -1039,7 +1031,7 @@
           "label": "No audio device",
           "description": "Runs the game silent without opening an audio device (OPENSCARLETT_AUDIO_NULL). Try it if a game stops at start-up on audio.",
           "on": false,
-          "environment": {"OPENSCARLETT_AUDIO_NULL": "1"}
+          "environment": ["OPENSCARLETT_AUDIO_NULL=1"]
         }
       ],
       "settings": [
@@ -1104,30 +1096,30 @@
       "buildNote": "cool_fox is built from source on this PC, from a commit that was checked for malware. It needs Git, Rust and the Visual Studio C++ build tools (installed if missing) and can take a while; build times have not been measured yet.",
       "executable": "victory.exe",
       "launchArgs": ["run", "{gameExe}", "--console", "series-s", "--execute"],
-      "environment": {
-        "VICTORY_GAME_DIR": "{gameDir}",
-        "VICTORY_CACHE_DIR": "{runnerDir}/cache",
-        "VICTORY_DATA_DIR": "{runnerDir}/data",
-        "VICTORY_LOG": "warn",
-        "VICTORY_PIPELINE_BOOK": "1",
-        "VICTORY_TEXTURE_NO_WAIT": "1",
-        "VICTORY_RELAY": "2",
-        "VICTORY_WIDE_BACK": "1",
-        "VICTORY_CARD_REHASH_RUNS": "1",
-        "VICTORY_JOIN_COPIES": "1",
-        "VICTORY_INDIRECT_WINDOW": "1",
-        "VICTORY_RELAY_COPY": "1",
-        "VICTORY_CARD_STEPS": "2",
-        "VICTORY_INDIRECT_BATCH": "2",
-        "VICTORY_MAP_THREADS": "1",
-        "VICTORY_CARD_AWAKE": "1",
-        "VICTORY_SHOW_AFTER": "1",
-        "VICTORY_THIN": "1",
-        "VICTORY_JOIN_PARTS": "8",
-        "VICTORY_UPLOAD_AHEAD": "1",
-        "VICTORY_LEVELS_ON_DEMAND": "1",
-        "VICTORY_CARD_BUFFERS_MIN_KB": "64"
-      },
+      "environment": [
+        "VICTORY_GAME_DIR={gameDir}",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data",
+        "VICTORY_LOG=warn",
+        "VICTORY_PIPELINE_BOOK=1",
+        "VICTORY_TEXTURE_NO_WAIT=1",
+        "VICTORY_RELAY=2",
+        "VICTORY_WIDE_BACK=1",
+        "VICTORY_CARD_REHASH_RUNS=1",
+        "VICTORY_JOIN_COPIES=1",
+        "VICTORY_INDIRECT_WINDOW=1",
+        "VICTORY_RELAY_COPY=1",
+        "VICTORY_CARD_STEPS=2",
+        "VICTORY_INDIRECT_BATCH=2",
+        "VICTORY_MAP_THREADS=1",
+        "VICTORY_CARD_AWAKE=1",
+        "VICTORY_SHOW_AFTER=1",
+        "VICTORY_THIN=1",
+        "VICTORY_JOIN_PARTS=8",
+        "VICTORY_UPLOAD_AHEAD=1",
+        "VICTORY_LEVELS_ON_DEMAND=1",
+        "VICTORY_CARD_BUFFERS_MIN_KB=64"
+      ],
       "clearEnvironment": ["VICTORY_KEYS", "VICTORY_CONFIG", "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR"],
       "options": [
         {
@@ -1135,14 +1127,14 @@
           "label": "Author's ambient light",
           "description": "The stand-in light codec_d plays with (VICTORY_AMBIENT=0.8, VICTORY_AMBIENT_AIR=1.5), as its Play-VIctory.cmd sets on every run. Off, rooms with no lamp are black. Not the game's own lighting.",
           "on": true,
-          "environment": {"VICTORY_AMBIENT": "0.8", "VICTORY_AMBIENT_AIR": "1.5"}
+          "environment": ["VICTORY_AMBIENT=0.8", "VICTORY_AMBIENT_AIR=1.5"]
         },
         {
           "key": "rayTracing",
           "label": "Ray tracing",
           "description": "The title's own ray-traced indirect light (VICTORY_BVH_BUILDER=1): lit interiors, about a third slower, and this fork skips some of its ray-tracing shaders. The light estimate turns itself off while it runs.",
           "on": false,
-          "environment": {"VICTORY_BVH_BUILDER": "1"}
+          "environment": ["VICTORY_BVH_BUILDER=1"]
         }
       ],
       "settings": [
@@ -1233,13 +1225,13 @@
       "runtimeFile": "D3D12/D3D12Core.dll",
       "runtimeHint": "Run its own d3d12\\Get-D3D12.cmd -To the D3D12 folder named above once (it fetches Microsoft's runtime, about 22 MB), or copy that folder from a PC that already has it.",
       "launchArgs": ["run", "{gameExe}", "--execute", "--console", "{console}"],
-      "environment": {
-        "LEONIDA_CONFIG": "{runnerDir}/data/leonida.toml",
-        "LEONIDA_GAME_DIR": "{gameDir}",
-        "LEONIDA_CACHE_DIR": "{runnerDir}/cache",
-        "LEONIDA_DATA_DIR": "{runnerDir}/data",
-        "LEONIDA_PIPELINE_BOOK": "1"
-      },
+      "environment": [
+        "LEONIDA_CONFIG={runnerDir}/data/leonida.toml",
+        "LEONIDA_GAME_DIR={gameDir}",
+        "LEONIDA_CACHE_DIR={runnerDir}/cache",
+        "LEONIDA_DATA_DIR={runnerDir}/data",
+        "LEONIDA_PIPELINE_BOOK=1"
+      ],
       "clearEnvironment": [
         "VICTORY_CONFIG",
         "VICTORY_KEYS",
@@ -1255,14 +1247,14 @@
           "label": "Fewer stretched bodies",
           "description": "Mandy's -Quality: fewer stretched or jumping bodies, slower (LEONIDA_RELAY=1, LEONIDA_CARD_STEPS=0).",
           "on": false,
-          "environment": {"LEONIDA_RELAY": "1", "LEONIDA_CARD_STEPS": "0"}
+          "environment": ["LEONIDA_RELAY=1", "LEONIDA_CARD_STEPS=0"]
         },
         {
           "key": "noVignette",
           "label": "No vignette",
           "description": "Removes the dark screen edges when aiming or driving fast (LEONIDA_VIPATCH_NO_VIGNETTE).",
           "on": false,
-          "environment": {"LEONIDA_VIPATCH_NO_VIGNETTE": "1"}
+          "environment": ["LEONIDA_VIPATCH_NO_VIGNETTE=1"]
         }
       ],
       "settings": [
@@ -1374,110 +1366,110 @@
       "runtimeFile": "D3D12/D3D12Core.dll",
       "runtimeHint": "Put Microsoft's D3D12Core.dll (Agility SDK 1.620.2, from nuget.org) in the D3D12 folder named above, as its README's troubleshooting table says.",
       "launchArgs": ["run", "{gameExe}", "--console", "series-s", "--execute"],
-      "environment": {
-        "VICTORY_CONFIG": "{runnerDir}/data/victory.toml",
-        "VICTORY_CACHE_DIR": "{runnerDir}/cache",
-        "VICTORY_DATA_DIR": "{runnerDir}/data",
-        "VICTORY_GAME_DIR": "{gameDir}",
-        "VICTORY_DYNAMIC_SLOTS": "524288",
-        "VICTORY_TEXTURE_STAGE_MB": "256",
-        "VICTORY_CARD_BUFFERS_MB": "512",
-        "VICTORY_WINDOW_IDLE_MS": "2000",
-        "VICTORY_SEND_SPARE_MB": "32",
-        "VICTORY_DISPLAY_MODE": "1920x1080",
-        "VICTORY_RENDER_SCALE": "0.5",
-        "VICTORY_OWN_UPSCALER": "1",
-        "VICTORY_TEXTURE_MAX_DIM": "512",
-        "VICTORY_TEXTURE_MAX_DIM_AUX": "256",
-        "VICTORY_TEXTURE_DROP_MIPS": "0",
-        "VICTORY_TEXTURE_PRESSURE_CAP": "1",
-        "VICTORY_TEXTURE_ROOM_PERCENT": "94",
-        "VICTORY_CARD_ROOM_FOR_TARGETS_MB": "1024",
-        "VICTORY_CARD_BUFFERS_MIN_KB": "64",
-        "VICTORY_CARD_WINDOWS_MB": "0",
-        "VICTORY_MEMORY_CARD_MB": "0",
-        "VICTORY_WINDOW_KB": "512",
-        "VICTORY_WINDOW_TAILS": "1",
-        "VICTORY_POOL_BLOCK_MB": "4",
-        "VICTORY_POOL_MAX_KB": "512",
-        "VICTORY_TARGET_SWEEP": "1",
-        "VICTORY_LIBRARY_IDLE_MS": "120000",
-        "VICTORY_SNAPSHOT_POOL_MB": "128",
-        "VICTORY_EXACT_TRIM": "1",
-        "VICTORY_DSTORAGE_RAM_ACCOUNTING": "1",
-        "VICTORY_SCRATCH_SPARE_MB": "32",
-        "VICTORY_POOL_IDLE_BLOCKS": "2",
-        "VICTORY_STAGING_SPARES": "2",
-        "VICTORY_STAGING_PACK": "1",
-        "VICTORY_TILE_IDLE_RELEASE": "1",
-        "VICTORY_KEEP_FREED": "0",
-        "VICTORY_BURY_LAG": "8",
-        "VICTORY_RIPE_BLOCKS": "0",
-        "VICTORY_TEXTURE_STAGE_MS": "450",
-        "VICTORY_EARLY_TEXTURES_MS": "100",
-        "VICTORY_MAP_THREADS": "auto",
-        "VICTORY_UPLOAD_AHEAD": "1",
-        "VICTORY_SHOW_AFTER": "1",
-        "VICTORY_LEVELS_ON_DEMAND": "0",
-        "VICTORY_TEXTURE_NO_WAIT": "1",
-        "VICTORY_TEXTURE_BACK": "1",
-        "VICTORY_NO_WATCHDOG": "1",
-        "VICTORY_BVH_MISS": "1",
-        "VICTORY_PIPELINE_WAIT_MS": "5000",
-        "VICTORY_PIPELINE_WORKERS": "10",
-        "VICTORY_PIPELINE_LOWEST": "0",
-        "VICTORY_RELAY": "2",
-        "VICTORY_CARD_STEPS": "2",
-        "VICTORY_WIDE_BACK": "1",
-        "VICTORY_CARD_REHASH_RUNS": "1",
-        "VICTORY_JOIN_COPIES": "1",
-        "VICTORY_JOIN_BARRIERS": "1",
-        "VICTORY_INDIRECT_WINDOW": "1",
-        "VICTORY_RELAY_COPY": "1",
-        "VICTORY_INDIRECT_BATCH": "2",
-        "VICTORY_CARD_AWAKE": "1",
-        "VICTORY_MAX_ANISO": "4",
-        "VICTORY_WC_NO_BACK": "1",
-        "VICTORY_WC_NO_BACK_MIN_KB": "1024",
-        "VICTORY_THIN": "1",
-        "VICTORY_JOIN_PARTS": "8",
-        "VICTORY_PORT_CONSTANTS": "1",
-        "VICTORY_KBM_GTA": "1",
-        "VICTORY_HELPER_PRIORITY": "1",
-        "VICTORY_RAW_VIEW_CLAMP": "1",
-        "VICTORY_VRAM_STATS": "1",
-        "VICTORY_SKIP_PIPELINES": "02384a60fda6f2d0,731a39171b568298,6b39336022e5e663,81dc252c4d183e30,ced45910ad577dcb,2cb480030989538a,207bf7d2f14a87e6,3cf39f4495b908d0,c7aef9c89f12051f,cb90a66c7fe122aa,96d1ef386a0ddcfb,ca2c77616107b128,822e62ded676ef45,c7213dc64c67638b,d28b4922384831fe,cd34b8dd52ee5c0c,9db486cee396e315,82a2ad6d07417d36,827b309e779552d7,90a0692af4320129,9ffcaff533995118,904e7a51e3fab26c,b8e420aac4197681,dd24ff46af3ae6ee,60b09004fef7f2f1,8f9eb68d0c6dd5cf,71ab19b0a4669299,d3022ba8427bc72c,77edaab306206e9a,4518151afe8c6c09,c968414adaaeb93d,e06a21f3cea46973,b5a672a450b321e2,f16876929fa64f9f,878933b499cfa14d,75bd00da58a1615c,023439f44041b689,aff8936db59182b7,a567b9ef845fb680,409e2cddc90b6d0d,952fd529dd779b27,1a77e876755eff12,64fe9fa3cb71d57f,ce33eeaaf36bce05,cfd83392ec9ae408,3592426e3e9142d8,4a1a6cda9de2974b,14264103296aa43a",
-        "VICTORY_AMBIENT": "1.0",
-        "VICTORY_AMBIENT_FLOOR": "0.05",
-        "VICTORY_AMBIENT_ONCE": "1",
-        "VICTORY_AMBIENT_SHADE": "0.5,0.5",
-        "VICTORY_AMBIENT_AIR": "2.0",
-        "VICTORY_AMBIENT_MOST": "3",
-        "VICTORY_AMBIENT_SPECULAR": "1.0",
-        "VICTORY_SHADOW_LIFT": "0.8",
-        "VICTORY_SHARPEN": "0.55",
-        "VICTORY_LOG": "warn"
-      },
+      "environment": [
+        "VICTORY_CONFIG={runnerDir}/data/victory.toml",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data",
+        "VICTORY_GAME_DIR={gameDir}",
+        "VICTORY_DYNAMIC_SLOTS=524288",
+        "VICTORY_TEXTURE_STAGE_MB=256",
+        "VICTORY_CARD_BUFFERS_MB=512",
+        "VICTORY_WINDOW_IDLE_MS=2000",
+        "VICTORY_SEND_SPARE_MB=32",
+        "VICTORY_DISPLAY_MODE=1920x1080",
+        "VICTORY_RENDER_SCALE=0.5",
+        "VICTORY_OWN_UPSCALER=1",
+        "VICTORY_TEXTURE_MAX_DIM=512",
+        "VICTORY_TEXTURE_MAX_DIM_AUX=256",
+        "VICTORY_TEXTURE_DROP_MIPS=0",
+        "VICTORY_TEXTURE_PRESSURE_CAP=1",
+        "VICTORY_TEXTURE_ROOM_PERCENT=94",
+        "VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024",
+        "VICTORY_CARD_BUFFERS_MIN_KB=64",
+        "VICTORY_CARD_WINDOWS_MB=0",
+        "VICTORY_MEMORY_CARD_MB=0",
+        "VICTORY_WINDOW_KB=512",
+        "VICTORY_WINDOW_TAILS=1",
+        "VICTORY_POOL_BLOCK_MB=4",
+        "VICTORY_POOL_MAX_KB=512",
+        "VICTORY_TARGET_SWEEP=1",
+        "VICTORY_LIBRARY_IDLE_MS=120000",
+        "VICTORY_SNAPSHOT_POOL_MB=128",
+        "VICTORY_EXACT_TRIM=1",
+        "VICTORY_DSTORAGE_RAM_ACCOUNTING=1",
+        "VICTORY_SCRATCH_SPARE_MB=32",
+        "VICTORY_POOL_IDLE_BLOCKS=2",
+        "VICTORY_STAGING_SPARES=2",
+        "VICTORY_STAGING_PACK=1",
+        "VICTORY_TILE_IDLE_RELEASE=1",
+        "VICTORY_KEEP_FREED=0",
+        "VICTORY_BURY_LAG=8",
+        "VICTORY_RIPE_BLOCKS=0",
+        "VICTORY_TEXTURE_STAGE_MS=450",
+        "VICTORY_EARLY_TEXTURES_MS=100",
+        "VICTORY_MAP_THREADS=auto",
+        "VICTORY_UPLOAD_AHEAD=1",
+        "VICTORY_SHOW_AFTER=1",
+        "VICTORY_LEVELS_ON_DEMAND=0",
+        "VICTORY_TEXTURE_NO_WAIT=1",
+        "VICTORY_TEXTURE_BACK=1",
+        "VICTORY_NO_WATCHDOG=1",
+        "VICTORY_BVH_MISS=1",
+        "VICTORY_PIPELINE_WAIT_MS=5000",
+        "VICTORY_PIPELINE_WORKERS=10",
+        "VICTORY_PIPELINE_LOWEST=0",
+        "VICTORY_RELAY=2",
+        "VICTORY_CARD_STEPS=2",
+        "VICTORY_WIDE_BACK=1",
+        "VICTORY_CARD_REHASH_RUNS=1",
+        "VICTORY_JOIN_COPIES=1",
+        "VICTORY_JOIN_BARRIERS=1",
+        "VICTORY_INDIRECT_WINDOW=1",
+        "VICTORY_RELAY_COPY=1",
+        "VICTORY_INDIRECT_BATCH=2",
+        "VICTORY_CARD_AWAKE=1",
+        "VICTORY_MAX_ANISO=4",
+        "VICTORY_WC_NO_BACK=1",
+        "VICTORY_WC_NO_BACK_MIN_KB=1024",
+        "VICTORY_THIN=1",
+        "VICTORY_JOIN_PARTS=8",
+        "VICTORY_PORT_CONSTANTS=1",
+        "VICTORY_KBM_GTA=1",
+        "VICTORY_HELPER_PRIORITY=1",
+        "VICTORY_RAW_VIEW_CLAMP=1",
+        "VICTORY_VRAM_STATS=1",
+        "VICTORY_SKIP_PIPELINES=02384a60fda6f2d0,731a39171b568298,6b39336022e5e663,81dc252c4d183e30,ced45910ad577dcb,2cb480030989538a,207bf7d2f14a87e6,3cf39f4495b908d0,c7aef9c89f12051f,cb90a66c7fe122aa,96d1ef386a0ddcfb,ca2c77616107b128,822e62ded676ef45,c7213dc64c67638b,d28b4922384831fe,cd34b8dd52ee5c0c,9db486cee396e315,82a2ad6d07417d36,827b309e779552d7,90a0692af4320129,9ffcaff533995118,904e7a51e3fab26c,b8e420aac4197681,dd24ff46af3ae6ee,60b09004fef7f2f1,8f9eb68d0c6dd5cf,71ab19b0a4669299,d3022ba8427bc72c,77edaab306206e9a,4518151afe8c6c09,c968414adaaeb93d,e06a21f3cea46973,b5a672a450b321e2,f16876929fa64f9f,878933b499cfa14d,75bd00da58a1615c,023439f44041b689,aff8936db59182b7,a567b9ef845fb680,409e2cddc90b6d0d,952fd529dd779b27,1a77e876755eff12,64fe9fa3cb71d57f,ce33eeaaf36bce05,cfd83392ec9ae408,3592426e3e9142d8,4a1a6cda9de2974b,14264103296aa43a",
+        "VICTORY_AMBIENT=1.0",
+        "VICTORY_AMBIENT_FLOOR=0.05",
+        "VICTORY_AMBIENT_ONCE=1",
+        "VICTORY_AMBIENT_SHADE=0.5,0.5",
+        "VICTORY_AMBIENT_AIR=2.0",
+        "VICTORY_AMBIENT_MOST=3",
+        "VICTORY_AMBIENT_SPECULAR=1.0",
+        "VICTORY_SHADOW_LIFT=0.8",
+        "VICTORY_SHARPEN=0.55",
+        "VICTORY_LOG=warn"
+      ],
       "options": [
         {
           "key": "panel",
           "label": "Performance HUD (F3)",
           "description": "Frame rate, frame times and memory over the picture (VICTORY_PANEL=1), on as its own launcher starts it; F3 hides and shows it in the game.",
           "on": true,
-          "environment": {"VICTORY_PANEL": "1"}
+          "environment": ["VICTORY_PANEL=1"]
         },
         {
           "key": "ram8gb",
           "label": "8 GB RAM profile",
           "description": "Its launcher's ultra-low memory profile for 8 GB PCs (Play-4GB-VRAM.cmd 8gb): fewer slots and smaller staging and card buffers. Also needs a 32 to 40 GB page file on an SSD.",
           "on": false,
-          "environment": {
-            "VICTORY_DYNAMIC_SLOTS": "262144",
-            "VICTORY_TEXTURE_STAGE_MB": "64",
-            "VICTORY_CARD_BUFFERS_MB": "128",
-            "VICTORY_WINDOW_IDLE_MS": "1500",
-            "VICTORY_SEND_SPARE_MB": "16"
-          }
+          "environment": [
+            "VICTORY_DYNAMIC_SLOTS=262144",
+            "VICTORY_TEXTURE_STAGE_MB=64",
+            "VICTORY_CARD_BUFFERS_MB=128",
+            "VICTORY_WINDOW_IDLE_MS=1500",
+            "VICTORY_SEND_SPARE_MB=16"
+          ]
         }
       ],
       "settings": [
@@ -1637,64 +1629,64 @@
       "runtimeFile": "D3D12/D3D12Core.dll",
       "runtimeHint": "On Windows 10, run victory.exe get-d3d12 once from the install folder (it fetches Microsoft's runtime from nuget.org and keeps it only when Microsoft signed it), or copy the D3D12 folder from a PC that has one.",
       "launchArgs": ["run", "{gameExe}", "--execute", "--console", "{console}"],
-      "environment": {
-        "VICTORY_GAME_DIR": "{gameDir}",
-        "VICTORY_CACHE_DIR": "{runnerDir}/cache",
-        "VICTORY_DATA_DIR": "{runnerDir}/data",
-        "VICTORY_STREAMLINE_DIR": "{runnerDir}/streamline/bin/x64",
-        "VICTORY_DLSS_MODE": "quality",
-        "VICTORY_LOG": "warn",
-        "VICTORY_HOST_WAVE": "32",
-        "VICTORY_PIPELINE_BOOK": "1",
-        "VICTORY_THIN": "1",
-        "VICTORY_JOIN_PARTS": "8",
-        "VICTORY_RELAY": "2",
-        "VICTORY_RELAY_COPY": "1",
-        "VICTORY_WIDE_BACK": "1",
-        "VICTORY_CARD_REHASH_RUNS": "1",
-        "VICTORY_JOIN_COPIES": "1",
-        "VICTORY_CARD_STEPS": "2",
-        "VICTORY_CARD_AWAKE": "1",
-        "VICTORY_CARD_BUFFERS_MIN_KB": "64",
-        "VICTORY_INDIRECT_WINDOW": "1",
-        "VICTORY_INDIRECT_BATCH": "2",
-        "VICTORY_UPLOAD_AHEAD": "1",
-        "VICTORY_SHOW_AFTER": "1",
-        "VICTORY_MAP_THREADS": "1",
-        "VICTORY_WC_NO_BACK": "1",
-        "VICTORY_WC_NO_BACK_MIN_KB": "1024",
-        "VICTORY_SOFT_VIEWS": "copies",
-        "VICTORY_TEXTURE_POOL": "1",
-        "VICTORY_RIPE_BLOCKS": "0",
-        "VICTORY_TEXTURE_NO_WAIT": "1",
-        "VICTORY_TEXTURE_CATCHUP": "0",
-        "VICTORY_TEXTURE_STAGE_MS": "16",
-        "VICTORY_LEVELS_ON_DEMAND": "0",
-        "VICTORY_PRELUDE_UPLOADS": "1",
-        "VICTORY_SHOW_NEW_LATER": "1",
-        "VICTORY_POOL_SMALL": "0",
-        "VICTORY_TABLED_REREAD": "1",
-        "VICTORY_QUEUE_HOST_TEXTURES": "0",
-        "VICTORY_TEXSPK_PASS_MS": "8",
-        "VICTORY_PASSES_HOT": "1",
-        "VICTORY_SUBMIT_SPLIT": "1",
-        "VICTORY_ASK_FIRST": "1",
-        "VICTORY_OFF_LINE": "1",
-        "VICTORY_FAULT_UNLOCKED": "1",
-        "VICTORY_STORE_BESIDE": "1",
-        "VICTORY_GUARD_HOT": "50",
-        "VICTORY_HEAP_SYNC_FIRST": "1",
-        "VICTORY_SYNC_IN_PLACE": "1",
-        "VICTORY_SPANS_QUICK": "1",
-        "VICTORY_SYNC_FINE": "1",
-        "VICTORY_HEAP_SYNC_AT_SUBMIT": "1",
-        "VICTORY_HELPER_PRIORITY": "1",
-        "VICTORY_AMBIENT": "0.8",
-        "VICTORY_AMBIENT_AIR": "1.5",
-        "VICTORY_AMBIENT_SPECULAR": "1",
-        "VICTORY_EARLY_DEPTH": "1",
-        "VICTORY_LEAVE_OUT": "02384a60fda6f2d0,731a39171b568298"
-      },
+      "environment": [
+        "VICTORY_GAME_DIR={gameDir}",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data",
+        "VICTORY_STREAMLINE_DIR={runnerDir}/streamline/bin/x64",
+        "VICTORY_DLSS_MODE=quality",
+        "VICTORY_LOG=warn",
+        "VICTORY_HOST_WAVE=32",
+        "VICTORY_PIPELINE_BOOK=1",
+        "VICTORY_THIN=1",
+        "VICTORY_JOIN_PARTS=8",
+        "VICTORY_RELAY=2",
+        "VICTORY_RELAY_COPY=1",
+        "VICTORY_WIDE_BACK=1",
+        "VICTORY_CARD_REHASH_RUNS=1",
+        "VICTORY_JOIN_COPIES=1",
+        "VICTORY_CARD_STEPS=2",
+        "VICTORY_CARD_AWAKE=1",
+        "VICTORY_CARD_BUFFERS_MIN_KB=64",
+        "VICTORY_INDIRECT_WINDOW=1",
+        "VICTORY_INDIRECT_BATCH=2",
+        "VICTORY_UPLOAD_AHEAD=1",
+        "VICTORY_SHOW_AFTER=1",
+        "VICTORY_MAP_THREADS=1",
+        "VICTORY_WC_NO_BACK=1",
+        "VICTORY_WC_NO_BACK_MIN_KB=1024",
+        "VICTORY_SOFT_VIEWS=copies",
+        "VICTORY_TEXTURE_POOL=1",
+        "VICTORY_RIPE_BLOCKS=0",
+        "VICTORY_TEXTURE_NO_WAIT=1",
+        "VICTORY_TEXTURE_CATCHUP=0",
+        "VICTORY_TEXTURE_STAGE_MS=16",
+        "VICTORY_LEVELS_ON_DEMAND=0",
+        "VICTORY_PRELUDE_UPLOADS=1",
+        "VICTORY_SHOW_NEW_LATER=1",
+        "VICTORY_POOL_SMALL=0",
+        "VICTORY_TABLED_REREAD=1",
+        "VICTORY_QUEUE_HOST_TEXTURES=0",
+        "VICTORY_TEXSPK_PASS_MS=8",
+        "VICTORY_PASSES_HOT=1",
+        "VICTORY_SUBMIT_SPLIT=1",
+        "VICTORY_ASK_FIRST=1",
+        "VICTORY_OFF_LINE=1",
+        "VICTORY_FAULT_UNLOCKED=1",
+        "VICTORY_STORE_BESIDE=1",
+        "VICTORY_GUARD_HOT=50",
+        "VICTORY_HEAP_SYNC_FIRST=1",
+        "VICTORY_SYNC_IN_PLACE=1",
+        "VICTORY_SPANS_QUICK=1",
+        "VICTORY_SYNC_FINE=1",
+        "VICTORY_HEAP_SYNC_AT_SUBMIT=1",
+        "VICTORY_HELPER_PRIORITY=1",
+        "VICTORY_AMBIENT=0.8",
+        "VICTORY_AMBIENT_AIR=1.5",
+        "VICTORY_AMBIENT_SPECULAR=1",
+        "VICTORY_EARLY_DEPTH=1",
+        "VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298"
+      ],
       "clearEnvironment": ["VICTORY_CONFIG", "VICTORY_KEYS", "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR"],
       "options": [
         {
@@ -1702,7 +1694,7 @@
           "label": "DLSS",
           "description": "DLSS Super Resolution in place of the title's upscaling, through NVIDIA's Streamline: needs the SDK folder the card describes, and an RTX card.",
           "on": true,
-          "environment": {"VICTORY_DLSS": "1"}
+          "environment": ["VICTORY_DLSS=1"]
         }
       ],
       "settings": [
@@ -1896,28 +1888,28 @@
       "runtimeHint": "The launcher fetches Microsoft's D3D12 Agility SDK into the D3D12 folder named above on Windows 10. If that fails, put Microsoft's D3D12Core.dll there by hand.",
       "runtimeFetchFromNuget": true,
       "launchArgs": ["run", "{gameExe}", "--console", "{console}", "--execute"],
-      "environment": {
-        "VICTORY_GAME_DIR": "{gameExeDir}",
-        "VICTORY_CACHE_DIR": "{runnerDir}/cache",
-        "VICTORY_DATA_DIR": "{runnerDir}/data",
-        "VICTORY_LOG": "warn",
-        "VICTORY_TEXTURE_NO_WAIT": "1",
-        "VICTORY_RELAY": "2",
-        "VICTORY_WIDE_BACK": "1",
-        "VICTORY_CARD_REHASH_RUNS": "1",
-        "VICTORY_JOIN_COPIES": "1",
-        "VICTORY_INDIRECT_WINDOW": "1",
-        "VICTORY_RELAY_COPY": "1",
-        "VICTORY_CARD_STEPS": "2",
-        "VICTORY_INDIRECT_BATCH": "2",
-        "VICTORY_MAP_THREADS": "1",
-        "VICTORY_TITLE_PRIORITIES": "0",
-        "VICTORY_CARD_AWAKE": "1",
-        "VICTORY_SHOW_AFTER": "1",
-        "VICTORY_THIN": "1",
-        "VICTORY_JOIN_PARTS": "8",
-        "VICTORY_UPLOAD_AHEAD": "1"
-      },
+      "environment": [
+        "VICTORY_GAME_DIR={gameExeDir}",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data",
+        "VICTORY_LOG=warn",
+        "VICTORY_TEXTURE_NO_WAIT=1",
+        "VICTORY_RELAY=2",
+        "VICTORY_WIDE_BACK=1",
+        "VICTORY_CARD_REHASH_RUNS=1",
+        "VICTORY_JOIN_COPIES=1",
+        "VICTORY_INDIRECT_WINDOW=1",
+        "VICTORY_RELAY_COPY=1",
+        "VICTORY_CARD_STEPS=2",
+        "VICTORY_INDIRECT_BATCH=2",
+        "VICTORY_MAP_THREADS=1",
+        "VICTORY_TITLE_PRIORITIES=0",
+        "VICTORY_CARD_AWAKE=1",
+        "VICTORY_SHOW_AFTER=1",
+        "VICTORY_THIN=1",
+        "VICTORY_JOIN_PARTS=8",
+        "VICTORY_UPLOAD_AHEAD=1"
+      ],
       "clearEnvironment": [
         "VICTORY_CONFIG",
         "VICTORY_KEYS",
@@ -1940,34 +1932,34 @@
           "label": "Ray tracing",
           "description": "Builds the game's ray-tracing structures on the GPU (VICTORY_BVH_BUILDER=1). On in Whiplash's Team default; off is faster.",
           "on": true,
-          "environment": {"VICTORY_BVH_BUILDER": "1"}
+          "environment": ["VICTORY_BVH_BUILDER=1"]
         },
         {
           "key": "ambient",
           "label": "Ambient light estimate",
           "description": "The team's stand-in for light the title traces rays for (VICTORY_AMBIENT=0.8). Off, rooms with no lamp go dark.",
           "on": true,
-          "environment": {"VICTORY_AMBIENT": "0.8"}
+          "environment": ["VICTORY_AMBIENT=0.8"]
         },
         {
           "key": "safeMode",
           "label": "Team safe mode",
           "description": "Whiplash's safe preset: without the newer, faster submission paths (thin lists, joined parts, uploads ahead). Try it if a scene breaks.",
           "on": false,
-          "environment": {
-            "VICTORY_UNDER_WIDE": "0",
-            "VICTORY_LAND_ECHO": "0",
-            "VICTORY_THIN": "0",
-            "VICTORY_JOIN_PARTS": "1",
-            "VICTORY_UPLOAD_AHEAD": "0"
-          }
+          "environment": [
+            "VICTORY_UNDER_WIDE=0",
+            "VICTORY_LAND_ECHO=0",
+            "VICTORY_THIN=0",
+            "VICTORY_JOIN_PARTS=1",
+            "VICTORY_UPLOAD_AHEAD=0"
+          ]
         },
         {
           "key": "recordPipelines",
           "label": "Record pipelines",
           "description": "Writes down every pipeline the game makes (VICTORY_PIPELINE_BOOK=1), so a warm-up can build them before the next start.",
           "on": false,
-          "environment": {"VICTORY_PIPELINE_BOOK": "1"}
+          "environment": ["VICTORY_PIPELINE_BOOK=1"]
         }
       ],
       "settings": [
@@ -2046,13 +2038,13 @@
       "runtimeHint": "The launcher fetches Microsoft's D3D12 Agility SDK into the D3D12 folder named above on Windows 10. If that fails, put Microsoft's D3D12Core.dll there by hand.",
       "runtimeFetchFromNuget": true,
       "launchArgs": ["play", "{gameExe}", "{seriesS}"],
-      "environment": {
-        "VICTORY_HOME": "{runnerDir}",
-        "VICTORY_GAME_DIR": "{gameExeDir}",
-        "VICTORY_CACHE_DIR": "{runnerDir}/cache",
-        "VICTORY_DATA_DIR": "{runnerDir}/data",
-        "VICTORY_LOG": "warn"
-      },
+      "environment": [
+        "VICTORY_HOME={runnerDir}",
+        "VICTORY_GAME_DIR={gameExeDir}",
+        "VICTORY_CACHE_DIR={runnerDir}/cache",
+        "VICTORY_DATA_DIR={runnerDir}/data",
+        "VICTORY_LOG=warn"
+      ],
       "clearEnvironment": [
         "VICTORY_CONFIG",
         "VICTORY_KEYS",

@@ -157,9 +157,9 @@
         "runtimeFetchFromNuget": {"type": "boolean"},
         "launchArgs": {"type": "array", "items": {"type": "string"}},
         "environment": {
-          "type": "object",
-          "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
-          "additionalProperties": {"type": "string"}
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*="},
+          "description": "NAME=value, in order; tokens such as {runnerDir} allowed in the value."
         },
         "clearEnvironment": {"type": "array", "items": {"type": "string"}},
         "options": {
@@ -174,9 +174,9 @@
               "description": {"type": "string"},
               "on": {"type": "boolean"},
               "environment": {
-                "type": "object",
-                "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
-                "additionalProperties": {"type": "string"}
+                "type": "array",
+                "items": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*="},
+                "description": "NAME=value, in order; tokens such as {runnerDir} allowed in the value."
               },
               "arguments": {"type": "array", "items": {"type": "string"}},
               "offArguments": {"type": "array", "items": {"type": "string"}}
