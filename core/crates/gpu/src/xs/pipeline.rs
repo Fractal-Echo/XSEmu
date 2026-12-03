@@ -296,9 +296,12 @@ unsafe fn create(
             .map_err(|e| (e.code().0, "the host refused the translated program".to_string()))?;
     let programs = Programs::Compute { program: bound(&device.inner, program)?, threads };
     let pipeline = PipelineState { packet: [0; 8], host, programs, _root_signature: root_signature, device };
-    call.made();
     // SAFETY: the caller's contract.
-    Ok(unsafe { hand_out(pipeline, iid, out) })
+    let hr = unsafe { hand_out(pipeline, iid, out) };
+    if hr >= 0 {
+        call.made();
+    }
+    Ok(hr)
 }
 
 /// The host pipeline for `g`, its stages' DXIL in `shaders`, against the graphics root signature.
@@ -375,9 +378,12 @@ unsafe fn create_graphics_from(
     let host = pipeline_stats::time(&STATS.compiles, || host_graphics(&device.inner, &g, &dxil))?;
     let stages = programs.into_iter().map(|(s, p)| Ok((s, bound(&device.inner, p)?))).collect::<Result<_, Refusal>>()?;
     let pipeline = PipelineState { packet: [0; 8], host, programs: Programs::Graphics(stages), _root_signature: root_signature, device };
-    call.made();
     // SAFETY: the caller's contract.
-    Ok(unsafe { hand_out(pipeline, iid, out) })
+    let hr = unsafe { hand_out(pipeline, iid, out) };
+    if hr >= 0 {
+        call.made();
+    }
+    Ok(hr)
 }
 
 /// Which pixel input row each of the vertex program's parameters feeds (`translate::link`): none without a pixel program.
