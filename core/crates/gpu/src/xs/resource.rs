@@ -416,6 +416,18 @@ pub fn host_desc(console: &D3D12_RESOURCE_DESC, gpu_only: bool, typed_uav: impl 
     }
 }
 
+/// Logs a depth target the title also asked to write through UAVs, which the host makes without unordered access
+/// ([`states::host_resource_flags`]): its UAV views are null, so shaders' reads and writes through them are lost.
+fn depth_without_writes(console: &D3D12_RESOURCE_DESC) {
+    if states::depth_written_by_shaders(console.Flags.0 as u32) {
+        super::failures::failed(
+            super::com::E_NOTIMPL,
+            "ID3D12Device::CreateCommittedResource/CreatePlacedResource (a depth target shaders also write: made without its UAV, whose reads and writes are lost)",
+            || format!("{console:?}"),
+        );
+    }
+}
+
 /// The host format a texture is stored in when the title renders to or writes it (a render target or UAV) in a
 /// format the host does neither with ([`dxgi::rendered_as`]); none for every other resource.
 pub fn rendered_as(console: &D3D12_RESOURCE_DESC) -> Option<u32> {
@@ -568,6 +580,7 @@ impl Resource {
         clear: Option<&D3D12_CLEAR_VALUE>,
     ) -> windows::core::Result<Resource> {
         let host_desc = host_desc(&desc, !cpu_visible(&heap), |f| device.inner.bindless.typed_uav(f));
+        depth_without_writes(&desc);
         let host_state = D3D12_RESOURCE_STATES(states::initial_state(state, is_buffer(&desc), &host_desc) as i32);
         let gpu = &device.inner.gpu.device;
         if cpu_visible(&heap) {
@@ -629,6 +642,7 @@ impl Resource {
         clear: Option<&D3D12_CLEAR_VALUE>,
     ) -> windows::core::Result<Resource> {
         let host_desc = host_desc(&desc, true, |f| device.inner.bindless.typed_uav(f));
+        depth_without_writes(&desc);
         let host_state = D3D12_RESOURCE_STATES(states::initial_state(state, is_buffer(&desc), &host_desc) as i32);
         let gpu = &device.inner.gpu.device;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -734,6 +748,12 @@ impl Resource {
     pub fn shader_writable(&self) -> bool {
         // SAFETY: a plain query on a live resource.
         is_buffer(&self.desc) && unsafe { self.host.GetDesc() }.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    }
+
+    /// Whether the host resource takes unordered access.
+    pub fn takes_uav(&self) -> bool {
+        // SAFETY: a plain query on a live resource.
+        unsafe { self.host.GetDesc() }.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
     }
 
     /// Every host resource behind this one.

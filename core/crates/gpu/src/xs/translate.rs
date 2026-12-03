@@ -5,7 +5,10 @@
 //!
 //! A slot is translated from its bytes alone, since titles write descriptors inline: a T# is a
 //! typed texture view, a V# with a format a typed buffer view, any other V# (constant buffers
-//! included) a raw view over its range. A descriptor that names memory no live resource holds, or
+//! included) a raw view over its range. A cube T# is a cube-array view, one cube an array of one, so a
+//! translated shader samples every cube through the one shape. That binds any future path that runs a title's own DXIL:
+//! its `TextureCube` declarations would meet cube-array views, so it has to declare them as cube arrays too, or get
+//! views of its own. A descriptor that names memory no live resource holds, or
 //! that the host can't view the way the console would, mirrors as a null view.
 
 use crate::formats::descriptors::{
@@ -38,7 +41,6 @@ pub enum TexDim {
     D2Ms,
     D2MsArray,
     D3,
-    Cube,
     CubeArray,
 }
 
@@ -162,31 +164,28 @@ fn texture(t: &TextureDescriptor, target: Option<Target>) -> Twins {
     };
     let array = matches!(t.kind, ImageType::D1Array | ImageType::D2Array | ImageType::D2MsaaArray) || first_slice > 0;
     let msaa = v.samples > 1;
-    let dim =
-        match (v.dimension, t.kind) {
-            (DIMENSION_TEXTURE3D, ImageType::D3) => TexDim::D3,
-            (DIMENSION_TEXTURE3D, _) | (_, ImageType::D3) => return Twins::NULL,
-            (DIMENSION_TEXTURE1D, ImageType::D1 | ImageType::D1Array) => {
-                if array {
-                    TexDim::D1Array
-                } else {
-                    TexDim::D1
-                }
+    let dim = match (v.dimension, t.kind) {
+        (DIMENSION_TEXTURE3D, ImageType::D3) => TexDim::D3,
+        (DIMENSION_TEXTURE3D, _) | (_, ImageType::D3) => return Twins::NULL,
+        (DIMENSION_TEXTURE1D, ImageType::D1 | ImageType::D1Array) => {
+            if array {
+                TexDim::D1Array
+            } else {
+                TexDim::D1
             }
-            (DIMENSION_TEXTURE1D, _) | (_, ImageType::D1 | ImageType::D1Array) => return Twins::NULL,
-            (_, ImageType::Cube) if !msaa && slices >= 6 && slices.is_multiple_of(6) => {
-                if first_slice == 0 && slices == 6 && res_slices == 6 { TexDim::Cube } else { TexDim::CubeArray }
+        }
+        (DIMENSION_TEXTURE1D, _) | (_, ImageType::D1 | ImageType::D1Array) => return Twins::NULL,
+        (_, ImageType::Cube) if !msaa && slices >= 6 && slices.is_multiple_of(6) => TexDim::CubeArray,
+        _ if msaa => {
+            if array {
+                TexDim::D2MsArray
+            } else {
+                TexDim::D2Ms
             }
-            _ if msaa => {
-                if array {
-                    TexDim::D2MsArray
-                } else {
-                    TexDim::D2Ms
-                }
-            }
-            _ if array => TexDim::D2Array,
-            _ => TexDim::D2,
-        };
+        }
+        _ if array => TexDim::D2Array,
+        _ => TexDim::D2,
+    };
     let read = Tex {
         dim,
         format,
@@ -208,7 +207,7 @@ fn write_texture(t: &TextureDescriptor, read: Tex, v: &Viewed) -> View {
     View::Texture(match read.dim {
         TexDim::D2Ms | TexDim::D2MsArray => return View::Null,
         _ if read.plane != 0 => return View::Null,
-        TexDim::Cube | TexDim::CubeArray => Tex { dim: TexDim::D2Array, ..one },
+        TexDim::CubeArray => Tex { dim: TexDim::D2Array, ..one },
         TexDim::D3 => {
             let at_mip = (v.depth_or_array >> read.first_mip).max(1);
             let (first, last) = if t.uav_3d { (t.base_array.min(at_mip - 1), t.depth.min(at_mip - 1)) } else { (0, at_mip - 1) };
@@ -393,7 +392,7 @@ mod tests {
         cube.view = [0, u32::MAX, 0, 0, 0, 0];
         let faces = texture_at(DIMENSION_TEXTURE2D, 64, 64, 6, 1, R8G8B8A8_UNORM);
         let c = slot(&views::srv(Some(&faces.viewed), Some(&cube)), one(faces));
-        assert!(matches!(c.read, View::Texture(Tex { dim: TexDim::Cube, slices: 6, .. })));
+        assert!(matches!(c.read, View::Texture(Tex { dim: TexDim::CubeArray, slices: 6, .. })), "a cube is read as an array of one");
         assert!(matches!(c.write, View::Texture(Tex { dim: TexDim::D2Array, slices: 6, mips: 1, .. })), "a cube is written as an array");
         let moved = |a: u64, b: bool| one(r)(a, b).map(|t| Target { viewed: Viewed { address: a - 0x100, ..t.viewed }, ..t });
         assert_eq!(slot(&views::srv(Some(&r.viewed), None), moved), Twins::NULL, "a T# names a resource's start");

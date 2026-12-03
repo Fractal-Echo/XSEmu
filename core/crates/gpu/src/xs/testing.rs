@@ -450,6 +450,38 @@ mod resources {
         assert!(!flags(&up).Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), "an upload buffer can't");
     }
 
+    /// A depth target the title also asks to write through UAVs, which the host can't make, is made as a depth target
+    /// without its UAV, named under `gpu.log_failures`; its barriers to and from `UNORDERED_ACCESS` drop that state.
+    #[test]
+    fn a_depth_target_shaders_also_write_is_made_without_its_uav() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        const SITE: &str = "ID3D12Device::CreateCommittedResource/CreatePlacedResource (a depth target shaders also write: made without its UAV, whose reads and writes are lost)";
+        let Some(d) = title_device() else { return };
+        let before = crate::xs::failures::count(SITE, crate::xs::com::E_NOTIMPL);
+        let desc = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT(53),
+            DepthOrArraySize: 6,
+            Flags: D3D12_RESOURCE_FLAGS(0x8030_0006_u32 as i32),
+            ..target(64)
+        };
+        let depth = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &desc, 0x10);
+        // SAFETY: a plain query on a live resource.
+        let host = unsafe { super::host_resource(&depth).GetDesc() };
+        assert!(host.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
+        assert!(!host.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+        assert!(crate::xs::failures::count(SITE, crate::xs::com::E_NOTIMPL) > before);
+        run(&d, DIRECT, |l| {
+            transition(l, &depth, 0x10, 0x8);
+            transition(l, &depth, 0x8, 0x8);
+            let f: unsafe extern "system" fn(*mut c_void, u32, *const Barrier) -> u64 = call(l.as_raw(), "ResourceBarrier");
+            let uav = Barrier { kind: 2, flags: 0, a: depth.as_raw(), b: 0, c: 0 };
+            // SAFETY: ResourceBarrier's shape, one UAV barrier.
+            unsafe { f(l.as_raw(), 1, &uav) };
+            transition(l, &depth, 0x8, 0x10);
+        });
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// A texture the title renders to and writes in R9G9B9E5_SHAREDEXP, which the host does neither with, is stored as
     /// R16G16B16A16_FLOAT: it is made with the title's clear value, a render target view in the title's format clears
     /// it, shader views of the title's format read it with alpha 1, its footprints are the title's format's, and a copy
