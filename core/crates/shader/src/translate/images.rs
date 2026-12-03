@@ -723,9 +723,14 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
 /// (the instruction's or the S#'s FORCE_UNNORMALIZED). The level is half the log2 of the larger squared length, less
 /// the log2 of the anisotropic ratio where the S# filters anisotropically (the major length over the minor rounded up,
 /// at most MAX_ANISO_RATIO's), less BASE_LEVEL; y is that, x it clamped to the S#'s MIN_LOD and MAX_LOD, the T#'s
-/// MIN_LOD less BASE_LEVEL, and the levels from BASE_LEVEL to LAST_LEVEL; z and w are 0. Zero derivatives give -inf.
-/// The S#'s LOD bias isn't applied; how the hardware rounds the ratio and whether its levels are relative to
-/// BASE_LEVEL are unverified against RDNA2. The channels `dmask` picks go to `v[vdata]` on.
+/// MIN_LOD less BASE_LEVEL, and the levels from BASE_LEVEL to LAST_LEVEL; z and w are 0. The S#'s LOD_BIAS (signed
+/// 5.8) is added to both, as the sample would add it; ANISO_OVERRIDE with one level turns the anisotropy off; with
+/// MIP_FILTER none x is 0, the level a lookup reads (GL's definition, as radeonsi leaves it to the hardware); zero
+/// derivatives give -FLT_MAX for y, as RADV's fix-up for the hardware's value does. The ratio is rounded up from
+/// just below, so an exact ratio stays itself through the host's division and square root. How the hardware rounds
+/// the ratio, what it gives at zero derivatives and with no mip filter, and whether its levels are relative to
+/// BASE_LEVEL are unverified against RDNA2. A 128-bit T# has a depth of 1. The channels `dmask` picks go to
+/// `v[vdata]` on.
 fn lod_query(cx: &mut Ctx<'_, '_>, m: &Mimg) -> Result<()> {
     let op = Op::ImageGetLod;
     if m.tfe || m.lwe || m.d16 || m.a16 {
@@ -776,7 +781,7 @@ fn lod_query(cx: &mut Ctx<'_, '_>, m: &Mimg) -> Result<()> {
     let width_hi = cx.b.bin(BinOp::Shl, width_hi, two);
     let width = cx.b.bin(BinOp::Or, width_lo, width_hi);
     let height = field(cx, t[2], 14, 14);
-    let depth = field(cx, t[4], 0, 13);
+    let depth = if m.r128 { cx.i32(0) } else { field(cx, t[4], 0, 13) };
     let unnormalized = field(cx, s[0], 15, 1);
     let none = cx.i32(0);
     let unnormalized = cx.b.cmp(Pred::INe, unnormalized, none);
@@ -815,10 +820,20 @@ fn lod_query(cx: &mut Ctx<'_, '_>, m: &Mimg) -> Result<()> {
     let past = cx.b.cmp(Pred::IUgt, ratio, four);
     let ratio = cx.b.select(past, four, ratio);
     let ratio = cx.b.bin(BinOp::Shl, one, ratio);
+    let base = field(cx, t[3], 12, 4);
+    let last = field(cx, t[3], 16, 4);
+    let override_bit = field(cx, s[2], 29, 1);
+    let overridden = cx.b.cmp(Pred::INe, override_bit, none);
+    let single = cx.b.cmp(Pred::IEq, base, last);
+    let single = cx.b.bin(BinOp::And, overridden, single);
+    let no = cx.b.module.i1(false);
+    let aniso = cx.b.select(single, no, aniso);
     let ratio = cx.b.select(aniso, ratio, one);
     let ratio = float(cx, ratio);
     let over = cx.b.bin(BinOp::SDiv, major, minor);
     let over = unary(cx, 24, over);
+    let below = cx.f32(1.0 / 65536.0);
+    let over = cx.b.bin(BinOp::Sub, over, below);
     let over = unary(cx, 28, over);
     let n = binary(cx, 36, over, ratio);
     let half = cx.f32(0.5);
@@ -826,11 +841,20 @@ fn lod_query(cx: &mut Ctx<'_, '_>, m: &Mimg) -> Result<()> {
     let level = cx.b.bin(BinOp::Mul, level, half);
     let n = unary(cx, 23, n);
     let level = cx.b.bin(BinOp::Sub, level, n);
-    let base = field(cx, t[3], 12, 4);
-    let last = field(cx, t[3], 16, 4);
+    let shift = cx.i32(18);
+    let bias = cx.b.bin(BinOp::Shl, s[2], shift);
+    let bias = cx.b.bin(BinOp::AShr, bias, shift);
+    let bias = cx.b.cast(CastOp::SIToFP, bias, cx.t.f32);
+    let step = cx.f32(1.0 / 256.0);
+    let bias = cx.b.bin(BinOp::Mul, bias, step);
+    let level = cx.b.bin(BinOp::Add, level, bias);
     let base = float(cx, base);
     let last = float(cx, last);
     let unclamped = cx.b.bin(BinOp::Sub, level, base);
+    let nothing = cx.f32(0.0);
+    let still = cx.b.cmp(Pred::FOeq, major, nothing);
+    let lowest = cx.f32(-f32::MAX);
+    let unclamped = cx.b.select(still, lowest, unclamped);
     let s_min = fixed(cx, s[1], 0);
     let s_max = fixed(cx, s[1], 12);
     let t_min = fixed(cx, t[1], 8);
@@ -842,6 +866,9 @@ fn lod_query(cx: &mut Ctx<'_, '_>, m: &Mimg) -> Result<()> {
     let high = binary(cx, 36, s_max, levels);
     let clamped = binary(cx, 35, unclamped, low);
     let clamped = binary(cx, 36, clamped, high);
+    let mip = field(cx, s[2], 26, 2);
+    let unmipped = cx.b.cmp(Pred::IEq, mip, none);
+    let clamped = cx.b.select(unmipped, zero, clamped);
     let zero = cx.i32(0);
     let all = [cx.bitcast(clamped, cx.t.i32), cx.bitcast(unclamped, cx.t.i32), zero, zero];
     let picked: Vec<Value> = (0..4).filter(|c| m.dmask >> c & 1 != 0).map(|c| all[c]).collect();

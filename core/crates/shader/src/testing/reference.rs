@@ -1575,8 +1575,10 @@ impl State {
     /// two by two), as the translation works it out: each spatial coordinate's coarse differences across the quad (lanes
     /// 1 and 2 less lane 0) scaled by the T#'s size (not with unnormalized coordinates), the level half the log2 of the
     /// larger squared length less the log2 of the anisotropic ratio (the major length over the minor rounded up, at most
-    /// MAX_ANISO_RATIO's, where the S# filters anisotropically), less BASE_LEVEL; x that clamped to the S#'s MIN_LOD and
-    /// MAX_LOD, the T#'s MIN_LOD less BASE_LEVEL and the levels from BASE_LEVEL to LAST_LEVEL, y the level, z and w 0.
+    /// MAX_ANISO_RATIO's, where the S# filters anisotropically and ANISO_OVERRIDE with one level doesn't stop it), plus
+    /// the S#'s LOD_BIAS, less BASE_LEVEL (-FLT_MAX at zero derivatives); x that clamped to the S#'s MIN_LOD and MAX_LOD,
+    /// the T#'s MIN_LOD less BASE_LEVEL and the levels from BASE_LEVEL to LAST_LEVEL (0 with MIP_FILTER none), y the
+    /// level, z and w 0.
     fn lod_query(&mut self, m: &Mimg, t: &[u32]) -> Result<(), String> {
         let r = usize::from(m.ssamp);
         let s: Vec<u32> = (0..4).map(|k| self.s.get(r + k).copied().ok_or("an S# past the SGPRs")).collect::<Result<_, _>>()?;
@@ -1591,13 +1593,17 @@ impl State {
         }
         let width = (t[1] >> 30 | (t[2] & 0xFFF) << 2) + 1;
         let height = (t[2] >> 14 & 0x3FFF) + 1;
-        let depth = (t[4] & 0x1FFF) + 1;
+        let depth = if m.r128 { 1 } else { (t[4] & 0x1FFF) + 1 };
         let unnormalized = m.unorm || s[0] >> 15 & 1 != 0;
         let size = [width, height, depth].map(|x| if unnormalized { 1.0 } else { x as f32 });
         let fixed = |w: u32, at: u32| (w >> at & 0xFFF) as f32 * (1.0 / 256.0);
-        let aniso = s[2] >> 20 & 3 >= 2 || s[2] >> 22 & 3 >= 2;
+        let (base, last) = (t[3] >> 12 & 0xF, t[3] >> 16 & 0xF);
+        let overridden = s[2] >> 29 & 1 != 0 && base == last;
+        let aniso = (s[2] >> 20 & 3 >= 2 || s[2] >> 22 & 3 >= 2) && !overridden;
         let ratio = if aniso { (1u32 << (s[0] >> 9 & 7).min(4)) as f32 } else { 1.0 };
-        let (base, last) = ((t[3] >> 12 & 0xF) as f32, (t[3] >> 16 & 0xF) as f32);
+        let bias = ((s[2] << 18) as i32 >> 18) as f32 * (1.0 / 256.0);
+        let unmipped = s[2] >> 26 & 3 == 0;
+        let (base, last) = (base as f32, last as f32);
         let low = fixed(s[1], 0).max(fixed(t[1], 8) - base).max(0.0);
         let high = fixed(s[1], 12).min(last - base);
         let exec = self.exec();
@@ -1616,9 +1622,9 @@ impl State {
             };
             let (x, y) = (length(quad + 1), length(quad + 2));
             let (major, minor) = (x.max(y), x.min(y));
-            let n = (major / minor).sqrt().ceil().min(ratio);
-            let unclamped = major.log2() * 0.5 - n.log2() - base;
-            let clamped = unclamped.max(low).min(high);
+            let n = ((major / minor).sqrt() - 1.0 / 65536.0).ceil().min(ratio);
+            let unclamped = if major == 0.0 { -f32::MAX } else { major.log2() * 0.5 - n.log2() + bias - base };
+            let clamped = if unmipped { 0.0 } else { unclamped.max(low).min(high) };
             results.push((l, [clamped.to_bits(), unclamped.to_bits(), 0, 0]));
         }
         for (l, channels) in results {
