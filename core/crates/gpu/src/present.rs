@@ -6,7 +6,7 @@
 //! slot comes round again, two frames later, so nothing waits on the GPU to measure it.
 //!
 //! With [`Presenter::keep_frames`] on, each frame is also copied as presented (the title's frame
-//! with the overlay drawn over it) into a readback buffer of its slot, and
+//! with the overlay drawn over it) into one of three readback buffers in turn, and
 //! [`Presenter::last_kept`] reads the newest one the GPU has finished.
 
 use std::sync::Arc;
@@ -25,6 +25,9 @@ use crate::d3d;
 use crate::device::Gpu;
 
 pub const SLOTS: usize = 2;
+/// Kept frames: one more than the frames in flight, so the newest finished one is never the one
+/// being written.
+const KEPT: usize = SLOTS + 1;
 const BUFFERS: u32 = 3;
 const QUERIES: u32 = 3;
 pub const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -72,15 +75,17 @@ pub struct Presenter {
     _readback_charge: Charge,
 }
 
-/// The readback buffers frames are kept in, one per slot, mapped for their whole life.
+/// The readback buffers frames are kept in, used in turn, mapped for their whole life.
 struct Kept {
     buffers: Vec<ID3D12Resource>,
     mapped: Vec<*const u8>,
     pitch: u32,
     width: u32,
     height: u32,
-    /// The fence value of the frame each slot's buffer holds.
-    fences: [Option<u64>; SLOTS],
+    /// The fence value of the frame each buffer holds.
+    fences: [Option<u64>; KEPT],
+    /// The buffer the next frame goes in.
+    next: usize,
     _charge: Charge,
 }
 
@@ -306,7 +311,7 @@ impl Presenter {
                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                     };
                     let dst = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: std::mem::transmute_copy(&k.buffers[frame.slot]),
+                        pResource: std::mem::transmute_copy(&k.buffers[k.next]),
                         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                             PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -354,7 +359,8 @@ impl Presenter {
         unsafe { self.gpu.queue.Signal(&self.fence, self.fence_value)? };
         self.slots[frame.slot].fence_value = self.fence_value;
         if let Some(k) = &mut self.kept {
-            k.fences[frame.slot] = Some(self.fence_value);
+            k.fences[k.next] = Some(self.fence_value);
+            k.next = (k.next + 1) % KEPT;
         }
         let now = Instant::now();
         let cpu_ms = self.started.map_or(0.0, |s| now.duration_since(s).as_secs_f32() * 1000.0);
@@ -373,8 +379,10 @@ impl Presenter {
         unsafe { self.fence.GetCompletedValue() }
     }
 
-    /// Keeps every frame from now on as presented, for [`Presenter::last_kept`]: one readback
-    /// buffer per slot the size of the window, and a copy into it at the end of each frame.
+    /// Keeps every frame from now on as presented, for [`Presenter::last_kept`]: readback buffers
+    /// the size of the window, used in turn, and a copy into one at the end of each frame. A buffer
+    /// is written again three frames on, after `begin_frame` has waited for the frame two back, so
+    /// the newest finished one is never being written.
     pub fn keep_frames(&mut self) -> Result<()> {
         if self.kept.is_some() {
             return Ok(());
@@ -383,10 +391,10 @@ impl Presenter {
         let bytes = u64::from(pitch) * u64::from(self.height);
         let mut buffers = Vec::new();
         let mut mapped = Vec::new();
-        for _ in 0..SLOTS {
+        for _ in 0..KEPT {
             let b = d3d::buffer(&self.gpu.device, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST)?;
             let mut p = std::ptr::null_mut();
-            // SAFETY: a readback buffer may stay mapped; the CPU reads a slot only once its fence passed.
+            // SAFETY: a readback buffer may stay mapped; the CPU reads one only once its fence passed.
             unsafe { b.Map(0, None, Some(&mut p))? };
             buffers.push(b);
             mapped.push(p.cast::<u8>().cast_const());
@@ -397,8 +405,9 @@ impl Presenter {
             pitch,
             width: self.width,
             height: self.height,
-            fences: [None; SLOTS],
-            _charge: charge(Owner::Telemetry, Domain::Ram, bytes.next_multiple_of(BUFFER_PLACEMENT) * SLOTS as u64),
+            fences: [None; KEPT],
+            next: 0,
+            _charge: charge(Owner::Telemetry, Domain::Ram, bytes.next_multiple_of(BUFFER_PLACEMENT) * KEPT as u64),
         });
         Ok(())
     }
@@ -407,12 +416,12 @@ impl Presenter {
     pub fn last_kept(&self) -> Option<Picture> {
         let k = self.kept.as_ref()?;
         let done = self.completed();
-        let slot = (0..SLOTS).filter(|&s| k.fences[s].is_some_and(|f| f <= done)).max_by_key(|&s| k.fences[s])?;
+        let slot = (0..KEPT).filter(|&s| k.fences[s].is_some_and(|f| f <= done)).max_by_key(|&s| k.fences[s])?;
         let row = k.width as usize * 4;
         let mut rgba = Vec::with_capacity(row * k.height as usize);
         for y in 0..k.height as usize {
-            // SAFETY: the slot's copy finished and nothing writes it until this thread records the
-            // slot's next frame; each row lies inside the buffer.
+            // SAFETY: the buffer's copy finished and nothing writes it until this thread records a
+            // frame into it again; each row lies inside the buffer.
             rgba.extend_from_slice(unsafe { std::slice::from_raw_parts(k.mapped[slot].add(y * k.pitch as usize), row) });
         }
         Some(Picture { width: k.width, height: k.height, rgba })

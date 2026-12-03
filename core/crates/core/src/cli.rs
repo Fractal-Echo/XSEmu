@@ -130,7 +130,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
 
 /// `5,30,90` as times.
 fn seconds(s: &str) -> Option<Vec<Duration>> {
-    s.split(',').map(|t| t.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).map(Duration::from_secs_f64)).collect()
+    s.split(',').map(|t| t.trim().parse::<f64>().ok().filter(|v| *v >= 0.0).and_then(|v| Duration::try_from_secs_f64(v).ok())).collect()
 }
 
 #[cfg(test)]
@@ -161,6 +161,8 @@ mod tests {
             Ok(Command::Run(RunOptions { grab: Some(_), grab_at, .. })) if grab_at == [Duration::from_secs(5), Duration::from_millis(500)]
         ));
         assert!(parse(&args(&["run", "--grab-at", "5,x", "T"])).is_err());
+        assert!(parse(&args(&["run", "--grab-at", "1e30", "T"])).is_err());
+        assert!(parse(&args(&["run", "--grab-at", "inf", "T"])).is_err());
         for outside in ["/g", "../g", "a/../../g", ""] {
             assert!(parse(&args(&["run", "--grab", outside, "T"])).is_err(), "{outside}");
         }

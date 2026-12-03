@@ -32,7 +32,11 @@ impl Grab {
             return None;
         }
         self.next += reached;
-        Some(format!("at-{:04}s", self.at[self.next - 1].as_secs()))
+        let t = self.at[self.next - 1];
+        Some(match t.subsec_millis() {
+            0 => format!("at-{:04}s", t.as_secs()),
+            ms => format!("at-{:04}.{ms:03}s", t.as_secs()),
+        })
     }
 
     /// Writes `<dir>/<name>.png` and returns its path.
@@ -198,6 +202,9 @@ mod tests {
         assert_eq!(g.due(Duration::from_secs(6)), None);
         assert_eq!(g.due(Duration::from_secs(40)).as_deref(), Some("at-0030s"));
         assert_eq!(g.due(Duration::from_secs(400)), None);
+        let mut g = Grab::new(PathBuf::from("g"), vec![Duration::from_millis(200), Duration::from_millis(800)]);
+        assert_eq!(g.due(Duration::from_millis(300)).as_deref(), Some("at-0000.200s"));
+        assert_eq!(g.due(Duration::from_secs(1)).as_deref(), Some("at-0000.800s"));
     }
 
     #[test]
@@ -216,7 +223,8 @@ mod tests {
         assert!(!at_crash(Duration::from_millis(10)));
         serve_crashes();
         assert!(!at_crash(Duration::from_millis(10)), "the present thread never waits on itself");
-        let other = std::thread::spawn(|| at_crash(Duration::from_secs(5)));
+        let other = xsemu_telemetry::thread::spawn("test-crash", xsemu_telemetry::thread::Role::Title, || at_crash(Duration::from_secs(5)))
+            .unwrap();
         while !crash_wanted() {
             std::thread::yield_now();
         }

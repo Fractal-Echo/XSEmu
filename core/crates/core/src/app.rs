@@ -143,9 +143,9 @@ fn main_loop(
     let synthetic = game.is_none() && store.get(store.key::<bool>("harness.title").map_err(invalid)?);
     // A title's frames, or the synthetic title's, are what the window shows.
     let mut screen = if game.is_some() || synthetic { Some(Screen::new(&gpu.device)?) } else { None };
+    let sandbox = sandbox(opts)?;
     let mut work = match game {
         Some((folder, reserved)) => {
-            let sandbox = sandbox(opts)?;
             if store.get(store.key::<bool>("gpu.capture_shaders").map_err(invalid)?) {
                 let folder = std::path::absolute(sandbox.join("xsemu-captured-shaders"));
                 if let Err(e) = folder.and_then(|f| xsemu_gpu::xs::capture::set_folder(Some(f))) {
@@ -202,8 +202,8 @@ fn main_loop(
     let mut presenter = Presenter::new(gpu.clone(), window.hwnd(), w, h)?;
     let grab_on = store.get(store.key::<bool>("telemetry.grab").map_err(invalid)?);
     let mut grab = match &opts.grab {
-        Some(folder) => Some(Grab::new(sandbox(opts)?.join(folder), opts.grab_at.clone())),
-        None if grab_on => Some(Grab::new(sandbox(opts)?.join("xsemu-grabs"), opts.grab_at.clone())),
+        Some(folder) => Some(Grab::new(sandbox.join(folder), opts.grab_at.clone())),
+        None if grab_on => Some(Grab::new(sandbox.join("xsemu-grabs"), opts.grab_at.clone())),
         None => None,
     };
     if grab.is_some() {
@@ -390,13 +390,13 @@ fn main_loop(
     Ok(ended)
 }
 
-/// Where the title's files go: `--sandbox`, else run-sandbox beside the executable.
+/// Where the title's files go: `--sandbox`, else run-sandbox beside the executable, made absolute
+/// before the title's start moves the working directory to its package.
 fn sandbox(opts: &RunOptions) -> windows::core::Result<std::path::PathBuf> {
+    let os = |e: std::io::Error| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string());
     match &opts.sandbox {
-        Some(s) => Ok(s.clone()),
-        None => Ok(std::env::current_exe()
-            .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?
-            .with_file_name("run-sandbox")),
+        Some(s) => std::path::absolute(s).map_err(os),
+        None => Ok(std::env::current_exe().map_err(os)?.with_file_name("run-sandbox")),
     }
 }
 
