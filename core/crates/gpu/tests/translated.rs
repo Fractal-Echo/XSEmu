@@ -23,7 +23,7 @@ fn run(warp: &Warp, container: &[u8], case: &Case) -> Result<Drawn, String> {
             let vertex = draw::cover(&attributes);
             let (colour, depth) = case.targets();
             let targets = Targets { colour, depth, clear_colour: draw::CLEAR_COLOUR, clear_depth: draw::CLEAR_DEPTH };
-            warp.draw_with(&vertex, container, &case.user_data, &memory, case.out_bytes(), [PIXEL_DUMP_WIDTH, 1], targets)
+            warp.draw_with(&vertex, container, &case.b0(), &memory, case.out_bytes(), [PIXEL_DUMP_WIDTH, 1], targets)
         }
         _ if !case.images.is_empty() => {
             let images: Vec<Image> = case
@@ -39,13 +39,13 @@ fn run(warp: &Warp, container: &[u8], case: &Case) -> Result<Drawn, String> {
             let remap: Vec<u32> = (0..images.len() as u32).map(|i| IMAGES + i).collect();
             let mut bound = Bound { remap: &remap, images: &images, ..Bound::default() };
             bound.tables[0] = 0;
-            warp.run_bound(container, &case.user_data, &memory, bound, case.out_bytes(), [case.groups, 1, 1]).map(|(dump, ranges)| Drawn {
+            warp.run_bound(container, &case.b0(), &memory, bound, case.out_bytes(), [case.groups, 1, 1]).map(|(dump, ranges)| Drawn {
                 dump,
                 ranges,
                 targets: Vec::new(),
             })
         }
-        _ => warp.run_with(container, &case.user_data, &memory, case.out_bytes(), [case.groups, 1, 1]).map(|(dump, ranges)| Drawn {
+        _ => warp.run_with(container, &case.b0(), &memory, case.out_bytes(), [case.groups, 1, 1]).map(|(dump, ranges)| Drawn {
             dump,
             ranges,
             targets: Vec::new(),

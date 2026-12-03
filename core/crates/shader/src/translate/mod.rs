@@ -78,6 +78,8 @@ pub struct Translated {
     /// The root slots whose table or heap the program indexes the heap through for images (`crate::binding`): the
     /// binder fails a draw or dispatch by name where one of them is unresolved.
     pub heap_slots: Vec<u32>,
+    /// Whether the program reads its code's address from `b0` (`crate::binding::CODE_ADDRESS_DWORD`).
+    pub code_address: bool,
 }
 
 /// The shader model the translator writes (6.6: dynamic resources and `WaveSize`), and for pixel programs (6.7: wave
@@ -130,6 +132,7 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Resu
     let mut heap_slots: Vec<u32> = images.values().map(|b| b.k).collect();
     heap_slots.sort_unstable();
     heap_slots.dedup();
+    let code_address = reads_code_address(&program);
     let mut m = Module::new();
     let t = Types::new(&mut m);
     let (main, double_ext) = {
@@ -137,6 +140,7 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Resu
         let mut cx = Ctx::new(b, t, &program, layout);
         cx.dump = dump.to_vec();
         cx.images = images;
+        cx.reads_code_address = code_address;
         match (&native.io, &pixel) {
             (StageIo::Cs(io), _) => {
                 cx.threads = io.threads.iter().product();
@@ -174,9 +178,9 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Resu
             entry
         }
     };
-    if user_sgprs > 0 {
+    if user_sgprs > 0 || code_address {
         let mut cb = Resource::new(Class::Cbv, shape::CBUFFER, 0, 0, 1);
-        cb.size = user_data_bytes(user_sgprs);
+        cb.size = user_data_bytes(user_sgprs, code_address);
         entry.resources.push(cb);
     }
     if memory::uses_memory(&program) {
@@ -195,7 +199,7 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Resu
         entry.features |= 0x20000;
     }
     entry.metadata(&mut m, main);
-    Ok(Translated { container: crate::dxil::container::build(&m, &entry), user_sgprs, heap_slots })
+    Ok(Translated { container: crate::dxil::container::build(&m, &entry), user_sgprs, code_address, heap_slots })
 }
 
 /// How a console wave sits on the host's 32-lane waves.
@@ -230,8 +234,14 @@ fn host_threads(layout: Layout, threads: u32) -> u32 {
     }
 }
 
-fn user_data_bytes(user_sgprs: u8) -> u32 {
-    u32::from(user_sgprs).div_ceil(4) * 16
+fn user_data_bytes(user_sgprs: u8, code_address: bool) -> u32 {
+    let dwords = if code_address { crate::binding::CODE_ADDRESS_DWORD + 2 } else { user_sgprs.into() };
+    dwords.div_ceil(4) * 16
+}
+
+/// Whether a program reads its own address (`s_getpc_b64`).
+fn reads_code_address(program: &Program) -> bool {
+    program.blocks.iter().flat_map(|b| &b.insts).any(|i| i.op == Op::SGetpcB64)
 }
 
 /// The shader flags and `SFI0` features the module's types, operations and bound resources need, as the validator
@@ -325,6 +335,11 @@ pub(crate) struct Ctx<'m, 'p> {
     lane: Value,
     lane_bit: Value,
     user_data: Option<Value>,
+    /// Whether the program reads its code's address, and the address (i64) once the prologue has read it.
+    reads_code_address: bool,
+    code_address: Option<Value>,
+    /// The dword offset, in the program's code, of the instruction after the one being translated.
+    next: u32,
     /// EXEC's bit for this lane, for the current instruction.
     active: Option<Value>,
     /// Source 0 of the current instruction as its DPP read it.
@@ -377,6 +392,9 @@ impl<'m, 'p> Ctx<'m, 'p> {
             lane: undef,
             lane_bit: undef,
             user_data: None,
+            reads_code_address: false,
+            code_address: None,
+            next: 0,
             active: None,
             dpp: None,
             layout,
@@ -461,11 +479,19 @@ impl<'m, 'p> Ctx<'m, 'p> {
         Ok(())
     }
 
-    /// The user SGPRs from `b0`, and the directory's views in a program that reads title memory.
+    /// The user SGPRs and the code's address from `b0`, and the directory's views in a program that reads title memory.
     fn common_prologue(&mut self, users: u8) {
-        if users > 0 {
-            let handle = self.cbuffer_handle(crate::binding::USER_DATA, user_data_bytes(users));
+        if users > 0 || self.reads_code_address {
+            let handle = self.cbuffer_handle(crate::binding::USER_DATA, user_data_bytes(users, self.reads_code_address));
             self.user_data = Some(handle);
+            if self.reads_code_address {
+                let dword = crate::binding::CODE_ADDRESS_DWORD;
+                let row = self.i32((dword / 4).into());
+                let ret = self.b.module.ty(Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![self.t.i32; 4]));
+                let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[handle, row]);
+                let (lo, hi) = (self.b.extract_value(row, dword % 4), self.b.extract_value(row, dword % 4 + 1));
+                self.code_address = Some(self.join(lo, hi));
+            }
             for i in 0..users {
                 let row = self.i32(i64::from(i / 4));
                 let ret = self.b.module.ty(Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![self.t.i32; 4]));
@@ -576,8 +602,11 @@ impl<'m, 'p> Ctx<'m, 'p> {
         self.b.at(self.first[i]);
         let program = self.program;
         let block = &program.blocks[i];
+        let mut next = block.at;
         for (index, inst) in block.insts.iter().enumerate() {
             self.index = index;
+            next += u32::from(inst.words);
+            self.next = next;
             self.inst(inst)?;
         }
         match block.term {

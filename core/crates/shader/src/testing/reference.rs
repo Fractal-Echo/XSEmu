@@ -449,6 +449,7 @@ impl State {
                     continue;
                 }
                 Fields::Sop2 { sdst, src0, src1 } => self.sop2(name, *sdst, *src0, *src1)?,
+                Fields::Sop1 { sdst, .. } if name == "s_getpc_b64" => self.swrite64(*sdst, super::CODE_ADDRESS + 4 * next as u64)?,
                 Fields::Sop1 { sdst, src0 } => self.sop1(name, *sdst, *src0)?,
                 Fields::Sopk { sdst, simm16, .. } => self.sopk(name, *sdst, *simm16)?,
                 Fields::Sopc { src0, src1 } => self.sopc(name, *src0, *src1)?,
