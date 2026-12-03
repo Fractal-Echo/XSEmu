@@ -310,6 +310,8 @@ pub struct SamplerPool {
     entries: Vec<([u32; 4], u32)>,
     /// The host sampler each remap index names.
     slots: HashMap<u32, u32>,
+    /// The host samplers [`SamplerPool::pin`] holds.
+    pinned: std::collections::HashSet<u32>,
     full_said: bool,
 }
 
@@ -322,7 +324,14 @@ pub struct Placed {
 
 impl SamplerPool {
     pub fn new(capacity: u32) -> SamplerPool {
-        SamplerPool { capacity, by_bytes: HashMap::new(), entries: Vec::new(), slots: HashMap::new(), full_said: false }
+        SamplerPool {
+            capacity,
+            by_bytes: HashMap::new(),
+            entries: Vec::new(),
+            slots: HashMap::new(),
+            pinned: Default::default(),
+            full_said: false,
+        }
     }
 
     /// Points remap index `slot` at the host sampler for `words`. When every host sampler is
@@ -356,6 +365,30 @@ impl SamplerPool {
         self.entries[index as usize].1 = 1;
         self.slots.insert(slot, index);
         Placed { index, make: true }
+    }
+
+    /// The host sampler for `words`, held for as long as the pool lives: a static sampler, which translated programs
+    /// reach by its index. `None` when every host sampler is in use.
+    pub fn pin(&mut self, words: [u32; 4]) -> Option<Placed> {
+        if let Some(&index) = self.by_bytes.get(&words) {
+            if self.pinned.insert(index) {
+                self.entries[index as usize].1 += 1;
+            }
+            return Some(Placed { index, make: false });
+        }
+        let index = if (self.entries.len() as u32) < self.capacity {
+            self.entries.push((words, 0));
+            self.entries.len() as u32 - 1
+        } else {
+            let free = self.entries.iter().position(|&(_, refs)| refs == 0)?;
+            self.by_bytes.remove(&self.entries[free].0);
+            self.entries[free] = (words, 0);
+            free as u32
+        };
+        self.by_bytes.insert(words, index);
+        self.entries[index as usize].1 = 1;
+        self.pinned.insert(index);
+        Some(Placed { index, make: true })
     }
 
     /// Lets go of whatever remap index `slot` names.
@@ -546,6 +579,25 @@ mod tests {
             assert!(p.assign(slot, s(n)).make);
         }
         assert_eq!(p.assign(23, s(10)), Placed { index: 0, make: false }, "every host sampler named: the rest share the first");
+    }
+
+    #[test]
+    fn pinned_samplers_are_shared_with_slots_and_never_come_back() {
+        let mut p = SamplerPool::new(3);
+        let s = |n: u32| [n, 0, 0, 0];
+        assert_eq!(p.assign(10, s(1)), Placed { index: 0, make: true });
+        assert_eq!(p.pin(s(1)), Some(Placed { index: 0, make: false }), "a slot's S# is pinned where it is");
+        assert_eq!(p.pin(s(2)), Some(Placed { index: 1, make: true }));
+        assert_eq!(p.pin(s(2)), Some(Placed { index: 1, make: false }));
+        assert_eq!(p.refs(&s(2)), 1, "pinning again holds it once");
+        p.release(10);
+        for n in 0..100 {
+            let placed = p.assign(11, s(100 + n));
+            assert!(placed.make && placed.index == 2, "slots churn through the one sampler not pinned");
+        }
+        assert_eq!(p.pin(s(3)), None, "every host sampler held: no place for another");
+        p.release(11);
+        assert_eq!(p.pin(s(3)), Some(Placed { index: 2, make: true }));
     }
 
     #[test]

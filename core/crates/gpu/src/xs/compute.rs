@@ -10,7 +10,7 @@
 use xsemu_shader::container::native::{ExportFormat, RootParam};
 use xsemu_shader::container::{Form, HwStage, NativeProgram, Shader, StageIo};
 use xsemu_shader::dxil::container::sign;
-use xsemu_shader::translate::{Refusals, Translated, translate};
+use xsemu_shader::translate::{PlaceSampler, Refusals, Translated, translate_on_host};
 
 use super::com::{E_INVALIDARG, E_NOTIMPL, Hresult};
 
@@ -42,18 +42,23 @@ fn refuse<T>(hr: Hresult, why: impl Into<String>) -> Result<T, Refused> {
 
 /// The compute program in a container and its thread-group size: `E_INVALIDARG` for a container that is broken or
 /// holds no compute program, `E_NOTIMPL` for one whose program the Core can't take yet, with the reason.
-pub fn prepare(container: &[u8]) -> Result<(Program, [u32; 3]), Refused> {
-    let (native, program) = prepare_stage(container, &[HwStage::Cs], "compute")?;
+pub fn prepare(container: &[u8], place: &mut PlaceSampler<'_>) -> Result<(Program, [u32; 3]), Refused> {
+    let (native, program) = prepare_stage(container, &[HwStage::Cs], "compute", place)?;
     let StageIo::Cs(io) = native.io else { return refuse(E_INVALIDARG, "the compute program has no dispatch settings") };
     Ok((program, io.threads))
 }
 
 /// The first program of a container of the hardware stages `stages` (`what` names them for a refusal), translated
 /// and signed, with the program as the container holds it.
-pub fn prepare_stage(container: &[u8], stages: &[HwStage], what: &str) -> Result<(NativeProgram, Program), Refused> {
+pub fn prepare_stage(
+    container: &[u8],
+    stages: &[HwStage],
+    what: &str,
+    place: &mut PlaceSampler<'_>,
+) -> Result<(NativeProgram, Program), Refused> {
     let shader = parse(container)?;
     let native = program_of(&shader, stages, what)?;
-    Ok((native.clone(), finish(native, translate(native))?))
+    Ok((native.clone(), finish(native, translate_on_host(native, None, place))?))
 }
 
 /// A container's shader, refused when it holds no GFX10 code the Core can take.
@@ -186,7 +191,7 @@ mod tests {
         let mut native = case.native();
         native.layout =
             vec![RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 0, slot: 0 }];
-        let (p, threads) = prepare(&container(&native)).unwrap();
+        let (p, threads) = prepare(&container(&native), &mut |_| None).unwrap();
         assert_eq!(p.layout, native.layout);
         assert_eq!(threads, [case.threads, 1, 1]);
         assert!(Shader::parse(&p.dxil).is_ok());
@@ -198,7 +203,7 @@ mod tests {
 
     #[test]
     fn programs_the_core_cant_take_are_refused_with_their_reason() {
-        let refused = |bytes: &[u8]| prepare(bytes).unwrap_err();
+        let refused = |bytes: &[u8]| prepare(bytes, &mut |_| None).unwrap_err();
         assert_eq!(refused(b"not a container").hr, E_INVALIDARG);
         assert_eq!(refused(&dxbc(&[])).hr, E_INVALIDARG, "no program");
 

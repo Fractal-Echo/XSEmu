@@ -248,6 +248,7 @@ impl Physical {
             UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
         };
         watch::replaced(at, view.pages * PAGE);
+        watch::unmapped(at, view.pages * PAGE);
         if let Some((first, _)) = self.pool_of(view.page) {
             self.pools.get_mut(&first).expect("found").mapped -= 1;
             self.retire(first);
@@ -308,6 +309,7 @@ impl Physical {
         let section = Section { id: pool.id, handle: pool.section as isize, size: pool.pages * PAGE };
         sections::insert(at, len, section, n * PAGE);
         watch::replaced(at, len);
+        watch::mapped(at, len, page * PAGE);
         Ok(())
     }
 

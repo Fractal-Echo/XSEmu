@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
-use xsemu_shader::binding::{Bindings, MAX_TABLES, UavFormats};
+use xsemu_shader::binding::{Bindings, MAX_TABLES, PLAIN_SAMPLERS, UavFormats};
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
@@ -36,8 +36,9 @@ pub const BLOCKS: usize = 16;
 pub const REMAP_ENTRIES: u32 = 1 << 16;
 /// Console CBV/SRV/UAV slots the resource remap can mirror, across every shader-visible heap.
 pub const RESOURCE_REMAP_ENTRIES: u32 = 1 << 22;
-/// The host's shader-visible sampler heap: the most D3D12 allows.
-pub const SAMPLERS: u32 = 2048;
+/// The host's shader-visible sampler heap: the most D3D12 allows, half of it the samplers console slots and static
+/// samplers name and half their twins without a depth comparison.
+pub const SAMPLERS: u32 = 2 * PLAIN_SAMPLERS;
 /// The most a raw view covers: the reach of a 32-bit byte offset.
 const VIEW_BYTES: u64 = 1 << 32;
 const PAGE: u64 = 1 << 16;
@@ -246,7 +247,7 @@ impl Bindless {
             sampler_stride,
             uav_formats: uav_formats(device),
             state: Mutex::new(State {
-                samplers_pool: SamplerPool::new(SAMPLERS),
+                samplers_pool: SamplerPool::new(PLAIN_SAMPLERS),
                 ranges: {
                     let mut r = Ranges::new(descriptors / 2);
                     r.alloc(FIRST_FREE);
@@ -717,9 +718,7 @@ impl Bindless {
             Some(s) => {
                 let placed = st.samplers_pool.assign(index, *words);
                 if placed.make {
-                    let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.sampler_start + placed.index as usize * self.sampler_stride };
-                    // SAFETY: a valid description; the handle is in our sampler heap.
-                    unsafe { self.device.CreateSampler(&mirror::sampler(&s), handle) };
+                    self.make_sampler(placed.index, &s);
                 }
                 placed.index
             }
@@ -731,6 +730,31 @@ impl Bindless {
         // SAFETY: the remap holds every remap index; written under the state lock, after the
         // sampler it names is made.
         unsafe { self.remap.write(index as usize, host) };
+    }
+
+    /// The `SamplerDescriptorHeap` index of a static sampler made from `words`, held for the device's life (shared
+    /// with every slot and program of the same S#); `None` for an S# the host can't make or with every host sampler in
+    /// use.
+    pub fn static_sampler(&self, words: &[u32; 4]) -> Option<u32> {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let sampler = translate::sampler(words)?;
+        let mut st = self.lock();
+        let placed = st.samplers_pool.pin(*words)?;
+        if placed.make {
+            self.make_sampler(placed.index, &sampler);
+        }
+        drop(st);
+        Some(placed.index)
+    }
+
+    /// Makes host sampler `index` from `s`, and its twin without a depth comparison `PLAIN_SAMPLERS` above it (the
+    /// binding contract). Under the state lock, so no one names it before it is made.
+    fn make_sampler(&self, index: u32, s: &translate::Sampler) {
+        for (at, s) in [(index, *s), (index + PLAIN_SAMPLERS, translate::without_comparison(*s))] {
+            let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.sampler_start + at as usize * self.sampler_stride };
+            // SAFETY: a valid description; the handle is in our sampler heap.
+            unsafe { self.device.CreateSampler(&mirror::sampler(&s), handle) };
+        }
     }
 
     #[cfg(test)]

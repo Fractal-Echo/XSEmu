@@ -17,8 +17,8 @@
 //!   included.)
 //!
 //! What the host binds is `crate::binding`'s contract: the user SGPRs in `b0`, title memory through `b1`'s directory
-//! ([`memory`]), images through its tables and resource remap ([`images`]). LDS and sampling are refused until they're
-//! in: [`Refusal`] names the first instruction a program can't take, which is what the census counts.
+//! ([`memory`]), images through its tables and resource remap, and samplers through its sampler remap or as static
+//! samplers ([`images`]). What isn't in yet is refused: [`Refusal`] names the first instruction a program can't take, which is what the census counts.
 
 pub mod coverage;
 pub mod descriptors;
@@ -144,6 +144,12 @@ pub struct Translated {
     pub code_address: bool,
     /// Whether it loads images through their write views (typed UAV loads, `crate::binding::UavFormats`).
     pub uav_loads: bool,
+    /// The S#s of its static samplers, each once: with [`translate`]'s own places, sampler `i` is
+    /// `SamplerDescriptorHeap[i]`; [`translate_on_host`] places them where its caller says.
+    pub samplers: Vec<[u32; 4]>,
+    /// Its sample instructions. Each reads an image of an integer format, which the host doesn't filter, as the texel
+    /// under its coordinates, clamped to the image, whatever its sampler says.
+    pub samples: u32,
 }
 
 /// The shader model the translator writes (6.6: dynamic resources and `WaveSize`), and for pixel programs (6.7: wave
@@ -153,14 +159,27 @@ const PIXEL_MODEL: u32 = 7;
 
 pub use vertex::link;
 
+/// Where a static sampler with this S# is: its `SamplerDescriptorHeap` index, or none where it has no place.
+pub type PlaceSampler<'a> = dyn FnMut(&[u32; 4]) -> Option<u32> + 'a;
+
 pub fn translate(native: &NativeProgram) -> std::result::Result<Translated, Refusals> {
-    translate_with(native, &[], false, None)
+    translate_with(native, &[], false, None, None)
+}
+
+/// [`translate`] for the host: `params` as [`translate_vertex`] takes them, for a vertex program, and each static
+/// sampler at the `SamplerDescriptorHeap` index `place` gives its S#, or refused where it gives none.
+pub fn translate_on_host(
+    native: &NativeProgram,
+    params: Option<&[(u8, u8)]>,
+    place: &mut PlaceSampler<'_>,
+) -> std::result::Result<Translated, Refusals> {
+    translate_with(native, &[], false, params, Some(place))
 }
 
 /// [`translate`] for a vertex program whose `exp param<n>` feed a pixel program's input rows as `params` pairs them
 /// ([`link`]); [`translate`] links each parameter to the row its stage data names.
 pub fn translate_vertex(native: &NativeProgram, params: &[(u8, u8)]) -> std::result::Result<Translated, Refusals> {
-    translate_with(native, &[], false, Some(params))
+    translate_with(native, &[], false, Some(params), None)
 }
 
 /// The space of the test dump's UAV, `u0`: a raw buffer.
@@ -175,14 +194,14 @@ pub const PIXEL_DUMP_WIDTH: u32 = 64;
 /// thread `y * PIXEL_DUMP_WIDTH + x` of group 0. For the dispatch tests.
 #[cfg(any(test, feature = "testing"))]
 pub fn translate_dumping(native: &NativeProgram, dump: &[Operand]) -> std::result::Result<Translated, Refusals> {
-    translate_with(native, dump, false, None)
+    translate_with(native, dump, false, None, None)
 }
 
 /// [`translate_dumping`] with a 64-lane program in pairs even where [`layout`] would run it in halves, which pairs
 /// always can: for measuring what pairs cost against halves. The translator itself only ever uses [`layout`]'s choice.
 #[cfg(any(test, feature = "testing"))]
 pub fn translate_dumping_in_pairs(native: &NativeProgram, dump: &[Operand]) -> std::result::Result<Translated, Refusals> {
-    translate_with(native, dump, true, None)
+    translate_with(native, dump, true, None, None)
 }
 
 fn translate_with(
@@ -190,6 +209,7 @@ fn translate_with(
     dump: &[Operand],
     pairs: bool,
     params: Option<&[(u8, u8)]>,
+    mut host: Option<&mut PlaceSampler<'_>>,
 ) -> std::result::Result<Translated, Refusals> {
     let code = native.code_with_exports(|_| ExportFormat::Abgr32);
     let program = Program::build(&code, native.stage, native.wave).map_err(Refusal::Cfg)?;
@@ -211,8 +231,24 @@ fn translate_with(
         }
         _ => return Err(Refusal::Stage(native.stage).into()),
     };
-    let images = images::bind(&program, native)?;
-    let mut heap_slots: Vec<u32> = images.values().map(|b| b.k).collect();
+    let mut samplers: Vec<[u32; 4]> = Vec::new();
+    let mut place = |words: &[u32; 4]| {
+        let at = samplers.iter().position(|s| s == words).unwrap_or_else(|| {
+            samplers.push(*words);
+            samplers.len() - 1
+        });
+        match host.as_mut() {
+            Some(host) => host(words),
+            None => u32::try_from(at).ok().filter(|&at| at < crate::binding::PLAIN_SAMPLERS),
+        }
+    };
+    let images = images::bind(&program, native, &mut place)?;
+    let sampler_slots = images.values().filter_map(|b| match b.sampler {
+        Some(images::SamplerAt::Heap { k, .. }) => Some(k),
+        _ => None,
+    });
+    let mut heap_slots: Vec<u32> = images.values().map(|b| b.k).chain(sampler_slots).collect();
+    let samples = images.values().filter(|b| b.sampler.is_some()).count() as u32;
     heap_slots.sort_unstable();
     heap_slots.dedup();
     let uav_loads =
@@ -317,7 +353,15 @@ fn translate_with(
         entry.features |= 0x20000;
     }
     entry.metadata(&mut m, main);
-    Ok(Translated { container: crate::dxil::container::build(&m, &entry), user_sgprs, code_address, heap_slots, uav_loads })
+    Ok(Translated {
+        container: crate::dxil::container::build(&m, &entry),
+        user_sgprs,
+        code_address,
+        heap_slots,
+        uav_loads,
+        samplers,
+        samples,
+    })
 }
 
 /// How a console wave sits on the host's 32-lane waves.
@@ -373,6 +417,10 @@ fn flags(m: &Module, resources: &[Resource], double_ext: bool) -> (u64, u64) {
     if m.declares(|name| name == "dx.op.createHandleFromHeap") {
         flags |= 1 << 30;
         features |= 1 << 25;
+    }
+    if m.declares(|name| name.starts_with("dx.op.sample")) {
+        flags |= 1 << 31;
+        features |= 1 << 26;
     }
     if resources.iter().any(|r| matches!(r.shape, shape::RAW_BUFFER | shape::STRUCTURED_BUFFER)) {
         flags |= 1 << 4;

@@ -23,7 +23,8 @@
 //!   the shader also writes through, loads included (sources the translation can't tell apart are compared by console slot as the shader runs), where `k` is the root
 //!   slot and `slot` is the descriptor's byte offset in the table or heap (the load's immediate plus its SGPR offset)
 //!   divided by [`RESOURCE_STRIDE`]. Samplers likewise: `SamplerDescriptorHeap[sampler_remap[tables[k] + slot]]` with
-//!   a [`SAMPLER_STRIDE`] slot. Every remap entry names a valid view (a slot that's null or not mirrored yet names a
+//!   a [`SAMPLER_STRIDE`] slot. An S# the code builds from constants is a static sampler: the translation lists each
+//!   distinct one in `Translated::samplers` and reaches sampler `i` as `SamplerDescriptorHeap[i]` (and [`PLAIN_SAMPLERS`] above it). Every remap entry names a valid view (a slot that's null or not mirrored yet names a
 //!   shared null pair), so the shader never checks one. The shader reads an entry once per wave where
 //!   `tables[k] + slot` is the same in every lane (it comes from SGPRs), else once per lane. A table the binder
 //!   couldn't resolve holds [`UNRESOLVED`]. Images have no memory-addressed form: the binder fails a draw or dispatch
@@ -70,6 +71,10 @@ pub fn vertex_buffer(address: u64, size: u32, stride: u32) -> [u32; 4] {
 /// Bytes per descriptor in a console CBV/SRV/UAV heap, and in a sampler heap (types 1 and 4).
 pub const RESOURCE_STRIDE: u32 = 32;
 pub const SAMPLER_STRIDE: u32 = 16;
+/// How far above a host sampler its twin without a depth comparison is: a sample with no comparison reads
+/// `SamplerDescriptorHeap[s + PLAIN_SAMPLERS]` for the sampler at `s`, since the console applies an S#'s comparison only
+/// to the `_c` samples and a host comparison sampler takes only comparison samples. Half the host's sampler heap.
+pub const PLAIN_SAMPLERS: u32 = 1024;
 
 /// The contents of `b1`, as dwords in this order.
 #[repr(C)]

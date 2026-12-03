@@ -13,11 +13,12 @@ use std::collections::BTreeMap;
 use xsemu_gpu::dispatch::{Bound, Drawn, IMAGES, Image, Targets, TitleMemory, Warp};
 use xsemu_shader::container::HwStage;
 use xsemu_shader::testing::{Case, draw, suite};
-use xsemu_shader::translate::PIXEL_DUMP_WIDTH;
+use xsemu_shader::translate::{PIXEL_DUMP_WIDTH, Translated};
 
 /// Runs `container` with the case's user data and title memory, and returns the dump, the memory after it and a pixel
 /// program's render targets.
-fn run(warp: &Warp, container: &[u8], case: &Case) -> Result<Drawn, String> {
+fn run(warp: &Warp, translated: &Translated, case: &Case) -> Result<Drawn, String> {
+    let container = &translated.container[..];
     let memory: Vec<_> = case.memory.iter().map(|(address, bytes)| TitleMemory { address: *address, bytes }).collect();
     match case.stage() {
         HwStage::Ps => {
@@ -42,7 +43,7 @@ fn run(warp: &Warp, container: &[u8], case: &Case) -> Result<Drawn, String> {
                 })
                 .collect();
             let remap: Vec<u32> = (0..images.len() as u32).map(|i| IMAGES + i).collect();
-            let mut bound = Bound { remap: &remap, images: &images, ..Bound::default() };
+            let mut bound = Bound { remap: &remap, images: &images, samplers: &translated.samplers, ..Bound::default() };
             bound.tables[0] = 0;
             warp.run_bound(container, &case.b0(), &memory, bound, case.out_bytes(), [case.groups, 1, 1]).map(|(dump, ranges)| Drawn {
                 dump,
@@ -75,7 +76,7 @@ fn dxgi(gfx10: u32) -> u32 {
 fn differs(warp: &Warp, case: &Case) -> Result<bool, String> {
     eprintln!("  bisecting: {}", case.name);
     let translated = case.translate().map_err(|e| e.to_string())?;
-    let got = run(warp, &translated.container, case)?;
+    let got = run(warp, &translated, case)?;
     Ok(case.check(&got.dump, &got.ranges, &got.targets).is_err())
 }
 
@@ -97,7 +98,7 @@ fn first_difference(warp: &Warp, case: &Case) -> String {
             let before = if lo > 0 { cuts[lo - 1].1.as_str() } else { "the start" };
             let prefix = case.prefix(*end);
             let detail = prefix.translate().map_err(|e| e.to_string()).and_then(|t| {
-                let got = run(warp, &t.container, &prefix)?;
+                let got = run(warp, &t, &prefix)?;
                 Ok(prefix.check(&got.dump, &got.ranges, &got.targets).err().unwrap_or_default())
             });
             format!("first differs after `{text}` (dword {end}; before it `{before}`): {}", detail.unwrap_or_else(|e| e))
@@ -147,7 +148,7 @@ fn translated_programs_compute_what_the_reference_does() {
         eprintln!("{} ({layout})", case.name);
         let translated = case.translate().unwrap_or_else(|e| panic!("{}: {e}", case.name));
         // The pixels' system values are the host's before the first instruction, so there's nothing to bisect.
-        let verdict = run(warp, &translated.container, &case).and_then(|got| {
+        let verdict = run(warp, &translated, &case).and_then(|got| {
             case.check_inputs(&got.dump, perspective).map_err(|e| format!("{e}\n  the system values the host gave"))?;
             case.check(&got.dump, &got.ranges, &got.targets).map_err(|e| format!("{e}\n  {}", first_difference(warp, &case)))
         });

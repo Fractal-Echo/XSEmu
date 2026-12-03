@@ -85,6 +85,36 @@ fn def(program: &Program, mut block: BlockId, mut index: usize, mut reg: u8) -> 
     (Source::Many, reg)
 }
 
+/// The values of the `dwords` SGPRs from `first` as instruction `index` of block `block` reads them, where each is a
+/// constant the program writes (`s_mov_b32`, `s_mov_b64`, `s_movk_i32` or `s_bfm_b32` of constants): the S# a static
+/// sampler compiles to, for one.
+pub fn constant(program: &Program, block: BlockId, index: usize, first: u8, dwords: u8) -> Option<Vec<u32>> {
+    let value = |o: &Operand| match *o {
+        Operand::Literal(x) => Some(u64::from(x)),
+        Operand::Int(n) => Some(i64::from(n) as u64),
+        _ => None,
+    };
+    (0..dwords)
+        .map(|k| {
+            let (Source::At(b, i), reg) = def(program, block, index, first.wrapping_add(k)) else { return None };
+            let inst = &program.blocks[b as usize].insts[i];
+            match (inst.op.name(), &inst.fields) {
+                ("s_mov_b32", Fields::Sop1 { src0, .. }) => value(src0).map(|v| v as u32),
+                ("s_movk_i32", Fields::Sopk { simm16, .. }) => Some(i32::from(*simm16 as i16) as u32),
+                ("s_bfm_b32", Fields::Sop2 { src0, src1, .. }) => {
+                    let (width, offset) = (value(src0)? as u32 & 31, value(src1)? as u32 & 31);
+                    Some(((1u32 << width) - 1) << offset)
+                }
+                ("s_mov_b64", Fields::Sop1 { sdst: Operand::Sgpr(d), src0 }) => {
+                    let v = value(src0)?;
+                    Some(if reg == *d { v as u32 } else { (v >> 32) as u32 })
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 impl Origin {
     /// Its shape, without offsets or parameter numbers: what the census counts.
     pub fn shape(&self) -> String {
@@ -175,6 +205,24 @@ mod tests {
             traced(a, 12, 4),
             Origin::Indexed { param: 1, root: RootType::Table, load: (0, 1), offset: 0x50, soffset: Some(Sgpr(1)), high }
         );
+    }
+
+    #[test]
+    fn constant_sgprs_are_read_through_the_ways_compilers_build_them() {
+        let mut a = Asm::new();
+        a.sopk("s_movk_i32", Sgpr(16), 0x3092);
+        a.sop2("s_bfm_b32", Sgpr(17), Int(12), Int(12));
+        a.sop1("s_mov_b64", Sgpr(18), Literal(0x1850_0000));
+        a.sop1("s_mov_b64", Sgpr(20), Int(-2));
+        a.sop1("s_mov_b32", Sgpr(22), Sgpr(17));
+        a.sopk("s_movk_i32", Sgpr(23), 0x8000);
+        a.sop1("s_not_b32", Sgpr(24), Sgpr(16));
+        let n = native(a.finish());
+        let p = Program::build(&n.code, n.stage, n.wave).unwrap();
+        let end = p.blocks[0].insts.len();
+        assert_eq!(constant(&p, 0, end, 16, 4), Some(vec![0x3092, 0xFF_F000, 0x1850_0000, 0]), "a 64-bit literal zero-extends");
+        assert_eq!(constant(&p, 0, end, 20, 4), Some(vec![0xFFFF_FFFE, 0xFFFF_FFFF, 0xFF_F000, 0xFFFF_8000]));
+        assert_eq!(constant(&p, 0, end, 22, 3), None, "written by another operation");
     }
 
     #[test]

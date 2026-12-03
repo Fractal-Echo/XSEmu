@@ -2361,7 +2361,10 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// loads from images the program stores to (typed UAV loads), each lane reading its own texel before and after its
 /// store, and one outside the image; the first image's T# picks Z, Y, X and 1, which a write view leaves to the shader.
 /// Then the same through T#s read at SGPR offsets, which the translation tells apart from the store's as it runs: one
-/// names the stored image, one an image only read.
+/// names the stored image, one an image only read. Then samples with static samplers (built as compilers build them:
+/// `s_movk_i32`, `s_bfm_b32`, `s_mov_b64` and `s_mov_b32` of constants) at texel centres, inside and
+/// outside the images: point with wrap, mirror and clamp, bilinear with clamp and an opaque white border, of 2D, 1D and
+/// 2D array images of float formats, at level 0 and at a level past the image's one mip, and of an integer format.
 fn image_cases() -> Vec<Case> {
     use Operand::*;
     let v = Vgpr;
@@ -2470,6 +2473,45 @@ fn image_cases() -> Vec<Case> {
         let mut case = image_case(format!("image-loads-beside-stores-{wave:?}"), wave, a.finish(), images, dump, floats);
         case.memory[0].1[12..16].copy_from_slice(&(6u32 | 5 << 3 | 4 << 6 | 1 << 9 | 9 << 28).to_le_bytes());
         out.push(case);
+
+        let images = vec![
+            image(0, 56, 1, [4, 4, 1], false),
+            image(1, 22, 0, [8, 1, 1], false),
+            image(2, 71, 5, [4, 4, 2], false),
+            image(3, 60, 1, [4, 4, 1], false),
+        ];
+        let mut a = Asm::new();
+        prologue(&mut a, 4);
+        a.sopk("s_movk_i32", Sgpr(48), 1 << 3 | 2 << 6);
+        a.sop2("s_bfm_b32", Sgpr(49), Int(12), Int(12));
+        a.sop1("s_mov_b64", Sgpr(50), Int(0));
+        let bilinear = [2 | 6 << 3, 0xFFF << 12, 1 << 20 | 1 << 22, 2 << 30];
+        for (k, x) in bilinear.into_iter().enumerate() {
+            a.sop1("s_mov_b32", Sgpr(52 + k as u8), Literal(x));
+        }
+        a.v("v_and_b32", 40, &[Int(15), v(0)]);
+        a.v("v_add_nc_u32", 40, &[Int(-4), v(40)]);
+        a.v("v_lshrrev_b32", 41, &[Int(4), v(0)]);
+        a.v("v_add_nc_u32", 41, &[Int(-1), v(41)]);
+        for (d, s, scale) in [(42, 40, 0.25f32), (43, 41, 0.25), (44, 40, 0.125)] {
+            a.v("v_cvt_f32_i32", d, &[v(s)]);
+            a.v("v_add_f32", d, &[Float(crate::isa::InlineFloat::Half), v(d)]);
+            a.v("v_mul_f32", d, &[Literal(scale.to_bits()), v(d)]);
+        }
+        a.v("v_mov_b32", 45, &[Float(crate::isa::InlineFloat::One)]);
+        a.v("v_mov_b32", 46, &[v(42)]);
+        a.v("v_mov_b32", 47, &[v(43)]);
+        a.v("v_and_b32", 48, &[Int(1), v(0)]);
+        a.v("v_cvt_f32_u32", 48, &[v(48)]);
+        a.v("v_add_f32", 48, &[Literal(0.4f32.to_bits()), v(48)]);
+        a.image("image_sample_lz", 4, 42, 8, 48, 0xF, 1);
+        a.image("image_sample_lz", 8, 42, 8, 52, 0xF, 1);
+        a.image("image_sample_l", 12, 44, 16, 48, 0x1, 0);
+        a.image("image_sample_lz", 13, 46, 24, 52, 0xF, 5);
+        a.image("image_sample_lz", 17, 42, 32, 48, 0xF, 1);
+        let dump: Vec<Operand> = (4..21).map(v).collect();
+        let floats = (4..21).map(|r| r < 17).collect();
+        out.push(image_case(format!("image-samples-{wave:?}"), wave, a.finish(), images, dump, floats));
     }
     out
 }

@@ -49,6 +49,9 @@ pub struct Census {
     /// Native programs translated to DXIL, and the rest by every reason the translator gave: programs, and the
     /// instructions each reason stopped.
     pub translated: u64,
+    /// Sample instructions in translated programs, and those programs: each reads an integer-format image as its
+    /// nearest texel, clamped.
+    pub samples: (u64, u64),
     pub refused: BTreeMap<String, u64>,
     pub refused_instructions: BTreeMap<String, u64>,
     /// 64-lane programs in blocks by stage and the set of operations that reach across their halves ("ps: mask test +
@@ -169,7 +172,11 @@ impl Census {
                 Err(e) => *self.cfg_failed.entry(cfg_key(e, &n.code)).or_default() += 1,
             }
             match translated {
-                Ok(_) => self.translated += 1,
+                Ok(t) => {
+                    self.translated += 1;
+                    self.samples.0 += u64::from(t.samples);
+                    self.samples.1 += u64::from(t.samples > 0);
+                }
                 Err(e) => {
                     for (r, n) in &e.0 {
                         *self.refused.entry(r.to_string()).or_default() += 1;
@@ -378,6 +385,13 @@ impl fmt::Display for Census {
         refused.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         for (k, n) in refused {
             writeln!(out, "  refused, {k}: {n} programs, {} instructions", self.refused_instructions.get(k).copied().unwrap_or(0))?;
+        }
+        if self.samples.0 > 0 {
+            writeln!(
+                out,
+                "  samples translated: {} instructions in {} programs, an integer-format image read as its nearest texel, clamped",
+                self.samples.0, self.samples.1
+            )?;
         }
         let mut cross: Vec<_> = self.cross_half.iter().collect();
         cross.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));

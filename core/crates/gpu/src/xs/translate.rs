@@ -243,6 +243,14 @@ fn address_mode(clamp: u32) -> u32 {
     }
 }
 
+/// `s` without its depth comparison: what a sample with no comparison reads, since the console applies an S#'s
+/// comparison only to the `_c` samples and a host comparison sampler takes only comparison samples.
+pub fn without_comparison(s: Sampler) -> Sampler {
+    let reduction = s.filter >> 7 & 3;
+    let filter = if reduction == 1 { s.filter & !(3 << 7) } else { s.filter };
+    Sampler { filter, comparison: 1, ..s }
+}
+
 /// The host sampler an S# describes, or none when `words` isn't one. A border colour from the
 /// heap's border table reads as transparent black.
 pub fn sampler(words: &[u32; 4]) -> Option<Sampler> {
@@ -451,6 +459,23 @@ mod tests {
         assert_eq!(slot(&words([0; 8]), one(r)), Twins::NULL);
         assert_eq!(slot(&words([u32::MAX; 8]), one(r)), Twins::NULL);
         assert_eq!(sampler(&[u32::MAX; 4]), None);
+    }
+
+    #[test]
+    fn a_samplers_twin_drops_only_its_depth_comparison() {
+        let s = Sampler {
+            filter: 0x95,
+            address: [1, 2, 3],
+            mip_lod_bias: 0.5,
+            max_anisotropy: 1,
+            comparison: 4,
+            border: [1.0; 4],
+            min_lod: 0.0,
+            max_lod: 8.0,
+        };
+        assert_eq!(without_comparison(s), Sampler { filter: 0x15, comparison: 1, ..s });
+        let min = Sampler { filter: 0x115, ..s };
+        assert_eq!(without_comparison(min).filter, 0x115, "a minimum reduction isn't a comparison");
     }
 
     #[test]
