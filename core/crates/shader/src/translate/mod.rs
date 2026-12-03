@@ -16,9 +16,9 @@
 //!   (Halves would let the scalar state of the two host waves part at any whole-mask test, EXEC skips and loops
 //!   included.)
 //!
-//! What the host binds (the shader ABI, this far): the program's user SGPRs as the constant buffer `b0, space 0`, dword
-//! `i` for `s[i]`. Memory, LDS, images and exports are refused until their binding is in: [`Refusal`] names the first
-//! instruction a program can't take, which is what the census counts.
+//! What the host binds is `crate::binding`'s contract: the user SGPRs in `b0`, title memory through `b1`'s directory
+//! ([`memory`]), images through its tables and resource remap ([`images`]). LDS and sampling are refused until they're
+//! in: [`Refusal`] names the first instruction a program can't take, which is what the census counts.
 
 pub mod coverage;
 pub mod descriptors;
