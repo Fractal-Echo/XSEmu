@@ -2901,7 +2901,9 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// Then D16 and A16 loads and stores (of fewer than four channels, the rest written as 0) of unorm, uint and float
 /// images. Then samples through T#s read at SGPR offsets beside a store (out of the image, so the texels stay as filled):
 /// one names the stored image, filtered in the shader through its write view (bilinear with clamp, point with wrap,
-/// bilinear with mirror and an opaque white border, inside and outside the image), and one an image only read. Then each
+/// bilinear with mirror and an opaque white border, and point when magnifying and bilinear when minifying, also by
+/// `image_sample_l` at level 0 and 2.5, inside and outside the image), and one an image only read (point sampled: the
+/// host's bilinear weights off texel centres round its own way). Then each
 /// 32-bit image atomic, returning the value before it and not, on uint, sint and float images (a
 /// float image's in compare-exchange loops), one with A16, each lane at its own texel. Gathers come before the atomics:
 /// one channel of an RGBA8 unorm and an RGBA8 uint image with wrap and with mirror and clamp, and of an R32 float 2D
@@ -3156,6 +3158,7 @@ fn image_cases() -> Vec<Case> {
             [2 | 2 << 3, 0xFFF << 12, 1 << 20 | 1 << 22, 0],
             [0, 0xFFF << 12, 0, 0],
             [1 | 6 << 3, 0xFFF << 12, 1 << 20 | 1 << 22, 2 << 30],
+            [2 | 2 << 3, 0xFFF << 12, 1 << 22, 0],
         ];
         for (k, x) in samplers.into_iter().flatten().enumerate() {
             a.sop1("s_mov_b32", Sgpr(48 + k as u8), Literal(x));
@@ -3176,7 +3179,14 @@ fn image_cases() -> Vec<Case> {
         a.image("image_sample_lz", 8, 42, 16, 52, 0xF, 1);
         a.image("image_sample_lz", 12, 42, 16, 56, 0xF, 1);
         a.image("image_sample_lz", 16, 42, 24, 52, 0x7, 1);
-        let dump: Vec<Operand> = (4..19).map(v).collect();
+        for (d, lod) in [(20u8, 0.0f32), (24, 2.5)] {
+            a.v("v_mov_b32", 46, &[v(42)]);
+            a.v("v_mov_b32", 47, &[v(43)]);
+            a.v("v_mov_b32", 48, &[Literal(lod.to_bits())]);
+            a.image("image_sample_l", d, 46, 16, 60, 0xF, 1);
+        }
+        a.image("image_sample_l", 28, 46, 24, 52, 0xF, 1);
+        let dump: Vec<Operand> = (4..19).chain(20..32).map(v).collect();
         let floats = vec![true; dump.len()];
         out.push(image_case(format!("image-samples-beside-stores-{wave:?}"), wave, a.finish(), images, dump, floats));
 

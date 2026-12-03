@@ -637,6 +637,36 @@ fn samples_translate_to_valid_dxil() {
     }
 }
 
+/// Samples beside a store whose T#s the translation tells apart from the store's only as it runs, one with an S# from a
+/// sampler table and one from a sampler heap: through the write view each filters in the shader as its S# says then.
+#[test]
+fn samples_beside_a_store_with_an_s_sharp_from_a_table_or_heap_translate_to_valid_dxil() {
+    use crate::container::native::{RootParam, RootType};
+    let param = |root, user_data, slot| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot };
+    for wave in [Wave::W32, Wave::W64] {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        a.sop1("s_mov_b32", Operand::Sgpr(1), Operand::Int(0));
+        a.sop1("s_mov_b32", Operand::Sgpr(3), Operand::Int(0));
+        a.smem("s_load_dwordx4", 44, 0, 16, None);
+        a.smem("s_load_dwordx4", 48, 2, 0, Some(Operand::Sgpr(10)));
+        a.image("image_store", 4, 0, 24, 0, 0x1, 1);
+        a.image("image_sample_lz", 4, 0, 16, 44, 0xF, 1);
+        a.image("image_sample_l", 8, 0, 16, 48, 0xF, 1);
+        let mut p = cs(a.finish(), 8);
+        p.wave = wave;
+        p.layout = vec![
+            param(RootType::Table, 0, 0),
+            param(RootType::SamplerHeap, 2, 3),
+            param(RootType::Table, 4, 1),
+            param(RootType::ResourceHeap, 6, 2),
+        ];
+        let t = translate(&p).unwrap_or_else(|e| panic!("{e}"));
+        assert!(t.samplers.is_empty());
+        check(&format!("samples-beside-a-store-{wave:?}"), &t);
+    }
+}
+
 /// Gathers of one channel at level 0, plain and compared, of a 2D image and a 2D array, with D16 results and A16
 /// addresses, with a static S# and one from a sampler heap; a compared gather whose S# compares with NEVER gives 0.
 #[test]
@@ -753,25 +783,29 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
         "image_load_mip with a mip load from an image a store may reach through another descriptor"
     );
     let beside = "from an image a store may reach through another descriptor";
-    for (name, words, why) in [
-        ("image_sample_l", [0, 0xFFF << 12, 0, 0], "a sample at other than level 0"),
-        ("image_sample_d", [0, 0xFFF << 12, 0, 0], "a sample at other than level 0"),
-        ("image_sample_lz", [1 << 9, 0xFFF << 12, 0, 0], "an anisotropic sample"),
-        ("image_sample_lz", [0, 0xFFF << 12, 2 << 20, 0], "an anisotropic sample"),
-        ("image_sample_lz", [0, 0xFFF << 12, 2 << 22, 0], "an anisotropic sample"),
-        ("image_sample_lz", [1 << 29, 0xFFF << 12, 0, 0], "a min or max filtered sample"),
-        ("image_sample_lz", [0, 0xFFF << 12 | 0x100, 0, 0], "a sample past level 0"),
-        ("image_sample_lz", [0, 0xFFF << 12, 0x80, 0], "a sample past level 0"),
-        ("image_sample_lz", [0, 0xFFF << 12, 0, 3 << 30], "a sample with a border colour from the table"),
-    ] {
-        let refused = refusal(&|a| {
+    let sample_beside = |name: &str, words: [u32; 4]| {
+        refusal(&|a| {
             for (k, &x) in words.iter().enumerate() {
                 a.sop1("s_mov_b32", Operand::Sgpr(48 + k as u8), Operand::Literal(x));
             }
             a.image("image_store", 4, 0, 8, 0, 0x1, 1);
             a.image(name, 8, 0, 16, 48, 0xF, 1);
-        });
-        assert_eq!(refused, format!("{name} with {why} {beside}"));
+        })
+    };
+    assert_eq!(
+        sample_beside("image_sample_d", [0, 0xFFF << 12, 0, 0]),
+        format!("image_sample_d with a sample at other than level 0 {beside}")
+    );
+    for words in [
+        [1 << 9, 0xFFF << 12, 0, 0],
+        [0, 0xFFF << 12, 2 << 20, 0],
+        [0, 0xFFF << 12, 2 << 22, 0],
+        [1 << 29, 0xFFF << 12, 0, 0],
+        [0, 0xFFF << 12 | 0x100, 0, 0],
+        [0, 0xFFF << 12, 0x80, 0],
+        [0, 0xFFF << 12, 0, 3 << 30],
+    ] {
+        assert_eq!(sample_beside("image_sample_lz", words), "translated", "the S# is read as the program runs: {words:x?}");
     }
     let gather = |a: &mut crate::testing::Asm, name: &str, srsrc: u8, dmask: u8, dim: u8| {
         for (k, x) in [0, 0xFFF << 12, 0, 0].into_iter().enumerate() {
