@@ -19,8 +19,15 @@
 //! attribute, so the one-attribute rule holds. Views in a 64 KiB-page reservation are all one page,
 //! so a placeholder piece is only ever split off, never joined again; releasing the reservation
 //! frees each piece.
+//!
+//! A graphics reservation of 64 KiB pages with nothing committed is a placeholder too, so the page
+//! pools can remap into it. The title's commits there are pages of the Core's own, allocated and
+//! from sections of their own charged to `title.graphics`, mapped like the title's, so the
+//! memory stays sections the GPU can open whatever the pieces;
+//! each is freed once no view of it is left (decommitted, or remapped over). A page given again
+//! after it was freed is zeroed when committed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,6 +64,9 @@ struct Pool {
     mapped: u64,
     /// Which of its pages are allocated, a bit each.
     used: Vec<u64>,
+    /// Whose pages it holds: the title's (`title.heap`), or its graphics commits'
+    /// (`title.graphics`); the two never share a section.
+    owner: Owner,
     _charge: Charge,
 }
 
@@ -92,9 +102,14 @@ struct Physical {
     /// By first page number.
     pools: BTreeMap<u64, Pool>,
     views: BTreeMap<u64, View>,
+    /// The pages commits took, with how many views each has.
+    committed: BTreeMap<u64, u64>,
+    /// Pages freed since they were last given, whose contents are someone's.
+    dirty: BTreeSet<u64>,
 }
 
-static PHYSICAL: Mutex<Physical> = Mutex::new(Physical { pools: BTreeMap::new(), views: BTreeMap::new() });
+static PHYSICAL: Mutex<Physical> =
+    Mutex::new(Physical { pools: BTreeMap::new(), views: BTreeMap::new(), committed: BTreeMap::new(), dirty: BTreeSet::new() });
 
 const HOST_PAGE: u64 = 0x1000;
 
@@ -127,6 +142,11 @@ fn physical() -> std::sync::MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Gives the committed page at `at` the title's protection `protect`, as its `VirtualProtect`.
+fn title_protect(at: u64, protect: u32) -> Result<(), u32> {
+    watch::virtual_protect(at, PAGE, protect).map(|_| ()).map_err(|e| e.code().0 as u32 & 0xffff)
+}
+
 impl Physical {
     /// The pool holding `page`, and the page's index in it.
     fn pool_of(&self, page: u64) -> Option<(u64, u64)> {
@@ -135,7 +155,7 @@ impl Physical {
     }
 
     /// A section of `pages` page numbers, at the lowest free page numbers that fit.
-    fn new_pool(&mut self, pages: u64) -> Result<u64, u32> {
+    fn new_pool(&mut self, pages: u64, owner: Owner) -> Result<u64, u32> {
         let mut first = FIRST;
         for (&start, pool) in &self.pools {
             if start - first >= pages {
@@ -165,7 +185,8 @@ impl Physical {
             section: section.0 as usize,
             mapped: 0,
             used: vec![0; pages.div_ceil(64) as usize],
-            _charge: charge_section(Owner::TitleHeap, bytes),
+            owner,
+            _charge: charge_section(owner, bytes),
         };
         self.pools.insert(first, pool);
         Ok(first)
@@ -176,6 +197,11 @@ impl Physical {
     /// big, the bigger of what one has free and what the budget allows; fewer than asked then,
     /// and an error if none could be had.
     fn allocate(&mut self, count: u64, clusters: bool, budget: u64) -> Result<Vec<u64>, u32> {
+        self.take(Owner::TitleHeap, count, clusters, budget)
+    }
+
+    /// [`Physical::allocate`] from `owner`'s sections.
+    fn take(&mut self, owner: Owner, count: u64, clusters: bool, budget: u64) -> Result<Vec<u64>, u32> {
         if count == 0 || (clusters && !count.is_multiple_of(CLUSTER)) {
             return Err(ERROR_INVALID_PARAMETER);
         }
@@ -183,7 +209,7 @@ impl Physical {
         let roomiest = self
             .pools
             .iter()
-            .filter(|_| !clusters)
+            .filter(|(_, p)| !clusters && p.owner == owner)
             .map(|(&first, p)| (p.free_pages(), first))
             .filter(|&(free, _)| free > 0)
             .max_by_key(|&(free, first)| (free, std::cmp::Reverse(first)));
@@ -193,7 +219,7 @@ impl Physical {
             // All of them from one, or, short of budget, more than a new section could give.
             Some((_, first)) if free >= count || free >= fresh => first,
             _ if fresh == 0 => return Err(ERROR_NOT_ENOUGH_MEMORY),
-            _ => match self.new_pool(fresh) {
+            _ => match self.new_pool(fresh, owner) {
                 Ok(first) => first,
                 Err(code) => roomiest.map(|(_, first)| first).ok_or(code)?,
             },
@@ -225,6 +251,7 @@ impl Physical {
                 continue;
             }
             pool.set(n, false);
+            self.dirty.insert(page);
             freed += 1;
             self.retire(first);
         }
@@ -235,6 +262,8 @@ impl Physical {
     fn retire(&mut self, first: u64) {
         if self.pools.get(&first).is_some_and(|p| p.mapped == 0 && p.free_pages() == p.pages) {
             let pool = self.pools.remove(&first).expect("present");
+            let gone: Vec<u64> = self.dirty.range(first..first + pool.pages).copied().collect();
+            gone.iter().for_each(|page| _ = self.dirty.remove(page));
             // SAFETY: the section's handle, closed once, with no view of it left.
             let _ = unsafe { CloseHandle(HANDLE(pool.section as *mut c_void)) };
         }
@@ -243,6 +272,9 @@ impl Physical {
     /// Takes the view at `at` away, putting the placeholder back.
     fn unmap(&mut self, at: u64) -> Result<(), u32> {
         let Some(view) = self.views.remove(&at) else { return Ok(()) };
+        if let Some(views) = self.committed.get_mut(&view.page) {
+            *views -= 1;
+        }
         sections::remove(at, view.pages * PAGE);
         // SAFETY: a view this module mapped over a placeholder at `at`.
         let unmapped = unsafe {
@@ -305,6 +337,9 @@ impl Physical {
             return Err(last_error());
         }
         self.views.insert(at, View { page, pages, cache });
+        if let Some(views) = self.committed.get_mut(&page) {
+            *views += 1;
+        }
         let pool = self.pools.get_mut(&first).expect("found");
         pool.mapped += 1;
         let section = Section { id: pool.id, handle: pool.section as isize, size: pool.pages * PAGE };
@@ -389,6 +424,56 @@ impl Physical {
         failed.map_or(Ok((mapped, unmapped)), Err)
     }
 
+    /// Frees the pages commits took that no view is left of.
+    fn sweep(&mut self) {
+        let gone: Vec<u64> = self.committed.iter().filter(|&(_, &views)| views == 0).map(|(&page, _)| page).collect();
+        for page in gone {
+            self.committed.remove(&page);
+            self.free(&[page]);
+        }
+    }
+
+    /// Commits [at, at + len), whole pages of a graphics reservation, with the host protection
+    /// `protect`: pages already committed there get it, every placeholder piece a page of its own
+    /// from the commits' sections, zeroed, from at most `budget` bytes more. Refused where a page
+    /// pool's page is remapped. Each is mapped with every access and then given `protect`, so the
+    /// title can raise it again later, and pages armed for write tracking stay armed.
+    fn commit(&mut self, at: u64, len: u64, protect: u32, cache: u32, budget: u64) -> Result<(), u32> {
+        let mut again = Vec::new();
+        let mut fresh = Vec::new();
+        for va in (at..at + len).step_by(PAGE as usize) {
+            match self.page_at(va) {
+                Some((page, _)) if self.committed.contains_key(&page) => again.push(va),
+                Some(_) => return Err(ERROR_INVALID_PARAMETER),
+                None => fresh.push(va),
+            }
+        }
+        if !fresh.is_empty() {
+            let given = self.take(Owner::TitleGraphics, fresh.len() as u64, false, budget)?;
+            given.iter().for_each(|&page| _ = self.committed.insert(page, 0));
+            if given.len() < fresh.len() {
+                self.sweep();
+                return Err(ERROR_NOT_ENOUGH_MEMORY);
+            }
+            for (&va, &page) in fresh.iter().zip(&given) {
+                let dirty = self.dirty.remove(&page);
+                let placed = self.place(va, page, 1, PAGE_EXECUTE_READWRITE.0, cache).and_then(|()| {
+                    if dirty {
+                        // SAFETY: the page just mapped with every access at `va`, all of it.
+                        unsafe { std::ptr::write_bytes(va as *mut u8, 0, PAGE as usize) };
+                    }
+                    title_protect(va, protect)
+                });
+                if let Err(code) = placed {
+                    fresh.iter().take_while(|&&a| a != va).chain([&va]).for_each(|&a| _ = self.unmap(a));
+                    self.sweep();
+                    return Err(code);
+                }
+            }
+        }
+        again.into_iter().try_for_each(|va| title_protect(va, protect))
+    }
+
     /// Unmaps every view in [base, base + len), or none if one only partly is: a view is one
     /// page, unmapped whole.
     fn unmap_range(&mut self, base: u64, len: u64) -> Result<(), u32> {
@@ -407,24 +492,46 @@ impl Physical {
 
 /// `XMemAllocatePhysicalPages` for at most `budget` bytes more.
 pub fn allocate(count: u64, clusters: bool, budget: u64) -> Result<Vec<u64>, u32> {
-    physical().allocate(count, clusters, budget)
+    let mut p = physical();
+    let given = p.allocate(count, clusters, budget)?;
+    given.iter().for_each(|page| _ = p.dirty.remove(page));
+    Ok(given)
 }
 
+/// Frees the title's pages in `pages`; never the ones its commits took.
 pub fn free(pages: &[u64]) -> usize {
-    physical().free(pages)
+    let mut p = physical();
+    let title: Vec<u64> = pages.iter().copied().filter(|page| !p.committed.contains_key(page)).collect();
+    p.free(&title)
 }
 
 pub fn map(at: u64, page: Option<u64>, pages: u64, protect: u32, cache: u32) -> Result<(), u32> {
     let mut p = physical();
-    match page {
+    let done = match page {
         Some(page) => p.map(at, page, pages, protect, cache),
         None => p.unmap(at),
-    }
+    };
+    p.sweep();
+    done
 }
 
-/// Unmaps every view in a mappable reservation, then releases its placeholders, every piece.
+/// Commits [at, at + len) of a graphics reservation: see [`Physical::commit`].
+pub fn commit(at: u64, len: u64, protect: u32, cache: u32, budget: u64) -> Result<(), u32> {
+    physical().commit(at, len, protect, cache, budget)
+}
+
+/// Decommits [at, at + len) of a remappable reservation: its views are unmapped, and the pages
+/// commits took freed with their last view.
+pub fn decommit(at: u64, len: u64) -> Result<(), u32> {
+    let mut p = physical();
+    let done = p.unmap_range(at, len);
+    p.sweep();
+    done
+}
+
+/// Unmaps every view in a remappable reservation, then releases its placeholders, every piece.
 pub fn release(base: u64, len: u64) -> bool {
-    let _ = physical().unmap_range(base, len);
+    let _ = decommit(base, len);
     let mut at = base;
     let mut all = true;
     while at < base + len {
@@ -443,16 +550,14 @@ pub fn release(base: u64, len: u64) -> bool {
 /// Applies a batch of remaps for the GPU's page pools (`xsemu_memory::pages`), all or none, each
 /// remap's pages given the host protection in `protect`, under one lock.
 pub fn remap(batch: &[Remap], protect: &[u32]) -> Result<(), RemapError> {
-    let (mapped, unmapped) = physical().remap(batch, protect)?;
+    let mut p = physical();
+    let done = p.remap(batch, protect);
+    p.sweep();
+    drop(p);
+    let (mapped, unmapped) = done?;
     pages::STATS.mapped.fetch_add(mapped, Ordering::Relaxed);
     pages::STATS.unmapped.fetch_add(unmapped, Ordering::Relaxed);
     Ok(())
-}
-
-/// Unmaps the views in [base, base + len), as a decommit of mapped memory does; none if a view
-/// is only partly in it.
-pub fn unmap_range(base: u64, len: u64) -> Result<(), u32> {
-    physical().unmap_range(base, len)
 }
 
 #[cfg(test)]

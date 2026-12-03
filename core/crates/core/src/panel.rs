@@ -107,18 +107,7 @@ fn background_compiles() -> Row {
 
 fn translation_cache() -> Row {
     let c = &xsemu_shader::cache::STATS;
-    if !xsemu_shader::cache::enabled() {
-        return Row::new("translation cache", "off (gpu.shader_cache)");
-    }
-    let unwritten = get(&c.unwritten);
-    let text = format!(
-        "{} read back, {} new, {} stale, {} kept, {unwritten} not written",
-        get(&c.hits),
-        get(&c.misses),
-        get(&c.stale),
-        get(&c.kept)
-    );
-    flagged("translation cache", text, unwritten > 0)
+    flagged("translation cache", xsemu_shader::cache::describe(), get(&c.unwritten) > 0)
 }
 
 fn storage() -> Section {
