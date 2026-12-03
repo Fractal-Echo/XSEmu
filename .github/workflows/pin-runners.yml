@@ -13,8 +13,12 @@
 # literals, so a quote or a newline is refused: otherwise an upstream publisher could put code in
 # this repository's next build).
 #
+# A pin that also names files inside its asset (fileSha256) moves with them: the script downloads the
+# new asset, checks it against the digest and hashes those files out of it. A forge that refuses one
+# runner (a DMCA block's 451) skips that runner only.
+#
 # After the rewrite the diff must be nothing but those literal lines (releaseTag, assetSha256 and,
-# when it moved, assetName). Only then does the job build
+# when they moved, assetName and the fileSha256 hashes). Only then does the job build
 # and test it, open the day's PR and merge it itself. A wider diff is thrown away unbuilt — it means
 # the script changed behaviour, which is a human's decision, not something to compile and push.
 #
@@ -80,7 +84,7 @@ jobs:
             # to one issue so a repeated failure comments instead of filing a new one every night
             {
               echo "The daily pin run found newer upstream releases, but the rewrite touched more than the"
-              echo "releaseTag, assetSha256 and assetName lines, so it was thrown away unbuilt — code an upstream"
+              echo "releaseTag, assetSha256, assetName and fileSha256 lines, so it was thrown away unbuilt — code an upstream"
               echo "repository can influence is never compiled by this job."
               echo
               echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

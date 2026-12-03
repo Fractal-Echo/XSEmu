@@ -8,6 +8,7 @@
 //! its identity; what binds is each program's own root layout.
 
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -57,12 +58,21 @@ fn visibility(stage: Stage) -> D3D12_SHADER_VISIBILITY {
 pub struct PipelineState {
     packet: [u32; 8],
     host: Pending<Result<ID3D12PipelineState, Refusal>>,
-    pub programs: Programs,
+    /// Shared with the pipelines derived from it, which run the same programs.
+    pub programs: Arc<Programs>,
     /// The console's primitives its draws expand through its geometry shader.
     pub expanded: Expanded,
     /// The title's root signature, kept as the pipeline's identity; `None` when it gave none.
     _root_signature: Option<ComPtr<RootSignature>>,
+    /// What a graphics pipeline was built from, for the pipelines derived from it; `None` for compute.
+    source: Option<Arc<Source>>,
     device: ComPtr<Device>,
+}
+
+/// A graphics pipeline's state and its programs' DXIL, which its host pipeline was compiled from.
+pub struct Source {
+    g: Graphics,
+    dxil: Arc<Vec<(Stage, Vec<u8>)>>,
 }
 
 /// A translated program as a pipeline binds it.
@@ -104,9 +114,10 @@ impl PipelineState {
         PipelineState {
             packet: [0; 8],
             host: Pending::ready(Ok(host)),
-            programs: Programs::Graphics(stages),
+            programs: Arc::new(Programs::Graphics(stages)),
             expanded: Expanded::None,
             _root_signature: None,
+            source: None,
             device,
         }
     }
@@ -336,7 +347,15 @@ unsafe fn make_compute(
         unsafe { d.CreateComputePipelineState(&desc) }.map_err(|e| (e.code().0, "the host refused the translated program".to_string()))
     })?;
     let programs = Programs::Compute { program: bound(&device.inner, program)?, threads };
-    let pipeline = PipelineState { packet: [0; 8], host, programs, expanded: Expanded::None, _root_signature: root_signature, device };
+    let pipeline = PipelineState {
+        packet: [0; 8],
+        host,
+        programs: Arc::new(programs),
+        expanded: Expanded::None,
+        _root_signature: root_signature,
+        source: None,
+        device,
+    };
     // SAFETY: the caller's contract.
     let hr = unsafe { hand_out(pipeline, iid, out) };
     if hr >= 0 {
@@ -456,26 +475,128 @@ unsafe fn make_graphics(
     out: *mut *mut c_void,
     mut call: pipeline_stats::Call,
 ) -> Result<Hresult, Refusal> {
-    let root =
-        graphics_root(&device.inner).map_err(|hr| (hr, "the host refused the binding contract's graphics root signature".to_string()))?;
     let mut programs = programs;
     let dxil: Vec<(Stage, Vec<u8>)> = programs.iter_mut().map(|(s, p)| (*s, std::mem::take(&mut p.dxil))).collect();
-    let stages = dxil.iter().map(|(s, _)| s.name()).collect::<Vec<_>>().join(" and ");
-    let g = *g;
-    let host =
-        compiled(&device, "ID3D12Device::CreatePipelineState (a graphics pipeline's compile)", format!("{stages} programs"), move |d| {
-            let shaders: Vec<(Stage, &[u8])> = dxil.iter().map(|(s, code)| (*s, &code[..])).collect();
-            stream_pipeline(d, &root, &g, &shaders)
-        })?;
+    let source = Arc::new(Source { g: *g, dxil: Arc::new(dxil) });
+    let host = host_graphics_from(&device, &source)?;
     let stages = programs.into_iter().map(|(s, p)| Ok((s, bound(&device.inner, p)?))).collect::<Result<_, Refusal>>()?;
     let pipeline = PipelineState {
         packet: [0; 8],
         host,
-        programs: Programs::Graphics(stages),
+        programs: Arc::new(Programs::Graphics(stages)),
         expanded: g.expanded(),
         _root_signature: root_signature,
+        source: Some(source),
         device,
     };
+    // SAFETY: the caller's contract.
+    let hr = unsafe { hand_out(pipeline, iid, out) };
+    if hr >= 0 {
+        call.made();
+    }
+    Ok(hr)
+}
+
+/// The host pipeline for `source`, compiled as [`compiled`] does.
+fn host_graphics_from(device: &ComPtr<Device>, source: &Arc<Source>) -> Result<Pending<Result<ID3D12PipelineState, Refusal>>, Refusal> {
+    let root =
+        graphics_root(&device.inner).map_err(|hr| (hr, "the host refused the binding contract's graphics root signature".to_string()))?;
+    let stages = source.dxil.iter().map(|(s, _)| s.name()).collect::<Vec<_>>().join(" and ");
+    let source = source.clone();
+    compiled(device, "ID3D12Device::CreatePipelineState (a graphics pipeline's compile)", format!("{stages} programs"), move |d| {
+        let shaders: Vec<(Stage, &[u8])> = source.dxil.iter().map(|(s, code)| (*s, &code[..])).collect();
+        stream_pipeline(d, &root, &source.g, &shaders)
+    })
+}
+
+/// `CreateDerivedGraphicsPipelineStateX(base, count, changes, iid, out)`: a pipeline running `base`'s programs with
+/// some of its state replaced. `changes` holds `count` records, each a `u32` kind and the state it replaces
+/// ([`graphics::derive`]); the kinds seen so far are a depth-stencil and a blend state, one record a call. No record copies `base`; more
+/// than one, or other kinds, are refused by name.
+pub unsafe extern "system" fn create_derived_graphics_x(
+    p: *mut Com<Device>,
+    base: *mut c_void,
+    count: u32,
+    changes: *const u32,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    // SAFETY: the title's base pipeline, changes and out pointer.
+    let made = unsafe { derive_graphics(p, base, count, changes, iid, out) };
+    if made.is_err() && !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    outcome(made, "ID3D12Device::CreateDerivedGraphicsPipelineStateX", |why| {
+        // SAFETY: the title's changes, read only to describe a failure.
+        let kind = (!changes.is_null()).then(|| unsafe { changes.read_unaligned() });
+        format!(
+            "p = {p:?}, base = {base:?}, count = {count}, changes = {changes:?} (kind {kind:?}), iid = {:?}, out = {out:?}: {why}",
+            iid_of(iid)
+        )
+    })
+}
+
+/// `CreateDerivedComputePipelineStateX`, refused by name with its arguments: its change records' layout is unseen, so
+/// nothing is read or written through its pointers.
+pub extern "system" fn create_derived_compute_x(
+    p: *mut Com<Device>,
+    base: *mut c_void,
+    count: u32,
+    changes: *const u32,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    let why = "a derived compute pipeline, whose change records the Core hasn't seen".to_string();
+    outcome(Err((E_NOTIMPL, why)), "ID3D12Device::CreateDerivedComputePipelineStateX", |why| {
+        format!("p = {p:?}, base = {base:?}, count = {count}, changes = {changes:?}, iid = {iid:?}, out = {out:?}: {why}")
+    })
+}
+
+/// # Safety
+/// `base` is null or a live COM object, `changes` null or `count` records as the title lays them out; `iid` and
+/// `out` are as for [`hand_out`].
+unsafe fn derive_graphics(
+    p: *mut Com<Device>,
+    base: *mut c_void,
+    count: u32,
+    changes: *const u32,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Result<Hresult, Refusal> {
+    let _scope = owner_scope(Owner::TitleGraphics);
+    let call = pipeline_stats::Call::start();
+    // SAFETY: the caller's contract.
+    let base = unsafe { super::com::downcast::<PipelineState>(base) }.ok_or((E_INVALIDARG, "no base pipeline".to_string()))?;
+    let source = base.inner.source.as_ref().ok_or((E_INVALIDARG, "a base pipeline that isn't graphics".to_string()))?;
+    if count > 1 {
+        return Err((E_NOTIMPL, format!("{count} change records")));
+    }
+    let mut g = source.g;
+    if count == 1 {
+        if changes.is_null() {
+            return Err((E_INVALIDARG, "no change record".to_string()));
+        }
+        // SAFETY: the caller's contract: a record's kind.
+        let kind = unsafe { changes.read_unaligned() };
+        let bytes = graphics::change_bytes(kind).ok_or_else(|| (E_NOTIMPL, format!("a change record of kind {kind}")))?;
+        // SAFETY: the caller's contract: the record holds its kind's state.
+        let record = unsafe { std::slice::from_raw_parts(changes.cast::<u8>(), bytes) };
+        g = graphics::derive(g, record).map_err(refused)?;
+    }
+    let device = device_of(p)?;
+    let source = Arc::new(Source { g, dxil: source.dxil.clone() });
+    let host = host_graphics_from(&device, &source)?;
+    let pipeline = PipelineState {
+        packet: [0; 8],
+        host,
+        programs: base.inner.programs.clone(),
+        expanded: base.inner.expanded,
+        _root_signature: base.inner._root_signature.clone(),
+        source: Some(source),
+        device,
+    };
+    let mut call = call;
     // SAFETY: the caller's contract.
     let hr = unsafe { hand_out(pipeline, iid, out) };
     if hr >= 0 {

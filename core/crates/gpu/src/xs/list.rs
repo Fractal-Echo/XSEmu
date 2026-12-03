@@ -356,7 +356,7 @@ impl Recorder {
         };
         let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
         let pso = &pipeline.inner;
-        let Programs::Compute { program, threads } = &pso.programs else {
+        let Programs::Compute { program, threads } = &*pso.programs else {
             return Err((E_INVALIDARG, "the pipeline set is a graphics pipeline".into()));
         };
         let host = pso.host()?;
@@ -403,7 +403,7 @@ impl Recorder {
         };
         let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
         let _scope = owner_scope(Owner::TitleGraphics);
-        let Programs::Graphics(stages) = &pipeline.inner.programs else {
+        let Programs::Graphics(stages) = &*pipeline.inner.programs else {
             return Err((E_INVALIDARG, "the pipeline set is a compute pipeline".into()));
         };
         let host = pipeline.inner.host()?;

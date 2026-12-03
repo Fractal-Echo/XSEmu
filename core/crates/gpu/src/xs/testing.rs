@@ -3506,6 +3506,34 @@ mod compute {
         // SAFETY: as above.
         let quad = take(unsafe { f(d.as_raw(), &desc(&quads), &IID_PIPELINE_STATE, &mut out) }, out);
         assert!(!quad.as_raw().is_null(), "quads through the geometry shader");
+        let derive: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const u32, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateDerivedGraphicsPipelineStateX");
+        let additive = crate::xs::graphics::TargetBlend {
+            enable: 1,
+            src: 5,
+            dst: 2,
+            op: 1,
+            src_alpha: 1,
+            dst_alpha: 2,
+            op_alpha: 1,
+            logic_op: 4,
+            write_mask: 0xF,
+            ..Default::default()
+        };
+        let blend = crate::xs::graphics::Blend { targets: [additive; 8], ..Default::default() };
+        let mut record = vec![2u32];
+        // SAFETY: a plain struct's bytes.
+        let bytes = unsafe { std::slice::from_raw_parts((&raw const blend).cast::<u32>(), size_of_val(&blend) / 4) };
+        record.extend_from_slice(bytes);
+        let mut out = std::ptr::dangling_mut::<c_void>();
+        // SAFETY: the method's shape: a base pipeline, one change record (kind 2, a blend description).
+        let derived = take(unsafe { derive(d.as_raw(), pipeline.as_raw(), 1, record.as_ptr(), &IID_PIPELINE_STATE, &mut out) }, out);
+        assert!(!derived.as_raw().is_null(), "the base's programs with additive blending");
+        record[0] = 3;
+        let mut out = std::ptr::dangling_mut::<c_void>();
+        // SAFETY: as above.
+        assert_eq!(unsafe { derive(d.as_raw(), pipeline.as_raw(), 1, record.as_ptr(), &IID_PIPELINE_STATE, &mut out) }, E_NOTIMPL);
+        assert!(out.is_null(), "a change of a kind the Core doesn't read");
         let rt = super::resources::committed(&d, D3D12_HEAP_TYPE_DEFAULT, &super::resources::target(16), 0x4);
         let (_rtvs, rtv) = super::resources::rtv_heap(&d);
         let make_rtv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) = call(d.as_raw(), "CreateRenderTargetView");
@@ -3535,6 +3563,8 @@ mod compute {
                 draw(raw, 8, 2, 0, 0);
                 topology(raw, 4);
                 set_pipeline(raw, pipeline.as_raw());
+                draw(raw, 3, 1, 0, 0);
+                set_pipeline(raw, derived.as_raw());
                 draw(raw, 3, 1, 0, 0);
             }
         });

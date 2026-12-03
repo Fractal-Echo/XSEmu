@@ -13,7 +13,7 @@ with `XSEMU_COVERAGE_UNBUILT=1` and `--nocapture` to list the trapped methods by
 <!-- table -->
 | Interface | Slots | Built | Trapped |
 |---|---|---|---|
-| `ID3D12Device` | 139 | 92 | 47 |
+| `ID3D12Device` | 139 | 94 | 45 |
 | `ID3D12CommandQueue` | 38 | 28 | 10 |
 | `ID3D12GraphicsCommandList` | 150 | 84 | 66 |
 | `ID3D12XboxDmaCommandList` | 34 | 28 | 6 |
