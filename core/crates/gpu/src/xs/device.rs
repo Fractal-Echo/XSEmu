@@ -87,8 +87,8 @@ pub struct Device {
     pub code: super::code::CodeArena,
     /// The page pools the title registered.
     pub page_pools: super::pages::Pools,
-    /// The memory model's page remap, once it has one.
-    pub remapper: Mutex<Option<Arc<dyn super::pages::Remapper>>>,
+    /// The memory model's page remap; tests put their own.
+    pub remap: Mutex<xsemu_memory::pages::Remapper>,
     _null_constant_buffer: Region,
 }
 
@@ -113,6 +113,7 @@ impl Device {
             return;
         }
         let _scope = owner_scope(Owner::TitleGraphics);
+        let _placing = super::resource::placing();
         match Resource::placed_at(device, address, *desc, 0, None) {
             Ok(r) => {
                 let r = ComPtr::new(r);
@@ -181,7 +182,7 @@ impl Device {
             graphics_root: OnceLock::new(),
             code: Default::default(),
             page_pools: Default::default(),
-            remapper: Mutex::new(None),
+            remap: Mutex::new(xsemu_memory::pages::remap),
             _null_constant_buffer: null_cb,
         })
     }
@@ -642,6 +643,7 @@ unsafe extern "system" fn create_placed_x(
         }
         // SAFETY: as above.
         let clear = unsafe { clear.as_ref() };
+        let _placing = super::resource::placing();
         hand_resource(Resource::placed_at(me(p), address, *desc, state, clear), iid, out)
     })();
     // SAFETY: the title's inputs, read only to describe a failure.
@@ -1381,6 +1383,7 @@ unsafe extern "system" fn create_placed(
         };
         // SAFETY: the title's clear value, or null.
         let clear = unsafe { clear.as_ref() };
+        let _placing = super::resource::placing();
         hand_resource(Resource::placed_at(me(p), address, *desc, state, clear), iid, out)
     })();
     // SAFETY: the title's inputs, read only to describe a failure.

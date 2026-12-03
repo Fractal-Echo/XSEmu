@@ -297,6 +297,15 @@ impl<T: Copy> AddressIndex<T> {
             .max_by_key(|((_, serial), _)| *serial)
             .map(|(&(_, serial), &(_, _, v))| (serial, v))
     }
+
+    /// The buffers holding any of `[start, end)`, with their serials.
+    pub fn buffers_over(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, T)> + '_ {
+        let lowest = start.saturating_sub(self.longest.saturating_sub(1));
+        self.by_start
+            .range((lowest, 0)..(end, 0))
+            .filter(move |(_, (e, b, _))| *b && start < *e)
+            .map(|(&(_, serial), &(_, _, v))| (serial, v))
+    }
 }
 
 /// The host's sampler heap shared by the console's sampler slots: one host sampler per distinct S#
@@ -617,5 +626,10 @@ mod tests {
         assert_eq!(a.find(base + 0x2_0000, false), Some((4, 't')));
         assert_eq!(a.find(base + 0x2_0000, true), Some((1, 'a')), "a buffer lookup skips the texture");
         assert_eq!(a.find(base + 0x1_0000, false), None, "a texture is found at its start only");
+        let over = |s: u64, e: u64| a.buffers_over(s, e).map(|(serial, _)| serial).collect::<Vec<_>>();
+        assert_eq!(over(base + 0x3_0000, base + 0x5_0000), [1], "the range's start inside an older buffer");
+        assert_eq!(over(base + 0x1_0000, base + 0x1_0001), [1, 2]);
+        assert!(over(base + 0x4_0000, base + 0x5_0000).is_empty(), "the texture and the bytes past every buffer");
+        assert!(over(base - 0x1000, base).is_empty());
     }
 }
