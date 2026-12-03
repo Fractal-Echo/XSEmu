@@ -195,7 +195,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 return LRESULT(0);
             }
             WM_CHAR => {
-                if let Some(c) = char::from_u32(wparam.0 as u32).filter(|c| !c.is_control()) {
+                if let Some(c) = char::from_u32(wparam.0 as u32) {
                     send(Event::Char(c));
                 }
             }
@@ -228,11 +228,13 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             WM_TIMER if wparam.0 == FOLLOW_TIMER => follow(hwnd, s),
             WM_ERASEBKGND => return LRESULT(1),
             WM_CLOSE => {
-                send(Event::Closed);
                 let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
+            // Also how a child hears its host went: the host's destruction destroys it, with no
+            // WM_CLOSE first.
             WM_DESTROY => {
+                send(Event::Closed);
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
@@ -263,6 +265,95 @@ fn follow(hwnd: HWND, s: &mut State) {
             s.placed = placed;
             let (x, y, w, h) = placed;
             let _ = SetWindowPos(hwnd, None, x, y, w.max(1), h.max(1), SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+
+    use super::*;
+
+    /// A host window on a thread of its own that pumps its messages, as the launcher's view does:
+    /// its handle, and the thread to end with `end`.
+    fn host() -> (isize, u32, std::thread::JoinHandle<()>) {
+        let (tx, rx) = channel();
+        let pump = std::thread::spawn(move || {
+            // SAFETY: a hidden window of a system class on this thread, then its message loop.
+            unsafe {
+                let h = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!("host"),
+                    WS_OVERLAPPEDWINDOW,
+                    0,
+                    0,
+                    800,
+                    450,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("a host window");
+                let _ = tx.send((h.0 as isize, GetCurrentThreadId()));
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+        });
+        let (h, thread) = rx.recv().unwrap();
+        (h, thread, pump)
+    }
+
+    fn end(thread: u32, pump: std::thread::JoinHandle<()>) {
+        // SAFETY: ends the host's message loop.
+        let _ = unsafe { PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        pump.join().unwrap();
+    }
+
+    #[test]
+    fn with_a_host_the_window_is_its_child_and_never_top_level() {
+        let (parent, thread, pump) = host();
+        let window = Window::open(Some(parent), "XSEmu Core").unwrap();
+        // SAFETY: queries of the windows just made.
+        unsafe {
+            assert_eq!(GetParent(window.hwnd()).map(|p| p.0 as isize), Ok(parent));
+            assert_eq!(GetAncestor(window.hwnd(), GA_ROOT).0 as isize, parent, "its top-level window is the host's");
+            assert_ne!(GetWindowLongPtrW(window.hwnd(), GWL_STYLE) as u32 & WS_CHILD.0, 0);
+        }
+        drop(window);
+        end(thread, pump);
+    }
+
+    #[test]
+    fn the_window_closes_when_its_host_goes() {
+        let (parent, thread, pump) = host();
+        let window = Window::open(Some(parent), "XSEmu Core").unwrap();
+        // SAFETY: asks the host's thread to close it; a static control's default handling destroys it.
+        let _ = unsafe { PostMessageW(Some(HWND(parent as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut closed = false;
+        while !closed && Instant::now() < deadline {
+            closed = window.events().any(|e| e == Event::Closed);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(closed, "the Core stops when the launcher's view is gone");
+        drop(window);
+        end(thread, pump);
+    }
+
+    #[test]
+    fn without_a_host_the_window_is_top_level() {
+        let window = Window::open(None, "XSEmu Core").unwrap();
+        // SAFETY: queries of the window just made.
+        unsafe {
+            assert!(GetParent(window.hwnd()).is_err());
+            assert_eq!(GetAncestor(window.hwnd(), GA_ROOT), window.hwnd());
         }
     }
 }
