@@ -38,6 +38,8 @@ pub struct PipelineState {
     pub threads: [u32; 3],
     /// The program's code where it reads it; its address goes in `b0`.
     pub code: super::code::Code,
+    /// The root slots the program reads images through.
+    pub heap_slots: Vec<u32>,
     /// The title's root signature, kept as the pipeline's identity; `None` when it gave none.
     _root_signature: Option<ComPtr<RootSignature>>,
     device: ComPtr<Device>,
@@ -203,6 +205,7 @@ unsafe fn create(
         layout: program.layout,
         threads: program.threads,
         code,
+        heap_slots: program.heap_slots,
         _root_signature: root_signature,
         device,
     };

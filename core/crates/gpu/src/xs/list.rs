@@ -178,7 +178,7 @@ impl Recorder {
         let args = if compute { &r.roots.compute } else { &r.roots.graphics };
         let user = binder::user_data(layout, stage, args, &r.roots)?;
         let b = &self.device.inner.bindless;
-        Ok((user, binder::bindings(args, &b.bindings(), |a| b.resolve(a), |a| b.resolve_sampler(a))))
+        Ok((user, binder::bindings(args, &r.roots, layout, &b.bindings(), |a| b.resolve(a), |a| b.resolve_sampler(a))))
     }
 
     /// `SetPipelineState` on a list that's recording.
@@ -206,6 +206,9 @@ impl Recorder {
         let (user, bindings) = self.bind(true, &pso.layout, HwStage::Cs).map_err(|dword| {
             (E_NOTIMPL, format!("the program's root layout reaches user-data dword {dword}, past the compute stage's registers"))
         })?;
+        if let Some(k) = binder::unresolved_image_slot(&bindings, &pso.heap_slots) {
+            return Err((E_INVALIDARG, format!("the program reads images through root slot {k}, which names no shader-visible heap")));
+        }
         let groups = groups(pso.threads);
         let root = host_root(&self.device.inner).map_err(|hr| (hr, "the host has no binding contract root signature".to_string()))?;
         let _scope = owner_scope(Owner::TitleGraphics);

@@ -133,12 +133,20 @@ pub fn user_data(layout: &[RootParam], stage: HwStage, args: &RootArgs, roots: &
     Ok(out)
 }
 
-/// `b1`: the directory's and the remap's places and the write-view offset (`base`), with each
-/// root slot holding a table resolved: `resolve` gives a CBV/SRV/UAV table's host index, and
-/// `resolve_sampler` a sampler table's remap index, each [`UNRESOLVED`] for an address its kind
-/// of heap doesn't hold. The two kinds of heaps never share an address, so a table is whichever
-/// resolves.
-pub fn bindings(args: &RootArgs, base: &Bindings, resolve: impl Fn(u64) -> u32, resolve_sampler: impl Fn(u64) -> u32) -> Bindings {
+/// `b1`: the directory's and the remaps' places and the write-view offset (`base`), with each
+/// root slot holding a table resolved: `resolve` gives a CBV/SRV/UAV table's resource remap index,
+/// and `resolve_sampler` a sampler table's sampler remap index, each [`UNRESOLVED`] for an address
+/// its kind of heap doesn't hold. The two kinds of heaps never share an address, so a table is
+/// whichever resolves. A heap root parameter of `layout` resolves as a table at the start of the
+/// heap `SetDescriptorHeaps` set for its kind.
+pub fn bindings(
+    args: &RootArgs,
+    roots: &Roots,
+    layout: &[RootParam],
+    base: &Bindings,
+    resolve: impl Fn(u64) -> u32,
+    resolve_sampler: impl Fn(u64) -> u32,
+) -> Bindings {
     let mut b = Bindings { tables: [UNRESOLVED; MAX_TABLES], ..*base };
     for (k, t) in b.tables.iter_mut().enumerate() {
         if let &Arg::Table(h) = args.get(k) {
@@ -148,7 +156,21 @@ pub fn bindings(args: &RootArgs, base: &Bindings, resolve: impl Fn(u64) -> u32, 
             };
         }
     }
+    for p in layout {
+        let Some(t) = b.tables.get_mut(usize::from(p.slot)) else { continue };
+        match p.root {
+            RootType::ResourceHeap if roots.resource_heap != 0 => *t = resolve(roots.resource_heap),
+            RootType::SamplerHeap if roots.sampler_heap != 0 => *t = resolve_sampler(roots.sampler_heap),
+            _ => {}
+        }
+    }
     b
+}
+
+/// The first root slot a program reaches images through (`heap_slots`) that `b` left
+/// [`UNRESOLVED`]: images have no memory-addressed form, so that draw or dispatch can't run.
+pub fn unresolved_image_slot(b: &Bindings, heap_slots: &[u32]) -> Option<u32> {
+    heap_slots.iter().copied().find(|&k| b.tables.get(k as usize).is_none_or(|&t| t == UNRESOLVED))
 }
 
 #[cfg(test)]
@@ -216,8 +238,27 @@ mod tests {
         args.set_address(1, 0x1000);
         let base =
             Bindings { directory_top: 1, directory: 2, sampler_remap: 3, uav_offset: 500, resource_remap: 4, tables: [0; MAX_TABLES] };
-        let b = bindings(&args, &base, |a| if a == 0x1000 { 40 } else { UNRESOLVED }, |a| if a == 0x9000 { 7 } else { UNRESOLVED });
+        let resolve = |a| if a == 0x1000 { 40 } else { UNRESOLVED };
+        let resolve_sampler = |a| if a == 0x9000 { 7 } else { UNRESOLVED };
+        let b = bindings(&args, &Roots::default(), &[], &base, resolve, resolve_sampler);
         assert_eq!((b.directory_top, b.directory, b.sampler_remap, b.uav_offset, b.resource_remap), (1, 2, 3, 500, 4));
         assert_eq!(b.tables[..5], [40, UNRESOLVED, 7, UNRESOLVED, UNRESOLVED]);
+    }
+
+    #[test]
+    fn heap_root_parameters_resolve_as_tables_at_their_heaps_start() {
+        let base =
+            Bindings { directory_top: 1, directory: 2, sampler_remap: 3, uav_offset: 500, resource_remap: 4, tables: [0; MAX_TABLES] };
+        let layout = [param(RootType::ResourceHeap, 1, 0, 4), param(RootType::SamplerHeap, 1, 1, 5), param(RootType::Table, 1, 2, 6)];
+        let resolve = |a| if a == 0x3000_0000 { 900 } else { UNRESOLVED };
+        let resolve_sampler = |a| if a == 0x3100_0000 { 60 } else { UNRESOLVED };
+        let roots = Roots { resource_heap: 0x3000_0000, sampler_heap: 0x3100_0000, ..Roots::default() };
+        let b = bindings(&RootArgs::default(), &roots, &layout, &base, resolve, resolve_sampler);
+        assert_eq!(b.tables[4..7], [900, 60, UNRESOLVED]);
+        assert_eq!(unresolved_image_slot(&b, &[4, 5]), None);
+        assert_eq!(unresolved_image_slot(&b, &[4, 6]), Some(6), "a table never set");
+        let none = bindings(&RootArgs::default(), &Roots::default(), &layout, &base, resolve, resolve_sampler);
+        assert_eq!(unresolved_image_slot(&none, &[4]), Some(4), "no heap set");
+        assert_eq!(unresolved_image_slot(&none, &[70]), Some(70), "past the tables");
     }
 }

@@ -24,6 +24,8 @@ pub struct Program {
     pub threads: [u32; 3],
     /// The program's GFX10 code as stored, which it may read (`s_getpc_b64`).
     pub code: Vec<u32>,
+    /// The root slots the program reads images through, which have to resolve for a dispatch.
+    pub heap_slots: Vec<u32>,
 }
 
 /// Why a pipeline wasn't made: the result its creation returns and the reason it logs.
@@ -58,12 +60,9 @@ pub fn prepare(container: &[u8]) -> Result<Program, Refused> {
         Ok(t) => t,
         Err(r) => return refuse(E_NOTIMPL, format!("the translator refused the program: {r}")),
     };
-    if !translated.heap_slots.is_empty() {
-        return refuse(E_NOTIMPL, "the program reads images, whose tables and heaps dispatches don't resolve yet");
-    }
     let mut dxil = translated.container;
     sign(&mut dxil);
-    Ok(Program { dxil, layout: native.layout, threads: io.threads, code: native.code })
+    Ok(Program { dxil, layout: native.layout, threads: io.threads, code: native.code, heap_slots: translated.heap_slots })
 }
 
 /// What a compute pipeline-state stream holds: the console root signature's pointer (0 for none) and the compute
@@ -201,11 +200,6 @@ mod tests {
         let r = refused(&container(&native));
         assert_eq!(r.hr, E_NOTIMPL);
         assert!(r.why.starts_with("the translator refused the program: "), "{}", r.why);
-
-        let images = cases().into_iter().find(|c| c.name.starts_with("image-loads")).expect("an image case").native();
-        let r = refused(&container(&images));
-        assert_eq!(r.hr, E_NOTIMPL);
-        assert!(r.why.contains("images"), "{}", r.why);
     }
 
     #[test]
