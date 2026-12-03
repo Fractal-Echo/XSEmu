@@ -10,6 +10,7 @@
 //! the binding contract): upload memory that, like the host allocator's, lives until the title
 //! resets the allocator, which it does once its fence says the GPU is done.
 
+use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -44,6 +45,11 @@ impl Kind {
             16 => Some(Kind::Dma),
             _ => None,
         }
+    }
+
+    /// A queue's type: a list's, or the PC's copy type (3), whose queues take DMA lists.
+    pub fn of_queue(t: u32) -> Option<Kind> {
+        if t == 3 { Some(Kind::Dma) } else { Kind::from_console(t) }
     }
 
     pub fn console(self) -> u32 {
@@ -297,7 +303,7 @@ impl Class for Allocator {
     const IFACE: Iface = Iface::CommandAllocator;
 
     fn methods() -> Vec<(&'static str, usize)> {
-        vec![("Reset", reset as *const () as usize)]
+        vec![("Reset", reset as *const () as usize), ("SetAllocatorCallbackX", set_callback as *const () as usize)]
     }
 
     fn parent(&self) -> Option<Unknown> {
@@ -308,6 +314,10 @@ impl Class for Allocator {
         super::device::name_host(&self.host, name);
     }
 }
+
+/// `SetAllocatorCallbackX(callback, context)`: the console calls it as the allocator's memory
+/// grows; the host's allocators grow on their own.
+unsafe extern "system" fn set_callback(_: This, _callback: *const c_void, _context: u64) {}
 
 /// The title resets an allocator once its fence says the GPU is done with it. Title fences only
 /// move after the host's, so the host allocator is free too.
