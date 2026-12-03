@@ -22,9 +22,9 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{HANDLE, SetLastError, WIN32_ERROR};
 use windows::Win32::System::Memory::{
     GetProcessHeap, HEAP_FLAGS, HeapAlloc, HeapCreate, HeapFree, HeapSize, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
-    MEM_EXTENDED_PARAMETER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, VIRTUAL_ALLOCATION_TYPE, VIRTUAL_FREE_TYPE, VirtualAlloc2, VirtualFree,
-    VirtualQuery, VirtualQueryEx,
+    MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
+    MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, VIRTUAL_ALLOCATION_TYPE, VIRTUAL_FREE_TYPE,
+    VirtualAlloc2, VirtualFree, VirtualQuery, VirtualQueryEx,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessId};
 use xsemu_memory::console::ConsoleProtect;
@@ -40,6 +40,7 @@ const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const MEM_FREE: u32 = 0x1_0000;
 const MEM_PRIVATE: u32 = 0x2_0000;
+const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 const MIB: u64 = 1 << 20;
 /// The title memory of the default console profile, Series S in Standard mode, and the part of it
 /// with GPU-optimal bandwidth.
@@ -179,12 +180,43 @@ fn reserve(base: u64, len: u64, kind: u32, protect: u32, align: u64, highest: Op
     at as u64
 }
 
-/// Whether [base, base + len) is exactly one placeholder of this process's.
-fn is_placeholder(base: u64, len: u64) -> bool {
-    let mut m = MEMORY_BASIC_INFORMATION::default();
-    // SAFETY: queries this process's own address space into `m`.
-    let found = unsafe { VirtualQuery(Some(base as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
-    found && m.AllocationBase as u64 == base && m.RegionSize as u64 == len && m.State == MEM_RESERVE && m.Type.0 == MEM_PRIVATE
+/// The title's own placeholders, base to length, as it reserved, split and joined them: the host
+/// can't tell a placeholder from a plain reservation when asked.
+static PLACEHOLDERS: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+fn placeholders() -> std::sync::MutexGuard<'static, BTreeMap<u64, u64>> {
+    PLACEHOLDERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Follows a `VirtualFree` the host carried out on the title's placeholders: a split
+/// (`MEM_PRESERVE_PLACEHOLDER`) cuts [at, at + len) out of the one holding it, a join
+/// (`MEM_COALESCE_PLACEHOLDERS`) makes the ones inside it one, a piece it replaced and gives back
+/// preserving the placeholder is one again, and a release forgets one.
+fn follow_free(at: u64, len: u64, free_type: u32) {
+    let mut all = placeholders();
+    let Some((&base, &whole)) = all.range(..=at).next_back().filter(|(b, l)| at < *b + *l) else {
+        // A piece it had replaced, given back as a placeholder.
+        if free_type & MEM_PRESERVE_PLACEHOLDER.0 != 0 && len != 0 {
+            all.insert(at, len);
+        }
+        return;
+    };
+    if free_type & MEM_PRESERVE_PLACEHOLDER.0 != 0 {
+        all.remove(&base);
+        for (start, end) in [(base, at), (at, at + len), (at + len, base + whole)] {
+            if start < end {
+                all.insert(start, end - start);
+            }
+        }
+    } else if free_type & MEM_COALESCE_PLACEHOLDERS != 0 {
+        let inside: Vec<u64> = all.range(at..at + len).map(|(&b, _)| b).collect();
+        inside.iter().for_each(|b| {
+            all.remove(b);
+        });
+        all.insert(at, len);
+    } else if at == base {
+        all.remove(&base);
+    }
 }
 
 /// `XMemVirtualAlloc`: `VirtualAlloc` with console page sizes, `XMemFlags` and console
@@ -245,12 +277,16 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
         if kind != MEM_RESERVE.0 | MEM_RESERVE_PLACEHOLDER.0 || flags.mappable {
             return fail(ERROR_INVALID_PARAMETER, 0);
         }
-        return reserve(start, len, kind, PAGE_NOACCESS.0, align, highest);
+        let at = reserve(start, len, kind, PAGE_NOACCESS.0, align, highest);
+        if at != 0 {
+            placeholders().insert(at, len);
+        }
+        return at;
     }
     // A mappable reservation is a placeholder the physical pages' views replace piece by piece:
     // one that replaces a placeholder of the title's keeps it as it is.
     let at = if flags.mappable && replace {
-        if !is_placeholder(start, len) || holding(&reservations(), start).is_some() {
+        if placeholders().get(&start) != Some(&len) {
             return fail(ERROR_INVALID_PARAMETER, 0);
         }
         start
@@ -260,6 +296,9 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
     };
     if at == 0 {
         return 0;
+    }
+    if replace {
+        placeholders().remove(&start);
     }
     let owner = if split.gpu || flags.graphics { Owner::TitleGraphics } else { Owner::TitleHeap };
     let reservation = Reservation { len, flags, pages, protect, class: split.class, committed: Some(charge(owner, Domain::Ram, 0)) };
@@ -303,6 +342,9 @@ extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u3
     }
     // SAFETY: the host's VirtualFree with the title's own arguments.
     let freed = unsafe { VirtualFree(address, size, VIRTUAL_FREE_TYPE(free_type)) }.is_ok();
+    if freed {
+        follow_free(address as u64, size as u64, free_type);
+    }
     let held = holding(&reservations(), address as u64);
     if let (true, Some(base)) = (freed, held) {
         recount(base);
@@ -983,7 +1025,6 @@ mod tests {
     /// piece made a mappable reservation and another committed memory, both in place.
     #[test]
     fn a_title_placeholder_splits_into_reservations_in_place() {
-        use windows::Win32::System::Memory::{MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER};
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let placeholder = (MEM_RESERVE | MEM_RESERVE_PLACEHOLDER).0;
         let whole = xmem_virtual_alloc(std::ptr::null_mut(), 0x40_0000, placeholder, XMEM_GRAPHICS_32BIT_ADDRESS, 0x01) as u64;
@@ -1026,6 +1067,12 @@ mod tests {
             std::ptr::null_mut(),
             "a replace names its placeholder"
         );
+        // SAFETY: a plain reservation of the host's, released below.
+        let plain = unsafe { windows::Win32::System::Memory::VirtualAlloc(None, 0x10_0000, MEM_RESERVE, PAGE_NOACCESS) } as u64;
+        assert_ne!(plain, 0);
+        let refused = xmem_virtual_alloc(plain as *mut c_void, 0x10_0000, MEM_64K_PAGES | replace, XMEM_GRAPHICS | 0x20, RW);
+        assert_eq!(refused, std::ptr::null_mut(), "a plain reservation is no placeholder");
+        assert_eq!(virtual_free(plain as *mut c_void, 0, MEM_RELEASE.0), 1);
 
         assert_eq!(virtual_free(rest as *mut c_void, 0, MEM_RELEASE.0), 1);
         assert_eq!(graphics_ram(), before);
