@@ -133,7 +133,7 @@ mod win {
     use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, HLOCAL, HMODULE, LocalFree, WAIT_OBJECT_0};
     use windows::Win32::Storage::FileSystem::WriteFile;
     use windows::Win32::System::Diagnostics::Debug::{
-        CONTEXT, CONTEXT_CONTROL_AMD64, EXCEPTION_POINTERS, GetThreadContext, RtlLookupFunctionEntry, RtlVirtualUnwind,
+        CONTEXT, CONTEXT_FULL_AMD64, EXCEPTION_POINTERS, GetThreadContext, RtlLookupFunctionEntry, RtlVirtualUnwind,
         SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
     };
     use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -226,12 +226,12 @@ mod win {
             eprintln!("xsemu-core: crash stack: {}", frames.join(" "));
         }
         let registered = xsemu_telemetry::thread::try_registered().unwrap_or_default();
-        for thread in other_threads(16) {
+        each_other_thread(16, |thread| {
             let role = registered.iter().find(|n| n.tid == u64::from(thread.id)).map_or("-", |n| n.role.label());
             let frames: Vec<String> =
                 thread.frames.iter().map(|&f| frame_text(f, module_at(f).as_ref().map(|(m, o)| (m.as_str(), *o)))).collect();
             eprintln!("xsemu-core: thread {} {role} \"{}\": {}", thread.id, thread.name.as_deref().unwrap_or(""), frames.join(" "));
-        }
+        });
         CONTINUE_SEARCH
     }
 
@@ -309,44 +309,44 @@ mod win {
         pub(super) frames: Vec<u64>,
     }
 
-    /// Every other thread of the process with its OS name and up to `depth` return addresses:
-    /// what each was waiting on when the process crashed. A thread is held only while its
-    /// registers are copied, with nothing allocated or locked meanwhile, so a thread holding the
-    /// heap's or the loader's lock can't stop this; its stack is walked from the copy after.
-    pub(super) fn other_threads(depth: usize) -> Vec<Thread> {
+    /// Every other thread of the process with its OS name and up to `depth` return addresses,
+    /// handed to `f` one at a time: what each was waiting on when the process crashed. All the
+    /// threads' registers are copied first, each thread held only while its own are, with nothing
+    /// allocated or locked meanwhile, so a thread holding the heap's or the loader's lock can't
+    /// stop this. Stacks are walked from the copies after, so a walk that faults on a thread that
+    /// moved on loses only the threads after it.
+    pub(super) fn each_other_thread(depth: usize, mut f: impl FnMut(Thread)) {
         // SAFETY: plain queries of this process and thread.
         let (pid, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
-        thread_ids(pid)
-            .into_iter()
-            .filter(|&id| id != me)
-            .filter_map(|id| {
-                let access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
-                // SAFETY: opens a thread of this process; closed below.
-                let handle = unsafe { OpenThread(access, false, id) }.ok()?;
-                let mut context = Aligned(CONTEXT { ContextFlags: CONTEXT_CONTROL_AMD64, ..Default::default() });
-                // SAFETY: the thread is suspended only between these calls, and resumed whatever
-                // GetThreadContext says; `context` is 16-byte aligned.
-                let copied = unsafe {
-                    let held = SuspendThread(handle) != u32::MAX;
-                    let copied = held && GetThreadContext(handle, &mut context.0).is_ok();
-                    if held {
-                        ResumeThread(handle);
-                    }
-                    copied
-                };
-                let name = description(handle);
-                // SAFETY: opened above, closed once.
-                let _ = unsafe { CloseHandle(handle) };
-                let frames = if copied {
-                    let context = context.0;
-                    let first = std::iter::once(context.Rip);
-                    first.chain(committed_at(context.Rsp).map_or_else(Vec::new, |bounds| walk(context, depth - 1, bounds))).collect()
-                } else {
-                    Vec::new()
-                };
-                Some(Thread { id, name, frames })
-            })
-            .collect()
+        let ids: Vec<u32> = thread_ids(pid).into_iter().filter(|&id| id != me).collect();
+        let mut copies: Vec<(u32, Option<String>, Option<Aligned>)> = Vec::with_capacity(ids.len());
+        for id in ids {
+            let access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
+            // SAFETY: opens a thread of this process; closed below.
+            let Ok(handle) = (unsafe { OpenThread(access, false, id) }) else { continue };
+            let mut context = Aligned(CONTEXT { ContextFlags: CONTEXT_FULL_AMD64, ..Default::default() });
+            // SAFETY: the thread is suspended only between these calls, and resumed whatever
+            // GetThreadContext says; `context` is 16-byte aligned.
+            let copied = unsafe {
+                let held = SuspendThread(handle) != u32::MAX;
+                let copied = held && GetThreadContext(handle, &mut context.0).is_ok();
+                if held {
+                    ResumeThread(handle);
+                }
+                copied
+            };
+            let name = description(handle);
+            // SAFETY: opened above, closed once.
+            let _ = unsafe { CloseHandle(handle) };
+            copies.push((id, name, copied.then_some(context)));
+        }
+        for (id, name, context) in copies {
+            let frames = context.map_or_else(Vec::new, |Aligned(context)| {
+                let rest = committed_at(context.Rsp).map_or_else(Vec::new, |bounds| walk(context, depth.saturating_sub(1), bounds));
+                std::iter::once(context.Rip).chain(rest).collect()
+            });
+            f(Thread { id, name, frames });
+        }
     }
 
     fn thread_ids(pid: u32) -> Vec<u32> {
@@ -511,7 +511,8 @@ mod tests {
             .unwrap();
         ready_rx.recv().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
-        let threads = win::other_threads(16);
+        let mut threads = Vec::new();
+        win::each_other_thread(16, |t| threads.push(t));
         let found = threads.iter().find(|t| t.name.as_deref() == Some("crash-test-sleeper")).expect("the sleeping thread is listed");
         assert!(found.frames.len() > 2, "its stack is walked: {:x?}", found.frames);
         let in_ntdll = found.frames.iter().any(|&f| win::module_at(f).is_some_and(|(m, _)| m.eq_ignore_ascii_case("ntdll.dll")));
