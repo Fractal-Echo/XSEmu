@@ -137,12 +137,20 @@ pub(crate) fn current_tid() -> u64 {
 /// pseudo-handle needs no access check, so it works after the process is confined, where opening
 /// a thread by its id is refused.
 pub(crate) fn current_thread() -> u64 {
-    let mut handle = HANDLE::default();
-    // SAFETY: duplicates this thread's pseudo-handle within this process into `handle`.
-    let ok = unsafe {
-        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mut handle, 0, false, DUPLICATE_SAME_ACCESS)
-    };
-    if ok.is_ok() { handle.0 as u64 } else { 0 }
+    // SAFETY: no preconditions; the pseudo-handle needs no closing.
+    duplicate(unsafe { GetCurrentThread() })
+}
+
+/// Another handle to the thread `handle` names, with the same access, or 0.
+pub(crate) fn duplicate_thread(handle: u64) -> u64 {
+    if handle == 0 { 0 } else { duplicate(HANDLE(handle as *mut core::ffi::c_void)) }
+}
+
+fn duplicate(handle: HANDLE) -> u64 {
+    let mut out = HANDLE::default();
+    // SAFETY: duplicates a thread handle of this process within this process into `out`.
+    let ok = unsafe { DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &mut out, 0, false, DUPLICATE_SAME_ACCESS) };
+    if ok.is_ok() { out.0 as u64 } else { 0 }
 }
 
 pub(crate) fn close_thread(handle: u64) {

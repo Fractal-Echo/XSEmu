@@ -248,11 +248,17 @@ mod win {
     }
 
     /// [`stack`] within the stack bounds `(low, high)`.
-    fn walk(context: CONTEXT, depth: usize, (low, high): (u64, u64)) -> Vec<u64> {
+    fn walk(context: CONTEXT, depth: usize, bounds: (u64, u64)) -> Vec<u64> {
+        let mut frames = Vec::with_capacity(depth);
+        walk_into(context, depth, bounds, &mut frames);
+        frames
+    }
+
+    /// [`walk`] into `frames` until it holds `depth`, allocating nothing when it has the room.
+    fn walk_into(context: CONTEXT, depth: usize, (low, high): (u64, u64), frames: &mut Vec<u64>) {
         let mut context = Aligned(context);
         let context = &mut context.0;
         let on_stack = |sp: u64| sp >= low && sp.checked_add(8).is_some_and(|end| end <= high) && sp.is_multiple_of(8);
-        let mut frames = Vec::new();
         while frames.len() < depth && context.Rip != 0 && on_stack(context.Rsp) {
             let below = context.Rsp;
             let mut base = 0u64;
@@ -274,7 +280,6 @@ mod win {
             }
             frames.push(context.Rip);
         }
-        frames
     }
 
     /// The readable, committed part of the calling thread's stack that holds `sp`, up to the
@@ -311,41 +316,44 @@ mod win {
 
     /// Every other registered thread (the title's and the Core's own; `xsemu_telemetry::thread`)
     /// with its role, OS name and up to `depth` return addresses, handed to `f` one at a time:
-    /// what each was waiting on when the process crashed. It uses the handles the threads
-    /// registered, since a confined process can't open its threads by id. All the threads'
-    /// registers are copied first, each thread held only while its own are, with nothing
-    /// allocated or locked meanwhile, so a thread holding the heap's or the loader's lock can't
-    /// stop this. Stacks are walked from the copies after, so a walk that faults on a thread that
-    /// moved on loses only the threads after it. Returns how many threads there were.
+    /// what each was waiting on when the process crashed. It uses handles duplicated from the
+    /// threads' registrations, since a confined process can't open its threads by id. Every
+    /// thread is suspended, its registers copied and its stack walked, and only then are they
+    /// all resumed, so no stack changes or goes away under the walk. Nothing is allocated in
+    /// that window and no lock but the unwinder's own is taken, so a thread holding the heap's
+    /// lock can't stop this. Returns how many threads there were.
     pub(super) fn each_other_thread(depth: usize, mut f: impl FnMut(Thread)) -> usize {
         // SAFETY: no preconditions.
         let me = u64::from(unsafe { GetCurrentThreadId() });
-        let threads: Vec<_> = xsemu_telemetry::thread::try_registered().unwrap_or_default().into_iter().filter(|n| n.tid != me).collect();
-        let mut copies: Vec<(u64, Role, Option<String>, Option<Aligned>)> = Vec::with_capacity(threads.len());
-        for named in &threads {
-            let handle = HANDLE(named.handle as *mut core::ffi::c_void);
+        let held: Vec<_> = xsemu_telemetry::thread::try_held().unwrap_or_default().into_iter().filter(|h| h.named.tid != me).collect();
+        let names: Vec<Option<String>> =
+            held.iter().map(|h| if h.handle() != 0 { description(HANDLE(h.handle() as *mut core::ffi::c_void)) } else { None }).collect();
+        let mut stacks: Vec<Vec<u64>> = held.iter().map(|_| Vec::with_capacity(depth)).collect();
+        let mut suspended: Vec<HANDLE> = Vec::with_capacity(held.len());
+        for (h, frames) in held.iter().zip(stacks.iter_mut()) {
+            let handle = HANDLE(h.handle() as *mut core::ffi::c_void);
+            // SAFETY: a handle of our own to a thread of this process; resumed below.
+            if h.handle() == 0 || unsafe { SuspendThread(handle) } == u32::MAX {
+                continue;
+            }
+            suspended.push(handle);
             let mut context = Aligned(CONTEXT { ContextFlags: CONTEXT_FULL_AMD64, ..Default::default() });
-            // SAFETY: the thread is suspended only between these calls, and resumed whatever
-            // GetThreadContext says; `context` is 16-byte aligned.
-            let copied = named.handle != 0
-                && unsafe {
-                    let held = SuspendThread(handle) != u32::MAX;
-                    let copied = held && GetThreadContext(handle, &mut context.0).is_ok();
-                    if held {
-                        ResumeThread(handle);
-                    }
-                    copied
-                };
-            let name = if named.handle != 0 { description(handle) } else { None };
-            copies.push((named.tid, named.role, name, copied.then_some(context)));
+            // SAFETY: the thread is suspended; `context` is 16-byte aligned.
+            if unsafe { GetThreadContext(handle, &mut context.0) }.is_ok() {
+                let context = context.0;
+                frames.push(context.Rip);
+                if let Some(bounds) = committed_at(context.Rsp) {
+                    walk_into(context, depth, bounds, frames);
+                }
+            }
         }
-        let count = copies.len();
-        for (id, role, name, context) in copies {
-            let frames = context.map_or_else(Vec::new, |Aligned(context)| {
-                let rest = committed_at(context.Rsp).map_or_else(Vec::new, |bounds| walk(context, depth.saturating_sub(1), bounds));
-                std::iter::once(context.Rip).chain(rest).collect()
-            });
-            f(Thread { id, role, name, frames });
+        for &handle in &suspended {
+            // SAFETY: suspended above.
+            unsafe { ResumeThread(handle) };
+        }
+        let count = held.len();
+        for ((h, name), frames) in held.iter().zip(names).zip(stacks) {
+            f(Thread { id: h.named.tid, role: h.named.role, name, frames });
         }
         count
     }
@@ -485,14 +493,11 @@ mod tests {
     fn a_crash_finds_every_other_thread_and_where_it_waits() {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
-        let sleeper = std::thread::Builder::new()
-            .name("crash-test-sleeper".into())
-            .spawn(move || {
-                let _registered = xsemu_telemetry::thread::register_current("crash-test-sleeper", xsemu_telemetry::thread::Role::Io);
-                ready_tx.send(()).unwrap();
-                rx.recv().unwrap();
-            })
-            .unwrap();
+        let sleeper = xsemu_telemetry::thread::spawn("crash-test-sleeper", xsemu_telemetry::thread::Role::Io, move || {
+            ready_tx.send(()).unwrap();
+            rx.recv().unwrap();
+        })
+        .unwrap();
         ready_rx.recv().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
         let mut threads = Vec::new();

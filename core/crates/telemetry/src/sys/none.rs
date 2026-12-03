@@ -21,3 +21,7 @@ pub(crate) fn current_thread() -> u64 {
 }
 
 pub(crate) fn close_thread(_: u64) {}
+
+pub(crate) fn duplicate_thread(_: u64) -> u64 {
+    0
+}

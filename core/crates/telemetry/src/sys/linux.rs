@@ -50,6 +50,10 @@ pub(crate) fn current_thread() -> u64 {
 
 pub(crate) fn close_thread(_: u64) {}
 
+pub(crate) fn duplicate_thread(_: u64) -> u64 {
+    0
+}
+
 fn read_cores() -> Vec<(u64, u64)> {
     let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
     stat.lines()
