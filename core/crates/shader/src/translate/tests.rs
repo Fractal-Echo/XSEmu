@@ -130,6 +130,18 @@ fn what_isnt_translated_is_refused_by_name() {
     assert_eq!(translate(&p).unwrap_err(), Refusal::Op(Op::SSendmsg));
 }
 
+/// VOP3 `v_fmac_f16` with `opsel` on its destination or third source is refused: which half the implicit accumulator
+/// reads then is unknown on GFX10, and LLVM never emits it.
+#[test]
+fn fmac_f16_with_a_selected_accumulator_half_is_refused() {
+    use Operand::*;
+    for opsel in [0b0100, 0b1000] {
+        let v = Valu { enc: Some(ValuEnc::Vop3), vdst: 2, opsel, src: [Some(Vgpr(0)), Some(Vgpr(1)), None], ..Valu::default() };
+        let p = cs(assemble(vec![Item::I(inst(Op::VFmacF16, Fields::Valu(v))), Item::I(sopp(Op::SEndpgm, 0))]), 0);
+        assert_eq!(translate(&p).unwrap_err(), Refusal::Form(Op::VFmacF16, "a half-selected accumulator"));
+    }
+}
+
 /// SDWA forms the translator doesn't take are refused by what they are.
 #[test]
 fn sdwa_it_cant_take_is_refused_by_form() {

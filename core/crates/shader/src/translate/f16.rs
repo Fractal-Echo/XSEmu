@@ -48,6 +48,9 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
             let (a, b, c) = match name {
                 "v_fma_f16" => (a, b, s(cx, 2)?),
                 "v_fmac_f16" => {
+                    if v.opsel & 0b1100 != 0 {
+                        return Err(Refusal::Form(op, "a half-selected accumulator"));
+                    }
                     let d = acc_bits(cx, v);
                     let m = cx.i32(0xFFFF);
                     let d = cx.b.bin(BinOp::And, d, m);
