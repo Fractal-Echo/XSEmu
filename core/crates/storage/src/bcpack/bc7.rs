@@ -101,6 +101,17 @@ impl Control {
     }
 }
 
+/// Whether a table's control word names a block BC7 can write: the mode's subset count, a
+/// rotation and an index selection only where the mode has them, a partition the mode has.
+pub(super) fn valid_control(word: u16) -> bool {
+    let mode = usize::from(word & 7);
+    let (rotation, select, partition) = (word >> 3 & 3, word >> 5 & 1, u32::from(word >> 8));
+    subsets(word) == [3, 2, 3, 2, 1, 1, 1, 2][mode]
+        && (rotation == 0 || mode == 4 || mode == 5)
+        && (select == 0 || mode == 4)
+        && partition < 1 << MODES[mode].partition_bits
+}
+
 fn subsets(control: u16) -> usize {
     usize::from((control & 0xff) >> 6)
 }

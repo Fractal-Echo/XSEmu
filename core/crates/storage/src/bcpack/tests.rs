@@ -242,6 +242,10 @@ fn table_file_is_validated() {
     let mut empty_bucket = synthetic_tables(1, true);
     empty_bucket[2..4].fill(0);
     assert_eq!(Tables::parse(&empty_bucket).err(), Some(Error::TableModel(0)));
+    let mut control = synthetic_tables(1, true);
+    let at = MODELS * BUCKETS * 2 + 704 + 2 * 5;
+    control[at..at + 2].copy_from_slice(&0x00c8u16.to_le_bytes());
+    assert_eq!(Tables::parse(&control).err(), Some(Error::TableControl(5)), "mode 0 with a rotation");
     assert_eq!(TABLES_BYTES, 77_982);
 }
 
