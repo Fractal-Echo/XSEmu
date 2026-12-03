@@ -78,6 +78,8 @@ pub use entry::{install, set_title_gdk};
 pub use fence::signal_from_cpu as signal_fence;
 #[cfg(windows)]
 pub use frame::{Plane, ScreenFrame};
+#[cfg(windows)]
+pub use queue::presents;
 
 /// What the title presents, for the Core's presenter: its frames in order behind their host
 /// fences, and the flips it reports back to the title's frame pacing.
