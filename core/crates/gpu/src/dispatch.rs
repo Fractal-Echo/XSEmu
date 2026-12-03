@@ -369,7 +369,7 @@ impl Warp {
             resource_remap: RESOURCE_REMAP,
             tables: bound.tables,
             start_instance: 0,
-            vertex_buffers: 0,
+            vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
         };
         let resource_remap = if bound.remap.is_empty() { &[NULL_VIEW][..] } else { bound.remap };
         let directory = packed.directory(MEMORY_VIEW, MEMORY_UAV);
