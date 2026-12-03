@@ -55,12 +55,8 @@ pub struct Job {
     pub file: Option<Arc<FileState>>,
     pub request: Request,
     pub enqueued: Instant,
-    /// When the title submitted it, the issuing thread started it, its read came back and its
-    /// inflating or unpacking started: the stages of its latency ([`stats::Stage`]).
-    pub submitted: Instant,
-    pub issued: Option<Instant>,
-    pub arrived: Option<Instant>,
-    pub decoding: Option<Instant>,
+    /// When it reached each stage of its latency.
+    pub times: stats::Times,
     /// Its destination held writable for write tracking from its start until it is finished
     /// (`xsemu_memory::watch`): the OS's kernel writes a file read there.
     pub writing: Option<xsemu_memory::watch::Writing>,
@@ -155,7 +151,7 @@ fn finish(mut job: Job, hresult: i32, started: bool, read: u64, written: u64) {
     drop(job.writing.take());
     let p = job.queue.priority_index();
     let latency = job.enqueued.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-    stats::COUNTERS.staged(job.enqueued, job.submitted, job.issued, job.arrived, job.decoding, Instant::now());
+    stats::COUNTERS.staged(&job.times, Instant::now());
     stats::COUNTERS.moved(p, read, written);
     stats::COUNTERS.finished(p, started, hresult < 0, latency);
     job.queue.complete(job.seq, hresult, Some(&job));
@@ -222,7 +218,7 @@ fn begin(engine: &Engine, mut job: Job) -> Result<(), i32> {
         finish(job, hr, true, 0, 0);
         Err(hr)
     };
-    job.issued = Some(Instant::now());
+    job.times.issued = Some(Instant::now());
     if job.queue.is_closed() {
         return fail(job, S_OK);
     }
@@ -234,6 +230,7 @@ fn begin(engine: &Engine, mut job: Job) -> Result<(), i32> {
     }
     let port = HANDLE(engine.port as *mut c_void);
     let Source::File { offset } = plan.source else {
+        job.times.started = Some(Instant::now());
         let started = Box::new(Started { ov: OVERLAPPED::default(), job, staging: Vec::new() });
         let ov = Box::into_raw(started) as *const OVERLAPPED;
         // SAFETY: the engine's port; the packet carries the job back to a completion thread.
@@ -264,6 +261,8 @@ fn begin(engine: &Engine, mut job: Job) -> Result<(), i32> {
     // kept alive by the job until the completion arrives; `raw`'s OVERLAPPED stays put until then.
     let buffer = unsafe { std::slice::from_raw_parts_mut(into, plan.source_size as usize) };
     let calling = Instant::now();
+    // SAFETY: the job is ours until the read starts.
+    unsafe { (*raw).job.times.started = Some(calling) };
     // SAFETY: an open overlapped file associated with the port.
     let read = unsafe { ReadFile(handle, Some(buffer), None, Some(&raw mut (*raw).ov)) };
     stats::COUNTERS.read_call(calling.elapsed().as_nanos() as u64, read.is_ok());
@@ -297,7 +296,7 @@ fn complete(engine: &'static Engine) {
         };
         let file = if key == FILE { started.job.file.clone() } else { None };
         let Started { mut job, staging, .. } = *started;
-        job.arrived = Some(Instant::now());
+        job.times.arrived = Some(Instant::now());
         if unpacks(&job.plan) {
             if let Some(f) = file {
                 f.read_done();
@@ -343,7 +342,7 @@ fn done(mut job: Job, staging: Vec<u8>, key: usize, bytes: u32, failed: Option<w
         }
         _ => &staging,
     };
-    job.decoding = Some(Instant::now());
+    job.times.decoding = Some(Instant::now());
     // SAFETY: the destination's pages are committed and writable (checked before the read).
     let dst = unsafe { std::slice::from_raw_parts_mut(plan.destination as *mut u8, plan.destination_size as usize) };
     let result = match plan.transform {

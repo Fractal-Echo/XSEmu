@@ -56,9 +56,12 @@ pub struct Counters {
 pub enum Stage {
     /// Enqueued, until the title submits it.
     Held,
-    /// Submitted, until the issuing thread starts it: waiting for room among the reads in
+    /// Submitted, until an issuing thread takes it: waiting for room among the reads in
     /// flight, or behind higher priorities.
     Queued,
+    /// Taken, until its read is started: its destination checked and held for write tracking,
+    /// its staging buffer made.
+    Starting,
     /// Its file read, from start to completion.
     Reading,
     /// Read, until a completion thread starts inflating or unpacking it (for BCPack, the tables
@@ -68,15 +71,33 @@ pub enum Stage {
     Decoding,
 }
 
-pub const STAGES: usize = 5;
+pub const STAGES: usize = 6;
+
+/// When a request reached each stage.
+#[derive(Clone, Copy, Debug)]
+pub struct Times {
+    pub enqueued: Instant,
+    pub submitted: Instant,
+    pub issued: Option<Instant>,
+    pub started: Option<Instant>,
+    pub arrived: Option<Instant>,
+    pub decoding: Option<Instant>,
+}
+
+impl Times {
+    pub fn submitted(enqueued: Instant, submitted: Instant) -> Times {
+        Times { enqueued, submitted, issued: None, started: None, arrived: None, decoding: None }
+    }
+}
 
 impl Stage {
-    pub const ALL: [Stage; STAGES] = [Stage::Held, Stage::Queued, Stage::Reading, Stage::Waiting, Stage::Decoding];
+    pub const ALL: [Stage; STAGES] = [Stage::Held, Stage::Queued, Stage::Starting, Stage::Reading, Stage::Waiting, Stage::Decoding];
 
     pub fn label(self) -> &'static str {
         match self {
             Stage::Held => "held",
             Stage::Queued => "queued",
+            Stage::Starting => "starting",
             Stage::Reading => "reading",
             Stage::Waiting => "waiting",
             Stage::Decoding => "decoding",
@@ -169,24 +190,18 @@ impl Counters {
     }
 
     /// Splits a finished request's time into the stages it reached.
-    pub fn staged(
-        &self,
-        enqueued: Instant,
-        submitted: Instant,
-        issued: Option<Instant>,
-        arrived: Option<Instant>,
-        decoding: Option<Instant>,
-        now: Instant,
-    ) {
+    pub fn staged(&self, t: &Times, now: Instant) {
         let span = |from: Instant, to: Instant| to.saturating_duration_since(from).as_nanos().min(u128::from(u64::MAX)) as u64;
-        self.stage(Stage::Held, span(enqueued, submitted));
-        let Some(issued) = issued else { return };
-        self.stage(Stage::Queued, span(submitted, issued));
-        let Some(arrived) = arrived else { return };
-        self.stage(Stage::Reading, span(issued, arrived));
-        let Some(decoding) = decoding else { return };
-        self.stage(Stage::Waiting, span(arrived, decoding));
-        self.stage(Stage::Decoding, span(decoding, now));
+        self.stage(Stage::Held, span(t.enqueued, t.submitted));
+        let mut at = t.submitted;
+        for (stage, reached) in
+            [(Stage::Queued, t.issued), (Stage::Starting, t.started), (Stage::Reading, t.arrived), (Stage::Waiting, t.decoding)]
+        {
+            let Some(reached) = reached else { return };
+            self.stage(stage, span(at, reached));
+            at = reached;
+        }
+        self.stage(Stage::Decoding, span(at, now));
     }
 
     /// Each stage reached: its label, average and longest time in ms.
@@ -354,13 +369,25 @@ mod tests {
         let c = Counters::default();
         let t = Instant::now();
         let ms = |n| t + Duration::from_millis(n);
-        c.staged(t, ms(1), Some(ms(3)), Some(ms(6)), Some(ms(10)), ms(15));
-        c.staged(t, ms(2), None, None, None, ms(2));
+        let times = |submitted, issued: Option<u64>, started: Option<u64>, arrived: Option<u64>, decoding: Option<u64>| Times {
+            enqueued: t,
+            submitted: ms(submitted),
+            issued: issued.map(ms),
+            started: started.map(ms),
+            arrived: arrived.map(ms),
+            decoding: decoding.map(ms),
+        };
+        c.staged(&times(1, Some(3), Some(4), Some(6), Some(10)), ms(15));
+        c.staged(&times(2, None, None, None, None), ms(2));
         let stages = c.stages();
         let labels: Vec<&str> = stages.iter().map(|s| s.0).collect();
-        assert_eq!(labels, ["held", "queued", "reading", "waiting", "decoding"]);
+        assert_eq!(labels, ["held", "queued", "starting", "reading", "waiting", "decoding"]);
         let rounded: Vec<(f64, f64)> = stages.iter().map(|s| ((s.1 * 10.0).round() / 10.0, (s.2 * 10.0).round() / 10.0)).collect();
-        assert_eq!(rounded, [(1.5, 2.0), (2.0, 2.0), (3.0, 3.0), (4.0, 4.0), (5.0, 5.0)], "a request not started counts only as held");
+        assert_eq!(
+            rounded,
+            [(1.5, 2.0), (2.0, 2.0), (1.0, 1.0), (2.0, 2.0), (4.0, 4.0), (5.0, 5.0)],
+            "a request not started counts only as held"
+        );
         assert!(c.summary().iter().any(|l| l.starts_with("stages, ms avg/max: held 1.50/2.00, queued 2.00/2.00")));
     }
 
