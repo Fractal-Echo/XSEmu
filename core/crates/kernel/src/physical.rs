@@ -102,14 +102,24 @@ struct Physical {
     /// By first page number.
     pools: BTreeMap<u64, Pool>,
     views: BTreeMap<u64, View>,
+    /// How many views map each page with each cache attribute, by (page, attribute).
+    aliases: BTreeMap<(u64, u32), u64>,
     /// The pages commits took, with how many views each has.
     committed: BTreeMap<u64, u64>,
+    /// The pages commits took that no view is left of, for [`Physical::sweep`].
+    unviewed: BTreeSet<u64>,
     /// Pages freed since they were last given, whose contents are someone's.
     dirty: BTreeSet<u64>,
 }
 
-static PHYSICAL: Mutex<Physical> =
-    Mutex::new(Physical { pools: BTreeMap::new(), views: BTreeMap::new(), committed: BTreeMap::new(), dirty: BTreeSet::new() });
+static PHYSICAL: Mutex<Physical> = Mutex::new(Physical {
+    pools: BTreeMap::new(),
+    views: BTreeMap::new(),
+    aliases: BTreeMap::new(),
+    committed: BTreeMap::new(),
+    unviewed: BTreeSet::new(),
+    dirty: BTreeSet::new(),
+});
 
 const HOST_PAGE: u64 = 0x1000;
 
@@ -272,8 +282,12 @@ impl Physical {
     /// Takes the view at `at` away, putting the placeholder back.
     fn unmap(&mut self, at: u64) -> Result<(), u32> {
         let Some(view) = self.views.remove(&at) else { return Ok(()) };
+        self.alias(&view, false);
         if let Some(views) = self.committed.get_mut(&view.page) {
             *views -= 1;
+            if *views == 0 {
+                self.unviewed.insert(view.page);
+            }
         }
         sections::remove(at, view.pages * PAGE);
         // SAFETY: a view this module mapped over a placeholder at `at`.
@@ -297,7 +311,13 @@ impl Physical {
         if (pages == CLUSTER && !n.is_multiple_of(CLUSTER)) || !(n..n + pages).all(|i| i < pool.pages && pool.is_used(i)) {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        let clash = self.views.iter().any(|(&a, v)| a != at && v.cache != cache && v.page < page + pages && page < v.page + v.pages);
+        let own = self.views.get(&at).copied();
+        let clash = (page..page + pages).any(|p| {
+            self.aliases.range((p, 0)..=(p, u32::MAX)).any(|(&(_, c), &n)| {
+                let replaced = own.is_some_and(|v| v.cache == c && v.page <= p && p < v.page + v.pages);
+                c != cache && n > u64::from(replaced)
+            })
+        });
         if clash {
             return Err(ERROR_INVALID_PARAMETER);
         }
@@ -336,9 +356,12 @@ impl Physical {
         if view.Value.is_null() {
             return Err(last_error());
         }
-        self.views.insert(at, View { page, pages, cache });
+        let view = View { page, pages, cache };
+        self.views.insert(at, view);
+        self.alias(&view, true);
         if let Some(views) = self.committed.get_mut(&page) {
             *views += 1;
+            self.unviewed.remove(&page);
         }
         let pool = self.pools.get_mut(&first).expect("found");
         pool.mapped += 1;
@@ -347,6 +370,21 @@ impl Physical {
         watch::replaced(at, len);
         watch::mapped(at, len, page * PAGE);
         Ok(())
+    }
+
+    /// Counts `view` in (or, with `add` false, out of) [`Physical::aliases`].
+    fn alias(&mut self, view: &View, add: bool) {
+        for p in view.page..view.page + view.pages {
+            let n = self.aliases.entry((p, view.cache)).or_default();
+            if add {
+                *n += 1;
+            } else {
+                *n -= 1;
+                if *n == 0 {
+                    self.aliases.remove(&(p, view.cache));
+                }
+            }
+        }
     }
 
     /// The physical page mapped at `va`, a page boundary, with its view's cache attribute.
@@ -426,10 +464,12 @@ impl Physical {
 
     /// Frees the pages commits took that no view is left of.
     fn sweep(&mut self) {
-        let gone: Vec<u64> = self.committed.iter().filter(|&(_, &views)| views == 0).map(|(&page, _)| page).collect();
-        for page in gone {
-            self.committed.remove(&page);
-            self.free(&[page]);
+        let unviewed = std::mem::take(&mut self.unviewed);
+        for page in unviewed {
+            if self.committed.get(&page) == Some(&0) {
+                self.committed.remove(&page);
+                self.free(&[page]);
+            }
         }
     }
 
@@ -450,7 +490,10 @@ impl Physical {
         }
         if !fresh.is_empty() {
             let given = self.take(Owner::TitleGraphics, fresh.len() as u64, false, budget)?;
-            given.iter().for_each(|&page| _ = self.committed.insert(page, 0));
+            for &page in &given {
+                self.committed.insert(page, 0);
+                self.unviewed.insert(page);
+            }
             if given.len() < fresh.len() {
                 self.sweep();
                 return Err(ERROR_NOT_ENOUGH_MEMORY);
