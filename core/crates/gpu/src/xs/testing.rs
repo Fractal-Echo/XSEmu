@@ -610,6 +610,9 @@ mod resources {
         let mut out = std::ptr::null_mut();
         // SAFETY: CreatePlacedResourceX's shape, on memory we own, in PIXEL_SHADER_RESOURCE.
         let texture = take(unsafe { f(d.as_raw(), region.base(), &desc, 0x80, std::ptr::null(), &IID_RESOURCE, &mut out) }, out);
+        let mut out = std::ptr::null_mut();
+        // SAFETY: as above: a second texture on the same memory, released before the submit fills it.
+        drop(take(unsafe { f(d.as_raw(), region.base(), &desc, 0x80, std::ptr::null(), &IID_RESOURCE, &mut out) }, out));
         let back = resources::committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(6 * 0x8000), 0x400);
         #[repr(C)]
         struct Location {

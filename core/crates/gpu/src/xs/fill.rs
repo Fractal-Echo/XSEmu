@@ -2,7 +2,7 @@
 //! samples lives in VRAM, laid out the host's way; the title wrote it into its own memory in the
 //! console's layout. At the title's next submit after a texture is placed, its bytes are untiled
 //! on the CPU into an upload buffer and copied into the host texture on the Core's own queue, which
-//! the title's queue waits for. Render targets, depth and UAV textures are GPU-only: their pages
+//! every queue's submits wait for until it's done. Render targets, depth and UAV textures are GPU-only: their pages
 //! are never read.
 
 use std::ffi::c_void;
@@ -43,6 +43,8 @@ struct Flight {
     _allocator: ID3D12CommandAllocator,
     _list: ID3D12GraphicsCommandList,
     _upload: ID3D12Resource,
+    /// The textures it writes, alive until it's done even if the title releases them.
+    _textures: Vec<ID3D12Resource>,
     _charge: Charge,
 }
 
@@ -68,28 +70,27 @@ impl Fills {
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(p);
     }
 
-    /// Fills every texture placed since the last submit that is still alive; the fence and value
-    /// the submitting queue waits for, or none when nothing was filled.
+    /// Fills every texture placed since the last submit that is still alive, and retires the
+    /// fills the GPU is past. Every submit, on any queue, waits for the fills still running: the
+    /// fence and value to wait for, or none. The textures are taken under the queue's lock, so a
+    /// submit on another queue meanwhile waits for this fill too.
     pub fn run(&self, device: &ID3D12Device) -> Option<(ID3D12Fence, u64)> {
-        let pending = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
-        if pending.is_empty() {
-            return None;
-        }
         let _scope = owner_scope(Owner::TitleGraphics);
         let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
-        if host.is_none() {
+        let pending = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+        if host.is_none() && !pending.is_empty() {
             *host = Host::new(device).inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: the texture fill queue: {e}")).ok();
         }
         let host = host.as_mut()?;
         host.retire();
-        let textures: Vec<_> = pending.iter().filter_map(|p| Some((Resource::live(p.raw, p.serial)?, p.state))).collect();
-        match host.fill(device, &textures) {
-            Ok(filled) => filled.then(|| (host.fence.clone(), host.value)),
-            Err(e) => {
+        if !pending.is_empty() {
+            let textures: Vec<_> = pending.iter().filter_map(|p| Some((Resource::live(p.raw, p.serial)?, p.state))).collect();
+            if let Err(e) = host.fill(device, &textures) {
                 eprintln!("xsemu-core: d3d12_xs: filling placed textures: {e}");
-                None
             }
         }
+        // SAFETY: a valid fence.
+        (unsafe { host.fence.GetCompletedValue() } < host.value).then(|| (host.fence.clone(), host.value))
     }
 }
 
@@ -113,9 +114,8 @@ impl Host {
         self.flights.retain(|f| f.value > done);
     }
 
-    /// Untiles `textures` into one upload buffer and copies them into their host textures; false
-    /// when none could be.
-    fn fill(&mut self, device: &ID3D12Device, textures: &[(ComPtr<Resource>, D3D12_RESOURCE_STATES)]) -> windows::core::Result<bool> {
+    /// Untiles `textures` into one upload buffer and copies them into their host textures.
+    fn fill(&mut self, device: &ID3D12Device, textures: &[(ComPtr<Resource>, D3D12_RESOURCE_STATES)]) -> windows::core::Result<()> {
         let mut plans = Vec::new();
         let mut total = 0u64;
         for (r, state) in textures {
@@ -125,7 +125,7 @@ impl Host {
             plans.push((r, *state, surface, footprints));
         }
         if plans.is_empty() {
-            return Ok(false);
+            return Ok(());
         }
         let upload = d3d::buffer(device, D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         let ram = charge(Owner::TitleGraphics, Domain::Ram, total);
@@ -177,8 +177,16 @@ impl Host {
             self.queue.Signal(&self.fence, self.value)?;
             (allocator, list)
         };
-        self.flights.push(Flight { value: self.value, _allocator: allocator, _list: list, _upload: upload, _charge: ram });
-        Ok(true)
+        let textures = plans.iter().map(|(r, ..)| r.inner.host.clone()).collect();
+        self.flights.push(Flight {
+            value: self.value,
+            _allocator: allocator,
+            _list: list,
+            _upload: upload,
+            _textures: textures,
+            _charge: ram,
+        });
+        Ok(())
     }
 }
 
