@@ -250,16 +250,39 @@ mod win {
     /// [`stack`] within the stack bounds `(low, high)`.
     fn walk(context: CONTEXT, depth: usize, bounds: (u64, u64)) -> Vec<u64> {
         let mut frames = Vec::with_capacity(depth);
-        walk_into(context, depth, bounds, &mut frames);
+        walk_into(context, depth, bounds, None, &mut frames);
         frames
     }
 
-    /// [`walk`] into `frames` until it holds `depth`, allocating nothing when it has the room.
-    fn walk_into(context: CONTEXT, depth: usize, (low, high): (u64, u64), frames: &mut Vec<u64>) {
+    /// [`walk`] into `frames` until it holds `depth`. With `moved`, `(from, to, len)`, the stack
+    /// is a copy: the `len` bytes at `from` are at `to` now, and every register pointing into
+    /// them is pointed at the copy before each step, since the frames saved in it point at the
+    /// original.
+    fn walk_into(context: CONTEXT, depth: usize, (low, high): (u64, u64), moved: Option<(u64, u64, u64)>, frames: &mut Vec<u64>) {
         let mut context = Aligned(context);
         let context = &mut context.0;
         let on_stack = |sp: u64| sp >= low && sp.checked_add(8).is_some_and(|end| end <= high) && sp.is_multiple_of(8);
-        while frames.len() < depth && context.Rip != 0 && on_stack(context.Rsp) {
+        loop {
+            if let Some((from, to, len)) = moved {
+                for r in [
+                    &mut context.Rsp,
+                    &mut context.Rbp,
+                    &mut context.Rbx,
+                    &mut context.Rsi,
+                    &mut context.Rdi,
+                    &mut context.R12,
+                    &mut context.R13,
+                    &mut context.R14,
+                    &mut context.R15,
+                ] {
+                    if (from..from + len).contains(r) {
+                        *r = *r - from + to;
+                    }
+                }
+            }
+            if frames.len() >= depth || context.Rip == 0 || !on_stack(context.Rsp) {
+                break;
+            }
             let below = context.Rsp;
             let mut base = 0u64;
             // SAFETY: looks up the unwind entry of a code address of this process.
@@ -314,45 +337,52 @@ mod win {
         pub(super) frames: Vec<u64>,
     }
 
+    /// How much of another thread's stack, from its stack pointer up, a crash copies.
+    const STACK_COPY: usize = 128 << 10;
+
     /// Every other registered thread (the title's and the Core's own; `xsemu_telemetry::thread`)
     /// with its role, OS name and up to `depth` return addresses, handed to `f` one at a time:
     /// what each was waiting on when the process crashed. It uses handles duplicated from the
-    /// threads' registrations, since a confined process can't open its threads by id. Every
-    /// thread is suspended, its registers copied and its stack walked, and only then are they
-    /// all resumed, so no stack changes or goes away under the walk. Nothing is allocated in
-    /// that window and no lock but the unwinder's own is taken, so a thread holding the heap's
-    /// lock can't stop this. Returns how many threads there were.
+    /// threads' registrations, since a confined process can't open its threads by id. Each
+    /// thread is suspended only while its registers and the top of its stack are copied, into
+    /// room allocated before, with no call that takes a lock; the stacks are walked from the
+    /// copies after every thread runs again, so neither a thread holding the heap's lock nor
+    /// one holding the unwinder's can stop this. Returns how many threads there were.
     pub(super) fn each_other_thread(depth: usize, mut f: impl FnMut(Thread)) -> usize {
         // SAFETY: no preconditions.
         let me = u64::from(unsafe { GetCurrentThreadId() });
         let held: Vec<_> = xsemu_telemetry::thread::try_held().unwrap_or_default().into_iter().filter(|h| h.named.tid != me).collect();
-        let names: Vec<Option<String>> =
-            held.iter().map(|h| if h.handle() != 0 { description(HANDLE(h.handle() as *mut core::ffi::c_void)) } else { None }).collect();
-        let mut stacks: Vec<Vec<u64>> = held.iter().map(|_| Vec::with_capacity(depth)).collect();
-        let mut suspended: Vec<HANDLE> = Vec::with_capacity(held.len());
-        for (h, frames) in held.iter().zip(stacks.iter_mut()) {
-            let handle = HANDLE(h.handle() as *mut core::ffi::c_void);
-            // SAFETY: a handle of our own to a thread of this process; resumed below.
-            if h.handle() == 0 || unsafe { SuspendThread(handle) } == u32::MAX {
-                continue;
-            }
-            suspended.push(handle);
-            let mut context = Aligned(CONTEXT { ContextFlags: CONTEXT_FULL_AMD64, ..Default::default() });
-            // SAFETY: the thread is suspended; `context` is 16-byte aligned.
-            if unsafe { GetThreadContext(handle, &mut context.0) }.is_ok() {
-                let context = context.0;
-                frames.push(context.Rip);
-                if let Some(bounds) = committed_at(context.Rsp) {
-                    walk_into(context, depth, bounds, frames);
-                }
-            }
-        }
-        for &handle in &suspended {
-            // SAFETY: suspended above.
-            unsafe { ResumeThread(handle) };
-        }
         let count = held.len();
-        for ((h, name), frames) in held.iter().zip(names).zip(stacks) {
+        let room = STACK_COPY / 8 + 512;
+        for h in held {
+            let handle = HANDLE(h.handle() as *mut core::ffi::c_void);
+            let name = if h.handle() != 0 { description(handle) } else { None };
+            let mut copy = vec![0u64; room];
+            let mut frames = Vec::with_capacity(depth);
+            let mut context = Aligned(CONTEXT { ContextFlags: CONTEXT_FULL_AMD64, ..Default::default() });
+            let mut copied = None;
+            // SAFETY: a handle of our own to a thread of this process, resumed whatever happens
+            // in between. While it is suspended its stack can't change or go away, so the
+            // committed bytes from its stack pointer up are read as they are.
+            if h.handle() != 0 && unsafe { SuspendThread(handle) } != u32::MAX {
+                if unsafe { GetThreadContext(handle, &mut context.0) }.is_ok() {
+                    let sp = context.0.Rsp;
+                    if let Some((_, top)) = committed_at(sp).filter(|_| sp.is_multiple_of(8)) {
+                        let len = (top - sp).min(STACK_COPY as u64);
+                        unsafe { std::ptr::copy_nonoverlapping(sp as *const u8, copy.as_mut_ptr().cast::<u8>(), len as usize) };
+                        copied = Some((sp, len));
+                    }
+                }
+                unsafe { ResumeThread(handle) };
+            }
+            let context = context.0;
+            if context.Rip != 0 {
+                frames.push(context.Rip);
+            }
+            if let Some((sp, len)) = copied {
+                let to = copy.as_ptr() as u64;
+                walk_into(context, depth, (to, to + len), Some((sp, to, len)), &mut frames);
+            }
             f(Thread { id: h.named.tid, role: h.named.role, name, frames });
         }
         count
