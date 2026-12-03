@@ -754,7 +754,8 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     );
     let beside = "from an image a store may reach through another descriptor";
     for (name, words, why) in [
-        ("image_sample_l", [0, 0xFFF << 12, 0, 0], "a sample at an explicit LOD"),
+        ("image_sample_l", [0, 0xFFF << 12, 0, 0], "a sample at other than level 0"),
+        ("image_sample_d", [0, 0xFFF << 12, 0, 0], "a sample at other than level 0"),
         ("image_sample_lz", [1 << 9, 0xFFF << 12, 0, 0], "an anisotropic sample"),
         ("image_sample_lz", [0, 0xFFF << 12, 2 << 20, 0], "an anisotropic sample"),
         ("image_sample_lz", [0, 0xFFF << 12, 2 << 22, 0], "an anisotropic sample"),
@@ -795,7 +796,11 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 8, 0, 0xF, 3)), "image_load with a cube or multisampled image");
     assert_eq!(refusal(&|a| a.image("image_store", 4, 0, 8, 0, 0x7, 1)), "translated", "a store of fewer than four channels");
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 8, 0, 0, 1)), "image_load with no channels");
-    assert_eq!(refusal(&|a| a.image("image_sample", 4, 0, 8, 0, 0xF, 1)), "image_sample isn't translated yet");
+    assert_eq!(
+        refusal(&|a| gather(a, "image_sample", 8, 0xF, 1)),
+        "image_sample with a sample with implicit derivatives outside a pixel program"
+    );
+    assert_eq!(refusal(&|a| a.image("image_sample_c", 4, 0, 8, 0, 0xF, 1)), "image_sample_c isn't translated yet");
 }
 
 #[test]
