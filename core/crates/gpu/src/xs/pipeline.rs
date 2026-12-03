@@ -903,6 +903,7 @@ unsafe fn deserialize_compute(
     let (registers, metadata, code) = unsafe {
         (serialized_block(d.registers, "registers")?, serialized_block(d.metadata, "metadata")?, serialized_block(d.code, "code")?)
     };
+    capture::capture_pipeline(&capture::Pipeline::Compute { registers, metadata, code });
     let native = serialized::compute(registers, metadata, code).map_err(|why| (E_NOTIMPL, format!("the serialized pipeline: {why}")))?;
     // SAFETY: the caller's contract.
     let root_signature = unsafe { title_root(d.root_signature as *mut c_void) }?;
@@ -934,20 +935,22 @@ unsafe fn deserialize_graphics(
         return Err((E_NOTIMPL, format!("the serialized pipeline has {what}, which the Core doesn't build yet")));
     }
     // SAFETY (each block): the caller's contract.
-    let s = unsafe {
+    let (registers, pipeline, vertex, pixel) = unsafe {
         let pixel = if d.pixel == serialized::StageBlocks::default() {
             None
         } else {
             Some((serialized_block(d.pixel.code, "pixel code")?, serialized_block(d.pixel.metadata, "pixel metadata")?))
         };
-        serialized::graphics(
+        (
             serialized_block(d.registers, "registers")?,
             serialized_block(d.pipeline, "pipeline words")?,
             (serialized_block(d.vertex.code, "vertex code")?, serialized_block(d.vertex.metadata, "vertex metadata")?),
             pixel,
         )
-    }
-    .map_err(|why| (E_NOTIMPL, format!("the serialized pipeline: {why}")))?;
+    };
+    capture::capture_pipeline(&capture::Pipeline::Graphics { registers, pipeline, vertex, pixel });
+    let s =
+        serialized::graphics(registers, pipeline, vertex, pixel).map_err(|why| (E_NOTIMPL, format!("the serialized pipeline: {why}")))?;
     // SAFETY: the caller's contract.
     let root_signature = unsafe { title_root(d.root_signature as *mut c_void) }?;
     let device = device_of(p)?;

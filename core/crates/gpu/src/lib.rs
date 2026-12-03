@@ -56,7 +56,7 @@ pub const SETTINGS: &[Def] = &[
         id: "gpu.capture_shaders",
         group: "GPU",
         label: "Capture shaders",
-        help: "Diagnostics: write each distinct shader container the title hands to pipeline creation to xsemu-captured-shaders in the run's sandbox, for xsemu-core shaders to count.",
+        help: "Diagnostics: write each distinct shader container the title hands to pipeline creation, and each distinct serialized pipeline it deserializes, to xsemu-captured-shaders in the run's sandbox, for xsemu-core shaders to count.",
         kind: Kind::Bool { default: false },
         apply: Apply::Restart,
     },

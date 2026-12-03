@@ -6,7 +6,7 @@ use std::fmt::{self, Write as _};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Read};
 
-use crate::container::{Dxbc, Shader, StageIo, Wave};
+use crate::container::{Dxbc, NativeProgram, Shader, StageIo, Wave};
 use crate::ir::halves::{self, cross_half};
 use crate::ir::{Program, effects::effects};
 use crate::isa::{DecodeError, Decoder, Fields, Op};
@@ -23,6 +23,15 @@ pub struct Census {
     pub rejected: BTreeMap<&'static str, u64>,
     /// `DXBC` magics declaring more than [`MAX_CONTAINER`] bytes, which neither scan reads.
     pub oversized: u64,
+    /// Serialized pipeline files ([`Census::add_pipeline`]), counting each distinct one once; those found again with the
+    /// same bytes; and those that didn't parse, by reason with its numbers left out.
+    pub pipelines: u64,
+    pub pipeline_duplicates: u64,
+    pub pipeline_failed: BTreeMap<String, u64>,
+    /// Programs of serialized pipelines counted, and those another pipeline already held: the same program with the
+    /// same inputs to the translator (the translation cache's key), as a pixel program many pipelines share.
+    pub pipeline_programs: u64,
+    pub pipeline_program_duplicates: u64,
     pub forms: BTreeMap<&'static str, u64>,
     /// Native programs by hardware stage and wave size ("cs w64").
     pub programs: BTreeMap<String, u64>,
@@ -73,7 +82,11 @@ pub struct Census {
     /// origin, and what the translator refuses them for.
     pub flat_scratch: BTreeMap<String, u64>,
     seen: HashSet<u64>,
+    seen_programs: HashSet<[u8; 16]>,
 }
+
+/// A program of a serialized pipeline, with the parameters it links: `Some` for a graphics pipeline's vertex program.
+pub type PipelineProgram = (NativeProgram, Option<Vec<(u8, u8)>>);
 
 impl Census {
     /// Adds the one container at the start of `bytes`, and returns its size if it was one. A `DXBC` magic whose header
@@ -154,50 +167,84 @@ impl Census {
             *self.bitcode.entry(size_class(p.bitcode.len())).or_default() += 1;
         }
         for n in &shader.native {
-            *self.programs.entry(format!("{} w{}", n.stage.label(), n.wave.lanes())).or_default() += 1;
-            self.native_dwords += n.code.len() as u64;
-            self.native_programs += 1;
-            self.decode(&n.code);
-            let started = std::time::Instant::now();
-            let translated = crate::translate::translate(n);
-            let ns = started.elapsed().as_nanos() as u64;
-            let time = if translated.is_ok() { &mut self.translated_ns } else { &mut self.refused_ns };
-            *time = (time.0 + ns, time.1.max(ns));
-            match Program::build(&n.code, n.stage, n.wave) {
-                Ok(p) => {
-                    self.scratch(&p, n, &translated);
-                    self.in_blocks += 1;
-                    self.descriptors(&p, n);
-                    self.with_loops += u64::from(!p.loops().is_empty());
-                    self.indexed += u64::from(p.instructions().any(|i| effects(i, n.wave).indexed));
-                    if n.wave == Wave::W64 {
-                        let set = cross_half(&p);
-                        *self.cross_half.entry(format!("{}: {}", n.stage.label(), halves::label(&set))).or_default() += 1;
-                        for c in set {
-                            *self.cross_kinds.entry(format!("{} {c}", n.stage.label())).or_default() += 1;
-                        }
-                    }
-                }
-                Err(e) => *self.cfg_failed.entry(cfg_key(e, &n.code)).or_default() += 1,
-            }
-            match translated {
-                Ok(t) => {
-                    self.translated += 1;
-                    self.samples.0 += u64::from(t.samples);
-                    self.samples.1 += u64::from(t.samples > 0);
-                }
-                Err(e) => {
-                    for (r, n) in &e.0 {
-                        *self.refused.entry(r.to_string()).or_default() += 1;
-                        *self.refused_instructions.entry(r.to_string()).or_default() += u64::from(*n);
-                        let time = self.refused_time.entry(r.to_string()).or_default();
-                        *time = (time.0 + ns, time.1.max(ns));
+            self.native(n, None);
+        }
+    }
+
+    /// Adds a serialized pipeline's file once per distinct file: `parse` gives its programs, or why it holds none, which
+    /// is counted in [`Census::pipeline_failed`]. Each program is counted and translated as a container's is, once per
+    /// distinct program across every pipeline.
+    pub fn add_pipeline(&mut self, file: &[u8], parse: impl FnOnce(&[u8]) -> Result<Vec<PipelineProgram>, String>) {
+        let mut h = DefaultHasher::new();
+        h.write(file);
+        if !self.seen.insert(h.finish()) {
+            self.pipeline_duplicates += 1;
+            return;
+        }
+        self.pipelines += 1;
+        match parse(file) {
+            Ok(programs) => {
+                for (n, params) in &programs {
+                    if self.seen_programs.insert(crate::cache::key(n, params.as_deref(), &[])) {
+                        self.pipeline_programs += 1;
+                        self.native(n, params.as_deref());
+                    } else {
+                        self.pipeline_program_duplicates += 1;
                     }
                 }
             }
-            if let StageIo::Ps { patches, .. } = &n.io {
-                *self.export_patches.entry(patches.len()).or_default() += 1;
+            Err(why) => *self.pipeline_failed.entry(without_numbers(&why)).or_default() += 1,
+        }
+    }
+
+    /// Counts, decodes and translates one native program; `params` as [`crate::translate::translate_vertex`] takes them.
+    fn native(&mut self, n: &NativeProgram, params: Option<&[(u8, u8)]>) {
+        *self.programs.entry(format!("{} w{}", n.stage.label(), n.wave.lanes())).or_default() += 1;
+        self.native_dwords += n.code.len() as u64;
+        self.native_programs += 1;
+        self.decode(&n.code);
+        let started = std::time::Instant::now();
+        let translated = match params {
+            Some(params) => crate::translate::translate_vertex(n, params, &[]),
+            None => crate::translate::translate(n),
+        };
+        let ns = started.elapsed().as_nanos() as u64;
+        let time = if translated.is_ok() { &mut self.translated_ns } else { &mut self.refused_ns };
+        *time = (time.0 + ns, time.1.max(ns));
+        match Program::build(&n.code, n.stage, n.wave) {
+            Ok(p) => {
+                self.scratch(&p, n, &translated);
+                self.in_blocks += 1;
+                self.descriptors(&p, n);
+                self.with_loops += u64::from(!p.loops().is_empty());
+                self.indexed += u64::from(p.instructions().any(|i| effects(i, n.wave).indexed));
+                if n.wave == Wave::W64 {
+                    let set = cross_half(&p);
+                    *self.cross_half.entry(format!("{}: {}", n.stage.label(), halves::label(&set))).or_default() += 1;
+                    for c in set {
+                        *self.cross_kinds.entry(format!("{} {c}", n.stage.label())).or_default() += 1;
+                    }
+                }
             }
+            Err(e) => *self.cfg_failed.entry(cfg_key(e, &n.code)).or_default() += 1,
+        }
+        match translated {
+            Ok(t) => {
+                self.translated += 1;
+                self.samples.0 += u64::from(t.samples);
+                self.samples.1 += u64::from(t.samples > 0);
+            }
+            Err(e) => {
+                for (r, n) in &e.0 {
+                    *self.refused.entry(r.to_string()).or_default() += 1;
+                    *self.refused_instructions.entry(r.to_string()).or_default() += u64::from(*n);
+                    let time = self.refused_time.entry(r.to_string()).or_default();
+                    *time = (time.0 + ns, time.1.max(ns));
+                }
+            }
+        }
+        if let StageIo::Ps { patches, .. } = &n.io {
+            *self.export_patches.entry(patches.len()).or_default() += 1;
         }
     }
 }
@@ -325,6 +372,25 @@ fn where_in(code: &[u32], at: usize) -> String {
     format!("{inside} {before}, quarter {}", 1 + 4 * at / code.len().max(1))
 }
 
+/// A parse failure's text with each number in it as `n`, so failures alike count together and no value is shown.
+fn without_numbers(why: &str) -> String {
+    let mut out = String::with_capacity(why.len());
+    let mut chars = why.chars().peekable();
+    while let Some(c) = chars.next() {
+        if !c.is_ascii_digit() {
+            out.push(c);
+            continue;
+        }
+        let hex = c == '0' && chars.peek() == Some(&'x');
+        if hex {
+            chars.next();
+        }
+        while chars.next_if(|d| if hex { d.is_ascii_hexdigit() } else { d.is_ascii_digit() }).is_some() {}
+        out.push('n');
+    }
+    out
+}
+
 fn undecoded_key(e: DecodeError) -> String {
     match e {
         DecodeError::Unknown(f, code) => format!("{} {code:#x}", f.label()),
@@ -377,6 +443,18 @@ impl fmt::Display for Census {
             }
             Ok(())
         };
+        let pipelines_failed: u64 = self.pipeline_failed.values().sum();
+        writeln!(
+            out,
+            "serialized pipelines {} ({} duplicates), parsed {}, failed {}; their programs {} ({} already in another)",
+            self.pipelines,
+            self.pipeline_duplicates,
+            self.pipelines - pipelines_failed,
+            pipelines_failed,
+            self.pipeline_programs,
+            self.pipeline_program_duplicates
+        )?;
+        line(&mut out, "serialized pipelines failed", self.pipeline_failed.iter().map(|(k, n)| (k.clone(), *n)).collect())?;
         line(&mut out, "forms", self.forms.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
         line(&mut out, "native programs", self.programs.iter().map(|(k, n)| (k.clone(), *n)).collect())?;
         line(&mut out, "bitcode", self.bitcode.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
@@ -513,6 +591,30 @@ mod tests {
         );
         assert!(text.contains("  s_endpgm 1 1 translated"), "{text}");
         assert!(text.starts_with("containers 3 (1 duplicates), parsed 3, failed 0"), "{text}");
+    }
+
+    #[test]
+    fn serialized_pipelines_count_each_distinct_program_once_and_failures_by_reason() {
+        let program = |code: &[u32]| Shader::parse(&native_container(code)).unwrap().native.remove(0);
+        let (a, b) = (program(&[0xBF81_0000]), program(&[0xBF80_0000, 0xBF81_0000]));
+        let mut census = Census::default();
+        census.add_pipeline(b"one", |_| Ok(vec![(a.clone(), None)]));
+        census.add_pipeline(b"one", |_| panic!("a file seen already isn't parsed again"));
+        census.add_pipeline(b"two", |_| Ok(vec![(a.clone(), None), (b.clone(), None)]));
+        census.add_pipeline(b"three", |_| Ok(vec![(a.clone(), Some(vec![(0, 0)]))]));
+        census.add_pipeline(b"four", |_| Err("registers of 0x20 bytes, not 0x1c".into()));
+        census.add_pipeline(b"five", |_| Err("registers of 0x24 bytes, not 0x1c".into()));
+        assert_eq!((census.pipelines, census.pipeline_duplicates), (5, 1));
+        assert_eq!((census.pipeline_programs, census.pipeline_program_duplicates), (3, 1), "a with other links is its own");
+        assert_eq!((census.native_programs, census.translated), (3, 3));
+        assert_eq!(census.programs.get("cs w64"), Some(&3));
+        let text = census.to_string();
+        assert!(
+            text.contains("serialized pipelines 5 (1 duplicates), parsed 3, failed 2; their programs 3 (1 already in another)"),
+            "{text}"
+        );
+        assert!(text.contains("serialized pipelines failed: registers of n bytes, not n 2"), "{text}");
+        assert_eq!(without_numbers("a thread group of [0, 8, 1] at 0x1fA, 12"), "a thread group of [n, n, n] at n, n");
     }
 
     #[test]
