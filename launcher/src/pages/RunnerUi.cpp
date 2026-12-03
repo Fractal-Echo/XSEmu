@@ -298,11 +298,19 @@ void confirmInstall(QWidget* window, Services& s, const QString& runnerId, std::
     g->setContentsMargins(14, 12, 14, 12);
     g->setHorizontalSpacing(16);
     g->setVerticalSpacing(8);
-    QList<QPair<QString, QString>> rows{{QStringLiteral("Source"), spec->sourceLabel()},
+    const RunnerUpdate::Entry known = s.runners.updates().entry(runnerId);
+    const QString source = upstream && !known.from.isEmpty() ? QStringLiteral("%1 (mirror)").arg(known.from) : spec->sourceLabel();
+    QList<QPair<QString, QString>> rows{{QStringLiteral("Source"), source},
                                         {QStringLiteral("%1 %2").arg(newer ? QStringLiteral("New") : repair ? QStringLiteral("Installed") : QStringLiteral("Pinned"),
                                                                      spec->buildsFromArchive() ? QStringLiteral("source") : build ? QStringLiteral("commit") : QStringLiteral("release")),
                                          target},
                                         {QStringLiteral("Licence"), spec->custom ? QStringLiteral("See the source repository") : spec->licence}};
+    if (!spec->mirrors.isEmpty()) {
+        QStringList mirrors;
+        for (const RunnerSpec& home : spec->homes().mid(1))
+            mirrors << home.sourceLabel();
+        rows.insert(1, qMakePair(QStringLiteral("Mirrors"), mirrors.join(QLatin1Char('\n'))));
+    }
     if (build)
         rows << qMakePair(QStringLiteral("Build time"), QStringLiteral("Not measured yet"));
     else if (upstream || repair)
@@ -560,7 +568,7 @@ void confirmVersion(QWidget* window, Services& s, const QString& runnerId, const
     g->setContentsMargins(14, 12, 14, 12);
     g->setHorizontalSpacing(16);
     g->setVerticalSpacing(8);
-    const QList<QPair<QString, QString>> rows{{QStringLiteral("Source"), spec.sourceLabel()},
+    const QList<QPair<QString, QString>> rows{{QStringLiteral("Source"), version.from.isEmpty() ? spec.sourceLabel() : QStringLiteral("%1 (mirror)").arg(version.from)},
                                               {QStringLiteral("Version"), label},
                                               {QStringLiteral("Integrity"), build ? QStringLiteral("The commit id is its own check")
                                                                                   : version.verified() ? QStringLiteral("Verified \u00B7 the release publishes its SHA-256")

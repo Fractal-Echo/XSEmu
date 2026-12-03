@@ -609,7 +609,7 @@ QStringList DevLever::states()
         QStringLiteral("in-game-boot-error"), QStringLiteral("in-game-back-to-library"),
         QStringLiteral("runners"), QStringLiteral("runners-install-confirm"), QStringLiteral("runners-building"),
         QStringLiteral("runners-options"), QStringLiteral("runners-whiplash-amd"), QStringLiteral("runners-whiplash-nvidia"), QStringLiteral("runners-sandbar"),
-        QStringLiteral("runners-install-confirm-sandbar"),
+        QStringLiteral("runners-install-confirm-sandbar"), QStringLiteral("runners-mirror"),
         QStringLiteral("details-runs-with-whiplash-amd"), QStringLiteral("details-runs-with-whiplash-nvidia"),
         QStringLiteral("runners-mandy-victory-lite"), QStringLiteral("details-runs-with-victory-lite"),
         QStringLiteral("runners-install-error"), QStringLiteral("runners-change-location"), QStringLiteral("runners-update-available"),
@@ -1157,6 +1157,26 @@ void DevLever::apply(const Options& o, Services& s, MainWindow& w)
         if (st == QLatin1String("runners-whiplash-amd") || st == QLatin1String("runners-whiplash-nvidia") || st == QLatin1String("runners-sandbar")) {
             // a Whiplash card's own switches, scrolled to the top (prepare() turns one on)
             const QString id = st.mid(QStringLiteral("runners-").size());
+            QTimer::singleShot(350, &w, [&w, id] {
+                QWidget* card = w.findChild<QWidget*>(QStringLiteral("runner-") + id);
+                for (QScrollArea* area : card ? w.findChildren<QScrollArea*>() : QList<QScrollArea*>()) {
+                    if (!area->isAncestorOf(card))
+                        continue;
+                    if (QScrollBar* bar = area->verticalScrollBar())
+                        bar->setValue(card->mapTo(area->widget(), QPoint(0, 0)).y() - 24);
+                    break;
+                }
+            });
+        }
+        if (st == QLatin1String("runners-mirror")) {
+            // its own forge refused the download, so the copy came from its mirror on git.gtahub.st: the card names it
+            const QString id = QStringLiteral("kelvaroq");
+            const RunnerSpec* spec = Runners::find(id);
+            RunnerManager::Status m;
+            m.state = RunnerManager::State::Installed;
+            m.pinnedVersion = m.installedVersion = spec->pinnedVersion();
+            m.installedFrom = spec->homes().value(1, *spec).sourceLabel();
+            s.runners.simulateForScreenshot(id, m);
             QTimer::singleShot(350, &w, [&w, id] {
                 QWidget* card = w.findChild<QWidget*>(QStringLiteral("runner-") + id);
                 for (QScrollArea* area : card ? w.findChildren<QScrollArea*>() : QList<QScrollArea*>()) {

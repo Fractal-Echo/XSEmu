@@ -14,7 +14,8 @@
 #
 # A pin that also names files inside its asset (fileSha256) moves with them: the script downloads the
 # new asset, checks it against the digest and hashes those files out of it. A forge that refuses one
-# runner (a DMCA block's 451) skips that runner only.
+# runner (a DMCA block's 451) hands the question to the runner's mirrors (its `mirrors`, such as its copy
+# on git.gtahub.st), under the same rules, and skips that runner only when none of them answers.
 #
 # After the rewrite catalog.json must be the only file changed, and `pin_runners.py --verify-change`
 # must find nothing changed in it but the values of releaseTag, assetSha256, assetName and the
@@ -165,7 +166,8 @@ jobs:
           print("| Runner | Repository | Was | Now | Asset | SHA-256 |")
           print("| --- | --- | --- | --- | --- | --- |")
           for m in moves:
-              print(f"| `{m['id']}` | {m['repo']} | `{m['from']}` | `{m['to']}` | `{m['asset']}` | `{m['sha256']}` |")
+              repo = m['repo'] + (f" (answered by the mirror {m['via']})" if m.get('via') else "")
+              print(f"| `{m['id']}` | {repo} | `{m['from']}` | `{m['to']}` | `{m['asset']}` | `{m['sha256']}` |")
           print("\nSkipped and left for a person: any runner whose newest release has no digest, renames "
                 "its asset another way, publishes a checksum file that disagrees, carries a tag that is not a plain version, or builds from a Git commit.\n")
           print("**Tested**\n\n- `python3 scripts/check_runner_catalog.py` on the bumped catalog.\n"

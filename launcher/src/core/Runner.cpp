@@ -287,7 +287,57 @@ QString RunnerSpec::cloneUrl() const
     return repoUrl() + QStringLiteral(".git");
 }
 
-QStringList RunnerSpec::fetchUrls() const { return remotes.isEmpty() ? QStringList{cloneUrl()} : remotes; }
+QStringList RunnerSpec::fetchUrls() const
+{
+    QStringList urls = remotes.isEmpty() ? QStringList{cloneUrl()} : remotes;
+    for (const RunnerSpec& home : homes().mid(1)) {
+        const QString url = home.cloneUrl();
+        if (!home.repo.isEmpty() && !urls.contains(url, Qt::CaseInsensitive))
+            urls << url;
+    }
+    return urls;
+}
+
+QList<RunnerSpec> RunnerSpec::homes() const
+{
+    QList<RunnerSpec> out{*this};
+    out.first().mirrors.clear();
+    for (const Mirror& mirror : mirrors) {
+        RunnerSpec home = out.first();
+        home.forge = mirror.forge;
+        home.repo = mirror.repo;
+        home.assetUrl = mirror.assetUrl;
+        out << home;
+    }
+    return out;
+}
+
+QStringList RunnerSpec::downloadUrls() const
+{
+    QStringList urls;
+    for (const RunnerSpec& home : homes()) {
+        if (home.repo.isEmpty() && home.assetUrl.isEmpty())
+            continue;
+        const QString url = home.downloadUrl();
+        if (!urls.contains(url, Qt::CaseInsensitive))
+            urls << url;
+    }
+    return urls;
+}
+
+QString RunnerSpec::labelFor(const QString& url) const
+{
+    for (const RunnerSpec& home : homes()) {
+        if (!home.repo.isEmpty() && (url.startsWith(home.repoUrl() + QLatin1Char('/'), Qt::CaseInsensitive)
+                                     || url.compare(home.cloneUrl(), Qt::CaseInsensitive) == 0))
+            return home.sourceLabel();
+    }
+    const QUrl parsed(url);
+    QString path = parsed.path();
+    if (path.endsWith(QLatin1String(".git"), Qt::CaseInsensitive))
+        path.chop(4);
+    return parsed.host().isEmpty() ? url : parsed.host() + path;
+}
 
 QString RunnerSpec::expand(const QString& arg, const QList<QPair<QString, QString>>& values)
 {

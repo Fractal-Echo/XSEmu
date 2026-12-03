@@ -238,6 +238,8 @@ QJsonObject entryToJson(const RunnerUpdate::Entry& entry)
     }
     if (entry.publishedAt.isValid())
         o.insert(QStringLiteral("publishedAt"), entry.publishedAt.toUTC().toString(Qt::ISODate));
+    if (!entry.from.isEmpty())
+        o.insert(QStringLiteral("from"), entry.from);
     return o;
 }
 
@@ -258,6 +260,7 @@ RunnerUpdate::Entry entryFromJson(const QJsonObject& o)
         entry.tag = o.value(QLatin1String("tag")).toString();
     }
     entry.publishedAt = QDateTime::fromString(o.value(QLatin1String("publishedAt")).toString(), Qt::ISODate);
+    entry.from = o.value(QLatin1String("from")).toString();
     return entry;
 }
 
@@ -480,48 +483,72 @@ bool RunnerUpdate::check(const QList<const RunnerSpec*>& runners)
     m_firstError.clear();
     m_quietError.clear();
     for (const RunnerSpec* runner : std::as_const(todo))
-        ask(*runner, runner->install == RunnerSpec::Install::ReleaseAsset);
+        ask(Pending{runner->id, *runner});
     emit changed(); // after the requests are counted, so the page shows it is asking from the first moment
     return true;
 }
 
-void RunnerUpdate::ask(const RunnerSpec& spec, bool release)
+void RunnerUpdate::ask(const Pending& pending)
 {
-    const QNetworkRequest request = release ? apiRequest(spec, QStringLiteral("releases/latest"), 0) : apiRequest(spec, QStringLiteral("commits"), 1);
-    const Pending pending{spec.id, spec};
+    const RunnerSpec at = pending.spec.homes().at(pending.home);
+    const QNetworkRequest request = at.install == RunnerSpec::Install::ReleaseAsset ? apiRequest(at, QStringLiteral("releases/latest"), 0)
+                                                                                    : apiRequest(at, QStringLiteral("commits"), 1);
     QNetworkReply* reply = m_net->get(request);
     ++m_outstanding;
     connect(reply, &QNetworkReply::finished, this, [this, reply, pending] { answer(reply, pending); });
 }
 
-void RunnerUpdate::answer(QNetworkReply* reply, const Pending& pending)
+bool RunnerUpdate::askNext(Pending pending)
+{
+    const QList<RunnerSpec> homes = pending.spec.homes();
+    while (++pending.home < homes.size()) {
+        if (!repoPath(homes.at(pending.home)).isEmpty()) {
+            ask(pending);
+            return true;
+        }
+    }
+    return false;
+}
+
+void RunnerUpdate::answer(QNetworkReply* reply, Pending pending)
 {
     reply->deleteLater();
     --m_outstanding;
+    const RunnerSpec at = pending.spec.homes().at(pending.home);
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QByteArray body = reply->readAll();
     const bool answered = reply->error() == QNetworkReply::NoError && status >= 200 && status < 300;
-    if (!answered) {
-        if (status == 404) {
-            // No releases (or no such repository): an answer, not a failure. Nothing to offer.
+    Entry entry;
+    QString why;
+    if (answered)
+        why = at.install == RunnerSpec::Install::ReleaseAsset ? readRelease(body, at, &entry) : readCommit(body, at, &entry);
+    else if (status != 404)
+        why = refusal(at, status, reply->errorString());
+    if (answered && why.isEmpty()) {
+        if (pending.home > 0)
+            entry.from = at.sourceLabel();
+        if (entry.version().isEmpty())
             m_entries.remove(pending.id);
-        } else {
-            m_anyFailed = true;
-            if (m_firstError.isEmpty())
-                m_firstError = refusal(pending.spec, status, reply->errorString());
-        }
-    } else {
-        Entry entry;
-        const QString why = pending.spec.install == RunnerSpec::Install::ReleaseAsset ? readRelease(body, pending.spec, &entry)
-                                                                                       : readCommit(body, pending.spec, &entry);
-        if (!why.isEmpty()) {
-            m_anyFailed = true;
-            if (m_firstError.isEmpty())
-                m_firstError = why;
-        } else if (entry.version().isEmpty()) {
-            m_entries.remove(pending.id);
-        } else {
+        else
             m_entries.insert(pending.id, entry);
+    } else {
+        // A home that failed (a network error, a timeout, any HTTP error, an answer that is not a
+        // release) hands the question to the next one; 404 everywhere is "no releases", not a failure.
+        if (!why.isEmpty()) {
+            pending.allNotFound = false;
+            if (pending.firstError.isEmpty())
+                pending.firstError = why;
+        }
+        if (askNext(pending)) {
+            emit changed();
+            return;
+        }
+        if (pending.allNotFound) {
+            m_entries.remove(pending.id);
+        } else {
+            m_anyFailed = true;
+            if (m_firstError.isEmpty())
+                m_firstError = pending.firstError;
         }
     }
     if (m_outstanding == 0)
@@ -539,26 +566,38 @@ bool RunnerUpdate::fetchVersions(const RunnerSpec& spec)
         return false;
     ListFetch fetch;
     fetch.spec = spec;
-    fetch.outstanding = spec.install == RunnerSpec::Install::ReleaseAsset ? 1 : 2;
     m_fetches.insert(spec.id, fetch);
     m_versionsError.remove(spec.id);
-    if (spec.install == RunnerSpec::Install::ReleaseAsset) {
-        askList(spec, ListKind::Releases);
-    } else {
-        askList(spec, ListKind::Tags);
-        askList(spec, ListKind::Commits);
-    }
+    askLists(spec.id);
     emit versionsChanged(spec.id); // the dialog says it is asking
     return true;
 }
 
-void RunnerUpdate::askList(const RunnerSpec& spec, ListKind kind)
+void RunnerUpdate::askLists(const QString& id)
+{
+    ListFetch& fetch = m_fetches[id];
+    const RunnerSpec at = fetch.spec.homes().at(fetch.home);
+    fetch.failed = false;
+    fetch.error.clear();
+    fetch.releases.clear();
+    fetch.tags.clear();
+    fetch.commits.clear();
+    if (at.install == RunnerSpec::Install::ReleaseAsset) {
+        fetch.outstanding = 1;
+        askList(at, id, ListKind::Releases);
+    } else {
+        fetch.outstanding = 2;
+        askList(at, id, ListKind::Tags);
+        askList(at, id, ListKind::Commits);
+    }
+}
+
+void RunnerUpdate::askList(const RunnerSpec& at, const QString& id, ListKind kind)
 {
     const QString endpoint = kind == ListKind::Releases ? QStringLiteral("releases")
                              : kind == ListKind::Tags   ? QStringLiteral("tags")
                                                         : QStringLiteral("commits");
-    const QNetworkRequest request = apiRequest(spec, endpoint, 20);
-    const QString id = spec.id;
+    const QNetworkRequest request = apiRequest(at, endpoint, 20);
     QNetworkReply* reply = m_net->get(request);
     connect(reply, &QNetworkReply::finished, this, [this, reply, id, kind] { answerList(reply, id, kind); });
 }
@@ -569,21 +608,22 @@ void RunnerUpdate::answerList(QNetworkReply* reply, const QString& id, ListKind 
     auto it = m_fetches.find(id);
     if (it == m_fetches.end())
         return;
+    const RunnerSpec at = it->spec.homes().at(it->home);
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QByteArray body = reply->readAll();
     if (reply->error() != QNetworkReply::NoError || status < 200 || status >= 300) {
         it->failed = true;
         if (it->error.isEmpty())
-            it->error = status == 404 ? QStringLiteral("the repository was not found") : refusal(it->spec, status, reply->errorString());
+            it->error = status == 404 ? QStringLiteral("the repository was not found") : refusal(at, status, reply->errorString());
     } else {
         QString why;
         QList<Entry> parsed;
         if (kind == ListKind::Releases)
-            parsed = readReleaseList(body, it->spec, &why);
+            parsed = readReleaseList(body, at, &why);
         else if (kind == ListKind::Tags)
-            parsed = readTagList(body, it->spec, &why);
+            parsed = readTagList(body, at, &why);
         else
-            parsed = readCommitList(body, it->spec, &why);
+            parsed = readCommitList(body, at, &why);
         if (!why.isEmpty()) {
             it->failed = true;
             if (it->error.isEmpty())
@@ -605,11 +645,32 @@ void RunnerUpdate::answerList(QNetworkReply* reply, const QString& id, ListKind 
 
 void RunnerUpdate::finishList(const QString& id)
 {
-    const ListFetch fetch = m_fetches.take(id);
+    if (ListFetch& asking = m_fetches[id]; asking.failed) {
+        // the next home with a repository on a forge is asked for the whole list again
+        if (asking.firstError.isEmpty())
+            asking.firstError = asking.error;
+        const QList<RunnerSpec> homes = asking.spec.homes();
+        while (++asking.home < homes.size()) {
+            if (!repoPath(homes.at(asking.home)).isEmpty()) {
+                askLists(id);
+                emit versionsChanged(id);
+                return;
+            }
+        }
+    }
+    ListFetch fetch = m_fetches.take(id);
     if (fetch.failed) {
-        m_versionsError.insert(id, fetch.error.isEmpty() ? QStringLiteral("the list could not be fetched") : fetch.error);
+        const QString why = fetch.firstError.isEmpty() ? fetch.error : fetch.firstError;
+        m_versionsError.insert(id, why.isEmpty() ? QStringLiteral("the list could not be fetched") : why);
         emit versionsChanged(id);
         return;
+    }
+    if (fetch.home > 0) {
+        const QString from = fetch.spec.homes().at(fetch.home).sourceLabel();
+        for (QList<Entry>* list : {&fetch.releases, &fetch.tags, &fetch.commits}) {
+            for (Entry& entry : *list)
+                entry.from = from;
+        }
     }
     QList<Entry> list;
     if (fetch.spec.install == RunnerSpec::Install::ReleaseAsset) {
