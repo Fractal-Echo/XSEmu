@@ -1032,7 +1032,7 @@ mod bindless {
 
     #[test]
     fn a_shader_visible_heaps_descriptors_resolve_to_host_indices_until_it_goes() {
-        let Some(d) = title_device() else { return };
+        let Some(d) = crate::xs::entry::tests::private_device() else { return };
         let b = bindless(&d);
         let (h, start) = heap(&d, 0, 64, 1);
         let first = b.resolve(start);
