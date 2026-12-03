@@ -671,6 +671,155 @@ mod resources {
         }
     }
 
+    #[test]
+    fn a_buffer_on_a_section_mapped_out_of_order_is_one_host_buffer_per_run() {
+        use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows::Win32::System::Memory::*;
+        use xsemu_memory::sections::{self, Section};
+
+        let Some(d) = title_device() else { return };
+        const PIECE: usize = 0x10_0000;
+        const TOTAL: usize = 4 * PIECE;
+        let order = [2usize, 3, 0, 1];
+        // SAFETY: a pagefile section, a placeholder split in four and the section's views over it
+        // out of order, all ours.
+        let (section, base) = unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT, 0, TOTAL as u32, None).unwrap();
+            let base = VirtualAlloc2(None, None, TOTAL, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None);
+            assert!(!base.is_null());
+            for i in 0..3 {
+                VirtualFree(base.add(i * PIECE), PIECE, VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | MEM_PRESERVE_PLACEHOLDER.0)).unwrap();
+            }
+            for (i, &o) in order.iter().enumerate() {
+                let at = base.add(i * PIECE);
+                let view =
+                    MapViewOfFile3(section, None, Some(at), (o * PIECE) as u64, PIECE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE.0, None);
+                assert_eq!(view.Value, at);
+            }
+            (section, base as u64)
+        };
+        let s = Section { id: base, handle: section.0 as isize, size: TOTAL as u64 };
+        for (i, &o) in order.iter().enumerate() {
+            assert!(sections::insert(base + (i * PIECE) as u64, PIECE as u64, s, (o * PIECE) as u64));
+        }
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        // Views 0 and 1 continue each other in the section (offsets 2 and 3), view 2 jumps back to
+        // offset 0: two runs.
+        let (at, width) = (base + (PIECE / 2) as u64, 2 * PIECE);
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreatePlacedResourceX's shape, on memory we own.
+        let hr = unsafe { f(d.as_raw(), at, &buffer(width as u64), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
+        if hr == 0x8000_4001_u32 as i32 {
+            println!("SKIPPED: this host's D3D12 cannot open a section as a heap");
+        } else {
+            let placed = take(hr, out);
+            assert_eq!(gpu_address(&placed), at);
+            let b = super::bindless_of(&d);
+            for page in [at, base + 2 * PIECE as u64] {
+                assert_ne!(b.lookup(page).srv, crate::xs::bindless::NONE, "every run's pages are in the directory");
+            }
+            let up = resources::committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(width as u64), 0xac3);
+            // SAFETY: a mapped upload buffer.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(map(&up), width) };
+            for (i, x) in bytes.iter_mut().enumerate() {
+                *x = (i / 0x1_0000) as u8 ^ 0x5a;
+            }
+            run(&d, DMA, |l| copy_buffer(l, &placed, &up, width as u64));
+            // SAFETY: the views' pages.
+            let got = unsafe { std::slice::from_raw_parts(at as *const u8, width) };
+            let wrong = got.iter().enumerate().filter(|&(i, &x)| x != (i / 0x1_0000) as u8 ^ 0x5a).count();
+            assert_eq!(wrong, 0, "the copy landed run by run at the title's addresses");
+
+            let back = resources::committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(width as u64), 0x400);
+            run(&d, DMA, |l| {
+                transition(l, &placed, 0x400, 0x800);
+                copy_buffer(l, &back, &placed, width as u64);
+            });
+            // SAFETY: a mapped readback buffer the GPU is done with.
+            let read = unsafe { std::slice::from_raw_parts(map(&back), width) };
+            assert_eq!(read, got, "and comes back the same way");
+
+            // A view, a texture copy's footprint or a query resolve that crosses from the first run
+            // into the second fails by name and is counted.
+            use crate::xs::com::E_NOTIMPL;
+            use crate::xs::failures::count;
+            const VIEW: &str =
+                "ID3D12Device::CreateShaderResourceView/CreateUnorderedAccessView (a buffer view across runs of title memory)";
+            const COPY: &str = "ID3D12GraphicsCommandList::CopyTextureRegion (a footprint across runs of title memory)";
+            const RESOLVE: &str = "ID3D12GraphicsCommandList::ResolveQueryData (results across runs of title memory)";
+            let before = [VIEW, COPY, RESOLVE].map(|s| count(s, E_NOTIMPL));
+            let boundary = (PIECE + PIECE / 2) as u64;
+
+            let (_heap, slots) = descriptor_heap(&d, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1);
+            let srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const crate::xs::views::SrvDesc, u64) =
+                call(d.as_raw(), "CreateShaderResourceView");
+            let first = (boundary / 4 - 64) as u32;
+            let crossing = crate::xs::views::SrvDesc { format: 41, dimension: 1, mapping: 0x1688, _pad: 0, view: [first, 0, 128, 0, 0, 0] };
+            // SAFETY: the method's shape, on the heap's one slot.
+            unsafe { srv(d.as_raw(), placed.as_raw(), &crossing, slots) };
+            run(&d, DIRECT, |_| {});
+
+            let texture = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(64), 0);
+            let make: Create3 = call(d.as_raw(), "CreateQueryHeap");
+            let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 1 };
+            let mut out = std::ptr::null_mut();
+            // SAFETY: CreateQueryHeap's shape.
+            let queries = take(unsafe { make(d.as_raw(), (&raw const desc).cast(), &crate::xs::abi::IID_QUERY_HEAP, &mut out) }, out);
+            run(&d, DIRECT, |l| {
+                #[repr(C)]
+                struct Location {
+                    resource: *mut c_void,
+                    kind: u32,
+                    pad: u32,
+                    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+                }
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: boundary - 512,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: 64,
+                        Height: 4,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                };
+                let dst = Location { resource: placed.as_raw(), kind: 1, pad: 0, footprint };
+                let src = Location { resource: texture.as_raw(), kind: 0, pad: 0, footprint: Default::default() };
+                let copy: unsafe extern "system" fn(*mut c_void, *const Location, u32, u32, u32, *const Location, *const c_void) =
+                    call(l.as_raw(), "CopyTextureRegion");
+                let resolve: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut c_void, u64) =
+                    call(l.as_raw(), "ResolveQueryData");
+                let timestamp = D3D12_QUERY_TYPE_TIMESTAMP.0 as u32;
+                // SAFETY: the methods' shapes, on our resources.
+                unsafe {
+                    copy(l.as_raw(), &dst, 0, 0, 0, &src, std::ptr::null());
+                    resolve(l.as_raw(), queries.as_raw(), timestamp, 0, 2, placed.as_raw(), boundary - 8);
+                }
+            });
+            let after = [VIEW, COPY, RESOLVE].map(|s| count(s, E_NOTIMPL));
+            assert!(before.iter().zip(after).all(|(b, a)| a > *b), "each crossing failed by name: {before:?} -> {after:?}");
+            drop(placed);
+            assert_eq!(b.lookup(at).srv, crate::xs::bindless::NONE);
+        }
+        sections::remove(base, TOTAL as u64);
+        // SAFETY: our views and section, which nothing uses any more.
+        unsafe {
+            for i in 0..4 {
+                let at = MEMORY_MAPPED_VIEW_ADDRESS { Value: (base as usize + i * PIECE) as *mut c_void };
+                UnmapViewOfFile2(windows::Win32::System::Threading::GetCurrentProcess(), at, UNMAP_VIEW_OF_FILE_FLAGS(0)).unwrap();
+            }
+            CloseHandle(section).unwrap();
+        }
+    }
+
     /// A host render target and an RTV for it, for the presenter's side.
     fn host_target(device: &ID3D12Device, w: u32, h: u32) -> (ID3D12Resource, ID3D12DescriptorHeap) {
         let desc = D3D12_RESOURCE_DESC { Width: u64::from(w), Height: h, ..target(1) };

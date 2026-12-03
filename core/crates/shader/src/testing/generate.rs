@@ -11,6 +11,7 @@
 
 use super::{Asm, Case};
 use crate::container::Wave;
+use crate::isa::Dpp;
 use crate::isa::Operand::{self, *};
 
 /// A small deterministic generator (SplitMix64).
@@ -506,7 +507,7 @@ impl Gen {
     }
 
     fn step(&mut self, depth: usize) {
-        let kinds = if self.cross { 16 } else { 12 };
+        let kinds = if self.cross { 17 } else { 12 };
         match self.r.below(kinds) {
             0 | 1 => {
                 let (name, d) = (self.r.pick(INT2), self.int());
@@ -579,11 +580,41 @@ impl Gen {
             13 => self.lane_op(),
             14 => self.mask_data(),
             15 => self.cmpx(depth),
+            16 => self.dpp(),
             _ => {
                 let (name, d) = (self.r.pick(INT2), self.int());
                 self.vector(name, d, 2, false);
             }
         }
+    }
+
+    /// An integer VOP1 or VOP2 operation with a random DPP16 control and masks, or DPP8 selectors.
+    fn dpp(&mut self) {
+        let vop = |n: &&str| matches!(super::op(n).format(), crate::isa::Format::Vop1 | crate::isa::Format::Vop2);
+        let names: Vec<&str> = INT1.iter().chain(INT2).copied().filter(vop).collect();
+        let name = self.r.pick(&names);
+        let one = super::op(name).format() == crate::isa::Format::Vop1;
+        let (d, a, b) = (self.int(), self.int(), self.int());
+        let fetch_inactive = self.r.chance(30);
+        let dpp = if self.r.chance(25) {
+            Dpp::Lanes { selectors: self.r.word() as u32 & 0xFF_FFFF, fetch_inactive }
+        } else {
+            let n = 1 + self.r.below(15) as u16;
+            let ctrl = match self.r.below(8) {
+                0 => self.r.below(256) as u16,
+                1 => 0x100 | n,
+                2 => 0x110 | n,
+                3 => 0x120 | n,
+                4 => 0x140 | self.r.below(2) as u16,
+                5 => 0x150 | self.r.below(16) as u16,
+                _ => 0x160 | self.r.below(16) as u16,
+            };
+            let mut mask = || if self.r.chance(60) { 0xF } else { self.r.below(16) as u8 };
+            let (row_mask, bank_mask) = (mask(), mask());
+            Dpp::Row { ctrl, fetch_inactive, bound_ctrl: self.r.chance(50), bank_mask, row_mask }
+        };
+        let src = if one { vec![Vgpr(a)] } else { vec![Vgpr(a), Vgpr(b)] };
+        self.a.dpp(name, d, &src, dpp);
     }
 
     fn scalar_op(&mut self) {

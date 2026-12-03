@@ -160,12 +160,6 @@ impl Chunks {
         let _scope = owner_scope(Owner::TitleGraphics);
         let (source, handle, into) = match xsemu_memory::sections::backing(address, len) {
             Some((s, offset)) => (Source::Section(s.id), s.handle, offset),
-            None if xsemu_memory::sections::views(address, len).is_some() => {
-                return Err(windows::core::Error::new(
-                    windows::core::HRESULT(E_INVALIDARG),
-                    format!("{len:#x} bytes at {address:#x} map title memory out of order; one host buffer can't be placed on it").as_str(),
-                ));
-            }
             None => {
                 let mut info = MEMORY_BASIC_INFORMATION::default();
                 // SAFETY: a query of our own address space.
@@ -246,6 +240,73 @@ impl Chunks {
     }
 }
 
+/// One host buffer of a console buffer whose title memory maps its sections out of order: bytes
+/// `[at, at + len)` of the console buffer, placed on its section's heap.
+pub struct Run {
+    pub at: u64,
+    pub len: u64,
+    pub host: ID3D12Resource,
+    /// Where the run starts in `host` (its first byte's place in its 64 KiB page).
+    pub offset: u64,
+    _chunk: Arc<Chunk>,
+    _held: Option<Held>,
+}
+
+/// A host buffer placed on the title memory of `[address, address + len)`, one run of one heap.
+fn run_at(
+    device: &ComPtr<Device>,
+    address: u64,
+    len: u64,
+    host_desc: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> windows::core::Result<Run> {
+    let gpu = &device.inner.gpu.device;
+    let (chunk, into) = device.inner.chunks.open(gpu, &device.inner.bindless, address, len)?;
+    let offset = into % PAGE64K;
+    if offset != address % PAGE64K {
+        return Err(invalid("title memory whose section offset isn't at the same place in its 64 KiB page as its address"));
+    }
+    let wide = D3D12_RESOURCE_DESC { Width: len + offset, Flags: host_desc.Flags | cross_adapter(&chunk.heap), ..*host_desc };
+    let host = placed(gpu, &chunk.heap, into - offset, &wide, state)?;
+    let held = chunk.hold(address, len, into)?;
+    Ok(Run { at: 0, len, host, offset, _chunk: chunk, _held: held })
+}
+
+/// The host buffers of a console buffer at `address` over `views`: one per run of a section's
+/// bytes in order, each placed on that section's heap. Shaders reach every page through the
+/// directory; host commands split by run ([`Resource::pieces`]).
+fn runs_on(
+    device: &ComPtr<Device>,
+    address: u64,
+    views: &[xsemu_memory::sections::View],
+    host_desc: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> windows::core::Result<Vec<Run>> {
+    let _scope = owner_scope(Owner::TitleGraphics);
+    let mut groups: Vec<(u64, u64)> = Vec::new();
+    let mut last: Option<xsemu_memory::sections::View> = None;
+    for v in views {
+        match (&mut last, groups.last_mut()) {
+            (Some(l), Some(g)) if l.section.id == v.section.id && l.offset + l.len == v.offset => {
+                g.1 += v.len;
+                l.len += v.len;
+            }
+            _ => {
+                groups.push((v.address, v.len));
+                last = Some(*v);
+            }
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(at, len)| {
+            let mut run = run_at(device, at, len, host_desc, state)?;
+            run.at = at - address;
+            Ok(run)
+        })
+        .collect()
+}
+
 /// One buffer over all of a chunk, placed at its start.
 fn whole_chunk(device: &ID3D12Device, heap: &ID3D12Heap, size: u64) -> windows::core::Result<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
@@ -274,6 +335,9 @@ enum Backing {
     Address { _range: Region },
     /// The title's range, under a placed GPU-only resource.
     TitleRange,
+    /// The title's own memory, mapped out of order, under one placed buffer per run
+    /// ([`Resource::runs`], which hold their chunks).
+    Runs,
 }
 
 /// Every live resource by serial, so a descriptor (bytes in title memory) can name one without
@@ -305,6 +369,9 @@ pub struct Resource {
     /// address on memory of its own.
     bound: Mutex<Option<Bound>>,
     backing: Backing,
+    /// For a buffer on title memory mapped out of order, its host buffers run by run; `host` and
+    /// `offset` are the first run's. Empty otherwise.
+    pub runs: Vec<Run>,
     _charge: Option<Charge>,
     pub device: ComPtr<Device>,
 }
@@ -446,18 +513,30 @@ impl Resource {
         let gpu = &device.inner.gpu.device;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         if is_buffer(&desc) {
-            let (chunk, into) = device.inner.chunks.open(gpu, &device.inner.bindless, address, desc.Width.max(1))?;
-            let offset = into % PAGE64K;
-            if offset != address % PAGE64K {
-                return Err(invalid("title memory whose section offset isn't at the same place in its 64 KiB page as its address"));
+            let width = desc.Width.max(1);
+            if xsemu_memory::sections::backing(address, width).is_none()
+                && let Some(views) = xsemu_memory::sections::views(address, width)
+            {
+                let runs = runs_on(&device, address, &views, &host_desc, host_state)?;
+                let (host, offset) = (runs[0].host.clone(), runs[0].offset);
+                let mut r = Self::make(device, host, desc, address, true, heap, D3D12_HEAP_FLAG_NONE, Backing::Runs, None);
+                r.offset = offset;
+                r.runs = runs;
+                return Ok(r);
             }
-            let wide =
-                D3D12_RESOURCE_DESC { Width: host_desc.Width + offset, Flags: host_desc.Flags | cross_adapter(&chunk.heap), ..host_desc };
-            let host = placed(gpu, &chunk.heap, into - offset, &wide, host_state)?;
-            let held = chunk.hold(address, desc.Width.max(1), into)?;
-            let backing = Backing::Title { _chunk: chunk, _held: held };
-            let mut r = Self::make(device, host, desc, address, true, heap, D3D12_HEAP_FLAG_NONE, backing, None);
-            r.offset = offset;
+            let run = run_at(&device, address, width, &host_desc, host_state)?;
+            let mut r = Self::make(
+                device,
+                run.host,
+                desc,
+                address,
+                true,
+                heap,
+                D3D12_HEAP_FLAG_NONE,
+                Backing::Title { _chunk: run._chunk, _held: run._held },
+                None,
+            );
+            r.offset = run.offset;
             return Ok(r);
         }
         let mut r: Option<ID3D12Resource> = None;
@@ -494,9 +573,34 @@ impl Resource {
             views: Mutex::new(Vec::new()),
             bound: Mutex::new(None),
             backing,
+            runs: Vec::new(),
             _charge: charge,
             device,
         }
+    }
+
+    /// The host buffers holding bytes `[from, from + len)` of this resource, in order: each
+    /// host buffer, where the bytes start in it, and how many of them it holds.
+    pub fn pieces(&self, from: u64, len: u64) -> Vec<(&ID3D12Resource, u64, u64)> {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        if self.runs.is_empty() {
+            return vec![(&self.host, self.offset + from, len)];
+        }
+        let end = from + len;
+        self.runs
+            .iter()
+            .filter(|r| r.at < end && r.at + r.len > from)
+            .map(|r| {
+                let (lo, hi) = (from.max(r.at), end.min(r.at + r.len));
+                (&r.host, r.offset + lo - r.at, hi - lo)
+            })
+            .collect()
+    }
+
+    /// Every host resource behind this one.
+    pub fn hosts(&self) -> Vec<&ID3D12Resource> {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        if self.runs.is_empty() { vec![&self.host] } else { self.runs.iter().map(|r| &r.host).collect() }
     }
 
     /// The resource a descriptor names, if it is still alive.
@@ -539,6 +643,15 @@ pub fn target_at(address: u64, buffer: bool) -> Option<(Target, ID3D12Resource, 
     let (serial, raw) = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.find(address, buffer)?;
     let r = Resource::live(raw as u64, serial)?;
     let res = &r.inner;
+    if let Some(run) = res.runs.iter().find(|run| (res.address + run.at..res.address + run.at + run.len).contains(&address)) {
+        // SAFETY: a valid resource.
+        let host = unsafe { run.host.GetDesc() };
+        // The rest of the console buffer from the run on, so a view running past the run keeps its
+        // size and the mirror refuses it rather than cutting it short.
+        let desc = D3D12_RESOURCE_DESC { Width: res.desc.Width - run.at, ..res.desc };
+        let target = Target { viewed: viewed_at(&desc, res.address + run.at), offset: run.offset, host_format: host.Format.0 as u32 };
+        return Some((target, run.host.clone(), host.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)));
+    }
     // SAFETY: a valid resource.
     let host = unsafe { res.host.GetDesc() };
     let target = Target { viewed: res.viewed(), offset: res.offset, host_format: host.Format.0 as u32 };
