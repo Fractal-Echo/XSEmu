@@ -196,6 +196,45 @@ fn convert(x: u32, w: u32, number: &str) -> u32 {
     }
 }
 
+/// A channel value `x` (a float's bits, or an integer for `uint` and `sint`) packed into `w` bits as its number format
+/// stores it, in fp64 where the scaling is exact: the norms clamped, scaled and rounded to nearest even, the scaled
+/// ones rounded to nearest even and clamped, NaN 0 in all four; integers wrapped to the width; floats rounded to
+/// nearest even, past the largest finite value infinity, a NaN quieted with the top of its payload, a negative value 0
+/// where there's no sign.
+fn pack(x: u32, w: u32, number: &str) -> u32 {
+    let mask = ((1u64 << w) - 1) as u32;
+    let f = f64::from(f32::from_bits(x));
+    let (max, half) = (f64::from(mask), f64::from(mask >> 1));
+    let v = match number {
+        _ if f.is_nan() && number != "float" && !number.ends_with("int") => 0,
+        "unorm" => (f.clamp(0.0, 1.0) * max).round_ties_even() as u32,
+        "snorm" => (f.clamp(-1.0, 1.0) * half).round_ties_even() as i32 as u32,
+        "uscaled" => f.round_ties_even().clamp(0.0, max) as u32,
+        "sscaled" => f.round_ties_even().clamp(-half - 1.0, half) as i32 as u32,
+        "uint" | "sint" => x,
+        _ if w == 32 => x,
+        _ if w == 16 => u32::from(hf::narrow(f)),
+        _ => {
+            let m = w - 5;
+            if f.is_nan() {
+                31 << m | 1 << (m - 1) | (x >> (23 - m) & ((1 << (m - 1)) - 1))
+            } else if f <= 0.0 {
+                0
+            } else if f.is_infinite() {
+                31 << m
+            } else {
+                let normal = f >= 2f64.powi(-14);
+                let binade = ((f.to_bits() >> 52) & 0x7FF) as i32 - 1023;
+                let unit = 2f64.powi(if normal { binade } else { -14 } - m as i32);
+                let n = (f / unit).round_ties_even() as u32;
+                let bits = if normal { ((binade + 15) as u32) << m } else { 0 } + n - if normal { 1 << m } else { 0 };
+                bits.min(31 << m)
+            }
+        }
+    };
+    v & mask
+}
+
 /// A vector memory operation: loads and stores of `n` dwords, and a 32-bit atomic's new value from the old one, the
 /// source and the compare value.
 #[derive(Clone, Copy)]
@@ -203,8 +242,11 @@ enum Kind {
     Load(u64),
     Store(u64),
     Atomic(fn(u32, u32, u32) -> u32),
-    /// A typed load of that many channels.
-    Format(usize),
+    /// A typed load of that many channels: 32 bits each, or 16 two to a VGPR from the low half on, or one in the high
+    /// half (none, or whether the high one).
+    Format(usize, Option<bool>),
+    /// A typed store of that many channels, from VGPRs as a typed load puts them.
+    StoreFormat(usize, Option<bool>),
     /// A byte or short load: its bytes, whether it sign-extends, and the half it goes to (none for the whole VGPR, else
     /// whether the high one).
     Part(u64, bool, Option<bool>),
@@ -220,8 +262,15 @@ fn kind(name: &str, unit: &str) -> Result<Kind, String> {
             _ => rest.strip_prefix('x').and_then(|n| n.parse().ok()).ok_or_else(|| missing(name)),
         }
     };
-    if let Some(rest) = op.strip_prefix("load_format_") {
-        return ["x", "xy", "xyz", "xyzw"].iter().position(|&c| c == rest).map(|n| Kind::Format(n + 1)).ok_or_else(|| missing(name));
+    for (prefix, typed) in [("load_format_", Kind::Format as fn(usize, Option<bool>) -> Kind), ("store_format_", Kind::StoreFormat)] {
+        if let Some(rest) = op.strip_prefix(prefix) {
+            let (half, rest) = match (rest.strip_prefix("d16_hi_"), rest.strip_prefix("d16_")) {
+                (Some(rest), _) => (Some(true), rest),
+                (None, Some(rest)) => (Some(false), rest),
+                (None, None) => (None, rest),
+            };
+            return ["x", "xy", "xyz", "xyzw"].iter().position(|&c| c == rest).map(|n| typed(n + 1, half)).ok_or_else(|| missing(name));
+        }
     }
     if let Some(rest) = op.strip_prefix("load_dword") {
         return count(rest).map(Kind::Load);
@@ -425,6 +474,57 @@ fn float_result(name: &str) -> bool {
     match name.strip_prefix("v_cvt_") {
         Some(rest) => rest.starts_with("f32_"),
         None => name.ends_with("_f32") && !name.starts_with("v_cmp") && !name.starts_with("v_frexp_exp"),
+    }
+}
+
+/// A 64-bit scan's result: `found`, the bit's place, or -1 where `x` has no bit set.
+fn scan64(x: u64, found: u32) -> u32 {
+    if x == 0 { u32::MAX } else { found }
+}
+
+/// `v_cubeid_f32`, `v_cubesc_f32`, `v_cubetc_f32` and `v_cubema_f32` of the direction (x, y, z), as the ISA gives them:
+/// the major axis z where |z| >= |x| and |z| >= |y|, else y where |y| >= |x|, else x; a coordinate is negative by its
+/// sign.
+fn cube(name: &str, x: f32, y: f32, z: f32) -> f32 {
+    let neg = |c: f32| c.is_sign_negative();
+    let face = |c: f32, positive: f32| if neg(c) { positive + 1.0 } else { positive };
+    let axis = if z.abs() >= x.abs() && z.abs() >= y.abs() {
+        2
+    } else if y.abs() >= x.abs() {
+        1
+    } else {
+        0
+    };
+    match (name, axis) {
+        ("v_cubeid_f32", 2) => face(z, 4.0),
+        ("v_cubeid_f32", 1) => face(y, 2.0),
+        ("v_cubeid_f32", _) => face(x, 0.0),
+        ("v_cubesc_f32", 2) => {
+            if neg(z) {
+                -x
+            } else {
+                x
+            }
+        }
+        ("v_cubesc_f32", 1) => x,
+        ("v_cubesc_f32", _) => {
+            if neg(x) {
+                z
+            } else {
+                -z
+            }
+        }
+        ("v_cubetc_f32", 1) => {
+            if neg(y) {
+                -z
+            } else {
+                z
+            }
+        }
+        ("v_cubetc_f32", _) => -y,
+        (_, 2) => 2.0 * z,
+        (_, 1) => 2.0 * y,
+        _ => 2.0 * x,
     }
 }
 
@@ -952,8 +1052,10 @@ impl State {
                 2 => records != 0,
                 _ => offset + soffset + end <= records,
             };
-            if let Kind::Format(n) = kind {
-                self.format_load(l, n, format, word3, address, inside, b.vdata, memory);
+            if let Kind::Format(n, half) = kind {
+                self.format_load(l, n, half, format, word3, address, inside, b.vdata, memory);
+            } else if let Kind::StoreFormat(n, half) = kind {
+                self.format_store(l, n, half, format, word3, address, inside, b.vdata, memory);
             } else {
                 self.lane_access(l, kind, address, inside, b.vdata, b.vdata, b.glc, memory);
             }
@@ -1320,7 +1422,7 @@ impl State {
                 None => v(0) | v(1) << 32,
             };
             let address = address.wrapping_add(i64::from(f.offset) as u64);
-            if let Kind::Format(_) = kind {
+            if let Kind::Format(..) | Kind::StoreFormat(..) = kind {
                 return err(missing(name));
             }
             self.lane_access(l, kind, address, |_| true, f.data, f.vdst, f.glc, memory);
@@ -1345,7 +1447,7 @@ impl State {
     ) {
         let at = |i: u64| address.wrapping_add(4 * i) & !3;
         match kind {
-            Kind::Format(_) => {}
+            Kind::Format(..) | Kind::StoreFormat(..) => {}
             Kind::Load(n) => {
                 for i in 0..n {
                     let v = if inside(4 * (i + 1)) { dword(memory, at(i)) } else { 0 };
@@ -1397,12 +1499,15 @@ impl State {
     }
 
     /// One lane's typed load of format `format` at `address`, the whole element in range or none of it: its channels
-    /// unpacked, the missing ones x, y, z 0 and w one, then the first `n` picked by the V#'s DST_SEL (word 3).
+    /// unpacked, the missing ones x, y, z 0 and w one, then the first `n` picked by the V#'s DST_SEL (word 3). With D16
+    /// (`half`) each is 16 bits, a float format's the nearest half and an integer one's low bits, two to a VGPR, the other
+    /// half of a VGPR only partly written kept.
     #[allow(clippy::too_many_arguments)]
     fn format_load(
         &mut self,
         l: usize,
         n: usize,
+        half: Option<bool>,
         format: u32,
         word3: u32,
         address: u64,
@@ -1428,13 +1533,88 @@ impl State {
         } else {
             channels = [0; 4];
         }
-        for k in 0..n {
-            let v = match word3 >> (3 * k) & 7 {
+        let picked: Vec<u32> = (0..n)
+            .map(|k| match word3 >> (3 * k) & 7 {
                 1 => one,
                 c @ 4..=7 => channels[c as usize - 4],
                 _ => 0,
-            };
-            self.vload(l, vdata + k as u8, v);
+            })
+            .collect();
+        let narrow = |v: u32| if number.ends_with("int") { v & 0xFFFF } else { u32::from(hf::narrow(f64::from(f32::from_bits(v)))) };
+        match half {
+            None => {
+                for (k, v) in picked.into_iter().enumerate() {
+                    self.vload(l, vdata + k as u8, v);
+                }
+            }
+            Some(true) => {
+                let v = self.v[l][usize::from(vdata)] & 0xFFFF | narrow(picked[0]) << 16;
+                self.vload(l, vdata, v);
+            }
+            Some(false) => {
+                for (k, pair) in picked.chunks(2).enumerate() {
+                    let r = vdata + k as u8;
+                    let high = pair.get(1).map_or(self.v[l][usize::from(r)] & 0xFFFF_0000, |&v| narrow(v) << 16);
+                    self.vload(l, r, narrow(pair[0]) | high);
+                }
+            }
+        }
+    }
+
+    /// One lane's typed store of format `format` at `address`, the whole element in range or none of it: data channel `k`
+    /// (with D16 16 bits, an f16 for a float format, zero- or sign-extended for an integer one) goes to the element's
+    /// channel the V#'s DST_SEL entry `k` selects, the channels none selects 0; each is packed as its number format says
+    /// and the element's bytes written, the rest of their dwords kept.
+    #[allow(clippy::too_many_arguments)]
+    fn format_store(
+        &mut self,
+        l: usize,
+        n: usize,
+        half: Option<bool>,
+        format: u32,
+        word3: u32,
+        address: u64,
+        inside: impl Fn(u64) -> bool,
+        vdata: u8,
+        memory: &mut [(u64, Vec<u8>)],
+    ) {
+        let Some((widths, number)) = buffer_format(format) else { return };
+        let bytes: u32 = widths.iter().sum::<u32>() / 8;
+        if !inside(bytes.into()) {
+            return;
+        }
+        let data: Vec<u32> = (0..n)
+            .map(|k| {
+                let r = |i: usize| self.v[l][usize::from(vdata) + i];
+                let h = match half {
+                    None => return r(k),
+                    Some(false) => r(k / 2) >> (16 * (k % 2)) & 0xFFFF,
+                    Some(true) => r(0) >> 16,
+                };
+                match number {
+                    "uint" => h,
+                    "sint" => h as u16 as i16 as i32 as u32,
+                    _ => hf::widen(h as u16).to_bits(),
+                }
+            })
+            .collect();
+        let mut channels = [0u32; 4];
+        for (k, &d) in data.iter().enumerate() {
+            if let c @ 4..=7 = word3 >> (3 * k) & 7 {
+                channels[c as usize - 4] = d;
+            }
+        }
+        let mut bits = 0u128;
+        let mut at = 0;
+        for (c, &w) in widths.iter().enumerate() {
+            bits |= u128::from(pack(channels[c], w, number)) << at;
+            at += w;
+        }
+        for k in 0..u64::from(bytes) {
+            let b = address.wrapping_add(k);
+            let shift = 8 * (b & 3);
+            let word = dword(memory, b & !3) & !(0xFF << shift) | ((bits >> (8 * k)) as u32 & 0xFF) << shift;
+            store(memory, b & !3, word);
         }
     }
 
@@ -1614,6 +1794,24 @@ impl State {
                 let r = if stem.starts_with("bcnt1") { a.count_ones() } else { a.count_zeros() };
                 self.scc = r != 0;
                 return self.swrite(d, r);
+            }
+            "ff1_i32_b64" | "ff0_i32_b64" | "flbit_i32_b64" | "flbit_i32_i64" => {
+                let a = self.sread64(s0, stem == "flbit_i32_i64")?;
+                let r = match stem {
+                    "ff1_i32_b64" => scan64(a, a.trailing_zeros()),
+                    "ff0_i32_b64" => scan64(!a, (!a).trailing_zeros()),
+                    "flbit_i32_b64" => scan64(a, a.leading_zeros()),
+                    _ => {
+                        let unlike = a ^ ((a as i64 >> 63) as u64);
+                        scan64(unlike, unlike.leading_zeros())
+                    }
+                };
+                return self.swrite(d, r);
+            }
+            "bitreplicate_b64_b32" => {
+                let a = self.sread(s0)?;
+                let r = (0..32).filter(|i| (a >> i) & 1 != 0).fold(0u64, |r, i| r | 3 << (2 * i));
+                return self.swrite64(d, r);
             }
             _ => {}
         }
@@ -2291,6 +2489,7 @@ impl State {
             "v_subrev_f32" => (f(1)? - f(0)?).to_bits(),
             "v_mul_f32" => (f(0)? * f(1)?).to_bits(),
             "v_fma_f32" => f(0)?.mul_add(f(1)?, f(2)?).to_bits(),
+            "v_cubeid_f32" | "v_cubesc_f32" | "v_cubetc_f32" | "v_cubema_f32" => cube(name, f(0)?, f(1)?, f(2)?).to_bits(),
             "v_mad_f32" => (f(0)? * f(1)? + f(2)?).to_bits(),
             "v_fmac_f32" | "v_mac_f32" => {
                 let d = self.input(self.v[l][usize::from(v.vdst)]);
@@ -2403,7 +2602,7 @@ fn integer16(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{bfe, buffer_format, convert, dot, halves, swizzle_source};
+    use super::{bfe, buffer_format, convert, dot, halves, pack, swizzle_source};
 
     #[test]
     fn swizzles_read_the_lanes_the_isas_examples_show() {
@@ -2460,6 +2659,51 @@ mod tests {
         assert_eq!(f(convert(15 << 6, 11, "float")), 1.0);
         assert_eq!(f(convert(15 << 5 | 16, 10, "float")), 1.5);
         assert_eq!(convert(0xDEAD_BEEF, 32, "float"), 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn channels_pack_as_their_number_formats_say() {
+        let b = |x: f32| x.to_bits();
+        assert_eq!(pack(b(0.5), 8, "unorm"), 128, "127.5 rounds to the even 128");
+        assert_eq!(pack(b(1.5 / 255.0), 8, "unorm"), 2);
+        assert_eq!(pack(b(-3.0), 8, "unorm"), 0);
+        assert_eq!(pack(b(9.0), 16, "unorm"), 0xFFFF);
+        assert_eq!(pack(0x7FC0_0000, 8, "unorm"), 0, "NaN");
+        assert_eq!(pack(b(-1.5), 8, "snorm"), 0x81, "clamped to -1, not the most negative");
+        assert_eq!(pack(b(-0.0), 10, "snorm"), 0);
+        assert_eq!(pack(b(2.5), 8, "uscaled"), 2);
+        assert_eq!(pack(b(-300.0), 8, "sscaled"), 0x80);
+        assert_eq!(pack(b(70000.0), 16, "uscaled"), 0xFFFF);
+        assert_eq!(pack(0x1234_5678, 8, "uint"), 0x78, "integers wrap");
+        assert_eq!(pack(u32::MAX, 2, "sint"), 3);
+        assert_eq!(pack(b(1.0), 16, "float"), 0x3C00);
+        assert_eq!(pack(b(65520.0), 16, "float"), 0x7C00, "past the largest half");
+        assert_eq!(pack(b(1.0), 11, "float"), 15 << 6);
+        assert_eq!(pack(b(1.5), 10, "float"), 15 << 5 | 16);
+        assert_eq!(pack(b(-2.0), 11, "float"), 0, "no sign");
+        assert_eq!(pack(b(1e9), 10, "float"), 31 << 5);
+        assert_eq!(pack(0x7FC0_0000, 11, "float"), 31 << 6 | 1 << 5);
+        assert_eq!(pack(b(2f32.powi(-20)), 11, "float"), 1 << 0, "an 11-bit denormal");
+        assert_eq!(pack(0xDEAD_BEEF, 32, "float"), 0xDEAD_BEEF);
+    }
+
+    /// Every channel value of every width and number format a format has but 32 bits packs back to its bits from what
+    /// it unpacks to, but the SNORM value below -1 and NaNs without the quiet bit, which come back as others.
+    #[test]
+    fn packing_undoes_unpacking() {
+        let pairs = [(8u32, "unorm"), (8, "snorm"), (8, "uscaled"), (8, "sscaled"), (8, "uint"), (8, "sint"), (2, "unorm"), (2, "sint")];
+        let more = [(10, "unorm"), (10, "snorm"), (10, "sscaled"), (16, "unorm"), (16, "snorm"), (16, "uscaled"), (16, "sint")];
+        let floats = [(16, "float"), (11, "float"), (10, "float")];
+        for (w, number) in pairs.into_iter().chain(more).chain(floats) {
+            for x in 0..1u32 << w {
+                let m = if w == 16 { 10 } else { w.saturating_sub(5) };
+                let quiet_nan = number == "float" && x >> m & 31 == 31 && x & ((1 << m) - 1) != 0 && x >> (m - 1) & 1 == 0;
+                if quiet_nan || (number == "snorm" && x == 1 << (w - 1)) {
+                    continue;
+                }
+                assert_eq!(pack(convert(x, w, number), w, number), x, "{w}-bit {number} {x:#x}");
+            }
+        }
     }
 
     #[test]

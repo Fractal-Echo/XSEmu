@@ -260,7 +260,8 @@ pub fn effects(inst: &Inst, wave: Wave) -> Effects {
                     e.sgprs(M0, 1, false);
                     e.write(Reg::Lds);
                 } else {
-                    if name.contains("d16_hi") || (name.contains("_d16") && !name.contains("format")) {
+                    let keeps_half = name.ends_with("format_d16_x") || name.ends_with("format_d16_xyz");
+                    if name.contains("d16_hi") || (name.contains("_d16") && !name.contains("format")) || keeps_half {
                         e.vgprs(b.vdata, n, false);
                     }
                     e.vgprs(b.vdata, n + u8::from(b.tfe), true);
