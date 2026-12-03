@@ -1,17 +1,21 @@
 //! Draws on the graphics list: the input-assembler, rasterizer and output-merger state, kept on the list ([`DrawState`])
 //! so it carries over when the list is cut into host segments, and `DrawInstanced` and `DrawIndexedInstanced`, which
-//! bind each stage's `b0` and the shared `b1` from the binder (`Recorder::draw`).
+//! bind each stage's `b0` and the shared `b1` from the binder (`Recorder::draw`), and `ExecuteIndirect`.
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
-use super::com::{Com, E_INVALIDARG, E_NOTIMPL};
+use std::ffi::c_void;
+
+use super::com::{Com, ComPtr, E_INVALIDARG, E_NOTIMPL, downcast};
 use super::descriptors::{DSV, RTV, ViewRecord, host_view};
 use super::device::DESCRIPTOR_SIZES;
 use super::failures::failed;
-use super::list::{Draw, GraphicsList, List, Recorder};
+use super::list::{GraphicsList, List, Recorder};
+use super::pageables::{CommandSignature, Indirect};
+use super::resource::Resource;
 use super::resource::target_at;
 use xsemu_shader::binding::{VERTEX_BUFFER_SLOTS, vertex_buffer};
 use xsemu_telemetry::Owner;
@@ -230,15 +234,21 @@ unsafe extern "system" fn set_vertex_buffers(p: *mut Com<GraphicsList>, start: u
     });
 }
 
-fn draw_with(p: *mut Com<GraphicsList>, site: &'static str, draw: Draw) {
-    if let Err((hr, why)) = rec(p).draw(draw) {
+pub(super) fn draw_with(
+    p: *mut Com<GraphicsList>,
+    site: &'static str,
+    start_instance: u32,
+    issue: impl FnOnce(&ID3D12GraphicsCommandList),
+) {
+    if let Err((hr, why)) = rec(p).draw(start_instance, issue) {
         failed(hr, site, || format!("p = {p:?}: {why}; the draw is dropped"));
     }
 }
 
 unsafe extern "system" fn draw_instanced(p: *mut Com<GraphicsList>, vertices: u32, instances: u32, start_vertex: u32, start_instance: u32) {
-    let draw = Draw { count: vertices, instances, start: start_vertex, base_vertex: None, start_instance };
-    draw_with(p, "command list::DrawInstanced", draw);
+    // SAFETY: a recording host list.
+    let issue = |l: &ID3D12GraphicsCommandList| unsafe { l.DrawInstanced(vertices, instances, start_vertex, start_instance) };
+    draw_with(p, "command list::DrawInstanced", start_instance, issue);
 }
 
 unsafe extern "system" fn draw_indexed_instanced(
@@ -249,8 +259,74 @@ unsafe extern "system" fn draw_indexed_instanced(
     base_vertex: i32,
     start_instance: u32,
 ) {
-    let draw = Draw { count: indices, instances, start: start_index, base_vertex: Some(base_vertex), start_instance };
-    draw_with(p, "command list::DrawIndexedInstanced", draw);
+    // SAFETY: a recording host list.
+    let issue =
+        |l: &ID3D12GraphicsCommandList| unsafe { l.DrawIndexedInstanced(indices, instances, start_index, base_vertex, start_instance) };
+    draw_with(p, "command list::DrawIndexedInstanced", start_instance, issue);
+}
+
+/// A title buffer's host buffer and the offset `at` bytes into it lands at, for the host to read; `None` for a
+/// resource that isn't ours or a buffer on title memory mapped out of order, whose bytes aren't one host buffer.
+fn host_buffer<'a>(raw: *mut c_void, at: u64) -> Option<(&'a ID3D12Resource, u64)> {
+    // SAFETY: the title's resource pointer.
+    let r = &unsafe { downcast::<Resource>(raw) }?.inner;
+    r.runs.is_empty().then_some((&r.host, r.offset + at))
+}
+
+/// `ExecuteIndirect(signature, max commands, arguments, offset, count buffer, offset)`: a single draw, indexed draw or
+/// dispatch per command, run as the host's own with the pipeline set bound as for a direct one. Each command's own
+/// first instance stays in GPU memory, so `b1` gives 0 for it.
+unsafe extern "system" fn execute_indirect(
+    p: *mut Com<GraphicsList>,
+    signature: *mut c_void,
+    max: u32,
+    arguments: *mut c_void,
+    at: u64,
+    count: *mut c_void,
+    count_at: u64,
+) {
+    const SITE: &str = "command list::ExecuteIndirect";
+    let _scope = owner_scope(Owner::TitleGraphics);
+    let inputs =
+        || format!("p = {p:?}, signature = {signature:?}, max = {max}, arguments = {arguments:?}+{at:#x}, count = {count:?}+{count_at:#x}");
+    // SAFETY: the title's signature pointer.
+    let Some(s) = (unsafe { ComPtr::<CommandSignature>::from_title(signature) }) else {
+        failed(E_INVALIDARG, SITE, || format!("{}: not a command signature the Core made", inputs()));
+        return;
+    };
+    let kind = match s.inner.indirect() {
+        Ok(k) => k,
+        Err(why) => {
+            failed(E_NOTIMPL, SITE, || format!("{}: {why}; the commands are dropped", inputs()));
+            return;
+        }
+    };
+    let (Some((args, args_at)), counted) = (host_buffer(arguments, at), (!count.is_null()).then(|| host_buffer(count, count_at))) else {
+        failed(E_NOTIMPL, SITE, || format!("{}: the argument buffer isn't one host buffer", inputs()));
+        return;
+    };
+    if counted.is_some_and(|c| c.is_none()) {
+        failed(E_NOTIMPL, SITE, || format!("{}: the count buffer isn't one host buffer", inputs()));
+        return;
+    }
+    let host = match s.inner.host() {
+        Ok(h) => h,
+        Err(hr) => {
+            failed(hr, SITE, || format!("{}: the host refused the command signature", inputs()));
+            return;
+        }
+    };
+    let (count, count_at) = counted.flatten().map_or((None, 0), |(c, at)| (Some(c), at));
+    // SAFETY: a recording host list; the buffers are the title's, live until the GPU is done with them.
+    let issue = |l: &ID3D12GraphicsCommandList| unsafe { l.ExecuteIndirect(&host, max, args, args_at, count, count_at) };
+    match kind {
+        Indirect::Draw | Indirect::DrawIndexed => draw_with(p, SITE, 0, issue),
+        Indirect::Dispatch => {
+            if let Err((hr, why)) = rec(p).dispatch(|l, _| issue(l)) {
+                failed(hr, SITE, || format!("p = {p:?}: {why}; the dispatch is dropped"));
+            }
+        }
+    }
 }
 
 /// The graphics list's draw methods.
@@ -266,5 +342,6 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("IASetVertexBuffers", set_vertex_buffers as *const () as usize),
         ("DrawInstanced", draw_instanced as *const () as usize),
         ("DrawIndexedInstanced", draw_indexed_instanced as *const () as usize),
+        ("ExecuteIndirect", execute_indirect as *const () as usize),
     ]
 }

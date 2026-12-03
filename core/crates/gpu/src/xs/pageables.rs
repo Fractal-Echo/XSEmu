@@ -2,6 +2,7 @@
 //! command signatures.
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use xsemu_memory::{Protect, Region};
@@ -9,7 +10,7 @@ use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
 use super::abi::Iface;
-use super::com::{Class, Com, ComPtr, Unknown};
+use super::com::{Class, Com, ComPtr, E_FAIL, E_NOTIMPL, Hresult, Unknown};
 use super::device::Device;
 
 /// A heap: title memory of its size, zeroed, that placed resources take ranges of. On the console
@@ -90,14 +91,39 @@ impl Class for QueryHeap {
 }
 
 /// A command signature: what `ExecuteIndirect` reads per command, kept as the title described it
-/// (each argument's 16 bytes) with its root signature, for when indirect execution is translated.
-#[allow(dead_code)]
+/// (each argument's 16 bytes) with its root signature, and the host's own for the shapes the host
+/// runs as they are, made on first use.
 pub struct CommandSignature {
     pub stride: u32,
     pub arguments: Vec<[u32; 4]>,
-    pub root_signature: Option<Unknown>,
+    _root_signature: Option<Unknown>,
+    host: OnceLock<Result<ID3D12CommandSignature, Hresult>>,
     device: ComPtr<Device>,
 }
+
+/// What one indirect command does, for the shapes the Core runs: a single draw, indexed draw or
+/// dispatch, whose arguments the host reads as the console does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Indirect {
+    Draw,
+    DrawIndexed,
+    Dispatch,
+}
+
+/// The argument types of `D3D12_INDIRECT_ARGUMENT_TYPE`, by number.
+const ARGUMENT_NAMES: [&str; 11] = [
+    "draw",
+    "indexed draw",
+    "dispatch",
+    "vertex buffer view",
+    "index buffer view",
+    "root constants",
+    "root constant buffer view",
+    "root shader resource view",
+    "root unordered access view",
+    "rays dispatch",
+    "mesh dispatch",
+];
 
 /// The console's `D3D12_COMMAND_SIGNATURE_DESC`, the PC's layout.
 #[repr(C)]
@@ -126,7 +152,43 @@ impl CommandSignature {
         };
         // SAFETY: the caller's contract.
         let root_signature = unsafe { Unknown::add_ref(root_signature) };
-        Some(CommandSignature { stride: desc.stride, arguments, root_signature, device })
+        Some(CommandSignature { stride: desc.stride, arguments, _root_signature: root_signature, host: OnceLock::new(), device })
+    }
+
+    /// What each command does, or why the Core doesn't run it: a signature that also changes root
+    /// arguments or buffer views would have to rewrite the binding contract's `b0` and `b1` on the GPU.
+    pub fn indirect(&self) -> Result<Indirect, String> {
+        match self.arguments.as_slice() {
+            [[0, ..]] => Ok(Indirect::Draw),
+            [[1, ..]] => Ok(Indirect::DrawIndexed),
+            [[2, ..]] => Ok(Indirect::Dispatch),
+            args => {
+                let names: Vec<&str> = args.iter().map(|a| ARGUMENT_NAMES.get(a[0] as usize).copied().unwrap_or("unknown")).collect();
+                Err(format!("a command signature of {}: only a single draw, indexed draw or dispatch runs", names.join(", ")))
+            }
+        }
+    }
+
+    /// The host's signature for a shape [`CommandSignature::indirect`] takes.
+    pub fn host(&self) -> Result<ID3D12CommandSignature, Hresult> {
+        self.host
+            .get_or_init(|| {
+                let _scope = owner_scope(Owner::TitleGraphics);
+                let kind = match self.indirect() {
+                    Ok(Indirect::Draw) => D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+                    Ok(Indirect::DrawIndexed) => D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+                    Ok(Indirect::Dispatch) => D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+                    Err(_) => return Err(E_NOTIMPL),
+                };
+                let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: kind, ..Default::default() };
+                let desc =
+                    D3D12_COMMAND_SIGNATURE_DESC { ByteStride: self.stride, NumArgumentDescs: 1, pArgumentDescs: &argument, NodeMask: 0 };
+                let mut out: Option<ID3D12CommandSignature> = None;
+                // SAFETY: a valid description with no root arguments, so no root signature.
+                unsafe { self.device.inner.gpu.device.CreateCommandSignature(&desc, None, &mut out) }.map_err(|e| e.code().0)?;
+                out.ok_or(E_FAIL)
+            })
+            .clone()
     }
 }
 

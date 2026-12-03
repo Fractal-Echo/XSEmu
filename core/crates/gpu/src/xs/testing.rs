@@ -2523,6 +2523,54 @@ mod compute {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// `ExecuteIndirect` of a dispatch signature runs the translated pipeline set with its root constants, the
+    /// group counts read from a title buffer by the GPU.
+    #[test]
+    fn an_indirect_dispatch_reads_its_group_counts_from_title_memory() {
+        let Some(d) = title_device() else { return };
+        if let Some(lacks) = host_lacks() {
+            super::skip(&format!("the host can't run translated programs ({lacks})"));
+            return;
+        }
+        let root = signature(&d);
+        let cs = container(&store_ids());
+        let create: Create = call(d.as_raw(), "CreateComputePipelineState");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: the method's shape.
+        let pipeline = take(unsafe { create(d.as_raw(), &desc(&root, &cs), &IID_PIPELINE_STATE, &mut out) }, out);
+        let memory = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer_uav(256), 0x8);
+        let at = gpu_address(&memory);
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400);
+        let arguments = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xAC3);
+        // SAFETY: a mapped upload buffer of 256 bytes: one group, at offset 16.
+        unsafe { std::ptr::copy_nonoverlapping([1u32, 1, 1].as_ptr(), map(&arguments).add(16).cast(), 3) };
+        let dispatches = super::graphics::command_signature(&d, &[[2, 0, 0, 0]], 12);
+        super::resources::run(&d, DIRECT, |l| {
+            let raw = l.as_raw();
+            let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetComputeRootSignature");
+            let set_constants: unsafe extern "system" fn(*mut c_void, u32, u32, *const u32, u32) =
+                call(raw, "SetComputeRoot32BitConstants");
+            let set_pipeline: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetPipelineState");
+            let indirect: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64) =
+                call(raw, "ExecuteIndirect");
+            let barrier: unsafe extern "system" fn(*mut c_void, u32, *const crate::xs::commands::Barrier) = call(raw, "ResourceBarrier");
+            let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) = call(raw, "CopyBufferRegion");
+            // SAFETY: the methods' shapes, with the test's objects.
+            unsafe {
+                set_signature(raw, root.as_raw());
+                set_pipeline(raw, pipeline.as_raw());
+                set_constants(raw, 0, 3, [at as u32, (at >> 32) as u32, 300].as_ptr(), 0);
+                indirect(raw, dispatches.as_raw(), 1, arguments.as_raw(), 16, std::ptr::null_mut(), 0);
+                barrier(raw, 1, &crate::xs::commands::Barrier::transition(memory.as_raw(), 0xffff_ffff, 0x8, 0x800));
+                copy(raw, back.as_raw(), 0, memory.as_raw(), 0, 256);
+            }
+        });
+        // SAFETY: a mapped readback buffer of 256 bytes the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 64) };
+        assert_eq!(got, &(300..364).collect::<Vec<u32>>()[..]);
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// A program reading the constant placed after its own code, as consoles' compilers place them: `s_getpc_b64`, an
     /// offset added, `s_load_dword`, through the pipeline's copy of its code that `b0` names.
     #[test]
@@ -3268,6 +3316,133 @@ mod graphics {
         // SAFETY: a mapped readback buffer the GPU is done with.
         let got = unsafe { std::slice::from_raw_parts(map(&back), 4096) };
         assert_eq!(&got[8 * 256 + 8 * 4..][..4], [128, 64, 70, 255], "slot 2's size and stride, and the first instance");
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
+    /// A title's command signature of type `kind` alone, `stride` bytes per command.
+    pub(super) fn command_signature(d: &Unknown, arguments: &[[u32; 4]], stride: u32) -> Unknown {
+        type F = unsafe extern "system" fn(*mut c_void, *const c_void, *mut c_void, *const Guid, *mut *mut c_void) -> Hresult;
+        let f: F = call(d.as_raw(), "CreateCommandSignature");
+        let desc = crate::xs::pageables::CommandSignatureDesc {
+            stride,
+            count: arguments.len() as u32,
+            arguments: arguments.as_ptr(),
+            node_mask: 0,
+        };
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateCommandSignature's shape.
+        take(
+            unsafe { f(d.as_raw(), (&raw const desc).cast(), std::ptr::null_mut(), &crate::xs::abi::IID_COMMAND_SIGNATURE, &mut out) },
+            out,
+        )
+    }
+
+    /// `ExecuteIndirect` of a draw signature draws as `DrawInstanced` would, its arguments read from a title buffer by
+    /// the GPU, with the list's state and each stage's `b0`; a signature that also sets root constants is dropped by
+    /// name.
+    #[test]
+    fn an_indirect_draw_reads_its_arguments_from_title_memory() {
+        use super::compute::signature;
+        use super::resources::{DIRECT, buffer, committed, map, rtv_heap, run, target, transition};
+        use crate::xs::com::{ComPtr, E_NOTIMPL};
+        use crate::xs::device::Device;
+        use crate::xs::failures::count;
+        use crate::xs::pipeline::PipelineState;
+        use xsemu_shader::container::native::{RootParam, RootType};
+
+        let Some(d) = title_device() else { return };
+        if let Some(lacks) = super::compute::host_lacks() {
+            super::skip(&format!("the host can't run translated programs ({lacks})"));
+            return;
+        }
+        // SAFETY: the title's device is ours.
+        let device = unsafe { ComPtr::<Device>::from_title(d.as_raw()) }.unwrap();
+        let (vs, ps) = (crate::shader::compile(VS, "main", "vs_5_1").unwrap(), crate::shader::compile(PS, "main", "ps_5_1").unwrap());
+        let host = host_graphics(&device.inner, &stream(&title_stream()).unwrap(), &[(Stage::Vertex, &vs), (Stage::Pixel, &ps)]).unwrap();
+        let constants =
+            |slot| vec![RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot }];
+        let pso: Unknown =
+            ComPtr::new(PipelineState::graphics_for_tests(device, host, vec![(Stage::Vertex, constants(0)), (Stage::Pixel, constants(1))]))
+                .into();
+
+        let rt = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(16), 0x4);
+        let (_rtvs, rtv) = rtv_heap(&d);
+        let make_rtv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) = call(d.as_raw(), "CreateRenderTargetView");
+        // SAFETY: the method's shape.
+        unsafe { make_rtv(d.as_raw(), rt.as_raw(), std::ptr::null(), rtv) };
+        let arguments = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xAC3);
+        // SAFETY: a mapped upload buffer of 256 bytes: two commands' draw arguments, the second never run.
+        unsafe { std::ptr::copy_nonoverlapping([3u32, 1, 0, 0, 3, 1, 0, 0].as_ptr(), map(&arguments).cast(), 8) };
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(4096), 0x400);
+        let root = signature(&d);
+        let draws = command_signature(&d, &[[0, 0, 0, 0]], 16);
+        let constants_and_draw = command_signature(&d, &[[5, 1, 0, 4], [0, 0, 0, 0]], 32);
+        const SITE: &str = "command list::ExecuteIndirect";
+        let refused = count(SITE, E_NOTIMPL);
+        let f = |v: [f32; 4]| v.map(f32::to_bits);
+        run(&d, DIRECT, |l| {
+            let raw = l.as_raw();
+            let clear: unsafe extern "system" fn(*mut c_void, u64, *const [f32; 4], u32, *const c_void) =
+                call(raw, "ClearRenderTargetView");
+            let targets: unsafe extern "system" fn(*mut c_void, u32, *const u64, i32, *const u64) = call(raw, "OMSetRenderTargets");
+            let viewports: unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT) = call(raw, "RSSetViewports");
+            let scissors: unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT) =
+                call(raw, "RSSetScissorRects");
+            let topology: unsafe extern "system" fn(*mut c_void, u32) = call(raw, "IASetPrimitiveTopology");
+            let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetGraphicsRootSignature");
+            let set_constants: unsafe extern "system" fn(*mut c_void, u32, u32, *const u32, u32) =
+                call(raw, "SetGraphicsRoot32BitConstants");
+            let set_pipeline: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetPipelineState");
+            let indirect: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64) =
+                call(raw, "ExecuteIndirect");
+            // SAFETY: the methods' shapes, with the test's objects.
+            unsafe {
+                clear(raw, rtv, &[0.0, 0.0, 1.0, 1.0], 0, std::ptr::null());
+                targets(raw, 1, &rtv, 0, std::ptr::null());
+                viewports(raw, 1, &D3D12_VIEWPORT { Width: 16.0, Height: 16.0, MaxDepth: 1.0, ..Default::default() });
+                scissors(raw, 1, &windows::Win32::Foundation::RECT { right: 16, bottom: 16, ..Default::default() });
+                topology(raw, 4);
+                set_signature(raw, root.as_raw());
+                set_pipeline(raw, pso.as_raw());
+                set_constants(raw, 0, 4, f([1.0, 0.0, 0.0, 0.0]).as_ptr(), 0);
+                set_constants(raw, 1, 4, f([1.0, 0.0, 0.0, 1.0]).as_ptr(), 0);
+                indirect(raw, draws.as_raw(), 1, arguments.as_raw(), 0, std::ptr::null_mut(), 0);
+                set_constants(raw, 0, 4, f([-2.0, 0.0, 0.0, 0.0]).as_ptr(), 0);
+                set_constants(raw, 1, 4, f([0.0, 1.0, 0.0, 1.0]).as_ptr(), 0);
+                indirect(raw, constants_and_draw.as_raw(), 1, arguments.as_raw(), 0, std::ptr::null_mut(), 0);
+            }
+            transition(l, &rt, 0x4, 0x800);
+            #[repr(C)]
+            struct Location {
+                resource: *mut c_void,
+                kind: u32,
+                pad: u32,
+                footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+            }
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: 16,
+                    Height: 16,
+                    Depth: 1,
+                    RowPitch: 256,
+                },
+            };
+            let src = Location { resource: rt.as_raw(), kind: 0, pad: 0, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default() };
+            let dst = Location { resource: back.as_raw(), kind: 1, pad: 0, footprint };
+            let copy: unsafe extern "system" fn(*mut c_void, *const Location, u32, u32, u32, *const Location, *const c_void) =
+                call(raw, "CopyTextureRegion");
+            // SAFETY: CopyTextureRegion's shape.
+            unsafe { copy(raw, &dst, 0, 0, 0, &src, std::ptr::null()) };
+            transition(l, &rt, 0x800, 0x4);
+        });
+        assert!(count(SITE, E_NOTIMPL) > refused, "a signature with root constants is dropped by name");
+        // SAFETY: a mapped readback buffer the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back), 4096) };
+        let pixel = |x: usize, y: usize| &got[y * 256 + x * 4..][..4];
+        assert_eq!(pixel(12, 8), [255, 0, 0, 255], "the indirect draw, moved right by the vertex stage's b0, red");
+        assert_eq!(pixel(3, 8), [0, 0, 255, 255], "the dropped one drew nothing");
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 }
