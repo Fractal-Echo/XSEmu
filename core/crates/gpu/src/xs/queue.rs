@@ -127,12 +127,14 @@ impl Queue {
         // SAFETY: a valid device.
         let mut idle = Idle { fence: unsafe { device.inner.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? }, value: 0 };
         let thread_name = format!("gpu.submit/{name}");
+        let gpu = device.inner.gpu.device.clone();
         let thread = spawn(&thread_name, Role::GpuSubmit, move || {
             let _scope = owner_scope(Owner::TitleGraphics);
             loop {
                 match rx.recv_timeout(HARVEST) {
                     Ok(op) => run(&submit, &mut timer, &mut idle, op),
                     Err(RecvTimeoutError::Timeout) => {
+                        crate::removed::check(&gpu);
                         if let Some(t) = &mut timer {
                             t.harvest();
                         }
