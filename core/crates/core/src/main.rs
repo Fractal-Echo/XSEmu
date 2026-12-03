@@ -5,6 +5,8 @@
 #[cfg(windows)]
 mod app;
 mod cli;
+#[cfg(any(windows, test))]
+mod grab;
 mod inspect;
 #[cfg(any(windows, test))]
 mod keys;
@@ -22,14 +24,24 @@ use xsemu_settings::{Apply, Def, Kind};
 #[global_allocator]
 static ALLOC: xsemu_telemetry::alloc::TaggedAlloc<std::alloc::System> = xsemu_telemetry::alloc::TaggedAlloc::new(std::alloc::System);
 
-pub const SETTINGS: &[Def] = &[Def {
-    id: "telemetry.sample_hz",
-    group: "Telemetry",
-    label: "Samples per second",
-    help: "How often CPU, threads, memory and the GPU are sampled.",
-    kind: Kind::Int { min: 1, max: 20, default: 4, unit: "Hz" },
-    apply: Apply::Live,
-}];
+pub const SETTINGS: &[Def] = &[
+    Def {
+        id: "telemetry.sample_hz",
+        group: "Telemetry",
+        label: "Samples per second",
+        help: "How often CPU, threads, memory and the GPU are sampled.",
+        kind: Kind::Int { min: 1, max: 20, default: 4, unit: "Hz" },
+        apply: Apply::Live,
+    },
+    Def {
+        id: "telemetry.grab",
+        group: "Telemetry",
+        label: "Frame grabs",
+        help: "Writes PNGs of the window as presented, overlay included, when the run stops and at a crash, into the sandbox's xsemu-grabs (--grab names another of its folders).",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
+    },
+];
 
 /// Every module's settings, in the order the overlay lists them.
 pub fn all_settings() -> Vec<Def> {

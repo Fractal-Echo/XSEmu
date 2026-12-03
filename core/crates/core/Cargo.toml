@@ -28,9 +28,11 @@ xsemu-shell.workspace = true
 xsemu-telemetry.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+miniz_oxide = "0.8"
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dxgi"] }
 
 [dev-dependencies]
+miniz_oxide = "0.8"
 xsemu-loader = { workspace = true, features = ["testpe"] }
 
 [lints]

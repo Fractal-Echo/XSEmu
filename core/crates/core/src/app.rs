@@ -22,6 +22,7 @@ use xsemu_telemetry::sampler::{self, Sampler};
 use xsemu_telemetry::thread::{Role, register_current};
 
 use crate::cli::RunOptions;
+use crate::grab::{self, Grab};
 use crate::keys;
 use crate::title::{self, Running};
 
@@ -48,7 +49,7 @@ pub fn run(opts: RunOptions, reserved: Result<Option<Reserved>, String>) -> Exit
         None => None,
     };
     let _crash = xsemu_shell::crash::install(pipe.as_ref());
-    xsemu_shell::crash::set_notes(stop_notes);
+    xsemu_shell::crash::set_notes(crash_notes);
     let send = |line: String| {
         if let Some(p) = &pipe {
             p.send(&line);
@@ -142,14 +143,9 @@ fn main_loop(
     let synthetic = game.is_none() && store.get(store.key::<bool>("harness.title").map_err(invalid)?);
     // A title's frames, or the synthetic title's, are what the window shows.
     let mut screen = if game.is_some() || synthetic { Some(Screen::new(&gpu.device)?) } else { None };
+    let sandbox = sandbox(opts)?;
     let mut work = match game {
         Some((folder, reserved)) => {
-            let sandbox = match &opts.sandbox {
-                Some(s) => s.clone(),
-                None => std::env::current_exe()
-                    .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?
-                    .with_file_name("run-sandbox"),
-            };
             if store.get(store.key::<bool>("gpu.capture_shaders").map_err(invalid)?) {
                 let folder = std::path::absolute(sandbox.join("xsemu-captured-shaders"));
                 if let Err(e) = folder.and_then(|f| xsemu_gpu::xs::capture::set_folder(Some(f))) {
@@ -204,18 +200,35 @@ fn main_loop(
     // workload's resources outlive every frame that uses them, on every return path.
     let (w, h) = window.client_size();
     let mut presenter = Presenter::new(gpu.clone(), window.hwnd(), w, h)?;
+    let grab_on = store.get(store.key::<bool>("telemetry.grab").map_err(invalid)?);
+    let mut grab = match &opts.grab {
+        Some(folder) => Some(Grab::new(sandbox.join(folder), opts.grab_at.clone())),
+        None if grab_on => Some(Grab::new(sandbox.join("xsemu-grabs"), opts.grab_at.clone())),
+        None => None,
+    };
+    if grab.is_some() {
+        presenter.keep_frames()?;
+        grab::serve_crashes();
+    }
+    let started = Instant::now();
 
     let mut state = State::Booting;
     let mut last_stats = Instant::now();
-    loop {
+    let ended = 'run: loop {
+        if let Some(g) = &grab
+            && grab::crash_wanted()
+        {
+            take(g, &presenter, "crash");
+            grab::crash_served();
+        }
         if let Work::Title(t) = &mut work
             && let Some(code) = t.exited()
         {
-            return Ok((ExitReason::TitleExit, code as i32));
+            break 'run (ExitReason::TitleExit, code as i32);
         }
         for e in window.events() {
             match e {
-                Event::Closed => return Ok((ExitReason::Stopped, 0)),
+                Event::Closed => break 'run (ExitReason::Stopped, 0),
                 Event::Resized { width, height } => presenter.resize(width, height)?,
                 Event::Key { vk, down } => {
                     if let Some(name) = keys::launcher_shortcut(vk) {
@@ -239,12 +252,12 @@ fn main_loop(
             }
         }
         if let Some(p) = pipe {
-            let Some(lines) = p.received() else { return Ok((ExitReason::Stopped, 0)) };
+            let Some(lines) = p.received() else { break 'run (ExitReason::Stopped, 0) };
             for line in lines {
                 match protocol::parse(&line) {
                     Ok(Command::Stop) => {
                         send(protocol::state(State::Stopping));
-                        return Ok((ExitReason::Stopped, 0));
+                        break 'run (ExitReason::Stopped, 0);
                     }
                     // Pausing a title needs its threads held, which the Core can't do yet: the
                     // pause isn't acknowledged rather than claimed while the title runs on.
@@ -327,6 +340,13 @@ fn main_loop(
             }
         }
         presenter.end_frame(frame, vsync)?;
+        let elapsed = started.elapsed();
+        if let Some(g) = &mut grab
+            && let Some(name) = g.due(elapsed)
+            && take(g, &presenter, &name)
+        {
+            g.taken(elapsed);
+        }
         if let (Some(token), Some(s)) = (shown, &mut screen) {
             s.shown(token, &presenter);
         }
@@ -364,7 +384,40 @@ fn main_loop(
                 vram_budget_mb: s.gpu_memory.map(|m| m.local_budget / MB),
             }));
         }
+    };
+    grab::stop_serving();
+    if let Some(g) = &grab {
+        match presenter.idle() {
+            Ok(()) => _ = take(g, &presenter, "stop"),
+            Err(e) => eprintln!("xsemu-core: grab stop: {e}"),
+        }
     }
+    Ok(ended)
+}
+
+/// Where the title's files go: `--sandbox`, else run-sandbox beside the executable, made absolute
+/// before the title's start moves the working directory to its package.
+fn sandbox(opts: &RunOptions) -> windows::core::Result<std::path::PathBuf> {
+    let os = |e: std::io::Error| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string());
+    match &opts.sandbox {
+        Some(s) => std::path::absolute(s).map_err(os),
+        None => Ok(std::env::current_exe().map_err(os)?.with_file_name("run-sandbox")),
+    }
+}
+
+/// Writes the newest frame the GPU has finished as `<name>.png` in the grab folder; false when
+/// none has finished or the write failed.
+fn take(grab: &Grab, presenter: &Presenter, name: &str) -> bool {
+    let _scope = xsemu_telemetry::alloc::owner_scope(xsemu_telemetry::Owner::Telemetry);
+    let written = match presenter.last_kept() {
+        Some(p) => grab.write(name, p.width, p.height, &p.rgba).map(|_| ()),
+        None => Err(std::io::Error::other("no frame has finished yet")),
+    };
+    match &written {
+        Ok(()) => eprintln!("xsemu-core: grab {name}.png"),
+        Err(e) => eprintln!("xsemu-core: grab {name}: {e}"),
+    }
+    written.is_ok()
 }
 
 /// Sleeps until `interval` after `start`, spinning the last millisecond for accuracy.
@@ -453,6 +506,12 @@ fn pace(start: Instant, interval: Duration) {
 /// What the log says when the title stops, by a crash or by ending: the memory books by owner as
 /// the overlay shows them, DirectStorage's, audio's and pipeline creation's counters and the calls
 /// `kernel.traps = log` counted.
+/// At a crash: a grab of the last frame when grabs are on, then the stop's notes.
+fn crash_notes() {
+    grab::at_crash(Duration::from_secs(2), Duration::from_secs(10));
+    stop_notes();
+}
+
 fn stop_notes() {
     let memory = xsemu_telemetry::sampler::try_latest().map(|s| s.memory_lines()).unwrap_or_default();
     let modules = xsemu_storage::status().into_iter().chain(xsemu_audio::status()).chain(xsemu_gpu::xs::pipeline_stats::status());
