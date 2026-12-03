@@ -808,6 +808,47 @@ fn samples_beside_stores_filter_the_write_view_in_valid_dxil() {
     }
 }
 
+/// Cube samples of every level form (from the quad's derivatives, with a bias, given derivatives, level 0, a level) and
+/// compared ones, a compared sample from the quad's derivatives of a 2D array, and offset gathers, in a pixel program;
+/// and a compared sample at a level in a compute program, which takes shader model 6.7.
+#[test]
+fn cube_compared_and_offset_samples_translate_to_valid_dxil() {
+    for wave in [Wave::W32, Wave::W64] {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        for (k, x) in [2 | 2 << 3 | 1 << 12, 0xFFF << 12, 1 << 20 | 1 << 22, 0].into_iter().enumerate() {
+            a.sop1("s_mov_b32", Operand::Sgpr(40 + k as u8), Operand::Literal(x));
+        }
+        a.image("image_sample", 4, 0, 8, 40, 0xF, 3);
+        a.image("image_sample_b", 4, 0, 8, 40, 0xF, 3);
+        a.image("image_sample_d", 4, 0, 8, 40, 0x3, 3);
+        a.image("image_sample_lz", 4, 0, 8, 40, 0x1, 3);
+        a.image("image_sample_l", 5, 0, 16, 40, 0x1, 3);
+        a.image("image_sample_c", 6, 0, 8, 40, 0x1, 3);
+        a.image("image_sample_c_lz", 7, 0, 16, 40, 0x1, 3);
+        a.image("image_sample_c_l", 8, 0, 24, 40, 0x1, 3);
+        a.image("image_sample_c", 9, 0, 24, 40, 0x1, 5);
+        a.image("image_gather4_lz_o", 10, 0, 8, 40, 0x2, 1);
+        a.v("v_mov_b32", 5, &[Operand::Int(0)]);
+        a.image("image_gather4_c_l_o", 14, 0, 24, 40, 0x1, 5);
+        let e = crate::isa::Exp { enable: 0xF, target: 0, compr: false, done: true, valid_mask: true, src: [4, 6, 8, 10] };
+        a.inst(Op::Exp, Fields::Exp(e));
+        let mut p = with_images(a.finish());
+        let q = ps(Vec::new(), wave, 1 << 1);
+        (p.stage, p.wave, p.io) = (q.stage, wave, q.io);
+        let t = translate(&p).unwrap_or_else(|e| panic!("{e}"));
+        check(&format!("cubes-compares-offsets-{wave:?}"), &t);
+    }
+    let mut a = crate::testing::Asm::new();
+    image_descriptors(&mut a);
+    for (k, x) in [1 << 12, 0xFFF << 12, 0, 0].into_iter().enumerate() {
+        a.sop1("s_mov_b32", Operand::Sgpr(40 + k as u8), Operand::Literal(x));
+    }
+    a.image("image_sample_c_l", 4, 0, 8, 40, 0x1, 1);
+    let t = translate(&with_images(a.finish())).unwrap_or_else(|e| panic!("{e}"));
+    check("compared-at-a-level", &t);
+}
+
 #[test]
 fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     let refusal = |f: &dyn Fn(&mut crate::testing::Asm)| {
@@ -891,9 +932,21 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
             a.image(name, 8, 0, 16, 48, 0xF, 1);
         })
     };
+    for name in ["image_sample_d", "image_sample_c_lz", "image_sample_c_l", "image_sample_lz_o"] {
+        assert_eq!(
+            sample_beside(name, [0, 0xFFF << 12, 0, 0]),
+            format!("{name} with a sample other than a plain one at level 0 or at a level {beside}")
+        );
+    }
     assert_eq!(
-        sample_beside("image_sample_d", [0, 0xFFF << 12, 0, 0]),
-        format!("image_sample_d with a sample at other than level 0 {beside}")
+        refusal(&|a| {
+            for (k, x) in [0, 0xFFF << 12, 0, 0].into_iter().enumerate() {
+                a.sop1("s_mov_b32", Operand::Sgpr(48 + k as u8), Operand::Literal(x));
+            }
+            a.image("image_store", 4, 0, 8, 0, 0x1, 1);
+            a.image("image_sample_lz", 8, 0, 16, 48, 0xF, 3);
+        }),
+        format!("image_sample_lz with a cube sample {beside}")
     );
     for words in [
         [1 << 9, 0xFFF << 12, 0, 0],
@@ -926,21 +979,77 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
         });
         assert_eq!(beside, "translated", "{name} beside a store it is told apart from as the program runs");
     }
+    for name in ["image_gather4_l", "image_gather4_c_l"] {
+        let beside = refusal(&|a| {
+            a.v("v_mov_b32", 2, &[Operand::Int(0)]);
+            a.v("v_mov_b32", 3, &[Operand::Int(0)]);
+            a.image("image_store", 4, 0, 8, 0, 0x1, 1);
+            gather(a, name, 16, 0x1, 1);
+        });
+        assert_eq!(beside, "translated", "{name} at the constant level 0 beside a store told apart as the program runs");
+    }
+    for name in ["image_gather4_lz_o", "image_gather4_c_lz_o"] {
+        let beside = refusal(&|a| {
+            a.image("image_store", 4, 0, 8, 0, 0x1, 1);
+            gather(a, name, 16, 0x1, 1);
+        });
+        assert_eq!(beside, format!("{name} with a gather with texel offsets from an image a store may reach through another descriptor"));
+    }
     assert_eq!(refusal(&|a| gather(a, "image_gather4_lz", 8, 0x3, 1)), "image_gather4_lz with a gather of other than one channel");
     assert_eq!(
         refusal(&|a| gather(a, "image_gather4_c_lz", 8, 0x1, 2)),
         "image_gather4_c_lz with a gather of other than a 2D image or 2D array"
     );
-    assert_eq!(refusal(&|a| gather(a, "image_gather4_l", 8, 0x1, 1)), "image_gather4_l isn't translated yet");
+    let at_level = |a: &mut crate::testing::Asm, level: Operand| {
+        a.sop1("s_mov_b32", Operand::Sgpr(60), Operand::Int(0));
+        a.v("v_mov_b32", 2, &[level]);
+    };
+    for zero in [Operand::Int(0), Operand::Literal(0x8000_0000), Operand::Sgpr(60)] {
+        assert_eq!(
+            refusal(&|a| {
+                at_level(a, zero);
+                gather(a, "image_gather4_l", 8, 0x1, 1);
+            }),
+            "translated",
+            "{zero:?}"
+        );
+    }
+    let deeper = "image_gather4_l with a gather at a level other than 0";
+    assert_eq!(refusal(&|a| gather(a, "image_gather4_l", 8, 0x1, 1)), deeper);
+    assert_eq!(
+        refusal(&|a| {
+            at_level(a, Operand::Float(crate::isa::InlineFloat::One));
+            gather(a, "image_gather4_l", 8, 0x1, 1);
+        }),
+        deeper
+    );
+    assert_eq!(
+        refusal(&|a| {
+            at_level(a, Operand::Int(0));
+            a.sop1("s_mov_b32", Operand::ExecLo, Operand::Int(1));
+            gather(a, "image_gather4_l", 8, 0x1, 1);
+        }),
+        deeper,
+        "a level written under another EXEC"
+    );
+    assert_eq!(refusal(&|a| gather(a, "image_gather4", 8, 0x1, 1)), "image_gather4 with a gather at a level from derivatives or a bias");
+    assert_eq!(refusal(&|a| gather(a, "image_gather4_c_lz_o", 8, 0x1, 3)), "image_gather4_c_lz_o with a cube or multisampled image");
+    assert_eq!(refusal(&|a| gather(a, "image_sample_o", 8, 0xF, 1)), "image_sample_o with a sample with texel offsets");
+    assert_eq!(
+        refusal(&|a| gather(a, "image_sample_c_d", 8, 0x1, 1)),
+        "image_sample_c_d with a compared sample with a bias or derivatives"
+    );
+    assert_eq!(refusal(&|a| gather(a, "image_sample_l", 8, 0x1, 6)), "image_sample_l with a sample or gather of a multisampled image");
+    assert_eq!(refusal(&|a| gather(a, "image_sample_c_cl", 8, 0x1, 1)), "image_sample_c_cl isn't translated yet");
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 32, 0, 0xF, 1)), "image_load with a T# not read from a table or a resource heap");
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 8, 0, 0xF, 3)), "image_load with a cube or multisampled image");
     assert_eq!(refusal(&|a| a.image("image_store", 4, 0, 8, 0, 0x7, 1)), "translated", "a store of fewer than four channels");
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 8, 0, 0, 1)), "image_load with no channels");
+    assert_eq!(refusal(&|a| gather(a, "image_sample", 8, 0xF, 1)), "translated", "a compute program's quads are the console's");
     assert_eq!(
-        refusal(&|a| gather(a, "image_sample", 8, 0xF, 1)),
-        "image_sample with a sample with implicit derivatives outside a pixel program"
+        refusal(&|a| a.image("image_sample_c", 4, 0, 8, 0, 0xF, 1)),
+        "image_sample_c with an S# neither constant nor read from a table or a sampler heap"
     );
-    assert_eq!(refusal(&|a| a.image("image_sample_c", 4, 0, 8, 0, 0xF, 1)), "image_sample_c isn't translated yet");
 }
 
 #[test]

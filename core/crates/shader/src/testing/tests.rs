@@ -115,7 +115,7 @@ fn the_reference_reads_title_memory_as_the_console_does() {
 #[test]
 fn the_reference_reads_images_at_their_texels_and_nothing_outside() {
     let case = cases().into_iter().find(|c| c.name == "image-loads-W32").unwrap();
-    let byte = |k: u32, b: u32| (b * 37 + k * 11 + 5) as u8 & 0x3F | 0x20;
+    let byte = texel_byte;
     let d = dump_of(&case, 0, 9);
     let unorm: Vec<u32> = (260..264).map(|b| (f32::from(byte(0, b)) / 255.0).to_bits()).collect();
     assert_eq!(&d[..4], &unorm[..], "RGBA8 UNORM at (1, 1): row 1 starts 256 bytes in");
@@ -670,6 +670,53 @@ fn the_reference_takes_cube_faces_coordinates_and_major_axes_as_rdna2_does() {
 }
 
 #[test]
+fn the_reference_permutes_bytes_by_every_selector_as_rdna2_does() {
+    assert_eq!(PERM_SOURCES[..2], [0x807F_01FE, 0x0FF0_8142]);
+    for case in suite().into_iter().filter(|c| c.name.starts_with("perm-")) {
+        for t in [0, 1, 2, 3, 4, 63] {
+            let by_lane = [0x0FF0_8142, 0x807F_01FE, 0xFF00_00FF, 0xFFFF_FF00].get(t as usize).copied().unwrap_or(u32::MAX);
+            assert_eq!(dump_of(&case, 0, t), vec![by_lane, 0x00FF_FFFE, 0x8001_0F81], "{} thread {t}", case.name);
+        }
+    }
+}
+
+#[test]
+fn the_reference_moves_relative_to_m0_and_drops_what_is_out_of_range() {
+    const OLD: u32 = 0xDEAD;
+    for case in suite().into_iter().filter(|c| c.name.starts_with("relative-")) {
+        for t in [0, 1, 30, 63] {
+            let w = 16 * t;
+            let gap = if t % 2 == 0 { w + 7 } else { OLD };
+            assert_eq!(
+                dump_of(&case, 0, t),
+                vec![w + 3, t, OLD, OLD, w + 2, 0x1234, gap, w + 1, w + 2, t, w + 5],
+                "{} thread {t}",
+                case.name
+            );
+        }
+    }
+}
+
+#[test]
+fn the_reference_takes_image_sizes_from_the_t_sharp_as_the_hardware_does() {
+    let at_level: [(u32, [[u32; 4]; 7]); 3] = [
+        (0, [[6, 3, 1, 3], [9, 5, 4, 3], [4, 4, 5, 1], [16, 4, 4, 1], [8, 8, 12, 1], [0; 4], [6, 6, 1, 3]]),
+        (2, [[1, 1, 1, 3], [2, 1, 1, 3], [1, 1, 5, 1], [4, 4, 4, 1], [2, 2, 12, 1], [0; 4], [6, 6, 1, 3]]),
+        (7, [[1, 1, 1, 3], [1, 1, 1, 3], [1, 1, 5, 1], [1, 4, 4, 1], [1, 1, 12, 1], [0; 4], [6, 6, 1, 3]]),
+    ];
+    assert_eq!(RESINFO_IMAGES.len(), at_level[0].1.len());
+    for case in suite().into_iter().filter(|c| c.name.starts_with("resinfo-")) {
+        for (lod, want) in at_level {
+            for t in [lod, lod + 8, lod + 56] {
+                let mut want: Vec<u32> = want.iter().flatten().copied().collect();
+                want.extend([want[0], want[2]]);
+                assert_eq!(dump_of(&case, 0, t), want, "{} thread {t}", case.name);
+            }
+        }
+    }
+}
+
+#[test]
 fn the_reference_reads_and_writes_each_groups_own_descriptors() {
     for case in suite().into_iter().filter(|c| c.name.starts_with("image-descriptor-")) {
         let ran = case.reference().unwrap();
@@ -681,6 +728,61 @@ fn the_reference_reads_and_writes_each_groups_own_descriptors() {
                 let texel = u32::from_le_bytes(ran.memory[image][at..at + 4].try_into().unwrap());
                 assert_eq!(texel, stored + t, "{} image {} thread {t}", case.name, image - 1);
             }
+        }
+    }
+}
+
+/// The face (+x, -x, +y, -y, +z, -z) and the coordinates on it, each in [0, 1], that D3D's cube addressing gives a
+/// direction.
+fn d3d_cube_face(d: [f32; 3]) -> (u32, f32, f32) {
+    let [x, y, z] = d;
+    let (face, u, v, m) = if x.abs() >= y.abs() && x.abs() >= z.abs() {
+        if x > 0.0 { (0, -z, -y, x.abs()) } else { (1, z, -y, x.abs()) }
+    } else if y.abs() >= z.abs() {
+        if y > 0.0 { (2, x, z, y.abs()) } else { (3, x, -z, y.abs()) }
+    } else if z > 0.0 {
+        (4, x, -y, z.abs())
+    } else {
+        (5, -x, -y, z.abs())
+    };
+    (face, 0.5 * u / m + 0.5, 0.5 * v / m + 0.5)
+}
+
+#[test]
+fn the_reference_samples_the_cube_face_d3d_names_from_the_cube_operations_coordinates() {
+    let directions = cube_sample_directions();
+    for case in suite().into_iter().filter(|c| c.name.starts_with("image-cubes-")) {
+        for t in [0u32, 1, 4, 13, 22, 35, 47, 63] {
+            let (face, u, v) = d3d_cube_face(directions[t as usize]);
+            let (x, y) = ((u * 4.0).floor() as u32, (v * 4.0).floor() as u32);
+            let layer = ((t >> 3) * 6 + face).min(11);
+            let at = layer * 1024 + y * 256 + x * 4;
+            let rgba: Vec<u32> = (0..4).map(|c| (f32::from(texel_byte(0, at + c)) / 255.0).to_bits()).collect();
+            let got = dump_of(&case, 0, t);
+            assert_eq!(got[..4], rgba, "{} thread {t}: point", case.name);
+            assert_eq!(got[4..8], rgba, "{} thread {t}: bilinear at the texel's centre", case.name);
+            let depth = f32::from_le_bytes(std::array::from_fn(|c| texel_byte(1, at + c as u32)));
+            let reference = f32::from_bits(0x2C00_0000 + (t << 20));
+            let less = if reference < depth { 1.0f32 } else { 0.0 };
+            assert_eq!(got[9], less.to_bits(), "{} thread {t}: compared less", case.name);
+        }
+    }
+}
+
+#[test]
+fn the_reference_gathers_offset_texels_by_six_bit_offsets() {
+    for case in suite().into_iter().filter(|c| c.name.starts_with("image-offsets-and-compares-")) {
+        for t in [0u32, 9, 37, 63] {
+            let (ox, oy) = ((t & 63) as i64 - 32, (t >> 3) as i64 - 4);
+            let (u, v) = (((t & 7) as f32 + 0.5) / 8.0, (((t >> 3) & 7) as f32 + 0.5) / 8.0);
+            let i = (u * 4.0 - 0.5).floor() as i64 + ox;
+            let j = (v * 4.0 - 0.5).floor() as i64 + oy;
+            let red = |x: i64, y: i64| {
+                let at = y.rem_euclid(4) as u32 * 256 + x.rem_euclid(4) as u32 * 4;
+                (f32::from(texel_byte(0, at)) / 255.0).to_bits()
+            };
+            let want = [red(i, j + 1), red(i + 1, j + 1), red(i + 1, j), red(i, j)];
+            assert_eq!(dump_of(&case, 0, t)[..4], want, "{} thread {t}", case.name);
         }
     }
 }
