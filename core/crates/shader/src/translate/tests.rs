@@ -632,3 +632,122 @@ fn lds_up_to_the_hosts_32_kib_translates_and_past_it_is_refused() {
         "ds_write_b32 with more LDS than a host workgroup's 32 KiB; ds_add_rtn_u32 with more LDS than a host workgroup's 32 KiB"
     );
 }
+
+/// A 64-lane or 32-lane vertex program with the stage data's `outputs` (param, row) and `inputs` vertex inputs.
+fn vs(code: Vec<u32>, wave: Wave, outputs: &[(u8, u8)], inputs: usize) -> NativeProgram {
+    use crate::container::native::{RootParam, RootType, Usage, VsInput, VsOutput};
+    let outputs = outputs
+        .iter()
+        .map(|&(param, row)| VsOutput { usage: Usage::Generic, row, param, per_primitive: false, fp16: false, pack2: false })
+        .collect();
+    let inputs = (0..inputs as u8).map(|k| VsInput { usage: Usage::Generic, row: k, mask: 0xF, vgpr: 4 + 4 * k }).collect();
+    let user = RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 0, slot: 0 };
+    NativeProgram {
+        stage: HwStage::Vs,
+        wave,
+        vgprs: 256,
+        sgprs: 106,
+        lds_bytes: 0,
+        layout: vec![user],
+        used: Vec::new(),
+        io: StageIo::Vs { inputs, outputs },
+        code,
+    }
+}
+
+/// The vertex index and instance and a user SGPR in, the position and two parameters out: each parameter as the
+/// pixel input row it's linked to, or its own row, and one no pixel input reads left out.
+#[test]
+fn vertex_programs_translate_to_valid_dxil() {
+    use Operand::*;
+    let program = || {
+        let mut a = crate::testing::Asm::new();
+        a.v("v_cvt_f32_u32", 8, &[Vgpr(0)]);
+        a.v("v_cvt_f32_u32", 9, &[Vgpr(3)]);
+        a.v("v_mov_b32", 10, &[Sgpr(1)]);
+        a.v("v_mov_b32", 11, &[Float(crate::isa::InlineFloat::One)]);
+        a.inst(
+            Op::Exp,
+            Fields::Exp(crate::isa::Exp { enable: 0xF, target: 12, compr: false, done: true, valid_mask: false, src: [8, 9, 10, 11] }),
+        );
+        a.inst(
+            Op::Exp,
+            Fields::Exp(crate::isa::Exp { enable: 0x3, target: 32, compr: false, done: false, valid_mask: false, src: [10, 11, 0, 0] }),
+        );
+        a.inst(
+            Op::Exp,
+            Fields::Exp(crate::isa::Exp { enable: 0xF, target: 33, compr: false, done: false, valid_mask: false, src: [8, 9, 10, 11] }),
+        );
+        a.inst(
+            Op::Exp,
+            Fields::Exp(crate::isa::Exp { enable: 0x1, target: 34, compr: false, done: false, valid_mask: false, src: [8, 0, 0, 0] }),
+        );
+        a.finish()
+    };
+    for wave in [Wave::W32, Wave::W64] {
+        let native = vs(program(), wave, &[(0, 0), (1, 1), (2, 2)], 0);
+        for (name, t) in [("own", translate(&native)), ("linked", super::translate_vertex(&native, &[(1, 0), (0, 3)]))] {
+            let t = t.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(t.user_sgprs, 2);
+            check(&format!("vertex-{name}-{wave:?}"), &t);
+        }
+    }
+    let refused = |native: &NativeProgram| translate(native).map_or_else(|e| e.to_string(), |_| "translated".into());
+    assert_eq!(refused(&vs(program(), Wave::W64, &[], 1)), "s_nop with vertex inputs from the input layout");
+    let mut a = crate::testing::Asm::new();
+    a.inst(Op::Exp, Fields::Exp(crate::isa::Exp { enable: 0x1, target: 13, compr: false, done: true, valid_mask: false, src: [0; 4] }));
+    assert_eq!(refused(&vs(a.finish(), Wave::W64, &[], 0)), "exp with a position export past pos0");
+    let mut a = crate::testing::Asm::new();
+    a.v("v_mov_b32", 1, &[Vgpr(0)]);
+    a.inst(Op::Exp, Fields::Exp(crate::isa::Exp { enable: 0x1, target: 32, compr: false, done: false, valid_mask: false, src: [1; 4] }));
+    a.inst(Op::Exp, Fields::Exp(crate::isa::Exp { enable: 0x1, target: 33, compr: false, done: true, valid_mask: false, src: [1; 4] }));
+    let two = vs(a.finish(), Wave::W32, &[(0, 0), (1, 0)], 0);
+    assert_eq!(refused(&two), "exp with two parameters linked to one pixel input");
+}
+
+/// A pixel input links to the vertex output of its semantic and index, wherever each signature puts it, and through
+/// it to the parameter that output is exported as; one no vertex output matches is named.
+#[test]
+fn vertex_parameters_link_to_pixel_inputs_by_semantic() {
+    use crate::container::Signature;
+    use crate::container::native::{PsInput, Usage, VsOutput};
+    use crate::container::signature::Element;
+    let element = |name: &str, index, register| Element {
+        stream: 0,
+        name: name.into(),
+        semantic_index: index,
+        system_value: 0,
+        component_type: 3,
+        register,
+        mask: 0xF,
+        rw_mask: 0xF,
+        min_precision: 0,
+    };
+    let vs_sig = Signature { elements: vec![element("SV_Position", 0, 0), element("TEXCOORD", 0, 1), element("COLOR", 1, 2)] };
+    let outputs: Vec<VsOutput> = [(1, 5), (2, 7)]
+        .into_iter()
+        .map(|(row, param)| VsOutput { usage: Usage::Generic, row, param, per_primitive: false, fp16: false, pack2: false })
+        .collect();
+    let ps_sig = Signature { elements: vec![element("color", 1, 0), element("TEXCOORD", 0, 3)] };
+    let input =
+        |row| PsInput { usage: Usage::Generic, row, mask: 0xF, attr: row, flat: false, linear: false, fp16: false, pack2: false, row2: 0 };
+    assert_eq!(super::link(&vs_sig, &outputs, &ps_sig, &[input(0), input(3)]), Ok(vec![(7, 0), (5, 3)]));
+    let missing = Signature { elements: vec![element("NORMAL", 0, 0)] };
+    assert_eq!(
+        super::link(&vs_sig, &outputs, &missing, &[input(0)]),
+        Err("the pixel shader reads NORMAL0, which the vertex shader doesn't write".into())
+    );
+    assert_eq!(super::link(&Signature::default(), &outputs, &ps_sig, &[input(1)]), Ok(vec![(5, 1)]), "by register");
+    let masked = |mut e: Element, mask| {
+        e.mask = mask;
+        e
+    };
+    let packed = Signature { elements: vec![masked(element("TEXCOORD", 0, 1), 0x3), masked(element("COLOR", 1, 1), 0xC)] };
+    let moved = Signature { elements: vec![masked(element("COLOR", 1, 0), 0x3)] };
+    assert_eq!(
+        super::link(&packed, &outputs, &moved, &[input(0)]),
+        Err("the pixel shader reads COLOR1 in components 0x3 of its register, which the vertex shader writes in 0xc".into())
+    );
+    let kept = Signature { elements: vec![masked(element("COLOR", 1, 0), 0x4)] };
+    assert_eq!(super::link(&packed, &outputs, &kept, &[input(0)]), Ok(vec![(5, 0)]), "a subset in place");
+}

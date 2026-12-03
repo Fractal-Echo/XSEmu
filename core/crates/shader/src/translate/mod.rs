@@ -38,6 +38,7 @@ mod swizzle;
 #[cfg(test)]
 mod tests;
 mod vector;
+mod vertex;
 
 use std::collections::HashMap;
 
@@ -150,8 +151,16 @@ pub struct Translated {
 const MODEL: u32 = 6;
 const PIXEL_MODEL: u32 = 7;
 
+pub use vertex::link;
+
 pub fn translate(native: &NativeProgram) -> std::result::Result<Translated, Refusals> {
-    translate_with(native, &[], false)
+    translate_with(native, &[], false, None)
+}
+
+/// [`translate`] for a vertex program whose `exp param<n>` feed a pixel program's input rows as `params` pairs them
+/// ([`link`]); [`translate`] links each parameter to the row its stage data names.
+pub fn translate_vertex(native: &NativeProgram, params: &[(u8, u8)]) -> std::result::Result<Translated, Refusals> {
+    translate_with(native, &[], false, Some(params))
 }
 
 /// The space of the test dump's UAV, `u0`: a raw buffer.
@@ -166,28 +175,39 @@ pub const PIXEL_DUMP_WIDTH: u32 = 64;
 /// thread `y * PIXEL_DUMP_WIDTH + x` of group 0. For the dispatch tests.
 #[cfg(any(test, feature = "testing"))]
 pub fn translate_dumping(native: &NativeProgram, dump: &[Operand]) -> std::result::Result<Translated, Refusals> {
-    translate_with(native, dump, false)
+    translate_with(native, dump, false, None)
 }
 
 /// [`translate_dumping`] with a 64-lane program in pairs even where [`layout`] would run it in halves, which pairs
 /// always can: for measuring what pairs cost against halves. The translator itself only ever uses [`layout`]'s choice.
 #[cfg(any(test, feature = "testing"))]
 pub fn translate_dumping_in_pairs(native: &NativeProgram, dump: &[Operand]) -> std::result::Result<Translated, Refusals> {
-    translate_with(native, dump, true)
+    translate_with(native, dump, true, None)
 }
 
-fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> std::result::Result<Translated, Refusals> {
+fn translate_with(
+    native: &NativeProgram,
+    dump: &[Operand],
+    pairs: bool,
+    params: Option<&[(u8, u8)]>,
+) -> std::result::Result<Translated, Refusals> {
     let code = native.code_with_exports(|_| ExportFormat::Abgr32);
     let program = Program::build(&code, native.stage, native.wave).map_err(Refusal::Cfg)?;
-    let (layout, pixel, user_sgprs) = match &native.io {
+    let graphics_layout = if native.wave == Wave::W64 { Layout::Lower } else { Layout::Wave32 };
+    let graphics_users = native.layout.iter().map(|p| u32::from(native.stage.user_sgpr(p.user_data)) + p.sgprs).max().unwrap_or(0);
+    let graphics_users = graphics_users.min(32) as u8;
+    let (layout, pixel, vertex, user_sgprs) = match &native.io {
         StageIo::Cs(io) => {
             let layout = if pairs && native.wave == Wave::W64 { Layout::Pairs } else { layout(&program) };
-            (layout, None, io.user_sgprs())
+            (layout, None, None, io.user_sgprs())
         }
         StageIo::Ps { inputs, input_addr, .. } => {
-            let layout = if native.wave == Wave::W64 { Layout::Lower } else { Layout::Wave32 };
-            let users = native.layout.iter().map(|p| u32::from(native.stage.user_sgpr(p.user_data)) + p.sgprs).max().unwrap_or(0);
-            (layout, Some(pixel::Pixel::new(&program, inputs, *input_addr, !dump.is_empty())?), users.min(32) as u8)
+            (graphics_layout, Some(pixel::Pixel::new(&program, inputs, *input_addr, !dump.is_empty())?), None, graphics_users)
+        }
+        StageIo::Vs { inputs, outputs } if native.stage == HwStage::Vs => {
+            let own = vertex::own_rows(outputs);
+            let v = vertex::Vertex::new(&program, inputs.len(), params.unwrap_or(&own))?;
+            (graphics_layout, None, Some(v), graphics_users)
         }
         _ => return Err(Refusal::Stage(native.stage).into()),
     };
@@ -225,9 +245,15 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> std:
                 cx.common_prologue(user_sgprs);
                 cx.end_prologue();
             }
+            _ if vertex.is_some() => {
+                cx.vertex_prologue();
+                cx.common_prologue(user_sgprs);
+                cx.end_prologue();
+            }
             _ => return Err(Refusal::Stage(native.stage).into()),
         }
         cx.pixel = pixel.clone();
+        cx.vertex = vertex.clone();
         for block in program.rpo() {
             if let Err(e) = cx.block(block as usize) {
                 return Err(std::mem::take(&mut cx.refused).with(e));
@@ -239,8 +265,16 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> std:
         let double_ext = cx.double_ext;
         (cx.b.finish(), double_ext)
     };
-    let mut entry = match &pixel {
-        Some(p) => {
+    let mut entry = match (&pixel, &vertex) {
+        (_, Some(v)) => {
+            let mut entry = Entry::new(Kind::Vertex, MODEL);
+            entry.inputs = v.inputs.clone();
+            entry.outputs = v.outputs.clone();
+            entry.output_position = v.position();
+            entry.dependencies = v.dependencies();
+            entry
+        }
+        (Some(p), _) => {
             let mut entry = Entry::new(Kind::Pixel, PIXEL_MODEL);
             entry.inputs = p.inputs.clone();
             entry.outputs = p.outputs.clone();
@@ -249,7 +283,7 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> std:
             entry.dependencies = p.dependencies();
             entry
         }
-        None => {
+        (None, None) => {
             let mut entry = Entry::new(Kind::Compute, MODEL);
             let StageIo::Cs(io) = &native.io else { return Err(Refusal::Stage(native.stage).into()) };
             entry.threads = [host_threads(layout, io.threads.iter().product()), 1, 1];
@@ -447,6 +481,8 @@ pub(crate) struct Ctx<'m, 'p> {
     dump: Vec<Operand>,
     /// A pixel program's signatures and exports.
     pixel: Option<pixel::Pixel>,
+    /// A vertex program's signatures and exports.
+    vertex: Option<vertex::Vertex>,
     threads: u32,
     /// The instruction being translated, for refusals.
     pub op: Op,
@@ -499,6 +535,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             memory: None,
             dump: Vec::new(),
             pixel: None,
+            vertex: None,
             threads: 0,
             op: Op::SNop,
             double_ext: false,
@@ -633,6 +670,11 @@ impl<'m, 'p> Ctx<'m, 'p> {
             let zero = self.i32(0);
             return self.dump_thread(uav, zero, thread, live, 0);
         }
+        if self.vertex.is_some() {
+            let thread = self.vertex_input(0);
+            let (zero, yes) = (self.i32(0), self.b.module.i1(true));
+            return self.dump_thread(uav, zero, thread, yes, 0);
+        }
         let axis = self.i32(0);
         let group = self.op_call("dx.op.groupId.i32", 94, self.t.i32, &[self.t.i32], RN, &[axis]);
         let flat = self.op_call("dx.op.flattenedThreadIdInGroup.i32", 96, self.t.i32, &[], RN, &[]);
@@ -724,6 +766,9 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 if let Some(p) = self.pixel.clone() {
                     self.pixel_epilogue(&p);
                 }
+                if let Some(v) = self.vertex.clone() {
+                    self.vertex_epilogue(&v);
+                }
                 self.b.ret(None)
             }
         }
@@ -767,7 +812,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             Fields::Flat(f) if inst.op.format() == Format::Global => self.per_lane(|cx| memory::global(cx, inst.op, f)),
             Fields::Mimg(m) => self.per_lane(|cx| images::lower(cx, inst.op, m)),
             Fields::Ds(d) => self.per_lane(|cx| lds::lower(cx, inst.op, d)),
-            Fields::Exp(e) if self.pixel.is_some() => self.export(e),
+            Fields::Exp(e) if self.pixel.is_some() || self.vertex.is_some() => self.export(e),
             Fields::Vintrp { vdst, vsrc, attr, chan } if self.pixel.is_some() => self.interp(inst.op, *vsrc, *chan, *attr, *vdst),
             _ => Err(Refusal::Op(inst.op)),
         }

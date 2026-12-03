@@ -60,6 +60,12 @@ fn every_case_translates_in_its_layout() {
         if let Some(verdict) = dxv(&case.name, &t.container) {
             assert_eq!(verdict, Ok(()), "{}", case.name);
         }
+        if let Some(vs) = case.vertex() {
+            let t = crate::translate::translate(&vs).unwrap_or_else(|e| panic!("{} vs: {e}", case.name));
+            if let Some(verdict) = dxv(&format!("{}-vs", case.name), &t.container) {
+                assert_eq!(verdict, Ok(()), "{} vs", case.name);
+            }
+        }
         let layout = case.layout().unwrap();
         let want = match (case.wave, case.name.starts_with("lane-local")) {
             (Wave::W64, _) if case.pixel.is_some() => vec![Layout::Lower],

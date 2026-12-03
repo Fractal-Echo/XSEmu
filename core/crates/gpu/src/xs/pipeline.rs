@@ -13,6 +13,8 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use xsemu_shader::binding::{BINDINGS, SPACE, USER_DATA};
 use xsemu_shader::container::native::RootParam;
+use xsemu_shader::container::{NativeProgram, Shader, StageIo};
+use xsemu_shader::translate;
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
@@ -323,16 +325,28 @@ unsafe fn create_graphics_from(
         return Err((E_NOTIMPL, format!("the pipeline uses {what}, which the Core doesn't build yet")));
     }
     let device = device_of(p)?;
-    let mut programs = Vec::new();
+    let named = |stage: Stage| move |r: compute::Refused| (r.hr, format!("the {} shader: {}", stage.name(), r.why));
+    let mut shaders = Vec::new();
     for (stage, code) in g.stages() {
         if code.bytes == 0 {
             return Err((E_INVALIDARG, format!("the {} shader has no bytecode", stage.name())));
         }
         // SAFETY: the caller's contract.
         let container = unsafe { std::slice::from_raw_parts(code.at as *const u8, code.bytes as usize) };
-        let (_, program) = compute::prepare_stage(container, stage.hardware(), stage.name())
-            .map_err(|r| (r.hr, format!("the {} shader: {}", stage.name(), r.why)))?;
-        programs.push((stage, program));
+        shaders.push((stage, compute::parse(container).map_err(named(stage))?));
+    }
+    let natives = shaders
+        .iter()
+        .map(|(stage, shader)| Ok((*stage, shader, compute::program_of(shader, stage.hardware(), stage.name()).map_err(named(*stage))?)))
+        .collect::<Result<Vec<_>, Refusal>>()?;
+    let params = linked_parameters(&natives)?;
+    let mut programs = Vec::new();
+    for &(stage, _, native) in &natives {
+        let translated = match stage {
+            Stage::Vertex => translate::translate_vertex(native, &params),
+            _ => translate::translate(native),
+        };
+        programs.push((stage, compute::finish(native, translated).map_err(named(stage))?));
     }
     let dxil: Vec<_> = programs.iter().map(|(s, p)| (*s, &p.dxil[..])).collect();
     let host = host_graphics(&device.inner, &g, &dxil)?;
@@ -340,6 +354,15 @@ unsafe fn create_graphics_from(
     let pipeline = PipelineState { packet: [0; 8], host, programs: Programs::Graphics(stages), _root_signature: root_signature, device };
     // SAFETY: the caller's contract.
     Ok(unsafe { hand_out(pipeline, iid, out) })
+}
+
+/// Which pixel input row each of the vertex program's parameters feeds (`translate::link`): none without a pixel program.
+fn linked_parameters(natives: &[(Stage, &Shader<'_>, &NativeProgram)]) -> Result<Vec<(u8, u8)>, Refusal> {
+    let of = |want: Stage| natives.iter().find(|(s, ..)| *s == want);
+    let (Some((_, vs, vs_native)), Some((_, ps, ps_native))) = (of(Stage::Vertex), of(Stage::Pixel)) else { return Ok(Vec::new()) };
+    let (StageIo::Vs { outputs, .. }, StageIo::Ps { inputs, .. }) = (&vs_native.io, &ps_native.io) else { return Ok(Vec::new()) };
+    translate::link(&vs.outputs, outputs, &ps.inputs, inputs)
+        .map_err(|why| (E_NOTIMPL, format!("the vertex and pixel shaders don't link: {why}")))
 }
 
 /// The title's IID, for a failure's description.

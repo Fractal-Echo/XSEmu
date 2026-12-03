@@ -10,7 +10,7 @@
 use xsemu_shader::container::native::{ExportFormat, RootParam};
 use xsemu_shader::container::{Form, HwStage, NativeProgram, Shader, StageIo};
 use xsemu_shader::dxil::container::sign;
-use xsemu_shader::translate::translate;
+use xsemu_shader::translate::{Refusals, Translated, translate};
 
 use super::com::{E_INVALIDARG, E_NOTIMPL, Hresult};
 
@@ -51,28 +51,43 @@ pub fn prepare(container: &[u8]) -> Result<(Program, [u32; 3]), Refused> {
 /// The first program of a container of the hardware stages `stages` (`what` names them for a refusal), translated
 /// and signed, with the program as the container holds it.
 pub fn prepare_stage(container: &[u8], stages: &[HwStage], what: &str) -> Result<(NativeProgram, Program), Refused> {
+    let shader = parse(container)?;
+    let native = program_of(&shader, stages, what)?;
+    Ok((native.clone(), finish(native, translate(native))?))
+}
+
+/// A container's shader, refused when it holds no GFX10 code the Core can take.
+pub fn parse(container: &[u8]) -> Result<Shader<'_>, Refused> {
     let shader = match Shader::parse(container) {
         Ok(s) => s,
         Err(e) => return refuse(E_INVALIDARG, format!("the shader container doesn't read: {e}")),
     };
     match shader.form() {
-        Form::Native | Form::NativeAndDxil | Form::Foreign => {}
-        Form::Dxil => return refuse(E_NOTIMPL, "a DXIL-only container: rewriting the console's intrinsics in DXIL isn't built"),
-        Form::Shell => return refuse(E_NOTIMPL, "the container's code was stripped and arrives some other way"),
-        Form::Empty => return refuse(E_INVALIDARG, "the container holds no program"),
+        Form::Native | Form::NativeAndDxil | Form::Foreign => Ok(shader),
+        Form::Dxil => refuse(E_NOTIMPL, "a DXIL-only container: rewriting the console's intrinsics in DXIL isn't built"),
+        Form::Shell => refuse(E_NOTIMPL, "the container's code was stripped and arrives some other way"),
+        Form::Empty => refuse(E_INVALIDARG, "the container holds no program"),
     }
-    let Some(native) = stages.iter().find_map(|&s| shader.native.iter().find(|p| p.stage == s)) else {
-        return refuse(E_INVALIDARG, format!("the container holds no {what} program"));
-    };
-    let translated = match translate(native) {
+}
+
+/// The first of `shader`'s programs of the hardware stages `stages` (`what` names them for a refusal).
+pub fn program_of<'s>(shader: &'s Shader<'_>, stages: &[HwStage], what: &str) -> Result<&'s NativeProgram, Refused> {
+    match stages.iter().find_map(|&s| shader.native.iter().find(|p| p.stage == s)) {
+        Some(native) => Ok(native),
+        None => refuse(E_INVALIDARG, format!("the container holds no {what} program")),
+    }
+}
+
+/// `native`'s translation, signed, as a program ready for the host.
+pub fn finish(native: &NativeProgram, translated: Result<Translated, Refusals>) -> Result<Program, Refused> {
+    let translated = match translated {
         Ok(t) => t,
         Err(r) => return refuse(E_NOTIMPL, format!("the translator refused the program: {r}")),
     };
     let mut dxil = translated.container;
     sign(&mut dxil);
     let code = native.code_with_exports(|_| ExportFormat::Abgr32).into_owned();
-    let program = Program { dxil, layout: native.layout.clone(), code, heap_slots: translated.heap_slots, uav_loads: translated.uav_loads };
-    Ok((native.clone(), program))
+    Ok(Program { dxil, layout: native.layout.clone(), code, heap_slots: translated.heap_slots, uav_loads: translated.uav_loads })
 }
 
 /// What a compute pipeline-state stream holds: the console root signature's pointer (0 for none) and the compute
