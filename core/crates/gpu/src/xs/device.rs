@@ -1121,7 +1121,7 @@ fn lay_out(infos: impl Iterator<Item = (u64, u64)>) -> (Vec<D3D12_RESOURCE_ALLOC
     let laid = infos
         .map(|(size, align)| {
             failed |= size == u64::MAX;
-            let offset = end.next_multiple_of(align.max(1));
+            let offset = end.checked_next_multiple_of(align.max(1)).unwrap_or(u64::MAX);
             end = offset.saturating_add(size);
             alignment = alignment.max(align);
             D3D12_RESOURCE_ALLOCATION_INFO1 { Offset: offset, Alignment: align, SizeInBytes: size }
@@ -1781,6 +1781,8 @@ mod tests {
         assert_eq!((all.SizeInBytes, all.Alignment), (0xc0_0000, 0x40_0000));
         let (_, failed) = lay_out([(0x100, 0x100), (u64::MAX, 0x100)].into_iter());
         assert_eq!(failed.SizeInBytes, u64::MAX);
+        let (each, failed) = lay_out([(u64::MAX, 0x100), (0x1_0000, 0x1_0000)].into_iter());
+        assert_eq!((each[1].Offset, failed.SizeInBytes), (u64::MAX, u64::MAX), "a resource after one the host can't make");
     }
 
     /// The function in the device's table slot named `method`, as a title would find it.
