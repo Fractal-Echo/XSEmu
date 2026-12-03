@@ -3332,7 +3332,7 @@ mod dxgi {
         IID_DEVICE, IID_DXGI_ADAPTER, IID_DXGI_DEVICE, IID_DXGI_DEVICE2, IID_DXGI_FACTORY1, IID_DXGI_OUTPUT, IID_IUNKNOWN,
     };
     use crate::xs::com::{DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND, E_NOINTERFACE};
-    use crate::xs::dxgi::{ADAPTER_NAME, ConsoleMode, HEIGHT, REFRESH_HZ, TITLE_MEMORY, WIDTH};
+    use crate::xs::dxgi::{ConsoleMode, HEIGHT, REFRESH_HZ, WIDTH, adapter_name};
 
     type Query = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> Hresult;
     type Out = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult;
@@ -3368,8 +3368,8 @@ mod dxgi {
         // SAFETY: GetDesc1's shape.
         assert_eq!(unsafe { desc(adapter.as_raw(), &mut a) }, S_OK);
         let name = String::from_utf16_lossy(&a.Description);
-        assert_eq!(name.trim_end_matches('\0'), ADAPTER_NAME);
-        assert_eq!((a.VendorId, a.DedicatedVideoMemory, a.SharedSystemMemory as u64), (0x1002, 0, TITLE_MEMORY));
+        assert_eq!(name.trim_end_matches('\0'), adapter_name());
+        assert_eq!((a.VendorId, a.DedicatedVideoMemory, a.SharedSystemMemory as u64), (0x1002, 0, 7_998 << 20));
 
         let enum_outputs: Indexed = call(adapter.as_raw(), "EnumOutputs");
         // SAFETY: EnumOutputs's shape.

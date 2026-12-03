@@ -52,6 +52,7 @@ pub fn all_settings() -> Vec<Def> {
     defs.extend_from_slice(xsemu_harness::SETTINGS);
     defs.extend_from_slice(xsemu_input::SETTINGS);
     defs.extend_from_slice(xsemu_kernel::SETTINGS);
+    defs.extend_from_slice(xsemu_memory::profile::SETTINGS);
     defs.extend_from_slice(xsemu_overlay::SETTINGS);
     defs.extend_from_slice(xsemu_storage::SETTINGS);
     defs.extend_from_slice(SETTINGS);
