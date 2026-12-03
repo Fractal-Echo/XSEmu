@@ -303,8 +303,12 @@ pub(super) fn draw_with(
     first_vertex: i32,
     issue: impl FnOnce(&ID3D12GraphicsCommandList),
 ) {
-    if let Err((hr, why)) = rec(p).draw(start_instance, first_vertex, issue) {
-        failed(hr, site, || format!("p = {p:?}: {why}; the draw is dropped"));
+    match rec(p).draw(start_instance, first_vertex, issue) {
+        Ok(()) => super::activity::add(super::activity::Count::Draw, 1),
+        Err((hr, why)) => {
+            super::activity::add(super::activity::Count::DrawDropped, 1);
+            failed(hr, site, || format!("p = {p:?}: {why}; the draw is dropped"));
+        }
     }
 }
 
@@ -385,11 +389,13 @@ unsafe extern "system" fn execute_indirect(
     let issue = |l: &ID3D12GraphicsCommandList| unsafe { l.ExecuteIndirect(&host, max, args, args_at, count, count_at) };
     match kind {
         Indirect::Draw | Indirect::DrawIndexed => draw_with(p, SITE, 0, 0, issue),
-        Indirect::Dispatch => {
-            if let Err((hr, why)) = rec(p).dispatch(|l, _| issue(l)) {
+        Indirect::Dispatch => match rec(p).dispatch(|l, _| issue(l)) {
+            Ok(()) => super::activity::add(super::activity::Count::Dispatch, 1),
+            Err((hr, why)) => {
+                super::activity::add(super::activity::Count::DispatchDropped, 1);
                 failed(hr, SITE, || format!("p = {p:?}: {why}; the dispatch is dropped"));
             }
-        }
+        },
     }
 }
 

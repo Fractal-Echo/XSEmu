@@ -668,3 +668,19 @@ fn the_reference_takes_cube_faces_coordinates_and_major_axes_as_rdna2_does() {
         }
     }
 }
+
+#[test]
+fn the_reference_reads_and_writes_each_groups_own_descriptors() {
+    for case in suite().into_iter().filter(|c| c.name.starts_with("image-descriptor-")) {
+        let ran = case.reference().unwrap();
+        let (followed, stored) = if case.name.contains("spills") { (4..8, 2000) } else { (0..4, 1000) };
+        assert_ne!(dump_of(&case, 0, 0)[followed.clone()], dump_of(&case, 1, 0)[followed], "{}", case.name);
+        for image in [3, 4] {
+            for t in 0..64u32 {
+                let at = ((t >> 3) * 256 + (t & 7) * 4) as usize;
+                let texel = u32::from_le_bytes(ran.memory[image][at..at + 4].try_into().unwrap());
+                assert_eq!(texel, stored + t, "{} image {} thread {t}", case.name, image - 1);
+            }
+        }
+    }
+}
