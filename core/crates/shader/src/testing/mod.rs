@@ -155,9 +155,6 @@ impl Case {
     /// wrote are left out.
     pub fn check(&self, got: &[u32], memory: &[Vec<u8>]) -> Result<(), String> {
         let reference::Ran { dump: want, memory: want_memory } = self.reference_after(Some(got))?;
-        if let Some(px) = &self.pixel {
-            self.check_barycentrics(px, got)?;
-        }
         for (((at, _), got), want) in self.memory.iter().zip(memory).zip(&want_memory) {
             if let Some(k) = (0..want.len()).find(|&k| got.get(k) != want.get(k)) {
                 return Err(format!(
@@ -199,9 +196,10 @@ impl Case {
         if bad.is_empty() { Ok(()) } else { Err(format!("{}:\n  {}", self.name, bad.join("\n  "))) }
     }
 
-    /// The barycentrics the host's pixels got against the triangle's own at each pixel's centre, to 1e-4, and their
-    /// fixed-point position.
-    fn check_barycentrics(&self, px: &Pixels, got: &[u32]) -> Result<(), String> {
+    /// A pixel case's system values against what the triangle gives each pixel: the barycentrics at its centre, to
+    /// 1e-4 (the perspective-correct ones only with `perspective`), and its fixed-point position.
+    pub fn check_inputs(&self, got: &[u32], perspective: bool) -> Result<(), String> {
+        let Some(px) = &self.pixel else { return Ok(()) };
         let per = self.dump.len();
         let fixed = (0..15).filter(|b| px.input_addr & (1 << b) != 0).map(|b| [2u8, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1][b]).sum();
         if px.input_addr & (1 << 15) != 0
@@ -214,7 +212,7 @@ impl Case {
                 }
             }
         }
-        let sets = [(1, true), (5, false)].into_iter().filter(|(bit, _)| px.input_addr & (1 << bit) != 0);
+        let sets = [(1, true), (5, false)].into_iter().filter(|&(bit, p)| px.input_addr & (1 << bit) != 0 && (perspective || !p));
         let mut vgpr = 0u8;
         let mut at = Vec::new();
         for (bit, count) in [2u8, 2, 2, 3, 2, 2, 2].iter().enumerate() {

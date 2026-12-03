@@ -71,6 +71,12 @@ fn translated_programs_compute_what_the_reference_does() {
         }
         Err(e) => panic!("XSEMU_REQUIRE_WARP is set: {e}"),
     };
+    // WARP's perspective-correct SV_Barycentrics come out as b_k / sum(b_j / w_j), without the 1 / w_k of their own
+    // vertex (they don't sum to 1), so they're checked against the triangle's only on hardware.
+    let perspective = warp.caps.warp.as_os_str().is_empty();
+    if !perspective {
+        eprintln!("perspective barycentrics aren't checked on WARP");
+    }
     let mut ran = BTreeMap::<String, (u32, u32)>::new();
     let mut failures = Vec::new();
     let mut with_memory = 0;
@@ -79,7 +85,8 @@ fn translated_programs_compute_what_the_reference_does() {
         let layout = if case.pixel.is_some() { format!("pixel {layout:?}") } else { format!("{layout:?}") };
         eprintln!("{} ({layout})", case.name);
         let translated = case.translate().unwrap_or_else(|e| panic!("{}: {e}", case.name));
-        let verdict = run(warp, &translated.container, &case).and_then(|(dump, memory)| case.check(&dump, &memory));
+        let verdict = run(warp, &translated.container, &case)
+            .and_then(|(dump, memory)| case.check_inputs(&dump, perspective).and_then(|()| case.check(&dump, &memory)));
         if !case.memory.is_empty() {
             with_memory += 1;
         }
