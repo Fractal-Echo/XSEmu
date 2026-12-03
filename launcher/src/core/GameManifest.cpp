@@ -140,6 +140,19 @@ QString attr(const QString& xml, const QString& tag, const QString& a)
     return all.isEmpty() ? QString() : all.first();
 }
 
+QString text(const QString& xml, const QString& tag)
+{
+    const QString open = QLatin1Char('<') + tag + QLatin1Char('>');
+    const qsizetype start = xml.indexOf(open);
+    if (start < 0)
+        return {};
+    const qsizetype from = start + open.size();
+    const qsizetype end = xml.indexOf(QStringLiteral("</") + tag + QLatin1Char('>'), from);
+    if (end < 0)
+        return {};
+    return unescape(QStringView(xml).mid(from, end - from)).trimmed();
+}
+
 QString findIn(const QString& folder)
 {
     const QDir dir(folder);

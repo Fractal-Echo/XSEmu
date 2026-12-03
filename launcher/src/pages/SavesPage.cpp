@@ -47,16 +47,6 @@ Label* wrapped(const QString& text, Label::Style style = Label::Style::Small, Th
     return label;
 }
 
-// The name of the game saves are handled for, as the library knows it.
-QString savesGameName(const Library& library)
-{
-    for (const Game& game : library.games()) {
-        if (game.titleId() == SaveTransfer::titleId())
-            return game.title();
-    }
-    return {};
-}
-
 // One row of a runner's panel: a glyph tile, a title over a muted line, and trailing buttons. The
 // row warms on hover.
 class SaveRow : public QWidget {
@@ -122,11 +112,11 @@ private:
     QWidget* m_tile = nullptr;
 };
 
-QString installedGameVersion(const Library& library)
+QString installedGameVersion(const Library& library, const SaveTransfer::Title& title)
 {
     QString version;
     for (const Game& game : library.games()) {
-        if (game.titleId() != SaveTransfer::titleId() || game.version.isEmpty())
+        if (game.titleId() != title.package || game.version.isEmpty())
             continue;
         if (!version.isEmpty() && version != game.version)
             return {};
@@ -152,12 +142,23 @@ SavesPage::SavesPage(Services& services, QWidget* parent)
     m_progress->setObjectName(QStringLiteral("saveOperation"));
     m_progress->setActionText({});
     auto page = makePageScaffold(this, QStringLiteral("Saves"));
-    const auto name = [this, header = page.header] {
-        const QString game = savesGameName(m_s.library);
-        header->setSubtitle(game.isEmpty() ? QStringLiteral("Saves for each runner, with backups and transfers") : game);
-    };
-    name();
-    connect(&m_s.library, &Library::gamesChanged, this, name);
+    m_header = page.header;
+    m_game = SettingsKit::dropdown({}, {}, 240);
+    m_game->setObjectName(QStringLiteral("savesGame"));
+    page.header->addAction(m_game);
+    syncTitles();
+    connect(&m_s.library, &Library::gamesChanged, this, [this] {
+        syncTitles();
+        if (isVisible())
+            refresh();
+    });
+    connect(m_game, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
+        if (index < 0 || index >= m_titles.size())
+            return;
+        m_title = m_titles.at(index);
+        m_header->setSubtitle(m_title->name);
+        refresh();
+    });
     page.header->addAction(m_rescan);
     page.header->addAction(m_import);
     page.content->addWidget(new InfoNote(QStringLiteral("Saves are grouped by runner. Export a slot to share a ZIP or transfer it to another runner. "
@@ -201,6 +202,27 @@ QString SavesPage::runnerName(const QString& id) const
     return retired.isEmpty() ? id : retired;
 }
 
+void SavesPage::syncTitles()
+{
+    m_titles = SaveTransfer::titles(m_s.library.games());
+    qsizetype index = m_titles.isEmpty() ? -1 : 0;
+    for (qsizetype i = 0; m_title && i < m_titles.size(); ++i) {
+        if (m_titles.at(i).package == m_title->package)
+            index = i;
+    }
+    m_title = index < 0 ? std::nullopt : std::optional<SaveTransfer::Title>(m_titles.at(index));
+    {
+        const QSignalBlocker block(m_game);
+        m_game->clear();
+        for (const SaveTransfer::Title& title : m_titles)
+            m_game->addItem(title.name, title.package);
+        m_game->setCurrentIndex(int(index));
+    }
+    m_game->setVisible(m_titles.size() > 1);
+    m_import->setEnabled(m_title.has_value() && !m_busy);
+    m_header->setSubtitle(m_title ? m_title->name : QStringLiteral("Saves for each runner, with backups and transfers"));
+}
+
 void SavesPage::showEvent(QShowEvent* event)
 {
     QWidget::showEvent(event);
@@ -213,12 +235,16 @@ void SavesPage::refresh()
         m_rescanPending = true;
         return;
     }
+    if (!m_title) {
+        render({});
+        return;
+    }
     m_scanning = true;
     m_rescan->setEnabled(false);
     const QPointer<SavesPage> self = this;
     const QString appData = Paths::launcherDataDir();
-    const auto retired = SaveTransfer::retiredTargets(m_s.settings, m_s.runners.specs());
-    const auto targets = SaveTransfer::targets(m_s.settings, m_s.runners.specs()) + retired;
+    const auto retired = SaveTransfer::retiredTargets(*m_title, m_s.settings, m_s.runners.specs());
+    const auto targets = SaveTransfer::targets(*m_title, m_s.settings, m_s.runners.specs()) + retired;
     QThreadPool::globalInstance()->start([self, appData, targets, retiredCount = retired.size()] {
         QList<Inventory> inventory;
         for (qsizetype i = 0; i < targets.size(); ++i) {
@@ -251,6 +277,13 @@ void SavesPage::render(const QList<Inventory>& inventory)
         delete item->widget();
         delete item;
     }
+    if (!m_title) {
+        auto* empty = wrapped(QStringLiteral("No game in the library names its title id in its MicrosoftGame.config, so there are no save folders to look in. "
+                                             "Add a game folder on the Library page."));
+        empty->setObjectName(QStringLiteral("savesNoGame"));
+        m_rows->addWidget(empty);
+        return;
+    }
     for (const Inventory& runner : inventory) {
         const auto& target = runner.target;
         const qsizetype count = runner.entries.size();
@@ -264,7 +297,7 @@ void SavesPage::render(const QList<Inventory>& inventory)
                 card->addHeaderWidget(vendor);
         }
         QVBoxLayout* layout = card->body();
-        const QString game = savesGameName(m_s.library);
+        const QString game = m_title->name;
         bool first = true;
         const auto add = [&](QWidget* w) {
             if (!std::exchange(first, false))
@@ -340,7 +373,7 @@ void SavesPage::exportZip(const SaveTransfer::Target& source, const SaveStore::E
         return;
     if (!path.endsWith(QLatin1String(".zip"), Qt::CaseInsensitive))
         path += QStringLiteral(".zip");
-    const QString version = installedGameVersion(m_s.library);
+    const QString version = m_title ? installedGameVersion(m_s.library, *m_title) : QString();
     runJob(QStringLiteral("Creating share ZIP"), QStringLiteral("ZIP saved. Share the file only with people you trust."),
            {source.runner}, [source, entry, path, version](const Saves::Progress& progress) {
         QString error;
@@ -355,7 +388,7 @@ void SavesPage::chooseImportSource()
 {
     auto* dialog = new Dialog(window(), 480);
     dialog->setTitle(QStringLiteral("Import saves"));
-    dialog->body()->addWidget(wrapped(QStringLiteral("Choose a save ZIP or folder from XSEmu, a VIctory runner, or Xbox connected storage. The launcher detects the format and leaves the source untouched.")));
+    dialog->body()->addWidget(wrapped(QStringLiteral("Choose a save ZIP or folder from XSEmu, a community-runtime runner, or Xbox connected storage. The launcher detects the format and leaves the source untouched.")));
     auto* cancel = new Button(QStringLiteral("Cancel"), Button::Variant::Secondary);
     auto* folder = new Button(QStringLiteral("Choose folder…"), Button::Variant::Secondary);
     auto* zip = new Button(QStringLiteral("Choose ZIP…"), Button::Variant::Primary);
@@ -408,7 +441,7 @@ void SavesPage::chooseTarget(const QString& title, const QString& description, c
     dialog->body()->addWidget(wrapped(description));
     QList<SaveTransfer::Target> destinations;
     QList<QPair<QString, QVariant>> names;
-    for (const auto& target : SaveTransfer::targets(m_s.settings, m_s.runners.specs())) {
+    for (const auto& target : m_title ? SaveTransfer::targets(*m_title, m_s.settings, m_s.runners.specs()) : QList<SaveTransfer::Target>()) {
         if (target.format && target.runner != excludedRunner) {
             destinations.append(target);
             names.append({this->runnerName(target.runner), target.runner});
@@ -492,7 +525,7 @@ void SavesPage::runJob(const QString& title, const QString& success, const QStri
             self->m_busy = false;
             self->m_s.gate.release(ProcessGate::Owner::Saves);
             self->m_inventory->setEnabled(true);
-            self->m_import->setEnabled(true);
+            self->m_import->setEnabled(self->m_title.has_value());
             self->m_progress->setState(error.isEmpty() ? ProgressBlock::State::Finished : ProgressBlock::State::Failed);
             self->m_progress->setSubtitle(error.isEmpty() ? success : error);
             self->m_progress->setFraction(error.isEmpty() ? 1 : -1);

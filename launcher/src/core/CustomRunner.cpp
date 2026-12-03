@@ -230,7 +230,7 @@ std::optional<RunnerSpec> victory(const QString& repo, const QJsonObject& source
     spec.name = repo.section(QLatin1Char('/'), 1).left(38);
     spec.repo = repo;
     spec.badge = QStringLiteral("Custom");
-    spec.summary = QStringLiteral("User-added VIctory-compatible source build.");
+    spec.summary = QStringLiteral("User-added community-runtime source build.");
     spec.custom = true;
     spec.windowsOnly = true;
     spec.install = RunnerSpec::Install::BuildFromSource;

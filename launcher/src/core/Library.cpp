@@ -167,6 +167,7 @@ Game Library::readGame(const QString& folder)
     g.configPath = configPath;
     g.identityName = GameManifest::attr(xml, QStringLiteral("Identity"), QStringLiteral("Name")).trimmed();
     g.version = GameManifest::attr(xml, QStringLiteral("Identity"), QStringLiteral("Version")).trimmed();
+    g.xboxTitleId = GameManifest::text(xml, QStringLiteral("TitleId"));
     g.displayName = cleanName(GameManifest::attr(xml, QStringLiteral("ShellVisuals"), QStringLiteral("DefaultDisplayName")));
     g.publisher = cleanName(GameManifest::attr(xml, QStringLiteral("ShellVisuals"), QStringLiteral("PublisherDisplayName")));
     g.executables = GameManifest::attrs(xml, QStringLiteral("Executable"), QStringLiteral("Name"));

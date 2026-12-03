@@ -4,9 +4,13 @@
 
 #include <QWidget>
 
+#include <optional>
+
 class Button;
 class Label;
+class PageHeader;
 class ProgressBlock;
+class QComboBox;
 class QVBoxLayout;
 class Services;
 
@@ -30,6 +34,9 @@ private:
     using Job = std::function<QString(const Saves::Progress&)>;
 
     QString runnerName(const QString& id) const; // the runner's own name, custom runners included
+    // The titles in the library whose saves can be found (SaveTransfer::titles), into the picker; the
+    // title shown stays when it is still there.
+    void syncTitles();
     void refresh();
     void render(const QList<Inventory>& inventory);
     void exportZip(const SaveTransfer::Target& source, const SaveStore::Entry& entry);
@@ -41,6 +48,10 @@ private:
     void showProgress(qint64 done, qint64 total);
 
     Services& m_s;
+    PageHeader* m_header = nullptr;
+    QComboBox* m_game = nullptr;
+    QList<SaveTransfer::Title> m_titles;
+    std::optional<SaveTransfer::Title> m_title;
     QVBoxLayout* m_rows;
     QWidget* m_inventory;
     Button* m_rescan;

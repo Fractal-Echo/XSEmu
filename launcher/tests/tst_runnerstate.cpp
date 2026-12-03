@@ -484,7 +484,7 @@ void TestRunnerState::changeLocationWaitsForItsRuns()
     s.emulator.simulateForScreenshot(EmulatorController::State::Running, g, {});
     QString error;
     QVERIFY(!s.runners.relocate(kId, elsewhere, RunnerManager::Relocation::Move, &error));
-    QCOMPARE(error, QStringLiteral("VIctory (DexNom) is running Signal Garden; stop the game first."));
+    QCOMPARE(error, QStringLiteral("DexNom fork is running Signal Garden; stop the game first."));
     // the card's dialog says why and keeps Move disabled
     w.showPage(Page::Runners);
     QWidget* card = w.findChild<QWidget*>(QStringLiteral("runner-") + kId);
@@ -498,7 +498,7 @@ void TestRunnerState::changeLocationWaitsForItsRuns()
     QMetaObject::invokeMethod(dialog, "dismiss");
     // and Uninstall waits too: refused, and the card's button is off with the reason
     QVERIFY(!s.runners.uninstall(kId, &error));
-    QCOMPARE(error, QStringLiteral("VIctory (DexNom) is running Signal Garden; stop the game first."));
+    QCOMPARE(error, QStringLiteral("DexNom fork is running Signal Garden; stop the game first."));
     QCOMPARE(s.runners.status(kId).state, RunnerManager::State::Installed);
     auto* uninstall = card->findChild<QAbstractButton*>(QStringLiteral("uninstall-") + kId);
     QVERIFY(uninstall && uninstall->isVisible());
@@ -512,9 +512,9 @@ void TestRunnerState::changeLocationWaitsForItsRuns()
     p.runnerId = kId;
     s.warmup.simulateForScreenshot(WarmupController::State::Running, g, p);
     QVERIFY(!s.runners.relocate(kId, elsewhere, RunnerManager::Relocation::Move, &error));
-    QCOMPARE(error, QStringLiteral("VIctory (DexNom) is pre-caching Signal Garden; cancel the pre-cache first."));
+    QCOMPARE(error, QStringLiteral("DexNom fork is pre-caching Signal Garden; cancel the pre-cache first."));
     QVERIFY(!s.runners.uninstall(kId, &error));
-    QCOMPARE(error, QStringLiteral("VIctory (DexNom) is pre-caching Signal Garden; cancel the pre-cache first."));
+    QCOMPARE(error, QStringLiteral("DexNom fork is pre-caching Signal Garden; cancel the pre-cache first."));
     QVERIFY(!uninstall->isEnabled());
     s.warmup.simulateForScreenshot(WarmupController::State::Idle, g, {});
 
@@ -563,7 +563,7 @@ void TestRunnerState::leftOverFilesOfferReinstallAndUninstall()
     Services s;
     const RunnerManager::Status st = s.runners.status(kId);
     QCOMPARE(st.state, RunnerManager::State::Failed);
-    QCOMPARE(st.error, QStringLiteral("Some files of VIctory (DexNom) were left in %1. Install it again over them, or uninstall to delete them.")
+    QCOMPARE(st.error, QStringLiteral("Some files of DexNom fork were left in %1. Install it again over them, or uninstall to delete them.")
                            .arg(QDir::toNativeSeparators(spec->dataDir())));
     QVERIFY(!s.runners.isRunnable(kId));
     MainWindow w(s);
@@ -605,7 +605,7 @@ void TestRunnerState::coolfoxAmbientSwitchIsOnByDefault()
     QWidget* card = w.findChild<QWidget*>(QStringLiteral("runner-coolfox"));
     QVERIFY(card);
     QVERIFY(anyContains(shown(card), QStringLiteral("Author's ambient light")));
-    QVERIFY(anyContains(shown(card), QStringLiteral("reports the game's licence as active")));
+    QVERIFY(anyContains(shown(card), QStringLiteral("doesn't check the console licence")));
     QVERIFY(anyContains(shown(card), QStringLiteral("always runs the game as a Series S")));
     auto* toggle = card->findChild<QAbstractButton*>(QStringLiteral("option-coolfox-ambient"));
     QVERIFY(toggle && toggle->isVisibleTo(card));

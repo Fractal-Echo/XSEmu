@@ -876,7 +876,7 @@ void DevLever::apply(const Options& o, Services& s, MainWindow& w)
                                      {QStringLiteral("tree"), QStringLiteral("34844940e7b4325f8c7cc5a202b29460d29cfa74")},
                                      {QStringLiteral("needsTables"), false},
                                      {QStringLiteral("precache"), QStringLiteral("warm")}};
-            s.settings.setCustomRunner(QStringLiteral("fixture/VIctory"), source.toVariantMap());
+            s.settings.setCustomRunner(QStringLiteral("fixture/runtime"), source.toVariantMap());
             s.runners.setSettings(&s.settings);
             // the id is derived from the repository: take the one custom spec the list gained
             for (const RunnerSpec* spec : s.runners.specs()) {
@@ -1063,7 +1063,10 @@ void DevLever::apply(const Options& o, Services& s, MainWindow& w)
                                    {{QStringLiteral("Save Game Data"), QByteArray(bytes, 'f')},
                                     {QStringLiteral("Save Game Header"), QByteArray(296, 'h')}}};
         };
-        for (const auto& target : SaveTransfer::targets(s.settings, s.runners.specs())) {
+        QList<SaveTransfer::Target> targets;
+        for (const SaveTransfer::Title& title : SaveTransfer::titles(s.library.games()))
+            targets += SaveTransfer::targets(title, s.settings, s.runners.specs());
+        for (const auto& target : targets) {
             QString error;
             if (target.runner == QLatin1String("xsemu")) {
                 SaveStore::write(target.root, *target.format, seed(QStringLiteral("SARC0000"), QStringLiteral("Autosave"), 640 * 1024), &error);
