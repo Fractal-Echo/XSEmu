@@ -85,6 +85,14 @@ enum Atomic {
     /// DXIL's `AtomicBinOpCode`, with the operand negated first for a subtraction.
     Bin(i64, bool),
     CmpSwap,
+    /// `fmin` or `fmax` of fp32 values, as integer atomics: a non-negative value orders as a signed integer and a
+    /// negative one as an unsigned integer in reverse, so a value of each sign takes one integer minimum or maximum
+    /// (-0 below +0). A NaN value leaves memory as it is. A NaN already in memory
+    /// that the integer atomic kept is replaced by a compare-swap from the value it returned; when another lane changed it
+    /// first, the integer atomic runs again and its value before is the one returned.
+    Float {
+        max: bool,
+    },
 }
 
 impl Access {
@@ -142,6 +150,8 @@ fn access(op: Op) -> Option<Access> {
         "umax" => bin(7, false),
         "swap" => bin(8, false),
         "cmpswap" => Some(Access::Atomic(Atomic::CmpSwap)),
+        "fmin" => Some(Access::Atomic(Atomic::Float { max: false })),
+        "fmax" => Some(Access::Atomic(Atomic::Float { max: true })),
         _ => None,
     }
 }
@@ -686,6 +696,59 @@ fn vector(
                         let code = cx.i32(code);
                         let params = [&[cx.t.handle][..], &[cx.t.i32; 5]].concat();
                         cx.op_call("dx.op.atomicBinOp.i32", 78, cx.t.i32, &params, NU, &[view, code, at, undef, undef, value])
+                    }
+                    (Atomic::Float { max }, _) => {
+                        let zero = cx.i32(0);
+                        let neg = cx.b.cmp(Pred::ISlt, src, zero);
+                        let k = cx.i32(0x7FFF_FFFF);
+                        let magnitude = cx.b.bin(BinOp::And, src, k);
+                        let inf = cx.i32(0x7F80_0000);
+                        let nan = cx.b.cmp(Pred::IUgt, magnitude, inf);
+                        let keep = cx.i32(if max { i64::from(i32::MIN) } else { i64::from(i32::MAX) });
+                        let signed = cx.b.select(nan, keep, src);
+                        let t = cx.b.module.i1(true);
+                        let not_nan = cx.b.bin(BinOp::Xor, nan, t);
+                        let unsigned = cx.b.bin(BinOp::And, neg, not_nan);
+                        let not_unsigned = cx.b.bin(BinOp::Xor, unsigned, t);
+                        let params = [&[cx.t.handle][..], &[cx.t.i32; 5]].concat();
+                        let atomic = |cx: &mut Ctx<'_, '_>, ok, code: i64, value| {
+                            cx.guarded(ok, |cx| {
+                                let code = cx.i32(code);
+                                Some(cx.op_call("dx.op.atomicBinOp.i32", 78, cx.t.i32, &params, NU, &[view, code, at, undef, undef, value]))
+                            })
+                        };
+                        let both = |cx: &mut Ctx<'_, '_>, ok: Value| {
+                            let first = cx.b.bin(BinOp::And, ok, not_unsigned);
+                            let second = cx.b.bin(BinOp::And, ok, unsigned);
+                            let a = atomic(cx, first, if max { 5 } else { 4 }, signed);
+                            let b = atomic(cx, second, if max { 6 } else { 7 }, src);
+                            let (a, b) = (a.expect("an atomic gives the value before it"), b.expect("an atomic gives the value before it"));
+                            cx.b.bin(BinOp::Or, a, b)
+                        };
+                        let old = both(cx, t);
+                        let old_magnitude = cx.b.bin(BinOp::And, old, k);
+                        let old_nan = cx.b.cmp(Pred::IUgt, old_magnitude, inf);
+                        let kept_signed = cx.b.cmp(if max { Pred::ISge } else { Pred::ISle }, old, signed);
+                        let kept_unsigned = cx.b.cmp(if max { Pred::IUle } else { Pred::IUge }, old, src);
+                        let kept = cx.b.select(unsigned, kept_unsigned, kept_signed);
+                        let repair = cx.b.bin(BinOp::And, old_nan, not_nan);
+                        let repair = cx.b.bin(BinOp::And, repair, kept);
+                        let swapped = cx.guarded(repair, |cx| {
+                            let params = [&[cx.t.handle][..], &[cx.t.i32; 5]].concat();
+                            Some(cx.op_call(
+                                "dx.op.atomicCompareExchange.i32",
+                                79,
+                                cx.t.i32,
+                                &params,
+                                NU,
+                                &[view, at, undef, undef, old, src],
+                            ))
+                        });
+                        let swapped = swapped.expect("a compare-swap gives the value before it");
+                        let lost = cx.b.cmp(Pred::INe, swapped, old);
+                        let retry = cx.b.bin(BinOp::And, repair, lost);
+                        let before = both(cx, retry);
+                        cx.b.select(retry, before, old)
                     }
                     (Atomic::CmpSwap, cmp) => {
                         let cmp = cmp.expect("a compare-swap reads its compare value");

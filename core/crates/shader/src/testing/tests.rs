@@ -360,3 +360,63 @@ fn the_reference_shifts_64_bit_pairs() {
         }
     }
 }
+
+#[test]
+fn the_reference_permutes_lanes_within_rows_as_rdna2_does() {
+    let exec = |l: u32| l % 5 != 2;
+    for case in suite().into_iter().filter(|c| c.name.starts_with("permlane-")) {
+        let lanes = if case.wave == Wave::W64 { 64 } else { 32 };
+        for t in 0..case.threads {
+            let l = t % lanes;
+            let wave = t / lanes * lanes;
+            let d = dump_of(&case, 0, t);
+            let mut k = 1;
+            for cross in [false, true] {
+                for (opsel, hi) in
+                    [(0, 0x0E5B_D468u32), (1, 0x0E5B_D468), (2, 0x0E5B_D468), (3, 0x0E5B_D468), (2, 0x1032_5476), (9, 0x0E5B_D468)]
+                {
+                    let j = l % 16;
+                    let sel = ((if j < 8 { 0x7F3A_2C91u32 } else { hi }) >> (4 * (j % 8))) & 15;
+                    let row = if cross { (l / 16) ^ 1 } else { l / 16 };
+                    let from = row * 16 + sel;
+                    let want = if !exec(l) {
+                        0xDEAD_0000
+                    } else if opsel & 1 != 0 || exec(from) {
+                        (wave + from).wrapping_mul(0x9E37_79B9)
+                    } else if opsel & 2 != 0 {
+                        0
+                    } else {
+                        0xDEAD_0000
+                    };
+                    assert_eq!(d[k], want, "{} thread {t} cross {cross} opsel {opsel}", case.name);
+                    k += 1;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_reference_takes_float_minimums_and_maximums_with_negative_zero_below_nan_data_ignored_and_nan_memory_replaced() {
+    let case = suite().into_iter().find(|c| c.name == "float-atomics-32").unwrap();
+    let ran = case.reference().unwrap();
+    let word = |at: usize| u32::from_le_bytes(ran.memory[0][at..at + 4].try_into().unwrap());
+    let start = |at: usize| u32::from_le_bytes(case.memory[0].1[at..at + 4].try_into().unwrap());
+    let pick = |m: u32, s: u32, max: bool| {
+        let (fm, fs) = (f32::from_bits(m), f32::from_bits(s));
+        match (fs.is_nan(), fm == 0.0 && fs == 0.0) {
+            (true, _) => m,
+            _ if fm.is_nan() => s,
+            (_, true) if max => m & s,
+            (_, true) => m | s,
+            _ if (fs > fm) == max => s,
+            _ => m,
+        }
+    };
+    for t in 0..64usize {
+        let s = start(1024 + 4 * t);
+        assert_eq!(word(4 * t), pick(start(4 * t), s, false), "fmin thread {t}");
+        assert_eq!(word(256 + 4 * t), pick(start(256 + 4 * t), s, true), "fmax thread {t}");
+        assert_eq!(word(512 + 4 * t), pick(start(512 + 4 * t), s, false), "buffer fmin thread {t}");
+    }
+}

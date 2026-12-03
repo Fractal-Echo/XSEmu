@@ -92,6 +92,9 @@ pub(super) fn sdwa_dst(cx: &mut Ctx<'_, '_>, s: crate::isa::Sdwa, x: Value, old:
 
 /// An operation with its sources as their registers hold them (or source 0 as DPP read it).
 fn plain(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
+    if matches!(op, Op::VPermlane16B32 | Op::VPermlanex16B32) {
+        return super::dpp::permlane(cx, v, op == Op::VPermlanex16B32);
+    }
     if v.opsel != 0 {
         return Err(Refusal::Form(op, "16-bit halves"));
     }

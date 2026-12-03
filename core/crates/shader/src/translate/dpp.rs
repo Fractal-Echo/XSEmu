@@ -77,7 +77,7 @@ pub(super) fn source(cx: &mut Ctx<'_, '_>, src0: Operand, dpp: &Dpp) -> Result<(
     };
     let x = cx.src(src0)?;
     let x = match dpp {
-        Dpp::Row { ctrl: 0x101..=0x12F, .. } => blocks(cx, x, h, from),
+        Dpp::Row { ctrl: 0x101..=0x12F, .. } => blocks(cx, x, h, from, 0),
         _ => super::vector::read_lane(cx, x, from),
     };
     let valid = if fetch_inactive {
@@ -121,23 +121,73 @@ pub(super) fn source(cx: &mut Ctx<'_, '_>, src0: Operand, dpp: &Dpp) -> Result<(
     Ok((x, write))
 }
 
-/// `x` at lane `from` of this lane's row, read as two reads in which each block of 8 lanes reads one block: its own
-/// and the other of its row. A row shift or rotation's sources span both blocks of a row, and WARP's shuffle, on hosts
-/// where it runs a wave in blocks of 8 lanes, reads such a block's sources from one block only (measured in CI: lane 2
-/// of `row_shl:3` read lane 13).
-fn blocks(cx: &mut Ctx<'_, '_>, x: Value, h: Value, from: Value) -> Value {
+/// `x` at lane `from` of the row `row ^ h` names (`row` 0 for this lane's own, 16 for the other of its 32), read as two
+/// reads in which each block of 8 lanes reads one block of that row. A row shift or rotation's sources span both blocks
+/// of a row, and WARP's shuffle, on hosts where it runs a wave in blocks of 8 lanes, reads such a block's sources from
+/// one block only (measured in CI: lane 2 of `row_shl:3` read lane 13).
+fn blocks(cx: &mut Ctx<'_, '_>, x: Value, h: Value, from: Value, row: i64) -> Value {
     let low = and(cx, from, 7);
     let own = and(cx, h, !7);
+    let r = cx.i32(row);
+    let own = cx.b.bin(BinOp::Xor, own, r);
     let own = cx.b.bin(BinOp::Or, own, low);
     let eight = cx.i32(8);
     let other = cx.b.bin(BinOp::Xor, own, eight);
     let a = super::vector::read_lane(cx, x, own);
     let b = super::vector::read_lane(cx, x, other);
-    let apart = cx.b.bin(BinOp::Xor, from, h);
+    let apart = cx.b.bin(BinOp::Xor, from, own);
     let apart = and(cx, apart, 8);
     let zero = cx.i32(0);
     let same = cx.b.cmp(Pred::IEq, apart, zero);
     cx.b.select(same, a, b)
+}
+
+/// `v_permlane16_b32` and `v_permlanex16_b32`: source 0 read from a lane of this lane's row of 16 (`permlane16`) or of
+/// the other row of its 32 (`permlanex16`), lane `k` of the row picking it by the 4-bit selector `k % 8` of source 1
+/// (`k < 8`) or source 2. `op_sel` bit 0 is `fetch_inactive` and bit 1 `bound_ctrl`, as in DPP: without the first, a
+/// source off in EXEC is invalid, which reads 0 with the second and leaves the lane unwritten without it. The ISA
+/// reserves the other `op_sel` bits for these operations (consoles' compilers set bit 3), so they do nothing.
+pub(super) fn permlane(cx: &mut Ctx<'_, '_>, v: &crate::isa::Valu, cross: bool) -> Result<()> {
+    if v.clamp || v.omod != 0 || (v.abs | v.neg) != 0 {
+        return Err(Refusal::Form(cx.op, "modifiers on a lane permutation"));
+    }
+    let [Some(src0 @ Operand::Vgpr(_)), Some(s1), Some(s2)] = v.src else {
+        return Err(Refusal::Form(cx.op, "a lane permutation of a source that isn't a VGPR"));
+    };
+    let (fetch_inactive, bound_ctrl) = (v.opsel & 1 != 0, v.opsel & 2 != 0);
+    let h = cx.lane();
+    let (lo, hi) = (cx.src(s1)?, cx.src(s2)?);
+    let k = and(cx, h, 15);
+    let eight = cx.i32(8);
+    let upper = cx.b.cmp(Pred::IUge, k, eight);
+    let sel = cx.b.select(upper, hi, lo);
+    let at = and(cx, h, 7);
+    let four = cx.i32(4);
+    let shift = cx.b.bin(BinOp::Mul, at, four);
+    let sel = cx.b.bin(BinOp::LShr, sel, shift);
+    let sel = and(cx, sel, 15);
+    let row = if cross { 16 } else { 0 };
+    let base = and(cx, h, !15);
+    let r = cx.i32(row);
+    let base = cx.b.bin(BinOp::Xor, base, r);
+    let from = cx.b.bin(BinOp::Or, base, sel);
+    let x = cx.src(src0)?;
+    let mut x = blocks(cx, x, h, from, row);
+    if !fetch_inactive {
+        let exec = cx.own_mask(EXEC);
+        let bit = cx.b.bin(BinOp::LShr, exec, from);
+        let bit = and(cx, bit, 1);
+        let zero = cx.i32(0);
+        let on = cx.b.cmp(Pred::INe, bit, zero);
+        if bound_ctrl {
+            x = cx.b.select(on, x, zero);
+        } else {
+            let a = cx.active();
+            cx.active = Some(cx.b.bin(BinOp::And, a, on));
+        }
+    }
+    cx.vdst(v.vdst, x);
+    Ok(())
 }
 
 /// Whether this lane's console row of 16 is on in `row_mask`.

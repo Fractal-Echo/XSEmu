@@ -218,9 +218,24 @@ fn kind(name: &str, unit: &str) -> Result<Kind, String> {
         "atomic_umax" => |o, s, _| o.max(s),
         "atomic_swap" => |_, s, _| s,
         "atomic_cmpswap" => |o, s, c| if o == c { s } else { o },
+        "atomic_fmin" => |o, s, _| float_extreme(o, s, false),
+        "atomic_fmax" => |o, s, _| float_extreme(o, s, true),
         _ => return err(missing(name)),
     };
     Ok(Kind::Atomic(f))
+}
+
+/// The fp32 minimum or maximum of memory's `o` and `s`, -0 below +0; a NaN on either side gives the other.
+fn float_extreme(o: u32, s: u32, max: bool) -> u32 {
+    let (a, b) = (f32::from_bits(o), f32::from_bits(s));
+    if b.is_nan() {
+        return o;
+    }
+    if a.is_nan() {
+        return s;
+    }
+    let below = a < b || (a == b && a.is_sign_negative() && !b.is_sign_negative());
+    if below != max { o } else { s }
 }
 
 const VCC: usize = 106;
@@ -1148,7 +1163,8 @@ impl State {
         if matches!(name, "v_nop" | "v_pipeflush" | "v_clrexcp") {
             return Ok(());
         }
-        if v.opsel != 0 || v.clamp || v.omod != 0 {
+        let permlane = matches!(name, "v_permlane16_b32" | "v_permlanex16_b32");
+        if (v.opsel != 0 && !permlane) || v.clamp || v.omod != 0 {
             return err(format!("{name} with a modifier the reference doesn't take"));
         }
         self.dpp = None;
@@ -1164,6 +1180,27 @@ impl State {
             self.dpp = Some(self.dpp_source(dpp, v.src[0].ok_or("DPP without source 0")?)?);
         }
         let src = |i: usize| v.src[i].ok_or_else(|| format!("{name} without source {i}"));
+        if permlane {
+            let (fetch_inactive, bound_ctrl) = (v.opsel & 1 != 0, v.opsel & 2 != 0);
+            let Operand::Vgpr(x) = src(0)? else { return err(format!("{name} of a source that isn't a VGPR")) };
+            let (lo, hi) = (self.sread(src(1)?)?, self.sread(src(2)?)?);
+            let (exec, d) = (self.exec(), usize::from(v.vdst));
+            let mut out = vec![None; self.lanes];
+            for l in (0..self.lanes).filter(|l| (exec >> l) & 1 != 0) {
+                let k = l % 16;
+                let sel = ((if k < 8 { lo } else { hi }) >> (4 * (k % 8))) & 15;
+                let row = if name == "v_permlanex16_b32" { (l / 16) ^ 1 } else { l / 16 };
+                let from = row * 16 + sel as usize;
+                out[l] =
+                    if fetch_inactive || (exec >> from) & 1 != 0 { Some(self.v[from][usize::from(x)]) } else { bound_ctrl.then_some(0) };
+            }
+            for (l, r) in out.into_iter().enumerate() {
+                if let Some(r) = r {
+                    (self.v[l][d], self.vdef[l][d]) = (r, true);
+                }
+            }
+            return Ok(());
+        }
         if matches!(name, "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64") {
             let (exec, d) = (self.exec(), usize::from(v.vdst));
             for l in (0..self.lanes).filter(|l| (exec >> l) & 1 != 0) {
