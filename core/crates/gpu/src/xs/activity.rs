@@ -32,6 +32,8 @@ pub enum Count {
     DrawDropped,
     Dispatch,
     DispatchDropped,
+    /// Draws and dispatches skipped while their pipeline compiles (`gpu.skip_compiling`).
+    SkippedCompiling,
     /// Submits that filled placed textures from title memory: the textures filled, the written pages taken, the
     /// microseconds the submits spent taking those pages, untiling, and in all (logged as milliseconds).
     Filled,
@@ -58,6 +60,7 @@ const NAMES: [&str; COUNTS] = [
     "draws dropped",
     "dispatches",
     "dispatches dropped",
+    "skipped while compiling",
     "textures filled",
     "pages refilled",
     "ms taking written pages",

@@ -60,6 +60,8 @@ pub struct Stats {
     /// pipeline was handed out.
     pub waits: Timed,
     pub late_refused: AtomicU64,
+    /// Draws and dispatches skipped because their pipeline was still compiling (`gpu.skip_compiling`).
+    pub skipped: AtomicU64,
 }
 
 pub static STATS: Stats = Stats {
@@ -70,6 +72,7 @@ pub static STATS: Stats = Stats {
     compiles: Timed::new(),
     waits: Timed::new(),
     late_refused: AtomicU64::new(0),
+    skipped: AtomicU64::new(0),
 };
 
 /// One creation call, timed from `start` until it is dropped; counted as made once `made` is called, else refused.

@@ -450,6 +450,39 @@ mod resources {
         assert!(!flags(&up).Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), "an upload buffer can't");
     }
 
+    /// While a pipeline's background compile runs, its host pipeline is "still compiling", counted as a skip and not
+    /// waited for under `gpu.skip_compiling`; once the compile ends, the host's answer comes back.
+    #[test]
+    fn a_pipeline_still_compiling_is_skipped_not_waited_for() {
+        use crate::xs::com::{ComPtr, E_FAIL};
+        use crate::xs::compile::{COMPILING, Pending};
+        use crate::xs::device::Device;
+        use crate::xs::pipeline::PipelineState;
+        use crate::xs::pipeline_stats::STATS;
+        use std::sync::atomic::Ordering;
+
+        let Some(d) = title_device() else { return };
+        // SAFETY: the title's device is ours.
+        let device = unsafe { ComPtr::<Device>::from_title(d.as_raw()) }.unwrap();
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let host = Pending::make_with(true, move || {
+            gate.lock().unwrap().recv().unwrap();
+            Err((E_FAIL, "refused".to_string()))
+        });
+        let pso = PipelineState::pending_for_tests(device, host);
+        let skipped = STATS.skipped.load(Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        assert_eq!(pso.host().err().map(|e| e.0), Some(COMPILING));
+        assert!(started.elapsed() < Duration::from_secs(5), "not waited for");
+        assert!(STATS.skipped.load(Ordering::Relaxed) > skipped, "counted");
+        go.send(()).unwrap();
+        while pso.host().err().map(|e| e.0) == Some(COMPILING) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pso.host().err().map(|e| e.0), Some(E_FAIL), "the host's answer once compiled");
+    }
+
     /// A depth target the title also asks to write through UAVs, which the host can't make, is made as a depth target
     /// without its UAV, named under `gpu.log_failures`; its barriers to and from `UNORDERED_ACCESS` drop that state.
     #[test]
