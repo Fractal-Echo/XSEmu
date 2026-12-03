@@ -40,12 +40,16 @@ pub struct Timer {
 // SAFETY: D3D12 objects are free-threaded; the timer is used by its queue's submit thread only.
 unsafe impl Send for Timer {}
 
-/// Whether the host times work on copy queues.
+/// Whether the host times work on copy queues: it says so and makes a heap of their timestamps
+/// (vkd3d says so and refuses the heap).
 pub fn copy_queue_timestamps(device: &ID3D12Device) -> bool {
     let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
     // SAFETY: a plain feature query into a struct of its size.
     let ok = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o).cast(), size_of_val(&o) as u32) }.is_ok();
-    ok && o.CopyQueueTimestampQueriesSupported.as_bool()
+    let mut heap: Option<ID3D12QueryHeap> = None;
+    let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP, Count: 1, NodeMask: 0 };
+    // SAFETY: a valid device and description.
+    ok && o.CopyQueueTimestampQueriesSupported.as_bool() && unsafe { device.CreateQueryHeap(&desc, &mut heap) }.is_ok()
 }
 
 impl Timer {
