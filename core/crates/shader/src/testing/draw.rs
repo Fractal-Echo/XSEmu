@@ -72,11 +72,12 @@ pub fn console_cover(attributes: &[[[f32; 4]; 3]]) -> Vec<u32> {
     a.v3("v_cmp_eq_u32", 0, Some(Sgpr(10)), &[Int(1), Vgpr(0)], 0, 0);
     a.v3("v_cmp_eq_u32", 0, Some(Sgpr(12)), &[Int(2), Vgpr(0)], 0, 0);
     for (row, values) in std::iter::once(&VERTICES).chain(attributes).enumerate() {
-        for c in 0..4 {
+        let columns: [[f32; 3]; 4] = std::array::from_fn(|c| values.map(|v| v[c]));
+        for (c, [v0, v1, v2]) in columns.into_iter().enumerate() {
             let d = 8 + 4 * row as u8 + c as u8;
-            a.v("v_mov_b32", d, &[Literal(values[0][c].to_bits())]);
-            for (k, mask) in [(1, Sgpr(10)), (2, Sgpr(12))] {
-                a.v("v_mov_b32", 4, &[Literal(values[k][c].to_bits())]);
+            a.v("v_mov_b32", d, &[Literal(v0.to_bits())]);
+            for (v, mask) in [(v1, Sgpr(10)), (v2, Sgpr(12))] {
+                a.v("v_mov_b32", 4, &[Literal(v.to_bits())]);
                 a.v3("v_cndmask_b32", d, None, &[Vgpr(d), Vgpr(4), mask], 0, 0);
             }
         }

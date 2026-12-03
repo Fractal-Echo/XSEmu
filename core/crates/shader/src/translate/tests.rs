@@ -660,7 +660,7 @@ fn vs(code: Vec<u32>, wave: Wave, outputs: &[(u8, u8)], inputs: usize) -> Native
 #[test]
 fn vertex_programs_translate_to_valid_dxil() {
     use Operand::*;
-    let program = |wave| {
+    let program = || {
         let mut a = crate::testing::Asm::new();
         a.v("v_cvt_f32_u32", 8, &[Vgpr(0)]);
         a.v("v_cvt_f32_u32", 9, &[Vgpr(3)]);
@@ -685,7 +685,7 @@ fn vertex_programs_translate_to_valid_dxil() {
         a.finish()
     };
     for wave in [Wave::W32, Wave::W64] {
-        let native = vs(program(wave), wave, &[(0, 0), (1, 1), (2, 2)], 0);
+        let native = vs(program(), wave, &[(0, 0), (1, 1), (2, 2)], 0);
         for (name, t) in [("own", translate(&native)), ("linked", super::translate_vertex(&native, &[(1, 0), (0, 3)]))] {
             let t = t.unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(t.user_sgprs, 2);
@@ -693,7 +693,7 @@ fn vertex_programs_translate_to_valid_dxil() {
         }
     }
     let refused = |native: &NativeProgram| translate(native).map_or_else(|e| e.to_string(), |_| "translated".into());
-    assert_eq!(refused(&vs(program(Wave::W64), Wave::W64, &[], 1)), "s_nop with vertex inputs from the input layout");
+    assert_eq!(refused(&vs(program(), Wave::W64, &[], 1)), "s_nop with vertex inputs from the input layout");
     let mut a = crate::testing::Asm::new();
     a.inst(Op::Exp, Fields::Exp(crate::isa::Exp { enable: 0x1, target: 13, compr: false, done: true, valid_mask: false, src: [0; 4] }));
     assert_eq!(refused(&vs(a.finish(), Wave::W64, &[], 0)), "exp with a position export past pos0");
