@@ -305,6 +305,7 @@ pub(super) fn draw_with(
 ) {
     match rec(p).draw(start_instance, first_vertex, issue) {
         Ok(()) => super::activity::add(super::activity::Count::Draw, 1),
+        Err((super::compile::COMPILING, _)) => {}
         Err((hr, why)) => {
             super::activity::add(super::activity::Count::DrawDropped, 1);
             failed(hr, site, || format!("p = {p:?}: {why}; the draw is dropped"));
@@ -391,6 +392,7 @@ unsafe extern "system" fn execute_indirect(
         Indirect::Draw | Indirect::DrawIndexed => draw_with(p, SITE, 0, 0, issue),
         Indirect::Dispatch => match rec(p).dispatch(|l, _| issue(l)) {
             Ok(()) => super::activity::add(super::activity::Count::Dispatch, 1),
+            Err((super::compile::COMPILING, _)) => {}
             Err((hr, why)) => {
                 super::activity::add(super::activity::Count::DispatchDropped, 1);
                 failed(hr, SITE, || format!("p = {p:?}: {why}; the dispatch is dropped"));

@@ -1,7 +1,9 @@
 //! Host pipelines compiled off the title's threads (docs/core/ARCHITECTURE.md section 7), under `gpu.async_pipelines`:
 //! a creation call hands the title its pipeline at once while its driver compile runs on the `gpu.compile` pool, and
-//! the first draw or dispatch that binds it waits for it, its wait timed. With the setting off, each compile runs in
-//! its creation call. Plain Rust.
+//! the first draw or dispatch that binds it waits for it, its wait timed. Under `gpu.skip_compiling` (on by default)
+//! nothing waits: a draw or dispatch whose pipeline is still compiling is skipped and counted, so a slow driver compile
+//! never holds the title's submitting thread. With `gpu.async_pipelines` off, each compile runs in its creation call.
+//! Plain Rust.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +15,20 @@ use xsemu_telemetry::thread::{Role, spawn};
 use super::pipeline_stats::STATS;
 
 static ASYNC: AtomicBool = AtomicBool::new(false);
+static SKIP: AtomicBool = AtomicBool::new(true);
+
+/// What a draw or dispatch whose pipeline is still compiling fails with, under [`skips`]: it is skipped, and
+/// counted rather than logged as a failure.
+pub const COMPILING: super::com::Hresult = 0x8000_000a_u32 as i32;
+
+/// Skips draws and dispatches whose pipeline is still compiling from now on, or waits for the compile.
+pub fn set_skip(on: bool) {
+    SKIP.store(on, Ordering::Relaxed);
+}
+
+pub fn skips() -> bool {
+    SKIP.load(Ordering::Relaxed)
+}
 
 /// Compiles on the pool from now on, or in each creation call.
 pub fn set_async(on: bool) {
@@ -75,6 +91,11 @@ impl<T: Send + Sync + 'static> Pending<T> {
         let v = self.0.value.wait();
         STATS.waits.add(started.elapsed());
         v
+    }
+
+    /// The value once it's made, without waiting.
+    pub fn try_get(&self) -> Option<&T> {
+        self.0.value.get()
     }
 
     /// Runs `f` on the value once it's made: now if it is.
@@ -168,5 +189,19 @@ mod tests {
         made.then(move |&v| s.store(v + 1, Ordering::SeqCst));
         assert_eq!(seen.load(Ordering::SeqCst), 43, "run at once once made");
         assert_eq!(*Pending::ready(7).get(), 7);
+    }
+
+    #[test]
+    fn try_get_never_waits() {
+        let (go, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let made = Pending::make_with(true, move || {
+            gate.lock().unwrap().recv().unwrap();
+            5
+        });
+        assert_eq!(made.try_get(), None, "still being made");
+        go.send(()).unwrap();
+        assert_eq!(*made.get(), 5);
+        assert_eq!(made.try_get(), Some(&5));
     }
 }

@@ -124,9 +124,19 @@ impl PipelineState {
 }
 
 impl PipelineState {
-    /// The host pipeline, waiting for its compile while it runs; `Err` when the host refused it.
+    /// The host pipeline; `Err` when the host refused it. While its compile runs, `Err` with [`compile::COMPILING`],
+    /// counted, under [`compile::skips`], else it waits for the compile.
     pub fn host(&self) -> Result<&ID3D12PipelineState, Refusal> {
-        self.host.get().as_ref().map_err(|(hr, why)| (*hr, format!("the pipeline's compile failed: {why}")))
+        let host = if compile::skips() {
+            self.host.try_get().ok_or_else(|| {
+                STATS.skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                super::activity::add(super::activity::Count::SkippedCompiling, 1);
+                (compile::COMPILING, "its pipeline is still compiling".to_string())
+            })?
+        } else {
+            self.host.get()
+        };
+        host.as_ref().map_err(|(hr, why)| (*hr, format!("the pipeline's compile failed: {why}")))
     }
 }
 
@@ -1007,6 +1017,7 @@ fn dispatch_with(p: List, site: &'static str, groups: impl FnOnce([u32; 3]) -> [
     // SAFETY: the table only reaches these functions through our graphics lists.
     match unsafe { (*p).inner.rec.dispatch(issue) } {
         Ok(()) => super::activity::add(super::activity::Count::Dispatch, 1),
+        Err((compile::COMPILING, _)) => {}
         Err((hr, why)) => {
             super::activity::add(super::activity::Count::DispatchDropped, 1);
             failed(hr, site, || format!("p = {p:?}: {why}; the dispatch is dropped"));
