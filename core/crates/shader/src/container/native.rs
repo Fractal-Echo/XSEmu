@@ -654,8 +654,8 @@ fn ms_io(data: &[u8]) -> Result<StageIo> {
     }))
 }
 
-/// The compute program of an `ACCC` part, which a container carries in place of a program when another compiler made the
-/// native code. Layout as observed (offsets from "FSPX"):
+/// The compute program of an `ACCC` part, the ACO backend's code, beside the original backend's program or in place of
+/// it. Layout as observed (offsets from "FSPX"):
 ///
 /// ```text
 /// +0x00 "FSPX", u32 version (1), u32 entry count, u32 size; 16-byte entries from +0x10: u32 kind, u32 offset, u32 size, u32 0
@@ -1064,7 +1064,34 @@ mod tests {
     }
 
     #[test]
-    fn foreign_compute_programs_read() {
+    fn aco_code_beside_the_original_backends_is_its_own_form_and_comes_second() {
+        use crate::container::{Dxbc, Form, Shader, build::dxbc};
+        let mut hash = [0u8; 32];
+        hash[0] = 0x43;
+        let accc = fspx_part(2, &[hash]);
+        let case = crate::testing::cases().into_iter().next().unwrap();
+        let original = crate::testing::container(&case.native());
+        let parts: Vec<([u8; 4], Vec<u8>)> = Dxbc::parse(&original).unwrap().parts.iter().map(|p| (p.tag.0, p.data.to_vec())).collect();
+        let with = |extra: &[(&[u8; 4], &[u8])]| {
+            let mut all: Vec<(&[u8; 4], &[u8])> = parts.iter().map(|(t, d)| (t, d.as_slice())).collect();
+            all.extend_from_slice(extra);
+            dxbc(&all)
+        };
+        let form = |bytes: &[u8]| Shader::parse(bytes).unwrap().form();
+        assert_eq!(form(&original), Form::Native);
+        let both = with(&[(b"ACCC", &accc)]);
+        let shader = Shader::parse(&both).unwrap();
+        assert_eq!(shader.form(), Form::NativeAndAco);
+        assert_eq!(shader.native.len(), 2);
+        assert_eq!(shader.native[0].code, case.native().code, "the original backend's program first");
+        assert_eq!(form(&with(&[(b"ACGS", &[0; 16])])), Form::NativeAndAco);
+        assert_eq!(form(&dxbc(&[(b"ACCC", &accc)])), Form::Aco);
+        assert_eq!(form(&dxbc(&[(b"ACGS", &[0; 16])])), Form::Aco);
+        assert!(Shader::parse(&dxbc(&[(b"ACGS", &[0; 16])])).unwrap().native.is_empty(), "ACGS isn't read");
+    }
+
+    #[test]
+    fn aco_compute_programs_read() {
         let mut uav = [0u8; 32];
         uav[0] = 0x41;
         uav[4] = 3;
@@ -1096,7 +1123,7 @@ mod tests {
     /// A root-constants parameter's SGPRs run to the next parameter's user data or the last user SGPR, whatever its
     /// record's descriptor dwords say.
     #[test]
-    fn foreign_root_constants_take_the_user_sgprs_up_to_the_next_parameter() {
+    fn aco_root_constants_take_the_user_sgprs_up_to_the_next_parameter() {
         let record = |root: u8, dwords: u8, user_data: u8, slot: u8| {
             let mut r = [0u8; 32];
             r[0] = 0x41;
