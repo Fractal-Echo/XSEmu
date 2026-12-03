@@ -29,6 +29,7 @@ use super::failures::{failed, failed_each};
 use super::graphics::{self, Expanded, Graphics, Stage};
 use super::list::GraphicsList;
 use super::pipeline_stats::{self, STATS};
+use super::rootsig::TableSpan;
 use super::serialized;
 use super::signature::RootSignature;
 use windows::core::Interface;
@@ -62,8 +63,8 @@ pub struct PipelineState {
     pub programs: Arc<Programs>,
     /// The console's primitives its draws expand through its geometry shader.
     pub expanded: Expanded,
-    /// The title's root signature, kept as the pipeline's identity; `None` when it gave none.
-    _root_signature: Option<ComPtr<RootSignature>>,
+    /// The title's root signature, kept as the pipeline's identity and for its tables' spans; `None` when it gave none.
+    root_signature: Option<ComPtr<RootSignature>>,
     /// What a graphics pipeline was built from, for the pipelines derived from it; `None` for compute.
     source: Option<Arc<Source>>,
     device: ComPtr<Device>,
@@ -104,7 +105,7 @@ impl PipelineState {
             host,
             programs: Arc::new(Programs::Graphics(Vec::new())),
             expanded: Expanded::None,
-            _root_signature: None,
+            root_signature: None,
             source: None,
             device,
         }
@@ -129,7 +130,7 @@ impl PipelineState {
             host: Pending::ready(Ok(host)),
             programs: Arc::new(Programs::Graphics(stages)),
             expanded: Expanded::None,
-            _root_signature: None,
+            root_signature: None,
             source: None,
             device,
         }
@@ -137,6 +138,11 @@ impl PipelineState {
 }
 
 impl PipelineState {
+    /// What each of its root signature's parameters spans as a descriptor table; nothing without one.
+    pub fn table_spans(&self) -> &[Option<TableSpan>] {
+        self.root_signature.as_ref().map_or(&[], |r| &r.inner.tables)
+    }
+
     /// The host pipeline; `Err` when the host refused it. While its compile runs, `Err` with [`compile::COMPILING`],
     /// counted, under [`compile::skips`], else it waits for the compile.
     pub fn host(&self) -> Result<&ID3D12PipelineState, Refusal> {
@@ -375,7 +381,7 @@ unsafe fn make_compute(
         host,
         programs: Arc::new(programs),
         expanded: Expanded::None,
-        _root_signature: root_signature,
+        root_signature,
         source: None,
         device,
     };
@@ -513,7 +519,7 @@ unsafe fn make_graphics(
         host,
         programs: Arc::new(Programs::Graphics(stages)),
         expanded: g.expanded(),
-        _root_signature: root_signature,
+        root_signature,
         source: Some(source),
         device,
     };
@@ -620,7 +626,7 @@ unsafe fn derive_graphics(
         host,
         programs: base.inner.programs.clone(),
         expanded: base.inner.expanded,
-        _root_signature: base.inner._root_signature.clone(),
+        root_signature: base.inner.root_signature.clone(),
         source: Some(source),
         device,
     };

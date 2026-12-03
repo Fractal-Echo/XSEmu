@@ -31,6 +31,7 @@ use super::pipeline::{
     BINDINGS_PARAM, GRAPHICS_BINDINGS_PARAM, PipelineState, Programs, USER_DATA_PARAM, graphics_root, host_root, user_data_param,
 };
 use super::resource::Chunk;
+use super::rootsig::TableSpan;
 use xsemu_shader::binding::{Bindings, CODE_ADDRESS_DWORD, MAX_USER_SGPRS, UNRESOLVED};
 use xsemu_shader::container::native::{HwStage, RootParam};
 use xsemu_telemetry::Owner;
@@ -325,12 +326,23 @@ impl Recorder {
     /// What one translated program of `stage` gets bound now, from the compute or the graphics
     /// root arguments: `b0`'s user SGPRs and `b1`. `Err` with the user-data dword the program's
     /// layout needs past the stage's registers (the console spills those; the Core doesn't yet).
-    pub fn bind(&self, compute: bool, layout: &[RootParam], stage: HwStage) -> Result<([u32; MAX_USER_SGPRS as usize], Bindings), u32> {
+    pub fn bind(
+        &self,
+        compute: bool,
+        layout: &[RootParam],
+        stage: HwStage,
+        heap_slots: &[u32],
+        spans: &[Option<TableSpan>],
+    ) -> Result<([u32; MAX_USER_SGPRS as usize], Bindings), u32> {
         let r = self.lock();
         let args = if compute { &r.roots.compute } else { &r.roots.graphics };
         let user = binder::user_data(layout, stage, args, &r.roots)?;
         let b = &self.device.inner.bindless;
-        Ok((user, binder::bindings(args, &r.roots, layout, &b.bindings(), |a| b.resolve(a), |a| b.resolve_sampler(a))))
+        let mut bindings = binder::bindings(args, &r.roots, layout, &b.bindings(), |a| b.resolve(a), |a| b.resolve_sampler(a));
+        if let Some(allocator) = &r.allocator {
+            binder::bind_loose_tables(&mut bindings, args, heap_slots, spans, |start, span| allocator.inner.loose_table(start, span));
+        }
+        Ok((user, bindings))
     }
 
     /// `SetPipelineState` on a list that's recording.
@@ -360,7 +372,7 @@ impl Recorder {
             return Err((E_INVALIDARG, "the pipeline set is a graphics pipeline".into()));
         };
         let host = pso.host()?;
-        let (user, bindings) = self.bind(true, &program.layout, HwStage::Cs).map_err(|dword| {
+        let (user, bindings) = self.bind(true, &program.layout, HwStage::Cs, &program.heap_slots, pso.table_spans()).map_err(|dword| {
             (E_NOTIMPL, format!("the program's root layout reaches user-data dword {dword}, past the compute stage's registers"))
         })?;
         if let Some(k) = binder::unresolved_image_slot(&bindings, &program.heap_slots) {
@@ -415,7 +427,9 @@ impl Recorder {
         let mut b0s = Vec::with_capacity(stages.len());
         let mut shared: Option<Bindings> = None;
         for (stage, program) in stages {
-            let (user, bindings) = self.bind(false, &program.layout, hardware(*stage)).map_err(|dword| {
+            let (user, bindings) = self
+                .bind(false, &program.layout, hardware(*stage), &program.heap_slots, pipeline.inner.table_spans())
+                .map_err(|dword| {
                 let name = stage.name();
                 (E_NOTIMPL, format!("the {name} program's root layout reaches user-data dword {dword}, past its stage's registers"))
             })?;
