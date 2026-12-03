@@ -1728,3 +1728,102 @@ fn descriptor_tracing_timings() {
         }
     }
 }
+
+/// A wave64 mesh program of 128 threads as the console's compiler makes them: each thread its index from the wave's
+/// index in s3 and its lane, the group from v5's first lane; thread 0 alone sending GS_ALLOC_REQ for `vertices` and
+/// `primitives`; after a barrier, each thread below the primitive count a triangle of its vertex and the next two, and
+/// each below the vertex count its position and one parameter (and, with `clip`, four clip distances in pos1).
+fn mesh_program(vertices: u16, primitives: u16, clip: bool) -> Vec<u32> {
+    use Operand::*;
+    let v = Vgpr;
+    let mut a = crate::testing::Asm::new();
+    a.v("v_mbcnt_lo_u32_b32", 0, &[Int(-1), Int(0)]);
+    a.v("v_mbcnt_hi_u32_b32", 0, &[Int(-1), v(0)]);
+    a.sop2("s_bfe_u32", Sgpr(3), Sgpr(3), Literal(24 | 4 << 16));
+    a.v3("v_lshl_add_u32", 0, None, &[Sgpr(3), Int(6), v(0)], 0, 0);
+    a.v("v_readfirstlane_b32", 2, &[v(5)]);
+    a.sop2("s_lshr_b32", Sgpr(12), Sgpr(2), Int(7));
+    a.sopk("s_movk_i32", Sgpr(38), vertices);
+    a.sopk("s_movk_i32", Sgpr(40), primitives);
+    a.sop1("s_mov_b64", Sgpr(0), ExecLo);
+    a.v("v_cmpx_eq_u32", 0, &[Int(0), v(0)]);
+    let skip = a.label();
+    a.branch("s_cbranch_execz", skip);
+    a.sop2("s_lshl_b32", Sgpr(7), Sgpr(40), Int(12));
+    a.sop2("s_or_b32", M0, Sgpr(7), Sgpr(38));
+    a.inst(Op::SSendmsg, Fields::Sopp { simm16: 9 });
+    a.place(skip);
+    a.sop1("s_mov_b64", ExecLo, Sgpr(0));
+    a.barrier();
+    a.v("v_add_nc_u32", 1, &[Int(1), v(0)]);
+    a.v("v_add_nc_u32", 2, &[Int(2), v(0)]);
+    a.v3("v_lshl_or_b32", 3, None, &[v(1), Int(10), v(0)], 0, 0);
+    a.v3("v_lshl_or_b32", 3, None, &[v(2), Int(20), v(3)], 0, 0);
+    a.v("v_cmpx_gt_u32", 0, &[Sgpr(40), v(0)]);
+    let e = |target, enable, src| Fields::Exp(crate::isa::Exp { enable, target, compr: false, done: true, valid_mask: false, src });
+    a.inst(Op::Exp, e(20, 0x1, [3, 0, 0, 0]));
+    a.sop1("s_mov_b64", ExecLo, Sgpr(0));
+    a.v("v_cmpx_gt_u32", 0, &[Sgpr(40), v(0)]);
+    a.v("v_cvt_f32_u32", 4, &[v(0)]);
+    a.v("v_cvt_f32_u32", 5, &[Sgpr(12)]);
+    a.v("v_mov_b32", 6, &[Int(0)]);
+    a.v("v_mov_b32", 7, &[Float(crate::isa::InlineFloat::One)]);
+    a.inst(Op::Exp, e(12, 0xF, [4, 5, 6, 7]));
+    if clip {
+        a.inst(Op::Exp, e(13, 0xF, [4, 5, 6, 7]));
+    }
+    a.inst(Op::Exp, e(32, 0xF, [7, 6, 5, 4]));
+    a.inst(Op::SEndpgm, Fields::Sopp { simm16: 0 });
+    a.finish()
+}
+
+fn ms(code: Vec<u32>, clip: bool, topology: u8) -> NativeProgram {
+    use crate::container::native::{MeshIo, Usage, VsOutput};
+    let param = VsOutput { usage: Usage::Generic, row: 1, param: 0, per_primitive: false, fp16: false, pack2: false };
+    NativeProgram {
+        stage: HwStage::Ms,
+        wave: Wave::W64,
+        vgprs: 256,
+        sgprs: 106,
+        lds_bytes: 0,
+        layout: Vec::new(),
+        used: Vec::new(),
+        io: StageIo::Ms(MeshIo {
+            outputs: vec![param],
+            clip_cntl: if clip { 0xF | 1 << 22 } else { 0 },
+            threads: 128,
+            max_vertices: 128,
+            max_primitives: 128,
+            topology,
+        }),
+        code,
+    }
+}
+
+/// A mesh program with a path to its end past no barrier and one past one: a wave that took the first would meet the
+/// end's group barrier at another wave's.
+#[test]
+fn mesh_programs_whose_waves_meet_different_barriers_are_refused() {
+    let mut a = crate::testing::Asm::new();
+    let end = a.label();
+    a.branch("s_cbranch_scc1", end);
+    a.barrier();
+    a.place(end);
+    a.inst(Op::SEndpgm, Fields::Sopp { simm16: 0 });
+    let p = ms(a.finish(), false, 2);
+    let why = "a mesh program whose paths to an end meet different numbers of barriers";
+    assert_eq!(translate(&p).unwrap_err(), Refusal::Form(Op::SBarrier, why));
+}
+
+/// Mesh programs, triangles and lines, with and without clip distances, in both 64-lane layouts.
+#[test]
+fn mesh_programs_translate_to_valid_dxil() {
+    for (clip, topology) in [(false, 2), (true, 2), (false, 1)] {
+        let p = ms(mesh_program(100, 98, clip), clip, topology);
+        let name = format!("mesh-{clip}-{topology}");
+        let t = translate(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
+        check(&name, &t);
+        let t = translate_dumping_in_pairs(&p, &[]).unwrap_or_else(|e| panic!("{name} in pairs: {e}"));
+        check(&format!("{name}-pairs"), &t);
+    }
+}
