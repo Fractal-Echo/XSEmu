@@ -635,14 +635,13 @@ fn samples_translate_to_valid_dxil() {
 }
 
 /// Samples whose T# a store may reach through another descriptor, filtered through the write view where it does: each
-/// address mode, point and bilinear, a constant border colour, of each dimension.
+/// address mode, point, bilinear and the two apart (magnifying and minifying), a constant border colour, of each dimension.
 #[test]
 fn samples_beside_stores_filter_the_write_view_in_valid_dxil() {
     for dim in [0, 1, 2, 4, 5] {
-        for linear in [false, true] {
+        for (filtering, filter) in [("point", 0), ("bilinear", 1 << 20 | 1 << 22), ("point-bilinear", 1 << 22)] {
             let mut a = crate::testing::Asm::new();
             image_descriptors(&mut a);
-            let filter = if linear { 1 << 20 | 1 << 22 } else { 0 };
             for mode in 0..8u32 {
                 let words = [mode | mode << 3 | mode << 6, 0xFFF << 12, filter, (mode % 3) << 30];
                 for (k, &x) in words.iter().enumerate() {
@@ -653,7 +652,7 @@ fn samples_beside_stores_filter_the_write_view_in_valid_dxil() {
             for mode in 0..8u8 {
                 a.image("image_sample_lz", 8 + 4 * mode, 0, 16, 48 + 4 * mode, 0xF, dim);
             }
-            let name = format!("samples-beside-stores-{dim}-{}", if linear { "bilinear" } else { "point" });
+            let name = format!("samples-beside-stores-{dim}-{filtering}");
             let t = translate(&with_images(a.finish())).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!((t.samplers.len(), t.samples), (8, 8), "{name}");
             assert!(t.uav_loads, "{name}");
@@ -696,6 +695,7 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
         ("image_sample_l", [0, 0xFFF << 12, 0, 0], "a sample at an explicit LOD"),
         ("image_sample_lz", [1 << 9, 0xFFF << 12, 0, 0], "an anisotropic sample"),
         ("image_sample_lz", [0, 0xFFF << 12, 2 << 20, 0], "an anisotropic sample"),
+        ("image_sample_lz", [0, 0xFFF << 12, 2 << 22, 0], "an anisotropic sample"),
         ("image_sample_lz", [1 << 29, 0xFFF << 12, 0, 0], "a min or max filtered sample"),
         ("image_sample_lz", [0, 0xFFF << 12 | 0x100, 0, 0], "a sample past level 0"),
         ("image_sample_lz", [0, 0xFFF << 12, 0x80, 0], "a sample past level 0"),
