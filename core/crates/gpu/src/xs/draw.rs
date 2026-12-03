@@ -81,15 +81,40 @@ impl DrawState {
             l.OMSetStencilRef(self.stencil_ref);
             l.IASetIndexBuffer(self.index.as_ref().map(|v| v as *const _));
         }
-        if let Some([min, max]) = self.depth_bounds
-            && let Ok(l) = l.cast::<ID3D12GraphicsCommandList1>()
-        {
-            // SAFETY: as above.
-            unsafe { l.OMSetDepthBounds(min, max) };
+        if let Some([min, max]) = self.depth_bounds {
+            match l.cast::<ID3D12GraphicsCommandList1>() {
+                Ok(l) if depth_bounds_tested(&l) => {
+                    // SAFETY: as above.
+                    unsafe { l.OMSetDepthBounds(min, max) };
+                }
+                _ => {
+                    failed(E_NOTIMPL, "ID3D12GraphicsCommandList::OMSetDepthBoundsX", || {
+                        format!("[{min}, {max}]: the host has no depth-bounds test, so its draws test none")
+                    });
+                }
+            }
         }
         self.applied = true;
         self.applied_expansion = expanded;
     }
+}
+
+/// Whether the host device has the depth-bounds test (`D3D12_OPTIONS2`), asked once: the process has one host device.
+fn depth_bounds_tested(l: &ID3D12GraphicsCommandList1) -> bool {
+    static TESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TESTED.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a recording host list's device, and a feature query into a struct of its size.
+        let asked = unsafe {
+            l.GetDevice(&mut device).is_ok()
+                && device.is_some_and(|d| {
+                    let out = (&raw mut options).cast();
+                    d.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, out, size_of_val(&options) as u32).is_ok()
+                })
+        };
+        asked && options.DepthBoundsTestSupported.as_bool()
+    })
 }
 
 fn rec<'a>(p: *mut Com<GraphicsList>) -> &'a Recorder {
