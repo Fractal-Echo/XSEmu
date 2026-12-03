@@ -253,6 +253,8 @@ impl Physical {
     fn retire(&mut self, first: u64) {
         if self.pools.get(&first).is_some_and(|p| p.mapped == 0 && p.free_pages() == p.pages) {
             let pool = self.pools.remove(&first).expect("present");
+            let gone: Vec<u64> = self.dirty.range(first..first + pool.pages).copied().collect();
+            gone.iter().for_each(|page| _ = self.dirty.remove(page));
             // SAFETY: the section's handle, closed once, with no view of it left.
             let _ = unsafe { CloseHandle(HANDLE(pool.section as *mut c_void)) };
         }
