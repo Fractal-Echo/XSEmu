@@ -1495,6 +1495,14 @@ void TestControllers::launchRefusalForTheMissingRuntimeReadsOnce()
 
 void TestControllers::nvidiaRunnerPrecachesRecordedPipelines()
 {
+    const QByteArray oldBuild = qgetenv("XSEMU_WINDOWS_BUILD");
+    const auto restore = qScopeGuard([&] {
+        if (oldBuild.isEmpty())
+            qunsetenv("XSEMU_WINDOWS_BUILD");
+        else
+            qputenv("XSEMU_WINDOWS_BUILD", oldBuild);
+    });
+    qputenv("XSEMU_WINDOWS_BUILD", "22000");
     const QString id = QStringLiteral("victory-nvidia");
     installFakeRunner(id);
     const RunnerSpec* spec = Runners::find(id);

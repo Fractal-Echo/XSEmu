@@ -91,9 +91,50 @@ void RunnerManager::setSettings(AppSettings* settings)
     const QVariantMap custom = settings->customRunners();
     for (auto it = custom.cbegin(); it != custom.cend(); ++it) {
         const QVariantMap source = it.value().toMap();
-        auto runner = CustomRunner::victory(it.key(), QJsonObject::fromVariantMap(source));
+        std::optional<RunnerSpec> runner;
+        if (it.key().startsWith(QLatin1String("local:")))
+            runner = CustomRunner::victoryLocal(source.value(QStringLiteral("name")).toString(),
+                                                source.value(QStringLiteral("localDir")).toString(),
+                                                QJsonObject::fromVariantMap(source));
+        else
+            runner = CustomRunner::victory(it.key(), QJsonObject::fromVariantMap(source));
         if (!runner)
             continue;
+        // The install record holds the contract the program on disk was built with; prefer it over
+        // import-time values so a restart never reattaches stale flags. A present "play" field marks
+        // a complete installed contract (its "precache" may be absent, meaning the source defines none).
+        // Remote imports made before contracts were recorded can still recover theirs from the pinned
+        // checkout, which keeps the launch and warm-up commands in step with the installed executable.
+        QJsonObject merged = QJsonObject::fromVariantMap(source);
+        bool hasContract = false;
+        const QJsonObject rec = installRecord(runner->id);
+        if (rec.contains(QStringLiteral("play"))) {
+            merged.insert(QStringLiteral("play"), rec.value(QStringLiteral("play")));
+            if (rec.contains(QStringLiteral("precache")))
+                merged.insert(QStringLiteral("precache"), rec.value(QStringLiteral("precache")));
+            else
+                merged.remove(QStringLiteral("precache"));
+            hasContract = true;
+        } else if (!runner->isLocal()) {
+            if (const auto contract = CustomRunner::readLocalContract(runner->checkoutDir())) {
+                merged.insert(QStringLiteral("play"), contract->play);
+                if (!contract->precache.isEmpty())
+                    merged.insert(QStringLiteral("precache"), contract->precache);
+                else
+                    merged.remove(QStringLiteral("precache"));
+                hasContract = true;
+            }
+        }
+        if (hasContract) {
+            if (runner->isLocal()) {
+                if (const auto refreshed = CustomRunner::victoryLocal(source.value(QStringLiteral("name")).toString(),
+                                                                       source.value(QStringLiteral("localDir")).toString(), merged))
+                    runner = refreshed;
+            } else {
+                if (const auto refreshed = CustomRunner::victory(it.key(), merged))
+                    runner = refreshed;
+            }
+        }
         m_custom.insert_or_assign(runner->id, *runner);
         if (source.value(QStringLiteral("installed")).toBool())
             m_installedCustom.insert(runner->id);
@@ -129,6 +170,108 @@ QList<const RunnerSpec*> RunnerManager::specs() const
     return out;
 }
 
+RunnerManager::StagedCustom RunnerManager::stageCustomReplacement(const QString& id, const QString& key)
+{
+    StagedCustom staged;
+    staged.id = id;
+    staged.key = key;
+    if (const auto it = m_custom.find(id); it != m_custom.end())
+        staged.previousSpec = it->second;
+    if (m_settings) {
+        const QVariantMap all = m_settings->customRunners();
+        for (auto it = all.begin(); it != all.end(); ++it) {
+            if (it.key().compare(key, Qt::CaseInsensitive) != 0)
+                continue;
+            staged.key = it.key();
+            staged.previousSettings = it.value().toMap();
+            staged.hadSettings = true;
+            break;
+        }
+    }
+    return staged;
+}
+
+void RunnerManager::restoreCustomReplacement(const StagedCustom& staged)
+{
+    if (staged.previousSpec)
+        m_custom.insert_or_assign(staged.id, *staged.previousSpec);
+    else {
+        m_custom.erase(staged.id);
+        m_installedCustom.remove(staged.id);
+    }
+    if (m_settings) {
+        if (staged.hadSettings)
+            m_settings->setCustomRunner(staged.key, staged.previousSettings);
+        else
+            m_settings->unsetCustomRunner(staged.key);
+    }
+    emit catalogChanged(staged.id);
+}
+
+void RunnerManager::watchCustomReplacement(const StagedCustom& staged)
+{
+    disconnect(m_customWatch);
+    m_customWatch = connect(this, &RunnerManager::installFinished, this,
+                            [this, staged](const QString& doneId, bool ok, const QString&) {
+                                if (doneId != staged.id)
+                                    return;
+                                disconnect(m_customWatch);
+                                if (!ok)
+                                    restoreCustomReplacement(staged);
+                            });
+}
+
+std::optional<RunnerManager::StagedCustom> RunnerManager::refreshLocalContract(const QString& id)
+{
+    const RunnerSpec* spec = this->spec(id);
+    if (!spec || !spec->isLocal() || !m_settings)
+        return std::nullopt;
+    const QVariantMap all = m_settings->customRunners();
+    QVariantMap entry;
+    QString storedKey = spec->settingsKey();
+    for (auto it = all.begin(); it != all.end(); ++it) {
+        if (it.key().compare(storedKey, Qt::CaseInsensitive) != 0)
+            continue;
+        storedKey = it.key();
+        entry = it.value().toMap();
+        break;
+    }
+    if (entry.isEmpty())
+        return std::nullopt;
+    const QJsonObject resolved =
+        CustomRunner::resolveLocalSource(spec->localSource, QJsonObject::fromVariantMap(entry));
+    const auto refreshed = CustomRunner::victoryLocal(entry.value(QStringLiteral("name")).toString(),
+                                                      spec->localSource, resolved);
+    if (!refreshed)
+        return std::nullopt; // unreadable now: the install's own source check reports it
+    // Skip only when both agree with the folder: the entry may match while the active spec
+    // still carries an older contract, and the build would then use the stale one. The tables
+    // check is part of the comparison, so a user-placed tables file is never refetched away.
+    const bool entryMatches = resolved.value(QStringLiteral("play")).toVariant() == entry.value(QStringLiteral("play"))
+        && resolved.value(QStringLiteral("precache")).toVariant() == entry.value(QStringLiteral("precache"))
+        && resolved.value(QStringLiteral("needsTables")).toVariant() == entry.value(QStringLiteral("needsTables"));
+    const bool specMatches = refreshed->launchArgs == spec->launchArgs
+        && refreshed->precacheMethod == spec->precacheMethod
+        && refreshed->buildSteps == spec->buildSteps
+        && refreshed->artifacts == spec->artifacts
+        && refreshed->executable == spec->executable
+        && refreshed->runtimeFetchArgs == spec->runtimeFetchArgs
+        && refreshed->runtimeFetchFromNuget == spec->runtimeFetchFromNuget;
+    if (entryMatches && specMatches)
+        return std::nullopt;
+    const StagedCustom staged = stageCustomReplacement(id, storedKey);
+    entry.insert(QStringLiteral("play"), resolved.value(QStringLiteral("play")).toVariant());
+    if (resolved.contains(QStringLiteral("precache")))
+        entry.insert(QStringLiteral("precache"), resolved.value(QStringLiteral("precache")).toVariant());
+    else
+        entry.remove(QStringLiteral("precache"));
+    entry.insert(QStringLiteral("needsTables"), resolved.value(QStringLiteral("needsTables")).toVariant());
+    m_custom.insert_or_assign(id, *refreshed);
+    m_settings->setCustomRunner(storedKey, entry);
+    emit catalogChanged(id);
+    return staged;
+}
+
 QString RunnerManager::defaultRunner(const AppSettings& settings) const
 {
     const QString stored = settings.defaultRunner();
@@ -162,10 +305,72 @@ bool RunnerManager::buildCustom(const QString& repo, const QJsonObject& source, 
         return false;
     }
     const QString id = runner->id;
+    const StagedCustom staged = stageCustomReplacement(id, runner->settingsKey());
     m_custom.insert_or_assign(id, *runner);
-    m_settings->setCustomRunner(repo.toLower(), source.toVariantMap());
+    m_settings->setCustomRunner(runner->settingsKey(), source.toVariantMap());
     emit catalogChanged(id);
-    return install(id, error);
+    watchCustomReplacement(staged);
+    if (!install(id, error)) {
+        disconnect(m_customWatch);
+        restoreCustomReplacement(staged);
+        return false;
+    }
+    return true;
+}
+
+bool RunnerManager::setCustomSummary(const QString& id, const QString& summary, QString* error)
+{
+    auto refuse = [this, id, error](const QString& why) {
+        if (error)
+            *error = why;
+        return false;
+    };
+    const auto found = m_custom.find(id);
+    if (found == m_custom.end() || !found->second.isLocal())
+        return refuse(QStringLiteral("Only a runner added from a local folder has an editable description."));
+    if (!m_settings)
+        return refuse(QStringLiteral("Changing the description needs the launcher settings."));
+    if (const QString busy = busyReason(id); !busy.isEmpty())
+        return refuse(busy);
+    const QString text = summary.trimmed().left(CustomRunner::kLocalSummaryMaxLength);
+    found->second.summary = text.isEmpty() ? CustomRunner::defaultLocalSummary() : text;
+    // An empty description removes the stored one, so the stock line comes back.
+    if (!m_settings->setCustomRunnerValue(found->second.settingsKey(), QStringLiteral("summary"), text))
+        return refuse(QStringLiteral("That runner is not in the launcher settings any more."));
+    emit catalogChanged(id);
+    return true;
+}
+
+bool RunnerManager::buildCustomLocal(const QString& name, const QString& dir, const QJsonObject& source, QString* error)
+{
+    // The folder as it is now decides the contract, not the import-time values: it may have
+    // changed between the dialog's check and this build.
+    const QJsonObject resolved = CustomRunner::resolveLocalSource(dir, source);
+    const auto runner = CustomRunner::victoryLocal(name, dir, resolved);
+    if (!m_settings || !runner || !runner->isPinned()) {
+        *error = QStringLiteral("A compatible local VIctory folder and Windows are required.");
+        return false;
+    }
+    if (m_task || m_move || m_removing.contains(runner->id) || (m_inUse && !m_inUse(runner->id).isEmpty())) {
+        *error = QStringLiteral("Stop the active runner operation before starting this build.");
+        return false;
+    }
+    const QString id = runner->id;
+    const QString key = runner->settingsKey();
+    const StagedCustom staged = stageCustomReplacement(id, key);
+    m_custom.insert_or_assign(id, *runner);
+    QVariantMap stored = resolved.toVariantMap();
+    stored.insert(QStringLiteral("localDir"), dir);
+    stored.insert(QStringLiteral("name"), name);
+    m_settings->setCustomRunner(key, stored);
+    emit catalogChanged(id);
+    watchCustomReplacement(staged);
+    if (!install(id, error)) {
+        disconnect(m_customWatch);
+        restoreCustomReplacement(staged);
+        return false;
+    }
+    return true;
 }
 
 void RunnerManager::applyLocations()
@@ -570,6 +775,50 @@ bool RunnerManager::rollback(const QString& id, QString* error)
         return refuse(QStringLiteral("%1 has no copy from before its last install to go back to.").arg(spec->name));
     if (!QFileInfo::exists(QDir(old).filePath(previousExe)))
         return refuse(QStringLiteral("The kept copy of %1 is incomplete; install the version you want instead.").arg(spec->name));
+    // The record keeps the installed copy's CLI contract and the kept copy's, so a rollback
+    // swaps them with the folders: without it the restored program would run with the wrong flags.
+    // Either side may be absent (legacy metadata): an absent side is never filled in from the
+    // other, so an explicit "no precache command" ("precache" present but empty) stays distinct
+    // from an unknown contract.
+    const bool hasContract = rec.contains(QStringLiteral("play")) || rec.contains(QStringLiteral("precache"))
+        || rec.contains(QStringLiteral("previousPlay")) || rec.contains(QStringLiteral("previousPrecache"));
+    // The spec the restored copy runs with: rebuilt before anything moves, so a failure here
+    // refuses while both copies are still where they were.
+    std::optional<RunnerSpec> restoredSpec;
+    QString storedKey;
+    QVariantMap restoredEntry;
+    if (spec->custom && m_settings && hasContract) {
+        const QVariantMap all = m_settings->customRunners();
+        for (auto it = all.begin(); it != all.end(); ++it) {
+            if (it.key().compare(spec->settingsKey(), Qt::CaseInsensitive) != 0)
+                continue;
+            storedKey = it.key();
+            restoredEntry = it.value().toMap();
+            break;
+        }
+        if (!storedKey.isEmpty()) {
+            // The kept copy's contract where known; keys it lacks are removed rather than
+            // substituted, so the rebuilt spec never runs commands the restored copy may
+            // not have.
+            QJsonObject updated = QJsonObject::fromVariantMap(restoredEntry);
+            if (rec.contains(QStringLiteral("previousPlay")))
+                updated.insert(QStringLiteral("play"), rec.value(QStringLiteral("previousPlay")));
+            else
+                updated.remove(QStringLiteral("play"));
+            if (rec.contains(QStringLiteral("previousPrecache")))
+                updated.insert(QStringLiteral("precache"), rec.value(QStringLiteral("previousPrecache")));
+            else
+                updated.remove(QStringLiteral("precache"));
+            if (spec->isLocal())
+                restoredSpec = CustomRunner::victoryLocal(restoredEntry.value(QStringLiteral("name")).toString(),
+                                                          spec->localSource, updated);
+            else
+                restoredSpec = CustomRunner::victory(spec->repo, updated);
+            if (!restoredSpec)
+                return refuse(QStringLiteral("Could not read the kept copy's command line for %1.").arg(spec->name));
+            restoredEntry = updated.toVariantMap();
+        }
+    }
     // the two copies swap places, so a second rollback undoes the first
     const QString parking = app + QStringLiteral(".rollback");
     QDir(parking).removeRecursively();
@@ -585,17 +834,24 @@ bool RunnerManager::rollback(const QString& id, QString* error)
         QDir().rename(parking, app);
         return refuse(QStringLiteral("Could not keep the copy of %1 being replaced.").arg(spec->name));
     }
+    QJsonObject next{{QStringLiteral("id"), id},
+                     {QStringLiteral("version"), previous},
+                     {QStringLiteral("executable"), previousExe},
+                     {QStringLiteral("installedAt"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+                     {QStringLiteral("previousVersion"), rec.value(QLatin1String("version"))},
+                     {QStringLiteral("previousExecutable"), rec.value(QLatin1String("executable"))}};
+    // Stash the installed copy's contract as the new previous one, and restore the kept
+    // copy's where it is known. Sides with no metadata stay absent: nothing is substituted.
+    if (rec.contains(QStringLiteral("play")))
+        next.insert(QStringLiteral("previousPlay"), rec.value(QStringLiteral("play")));
+    if (rec.contains(QStringLiteral("previousPlay")))
+        next.insert(QStringLiteral("play"), rec.value(QStringLiteral("previousPlay")));
+    if (rec.contains(QStringLiteral("precache")))
+        next.insert(QStringLiteral("previousPrecache"), rec.value(QStringLiteral("precache")));
+    if (rec.contains(QStringLiteral("previousPrecache")))
+        next.insert(QStringLiteral("precache"), rec.value(QStringLiteral("previousPrecache")));
     QSaveFile record(QDir(Paths::runnerDir(id)).filePath(QStringLiteral("runner.json")));
-    const bool written = record.open(QIODevice::WriteOnly)
-                         && record.write(QJsonDocument(QJsonObject{{QStringLiteral("id"), id},
-                                                                   {QStringLiteral("version"), previous},
-                                                                   {QStringLiteral("executable"), previousExe},
-                                                                   {QStringLiteral("installedAt"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
-                                                                   {QStringLiteral("previousVersion"), rec.value(QLatin1String("version"))},
-                                                                   {QStringLiteral("previousExecutable"), rec.value(QLatin1String("executable"))}})
-                                                .toJson())
-                                > 0
-                         && record.commit();
+    const bool written = record.open(QIODevice::WriteOnly) && record.write(QJsonDocument(next).toJson()) > 0 && record.commit();
     if (!written) {
         // The record still names the copy the rollback replaced, which the swap above moved to
         // `old`: swap the two back so status() and the folders agree again.
@@ -603,6 +859,11 @@ bool RunnerManager::rollback(const QString& id, QString* error)
         return refuse(putBack ? QStringLiteral("Could not record the rollback of %1, so the version it had is still installed.").arg(spec->name)
                               : QStringLiteral("Could not record the rollback of %1, and its two copies could not be put back in order; install the version you want again.")
                                     .arg(spec->name));
+    }
+    if (restoredSpec && !storedKey.isEmpty()) {
+        m_custom.insert_or_assign(id, *restoredSpec);
+        m_settings->setCustomRunner(storedKey, restoredEntry);
+        emit catalogChanged(id);
     }
     QFile::remove(RunnerInstall::failurePath(id));
     m_errors.remove(id);
@@ -708,6 +969,14 @@ bool RunnerManager::installVersion(const QString& id, const QString& installedVe
         const RunnerSpec* successor = this->spec(spec->replacedBy);
         return refuse(QStringLiteral("%1 can no longer be installed: %2 replaces it.").arg(spec->name, successor ? successor->name : spec->replacedBy));
     }
+    // A rebuild installs the folder as it is now, not as it was at import.
+    std::optional<StagedCustom> contractStaged;
+    if (spec->isLocal()) {
+        contractStaged = refreshLocalContract(id);
+        spec = this->spec(id);
+        if (!spec || spec->shipsWithLauncher())
+            return refuse(QStringLiteral("That runner is not in the list any more."));
+    }
     const Target want = target(*spec, installedVersion);
     if (!spec->isPinned() && !want.upstream)
         return refuse(QStringLiteral("%1 is not available yet: no release is pinned for this launcher version.").arg(spec->name));
@@ -720,7 +989,16 @@ bool RunnerManager::installVersion(const QString& id, const QString& installedVe
     } else {
         chosen = *spec;
     }
-    return startInstall(id, chosen, error, std::move(starting));
+    if (contractStaged)
+        watchCustomReplacement(*contractStaged);
+    if (!startInstall(id, chosen, error, std::move(starting))) {
+        if (contractStaged) {
+            disconnect(m_customWatch);
+            restoreCustomReplacement(*contractStaged);
+        }
+        return false;
+    }
+    return true;
 }
 
 bool RunnerManager::installChosen(const QString& id, const RunnerUpdate::Entry& version, QString* error)
@@ -807,7 +1085,7 @@ bool RunnerManager::startInstall(const QString& id, const RunnerSpec& chosen, QS
             if (installed && installed->custom) {
                 m_installedCustom.insert(id);
                 if (m_settings)
-                    m_settings->markCustomRunnerInstalled(installed->repo);
+                    m_settings->markCustomRunnerInstalled(installed->settingsKey());
             }
         }
         if (m_rebuild && m_rebuild->id == id) {
@@ -914,7 +1192,7 @@ bool RunnerManager::removeCustomRunner(QString id, const QString& fallbackRunner
     const QString fallback = fallbackRunner == id || !this->spec(fallbackRunner) ? QString() : fallbackRunner;
     // the settings go first: each write reaches the pages through applyLocations() while the runner is
     // still known, and the catalogue signal that follows a moment later takes the card away
-    m_settings->removeCustomRunner(spec->repo, id, fallback);
+    m_settings->removeCustomRunner(spec->settingsKey(), id, fallback);
     m_custom.erase(id);
     m_installedCustom.remove(id);
     m_errors.remove(id);
@@ -977,7 +1255,7 @@ bool RunnerManager::locate(const QString& id, const QString& folder, QString* er
                           .arg(spec->name, QDir::toNativeSeparators(dir), executable));
     }
     m_installedCustom.insert(id);
-    m_settings->markCustomRunnerInstalled(spec->repo);
+    m_settings->markCustomRunnerInstalled(spec->settingsKey());
     m_sizes.remove(id);
     emit changed(id);
     emit stateChanged(id);

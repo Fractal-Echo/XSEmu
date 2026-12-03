@@ -89,9 +89,20 @@ fn pipelines() -> Section {
         Row::new("translations", s.translations.describe()),
         Row::new("driver compiles", s.compiles.describe()),
         translation_cache(),
+        background_compiles(),
         flagged("refused", count(refused, "pipeline"), refused > 0),
     ];
     section("Pipelines", summary, rows)
+}
+
+fn background_compiles() -> Row {
+    use xsemu_gpu::xs::{compile, pipeline_stats::STATS as s};
+    if !compile::is_async() {
+        return Row::new("background compiles", "off (gpu.async_pipelines)");
+    }
+    let late = get(&s.late_refused);
+    let text = format!("{} threads; waited for {}; {late} refused after creation", compile::threads(), s.waits.describe());
+    flagged("background compiles", text, late > 0)
 }
 
 fn translation_cache() -> Row {
