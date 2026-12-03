@@ -18,7 +18,7 @@ use super::binder::{self, Roots};
 use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, Hresult, S_OK, Unknown, downcast};
 use super::device::Device;
 use super::pipeline::{BINDINGS_PARAM, PipelineState, USER_DATA_PARAM, host_root};
-use xsemu_shader::binding::{Bindings, MAX_USER_SGPRS};
+use xsemu_shader::binding::{Bindings, CODE_ADDRESS_DWORD, MAX_USER_SGPRS};
 use xsemu_shader::container::native::{HwStage, RootParam};
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
@@ -211,9 +211,13 @@ impl Recorder {
         let _scope = owner_scope(Owner::TitleGraphics);
         let r = self.lock();
         let (Some(segment), Some(allocator)) = (r.current.as_ref(), r.allocator.as_ref()) else { return Ok(()) };
+        let code = pso.code.address();
+        let mut b0 = [0; CODE_ADDRESS_DWORD as usize + 2];
+        b0[..MAX_USER_SGPRS as usize].copy_from_slice(&user);
+        b0[CODE_ADDRESS_DWORD as usize..].copy_from_slice(&[code as u32, (code >> 32) as u32]);
         let [b0, b1] = allocator
             .inner
-            .constants([&user, &bindings.dwords()])
+            .constants([&b0, &bindings.dwords()])
             .map_err(|e| (e.code().0, "no upload memory for the root constants".to_string()))?;
         let bindless = &self.device.inner.bindless;
         let l = segment.list();

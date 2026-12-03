@@ -1528,6 +1528,27 @@ mod bindless {
         assert_ne!(b.remap_entry(b.resolve_sampler(start + 5 * 16)), NONE);
     }
 
+    /// Program code copied for translated programs to read is in the directory, read-only, at a 256-byte aligned address,
+    /// and its span is used again once the copy is dropped.
+    #[test]
+    fn program_code_is_in_the_directory_while_its_copy_lives() {
+        let Some(d) = crate::xs::entry::tests::private_device() else { return };
+        // SAFETY: the title's device is ours.
+        let device = unsafe { downcast::<Device>(d.as_raw()) }.unwrap();
+        let b = &device.inner.bindless;
+        let code: Vec<u32> = (0..100).collect();
+        let first = device.inner.code.place(&device.inner.gpu.device, b, &code).unwrap();
+        let second = device.inner.code.place(&device.inner.gpu.device, b, &code).unwrap();
+        assert!(first.address().is_multiple_of(256) && second.address().is_multiple_of(256));
+        assert!(second.address() >= first.address() + 400, "copies don't overlap");
+        let entry = b.lookup(first.address());
+        assert_ne!(entry.srv, NONE);
+        assert_eq!(entry.uav, NONE, "code is read-only to shaders");
+        let at = first.address();
+        drop(first);
+        assert_eq!(device.inner.code.place(&device.inner.gpu.device, b, &code[..10]).unwrap().address(), at, "its span is free again");
+    }
+
     /// A console heap bigger than the host heap is made, and only the slots that hold a view take
     /// a host pair, named by their resource remap entry; a slot that goes null gives its pair back.
     #[test]
@@ -2480,6 +2501,70 @@ mod compute {
         let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 256) };
         let want: Vec<u32> = [100u32, 1000, 5000].into_iter().flat_map(|base| (0..64).map(move |i| base + i)).chain([0; 64]).collect();
         assert_eq!(got, &want[..]);
+    }
+
+    /// A program reading the constant placed after its own code, as consoles' compilers place them: `s_getpc_b64`, an
+    /// offset added, `s_load_dword`, through the pipeline's copy of its code that `b0` names.
+    #[test]
+    fn a_translated_pipeline_reads_the_constants_after_its_code() {
+        use xsemu_shader::isa::Fields;
+        use xsemu_shader::isa::Operand::{Literal, Null};
+        use xsemu_shader::testing::op;
+        let Some(d) = title_device() else { return };
+        if let Some(lacks) = host_lacks() {
+            super::skip(&format!("the host can't run translated programs ({lacks})"));
+            return;
+        }
+        let assemble = |to_data: u32| {
+            let mut a = Asm::new();
+            a.sop1("s_getpc_b64", Sgpr(4), Null);
+            a.sop2("s_add_u32", Sgpr(4), Sgpr(4), Literal(to_data));
+            a.sop2("s_addc_u32", Sgpr(5), Sgpr(5), Int(0));
+            a.smem("s_load_dword", 6, 4, 0, None);
+            a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
+            a.v("v_lshlrev_b32", 1, &[Int(2), Vgpr(0)]);
+            a.v("v_mov_b32", 2, &[Sgpr(6)]);
+            a.global("global_store_dword", 0, 2, 1, Some(Sgpr(0)), 0);
+            a.finish()
+        };
+        let len = assemble(0).len() as u32;
+        let mut code = assemble(4 * len - 4);
+        code.push(0xC0DE_1234);
+        let cs = container(&NativeProgram { code, ..store_ids() });
+        let root = signature(&d);
+        let create: Create = call(d.as_raw(), "CreateComputePipelineState");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: the method's shape.
+        let pipeline = take(unsafe { create(d.as_raw(), &desc(&root, &cs), &IID_PIPELINE_STATE, &mut out) }, out);
+
+        let memory = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer_uav(256), 0x8);
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400);
+        let at = gpu_address(&memory);
+        let (q, alloc, f) = (queue(&d, DIRECT), allocator(&d, DIRECT), fence(&d));
+        let l = list(&d, DIRECT, &alloc);
+        let raw = l.as_raw();
+        let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetComputeRootSignature");
+        let set_constants: unsafe extern "system" fn(*mut c_void, u32, u32, *const u32, u32) = call(raw, "SetComputeRoot32BitConstants");
+        let set_pipeline: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetPipelineState");
+        let dispatch: unsafe extern "system" fn(*mut c_void, u32, u32, u32) = call(raw, "Dispatch");
+        let barrier: unsafe extern "system" fn(*mut c_void, u32, *const crate::xs::commands::Barrier) = call(raw, "ResourceBarrier");
+        let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) = call(raw, "CopyBufferRegion");
+        // SAFETY: the methods' shapes, with the test's objects.
+        unsafe {
+            set_pipeline(raw, pipeline.as_raw());
+            set_signature(raw, root.as_raw());
+            set_constants(raw, 0, 3, [at as u32, (at >> 32) as u32, 0].as_ptr(), 0);
+            dispatch(raw, 1, 1, 1);
+            barrier(raw, 1, &crate::xs::commands::Barrier::transition(memory.as_raw(), 0xffff_ffff, 0x8, 0x800));
+            copy(raw, back.as_raw(), 0, memory.as_raw(), 0, 256);
+        }
+        assert_eq!(close(&l), S_OK);
+        execute(&q, &[&l]);
+        signal(&q, &f, 1);
+        wait_cpu(&f, 1);
+        // SAFETY: a mapped readback buffer of 256 bytes the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 64) };
+        assert!(got.iter().all(|&w| w == 0xC0DE_1234), "{got:x?}");
     }
 
     /// A program reaching its memory as a title's does: the V# from its descriptor table, read from the heap's own

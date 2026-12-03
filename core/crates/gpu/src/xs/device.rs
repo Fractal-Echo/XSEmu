@@ -78,6 +78,8 @@ pub struct Device {
     dxgi: OnceLock<ComPtr<DxgiDevice>>,
     /// The binding contract's host root signature, made with the first pipeline (`pipeline::host_root`).
     pub compute_root: OnceLock<Result<ID3D12RootSignature, Hresult>>,
+    /// The copies of pipelines' program code translated programs read (`s_getpc_b64`).
+    pub code: super::code::CodeArena,
     _null_constant_buffer: Region,
 }
 
@@ -166,6 +168,7 @@ impl Device {
             raw_views: Mutex::new(HashMap::new()),
             dxgi: OnceLock::new(),
             compute_root: OnceLock::new(),
+            code: Default::default(),
             _null_constant_buffer: null_cb,
         })
     }

@@ -12,6 +12,8 @@ mod allocator;
 mod arguments;
 pub mod binder;
 pub mod bindless;
+#[cfg(windows)]
+mod code;
 pub mod com;
 #[cfg(windows)]
 mod commands;
