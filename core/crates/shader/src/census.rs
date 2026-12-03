@@ -56,6 +56,9 @@ pub struct Census {
     /// Descriptor operands by kind and where they came from ("image T#: s_load from a table, high half a constant"), in
     /// instructions.
     pub descriptors: BTreeMap<String, u64>,
+    /// Hardware register reads and writes by operation, register, bit field and written constant
+    /// ("s_setreg_imm32_b32 hwreg 1 [4:8] = 0x3"), in instructions.
+    pub hwregs: BTreeMap<String, u64>,
     seen: HashSet<u64>,
 }
 
@@ -188,6 +191,12 @@ impl Census {
                     }
                     Fields::Buf(buf) => add("buffer V#", buf.srsrc, 4),
                     Fields::Smem(s) if inst.op.name().starts_with("s_buffer_") => add("scalar buffer V#", s.sbase, 4),
+                    Fields::Sopk { simm16, imm32, .. } if inst.op.name().contains("etreg") => {
+                        let (id, offset, size) = (simm16 & 0x3F, simm16 >> 6 & 0x1F, (simm16 >> 11 & 0x1F) + 1);
+                        let value = imm32.map_or(String::new(), |v| format!(" = {v:#x}"));
+                        let key = format!("{} hwreg {id} [{offset}:{}]{value}", inst.op.name(), offset + size);
+                        *self.hwregs.entry(key).or_default() += 1;
+                    }
                     _ => {}
                 }
             }
@@ -334,6 +343,7 @@ impl fmt::Display for Census {
         }
         line(&mut out, "  each alone", self.cross_kinds.iter().map(|(k, n)| (k.clone(), *n)).collect())?;
         line(&mut out, "descriptor operands by origin", self.descriptors.iter().map(|(k, n)| (k.clone(), *n)).collect())?;
+        line(&mut out, "hardware register accesses", self.hwregs.iter().map(|(k, n)| (k.clone(), *n)).collect())?;
         let mut bad: Vec<_> = self.undecoded.iter().collect();
         bad.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         for (k, (n, p)) in bad {
