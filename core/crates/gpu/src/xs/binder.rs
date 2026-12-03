@@ -214,9 +214,10 @@ mod tests {
         args.set_table(2, 0x9000);
         args.set_table(3, 0x5);
         args.set_address(1, 0x1000);
-        let base = Bindings { directory_top: 1, directory: 2, sampler_remap: 3, uav_offset: 500, tables: [0; MAX_TABLES] };
+        let base =
+            Bindings { directory_top: 1, directory: 2, sampler_remap: 3, uav_offset: 500, resource_remap: 4, tables: [0; MAX_TABLES] };
         let b = bindings(&args, &base, |a| if a == 0x1000 { 40 } else { UNRESOLVED }, |a| if a == 0x9000 { 7 } else { UNRESOLVED });
-        assert_eq!((b.directory_top, b.directory, b.sampler_remap, b.uav_offset), (1, 2, 3, 500));
+        assert_eq!((b.directory_top, b.directory, b.sampler_remap, b.uav_offset, b.resource_remap), (1, 2, 3, 500, 4));
         assert_eq!(b.tables[..5], [40, UNRESOLVED, 7, UNRESOLVED, UNRESOLVED]);
     }
 }

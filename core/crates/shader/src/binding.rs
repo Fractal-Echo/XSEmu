@@ -7,19 +7,23 @@
 //! - [`USER_DATA`] (`b0, space 0`): a root CBV per stage, holding that stage's user SGPRs as the console would have
 //!   loaded them from its user-data writes, dword `i` for `s[i]` ([`MAX_USER_SGPRS`] at most).
 //! - [`BINDINGS`] (`b1, space 0`): a root CBV shared by all stages, holding [`Bindings`]: where the directory's two
-//!   levels and the sampler remap are, and one resolved host index per descriptor-table root parameter.
+//!   levels and the two remaps are, and one resolved remap index per descriptor-table root parameter.
 //! - Every resource is reached through SM 6.6's `ResourceDescriptorHeap` and `SamplerDescriptorHeap`.
 //!
 //! Descriptors come in two forms:
 //!
-//! - Heap-indexed, for a descriptor read from a table the binder resolved. Each mirrored CBV/SRV/UAV slot has a read
-//!   view at `ResourceDescriptorHeap[tables[k] + slot]` (a texture or typed `Buffer` SRV, or a `ByteAddressBuffer` SRV
-//!   for a V# without a format; constant buffers are read through it too) and a write view, the same view as a UAV or
-//!   a null UAV, at `tables[k] + slot + uav_offset`. Stores and atomics use the write view, and so does every access to
-//!   a descriptor source the shader also writes through, loads included (sources it can't prove apart count as one),
-//!   where `k` is the table's root slot and `slot` is the descriptor's byte offset in the table divided by
-//!   [`RESOURCE_STRIDE`]. Samplers go through the remap: `SamplerDescriptorHeap[remap[tables[k] + slot]]` with a
-//!   [`SAMPLER_STRIDE`] slot. A table the binder couldn't resolve holds [`UNRESOLVED`].
+//! - Heap-indexed, for a descriptor read from a table the binder resolved, always through a remap with one entry per
+//!   console slot, since a console heap can be larger than the host's (or twice it, with the write views). Each
+//!   CBV/SRV/UAV slot has a read view at `ResourceDescriptorHeap[r]`, `r = resource_remap[tables[k] + slot]` (a
+//!   texture or typed `Buffer` SRV, or a `ByteAddressBuffer` SRV for a V# without a format; constant buffers are read
+//!   through it too), and a write view, the same view as a UAV or a null UAV, at `r + uav_offset`. Stores and atomics
+//!   use the write view, and so does every access to a descriptor source the shader also writes through, loads
+//!   included (sources it can't prove apart count as one), where `k` is the table's root slot and `slot` is the
+//!   descriptor's byte offset in the table divided by [`RESOURCE_STRIDE`]. Samplers likewise:
+//!   `SamplerDescriptorHeap[sampler_remap[tables[k] + slot]]` with a [`SAMPLER_STRIDE`] slot. Every remap entry names a
+//!   valid view (a slot that's null or not mirrored yet names a shared null pair), so the shader never checks one. The
+//!   shader reads an entry once per wave where `tables[k] + slot` is the same in every lane (it comes from SGPRs), else
+//!   once per lane. A table the binder couldn't resolve holds [`UNRESOLVED`].
 //! - Memory-addressed, for everything else (root descriptors, descriptors the code builds, a table [`UNRESOLVED`] or an
 //!   offset that isn't a multiple of the stride): the shader reads the console descriptor's bytes from title memory and
 //!   reaches the memory it names through the [`directory`].
@@ -59,21 +63,26 @@ pub struct Bindings {
     pub sampler_remap: u32,
     /// What a slot's write view adds to its read view's index: one constant per device, half the host heap.
     pub uav_offset: u32,
-    /// Per root slot `k` holding a descriptor table: the `ResourceDescriptorHeap` index of the table's first
-    /// descriptor (`host base of its heap + (address - heap start) / stride`), or for a sampler table the index of its
-    /// first entry in the sampler remap; [`UNRESOLVED`] otherwise.
+    /// `ResourceDescriptorHeap` index of the resource remap, a `StructuredBuffer<uint>` with one entry per console
+    /// CBV/SRV/UAV slot of every registered shader-visible heap: the `ResourceDescriptorHeap` index of the slot's read
+    /// view.
+    pub resource_remap: u32,
+    /// Per root slot `k` holding a descriptor table: the index of the table's first entry in its remap (`remap base of
+    /// its heap + (address - heap start) / stride`), the resource remap for a CBV/SRV/UAV table and the sampler remap
+    /// for a sampler table; [`UNRESOLVED`] otherwise.
     pub tables: [u32; MAX_TABLES],
 }
 
 impl Bindings {
     /// The dword where [`Bindings::tables`] starts.
-    pub const TABLES_DWORD: u32 = 4;
+    pub const TABLES_DWORD: u32 = 5;
     pub const DWORDS: u32 = Self::TABLES_DWORD + MAX_TABLES as u32;
 
     pub fn dwords(&self) -> [u32; Self::DWORDS as usize] {
         let mut out = [0; Self::DWORDS as usize];
-        out[..4].copy_from_slice(&[self.directory_top, self.directory, self.sampler_remap, self.uav_offset]);
-        out[4..].copy_from_slice(&self.tables);
+        let head = [self.directory_top, self.directory, self.sampler_remap, self.uav_offset, self.resource_remap];
+        out[..Self::TABLES_DWORD as usize].copy_from_slice(&head);
+        out[Self::TABLES_DWORD as usize..].copy_from_slice(&self.tables);
         out
     }
 }
@@ -189,9 +198,9 @@ mod tests {
         assert_eq!(size_of::<directory::Entry>(), 16);
         let mut tables = [UNRESOLVED; MAX_TABLES];
         tables[3] = 77;
-        let b = Bindings { directory_top: 1, directory: 2, sampler_remap: 3, uav_offset: 4, tables };
+        let b = Bindings { directory_top: 1, directory: 2, sampler_remap: 3, uav_offset: 4, resource_remap: 5, tables };
         let d = b.dwords();
-        assert_eq!(d[..4], [1, 2, 3, 4]);
+        assert_eq!(d[..5], [1, 2, 3, 4, 5]);
         assert_eq!(d[(Bindings::TABLES_DWORD + 3) as usize], 77);
         assert_eq!(d[Bindings::TABLES_DWORD as usize], UNRESOLVED);
     }
