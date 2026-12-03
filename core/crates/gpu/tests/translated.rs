@@ -4,7 +4,8 @@
 //! targets, compared with the reference interpreter's. Without WARP at shader model 6.6 with 32-lane
 //! waves, or without `dxil.dll`, it prints SKIPPED, unless `XSEMU_REQUIRE_WARP` is set (CI sets it). With
 //! `XSEMU_DISPATCH_HARDWARE` set it runs on the first hardware adapter instead (`dispatch::hardware`), by hand.
-//! WARP on a Zen 4 host skips the lane-permute cases (`zen4_warp_skips`).
+//! WARP on a Zen 4 host skips the lane-permute cases (`zen4_warp_skips`), with `XSEMU_REQUIRE_WARP` too: WARP runs
+//! there and every other case is checked, and the summary counts the skipped ones.
 #![cfg(windows)]
 
 use std::collections::BTreeMap;
@@ -132,10 +133,11 @@ fn translated_programs_compute_what_the_reference_does() {
     }
     let mut ran = BTreeMap::<String, (u32, u32)>::new();
     let mut failures = Vec::new();
-    let (mut with_memory, mut with_targets) = (0, 0);
+    let (mut with_memory, mut with_targets, mut skipped) = (0, 0, 0);
     for case in suite() {
         if on_warp && zen4_warp_skips(&case.name) {
             eprintln!("{}: skipped: WARP removes its device on it on Zen 4", case.name);
+            skipped += 1;
             continue;
         }
         let layout = case.layout().expect("every case goes into blocks");
@@ -163,6 +165,7 @@ fn translated_programs_compute_what_the_reference_does() {
     for (layout, (n, failed)) in &ran {
         eprintln!("dispatch on WARP: {layout}: {n} programs, {failed} differ from the reference");
     }
+    eprintln!("dispatch on WARP: {skipped} programs skipped on this host");
     eprintln!("dispatch on WARP: {with_memory} programs read title memory");
     eprintln!("dispatch on WARP: {with_targets} pixel programs draw to render targets");
     assert!(with_memory > 0, "no case reads title memory");
