@@ -528,7 +528,7 @@ void RunnerInstall::runProcess(const QStringList& command, const QString& workDi
     m_progress.bytes = false;
     connect(m_process, &QProcess::readyReadStandardOutput, this, [this, parser] {
         // git and cargo redraw progress with \r; treat it as a line end
-        const QString text = QString::fromUtf8(m_process->readAllStandardOutput()).replace(QLatin1Char('\r'), QLatin1Char('\n'));
+        const QString text = RunnerSpec::forPeople(QString::fromUtf8(m_process->readAllStandardOutput()).replace(QLatin1Char('\r'), QLatin1Char('\n')));
         log(text);
         m_tail = (m_tail + text).right(4000); // what a look at a failure needs, without the whole log
         for (const QString& raw : text.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {

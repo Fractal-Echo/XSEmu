@@ -48,7 +48,7 @@ CATEGORIES: dict[str, re.Pattern[str]] = {
     "release-state wording": _decode(
         r"\oyrnx(?:rq|f)?\f+(?:ohvyq|pbcl|tnzr|cnpxntr|qhzc)", r"cer-?eryrnfr\f+ohvyq", r"kobk\f+frevrf\f+ohvyq\f+bs"
     ),
-    "title identifier": _decode(r"28872443q20n7", r"7952987n"),
+    "title identifier": _decode(r"28872443q20n7", r"7952987n", r"\.ecs\o"),
 }
 
 URL = re.compile(r"https?://[^\s)\]\"'<>\x60]+")

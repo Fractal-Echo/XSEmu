@@ -80,7 +80,7 @@ QString refusal(const RunnerSpec& spec, int status, const QString& errorString)
         return QStringLiteral("%1's rate limit was reached").arg(spec.forgeName());
     if (status > 0)
         return QStringLiteral("%1 answered %2").arg(spec.forgeName()).arg(status);
-    return errorString;
+    return RunnerSpec::forPeople(errorString);
 }
 
 QString suffixOf(const QString& name)
