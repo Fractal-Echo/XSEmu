@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use xsemu_shader::binding::{Bindings, MAX_TABLES, PLAIN_SAMPLERS, UavFormats};
 use xsemu_telemetry::alloc::owner_scope;
+use xsemu_telemetry::ranges::{Span, span};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 use super::bindless::{BLOCK_PAGES, Dependents, Directory, Entry, NONE, Ranges, SamplerPool, TOP_ENTRIES, Table, Tables, UNRESOLVED};
@@ -47,6 +48,7 @@ const PAGE: u64 = 1 << 16;
 pub(super) struct Upload {
     pub(super) buffer: ID3D12Resource,
     pub(super) at: *mut u8,
+    _span: Span,
 }
 
 impl Upload {
@@ -60,7 +62,7 @@ impl Upload {
         let mut at = std::ptr::null_mut();
         // SAFETY: an upload buffer, mapped whole for its lifetime.
         unsafe { buffer.Map(0, None, Some(&mut at))? };
-        Ok(Upload { buffer, at: at.cast() })
+        Ok(Upload { buffer, _span: span(at as u64, bytes), at: at.cast() })
     }
 
     /// # Safety
@@ -377,7 +379,7 @@ impl Bindless {
         std::mem::take(&mut s.starved).into_iter().collect()
     }
 
-    /// `b1` before its tables: where the directory and the remap are, and the write-view offset.
+    /// `b1` before its tables: where the directory and the remap are, the write-view offset, and the clock now.
     pub fn bindings(&self) -> Bindings {
         Bindings {
             directory_top: TOP,
@@ -387,6 +389,7 @@ impl Bindless {
             resource_remap: RESOURCE_REMAP,
             tables: [UNRESOLVED; MAX_TABLES],
             start_instance: 0,
+            clock: xsemu_shader::binding::clock(),
             vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
         }
     }

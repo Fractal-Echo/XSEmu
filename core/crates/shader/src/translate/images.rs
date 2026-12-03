@@ -35,8 +35,8 @@ use crate::container::NativeProgram;
 use crate::container::native::RootType;
 use crate::dxil::entry::shape;
 use crate::dxil::{BinOp, CastOp, Const, Pred};
-use crate::ir::Program;
 use crate::ir::effects::address_count;
+use crate::ir::sources::Sources;
 use crate::isa::{Fields, Mimg, Op};
 
 /// Where an image instruction's T# is: root slot `k`, `offset` bytes in, plus the SGPR offset of the load at `load`
@@ -147,16 +147,16 @@ pub(super) fn reads_sampler(op: Op) -> bool {
 /// the read view, or at the store's slot filters the write view's texels in the shader ([`Filter`]), so it must be
 /// `image_sample_lz` with a static S# the shader can filter; others are refused by name. Its S# is constant (a static
 /// sampler, which `statics` places on the host) or read from a table or a sampler heap.
-pub(super) fn bind(program: &Program, native: &NativeProgram, statics: &mut PlaceSampler<'_>) -> Result<HashMap<(usize, usize), Bound>> {
+pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut PlaceSampler<'_>) -> Result<HashMap<(usize, usize), Bound>> {
     let mut found = Vec::new();
-    for (b, block) in program.blocks.iter().enumerate() {
+    for (b, block) in sources.program.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             let Fields::Mimg(m) = &inst.fields else { continue };
             if !taken(inst.op) {
                 continue;
             }
             let dwords = if m.r128 { 4 } else { 8 };
-            let Origin::Indexed { param, root, load, offset, soffset, .. } = trace(program, native, b as u32, i, m.srsrc, dwords) else {
+            let Origin::Indexed { param, root, load, offset, soffset, .. } = trace(sources, native, b as u32, i, m.srsrc, dwords) else {
                 return Err(Refusal::Form(inst.op, "a T# not read from a table or a resource heap"));
             };
             if root == RootType::SamplerHeap {
@@ -171,7 +171,7 @@ pub(super) fn bind(program: &Program, native: &NativeProgram, statics: &mut Plac
             }
             let load = soffset.map(|_| (load.0 as usize, load.1));
             let view = if writes(inst.op) { View::Write } else { View::Read };
-            let sampler = if reads_sampler(inst.op) { Some(sampler_of(program, native, (b, i), inst.op, m.ssamp, statics)?) } else { None };
+            let sampler = if reads_sampler(inst.op) { Some(sampler_of(sources, native, (b, i), inst.op, m.ssamp, statics)?) } else { None };
             found.push(((b, i), inst.op, Bound { k, offset, load, view, sampler, gather: gathers(inst.op).is_some() }));
         }
     }
@@ -226,21 +226,21 @@ pub(super) fn bind(program: &Program, native: &NativeProgram, statics: &mut Plac
 
 /// Where the S# in SGPRs from `ssamp` is, as instruction `at` (block and index) reads it.
 fn sampler_of(
-    program: &Program,
+    sources: &Sources,
     native: &NativeProgram,
     at: (usize, usize),
     op: Op,
     ssamp: u8,
     statics: &mut PlaceSampler<'_>,
 ) -> Result<SamplerAt> {
-    if let Some(words) = constant(program, at.0 as u32, at.1, ssamp, 4) {
+    if let Some(words) = constant(sources, at.0 as u32, at.1, ssamp, 4) {
         let words: [u32; 4] = std::array::from_fn(|k| words[k]);
         if words[0] >> 15 & 1 != 0 {
             return Err(Refusal::Form(op, "a static sampler with unnormalized coordinates"));
         }
         return statics(&words).map(|i| SamplerAt::Static(i, words)).ok_or(Refusal::Form(op, "a static sampler the host can't make"));
     }
-    let Origin::Indexed { param, root, load, offset, soffset, .. } = trace(program, native, at.0 as u32, at.1, ssamp, 4) else {
+    let Origin::Indexed { param, root, load, offset, soffset, .. } = trace(sources, native, at.0 as u32, at.1, ssamp, 4) else {
         return Err(Refusal::Form(op, "an S# neither constant nor read from a table or a sampler heap"));
     };
     if root == RootType::ResourceHeap {

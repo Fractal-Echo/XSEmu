@@ -20,6 +20,11 @@ pub enum Owner {
     Telemetry,
     CoreHeap,
     Harness,
+    /// Measured, never charged: the process heaps that aren't the Core's, less its Rust heap.
+    HostHeaps,
+    /// Measured, never charged: private memory outside the Core's ranges and the heaps, the GPU
+    /// driver's and the D3D12 runtime's, and the host DLLs' writable data.
+    HostDriver,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -40,7 +45,7 @@ impl Domain {
 }
 
 impl Owner {
-    pub const COUNT: usize = 16;
+    pub const COUNT: usize = 18;
 
     pub const ALL: [Owner; Owner::COUNT] = [
         Owner::TitleHeap,
@@ -59,6 +64,8 @@ impl Owner {
         Owner::Telemetry,
         Owner::CoreHeap,
         Owner::Harness,
+        Owner::HostHeaps,
+        Owner::HostDriver,
     ];
 
     pub fn label(self) -> &'static str {
@@ -79,6 +86,8 @@ impl Owner {
             Owner::Telemetry => "telemetry",
             Owner::CoreHeap => "core.heap",
             Owner::Harness => "harness",
+            Owner::HostHeaps => "host.heaps",
+            Owner::HostDriver => "host.driver",
         }
     }
 

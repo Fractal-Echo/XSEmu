@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{PCSTR, Result};
 use xsemu_gpu::d3d;
 use xsemu_gpu::present::{Frame, SLOTS};
+use xsemu_telemetry::ranges::{Span, span};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 use crate::Output;
@@ -56,6 +57,7 @@ struct Ring {
     capacity: u64,
     used: u64,
     _charge: Charge,
+    _span: Span,
 }
 
 impl Ring {
@@ -64,7 +66,14 @@ impl Ring {
         let mut mapped = std::ptr::null_mut();
         // SAFETY: an upload buffer may stay mapped for its lifetime.
         unsafe { buffer.Map(0, None, Some(&mut mapped))? };
-        Ok(Ring { buffer, mapped: mapped.cast(), capacity, used: 0, _charge: charge(Owner::Overlay, Domain::Ram, capacity) })
+        Ok(Ring {
+            buffer,
+            _span: span(mapped as u64, capacity),
+            mapped: mapped.cast(),
+            capacity,
+            used: 0,
+            _charge: charge(Owner::Overlay, Domain::Ram, capacity),
+        })
     }
 
     /// Room for `bytes` at `align`, or None when the ring is full this frame.

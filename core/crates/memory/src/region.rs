@@ -10,6 +10,7 @@ use windows::Win32::System::Memory::{
     MemExtendedParameterAddressRequirements, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS,
     PAGE_READONLY, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualProtect,
 };
+use xsemu_telemetry::ranges::{Span, span};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 use crate::protect::{PAGE, Protect, page_span};
@@ -21,6 +22,7 @@ pub struct Region {
     base: *mut c_void,
     len: usize,
     committed: Charge,
+    _span: Span,
 }
 
 // SAFETY: the region is plain address space; access to its bytes goes through &mut self or the
@@ -68,7 +70,7 @@ impl Region {
         if base.is_null() {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(Region { base, len, committed: charge(owner, Domain::Ram, 0) })
+        Ok(Region { base, len, committed: charge(owner, Domain::Ram, 0), _span: span(base as u64, len as u64) })
     }
 
     fn reserve_as(at: Option<u64>, len: usize, owner: Owner, kind: VIRTUAL_ALLOCATION_TYPE) -> std::io::Result<Region> {
@@ -78,7 +80,7 @@ impl Region {
         if base.is_null() {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(Region { base, len, committed: charge(owner, Domain::Ram, 0) })
+        Ok(Region { base, len, committed: charge(owner, Domain::Ram, 0), _span: span(base as u64, len as u64) })
     }
 
     pub fn base(&self) -> u64 {

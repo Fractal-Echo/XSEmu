@@ -6,6 +6,7 @@
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use crate::ledger::LEDGER;
 use crate::owner::{Domain, Owner};
@@ -38,6 +39,19 @@ impl Drop for ScopeGuard {
         let previous = self.previous;
         let _ = SCOPE.try_with(|s| s.set(previous));
     }
+}
+
+/// The bytes the Core holds in the process heap: the Rust heap's blocks of every owner, and the
+/// blocks other modules take from it and charge ([`add_heap_bytes`]).
+static LIVE: AtomicI64 = AtomicI64::new(0);
+
+pub fn heap_bytes() -> u64 {
+    LIVE.load(Ordering::Relaxed).max(0) as u64
+}
+
+/// Counts bytes a module takes from the process heap outside the Rust heap, and charges itself.
+pub fn add_heap_bytes(bytes: i64) {
+    LIVE.fetch_add(bytes, Ordering::Relaxed);
 }
 
 pub struct TaggedAlloc<A> {
@@ -84,6 +98,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TaggedAlloc<A> {
         unsafe {
             let owner = Owner::from_index(*ptr.sub(1));
             LEDGER.add(owner, Domain::Ram, -bytes(layout.size()));
+            LIVE.fetch_sub(bytes(layout.size()), Ordering::Relaxed);
             self.inner.dealloc(ptr.sub(head), full);
         }
     }
@@ -101,6 +116,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TaggedAlloc<A> {
                 return base;
             }
             LEDGER.add(owner, Domain::Ram, bytes(new_size) - bytes(layout.size()));
+            LIVE.fetch_add(bytes(new_size) - bytes(layout.size()), Ordering::Relaxed);
             base.add(head)
         }
     }
@@ -121,6 +137,7 @@ impl<A: GlobalAlloc> TaggedAlloc<A> {
             *base.add(head - 1) = owner;
         }
         LEDGER.add(Owner::from_index(owner), Domain::Ram, bytes(layout.size()));
+        LIVE.fetch_add(bytes(layout.size()), Ordering::Relaxed);
         // SAFETY: `head` is a multiple of the alignment and inside the block.
         unsafe { base.add(head) }
     }

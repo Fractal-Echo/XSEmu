@@ -5,15 +5,21 @@
 //! - Per thread: every thread of the process from a Toolhelp snapshot, CPU time from
 //!   `QueryThreadCycleTime` (TSC ticks), converted with the TSC rate measured over the same
 //!   interval. Names from `GetThreadDescription` for threads the registry doesn't know.
-//! - Memory: `GetProcessMemoryInfo` (private bytes, working set) and `GlobalMemoryStatusEx`.
+//! - Memory: `GetProcessMemoryInfo` (private bytes, working set) and `GlobalMemoryStatusEx`; every
+//!   few seconds, a `VirtualQuery` pass for the private bytes outside the Core's ranges and
+//!   `HeapSummary` for the heaps among them.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
 use windows::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+};
+use windows::Win32::System::Memory::{
+    GetProcessHeaps, HEAP_SUMMARY, HeapSummary, MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -25,6 +31,9 @@ use windows::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
 use super::{Raw, RawThread, core_load};
 use crate::sampler::{ProcessMemory, SystemMemory};
+
+/// How often the pass over the address space runs.
+const HOST_EVERY: Duration = Duration::from_secs(2);
 
 const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: SYSTEM_INFORMATION_CLASS = SYSTEM_INFORMATION_CLASS(8);
 
@@ -50,6 +59,8 @@ pub(crate) struct Probe {
     threads: HashMap<u32, Tracked>,
     at: Instant,
     tsc: u64,
+    /// The last pass over the address space: when, and its (outside, heaps).
+    host: Option<(Instant, (u64, u64))>,
 }
 
 // SAFETY: the thread handles are owned by the probe, used only by the thread that holds it, and
@@ -58,7 +69,7 @@ unsafe impl Send for Probe {}
 
 impl Probe {
     pub fn new() -> Probe {
-        let mut p = Probe { cores: read_cores(), threads: HashMap::new(), at: Instant::now(), tsc: tsc() };
+        let mut p = Probe { cores: read_cores(), threads: HashMap::new(), at: Instant::now(), tsc: tsc(), host: None };
         p.refresh_threads();
         p
     }
@@ -83,7 +94,11 @@ impl Probe {
         self.cores = cores_now;
         self.at = now;
         self.tsc = tsc_now;
-        Raw { cores, threads, process: read_process(), system: read_system() }
+        let (outside, heaps) = match self.host {
+            Some((at, host)) if now.duration_since(at) < HOST_EVERY => host,
+            _ => self.host.insert((now, read_host())).1,
+        };
+        Raw { cores, threads, process: ProcessMemory { outside, heaps, ..read_process() }, system: read_system() }
     }
 
     /// Opens threads that appeared since the last sample, closes the ones that ended, and reads
@@ -227,7 +242,71 @@ fn read_process() -> ProcessMemory {
     if !ok {
         return ProcessMemory::default();
     }
-    ProcessMemory { private_bytes: c.PrivateUsage as u64, working_set: c.WorkingSetSize as u64, sections: 0 }
+    ProcessMemory { private_bytes: c.PrivateUsage as u64, working_set: c.WorkingSetSize as u64, ..Default::default() }
+}
+
+/// Whether an image page with this protection is charged to the process's commit: a writable or
+/// copy-on-write page of a DLL's data.
+fn private_image(protect: u32) -> bool {
+    matches!(protect & 0xff, 0x04 | 0x08 | 0x40 | 0x80)
+}
+
+/// The private bytes of the allocations that meet none of the Core's ranges (host DLLs' writable
+/// data among them), and the committed bytes of the process heaps outside them.
+fn read_host() -> (u64, u64) {
+    let spans = crate::ranges::held();
+    let mut outside = 0;
+    let mut close = |(base, end, private): (u64, u64, u64)| {
+        if private > 0 && !spans.meet(base, end) {
+            outside += private;
+        }
+    };
+    let (mut at, mut allocation) = (0u64, (0u64, 0u64, 0u64));
+    loop {
+        // The Core's ranges hold most of the regions (the title's memory, view by view): skip them.
+        if let Some(end) = spans.end_of(at) {
+            at = end;
+            continue;
+        }
+        let mut m = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: queries this process's own address space into `m`.
+        if unsafe { VirtualQuery(Some(at as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let end = m.BaseAddress as u64 + m.RegionSize as u64;
+        if m.State != MEM_FREE {
+            if m.AllocationBase as u64 != allocation.0 {
+                close(allocation);
+                allocation = (m.AllocationBase as u64, end, 0);
+            }
+            allocation.1 = end;
+            if m.State == MEM_COMMIT && (m.Type == MEM_PRIVATE || (m.Type == MEM_IMAGE && private_image(m.Protect.0))) {
+                allocation.2 += m.RegionSize as u64;
+            }
+        }
+        at = end;
+    }
+    close(allocation);
+    let mut handles = vec![HANDLE::default(); 64];
+    let count = loop {
+        // SAFETY: fills at most `handles.len()` handles and returns how many heaps there are.
+        let n = unsafe { GetProcessHeaps(&mut handles) } as usize;
+        if n <= handles.len() {
+            break n;
+        }
+        handles.resize(n, HANDLE::default());
+    };
+    let spans = crate::ranges::held();
+    let heaps = handles[..count]
+        .iter()
+        .filter(|h| !spans.meet(h.0 as u64, h.0 as u64 + 1))
+        .map(|&h| {
+            let mut s = HEAP_SUMMARY { cb: size_of::<HEAP_SUMMARY>() as u32, ..Default::default() };
+            // SAFETY: a heap of this process, summarised into `s`.
+            if unsafe { HeapSummary(h, 0, &mut s) }.as_bool() { s.cbCommitted as u64 } else { 0 }
+        })
+        .sum();
+    (outside, heaps)
 }
 
 fn read_system() -> SystemMemory {
@@ -241,5 +320,44 @@ fn read_system() -> SystemMemory {
         available: m.ullAvailPhys,
         commit_total: m.ullTotalPageFile - m.ullAvailPageFile,
         commit_limit: m.ullTotalPageFile,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::Memory::{
+        HEAP_FLAGS, HeapAlloc, HeapCreate, HeapDestroy, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn host_memory_counts_the_heaps_and_leaves_out_the_cores_ranges() {
+        let before = read_host();
+        // SAFETY: a growable heap of this test's, with one large block written whole, then destroyed.
+        unsafe {
+            let heap = HeapCreate(HEAP_FLAGS(0), 0, 0).unwrap();
+            let block = HeapAlloc(heap, HEAP_FLAGS(0), 16 * MB as usize);
+            assert!(!block.is_null());
+            block.cast::<u8>().write_bytes(1, 16 * MB as usize);
+            let (outside, heaps) = read_host();
+            assert!(heaps >= before.1 + 15 * MB, "a heap's large block is heap memory: {} -> {heaps}", before.1);
+            assert!(outside >= before.0 + 15 * MB, "and outside the Core's ranges");
+            HeapDestroy(heap).unwrap();
+        }
+        // SAFETY: private memory of this test's, committed, written, then released.
+        unsafe {
+            let at = VirtualAlloc(None, 32 * MB as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!at.is_null());
+            at.cast::<u8>().write_bytes(1, 32 * MB as usize);
+            let unheld = read_host().0;
+            let span = crate::ranges::span(at as u64, 32 * MB);
+            let held = read_host().0;
+            assert!(unheld >= held + 31 * MB, "a held range is the Core's: {unheld} -> {held}");
+            drop(span);
+            VirtualFree(at, 0, MEM_RELEASE).unwrap();
+        }
     }
 }

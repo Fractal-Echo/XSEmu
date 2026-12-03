@@ -25,6 +25,7 @@ use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows::core::Interface;
 use xsemu_memory::Region;
 use xsemu_telemetry::alloc::owner_scope;
+use xsemu_telemetry::ranges::{Span, span};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 use super::abi::Iface;
@@ -335,7 +336,7 @@ fn whole_chunk(device: &ID3D12Device, heap: &ID3D12Heap, size: u64) -> windows::
 enum Backing {
     /// A committed CPU-visible buffer: host memory both sides reach, mapped for the resource's
     /// lifetime; its address is the mapping.
-    Mapped,
+    Mapped { _span: Span },
     /// The title's own memory, under a placed buffer, and the section pages it keeps in the
     /// directory.
     Title { _chunk: Arc<Chunk>, _held: Option<Held> },
@@ -558,7 +559,18 @@ impl Resource {
             // SAFETY: a CPU-visible buffer, mapped for its lifetime.
             unsafe { host.Map(0, None, Some(&mut at))? };
             let ram = charge(Owner::TitleGraphics, Domain::Ram, desc.Width);
-            return Ok(Self::make(device, host, desc, at as u64, true, heap, heap_flags, Backing::Mapped, Some(ram), state));
+            return Ok(Self::make(
+                device,
+                host,
+                desc,
+                at as u64,
+                true,
+                heap,
+                heap_flags,
+                Backing::Mapped { _span: span(at as u64, desc.Width) },
+                Some(ram),
+                state,
+            ));
         }
         let mut r: Option<ID3D12Resource> = None;
         let default = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -803,7 +815,7 @@ pub fn register(r: &ComPtr<Resource>) -> bool {
     // SAFETY: a valid resource.
     let host_flags = unsafe { res.host.GetDesc() }.Flags;
     let writable = match res.backing {
-        Backing::Mapped if res.heap.Type == D3D12_HEAP_TYPE_UPLOAD => false,
+        Backing::Mapped { .. } if res.heap.Type == D3D12_HEAP_TYPE_UPLOAD => false,
         Backing::Address { .. } => host_flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
         _ => return true,
     };
