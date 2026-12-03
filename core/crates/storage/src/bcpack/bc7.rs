@@ -105,7 +105,7 @@ impl Control {
 /// rotation and an index selection only where the mode has them, a partition the mode has.
 pub(super) fn valid_control(word: u16) -> bool {
     let mode = usize::from(word & 7);
-    let (rotation, select, partition) = (word >> 3 & 3, word >> 5 & 1, u32::from(word >> 8));
+    let (rotation, select, partition) = (word >> 3 & 3, word >> 5 & 1, u32::from(word >> 8 & 63));
     subsets(word) == [3, 2, 3, 2, 1, 1, 1, 2][mode]
         && (rotation == 0 || mode == 4 || mode == 5)
         && (select == 0 || mode == 4)
