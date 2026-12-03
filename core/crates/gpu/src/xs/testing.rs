@@ -4567,7 +4567,12 @@ mod first_frames {
         };
         let all = [u32::MAX, 0, 0, 0, 0, 0];
         let to_read = Texture {
-            sync: sync(D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+            sync: sync(
+                D3D12_BARRIER_SYNC_RENDER_TARGET,
+                D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            ),
             layout_before: D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32,
             layout_after: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32,
             resource: rt.as_raw(),
@@ -4575,7 +4580,12 @@ mod first_frames {
             flags: 0,
         };
         let back = Texture {
-            sync: sync(D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_RENDER_TARGET),
+            sync: sync(
+                D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                D3D12_BARRIER_SYNC_RENDER_TARGET,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            ),
             layout_before: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32,
             layout_after: D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32,
             ..to_read
@@ -4589,7 +4599,11 @@ mod first_frames {
             // SAFETY (all below): Barrier's shape, with barriers alive for each call.
             unsafe {
                 f(l.as_raw(), 1, &group(1, 1, (&raw const to_read).cast()));
-                let mixed = [group(0, 1, (&raw const all_work).cast()), group(2, 1, (&raw const buffer).cast()), group(1, 1, (&raw const every).cast())];
+                let mixed = [
+                    group(0, 1, (&raw const all_work).cast()),
+                    group(2, 1, (&raw const buffer).cast()),
+                    group(1, 1, (&raw const every).cast()),
+                ];
                 f(l.as_raw(), 3, mixed.as_ptr());
                 f(l.as_raw(), 1, &group(1, 1, (&raw const back).cast()));
                 f(l.as_raw(), 0, std::ptr::null());
