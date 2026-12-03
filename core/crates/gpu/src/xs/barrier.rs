@@ -1,6 +1,7 @@
 //! The console's enhanced barriers (`Barrier`, list slot 146) on the host's. The console's
 //! groups, barriers and values are the PC's, except two layouts of its own: `PRESENT` is 31 (the
-//! PC's is 0) and 32 is a generic read the compute queue can reach too. The Core makes and
+//! PC's is 0) and 32 is a generic read the compute queue can reach too, which on a compute list
+//! holds only the reads a compute queue may. The Core makes and
 //! transitions resources in legacy states, and the host takes enhanced barriers on textures only
 //! in the common layout, so texture and buffer barriers become legacy ones through
 //! `ResourceBarrier`'s path: a texture's the transition between its layouts' states, a buffer's
@@ -16,6 +17,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
+use super::allocator::Kind;
 use super::com::{Com, E_NOTIMPL};
 use super::commands::{Barrier, barriers, enhanced, filled_transitions, legacy_global, rec, resource};
 use super::failures;
@@ -69,6 +71,8 @@ const GLOBAL: u32 = 0;
 const TEXTURE: u32 = 1;
 const BUFFER: u32 = 2;
 const UNDEFINED: u32 = u32::MAX;
+/// The console's generic read, which its compute queue reaches too.
+const GENERIC_READ: u32 = 32;
 
 fn host_global(g: &Global) -> D3D12_GLOBAL_BARRIER {
     D3D12_GLOBAL_BARRIER {
@@ -150,19 +154,16 @@ fn legacy(r: &Resource, resource: *mut c_void, subresources: Option<Vec<u32>>, b
 
 /// A texture barrier as legacy ones. To `UNDEFINED`, the texture stays as it is, and only unordered
 /// writes before it are ordered.
-fn texture(t: &Texture) -> Vec<Barrier> {
+fn texture(t: &Texture, compute: bool) -> Vec<Barrier> {
+    let state = |layout: u32| if compute && layout == GENERIC_READ { states::COMPUTE_READ } else { states::state_of_layout(layout) };
     let Some(r) = resource(t.resource) else { return Vec::new() };
     if t.layout_after == UNDEFINED {
-        return if t.layout_before != UNDEFINED && states::state_of_layout(t.layout_before) & UNORDERED != 0 {
-            vec![uav(t.resource)]
-        } else {
-            Vec::new()
-        };
+        return if t.layout_before != UNDEFINED && state(t.layout_before) & UNORDERED != 0 { vec![uav(t.resource)] } else { Vec::new() };
     }
-    let before = (t.layout_before != UNDEFINED).then(|| states::state_of_layout(t.layout_before));
+    let before = (t.layout_before != UNDEFINED).then(|| state(t.layout_before));
     let slices = if r.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(r.desc.DepthOrArraySize) };
     let mips = u32::from(r.desc.MipLevels.max(1));
-    legacy(r, t.resource, subresources(t.range, mips, slices), before, states::state_of_layout(t.layout_after))
+    legacy(r, t.resource, subresources(t.range, mips, slices), before, state(t.layout_after))
 }
 
 /// A buffer barrier as legacy ones. To no access, the buffer stays as it is, and only unordered
@@ -215,7 +216,8 @@ unsafe extern "system" fn barrier(p: *mut Com<GraphicsList>, count: u32, groups:
             }
         }
     }
-    let legacy: Vec<Barrier> = textures.iter().flat_map(texture).chain(buffers.iter().flat_map(buffer)).collect();
+    let compute = rec(p).kind != Kind::Direct;
+    let legacy: Vec<Barrier> = textures.iter().flat_map(|t| texture(t, compute)).chain(buffers.iter().flat_map(buffer)).collect();
     let filled = filled_transitions(legacy.len() as u32, legacy.as_ptr());
     let rec = rec(p);
     rec.record(|l| {

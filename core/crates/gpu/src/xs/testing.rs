@@ -4561,6 +4561,7 @@ mod first_frames {
         let mipped = D3D12_RESOURCE_DESC { MipLevels: 2, ..super::resources::target(64) };
         let mips = super::resources::committed(&d, D3D12_HEAP_TYPE_DEFAULT, &mipped, 0x4);
         let uav = super::resources::committed(&d, D3D12_HEAP_TYPE_DEFAULT, &super::resources::buffer_uav(256), 0x400);
+        let shared = super::resources::committed(&d, D3D12_HEAP_TYPE_DEFAULT, &super::resources::target(64), 0);
         let sync = |sb: D3D12_BARRIER_SYNC, sa: D3D12_BARRIER_SYNC, ab: D3D12_BARRIER_ACCESS, aa: D3D12_BARRIER_ACCESS| Global {
             sync_before: sb.0 as u32,
             sync_after: sa.0 as u32,
@@ -4655,6 +4656,17 @@ mod first_frames {
                 f(l.as_raw(), 1, &group(2, 1, (&raw const first_use).cast()));
                 f(l.as_raw(), 1, &group(2, 1, (&raw const between).cast()));
                 f(l.as_raw(), 0, std::ptr::null());
+            }
+        });
+        let common = D3D12_BARRIER_LAYOUT_COMMON.0 as u32;
+        let compute_read = Texture { layout_before: common, layout_after: 32, resource: shared.as_raw(), ..generic };
+        let compute_back = Texture { layout_before: 32, layout_after: common, ..compute_read };
+        super::resources::run(&d, 2, |l| {
+            let f: unsafe extern "system" fn(*mut c_void, u32, *const Group) = call(l.as_raw(), "Barrier");
+            // SAFETY: Barrier's shape, with the barriers alive for each call.
+            unsafe {
+                f(l.as_raw(), 1, &Group { kind: 1, count: 1, barriers: (&raw const compute_read).cast() });
+                f(l.as_raw(), 1, &Group { kind: 1, count: 1, barriers: (&raw const compute_back).cast() });
             }
         });
         crate::xs::entry::tests::assert_no_debug_errors();
