@@ -646,6 +646,7 @@ unsafe fn create_graphics_from(
         .map(|&(stage, _, native)| {
             let (params, attributes) = match stage {
                 Stage::Vertex => (Some(params.clone()), attributes.clone()),
+                Stage::Mesh => (Some(params.clone()), Vec::new()),
                 _ => (None, Vec::new()),
             };
             let id = ids.iter().find(|(s, _)| *s == stage).map_or("", |(_, id)| id.as_str());
@@ -784,13 +785,21 @@ fn compiled(
     }))
 }
 
-/// Which pixel input row each of the vertex program's parameters feeds (`translate::link`): none without a pixel program.
+/// Which pixel input row each of the vertex or mesh program's parameters feeds (`translate::link`): none without a
+/// pixel program.
 fn linked_parameters(natives: &[(Stage, &Shader<'_>, &NativeProgram)]) -> Result<Vec<(u8, u8)>, Refusal> {
     let of = |want: Stage| natives.iter().find(|(s, ..)| *s == want);
-    let (Some((_, vs, vs_native)), Some((_, ps, ps_native))) = (of(Stage::Vertex), of(Stage::Pixel)) else { return Ok(Vec::new()) };
-    let (StageIo::Vs { outputs, .. }, StageIo::Ps { inputs, .. }) = (&vs_native.io, &ps_native.io) else { return Ok(Vec::new()) };
+    let (Some((stage, vs, vs_native)), Some((_, ps, ps_native))) = (of(Stage::Vertex).or_else(|| of(Stage::Mesh)), of(Stage::Pixel)) else {
+        return Ok(Vec::new());
+    };
+    let outputs = match &vs_native.io {
+        StageIo::Vs { outputs, .. } => outputs,
+        StageIo::Ms(io) => &io.outputs,
+        _ => return Ok(Vec::new()),
+    };
+    let StageIo::Ps { inputs, .. } = &ps_native.io else { return Ok(Vec::new()) };
     translate::link(&vs.outputs, outputs, &ps.inputs, inputs)
-        .map_err(|why| (E_NOTIMPL, format!("the vertex and pixel shaders don't link: {why}")))
+        .map_err(|why| (E_NOTIMPL, format!("the {} and pixel shaders don't link: {why}", stage.name())))
 }
 
 /// What the vertex program's fetch loads for each of its inputs, from `g`'s input layout; none for a vertex program

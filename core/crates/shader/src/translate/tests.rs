@@ -1800,6 +1800,21 @@ fn ms(code: Vec<u32>, clip: bool, topology: u8) -> NativeProgram {
     }
 }
 
+/// A mesh program with a path to its end past no barrier and one past one: a wave that took the first would meet the
+/// end's group barrier at another wave's.
+#[test]
+fn mesh_programs_whose_waves_meet_different_barriers_are_refused() {
+    let mut a = crate::testing::Asm::new();
+    let end = a.label();
+    a.branch("s_cbranch_scc1", end);
+    a.barrier();
+    a.place(end);
+    a.inst(Op::SEndpgm, Fields::Sopp { simm16: 0 });
+    let p = ms(a.finish(), false, 2);
+    let why = "a mesh program whose paths to an end meet different numbers of barriers";
+    assert_eq!(translate(&p).unwrap_err(), Refusal::Form(Op::SBarrier, why));
+}
+
 /// Mesh programs, triangles and lines, with and without clip distances, in both 64-lane layouts.
 #[test]
 fn mesh_programs_translate_to_valid_dxil() {

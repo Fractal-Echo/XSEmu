@@ -382,10 +382,11 @@ unsafe extern "system" fn dispatch_mesh(p: *mut Com<GraphicsList>, x: u32, y: u3
         failed(E_NOTIMPL, SITE, || format!("p = {p:?}, groups = {x} x {y} x {z}: {why}; the dispatch is dropped"));
         return;
     }
-    let issue = |l: &ID3D12GraphicsCommandList| {
-        if let Ok(l6) = l.cast::<ID3D12GraphicsCommandList6>() {
-            // SAFETY: a recording host list with a mesh pipeline set, on a host with mesh shaders.
-            unsafe { l6.DispatchMesh(groups as u32, 1, 1) };
+    let issue = |l: &ID3D12GraphicsCommandList| match l.cast::<ID3D12GraphicsCommandList6>() {
+        // SAFETY: a recording host list with a mesh pipeline set, on a host with mesh shaders.
+        Ok(l6) => unsafe { l6.DispatchMesh(groups as u32, 1, 1) },
+        Err(e) => {
+            failed(e.code().0, SITE, || format!("p = {p:?}: the host list has no DispatchMesh; the dispatch is dropped"));
         }
     };
     draw_with(p, SITE, 0, 0, true, issue);

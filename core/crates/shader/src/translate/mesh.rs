@@ -2,10 +2,10 @@
 //! one vertex and one primitive. One console thread runs on one host lane of a D3D mesh shader, a 64-lane program in
 //! one of the compute layouts (`Layout`), the host group whole host waves as a compute program's is. D3D takes
 //! `WaveSize` on compute shaders alone, so a mesh shader can't ask for the 32-lane host waves the layouts are built
-//! for: the host has to run mesh shaders in waves of 32, as NVIDIA's do, which the pipeline's creation checks.
+//! for: the host has to run mesh shaders in waves of 32, as NVIDIA's do, which the gpu crate's `DispatchMesh` checks.
 //!
 //! What the hardware hands the program: its user SGPRs from s8; in s3 the wave's merged wave info, its index in the
-//! group in bits 24-27 and its lanes in the group in bits 0-7 and 8-15; in v5 the group's index in the dispatch times
+//! group in bits 24-27, the group's waves in bits 28-31 and its lanes in the group in bits 0-7 and 8-15; in v5 the group's index in the dispatch times
 //! the group's threads plus the thread's index in the group (a mesh dispatch is a draw whose vertex index counts the
 //! groups' threads, and every wave reads the group from its first lane's), and 0 in v0-v4. The host dispatches the
 //! console's groups flat, as one row of groups, so `SV_GroupID.x` is the group's index.
@@ -15,11 +15,12 @@
 //! `exp param<n>` give the thread's vertex's outputs as a vertex program's do ([`super::vertex::outputs`]), and
 //! `exp prim` the thread's primitive: its vertices' indices in bits 0-8, 10-18 and 20-28 and a null primitive in bit 31.
 //! The exports go to per-lane export slots under EXEC (a bank per pass). At the program's one end every thread meets at
-//! a group barrier; the counts, each at most the declared maximum, are set (`SetMeshOutputCounts`), then each thread
+//! a group barrier; the counts, each at most the declared maximum and both 0 if either is, are set (`SetMeshOutputCounts`), then each thread
 //! below the vertex count stores its vertex and each below the primitive count its primitive's indices, a null
 //! primitive, one that names a vertex past the count, or one never exported culled (`SV_CullPrimitive`, its indices 0).
 //! Refused by name: a topology other than lines and triangles, a group past 128 threads, a primitive export's second
-//! channel (layer, viewport and shading rate), a per-primitive parameter, 16-bit exports, and any other target.
+//! channel (layer, viewport and shading rate), a per-primitive parameter, 16-bit exports, any other target, and a
+//! program whose paths to an end meet different numbers of `s_barrier`s (each wave meets the end's barrier).
 
 use super::vertex::{self, Source};
 use super::{Ctx, Layout, RN, Refusal, Result, Slot, VGPR};
@@ -29,6 +30,7 @@ use crate::dxil::mesh as ms;
 use crate::dxil::module::{Attr, Const, Global, Type};
 use crate::dxil::{BinOp, Pred, Value};
 use crate::ir::Program;
+use crate::ir::cfg::Term;
 use crate::isa::{Fields, Op};
 
 const POS0: u8 = 12;
@@ -63,6 +65,9 @@ impl Mesh {
         };
         if io.threads == 0 || io.threads > 128 {
             return Err(Refusal::Form(Op::Exp, "a mesh group of no threads or past 128"));
+        }
+        if !barriers_agree(program) {
+            return Err(Refusal::Form(Op::SBarrier, "a mesh program whose paths to an end meet different numbers of barriers"));
         }
         let mut written = [0u8; 64];
         for inst in program.blocks.iter().flat_map(|b| &b.insts) {
@@ -102,6 +107,35 @@ impl Mesh {
 }
 
 /// The slot of export `target`'s component `c` in pass `sub`.
+/// Whether every path from the entry to an end meets the same number of `s_barrier`s (so no loop holds one). Every
+/// wave meets the group barrier at the program's end; a wave that ended past fewer barriers than another would meet
+/// that one at another wave's barrier instead, and read the counts before they are set.
+fn barriers_agree(program: &Program) -> bool {
+    let mut met: Vec<Option<usize>> = vec![None; program.blocks.len()];
+    let (mut work, mut end) = (vec![0usize], None);
+    if let Some(m) = met.first_mut() {
+        *m = Some(0);
+    }
+    while let Some(b) = work.pop() {
+        let (Some(block), Some(Some(before))) = (program.blocks.get(b), met.get(b).copied()) else { return false };
+        let after = before + block.insts.iter().filter(|i| i.op == Op::SBarrier).count();
+        if block.term == Term::End && end.replace(after).is_some_and(|e| e != after) {
+            return false;
+        }
+        for next in block.term.successors().map(|n| n as usize) {
+            match met.get_mut(next) {
+                Some(Some(k)) if *k == after => {}
+                Some(m @ None) => {
+                    *m = Some(after);
+                    work.push(next);
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 fn slot(sub: u8, target: u8, c: u8) -> Slot {
     EXPORTS + 256 * Slot::from(sub) + 4 * Slot::from(target) + Slot::from(c)
 }
@@ -132,7 +166,9 @@ impl Ctx<'_, '_> {
         let past = self.b.cmp(Pred::IUgt, left, per);
         let n = self.b.select(past, per, left);
         let (eight, twenty_four) = (self.i32(8), self.i32(24));
+        let waves = self.i32(i64::from(m.threads.div_ceil(lanes)) << 28);
         let info = self.b.bin(BinOp::Shl, wave, twenty_four);
+        let info = self.b.bin(BinOp::Or, info, waves);
         let gs = self.b.bin(BinOp::Shl, n, eight);
         let info = self.b.bin(BinOp::Or, info, gs);
         let info = self.b.bin(BinOp::Or, info, n);
@@ -211,6 +247,10 @@ impl Ctx<'_, '_> {
         };
         let vertices = field(self, 0, m.info.max_vertices);
         let primitives = field(self, 12, m.info.max_primitives);
+        let zero = self.i32(0);
+        let (no_vertices, no_primitives) = (self.b.cmp(Pred::IEq, vertices, zero), self.b.cmp(Pred::IEq, primitives, zero));
+        let none = self.b.bin(BinOp::Or, no_vertices, no_primitives);
+        let (vertices, primitives) = (self.b.select(none, zero, vertices), self.b.select(none, zero, primitives));
         ms::set_mesh_output_counts(&mut self.b, vertices, primitives);
         let threads = self.mesh_threads.clone();
         for (sub, t) in (0u8..).zip(threads) {
