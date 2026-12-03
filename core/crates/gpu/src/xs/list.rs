@@ -17,7 +17,7 @@ use super::allocator::{Allocator, Kind, Segment};
 use super::binder::{self, Roots};
 use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, Hresult, S_OK, Unknown, downcast};
 use super::device::Device;
-use super::pipeline::{BINDINGS_PARAM, PipelineState, USER_DATA_PARAM, host_root};
+use super::pipeline::{BINDINGS_PARAM, PipelineState, Programs, USER_DATA_PARAM, host_root};
 use xsemu_shader::binding::{Bindings, CODE_ADDRESS_DWORD, MAX_USER_SGPRS};
 use xsemu_shader::container::native::{HwStage, RootParam};
 use xsemu_telemetry::Owner;
@@ -203,18 +203,21 @@ impl Recorder {
         };
         let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
         let pso = &pipeline.inner;
-        let (user, bindings) = self.bind(true, &pso.layout, HwStage::Cs).map_err(|dword| {
+        let Programs::Compute { program, threads } = &pso.programs else {
+            return Err((E_INVALIDARG, "the pipeline set is a graphics pipeline".into()));
+        };
+        let (user, bindings) = self.bind(true, &program.layout, HwStage::Cs).map_err(|dword| {
             (E_NOTIMPL, format!("the program's root layout reaches user-data dword {dword}, past the compute stage's registers"))
         })?;
-        if let Some(k) = binder::unresolved_image_slot(&bindings, &pso.heap_slots) {
+        if let Some(k) = binder::unresolved_image_slot(&bindings, &program.heap_slots) {
             return Err((E_INVALIDARG, format!("the program reads images through root slot {k}, which names no shader-visible heap")));
         }
-        let groups = groups(pso.threads);
+        let groups = groups(*threads);
         let root = host_root(&self.device.inner).map_err(|hr| (hr, "the host has no binding contract root signature".to_string()))?;
         let _scope = owner_scope(Owner::TitleGraphics);
         let r = self.lock();
         let (Some(segment), Some(allocator)) = (r.current.as_ref(), r.allocator.as_ref()) else { return Ok(()) };
-        let code = pso.code.address();
+        let code = program.code.address();
         let mut b0 = [0; CODE_ADDRESS_DWORD as usize + 2];
         b0[..MAX_USER_SGPRS as usize].copy_from_slice(&user);
         b0[CODE_ADDRESS_DWORD as usize..].copy_from_slice(&[code as u32, (code >> 32) as u32]);

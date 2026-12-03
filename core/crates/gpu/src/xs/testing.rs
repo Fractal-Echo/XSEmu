@@ -2341,7 +2341,7 @@ mod compute {
 
     /// Why the host can't run translated programs: they need shader model 6.6, directly indexed heaps (resource
     /// binding tier 3) and 32-lane waves.
-    fn host_lacks() -> Option<String> {
+    pub(super) fn host_lacks() -> Option<String> {
         let device = super::super::entry::tests::host_device()?;
         let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
@@ -2420,6 +2420,24 @@ mod compute {
         let from_stream: FromStream = call(d.as_raw(), "CreatePipelineState");
         // SAFETY: the method's shape.
         assert_eq!(unsafe { from_stream(d.as_raw(), &s, &IID_PIPELINE_STATE, &mut out) }, E_NOTIMPL, "a graphics stream");
+        assert!(out.is_null());
+
+        let create_graphics: unsafe extern "system" fn(*mut c_void, *const u8, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateGraphicsPipelineState");
+        let mut described = vec![0u8; crate::xs::graphics::DESC_BYTES];
+        let mut vertex = |container: &[u8]| {
+            described[8..16].copy_from_slice(&(container.as_ptr() as u64).to_le_bytes());
+            described[16..24].copy_from_slice(&(container.len() as u64).to_le_bytes());
+            // SAFETY: the method's shape, with a description of only a vertex shader.
+            unsafe { create_graphics(d.as_raw(), described.as_ptr(), &IID_PIPELINE_STATE, &mut out) }
+        };
+        assert_eq!(vertex(&dxil_only), E_NOTIMPL, "a vertex shader the Core can't take");
+        assert_eq!(vertex(&cs), E_INVALIDARG, "a vertex shader whose container holds no vertex program");
+        assert!(out.is_null());
+        let vertex_only = [1u64, cs.as_ptr() as u64, cs.len() as u64];
+        let s = StreamDesc { bytes: 24, stream: vertex_only.as_ptr().cast() };
+        // SAFETY: the method's shape.
+        assert_eq!(unsafe { from_stream(d.as_raw(), &s, &IID_PIPELINE_STATE, &mut out) }, E_INVALIDARG, "a graphics stream");
         assert!(out.is_null());
     }
 
@@ -2859,6 +2877,189 @@ mod compute {
         for (t, texel) in got.chunks(4).enumerate() {
             assert!(texel.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-6), "thread {t}: {texel:?}, not {want:?}");
         }
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+}
+
+mod graphics {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::core::Interface;
+
+    use super::*;
+    use crate::xs::compute::subobject;
+    use crate::xs::graphics::{Stage, stream};
+    use crate::xs::pipeline::{graphics_root, host_graphics};
+
+    const VS: &str = "cbuffer U : register(b0) { float4 offset; };
+        float4 main(uint id : SV_VertexID) : SV_Position {
+            float2 p = float2((id << 1) & 2, id & 2);
+            return float4(p * float2(2, -2) + float2(-1, 1) + offset.xy, 0.5, 1);
+        }";
+    const PS: &str = "cbuffer U : register(b0) { float4 color; }; float4 main() : SV_Target { return color; }";
+
+    /// A title's graphics stream: one RGBA8 target blending the source by its alpha, no culling, no depth.
+    fn title_stream() -> Vec<u8> {
+        let mut s = Vec::new();
+        let mut sub = |kind: u32, align: usize, words: &[u32]| {
+            s.extend_from_slice(&kind.to_le_bytes());
+            s.resize(s.len().next_multiple_of(align), 0);
+            s.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+            s.resize(s.len().next_multiple_of(8), 0);
+        };
+        sub(subobject::VS, 8, &[1, 0, 1, 0]);
+        sub(subobject::PS, 8, &[1, 0, 1, 0]);
+        let mut blend = vec![0, 0, 1, 0, 5, 6, 1, 2, 1, 1, 4, 0xF];
+        blend.resize(82, 0);
+        sub(subobject::BLEND, 4, &blend);
+        sub(subobject::RASTERIZER, 4, &[3, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+        sub(subobject::DEPTH_STENCIL, 4, &[0, 0, 8, 0, 0, 1, 1, 1, 8, 1, 1, 1, 8]);
+        sub(subobject::RENDER_TARGET_FORMATS, 4, &[DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32, 0, 0, 0, 0, 0, 0, 0, 1]);
+        s
+    }
+
+    /// A title's graphics stream becomes a host pipeline against the graphics root signature that draws as described:
+    /// the vertex stage's `b0` moves the triangle off the target's left half, the pixel stage's `b0` gives its colour,
+    /// blended over the clear colour by its alpha.
+    #[test]
+    fn a_graphics_stream_becomes_a_host_pipeline_that_draws_as_described() {
+        let Some(d) = title_device() else { return };
+        if let Some(lacks) = super::compute::host_lacks() {
+            super::skip(&format!("the host can't run translated programs ({lacks})"));
+            return;
+        }
+        // SAFETY: the title's device is ours.
+        let device = &unsafe { super::super::com::downcast::<super::super::device::Device>(d.as_raw()) }.unwrap().inner;
+        let host = device.gpu.device.clone();
+        let (vs, ps) = (crate::shader::compile(VS, "main", "vs_5_1").unwrap(), crate::shader::compile(PS, "main", "ps_5_1").unwrap());
+        let g = stream(&title_stream()).unwrap();
+        let pso = host_graphics(device, &g, &[(Stage::Vertex, &vs), (Stage::Pixel, &ps)]).unwrap();
+        let root = graphics_root(device).unwrap();
+
+        let heap = |kind| D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+        let buffer = |bytes: u64| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let target_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 16,
+            Height: 16,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let (mut target, mut constants, mut back): (Option<ID3D12Resource>, Option<ID3D12Resource>, Option<ID3D12Resource>) =
+            (None, None, None);
+        let got = {
+            // SAFETY: valid descriptions and out pointers, host objects that live until the fence below.
+            unsafe {
+                let none = D3D12_HEAP_FLAG_NONE;
+                host.CreateCommittedResource(
+                    &heap(D3D12_HEAP_TYPE_DEFAULT),
+                    none,
+                    &target_desc,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    None,
+                    &mut target,
+                )
+                .unwrap();
+                host.CreateCommittedResource(
+                    &heap(D3D12_HEAP_TYPE_UPLOAD),
+                    none,
+                    &buffer(512),
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut constants,
+                )
+                .unwrap();
+                host.CreateCommittedResource(
+                    &heap(D3D12_HEAP_TYPE_READBACK),
+                    none,
+                    &buffer(4096),
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut back,
+                )
+                .unwrap();
+                let (target, constants, back) = (target.unwrap(), constants.unwrap(), back.unwrap());
+                let mut at = std::ptr::null_mut();
+                constants.Map(0, None, Some(&mut at)).unwrap();
+                let words = std::slice::from_raw_parts_mut(at.cast::<f32>(), 128);
+                words[..4].copy_from_slice(&[1.0, 0.0, 0.0, 0.0]);
+                words[64..68].copy_from_slice(&[1.0, 0.0, 0.0, 0.5]);
+                let rtvs: ID3D12DescriptorHeap = host
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                        NumDescriptors: 1,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let rtv = rtvs.GetCPUDescriptorHandleForHeapStart();
+                host.CreateRenderTargetView(&target, None, rtv);
+                let q: ID3D12CommandQueue = host.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+                let alloc: ID3D12CommandAllocator = host.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let l: ID3D12GraphicsCommandList = host.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &pso).unwrap();
+                l.ClearRenderTargetView(rtv, &[0.0, 0.0, 1.0, 1.0], None);
+                l.OMSetRenderTargets(1, Some(&rtv), false, None);
+                l.RSSetViewports(&[D3D12_VIEWPORT { Width: 16.0, Height: 16.0, MaxDepth: 1.0, ..Default::default() }]);
+                l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { right: 16, bottom: 16, ..Default::default() }]);
+                l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                l.SetDescriptorHeaps(&[Some(device.bindless.heap.clone()), Some(device.bindless.sampler_heap.clone())]);
+                l.SetGraphicsRootSignature(&root);
+                let base = constants.GetGPUVirtualAddress();
+                for (param, stage) in Stage::ALL.iter().enumerate() {
+                    let cb = if *stage == Stage::Pixel { base + 256 } else { base };
+                    l.SetGraphicsRootConstantBufferView(param as u32, cb);
+                }
+                l.SetGraphicsRootConstantBufferView(Stage::ALL.len() as u32, base);
+                l.DrawInstanced(3, 1, 0, 0);
+                l.ResourceBarrier(&[crate::d3d::transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: 16,
+                        Height: 16,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                };
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&target),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                l.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                l.Close().unwrap();
+                q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+                let done: ID3D12Fence = host.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                q.Signal(&done, 1).unwrap();
+                done.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+                let mut at = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut at)).unwrap();
+                std::slice::from_raw_parts(at.cast::<u8>(), 4096).to_vec()
+            }
+        };
+        let pixel = |x: usize, y: usize| &got[y * 256 + x * 4..][..4];
+        assert_eq!(pixel(3, 8), [0, 0, 255, 255], "left of the moved triangle: the clear colour");
+        let blended = pixel(12, 8);
+        assert!(blended[0].abs_diff(128) <= 1 && blended[1] == 0 && blended[2].abs_diff(128) <= 1, "{blended:?}");
+        assert!(blended[3].abs_diff(128) <= 1, "alpha by ONE and ZERO: {blended:?}");
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 }

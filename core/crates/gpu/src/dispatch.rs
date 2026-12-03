@@ -368,6 +368,8 @@ impl Warp {
             uav_offset: UAV_OFFSET,
             resource_remap: RESOURCE_REMAP,
             tables: bound.tables,
+            start_instance: 0,
+            vertex_buffers: 0,
         };
         let resource_remap = if bound.remap.is_empty() { &[NULL_VIEW][..] } else { bound.remap };
         let directory = packed.directory(MEMORY_VIEW, MEMORY_UAV);

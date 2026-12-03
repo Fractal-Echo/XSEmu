@@ -78,6 +78,8 @@ pub struct Device {
     dxgi: OnceLock<ComPtr<DxgiDevice>>,
     /// The binding contract's host root signature, made with the first pipeline (`pipeline::host_root`).
     pub compute_root: OnceLock<Result<ID3D12RootSignature, Hresult>>,
+    /// Its graphics form, with a `b0` per stage (`pipeline::graphics_root`).
+    pub graphics_root: OnceLock<Result<ID3D12RootSignature, Hresult>>,
     /// The copies of pipelines' program code translated programs read (`s_getpc_b64`).
     pub code: super::code::CodeArena,
     _null_constant_buffer: Region,
@@ -168,6 +170,7 @@ impl Device {
             raw_views: Mutex::new(HashMap::new()),
             dxgi: OnceLock::new(),
             compute_root: OnceLock::new(),
+            graphics_root: OnceLock::new(),
             code: Default::default(),
             _null_constant_buffer: null_cb,
         })
@@ -230,6 +233,8 @@ impl Class for Device {
             ("EnqueueMakeResident", enqueue_make_resident as *const () as usize),
             ("SetEventOnMultipleFenceCompletion", event_on_fences as *const () as usize),
             ("CreatePipelineLibrary", create_pipeline_library as *const () as usize),
+            ("CreateGraphicsPipelineState", super::pipeline::create_graphics as *const () as usize),
+            ("CreateGraphicsPipelineStateX", super::pipeline::create_graphics_x as *const () as usize),
             ("CreateComputePipelineState", super::pipeline::create_compute as *const () as usize),
             ("CreateComputePipelineStateX", super::pipeline::create_compute_x as *const () as usize),
             ("CreatePipelineState", super::pipeline::create_from_stream as *const () as usize),

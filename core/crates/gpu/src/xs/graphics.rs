@@ -1,0 +1,696 @@
+//! Graphics pipelines in plain Rust: what a title's description or pipeline-state stream asks for, read into one form
+//! that `pipeline.rs` builds on the host. Both have the PC's layouts, the stream with the console's subobject numbering
+//! (`compute::subobject`); a value only the console has, which the host can't express, is refused by name.
+
+use super::com::{E_INVALIDARG, E_NOTIMPL};
+use xsemu_shader::container::HwStage;
+
+use super::compute::{Refused, subobject};
+
+/// A shader's bytecode as the title passes it: its address and size, 0 for none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bytecode {
+    pub at: u64,
+    pub bytes: u64,
+}
+
+/// `D3D12_RENDER_TARGET_BLEND_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TargetBlend {
+    pub enable: u32,
+    pub logic_enable: u32,
+    pub src: u32,
+    pub dst: u32,
+    pub op: u32,
+    pub src_alpha: u32,
+    pub dst_alpha: u32,
+    pub op_alpha: u32,
+    pub logic_op: u32,
+    pub write_mask: u8,
+    pub _pad: [u8; 3],
+}
+
+/// `D3D12_BLEND_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Blend {
+    pub alpha_to_coverage: u32,
+    pub independent: u32,
+    pub targets: [TargetBlend; 8],
+}
+
+/// `D3D12_RASTERIZER_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rasterizer {
+    pub fill: u32,
+    pub cull: u32,
+    pub front_ccw: u32,
+    pub depth_bias: i32,
+    pub depth_bias_clamp: f32,
+    pub slope_scaled_depth_bias: f32,
+    pub depth_clip: u32,
+    pub multisample: u32,
+    pub antialiased_lines: u32,
+    pub forced_sample_count: u32,
+    pub conservative: u32,
+}
+
+/// One face of `D3D12_DEPTH_STENCIL_DESC2`, `D3D12_DEPTH_STENCILOP_DESC1`: the older descriptions' faces with
+/// their desc's two masks.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Face {
+    pub fail: u32,
+    pub depth_fail: u32,
+    pub pass: u32,
+    pub func: u32,
+    pub read_mask: u8,
+    pub write_mask: u8,
+    pub _pad: [u8; 2],
+}
+
+/// `D3D12_DEPTH_STENCIL_DESC2`, which every older depth-stencil description is a case of.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DepthStencil {
+    pub depth_enable: u32,
+    pub depth_write_mask: u32,
+    pub depth_func: u32,
+    pub stencil_enable: u32,
+    pub front: Face,
+    pub back: Face,
+    pub depth_bounds: u32,
+}
+
+/// A graphics pipeline as the title describes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Graphics {
+    /// The console root signature's pointer, 0 for none.
+    pub root_signature: u64,
+    pub vs: Bytecode,
+    pub ps: Bytecode,
+    pub ds: Bytecode,
+    pub hs: Bytecode,
+    pub gs: Bytecode,
+    pub amplification: Bytecode,
+    pub mesh: Bytecode,
+    /// Stream output declarations: their number.
+    pub stream_output_entries: u32,
+    pub blend: Blend,
+    pub sample_mask: u32,
+    pub rasterizer: Rasterizer,
+    pub depth_stencil: DepthStencil,
+    /// `D3D12_INPUT_ELEMENT_DESC`s: their address and number.
+    pub input_layout: (u64, u32),
+    pub strip_cut: u32,
+    pub topology: u32,
+    pub targets: u32,
+    pub target_formats: [u32; 8],
+    pub depth_format: u32,
+    /// `DXGI_SAMPLE_DESC`: count and quality.
+    pub samples: [u32; 2],
+    /// View instances asked for, 0 for none.
+    pub view_instances: u32,
+    /// The pipeline's flags, the console's included.
+    pub flags: u32,
+}
+
+/// The console's primitive topology types the PC doesn't have: rectangles and quads.
+const TOPOLOGY_RECT: u32 = 0x13;
+const TOPOLOGY_QUAD: u32 = 0x20;
+/// The PC's last stencil operation, `DECR`; the console's `ONE` to `XNOR` follow it.
+const LAST_PC_STENCIL_OP: u32 = 8;
+
+fn refuse<T>(hr: i32, why: impl Into<String>) -> Result<T, Refused> {
+    Err(Refused { hr, why: why.into() })
+}
+
+/// A plain value of the PC's layout at `at` in `bytes`, any bit pattern valid.
+fn value<T: Copy + Default>(bytes: &[u8], at: usize) -> Option<T> {
+    let b = bytes.get(at..at + size_of::<T>())?;
+    let mut v = T::default();
+    // SAFETY: `b` holds size_of::<T>() bytes and every T this module reads is plain integers and floats.
+    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (&raw mut v).cast::<u8>(), b.len()) };
+    Some(v)
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    value(bytes, at)
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
+    value(bytes, at)
+}
+
+fn bytecode_at(bytes: &[u8], at: usize) -> Option<Bytecode> {
+    Some(Bytecode { at: u64_at(bytes, at)?, bytes: u64_at(bytes, at + 8)? })
+}
+
+/// `D3D12_GRAPHICS_PIPELINE_STATE_DESC`'s size and its fields' offsets.
+pub const DESC_BYTES: usize = 656;
+mod at {
+    pub const SHADERS: usize = 8;
+    pub const STREAM_OUTPUT_ENTRIES: usize = 96;
+    pub const BLEND: usize = 120;
+    pub const SAMPLE_MASK: usize = 448;
+    pub const RASTERIZER: usize = 452;
+    pub const DEPTH_STENCIL: usize = 496;
+    pub const INPUT_LAYOUT: usize = 552;
+    pub const STRIP_CUT: usize = 568;
+    pub const TOPOLOGY: usize = 572;
+    pub const TARGETS: usize = 576;
+    pub const TARGET_FORMATS: usize = 580;
+    pub const DEPTH_FORMAT: usize = 612;
+    pub const SAMPLES: usize = 616;
+    pub const FLAGS: usize = 648;
+}
+
+/// The PC's layouts, which the console shares, are what this module reads.
+#[cfg(windows)]
+const _: () = {
+    use std::mem::offset_of;
+    use windows::Win32::Graphics::Direct3D12::*;
+    type D = D3D12_GRAPHICS_PIPELINE_STATE_DESC;
+    assert!(size_of::<D>() == DESC_BYTES);
+    assert!(offset_of!(D, VS) == at::SHADERS && offset_of!(D, StreamOutput) + 8 == at::STREAM_OUTPUT_ENTRIES);
+    assert!(offset_of!(D, BlendState) == at::BLEND && offset_of!(D, SampleMask) == at::SAMPLE_MASK);
+    assert!(offset_of!(D, RasterizerState) == at::RASTERIZER && offset_of!(D, DepthStencilState) == at::DEPTH_STENCIL);
+    assert!(offset_of!(D, InputLayout) == at::INPUT_LAYOUT && offset_of!(D, IBStripCutValue) == at::STRIP_CUT);
+    assert!(offset_of!(D, PrimitiveTopologyType) == at::TOPOLOGY && offset_of!(D, NumRenderTargets) == at::TARGETS);
+    assert!(offset_of!(D, RTVFormats) == at::TARGET_FORMATS && offset_of!(D, DSVFormat) == at::DEPTH_FORMAT);
+    assert!(offset_of!(D, SampleDesc) == at::SAMPLES && offset_of!(D, Flags) == at::FLAGS);
+    assert!(size_of::<D3D12_BLEND_DESC>() == size_of::<Blend>() && size_of::<D3D12_RASTERIZER_DESC>() == size_of::<Rasterizer>());
+    assert!(size_of::<D3D12_RASTERIZER_DESC1>() == 44 && size_of::<D3D12_RASTERIZER_DESC2>() == 40);
+    assert!(size_of::<D3D12_DEPTH_STENCIL_DESC>() == 52 && size_of::<D3D12_DEPTH_STENCIL_DESC1>() == 56);
+    assert!(size_of::<D3D12_DEPTH_STENCIL_DESC2>() == size_of::<DepthStencil>());
+    assert!(size_of::<D3D12_STREAM_OUTPUT_DESC>() == 32 && size_of::<D3D12_RT_FORMAT_ARRAY>() == 36);
+    assert!(size_of::<D3D12_VIEW_INSTANCING_DESC>() == 24 && size_of::<D3D12_INPUT_LAYOUT_DESC>() == 16);
+};
+
+/// `D3D12_DEPTH_STENCIL_DESC`'s two masks applied to both faces, from its 52 bytes at `at` (and the depth bounds
+/// test after them for `D3D12_DEPTH_STENCIL_DESC1`).
+fn depth_stencil(bytes: &[u8], at: usize, bounds: bool) -> Option<DepthStencil> {
+    let face = |f: usize, read_mask, write_mask| -> Option<Face> {
+        let w = |k: usize| u32_at(bytes, at + f + 4 * k);
+        Some(Face { fail: w(0)?, depth_fail: w(1)?, pass: w(2)?, func: w(3)?, read_mask, write_mask, _pad: [0; 2] })
+    };
+    let (read, write) = (*bytes.get(at + 16)?, *bytes.get(at + 17)?);
+    Some(DepthStencil {
+        depth_enable: u32_at(bytes, at)?,
+        depth_write_mask: u32_at(bytes, at + 4)?,
+        depth_func: u32_at(bytes, at + 8)?,
+        stencil_enable: u32_at(bytes, at + 12)?,
+        front: face(20, read, write)?,
+        back: face(36, read, write)?,
+        depth_bounds: if bounds { u32_at(bytes, at + 52)? } else { 0 },
+    })
+}
+
+/// A `D3D12_RASTERIZER_DESC1` or `2` at `at` (`DESC1` the PC's fields with a float depth bias, `DESC2` with a line
+/// rasterization mode for the multisample and antialiased-line switches and no forced sample count's neighbour moved),
+/// as a `D3D12_RASTERIZER_DESC`: the bias rounded to whole steps of the depth format's resolution, and both quadrilateral
+/// line modes the multisample switch (its 1.4-pixel lines).
+fn rasterizer_float(bytes: &[u8], at: usize, line_mode: bool) -> Option<Rasterizer> {
+    let w = |k: usize| u32_at(bytes, at + 4 * k);
+    let f = |k: usize| Some(f32::from_bits(w(k)?));
+    let (multisample, antialiased_lines, rest) = match line_mode {
+        false => (w(7)?, w(8)?, 9),
+        true => match w(7)? {
+            1 => (0, 1, 8),
+            2 | 3 => (1, 0, 8),
+            _ => (0, 0, 8),
+        },
+    };
+    Some(Rasterizer {
+        fill: w(0)?,
+        cull: w(1)?,
+        front_ccw: w(2)?,
+        depth_bias: f(3)?.round() as i32,
+        depth_bias_clamp: f(4)?,
+        slope_scaled_depth_bias: f(5)?,
+        depth_clip: w(6)?,
+        multisample,
+        antialiased_lines,
+        forced_sample_count: w(rest)?,
+        conservative: w(rest + 1)?,
+    })
+}
+
+/// Reads a `D3D12_GRAPHICS_PIPELINE_STATE_DESC`, checked.
+pub fn desc(d: &[u8]) -> Result<Graphics, Refused> {
+    let read = || -> Option<Graphics> {
+        let shader = |k: usize| bytecode_at(d, at::SHADERS + 16 * k);
+        let mut target_formats = [0; 8];
+        for (k, f) in target_formats.iter_mut().enumerate() {
+            *f = u32_at(d, at::TARGET_FORMATS + 4 * k)?;
+        }
+        Some(Graphics {
+            root_signature: u64_at(d, 0)?,
+            vs: shader(0)?,
+            ps: shader(1)?,
+            ds: shader(2)?,
+            hs: shader(3)?,
+            gs: shader(4)?,
+            stream_output_entries: u32_at(d, at::STREAM_OUTPUT_ENTRIES)?,
+            blend: value(d, at::BLEND)?,
+            sample_mask: u32_at(d, at::SAMPLE_MASK)?,
+            rasterizer: value(d, at::RASTERIZER)?,
+            depth_stencil: depth_stencil(d, at::DEPTH_STENCIL, false)?,
+            input_layout: (u64_at(d, at::INPUT_LAYOUT)?, u32_at(d, at::INPUT_LAYOUT + 8)?),
+            strip_cut: u32_at(d, at::STRIP_CUT)?,
+            topology: u32_at(d, at::TOPOLOGY)?,
+            targets: u32_at(d, at::TARGETS)?,
+            target_formats,
+            depth_format: u32_at(d, at::DEPTH_FORMAT)?,
+            samples: [u32_at(d, at::SAMPLES)?, u32_at(d, at::SAMPLES + 4)?],
+            flags: u32_at(d, at::FLAGS)?,
+            ..Graphics::default()
+        })
+    };
+    let Some(g) = read() else { return refuse(E_INVALIDARG, format!("the description is shorter than {DESC_BYTES} bytes")) };
+    check(g)
+}
+
+/// A subobject's value: its size and alignment in the stream, or `None` for a type whose layout isn't known.
+fn shape(kind: u32) -> Option<(usize, usize)> {
+    use subobject::*;
+    Some(match kind {
+        ROOT_SIGNATURE => (8, 8),
+        VS | PS | DS | HS | GS | CS | AS | MS => (16, 8),
+        STREAM_OUTPUT => (32, 8),
+        BLEND => (328, 4),
+        SAMPLE_MASK | IB_STRIP_CUT_VALUE | PRIMITIVE_TOPOLOGY | DEPTH_STENCIL_FORMAT | NODE_MASK | FLAGS => (4, 4),
+        RASTERIZER | RASTERIZER1 => (44, 4),
+        RASTERIZER2 => (40, 4),
+        DEPTH_STENCIL => (52, 4),
+        DEPTH_STENCIL1 => (56, 4),
+        DEPTH_STENCIL2 => (60, 4),
+        INPUT_LAYOUT | CACHED_PSO => (16, 8),
+        RENDER_TARGET_FORMATS => (36, 4),
+        SAMPLE_DESC => (8, 4),
+        VIEW_INSTANCING => (24, 8),
+        _ => return None,
+    })
+}
+
+/// A pipeline-state stream's subobjects in order, each its type and value, without allocating. Each is its type, then
+/// its value at the value's alignment, the whole padded to 8 bytes. A type whose layout isn't known ends the stream with
+/// `E_NOTIMPL` for the console's own (its pixel-shader options, depth-stencil options, graphics and compute shader
+/// limits and tessellation parameters), else `E_INVALIDARG`.
+pub fn subobjects(stream: &[u8]) -> impl Iterator<Item = Result<(u32, &[u8]), Refused>> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        if at >= stream.len() {
+            return None;
+        }
+        let next = (|| {
+            let Some(kind) = u32_at(stream, at) else { return refuse(E_INVALIDARG, "the stream ends inside a subobject") };
+            let Some((size, align)) = shape(kind) else {
+                return match kind {
+                    0x19..=0x1d => refuse(E_NOTIMPL, format!("stream subobject {kind:#x}, one of the console's whose layout isn't known")),
+                    _ => refuse(E_INVALIDARG, format!("unknown stream subobject {kind:#x}")),
+                };
+            };
+            let start = (at + 4).next_multiple_of(align);
+            let Some(v) = stream.get(start..start + size) else {
+                return refuse(E_INVALIDARG, format!("the stream ends inside subobject {kind:#x}"));
+            };
+            at = (start + size).next_multiple_of(8);
+            Ok((kind, v))
+        })();
+        if next.is_err() {
+            at = stream.len();
+        }
+        Some(next)
+    })
+}
+
+/// Reads a graphics pipeline-state stream, checked. Subobjects the stream doesn't hold keep the PC's defaults: no
+/// blending, writes of every channel, every sample, solid back-face culling with depth clip, depth testing with
+/// `LESS`, stencil off, triangles, one sample.
+pub fn stream(stream: &[u8]) -> Result<Graphics, Refused> {
+    use subobject::*;
+    let mut g = Graphics { sample_mask: u32::MAX, samples: [1, 0], topology: 3, ..Graphics::default() };
+    g.blend.targets = [TargetBlend {
+        src: 2,
+        dst: 1,
+        op: 1,
+        src_alpha: 2,
+        dst_alpha: 1,
+        op_alpha: 1,
+        logic_op: 4,
+        write_mask: 0xF,
+        ..TargetBlend::default()
+    }; 8];
+    g.rasterizer = Rasterizer { fill: 3, cull: 3, depth_clip: 1, ..Rasterizer::default() };
+    let face = Face { fail: 1, depth_fail: 1, pass: 1, func: 8, read_mask: 0xFF, write_mask: 0xFF, _pad: [0; 2] };
+    g.depth_stencil =
+        DepthStencil { depth_enable: 1, depth_write_mask: 1, depth_func: 2, front: face, back: face, ..DepthStencil::default() };
+    for sub in subobjects(stream) {
+        let (kind, v) = sub?;
+        let w = |k: usize| u32_at(v, 4 * k).expect("in the subobject");
+        let shader = || bytecode_at(v, 0).expect("in the subobject");
+        match kind {
+            ROOT_SIGNATURE => g.root_signature = u64_at(v, 0).expect("in the subobject"),
+            VS => g.vs = shader(),
+            PS => g.ps = shader(),
+            DS => g.ds = shader(),
+            HS => g.hs = shader(),
+            GS => g.gs = shader(),
+            AS => g.amplification = shader(),
+            MS => g.mesh = shader(),
+            CS => return refuse(E_INVALIDARG, "a compute shader in a graphics stream"),
+            STREAM_OUTPUT => g.stream_output_entries = w(2),
+            BLEND => g.blend = value(v, 0).expect("in the subobject"),
+            SAMPLE_MASK => g.sample_mask = w(0),
+            RASTERIZER => g.rasterizer = value(v, 0).expect("in the subobject"),
+            RASTERIZER1 => g.rasterizer = rasterizer_float(v, 0, false).expect("in the subobject"),
+            RASTERIZER2 => g.rasterizer = rasterizer_float(v, 0, true).expect("in the subobject"),
+            DEPTH_STENCIL => g.depth_stencil = depth_stencil(v, 0, false).expect("in the subobject"),
+            DEPTH_STENCIL1 => g.depth_stencil = depth_stencil(v, 0, true).expect("in the subobject"),
+            DEPTH_STENCIL2 => g.depth_stencil = value(v, 0).expect("in the subobject"),
+            INPUT_LAYOUT => g.input_layout = (u64_at(v, 0).expect("in the subobject"), w(2)),
+            IB_STRIP_CUT_VALUE => g.strip_cut = w(0),
+            PRIMITIVE_TOPOLOGY => g.topology = w(0),
+            RENDER_TARGET_FORMATS => {
+                g.target_formats = std::array::from_fn(w);
+                g.targets = w(8);
+            }
+            DEPTH_STENCIL_FORMAT => g.depth_format = w(0),
+            SAMPLE_DESC => g.samples = [w(0), w(1)],
+            FLAGS => g.flags = w(0),
+            VIEW_INSTANCING => g.view_instances = w(0),
+            _ => {}
+        }
+    }
+    check(g)
+}
+
+/// `g`, or the reason the host can't build it: a value only the console has, or stages that don't make a pipeline.
+fn check(g: Graphics) -> Result<Graphics, Refused> {
+    if matches!(g.topology, TOPOLOGY_RECT | TOPOLOGY_QUAD) {
+        let name = if g.topology == TOPOLOGY_RECT { "rectangles" } else { "quads" };
+        return refuse(E_NOTIMPL, format!("the console's primitive topology type {:#x} ({name})", g.topology));
+    }
+    let ds = &g.depth_stencil;
+    if ds.stencil_enable != 0 {
+        for (side, f) in [("front", &ds.front), ("back", &ds.back)] {
+            if let Some(op) = [f.fail, f.depth_fail, f.pass].into_iter().find(|&op| op > LAST_PC_STENCIL_OP) {
+                return refuse(E_NOTIMPL, format!("the console's stencil operation {op:#x} on the {side} face"));
+            }
+        }
+    }
+    if g.targets > 8 {
+        return refuse(E_INVALIDARG, format!("{} render targets", g.targets));
+    }
+    let mesh = g.mesh.at != 0;
+    if mesh && [g.vs, g.ds, g.hs, g.gs].iter().any(|s| s.at != 0) {
+        return refuse(E_INVALIDARG, "a mesh shader beside vertex-pipeline stages");
+    }
+    if !mesh && g.vs.at == 0 {
+        return refuse(E_INVALIDARG, "no vertex or mesh shader");
+    }
+    if !mesh && g.amplification.at != 0 {
+        return refuse(E_INVALIDARG, "an amplification shader without a mesh shader");
+    }
+    Ok(g)
+}
+
+/// The graphics stages the Core builds, each with the root parameter of the host's graphics root signature that holds
+/// its `b0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Vertex,
+    Pixel,
+    Mesh,
+    Amplification,
+}
+
+impl Stage {
+    pub const ALL: [Stage; 4] = [Stage::Vertex, Stage::Pixel, Stage::Mesh, Stage::Amplification];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::Vertex => "vertex",
+            Stage::Pixel => "pixel",
+            Stage::Mesh => "mesh",
+            Stage::Amplification => "amplification",
+        }
+    }
+
+    /// The hardware stages a container for this stage holds its program as, in the order the Core looks for them: a
+    /// vertex program may be compiled as a primitive shader (NGG), which runs as the merged GS stage.
+    pub fn hardware(self) -> &'static [HwStage] {
+        match self {
+            Stage::Vertex => &[HwStage::Vs, HwStage::Gs],
+            Stage::Pixel => &[HwStage::Ps],
+            Stage::Mesh => &[HwStage::Ms],
+            Stage::Amplification => &[HwStage::Cs],
+        }
+    }
+
+    /// The host stream subobject that carries this stage's DXIL (the PC's numbering).
+    fn host_subobject(self) -> u32 {
+        match self {
+            Stage::Vertex => 1,
+            Stage::Pixel => 2,
+            Stage::Amplification => 0x18,
+            Stage::Mesh => 0x19,
+        }
+    }
+}
+
+impl Graphics {
+    /// The stages it has, with their bytecode.
+    pub fn stages(&self) -> Vec<(Stage, Bytecode)> {
+        let of = |s| match s {
+            Stage::Vertex => self.vs,
+            Stage::Pixel => self.ps,
+            Stage::Mesh => self.mesh,
+            Stage::Amplification => self.amplification,
+        };
+        Stage::ALL.into_iter().map(|s| (s, of(s))).filter(|(_, b)| b.at != 0).collect()
+    }
+
+    /// Why the Core can't build it yet, a valid pipeline the host could make: tessellation, geometry shaders, stream
+    /// output and view instancing.
+    pub fn unbuilt(&self) -> Option<&'static str> {
+        if [self.hs, self.ds].iter().any(|s| s.at != 0) {
+            Some("tessellation stages")
+        } else if self.gs.at != 0 {
+            Some("a geometry shader")
+        } else if self.stream_output_entries != 0 {
+            Some("stream output")
+        } else if self.view_instances != 0 {
+            Some("view instancing")
+        } else {
+            None
+        }
+    }
+}
+
+/// The host's pipeline-state stream for `g` with the root signature `root` and each stage's translated DXIL (address
+/// and size), as 8-byte words so the stream is aligned. It has no input layout, since translated vertex programs fetch
+/// their own vertices, and no topology or strip cut for a mesh pipeline. Its depth-stencil state is
+/// `D3D12_DEPTH_STENCIL_DESC1` when both faces share their masks, which every host takes, else `DESC2`.
+pub fn host_stream(g: &Graphics, root: u64, shaders: &[(Stage, u64, u64)]) -> Vec<u64> {
+    fn push(s: &mut Vec<u8>, kind: u32, align: usize, value: &[u8]) {
+        s.extend_from_slice(&kind.to_le_bytes());
+        s.resize(s.len().next_multiple_of(align), 0);
+        s.extend_from_slice(value);
+        s.resize(s.len().next_multiple_of(8), 0);
+    }
+    fn raw<T: Copy>(v: &T) -> &[u8] {
+        // SAFETY: a plain value's bytes, for its size.
+        unsafe { std::slice::from_raw_parts((v as *const T).cast::<u8>(), size_of::<T>()) }
+    }
+    let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    let mut s = Vec::new();
+    push(&mut s, 0, 8, &root.to_le_bytes());
+    for &(stage, at, bytes) in shaders {
+        push(&mut s, stage.host_subobject(), 8, &[at.to_le_bytes(), bytes.to_le_bytes()].concat());
+    }
+    push(&mut s, 8, 4, raw(&g.blend));
+    push(&mut s, 9, 4, &g.sample_mask.to_le_bytes());
+    push(&mut s, 10, 4, raw(&g.rasterizer));
+    let ds = &g.depth_stencil;
+    let (f, b) = (&ds.front, &ds.back);
+    if (f.read_mask, f.write_mask) == (b.read_mask, b.write_mask) {
+        let masks = u32::from(f.read_mask) | u32::from(f.write_mask) << 8;
+        let head = [ds.depth_enable, ds.depth_write_mask, ds.depth_func, ds.stencil_enable, masks];
+        let faces = [f.fail, f.depth_fail, f.pass, f.func, b.fail, b.depth_fail, b.pass, b.func, ds.depth_bounds];
+        push(&mut s, 21, 4, &words(&[&head[..], &faces[..]].concat()));
+    } else {
+        push(&mut s, 0x1a, 4, raw(ds));
+    }
+    if g.mesh.at == 0 {
+        push(&mut s, 13, 4, &g.strip_cut.to_le_bytes());
+        push(&mut s, 14, 4, &g.topology.to_le_bytes());
+    }
+    let formats: Vec<u32> = g.target_formats.iter().copied().chain([g.targets]).collect();
+    push(&mut s, 15, 4, &words(&formats));
+    push(&mut s, 16, 4, &g.depth_format.to_le_bytes());
+    push(&mut s, 17, 4, &words(&g.samples));
+    s.chunks(8).map(|c| u64::from_le_bytes(c.try_into().expect("8-byte padded"))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const _: () = assert!(size_of::<Blend>() == 328 && size_of::<Rasterizer>() == 44 && size_of::<DepthStencil>() == 60);
+
+    fn put(d: &mut [u8], at: usize, words: &[u32]) {
+        for (k, w) in words.iter().enumerate() {
+            d[at + 4 * k..at + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    /// A description of a vertex and a pixel shader, one target, a depth buffer with stencil, blending on target 0.
+    fn described() -> Vec<u8> {
+        let mut d = vec![0u8; DESC_BYTES];
+        put(&mut d, 0, &[0x1000, 0]);
+        put(&mut d, at::SHADERS, &[0x2000, 0, 64, 0, 0x3000, 0, 32, 0]);
+        put(&mut d, at::BLEND, &[1, 0, 1, 0, 5, 6, 1, 2, 1, 1, 4, 0xF]);
+        put(&mut d, at::SAMPLE_MASK, &[u32::MAX, 3, 3, 1, (-4i32) as u32, 0.5f32.to_bits(), 2.0f32.to_bits(), 1, 0, 0, 0, 0]);
+        put(&mut d, at::DEPTH_STENCIL, &[1, 1, 4, 1, 0x0F_F0, 1, 3, 3, 8, 2, 1, 1, 7]);
+        put(&mut d, at::INPUT_LAYOUT, &[0x4000, 0, 2, 0, 0, 3, 1, 28]);
+        put(&mut d, at::DEPTH_FORMAT, &[45, 4, 0]);
+        put(&mut d, at::FLAGS, &[0x10_0000]);
+        d
+    }
+
+    #[test]
+    fn a_description_reads_into_the_pipelines_form() {
+        let g = desc(&described()).unwrap();
+        assert_eq!((g.root_signature, g.vs, g.ps), (0x1000, Bytecode { at: 0x2000, bytes: 64 }, Bytecode { at: 0x3000, bytes: 32 }));
+        assert_eq!((g.ds, g.hs, g.gs, g.mesh), (Bytecode::default(), Bytecode::default(), Bytecode::default(), Bytecode::default()));
+        let t = TargetBlend {
+            enable: 1,
+            src: 5,
+            dst: 6,
+            op: 1,
+            src_alpha: 2,
+            dst_alpha: 1,
+            op_alpha: 1,
+            logic_op: 4,
+            write_mask: 0xF,
+            ..TargetBlend::default()
+        };
+        assert_eq!((g.blend.alpha_to_coverage, g.blend.targets[0]), (1, t));
+        assert_eq!(g.sample_mask, u32::MAX);
+        assert_eq!((g.rasterizer.fill, g.rasterizer.cull, g.rasterizer.front_ccw, g.rasterizer.depth_bias), (3, 3, 1, -4));
+        assert_eq!((g.rasterizer.depth_bias_clamp, g.rasterizer.slope_scaled_depth_bias, g.rasterizer.depth_clip), (0.5, 2.0, 1));
+        let ds = g.depth_stencil;
+        assert_eq!((ds.depth_enable, ds.depth_write_mask, ds.depth_func, ds.stencil_enable), (1, 1, 4, 1));
+        assert_eq!(ds.front, Face { fail: 1, depth_fail: 3, pass: 3, func: 8, read_mask: 0xF0, write_mask: 0x0F, _pad: [0; 2] });
+        assert_eq!((ds.back.fail, ds.back.func, ds.back.read_mask), (2, 7, 0xF0));
+        assert_eq!((g.input_layout, g.strip_cut, g.topology, g.targets), ((0x4000, 2), 0, 3, 1));
+        assert_eq!((g.target_formats[0], g.depth_format, g.samples, g.flags), (28, 45, [4, 0], 0x10_0000));
+
+        assert_eq!(desc(&described()[..DESC_BYTES - 8]).unwrap_err().hr, E_INVALIDARG);
+    }
+
+    #[test]
+    fn values_only_the_console_has_are_refused_by_name() {
+        let mut d = described();
+        put(&mut d, at::TOPOLOGY, &[TOPOLOGY_QUAD]);
+        let r = desc(&d).unwrap_err();
+        assert_eq!((r.hr, r.why.as_str()), (E_NOTIMPL, "the console's primitive topology type 0x20 (quads)"));
+        let mut d = described();
+        put(&mut d, at::DEPTH_STENCIL + 36, &[1, 0xC]);
+        let r = desc(&d).unwrap_err();
+        assert_eq!((r.hr, r.why.as_str()), (E_NOTIMPL, "the console's stencil operation 0xc on the back face"));
+        put(&mut d, at::DEPTH_STENCIL + 12, &[0]);
+        assert!(desc(&d).is_ok(), "stencil off: its operations aren't used");
+        let mut d = described();
+        put(&mut d, at::SHADERS, &[0, 0]);
+        assert_eq!(desc(&d).unwrap_err().why, "no vertex or mesh shader");
+    }
+
+    /// Appends a subobject: its type, then `words` at `align`, padded to 8 bytes.
+    fn sub(s: &mut Vec<u8>, kind: u32, align: usize, words: &[u32]) {
+        s.extend_from_slice(&kind.to_le_bytes());
+        s.resize((s.len()).next_multiple_of(align), 0);
+        for w in words {
+            s.extend_from_slice(&w.to_le_bytes());
+        }
+        s.resize(s.len().next_multiple_of(8), 0);
+    }
+
+    #[test]
+    fn a_mesh_stream_reads_with_the_pcs_defaults_for_what_it_leaves_out() {
+        use subobject::*;
+        let mut s = Vec::new();
+        sub(&mut s, ROOT_SIGNATURE, 8, &[0x1000, 0]);
+        sub(&mut s, AS, 8, &[0x2000, 0, 48, 0]);
+        sub(&mut s, MS, 8, &[0x3000, 0, 96, 0]);
+        sub(&mut s, PS, 8, &[0x4000, 0, 32, 0]);
+        sub(&mut s, RENDER_TARGET_FORMATS, 4, &[28, 10, 0, 0, 0, 0, 0, 0, 2]);
+        sub(&mut s, RASTERIZER2, 4, &[2, 1, 0, 1.6f32.to_bits(), 0, 0, 1, 2, 0, 0]);
+        sub(&mut s, DEPTH_STENCIL2, 4, &[1, 0, 2, 1, 1, 1, 3, 8, 0x00FF, 1, 1, 1, 3, 0x0F0F, 1]);
+        sub(&mut s, FLAGS, 4, &[0]);
+        let g = stream(&s).unwrap();
+        assert_eq!((g.amplification.at, g.mesh.at, g.ps.bytes, g.vs.at), (0x2000, 0x3000, 32, 0));
+        assert_eq!((g.targets, g.target_formats[..2].to_vec()), (2, vec![28, 10]));
+        assert_eq!((g.rasterizer.fill, g.rasterizer.depth_bias, g.rasterizer.multisample, g.rasterizer.antialiased_lines), (2, 2, 1, 0));
+        let ds = g.depth_stencil;
+        assert_eq!(
+            (ds.front.pass, ds.front.read_mask, ds.front.write_mask, ds.back.func, ds.back.read_mask, ds.depth_bounds),
+            (3, 0xFF, 0, 3, 0x0F, 1)
+        );
+        assert_eq!((g.sample_mask, g.samples, g.blend.targets[3].write_mask, g.blend.targets[3].src), (u32::MAX, [1, 0], 0xF, 2));
+        assert_eq!(g.topology, 3, "triangles");
+
+        let mut vs = Vec::new();
+        sub(&mut vs, VS, 8, &[0x2000, 0, 48, 0]);
+        sub(&mut vs, DEPTH_STENCIL1, 4, &[1, 1, 4, 0, 0xFF_FF, 1, 1, 1, 8, 1, 1, 1, 8, 1]);
+        let g = stream(&vs).unwrap();
+        assert_eq!((g.vs.at, g.depth_stencil.depth_func, g.depth_stencil.depth_bounds, g.rasterizer.cull), (0x2000, 4, 1, 3));
+
+        let refused = |extra: &[(u32, usize, &[u32])]| {
+            let mut t = s.clone();
+            for &(kind, align, words) in extra {
+                sub(&mut t, kind, align, words);
+            }
+            stream(&t).unwrap_err()
+        };
+        assert_eq!(refused(&[(VS, 8, &[0x5000, 0, 8, 0])]).why, "a mesh shader beside vertex-pipeline stages");
+        assert_eq!(refused(&[(0x1b, 4, &[0])]).hr, E_NOTIMPL, "the console's graphics shader limits");
+        assert_eq!(refused(&[(0x40, 4, &[0])]).hr, E_INVALIDARG);
+        assert_eq!(stream(&s[..s.len() - 6]).unwrap_err().hr, E_INVALIDARG, "cut inside the flags");
+    }
+
+    #[test]
+    fn the_host_stream_reads_back_as_the_same_pipeline() {
+        let mut g = desc(&described()).unwrap();
+        let shaders = [(Stage::Vertex, 0xA000, 100), (Stage::Pixel, 0xB000, 60)];
+        let host: Vec<u8> = host_stream(&g, 0x77, &shaders).iter().flat_map(|w| w.to_le_bytes()).collect();
+        let back = stream(&host).unwrap();
+        assert_eq!(
+            (back.root_signature, back.vs, back.ps),
+            (0x77, Bytecode { at: 0xA000, bytes: 100 }, Bytecode { at: 0xB000, bytes: 60 })
+        );
+        let same = Graphics { root_signature: 0x77, vs: back.vs, ps: back.ps, input_layout: (0, 0), flags: 0, ..g };
+        assert_eq!(back, same, "every state the host gets is the title's");
+
+        g.depth_stencil.back.write_mask = 0x3;
+        g.mesh = Bytecode { at: 0xC000, bytes: 8 };
+        let host: Vec<u8> = host_stream(&g, 0, &[(Stage::Mesh, 0xC000, 8)]).iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut kinds = Vec::new();
+        let mut at = 0;
+        while at < host.len() {
+            let kind = u32_at(&host, at).unwrap();
+            let (size, align) = match kind {
+                0x19 => (16, 8),
+                0x1a => (60, 4),
+                k => shape(k).unwrap(),
+            };
+            kinds.push(kind);
+            at = ((at + 4).next_multiple_of(align) + size).next_multiple_of(8);
+        }
+        assert_eq!(kinds, [0, 0x19, 8, 9, 10, 0x1a, 15, 16, 17], "the PC's MS and depth-stencil 2, no topology");
+    }
+}
