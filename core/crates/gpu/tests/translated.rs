@@ -22,7 +22,10 @@ fn run(warp: &Warp, container: &[u8], case: &Case) -> Result<Drawn, String> {
     match case.stage() {
         HwStage::Ps => {
             let attributes = case.pixel.as_ref().map(|p| p.attributes.clone()).unwrap_or_default();
-            let vertex = draw::cover(&attributes);
+            let vertex = match case.vertex() {
+                Some(vs) => xsemu_shader::translate::translate(&vs).map_err(|e| format!("the console vertex program: {e}"))?.container,
+                None => draw::cover(&attributes),
+            };
             let (colour, depth) = case.targets();
             let targets = Targets { colour, depth, clear_colour: draw::CLEAR_COLOUR, clear_depth: draw::CLEAR_DEPTH };
             warp.draw_with(&vertex, container, &case.b0(), &memory, case.out_bytes(), [PIXEL_DUMP_WIDTH, 1], targets)
