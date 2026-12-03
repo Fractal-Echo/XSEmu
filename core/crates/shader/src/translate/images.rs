@@ -15,7 +15,8 @@
 //! through the sampler remap, or a static sampler: one the code builds from constants, placed by the caller. An
 //! integer format has no filtering on the host, so a sample of one reads the texel under its coordinates, clamped
 //! (`Translated::samples` counts samples); a write view has no sampling, so a sample through one is filtered in the
-//! shader ([`Filter`]). `image_gather4_lz` and `image_gather4_c_lz` gather one channel of a 2D image's or 2D array's
+//! shader ([`Filter`]); a sample with implicit derivatives through one takes the level they pick from the read view.
+//! `image_gather4_lz` and `image_gather4_c_lz` gather one channel of a 2D image's or 2D array's
 //! read view (`TextureGather`, `TextureGatherCmp` with the S# itself; a compared gather of an integer format gives 0,
 //! as the host compares floats only); one told apart from a store's T# as the program runs gathers, at the store's
 //! slot, the write view's four texels in the shader as a bilinear sample's at level 0 would read them, with the S#'s
@@ -278,10 +279,12 @@ pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut Plac
             View::Write if is_sample(*op) => {
                 return Err(Refusal::Form(*op, "a sample from an image the program also stores to"));
             }
-            View::WriteIfStoredAt(_) if !matches!(*op, Op::ImageSampleLz | Op::ImageSampleL) && is_sample(*op) => {
+            View::WriteIfStoredAt(_)
+                if !matches!(*op, Op::ImageSampleLz | Op::ImageSampleL | Op::ImageSample | Op::ImageSampleB) && is_sample(*op) =>
+            {
                 return Err(Refusal::Form(
                     *op,
-                    "a sample at other than level 0 from an image a store may reach through another descriptor",
+                    "a sample with explicit derivatives, a comparison, an offset or a clamp from an image a store may reach through another descriptor",
                 ));
             }
             _ => {}
@@ -464,7 +467,20 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         let at: Vec<Value> = (0..3).map(|c| if c < coords { address[c] } else { undef }).collect();
         return image_atomic(cx, m, a, kind, write, class, &at);
     }
-    let level = (op == Op::ImageSampleL).then(|| address[coords]);
+    let level = match sampled {
+        Some(Lod::Level) => Some(address[coords]),
+        Some(Lod::Implicit { .. }) if matches!(bound.view, View::WriteIfStoredAt(_)) => {
+            let view = cx.heap_view(read, kind, false, F32 | 4 << 8, false);
+            let sampler = bound.sampler.as_ref().map(|at| sampler_of_bound(cx, at, false)).expect("a sample's sampler");
+            let spatial = coords - usize::from(matches!(m.dim, 4 | 5));
+            let lod = implicit_lod(cx, view, sampler, &address[..spatial]);
+            Some(match bias {
+                Some(bias) => cx.b.bin(BinOp::Add, lod, bias),
+                None => lod,
+            })
+        }
+        _ => None,
+    };
     let (class, views, write) = views(cx, &bound, position, read, class, m, level);
     let word3 = (!store && views.contains(&true)).then(|| cx.get(Slot::from(m.srsrc) + 3));
     let sampler = bound.sampler.as_ref().map(|at| sampler_of_bound(cx, at, compared));
@@ -1097,6 +1113,17 @@ impl Filter {
         }
         unfiltered
     }
+}
+
+/// The level a sample with implicit derivatives through `view` and `sampler` picks at the float coordinates `c` (its
+/// spatial ones), before any clamp: `CalculateLevelOfDetailUnclamped`, which reads the view's size only.
+fn implicit_lod(cx: &mut Ctx<'_, '_>, view: Value, sampler: Value, c: &[Value]) -> Value {
+    let undef = cx.b.module.undef(cx.t.f32);
+    let coords: Vec<Value> = (0..3).map(|i| c.get(i).copied().unwrap_or(undef)).collect();
+    let clamped = cx.b.module.i1(false);
+    let params = [&[cx.t.handle, cx.t.handle][..], &[cx.t.f32; 3], &[cx.t.i1]].concat();
+    let args = [&[view, sampler][..], &coords, &[clamped]].concat();
+    cx.op_call("dx.op.calculateLOD.f32", 81, cx.t.f32, &params, RO, &args)
 }
 
 /// A float image's sample at level 0 through the write view `view`, filtered here as `f` says, at the float coordinates

@@ -454,7 +454,9 @@ fn flags(m: &Module, resources: &[Resource], double_ext: bool) -> (u64, u64) {
         flags |= 1 << 30;
         features |= 1 << 25;
     }
-    if m.declares(|name| name.starts_with("dx.op.sample") || name.starts_with("dx.op.textureGather")) {
+    if m.declares(|name| {
+        name.starts_with("dx.op.sample") || name.starts_with("dx.op.textureGather") || name.starts_with("dx.op.calculateLOD")
+    }) {
         flags |= 1 << 31;
         features |= 1 << 26;
     }

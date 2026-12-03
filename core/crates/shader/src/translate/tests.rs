@@ -808,6 +808,33 @@ fn samples_beside_stores_filter_the_write_view_in_valid_dxil() {
     }
 }
 
+/// Samples with implicit derivatives (plain and biased, of 1D, 2D and 2D array images) beside a store in a pixel
+/// program, through T#s the translation tells apart from the store's only as it runs: the level they pick from the read
+/// view decides between filtering the write view at level 0 and sampling the read view.
+#[test]
+fn implicit_samples_beside_stores_pick_their_view_by_level_in_valid_dxil() {
+    use crate::container::native::{RootParam, RootType};
+    let param = |root, user_data, slot| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot };
+    for wave in [Wave::W32, Wave::W64] {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        for (k, x) in [2 | 2 << 3, 0xFFF << 12, 1 << 20 | 1 << 22, 0].into_iter().enumerate() {
+            a.sop1("s_mov_b32", Operand::Sgpr(48 + k as u8), Operand::Literal(x));
+        }
+        a.image("image_store", 4, 0, 8, 0, 0x1, 1);
+        for (k, dim) in [0u8, 1, 5].into_iter().enumerate() {
+            a.image("image_sample", 8 + 8 * k as u8, 0, 16, 48, 0xF, dim);
+            a.image("image_sample_b", 12 + 8 * k as u8, 0, 16, 48, 0xF, dim);
+        }
+        let mut p = ps(a.finish(), wave, 1);
+        p.layout = vec![param(RootType::Table, 4, 1), param(RootType::ResourceHeap, 6, 2)];
+        let t = translate(&p).unwrap_or_else(|e| panic!("{wave:?}: {e}"));
+        assert_eq!((t.samplers.len(), t.samples), (1, 6), "{wave:?}");
+        assert!(t.uav_loads, "{wave:?}");
+        check(&format!("implicit-samples-beside-stores-{wave:?}"), &t);
+    }
+}
+
 #[test]
 fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     let refusal = |f: &dyn Fn(&mut crate::testing::Asm)| {
@@ -893,7 +920,7 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     };
     assert_eq!(
         sample_beside("image_sample_d", [0, 0xFFF << 12, 0, 0]),
-        format!("image_sample_d with a sample at other than level 0 {beside}")
+        format!("image_sample_d with a sample with explicit derivatives, a comparison, an offset or a clamp {beside}")
     );
     for words in [
         [1 << 9, 0xFFF << 12, 0, 0],
