@@ -171,6 +171,7 @@ fn main_loop(
             let dstorage: Key<u32> = store.key("storage.dstorage").map_err(invalid)?;
             xsemu_storage::set_mode(xsemu_storage::Mode::from_choice(store.get(dstorage)));
             xsemu_storage::set_fence_signal(xsemu_gpu::xs::signal_fence);
+            xsemu_storage::stats::set_stage_times(store.get(store.key::<bool>("storage.stage_times").map_err(invalid)?));
             let output: Key<u32> = store.key("audio.output").map_err(invalid)?;
             xsemu_audio::output::set_mode(xsemu_audio::output::Mode::from_choice(store.get(output)));
             let bcpack: Key<u32> = store.key("storage.bcpack_tables").map_err(invalid)?;

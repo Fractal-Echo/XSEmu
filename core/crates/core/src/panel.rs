@@ -117,7 +117,11 @@ fn storage() -> Section {
     let completed = get(&c.completed);
     let latency = if completed == 0 { 0.0 } else { get(&c.latency_ns) as f64 / completed as f64 / 1e6 };
     rows.push(Row::new("latency", format!("{latency:.2} ms avg, {:.2} ms max", get(&c.latency_max_ns) as f64 / 1e6)));
-    rows.extend(c.stages().into_iter().map(|(label, avg, max)| Row::new(label, format!("{avg:.2} ms avg, {max:.2} ms max"))));
+    if xsemu_storage::stats::stage_times() {
+        rows.extend(c.stages().into_iter().map(|(label, avg, max)| Row::new(label, format!("{avg:.2} ms avg, {max:.2} ms max"))));
+    } else {
+        rows.push(Row::new("stages", "off: storage.stage_times"));
+    }
     rows.extend(c.refused.counts().into_iter().map(|(name, n)| Row::alert(format!("refused: {name}"), format!("x{n}"))));
     if get(&c.unwritable) > 0 {
         rows.push(Row::alert("refused: destination the CPU can't write", format!("x{}", get(&c.unwritable))));

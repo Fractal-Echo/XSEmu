@@ -146,7 +146,9 @@ fn finish(mut job: Job, hresult: i32, started: bool, read: u64, written: u64) {
     drop(job.writing.take());
     let p = job.queue.priority_index();
     let latency = job.enqueued.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-    stats::COUNTERS.staged(&job.times, Instant::now());
+    if stats::stage_times() {
+        stats::COUNTERS.staged(&job.times, Instant::now());
+    }
     stats::COUNTERS.moved(p, read, written);
     stats::COUNTERS.finished(p, started, hresult < 0, latency);
     job.queue.complete(job.seq, hresult, Some(&job));
@@ -213,7 +215,7 @@ fn begin(engine: &Engine, mut job: Job) -> Result<(), i32> {
         finish(job, hr, true, 0, 0);
         Err(hr)
     };
-    job.times.issued = Some(Instant::now());
+    job.times.issued = stats::stamp();
     if job.queue.is_closed() {
         return fail(job, S_OK);
     }
@@ -225,7 +227,7 @@ fn begin(engine: &Engine, mut job: Job) -> Result<(), i32> {
     }
     let port = HANDLE(engine.port as *mut c_void);
     let Source::File { offset } = plan.source else {
-        job.times.started = Some(Instant::now());
+        job.times.started = stats::stamp();
         let started = Box::new(Started { ov: OVERLAPPED::default(), job, staging: Vec::new() });
         let ov = Box::into_raw(started) as *const OVERLAPPED;
         // SAFETY: the engine's port; the packet carries the job back to a completion thread.
@@ -256,7 +258,7 @@ fn begin(engine: &Engine, mut job: Job) -> Result<(), i32> {
     // kept alive by the job until the completion arrives; `raw`'s OVERLAPPED stays put until then.
     let buffer = unsafe { std::slice::from_raw_parts_mut(into, plan.source_size as usize) };
     // SAFETY: the job is ours until the read starts.
-    unsafe { (*raw).job.times.started = Some(Instant::now()) };
+    unsafe { (*raw).job.times.started = stats::stamp() };
     // SAFETY: an open overlapped file associated with the port.
     match unsafe { ReadFile(handle, Some(buffer), None, Some(&raw mut (*raw).ov)) } {
         Ok(()) => Ok(()),
@@ -288,7 +290,7 @@ fn complete(engine: &'static Engine) {
         };
         let file = if key == FILE { started.job.file.clone() } else { None };
         let Started { mut job, staging, .. } = *started;
-        job.times.arrived = Some(Instant::now());
+        job.times.arrived = stats::stamp();
         if unpacks(&job.plan) {
             if let Some(f) = file {
                 f.read_done();
@@ -334,7 +336,7 @@ fn done(mut job: Job, staging: Vec<u8>, key: usize, bytes: u32, failed: Option<w
         }
         _ => &staging,
     };
-    job.times.decoding = Some(Instant::now());
+    job.times.decoding = stats::stamp();
     // SAFETY: the destination's pages are committed and writable (checked before the read).
     let dst = unsafe { std::slice::from_raw_parts_mut(plan.destination as *mut u8, plan.destination_size as usize) };
     let result = match plan.transform {
@@ -456,4 +458,92 @@ fn writable(address: u64, len: usize) -> bool {
 fn readable(address: u64, len: usize) -> bool {
     let r = [PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY];
     pages(address, len, |p| p != PAGE_NOACCESS.0 && r.iter().any(|x| x.0 == p))
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_PROTECTION_FLAGS, VirtualAlloc, VirtualFree, VirtualProtect,
+    };
+
+    use super::*;
+
+    const PAGE: usize = 0x1000;
+
+    /// `pages` pages reserved, the first `committed` of them committed read-write and untouched.
+    struct Pages(u64);
+
+    impl Pages {
+        fn new(pages: usize, committed: usize) -> Pages {
+            // SAFETY: a fresh reservation of our own.
+            let base = unsafe { VirtualAlloc(None, pages * PAGE, MEM_RESERVE, PAGE_NOACCESS) } as u64;
+            assert_ne!(base, 0);
+            // SAFETY: inside the reservation above.
+            assert!(!unsafe { VirtualAlloc(Some(base as *const c_void), committed * PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+            Pages(base)
+        }
+
+        fn at(&self, page: usize) -> u64 {
+            self.0 + (page * PAGE) as u64
+        }
+
+        fn touch(&self, pages: std::ops::Range<usize>) {
+            for p in pages {
+                // SAFETY: a committed read-write page of ours.
+                unsafe { std::ptr::write_volatile(self.at(p) as *mut u8, 1) };
+            }
+        }
+
+        fn protect(&self, page: usize, p: PAGE_PROTECTION_FLAGS) {
+            let mut old = PAGE_PROTECTION_FLAGS::default();
+            // SAFETY: a committed page of ours.
+            unsafe { VirtualProtect(self.at(page) as *const c_void, PAGE, p, &mut old) }.unwrap();
+        }
+    }
+
+    impl Drop for Pages {
+        fn drop(&mut self) {
+            // SAFETY: the reservation `new` made.
+            unsafe { VirtualFree(self.0 as *mut c_void, 0, MEM_RELEASE) }.unwrap();
+        }
+    }
+
+    fn rw(p: u32) -> bool {
+        p == PAGE_READWRITE.0
+    }
+
+    #[test]
+    fn resident_pages_are_answered_from_the_working_set_across_its_batches() {
+        let m = Pages::new(140, 140);
+        m.touch(0..140);
+        let (start, len) = (m.at(0) + 0x123, 131 * PAGE);
+        assert!(resident(start, len, &rw), "an unaligned range over three batches of 64 pages");
+        assert!(writable(start, len));
+        assert!(readable(start, len));
+    }
+
+    #[test]
+    fn a_page_that_isnt_resident_falls_back_to_virtual_query() {
+        let m = Pages::new(4, 4);
+        m.touch(0..2);
+        assert!(resident(m.at(0), 2 * PAGE, &rw));
+        assert!(!resident(m.at(0), 4 * PAGE, &rw), "committed but never touched, so not in the working set");
+        assert!(writable(m.at(0), 4 * PAGE));
+    }
+
+    #[test]
+    fn read_only_guard_and_uncommitted_pages_fail_by_either_path() {
+        let m = Pages::new(8, 6);
+        m.touch(0..6);
+        m.protect(2, PAGE_READONLY);
+        assert!(!resident(m.at(0), 3 * PAGE, &rw));
+        assert!(!writable(m.at(0), 3 * PAGE), "a read-only page");
+        assert!(readable(m.at(0), 3 * PAGE));
+        m.protect(4, PAGE_READWRITE | PAGE_GUARD);
+        assert!(!writable(m.at(3), 2 * PAGE), "a guard page");
+        assert!(!readable(m.at(3), 2 * PAGE));
+        assert!(writable(m.at(5), PAGE));
+        assert!(!writable(m.at(5), 2 * PAGE), "a page reserved, not committed");
+        assert!(!readable(m.at(6), PAGE));
+    }
 }

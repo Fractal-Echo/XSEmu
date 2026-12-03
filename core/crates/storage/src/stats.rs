@@ -2,7 +2,7 @@
 //! written, requests in flight, the time from enqueue to completion, open files and queues, and
 //! what it refused. Plain counters, updated from the title's threads and the I/O threads.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::abi::{PRIORITY_COUNT, PriorityStats, Stats};
@@ -57,10 +57,12 @@ pub enum Stage {
     /// Taken, until its read is started: its destination checked and held for write tracking,
     /// its staging buffer made.
     Starting,
-    /// Its file read, from start to completion.
+    /// Its read started, until a completion thread takes it: the file read, and its completion
+    /// waiting for a free completion thread when they are all busy (for a memory source, only
+    /// that wait).
     Reading,
-    /// Read, until a completion thread starts inflating or unpacking it (for BCPack, the tables
-    /// too).
+    /// Taken by a completion thread, until it starts inflating, unpacking or copying: BCPack's
+    /// wait for the format's tables.
     Waiting,
     /// Inflating, unpacking or copying, until it is reported.
     Decoding,
@@ -68,11 +70,28 @@ pub enum Stage {
 
 pub const STAGES: usize = 6;
 
-/// When a request reached each stage.
+static STAGE_TIMES: AtomicBool = AtomicBool::new(false);
+
+/// Turns the per-stage times on or off (setting `storage.stage_times`).
+pub fn set_stage_times(on: bool) {
+    STAGE_TIMES.store(on, Ordering::Relaxed);
+}
+
+pub fn stage_times() -> bool {
+    STAGE_TIMES.load(Ordering::Relaxed)
+}
+
+/// Now, while the per-stage times are on.
+pub fn stamp() -> Option<Instant> {
+    stage_times().then(Instant::now)
+}
+
+/// When a request reached each stage; the stages after `enqueued` only while the per-stage times
+/// are on.
 #[derive(Clone, Copy, Debug)]
 pub struct Times {
     pub enqueued: Instant,
-    pub submitted: Instant,
+    pub submitted: Option<Instant>,
     pub issued: Option<Instant>,
     pub started: Option<Instant>,
     pub arrived: Option<Instant>,
@@ -80,7 +99,7 @@ pub struct Times {
 }
 
 impl Times {
-    pub fn submitted(enqueued: Instant, submitted: Instant) -> Times {
+    pub fn submitted(enqueued: Instant, submitted: Option<Instant>) -> Times {
         Times { enqueued, submitted, issued: None, started: None, arrived: None, decoding: None }
     }
 }
@@ -176,8 +195,9 @@ impl Counters {
     /// Splits a finished request's time into the stages it reached.
     pub fn staged(&self, t: &Times, now: Instant) {
         let span = |from: Instant, to: Instant| to.saturating_duration_since(from).as_nanos().min(u128::from(u64::MAX)) as u64;
-        self.stage(Stage::Held, span(t.enqueued, t.submitted));
-        let mut at = t.submitted;
+        let Some(submitted) = t.submitted else { return };
+        self.stage(Stage::Held, span(t.enqueued, submitted));
+        let mut at = submitted;
         for (stage, reached) in
             [(Stage::Queued, t.issued), (Stage::Starting, t.started), (Stage::Reading, t.arrived), (Stage::Waiting, t.decoding)]
         {
@@ -347,7 +367,7 @@ mod tests {
         let ms = |n| t + Duration::from_millis(n);
         let times = |submitted, issued: Option<u64>, started: Option<u64>, arrived: Option<u64>, decoding: Option<u64>| Times {
             enqueued: t,
-            submitted: ms(submitted),
+            submitted: Some(ms(submitted)),
             issued: issued.map(ms),
             started: started.map(ms),
             arrived: arrived.map(ms),

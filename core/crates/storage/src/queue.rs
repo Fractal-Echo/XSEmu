@@ -186,7 +186,7 @@ impl QueueState {
         self.fire(g, s.fired);
         let mut jobs = Vec::new();
         let mut failed = Vec::new();
-        let submitted = Instant::now();
+        let submitted = stats::stamp();
         for (n, e) in s.requests {
             match e.work {
                 Ok(plan) => jobs.push(Job {
