@@ -2,7 +2,8 @@
 //! programs and generated ones, 32-lane and 64-lane in halves and in pairs, and pixel programs drawn over a row of
 //! pixels) translated with the test dump, dispatched or drawn on WARP, and its registers compared with the reference
 //! interpreter's. Without WARP at shader model 6.6 with 32-lane
-//! waves, or without `dxil.dll`, it prints SKIPPED, unless `XSEMU_REQUIRE_WARP` is set (CI sets it).
+//! waves, or without `dxil.dll`, it prints SKIPPED, unless `XSEMU_REQUIRE_WARP` is set (CI sets it). With
+//! `XSEMU_DISPATCH_HARDWARE` set it runs on the first hardware adapter instead (`dispatch::hardware`), by hand.
 #![cfg(windows)]
 
 use std::collections::BTreeMap;
@@ -59,7 +60,10 @@ fn first_difference(warp: &Warp, case: &Case) -> String {
 
 #[test]
 fn translated_programs_compute_what_the_reference_does() {
-    let warp = match xsemu_gpu::dispatch::warp() {
+    let device =
+        if std::env::var_os("XSEMU_DISPATCH_HARDWARE").is_some() { xsemu_gpu::dispatch::hardware() } else { xsemu_gpu::dispatch::warp() };
+    eprintln!("device: {}", device.as_ref().map_or("none", |d| d.caps.adapter.as_str()));
+    let warp = match device {
         Ok(warp) => warp,
         Err(e) if std::env::var_os("XSEMU_REQUIRE_WARP").is_none() => {
             eprintln!("SKIPPED: {e}");
