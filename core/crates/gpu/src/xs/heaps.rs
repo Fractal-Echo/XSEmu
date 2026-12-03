@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
@@ -17,7 +18,9 @@ use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::ranges::{Span, span};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
-use super::bindless::{BLOCK_PAGES, Dependents, Directory, Entry, NONE, Ranges, SamplerPool, TOP_ENTRIES, Table, Tables, UNRESOLVED};
+use super::bindless::{
+    BLOCK_PAGES, Dependents, Directory, Entry, NONE, Ranges, SamplerPool, TOP_ENTRIES, Table, Tables, UNRESOLVED, readable_prefix,
+};
 use super::{mirror, translate};
 
 /// Fixed places in the host heap.
@@ -43,6 +46,19 @@ pub const SAMPLERS: u32 = 2 * PLAIN_SAMPLERS;
 /// The most a raw view covers: the reach of a 32-bit byte offset.
 const VIEW_BYTES: u64 = 1 << 32;
 const PAGE: u64 = 1 << 16;
+
+/// A descriptor table outside the shader-visible heaps, mirrored into a remap range of its own by
+/// [`Bindless::loose_table`].
+pub struct LooseTable {
+    /// Its first remap index and its length in descriptors.
+    pub base: u32,
+    pub count: u32,
+    pub sampler: bool,
+    /// The descriptor bytes it was mirrored from.
+    words: Vec<u32>,
+    /// [`Bindless`]'s resource changes when it was mirrored.
+    resources: u64,
+}
 
 /// An upload buffer mapped for its lifetime.
 pub(super) struct Upload {
@@ -129,6 +145,9 @@ pub struct Bindless {
     remap: Upload,
     resource_remap: Upload,
     _charges: [Charge; 3],
+    /// Bumped whenever a resource is made or released: a loose table mirrored before a change may name a host
+    /// resource that is gone.
+    resources_changed: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the mappings are written under the state lock.
@@ -274,6 +293,7 @@ impl Bindless {
             blocks,
             remap,
             resource_remap,
+            resources_changed: AtomicU64::new(0),
         };
         b.structured(TOP, &b.top.buffer, TOP_ENTRIES as u32, 4);
         b.structured(DIRECTORY, &b.blocks.buffer, (BLOCKS * BLOCK_PAGES) as u32, size_of::<Entry>() as u32);
@@ -356,6 +376,7 @@ impl Bindless {
     /// descriptors name an address there are mirrored again at the next sync.
     pub fn resource_changed(&self, start: u64, bytes: u64) {
         let _scope = owner_scope(Owner::TitleGraphics);
+        self.resources_changed.fetch_add(1, Ordering::Relaxed);
         self.lock().dependents.changed(start, bytes);
     }
 
@@ -680,19 +701,17 @@ impl Bindless {
 
     /// Gives the descriptor table at `start` that no mirrored heap holds (a title writes console descriptors in its
     /// own memory and binds them as a table) a range of the resource remap, or for a sampler table of the sampler
-    /// remap, and mirrors the descriptors it holds now into it: its first remap index and its length. The table is the
-    /// first `count` descriptors, or as many of them as are readable title memory; `None` when none are or the remap
-    /// is used up. Give it back with [`Bindless::free_loose`] once the GPU is done with every list that bound it.
-    pub fn loose_table(&self, start: u64, count: u32, sampler: bool) -> Option<(u32, u32)> {
+    /// remap, and mirrors the descriptors it holds now into it. The table is the first `count` descriptors, or as many
+    /// of them as are readable title memory; `None` when none are or the remap is used up. Give it back with
+    /// [`Bindless::free_loose`] once the GPU is done with every list that bound it.
+    pub fn loose_table(&self, start: u64, count: u32, sampler: bool) -> Option<LooseTable> {
         let stride = u64::from(if sampler { SAMPLER_STRIDE } else { RESOURCE_STRIDE });
-        let mut count = count;
-        while count > 0 && !super::fill::readable(start, u64::from(count) * stride) {
-            count /= 2;
-        }
+        let count = readable_prefix(count, |n| super::fill::readable(start, u64::from(n) * stride));
         if count == 0 {
             return None;
         }
         let _scope = owner_scope(Owner::TitleGraphics);
+        let resources = self.resources_changed.load(Ordering::Relaxed);
         let base = {
             let mut s = self.lock();
             if sampler { s.remap_ranges.alloc(count) } else { s.slot_ranges.alloc(count) }
@@ -705,23 +724,33 @@ impl Bindless {
             );
             return None;
         };
-        for i in 0..count {
-            let at = start + u64::from(i) * stride;
+        // SAFETY: readable title memory, checked above.
+        let words = unsafe { std::slice::from_raw_parts(start as *const u32, (u64::from(count) * stride / 4) as usize) }.to_vec();
+        for i in 0..count as usize {
             if sampler {
-                // SAFETY: readable title memory, checked above.
-                let words = unsafe { (at as *const [u32; 4]).read_unaligned() };
-                self.mirror_sampler_slot(base + i, &words);
+                let w: [u32; 4] = words[4 * i..4 * i + 4].try_into().unwrap_or_default();
+                self.mirror_sampler_slot(base + i as u32, &w);
             } else {
-                // SAFETY: as above.
-                let words = unsafe { (at as *const [u32; 8]).read_unaligned() };
-                self.mirror_slot(base + i, at, &words, false);
+                let w: [u32; 8] = words[8 * i..8 * i + 8].try_into().unwrap_or_default();
+                self.mirror_slot(base + i as u32, start + i as u64 * stride, &w, false);
             }
         }
-        Some((base, count))
+        Some(LooseTable { base, count, sampler, words, resources })
+    }
+
+    /// Whether `t`, mirrored from `start`, still shows what the title has there, `count` descriptors of it: the same
+    /// descriptor bytes, and no resource made or released since, so every host view it holds is of a live resource.
+    pub fn loose_current(&self, t: &LooseTable, start: u64, count: u32) -> bool {
+        count <= t.count
+            && t.resources == self.resources_changed.load(Ordering::Relaxed)
+            // SAFETY: the same span was readable when `t` was mirrored, and title memory a list binds stays committed.
+            && super::fill::readable(start, t.words.len() as u64 * 4)
+            && unsafe { std::slice::from_raw_parts(start as *const u32, t.words.len()) } == &t.words[..]
     }
 
     /// Gives back the remap range of a table [`Bindless::loose_table`] made, and the host views it held.
-    pub fn free_loose(&self, base: u32, count: u32, sampler: bool) {
+    pub fn free_loose(&self, t: &LooseTable) {
+        let LooseTable { base, count, sampler, .. } = *t;
         let _scope = owner_scope(Owner::TitleGraphics);
         let mut s = self.lock();
         for i in base..base + count {

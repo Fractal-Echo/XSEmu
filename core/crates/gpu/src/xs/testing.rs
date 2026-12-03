@@ -4335,59 +4335,79 @@ mod compute {
         // SAFETY: the heap's two descriptors, copied into committed memory of our own, as titles copy them.
         unsafe { std::ptr::copy_nonoverlapping(first as *const u8, table as *mut u8, 64) };
 
-        let dispatch_with = |pipeline: &Unknown, root: &Unknown| {
-            run(&d, DIRECT, |l| {
-                let raw = l.as_raw();
-                let clear: unsafe extern "system" fn(*mut c_void, u64, *const [f32; 4], u32, *const c_void) =
-                    call(raw, "ClearRenderTargetView");
-                let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetComputeRootSignature");
-                let set_table: unsafe extern "system" fn(*mut c_void, u32, u64) = call(raw, "SetComputeRootDescriptorTable");
-                let set_constants: unsafe extern "system" fn(*mut c_void, u32, u32, *const u32, u32) =
-                    call(raw, "SetComputeRoot32BitConstants");
-                let set_pipeline: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetPipelineState");
-                let dispatch: unsafe extern "system" fn(*mut c_void, u32, u32, u32) = call(raw, "Dispatch");
-                let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) = call(raw, "CopyBufferRegion");
-                for ((t, (_, rtv)), color) in textures.iter().zip(&rtvs).zip(&colors) {
-                    // SAFETY: ClearRenderTargetView's shape, through the texture's view.
-                    unsafe { clear(raw, *rtv, color, 0, std::ptr::null()) };
-                    transition(l, t, 0x4, 0x40);
-                }
-                // SAFETY: the methods' shapes, with the test's objects.
-                unsafe {
-                    set_signature(raw, root.as_raw());
-                    set_constants(raw, 0, 2, [at as u32, (at >> 32) as u32].as_ptr(), 0);
-                    set_table(raw, 1, table);
-                    set_pipeline(raw, pipeline.as_raw());
-                    dispatch(raw, 1, 1, 1);
-                    dispatch(raw, 1, 1, 1);
-                }
-                for t in &textures {
-                    transition(l, t, 0x40, 0x4);
-                }
-                transition(l, &memory, 0x8, 0x800);
-                // SAFETY: CopyBufferRegion's shape.
-                unsafe { copy(raw, back.as_raw(), 0, memory.as_raw(), 0, 1024) };
-                transition(l, &memory, 0x800, 0x8);
-            });
-            // SAFETY: a mapped readback buffer of 1024 bytes the GPU is done with.
-            unsafe { std::slice::from_raw_parts(map(&back).cast::<f32>(), 256) }.to_vec()
+        let record = |l: &Unknown, pipeline: &Unknown, root: &Unknown| {
+            let raw = l.as_raw();
+            let clear: unsafe extern "system" fn(*mut c_void, u64, *const [f32; 4], u32, *const c_void) =
+                call(raw, "ClearRenderTargetView");
+            let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetComputeRootSignature");
+            let set_table: unsafe extern "system" fn(*mut c_void, u32, u64) = call(raw, "SetComputeRootDescriptorTable");
+            let set_constants: unsafe extern "system" fn(*mut c_void, u32, u32, *const u32, u32) =
+                call(raw, "SetComputeRoot32BitConstants");
+            let set_pipeline: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetPipelineState");
+            let dispatch: unsafe extern "system" fn(*mut c_void, u32, u32, u32) = call(raw, "Dispatch");
+            let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) = call(raw, "CopyBufferRegion");
+            for ((t, (_, rtv)), color) in textures.iter().zip(&rtvs).zip(&colors) {
+                // SAFETY: ClearRenderTargetView's shape, through the texture's view.
+                unsafe { clear(raw, *rtv, color, 0, std::ptr::null()) };
+                transition(l, t, 0x4, 0x40);
+            }
+            // SAFETY: the methods' shapes, with the test's objects; the second dispatch binds the table again.
+            unsafe {
+                set_signature(raw, root.as_raw());
+                set_constants(raw, 0, 2, [at as u32, (at >> 32) as u32].as_ptr(), 0);
+                set_table(raw, 1, table);
+                set_pipeline(raw, pipeline.as_raw());
+                dispatch(raw, 1, 1, 1);
+                dispatch(raw, 1, 1, 1);
+            }
+            for t in &textures {
+                transition(l, t, 0x40, 0x4);
+            }
+            transition(l, &memory, 0x8, 0x800);
+            // SAFETY: CopyBufferRegion's shape.
+            unsafe { copy(raw, back.as_raw(), 0, memory.as_raw(), 0, 1024) };
+            transition(l, &memory, 0x800, 0x8);
+        };
+        // SAFETY: a mapped readback buffer of 1024 bytes the GPU is done with.
+        let read = || unsafe { std::slice::from_raw_parts(map(&back).cast::<f32>(), 256) }.to_vec();
+        let texel = |k: usize| colors[k].map(|c| (c * 255.0).round() / 255.0);
+        let check = |got: &[f32], k: usize, what: &str| {
+            let want = texel(k);
+            for (t, x) in got.chunks(4).enumerate() {
+                assert!(x.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-6), "{what}, thread {t}: {x:?}, not {want:?}");
+            }
         };
 
         const SITE: &str = "command list::Dispatch";
         let refused = count(SITE, E_INVALIDARG);
-        let unspanned = dispatch_with(&blind, &undescribed);
+        run(&d, DIRECT, |l| record(l, &blind, &undescribed));
         assert!(count(SITE, E_INVALIDARG) > refused, "a table the root signature doesn't describe fails by name");
-        assert!(unspanned.iter().all(|&x| x == 0.0), "and runs nothing");
+        assert!(read().iter().all(|&x| x == 0.0), "and runs nothing");
 
-        let refused = count(SITE, E_INVALIDARG);
-        let want = colors[1].map(|c| (c * 255.0).round() / 255.0);
-        for round in 0..2 {
-            let got = dispatch_with(&pipeline, &root);
-            assert_eq!(count(SITE, E_INVALIDARG), refused, "round {round}: the dispatches run");
-            for (t, texel) in got.chunks(4).enumerate() {
-                assert!(texel.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-6), "round {round}, thread {t}: {texel:?}, not {want:?}");
-            }
-        }
+        let (q, a, f) = (queue(&d, DIRECT), allocator(&d, DIRECT), fence(&d));
+        let mut fenced = 0;
+        let mut round = |what: &str, k: usize| {
+            let l = list(&d, DIRECT, &a);
+            record(&l, &pipeline, &root);
+            assert_eq!(close(&l), S_OK);
+            execute(&q, &[&l]);
+            fenced += 1;
+            signal(&q, &f, fenced);
+            wait_cpu(&f, fenced);
+            check(&read(), k, what);
+        };
+        let set_slot = |k: u64| {
+            // SAFETY: descriptor `k` of the heap into the table's second slot, both in committed memory.
+            unsafe { std::ptr::copy_nonoverlapping((first + 32 * k) as *const u8, (table + 32) as *mut u8, 32) };
+        };
+        round("the table as written", 1);
+        set_slot(0);
+        round("the table rewritten, on the same allocator", 0);
+        let reset: unsafe extern "system" fn(*mut c_void) -> Hresult = call(a.as_raw(), "Reset");
+        // SAFETY: Reset's shape; the GPU is done with the allocator's lists.
+        assert_eq!(unsafe { reset(a.as_raw()) }, S_OK);
+        set_slot(1);
+        round("after the allocator's reset", 1);
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 }

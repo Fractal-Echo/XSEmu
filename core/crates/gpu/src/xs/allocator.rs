@@ -25,8 +25,10 @@ use xsemu_telemetry::ranges::{Span, span};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 use super::abi::Iface;
+use super::bindless::loose_length;
 use super::com::{Class, Com, ComPtr, Hresult, S_OK, Unknown};
 use super::device::Device;
+use super::heaps::LooseTable;
 use super::rootsig::TableSpan;
 
 /// The console's list and queue types the Core runs, and the host type each becomes.
@@ -229,8 +231,11 @@ struct Stamps {
     used: u32,
 }
 
-/// The descriptors a loose table of an unbounded range is taken to hold, as far as they are readable.
-const UNBOUNDED_TABLE: u32 = 256;
+#[derive(Default)]
+struct Loose {
+    newest: HashMap<(u64, bool), LooseTable>,
+    replaced: Vec<LooseTable>,
+}
 
 #[repr(C)]
 pub struct Allocator {
@@ -242,9 +247,9 @@ pub struct Allocator {
     /// GPU is done with them).
     held: Mutex<Vec<Arc<super::resource::Chunk>>>,
     stamps: Mutex<Stamps>,
-    /// Descriptor tables outside the shader-visible heaps its lists bound, by address and kind: their remap range
-    /// and length, given back when the title resets it.
-    loose: Mutex<HashMap<(u64, bool), (u32, u32)>>,
+    /// Descriptor tables outside the shader-visible heaps its lists bound: the newest by address and kind, and the
+    /// ones they replaced, which lists recorded before may still read; all given back when the title resets it.
+    loose: Mutex<Loose>,
 }
 
 impl Drop for Allocator {
@@ -260,24 +265,31 @@ impl Allocator {
     }
 
     /// The first remap index of the descriptor table at `start`, outside every shader-visible heap, that `span`
-    /// describes: mirrored the first time one of its lists binds it since the allocator was reset, then the same
-    /// for the rest. `None` when the table can't be mirrored.
+    /// describes. Mirrored the first time one of its lists binds it since the allocator was reset, and again into a
+    /// fresh range when a later bind finds it longer, its bytes changed or a resource made or released since; the
+    /// range it replaces stays until the reset, for the lists already recorded. `None` when it can't be mirrored.
     pub fn loose_table(&self, start: u64, span: TableSpan) -> Option<u32> {
         let _scope = owner_scope(Owner::TitleGraphics);
+        let bindless = &self.device.inner.bindless;
+        let count = loose_length(span);
         let mut loose = self.loose.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&(base, _)) = loose.get(&(start, span.sampler)) {
-            return Some(base);
+        if let Some(t) = loose.newest.get(&(start, span.sampler))
+            && bindless.loose_current(t, start, count)
+        {
+            return Some(t.base);
         }
-        let count = span.descriptors.unwrap_or(UNBOUNDED_TABLE);
-        let (base, count) = self.device.inner.bindless.loose_table(start, count, span.sampler)?;
-        loose.insert((start, span.sampler), (base, count));
+        let t = bindless.loose_table(start, count, span.sampler)?;
+        let base = t.base;
+        if let Some(old) = loose.newest.insert((start, span.sampler), t) {
+            loose.replaced.push(old);
+        }
         Some(base)
     }
 
     fn free_loose(&self) {
         let loose = std::mem::take(&mut *self.loose.lock().unwrap_or_else(|e| e.into_inner()));
-        for ((_, sampler), (base, count)) in loose {
-            self.device.inner.bindless.free_loose(base, count, sampler);
+        for t in loose.newest.into_values().chain(loose.replaced) {
+            self.device.inner.bindless.free_loose(&t);
         }
     }
 

@@ -253,7 +253,7 @@ impl TableSpan {
             let start = if r.offset == APPEND { next } else { Some(r.offset) };
             let stop = match (start, r.count) {
                 (_, UNBOUNDED) | (None, _) => None,
-                (Some(s), n) => s.checked_add(n),
+                (Some(s), n) => Some(s.saturating_add(n)),
             };
             next = stop;
             end = end.zip(stop).map(|(e, s)| e.max(s));

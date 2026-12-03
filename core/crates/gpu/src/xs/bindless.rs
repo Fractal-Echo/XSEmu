@@ -6,6 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
+use super::rootsig::TableSpan;
+
 pub use xsemu_shader::binding::UNRESOLVED;
 pub use xsemu_shader::binding::directory::{Entry, NONE, PAGE_SHIFT, TOP_SHIFT};
 
@@ -82,6 +84,32 @@ impl Tables {
         }
         t.base + (into / u64::from(t.stride)) as u32
     }
+}
+
+/// The descriptors a loose table (one a title wrote outside the shader-visible heaps) of an unbounded range is taken
+/// to hold: of resources, and of samplers, whose host pool every heap and static sampler shares.
+pub const UNBOUNDED_RESOURCES: u32 = 256;
+pub const UNBOUNDED_SAMPLERS: u32 = 32;
+/// The most descriptors a loose table is mirrored with, whatever its root signature says.
+pub const MOST_LOOSE: u32 = 4096;
+
+/// How many descriptors of a loose table `span` describes are mirrored.
+pub fn loose_length(span: TableSpan) -> u32 {
+    let unbounded = if span.sampler { UNBOUNDED_SAMPLERS } else { UNBOUNDED_RESOURCES };
+    span.descriptors.unwrap_or(unbounded).min(MOST_LOOSE)
+}
+
+/// The most of `count` descriptors `readable` says are readable from a table's start, which holds for a prefix.
+pub fn readable_prefix(count: u32, readable: impl Fn(u32) -> bool) -> u32 {
+    if readable(count) {
+        return count;
+    }
+    let (mut good, mut bad) = (0, count);
+    while bad - good > 1 {
+        let mid = good + (bad - good) / 2;
+        if readable(mid) { good = mid } else { bad = mid }
+    }
+    good
 }
 
 /// The top index and the page in its block of a title GPU address.
@@ -631,5 +659,23 @@ mod tests {
         assert_eq!(over(base + 0x1_0000, base + 0x1_0001), [1, 2]);
         assert!(over(base + 0x4_0000, base + 0x5_0000).is_empty(), "the texture and the bytes past every buffer");
         assert!(over(base - 0x1000, base).is_empty());
+    }
+
+    #[test]
+    fn a_loose_table_is_its_span_unbounded_ones_a_kinds_default_and_none_past_the_most() {
+        let span = |descriptors, sampler| TableSpan { descriptors, sampler };
+        assert_eq!(loose_length(span(Some(11), false)), 11);
+        assert_eq!(loose_length(span(None, false)), UNBOUNDED_RESOURCES);
+        assert_eq!(loose_length(span(None, true)), UNBOUNDED_SAMPLERS);
+        assert_eq!(loose_length(span(Some(u32::MAX), false)), MOST_LOOSE);
+    }
+
+    #[test]
+    fn the_readable_prefix_is_the_longest_one() {
+        for count in [0, 1, 2, 11, 256] {
+            for readable in 0..=count + 1 {
+                assert_eq!(readable_prefix(count, |n| n <= readable), count.min(readable), "{readable} of {count} readable");
+            }
+        }
     }
 }
