@@ -607,16 +607,16 @@ unsafe extern "system" fn write32_bottom<T: List>(p: *mut Com<T>, address: u64, 
     write_value(p, SITE, address, u64::from(value), false, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
 }
 
-/// The flags of `Write64BitValueBottomOfPipeX` that write a timestamp instead of the value: the
-/// references give 1 (the GPU's) and 2 (the system's), or 0x4 and 0x8.
-const STAMP_FLAGS: u32 = 0x1 | 0x2 | 0x4 | 0x8;
+/// The flags of `Write64BitValueBottomOfPipeX` that write the GPU's timestamp instead of the
+/// value: the references give 1 (and 2 for the system clock's), or 0x4 (and 0x8).
+const GPU_STAMP_FLAGS: u32 = 0x1 | 0x4;
 
-/// `Write64BitValueBottomOfPipeX(address, value, flush, flags)`: with a timestamp flag, the GPU's
-/// timestamp when the work before it is done, for either clock: the host's queues count in its
-/// GPU's ticks, which `GetTimestampFrequency` reports.
+/// `Write64BitValueBottomOfPipeX(address, value, flush, flags)`: with a GPU timestamp flag, the
+/// GPU's timestamp once the work before it is done, in the ticks `GetTimestampFrequency` reports.
+/// The system clock's timestamp is the CPU's clock at that point, which the host's GPU can't write.
 unsafe extern "system" fn write64_bottom<T: List>(p: *mut Com<T>, address: u64, value: u64, _flush: u32, flags: u32) {
     const SITE: &str = "ID3D12GraphicsCommandList::Write64BitValueBottomOfPipeX";
-    if flags & !STAMP_FLAGS != 0 || flags.count_ones() > 1 {
+    if flags & !GPU_STAMP_FLAGS != 0 || flags.count_ones() > 1 {
         failures::failed(E_NOTIMPL, SITE, || format!("write flags {flags:#x}"));
         return;
     }
@@ -624,7 +624,7 @@ unsafe extern "system" fn write64_bottom<T: List>(p: *mut Com<T>, address: u64, 
         static SEEN: AtomicU32 = AtomicU32::new(0);
         if SEEN.fetch_or(flags, Ordering::Relaxed) & flags == 0 {
             let _scope = owner_scope(Owner::TitleGraphics);
-            eprintln!("xsemu-core: d3d12_xs: {SITE}: timestamp flags {flags:#x}, written as the GPU's timestamp");
+            eprintln!("xsemu-core: d3d12_xs: {SITE}: timestamp flags {flags:#x}, the GPU's timestamp");
         }
         write_stamp(p, SITE, address);
         return;
