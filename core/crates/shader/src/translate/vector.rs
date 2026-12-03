@@ -1,8 +1,9 @@
 //! Vector ALU instructions (VOP1, VOP2, VOPC, VOP3, and VOP3P's integer dot products). Each host lane computes its own console lane and writes it only
 //! where EXEC enables it; lane masks are ballots of a per-lane bit and EXEC. SDWA reads a byte or word of each source,
 //! zero- or sign-extended, before the source modifiers, and writes the result's low byte or word into a part of the
-//! destination, the rest zeroed, sign-extended from it or kept. The 16-bit integer operations are `half.rs`'s, and the
-//! 16-bit compares read their halves there; `opsel` elsewhere and the other 16-bit operations are refused for now.
+//! destination, the rest zeroed, sign-extended from it or kept. The 16-bit integer operations are `half.rs`'s and the
+//! f16 ones `f16.rs`'s, and the 16-bit compares read their halves there; `opsel` elsewhere and the packed operations
+//! are refused for now.
 //!
 //! Where the host has no exact equivalent the nearest is used: `v_fma_f32` is DXIL's `FMad` (the driver may fuse it).
 
