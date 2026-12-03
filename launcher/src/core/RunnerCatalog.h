@@ -64,7 +64,8 @@ namespace Runners {
 const CatalogState& catalogState();
 // Make this catalog the list curated() and find() answer from. Returns the ids whose entry may have
 // changed (every id of the old list and the new one), or nothing when the document is the one in use.
-// The old list stays in memory, so a RunnerSpec pointer taken from it stays valid.
+// The old list stays in memory, so a RunnerSpec pointer taken from it stays valid. UI thread only, like
+// every reader of the list.
 QStringList useCatalog(const RunnerCatalog& catalog, RunnerCatalog::Source source, const QDateTime& at);
 
 }
