@@ -25,9 +25,21 @@ class QNetworkReply;
 //
 //   const RunnerCatalog c = RunnerCatalog::parse(bytes);
 //   if (c.usable()) Runners::useCatalog(c, RunnerCatalog::Source::Fetched, QDateTime::currentDateTimeUtc());
+enum class RunnerCatalogSource { BuiltIn, Cache, Fetched };
+
+namespace Runners {
+// Where the list curated() returns came from.
+struct CatalogState {
+    RunnerCatalogSource source = RunnerCatalogSource::BuiltIn;
+    QDateTime at;        // when the cache or the fetch was written; invalid for the built-in copy
+    QStringList skipped; // entries of that document left out, with why
+    QString problem;     // a saved copy that could not be used at start, and why; empty: none
+};
+}
+
 struct RunnerCatalog {
     static constexpr int kSchemaVersion = 1;
-    enum class Source { BuiltIn, Cache, Fetched };
+    using Source = RunnerCatalogSource;
 
     QList<RunnerSpec> runners;
     QStringList skipped; // one line per entry left out: "<id>: <why>"
@@ -36,6 +48,9 @@ struct RunnerCatalog {
 
     static RunnerCatalog parse(const QByteArray& json);
     static QByteArray builtIn(); // runners/catalog.json as this launcher was built with it
+    // The catalog a start uses: the saved copy (cachePath) when it is usable, else the built-in one.
+    // Fills in where it came from, and the document it read.
+    static RunnerCatalog atStart(Runners::CatalogState* state, QByteArray* document);
     static QString cachePath();  // <launcher data>\runner-catalog.json
     // raw.githubusercontent.com's copy of runners/catalog.json on main
     static QUrl defaultUrl();
@@ -46,13 +61,6 @@ struct RunnerCatalog {
 
 namespace Runners {
 
-// Where the list curated() returns came from.
-struct CatalogState {
-    RunnerCatalog::Source source = RunnerCatalog::Source::BuiltIn;
-    QDateTime at;        // when the cache or the fetch was written; invalid for the built-in copy
-    QStringList skipped; // entries of that document left out, with why
-    QString problem;     // a saved copy that could not be used at start, and why; empty: none
-};
 const CatalogState& catalogState();
 // Make this catalog the list curated() and find() answer from. Returns the ids whose entry may have
 // changed (every id of the old list and the new one), or nothing when the document is the one in use.
@@ -71,7 +79,10 @@ public:
     // False when a fetch is running, or the URL is refused (error() says why, and finished follows).
     bool fetch(const QUrl& url);
     bool fetching() const { return m_reply != nullptr; }
-    QString error() const { return m_error; }
+    QString error() const { return m_error; } // the last fetch's problem; empty after a clean one
+    // The last fetch got a document it would not use (not JSON, a schemaVersion it does not read): a
+    // problem with the list itself, worth showing, where a network failure is only said quietly.
+    bool rejected() const { return m_rejected; }
 
 signals:
     void started();
@@ -79,9 +90,10 @@ signals:
 
 private:
     void answer();
-    void fail(const QString& why);
+    void fail(const QString& why, bool rejected = false);
 
     QNetworkAccessManager* m_net = nullptr;
     QNetworkReply* m_reply = nullptr;
     QString m_error;
+    bool m_rejected = false;
 };

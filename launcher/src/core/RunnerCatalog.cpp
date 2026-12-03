@@ -545,24 +545,8 @@ Store& store()
 {
     static Store s = [] {
         Store st;
-        RunnerCatalog catalog;
         QByteArray document;
-        QFile cache(RunnerCatalog::cachePath());
-        if (cache.open(QIODevice::ReadOnly)) {
-            document = cache.readAll();
-            catalog = RunnerCatalog::parse(document);
-            if (catalog.usable()) {
-                st.state.source = RunnerCatalog::Source::Cache;
-                st.state.at = QFileInfo(cache).lastModified().toUTC();
-            } else {
-                st.state.problem = QStringLiteral("The saved runner list could not be used (%1), so the one built into the launcher is.").arg(catalog.error);
-            }
-        }
-        if (st.state.source != RunnerCatalog::Source::Cache) {
-            document = RunnerCatalog::builtIn();
-            catalog = RunnerCatalog::parse(document);
-        }
-        st.state.skipped = catalog.skipped;
+        const RunnerCatalog catalog = RunnerCatalog::atStart(&st.state, &document);
         st.digest = digestOf(document);
         st.lists.push_back(assemble(catalog.runners));
         return st;
@@ -633,6 +617,27 @@ RunnerCatalog RunnerCatalog::parse(const QByteArray& json)
 }
 
 QByteArray RunnerCatalog::builtIn() { return runnerCatalogBuiltIn(); }
+
+RunnerCatalog RunnerCatalog::atStart(Runners::CatalogState* state, QByteArray* document)
+{
+    *state = {};
+    QFile cache(cachePath());
+    if (cache.open(QIODevice::ReadOnly)) {
+        *document = cache.readAll();
+        RunnerCatalog saved = parse(*document);
+        if (saved.usable()) {
+            state->source = Source::Cache;
+            state->at = QFileInfo(cache).lastModified().toUTC();
+            state->skipped = saved.skipped;
+            return saved;
+        }
+        state->problem = QStringLiteral("The saved runner list could not be used (%1), so the one built into the launcher is.").arg(saved.error);
+    }
+    *document = builtIn();
+    RunnerCatalog built = parse(*document);
+    state->skipped = built.skipped;
+    return built;
+}
 
 QString RunnerCatalog::cachePath() { return QDir(Paths::launcherDataDir()).filePath(QStringLiteral("runner-catalog.json")); }
 
@@ -705,6 +710,7 @@ bool RunnerCatalogFetch::fetch(const QUrl& url)
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     request.setTransferTimeout(kTimeoutMs);
     m_error.clear();
+    m_rejected = false;
     m_reply = m_net->get(request);
     connect(m_reply, &QNetworkReply::downloadProgress, this, [this](qint64 received, qint64) {
         if (received > kMaxBytes && m_reply)
@@ -715,9 +721,10 @@ bool RunnerCatalogFetch::fetch(const QUrl& url)
     return true;
 }
 
-void RunnerCatalogFetch::fail(const QString& why)
+void RunnerCatalogFetch::fail(const QString& why, bool rejected)
 {
     m_error = why;
+    m_rejected = rejected;
     emit finished(false, {});
 }
 
@@ -737,7 +744,7 @@ void RunnerCatalogFetch::answer()
     }
     const RunnerCatalog catalog = RunnerCatalog::parse(body);
     if (!catalog.usable()) {
-        fail(QStringLiteral("The runner list from %1 was not used: %2.").arg(host, catalog.error));
+        fail(QStringLiteral("The runner list from %1 was not used: %2.").arg(host, catalog.error), true);
         return;
     }
     // The cache is what the next start uses before it can fetch: write it before using the list, and
@@ -756,6 +763,7 @@ void RunnerCatalogFetch::answer()
         st.state.at = QDateTime::currentDateTimeUtc();
         st.state.problem.clear();
     }
+    m_rejected = false;
     if (!saved)
         m_error = QStringLiteral("The runner list was fetched but could not be saved for the next start.");
     emit finished(true, changed);

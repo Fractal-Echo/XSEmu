@@ -54,7 +54,7 @@ public:
         Progress progress;        // Installing, Moving
         QString error;            // why the last install stopped (Failed, or a failed update of an installed copy)
         // What Update would install, when it is more than the installed copy has: a release tag, or
-        // "commit 1a2b3c4". Empty when nothing newer is known (the compiled pin, or an upstream result
+        // "commit 1a2b3c4". Empty when nothing newer is known (the catalog's pin, or an upstream result
         // from RunnerUpdate); state is UpdateAvailable exactly when this is not empty.
         QString updateVersion;
         bool updateFromUpstream = false; // a newer release or commit from the runner's own repository
@@ -119,7 +119,7 @@ public:
     bool refreshCatalog(bool thenCheckUpdates = false);
     const RunnerCatalogFetch& catalogFetch() const { return *m_catalog; }
 
-    // Install, or update to the newest version there is: the compiled pin, or a newer release or
+    // Install, or update to the newest version there is: the catalog's pin, or a newer release or
     // commit the update check found. Returns false with *error when it cannot start now. `starting`
     // runs once the install is accepted, immediately before its first step: a synchronous failure
     // reports installFinished inside this call, so a caller that records the install for its progress

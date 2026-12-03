@@ -13,6 +13,8 @@ on:
       - scripts/runner_catalog.py
       - scripts/check_runner_catalog.py
       - scripts/test_check_runner_catalog.py
+      - scripts/pin_runners.py
+      - scripts/test_pin_runners.py
       - .github/workflows/launcher.yml
   push:
     branches: [main]
@@ -27,6 +29,8 @@ on:
       - scripts/runner_catalog.py
       - scripts/check_runner_catalog.py
       - scripts/test_check_runner_catalog.py
+      - scripts/pin_runners.py
+      - scripts/test_pin_runners.py
       - .github/workflows/launcher.yml
   workflow_dispatch:
 

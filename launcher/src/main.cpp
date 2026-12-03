@@ -65,6 +65,11 @@ int main(int argc, char** argv)
     if (testLever == QLatin1String("install")
         || (services.settings.checkForUpdates() && services.settings.firstLaunchDone()))
         QTimer::singleShot(6000, &services.updates, [&services] { services.updates.check(false); });
+    // The runner list from main (runners/catalog.json), once per start: a runner added there or a pin
+    // moved there reaches this launcher without a release of it. The saved or built-in list is in use
+    // until the answer comes, and stays when there is none.
+    if (services.settings.checkForUpdates())
+        services.runners.refreshCatalog();
     // What a source build needs from this PC, asked at start so the Runners page can say so before
     // anyone starts a download (its Check again asks it again). Runs off the UI thread; a --version
     // per tool is the whole cost.
