@@ -720,7 +720,7 @@ pub struct Image {
 
 impl Image {
     fn arrayed(&self) -> bool {
-        matches!(self.dim, 3 | 4 | 5)
+        matches!(self.dim, 3..=5)
     }
 
     /// The texture's subresources: one per layer, or one.
