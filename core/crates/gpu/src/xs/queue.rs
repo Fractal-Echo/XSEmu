@@ -9,7 +9,7 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAGS, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
     D3D12_FENCE_FLAG_NONE, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
@@ -246,13 +246,26 @@ impl Idle {
     }
 
     /// Blocks until the GPU has finished everything submitted to `host` so far, or for at most
-    /// `labels::LIMIT`; false on the latter.
+    /// `labels::LIMIT`; false on the latter. The fence's value decides: a drain that timed out
+    /// leaves its registration behind, which may set the event early for a later one.
     fn wait(&mut self, host: &ID3D12CommandQueue) -> bool {
         self.value += 1;
+        let end = std::time::Instant::now() + labels::LIMIT;
         // SAFETY: a valid queue, fence and event.
         unsafe {
-            host.Signal(&self.fence, self.value).and_then(|()| self.fence.SetEventOnCompletion(self.value, self.event)).is_ok()
-                && WaitForSingleObject(self.event, labels::LIMIT.as_millis() as u32) == WAIT_OBJECT_0
+            if host.Signal(&self.fence, self.value).and_then(|()| self.fence.SetEventOnCompletion(self.value, self.event)).is_err() {
+                return false;
+            }
+            loop {
+                if self.fence.GetCompletedValue() >= self.value {
+                    return true;
+                }
+                let left = end.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                WaitForSingleObject(self.event, left.as_millis().max(1) as u32);
+            }
         }
     }
 }
