@@ -1,6 +1,8 @@
 //! Console values that differ from the PC's in enums both have, mapped onto the host's (facts note,
 //! section 5). Pure functions, tested on every platform.
 
+use crate::formats::xg_layout::{Desc, Hardware, Surface};
+
 /// The console's `PRESENT` resource state (the PC's is 0, which is also `COMMON`).
 pub const STATE_PRESENT: u32 = 0x0010_0000;
 /// Console-only "preserve" bits (compression, DCC, expanded planes): hints for the console's
@@ -132,9 +134,39 @@ pub fn state_of_layout(layout: u32) -> u32 {
     }
 }
 
+/// A texture as the console's driver lays it out: as `xg_xs` does for the same description on
+/// the Series S (`Lockhart`). A mip count of 0 is the whole chain, as D3D12 reads it.
+///
+/// # Errors
+///
+/// The layout library's refusal: `E_NOTIMPL` for a family nobody checked against the console,
+/// `E_INVALIDARG` for one the console refuses.
+pub fn texture_surface(mut desc: Desc) -> Result<Surface, i32> {
+    if desc.mips == 0 {
+        let depth = if desc.dimension == 4 { u64::from(desc.slices) } else { 1 };
+        let extent = desc.width.max(desc.height.into()).max(depth).max(1);
+        desc.mips = (extent.ilog2() + 1) as u16;
+    }
+    Surface::from_desc(&desc, Hardware::Lockhart)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn texture(dimension: u32, width: u64, height: u32, slices: u16, mips: u16) -> Desc {
+        Desc { dimension, alignment: 0, width, height, slices, mips, format: 28, samples: 1, quality: 0, layout: 0, flags: 0 }
+    }
+
+    #[test]
+    fn a_texture_with_no_mip_count_has_the_whole_chain() {
+        let whole = texture_surface(texture(3, 256, 64, 1, 0)).unwrap();
+        assert_eq!(whole.size(), texture_surface(texture(3, 256, 64, 1, 9)).unwrap().size());
+        assert!(whole.size() > texture_surface(texture(3, 256, 64, 1, 1)).unwrap().size());
+        let volume = |mips| texture_surface(Desc { layout: 261, ..texture(4, 64, 32, 16, mips) }).unwrap().size();
+        assert_eq!(volume(0), volume(7));
+        assert_eq!(whole.alignment(), Surface::from_desc(&texture(3, 256, 64, 1, 9), Hardware::Lockhart).unwrap().alignment());
+    }
 
     #[test]
     fn layouts_start_in_the_states_they_allow() {

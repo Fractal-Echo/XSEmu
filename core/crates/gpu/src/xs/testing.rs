@@ -1819,6 +1819,56 @@ mod device_family {
     }
 
     #[test]
+    fn textures_are_sized_as_the_console_lays_them_out() {
+        use crate::formats::xg_layout::Desc;
+        let Some(d) = title_device() else { return };
+        type F = unsafe extern "system" fn(
+            *mut D3D12_RESOURCE_ALLOCATION_INFO,
+            *mut c_void,
+            u32,
+            u32,
+            *const D3D12_RESOURCE_DESC,
+            *mut D3D12_RESOURCE_ALLOCATION_INFO1,
+        ) -> *mut D3D12_RESOURCE_ALLOCATION_INFO;
+        let f: F = call(d.as_raw(), "GetResourceAllocationInfo1");
+        let bc1 =
+            D3D12_RESOURCE_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC1_UNORM, MipLevels: 0, ..texture(256) };
+        let depth = D3D12_RESOURCE_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..texture(64)
+        };
+        let descs = [texture(64), bc1, depth];
+        let mut info = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        let mut each = [D3D12_RESOURCE_ALLOCATION_INFO1::default(); 3];
+        // SAFETY: the console's shape, with three descriptions and three out entries.
+        unsafe { f(&mut info, d.as_raw(), 0, 3, descs.as_ptr(), each.as_mut_ptr()) };
+        let console = |width: u64, mips: u16, format: u32| {
+            let desc = Desc {
+                dimension: 3,
+                alignment: 0,
+                width,
+                height: width as u32,
+                slices: 1,
+                mips,
+                format,
+                samples: 1,
+                quality: 0,
+                layout: 0,
+                flags: 0,
+            };
+            let s = crate::formats::xg_layout::Surface::from_desc(&desc, crate::formats::xg_layout::Hardware::Lockhart).unwrap();
+            (s.size(), s.alignment())
+        };
+        assert_eq!((each[0].SizeInBytes, each[0].Alignment), console(64, 1, 28));
+        assert_eq!((each[1].SizeInBytes, each[1].Alignment), console(256, 9, 71));
+        assert_eq!(each[1].Offset, each[0].SizeInBytes.next_multiple_of(each[1].Alignment));
+        assert!(each[2].SizeInBytes >= 64 * 64 * 4, "a depth target the console's layouts don't cover yet is the host's: {each:?}");
+        assert!(crate::xs::failures::count("ID3D12Device::GetResourceAllocationInfo", E_NOTIMPL) > 0);
+        assert_eq!(info.SizeInBytes, (each[2].Offset + each[2].SizeInBytes).next_multiple_of(info.Alignment));
+    }
+
+    #[test]
     fn copyable_footprints_fill_whichever_arrays_the_title_passes() {
         let Some(d) = title_device() else { return };
         type F = unsafe extern "system" fn(
