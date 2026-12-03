@@ -215,12 +215,21 @@ pub(crate) mod tests {
         println!("SKIPPED: {why}");
     }
 
-    /// The console device as a title gets it, through the export: on WARP, or on the adapter there
-    /// is when WARP isn't (Wine). `None`, after [`skip`], on a machine with neither.
+    /// The console device as a title gets it, through the export: on WARP (`XSEMU_WARP_DLL`'s when
+    /// set, as for the dispatch tests), or on the adapter there is when WARP isn't (Wine). `None`,
+    /// after [`skip`], on a machine with neither.
     pub(crate) fn title_device() -> Option<Unknown> {
         {
             let mut host = HOST.lock().unwrap_or_else(|e| e.into_inner());
             if host.is_none() {
+                if let Some(path) = std::env::var_os("XSEMU_WARP_DLL") {
+                    use windows::Win32::System::LibraryLoader::LoadLibraryW;
+                    // SAFETY: loads the WARP the tests were given before any device, so D3D12 takes
+                    // it; it stays loaded for the process.
+                    if let Err(e) = unsafe { LoadLibraryW(&windows::core::HSTRING::from(path.as_os_str())) } {
+                        panic!("XSEMU_WARP_DLL ({}) doesn't load: {e}", path.to_string_lossy());
+                    }
+                }
                 match Gpu::new(true).or_else(|_| Gpu::new(false)) {
                     Ok(gpu) => *host = Some(Host { gpu, raytracing: false }),
                     Err(e) => {

@@ -15,8 +15,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
 use super::abi::{Edition, Iface};
 use super::allocator::{Allocator, Kind, Segment};
 use super::binder::{self, Roots};
-use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, Hresult, S_OK, Unknown, downcast};
+use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, Hresult, S_OK, Unknown, downcast};
 use super::device::Device;
+use super::pipeline::{BINDINGS_PARAM, PipelineState, USER_DATA_PARAM, host_root};
 use xsemu_shader::binding::{Bindings, MAX_USER_SGPRS};
 use xsemu_shader::container::native::{HwStage, RootParam};
 use xsemu_telemetry::Owner;
@@ -37,6 +38,8 @@ struct Recording {
     closed: Vec<Arc<Segment>>,
     stream: Option<Sender<Arc<Segment>>>,
     roots: Roots,
+    /// The pipeline dispatches run.
+    pipeline: Option<ComPtr<PipelineState>>,
 }
 
 pub struct Recorder {
@@ -55,9 +58,10 @@ impl Recorder {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Starts recording on `allocator`. A list still open is closed and its work dropped first.
-    pub fn reset(&self, allocator: ComPtr<Allocator>) -> Hresult {
-        if allocator.inner.kind != self.kind {
+    /// Starts recording on `allocator`, with `pipeline` set when there is one. A list still open is closed and its
+    /// work dropped first.
+    pub fn reset(&self, allocator: ComPtr<Allocator>, pipeline: Option<ComPtr<PipelineState>>) -> Hresult {
+        if allocator.inner.kind != self.kind || (pipeline.is_some() && self.kind == Kind::Dma) {
             return E_INVALIDARG;
         }
         let _scope = owner_scope(Owner::TitleGraphics);
@@ -70,6 +74,7 @@ impl Recorder {
             Ok(s) => {
                 r.current = Some(s);
                 r.allocator = Some(allocator);
+                r.pipeline = pipeline;
                 S_OK
             }
             Err(e) => e.code().0,
@@ -168,13 +173,61 @@ impl Recorder {
     /// What one translated program of `stage` gets bound now, from the compute or the graphics
     /// root arguments: `b0`'s user SGPRs and `b1`. `Err` with the user-data dword the program's
     /// layout needs past the stage's registers (the console spills those; the Core doesn't yet).
-    #[allow(dead_code, reason = "Dispatch and the draws call it once pipelines are translated")]
     pub fn bind(&self, compute: bool, layout: &[RootParam], stage: HwStage) -> Result<([u32; MAX_USER_SGPRS as usize], Bindings), u32> {
         let r = self.lock();
         let args = if compute { &r.roots.compute } else { &r.roots.graphics };
         let user = binder::user_data(layout, stage, args, &r.roots)?;
         let b = &self.device.inner.bindless;
         Ok((user, binder::bindings(args, &b.bindings(), |a| b.resolve(a), |a| b.resolve_sampler(a))))
+    }
+
+    /// `SetPipelineState` on a list that's recording.
+    pub fn set_pipeline(&self, pipeline: ComPtr<PipelineState>) {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut r = self.lock();
+        if r.current.is_some() {
+            r.pipeline = Some(pipeline);
+        }
+    }
+
+    /// Records a dispatch of the pipeline set, `groups` given its thread-group size: the host pipeline and root
+    /// signature, the bindless heaps, `b0` and `b1` from the compute root arguments by the program's root layout. A
+    /// closed list drops it, as the console does; `Err` says why an open list couldn't record it.
+    pub fn dispatch(&self, groups: impl FnOnce([u32; 3]) -> [u32; 3]) -> Result<(), (Hresult, String)> {
+        let pipeline = {
+            let r = self.lock();
+            if r.current.is_none() {
+                return Ok(());
+            }
+            r.pipeline.clone()
+        };
+        let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
+        let pso = &pipeline.inner;
+        let (user, bindings) = self.bind(true, &pso.layout, HwStage::Cs).map_err(|dword| {
+            (E_NOTIMPL, format!("the program's root layout reaches user-data dword {dword}, past the compute stage's registers"))
+        })?;
+        let groups = groups(pso.threads);
+        let root = host_root(&self.device.inner).map_err(|hr| (hr, "the host has no binding contract root signature".to_string()))?;
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let r = self.lock();
+        let (Some(segment), Some(allocator)) = (r.current.as_ref(), r.allocator.as_ref()) else { return Ok(()) };
+        let [b0, b1] = allocator
+            .inner
+            .constants([&user, &bindings.dwords()])
+            .map_err(|e| (e.code().0, "no upload memory for the root constants".to_string()))?;
+        let bindless = &self.device.inner.bindless;
+        let l = segment.list();
+        // SAFETY: a recording host list; every object it is given lives until the GPU is done with it (the device's,
+        // the pipeline the title keeps, the constants until the allocator's reset).
+        unsafe {
+            l.SetDescriptorHeaps(&[Some(bindless.heap.clone()), Some(bindless.sampler_heap.clone())]);
+            l.SetComputeRootSignature(&root);
+            l.SetPipelineState(&pso.host);
+            l.SetComputeRootConstantBufferView(USER_DATA_PARAM, b0);
+            l.SetComputeRootConstantBufferView(BINDINGS_PARAM, b1);
+            l.Dispatch(groups[0], groups[1], groups[2]);
+        }
+        Ok(())
     }
 }
 
@@ -308,6 +361,7 @@ impl Class for GraphicsList {
         let mut m = shared::<GraphicsList>();
         m.extend(super::commands::graphics());
         m.extend(super::arguments::graphics());
+        m.extend(super::pipeline::graphics());
         m
     }
 
@@ -345,22 +399,32 @@ unsafe extern "system" fn close<T: List>(p: *mut Com<T>) -> Hresult {
     super::failures::failed(hr, "command list::Close", || format!("p = {:?}", p))
 }
 
-/// `Reset(allocator, initial pipeline)`. Pipelines arrive with Phase 6; until then a list that
-/// starts with one is refused.
+/// `Reset(allocator, initial pipeline)`; the pipeline, when there is one, must be the Core's.
 unsafe extern "system" fn reset<T: List>(p: *mut Com<T>, allocator: *mut c_void, pipeline: *mut c_void) -> Hresult {
     #[allow(clippy::redundant_closure_call)]
     let hr: Hresult = (move || -> Hresult {
-        if !pipeline.is_null() {
-            return E_INVALIDARG;
-        }
+        // SAFETY: the title's pipeline pointer, or null.
+        let Ok(pipeline) = (unsafe { initial_pipeline(pipeline) }) else { return E_INVALIDARG };
         // SAFETY: the title's allocator pointer.
         match unsafe { ComPtr::<Allocator>::from_title(allocator) } {
-            Some(a) => rec(p).reset(a),
+            Some(a) => rec(p).reset(a, pipeline),
             None => E_INVALIDARG,
         }
     })();
     // SAFETY: the title's inputs, read only to describe a failure.
     super::failures::failed(hr, "command list::Reset", || format!("p = {:?}, allocator = {:?}, pipeline = {:?}", p, allocator, pipeline))
+}
+
+/// A list's initial pipeline: none for null, `Err` for a pointer that isn't one of the Core's pipelines.
+///
+/// # Safety
+/// `raw` is null or a live COM object.
+pub unsafe fn initial_pipeline(raw: *mut c_void) -> Result<Option<ComPtr<PipelineState>>, ()> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: the caller's contract.
+    unsafe { ComPtr::<PipelineState>::from_title(raw) }.map(Some).ok_or(())
 }
 
 unsafe extern "system" fn kickoff<T: List>(p: *mut Com<T>) {

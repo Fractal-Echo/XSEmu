@@ -15,6 +15,7 @@ pub mod bindless;
 pub mod com;
 #[cfg(windows)]
 mod commands;
+pub mod compute;
 #[cfg(windows)]
 mod descriptors;
 #[cfg(windows)]
@@ -37,6 +38,8 @@ mod mirror;
 pub mod pacing;
 #[cfg(windows)]
 mod pageables;
+#[cfg(windows)]
+mod pipeline;
 #[cfg(windows)]
 mod queue;
 #[cfg(windows)]

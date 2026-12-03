@@ -5,13 +5,20 @@
 //! or at a kickoff. Segments come from a per-type pool on the device and go back when nothing
 //! holds them, which is after the submit thread has handed them to the host queue (a host list
 //! may be reset once executed). The pool keeps the host list objects alive across frames.
+//!
+//! An allocator also holds the root constant buffers its lists' dispatches bind (`b0` and `b1` of
+//! the binding contract): upload memory that, like the host allocator's, lives until the title
+//! resets the allocator, which it does once its fence says the GPU is done.
 
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT,
-    ID3D12CommandAllocator, ID3D12GraphicsCommandList,
+    D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, ID3D12CommandAllocator,
+    ID3D12GraphicsCommandList, ID3D12Resource,
 };
+use xsemu_telemetry::alloc::owner_scope;
+use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 use super::abi::Iface;
 use super::com::{Class, Com, ComPtr, Hresult, S_OK, Unknown};
@@ -132,18 +139,94 @@ impl Drop for Segment {
     }
 }
 
+/// Bytes of upload memory an allocator takes at a time for root constants.
+const CONSTANTS_CHUNK: u64 = 64 << 10;
+const CONSTANTS_ALIGN: u64 = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT as u64;
+
+/// An upload buffer mapped for its life.
+struct Chunk {
+    _buffer: ID3D12Resource,
+    at: *mut u8,
+    gpu: u64,
+    _charge: Charge,
+}
+
+/// Root constant buffers, handed out in order from chunks that are reused after a reset.
+#[derive(Default)]
+struct Constants {
+    chunks: Vec<Chunk>,
+    chunk: usize,
+    used: u64,
+}
+
+// SAFETY: the mappings are written under the allocator's lock; D3D12 resources are free-threaded.
+unsafe impl Send for Constants {}
+
+impl Constants {
+    /// Copies `data` to a fresh constant-buffer-aligned place; its GPU address.
+    fn push(&mut self, device: &ComPtr<Device>, data: &[u32]) -> windows::core::Result<u64> {
+        let bytes = size_of_val(data) as u64;
+        if self.chunks.get(self.chunk).is_none_or(|_| self.used + bytes > CONSTANTS_CHUNK) {
+            if self.chunks.get(self.chunk).is_some() {
+                self.chunk += 1;
+                self.used = 0;
+            }
+            if self.chunk == self.chunks.len() {
+                let _scope = owner_scope(Owner::TitleGraphics);
+                let buffer = crate::d3d::buffer(
+                    &device.inner.gpu.device,
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    CONSTANTS_CHUNK,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                )?;
+                let mut at = std::ptr::null_mut();
+                // SAFETY: an upload buffer, mapped whole for its life.
+                unsafe { buffer.Map(0, None, Some(&mut at))? };
+                // SAFETY: a plain query.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                let _charge = charge(Owner::TitleGraphics, Domain::Ram, CONSTANTS_CHUNK);
+                self.chunks.push(Chunk { _buffer: buffer, at: at.cast(), gpu, _charge });
+            }
+        }
+        let c = &self.chunks[self.chunk];
+        let offset = self.used;
+        // SAFETY: `offset + bytes` is inside the chunk (no push is larger than a chunk), and the GPU reads none of
+        // this memory until the list it is recorded in runs, after the allocator's last reset.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), c.at.add(offset as usize), bytes as usize) };
+        self.used = (offset + bytes).next_multiple_of(CONSTANTS_ALIGN);
+        Ok(c.gpu + offset)
+    }
+
+    fn rewind(&mut self) {
+        self.chunk = 0;
+        self.used = 0;
+    }
+}
+
 #[repr(C)]
 pub struct Allocator {
     pub host: ID3D12CommandAllocator,
     pub kind: Kind,
     device: ComPtr<Device>,
+    constants: Mutex<Constants>,
 }
 
 impl Allocator {
     pub fn new(device: ComPtr<Device>, kind: Kind) -> windows::core::Result<Allocator> {
         // SAFETY: a valid device and type.
         let host = unsafe { device.inner.gpu.device.CreateCommandAllocator(kind.host())? };
-        Ok(Allocator { host, kind, device })
+        Ok(Allocator { host, kind, device, constants: Mutex::default() })
+    }
+
+    /// Places each of `parts` in upload memory that lives until the allocator is reset, at a constant buffer's
+    /// alignment; their GPU addresses.
+    pub fn constants<const N: usize>(&self, parts: [&[u32]; N]) -> windows::core::Result<[u64; N]> {
+        let mut c = self.constants.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = [0; N];
+        for (o, p) in out.iter_mut().zip(parts) {
+            *o = c.push(&self.device, p)?;
+        }
+        Ok(out)
     }
 }
 
@@ -172,7 +255,11 @@ unsafe extern "system" fn reset(p: This) -> Hresult {
     let hr: Hresult = (move || -> Hresult {
         // SAFETY: the table only reaches this through our allocators.
         match unsafe { (*p).inner.host.Reset() } {
-            Ok(()) => S_OK,
+            Ok(()) => {
+                // SAFETY: as above.
+                unsafe { (*p).inner.constants.lock().unwrap_or_else(|e| e.into_inner()).rewind() };
+                S_OK
+            }
             Err(e) => e.code().0,
         }
     })();

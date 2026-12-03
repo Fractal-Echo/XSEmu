@@ -11,7 +11,7 @@ pub mod reference;
 mod tests;
 
 use crate::container::native::{ComputeIo, PsInput, RootParam, RootType, Usage};
-use crate::container::{HwStage, NativeProgram, StageIo, Wave};
+use crate::container::{HwStage, IndexEntry, NativeProgram, StageIo, Wave};
 use crate::ir::Program;
 use crate::isa::{Fields, Inst, Op, Operand, Valu, ValuEnc};
 use crate::translate::{Layout, Refusal, Translated, layout, translate_dumping};
@@ -481,6 +481,48 @@ impl Asm {
         }
         out
     }
+}
+
+/// The container a title would hand to compute pipeline creation for `native`: a `DXIL` part whose bitcode is the
+/// stub the console's compiler leaves, and whose `XDAT` index holds the program as a native blob, its root layout
+/// included. Compute programs only.
+pub fn container(native: &NativeProgram) -> Vec<u8> {
+    use crate::container::build::dxbc;
+    use crate::container::native::{RootType, build as blob};
+    use crate::container::program::build as program;
+
+    let StageIo::Cs(io) = native.io else { panic!("container() writes compute programs") };
+    let mut stage = blob::Stage::new(HwStage::Cs, &native.code);
+    stage.wave32 = native.wave == Wave::W32;
+    stage.vgprs = u32::from(native.vgprs);
+    stage.sgprs = u32::from(native.sgprs);
+    stage.layout = native
+        .layout
+        .iter()
+        .map(|p| {
+            let root: u32 = match p.root {
+                RootType::Constants => 0,
+                RootType::Descriptor => 1,
+                RootType::Table => 3,
+                RootType::StaticSampler => 4,
+                RootType::ResourceHeap => 5,
+                RootType::SamplerHeap => 6,
+                RootType::Other(n) => n,
+            };
+            let mut e = [0u8; 20];
+            for (k, v) in [root, p.table_offset_dwords, p.sgprs, p.base_register].into_iter().enumerate() {
+                e[4 * k..4 * k + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            e[16] = p.user_data;
+            e[17] = p.slot;
+            e
+        })
+        .collect();
+    for (k, v) in [io.rsrc2, io.threads[0], io.threads[1], io.threads[2]].into_iter().enumerate() {
+        stage.data[0x24 + 4 * k..0x28 + 4 * k].copy_from_slice(&v.to_le_bytes());
+    }
+    let part = program::part(5, (6, 6), &program::bitcode(16), &[(IndexEntry::NATIVE, &blob::fssm_blob(&[stage]))]);
+    dxbc(&[(b"DXIL", &part)])
 }
 
 /// Every case the dispatch tests run: the hand-written ones, then generated programs of each kind in each wave size,

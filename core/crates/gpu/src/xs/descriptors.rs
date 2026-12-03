@@ -21,7 +21,7 @@ use super::abi::Iface;
 use super::com::{Class, Com, ComPtr, Unknown};
 use super::device::{DESCRIPTOR_SIZES, Device};
 use super::heaps::Bindless;
-use super::resource::Resource;
+use super::resource::{Chunk, Held, Resource};
 
 pub const RTV: u32 = 2;
 pub const DSV: u32 = 3;
@@ -223,6 +223,11 @@ fn depth_view(given: Option<D3D12_DEPTH_STENCIL_VIEW_DESC>, console: &D3D12_RESO
 #[repr(C)]
 pub struct DescriptorHeap {
     pub desc: D3D12_DESCRIPTOR_HEAP_DESC,
+    /// A shader-visible heap's memory opened for the GPU and mapped in the address directory, so a
+    /// translated program reads the descriptors a table names from the title's own bytes; before
+    /// `memory`, so the host heap goes before the memory under it. Memory from a section keeps its
+    /// pages in the directory through the [`Held`] guard.
+    _reachable: Option<(Option<Held>, Arc<Chunk>)>,
     memory: Arc<HeapMemory>,
     device: ComPtr<Device>,
 }
@@ -312,7 +317,28 @@ impl DescriptorHeap {
         if mirrored {
             device.inner.mirrored_heaps.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&memory));
         }
-        Ok(DescriptorHeap { desc, memory, device })
+        let _reachable = if shader_visible {
+            let d = &device.inner;
+            let (base, len) = (memory.region.base(), memory.bytes as u64);
+            d.chunks
+                .open(&d.gpu.device, &d.bindless, base, len)
+                .and_then(|(chunk, into)| Ok((chunk.hold(base, len, into)?, chunk)))
+                .inspect_err(|e| {
+                    eprintln!(
+                        "xsemu-core: d3d12_xs: a shader-visible descriptor heap at {:#x} isn't reachable by address, so programs read its tables as zeros: {e}",
+                        memory.region.base()
+                    )
+                })
+                .ok()
+        } else {
+            None
+        };
+        // Opening the memory for the GPU can mark its pages written; the title hasn't been given the
+        // heap yet, so whatever is marked now isn't its.
+        if mirrored && let Err(e) = memory.region.take_written(&mut Vec::new()) {
+            eprintln!("xsemu-core: d3d12_xs: a new descriptor heap's written pages: {e}");
+        }
+        Ok(DescriptorHeap { desc, _reachable, memory, device })
     }
 
     /// The heap's first descriptor's address, its handle for the CPU and (shader visible) the GPU.
