@@ -729,18 +729,20 @@ fn mapping(protect: u32) -> (u32, u32) {
 
 const PAGE_NOCACHE: u32 = 0x200;
 const PAGE_WRITECOMBINE: u32 = 0x400;
-const XMEM_2MB_CLUSTERS: u64 = 0x2000_0000;
 const BANDWIDTH: u64 = 0x380;
 
 /// `XMemAllocatePhysicalPages`: page numbers for 64 KiB each, as many as fit the title's budget.
+/// The page-size field is read whole: none or `MEM_64K_PAGES` asks for plain 64 KiB pages,
+/// `MEM_2MB_PAGES` for whole 2 MiB clusters of them.
 extern "system" fn xmem_allocate_physical_pages(flags: u64, count: *mut usize, pages: *mut u64) -> i32 {
-    if count.is_null() || pages.is_null() || flags & !(XMEM_2MB_CLUSTERS | BANDWIDTH) != 0 {
+    let (size, rest) = PageSize::split(flags as u32);
+    if count.is_null() || pages.is_null() || flags >> 32 != 0 || u64::from(rest) & !BANDWIDTH != 0 {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
     // SAFETY: the title's in-out count.
     let asked = unsafe { count.read() } as u64;
     let budget = TITLE_MEMORY.saturating_sub(GIVEN.load(Ordering::Relaxed) + title_used());
-    match physical::allocate(asked, flags & XMEM_2MB_CLUSTERS != 0, budget) {
+    match physical::allocate(asked, size == PageSize::M2, budget) {
         Ok(given) => {
             // SAFETY: the title's array has room for the `asked` it passed, and `given` is no more.
             unsafe {
@@ -1020,6 +1022,29 @@ mod tests {
         assert_eq!(virtual_free(a as *mut c_void, 0, MEM_RELEASE.0), 1);
         assert_eq!(xmem_free_physical_pages(40, pages.as_ptr()), 1);
         assert_eq!(xmem_free_physical_pages(100, more.as_ptr()), 1);
+    }
+
+    /// The page-size field read whole: plain 64 KiB pages with no size or `MEM_64K_PAGES`, whole
+    /// 2 MiB clusters with `MEM_2MB_PAGES`, and `MEM_PHYSICAL` alone or unknown bits refused.
+    #[test]
+    fn physical_pages_take_either_page_size() {
+        for flags in [0, u64::from(MEM_64K_PAGES), u64::from(MEM_64K_PAGES) | 0x100] {
+            let (mut count, mut pages) = (3usize, [0u64; 3]);
+            assert_eq!(xmem_allocate_physical_pages(flags, &mut count, pages.as_mut_ptr()), 1, "{flags:#x}");
+            assert_eq!(count, 3);
+            assert_eq!(xmem_free_physical_pages(3, pages.as_ptr()), 1);
+        }
+        let cluster = CLUSTER as usize;
+        let (mut count, mut pages) = (cluster, vec![0u64; cluster]);
+        assert_eq!(xmem_allocate_physical_pages(u64::from(MEM_2MB_PAGES), &mut count, pages.as_mut_ptr()), 1);
+        assert_eq!((count, pages[0] % CLUSTER), (cluster, 0), "one whole cluster");
+        assert_eq!(xmem_free_physical_pages(count, pages.as_ptr()), 1);
+        let mut count = 3usize;
+        assert_eq!(xmem_allocate_physical_pages(u64::from(MEM_2MB_PAGES), &mut count, pages.as_mut_ptr()), 0, "not whole clusters");
+        for flags in [0x40_0000, 0x8000_0000, 1 << 32] {
+            let mut count = 1usize;
+            assert_eq!(xmem_allocate_physical_pages(flags, &mut count, pages.as_mut_ptr()), 0, "{flags:#x}");
+        }
     }
 
     /// Mapped pages are views of their section for the GPU: in order, one backing; out of order,
