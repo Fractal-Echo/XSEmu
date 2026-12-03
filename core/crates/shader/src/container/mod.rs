@@ -200,8 +200,8 @@ impl<'a> Shader<'a> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod build {
+#[cfg(any(test, feature = "testing"))]
+pub mod build {
     //! Synthetic containers for tests: the layouts the parsers read, written from the field descriptions.
 
     /// A DXBC container with these parts, in this order.

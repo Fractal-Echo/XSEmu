@@ -737,8 +737,8 @@ fn fspx_records(meta: &[u8]) -> Result<(Vec<RootParam>, Vec<UsedResource>)> {
     Ok((layout, used))
 }
 
-#[cfg(test)]
-pub(crate) mod build {
+#[cfg(any(test, feature = "testing"))]
+pub mod build {
     //! Native blobs written from the layout above.
 
     use super::*;
