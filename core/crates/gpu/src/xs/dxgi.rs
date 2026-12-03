@@ -1,5 +1,5 @@
 //! The console's DXGI view of the device, which titles reach by asking the device for
-//! `IDXGIDevice`: the device, its adapter (the console's GPU: a Series S with its title memory),
+//! `IDXGIDevice`: the device, its adapter (the console's GPU: the console profile's, with its title memory),
 //! the adapter's one output (the console's display) and the factory. Titles walk device → adapter
 //! → output and hand the output to the frame interval and frame event methods. Every object holds
 //! the device and finds the others through it, so they live as long as it does.

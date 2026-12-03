@@ -1,11 +1,11 @@
 //! The console a title is told it runs on (`console.profile`): its title memory, which `xmem` budgets and reports, the
 //! OEM `ConsoleMode` a title reads its model from, and the names the adapter and the launcher protocol give it.
 //!
-//! Both profiles keep the Series S GPU's clock and the layouts of its hardware version, which are all the Core models.
+//! Both profiles keep the Series S GPU: its clock, which the shader translator's timestamps assume, and its hardware
+//! version (4, Lockhart), which the Core places resources for. A Series X title that asks XG for another version gets
+//! that version's layouts on its own side only.
 
 use std::sync::atomic::{AtomicU8, Ordering};
-
-use xsemu_settings::{Apply, Def, Kind};
 
 const MIB: u64 = 1 << 20;
 
@@ -39,7 +39,8 @@ impl Profile {
     }
 
     /// The OEM `ConsoleMode` the console's device-type check reads as `XboxScarlettLockhart` (6) or
-    /// `XboxScarlettAnaconda` (7).
+    /// `XboxScarlettAnaconda` (7): 0x60 and 0x64, as other projects measured titles decode it on retail packages (0x68 is
+    /// the Scarlett devkit).
     pub const fn console_mode(self) -> u32 {
         match self {
             Profile::SeriesS => 0x60,
@@ -74,26 +75,15 @@ pub fn current() -> Profile {
     Profile::from_choice(u32::from(PROFILE.load(Ordering::Relaxed)))
 }
 
-pub const SETTINGS: &[Def] = &[Def {
-    id: "console.profile",
-    group: "System",
-    label: "Console",
-    help: "The console the title is told it runs on. series_s: 7,998 MiB of title memory, 7,904 of it GPU-optimal. series_x: 10,208 MiB, all GPU-optimal. It sets the memory budget and what the memory-status calls report, the OEM console mode the title reads its model from, and the adapter's name.",
-    kind: Kind::Choice { options: Profile::OPTIONS, default: 0 },
-    apply: Apply::Restart,
-}];
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn series_s_by_default_and_each_choice_its_profile() {
+    fn series_s_by_default_and_each_option_its_profile() {
         assert_eq!(current(), Profile::SeriesS);
-        let Kind::Choice { options, default } = SETTINGS[0].kind else { panic!("a choice") };
-        assert_eq!(Profile::from_choice(default), Profile::SeriesS);
         assert_eq!(
-            options.iter().enumerate().map(|(i, _)| Profile::from_choice(i as u32)).collect::<Vec<_>>(),
+            Profile::OPTIONS.iter().enumerate().map(|(i, _)| Profile::from_choice(i as u32)).collect::<Vec<_>>(),
             [Profile::SeriesS, Profile::SeriesX]
         );
         assert_eq!(

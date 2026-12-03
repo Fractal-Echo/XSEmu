@@ -1676,7 +1676,7 @@ mod tests {
     fn the_working_set_is_the_series_s_budget() {
         let mut stats = WorkingSet::default();
         assert_eq!(xmem_get_working_set_statistics(0x2000_0001, &mut stats), 1);
-        assert_eq!((stats.game_limit, stats.gpu_optimal_limit, stats.tools_limit), (title_memory(), gpu_optimal(), 0));
+        assert_eq!((stats.game_limit, stats.gpu_optimal_limit, stats.tools_limit), (7_998 * MIB, 7_904 * MIB, 0));
         assert!(stats.game_used_peak >= stats.game_used);
     }
 }
