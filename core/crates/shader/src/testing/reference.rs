@@ -1368,7 +1368,9 @@ impl State {
         }
         let permlane = matches!(name, "v_permlane16_b32" | "v_permlanex16_b32");
         let dot = name.starts_with("v_dot") && !name.contains("f16");
-        if (v.opsel != 0 && !permlane && !dot) || v.clamp || v.omod != 0 {
+        let int16 = integer16(name);
+        let saturates = matches!(name, "v_add_nc_u16" | "v_add_nc_i16" | "v_sub_nc_u16" | "v_sub_nc_i16");
+        if (v.opsel != 0 && !permlane && !dot && !int16) || (v.clamp && !saturates) || v.omod != 0 {
             return err(format!("{name} with a modifier the reference doesn't take"));
         }
         self.dpp = None;
@@ -1475,6 +1477,10 @@ impl State {
                         _ => (field & ones) << offset,
                     };
                 }
+                if op.half_result() && self.sdwa.is_none() {
+                    let old = self.v[l][usize::from(v.vdst)];
+                    r = if v.opsel & 8 != 0 { old & 0xFFFF | r << 16 } else { old & 0xFFFF_0000 | r & 0xFFFF };
+                }
                 self.v[l][usize::from(v.vdst)] = r;
                 self.vdef[l][usize::from(v.vdst)] = true;
             }
@@ -1552,6 +1558,45 @@ impl State {
         Ok(out)
     }
 
+    /// Source `i`'s low half, or its high half where `opsel` picks it, zero- or sign-extended.
+    fn half16(&self, v: &Valu, i: usize, l: usize, signed: bool) -> Result<i64, String> {
+        if ((v.abs | v.neg) >> i) & 1 != 0 {
+            return err("float modifiers on a 16-bit integer source");
+        }
+        let x = self.u(v, i, l)? >> if (v.opsel >> i) & 1 != 0 { 16 } else { 0 };
+        Ok(if signed { i64::from(x as u16 as i16) } else { i64::from(x as u16) })
+    }
+
+    /// A 16-bit integer operation's result: its 16 bits, or the 32 of `v_mad_u32_u16`, `v_mad_i32_i16` and `v_sad_u16`.
+    fn int16(&self, name: &str, v: &Valu, l: usize) -> Result<u32, String> {
+        let signed = name.contains("i16");
+        let h = |i: usize| self.half16(v, i, l, signed);
+        let sorted = || -> Result<[i64; 3], String> {
+            let mut x = [h(0)?, h(1)?, h(2)?];
+            x.sort();
+            Ok(x)
+        };
+        let r = match &name[2..] {
+            "add_nc_u16" | "add_nc_i16" | "sub_nc_u16" | "sub_nc_i16" => {
+                let r = if name.contains("add") { h(0)? + h(1)? } else { h(0)? - h(1)? };
+                if v.clamp { if signed { r.clamp(-0x8000, 0x7FFF) } else { r.clamp(0, 0xFFFF) } } else { r }
+            }
+            "mul_lo_u16" => h(0)? * h(1)?,
+            "lshlrev_b16" => h(1)? << (self.half16(v, 0, l, false)? & 15),
+            "lshrrev_b16" | "ashrrev_i16" => h(1)? >> (self.half16(v, 0, l, false)? & 15),
+            "max_u16" | "max_i16" => h(0)?.max(h(1)?),
+            "min_u16" | "min_i16" => h(0)?.min(h(1)?),
+            "max3_u16" | "max3_i16" => sorted()?[2],
+            "min3_u16" | "min3_i16" => sorted()?[0],
+            "med3_u16" | "med3_i16" => sorted()?[1],
+            "mad_u16" | "mad_i16" => h(0)? * h(1)? + h(2)?,
+            "mad_u32_u16" | "mad_i32_i16" => h(0)? * h(1)? + i64::from(self.u(v, 2, l)?),
+            "sad_u16" => (h(0)? - h(1)?).abs() + i64::from(self.u(v, 2, l)?),
+            _ => return err(missing(name)),
+        };
+        Ok(r as u32)
+    }
+
     fn f(&self, v: &Valu, i: usize, l: usize) -> Result<f32, String> {
         if self.sdwa.is_some_and(|s| [s.src0_sext, s.src1_sext].get(i) == Some(&true)) {
             return err("SDWA sign extension of a float source");
@@ -1593,9 +1638,13 @@ impl State {
                     _ => return err(missing(name)),
                 }
             }
-            "i32" | "u32" => {
-                let (a, b) = (self.u(v, 0, l)?, self.u(v, 1, l)?);
-                let (a, b) = if ty == "i32" { (i64::from(a as i32), i64::from(b as i32)) } else { (a.into(), b.into()) };
+            "i32" | "u32" | "i16" | "u16" => {
+                let (a, b) = if ty.ends_with("16") {
+                    (self.half16(v, 0, l, ty == "i16")?, self.half16(v, 1, l, ty == "i16")?)
+                } else {
+                    let (a, b) = (self.u(v, 0, l)?, self.u(v, 1, l)?);
+                    if ty == "i32" { (i64::from(a as i32), i64::from(b as i32)) } else { (a.into(), b.into()) }
+                };
                 match cond {
                     "f" => false,
                     "t" => true,
@@ -1621,6 +1670,9 @@ impl State {
         let i24 = |x: u32| i64::from(sext(x & 0xFF_FFFF, 24));
         let lane_bit = |o: Option<Operand>| -> Result<bool, String> { Ok((self.mask_src(o.ok_or("a missing mask")?)? >> l) & 1 != 0) };
         let med3 = |a: f32, b: f32, c: f32| a.min(b).max(a.max(b).min(c));
+        if integer16(name) && !name.starts_with("v_cmp") {
+            return Ok((Some(self.int16(name, v, l)?), false));
+        }
         let r: u32 = match name {
             "v_mov_b32" => u(0)?,
             "v_not_b32" => !u(0)?,
@@ -1761,6 +1813,37 @@ impl State {
 /// Every bit of a quad (four bits) of which any is set.
 fn whole_quads(m: u64) -> u64 {
     (0..16).filter(|q| (m >> (4 * q)) & 0xF != 0).fold(0, |r, q| r | 0xF << (4 * q))
+}
+
+/// The 16-bit integer operations: their sources are halves, zero- or sign-extended.
+fn integer16(name: &str) -> bool {
+    let compare = name.starts_with("v_cmp") && (name.ends_with("_u16") || name.ends_with("_i16"));
+    let ops = [
+        "add_nc_u16",
+        "add_nc_i16",
+        "sub_nc_u16",
+        "sub_nc_i16",
+        "mul_lo_u16",
+        "lshlrev_b16",
+        "lshrrev_b16",
+        "ashrrev_i16",
+        "max_u16",
+        "max_i16",
+        "min_u16",
+        "min_i16",
+        "max3_u16",
+        "max3_i16",
+        "min3_u16",
+        "min3_i16",
+        "med3_u16",
+        "med3_i16",
+        "mad_u16",
+        "mad_i16",
+        "mad_u32_u16",
+        "mad_i32_i16",
+        "sad_u16",
+    ];
+    compare || name.strip_prefix("v_").is_some_and(|n| ops.contains(&n))
 }
 
 #[cfg(test)]

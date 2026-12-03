@@ -509,6 +509,14 @@ impl Asm {
         }
     }
 
+    /// Sets VOP3's `opsel` and `clamp` on the last instruction, a vector operation.
+    pub fn opsel(&mut self, opsel: u8, clamp: bool) {
+        match self.items.last_mut() {
+            Some(Item::I(Inst { fields: Fields::Valu(v), .. })) => (v.opsel, v.clamp) = (opsel, clamp),
+            _ => panic!("opsel on an instruction without it"),
+        }
+    }
+
     pub fn sopc(&mut self, name: &str, src0: Operand, src1: Operand) {
         self.inst(op(name), Fields::Sopc { src0, src1 });
     }
@@ -758,6 +766,7 @@ fn memory_cases() -> Vec<Case> {
         .chain(float_atomic_cases())
         .chain(lds_cases())
         .chain(dot_cases())
+        .chain(int16_cases())
         .chain(format_cases())
         .collect()
 }
@@ -1371,6 +1380,85 @@ fn lds_cases() -> Vec<Case> {
                 memory: Vec::new(),
                 images: Vec::new(),
             }
+        })
+        .collect()
+}
+
+/// The 16-bit integer operations on hashed lanes, with `opsel` picking each source's half and the destination's, which
+/// keeps its other half; the adds and subtractions with `clamp` too, inline and literal constants, and the 16-bit
+/// compares into SGPRs, VCC and EXEC.
+fn int16_cases() -> Vec<Case> {
+    use Operand::*;
+    let (s, v) = (Sgpr, Vgpr);
+    let mut a = Asm::new();
+    a.v("v_mul_lo_u32", 1, &[v(0), Literal(0x9E37_79B9)]);
+    a.v("v_mul_lo_u32", 2, &[v(0), Literal(0x85EB_CA6B)]);
+    a.v("v_mul_lo_u32", 3, &[v(0), Literal(0xC2B2_AE35)]);
+    a.v("v_and_b32", 4, &[Int(3), v(0)]);
+    let (x, y, z) = (v(1), v(2), v(3));
+    let ops: [(&str, &[Operand], u8, bool); 27] = [
+        ("v_add_nc_u16", &[x, y], 0, false),
+        ("v_add_nc_u16", &[x, y], 0, true),
+        ("v_add_nc_i16", &[x, y], 0b1011, true),
+        ("v_sub_nc_u16", &[x, y], 0b0001, true),
+        ("v_sub_nc_i16", &[x, Int(-7)], 0b0001, true),
+        ("v_sub_nc_i16", &[x, y], 0b0110, false),
+        ("v_mul_lo_u16", &[x, y], 0b0010, false),
+        ("v_lshlrev_b16", &[y, x], 0b1000, false),
+        ("v_lshrrev_b16", &[Int(19), x], 0b0010, false),
+        ("v_ashrrev_i16", &[y, x], 0b0011, false),
+        ("v_max_u16", &[x, y], 0, false),
+        ("v_max_i16", &[x, y], 0b0011, false),
+        ("v_min_u16", &[x, Literal(0x1234_8000)], 0, false),
+        ("v_min_i16", &[x, Int(-16)], 0b1000, false),
+        ("v_min_u16", &[x, Float(crate::isa::InlineFloat::NegTwo)], 0b0010, false),
+        ("v_max3_u16", &[x, y, z], 0b0101, false),
+        ("v_max3_i16", &[x, y, z], 0, false),
+        ("v_min3_u16", &[x, y, z], 0b0011, false),
+        ("v_min3_i16", &[x, y, z], 0b1110, false),
+        ("v_med3_u16", &[x, y, z], 0b0010, false),
+        ("v_med3_i16", &[x, y, z], 0b1001, false),
+        ("v_mad_u16", &[x, y, z], 0b0111, false),
+        ("v_mad_i16", &[x, y, Literal(0xFFFF_8001)], 0, false),
+        ("v_mad_u32_u16", &[x, y, z], 0b0011, false),
+        ("v_mad_i32_i16", &[x, y, z], 0b0001, false),
+        ("v_sad_u16", &[x, y, z], 0b0010, false),
+        ("v_sad_u16", &[x, Int(5), Int(-1)], 0b0001, false),
+    ];
+    let first = 10u8;
+    for d in first..first + ops.len() as u8 + 1 {
+        a.v("v_mov_b32", d, &[z]);
+    }
+    for (k, (name, src, opsel, clamp)) in ops.iter().enumerate() {
+        a.v3(name, first + k as u8, None, src, 0, 0);
+        a.opsel(*opsel, *clamp);
+    }
+    a.v3("v_cmp_lt_i16", 0, Some(s(20)), &[x, y], 0, 0);
+    a.opsel(0b11, false);
+    a.v3("v_cmp_ge_u16", 0, Some(s(22)), &[x, Literal(0x7000)], 0, 0);
+    a.v("v_cmp_eq_u16", 0, &[Int(1), v(4)]);
+    a.v3("v_cndmask_b32", 50, None, &[Int(0), Int(9), Operand::VccLo], 0, 0);
+    a.sop1("s_mov_b64", s(24), Operand::ExecLo);
+    a.v("v_cmpx_ne_u16", 0, &[Int(2), v(4)]);
+    let last = first + ops.len() as u8;
+    a.v("v_mov_b32", last, &[Int(7)]);
+    a.sop1("s_mov_b64", Operand::ExecLo, s(24));
+    let code = a.finish();
+    let dump: Vec<Operand> = (first..=last).map(v).chain([v(50), s(20), s(22)]).collect();
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| Case {
+            pixel: None,
+            name: format!("int16-{}", wave.lanes()),
+            code: code.clone(),
+            wave,
+            threads: 64,
+            groups: 1,
+            user_data: Vec::new(),
+            floats: vec![false; dump.len()],
+            dump: dump.clone(),
+            memory: Vec::new(),
+            images: Vec::new(),
         })
         .collect()
 }

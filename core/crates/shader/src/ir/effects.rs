@@ -497,9 +497,10 @@ fn valu(e: &mut Effects, op: Op, v: &Valu, wave: Wave) {
             }
         }
         _ => {
-            // Accumulating forms read their destination; a half write (opsel, SDWA preserve) keeps the rest of it.
+            // Accumulating forms read their destination; a half write (a 16-bit result, opsel, SDWA preserve) keeps the
+            // rest of it.
             let accumulates = name.contains("mac_") || name.contains("fmac") || name.starts_with("v_dot2c") || name.starts_with("v_dot4c");
-            let partial = v.opsel & 8 != 0 || v.sdwa.is_some_and(|s| s.dst_unused == 2);
+            let partial = op.half_result() || v.opsel & 8 != 0 || v.sdwa.is_some_and(|s| s.dst_unused == 2);
             if accumulates || partial {
                 e.vgprs(v.vdst, dst, false);
             }

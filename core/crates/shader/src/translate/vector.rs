@@ -1,8 +1,8 @@
 //! Vector ALU instructions (VOP1, VOP2, VOPC, VOP3, and VOP3P's integer dot products). Each host lane computes its own console lane and writes it only
 //! where EXEC enables it; lane masks are ballots of a per-lane bit and EXEC. SDWA reads a byte or word of each source,
 //! zero- or sign-extended, before the source modifiers, and writes the result's low byte or word into a part of the
-//! destination, the rest zeroed, sign-extended from it or kept. 16-bit halves (`opsel`) and most 16-bit operations are
-//! refused for now.
+//! destination, the rest zeroed, sign-extended from it or kept. The 16-bit integer operations are `half.rs`'s, and the
+//! 16-bit compares read their halves there; `opsel` elsewhere and the other 16-bit operations are refused for now.
 //!
 //! Where the host has no exact equivalent the nearest is used: `v_fma_f32` is DXIL's `FMad` (the driver may fuse it).
 
@@ -99,11 +99,15 @@ fn plain(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
     if let Some(&(_, width, signed)) = DOTS.iter().find(|d| d.0 == name) {
         return dot(cx, v, width, signed);
     }
-    if v.opsel != 0 {
+    if super::half::takes(op) {
+        return super::half::lower(cx, op, v);
+    }
+    let compare16 = name.starts_with("v_cmp") && (name.ends_with("_u16") || name.ends_with("_i16"));
+    if v.opsel != 0 && !compare16 {
         return Err(Refusal::Form(op, "16-bit halves"));
     }
     let half = name.contains("f16") || name.contains("16_") || name.ends_with("16") || name.starts_with("v_pk_");
-    if half && !matches!(name, "v_cvt_f32_f16" | "v_cvt_f16_f32" | "v_cvt_pkrtz_f16_f32") {
+    if half && !compare16 && !matches!(name, "v_cvt_f32_f16" | "v_cvt_f16_f32" | "v_cvt_pkrtz_f16_f32") {
         return Err(Refusal::Op(op));
     }
     if let Some(rest) = name.strip_prefix("v_cmpx_").or_else(|| name.strip_prefix("v_cmp_")) {
@@ -208,7 +212,7 @@ fn raw(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
 }
 
 /// Source `i` as an integer: float modifiers are refused.
-fn int(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
+pub(super) fn int(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
     if ((v.abs | v.neg) >> i) & 1 != 0 {
         return Err(Refusal::Form(cx.op, "float modifiers on an integer source"));
     }
@@ -216,7 +220,7 @@ fn int(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
 }
 
 /// Source `i`'s bits: DPP's read of source 0 when there is one, the part SDWA selects when it selects one.
-fn read(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
+pub(super) fn read(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
     if let Some(x) = cx.dpp.filter(|_| i == 0) {
         return Ok(x);
     }
@@ -514,7 +518,7 @@ fn float(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<bool> {
         "v_cvt_f16_f32" => {
             let a = f(cx, v, 0)?;
             let r = cx.op_call("dx.op.legacyF32ToF16", 130, cx.t.i32, &[cx.t.f32], RN, &[a]);
-            cx.vdst(v.vdst, r);
+            super::half::out16(cx, v, r);
             return Ok(true);
         }
         "v_cvt_pkrtz_f16_f32" => {
@@ -1244,6 +1248,11 @@ fn cmp(cx: &mut Ctx<'_, '_>, v: &Valu, rest: &str) -> Result<()> {
                 };
                 cx.b.cmp(pred, a, b)
             }
+        }
+        "i16" | "u16" => {
+            let signed = ty == "i16";
+            let (a, b) = (super::half::int16(cx, v, 0, signed)?, super::half::int16(cx, v, 1, signed)?);
+            compare(cx, cond, !signed, a, b).ok_or(Refusal::Op(cx.op))?
         }
         "i32" | "u32" | "i64" | "u64" => {
             let wide = ty.ends_with("64");

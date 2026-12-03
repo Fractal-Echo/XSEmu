@@ -24,6 +24,7 @@ pub mod coverage;
 pub mod descriptors;
 mod dpp;
 mod formats;
+mod half;
 pub mod hwreg;
 mod images;
 mod lds;

@@ -170,6 +170,32 @@ fn the_reference_stores_as_the_console_does() {
 }
 
 #[test]
+fn the_reference_takes_16_bit_halves_and_keeps_the_other_half() {
+    let case = cases().into_iter().find(|c| c.name == "int16-32").unwrap();
+    for t in [0u32, 1, 5, 17, 31, 40, 63] {
+        let (x, y, z) = (t.wrapping_mul(0x9E37_79B9), t.wrapping_mul(0x85EB_CA6B), t.wrapping_mul(0xC2B2_AE35));
+        let (lo, hi) = (|w: u32| w & 0xFFFF, |w: u32| w >> 16);
+        let s16 = |w: u32| i32::from(w as u16 as i16);
+        let d = dump_of(&case, 0, t);
+        assert_eq!(d[0], z & 0xFFFF_0000 | (lo(x) + lo(y)) & 0xFFFF, "a wrapping add into the low half");
+        assert_eq!(d[1], z & 0xFFFF_0000 | (lo(x) + lo(y)).min(0xFFFF), "an unsigned add clamped");
+        assert_eq!(
+            d[2],
+            z & 0xFFFF | ((s16(hi(x)) + s16(hi(y))).clamp(-0x8000, 0x7FFF) as u32 & 0xFFFF) << 16,
+            "a signed add of high halves into the high half"
+        );
+        assert_eq!(d[3], z & 0xFFFF_0000 | (hi(x) as i32 - lo(y) as i32).max(0) as u32, "an unsigned subtraction clamped at 0");
+        assert_eq!(d[8], z & 0xFFFF_0000 | hi(x) >> 3, "a shift of the high half by 19 & 15");
+        assert_eq!(d[23], (hi(x) * hi(y)).wrapping_add(z), "v_mad_u32_u16 writes 32 bits");
+        assert_eq!(d[26], (hi(x) as i32 - 5).unsigned_abs().wrapping_add(u32::MAX), "v_sad_u16 with inline constants");
+        assert_eq!(d[14], z & 0xFFFF_0000 | lo(x).min(hi(0xC000_0000)), "an integer operation reads an inline float as its fp32 bits");
+        let (cmp_vcc, kept) = (d[28], d[27]);
+        assert_eq!(cmp_vcc, if t & 3 == 1 { 9 } else { 0 }, "v_cmp_eq_u16 into VCC");
+        assert_eq!(kept, if t & 3 != 2 { 7 } else { z }, "v_cmpx_ne_u16 into EXEC");
+    }
+}
+
+#[test]
 fn the_reference_reads_typed_records_at_their_components_alignment() {
     let case = cases().into_iter().find(|c| c.name == "formats-picked-32").unwrap();
     let bytes = &case.memory[0].1;

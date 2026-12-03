@@ -250,6 +250,21 @@ impl Op {
         matches!(self, VMadmkF32 | VMadakF32 | VFmamkF32 | VFmaakF32 | VFmamkF16 | VFmaakF16)
     }
 
+    /// VALU operations with a 16-bit result, by the type their name gives it. GFX10 writes one to the low half of the
+    /// destination VGPR, or with VOP3's `opsel` bit 3 the high half, and keeps the other half (LLVM's
+    /// `zeroesHigh16BitsOfDest`: "On gfx10, all 16-bit instructions preserve the high bits"). Compares and packed
+    /// operations aren't, nor `v_sad_u16`, whose result is 32 bits.
+    pub fn half_result(self) -> bool {
+        let name = self.name();
+        if name.starts_with("v_cmp") || name.contains("pk") || name.starts_with("v_interp") || self == Op::VSadU16 {
+            return false;
+        }
+        let Some(rest) = name.strip_prefix("v_") else { return false };
+        let ty =
+            rest.split('_').find(|t| t.len() > 1 && matches!(t.as_bytes()[0], b'f' | b'i' | b'u' | b'b') && t[1..].parse::<u8>().is_ok());
+        ty.is_some_and(|t| &t[1..] == "16")
+    }
+
     /// SOPK operations that carry a 32-bit constant after the instruction.
     pub fn has_imm32(self) -> bool {
         self == Op::SSetregImm32B32
