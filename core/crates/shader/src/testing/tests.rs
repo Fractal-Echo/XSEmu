@@ -397,7 +397,7 @@ fn the_reference_permutes_lanes_within_rows_as_rdna2_does() {
 }
 
 #[test]
-fn the_reference_takes_float_minimums_and_maximums_with_negative_zero_below_and_nan_data_ignored() {
+fn the_reference_takes_float_minimums_and_maximums_with_negative_zero_below_nan_data_ignored_and_nan_memory_replaced() {
     let case = suite().into_iter().find(|c| c.name == "float-atomics-32").unwrap();
     let ran = case.reference().unwrap();
     let word = |at: usize| u32::from_le_bytes(ran.memory[0][at..at + 4].try_into().unwrap());
@@ -406,6 +406,7 @@ fn the_reference_takes_float_minimums_and_maximums_with_negative_zero_below_and_
         let (fm, fs) = (f32::from_bits(m), f32::from_bits(s));
         match (fs.is_nan(), fm == 0.0 && fs == 0.0) {
             (true, _) => m,
+            _ if fm.is_nan() => s,
             (_, true) if max => m & s,
             (_, true) => m | s,
             _ if (fs > fm) == max => s,

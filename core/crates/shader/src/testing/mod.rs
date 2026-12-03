@@ -892,7 +892,7 @@ fn float_atomic_cases() -> Vec<Case> {
         0x7FC0_0000,
         0xFFC0_0000,
     ];
-    let targets: Vec<u8> = (0..3 * 64).flat_map(|i: usize| specials[(i * 5 + i / 64) % 12].to_le_bytes()).collect();
+    let targets: Vec<u8> = (0..3 * 64).flat_map(|i: usize| specials[(i * 5 + i / 64 * 3) % 12].to_le_bytes()).collect();
     let data: Vec<u8> = (0..64usize).flat_map(|t| specials[(t * 7) % 12].to_le_bytes()).collect();
     let (s, v) = (Sgpr, Vgpr);
     let mut a = Asm::new();
