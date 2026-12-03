@@ -227,9 +227,11 @@ fn device_of(p: *mut Com<Device>) -> Result<ComPtr<Device>, Refusal> {
 }
 
 /// `program` bound: its code placed where it reads it. One that loads images through their write views is refused on
-/// a host that can't load every format it takes typed UAVs of, since the format is only known as it runs.
+/// a host that can't load every format a console image is viewed in that it takes typed UAVs of, since the format is
+/// only known as it runs.
 fn bound(device: &Device, program: Program) -> Result<Bound, Refusal> {
-    if program.uav_loads && !device.bindless.uav_formats.loads_all() {
+    let console_formats = (1..xsemu_shader::binding::UavFormats::FORMATS).filter(|&f| crate::formats::dxgi::format(f).is_some());
+    if program.uav_loads && !device.bindless.uav_formats.loads_all(console_formats) {
         return Err((
             E_NOTIMPL,
             "the program loads images through typed UAVs, and the host can't load every format it takes them of".into(),
