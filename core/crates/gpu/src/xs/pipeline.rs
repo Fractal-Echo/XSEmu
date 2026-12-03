@@ -668,8 +668,8 @@ unsafe fn deserialize_graphics(
     let _scope = owner_scope(Owner::TitleGraphics);
     let call = pipeline_stats::Call::start();
     let d = read(desc).ok_or((E_INVALIDARG, String::new()))?;
-    if d.further != serialized::StageBlocks::default() {
-        return Err((E_NOTIMPL, "the serialized pipeline has a third stage, which the Core doesn't read yet".into()));
+    if let Some(what) = d.unbuilt() {
+        return Err((E_NOTIMPL, format!("the serialized pipeline has {what}, which the Core doesn't build yet")));
     }
     // SAFETY (each block): the caller's contract.
     let s = unsafe {

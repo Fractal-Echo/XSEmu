@@ -13,8 +13,9 @@
 //!        lower bound, stride, descriptor dwords | user-data dword << 8 | root parameter << 16, -1, 0
 //!   0x42 how a range is read (not needed to translate)
 //!   0x43 the end, then a hash
-//! graphics description u64 root signature, then (u64 address, u64 bytes) of: the registers, the pipeline words, the
-//!                      pixel program's code and metadata, the vertex program's code and metadata, then zeros
+//! graphics description u64 root signature, then (u64 address, u64 bytes) of: the registers (the pipeline's
+//!                      packet), the pipeline words (its metadata), then code and metadata for each of PS, VS, GS, ES,
+//!                      HS, LS and the fetch shader, zero for a stage the pipeline doesn't have
 //! registers (0x184)    VGT_SHADER_STAGES_EN at 0x0C, the VS's PGM_RSRC1/2 at 0x38, the PS's at 0x4C, then
 //!                      SPI_PS_INPUT_ENA, SPI_PS_IN_CONTROL, at 0x68 DB_SHADER_CONTROL, at 0x70 SPI_SHADER_COL_FORMAT, at
 //!                      0xD0 CB_BLEND0..7_CONTROL
@@ -195,7 +196,9 @@ pub struct StageBlocks {
     pub metadata: Block,
 }
 
-/// `DeserializeGraphicsPipelineStateX`'s description. The pixel program's blocks come before the vertex program's.
+/// `DeserializeGraphicsPipelineStateX`'s description: the root signature, the pipeline's register packet and its
+/// metadata (the pipeline words), then each hardware stage's blocks in the order PS, VS, GS, ES, HS, LS and the fetch
+/// shader (Microsoft's HlslCompile sample names them).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GraphicsDesc {
@@ -204,8 +207,16 @@ pub struct GraphicsDesc {
     pub pipeline: Block,
     pub pixel: StageBlocks,
     pub vertex: StageBlocks,
-    /// A further stage: empty in every pipeline seen, refused otherwise.
-    pub further: StageBlocks,
+    /// The GS, ES, HS and LS stages and the fetch shader, which the Core doesn't build yet: refused by name.
+    pub others: [StageBlocks; 5],
+}
+
+impl GraphicsDesc {
+    /// The first stage the Core doesn't build that the pipeline has, by name.
+    pub fn unbuilt(&self) -> Option<&'static str> {
+        const NAMES: [&str; 5] = ["a geometry program", "an export program", "a hull program", "a local program", "a fetch program"];
+        self.others.iter().zip(NAMES).find(|(s, _)| **s != StageBlocks::default()).map(|(_, name)| name)
+    }
 }
 
 const GRAPHICS_REGISTERS: usize = 0x184;
@@ -679,6 +690,17 @@ pub(crate) mod tests {
             (s.blend.targets[0].enable, s.blend.targets[7].write_mask, s.rasterizer.cull, s.depth_stencil.depth_enable),
             (0, 0xF, 1, 0)
         );
+    }
+
+    #[test]
+    fn stages_past_the_vertex_program_are_named_as_unbuilt() {
+        let mut d = GraphicsDesc::default();
+        assert_eq!(d.unbuilt(), None);
+        d.others[4].code = Block { at: 0x1000, bytes: 0x40 };
+        assert_eq!(d.unbuilt(), Some("a fetch program"));
+        d.others[0].metadata = Block { at: 0x2000, bytes: 0x10 };
+        assert_eq!(d.unbuilt(), Some("a geometry program"));
+        assert_eq!(size_of::<GraphicsDesc>(), 33 * 8, "the root signature and sixteen pairs");
     }
 
     #[test]
