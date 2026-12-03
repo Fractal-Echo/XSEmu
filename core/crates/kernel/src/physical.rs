@@ -3,8 +3,10 @@
 //! made mappable (docs/core/ARCHITECTURE.md, section 13; the ABI in the captain Drive's
 //! handoffs/xmem-abi.md).
 //!
-//! The pages are pagefile-backed sections of 2 MiB, one per cluster of 32 page numbers, made when
-//! a page in them is first needed and closed when all of them are freed. A mappable reservation is
+//! The pages are pagefile-backed sections, one per allocation that needed new pages, with page
+//! numbers that follow the section's offsets, made whole clusters of 32 and closed when all their
+//! pages are freed. Pages a title allocates together are one section, so the GPU can open them as
+//! one heap however the title maps them. A mappable reservation is
 //! a host placeholder; mapping a page splits a 64 KiB (or, for 2 MiB pages, a 2 MiB) piece off it
 //! and replaces that piece with a view of the page's section, and unmapping puts the placeholder
 //! back. A page mapped at several addresses is one copy, as on the console, and all its mappings
@@ -33,12 +35,28 @@ const FIRST: u64 = 0x100;
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
 
-/// One section: 32 page numbers.
-struct Chunk {
+/// One section: `pages` page numbers from the one it is kept under, a whole number of clusters.
+struct Pool {
+    pages: u64,
     section: usize,
     /// Which of its pages are allocated, a bit each.
-    used: u32,
+    used: Vec<u64>,
     _charge: Charge,
+}
+
+impl Pool {
+    fn is_used(&self, n: u64) -> bool {
+        self.used[(n / 64) as usize] & (1 << (n % 64)) != 0
+    }
+
+    fn set(&mut self, n: u64, on: bool) {
+        let (word, bit) = ((n / 64) as usize, 1u64 << (n % 64));
+        if on { self.used[word] |= bit } else { self.used[word] &= !bit }
+    }
+
+    fn free_pages(&self) -> u64 {
+        self.pages - self.used.iter().map(|w| u64::from(w.count_ones())).sum::<u64>()
+    }
 }
 
 /// One view: the page (or the first of a 2 MiB cluster) at an address, and its size in pages.
@@ -52,79 +70,108 @@ struct View {
 
 #[derive(Default)]
 struct Physical {
-    chunks: BTreeMap<u64, Chunk>,
+    /// By first page number.
+    pools: BTreeMap<u64, Pool>,
     views: BTreeMap<u64, View>,
 }
 
-static PHYSICAL: Mutex<Physical> = Mutex::new(Physical { chunks: BTreeMap::new(), views: BTreeMap::new() });
+static PHYSICAL: Mutex<Physical> = Mutex::new(Physical { pools: BTreeMap::new(), views: BTreeMap::new() });
 
 fn physical() -> std::sync::MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn chunk_of(page: u64) -> Option<(u64, u32)> {
-    let n = page.checked_sub(FIRST)?;
-    Some((n / CLUSTER, (n % CLUSTER) as u32))
-}
-
 impl Physical {
-    fn new_chunk(&mut self) -> Result<u64, u32> {
-        let index = (0..).find(|i| !self.chunks.contains_key(i)).unwrap_or(0);
-        // SAFETY: a pagefile-backed section of one cluster, committed at once, closed when its
-        // pages are all freed (views keep it alive until they go). It allows every protection a
-        // view may ask, executable ones too; each view has its own.
-        let section = unsafe {
-            CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_EXECUTE_READWRITE | SEC_COMMIT, 0, (CLUSTER * PAGE) as u32, PCWSTR::null())
-        }
-        .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
-        let chunk = Chunk { section: section.0 as usize, used: 0, _charge: charge(Owner::TitleHeap, Domain::Ram, CLUSTER * PAGE) };
-        self.chunks.insert(index, chunk);
-        Ok(index)
+    /// The pool holding `page`, and the page's index in it.
+    fn pool_of(&self, page: u64) -> Option<(u64, u64)> {
+        let (&first, pool) = self.pools.range(..=page).next_back()?;
+        (page < first + pool.pages).then_some((first, page - first))
     }
 
-    /// Up to `count` pages (whole clusters with `clusters`), from partly used sections first.
-    /// Fewer than asked when memory runs out, and an error if none could be had.
+    /// A section of `pages` page numbers, at the lowest free page numbers that fit.
+    fn new_pool(&mut self, pages: u64) -> Result<u64, u32> {
+        let mut first = FIRST;
+        for (&start, pool) in &self.pools {
+            if start - first >= pages {
+                break;
+            }
+            first = start + pool.pages;
+        }
+        let bytes = pages * PAGE;
+        // SAFETY: a pagefile-backed section, committed at once, closed when its pages are all
+        // freed (views keep it alive until they go). It allows every protection a view may ask,
+        // executable ones too; each view has its own.
+        let section = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_EXECUTE_READWRITE | SEC_COMMIT,
+                (bytes >> 32) as u32,
+                bytes as u32,
+                PCWSTR::null(),
+            )
+        }
+        .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+        let pool = Pool {
+            pages,
+            section: section.0 as usize,
+            used: vec![0; pages.div_ceil(64) as usize],
+            _charge: charge(Owner::TitleHeap, Domain::Ram, bytes),
+        };
+        self.pools.insert(first, pool);
+        Ok(first)
+    }
+
+    /// Up to `count` pages (whole clusters with `clusters`): from one section with room for all of
+    /// them, else from a new one. Fewer than asked when memory runs out, and an error if none
+    /// could be had.
     fn allocate(&mut self, count: u64, clusters: bool, budget: u64) -> Result<Vec<u64>, u32> {
         if count == 0 || (clusters && !count.is_multiple_of(CLUSTER)) {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        let mut pages = Vec::new();
-        if !clusters {
-            for (index, chunk) in self.chunks.iter_mut().filter(|(_, c)| c.used != 0) {
-                while chunk.used != u32::MAX && (pages.len() as u64) < count {
-                    let free = chunk.used.trailing_ones();
-                    chunk.used |= 1 << free;
-                    pages.push(FIRST + index * CLUSTER + u64::from(free));
+        let roomy = (!clusters).then(|| self.pools.iter().find(|(_, p)| p.free_pages() >= count).map(|(&f, _)| f)).flatten();
+        let first = match roomy {
+            Some(first) => first,
+            None => {
+                let pages = count.next_multiple_of(CLUSTER).min(budget / PAGE / CLUSTER * CLUSTER);
+                if pages == 0 {
+                    return Err(ERROR_NOT_ENOUGH_MEMORY);
                 }
+                self.new_pool(pages)?
+            }
+        };
+        let pool = self.pools.get_mut(&first).expect("found or made");
+        let mut given = Vec::new();
+        for n in 0..pool.pages {
+            if given.len() as u64 == count {
+                break;
+            }
+            if !pool.is_used(n) {
+                pool.set(n, true);
+                given.push(first + n);
             }
         }
-        let mut room = budget / (CLUSTER * PAGE);
-        while (pages.len() as u64) < count && room > 0 {
-            let Ok(index) = self.new_chunk() else { break };
-            room -= 1;
-            let take = (count - pages.len() as u64).min(CLUSTER);
-            let chunk = self.chunks.get_mut(&index).expect("just made");
-            chunk.used = if take == CLUSTER { u32::MAX } else { (1 << take) - 1 };
-            pages.extend((0..take).map(|i| FIRST + index * CLUSTER + i));
+        if clusters {
+            given.truncate(given.len() / CLUSTER as usize * CLUSTER as usize);
         }
-        if pages.is_empty() { Err(ERROR_NOT_ENOUGH_MEMORY) } else { Ok(pages) }
+        Ok(given)
     }
 
     /// Frees each allocated page in `pages`; returns how many were.
     fn free(&mut self, pages: &[u64]) -> usize {
         let mut freed = 0;
         for &page in pages {
-            let Some((index, bit)) = chunk_of(page) else { continue };
-            let Some(chunk) = self.chunks.get_mut(&index) else { continue };
-            if chunk.used & (1 << bit) == 0 {
+            let Some((first, n)) = self.pool_of(page) else { continue };
+            let pool = self.pools.get_mut(&first).expect("found");
+            if !pool.is_used(n) {
                 continue;
             }
-            chunk.used &= !(1 << bit);
+            pool.set(n, false);
             freed += 1;
-            if chunk.used == 0 {
-                let chunk = self.chunks.remove(&index).expect("present");
+            if pool.free_pages() == pool.pages {
+                let pool = self.pools.remove(&first).expect("present");
                 // SAFETY: the section's handle, closed once; its views keep it alive.
-                let _ = unsafe { CloseHandle(HANDLE(chunk.section as *mut c_void)) };
+                let _ = unsafe { CloseHandle(HANDLE(pool.section as *mut c_void)) };
             }
         }
         freed
@@ -143,18 +190,13 @@ impl Physical {
     /// Maps `page` (with `pages` 32, the cluster it starts) at `at`, over a placeholder, with
     /// the host protection `protect`; an existing view there goes first.
     fn map(&mut self, at: u64, page: u64, pages: u64, protect: u32, cache: u32) -> Result<(), u32> {
-        let (index, bit) = chunk_of(page).ok_or(ERROR_INVALID_PARAMETER)?;
-        let chunk = self.chunks.get(&index).ok_or(ERROR_INVALID_PARAMETER)?;
-        let whole = if pages == CLUSTER { u32::MAX } else { 1 << bit };
-        if (pages == CLUSTER && bit != 0) || chunk.used & whole != whole {
+        let (first, n) = self.pool_of(page).ok_or(ERROR_INVALID_PARAMETER)?;
+        let pool = &self.pools[&first];
+        if (pages == CLUSTER && !n.is_multiple_of(CLUSTER)) || !(n..n + pages).all(|i| i < pool.pages && pool.is_used(i)) {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        let section = HANDLE(chunk.section as *mut c_void);
-        let clash = self.views.iter().any(|(&a, v)| {
-            a != at
-                && v.cache != cache
-                && chunk_of(v.page).is_some_and(|(i, b)| i == index && (v.pages == CLUSTER || pages == CLUSTER || b == bit))
-        });
+        let section = HANDLE(pool.section as *mut c_void);
+        let clash = self.views.iter().any(|(&a, v)| a != at && v.cache != cache && v.page < page + pages && page < v.page + v.pages);
         if clash {
             return Err(ERROR_INVALID_PARAMETER);
         }
@@ -176,7 +218,7 @@ impl Physical {
                 section,
                 Some(GetCurrentProcess()),
                 Some(at as *const c_void),
-                u64::from(bit) * PAGE,
+                n * PAGE,
                 len as usize,
                 MEM_REPLACE_PLACEHOLDER,
                 protect,

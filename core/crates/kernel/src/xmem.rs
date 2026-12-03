@@ -953,6 +953,34 @@ mod tests {
         at
     }
 
+    /// Pages allocated together are one section, numbered as its offsets, whole clusters of it;
+    /// an allocation no section has room for gets a section of its own.
+    #[test]
+    fn pages_allocated_together_are_one_section() {
+        let mut count = 40usize;
+        let mut pages = [0u64; 40];
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, pages.as_mut_ptr()), 1);
+        assert_eq!(count, 40);
+        assert!(pages.windows(2).all(|w| w[1] == w[0] + 1), "consecutive");
+        let mut more = [0u64; 100];
+        let mut count = 100usize;
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, more.as_mut_ptr()), 1);
+        assert!(more.windows(2).all(|w| w[1] == w[0] + 1), "consecutive");
+        assert!(more[0] >= pages[0] + 2 * CLUSTER || more[99] < pages[0], "another section: the first has 24 pages free");
+
+        let a = mappable(0x28_0000, MEM_64K_PAGES, RW | GPU_RW);
+        assert_eq!(xmem_map_physical_pages(a as *mut c_void, 40, pages.as_ptr()) as u64, a);
+        // SAFETY: mapped read-write, 40 pages.
+        unsafe { ((a + 0x27_fff8) as *mut u64).write(7) };
+        let alias = [a + 0x1_0000];
+        assert_eq!(xmem_map_physical_pages_scatter(alias.as_ptr(), 1, &pages[39]), 1);
+        // SAFETY: the last page, mapped a second time.
+        assert_eq!(unsafe { ((a + 0x1_fff8) as *const u64).read() }, 7, "one copy");
+        assert_eq!(virtual_free(a as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(xmem_free_physical_pages(40, pages.as_ptr()), 1);
+        assert_eq!(xmem_free_physical_pages(100, more.as_ptr()), 1);
+    }
+
     #[test]
     fn physical_pages_map_once_or_many_times_as_one_copy() {
         let mut count = 3usize;
