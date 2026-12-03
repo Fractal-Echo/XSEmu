@@ -86,9 +86,13 @@ pub fn translate(native: &NativeProgram) -> Result<Translated> {
 /// The space of the test dump's UAV, `u0`: a raw buffer.
 pub const DUMP_SPACE: u32 = 100;
 
+/// The pixels a row of a pixel program's test dump holds: the width of the target the tests draw.
+pub const PIXEL_DUMP_WIDTH: u32 = 64;
+
 /// [`translate`], with an epilogue that writes `dump`'s registers, as each console thread holds them when it ends, to
 /// the raw UAV `u0, space 100`: dword `(group.x * threads + thread) * dump.len() + k` for `dump[k]`, for every thread
-/// of the group whatever EXEC holds. Groups go along x only. For the dispatch tests.
+/// of the group whatever EXEC holds. Groups go along x only. A pixel program writes each pixel that isn't a helper as
+/// thread `y * PIXEL_DUMP_WIDTH + x` of group 0. For the dispatch tests.
 #[cfg(any(test, feature = "testing"))]
 pub fn translate_dumping(native: &NativeProgram, dump: &[Operand]) -> Result<Translated> {
     translate_with(native, dump, false)
@@ -109,11 +113,10 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Resu
             let layout = if pairs && native.wave == Wave::W64 { Layout::Pairs } else { layout(&program) };
             (layout, None, io.user_sgprs())
         }
-        StageIo::Ps { .. } if !dump.is_empty() => return Err(Refusal::Form(Op::Exp, "a test dump")),
-        StageIo::Ps { input_addr, .. } => {
+        StageIo::Ps { inputs, input_addr, .. } => {
             let layout = if native.wave == Wave::W64 { Layout::Lower } else { Layout::Wave32 };
             let users = native.layout.iter().map(|p| u32::from(native.stage.user_sgpr(p.user_data)) + p.sgprs).max().unwrap_or(0);
-            (layout, Some(pixel::Pixel::new(&program, *input_addr)?), users.min(32) as u8)
+            (layout, Some(pixel::Pixel::new(&program, inputs, *input_addr, !dump.is_empty())?), users.min(32) as u8)
         }
         _ => return Err(Refusal::Stage(native.stage)),
     };
@@ -174,7 +177,9 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Resu
         entry.resources.push(Resource::new(Class::Uav, shape::RAW_BUFFER, DUMP_SPACE, 0, 1));
     }
     (entry.flags, entry.features) = flags(&m, &entry.resources, double_ext);
-    if entry.inputs.iter().any(|e| e.semantic == crate::dxil::entry::semantic::BARYCENTRICS) {
+    if entry.inputs.iter().any(|e| e.semantic == crate::dxil::entry::semantic::BARYCENTRICS)
+        || m.declares(|name| name == "dx.op.attributeAtVertex.f32")
+    {
         entry.flags |= 1 << 22;
         entry.features |= 0x20000;
     }
@@ -477,6 +482,11 @@ impl<'m, 'p> Ctx<'m, 'p> {
         let h =
             self.op_call("dx.op.createHandleFromBinding", 217, self.t.handle, &[bind_ty, self.t.i32, self.t.i1], RN, &[bind, index, no]);
         let uav = self.op_call("dx.op.annotateHandle", 216, self.t.handle, &[self.t.handle, props_ty], RN, &[h, props]);
+        if let Some(p) = self.pixel.clone() {
+            let (thread, live) = self.dumped_pixel(&p);
+            let zero = self.i32(0);
+            return self.dump_thread(uav, zero, thread, live, 0);
+        }
         let axis = self.i32(0);
         let group = self.op_call("dx.op.groupId.i32", 94, self.t.i32, &[self.t.i32], RN, &[axis]);
         let flat = self.op_call("dx.op.flattenedThreadIdInGroup.i32", 96, self.t.i32, &[], RN, &[]);
@@ -494,25 +504,30 @@ impl<'m, 'p> Ctx<'m, 'p> {
             } else {
                 flat
             };
-            let (store, next) = (self.b.new_block(), self.b.new_block());
             let inside = self.b.cmp(Pred::IUlt, thread, threads);
-            self.b.cond_br(inside, store, next);
-            self.b.at(store);
-            let at = self.b.bin(BinOp::Add, base, thread);
-            let n = self.i32(self.dump.len() as i64 * 4);
-            let at = self.b.bin(BinOp::Mul, at, n);
-            for k in 0..self.dump.len() {
-                let o = self.dump[k];
-                let v = self.with_sub(sub, |cx| cx.slot_of(o).map(|s| cx.get(s))).unwrap_or_else(|| self.i32(0));
-                let off = self.i32(4 * k as i64);
-                let byte = self.b.bin(BinOp::Add, at, off);
-                let (undef, mask) = (self.b.module.undef(self.t.i32), self.b.module.i8(1));
-                let params = [&[self.t.handle][..], &[self.t.i32; 6], &[self.t.i8]].concat();
-                self.op_call("dx.op.bufferStore.i32", 69, self.t.void, &params, NU, &[uav, byte, undef, v, undef, undef, undef, mask]);
-            }
-            self.b.br(next);
-            self.b.at(next);
+            self.dump_thread(uav, base, thread, inside, sub);
         }
+    }
+
+    /// Writes console thread `base + thread`'s dump registers, as pass `sub` holds them, where `inside` holds.
+    fn dump_thread(&mut self, uav: Value, base: Value, thread: Value, inside: Value, sub: u8) {
+        let (store, next) = (self.b.new_block(), self.b.new_block());
+        self.b.cond_br(inside, store, next);
+        self.b.at(store);
+        let at = self.b.bin(BinOp::Add, base, thread);
+        let n = self.i32(self.dump.len() as i64 * 4);
+        let at = self.b.bin(BinOp::Mul, at, n);
+        for k in 0..self.dump.len() {
+            let o = self.dump[k];
+            let v = self.with_sub(sub, |cx| cx.slot_of(o).map(|s| cx.get(s))).unwrap_or_else(|| self.i32(0));
+            let off = self.i32(4 * k as i64);
+            let byte = self.b.bin(BinOp::Add, at, off);
+            let (undef, mask) = (self.b.module.undef(self.t.i32), self.b.module.i8(1));
+            let params = [&[self.t.handle][..], &[self.t.i32; 6], &[self.t.i8]].concat();
+            self.op_call("dx.op.bufferStore.i32", 69, self.t.void, &params, NU, &[uav, byte, undef, v, undef, undef, undef, mask]);
+        }
+        self.b.br(next);
+        self.b.at(next);
     }
 
     /// The root constant buffer `b<register>, space 0` of `bytes`.
@@ -593,6 +608,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             }
             Fields::Flat(f) if inst.op.format() == Format::Global => self.per_lane(|cx| memory::global(cx, inst.op, f)),
             Fields::Exp(e) if self.pixel.is_some() => self.export(e),
+            Fields::Vintrp { vdst, vsrc, attr, chan } if self.pixel.is_some() => self.interp(inst.op, *vsrc, *chan, *attr, *vdst),
             _ => Err(Refusal::Op(inst.op)),
         }
     }

@@ -12,6 +12,11 @@ use crate::isa::{Buf, Fields, Flat, Op, Operand, Smem, Valu, ValuEnc, decode};
 pub struct Dispatch<'a> {
     pub code: &'a [u32],
     pub wave: Wave,
+    /// A pixel program: each thread is a pixel in a wave of its own, the only lane of it in EXEC (lane-local programs
+    /// alone compute the same whatever other pixels share their wave), with its system values and attributes.
+    pub pixel: Option<&'a super::Pixels>,
+    /// The host's dump, for a pixel program's seeded VGPRs.
+    pub got: Option<&'a [u32]>,
     pub threads: u32,
     pub groups: u32,
     pub user_data: &'a [u32],
@@ -29,24 +34,31 @@ pub fn run(d: &Dispatch<'_>) -> Result<Ran, String> {
     let per = d.dump.len();
     let mut out = vec![None; (d.groups * d.threads) as usize * per];
     for g in 0..d.groups {
-        for w in 0..d.threads.div_ceil(lanes) {
+        let (waves, per_wave) = if d.pixel.is_some() { (d.threads, 1) } else { (d.threads.div_ceil(lanes), lanes) };
+        for w in 0..waves {
             let mut st = State::new(lanes as usize);
+            if let Some(px) = d.pixel {
+                st.attributes = px.attributes.clone();
+            }
             for (i, &u) in d.user_data.iter().chain([g].iter()).enumerate() {
                 st.swrite(Operand::Sgpr(i as u8), u)?;
             }
             let mut exec = 0u64;
-            for l in 0..lanes {
-                let t = w * lanes + l;
+            for l in 0..per_wave {
+                let t = w * per_wave + l;
                 st.v[l as usize][0] = t;
                 st.vdef[l as usize][0] = true;
                 if t < d.threads {
                     exec |= 1 << l;
                 }
             }
+            if let Some(px) = d.pixel {
+                st.pixel_inputs(px, w, d.dump, d.got)?;
+            }
             st.set_mask(EXEC, exec);
             st.run(d.code, &mut memory)?;
-            for l in 0..lanes {
-                let t = w * lanes + l;
+            for l in 0..per_wave {
+                let t = w * per_wave + l;
                 if t >= d.threads {
                     continue;
                 }
@@ -203,6 +215,8 @@ struct State {
     /// Which registers have been written: scalar ones, and each lane's VGPRs.
     sdef: [bool; 128],
     vdef: Vec<[bool; 256]>,
+    /// A pixel program's attributes, at each vertex.
+    attributes: Vec<[[f32; 4]; 3]>,
 }
 
 fn err<T>(what: impl std::fmt::Display) -> Result<T, String> {
@@ -270,7 +284,15 @@ fn sign_bits(x: u32) -> u32 {
 
 impl State {
     fn new(lanes: usize) -> Self {
-        State { lanes, s: [0; 128], scc: false, v: vec![[0; 256]; lanes], sdef: [false; 128], vdef: vec![[false; 256]; lanes] }
+        State {
+            lanes,
+            s: [0; 128],
+            scc: false,
+            v: vec![[0; 256]; lanes],
+            sdef: [false; 128],
+            vdef: vec![[false; 256]; lanes],
+            attributes: Vec::new(),
+        }
     }
 
     fn defined(&self, o: Operand, lane: usize) -> bool {
@@ -405,11 +427,53 @@ impl State {
                 Fields::Smem(s) => self.smem(name, s, memory)?,
                 Fields::Buf(b) if name.starts_with("buffer_") || name.starts_with("tbuffer_") => self.buffer(name, b, memory)?,
                 Fields::Flat(f) if name.starts_with("global_") => self.global(name, f, memory)?,
+                Fields::Vintrp { vdst, vsrc, attr, chan } => self.interp(name, *vdst, *vsrc, *attr, *chan)?,
                 _ => return err(missing(name)),
             }
             pc = next;
         }
         err("the program ran too long")
+    }
+
+    /// Lane 0's system values: `v0` gets `x` for `POS_FIXED_PT` alone; with more, the seeded VGPRs come from the host's
+    /// dump of pixel `x` (0 without one).
+    fn pixel_inputs(&mut self, px: &super::Pixels, x: u32, dump: &[Operand], got: Option<&[u32]>) -> Result<(), String> {
+        if px.input_addr == 1 << 15 {
+            return Ok(());
+        }
+        for &n in &px.seeded {
+            let k = dump.iter().position(|&o| o == Operand::Vgpr(n)).ok_or_else(|| format!("v{n} is seeded but not dumped"))?;
+            self.v[0][usize::from(n)] = got.and_then(|g| g.get(x as usize * dump.len() + k).copied()).unwrap_or(0);
+            self.vdef[0][usize::from(n)] = true;
+        }
+        Ok(())
+    }
+
+    /// `v_interp_p1_f32`, `v_interp_p2_f32` and `v_interp_mov_f32` from the attribute at the three vertices, as the
+    /// console's parameter cache holds it: `P0`, `P10 = V1 - V0`, `P20 = V2 - V0`.
+    fn interp(&mut self, name: &str, vdst: u8, vsrc: u8, attr: u8, chan: u8) -> Result<(), String> {
+        let a = self.attributes.get(usize::from(attr)).ok_or_else(|| format!("{name} of attribute {attr}, which isn't there"))?;
+        let c = usize::from(chan);
+        let (p0, p10, p20) = (a[0][c], a[1][c] - a[0][c], a[2][c] - a[0][c]);
+        let exec = self.exec();
+        for l in 0..self.lanes {
+            if exec & (1 << l) == 0 {
+                continue;
+            }
+            let s = f32::from_bits(self.v[l][usize::from(vsrc)]);
+            let d = f32::from_bits(self.v[l][usize::from(vdst)]);
+            let r = match (name, vsrc) {
+                ("v_interp_p1_f32", _) => p10.mul_add(s, p0),
+                ("v_interp_p2_f32", _) => p20.mul_add(s, d),
+                ("v_interp_mov_f32", 0) => p10,
+                ("v_interp_mov_f32", 1) => p20,
+                ("v_interp_mov_f32", 2) => p0,
+                _ => return err(missing(name)),
+            };
+            self.v[l][usize::from(vdst)] = r.to_bits();
+            self.vdef[l][usize::from(vdst)] = true;
+        }
+        Ok(())
     }
 
     /// `s_load_dword*` and `s_buffer_load_dword*`.

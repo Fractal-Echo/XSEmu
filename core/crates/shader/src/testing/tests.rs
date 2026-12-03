@@ -62,16 +62,18 @@ fn every_case_translates_in_its_layout() {
         }
         let layout = case.layout().unwrap();
         let want = match (case.wave, case.name.starts_with("lane-local")) {
+            (Wave::W64, _) if case.pixel.is_some() => vec![Layout::Lower],
             (Wave::W32, _) => vec![Layout::Wave32],
             (Wave::W64, true) => vec![Layout::Halves],
             (Wave::W64, false) => vec![Layout::Pairs, Layout::Halves],
         };
-        let program = Program::build(&case.code, crate::container::HwStage::Cs, case.wave).unwrap();
+        let program = Program::build(&case.code, case.stage(), case.wave).unwrap();
         assert!(want.contains(&layout), "{}: {layout:?} {:?}", case.name, crate::ir::halves::cross_half(&program).first());
         *layouts.entry(format!("{layout:?}")).or_insert(0) += 1;
     }
     eprintln!("{layouts:?}");
     assert!(layouts.get("Pairs").copied().unwrap_or(0) >= 20, "{layouts:?}");
+    assert!(layouts.get("Lower").copied().unwrap_or(0) >= 8, "{layouts:?}");
 }
 
 /// The places a program can end early are many, and each prefix runs in the reference and translates.
@@ -150,5 +152,12 @@ fn the_reference_reads_typed_records_at_their_components_alignment() {
         assert_eq!(&d[15..17], &[u16_at(6 * t), u16_at(6 * t + 2)], "16_16_UINT records 6 bytes apart");
         let at = 10 * t + 2;
         assert_eq!(&d[17..21], &[u16_at(at), u16_at(at + 2), u16_at(at + 4), u16_at(at + 6)], "16_16_16_16_UINT 10 bytes apart");
+    }
+}
+
+#[test]
+fn the_covering_vertex_shader_is_valid_dxil() {
+    if let Some(verdict) = dxv("cover", &super::draw::cover(&[[[1.0; 4]; 3]; 2])) {
+        assert_eq!(verdict, Ok(()));
     }
 }
