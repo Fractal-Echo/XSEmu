@@ -117,7 +117,7 @@ pub fn status() -> Vec<String> {
         format!("pipelines: translations {}", s.translations.describe()),
         format!("pipelines: driver compiles {}", s.compiles.describe()),
         format!("pipelines: compiles {}", compiles()),
-        format!("pipelines: translation cache {}", cache()),
+        format!("pipelines: translation cache {}", xsemu_shader::cache::describe()),
     ]
 }
 
@@ -132,23 +132,6 @@ fn compiles() -> String {
         super::compile::threads(),
         s.waits.describe(),
         s.late_refused.load(Ordering::Relaxed)
-    )
-}
-
-/// What the translation cache did, or that it is off.
-fn cache() -> String {
-    let c = &xsemu_shader::cache::STATS;
-    if !xsemu_shader::cache::enabled() {
-        return "off".into();
-    }
-    let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
-    format!(
-        "{} read back, {} new, {} stale, {} kept, {} not written",
-        get(&c.hits),
-        get(&c.misses),
-        get(&c.stale),
-        get(&c.kept),
-        get(&c.unwritten)
     )
 }
 
