@@ -93,6 +93,7 @@ fn pipelines() -> Section {
         Row::new("creation calls", s.calls.describe()),
         Row::new("translations", s.translations.describe()),
         Row::new("driver compiles", s.compiles.describe()),
+        bound(),
         translation_cache(),
         background_compiles(),
         skipped_compiling(),
@@ -101,13 +102,24 @@ fn pipelines() -> Section {
     section("Pipelines", summary, rows)
 }
 
+/// Pipelines a draw or dispatch has bound, and when pipelines are built.
+fn bound() -> Row {
+    use xsemu_gpu::xs::{compile, pipeline_stats::STATS as s};
+    let when = match compile::is_lazy() {
+        true => format!("built when first bound, {} refused then or in their compile", get(&s.late_refused)),
+        false => "built in their creation call (gpu.lazy_pipelines off)".to_string(),
+    };
+    Row::new("bound", format!("{} of {} made; {when}", get(&s.bound), get(&s.made)))
+}
+
 fn background_compiles() -> Row {
     use xsemu_gpu::xs::{compile, pipeline_stats::STATS as s};
     if !compile::is_async() {
         return Row::new("background compiles", "off (gpu.async_pipelines)");
     }
     let late = get(&s.late_refused);
-    let text = format!("{} threads; waited for {}; {late} refused after creation", compile::threads(), s.waits.describe());
+    let text =
+        format!("{} threads; waited for {}; {late} refused after creation or at their first bind", compile::threads(), s.waits.describe());
     flagged("background compiles", text, late > 0)
 }
 

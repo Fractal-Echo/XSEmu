@@ -6,15 +6,23 @@
 //! directly indexed) are made once per device, when the first pipeline of their kind is: compute's with one `b0`,
 //! graphics' with a `b0` per stage, each visible to its stage alone. A pipeline keeps the title's root signature as
 //! its identity; what binds is each program's own root layout.
+//!
+//! Under `gpu.lazy_pipelines` (on by default) a creation call only checks what it is given and keeps a [`Recipe`]: the
+//! parsed programs, the vertex program's links and fetches, and the state. The pipeline is built (each program
+//! translated, its code placed, the host pipeline compiled) as one job on the compile pool the first time a draw or
+//! dispatch binds it; that draw is skipped under `gpu.skip_compiling`, and a refusal then drops each draw that binds the
+//! pipeline. A title makes its whole library of pipelines at start and binds a few of them, so the rest never cost a
+//! translation, a compile or the driver's memory. Off, a creation call builds the pipeline as it always did.
 
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use xsemu_shader::binding::{BINDINGS, SPACE, USER_DATA};
 use xsemu_shader::container::native::RootParam;
-use xsemu_shader::container::{NativeProgram, Shader, StageIo};
+use xsemu_shader::container::{HwStage, NativeProgram, Shader, StageIo};
 use xsemu_shader::translate;
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
@@ -58,22 +66,96 @@ fn visibility(stage: Stage) -> D3D12_SHADER_VISIBILITY {
 #[repr(C)]
 pub struct PipelineState {
     packet: [u32; 8],
-    host: Pending<Result<ID3D12PipelineState, Refusal>>,
-    /// Shared with the pipelines derived from it, which run the same programs.
-    pub programs: Arc<Programs>,
+    /// Its programs and host pipeline once built: at creation, or with `gpu.lazy_pipelines` when first bound.
+    built: OnceLock<Pending<Result<Built, Refusal>>>,
+    /// What it is built from, and what the pipelines derived from it are; `None` only for the tests' pipelines.
+    recipe: Option<Recipe>,
     /// The console's primitives its draws expand through its geometry shader.
     pub expanded: Expanded,
     /// The title's root signature, kept as the pipeline's identity and for its tables' spans; `None` when it gave none.
     root_signature: Option<ComPtr<RootSignature>>,
-    /// What a graphics pipeline was built from, for the pipelines derived from it; `None` for compute.
-    source: Option<Arc<Source>>,
+    /// The name the title gave it, for its host pipeline whenever that is made.
+    name: Arc<Mutex<Option<Vec<u16>>>>,
+    /// Whether a draw or dispatch has bound it yet.
+    bound_once: AtomicBool,
     device: ComPtr<Device>,
 }
 
-/// A graphics pipeline's state and its programs' DXIL, which its host pipeline was compiled from.
-pub struct Source {
+/// A built pipeline: what its draws and dispatches bind, and its host pipeline.
+pub struct Built {
+    pub programs: Programs,
+    host: Pending<Result<ID3D12PipelineState, Refusal>>,
+}
+
+/// What a pipeline is built from: everything translation reads, kept from the creation call.
+#[derive(Clone)]
+enum Recipe {
+    Compute { program: Arc<StageRecipe>, threads: [u32; 3] },
+    Graphics(Arc<GraphicsRecipe>),
+}
+
+/// A graphics pipeline's state and its programs, which the pipelines derived from it share.
+struct GraphicsRecipe {
     g: Graphics,
-    dxil: Arc<Vec<(Stage, Arc<Vec<u8>>)>>,
+    stages: Arc<Stages>,
+}
+
+/// `g` as a recipe keeps it, past the creation call: its title addresses (the programs' bytecode, the input layout)
+/// are no longer the title's to read, so only whether each program is there is kept.
+fn kept(mut g: Graphics) -> Graphics {
+    for b in [&mut g.vs, &mut g.ps, &mut g.ds, &mut g.hs, &mut g.gs, &mut g.amplification, &mut g.mesh] {
+        b.at = u64::from(b.at != 0);
+    }
+    g.input_layout = (0, 0);
+    g
+}
+
+/// A graphics pipeline's programs, translated and placed once for it and every pipeline derived from it.
+struct Stages {
+    programs: Vec<(Stage, StageRecipe)>,
+    /// A serialized pipeline's refusal names every program's reason, a container pipeline's the first.
+    serialized: bool,
+    built: OnceLock<Result<BuiltStages, Refusal>>,
+}
+
+/// What the stages bind, and each one's DXIL for the host pipelines compiled from them.
+type BuiltStages = (Arc<[(Stage, Bound)]>, Vec<(Stage, Arc<Vec<u8>>)>);
+
+impl Stages {
+    fn new(programs: Vec<(Stage, StageRecipe)>, serialized: bool) -> Arc<Stages> {
+        Arc::new(Stages { programs, serialized, built: OnceLock::new() })
+    }
+
+    /// The stages translated and placed on `device`, the first time any pipeline running them is built.
+    fn built(&self, device: &Device) -> Result<BuiltStages, Refusal> {
+        self.built
+            .get_or_init(|| {
+                let mut programs = Vec::new();
+                let mut refusals: Vec<Refusal> = Vec::new();
+                for (stage, s) in &self.programs {
+                    match translated(device, s) {
+                        Ok(program) => programs.push((*stage, program)),
+                        Err(refusal) if self.serialized => refusals.push(refusal),
+                        Err(refusal) => return Err(refusal),
+                    }
+                }
+                if let Some(&(hr, _)) = refusals.first() {
+                    return Err((hr, refusals.into_iter().map(|(_, why)| why).collect::<Vec<_>>().join("; ")));
+                }
+                let dxil = programs.iter_mut().map(|(s, p)| (*s, std::mem::take(&mut p.dxil))).collect();
+                let stages = programs.into_iter().map(|(s, p)| Ok((s, bound(device, p)?))).collect::<Result<Vec<_>, Refusal>>()?;
+                Ok((stages.into(), dxil))
+            })
+            .clone()
+    }
+}
+
+/// One program as translation takes it, and how its refusal is named.
+struct StageRecipe {
+    native: Arc<NativeProgram>,
+    params: Option<Vec<(u8, u8)>>,
+    attributes: Vec<translate::Attribute>,
+    named: String,
 }
 
 /// A translated program as a pipeline binds it.
@@ -93,22 +175,14 @@ pub enum Programs {
         threads: [u32; 3],
     },
     /// Each stage it has, whose `b0` is that stage's parameter of the graphics root signature.
-    Graphics(Vec<(Stage, Bound)>),
+    Graphics(Arc<[(Stage, Bound)]>),
 }
 
 #[cfg(test)]
 impl PipelineState {
     /// A graphics pipeline with no stages whose host pipeline is `host`, for the tests of a compile still running.
     pub(super) fn pending_for_tests(device: ComPtr<Device>, host: Pending<Result<ID3D12PipelineState, Refusal>>) -> PipelineState {
-        PipelineState {
-            packet: [0; 8],
-            host,
-            programs: Arc::new(Programs::Graphics(Vec::new())),
-            expanded: Expanded::None,
-            root_signature: None,
-            source: None,
-            device,
-        }
+        PipelineState::ready(device, Built { programs: Programs::Graphics(Arc::new([])), host })
     }
 
     /// A graphics pipeline of host-built `host` whose stages take their root arguments as `stages` lays them out, for
@@ -124,14 +198,19 @@ impl PipelineState {
             .map(|(s, layout)| {
                 (s, Bound { layout, code: d.code.place(&d.gpu.device, &d.bindless, &[0xBF81_0000]).unwrap(), heap_slots: Vec::new() })
             })
-            .collect();
+            .collect::<Vec<_>>();
+        PipelineState::ready(device, Built { programs: Programs::Graphics(stages.into()), host: Pending::ready(Ok(host)) })
+    }
+
+    fn ready(device: ComPtr<Device>, built: Built) -> PipelineState {
         PipelineState {
             packet: [0; 8],
-            host: Pending::ready(Ok(host)),
-            programs: Arc::new(Programs::Graphics(stages)),
+            built: OnceLock::from(Pending::ready(Ok(built))),
+            recipe: None,
             expanded: Expanded::None,
             root_signature: None,
-            source: None,
+            name: Arc::default(),
+            bound_once: AtomicBool::new(false),
             device,
         }
     }
@@ -143,20 +222,68 @@ impl PipelineState {
         self.root_signature.as_ref().map_or(&[], |r| &r.inner.tables)
     }
 
-    /// The host pipeline; `Err` when the host refused it. While its compile runs, `Err` with [`compile::COMPILING`],
-    /// counted, under [`compile::skips`], else it waits for the compile.
-    pub fn host(&self) -> Result<&ID3D12PipelineState, Refusal> {
-        let host = if compile::skips() {
-            self.host.try_get().ok_or_else(|| {
-                STATS.skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                super::activity::add(super::activity::Count::SkippedCompiling, 1);
-                (compile::COMPILING, "its pipeline is still compiling".to_string())
-            })?
-        } else {
-            self.host.get()
-        };
-        host.as_ref().map_err(|(hr, why)| (*hr, format!("the pipeline's compile failed: {why}")))
+    /// What a draw or dispatch binds: the programs and the host pipeline, built the first time it is asked for under
+    /// `gpu.lazy_pipelines`. `Err` when it was refused; while it is built or compiled, `Err` with
+    /// [`compile::COMPILING`], counted, under [`compile::skips`], else it waits.
+    pub fn bind(&self) -> Result<(&Programs, &ID3D12PipelineState), Refusal> {
+        let first = !self.bound_once.swap(true, Ordering::Relaxed);
+        if first {
+            STATS.bound.fetch_add(1, Ordering::Relaxed);
+        }
+        let built = self.built.get_or_init(|| self.build_later());
+        if first {
+            named_when_built(built, &self.name);
+        }
+        let built = ready(built)?.as_ref().map_err(|(hr, why)| (*hr, why.clone()))?;
+        let host = ready(&built.host)?.as_ref().map_err(|(hr, why)| (*hr, format!("the pipeline's compile failed: {why}")))?;
+        Ok((&built.programs, host))
     }
+
+    /// The pipeline's build as a job on the compile pool; a refusal is counted and logged once.
+    fn build_later(&self) -> Pending<Result<Built, Refusal>> {
+        let device = self.device.clone();
+        let recipe = self.recipe.clone().expect("only the tests' pipelines have no recipe, and they are built");
+        Pending::make(move || {
+            let _scope = owner_scope(Owner::GpuObjects);
+            let built = build(&device, &recipe, false);
+            if let Err((hr, why)) = &built {
+                STATS.late_refused.fetch_add(1, Ordering::Relaxed);
+                let site = match recipe {
+                    Recipe::Compute { .. } => "a compute pipeline, built at its first bind",
+                    Recipe::Graphics(_) => "a graphics pipeline, built at its first bind",
+                };
+                failed_each(*hr, site, why, || format!("{why}; each draw and dispatch that binds the pipeline is dropped"));
+            }
+            built
+        })
+    }
+}
+
+/// `pending`'s value: now under [`compile::skips`] or `Err` with [`compile::COMPILING`], counted, while it is made;
+/// else once it is made.
+fn ready<T: Send + Sync + 'static>(pending: &Pending<T>) -> Result<&T, Refusal> {
+    if !compile::skips() {
+        return Ok(pending.get());
+    }
+    pending.try_get().ok_or_else(|| {
+        STATS.skipped.fetch_add(1, Ordering::Relaxed);
+        super::activity::add(super::activity::Count::SkippedCompiling, 1);
+        (compile::COMPILING, "its pipeline is still compiling".to_string())
+    })
+}
+
+/// Gives the host pipeline the name the title gave its pipeline, as it is when the host pipeline is made.
+fn named_when_built(built: &Pending<Result<Built, Refusal>>, name: &Arc<Mutex<Option<Vec<u16>>>>) {
+    let name = name.clone();
+    built.then(move |b| {
+        let Ok(b) = b else { return };
+        b.host.then(move |host| {
+            let name = name.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let (Ok(host), Some(name)) = (host, name) {
+                name_host(host, &name);
+            }
+        });
+    });
 }
 
 impl Class for PipelineState {
@@ -171,12 +298,10 @@ impl Class for PipelineState {
     }
 
     fn named(&self, name: &[u16]) {
-        let name = name.to_vec();
-        self.host.then(move |host| {
-            if let Ok(host) = host {
-                name_host(host, &name);
-            }
-        });
+        *self.name.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.to_vec());
+        if let Some(built) = self.built.get() {
+            named_when_built(built, &self.name);
+        }
     }
 }
 
@@ -343,46 +468,42 @@ unsafe fn create(
     // SAFETY: the caller's contract.
     let root_signature = unsafe { title_root(root) }?;
     let device = device_of(p)?;
-    let (program, threads) =
-        pipeline_stats::time(&STATS.translations, || compute::prepare(container, &mut |w| device.inner.bindless.static_sampler(w)))
-            .map_err(|r| (r.hr, format!("the compute shader (container {}): {}", container_id(container), r.why)))?;
+    let named = format!("the compute shader (container {})", container_id(container));
+    let refusal = |r: compute::Refused| (r.hr, format!("{named}: {}", r.why));
+    let shader = compute::parse(container).map_err(refusal)?;
+    let native = compute::program_of(&shader, &[HwStage::Cs], "compute").map_err(refusal)?;
+    let StageIo::Cs(io) = &native.io else { return Err((E_INVALIDARG, format!("{named}: the compute program has no dispatch settings"))) };
+    let threads = io.threads;
+    let program = Arc::new(StageRecipe { native: compute::shared_native(native), params: None, attributes: Vec::new(), named });
     // SAFETY: the caller's contract.
-    unsafe { make_compute(device, root_signature, program, threads, iid, out, call) }
+    unsafe { make(device, root_signature, Recipe::Compute { program, threads }, Expanded::None, iid, out, call) }
 }
 
-/// Makes the host pipeline for a translated compute program and hands it out as `iid`.
+/// Hands out a pipeline built from `recipe` as `iid`: built now, or when first bound under `gpu.lazy_pipelines`.
 ///
 /// # Safety
 /// `iid` and `out` are as for [`hand_out`].
-unsafe fn make_compute(
+unsafe fn make(
     device: ComPtr<Device>,
     root_signature: Option<ComPtr<RootSignature>>,
-    mut program: Program,
-    threads: [u32; 3],
+    recipe: Recipe,
+    expanded: Expanded,
     iid: *const Guid,
     out: *mut *mut c_void,
     mut call: pipeline_stats::Call,
 ) -> Result<Hresult, Refusal> {
-    let root = host_root(&device.inner).map_err(|hr| (hr, "the host refused the binding contract's root signature".to_string()))?;
-    let dxil = std::mem::take(&mut program.dxil);
-    let host = compiled(&device, "ID3D12Device::CreateComputePipelineState (its compile)", "the compute program".into(), move |d| {
-        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            // SAFETY: a bitwise copy of the interface pointer without AddRef, used while `root` is alive and never dropped.
-            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
-            ..Default::default()
-        };
-        // SAFETY: a valid description whose pointers (the root signature, the DXIL) outlive the call.
-        unsafe { d.CreateComputePipelineState(&desc) }.map_err(|e| (e.code().0, "the host refused the translated program".to_string()))
-    })?;
-    let programs = Programs::Compute { program: bound(&device.inner, program)?, threads };
+    let built = OnceLock::new();
+    if !compile::is_lazy() {
+        let _ = built.set(Pending::ready(Ok(build(&device, &recipe, compile::is_async())?)));
+    }
     let pipeline = PipelineState {
         packet: [0; 8],
-        host,
-        programs: Arc::new(programs),
-        expanded: Expanded::None,
+        built,
+        recipe: (compile::is_lazy() || matches!(recipe, Recipe::Graphics(_))).then_some(recipe),
+        expanded,
         root_signature,
-        source: None,
+        name: Arc::default(),
+        bound_once: AtomicBool::new(false),
         device,
     };
     // SAFETY: the caller's contract.
@@ -391,6 +512,46 @@ unsafe fn make_compute(
         call.made();
     }
     Ok(hr)
+}
+
+/// `s` translated and signed for `device`, its time added to the translations.
+fn translated(device: &Device, s: &StageRecipe) -> Result<Program, Refusal> {
+    pipeline_stats::time(&STATS.translations, || {
+        let place = &mut |w: &[u32; 4]| device.bindless.static_sampler(w);
+        compute::finish(&s.native, xsemu_shader::cache::translate(&s.native, s.params.as_deref(), &s.attributes, place))
+    })
+    .map_err(|r| (r.hr, format!("{}: {}", s.named, r.why)))
+}
+
+/// `recipe` built on `device`: each program translated and its code placed, and the host pipeline compiled, on the
+/// compile pool when `on_pool`.
+fn build(device: &ComPtr<Device>, recipe: &Recipe, on_pool: bool) -> Result<Built, Refusal> {
+    match recipe {
+        Recipe::Compute { program, threads } => {
+            let mut program = translated(&device.inner, program)?;
+            let root = host_root(&device.inner).map_err(|hr| (hr, "the host refused the binding contract's root signature".to_string()))?;
+            let dxil = std::mem::take(&mut program.dxil);
+            let site = "ID3D12Device::CreateComputePipelineState (its compile)";
+            let host = compiled(device, on_pool, site, "the compute program".into(), move |d| {
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    // SAFETY: a bitwise copy of the interface pointer without AddRef, used while `root` is alive and never
+                    // dropped.
+                    pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
+                    ..Default::default()
+                };
+                // SAFETY: a valid description whose pointers (the root signature, the DXIL) outlive the call.
+                unsafe { d.CreateComputePipelineState(&desc) }
+                    .map_err(|e| (e.code().0, "the host refused the translated program".to_string()))
+            })?;
+            Ok(Built { programs: Programs::Compute { program: bound(&device.inner, program)?, threads: *threads }, host })
+        }
+        Recipe::Graphics(r) => {
+            let (stages, dxil) = r.stages.built(&device.inner)?;
+            let host = compile_graphics(device, on_pool, r.g, dxil)?;
+            Ok(Built { programs: Programs::Graphics(stages), host })
+        }
+    }
 }
 
 /// The host pipeline for `g`, its stages' DXIL in `shaders`, against the graphics root signature.
@@ -480,66 +641,37 @@ unsafe fn create_graphics_from(
     let params = linked_parameters(&natives)?;
     // SAFETY: the caller's contract.
     let attributes = unsafe { fetched_attributes(&g, &natives) }?;
-    let mut programs = Vec::new();
-    for &(stage, _, native) in &natives {
-        let (params, attributes) = match stage {
-            Stage::Vertex => (Some(&params[..]), &attributes[..]),
-            _ => (None, &[][..]),
-        };
-        let program = pipeline_stats::time(&STATS.translations, || {
-            let translated = xsemu_shader::cache::translate(native, params, attributes, &mut |w| device.inner.bindless.static_sampler(w));
-            compute::finish(native, translated)
-        });
-        programs.push((stage, program.map_err(named(stage))?));
-    }
+    let stages: Vec<(Stage, StageRecipe)> = natives
+        .iter()
+        .map(|&(stage, _, native)| {
+            let (params, attributes) = match stage {
+                Stage::Vertex => (Some(params.clone()), attributes.clone()),
+                _ => (None, Vec::new()),
+            };
+            let id = ids.iter().find(|(s, _)| *s == stage).map_or("", |(_, id)| id.as_str());
+            let named = format!("the {} shader (container {id})", stage.name());
+            (stage, StageRecipe { native: compute::shared_native(native), params, attributes, named })
+        })
+        .collect();
+    let recipe = Recipe::Graphics(Arc::new(GraphicsRecipe { g: kept(g), stages: Stages::new(stages, false) }));
     // SAFETY: the caller's contract.
-    unsafe { make_graphics(device, root_signature, &g, programs, iid, out, call) }
+    unsafe { make(device, root_signature, recipe, g.expanded(), iid, out, call) }
 }
 
-/// Makes the host pipeline for `g` from its translated programs and hands it out as `iid`.
-///
-/// # Safety
-/// `iid` and `out` are as for [`hand_out`].
-unsafe fn make_graphics(
-    device: ComPtr<Device>,
-    root_signature: Option<ComPtr<RootSignature>>,
-    g: &Graphics,
-    programs: Vec<(Stage, Program)>,
-    iid: *const Guid,
-    out: *mut *mut c_void,
-    mut call: pipeline_stats::Call,
-) -> Result<Hresult, Refusal> {
-    let mut programs = programs;
-    let dxil: Vec<(Stage, Arc<Vec<u8>>)> = programs.iter_mut().map(|(s, p)| (*s, std::mem::take(&mut p.dxil))).collect();
-    let source = Arc::new(Source { g: *g, dxil: Arc::new(dxil) });
-    let host = host_graphics_from(&device, &source)?;
-    let stages = programs.into_iter().map(|(s, p)| Ok((s, bound(&device.inner, p)?))).collect::<Result<_, Refusal>>()?;
-    let pipeline = PipelineState {
-        packet: [0; 8],
-        host,
-        programs: Arc::new(Programs::Graphics(stages)),
-        expanded: g.expanded(),
-        root_signature,
-        source: Some(source),
-        device,
-    };
-    // SAFETY: the caller's contract.
-    let hr = unsafe { hand_out(pipeline, iid, out) };
-    if hr >= 0 {
-        call.made();
-    }
-    Ok(hr)
-}
-
-/// The host pipeline for `source`, compiled as [`compiled`] does.
-fn host_graphics_from(device: &ComPtr<Device>, source: &Arc<Source>) -> Result<Pending<Result<ID3D12PipelineState, Refusal>>, Refusal> {
+/// The host pipeline for `g` running `dxil`, compiled as [`compiled`] does.
+fn compile_graphics(
+    device: &ComPtr<Device>,
+    on_pool: bool,
+    g: Graphics,
+    dxil: Vec<(Stage, Arc<Vec<u8>>)>,
+) -> Result<Pending<Result<ID3D12PipelineState, Refusal>>, Refusal> {
     let root =
         graphics_root(&device.inner).map_err(|hr| (hr, "the host refused the binding contract's graphics root signature".to_string()))?;
-    let stages = source.dxil.iter().map(|(s, _)| s.name()).collect::<Vec<_>>().join(" and ");
-    let source = source.clone();
-    compiled(device, "ID3D12Device::CreatePipelineState (a graphics pipeline's compile)", format!("{stages} programs"), move |d| {
-        let shaders: Vec<(Stage, &[u8])> = source.dxil.iter().map(|(s, code)| (*s, &code[..])).collect();
-        stream_pipeline(d, &root, &source.g, &shaders)
+    let stages = dxil.iter().map(|(s, _)| s.name()).collect::<Vec<_>>().join(" and ");
+    let site = "ID3D12Device::CreatePipelineState (a graphics pipeline's compile)";
+    compiled(device, on_pool, site, format!("{stages} programs"), move |d| {
+        let shaders: Vec<(Stage, &[u8])> = dxil.iter().map(|(s, code)| (*s, &code[..])).collect();
+        stream_pipeline(d, &root, &g, &shaders)
     })
 }
 
@@ -602,7 +734,9 @@ unsafe fn derive_graphics(
     let call = pipeline_stats::Call::start();
     // SAFETY: the caller's contract.
     let base = unsafe { super::com::downcast::<PipelineState>(base) }.ok_or((E_INVALIDARG, "no base pipeline".to_string()))?;
-    let source = base.inner.source.as_ref().ok_or((E_INVALIDARG, "a base pipeline that isn't graphics".to_string()))?;
+    let Some(Recipe::Graphics(source)) = &base.inner.recipe else {
+        return Err((E_INVALIDARG, "a base pipeline that isn't graphics".to_string()));
+    };
     if count > 1 {
         return Err((E_NOTIMPL, format!("{count} change records")));
     }
@@ -619,37 +753,24 @@ unsafe fn derive_graphics(
         g = graphics::derive(g, record).map_err(refused)?;
     }
     let device = device_of(p)?;
-    let source = Arc::new(Source { g, dxil: source.dxil.clone() });
-    let host = host_graphics_from(&device, &source)?;
-    let pipeline = PipelineState {
-        packet: [0; 8],
-        host,
-        programs: base.inner.programs.clone(),
-        expanded: base.inner.expanded,
-        root_signature: base.inner.root_signature.clone(),
-        source: Some(source),
-        device,
-    };
-    let mut call = call;
+    let recipe = Recipe::Graphics(Arc::new(GraphicsRecipe { g, stages: source.stages.clone() }));
+    let root_signature = base.inner.root_signature.clone();
     // SAFETY: the caller's contract.
-    let hr = unsafe { hand_out(pipeline, iid, out) };
-    if hr >= 0 {
-        call.made();
-    }
-    Ok(hr)
+    unsafe { make(device, root_signature, recipe, base.inner.expanded, iid, out, call) }
 }
 
 /// The host pipeline `compile` makes on `device`'s host device, its time added to the driver compiles: on the
-/// `gpu.compile` pool under `gpu.async_pipelines`, where a refusal can no longer reach the title and is logged at
-/// `site` with `what` it compiles and counted, else now, a refusal returned.
+/// `gpu.compile` pool when `on_pool`, where a refusal can no longer reach the title and is logged at `site` with
+/// `what` it compiles and counted, else now, a refusal returned.
 fn compiled(
     device: &ComPtr<Device>,
+    on_pool: bool,
     site: &'static str,
     what: String,
     compile: impl FnOnce(&ID3D12Device) -> Result<ID3D12PipelineState, Refusal> + Send + 'static,
 ) -> Result<Pending<Result<ID3D12PipelineState, Refusal>>, Refusal> {
     let host = device.inner.gpu.device.clone();
-    if !compile::is_async() {
+    if !on_pool {
         return pipeline_stats::time(&STATS.compiles, || compile(&host)).map(|h| Pending::ready(Ok(h)));
     }
     Ok(Pending::make(move || {
@@ -907,13 +1028,16 @@ unsafe fn deserialize_compute(
     // SAFETY: the caller's contract.
     let root_signature = unsafe { title_root(d.root_signature as *mut c_void) }?;
     let device = device_of(p)?;
-    let StageIo::Cs(io) = native.io else { unreachable!("a serialized compute program has dispatch settings") };
-    let program = pipeline_stats::time(&STATS.translations, || {
-        compute::finish(&native, xsemu_shader::cache::translate(&native, None, &[], &mut |w| device.inner.bindless.static_sampler(w)))
-    })
-    .map_err(|r| (r.hr, format!("the serialized compute program: {}", r.why)))?;
+    let StageIo::Cs(io) = &native.io else { unreachable!("a serialized compute program has dispatch settings") };
+    let threads = io.threads;
+    let program = Arc::new(StageRecipe {
+        native: compute::shared_native(&native),
+        params: None,
+        attributes: Vec::new(),
+        named: "the serialized compute program".into(),
+    });
     // SAFETY: the caller's contract.
-    unsafe { make_compute(device, root_signature, program, io.threads, iid, out, call) }
+    unsafe { make(device, root_signature, Recipe::Compute { program, threads }, Expanded::None, iid, out, call) }
 }
 
 /// Makes a graphics pipeline from a serialized one: both programs translated as containers' would be, and the state
@@ -951,35 +1075,32 @@ unsafe fn deserialize_graphics(
     // SAFETY: the caller's contract.
     let root_signature = unsafe { title_root(d.root_signature as *mut c_void) }?;
     let device = device_of(p)?;
-    let mut programs = Vec::new();
-    let mut refusals: Vec<Refusal> = Vec::new();
-    let stages = [(Stage::Vertex, Some(&s.vertex), Some(&s.params[..])), (Stage::Pixel, s.pixel.as_ref(), None)];
-    for (stage, native, params) in stages.into_iter().filter_map(|(stage, native, params)| Some((stage, native?, params))) {
-        let program = pipeline_stats::time(&STATS.translations, || {
-            compute::finish(native, xsemu_shader::cache::translate(native, params, &[], &mut |w| device.inner.bindless.static_sampler(w)))
-        });
-        match program {
-            Ok(program) => programs.push((stage, program)),
-            Err(r) => refusals.push((r.hr, format!("the serialized {} program: {}", stage.name(), r.why))),
-        }
-    }
     let code = |b: serialized::Block| graphics::Bytecode { at: b.at, bytes: b.bytes };
     let state = graphics::Graphics { vs: code(d.vertex.code), ps: code(d.pixel.code), ..s.state };
-    let g = graphics::check(state).map_err(|r| refusals.push(refused(r))).ok();
-    match (g, refusals.first()) {
-        (Some(g), None) => {
-            static ASSUMED: std::sync::Once = std::sync::Once::new();
-            ASSUMED.call_once(|| {
-                eprintln!(
-                    "xsemu-core: d3d12_xs: serialized graphics pipelines are built with every colour channel written and no \
-                     depth bias: their registers aren't located yet"
-                )
-            });
-            // SAFETY: the caller's contract.
-            unsafe { make_graphics(device, root_signature, &g, programs, iid, out, call) }
-        }
-        _ => Err((refusals[0].0, refusals.into_iter().map(|(_, why)| why).collect::<Vec<_>>().join("; "))),
-    }
+    let g = graphics::check(state).map_err(refused)?;
+    static ASSUMED: std::sync::Once = std::sync::Once::new();
+    ASSUMED.call_once(|| {
+        eprintln!(
+            "xsemu-core: d3d12_xs: serialized graphics pipelines are built with every colour channel written and no \
+             depth bias: their registers aren't located yet"
+        )
+    });
+    let recipe = |stage: Stage, native, params| {
+        (
+            stage,
+            StageRecipe {
+                native: compute::shared_native(&native),
+                params,
+                attributes: Vec::new(),
+                named: format!("the serialized {} program", stage.name()),
+            },
+        )
+    };
+    let mut stages = vec![recipe(Stage::Vertex, s.vertex, Some(s.params))];
+    stages.extend(s.pixel.map(|native| recipe(Stage::Pixel, native, None)));
+    let recipe = Recipe::Graphics(Arc::new(GraphicsRecipe { g: kept(g), stages: Stages::new(stages, true) }));
+    // SAFETY: the caller's contract.
+    unsafe { make(device, root_signature, recipe, g.expanded(), iid, out, call) }
 }
 
 /// `DeserializeComputePipelineStateX(desc, iid, out)`: a compute pipeline from the console driver's serialized form
