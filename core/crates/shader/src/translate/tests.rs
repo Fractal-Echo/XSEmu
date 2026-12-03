@@ -663,9 +663,20 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
         }),
         "image_load_mip with a mip load from an image a store may reach through another descriptor"
     );
+    assert_eq!(
+        refusal(&|a| {
+            for (k, x) in [0, 0xFFF << 12, 0, 0].into_iter().enumerate() {
+                a.sop1("s_mov_b32", Operand::Sgpr(48 + k as u8), Operand::Literal(x));
+            }
+            a.image("image_store", 4, 0, 8, 0, 0x1, 1);
+            a.image("image_sample_lz", 8, 0, 16, 48, 0xF, 1);
+        }),
+        "image_sample_lz with a sample from an image a store may reach through another descriptor"
+    );
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 32, 0, 0xF, 1)), "image_load with a T# not read from a table or a resource heap");
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 8, 0, 0xF, 3)), "image_load with a cube or multisampled image");
-    assert_eq!(refusal(&|a| a.image("image_store", 4, 0, 8, 0, 0x7, 1)), "image_store with a store of fewer than four channels");
+    assert_eq!(refusal(&|a| a.image("image_store", 4, 0, 8, 0, 0x7, 1)), "translated", "a store of fewer than four channels");
+    assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 8, 0, 0, 1)), "image_load with no channels");
     assert_eq!(refusal(&|a| a.image("image_sample", 4, 0, 8, 0, 0xF, 1)), "image_sample isn't translated yet");
 }
 

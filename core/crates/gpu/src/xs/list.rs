@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS6, D3D12_FEATURE_DATA_D3D12_OPTIONS6, D3D12_PREDICATION_OP, D3D12_PREDICATION_OP_EQUAL_ZERO,
-    D3D12_SHADING_RATE, D3D12_SHADING_RATE_COMBINER, D3D12_VARIABLE_SHADING_RATE_TIER_1, ID3D12Device, ID3D12Fence,
+    D3D12_SHADING_RATE, D3D12_SHADING_RATE_2X2, D3D12_SHADING_RATE_2X4, D3D12_SHADING_RATE_4X2, D3D12_SHADING_RATE_4X4,
+    D3D12_SHADING_RATE_COMBINER, D3D12_VARIABLE_SHADING_RATE_TIER_1, D3D12_VARIABLE_SHADING_RATE_TIER_2, ID3D12Device, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12GraphicsCommandList5, ID3D12QueryHeap, ID3D12Resource,
 };
 use windows::core::Interface;
@@ -640,24 +641,31 @@ unsafe extern "system" fn get_type<T: List>(p: *mut Com<T>) -> u32 {
     rec(p).kind.console()
 }
 
-/// Sets `rate` on `l` when the host shades at variable rates (asked once per process); whether it did.
+/// Sets `rate` on `l` when the host shades at variable rates (asked once per process); whether it
+/// did. Without the additional rates, 2x4, 4x2 and 4x4 shade at 2x2; at tier 1 the combiners pass
+/// the base rate through.
 fn set_shading_rate(l: &ID3D12GraphicsCommandList, rate: &ShadingRate) -> bool {
-    static TIER: OnceLock<bool> = OnceLock::new();
-    let supported = *TIER.get_or_init(|| {
+    static CAPS: OnceLock<Option<D3D12_FEATURE_DATA_D3D12_OPTIONS6>> = OnceLock::new();
+    let caps = CAPS.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: a valid list and out pointer.
-        if unsafe { l.GetDevice(&mut device) }.is_err() {
-            return false;
-        }
+        unsafe { l.GetDevice(&mut device) }.ok()?;
         // SAFETY: a valid device and the feature's own structure.
-        device.is_some_and(|d| {
-            unsafe { d.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, (&raw mut o).cast(), size_of_val(&o) as u32) }.is_ok()
-        }) && o.VariableShadingRateTier.0 >= D3D12_VARIABLE_SHADING_RATE_TIER_1.0
+        unsafe { device?.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, (&raw mut o).cast(), size_of_val(&o) as u32) }.ok()?;
+        (o.VariableShadingRateTier.0 >= D3D12_VARIABLE_SHADING_RATE_TIER_1.0).then_some(o)
     });
-    let Some(l5) = supported.then(|| l.cast::<ID3D12GraphicsCommandList5>().ok()).flatten() else { return false };
+    let Some(caps) = caps else { return false };
+    let Ok(l5) = l.cast::<ID3D12GraphicsCommandList5>() else { return false };
+    let base = match rate.0 {
+        D3D12_SHADING_RATE_2X4 | D3D12_SHADING_RATE_4X2 | D3D12_SHADING_RATE_4X4 if !caps.AdditionalShadingRatesSupported.as_bool() => {
+            D3D12_SHADING_RATE_2X2
+        }
+        r => r,
+    };
+    let combiners = (caps.VariableShadingRateTier.0 >= D3D12_VARIABLE_SHADING_RATE_TIER_2.0).then_some(rate.1.as_ptr());
     // SAFETY: a recording host list and two combiners alive for the call.
-    unsafe { l5.RSSetShadingRate(rate.0, Some(rate.1.as_ptr())) };
+    unsafe { l5.RSSetShadingRate(base, combiners) };
     true
 }
 

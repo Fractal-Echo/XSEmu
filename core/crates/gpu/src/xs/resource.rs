@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -675,6 +675,29 @@ pub fn viewed_at(d: &D3D12_RESOURCE_DESC, address: u64) -> Viewed {
     }
 }
 
+/// Placements on title memory hold it shared from reading the pages' mapping until the resource is
+/// registered; a page remap holds it alone from its check for live buffers to its end.
+static PLACING: RwLock<()> = RwLock::new(());
+
+pub fn placing() -> RwLockReadGuard<'static, ()> {
+    PLACING.read().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn remapping() -> RwLockWriteGuard<'static, ()> {
+    PLACING.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The address of a live buffer placed on title memory over any of `[address, address + len)`: the
+/// host buffers and directory entries it was made with name the pages mapped there then.
+pub fn title_buffer_over(address: u64, len: u64) -> Option<u64> {
+    let over: Vec<(u64, usize)> =
+        BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.buffers_over(address, address.saturating_add(len)).collect();
+    over.into_iter()
+        .filter_map(|(serial, raw)| Resource::live(raw as u64, serial))
+        .find(|r| matches!(r.inner.backing, Backing::Title { .. } | Backing::Runs))
+        .map(|r| r.inner.address)
+}
+
 /// The live buffer holding title GPU address `address`.
 pub fn buffer_at(address: u64) -> Option<ComPtr<Resource>> {
     let (serial, raw) = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.find(address, true)?;
@@ -816,13 +839,14 @@ impl Class for Resource {
 }
 
 /// `Map`: CPU-visible memory is the title's own, so the pointer is the resource's address; a
-/// texture placed on title memory maps that memory, its bytes in the console's layout, as on the
-/// console. A committed GPU-only resource has no memory behind its address.
+/// texture filled from title memory maps that memory, its bytes in the console's layout, which the
+/// fills follow. A texture the GPU writes lives only in VRAM, and a committed GPU-only resource has
+/// no memory behind its address.
 unsafe extern "system" fn map(p: This, subresource: u32, _read: *const c_void, out: *mut *mut c_void) -> Hresult {
     #[allow(clippy::redundant_closure_call)]
     let hr: Hresult = (move || -> Hresult {
         let r = this(p);
-        let title_memory = r.cpu_visible || matches!(r.backing, Backing::TitleRange);
+        let title_memory = r.cpu_visible || r.fill.is_some();
         if !title_memory || subresource != 0 {
             return E_INVALIDARG;
         }
