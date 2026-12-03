@@ -11,7 +11,7 @@ pub mod reference;
 #[cfg(test)]
 mod tests;
 
-use crate::container::native::{ComputeIo, PsInput, RootParam, RootType, Usage};
+use crate::container::native::{ComputeIo, PsInput, RootParam, RootType, Usage, VsOutput};
 use crate::container::{HwStage, IndexEntry, NativeProgram, StageIo, Wave};
 use crate::ir::Program;
 use crate::isa::{Fields, Inst, Op, Operand, Valu, ValuEnc};
@@ -105,6 +105,9 @@ pub struct Pixels {
     pub input_addr: u32,
     pub attributes: Vec<[[f32; 4]; 3]>,
     pub seeded: Vec<u8>,
+    /// Drawn with a translated console vertex program of this wave size ([`draw::console_cover`]) in place of
+    /// [`draw::cover`], which draws the same.
+    pub console_vertex: Option<Wave>,
 }
 
 impl Case {
@@ -155,6 +158,27 @@ impl Case {
 
     pub fn translate(&self) -> Result<Translated, Refusals> {
         translate_dumping(&self.native(), &self.dump)
+    }
+
+    /// The console vertex program a pixel case is drawn with, if any: [`draw::console_cover`] with each attribute
+    /// `param<k>` at its own row `k`.
+    pub fn vertex(&self) -> Option<NativeProgram> {
+        let px = self.pixel.as_ref()?;
+        let wave = px.console_vertex?;
+        let outputs = (0..px.attributes.len() as u8)
+            .map(|k| VsOutput { usage: Usage::Generic, row: k, param: k, per_primitive: false, fp16: false, pack2: false })
+            .collect();
+        Some(NativeProgram {
+            stage: HwStage::Vs,
+            wave,
+            vgprs: 256,
+            sgprs: 106,
+            lds_bytes: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Vs { inputs: Vec::new(), outputs },
+            code: draw::console_cover(&px.attributes),
+        })
     }
 
     pub fn layout(&self) -> Option<Layout> {
@@ -2076,9 +2100,9 @@ fn interpolation() -> Vec<Case> {
         [[1.0, 2.0, -3.0, 0.25], [5.0, -6.0, 7.5, 8.0], [-9.0, 10.0, 11.0, -12.5]],
         [[0.5, 100.0, 3.0, -1.0], [2.5, 50.0, -3.0, 1.0], [4.5, 25.0, 9.0, 0.0]],
     ];
-    [Wave::W32, Wave::W64]
+    [(Wave::W32, None), (Wave::W64, None), (Wave::W32, Some(Wave::W64)), (Wave::W64, Some(Wave::W32))]
         .into_iter()
-        .map(|wave| {
+        .map(|(wave, console_vertex)| {
             let mut a = Asm::new();
             let interp = |a: &mut Asm, name: &str, vdst, vsrc, attr, chan| {
                 a.inst(op(name), Fields::Vintrp { vdst, vsrc, attr, chan });
@@ -2097,8 +2121,16 @@ fn interpolation() -> Vec<Case> {
             }
             let dump: Vec<Operand> = (0..5).chain(8..19).map(Vgpr).collect();
             Case {
-                pixel: Some(Pixels { input_addr: 1 << 1 | 1 << 5 | 1 << 15, attributes: attributes.clone(), seeded: (0..5).collect() }),
-                name: format!("interpolation-{}", if wave == Wave::W64 { 64 } else { 32 }),
+                pixel: Some(Pixels {
+                    input_addr: 1 << 1 | 1 << 5 | 1 << 15,
+                    attributes: attributes.clone(),
+                    seeded: (0..5).collect(),
+                    console_vertex,
+                }),
+                name: match console_vertex {
+                    Some(vs) => format!("interpolation-{}-vs{}", wave.lanes(), vs.lanes()),
+                    None => format!("interpolation-{}", wave.lanes()),
+                },
                 code: a.finish(),
                 wave,
                 threads: crate::translate::PIXEL_DUMP_WIDTH,

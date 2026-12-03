@@ -110,6 +110,15 @@ pub fn access(code: u32, params: &[usize]) -> Option<(Access, u64)> {
 }
 
 /// A file name without its folders, so a message never carries a user's paths.
+/// A return address as a line shows it: by module and offset in a module the host loaded, else
+/// as it is (the title's images, which the Core maps itself).
+pub fn frame_text(address: u64, at: Option<(&str, u64)>) -> String {
+    match at {
+        Some((module, offset)) => format!("{module}+0x{offset:x}"),
+        None => format!("0x{address:x}"),
+    }
+}
+
 pub fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
@@ -121,20 +130,25 @@ pub use self::win::{Installed, install, set_notes};
 mod win {
     use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-    use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, HMODULE, WAIT_OBJECT_0};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, HLOCAL, HMODULE, LocalFree, WAIT_OBJECT_0};
     use windows::Win32::Storage::FileSystem::WriteFile;
     use windows::Win32::System::Diagnostics::Debug::{
-        CONTEXT, EXCEPTION_POINTERS, RtlLookupFunctionEntry, RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+        CONTEXT, CONTEXT_FULL_AMD64, EXCEPTION_POINTERS, GetThreadContext, RtlLookupFunctionEntry, RtlVirtualUnwind,
+        SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
     };
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
     };
     use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
-    use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadStackLimits, WaitForSingleObject};
+    use windows::Win32::System::Threading::{
+        CreateEventW, GetCurrentThreadId, GetCurrentThreadStackLimits, GetThreadDescription, ResumeThread, SuspendThread,
+        WaitForSingleObject,
+    };
     use windows::core::PCWSTR;
+    use xsemu_telemetry::thread::Role;
 
-    use super::{ABORT_CODE, Fault, access, file_name, panic_message};
+    use super::{ABORT_CODE, Fault, access, file_name, frame_text, panic_message};
     use crate::pipe::Pipe;
     use crate::protocol::{self, ExitReason};
 
@@ -209,6 +223,13 @@ mod win {
             let frames: Vec<String> = stack(*context, 24).iter().map(|f| format!("0x{f:x}")).collect();
             eprintln!("xsemu-core: crash stack: {}", frames.join(" "));
         }
+        let count = each_other_thread(16, |thread| {
+            let frames: Vec<String> =
+                thread.frames.iter().map(|&f| frame_text(f, module_at(f).as_ref().map(|(m, o)| (m.as_str(), *o)))).collect();
+            let name = thread.name.as_deref().unwrap_or("");
+            eprintln!("xsemu-core: thread {} {} \"{name}\": {}", thread.id, thread.role.label(), frames.join(" "));
+        });
+        eprintln!("xsemu-core: crash: {count} other threads");
         CONTINUE_SEARCH
     }
 
@@ -223,12 +244,45 @@ mod win {
     /// a stack pointer outside it or one that doesn't move up: a damaged frame ends the list instead
     /// of faulting again.
     pub(super) fn stack(context: CONTEXT, depth: usize) -> Vec<u64> {
+        committed_stack(context.Rsp).map_or_else(Vec::new, |bounds| walk(context, depth, bounds))
+    }
+
+    /// [`stack`] within the stack bounds `(low, high)`.
+    fn walk(context: CONTEXT, depth: usize, bounds: (u64, u64)) -> Vec<u64> {
+        let mut frames = Vec::with_capacity(depth);
+        walk_into(context, depth, bounds, None, &mut frames);
+        frames
+    }
+
+    /// [`walk`] into `frames` until it holds `depth`. With `moved`, `(from, to, len)`, the stack
+    /// is a copy: the `len` bytes at `from` are at `to` now, and every register pointing into
+    /// them is pointed at the copy before each step, since the frames saved in it point at the
+    /// original.
+    fn walk_into(context: CONTEXT, depth: usize, (low, high): (u64, u64), moved: Option<(u64, u64, u64)>, frames: &mut Vec<u64>) {
         let mut context = Aligned(context);
         let context = &mut context.0;
-        let Some((low, high)) = committed_stack(context.Rsp) else { return Vec::new() };
         let on_stack = |sp: u64| sp >= low && sp.checked_add(8).is_some_and(|end| end <= high) && sp.is_multiple_of(8);
-        let mut frames = Vec::new();
-        while frames.len() < depth && context.Rip != 0 && on_stack(context.Rsp) {
+        loop {
+            if let Some((from, to, len)) = moved {
+                for r in [
+                    &mut context.Rsp,
+                    &mut context.Rbp,
+                    &mut context.Rbx,
+                    &mut context.Rsi,
+                    &mut context.Rdi,
+                    &mut context.R12,
+                    &mut context.R13,
+                    &mut context.R14,
+                    &mut context.R15,
+                ] {
+                    if (from..from + len).contains(r) {
+                        *r = *r - from + to;
+                    }
+                }
+            }
+            if frames.len() >= depth || context.Rip == 0 || !on_stack(context.Rsp) {
+                break;
+            }
             let below = context.Rsp;
             let mut base = 0u64;
             // SAFETY: looks up the unwind entry of a code address of this process.
@@ -249,7 +303,6 @@ mod win {
             }
             frames.push(context.Rip);
         }
-        frames
     }
 
     /// The readable, committed part of the calling thread's stack that holds `sp`, up to the
@@ -262,12 +315,102 @@ mod win {
         if sp < low as u64 || sp >= high as u64 {
             return None;
         }
+        let (base, end) = committed_at(sp)?;
+        (end >= high as u64).then_some((base, high as u64))
+    }
+
+    /// The committed read-write region holding `sp`, which on a stack runs up to its top.
+    fn committed_at(sp: u64) -> Option<(u64, u64)> {
         let mut info = MEMORY_BASIC_INFORMATION::default();
         // SAFETY: describes the pages at an address of this process into `info`.
         let n = unsafe { VirtualQuery(Some(sp as *const core::ffi::c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
         let readable = info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE;
-        let end = (info.BaseAddress as u64).saturating_add(info.RegionSize as u64);
-        (n != 0 && readable && end >= high as u64).then_some((info.BaseAddress as u64, high as u64))
+        (n != 0 && readable).then(|| (info.BaseAddress as u64, (info.BaseAddress as u64).saturating_add(info.RegionSize as u64)))
+    }
+
+    /// Another thread of the process as the crash found it.
+    pub(super) struct Thread {
+        pub(super) id: u64,
+        pub(super) role: Role,
+        /// What the OS calls it, which may be the title's own name for it.
+        pub(super) name: Option<String>,
+        pub(super) frames: Vec<u64>,
+    }
+
+    /// Every other registered thread (the title's and the Core's own; `xsemu_telemetry::thread`)
+    /// with its role, OS name and up to `depth` return addresses, handed to `f` one at a time:
+    /// what each was waiting on when the process crashed. It uses handles duplicated from the
+    /// threads' registrations, since a confined process can't open its threads by id. Each
+    /// thread is suspended only while its registers and its whole committed stack above its stack
+    /// pointer are copied, into room allocated before, with no call that takes a lock (where the
+    /// room turns out too small, the thread runs again, more is allocated and it is tried
+    /// again); the stack is walked from the copy once the thread runs again, so neither a thread
+    /// holding the heap's lock nor one holding the unwinder's can stop this, and the walk can't
+    /// read past what the thread's own walk could. Returns how many threads there were.
+    pub(super) fn each_other_thread(depth: usize, mut f: impl FnMut(Thread)) -> usize {
+        // SAFETY: no preconditions.
+        let me = u64::from(unsafe { GetCurrentThreadId() });
+        let held: Vec<_> = xsemu_telemetry::thread::try_held().unwrap_or_default().into_iter().filter(|h| h.named.tid != me).collect();
+        let count = held.len();
+        /// Zeroed room past the copy, for an unwind that reads just above the stack's top.
+        const SLACK: usize = 512;
+        for h in held {
+            let handle = HANDLE(h.handle() as *mut core::ffi::c_void);
+            let name = if h.handle() != 0 { description(handle) } else { None };
+            let mut copy: Vec<u64> = vec![0; (64 << 10) / 8 + SLACK];
+            let mut frames = Vec::with_capacity(depth);
+            let mut context = Aligned(CONTEXT { ContextFlags: CONTEXT_FULL_AMD64, ..Default::default() });
+            let mut copied = None;
+            for _ in 0..4 {
+                let mut wanted = None;
+                // SAFETY: a handle of our own to a thread of this process, resumed whatever
+                // happens in between. While it is suspended its stack can't change or go away,
+                // so its committed bytes from its stack pointer up are read as they are; the copy
+                // has room for them, checked first.
+                unsafe {
+                    if h.handle() == 0 || SuspendThread(handle) == u32::MAX {
+                        break;
+                    }
+                    if GetThreadContext(handle, &mut context.0).is_ok() {
+                        let sp = context.0.Rsp;
+                        if let Some((_, top)) = committed_at(sp).filter(|_| sp.is_multiple_of(8)) {
+                            let len = (top - sp) as usize;
+                            if len <= (copy.len() - SLACK) * 8 {
+                                std::ptr::copy_nonoverlapping(sp as *const u8, copy.as_mut_ptr().cast::<u8>(), len);
+                                copied = Some((sp, len as u64));
+                            } else {
+                                wanted = Some(len);
+                            }
+                        }
+                    }
+                    ResumeThread(handle);
+                }
+                match wanted {
+                    Some(len) => copy = vec![0; len.div_ceil(8) + (64 << 10) / 8 + SLACK],
+                    None => break,
+                }
+            }
+            let context = context.0;
+            if context.Rip != 0 {
+                frames.push(context.Rip);
+            }
+            if let Some((sp, len)) = copied {
+                let to = copy.as_ptr() as u64;
+                walk_into(context, depth, (to, to + len), Some((sp, to, len)), &mut frames);
+            }
+            f(Thread { id: h.named.tid, role: h.named.role, name, frames });
+        }
+        count
+    }
+
+    fn description(handle: HANDLE) -> Option<String> {
+        // SAFETY: the description is the system's own allocation, read then freed once.
+        unsafe {
+            let p = GetThreadDescription(handle).ok()?;
+            let text = p.to_string().ok();
+            let _ = LocalFree(Some(HLOCAL(p.0.cast())));
+            text.filter(|s| !s.is_empty())
+        }
     }
 
     /// The module holding `address`, by file name, and the offset into it.
@@ -382,6 +525,35 @@ mod tests {
         assert_eq!(access(0xC000_0005, &[8, 9]), Some((Access::Execute, 9)));
         assert_eq!(access(0xC000_0005, &[3, 9]), None);
         assert_eq!(access(0xC000_0005, &[1]), None);
+    }
+
+    #[test]
+    fn frames_in_host_modules_are_named_by_module_and_offset() {
+        assert_eq!(frame_text(0x7ffa_0000_1234, Some(("ntdll.dll", 0x1234))), "ntdll.dll+0x1234");
+        assert_eq!(frame_text(0x1_4221_5c35, None), "0x142215c35");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_crash_finds_every_other_thread_and_where_it_waits() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let sleeper = xsemu_telemetry::thread::spawn("crash-test-sleeper", xsemu_telemetry::thread::Role::Io, move || {
+            ready_tx.send(()).unwrap();
+            rx.recv().unwrap();
+        })
+        .unwrap();
+        ready_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut threads = Vec::new();
+        win::each_other_thread(16, |t| threads.push(t));
+        let found = threads.iter().find(|t| t.name.as_deref() == Some("crash-test-sleeper")).expect("the sleeping thread is listed");
+        assert_eq!(found.role, xsemu_telemetry::thread::Role::Io);
+        assert!(found.frames.len() > 2, "its stack is walked: {:x?}", found.frames);
+        let in_ntdll = found.frames.iter().any(|&f| win::module_at(f).is_some_and(|(m, _)| m.eq_ignore_ascii_case("ntdll.dll")));
+        assert!(in_ntdll, "it waits in the OS: {:x?}", found.frames);
+        tx.send(()).unwrap();
+        sleeper.join().unwrap();
     }
 
     #[test]

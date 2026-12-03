@@ -3,17 +3,17 @@
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use self::windows::{Probe, current_tid};
+pub(crate) use self::windows::{Probe, close_thread, current_thread, current_tid, duplicate_thread};
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub(crate) use self::linux::{Probe, current_tid};
+pub(crate) use self::linux::{Probe, close_thread, current_thread, current_tid, duplicate_thread};
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod none;
 #[cfg(not(any(windows, target_os = "linux")))]
-pub(crate) use self::none::{Probe, current_tid};
+pub(crate) use self::none::{Probe, close_thread, current_thread, current_tid, duplicate_thread};
 
 use crate::sampler::{ProcessMemory, SystemMemory};
 
