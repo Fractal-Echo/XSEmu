@@ -119,6 +119,7 @@ pub struct Graphics {
 
 /// The console's primitive topology types the PC doesn't have, rectangles and quads: [`Expanded`].
 const TOPOLOGY_RECT: u32 = 0x13;
+const TOPOLOGY_QUAD: u32 = 0x20;
 const TOPOLOGY_LINE: u32 = 2;
 const TOPOLOGY_TRIANGLE: u32 = 3;
 
@@ -152,7 +153,7 @@ impl Expanded {
         }
     }
 }
-const TOPOLOGY_QUAD: u32 = 0x20;
+
 /// The PC's last stencil operation, `DECR`; the console's `ONE` to `XNOR` follow it.
 const LAST_PC_STENCIL_OP: u32 = 8;
 
@@ -503,8 +504,6 @@ impl Graphics {
         Stage::ALL.into_iter().map(|s| (s, of(s))).filter(|(_, b)| b.at != 0).collect()
     }
 
-    /// Why the Core can't build it yet, a valid pipeline the host could make: tessellation, geometry shaders, stream
-    /// output and view instancing.
     /// Which of the console's primitives the host draws through a geometry shader for the pipeline, if any.
     pub fn expanded(&self) -> Expanded {
         match self.topology {
@@ -514,6 +513,8 @@ impl Graphics {
         }
     }
 
+    /// Why the Core can't build it yet, a valid pipeline the host could make: tessellation, geometry shaders, stream
+    /// output and view instancing.
     pub fn unbuilt(&self) -> Option<&'static str> {
         if [self.hs, self.ds].iter().any(|s| s.at != 0) {
             Some("tessellation stages")
