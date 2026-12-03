@@ -928,7 +928,8 @@ impl State {
     fn image(&mut self, op: Op, m: &Mimg, memory: &mut [(u64, Vec<u8>)]) -> Result<(), String> {
         let name = op.name();
         let sampling = matches!(name, "image_sample_lz" | "image_sample_l");
-        if !(sampling || matches!(name, "image_load" | "image_load_mip" | "image_store")) || m.nsa || m.tfe || m.lwe {
+        let atomic = name.strip_prefix("image_atomic_");
+        if !(sampling || atomic.is_some() || matches!(name, "image_load" | "image_load_mip" | "image_store")) || m.nsa || m.tfe || m.lwe {
             return err(format!("{name} in this form isn't in the reference"));
         }
         let r = usize::from(m.srsrc);
@@ -1076,6 +1077,41 @@ impl State {
             let mip = if name == "image_load_mip" { a(coords) } else { 0 };
             let inside = x < width && y < height && z < depth && mip == 0;
             let at = address + u64::from(z) * u64::from(slice) + u64::from(y) * u64::from(row) + u64::from(x) * u64::from(bytes);
+            if let Some(atomic) = atomic {
+                if widths != [32] || m.d16 {
+                    return err("an image atomic on other than a 32-bit format");
+                }
+                let src = self.v[l][usize::from(m.vdata)];
+                let cmp = self.v[l][usize::from(m.vdata) + 1];
+                let old = if inside { dword(memory, at) } else { 0 };
+                let new = match atomic {
+                    "add" => old.wrapping_add(src),
+                    "sub" => old.wrapping_sub(src),
+                    "and" => old & src,
+                    "or" => old | src,
+                    "xor" => old ^ src,
+                    "smin" => (old as i32).min(src as i32) as u32,
+                    "smax" => (old as i32).max(src as i32) as u32,
+                    "umin" => old.min(src),
+                    "umax" => old.max(src),
+                    "swap" => src,
+                    "cmpswap" => {
+                        if old == cmp {
+                            src
+                        } else {
+                            old
+                        }
+                    }
+                    _ => return err(missing(name)),
+                };
+                if inside {
+                    store(memory, at, new);
+                }
+                if m.glc {
+                    self.vload(l, m.vdata, old);
+                }
+                continue;
+            }
             if name == "image_store" {
                 if !inside {
                     continue;

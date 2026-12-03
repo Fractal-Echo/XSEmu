@@ -252,7 +252,7 @@ fn translate_with(
     heap_slots.sort_unstable();
     heap_slots.dedup();
     let uav_loads =
-        images.iter().any(|(&(b, i), bound)| bound.view != images::View::Read && program.blocks[b].insts[i].op != Op::ImageStore);
+        images.iter().any(|(&(b, i), bound)| bound.view != images::View::Read && !images::writes(program.blocks[b].insts[i].op));
     let code_address = reads_code_address(&program);
     let mut refused = Refusals::default();
     let mode = hwreg::scan(&program).unwrap_or_else(|e| {

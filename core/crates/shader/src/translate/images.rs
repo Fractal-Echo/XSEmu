@@ -4,19 +4,23 @@
 //! lane), plus `uav_offset` for the write view. A T# traced anywhere else is refused by name: an image has no
 //! memory-addressed form.
 //!
-//! `image_load` and `image_load_mip` read the read view and `image_store` writes the write view, of 1D, 2D, 3D and 1D
-//! and 2D array images; the T#'s DST_SEL is the read view's mapping. A load from an image the program also stores to
-//! reads the write view instead (a typed UAV load, so the program needs the host's additional typed UAV load formats),
-//! its channels picked by DST_SEL in the shader, since a write view has no mapping; where a load's descriptor can't be
-//! told apart from a store's as the program is translated, it is as the program runs ([`bind`]). `image_sample_lz` and
-//! `image_sample_l` sample the read view ([`sample`]) with an S# from a table or sampler heap through the sampler remap,
-//! or a static sampler: one the code builds from constants, placed by the caller. An integer format has no filtering
-//! on the host, so a sample of one reads the texel under its coordinates, clamped (`Translated::samples` counts them). A view's component type has to match
-//! its format's, which is only known when the shader runs, so each access branches on the T#'s number format (in the
-//! SGPRs the load filled): UINT and SINT formats go through an integer view, every other format through a float one. A
-//! load gives the channels `dmask` picks, in order, to `v[vdata]` on. Refused by name: `image_load_mip` from an image
-//! the program also stores to or may (a write view is one mip), a load beside a store through a T# at an SGPR offset,
-//! cube and multisampled images, TFE and LWE, D16 and A16, and stores of fewer than four channels.
+//! `image_load` and `image_load_mip` read the read view and `image_store` and the 32-bit image atomics write the write
+//! view, of 1D, 2D, 3D and 1D and 2D array images; the T#'s DST_SEL is the read view's mapping. A load from an image
+//! the program also writes reads the write view instead (a typed UAV load, so the program needs the host's additional
+//! typed UAV load formats), its channels picked by DST_SEL in the shader, since a write view has no mapping; where a
+//! load's descriptor can't be told apart from a store's as the program is translated, it is as the program runs
+//! ([`bind`]). `image_sample_lz` and `image_sample_l` sample the read view with an S# from a table or sampler heap
+//! through the sampler remap, or a static sampler: one the code builds from constants, placed by the caller. An
+//! integer format has no filtering on the host, and a write view no sampling, so a sample of either reads the texel
+//! under its coordinates, clamped (`Translated::samples` counts samples). A view's component type has to match its
+//! format's, which is only known when the shader runs, so each access branches on the T#'s number format (in the SGPRs
+//! the load filled): UINT and SINT formats go through an integer view, every other format through a float one (an
+//! atomic through a uint one). A load gives the channels `dmask` picks, in order, to `v[vdata]` on, and a store writes
+//! the ones it picks, the rest 0; with D16 16 bits each, two to a VGPR, and with A16 the address likewise. Refused by
+//! name: `image_load_mip` from an image the program also stores to or may (a write view is one mip), a sample from an
+//! image the program also stores to, a load beside a store through a T# at an SGPR offset, cube and multisampled
+//! images, TFE and LWE, 64-bit and D16 atomics, and the atomics DXIL has no operation for (`inc`, `dec` and the float
+//! ones).
 
 use std::collections::HashMap;
 
@@ -72,7 +76,38 @@ const U32: u32 = 5;
 
 /// The operations this module takes.
 fn taken(op: Op) -> bool {
-    matches!(op.name(), "image_load" | "image_load_mip" | "image_store" | "image_sample_lz" | "image_sample_l")
+    matches!(op.name(), "image_load" | "image_load_mip" | "image_store" | "image_sample_lz" | "image_sample_l") || atomic(op).is_some()
+}
+
+/// What a 32-bit image atomic does: DXIL's `AtomicBinOp` code, and whether its operand is negated first (`sub` as an
+/// add), or a compare-swap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Atomic {
+    Bin(i64, bool),
+    CmpSwap,
+}
+
+fn atomic(op: Op) -> Option<Atomic> {
+    let bin = |code, negate| Some(Atomic::Bin(code, negate));
+    match op.name().strip_prefix("image_atomic_")? {
+        "add" => bin(0, false),
+        "sub" => bin(0, true),
+        "and" => bin(1, false),
+        "or" => bin(2, false),
+        "xor" => bin(3, false),
+        "smin" => bin(4, false),
+        "smax" => bin(5, false),
+        "umin" => bin(6, false),
+        "umax" => bin(7, false),
+        "swap" => bin(8, false),
+        "cmpswap" => Some(Atomic::CmpSwap),
+        _ => None,
+    }
+}
+
+/// Whether an image instruction writes its image: a store or an atomic.
+pub(super) fn writes(op: Op) -> bool {
+    op == Op::ImageStore || atomic(op).is_some()
 }
 
 fn is_sample(op: Op) -> bool {
@@ -111,14 +146,14 @@ pub(super) fn bind(program: &Program, native: &NativeProgram, statics: &mut Plac
                 return Err(Refusal::Form(inst.op, "a T# between heap slots"));
             }
             let load = soffset.map(|_| (load.0 as usize, load.1));
-            let view = if inst.op == Op::ImageStore { View::Write } else { View::Read };
+            let view = if writes(inst.op) { View::Write } else { View::Read };
             let sampler = if is_sample(inst.op) { Some(sampler_of(program, native, (b, i), inst.op, m.ssamp, statics)?) } else { None };
             found.push(((b, i), inst.op, Bound { k, offset, load, view, sampler }));
         }
     }
-    let stores: Vec<Bound> = found.iter().filter(|(_, op, _)| *op == Op::ImageStore).map(|(_, _, b)| b.clone()).collect();
+    let stores: Vec<Bound> = found.iter().filter(|(_, op, _)| writes(*op)).map(|(_, _, b)| b.clone()).collect();
     for (_, op, at) in &mut found {
-        if *op == Op::ImageStore {
+        if writes(*op) {
             continue;
         }
         let constant = |s: &Bound| s.k == at.k && s.load.is_none() && at.load.is_none();
@@ -211,6 +246,12 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     };
     let channels = m.dmask.count_ones();
     let data_regs = if m.d16 { channels.div_ceil(2) } else { channels };
+    if let Some(a) = atomic(op) {
+        let dmask = if a == Atomic::CmpSwap { 0x3 } else { 0x1 };
+        if m.dmask != dmask || m.d16 {
+            return Err(Refusal::Form(op, "a 64-bit or D16 atomic"));
+        }
+    }
     if regs.len() < n || regs.iter().any(|&r| r > 255) || u32::from(m.vdata) + data_regs > 256 {
         return Err(Refusal::Form(op, "VGPRs past v255"));
     }
@@ -221,6 +262,11 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     let address = components(cx, &regs, comps, m.a16, sampling);
     let undef = cx.b.module.undef(cx.t.i32);
     let class = number_class(cx, m.srsrc);
+    if let Some(a) = atomic(op) {
+        let write = cx.write_view(read);
+        let at: Vec<Value> = (0..3).map(|c| if c < coords { address[c] } else { undef }).collect();
+        return image_atomic(cx, m, a, kind, write, class, &at);
+    }
     let (class, views, write) = views(cx, &bound, slot, read, class);
     let word3 = (!store && views.contains(&true)).then(|| cx.get(Slot::from(m.srsrc) + 3));
     let sampler = bound.sampler.map(|at| sampler_of_bound(cx, at));
@@ -297,6 +343,63 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         for (n, v) in picked.into_iter().enumerate() {
             cx.vdst(m.vdata + n as u8, v);
         }
+    }
+    Ok(())
+}
+
+/// A 32-bit image atomic through the write view at `write`, at `at`, in a lane EXEC enables: `v[vdata]` its operand
+/// (a compare-swap's new value, `v[vdata + 1]` the value it compares with), and with GLC the value before it back to
+/// `v[vdata]`. A SINT format goes through an integer view and every other through a uint one, so an image of a float
+/// format takes integer atomics on its bits.
+#[allow(clippy::too_many_arguments)]
+fn image_atomic(cx: &mut Ctx<'_, '_>, m: &Mimg, a: Atomic, kind: u8, write: Value, class: Value, at: &[Value]) -> Result<()> {
+    let src = cx.get(cx.vgpr(m.vdata));
+    let cmp = (a == Atomic::CmpSwap).then(|| cx.get(cx.vgpr(m.vdata + 1)));
+    let active = cx.active();
+    let entry = cx.b.current();
+    let body = cx.b.new_block();
+    let join = cx.b.new_block();
+    cx.b.cond_br(active, body, join);
+    cx.b.at(body);
+    let two = cx.i32(2);
+    let signed = cx.b.cmp(Pred::IEq, class, two);
+    let blocks = [cx.b.new_block(), cx.b.new_block()];
+    let done = cx.b.new_block();
+    cx.b.cond_br(signed, blocks[1], blocks[0]);
+    let mut olds = Vec::new();
+    for (block, ty) in blocks.into_iter().zip([U32, I32]) {
+        cx.b.at(block);
+        let view = cx.heap_view(write, kind, true, ty | 1 << 8, false);
+        let params = [&[cx.t.handle][..], &[cx.t.i32; 5]].concat();
+        let old = match (a, cmp) {
+            (Atomic::Bin(code, negate), _) => {
+                let value = if negate {
+                    let zero = cx.i32(0);
+                    cx.b.bin(BinOp::Sub, zero, src)
+                } else {
+                    src
+                };
+                let code = cx.i32(code);
+                let args = [&[view, code][..], at, &[value]].concat();
+                cx.op_call("dx.op.atomicBinOp.i32", 78, cx.t.i32, &params, NU, &args)
+            }
+            (Atomic::CmpSwap, cmp) => {
+                let args = [&[view][..], at, &[cmp.expect("a compare-swap reads its compare value"), src]].concat();
+                cx.op_call("dx.op.atomicCompareExchange.i32", 79, cx.t.i32, &params, NU, &args)
+            }
+        };
+        olds.push((old, cx.b.current()));
+        cx.b.br(done);
+    }
+    cx.b.at(done);
+    let old = cx.b.phi(cx.t.i32, olds);
+    let done = cx.b.current();
+    cx.b.br(join);
+    cx.b.at(join);
+    if m.glc {
+        let before = cx.get(cx.vgpr(m.vdata));
+        let v = cx.b.phi(cx.t.i32, vec![(before, entry), (old, done)]);
+        cx.vdst(m.vdata, v);
     }
     Ok(())
 }
