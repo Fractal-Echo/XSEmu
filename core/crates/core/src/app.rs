@@ -151,8 +151,8 @@ fn main_loop(
                     .with_file_name("run-sandbox"),
             };
             if store.get(store.key::<bool>("gpu.capture_shaders").map_err(invalid)?) {
-                let folder = sandbox.join("xsemu-captured-shaders");
-                if let Err(e) = xsemu_gpu::xs::capture::set_folder(Some(folder)) {
+                let folder = std::path::absolute(sandbox.join("xsemu-captured-shaders"));
+                if let Err(e) = folder.and_then(|f| xsemu_gpu::xs::capture::set_folder(Some(f))) {
                     eprintln!("xsemu-core: gpu.capture_shaders: {e}");
                 }
             }
