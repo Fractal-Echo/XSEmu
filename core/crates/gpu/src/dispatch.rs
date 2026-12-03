@@ -854,10 +854,12 @@ impl Textures {
                     for y in 0..f.Footprint.Height {
                         let from = f.Offset as usize + ((z * f.Footprint.Height + y) * f.Footprint.RowPitch) as usize;
                         let a = image.row(y, z + sub as u32);
+                        let end = a + *row_bytes as u64;
                         for (m, range) in memory.iter().zip(ranges.iter_mut()) {
-                            let Some(at) = a.checked_sub(m.address).map(|at| at as usize) else { continue };
-                            if at + row_bytes <= range.len() {
-                                range[at..at + row_bytes].copy_from_slice(&bytes[from..from + row_bytes]);
+                            let (lo, hi) = (a.max(m.address), end.min(m.address + range.len() as u64));
+                            if lo < hi {
+                                let (to, k, n) = ((lo - m.address) as usize, (lo - a) as usize, (hi - lo) as usize);
+                                range[to..to + n].copy_from_slice(&bytes[from + k..from + k + n]);
                             }
                         }
                     }

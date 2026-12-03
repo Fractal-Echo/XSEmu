@@ -179,7 +179,12 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     Ok(())
 }
 
-/// The view a T# in SGPRs from `srsrc` is read through, by its format's number format: 0 float, 1 UINT, 2 SINT.
+/// The image-only formats (past the buffer formats) that read as integers: 142, `X24_G8_UINT`, a depth-stencil
+/// format's stencil plane, the only one the gpu crate makes views of.
+const IMAGE_UINT: [u32; 1] = [142];
+
+/// The view a T# in SGPRs from `srsrc` is read through, by its format's number format: 0 float, 1 UINT, 2 SINT. The
+/// buffer formats (1-77) have theirs; an image-only one is UINT if it's in [`IMAGE_UINT`] and float otherwise.
 fn number_class(cx: &mut Ctx<'_, '_>, srsrc: u8) -> Value {
     let word1 = cx.get(Slot::from(srsrc) + 1);
     let k = cx.i32(20);
@@ -189,6 +194,11 @@ fn number_class(cx: &mut Ctx<'_, '_>, srsrc: u8) -> Value {
     let nf = element(cx, format).nf;
     let (u, s) = (cx.i32(UINT.into()), cx.i32(SINT.into()));
     let (is_u, is_s) = (cx.b.cmp(Pred::IEq, nf, u), cx.b.cmp(Pred::IEq, nf, s));
+    let is_u = IMAGE_UINT.iter().fold(is_u, |acc, &f| {
+        let f = cx.i32(f.into());
+        let is = cx.b.cmp(Pred::IEq, format, f);
+        cx.b.bin(BinOp::Or, acc, is)
+    });
     let (one, two, zero) = (cx.i32(1), cx.i32(2), cx.i32(0));
     let class = cx.b.select(is_s, two, zero);
     cx.b.select(is_u, one, class)
