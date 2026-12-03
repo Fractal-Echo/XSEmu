@@ -32,7 +32,9 @@ use windows::Win32::Graphics::Direct3D::Dxc::{
 };
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1,
     IDXGIFactory4, IDXGIFactory6,
@@ -208,9 +210,9 @@ impl Warp {
     }
 
     /// Draws one triangle over a viewport of `size` pixels with the vertex shader `vertex` (three vertices, no input
-    /// layout) and the pixel shader `pixel`, which writes only the dump and title memory (no render target), with the
-    /// binding contract's root signature as [`Warp::run_with`] has it, and returns what `run_with` does. Pixel shaders
-    /// need shader model 6.7.
+    /// layout) and the pixel shader `pixel` into `targets`, with the binding contract's root signature as
+    /// [`Warp::run_with`] has it, and returns what `run_with` does and the targets' pixels. Pixel shaders need shader
+    /// model 6.7.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_with(
         &self,
@@ -220,7 +222,8 @@ impl Warp {
         memory: &[TitleMemory<'_>],
         out_bytes: usize,
         size: [u32; 2],
-    ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
+        targets: Targets,
+    ) -> Result<Drawn, String> {
         if self.caps.shader_model < 0x67 {
             return Err(format!("{} has shader model {:x}; pixel shaders need 67", self.caps.adapter, self.caps.shader_model));
         }
@@ -229,9 +232,9 @@ impl Warp {
         let validator = self.validator.lock().map_err(|_| "the validator's lock is poisoned")?;
         let (vertex, pixel) = (sign(&validator, vertex)?, sign(&validator, pixel)?);
         drop(validator);
-        let draw = Some(Draw { vertex: &vertex, size });
+        let draw = Some(Draw { vertex: &vertex, size, targets });
         self.dispatch(&pixel, memory, &packed, Dispatch { user_data, out_bytes, groups: [0; 3], repeats: 0, draw })
-            .map(|ran| (ran.dump, ran.ranges))
+            .map(|ran| Drawn { dump: ran.dump, ranges: ran.ranges, targets: ran.targets })
             .map_err(|e| format!("draw: {e}"))
     }
 
@@ -296,7 +299,20 @@ impl Warp {
                 Some(draw) => {
                     let mut blend = D3D12_BLEND_DESC::default();
                     blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+                    let t = draw.targets;
+                    let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
+                    formats[..t.colour as usize].fill(COLOUR_FORMAT);
+                    let depth = D3D12_DEPTH_STENCIL_DESC {
+                        DepthEnable: t.depth.into(),
+                        DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+                        DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+                        ..Default::default()
+                    };
                     device.CreateGraphicsPipelineState(&D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                        NumRenderTargets: t.colour,
+                        RTVFormats: formats,
+                        DSVFormat: if t.depth { DEPTH_FORMAT } else { DXGI_FORMAT_UNKNOWN },
+                        DepthStencilState: depth,
                         pRootSignature: std::mem::transmute_copy(&root),
                         VS: bytecode(draw.vertex),
                         PS: bytecode(shader),
@@ -429,6 +445,10 @@ impl Warp {
                 list.CopyBufferRegion(host, 0, init, 0, title_len);
                 list.ResourceBarrier(&[d3d::transition(host, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
             }
+            let rendered = match &draw {
+                Some(d) => Some(Rendered::new(device, d.size, d.targets)?),
+                None => None,
+            };
             match &draw {
                 None => {
                     list.SetComputeRootSignature(&root);
@@ -447,7 +467,13 @@ impl Warp {
                     list.RSSetViewports(&[viewport]);
                     list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: *w as i32, bottom: *h as i32 }]);
                     list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    if let Some(r) = &rendered {
+                        r.bind(&list);
+                    }
                     list.DrawInstanced(3, 1, 0, 0);
+                    if let Some(r) = &rendered {
+                        r.copy(&list);
+                    }
                 }
             }
             let timestamps = 2 * repeats;
@@ -490,7 +516,7 @@ impl Warp {
             let _ = CloseHandle(event);
             if let Err(e) = waited {
                 std::mem::forget((allocator, list, root, pso, (constants, bindings, top, blocks, remap), (heap, samplers), out, readback));
-                std::mem::forget((title_buffers, fence, queries));
+                std::mem::forget((title_buffers, fence, queries, rendered));
                 return Err(e);
             }
             device.GetDeviceRemovedReason()?;
@@ -516,7 +542,11 @@ impl Warp {
                 }
                 None => Vec::new(),
             };
-            Ok(Ran { dump: words, ranges, ticks })
+            let targets = match &rendered {
+                Some(r) => r.read()?,
+                None => Vec::new(),
+            };
+            Ok(Ran { dump: words, ranges, ticks, targets })
         }
     }
 }
@@ -530,17 +560,179 @@ struct Dispatch<'a> {
     draw: Option<Draw<'a>>,
 }
 
-/// A draw of three vertices with the signed vertex shader `vertex`, over a viewport of `size` pixels.
+/// A draw of three vertices with the signed vertex shader `vertex`, over a viewport of `size` pixels into `targets`.
 struct Draw<'a> {
     vertex: &'a [u8],
     size: [u32; 2],
+    targets: Targets,
 }
 
-/// What a dispatch gives back: the dump, each range of title memory after it, and the repeats' timestamps.
+/// What a dispatch gives back: the dump, each range of title memory after it, the repeats' timestamps, and a draw's
+/// targets.
 struct Ran {
     dump: Vec<u32>,
     ranges: Vec<Vec<u8>>,
     ticks: Vec<u64>,
+    targets: Vec<Vec<u32>>,
+}
+
+/// What a draw renders to besides the dump: `colour` targets of four floats, then a depth target (tested `ALWAYS` and
+/// written) with `depth`, each cleared to its clear value first.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Targets {
+    pub colour: u32,
+    pub depth: bool,
+    pub clear_colour: f32,
+    pub clear_depth: f32,
+}
+
+/// What [`Warp::draw_with`] gives back: the dump, each range of title memory after the draw, and each target's pixels
+/// row by row, as dwords (four a colour pixel, one a depth pixel).
+pub struct Drawn {
+    pub dump: Vec<u32>,
+    pub ranges: Vec<Vec<u8>>,
+    pub targets: Vec<Vec<u32>>,
+}
+
+const COLOUR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32G32B32A32_FLOAT;
+const DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT;
+
+/// A draw's render targets, each with the readback buffer it's copied into and that copy's footprint, and the heaps of
+/// their views.
+struct Rendered {
+    targets: Vec<(ID3D12Resource, ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_STATES)>,
+    rtvs: ID3D12DescriptorHeap,
+    dsv: ID3D12DescriptorHeap,
+    rtv_stride: usize,
+    size: [u32; 2],
+    t: Targets,
+    _charges: [xsemu_telemetry::Charge; 2],
+}
+
+impl Rendered {
+    fn new(device: &ID3D12Device, size: [u32; 2], t: Targets) -> windows::core::Result<Rendered> {
+        let pixels = u64::from(size[0]) * u64::from(size[1]);
+        let colour = (0..t.colour).map(|_| (COLOUR_FORMAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET));
+        let depth = t.depth.then_some((DEPTH_FORMAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE));
+        let mut targets = Vec::new();
+        let mut staged = 0;
+        for (format, flags, state) in colour.chain(depth) {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: size[0].into(),
+                Height: size[1],
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: flags,
+                ..Default::default()
+            };
+            let clear = D3D12_CLEAR_VALUE {
+                Format: format,
+                Anonymous: if format == DEPTH_FORMAT {
+                    D3D12_CLEAR_VALUE_0 { DepthStencil: D3D12_DEPTH_STENCIL_VALUE { Depth: t.clear_depth, Stencil: 0 } }
+                } else {
+                    D3D12_CLEAR_VALUE_0 { Color: [t.clear_colour; 4] }
+                },
+            };
+            let mut texture: Option<ID3D12Resource> = None;
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut bytes = 0u64;
+            // SAFETY: valid descriptions and out pointers.
+            unsafe {
+                let heap = d3d::heap(D3D12_HEAP_TYPE_DEFAULT);
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, Some(&clear), &mut texture)?;
+                device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
+            }
+            let texture = texture.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+            let back = d3d::buffer(device, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST)?;
+            staged += bytes;
+            targets.push((texture, back, footprint, state));
+        }
+        let vram = pixels * (16 * u64::from(t.colour) + 4 * u64::from(t.depth));
+        let _charges = [charge(Owner::GpuBuffers, Domain::Vram, vram), charge(Owner::GpuStaging, Domain::Ram, staged)];
+        let heap = |kind, count| D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: count, ..Default::default() };
+        // SAFETY: valid descriptions; each view is of a live target of its kind, at a handle inside its heap.
+        unsafe {
+            let rtvs: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, t.colour.max(1)))?;
+            let dsv: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1))?;
+            let rtv_stride = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            let r = Rendered { targets, rtvs, dsv, rtv_stride, size, t, _charges };
+            for (k, (texture, ..)) in r.targets.iter().enumerate() {
+                match k < t.colour as usize {
+                    true => device.CreateRenderTargetView(texture, None, r.rtv(k)),
+                    false => device.CreateDepthStencilView(texture, None, r.dsv.GetCPUDescriptorHandleForHeapStart()),
+                }
+            }
+            Ok(r)
+        }
+    }
+
+    fn rtv(&self, k: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        // SAFETY: a live heap.
+        let start = unsafe { self.rtvs.GetCPUDescriptorHandleForHeapStart() };
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + k * self.rtv_stride }
+    }
+
+    /// Clears the targets and binds them.
+    ///
+    /// # Safety
+    /// `list` is open, and the targets outlive its execution.
+    unsafe fn bind(&self, list: &ID3D12GraphicsCommandList) {
+        let colour = self.t.colour as usize;
+        // SAFETY: the views are in live heaps, per the caller's guarantee about `list`.
+        unsafe {
+            let dsv = self.dsv.GetCPUDescriptorHandleForHeapStart();
+            for k in 0..colour {
+                list.ClearRenderTargetView(self.rtv(k), &[self.t.clear_colour; 4], None);
+            }
+            if self.t.depth {
+                list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, self.t.clear_depth, 0, None);
+            }
+            let first = self.rtv(0);
+            let rtvs = (colour > 0).then_some(&first as *const _);
+            list.OMSetRenderTargets(self.t.colour, rtvs, true, self.t.depth.then_some(&dsv as *const _));
+        }
+    }
+
+    /// Copies each target into its readback buffer, after the draw.
+    ///
+    /// # Safety
+    /// As [`Rendered::bind`].
+    unsafe fn copy(&self, list: &ID3D12GraphicsCommandList) {
+        for (texture, back, footprint, state) in &self.targets {
+            // SAFETY: bitwise copies of live interface pointers without AddRef, never dropped, used while `self` lives.
+            unsafe {
+                list.ResourceBarrier(&[d3d::transition(texture, *state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            }
+        }
+    }
+
+    /// Each target's pixels, row by row, once the copies have finished.
+    fn read(&self) -> windows::core::Result<Vec<Vec<u32>>> {
+        let [w, h] = self.size.map(|n| n as usize);
+        let mut out = Vec::new();
+        for (k, (_, back, footprint, _)) in self.targets.iter().enumerate() {
+            let per = if k < self.t.colour as usize { 16 } else { 4 };
+            let pitch = footprint.Footprint.RowPitch as usize;
+            let bytes = read_back(back, pitch * (h - 1) + w * per)?;
+            let rows = (0..h).flat_map(|y| bytes[y * pitch..y * pitch + w * per].as_chunks::<4>().0.iter().map(|d| u32::from_le_bytes(*d)));
+            out.push(rows.collect());
+        }
+        Ok(out)
+    }
 }
 
 /// A root signature over root descriptors alone, serialized at version 1.1 (the heap-indexing flags need it).

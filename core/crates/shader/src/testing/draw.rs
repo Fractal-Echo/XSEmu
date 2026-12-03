@@ -4,6 +4,10 @@
 use crate::dxil::entry::{Element, component, interp, semantic};
 use crate::dxil::{Attr, Entry, Kind, Module, Pred};
 
+/// What a draw's colour targets and depth are cleared to before it: what a pixel that's discarded leaves.
+pub const CLEAR_COLOUR: f32 = -12345.0;
+pub const CLEAR_DEPTH: f32 = 0.75;
+
 /// The triangle's vertices: clip-space positions, each with its own `w` so perspective and linear interpolation differ.
 pub const VERTICES: [[f32; 4]; 3] = [[-1.0, 1.0, 0.5, 1.0], [6.0, 2.0, 1.0, 2.0], [-4.0, -12.0, 2.0, 4.0]];
 
