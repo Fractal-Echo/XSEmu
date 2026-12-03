@@ -1263,6 +1263,130 @@ mod resources {
         assert!(got.iter().all(|&b| b == 0x5a));
     }
 
+    /// A buffer placed on title memory the title hasn't mapped all of is made anyway, and its bytes are the pages mapped
+    /// under it when a command reaches them: copies into the mapped part land, a copy over a page with nothing mapped
+    /// is dropped, and once a page is mapped again elsewhere in the section, the copy lands in the section's new bytes.
+    #[test]
+    fn a_buffer_placed_on_title_memory_not_all_mapped_follows_its_mapping() {
+        use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows::Win32::System::Memory::*;
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        use xsemu_memory::sections::{self, Section};
+
+        let Some(d) = title_device() else { return };
+        const PIECE: usize = 0x10_0000;
+        const TOTAL: usize = 4 * PIECE;
+        // SAFETY: a pagefile section and a placeholder split in four, all ours.
+        let (section, base) = unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT, 0, TOTAL as u32, None).unwrap();
+            let base = VirtualAlloc2(None, None, TOTAL, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None);
+            assert!(!base.is_null());
+            for i in 0..3 {
+                VirtualFree(base.add(i * PIECE), PIECE, VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | MEM_PRESERVE_PLACEHOLDER.0)).unwrap();
+            }
+            (section, base as u64)
+        };
+        let s = Section { id: base, handle: section.0 as isize, size: TOTAL as u64 };
+        let piece = |i: usize| base + (i * PIECE) as u64;
+        let view = |i: usize, offset: usize| {
+            // SAFETY: the section's bytes from `offset` over placeholder piece `i`, ours.
+            let v = unsafe {
+                MapViewOfFile3(
+                    section,
+                    None,
+                    Some(piece(i) as *const c_void),
+                    offset as u64,
+                    PIECE,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE.0,
+                    None,
+                )
+            };
+            assert_eq!(v.Value as u64, piece(i));
+            assert!(sections::insert(piece(i), PIECE as u64, s, offset as u64));
+        };
+        let unview = |i: usize| {
+            sections::remove(piece(i), PIECE as u64);
+            let at = MEMORY_MAPPED_VIEW_ADDRESS { Value: piece(i) as *mut c_void };
+            // SAFETY: our view, put back as a placeholder.
+            unsafe { UnmapViewOfFile2(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER).unwrap() };
+        };
+        view(0, 0);
+        view(1, PIECE);
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreatePlacedResourceX's shape, over the first piece, all mapped.
+        let hr = unsafe { f(d.as_raw(), base, &buffer(PIECE as u64), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
+        if hr == 0x8000_4001_u32 as i32 {
+            skip("this host's D3D12 cannot open a section as a heap");
+        } else {
+            drop(take(hr, out));
+            let mut out = std::ptr::null_mut();
+            // SAFETY: as above, over four pieces, two of them mapped.
+            let hr = unsafe { f(d.as_raw(), base, &buffer(TOTAL as u64), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
+            let placed = take(hr, out);
+            assert_eq!(gpu_address(&placed), base);
+            let up = resources::committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(TOTAL as u64), 0xac3);
+            let fill = |byte: u8| {
+                // SAFETY: a mapped upload buffer.
+                unsafe { std::ptr::write_bytes(map(&up), byte, TOTAL) };
+            };
+            let copy = |at: usize, bytes: usize| {
+                run(&d, DMA, |l| {
+                    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) =
+                        call(l.as_raw(), "CopyBufferRegion");
+                    // SAFETY: CopyBufferRegion's shape.
+                    unsafe { f(l.as_raw(), placed.as_raw(), at as u64, up.as_raw(), 0, bytes as u64) };
+                });
+            };
+            // SAFETY: reads of mapped views.
+            let bytes_at = |address: u64| unsafe { std::slice::from_raw_parts(address as *const u8, PIECE) }.to_vec();
+            fill(0x5a);
+            copy(0, 2 * PIECE);
+            assert!(bytes_at(piece(0)).iter().chain(&bytes_at(piece(1))).all(|&b| b == 0x5a), "the mapped part, across both views");
+            fill(0x11);
+            copy(PIECE, 2 * PIECE);
+            assert!(bytes_at(piece(1)).iter().all(|&b| b == 0x5a), "a copy reaching a page with nothing mapped is dropped");
+
+            view(2, 2 * PIECE);
+            copy(PIECE, 2 * PIECE);
+            assert!(bytes_at(piece(1)).iter().chain(&bytes_at(piece(2))).all(|&b| b == 0x11), "the page mapped since");
+            let directory = super::bindless_of(&d);
+            assert_eq!(u64::from(directory.lookup(piece(1)).offset), PIECE as u64, "shaders reach the page's section bytes");
+
+            unview(1);
+            view(1, 3 * PIECE);
+            view(3, 3 * PIECE);
+            fill(0x77);
+            copy(PIECE, PIECE);
+            assert!(bytes_at(piece(3)).iter().all(|&b| b == 0x77), "the copy lands in the section bytes mapped there now");
+            assert!(bytes_at(piece(2)).iter().all(|&b| b == 0x11), "and nowhere else");
+            assert_eq!(u64::from(directory.lookup(piece(1)).offset), 3 * PIECE as u64, "and shaders reach the bytes mapped there now");
+            drop(placed);
+            crate::xs::entry::tests::assert_no_debug_errors();
+        }
+        for i in 0..4 {
+            if sections::views(piece(i), PIECE as u64).is_some() {
+                unview(i);
+            }
+        }
+        // SAFETY: our section and placeholder pieces, which nothing uses any more.
+        unsafe {
+            CloseHandle(section).unwrap();
+            for i in 0..4 {
+                let _ = VirtualFree(piece(i) as *mut c_void, 0, MEM_RELEASE);
+            }
+        }
+    }
+
     #[test]
     fn a_buffer_placed_across_views_of_one_section_is_that_memory() {
         use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
