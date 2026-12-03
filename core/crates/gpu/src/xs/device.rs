@@ -253,6 +253,7 @@ impl Class for Device {
             ("DeserializeGraphicsPipelineStateX", super::pipeline::deserialize_graphics_x as *const () as usize),
             ("CreateDerivedGraphicsPipelineStateX", super::pipeline::create_derived_graphics_x as *const () as usize),
             ("DeserializeComputePipelineStateX", super::pipeline::deserialize_compute_x as *const () as usize),
+            ("CreateDerivedComputePipelineStateX", super::pipeline::create_derived_compute_x as *const () as usize),
             ("CreateCounterSetX", create_counter_set as *const () as usize),
             ("EnableManualGraphicsTLBInvalidationX", accepted as *const () as usize),
             ("MakeResident", accepted as *const () as usize),

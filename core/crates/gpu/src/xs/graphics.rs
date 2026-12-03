@@ -422,6 +422,30 @@ pub fn stream(stream: &[u8]) -> Result<Graphics, Refused> {
     check(g)
 }
 
+/// The kind of `CreateDerivedGraphicsPipelineStateX` change record that replaces the blend state: the kind, then a
+/// `D3D12_BLEND_DESC`.
+pub const CHANGE_BLEND: u32 = 2;
+
+/// The bytes of a change record of `kind`, the kind included; `None` for a kind the Core doesn't read.
+pub fn change_bytes(kind: u32) -> Option<usize> {
+    (kind == CHANGE_BLEND).then_some(4 + size_of::<Blend>())
+}
+
+/// `g` with one `CreateDerivedGraphicsPipelineStateX` change record applied, checked as [`check`] does; a kind the
+/// Core doesn't read, or a record too short for its kind, refused by name.
+pub fn derive(g: Graphics, record: &[u8]) -> Result<Graphics, Refused> {
+    let Some(kind) = u32_at(record, 0) else {
+        return refuse(E_INVALIDARG, "a change record with no kind");
+    };
+    let mut g = g;
+    match (kind, value::<Blend>(record, 4)) {
+        (CHANGE_BLEND, Some(blend)) => g.blend = blend,
+        (CHANGE_BLEND, None) => return refuse(E_INVALIDARG, format!("a blend change of {} bytes", record.len())),
+        _ => return refuse(E_NOTIMPL, format!("a change record of kind {kind}")),
+    }
+    check(g)
+}
+
 /// `g`, or the reason the host can't build it: a value only the console has, or stages that don't make a pipeline.
 pub fn check(g: Graphics) -> Result<Graphics, Refused> {
     let ds = &g.depth_stencil;
@@ -603,6 +627,27 @@ mod tests {
         put(&mut d, at::DEPTH_FORMAT, &[45, 4, 0]);
         put(&mut d, at::FLAGS, &[0x10_0000]);
         d
+    }
+
+    #[test]
+    fn a_derived_pipeline_takes_its_change_records_blend_state() {
+        let g = Graphics { vs: Bytecode { at: 1, bytes: 4 }, targets: 1, ..Graphics::default() };
+        let head = [2u32, 0, 0, 1, 0, 5, 2, 1, 1, 2, 1, 4, 0xF];
+        let mut record: Vec<u8> = head.iter().flat_map(|w| w.to_le_bytes()).collect();
+        record.resize(change_bytes(CHANGE_BLEND).unwrap(), 0);
+        let derived = derive(g, &record).unwrap();
+        let t = derived.blend.targets[0];
+        assert_eq!(
+            (derived.blend.independent, t.enable, t.src, t.dst, t.op, t.src_alpha, t.dst_alpha, t.op_alpha, t.logic_op, t.write_mask),
+            (0, 1, 5, 2, 1, 1, 2, 1, 4, 0xF),
+            "additive blending: SRC_ALPHA + ONE, the alpha ZERO + ONE"
+        );
+        assert_eq!(Graphics { blend: g.blend, ..derived }, g, "only the blend state changes");
+        let why = |r: &[u8]| derive(g, r).unwrap_err();
+        assert!(why(&record[..100]).why.contains("a blend change of 100 bytes"));
+        assert!(why(&[3, 0, 0, 0]).why.contains("a change record of kind 3"));
+        assert!(why(&[2, 0]).why.contains("no kind"));
+        assert_eq!(change_bytes(3), None);
     }
 
     #[test]

@@ -510,8 +510,9 @@ fn host_graphics_from(device: &ComPtr<Device>, source: &Arc<Source>) -> Result<P
 }
 
 /// `CreateDerivedGraphicsPipelineStateX(base, count, changes, iid, out)`: a pipeline running `base`'s programs with
-/// some of its state replaced. `changes` holds `count` records, each a `u32` kind and the state it replaces; the kind
-/// seen so far is 2, a `D3D12_BLEND_DESC`, one record a call. Other kinds and counts are refused by name.
+/// some of its state replaced. `changes` holds `count` records, each a `u32` kind and the state it replaces
+/// ([`graphics::derive`]); the kind seen so far is a blend state, one record a call. No record copies `base`; more
+/// than one, or other kinds, are refused by name.
 pub unsafe extern "system" fn create_derived_graphics_x(
     p: *mut Com<Device>,
     base: *mut c_void,
@@ -536,8 +537,21 @@ pub unsafe extern "system" fn create_derived_graphics_x(
     })
 }
 
-/// The change record kind that replaces the blend state.
-const DERIVED_BLEND: u32 = 2;
+/// `CreateDerivedComputePipelineStateX`, refused by name with its arguments: its change records' layout is unseen, so
+/// nothing is read or written through its pointers.
+pub extern "system" fn create_derived_compute_x(
+    p: *mut Com<Device>,
+    base: *mut c_void,
+    count: u32,
+    changes: *const u32,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    let why = "a derived compute pipeline, whose change records the Core hasn't seen".to_string();
+    outcome(Err((E_NOTIMPL, why)), "ID3D12Device::CreateDerivedComputePipelineStateX", |why| {
+        format!("p = {p:?}, base = {base:?}, count = {count}, changes = {changes:?}, iid = {iid:?}, out = {out:?}: {why}")
+    })
+}
 
 /// # Safety
 /// `base` is null or a live COM object, `changes` null or `count` records as the title lays them out; `iid` and
@@ -555,18 +569,21 @@ unsafe fn derive_graphics(
     // SAFETY: the caller's contract.
     let base = unsafe { super::com::downcast::<PipelineState>(base) }.ok_or((E_INVALIDARG, "no base pipeline".to_string()))?;
     let source = base.inner.source.as_ref().ok_or((E_INVALIDARG, "a base pipeline that isn't graphics".to_string()))?;
-    if count != 1 || changes.is_null() {
+    if count > 1 {
         return Err((E_NOTIMPL, format!("{count} change records")));
     }
-    // SAFETY: the caller's contract: a record's kind.
-    let kind = unsafe { changes.read_unaligned() };
     let mut g = source.g;
-    match kind {
-        // SAFETY: the caller's contract: the blend state follows its kind.
-        DERIVED_BLEND => g.blend = unsafe { changes.add(1).cast::<graphics::Blend>().read_unaligned() },
-        _ => return Err((E_NOTIMPL, format!("a change record of kind {kind}"))),
+    if count == 1 {
+        if changes.is_null() {
+            return Err((E_INVALIDARG, "no change record".to_string()));
+        }
+        // SAFETY: the caller's contract: a record's kind.
+        let kind = unsafe { changes.read_unaligned() };
+        let bytes = graphics::change_bytes(kind).ok_or_else(|| (E_NOTIMPL, format!("a change record of kind {kind}")))?;
+        // SAFETY: the caller's contract: the record holds its kind's state.
+        let record = unsafe { std::slice::from_raw_parts(changes.cast::<u8>(), bytes) };
+        g = graphics::derive(g, record).map_err(refused)?;
     }
-    let g = graphics::check(g).map_err(refused)?;
     let device = device_of(p)?;
     let source = Arc::new(Source { g, dxil: source.dxil.clone() });
     let host = host_graphics_from(&device, &source)?;
