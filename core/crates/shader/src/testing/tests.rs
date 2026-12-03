@@ -107,6 +107,16 @@ fn the_reference_reads_title_memory_as_the_console_does() {
 }
 
 #[test]
+fn the_reference_reads_constants_after_the_code_through_its_address() {
+    for case in cases().into_iter().filter(|c| c.name.starts_with("getpc")) {
+        let d = dump_of(&case, 0, 3);
+        let data = CODE_ADDRESS + 4 * (case.code.len() as u64 - 2);
+        assert!(data >> 32 > CODE_ADDRESS >> 32, "the constants sit past a 4 GiB boundary");
+        assert_eq!(d, [0x1234_5678, 0x9ABC_DEF0, data as u32, (data >> 32) as u32], "{}", case.name);
+    }
+}
+
+#[test]
 fn the_reference_bounds_buffer_loads_as_the_hardware_does() {
     let case = cases().into_iter().find(|c| c.name == "vector-loads-32").unwrap();
     let a = |j: u32| 0xA000_0000 + j;

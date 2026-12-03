@@ -101,6 +101,14 @@ impl Case {
         })
     }
 
+    /// What `b0` holds: the user data, then [`CODE_ADDRESS`] at `crate::binding::CODE_ADDRESS_DWORD`.
+    pub fn b0(&self) -> Vec<u32> {
+        let mut b0 = self.user_data.clone();
+        b0.resize(crate::binding::CODE_ADDRESS_DWORD as usize, 0);
+        b0.extend([CODE_ADDRESS as u32, (CODE_ADDRESS >> 32) as u32]);
+        b0
+    }
+
     /// The bytes of the dump: one dword per register per thread.
     pub fn out_bytes(&self) -> usize {
         (self.groups * self.threads) as usize * self.dump.len() * 4
@@ -549,6 +557,10 @@ pub fn suite() -> Vec<Case> {
 /// Two ranges of title memory: one across a 64 KiB page boundary above 4 GiB, one across the 4 GiB boundary.
 pub const RANGE_PAGE: u64 = 0x1_0000_FFC0;
 pub const RANGE_4G: u64 = 0xFFFF_FFE0;
+
+/// Where `b0` says every case's code is (`crate::binding::CODE_ADDRESS_DWORD`), just under a 4 GiB boundary so that
+/// addresses past the code carry into the high half.
+pub const CODE_ADDRESS: u64 = 0x2_FFFF_FFE0;
 
 /// Where the generated programs store: each thread its own 16 bytes.
 pub const RANGE_STORE: u64 = 0x2_0000_0000;
@@ -1125,5 +1137,44 @@ pub fn cases() -> Vec<Case> {
         });
     }
     out.extend(memory_cases());
+    out.extend(pc_relative());
     out
+}
+
+/// Constants after the code, read through `s_getpc_b64` as consoles' compilers place them: the code itself is title
+/// memory at [`CODE_ADDRESS`], and the constants sit past the 4 GiB boundary above it.
+fn pc_relative() -> Vec<Case> {
+    use Operand::*;
+    let program = |to_data: u32| {
+        let mut a = Asm::new();
+        a.sop1("s_getpc_b64", Sgpr(4), Null);
+        a.sop2("s_add_u32", Sgpr(4), Sgpr(4), Literal(to_data));
+        a.sop2("s_addc_u32", Sgpr(5), Sgpr(5), Int(0));
+        a.smem("s_load_dwordx2", 6, 4, 0, None);
+        a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
+        a.v("v_mov_b32", 1, &[Sgpr(6)]);
+        a.v("v_mov_b32", 2, &[Sgpr(7)]);
+        a.v("v_mov_b32", 3, &[Sgpr(4)]);
+        a.v("v_mov_b32", 4, &[Sgpr(5)]);
+        a.finish()
+    };
+    let len = program(0).len() as u32;
+    let mut code = program(4 * len - 4);
+    code.extend([0x1234_5678, 0x9ABC_DEF0]);
+    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| Case {
+            name: format!("getpc-{wave:?}"),
+            code: code.clone(),
+            pixel: None,
+            wave,
+            threads: 64,
+            groups: 1,
+            user_data: Vec::new(),
+            dump: (1..5).map(Vgpr).collect(),
+            floats: vec![false; 4],
+            memory: vec![(CODE_ADDRESS, bytes.clone())],
+        })
+        .collect()
 }

@@ -341,6 +341,12 @@ fn sop1(cx: &mut Ctx<'_, '_>, name: &str, sdst: Operand, src0: Operand) -> Resul
         let written = if stem.ends_with("_saveexec_b64") { exec } else { new };
         return cx.dst64(sdst, written);
     }
+    if stem == "getpc_b64" {
+        let base = cx.code_address.expect("the prologue reads the code's address in a program that reads it");
+        let k = cx.i64(4 * i64::from(cx.next));
+        let pc = cx.b.bin(BinOp::Add, base, k);
+        return cx.dst64(sdst, pc);
+    }
     if stem.ends_with("_b64") && !stem.starts_with("bcnt") && !stem.starts_with("ff") && !stem.starts_with("flbit") {
         return sop1_64(cx, stem, sdst, src0);
     }
