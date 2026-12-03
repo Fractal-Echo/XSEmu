@@ -1227,6 +1227,37 @@ mod tests {
         assert_eq!(xmem_free_physical_pages(32, cluster.as_ptr()), 1);
     }
 
+    /// A watched page's aliases are watched too: a write through either address is seen at the
+    /// one armed.
+    #[test]
+    fn a_write_through_an_alias_is_seen_where_it_is_watched() {
+        use xsemu_memory::pages::Source;
+        use xsemu_memory::watch;
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut count = 1usize;
+        let mut page = [0u64; 1];
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, page.as_mut_ptr()), 1);
+        let pool = mappable(0x1_0000, MEM_64K_PAGES, RW | GPU_RW);
+        assert_eq!(xmem_map_physical_pages(pool as *mut c_void, 1, page.as_ptr()) as u64, pool);
+        let dest = mappable(0x1_0000, MEM_64K_PAGES, RW | GPU_RW);
+        watch::arm(dest, 0x1_0000);
+        assert_eq!(remap(&[Remap { at: dest, pages: 1, from: Source::Run(pool) }]), Ok(()));
+        assert_eq!(watch::take_written(dest, 0x1_0000).len(), 16, "new contents");
+        // SAFETY: the pool page is mapped read-write; armed through its alias, the write faults once.
+        unsafe { ((pool + 0x3008) as *mut u64).write_volatile(3) };
+        assert_eq!(watch::take_written(dest, 0x1_0000), [dest + 0x3000], "seen at the watched alias");
+        assert_eq!(read(dest + 0x3008), 3);
+        watch::disarm(dest, 0x1_0000);
+        watch::arm(pool, 0x1_0000);
+        // SAFETY: the alias is mapped read-write.
+        unsafe { ((dest + 0x5000) as *mut u64).write_volatile(5) };
+        assert_eq!(watch::take_written(pool, 0x1_0000), [pool + 0x5000], "and the other way");
+        watch::disarm(pool, 0x1_0000);
+        assert_eq!(virtual_free(dest as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(virtual_free(pool as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(xmem_free_physical_pages(1, page.as_ptr()), 1);
+    }
+
     /// A batch that can't be applied whole changes nothing, and names the first page that failed;
     /// one the host refuses partway gets the pages done before it back.
     #[test]
