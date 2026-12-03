@@ -66,7 +66,7 @@ impl Region {
         parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
         let kind = if watched { MEM_RESERVE | MEM_WRITE_WATCH } else { MEM_RESERVE };
         // SAFETY: a plain reservation in this process, with requirements that outlive the call.
-        let base = unsafe { VirtualAlloc2(None, None, len, kind, PAGE_NOACCESS.0, Some(&mut [parameter])) };
+        let base = unsafe { VirtualAlloc2(None, None, len.next_multiple_of(PAGE), kind, PAGE_NOACCESS.0, Some(&mut [parameter])) };
         if base.is_null() {
             return Err(std::io::Error::last_os_error());
         }
