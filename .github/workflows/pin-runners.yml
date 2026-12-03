@@ -1,26 +1,27 @@
 # Keeps the launcher's pinned runner releases current.
 #
-# A runner installed from a release carries its tag, asset name and SHA-256 in
-# launcher/src/core/Runner.cpp, and that pin is what a fresh install downloads. A fork that publishes
-# daily leaves the pin behind between launcher releases, so a person installing the runner gets an
-# older build than upstream has while the card already offers the newer one.
+# A runner installed from a release carries its tag, asset name and SHA-256 in runners/catalog.json,
+# and that pin is what a fresh install downloads. The launcher reads catalog.json from main at every
+# start, so a merged pin reaches players at their next launcher start, not at the next launcher
+# release. A fork that publishes daily still leaves the pin behind until someone moves it.
 #
 # scripts/pin_runners.py asks each pinned runner's repository (GitHub, or the Gitea or Forgejo its
 # `forge` names, which never gets the token) for its newest release and moves the pin only when that
 # release publishes a digest for the same asset name (or the same name with its version and commit id
 # moved along; on Gitea and Forgejo the release's own checksum file is the digest), a checksum file
-# beside the asset agrees with that digest when there is one, and its tag and asset name are plain strings (both are spliced into C++
-# literals, so a quote or a newline is refused: otherwise an upstream publisher could put code in
-# this repository's next build).
+# beside the asset agrees with that digest when there is one, and its tag and asset name are plain
+# strings (both end up in download URLs and file names, so a slash, a quote or a newline is refused).
 #
 # A pin that also names files inside its asset (fileSha256) moves with them: the script downloads the
 # new asset, checks it against the digest and hashes those files out of it. A forge that refuses one
 # runner (a DMCA block's 451) skips that runner only.
 #
-# After the rewrite the diff must be nothing but those literal lines (releaseTag, assetSha256 and,
-# when they moved, assetName and the fileSha256 hashes). Only then does the job build
-# and test it, open the day's PR and merge it itself. A wider diff is thrown away unbuilt — it means
-# the script changed behaviour, which is a human's decision, not something to compile and push.
+# After the rewrite catalog.json must be the only file changed, and `pin_runners.py --verify-change`
+# must find nothing changed in it but the values of releaseTag, assetSha256, assetName and the
+# fileSha256 hashes, each a plain string. Only then does the job check the catalog against its schema,
+# build and test the launcher (it embeds the catalog as its offline fallback), open the day's PR and
+# merge it itself. A wider change is thrown away unbuilt: it means the script changed behaviour, which
+# is a human's decision, not something to build and push.
 #
 # The token is not in the job's environment: each step that needs it asks for it, so a build never
 # holds a credential. A PR opened with GITHUB_TOKEN gets no workflows of its own, which is why the
@@ -70,8 +71,8 @@ jobs:
           fi
           files=$(git diff --name-only)
           git diff -U0 > pin.diff
-          if [ "$files" != "launcher/src/core/Runner.cpp" ] || ! python3 scripts/pin_runners.py --verify-diff pin.diff; then
-            # anything else in the diff is code this workflow must not build, so it never leaves here
+          if [ "$files" != "runners/catalog.json" ] || ! { git show HEAD:runners/catalog.json > old.json && python3 scripts/pin_runners.py --verify-change old.json runners/catalog.json; }; then
+            # anything else in the change is something this workflow must not build, so it never leaves here
             git checkout -- .
             echo "changed=false" >> "$GITHUB_OUTPUT"
             {
@@ -83,9 +84,9 @@ jobs:
             # the diff dies with the run otherwise: put it where a person will find it, and keep it
             # to one issue so a repeated failure comments instead of filing a new one every night
             {
-              echo "The daily pin run found newer upstream releases, but the rewrite touched more than the"
-              echo "releaseTag, assetSha256, assetName and fileSha256 lines, so it was thrown away unbuilt — code an upstream"
-              echo "repository can influence is never compiled by this job."
+              echo "The daily pin run found newer upstream releases, but the rewrite changed more than the"
+              echo "releaseTag, assetSha256, assetName and fileSha256 values in runners/catalog.json, so it was thrown away"
+              echo "unbuilt: a change an upstream repository can influence beyond those fields never leaves this job."
               echo
               echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
               echo
@@ -93,7 +94,7 @@ jobs:
               cat pin.diff
               echo '```'
               echo
-              echo "A manual bump is a normal pull request against \`launcher/src/core/Runner.cpp\`."
+              echo "A manual bump is a normal pull request against \`runners/catalog.json\`."
             } > pin-problem.md
             existing=$(gh issue list --state open --search '"Pin runner: manual bump needed" in:title' --json number --jq '.[0].number // empty')
             if [ -n "$existing" ]; then
@@ -110,6 +111,12 @@ jobs:
             cat pin.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the rewritten catalog against its schema
+        if: steps.look.outputs.changed == 'true'
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install jsonschema==4.23.0
+          .venv/bin/python scripts/check_runner_catalog.py runners/catalog.json
       - name: Install Qt 6 and build tools
         if: steps.look.outputs.changed == 'true'
         run: |
@@ -143,7 +150,7 @@ jobs:
           # PR from an older run keeps the branch it was reviewed on
           branch="pin/runners-$(date -u +%Y%m%d)-$GITHUB_RUN_ID"
           git checkout -b "$branch"
-          git commit -am "Launcher: pin runners to their latest releases"
+          git commit -am "Runner pins: move runners to their latest releases"
           git push origin "$branch"
           python3 - <<'PY' > pin-pr.md
           import json
@@ -151,15 +158,18 @@ jobs:
           print("Moves the pinned release of each runner whose own repository published a newer one, "
                 "when that release publishes a SHA-256 digest for the same asset (its name, or that name "
                 "with the version and commit id moved along), its own .sha256 file agrees when it has one, "
-                "and its tag is a plain version string. Written by `.github/workflows/pin-runners.yml` from "
+                "and its tag is a plain version string. The change is those values in `runners/catalog.json` "
+                "and nothing else; the launcher reads the catalog from main at start, so players get the new pins "
+                "at their next launcher start. Written by `.github/workflows/pin-runners.yml` from "
                 "`scripts/pin_runners.py`.\n")
           print("| Runner | Repository | Was | Now | Asset | SHA-256 |")
           print("| --- | --- | --- | --- | --- | --- |")
           for m in moves:
               print(f"| `{m['id']}` | {m['repo']} | `{m['from']}` | `{m['to']}` | `{m['asset']}` | `{m['sha256']}` |")
           print("\nSkipped and left for a person: any runner whose newest release has no digest, renames "
-                "its asset another way, publishes a checksum file that disagrees, carries a tag that is not a plain version, or builds from source.\n")
-          print("**Tested**\n\n- The launcher suite on the bumped tree in this run: configure, build with "
+                "its asset another way, publishes a checksum file that disagrees, carries a tag that is not a plain version, or builds from a Git commit.\n")
+          print("**Tested**\n\n- `python3 scripts/check_runner_catalog.py` on the bumped catalog.\n"
+                "- The launcher suite on the bumped tree in this run: configure, build with "
                 "warnings as errors, `ctest`.\n- `python3 -m unittest discover -s scripts -p "
                 "'test_pin_runners.py'`.\n\n**Not tested**\n\n- No game run: a pin says which release a fresh "
                 "install downloads, not how a title behaves with it.\n\n**AI use**\n\n- Written by the "
