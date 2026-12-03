@@ -41,6 +41,7 @@ mod pageables;
 mod queue;
 #[cfg(windows)]
 mod resource;
+pub mod rootsig;
 #[cfg(windows)]
 mod signature;
 pub mod states;

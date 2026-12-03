@@ -126,11 +126,14 @@ pub(crate) extern "system" fn release() -> i32 {
 pub(crate) mod tests {
     use super::*;
 
-    /// The context arrays are one per process: tests that need them share them, made once.
+    /// The context arrays are one per process: tests that need them share them, made once, and
+    /// each test that writes an XMA context has its own, as the tests run at once: 0 and 1 (a frame
+    /// split between two inputs), 2, 4 and 5 (the coprocessor's updates), 3 (the reference voice),
+    /// 6 (a ring filled), 7 (this file), 8 (the end of a voice's input).
     pub(crate) fn arrays() -> ([usize; 6], [u32; 6]) {
         static MADE: Mutex<Option<([usize; 6], [u32; 6])>> = Mutex::new(None);
         *lock(&MADE).get_or_insert_with(|| {
-            let mut request = ShapeContexts { counts: [4, 2, 4, 2, 8, 2], arrays: [std::ptr::null_mut(); 6], apu: [0; 6] };
+            let mut request = ShapeContexts { counts: [4, 2, 4, 2, 12, 2], arrays: [std::ptr::null_mut(); 6], apu: [0; 6] };
             let mut too_many = request;
             too_many.counts[Kind::Xma as usize] = 513;
             assert_eq!(allocate(&mut too_many), E_INVALIDARG);
@@ -149,12 +152,12 @@ pub(crate) mod tests {
             assert!(!ptr.is_null() && apu % 256 == 0, "{kind:?}");
             assert_eq!(heap.apu_of(ptr), apu);
         }
-        assert_eq!(count(Kind::Xma), 8);
+        assert_eq!(count(Kind::Xma), 12);
         let c = context(Kind::Xma, 7).unwrap();
         c.set_field(crate::abi::xma::SIZE_WRITE, 9);
         // SAFETY: context 7 of the XMA array, 64 bytes each.
         let word0 = unsafe { (ptrs[Kind::Xma as usize] as *const u8).add(7 * 64).cast::<u32>().read() };
         assert_eq!(word0 >> 22 & 31, 9);
-        assert!(context(Kind::Xma, 8).is_none());
+        assert!(context(Kind::Xma, 12).is_none());
     }
 }

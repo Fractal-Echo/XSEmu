@@ -13,6 +13,7 @@ pub mod acp;
 pub mod heap;
 pub mod shape;
 pub mod voices;
+pub mod xapu;
 pub mod xma;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -44,9 +45,10 @@ pub struct Export {
     pub address: u64,
 }
 
-/// Everything the Core answers for `acphal`.
+/// Everything the Core answers for `acphal` and `xapu`.
 pub fn exports() -> Vec<Export> {
     let export = |name, address: *const ()| Export { module: "acphal", name, address: address as u64 };
+    let decoder = |name, address: *const ()| Export { module: "xapu", name, address: address as u64 };
     vec![
         export("ApuCreateHeap", heap::create_heap as *const ()),
         export("ApuAlloc", heap::alloc as *const ()),
@@ -58,18 +60,24 @@ pub fn exports() -> Vec<Export> {
         export("AcpHalAllocateShapeContexts", shape::allocate as *const ()),
         export("AcpHalReleaseShapeContexts", shape::release as *const ()),
         export("AcpHalCreate", acp::create as *const ()),
+        decoder("XApuConnect", xapu::connect as *const ()),
+        decoder("XApuDisconnect", xapu::disconnect as *const ()),
+        decoder("XApuEnqueueCommand", xapu::enqueue as *const ()),
+        decoder("XApuDequeueResult", xapu::dequeue as *const ()),
+        decoder("XApuGetResultCount", xapu::result_count as *const ()),
     ]
 }
 
 /// What audio has done, for the overlay and the log; nothing until the title touches it.
 pub fn status() -> Vec<String> {
+    let decoder = xapu::status();
     let Some(heap) = heap::existing() else {
-        return Vec::new();
+        return decoder.into_iter().collect();
     };
     let mb = |b: u32| f64::from(b) / f64::from(1u32 << 20);
     let [(cached, cached_used), (non_cached, non_cached_used)] = heap.usage();
     let s = &acp::STATS;
-    vec![
+    let mut lines = vec![
         format!(
             "Audio: APU heap {:.1} of {:.1} MB cached, {:.2} of {:.2} MB non-cached in use",
             mb(cached_used),
@@ -85,7 +93,9 @@ pub fn status() -> Vec<String> {
             s.dropped.load(Ordering::Relaxed),
             s.errors.load(Ordering::Relaxed)
         ),
-    ]
+    ];
+    lines.extend(decoder);
+    lines
 }
 
 #[cfg(test)]
@@ -108,6 +118,14 @@ mod tests {
         ] {
             assert_eq!(names.iter().filter(|n| **n == import).count(), 1, "{import}");
         }
-        assert!(exports().iter().all(|e| e.module == "acphal" && e.address != 0));
+        assert!(exports().iter().all(|e| e.module == if e.name.starts_with("XApu") { "xapu" } else { "acphal" } && e.address != 0));
+    }
+
+    #[test]
+    fn every_xapu_import_is_exported_once() {
+        let names: Vec<&str> = exports().iter().filter(|e| e.module == "xapu").map(|e| e.name).collect();
+        for import in ["XApuConnect", "XApuDequeueResult", "XApuDisconnect", "XApuEnqueueCommand", "XApuGetResultCount"] {
+            assert_eq!(names.iter().filter(|n| **n == import).count(), 1, "{import}");
+        }
     }
 }

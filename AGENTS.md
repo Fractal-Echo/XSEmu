@@ -73,7 +73,7 @@ each changed value in the title's `core-settings.toml` and passes it back with `
 | [`core/crates/kernel/`](core/crates/kernel/AGENTS.md) | The console OS surface: where each import is answered, starting the images and their TLS, and the Core's own Windows functions. |
 | [`core/crates/shader/`](core/crates/shader/AGENTS.md) | Console shaders to DXIL: containers, the GFX10 instruction set, the IR, DXIL out, the translator and the census. |
 | [`core/crates/input/`](core/crates/input/AGENTS.md) | GameInput: the PC's behind the console's interface, or the Core's own with no devices. |
-| [`core/crates/audio/`](core/crates/audio/AGENTS.md) | Audio (Phase 7): the console's audio hardware in software: the APU heap, SHAPE's contexts, the audio coprocessor and XMA2 decoding. |
+| [`core/crates/audio/`](core/crates/audio/AGENTS.md) | Audio (Phase 7): the console's audio hardware in software: the APU heap, SHAPE's contexts, the audio coprocessor, XMA2 decoding and `xapu` (Opus and rate conversion). |
 | [`core/crates/storage/`](core/crates/storage/AGENTS.md) | The console's DirectStorage (`xcrdapi`): the Core's own, reading title files and memory on its own I/O threads. |
 
 Rules for the Core:

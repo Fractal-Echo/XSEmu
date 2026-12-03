@@ -1678,6 +1678,123 @@ mod device_family {
     }
 }
 
+/// Root signatures written and read back through the `d3d12_xs` exports, checked against the
+/// host's own serializer.
+mod root_signatures {
+    use windows::Win32::Graphics::Direct3D::ID3DBlob;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    use super::*;
+    use crate::xs::abi::{IID_ROOT_SIGNATURE_DESERIALIZER, IID_VERSIONED_ROOT_SIGNATURE_DESERIALIZER};
+    use crate::xs::rootsig::{Body, Param, Range, RootSig, Sampler, V1_0, V1_1, VersionedC};
+    use crate::xs::signature::{create_deserializer, create_versioned_deserializer, serialize, serialize_versioned};
+
+    fn sample() -> RootSig {
+        RootSig {
+            version: V1_1,
+            flags: 0x1,
+            params: vec![
+                Param {
+                    visibility: 0,
+                    body: Body::Table(vec![
+                        Range { kind: 0, count: 4, base: 1, space: 0, flags: 0x4, offset: 0 },
+                        Range { kind: 1, count: 2, base: 0, space: 2, flags: 0, offset: 0xffff_ffff },
+                    ]),
+                },
+                Param { visibility: 5, body: Body::Constants { register: 3, space: 0, count: 16 } },
+                Param { visibility: 0, body: Body::Descriptor { kind: crate::xs::rootsig::CBV, register: 0, space: 1, flags: 0x8 } },
+            ],
+            samplers: vec![Sampler { words: [0x15, 1, 1, 1, 0, 16, 2, 0, 0, 0x7f7f_ffff, 0, 0, 0], flags: 0 }],
+        }
+    }
+
+    fn bytes(blob: &Unknown) -> Vec<u8> {
+        let ptr: unsafe extern "system" fn(*mut c_void) -> *const u8 = call(blob.as_raw(), "GetBufferPointer");
+        let len: unsafe extern "system" fn(*mut c_void) -> usize = call(blob.as_raw(), "GetBufferSize");
+        // SAFETY: the blob's own bytes.
+        unsafe { std::slice::from_raw_parts(ptr(blob.as_raw()), len(blob.as_raw())) }.to_vec()
+    }
+
+    fn ours(sig: &RootSig) -> Vec<u8> {
+        let d = sig.described();
+        let (mut blob, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: a description `d` owns and two out pointers.
+        let hr = unsafe { serialize_versioned(&*d.versioned, &mut blob, &mut error) };
+        assert!(error.is_null());
+        bytes(&take(hr, blob))
+    }
+
+    #[test]
+    fn our_serialization_is_the_hosts() {
+        let sig = sample();
+        let d = sig.described();
+        let mut blob: Option<ID3DBlob> = None;
+        // SAFETY: the description has the host's layout, which the console shares.
+        unsafe { D3D12SerializeVersionedRootSignature((&raw const *d.versioned).cast(), &mut blob, None) }.unwrap();
+        let blob = blob.unwrap();
+        // SAFETY: the host blob's bytes.
+        let host = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+        let host_part = xsemu_shader::container::Dxbc::parse(host).unwrap().part(xsemu_shader::container::FourCC::RTS0).unwrap().to_vec();
+        assert_eq!(RootSig::from_rts0(&host_part), Ok(sig.clone()), "the host's bytes read as what was described");
+        assert_eq!(sig.to_rts0(), host_part, "the same RTS0 bytes");
+        assert_eq!(RootSig::parse(&ours(&sig)), Ok(sig));
+    }
+
+    #[test]
+    fn the_deserializers_describe_what_was_serialized() {
+        let sig = sample();
+        let blob = ours(&sig);
+        let mut out = std::ptr::null_mut();
+        // SAFETY: our blob and the deserializer's IID.
+        let v = take(
+            unsafe {
+                create_versioned_deserializer(blob.as_ptr().cast(), blob.len(), &IID_VERSIONED_ROOT_SIGNATURE_DESERIALIZER, &mut out)
+            },
+            out,
+        );
+        let unconverted: unsafe extern "system" fn(*mut c_void) -> *const VersionedC = call(v.as_raw(), "GetUnconvertedRootSignatureDesc");
+        // SAFETY: the description the deserializer holds.
+        let d = unsafe { *unconverted(v.as_raw()) };
+        assert_eq!(d.version, V1_1);
+        // SAFETY: as above.
+        assert_eq!(unsafe { RootSig::from_desc(d.version, &d.desc) }, Ok(sig.clone()));
+        let at: unsafe extern "system" fn(*mut c_void, u32, *mut *const VersionedC) -> Hresult =
+            call(v.as_raw(), "GetRootSignatureDescAtVersion");
+        let mut v10 = std::ptr::null();
+        // SAFETY: the method's shape.
+        assert_eq!(unsafe { at(v.as_raw(), V1_0, &mut v10) }, S_OK);
+        // SAFETY: as above.
+        let d10 = unsafe { *v10 };
+        // SAFETY: as above.
+        assert_eq!(unsafe { RootSig::from_desc(V1_0, &d10.desc) }, Ok(sig.at_version(V1_0)));
+        // SAFETY: as above, with a version that doesn't exist.
+        assert_eq!(unsafe { at(v.as_raw(), 9, &mut v10) }, E_INVALIDARG);
+
+        // SAFETY: our blob and the plain deserializer's IID.
+        let plain = take(unsafe { create_deserializer(blob.as_ptr().cast(), blob.len(), &IID_ROOT_SIGNATURE_DESERIALIZER, &mut out) }, out);
+        let get: unsafe extern "system" fn(*mut c_void) -> *const crate::xs::rootsig::DescC = call(plain.as_raw(), "GetRootSignature");
+        // SAFETY: the description the deserializer holds.
+        assert_eq!(unsafe { RootSig::from_desc(V1_0, &*get(plain.as_raw())) }, Ok(sig.at_version(V1_0)));
+    }
+
+    #[test]
+    fn a_bad_description_comes_back_with_an_error_blob() {
+        let mut sig = sample();
+        sig.version = V1_0;
+        let d = sig.described();
+        let (mut blob, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: a 1.0 description handed to the 1.0 entry point with a version it refuses.
+        assert_eq!(unsafe { serialize(&d.versioned.desc, V1_1, &mut blob, &mut error) }, E_INVALIDARG);
+        assert!(blob.is_null());
+        // SAFETY: the error blob the call made.
+        let text = bytes(&unsafe { Unknown::from_raw(error) }.unwrap());
+        assert!(String::from_utf8_lossy(&text).contains("version 1.0"), "{text:?}");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: bytes that aren't a root signature.
+        assert_eq!(unsafe { create_deserializer(b"DXBC".as_ptr().cast(), 4, &IID_ROOT_SIGNATURE_DESERIALIZER, &mut out) }, E_INVALIDARG);
+    }
+}
+
 /// The DXGI chain a title walks from its device: device → IDXGIDevice → adapter → output, and
 /// back up through `GetParent`.
 mod dxgi {
