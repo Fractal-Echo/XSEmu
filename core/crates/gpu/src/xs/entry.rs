@@ -208,9 +208,16 @@ pub(crate) mod tests {
     use crate::xs::abi::{IID_DEVICE, IID_DEVICE8, IID_GRAPHICS_COMMAND_LIST};
     use crate::xs::com::{E_NOINTERFACE, Unknown};
 
+    /// Prints SKIPPED with `why`, for a test this host can't run; fails the test instead where
+    /// `XSEMU_REQUIRE_WARP` is set (Windows CI), so a skip there never passes as a run.
+    pub(crate) fn skip(why: &str) {
+        assert!(std::env::var_os("XSEMU_REQUIRE_WARP").is_none(), "XSEMU_REQUIRE_WARP is set, but this host can't run the test: {why}");
+        println!("SKIPPED: {why}");
+    }
+
     /// The console device as a title gets it, through the export: on WARP (`XSEMU_WARP_DLL`'s when
     /// set, as for the dispatch tests), or on the adapter there is when WARP isn't (Wine). `None`,
-    /// after printing SKIPPED, on a machine with neither.
+    /// after [`skip`], on a machine with neither.
     pub(crate) fn title_device() -> Option<Unknown> {
         {
             let mut host = HOST.lock().unwrap_or_else(|e| e.into_inner());
@@ -226,7 +233,7 @@ pub(crate) mod tests {
                 match Gpu::new(true).or_else(|_| Gpu::new(false)) {
                     Ok(gpu) => *host = Some(Host { gpu, raytracing: false }),
                     Err(e) => {
-                        println!("SKIPPED: no D3D12 adapter ({e})");
+                        skip(&format!("no D3D12 adapter ({e})"));
                         return None;
                     }
                 }
