@@ -2062,7 +2062,7 @@ mod device_family {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
-    use super::resources::{DIRECT, DMA, buffer, committed, gpu_address, map, run};
+    use super::resources::{DIRECT, DMA, buffer, committed, gpu_address, map, run, transition};
     use super::*;
     use crate::xs::abi::{IID_COMMAND_SIGNATURE, IID_HEAP, IID_QUERY_HEAP, IID_RESOURCE};
     use crate::xs::com::{DXGI_ERROR_UNSUPPORTED, E_NOTIMPL};
@@ -2545,7 +2545,8 @@ mod device_family {
     }
 
     /// A wait on a word only the GPU sees (a default-heap buffer's) runs after this queue's work
-    /// before it, and never reads the address.
+    /// before it, and never reads the address: the word copied out after the wait holds the value
+    /// written before it.
     #[test]
     fn a_wait_on_a_gpu_only_word_runs_after_the_work_before_it() {
         let Some(d) = title_device() else { return };
@@ -2564,10 +2565,14 @@ mod device_family {
                 w32(l.as_raw(), gpu_address(&word), 5, 0, 0);
                 wait(l.as_raw(), gpu_address(&word), D3D12_COMPARISON_FUNC_EQUAL.0 as u32, 5, 0, 0);
                 copy(l.as_raw(), dst.as_raw(), 0, src.as_raw(), 0, 256);
+                transition(l, &word, 0x400, 0x800);
+                copy(l.as_raw(), dst.as_raw(), 0, word.as_raw(), 0, 4);
             }
         });
         // SAFETY: a mapped readback buffer.
-        assert!(unsafe { std::slice::from_raw_parts(map(&dst), 256) }.iter().all(|&b| b == 0x3c));
+        let out = unsafe { std::slice::from_raw_parts(map(&dst), 256) };
+        assert_eq!(out[..4], 5u32.to_le_bytes());
+        assert!(out[4..].iter().all(|&b| b == 0x3c));
     }
 
     #[test]
