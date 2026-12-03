@@ -44,7 +44,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{GUID, HSTRING, Interface, PCSTR, w};
-use xsemu_shader::binding::{Bindings, MAX_TABLES};
+use xsemu_shader::binding::{Bindings, MAX_TABLES, PLAIN_SAMPLERS};
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Domain, Owner, charge};
 
@@ -431,7 +431,7 @@ impl Warp {
             };
             (
                 device.CreateDescriptorHeap(&desc(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, HEAP_DESCRIPTORS))?,
-                device.CreateDescriptorHeap(&desc(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1))?,
+                device.CreateDescriptorHeap(&desc(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2 * PLAIN_SAMPLERS))?,
             )
         };
         // SAFETY: plain queries.
@@ -484,8 +484,29 @@ impl Warp {
             MaxLOD: f32::MAX,
             ..Default::default()
         };
-        // SAFETY: a valid description; the handle is the sampler heap's first.
-        unsafe { device.CreateSampler(&sampler, samplers.GetCPUDescriptorHandleForHeapStart()) };
+        // SAFETY: plain queries.
+        let (sampler_start, sampler_stride) = unsafe {
+            (samplers.GetCPUDescriptorHandleForHeapStart().ptr, device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER))
+        };
+        if bound.samplers.len() > PLAIN_SAMPLERS as usize {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+        }
+        let mut descs = Vec::new();
+        for words in bound.samplers {
+            let s =
+                crate::xs::translate::sampler(words).ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
+            descs.push((crate::xs::mirror::sampler(&s), crate::xs::mirror::sampler(&crate::xs::translate::without_comparison(s))));
+        }
+        if descs.is_empty() {
+            descs.push((sampler, sampler));
+        }
+        for (i, (desc, plain)) in descs.iter().enumerate() {
+            for (at, desc) in [(i as u32, desc), (i as u32 + PLAIN_SAMPLERS, plain)] {
+                let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: sampler_start + at as usize * sampler_stride as usize };
+                // SAFETY: a valid description; the handle is inside the sampler heap.
+                unsafe { device.CreateSampler(desc, at) };
+            }
+        }
         let textures = Textures::new(device, bound.images, memory, at).map_err(context("the images"))?;
 
         // SAFETY: every object is valid; once the list is submitted, nothing it uses is released before the fence
@@ -633,17 +654,20 @@ struct Dispatch<'a> {
 
 /// What a dispatch's `b1` resolves its descriptor tables to: `tables` as [`Bindings::tables`] has them, indexing
 /// `remap`, the resource remap, whose entries are [`MEMORY_VIEW`], [`NULL_VIEW`] or [`IMAGES`] plus an image's index
-/// in `images`. With no remap, the remap is one entry naming the null pair.
+/// in `images`. With no remap, the remap is one entry naming the null pair. `samplers` are the S#s of the program's
+/// static samplers (`Translated::samplers`), sampler `i` made at `SamplerDescriptorHeap[i]` and its twin without a
+/// depth comparison `PLAIN_SAMPLERS` above it; with none, both places hold a point sampler.
 #[derive(Clone, Copy, Debug)]
 pub struct Bound<'a> {
     pub tables: [u32; MAX_TABLES],
     pub remap: &'a [u32],
     pub images: &'a [Image],
+    pub samplers: &'a [[u32; 4]],
 }
 
 impl Default for Bound<'_> {
     fn default() -> Self {
-        Bound { tables: [UNRESOLVED; MAX_TABLES], remap: &[], images: &[] }
+        Bound { tables: [UNRESOLVED; MAX_TABLES], remap: &[], images: &[], samplers: &[] }
     }
 }
 

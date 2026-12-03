@@ -8,7 +8,10 @@
 //! and 2D array images; the T#'s DST_SEL is the read view's mapping. A load from an image the program also stores to
 //! reads the write view instead (a typed UAV load, so the program needs the host's additional typed UAV load formats),
 //! its channels picked by DST_SEL in the shader, since a write view has no mapping; where a load's descriptor can't be
-//! told apart from a store's as the program is translated, it is as the program runs ([`bind`]). A view's component type has to match
+//! told apart from a store's as the program is translated, it is as the program runs ([`bind`]). `image_sample_lz` and
+//! `image_sample_l` sample the read view ([`sample`]) with an S# from a table or sampler heap through the sampler remap,
+//! or a static sampler: one the code builds from constants, placed by the caller. An integer format has no filtering
+//! on the host, so a sample of one reads the texel under its coordinates, clamped (`Translated::samples` counts them). A view's component type has to match
 //! its format's, which is only known when the shader runs, so each access branches on the T#'s number format (in the
 //! SGPRs the load filled): UINT and SINT formats go through an integer view, every other format through a float one. A
 //! load gives the channels `dmask` picks, in order, to `v[vdata]` on. Refused by name: `image_load_mip` from an image
@@ -17,14 +20,14 @@
 
 use std::collections::HashMap;
 
-use super::descriptors::{Origin, trace};
+use super::descriptors::{Origin, constant, trace};
 use super::formats::{SINT, UINT, element};
-use super::{Ctx, NU, RO, Refusal, Result, Slot, Type, Value};
-use crate::binding::{MAX_TABLES, RESOURCE_STRIDE};
+use super::{Ctx, NU, PlaceSampler, RN, RO, Refusal, Result, Slot, Type, Value};
+use crate::binding::{MAX_TABLES, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE};
 use crate::container::NativeProgram;
 use crate::container::native::RootType;
 use crate::dxil::entry::shape;
-use crate::dxil::{BinOp, Const, Pred};
+use crate::dxil::{BinOp, CastOp, Const, Pred};
 use crate::ir::Program;
 use crate::ir::effects::address_count;
 use crate::isa::{Fields, Mimg, Op};
@@ -37,6 +40,18 @@ pub(super) struct Bound {
     offset: i64,
     load: Option<(usize, usize)>,
     pub view: View,
+    /// A sample's S#.
+    pub sampler: Option<SamplerAt>,
+}
+
+/// Where a sample's S# is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SamplerAt {
+    /// Read from root slot `k`'s table or sampler heap, `offset` bytes in plus the SGPR offset of the load at `load`
+    /// when it has one: `SamplerDescriptorHeap[sampler_remap[tables[k] + slot]]`.
+    Heap { k: u32, offset: i64, load: Option<(usize, usize)> },
+    /// Constant in the code, as a static sampler compiles: the host sampler at this `SamplerDescriptorHeap` index.
+    Static(u32),
 }
 
 /// The view an image instruction goes through.
@@ -57,7 +72,11 @@ const U32: u32 = 5;
 
 /// The operations this module takes.
 fn taken(op: Op) -> bool {
-    matches!(op.name(), "image_load" | "image_load_mip" | "image_store")
+    matches!(op.name(), "image_load" | "image_load_mip" | "image_store" | "image_sample_lz" | "image_sample_l")
+}
+
+fn is_sample(op: Op) -> bool {
+    op.name().starts_with("image_sample")
 }
 
 /// The T# of every image instruction this module takes, by block and index; refuses one that isn't heap-indexed. A
@@ -66,8 +85,10 @@ fn taken(op: Op) -> bool {
 /// root slot, which may reach the same heap, or an SGPR offset) the two are told apart as the program runs, by console
 /// slot: the same slot is the same descriptor. Two descriptors of one image that a dispatch reads and writes are a
 /// hazard D3D12 forbids, so a different slot reads the read view. A store at an SGPR offset can't be compared from a
-/// load, so a load beside one is refused by name, as is a mip load that may read the write view (it is one mip).
-pub(super) fn bind(program: &Program, native: &NativeProgram) -> Result<HashMap<(usize, usize), Bound>> {
+/// load, so a load beside one is refused by name, as is a mip load that may read the write view (it is one mip). A
+/// sample reads the read view, so one from an image the program may store to is refused by name. Its S# is constant
+/// (a static sampler, which `statics` places on the host) or read from a table or a sampler heap.
+pub(super) fn bind(program: &Program, native: &NativeProgram, statics: &mut PlaceSampler<'_>) -> Result<HashMap<(usize, usize), Bound>> {
     let mut found = Vec::new();
     for (b, block) in program.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
@@ -91,7 +112,8 @@ pub(super) fn bind(program: &Program, native: &NativeProgram) -> Result<HashMap<
             }
             let load = soffset.map(|_| (load.0 as usize, load.1));
             let view = if inst.op == Op::ImageStore { View::Write } else { View::Read };
-            found.push(((b, i), inst.op, Bound { k, offset, load, view }));
+            let sampler = if is_sample(inst.op) { Some(sampler_of(program, native, (b, i), inst.op, m.ssamp, statics)?) } else { None };
+            found.push(((b, i), inst.op, Bound { k, offset, load, view, sampler }));
         }
     }
     let stores: Vec<Bound> = found.iter().filter(|(_, op, _)| *op == Op::ImageStore).map(|(_, _, b)| b.clone()).collect();
@@ -117,10 +139,45 @@ pub(super) fn bind(program: &Program, native: &NativeProgram) -> Result<HashMap<
             View::WriteIfStoredAt(_) if *op == Op::ImageLoadMip => {
                 return Err(Refusal::Form(*op, "a mip load from an image a store may reach through another descriptor"));
             }
+            View::Write | View::WriteIfStoredAt(_) if is_sample(*op) => {
+                return Err(Refusal::Form(*op, "a sample from an image the program may store to"));
+            }
             _ => {}
         }
     }
     Ok(found.into_iter().map(|(at, _, b)| (at, b)).collect())
+}
+
+/// Where the S# in SGPRs from `ssamp` is, as instruction `at` (block and index) reads it.
+fn sampler_of(
+    program: &Program,
+    native: &NativeProgram,
+    at: (usize, usize),
+    op: Op,
+    ssamp: u8,
+    statics: &mut PlaceSampler<'_>,
+) -> Result<SamplerAt> {
+    if let Some(words) = constant(program, at.0 as u32, at.1, ssamp, 4) {
+        let words: [u32; 4] = std::array::from_fn(|k| words[k]);
+        if words[0] >> 15 & 1 != 0 {
+            return Err(Refusal::Form(op, "a static sampler with unnormalized coordinates"));
+        }
+        return statics(&words).map(SamplerAt::Static).ok_or(Refusal::Form(op, "a static sampler the host can't make"));
+    }
+    let Origin::Indexed { param, root, load, offset, soffset, .. } = trace(program, native, at.0 as u32, at.1, ssamp, 4) else {
+        return Err(Refusal::Form(op, "an S# neither constant nor read from a table or a sampler heap"));
+    };
+    if root == RootType::ResourceHeap {
+        return Err(Refusal::Form(op, "an S# read from a resource heap"));
+    }
+    let k = u32::from(native.layout[param].slot);
+    if k as usize >= MAX_TABLES {
+        return Err(Refusal::Form(op, "an S# from a root slot past the bindings' tables"));
+    }
+    if soffset.is_none() && (offset < 0 || offset % i64::from(SAMPLER_STRIDE) != 0) {
+        return Err(Refusal::Form(op, "an S# between heap slots"));
+    }
+    Ok(SamplerAt::Heap { k, offset, load: soffset.map(|_| (load.0 as usize, load.1)) })
 }
 
 /// An image instruction, for the console lane being written.
@@ -153,15 +210,12 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         return Err(Refusal::Form(op, "VGPRs past v255"));
     }
     let bound = cx.images.get(&(cx.cur, cx.index)).cloned().ok_or(Refusal::Form(op, "a T# not read from a table or a resource heap"))?;
-    let mut offset = cx.i32(bound.offset);
-    if let Some(load) = bound.load {
-        let s = cx.soffsets[&load];
-        offset = cx.b.bin(BinOp::Add, offset, s);
+    let slot = console_slot(cx, bound.offset, bound.load, RESOURCE_STRIDE);
+    let read = cx.resource_index(bound.k, slot, false);
+    if let Some(at) = bound.sampler {
+        return sample(cx, op, m, kind, coords, &regs, read, at);
     }
     let shift = RESOURCE_STRIDE.trailing_zeros();
-    let k = cx.i32(shift.into());
-    let slot = cx.b.bin(BinOp::LShr, offset, k);
-    let read = cx.resource_index(bound.k, slot, false);
     let write = (bound.view != View::Read).then(|| cx.write_view(read));
     let address: Vec<Value> = regs.iter().map(|&r| cx.get(cx.vgpr(r as u8))).collect();
     let undef = cx.b.module.undef(cx.t.i32);
@@ -243,6 +297,120 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         cx.vdst(m.vdata + n as u8, v);
     }
     Ok(())
+}
+
+/// The console slot `offset` bytes plus the SGPR offset of the load at `load` (when it has one) name, in a table or heap
+/// of `stride`-byte descriptors.
+fn console_slot(cx: &mut Ctx<'_, '_>, offset: i64, load: Option<(usize, usize)>, stride: u32) -> Value {
+    let mut offset = cx.i32(offset);
+    if let Some(load) = load {
+        let s = cx.soffsets[&load];
+        offset = cx.b.bin(BinOp::Add, offset, s);
+    }
+    let k = cx.i32(stride.trailing_zeros().into());
+    cx.b.bin(BinOp::LShr, offset, k)
+}
+
+/// `image_sample_lz` and `image_sample_l`: `SampleLevel` of the read view at `read` (level 0 for `_lz`), with the
+/// twin without a depth comparison of the sampler `at` names ([`PLAIN_SAMPLERS`]), for an image of a float format. An integer format has no filtering on the host, so its texel
+/// is the one under the coordinates, clamped to the image (nearest, at the T#'s base level), through an integer view.
+#[allow(clippy::too_many_arguments)]
+fn sample(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg, kind: u8, coords: usize, regs: &[u32], read: Value, at: SamplerAt) -> Result<()> {
+    if m.unorm {
+        return Err(Refusal::Form(op, "unnormalized coordinates"));
+    }
+    let index = match at {
+        SamplerAt::Static(i) => cx.i32(i.into()),
+        SamplerAt::Heap { k, offset, load } => {
+            let slot = console_slot(cx, offset, load, SAMPLER_STRIDE);
+            cx.sampler_index(k, slot)
+        }
+    };
+    let plain = cx.i32(PLAIN_SAMPLERS.into());
+    let index = cx.b.bin(BinOp::Add, index, plain);
+    let sampler = cx.sampler_view(index);
+    let address: Vec<Value> = regs
+        .iter()
+        .map(|&r| {
+            let v = cx.get(cx.vgpr(r as u8));
+            cx.bitcast(v, cx.t.f32)
+        })
+        .collect();
+    let lod = if op.name() == "image_sample_l" { address[coords] } else { cx.f32(0.0) };
+    let undef_f = cx.b.module.undef(cx.t.f32);
+    let undef = cx.b.module.undef(cx.t.i32);
+    let layer = match m.dim {
+        4 => Some(1),
+        5 => Some(2),
+        _ => None,
+    };
+    let class = number_class(cx, m.srsrc);
+    let join = cx.b.new_block();
+    let blocks = [cx.b.new_block(), cx.b.new_block(), cx.b.new_block()];
+    let cases = vec![1, 2].into_iter().map(|c| (cx.b.module.constant(Const::Int(cx.t.i32, c)), blocks[c as usize])).collect();
+    cx.b.switch(class, blocks[0], cases);
+    let mut results = Vec::new();
+    for (block, ty) in blocks.into_iter().zip([F32, U32, I32]) {
+        cx.b.at(block);
+        let view = cx.heap_view(read, kind, false, ty | 4 << 8, false);
+        let channels: Vec<Value> = if ty == F32 {
+            let ret = res_ret(cx, cx.t.f32, "f32");
+            let c: Vec<Value> = (0..4).map(|i| if i < coords { address[i] } else { undef_f }).collect();
+            let offsets: Vec<Value> = (0..3).map(|i| if i < coords - usize::from(layer.is_some()) { cx.i32(0) } else { undef }).collect();
+            let params = [&[cx.t.handle, cx.t.handle][..], &[cx.t.f32; 4], &[cx.t.i32; 3], &[cx.t.f32]].concat();
+            let args = [&[view, sampler][..], &c, &offsets, &[lod]].concat();
+            let r = cx.op_call("dx.op.sampleLevel.f32", 62, ret, &params, RO, &args);
+            (0..4)
+                .map(|c| {
+                    let v = cx.b.extract_value(r, c);
+                    cx.bitcast(v, cx.t.i32)
+                })
+                .collect()
+        } else {
+            let dims_ty = cx.b.module.ty(Type::Struct(Some("dx.types.Dimensions".into()), vec![cx.t.i32; 4]));
+            let zero = cx.i32(0);
+            let dims = cx.op_call("dx.op.getDimensions", 72, dims_ty, &[cx.t.handle, cx.t.i32], RO, &[view, zero]);
+            let texel: Vec<Value> = (0..3)
+                .map(|i| {
+                    if i >= coords {
+                        return undef;
+                    }
+                    let size = cx.b.extract_value(dims, i as u32);
+                    let at = if Some(i) == layer {
+                        cx.op_call("dx.op.unary.f32", 26, cx.t.f32, &[cx.t.f32], RN, &[address[i]])
+                    } else {
+                        let n = cx.b.cast(CastOp::UIToFP, size, cx.t.f32);
+                        let x = cx.b.bin(BinOp::Mul, address[i], n);
+                        cx.op_call("dx.op.unary.f32", 27, cx.t.f32, &[cx.t.f32], RN, &[x])
+                    };
+                    let at = cx.b.cast(CastOp::FPToSI, at, cx.t.i32);
+                    let one = cx.i32(1);
+                    let last = cx.b.bin(BinOp::Sub, size, one);
+                    let zero = cx.i32(0);
+                    let at = cx.op_call("dx.op.binary.i32", 37, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[at, zero]);
+                    cx.op_call("dx.op.binary.i32", 38, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[at, last])
+                })
+                .collect();
+            let ret = res_ret(cx, cx.t.i32, "i32");
+            let params = [&[cx.t.handle][..], &[cx.t.i32; 7]].concat();
+            let args = [&[view, zero][..], &texel, &[undef; 3]].concat();
+            let r = cx.op_call("dx.op.textureLoad.i32", 66, ret, &params, RO, &args);
+            (0..4).map(|c| cx.b.extract_value(r, c)).collect()
+        };
+        results.push((channels, cx.b.current()));
+        cx.b.br(join);
+    }
+    cx.b.at(join);
+    let picked: Vec<Value> =
+        (0..4).filter(|c| m.dmask & (1 << c) != 0).map(|c| cx.b.phi(cx.t.i32, results.iter().map(|(r, b)| (r[c], *b)).collect())).collect();
+    for (n, v) in picked.into_iter().enumerate() {
+        cx.vdst(m.vdata + n as u8, v);
+    }
+    Ok(())
+}
+
+fn res_ret(cx: &mut Ctx<'_, '_>, value: crate::dxil::TypeId, suffix: &str) -> crate::dxil::TypeId {
+    cx.b.module.ty(Type::Struct(Some(format!("dx.types.ResRet.{suffix}")), vec![value, value, value, value, cx.t.i32]))
 }
 
 /// Channel `c` of a write view's load as the T#'s DST_SEL (in `word3`) picks it from the view's `channels`: 0, 1 (1.0

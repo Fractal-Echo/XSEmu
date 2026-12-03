@@ -927,7 +927,8 @@ impl State {
     /// floats.
     fn image(&mut self, op: Op, m: &Mimg, memory: &mut [(u64, Vec<u8>)]) -> Result<(), String> {
         let name = op.name();
-        if !matches!(name, "image_load" | "image_load_mip" | "image_store") || m.nsa || m.a16 || m.d16 || m.tfe || m.lwe {
+        let sampling = matches!(name, "image_sample_lz" | "image_sample_l");
+        if !(sampling || matches!(name, "image_load" | "image_load_mip" | "image_store")) || m.nsa || m.a16 || m.d16 || m.tfe || m.lwe {
             return err(format!("{name} in this form isn't in the reference"));
         }
         let r = usize::from(m.srsrc);
@@ -951,6 +952,114 @@ impl State {
             _ => return err("a cube or multisampled image"),
         };
         let one = if number.ends_with("int") { 1 } else { 1.0f32.to_bits() };
+        let texel = |memory: &[(u64, Vec<u8>)], x: u32, y: u32, z: u32| -> [u32; 4] {
+            let at = address + u64::from(z) * u64::from(slice) + u64::from(y) * u64::from(row) + u64::from(x) * u64::from(bytes);
+            let mut bits = 0u128;
+            for k in 0..u64::from(bytes) {
+                let b = at + k;
+                bits |= u128::from(dword(memory, b & !3) >> (8 * (b & 3)) & 0xFF) << (8 * k);
+            }
+            let mut channels = [0, 0, 0, one];
+            let mut shift = 0;
+            for (c, &w) in widths.iter().enumerate() {
+                channels[c] = convert((bits >> shift) as u32 & (((1u64 << w) - 1) as u32), w, number);
+                shift += w;
+            }
+            channels
+        };
+        if sampling {
+            let s: Vec<u32> =
+                (0..4).map(|k| self.s.get(usize::from(m.ssamp) + k).copied().ok_or("an S# past the SGPRs")).collect::<Result<_, _>>()?;
+            let clamp = [s[0] & 7, s[0] >> 3 & 7, s[0] >> 6 & 7];
+            let border = match s[3] >> 30 {
+                0 => [0.0; 4],
+                1 => [0.0, 0.0, 0.0, 1.0],
+                2 => [1.0; 4],
+                _ => return err("a border colour from the table"),
+            };
+            let filters = [s[2] >> 20 & 3, s[2] >> 22 & 3];
+            if m.unorm
+                || s[0] >> 12 & 0xF != 0
+                || s[0] >> 29 & 3 != 0
+                || clamp.iter().any(|c| !matches!(c, 0 | 1 | 2 | 6))
+                || filters.iter().any(|&f| f > 1)
+            {
+                return err("an S# or a sample the reference doesn't take");
+            }
+            let (spatial, layer) = match m.dim {
+                0 => (1, None),
+                1 => (2, None),
+                2 => (3, None),
+                4 => (1, Some(1)),
+                _ => (2, Some(2)),
+            };
+            let size = [width, height, depth];
+            let exec = self.exec();
+            for l in (0..self.lanes).filter(|l| exec >> l & 1 != 0) {
+                let f = |k: usize| f32::from_bits(self.v[l][usize::from(m.vaddr[0]) + k]);
+                let lod = if name == "image_sample_l" { f(coords) } else { 0.0 };
+                let linear = filters[usize::from(lod > 0.0)] == 1;
+                let layer_at = layer.map(|k| (f(k).round_ties_even().max(0.0) as u32).min(depth - 1));
+                let mut taps: Vec<(Vec<Option<u32>>, f32)> = vec![(Vec::new(), 1.0)];
+                for d in 0..spatial {
+                    let n = size[d];
+                    let place = |i: i64| -> Option<u32> {
+                        let n = i64::from(n);
+                        match clamp[d] {
+                            0 => Some(i.rem_euclid(n) as u32),
+                            1 => {
+                                let m = i.rem_euclid(2 * n);
+                                Some(if m >= n { 2 * n - 1 - m } else { m } as u32)
+                            }
+                            2 => Some(i.clamp(0, n - 1) as u32),
+                            _ => (0..n).contains(&i).then_some(i as u32),
+                        }
+                    };
+                    let along: Vec<(Option<u32>, f32)> = if number.ends_with("int") {
+                        vec![(Some(((f(d) * n as f32).floor() as i64).clamp(0, i64::from(n) - 1) as u32), 1.0)]
+                    } else if linear {
+                        let x = f(d) * n as f32 - 0.5;
+                        let i = x.floor();
+                        let fr = x - i;
+                        vec![(place(i as i64), 1.0 - fr), (place(i as i64 + 1), fr)]
+                    } else {
+                        vec![(place((f(d) * n as f32).floor() as i64), 1.0)]
+                    };
+                    taps = taps.iter().flat_map(|(at, w)| along.iter().map(move |&(i, v)| ([&at[..], &[i]].concat(), w * v))).collect();
+                }
+                let fetch = |at: &[Option<u32>]| -> Option<[u32; 4]> {
+                    let c = |k: usize| at.get(k).copied().unwrap_or(Some(0));
+                    let (x, y) = (c(0)?, c(1)?);
+                    let z = match layer_at {
+                        Some(z) => z,
+                        None => c(2)?,
+                    };
+                    Some(texel(memory, x, y, z))
+                };
+                let channels: [u32; 4] = if number.ends_with("int") || !linear {
+                    fetch(&taps[0].0).unwrap_or(border.map(f32::to_bits))
+                } else {
+                    let mut sum = [0.0f32; 4];
+                    for (k, (at, w)) in taps.iter().enumerate() {
+                        let v = fetch(at).map_or(border, |t| t.map(f32::from_bits));
+                        for c in 0..4 {
+                            sum[c] = if k == 0 { w * v[c] } else { sum[c] + w * v[c] };
+                        }
+                    }
+                    sum.map(f32::to_bits)
+                };
+                let channels = dst_sel.map(|s| match s {
+                    0 => 0,
+                    1 => one,
+                    s => channels[s as usize - 4],
+                });
+                let picked: Vec<u32> = (0..4).filter(|c| m.dmask >> c & 1 != 0).map(|c| channels[c]).collect();
+                for (k, v) in picked.into_iter().enumerate() {
+                    self.vload(l, m.vdata + k as u8, v);
+                }
+            }
+            return Ok(());
+        }
         let exec = self.exec();
         for l in (0..self.lanes).filter(|l| exec >> l & 1 != 0) {
             let a = |k: usize| self.v[l][usize::from(m.vaddr[0]) + k];
