@@ -4,6 +4,10 @@
 //! queued, tearing allowed when the system supports it. Each frame brackets its GPU work with
 //! three timestamps (start, overlay start, end), resolved into a readback buffer and read when the
 //! slot comes round again, two frames later, so nothing waits on the GPU to measure it.
+//!
+//! With [`Presenter::keep_frames`] on, each frame is also copied as presented (the title's frame
+//! with the overlay drawn over it) into a readback buffer of its slot, and
+//! [`Presenter::last_kept`] reads the newest one the GPU has finished.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -63,8 +67,37 @@ pub struct Presenter {
     started: Option<Instant>,
     pub last_gpu: GpuTimes,
     refresh_hz: Option<f32>,
+    kept: Option<Kept>,
     _charge: Charge,
     _readback_charge: Charge,
+}
+
+/// The readback buffers frames are kept in, one per slot, mapped for their whole life.
+struct Kept {
+    buffers: Vec<ID3D12Resource>,
+    mapped: Vec<*const u8>,
+    pitch: u32,
+    width: u32,
+    height: u32,
+    /// The fence value of the frame each slot's buffer holds.
+    fences: [Option<u64>; SLOTS],
+    _charge: Charge,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        for b in &self.buffers {
+            // SAFETY: each buffer was mapped once when made.
+            unsafe { b.Unmap(0, None) };
+        }
+    }
+}
+
+/// A presented frame's pixels: RGBA, 8 bits a channel, rows top to bottom with no padding.
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 /// The frame being recorded.
@@ -155,6 +188,7 @@ impl Presenter {
             started: None,
             last_gpu: GpuTimes::default(),
             refresh_hz: None,
+            kept: None,
             _charge: charge(Owner::GpuTargets, Domain::Vram, u64::from(desc.Width) * u64::from(desc.Height) * 4 * u64::from(BUFFERS)),
             _readback_charge: charge(Owner::Telemetry, Domain::Ram, readback_bytes.next_multiple_of(BUFFER_PLACEMENT)),
         };
@@ -197,6 +231,10 @@ impl Presenter {
         self.height = height;
         self._charge.resize(u64::from(width) * u64::from(height) * 4 * u64::from(BUFFERS));
         self.make_targets()?;
+        if self.kept.is_some() {
+            self.kept = None;
+            self.keep_frames()?;
+        }
         self.refresh_hz = self.read_refresh();
         Ok(())
     }
@@ -258,7 +296,36 @@ impl Presenter {
         // SAFETY: recording on an open list, then submitting it once.
         unsafe {
             list.EndQuery(&self.queries, D3D12_QUERY_TYPE_TIMESTAMP, query(frame.slot, 2));
-            list.ResourceBarrier(&[d3d::transition(&self.buffers[back], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
+            let buffer = &self.buffers[back];
+            match &self.kept {
+                Some(k) => {
+                    list.ResourceBarrier(&[d3d::transition(buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(buffer),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&k.buffers[frame.slot]),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: FORMAT,
+                                    Width: k.width,
+                                    Height: k.height,
+                                    Depth: 1,
+                                    RowPitch: k.pitch,
+                                },
+                            },
+                        },
+                    };
+                    list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                    list.ResourceBarrier(&[d3d::transition(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT)]);
+                }
+                None => list.ResourceBarrier(&[d3d::transition(buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]),
+            }
             list.ResolveQueryData(
                 &self.queries,
                 D3D12_QUERY_TYPE_TIMESTAMP,
@@ -286,6 +353,9 @@ impl Presenter {
         // SAFETY: a valid queue and fence.
         unsafe { self.gpu.queue.Signal(&self.fence, self.fence_value)? };
         self.slots[frame.slot].fence_value = self.fence_value;
+        if let Some(k) = &mut self.kept {
+            k.fences[frame.slot] = Some(self.fence_value);
+        }
         let now = Instant::now();
         let cpu_ms = self.started.map_or(0.0, |s| now.duration_since(s).as_secs_f32() * 1000.0);
         self.slots[frame.slot].frame = Some(xsemu_telemetry::sampler::frames().present(now, cpu_ms));
@@ -301,6 +371,51 @@ impl Presenter {
     pub fn completed(&self) -> u64 {
         // SAFETY: a valid fence.
         unsafe { self.fence.GetCompletedValue() }
+    }
+
+    /// Keeps every frame from now on as presented, for [`Presenter::last_kept`]: one readback
+    /// buffer per slot the size of the window, and a copy into it at the end of each frame.
+    pub fn keep_frames(&mut self) -> Result<()> {
+        if self.kept.is_some() {
+            return Ok(());
+        }
+        let pitch = (self.width * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        let bytes = u64::from(pitch) * u64::from(self.height);
+        let mut buffers = Vec::new();
+        let mut mapped = Vec::new();
+        for _ in 0..SLOTS {
+            let b = d3d::buffer(&self.gpu.device, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST)?;
+            let mut p = std::ptr::null_mut();
+            // SAFETY: a readback buffer may stay mapped; the CPU reads a slot only once its fence passed.
+            unsafe { b.Map(0, None, Some(&mut p))? };
+            buffers.push(b);
+            mapped.push(p.cast::<u8>().cast_const());
+        }
+        self.kept = Some(Kept {
+            buffers,
+            mapped,
+            pitch,
+            width: self.width,
+            height: self.height,
+            fences: [None; SLOTS],
+            _charge: charge(Owner::Telemetry, Domain::Ram, bytes.next_multiple_of(BUFFER_PLACEMENT) * SLOTS as u64),
+        });
+        Ok(())
+    }
+
+    /// The newest kept frame the GPU has finished, or none before the first one is.
+    pub fn last_kept(&self) -> Option<Picture> {
+        let k = self.kept.as_ref()?;
+        let done = self.completed();
+        let slot = (0..SLOTS).filter(|&s| k.fences[s].is_some_and(|f| f <= done)).max_by_key(|&s| k.fences[s])?;
+        let row = k.width as usize * 4;
+        let mut rgba = Vec::with_capacity(row * k.height as usize);
+        for y in 0..k.height as usize {
+            // SAFETY: the slot's copy finished and nothing writes it until this thread records the
+            // slot's next frame; each row lies inside the buffer.
+            rgba.extend_from_slice(unsafe { std::slice::from_raw_parts(k.mapped[slot].add(y * k.pitch as usize), row) });
+        }
+        Some(Picture { width: k.width, height: k.height, rgba })
     }
 
     /// Waits until the GPU has finished everything submitted.
