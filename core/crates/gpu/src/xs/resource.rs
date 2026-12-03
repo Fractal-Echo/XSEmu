@@ -57,6 +57,8 @@ pub struct Chunk {
     views: Option<Views>,
     held: Mutex<HashMap<u64, u32>>,
     bindless: Arc<Bindless>,
+    /// [`xsemu_memory::releases`] when an allocation's chunk was last found to hold its addresses.
+    confirmed: AtomicU64,
 }
 
 impl Drop for Chunk {
@@ -167,6 +169,7 @@ impl Chunks {
         len: u64,
     ) -> windows::core::Result<(Arc<Chunk>, u64)> {
         let _scope = owner_scope(Owner::TitleGraphics);
+        let releases = xsemu_memory::releases();
         let (source, handle, into) = match xsemu_memory::sections::backing(address, len) {
             Some((s, offset)) => (Source::Section(s.id), s.handle, offset),
             None if let Some(base) = self.allocation_holding(address) => (Source::Allocation(base), 0, address - base),
@@ -191,6 +194,7 @@ impl Chunks {
                 c
             }
         };
+        chunk.confirmed.fetch_max(releases, Ordering::Relaxed);
         if into + len > chunk.size {
             let what = match source {
                 Source::Section(_) => "its section",
@@ -204,13 +208,16 @@ impl Chunks {
         Ok((chunk, into))
     }
 
-    /// The base of the open allocation chunk holding `address`: `VirtualQuery` would walk the page
+    /// The base of the open allocation chunk holding `address`, while the title has released no
+    /// address space since that chunk was last found to hold it: `VirtualQuery` would walk the page
     /// table of the whole region it's in to size it, milliseconds in the title's large allocations.
     pub(super) fn allocation_holding(&self, address: u64) -> Option<u64> {
+        let releases = xsemu_memory::releases();
         let open = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let (&source, chunk) = open.range(Source::Allocation(0)..=Source::Allocation(address)).next_back()?;
         let Source::Allocation(base) = source else { return None };
-        chunk.upgrade().filter(|c| address < base + c.size).map(|_| base)
+        let current = |c: &Arc<Chunk>| address < base + c.size && c.confirmed.load(Ordering::Relaxed) == releases;
+        chunk.upgrade().filter(current).map(|_| base)
     }
 
     fn open_new(device: &ID3D12Device, bindless: &Arc<Bindless>, source: Source, handle: isize) -> windows::core::Result<Chunk> {
@@ -236,6 +243,7 @@ impl Chunks {
                 views: Some(views),
                 held: Mutex::new(HashMap::new()),
                 bindless: bindless.clone(),
+                confirmed: AtomicU64::new(0),
             });
         };
         let raw = whole_chunk(device, &heap, size)
@@ -255,6 +263,7 @@ impl Chunks {
             views: None,
             held: Mutex::new(HashMap::new()),
             bindless: bindless.clone(),
+            confirmed: AtomicU64::new(0),
         })
     }
 }

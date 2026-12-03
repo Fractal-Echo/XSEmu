@@ -2769,7 +2769,8 @@ mod device_family {
     }
 
     /// Title memory an open chunk's allocation holds is found in that chunk, without asking the host
-    /// where the allocation starts; past its end, and once it's closed, there's none.
+    /// where the allocation starts; past its end, after the title releases address space until the
+    /// host is asked again, and once it's closed, there's none.
     #[test]
     fn an_open_allocation_chunk_answers_for_its_addresses() {
         let Some(_d) = title_device() else { return };
@@ -2785,8 +2786,13 @@ mod device_family {
         let (again, at) = dev.chunks.open(&dev.gpu.device, &dev.bindless, region.base() + 0x1_8000, 8).unwrap();
         assert!(std::sync::Arc::ptr_eq(&chunk, &again), "the same chunk");
         assert_eq!(at, 0x1_8000);
-        assert_eq!(dev.chunks.allocation_holding(region.base() + 0x20000), None, "past the allocation");
-        drop((chunk, again));
+        assert_ne!(dev.chunks.allocation_holding(region.base() + 0x20000), Some(region.base()), "past the allocation");
+        xsemu_memory::released();
+        assert_eq!(dev.chunks.allocation_holding(region.base() + 0x100), None, "after a release, until asked again");
+        let (third, _) = dev.chunks.open(&dev.gpu.device, &dev.bindless, region.base() + 0x100, 8).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&chunk, &third), "still the same allocation");
+        assert_eq!(dev.chunks.allocation_holding(region.base() + 0x1_8000), Some(region.base()));
+        drop((chunk, again, third));
         assert_eq!(dev.chunks.allocation_holding(region.base()), None, "a closed chunk");
     }
 
