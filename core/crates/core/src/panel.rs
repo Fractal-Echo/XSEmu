@@ -11,7 +11,7 @@ const LIST: usize = 12;
 
 pub fn sections() -> Vec<Section> {
     let _scope = xsemu_telemetry::alloc::owner_scope(xsemu_telemetry::Owner::Overlay);
-    vec![traps(), gpu_failures(), storage(), audio(), write_tracking(), sources()]
+    vec![traps(), gpu_failures(), storage(), audio(), write_tracking(), page_remaps(), sources()]
 }
 
 fn section(name: &str, summary: String, rows: Vec<Row>) -> Section {
@@ -218,6 +218,17 @@ fn write_tracking() -> Section {
     section("Write tracking", summary, rows)
 }
 
+fn page_remaps() -> Section {
+    let s = &xsemu_memory::pages::STATS;
+    let (batches, failed) = (get(&s.batches), get(&s.failed));
+    let rows = vec![
+        flagged("batches", format!("{batches}, {failed} failed and changed nothing, {}", ms(get(&s.ns))), failed > 0),
+        Row::new("pages", format!("{} mapped as aliases, {} unmapped", get(&s.mapped), get(&s.unmapped))),
+    ];
+    let summary = if batches == 1 { "1 batch".to_owned() } else { format!("{batches} batches") };
+    section("Page remaps", format!("{summary}, {failed} failed"), rows)
+}
+
 fn sources() -> Section {
     use xsemu_kernel::GameRuntime;
     let input = xsemu_input::status().trim_start_matches("GameInput: ");
@@ -257,7 +268,7 @@ mod tests {
         xsemu_gpu::xs::failures::failed(-5, "panel::Site", String::new);
         let all = sections();
         let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["Traps", "GPU failures", "DirectStorage", "Audio", "Write tracking", "Sources"]);
+        assert_eq!(names, ["Traps", "GPU failures", "DirectStorage", "Audio", "Write tracking", "Page remaps", "Sources"]);
         let traps = find(&all, "Traps");
         assert!(traps.rows.iter().any(|r| r.label == "panel-test.dll!Missing" && r.value == "x1" && r.alert), "{traps:?}");
         let gpu = find(&all, "GPU failures");

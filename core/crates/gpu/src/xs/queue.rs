@@ -4,7 +4,7 @@
 //! serialise their own calls and the Core adds no lock on that path beyond the channel.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -27,6 +27,7 @@ use super::device::Device;
 use super::fence::Fence;
 use super::frame::{PlaneParams, ScreenFrame};
 use super::list::{Batch, recorder};
+use super::pages::{self, PAGE, Range, Remap, RemapError, Remapper};
 use super::timing::Timer;
 use super::{failures, labels};
 
@@ -72,6 +73,28 @@ enum Op {
     Marker(u32, Vec<u8>),
     EndEvent,
     Present(ScreenFrame, ComPtr<Device>),
+    Remap(Remapping),
+}
+
+/// A page remap waiting for the queue's work before it.
+struct Remapping {
+    remaps: Vec<Remap>,
+    remapper: Arc<dyn Remapper>,
+    device: ComPtr<Device>,
+    /// `PENDING` until the submit thread takes it (`RUNNING`) or its caller gives up (`CANCELLED`).
+    state: Arc<AtomicU8>,
+    done: Sender<Remapped>,
+}
+
+const PENDING: u8 = 0;
+const RUNNING: u8 = 1;
+const CANCELLED: u8 = 2;
+
+enum Remapped {
+    Done,
+    /// The queue's work before it didn't finish in `labels::LIMIT`; nothing was remapped.
+    Busy,
+    Refused(RemapError),
 }
 
 // SAFETY: host fences are free-threaded; segments are `Send`.
@@ -233,6 +256,28 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, op
                 device.inner.frames.deliver(frame);
             }
         }
+        Op::Remap(r) => {
+            if r.state.load(Ordering::Acquire) == CANCELLED {
+                return;
+            }
+            if !idle.wait(host) {
+                let _ = r.done.send(Remapped::Busy);
+                return;
+            }
+            if r.state.compare_exchange(PENDING, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                return;
+            }
+            let outcome = match r.remapper.remap(&r.remaps) {
+                Ok(()) => {
+                    for m in &r.remaps {
+                        r.device.inner.bindless.resource_changed(m.at, m.pages * PAGE);
+                    }
+                    Remapped::Done
+                }
+                Err(e) => Remapped::Refused(e),
+            };
+            let _ = r.done.send(outcome);
+        }
     }
 }
 
@@ -369,6 +414,9 @@ impl Class for Queue {
             ("GetClockCalibration", clock_calibration as *const () as usize),
             ("KickoffX", kickoff as *const () as usize),
             ("PresentX", present_x as *const () as usize),
+            ("CopyPageMappingsX", copy_page_mappings as *const () as usize),
+            ("ClearPageMappingsX", clear_page_mappings as *const () as usize),
+            ("CopyPageMappingsBatchX", copy_page_mappings_batch as *const () as usize),
             ("GetDesc", get_desc as *const () as usize),
         ]
     }
@@ -462,6 +510,106 @@ unsafe extern "system" fn present_x(p: This, count: u32, planes: *const PlanePar
     super::failures::failed(hr, "ID3D12CommandQueue::PresentX", || {
         format!("p = {:?}, count = {:?}, planes = {:?}, params = {:?}", p, count, planes, _params)
     })
+}
+
+/// Maps pool pages as `batches` say once the queue's work before it is done, as the console's
+/// remap waits for the work that may still use the old pages, and returns when they are mapped.
+fn remap(q: &Queue, site: &'static str, batches: &[(u64, Vec<Range>)], pool: u64, pool_pages: u64) -> Hresult {
+    let _scope = owner_scope(Owner::TitleGraphics);
+    let fail = |hr: Hresult, why: String| failures::failed(hr, site, || why);
+    let remaps = match pages::plan(batches.iter().map(|(at, r)| (*at, &r[..])), pool, pool_pages) {
+        Ok(r) => r,
+        Err(why) => return fail(E_INVALIDARG, format!("pool {pool:#x} of {pool_pages} pages: {why:?}")),
+    };
+    if remaps.is_empty() {
+        return S_OK;
+    }
+    let Some(remapper) = q.device.inner.remapper.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return fail(E_NOTIMPL, format!("page remap not available: {} runs from {:#x}", remaps.len(), remaps[0].at));
+    };
+    let (done, result) = channel();
+    let state = Arc::new(AtomicU8::new(PENDING));
+    q.send(Op::Remap(Remapping { remaps, remapper, device: q.device.clone(), state: state.clone(), done }));
+    let outcome = match result.recv_timeout(labels::LIMIT * 2) {
+        Ok(o) => o,
+        // Not taken yet: it never runs. Taken: it is running and answers soon.
+        Err(_) if state.compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
+            return fail(E_FAIL, format!("the queue didn't reach the remap in {:?}; cancelled", labels::LIMIT * 2));
+        }
+        Err(_) => result.recv().unwrap_or(Remapped::Busy),
+    };
+    match outcome {
+        Remapped::Done => S_OK,
+        Remapped::Busy => fail(E_FAIL, format!("the queue's work before the remap didn't finish in {:?}; nothing remapped", labels::LIMIT)),
+        Remapped::Refused(e) => fail(E_FAIL, format!("the memory model refused the remap: {e:?}")),
+    }
+}
+
+/// The title's `count` ranges at `ranges`.
+///
+/// # Safety
+/// `ranges` is null or points at `count` ranges.
+unsafe fn ranges(ranges: *const Range, count: u32) -> Option<Vec<Range>> {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if ranges.is_null() {
+        return None;
+    }
+    // SAFETY: the caller's.
+    Some((0..count as usize).map(|i| unsafe { ranges.add(i).read_unaligned() }).collect())
+}
+
+/// `CopyPageMappingsX(destination, range count, ranges, pool, pool pages, flags)`: one batch.
+unsafe extern "system" fn copy_page_mappings(
+    p: This,
+    at: u64,
+    count: u32,
+    ranges_at: *const Range,
+    pool: u64,
+    pool_pages: u32,
+    _flags: u32,
+) -> Hresult {
+    const SITE: &str = "ID3D12CommandQueue::CopyPageMappingsX";
+    let _scope = owner_scope(Owner::TitleGraphics);
+    // SAFETY: the title's ranges.
+    let Some(r) = (unsafe { ranges(ranges_at, count) }) else {
+        return failures::failed(E_INVALIDARG, SITE, || format!("{count} ranges at null"));
+    };
+    remap(this(p), SITE, &[(at, r)], pool, pool_pages.into())
+}
+
+/// `ClearPageMappingsX(destination, pages, flags)`: unmaps the pages.
+unsafe extern "system" fn clear_page_mappings(p: This, at: u64, count: u32, _flags: u32) -> Hresult {
+    let _scope = owner_scope(Owner::TitleGraphics);
+    remap(this(p), "ID3D12CommandQueue::ClearPageMappingsX", &[(at, vec![Range { kind: 2, start: 0, count }])], 0, 0)
+}
+
+/// `CopyPageMappingsBatchX(batch count, batches, pool, pool pages, flags)`.
+unsafe extern "system" fn copy_page_mappings_batch(
+    p: This,
+    count: u32,
+    batches: *const pages::Batch,
+    pool: u64,
+    pool_pages: u32,
+    _flags: u32,
+) -> Hresult {
+    const SITE: &str = "ID3D12CommandQueue::CopyPageMappingsBatchX";
+    let _scope = owner_scope(Owner::TitleGraphics);
+    if count != 0 && batches.is_null() {
+        return failures::failed(E_INVALIDARG, SITE, || format!("{count} batches at null"));
+    }
+    let mut all = Vec::with_capacity(count as usize);
+    for i in 0..count as usize {
+        // SAFETY: the title's `count` batches, checked non-null above.
+        let b = unsafe { batches.add(i).read_unaligned() };
+        // SAFETY: the batch's ranges.
+        let Some(r) = (unsafe { ranges(b.ranges, b.count) }) else {
+            return failures::failed(E_INVALIDARG, SITE, || format!("batch {i}: {} ranges at null", b.count));
+        };
+        all.push((b.at, r));
+    }
+    remap(this(p), SITE, &all, pool, pool_pages.into())
 }
 
 unsafe extern "system" fn set_marker(p: This, metadata: u32, data: *const c_void, size: u32) {

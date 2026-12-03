@@ -28,8 +28,10 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessId};
 use xsemu_memory::console::ConsoleProtect;
+use xsemu_memory::pages::{Remap, RemapError};
 use xsemu_memory::tracking::Class;
 use xsemu_memory::watch;
+use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::ledger::LEDGER;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
@@ -696,6 +698,28 @@ fn mappable(at: u64, len: u64) -> Option<(PageSize, u32)> {
     (r.flags.mappable && at + len <= base + r.len).then_some((r.pages, r.protect))
 }
 
+/// `xsemu_memory::pages::remap`, for the GPU's page pools: every destination in reservations the
+/// title made mappable with 64 KiB pages, whose pages get each reservation's protection.
+pub fn remap(batch: &[Remap]) -> Result<(), RemapError> {
+    let _scope = owner_scope(Owner::TitleHeap);
+    let mut protect = Vec::with_capacity(batch.len());
+    for r in batch {
+        if !r.at.is_multiple_of(PAGE) {
+            return Err(RemapError::Misaligned { at: r.at });
+        }
+        let end = r.pages.checked_mul(PAGE).and_then(|len| r.at.checked_add(len));
+        let all = reservations();
+        let held = holding(&all, r.at).map(|base| (base, &all[&base])).filter(|(_, v)| v.flags.mappable && v.pages == PageSize::K64);
+        let Some((base, reservation)) = held else { return Err(RemapError::NotMappable { at: r.at }) };
+        let limit = base + reservation.len;
+        if end.is_none_or(|end| end > limit) {
+            return Err(RemapError::NotMappable { at: limit });
+        }
+        protect.push(mapping(reservation.protect).0);
+    }
+    physical::remap(batch, &protect)
+}
+
 /// The host protection and cache attribute a mapping in a reservation of console protection
 /// `protect` gets.
 fn mapping(protect: u32) -> (u32, u32) {
@@ -792,7 +816,7 @@ mod tests {
     const GPU_RW: u32 = 0x2000;
     const COHERENT: u32 = 0x2_0000;
 
-    /// The tests that count `title.graphics` bytes run one at a time.
+    /// The tests that count `title.graphics` bytes, or page remaps, run one at a time.
     static SERIAL: Mutex<()> = Mutex::new(());
 
     fn graphics_ram() -> i64 {
@@ -1148,6 +1172,105 @@ mod tests {
         assert_eq!(virtual_free(big as *mut c_void, 0, MEM_RELEASE.0), 1);
         assert_eq!(virtual_free(small as *mut c_void, 0, MEM_RELEASE.0), 1);
         assert_eq!(xmem_free_physical_pages(32, pages.as_ptr()), 1);
+    }
+
+    fn read(at: u64) -> u64 {
+        // SAFETY: a page the test mapped readable.
+        unsafe { (at as *const u64).read_volatile() }
+    }
+
+    /// A page pool's pages, mapped again elsewhere in a batch: in order, one page many times, a
+    /// page an earlier remap of the batch put there, and none; each the same copy as its source,
+    /// with its section and offset for the GPU.
+    #[test]
+    fn page_pools_remap_as_aliases_of_one_copy() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        use xsemu_memory::pages::{self, Source};
+        use xsemu_memory::sections;
+        let mut count = 32usize;
+        let mut cluster = [0u64; 32];
+        assert_eq!(xmem_allocate_physical_pages(0x2000_0000, &mut count, cluster.as_mut_ptr()), 1);
+        let pool = mappable(0x20_0000, MEM_2MB_PAGES, RW | GPU_RW);
+        assert_eq!(xmem_map_physical_pages(pool as *mut c_void, 1, cluster.as_ptr()) as u64, pool);
+        for i in 0..4 {
+            // SAFETY: the cluster is mapped read-write at `pool`.
+            unsafe { ((pool + i * PAGE) as *mut u64).write(100 + i) };
+        }
+        let dest = mappable(0x8_0000, MEM_64K_PAGES, RW | GPU_RW);
+        pages::install(remap);
+        let before = pages::STATS.mapped.load(Ordering::Relaxed);
+        let batch = [
+            Remap { at: dest, pages: 2, from: Source::Run(pool + PAGE) },
+            Remap { at: dest + 2 * PAGE, pages: 3, from: Source::Repeat(pool) },
+            Remap { at: dest + 5 * PAGE, pages: 1, from: Source::Run(dest) },
+        ];
+        assert_eq!(pages::remap(&batch), Ok(()));
+        let seen: Vec<u64> = (0..6).map(|i| read(dest + i * PAGE)).collect();
+        assert_eq!(seen, [101, 102, 100, 100, 100, 101]);
+        assert_eq!(pages::STATS.mapped.load(Ordering::Relaxed) - before, 6);
+        // SAFETY: the alias is mapped read-write.
+        unsafe { ((dest + 3 * PAGE + 8) as *mut u64).write(7) };
+        assert_eq!(read(pool + 8), 7, "one copy");
+        let (section, offset) = sections::backing(pool, 0x20_0000).expect("the cluster");
+        let views = sections::views(dest, 6 * PAGE).expect("every page a view");
+        assert!(views.iter().all(|v| v.section.id == section.id));
+        assert_eq!(views[0].offset, offset + PAGE);
+
+        assert_eq!(remap(&[Remap { at: dest + PAGE, pages: 2, from: Source::Run(dest) }]), Ok(()));
+        assert_eq!([read(dest + PAGE), read(dest + 2 * PAGE)], [101, 102], "a run onto itself takes its pages as they were");
+        assert_eq!(remap(&[Remap { at: dest + PAGE, pages: 4, from: Source::Nothing }]), Ok(()));
+        assert_eq!(sections::views(dest + PAGE, 4 * PAGE), None, "unmapped");
+        assert_eq!(query(dest + PAGE).state & MEM_COMMIT.0, 0);
+        assert_eq!(read(dest + 5 * PAGE), 101, "the rest stays");
+        assert_eq!(virtual_free(dest as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(virtual_free(pool as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(xmem_free_physical_pages(32, cluster.as_ptr()), 1);
+    }
+
+    /// A batch that can't be applied whole changes nothing, and names the first page that failed;
+    /// one the host refuses partway gets the pages done before it back.
+    #[test]
+    fn a_batch_that_fails_changes_nothing() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        use xsemu_memory::pages::Source;
+        let mut count = 2usize;
+        let mut two = [0u64; 2];
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, two.as_mut_ptr()), 1);
+        let pool = mappable(0x2_0000, MEM_64K_PAGES, RW | GPU_RW);
+        assert_eq!(xmem_map_physical_pages(pool as *mut c_void, 2, two.as_ptr()) as u64, pool);
+        // SAFETY: both pages are mapped read-write at `pool`.
+        unsafe { (pool as *mut u64).write(1) };
+        // SAFETY: as above.
+        unsafe { ((pool + PAGE) as *mut u64).write(2) };
+        let dest = mappable(0x4_0000, MEM_64K_PAGES, RW | GPU_RW);
+        let first = Remap { at: dest, pages: 1, from: Source::Run(pool + PAGE) };
+        assert_eq!(remap(&[first]), Ok(()));
+        let unmappable = xmem_virtual_alloc(std::ptr::null_mut(), 0x1_0000, MEM_RESERVE.0, XMEM_GRAPHICS, RW) as u64;
+        let cases = [
+            (Remap { at: dest + 1, pages: 1, from: Source::Nothing }, RemapError::Misaligned { at: dest + 1 }),
+            (Remap { at: dest + 2 * PAGE, pages: 3, from: Source::Run(pool) }, RemapError::NotMappable { at: dest + 4 * PAGE }),
+            (Remap { at: unmappable, pages: 1, from: Source::Nothing }, RemapError::NotMappable { at: unmappable }),
+            (Remap { at: dest + PAGE, pages: 1, from: Source::Run(pool + 8) }, RemapError::Misaligned { at: pool + 8 }),
+            (Remap { at: dest + PAGE, pages: 2, from: Source::Run(dest + 2 * PAGE) }, RemapError::SourceUnmapped { va: dest + 2 * PAGE }),
+        ];
+        for (bad, error) in cases {
+            let batch = [Remap { at: dest, pages: 1, from: Source::Run(pool) }, bad];
+            assert_eq!(remap(&batch), Err(error));
+            assert_eq!(read(dest), 2, "the first remap of a failed batch isn't applied");
+        }
+        let mut old = 0u32;
+        assert_eq!(virtual_protect(dest as *const c_void, 0x1000, 0x02, &mut old), 1);
+        let host = mapping(RW | GPU_RW).0;
+        let batch = [Remap { at: dest, pages: 1, from: Source::Run(pool) }, Remap { at: dest + PAGE, pages: 1, from: Source::Run(pool) }];
+        let refused = physical::remap(&batch, &[host, 0xdead]);
+        assert!(matches!(refused, Err(RemapError::Host { at, .. }) if at == dest + PAGE), "{refused:?}");
+        assert_eq!(read(dest), 2, "put back");
+        assert_eq!([query(dest).protect & 0xff, query(dest + 0x1000).protect & 0xff], [0x02, 0x04], "as the title left it");
+        assert_eq!(query(dest + PAGE).state & MEM_COMMIT.0, 0, "left unmapped, as it was");
+        assert_eq!(virtual_free(unmappable as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(virtual_free(dest as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(virtual_free(pool as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(xmem_free_physical_pages(2, two.as_ptr()), 1);
     }
 
     /// As a title sets up its descriptor memory: a placeholder of its own below 4 GiB, split, one

@@ -85,6 +85,10 @@ pub struct Device {
     pub graphics_root: OnceLock<Result<ID3D12RootSignature, Hresult>>,
     /// The copies of pipelines' program code translated programs read (`s_getpc_b64`).
     pub code: super::code::CodeArena,
+    /// The page pools the title registered.
+    pub page_pools: super::pages::Pools,
+    /// The memory model's page remap, once it has one.
+    pub remapper: Mutex<Option<Arc<dyn super::pages::Remapper>>>,
     _null_constant_buffer: Region,
 }
 
@@ -176,6 +180,8 @@ impl Device {
             compute_root: OnceLock::new(),
             graphics_root: OnceLock::new(),
             code: Default::default(),
+            page_pools: Default::default(),
+            remapper: Mutex::new(None),
             _null_constant_buffer: null_cb,
         })
     }
@@ -280,6 +286,9 @@ impl Class for Device {
             ("ScheduleFrameEventX", schedule_frame_event as *const () as usize),
             ("WaitFrameEventX", wait_frame_event as *const () as usize),
             ("GetFrameStatisticsX", frame_statistics as *const () as usize),
+            ("RegisterPagePoolX", register_page_pool as *const () as usize),
+            ("RegisterPagePool2X", register_page_pool2 as *const () as usize),
+            ("UnregisterPagePoolX", unregister_page_pool as *const () as usize),
         ]
     }
 
@@ -718,6 +727,39 @@ unsafe extern "system" fn accepted(_: This) -> u64 {
 
 /// Methods whose work has no host form and whose callers fall back without it: precompiled
 /// console pipelines (titles then create them from shaders) and performance counter sets.
+/// `RegisterPagePoolX(base, pages, handle out)`: a pool of 64 KiB pages the queue's page remaps
+/// take pages from; its handle is its base.
+unsafe extern "system" fn register_page_pool(p: This, base: u64, pages: u32, out: *mut u64) -> Hresult {
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        if out.is_null() {
+            return E_INVALIDARG;
+        }
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let Some(handle) = this(p).page_pools.register(base, pages) else { return E_INVALIDARG };
+        // SAFETY: the title's out pointer, checked above.
+        unsafe { out.write_unaligned(handle) };
+        S_OK
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::RegisterPagePoolX", || {
+        format!("p = {:?}, base = {:#x}, pages = {:?}, out = {:?}", p, base, pages, out)
+    })
+}
+
+/// `RegisterPagePool2X(base, pages, flags, handle out)`: the flags change nothing a host remap does.
+unsafe extern "system" fn register_page_pool2(p: This, base: u64, pages: u32, _flags: u32, out: *mut u64) -> Hresult {
+    // SAFETY: RegisterPagePoolX's arguments, passed on.
+    unsafe { register_page_pool(p, base, pages, out) }
+}
+
+unsafe extern "system" fn unregister_page_pool(p: This, handle: u64) -> Hresult {
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult { if this(p).page_pools.unregister(handle) { S_OK } else { E_INVALIDARG } })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::UnregisterPagePoolX", || format!("p = {:?}, handle = {:#x}", p, handle))
+}
+
 unsafe extern "system" fn not_implemented(_arg0: This) -> Hresult {
     #[allow(clippy::redundant_closure_call)]
     let hr: Hresult = (move || -> Hresult { E_NOTIMPL })();
