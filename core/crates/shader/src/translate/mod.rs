@@ -21,6 +21,7 @@
 //! instruction a program can't take, which is what the census counts.
 
 pub mod coverage;
+pub mod descriptors;
 mod dpp;
 mod formats;
 mod memory;
