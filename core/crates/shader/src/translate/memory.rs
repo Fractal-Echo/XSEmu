@@ -34,6 +34,10 @@
 //! back, and the channels none reaches written as 0; they pack the channels into the element's format (`formats.rs`)
 //! and write its bytes where the element is in range, all or nothing. A dword the element fills is stored whole; one it
 //! covers part of changes only its bytes, with an atomic AND and an atomic OR, as the byte and short stores do.
+//! Known gaps: two lanes storing to the same bytes of such a dword leave the OR of their values, not one of them, and
+//! a reader elsewhere may see those bytes 0 between the two atomics; an element off its components' alignment (which
+//! the ISA leaves undefined) is read and written as its bytes fall, and with the instruction's format a dword it covers
+//! only in part may be left unwritten. Integer stores wrap to the channel's width.
 //!
 //! Vector stores and 32-bit atomics (`buffer_store_dword*`, `global_store_dword*`, `buffer_atomic_*`, `global_atomic_*`
 //! with add, sub, the mins and maxes, and, or, xor, swap and cmpswap) address memory as the loads do and go through the
