@@ -173,6 +173,9 @@ pub enum StageIo {
     Vs {
         inputs: Vec<VsInput>,
         outputs: Vec<VsOutput>,
+        /// `PA_CL_VS_OUT_CNTL`, what the position exports past `pos0` are, where the pipeline gives it (a serialized
+        /// pipeline's registers); none where it isn't known.
+        clip_cntl: Option<u32>,
     },
     Ps {
         inputs: Vec<PsInput>,
@@ -525,7 +528,7 @@ fn record(payload: &[u8], stage: HwStage, start: u64) -> Result<NativeProgram> {
     let data = &payload[(start + RECORD) as usize..];
     let lds_bytes = r32(0x4C);
     let io = match stage {
-        HwStage::Vs => StageIo::Vs { inputs: vs_inputs(data)?, outputs: vs_outputs(data)? },
+        HwStage::Vs => StageIo::Vs { inputs: vs_inputs(data)?, outputs: vs_outputs(data)?, clip_cntl: None },
         HwStage::Ps => ps_io(data, code.len())?,
         HwStage::Cs => StageIo::Cs(ComputeIo {
             rsrc2: stage_u32(data, 0x24)?,
@@ -945,7 +948,7 @@ mod tests {
         let blob = fssm_blob(&[ps, vs]);
         let programs = fssm(&blob).unwrap();
         assert_eq!(programs.iter().map(|p| p.stage).collect::<Vec<_>>(), [HwStage::Vs, HwStage::Ps]);
-        let StageIo::Vs { inputs, outputs } = &programs[0].io else { panic!("vertex io") };
+        let StageIo::Vs { inputs, outputs, .. } = &programs[0].io else { panic!("vertex io") };
         assert_eq!(inputs[0], VsInput { usage: Usage::Generic, row: 0, mask: 0xF, vgpr: 4 });
         assert_eq!(outputs[0], VsOutput { usage: Usage::Generic, row: 1, param: 0, per_primitive: false, fp16: false, pack2: true });
         let ps = &programs[1];

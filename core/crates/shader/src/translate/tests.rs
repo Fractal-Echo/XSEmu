@@ -839,7 +839,7 @@ pub(super) fn vs(code: Vec<u32>, wave: Wave, outputs: &[(u8, u8)], inputs: usize
         lds_bytes: 0,
         layout: vec![user],
         used: Vec::new(),
-        io: StageIo::Vs { inputs, outputs },
+        io: StageIo::Vs { inputs, outputs, clip_cntl: None },
         code,
     }
 }
@@ -889,7 +889,7 @@ fn vertex_programs_translate_to_valid_dxil() {
     assert_eq!(refused(&vs(program(), Wave::W64, &[], 1)), "s_swappc_b64 with vertex inputs with no input layout to fetch them from");
     let mut a = crate::testing::Asm::new();
     a.inst(Op::Exp, Fields::Exp(crate::isa::Exp { enable: 0x1, target: 13, compr: false, done: true, valid_mask: false, src: [0; 4] }));
-    assert_eq!(refused(&vs(a.finish(), Wave::W64, &[], 0)), "exp with a position export past pos0");
+    assert_eq!(refused(&vs(a.finish(), Wave::W64, &[], 0)), "exp with a position export past pos0 with no PA_CL_VS_OUT_CNTL");
     let mut a = crate::testing::Asm::new();
     a.v("v_mov_b32", 1, &[Vgpr(0)]);
     a.inst(Op::Exp, Fields::Exp(crate::isa::Exp { enable: 0x1, target: 32, compr: false, done: false, valid_mask: false, src: [1; 4] }));
@@ -1145,4 +1145,55 @@ fn a_vertex_program_that_calls_its_fetch_translates_to_valid_dxil() {
         inputs[2].vgpr = 253;
     }
     assert_eq!(refused(&high), "s_swappc_b64 with vertex inputs past v255");
+}
+
+/// Position exports past pos0 as `PA_CL_VS_OUT_CNTL` makes them: the clip and cull distances of the first vector after
+/// the misc vector when it's on (whose point size is left out), each distance a clip distance where its clip bit is set
+/// (with its cull bit too, as the console's compiler sets them) and a cull distance where only its cull bit is; the
+/// second vector's after it; packed into two rows, clip distances first; an export the register doesn't enable
+/// dropped. A render target index is refused by name.
+#[test]
+fn position_exports_past_pos0_are_the_clip_and_cull_distances_the_register_names() {
+    use Operand::*;
+    let exp = |a: &mut crate::testing::Asm, target: u8, done: bool| {
+        a.inst(Op::Exp, Fields::Exp(crate::isa::Exp { enable: 0xF, target, compr: false, done, valid_mask: false, src: [8, 9, 10, 11] }));
+    };
+    let mut a = crate::testing::Asm::new();
+    for (k, x) in [0.5f32, -1.0, 2.0, 1.0].into_iter().enumerate() {
+        a.v("v_mov_b32", 8 + k as u8, &[Literal(x.to_bits())]);
+    }
+    exp(&mut a, 12, false);
+    for target in 13..=15 {
+        exp(&mut a, target, target == 15);
+    }
+    let code = a.finish();
+    let outputs = |cntl: u32| {
+        let native = NativeProgram {
+            io: StageIo::Vs { inputs: Vec::new(), outputs: Vec::new(), clip_cntl: Some(cntl) },
+            ..vs(code.clone(), Wave::W64, &[], 0)
+        };
+        let t = translate(&native).map_err(|e| e.to_string())?;
+        check(&format!("vertex-distances-{cntl:x}"), &t);
+        for (name, gs) in [("rect", super::rect_gs(&t.container)?), ("quad", super::quad_gs(&t.container)?)] {
+            if let Some(verdict) = dxv(&format!("vertex-distances-{cntl:x}-{name}"), &gs) {
+                assert_eq!(verdict, Ok(()), "{name}");
+            }
+        }
+        let shader = crate::container::Shader::parse(&t.container).unwrap();
+        Ok::<_, String>(shader.outputs.elements.iter().map(|e| (e.name.clone(), e.semantic_index, e.register, e.mask)).collect::<Vec<_>>())
+    };
+    let position = ("SV_Position".to_string(), 0, 0, 0xF);
+    let named = |n: &str, i, r, m| (n.to_string(), i, r, m);
+    assert_eq!(outputs(0x0140_0101).unwrap(), [position.clone(), named("SV_ClipDistance", 0, 1, 1)]);
+    assert_eq!(
+        outputs(1 << 21 | 1 << 16 | 1 << 22 | 1 << 23 | 0b0101 | 0b1111 << 8 | 1 << 4 | 1 << 12).unwrap(),
+        [
+            position.clone(),
+            named("SV_ClipDistance", 0, 1, 0b0111),
+            named("SV_CullDistance", 0, 1, 0b1000),
+            named("SV_CullDistance", 1, 2, 1)
+        ]
+    );
+    assert_eq!(outputs(0).unwrap(), [position]);
+    assert_eq!(outputs(1 << 22 | 1 << 18).unwrap_err(), "exp with a render target or viewport index from the vertex program");
 }

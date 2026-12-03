@@ -65,7 +65,7 @@ pub(super) struct Pixel {
     position: Option<u32>,
     barycentrics: [Option<u32>; 2],
     /// The input signature's element for each attribute `v_interp` reads, by attribute.
-    attributes: Vec<(u8, u32)>,
+    attributes: Vec<(u8, u32, bool)>,
 }
 
 impl Pixel {
@@ -131,7 +131,7 @@ impl Pixel {
             if input.fp16 || input.pack2 {
                 return Err(Refusal::Form(Op::VInterpP1F32, "a 16-bit attribute"));
             }
-            p.attributes.push((attr, p.inputs.len() as u32));
+            p.attributes.push((attr, p.inputs.len() as u32, input.flat));
             let mut e = element("ATTR", semantic::ARBITRARY, component::F32, interp::CONSTANT, u32::from(input.row) + 1, 4);
             e.indices = vec![input.row.into()];
             e.usage = mask;
@@ -278,10 +278,11 @@ impl Ctx<'_, '_> {
     }
 
     /// `v_interp_p1_f32` (`P0 + i * P10`), `v_interp_p2_f32` (`D + j * P20`) and `v_interp_mov_f32` (`P10`, `P20` or
-    /// `P0`), from the attribute's value at each of the triangle's vertices: `P10 = V1 - V0`, `P20 = V2 - V0`.
+    /// `P0`), from the attribute's value at each of the triangle's vertices: `P10 = V1 - V0`, `P20 = V2 - V0`. A flat
+    /// input (`SPI_PS_INPUT_CNTL.FLAT_SHADE`) is the provoking vertex's at all three, `V0`, so `P10` and `P20` are 0.
     pub(super) fn interp(&mut self, op: Op, vsrc: u8, chan: u8, attr: u8, vdst: u8) -> Result<()> {
         let p = self.pixel.as_ref().ok_or(Refusal::Op(op))?;
-        let id = p.attributes.iter().find(|(a, _)| *a == attr).map(|&(_, id)| id).ok_or(Refusal::Op(op))?;
+        let (id, flat) = p.attributes.iter().find(|(a, ..)| *a == attr).map(|&(_, id, flat)| (id, flat)).ok_or(Refusal::Op(op))?;
         let vertex = |cx: &mut Self, k: i64| {
             let args = [cx.i32(137), cx.i32(id.into()), cx.i32(0), cx.b.module.i8(chan.into()), cx.b.module.i8(k)];
             let params = [cx.t.i32, cx.t.i32, cx.t.i32, cx.t.i8, cx.t.i8];
@@ -289,7 +290,7 @@ impl Ctx<'_, '_> {
             cx.b.call(f, args.to_vec())
         };
         let p0 = vertex(self, 0);
-        let delta = |cx: &mut Self, v: Value| cx.b.bin(BinOp::Sub, v, p0);
+        let delta = |cx: &mut Self, v: Value| if flat { cx.b.module.f32(0.0) } else { cx.b.bin(BinOp::Sub, v, p0) };
         let r = match (op, vsrc) {
             (Op::VInterpMovF32, 2) => p0,
             (Op::VInterpMovF32, 0 | 1) => {

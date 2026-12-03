@@ -236,9 +236,9 @@ fn translate_with(
         StageIo::Ps { inputs, input_addr, exports, .. } => {
             (graphics_layout, Some(pixel::Pixel::new(&program, inputs, *input_addr, exports, !dump.is_empty())?), None, graphics_users)
         }
-        StageIo::Vs { inputs, outputs } if native.stage == HwStage::Vs => {
+        StageIo::Vs { inputs, outputs, clip_cntl } if native.stage == HwStage::Vs => {
             let own = vertex::own_rows(outputs);
-            let v = vertex::Vertex::new(&program, inputs, params.unwrap_or(&own), attributes)?;
+            let v = vertex::Vertex::new(&program, inputs, params.unwrap_or(&own), attributes, *clip_cntl)?;
             (graphics_layout, None, Some(v), graphics_users)
         }
         _ => return Err(Refusal::Stage(native.stage).into()),

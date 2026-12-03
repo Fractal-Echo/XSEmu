@@ -117,6 +117,8 @@ pub struct Pixels {
     /// With a console vertex program, one that loads [`draw::VERTICES`] and the attributes through its fetch from
     /// vertex buffers in the case's memory ([`draw::console_fetch`]).
     pub fetched: bool,
+    /// The attributes shaded flat (`SPI_PS_INPUT_CNTL.FLAT_SHADE`), a bit each.
+    pub flat: u32,
 }
 
 impl Case {
@@ -135,7 +137,7 @@ impl Case {
                         row: k,
                         mask: 0xF,
                         attr: k,
-                        flat: false,
+                        flat: px.flat >> k & 1 != 0,
                         linear: false,
                         fp16: false,
                         pack2: false,
@@ -192,7 +194,7 @@ impl Case {
             lds_bytes: 0,
             layout: Vec::new(),
             used: Vec::new(),
-            io: StageIo::Vs { inputs, outputs },
+            io: StageIo::Vs { inputs, outputs, clip_cntl: None },
             code,
         })
     }
@@ -201,7 +203,7 @@ impl Case {
     /// matched to the signature a compiler gives it (`POSITION0`, then `TEXCOORD<k>`).
     pub fn translate_vertex(&self) -> Option<Result<Translated, String>> {
         let vs = self.vertex()?;
-        let StageIo::Vs { inputs, outputs } = &vs.io else { unreachable!("a vertex program") };
+        let StageIo::Vs { inputs, outputs, .. } = &vs.io else { unreachable!("a vertex program") };
         let element = |name: &str, index: u32, register: u32| crate::container::signature::Element {
             stream: 0,
             name: name.into(),
@@ -2201,7 +2203,8 @@ fn compressed_exports() -> Vec<Case> {
 /// barycentrics and `v_interp_mov` of `P0`, `P10` and `P20`, after an `s_wqm` that isn't compared (which pixels share a
 /// wave is the host's). The barycentrics and the fixed-point position are seeded, and checked against the triangle's.
 /// Drawn with the host's vertex shader, a console vertex program of the other wave size, and console vertex programs
-/// of both sizes that load the vertices and attributes through their fetch from vertex buffers.
+/// of both sizes that load the vertices and attributes through their fetch from vertex buffers, with the second
+/// attribute shaded flat (the provoking vertex's at all three).
 fn interpolation() -> Vec<Case> {
     use Operand::*;
     let attributes = vec![
@@ -2238,6 +2241,7 @@ fn interpolation() -> Vec<Case> {
                     seeded: (0..5).collect(),
                     console_vertex,
                     fetched,
+                    flat: if fetched { 0b10 } else { 0 },
                     ..Default::default()
                 }),
                 name: match (console_vertex, fetched) {

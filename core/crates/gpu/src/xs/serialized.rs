@@ -241,6 +241,8 @@ mod at {
     pub const PS_INPUT_ENA: usize = 0x58;
     pub const PS_IN_CONTROL: usize = 0x5C;
     pub const DB_SHADER_CONTROL: usize = 0x68;
+    /// PA_CL_VS_OUT_CNTL.
+    pub const VS_OUT_CNTL: usize = 0x98;
     /// SPI_SHADER_COL_FORMAT.
     pub const COL_FORMAT: usize = 0x70;
     /// PA_CL_CLIP_CNTL.
@@ -326,7 +328,11 @@ pub fn graphics(
         lds_bytes: 0,
         layout: vs_layout,
         used: vs_used,
-        io: StageIo::Vs { inputs: Vec::new(), outputs: outputs.iter().map(|&(param, _)| vs_output(param)).collect() },
+        io: StageIo::Vs {
+            inputs: Vec::new(),
+            outputs: outputs.iter().map(|&(param, _)| vs_output(param)).collect(),
+            clip_cntl: Some(r(at::VS_OUT_CNTL)),
+        },
         code: vs_code,
     };
     let (ps_rsrc1, ps_rsrc2, control) = (r(at::PS_RSRC1), r(at::PS_RSRC2), r(at::PS_IN_CONTROL));
@@ -820,6 +826,7 @@ pub(crate) mod tests {
             (at::PS_IN_CONTROL, 1),
             (at::DB_SHADER_CONTROL, 0x10),
             (at::COL_FORMAT, 4),
+            (at::VS_OUT_CNTL, 0x0140_0101),
         ] {
             put(&mut r, at, word);
         }
@@ -859,7 +866,7 @@ pub(crate) mod tests {
         assert_eq!((g.vertex.stage, g.vertex.wave, g.vertex.vgprs), (HwStage::Vs, Wave::W64, 8));
         let pixel = g.pixel.as_ref().unwrap();
         assert_eq!((pixel.stage, pixel.wave, pixel.vgprs), (HwStage::Ps, Wave::W64, 12));
-        assert_eq!(g.vertex.io, StageIo::Vs { inputs: Vec::new(), outputs: vec![vs_output(0)] });
+        assert_eq!(g.vertex.io, StageIo::Vs { inputs: Vec::new(), outputs: vec![vs_output(0)], clip_cntl: Some(0x0140_0101) });
         let roots: Vec<_> = g.vertex.layout.iter().map(|p| (p.root, p.user_data, p.sgprs)).collect();
         assert_eq!(roots, vec![(RootType::VertexBuffers, 0, 2), (RootType::BaseVertex, 2, 1)], "the input layout's fetch");
         let StageIo::Ps { inputs, input_addr, db_shader_control, patches, exports } = &pixel.io else { panic!("{:?}", pixel.io) };
