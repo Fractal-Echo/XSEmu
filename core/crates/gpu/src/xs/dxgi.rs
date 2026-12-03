@@ -398,7 +398,8 @@ unsafe extern "system" fn interface_support(_p: *mut Com<DxgiAdapter>, _iid: *co
     })
 }
 
-/// `IDXGIOutput`: the console's display, one 1080p mode at 60 Hz.
+/// `IDXGIOutput`: the console's display, one 1080p mode at 60 Hz, in the PC's slots and the
+/// console's own three (`GetRefreshRate`, `GetAspectRatio`, `GetDisplayModeListX`).
 pub struct DxgiOutput {
     device: ComPtr<Device>,
 }
@@ -413,6 +414,9 @@ impl Class for DxgiOutput {
             ("GetDisplayModeList", mode_list as *const () as usize),
             ("FindClosestMatchingMode", closest_mode as *const () as usize),
             ("WaitForVBlank", wait_vblank as *const () as usize),
+            ("GetRefreshRate", refresh_rate as *const () as usize),
+            ("GetAspectRatio", aspect_ratio as *const () as usize),
+            ("GetDisplayModeListX", mode_list_x as *const () as usize),
         ]
     }
 }
@@ -473,6 +477,64 @@ pub fn mode(format: DXGI_FORMAT) -> DXGI_MODE_DESC {
     }
 }
 
+/// The console's own mode description (`GetDisplayModeListX`): the PC's, then the mode's flags.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ConsoleMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh: DXGI_RATIONAL,
+    pub format: DXGI_FORMAT,
+    pub scanline: DXGI_MODE_SCANLINE_ORDER,
+    pub scaling: DXGI_MODE_SCALING,
+    /// 0x1: variable refresh rate, which the Core's display doesn't have.
+    pub flags: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<ConsoleMode>() == 32);
+
+/// The display's mode in the console's description.
+pub fn console_mode(format: DXGI_FORMAT) -> ConsoleMode {
+    let m = mode(format);
+    ConsoleMode {
+        width: m.Width,
+        height: m.Height,
+        refresh: m.RefreshRate,
+        format: m.Format,
+        scanline: m.ScanlineOrdering,
+        scaling: m.Scaling,
+        flags: 0,
+    }
+}
+
+/// A mode list as both of the output's list methods write it: the count alone when `modes` is
+/// null, else as many modes as fit, with DXGI_ERROR_MORE_DATA when not all do.
+///
+/// # Safety
+/// `count` is null or the title's count, and `modes` null or an array of `*count` entries.
+unsafe fn list<T>(count: *mut u32, modes: *mut T, all: &[T]) -> Hresult
+where
+    T: Copy,
+{
+    if count.is_null() {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    let n = all.len() as u32;
+    if modes.is_null() {
+        // SAFETY: the caller's contract.
+        unsafe { *count = n };
+        return S_OK;
+    }
+    // SAFETY: as above.
+    let room = unsafe { *count }.min(n);
+    // SAFETY: as above: `room` entries fit.
+    unsafe {
+        std::ptr::copy_nonoverlapping(all.as_ptr(), modes, room as usize);
+        *count = room;
+    }
+    if room < n { DXGI_ERROR_MORE_DATA } else { S_OK }
+}
+
 /// `GetDisplayModeList(format, flags, count, modes)`: the one mode, in the format asked for.
 unsafe extern "system" fn mode_list(
     _p: *mut Com<DxgiOutput>,
@@ -481,31 +543,54 @@ unsafe extern "system" fn mode_list(
     count: *mut u32,
     modes: *mut DXGI_MODE_DESC,
 ) -> Hresult {
-    #[allow(clippy::redundant_closure_call)]
-    let hr: Hresult = (move || -> Hresult {
-        if count.is_null() {
-            return DXGI_ERROR_INVALID_CALL;
-        }
-        if modes.is_null() {
-            // SAFETY: the title's out pointer.
-            unsafe { *count = 1 };
-            return S_OK;
-        }
-        // SAFETY: as above.
-        if unsafe { *count } < 1 {
-            return DXGI_ERROR_MORE_DATA;
-        }
-        // SAFETY: the title's array of at least one mode and its count.
-        unsafe {
-            *modes = mode(format);
-            *count = 1;
-        }
-        S_OK
-    })();
+    // SAFETY: the title's count and array.
+    let hr = unsafe { list(count, modes, &[mode(format)]) };
     // SAFETY: the title's inputs, read only to describe a failure.
     super::failures::failed(hr, "IDXGIOutput::GetDisplayModeList", || {
         format!("p = {:?}, format = {:?}, flags = {:?}, count = {:?}, modes = {:?}", _p, format, _flags, count, modes)
     })
+}
+
+/// `GetDisplayModeListX(format, flags, count, modes)`: the console's form of `GetDisplayModeList`,
+/// with each mode's flags.
+unsafe extern "system" fn mode_list_x(
+    _p: *mut Com<DxgiOutput>,
+    format: DXGI_FORMAT,
+    _flags: u32,
+    count: *mut u32,
+    modes: *mut ConsoleMode,
+) -> Hresult {
+    // SAFETY: the title's count and array.
+    let hr = unsafe { list(count, modes, &[console_mode(format)]) };
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "IDXGIOutput::GetDisplayModeListX", || {
+        format!("p = {:?}, format = {:?}, flags = {:?}, count = {:?}, modes = {:?}", _p, format, _flags, count, modes)
+    })
+}
+
+/// `GetRefreshRate(out)`: the display's current refresh rate.
+unsafe extern "system" fn refresh_rate(_p: *mut Com<DxgiOutput>, out: *mut DXGI_RATIONAL) -> Hresult {
+    if out.is_null() {
+        return super::failures::failed(E_INVALIDARG, "IDXGIOutput::GetRefreshRate", || format!("p = {_p:?}, out = {out:?}"));
+    }
+    // SAFETY: the title's out pointer.
+    unsafe { *out = DXGI_RATIONAL { Numerator: REFRESH_HZ, Denominator: 1 } };
+    S_OK
+}
+
+/// `GetAspectRatio(out)`: the display's picture aspect, the mode's own (16:9).
+unsafe extern "system" fn aspect_ratio(_p: *mut Com<DxgiOutput>, out: *mut DXGI_RATIONAL) -> Hresult {
+    if out.is_null() {
+        return super::failures::failed(E_INVALIDARG, "IDXGIOutput::GetAspectRatio", || format!("p = {_p:?}, out = {out:?}"));
+    }
+    let g = gcd(WIDTH, HEIGHT);
+    // SAFETY: the title's out pointer.
+    unsafe { *out = DXGI_RATIONAL { Numerator: WIDTH / g, Denominator: HEIGHT / g } };
+    S_OK
+}
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
 }
 
 /// `FindClosestMatchingMode(match, closest, device)`: the one mode, in the format asked for or
