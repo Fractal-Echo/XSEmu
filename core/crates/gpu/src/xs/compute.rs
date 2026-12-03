@@ -68,14 +68,19 @@ pub fn parse(container: &[u8]) -> Result<Shader<'_>, Refused> {
         Err(e) => return refuse(E_INVALIDARG, format!("the shader container doesn't read: {e}")),
     };
     match shader.form() {
-        Form::Native | Form::NativeAndDxil | Form::Foreign => Ok(shader),
+        Form::Aco if shader.native.is_empty() => {
+            refuse(E_NOTIMPL, "the container holds only ACO graphics code (ACGS), which runs only in serialized pipelines")
+        }
+        Form::Native | Form::NativeAndDxil | Form::Aco | Form::NativeAndAco => Ok(shader),
         Form::Dxil => refuse(E_NOTIMPL, "a DXIL-only container: rewriting the console's intrinsics in DXIL isn't built"),
         Form::Shell => refuse(E_NOTIMPL, "the container's code was stripped and arrives some other way"),
         Form::Empty => refuse(E_INVALIDARG, "the container holds no program"),
     }
 }
 
-/// The first of `shader`'s programs of the hardware stages `stages` (`what` names them for a refusal).
+/// The first of `shader`'s programs of the hardware stages `stages` (`what` names them for a refusal). Where a
+/// container holds both, that is the original backend's program, not ACO's: the public sources don't say which one
+/// the console runs, and the original backend's is the one every container has.
 pub fn program_of<'s>(shader: &'s Shader<'_>, stages: &[HwStage], what: &str) -> Result<&'s NativeProgram, Refused> {
     match stages.iter().find_map(|&s| shader.native.iter().find(|p| p.stage == s)) {
         Some(native) => Ok(native),
@@ -206,6 +211,9 @@ mod tests {
         let refused = |bytes: &[u8]| prepare(bytes, &mut |_| None).unwrap_err();
         assert_eq!(refused(b"not a container").hr, E_INVALIDARG);
         assert_eq!(refused(&dxbc(&[])).hr, E_INVALIDARG, "no program");
+        let acgs = refused(&dxbc(&[(b"ACGS", &[0; 16])]));
+        assert_eq!(acgs.hr, E_NOTIMPL);
+        assert!(acgs.why.contains("ACGS"), "{}", acgs.why);
 
         let dxil_only = program::part(5, (6, 6), &program::bitcode(4096), &[]);
         let r = refused(&dxbc(&[(b"DXIL", &dxil_only)]));

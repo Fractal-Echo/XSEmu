@@ -56,10 +56,21 @@ pub struct Stats {
     pub translations: Timed,
     /// Each host pipeline's driver compile.
     pub compiles: Timed,
+    /// Each draw or dispatch that waited for its pipeline's compile, and compiles the host refused after their
+    /// pipeline was handed out.
+    pub waits: Timed,
+    pub late_refused: AtomicU64,
 }
 
-pub static STATS: Stats =
-    Stats { made: AtomicU64::new(0), refused: AtomicU64::new(0), calls: Timed::new(), translations: Timed::new(), compiles: Timed::new() };
+pub static STATS: Stats = Stats {
+    made: AtomicU64::new(0),
+    refused: AtomicU64::new(0),
+    calls: Timed::new(),
+    translations: Timed::new(),
+    compiles: Timed::new(),
+    waits: Timed::new(),
+    late_refused: AtomicU64::new(0),
+};
 
 /// One creation call, timed from `start` until it is dropped; counted as made once `made` is called, else refused.
 pub struct Call {
@@ -105,8 +116,23 @@ pub fn status() -> Vec<String> {
         ),
         format!("pipelines: translations {}", s.translations.describe()),
         format!("pipelines: driver compiles {}", s.compiles.describe()),
+        format!("pipelines: compiles {}", compiles()),
         format!("pipelines: translation cache {}", cache()),
     ]
+}
+
+/// Where driver compiles run, how long draws and dispatches waited for them, and how many the host refused late.
+fn compiles() -> String {
+    if !super::compile::is_async() {
+        return "in each creation call".into();
+    }
+    let s = &STATS;
+    format!(
+        "on {} threads; waited for {}; refused after creation {}",
+        super::compile::threads(),
+        s.waits.describe(),
+        s.late_refused.load(Ordering::Relaxed)
+    )
 }
 
 /// What the translation cache did, or that it is off.
