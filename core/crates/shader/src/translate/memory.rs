@@ -490,7 +490,7 @@ pub(super) fn smem(cx: &mut Ctx<'_, '_>, op: Op, s: &Smem) -> Result<()> {
         }
         None => cx.i32(0),
     };
-    let table = super::descriptors::entry(cx.program, cx.cur as u32, cx.index, s.sbase)
+    let table = super::descriptors::entry(cx.sources, cx.cur as u32, cx.index, s.sbase)
         .is_some_and(|r| cx.driver_sgprs.contains(&(r, crate::container::native::RootType::VertexBuffers)));
     if table && !op.name().starts_with("s_buffer_") {
         let values = vertex_buffer_dwords(cx, s.offset, soffset, n);

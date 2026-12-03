@@ -209,6 +209,7 @@ impl Census {
                 add(format!("refused, {r}"));
             }
         }
+        let sources = crate::ir::sources::Sources::new(p);
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
                 let name = inst.op.name();
@@ -216,7 +217,7 @@ impl Census {
                     add(format!("op {name}"));
                 }
                 if let Fields::Buf(buf) = &inst.fields {
-                    let shape = crate::translate::descriptors::trace(p, n, b as u32, i, buf.srsrc, 4).shape();
+                    let shape = crate::translate::descriptors::trace(&sources, n, b as u32, i, buf.srsrc, 4).shape();
                     add(format!("buffer V#: {shape}"));
                 }
             }
@@ -226,10 +227,11 @@ impl Census {
     /// Where each image, sampler and buffer descriptor operand comes from.
     fn descriptors(&mut self, p: &Program, n: &crate::container::native::NativeProgram) {
         use crate::translate::descriptors::trace;
+        let sources = crate::ir::sources::Sources::new(p);
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
                 let mut add = |kind: &str, first: u8, dwords: u8| {
-                    let shape = trace(p, n, b as u32, i, first, dwords).shape();
+                    let shape = trace(&sources, n, b as u32, i, first, dwords).shape();
                     *self.descriptors.entry(format!("{kind}: {shape}")).or_default() += 1;
                 };
                 match &inst.fields {

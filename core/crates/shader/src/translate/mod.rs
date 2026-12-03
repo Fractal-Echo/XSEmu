@@ -245,7 +245,8 @@ fn translate_with(
             None => u32::try_from(at).ok().filter(|&at| at < crate::binding::PLAIN_SAMPLERS),
         }
     };
-    let images = images::bind(&program, native, &mut place)?;
+    let sources = crate::ir::sources::Sources::new(&program);
+    let images = images::bind(&sources, native, &mut place)?;
     let sampler_slots = images.values().filter_map(|b| match b.sampler {
         Some(images::SamplerAt::Heap { k, .. }) => Some(k),
         _ => None,
@@ -267,7 +268,7 @@ fn translate_with(
     let t = Types::new(&mut m);
     let (main, double_ext) = {
         let b = m.define("main", t.void, &[], &attrs);
-        let mut cx = Ctx::new(b, t, &program, layout);
+        let mut cx = Ctx::new(b, t, &sources, layout);
         cx.dump = dump.to_vec();
         cx.images = images;
         cx.reads_code_address = code_address;
@@ -490,6 +491,7 @@ pub(crate) struct Ctx<'m, 'p> {
     pub b: Builder<'m>,
     pub t: Types,
     program: &'p Program,
+    sources: &'p crate::ir::sources::Sources<'p>,
     /// The host block each console block starts in, and the one it ends in (a block may be split).
     first: Vec<BlockId>,
     exit: Vec<BlockId>,
@@ -554,7 +556,8 @@ pub(crate) struct Ctx<'m, 'p> {
 }
 
 impl<'m, 'p> Ctx<'m, 'p> {
-    fn new(mut b: Builder<'m>, t: Types, program: &'p Program, layout: Layout) -> Self {
+    fn new(mut b: Builder<'m>, t: Types, sources: &'p crate::ir::sources::Sources<'p>, layout: Layout) -> Self {
+        let program = sources.program;
         let n = program.blocks.len();
         let first: Vec<BlockId> = (0..n).map(|_| b.new_block()).collect();
         let mut preds: Vec<Vec<usize>> = program.blocks.iter().map(|bl| bl.preds.iter().map(|&p| p as usize).collect()).collect();
@@ -566,6 +569,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             b,
             t,
             program,
+            sources,
             exit: vec![entry; n + 1],
             first,
             cur: n,
