@@ -368,10 +368,13 @@ impl Physical {
                     let _ = self.unmap(at);
                     continue;
                 };
-                if self.place(at, view.page, view.pages, seen[0], view.cache).is_err() {
+                // A view can't be made more permissive than it was mapped, so it goes back with
+                // the reservation's protection and then each host page gets what the title saw.
+                let host = plan[&at].1;
+                if self.place(at, view.page, view.pages, host, view.cache).is_err() {
                     continue;
                 }
-                for (i, &protection) in seen.iter().enumerate().skip(1).filter(|&(_, &p)| p != seen[0]) {
+                for (i, &protection) in seen.iter().enumerate().filter(|&(_, &p)| p != host) {
                     let _ = watch::virtual_protect(at + i as u64 * HOST_PAGE, HOST_PAGE, protection);
                 }
             }
