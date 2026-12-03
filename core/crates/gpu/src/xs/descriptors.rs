@@ -21,7 +21,7 @@ use super::abi::Iface;
 use super::com::{Class, Com, ComPtr, Unknown};
 use super::device::{DESCRIPTOR_SIZES, Device};
 use super::heaps::Bindless;
-use super::resource::{Chunk, Resource};
+use super::resource::{Chunk, Held, Resource};
 
 pub const RTV: u32 = 2;
 pub const DSV: u32 = 3;
@@ -225,8 +225,9 @@ pub struct DescriptorHeap {
     pub desc: D3D12_DESCRIPTOR_HEAP_DESC,
     /// A shader-visible heap's memory opened for the GPU and mapped in the address directory, so a
     /// translated program reads the descriptors a table names from the title's own bytes; before
-    /// `memory`, so the host heap goes before the memory under it.
-    _reachable: Option<Arc<Chunk>>,
+    /// `memory`, so the host heap goes before the memory under it. Memory from a section keeps its
+    /// pages in the directory through the [`Held`] guard.
+    _reachable: Option<(Option<Held>, Arc<Chunk>)>,
     memory: Arc<HeapMemory>,
     device: ComPtr<Device>,
 }
@@ -318,8 +319,10 @@ impl DescriptorHeap {
         }
         let _reachable = if shader_visible {
             let d = &device.inner;
+            let (base, len) = (memory.region.base(), memory.bytes as u64);
             d.chunks
-                .open(&d.gpu.device, &d.bindless, memory.region.base())
+                .open(&d.gpu.device, &d.bindless, base, len)
+                .and_then(|(chunk, into)| Ok((chunk.hold(base, len, into)?, chunk)))
                 .inspect_err(|e| {
                     eprintln!(
                         "xsemu-core: d3d12_xs: a shader-visible descriptor heap at {:#x} isn't reachable by address, so programs read its tables as zeros: {e}",
