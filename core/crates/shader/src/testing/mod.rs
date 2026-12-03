@@ -1558,8 +1558,9 @@ fn f16_cases() -> Vec<Case> {
 /// so a host's fp32 function, a few fp32 units off, narrows to the same half as the exact value does.
 fn f16_transcendental_cases() -> Vec<Case> {
     use Operand::*;
-    type Exact = fn(f64) -> f64;
-    let ops: [(&str, Exact, fn(u32) -> f64); 7] = [
+    /// An operation, its exact value and the inputs it draws from a random number.
+    type Transcendental = (&'static str, fn(f64) -> f64, fn(u32) -> f64);
+    let ops: [Transcendental; 7] = [
         ("v_rcp_f16", |x| 1.0 / x, |h| f64::from(h % 4096) / 64.0 - 32.0),
         ("v_sqrt_f16", f64::sqrt, |h| f64::from(h % 60000) / 8.0),
         ("v_rsq_f16", |x| 1.0 / x.sqrt(), |h| f64::from(h % 60000 + 1) / 64.0),
