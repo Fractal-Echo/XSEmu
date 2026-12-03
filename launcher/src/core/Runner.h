@@ -82,6 +82,16 @@ struct RunnerSpec {
         return isLocal() ? QStringLiteral("local:") + localSource.toLower() : repo.toLower();
     }
     QStringList remotes;     //   fetched from in order until one has the pin; empty: cloneUrl()
+    // Other homes of the same repository, tried in order when its own forge fails (a network error, a
+    // timeout, any HTTP error such as 404, 451 or a 5xx): a copy kept in sync elsewhere, such as the one
+    // on git.gtahub.st. They serve the same releases and commits, so a download, a clone or an update
+    // check from one is held to the same pins (assetSha256, fileSha256, commit, tree).
+    struct Mirror {
+        QString forge;    // its web root: empty for GitHub, else a Gitea or Forgejo server
+        QString repo;     // "owner/name" there
+        QString assetUrl; // where it serves the asset when not at its release download URL ({tag}); empty: there
+    };
+    QList<Mirror> mirrors;
     QStringList toolchains;  //   bootstrapped first, in order: "git", "msvc" (VS C++ build tools), "rust"
     struct Fetch {
         QString url;
@@ -221,7 +231,14 @@ struct RunnerSpec {
     QString downloadUrl() const; // the asset or source archive: assetUrl, else the forge's release download URL
     QString sourceLabel() const; // where it comes from, for people: "github.com/<repo>", "<forge host>/<repo>", or the archive's host and path
     QString cloneUrl() const;    // BuildFromSource from Git: repoUrl().git
-    QStringList fetchUrls() const; // remotes, else {cloneUrl()}
+    QStringList fetchUrls() const; // remotes, else {cloneUrl()}; then each mirror's clone URL not among them
+    // The spec as each of its homes serves it, in the order they are tried: itself, then a copy per
+    // mirror with that mirror's forge, repo and assetUrl in place (and no mirrors of its own).
+    QList<RunnerSpec> homes() const;
+    QStringList downloadUrls() const; // downloadUrl() of each home, without repeats
+    // Who served this URL, for people: the sourceLabel() of the mirror it came from, else the runner's
+    // own sourceLabel() (its repository, its assetUrl and its remotes).
+    QString labelFor(const QString& url) const;
     QString dataDir() const;     // runners\<id>: install record, app\, and the runner's own data
     QString installDir() const;  // runners\<id>\app (release) or runners\<id>\bin (built)
     QString checkoutDir() const; // runners\<id>\s: the source checkout (short: deep paths break some builds)

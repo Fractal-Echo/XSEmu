@@ -16,9 +16,12 @@ class QNetworkReply;
 
 // One install or update of a third-party runner, step by step, every process hidden:
 //   release asset: download (SHA-256 checked) -> unpack -> swap into place
-//   source:        toolchain bootstrap -> fetch the pinned commit (each remote in turn until one
-//                  has it, its commit and tree ids checked) -> build steps -> swap into place
+//   source:        toolchain bootstrap -> fetch the pinned commit (each remote, then each mirror, in
+//                  turn until one has it, its commit and tree ids checked) -> build steps -> swap into place
 //   source archive: toolchain bootstrap -> download (SHA-256 checked) -> unpack -> build steps -> swap
+// A download is taken from the runner's own home, else from each of its mirrors in turn
+// (RunnerSpec::downloadUrls), every one held to the same SHA-256; runner.json's "source" names who
+// served the copy.
 // The new copy is assembled in <runner>\staging and only replaces <runner>\app when every step
 // succeeded, so a cancelled or failed update leaves the installed version working. Each run writes
 // <runner>\install.log; a failed run also leaves <runner>\install-failed.json with the reason, so the
@@ -83,6 +86,9 @@ private:
                   std::function<void(bool)> then = {});
     // then (when set) gets whether it exited 0 instead of the run going on or failing
     void runProcess(const QStringList& command, const QString& workDir, const QString& parser, std::function<void(bool)> then = {});
+    // The pinned asset or source archive from the first of the spec's homes (RunnerSpec::downloadUrls)
+    // that serves it whole with the pinned SHA-256; the install fails with every home's reason.
+    void downloadPinned(const QString& to, int home = 0, QStringList refused = {});
     void fetchFrom(const QString& src, int remote, QStringList refused);
     // Why the checkout's commit or tree is not the pinned one (empty: it is).
     QString pinMismatch(const QString& src, const QString& rev);
@@ -109,6 +115,8 @@ private:
     QString m_lastLine;
     QString m_tail; // the last few KB the build printed, to explain a failure
     QString m_git = QStringLiteral("git");
+    QString m_downloadError; // why the last download failed
+    QString m_source;        // who served the pinned asset or commit (RunnerSpec::labelFor), for the install record
     bool m_cancelled = false;
     bool m_done = false;
 };

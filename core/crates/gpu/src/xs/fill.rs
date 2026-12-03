@@ -445,7 +445,7 @@ fn transitions(
 /// Whether `[address, address + len)` is committed memory the Core can read. A resident page is answered from its
 /// page-table entry (`K32QueryWorkingSetEx`, 64 at a time); one that isn't, from its region's `VirtualQuery`, which
 /// costs milliseconds on the title's large regions and answers for the whole region.
-fn readable(address: u64, len: u64) -> bool {
+pub(super) fn readable(address: u64, len: u64) -> bool {
     const VALID: usize = 1;
     let bad = |protect: u32| protect & (PAGE_NOACCESS.0 | PAGE_GUARD.0) != 0;
     if len == 0 {

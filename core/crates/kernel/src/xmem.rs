@@ -420,7 +420,9 @@ extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u3
     if let Some((base, len, page)) = placeholder {
         if free_type & MEM_RELEASE.0 != 0 && address as u64 == base && size == 0 {
             reservations().remove(&base);
-            return i32::from(physical::release(base, len));
+            let freed = physical::release(base, len);
+            xsemu_memory::released();
+            return i32::from(freed);
         }
         if free_type & MEM_DECOMMIT.0 != 0 {
             // Whole pages, as a decommit takes them, and within this reservation only.
@@ -442,6 +444,9 @@ extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u3
     let freed = unsafe { VirtualFree(address, size, VIRTUAL_FREE_TYPE(free_type)) }.is_ok();
     if freed {
         follow_free(address as u64, size as u64, free_type);
+        if free_type & MEM_RELEASE.0 != 0 {
+            xsemu_memory::released();
+        }
     }
     let held = holding(&reservations(), address as u64);
     if let (true, Some(base)) = (freed, held) {
@@ -986,6 +991,19 @@ mod tests {
             as u64;
         assert!(low != 0 && low + 0x1_0000 <= 1 << 32, "below 4 GB: {low:#x}");
         assert_eq!(virtual_free(low as *mut c_void, 0, MEM_RELEASE.0), 1);
+    }
+
+    /// A release is counted, so caches of which allocation holds an address know to ask again; a
+    /// decommit isn't one.
+    #[test]
+    fn a_release_is_counted_and_a_decommit_is_not() {
+        let at = title_virtual_alloc(std::ptr::null_mut(), 0x2_0000, MEM_RESERVE.0 | MEM_COMMIT.0, RW);
+        assert!(!at.is_null());
+        let before = xsemu_memory::releases();
+        assert_eq!(virtual_free(at, 0x1_0000, MEM_DECOMMIT.0), 1);
+        assert_eq!(xsemu_memory::releases(), before, "a decommit");
+        assert_eq!(virtual_free(at, 0, MEM_RELEASE.0), 1);
+        assert!(xsemu_memory::releases() > before, "a release");
     }
 
     #[test]

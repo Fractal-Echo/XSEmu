@@ -72,11 +72,16 @@ fn gpu_failures() -> Section {
         return section("GPU failures", "off".into(), vec![Row::new("gpu.log_failures", "off: failing calls aren't counted")]);
     }
     let sites = failures::sites();
+    let notes = failures::notes();
     let total: u64 = sites.iter().map(|s| s.2).sum();
-    let summary =
+    let mut summary =
         if sites.is_empty() { "none".to_owned() } else { format!("{}, {}", count(sites.len() as u64, "site"), count(total, "failure")) };
+    if !notes.is_empty() {
+        summary += &format!(", {} by policy", count(notes.len() as u64, "site"));
+    }
     let mut rows = Vec::new();
     listed(&mut rows, sites.into_iter().map(|(site, hr, n)| Row::alert(site, format!("{:#010x} x{n}", hr as u32))));
+    listed(&mut rows, notes.into_iter().map(|(site, n)| Row::new(site, format!("by policy, {}", count(n, "call")))));
     section("GPU failures", summary, rows)
 }
 

@@ -14,7 +14,7 @@
 //!   address range with no memory behind it, so its GPU address is its own; a placed one keeps the
 //!   title's address, and the title's pages under it are never touched.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
@@ -57,6 +57,8 @@ pub struct Chunk {
     views: Option<Views>,
     held: Mutex<HashMap<u64, u32>>,
     bindless: Arc<Bindless>,
+    /// [`xsemu_memory::releases`] when an allocation's chunk was last found to hold its addresses.
+    confirmed: AtomicU64,
 }
 
 impl Drop for Chunk {
@@ -136,7 +138,7 @@ unsafe impl Send for Chunk {}
 unsafe impl Sync for Chunk {}
 
 /// What a chunk is opened from.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Source {
     /// xmem's id for a pagefile section.
     Section(u64),
@@ -144,9 +146,9 @@ enum Source {
     Allocation(u64),
 }
 
-/// Open chunks, shared by the resources placed in them.
+/// Open chunks, shared by the resources placed in them, in order: sections by id, then allocations by base.
 #[derive(Default)]
-pub struct Chunks(Mutex<HashMap<Source, Weak<Chunk>>>);
+pub struct Chunks(Mutex<BTreeMap<Source, Weak<Chunk>>>);
 
 impl Chunk {
     /// The buffer over the whole heap, where the host could make one.
@@ -167,8 +169,10 @@ impl Chunks {
         len: u64,
     ) -> windows::core::Result<(Arc<Chunk>, u64)> {
         let _scope = owner_scope(Owner::TitleGraphics);
+        let releases = xsemu_memory::releases();
         let (source, handle, into) = match xsemu_memory::sections::backing(address, len) {
             Some((s, offset)) => (Source::Section(s.id), s.handle, offset),
+            None if let Some(base) = self.allocation_holding(address) => (Source::Allocation(base), 0, address - base),
             None => {
                 let mut info = MEMORY_BASIC_INFORMATION::default();
                 // SAFETY: a query of our own address space.
@@ -190,6 +194,7 @@ impl Chunks {
                 c
             }
         };
+        chunk.confirmed.fetch_max(releases, Ordering::Relaxed);
         if into + len > chunk.size {
             let what = match source {
                 Source::Section(_) => "its section",
@@ -201,6 +206,18 @@ impl Chunks {
             ));
         }
         Ok((chunk, into))
+    }
+
+    /// The base of the open allocation chunk holding `address`, while the title has released no
+    /// address space since that chunk was last found to hold it: `VirtualQuery` would walk the page
+    /// table of the whole region it's in to size it, milliseconds in the title's large allocations.
+    pub(super) fn allocation_holding(&self, address: u64) -> Option<u64> {
+        let releases = xsemu_memory::releases();
+        let open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (&source, chunk) = open.range(Source::Allocation(0)..=Source::Allocation(address)).next_back()?;
+        let Source::Allocation(base) = source else { return None };
+        let current = |c: &Arc<Chunk>| address < base + c.size && c.confirmed.load(Ordering::Relaxed) == releases;
+        chunk.upgrade().filter(current).map(|_| base)
     }
 
     fn open_new(device: &ID3D12Device, bindless: &Arc<Bindless>, source: Source, handle: isize) -> windows::core::Result<Chunk> {
@@ -226,6 +243,7 @@ impl Chunks {
                 views: Some(views),
                 held: Mutex::new(HashMap::new()),
                 bindless: bindless.clone(),
+                confirmed: AtomicU64::new(0),
             });
         };
         let raw = whole_chunk(device, &heap, size)
@@ -245,6 +263,7 @@ impl Chunks {
             views: None,
             held: Mutex::new(HashMap::new()),
             bindless: bindless.clone(),
+            confirmed: AtomicU64::new(0),
         })
     }
 }

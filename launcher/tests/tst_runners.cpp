@@ -26,6 +26,8 @@
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QStandardPaths>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimeZone>
@@ -97,6 +99,8 @@ private slots:
 #endif
     void cancellingLeavesNoFailure();
     void aFailedDownloadIsRetried();
+    void aDownloadFallsBackToEachMirrorAndRecordsWhoServedIt();
+    void aRefusedDownloadIsNotRetriedButAFailingServerIs();
     void rejectsWrongHash();
     void buildsFromSource();
     void buildsFromSourceArchive();
@@ -575,9 +579,12 @@ void TestRunners::foxhound()
     QCOMPARE(f->repo, QStringLiteral("readmet3xt-lab/foxhound"));
     QCOMPARE(f->licence, QStringLiteral("GPL-3.0"));
     QCOMPARE(f->install, RunnerSpec::Install::ReleaseAsset);
-    QCOMPARE(f->releaseTag, QStringLiteral("v0.8.2"));
+    QCOMPARE(f->releaseTag, QStringLiteral("v0.8.3.5"));
     QCOMPARE(f->assetName, QStringLiteral("foxhound-windows-x64.zip"));
-    QCOMPARE(f->assetSha256, QStringLiteral("cef02b7ced6347a59dde0e3088c14bb6e6255034d0451a3121804261908b72ee"));
+    QCOMPARE(f->assetSha256, QStringLiteral("ee8459b799fb3400f403bb8d399684d39684f19eb61b76182994b40e52af53d4"));
+    // its copy on git.gtahub.st serves the same zip when GitHub does not
+    QCOMPARE(f->downloadUrls(), (QStringList{QStringLiteral("https://github.com/readmet3xt-lab/foxhound/releases/download/v0.8.3.5/foxhound-windows-x64.zip"),
+                                             QStringLiteral("https://git.gtahub.st/github/readmet3xt-lab--foxhound/releases/download/v0.8.3.5/foxhound-windows-x64.zip")}));
     QCOMPARE(f->executable, QStringLiteral("victory.exe"));
     QVERIFY(f->isPinned()); // the feed stands it in on any OS, as it does for the other Windows-only runners
     QVERIFY(f->toolchains.isEmpty()); // a release: nothing to build, and no tool notice blocks it
@@ -1133,8 +1140,9 @@ void TestRunners::openScarlettSettingsReachItsRuns()
 }
 
 // VIctory-NVIDIA's GitHub release went with the repository (HTTP 451): Darner, the same program under
-// its new name, installs in its place from the git.gtahub.st copy (its Codeberg home is gone), pinned by
-// its SHA-256, and the update check asks that forge for a newer one. Its switches are DARNER_*, its home
+// its new name, installs in its place. Its author's repository is on git.gtahub.st now, with no releases
+// yet, so the pinned exe comes from its mirrors (the copy of its gone Codeberg home serves it), pinned by
+// its SHA-256, and the update check asks the same homes in the same order. Its switches are DARNER_*, its home
 // is its own runner folder, MFG Unlocker stays off.
 void TestRunners::darnerReplacesVictoryNvidia()
 {
@@ -1144,14 +1152,16 @@ void TestRunners::darnerReplacesVictoryNvidia()
     QCOMPARE(nv->replacedBy, dn->id);
     QVERIFY(dn->replacedBy.isEmpty());
 
-    // the pin: one exe from the tag's release on the git.gtahub.st copy (Codeberg's is gone), by its SHA-256
+    // the pin: one exe from the tag's release, from the first of its homes that serves it, by its SHA-256
     QCOMPARE(dn->install, RunnerSpec::Install::ReleaseAsset);
     QCOMPARE(dn->releaseTag, QStringLiteral("v2026.12.01.02"));
     QCOMPARE(dn->assetSha256, QStringLiteral("58f8193edfbf0b34f1bf1fd49dcced1666bba9c7446907de11cfe4311b703c29"));
     QCOMPARE(dn->executable, QStringLiteral("darner.exe"));
     QCOMPARE(dn->assetName, dn->executable);
-    QCOMPARE(dn->downloadUrl(), QStringLiteral("https://git.gtahub.st/github/codeberg.org--TrustNo1-Coder--Darner/releases/download/v2026.12.01.02/darner.exe"));
-    QCOMPARE(dn->sourceLabel(), QStringLiteral("git.gtahub.st/github/codeberg.org--TrustNo1-Coder--Darner"));
+    QCOMPARE(dn->downloadUrls(), (QStringList{QStringLiteral("https://git.gtahub.st/TrustNo1/Darner/releases/download/v2026.12.01.02/darner.exe"),
+                                              QStringLiteral("https://git.gtahub.st/github/codeberg.org--TrustNo1-Coder--Darner/releases/download/v2026.12.01.02/darner.exe"),
+                                              QStringLiteral("https://github.com/tyr0nsur/Darner/releases/download/v2026.12.01.02/darner.exe")}));
+    QCOMPARE(dn->sourceLabel(), QStringLiteral("git.gtahub.st/TrustNo1/Darner"));
     // a repository on a forge: the update check asks it, so a newer Darner is offered (without a repo it never was)
     QCOMPARE(RunnerUpdate::apiBase(*dn), QUrl(QStringLiteral("https://git.gtahub.st/api/v1")));
 
@@ -1505,6 +1515,8 @@ void TestRunners::sandbarInstallsFromItsZip()
     spec.id = QStringLiteral("sandbar-fixture");
     spec.windowsOnly = false;
     spec.assetUrl = QUrl::fromLocalFile(zip).toString();
+    // the fixture stands in for every home: its mirror on git.gtahub.st would serve the real release
+    spec.mirrors.clear();
     {
         // the curated pin is the real release's hash: this fixture is refused, and nothing is installed
         RunnerInstall installer(spec);
@@ -1980,6 +1992,102 @@ void TestRunners::aFailedDownloadIsRetried()
     QCOMPARE(text.count(QStringLiteral("GET ") + spec.downloadUrl()), RunnerInstall::kDownloadAttempts);
     QCOMPARE(text.count(QStringLiteral("trying again")), RunnerInstall::kDownloadAttempts - 1);
     QVERIFY(!QFileInfo::exists(spec.installDir()));
+}
+
+// The runner's own home failing hands the download to each mirror in turn; a mirror whose bytes are not
+// the pinned ones is refused like any other source, and the install record names who served the copy.
+void TestRunners::aDownloadFallsBackToEachMirrorAndRecordsWhoServedIt()
+{
+    const QByteArray bytes("MZ the pinned program\n");
+    const QString right = m_dir.filePath(QStringLiteral("mirror-right.exe"));
+    const QString wrong = m_dir.filePath(QStringLiteral("mirror-wrong.exe"));
+    for (const auto& [path, content] : {std::pair{right, bytes}, std::pair{wrong, QByteArray("MZ someone else's program\n")}}) {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(content);
+    }
+    RunnerSpec spec = *Runners::find(QStringLiteral("victory-nvidia"));
+    spec.id = QStringLiteral("mirrored-fixture");
+    spec.runtimeFile.clear();
+    spec.runtimeFetchArgs.clear();
+    spec.runtimeHint.clear();
+    spec.assetName = spec.executable = QStringLiteral("mirrored.exe");
+    spec.assetSha256 = sha256(right);
+    spec.assetUrl = QUrl::fromLocalFile(m_dir.filePath(QStringLiteral("gone.exe"))).toString();
+    spec.mirrors = {RunnerSpec::Mirror{{}, {}, QUrl::fromLocalFile(wrong).toString()}, RunnerSpec::Mirror{{}, {}, QUrl::fromLocalFile(right).toString()}};
+    {
+        RunnerInstall installer(spec);
+        QSignalSpy done(&installer, &RunnerInstall::finished);
+        installer.start();
+        QVERIFY(done.count() == 1 || done.wait(30000));
+        QVERIFY2(done.first().at(0).toBool(), qPrintable(done.first().at(1).toString()));
+    }
+    QFile installed(QDir(spec.installDir()).filePath(spec.executable));
+    QVERIFY(installed.open(QIODevice::ReadOnly));
+    QCOMPARE(installed.readAll(), bytes);
+    QFile record(QDir(spec.dataDir()).filePath(QStringLiteral("runner.json")));
+    QVERIFY(record.open(QIODevice::ReadOnly));
+    QCOMPARE(QJsonDocument::fromJson(record.readAll()).object().value(QStringLiteral("source")).toString(), QUrl::fromLocalFile(right).toString());
+    QFile log(RunnerInstall::logPath(spec.id));
+    QVERIFY(log.open(QIODevice::ReadOnly));
+    const QString text = QString::fromUtf8(log.readAll());
+    const QStringList urls = spec.downloadUrls();
+    QCOMPARE(urls.size(), 3);
+    // in order: the home (every attempt), the mirror with the wrong bytes (once), the right one
+    QVERIFY(text.indexOf(QStringLiteral("GET ") + urls.at(0)) < text.indexOf(QStringLiteral("GET ") + urls.at(1)));
+    QVERIFY(text.indexOf(QStringLiteral("GET ") + urls.at(1)) < text.indexOf(QStringLiteral("GET ") + urls.at(2)));
+    QCOMPARE(text.count(QStringLiteral("GET ") + urls.at(1)), 1);
+    QVERIFY2(text.contains(QStringLiteral("did not match the pinned SHA-256")), qPrintable(text));
+    QFile::remove(QDir(spec.dataDir()).filePath(QStringLiteral("runner.json")));
+    QDir(spec.installDir()).removeRecursively();
+
+    // when no home serves the pinned bytes, the install fails with each one's reason and installs nothing
+    spec.id = QStringLiteral("mirrored-fixture-none");
+    spec.mirrors = {RunnerSpec::Mirror{{}, {}, QUrl::fromLocalFile(wrong).toString()}};
+    RunnerInstall installer(spec);
+    QSignalSpy done(&installer, &RunnerInstall::finished);
+    installer.start();
+    QVERIFY(done.count() == 1 || done.wait(30000));
+    QVERIFY(!done.first().at(0).toBool());
+    const QString why = done.first().at(1).toString();
+    QVERIFY2(why.startsWith(QStringLiteral("No source gave")) && why.contains(QStringLiteral("pinned SHA-256")), qPrintable(why));
+    QVERIFY(!QFileInfo::exists(spec.installDir()));
+}
+
+// A server that answered "not here" (404, 451) answers the same a second later: the next home is tried
+// at once. A 5xx or a dropped connection is worth the retries.
+void TestRunners::aRefusedDownloadIsNotRetriedButAFailingServerIs()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    int status = 451;
+    int requests = 0;
+    connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (QTcpSocket* socket = server.nextPendingConnection()) {
+            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                if (!socket->readAll().contains("\r\n\r\n"))
+                    return;
+                ++requests;
+                socket->write("HTTP/1.1 " + QByteArray::number(status) + " X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                socket->disconnectFromHost();
+            });
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        }
+    });
+    RunnerSpec spec = *Runners::find(QStringLiteral("kelvaroq"));
+    spec.mirrors.clear();
+    spec.assetUrl = QStringLiteral("http://127.0.0.1:%1/{tag}/k.zip").arg(server.serverPort());
+    for (const auto& [code, attempts] : {std::pair{451, 1}, std::pair{404, 1}, std::pair{503, RunnerInstall::kDownloadAttempts}}) {
+        status = code;
+        requests = 0;
+        spec.id = QStringLiteral("refused-%1").arg(code);
+        RunnerInstall install(spec);
+        QSignalSpy finished(&install, &RunnerInstall::finished);
+        install.start();
+        QVERIFY(finished.wait(30000));
+        QVERIFY(!finished.first().at(0).toBool());
+        QCOMPARE(requests, attempts);
+    }
 }
 
 void TestRunners::rejectsWrongHash()

@@ -4,6 +4,7 @@ any other."""
 
 import contextlib
 import copy
+import email.message
 import hashlib
 import io
 import json
@@ -504,6 +505,131 @@ class GiteaForge(unittest.TestCase):
         out, written, _ = self.run_main({self.GITHUB: GITHUB_RELEASE})
         self.assertIn("skip forked: git.example.org did not answer with a release", out)
         self.assertEqual([r["releaseTag"] for r in written["runners"]], ["v1.0.0", "v1.1.0"])
+
+
+WITH_MIRRORS = catalog(dict(SB, mirrors=[{"forge": "https://git.example.org", "repo": "github/SandBar-developer--VIctory-SandBar"},
+                                     {"assetUrl": "https://files.example.org/{tag}/sandbar.zip"},
+                                     {"repo": "someone/sandbar-copy"}]))
+
+
+SHAPED_SUM = "https://example.invalid/VIctory-SandBar-0.4.0-1a2b3c4d.sha256"
+
+
+def _headers(values: dict) -> email.message.Message:
+    message = email.message.Message()
+    for key, value in values.items():
+        message[key] = value
+    return message
+
+
+class Mirrors(unittest.TestCase):
+    """A runner's mirrors (its `mirrors`): asked in order when its own forge fails, under the same rules,
+    and named in the report when one answered."""
+
+    PRIMARY = "https://api.github.com/repos/SandBar-developer/VIctory-SandBar/releases/latest"
+    GITEA = "https://git.example.org/api/v1/repos/github/SandBar-developer--VIctory-SandBar/releases/latest"
+    GITEA_SUM = "https://git.example.org/github/SandBar-developer--VIctory-SandBar/releases/download/v0.4.0/VIctory-SandBar-0.4.0-1a2b3c4d.sha256"
+    COPY = "https://api.github.com/repos/someone/sandbar-copy/releases/latest"
+
+    @staticmethod
+    def gitea_release() -> dict:
+        base = "https://git.example.org/github/SandBar-developer--VIctory-SandBar/releases/download/v0.4.0/"
+        return {"tag_name": "v0.4.0", "draft": False,
+                "assets": [{"name": "VIctory-SandBar-0.4.0-1a2b3c4d.zip", "browser_download_url": base + "VIctory-SandBar-0.4.0-1a2b3c4d.zip"},
+                           {"name": "VIctory-SandBar-0.4.0-1a2b3c4d.sha256", "browser_download_url": base + "VIctory-SandBar-0.4.0-1a2b3c4d.sha256"}]}
+
+    def run_main(self, answers: dict, refuse: dict | None = None, headers: dict | None = None) -> tuple[str, dict, list[str], list[dict]]:
+        server = Server(answers)
+        asked: list[str] = []
+
+        def answer(request, timeout=None):
+            asked.append(request.full_url)
+            if request.full_url in (refuse or {}):
+                raise pin_runners.urllib.error.HTTPError(request.full_url, refuse[request.full_url], "No", email.message.Message() if headers is None else _headers(headers), None)
+            return server(request, timeout)
+
+        with tempfile.TemporaryDirectory() as d:
+            source = write_catalog(d, WITH_MIRRORS)
+            report = Path(d) / "report.json"
+            out = io.StringIO()
+            with mock.patch.object(pin_runners.urllib.request, "urlopen", answer), \
+                 mock.patch.object(pin_runners, "fetch_text", side_effect=lambda url: server.answers.get(url)), contextlib.redirect_stdout(out):
+                pin_runners.main(["--file", str(source), "--write", "--report", str(report), "--api", "https://api.github.com"])
+            return out.getvalue(), json.loads(source.read_text()), asked, json.loads(report.read_text()) if report.exists() else []
+
+    def test_the_mirrors_are_read_with_the_pin_in_order(self):
+        pin = pin_runners.read_pins(WITH_MIRRORS)[0]
+        self.assertEqual(pin.homes(), [("", "SandBar-developer/VIctory-SandBar"),
+                                       ("https://git.example.org", "github/SandBar-developer--VIctory-SandBar"),
+                                       ("", "someone/sandbar-copy")])
+
+    def test_a_refusing_forge_hands_the_look_to_the_first_mirror_that_answers(self):
+        for status in (451, 404, 503, 403):
+            out, written, asked, report = self.run_main({self.GITEA: self.gitea_release(), self.GITEA_SUM: "ef" * 32 + "\n"},
+                                                        refuse={self.PRIMARY: status})
+            self.assertIn("bump sandbar: v0.3.0 -> v0.4.0", out, status)
+            self.assertIn("from the mirror https://git.example.org/github/SandBar-developer--VIctory-SandBar", out, status)
+            self.assertEqual(entry(written, "sandbar")["assetSha256"], "ef" * 32, status)
+            self.assertEqual(report[0]["via"], "https://git.example.org/github/SandBar-developer--VIctory-SandBar", status)
+            self.assertEqual(asked[:2], [self.PRIMARY, self.GITEA], status)
+            self.assertNotIn(self.COPY, asked, status)
+
+    def test_a_mirror_that_does_not_answer_either_passes_to_the_next(self):
+        out, written, asked, report = self.run_main({self.COPY: SHAPED_RELEASE, SHAPED_SUM: "ab" * 32}, refuse={self.PRIMARY: 451, self.GITEA: 502})
+        self.assertIn("bump sandbar: v0.3.0 -> v0.4.0", out)
+        self.assertIn("from the mirror someone/sandbar-copy", out)
+        self.assertEqual(entry(written, "sandbar")["assetSha256"], "ab" * 32)
+        self.assertEqual(asked, [self.PRIMARY, self.GITEA, self.COPY])
+
+    def test_the_first_mirror_that_answers_decides_even_without_a_digest(self):
+        out, written, asked, _ = self.run_main({self.GITEA: self.gitea_release(), self.COPY: SHAPED_RELEASE}, refuse={self.PRIMARY: 451})
+        self.assertIn("skip sandbar: v0.4.0 publishes no usable SHA-256 digest", out)
+        self.assertEqual(entry(written, "sandbar")["releaseTag"], "v0.3.0")
+        self.assertNotIn(self.COPY, asked)
+
+    def test_a_forge_that_answers_is_the_only_one_asked(self):
+        out, _, asked, report = self.run_main({self.PRIMARY: SHAPED_RELEASE, SHAPED_SUM: "ab" * 32})
+        self.assertIn("bump sandbar: v0.3.0 -> v0.4.0", out)
+        self.assertNotIn("from the mirror", out)
+        self.assertEqual(report[0]["via"], "")
+        self.assertEqual(asked, [self.PRIMARY])
+
+    def test_when_no_home_answers_the_forge_s_refusal_is_reported(self):
+        out, written, asked, _ = self.run_main({}, refuse={self.PRIMARY: 451, self.GITEA: 451, self.COPY: 451})
+        self.assertIn("skip sandbar: api.github.com answered HTTP 451", out)
+        self.assertEqual(entry(written, "sandbar")["releaseTag"], "v0.3.0")
+        out, _, _, _ = self.run_main({})
+        self.assertIn("skip sandbar: GitHub did not answer with a release, and neither did its mirrors", out)
+
+    def test_a_bad_token_or_a_spent_rate_limit_ends_the_run_though_a_mirror_would_answer(self):
+        answers = {self.GITEA: self.gitea_release(), self.GITEA_SUM: "ef" * 32 + "\n"}
+        for status, headers in ((401, {}), (429, {}), (403, {"X-RateLimit-Remaining": "0"})):
+            with self.assertRaises(pin_runners.urllib.error.HTTPError, msg=status):
+                self.run_main(answers, refuse={self.PRIMARY: status}, headers=headers)
+
+    def test_a_gitea_primary_s_401_is_its_refusal_and_the_mirrors_are_asked(self):
+        pin = pin_runners.read_pins(WITH_MIRRORS)[0]
+        pin.forge = "https://git.example.net"
+        refused = pin_runners.urllib.error.HTTPError("https://git.example.net", 401, "No", email.message.Message(), None)
+        with mock.patch.object(pin_runners, "fetch_latest", side_effect=[refused, self.gitea_release()]), \
+             mock.patch.object(pin_runners, "with_checksum_digest", side_effect=lambda pin, release, fetch: release):
+            self.assertEqual(pin_runners.latest_release(pin, "https://api.github.com", None)["tag_name"], "v0.4.0")
+        self.assertTrue(pin.via)
+
+    def test_a_github_refusal_ends_the_run_when_nothing_answers_though_another_home_failed_first(self):
+        with self.assertRaises(pin_runners.urllib.error.HTTPError) as raised:
+            self.run_main({}, refuse={self.PRIMARY: 451, self.GITEA: 502, self.COPY: 403})
+        self.assertEqual(raised.exception.code, 403)
+
+    def test_an_error_message_sent_with_200_is_no_answer(self):
+        out, written, asked, _ = self.run_main({self.PRIMARY: {"message": "temporarily unavailable"}, self.COPY: SHAPED_RELEASE, SHAPED_SUM: "ab" * 32},
+                                               refuse={self.GITEA: 502})
+        self.assertIn("bump sandbar: v0.3.0 -> v0.4.0", out)
+        self.assertEqual(asked, [self.PRIMARY, self.GITEA, self.COPY])
+
+    def test_a_rate_limit_no_mirror_answers_past_still_ends_the_run(self):
+        with self.assertRaises(pin_runners.urllib.error.HTTPError):
+            self.run_main({}, refuse={self.PRIMARY: 403, self.GITEA: 503, self.COPY: 403})
 
 
 def zip_bytes(files: dict[str, bytes]) -> bytes:

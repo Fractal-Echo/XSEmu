@@ -774,22 +774,9 @@ unsafe extern "system" fn rs_set_shading_rate_x(_: *mut Com<GraphicsList>, _sett
 /// spill into; the host's driver gives its own shaders theirs.
 unsafe extern "system" fn set_shader_scratch_space_x(_: *mut Com<GraphicsList>, _flags: u32, _address: u64, _bytes: u64, _waves: u32) {}
 
-/// Whether the CPU can read `len` bytes at `address`: memory a GPU-only resource has only reserved
-/// can't be polled.
-fn readable(address: u64, len: u64) -> bool {
-    use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
-    let mut info = MEMORY_BASIC_INFORMATION::default();
-    // SAFETY: a query of our own address space.
-    let n = unsafe { VirtualQuery(Some(address as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
-    n != 0
-        && info.State == MEM_COMMIT
-        && (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)).0 == 0
-        && address + len <= info.BaseAddress as u64 + info.RegionSize as u64
-}
-
 fn wait_value<T: List>(p: *mut Com<T>, site: &'static str, wait: Wait) {
     let len = if wait.wide { 8 } else { 4 };
-    let wait = Wait { gpu_only: !readable(wait.address, len), ..wait };
+    let wait = Wait { gpu_only: !super::fill::readable(wait.address, len), ..wait };
     if let Err(e) = rec(p).wait(wait) {
         failures::failed(e.code().0, site, || format!("{wait:?}: {e}"));
     }

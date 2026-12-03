@@ -33,10 +33,13 @@ stays when the asset is not a zip or a tar.gz, lacks the executable, a pinned fi
 runner copies (copyFiles), names a member outside the archive or the same member twice, or would take
 more than MAX_MEMBER_BYTES per file or MAX_ARCHIVE_MEMBERS members to read.
 
-A forge that refuses one runner (HTTP 451 for a repository under a DMCA block, a 5xx) or answers with
-something that is not a release is reported for that runner and the pass goes on with the rest. A
-401, 403 or 429 (a bad token, a rate limit) still ends the run, so the job goes red rather than
-reporting that nothing is behind. A release runner that names no repository and no
+A runner's `mirrors` (other homes of the same repository, such as its copy on git.gtahub.st) are
+asked in order when its own forge fails: an HTTP error (a DMCA block's 451, a 404, a 5xx), no answer,
+or an answer that is not a release. The first home that answers with a release is the answer, under
+the same rules as above (a Gitea mirror needs its checksum file), and the report names the mirror.
+A forge that refuses one runner and has no mirror that answers is reported for that runner and the
+pass goes on with the rest. A 401, 403 or 429 (a bad token, a rate limit) that no mirror answers past
+still ends the run, so the job goes red rather than reporting that nothing is behind. A release runner that names no repository and no
 mirror index is reported too: nothing can look for a newer release of it.
 
 Every other case is reported with its reason and left alone. A rewrite changes the values of a
@@ -108,12 +111,28 @@ class Pin:
     inner_files: dict[str, str] = field(default_factory=dict)
     executable: str = ""  # the runner's program inside the asset; empty: not a plain path
     copy_from: tuple[str, ...] | None = ()  # files copyFiles takes from the asset; None: unreadable
+    # (forge, repo) of each mirror with a repository, asked in order when its own forge fails
+    mirrors: tuple[tuple[str, str], ...] = ()
+    via: str = ""  # the mirror whose answer the last look used; empty: its own forge
 
     def describe(self) -> str:
         return f"{self.runner_id} ({self.index or self.repo_label()}) {self.tag} {self.asset}"
 
     def repo_label(self) -> str:
-        return f"{self.forge.rstrip('/')}/{self.repo}" if self.forge else self.repo
+        return _label(self.forge, self.repo)
+
+    def homes(self) -> list[tuple[str, str]]:
+        return [(self.forge, self.repo), *self.mirrors]
+
+
+def _label(forge: str, repo: str) -> str:
+    return f"{forge.rstrip('/')}/{repo}" if forge else repo
+
+
+def _mirrors(value) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, list):
+        return ()
+    return tuple((str(m.get("forge") or ""), str(m["repo"])) for m in value if isinstance(m, dict) and m.get("repo"))
 
 
 def _runners(catalog: dict) -> list[dict]:
@@ -172,6 +191,7 @@ def read_pins(catalog: dict) -> list[Pin]:
                 inner_files=_inner_files(values.get("fileSha256")),
                 executable=_inner_path(values.get("executable")),
                 copy_from=_copy_from(values.get("copyFiles")),
+                mirrors=_mirrors(values.get("mirrors")),
             )
         )
     return pins
@@ -377,7 +397,8 @@ def refusal(pin: Pin, release: dict | None) -> str | None:
     if release is None:
         if pin.index:
             return "the index did not list the archive"
-        return f"{urllib.parse.urlsplit(pin.forge).hostname if pin.forge else 'GitHub'} did not answer with a release"
+        host = urllib.parse.urlsplit(pin.forge).hostname if pin.forge else "GitHub"
+        return f"{host} did not answer with a release{', and neither did its mirrors' if pin.mirrors else ''}"
     tag = str(release.get("tag_name", "")).strip()
     if not tag or not is_newer(tag, pin.tag):
         return None
@@ -597,12 +618,46 @@ def change_is_pins(old_text: str, new_text: str) -> bool:
 
 
 def latest_release(pin: Pin, github_api: str, token: str | None) -> dict | None:
-    """The newest release of the pin's repository. A Gitea or Forgejo forge is asked at its own API and
-    never sees the GitHub token."""
-    if pin.forge:
-        api = pin.forge.rstrip("/") + "/api/v1"
-        return with_checksum_digest(pin, fetch_latest(pin.repo, api, None, accept="application/json"), fetch_text)
-    return fetch_latest(pin.repo, github_api, token)
+    """The newest release of the pin's repository, from its own forge or else the first of its mirrors
+    that answers with one (pin.via names that mirror). A Gitea or Forgejo forge is asked at its own API
+    and never sees the GitHub token. A credential problem at the runner's own GitHub home is raised at
+    once, and a 401/403/429 from any GitHub home is raised when no home answers. When no home answers, the first error one raised is raised (so a refusal reads as before),
+    else None."""
+    pin.via = ""
+    first_error: Exception | None = None
+    run_ending: Exception | None = None
+    for index, (forge, repo) in enumerate(pin.homes()):
+        try:
+            if forge:
+                release = with_checksum_digest(pin, fetch_latest(repo, forge.rstrip("/") + "/api/v1", None, accept="application/json"), fetch_text)
+            else:
+                release = fetch_latest(repo, github_api, token)
+        except (OSError, ValueError) as error:  # HTTPError and URLError are OSErrors; a body that is not JSON
+            if index == 0 and not forge and _is_credential_problem(error):
+                raise  # a bad token or a spent rate limit is this job's problem, not the forge's: go red
+            first_error = first_error or error
+            if not forge and isinstance(error, urllib.error.HTTPError) and error.code in RUN_ENDING_STATUS:
+                run_ending = run_ending or error
+            continue
+        # an object without a tag (an error message sent with 200) is no answer: the next home is asked
+        if release is not None and release.get("tag_name"):
+            pin.via = _label(forge, repo) if index else ""
+            return release
+    if run_ending is not None:
+        raise run_ending  # nothing answered and GitHub refused this job: the run goes red, as before
+    if first_error is not None:
+        raise first_error
+    return None
+
+
+def _is_credential_problem(error: Exception) -> bool:
+    """A 401, a 429, or a 403 that says the rate limit is spent. Any other 403 (a repository GitHub has
+    disabled) is the forge refusing that runner, which the mirrors may answer."""
+    if not isinstance(error, urllib.error.HTTPError):
+        return False
+    if error.code in (401, 429):
+        return True
+    return error.code == 403 and error.headers is not None and error.headers.get("X-RateLimit-Remaining") == "0"
 
 
 def fetch_latest(repo: str, api: str, token: str | None, accept: str = "application/vnd.github+json") -> dict | None:
@@ -727,13 +782,14 @@ def main(argv: list[str]) -> int:
                 continue
             inner = hashed
         print(f"bump {pin.runner_id}: {pin.tag} -> {tag} ({why}{'; ' + asset if asset != pin.asset else ''}"
+              f"{'; from the mirror ' + pin.via if pin.via else ''}"
               f"{''.join(f'; {path} {digest}' for path, digest in inner.items())})")
         moves.append((pin, tag, sha, asset, inner))
 
     if args.report is not None:
         args.report.write_text(
             json.dumps([{"id": pin.runner_id, "repo": pin.index or pin.repo_label(), "from": pin.tag, "to": tag, "sha256": sha, "asset": asset,
-                         "files": inner}
+                         "files": inner, "via": pin.via}
                         for pin, tag, sha, asset, inner in moves], indent=1),
             encoding="utf-8",
         )
