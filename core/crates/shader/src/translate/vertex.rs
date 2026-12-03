@@ -116,6 +116,12 @@ pub fn link(vs: &Signature, outputs: &[VsOutput], ps: &Signature, inputs: &[PsIn
                     vs.elements.iter().find(|o| o.name.eq_ignore_ascii_case(&e.name) && o.semantic_index == e.semantic_index).ok_or_else(
                         || format!("the pixel shader reads {}{}, which the vertex shader doesn't write", e.name, e.semantic_index),
                     )?;
+                if e.mask & !o.mask != 0 {
+                    return Err(format!(
+                        "the pixel shader reads {}{} in components {:#x} of its register, which the vertex shader writes in {:#x}",
+                        e.name, e.semantic_index, e.mask, o.mask
+                    ));
+                }
                 if found.replace(o.register).is_some_and(|r| r != o.register) {
                     return Err(format!("the pixel shader's input register {row} packs outputs of different vertex registers"));
                 }

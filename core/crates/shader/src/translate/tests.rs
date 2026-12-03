@@ -738,4 +738,16 @@ fn vertex_parameters_link_to_pixel_inputs_by_semantic() {
         Err("the pixel shader reads NORMAL0, which the vertex shader doesn't write".into())
     );
     assert_eq!(super::link(&Signature::default(), &outputs, &ps_sig, &[input(1)]), Ok(vec![(5, 1)]), "by register");
+    let masked = |mut e: Element, mask| {
+        e.mask = mask;
+        e
+    };
+    let packed = Signature { elements: vec![masked(element("TEXCOORD", 0, 1), 0x3), masked(element("COLOR", 1, 1), 0xC)] };
+    let moved = Signature { elements: vec![masked(element("COLOR", 1, 0), 0x3)] };
+    assert_eq!(
+        super::link(&packed, &outputs, &moved, &[input(0)]),
+        Err("the pixel shader reads COLOR1 in components 0x3 of its register, which the vertex shader writes in 0xc".into())
+    );
+    let kept = Signature { elements: vec![masked(element("COLOR", 1, 0), 0x4)] };
+    assert_eq!(super::link(&packed, &outputs, &kept, &[input(0)]), Ok(vec![(5, 0)]), "a subset in place");
 }
