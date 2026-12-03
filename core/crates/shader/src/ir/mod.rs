@@ -9,6 +9,7 @@
 pub mod cfg;
 pub mod effects;
 pub mod halves;
+pub mod sources;
 
 pub use cfg::{Block, BlockId, Cond, Program, Term};
 pub use effects::{Effects, Reg};

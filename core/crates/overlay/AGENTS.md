@@ -8,7 +8,7 @@ root [AGENTS.md](../../../AGENTS.md).
 
 ## Owns
 
-The F3 overlay: panels (`ui.rs`), the frame-time graph's scale (`graph.rs`), input, and its own D3D12 renderer (`d3d12.rs`)
+The F3 overlay: panels (`ui.rs`, with the Title panel that draws the `TitleSection`s the executable hands it in `FrameInfo::title`), the frame-time graph's scale (`graph.rs`), input, the settings `overlay.scale` and `overlay.open` (open from the first frame) in `lib.rs`, and its own D3D12 renderer (`d3d12.rs`)
 
 ## Tests
 

@@ -8,6 +8,8 @@ mod cli;
 mod inspect;
 #[cfg(any(windows, test))]
 mod keys;
+#[cfg(any(windows, test))]
+mod panel;
 mod shaders;
 #[cfg(windows)]
 mod title;
