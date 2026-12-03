@@ -31,6 +31,8 @@ const WM_APP_FOCUS: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02a3;
 const FOLLOW_TIMER: usize = 1;
 const ASPECT: f64 = 16.0 / 9.0;
+/// The size a window of its own is made with.
+const SIZE: (i32, i32) = (1280, 720);
 
 struct State {
     tx: Sender<Event>,
@@ -68,11 +70,13 @@ impl Window {
         self.events.try_iter()
     }
 
+    /// Its client area, or the size it is made with while it has none (started minimized).
     pub fn client_size(&self) -> (u32, u32) {
         let mut r = RECT::default();
         // SAFETY: GetClientRect may be called from any thread.
         let _ = unsafe { GetClientRect(self.hwnd(), &mut r) };
-        ((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32)
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        if w > 0 && h > 0 { (w as u32, h as u32) } else { (SIZE.0 as u32, SIZE.1 as u32) }
     }
 
     /// Asks the window thread to take keyboard focus (the launcher's `focus` command).
@@ -117,7 +121,7 @@ fn run(parent: Option<HWND>, title: &str, tx: Sender<Event>, hwnd_tx: Sender<Opt
                 let (x, y, w, h) = letterbox(r.right - r.left, r.bottom - r.top, ASPECT);
                 (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, x, y, w.max(1), h.max(1))
             }
-            None => (WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 720),
+            None => (WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, SIZE.0, SIZE.1),
         };
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -174,7 +178,11 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             let _ = s.tx.send(e);
         };
         match msg {
-            WM_SIZE => send(Event::Resized { width: low(lparam).max(1) as u32, height: high(lparam).max(1) as u32 }),
+            // Minimized, the window keeps the size it had, so the title keeps drawing (and grabs
+            // keep taking) whole frames.
+            WM_SIZE if wparam.0 as u32 != SIZE_MINIMIZED && low(lparam) > 0 && high(lparam) > 0 => {
+                send(Event::Resized { width: low(lparam) as u32, height: high(lparam) as u32 })
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 send(Event::Key { vk: wparam.0 as u32, down: true });
                 return LRESULT(0);
@@ -243,6 +251,10 @@ fn follow(hwnd: HWND, s: &mut State) {
         }
         let mut r = RECT::default();
         let _ = GetClientRect(parent, &mut r);
+        if r.right <= r.left || r.bottom <= r.top {
+            // A minimized parent has no client area: the window keeps its place and size.
+            return;
+        }
         let placed = letterbox(r.right - r.left, r.bottom - r.top, ASPECT);
         if placed != s.placed {
             s.placed = placed;
