@@ -243,6 +243,9 @@ pub fn take_written(address: u64, len: u64) -> Vec<u64> {
 /// The Core's own write that won't fault (a `ReadFile` into title memory) is about to happen.
 #[cfg(windows)]
 pub fn writing(address: u64, len: u64) {
+    if STATS.armed.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     with(|p| p.writing(&windows_os::Host, address, len));
 }
 
