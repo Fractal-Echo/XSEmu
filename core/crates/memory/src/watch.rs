@@ -102,9 +102,9 @@ pub struct Pages {
     /// not, since a range armed while one runs mustn't take its pages away.
     writes: BTreeMap<u64, std::ops::Range<u64>>,
     next_write: u64,
-    /// The writes still under way after their call returned (an overlapped read), each with how
-    /// to tell it is done.
-    pending: Vec<(u64, Done)>,
+    /// The writes still under way after their call returned (an overlapped read), each with what
+    /// it belongs to (its `OVERLAPPED`) and how to tell it is done.
+    pending: Vec<(u64, u64, Done)>,
 }
 
 fn span(address: u64, len: u64) -> std::ops::Range<u64> {
@@ -145,13 +145,28 @@ impl Pages {
     /// Lets go of the pending writes that have finished.
     fn settle(&mut self) {
         let mut pending = std::mem::take(&mut self.pending);
-        pending.retain_mut(|(write, done)| {
+        pending.retain_mut(|(write, _, done)| {
             let finished = done();
             if finished {
                 self.written(*write);
             }
             !finished
         });
+        self.pending = pending;
+    }
+
+    /// `write` goes on after its call returned, until `done`; one still held for the same `owner`
+    /// has finished, since the owner is in use again.
+    pub fn pending(&mut self, write: u64, owner: u64, done: Done) {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.retain(|&(earlier, of, _)| {
+            if of == owner {
+                self.written(earlier);
+            }
+            of != owner
+        });
+        pending.push((write, owner, done));
         self.pending = pending;
     }
 
@@ -346,13 +361,13 @@ pub fn take_written(address: u64, len: u64) -> Vec<u64> {
 pub struct Writing(Option<u64>);
 
 impl Writing {
-    /// The write goes on after the call that started it returned (an overlapped read): its pages
-    /// stay held until `done` says it finished, which the next [`writing`], [`arm`] or
-    /// [`take_written`] asks.
-    pub fn until(mut self, done: impl FnMut() -> bool + Send + 'static) {
+    /// The write goes on after the call that started it returned (an overlapped read of
+    /// `owner`, its `OVERLAPPED`): its pages stay held until `done` says it finished, which the
+    /// next [`writing`], [`arm`] or [`take_written`] asks, or until `owner` starts another.
+    pub fn until(mut self, owner: u64, done: impl FnMut() -> bool + Send + 'static) {
         let _scope = owner_scope(Owner::TitleGraphics);
         if let Some(write) = self.0.take() {
-            with(|p| p.pending.push((write, Box::new(done))));
+            with(|p| p.pending(write, owner, Box::new(done)));
         }
     }
 }
@@ -571,7 +586,7 @@ mod tests {
         let held = p.writing(&fake, 0x1000, 0x10);
         let done = Arc::new(AtomicBool::new(false));
         let seen = done.clone();
-        p.pending.push((held, Box::new(move || seen.load(Ordering::Relaxed))));
+        p.pending(held, 0x40, Box::new(move || seen.load(Ordering::Relaxed)));
         assert_eq!(p.take_written(&fake, 0x1000, 0x1000), Vec::<u64>::new(), "the read is still pending");
         assert_eq!(fake.protection(0x1000), Some(RW));
         done.store(true, Ordering::Relaxed);
@@ -598,9 +613,21 @@ mod tests {
         let mut p = Pages::default();
         for _ in 0..3 {
             let write = p.writing(&fake, 0x1000, 0x10);
-            p.pending.push((write, Box::new(|| true)));
+            p.pending(write, 0x40, Box::new(|| true));
         }
         assert_eq!((p.pending.len(), p.writes.len()), (1, 1), "each new write settles the ones before it");
+    }
+
+    #[test]
+    fn a_read_reusing_an_overlapped_lets_the_earlier_one_go() {
+        let fake = os(&[(0x1000, RW), (0x2000, RW)]);
+        let mut p = Pages::default();
+        p.arm(&fake, 0x1000, 0x2000);
+        let first = p.writing(&fake, 0x1000, 0x10);
+        p.pending(first, 0x40, Box::new(|| false));
+        let second = p.writing(&fake, 0x2000, 0x10);
+        p.pending(second, 0x40, Box::new(|| false));
+        assert_eq!(p.take_written(&fake, 0x1000, 0x2000), [0x1000], "the first read is done; the second still runs");
     }
 
     #[test]

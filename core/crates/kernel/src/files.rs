@@ -467,14 +467,15 @@ extern "system" fn get_temp_path_w(len: u32, buffer: *mut u16) -> u32 {
 /// `ReadFile`, the host's, with the buffer counted written first where it is watched for writes
 /// (`xsemu_memory::watch`): the OS writes it from the kernel, which can't write an armed page.
 /// A read that returns before the OS has written its buffer holds the buffer's pages until its
-/// `OVERLAPPED` says it finished.
+/// `OVERLAPPED` says it finished, or is used for another read (which it can only be once this
+/// one finished).
 extern "system" fn read_file(file: isize, buffer: *mut c_void, len: u32, read: *mut u32, overlapped: *mut c_void) -> i32 {
     let held = xsemu_memory::watch::writing(buffer as u64, u64::from(len));
     // SAFETY: the host's ReadFile with the title's own arguments.
     let ok = unsafe { ReadFile(file, buffer, len, read, overlapped) };
     // SAFETY: this thread's last error, from the call just made.
     if ok == 0 && !overlapped.is_null() && unsafe { GetLastError() } == ERROR_IO_PENDING {
-        held.until(finished(overlapped));
+        held.until(overlapped as u64, finished(overlapped));
     }
     ok
 }
@@ -485,7 +486,7 @@ extern "system" fn read_file_ex(file: isize, buffer: *mut c_void, len: u32, over
     // SAFETY: the host's ReadFileEx with the title's own arguments.
     let ok = unsafe { ReadFileEx(file, buffer, len, overlapped, routine) };
     if ok != 0 {
-        held.until(finished(overlapped));
+        held.until(overlapped as u64, finished(overlapped));
     }
     ok
 }
