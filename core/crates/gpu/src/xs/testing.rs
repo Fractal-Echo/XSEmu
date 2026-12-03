@@ -455,8 +455,7 @@ mod resources {
     #[test]
     fn a_depth_target_shaders_also_write_is_made_without_its_uav() {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        const SITE: &str =
-            "ID3D12Device::CreateCommittedResource/CreatePlacedResource (a depth target shaders also write: made without its UAV)";
+        const SITE: &str = "ID3D12Device::CreateCommittedResource/CreatePlacedResource (a depth target shaders also write: made without its UAV, whose reads and writes are lost)";
         let Some(d) = title_device() else { return };
         let before = crate::xs::failures::count(SITE, crate::xs::com::E_NOTIMPL);
         let desc = D3D12_RESOURCE_DESC {
@@ -473,8 +472,14 @@ mod resources {
         assert!(crate::xs::failures::count(SITE, crate::xs::com::E_NOTIMPL) > before);
         run(&d, DIRECT, |l| {
             transition(l, &depth, 0x10, 0x8);
+            transition(l, &depth, 0x8, 0x8);
+            let f: unsafe extern "system" fn(*mut c_void, u32, *const Barrier) -> u64 = call(l.as_raw(), "ResourceBarrier");
+            let uav = Barrier { kind: 2, flags: 0, a: depth.as_raw(), b: 0, c: 0 };
+            // SAFETY: ResourceBarrier's shape, one UAV barrier.
+            unsafe { f(l.as_raw(), 1, &uav) };
             transition(l, &depth, 0x8, 0x10);
         });
+        crate::xs::entry::tests::assert_no_debug_errors();
     }
 
     /// A texture the title renders to and writes in R9G9B9E5_SHAREDEXP, which the host does neither with, is stored as

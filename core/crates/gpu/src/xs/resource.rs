@@ -417,12 +417,12 @@ pub fn host_desc(console: &D3D12_RESOURCE_DESC, gpu_only: bool, typed_uav: impl 
 }
 
 /// Logs a depth target the title also asked to write through UAVs, which the host makes without unordered access
-/// ([`states::host_resource_flags`]): the title's writes to it through shaders are lost.
+/// ([`states::host_resource_flags`]): its UAV views are null, so shaders' reads and writes through them are lost.
 fn depth_without_writes(console: &D3D12_RESOURCE_DESC) {
     if states::depth_written_by_shaders(console.Flags.0 as u32) {
         super::failures::failed(
             super::com::E_NOTIMPL,
-            "ID3D12Device::CreateCommittedResource/CreatePlacedResource (a depth target shaders also write: made without its UAV)",
+            "ID3D12Device::CreateCommittedResource/CreatePlacedResource (a depth target shaders also write: made without its UAV, whose reads and writes are lost)",
             || format!("{console:?}"),
         );
     }
