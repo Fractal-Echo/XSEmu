@@ -77,6 +77,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "gpu.lazy_pipelines",
+        group: "GPU",
+        label: "Build pipelines when first used",
+        help: "A pipeline is translated and compiled the first time a draw or dispatch binds it, not when the title creates it: titles create thousands they never draw with. The first draw with it is skipped under gpu.skip_compiling and gpu.async_pipelines; with async pipelines off it waits for the build. A program the translator refuses no longer fails the creation call: each draw with it is dropped, and the refusal is logged and counted at its first bind. Off builds each in its creation call.",
+        kind: Kind::Bool { default: true },
+        apply: Apply::Restart,
+    },
+    Def {
         id: "gpu.skip_compiling",
         group: "GPU",
         label: "Skip draws while pipelines compile",

@@ -1,6 +1,6 @@
 # Saves in XSEmu Launcher
 
-Open **Saves** to find slots by runner. The launcher shows the container name, the display name supplied by the game, the last modification time and the size of its stored blobs. The save adapters don't decode the game's mission, completion percentage, playtime or saved game version. The time is the last write, not playtime. If your game library has one installed version, the ZIP lists it separately as the installation version.
+Open **Saves** to find slots by runner. The page shows the saves of one game from the library; when the library holds more than one, pick it at the top. The launcher finds a game's save folders from its `MicrosoftGame.config`: the identity name, and the `<TitleId>`, which also gives the service config id (`00000000-0000-0000-0000-0000<title id>`). A game whose config has no `<TitleId>` isn't listed. The launcher shows the container name, the display name supplied by the game, the last modification time and the size of its stored blobs. The save adapters don't decode the game's mission, completion percentage, playtime or saved game version. The time is the last write, not playtime. If your game library has one installed version, the ZIP lists it separately as the installation version.
 
 Use **Transfer** to copy a slot to another supported runner, or **Share ZIP** to save an archive you can send. Share ZIPs contain the selected slot's original payload and can include private game state. The launcher never uploads them.
 

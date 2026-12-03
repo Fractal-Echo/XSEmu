@@ -13,6 +13,9 @@
 
 namespace {
 
+// A made-up title: the identity and title id its MicrosoftGame.config would name.
+const SaveTransfer::Title kTitle{QStringLiteral("ContosoStudios.SaveFixture"), QStringLiteral("1A2B3C4D"), QStringLiteral("Save Fixture")};
+
 Saves::Snapshot slot(const QByteArray& bytes)
 {
     return {QStringLiteral("SARC0015"), QStringLiteral("Fixture slot"), QDateTime::currentDateTimeUtc(),
@@ -24,6 +27,44 @@ Saves::Snapshot slot(const QByteArray& bytes)
 class TestSaveTransfer : public QObject {
     Q_OBJECT
 private slots:
+    // The title comes from a library game's MicrosoftGame.config: its identity names the Core's data
+    // folder, its <TitleId> the runners' data folder and, by the usual convention, the SCID.
+    void aGamesConfigNamesItsTitle()
+    {
+        Game game;
+        game.folder = QStringLiteral("/games/Save Fixture");
+        game.identityName = QStringLiteral("ContosoStudios.SaveFixture");
+        game.displayName = QStringLiteral("Save Fixture");
+        game.xboxTitleId = QStringLiteral("1a2b3c4d");
+        const auto title = SaveTransfer::titleOf(game);
+        QVERIFY(title);
+        QCOMPARE(title->package, QStringLiteral("ContosoStudios.SaveFixture"));
+        QCOMPARE(title->id, QStringLiteral("1A2B3C4D"));
+        QCOMPARE(title->name, QStringLiteral("Save Fixture"));
+        QCOMPARE(title->scid(), QStringLiteral("00000000-0000-0000-0000-00001a2b3c4d"));
+        game.xboxTitleId = QStringLiteral("0x00ABC12");
+        QCOMPARE(SaveTransfer::titleOf(game)->id, QStringLiteral("000ABC12"));
+        for (const QString& bad : {QString(), QStringLiteral("XYZ"), QStringLiteral("123456789"), QStringLiteral("0x")}) {
+            game.xboxTitleId = bad;
+            QVERIFY2(!SaveTransfer::titleOf(game), qPrintable(bad));
+        }
+        game.xboxTitleId = QStringLiteral("1A2B3C4D");
+        game.identityName.clear();
+        QVERIFY(!SaveTransfer::titleOf(game));
+
+        // two copies of a title are one title; a game without a title id is none
+        Game copy = game;
+        copy.identityName = QStringLiteral("ContosoStudios.SaveFixture");
+        copy.folder = QStringLiteral("/games/Save Fixture (copy)");
+        Game second = copy;
+        second.identityName = QStringLiteral("NorthwindInteractive.SignalGarden");
+        second.xboxTitleId = QStringLiteral("5A6D0C41");
+        const auto titles = SaveTransfer::titles({game, copy, copy, second});
+        QCOMPARE(titles.size(), 2);
+        QCOMPARE(titles.at(0).package, QStringLiteral("ContosoStudios.SaveFixture"));
+        QCOMPARE(titles.at(1).id, QStringLiteral("5A6D0C41"));
+    }
+
     void usesLauncherSavePaths()
     {
         QTemporaryDir temp;
@@ -35,7 +76,7 @@ private slots:
         QList<const RunnerSpec*> curated;
         for (const RunnerSpec& spec : Runners::curated())
             curated << &spec;
-        const auto targets = SaveTransfer::targets(settings, curated);
+        const auto targets = SaveTransfer::targets(kTitle, settings, curated);
         qsizetype usable = 0;
         for (const auto& target : targets) {
             if (target.runner == QLatin1String("xsemu")) {
@@ -45,7 +86,7 @@ private slots:
                 QVERIFY(!target.format);
             } else {
                 QCOMPARE(target.format, SaveStore::Format::Victory);
-                QVERIFY(target.root.startsWith(QDir(Paths::runnerDir(target.runner)).filePath(QStringLiteral("data/7952987A/saves/"))));
+                QVERIFY(target.root.startsWith(QDir(Paths::runnerDir(target.runner)).filePath(QStringLiteral("data/1A2B3C4D/saves/"))));
             }
             if (target.format)
                 ++usable;
@@ -57,13 +98,13 @@ private slots:
         QVERIFY(!QDir(temp.filePath(QStringLiteral("runners"))).exists());
 
         // the Cores 0.3.0 shipped are sources only, and only where their save folders exist
-        QVERIFY(SaveTransfer::retiredTargets(settings, curated).isEmpty());
-        const QString scid = QStringLiteral("00000000-0000-0000-0000-00007952987a");
-        const QString legacy = temp.filePath(QStringLiteral("core/") + SaveTransfer::titleId() + QStringLiteral("/gamesave/") + scid);
-        const QString bundled = QDir(Paths::runnerDir(QStringLiteral("xsemu-core"))).filePath(QStringLiteral("data/7952987A/saves/0009000000000001/") + scid);
+        QVERIFY(SaveTransfer::retiredTargets(kTitle, settings, curated).isEmpty());
+        const QString scid = QStringLiteral("00000000-0000-0000-0000-00001a2b3c4d");
+        const QString legacy = temp.filePath(QStringLiteral("core/ContosoStudios.SaveFixture/gamesave/") + scid);
+        const QString bundled = QDir(Paths::runnerDir(QStringLiteral("xsemu-core"))).filePath(QStringLiteral("data/1A2B3C4D/saves/0009000000000001/") + scid);
         QVERIFY(QDir().mkpath(legacy));
         QVERIFY(QDir().mkpath(bundled));
-        const auto retired = SaveTransfer::retiredTargets(settings, curated);
+        const auto retired = SaveTransfer::retiredTargets(kTitle, settings, curated);
         QCOMPARE(retired.size(), 2);
         QCOMPARE(retired.at(0).runner, QStringLiteral("xsemu-core"));
         QCOMPARE(retired.at(0).format, SaveStore::Format::Victory);
@@ -94,7 +135,7 @@ private slots:
         settings.setCustomRunner(custom->repo, source.toVariantMap());
         RunnerManager runners;
         runners.setSettings(&settings);
-        const auto targets = SaveTransfer::targets(settings, runners.specs());
+        const auto targets = SaveTransfer::targets(kTitle, settings, runners.specs());
         const SaveTransfer::Target* target = nullptr;
         for (const auto& candidate : targets) {
             if (candidate.runner == custom->id)
@@ -103,7 +144,7 @@ private slots:
         QVERIFY2(target, "the custom runner is in the transfer list");
         QCOMPARE(target->format, SaveStore::Format::Victory);
         QCOMPARE(QDir::cleanPath(target->root),
-                 QDir::cleanPath(QDir(Paths::runnerDir(custom->id)).filePath(QStringLiteral("data/7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a"))));
+                 QDir::cleanPath(QDir(Paths::runnerDir(custom->id)).filePath(QStringLiteral("data/1A2B3C4D/saves/0009000000000001/00000000-0000-0000-0000-00001a2b3c4d"))));
 
         // and a slot transfers into it with the same backup rule as a built-in runner
         const auto incoming = slot("custom runner data");
@@ -131,7 +172,7 @@ private slots:
         QList<const RunnerSpec*> curated;
         for (const RunnerSpec& spec : Runners::curated())
             curated << &spec;
-        const auto targets = SaveTransfer::targets(settings, curated);
+        const auto targets = SaveTransfer::targets(kTitle, settings, curated);
         qunsetenv("VICTORY_DATA_DIR");
         for (const auto& target : targets) {
             if (target.runner == QLatin1String("xvalkyrie") || target.runner == QLatin1String("openscarlett")) {

@@ -416,7 +416,7 @@ Still to come in Phase 4: the VRAM budget and residency (5.6), owner-tagged pool
 
 ## 13. Phase 3 as built so far
 
-Binding comes first, decided from the import census of a reference title and of the 16 DLLs it ships (587 imports from 68 modules in the executable, 8 of them console modules). `core/crates/kernel` answers every import in this order:
+Binding comes first, decided from the import census of reference titles and the DLLs they ship: hundreds of imports across dozens of modules, a handful of them console modules. `core/crates/kernel` answers every import in this order:
 
 1. The Core's own export table (`exports.rs`), keyed by module family and name. A family drops `.dll` and an API set's contract version, so one entry serves `api-ms-win-core-memory-l1-1-0` and `-l1-1-2`; ordinals are `#N`. The table can take over single functions of any module, a Windows one included (the loader functions, `VirtualAlloc`, threads), which is how the Core owns them while the rest of the module stays the host's.
 2. A DLL the title ships in its folder root (`dlls.rs`): the title's own copy wins over the host's, the VC runtime included. A DLL is loaded the first time an import needs it, in two halves (`lay_out`, or `map::stage` live, then `bind`): its exports are known before its own imports are bound through the same binder, so DLLs that import from each other, or from themselves, find each other. Forwarders are followed through the same order, at most 8 deep. `inspect` lays them out at their preferred bases; `inspect --map` maps and binds them.

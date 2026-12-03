@@ -36,14 +36,14 @@ public:
     {
         setObjectName(QStringLiteral("customRunnerDialog"));
         setTitle(QStringLiteral("Add custom runner"));
-        auto* hint = new Label(QStringLiteral("Paste the URL of a public GitHub repository with the VIctory Rust workspace layout, or build from a folder on this PC."),
+        auto* hint = new Label(QStringLiteral("Paste the URL of a public GitHub repository with the community runtime's Rust workspace layout, or build from a folder on this PC."),
                                Label::Style::Small, Theme::Role::Text2);
         hint->setWordWrap(true);
         body()->addWidget(hint);
         body()->addSpacing(12);
         m_url->setObjectName(QStringLiteral("customRunnerUrl"));
         m_url->setAccessibleName(QStringLiteral("GitHub repository URL or local folder"));
-        m_url->setPlaceholderText(QStringLiteral("https://github.com/owner/repository or C:\\Games\\VIctory-NVIDIA"));
+        m_url->setPlaceholderText(QStringLiteral("https://github.com/owner/repository or C:\\Games\\my-runner"));
         m_url->setProperty("framed", true);
         m_url->setMaxLength(260);
         body()->addWidget(m_url);
@@ -51,7 +51,7 @@ public:
         local->setObjectName(QStringLiteral("customRunnerLocal"));
         body()->addWidget(local);
         connect(local, &Button::clicked, this, [this] {
-            const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Pick a VIctory-compatible source folder"));
+            const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Pick a community-runtime source folder"));
             if (dir.isEmpty())
                 return;
             m_url->setText(QDir::toNativeSeparators(dir));
@@ -198,7 +198,7 @@ private:
             request(QStringLiteral("/git/trees/%1?recursive=1").arg(pin->tree), [this, source, pin = *pin](const QJsonObject& tree) mutable {
                 bool needsTables = false;
                 if (tree.value(QStringLiteral("sha")).toString() != pin.tree || !CustomRunner::matchesVictory(tree, &needsTables)) {
-                    failed(QStringLiteral("This commit doesn’t match the supported VIctory workspace. It needs a Cargo lockfile and the VIctory app and format crates."));
+                    failed(QStringLiteral("This commit doesn’t match the supported community-runtime workspace. It needs a Cargo lockfile and the runtime's app and format crates."));
                     return;
                 }
                 source.insert(QStringLiteral("needsTables"), needsTables);
@@ -210,7 +210,7 @@ private:
                     m_url->setReadOnly(false);
                     m_action->setText(QStringLiteral("Build and install"));
                     m_action->setEnabled(pin.isPinned());
-                    m_status->setText(QStringLiteral("VIctory layout found at commit %1.\n\n%2").arg(
+                    m_status->setText(QStringLiteral("Community-runtime layout found at commit %1.\n\n%2").arg(
                         pin.commit, pin.isPinned()
                             ? QStringLiteral("Build and install compiles victory.exe on this PC. The project and its dependencies can run code during the build. Continue only if you trust this source. The executable won’t launch automatically.")
                             : QStringLiteral("Building this runner requires 64-bit Windows.")));
@@ -244,12 +244,12 @@ private:
         ++m_inspectGeneration; // a picked folder wins over any pending GitHub check
         const QString dir = CustomRunner::localDir(m_url->text());
         if (dir.isEmpty()) {
-            failed(QStringLiteral("Use a repository URL such as https://github.com/owner/repository, or pick a folder with the VIctory Rust workspace layout."));
+            failed(QStringLiteral("Use a repository URL such as https://github.com/owner/repository, or pick a folder with the community runtime's Rust workspace layout."));
             return;
         }
         bool needsTables = false;
         if (!CustomRunner::matchesVictoryLocal(dir, &needsTables)) {
-            failed(QStringLiteral("This folder doesn’t match the supported VIctory workspace. It needs a Cargo lockfile and the VIctory app and format crates."));
+            failed(QStringLiteral("This folder doesn’t match the supported community-runtime workspace. It needs a Cargo lockfile and the runtime's app and format crates."));
             return;
         }
         QFile mainRs(QDir(dir).filePath(QStringLiteral("apps/victory/src/main.rs")));
@@ -273,7 +273,7 @@ private:
         m_url->setReadOnly(false);
         m_action->setText(QStringLiteral("Build and install"));
         m_action->setEnabled(true);
-        m_status->setText(QStringLiteral("VIctory layout found in %1.\n\nBuild and install compiles victory.exe on this PC. The project and its dependencies can run code during the build. Continue only if you trust this source. The executable won’t launch automatically.").arg(QDir::toNativeSeparators(dir)));
+        m_status->setText(QStringLiteral("Community-runtime layout found in %1.\n\nBuild and install compiles victory.exe on this PC. The project and its dependencies can run code during the build. Continue only if you trust this source. The executable won’t launch automatically.").arg(QDir::toNativeSeparators(dir)));
     }
 
     Services& m_services;

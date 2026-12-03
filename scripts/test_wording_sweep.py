@@ -57,6 +57,20 @@ class Rules(unittest.TestCase):
     def test_cpp_string_literals(self) -> None:
         source = 'f(QStringLiteral("one"), "two \\"quoted\\"", \'c\'); // "comment"'
         self.assertEqual(wording_sweep.cpp_string_literals(source)[:2], ["one", 'two \\"quoted\\"'])
+        self.assertEqual(wording_sweep.cpp_string_literals(source), ["one", 'two \\"quoted\\"'])
+        raw = 'QRegularExpression(QStringLiteral(R"((?<![\\w.-])x(/[^\\s\'"<>]*)?)")); /* "skipped" */ u"after"_s;'
+        self.assertEqual(wording_sweep.cpp_string_literals(raw), ['(?<![\\w.-])x(/[^\\s\'"<>]*)?', "after"])
+
+    def test_prefixed_raw_strings_and_digit_separators(self) -> None:
+        source = 'int n = 1\'000; f(u8R"x(a"b)x", LR"(c)"); g("d");'
+        self.assertEqual(wording_sweep.cpp_string_literals(source), ['a"b', "c", "d"])
+
+    def test_project_names_stay_in_addresses_but_not_in_what_people_see(self) -> None:
+        name = next(r["name"] for r in catalog()["runners"] if r["id"] == "mandy")
+        self.assertEqual(wording_sweep.display_name_hits(name), [])
+        repo = next(r["repo"] for r in catalog()["runners"] if r["id"] == "mandy")
+        self.assertEqual(wording_sweep.display_name_hits(f"https://github.com/{repo}"), [])
+        self.assertTrue(wording_sweep.display_name_hits(repo))
 
     def test_the_table_lists_files_with_hits_or_kept_names(self) -> None:
         results = {"a.md": wording_sweep.FileHits(kept={"URL": 2}), "b.md": wording_sweep.FileHits(kept={"project name": 1})}

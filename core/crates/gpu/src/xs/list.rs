@@ -368,10 +368,10 @@ impl Recorder {
         };
         let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
         let pso = &pipeline.inner;
-        let Programs::Compute { program, threads } = &*pso.programs else {
+        let (programs, host) = pso.bind()?;
+        let Programs::Compute { program, threads } = programs else {
             return Err((E_INVALIDARG, "the pipeline set is a graphics pipeline".into()));
         };
-        let host = pso.host()?;
         let (user, bindings) = self.bind(true, &program.layout, HwStage::Cs, &program.heap_slots, pso.table_spans()).map_err(|dword| {
             (E_NOTIMPL, format!("the program's root layout reaches user-data dword {dword}, past the compute stage's registers"))
         })?;
@@ -420,13 +420,13 @@ impl Recorder {
         };
         let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
         let _scope = owner_scope(Owner::GpuObjects);
-        let Programs::Graphics(stages) = &*pipeline.inner.programs else {
+        let (programs, host) = pipeline.inner.bind()?;
+        let Programs::Graphics(stages) = programs else {
             return Err((E_INVALIDARG, "the pipeline set is a compute pipeline".into()));
         };
-        let host = pipeline.inner.host()?;
         let mut b0s = Vec::with_capacity(stages.len());
         let mut shared: Option<Bindings> = None;
-        for (stage, program) in stages {
+        for (stage, program) in stages.iter() {
             let (user, bindings) = self
                 .bind(false, &program.layout, hardware(*stage), &program.heap_slots, pipeline.inner.table_spans())
                 .map_err(|dword| {

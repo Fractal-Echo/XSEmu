@@ -270,7 +270,8 @@ QProcessEnvironment RunnerSpec::processEnvironment(const QList<QPair<QString, QS
     }
     all += settingEnvironment(overrides);
     bool victory = executable.startsWith(QLatin1String("victory"), Qt::CaseInsensitive)
-                   || this->name.contains(QStringLiteral("VIctory"), Qt::CaseInsensitive);
+                   || this->name.contains(QLatin1String("victory"), Qt::CaseInsensitive)
+                   || repo.contains(QLatin1String("victory"), Qt::CaseInsensitive) || id.startsWith(QLatin1String("victory"));
     for (const auto& [name, value] : all) {
         const QString v = expand(value, values);
         env.insert(name, v);
