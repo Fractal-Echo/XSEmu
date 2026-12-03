@@ -395,7 +395,8 @@ impl Warp {
             start_instance: 0,
             clock: 0,
             first_vertex: 0,
-            reserved: [0; 3],
+            null_view: NULL_VIEW,
+            reserved: [0; 2],
             vertex_buffers,
         };
         let resource_remap = if bound.remap.is_empty() { &[NULL_VIEW][..] } else { bound.remap };

@@ -759,6 +759,8 @@ pub fn suite() -> Vec<Case> {
     out.extend(dpp_cases());
     out.extend(sdwa_cases());
     out.extend(shift64_cases());
+    out.extend(bit_scan_cases());
+    out.extend(cube_cases());
     out.extend(permlane_cases());
     out.extend(exports());
     out.extend(compressed_exports());
@@ -1200,6 +1202,210 @@ fn format_cases() -> Vec<Case> {
         out.push(case(format!("formats-picked-{}", if wave == Wave::W64 { 64 } else { 32 }), wave, code.clone(), dump.clone()));
     }
     out.extend(norm_cases());
+    out.extend(typed_store_cases());
+    out
+}
+
+/// fp32 values a typed store's packing turns on: zeros of both signs, ties of the scaled forms, the ends of each
+/// range and past them, infinities, NaNs (one signalling), denormals of fp32 and of the small floats, and values just
+/// under and at the largest finite half.
+const PACKED_FLOATS: [u32; 34] = [
+    0,
+    0x8000_0000,
+    0x3F00_0000,
+    0x3F80_0000,
+    0xBF80_0000,
+    0x3FC0_0000,
+    0xBFC0_0000,
+    0x4020_0000,
+    0x42FF_0000,
+    0xC300_8000,
+    0x437F_8000,
+    0x477F_FF80,
+    0x4788_B800,
+    0xC788_B800,
+    0x4E6E_6B28,
+    0xCE6E_6B28,
+    0x7F80_0000,
+    0xFF80_0000,
+    0x7FC0_0000,
+    0xFFC0_0001,
+    0x7F80_0001,
+    0x3580_0000,
+    0x3800_0000,
+    0x387F_C000,
+    0x477F_E000,
+    0x477F_F000,
+    0x477F_EFFF,
+    0x3EAA_AAAB,
+    0xBEAA_AAAB,
+    0x3F7F_BE77,
+    0x3B40_C0C1,
+    0x3790_0000,
+    0x0000_0001,
+    0x4780_0000,
+];
+
+/// f16 values a D16 store widens: ones, infinities, NaNs (one signalling), denormals, the largest finite half and 255.
+const PACKED_HALVES: [u16; 14] =
+    [0x3C00, 0xBC00, 0x7C00, 0xFC00, 0x7E00, 0x7C01, 0x0001, 0x8001, 0x3800, 0x5BF8, 0x7BFF, 0x3555, 0, 0x8000];
+
+/// Typed stores: every buffer format through a V#, from the same four channels in each lane (the values in
+/// [`PACKED_FLOATS`], then random floats and random bits), 16 bytes a lane with the last lane's element past the range
+/// for the wider formats; then elements of one and two bytes that share dwords with other lanes' (one across the page
+/// boundary, one off a dword), a structured buffer with the instruction's format at a 2-byte alignment past its records,
+/// DST_SEL scattering channels and leaving channels unwritten, fewer and more channels than the format has, D16 stores
+/// of [`PACKED_HALVES`] and random halves into float, integer and scaled formats, and a store under a partial EXEC; and
+/// D16 loads of float and integer formats into VGPRs holding a marker, the halves they don't write kept, past a V#'s
+/// range, and with DST_SEL constants.
+fn typed_store_cases() -> Vec<Case> {
+    use Operand::*;
+    let (s, v) = (Sgpr, Vgpr);
+    let identity = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    let vsharp = |a: &mut Asm, at: u8, stride: u32, records: u32, word3: u32| {
+        a.sop1("s_mov_b32", s(at), s(0));
+        a.sop2("s_or_b32", s(at + 1), s(1), Literal(stride << 16));
+        a.sop1("s_mov_b32", s(at + 2), Literal(records));
+        a.sop1("s_mov_b32", s(at + 3), Literal(word3));
+    };
+    let mut r = generate::Rng::new(91);
+    let mut floats: Vec<u32> = PACKED_FLOATS.to_vec();
+    while floats.len() < 160 {
+        let x = (r.word() % (1 << 24)) as f32 / (1 << 22) as f32 - 2.0;
+        floats.push(x.to_bits());
+    }
+    while floats.len() < 256 {
+        floats.push(r.word() as u32);
+    }
+    let mut halves: Vec<u16> = PACKED_HALVES.to_vec();
+    while halves.len() < 512 {
+        halves.push(r.word() as u16);
+    }
+    let mut memory: Vec<u8> = (0..0x2000).map(|_| r.word() as u8).collect();
+    memory[..1024].copy_from_slice(&floats.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
+    let case = |name: String, wave, code: Vec<u32>, dump: Vec<Operand>, memory: Vec<u8>| Case {
+        pixel: None,
+        name,
+        code,
+        wave,
+        threads: 64,
+        groups: 1,
+        user_data: vec![RANGE_PAGE as u32, (RANGE_PAGE >> 32) as u32],
+        floats: vec![false; dump.len()],
+        dump,
+        memory: vec![(RANGE_PAGE, memory)],
+        images: Vec::new(),
+    };
+    let mut out = Vec::new();
+    for (part, formats) in [(0, 1..=38u32), (1, 39..=77)] {
+        let mut a = Asm::new();
+        a.v("v_lshlrev_b32", 1, &[Int(4), v(0)]);
+        vsharp(&mut a, 8, 0, 1024, identity | 3 << 28);
+        a.buffer("buffer_load_dwordx4", 4, 1, 8, Null, 0, false, true);
+        for (k, f) in formats.enumerate() {
+            let at = 1024 * (k as u32 + 1);
+            a.sop1("s_mov_b32", s(10), Literal(at + 1016));
+            a.sop1("s_mov_b32", s(11), Literal(f << 12 | identity | 3 << 28));
+            a.sop1("s_mov_b32", s(12), Literal(at));
+            a.buffer("buffer_store_format_xyzw", 4, 1, 8, Sgpr(12), 0, false, true);
+        }
+        let code = a.finish();
+        let mut memory = memory.clone();
+        memory.resize(1024 * 40, 0x5A);
+        for wave in [Wave::W32, Wave::W64] {
+            let name = format!("typed-stores-{part}-{}", wave.lanes());
+            out.push(case(name, wave, code.clone(), (4..8).map(v).collect(), memory.clone()));
+        }
+    }
+    memory[0x100..0x500].copy_from_slice(&floats.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>());
+    memory[0xE00..0x1200].copy_from_slice(&halves.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>());
+    let mut a = Asm::new();
+    a.v("v_lshlrev_b32", 1, &[Int(4), v(0)]);
+    vsharp(&mut a, 8, 0, 0x1200, identity | 3 << 28);
+    a.buffer("buffer_load_dwordx4", 4, 1, 8, Null, 0x100, false, true);
+    a.buffer("buffer_load_dwordx4", 12, 1, 8, Null, 0xE00, false, true);
+    let raw = |a: &mut Asm, at: u32, records: u32, format: u32, sel: u32| {
+        a.sop1("s_mov_b32", s(10), Literal(at + records));
+        a.sop1("s_mov_b32", s(11), Literal(format << 12 | sel | 3 << 28));
+        a.sop1("s_mov_b32", s(16), Literal(at));
+    };
+    let by = |a: &mut Asm, k: u32, add: u32| {
+        a.v("v_mul_lo_u32", 2, &[v(0), Int(k as i8)]);
+        if add != 0 {
+            a.v("v_add_nc_u32", 2, &[Int(add as i8), v(2)]);
+        }
+    };
+    by(&mut a, 1, 0);
+    raw(&mut a, 0x20, 60, 1, identity);
+    a.buffer("buffer_store_format_x", 4, 2, 8, Sgpr(16), 0, false, true);
+    by(&mut a, 3, 1);
+    raw(&mut a, 0x500, 190, 19, identity);
+    a.buffer("buffer_store_format_xy", 5, 2, 8, Sgpr(16), 0, false, true);
+    vsharp(&mut a, 20, 10, 50, identity | 1 << 28);
+    a.sop1("s_mov_b32", s(16), Literal(0x600));
+    a.buffer("tbuffer_store_format_xyzw", 4, 0, 20, Sgpr(16), 2, true, false);
+    a.format(71);
+    by(&mut a, 4, 0);
+    raw(&mut a, 0x800, 0x100, 56, 6 | 5 << 3 | 4 << 6 | 7 << 9);
+    a.buffer("buffer_store_format_xyzw", 4, 2, 8, Sgpr(16), 0, false, true);
+    by(&mut a, 8, 0);
+    raw(&mut a, 0x900, 0x200, 69, 4 | 1 << 3 | 5 << 9);
+    a.buffer("buffer_store_format_xyzw", 4, 2, 8, Sgpr(16), 0, false, true);
+    raw(&mut a, 0xB00, 0x200, 65, identity);
+    a.buffer("buffer_store_format_xyz", 4, 2, 8, Sgpr(16), 0, false, true);
+    raw(&mut a, 0x1200, 0x200, 65, identity);
+    a.buffer("buffer_store_format_d16_xyzw", 12, 2, 8, Sgpr(16), 0, false, true);
+    raw(&mut a, 0x1400, 0x200, 64, identity);
+    a.buffer("buffer_store_format_d16_xy", 14, 2, 8, Sgpr(16), 0, false, true);
+    by(&mut a, 4, 0);
+    raw(&mut a, 0xD00, 0x100, 22, identity);
+    a.buffer("buffer_store_format_xyzw", 6, 2, 8, Sgpr(16), 0, false, true);
+    raw(&mut a, 0x1A00, 0x100, 0, identity);
+    a.buffer("tbuffer_store_format_d16_xyzw", 12, 2, 8, Sgpr(16), 0, false, true);
+    a.format(59);
+    by(&mut a, 2, 0);
+    raw(&mut a, 0x1600, 0x7E, 0, identity);
+    a.buffer("tbuffer_store_format_d16_x", 15, 2, 8, Sgpr(16), 0, false, true);
+    a.format(12);
+    raw(&mut a, 0x1680, 0x80, 13, identity);
+    a.buffer("buffer_store_format_d16_hi_x", 15, 2, 8, Sgpr(16), 0, false, true);
+    by(&mut a, 12, 0);
+    raw(&mut a, 0x1700, 0x300, 72, identity);
+    a.buffer("buffer_store_format_d16_xyz", 12, 2, 8, Sgpr(16), 0, false, true);
+    a.sop1("s_mov_b64", s(24), ExecLo);
+    a.sop1("s_mov_b32", ExecLo, Literal(0x5555_5555));
+    a.sop1("s_mov_b32", ExecHi, Literal(0x0F0F_0F0F));
+    by(&mut a, 4, 0);
+    raw(&mut a, 0x1B00, 0x100, 24, identity);
+    a.buffer("buffer_store_format_xy", 6, 2, 8, Sgpr(16), 0, false, true);
+    a.sop1("s_mov_b64", ExecLo, s(24));
+    for r in 20..30 {
+        a.v("v_add_nc_u32", r, &[Literal(0xA5A5_0000 | u32::from(r) << 8), v(0)]);
+    }
+    by(&mut a, 8, 0);
+    raw(&mut a, 0x1C00, 480, 65, identity);
+    a.buffer("buffer_load_format_d16_xyzw", 20, 2, 8, Sgpr(16), 0, false, true);
+    by(&mut a, 4, 0);
+    raw(&mut a, 0x1C00, 0x100, 61, identity);
+    a.buffer("buffer_load_format_d16_xyz", 22, 2, 8, Sgpr(16), 0, false, true);
+    raw(&mut a, 0x1C00, 0x100, 36, identity);
+    a.buffer("buffer_load_format_d16_xy", 24, 2, 8, Sgpr(16), 0, false, true);
+    raw(&mut a, 0x1C00, 0x100, 22, identity);
+    a.buffer("buffer_load_format_d16_x", 25, 2, 8, Sgpr(16), 0, false, true);
+    by(&mut a, 2, 0);
+    raw(&mut a, 0x1C00, 0x80, 11, identity);
+    a.buffer("buffer_load_format_d16_hi_x", 26, 2, 8, Sgpr(16), 0, false, true);
+    by(&mut a, 16, 0);
+    raw(&mut a, 0x1C00, 0x400, 0, 6 | 1 << 3 | 4 << 9);
+    a.buffer("tbuffer_load_format_d16_xyzw", 27, 2, 8, Sgpr(16), 0, false, true);
+    a.format(77);
+    raw(&mut a, 0x1C00, 0x400, 0, 5 | 1 << 3);
+    a.buffer("tbuffer_load_format_d16_xy", 29, 2, 8, Sgpr(16), 0, false, true);
+    a.format(75);
+    let code = a.finish();
+    for wave in [Wave::W32, Wave::W64] {
+        out.push(case(format!("typed-stores-picked-{}", wave.lanes()), wave, code.clone(), (20..30).map(v).collect(), memory.clone()));
+    }
     out
 }
 
@@ -1378,6 +1584,142 @@ fn shift64_cases() -> Vec<Case> {
                 groups: 1,
                 user_data: vec![0xF00D_CAFE, 0x8123_4567],
                 floats: vec![false; dump.len()],
+                dump,
+                memory: Vec::new(),
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// What the bit-scan cases scan: zero, all ones, each end and each side of the dword boundary, of either sign.
+pub const BIT_SCAN_VALUES: [u64; 10] = [
+    0,
+    u64::MAX,
+    0x8000_0000_0000_0000,
+    0x0000_0001_0000_0000,
+    0x0000_0000_8000_0000,
+    0xFFFF_FFFF_7FFF_FFFF,
+    0xFFFF_FFFE_FFFF_FFFF,
+    1,
+    0xFFFF_FFFF_FFFF_FFFE,
+    0x7FFF_FFFF_FFFF_FFFF,
+];
+
+/// The constant sources the bit-scan cases scan after [`BIT_SCAN_VALUES`]: inline integers sign-extended, literals
+/// sign-extended for `s_flbit_i32_i64` and zero-extended otherwise.
+pub const BIT_SCAN_CONSTANTS: [(&str, Operand); 7] = [
+    ("s_flbit_i32_i64", Operand::Int(-5)),
+    ("s_flbit_i32_i64", Operand::Literal(0x4000_0000)),
+    ("s_flbit_i32_i64", Operand::Literal(0x8000_0000)),
+    ("s_ff0_i32_b64", Operand::Literal(0xFFFF_FFFF)),
+    ("s_ff1_i32_b64", Operand::Int(-16)),
+    ("s_flbit_i32_b64", Operand::Literal(0x8000_0000)),
+    ("s_bitreplicate_b64_b32", Operand::Literal(0x0001_8000)),
+];
+
+/// The 64-bit scalar bit scans (`s_ff0_i32_b64`, `s_ff1_i32_b64`, `s_flbit_i32_b64`, `s_flbit_i32_i64`) and
+/// `s_bitreplicate_b64_b32` of each of [`BIT_SCAN_VALUES`] in an SGPR pair (the low dword replicated), six dwords a
+/// value, then each of [`BIT_SCAN_CONSTANTS`].
+fn bit_scan_cases() -> Vec<Case> {
+    use Operand::*;
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let mut a = Asm::new();
+            let mut n = 1u8;
+            let mut out = |a: &mut Asm, count: u8| {
+                for k in 0..count {
+                    a.v("v_mov_b32", n + k, &[Sgpr(20 + k)]);
+                }
+                n += count;
+            };
+            for x in BIT_SCAN_VALUES {
+                a.sop1("s_mov_b32", Sgpr(10), Literal(x as u32));
+                a.sop1("s_mov_b32", Sgpr(11), Literal((x >> 32) as u32));
+                for (k, name) in ["s_ff0_i32_b64", "s_ff1_i32_b64", "s_flbit_i32_b64", "s_flbit_i32_i64"].into_iter().enumerate() {
+                    a.sop1(name, Sgpr(20 + k as u8), Sgpr(10));
+                }
+                a.sop1("s_bitreplicate_b64_b32", Sgpr(24), Sgpr(10));
+                out(&mut a, 6);
+            }
+            for (name, x) in BIT_SCAN_CONSTANTS {
+                a.sop1(name, Sgpr(20), x);
+                out(&mut a, if name == "s_bitreplicate_b64_b32" { 2 } else { 1 });
+            }
+            let dump: Vec<Operand> = (1..n).map(Vgpr).collect();
+            Case {
+                pixel: None,
+                name: format!("bit-scan-{}", wave.lanes()),
+                code: a.finish(),
+                wave,
+                threads: 64,
+                groups: 1,
+                user_data: Vec::new(),
+                floats: vec![false; dump.len()],
+                dump,
+                memory: Vec::new(),
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// What the cube cases take, each in every lane: (x, y, z) with each axis major, of each sign, ties (z over y over x),
+/// zeros of both signs and a NaN.
+pub const CUBE_DIRECTIONS: [[f32; 3]; 8] = [
+    [1.0, 2.0, 3.0],
+    [1.0, 2.0, -3.0],
+    [3.0, -3.0, 1.0],
+    [-3.0, 1.0, 3.0],
+    [-4.0, 1.0, 2.0],
+    [4.0, 1.0, 2.0],
+    [0.0, 0.0, -0.0],
+    [f32::NAN, 1.0, 2.0],
+];
+
+/// The cube-map operations, `v_cubeid_f32`, `v_cubesc_f32`, `v_cubetc_f32` and `v_cubema_f32` in that order: of each
+/// of [`CUBE_DIRECTIONS`], then of a direction each lane hashes from whole numbers in [-4, 3] (so ties and zeros come
+/// up), plain and with `neg` and `abs` on sources.
+fn cube_cases() -> Vec<Case> {
+    use Operand::*;
+    let v = Vgpr;
+    const CUBE: [&str; 4] = ["v_cubeid_f32", "v_cubesc_f32", "v_cubetc_f32", "v_cubema_f32"];
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let mut a = Asm::new();
+            let mut n = 10u8;
+            for d in CUBE_DIRECTIONS {
+                for (k, c) in d.into_iter().enumerate() {
+                    a.v("v_mov_b32", 1 + k as u8, &[Literal(c.to_bits())]);
+                }
+                for name in CUBE {
+                    a.v3(name, n, None, &[v(1), v(2), v(3)], 0, 0);
+                    n += 1;
+                }
+            }
+            a.v("v_mul_lo_u32", 4, &[v(0), Literal(0x9E37_79B9)]);
+            for k in 0..3u8 {
+                a.v3("v_bfe_i32", 1 + k, None, &[v(4), Int(20 + 3 * k as i8), Int(3)], 0, 0);
+                a.v("v_cvt_f32_i32", 1 + k, &[v(1 + k)]);
+            }
+            for (neg, abs) in [(0, 0), (0b101, 0b010)] {
+                for name in CUBE {
+                    a.v3(name, n, None, &[v(1), v(2), v(3)], neg, abs);
+                    n += 1;
+                }
+            }
+            let dump: Vec<Operand> = (10..n).map(v).collect();
+            Case {
+                pixel: None,
+                name: format!("cube-{}", wave.lanes()),
+                code: a.finish(),
+                wave,
+                threads: 64,
+                groups: 1,
+                user_data: Vec::new(),
+                floats: (10..n).map(|r| (r - 10) % 4 == 3).collect(),
                 dump,
                 memory: Vec::new(),
                 images: Vec::new(),
