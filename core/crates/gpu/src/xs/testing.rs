@@ -463,6 +463,32 @@ mod resources {
                 clear(l.as_raw(), second, 3, 1.0, 0, 0, std::ptr::null());
             }
         });
+        crate::xs::entry::tests::assert_no_debug_errors();
+
+        type Footprints = unsafe extern "system" fn(
+            *mut c_void,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            u32,
+            u64,
+            *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+            *mut u32,
+            *mut u64,
+            *mut u64,
+        );
+        let footprints: Footprints = call(d.as_raw(), "GetCopyableFootprints");
+        let desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT(118), Flags: D3D12_RESOURCE_FLAGS(0x2), ..target(64) };
+        let mut layouts = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
+        let (mut rows, mut row_bytes, mut total) = ([0u32; 2], [0u64; 2], 0u64);
+        // SAFETY: GetCopyableFootprints' shape, with out arrays of two entries.
+        unsafe { footprints(d.as_raw(), &desc, 0, 2, 0, layouts.as_mut_ptr(), rows.as_mut_ptr(), row_bytes.as_mut_ptr(), &mut total) };
+        assert_eq!(row_bytes, [128, 64], "2-byte depth, then 1-byte stencil");
+        assert_eq!(rows, [64, 64]);
+        let [depth_plane, stencil_plane] = layouts;
+        assert_eq!(depth_plane.Offset, 0);
+        assert_eq!(stencil_plane.Offset, (u64::from(depth_plane.Footprint.RowPitch) * 63 + 128).next_multiple_of(512));
+        assert_eq!(total, stencil_plane.Offset + u64::from(stencil_plane.Footprint.RowPitch) * 63 + 64);
+        assert_eq!((depth_plane.Footprint.Format.0, stencil_plane.Footprint.Format.0), (118, 118));
     }
 
     /// Depth targets are typeless on the host, so shaders can read them, and a depth view the title

@@ -225,26 +225,38 @@ pub fn host_depth(dxgi: u32) -> u32 {
 }
 
 /// The console's 16-bit depth format with a stencil plane, and its views of the depth and the stencil plane.
-const D16_UNORM_S8_UINT: u32 = 118;
+pub const D16_UNORM_S8_UINT: u32 = 118;
 const R16_UNORM_X8_TYPELESS: u32 = 119;
 const X16_TYPELESS_G8_UINT: u32 = 120;
 
+/// The console's views of a [`D16_UNORM_S8_UINT`] texture's depth and stencil planes, by the member of the host's
+/// `R24G8_TYPELESS` family, where the texture is stored, that reads each.
+const STORED_DEPTH_VIEWS: [(u32, u32); 2] = [(R16_UNORM_X8_TYPELESS, 46), (X16_TYPELESS_G8_UINT, 47)];
+
 /// The member of the host's `R24G8_TYPELESS` family a view of a [`D16_UNORM_S8_UINT`] texture stored in it reads as,
-/// for the GFX10 format `gfx10` of the console's view of its depth or its stencil plane.
+/// for the GFX10 format `gfx10` of the console's view of its depth or its stencil plane. The host's own D24S8
+/// textures take these views too, which the console never asks of them.
 fn stored_depth_view(gfx10: u32, resource: u32) -> Option<u32> {
     if resource != 44 {
         return None;
     }
-    [(R16_UNORM_X8_TYPELESS, 46), (X16_TYPELESS_G8_UINT, 47)]
+    STORED_DEPTH_VIEWS.into_iter().find(|&(console, _)| reads_as(console, gfx10)).map(|(_, host)| host)
+}
+
+/// The console view of a [`D16_UNORM_S8_UINT`] plane a host view in `view` reads for the GFX10 format `gfx10`; none
+/// where the view reads `gfx10` itself.
+fn stored_depth_console(gfx10: u32, view: u32) -> Option<u32> {
+    STORED_DEPTH_VIEWS
         .into_iter()
-        .find(|&(console, _)| reads_as(console, gfx10))
-        .map(|(_, host)| host)
+        .find(|&(console, host)| host == view && reads_as(console, gfx10) && !reads_as(view, gfx10))
+        .map(|(console, _)| console)
 }
 
 /// Formats the console renders to and writes through UAVs that the host doesn't take for both, by the host format
 /// a texture of one is stored in when the title renders to or writes it: a wider format holding the same colour
 /// channels, and whether the console's format has alpha too. The host has no typed UAVs of the shared exponent or
-/// of the 16-bit BGR formats, and renders to the 16-bit ones only where the adapter says so.
+/// of the 16-bit BGR formats, and renders to the 16-bit ones only where the adapter says so. The store keeps more
+/// precision than the console's format: a pass blending against it sees unquantised values (a 1-bit alpha too).
 const RENDERED_AS: &[(u32, u32, bool)] = &[(67, 10, false), (85, 28, false), (86, 28, true), (115, 28, true)];
 
 /// The host format a texture of `dxgi` the title renders to or writes through UAVs is stored in, where the host
@@ -277,10 +289,11 @@ pub fn view_selects(gfx10: u32, view: u32, dst_sel: DstSel) -> DstSel {
 }
 
 /// Where each channel a view in `view` returns sits in the GFX10 format `gfx10`'s components, the order a T#'s
-/// `dst_sel` selects from: the view format's own, or for a texture stored as a [`rendered_as`] format the console
-/// format's, since the host keeps the stored texture's channels as the console format names them.
+/// `dst_sel` selects from: the view format's own, or for a texture stored as a [`rendered_as`] format (or a
+/// [`D16_UNORM_S8_UINT`] plane) the console format's, since the host returns the stored texture's channels where the
+/// console format's view does.
 pub fn view_source(gfx10: u32, view: u32) -> DstSel {
-    let own = stored_as(gfx10, view).map_or(view, |(console, _)| console);
+    let own = stored_as(gfx10, view).map(|(console, _)| console).or_else(|| stored_depth_console(gfx10, view)).unwrap_or(view);
     format(own).map_or(XYZW, |f| f.dst_sel)
 }
 
@@ -432,6 +445,10 @@ mod tests {
         assert_eq!(view_format(depth, 44), Some(46), "the depth plane, as R24_UNORM_X8_TYPELESS");
         assert_eq!(view_format(stencil, 44), Some(47), "the stencil plane, as X24_TYPELESS_G8_UINT");
         assert!(is_stencil_view(47));
+        assert_eq!(view_source(depth, 46), format(R16_UNORM_X8_TYPELESS).unwrap().dst_sel);
+        let stencil_source = view_source(stencil, 47);
+        assert_eq!(stencil_source[1], SEL_X, "the stencil, in the console view's X, read from the host view's green");
+        assert_eq!(view_source(142, 47), format(47).unwrap().dst_sel, "the host's own stencil view keeps its order");
         assert_eq!(view_format(depth, 39), None, "only from the family the depth is stored in");
         assert_eq!(view_format(141, 44), Some(46), "the host's own D24S8 views stay as they were");
     }
