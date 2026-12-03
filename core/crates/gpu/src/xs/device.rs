@@ -87,8 +87,8 @@ pub struct Device {
     pub code: super::code::CodeArena,
     /// The page pools the title registered.
     pub page_pools: super::pages::Pools,
-    /// The memory model's page remap, once it has one.
-    pub remapper: Mutex<Option<Arc<dyn super::pages::Remapper>>>,
+    /// The memory model's page remap; tests put their own.
+    pub remap: Mutex<xsemu_memory::pages::Remapper>,
     _null_constant_buffer: Region,
 }
 
@@ -181,7 +181,7 @@ impl Device {
             graphics_root: OnceLock::new(),
             code: Default::default(),
             page_pools: Default::default(),
-            remapper: Mutex::new(None),
+            remap: Mutex::new(xsemu_memory::pages::remap),
             _null_constant_buffer: null_cb,
         })
     }

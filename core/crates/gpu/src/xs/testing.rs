@@ -4270,38 +4270,39 @@ mod graphics {
 /// the Core's answers and the slots that hold their named trap.
 #[cfg(test)]
 mod page_pools {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
+    use xsemu_memory::pages::RemapError;
 
     use super::*;
     use crate::xs::com::{E_FAIL, E_NOTIMPL, downcast};
     use crate::xs::device::Device;
     use crate::xs::fence::Fence;
-    use crate::xs::pages::{Batch, From, PAGE, Range, Remap, RemapError, Remapper};
+    use crate::xs::pages::{Batch, PAGE, Range, Remap, Source};
 
     const POOL: u64 = 0x7_0000_0000;
     const AT: u64 = 0x7_8000_0000;
 
-    /// Records each batch with how far a fence had got when it ran.
-    struct Recorded {
-        fence: ID3D12Fence,
-        seen: Mutex<Vec<(Vec<Remap>, u64)>>,
-        refuse: bool,
-    }
+    struct Gate(ID3D12Fence);
 
     // SAFETY: a host fence is free-threaded.
-    unsafe impl Send for Recorded {}
-    // SAFETY: as above.
-    unsafe impl Sync for Recorded {}
+    unsafe impl Send for Gate {}
 
-    impl Remapper for Recorded {
-        fn remap(&self, batch: &[Remap]) -> Result<(), RemapError> {
-            // SAFETY: a valid fence.
-            let reached = unsafe { self.fence.GetCompletedValue() };
-            self.seen.lock().unwrap().push((batch.to_vec(), reached));
-            if self.refuse { Err(RemapError::NotMappable { at: batch[0].at }) } else { Ok(()) }
-        }
+    /// The fence whose progress each recorded batch notes, and the batches.
+    static FENCE: Mutex<Option<Gate>> = Mutex::new(None);
+    static SEEN: Mutex<Vec<(Vec<Remap>, u64)>> = Mutex::new(Vec::new());
+
+    /// Records each batch with how far [`FENCE`] had got when it ran.
+    fn record(batch: &[Remap]) -> Result<(), RemapError> {
+        // SAFETY: a valid fence.
+        let reached = FENCE.lock().unwrap().as_ref().map_or(0, |g| unsafe { g.0.GetCompletedValue() });
+        SEEN.lock().unwrap().push((batch.to_vec(), reached));
+        Ok(())
+    }
+
+    fn refuse(batch: &[Remap]) -> Result<(), RemapError> {
+        Err(RemapError::NotMappable { at: batch[0].at })
     }
 
     fn device(d: &Unknown) -> &Device {
@@ -4343,12 +4344,12 @@ mod page_pools {
         let ranges = [Range { kind: 0, start: 2, count: 2 }, Range { kind: 3, start: 0, count: 1 }, Range { kind: 1, start: 0, count: 2 }];
         let batches = [Batch { at: AT, count: 3, _reserved: 0, ranges: ranges.as_ptr() }];
         // SAFETY: the method's shape.
-        assert_eq!(unsafe { batched(q.as_raw(), 1, batches.as_ptr(), POOL, 4, 0) }, E_NOTIMPL, "no remap in the memory model yet");
+        assert_eq!(unsafe { batched(q.as_raw(), 1, batches.as_ptr(), POOL, 4, 0) }, E_NOTIMPL, "no title, so no physical pages to remap");
 
         // SAFETY: a live fence of ours.
         let host = unsafe { downcast::<Fence>(done.as_raw()) }.unwrap().inner.host.clone();
-        let recorded = Arc::new(Recorded { fence: host, seen: Mutex::new(Vec::new()), refuse: false });
-        *device(&d).remapper.lock().unwrap() = Some(recorded.clone());
+        *FENCE.lock().unwrap() = Some(Gate(host));
+        *device(&d).remap.lock().unwrap() = record;
         let w: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> Hresult = call(q.as_raw(), "Wait");
         // SAFETY: Wait's shape.
         assert_eq!(unsafe { w(q.as_raw(), gate.as_raw(), 1) }, S_OK);
@@ -4371,27 +4372,26 @@ mod page_pools {
             assert_eq!(copy(q.as_raw(), AT, 1, [Range { kind: 0, start: 3, count: 2 }].as_ptr(), POOL, 4, 0), E_INVALIDARG);
             assert_eq!(clear(q.as_raw(), AT, 0, 0), S_OK, "nothing to remap");
         }
-        let seen = recorded.seen.lock().unwrap().clone();
+        let seen = SEEN.lock().unwrap().clone();
         assert_eq!(
             seen,
             [
                 (
                     vec![
-                        Remap { at: AT, pages: 2, from: From::Run(POOL + 2 * PAGE) },
-                        Remap { at: AT + 3 * PAGE, pages: 2, from: From::Repeat(POOL) },
+                        Remap { at: AT, pages: 2, from: Source::Run(POOL + 2 * PAGE) },
+                        Remap { at: AT + 3 * PAGE, pages: 2, from: Source::Repeat(POOL) },
                     ],
                     5
                 ),
-                (vec![Remap { at: AT + 8 * PAGE, pages: 2, from: From::Run(POOL + 2 * PAGE) }], 5),
-                (vec![Remap { at: AT, pages: 3, from: From::Nothing }], 5),
+                (vec![Remap { at: AT + 8 * PAGE, pages: 2, from: Source::Run(POOL + 2 * PAGE) }], 5),
+                (vec![Remap { at: AT, pages: 3, from: Source::Nothing }], 5),
             ]
         );
 
-        let refusing = Arc::new(Recorded { fence: recorded.fence.clone(), seen: Mutex::new(Vec::new()), refuse: true });
-        *device(&d).remapper.lock().unwrap() = Some(refusing);
+        *device(&d).remap.lock().unwrap() = refuse;
         // SAFETY: as above.
         assert_eq!(unsafe { clear(q.as_raw(), AT, 1, 0) }, E_FAIL);
-        *device(&d).remapper.lock().unwrap() = None;
+        *device(&d).remap.lock().unwrap() = xsemu_memory::pages::remap;
     }
 }
 

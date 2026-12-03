@@ -2,47 +2,13 @@
 //! title streams from, and a queue's `CopyPageMappings*X` maps pool pages at other addresses (a
 //! tiled resource's), as aliases of the same physical pages. A batch is a destination address and
 //! its ranges, each a kind, a first pool page and a page count; the destination runs on from range
-//! to range. The remap itself is the memory model's (`Remapper`, built by the memory crate): this
-//! module checks the title's records against the pool and turns them into [`Remap`]s.
+//! to range. The remap itself is the memory model's (`xsemu_memory::pages`): this module checks the
+//! title's records against the pool and turns them into its [`Remap`]s.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-/// The pool's page, and the remap's.
-pub const PAGE: u64 = 0x1_0000;
-
-/// What a destination run maps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum From {
-    /// The pages mapped at this address on, in order.
-    Run(u64),
-    /// The one page mapped at this address, at every destination page.
-    Repeat(u64),
-    /// No page: the destination is unmapped.
-    Nothing,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Remap {
-    pub at: u64,
-    pub pages: u64,
-    pub from: From,
-}
-
-/// Why a remap failed, with the first page it failed at.
-#[derive(Debug, PartialEq, Eq)]
-pub enum RemapError {
-    Misaligned { at: u64 },
-    NotMappable { at: u64 },
-    SourceUnmapped { va: u64 },
-    CacheMismatch { at: u64 },
-    Host { at: u64, code: u32 },
-}
-
-/// The memory model's side: maps a batch whole, or none of it.
-pub trait Remapper: Send + Sync {
-    fn remap(&self, batch: &[Remap]) -> Result<(), RemapError>;
-}
+pub use xsemu_memory::pages::{PAGE, Remap, Source};
 
 /// `D3D12XBOX_PAGE_MAPPING_RANGE`.
 #[repr(C)]
@@ -100,11 +66,11 @@ pub fn plan<'a>(batches: impl IntoIterator<Item = (u64, &'a [Range])>, pool: u64
             // Inside the pool, whose end was checked above.
             let source = || pool + start * PAGE;
             let from = match r.kind {
-                0 if start + pages <= pool_pages => From::Run(source()),
-                1 if start < pool_pages => From::Repeat(source()),
-                1 if pages == 0 => From::Nothing,
+                0 if start + pages <= pool_pages => Source::Run(source()),
+                1 if start < pool_pages => Source::Repeat(source()),
+                1 if pages == 0 => Source::Nothing,
                 0 | 1 => return Err(past()),
-                2 => From::Nothing,
+                2 => Source::Nothing,
                 3 => {
                     at = at.checked_add(pages * PAGE).ok_or(Refused::Overflow)?;
                     continue;
@@ -159,10 +125,10 @@ mod tests {
         assert_eq!(
             plan,
             [
-                Remap { at: AT, pages: 2, from: From::Run(POOL + 4 * PAGE) },
-                Remap { at: AT + 3 * PAGE, pages: 3, from: From::Repeat(POOL + 7 * PAGE) },
-                Remap { at: AT + 6 * PAGE, pages: 2, from: From::Nothing },
-                Remap { at: AT + 0x100 * PAGE, pages: 1, from: From::Nothing },
+                Remap { at: AT, pages: 2, from: Source::Run(POOL + 4 * PAGE) },
+                Remap { at: AT + 3 * PAGE, pages: 3, from: Source::Repeat(POOL + 7 * PAGE) },
+                Remap { at: AT + 6 * PAGE, pages: 2, from: Source::Nothing },
+                Remap { at: AT + 0x100 * PAGE, pages: 1, from: Source::Nothing },
             ]
         );
     }
