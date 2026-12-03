@@ -701,8 +701,8 @@ impl Default for Bound<'_> {
     }
 }
 
-/// An image a dispatch reads or writes: a texture of DXGI `format` and MIMG dimension `dim` (0 1D, 1 2D, 2 3D, 4 1D
-/// array, 5 2D array), `size` its width, height (1 for 1D) and depth or layers (1 for neither), whose texels are the
+/// An image a dispatch reads or writes: a texture of DXGI `format` and MIMG dimension `dim` (0 1D, 1 2D, 2 3D, 3 cube,
+/// its layers six faces a cube and read as a cube array, 4 1D array, 5 2D array), `size` its width, height (1 for 1D) and depth or layers (1 for neither), whose texels are the
 /// title memory at `address`: `texel_bytes` each, rows `row_pitch` apart, slices or layers `slice_pitch` apart. What
 /// the dispatch leaves in it is that memory after it. A `written` image is in `UNORDERED_ACCESS` for the dispatch, any
 /// other in the shader-resource states.
@@ -720,7 +720,7 @@ pub struct Image {
 
 impl Image {
     fn arrayed(&self) -> bool {
-        matches!(self.dim, 4 | 5)
+        matches!(self.dim, 3 | 4 | 5)
     }
 
     /// The texture's subresources: one per layer, or one.
@@ -771,7 +771,7 @@ impl Textures {
             let [w, h, d] = image.size;
             let (dimension, height) = match image.dim {
                 0 | 4 => (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1),
-                1 | 5 => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, h),
+                1 | 3 | 5 => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, h),
                 2 => (D3D12_RESOURCE_DIMENSION_TEXTURE3D, h),
                 _ => return Err(invalid()),
             };
@@ -837,6 +837,12 @@ impl Textures {
                     srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                     srv.Anonymous.Texture2D = D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() };
                     uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                }
+                3 => {
+                    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+                    srv.Anonymous.TextureCubeArray = D3D12_TEXCUBE_ARRAY_SRV { MipLevels: 1, NumCubes: layers / 6, ..Default::default() };
+                    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                    uav.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV { ArraySize: layers, ..Default::default() };
                 }
                 5 => {
                     srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;

@@ -117,12 +117,6 @@ fn texture_srv(t: &Tex) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Texture3D: D3D12_TEX3D_SRV { MostDetailedMip: t.first_mip, MipLevels: t.mips, ResourceMinLODClamp: t.min_lod },
             },
         ),
-        TexDim::Cube => (
-            D3D12_SRV_DIMENSION_TEXTURECUBE,
-            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                TextureCube: D3D12_TEXCUBE_SRV { MostDetailedMip: t.first_mip, MipLevels: t.mips, ResourceMinLODClamp: t.min_lod },
-            },
-        ),
         TexDim::CubeArray => (
             D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
             D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -200,7 +194,7 @@ pub fn uav(view: View) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
                         Texture3D: D3D12_TEX3D_UAV { MipSlice: t.first_mip, FirstWSlice: t.first_slice, WSize: t.slices },
                     },
                 ),
-                TexDim::D2Ms | TexDim::D2MsArray | TexDim::Cube | TexDim::CubeArray => return None,
+                TexDim::D2Ms | TexDim::D2MsArray | TexDim::CubeArray => return None,
             };
             D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT(t.format as i32), ViewDimension: dimension, Anonymous: anonymous }
         }
