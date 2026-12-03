@@ -130,6 +130,20 @@ fn what_isnt_translated_is_refused_by_name() {
     assert_eq!(translate(&p).unwrap_err(), Refusal::Op(Op::SSendmsg));
 }
 
+#[test]
+fn dispatch_settings_the_host_cant_run_are_refused_by_name() {
+    let with = |rsrc2: u32, threads: [u32; 3]| {
+        let mut p = cs(assemble(vec![Item::I(sopp(Op::SEndpgm, 0))]), 0);
+        p.io = StageIo::Cs(ComputeIo { rsrc2, threads });
+        translate(&p)
+    };
+    assert!(with(2 << 11, [32, 32, 1]).is_ok(), "1024 threads, three thread ids");
+    assert_eq!(with(3 << 11, [64, 1, 1]).unwrap_err(), Refusal::Dispatch("thread ids of the reserved TIDIG_COMP_CNT 3"));
+    let over = Refusal::Dispatch("a thread group over the host's 1024 threads");
+    assert_eq!(with(0, [1025, 1, 1]).unwrap_err(), over);
+    assert_eq!(with(0, [u32::MAX, u32::MAX, u32::MAX]).unwrap_err(), over, "no product overflows");
+}
+
 /// VOP3 `v_fmac_f16` with `opsel` on its destination or third source is refused: which half the implicit accumulator
 /// reads then is unknown on GFX10, and LLVM never emits it.
 #[test]
@@ -982,6 +996,31 @@ fn cube_compared_and_offset_samples_translate_to_valid_dxil() {
     a.image("image_sample_c_l", 4, 0, 8, 40, 0x1, 1);
     let t = translate(&with_images(a.finish())).unwrap_or_else(|e| panic!("{e}"));
     check("compared-at-a-level", &t);
+}
+
+/// `image_get_lod` of 1D, 2D, 3D, cube, 1D array and 2D array images, both channels and each alone, in pixel programs
+/// and compute programs, and beside a store of the same image: worked out in the shader from quad reads, valid DXIL.
+#[test]
+fn level_of_detail_queries_translate_to_valid_dxil() {
+    for wave in [Wave::W32, Wave::W64] {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        for (k, x) in [2 | 2 << 3 | 1 << 12, 0xFFF << 12, 1 << 20 | 1 << 22, 0].into_iter().enumerate() {
+            a.sop1("s_mov_b32", Operand::Sgpr(40 + k as u8), Operand::Literal(x));
+        }
+        a.image("image_store", 4, 0, 8, 0, 0x1, 1);
+        for (k, dim) in [0u8, 1, 2, 3, 4, 5].into_iter().enumerate() {
+            a.image("image_get_lod", 8 + 2 * k as u8, 0, 16, 40, [0x3, 0x1, 0x2][k % 3], dim);
+        }
+        let code = a.finish();
+        let t = translate(&with_images(code.clone())).unwrap_or_else(|e| panic!("compute {wave:?}: {e}"));
+        check(&format!("lod-queries-compute-{wave:?}"), &t);
+        let mut p = with_images(code);
+        let q = ps(Vec::new(), wave, 1);
+        (p.stage, p.wave, p.io) = (q.stage, wave, q.io);
+        let t = translate(&p).unwrap_or_else(|e| panic!("pixel {wave:?}: {e}"));
+        check(&format!("lod-queries-pixel-{wave:?}"), &t);
+    }
 }
 
 #[test]

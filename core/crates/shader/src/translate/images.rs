@@ -38,7 +38,9 @@
 //! read them, with the S#'s addressing, border colour and comparison. The host gathers from the view's first level
 //! only, so a gather at a level is taken where its level is the constant 0 ([`level_is_zero`]), as a D3D or Vulkan
 //! gather's always is, and lowered as the gather at level 0.
-//! `image_get_resinfo` reads no view: it works the size out from the T#'s own fields in SGPRs ([`resinfo`]). A view's
+//! `image_get_resinfo` reads no view: it works the size out from the T#'s own fields in SGPRs ([`resinfo`]), and
+//! `image_get_lod` reads none either: it works the level out in the shader from the quad's derivatives, the T#'s size
+//! and the S#'s and T#'s clamps ([`lod_query`]). A view's
 //! component type has to match its format's, which is only known when the shader runs, so each access branches on the
 //! T#'s number format (in the SGPRs the load filled): UINT and SINT formats go through an integer view, every other
 //! format through a float one (a float image's atomics as compare-exchanges). A load gives the channels `dmask` picks,
@@ -452,6 +454,9 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     if op == Op::ImageGetResinfo {
         return resinfo(cx, m);
     }
+    if op == Op::ImageGetLod {
+        return lod_query(cx, m);
+    }
     if !taken(op) {
         return Err(Refusal::Op(op));
     }
@@ -705,6 +710,170 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         for (n, v) in picked.into_iter().enumerate() {
             cx.vdst(m.vdata + n as u8, v);
         }
+    }
+    Ok(())
+}
+
+/// `image_get_lod`: the level a sample from the quad's derivatives would take, worked out as the hardware's texture
+/// unit does rather than by `CalculateLevelOfDetail` (which D3D leaves undefined for the point mip filters, integer
+/// formats and a view of another shape than the instruction's dim names), so it reads no view, only the T# and S# in
+/// SGPRs. Each spatial coordinate (a cube's face coordinates s and t; an array's layer is none) is differenced across
+/// the quad from its top-left lane (coarse: lanes 1 and 2 less lane 0, the console's quads lanes 4k to 4k + 3 in a
+/// compute program as in [`super`]'s layout) and scaled by the T#'s level-0 size, or not with unnormalized coordinates
+/// (the instruction's or the S#'s FORCE_UNNORMALIZED). The level is half the log2 of the larger squared length, less
+/// the log2 of the anisotropic ratio where the S# filters anisotropically (the major length over the minor rounded up,
+/// at most MAX_ANISO_RATIO's), less BASE_LEVEL; y is that, x it clamped to the S#'s MIN_LOD and MAX_LOD, the T#'s
+/// MIN_LOD less BASE_LEVEL, and the levels from BASE_LEVEL to LAST_LEVEL; z and w are 0. The S#'s LOD_BIAS (signed
+/// 5.8) is added to both, as the sample would add it; ANISO_OVERRIDE with one level turns the anisotropy off; with
+/// MIP_FILTER none x is 0, the level a lookup reads (GL's definition, as radeonsi leaves it to the hardware); zero
+/// derivatives give -FLT_MAX for y, as RADV's fix-up for the hardware's value does. The ratio is rounded up from
+/// just below, so an exact ratio stays itself through the host's division and square root. How the hardware rounds
+/// the ratio, what it gives at zero derivatives and with no mip filter, and whether its levels are relative to
+/// BASE_LEVEL are unverified against RDNA2. A 128-bit T# has a depth of 1. The channels `dmask` picks go to
+/// `v[vdata]` on.
+fn lod_query(cx: &mut Ctx<'_, '_>, m: &Mimg) -> Result<()> {
+    let op = Op::ImageGetLod;
+    if m.tfe || m.lwe || m.d16 || m.a16 {
+        return Err(Refusal::Form(op, "TFE, LWE, D16 or A16"));
+    }
+    if !matches!(cx.program.stage, HwStage::Ps | HwStage::Cs) {
+        return Err(Refusal::Form(op, "a level-of-detail query outside a pixel or compute program"));
+    }
+    if m.dmask == 0 {
+        return Err(Refusal::Form(op, "no channels"));
+    }
+    let spatial: usize = match m.dim {
+        0 | 4 => 1,
+        1 | 3 | 5 => 2,
+        2 => 3,
+        _ => return Err(Refusal::Form(op, "a level-of-detail query of a multisampled image")),
+    };
+    let regs: Vec<u32> = match m.nsa {
+        true => m.vaddr.iter().take(spatial).map(|&r| r.into()).collect(),
+        false => (0..spatial as u32).map(|i| u32::from(m.vaddr[0]) + i).collect(),
+    };
+    if regs.len() < spatial || regs.iter().any(|&r| r > 255) || u32::from(m.vdata) + m.dmask.count_ones() > 256 {
+        return Err(Refusal::Form(op, "VGPRs past v255"));
+    }
+    let t: Vec<Value> = (0..5).map(|k| cx.get(Slot::from(m.srsrc) + k)).collect();
+    let s: Vec<Value> = (0..3).map(|k| cx.get(Slot::from(m.ssamp) + k)).collect();
+    let field = |cx: &mut Ctx<'_, '_>, w: Value, at: i64, bits: i64| {
+        let k = cx.i32(at);
+        let x = cx.b.bin(BinOp::LShr, w, k);
+        let mask = cx.i32((1 << bits) - 1);
+        cx.b.bin(BinOp::And, x, mask)
+    };
+    let float = |cx: &mut Ctx<'_, '_>, x: Value| cx.b.cast(CastOp::UIToFP, x, cx.t.f32);
+    let fixed = |cx: &mut Ctx<'_, '_>, w: Value, at: i64| {
+        let x = field(cx, w, at, 12);
+        let x = float(cx, x);
+        let step = cx.f32(1.0 / 256.0);
+        cx.b.bin(BinOp::Mul, x, step)
+    };
+    let binary = |cx: &mut Ctx<'_, '_>, code: i64, a: Value, b: Value| {
+        cx.op_call("dx.op.binary.f32", code, cx.t.f32, &[cx.t.f32, cx.t.f32], RN, &[a, b])
+    };
+    let unary = |cx: &mut Ctx<'_, '_>, code: i64, a: Value| cx.op_call("dx.op.unary.f32", code, cx.t.f32, &[cx.t.f32], RN, &[a]);
+    let one = cx.i32(1);
+    let width_lo = field(cx, t[1], 30, 2);
+    let width_hi = field(cx, t[2], 0, 12);
+    let two = cx.i32(2);
+    let width_hi = cx.b.bin(BinOp::Shl, width_hi, two);
+    let width = cx.b.bin(BinOp::Or, width_lo, width_hi);
+    let height = field(cx, t[2], 14, 14);
+    let depth = if m.r128 { cx.i32(0) } else { field(cx, t[4], 0, 13) };
+    let unnormalized = field(cx, s[0], 15, 1);
+    let none = cx.i32(0);
+    let unnormalized = cx.b.cmp(Pred::INe, unnormalized, none);
+    let unnormalized = if m.unorm { cx.b.module.i1(true) } else { unnormalized };
+    let (mut major, mut minor) = (cx.f32(0.0), cx.f32(0.0));
+    for (c, &r) in regs.iter().enumerate() {
+        let size = [width, height, depth][c];
+        let size = cx.b.bin(BinOp::Add, size, one);
+        let size = float(cx, size);
+        let unit = cx.f32(1.0);
+        let scale = cx.b.select(unnormalized, unit, size);
+        let v = cx.get(cx.vgpr(r as u8));
+        let v = cx.bitcast(v, cx.t.f32);
+        let lanes: Vec<Value> = (0..3)
+            .map(|lane| {
+                let lane = cx.i32(lane);
+                cx.op_call("dx.op.quadReadLaneAt.f32", 122, cx.t.f32, &[cx.t.f32, cx.t.i32], NU, &[v, lane])
+            })
+            .collect();
+        for (k, length) in [&mut major, &mut minor].into_iter().enumerate() {
+            let d = cx.b.bin(BinOp::Sub, lanes[k + 1], lanes[0]);
+            let d = cx.b.bin(BinOp::Mul, d, scale);
+            let d = cx.b.bin(BinOp::Mul, d, d);
+            *length = cx.b.bin(BinOp::Add, *length, d);
+        }
+    }
+    let (x, y) = (major, minor);
+    let major = binary(cx, 35, x, y);
+    let minor = binary(cx, 36, x, y);
+    let [mag, min] = [20, 22].map(|at| field(cx, s[2], at, 2));
+    let aniso_mag = cx.b.cmp(Pred::IUge, mag, two);
+    let aniso_min = cx.b.cmp(Pred::IUge, min, two);
+    let aniso = cx.b.bin(BinOp::Or, aniso_mag, aniso_min);
+    let ratio = field(cx, s[0], 9, 3);
+    let four = cx.i32(4);
+    let past = cx.b.cmp(Pred::IUgt, ratio, four);
+    let ratio = cx.b.select(past, four, ratio);
+    let ratio = cx.b.bin(BinOp::Shl, one, ratio);
+    let base = field(cx, t[3], 12, 4);
+    let last = field(cx, t[3], 16, 4);
+    let override_bit = field(cx, s[2], 29, 1);
+    let overridden = cx.b.cmp(Pred::INe, override_bit, none);
+    let single = cx.b.cmp(Pred::IEq, base, last);
+    let single = cx.b.bin(BinOp::And, overridden, single);
+    let no = cx.b.module.i1(false);
+    let aniso = cx.b.select(single, no, aniso);
+    let ratio = cx.b.select(aniso, ratio, one);
+    let ratio = float(cx, ratio);
+    let over = cx.b.bin(BinOp::SDiv, major, minor);
+    let over = unary(cx, 24, over);
+    let below = cx.f32(1.0 / 65536.0);
+    let over = cx.b.bin(BinOp::Sub, over, below);
+    let over = unary(cx, 28, over);
+    let n = binary(cx, 36, over, ratio);
+    let half = cx.f32(0.5);
+    let level = unary(cx, 23, major);
+    let level = cx.b.bin(BinOp::Mul, level, half);
+    let n = unary(cx, 23, n);
+    let level = cx.b.bin(BinOp::Sub, level, n);
+    let shift = cx.i32(18);
+    let bias = cx.b.bin(BinOp::Shl, s[2], shift);
+    let bias = cx.b.bin(BinOp::AShr, bias, shift);
+    let bias = cx.b.cast(CastOp::SIToFP, bias, cx.t.f32);
+    let step = cx.f32(1.0 / 256.0);
+    let bias = cx.b.bin(BinOp::Mul, bias, step);
+    let level = cx.b.bin(BinOp::Add, level, bias);
+    let base = float(cx, base);
+    let last = float(cx, last);
+    let unclamped = cx.b.bin(BinOp::Sub, level, base);
+    let nothing = cx.f32(0.0);
+    let still = cx.b.cmp(Pred::FOeq, major, nothing);
+    let lowest = cx.f32(-f32::MAX);
+    let unclamped = cx.b.select(still, lowest, unclamped);
+    let s_min = fixed(cx, s[1], 0);
+    let s_max = fixed(cx, s[1], 12);
+    let t_min = fixed(cx, t[1], 8);
+    let t_min = cx.b.bin(BinOp::Sub, t_min, base);
+    let levels = cx.b.bin(BinOp::Sub, last, base);
+    let zero = cx.f32(0.0);
+    let low = binary(cx, 35, s_min, t_min);
+    let low = binary(cx, 35, low, zero);
+    let high = binary(cx, 36, s_max, levels);
+    let clamped = binary(cx, 35, unclamped, low);
+    let clamped = binary(cx, 36, clamped, high);
+    let mip = field(cx, s[2], 26, 2);
+    let unmipped = cx.b.cmp(Pred::IEq, mip, none);
+    let clamped = cx.b.select(unmipped, zero, clamped);
+    let zero = cx.i32(0);
+    let all = [cx.bitcast(clamped, cx.t.i32), cx.bitcast(unclamped, cx.t.i32), zero, zero];
+    let picked: Vec<Value> = (0..4).filter(|c| m.dmask >> c & 1 != 0).map(|c| all[c]).collect();
+    for (n, v) in picked.into_iter().enumerate() {
+        cx.vdst(m.vdata + n as u8, v);
     }
     Ok(())
 }
