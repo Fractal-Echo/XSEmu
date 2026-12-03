@@ -22,7 +22,8 @@ use windows::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
     PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
 };
-use windows::Win32::System::Threading::INFINITE;
+use windows::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+use windows::Win32::System::Threading::{GetCurrentProcess, INFINITE};
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::thread::{Role, spawn};
@@ -400,8 +401,14 @@ fn unpack(mode: u8, src: &[u8], dst: &mut [u8]) -> Result<usize, i32> {
     result
 }
 
-/// Whether every page of `[address, address + len)` is committed and has these protections.
+/// Whether every page of `[address, address + len)` is committed and has these protections. The
+/// working set answers for resident pages one entry per page; `VirtualQuery` answers the rest, but
+/// it measures the whole run of like pages from the address on, which in a title's large mappings
+/// is hundreds of megabytes and milliseconds per call.
 fn pages(address: u64, len: usize, ok: impl Fn(u32) -> bool) -> bool {
+    if resident(address, len, &ok) {
+        return true;
+    }
     let end = address.saturating_add(len as u64);
     let mut at = address;
     while at < end {
@@ -416,6 +423,36 @@ fn pages(address: u64, len: usize, ok: impl Fn(u32) -> bool) -> bool {
             return false;
         }
         at = next;
+    }
+    true
+}
+
+/// Whether every page of `[address, address + len)` is in the working set with these protections.
+fn resident(address: u64, len: usize, ok: &impl Fn(u32) -> bool) -> bool {
+    const PAGE: u64 = 0x1000;
+    const VALID: usize = 1;
+    let Some(end) = address.checked_add(len as u64) else { return false };
+    let mut at = address & !(PAGE - 1);
+    let mut batch = [PSAPI_WORKING_SET_EX_INFORMATION::default(); 64];
+    while at < end {
+        let n = (end.div_ceil(PAGE) - at / PAGE).min(batch.len() as u64) as usize;
+        for (i, e) in batch[..n].iter_mut().enumerate() {
+            e.VirtualAddress = (at + i as u64 * PAGE) as *mut c_void;
+        }
+        let size = (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32;
+        // SAFETY: `batch` holds `n` entries; the query reads our own process's page tables.
+        if !unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), batch.as_mut_ptr().cast(), size) }.as_bool() {
+            return false;
+        }
+        for e in &batch[..n] {
+            // SAFETY: every bit pattern is a valid `usize`.
+            let flags = unsafe { e.VirtualAttributes.Flags };
+            let protect = ((flags >> 4) & 0x7FF) as u32;
+            if flags & VALID == 0 || protect & PAGE_GUARD.0 != 0 || !ok(protect & 0xFF) {
+                return false;
+            }
+        }
+        at += n as u64 * PAGE;
     }
     true
 }
