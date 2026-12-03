@@ -56,12 +56,16 @@ pub fn run(opts: RunOptions, reserved: Result<Option<Reserved>, String>) -> Exit
         }
     };
     let ran = main_loop(&opts, reserved, pipe.as_ref(), &send);
-    if xsemu_kernel::title::get().is_some() {
+    let titled = xsemu_kernel::title::get().is_some();
+    if titled {
         stop_notes();
     }
     match ran {
         Ok((reason, code)) => {
             send(protocol::exit(code, reason, ""));
+            if titled {
+                end(code);
+            }
             if code != 0 {
                 // A title's exit value is 32 bits wide: the process ends with all of it. The main
                 // loop's resources are released by now.
@@ -77,9 +81,26 @@ pub fn run(opts: RunOptions, reserved: Result<Option<Reserved>, String>) -> Exit
             };
             eprintln!("xsemu-core: {e}");
             send(protocol::exit(e.code().0, reason, &e.message()));
+            if titled {
+                end(1);
+            }
             ExitCode::from(1)
         }
     }
+}
+
+/// Ends the process once a title has run, without the C runtime's exit. The title registers its
+/// exit handlers with the PC's C runtime, which would run them on this thread as `main` returns:
+/// a thread with no title TLS, while the title's own threads are still running mid-frame. Nothing
+/// of the Core's waits for that exit: the lines are flushed and the launcher has the exit line.
+fn end(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: ends this process with the title's exit value.
+    let _ =
+        unsafe { windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), code as u32) };
+    std::process::exit(code)
 }
 
 /// The title's place in the loop: the title itself, or the harness standing in for it, with its
