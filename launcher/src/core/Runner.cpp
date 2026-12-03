@@ -674,9 +674,9 @@ QList<RunnerSpec> build()
                              "It reports the game's licence as active. victory.exe is unsigned, so Windows and some antivirus programs warn about it.");
     sb.windowsOnly = true;
     sb.install = RunnerSpec::Install::ReleaseAsset;
-    sb.releaseTag = QStringLiteral("v0.3.0");
-    sb.assetName = QStringLiteral("VIctory-SandBar-0.3.0-e8d65e5a.zip");
-    sb.assetSha256 = QStringLiteral("e10142e7df945476e5b2d5ee1f1a635bd4941b09547d8a28fb3003a2e39c93b0");
+    sb.releaseTag = QStringLiteral("v0.3.1");
+    sb.assetName = QStringLiteral("VIctory-SandBar-0.3.1-d16230da.zip");
+    sb.assetSha256 = QStringLiteral("6b1806b97a2add033956f7943fc260f04930e66b3672101d52a117ef0c3e388e");
     sb.executable = QStringLiteral("victory.exe");
     // the game's console reaches --series-s until its F1 menu saves one; MFG Unlocker (someone else's
     // DLL, which it would download and load into the game) and the switch that forces it on RTX 40 stay off

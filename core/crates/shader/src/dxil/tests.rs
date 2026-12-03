@@ -179,6 +179,9 @@ pub(super) fn looping() -> Vec<u8> {
     let lane = b.bin(BinOp::And, tid, sixty_three);
     let cell = b.gep(Value::Global(lds), vec![zero, lane]);
     let old = b.atomic_rmw(RmwOp::Add, cell, sum);
+    let swapped = b.cmpxchg(cell, old, tid);
+    let before = b.extract_value(swapped, 0);
+    let old = b.bin(BinOp::Xor, old, before);
     let two = b.module.i32(2);
     let at = b.bin(BinOp::Shl, tid, two);
     let undef = b.module.undef(i32_ty);

@@ -32,6 +32,8 @@ pub mod failures;
 #[cfg(windows)]
 mod fence;
 #[cfg(windows)]
+mod fill;
+#[cfg(windows)]
 mod frame;
 pub mod graphics;
 #[cfg(windows)]
@@ -58,6 +60,7 @@ mod testing;
 #[cfg(windows)]
 mod timing;
 pub mod translate;
+pub mod untile;
 pub mod views;
 
 #[cfg(windows)]

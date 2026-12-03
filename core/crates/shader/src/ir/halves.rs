@@ -1,6 +1,6 @@
 //! Which operations of a 64-lane program reach across its two 32-lane halves. A host without 64-lane waves runs each
 //! half on its own 32 lanes, so these are the operations that cost an exchange between them; everything else (vector
-//! ALU, memory, DPP, swizzles and `v_permlane*`, which stay inside 32 lanes) runs on each half as it is.
+//! ALU, title memory, DPP, swizzles and `v_permlane*`, which stay inside 32 lanes) runs on each half as it is.
 //!
 //! A scalar slot holds a lane mask once a vector instruction writes it (compares, carries) or a mask operation combines
 //! masks into it; EXEC starts as one. The scan follows the program's blocks, so a mask reaching an instruction on any
@@ -37,6 +37,9 @@ pub enum Cross {
     LaneDynamic,
     /// `ds_permute_b32`/`ds_bpermute_b32`: any lane reads any other.
     Permute,
+    /// A read of LDS, which may see what the other half wrote with no barrier between, as a workgroup of one wave
+    /// does.
+    Lds,
 }
 
 impl Cross {
@@ -52,6 +55,7 @@ impl Cross {
             Cross::LaneHigh => "lane op, high lane",
             Cross::LaneDynamic => "lane op, lane in a register",
             Cross::Permute => "permute",
+            Cross::Lds => "LDS read",
         }
     }
 }
@@ -187,6 +191,9 @@ impl State {
             },
             Fields::Ds(_) if matches!(name, "ds_permute_b32" | "ds_bpermute_b32") => {
                 out.insert(Cross::Permute);
+            }
+            Fields::Ds(_) if e.reads.contains(&Reg::Lds) => {
+                out.insert(Cross::Lds);
             }
             _ if salu && mask_logic(op) => writes_mask = reads_mask || name.ends_with("_saveexec_b64"),
             _ if salu && reads_mask => {

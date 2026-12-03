@@ -5,7 +5,7 @@
 //! order of the writes, so the cases keep such writes to atomics that don't depend on it.
 
 use crate::container::Wave;
-use crate::isa::{Buf, Dpp, Exp, Fields, Flat, Mimg, Op, Operand, Sdwa, Smem, Valu, ValuEnc, decode};
+use crate::isa::{Buf, Dpp, Ds, Exp, Fields, Flat, Mimg, Op, Operand, Sdwa, Smem, Valu, ValuEnc, decode};
 
 /// What a dispatch runs: groups along x of `threads` console threads each, `user_data` in the user SGPRs, the group's x
 /// id in the SGPR after them and the thread's index in `v0`.
@@ -23,6 +23,8 @@ pub struct Dispatch<'a> {
     pub dump: &'a [Operand],
     /// Title memory: ranges of bytes at their GPU addresses. Every other byte reads 0 and drops what is written.
     pub memory: &'a [(u64, Vec<u8>)],
+    /// The program's LDS allocation: each group's starts as zeros.
+    pub lds_bytes: u32,
 }
 
 /// The dump the translated program writes for the same dispatch: `dump[k]` of thread `t` of group `g` at dword
@@ -36,6 +38,7 @@ pub fn run(d: &Dispatch<'_>) -> Result<Ran, String> {
     let mut pixels = Vec::new();
     for g in 0..d.groups {
         let (waves, per_wave) = if d.pixel.is_some() { (d.threads, 1) } else { (d.threads.div_ceil(lanes), lanes) };
+        let mut states = Vec::new();
         for w in 0..waves {
             let mut st = State::new(lanes as usize);
             if let Some(px) = d.pixel {
@@ -58,7 +61,16 @@ pub fn run(d: &Dispatch<'_>) -> Result<Ran, String> {
                 st.pixel_inputs(px, w, d.dump, d.got)?;
             }
             st.set_mask(EXEC, exec);
-            st.run(d.code, &mut memory)?;
+            states.push(st);
+        }
+        let mut lds = vec![0u8; d.lds_bytes as usize];
+        let mut ended = vec![false; states.len()];
+        while ended.contains(&false) {
+            for (st, ended) in states.iter_mut().zip(&mut ended).filter(|(_, e)| !**e) {
+                *ended = st.run(d.code, &mut memory, &mut lds)?;
+            }
+        }
+        for (w, st) in (0..waves).zip(&states) {
             if d.pixel.is_some() {
                 pixels.push(st.exported.clone());
             }
@@ -263,6 +275,8 @@ struct State {
     /// The float mode (`MODE` bits 0-7) as written so far, and which of its bits a write has set.
     mode: u32,
     mode_known: u32,
+    /// Where the wave continues: past the barrier it stopped at.
+    pc: usize,
 }
 
 fn err<T>(what: impl std::fmt::Display) -> Result<T, String> {
@@ -392,6 +406,7 @@ impl State {
             sdwa: None,
             mode: 0,
             mode_known: 0,
+            pc: 0,
         }
     }
 
@@ -495,8 +510,10 @@ impl State {
         }
     }
 
-    fn run(&mut self, code: &[u32], memory: &mut [(u64, Vec<u8>)]) -> Result<(), String> {
-        let mut pc = 0usize;
+    /// Runs the wave from where it stopped to its end (true) or to an `s_barrier`, past which it waits for the group's other
+    /// waves (false).
+    fn run(&mut self, code: &[u32], memory: &mut [(u64, Vec<u8>)], lds: &mut [u8]) -> Result<bool, String> {
+        let mut pc = self.pc;
         for _ in 0..STEPS {
             let inst = decode(code, pc).map_err(|e| format!("dword {pc}: {e:?}"))?;
             let next = pc + inst.words as usize;
@@ -505,7 +522,11 @@ impl State {
                 Fields::Sopp { simm16 } => {
                     let target = (next as i64 + i64::from(*simm16 as i16)) as usize;
                     let taken = match name {
-                        "s_endpgm" => return Ok(()),
+                        "s_endpgm" => return Ok(true),
+                        "s_barrier" => {
+                            self.pc = next;
+                            return Ok(false);
+                        }
                         "s_branch" => true,
                         "s_cbranch_scc0" => !self.scc,
                         "s_cbranch_scc1" => self.scc,
@@ -513,7 +534,7 @@ impl State {
                         "s_cbranch_vccnz" => self.mask(VCC) != 0,
                         "s_cbranch_execz" => self.exec() == 0,
                         "s_cbranch_execnz" => self.exec() != 0,
-                        "s_nop" | "s_waitcnt" | "s_barrier" | "s_sleep" | "s_setprio" | "s_clause" => false,
+                        "s_nop" | "s_waitcnt" | "s_sleep" | "s_setprio" | "s_clause" => false,
                         "s_denorm_mode" => self.set_mode(name, 0xF0, u32::from(*simm16 & 0xF) << 4)?,
                         "s_round_mode" => self.set_mode(name, 0xF, u32::from(*simm16 & 0xF))?,
                         _ => return err(missing(name)),
@@ -534,6 +555,7 @@ impl State {
                 Fields::Mimg(m) => self.image(inst.op, m, memory)?,
                 Fields::Vintrp { vdst, vsrc, attr, chan } => self.interp(name, *vdst, *vsrc, *attr, *chan)?,
                 Fields::Exp(e) => self.export(e)?,
+                Fields::Ds(ds) => self.ds(inst.op, ds, lds)?,
                 _ => return err(missing(name)),
             }
             pc = next;
@@ -551,6 +573,169 @@ impl State {
             let k = dump.iter().position(|&o| o == Operand::Vgpr(n)).ok_or_else(|| format!("v{n} is seeded but not dumped"))?;
             self.v[0][usize::from(n)] = got.and_then(|g| g.get(x as usize * dump.len() + k).copied()).unwrap_or(0);
             self.vdef[0][usize::from(n)] = true;
+        }
+        Ok(())
+    }
+
+    /// The DS instructions on LDS, from the RDNA2 ISA, lane by lane in order: a dword access ignores the address's low
+    /// two bits and a 16-bit one its low bit, and bytes past the allocation read 0 and drop what is written.
+    fn ds(&mut self, op: Op, d: &Ds, lds: &mut [u8]) -> Result<(), String> {
+        let name = op.name();
+        if name == "ds_nop" {
+            return Ok(());
+        }
+        if d.gds {
+            return err(format!("{name} on GDS"));
+        }
+        let n = &name[3..];
+        let offset = u32::from(d.offset1) << 8 | u32::from(d.offset0);
+        let get = |lds: &[u8], a: u32| {
+            let a = (a & !3) as usize;
+            lds.get(a..a + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
+        };
+        let put = |lds: &mut [u8], a: u32, v: u32| {
+            let a = (a & !3) as usize;
+            if let Some(b) = lds.get_mut(a..a + 4) {
+                b.copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        let dwords = |n: &str| match n.rsplit('_').next() {
+            Some("b64") => 2,
+            Some("b96") => 3,
+            Some("b128") => 4,
+            _ => 1,
+        };
+        let exec = self.exec();
+        for l in (0..self.lanes).filter(|l| exec >> l & 1 != 0) {
+            let addr = self.v[l][usize::from(d.addr)];
+            let data = |i: u8| self.v[l][usize::from(d.data0 + i)];
+            let data1 = |i: u8| self.v[l][usize::from(d.data1 + i)];
+            let old_dst = self.v[l][usize::from(d.vdst)];
+            let a = addr.wrapping_add(offset);
+            let stride = |n: &str| 4 * dwords(n) * if n.contains("st64") { 64 } else { 1 };
+            let pair = |n: &str| (addr.wrapping_add(u32::from(d.offset0) * stride(n)), addr.wrapping_add(u32::from(d.offset1) * stride(n)));
+            let out: Vec<u32> = if n.starts_with("read2") {
+                let (a0, a1) = pair(n);
+                (0..dwords(n))
+                    .map(|i| get(lds, a0.wrapping_add(4 * i)))
+                    .chain((0..dwords(n)).map(|i| get(lds, a1.wrapping_add(4 * i))))
+                    .collect()
+            } else if n.starts_with("write2") {
+                let (a0, a1) = pair(n);
+                for i in 0..dwords(n) {
+                    put(lds, a0.wrapping_add(4 * i), data(i as u8));
+                    put(lds, a1.wrapping_add(4 * i), data1(i as u8));
+                }
+                Vec::new()
+            } else if n.starts_with("wrxchg2") {
+                let (a0, a1) = pair(n);
+                let r = vec![get(lds, a0), get(lds, a1)];
+                put(lds, a0, data(0));
+                put(lds, a1, data1(0));
+                r
+            } else if n.starts_with("read_b") {
+                (0..dwords(n)).map(|i| get(lds, a.wrapping_add(4 * i))).collect()
+            } else if n.starts_with("write_b") && !n.contains("b8") && !n.contains("b16") {
+                for i in 0..dwords(n) {
+                    put(lds, a.wrapping_add(4 * i), data(i as u8));
+                }
+                Vec::new()
+            } else if n.starts_with("read_") {
+                let bits = if n.contains('8') { 8 } else { 16 };
+                let at = (if bits == 8 { a } else { a & !1 }) as usize;
+                let raw = (0..bits / 8).fold(0u32, |x, i| x | u32::from(*lds.get(at + i as usize).unwrap_or(&0)) << (8 * i));
+                let x = if n.starts_with("read_i") { sext(raw, bits) as u32 } else { raw };
+                vec![match (n.contains("d16"), n.ends_with("_hi")) {
+                    (false, _) => x,
+                    (true, false) => old_dst & 0xFFFF_0000 | x & 0xFFFF,
+                    (true, true) => (x & 0xFFFF) << 16 | old_dst & 0xFFFF,
+                }]
+            } else if n.starts_with("write_b") {
+                let bits = if n.contains("b8") { 8 } else { 16 };
+                let v = if n.ends_with("_hi") { data(0) >> 16 } else { data(0) };
+                let at = (if bits == 8 { a } else { a & !1 }) as usize;
+                if at + bits / 8 <= lds.len() {
+                    for i in 0..bits / 8 {
+                        lds[at + i] = (v >> (8 * i)) as u8;
+                    }
+                }
+                Vec::new()
+            } else {
+                let old = get(lds, a);
+                let (d0, d1) = (data(0), data1(0));
+                let f = f32::from_bits;
+                let new = match n.replace("_rtn", "").as_str() {
+                    "add_u32" => old.wrapping_add(d0),
+                    "sub_u32" => old.wrapping_sub(d0),
+                    "rsub_u32" => d0.wrapping_sub(old),
+                    "inc_u32" => {
+                        if old >= d0 {
+                            0
+                        } else {
+                            old + 1
+                        }
+                    }
+                    "dec_u32" => {
+                        if old == 0 || old > d0 {
+                            d0
+                        } else {
+                            old - 1
+                        }
+                    }
+                    "min_i32" => (old as i32).min(d0 as i32) as u32,
+                    "max_i32" => (old as i32).max(d0 as i32) as u32,
+                    "min_u32" => old.min(d0),
+                    "max_u32" => old.max(d0),
+                    "and_b32" => old & d0,
+                    "or_b32" => old | d0,
+                    "xor_b32" => old ^ d0,
+                    "mskor_b32" => old & !d0 | d1,
+                    "wrxchg_b32" => d0,
+                    "cmpst_b32" => {
+                        if old == d0 {
+                            d1
+                        } else {
+                            old
+                        }
+                    }
+                    "cmpst_f32" => {
+                        if f(old) == f(d0) {
+                            d1
+                        } else {
+                            old
+                        }
+                    }
+                    "wrap_b32" => {
+                        if old >= d0 {
+                            old - d0
+                        } else {
+                            old.wrapping_add(d1)
+                        }
+                    }
+                    "min_f32" => {
+                        if f(d0) < f(old) {
+                            d0
+                        } else {
+                            old
+                        }
+                    }
+                    "max_f32" => {
+                        if f(d0) > f(old) {
+                            d0
+                        } else {
+                            old
+                        }
+                    }
+                    "add_f32" => (f(old) + f(d0)).to_bits(),
+                    _ => return err(missing(name)),
+                };
+                put(lds, a, new);
+                if n.contains("_rtn") { vec![old] } else { Vec::new() }
+            };
+            for (i, v) in out.into_iter().enumerate() {
+                let r = usize::from(d.vdst) + i;
+                (self.v[l][r], self.vdef[l][r]) = (v, true);
+            }
         }
         Ok(())
     }

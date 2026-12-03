@@ -90,6 +90,8 @@ impl Image {
 }
 
 /// Where the image cases' table of T#s is, and their texels after it, 64 KiB an image.
+/// Every case's LDS allocation.
+pub const LDS_BYTES: u32 = 4096;
 pub const IMAGE_TABLE: u64 = 0x4_0000_0000;
 pub const IMAGE_TEXELS: u64 = IMAGE_TABLE + 0x1_0000;
 
@@ -142,7 +144,7 @@ impl Case {
             wave: self.wave,
             vgprs: 256,
             sgprs: 106,
-            lds_bytes: 0,
+            lds_bytes: LDS_BYTES,
             layout,
             used: Vec::new(),
             io,
@@ -194,6 +196,7 @@ impl Case {
             user_data: &self.user_data,
             dump: &self.dump,
             memory: &self.memory,
+            lds_bytes: LDS_BYTES,
         })
     }
 
@@ -549,6 +552,17 @@ impl Asm {
         self.inst(op, Fields::Valu(v));
     }
 
+    /// A DS instruction: `offset` is `offset1 << 8 | offset0`, the two-address forms' two offsets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ds(&mut self, name: &str, vdst: u8, addr: u8, data0: u8, data1: u8, offset: u16) {
+        let ds = crate::isa::Ds { offset0: offset as u8, offset1: (offset >> 8) as u8, gds: false, addr, data0, data1, vdst };
+        self.inst(op(name), Fields::Ds(ds));
+    }
+
+    pub fn barrier(&mut self) {
+        self.inst(op("s_barrier"), Fields::Sopp { simm16: 0 });
+    }
+
     /// A VOP1, VOP2 or VOPC operation with SDWA selections; a compare writes `sdst` (VCC without one).
     pub fn sdwa(&mut self, name: &str, vdst: u8, sdst: Option<Operand>, src: &[Operand], sdwa: crate::isa::Sdwa) {
         let o = op(name);
@@ -742,6 +756,7 @@ fn memory_cases() -> Vec<Case> {
         .chain(vector_load_cases())
         .chain(store_cases())
         .chain(float_atomic_cases())
+        .chain(lds_cases())
         .chain(dot_cases())
         .chain(format_cases())
         .collect()
@@ -1201,6 +1216,156 @@ fn shift64_cases() -> Vec<Case> {
                 threads: 64,
                 groups: 1,
                 user_data: vec![0xF00D_CAFE, 0x8123_4567],
+                floats: vec![false; dump.len()],
+                dump,
+                memory: Vec::new(),
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// LDS across the waves of a group, a barrier between each phase. Writes of every width, one under an EXEC with gaps,
+/// bytes and 16-bit halves into shared dwords and one past the allocation; then every lane's 32-bit atomics on a few
+/// dwords, whose results don't depend on their order; reads of other waves' data at every width, the `d16` forms, the
+/// two-address forms, past the allocation and across its end; then each lane's own dwords through every returning
+/// atomic in turn, the float ones on whole numbers. Every dword read has been written.
+fn lds_cases() -> Vec<Case> {
+    use Operand::*;
+    let v = Vgpr;
+    let build = |wave: Wave| {
+        let mut a = Asm::new();
+        let exec = |a: &mut Asm, lanes: u32| {
+            a.sop1("s_mov_b32", ExecLo, Literal(lanes));
+            if wave == Wave::W64 {
+                a.sop1("s_mov_b32", ExecHi, Literal(lanes));
+            }
+        };
+        a.v("v_lshlrev_b32", 1, &[Int(2), v(0)]);
+        a.v("v_mul_lo_u32", 2, &[v(0), Literal(0x9E37_79B9)]);
+        a.v("v_mul_lo_u32", 3, &[v(0), Literal(0x85EB_CA6B)]);
+        a.v("v_lshlrev_b32", 4, &[Int(3), v(0)]);
+        a.v("v_add_nc_u32", 5, &[Literal(2048), v(1)]);
+        a.v("v_lshlrev_b32", 6, &[Int(1), v(0)]);
+        a.v("v_add_nc_u32", 6, &[Literal(3456), v(6)]);
+        a.v("v_add_nc_u32", 7, &[Literal(3072), v(0)]);
+        a.v("v_lshlrev_b32", 8, &[Int(1), v(0)]);
+        a.v("v_add_nc_u32", 8, &[Literal(3200), v(8)]);
+        a.v("v_add_nc_u32", 9, &[Literal(4096), v(1)]);
+        a.v("v_mov_b32", 10, &[Int(0)]);
+        a.v("v_xor_b32", 11, &[v(2), v(3)]);
+        a.v("v_add_nc_u32", 12, &[Int(7), v(2)]);
+        a.v("v_mov_b32", 13, &[Literal(5)]);
+        a.v("v_mov_b32", 14, &[Literal(0x7FFF_FFFF)]);
+        a.v("v_mov_b32", 15, &[Literal(u32::MAX)]);
+        a.v("v_mov_b32", 16, &[Literal(0x1234_5678)]);
+        a.v("v_mov_b32", 19, &[Literal(3712)]);
+        // Phase 1: writes.
+        a.ds("ds_write_b32", 0, 1, 2, 0, 0);
+        a.ds("ds_write_b32", 0, 1, 3, 0, 512);
+        a.ds("ds_write_b64", 0, 4, 2, 0, 1024);
+        a.ds("ds_write2_b32", 0, 5, 3, 2, 128 << 8);
+        a.ds("ds_write_b8", 0, 7, 2, 0, 0);
+        a.ds("ds_write_b16_d16_hi", 0, 8, 3, 0, 0);
+        a.ds("ds_write_b32", 0, 9, 2, 0, 0);
+        exec(&mut a, 0x5555_5555);
+        a.ds("ds_write_b32", 0, 1, 11, 0, 0);
+        exec(&mut a, 0x0101_0101);
+        a.ds("ds_write_b128", 0, 6, 2, 0, 0);
+        exec(&mut a, 1);
+        a.ds("ds_write2_b32", 0, 19, 10, 13, 1 << 8);
+        a.ds("ds_write2_b32", 0, 19, 14, 15, 3 << 8 | 2);
+        a.ds("ds_write2_b32", 0, 19, 10, 16, 5 << 8 | 4);
+        a.ds("ds_write_b32", 0, 19, 10, 0, 24);
+        a.ds("ds_write_b32", 0, 10, 16, 0, 4092);
+        exec(&mut a, u32::MAX);
+        a.barrier();
+        // Phase 2: every lane on a few dwords.
+        a.ds("ds_add_u32", 0, 10, 2, 0, 3712);
+        a.ds("ds_max_u32", 0, 10, 3, 0, 3716);
+        a.ds("ds_min_i32", 0, 10, 2, 0, 3720);
+        a.ds("ds_and_b32", 0, 10, 12, 0, 3724);
+        a.ds("ds_or_b32", 0, 10, 3, 0, 3728);
+        a.ds("ds_xor_b32", 0, 10, 2, 0, 3732);
+        a.ds("ds_inc_u32", 0, 10, 15, 0, 3736);
+        a.barrier();
+        // Phase 3: reads.
+        a.v("v_add_nc_u32", 17, &[Int(37), v(0)]);
+        a.v("v_and_b32", 17, &[Literal(127), v(17)]);
+        a.v("v_lshlrev_b32", 17, &[Int(2), v(17)]);
+        a.ds("ds_read_b32", 20, 17, 0, 0, 0);
+        a.v("v_lshlrev_b32", 18, &[Int(1), v(17)]);
+        a.ds("ds_read_b64", 21, 18, 0, 0, 1024);
+        a.v("v_add_nc_u32", 18, &[Literal(2048), v(17)]);
+        a.ds("ds_read2_b32", 23, 18, 0, 0, 128 << 8);
+        a.ds("ds_read2st64_b32", 25, 17, 0, 0, 12 << 8 | 1);
+        a.v("v_xor_b32", 18, &[Int(3), v(7)]);
+        a.ds("ds_read_u8", 27, 18, 0, 0, 0);
+        a.ds("ds_read_i8", 28, 18, 0, 0, 0);
+        a.v("v_xor_b32", 18, &[Int(2), v(8)]);
+        a.ds("ds_read_u16", 29, 18, 0, 0, 0);
+        a.ds("ds_read_i16", 30, 18, 0, 0, 1);
+        a.v("v_mov_b32", 31, &[v(2)]);
+        a.v("v_mov_b32", 32, &[v(3)]);
+        a.v("v_mov_b32", 33, &[v(2)]);
+        a.ds("ds_read_u8_d16", 31, 18, 0, 0, 0);
+        a.ds("ds_read_i8_d16_hi", 32, 18, 0, 0, 1);
+        a.ds("ds_read_u16_d16_hi", 33, 18, 0, 0, 0);
+        a.v("v_and_b32", 18, &[Literal(!15), v(6)]);
+        a.ds("ds_read_b128", 34, 18, 0, 0, 0);
+        a.ds("ds_read_b96", 38, 17, 0, 0, 4);
+        a.ds("ds_read_b32", 41, 9, 0, 0, 0);
+        a.ds("ds_read_b64", 42, 10, 0, 0, 4092);
+        a.ds("ds_read_b128", 44, 10, 0, 0, 3712);
+        a.ds("ds_read2_b32", 48, 19, 0, 0, 5 << 8 | 4);
+        a.ds("ds_read2_b64", 50, 4, 0, 0, 129 << 8 | 128);
+        a.ds("ds_read2st64_b64", 54, 1, 0, 0, 4 << 8 | 2);
+        a.ds("ds_read_b32", 58, 19, 0, 0, 24);
+        a.v("v_mov_b32", 59, &[v(3)]);
+        a.ds("ds_read_u16_d16", 59, 10, 0, 0, 3714);
+        a.barrier();
+        // Phase 4: each lane's own dwords.
+        a.ds("ds_rsub_rtn_u32", 60, 1, 2, 0, 0);
+        a.v("v_mov_b32", 18, &[Literal(7)]);
+        a.ds("ds_inc_rtn_u32", 61, 1, 18, 0, 0);
+        a.ds("ds_dec_rtn_u32", 62, 1, 18, 0, 0);
+        a.ds("ds_mskor_rtn_b32", 63, 1, 3, 12, 0);
+        a.ds("ds_cmpst_rtn_b32", 64, 1, 12, 11, 0);
+        a.ds("ds_wrap_rtn_b32", 65, 1, 3, 2, 0);
+        a.ds("ds_sub_u32", 0, 1, 11, 0, 0);
+        a.ds("ds_wrxchg_rtn_b32", 66, 1, 2, 0, 0);
+        a.v("v_cvt_f32_u32", 18, &[v(0)]);
+        a.v("v_and_b32", 17, &[Int(7), v(0)]);
+        a.v("v_cvt_f32_u32", 17, &[v(17)]);
+        a.ds("ds_wrxchg_rtn_b32", 67, 1, 18, 0, 0);
+        a.ds("ds_cmpst_rtn_f32", 68, 1, 18, 17, 0);
+        a.ds("ds_max_rtn_f32", 69, 1, 18, 0, 0);
+        a.ds("ds_min_rtn_f32", 70, 1, 17, 0, 0);
+        a.ds("ds_add_rtn_f32", 71, 1, 17, 0, 0);
+        a.ds("ds_add_f32", 0, 1, 18, 0, 0);
+        a.ds("ds_min_f32", 0, 1, 18, 0, 0);
+        a.ds("ds_rsub_u32", 0, 5, 2, 0, 0);
+        a.ds("ds_wrxchg2_rtn_b32", 72, 5, 3, 12, 128 << 8);
+        a.ds("ds_wrxchg2st64_rtn_b32", 74, 1, 11, 12, 10 << 8 | 2);
+        a.ds("ds_cmpst_b32", 0, 4, 2, 3, 1024);
+        a.ds("ds_read_b32", 76, 1, 0, 0, 0);
+        a.ds("ds_read_b64", 77, 4, 0, 0, 1024);
+        a.ds("ds_read_b32", 79, 1, 0, 0, 512);
+        a.ds("ds_read2_b32", 80, 5, 0, 0, 128 << 8);
+        a.finish()
+    };
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let dump: Vec<Operand> = (20..82).map(v).collect();
+            Case {
+                pixel: None,
+                name: format!("lds-{}", wave.lanes()),
+                code: build(wave),
+                wave,
+                threads: 128,
+                groups: 2,
+                user_data: Vec::new(),
                 floats: vec![false; dump.len()],
                 dump,
                 memory: Vec::new(),

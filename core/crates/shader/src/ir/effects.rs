@@ -542,7 +542,7 @@ fn ds(e: &mut Effects, op: Op, d: &crate::isa::Ds, wave: Wave) {
     }
     let read = name.starts_with("ds_read") || name.contains("_rtn_");
     if !name.starts_with("ds_read") && op != Op::DsNop {
-        let two_data = two || name.contains("cmpst") || name.contains("mskor");
+        let two_data = two || name.contains("cmpst") || name.contains("mskor") || name.contains("wrap");
         e.vgprs(d.data0, n, false);
         if two_data {
             e.vgprs(d.data1, n, false);
