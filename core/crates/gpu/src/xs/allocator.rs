@@ -147,7 +147,7 @@ const CONSTANTS_ALIGN: u64 = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT as u
 
 /// An upload buffer mapped for its life.
 struct Chunk {
-    _buffer: ID3D12Resource,
+    buffer: ID3D12Resource,
     at: *mut u8,
     gpu: u64,
     _charge: Charge,
@@ -165,8 +165,8 @@ struct Constants {
 unsafe impl Send for Constants {}
 
 impl Constants {
-    /// Copies `data` to a fresh constant-buffer-aligned place; its GPU address.
-    fn push(&mut self, device: &ComPtr<Device>, data: &[u32]) -> windows::core::Result<u64> {
+    /// Copies `data` to a fresh constant-buffer-aligned place; its chunk and offset there.
+    fn push(&mut self, device: &ComPtr<Device>, data: &[u32]) -> windows::core::Result<(&Chunk, u64)> {
         let bytes = size_of_val(data) as u64;
         if self.chunks.get(self.chunk).is_none_or(|_| self.used + bytes > CONSTANTS_CHUNK) {
             if self.chunks.get(self.chunk).is_some() {
@@ -187,7 +187,7 @@ impl Constants {
                 // SAFETY: a plain query.
                 let gpu = unsafe { buffer.GetGPUVirtualAddress() };
                 let _charge = charge(Owner::TitleGraphics, Domain::Ram, CONSTANTS_CHUNK);
-                self.chunks.push(Chunk { _buffer: buffer, at: at.cast(), gpu, _charge });
+                self.chunks.push(Chunk { buffer, at: at.cast(), gpu, _charge });
             }
         }
         let c = &self.chunks[self.chunk];
@@ -196,7 +196,7 @@ impl Constants {
         // this memory until the list it is recorded in runs, after the allocator's last reset.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), c.at.add(offset as usize), bytes as usize) };
         self.used = (offset + bytes).next_multiple_of(CONSTANTS_ALIGN);
-        Ok(c.gpu + offset)
+        Ok((c, offset))
     }
 
     fn rewind(&mut self) {
@@ -234,9 +234,18 @@ impl Allocator {
         let mut c = self.constants.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = [0; N];
         for (o, p) in out.iter_mut().zip(parts) {
-            *o = c.push(&self.device, p)?;
+            let (chunk, offset) = c.push(&self.device, p)?;
+            *o = chunk.gpu + offset;
         }
         Ok(out)
+    }
+
+    /// Places `data` (at most 64 KiB) in upload memory that lives until the allocator is reset: the
+    /// buffer and the offset, for a copy to read.
+    pub fn staged(&self, data: &[u32]) -> windows::core::Result<(ID3D12Resource, u64)> {
+        let mut c = self.constants.lock().unwrap_or_else(|e| e.into_inner());
+        let (chunk, offset) = c.push(&self.device, data)?;
+        Ok((chunk.buffer.clone(), offset))
     }
 }
 

@@ -146,13 +146,24 @@ impl Recorder {
     }
 
     /// Records into the open host list, keeping `chunk` open until the list's allocator is reset.
-    pub fn record_holding<R>(&self, chunk: Option<Arc<Chunk>>, f: impl FnOnce(&ID3D12GraphicsCommandList) -> R) -> Option<R> {
+    pub fn record_holding<R>(
+        &self,
+        chunks: impl IntoIterator<Item = Arc<Chunk>>,
+        f: impl FnOnce(&ID3D12GraphicsCommandList) -> R,
+    ) -> Option<R> {
         let r = self.lock();
         let (Some(segment), Some(allocator)) = (r.current.as_ref(), r.allocator.as_ref()) else { return None };
-        if let Some(c) = chunk {
+        for c in chunks {
             allocator.inner.hold(c);
         }
         Some(f(segment.list()))
+    }
+
+    /// `data` in upload memory of the list's allocator, for a copy to read; `None` on a closed list.
+    pub fn staged(&self, data: &[u32]) -> Option<windows::core::Result<(ID3D12Resource, u64)>> {
+        let r = self.lock();
+        r.current.as_ref()?;
+        Some(r.allocator.as_ref()?.inner.staged(data))
     }
 
     /// `SetPredication` on a list that's recording: on the segment being recorded and every one

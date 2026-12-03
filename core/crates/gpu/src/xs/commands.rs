@@ -10,7 +10,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-use super::com::{Com, E_NOTIMPL, downcast};
+use super::com::{Com, E_INVALIDARG, E_NOTIMPL, downcast};
 use super::descriptors::{DSV, RTV, host_view};
 use super::failures;
 use super::fill::Transition;
@@ -519,9 +519,10 @@ unsafe extern "system" fn set_predication(p: *mut Com<GraphicsList>, buffer: *mu
 /// `SetPerfectOcclusionQueriesX(enable)`: the host's occlusion counts are always exact.
 unsafe extern "system" fn set_perfect_occlusion_queries_x(_: *mut Com<GraphicsList>, _: i32) {}
 
-/// The host buffer and offset under `len` bytes at title GPU address `address`: the title's buffer
-/// there, else the title memory there seen as a heap, which the segment keeps open.
-fn host_span(rec: &Recorder, address: u64, len: u64) -> Result<(ID3D12Resource, u64, Option<Arc<Chunk>>), String> {
+/// The host buffer and offset under `len` bytes at title GPU address `address`, for the GPU to
+/// read or with `write` to write: the title's buffer there, else the title memory there seen as a
+/// heap, which the list's allocator keeps open.
+fn host_span(rec: &Recorder, address: u64, len: u64, write: bool) -> Result<(ID3D12Resource, u64, Option<Arc<Chunk>>), String> {
     if let Some((t, host, _)) = target_at(address, true) {
         let at = address - t.viewed.address;
         if at + len > t.viewed.width {
@@ -529,7 +530,7 @@ fn host_span(rec: &Recorder, address: u64, len: u64) -> Result<(ID3D12Resource, 
         }
         let mut heap = D3D12_HEAP_PROPERTIES::default();
         // SAFETY: a live host resource and an out struct.
-        if unsafe { host.GetHeapProperties(Some(&mut heap), None) }.is_ok() && heap.Type == D3D12_HEAP_TYPE_UPLOAD {
+        if write && unsafe { host.GetHeapProperties(Some(&mut heap), None) }.is_ok() && heap.Type == D3D12_HEAP_TYPE_UPLOAD {
             return Err(format!("{address:#x} is in an upload-heap buffer, which the host's GPU can't write"));
         }
         return Ok((host, t.offset + at, None));
@@ -545,7 +546,7 @@ fn host_span(rec: &Recorder, address: u64, len: u64) -> Result<(ID3D12Resource, 
 fn write_value<T: List>(p: *mut Com<T>, site: &'static str, address: u64, value: u64, wide: bool, mode: D3D12_WRITEBUFFERIMMEDIATE_MODE) {
     let len = if wide { 8 } else { 4 };
     let rec = rec(p);
-    let (host, at, chunk) = match host_span(rec, address, len) {
+    let (host, at, chunk) = match host_span(rec, address, len, true) {
         Ok(span) => span,
         Err(why) => {
             failures::failed(E_NOTIMPL, site, || why);
@@ -636,6 +637,106 @@ unsafe extern "system" fn wait64<T: List>(p: *mut Com<T>, address: u64, func: u3
     wait_value(p, "ID3D12GraphicsCommandList::Wait64BitValueX", Wait::new(address, true, func, reference, 0));
 }
 
+/// `CopyMemoryToMemoryX(dst, src, bytes, flags)`: a buffer copy between title GPU addresses.
+unsafe extern "system" fn copy_memory<T: List>(p: *mut Com<T>, dst: u64, src: u64, bytes: u64, _flags: u32) {
+    const SITE: &str = "ID3D12GraphicsCommandList::CopyMemoryToMemoryX";
+    if bytes == 0 {
+        return;
+    }
+    let rec = rec(p);
+    let spans = host_span(rec, dst, bytes, true).and_then(|d| Ok((d, host_span(rec, src, bytes, false)?)));
+    let ((d, d_at, d_chunk), (s, s_at, s_chunk)) = match spans {
+        Ok(spans) => spans,
+        Err(why) => {
+            failures::failed(E_NOTIMPL, SITE, || format!("{bytes:#x} bytes from {src:#x} to {dst:#x}: {why}"));
+            return;
+        }
+    };
+    // SAFETY: live host buffers.
+    rec.record_holding(d_chunk.into_iter().chain(s_chunk), |l| unsafe { l.CopyBufferRegion(&d, d_at, &s, s_at, bytes) });
+}
+
+/// The bytes of fill pattern staged at once: the copies that repeat it each cover this much.
+const PATTERN: u64 = 16 << 10;
+
+/// Fills `bytes` at title GPU address `dst` with `value` repeated, by copies from a pattern staged
+/// in the list's upload memory.
+fn fill<T: List>(p: *mut Com<T>, site: &'static str, dst: u64, bytes: u64, value: &[u32]) {
+    let unit = 4 * value.len() as u64;
+    if bytes == 0 {
+        return;
+    }
+    if !bytes.is_multiple_of(unit) || !dst.is_multiple_of(4) {
+        failures::failed(E_INVALIDARG, site, || format!("{bytes:#x} bytes at {dst:#x} in {unit}-byte values"));
+        return;
+    }
+    let rec = rec(p);
+    let (d, d_at, chunk) = match host_span(rec, dst, bytes, true) {
+        Ok(span) => span,
+        Err(why) => {
+            failures::failed(E_NOTIMPL, site, || format!("{bytes:#x} bytes at {dst:#x}: {why}"));
+            return;
+        }
+    };
+    let pattern: Vec<u32> = value.iter().copied().cycle().take((bytes.min(PATTERN) / 4) as usize).collect();
+    let (s, s_at) = match rec.staged(&pattern) {
+        Some(Ok(staged)) => staged,
+        Some(Err(e)) => {
+            failures::failed(e.code().0, site, || format!("no upload memory for the pattern: {e}"));
+            return;
+        }
+        None => return,
+    };
+    rec.record_holding(chunk, |l| {
+        let mut done = 0;
+        while done < bytes {
+            let n = (bytes - done).min(PATTERN);
+            // SAFETY: live host buffers.
+            unsafe { l.CopyBufferRegion(&d, d_at + done, &s, s_at, n) };
+            done += n;
+        }
+    });
+}
+
+/// `FillMemoryWith32BitValueX(dst, bytes, value, flags)`.
+unsafe extern "system" fn fill32<T: List>(p: *mut Com<T>, dst: u64, bytes: u64, value: u32, _flags: u32) {
+    fill(p, "ID3D12GraphicsCommandList::FillMemoryWith32BitValueX", dst, bytes, &[value]);
+}
+
+/// `FillMemoryWith64BitValueX(dst, bytes, value, flags)`.
+unsafe extern "system" fn fill64(p: *mut Com<GraphicsList>, dst: u64, bytes: u64, value: u64, _flags: u32) {
+    fill(p, "ID3D12GraphicsCommandList::FillMemoryWith64BitValueX", dst, bytes, &[value as u32, (value >> 32) as u32]);
+}
+
+/// `FillMemoryWith128BitValueX(dst, bytes, value[4], flags)`.
+unsafe extern "system" fn fill128(p: *mut Com<GraphicsList>, dst: u64, bytes: u64, value: *const [u32; 4], _flags: u32) {
+    // SAFETY: the title's four values, or null.
+    let Some(v) = (unsafe { value.as_ref() }) else { return };
+    fill(p, "ID3D12GraphicsCommandList::FillMemoryWith128BitValueX", dst, bytes, v);
+}
+
+/// `ResolveSubresource(dst, dst subresource, src, src subresource, format)`.
+unsafe extern "system" fn resolve_subresource(
+    p: *mut Com<GraphicsList>,
+    dst: *mut c_void,
+    dst_sub: u32,
+    src: *mut c_void,
+    src_sub: u32,
+    format: u32,
+) {
+    let (Some(d), Some(s)) = (resource(dst), resource(src)) else { return };
+    let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32);
+    // SAFETY: live host textures.
+    rec(p).record(|l| unsafe { l.ResolveSubresource(&d.host, dst_sub, &s.host, src_sub, format) });
+}
+
+/// `DiscardResource(resource, region)`: the region's layout is the PC's.
+unsafe extern "system" fn discard_resource(p: *mut Com<GraphicsList>, res: *mut c_void, region: *const D3D12_DISCARD_REGION) {
+    let Some(r) = resource(res) else { return };
+    // SAFETY: a live host resource and the title's region, or null.
+    rec(p).record(|l| unsafe { l.DiscardResource(&r.host, (!region.is_null()).then_some(region)) });
+}
+
 fn queries<T: List>() -> [(&'static str, usize); 3] {
     [
         ("BeginQuery", begin_query::<T> as *const () as usize),
@@ -665,6 +766,12 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("Write32BitValueBottomOfShaderX", write32_shader as *const () as usize),
         ("Wait32BitValueX", wait32::<GraphicsList> as *const () as usize),
         ("Wait64BitValueX", wait64::<GraphicsList> as *const () as usize),
+        ("CopyMemoryToMemoryX", copy_memory::<GraphicsList> as *const () as usize),
+        ("FillMemoryWith32BitValueX", fill32::<GraphicsList> as *const () as usize),
+        ("FillMemoryWith64BitValueX", fill64 as *const () as usize),
+        ("FillMemoryWith128BitValueX", fill128 as *const () as usize),
+        ("ResolveSubresource", resolve_subresource as *const () as usize),
+        ("DiscardResource", discard_resource as *const () as usize),
     ]
     .into_iter()
     .chain(queries::<GraphicsList>())
@@ -679,6 +786,8 @@ pub fn dma() -> Vec<(&'static str, usize)> {
         ("CopyResource", copy_resource::<DmaList> as *const () as usize),
         ("Write64BitValueBottomOfPipeX", write64_bottom::<DmaList> as *const () as usize),
         ("Wait64BitValueX", wait64::<DmaList> as *const () as usize),
+        ("CopyMemoryToMemoryX", copy_memory::<DmaList> as *const () as usize),
+        ("FillMemoryWith32BitValueX", fill32::<DmaList> as *const () as usize),
     ]
     .into_iter()
     .chain(queries::<DmaList>())

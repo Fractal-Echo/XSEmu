@@ -2575,6 +2575,86 @@ mod device_family {
         assert!(out[4..].iter().all(|&b| b == 0x3c));
     }
 
+    type CopyMemory = unsafe extern "system" fn(*mut c_void, u64, u64, u64, u32);
+
+    /// Copies and fills between title GPU addresses land, on both list classes: every fill width,
+    /// and a fill longer than the pattern staged for it.
+    #[test]
+    fn memory_copies_and_fills_reach_title_buffers() {
+        let Some(d) = title_device() else { return };
+        let src = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xac3);
+        let dst = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(0x10000), 0x400);
+        // SAFETY: a mapped upload buffer.
+        unsafe { std::slice::from_raw_parts_mut(map(&src), 256).iter_mut().enumerate().for_each(|(i, b)| *b = i as u8) };
+        let (s, at) = (gpu_address(&src), gpu_address(&dst));
+        run(&d, DIRECT, |l| {
+            let copy: CopyMemory = call(l.as_raw(), "CopyMemoryToMemoryX");
+            let f32: unsafe extern "system" fn(*mut c_void, u64, u64, u32, u32) = call(l.as_raw(), "FillMemoryWith32BitValueX");
+            let f64: unsafe extern "system" fn(*mut c_void, u64, u64, u64, u32) = call(l.as_raw(), "FillMemoryWith64BitValueX");
+            let f128: unsafe extern "system" fn(*mut c_void, u64, u64, *const [u32; 4], u32) =
+                call(l.as_raw(), "FillMemoryWith128BitValueX");
+            // SAFETY: the methods' shapes, into our buffers.
+            unsafe {
+                copy(l.as_raw(), at, s, 256, 0);
+                f32(l.as_raw(), at + 0x100, 0x100, 0xaabb_ccdd, 0);
+                f64(l.as_raw(), at + 0x200, 0x100, 0x1122_3344_5566_7788, 0);
+                f128(l.as_raw(), at + 0x300, 0x100, &[1, 2, 3, 4], 0);
+                f32(l.as_raw(), at + 0x1000, 0xa000, 0x5a5a_5a5a, 0);
+            }
+        });
+        run(&d, DMA, |l| {
+            let copy: CopyMemory = call(l.as_raw(), "CopyMemoryToMemoryX");
+            let f32: unsafe extern "system" fn(*mut c_void, u64, u64, u32, u32) = call(l.as_raw(), "FillMemoryWith32BitValueX");
+            // SAFETY: as above.
+            unsafe {
+                copy(l.as_raw(), at + 0x400, s + 0x80, 0x80, 0);
+                f32(l.as_raw(), at + 0x500, 0x100, 0x0101_0101, 0);
+            }
+        });
+        // SAFETY: a mapped readback buffer.
+        let out = unsafe { std::slice::from_raw_parts(map(&dst), 0x10000) };
+        let words =
+            |from: usize, n: usize| out[from..from + n].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
+        assert!(out[..0x100].iter().enumerate().all(|(i, &b)| b == i as u8));
+        assert!(words(0x100, 0x100).iter().all(|&w| w == 0xaabb_ccdd));
+        assert!(words(0x200, 0x100).chunks(2).all(|w| w == [0x5566_7788, 0x1122_3344]));
+        assert!(words(0x300, 0x100).chunks(4).all(|w| w == [1, 2, 3, 4]));
+        assert!(out[0x400..0x480].iter().enumerate().all(|(i, &b)| b == 0x80 + i as u8));
+        assert!(out[0x500..0x600].iter().all(|&b| b == 1));
+        assert!(out[0x1000..0xb000].iter().all(|&b| b == 0x5a) && out[0xb000] == 0, "the long fill, and not a byte past it");
+    }
+
+    /// A multisampled target is discarded and resolved into a plain one.
+    #[test]
+    fn resolve_and_discard_record_and_the_list_runs() {
+        let Some(d) = title_device() else { return };
+        let target = |samples| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let msaa = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(4), 0x4);
+        let plain = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(1), 0x1000);
+        run(&d, DIRECT, |l| {
+            let discard: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_DISCARD_REGION) =
+                call(l.as_raw(), "DiscardResource");
+            let resolve: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32, u32) =
+                call(l.as_raw(), "ResolveSubresource");
+            // SAFETY: the methods' shapes, on our textures.
+            unsafe {
+                discard(l.as_raw(), msaa.as_raw(), std::ptr::null());
+                super::resources::transition(l, &msaa, 0x4, 0x2000);
+                resolve(l.as_raw(), plain.as_raw(), 0, msaa.as_raw(), 0, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+            }
+        });
+    }
+
     #[test]
     fn sync_points_record_and_the_list_runs() {
         let Some(d) = title_device() else { return };
