@@ -56,6 +56,9 @@ pub fn prepare(container: &[u8]) -> Result<Program, Refused> {
         Ok(t) => t,
         Err(r) => return refuse(E_NOTIMPL, format!("the translator refused the program: {r}")),
     };
+    if translated.code_address {
+        return refuse(E_NOTIMPL, "the program reads its code's address (s_getpc_b64), which dispatches don't give it yet");
+    }
     let mut dxil = translated.container;
     sign(&mut dxil);
     Ok(Program { dxil, layout: native.layout, threads: io.threads })
@@ -190,12 +193,18 @@ mod tests {
         assert_eq!(refused(&dxbc(&[(b"DXIL", &pixel)])).why, "the container holds no compute program");
 
         let mut native = cases()[0].native();
-        let getpc = Inst { op: Op::SGetpcB64, words: 0, fields: Fields::Sop1 { sdst: Operand::Sgpr(0), src0: Operand::Null } };
+        let sendmsg = Inst { op: Op::SSendmsg, words: 0, fields: Fields::Sopp { simm16: 0 } };
         let end = Inst { op: Op::SEndpgm, words: 0, fields: Fields::Sopp { simm16: 0 } };
-        native.code = [getpc.encode(), end.encode()].concat();
+        native.code = [sendmsg.encode(), end.encode()].concat();
         let r = refused(&container(&native));
         assert_eq!(r.hr, E_NOTIMPL);
         assert!(r.why.starts_with("the translator refused the program: "), "{}", r.why);
+
+        let getpc = Inst { op: Op::SGetpcB64, words: 0, fields: Fields::Sop1 { sdst: Operand::Sgpr(0), src0: Operand::Null } };
+        native.code = [getpc.encode(), end.encode()].concat();
+        let r = refused(&container(&native));
+        assert_eq!(r.hr, E_NOTIMPL);
+        assert!(r.why.contains("code's address"), "{}", r.why);
     }
 
     #[test]
