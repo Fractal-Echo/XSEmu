@@ -3302,6 +3302,51 @@ mod compute {
         assert!(out.is_null());
     }
 
+    /// A serialized compute pipeline (`DeserializeComputePipelineStateX`) is made from its registers, metadata and code,
+    /// and dispatches; one whose blocks are missing is refused with nothing handed out.
+    #[test]
+    fn a_serialized_compute_pipeline_is_made_and_dispatched() {
+        use crate::xs::serialized::{Block, ComputeDesc as Serialized};
+        let Some(d) = title_device() else { return };
+        let f: unsafe extern "system" fn(*mut c_void, *const Serialized, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "DeserializeComputePipelineStateX");
+        let mut out = std::ptr::dangling_mut::<c_void>();
+        // SAFETY: the method's shape, with a description of zeros.
+        assert_eq!(unsafe { f(d.as_raw(), &Serialized::default(), &IID_PIPELINE_STATE, &mut out) }, E_INVALIDARG);
+        assert!(out.is_null());
+        if let Some(lacks) = host_lacks() {
+            super::skip(&format!("the host can't run translated programs ({lacks})"));
+            return;
+        }
+        let root = signature(&d);
+        let registers = [0u32, 0, 0, 64 | 1 << 16, 1, 0x402C_0041, 0];
+        let metadata = [0x403u32, 0, 0, 0, 0, 0x440, 0x43, 0, 0, 0, 0, 0, 0, 0];
+        let code = [0xBF81_0000u32];
+        let block = |words: &[u32]| Block { at: words.as_ptr() as u64, bytes: size_of_val(words) as u64 };
+        let desc = Serialized {
+            root_signature: root.as_raw() as u64,
+            registers: block(&registers),
+            pipeline: Block::default(),
+            code: block(&code),
+            metadata: block(&metadata),
+        };
+        // SAFETY: the method's shape, with the blocks alive for the call.
+        let pipeline = take(unsafe { f(d.as_raw(), &desc, &IID_PIPELINE_STATE, &mut out) }, out);
+        super::resources::run(&d, DIRECT, |l| {
+            let raw = l.as_raw();
+            let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetComputeRootSignature");
+            let set_pipeline: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetPipelineState");
+            let dispatch: unsafe extern "system" fn(*mut c_void, u32, u32, u32) = call(raw, "Dispatch");
+            // SAFETY: the methods' shapes, with the test's objects.
+            unsafe {
+                set_signature(raw, root.as_raw());
+                set_pipeline(raw, pipeline.as_raw());
+                dispatch(raw, 2, 1, 1);
+            }
+        });
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// A title's compute container becomes a pipeline through each creation method; set on a list (at its creation,
     /// and with `SetPipelineState`) and dispatched (`Dispatch`, and `DispatchX` counting threads), it writes title
     /// memory through the binding contract, with its root constants from the list's root arguments.
@@ -4509,16 +4554,12 @@ mod first_frames {
     }
 
     #[test]
-    fn serialized_pipelines_and_counter_sets_are_refused_with_no_object() {
+    fn serialized_graphics_pipelines_and_counter_sets_are_refused_with_no_object() {
         use crate::xs::abi::{IID_PIPELINE_STATE, IID_XBOX_COUNTER_SET};
         use crate::xs::com::E_NOTIMPL;
         let Some(d) = title_device() else { return };
         let desc = [0u64; 8];
-        for (method, iid) in [
-            ("DeserializeGraphicsPipelineStateX", &IID_PIPELINE_STATE),
-            ("DeserializeComputePipelineStateX", &IID_PIPELINE_STATE),
-            ("CreateCounterSetX", &IID_XBOX_COUNTER_SET),
-        ] {
+        for (method, iid) in [("DeserializeGraphicsPipelineStateX", &IID_PIPELINE_STATE), ("CreateCounterSetX", &IID_XBOX_COUNTER_SET)] {
             let f: unsafe extern "system" fn(*mut c_void, *const c_void, *const Guid, *mut *mut c_void) -> Hresult =
                 call(d.as_raw(), method);
             let mut out = std::ptr::dangling_mut::<c_void>();

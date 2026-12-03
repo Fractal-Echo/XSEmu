@@ -27,6 +27,7 @@ use super::failures::{failed, failed_each};
 use super::graphics::{self, Graphics, Stage};
 use super::list::GraphicsList;
 use super::pipeline_stats::{self, STATS};
+use super::serialized;
 use super::signature::RootSignature;
 use windows::core::Interface;
 
@@ -270,7 +271,7 @@ unsafe fn create(
     out: *mut *mut c_void,
 ) -> Result<Hresult, Refusal> {
     let _scope = owner_scope(Owner::TitleGraphics);
-    let mut call = pipeline_stats::Call::start();
+    let call = pipeline_stats::Call::start();
     if cs.is_null() || cs_bytes == 0 {
         return Err((E_INVALIDARG, "no compute shader".into()));
     }
@@ -283,6 +284,23 @@ unsafe fn create(
     let (program, threads) =
         pipeline_stats::time(&STATS.translations, || compute::prepare(container, &mut |w| device.inner.bindless.static_sampler(w)))
             .map_err(|r| (r.hr, format!("the compute shader (container {}): {}", container_id(container), r.why)))?;
+    // SAFETY: the caller's contract.
+    unsafe { make_compute(device, root_signature, program, threads, iid, out, call) }
+}
+
+/// Makes the host pipeline for a translated compute program and hands it out as `iid`.
+///
+/// # Safety
+/// `iid` and `out` are as for [`hand_out`].
+unsafe fn make_compute(
+    device: ComPtr<Device>,
+    root_signature: Option<ComPtr<RootSignature>>,
+    program: Program,
+    threads: [u32; 3],
+    iid: *const Guid,
+    out: *mut *mut c_void,
+    mut call: pipeline_stats::Call,
+) -> Result<Hresult, Refusal> {
     let root = host_root(&device.inner).map_err(|hr| (hr, "the host refused the binding contract's root signature".to_string()))?;
     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // SAFETY: a bitwise copy of the interface pointer without AddRef, used while `root` is alive and never dropped.
@@ -550,8 +568,8 @@ fn refuse_deserialize(site: &'static str, p: *mut Com<Device>, desc: *const c_vo
     failed(E_NOTIMPL, site, || format!("p = {:?}, desc = {:x?}, iid = {:?}, out = {:?}", p, desc_words(desc), iid_of(iid), out))
 }
 
-/// `DeserializeGraphicsPipelineStateX(desc, iid, out)`: a pipeline from the console driver's own serialized form,
-/// which the Core can't read yet, so the title builds the pipeline from its shaders instead.
+/// `DeserializeGraphicsPipelineStateX(desc, iid, out)`: a pipeline from the console driver's own serialized form
+/// (`serialized.rs`), which the Core doesn't read for graphics yet. A title has no other way to that pipeline.
 pub unsafe extern "system" fn deserialize_graphics_x(
     p: *mut Com<Device>,
     desc: *const c_void,
@@ -561,14 +579,69 @@ pub unsafe extern "system" fn deserialize_graphics_x(
     refuse_deserialize("ID3D12Device::DeserializeGraphicsPipelineStateX", p, desc, iid, out)
 }
 
-/// `DeserializeComputePipelineStateX(desc, iid, out)`: as `DeserializeGraphicsPipelineStateX`.
+/// Largest block of a serialized pipeline the Core reads.
+const SERIALIZED_BLOCK: u64 = 1 << 20;
+
+/// A block of a serialized pipeline's description, named `what` for a refusal.
+///
+/// # Safety
+/// A block the title names reads `bytes` bytes at `at`.
+unsafe fn serialized_block<'a>(b: serialized::Block, what: &str) -> Result<&'a [u8], Refusal> {
+    if b.at == 0 || b.bytes == 0 || b.bytes > SERIALIZED_BLOCK {
+        return Err((E_INVALIDARG, format!("the serialized pipeline's {what} are {:#x} bytes at {:#x}", b.bytes, b.at)));
+    }
+    // SAFETY: the caller's contract.
+    Ok(unsafe { std::slice::from_raw_parts(b.at as *const u8, b.bytes as usize) })
+}
+
+/// Makes a compute pipeline from a serialized one: its program translated as a container's would be.
+///
+/// # Safety
+/// `desc` is null or the title's description, whose blocks are readable; `iid` and `out` are as for [`hand_out`].
+unsafe fn deserialize_compute(
+    p: *mut Com<Device>,
+    desc: *const serialized::ComputeDesc,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Result<Hresult, Refusal> {
+    let _scope = owner_scope(Owner::TitleGraphics);
+    let call = pipeline_stats::Call::start();
+    let d = read(desc).ok_or((E_INVALIDARG, String::new()))?;
+    // SAFETY (each block): the caller's contract.
+    let (registers, metadata, code) = unsafe {
+        (serialized_block(d.registers, "registers")?, serialized_block(d.metadata, "metadata")?, serialized_block(d.code, "code")?)
+    };
+    let native = serialized::compute(registers, metadata, code).map_err(|why| (E_NOTIMPL, format!("the serialized pipeline: {why}")))?;
+    // SAFETY: the caller's contract.
+    let root_signature = unsafe { title_root(d.root_signature as *mut c_void) }?;
+    let device = device_of(p)?;
+    let StageIo::Cs(io) = native.io else { unreachable!("a serialized compute program has dispatch settings") };
+    let program = pipeline_stats::time(&STATS.translations, || {
+        compute::finish(&native, translate::translate_on_host(&native, None, &mut |w| device.inner.bindless.static_sampler(w)))
+    })
+    .map_err(|r| (r.hr, format!("the serialized compute program: {}", r.why)))?;
+    // SAFETY: the caller's contract.
+    unsafe { make_compute(device, root_signature, program, io.threads, iid, out, call) }
+}
+
+/// `DeserializeComputePipelineStateX(desc, iid, out)`: a compute pipeline from the console driver's serialized form
+/// (`serialized.rs`).
 pub unsafe extern "system" fn deserialize_compute_x(
     p: *mut Com<Device>,
     desc: *const c_void,
     iid: *const Guid,
     out: *mut *mut c_void,
 ) -> Hresult {
-    refuse_deserialize("ID3D12Device::DeserializeComputePipelineStateX", p, desc, iid, out)
+    let desc = desc.cast::<serialized::ComputeDesc>();
+    // SAFETY: the title's description and out pointer.
+    let made = unsafe { deserialize_compute(p, desc, iid, out) };
+    if made.is_err() && !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    outcome(made, "ID3D12Device::DeserializeComputePipelineStateX", |why| {
+        format!("p = {:?}, desc = {:x?}, iid = {:?}, out = {:?}: {why}", p, read(desc), iid_of(iid), out)
+    })
 }
 
 /// `GetCachedBlob(out)`: the host's blob would mean nothing to the console's deserializer, so there is none.

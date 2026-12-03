@@ -58,6 +58,7 @@ mod queue;
 #[cfg(windows)]
 mod resource;
 pub mod rootsig;
+pub mod serialized;
 #[cfg(windows)]
 mod signature;
 pub mod states;
