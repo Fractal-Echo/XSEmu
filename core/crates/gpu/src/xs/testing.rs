@@ -4334,7 +4334,7 @@ mod page_pools {
 
     #[test]
     fn a_remap_runs_after_the_queues_work_before_it() {
-        let Some(d) = title_device() else { return };
+        let Some(d) = super::super::entry::tests::private_device() else { return };
         let (q, done, gate) = (queue(&d, 0), fence(&d), fence(&d));
         type Batched = unsafe extern "system" fn(*mut c_void, u32, *const Batch, u64, u32, u32) -> Hresult;
         type Copy = unsafe extern "system" fn(*mut c_void, u64, u32, *const Range, u64, u32, u32) -> Hresult;
@@ -4392,6 +4392,47 @@ mod page_pools {
         // SAFETY: as above.
         assert_eq!(unsafe { clear(q.as_raw(), AT, 1, 0) }, E_FAIL);
         *device(&d).remap.lock().unwrap() = xsemu_memory::pages::remap;
+    }
+
+    /// A remap under a live buffer placed on title memory is refused whole: the buffer's host
+    /// resources and directory entries name the pages mapped there when it was made.
+    #[test]
+    fn a_remap_under_a_live_placed_buffer_is_refused() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
+
+        use crate::xs::abi::IID_RESOURCE;
+        let Some(d) = super::super::entry::tests::private_device() else { return };
+        let mut region = xsemu_memory::Region::reserve(None, 4 * PAGE as usize, xsemu_telemetry::Owner::TitleGraphics).unwrap();
+        region.commit(0, 4 * PAGE as usize, xsemu_memory::Protect::ReadWrite).unwrap();
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let mut out = std::ptr::null_mut();
+        let at = region.base() + PAGE;
+        // SAFETY: CreatePlacedResourceX's shape, on memory we own.
+        let hr = unsafe { f(d.as_raw(), at + 0x100, &super::resources::buffer(0x1000), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
+        if hr == E_NOTIMPL {
+            skip("this host's D3D12 cannot open title memory as a heap");
+            return;
+        }
+        let placed = take(hr, out);
+        *device(&d).remap.lock().unwrap() = |_: &[Remap]| Ok(());
+        let q = queue(&d, 0);
+        let clear: unsafe extern "system" fn(*mut c_void, u64, u32, u32) -> Hresult = call(q.as_raw(), "ClearPageMappingsX");
+        // SAFETY: the method's shape.
+        unsafe {
+            assert_eq!(clear(q.as_raw(), region.base(), 2, 0), E_NOTIMPL, "the buffer's page among the remapped");
+            assert_eq!(clear(q.as_raw(), region.base() + 2 * PAGE, 2, 0), S_OK, "past the buffer");
+        }
+        drop(placed);
+        // SAFETY: as above.
+        assert_eq!(unsafe { clear(q.as_raw(), region.base(), 2, 0) }, S_OK, "the buffer gone, the remap runs");
     }
 }
 

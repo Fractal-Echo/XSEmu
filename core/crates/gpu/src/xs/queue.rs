@@ -525,6 +525,9 @@ fn remap(q: &Queue, site: &'static str, batches: &[(u64, Vec<Range>)], pool: u64
     if remaps.is_empty() {
         return S_OK;
     }
+    if let Some((m, buffer)) = remaps.iter().find_map(|m| Some((m, super::resource::title_buffer_over(m.at, m.pages * PAGE)?))) {
+        return fail(E_NOTIMPL, format!("a remap of {} pages at {:#x} under a live buffer placed at {buffer:#x}", m.pages, m.at));
+    }
     let remap = *q.device.inner.remap.lock().unwrap_or_else(|e| e.into_inner());
     let (done, result) = channel();
     let state = Arc::new(AtomicU8::new(PENDING));

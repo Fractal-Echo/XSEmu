@@ -675,6 +675,17 @@ pub fn viewed_at(d: &D3D12_RESOURCE_DESC, address: u64) -> Viewed {
     }
 }
 
+/// The address of a live buffer placed on title memory over any of `[address, address + len)`: the
+/// host buffers and directory entries it was made with name the pages mapped there then.
+pub fn title_buffer_over(address: u64, len: u64) -> Option<u64> {
+    let over: Vec<(u64, usize)> =
+        BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.buffers_over(address, address.saturating_add(len)).collect();
+    over.into_iter()
+        .filter_map(|(serial, raw)| Resource::live(raw as u64, serial))
+        .find(|r| matches!(r.inner.backing, Backing::Title { .. } | Backing::Runs))
+        .map(|r| r.inner.address)
+}
+
 /// The live buffer holding title GPU address `address`.
 pub fn buffer_at(address: u64) -> Option<ComPtr<Resource>> {
     let (serial, raw) = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.find(address, true)?;
