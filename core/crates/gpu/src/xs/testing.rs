@@ -2859,5 +2859,6 @@ mod compute {
         for (t, texel) in got.chunks(4).enumerate() {
             assert!(texel.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-6), "thread {t}: {texel:?}, not {want:?}");
         }
+        crate::xs::entry::tests::assert_no_debug_errors();
     }
 }
