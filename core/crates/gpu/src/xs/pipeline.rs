@@ -681,7 +681,17 @@ unsafe fn deserialize_graphics(
     let state = graphics::Graphics { vs: code(d.vertex.code), ps: code(d.pixel.code), ..s.state };
     let g = graphics::check(state).map_err(|r| refusals.push(refused(r))).ok();
     match (g, refusals.first()) {
-        (Some(g), None) => unsafe { make_graphics(device, root_signature, &g, programs, iid, out, call) },
+        (Some(g), None) => {
+            static ASSUMED: std::sync::Once = std::sync::Once::new();
+            ASSUMED.call_once(|| {
+                eprintln!(
+                    "xsemu-core: d3d12_xs: serialized graphics pipelines are built with culling, depth and stencil off and \
+                     every colour channel written: their registers aren't located yet"
+                )
+            });
+            // SAFETY: the caller's contract.
+            unsafe { make_graphics(device, root_signature, &g, programs, iid, out, call) }
+        }
         _ => Err((refusals[0].0, refusals.into_iter().map(|(_, why)| why).collect::<Vec<_>>().join("; "))),
     }
 }

@@ -36,7 +36,8 @@
 use super::graphics::{DepthStencil, Face, Graphics, Rasterizer, TargetBlend};
 use xsemu_shader::container::native::{ComputeIo, PsInput, ResourceKind, RootParam, RootType, Usage, UsedResource, VsOutput};
 use xsemu_shader::container::{HwStage, NativeProgram, StageIo, Wave};
-use xsemu_shader::isa::{Fields, Op, decode};
+use xsemu_shader::ir::Program;
+use xsemu_shader::isa::Fields;
 
 /// A (pointer, size) pair of the description.
 #[repr(C)]
@@ -261,9 +262,9 @@ pub fn graphics(registers: &[u8], pipeline: &[u8], vertex: (&[u8], &[u8]), pixel
     }
     let wave = |w32: bool| if w32 { Wave::W32 } else { Wave::W64 };
     let vs_code = stage_code(vertex.0)?;
-    let outputs = exported_params(&vs_code)?;
     let (vs_rsrc1, vs_rsrc2) = (r(at::VS_RSRC1), r(at::VS_RSRC2));
     let vs_wave = wave(r(at::STAGES) & VS_W32 != 0);
+    let outputs = exported_params(&vs_code, vs_wave)?;
     let (vs_used, vs_layout) = stage_tables(vertex.1, vs_rsrc2)?;
     let vertex = NativeProgram {
         stage: HwStage::Vs,
@@ -341,17 +342,12 @@ fn stage_tables(metadata: &[u8], rsrc2: u32) -> Result<(Vec<UsedResource>, Vec<R
     Ok((used, layout))
 }
 
-/// The parameters a vertex program exports (`exp param<n>`), each with the components it writes.
-fn exported_params(code: &[u32]) -> Result<Vec<(u8, u8)>, String> {
+/// The parameters a vertex program exports (`exp param<n>`), each with the components it writes, from the
+/// instructions its control flow reaches.
+fn exported_params(code: &[u32], wave: Wave) -> Result<Vec<(u8, u8)>, String> {
+    let program = Program::build(code, HwStage::Vs, wave).map_err(|e| format!("the vertex program: {e:?}"))?;
     let mut params: Vec<(u8, u8)> = Vec::new();
-    let (mut at, mut ended) = (0, false);
-    while at < code.len() {
-        let inst = match decode(code, at) {
-            Ok(inst) => inst,
-            Err(_) if ended => break,
-            Err(e) => return Err(format!("the vertex program at dword {at}: {e:?}")),
-        };
-        ended |= inst.op == Op::SEndpgm;
+    for inst in program.blocks.iter().flat_map(|b| &b.insts) {
         if let Fields::Exp(e) = &inst.fields
             && e.target >= PARAM0
         {
@@ -361,7 +357,6 @@ fn exported_params(code: &[u32]) -> Result<Vec<(u8, u8)>, String> {
                 None => params.push((param, e.enable)),
             }
         }
-        at += usize::from(inst.words);
     }
     params.sort_unstable();
     Ok(params)
@@ -625,6 +620,13 @@ pub(crate) mod tests {
             (s.blend.targets[0].enable, s.blend.targets[7].write_mask, s.rasterizer.cull, s.depth_stencil.depth_enable),
             (0, 0xF, 1, 0)
         );
+    }
+
+    #[test]
+    fn exported_parameters_are_found_in_the_code_control_flow_reaches() {
+        let mut code = vec![0xBF82_0001, 0xC000_0000];
+        code.extend_from_slice(&VS_CODE);
+        assert_eq!(exported_params(&code, Wave::W64).unwrap(), vec![(0, 0x3)], "the word branched over isn't decoded");
     }
 
     #[test]
