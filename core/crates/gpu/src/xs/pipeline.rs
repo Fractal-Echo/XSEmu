@@ -19,6 +19,7 @@ use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
 use super::abi::{Guid, Iface};
+use super::capture;
 use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, Hresult, Unknown, hand_out};
 use super::compute::{self, ComputeStream, Program, dispatch_groups};
 use super::device::{Device, name_host};
@@ -275,6 +276,7 @@ unsafe fn create(
     }
     // SAFETY: the caller's contract.
     let container = unsafe { std::slice::from_raw_parts(cs.cast::<u8>(), cs_bytes) };
+    capture::capture(container);
     let device = device_of(p)?;
     let (program, threads) = compute::prepare(container, &mut |w| device.inner.bindless.static_sampler(w))
         .map_err(|r| (r.hr, format!("the compute shader (container {}): {}", container_id(container), r.why)))?;
@@ -332,7 +334,9 @@ unsafe fn create_graphics_from(
             return Err((E_INVALIDARG, format!("the {} shader has no bytecode", stage.name())));
         }
         // SAFETY: the caller's contract.
-        containers.push((stage, unsafe { std::slice::from_raw_parts(code.at as *const u8, code.bytes as usize) }));
+        let container = unsafe { std::slice::from_raw_parts(code.at as *const u8, code.bytes as usize) };
+        capture::capture(container);
+        containers.push((stage, container));
     }
     let ids: Vec<(Stage, String)> = containers.iter().map(|&(stage, c)| (stage, container_id(c))).collect();
     let named = |stage: Stage| {

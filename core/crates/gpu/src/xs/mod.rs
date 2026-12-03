@@ -12,6 +12,7 @@ mod allocator;
 mod arguments;
 pub mod binder;
 pub mod bindless;
+pub mod capture;
 #[cfg(windows)]
 mod code;
 pub mod com;
