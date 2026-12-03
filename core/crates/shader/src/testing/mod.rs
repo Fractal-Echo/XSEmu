@@ -766,6 +766,7 @@ fn memory_cases() -> Vec<Case> {
         .chain(sub_dword_cases())
         .chain(float_atomic_cases())
         .chain(lds_cases())
+        .chain(lane_permute_cases())
         .chain(dot_cases())
         .chain(int16_cases())
         .chain(format_cases())
@@ -1525,6 +1526,57 @@ fn int16_cases() -> Vec<Case> {
             dump: dump.clone(),
             memory: Vec::new(),
             images: Vec::new(),
+        })
+        .collect()
+}
+
+/// The DS lane operations on hashed lanes under an EXEC with gaps: `ds_swizzle_b32` in each of its modes (FFT, rotate
+/// both ways with and without a mask, quads, the bitmask forms), `ds_bpermute_b32` and `ds_permute_b32` from hashed
+/// addresses with an offset, several lanes naming the same one.
+fn lane_permute_cases() -> Vec<Case> {
+    use Operand::*;
+    let v = Vgpr;
+    let build = |wave: Wave| {
+        let mut a = Asm::new();
+        a.v("v_mul_lo_u32", 1, &[v(0), Literal(0x9E37_79B9)]);
+        a.v("v_mul_lo_u32", 2, &[v(0), Literal(0x2545_F491)]);
+        a.v("v_lshrrev_b32", 2, &[Int(20), v(2)]);
+        let swizzles =
+            [0xE000, 0xE010, 0xC000 | 3 << 5, 0xC400 | 5 << 5 | 2, 0x8000 | 0x1B, 0x10 << 10 | 0x1F, 5 << 5 | 0x18, 0x1F << 10 | 0x1F];
+        for k in 0..swizzles.len() as u8 + 3 {
+            a.v("v_mov_b32", 10 + k, &[Literal(0xDEAD_0000)]);
+        }
+        let exec: u64 = (0..64).filter(|l| l % 7 != 3).map(|l| 1u64 << l).sum();
+        a.sop1("s_mov_b32", ExecLo, Literal(exec as u32));
+        if wave == Wave::W64 {
+            a.sop1("s_mov_b32", ExecHi, Literal((exec >> 32) as u32));
+        }
+        for (k, &offset) in swizzles.iter().enumerate() {
+            a.ds("ds_swizzle_b32", 10 + k as u8, 0, 1, 0, offset);
+        }
+        let n = swizzles.len() as u8;
+        a.ds("ds_bpermute_b32", 10 + n, 2, 1, 0, 0);
+        a.ds("ds_bpermute_b32", 11 + n, 2, 1, 0, 12);
+        a.ds("ds_permute_b32", 12 + n, 2, 1, 0, 4);
+        a.finish()
+    };
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let dump: Vec<Operand> = (10..21).map(v).collect();
+            Case {
+                pixel: None,
+                name: format!("lane-permutes-{}", wave.lanes()),
+                code: build(wave),
+                wave,
+                threads: 128,
+                groups: 1,
+                user_data: Vec::new(),
+                floats: vec![false; dump.len()],
+                dump,
+                memory: Vec::new(),
+                images: Vec::new(),
+            }
         })
         .collect()
 }

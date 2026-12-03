@@ -133,6 +133,9 @@ fn access(op: Op) -> Option<Access> {
 
 /// A DS instruction on LDS, in the lanes EXEC enables.
 pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, d: &Ds) -> Result<()> {
+    if matches!(op, Op::DsSwizzleB32 | Op::DsPermuteB32 | Op::DsBpermuteB32) {
+        return super::swizzle::lower(cx, op, d);
+    }
     if op == Op::DsNop {
         return Ok(());
     }

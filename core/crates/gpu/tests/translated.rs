@@ -4,6 +4,8 @@
 //! targets, compared with the reference interpreter's. Without WARP at shader model 6.6 with 32-lane
 //! waves, or without `dxil.dll`, it prints SKIPPED, unless `XSEMU_REQUIRE_WARP` is set (CI sets it). With
 //! `XSEMU_DISPATCH_HARDWARE` set it runs on the first hardware adapter instead (`dispatch::hardware`), by hand.
+//! WARP on a host with AVX-512 skips the lane-permute cases (`avx512_warp_skips`), with `XSEMU_REQUIRE_WARP` too: WARP runs
+//! there and every other case is checked, and the summary counts the skipped ones.
 #![cfg(windows)]
 
 use std::collections::BTreeMap;
@@ -100,6 +102,13 @@ fn first_difference(warp: &Warp, case: &Case) -> String {
     }
 }
 
+/// Whether WARP on this host skips `case`: WARP removes its device when it runs the lane-permute programs on hosts with
+/// AVX-512 (CI's AMD family 25 model 17 twice and Intel family 6 model 207 once, every other case passing there), while
+/// they match the reference on WARP without AVX-512 (CI's AMD family 25 model 1, a Zen 3 PC) and on an RTX 3080.
+fn avx512_warp_skips(case: &str) -> bool {
+    case.starts_with("lane-permutes-") && std::arch::is_x86_feature_detected!("avx512f")
+}
+
 #[test]
 fn translated_programs_compute_what_the_reference_does() {
     let device =
@@ -116,14 +125,20 @@ fn translated_programs_compute_what_the_reference_does() {
     };
     // WARP's perspective-correct SV_Barycentrics come out as b_k / sum(b_j / w_j), without the 1 / w_k of their own
     // vertex (they don't sum to 1), so they're checked against the triangle's only on hardware.
-    let perspective = warp.caps.warp.as_os_str().is_empty();
+    let on_warp = !warp.caps.warp.as_os_str().is_empty();
+    let perspective = !on_warp;
     if !perspective {
         eprintln!("perspective barycentrics aren't checked on WARP");
     }
     let mut ran = BTreeMap::<String, (u32, u32)>::new();
     let mut failures = Vec::new();
-    let (mut with_memory, mut with_targets) = (0, 0);
+    let (mut with_memory, mut with_targets, mut skipped) = (0, 0, 0);
     for case in suite() {
+        if on_warp && avx512_warp_skips(&case.name) {
+            eprintln!("{}: skipped: WARP removes its device on it with AVX-512", case.name);
+            skipped += 1;
+            continue;
+        }
         let layout = case.layout().expect("every case goes into blocks");
         let layout = if case.pixel.is_some() { format!("pixel {layout:?}") } else { format!("{layout:?}") };
         eprintln!("{} ({layout})", case.name);
@@ -149,6 +164,7 @@ fn translated_programs_compute_what_the_reference_does() {
     for (layout, (n, failed)) in &ran {
         eprintln!("dispatch on WARP: {layout}: {n} programs, {failed} differ from the reference");
     }
+    eprintln!("dispatch on WARP: {skipped} programs skipped on this host");
     eprintln!("dispatch on WARP: {with_memory} programs read title memory");
     eprintln!("dispatch on WARP: {with_targets} pixel programs draw to render targets");
     assert!(with_memory > 0, "no case reads title memory");

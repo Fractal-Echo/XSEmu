@@ -32,6 +32,7 @@ mod memory;
 mod pixel;
 mod scalar;
 mod ssa;
+mod swizzle;
 #[cfg(test)]
 mod tests;
 mod vector;
