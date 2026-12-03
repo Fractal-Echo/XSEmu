@@ -18,5 +18,5 @@ mod sys;
 pub mod thread;
 pub mod verdict;
 
-pub use ledger::{Charge, charge};
+pub use ledger::{Charge, charge, charge_section};
 pub use owner::{Domain, Owner};

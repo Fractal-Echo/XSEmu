@@ -1,6 +1,6 @@
-//! The Core's own reads: one issuing thread and a small pool of completion threads around one I/O
-//! completion port. The issuing thread takes requests by queue priority (realtime first) and
-//! starts each file read as an overlapped `ReadFile`, up to `MAX_IN_FLIGHT` at once; a plain read
+//! The Core's own reads: a few issuing threads and a pool of completion threads around one I/O
+//! completion port. The issuing threads take requests by queue priority (realtime first) and
+//! start each file read as an overlapped `ReadFile`, up to `MAX_IN_FLIGHT` at once; a plain read
 //! goes straight into the destination, a zlib one into a staging buffer charged to storage. The
 //! completion threads finish each read (inflating on the CPU where asked) and report it to its
 //! queue. Memory sources skip the read and go to the completion threads as posted packets. A
@@ -36,9 +36,17 @@ use crate::{bcpack, inflate};
 
 /// Reads started and not yet finished, at most.
 const MAX_IN_FLIGHT: usize = 64;
-/// Completion threads, which also inflate and unpack: half the PC's logical processors, 2 to 8.
+/// Issuing threads. Starting a read costs some microseconds of their time, which one thread spends
+/// one request after another, so a burst of thousands waits for it.
+const ISSUERS: usize = 4;
+/// Completion threads, which also inflate and unpack: every logical processor but two, at least two.
+/// A burst of small zlib requests is bound by their inflating, and they wait when there is none.
 fn workers() -> usize {
-    std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8))
+    workers_for(std::thread::available_parallelism().map_or(2, |n| n.get()))
+}
+
+fn workers_for(logical: usize) -> usize {
+    logical.saturating_sub(2).max(2)
 }
 /// The completion key of a file read; a memory source's packet carries `MEMORY`.
 const FILE: usize = 1;
@@ -98,7 +106,9 @@ fn engine() -> Option<&'static Engine> {
             waiting: Mutex::new(Waiting { by_priority: Default::default(), in_flight: 0, unpacking: 0 }),
             wake: Condvar::new(),
         }));
-        spawn("storage.io.issue", Role::Io, move || issue(engine)).ok()?;
+        for i in 0..ISSUERS {
+            spawn(&format!("storage.io.issue.{i}"), Role::Io, move || issue(engine)).ok()?;
+        }
         for i in 0..workers() {
             spawn(&format!("storage.io.{i}"), Role::Io, move || complete(engine)).ok()?;
         }
@@ -506,6 +516,12 @@ mod tests {
             // SAFETY: the reservation `new` made.
             unsafe { VirtualFree(self.0 as *mut c_void, 0, MEM_RELEASE) }.unwrap();
         }
+    }
+
+    #[test]
+    fn every_logical_processor_but_two_completes_reads_and_never_fewer_than_two() {
+        let counts: Vec<usize> = [0, 1, 2, 3, 4, 8, 24].into_iter().map(workers_for).collect();
+        assert_eq!(counts, [2, 2, 2, 2, 2, 6, 22]);
     }
 
     fn rw(p: u32) -> bool {

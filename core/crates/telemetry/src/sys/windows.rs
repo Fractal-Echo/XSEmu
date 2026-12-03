@@ -227,7 +227,7 @@ fn read_process() -> ProcessMemory {
     if !ok {
         return ProcessMemory::default();
     }
-    ProcessMemory { private_bytes: c.PrivateUsage as u64, working_set: c.WorkingSetSize as u64 }
+    ProcessMemory { private_bytes: c.PrivateUsage as u64, working_set: c.WorkingSetSize as u64, sections: 0 }
 }
 
 fn read_system() -> SystemMemory {

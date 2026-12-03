@@ -35,7 +35,7 @@ use windows::core::PCWSTR;
 use xsemu_memory::pages::{self, Remap, RemapError};
 use xsemu_memory::sections::{self, Section};
 use xsemu_memory::watch;
-use xsemu_telemetry::{Charge, Domain, Owner, charge};
+use xsemu_telemetry::{Charge, Owner, charge_section};
 
 pub const PAGE: u64 = 0x1_0000;
 /// Page numbers per 2 MiB cluster, and per section.
@@ -164,7 +164,7 @@ impl Physical {
             section: section.0 as usize,
             mapped: 0,
             used: vec![0; pages.div_ceil(64) as usize],
-            _charge: charge(Owner::TitleHeap, Domain::Ram, bytes),
+            _charge: charge_section(Owner::TitleHeap, bytes),
         };
         self.pools.insert(first, pool);
         Ok(first)

@@ -25,6 +25,15 @@ pub struct OwnerRow {
 pub struct ProcessMemory {
     pub private_bytes: u64,
     pub working_set: u64,
+    /// Pagefile-backed sections the process holds ([`crate::ledger::section_bytes`]).
+    pub sections: u64,
+}
+
+impl ProcessMemory {
+    /// Committed RAM the process holds: its private bytes and its sections.
+    pub fn committed(&self) -> u64 {
+        self.private_bytes + self.sections
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,14 +91,52 @@ impl Default for Snapshot {
 }
 
 impl Snapshot {
-    /// The share of a domain's total the ledger can't name. The total is process private bytes for
-    /// RAM and DXGI's local usage for VRAM.
+    /// The share of a domain's total the ledger can't name. The total is the process's committed
+    /// RAM (private bytes and sections) for RAM and DXGI's local usage for VRAM.
     pub fn unattributed_share(&self, domain: Domain) -> f32 {
         let (unnamed, total) = match domain {
-            Domain::Ram => (self.unattributed_ram, self.process.private_bytes),
+            Domain::Ram => (self.unattributed_ram, self.process.committed()),
             Domain::Vram => (self.unattributed_vram, self.gpu_memory.map_or(0, |m| m.local_usage)),
         };
         if total == 0 { 0.0 } else { unnamed.max(0) as f32 / total as f32 }
+    }
+
+    /// The memory books as log lines, one per domain: its total, each owner holding bytes, biggest
+    /// first, and what no owner names.
+    pub fn memory_lines(&self) -> Vec<String> {
+        const MB: f64 = 1024.0 * 1024.0;
+        Domain::ALL
+            .iter()
+            .map(|&domain| {
+                let (total, unnamed) = match domain {
+                    Domain::Ram => (
+                        format!(
+                            "{:.0} MB committed ({:.0} MB private, {:.0} MB in sections)",
+                            self.process.committed() as f64 / MB,
+                            self.process.private_bytes as f64 / MB,
+                            self.process.sections as f64 / MB
+                        ),
+                        self.unattributed_ram,
+                    ),
+                    Domain::Vram => (
+                        self.gpu_memory.map_or("no adapter".into(), |m| {
+                            format!("{:.0} MB local of a {:.0} MB budget", m.local_usage as f64 / MB, m.local_budget as f64 / MB)
+                        }),
+                        self.unattributed_vram,
+                    ),
+                };
+                let mut rows: Vec<&OwnerRow> = self.owners.iter().filter(|r| r.domain == domain && r.bytes > 0).collect();
+                rows.sort_by_key(|r| std::cmp::Reverse(r.bytes));
+                let named: Vec<String> = rows.iter().map(|r| format!("{} {:.1} MB", r.owner.label(), r.bytes as f64 / MB)).collect();
+                format!(
+                    "memory {}: {total}; {}; unnamed {:.1} MB ({:.0}%)",
+                    domain.label(),
+                    if named.is_empty() { "no owner holds any".to_owned() } else { named.join(", ") },
+                    unnamed as f64 / MB,
+                    self.unattributed_share(domain) * 100.0
+                )
+            })
+            .collect()
     }
 }
 
@@ -133,6 +180,12 @@ fn pace_ms() -> Option<f32> {
 
 pub fn latest() -> Arc<Snapshot> {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).clone()
+}
+
+/// The latest snapshot without waiting for its lock (the crash handler asks): `None` while it is
+/// held.
+pub fn try_latest() -> Option<Arc<Snapshot>> {
+    LATEST.try_lock().ok()?.clone()
 }
 
 fn publish(s: Snapshot) {
@@ -241,8 +294,10 @@ fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits) -> Snapshot {
         }
     }
     owners.sort_by_key(|r| std::cmp::Reverse(r.bytes));
-    let unattributed_ram = raw.process.private_bytes as i64 - LEDGER.total(Domain::Ram);
-    let unattributed_vram = gpu_memory.map_or(0, |m| m.local_usage as i64 - LEDGER.total(Domain::Vram));
+    let process = ProcessMemory { sections: crate::ledger::section_bytes(), ..raw.process };
+    let named = |domain| owners.iter().filter(|r| r.domain == domain).map(|r| r.bytes).sum::<i64>();
+    let unattributed_ram = process.committed() as i64 - named(Domain::Ram);
+    let unattributed_vram = gpu_memory.map_or(0, |m| m.local_usage as i64 - named(Domain::Vram));
 
     let pipeline_waits = waits.last_second(started);
     let verdict = verdict::judge(&verdict::Inputs {
@@ -262,7 +317,7 @@ fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits) -> Snapshot {
     Snapshot {
         cores: raw.cores,
         threads,
-        process: raw.process,
+        process,
         system: raw.system,
         adapter,
         gpu_memory,
@@ -298,9 +353,41 @@ mod tests {
             assert!(s.process.private_bytes > 0);
             assert!(s.system.total > 0);
             assert!(s.threads.iter().any(|t| t.name == "test/sampler" && t.role == Role::Io));
-            assert_eq!(s.unattributed_ram, s.process.private_bytes as i64 - LEDGER.total(Domain::Ram));
+            let named: i64 = s.owners.iter().filter(|r| r.domain == Domain::Ram).map(|r| r.bytes).sum();
+            assert_eq!(s.unattributed_ram, s.process.committed() as i64 - named);
         }
         assert!(s.sample_ms >= 0.0);
+    }
+
+    #[test]
+    fn the_memory_lines_name_each_owner_biggest_first_and_the_unnamed_rest() {
+        const MB: i64 = 1024 * 1024;
+        let s = Snapshot {
+            process: ProcessMemory { private_bytes: 600 * MB as u64, working_set: 0, sections: 400 * MB as u64 },
+            gpu_memory: Some(GpuMemory {
+                local_usage: 400 * MB as u64,
+                local_budget: 8000 * MB as u64,
+                nonlocal_usage: 0,
+                nonlocal_budget: 0,
+            }),
+            owners: vec![
+                OwnerRow { owner: Owner::Storage, domain: Domain::Ram, bytes: 50 * MB },
+                OwnerRow { owner: Owner::TitleHeap, domain: Domain::Ram, bytes: 700 * MB },
+                OwnerRow { owner: Owner::Audio, domain: Domain::Ram, bytes: 0 },
+                OwnerRow { owner: Owner::GpuTextures, domain: Domain::Vram, bytes: 300 * MB },
+            ],
+            unattributed_ram: 250 * MB,
+            unattributed_vram: 100 * MB,
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            s.memory_lines(),
+            [
+                "memory RAM: 1000 MB committed (600 MB private, 400 MB in sections); title.heap 700.0 MB, storage 50.0 MB; unnamed 250.0 MB (25%)",
+                "memory VRAM: 400 MB local of a 8000 MB budget; gpu.textures 300.0 MB; unnamed 100.0 MB (25%)",
+            ]
+        );
+        assert_eq!(Snapshot::default().memory_lines()[1], "memory VRAM: no adapter; no owner holds any; unnamed 0.0 MB (0%)");
     }
 
     #[test]

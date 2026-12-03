@@ -90,11 +90,11 @@ fn gpu_summary(s: &Snapshot) -> String {
     parts.join(", ")
 }
 
-/// The process's private RAM and its two largest named owners.
+/// The process's committed RAM and its two largest named owners.
 fn memory_summary(s: &Snapshot) -> String {
     let mut rows: Vec<_> = s.owners.iter().filter(|r| r.domain == Domain::Ram).collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.bytes));
-    let mut parts = vec![format!("{:.0} MB private", s.process.private_bytes as f64 / MB)];
+    let mut parts = vec![format!("{:.0} MB committed", s.process.committed() as f64 / MB)];
     parts.extend(rows.iter().take(2).map(|r| format!("{} {:.0} MB", r.owner.label(), r.bytes as f64 / MB)));
     parts.join(", ")
 }
@@ -290,15 +290,16 @@ fn title(ui: &mut Ui, sections: &[TitleSection]) {
 
 fn memory(ui: &mut Ui, s: &Snapshot) {
     ui.label(format!(
-        "process: {:.0} MB private, {:.0} MB working set · system: {:.1} of {:.1} GB free",
+        "process: {:.0} MB private, {:.0} MB in sections, {:.0} MB working set · system: {:.1} of {:.1} GB free",
         s.process.private_bytes as f64 / MB,
+        s.process.sections as f64 / MB,
         s.process.working_set as f64 / MB,
         s.system.available as f64 / (MB * 1024.0),
         s.system.total as f64 / (MB * 1024.0)
     ));
     for domain in Domain::ALL {
         let total = match domain {
-            Domain::Ram => s.process.private_bytes as f64,
+            Domain::Ram => s.process.committed() as f64,
             Domain::Vram => s.gpu_memory.map_or(0.0, |m| m.local_usage as f64),
         };
         ui.label(RichText::new(format!("{} ({:.0} MB)", domain.label(), total / MB)).strong());
