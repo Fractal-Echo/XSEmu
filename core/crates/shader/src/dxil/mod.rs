@@ -1,6 +1,6 @@
 //! DXIL out: an LLVM 3.7 module ([`module`]), its bitcode ([`bitcode`] over [`bitstream`]), what the shader declares
-//! ([`entry`]) and the DXBC container around it ([`container`]). The container comes out unsigned; the host's
-//! validator (`dxil.dll`) checks and signs it before the driver sees it.
+//! ([`entry`]) and the DXBC container around it ([`container`]). The container comes out unsigned;
+//! [`container::sign`] gives it the validator's hash, which the runtime checks, and the tests run the validator itself.
 
 pub mod bitcode;
 mod bitstream;

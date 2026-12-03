@@ -1,5 +1,6 @@
 //! The DXBC container a DXIL shader travels in: `SFI0`, the signatures, `PSV0`, `HASH` and the `DXIL` program, in the
-//! order DXC writes them. The header's digest stays zero: signing is the validator's (`dxil.dll`) job.
+//! order DXC writes them. [`build`] leaves the header's digest zero; [`sign`] writes the validator's hash into it, which
+//! is what the D3D12 runtime checks (the tests also run the validator itself, `dxil.dll` or DXC's `dxv`).
 //!
 //! `PSV0` (pipeline state validation) is what the runtime reads instead of parsing bitcode:
 //!
@@ -13,7 +14,7 @@
 //! ```
 
 use super::entry::{Class, Element, Entry, Kind, UNALLOCATED, component, semantic, shape};
-use super::md5::md5;
+use super::md5::{md5, validator_hash};
 use super::module::Module;
 
 /// The container for `module`, which `entry` describes.
@@ -30,6 +31,19 @@ pub fn build(module: &Module, entry: &Entry) -> Vec<u8> {
     parts.push((b"HASH", hash));
     parts.push((b"DXIL", program(entry, &bitcode)));
     assemble(&parts)
+}
+
+/// Where the validator's digest sits in a container's header, and where the bytes it covers start.
+const DIGEST: std::ops::Range<usize> = 4..20;
+
+/// Signs `container` as the DXIL validator does once a container passes: its hash of the bytes from the header's
+/// version field to the end goes into the header's digest. The runtime accepts such a container on every version, with
+/// no validator at run time; checking the DXIL is the tests' job. A buffer shorter than a header is left as it is.
+pub fn sign(container: &mut [u8]) {
+    if container.len() >= DIGEST.end {
+        let digest = validator_hash(&container[DIGEST.end..]);
+        container[DIGEST].copy_from_slice(&digest);
+    }
 }
 
 pub fn assemble(parts: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
