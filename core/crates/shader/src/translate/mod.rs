@@ -72,6 +72,16 @@ pub enum Refusal {
         value: Option<u32>,
         why: &'static str,
     },
+    /// A refusal read back from the translation cache, as its text.
+    Kept(&'static str),
+}
+
+impl Refusal {
+    /// Whether the refusal holds for the program itself, so the translation cache keeps it: not where the host
+    /// couldn't place a static sampler, which may change.
+    pub fn lasting(&self) -> bool {
+        !matches!(self, Refusal::Form(_, why) if *why == images::UNPLACED)
+    }
 }
 
 impl std::fmt::Display for Refusal {
@@ -83,6 +93,7 @@ impl std::fmt::Display for Refusal {
             Refusal::Form(op, why) => write!(f, "{} with {why}", op.name()),
             Refusal::Hwreg { op, field, value: Some(v), why } => write!(f, "{} of {field} = {v:#x} {why}", op.name()),
             Refusal::Hwreg { op, field, value: None, why } => write!(f, "{} of {field} {why}", op.name()),
+            Refusal::Kept(text) => f.write_str(text),
         }
     }
 }

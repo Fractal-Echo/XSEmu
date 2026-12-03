@@ -39,6 +39,9 @@ use crate::ir::effects::address_count;
 use crate::ir::sources::Sources;
 use crate::isa::{Fields, Mimg, Op};
 
+/// Why a static sampler is refused where the host can't place it, which may change from one creation to the next.
+pub(super) const UNPLACED: &str = "a static sampler the host can't make";
+
 /// Where an image instruction's T# is: root slot `k`, `offset` bytes in, plus the SGPR offset of the load at `load`
 /// (block and index) when it has one; and which of the image's views it goes through.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -268,7 +271,7 @@ fn sampler_of(
         if words[0] >> 15 & 1 != 0 {
             return Err(Refusal::Form(op, "a static sampler with unnormalized coordinates"));
         }
-        return statics(&words).map(|i| SamplerAt::Static(i, words)).ok_or(Refusal::Form(op, "a static sampler the host can't make"));
+        return statics(&words).map(|i| SamplerAt::Static(i, words)).ok_or(Refusal::Form(op, UNPLACED));
     }
     let Origin::Indexed { param, root, load, offset, soffset, .. } = trace(sources, native, at.0 as u32, at.1, ssamp, 4) else {
         return Err(Refusal::Form(op, "an S# neither constant nor read from a table or a sampler heap"));
