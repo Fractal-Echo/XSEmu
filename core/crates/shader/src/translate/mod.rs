@@ -79,6 +79,52 @@ impl std::fmt::Display for Refusal {
 
 pub type Result<T> = std::result::Result<T, Refusal>;
 
+/// Every reason a program wasn't translated, in the order the translator met them, each with how many instructions it
+/// stopped. The walk goes on past an instruction it can't take, so one attempt names all of them; a refusal of the
+/// whole program (its stage, its control flow, its setup) ends it there.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Refusals(pub Vec<(Refusal, u32)>);
+
+impl Refusals {
+    fn add(&mut self, r: Refusal) {
+        match self.0.iter_mut().find(|(seen, _)| *seen == r) {
+            Some((_, n)) => *n += 1,
+            None => self.0.push((r, 1)),
+        }
+    }
+
+    fn with(mut self, r: Refusal) -> Refusals {
+        self.add(r);
+        self
+    }
+}
+
+impl From<Refusal> for Refusals {
+    fn from(r: Refusal) -> Self {
+        Refusals(vec![(r, 1)])
+    }
+}
+
+/// Exactly this one refusal, once.
+impl PartialEq<Refusal> for Refusals {
+    fn eq(&self, r: &Refusal) -> bool {
+        self.0 == [(*r, 1)]
+    }
+}
+
+impl std::fmt::Display for Refusals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, (r, n)) in self.0.iter().enumerate() {
+            let sep = if i == 0 { "" } else { "; " };
+            match n {
+                1 => write!(f, "{sep}{r}")?,
+                _ => write!(f, "{sep}{r} ({n})")?,
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A translated program: the unsigned DXIL container and what the host binds for it.
 #[derive(Clone, Debug)]
 pub struct Translated {
@@ -97,7 +143,7 @@ pub struct Translated {
 const MODEL: u32 = 6;
 const PIXEL_MODEL: u32 = 7;
 
-pub fn translate(native: &NativeProgram) -> Result<Translated> {
+pub fn translate(native: &NativeProgram) -> std::result::Result<Translated, Refusals> {
     translate_with(native, &[], false)
 }
 
@@ -112,18 +158,18 @@ pub const PIXEL_DUMP_WIDTH: u32 = 64;
 /// of the group whatever EXEC holds. Groups go along x only. A pixel program writes each pixel that isn't a helper as
 /// thread `y * PIXEL_DUMP_WIDTH + x` of group 0. For the dispatch tests.
 #[cfg(any(test, feature = "testing"))]
-pub fn translate_dumping(native: &NativeProgram, dump: &[Operand]) -> Result<Translated> {
+pub fn translate_dumping(native: &NativeProgram, dump: &[Operand]) -> std::result::Result<Translated, Refusals> {
     translate_with(native, dump, false)
 }
 
 /// [`translate_dumping`] with a 64-lane program in pairs even where [`layout`] would run it in halves, which pairs
 /// always can: for measuring what pairs cost against halves. The translator itself only ever uses [`layout`]'s choice.
 #[cfg(any(test, feature = "testing"))]
-pub fn translate_dumping_in_pairs(native: &NativeProgram, dump: &[Operand]) -> Result<Translated> {
+pub fn translate_dumping_in_pairs(native: &NativeProgram, dump: &[Operand]) -> std::result::Result<Translated, Refusals> {
     translate_with(native, dump, true)
 }
 
-fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Result<Translated> {
+fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> std::result::Result<Translated, Refusals> {
     let code = native.code_with_exports(|_| ExportFormat::Abgr32);
     let program = Program::build(&code, native.stage, native.wave).map_err(Refusal::Cfg)?;
     let (layout, pixel, user_sgprs) = match &native.io {
@@ -136,14 +182,18 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Resu
             let users = native.layout.iter().map(|p| u32::from(native.stage.user_sgpr(p.user_data)) + p.sgprs).max().unwrap_or(0);
             (layout, Some(pixel::Pixel::new(&program, inputs, *input_addr, !dump.is_empty())?), users.min(32) as u8)
         }
-        _ => return Err(Refusal::Stage(native.stage)),
+        _ => return Err(Refusal::Stage(native.stage).into()),
     };
     let images = images::bind(&program, native)?;
     let mut heap_slots: Vec<u32> = images.values().map(|b| b.k).collect();
     heap_slots.sort_unstable();
     heap_slots.dedup();
     let code_address = reads_code_address(&program);
-    let mode = hwreg::scan(&program)?;
+    let mut refused = Refusals::default();
+    let mode = hwreg::scan(&program).unwrap_or_else(|e| {
+        refused.add(e);
+        hwreg::Mode::default()
+    });
     let attrs: Vec<Attr> = pixel.iter().flat_map(|_| pixel::MAIN.iter().copied()).chain(mode.denorm()).collect();
     let mut m = Module::new();
     let t = Types::new(&mut m);
@@ -153,21 +203,29 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Resu
         cx.dump = dump.to_vec();
         cx.images = images;
         cx.reads_code_address = code_address;
+        cx.refused = refused;
         match (&native.io, &pixel) {
             (StageIo::Cs(io), _) => {
                 cx.threads = io.threads.iter().product();
-                cx.prologue(io)?;
+                if let Err(e) = cx.prologue(io) {
+                    return Err(std::mem::take(&mut cx.refused).with(e));
+                }
             }
             (_, Some(p)) => {
                 cx.pixel_prologue(p);
                 cx.common_prologue(user_sgprs);
                 cx.end_prologue();
             }
-            _ => return Err(Refusal::Stage(native.stage)),
+            _ => return Err(Refusal::Stage(native.stage).into()),
         }
         cx.pixel = pixel.clone();
         for block in program.rpo() {
-            cx.block(block as usize)?;
+            if let Err(e) = cx.block(block as usize) {
+                return Err(std::mem::take(&mut cx.refused).with(e));
+            }
+        }
+        if !cx.refused.0.is_empty() {
+            return Err(std::mem::take(&mut cx.refused));
         }
         let double_ext = cx.double_ext;
         (cx.b.finish(), double_ext)
@@ -184,7 +242,7 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Resu
         }
         None => {
             let mut entry = Entry::new(Kind::Compute, MODEL);
-            let StageIo::Cs(io) = &native.io else { return Err(Refusal::Stage(native.stage)) };
+            let StageIo::Cs(io) = &native.io else { return Err(Refusal::Stage(native.stage).into()) };
             entry.threads = [host_threads(layout, io.threads.iter().product()), 1, 1];
             entry.wave_size = Some(32);
             entry
@@ -368,6 +426,8 @@ pub(crate) struct Ctx<'m, 'p> {
     /// In [`Layout::Pairs`], the scalar writes of a vector instruction's first pass, held until its second has read
     /// its sources.
     deferred: Option<Vec<(Slot, Value)>>,
+    /// The instructions refused so far; the walk goes on past them.
+    refused: Refusals,
     /// The directory's views, in a program that reads title memory.
     memory: Option<memory::Memory>,
     /// The registers the test epilogue writes, and the console threads per group.
@@ -419,6 +479,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             half: None,
             sub: 0,
             deferred: None,
+            refused: Refusals::default(),
             memory: None,
             dump: Vec::new(),
             pixel: None,
@@ -625,7 +686,14 @@ impl<'m, 'p> Ctx<'m, 'p> {
             self.index = index;
             next += u32::from(inst.words);
             self.next = next;
-            self.inst(inst)?;
+            if let Err(e) = self.inst(inst) {
+                self.refused.add(e);
+                self.deferred = None;
+                self.sub = 0;
+                self.active = None;
+                self.dpp = None;
+                self.sdwa = None;
+            }
         }
         match block.term {
             Term::Jump(to) => self.b.br(self.first[to as usize]),

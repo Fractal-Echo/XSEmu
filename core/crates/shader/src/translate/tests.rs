@@ -172,7 +172,7 @@ fn hardware_registers_are_tracked_or_refused_with_their_values() {
         items.push(Item::I(sopp(SEndpgm, 0)));
         let p = cs(assemble(items), 1);
         let program = Program::build(&p.code, p.stage, p.wave).unwrap();
-        hwreg::scan(&program).and_then(|mode| translate(&p).map(|t| (mode, t)))
+        hwreg::scan(&program).map_err(Refusals::from).and_then(|mode| translate(&p).map(|t| (mode, t)))
     };
     let refused = |items, want: &str| match run(items) {
         Err(e) => assert_eq!(e.to_string(), want),
@@ -200,6 +200,27 @@ fn hardware_registers_are_tracked_or_refused_with_their_values() {
     refused(vec![setreg(hw(4, 0, 32), 0)], "s_setreg_imm32_b32 of hwreg 4 [0:32] = 0x0 writes a register the translator doesn't model");
     refused(vec![k(SGetregB32, Sgpr(4), hw(4, 0, 32))], "s_getreg_b32 of hwreg 4 [0:32] reads a register the translator doesn't model");
     refused(vec![k(SGetregB32, Sgpr(4), hw(1, 4, 4))], "s_getreg_b32 of hwreg 1 [4:8] reads float mode bits no write set");
+}
+
+/// The walk goes past what it can't take: one attempt names every refused instruction, with how often each came up.
+#[test]
+fn every_refused_instruction_is_listed_with_its_count() {
+    use Op::*;
+    use Operand::*;
+    let p = cs(
+        assemble(vec![
+            Item::I(sopp(SSendmsg, 0)),
+            vop(VLshlrevB64, ValuEnc::Vop3, 2, &[Int(2), Vgpr(0)]),
+            sop2(SAddU32, Sgpr(4), Sgpr(0), Int(1)),
+            Item::I(sopp(SSendmsg, 0)),
+            vop(VNop, ValuEnc::Vop1, 0, &[]),
+            Item::I(sopp(SEndpgm, 0)),
+        ]),
+        1,
+    );
+    let e = translate(&p).unwrap_err();
+    assert_eq!(e.0, vec![(Refusal::Op(SSendmsg), 2), (Refusal::Op(VLshlrevB64), 1)]);
+    assert_eq!(e.to_string(), "s_sendmsg isn't translated yet (2); v_lshlrev_b64 isn't translated yet");
 }
 
 #[test]

@@ -14,7 +14,7 @@ use crate::container::native::{ComputeIo, PsInput, RootParam, RootType, Usage};
 use crate::container::{HwStage, IndexEntry, NativeProgram, StageIo, Wave};
 use crate::ir::Program;
 use crate::isa::{Fields, Inst, Op, Operand, Valu, ValuEnc};
-use crate::translate::{Layout, Refusal, Translated, layout, translate_dumping};
+use crate::translate::{Layout, Refusals, Translated, layout, translate_dumping};
 
 /// A compute program and its dispatch: `groups` groups along x of `threads` threads, `user_data` in the user SGPRs, the
 /// group's x id in the SGPR after them, the thread's index in `v0`. A pixel program ([`Case::pixel`]) instead draws a
@@ -150,7 +150,7 @@ impl Case {
         }
     }
 
-    pub fn translate(&self) -> Result<Translated, Refusal> {
+    pub fn translate(&self) -> Result<Translated, Refusals> {
         translate_dumping(&self.native(), &self.dump)
     }
 

@@ -46,9 +46,11 @@ pub struct Census {
     pub in_blocks: u64,
     pub with_loops: u64,
     pub indexed: u64,
-    /// Native programs translated to DXIL, and the rest by the reason the translator gave.
+    /// Native programs translated to DXIL, and the rest by every reason the translator gave: programs, and the
+    /// instructions each reason stopped.
     pub translated: u64,
     pub refused: BTreeMap<String, u64>,
+    pub refused_instructions: BTreeMap<String, u64>,
     /// 64-lane programs in blocks by stage and the set of operations that reach across their halves ("ps: mask test +
     /// readfirstlane"), and by stage and each such operation alone.
     pub cross_half: BTreeMap<String, u64>,
@@ -168,7 +170,12 @@ impl Census {
             }
             match translated {
                 Ok(_) => self.translated += 1,
-                Err(e) => *self.refused.entry(e.to_string()).or_default() += 1,
+                Err(e) => {
+                    for (r, n) in &e.0 {
+                        *self.refused.entry(r.to_string()).or_default() += 1;
+                        *self.refused_instructions.entry(r.to_string()).or_default() += u64::from(*n);
+                    }
+                }
             }
             if let StageIo::Ps { patches, .. } = &n.io {
                 *self.export_patches.entry(patches.len()).or_default() += 1;
@@ -182,7 +189,7 @@ impl Census {
         &mut self,
         p: &Program,
         n: &crate::container::native::NativeProgram,
-        translated: &crate::translate::Result<crate::translate::Translated>,
+        translated: &Result<crate::translate::Translated, crate::translate::Refusals>,
     ) {
         use crate::translate::hwreg::{FLAT_SCR_HI, FLAT_SCR_LO, written};
         if !p.instructions().any(|i| written(i).is_some_and(|(f, _)| matches!(f.id, FLAT_SCR_LO | FLAT_SCR_HI))) {
@@ -191,7 +198,9 @@ impl Census {
         let mut add = |k: String| *self.flat_scratch.entry(k).or_default() += 1;
         add("programs".into());
         if let Err(e) = translated {
-            add(format!("refused, {e}"));
+            for (r, _) in &e.0 {
+                add(format!("refused, {r}"));
+            }
         }
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
@@ -368,7 +377,7 @@ impl fmt::Display for Census {
         let mut refused: Vec<_> = self.refused.iter().collect();
         refused.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         for (k, n) in refused {
-            writeln!(out, "  refused, {k}: {n}")?;
+            writeln!(out, "  refused, {k}: {n} programs, {} instructions", self.refused_instructions.get(k).copied().unwrap_or(0))?;
         }
         let mut cross: Vec<_> = self.cross_half.iter().collect();
         cross.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));

@@ -7,7 +7,7 @@ use crate::container::native::ComputeIo;
 use crate::container::{HwStage, NativeProgram, StageIo, Wave};
 use crate::isa::{Buf, Fields, Flat, Format, Inst, Op, Operand, Smem, Valu, ValuEnc, decode};
 
-use super::{Refusal, Translated, translate};
+use super::{Refusal, Refusals, Translated, translate};
 
 /// The operation in its plainest form, as the decoder reads it back; `None` for the formats without one.
 pub fn plain(op: Op) -> Option<Inst> {
@@ -81,7 +81,7 @@ fn valu(op: Op) -> Valu {
 }
 
 /// The operation's plain form translated, or why it isn't.
-pub fn coverage(op: Op) -> Result<Translated, Refusal> {
+pub fn coverage(op: Op) -> Result<Translated, Refusals> {
     let mut code = plain(op).ok_or(Refusal::Op(op))?.encode();
     code.push(0xBF81_0000);
     translate(&NativeProgram {
