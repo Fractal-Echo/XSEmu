@@ -178,9 +178,15 @@ pub struct Heap {
 /// at or above it, so no APU address is 0, which means none to the hardware.
 pub const MAX_ALIGN: u32 = 1 << 24;
 
+/// A part's size is a whole number of these: the console backs the heap with its 64 KiB
+/// physical pages, and a title may size a part to its own blocks and count on the rest of the
+/// last page for its SHAPE contexts.
+pub const PART_PAGE: u32 = 1 << 16;
+
 impl Heap {
     fn new(cached: u32, non_cached: u32) -> Result<Heap, i32> {
         let part = |from: u32, len: u32| -> Result<Part, i32> {
+            let len = len.checked_next_multiple_of(PART_PAGE).ok_or(E_OUTOFMEMORY)?;
             let memory = Backing::new(len).ok_or(E_OUTOFMEMORY)?;
             let phase = (memory.base as usize % MAX_ALIGN as usize) as u32;
             let apu = from.checked_next_multiple_of(MAX_ALIGN).and_then(|a| a.checked_add(phase)).ok_or(E_OUTOFMEMORY)?;
@@ -413,9 +419,13 @@ mod tests {
     }
 
     #[test]
-    fn a_heap_takes_sizes_that_are_not_whole_pages() {
+    fn a_heap_rounds_its_parts_to_whole_physical_pages() {
         let heap = Heap::new((4 << 20) + 0x6e00, 0x22_6e00).unwrap();
-        assert!(heap.alloc(0x22_6e00, 4, ALLOC_NONCACHED).is_ok());
+        assert_eq!(heap.state(ALLOC_NONCACHED).unwrap().bytes_free, 0x23_0000);
+        assert_eq!(heap.state(ALLOC_CACHED).unwrap().bytes_free, 0x41_0000);
+        // 350 XMA contexts, then the block the part was sized for, at its alignment.
+        assert!(heap.alloc(350 * 64, 256, ALLOC_NONCACHED).is_ok());
+        assert!(heap.alloc(0x22_2e00, 0x800, ALLOC_NONCACHED).is_ok());
         assert!(heap.alloc((4 << 20) + 0x6e00, 4, ALLOC_CACHED).is_ok());
     }
 
