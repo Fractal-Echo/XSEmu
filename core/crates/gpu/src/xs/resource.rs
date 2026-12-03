@@ -21,7 +21,9 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+use windows::Win32::System::Memory::{
+    FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile, VirtualQuery,
+};
 use windows::core::Interface;
 use xsemu_memory::Region;
 use xsemu_telemetry::alloc::owner_scope;
@@ -42,8 +44,11 @@ use crate::formats::descriptors::SW_LINEAR;
 use crate::formats::dxgi;
 
 /// Title pages the host sees as a heap: a whole pagefile section, or one whole `VirtualAlloc`
-/// allocation (what `OpenExistingHeapFromAddress` opens). Opening pins the pages, so a chunk lives
-/// only while a resource on it does.
+/// allocation, each opened by address (`OpenExistingHeapFromAddress`). Opening pins the pages, so a
+/// chunk lives only while a resource on it does. A section is opened through a view of its own: the
+/// host keeps a section opened as a file mapping (`OpenExistingHeapFromFileMapping`) charged to the
+/// system's commit until it restarts, whatever the process releases, while pages opened by address
+/// go back when the heap does.
 pub struct Chunk {
     pub heap: ID3D12Heap,
     pub size: u64,
@@ -59,6 +64,34 @@ pub struct Chunk {
     bindless: Arc<Bindless>,
     /// [`xsemu_memory::releases`] when an allocation's chunk was last found to hold its addresses.
     confirmed: AtomicU64,
+    /// A section's view the heap was opened from, unmapped after the heap and its buffer are released.
+    _view: Option<SectionView>,
+}
+
+/// A view of a whole section, mapped for the Core alone.
+struct SectionView(MEMORY_MAPPED_VIEW_ADDRESS);
+
+// SAFETY: a view of shared memory; its address means the same on every thread.
+unsafe impl Send for SectionView {}
+// SAFETY: as above; it's only read to unmap it.
+unsafe impl Sync for SectionView {}
+
+impl SectionView {
+    fn map(handle: isize) -> windows::core::Result<SectionView> {
+        // SAFETY: a pagefile section xmem keeps open while any view of it is registered.
+        let view = unsafe { MapViewOfFile(windows::Win32::Foundation::HANDLE(handle as *mut c_void), FILE_MAP_ALL_ACCESS, 0, 0, 0) };
+        if view.Value.is_null() {
+            return Err(windows::core::Error::from_thread());
+        }
+        Ok(SectionView(view))
+    }
+}
+
+impl Drop for SectionView {
+    fn drop(&mut self) {
+        // SAFETY: our own view, mapped once and unmapped once.
+        let _ = unsafe { UnmapViewOfFile(self.0) };
+    }
 }
 
 impl Drop for Chunk {
@@ -222,12 +255,17 @@ impl Chunks {
 
     fn open_new(device: &ID3D12Device, bindless: &Arc<Bindless>, source: Source, handle: isize) -> windows::core::Result<Chunk> {
         let d3: ID3D12Device3 = device.cast()?;
-        let heap: ID3D12Heap = match source {
-            // SAFETY: a pagefile section xmem keeps open while any view of it is registered.
-            Source::Section(_) => unsafe { d3.OpenExistingHeapFromFileMapping(windows::Win32::Foundation::HANDLE(handle as *mut c_void))? },
-            // SAFETY: the base of a committed allocation in this process.
-            Source::Allocation(base) => unsafe { d3.OpenExistingHeapFromAddress(base as *const c_void)? },
+        let view = match source {
+            Source::Section(_) => Some(SectionView::map(handle)?),
+            Source::Allocation(_) => None,
         };
+        let at = match (&view, source) {
+            (Some(v), _) => v.0.Value.cast_const(),
+            (None, Source::Allocation(base)) => base as *const c_void,
+            (None, Source::Section(_)) => unreachable!("a section's chunk has its view"),
+        };
+        // SAFETY: the start of a committed allocation in this process: the section's view, or the title's allocation.
+        let heap: ID3D12Heap = unsafe { d3.OpenExistingHeapFromAddress(at)? };
         // SAFETY: a valid heap.
         let size = unsafe { heap.GetDesc() }.SizeInBytes;
         let Source::Allocation(base) = source else {
@@ -244,6 +282,7 @@ impl Chunks {
                 held: Mutex::new(HashMap::new()),
                 bindless: bindless.clone(),
                 confirmed: AtomicU64::new(0),
+                _view: view,
             });
         };
         let raw = whole_chunk(device, &heap, size)
@@ -264,6 +303,7 @@ impl Chunks {
             held: Mutex::new(HashMap::new()),
             bindless: bindless.clone(),
             confirmed: AtomicU64::new(0),
+            _view: None,
         })
     }
 }
