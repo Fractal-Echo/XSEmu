@@ -324,25 +324,22 @@ impl Ctx<'_, '_> {
         self.b.bin(BinOp::Add, base, slot)
     }
 
-    /// The `ResourceDescriptorHeap` index of console slot `slot` (i32) of root slot `k`'s table or heap, through the
-    /// resource remap, read once per wave; its write view's when `write`.
-    pub(super) fn resource_index(&mut self, k: u32, slot: Value, write: bool) -> Value {
+    /// The `ResourceDescriptorHeap` index (the read view's) at remap position `at` ([`Ctx::console_slot`]), read once
+    /// per wave.
+    pub(super) fn resource_index(&mut self, at: Value) -> Value {
         let Memory { remap, .. } = self.memory.expect("the prologue binds b1 in a program with images");
         let remap = remap.expect("the prologue binds the resource remap in a program with images");
-        let at = self.console_slot(k, slot);
         let zero = self.i32(0);
         let entry = self.raw_load(remap, at, Some(zero), 1);
         let entry = self.b.extract_value(entry, 0);
-        let entry = self.op_call("dx.op.waveReadLaneFirst.i32", 118, self.t.i32, &[self.t.i32], NU, &[entry]);
-        if write { self.write_view(entry) } else { entry }
+        self.op_call("dx.op.waveReadLaneFirst.i32", 118, self.t.i32, &[self.t.i32], NU, &[entry])
     }
 
-    /// The `SamplerDescriptorHeap` index of console sampler slot `slot` (i32) of root slot `k`'s table or sampler heap,
-    /// through the sampler remap, read once per wave.
-    pub(super) fn sampler_index(&mut self, k: u32, slot: Value) -> Value {
+    /// The `SamplerDescriptorHeap` index at sampler remap position `at` ([`Ctx::console_slot`] of a sampler slot), read
+    /// once per wave.
+    pub(super) fn sampler_index(&mut self, at: Value) -> Value {
         let Memory { samplers, .. } = self.memory.expect("the prologue binds b1 in a program that samples");
         let remap = samplers.expect("the prologue binds the sampler remap in a program that samples");
-        let at = self.console_slot(k, slot);
         let zero = self.i32(0);
         let entry = self.raw_load(remap, at, Some(zero), 1);
         let entry = self.b.extract_value(entry, 0);

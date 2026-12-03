@@ -1,6 +1,7 @@
 //! Where a register's value comes from at an instruction: the one instruction whose write reaches it on every path
-//! from the entry, the program's start (a user SGPR or a system value the hardware loaded), or several. The translator
-//! uses it to trace a descriptor's SGPRs back to the load that read them; the census counts what it finds.
+//! from the entry, the program's start (a user SGPR or a system value the hardware loaded), or several, and each of the
+//! several. The translator uses it to trace a descriptor's SGPRs back to the loads that read them; the census counts
+//! what it finds.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -46,6 +47,37 @@ impl<'p> Sources<'p> {
         let mut reaching = self.reaching.borrow_mut();
         let start = reaching.entry(reg).or_insert_with(|| self.reaching(reg));
         start[block as usize].unwrap_or(Source::Entry)
+    }
+
+    /// Every definition of `reg` that reaches instruction `index` of block `block` on some path: the instructions whose
+    /// writes reach it, and [`Source::Entry`] where a path from the program's start writes nothing; each once, never
+    /// [`Source::Many`].
+    pub fn definitions(&self, block: BlockId, index: usize, reg: Reg) -> Vec<Source> {
+        if let Some(i) = self.last_write(block, index, reg) {
+            return vec![Source::At(block, i)];
+        }
+        let blocks = &self.program.blocks;
+        let mut seen = vec![false; blocks.len()];
+        let mut out = Vec::new();
+        let mut stack = vec![block];
+        seen[block as usize] = true;
+        while let Some(b) = stack.pop() {
+            if b == 0 && !out.contains(&Source::Entry) {
+                out.push(Source::Entry);
+            }
+            for &p in &blocks[b as usize].preds {
+                match self.last_write(p, blocks[p as usize].insts.len(), reg) {
+                    Some(i) if !out.contains(&Source::At(p, i)) => out.push(Source::At(p, i)),
+                    Some(_) => {}
+                    None if !seen[p as usize] => {
+                        seen[p as usize] = true;
+                        stack.push(p);
+                    }
+                    None => {}
+                }
+            }
+        }
+        out
     }
 
     /// The last of block `block`'s first `end` instructions that writes `reg`.
@@ -122,6 +154,10 @@ mod tests {
         assert_eq!(Sources::new(&p).source(last, 0, Reg::S(5)), Source::Many);
         assert_eq!(Sources::new(&p).source(last, 0, Reg::S(0)), Source::Entry);
         assert_eq!(Sources::new(&p).source(0, 0, Reg::S(4)), Source::Entry);
+        let s = Sources::new(&p);
+        assert_eq!(s.definitions(last, 0, Reg::S(5)), vec![Source::At(1, 0), Source::Entry]);
+        assert_eq!(s.definitions(last, 0, Reg::S(4)), vec![Source::At(0, 0)]);
+        assert_eq!(s.definitions(last, 0, Reg::S(0)), vec![Source::Entry]);
     }
 
     #[test]
@@ -157,5 +193,7 @@ mod tests {
         assert_eq!(Sources::new(&p).source(0, 0, Reg::S(4)), Source::Many);
         assert_eq!(Sources::new(&p).source(0, 2, Reg::S(4)), Source::At(0, 1));
         assert_eq!(Sources::new(&p).source(0, 0, Reg::S(0)), Source::Entry);
+        let s = Sources::new(&p);
+        assert_eq!(s.definitions(0, 0, Reg::S(4)), vec![Source::Entry, Source::At(0, 1)]);
     }
 }

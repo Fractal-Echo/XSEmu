@@ -266,12 +266,12 @@ fn translate_with(
         }
     };
     let sources = crate::ir::sources::Sources::new(&program);
-    let images = images::bind(&sources, native, &mut place)?;
-    let sampler_slots = images.values().filter_map(|b| match b.sampler {
-        Some(images::SamplerAt::Heap { k, .. }) => Some(k),
-        _ => None,
+    let (images, follows) = images::bind(&sources, native, &mut place)?;
+    let sampler_slots = images.values().flat_map(|b| match &b.sampler {
+        Some(images::SamplerAt::Heap(place)) => place.slots(),
+        _ => Vec::new(),
     });
-    let mut heap_slots: Vec<u32> = images.values().map(|b| b.k).chain(sampler_slots).collect();
+    let mut heap_slots: Vec<u32> = images.values().flat_map(|b| b.place.slots()).chain(sampler_slots).collect();
     let samples = images.values().filter(|b| b.sampler.is_some() && !b.gather).count() as u32;
     heap_slots.sort_unstable();
     heap_slots.dedup();
@@ -291,6 +291,7 @@ fn translate_with(
         let mut cx = Ctx::new(b, t, &sources, layout);
         cx.dump = dump.to_vec();
         cx.images = images;
+        cx.follows = follows;
         cx.reads_code_address = code_address;
         cx.driver_sgprs = native
             .layout
@@ -527,9 +528,11 @@ pub(crate) struct Ctx<'m, 'p> {
     /// The instruction of it being translated.
     index: usize,
     /// Where each image instruction's T# is, by block and index.
-    images: HashMap<(usize, usize), images::Bound>,
+    images: images::Bounds,
     /// The SGPR offset of each scalar load that has one, by block and index, for the images whose T# it read.
     soffsets: crate::hash::FxMap<(usize, usize), Value>,
+    /// What each instruction writes to the shadow registers that follow descriptors ([`descriptors::Follow`]).
+    follows: descriptors::Follows,
     defs: crate::hash::FxMap<(Slot, usize), Value>,
     preds: Vec<Vec<usize>>,
     filled: Vec<bool>,
@@ -603,6 +606,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             index: 0,
             images: HashMap::new(),
             soffsets: Default::default(),
+            follows: Default::default(),
             defs: Default::default(),
             preds,
             filled: vec![false; n + 1],
@@ -903,6 +907,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 self.dpp = None;
                 self.sdwa = None;
             }
+            self.follow(inst);
         }
         match block.term {
             Term::Jump(to) => self.b.br(self.first[to as usize]),
