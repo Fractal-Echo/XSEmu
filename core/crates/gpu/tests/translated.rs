@@ -4,7 +4,7 @@
 //! targets, compared with the reference interpreter's. Without WARP at shader model 6.6 with 32-lane
 //! waves, or without `dxil.dll`, it prints SKIPPED, unless `XSEMU_REQUIRE_WARP` is set (CI sets it). With
 //! `XSEMU_DISPATCH_HARDWARE` set it runs on the first hardware adapter instead (`dispatch::hardware`), by hand.
-//! WARP on a Zen 4 host skips the lane-permute cases (`zen4_warp_skips`), with `XSEMU_REQUIRE_WARP` too: WARP runs
+//! WARP on a host with AVX-512 skips the lane-permute cases (`avx512_warp_skips`), with `XSEMU_REQUIRE_WARP` too: WARP runs
 //! there and every other case is checked, and the summary counts the skipped ones.
 #![cfg(windows)]
 
@@ -102,12 +102,11 @@ fn first_difference(warp: &Warp, case: &Case) -> String {
     }
 }
 
-/// Whether WARP on this host skips `case`: WARP removes its device when it runs the lane-permute programs on Zen 4
-/// (AMD family 25 with AVX-512; twice on CI's family 25 model 17 runners, every other case passing there), while they
-/// match the reference on WARP on Zen 3 and on Intel Sapphire Rapids as Intel SDE emulates it, and on an RTX 3080.
-fn zen4_warp_skips(case: &str) -> bool {
-    let amd_family_25 = std::env::var("PROCESSOR_IDENTIFIER").is_ok_and(|p| p.contains("Family 25 ") && p.contains("AuthenticAMD"));
-    case.starts_with("lane-permutes-") && amd_family_25 && std::arch::is_x86_feature_detected!("avx512f")
+/// Whether WARP on this host skips `case`: WARP removes its device when it runs the lane-permute programs on hosts with
+/// AVX-512 (CI's AMD family 25 model 17 twice and Intel family 6 model 207 once, every other case passing there), while
+/// they match the reference on WARP without AVX-512 (CI's AMD family 25 model 1, a Zen 3 PC) and on an RTX 3080.
+fn avx512_warp_skips(case: &str) -> bool {
+    case.starts_with("lane-permutes-") && std::arch::is_x86_feature_detected!("avx512f")
 }
 
 #[test]
@@ -135,8 +134,8 @@ fn translated_programs_compute_what_the_reference_does() {
     let mut failures = Vec::new();
     let (mut with_memory, mut with_targets, mut skipped) = (0, 0, 0);
     for case in suite() {
-        if on_warp && zen4_warp_skips(&case.name) {
-            eprintln!("{}: skipped: WARP removes its device on it on Zen 4", case.name);
+        if on_warp && avx512_warp_skips(&case.name) {
+            eprintln!("{}: skipped: WARP removes its device on it with AVX-512", case.name);
             skipped += 1;
             continue;
         }
