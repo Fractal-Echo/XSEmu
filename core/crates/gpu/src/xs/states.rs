@@ -102,8 +102,9 @@ pub fn custom_heap_properties(kind: u32) -> Option<(u32, u32)> {
 
 /// The resource state a resource created in barrier layout `layout` starts in, for the
 /// layout-based creation methods: the read and write states each layout allows, queue-specific
-/// layouts as their plain ones, and `UNDEFINED`, `COMMON`, `PRESENT`, video layouts and the
-/// console's own layouts as `COMMON`.
+/// layouts as their plain ones, the console's generic read (32, which its compute queue reaches
+/// too) as `GENERIC_READ`, and `UNDEFINED`, `COMMON`, `PRESENT` (the PC's 0 and the console's 31)
+/// and video layouts as `COMMON`.
 pub fn state_of_layout(layout: u32) -> u32 {
     const GENERIC_READ: u32 = 0xac3;
     const SHADER_RESOURCE: u32 = 0x40 | 0x80;
@@ -119,6 +120,7 @@ pub fn state_of_layout(layout: u32) -> u32 {
         (18..=29, 3) => SHADER_RESOURCE,
         (18..=29, 4) => 0x800,
         (18..=29, 5) => 0x400,
+        (32, _) => GENERIC_READ,
         (_, 1) => GENERIC_READ,
         (_, 2) => 0x4,
         (_, 3) => 0x8,
@@ -181,6 +183,8 @@ mod tests {
         assert_eq!(state_of_layout(27), 0xc0);
         assert_eq!(state_of_layout(29), 0x400);
         assert_eq!(state_of_layout(30), 0);
+        assert_eq!(state_of_layout(31), 0, "the console's PRESENT");
+        assert_eq!(state_of_layout(32), 0xac3, "the console's generic read");
         assert_eq!(state_of_layout(0x40), 0);
     }
 

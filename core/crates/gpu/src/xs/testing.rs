@@ -4558,6 +4558,9 @@ mod first_frames {
         let Some(d) = title_device() else { return };
         let rt = super::resources::committed(&d, D3D12_HEAP_TYPE_DEFAULT, &super::resources::target(64), 0x4);
         let buf = super::resources::committed(&d, D3D12_HEAP_TYPE_DEFAULT, &super::resources::buffer(256), 0);
+        let mipped = D3D12_RESOURCE_DESC { MipLevels: 2, ..super::resources::target(64) };
+        let mips = super::resources::committed(&d, D3D12_HEAP_TYPE_DEFAULT, &mipped, 0x4);
+        let uav = super::resources::committed(&d, D3D12_HEAP_TYPE_DEFAULT, &super::resources::buffer_uav(256), 0x400);
         let sync = |sb: D3D12_BARRIER_SYNC, sa: D3D12_BARRIER_SYNC, ab: D3D12_BARRIER_ACCESS, aa: D3D12_BARRIER_ACCESS| Global {
             sync_before: sb.0 as u32,
             sync_after: sa.0 as u32,
@@ -4609,6 +4612,26 @@ mod first_frames {
         };
         let all_work = sync(D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COMMON);
         let buffer = Buffer { sync: all_work, resource: buf.as_raw(), offset: 0, size: u64::MAX };
+        let mip0_read = Texture { resource: mips.as_raw(), range: [0, 1, 0, 1, 0, 1], ..to_read };
+        let mip1_copy = Texture { resource: mips.as_raw(), range: [1, 1, 0, 1, 0, 1], ..discard };
+        let mips_drawn = Texture { resource: mips.as_raw(), ..discard };
+        let mips_drawn = Texture { layout_after: D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32, ..mips_drawn };
+        let compute = |ab, aa| sync(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING, ab, aa);
+        let first_use = Buffer {
+            sync: compute(D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            resource: uav.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        };
+        let between = Buffer { sync: compute(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_NO_ACCESS), ..first_use };
+        let generic = Texture {
+            layout_before: D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32,
+            layout_after: 32,
+            resource: mips.as_raw(),
+            range: all,
+            ..to_read
+        };
+        let generic_back = Texture { layout_before: 32, layout_after: D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32, ..generic };
         super::resources::run(&d, 0, |l| {
             let f: unsafe extern "system" fn(*mut c_void, u32, *const Group) = call(l.as_raw(), "Barrier");
             let group = |kind: u32, count: u32, at: *const c_void| Group { kind, count, barriers: at };
@@ -4624,6 +4647,13 @@ mod first_frames {
                 f(l.as_raw(), 1, &group(1, 1, (&raw const back).cast()));
                 f(l.as_raw(), 1, &group(1, 1, (&raw const discard).cast()));
                 f(l.as_raw(), 1, &group(1, 1, (&raw const drawn).cast()));
+                f(l.as_raw(), 1, &group(1, 1, (&raw const mip0_read).cast()));
+                f(l.as_raw(), 1, &group(1, 1, (&raw const mip1_copy).cast()));
+                f(l.as_raw(), 1, &group(1, 1, (&raw const mips_drawn).cast()));
+                f(l.as_raw(), 1, &group(1, 1, (&raw const generic).cast()));
+                f(l.as_raw(), 1, &group(1, 1, (&raw const generic_back).cast()));
+                f(l.as_raw(), 1, &group(2, 1, (&raw const first_use).cast()));
+                f(l.as_raw(), 1, &group(2, 1, (&raw const between).cast()));
                 f(l.as_raw(), 0, std::ptr::null());
             }
         });

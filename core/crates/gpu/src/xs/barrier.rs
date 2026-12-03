@@ -16,12 +16,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
-use std::sync::atomic::Ordering;
-
 use super::com::{Com, E_NOTIMPL};
 use super::commands::{Barrier, barriers, enhanced, filled_transitions, legacy_global, rec, resource};
 use super::failures;
 use super::list::GraphicsList;
+use super::resource::Resource;
 use super::states;
 
 const SITE: &str = "ID3D12GraphicsCommandList::Barrier";
@@ -122,47 +121,64 @@ pub fn state_of_access(access: u32) -> u32 {
     MAP.iter().filter(|(a, _)| access & a.0 as u32 != 0).fold(0, |s, (_, state)| s | state)
 }
 
-/// One legacy transition per subresource in `subresources` (all when none), and a UAV barrier
-/// where both sides are unordered access, which the transitions drop as no change.
-fn legacy(resource: *mut c_void, subresources: Option<Vec<u32>>, before: u32, after: u32) -> Vec<Barrier> {
-    const UNORDERED: u32 = 0x8;
-    let mut out: Vec<Barrier> = match subresources {
-        None => vec![Barrier::transition(resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after)],
-        Some(list) => list.into_iter().map(|i| Barrier::transition(resource, i, before, after)).collect(),
+const UNORDERED: u32 = 0x8;
+
+/// A UAV barrier: the order between unordered accesses, which a transition between equal states
+/// doesn't give.
+fn uav(resource: *mut c_void) -> Barrier {
+    Barrier { kind: 2, flags: 0, a: resource, b: 0, c: 0 }
+}
+
+/// The transitions of `subresources` (all when none) to `after`, each from `before`, or from the
+/// state its last transition left it in when `before` is `None`; and a UAV barrier where both sides
+/// are unordered access, which the transitions drop as no change.
+fn legacy(r: &Resource, resource: *mut c_void, subresources: Option<Vec<u32>>, before: Option<u32>, after: u32) -> Vec<Barrier> {
+    let each = r.states.each();
+    let tracked = |i: u32| each.get(i as usize).copied().unwrap_or(0);
+    let pairs: Vec<(u32, u32)> = match (subresources, before) {
+        (None, Some(b)) => vec![(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, b)],
+        (None, None) if each.iter().all(|&s| s == each[0]) => vec![(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, each[0])],
+        (None, None) => (0..each.len() as u32).map(|i| (i, tracked(i))).collect(),
+        (Some(list), b) => list.into_iter().map(|i| (i, b.unwrap_or_else(|| tracked(i)))).collect(),
     };
-    if before & UNORDERED != 0 && after & UNORDERED != 0 {
-        out.push(Barrier { kind: 2, flags: 0, a: resource, b: 0, c: 0 });
+    let mut out: Vec<Barrier> = pairs.iter().map(|&(i, b)| Barrier::transition(resource, i, b, after)).collect();
+    if after & UNORDERED != 0 && pairs.iter().any(|&(_, b)| b & UNORDERED != 0) {
+        out.push(uav(resource));
     }
     out
 }
 
-/// A texture barrier as legacy ones; none to `UNDEFINED`, which leaves the texture as it is.
+/// A texture barrier as legacy ones. To `UNDEFINED`, the texture stays as it is, and only unordered
+/// writes before it are ordered.
 fn texture(t: &Texture) -> Vec<Barrier> {
     let Some(r) = resource(t.resource) else { return Vec::new() };
     if t.layout_after == UNDEFINED {
-        return Vec::new();
+        return if t.layout_before != UNDEFINED && states::state_of_layout(t.layout_before) & UNORDERED != 0 {
+            vec![uav(t.resource)]
+        } else {
+            Vec::new()
+        };
     }
-    let before = match t.layout_before {
-        UNDEFINED => r.state.load(Ordering::Relaxed),
-        l => states::state_of_layout(l),
-    };
+    let before = (t.layout_before != UNDEFINED).then(|| states::state_of_layout(t.layout_before));
     let slices = if r.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(r.desc.DepthOrArraySize) };
     let mips = u32::from(r.desc.MipLevels.max(1));
-    legacy(t.resource, subresources(t.range, mips, slices), before, states::state_of_layout(t.layout_after))
+    legacy(r, t.resource, subresources(t.range, mips, slices), before, states::state_of_layout(t.layout_after))
 }
 
-/// A buffer barrier as legacy ones; none to no access.
+/// A buffer barrier as legacy ones. To no access, the buffer stays as it is, and only unordered
+/// writes before it are ordered.
 fn buffer(b: &Buffer) -> Vec<Barrier> {
     const NO_ACCESS: u32 = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
     let Some(r) = resource(b.resource) else { return Vec::new() };
     if b.sync.access_after == NO_ACCESS {
-        return Vec::new();
+        return if b.sync.access_before != NO_ACCESS && state_of_access(b.sync.access_before) & UNORDERED != 0 {
+            vec![uav(b.resource)]
+        } else {
+            Vec::new()
+        };
     }
-    let before = match b.sync.access_before {
-        NO_ACCESS => r.state.load(Ordering::Relaxed),
-        a => state_of_access(a),
-    };
-    legacy(b.resource, None, before, state_of_access(b.sync.access_after))
+    let before = (b.sync.access_before != NO_ACCESS).then(|| state_of_access(b.sync.access_before));
+    legacy(r, b.resource, None, before, state_of_access(b.sync.access_after))
 }
 
 /// `Barrier(group count, groups)`.
