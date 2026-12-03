@@ -1,9 +1,10 @@
 //! `gpu.log_failures`: every failing HRESULT a `d3d12_xs` or `xg_xs` entry point or method returns
 //! is logged with the slot it was called through and its inputs, once per slot and result, and
-//! counted: the count is logged again each time it reaches a power of ten. On by default while
+//! counted: the count is logged again each time it reaches a power of ten. A site whose failures
+//! differ by what failed (a pipeline's program) logs each distinct reason once. On by default while
 //! titles are brought up. Plain Rust.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -12,6 +13,8 @@ use xsemu_telemetry::alloc::owner_scope;
 
 static ON: AtomicBool = AtomicBool::new(true);
 static SEEN: Mutex<Option<HashMap<(&'static str, i32), u64>>> = Mutex::new(None);
+type Reasons = HashSet<(&'static str, i32, String)>;
+static REASONS: Mutex<Option<Reasons>> = Mutex::new(None);
 
 pub fn set_log_failures(on: bool) {
     ON.store(on, Ordering::Relaxed);
@@ -31,6 +34,23 @@ pub fn failed_in(module: &str, hr: i32, site: &'static str, inputs: impl FnOnce(
             eprintln!("xsemu-core: {module}: {site} failed with {:#010x}: {}", hr as u32, inputs());
         } else if power_of_ten(n) {
             eprintln!("xsemu-core: {module}: {site} failed with {:#010x} {n} times", hr as u32);
+        }
+    }
+    hr
+}
+
+/// [`failed`] for a site whose failures differ by `why`: each distinct reason is logged the first time it fails
+/// with `hr`, and the site's count as [`failed`] counts it.
+pub fn failed_each(hr: i32, site: &'static str, why: &str, inputs: impl FnOnce() -> String) -> i32 {
+    if hr < 0 && ON.load(Ordering::Relaxed) {
+        let n = counted(site, hr);
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let new = REASONS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert((site, hr, why.to_owned()));
+        if new {
+            eprintln!("xsemu-core: d3d12_xs: {site} failed with {:#010x}: {}", hr as u32, inputs());
+        }
+        if n > 1 && power_of_ten(n) {
+            eprintln!("xsemu-core: d3d12_xs: {site} failed with {:#010x} {n} times", hr as u32);
         }
     }
     hr
@@ -90,6 +110,21 @@ mod tests {
         let ours: Vec<_> = sites().into_iter().filter(|s| s.0.starts_with("test::")).collect();
         assert_eq!(ours, [("test::A", -1, 2), ("test::A", -2, 1)], "the most failed first");
         assert!([1, 10, 100, 1000].into_iter().all(power_of_ten));
+    }
+
+    #[test]
+    fn a_failure_with_a_reason_is_logged_once_per_reason() {
+        let mut asked = 0;
+        let mut ask = || {
+            asked += 1;
+            String::new()
+        };
+        for why in ["a", "b", "a", "b", "c"] {
+            assert_eq!(failed_each(-1, "each::C", why, &mut ask), -1);
+        }
+        assert_eq!(failed_each(0, "each::C", "d", &mut ask), 0);
+        assert_eq!(asked, 3, "each reason once; success never");
+        assert_eq!(count("each::C", -1), 5);
         assert!(![0, 2, 11, 20, 110].into_iter().any(power_of_ten));
     }
 }

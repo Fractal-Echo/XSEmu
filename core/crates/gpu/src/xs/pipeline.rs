@@ -22,7 +22,7 @@ use super::abi::{Guid, Iface};
 use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, Hresult, Unknown, hand_out};
 use super::compute::{self, ComputeStream, Program, dispatch_groups};
 use super::device::{Device, name_host};
-use super::failures::failed;
+use super::failures::{failed, failed_each};
 use super::graphics::{self, Graphics, Stage};
 use super::list::GraphicsList;
 use super::signature::RootSignature;
@@ -250,7 +250,7 @@ fn bound(device: &Device, program: Program) -> Result<Bound, Refusal> {
 fn outcome(made: Result<Hresult, Refusal>, site: &'static str, inputs: impl FnOnce(&str) -> String) -> Hresult {
     match made {
         Ok(hr) => failed(hr, site, || inputs("")),
-        Err((hr, why)) => failed(hr, site, || inputs(&why)),
+        Err((hr, why)) => failed_each(hr, site, &why, || inputs(&why)),
     }
 }
 
@@ -276,7 +276,8 @@ unsafe fn create(
     // SAFETY: the caller's contract.
     let container = unsafe { std::slice::from_raw_parts(cs.cast::<u8>(), cs_bytes) };
     let device = device_of(p)?;
-    let (program, threads) = compute::prepare(container, &mut |w| device.inner.bindless.static_sampler(w)).map_err(refused)?;
+    let (program, threads) = compute::prepare(container, &mut |w| device.inner.bindless.static_sampler(w))
+        .map_err(|r| (r.hr, format!("the compute shader (container {}): {}", container_id(container), r.why)))?;
     let root = host_root(&device.inner).map_err(|hr| (hr, "the host refused the binding contract's root signature".to_string()))?;
     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // SAFETY: a bitwise copy of the interface pointer without AddRef, used while `root` is alive and never dropped.
@@ -325,16 +326,23 @@ unsafe fn create_graphics_from(
         return Err((E_NOTIMPL, format!("the pipeline uses {what}, which the Core doesn't build yet")));
     }
     let device = device_of(p)?;
-    let named = |stage: Stage| move |r: compute::Refused| (r.hr, format!("the {} shader: {}", stage.name(), r.why));
-    let mut shaders = Vec::new();
+    let mut containers = Vec::new();
     for (stage, code) in g.stages() {
         if code.bytes == 0 {
             return Err((E_INVALIDARG, format!("the {} shader has no bytecode", stage.name())));
         }
         // SAFETY: the caller's contract.
-        let container = unsafe { std::slice::from_raw_parts(code.at as *const u8, code.bytes as usize) };
-        shaders.push((stage, compute::parse(container).map_err(named(stage))?));
+        containers.push((stage, unsafe { std::slice::from_raw_parts(code.at as *const u8, code.bytes as usize) }));
     }
+    let ids: Vec<(Stage, String)> = containers.iter().map(|&(stage, c)| (stage, container_id(c))).collect();
+    let named = |stage: Stage| {
+        let id = ids.iter().find(|(s, _)| *s == stage).map_or("", |(_, id)| id.as_str());
+        move |r: compute::Refused| (r.hr, format!("the {} shader (container {id}): {}", stage.name(), r.why))
+    };
+    let shaders = containers
+        .iter()
+        .map(|&(stage, container)| Ok((stage, compute::parse(container).map_err(named(stage))?)))
+        .collect::<Result<Vec<_>, Refusal>>()?;
     let natives = shaders
         .iter()
         .map(|(stage, shader)| Ok((*stage, shader, compute::program_of(shader, stage.hardware(), stage.name()).map_err(named(*stage))?)))
@@ -361,6 +369,11 @@ fn linked_parameters(natives: &[(Stage, &Shader<'_>, &NativeProgram)]) -> Result
     let (StageIo::Vs { outputs, .. }, StageIo::Ps { inputs, .. }) = (&vs_native.io, &ps_native.io) else { return Ok(Vec::new()) };
     translate::link(&vs.outputs, outputs, &ps.inputs, inputs)
         .map_err(|why| (E_NOTIMPL, format!("the vertex and pixel shaders don't link: {why}")))
+}
+
+/// A container's own hash (the 16 bytes after `DXBC`), naming its program in a failure's description.
+fn container_id(container: &[u8]) -> String {
+    container.get(4..20).map_or_else(|| "without a hash".to_owned(), |h| h.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// The title's IID, for a failure's description.
