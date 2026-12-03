@@ -130,6 +130,51 @@ fn what_isnt_translated_is_refused_by_name() {
     assert_eq!(translate(&p).unwrap_err(), Refusal::Op(Op::SSendmsg));
 }
 
+/// The float mode set in the prologue becomes the function's denormal mode; every write or read the host can't take is
+/// refused with its field and value.
+#[test]
+fn hardware_registers_are_tracked_or_refused_with_their_values() {
+    use Op::*;
+    use Operand::*;
+    let hw = |id: u16, offset: u16, size: u16| id | offset << 6 | (size - 1) << 11;
+    let setreg = |simm16, value| Item::I(inst(SSetregImm32B32, Fields::Sopk { sdst: Sgpr(0), simm16, imm32: Some(value) }));
+    let k = |op, sdst, simm16| Item::I(inst(op, Fields::Sopk { sdst, simm16, imm32: None }));
+    let nop = || vop(VNop, ValuEnc::Vop1, 0, &[]);
+    let run = |items: Vec<Item>| {
+        let mut items = items;
+        items.push(Item::I(sopp(SEndpgm, 0)));
+        let p = cs(assemble(items), 1);
+        let program = Program::build(&p.code, p.stage, p.wave).unwrap();
+        hwreg::scan(&program).and_then(|mode| translate(&p).map(|t| (mode, t)))
+    };
+    let refused = |items, want: &str| match run(items) {
+        Err(e) => assert_eq!(e.to_string(), want),
+        Ok(_) => panic!("{want}: translated"),
+    };
+
+    let (mode, t) = run(vec![setreg(hw(20, 0, 32), 0), setreg(hw(21, 0, 32), 0x400), Item::I(sopp(SDenormMode, 0xC)), nop()]).unwrap();
+    assert_eq!(mode.denorm(), Some(Attr::Fp32DenormFtz));
+    check("hwreg-ftz", &t);
+    let (mode, t) = run(vec![setreg(hw(1, 0, 8), 0xF0), k(SGetregB32, Sgpr(4), hw(1, 4, 4)), nop(), setreg(hw(1, 4, 2), 3)]).unwrap();
+    assert_eq!(mode.denorm(), Some(Attr::Fp32DenormPreserve));
+    check("hwreg-preserve", &t);
+    let (mode, _) = run(vec![k(SSetregB32, Sgpr(0), hw(20, 0, 32)), Item::I(sopp(SRoundMode, 0)), nop()]).unwrap();
+    assert_eq!(mode.denorm(), None);
+
+    refused(vec![Item::I(sopp(SRoundMode, 1))], "s_round_mode of hwreg 1 [0:4] = 0x1 rounds other than to nearest even");
+    refused(vec![setreg(hw(1, 4, 2), 1)], "s_setreg_imm32_b32 of hwreg 1 [4:6] = 0x1 flushes fp32 denormals on input or output alone");
+    refused(vec![Item::I(sopp(SDenormMode, 3))], "s_denorm_mode of hwreg 1 [4:8] = 0x3 flushes fp16/fp64 denormals");
+    refused(vec![setreg(hw(1, 8, 1), 1)], "s_setreg_imm32_b32 of hwreg 1 [8:9] = 0x1 sets MODE bits past the float mode");
+    refused(
+        vec![Item::I(sopp(SDenormMode, 0xC)), nop(), Item::I(sopp(SDenormMode, 0xF))],
+        "s_denorm_mode of hwreg 1 [4:8] = 0xf changes the float mode after the program's start",
+    );
+    refused(vec![k(SSetregB32, Sgpr(0), hw(1, 4, 4))], "s_setreg_b32 of hwreg 1 [4:8] writes the float mode from a register");
+    refused(vec![setreg(hw(4, 0, 32), 0)], "s_setreg_imm32_b32 of hwreg 4 [0:32] = 0x0 writes a register the translator doesn't model");
+    refused(vec![k(SGetregB32, Sgpr(4), hw(4, 0, 32))], "s_getreg_b32 of hwreg 4 [0:32] reads a register the translator doesn't model");
+    refused(vec![k(SGetregB32, Sgpr(4), hw(1, 4, 4))], "s_getreg_b32 of hwreg 1 [4:8] reads float mode bits no write set");
+}
+
 #[test]
 fn vector_memory_past_v255_is_refused() {
     let buf = |vaddr, vdata| crate::isa::Buf {

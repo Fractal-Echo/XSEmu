@@ -1163,6 +1163,63 @@ pub fn cases() -> Vec<Case> {
     }
     out.extend(memory_cases());
     out.extend(pc_relative());
+    out.extend(mode_cases());
+    out
+}
+
+/// A hardware register field as `simm16` names it.
+pub fn hwreg(id: u16, offset: u16, size: u16) -> u16 {
+    id | offset << 6 | (size - 1) << 11
+}
+
+/// The float mode set in the prologue, by `s_setreg_imm32_b32` and by `s_denorm_mode`, and read back by
+/// `s_getreg_b32`: fp32 denormals made by a multiply and an add, and read by both, flush to zero or stay as the mode
+/// says. The flat scratch base is set as consoles' compilers do, which nothing here reads.
+fn mode_cases() -> Vec<Case> {
+    use Operand::*;
+    let v = Vgpr;
+    let mut out = Vec::new();
+    for (name, wave, flush, by_denorm_mode) in [
+        ("ftz-setreg", Wave::W32, true, false),
+        ("ftz-denorm-mode", Wave::W64, true, true),
+        ("preserve-setreg", Wave::W64, false, false),
+        ("preserve-denorm-mode", Wave::W32, false, true),
+    ] {
+        let mut a = Asm::new();
+        let setreg = |a: &mut Asm, simm16: u16, value: u32| {
+            a.inst(op("s_setreg_imm32_b32"), Fields::Sopk { sdst: Sgpr(0), simm16, imm32: Some(value) });
+        };
+        setreg(&mut a, hwreg(20, 0, 32), 0);
+        setreg(&mut a, hwreg(21, 0, 32), 0x400);
+        let denorm = if flush { 0xC } else { 0xF };
+        if by_denorm_mode {
+            a.inst(op("s_denorm_mode"), Fields::Sopp { simm16: denorm });
+            a.inst(op("s_round_mode"), Fields::Sopp { simm16: 0 });
+        } else {
+            setreg(&mut a, hwreg(1, 0, 8), u32::from(denorm) << 4);
+        }
+        a.sopk("s_getreg_b32", Sgpr(10), hwreg(1, 0, 8));
+        a.sopk("s_getreg_b32", Sgpr(11), hwreg(1, 4, 2));
+        a.v("v_mov_b32", 1, &[Sgpr(10)]);
+        a.v("v_mov_b32", 2, &[Sgpr(11)]);
+        a.v("v_lshlrev_b32", 3, &[Int(4), v(0)]);
+        a.v("v_mul_f32", 4, &[Literal(0x3F80_0000), v(3)]);
+        a.v("v_add_f32", 5, &[v(3), v(3)]);
+        a.v("v_or_b32", 6, &[Literal(0x0080_0000), v(0)]);
+        a.v("v_mul_f32", 7, &[Literal(0x3F00_0000), v(6)]);
+        out.push(Case {
+            pixel: None,
+            name: format!("mode-{name}"),
+            code: a.finish(),
+            wave,
+            threads: 64,
+            groups: 1,
+            user_data: Vec::new(),
+            dump: vec![v(1), v(2), v(4), v(5), v(7)],
+            floats: vec![false, false, true, true, true],
+            memory: Vec::new(),
+        });
+    }
     out
 }
 

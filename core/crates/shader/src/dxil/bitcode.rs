@@ -85,10 +85,14 @@ fn attributes(b: &mut Bits, m: &Module) {
         let mut ops = vec![i as u64 + 1, 0xFFFF_FFFF];
         for &a in set {
             match a.string() {
-                Some(name) => {
-                    ops.push(3);
+                Some((name, value)) => {
+                    ops.push(if value.is_some() { 4 } else { 3 });
                     ops.extend(name.bytes().map(u64::from));
                     ops.push(0);
+                    if let Some(value) = value {
+                        ops.extend(value.bytes().map(u64::from));
+                        ops.push(0);
+                    }
                 }
                 None => ops.extend([0, a as u64]),
             }
