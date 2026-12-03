@@ -25,7 +25,7 @@ use super::compile::{self, Pending};
 use super::compute::{self, ComputeStream, Program, dispatch_groups};
 use super::device::{Device, name_host};
 use super::failures::{failed, failed_each};
-use super::graphics::{self, Graphics, Stage};
+use super::graphics::{self, Expanded, Graphics, Stage};
 use super::list::GraphicsList;
 use super::pipeline_stats::{self, STATS};
 use super::serialized;
@@ -58,8 +58,8 @@ pub struct PipelineState {
     packet: [u32; 8],
     host: Pending<Result<ID3D12PipelineState, Refusal>>,
     pub programs: Programs,
-    /// Draws rectangle lists: the host draws them as triangle lists through its geometry shader.
-    pub rectangles: bool,
+    /// The console's primitives its draws expand through its geometry shader.
+    pub expanded: Expanded,
     /// The title's root signature, kept as the pipeline's identity; `None` when it gave none.
     _root_signature: Option<ComPtr<RootSignature>>,
     device: ComPtr<Device>,
@@ -105,7 +105,7 @@ impl PipelineState {
             packet: [0; 8],
             host: Pending::ready(Ok(host)),
             programs: Programs::Graphics(stages),
-            rectangles: false,
+            expanded: Expanded::None,
             _root_signature: None,
             device,
         }
@@ -336,7 +336,7 @@ unsafe fn make_compute(
         unsafe { d.CreateComputePipelineState(&desc) }.map_err(|e| (e.code().0, "the host refused the translated program".to_string()))
     })?;
     let programs = Programs::Compute { program: bound(&device.inner, program)?, threads };
-    let pipeline = PipelineState { packet: [0; 8], host, programs, rectangles: false, _root_signature: root_signature, device };
+    let pipeline = PipelineState { packet: [0; 8], host, programs, expanded: Expanded::None, _root_signature: root_signature, device };
     // SAFETY: the caller's contract.
     let hr = unsafe { hand_out(pipeline, iid, out) };
     if hr >= 0 {
@@ -352,8 +352,8 @@ pub(super) fn host_graphics(device: &Device, g: &Graphics, shaders: &[(Stage, &[
     stream_pipeline(&device.gpu.device, &root, g, shaders)
 }
 
-/// The host pipeline for `g` on `device`, its stages' DXIL in `shaders`, against `root`; for rectangles, with the
-/// geometry shader that draws each as two triangles.
+/// The host pipeline for `g` on `device`, its stages' DXIL in `shaders`, against `root`; for rectangles and quads,
+/// with the geometry shader that draws each as two triangles.
 fn stream_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
@@ -361,12 +361,16 @@ fn stream_pipeline(
     shaders: &[(Stage, &[u8])],
 ) -> Result<ID3D12PipelineState, Refusal> {
     let at: Vec<_> = shaders.iter().map(|&(s, dxil)| (s, dxil.as_ptr() as u64, dxil.len() as u64)).collect();
-    let geometry = if g.rectangles() {
+    let vertex = || {
         let vertex = shaders.iter().find(|(s, _)| *s == Stage::Vertex).map(|&(_, dxil)| dxil);
-        let vertex = vertex.ok_or((E_INVALIDARG, "rectangles without a vertex program".to_string()))?;
-        Some(translate::rect_gs(vertex).map_err(|why| (E_NOTIMPL, format!("the rectangle geometry shader: {why}")))?)
-    } else {
-        None
+        vertex.ok_or((E_INVALIDARG, "rectangles or quads without a vertex program".to_string()))
+    };
+    let geometry = match g.expanded() {
+        Expanded::None => None,
+        Expanded::Rectangles => {
+            Some(translate::rect_gs(vertex()?).map_err(|why| (E_NOTIMPL, format!("the rectangle geometry shader: {why}")))?)
+        }
+        Expanded::Quads => Some(translate::quad_gs(vertex()?).map_err(|why| (E_NOTIMPL, format!("the quad geometry shader: {why}")))?),
     };
     let gs = geometry.as_ref().map(|gs| (gs.as_ptr() as u64, gs.len() as u64));
     let words = graphics::host_stream(g, root.as_raw() as u64, &at, gs);
@@ -468,7 +472,7 @@ unsafe fn make_graphics(
         packet: [0; 8],
         host,
         programs: Programs::Graphics(stages),
-        rectangles: g.rectangles(),
+        expanded: g.expanded(),
         _root_signature: root_signature,
         device,
     };
