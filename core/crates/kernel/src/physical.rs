@@ -206,7 +206,6 @@ impl Physical {
     fn unmap(&mut self, at: u64) -> Result<(), u32> {
         let Some(view) = self.views.remove(&at) else { return Ok(()) };
         sections::remove(at, view.pages * PAGE);
-        watch::replaced(at, view.pages * PAGE);
         // SAFETY: a view this module mapped over a placeholder at `at`.
         let unmapped = unsafe {
             UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
