@@ -63,6 +63,7 @@ Child-window presentation rules we follow:
 - Resizes come from the window thread as a size message. The present thread calls `ResizeBuffers` at the start of the next frame. The window thread never waits for it.
 - The child is `WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN`, letterboxed to the title's aspect, and follows the host's client rect, as protocol v1 says.
 - If the host HWND goes away, the Core ends the title with reason `stopped`.
+- The Core's window is the only one a person sees: under the launcher it is the host's child, never top-level, and a direct `run` without `--host-hwnd` gets one top-level window. A title's own top-level windows (`CreateWindowEx`) are real windows on the title's thread, so their messages pump, but they are never shown, sized to the console's output and never activated; the title presents through `PresentX` into the Core's swap chain, not into its window (kernel `windowing.rs`).
 
 A cross-process DirectComposition surface would avoid the shared input queue, but it adds a composition path the launcher doesn't have and changes nothing in presentation. Not now.
 

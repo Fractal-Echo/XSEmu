@@ -3133,7 +3133,9 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// loads from images the program stores to (typed UAV loads), each lane reading its own texel before and after its
 /// store, and one outside the image; the first image's T# picks Z, Y, X and 1, which a write view leaves to the shader.
 /// Then the same through T#s read at SGPR offsets, which the translation tells apart from the store's as it runs: one
-/// names the stored image, one an image only read. Then samples with static samplers (built as compilers build them:
+/// names the stored image, one an image only read; and mip loads through each at level `v3` (0 for the first 16
+/// lanes, past the images' one mip for the rest), the stored image's at level 0 through its write view (its X, Y and
+/// Z only: past the level, a host read view gives 0 where the T#'s swizzle asks for 1). Then samples with static samplers (built as compilers build them:
 /// `s_movk_i32`, `s_bfm_b32`, `s_mov_b64` and `s_mov_b32` of constants) at texel centres, inside and
 /// outside the images: point with wrap, mirror and clamp, bilinear with clamp and an opaque white border, of 2D, 1D and
 /// 2D array images of float formats, at level 0 and at a level past the image's one mip, and of an integer format.
@@ -3288,7 +3290,9 @@ fn image_cases() -> Vec<Case> {
         a.image("image_store", 8, 1, 8, 0, 0xF, 1);
         a.image("image_load", 12, 1, 16, 0, 0xF, 1);
         a.image("image_load", 16, 1, 24, 0, 0x1, 1);
-        let dump: Vec<Operand> = [4, 5, 6, 7, 12, 13, 14, 15, 16].into_iter().map(v).collect();
+        a.image("image_load_mip", 37, 1, 16, 0, 0x7, 1);
+        a.image("image_load_mip", 41, 1, 24, 0, 0x1, 1);
+        let dump: Vec<Operand> = [4, 5, 6, 7, 12, 13, 14, 15, 16, 37, 38, 39, 41].into_iter().map(v).collect();
         let floats = vec![false; dump.len()];
         let mut case = image_case(format!("image-loads-beside-stores-{wave:?}"), wave, a.finish(), images, dump, floats);
         case.memory[0].1[12..16].copy_from_slice(&(6u32 | 5 << 3 | 4 << 6 | 1 << 9 | 9 << 28).to_le_bytes());

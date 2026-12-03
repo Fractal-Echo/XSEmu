@@ -328,9 +328,6 @@ pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut Plac
             View::Write if *op == Op::ImageLoadMip => {
                 return Err(Refusal::Form(*op, "a mip load from an image the program also stores to"));
             }
-            View::WriteIfStoredAt(_) if *op == Op::ImageLoadMip => {
-                return Err(Refusal::Form(*op, "a mip load from an image a store may reach through another descriptor"));
-            }
             View::Write if is_gather(*op) => {
                 return Err(Refusal::Form(*op, "a gather from an image the program also stores to"));
             }
@@ -576,6 +573,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     let quad = matches!(sampled, Some(PLAIN | PLAIN_B | COMPARED)) && matches!(bound.view, View::WriteIfStoredAt(_));
     let level = match sampled {
         _ if sampled.is_some_and(|s| !s.gather && s.lod == Lod::Level) => Some(address[sample_coords]),
+        _ if op == Op::ImageLoadMip => Some(address[coords]),
         _ if quad => {
             let view = cx.heap_view(read, kind, false, F32 | 4 << 8, false);
             let sampler = bound.sampler.as_ref().map(|at| sampler_of_bound(cx, at, false)).expect("a sample's sampler");
@@ -1117,7 +1115,8 @@ fn components(cx: &mut Ctx<'_, '_>, regs: &[u32], comps: usize, a16: bool, float
 /// that picks a block for each: the T#'s number class, plus 3 where the write view is the one; and the write view's
 /// index where it may take it. A sample that reads past its first level ([`past_level_0`], or at `level`, its explicit
 /// one or the one its derivatives pick, [`reads_past_level_0`]), or whose S# asks for what [`filtered`] doesn't do
-/// ([`Filter::unfiltered`]), takes the read view, as the write view holds the first level only. With `quad` (a sample
+/// ([`Filter::unfiltered`]), or a mip load at a `level` past 0, takes the read view, as the write view holds the first
+/// level only. With `quad` (a sample
 /// with implicit derivatives) every lane of a quad takes the read view where one does, so the read view's sample has
 /// the whole quad for its derivatives.
 #[allow(clippy::too_many_arguments)]
@@ -1159,6 +1158,10 @@ fn views(
                 let yes = cx.b.module.i1(true);
                 let within = cx.b.bin(BinOp::Xor, past_level_0, yes);
                 hit = cx.b.bin(BinOp::And, hit, within);
+            } else if let Some(mip) = level {
+                let zero = cx.i32(0);
+                let first = cx.b.cmp(Pred::IEq, mip, zero);
+                hit = cx.b.bin(BinOp::And, hit, first);
             }
             let (three, zero) = (cx.i32(3), cx.i32(0));
             let add = cx.b.select(hit, three, zero);
