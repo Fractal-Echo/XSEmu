@@ -451,6 +451,14 @@ extern "system" fn get_disk_free_space_ex_w(dir: *const u16, available: *mut u64
     }
 }
 
+/// The disk under `at`, an existing folder: the bytes free to this process, the disk's size and
+/// its free bytes.
+pub(crate) fn disk_space(at: &str) -> Option<(u64, u64, u64)> {
+    let (mut available, mut total, mut free) = (0, 0, 0);
+    // SAFETY: a NUL-terminated path and three out-values of ours.
+    (unsafe { GetDiskFreeSpaceExW(to_wide(at).as_ptr(), &mut available, &mut total, &mut free) } != 0).then_some((available, total, free))
+}
+
 /// The sandbox's temporary folder, as `GetTempPathW` and `GetTempPath2W` give it.
 extern "system" fn get_temp_path_w(len: u32, buffer: *mut u16) -> u32 {
     let Some(sandbox) = SANDBOX.get() else { return fail_with(ERROR_ACCESS_DENIED, 0) };
