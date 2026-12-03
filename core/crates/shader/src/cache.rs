@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::container::NativeProgram;
 use crate::dxil::md5::md5;
-use crate::translate::{PlaceSampler, Refusals, Translated, translate_on_host};
+use crate::translate::{Attribute, PlaceSampler, Refusals, Translated, translate_on_host};
 
 /// The translator's build, which every key holds.
 pub const BUILD: &str = env!("XSEMU_SHADER_BUILD");
@@ -55,11 +55,16 @@ pub fn enabled() -> bool {
 }
 
 /// [`translate_on_host`] of `native`, read back from the cache where it holds it.
-pub fn translate(native: &NativeProgram, params: Option<&[(u8, u8)]>, place: &mut PlaceSampler<'_>) -> Result<Translated, Refusals> {
+pub fn translate(
+    native: &NativeProgram,
+    params: Option<&[(u8, u8)]>,
+    attributes: &[Attribute],
+    place: &mut PlaceSampler<'_>,
+) -> Result<Translated, Refusals> {
     let Some(folder) = FOLDER.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-        return translate_on_host(native, params, place);
+        return translate_on_host(native, params, attributes, place);
     };
-    let key = key(native, params);
+    let key = key(native, params, attributes);
     let path = folder.join(format!("{}.xsl", hex(&key)));
     if let Some((t, placed)) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
         if t.samplers.iter().zip(&placed).all(|(w, &at)| place(w) == Some(at)) {
@@ -71,7 +76,7 @@ pub fn translate(native: &NativeProgram, params: Option<&[(u8, u8)]>, place: &mu
         STATS.misses.fetch_add(1, Ordering::Relaxed);
     }
     let mut placed = Vec::new();
-    let t = translate_on_host(native, params, &mut |w| {
+    let t = translate_on_host(native, params, attributes, &mut |w| {
         let at = place(w);
         if let Some(at) = at {
             placed.push((*w, at));
@@ -88,9 +93,9 @@ pub fn translate(native: &NativeProgram, params: Option<&[(u8, u8)]>, place: &mu
     Ok(t)
 }
 
-/// The key of `native`'s translation: the build, the stage's parameter links, every field of `native` but its code,
-/// and its code.
-fn key(native: &NativeProgram, params: Option<&[(u8, u8)]>) -> [u8; 16] {
+/// The key of `native`'s translation: the build, the stage's parameter links and fetched attributes, every field of
+/// `native` but its code, and its code.
+fn key(native: &NativeProgram, params: Option<&[(u8, u8)]>, attributes: &[Attribute]) -> [u8; 16] {
     let fields = NativeProgram {
         stage: native.stage,
         wave: native.wave,
@@ -112,7 +117,7 @@ fn key(native: &NativeProgram, params: Option<&[(u8, u8)]>) -> [u8; 16] {
         }
         None => data.push(0),
     }
-    data.extend_from_slice(format!("{fields:?}").as_bytes());
+    data.extend_from_slice(format!("{attributes:?}{fields:?}").as_bytes());
     data.extend(native.code.iter().flat_map(|w| w.to_le_bytes()));
     md5(&data)
 }
@@ -277,7 +282,7 @@ mod tests {
         let program = sampling(0x0009_0000);
         let run = |p: &NativeProgram, params: Option<&[(u8, u8)]>, at: u32| {
             let before = counts();
-            let t = translate(p, params, &mut |_| Some(at)).unwrap_or_else(|e| panic!("{e}"));
+            let t = translate(p, params, &[], &mut |_| Some(at)).unwrap_or_else(|e| panic!("{e}"));
             let after = counts();
             (t, [0, 1, 2, 3].map(|i| after[i] - before[i]))
         };

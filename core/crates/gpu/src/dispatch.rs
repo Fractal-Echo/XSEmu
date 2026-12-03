@@ -381,6 +381,10 @@ impl Warp {
             }
         };
 
+        let mut vertex_buffers = [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize];
+        for (v, given) in vertex_buffers.iter_mut().zip(bound.vertex_buffers) {
+            *v = *given;
+        }
         let bindings = Bindings {
             directory_top: TOP,
             directory: DIRECTORY,
@@ -390,7 +394,9 @@ impl Warp {
             tables: bound.tables,
             start_instance: 0,
             clock: 0,
-            vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
+            first_vertex: 0,
+            reserved: [0; 3],
+            vertex_buffers,
         };
         let resource_remap = if bound.remap.is_empty() { &[NULL_VIEW][..] } else { bound.remap };
         let directory = packed.directory(MEMORY_VIEW, MEMORY_UAV);
@@ -677,18 +683,20 @@ struct Dispatch<'a> {
 /// `remap`, the resource remap, whose entries are [`MEMORY_VIEW`], [`NULL_VIEW`] or [`IMAGES`] plus an image's index
 /// in `images`. With no remap, the remap is one entry naming the null pair. `samplers` are the S#s of the program's
 /// static samplers (`Translated::samplers`), sampler `i` made at `SamplerDescriptorHeap[i]` and its twin without a
-/// depth comparison `PLAIN_SAMPLERS` above it; with none, both places hold a point sampler.
+/// depth comparison `PLAIN_SAMPLERS` above it; with none, both places hold a point sampler. `vertex_buffers` are a
+/// draw's V#s, slot by slot from 0, in `b1` (`Bindings::vertex_buffers`).
 #[derive(Clone, Copy, Debug)]
 pub struct Bound<'a> {
     pub tables: [u32; MAX_TABLES],
     pub remap: &'a [u32],
     pub images: &'a [Image],
     pub samplers: &'a [[u32; 4]],
+    pub vertex_buffers: &'a [[u32; 4]],
 }
 
 impl Default for Bound<'_> {
     fn default() -> Self {
-        Bound { tables: [UNRESOLVED; MAX_TABLES], remap: &[], images: &[], samplers: &[] }
+        Bound { tables: [UNRESOLVED; MAX_TABLES], remap: &[], images: &[], samplers: &[], vertex_buffers: &[] }
     }
 }
 

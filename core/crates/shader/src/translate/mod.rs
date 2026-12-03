@@ -24,6 +24,7 @@ pub mod coverage;
 pub mod descriptors;
 mod dpp;
 mod f16;
+mod fetch;
 mod formats;
 mod half;
 pub mod hwreg;
@@ -160,29 +161,36 @@ pub struct Translated {
 const MODEL: u32 = 6;
 const PIXEL_MODEL: u32 = 7;
 
+pub use fetch::{APPEND_ALIGNED, Attribute, LayoutElement, attributes};
 pub use vertex::link;
 
 /// Where a static sampler with this S# is: its `SamplerDescriptorHeap` index, or none where it has no place.
 pub type PlaceSampler<'a> = dyn FnMut(&[u32; 4]) -> Option<u32> + 'a;
 
 pub fn translate(native: &NativeProgram) -> std::result::Result<Translated, Refusals> {
-    translate_with(native, &[], false, None, None)
+    translate_with(native, &[], false, None, &[], None)
 }
 
-/// [`translate`] for the host: `params` as [`translate_vertex`] takes them, for a vertex program, and each static
-/// sampler at the `SamplerDescriptorHeap` index `place` gives its S#, or refused where it gives none.
+/// [`translate`] for the host: `params` and `attributes` as [`translate_vertex`] takes them, for a vertex program, and
+/// each static sampler at the `SamplerDescriptorHeap` index `place` gives its S#, or refused where it gives none.
 pub fn translate_on_host(
     native: &NativeProgram,
     params: Option<&[(u8, u8)]>,
+    attributes: &[Attribute],
     place: &mut PlaceSampler<'_>,
 ) -> std::result::Result<Translated, Refusals> {
-    translate_with(native, &[], false, params, Some(place))
+    translate_with(native, &[], false, params, attributes, Some(place))
 }
 
 /// [`translate`] for a vertex program whose `exp param<n>` feed a pixel program's input rows as `params` pairs them
-/// ([`link`]); [`translate`] links each parameter to the row its stage data names.
-pub fn translate_vertex(native: &NativeProgram, params: &[(u8, u8)]) -> std::result::Result<Translated, Refusals> {
-    translate_with(native, &[], false, Some(params), None)
+/// ([`link`]), and whose inputs its fetch loads as `attributes` has them, one per input ([`attributes`]);
+/// [`translate`] links each parameter to the row its stage data names, and refuses a program with inputs.
+pub fn translate_vertex(
+    native: &NativeProgram,
+    params: &[(u8, u8)],
+    attributes: &[Attribute],
+) -> std::result::Result<Translated, Refusals> {
+    translate_with(native, &[], false, Some(params), attributes, None)
 }
 
 /// The space of the test dump's UAV, `u0`: a raw buffer.
@@ -197,14 +205,14 @@ pub const PIXEL_DUMP_WIDTH: u32 = 64;
 /// thread `y * PIXEL_DUMP_WIDTH + x` of group 0. For the dispatch tests.
 #[cfg(any(test, feature = "testing"))]
 pub fn translate_dumping(native: &NativeProgram, dump: &[Operand]) -> std::result::Result<Translated, Refusals> {
-    translate_with(native, dump, false, None, None)
+    translate_with(native, dump, false, None, &[], None)
 }
 
 /// [`translate_dumping`] with a 64-lane program in pairs even where [`layout`] would run it in halves, which pairs
 /// always can: for measuring what pairs cost against halves. The translator itself only ever uses [`layout`]'s choice.
 #[cfg(any(test, feature = "testing"))]
 pub fn translate_dumping_in_pairs(native: &NativeProgram, dump: &[Operand]) -> std::result::Result<Translated, Refusals> {
-    translate_with(native, dump, true, None, None)
+    translate_with(native, dump, true, None, &[], None)
 }
 
 fn translate_with(
@@ -212,6 +220,7 @@ fn translate_with(
     dump: &[Operand],
     pairs: bool,
     params: Option<&[(u8, u8)]>,
+    attributes: &[Attribute],
     mut host: Option<&mut PlaceSampler<'_>>,
 ) -> std::result::Result<Translated, Refusals> {
     let code = native.code_with_exports(|_| ExportFormat::Abgr32);
@@ -229,7 +238,7 @@ fn translate_with(
         }
         StageIo::Vs { inputs, outputs } if native.stage == HwStage::Vs => {
             let own = vertex::own_rows(outputs);
-            let v = vertex::Vertex::new(&program, inputs.len(), params.unwrap_or(&own))?;
+            let v = vertex::Vertex::new(&program, inputs, params.unwrap_or(&own), attributes)?;
             (graphics_layout, None, Some(v), graphics_users)
         }
         _ => return Err(Refusal::Stage(native.stage).into()),
@@ -292,9 +301,10 @@ fn translate_with(
                 cx.common_prologue(user_sgprs);
                 cx.end_prologue();
             }
-            _ if vertex.is_some() => {
+            _ if let Some(v) = &vertex => {
                 cx.vertex_prologue();
                 cx.common_prologue(user_sgprs);
+                cx.fetch(&v.fetched);
                 cx.end_prologue();
             }
             _ => return Err(Refusal::Stage(native.stage).into()),
@@ -343,7 +353,11 @@ fn translate_with(
         cb.size = user_data_bytes(user_sgprs, code_address);
         entry.resources.push(cb);
     }
-    if memory::uses_memory(&program) || memory::reads_clock(&program) || native.layout.iter().any(|p| p.root == RootType::StartInstance) {
+    if memory::uses_memory(&program)
+        || memory::reads_clock(&program)
+        || vertex.is_some()
+        || native.layout.iter().any(|p| p.root == RootType::StartInstance)
+    {
         let mut cb = Resource::new(Class::Cbv, shape::CBUFFER, crate::binding::SPACE, crate::binding::BINDINGS, 1);
         cb.size = crate::binding::Bindings::DWORDS * 4;
         entry.resources.push(cb);
@@ -411,9 +425,9 @@ fn user_data_bytes(user_sgprs: u8, code_address: bool) -> u32 {
     dwords.div_ceil(4) * 16
 }
 
-/// Whether a program reads its own address (`s_getpc_b64`).
+/// Whether a program reads its own address (`s_getpc_b64`, and the return address of a vertex program's fetch call).
 fn reads_code_address(program: &Program) -> bool {
-    program.blocks.iter().flat_map(|b| &b.insts).any(|i| i.op == Op::SGetpcB64)
+    program.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::SGetpcB64 | Op::SSwappcB64))
 }
 
 /// The shader flags and `SFI0` features the module's types, operations and bound resources need, as the validator
@@ -732,17 +746,22 @@ impl<'m, 'p> Ctx<'m, 'p> {
                     self.set(Slot::from(sgpr) + 1, zero);
                 }
                 RootType::StartInstance => {
-                    let b1 = self.cbuffer_handle(crate::binding::BINDINGS, crate::binding::Bindings::DWORDS * 4);
-                    let dword = crate::binding::Bindings::START_INSTANCE_DWORD;
-                    let row = self.i32((dword / 4).into());
-                    let ret = self.b.module.ty(Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![self.t.i32; 4]));
-                    let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[b1, row]);
-                    let v = self.b.extract_value(row, dword % 4);
+                    let v = self.start_instance();
                     self.set(Slot::from(sgpr), v);
                 }
                 _ => self.set(Slot::from(sgpr), zero),
             }
         }
+    }
+
+    /// The draw's first instance, from `b1`.
+    fn start_instance(&mut self) -> Value {
+        let b1 = self.cbuffer_handle(crate::binding::BINDINGS, crate::binding::Bindings::DWORDS * 4);
+        let dword = crate::binding::Bindings::START_INSTANCE_DWORD;
+        let row = self.i32((dword / 4).into());
+        let ret = self.b.module.ty(Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![self.t.i32; 4]));
+        let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[b1, row]);
+        self.b.extract_value(row, dword % 4)
     }
 
     fn end_prologue(&mut self) {

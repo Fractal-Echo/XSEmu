@@ -125,3 +125,78 @@ pub fn barycentrics(at: [f32; 2], size: [u32; 2], perspective: bool) -> [f32; 3]
     }
     b.map(|x| x as f32)
 }
+
+/// Where [`console_fetch`]'s vertex buffers are in title memory, a 64 KiB page per input-assembler slot.
+pub const VERTEX_BUFFERS: u64 = 0x5_0000_0000;
+
+/// A console vertex program that draws what [`cover`] does through its fetch: inputs at v4 ([`VERTICES`]) and v8 on
+/// (`attributes[k]` at `v[8 + 4k]`), called for with `s_swappc_b64 s[4:5], s[4:5]` after the driver's `v_nop` markers,
+/// then exported as `pos0` and `param<k>`.
+pub fn console_fetch(attributes: usize) -> Vec<u32> {
+    use crate::isa::{Exp, Fields, Operand::*};
+    let mut a = super::Asm::new();
+    a.v3("v_nop", 0, None, &[], 0, 0);
+    a.sop1("s_swappc_b64", Sgpr(4), Sgpr(4));
+    for row in 0..=attributes as u8 {
+        let target = if row == 0 { 12 } else { 32 + row - 1 };
+        let e = Exp {
+            enable: 0xF,
+            target,
+            compr: false,
+            done: row == 0,
+            valid_mask: false,
+            src: std::array::from_fn(|c| 4 + 4 * row + c as u8),
+        };
+        a.inst(super::op("exp"), Fields::Exp(e));
+    }
+    a.finish()
+}
+
+/// [`console_fetch`]'s input layout: slot 0 holds each vertex's position (`R32G32B32A32_FLOAT`) then attribute 0
+/// (`R16G16B16A16_FLOAT`, appended), and slot `k` attribute `k` (`R32G32B32A32_FLOAT`) 4 bytes into a 20-byte vertex;
+/// the semantics `POSITION0` and `TEXCOORD<k>`.
+pub fn fetch_layout(attributes: usize) -> Vec<crate::translate::LayoutElement> {
+    let element = |name: &str, index: u32, format: u32, slot: u32, offset: u32| crate::translate::LayoutElement {
+        name: name.into(),
+        index,
+        format,
+        slot,
+        offset,
+        per_instance: false,
+        step_rate: 0,
+    };
+    let mut layout = vec![element("POSITION", 0, 2, 0, 0)];
+    for k in 0..attributes as u32 {
+        layout.push(match k {
+            0 => element("texcoord", 0, 10, 0, crate::translate::APPEND_ALIGNED),
+            _ => element("TEXCOORD", k, 2, k, 4),
+        });
+    }
+    layout
+}
+
+/// A vertex buffer of [`fetch_buffers`]: its V# and its bytes at `address`.
+pub struct VertexBuffer {
+    pub v: [u32; 4],
+    pub address: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// [`console_fetch`]'s vertex buffers, one per slot, at [`VERTEX_BUFFERS`] plus 64 KiB per slot.
+pub fn fetch_buffers(attributes: &[[[f32; 4]; 3]]) -> Vec<VertexBuffer> {
+    let f32s = |v: &[f32; 4]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let f16s = |v: &[f32; 4]| v.iter().flat_map(|&x| super::half_float::narrow(x.into()).to_le_bytes()).collect::<Vec<u8>>();
+    let mut slots =
+        vec![(24, (0..3).flat_map(|i| [f32s(&VERTICES[i]), attributes.first().map_or(vec![0; 8], |a| f16s(&a[i]))].concat()).collect())];
+    for a in attributes.iter().skip(1) {
+        slots.push((20, (0..3).flat_map(|i| [vec![0xEE; 4], f32s(&a[i])].concat()).collect()));
+    }
+    slots
+        .into_iter()
+        .enumerate()
+        .map(|(k, (stride, bytes)): (usize, (u32, Vec<u8>))| {
+            let at = VERTEX_BUFFERS + 0x1_0000 * k as u64;
+            VertexBuffer { v: crate::binding::vertex_buffer(at, bytes.len() as u32, stride), address: at, bytes }
+        })
+        .collect()
+}

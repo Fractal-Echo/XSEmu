@@ -11,7 +11,7 @@ pub mod reference;
 #[cfg(test)]
 mod tests;
 
-use crate::container::native::{ComputeIo, PsInput, RootParam, RootType, Usage, VsOutput};
+use crate::container::native::{ComputeIo, PsInput, RootParam, RootType, Usage, VsInput, VsOutput};
 use crate::container::{HwStage, IndexEntry, NativeProgram, StageIo, Wave};
 use crate::ir::Program;
 use crate::isa::{Fields, Inst, Op, Operand, Valu, ValuEnc};
@@ -114,6 +114,9 @@ pub struct Pixels {
     /// Drawn with a translated console vertex program of this wave size ([`draw::console_cover`]) in place of
     /// [`draw::cover`], which draws the same.
     pub console_vertex: Option<Wave>,
+    /// With a console vertex program, one that loads [`draw::VERTICES`] and the attributes through its fetch from
+    /// vertex buffers in the case's memory ([`draw::console_fetch`]).
+    pub fetched: bool,
 }
 
 impl Case {
@@ -166,14 +169,21 @@ impl Case {
         translate_dumping(&self.native(), &self.dump)
     }
 
-    /// The console vertex program a pixel case is drawn with, if any: [`draw::console_cover`] with each attribute
-    /// `param<k>` at its own row `k`.
+    /// The console vertex program a pixel case is drawn with, if any: [`draw::console_cover`] or
+    /// [`draw::console_fetch`] with each attribute `param<k>` at its own row `k`.
     pub fn vertex(&self) -> Option<NativeProgram> {
         let px = self.pixel.as_ref()?;
         let wave = px.console_vertex?;
-        let outputs = (0..px.attributes.len() as u8)
-            .map(|k| VsOutput { usage: Usage::Generic, row: k, param: k, per_primitive: false, fp16: false, pack2: false })
-            .collect();
+        let n = px.attributes.len() as u8;
+        let outputs =
+            (0..n).map(|k| VsOutput { usage: Usage::Generic, row: k, param: k, per_primitive: false, fp16: false, pack2: false }).collect();
+        let (inputs, code) = match px.fetched {
+            true => {
+                let inputs = (0..=n).map(|k| VsInput { usage: Usage::Generic, row: k, mask: 0xF, vgpr: 4 + 4 * k }).collect();
+                (inputs, draw::console_fetch(px.attributes.len()))
+            }
+            false => (Vec::new(), draw::console_cover(&px.attributes)),
+        };
         Some(NativeProgram {
             stage: HwStage::Vs,
             wave,
@@ -182,9 +192,43 @@ impl Case {
             lds_bytes: 0,
             layout: Vec::new(),
             used: Vec::new(),
-            io: StageIo::Vs { inputs: Vec::new(), outputs },
-            code: draw::console_cover(&px.attributes),
+            io: StageIo::Vs { inputs, outputs },
+            code,
         })
+    }
+
+    /// [`Case::vertex`]'s translation, its parameters at their own rows and its fetch reading [`draw::fetch_layout`]
+    /// matched to the signature a compiler gives it (`POSITION0`, then `TEXCOORD<k>`).
+    pub fn translate_vertex(&self) -> Option<Result<Translated, String>> {
+        let vs = self.vertex()?;
+        let StageIo::Vs { inputs, outputs } = &vs.io else { unreachable!("a vertex program") };
+        let element = |name: &str, index: u32, register: u32| crate::container::signature::Element {
+            stream: 0,
+            name: name.into(),
+            semantic_index: index,
+            system_value: 0,
+            component_type: 3,
+            register,
+            mask: 0xF,
+            rw_mask: 0xF,
+            min_precision: 0,
+        };
+        let elements = (0..inputs.len() as u32).map(|k| if k == 0 { element("POSITION", 0, 0) } else { element("TEXCOORD", k - 1, k) });
+        let signature = crate::container::Signature { elements: elements.collect() };
+        let fetched = self.pixel.as_ref().is_some_and(|px| px.fetched);
+        let layout = if fetched { draw::fetch_layout(outputs.len()) } else { Vec::new() };
+        Some(crate::translate::attributes(&signature, inputs, &layout).and_then(|attributes| {
+            let params: Vec<(u8, u8)> = outputs.iter().map(|o| (o.param, o.row)).collect();
+            crate::translate::translate_vertex(&vs, &params, &attributes).map_err(|e| e.to_string())
+        }))
+    }
+
+    /// The V#s of the vertex buffers [`Case::vertex`]'s fetch reads, one per input-assembler slot.
+    pub fn vertex_buffers(&self) -> Vec<[u32; 4]> {
+        match &self.pixel {
+            Some(px) if px.fetched => draw::fetch_buffers(&px.attributes).into_iter().map(|b| b.v).collect(),
+            _ => Vec::new(),
+        }
     }
 
     pub fn layout(&self) -> Option<Layout> {
@@ -2156,15 +2200,20 @@ fn compressed_exports() -> Vec<Case> {
 /// Interpolation in both waves: two attributes through `v_interp_p1`/`p2` on the perspective and the linear
 /// barycentrics and `v_interp_mov` of `P0`, `P10` and `P20`, after an `s_wqm` that isn't compared (which pixels share a
 /// wave is the host's). The barycentrics and the fixed-point position are seeded, and checked against the triangle's.
+/// Drawn with the host's vertex shader, a console vertex program of the other wave size, and console vertex programs
+/// of both sizes that load the vertices and attributes through their fetch from vertex buffers.
 fn interpolation() -> Vec<Case> {
     use Operand::*;
     let attributes = vec![
         [[1.0, 2.0, -3.0, 0.25], [5.0, -6.0, 7.5, 8.0], [-9.0, 10.0, 11.0, -12.5]],
         [[0.5, 100.0, 3.0, -1.0], [2.5, 50.0, -3.0, 1.0], [4.5, 25.0, 9.0, 0.0]],
     ];
-    [(Wave::W32, None), (Wave::W64, None), (Wave::W32, Some(Wave::W64)), (Wave::W64, Some(Wave::W32))]
+    let vertices = [(None, false), (Some(Wave::W64), false), (Some(Wave::W32), false), (Some(Wave::W64), true), (Some(Wave::W32), true)];
+    [Wave::W32, Wave::W64]
         .into_iter()
-        .map(|(wave, console_vertex)| {
+        .flat_map(|wave| vertices.map(|(vs, fetched)| (wave, vs, fetched)))
+        .filter(|&(wave, vs, fetched)| fetched || vs != Some(wave))
+        .map(|(wave, console_vertex, fetched)| {
             let mut a = Asm::new();
             let interp = |a: &mut Asm, name: &str, vdst, vsrc, attr, chan| {
                 a.inst(op(name), Fields::Vintrp { vdst, vsrc, attr, chan });
@@ -2188,11 +2237,13 @@ fn interpolation() -> Vec<Case> {
                     attributes: attributes.clone(),
                     seeded: (0..5).collect(),
                     console_vertex,
+                    fetched,
                     ..Default::default()
                 }),
-                name: match console_vertex {
-                    Some(vs) => format!("interpolation-{}-vs{}", wave.lanes(), vs.lanes()),
-                    None => format!("interpolation-{}", wave.lanes()),
+                name: match (console_vertex, fetched) {
+                    (Some(vs), true) => format!("interpolation-{}-vs{}-fetched", wave.lanes(), vs.lanes()),
+                    (Some(vs), false) => format!("interpolation-{}-vs{}", wave.lanes(), vs.lanes()),
+                    (None, _) => format!("interpolation-{}", wave.lanes()),
                 },
                 code: a.finish(),
                 wave,
@@ -2201,7 +2252,11 @@ fn interpolation() -> Vec<Case> {
                 user_data: Vec::new(),
                 floats: dump.iter().map(|o| matches!(o, Vgpr(8..=18))).collect(),
                 dump,
-                memory: Vec::new(),
+                memory: if fetched {
+                    draw::fetch_buffers(&attributes).into_iter().map(|b| (b.address, b.bytes)).collect()
+                } else {
+                    Vec::new()
+                },
                 images: Vec::new(),
             }
         })

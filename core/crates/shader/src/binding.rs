@@ -121,6 +121,11 @@ pub struct Bindings {
     pub start_instance: u32,
     /// The GPU clock in [`CLOCK_HZ`] ticks as the draw or dispatch was recorded ([`CLOCK_STEP`]).
     pub clock: u64,
+    /// A draw's `StartVertexLocation` or `BaseVertexLocation`, which the console adds to the vertex index a vertex
+    /// program gets and D3D leaves out of `SV_VertexID`; 0 for a dispatch.
+    pub first_vertex: i32,
+    /// Zero: keeps [`Bindings::vertex_buffers`] on a 16-byte row.
+    pub reserved: [u32; 3],
     /// A draw's [`VERTEX_BUFFER_SLOTS`] V#s, one per input-assembler slot ([`vertex_buffer`]), each in a 16-byte row of
     /// `b1` so a fetch reads one with a single constant-buffer load; all zero for a dispatch.
     pub vertex_buffers: [[u32; 4]; VERTEX_BUFFER_SLOTS as usize],
@@ -129,11 +134,12 @@ pub struct Bindings {
 impl Bindings {
     /// The dword where [`Bindings::tables`] starts.
     pub const TABLES_DWORD: u32 = 5;
-    /// The dword of [`Bindings::start_instance`], then [`Bindings::clock`]'s two (low, then high), and where
-    /// [`Bindings::vertex_buffers`] starts, at the next 16-byte row.
+    /// The dword of [`Bindings::start_instance`], then [`Bindings::clock`]'s two (low, then high), then
+    /// [`Bindings::first_vertex`], and where [`Bindings::vertex_buffers`] starts, at the next 16-byte row.
     pub const START_INSTANCE_DWORD: u32 = Self::TABLES_DWORD + MAX_TABLES as u32;
     pub const CLOCK_DWORD: u32 = Self::START_INSTANCE_DWORD + 1;
-    pub const VERTEX_BUFFERS_DWORD: u32 = (Self::START_INSTANCE_DWORD + 1).next_multiple_of(4);
+    pub const FIRST_VERTEX_DWORD: u32 = Self::CLOCK_DWORD + 2;
+    pub const VERTEX_BUFFERS_DWORD: u32 = (Self::FIRST_VERTEX_DWORD + 1).next_multiple_of(4);
     pub const DWORDS: u32 = Self::VERTEX_BUFFERS_DWORD + 4 * VERTEX_BUFFER_SLOTS;
 
     pub fn dwords(&self) -> [u32; Self::DWORDS as usize] {
@@ -144,6 +150,7 @@ impl Bindings {
         out[Self::START_INSTANCE_DWORD as usize] = self.start_instance;
         out[Self::CLOCK_DWORD as usize] = self.clock as u32;
         out[Self::CLOCK_DWORD as usize + 1] = (self.clock >> 32) as u32;
+        out[Self::FIRST_VERTEX_DWORD as usize] = self.first_vertex as u32;
         out[Self::VERTEX_BUFFERS_DWORD as usize..].copy_from_slice(self.vertex_buffers.as_flattened());
         out
     }
@@ -269,8 +276,13 @@ mod tests {
         assert_eq!(size_of::<Bindings>(), Bindings::DWORDS as usize * 4, "every dword in its field's place");
         assert_eq!(std::mem::offset_of!(Bindings, clock), Bindings::CLOCK_DWORD as usize * 4);
         assert_eq!(
-            (Bindings::START_INSTANCE_DWORD, Bindings::CLOCK_DWORD, Bindings::VERTEX_BUFFERS_DWORD, Bindings::DWORDS),
-            (69, 70, 72, 200)
+            (Bindings::START_INSTANCE_DWORD, Bindings::CLOCK_DWORD, Bindings::FIRST_VERTEX_DWORD, Bindings::VERTEX_BUFFERS_DWORD),
+            (69, 70, 72, 76)
+        );
+        assert_eq!(Bindings::DWORDS, 204);
+        assert_eq!(
+            (std::mem::offset_of!(Bindings, first_vertex), std::mem::offset_of!(Bindings, vertex_buffers)),
+            (Bindings::FIRST_VERTEX_DWORD as usize * 4, Bindings::VERTEX_BUFFERS_DWORD as usize * 4)
         );
         assert_eq!(size_of::<directory::Entry>(), 16);
         let mut tables = [UNRESOLVED; MAX_TABLES];
@@ -284,6 +296,8 @@ mod tests {
             tables,
             start_instance: 9,
             clock: 0x1234_5678_9ABC_DEF0,
+            first_vertex: -3,
+            reserved: [0; 3],
             vertex_buffers: [[0; 4]; VERTEX_BUFFER_SLOTS as usize],
         };
         b.vertex_buffers[31] = vertex_buffer(0x1_2345_6780, 4096, 24);
@@ -291,8 +305,11 @@ mod tests {
         assert_eq!(d[..5], [1, 2, 3, 4, 5]);
         assert_eq!(d[(Bindings::TABLES_DWORD + 3) as usize], 77);
         assert_eq!(d[Bindings::TABLES_DWORD as usize], UNRESOLVED);
-        assert_eq!(d[Bindings::START_INSTANCE_DWORD as usize..Bindings::VERTEX_BUFFERS_DWORD as usize], [9, 0x9ABC_DEF0, 0x1234_5678]);
-        assert_eq!(d[196..], [0x2345_6780, 24 << 16 | 1, 4096, 0x3100_0FAC]);
+        assert_eq!(
+            d[Bindings::START_INSTANCE_DWORD as usize..Bindings::VERTEX_BUFFERS_DWORD as usize],
+            [9, 0x9ABC_DEF0, 0x1234_5678, -3i32 as u32, 0, 0, 0]
+        );
+        assert_eq!(d[200..], [0x2345_6780, 24 << 16 | 1, 4096, 0x3100_0FAC]);
         assert_eq!(vertex_buffer(0x1_2345_6780, 4096, 24), [0x2345_6780, 24 << 16 | 1, 4096, 0x3100_0FAC]);
     }
 

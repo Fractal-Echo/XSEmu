@@ -2,20 +2,21 @@
 //! [`Layout::Lower`] as a pixel program does (the host wave holding its lower half), a 32-lane one in [`Layout::Wave32`];
 //! EXEC starts as the host wave's lanes.
 //!
-//! What the hardware hands the program: its user SGPRs, and in VGPRs v0 the vertex's index (`SV_VertexID`, the base
-//! vertex added as on the console), v3 its instance (`SV_InstanceID`, without the start instance), and 0 in v1 and v2
-//! (the VS primitive id and an unused VGPR, which the host doesn't hand a vertex shader). A program whose stage data
-//! names vertex inputs, which the console's fetch fills from the input layout, is refused by name.
+//! What the hardware hands the program: its user SGPRs, and in VGPRs v0 the vertex's index (`SV_VertexID` plus the
+//! draw's first vertex from `b1`, which the console adds and D3D doesn't), v3 its instance (`SV_InstanceID`, without the
+//! start instance), and 0 in v1 and v2 (the VS primitive id and an unused VGPR, which the host doesn't hand a vertex
+//! shader). Vertex inputs are loaded as the console's fetch subroutine would load them ([`super::fetch`]).
 //!
 //! What it exports: `exp pos0` as `SV_Position`, and `exp param<n>` as the pixel program's input it links to:
 //! `ATTR<row>` at row `row + 1`, as the pixel translation reads input row `row`. The exports go to per-lane export
 //! slots under EXEC and are stored once at the end. A parameter no pixel input links to isn't stored. The other
 //! position exports (clip and cull distances, the misc vector) and 16-bit exports are refused by name.
 
+use super::fetch::Attribute;
 use super::pixel::EXPORTS;
 use super::{Ctx, EXEC, Layout, Refusal, Result, Slot};
 use crate::container::Signature;
-use crate::container::native::{PsInput, VsOutput};
+use crate::container::native::{PsInput, VsInput, VsOutput};
 use crate::dxil::BinOp;
 use crate::dxil::entry::{Element, component, interp, semantic};
 use crate::ir::Program;
@@ -30,15 +31,21 @@ const PARAM0: u8 = 32;
 pub(super) struct Vertex {
     pub inputs: Vec<Element>,
     pub outputs: Vec<Element>,
+    /// What the fetch loads for each vertex input ([`super::fetch`]).
+    pub fetched: Vec<(VsInput, Attribute)>,
     /// The export target each output element is stored from.
     targets: Vec<u8>,
 }
 
 impl Vertex {
-    /// `params` pairs each parameter a pixel program reads with the input row it reads it at ([`super::link`]).
-    pub fn new(program: &Program, inputs: usize, params: &[(u8, u8)]) -> Result<Vertex> {
-        if inputs > 0 {
-            return Err(Refusal::Form(Op::SNop, "vertex inputs from the input layout"));
+    /// `params` pairs each parameter a pixel program reads with the input row it reads it at ([`super::link`]);
+    /// `attributes` has what the fetch loads for each of `inputs`.
+    pub fn new(program: &Program, inputs: &[VsInput], params: &[(u8, u8)], attributes: &[Attribute]) -> Result<Vertex> {
+        if !inputs.is_empty() {
+            if attributes.len() != inputs.len() {
+                return Err(Refusal::Form(Op::SSwappcB64, "vertex inputs with no input layout to fetch them from"));
+            }
+            super::fetch::check_call(program)?;
         }
         let mut written = [0u8; 64];
         for inst in program.blocks.iter().flat_map(|b| &b.insts) {
@@ -54,7 +61,7 @@ impl Vertex {
             }
             written[usize::from(e.target)] |= e.enable;
         }
-        let mut v = Vertex::default();
+        let mut v = Vertex { fetched: inputs.iter().copied().zip(attributes.iter().copied()).collect(), ..Vertex::default() };
         v.inputs.push(element("SV_VertexID", semantic::VERTEX_ID, component::U32, 0, 1));
         v.inputs.push(element("SV_InstanceID", semantic::INSTANCE_ID, component::U32, 1, 1));
         if written[usize::from(POS0)] != 0 {
@@ -172,6 +179,13 @@ impl Ctx<'_, '_> {
             self.set(EXEC + 1, zero);
         }
         let (vertex, instance) = (self.vertex_input(0), self.vertex_input(1));
+        let b1 = self.cbuffer_handle(crate::binding::BINDINGS, crate::binding::Bindings::DWORDS * 4);
+        let dword = crate::binding::Bindings::FIRST_VERTEX_DWORD;
+        let row = self.i32((dword / 4).into());
+        let ret = self.b.module.ty(crate::dxil::Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![self.t.i32; 4]));
+        let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], super::RO, &[b1, row]);
+        let first = self.b.extract_value(row, dword % 4);
+        let vertex = self.b.bin(BinOp::Add, vertex, first);
         let zero = self.i32(0);
         for (k, v) in [vertex, zero, zero, instance].into_iter().enumerate() {
             self.set(super::VGPR + k as Slot, v);
