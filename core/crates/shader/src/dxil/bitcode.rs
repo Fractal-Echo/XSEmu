@@ -288,6 +288,14 @@ fn function(b: &mut Bits, m: &Module, func: FuncId, body: &Body, base: u64, modu
                 ops.extend([*op as u64, 0, 6, 1]);
                 38
             }
+            Op::CmpXchg { ptr, cmp, new } => {
+                with_type(&mut ops, *ptr);
+                ops.extend([rel(*cmp), rel(*new)]);
+                // Not volatile, sequentially consistent on success, across threads, sequentially consistent on failure,
+                // strong.
+                ops.extend([0, 6, 1, 6, 0]);
+                46
+            }
             Op::Phi(incoming) => {
                 ops.push(inst.ty.0.into());
                 for &(v, from) in incoming {

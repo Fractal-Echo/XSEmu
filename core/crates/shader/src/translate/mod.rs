@@ -26,6 +26,7 @@ mod dpp;
 mod formats;
 pub mod hwreg;
 mod images;
+mod lds;
 mod memory;
 mod pixel;
 mod scalar;
@@ -203,6 +204,7 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> std:
         cx.dump = dump.to_vec();
         cx.images = images;
         cx.reads_code_address = code_address;
+        cx.lds_bytes = native.lds_bytes;
         cx.refused = refused;
         match (&native.io, &pixel) {
             (StageIo::Cs(io), _) => {
@@ -439,6 +441,9 @@ pub(crate) struct Ctx<'m, 'p> {
     pub op: Op,
     /// Whether a conversion between doubles and integers was written (one of the double extensions).
     pub double_ext: bool,
+    /// The program's LDS allocation in bytes, and its groupshared array once an instruction uses it.
+    lds_bytes: u32,
+    lds: Option<Value>,
 }
 
 impl<'m, 'p> Ctx<'m, 'p> {
@@ -486,6 +491,8 @@ impl<'m, 'p> Ctx<'m, 'p> {
             threads: 0,
             op: Op::SNop,
             double_ext: false,
+            lds_bytes: 0,
+            lds: None,
         }
     }
 
@@ -748,6 +755,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             }
             Fields::Flat(f) if inst.op.format() == Format::Global => self.per_lane(|cx| memory::global(cx, inst.op, f)),
             Fields::Mimg(m) => self.per_lane(|cx| images::lower(cx, inst.op, m)),
+            Fields::Ds(d) => self.per_lane(|cx| lds::lower(cx, inst.op, d)),
             Fields::Exp(e) if self.pixel.is_some() => self.export(e),
             Fields::Vintrp { vdst, vsrc, attr, chan } if self.pixel.is_some() => self.interp(inst.op, *vsrc, *chan, *attr, *vdst),
             _ => Err(Refusal::Op(inst.op)),

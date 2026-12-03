@@ -174,6 +174,11 @@ pub enum Op {
         ptr: Value,
         value: Value,
     },
+    CmpXchg {
+        ptr: Value,
+        cmp: Value,
+        new: Value,
+    },
     Phi(Vec<(Value, BlockId)>),
     Br(BlockId),
     CondBr {
@@ -609,6 +614,14 @@ impl Builder<'_> {
     pub fn atomic_rmw(&mut self, op: RmwOp, ptr: Value, value: Value) -> Value {
         let ty = self.type_of(value);
         self.push(Op::AtomicRmw { op, ptr, value }, ty)
+    }
+
+    /// An atomic compare-exchange: `{ the value before, whether it was cmp and so is now new }`.
+    pub fn cmpxchg(&mut self, ptr: Value, cmp: Value, new: Value) -> Value {
+        let ty = self.type_of(new);
+        let i1 = self.module.int(1);
+        let pair = self.module.ty(Type::Struct(None, vec![ty, i1]));
+        self.push(Op::CmpXchg { ptr, cmp, new }, pair)
     }
 
     pub fn extract_value(&mut self, agg: Value, index: u32) -> Value {

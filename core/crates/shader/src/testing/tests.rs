@@ -420,3 +420,22 @@ fn the_reference_takes_float_minimums_and_maximums_with_negative_zero_below_nan_
         assert_eq!(word(512 + 4 * t), pick(start(512 + 4 * t), s, false), "buffer fmin thread {t}");
     }
 }
+
+#[test]
+fn the_reference_shares_lds_across_a_groups_waves_at_barriers() {
+    for case in suite().into_iter().filter(|c| c.name.starts_with("lds-")) {
+        assert_eq!(case.layout(), Some(if case.wave == Wave::W64 { Layout::Pairs } else { Layout::Wave32 }), "{}", case.name);
+        let hash = |t: u32| t.wrapping_mul(0x9E37_79B9);
+        let sum = (0..128).fold(0u32, |s, t| s.wrapping_add(hash(t)));
+        for t in [0, 5, 64, 127] {
+            let d = dump_of(&case, 1, t);
+            let r = |n: usize| d[n - 20];
+            let other = (t + 37) % 128;
+            let written = if other % 2 == 0 { hash(other) ^ other.wrapping_mul(0x85EB_CA6B) } else { hash(other) };
+            assert_eq!(r(20), written, "{} thread {t}: another wave's dword, written under an EXEC with gaps", case.name);
+            assert_eq!((r(41), r(42), r(43)), (0, 0x1234_5678, 0), "{}: past the allocation and across its end", case.name);
+            assert_eq!(r(44), sum, "{}: every lane's add", case.name);
+            assert_eq!(r(58), 128, "{}: every lane's increment", case.name);
+        }
+    }
+}
