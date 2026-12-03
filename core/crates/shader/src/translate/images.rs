@@ -422,7 +422,7 @@ fn place_of(
             ks.dedup();
             Ok(Place::Followed { shadow, ks, at })
         }
-        Origin::Other(shape) => Err(crate::cache::interned(&format!("{untraced} ({shape})"))),
+        Origin::Other(shape) => Err(super::interned(&format!("{untraced}: {shape}"))),
     }
 }
 
@@ -533,7 +533,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
             return Err(Refusal::Form(op, "a gather at a level other than 0"));
         }
     }
-    let bound = cx.images.get(&(cx.cur, cx.index)).cloned().ok_or(Refusal::Form(op, "a T# not read from a table or a resource heap"))?;
+    let bound = cx.images.get(&(cx.cur, cx.index)).cloned().ok_or(Refusal::Form(op, "a T# the binding pass didn't place"))?;
     let position = position(cx, &bound.place, RESOURCE_STRIDE);
     let read = cx.resource_index(position);
     let comps = coords + usize::from(op.name() == "image_load_mip" || lod == Some(Lod::Level));
