@@ -382,6 +382,9 @@ pub struct Resource {
     pub runs: Vec<Run>,
     /// For a texture placed on title memory that is filled from it, its watched bytes and states.
     pub fill: Option<fill::Tracked>,
+    /// The console state each subresource's last recorded transition left it in, or the one it was
+    /// made in: what a barrier from `UNDEFINED` or no access transitions it from.
+    pub states: States,
     _charge: Option<Charge>,
     pub device: ComPtr<Device>,
 }
@@ -484,6 +487,51 @@ fn invalid(what: &str) -> windows::core::Error {
     windows::core::Error::new(windows::core::HRESULT(E_INVALIDARG), what)
 }
 
+/// The console states of a resource's subresources, in the host's subresource order.
+pub struct States(Mutex<Vec<u32>>);
+
+impl States {
+    fn new(count: u32, state: u32) -> States {
+        States(Mutex::new(vec![state; count.max(1) as usize]))
+    }
+
+    /// Records `subresource` (every one at `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES`) as in `state`.
+    pub fn set(&self, subresource: u32, state: u32) {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
+            all.fill(state);
+        } else if let Some(s) = all.get_mut(subresource as usize) {
+            *s = state;
+        }
+    }
+
+    /// Each subresource's state.
+    pub fn each(&self) -> Vec<u32> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// How many subresources the host counts in `host`: mips by slices by planes.
+fn subresource_count(device: &ComPtr<Device>, host: &ID3D12Resource) -> u32 {
+    // SAFETY: a valid resource.
+    let d = unsafe { host.GetDesc() };
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return 1;
+    }
+    let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize) };
+    let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: d.Format, PlaneCount: 0 };
+    // SAFETY: the format-info query with its own structure.
+    let planes = unsafe {
+        device.inner.gpu.device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_INFO,
+            (&raw mut info).cast(),
+            size_of::<D3D12_FEATURE_DATA_FORMAT_INFO>() as u32,
+        )
+    }
+    .map_or(1, |()| u32::from(info.PlaneCount.max(1)));
+    u32::from(d.MipLevels.max(1)) * slices * planes
+}
+
 impl Resource {
     /// `CreateCommittedResource(X)`.
     pub fn committed(
@@ -510,7 +558,7 @@ impl Resource {
             // SAFETY: a CPU-visible buffer, mapped for its lifetime.
             unsafe { host.Map(0, None, Some(&mut at))? };
             let ram = charge(Owner::TitleGraphics, Domain::Ram, desc.Width);
-            return Ok(Self::make(device, host, desc, at as u64, true, heap, heap_flags, Backing::Mapped, Some(ram)));
+            return Ok(Self::make(device, host, desc, at as u64, true, heap, heap_flags, Backing::Mapped, Some(ram), state));
         }
         let mut r: Option<ID3D12Resource> = None;
         let default = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -524,7 +572,8 @@ impl Resource {
         let range = Region::reserve(None, round64k(size.max(1)) as usize, vram_owner(&desc)).map_err(|e| invalid(&e.to_string()))?;
         let vram = charge(vram_owner(&desc), Domain::Vram, size);
         let address = range.base();
-        Ok(Self::make(device, host, desc, address, false, heap, heap_flags, Backing::Address { _range: range }, Some(vram)))
+        let r = Self::make(device, host, desc, address, false, heap, heap_flags, Backing::Address { _range: range }, Some(vram), state);
+        Ok(r)
     }
 
     /// `CreatePlacedResourceX`: a resource at a title address.
@@ -546,7 +595,7 @@ impl Resource {
             {
                 let runs = runs_on(&device, address, &views, &host_desc, host_state)?;
                 let (host, offset) = (runs[0].host.clone(), runs[0].offset);
-                let mut r = Self::make(device, host, desc, address, true, heap, D3D12_HEAP_FLAG_NONE, Backing::Runs, None);
+                let mut r = Self::make(device, host, desc, address, true, heap, D3D12_HEAP_FLAG_NONE, Backing::Runs, None, state);
                 r.offset = offset;
                 r.runs = runs;
                 return Ok(r);
@@ -562,6 +611,7 @@ impl Resource {
                 D3D12_HEAP_FLAG_NONE,
                 Backing::Title { _chunk: run._chunk, _held: run._held },
                 None,
+                state,
             );
             r.offset = run.offset;
             return Ok(r);
@@ -573,7 +623,7 @@ impl Resource {
         // SAFETY: a valid device and description.
         let size = unsafe { gpu.GetResourceAllocationInfo(0, &[host_desc]) }.SizeInBytes;
         let vram = charge(vram_owner(&desc), Domain::Vram, size);
-        let mut r = Self::make(device, host, desc, address, false, heap, D3D12_HEAP_FLAG_NONE, Backing::TitleRange, Some(vram));
+        let mut r = Self::make(device, host, desc, address, false, heap, D3D12_HEAP_FLAG_NONE, Backing::TitleRange, Some(vram), state);
         // SAFETY: a valid resource.
         let subresources = u32::from(unsafe { r.host.GetDesc() }.MipLevels) * u32::from(desc.DepthOrArraySize);
         r.fill = fill::Tracked::new(&desc, address, subresources, host_state);
@@ -591,7 +641,9 @@ impl Resource {
         heap_flags: D3D12_HEAP_FLAGS,
         backing: Backing,
         charge: Option<Charge>,
+        state: u32,
     ) -> Resource {
+        let states = States::new(subresource_count(&device, &host), state);
         Resource {
             host,
             desc,
@@ -606,6 +658,7 @@ impl Resource {
             backing,
             runs: Vec::new(),
             fill: None,
+            states,
             _charge: charge,
             device,
         }

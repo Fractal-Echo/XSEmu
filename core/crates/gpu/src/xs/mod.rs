@@ -10,6 +10,8 @@ pub mod abi;
 mod allocator;
 #[cfg(windows)]
 mod arguments;
+#[cfg(windows)]
+mod barrier;
 pub mod binder;
 pub mod bindless;
 pub mod capture;
