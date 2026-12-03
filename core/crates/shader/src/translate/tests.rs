@@ -810,9 +810,13 @@ fn samples_beside_stores_filter_the_write_view_in_valid_dxil() {
 
 /// Cube samples whose T# a store may reach through another descriptor (the store through the cube's T# as a 2D array,
 /// as the write view is), filtered through the write view where it does: point, bilinear and the two apart, with the
-/// S#'s cube wrap (and its address modes, which the wrap ignores) and without it (each mode), at level 0 and at a level.
+/// S#'s cube wrap (and its address modes, which the wrap ignores) and without it (each mode), at level 0, at a level
+/// and from the quad's derivatives (plain and biased, their level from the cube-array read view at the direction), in a
+/// compute program and in a pixel program.
 #[test]
 fn cube_samples_beside_stores_filter_the_write_view_in_valid_dxil() {
+    use crate::container::native::{RootParam, RootType};
+    let param = |root, user_data, slot| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot };
     for (filtering, filter) in [("point", 0), ("bilinear", 1 << 20 | 1 << 22), ("point-bilinear", 1 << 22)] {
         let mut a = crate::testing::Asm::new();
         image_descriptors(&mut a);
@@ -824,14 +828,54 @@ fn cube_samples_beside_stores_filter_the_write_view_in_valid_dxil() {
         }
         a.image("image_store", 4, 0, 8, 0, 0x1, 5);
         for mode in 0..8u8 {
-            let name = if mode < 4 { "image_sample_lz" } else { "image_sample_l" };
+            let name = ["image_sample_lz", "image_sample_l", "image_sample", "image_sample_b"][usize::from(mode % 4)];
             a.image(name, 8 + 4 * mode, 0, 16, 48 + 4 * mode, 0xF, 3);
         }
+        let code = a.finish();
         let name = format!("cube-samples-beside-stores-{filtering}");
-        let t = translate(&with_images(a.finish())).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let t = translate(&with_images(code.clone())).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!((t.samplers.len(), t.samples), (8, 8), "{name}");
         assert!(t.uav_loads, "{name}");
         check(&name, &t);
+        for wave in [Wave::W32, Wave::W64] {
+            let mut p = ps(code.clone(), wave, 1);
+            p.layout = vec![param(RootType::Table, 4, 1), param(RootType::ResourceHeap, 6, 2)];
+            let name = format!("cube-samples-beside-stores-{filtering}-pixel-{wave:?}");
+            let t = translate(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
+            check(&name, &t);
+        }
+    }
+}
+
+/// Samples with implicit derivatives (plain and biased, of 1D, 2D and 2D array images) beside a store in a pixel
+/// program and in a compute program (its quads shader model 6.6's), through T#s the translation tells apart from the
+/// store's only as it runs: the level they pick from the read view decides between filtering the write view at level 0
+/// and sampling the read view.
+#[test]
+fn implicit_samples_beside_stores_pick_their_view_by_level_in_valid_dxil() {
+    use crate::container::native::{RootParam, RootType};
+    let param = |root, user_data, slot| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot };
+    for wave in [Wave::W32, Wave::W64] {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        for (k, x) in [2 | 2 << 3, 0xFFF << 12, 1 << 20 | 1 << 22, 0].into_iter().enumerate() {
+            a.sop1("s_mov_b32", Operand::Sgpr(48 + k as u8), Operand::Literal(x));
+        }
+        a.image("image_store", 4, 0, 8, 0, 0x1, 1);
+        for (k, dim) in [0u8, 1, 5].into_iter().enumerate() {
+            a.image("image_sample", 8 + 8 * k as u8, 0, 16, 48, 0xF, dim);
+            a.image("image_sample_b", 12 + 8 * k as u8, 0, 16, 48, 0xF, dim);
+        }
+        let mut p = ps(a.finish(), wave, 1);
+        p.layout = vec![param(RootType::Table, 4, 1), param(RootType::ResourceHeap, 6, 2)];
+        let t = translate(&p).unwrap_or_else(|e| panic!("{wave:?}: {e}"));
+        assert_eq!((t.samplers.len(), t.samples), (1, 6), "{wave:?}");
+        assert!(t.uav_loads, "{wave:?}");
+        check(&format!("implicit-samples-beside-stores-{wave:?}"), &t);
+        let mut c = with_images(p.code.clone());
+        c.wave = wave;
+        let t = translate(&c).unwrap_or_else(|e| panic!("compute {wave:?}: {e}"));
+        check(&format!("implicit-samples-beside-stores-compute-{wave:?}"), &t);
     }
 }
 
@@ -962,7 +1006,7 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     for name in ["image_sample_d", "image_sample_c_lz", "image_sample_c_l", "image_sample_lz_o"] {
         assert_eq!(
             sample_beside(name, [0, 0xFFF << 12, 0, 0]),
-            format!("{name} with a sample other than a plain one at level 0 or at a level {beside}")
+            format!("{name} with a sample other than a plain one at level 0, at a level or from the quad's derivatives {beside}")
         );
     }
     let cube_beside = |name: &str| {
@@ -974,11 +1018,14 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
             a.image(name, 8, 0, 16, 48, 0xF, 3);
         })
     };
-    for name in ["image_sample_lz", "image_sample_l"] {
+    for name in ["image_sample_lz", "image_sample_l", "image_sample", "image_sample_b"] {
         assert_eq!(cube_beside(name), "translated", "a cube {name} beside a store");
     }
-    for name in ["image_sample", "image_sample_d", "image_sample_c_lz"] {
-        assert_eq!(cube_beside(name), format!("{name} with a sample other than a plain one at level 0 or at a level {beside}"));
+    for name in ["image_sample_d", "image_sample_c_lz"] {
+        assert_eq!(
+            cube_beside(name),
+            format!("{name} with a sample other than a plain one at level 0, at a level or from the quad's derivatives {beside}")
+        );
     }
     assert_eq!(
         refusal(&|a| {

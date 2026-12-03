@@ -807,5 +807,6 @@ fn the_reference_wraps_a_cube_footprint_onto_the_faces_beside_its_edges_and_corn
         let got = dump_of(&case, 0, 56);
         assert_eq!(got[0], (corner[0] + corner[1] + corner[2] + corner[3]).to_bits(), "{}: +y's corner by -x and +z", case.name);
         assert_eq!(got[1], r32(8, 0, 3).to_bits(), "{}: point clamped to the face", case.name);
+        assert_eq!(got[27..29], [got[0], got[0]], "{}: from the quad's derivatives, on the one level", case.name);
     }
 }

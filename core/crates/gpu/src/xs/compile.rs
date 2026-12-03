@@ -1,7 +1,9 @@
 //! Host pipelines compiled off the title's threads (docs/core/ARCHITECTURE.md section 7), under `gpu.async_pipelines`:
 //! a creation call hands the title its pipeline at once while its driver compile runs on the `gpu.compile` pool, and
-//! the first draw or dispatch that binds it waits for it, its wait timed. With the setting off, each compile runs in
-//! its creation call. Plain Rust.
+//! the first draw or dispatch that binds it waits for it, its wait timed. Under `gpu.skip_compiling` (on by default)
+//! nothing waits: a draw or dispatch whose pipeline is still compiling is skipped and counted, so a slow driver compile
+//! never holds the title's submitting thread. With `gpu.async_pipelines` off, each compile runs in its creation call.
+//! Plain Rust.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +15,20 @@ use xsemu_telemetry::thread::{Role, spawn};
 use super::pipeline_stats::STATS;
 
 static ASYNC: AtomicBool = AtomicBool::new(false);
+static SKIP: AtomicBool = AtomicBool::new(true);
+
+/// What a draw or dispatch whose pipeline is still compiling fails with, under [`skips`]: it is skipped, and
+/// counted rather than logged as a failure.
+pub const COMPILING: super::com::Hresult = 0x8000_000a_u32 as i32;
+
+/// Skips draws and dispatches whose pipeline is still compiling from now on, or waits for the compile.
+pub fn set_skip(on: bool) {
+    SKIP.store(on, Ordering::Relaxed);
+}
+
+pub fn skips() -> bool {
+    SKIP.load(Ordering::Relaxed)
+}
 
 /// Compiles on the pool from now on, or in each creation call.
 pub fn set_async(on: bool) {
@@ -32,11 +48,24 @@ pub struct Pending<T>(Arc<Slot<T>>);
 struct Slot<T> {
     value: OnceLock<T>,
     then: Mutex<Vec<Then<T>>>,
+    /// Whether a [`Pending::try_get`] that found it unmade already moved its job to the front of the pool's queue.
+    promoted: AtomicBool,
+}
+
+impl<T> Slot<T> {
+    fn new(value: OnceLock<T>) -> Self {
+        Slot { value, then: Mutex::new(Vec::new()), promoted: AtomicBool::new(false) }
+    }
+
+    /// The job's name in the pool's queue.
+    fn id(self: &Arc<Self>) -> usize {
+        Arc::as_ptr(self) as usize
+    }
 }
 
 impl<T: Send + Sync + 'static> Pending<T> {
     pub fn ready(value: T) -> Self {
-        Pending(Arc::new(Slot { value: OnceLock::from(value), then: Mutex::new(Vec::new()) }))
+        Pending(Arc::new(Slot::new(OnceLock::from(value))))
     }
 
     /// `make`'s value, made on the pool, or now when compiles don't run there or the pool can't start.
@@ -44,11 +73,11 @@ impl<T: Send + Sync + 'static> Pending<T> {
         Self::make_with(is_async(), make)
     }
 
-    fn make_with(on_pool: bool, make: impl FnOnce() -> T + Send + 'static) -> Self {
+    pub(super) fn make_with(on_pool: bool, make: impl FnOnce() -> T + Send + 'static) -> Self {
         if !on_pool {
             return Pending::ready(make());
         }
-        let slot = Arc::new(Slot { value: OnceLock::new(), then: Mutex::new(Vec::new()) });
+        let slot = Arc::new(Slot::new(OnceLock::new()));
         let job: Job = {
             let slot = slot.clone();
             Box::new(move || {
@@ -60,7 +89,7 @@ impl<T: Send + Sync + 'static> Pending<T> {
             })
         };
         match pool() {
-            Some(pool) => pool.submit(job),
+            Some(pool) => pool.submit(slot.id(), job),
             None => job(),
         }
         Pending(slot)
@@ -75,6 +104,19 @@ impl<T: Send + Sync + 'static> Pending<T> {
         let v = self.0.value.wait();
         STATS.waits.add(started.elapsed());
         v
+    }
+
+    /// The value once it's made, without waiting. The first time it isn't, its job goes to the front of the pool's
+    /// queue: something needs it now.
+    pub fn try_get(&self) -> Option<&T> {
+        let value = self.0.value.get();
+        if value.is_none()
+            && !self.0.promoted.swap(true, Ordering::Relaxed)
+            && let Some(pool) = pool()
+        {
+            pool.promote(self.0.id());
+        }
+        value
     }
 
     /// Runs `f` on the value once it's made: now if it is.
@@ -92,15 +134,26 @@ impl<T: Send + Sync + 'static> Pending<T> {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// The jobs waiting for a compile thread, each with its slot's id, first come first served unless promoted.
 struct Pool {
-    jobs: Mutex<VecDeque<Job>>,
+    jobs: Mutex<VecDeque<(usize, Job)>>,
     ready: Condvar,
 }
 
 impl Pool {
-    fn submit(&self, job: Job) {
-        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
+    fn submit(&self, id: usize, job: Job) {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back((id, job));
         self.ready.notify_one();
+    }
+
+    /// Moves the job of slot `id` to the front, if it is still waiting.
+    fn promote(&self, id: usize) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = jobs.iter().position(|(j, _)| *j == id)
+            && let Some(job) = jobs.remove(i)
+        {
+            jobs.push_front(job);
+        }
     }
 
     fn run(&self) {
@@ -109,7 +162,7 @@ impl Pool {
                 let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     match jobs.pop_front() {
-                        Some(job) => break job,
+                        Some((_, job)) => break job,
                         None => jobs = self.ready.wait(jobs).unwrap_or_else(|e| e.into_inner()),
                     }
                 }
@@ -168,5 +221,38 @@ mod tests {
         made.then(move |&v| s.store(v + 1, Ordering::SeqCst));
         assert_eq!(seen.load(Ordering::SeqCst), 43, "run at once once made");
         assert_eq!(*Pending::ready(7).get(), 7);
+    }
+
+    #[test]
+    fn a_promoted_job_runs_next() {
+        let pool = Pool { jobs: Mutex::new(VecDeque::new()), ready: Condvar::new() };
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        for id in 1..=3 {
+            let ran = ran.clone();
+            pool.submit(id, Box::new(move || ran.lock().unwrap().push(id)));
+        }
+        pool.promote(3);
+        pool.promote(9);
+        while let Some((_, job)) = pool.jobs.lock().unwrap().pop_front() {
+            job();
+        }
+        assert_eq!(*ran.lock().unwrap(), [3, 1, 2]);
+    }
+
+    #[test]
+    fn try_get_never_waits() {
+        let (go, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let made = Pending::make_with(true, move || {
+            gate.lock().unwrap().recv().unwrap();
+            5
+        });
+        assert_eq!(made.try_get(), None, "still being made");
+        assert!(made.0.promoted.load(Ordering::Relaxed), "moved to the front once");
+        go.send(()).unwrap();
+        while made.try_get().is_none() {
+            std::thread::yield_now();
+        }
+        assert_eq!(made.try_get(), Some(&5));
     }
 }
