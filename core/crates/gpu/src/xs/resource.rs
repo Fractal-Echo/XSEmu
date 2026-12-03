@@ -14,7 +14,7 @@
 //!   address range with no memory behind it, so its GPU address is its own; a placed one keeps the
 //!   title's address, and the title's pages under it are never touched.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
@@ -136,7 +136,7 @@ unsafe impl Send for Chunk {}
 unsafe impl Sync for Chunk {}
 
 /// What a chunk is opened from.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Source {
     /// xmem's id for a pagefile section.
     Section(u64),
@@ -144,9 +144,9 @@ enum Source {
     Allocation(u64),
 }
 
-/// Open chunks, shared by the resources placed in them.
+/// Open chunks, shared by the resources placed in them, in order: sections by id, then allocations by base.
 #[derive(Default)]
-pub struct Chunks(Mutex<HashMap<Source, Weak<Chunk>>>);
+pub struct Chunks(Mutex<BTreeMap<Source, Weak<Chunk>>>);
 
 impl Chunk {
     /// The buffer over the whole heap, where the host could make one.
@@ -169,6 +169,7 @@ impl Chunks {
         let _scope = owner_scope(Owner::TitleGraphics);
         let (source, handle, into) = match xsemu_memory::sections::backing(address, len) {
             Some((s, offset)) => (Source::Section(s.id), s.handle, offset),
+            None if let Some(base) = self.allocation_holding(address) => (Source::Allocation(base), 0, address - base),
             None => {
                 let mut info = MEMORY_BASIC_INFORMATION::default();
                 // SAFETY: a query of our own address space.
@@ -201,6 +202,15 @@ impl Chunks {
             ));
         }
         Ok((chunk, into))
+    }
+
+    /// The base of the open allocation chunk holding `address`: `VirtualQuery` would walk the page
+    /// table of the whole region it's in to size it, milliseconds in the title's large allocations.
+    pub(super) fn allocation_holding(&self, address: u64) -> Option<u64> {
+        let open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (&source, chunk) = open.range(Source::Allocation(0)..=Source::Allocation(address)).next_back()?;
+        let Source::Allocation(base) = source else { return None };
+        chunk.upgrade().filter(|c| address < base + c.size).map(|_| base)
     }
 
     fn open_new(device: &ID3D12Device, bindless: &Arc<Bindless>, source: Source, handle: isize) -> windows::core::Result<Chunk> {
