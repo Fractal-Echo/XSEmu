@@ -53,6 +53,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "gpu.shader_cache",
+        group: "GPU",
+        label: "Translation cache",
+        help: "Keep each program's translation in xsemu-shader-cache in the run's sandbox, so the next launch reads it back instead of translating it again.",
+        kind: Kind::Bool { default: true },
+        apply: Apply::Restart,
+    },
+    Def {
         id: "gpu.dred",
         group: "GPU",
         label: "Device removal details",
