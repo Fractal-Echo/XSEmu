@@ -57,10 +57,10 @@
 
 use std::collections::HashMap;
 
-use super::descriptors::{Bank, Follows, Origin, constant, follow, trace};
+use super::descriptors::{Address, Bank, Follows, Origin, constant, follow, trace};
 use super::formats::{SINT, UINT, UNORM, element};
 use super::{Ctx, NU, PlaceSampler, RN, RO, Refusal, Result, Slot, Type, Value};
-use crate::binding::{MAX_TABLES, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE};
+use crate::binding::{ConstantTable, MAX_TABLES, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE};
 use crate::container::HwStage;
 use crate::container::NativeProgram;
 use crate::container::native::RootType;
@@ -271,10 +271,15 @@ pub(super) fn reads_sampler(op: Op) -> bool {
 /// ([`Filter`]), so it must be `image_sample_lz`, `image_sample_l`, `image_sample` or `image_sample_b` (whose level is
 /// the one its derivatives pick from the read view), or `image_sample_c_lz`, `image_sample_c_l` or `image_sample_c`;
 /// others are refused by name. Its S# is constant (a static sampler, which `statics` places on the host) or read from a
-/// table or a sampler heap, by one load or followed.
-pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut PlaceSampler<'_>) -> Result<(Bounds, Follows)> {
+/// table or a sampler heap, by one load or followed. A T# or S# may be read from a table whose address the program
+/// takes from root constants: those are returned too, each once ([`ConstantTable`]).
+pub(super) fn bind(
+    sources: &Sources,
+    native: &NativeProgram,
+    statics: &mut PlaceSampler<'_>,
+) -> Result<(Bounds, Follows, Vec<ConstantTable>)> {
     let mut found = Vec::new();
-    let mut follows = Follows::default();
+    let mut traced = Traced::default();
     for (b, block) in sources.program.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             let Fields::Mimg(m) = &inst.fields else { continue };
@@ -289,10 +294,10 @@ pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut Plac
                 let why = if words.iter().all(|&w| w == 0) { NULL_T } else { CONSTANT_T };
                 return Err(Refusal::Form(inst.op, why));
             }
-            let place = place_of(native, origin, m.srsrc, Bank::Resource, &mut follows).map_err(|why| Refusal::Form(inst.op, why))?;
+            let place = place_of(native, origin, m.srsrc, Bank::Resource, &mut traced).map_err(|why| Refusal::Form(inst.op, why))?;
             let view = if writes(inst.op) { View::Write } else { View::Read };
             let sampler = match reads_sampler(inst.op) {
-                true => Some(sampler_of(sources, native, (b, i), inst.op, m.ssamp, statics, &mut follows)?),
+                true => Some(sampler_of(sources, native, (b, i), inst.op, m.ssamp, statics, &mut traced)?),
                 false => None,
             };
             found.push(((b, i), inst.op, Bound { place, view, sampler, gather: is_gather(inst.op) }));
@@ -346,12 +351,16 @@ pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut Plac
             _ => {}
         }
     }
-    Ok((found.into_iter().map(|(at, _, b)| (at, b)).collect(), follows))
+    Ok((found.into_iter().map(|(at, _, b)| (at, b)).collect(), traced.follows, traced.tables))
 }
 
 /// Why a sample beside a store that [`Filter`] doesn't filter is refused.
 const BESIDE_REFUSED: &str = "a sample with derivatives the program gives, a compared one with a bias or one with texel offsets from an image a \
      store may reach through another descriptor";
+
+/// Why a descriptor read through a second table address in one root constants parameter is refused: the binder
+/// resolves one table per root slot.
+const TWO_CONSTANT_TABLES: &str = "descriptors read through two table addresses in one root constants parameter";
 
 /// Why a T# of constant zeros is refused: a null descriptor, which the hardware reads as 0 and writes nowhere through.
 const NULL_T: &str = "a T# of constant zeros (a null descriptor)";
@@ -379,21 +388,30 @@ fn refusals(bank: Bank) -> [&'static str; 4] {
     }
 }
 
-/// Where a descriptor of `bank` whose first dword is SGPR `first` is, from its origin; what following it takes added to
-/// `follows`.
+/// What placing a program's descriptors gathers: what following them takes, and the tables whose address they are read
+/// through from root constants, each once.
+#[derive(Default)]
+struct Traced {
+    follows: Follows,
+    tables: Vec<ConstantTable>,
+}
+
+/// Where a descriptor of `bank` whose first dword is SGPR `first` is, from its origin, with what it takes added to
+/// `traced`. One root constants parameter holds one table address for the binder, so a second is refused by name.
 fn place_of(
     native: &NativeProgram,
     origin: Origin,
     first: u8,
     bank: Bank,
-    follows: &mut Follows,
+    traced: &mut Traced,
 ) -> std::result::Result<Place, &'static str> {
+    let Traced { follows, tables } = traced;
     let [untraced, other_heap, past, between] = refusals(bank);
     let (heap, stride) = match bank {
         Bank::Resource => (RootType::SamplerHeap, RESOURCE_STRIDE),
         Bank::Sampler => (RootType::ResourceHeap, SAMPLER_STRIDE),
     };
-    let slot = |param: usize, root: RootType, offset: i64, at_sgpr: bool| {
+    let mut slot = |param: usize, root: RootType, offset: i64, at_sgpr: bool, address: Option<Address>| {
         if root == heap {
             return Err(other_heap);
         }
@@ -404,16 +422,26 @@ fn place_of(
         if !at_sgpr && (offset < 0 || offset % i64::from(stride) != 0) {
             return Err(between);
         }
+        if let Some(a) = address {
+            let table = ConstantTable { slot: k, dword: a.dword, high: a.high };
+            match tables.iter().find(|t| t.slot == k) {
+                Some(t) if *t != table => return Err(TWO_CONSTANT_TABLES),
+                Some(_) => {}
+                None => tables.push(table),
+            }
+        }
         Ok(k)
     };
     match origin {
-        Origin::Indexed { param, root, load, offset, soffset, .. } => {
-            let k = slot(param, root, offset, soffset.is_some())?;
+        Origin::Indexed { param, root, load, offset, soffset, address, .. } => {
+            let k = slot(param, root, offset, soffset.is_some(), address)?;
             Ok(Place::At { k, offset, load: soffset.map(|_| (load.0 as usize, load.1)) })
         }
         Origin::Followed { loads, moves } => {
-            let ks =
-                loads.iter().map(|l| slot(l.param, l.root, l.offset, l.soffset.is_some())).collect::<std::result::Result<Vec<_>, _>>()?;
+            let ks = loads
+                .iter()
+                .map(|l| slot(l.param, l.root, l.offset, l.soffset.is_some(), l.address))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
             let shadow = follow(follows, &loads, &moves, first, bank, |l| u32::from(native.layout[l.param].slot));
             let at = ks.iter().zip(&loads).map(|(&k, l)| l.soffset.is_none().then_some((k, l.offset))).collect();
             let mut ks = ks;
@@ -433,7 +461,7 @@ fn sampler_of(
     op: Op,
     ssamp: u8,
     statics: &mut PlaceSampler<'_>,
-    follows: &mut Follows,
+    traced: &mut Traced,
 ) -> Result<SamplerAt> {
     if let Some(words) = constant(sources, at.0 as u32, at.1, ssamp, 4) {
         let words: [u32; 4] = std::array::from_fn(|k| words[k]);
@@ -443,7 +471,7 @@ fn sampler_of(
         return statics(&words).map(|i| SamplerAt::Static(i, words)).ok_or(Refusal::Form(op, UNPLACED));
     }
     let origin = trace(sources, native, at.0 as u32, at.1, ssamp, 4);
-    place_of(native, origin, ssamp, Bank::Sampler, follows).map(SamplerAt::Heap).map_err(|why| Refusal::Form(op, why))
+    place_of(native, origin, ssamp, Bank::Sampler, traced).map(SamplerAt::Heap).map_err(|why| Refusal::Form(op, why))
 }
 
 /// An image instruction, for the console lane being written.
