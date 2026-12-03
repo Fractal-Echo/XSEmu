@@ -149,23 +149,23 @@ impl HostViews {
 
     /// A host null render target view of the description `desc` (the PC's layout), or of a 2D RGBA8 target when the
     /// title gave none: an unused output slot that discards what's written to it.
-    pub fn null_rtv(&self, device: &ID3D12Device, desc: Option<[u8; 24]>) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    pub fn null_rtv(&self, device: &ID3D12Device, desc: Option<[u8; 24]>) -> windows::core::Result<D3D12_CPU_DESCRIPTOR_HANDLE> {
         let _scope = owner_scope(Owner::TitleGraphics);
         let mut key = [0u8; 24];
         key[..8].copy_from_slice(&[28u32.to_le_bytes(), 4u32.to_le_bytes()].concat());
         let key = desc.unwrap_or(key);
         let mut nulls = self.null_rtvs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, h)) = nulls.iter().find(|(k, _)| *k == key) {
-            return Some(*h);
+            return Ok(*h);
         }
-        let v = self.alloc(device, RTV).ok()?;
+        let v = self.alloc(device, RTV)?;
         // SAFETY: a valid descriptor slot; the description is the view's own bytes, in the PC layout.
         unsafe {
             let d = std::ptr::read_unaligned(key.as_ptr().cast::<D3D12_RENDER_TARGET_VIEW_DESC>());
             device.CreateRenderTargetView(None, Some(&d), v.handle);
         }
         nulls.push((key, v.handle));
-        Some(v.handle)
+        Ok(v.handle)
     }
 
     pub fn free(&self, v: HostView) {
