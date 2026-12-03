@@ -369,7 +369,7 @@ unsafe fn create_graphics_from(
     for &(stage, _, native) in &natives {
         let params = (stage == Stage::Vertex).then_some(&params[..]);
         let program = pipeline_stats::time(&STATS.translations, || {
-            let translated = translate::translate_on_host(native, params, &mut |w| device.inner.bindless.static_sampler(w));
+            let translated = xsemu_shader::cache::translate(native, params, &mut |w| device.inner.bindless.static_sampler(w));
             compute::finish(native, translated)
         });
         programs.push((stage, program.map_err(named(stage))?));

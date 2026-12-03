@@ -88,9 +88,26 @@ fn pipelines() -> Section {
         Row::new("creation calls", s.calls.describe()),
         Row::new("translations", s.translations.describe()),
         Row::new("driver compiles", s.compiles.describe()),
+        translation_cache(),
         flagged("refused", count(refused, "pipeline"), refused > 0),
     ];
     section("Pipelines", summary, rows)
+}
+
+fn translation_cache() -> Row {
+    let c = &xsemu_shader::cache::STATS;
+    if !xsemu_shader::cache::enabled() {
+        return Row::new("translation cache", "off (gpu.shader_cache)");
+    }
+    let unwritten = get(&c.unwritten);
+    let text = format!(
+        "{} read back, {} new, {} stale, {} kept, {unwritten} not written",
+        get(&c.hits),
+        get(&c.misses),
+        get(&c.stale),
+        get(&c.kept)
+    );
+    flagged("translation cache", text, unwritten > 0)
 }
 
 fn storage() -> Section {
