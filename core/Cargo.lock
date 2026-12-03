@@ -916,6 +916,7 @@ dependencies = [
  "opus-pure",
  "windows",
  "xsemu-memory",
+ "xsemu-settings",
  "xsemu-telemetry",
 ]
 

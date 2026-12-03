@@ -36,6 +36,7 @@ pub fn all_settings() -> Vec<Def> {
     let mut defs = Vec::new();
     #[cfg(windows)]
     defs.extend_from_slice(xsemu_gpu::SETTINGS);
+    defs.extend_from_slice(xsemu_audio::output::SETTINGS);
     defs.extend_from_slice(xsemu_harness::SETTINGS);
     defs.extend_from_slice(xsemu_input::SETTINGS);
     defs.extend_from_slice(xsemu_kernel::SETTINGS);
