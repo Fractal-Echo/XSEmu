@@ -96,7 +96,11 @@ pub fn set_modes(series_s: Mode, series_x: Mode) {
 /// The current profile's title memory, in the mode the title asks of it.
 pub fn budget() -> Budget {
     let profile = current();
-    let mode = if ADVANCED[profile as usize].load(Ordering::Relaxed) { Mode::Advanced } else { Mode::Standard };
+    let slot = match profile {
+        Profile::SeriesS => 0,
+        Profile::SeriesX => 1,
+    };
+    let mode = if ADVANCED[slot].load(Ordering::Relaxed) { Mode::Advanced } else { Mode::Standard };
     profile.budget(mode)
 }
 
@@ -112,6 +116,12 @@ mod tests {
             [Profile::SeriesS, Profile::SeriesX]
         );
         assert_eq!(budget(), Budget { total: 7_998 * MIB, gpu_optimal: 7_904 * MIB }, "Standard unless the title asks");
+        set_modes(Mode::Standard, Mode::Advanced);
+        assert_eq!(budget().total, 7_998 * MIB, "the Series S's own mode");
+        set(Profile::SeriesX);
+        assert_eq!(budget(), Budget { total: 13_312 * MIB, gpu_optimal: 10_208 * MIB });
+        set(Profile::SeriesS);
+        set_modes(Mode::Standard, Mode::Standard);
         let b = |p: Profile, m| (p.budget(m).total / MIB, p.budget(m).gpu_optimal / MIB);
         assert_eq!(b(Profile::SeriesS, Mode::Advanced), (8_572, 8_032));
         assert_eq!(b(Profile::SeriesX, Mode::Standard), (10_208, 10_208));

@@ -219,6 +219,7 @@ mod tests {
   </ExecutableList>
   <ShellVisuals DefaultDisplayName="Title &amp; Sequel &#x2122;" PublisherDisplayName="Studio"/>
   <VirtualMachine>
+    <!-- <XboxLockhartTitleMemory>Advanced</XboxLockhartTitleMemory> -->
     <XboxAnacondaTitleMemory> advanced </XboxAnacondaTitleMemory>
   </VirtualMachine>
 </Game>"#;
