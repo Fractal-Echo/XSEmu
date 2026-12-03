@@ -20,6 +20,7 @@ xsemu-audio.workspace = true
 xsemu-gpu.workspace = true
 xsemu-kernel.workspace = true
 xsemu-loader.workspace = true
+xsemu-memory.workspace = true
 xsemu-overlay.workspace = true
 xsemu-settings.workspace = true
 xsemu-shader.workspace = true

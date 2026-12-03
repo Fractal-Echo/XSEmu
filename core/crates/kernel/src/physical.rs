@@ -27,6 +27,7 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::PCWSTR;
 use xsemu_memory::sections::{self, Section};
+use xsemu_memory::watch;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 pub const PAGE: u64 = 0x1_0000;
@@ -205,6 +206,7 @@ impl Physical {
     fn unmap(&mut self, at: u64) -> Result<(), u32> {
         let Some(view) = self.views.remove(&at) else { return Ok(()) };
         sections::remove(at, view.pages * PAGE);
+        watch::replaced(at, view.pages * PAGE);
         // SAFETY: a view this module mapped over a placeholder at `at`.
         let unmapped = unsafe {
             UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
@@ -262,6 +264,7 @@ impl Physical {
         pool.mapped += 1;
         let section = Section { id: pool.id, handle: pool.section as isize, size: pool.pages * PAGE };
         sections::insert(at, len, section, n * PAGE);
+        watch::replaced(at, len);
         Ok(())
     }
 

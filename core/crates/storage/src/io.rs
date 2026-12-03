@@ -209,6 +209,7 @@ fn begin(engine: &Engine, job: Job) -> Result<(), i32> {
         return fail(job, S_OK);
     }
     let plan = job.plan;
+    xsemu_memory::watch::writing(plan.destination, u64::from(plan.destination_size));
     if !writable(plan.destination, plan.destination_size as usize) {
         stats::COUNTERS.unwritable.fetch_add(1, Ordering::Relaxed);
         return fail(job, error::ACCESS_VIOLATION);
