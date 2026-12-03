@@ -765,6 +765,7 @@ pub fn suite() -> Vec<Case> {
     out.extend(cube_cases());
     out.extend(perm_cases());
     out.extend(relative_cases());
+    out.extend(resinfo_cases());
     out.extend(permlane_cases());
     out.extend(exports());
     out.extend(compressed_exports());
@@ -1756,6 +1757,68 @@ fn relative_cases() -> Vec<Case> {
             Case {
                 pixel: None,
                 name: format!("relative-{}", wave.lanes()),
+                code: a.finish(),
+                wave,
+                threads: 64,
+                groups: 1,
+                user_data: Vec::new(),
+                floats: vec![false; dump.len()],
+                dump,
+                memory: Vec::new(),
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// The T#s of the `image_get_resinfo` cases, with the MIMG dimension each is queried as: width, height, DEPTH (a 3D
+/// image's depth or an array's last layer), BASE_ARRAY, BASE_LEVEL, LAST_LEVEL and TYPE. A 2D image from its second
+/// level, a 3D image, a 2D array from its third layer, a 1D array, a cube, a null T# and a multisampled image.
+pub const RESINFO_IMAGES: [(u8, [u32; 7]); 7] = [
+    (1, [13, 7, 0, 0, 1, 3, 9]),
+    (2, [9, 5, 3, 0, 0, 2, 10]),
+    (5, [4, 4, 6, 2, 0, 0, 13]),
+    (4, [16, 1, 3, 0, 0, 0, 12]),
+    (3, [8, 8, 11, 0, 0, 0, 11]),
+    (1, [0, 0, 0, 0, 0, 0, 0]),
+    (6, [6, 6, 0, 0, 0, 2, 14]),
+];
+
+/// `image_get_resinfo` of each of [`RESINFO_IMAGES`] (T#s built in SGPRs, word 1 zero for the null one) at the level
+/// `t & 7` in thread `t`, every channel, then the first one's width and depth alone.
+fn resinfo_cases() -> Vec<Case> {
+    use Operand::*;
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let mut a = Asm::new();
+            a.v("v_and_b32", 1, &[Int(7), Vgpr(0)]);
+            let mut n = 10u8;
+            for (k, (dim, [w, h, depth, base_array, base_level, last_level, kind])) in RESINFO_IMAGES.into_iter().enumerate() {
+                let (w, h) = (w.saturating_sub(1), h.saturating_sub(1));
+                let t = [
+                    0x1000,
+                    if kind == 0 { 0 } else { 56 << 20 | (w & 3) << 30 },
+                    w >> 2 | h << 14,
+                    4 | 5 << 3 | 6 << 6 | 7 << 9 | base_level << 12 | last_level << 16 | kind << 28,
+                    depth | base_array << 16,
+                    0,
+                    0,
+                    0,
+                ];
+                for (j, x) in t.into_iter().enumerate() {
+                    a.sop1("s_mov_b32", Sgpr(8 + j as u8), Literal(x));
+                }
+                a.image("image_get_resinfo", n, 1, 8, 0, 0xF, dim);
+                n += 4;
+                if k == 0 {
+                    a.image("image_get_resinfo", 50, 1, 8, 0, 0x5, dim);
+                }
+            }
+            let dump: Vec<Operand> = (10..n).chain(50..52).map(Vgpr).collect();
+            Case {
+                pixel: None,
+                name: format!("resinfo-{}", wave.lanes()),
                 code: a.finish(),
                 wave,
                 threads: 64,

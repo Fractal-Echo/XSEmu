@@ -1079,11 +1079,18 @@ impl State {
         let sampling =
             matches!(name, "image_sample_lz" | "image_sample_l" | "image_sample" | "image_sample_b" | "image_sample_d") || gather.is_some();
         let atomic = name.strip_prefix("image_atomic_");
-        if !(sampling || atomic.is_some() || matches!(name, "image_load" | "image_load_mip" | "image_store")) || m.nsa || m.tfe || m.lwe {
+        if !(sampling || atomic.is_some() || matches!(name, "image_load" | "image_load_mip" | "image_store" | "image_get_resinfo"))
+            || m.nsa
+            || m.tfe
+            || m.lwe
+        {
             return err(format!("{name} in this form isn't in the reference"));
         }
         let r = usize::from(m.srsrc);
         let t: Vec<u32> = (0..8).map(|k| self.s.get(r + k).copied().ok_or("a T# past the SGPRs")).collect::<Result<_, _>>()?;
+        if name == "image_get_resinfo" {
+            return self.resinfo(m, &t);
+        }
         let dst_sel: [u32; 4] = std::array::from_fn(|c| t[3] >> (3 * c) & 7);
         if dst_sel.iter().any(|&s| matches!(s, 2 | 3)) || t[3] >> 12 & 0xFF != 0 || t[3] >> 20 & 0x1F != 0 {
             return err("an image with a DST_SEL, mips or a swizzle mode the reference doesn't take");
@@ -1384,6 +1391,41 @@ impl State {
                 s => channels[s as usize - 4],
             });
             self.image_result(l, m, channels, !number.ends_with("int"));
+        }
+        Ok(())
+    }
+
+    /// `image_get_resinfo` of the T# `t` at the level in each lane's first address VGPR past BASE_LEVEL, from the T#'s
+    /// fields: the width, the height (a 1D array's layers) and the depth (an array's or cube's layers), the sizes halved
+    /// per level down to 1 but a multisampled image's, then the levels; all 0 for a null T#.
+    fn resinfo(&mut self, m: &Mimg, t: &[u32]) -> Result<(), String> {
+        if m.d16 || m.a16 || m.nsa {
+            return err("image_get_resinfo in this form isn't in the reference");
+        }
+        let width = (t[1] >> 30 | (t[2] & 0xFFF) << 2) + 1;
+        let height = (t[2] >> 14 & 0x3FFF) + 1;
+        let (last_array, base_array) = ((t[4] & 0x1FFF) + 1, t[4] >> 16 & 0x1FFF);
+        let (base_level, last_level) = (t[3] >> 12 & 0xF, t[3] >> 16 & 0xF);
+        let layers = last_array.wrapping_sub(base_array);
+        let exec = self.exec();
+        for l in (0..self.lanes).filter(|l| exec >> l & 1 != 0) {
+            let level = u64::from(base_level) + u64::from(self.v[l][usize::from(m.vaddr[0])]);
+            let minified = |x: u32| if matches!(m.dim, 6 | 7) { x } else { (u64::from(x) >> level.min(63)).max(1) as u32 };
+            let z = match m.dim {
+                2 => minified(last_array),
+                3 | 4 | 5 | 7 => layers,
+                _ => 1,
+            };
+            let all = [
+                minified(width),
+                if m.dim == 4 { layers } else { minified(height) },
+                z,
+                last_level.wrapping_sub(base_level).wrapping_add(1),
+            ];
+            let picked: Vec<u32> = (0..4).filter(|c| m.dmask >> c & 1 != 0).map(|c| if t[1] == 0 { 0 } else { all[c] }).collect();
+            for (k, v) in picked.into_iter().enumerate() {
+                self.vload(l, m.vdata + k as u8, v);
+            }
         }
         Ok(())
     }

@@ -15,7 +15,8 @@
 //! (`Translated::samples` counts samples); a write view has no sampling, so a sample through one is filtered in the
 //! shader ([`Filter`]). `image_gather4_lz` and `image_gather4_c_lz` gather one channel of a 2D image's or 2D array's
 //! read view (`TextureGather`, `TextureGatherCmp` with the S# itself; a compared gather of an integer format gives 0,
-//! as the host compares floats only). A view's component type has to match its
+//! as the host compares floats only). `image_get_resinfo` reads no view: it works the size out from the T#'s own fields
+//! in SGPRs ([`resinfo`]). A view's component type has to match its
 //! format's, which is only known when the shader runs, so each access branches on the T#'s number format (in the SGPRs
 //! the load filled): UINT and SINT formats go through an integer view, every other format through a float one (a
 //! float image's atomics as compare-exchanges). A load gives the channels `dmask` picks, in order, to `v[vdata]` on, and a store writes
@@ -291,6 +292,9 @@ fn sampler_of(
 
 /// An image instruction, for the console lane being written.
 pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
+    if op == Op::ImageGetResinfo {
+        return resinfo(cx, m);
+    }
     if !taken(op) {
         return Err(Refusal::Op(op));
     }
@@ -469,6 +473,88 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         for (n, v) in picked.into_iter().enumerate() {
             cx.vdst(m.vdata + n as u8, v);
         }
+    }
+    Ok(())
+}
+
+/// `image_get_resinfo`: the size of the T# in SGPRs from `srsrc` at the level its first address VGPR (16 bits with
+/// A16) names past its BASE_LEVEL, worked out from the T#'s fields as the hardware does (Mesa's `ac_nir_lower_resinfo`
+/// has the same model): x the width and y the height, each halved per level down to 1 (not for a multisampled image),
+/// y the layers of a 1D array; z the depth of a 3D image halved likewise, the layers (LAST_ARRAY - BASE_ARRAY + 1) of an
+/// array or cube image (a cube's faces, six a cube), else 1; w the levels (LAST_LEVEL - BASE_LEVEL + 1). A null T#
+/// (word 1 zero) gives 0 in each. The channels `dmask` picks go to `v[vdata]` on.
+fn resinfo(cx: &mut Ctx<'_, '_>, m: &Mimg) -> Result<()> {
+    let op = Op::ImageGetResinfo;
+    if m.tfe || m.lwe || m.d16 {
+        return Err(Refusal::Form(op, "TFE, LWE or D16"));
+    }
+    if m.dmask == 0 {
+        return Err(Refusal::Form(op, "no channels"));
+    }
+    if u32::from(m.vdata) + m.dmask.count_ones() > 256 {
+        return Err(Refusal::Form(op, "VGPRs past v255"));
+    }
+    let words: Vec<Value> = (0..5).map(|k| cx.get(Slot::from(m.srsrc) + k)).collect();
+    let field = |cx: &mut Ctx<'_, '_>, w: usize, at: i64, bits: i64| {
+        let k = cx.i32(at);
+        let x = cx.b.bin(BinOp::LShr, words[w], k);
+        let mask = cx.i32((1 << bits) - 1);
+        cx.b.bin(BinOp::And, x, mask)
+    };
+    let one = cx.i32(1);
+    let width_lo = field(cx, 1, 30, 2);
+    let width_hi = field(cx, 2, 0, 12);
+    let two = cx.i32(2);
+    let width_hi = cx.b.bin(BinOp::Shl, width_hi, two);
+    let width = cx.b.bin(BinOp::Or, width_lo, width_hi);
+    let width = cx.b.bin(BinOp::Add, width, one);
+    let height = field(cx, 2, 14, 14);
+    let height = cx.b.bin(BinOp::Add, height, one);
+    let depth = field(cx, 4, 0, 13);
+    let last_array = cx.b.bin(BinOp::Add, depth, one);
+    let base_array = field(cx, 4, 16, 13);
+    let layers = cx.b.bin(BinOp::Sub, last_array, base_array);
+    let base_level = field(cx, 3, 12, 4);
+    let last_level = field(cx, 3, 16, 4);
+    let levels = cx.b.bin(BinOp::Sub, last_level, base_level);
+    let levels = cx.b.bin(BinOp::Add, levels, one);
+    let Some(&at) = m.vaddr.first() else { return Err(Refusal::Form(op, "no address VGPR")) };
+    let lod = cx.get(cx.vgpr(at));
+    let lod = if m.a16 {
+        let k = cx.i32(0xFFFF);
+        cx.b.bin(BinOp::And, lod, k)
+    } else {
+        lod
+    };
+    let k31 = cx.i32(31);
+    let lod = cx.op_call("dx.op.binary.i32", 40, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[lod, k31]);
+    let level = cx.b.bin(BinOp::Add, base_level, lod);
+    let level = cx.op_call("dx.op.binary.i32", 40, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[level, k31]);
+    let minified = |cx: &mut Ctx<'_, '_>, x: Value| {
+        if matches!(m.dim, 6 | 7) {
+            return x;
+        }
+        let x = cx.b.bin(BinOp::LShr, x, level);
+        cx.op_call("dx.op.binary.i32", 39, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[x, one])
+    };
+    let width = minified(cx, width);
+    let height = minified(cx, height);
+    let y = if m.dim == 4 { layers } else { height };
+    let z = match m.dim {
+        2 => minified(cx, last_array),
+        3 | 4 | 5 | 7 => layers,
+        _ => one,
+    };
+    let zero = cx.i32(0);
+    let null = cx.b.cmp(Pred::IEq, words[1], zero);
+    let mut n = 0;
+    for (c, v) in [width, y, z, levels].into_iter().enumerate() {
+        if m.dmask >> c & 1 == 0 {
+            continue;
+        }
+        let v = cx.b.select(null, zero, v);
+        cx.vdst(m.vdata + n, v);
+        n += 1;
     }
     Ok(())
 }

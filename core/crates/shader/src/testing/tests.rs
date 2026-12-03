@@ -691,3 +691,22 @@ fn the_reference_moves_relative_to_m0_and_drops_what_is_out_of_range() {
         }
     }
 }
+
+#[test]
+fn the_reference_takes_image_sizes_from_the_t_sharp_as_the_hardware_does() {
+    let at_level: [(u32, [[u32; 4]; 7]); 3] = [
+        (0, [[6, 3, 1, 3], [9, 5, 4, 3], [4, 4, 5, 1], [16, 4, 4, 1], [8, 8, 12, 1], [0; 4], [6, 6, 1, 3]]),
+        (2, [[1, 1, 1, 3], [2, 1, 1, 3], [1, 1, 5, 1], [4, 4, 4, 1], [2, 2, 12, 1], [0; 4], [6, 6, 1, 3]]),
+        (7, [[1, 1, 1, 3], [1, 1, 1, 3], [1, 1, 5, 1], [1, 4, 4, 1], [1, 1, 12, 1], [0; 4], [6, 6, 1, 3]]),
+    ];
+    assert_eq!(RESINFO_IMAGES.len(), at_level[0].1.len());
+    for case in suite().into_iter().filter(|c| c.name.starts_with("resinfo-")) {
+        for (lod, want) in at_level {
+            for t in [lod, lod + 8, lod + 56] {
+                let mut want: Vec<u32> = want.iter().flatten().copied().collect();
+                want.extend([want[0], want[2]]);
+                assert_eq!(dump_of(&case, 0, t), want, "{} thread {t}", case.name);
+            }
+        }
+    }
+}
