@@ -156,6 +156,7 @@ fn main_loop(
                 }
             }
             xsemu_gpu::xs::compile::set_async(store.get(store.key::<bool>("gpu.async_pipelines").map_err(invalid)?));
+            xsemu_gpu::xs::compile::set_skip(store.get(store.key::<bool>("gpu.skip_compiling").map_err(invalid)?));
             if store.get(store.key::<bool>("gpu.shader_cache").map_err(invalid)?) {
                 let folder = std::path::absolute(sandbox.join("xsemu-shader-cache"));
                 if let Err(e) = folder.and_then(|f| xsemu_shader::cache::set_folder(Some(f))) {
