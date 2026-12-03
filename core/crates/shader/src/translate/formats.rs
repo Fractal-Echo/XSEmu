@@ -105,7 +105,7 @@ fn pick(cx: &mut Ctx<'_, '_>, words: &[i64], index: Value) -> Value {
 /// A format's element, ready to unpack: its layout's word and its number format.
 pub(super) struct Element {
     layout: Value,
-    nf: Value,
+    pub nf: Value,
     /// Element bytes (i32).
     pub bytes: Value,
 }

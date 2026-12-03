@@ -11,9 +11,10 @@ use crate::isa::{Fields, Inst, Operand};
 /// A descriptor's origin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Origin {
-    /// Read by one scalar load from the table that root parameter `param` (an index into the program's layout) points
-    /// at, `offset` bytes in; `high` says where the load's high address half came from.
-    Table { param: usize, offset: i64, high: String },
+    /// Read by the scalar load `load` (block and index) from the table or heap that root parameter `param` (an index
+    /// into the program's layout) points at, `offset` bytes in plus the load's SGPR offset if it has one; `high` says
+    /// where the load's high address half came from.
+    Indexed { param: usize, root: RootType, load: (BlockId, usize), offset: i64, soffset: Option<Operand>, high: String },
     /// Anything else, by shape: what the census counts and a refusal names.
     Other(String),
 }
@@ -54,7 +55,9 @@ pub fn trace(program: &Program, native: &NativeProgram, block: BlockId, index: u
     let by = if s.soffset.is_some() { " with an SGPR offset" } else { "" };
     match def(program, b, i, s.sbase) {
         (Source::Entry, r) => match param_of(native, r) {
-            Some(param) if native.layout[param].root == RootType::Table && s.soffset.is_none() => Origin::Table { param, offset, high },
+            Some(param) if matches!(native.layout[param].root, RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {
+                Origin::Indexed { param, root: native.layout[param].root, load: (b, i), offset, soffset: s.soffset, high }
+            }
             Some(param) => other(&format!("s_load{by} from a {} root parameter, {high}", root_label(native.layout[param].root))),
             None => other(&format!("s_load{by} from user SGPRs of no parameter, {high}")),
         },
@@ -86,7 +89,10 @@ impl Origin {
     /// Its shape, without offsets or parameter numbers: what the census counts.
     pub fn shape(&self) -> String {
         match self {
-            Origin::Table { high, .. } => format!("s_load from a table, {high}"),
+            Origin::Indexed { root, soffset, high, .. } => {
+                let by = if soffset.is_some() { " with an SGPR offset" } else { "" };
+                format!("s_load{by} from a {} root parameter, {high}", root_label(*root))
+            }
             Origin::Other(s) => s.clone(),
         }
     }
@@ -155,14 +161,20 @@ mod tests {
     }
 
     #[test]
-    fn a_descriptor_loaded_from_a_table_parameter_is_that_table_at_its_offset() {
+    fn a_descriptor_loaded_from_a_table_parameter_is_that_table_at_its_offset_and_sgpr_offset() {
         let mut a = Asm::new();
         table_load(&mut a, None);
         let high = "high half a constant".to_string();
-        assert_eq!(traced(a, 8, 8), Origin::Table { param: 1, offset: 0x40, high: high.clone() });
+        assert_eq!(
+            traced(a, 8, 8),
+            Origin::Indexed { param: 1, root: RootType::Table, load: (0, 1), offset: 0x40, soffset: None, high: high.clone() }
+        );
         let mut a = Asm::new();
-        table_load(&mut a, None);
-        assert_eq!(traced(a, 12, 4), Origin::Table { param: 1, offset: 0x50, high });
+        table_load(&mut a, Some(Sgpr(1)));
+        assert_eq!(
+            traced(a, 12, 4),
+            Origin::Indexed { param: 1, root: RootType::Table, load: (0, 1), offset: 0x50, soffset: Some(Sgpr(1)), high }
+        );
     }
 
     #[test]
@@ -173,7 +185,8 @@ mod tests {
         a.smem("s_load_dwordx8", 8, 20, 0x60, None);
         a.sop1("s_mov_b64", Sgpr(30), Sgpr(12));
         a.sop1("s_mov_b64", Sgpr(32), Sgpr(14));
-        assert_eq!(traced(a, 30, 4), Origin::Table { param: 1, offset: 0x70, high: "high half a constant".into() });
+        let high = "high half a constant".into();
+        assert_eq!(traced(a, 30, 4), Origin::Indexed { param: 1, root: RootType::Table, load: (0, 2), offset: 0x70, soffset: None, high });
     }
 
     #[test]
@@ -186,10 +199,6 @@ mod tests {
         table_load(&mut a, None);
         a.sop1("s_mov_b32", Sgpr(9), Int(0));
         assert_eq!(traced(a, 8, 4), Origin::Other("its dwords from different definitions".into()));
-
-        let mut a = Asm::new();
-        table_load(&mut a, Some(Sgpr(1)));
-        assert_eq!(traced(a, 8, 8), Origin::Other("s_load with an SGPR offset from a table root parameter, high half a constant".into()));
 
         let mut a = Asm::new();
         a.smem("s_load_dwordx4", 8, 0, 0, None);

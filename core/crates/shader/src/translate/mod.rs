@@ -24,6 +24,7 @@ pub mod coverage;
 pub mod descriptors;
 mod dpp;
 mod formats;
+mod images;
 mod memory;
 mod pixel;
 mod scalar;
@@ -74,6 +75,9 @@ pub struct Translated {
     pub container: Vec<u8>,
     /// User SGPRs the program reads from `b0, space 0`.
     pub user_sgprs: u8,
+    /// The root slots whose table or heap the program indexes the heap through for images (`crate::binding`): the
+    /// binder fails a draw or dispatch by name where one of them is unresolved.
+    pub heap_slots: Vec<u32>,
 }
 
 /// The shader model the translator writes (6.6: dynamic resources and `WaveSize`), and for pixel programs (6.7: wave
@@ -122,12 +126,17 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Resu
         }
         _ => return Err(Refusal::Stage(native.stage)),
     };
+    let images = images::bind(&program, native)?;
+    let mut heap_slots: Vec<u32> = images.values().map(|b| b.k).collect();
+    heap_slots.sort_unstable();
+    heap_slots.dedup();
     let mut m = Module::new();
     let t = Types::new(&mut m);
     let (main, double_ext) = {
         let b = m.define("main", t.void, &[], if pixel.is_some() { pixel::MAIN } else { &[] });
         let mut cx = Ctx::new(b, t, &program, layout);
         cx.dump = dump.to_vec();
+        cx.images = images;
         match (&native.io, &pixel) {
             (StageIo::Cs(io), _) => {
                 cx.threads = io.threads.iter().product();
@@ -186,7 +195,7 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Resu
         entry.features |= 0x20000;
     }
     entry.metadata(&mut m, main);
-    Ok(Translated { container: crate::dxil::container::build(&m, &entry), user_sgprs })
+    Ok(Translated { container: crate::dxil::container::build(&m, &entry), user_sgprs, heap_slots })
 }
 
 /// How a console wave sits on the host's 32-lane waves.
@@ -301,6 +310,12 @@ pub(crate) struct Ctx<'m, 'p> {
     exit: Vec<BlockId>,
     /// The console block being translated; [`Ctx::prologue_index`] is the prologue's.
     cur: usize,
+    /// The instruction of it being translated.
+    index: usize,
+    /// Where each image instruction's T# is, by block and index.
+    images: HashMap<(usize, usize), images::Bound>,
+    /// The SGPR offset of each scalar load that has one, by block and index, for the images whose T# it read.
+    soffsets: HashMap<(usize, usize), Value>,
     defs: HashMap<(Slot, usize), Value>,
     preds: Vec<Vec<usize>>,
     filled: Vec<bool>,
@@ -351,6 +366,9 @@ impl<'m, 'p> Ctx<'m, 'p> {
             exit: vec![entry; n + 1],
             first,
             cur: n,
+            index: 0,
+            images: HashMap::new(),
+            soffsets: HashMap::new(),
             defs: HashMap::new(),
             preds,
             filled: vec![false; n + 1],
@@ -558,7 +576,8 @@ impl<'m, 'p> Ctx<'m, 'p> {
         self.b.at(self.first[i]);
         let program = self.program;
         let block = &program.blocks[i];
-        for inst in &block.insts {
+        for (index, inst) in block.insts.iter().enumerate() {
+            self.index = index;
             self.inst(inst)?;
         }
         match block.term {
@@ -612,6 +631,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 self.per_lane(|cx| memory::buffer(cx, inst.op, b))
             }
             Fields::Flat(f) if inst.op.format() == Format::Global => self.per_lane(|cx| memory::global(cx, inst.op, f)),
+            Fields::Mimg(m) => self.per_lane(|cx| images::lower(cx, inst.op, m)),
             Fields::Exp(e) if self.pixel.is_some() => self.export(e),
             Fields::Vintrp { vdst, vsrc, attr, chan } if self.pixel.is_some() => self.interp(inst.op, *vsrc, *chan, *attr, *vdst),
             _ => Err(Refusal::Op(inst.op)),

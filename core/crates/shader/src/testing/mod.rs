@@ -311,7 +311,7 @@ pub fn op(name: &str) -> Op {
 }
 
 /// A small assembler: instructions in order, labels and branches to them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Asm {
     items: Vec<Item>,
     labels: u32,
