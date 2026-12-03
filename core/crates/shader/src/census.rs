@@ -411,7 +411,12 @@ impl fmt::Display for Census {
         let mut slow: Vec<_> = self.refused_time.iter().collect();
         slow.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
         for (k, (all, longest)) in slow.into_iter().take(30) {
-            writeln!(out, "  refused time, {k}: {:.0} ms (longest {:.1} ms)", ms(*all), ms(*longest))?;
+            writeln!(
+                out,
+                "  refused time, {k}: {:.0} ms (longest {:.1} ms; a program counts under each of its reasons)",
+                ms(*all),
+                ms(*longest)
+            )?;
         }
         if self.samples.0 > 0 {
             writeln!(
@@ -468,6 +473,13 @@ mod tests {
         build::dxbc(&[(b"DXIL", &part)])
     }
 
+    /// The census's text without its times, which differ from run to run.
+    fn untimed(mut c: Census) -> String {
+        c.translated_ns = (0, 0);
+        c.refused_ns = (0, 0);
+        c.refused_time.values_mut().for_each(|t| *t = (0, 0));
+        c.to_string()
+    }
     #[test]
     fn a_scan_finds_containers_between_other_bytes_and_counts_each_once() {
         let a = native_container(&[0xBF81_0000]);
@@ -559,7 +571,7 @@ mod tests {
         let mut whole = Census::default();
         whole.scan(&data);
         assert_eq!(streamed.containers, 2);
-        assert_eq!(streamed.to_string(), whole.to_string());
+        assert_eq!(untimed(streamed), untimed(whole));
     }
 
     #[test]
@@ -578,6 +590,6 @@ mod tests {
         assert_eq!((streamed.oversized, streamed.containers), (1, 0));
         assert!(streamed.rejected.is_empty());
         assert!(streamed.to_string().contains("containers declaring over 16 MiB, not read: 1"));
-        assert_eq!(streamed.to_string(), whole.to_string());
+        assert_eq!(untimed(streamed), untimed(whole));
     }
 }
