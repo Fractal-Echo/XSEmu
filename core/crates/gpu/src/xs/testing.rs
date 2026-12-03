@@ -1431,7 +1431,7 @@ mod resources {
         // SAFETY: CreatePlacedResourceX's shape, on memory we own, across three views.
         let hr = unsafe { f(d.as_raw(), at, &buffer(width as u64), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
         if hr == 0x8000_4001_u32 as i32 {
-            skip("this host's D3D12 cannot open a section as a heap");
+            skip("this host's D3D12 cannot open a section's view as a heap");
         } else {
             let placed = take(hr, out);
             assert_eq!(gpu_address(&placed), at);
@@ -1516,7 +1516,7 @@ mod resources {
         // SAFETY: CreatePlacedResourceX's shape, on memory we own.
         let hr = unsafe { f(d.as_raw(), at, &buffer(width as u64), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
         if hr == 0x8000_4001_u32 as i32 {
-            skip("this host's D3D12 cannot open a section as a heap");
+            skip("this host's D3D12 cannot open a section's view as a heap");
         } else {
             let placed = take(hr, out);
             assert_eq!(gpu_address(&placed), at);
