@@ -161,7 +161,11 @@ void followCoreSetting(AppSettings& settings, const QString& titleId, const QStr
     if (id != QLatin1String(kConsoleProfile) || value.typeId() != QMetaType::QString)
         return;
     const QString picked = deviceTypeForProfile(value.toString());
-    if (!picked.isEmpty() && picked != chosenDeviceType(settings, titleId))
+    if (picked.isEmpty() || picked == chosenDeviceType(settings, titleId))
+        return;
+    if (picked == settings.defaultDeviceType())
+        settings.clearGameOverride(titleId, QStringLiteral("device_type"));
+    else
         settings.setGameOverride(titleId, QStringLiteral("device_type"), picked);
 }
 

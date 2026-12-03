@@ -1224,7 +1224,7 @@ void GameDetailsPage::refreshOverrides()
     if (playingThis)
         note = QStringLiteral("Changes apply the next time %1 starts.").arg(m_game.title());
     else if (protocolCore)
-        note = QStringLiteral("These choices apply when the game starts. The console goes into %1 as console.profile, where a change in F3 also lands and comes back here. Display mode, raytracing, keyboard and mouse and log level go into %2; the quality preset also sets the launch environment.%3")
+        note = QStringLiteral("These choices apply when the game starts. The console goes into %1 as console.profile; a Console change in F3 also becomes this game's choice. Display mode, raytracing, keyboard and mouse and log level go into %2; the quality preset also sets the launch environment.%3")
                    .arg(QDir::toNativeSeparators(Paths::coreSettingsToml(id)), QDir::toNativeSeparators(tomlPath), profileWins(m_s.settings, id));
     else if (gameRunner)
         note = QStringLiteral("%1 gets the console when the game starts and keeps its other settings itself.").arg(gameRunner->name);

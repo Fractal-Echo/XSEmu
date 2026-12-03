@@ -352,6 +352,10 @@ void TestSettings::consoleReachesTheCoreSettingsFile()
     QVERIFY(!s.gameOverrides(id).contains(QStringLiteral("device_type")));
     LaunchConfig::followCoreSetting(s, id, key, QStringLiteral("series_s"));
     QCOMPARE(s.gameOverrides(id).value(QStringLiteral("device_type")).toString(), QStringLiteral("lockhart"));
+    // and picking the Settings default in F3 puts the game back on Default
+    LaunchConfig::followCoreSetting(s, id, key, QStringLiteral("series_x"));
+    QVERIFY(!s.gameOverrides(id).contains(QStringLiteral("device_type")));
+    QCOMPARE(LaunchConfig::chosenDeviceType(s, id), QStringLiteral("anaconda"));
 }
 
 void TestSettings::titleConfigAtLaunch()

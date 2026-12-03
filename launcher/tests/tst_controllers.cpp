@@ -66,6 +66,7 @@ private slots:
     void gameRunPauseResumeStop();
     void coreSettingsAreKeptPerGame();
     void consoleChoiceAndF3AgreeOnTheCoresConsole();
+    void aConsoleTheCoreDidNotTakeIsLogged();
     void playAndWarmupShareTheRunEnvironment();
     void gameCrash();
     void gameFilesMissing();
@@ -1305,6 +1306,8 @@ void TestControllers::consoleChoiceAndF3AgreeOnTheCoresConsole()
     if (QTest::currentTestFailed())
         return;
     stop();
+    if (QTest::currentTestFailed())
+        return;
 
     // back to Series S on Game details while nothing runs: the next launch rewrites the file
     m_settings->setGameOverride(id, QStringLiteral("device_type"), QStringLiteral("lockhart"));
@@ -1317,12 +1320,48 @@ void TestControllers::consoleChoiceAndF3AgreeOnTheCoresConsole()
     QCOMPARE(m_settings->gameOverrides(id).value(QStringLiteral("device_type")).toString(), QStringLiteral("anaconda"));
     QCOMPARE(LaunchConfig::chosenDeviceType(*m_settings, id), QStringLiteral("anaconda"));
     stop();
+    if (QTest::currentTestFailed())
+        return;
 
     // the next launch keeps what F3 picked instead of reverting it
     run("anaconda", "series_x");
     if (QTest::currentTestFailed())
         return;
     stop();
+    if (QTest::currentTestFailed())
+        return;
+}
+
+// A hand-edited [console] table outvotes the line the launcher writes: the Core's hello names another
+// console than the game's Console choice, and the run's log says where to look
+void TestControllers::aConsoleTheCoreDidNotTakeIsLogged()
+{
+    qputenv("FAKE_XSEMU_SCENARIO", "settings");
+    const Game game = fixtureGame(QStringLiteral("Signal Garden"));
+    const QString file = Paths::coreSettingsToml(game.titleId());
+    QVERIFY(QDir().mkpath(QFileInfo(file).absolutePath()));
+    QFile f(file);
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write("[console]\nprofile = \"series_x\"\n");
+    f.close();
+    EmulatorController emu(*m_settings, *m_gate);
+    QSignalSpy exited(&emu, &EmulatorController::exited);
+    QSignalSpy logged(&emu, &EmulatorController::logLine);
+    QString error;
+    QVERIFY2(emu.start(game, 0, &error), qPrintable(error));
+    QTRY_VERIFY_WITH_TIMEOUT(emu.hello().has_value(), 10000);
+    QCOMPARE(emu.hello()->deviceType, QStringLiteral("anaconda"));
+    QCOMPARE(TitleConfig(file).value(QLatin1String(LaunchConfig::kConsoleProfile)), QVariant(QStringLiteral("series_s")));
+    const auto mismatch = [&logged] {
+        for (const QList<QVariant>& line : logged) {
+            if (line.first().toString().startsWith(QLatin1String("XSEmu Core started as Series X, not the Series S")))
+                return true;
+        }
+        return false;
+    };
+    QVERIFY(mismatch());
+    emu.stop();
+    QVERIFY(exited.wait(10000));
 }
 
 // fake-xsemu writes the XCL_* environment it was started with (FAKE_XSEMU_ENV_DUMP); the warm-up must

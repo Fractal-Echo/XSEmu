@@ -73,7 +73,8 @@ bool prepareCoreSettings(const AppSettings& settings, const QString& titleId, co
 
 // A setting the Core reports changed (F3 or the launcher's set) that the launcher also keeps:
 // console.profile becomes the game's own Console choice, unless that already gives the same console,
-// so the next prepareCoreSettings writes back what the player picked in F3. Other ids are ignored (tested).
+// so the next prepareCoreSettings writes back what the player picked in F3; picking the Settings
+// default puts the game back on Default. Other ids are ignored (tested).
 void followCoreSetting(AppSettings& settings, const QString& titleId, const QString& id, const QVariant& value);
 
 // Writes titleValues() into the title's xcl.toml where they differ, and creates the crash dump folder
