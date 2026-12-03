@@ -364,7 +364,7 @@ bool RunnerManager::buildCustomLocal(const QString& name, const QString& dir, co
     const QJsonObject resolved = CustomRunner::resolveLocalSource(dir, source);
     const auto runner = CustomRunner::victoryLocal(name, dir, resolved);
     if (!m_settings || !runner || !runner->isPinned()) {
-        *error = QStringLiteral("A compatible local VIctory folder and Windows are required.");
+        *error = QStringLiteral("A compatible local runner folder and Windows are required.");
         return false;
     }
     if (m_task || m_move || m_removing.contains(runner->id) || (m_inUse && !m_inUse(runner->id).isEmpty())) {

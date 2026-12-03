@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Game configVersion="1">
   <Identity Name="HarborlightGames.CoastlineDrive" Publisher="CN=Example" Version="2.3.0.0" />
+  <TitleId>0x3C0A57D1</TitleId>
   <ExecutableList>
     <!-- <Executable Name="Old.exe" Id="Game" /> -->
     <Executable Name="Binaries\CoastlineDrive.exe" Id="Game" />

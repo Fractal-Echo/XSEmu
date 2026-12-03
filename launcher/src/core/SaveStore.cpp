@@ -400,22 +400,22 @@ std::optional<NativeEntry> victoryVersion(const QFileInfo& directory, const QStr
     const auto display = manifestField(bytes, kMaxDisplay);
     if (!name || !display || !validName(*name, Format::Victory, true)
         || physicalContainer(*name, Format::Victory) != parentName)
-        return fail(error, u"The VIctory manifest is invalid or belongs to a different container."_s);
+        return fail(error, u"The runner manifest is invalid or belongs to a different container."_s);
     NativeEntry native{{*name, *display, directory.lastModified()}, {}, {}, 0, {}};
     QSet<QString> names;
     while (!bytes.isEmpty()) {
         const auto blob = manifestField(bytes, kMaxName);
         if (!blob || !validName(*blob, Format::Victory, false))
-            return fail(error, u"The VIctory manifest has an invalid blob name."_s);
+            return fail(error, u"The runner manifest has an invalid blob name."_s);
         const auto index = QString::number(names.size());
         const auto info = files->value(index);
         if (info.fileName() != index)
-            return fail(error, u"A numbered VIctory blob file is missing or aliased."_s);
+            return fail(error, u"A numbered runner blob file is missing or aliased."_s);
         if (!addBlob(native, names, *blob, info, error))
             return std::nullopt;
     }
     if (files->size() != native.blobs.size() + 1)
-        return fail(error, u"The VIctory generation has files not named by its manifest."_s);
+        return fail(error, u"The runner generation has files not named by its manifest."_s);
     return native;
 }
 
@@ -442,11 +442,11 @@ std::optional<NativeEntry> victoryEntry(const QFileInfo& directory, QString& err
         if (native) {
             native->victoryVersion = it.key();
             if (it.key() != versions.lastKey())
-                native->readOnly = u"A newer VIctory generation is damaged. Exporting the last complete generation; some runners cannot load it."_s;
+                native->readOnly = u"A newer runner generation is damaged. Exporting the last complete generation; some runners cannot load it."_s;
             return native;
         }
     }
-    return fail(error, u"No complete VIctory generation was found."_s);
+    return fail(error, u"No complete runner generation was found."_s);
 }
 
 std::optional<NativeEntry> victoryLegacy(const QFileInfo& directory, const QString& name, QString& error)
@@ -455,7 +455,7 @@ std::optional<NativeEntry> victoryLegacy(const QFileInfo& directory, const QStri
     if (!files)
         return std::nullopt;
     NativeEntry native{{name, {}, directory.lastModified()}, {}, {}, 0,
-                       u"A legacy VIctory container was found. The launcher can export it but will not overwrite it."_s};
+                       u"A legacy runner container was found. The launcher can export it but will not overwrite it."_s};
     const auto display = files->value(u".display"_s);
     if (!display.fileName().isEmpty() && !loadDisplay(native, display, u".display"_s, error))
         return std::nullopt;
@@ -467,12 +467,12 @@ std::optional<NativeEntry> victoryLegacy(const QFileInfo& directory, const QStri
         const auto blob = decodeName(physical);
         if (!blob || !validName(*blob, Format::Victory, false)
             || percentName(blob->toUtf8(), Format::Victory) != physical)
-            return fail(error, u"The legacy VIctory container has an unknown or aliased filename."_s);
+            return fail(error, u"The legacy runner container has an unknown or aliased filename."_s);
         if (!addBlob(native, names, *blob, file, error))
             return std::nullopt;
     }
     if (display.fileName().isEmpty() && native.blobs.isEmpty())
-        return fail(error, u"The legacy VIctory container is empty."_s);
+        return fail(error, u"The legacy runner container is empty."_s);
     return native;
 }
 
@@ -702,13 +702,13 @@ bool publishCore(const QString& path, const NativeEntry& old, const Saves::Snaps
 bool publishVictory(const QString& path, quint64 current, const Saves::Snapshot& snapshot, QString& error)
 {
     if (current == std::numeric_limits<quint64>::max()) {
-        error = u"The VIctory generation number is exhausted."_s;
+        error = u"The runner generation number is exhausted."_s;
         return false;
     }
     const QDir container(path);
     QTemporaryDir temporary(container.filePath(kStage + u"XXXXXX"_s));
     if (!temporary.isValid()) {
-        error = u"Could not create a temporary VIctory generation directory."_s;
+        error = u"Could not create a temporary runner generation directory."_s;
         return false;
     }
     const auto staged = temporary.filePath(u"generation"_s);
@@ -716,7 +716,7 @@ bool publishVictory(const QString& path, quint64 current, const Saves::Snapshot&
         return false;
     if (QDir().rename(staged, container.filePath(u'v' + QString::number(current + 1))))
         return true;
-    error = u"Could not publish the staged VIctory generation."_s;
+    error = u"Could not publish the staged runner generation."_s;
     return false;
 }
 

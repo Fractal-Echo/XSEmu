@@ -1281,7 +1281,7 @@ void TestRunners::sandbarRunner()
 {
     const RunnerSpec* sb = Runners::find(QStringLiteral("sandbar"));
     QVERIFY(sb);
-    QCOMPARE(sb->name, QStringLiteral("VIctory-SandBar"));
+    QCOMPARE(sb->name, QStringLiteral("SandBar"));
     QCOMPARE(sb->repo, QStringLiteral("SandBar-developer/VIctory-SandBar"));
     QCOMPARE(sb->licence, QStringLiteral("GPL-3.0-or-later"));
     QCOMPARE(sb->install, RunnerSpec::Install::ReleaseAsset);
@@ -1460,7 +1460,7 @@ void TestRunners::sandbarRecommendation()
 
     const auto picked = Runners::recommend(Runners::kVendorNvidia, rtx4080, vram(16), 32 * kGb, all, win11_24h2);
     QCOMPARE(picked.runnerId, QStringLiteral("sandbar"));
-    QVERIFY(picked.reason.contains(QStringLiteral("VIctory-SandBar continues VIctory-NVIDIA")));
+    QVERIFY(picked.reason.contains(QStringLiteral("SandBar continues the TrustNo1 NVIDIA fork")));
     QVERIFY(!picked.reason.contains(QStringLiteral("not recommended")));
     QCOMPARE(Runners::recommend(Runners::kVendorNvidia, rtx4080, vram(16), 32 * kGb, all, {26100, H::Supported}).runnerId, QStringLiteral("sandbar"));
 
@@ -1472,8 +1472,8 @@ void TestRunners::sandbarRecommendation()
                                                                           {{26100, H::Unsupported}, rtx4080}}) {
         const auto rec = Runners::recommend(Runners::kVendorNvidia, gpu, vram(16), 32 * kGb, all, pc);
         QCOMPARE(rec.runnerId, QStringLiteral("darner"));
-        QVERIFY2(rec.reason.contains(QStringLiteral("Darner (formerly VIctory-NVIDIA)")), qPrintable(rec.reason));
-        QVERIFY2(rec.reason.contains(QStringLiteral("VIctory-SandBar is not recommended here")), qPrintable(rec.reason));
+        QVERIFY2(rec.reason.contains(QStringLiteral("Darner (formerly the TrustNo1 NVIDIA fork)")), qPrintable(rec.reason));
+        QVERIFY2(rec.reason.contains(QStringLiteral("SandBar is not recommended here")), qPrintable(rec.reason));
         QVERIFY2(rec.reason.contains(sb->disclaimer), qPrintable(rec.reason));
     }
     // less RAM than it asks for, or a GTX 10 card with no mesh shaders: Darner, nothing said of SandBar
@@ -1604,7 +1604,7 @@ void TestRunners::recommendation()
     // where it is still installable (in the launcher: installed already, since it is replaced)
     const auto nv = Runners::recommend(Runners::kVendorNvidia, QStringLiteral("NVIDIA GPU (sample)"), vram(12), 32 * kGb, all);
     QCOMPARE(nv.runnerId, QStringLiteral("darner"));
-    QVERIFY(nv.reason.contains(QStringLiteral("Darner (formerly VIctory-NVIDIA) is tuned for NVIDIA RTX")));
+    QVERIFY(nv.reason.contains(QStringLiteral("Darner (formerly the TrustNo1 NVIDIA fork) is tuned for NVIDIA RTX")));
     QVERIFY(nv.reason.contains(QStringLiteral("NVIDIA GPU (sample)")));
     auto withoutDarner = [](const QString& id) { return id != QLatin1String("darner"); };
     QCOMPARE(Runners::recommend(Runners::kVendorNvidia, {}, vram(12), 32 * kGb, withoutDarner).runnerId, QStringLiteral("victory-nvidia"));
@@ -1625,7 +1625,7 @@ void TestRunners::recommendation()
     QVERIFY(low.reason.contains(QStringLiteral("Recommended for low-VRAM GPUs")));
     QVERIFY(low.reason.contains(QStringLiteral("GeForce GTX 1650")));
     QVERIFY(low.reason.contains(QStringLiteral("4 GB")));
-    QVERIFY(low.reason.contains(QStringLiteral("VIctory-LITE is tuned for a 4 GB VRAM, 16 GB RAM PC")));
+    QVERIFY(low.reason.contains(QStringLiteral("LITE 4 GB is tuned for a 4 GB VRAM, 16 GB RAM PC")));
     QVERIFY(low.reason.contains(QStringLiteral("needs hardware mesh shaders")));
     QCOMPARE(Runners::recommend(Runners::kVendorAmd, QStringLiteral("Radeon RX 6600"), vram(6), 16 * kGb, all).runnerId, QStringLiteral("victory-lite"));
     // outside the window (more VRAM, less RAM, a card too small to run the title, none reported) the
@@ -2506,10 +2506,10 @@ void TestRunners::refusesWhileBusy()
     const QString elsewhere = dir.filePath(QStringLiteral("G"));
 
     // a game or a pre-cache running with it (EmulatorController, WarmupController through Services)
-    m.setInUseCheck([id](const QString& which) { return which == id ? QStringLiteral("VIctory (DexNom) is running Signal Garden; stop the game first.") : QString(); });
+    m.setInUseCheck([id](const QString& which) { return which == id ? QStringLiteral("DexNom fork is running Signal Garden; stop the game first.") : QString(); });
     QString error;
     QVERIFY(!m.relocate(id, elsewhere, RunnerManager::Relocation::Move, &error));
-    QCOMPARE(error, QStringLiteral("VIctory (DexNom) is running Signal Garden; stop the game first."));
+    QCOMPARE(error, QStringLiteral("DexNom fork is running Signal Garden; stop the game first."));
     QVERIFY(m.relocate(QStringLiteral("kelvaroq"), elsewhere, RunnerManager::Relocation::Move, &error)); // another runner is free
     QVERIFY(m.relocate(QStringLiteral("kelvaroq"), Paths::runnersDir(), RunnerManager::Relocation::Move, &error));
     m.setInUseCheck({});

@@ -1324,6 +1324,30 @@ mod tests {
         assert_eq!(xmem_free_physical_pages(1, page.as_ptr()), 1);
     }
 
+    /// A page's cache attribute is its mapped views' own: once the last view with one attribute
+    /// is unmapped, the page maps with another.
+    #[test]
+    fn a_pages_cache_attribute_leaves_with_its_last_view() {
+        let mut count = 1usize;
+        let mut page = [0u64; 1];
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, page.as_mut_ptr()), 1);
+        let cached = mappable(0x2_0000, MEM_64K_PAGES, RW | GPU_RW);
+        let wc = mappable(0x2_0000, MEM_64K_PAGES, RW | 0x400 | GPU_RW);
+        assert_eq!(xmem_map_physical_pages(cached as *mut c_void, 1, &page[0]) as u64, cached);
+        let again = [cached + 0x1_0000];
+        assert_eq!(xmem_map_physical_pages_scatter(again.as_ptr(), 1, &page[0]), 1, "a second view, the same attribute");
+        assert_eq!(xmem_map_physical_pages(cached as *mut c_void, 1, &page[0]) as u64, cached, "mapped again where it is");
+        assert!(xmem_map_physical_pages(wc as *mut c_void, 1, &page[0]).is_null(), "while cached views are left");
+        assert_eq!(xmem_map_physical_pages_scatter(again.as_ptr(), 1, &0), 1);
+        assert!(xmem_map_physical_pages(wc as *mut c_void, 1, &page[0]).is_null(), "while one cached view is left");
+        assert_eq!(xmem_map_physical_pages_scatter([cached].as_ptr(), 1, &0), 1);
+        assert_eq!(xmem_map_physical_pages(wc as *mut c_void, 1, &page[0]) as u64, wc, "write-combined, with no cached view left");
+        assert!(xmem_map_physical_pages(cached as *mut c_void, 1, &page[0]).is_null(), "and now cached is the second attribute");
+        assert_eq!(virtual_free(cached as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(virtual_free(wc as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(xmem_free_physical_pages(1, page.as_ptr()), 1);
+    }
+
     #[test]
     fn physical_pages_map_once_or_many_times_as_one_copy() {
         let mut count = 3usize;

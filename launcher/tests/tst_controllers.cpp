@@ -336,7 +336,7 @@ void TestControllers::xtxWarmWaitsForThePipelineBook()
     QDir pipelines(QDir(spec->dataDir()).filePath(QStringLiteral("cache/pipelines")));
     pipelines.removeRecursively();
     const Game game = fixtureGame(QStringLiteral("Signal Garden"));
-    const QString note = QStringLiteral("Play once with VIctory 7900 XTX to record pipelines; the next warm-up builds them.");
+    const QString note = QStringLiteral("Play once with the 7900 XTX fork to record pipelines; the next warm-up builds them.");
 
     // no book yet: shaders only, with the note
     QStringList steps;
