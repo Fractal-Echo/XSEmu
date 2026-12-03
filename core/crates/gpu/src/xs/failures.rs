@@ -2,7 +2,8 @@
 //! is logged with the slot it was called through and its inputs, once per slot and result, and
 //! counted: the count is logged again each time it reaches a power of ten. A site whose failures
 //! differ by what failed (a pipeline's program) logs each distinct reason once. On by default while
-//! titles are brought up. Plain Rust.
+//! titles are brought up. A call the Core answers by a stated policy instead of the console's own
+//! way isn't a failure: it is a note ([`noted`]), logged once and counted apart. Plain Rust.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -15,6 +16,7 @@ static ON: AtomicBool = AtomicBool::new(true);
 static SEEN: Mutex<Option<HashMap<(&'static str, i32), u64>>> = Mutex::new(None);
 type Reasons = HashSet<(&'static str, i32, String)>;
 static REASONS: Mutex<Option<Reasons>> = Mutex::new(None);
+static NOTES: Mutex<Option<HashMap<&'static str, u64>>> = Mutex::new(None);
 
 pub fn set_log_failures(on: bool) {
     ON.store(on, Ordering::Relaxed);
@@ -54,6 +56,29 @@ pub fn failed_each(hr: i32, site: &'static str, why: &str, inputs: impl FnOnce()
         }
     }
     hr
+}
+
+/// `site` answered by its stated policy (in `site`'s name) rather than the console's own way: logged the first time
+/// with `inputs`, then counted.
+pub fn noted(site: &'static str, inputs: impl FnOnce() -> String) {
+    if ON.load(Ordering::Relaxed) {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+        let n = notes.get_or_insert_with(HashMap::new).entry(site).or_insert(0);
+        *n += 1;
+        if *n == 1 {
+            eprintln!("xsemu-core: d3d12_xs: {site}: {}", inputs());
+        }
+    }
+}
+
+/// Every noted site with its count, the most noted first.
+pub fn notes() -> Vec<(&'static str, u64)> {
+    let _scope = owner_scope(Owner::TitleGraphics);
+    let notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all: Vec<_> = notes.iter().flatten().map(|(&site, &n)| (site, n)).collect();
+    all.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    all
 }
 
 pub fn log_failures() -> bool {
@@ -126,5 +151,19 @@ mod tests {
         assert_eq!(asked, 3, "each reason once; success never");
         assert_eq!(count("each::C", -1), 5);
         assert!(![0, 2, 11, 20, 110].into_iter().any(power_of_ten));
+    }
+
+    #[test]
+    fn a_note_is_counted_apart_from_failures() {
+        let mut asked = 0;
+        for _ in 0..3 {
+            noted("note::A", || {
+                asked += 1;
+                String::new()
+            });
+        }
+        assert_eq!(asked, 1, "logged the first time only");
+        assert!(notes().contains(&("note::A", 3)));
+        assert!(!sites().iter().any(|s| s.0 == "note::A"), "not a failure");
     }
 }

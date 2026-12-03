@@ -77,6 +77,8 @@ fn gpu_failures() -> Section {
         if sites.is_empty() { "none".to_owned() } else { format!("{}, {}", count(sites.len() as u64, "site"), count(total, "failure")) };
     let mut rows = Vec::new();
     listed(&mut rows, sites.into_iter().map(|(site, hr, n)| Row::alert(site, format!("{:#010x} x{n}", hr as u32))));
+    let notes = failures::notes();
+    listed(&mut rows, notes.into_iter().map(|(site, n)| Row::new(site, format!("by policy x{n}"))));
     section("GPU failures", summary, rows)
 }
 
