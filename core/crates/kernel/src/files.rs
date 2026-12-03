@@ -294,7 +294,7 @@ fn host_path(path: Option<String>, used: Use) -> Result<(Vec<u16>, Place), u32> 
 /// Whether a folder or file on the way from `base` down to `mapped` is a junction or link, which
 /// would lead outside the package or the sandbox. The title can't make one (the reparse-point
 /// controls are refused, link creation is withheld), so the ones it could meet are the PC's own.
-fn crosses_link(base: &str, mapped: &str) -> bool {
+pub(crate) fn crosses_link(base: &str, mapped: &str) -> bool {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     let Some(rest) = mapped.get(base.len()..) else { return true };
     let mut at = base.to_owned();
@@ -449,6 +449,14 @@ extern "system" fn get_disk_free_space_ex_w(dir: *const u16, available: *mut u64
         }
         Err(e) => fail_with(e, 0),
     }
+}
+
+/// The disk under `at`, an existing folder: the bytes free to this process, the disk's size and
+/// its free bytes.
+pub(crate) fn disk_space(at: &str) -> Option<(u64, u64, u64)> {
+    let (mut available, mut total, mut free) = (0, 0, 0);
+    // SAFETY: a NUL-terminated path and three out-values of ours.
+    (unsafe { GetDiskFreeSpaceExW(to_wide(at).as_ptr(), &mut available, &mut total, &mut free) } != 0).then_some((available, total, free))
 }
 
 /// The sandbox's temporary folder, as `GetTempPathW` and `GetTempPath2W` give it.

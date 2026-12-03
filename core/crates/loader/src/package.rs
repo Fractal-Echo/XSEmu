@@ -41,6 +41,8 @@ pub struct Package {
     pub identity: String,
     pub version: String,
     pub display_name: String,
+    /// The title id (`<TitleId>`), upper-case hex, or empty when the config names none.
+    pub title_id: String,
     /// Every executable the config lists, as written there.
     pub executables: Vec<String>,
     /// The one to start: the first listed that exists.
@@ -70,6 +72,7 @@ impl Package {
             identity: first("Identity", "Name"),
             version: first("Identity", "Version"),
             display_name: first("ShellVisuals", "DefaultDisplayName"),
+            title_id: text(&xml, "TitleId").map(|t| t.trim().to_ascii_uppercase()).unwrap_or_default(),
             executables,
             exe,
         })
@@ -152,6 +155,14 @@ pub fn attrs(xml: &str, tag: &str, attr: &str) -> Vec<String> {
     out
 }
 
+/// The text of the first `<tag>...</tag>`, entities decoded.
+pub fn text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find("</")?;
+    Some(unescape(&xml[start..start + end]))
+}
+
 fn unescape(v: &str) -> String {
     let mut out = String::with_capacity(v.len());
     let mut rest = v;
@@ -195,6 +206,7 @@ mod tests {
     const SAMPLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <Game configVersion="1">
   <Identity Name="Studio.Title" Publisher="CN=Studio" Version="1.2.3.0"/>
+  <TitleId>1a2b3c4d</TitleId>
   <!-- <Executable Name="Commented.exe"/> -->
   <ExecutableList>
     <Executable Name="Bin\Missing.exe" TargetDeviceFamily="Scarlett" Id="A"/>
@@ -228,6 +240,7 @@ mod tests {
         let p = Package::open(&f.0).unwrap();
         assert_eq!((p.identity.as_str(), p.version.as_str()), ("Studio.Title", "1.2.3.0"));
         assert_eq!(p.display_name, "Title & Sequel \u{2122}");
+        assert_eq!(p.title_id, "1A2B3C4D");
         assert_eq!(p.executables, [r"Bin\Missing.exe", r"Bin\Title.exe"]);
         assert_eq!(p.exe, f.0.join("Bin/Title.exe"));
     }
