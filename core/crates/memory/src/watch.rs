@@ -10,8 +10,11 @@
 //! The handler catches writes from every thread, the Core's own included. A write the OS makes
 //! from the kernel (`ReadFile` into an armed page) doesn't fault: it fails. The Core's own
 //! such writers call [`writing`] first, which counts the range written and gives it its write
-//! access back. Mapping or unmapping a view counts its pages written ([`replaced`]). A page that
-//! two views alias is only watched at the addresses that were armed.
+//! access back; the kernel's `ReadFile` stand-ins do too, for the title's own reads. The
+//! kernel's `VirtualProtect` keeps a page armed through the title's own protection changes
+//! ([`protected`]) and tells the title its own protection ([`title_protection`]). Mapping or
+//! unmapping a view counts its pages written ([`replaced`]). A page that two views alias is only
+//! watched at the addresses that were armed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
