@@ -647,6 +647,7 @@ pub fn suite() -> Vec<Case> {
     out.extend(dpp_cases());
     out.extend(sdwa_cases());
     out.extend(shift64_cases());
+    out.extend(permlane_cases());
     out.extend(exports());
     for seed in 0..24u64 {
         let pick = |sizes: &[u32]| sizes[seed as usize % sizes.len()];
@@ -730,6 +731,7 @@ fn memory_cases() -> Vec<Case> {
         .chain([mask_offsets()])
         .chain(vector_load_cases())
         .chain(store_cases())
+        .chain(float_atomic_cases())
         .chain(format_cases())
         .collect()
 }
@@ -863,6 +865,65 @@ fn store_cases() -> Vec<Case> {
             floats: vec![false; dump.len()],
             dump: dump.clone(),
             memory: vec![(RANGE_PAGE, fill(512, 0xA000_0000)), (RANGE_4G, fill(16, 0xB000_0000))],
+            images: Vec::new(),
+        })
+        .collect()
+}
+
+/// The fp32 minimum and maximum atomics, each thread on its own dwords, through a global address with GLC and through
+/// a V#: every pairing of signs, zeros of both signs, infinities and NaN data, which leaves memory as it is.
+fn float_atomic_cases() -> Vec<Case> {
+    use Operand::*;
+    const AT: u64 = 0x3_0000_0000;
+    let specials: [u32; 12] = [
+        0x3FC0_0000,
+        0xC000_0000,
+        0,
+        0x8000_0000,
+        0x5015_02F9,
+        0xC0F0_0000,
+        0x3F00_0000,
+        0xBE80_0000,
+        0x7F80_0000,
+        0xFF80_0000,
+        0x7FC0_0000,
+        0xFFC0_0000,
+    ];
+    let targets: Vec<u8> = (0..3 * 64).flat_map(|i: usize| specials[(i * 5 + i / 64) % 10].to_le_bytes()).collect();
+    let data: Vec<u8> = (0..64usize).flat_map(|t| specials[(t * 7) % 12].to_le_bytes()).collect();
+    let (s, v) = (Sgpr, Vgpr);
+    let mut a = Asm::new();
+    a.v("v_lshlrev_b32", 1, &[Int(2), v(0)]);
+    a.v("v_add_nc_u32", 3, &[Literal(1024), v(1)]);
+    a.global("global_load_dword", 2, 0, 3, Some(s(0)), 0);
+    a.global("global_atomic_fmin", 10, 2, 1, Some(s(0)), 0);
+    a.glc();
+    a.v("v_add_nc_u32", 4, &[Literal(256), v(1)]);
+    a.global("global_atomic_fmax", 11, 2, 4, Some(s(0)), 0);
+    a.glc();
+    a.sop1("s_mov_b32", s(8), s(0));
+    a.sop1("s_mov_b32", s(9), s(1));
+    a.sop1("s_mov_b32", s(10), Literal(2048));
+    a.sop1("s_mov_b32", s(11), Literal(3 << 28));
+    a.buffer("buffer_atomic_fmin", 2, 1, 8, Null, 512, false, true);
+    let code = a.finish();
+    let dump = vec![v(2), v(10), v(11)];
+    let mut memory = targets;
+    memory.resize(1024, 0);
+    memory.extend(data);
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| Case {
+            pixel: None,
+            name: format!("float-atomics-{}", wave.lanes()),
+            code: code.clone(),
+            wave,
+            threads: 64,
+            groups: 1,
+            user_data: vec![AT as u32, (AT >> 32) as u32],
+            floats: vec![false; dump.len()],
+            dump: dump.clone(),
+            memory: vec![(AT, memory.clone())],
             images: Vec::new(),
         })
         .collect()
@@ -1116,6 +1177,56 @@ fn shift64_cases() -> Vec<Case> {
                 threads: 64,
                 groups: 1,
                 user_data: vec![0xF00D_CAFE, 0x8123_4567],
+                floats: vec![false; dump.len()],
+                dump,
+                memory: Vec::new(),
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// `v_permlane16_b32` and `v_permlanex16_b32` under an EXEC with gaps, with every `fetch_inactive` and `bound_ctrl`,
+/// selectors from SGPRs and from a literal, in each layout.
+fn permlane_cases() -> Vec<Case> {
+    use Operand::*;
+    let exec: u64 = (0..64).filter(|l| l % 5 != 2).map(|l| 1u64 << l).sum();
+    [(Wave::W32, "permlane-32", false), (Wave::W64, "permlane-64", false), (Wave::W64, "permlane-64-pairs", true)]
+        .into_iter()
+        .map(|(wave, name, pairs)| {
+            let mut a = Asm::new();
+            a.v("v_mul_lo_u32", 1, &[Vgpr(0), Literal(0x9E37_79B9)]);
+            a.sop1("s_mov_b32", Sgpr(4), Literal(0x7F3A_2C91));
+            a.sop1("s_mov_b32", Sgpr(5), Literal(0x0E5B_D468));
+            let forms = [("v_permlane16_b32", false), ("v_permlanex16_b32", true)];
+            for k in 0..5 * forms.len() as u8 {
+                a.v("v_mov_b32", 2 + k, &[Literal(0xDEAD_0000)]);
+            }
+            a.sop1("s_mov_b32", ExecLo, Literal(exec as u32));
+            if wave == Wave::W64 {
+                a.sop1("s_mov_b32", ExecHi, Literal((exec >> 32) as u32));
+            }
+            let mut k = 0u8;
+            for (op_name, _) in forms {
+                for (opsel, hi) in [(0, Sgpr(5)), (1, Sgpr(5)), (2, Sgpr(5)), (3, Sgpr(5)), (2, Literal(0x1032_5476))] {
+                    let mut v = Valu { enc: Some(ValuEnc::Vop3), vdst: 2 + k, opsel, ..Valu::default() };
+                    v.src = [Some(Vgpr(1)), Some(Sgpr(4)), Some(hi)];
+                    a.inst(op(op_name), Fields::Valu(v));
+                    k += 1;
+                }
+            }
+            if pairs {
+                a.v("v_readlane_b32", 30, &[Vgpr(1), Int(40)]);
+            }
+            let dump: Vec<Operand> = (1..2 + k).map(Vgpr).collect();
+            Case {
+                pixel: None,
+                name: name.into(),
+                code: a.finish(),
+                wave,
+                threads: 128,
+                groups: 1,
+                user_data: Vec::new(),
                 floats: vec![false; dump.len()],
                 dump,
                 memory: Vec::new(),

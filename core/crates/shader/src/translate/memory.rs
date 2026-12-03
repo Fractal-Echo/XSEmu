@@ -85,6 +85,12 @@ enum Atomic {
     /// DXIL's `AtomicBinOpCode`, with the operand negated first for a subtraction.
     Bin(i64, bool),
     CmpSwap,
+    /// `fmin` or `fmax` of fp32 values, as integer atomics: a non-negative value orders as a signed integer and a
+    /// negative one as an unsigned integer in reverse, so a value of each sign takes one integer minimum or maximum
+    /// (-0 below +0). A NaN value leaves memory as it is; a NaN already in memory is taken as the integer it is.
+    Float {
+        max: bool,
+    },
 }
 
 impl Access {
@@ -142,6 +148,8 @@ fn access(op: Op) -> Option<Access> {
         "umax" => bin(7, false),
         "swap" => bin(8, false),
         "cmpswap" => Some(Access::Atomic(Atomic::CmpSwap)),
+        "fmin" => Some(Access::Atomic(Atomic::Float { max: false })),
+        "fmax" => Some(Access::Atomic(Atomic::Float { max: true })),
         _ => None,
     }
 }
@@ -686,6 +694,31 @@ fn vector(
                         let code = cx.i32(code);
                         let params = [&[cx.t.handle][..], &[cx.t.i32; 5]].concat();
                         cx.op_call("dx.op.atomicBinOp.i32", 78, cx.t.i32, &params, NU, &[view, code, at, undef, undef, value])
+                    }
+                    (Atomic::Float { max }, _) => {
+                        let zero = cx.i32(0);
+                        let neg = cx.b.cmp(Pred::ISlt, src, zero);
+                        let k = cx.i32(0x7FFF_FFFF);
+                        let magnitude = cx.b.bin(BinOp::And, src, k);
+                        let inf = cx.i32(0x7F80_0000);
+                        let nan = cx.b.cmp(Pred::IUgt, magnitude, inf);
+                        let keep = cx.i32(if max { i64::from(i32::MIN) } else { i64::from(i32::MAX) });
+                        let signed = cx.b.select(nan, keep, src);
+                        let t = cx.b.module.i1(true);
+                        let not_nan = cx.b.bin(BinOp::Xor, nan, t);
+                        let unsigned = cx.b.bin(BinOp::And, neg, not_nan);
+                        let not_unsigned = cx.b.bin(BinOp::Xor, unsigned, t);
+                        let params = [&[cx.t.handle][..], &[cx.t.i32; 5]].concat();
+                        let atomic = |cx: &mut Ctx<'_, '_>, ok, code: i64, value| {
+                            cx.guarded(ok, |cx| {
+                                let code = cx.i32(code);
+                                Some(cx.op_call("dx.op.atomicBinOp.i32", 78, cx.t.i32, &params, NU, &[view, code, at, undef, undef, value]))
+                            })
+                        };
+                        let a = atomic(cx, not_unsigned, if max { 5 } else { 4 }, signed);
+                        let b = atomic(cx, unsigned, if max { 6 } else { 7 }, src);
+                        let (a, b) = (a.expect("an atomic gives the value before it"), b.expect("an atomic gives the value before it"));
+                        cx.b.bin(BinOp::Or, a, b)
                     }
                     (Atomic::CmpSwap, cmp) => {
                         let cmp = cmp.expect("a compare-swap reads its compare value");
