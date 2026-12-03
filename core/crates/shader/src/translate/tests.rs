@@ -754,7 +754,8 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     );
     let beside = "from an image a store may reach through another descriptor";
     for (name, words, why) in [
-        ("image_sample_l", [0, 0xFFF << 12, 0, 0], "a sample at an explicit LOD"),
+        ("image_sample_l", [0, 0xFFF << 12, 0, 0], "a sample at other than level 0"),
+        ("image_sample_d", [0, 0xFFF << 12, 0, 0], "a sample at other than level 0"),
         ("image_sample_lz", [1 << 9, 0xFFF << 12, 0, 0], "an anisotropic sample"),
         ("image_sample_lz", [0, 0xFFF << 12, 2 << 20, 0], "an anisotropic sample"),
         ("image_sample_lz", [0, 0xFFF << 12, 2 << 22, 0], "an anisotropic sample"),
@@ -795,7 +796,11 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 8, 0, 0xF, 3)), "image_load with a cube or multisampled image");
     assert_eq!(refusal(&|a| a.image("image_store", 4, 0, 8, 0, 0x7, 1)), "translated", "a store of fewer than four channels");
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 8, 0, 0, 1)), "image_load with no channels");
-    assert_eq!(refusal(&|a| a.image("image_sample", 4, 0, 8, 0, 0xF, 1)), "image_sample isn't translated yet");
+    assert_eq!(
+        refusal(&|a| gather(a, "image_sample", 8, 0xF, 1)),
+        "image_sample with a sample with implicit derivatives outside a pixel program"
+    );
+    assert_eq!(refusal(&|a| a.image("image_sample_c", 4, 0, 8, 0, 0xF, 1)), "image_sample_c isn't translated yet");
 }
 
 #[test]
@@ -840,7 +845,8 @@ pub(super) fn vs(code: Vec<u32>, wave: Wave, outputs: &[(u8, u8)], inputs: usize
 }
 
 /// The vertex index and instance and a user SGPR in, the position and two parameters out: each parameter as the
-/// pixel input row it's linked to, or its own row, and one no pixel input reads left out.
+/// pixel input row it's linked to, or its own row, and one no pixel input reads left out. Each parameter is four
+/// columns, as the pixel translation's inputs are, whichever components the program exports.
 #[test]
 fn vertex_programs_translate_to_valid_dxil() {
     use Operand::*;
@@ -874,6 +880,9 @@ fn vertex_programs_translate_to_valid_dxil() {
             let t = t.unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(t.user_sgprs, 2);
             check(&format!("vertex-{name}-{wave:?}"), &t);
+            let shader = crate::container::Shader::parse(&t.container).unwrap();
+            let attrs: Vec<u8> = shader.outputs.elements.iter().filter(|e| e.name == "ATTR").map(|e| e.mask).collect();
+            assert!(!attrs.is_empty() && attrs.iter().all(|&m| m == 0xF), "{name}: ATTR masks {attrs:?}");
         }
     }
     let refused = |native: &NativeProgram| translate(native).map_or_else(|e| e.to_string(), |_| "translated".into());

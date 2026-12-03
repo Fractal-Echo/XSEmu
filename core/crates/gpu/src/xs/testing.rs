@@ -4171,8 +4171,8 @@ mod graphics {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
-    /// A title's draws through its graphics list: render targets, viewports, scissors, topology and an index buffer
-    /// from the list's state, each stage's `b0` from its own layout over the graphics root arguments, a non-indexed and
+    /// A title's draws through its graphics list: render targets, viewports, scissors, a depth-bounds range, topology
+    /// and an index buffer from the list's state (the sample mask and Z-order hint taken and dropped), each stage's `b0` from its own layout over the graphics root arguments, a non-indexed and
     /// an indexed draw. The pipeline's shaders are host-built, as the translator has no vertex stage yet.
     #[test]
     fn draws_take_the_lists_state_and_each_stages_root_arguments() {
@@ -4225,12 +4225,18 @@ mod graphics {
             let set_pipeline: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetPipelineState");
             let draw: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32) = call(raw, "DrawInstanced");
             let draw_indexed: unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32) = call(raw, "DrawIndexedInstanced");
+            let depth_bounds: unsafe extern "system" fn(*mut c_void, f32, f32) = call(raw, "OMSetDepthBoundsX");
+            let sample_mask: unsafe extern "system" fn(*mut c_void, u32) = call(raw, "OMSetSampleMaskX");
+            let force_z_order: unsafe extern "system" fn(*mut c_void, u32) = call(raw, "SetPixelShaderDepthForceZOrderX");
             // SAFETY: the methods' shapes, with the test's objects.
             unsafe {
                 clear(raw, rtv, &[0.0, 0.0, 1.0, 1.0], 0, std::ptr::null());
                 targets(raw, 1, &rtv, 0, std::ptr::null());
                 viewports(raw, 1, &D3D12_VIEWPORT { Width: 16.0, Height: 16.0, MaxDepth: 1.0, ..Default::default() });
                 scissors(raw, 1, &windows::Win32::Foundation::RECT { right: 16, bottom: 16, ..Default::default() });
+                depth_bounds(raw, 0.25, 0.75);
+                sample_mask(raw, u32::MAX);
+                force_z_order(raw, 1);
                 topology(raw, 4);
                 set_signature(raw, root.as_raw());
                 set_pipeline(raw, pso.as_raw());
@@ -4242,6 +4248,24 @@ mod graphics {
                 index(raw, &[gpu_address(&indices), 12 | 42 << 32]);
                 draw_indexed(raw, 3, 1, 0, 0, 0);
             }
+            use crate::xs::list::List;
+            // SAFETY: the test's graphics list.
+            let list = unsafe { &*raw.cast::<crate::xs::com::Com<crate::xs::list::GraphicsList>>() };
+            let state = list.inner.rec().draw_state_now();
+            assert_eq!((state.depth_bounds, state.applied), (Some([0.25, 0.75]), true), "the range kept and applied with the draws");
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
+            // SAFETY: a feature query into a struct of its size.
+            let tested = unsafe {
+                super::super::entry::tests::host_device().unwrap().CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS2,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            }
+            .is_ok()
+                && options.DepthBoundsTestSupported.as_bool();
+            let logged = crate::xs::failures::count("ID3D12GraphicsCommandList::OMSetDepthBoundsX", super::super::com::E_NOTIMPL);
+            assert!(!tested || logged == 0, "a host with the test gets the range, not a failure");
             transition(l, &rt, 0x4, 0x800);
             #[repr(C)]
             struct Location {

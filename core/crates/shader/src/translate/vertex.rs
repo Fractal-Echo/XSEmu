@@ -8,7 +8,8 @@
 //! names vertex inputs, which the console's fetch fills from the input layout, is refused by name.
 //!
 //! What it exports: `exp pos0` as `SV_Position`, and `exp param<n>` as the pixel program's input it links to:
-//! `ATTR<row>` at row `row + 1`, as the pixel translation reads input row `row`. The exports go to per-lane export
+//! `ATTR<row>` at row `row + 1`, as the pixel translation reads input row `row`, always four columns as the pixel
+//! translation declares its inputs (a column the program doesn't export is 0). The exports go to per-lane export
 //! slots under EXEC and are stored once at the end. A parameter no pixel input links to isn't stored. The other
 //! position exports (clip and cull distances, the misc vector) and 16-bit exports are refused by name.
 
@@ -32,6 +33,8 @@ pub(super) struct Vertex {
     pub outputs: Vec<Element>,
     /// The export target each output element is stored from.
     targets: Vec<u8>,
+    /// The components the program exports to each target.
+    written: Vec<u8>,
 }
 
 impl Vertex {
@@ -60,6 +63,7 @@ impl Vertex {
         if written[usize::from(POS0)] != 0 {
             v.outputs.push(element("SV_Position", semantic::POSITION, component::F32, 0, 4));
             v.targets.push(POS0);
+            v.written.push(written[usize::from(POS0)]);
         }
         let mut rows: Vec<(u8, u8)> = Vec::new();
         for target in PARAM0..64 {
@@ -75,12 +79,11 @@ impl Vertex {
         }
         rows.sort();
         for (row, target) in rows {
-            let cols = 8 - written[usize::from(target)].leading_zeros() as u8;
-            let mut e = element("ATTR", semantic::ARBITRARY, component::F32, u32::from(row) + 1, cols);
+            let mut e = element("ATTR", semantic::ARBITRARY, component::F32, u32::from(row) + 1, 4);
             e.indices = vec![row.into()];
-            e.usage = written[usize::from(target)];
             v.outputs.push(e);
             v.targets.push(target);
+            v.written.push(written[usize::from(target)]);
         }
         Ok(v)
     }
@@ -194,9 +197,12 @@ impl Ctx<'_, '_> {
         }
         let params = [self.t.i32, self.t.i32, self.t.i32, self.t.i8, self.t.f32];
         let store = self.b.module.declare("dx.op.storeOutput.f32", self.t.void, &params, super::NU);
-        for (id, (e, &target)) in v.outputs.iter().zip(&v.targets).enumerate() {
+        for (id, ((e, &target), &written)) in v.outputs.iter().zip(&v.targets).zip(&v.written).enumerate() {
             for c in (0..e.cols).filter(|c| e.usage & (1 << c) != 0) {
-                let x = self.get(EXPORTS + 4 * Slot::from(target) + Slot::from(c));
+                let x = match written & (1 << c) {
+                    0 => self.i32(0),
+                    _ => self.get(EXPORTS + 4 * Slot::from(target) + Slot::from(c)),
+                };
                 let x = self.bitcast(x, self.t.f32);
                 let args = vec![self.i32(5), self.i32(id as i64), self.i32(0), self.b.module.i8(c.into()), x];
                 self.b.call(store, args);
