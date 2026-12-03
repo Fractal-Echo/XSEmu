@@ -873,7 +873,8 @@ fn store_cases() -> Vec<Case> {
 /// The fp32 minimum and maximum atomics, each thread on its own dwords, through a global address with GLC and through
 /// a V#: every pairing of signs, zeros of both signs, infinities, NaN data, which leaves memory as it is, and NaNs in
 /// memory, which the data replaces. Then 32 lanes at a time on one dword holding a NaN of either sign, whose result
-/// doesn't depend on their order.
+/// doesn't depend on their order; it is checked in memory after the dispatch, since no lane may read it back before the
+/// others have run.
 fn float_atomic_cases() -> Vec<Case> {
     use Operand::*;
     const AT: u64 = 0x3_0000_0000;
@@ -915,10 +916,8 @@ fn float_atomic_cases() -> Vec<Case> {
     a.v("v_lshlrev_b32", 5, &[Int(3), v(5)]);
     a.global("global_atomic_fmax", 0, 2, 5, Some(s(0)), 768);
     a.global("global_atomic_fmin", 0, 2, 5, Some(s(0)), 772);
-    a.global("global_load_dword", 15, 0, 5, Some(s(0)), 768);
-    a.global("global_load_dword", 16, 0, 5, Some(s(0)), 772);
     let code = a.finish();
-    let dump = vec![v(2), v(10), v(11), v(12), v(13), v(14), v(15), v(16)];
+    let dump = vec![v(2), v(10), v(11), v(12), v(13), v(14)];
     let mut memory = targets;
     for nan in [0x7FC0_0000u32, 0xFFC0_0000, 0xFFC0_0000, 0x7FC0_0000] {
         memory.extend(nan.to_le_bytes());
