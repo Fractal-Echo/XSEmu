@@ -74,6 +74,8 @@ pub enum Refusal {
     },
     /// A refusal read back from the translation cache, as its text.
     Kept(&'static str),
+    /// A compute program's dispatch settings the host can't run, by name.
+    Dispatch(&'static str),
 }
 
 impl Refusal {
@@ -93,7 +95,7 @@ impl std::fmt::Display for Refusal {
             Refusal::Form(op, why) => write!(f, "{} with {why}", op.name()),
             Refusal::Hwreg { op, field, value: Some(v), why } => write!(f, "{} of {field} = {v:#x} {why}", op.name()),
             Refusal::Hwreg { op, field, value: None, why } => write!(f, "{} of {field} {why}", op.name()),
-            Refusal::Kept(text) => f.write_str(text),
+            Refusal::Kept(text) | Refusal::Dispatch(text) => f.write_str(text),
         }
     }
 }
@@ -257,6 +259,7 @@ fn translate_with(
     let graphics_users = graphics_users.min(32) as u8;
     let (layout, pixel, vertex, user_sgprs) = match &native.io {
         StageIo::Cs(io) => {
+            group_threads(io)?;
             let layout = if pairs && native.wave == Wave::W64 { Layout::Pairs } else { layout(&program) };
             (layout, None, None, io.user_sgprs())
         }
@@ -320,7 +323,7 @@ fn translate_with(
         cx.refused = refused;
         match (&native.io, &pixel) {
             (StageIo::Cs(io), _) => {
-                cx.threads = io.threads.iter().product();
+                cx.threads = group_threads(io)?;
                 if let Err(e) = cx.prologue(io) {
                     return Err(std::mem::take(&mut cx.refused).with(e));
                 }
@@ -372,7 +375,7 @@ fn translate_with(
         (None, None) => {
             let mut entry = Entry::new(Kind::Compute, MODEL);
             let StageIo::Cs(io) = &native.io else { return Err(Refusal::Stage(native.stage).into()) };
-            entry.threads = [host_threads(layout, io.threads.iter().product()), 1, 1];
+            entry.threads = [host_threads(layout, group_threads(io)?), 1, 1];
             entry.wave_size = Some(32);
             entry
         }
@@ -445,6 +448,22 @@ pub fn layout(program: &Program) -> Layout {
 /// The host group for a console group of `threads`: whole host waves of 32, flat. A console wave is always whole too,
 /// its threads past the group's end with their EXEC bits clear; a host group that ended in part of a wave would leave
 /// that wave's lanes for the host to drop, which not every host does alike.
+/// The threads of a compute program's group, refused by name where the host can't run its dispatch settings: a
+/// group over the host's 1024 threads, or the thread ids of the reserved TIDIG_COMP_CNT = 3.
+fn group_threads(io: &crate::container::native::ComputeIo) -> std::result::Result<u32, Refusal> {
+    if io.thread_id_vgprs() > 3 {
+        return Err(Refusal::Dispatch("thread ids of the reserved TIDIG_COMP_CNT 3"));
+    }
+    let threads = io.threads.iter().fold(1u64, |n, &t| n.saturating_mul(u64::from(t)));
+    if threads > MAX_GROUP_THREADS {
+        return Err(Refusal::Dispatch("a thread group over the host's 1024 threads"));
+    }
+    Ok(threads as u32)
+}
+
+/// The host's largest thread group (D3D12's `D3D12_CS_THREAD_GROUP_MAX_THREADS_PER_GROUP`).
+const MAX_GROUP_THREADS: u64 = 1024;
+
 fn host_threads(layout: Layout, threads: u32) -> u32 {
     match layout {
         Layout::Pairs => threads.div_ceil(64) * 32,
@@ -686,8 +705,8 @@ impl<'m, 'p> Ctx<'m, 'p> {
         // The host group is whole host waves (see `host_threads`): host threads past the console group run with their
         // EXEC bit clear. Console thread 64w + 32s + l is host thread 32w + l, pass s, in pairs; else host thread t.
         let flat = self.op_call("dx.op.flattenedThreadIdInGroup.i32", 96, self.t.i32, &[], RN, &[]);
-        let [x, y, z] = io.threads;
-        let count = self.i32(i64::from(x * y * z));
+        let [x, y, z] = io.threads.map(i64::from);
+        let count = self.i32(x * y * z);
         if self.layout == Layout::Halves {
             let k = self.i32(32);
             let bit = self.b.bin(BinOp::And, flat, k);
@@ -711,8 +730,8 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 Layout::Halves => self.set_mask(EXEC, exec),
                 _ => self.set(EXEC + Slot::from(sub), exec),
             }
-            let (kx, kxy) = (self.i32(x.into()), self.i32(i64::from(x * y)));
-            let ky = self.i32(y.into());
+            let (kx, kxy) = (self.i32(x), self.i32(x * y));
+            let ky = self.i32(y);
             let ids = [
                 self.b.bin(BinOp::URem, t, kx),
                 {
@@ -742,7 +761,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             let ordered = self.b.bin(BinOp::Shl, wave, six);
             let index = self.b.bin(BinOp::Shl, wave, twenty);
             let ids = self.b.bin(BinOp::Or, ordered, index);
-            let waves = self.i32(i64::from((x * y * z).div_ceil(lanes)));
+            let waves = self.i32((x * y * z + lanes - 1) / lanes);
             let value = self.b.bin(BinOp::Or, ids, waves);
             self.set(Slot::from(s), value);
         }

@@ -262,7 +262,7 @@ pub fn translate(
 
 /// The key of `native`'s translation: the build, the stage's parameter links and fetched attributes, every field of
 /// `native` but its code, and its code.
-fn key(native: &NativeProgram, params: Option<&[(u8, u8)]>, attributes: &[Attribute]) -> [u8; 16] {
+pub(crate) fn key(native: &NativeProgram, params: Option<&[(u8, u8)]>, attributes: &[Attribute]) -> [u8; 16] {
     let fields = NativeProgram {
         stage: native.stage,
         wave: native.wave,
