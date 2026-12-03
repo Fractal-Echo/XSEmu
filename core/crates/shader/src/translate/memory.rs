@@ -29,6 +29,12 @@
 //! page's write view (Amendment 2: a page that is written is reached through its UAV). A dword out of range, unmapped
 //! or on a page without a write view is dropped; an atomic there returns 0. With GLC an atomic returns the value
 //! before it.
+//!
+//! Bytes and shorts (`*_load_ubyte`, `sbyte`, `ushort`, `sshort` and their `d16`/`d16_hi` forms, `*_store_byte`,
+//! `short` and their `d16_hi` forms) sit at any byte, a short possibly across two dwords and two pages. A buffer's
+//! range is checked for the element's bytes, all or nothing. A load reads 0 out of range; the D16 forms write the low or
+//! high half of the VGPR and keep the other (RDNA2 ISA, "D16 Instructions"). A store changes only its own bytes, with an
+//! atomic AND and an atomic OR on each dword it touches, since other lanes may write the rest of the dword.
 
 use super::{Ctx, NU, RN, RO, Refusal, Result, Slot, Type, Value};
 use crate::binding::{self, Bindings, directory};
@@ -78,6 +84,19 @@ enum Access {
     Atomic(Atomic),
     /// Loads that many channels of a typed element, unpacked from its format.
     Format(u32),
+    /// Loads a byte or a short (`bytes`), zero- or sign-extended into the VGPR or into the half of it `place` names.
+    Part { bytes: u32, signed: bool, place: Place },
+    /// Stores the low byte or short (`bytes`) of the VGPR, or of its high half.
+    StorePart { bytes: u32, high: bool },
+}
+
+/// Where a byte or short load puts its value: the whole VGPR, or its low or high half (D16, D16_HI) with the other half
+/// kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Whole,
+    Low,
+    High,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,8 +118,9 @@ impl Access {
     /// The VGPRs its data takes.
     fn data(self) -> u32 {
         match self {
-            Access::Load(_) | Access::Format(_) => 0,
+            Access::Load(_) | Access::Format(_) | Access::Part { .. } => 0,
             Access::Store(n) => n,
+            Access::StorePart { .. } => 1,
             Access::Atomic(Atomic::CmpSwap) => 2,
             Access::Atomic(_) => 1,
         }
@@ -110,7 +130,8 @@ impl Access {
     fn results(self, glc: bool) -> u32 {
         match self {
             Access::Load(n) | Access::Format(n) => n,
-            Access::Store(_) => 0,
+            Access::Part { .. } => 1,
+            Access::Store(_) | Access::StorePart { .. } => 0,
             Access::Atomic(_) => u32::from(glc),
         }
     }
@@ -130,6 +151,9 @@ fn access(op: Op) -> Option<Access> {
     if let Some(rest) = name.strip_prefix("buffer_load_format_").or_else(|| name.strip_prefix("tbuffer_load_format_")) {
         let n = ["x", "xy", "xyz", "xyzw"].iter().position(|&c| c == rest)?;
         return Some(Access::Format(n as u32 + 1));
+    }
+    if let Some(part) = name.strip_prefix("buffer_").or_else(|| name.strip_prefix("global_")).and_then(part) {
+        return Some(part);
     }
     for prefix in ["buffer_store_dword", "global_store_dword"] {
         if let Some(rest) = name.strip_prefix(prefix) {
@@ -152,6 +176,28 @@ fn access(op: Op) -> Option<Access> {
         "cmpswap" => Some(Access::Atomic(Atomic::CmpSwap)),
         "fmin" => Some(Access::Atomic(Atomic::Float { max: false })),
         "fmax" => Some(Access::Atomic(Atomic::Float { max: true })),
+        _ => None,
+    }
+}
+
+/// A byte or short load or store, by its name past the unit.
+fn part(rest: &str) -> Option<Access> {
+    let load = |bytes, signed, place| Some(Access::Part { bytes, signed, place });
+    match rest {
+        "load_ubyte" => load(1, false, Place::Whole),
+        "load_sbyte" => load(1, true, Place::Whole),
+        "load_ushort" => load(2, false, Place::Whole),
+        "load_sshort" => load(2, true, Place::Whole),
+        "load_ubyte_d16" => load(1, false, Place::Low),
+        "load_ubyte_d16_hi" => load(1, false, Place::High),
+        "load_sbyte_d16" => load(1, true, Place::Low),
+        "load_sbyte_d16_hi" => load(1, true, Place::High),
+        "load_short_d16" => load(2, false, Place::Low),
+        "load_short_d16_hi" => load(2, false, Place::High),
+        "store_byte" => Some(Access::StorePart { bytes: 1, high: false }),
+        "store_byte_d16_hi" => Some(Access::StorePart { bytes: 1, high: true }),
+        "store_short" => Some(Access::StorePart { bytes: 2, high: false }),
+        "store_short_d16_hi" => Some(Access::StorePart { bytes: 2, high: true }),
         _ => None,
     }
 }
@@ -553,6 +599,13 @@ pub(super) fn buffer(cx: &mut Ctx<'_, '_>, op: Op, b: &Buf) -> Result<()> {
         format_load(cx, &at, format, active, n, b.vdata);
         return Ok(());
     }
+    if let Access::Part { bytes, .. } | Access::StorePart { bytes, .. } = access {
+        let k = cx.i64(bytes.into());
+        let inside = at.holds(cx, k);
+        let ok = cx.b.bin(BinOp::And, inside, active);
+        sub_dword(cx, access, at.address, b.vdata, b.vdata, ok);
+        return Ok(());
+    }
     vector(cx, access, at.address, b.vdata, b.vdata, b.glc, |cx, i| {
         let ok = at.inside(cx, i);
         cx.b.bin(BinOp::And, ok, active)
@@ -642,8 +695,101 @@ pub(super) fn global(cx: &mut Ctx<'_, '_>, op: Op, f: &Flat) -> Result<()> {
     let imm = cx.i64(f.offset.into());
     let address = cx.b.bin(BinOp::Add, address, imm);
     let active = cx.active();
+    if let Access::Part { .. } | Access::StorePart { .. } = access {
+        sub_dword(cx, access, address, f.data, f.vdst, active);
+        return Ok(());
+    }
     vector(cx, access, address, f.data, f.vdst, f.glc, |_, _| active);
     Ok(())
+}
+
+/// A byte or short load or store at `address` (i64, any alignment) in the lanes where `ok` holds: its bytes are in the
+/// dword around `address` and, where they cross its end, the next one. A load reads both dwords (0 where `ok` is false
+/// or a page is unmapped) and shifts the value out; a store clears its bits in each dword it touches with an atomic AND
+/// and sets them with an atomic OR, so lanes writing other bytes of the same dword keep theirs.
+fn sub_dword(cx: &mut Ctx<'_, '_>, access: Access, address: Value, data: u8, vdst: u8, ok: Value) {
+    let low = cx.b.cast(CastOp::Trunc, address, cx.t.i32);
+    let k = cx.i32(3);
+    let low = cx.b.bin(BinOp::And, low, k);
+    let k = cx.i32(3);
+    let bits = cx.b.bin(BinOp::Shl, low, k);
+    match access {
+        Access::Part { bytes, signed, place } => {
+            let end = cx.i32(i64::from(4 - bytes));
+            let crosses = cx.b.cmp(Pred::IUgt, low, end);
+            let next = cx.b.bin(BinOp::And, ok, crosses);
+            let dwords = cx.read_dwords(address, 2, true, |_, i| if i == 0 { ok } else { next });
+            let first = cx.b.bin(BinOp::LShr, dwords[0], bits);
+            let k = cx.i32(32);
+            let rest = cx.b.bin(BinOp::Sub, k, bits);
+            let k = cx.i32(31);
+            let rest = cx.b.bin(BinOp::And, rest, k);
+            let second = cx.b.bin(BinOp::Shl, dwords[1], rest);
+            let zero = cx.i32(0);
+            let aligned = cx.b.cmp(Pred::IEq, bits, zero);
+            let second = cx.b.select(aligned, zero, second);
+            let value = cx.b.bin(BinOp::Or, first, second);
+            let k = cx.i32(i64::from(32 - 8 * bytes));
+            let up = cx.b.bin(BinOp::Shl, value, k);
+            let value = cx.b.bin(if signed { BinOp::AShr } else { BinOp::LShr }, up, k);
+            let old = cx.get(cx.vgpr(vdst));
+            let value = match place {
+                Place::Whole => value,
+                Place::Low => {
+                    let (keep, half) = (cx.i32(0xFFFF_0000), cx.i32(0xFFFF));
+                    let kept = cx.b.bin(BinOp::And, old, keep);
+                    let value = cx.b.bin(BinOp::And, value, half);
+                    cx.b.bin(BinOp::Or, kept, value)
+                }
+                Place::High => {
+                    let (keep, k) = (cx.i32(0xFFFF), cx.i32(16));
+                    let kept = cx.b.bin(BinOp::And, old, keep);
+                    let value = cx.b.bin(BinOp::Shl, value, k);
+                    cx.b.bin(BinOp::Or, kept, value)
+                }
+            };
+            cx.vdst(vdst, value);
+        }
+        Access::StorePart { bytes, high } => {
+            let i64_ty = cx.i64_ty();
+            let mut v = cx.get(cx.vgpr(data));
+            if high {
+                let k = cx.i32(16);
+                v = cx.b.bin(BinOp::LShr, v, k);
+            }
+            let width = (1i64 << (8 * bytes)) - 1;
+            let k = cx.i32(width);
+            let v = cx.b.bin(BinOp::And, v, k);
+            let v = cx.zext(v, i64_ty);
+            let bits = cx.zext(bits, i64_ty);
+            let value = cx.b.bin(BinOp::Shl, v, bits);
+            let k = cx.i64(width);
+            let mask = cx.b.bin(BinOp::Shl, k, bits);
+            for (i, (page, a)) in cx.dword_pages(address, 2).into_iter().enumerate() {
+                let k = cx.i64(32 * i as i64);
+                let part = |cx: &mut Ctx<'_, '_>, x| {
+                    let x = cx.b.bin(BinOp::LShr, x, k);
+                    cx.b.cast(CastOp::Trunc, x, cx.t.i32)
+                };
+                let (value, mask) = (part(cx, value), part(cx, mask));
+                let zero = cx.i32(0);
+                let touched = cx.b.cmp(Pred::INe, mask, zero);
+                let enable = cx.b.bin(BinOp::And, ok, touched);
+                let ones = cx.i32(-1);
+                let clear = cx.b.bin(BinOp::Xor, mask, ones);
+                cx.through_write_view(&page, a, enable, |cx, view, at| {
+                    let undef = cx.b.module.undef(cx.t.i32);
+                    let params = [&[cx.t.handle][..], &[cx.t.i32; 5]].concat();
+                    for (code, operand) in [(1, clear), (2, value)] {
+                        let code = cx.i32(code);
+                        cx.op_call("dx.op.atomicBinOp.i32", 78, cx.t.i32, &params, NU, &[view, code, at, undef, undef, operand]);
+                    }
+                    None
+                });
+            }
+        }
+        _ => unreachable!("only bytes and shorts take this path"),
+    }
 }
 
 /// A vector memory access at `address` (i64) in the lanes and dwords `enable` gives: data from `v[data]` on, results to
@@ -659,6 +805,7 @@ fn vector(
 ) {
     match access {
         Access::Format(_) => unreachable!("typed loads take a V#"),
+        Access::Part { .. } | Access::StorePart { .. } => unreachable!("bytes and shorts take `sub_dword`"),
         Access::Load(n) => {
             let values = cx.read_dwords(address, n, true, |cx, i| enable(cx, i));
             for (i, v) in values.into_iter().enumerate() {

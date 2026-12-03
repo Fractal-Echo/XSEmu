@@ -51,6 +51,9 @@ pub struct Job {
     pub file: Option<Arc<FileState>>,
     pub request: Request,
     pub enqueued: Instant,
+    /// Its destination held writable for write tracking from its start until it is finished
+    /// (`xsemu_memory::watch`): the OS's kernel writes a file read there.
+    pub writing: Option<xsemu_memory::watch::Writing>,
 }
 
 // SAFETY: the request's name pointer is only read on failure, while the title keeps it alive.
@@ -136,7 +139,8 @@ pub fn cancel(queue: &Arc<QueueState>, cancel: impl Fn(u64) -> bool) -> Vec<Job>
 }
 
 /// Reports `job` to its queue and the counters.
-fn finish(job: Job, hresult: i32, started: bool, read: u64, written: u64) {
+fn finish(mut job: Job, hresult: i32, started: bool, read: u64, written: u64) {
+    drop(job.writing.take());
     let p = job.queue.priority_index();
     let latency = job.enqueued.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
     stats::COUNTERS.moved(p, read, written);
@@ -200,7 +204,7 @@ fn settle(engine: &Engine) {
 }
 
 /// Starts `job`'s read, or finishes it at once when it can't run; `Err` when it is finished.
-fn begin(engine: &Engine, job: Job) -> Result<(), i32> {
+fn begin(engine: &Engine, mut job: Job) -> Result<(), i32> {
     let fail = |job: Job, hr: i32| {
         finish(job, hr, true, 0, 0);
         Err(hr)
@@ -209,6 +213,7 @@ fn begin(engine: &Engine, job: Job) -> Result<(), i32> {
         return fail(job, S_OK);
     }
     let plan = job.plan;
+    job.writing = Some(xsemu_memory::watch::writing(plan.destination, u64::from(plan.destination_size)));
     if !writable(plan.destination, plan.destination_size as usize) {
         stats::COUNTERS.unwritable.fetch_add(1, Ordering::Relaxed);
         return fail(job, error::ACCESS_VIOLATION);

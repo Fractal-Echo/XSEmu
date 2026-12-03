@@ -557,6 +557,113 @@ mod resources {
         }
     }
 
+    /// A texture placed on title memory holds the title's tiled bytes, untiled, by the time the
+    /// title's first submit after placing it runs: every subresource, each element where the
+    /// console's layout put it.
+    #[test]
+    fn a_texture_placed_on_title_memory_is_filled_from_its_tiled_bytes() {
+        use crate::formats::xg_layout::{Desc, Surface};
+        let Some(d) = title_device() else { return };
+        let desc = D3D12_RESOURCE_DESC { Width: 96, Height: 40, DepthOrArraySize: 2, MipLevels: 3, ..target(1) };
+        let desc = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..desc };
+        let surface: Surface = crate::xs::states::texture_surface(Desc {
+            dimension: 3,
+            alignment: 0,
+            width: 96,
+            height: 40,
+            slices: 2,
+            mips: 3,
+            format: 28,
+            samples: 1,
+            quality: 0,
+            layout: 0,
+            flags: 0,
+        })
+        .unwrap();
+        let size = (surface.size() as usize).next_multiple_of(0x10000);
+        let mut region = xsemu_memory::Region::reserve(None, size, xsemu_telemetry::Owner::TitleGraphics).unwrap();
+        region.commit(0, size, xsemu_memory::Protect::ReadWrite).unwrap();
+        let tag = |mip: u32, slice: u32, x: u32, y: u32| [x as u8, y as u8, (mip << 4 | slice) as u8, 0xa5];
+        let extent = |mip: u32| (96u32 >> mip, 40u32 >> mip);
+        // SAFETY: the region's committed pages.
+        let tiled = unsafe { std::slice::from_raw_parts_mut(region.base() as *mut u8, size) };
+        for slice in 0..2 {
+            for mip in 0..3 {
+                let (w, h) = extent(mip);
+                for y in 0..h {
+                    for x in 0..w {
+                        let at = surface.element_offset(0, mip, x.into(), y, slice, 0).unwrap().offset as usize;
+                        tiled[at..at + 4].copy_from_slice(&tag(mip, slice, x, y));
+                    }
+                }
+            }
+        }
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreatePlacedResourceX's shape, on memory we own, in PIXEL_SHADER_RESOURCE.
+        let texture = take(unsafe { f(d.as_raw(), region.base(), &desc, 0x80, std::ptr::null(), &IID_RESOURCE, &mut out) }, out);
+        let mut out = std::ptr::null_mut();
+        // SAFETY: as above: a second texture on the same memory, released before the submit fills it.
+        drop(take(unsafe { f(d.as_raw(), region.base(), &desc, 0x80, std::ptr::null(), &IID_RESOURCE, &mut out) }, out));
+        let back = resources::committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(6 * 0x8000), 0x400);
+        #[repr(C)]
+        struct Location {
+            resource: *mut c_void,
+            kind: u32,
+            pad: u32,
+            footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        }
+        let subresources = [(0u32, 0u32), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)];
+        run(&d, DIRECT, |l| {
+            transition(l, &texture, 0x80, 0x800);
+            let copy: unsafe extern "system" fn(*mut c_void, *const Location, u32, u32, u32, *const Location, *const c_void) =
+                call(l.as_raw(), "CopyTextureRegion");
+            for (i, &(mip, _)) in subresources.iter().enumerate() {
+                let (w, h) = extent(mip);
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: i as u64 * 0x8000,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: w,
+                        Height: h,
+                        Depth: 1,
+                        RowPitch: 512,
+                    },
+                };
+                let src = Location {
+                    resource: texture.as_raw(),
+                    kind: 0,
+                    pad: 0,
+                    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: i as u64, ..Default::default() },
+                };
+                let dst = Location { resource: back.as_raw(), kind: 1, pad: 0, footprint };
+                // SAFETY: CopyTextureRegion's shape.
+                unsafe { copy(l.as_raw(), &dst, 0, 0, 0, &src, std::ptr::null()) };
+            }
+            transition(l, &texture, 0x800, 0x80);
+        });
+        // SAFETY: a mapped readback buffer the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back), 6 * 0x8000) };
+        for (i, &(mip, slice)) in subresources.iter().enumerate() {
+            let (w, h) = extent(mip);
+            for y in 0..h {
+                for x in 0..w {
+                    let at = i * 0x8000 + y as usize * 512 + x as usize * 4;
+                    assert_eq!(got[at..at + 4], tag(mip, slice, x, y), "mip {mip}, slice {slice}, ({x}, {y})");
+                }
+            }
+        }
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     #[test]
     fn a_buffer_placed_on_title_memory_is_that_memory() {
         let Some(d) = title_device() else { return };
