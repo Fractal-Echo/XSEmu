@@ -6,9 +6,10 @@
 //! Title memory is host memory at the addresses the host gives, one copy. The host gets each
 //! page's CPU protection only; its console protection, and so its coherency class, is kept with
 //! the reservation for the GPU module's tracking. The bytes the title commits through xmem are
-//! charged to `title.heap` or, for graphics memory, `title.graphics`. The title frees
-//! `XMemVirtualAlloc` memory with `VirtualFree`, so the Core's `VirtualFree` updates those
-//! charges and passes the call on to the host.
+//! charged to `title.heap` or, for graphics memory, `title.graphics`. The console's `VirtualAlloc`
+//! is `XMemVirtualAlloc` for CPU memory, so the title's `VirtualAlloc` goes the same way. The title
+//! frees that memory with `VirtualFree`, so the Core's `VirtualFree` updates those charges and
+//! passes the call on to the host.
 //!
 //! Physical pages and their mappings are `physical.rs`'s; a mappable reservation is a host
 //! placeholder, freed whole with `VirtualFree`. Not here yet: write watch, and the other xmem
@@ -23,8 +24,8 @@ use windows::Win32::Foundation::{HANDLE, SetLastError, WIN32_ERROR};
 use windows::Win32::System::Memory::{
     GetProcessHeap, HEAP_FLAGS, HeapAlloc, HeapCreate, HeapFree, HeapSize, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
     MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
-    MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, VIRTUAL_ALLOCATION_TYPE, VIRTUAL_FREE_TYPE,
-    VirtualAlloc2, VirtualFree, VirtualQuery, VirtualQueryEx,
+    MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, VIRTUAL_ALLOCATION_TYPE,
+    VIRTUAL_FREE_TYPE, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery, VirtualQueryEx,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessId};
 use xsemu_memory::console::ConsoleProtect;
@@ -70,6 +71,7 @@ pub fn exports() -> Vec<Export> {
     ];
     let mut all: Vec<Export> = xmem.iter().map(|&(name, address)| Export { family: "xmem", name, address }).collect();
     for family in ["api-ms-win-core-memory", "kernel32", "kernelbase"] {
+        all.push(Export { family, name: "VirtualAlloc", address: title_virtual_alloc as *const () as u64 });
         all.push(Export { family, name: "VirtualFree", address: virtual_free as *const () as u64 });
         all.push(Export { family, name: "VirtualProtect", address: virtual_protect as *const () as u64 });
     }
@@ -227,6 +229,20 @@ fn follow_free(at: u64, len: u64, free_type: u32) {
 /// protections.
 extern "system" fn xmem_virtual_alloc(base: *mut c_void, size: usize, allocation_type: u32, xmem_flags: u64, protect: u32) -> *mut c_void {
     virtual_alloc(base as u64, size as u64, allocation_type, xmem_flags, protect, 0, None) as *mut c_void
+}
+
+/// `VirtualAlloc`: `XMemVirtualAlloc` for CPU memory, with the same allocation types and console
+/// protections. A reset changes no commitment, so it goes to the host as it is.
+extern "system" fn title_virtual_alloc(base: *mut c_void, size: usize, allocation_type: u32, protect: u32) -> *mut c_void {
+    const MEM_RESET: u32 = 0x8_0000;
+    const MEM_RESET_UNDO: u32 = 0x100_0000;
+    if allocation_type & (MEM_RESET | MEM_RESET_UNDO) != 0 {
+        // SAFETY: the host's VirtualAlloc with the title's own arguments.
+        return unsafe {
+            VirtualAlloc(Some(base.cast_const()), size, VIRTUAL_ALLOCATION_TYPE(allocation_type), PAGE_PROTECTION_FLAGS(protect))
+        };
+    }
+    virtual_alloc(base as u64, size as u64, allocation_type, XMEM_CPU, protect, 0, None) as *mut c_void
 }
 
 /// `XMemVirtualAlloc`, with the default allocator's own alignment and address limit on top of
@@ -862,6 +878,30 @@ mod tests {
             as u64;
         assert!(low != 0 && low + 0x1_0000 <= 1 << 32, "below 4 GB: {low:#x}");
         assert_eq!(virtual_free(low as *mut c_void, 0, MEM_RELEASE.0), 1);
+    }
+
+    #[test]
+    fn the_titles_virtual_alloc_is_title_memory() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        const WRITECOMBINE: u32 = 0x400;
+        let heap = || LEDGER.bytes(Owner::TitleHeap, Domain::Ram);
+        let before = heap();
+        let at = title_virtual_alloc(std::ptr::null_mut(), 0x4_0000, MEM_RESERVE.0, RW) as u64;
+        assert_ne!(at, 0);
+        assert_eq!(title_virtual_alloc((at + 0x1_0000) as *mut c_void, 0x2_0000, MEM_COMMIT.0, RW) as u64, at + 0x1_0000);
+        assert!(heap() - before >= 0x2_0000, "its commits are charged to title.heap");
+        assert_eq!(class(at), Some(Class::Cached));
+        assert_eq!(title_virtual_alloc((at + 0x1_0000) as *mut c_void, 0x1_0000, 0x8_0000, RW) as u64, at + 0x1_0000, "a reset");
+        assert_eq!(virtual_free(at as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert!(heap() - before < 0x2_0000, "and uncharged once freed");
+
+        let before = graphics_ram();
+        let wc = title_virtual_alloc(std::ptr::null_mut(), 0x1_0000, MEM_RESERVE.0 | MEM_COMMIT.0, RW | WRITECOMBINE | GPU_RW) as u64;
+        assert_ne!(wc, 0);
+        assert!(graphics_ram() - before >= 0x1_0000, "memory the GPU reads is title.graphics");
+        assert_eq!(class(wc), Some(Class::WriteCombined));
+        assert_eq!(query(wc).protect, RW | WRITECOMBINE | GPU_RW);
+        assert_eq!(virtual_free(wc as *mut c_void, 0, MEM_RELEASE.0), 1);
     }
 
     #[test]
