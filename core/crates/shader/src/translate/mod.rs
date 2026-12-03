@@ -239,7 +239,7 @@ fn translate_with(
         });
         match host.as_mut() {
             Some(host) => host(words),
-            None => u32::try_from(at).ok(),
+            None => u32::try_from(at).ok().filter(|&at| at < crate::binding::PLAIN_SAMPLERS),
         }
     };
     let images = images::bind(&program, native, &mut place)?;

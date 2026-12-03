@@ -2361,7 +2361,8 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// loads from images the program stores to (typed UAV loads), each lane reading its own texel before and after its
 /// store, and one outside the image; the first image's T# picks Z, Y, X and 1, which a write view leaves to the shader.
 /// Then the same through T#s read at SGPR offsets, which the translation tells apart from the store's as it runs: one
-/// names the stored image, one an image only read. Then samples with static samplers at texel centres, inside and
+/// names the stored image, one an image only read. Then samples with static samplers (built as compilers build them:
+/// `s_movk_i32`, `s_bfm_b32`, `s_mov_b64` and `s_mov_b32` of constants) at texel centres, inside and
 /// outside the images: point with wrap, mirror and clamp, bilinear with clamp and an opaque white border, of 2D, 1D and
 /// 2D array images of float formats, at level 0 and at a level past the image's one mip, and of an integer format.
 fn image_cases() -> Vec<Case> {
@@ -2481,10 +2482,12 @@ fn image_cases() -> Vec<Case> {
         ];
         let mut a = Asm::new();
         prologue(&mut a, 4);
-        let point = [1 << 3 | 2 << 6, 0xFFF << 12, 0, 0];
+        a.sopk("s_movk_i32", Sgpr(48), 1 << 3 | 2 << 6);
+        a.sop2("s_bfm_b32", Sgpr(49), Int(12), Int(12));
+        a.sop1("s_mov_b64", Sgpr(50), Int(0));
         let bilinear = [2 | 6 << 3, 0xFFF << 12, 1 << 20 | 1 << 22, 2 << 30];
-        for (k, x) in point.into_iter().chain(bilinear).enumerate() {
-            a.sop1("s_mov_b32", Sgpr(48 + k as u8), Literal(x));
+        for (k, x) in bilinear.into_iter().enumerate() {
+            a.sop1("s_mov_b32", Sgpr(52 + k as u8), Literal(x));
         }
         a.v("v_and_b32", 40, &[Int(15), v(0)]);
         a.v("v_add_nc_u32", 40, &[Int(-4), v(40)]);

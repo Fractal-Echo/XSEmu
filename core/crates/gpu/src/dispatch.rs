@@ -488,6 +488,9 @@ impl Warp {
         let (sampler_start, sampler_stride) = unsafe {
             (samplers.GetCPUDescriptorHandleForHeapStart().ptr, device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER))
         };
+        if bound.samplers.len() > PLAIN_SAMPLERS as usize {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+        }
         let mut descs = Vec::new();
         for words in bound.samplers {
             let s =
