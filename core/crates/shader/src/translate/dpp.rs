@@ -4,7 +4,8 @@
 //! `fetch_inactive`, is invalid: with `bound_ctrl` it reads 0, else the lane isn't written. A lane whose row is off in
 //! `row_mask`, or whose bank of four lanes is off in `bank_mask`, isn't written. DPP8 picks each lane of 8 by a 3-bit
 //! selector and writes every lane in EXEC, an inactive source reading 0 without `fetch_inactive`. Neither leaves its 16
-//! lanes, so every layout finds the source in its own host wave, at the host lane it reads with `WaveReadLaneAt`.
+//! lanes, so every layout finds the source in its own host wave, at the host lane it reads with `WaveReadLaneAt`; an
+//! invalid source's lane is kept within the row too (a lane past the wave removes WARP's device).
 
 use super::{Ctx, EXEC, Layout, Refusal, Result};
 use crate::dxil::{BinOp, Pred, Value};
@@ -34,12 +35,15 @@ pub(super) fn source(cx: &mut Ctx<'_, '_>, src0: Operand, dpp: &Dpp) -> Result<(
                     let s = cx.b.bin(BinOp::Add, at, k);
                     let sixteen = cx.i32(16);
                     let valid = cx.b.cmp(Pred::IUlt, s, sixteen);
-                    (cx.b.bin(BinOp::Add, h, k), Some(valid))
+                    let s = and(cx, s, 15);
+                    (within(cx, h, 16, s), Some(valid))
                 }
                 0x111..=0x11F => {
                     let k = cx.i32(n);
                     let valid = cx.b.cmp(Pred::IUge, at, k);
-                    (cx.b.bin(BinOp::Sub, h, k), Some(valid))
+                    let s = cx.b.bin(BinOp::Sub, at, k);
+                    let s = and(cx, s, 15);
+                    (within(cx, h, 16, s), Some(valid))
                 }
                 0x121..=0x12F => {
                     let k = cx.i32(n);
