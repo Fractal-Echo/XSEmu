@@ -1,4 +1,4 @@
-//! \`XUser\` (\`IXUserImpl\` and \`IXUserGamertagImpl\`), the Core's own: one offline player, signed in
+//! `XUser` (`IXUserImpl` and `IXUserGamertagImpl`), the Core's own: one offline player, signed in
 //! from the start. The PC's runtime only adds a user its Gaming Services account picker has signed
 //! in for a registered game, so a title it runs adds none and waits at its own sign-in prompt. The
 //! Core's player has no account: nothing it does reaches the network, so its tokens and gamer
@@ -14,14 +14,22 @@ use crate::gameruntime::win::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER,
 use crate::gameruntime::{IUNKNOWN, XUSER};
 use crate::gamesave::{Payload, async_result, run_async};
 
-/// \`IXUserGamertagImpl\`.
+/// `IXUserImpl` 2 to 6; each adds to the one before, so one table answers them all.
+const XUSER_LATER: [u128; 5] = [
+    0xeb9bf948_18dc_4d82_bbcc_40e0a809c4c0,
+    0x1bf2f8c5_d507_4e52_bb05_f726d0e71161,
+    0x079415e3_6727_437f_8e9d_8f8f9b2439f7,
+    0x26f3c674_a2fe_44fa_b6c4_a323bc94ff53,
+    0x5131d685_4394_4ee6_8c18_bfb5d4aef1ff,
+];
+/// `IXUserGamertagImpl`.
 const XUSER_GAMERTAG: u128 = 0xcef4fac0_7676_4a94_a119_4c43f9eb5b74;
 
 const E_GAMEUSER_DEFERRAL_NOT_AVAILABLE: Hresult = 0x8924_5103_u32 as i32;
 const E_GAMEUSER_USER_NOT_FOUND: Hresult = 0x8924_5104_u32 as i32;
-/// \`HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)\`.
+/// `HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)`.
 const E_NOT_SUFFICIENT_BUFFER: Hresult = 0x8007_007a_u32 as i32;
-/// What a call that needs the network fails with: \`HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE)\`.
+/// What a call that needs the network fails with: `HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE)`.
 const E_OFFLINE: Hresult = 0x8007_04cf_u32 as i32;
 
 /// The player's local id, Xbox user id and gamertag.
@@ -29,10 +37,10 @@ const LOCAL_ID: u64 = 1;
 const XUID: u64 = 0x0009_0000_0000_0001;
 const GAMERTAG: &str = "Player";
 
-/// \`XUserState::SignedIn\`, \`XUserAgeGroup::Adult\`.
+/// `XUserState::SignedIn`, `XUserAgeGroup::Adult`.
 const SIGNED_IN: u32 = 0;
 const ADULT: u32 = 3;
-/// \`XUserGamertagComponent\`: classic, modern, modern suffix, unique modern; each one's size
+/// `XUserGamertagComponent`: classic, modern, modern suffix, unique modern; each one's size
 /// with its terminator.
 const GAMERTAG_SIZES: [usize; 4] = [16, 97, 15, 101];
 
@@ -48,16 +56,17 @@ fn known(user: *mut c_void) -> bool {
     user == player()
 }
 
-/// The user object for \`interface\`, or None for an interface the Core doesn't have.
+/// The user object for `interface`, or None for an interface the Core doesn't have.
 pub(crate) fn object(interface: u128) -> Option<*mut c_void> {
     match interface {
         XUSER | IUNKNOWN => Some((&raw const USER).cast_mut().cast()),
+        i if XUSER_LATER.contains(&i) => Some((&raw const USER).cast_mut().cast()),
         XUSER_GAMERTAG => Some((&raw const NAMES).cast_mut().cast()),
         _ => None,
     }
 }
 
-/// The text of a gamertag component, or why it can't be given in \`size\` bytes.
+/// The text of a gamertag component, or why it can't be given in `size` bytes.
 fn gamertag(component: u32) -> Option<&'static str> {
     GAMERTAG_SIZES.get(component as usize).map(|_| if component == 2 { "" } else { GAMERTAG })
 }
@@ -66,7 +75,7 @@ type This = *mut c_void;
 type Handle = *mut c_void;
 type Block = *mut c_void;
 
-/// \`IXUserImpl\`: \`IUnknown\`, then the family's functions in order.
+/// `IXUserImpl6`: `IUnknown`, then the family's functions in order.
 #[repr(C)]
 struct UserTable {
     query_interface: unsafe extern "system" fn(This, *const GUID, *mut *mut c_void) -> Hresult,
@@ -129,9 +138,22 @@ struct UserTable {
     unregister_for_change_event: unsafe extern "system" fn(This, u64, u8) -> u8,
     get_sign_out_deferral: unsafe extern "system" fn(This, *mut *mut c_void) -> Hresult,
     close_sign_out_deferral_handle: unsafe extern "system" fn(This, *mut c_void),
+    add_by_id_with_ui_async: unsafe extern "system" fn(This, u64, Block) -> Hresult,
+    add_by_id_with_ui_result: unsafe extern "system" fn(This, Block, *mut Handle) -> Hresult,
+    get_msa_token_silently_async: unsafe extern "system" fn(This, Handle, u32, *const c_void, Block) -> Hresult,
+    get_msa_token_silently_result: unsafe extern "system" fn(This, Block, usize, *mut c_void, *mut usize) -> Hresult,
+    get_msa_token_silently_result_size: unsafe extern "system" fn(This, Block, *mut usize) -> Hresult,
+    is_store_user: unsafe extern "system" fn(This, Handle) -> u8,
+    remote_connect_set_event_handlers: unsafe extern "system" fn(This, *mut c_void, *const c_void) -> Hresult,
+    remote_connect_cancel_prompt: unsafe extern "system" fn(This, *mut c_void) -> Hresult,
+    spop_prompt_set_event_handlers: unsafe extern "system" fn(This, *mut c_void, *const c_void, *mut c_void) -> Hresult,
+    spop_prompt_complete: unsafe extern "system" fn(This, *mut c_void, u32) -> Hresult,
+    is_sign_out_present: unsafe extern "system" fn(This) -> u8,
+    sign_out_async: unsafe extern "system" fn(This) -> Hresult,
+    sign_out_result: unsafe extern "system" fn(This) -> Hresult,
 }
 
-/// \`IXUserGamertagImpl\`.
+/// `IXUserGamertagImpl`.
 #[repr(C)]
 struct GamertagTable {
     query_interface: unsafe extern "system" fn(This, *const GUID, *mut *mut c_void) -> Hresult,
@@ -187,15 +209,28 @@ static USER: Object<UserTable> = Object {
         unregister_for_change_event,
         get_sign_out_deferral,
         close_sign_out_deferral_handle,
+        add_by_id_with_ui_async,
+        add_by_id_with_ui_result,
+        get_msa_token_silently_async,
+        get_msa_token_silently_result,
+        get_msa_token_silently_result_size,
+        is_store_user,
+        remote_connect_set_event_handlers: no_prompts,
+        remote_connect_cancel_prompt: no_prompt,
+        spop_prompt_set_event_handlers,
+        spop_prompt_complete,
+        is_sign_out_present,
+        sign_out_async: unknown,
+        sign_out_result: unknown,
     },
 };
 
 static NAMES: Object<GamertagTable> = Object { table: &GamertagTable { query_interface, add_ref, release, get_gamertag } };
 
-/// Writes \`value\` through \`out\`, or fails with \`E_POINTER\` for a null one.
+/// Writes `value` through `out`, or fails with `E_POINTER` for a null one.
 ///
 /// # Safety
-/// \`out\` is null or writable.
+/// `out` is null or writable.
 unsafe fn give<T>(out: *mut T, value: T) -> Hresult {
     if out.is_null() {
         return E_POINTER;
@@ -205,10 +240,10 @@ unsafe fn give<T>(out: *mut T, value: T) -> Hresult {
     S_OK
 }
 
-/// Gives the player's handle for a user that is the player, else fails with \`E_GAMEUSER_USER_NOT_FOUND\`.
+/// Gives the player's handle for a user that is the player, else fails with `E_GAMEUSER_USER_NOT_FOUND`.
 ///
 /// # Safety
-/// \`out\` is null or writable.
+/// `out` is null or writable.
 unsafe fn find(found: bool, out: *mut Handle) -> Hresult {
     if out.is_null() {
         return E_POINTER;
@@ -218,10 +253,10 @@ unsafe fn find(found: bool, out: *mut Handle) -> Hresult {
     if found { S_OK } else { E_GAMEUSER_USER_NOT_FOUND }
 }
 
-/// Answers a fact about the player through \`out\`.
+/// Answers a fact about the player through `out`.
 ///
 /// # Safety
-/// \`out\` is null or writable.
+/// `out` is null or writable.
 unsafe fn about<T>(user: Handle, out: *mut T, value: T) -> Hresult {
     if !known(user) {
         return E_INVALIDARG;
@@ -312,6 +347,7 @@ unsafe extern "system" fn get_state(_: This, user: Handle, out: *mut u32) -> Hre
     unsafe { about(user, out, SIGNED_IN) }
 }
 
+/// A slot whose arguments aren't known: it fails without reading them, whatever they are.
 unsafe extern "system" fn unknown(_: This) -> Hresult {
     E_NOTIMPL
 }
@@ -335,7 +371,7 @@ fn resolved(user: Handle, block: Block, identity: *const c_void) -> Hresult {
 /// The size of a failed call's result: none, with the call's failure.
 ///
 /// # Safety
-/// \`size\` is null or writable.
+/// `size` is null or writable.
 unsafe fn no_result_size(block: Block, identity: *const c_void, size: *mut usize) -> Hresult {
     // SAFETY: the caller's out-pointer.
     let hr = unsafe { give(size, 0) };
@@ -460,6 +496,80 @@ unsafe extern "system" fn get_sign_out_deferral(_: This, out: *mut *mut c_void) 
 
 unsafe extern "system" fn close_sign_out_deferral_handle(_: This, _: *mut c_void) {}
 
+/// Adding a user by id adds the player when the id is the player's: there is no one else.
+unsafe extern "system" fn add_by_id_with_ui_async(_: This, id: u64, block: Block) -> Hresult {
+    let result = if id == XUID {
+        (S_OK, Payload::Bytes((player() as usize).to_ne_bytes().to_vec()))
+    } else {
+        (E_GAMEUSER_USER_NOT_FOUND, Payload::None)
+    };
+    run_async(block, add_by_id_with_ui_result as *const c_void, Box::new(move || result))
+}
+
+unsafe extern "system" fn add_by_id_with_ui_result(_: This, block: Block, out: *mut Handle) -> Hresult {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    async_result(block, add_by_id_with_ui_result as *const c_void, size_of::<Handle>(), out.cast(), std::ptr::null_mut())
+}
+
+unsafe extern "system" fn get_msa_token_silently_async(
+    _: This,
+    user: Handle,
+    _options: u32,
+    _scope: *const c_void,
+    block: Block,
+) -> Hresult {
+    offline(user, block, get_msa_token_silently_async as *const c_void)
+}
+
+unsafe extern "system" fn get_msa_token_silently_result(
+    _: This,
+    block: Block,
+    size: usize,
+    buffer: *mut c_void,
+    used: *mut usize,
+) -> Hresult {
+    async_result(block, get_msa_token_silently_async as *const c_void, size, buffer, used)
+}
+
+unsafe extern "system" fn get_msa_token_silently_result_size(_: This, block: Block, size: *mut usize) -> Hresult {
+    // SAFETY: the caller's out-pointer.
+    unsafe { no_result_size(block, get_msa_token_silently_async as *const c_void, size) }
+}
+
+/// The console's answer: its user is always the store's.
+unsafe extern "system" fn is_store_user(_: This, user: Handle) -> u8 {
+    u8::from(known(user))
+}
+
+/// The player never needs a remote-connect or SPOP prompt, so the handlers are never called.
+unsafe extern "system" fn no_prompts(_: This, _queue: *mut c_void, _handlers: *const c_void) -> Hresult {
+    S_OK
+}
+
+unsafe extern "system" fn no_prompt(_: This, _operation: *mut c_void) -> Hresult {
+    S_OK
+}
+
+unsafe extern "system" fn spop_prompt_set_event_handlers(
+    _: This,
+    _queue: *mut c_void,
+    _handler: *const c_void,
+    _context: *mut c_void,
+) -> Hresult {
+    S_OK
+}
+
+unsafe extern "system" fn spop_prompt_complete(_: This, _operation: *mut c_void, _result: u32) -> Hresult {
+    S_OK
+}
+
+/// The player can't be signed out.
+unsafe extern "system" fn is_sign_out_present(_: This) -> u8 {
+    0
+}
+
 unsafe extern "system" fn get_gamertag(_: This, user: Handle, component: u32, size: usize, buffer: *mut u8, used: *mut usize) -> Hresult {
     let Some(text) = gamertag(component).filter(|_| known(user)) else { return E_INVALIDARG };
     if buffer.is_null() {
@@ -468,7 +578,7 @@ unsafe extern "system" fn get_gamertag(_: This, user: Handle, component: u32, si
     if size < text.len() + 1 {
         return E_NOT_SUFFICIENT_BUFFER;
     }
-    // SAFETY: the title's buffer of \`size\` bytes, which holds the text and its terminator.
+    // SAFETY: the title's buffer of `size` bytes, which holds the text and its terminator.
     unsafe {
         std::ptr::copy_nonoverlapping(text.as_ptr(), buffer, text.len());
         buffer.add(text.len()).write(0);
@@ -524,6 +634,8 @@ mod tests {
             assert_eq!((t.get_state)(THIS, p, std::ptr::null_mut()), E_POINTER);
             assert_eq!((t.get_sign_out_deferral)(THIS, &mut out), E_GAMEUSER_DEFERRAL_NOT_AVAILABLE);
             assert_eq!((t.add_async)(THIS, 1, std::ptr::null_mut()), E_INVALIDARG, "an asynchronous call needs a block");
+            assert_eq!((t.is_store_user)(THIS, p), 1);
+            assert_eq!((t.is_sign_out_present)(THIS), 0);
         }
     }
 
@@ -548,7 +660,10 @@ mod tests {
         assert_eq!(object(XUSER), Some((&raw const USER).cast_mut().cast()));
         assert_eq!(object(IUNKNOWN), object(XUSER));
         assert_eq!(object(XUSER_GAMERTAG), Some((&raw const NAMES).cast_mut().cast()));
-        assert_eq!(object(0xeb9bf948_18dc_4d82_bbcc_40e0a809c4c0), None, "IXUserImpl2 isn't the Core's yet");
+        for later in XUSER_LATER {
+            assert_eq!(object(later), object(XUSER), "one table answers IXUserImpl 2 to 6");
+        }
+        assert_eq!(object(0x1234), None);
         let mut out = std::ptr::dangling_mut::<c_void>();
         // SAFETY: this test's id and out-pointer.
         unsafe {
