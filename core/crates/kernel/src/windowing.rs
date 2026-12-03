@@ -11,7 +11,9 @@
 //!   visibility of their own for it, and the title gets `WM_SHOWWINDOW` when it changes. Moving,
 //!   sizing, raising and focusing it change nothing, as on a console; its DPI is 96.
 //! - Keys typed into the Core's window reach it as `WM_KEYDOWN`, `WM_KEYUP` and `WM_CHAR`
-//!   ([`forward_key`], [`forward_char`]).
+//!   (`forward_key`, `forward_char`); the characters are the Core's window's, so the title's own
+//!   `TranslateMessage` makes none from the forwarded keys, and every key it was told is down is
+//!   released when the Core's window loses focus (`release_keys`).
 //!
 //! A child window or a message-only window is the title's own business and passes to the host
 //! untouched. The rules are plain values here, tested on every host; the functions are Windows'.
@@ -99,11 +101,48 @@ pub fn shows(command: i32) -> bool {
     command != SW_HIDE
 }
 
-/// The `lParam` of a forwarded `WM_KEYDOWN` or `WM_KEYUP`: one repeat, the key's scan code, and
-/// for a release the previous-state and transition bits.
-pub fn key_lparam(scan: u32, down: bool) -> isize {
-    let up = if down { 0 } else { (1u32 << 30) | (1u32 << 31) };
-    (1 | ((scan & 0xff) << 16) | up) as isize
+/// The `lParam` of a forwarded `WM_KEYDOWN` or `WM_KEYUP`: one repeat, the key's scan code with
+/// the extended-key bit for an `0xE0` prefix (`scan` as the layout's extended form gives it), the
+/// previous-state bit for a release or an auto-repeat, and the transition bit for a release.
+pub fn key_lparam(scan: u32, down: bool, repeat: bool) -> isize {
+    let extended = if scan & 0xff00 == 0xe000 { 1u32 << 24 } else { 0 };
+    let previous = if !down || repeat { 1u32 << 30 } else { 0 };
+    let transition = if down { 0 } else { 1u32 << 31 };
+    (1 | ((scan & 0xff) << 16) | extended | previous | transition) as isize
+}
+
+/// The keys the title has been told are down, so each gets its release even when the Core's
+/// window loses focus or the overlay takes the keyboard first.
+#[derive(Debug, Default)]
+pub struct Held {
+    keys: Vec<u32>,
+}
+
+impl Held {
+    pub const fn new() -> Held {
+        Held { keys: Vec::new() }
+    }
+
+    /// Marks `vk` down; true when it already was (an auto-repeat).
+    pub fn press(&mut self, vk: u32) -> bool {
+        if self.keys.contains(&vk) {
+            return true;
+        }
+        self.keys.push(vk);
+        false
+    }
+
+    /// Marks `vk` up; true when the title had it down, so it is owed the release.
+    pub fn release(&mut self, vk: u32) -> bool {
+        let held = self.keys.contains(&vk);
+        self.keys.retain(|&k| k != vk);
+        held
+    }
+
+    /// Every key still down, now up.
+    pub fn take(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.keys)
+    }
 }
 
 /// The title's top-level windows by handle, each with the visibility the Core keeps for it.
@@ -149,6 +188,8 @@ impl Windows {
 }
 
 static WINDOWS: Mutex<Windows> = Mutex::new(Windows::new());
+#[cfg_attr(not(windows), allow(dead_code))]
+static HELD: Mutex<Held> = Mutex::new(Held::new());
 
 fn windows() -> std::sync::MutexGuard<'static, Windows> {
     WINDOWS.lock().unwrap_or_else(|e| e.into_inner())
@@ -160,7 +201,7 @@ pub fn is_title_window(hwnd: isize) -> bool {
 }
 
 #[cfg(windows)]
-pub use host::{exports, forward_char, forward_key};
+pub use host::{exports, forward_char, forward_key, release_keys};
 
 #[cfg(windows)]
 mod host {
@@ -168,10 +209,10 @@ mod host {
     use std::ffi::c_void;
 
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, RECT, WPARAM};
-    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetActiveWindow, GetFocus, MAPVK_VK_TO_VSC, MapVirtualKeyW, SetActiveWindow, SetFocus,
+        GetActiveWindow, GetFocus, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, SetActiveWindow, SetFocus,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, CreateWindowExA, CreateWindowExW, DestroyWindow, GetClientRect, GetWindowRect, HMENU, IsWindowVisible,
@@ -179,7 +220,9 @@ mod host {
         SetWindowLongA, SetWindowLongPtrA, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, ShowWindowAsync, WINDOW_EX_STYLE,
         WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_SHOWWINDOW,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GetWindowThreadProcessId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GetAncestor, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, MSG, TranslateMessage, WM_ACTIVATEAPP, WM_SYSKEYDOWN,
+    };
     use windows::core::{PCSTR, PCWSTR};
 
     use super::*;
@@ -187,7 +230,7 @@ mod host {
 
     /// The families and names these functions take over: user32's, by every API set that carries them.
     pub fn exports() -> Vec<Export> {
-        let functions: [(&'static str, u64); 20] = [
+        let functions: [(&'static str, u64); 21] = [
             ("CreateWindowExA", create_window_ex_a as *const () as u64),
             ("CreateWindowExW", create_window_ex_w as *const () as u64),
             ("ShowWindow", show_window as *const () as u64),
@@ -208,6 +251,7 @@ mod host {
             ("GetWindowDpiAwarenessContext", get_window_dpi_awareness_context as *const () as u64),
             ("GetClientRect", get_client_rect as *const () as u64),
             ("GetWindowRect", get_window_rect as *const () as u64),
+            ("TranslateMessage", translate_message as *const () as u64),
         ];
         let families = [
             "user32",
@@ -218,6 +262,8 @@ mod host {
             "ext-ms-win-ntuser-keyboard",
             "ext-ms-win-rtcore-ntuser-keyboard",
             "ext-ms-win-ntuser-dpi",
+            "ext-ms-win-rtcore-ntuser-message",
+            "ext-ms-win-ntuser-message",
             "ext-ms-win-rtcore-ntuser-dpi",
         ];
         families.iter().flat_map(|&family| functions.iter().map(move |&(name, address)| Export { family, name, address })).collect()
@@ -233,7 +279,11 @@ mod host {
     /// focuses its window from `WM_CREATE` gets the same answers.
     fn known(h: isize) -> bool {
         if is_title_window(h) {
-            return true;
+            if alive(h) {
+                return true;
+            }
+            windows().remove(h);
+            return false;
         }
         if h == 0 || CREATING.with(Cell::get) == 0 {
             return false;
@@ -249,6 +299,31 @@ mod host {
             windows().add(h);
         }
         ours
+    }
+
+    /// Whether `h` is still a window of this process: one destroyed inside user32 (by `WM_CLOSE`,
+    /// its thread's end or its owner's) never passes `DestroyWindow` here, and its handle may come
+    /// back as someone else's.
+    fn alive(h: isize) -> bool {
+        let mut pid = 0u32;
+        // SAFETY: queries of any window.
+        unsafe {
+            IsWindow(Some(hwnd(h))).as_bool() && GetWindowThreadProcessId(hwnd(h), Some(&mut pid)) != 0 && pid == GetCurrentProcessId()
+        }
+    }
+
+    /// The title's shown windows that are still alive; the gone ones are forgotten.
+    fn shown_alive() -> Vec<isize> {
+        let shown = windows().shown();
+        let (live, gone): (Vec<isize>, Vec<isize>) = shown.into_iter().partition(|&h| alive(h));
+        gone.into_iter().for_each(|h| windows().remove(h));
+        live
+    }
+
+    /// The top-level window `h` belongs to (itself for a top-level one).
+    fn root(h: isize) -> isize {
+        // SAFETY: a query of any window.
+        unsafe { GetAncestor(hwnd(h), GA_ROOT) }.0 as isize
     }
 
     const GWL_STYLE_INDEX: WINDOW_LONG_PTR_INDEX = WINDOW_LONG_PTR_INDEX(GWL_STYLE);
@@ -271,12 +346,20 @@ mod host {
         let was = windows().set_visible(h, visible)?;
         if was != visible {
             let (w, l) = (WPARAM(usize::from(visible)), LPARAM(0));
-            // SAFETY: a message to the title's own window, which takes WM_SHOWWINDOW from anyone.
-            unsafe {
-                if wait {
-                    SendMessageW(hwnd(h), WM_SHOWWINDOW, Some(w), Some(l));
-                } else {
-                    let _ = SendNotifyMessageW(hwnd(h), WM_SHOWWINDOW, w, l);
+            // Showing a real window activates it, and the title hears its app is active; DefWindowProc
+            // does nothing with WM_ACTIVATEAPP, so nothing takes focus from anyone.
+            let mut messages = vec![(WM_SHOWWINDOW, w)];
+            if visible {
+                messages.push((WM_ACTIVATEAPP, WPARAM(1)));
+            }
+            for (msg, w) in messages {
+                // SAFETY: messages to the title's own window, which takes them from anyone.
+                unsafe {
+                    if wait {
+                        SendMessageW(hwnd(h), msg, Some(w), Some(l));
+                    } else {
+                        let _ = SendNotifyMessageW(hwnd(h), msg, w, l);
+                    }
                 }
             }
         }
@@ -481,7 +564,7 @@ mod host {
     /// Activating or focusing the title's window leaves activation and focus as they are, and
     /// returns the window that had them, as Windows does.
     extern "system" fn set_active_window(h: isize) -> isize {
-        if known(h) {
+        if known(root(h)) {
             // SAFETY: a query of this thread's active window.
             return unsafe { GetActiveWindow() }.0 as isize;
         }
@@ -490,7 +573,7 @@ mod host {
     }
 
     extern "system" fn set_focus(h: isize) -> isize {
-        if known(h) {
+        if h != 0 && known(root(h)) {
             // SAFETY: a query of this thread's focus window.
             return unsafe { GetFocus() }.0 as isize;
         }
@@ -557,26 +640,56 @@ mod host {
         i32::from(done)
     }
 
-    /// A key typed into the Core's window (`vk`, a Windows virtual-key code), posted to every window
-    /// the title has shown.
-    pub fn forward_key(vk: u32, down: bool) {
-        let shown = windows().shown();
-        if shown.is_empty() {
-            return;
+    /// `TranslateMessage`: the keys the Core forwards to the title's windows come with their
+    /// characters already (`forward_char`), so none is made from them here; every other message is
+    /// the host's to translate.
+    extern "system" fn translate_message(msg: *const MSG) -> i32 {
+        // SAFETY: the title's message, read when it gives one.
+        if let Some(m) = unsafe { msg.as_ref() }
+            && (m.message == WM_KEYDOWN || m.message == WM_SYSKEYDOWN)
+            && known(m.hwnd.0 as isize)
+        {
+            return 0;
         }
+        // SAFETY: the title's argument.
+        unsafe { TranslateMessage(msg) }.0
+    }
+
+    fn post_key(vk: u32, down: bool, repeat: bool) {
         // SAFETY: a lookup in the keyboard layout.
-        let scan = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) };
+        let scan = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) };
         let msg = if down { WM_KEYDOWN } else { WM_KEYUP };
-        for h in shown {
+        for h in shown_alive() {
             // SAFETY: posting to the title's window is thread-safe.
-            let _ = unsafe { PostMessageW(Some(hwnd(h)), msg, WPARAM(vk as usize), LPARAM(key_lparam(scan, down))) };
+            let _ = unsafe { PostMessageW(Some(hwnd(h)), msg, WPARAM(vk as usize), LPARAM(key_lparam(scan, down, repeat))) };
+        }
+    }
+
+    /// A key typed into the Core's window (`vk`, a Windows virtual-key code), posted to every window
+    /// the title has shown. A release reaches the title only for a key it was told is down.
+    pub fn forward_key(vk: u32, down: bool) {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if down {
+            let repeat = held.press(vk);
+            post_key(vk, true, repeat);
+        } else if held.release(vk) {
+            post_key(vk, false, false);
+        }
+    }
+
+    /// Releases every key the title was told is down: the Core's window lost focus, or the overlay
+    /// took the keyboard.
+    pub fn release_keys() {
+        let keys = HELD.lock().unwrap_or_else(|e| e.into_inner()).take();
+        for vk in keys {
+            post_key(vk, false, false);
         }
     }
 
     /// A character typed into the Core's window, posted as `WM_CHAR` (UTF-16 units) to every window
     /// the title has shown.
     pub fn forward_char(c: char) {
-        let shown = windows().shown();
+        let shown = shown_alive();
         let mut units = [0u16; 2];
         for &unit in c.encode_utf16(&mut units).iter() {
             for &h in &shown {
@@ -688,14 +801,25 @@ mod host {
 
             forward_key(0x41, true);
             forward_char('a');
-            let mut msg = MSG::default();
-            let mut got = Vec::new();
-            // SAFETY: reads this thread's queue for the title's window.
-            while unsafe { PeekMessageW(&mut msg, Some(hwnd(h)), 0, 0, PM_REMOVE) }.as_bool() {
-                got.push((msg.message, msg.wParam.0));
-            }
-            assert!(got.contains(&(WM_KEYDOWN, 0x41)), "{got:?}");
-            assert!(got.contains(&(WM_CHAR, usize::from(b'a'))), "{got:?}");
+            release_keys();
+            forward_key(0x41, false);
+            let pump = || {
+                let mut msg = MSG::default();
+                let mut got = Vec::new();
+                // SAFETY: reads this thread's queue for the title's window, translating as a title's loop does.
+                while unsafe { PeekMessageW(&mut msg, Some(hwnd(h)), 0, 0, PM_REMOVE) }.as_bool() {
+                    translate_message(&msg);
+                    got.push((msg.message, msg.wParam.0));
+                }
+                got
+            };
+            let mut got = pump();
+            got.extend(pump());
+            assert_eq!(
+                got,
+                vec![(WM_KEYDOWN, 0x41), (WM_CHAR, usize::from(b'a')), (WM_KEYUP, 0x41)],
+                "one character, the Core's, and one release"
+            );
 
             assert_eq!(destroy_window(h), 1);
             assert!(!known(h));
@@ -741,8 +865,23 @@ mod tests {
 
     #[test]
     fn forwarded_keys_carry_a_scan_code_and_release_bits() {
-        assert_eq!(key_lparam(0x1e, true), 0x001e_0001);
-        assert_eq!(key_lparam(0x1e, false) as u32, 0xc01e_0001);
+        assert_eq!(key_lparam(0x1e, true, false), 0x001e_0001);
+        assert_eq!(key_lparam(0x1e, true, true), 0x401e_0001, "an auto-repeat was down before");
+        assert_eq!(key_lparam(0x1e, false, false) as u32, 0xc01e_0001);
+        assert_eq!(key_lparam(0xe04b, true, false), 0x014b_0001, "an arrow is extended, not numpad 4");
+    }
+
+    #[test]
+    fn every_key_the_title_was_told_is_down_is_released_once() {
+        let mut held = Held::new();
+        assert!(!held.press(0x41));
+        assert!(held.press(0x41), "a repeat");
+        assert!(!held.press(0x57));
+        assert!(held.release(0x41));
+        assert!(!held.release(0x41), "released once");
+        assert!(!held.release(0x44), "never told it was down");
+        assert_eq!(held.take(), vec![0x57]);
+        assert!(held.take().is_empty());
     }
 
     #[test]

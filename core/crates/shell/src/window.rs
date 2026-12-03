@@ -195,7 +195,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 return LRESULT(0);
             }
             WM_CHAR => {
-                if let Some(c) = char::from_u32(wparam.0 as u32).filter(|c| !c.is_control()) {
+                if let Some(c) = char::from_u32(wparam.0 as u32) {
                     send(Event::Char(c));
                 }
             }
