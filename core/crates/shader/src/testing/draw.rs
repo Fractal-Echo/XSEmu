@@ -11,9 +11,9 @@ pub const CLEAR_DEPTH: f32 = 0.75;
 /// The triangle's vertices: clip-space positions, each with its own `w` so perspective and linear interpolation differ.
 pub const VERTICES: [[f32; 4]; 3] = [[-1.0, 1.0, 0.5, 1.0], [6.0, 2.0, 1.0, 2.0], [-4.0, -12.0, 2.0, 4.0]];
 
-/// A rectangle's first three corners: the top left, top right and bottom left of the viewport, the triangle covering
-/// its top-left half; [`crate::translate::rect_gs`] adds the bottom right.
-pub const RECT: [[f32; 4]; 3] = [[-1.0, 1.0, 0.25, 1.0], [1.0, 1.0, 0.5, 1.0], [-1.0, -1.0, 0.75, 1.0]];
+/// A rectangle's first three corners: the top left, top right and bottom right of the viewport, the triangle covering
+/// its top-right half; [`crate::translate::rect_gs`] adds the bottom left.
+pub const RECT: [[f32; 4]; 3] = [[-1.0, 1.0, 0.25, 1.0], [1.0, 1.0, 0.5, 1.0], [1.0, -1.0, 0.75, 1.0]];
 
 /// The vertex shader: [`VERTICES`]`[SV_VertexID]` as `SV_Position`, and `attributes[k]` at that vertex as `ATTR<k>`
 /// (row `k + 1`, as the translator reads input row `k`), for a draw of three vertices with no input layout.
