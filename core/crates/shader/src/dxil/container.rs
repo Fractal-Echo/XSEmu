@@ -9,9 +9,13 @@
 //! u32 resource count, u32 bind size, binds          (CBVs, samplers, SRVs, UAVs)
 //! version 1+: u32 string table size, strings        ("\0", arbitrary semantic names, the entry name)
 //!             u32 index count, semantic indices
-//!             u32 16, signature elements            (inputs, outputs)
+//!             u32 16, signature elements            (inputs, outputs, a mesh shader's primitive outputs)
 //!             per output stream: input scalar -> output scalar dependency bits
 //! ```
+//!
+//! A mesh shader has no inputs, so no dependency bits, and it doesn't use the view ID, so no view-ID masks. Its info
+//! starts with the group-shared bytes the module declares, its payload and its most vertices and primitives, and holds
+//! its primitive signature's vectors and its topology where a geometry shader's most vertices go.
 
 use super::entry::{Class, Element, Entry, Kind, UNALLOCATED, component, semantic, shape};
 use super::md5::{md5, validator_hash};
@@ -25,7 +29,10 @@ pub fn build(module: &Module, entry: &Entry) -> Vec<u8> {
         (b"ISG1", signature(&entry.inputs, false)),
         (b"OSG1", signature(&entry.outputs, true)),
     ];
-    parts.push((b"PSV0", psv(entry)));
+    if entry.kind == Kind::Mesh && !entry.primitive_outputs.is_empty() {
+        parts.push((b"PSG1", signature(&entry.primitive_outputs, true)));
+    }
+    parts.push((b"PSV0", psv(entry, module.group_shared_bytes())));
     let mut hash = vec![0u8; 4];
     hash.extend_from_slice(&md5(&bitcode));
     parts.push((b"HASH", hash));
@@ -101,6 +108,7 @@ fn system_value(e: &Element) -> u32 {
         semantic::COVERAGE => 66,
         semantic::STENCIL_REF => 69,
         semantic::BARYCENTRICS => 23,
+        semantic::CULL_PRIMITIVE => 25,
         _ => 0,
     }
 }
@@ -123,35 +131,38 @@ fn min_precision(component: u8) -> u32 {
     }
 }
 
-/// An `ISG1`/`OSG1`/`PSG1` part: one element per row. Outputs record the columns never written, inputs the ones read.
+/// An `ISG1`/`OSG1`/`PSG1` part: one element per row, ordered by stream, register and name as DXC orders them, so the
+/// rows of an element over several registers go between the elements packed beside them. Outputs record the columns
+/// never written, inputs the ones read.
 fn signature(sig: &[Element], output: bool) -> Vec<u8> {
-    let rows: Vec<(&Element, u32)> = sig.iter().flat_map(|e| e.indices.iter().enumerate().map(move |(r, _)| (e, r as u32))).collect();
+    let count: usize = sig.iter().map(|e| e.indices.len()).sum();
+    let base = 8 + 32 * count;
     let mut names: Vec<u8> = Vec::new();
-    let mut name_at = Vec::new();
-    let base = 8 + 32 * rows.len();
-    for (e, _) in &rows {
+    let mut rows = Vec::with_capacity(count);
+    for e in sig {
         let at = find_name(&names, &e.name).unwrap_or_else(|| {
             let at = names.len();
             names.extend_from_slice(e.name.as_bytes());
             names.push(0);
             at
         });
-        name_at.push(base + at);
+        for (r, &index) in e.indices.iter().enumerate() {
+            let register = if e.start_row == UNALLOCATED { u32::MAX } else { e.start_row + r as u32 };
+            rows.push((e, index, register, (base + at) as u32));
+        }
     }
+    rows.sort_by_key(|&(e, _, register, name)| (e.stream, register, name));
     let mut out = Vec::new();
     out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
     out.extend_from_slice(&8u32.to_le_bytes());
-    for ((e, r), name) in rows.iter().zip(name_at) {
+    for (e, index, register, name) in rows {
         let used = e.usage << e.start_col;
         // Outputs record the components never written, over the whole register.
         let rw = if output { !used & 0xF } else { used };
-        let register = if e.start_row == UNALLOCATED { u32::MAX } else { e.start_row + r };
-        let mask = e.mask();
-        for word in [u32::from(e.stream), name as u32, e.indices[*r as usize], system_value(e), register_type(e.component).into(), register]
-        {
+        for word in [u32::from(e.stream), name, index, system_value(e), register_type(e.component).into(), register] {
             out.extend_from_slice(&word.to_le_bytes());
         }
-        out.extend_from_slice(&[mask, rw, 0, 0]);
+        out.extend_from_slice(&[e.mask(), rw, 0, 0]);
         out.extend_from_slice(&min_precision(e.component).to_le_bytes());
     }
     out.extend_from_slice(&names);
@@ -196,7 +207,8 @@ impl Strings {
     }
 }
 
-fn psv(entry: &Entry) -> Vec<u8> {
+/// The `PSV0` part; a mesh shader's records `group_shared`, the bytes of the module's group-shared variables.
+fn psv(entry: &Entry, group_shared: u32) -> Vec<u8> {
     let version = psv_version(entry.validator);
     let mut info = [0u8; 52];
     match entry.kind {
@@ -210,17 +222,27 @@ fn psv(entry: &Entry) -> Vec<u8> {
             info[12] = entry.output_position.into();
             info[26..28].copy_from_slice(&(g.max_vertices as u16).to_le_bytes());
         }
+        Kind::Mesh => {
+            let s = entry.mesh;
+            info[0..4].copy_from_slice(&group_shared.to_le_bytes());
+            info[8..12].copy_from_slice(&s.payload_bytes.to_le_bytes());
+            info[12..14].copy_from_slice(&(s.max_vertices as u16).to_le_bytes());
+            info[14..16].copy_from_slice(&(s.max_primitives as u16).to_le_bytes());
+            info[26] = Entry::vectors(&entry.primitive_outputs, 0) as u8;
+            info[27] = s.topology as u8;
+        }
         _ => {}
     }
     let (min_lanes, max_lanes) = entry.wave_size.map_or((0, u32::MAX), |w| (w, w));
     info[16..20].copy_from_slice(&min_lanes.to_le_bytes());
     info[20..24].copy_from_slice(&max_lanes.to_le_bytes());
-    let sigs = [&entry.inputs, &entry.outputs];
+    let sigs = [&entry.inputs, &entry.outputs, &entry.primitive_outputs];
     let input_vectors = Entry::vectors(&entry.inputs, 0);
     let output_vectors: [u32; 4] = std::array::from_fn(|s| Entry::vectors(&entry.outputs, s as u8));
     info[24] = entry.kind as u8;
     info[28] = entry.inputs.len() as u8;
     info[29] = entry.outputs.len() as u8;
+    info[30] = entry.primitive_outputs.len() as u8;
     info[31] = input_vectors as u8;
     for (s, v) in output_vectors.iter().enumerate() {
         info[32 + s] = *v as u8;
@@ -232,7 +254,7 @@ fn psv(entry: &Entry) -> Vec<u8> {
     let mut indices: Vec<u32> = Vec::new();
     let mut elements = Vec::new();
     for e in sigs.iter().flat_map(|s| s.iter()) {
-        let name = if e.semantic == semantic::ARBITRARY || e.start_row == UNALLOCATED { strings.insert(&e.name) } else { 0 };
+        let name = if e.semantic == semantic::ARBITRARY { strings.insert(&e.name) } else { 0 };
         let index = find_run(&indices, &e.indices).unwrap_or_else(|| {
             indices.extend_from_slice(&e.indices);
             indices.len() - e.indices.len()

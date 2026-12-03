@@ -1,6 +1,7 @@
 //! Draws on the graphics list: the input-assembler, rasterizer and output-merger state, kept on the list ([`DrawState`])
-//! so it carries over when the list is cut into host segments, and `DrawInstanced` and `DrawIndexedInstanced`, which
-//! bind each stage's `b0` and the shared `b1` from the binder (`Recorder::draw`), and `ExecuteIndirect`.
+//! so it carries over when the list is cut into host segments, and `DrawInstanced`, `DrawIndexedInstanced` and
+//! `DispatchMesh`, which bind each stage's `b0` and the shared `b1` from the binder (`Recorder::draw`), and
+//! `ExecuteIndirect`.
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
@@ -9,6 +10,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 
 use super::com::{Com, ComPtr, E_INVALIDARG, E_NOTIMPL, downcast};
 use super::descriptors::{DSV, RTV, ViewRecord, host_view};
@@ -304,9 +306,10 @@ pub(super) fn draw_with(
     site: &'static str,
     start_instance: u32,
     first_vertex: i32,
+    mesh: bool,
     issue: impl FnOnce(&ID3D12GraphicsCommandList),
 ) {
-    match rec(p).draw(start_instance, first_vertex, issue) {
+    match rec(p).draw(start_instance, first_vertex, mesh, issue) {
         Ok(()) => super::activity::add(super::activity::Count::Draw, 1),
         Err((super::compile::COMPILING, _)) => {}
         Err((hr, why)) => {
@@ -319,7 +322,7 @@ pub(super) fn draw_with(
 unsafe extern "system" fn draw_instanced(p: *mut Com<GraphicsList>, vertices: u32, instances: u32, start_vertex: u32, start_instance: u32) {
     // SAFETY: a recording host list.
     let issue = |l: &ID3D12GraphicsCommandList| unsafe { l.DrawInstanced(vertices, instances, start_vertex, start_instance) };
-    draw_with(p, "command list::DrawInstanced", start_instance, start_vertex as i32, issue);
+    draw_with(p, "command list::DrawInstanced", start_instance, start_vertex as i32, false, issue);
 }
 
 unsafe extern "system" fn draw_indexed_instanced(
@@ -333,7 +336,60 @@ unsafe extern "system" fn draw_indexed_instanced(
     // SAFETY: a recording host list.
     let issue =
         |l: &ID3D12GraphicsCommandList| unsafe { l.DrawIndexedInstanced(indices, instances, start_index, base_vertex, start_instance) };
-    draw_with(p, "command list::DrawIndexedInstanced", start_instance, base_vertex, issue);
+    draw_with(p, "command list::DrawIndexedInstanced", start_instance, base_vertex, false, issue);
+}
+
+/// The most groups the host's `DispatchMesh` takes in a row (`D3D12_MS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION`).
+const MESH_GROUPS_IN_A_ROW: u64 = 65535;
+
+/// Why the host can't run a translated mesh shader, asked once (the process has one host device): it needs mesh
+/// shaders (`D3D12_OPTIONS7`), and waves of 32 lanes alone (`D3D12_OPTIONS1`), since a mesh shader can't ask for its
+/// wave size and the translator builds console waves on host waves of 32.
+fn mesh_refused(device: &ID3D12Device) -> Option<&'static str> {
+    static WHY: OnceLock<Option<&'static str>> = OnceLock::new();
+    *WHY.get_or_init(|| {
+        let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        // SAFETY: a valid device and the feature's own structure.
+        let meshes = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut o7).cast(), size_of_val(&o7) as u32) }
+            .is_ok_and(|()| o7.MeshShaderTier.0 >= D3D12_MESH_SHADER_TIER_1.0);
+        if !meshes {
+            return Some("the host has no mesh shaders");
+        }
+        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: as above.
+        let lanes = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32) }
+            .map(|()| (o1.WaveLaneCountMin, o1.WaveLaneCountMax));
+        (lanes != Ok((32, 32))).then_some("the host may run a mesh shader in waves other than 32 lanes")
+    })
+}
+
+/// `DispatchMesh(x, y, z)`: the mesh pipeline's groups, issued as one row of `x * y * z` host groups, since the
+/// translated program takes its console group's index from `SV_GroupID.x` (the console numbers a mesh dispatch's
+/// groups flat, and its programs work out any group coordinates themselves). More groups than one row holds are
+/// dropped by name.
+unsafe extern "system" fn dispatch_mesh(p: *mut Com<GraphicsList>, x: u32, y: u32, z: u32) {
+    const SITE: &str = "command list::DispatchMesh";
+    let groups = u64::from(x) * u64::from(y) * u64::from(z);
+    let refused = match mesh_refused(&rec(p).device().inner.gpu.device) {
+        Some(why) => Some(why.to_string()),
+        None if groups > MESH_GROUPS_IN_A_ROW => {
+            Some(format!("{groups} groups, past the {MESH_GROUPS_IN_A_ROW} one row of host groups holds"))
+        }
+        None => None,
+    };
+    if let Some(why) = refused {
+        super::activity::add(super::activity::Count::DrawDropped, 1);
+        failed(E_NOTIMPL, SITE, || format!("p = {p:?}, groups = {x} x {y} x {z}: {why}; the dispatch is dropped"));
+        return;
+    }
+    let issue = |l: &ID3D12GraphicsCommandList| match l.cast::<ID3D12GraphicsCommandList6>() {
+        // SAFETY: a recording host list with a mesh pipeline set, on a host with mesh shaders.
+        Ok(l6) => unsafe { l6.DispatchMesh(groups as u32, 1, 1) },
+        Err(e) => {
+            failed(e.code().0, SITE, || format!("p = {p:?}: the host list has no DispatchMesh; the dispatch is dropped"));
+        }
+    };
+    draw_with(p, SITE, 0, 0, true, issue);
 }
 
 /// A title buffer's host buffer and the offset `at` bytes into it lands at, for the host to read; `None` for a
@@ -393,7 +449,7 @@ unsafe extern "system" fn execute_indirect(
     // SAFETY: a recording host list; the buffers are the title's, live until the GPU is done with them.
     let issue = |l: &ID3D12GraphicsCommandList| unsafe { l.ExecuteIndirect(&host, max, args, args_at, count, count_at) };
     match kind {
-        Indirect::Draw | Indirect::DrawIndexed => draw_with(p, SITE, 0, 0, issue),
+        Indirect::Draw | Indirect::DrawIndexed => draw_with(p, SITE, 0, 0, false, issue),
         Indirect::Dispatch => match rec(p).dispatch(|l, _| issue(l)) {
             Ok(()) => super::activity::add(super::activity::Count::Dispatch, 1),
             Err((super::compile::COMPILING, _)) => {}
@@ -420,6 +476,7 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("IASetIndexBuffer", set_index_buffer as *const () as usize),
         ("IASetVertexBuffers", set_vertex_buffers as *const () as usize),
         ("DrawInstanced", draw_instanced as *const () as usize),
+        ("DispatchMesh", dispatch_mesh as *const () as usize),
         ("DrawIndexedInstanced", draw_indexed_instanced as *const () as usize),
         ("ExecuteIndirect", execute_indirect as *const () as usize),
     ]

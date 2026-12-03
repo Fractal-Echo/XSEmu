@@ -418,6 +418,45 @@ impl Module {
         GlobalId(self.globals.len() as u32 - 1)
     }
 
+    /// The bytes of every group-shared (address space 3) global, as [`DATALAYOUT`] allocates them; a mesh shader's
+    /// `PSV0` records them.
+    pub fn group_shared_bytes(&self) -> u32 {
+        self.globals.iter().filter(|g| g.addrspace == 3).map(|g| self.layout(g.ty).0).sum::<u64>() as u32
+    }
+
+    /// The size and alignment in bytes of a value of type `ty` in memory under [`DATALAYOUT`], where every scalar
+    /// narrower than 32 bits is aligned to 4 and so takes 4.
+    fn layout(&self, ty: TypeId) -> (u64, u64) {
+        let round = |size: u64, align: u64| (size.next_multiple_of(align), align);
+        match self.type_of_id(ty) {
+            Type::Int(bits) if *bits > 32 => round(u64::from(bits.div_ceil(8)), 8),
+            Type::Int(_) | Type::Half | Type::Float | Type::Pointer(..) => (4, 4),
+            Type::Double => (8, 8),
+            Type::Array(n, t) => {
+                let (size, align) = self.layout(*t);
+                (n * size, align)
+            }
+            Type::Vector(n, t) => {
+                let bits = match self.type_of_id(*t) {
+                    Type::Int(bits) => *bits,
+                    Type::Half => 16,
+                    Type::Double => 64,
+                    _ => 32,
+                };
+                let size = u64::from(n * bits).div_ceil(8);
+                round(size, size.next_power_of_two())
+            }
+            Type::Struct(_, fields) => {
+                let (size, align) = fields.iter().fold((0, 1), |(at, align), &f| {
+                    let (size, a) = self.layout(f);
+                    (u64::next_multiple_of(at, a) + size, u64::max(align, a))
+                });
+                round(size, align)
+            }
+            Type::Void | Type::Label | Type::Metadata | Type::Function(..) => (0, 1),
+        }
+    }
+
     pub fn md(&mut self, md: Md) -> MdId {
         if let Some(&id) = self.md_ids.get(&md) {
             return id;

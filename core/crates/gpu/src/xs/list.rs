@@ -404,11 +404,13 @@ impl Recorder {
 
     /// A draw of the graphics pipeline set, which `issue` records on the host list after each stage's `b0` from its
     /// program's layout and the graphics root arguments, `b1` with the draw's first instance `start_instance` and
-    /// first vertex `first_vertex`, and the draw state the segment doesn't have yet.
+    /// first vertex `first_vertex`, and the draw state the segment doesn't have yet. A `mesh` draw (a mesh dispatch)
+    /// takes a pipeline with a mesh program, any other draw one without.
     pub fn draw(
         &self,
         start_instance: u32,
         first_vertex: i32,
+        mesh: bool,
         issue: impl FnOnce(&ID3D12GraphicsCommandList),
     ) -> Result<(), (Hresult, String)> {
         let pipeline = {
@@ -424,6 +426,10 @@ impl Recorder {
         let Programs::Graphics(stages) = programs else {
             return Err((E_INVALIDARG, "the pipeline set is a compute pipeline".into()));
         };
+        if stages.iter().any(|(stage, _)| *stage == Stage::Mesh) != mesh {
+            let why = if mesh { "the pipeline set has no mesh program" } else { "the pipeline set is a mesh pipeline" };
+            return Err((E_INVALIDARG, why.into()));
+        }
         let mut b0s = Vec::with_capacity(stages.len());
         let mut shared: Option<Bindings> = None;
         for (stage, program) in stages.iter() {

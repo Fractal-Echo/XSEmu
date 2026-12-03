@@ -85,15 +85,7 @@ fn admit(user: *mut c_void) -> Result<(), Hresult> {
     if cfg!(test) {
         return PLAYER.admit(user, |_, _| false, Some);
     }
-    let users = crate::gameruntime::win::users();
-    PLAYER.admit(
-        user,
-        |a, b| users.is_some_and(|u| u.same(a as *mut c_void, b as *mut c_void)),
-        |u| match users {
-            Some(users) => users.duplicate(u as *mut c_void).map(|d| d as usize),
-            None => Some(u),
-        },
-    )
+    PLAYER.admit(user, |a, b| a == b, Some)
 }
 
 struct ContainerHandle {
@@ -214,7 +206,7 @@ fn each_container(containers: &[Container], context: *mut c_void, callback: Cont
 
 /// Blobs read for the title, laid out as the console lays them: the `XGameSaveBlob` array, then
 /// each name, then each blob's bytes, every pointer into the same buffer.
-struct Blobs(Vec<(CString, Vec<u8>)>);
+pub(crate) struct Blobs(Vec<(CString, Vec<u8>)>);
 
 impl Blobs {
     fn read(c: &ContainerHandle, names: Option<Vec<String>>) -> Result<Blobs, Hresult> {
@@ -261,7 +253,7 @@ unsafe fn blob_names(names: *const *const c_char, count: u32) -> Option<Vec<Stri
 }
 
 /// What an asynchronous call leaves for its result.
-enum Payload {
+pub(crate) enum Payload {
     None,
     Bytes(Vec<u8>),
     Blobs(Blobs),
@@ -287,7 +279,7 @@ struct Job {
 
 /// Runs `work` on the title's queue for `async_block`. `identity` names the call, so its
 /// `Result` function can only read a block this call began.
-fn run_async(async_block: *mut c_void, identity: *const c_void, work: Work) -> Hresult {
+pub(crate) fn run_async(async_block: *mut c_void, identity: *const c_void, work: Work) -> Hresult {
     if async_block.is_null() {
         return E_INVALIDARG;
     }
@@ -338,7 +330,13 @@ unsafe extern "system" fn provider_op(op: u32, data: *mut ProviderData) -> Hresu
 }
 
 /// Reads an asynchronous call's result into `buffer`.
-fn async_result(async_block: *mut c_void, identity: *const c_void, size: usize, buffer: *mut c_void, used: *mut usize) -> Hresult {
+pub(crate) fn async_result(
+    async_block: *mut c_void,
+    identity: *const c_void,
+    size: usize,
+    buffer: *mut c_void,
+    used: *mut usize,
+) -> Hresult {
     if async_block.is_null() {
         return E_INVALIDARG;
     }

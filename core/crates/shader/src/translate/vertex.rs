@@ -45,9 +45,12 @@ pub(super) struct Vertex {
     pub outputs: Vec<Element>,
     /// What the fetch loads for each vertex input ([`super::fetch`]).
     pub fetched: Vec<(VsInput, Attribute)>,
-    /// The export slot each output element's column is stored from, or none for 0.
-    sources: Vec<[Option<Slot>; 4]>,
+    /// The export each output element's column is stored from, or none for 0.
+    sources: Vec<[Source; 4]>,
 }
+
+/// The export (target and component) an output's column is stored from, or none for 0.
+pub(super) type Source = Option<(u8, u8)>;
 
 /// `PA_CL_VS_OUT_CNTL`'s fields.
 mod cntl {
@@ -59,9 +62,9 @@ mod cntl {
     pub const VS_OUT_CCDIST1_VEC_ENA: u32 = 1 << 23;
 }
 
-/// The export slot of `target`'s component `c` where the program writes it.
-fn slot(written: &[u8; 64], target: u8, c: u8) -> Option<Slot> {
-    (written[usize::from(target)] & (1 << c) != 0).then(|| EXPORTS + 4 * Slot::from(target) + Slot::from(c))
+/// `target`'s component `c` where the program writes it.
+fn source(written: &[u8; 64], target: u8, c: u8) -> Source {
+    (written[usize::from(target)] & (1 << c) != 0).then_some((target, c))
 }
 
 impl Vertex {
@@ -98,75 +101,7 @@ impl Vertex {
         let mut v = Vertex { fetched: inputs.iter().copied().zip(attributes.iter().copied()).collect(), ..Vertex::default() };
         v.inputs.push(element("SV_VertexID", semantic::VERTEX_ID, component::U32, 0, 1));
         v.inputs.push(element("SV_InstanceID", semantic::INSTANCE_ID, component::U32, 1, 1));
-        if written[usize::from(POS0)] != 0 {
-            v.outputs.push(element("SV_Position", semantic::POSITION, component::F32, 0, 4));
-            v.sources.push(std::array::from_fn(|c| slot(&written, POS0, c as u8)));
-        }
-        let mut rows: Vec<(u8, u8)> = Vec::new();
-        for target in PARAM0..64 {
-            let w = written[usize::from(target)];
-            let Some(&(_, row)) = params.iter().find(|&&(p, _)| p == target - PARAM0) else { continue };
-            if w == 0 {
-                continue;
-            }
-            if rows.iter().any(|&(r, _)| r == row) {
-                return Err(Refusal::Form(Op::Exp, "two parameters linked to one pixel input"));
-            }
-            rows.push((row, target));
-        }
-        rows.sort();
-        let mut next_row = 1;
-        for (row, target) in rows {
-            let mut e = element("ATTR", semantic::ARBITRARY, component::F32, u32::from(row) + 1, 4);
-            e.indices = vec![row.into()];
-            v.outputs.push(e);
-            v.sources.push(std::array::from_fn(|c| slot(&written, target, c as u8)));
-            next_row = u32::from(row) + 2;
-        }
-        let cntl = clip_cntl.unwrap_or(0);
-        if cntl & (cntl::USE_VTX_RENDER_TARGET_INDX | cntl::USE_VTX_VIEWPORT_INDX) != 0 {
-            return Err(Refusal::Form(Op::Exp, "a render target or viewport index from the vertex program"));
-        }
-        if cntl & cntl::USE_VTX_KILL_FLAG != 0 {
-            return Err(Refusal::Form(Op::Exp, "a kill flag from the vertex program"));
-        }
-        let mut distances: Vec<(bool, Option<Slot>)> = Vec::new();
-        let mut cull: Vec<(bool, Option<Slot>)> = Vec::new();
-        let mut target = POS0 + 1 + u8::from(cntl & cntl::VS_OUT_MISC_VEC_ENA != 0);
-        for (k, enable) in [cntl::VS_OUT_CCDIST0_VEC_ENA, cntl::VS_OUT_CCDIST1_VEC_ENA].into_iter().enumerate() {
-            if cntl & enable == 0 {
-                continue;
-            }
-            for c in 0..4u8 {
-                let i = 4 * k as u32 + u32::from(c);
-                let source = slot(&written, target, c);
-                if cntl & (1 << i) != 0 {
-                    distances.push((true, source));
-                } else if cntl & (1 << (8 + i)) != 0 {
-                    cull.push((false, source));
-                }
-            }
-            target += 1;
-        }
-        distances.extend(cull);
-        if next_row + distances.len().div_ceil(4) as u32 > 32 {
-            return Err(Refusal::Form(Op::Exp, "clip or cull distances past output register 31"));
-        }
-        let mut index = [0u32; 2];
-        for (row, packed) in distances.chunks(4).enumerate() {
-            for clip in [true, false] {
-                let Some(first) = packed.iter().position(|d| d.0 == clip) else { continue };
-                let cols = packed.iter().filter(|d| d.0 == clip).count();
-                let (name, semantic) =
-                    if clip { ("SV_ClipDistance", semantic::CLIP_DISTANCE) } else { ("SV_CullDistance", semantic::CULL_DISTANCE) };
-                let mut e = element(name, semantic, component::F32, next_row + row as u32, cols as u8);
-                e.start_col = first as u8;
-                e.indices = vec![index[usize::from(!clip)]];
-                index[usize::from(!clip)] += 1;
-                v.outputs.push(e);
-                v.sources.push(std::array::from_fn(|c| packed.get(first + c).filter(|d| d.0 == clip).and_then(|d| d.1)));
-            }
-        }
+        (v.outputs, v.sources) = outputs(&written, params, clip_cntl.unwrap_or(0))?;
         Ok(v)
     }
 
@@ -182,6 +117,82 @@ impl Vertex {
         let all = if outputs >= 128 { u128::MAX } else { (1u128 << outputs) - 1 };
         vec![all; scalars(&self.inputs) as usize]
     }
+}
+
+/// The outputs the exports `written` (each target's components) make, with the export each column is stored from:
+/// `exp pos0` as `SV_Position`, each parameter `params` links to a pixel input row as `ATTR<row>` at row `row + 1`,
+/// and the clip and cull distances `cntl` (`PA_CL_VS_OUT_CNTL`) places in the position exports past pos0.
+pub(super) fn outputs(written: &[u8; 64], params: &[(u8, u8)], cntl: u32) -> Result<(Vec<Element>, Vec<[Source; 4]>)> {
+    let (mut outputs, mut sources) = (Vec::new(), Vec::new());
+    if written[usize::from(POS0)] != 0 {
+        outputs.push(element("SV_Position", semantic::POSITION, component::F32, 0, 4));
+        sources.push(std::array::from_fn(|c| source(written, POS0, c as u8)));
+    }
+    let mut rows: Vec<(u8, u8)> = Vec::new();
+    for target in PARAM0..64 {
+        let w = written[usize::from(target)];
+        let Some(&(_, row)) = params.iter().find(|&&(p, _)| p == target - PARAM0) else { continue };
+        if w == 0 {
+            continue;
+        }
+        if rows.iter().any(|&(r, _)| r == row) {
+            return Err(Refusal::Form(Op::Exp, "two parameters linked to one pixel input"));
+        }
+        rows.push((row, target));
+    }
+    rows.sort();
+    let mut next_row = 1;
+    for (row, target) in rows {
+        let mut e = element("ATTR", semantic::ARBITRARY, component::F32, u32::from(row) + 1, 4);
+        e.indices = vec![row.into()];
+        outputs.push(e);
+        sources.push(std::array::from_fn(|c| source(written, target, c as u8)));
+        next_row = u32::from(row) + 2;
+    }
+    if cntl & (cntl::USE_VTX_RENDER_TARGET_INDX | cntl::USE_VTX_VIEWPORT_INDX) != 0 {
+        return Err(Refusal::Form(Op::Exp, "a render target or viewport index from the vertex program"));
+    }
+    if cntl & cntl::USE_VTX_KILL_FLAG != 0 {
+        return Err(Refusal::Form(Op::Exp, "a kill flag from the vertex program"));
+    }
+    let mut distances: Vec<(bool, Source)> = Vec::new();
+    let mut cull: Vec<(bool, Source)> = Vec::new();
+    let mut target = POS0 + 1 + u8::from(cntl & cntl::VS_OUT_MISC_VEC_ENA != 0);
+    for (k, enable) in [cntl::VS_OUT_CCDIST0_VEC_ENA, cntl::VS_OUT_CCDIST1_VEC_ENA].into_iter().enumerate() {
+        if cntl & enable == 0 {
+            continue;
+        }
+        for c in 0..4u8 {
+            let i = 4 * k as u32 + u32::from(c);
+            let source = source(written, target, c);
+            if cntl & (1 << i) != 0 {
+                distances.push((true, source));
+            } else if cntl & (1 << (8 + i)) != 0 {
+                cull.push((false, source));
+            }
+        }
+        target += 1;
+    }
+    distances.extend(cull);
+    if next_row + distances.len().div_ceil(4) as u32 > 32 {
+        return Err(Refusal::Form(Op::Exp, "clip or cull distances past output register 31"));
+    }
+    let mut index = [0u32; 2];
+    for (row, packed) in distances.chunks(4).enumerate() {
+        for clip in [true, false] {
+            let Some(first) = packed.iter().position(|d| d.0 == clip) else { continue };
+            let cols = packed.iter().filter(|d| d.0 == clip).count();
+            let (name, semantic) =
+                if clip { ("SV_ClipDistance", semantic::CLIP_DISTANCE) } else { ("SV_CullDistance", semantic::CULL_DISTANCE) };
+            let mut e = element(name, semantic, component::F32, next_row + row as u32, cols as u8);
+            e.start_col = first as u8;
+            e.indices = vec![index[usize::from(!clip)]];
+            index[usize::from(!clip)] += 1;
+            outputs.push(e);
+            sources.push(std::array::from_fn(|c| packed.get(first + c).filter(|d| d.0 == clip).and_then(|d| d.1)));
+        }
+    }
+    Ok((outputs, sources))
 }
 
 /// Which pixel input row each of a vertex program's parameters feeds, as [`super::translate_vertex`] takes them: each
@@ -285,7 +296,7 @@ impl Ctx<'_, '_> {
             for c in (0..e.cols).filter(|c| e.usage & (1 << c) != 0) {
                 let x = match sources[usize::from(c)] {
                     None => self.i32(0),
-                    Some(slot) => self.get(slot),
+                    Some((target, c)) => self.get(EXPORTS + 4 * Slot::from(target) + Slot::from(c)),
                 };
                 let x = self.bitcast(x, self.t.f32);
                 let args = vec![self.i32(5), self.i32(id as i64), self.i32(0), self.b.module.i8(c.into()), x];

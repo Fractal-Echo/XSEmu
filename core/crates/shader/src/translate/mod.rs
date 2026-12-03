@@ -31,6 +31,7 @@ pub mod hwreg;
 mod images;
 mod lds;
 mod memory;
+mod mesh;
 mod packed;
 mod pixel;
 mod rect;
@@ -257,19 +258,25 @@ fn translate_with(
     let graphics_layout = if native.wave == Wave::W64 { Layout::Lower } else { Layout::Wave32 };
     let graphics_users = native.layout.iter().map(|p| u32::from(native.stage.user_sgpr(p.user_data)) + p.sgprs).max().unwrap_or(0);
     let graphics_users = graphics_users.min(32) as u8;
-    let (layout, pixel, vertex, user_sgprs) = match &native.io {
+    let compute_layout = if pairs && native.wave == Wave::W64 { Layout::Pairs } else { layout(&program) };
+    let (layout, pixel, vertex, mesh, user_sgprs) = match &native.io {
         StageIo::Cs(io) => {
             group_threads(io)?;
-            let layout = if pairs && native.wave == Wave::W64 { Layout::Pairs } else { layout(&program) };
-            (layout, None, None, io.user_sgprs())
+            (compute_layout, None, None, None, io.user_sgprs())
         }
         StageIo::Ps { inputs, input_addr, exports, .. } => {
-            (graphics_layout, Some(pixel::Pixel::new(&program, inputs, *input_addr, exports, !dump.is_empty())?), None, graphics_users)
+            let p = pixel::Pixel::new(&program, inputs, *input_addr, exports, !dump.is_empty())?;
+            (graphics_layout, Some(p), None, None, graphics_users)
         }
         StageIo::Vs { inputs, outputs, clip_cntl } if native.stage == HwStage::Vs => {
             let own = vertex::own_rows(outputs);
             let v = vertex::Vertex::new(&program, inputs, params.unwrap_or(&own), attributes, *clip_cntl)?;
-            (graphics_layout, None, Some(v), graphics_users)
+            (graphics_layout, None, Some(v), None, graphics_users)
+        }
+        StageIo::Ms(io) => {
+            let own = vertex::own_rows(&io.outputs);
+            let m = mesh::Mesh::new(&program, io, params.unwrap_or(&own))?;
+            (compute_layout, None, None, Some(m), graphics_users)
         }
         _ => return Err(Refusal::Stage(native.stage).into()),
     };
@@ -339,14 +346,25 @@ fn translate_with(
                 cx.fetch(&v.fetched);
                 cx.end_prologue();
             }
+            _ if let Some(m) = &mesh => {
+                cx.threads = m.threads;
+                cx.mesh_prologue(m, user_sgprs);
+            }
             _ => return Err(Refusal::Stage(native.stage).into()),
         }
         cx.pixel = pixel.clone();
         cx.vertex = vertex.clone();
+        let exit = mesh.as_ref().map(|_| cx.add_exit());
+        cx.mesh_exit = exit;
         for block in program.rpo() {
             if let Err(e) = cx.block(block as usize) {
                 return Err(std::mem::take(&mut cx.refused).with(e));
             }
+        }
+        if let (Some(m), Some(exit)) = (&mesh, exit)
+            && let Err(e) = cx.mesh_epilogue(m, exit)
+        {
+            return Err(std::mem::take(&mut cx.refused).with(e));
         }
         if !cx.refused.0.is_empty() {
             return Err(std::mem::take(&mut cx.refused));
@@ -355,6 +373,15 @@ fn translate_with(
         (cx.b.finish(), double_ext)
     };
     let mut entry = match (&pixel, &vertex) {
+        _ if let Some(m) = &mesh => {
+            let mut entry = Entry::new(Kind::Mesh, MODEL);
+            entry.threads = [host_threads(layout, m.threads), 1, 1];
+            entry.mesh = m.info;
+            entry.outputs = m.outputs.clone();
+            entry.primitive_outputs = m.primitive_outputs.clone();
+            entry.output_position = m.position();
+            entry
+        }
         (_, Some(v)) => {
             let mut entry = Entry::new(Kind::Vertex, MODEL);
             entry.inputs = v.inputs.clone();
@@ -380,6 +407,9 @@ fn translate_with(
             entry
         }
     };
+    if entry.kind == Kind::Mesh {
+        crate::dxil::mesh::limits(&entry, m.group_shared_bytes()).map_err(|why| Refusal::Form(Op::Exp, why))?;
+    }
     if user_sgprs > 0 || code_address {
         let mut cb = Resource::new(Class::Cbv, shape::CBUFFER, 0, 0, 1);
         cb.size = user_data_bytes(user_sgprs, code_address);
@@ -623,6 +653,11 @@ pub(crate) struct Ctx<'m, 'p> {
     pixel: Option<pixel::Pixel>,
     /// A vertex program's signatures and exports.
     vertex: Option<vertex::Vertex>,
+    /// A mesh program's end block, every console end block's successor; the console thread each host lane is in each
+    /// pass; and the groupshared dword its counts are kept in, once declared.
+    mesh_exit: Option<usize>,
+    mesh_threads: Vec<Value>,
+    mesh_counts: Option<Value>,
     threads: u32,
     /// The instruction being translated, for refusals.
     pub op: Op,
@@ -682,6 +717,9 @@ impl<'m, 'p> Ctx<'m, 'p> {
             dump: Vec::new(),
             pixel: None,
             vertex: None,
+            mesh_exit: None,
+            mesh_threads: Vec::new(),
+            mesh_counts: None,
             threads: 0,
             op: Op::SNop,
             double_ext: false,
@@ -695,8 +733,24 @@ impl<'m, 'p> Ctx<'m, 'p> {
         self.program.blocks.len()
     }
 
-    /// The registers the hardware sets before the first instruction.
-    fn prologue(&mut self, io: &crate::container::native::ComputeIo) -> Result<()> {
+    /// A block after the program's end blocks, which they branch to instead of returning: its index.
+    fn add_exit(&mut self) -> usize {
+        let ends: Vec<usize> = (0..self.program.blocks.len()).filter(|&i| matches!(self.program.blocks[i].term, Term::End)).collect();
+        let entry = self.exit[self.prologue_index()];
+        self.first.push(entry);
+        let block = self.b.new_block();
+        self.first.push(block);
+        self.preds.push(ends);
+        self.exit.push(block);
+        self.filled.push(false);
+        self.sealed.push(false);
+        self.incomplete.push(Vec::new());
+        self.first.len() - 1
+    }
+
+    /// EXEC for a group of `count` console threads, and the console thread each host lane is in each pass (two in
+    /// pairs), with the host's flat thread index.
+    fn group(&mut self, count: u32) -> (Value, Vec<Value>) {
         self.lane = self.op_call("dx.op.waveGetLaneIndex", 111, self.t.i32, &[], RO, &[]);
         let one = self.i32(1);
         self.lane_bit = self.b.bin(BinOp::Shl, one, self.lane);
@@ -705,14 +759,14 @@ impl<'m, 'p> Ctx<'m, 'p> {
         // The host group is whole host waves (see `host_threads`): host threads past the console group run with their
         // EXEC bit clear. Console thread 64w + 32s + l is host thread 32w + l, pass s, in pairs; else host thread t.
         let flat = self.op_call("dx.op.flattenedThreadIdInGroup.i32", 96, self.t.i32, &[], RN, &[]);
-        let [x, y, z] = io.threads.map(i64::from);
-        let count = self.i32(x * y * z);
+        let count = self.i32(i64::from(count));
         if self.layout == Layout::Halves {
             let k = self.i32(32);
             let bit = self.b.bin(BinOp::And, flat, k);
             self.half = Some(self.b.cmp(Pred::INe, bit, zero));
         }
         let subs: u8 = if self.layout == Layout::Pairs { 2 } else { 1 };
+        let mut threads = Vec::new();
         for sub in 0..subs {
             let t = if self.layout == Layout::Pairs {
                 let k = self.i32(!31);
@@ -730,6 +784,16 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 Layout::Halves => self.set_mask(EXEC, exec),
                 _ => self.set(EXEC + Slot::from(sub), exec),
             }
+            threads.push(t);
+        }
+        (flat, threads)
+    }
+
+    /// The registers the hardware sets before the first instruction.
+    fn prologue(&mut self, io: &crate::container::native::ComputeIo) -> Result<()> {
+        let (flat, threads) = self.group(group_threads(io)?);
+        let [x, y, z] = io.threads.map(i64::from);
+        for (sub, t) in (0u8..).zip(threads) {
             let (kx, kxy) = (self.i32(x), self.i32(x * y));
             let ky = self.i32(y);
             let ids = [
@@ -966,6 +1030,10 @@ impl<'m, 'p> Ctx<'m, 'p> {
                 let c = self.cond(cond);
                 self.b.cond_br(c, self.first[taken as usize], self.first[next as usize]);
             }
+            Term::End if let Some(exit) = self.mesh_exit => {
+                self.write_dump();
+                self.b.br(self.first[exit]);
+            }
             Term::End => {
                 self.write_dump();
                 if let Some(p) = self.pixel.clone() {
@@ -1007,6 +1075,10 @@ impl<'m, 'p> Ctx<'m, 'p> {
         match &inst.fields {
             _ if hwreg::accesses(inst.op) => hwreg::lower(self, inst),
             Fields::Sop2 { .. } | Fields::Sop1 { .. } | Fields::Sopk { .. } | Fields::Sopc { .. } => scalar::lower(self, inst),
+            Fields::Sopp { simm16 } if inst.op == Op::SSendmsg && self.mesh_exit.is_some() && *simm16 == mesh::ALLOC_REQ => {
+                self.mesh_alloc();
+                Ok(())
+            }
             Fields::Sopp { .. } => self.sopp(inst.op),
             Fields::Smem(s) => memory::smem(self, inst.op, s),
             Fields::Valu(v) if !vector::once(inst.op) => self.per_lane(|cx| vector::lower(cx, inst.op, v)),
@@ -1017,6 +1089,10 @@ impl<'m, 'p> Ctx<'m, 'p> {
             Fields::Flat(f) if inst.op.format() == Format::Global => self.per_lane(|cx| memory::global(cx, inst.op, f)),
             Fields::Mimg(m) => self.per_lane(|cx| images::lower(cx, inst.op, m)),
             Fields::Ds(d) => self.per_lane(|cx| lds::lower(cx, inst.op, d)),
+            Fields::Exp(e) if self.mesh_exit.is_some() => self.per_lane(|cx| {
+                cx.mesh_export(e.target, e.enable, e.src);
+                Ok(())
+            }),
             Fields::Exp(e) if self.pixel.is_some() || self.vertex.is_some() => self.export(e),
             Fields::Vintrp { vdst, vsrc, attr, chan } if self.pixel.is_some() => self.interp(inst.op, *vsrc, *chan, *attr, *vdst),
             _ => Err(Refusal::Op(inst.op)),

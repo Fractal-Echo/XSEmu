@@ -5,14 +5,16 @@
 
 use super::module::{Const, FuncId, MdId, Module, Type, TypeId, Value};
 
-/// The shader's stage, with DXIL's shader kind numbers. Tessellation, mesh and amplification stages need state of their
-/// own in the metadata and `PSV0`, and come with the translator's support for them.
+/// The shader's stage, with DXIL's shader kind numbers. Tessellation and amplification stages need state of their own
+/// in the metadata and `PSV0`, and come with the translator's support for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Pixel = 0,
     Vertex = 1,
     Geometry = 2,
     Compute = 5,
+    /// Shader model 6.5 and up, with its state in [`Entry::mesh`].
+    Mesh = 13,
 }
 
 impl Kind {
@@ -22,6 +24,7 @@ impl Kind {
             Kind::Vertex => "vs",
             Kind::Geometry => "gs",
             Kind::Compute => "cs",
+            Kind::Mesh => "ms",
         }
     }
 }
@@ -44,6 +47,7 @@ pub mod semantic {
     pub const DEPTH: u8 = 17;
     pub const STENCIL_REF: u8 = 20;
     pub const BARYCENTRICS: u8 = 28;
+    pub const CULL_PRIMITIVE: u8 = 30;
 }
 
 /// DXIL's component types.
@@ -182,6 +186,25 @@ pub struct GeometryInfo {
     pub output_topology: u32,
 }
 
+/// A mesh shader's output topology, with DXIL's numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Topology {
+    Line = 1,
+    #[default]
+    Triangle = 2,
+}
+
+/// A mesh shader's state, in its metadata and `PSV0`: the most vertices and primitives one group outputs, what they
+/// form, and the payload it reads from an amplification shader (0 with none). Its thread-group size is
+/// [`Entry::threads`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MeshInfo {
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub topology: Topology,
+    pub payload_bytes: u32,
+}
+
 /// Pixel shader facts the runtime reads from `PSV0`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PixelInfo {
@@ -198,11 +221,15 @@ pub struct Entry {
     pub validator: (u32, u32),
     pub name: String,
     pub inputs: Vec<Element>,
+    /// A mesh shader's per-vertex outputs, like any other stage's outputs.
     pub outputs: Vec<Element>,
+    /// A mesh shader's per-primitive outputs (`PSG1`); empty for every other stage.
+    pub primitive_outputs: Vec<Element>,
     /// In `dx.resources` order within each class: each resource's ID is its position among its class.
     pub resources: Vec<Resource>,
     pub threads: [u32; 3],
-    /// The lanes per wave the shader needs (`WaveSize`), when it depends on them.
+    /// The lanes per wave the shader needs (`WaveSize`), when it depends on them. Only a compute shader can pin them;
+    /// the host may run a mesh shader in waves of 32 or 64 lanes.
     pub wave_size: Option<u32>,
     /// The shader flags of the entry's metadata.
     pub flags: u64,
@@ -210,6 +237,7 @@ pub struct Entry {
     pub features: u64,
     pub pixel: PixelInfo,
     pub geometry: GeometryInfo,
+    pub mesh: MeshInfo,
     pub output_position: bool,
     /// For each input scalar (`row * 4 + column`), the output scalars of stream 0 it contributes to.
     pub dependencies: Vec<u128>,
@@ -217,6 +245,7 @@ pub struct Entry {
 
 impl Entry {
     pub fn new(kind: Kind, model: u32) -> Self {
+        debug_assert!(kind != Kind::Mesh || model >= 5, "a mesh shader needs shader model 6.5");
         Entry {
             kind,
             model,
@@ -224,6 +253,7 @@ impl Entry {
             name: "main".to_owned(),
             inputs: Vec::new(),
             outputs: Vec::new(),
+            primitive_outputs: Vec::new(),
             resources: Vec::new(),
             threads: [0; 3],
             wave_size: None,
@@ -231,6 +261,7 @@ impl Entry {
             features: 0,
             pixel: PixelInfo::default(),
             geometry: GeometryInfo::default(),
+            mesh: MeshInfo::default(),
             output_position: false,
             dependencies: Vec::new(),
         }
@@ -277,7 +308,7 @@ impl Entry {
         if let Some(state) = self.view_id_state(m) {
             m.named_md("dx.viewIdState", vec![state]);
         }
-        let sigs = [signature_md(m, &self.inputs), signature_md(m, &self.outputs), None];
+        let sigs = [signature_md(m, &self.inputs), signature_md(m, &self.outputs), signature_md(m, &self.primitive_outputs)];
         let sigs = sigs.iter().any(Option::is_some).then(|| m.md_node(sigs.to_vec()));
         let props = self.properties_md(m);
         let f = m.md_value(Value::Func(func));
@@ -356,6 +387,15 @@ impl Entry {
             let threads = self.threads.map(|t| Some(m.md_i32(t.into())));
             ops.push(Some(m.md_node(threads.to_vec())));
         }
+        if self.kind == Kind::Mesh {
+            let s = self.mesh;
+            ops.push(Some(m.md_i32(9)));
+            let threads = self.threads.map(|t| Some(m.md_i32(t.into())));
+            let threads = m.md_node(threads.to_vec());
+            let state = [s.max_vertices, s.max_primitives, s.topology as u32, s.payload_bytes].map(|v| Some(m.md_i32(v.into())));
+            ops.push(Some(m.md_node([&[Some(threads)][..], &state].concat())));
+        }
+        debug_assert!(self.kind == Kind::Compute || self.wave_size.is_none(), "WaveSize is only for compute shaders");
         if let Some(lanes) = self.wave_size {
             ops.push(Some(m.md_i32(11)));
             let lanes = m.md_i32(lanes.into());
@@ -365,7 +405,8 @@ impl Entry {
     }
 
     /// The serialized view-ID state: input scalars, then for each output stream (four in a geometry shader, whose
-    /// streams past 0 are empty) its scalars and, for each input scalar, the bit mask of the outputs it reaches.
+    /// streams past 0 are empty) its scalars and, for each input scalar, the bit mask of the outputs it reaches. A mesh
+    /// shader, which has no inputs, ends with its primitive outputs' scalars.
     fn view_id_state(&self, m: &mut Module) -> Option<MdId> {
         if self.kind == Kind::Compute {
             return None;
@@ -380,6 +421,9 @@ impl Entry {
         }
         if self.kind == Kind::Geometry {
             state.extend([0; 3]);
+        }
+        if self.kind == Kind::Mesh {
+            state.push(Self::scalars(&self.primitive_outputs));
         }
         let i32_ty = m.int(32);
         let ty = m.ty(Type::Array(state.len() as u64, i32_ty));
