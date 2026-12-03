@@ -48,6 +48,13 @@ jobs:
           Expand-Archive "$dir.zip" $dir
           "XSEMU_WARP_DLL=$dir\build\native\bin\x64\d3d10warp.dll" >> $env:GITHUB_ENV
           "XSEMU_REQUIRE_WARP=1" >> $env:GITHUB_ENV
+      # The gpu crate's own tests run their device under the D3D12 debug layer (XSEMU_D3D12_DEBUG), and those that
+      # record GPU work fail on any error it reports; the layer is a Windows optional feature.
+      - name: D3D12 debug layer
+        shell: pwsh
+        run: |
+          Add-WindowsCapability -Online -Name "Tools.Graphics.DirectX~~~~0.0.1.0"
+          "XSEMU_D3D12_DEBUG=1" >> $env:GITHUB_ENV
       - run: cargo test --workspace --locked -- --skip translated_programs_compute_what_the_reference_does
       - run: cargo test -p xsemu-gpu --test dispatch --test translated --locked -- --nocapture
         timeout-minutes: 20

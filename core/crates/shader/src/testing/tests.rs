@@ -266,3 +266,20 @@ fn the_reference_exports_under_exec_and_keeps_the_valid_mask() {
         assert_eq!(f(p.values[8][0]), (x % 8 != 1).then_some(0.05 * xf - 1.0), "pixel {x}");
     }
 }
+
+#[test]
+fn the_reference_flushes_fp32_denormals_as_the_mode_says() {
+    for case in cases().into_iter().filter(|c| c.name.starts_with("mode-")) {
+        let flush = case.name.contains("ftz");
+        for t in [0, 1, 31, 63] {
+            let denorm = t << 4;
+            let half = f32::from_bits(0x0080_0000 | t) * 0.5;
+            let want = if flush {
+                vec![0xC0, 0, 0, 0, if half.is_subnormal() { 0 } else { half.to_bits() }, 0x0100_0000, 0x0100_0000]
+            } else {
+                vec![0xF0, 3, 3 * denorm, 2 * denorm, half.to_bits(), 0x0120_0000, 0x0120_0000]
+            };
+            assert_eq!(dump_of(&case, 0, t), want, "{} thread {t}", case.name);
+        }
+    }
+}

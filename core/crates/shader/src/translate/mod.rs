@@ -24,6 +24,7 @@ pub mod coverage;
 pub mod descriptors;
 mod dpp;
 mod formats;
+pub mod hwreg;
 mod images;
 mod memory;
 mod pixel;
@@ -54,6 +55,13 @@ pub enum Refusal {
     Op(Op),
     /// An instruction form the translator doesn't take (an operand kind or a modifier), with the instruction.
     Form(Op, &'static str),
+    /// A hardware register access the host can't take: the field, the value written when it is a constant, and why.
+    Hwreg {
+        op: Op,
+        field: hwreg::Field,
+        value: Option<u32>,
+        why: &'static str,
+    },
 }
 
 impl std::fmt::Display for Refusal {
@@ -63,6 +71,8 @@ impl std::fmt::Display for Refusal {
             Refusal::Cfg(e) => write!(f, "control flow: {e}"),
             Refusal::Op(op) => write!(f, "{} isn't translated yet", op.name()),
             Refusal::Form(op, why) => write!(f, "{} with {why}", op.name()),
+            Refusal::Hwreg { op, field, value: Some(v), why } => write!(f, "{} of {field} = {v:#x} {why}", op.name()),
+            Refusal::Hwreg { op, field, value: None, why } => write!(f, "{} of {field} {why}", op.name()),
         }
     }
 }
@@ -133,10 +143,12 @@ fn translate_with(native: &NativeProgram, dump: &[Operand], pairs: bool) -> Resu
     heap_slots.sort_unstable();
     heap_slots.dedup();
     let code_address = reads_code_address(&program);
+    let mode = hwreg::scan(&program)?;
+    let attrs: Vec<Attr> = pixel.iter().flat_map(|_| pixel::MAIN.iter().copied()).chain(mode.denorm()).collect();
     let mut m = Module::new();
     let t = Types::new(&mut m);
     let (main, double_ext) = {
-        let b = m.define("main", t.void, &[], if pixel.is_some() { pixel::MAIN } else { &[] });
+        let b = m.define("main", t.void, &[], &attrs);
         let mut cx = Ctx::new(b, t, &program, layout);
         cx.dump = dump.to_vec();
         cx.images = images;
@@ -337,6 +349,8 @@ pub(crate) struct Ctx<'m, 'p> {
     user_data: Option<Value>,
     /// Whether the program reads its code's address, and the address (i64) once the prologue has read it.
     reads_code_address: bool,
+    /// The float mode bits written so far, in program order ([`hwreg`]).
+    pub mode: hwreg::Mode,
     code_address: Option<Value>,
     /// The dword offset, in the program's code, of the instruction after the one being translated.
     next: u32,
@@ -393,6 +407,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             lane_bit: undef,
             user_data: None,
             reads_code_address: false,
+            mode: hwreg::Mode::default(),
             code_address: None,
             next: 0,
             active: None,
@@ -651,6 +666,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
         self.active = None;
         self.op = inst.op;
         match &inst.fields {
+            _ if hwreg::accesses(inst.op) => hwreg::lower(self, inst),
             Fields::Sop2 { .. } | Fields::Sop1 { .. } | Fields::Sopk { .. } | Fields::Sopc { .. } => scalar::lower(self, inst),
             Fields::Sopp { .. } => self.sopp(inst.op),
             Fields::Smem(s) => memory::smem(self, inst.op, s),

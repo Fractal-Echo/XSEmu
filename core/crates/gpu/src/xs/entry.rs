@@ -208,6 +208,19 @@ pub(crate) mod tests {
     use crate::xs::abi::{IID_DEVICE, IID_DEVICE8, IID_GRAPHICS_COMMAND_LIST};
     use crate::xs::com::{E_NOINTERFACE, Unknown};
 
+    /// The test device's info queue, with `XSEMU_D3D12_DEBUG` set (Windows CI): the runtime checks
+    /// every call the Core makes, and [`assert_no_debug_errors`] fails a test on any error or
+    /// corruption it reported. The tests share one device, so an error may surface in a test other
+    /// than the one that caused it; the message names the call.
+    static INFO: Mutex<Option<crate::debug_layer::Info>> = Mutex::new(None);
+
+    /// Fails the test on any error the D3D12 debug layer reported (with `XSEMU_D3D12_DEBUG`);
+    /// nothing without it.
+    pub(crate) fn assert_no_debug_errors() {
+        let errors = INFO.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(crate::debug_layer::Info::take).unwrap_or_default();
+        assert!(errors.is_empty(), "the D3D12 debug layer reported:\n{}", errors.join("\n"));
+    }
+
     /// Prints SKIPPED with `why`, for a test this host can't run; fails the test instead where
     /// `XSEMU_REQUIRE_WARP` is set (Windows CI), so a skip there never passes as a run.
     pub(crate) fn skip(why: &str) {
@@ -230,8 +243,17 @@ pub(crate) mod tests {
                         panic!("XSEMU_WARP_DLL ({}) doesn't load: {e}", path.to_string_lossy());
                     }
                 }
+                let debug = std::env::var_os("XSEMU_D3D12_DEBUG").is_some();
+                if debug {
+                    crate::debug_layer::enable().unwrap_or_else(|e| panic!("XSEMU_D3D12_DEBUG is set: {e}"));
+                }
                 match Gpu::new(true).or_else(|_| Gpu::new(false)) {
-                    Ok(gpu) => *host = Some(Host { gpu, raytracing: false }),
+                    Ok(gpu) => {
+                        if debug {
+                            *INFO.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::debug_layer::Info::new(&gpu.device));
+                        }
+                        *host = Some(Host { gpu, raytracing: false })
+                    }
                     Err(e) => {
                         skip(&format!("no D3D12 adapter ({e})"));
                         return None;

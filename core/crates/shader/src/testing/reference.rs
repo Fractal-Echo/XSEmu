@@ -243,6 +243,9 @@ struct State {
     exported: Exported,
     /// Source 0 of the current instruction as its DPP read it in each lane: `None` where the lane isn't written.
     dpp: Option<Vec<Option<u32>>>,
+    /// The float mode (`MODE` bits 0-7) as written so far, and which of its bits a write has set.
+    mode: u32,
+    mode_known: u32,
 }
 
 fn err<T>(what: impl std::fmt::Display) -> Result<T, String> {
@@ -304,6 +307,14 @@ fn last_set(x: u32) -> u32 {
     if x == 0 { u32::MAX } else { x.leading_zeros() }
 }
 
+/// Whether the operation's result is an fp32 value, which flushes when the float mode says so.
+fn float_result(name: &str) -> bool {
+    match name.strip_prefix("v_cvt_") {
+        Some(rest) => rest.starts_with("f32_"),
+        None => name.ends_with("_f32") && !name.starts_with("v_cmp") && !name.starts_with("v_frexp_exp"),
+    }
+}
+
 fn sign_bits(x: u32) -> u32 {
     if x == 0 || x == u32::MAX { u32::MAX } else { (x ^ ((x as i32 >> 31) as u32)).leading_zeros() }
 }
@@ -321,6 +332,8 @@ impl State {
             pixel: false,
             exported: Exported::default(),
             dpp: None,
+            mode: 0,
+            mode_known: 0,
         }
     }
 
@@ -443,6 +456,8 @@ impl State {
                         "s_cbranch_execz" => self.exec() == 0,
                         "s_cbranch_execnz" => self.exec() != 0,
                         "s_nop" | "s_waitcnt" | "s_barrier" | "s_sleep" | "s_setprio" | "s_clause" => false,
+                        "s_denorm_mode" => self.set_mode(name, 0xF0, u32::from(*simm16 & 0xF) << 4)?,
+                        "s_round_mode" => self.set_mode(name, 0xF, u32::from(*simm16 & 0xF))?,
                         _ => return err(missing(name)),
                     };
                     pc = if taken { target } else { next };
@@ -451,6 +466,7 @@ impl State {
                 Fields::Sop2 { sdst, src0, src1 } => self.sop2(name, *sdst, *src0, *src1)?,
                 Fields::Sop1 { sdst, .. } if name == "s_getpc_b64" => self.swrite64(*sdst, super::CODE_ADDRESS + 4 * next as u64)?,
                 Fields::Sop1 { sdst, src0 } => self.sop1(name, *sdst, *src0)?,
+                Fields::Sopk { sdst, simm16, imm32 } if name.contains("etreg") => self.hwreg(name, *sdst, *simm16, *imm32)?,
                 Fields::Sopk { sdst, simm16, .. } => self.sopk(name, *sdst, *simm16)?,
                 Fields::Sopc { src0, src1 } => self.sopc(name, *src0, *src1)?,
                 Fields::Valu(v) => self.valu(inst.op, v)?,
@@ -492,8 +508,8 @@ impl State {
             if exec & (1 << l) == 0 {
                 continue;
             }
-            let s = f32::from_bits(self.v[l][usize::from(vsrc)]);
-            let d = f32::from_bits(self.v[l][usize::from(vdst)]);
+            let s = self.input(self.v[l][usize::from(vsrc)]);
+            let d = self.input(self.v[l][usize::from(vdst)]);
             let r = match (name, vsrc) {
                 ("v_interp_p1_f32", _) => p10.mul_add(s, p0),
                 ("v_interp_p2_f32", _) => p20.mul_add(s, d),
@@ -1030,6 +1046,47 @@ impl State {
         self.swrite(d, r)
     }
 
+    /// `s_setreg_b32`, `s_setreg_imm32_b32` and `s_getreg_b32`: the float mode, and the flat scratch base, which nothing
+    /// the reference runs reads.
+    fn hwreg(&mut self, name: &str, d: Operand, simm16: u16, imm32: Option<u32>) -> Result<(), String> {
+        let (id, offset, size) = (simm16 & 0x3F, u32::from(simm16 >> 6 & 0x1F), u32::from(simm16 >> 11) + 1);
+        let mask = ((1u64 << size) - 1) as u32;
+        match (name, id) {
+            ("s_getreg_b32", 1) if (self.mode_known >> offset) & mask == mask => self.swrite(d, (self.mode >> offset) & mask),
+            ("s_setreg_b32" | "s_setreg_imm32_b32", 1) => {
+                let v = match imm32 {
+                    Some(v) => v,
+                    None => self.sread(d)?,
+                };
+                self.set_mode(name, mask << offset, (v & mask) << offset).map(drop)
+            }
+            ("s_setreg_b32" | "s_setreg_imm32_b32", 20 | 21) => Ok(()),
+            _ => err(format!("{name} of hwreg {id} [{offset}:{}]", offset + size)),
+        }
+    }
+
+    /// Sets the float mode's `bits` to `value`: rounding to nearest even, and fp32 denormals kept or flushed both ways.
+    fn set_mode(&mut self, name: &str, bits: u32, value: u32) -> Result<bool, String> {
+        self.mode = (self.mode & !bits) | value;
+        self.mode_known |= bits;
+        let (mode, known) = (self.mode, self.mode_known);
+        if known & !0xFF != 0 || mode & 0xF != 0 || (known & 0x30 != 0 && known & 0x30 != 0x30) || !matches!(mode & 0x30, 0 | 0x30) {
+            return err(format!("{name} sets a float mode the reference doesn't take ({mode:#x})"));
+        }
+        Ok(false)
+    }
+
+    /// An fp32 operand as an operation reads it: flushed to zero where the mode says.
+    fn input(&self, bits: u32) -> f32 {
+        let x = f32::from_bits(bits);
+        if self.flushes() && x.is_subnormal() { 0.0f32.copysign(x) } else { x }
+    }
+
+    /// Whether fp32 denormals flush to zero.
+    fn flushes(&self) -> bool {
+        self.mode_known & 0x30 == 0x30 && self.mode & 0x30 == 0
+    }
+
     fn sopc(&mut self, name: &str, s0: Operand, s1: Operand) -> Result<(), String> {
         let stem = &name[2..];
         self.scc = if let Some(rest) = stem.strip_prefix("cmp_") {
@@ -1109,7 +1166,10 @@ impl State {
                 results.push(None);
                 continue;
             }
-            let (r, bit) = if compare { (None, self.cmp(name, v, l)?) } else { self.lane(name, v, l)? };
+            let (mut r, bit) = if compare { (None, self.cmp(name, v, l)?) } else { self.lane(name, v, l)? };
+            if self.flushes() && float_result(name) {
+                r = r.map(|x| if f32::from_bits(x).is_subnormal() { x & 0x8000_0000 } else { x });
+            }
             if bit {
                 bits |= 1 << l;
             }
@@ -1190,7 +1250,7 @@ impl State {
     }
 
     fn f(&self, v: &Valu, i: usize, l: usize) -> Result<f32, String> {
-        let mut x = f32::from_bits(self.u(v, i, l)?);
+        let mut x = self.input(self.u(v, i, l)?);
         if (v.abs >> i) & 1 != 0 {
             x = x.abs();
         }
@@ -1250,7 +1310,7 @@ impl State {
     fn lane(&self, name: &str, v: &Valu, l: usize) -> Result<(Option<u32>, bool), String> {
         let u = |i: usize| self.u(v, i, l);
         let f = |i: usize| self.f(v, i, l);
-        let k = || v.k.map(f32::from_bits).ok_or("a missing constant");
+        let k = || v.k.map(|k| self.input(k)).ok_or("a missing constant");
         let u24 = |x: u32| u64::from(x & 0xFF_FFFF);
         let i24 = |x: u32| i64::from(sext(x & 0xFF_FFFF, 24));
         let lane_bit = |o: Option<Operand>| -> Result<bool, String> { Ok((self.mask_src(o.ok_or("a missing mask")?)? >> l) & 1 != 0) };
@@ -1343,7 +1403,7 @@ impl State {
             "v_fma_f32" => f(0)?.mul_add(f(1)?, f(2)?).to_bits(),
             "v_mad_f32" => (f(0)? * f(1)? + f(2)?).to_bits(),
             "v_fmac_f32" | "v_mac_f32" => {
-                let d = f32::from_bits(self.v[l][usize::from(v.vdst)]);
+                let d = self.input(self.v[l][usize::from(v.vdst)]);
                 if name == "v_fmac_f32" { f(0)?.mul_add(f(1)?, d) } else { f(0)? * f(1)? + d }.to_bits()
             }
             "v_madmk_f32" => (f(0)? * k()? + f(1)?).to_bits(),
