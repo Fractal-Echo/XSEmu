@@ -22,6 +22,12 @@ fn get(c: &AtomicU64) -> u64 {
     c.load(Ordering::Relaxed)
 }
 
+/// `n` and `word`, plural unless `n` is 1.
+fn count(n: impl Into<u64>, word: &str) -> String {
+    let n = n.into();
+    if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") }
+}
+
 fn ms(nanos: u64) -> String {
     format!("{:.1} ms", nanos as f64 / 1e6)
 }
@@ -47,7 +53,7 @@ fn traps() -> Section {
     let (summary, mode) = match unimplemented::mode() {
         Mode::Stop => ("kernel.traps = stop".to_owned(), "stop: the first call the Core lacks ends the run, by name"),
         Mode::Log => (
-            format!("kernel.traps = log · {} calls, {calls} times", logged.len()),
+            format!("kernel.traps = log · {}, {}", count(logged.len() as u64, "call"), count(calls, "time")),
             "log: a call the Core lacks gets its failure and is counted",
         ),
     };
@@ -67,7 +73,8 @@ fn gpu_failures() -> Section {
     }
     let sites = failures::sites();
     let total: u64 = sites.iter().map(|s| s.2).sum();
-    let summary = if sites.is_empty() { "none".to_owned() } else { format!("{} sites, {total} failures", sites.len()) };
+    let summary =
+        if sites.is_empty() { "none".to_owned() } else { format!("{}, {}", count(sites.len() as u64, "site"), count(total, "failure")) };
     let mut rows = Vec::new();
     listed(&mut rows, sites.into_iter().map(|(site, hr, n)| Row::alert(site, format!("{:#010x} x{n}", hr as u32))));
     section("GPU failures", summary, rows)
@@ -111,7 +118,7 @@ fn storage() -> Section {
     if get(&c.unwritable) > 0 {
         rows.push(Row::alert("refused: destination the CPU can't write", format!("x{}", get(&c.unwritable))));
     }
-    section("DirectStorage", format!("{requests} requests, {in_flight} in flight, {failed} failed"), rows)
+    section("DirectStorage", format!("{}, {in_flight} in flight, {failed} failed", count(requests, "request")), rows)
 }
 
 fn audio() -> Section {
@@ -175,7 +182,7 @@ fn audio() -> Section {
         ));
     }
     rows.push(Row::new("output", "none yet (no audio.output), so nothing to underrun"));
-    section("Audio", format!("{voices_on} XMA voices, {} decoding", ms(busy)), rows)
+    section("Audio", format!("{}, {} decoding", count(voices_on, "XMA voice"), ms(busy)), rows)
 }
 
 fn sources() -> Section {
@@ -231,6 +238,7 @@ mod tests {
     fn a_long_list_says_how_many_it_left_out() {
         let mut rows = Vec::new();
         listed(&mut rows, (0..LIST + 3).map(|i| Row::new(i.to_string(), "")));
+        assert_eq!((count(1u64, "site"), count(2u64, "site")), ("1 site".to_owned(), "2 sites".to_owned()));
         assert_eq!(rows.len(), LIST + 1);
         assert_eq!(rows[LIST].value, "and 3 more");
     }
