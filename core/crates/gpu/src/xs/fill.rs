@@ -160,6 +160,7 @@ impl Fills {
     pub fn run(&self, device: &ID3D12Device) -> Option<(ID3D12Fence, u64)> {
         let _scope = owner_scope(Owner::TitleGraphics);
         let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        let started = std::time::Instant::now();
         let fresh = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
         // Every page written under any watched texture, taken once: textures can share pages.
         let mut pages = BTreeSet::new();
@@ -191,18 +192,39 @@ impl Fills {
             }
         }
         self.watched.lock().unwrap_or_else(|e| e.into_inner()).extend(fresh);
+        let mut counted = Counted { started, taking: started.elapsed(), textures: 0, pages: pages.len() as u64 };
         if host.is_none() && !due.is_empty() {
             *host = Host::new(device).inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: the texture fill queue: {e}")).ok();
         }
         let host = host.as_mut()?;
         host.retire();
-        if !due.is_empty()
-            && let Err(e) = host.fill(device, &due)
-        {
-            eprintln!("xsemu-core: d3d12_xs: filling placed textures: {e}");
+        if !due.is_empty() {
+            match host.fill(device, &due) {
+                Ok(()) => counted.textures = due.len() as u64,
+                Err(e) => eprintln!("xsemu-core: d3d12_xs: filling placed textures: {e}"),
+            }
         }
+        drop(counted);
         // SAFETY: a valid fence.
         (unsafe { host.fence.GetCompletedValue() } < host.value).then(|| (host.fence.clone(), host.value))
+    }
+}
+
+/// A submit's fill work, added to `gpu.activity` when it ends, however it ends.
+struct Counted {
+    started: std::time::Instant,
+    taking: std::time::Duration,
+    textures: u64,
+    pages: u64,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        use super::activity::{Count, add};
+        add(Count::Filled, self.textures);
+        add(Count::FillPages, self.pages);
+        add(Count::FillTakeUs, self.taking.as_micros() as u64);
+        add(Count::FillUs, self.started.elapsed().as_micros() as u64);
     }
 }
 
@@ -250,6 +272,7 @@ impl Host {
         unsafe { upload.Map(0, None, Some(&mut at))? };
         // SAFETY: the mapping is `total` bytes and nothing else uses it until the copy is recorded.
         let out = unsafe { std::slice::from_raw_parts_mut(at.cast::<u8>(), total as usize) };
+        let untiling = std::time::Instant::now();
         for (r, _, surface, footprints) in &plans {
             // SAFETY: `plan` checked that the title's bytes under the texture are readable.
             let tiled = unsafe { std::slice::from_raw_parts(r.inner.address as *const u8, surface.size() as usize) };
@@ -259,6 +282,7 @@ impl Host {
                 }
             }
         }
+        super::activity::add(super::activity::Count::FillUntileUs, untiling.elapsed().as_micros() as u64);
         // SAFETY: as above.
         unsafe { upload.Unmap(0, None) };
         // SAFETY: a valid device; the list records only resources alive until its flight retires.
