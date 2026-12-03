@@ -1,18 +1,29 @@
 //! The shader translator checked by running what it writes: every case of `xsemu_shader::testing::suite` (hand-written
-//! programs and generated ones, 32-lane and 64-lane in halves and in pairs) translated with the test dump, dispatched on
-//! WARP, and its registers compared with the reference interpreter's. Without WARP at shader model 6.6 with 32-lane
-//! waves, or without `dxil.dll`, it prints SKIPPED, unless `XSEMU_REQUIRE_WARP` is set (CI sets it).
+//! programs and generated ones, 32-lane and 64-lane in halves and in pairs, and pixel programs drawn over a row of
+//! pixels) translated with the test dump, dispatched or drawn on WARP, and its registers compared with the reference
+//! interpreter's. Without WARP at shader model 6.6 with 32-lane
+//! waves, or without `dxil.dll`, it prints SKIPPED, unless `XSEMU_REQUIRE_WARP` is set (CI sets it). With
+//! `XSEMU_DISPATCH_HARDWARE` set it runs on the first hardware adapter instead (`dispatch::hardware`), by hand.
 #![cfg(windows)]
 
 use std::collections::BTreeMap;
 
 use xsemu_gpu::dispatch::{TitleMemory, Warp};
-use xsemu_shader::testing::{Case, suite};
+use xsemu_shader::container::HwStage;
+use xsemu_shader::testing::{Case, draw, suite};
+use xsemu_shader::translate::PIXEL_DUMP_WIDTH;
 
 /// Runs `container` with the case's user data and title memory, and returns the dump and the memory after it.
 fn run(warp: &Warp, container: &[u8], case: &Case) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
     let memory: Vec<_> = case.memory.iter().map(|(address, bytes)| TitleMemory { address: *address, bytes }).collect();
-    warp.run_with(container, &case.user_data, &memory, case.out_bytes(), [case.groups, 1, 1])
+    match case.stage() {
+        HwStage::Ps => {
+            let attributes = case.pixel.as_ref().map(|p| p.attributes.clone()).unwrap_or_default();
+            let vertex = draw::cover(&attributes);
+            warp.draw_with(&vertex, container, &case.user_data, &memory, case.out_bytes(), [PIXEL_DUMP_WIDTH, 1])
+        }
+        _ => warp.run_with(container, &case.user_data, &memory, case.out_bytes(), [case.groups, 1, 1]),
+    }
 }
 
 fn differs(warp: &Warp, case: &Case) -> Result<bool, String> {
@@ -49,7 +60,10 @@ fn first_difference(warp: &Warp, case: &Case) -> String {
 
 #[test]
 fn translated_programs_compute_what_the_reference_does() {
-    let warp = match xsemu_gpu::dispatch::warp() {
+    let device =
+        if std::env::var_os("XSEMU_DISPATCH_HARDWARE").is_some() { xsemu_gpu::dispatch::hardware() } else { xsemu_gpu::dispatch::warp() };
+    eprintln!("device: {}", device.as_ref().map_or("none", |d| d.caps.adapter.as_str()));
+    let warp = match device {
         Ok(warp) => warp,
         Err(e) if std::env::var_os("XSEMU_REQUIRE_WARP").is_none() => {
             eprintln!("SKIPPED: {e}");
@@ -57,14 +71,25 @@ fn translated_programs_compute_what_the_reference_does() {
         }
         Err(e) => panic!("XSEMU_REQUIRE_WARP is set: {e}"),
     };
+    // WARP's perspective-correct SV_Barycentrics come out as b_k / sum(b_j / w_j), without the 1 / w_k of their own
+    // vertex (they don't sum to 1), so they're checked against the triangle's only on hardware.
+    let perspective = warp.caps.warp.as_os_str().is_empty();
+    if !perspective {
+        eprintln!("perspective barycentrics aren't checked on WARP");
+    }
     let mut ran = BTreeMap::<String, (u32, u32)>::new();
     let mut failures = Vec::new();
     let mut with_memory = 0;
     for case in suite() {
-        let layout = format!("{:?}", case.layout().expect("every case goes into blocks"));
+        let layout = case.layout().expect("every case goes into blocks");
+        let layout = if case.pixel.is_some() { format!("pixel {layout:?}") } else { format!("{layout:?}") };
         eprintln!("{} ({layout})", case.name);
         let translated = case.translate().unwrap_or_else(|e| panic!("{}: {e}", case.name));
-        let verdict = run(warp, &translated.container, &case).and_then(|(dump, memory)| case.check(&dump, &memory));
+        // The pixels' system values are the host's before the first instruction, so there's nothing to bisect.
+        let verdict = run(warp, &translated.container, &case).and_then(|(dump, memory)| {
+            case.check_inputs(&dump, perspective).map_err(|e| format!("{e}\n  the system values the host gave"))?;
+            case.check(&dump, &memory).map_err(|e| format!("{e}\n  {}", first_difference(warp, &case)))
+        });
         if !case.memory.is_empty() {
             with_memory += 1;
         }
@@ -72,7 +97,7 @@ fn translated_programs_compute_what_the_reference_does() {
         count.0 += 1;
         if let Err(e) = verdict {
             count.1 += 1;
-            failures.push(format!("{e}\n  {}", first_difference(warp, &case)));
+            failures.push(e);
         }
     }
     for (layout, (n, failed)) in &ran {

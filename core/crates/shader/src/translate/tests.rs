@@ -366,8 +366,10 @@ fn pixel_programs_translate_to_valid_dxil() {
             exp(8, 0x1, [2, 0, 0, 0], true),
             Item::I(sopp(SEndpgm, 0)),
         ]);
-        let t = translate(&ps(code, wave, addr)).unwrap();
+        let t = translate(&ps(code.clone(), wave, addr)).unwrap();
         check(&format!("pixel {wave:?}"), &t);
+        let t = translate_dumping(&ps(code, wave, addr), &[Operand::Vgpr(0), Operand::Vgpr(6), Operand::Sgpr(6)]).unwrap();
+        check(&format!("pixel {wave:?}, dumping"), &t);
     }
     let null = assemble(vec![exp(9, 0, [0; 4], true), Item::I(sopp(SEndpgm, 0))]);
     check("pixel, a null export alone", &translate(&ps(null, Wave::W64, 0)).unwrap());
@@ -396,4 +398,37 @@ fn what_a_pixel_program_needs_and_isnt_in_is_refused_by_name() {
         Fields::Exp(crate::isa::Exp { enable: 3, target: 0, compr: true, done: true, valid_mask: true, src: [0; 4] }),
     ));
     assert_eq!(translate(&ps(assemble(vec![compr, end()]), Wave::W32, 0)).unwrap_err(), Refusal::Form(Op::Exp, "16-bit exports"));
+}
+
+/// `v_interp_p1`/`p2` and `v_interp_mov` of two attributes, one flat, into a colour export.
+#[test]
+fn interpolation_translates_to_valid_dxil() {
+    use crate::container::native::{PsInput, Usage};
+    let interp = |op, vdst, vsrc, attr, chan| Item::I(inst(op, Fields::Vintrp { vdst, vsrc, attr, chan }));
+    let code = assemble(vec![
+        interp(Op::VInterpP1F32, 2, 0, 0, 1),
+        interp(Op::VInterpP2F32, 2, 1, 0, 1),
+        interp(Op::VInterpMovF32, 3, 2, 1, 0),
+        interp(Op::VInterpMovF32, 4, 0, 1, 2),
+        exp(0, 0x7, [2, 3, 4, 0], true),
+        Item::I(sopp(Op::SEndpgm, 0)),
+    ]);
+    let input =
+        |attr, row, flat| PsInput { usage: Usage::Generic, row, mask: 0xF, attr, flat, linear: false, fp16: false, pack2: false, row2: 0 };
+    let mut p = ps(code, Wave::W64, 1 << 1);
+    if let StageIo::Ps { inputs, .. } = &mut p.io {
+        *inputs = vec![input(0, 1, false), input(1, 3, true)];
+    }
+    check("interpolation", &translate(&p).unwrap());
+    let flat = assemble(vec![interp(Op::VInterpMovF32, 0, 2, 0, 0), exp(0, 0x1, [0, 0, 0, 0], true), Item::I(sopp(Op::SEndpgm, 0))]);
+    let mut q = ps(flat, Wave::W32, 0);
+    q.io = p.io.clone();
+    if let StageIo::Ps { input_addr, .. } = &mut q.io {
+        *input_addr = 0;
+    }
+    check("flat interpolation alone", &translate(&q).unwrap());
+    if let StageIo::Ps { inputs, .. } = &mut p.io {
+        inputs.pop();
+    }
+    assert_eq!(translate(&p).unwrap_err(), Refusal::Form(Op::VInterpP1F32, "an attribute the stage data doesn't name"));
 }
