@@ -29,7 +29,7 @@ pub const SETTINGS: &[Def] = &[
         id: "console.profile",
         group: "System",
         label: "Console",
-        help: "The console the title is told it runs on. series_s: 7,998 MiB of title memory, 7,904 of it GPU-optimal. series_x: 10,208 MiB, all GPU-optimal. It sets the memory budget and what the memory-status calls report, the OEM console mode the title reads its model from, and the adapter's name. The GPU stays the Series S's either way: its clock and hardware version.",
+        help: "The console the title is told it runs on. series_s: 7,998 MiB of title memory, 7,904 of it GPU-optimal, or 8,572 MiB when the title's config asks for Advanced. series_x: 10,208 MiB, all GPU-optimal, or 13,312 MiB with Advanced. It sets the memory budget and what the memory-status calls report, the OEM console mode the title reads its model from, and the adapter's name. The GPU stays the Series S's either way: its clock and hardware version.",
         kind: Kind::Choice { options: xsemu_memory::profile::Profile::OPTIONS, default: 0 },
         apply: Apply::Restart,
     },

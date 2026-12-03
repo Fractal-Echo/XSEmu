@@ -50,10 +50,10 @@ const MIB: u64 = 1 << 20;
 
 /// The console profile's title memory, and the part of it with GPU-optimal bandwidth.
 fn title_memory() -> u64 {
-    xsemu_memory::profile::current().title_memory()
+    xsemu_memory::profile::budget().total
 }
 fn gpu_optimal() -> u64 {
-    xsemu_memory::profile::current().gpu_optimal()
+    xsemu_memory::profile::budget().gpu_optimal
 }
 
 /// The families and names these functions take over.
