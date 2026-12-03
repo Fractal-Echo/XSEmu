@@ -102,7 +102,9 @@ pub const IMAGE_TEXELS: u64 = IMAGE_TABLE + 0x1_0000;
 /// What a pixel case's pixels are handed: the system values `input_addr` names, from `v0` in its bit order, and the
 /// attributes the vertex shader exports, attribute `k` (input row `k`) at each of the triangle's three vertices. The
 /// VGPRs in `seeded` (barycentrics, whose last bits are the rasterizer's) start the reference with what the host's
-/// pixels held, taken from the dump: the program must not write them. `POS_FIXED_PT` alone, in `v0`, is `x`.
+/// pixels held, taken from the dump: the program must not write them. `POS_FIXED_PT` alone, in `v0`, is `x`. The
+/// line stipple coordinate and `ANCILLARY` are 0, `POS_W_FLOAT` is the reciprocal of the pixel's clip-space W and
+/// `FRONT_FACE` is 1.0 (the triangle is clockwise on screen, a front face).
 #[derive(Clone, Debug, Default)]
 pub struct Pixels {
     pub input_addr: u32,
@@ -453,6 +455,31 @@ impl Case {
                 }
             }
         }
+        let vgpr_of = |bit: u32| {
+            (px.input_addr & (1 << bit) != 0).then(|| {
+                (0..bit)
+                    .filter(|b| px.input_addr & (1 << b) != 0)
+                    .map(|b| [2u8, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1][b as usize])
+                    .sum::<u8>()
+            })
+        };
+        for t in 0..self.threads {
+            let screen = draw::barycentrics([t as f32 + 0.5, 0.5], [crate::translate::PIXEL_DUMP_WIDTH, 1], false);
+            let w_rcp: f32 = (0..3).map(|k| screen[k] / draw::VERTICES[k][3]).sum();
+            for (bit, name) in [(7, "LINE_STIPPLE"), (11, "POS_W_FLOAT"), (12, "FRONT_FACE"), (13, "ANCILLARY")] {
+                let Some(v) = vgpr_of(bit) else { continue };
+                let Some(slot) = self.dump.iter().position(|&o| o == Operand::Vgpr(v)) else { continue };
+                let got = got[t as usize * per + slot];
+                let ok = match bit {
+                    11 => (f32::from_bits(got) - w_rcp).abs() <= 1e-4 * w_rcp.abs(),
+                    12 => got == 1.0f32.to_bits(),
+                    _ => got == 0,
+                };
+                if !ok {
+                    return Err(format!("{}: pixel {t}: {name} v{v} is {got:#x} ({})", self.name, f32::from_bits(got)));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -758,6 +785,7 @@ pub fn container(native: &NativeProgram) -> Vec<u8> {
 pub fn suite() -> Vec<Case> {
     let mut out = cases();
     out.extend(interpolation());
+    out.extend(system_values());
     out.extend(dpp_cases());
     out.extend(sdwa_cases());
     out.extend(shift64_cases());
@@ -2774,6 +2802,41 @@ fn interpolation() -> Vec<Case> {
                 } else {
                     Vec::new()
                 },
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// The system values the console hands a pixel program besides the barycentrics and positions: the line stipple
+/// coordinate, the reciprocal of clip-space W, the front face's sign and the ancillary word, each seeded and checked
+/// against the triangle's, then read: W's reciprocal scaled, the face's sign multiplied in, and the stipple and
+/// ancillary words added as integers.
+fn system_values() -> Vec<Case> {
+    use Operand::*;
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let mut a = Asm::new();
+            a.v("v_mul_f32", 8, &[Literal(2.0f32.to_bits()), Vgpr(3)]);
+            a.v("v_mul_f32", 9, &[Vgpr(4), Vgpr(8)]);
+            a.v("v_add_nc_u32", 10, &[Vgpr(2), Vgpr(5)]);
+            let dump: Vec<Operand> = (0..7).chain(8..11).map(Vgpr).collect();
+            Case {
+                pixel: Some(Pixels {
+                    input_addr: 1 << 1 | 1 << 7 | 1 << 11 | 1 << 12 | 1 << 13 | 1 << 15,
+                    seeded: (0..7).collect(),
+                    ..Default::default()
+                }),
+                name: format!("system-values-{}", wave.lanes()),
+                code: a.finish(),
+                wave,
+                threads: crate::translate::PIXEL_DUMP_WIDTH,
+                groups: 1,
+                user_data: Vec::new(),
+                floats: dump.iter().map(|o| matches!(o, Vgpr(0 | 1 | 3 | 4 | 8 | 9))).collect(),
+                dump,
+                memory: Vec::new(),
                 images: Vec::new(),
             }
         })

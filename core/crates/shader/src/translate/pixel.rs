@@ -6,7 +6,11 @@
 //!
 //! What the hardware hands the program: its user SGPRs, and the system values `SPI_PS_INPUT_ADDR` names, in VGPRs from
 //! v0 in the register's bit order. A barycentric pair `(i, j)` is `SV_Barycentrics.yz`: the weights of vertices 1 and
-//! 2, as `v_interp` takes them.
+//! 2, as `v_interp` takes them. `POS_W_FLOAT` is `1 / SV_Position.w` (the console's is the reciprocal of clip-space W,
+//! D3D's the W itself), `FRONT_FACE` is 1.0 for a front face and -1.0 for a back one (`SV_IsFrontFace`; the console's
+//! is a float whose sign tells), and the line stipple coordinate and `ANCILLARY` are 0: the host draws no stippled
+//! lines, and ancillary's sample index, layer and shading rate are those of a pixel-frequency, single-layer, full-rate
+//! draw. `PERSP_PULL_MODEL` is refused by name.
 //!
 //! What it exports: `exp mrt0`..`mrt7` and `exp mrtz` write per-lane export slots under EXEC, stored once at the end
 //! as `SV_Target<n>` and `SV_Depth`; the lanes outside EXEC at an export with the valid-mask bit are discarded.
@@ -64,6 +68,8 @@ pub(super) struct Pixel {
     /// The input signature's elements: `SV_Position`, and the perspective and linear barycentrics.
     position: Option<u32>,
     barycentrics: [Option<u32>; 2],
+    /// The input signature's `SV_IsFrontFace`, where `FRONT_FACE` is read.
+    front_face: Option<u32>,
     /// The input signature's element for each attribute `v_interp` reads, by attribute.
     attributes: Vec<(u8, u32, bool)>,
 }
@@ -111,13 +117,13 @@ impl Pixel {
                         return Err(Refusal::Form(Op::SNop, "two perspective or two linear barycentric sets"));
                     }
                 }
-                8..=10 | 14 | 15 => {}
+                7..=15 => {}
                 _ => return Err(Refusal::Form(Op::SNop, name)),
             }
             p.vgprs.push((bit, next));
             next += count;
         }
-        let uses_position = dumping || p.vgprs.iter().any(|&(bit, _)| matches!(bit, 8..=10 | 15));
+        let uses_position = dumping || p.vgprs.iter().any(|&(bit, _)| matches!(bit, 8..=11 | 15));
         if uses_position {
             p.position = Some(p.inputs.len() as u32);
             p.inputs.push(element("SV_Position", semantic::POSITION, component::F32, interp::LINEAR_NOPERSPECTIVE, 0, 4));
@@ -136,6 +142,11 @@ impl Pixel {
             e.indices = vec![input.row.into()];
             e.usage = mask;
             p.inputs.push(e);
+        }
+        if p.vgprs.iter().any(|&(bit, _)| bit == 12) {
+            let row = p.inputs.iter().filter(|e| e.start_row != UNALLOCATED).map(|e| e.start_row + 1).max().unwrap_or(0);
+            p.front_face = Some(p.inputs.len() as u32);
+            p.inputs.push(element("SV_IsFrontFace", semantic::IS_FRONT_FACE, component::U32, interp::CONSTANT, row, 1));
         }
         for (set, mode) in bary.iter().enumerate() {
             if let Some(mode) = *mode {
@@ -237,6 +248,25 @@ impl Ctx<'_, '_> {
                     let v = self.bitcast(v, self.t.i32);
                     self.set(slot, v);
                 }
+                7 | 13 => {
+                    let zero = self.i32(0);
+                    self.set(slot, zero);
+                }
+                11 => {
+                    let w = load(self, p.position.unwrap_or_default(), 3);
+                    let one = self.f32(1.0);
+                    let w = self.b.bin(BinOp::SDiv, one, w);
+                    let w = self.bitcast(w, self.t.i32);
+                    self.set(slot, w);
+                }
+                12 => {
+                    let face = self.load_input_i32(p.front_face.unwrap_or_default());
+                    let zero = self.i32(0);
+                    let front = self.b.cmp(Pred::INe, face, zero);
+                    let (plus, minus) = (self.i32(1.0f32.to_bits().into()), self.i32((-1.0f32).to_bits().into()));
+                    let v = self.b.select(front, plus, minus);
+                    self.set(slot, v);
+                }
                 14 => {
                     let v = self.op_call("dx.op.coverage.i32", 91, self.t.i32, &[], super::RN, &[]);
                     self.set(slot, v);
@@ -253,6 +283,14 @@ impl Ctx<'_, '_> {
                 }
             }
         }
+    }
+
+    fn load_input_i32(&mut self, id: u32) -> crate::dxil::Value {
+        let undef = self.b.module.undef(self.t.i32);
+        let args = [self.i32(4), self.i32(id.into()), self.i32(0), self.b.module.i8(0), undef];
+        let params = [self.t.i32, self.t.i32, self.t.i32, self.t.i8, self.t.i32];
+        let f = self.b.module.declare("dx.op.loadInput.i32", self.t.i32, &params, super::RN);
+        self.b.call(f, args.to_vec())
     }
 
     fn load_input(&mut self, id: u32, col: u8) -> crate::dxil::Value {
