@@ -268,7 +268,7 @@ impl Ctx<'_, '_> {
     }
 
     /// Runs `f` where `ok` holds (an i1), and gives its value there and 0 elsewhere.
-    fn guarded(&mut self, ok: Value, f: impl FnOnce(&mut Self) -> Option<Value>) -> Option<Value> {
+    pub(super) fn guarded(&mut self, ok: Value, f: impl FnOnce(&mut Self) -> Option<Value>) -> Option<Value> {
         let (then, join) = (self.b.new_block(), self.b.new_block());
         let from = self.b.current();
         self.b.cond_br(ok, then, join);
