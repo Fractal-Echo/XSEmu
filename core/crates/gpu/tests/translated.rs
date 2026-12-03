@@ -20,6 +20,20 @@ use xsemu_shader::translate::{PIXEL_DUMP_WIDTH, Translated};
 fn run(warp: &Warp, translated: &Translated, case: &Case) -> Result<Drawn, String> {
     let container = &translated.container[..];
     let memory: Vec<_> = case.memory.iter().map(|(address, bytes)| TitleMemory { address: *address, bytes }).collect();
+    let images: Vec<Image> = case
+        .images
+        .iter()
+        .map(|i| {
+            let (row_pitch, slice_pitch) = i.pitches();
+            let format = dxgi(i.format);
+            let (dim, size, texel_bytes, address, written) = (i.dim, i.size, i.texel_bytes(), i.address, i.written);
+            Image { format, dim, size, texel_bytes, address, row_pitch, slice_pitch, written }
+        })
+        .collect();
+    let remap: Vec<u32> = (0..images.len() as u32).map(|i| IMAGES + i).collect();
+    let mut bound = Bound { remap: &remap, images: &images, samplers: &translated.samplers, ..Bound::default() };
+    bound.tables[0] = 0;
+    let bound = if images.is_empty() { Bound::default() } else { bound };
     match case.stage() {
         HwStage::Ps => {
             let attributes = case.pixel.as_ref().map(|p| p.attributes.clone()).unwrap_or_default();
@@ -32,28 +46,12 @@ fn run(warp: &Warp, translated: &Translated, case: &Case) -> Result<Drawn, Strin
             let geometry = rect.then(|| xsemu_shader::translate::rect_gs(&vertex)).transpose()?;
             let (colour, depth) = case.targets();
             let targets = Targets { colour, depth, clear_colour: draw::CLEAR_COLOUR, clear_depth: draw::CLEAR_DEPTH };
-            warp.draw_with(&vertex, geometry.as_deref(), container, &case.b0(), &memory, case.out_bytes(), [PIXEL_DUMP_WIDTH, 1], targets)
+            let size = [PIXEL_DUMP_WIDTH, 1];
+            warp.draw_bound(&vertex, geometry.as_deref(), container, &case.b0(), &memory, bound, case.out_bytes(), size, targets)
         }
-        _ if !case.images.is_empty() => {
-            let images: Vec<Image> = case
-                .images
-                .iter()
-                .map(|i| {
-                    let (row_pitch, slice_pitch) = i.pitches();
-                    let format = dxgi(i.format);
-                    let (dim, size, texel_bytes, address, written) = (i.dim, i.size, i.texel_bytes(), i.address, i.written);
-                    Image { format, dim, size, texel_bytes, address, row_pitch, slice_pitch, written }
-                })
-                .collect();
-            let remap: Vec<u32> = (0..images.len() as u32).map(|i| IMAGES + i).collect();
-            let mut bound = Bound { remap: &remap, images: &images, samplers: &translated.samplers, ..Bound::default() };
-            bound.tables[0] = 0;
-            warp.run_bound(container, &case.b0(), &memory, bound, case.out_bytes(), [case.groups, 1, 1]).map(|(dump, ranges)| Drawn {
-                dump,
-                ranges,
-                targets: Vec::new(),
-            })
-        }
+        _ if !case.images.is_empty() => warp
+            .run_bound(container, &case.b0(), &memory, bound, case.out_bytes(), [case.groups, 1, 1])
+            .map(|(dump, ranges)| Drawn { dump, ranges, targets: Vec::new() }),
         _ => warp.run_with(container, &case.b0(), &memory, case.out_bytes(), [case.groups, 1, 1]).map(|(dump, ranges)| Drawn {
             dump,
             ranges,

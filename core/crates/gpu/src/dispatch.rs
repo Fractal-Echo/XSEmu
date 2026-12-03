@@ -254,6 +254,23 @@ impl Warp {
         size: [u32; 2],
         targets: Targets,
     ) -> Result<Drawn, String> {
+        self.draw_bound(vertex, geometry, pixel, user_data, memory, Bound::default(), out_bytes, size, targets)
+    }
+
+    /// [`Warp::draw_with`] with `bound`'s descriptor tables, resource remap and images, as [`Warp::run_bound`] has them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_bound(
+        &self,
+        vertex: &[u8],
+        geometry: Option<&[u8]>,
+        pixel: &[u8],
+        user_data: &[u32],
+        memory: &[TitleMemory<'_>],
+        bound: Bound<'_>,
+        out_bytes: usize,
+        size: [u32; 2],
+        targets: Targets,
+    ) -> Result<Drawn, String> {
         if self.caps.shader_model < 0x67 {
             return Err(format!("{} has shader model {:x}; pixel shaders need 67", self.caps.adapter, self.caps.shader_model));
         }
@@ -264,7 +281,7 @@ impl Warp {
         let geometry = geometry.map(|g| sign(&validator, g)).transpose()?;
         drop(validator);
         let draw = Some(Draw { vertex: &vertex, geometry: geometry.as_deref(), size, targets });
-        self.dispatch(&pixel, memory, &packed, Dispatch { user_data, out_bytes, groups: [0; 3], repeats: 0, draw, bound: Bound::default() })
+        self.dispatch(&pixel, memory, &packed, Dispatch { user_data, out_bytes, groups: [0; 3], repeats: 0, draw, bound })
             .map(|ran| Drawn { dump: ran.dump, ranges: ran.ranges, targets: ran.targets })
             .map_err(|e| format!("draw: {e}"))
     }
