@@ -1133,8 +1133,9 @@ void TestRunners::openScarlettSettingsReachItsRuns()
 }
 
 // VIctory-NVIDIA's GitHub release went with the repository (HTTP 451): Darner, the same program under
-// its new name, installs in its place from Codeberg, pinned by its SHA-256, and never asks a forge for
-// a newer one. Its switches are DARNER_*, its home is its own runner folder, MFG Unlocker stays off.
+// its new name, installs in its place from the git.gtahub.st copy (its Codeberg home is gone), pinned by
+// its SHA-256, and the update check asks that forge for a newer one. Its switches are DARNER_*, its home
+// is its own runner folder, MFG Unlocker stays off.
 void TestRunners::darnerReplacesVictoryNvidia()
 {
     const RunnerSpec* dn = Runners::find(QStringLiteral("darner"));

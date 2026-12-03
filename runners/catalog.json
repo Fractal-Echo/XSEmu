@@ -518,7 +518,7 @@
       "name": "Darner",
       "comments": [
         "Darner: VIctory-NVIDIA under its new name, from the same author, on Codeberg since the GitHub repository went under a DMCA block (HTTP 451, 2026-12-01). The same program renamed: darner.exe, DARNER_* switches (VICTORY_* ones still read), its home in DARNER_HOME. With no `repo` nothing asks a forge for a newer release and the daily pin job leaves it alone: a release is vetted, then pinned here by hand.",
-        "Codeberg's TrustNo1-Coder/Darner is gone (HTTP 404) and the CodeFloe home its last release names shows no repository: the copy on git.gtahub.st carries the same releases, darner.exe of the pin included (same SHA-256). With a repository the update check and pin_runners.py look for newer ones.",
+        "Codeberg's TrustNo1-Coder/Darner is gone (HTTP 404) and the CodeFloe home its last release names shows no repository: the copy on git.gtahub.st, where the VIctory forks' copies are too, carries the same releases, darner.exe of the pin included (same SHA-256). With a repository the update check offers a newer release from it, marked Unverified (Gitea publishes no digest, and these releases carry no checksum file), and pin_runners.py names it but leaves the pin to a person.",
         "`--set` wins over what its F1 menu saved: MFG Unlocker (someone else's DLL, which it would download and load into the game) stays off, and so does the switch that forces it on RTX 40",
         "DARNER_HOME keeps everything it writes in its own runner folder. Without it, its first start moves %LOCALAPPDATA%\\victory (where other VIctory builds keep their files) to %LOCALAPPDATA%\\darner.",
         "it reads a VICTORY_X it was started with as DARNER_X, so the old names are kept out too",
