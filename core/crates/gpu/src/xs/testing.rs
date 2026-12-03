@@ -3853,7 +3853,7 @@ mod coverage {
         let (functions, iids) = (super::super::entry::functions().len(), super::super::abi::IID_EXPORTS.len());
         table.push_str(&format!("\n`d3d12_xs` exports the kernel binds: {functions} functions and {iids} IIDs.\n"));
         let doc = include_str!("../../COVERAGE.md");
-        let between = doc.split("<!-- table -->").nth(1).unwrap_or_default();
+        let between = doc.split("<!-- table -->").nth(1).unwrap_or_default().replace("\r\n", "\n");
         assert_eq!(between.trim(), table.trim(), "COVERAGE.md's table is stale; it is now:\n{table}");
     }
 }
