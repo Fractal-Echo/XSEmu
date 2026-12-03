@@ -50,6 +50,9 @@ struct Pending {
 /// so far.
 pub struct Tracked {
     pub bytes: u64,
+    /// Whether the Core can untile it: the layout library lays it out and the untiler reads that layout. A texture
+    /// it can't is still tracked, its fill refused by name at the submit.
+    pub fillable: bool,
     states: Mutex<Vec<D3D12_RESOURCE_STATES>>,
 }
 
@@ -66,11 +69,13 @@ impl Tracked {
             return None;
         }
         let _scope = owner_scope(Owner::TitleGraphics);
-        let bytes = states::texture_surface(console_desc(desc)).map_or(0, |s| s.size());
+        let surface = states::texture_surface(console_desc(desc)).ok();
+        let bytes = surface.as_ref().map_or(0, |s| s.size());
         if bytes != 0 {
             xsemu_memory::watch::arm(address, bytes);
         }
-        Some(Tracked { bytes, states: Mutex::new(vec![state; subresources as usize]) })
+        let fillable = bytes != 0 && surface.as_ref().is_some_and(super::untile::supported);
+        Some(Tracked { bytes, fillable, states: Mutex::new(vec![state; subresources as usize]) })
     }
 
     /// A transition submitted: `subresource`, or every one, is now in `after`.

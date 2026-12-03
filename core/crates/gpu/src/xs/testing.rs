@@ -898,7 +898,8 @@ mod resources {
     }
 
     /// `Map` of a filled texture's first subresource gives its title address, and the title's writes through it fill
-    /// the host texture at the next submit. Its other subresources, and a committed texture's, can't be mapped.
+    /// the host texture at the next submit. Its other subresources, a committed texture's, and a placed texture the Core
+    /// can't untile (a depth format without the depth flag) can't be mapped.
     #[test]
     fn a_filled_texture_maps_to_its_title_memory() {
         let Some(d) = title_device() else { return };
@@ -918,6 +919,21 @@ mod resources {
         let committed = resources::committed(&d, D3D12_HEAP_TYPE_DEFAULT, &p.desc(), 0x80);
         // SAFETY: as above.
         assert_eq!(unsafe { f(committed.as_raw(), 0, std::ptr::null(), &mut at) }, E_INVALIDARG, "VRAM only");
+        let place: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let depth = D3D12_RESOURCE_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT, MipLevels: 1, ..p.desc() };
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreatePlacedResourceX's shape, on memory we own.
+        let unfilled = take(unsafe { place(d.as_raw(), p.region.base(), &depth, 0x80, std::ptr::null(), &IID_RESOURCE, &mut out) }, out);
+        // SAFETY: as above.
+        assert_eq!(unsafe { f(unfilled.as_raw(), 0, std::ptr::null(), &mut at) }, E_INVALIDARG, "a texture the untiler can't read");
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
