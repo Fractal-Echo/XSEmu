@@ -67,8 +67,9 @@ pub trait Os {
     fn protection(&self, page: u64) -> Option<u32>;
     /// Sets the page's protection; false when the OS refused.
     fn protect(&self, page: u64, protection: u32) -> bool;
-    /// A digest of the bytes of a committed, readable page that isn't a guard page.
-    fn digest(&self, page: u64) -> u64;
+    /// A digest of the page's bytes; `None` when they can't be read (no longer committed, or no
+    /// longer readable), found without faulting.
+    fn digest(&self, page: u64) -> Option<u64>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,7 +304,7 @@ impl Pages {
                     Some(_) if self.held(at) => State::Written,
                     Some(ro) if os.protect(at, ro) => State::Armed,
                     Some(_) if now & GUARD != 0 => State::Written,
-                    Some(_) => State::Compared(os.digest(at)),
+                    Some(_) => os.digest(at).map_or(State::Written, State::Compared),
                     None => State::Unarmed,
                 }
             }
@@ -364,11 +365,9 @@ impl Pages {
         let mut digests = BTreeMap::new();
         for at in compared {
             let now = os.digest(at);
-            if self.pages[&at].state != State::Compared(now) {
-                digests.insert(at, now);
-                if !self.written.contains(&at) {
-                    taken.push(at);
-                }
+            digests.insert(at, now);
+            if now.map(State::Compared) != Some(self.pages[&at].state) && !self.written.contains(&at) {
+                taken.push(at);
             }
         }
         taken.sort_unstable();
@@ -376,7 +375,10 @@ impl Pages {
             self.written.remove(&at);
             match self.pages[&at].state {
                 State::Armed => {}
-                State::Compared(_) => self.set(at, State::Compared(digests.get(&at).copied().unwrap_or_else(|| os.digest(at)))),
+                State::Compared(_) => match digests.get(&at).copied().unwrap_or_else(|| os.digest(at)) {
+                    Some(now) => self.set(at, State::Compared(now)),
+                    None => self.arm_page(os, at),
+                },
                 _ => self.arm_page(os, at),
             }
             self.guard(os, at);
@@ -638,7 +640,7 @@ pub(crate) mod windows_os {
     use std::time::Instant;
 
     use windows::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
-    use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
+    use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS, ReadProcessMemory};
     use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_PROTECTION_FLAGS, VirtualProtect, VirtualQuery};
     use windows::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows::Win32::System::Threading::GetCurrentProcess;
@@ -668,11 +670,15 @@ pub(crate) mod windows_os {
             unsafe { VirtualProtect(page as *const c_void, PAGE, PAGE_PROTECTION_FLAGS(protection), &mut was) }.is_ok()
         }
 
-        fn digest(&self, page: u64) -> u64 {
-            let words = page as *const u64;
-            // SAFETY: a committed, readable page that isn't a guard page (the caller's word), read
-            // a word at a time while the title may be writing it.
-            super::digest_of((0..PAGE / 8).map(|i| unsafe { words.add(i).read_volatile() }))
+        /// Copied with `ReadProcessMemory`, which fails where the page can't be read instead of
+        /// faulting: the title can free or protect it without the tracker hearing first.
+        fn digest(&self, page: u64) -> Option<u64> {
+            let mut words = [0_u64; PAGE / 8];
+            let mut read = 0;
+            // SAFETY: copies one page of this process into `words`, which holds a page.
+            unsafe { ReadProcessMemory(GetCurrentProcess(), page as *const c_void, words.as_mut_ptr().cast(), PAGE, Some(&mut read)) }
+                .ok()?;
+            (read == PAGE).then(|| super::digest_of(words.into_iter()))
         }
     }
 
@@ -742,8 +748,8 @@ mod tests {
             self.0.borrow_mut().get_mut(&page).map(|p| *p = protection).is_some()
         }
 
-        fn digest(&self, _page: u64) -> u64 {
-            0
+        fn digest(&self, page: u64) -> Option<u64> {
+            self.protection(page).map(|_| 0)
         }
     }
 
@@ -764,8 +770,9 @@ mod tests {
             false
         }
 
-        fn digest(&self, page: u64) -> u64 {
-            digest_of(self.words.borrow().get(&page).copied().into_iter())
+        fn digest(&self, page: u64) -> Option<u64> {
+            self.protection(page)?;
+            Some(digest_of(self.words.borrow().get(&page).copied().into_iter()))
         }
     }
 
@@ -801,6 +808,21 @@ mod tests {
         p.replaced(&os, 0x1000, 0x1000);
         assert_eq!(p.take_written(&os, 0, 0x10000), [0x1000]);
         assert_eq!(p.take_written(&os, 0, 0x10000), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn a_compared_page_freed_under_the_tracker_is_taken_without_being_read() {
+        let os = pinned(&[(0x1000, RW), (0x2000, RW)]);
+        let mut p = Pages::default();
+        p.arm(&os, 0x1000, 0x2000);
+        os.protections.borrow_mut().remove(&0x2000);
+        assert_eq!(p.take_written(&os, 0, 0x10000), [0x2000], "its bytes are gone: written");
+        assert_eq!(p.take_written(&os, 0, 0x10000), Vec::<u64>::new(), "and no longer watched by them");
+        os.protections.borrow_mut().insert(0x2000, RW);
+        os.words.borrow_mut().insert(0x2000, 5);
+        p.protected(&os, 0x2000, 0x1000);
+        os.words.borrow_mut().insert(0x2000, 6);
+        assert_eq!(p.take_written(&os, 0, 0x10000), [0x2000], "watched by its bytes again once committed");
     }
 
     #[test]
