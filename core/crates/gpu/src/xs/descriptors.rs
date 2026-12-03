@@ -228,11 +228,13 @@ fn target_format(view: DXGI_FORMAT, console: &D3D12_RESOURCE_DESC) -> DXGI_FORMA
 }
 
 /// A depth-stencil view's description, in the console resource's format where the title gave
-/// none: the host makes depth resources typeless, and a typeless resource's views name a format.
+/// none: the host makes depth resources typeless, and a typeless resource's views name a format. A depth format the
+/// host lacks is the one its textures are stored in (`dxgi::host_depth`).
 fn depth_view(given: Option<D3D12_DEPTH_STENCIL_VIEW_DESC>, console: &D3D12_RESOURCE_DESC) -> D3D12_DEPTH_STENCIL_VIEW_DESC {
-    let format = console.Format;
+    let host = |f: DXGI_FORMAT| DXGI_FORMAT(crate::formats::dxgi::host_depth(f.0 as u32) as i32);
+    let format = host(console.Format);
     if let Some(d) = given {
-        return D3D12_DEPTH_STENCIL_VIEW_DESC { Format: if d.Format == DXGI_FORMAT_UNKNOWN { format } else { d.Format }, ..d };
+        return D3D12_DEPTH_STENCIL_VIEW_DESC { Format: if d.Format == DXGI_FORMAT_UNKNOWN { format } else { host(d.Format) }, ..d };
     }
     let array = u32::from(console.DepthOrArraySize);
     let (dimension, anonymous) = match (console.Dimension, console.SampleDesc.Count > 1, array > 1) {

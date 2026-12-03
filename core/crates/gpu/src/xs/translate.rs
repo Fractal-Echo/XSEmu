@@ -151,7 +151,7 @@ fn texture(t: &TextureDescriptor, target: Option<Target>) -> Twins {
     let Some(r) = target else { return Twins::NULL };
     let v = &r.viewed;
     let Some(format) = dxgi::view_format(t.format, r.host_format) else { return Twins::NULL };
-    let source = dxgi::format(format).map_or([4, 5, 6, 7], |f| f.dst_sel);
+    let source = dxgi::view_source(t.format, format);
     let total_mips = v.mips().max(1);
     let first_mip = t.base_level.min(total_mips - 1);
     let mips = t.last_level.min(total_mips - 1).saturating_sub(first_mip) + 1;
@@ -404,6 +404,13 @@ mod tests {
         let t = slot(&views::srv(Some(&stored.viewed), None), one(stored));
         let xyz1 = 0x1000 | 5 << 9 | 2 << 6 | 1 << 3;
         assert!(matches!(t.read, View::Texture(Tex { format: 10, mapping, .. }) if mapping == xyz1), "{:?}", t.read);
+    }
+
+    #[test]
+    fn a_bgr5a1_texture_stored_as_rgba8_reads_red_green_blue_and_its_alpha() {
+        let stored = Target { host_format: 28, ..texture_at(DIMENSION_TEXTURE2D, 16, 16, 1, 1, 86) };
+        let t = slot(&views::srv(Some(&stored.viewed), None), one(stored));
+        assert!(matches!(t.read, View::Texture(Tex { format: 28, mapping: DEFAULT_MAPPING, .. })), "{:?}", t.read);
     }
 
     #[test]

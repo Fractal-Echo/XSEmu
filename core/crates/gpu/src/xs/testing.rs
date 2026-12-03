@@ -395,6 +395,102 @@ mod resources {
         unsafe { f(l.as_raw(), 1, &b) };
     }
 
+    /// The console's 16-bit BGR targets are made as RGBA8 and its D16_UNORM_S8_UINT depth as D24_UNORM_S8_UINT, each
+    /// with the title's clear value, and the depth's views in the title's format clear it.
+    #[test]
+    fn the_consoles_sixteen_bit_targets_and_depth_are_made_in_formats_the_host_takes() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R24G8_TYPELESS};
+        let Some(d) = title_device() else { return };
+        type F = unsafe extern "system" fn(
+            *mut c_void,
+            *const D3D12_HEAP_PROPERTIES,
+            u32,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const D3D12_CLEAR_VALUE,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult;
+        let f: F = call(d.as_raw(), "CreateCommittedResourceX");
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let make = |format: u32, flags: i32, state: u32, clear: D3D12_CLEAR_VALUE_0| {
+            let desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT(format as i32), Flags: D3D12_RESOURCE_FLAGS(flags), ..target(64) };
+            let clear = D3D12_CLEAR_VALUE { Format: desc.Format, Anonymous: clear };
+            let mut out = std::ptr::null_mut();
+            // SAFETY: CreateCommittedResource's shape, with a clear value.
+            take(unsafe { f(d.as_raw(), &props, 0, &desc, state, &clear, &IID_RESOURCE, &mut out) }, out)
+        };
+        let colour = D3D12_CLEAR_VALUE_0 { Color: [0.0, 0.0, 0.0, 1.0] };
+        for (format, flags) in [(85, 0x1), (86, 0x5), (115, 0x1)] {
+            let rt = make(format, flags, 0x4, colour);
+            // SAFETY: a plain query on a live resource.
+            let host = unsafe { super::host_resource(&rt).GetDesc() };
+            assert_eq!(host.Format, DXGI_FORMAT_R8G8B8A8_UNORM, "format {format}");
+            assert!(host.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET));
+        }
+
+        let depth_clear = D3D12_CLEAR_VALUE_0 { DepthStencil: D3D12_DEPTH_STENCIL_VALUE { Depth: 1.0, Stencil: 0 } };
+        let depth = make(118, 0x2, 0x10, depth_clear);
+        // SAFETY: a plain query on a live resource.
+        assert_eq!(unsafe { super::host_resource(&depth).GetDesc() }.Format, DXGI_FORMAT_R24G8_TYPELESS);
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: 2, ..Default::default() };
+        let create: unsafe extern "system" fn(*mut c_void, *const D3D12_DESCRIPTOR_HEAP_DESC, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateDescriptorHeap");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateDescriptorHeap's shape.
+        let heap = take(unsafe { create(d.as_raw(), &heap_desc, &IID_DESCRIPTOR_HEAP, &mut out) }, out);
+        let start: unsafe extern "system" fn(*mut c_void) -> u64 = call(heap.as_raw(), "GetCPUDescriptorHandleForHeapStart");
+        // SAFETY: an 8-byte struct return.
+        let first = unsafe { start(heap.as_raw()) };
+        let stride: unsafe extern "system" fn(*mut c_void, u32) -> u32 = call(d.as_raw(), "GetDescriptorHandleIncrementSize");
+        // SAFETY: GetDescriptorHandleIncrementSize's shape.
+        let second = first + u64::from(unsafe { stride(d.as_raw(), 3) });
+        let described =
+            D3D12_DEPTH_STENCIL_VIEW_DESC { Format: DXGI_FORMAT(118), ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D, ..Default::default() };
+        let view: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_DEPTH_STENCIL_VIEW_DESC, u64) =
+            call(d.as_raw(), "CreateDepthStencilView");
+        // SAFETY: CreateDepthStencilView's shape, undescribed and in the title's format.
+        unsafe {
+            view(d.as_raw(), depth.as_raw(), std::ptr::null(), first);
+            view(d.as_raw(), depth.as_raw(), &described, second);
+        }
+        run(&d, DIRECT, |l| {
+            let clear: unsafe extern "system" fn(*mut c_void, u64, u32, f32, u8, u32, *const c_void) =
+                call(l.as_raw(), "ClearDepthStencilView");
+            // SAFETY: ClearDepthStencilView's shape: depth and stencil, the whole view.
+            unsafe {
+                clear(l.as_raw(), first, 3, 0.5, 1, 0, std::ptr::null());
+                clear(l.as_raw(), second, 3, 1.0, 0, 0, std::ptr::null());
+            }
+        });
+        crate::xs::entry::tests::assert_no_debug_errors();
+
+        type Footprints = unsafe extern "system" fn(
+            *mut c_void,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            u32,
+            u64,
+            *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+            *mut u32,
+            *mut u64,
+            *mut u64,
+        );
+        let footprints: Footprints = call(d.as_raw(), "GetCopyableFootprints");
+        let desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT(118), Flags: D3D12_RESOURCE_FLAGS(0x2), ..target(64) };
+        let mut layouts = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
+        let (mut rows, mut row_bytes, mut total) = ([0u32; 2], [0u64; 2], 0u64);
+        // SAFETY: GetCopyableFootprints' shape, with out arrays of two entries.
+        unsafe { footprints(d.as_raw(), &desc, 0, 2, 0, layouts.as_mut_ptr(), rows.as_mut_ptr(), row_bytes.as_mut_ptr(), &mut total) };
+        assert_eq!(row_bytes, [128, 64], "2-byte depth, then 1-byte stencil");
+        assert_eq!(rows, [64, 64]);
+        let [depth_plane, stencil_plane] = layouts;
+        assert_eq!(depth_plane.Offset, 0);
+        assert_eq!(stencil_plane.Offset, (u64::from(depth_plane.Footprint.RowPitch) * 63 + 128).next_multiple_of(512));
+        assert_eq!(total, stencil_plane.Offset + u64::from(stencil_plane.Footprint.RowPitch) * 63 + 64);
+        assert_eq!((depth_plane.Footprint.Format.0, stencil_plane.Footprint.Format.0), (118, 118));
+    }
+
     /// Depth targets are typeless on the host, so shaders can read them, and a depth view the title
     /// leaves undescribed still clears; GPU-only resources take UAVs where the host allows.
     #[test]
