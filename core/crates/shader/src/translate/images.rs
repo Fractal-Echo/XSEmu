@@ -82,9 +82,36 @@ const U32: u32 = 5;
 
 /// The operations this module takes.
 fn taken(op: Op) -> bool {
-    matches!(op.name(), "image_load" | "image_load_mip" | "image_store" | "image_sample_lz" | "image_sample_l")
+    matches!(op.name(), "image_load" | "image_load_mip" | "image_store")
+        || sample(op).is_some()
         || gathers(op).is_some()
         || atomic(op).is_some()
+}
+
+/// How a sample picks its level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lod {
+    /// From the coordinates' derivatives across the quad (`image_sample`), plus a bias (`_b`).
+    Implicit { bias: bool },
+    /// From derivatives the program gives (`_d`).
+    Gradients,
+    /// Level 0 (`_lz`).
+    Zero,
+    /// A level the program gives after the coordinates (`_l`).
+    Level,
+}
+
+/// How a sample this module takes picks its level. The address holds, in order, the bias, the derivatives (x then y,
+/// a value per spatial coordinate), the coordinates and the level.
+fn sample(op: Op) -> Option<Lod> {
+    Some(match op.name() {
+        "image_sample" => Lod::Implicit { bias: false },
+        "image_sample_b" => Lod::Implicit { bias: true },
+        "image_sample_d" => Lod::Gradients,
+        "image_sample_lz" => Lod::Zero,
+        "image_sample_l" => Lod::Level,
+        _ => return None,
+    })
 }
 
 /// What a 32-bit image atomic does: DXIL's `AtomicBinOp` code, and whether its operand is negated first (`sub` as an
@@ -205,7 +232,10 @@ pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut Plac
                 return Err(Refusal::Form(*op, "a sample from an image the program also stores to"));
             }
             View::WriteIfStoredAt(_) if *op != Op::ImageSampleLz && is_sample(*op) => {
-                return Err(Refusal::Form(*op, "a sample at an explicit LOD from an image a store may reach through another descriptor"));
+                return Err(Refusal::Form(
+                    *op,
+                    "a sample at other than level 0 from an image a store may reach through another descriptor",
+                ));
             }
             View::WriteIfStoredAt(_) if is_sample(*op) => match at.sampler {
                 Some(SamplerAt::Static(_, words)) => {
@@ -283,6 +313,14 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     if gather == Some(true) && m.a16 {
         return Err(Refusal::Form(op, "a compared gather with A16 addresses"));
     }
+    let sampled = sample(op);
+    let derived = matches!(sampled, Some(Lod::Implicit { .. } | Lod::Gradients));
+    if derived && m.a16 {
+        return Err(Refusal::Form(op, "a sample with a bias or derivatives in A16 addresses"));
+    }
+    if matches!(sampled, Some(Lod::Implicit { .. })) && cx.program.stage != crate::container::HwStage::Ps {
+        return Err(Refusal::Form(op, "a sample with implicit derivatives outside a pixel program"));
+    }
     if sampling && m.unorm {
         return Err(Refusal::Form(op, "unnormalized coordinates"));
     }
@@ -311,11 +349,18 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     let read = cx.resource_index(bound.k, slot, false);
     let comps = coords + usize::from(matches!(op.name(), "image_load_mip" | "image_sample_l"));
     let compared = gather == Some(true);
-    let address = components(cx, &regs[usize::from(compared)..], comps, m.a16, sampling);
-    let reference = compared.then(|| {
-        let v = cx.get(cx.vgpr(regs[0] as u8));
+    let bias = sampled == Some(Lod::Implicit { bias: true });
+    let spatial = coords - usize::from(matches!(m.dim, 4 | 5));
+    let gradients = if sampled == Some(Lod::Gradients) { 2 * spatial } else { 0 };
+    let lead = usize::from(bias) + usize::from(compared);
+    let float_at = |cx: &mut Ctx<'_, '_>, r: u32| {
+        let v = cx.get(cx.vgpr(r as u8));
         cx.bitcast(v, cx.t.f32)
-    });
+    };
+    let bias = bias.then(|| float_at(cx, regs[0]));
+    let reference = compared.then(|| float_at(cx, regs[lead - 1]));
+    let gradients: Vec<Value> = regs[lead..lead + gradients].iter().map(|&r| float_at(cx, r)).collect();
+    let address = components(cx, &regs[lead + gradients.len()..], comps, m.a16, sampling);
     let undef = cx.b.module.undef(cx.t.i32);
     let class = number_class(cx, m.srsrc);
     if let Some(a) = atomic(op) {
@@ -370,8 +415,13 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
                     }
                     (false, _) => gathered(cx, view, sampler, &address[..coords], channel, None, float),
                 }
-            } else if sampling && float && !written {
-                sample_level(cx, view, sampler.expect("a sample's sampler"), &address[..coords], m.dim, lod)
+            } else if let Some(s) = sampled.filter(|_| float && !written) {
+                let level = match s {
+                    Lod::Implicit { .. } => Level::Implicit(bias),
+                    Lod::Gradients => Level::Gradients(&gradients),
+                    Lod::Zero | Lod::Level => Level::At(lod),
+                };
+                sampled_at(cx, view, sampler.expect("a sample's sampler"), &address[..coords], m.dim, level)
             } else if sampling && float {
                 let Some(SamplerAt::Static(_, words)) = bound.sampler else {
                     unreachable!("a sample through a write view has a static S#")
@@ -713,17 +763,39 @@ fn gathered(
         .collect()
 }
 
-/// `SampleLevel` of a float read view at the float coordinates `c`, at `lod`, as four i32 channels.
-fn sample_level(cx: &mut Ctx<'_, '_>, view: Value, sampler: Value, c: &[Value], dim: u8, lod: Value) -> Vec<Value> {
+/// How [`sampled_at`] picks the level: from the quad's derivatives plus an optional bias, from given derivatives (x
+/// then y, one per spatial coordinate), or at a level.
+#[derive(Clone, Copy)]
+enum Level<'a> {
+    Implicit(Option<Value>),
+    Gradients(&'a [Value]),
+    At(Value),
+}
+
+/// A sample of a float read view at the float coordinates `c` as four i32 channels: `Sample`, `SampleBias`,
+/// `SampleGrad` or `SampleLevel` by `level`.
+fn sampled_at(cx: &mut Ctx<'_, '_>, view: Value, sampler: Value, c: &[Value], dim: u8, level: Level<'_>) -> Vec<Value> {
     let undef_f = cx.b.module.undef(cx.t.f32);
     let undef = cx.b.module.undef(cx.t.i32);
     let spatial = c.len() - usize::from(matches!(dim, 4 | 5));
     let ret = res_ret(cx, cx.t.f32, "f32");
     let coords: Vec<Value> = (0..4).map(|i| c.get(i).copied().unwrap_or(undef_f)).collect();
     let offsets: Vec<Value> = (0..3).map(|i| if i < spatial { cx.i32(0) } else { undef }).collect();
-    let params = [&[cx.t.handle, cx.t.handle][..], &[cx.t.f32; 4], &[cx.t.i32; 3], &[cx.t.f32]].concat();
-    let args = [&[view, sampler][..], &coords, &offsets, &[lod]].concat();
-    let r = cx.op_call("dx.op.sampleLevel.f32", 62, ret, &params, RO, &args);
+    let base = [&[cx.t.handle, cx.t.handle][..], &[cx.t.f32; 4], &[cx.t.i32; 3]].concat();
+    let args = [&[view, sampler][..], &coords, &offsets].concat();
+    let f = |n: usize| vec![cx.t.f32; n];
+    let (name, opcode, extra_ty, extra): (&str, i64, Vec<_>, Vec<Value>) = match level {
+        Level::Implicit(None) => ("dx.op.sample.f32", 60, f(1), vec![undef_f]),
+        Level::Implicit(Some(bias)) => ("dx.op.sampleBias.f32", 61, f(2), vec![bias, undef_f]),
+        Level::Gradients(g) => {
+            let axis = |d: usize| (0..3).map(|i| if i < spatial { g[d * spatial + i] } else { undef_f }).collect::<Vec<_>>();
+            ("dx.op.sampleGrad.f32", 63, f(7), [axis(0), axis(1), vec![undef_f]].concat())
+        }
+        Level::At(lod) => ("dx.op.sampleLevel.f32", 62, f(1), vec![lod]),
+    };
+    let params = [&base[..], &extra_ty].concat();
+    let args = [&args[..], &extra].concat();
+    let r = cx.op_call(name, opcode, ret, &params, RO, &args);
     (0..4)
         .map(|i| {
             let v = cx.b.extract_value(r, i);
