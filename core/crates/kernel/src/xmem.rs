@@ -1463,7 +1463,13 @@ mod tests {
         assert_eq!(xmem_map_physical_pages(pool as *mut c_void, 1, page.as_ptr()) as u64, pool);
         // SAFETY: the pool page is mapped read-write.
         unsafe { (pool as *mut u64).write(42) };
-        let dest = xmem_virtual_alloc(std::ptr::null_mut(), 0x8_0000, MEM_RESERVE.0 | MEM_64K_PAGES, XMEM_GRAPHICS, 0x01 | 0x800) as u64;
+        let reserve =
+            |protect: u32| xmem_virtual_alloc(std::ptr::null_mut(), 0x8_0000, MEM_RESERVE.0 | MEM_64K_PAGES, XMEM_GRAPHICS, protect) as u64;
+        let gpu_only = reserve(0x01 | 0x800);
+        assert_eq!(remap(&[Remap { at: gpu_only, pages: 1, from: Source::Run(pool) }]), Ok(()), "GPU-only memory takes remaps too");
+        assert!(sections::views(gpu_only, PAGE).is_some());
+        assert_eq!(virtual_free(gpu_only as *mut c_void, 0, MEM_RELEASE.0), 1);
+        let dest = reserve(RW | GPU_RW);
         assert_ne!(dest, 0, "reserved");
 
         assert_eq!(remap(&[Remap { at: dest + PAGE, pages: 2, from: Source::Repeat(pool) }]), Ok(()));
