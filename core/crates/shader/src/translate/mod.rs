@@ -504,8 +504,8 @@ pub(crate) struct Ctx<'m, 'p> {
     /// Where each image instruction's T# is, by block and index.
     images: HashMap<(usize, usize), images::Bound>,
     /// The SGPR offset of each scalar load that has one, by block and index, for the images whose T# it read.
-    soffsets: HashMap<(usize, usize), Value>,
-    defs: HashMap<(Slot, usize), Value>,
+    soffsets: crate::hash::FxMap<(usize, usize), Value>,
+    defs: crate::hash::FxMap<(Slot, usize), Value>,
     preds: Vec<Vec<usize>>,
     filled: Vec<bool>,
     sealed: Vec<bool>,
@@ -577,8 +577,8 @@ impl<'m, 'p> Ctx<'m, 'p> {
             cur: n,
             index: 0,
             images: HashMap::new(),
-            soffsets: HashMap::new(),
-            defs: HashMap::new(),
+            soffsets: Default::default(),
+            defs: Default::default(),
             preds,
             filled: vec![false; n + 1],
             sealed: (0..=n).map(|i| i == n).collect(),
