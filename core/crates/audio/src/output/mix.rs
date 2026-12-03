@@ -164,6 +164,8 @@ struct State {
     /// Frames of the stream's rate taken from the queue since it opened or was reset.
     played: u64,
     volume: f32,
+    /// Silent, keeping its volume for when it isn't.
+    muted: bool,
 }
 
 type Callback = Box<dyn Fn() + Send + Sync>;
@@ -251,6 +253,14 @@ impl Stream {
         self.state().volume
     }
 
+    pub fn set_muted(&self, muted: bool) {
+        self.state().muted = muted;
+    }
+
+    pub fn muted(&self) -> bool {
+        self.state().muted
+    }
+
     pub fn on_period(&self, f: Option<Callback>) {
         *self.on_period.lock().unwrap_or_else(|e| e.into_inner()) = f;
     }
@@ -263,7 +273,7 @@ impl Stream {
     fn mix_into(&self, out: &mut [[f32; 2]]) -> bool {
         let mut s = self.state();
         let step = (u64::from(self.format.rate) << 32) / u64::from(RATE);
-        let volume = s.volume;
+        let volume = if s.muted { 0.0 } else { s.volume };
         let mut whole = true;
         for o in out.iter_mut() {
             let at = (s.phase >> 32) as usize;
@@ -383,6 +393,10 @@ mod tests {
         let mut out = [[0.0; 2]; 1];
         mixer.render(&mut out);
         assert_eq!(out, [[0.625, 0.375]]);
+        a.write(&f32s(&[0.5, 0.5]));
+        a.set_muted(true);
+        mixer.render(&mut out);
+        assert_eq!((out, a.queued(), a.volume()), ([[0.0; 2]], 0, 1.0), "muted: played silently, its volume kept");
         assert_eq!(c.queued(), 1, "not playing: nothing taken");
     }
 

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree};
+use windows::Win32::System::Com::CoTaskMemAlloc;
 use windows::Win32::System::Threading::SetEvent;
 use windows::core::GUID;
 
@@ -88,7 +88,7 @@ struct Com<T> {
 
 impl<T> Com<T> {
     /// A new object with one reference, as a pointer to its interface.
-    fn new<const N: usize>(table: &'static Table<N>, iids: &'static [GUID], inner: T) -> *mut c_void {
+    fn create<const N: usize>(table: &'static Table<N>, iids: &'static [GUID], inner: T) -> *mut c_void {
         Box::into_raw(Box::new(Com { table: (&raw const table.0).cast(), refs: AtomicU32::new(1), iids, inner })).cast()
     }
 }
@@ -96,7 +96,7 @@ impl<T> Com<T> {
 /// The object an interface pointer of type `T` points at.
 ///
 /// # Safety
-/// `this` comes from [`Com::new`] with the same `T` and holds a reference.
+/// `this` comes from [`Com::create`] with the same `T` and holds a reference.
 unsafe fn this<'a, T>(this: *mut c_void) -> &'a T {
     // SAFETY: as the caller promises.
     unsafe { &(*this.cast::<Com<T>>()).inner }
@@ -182,7 +182,7 @@ pub unsafe extern "system" fn co_create_instance(clsid: *const GUID, outer: *mut
         unsafe { *out = std::ptr::null_mut() };
         return CLASS_E_NOAGGREGATION;
     }
-    let devices = Com::new(&ENUMERATOR, &[IID_IMMDEVICE_ENUMERATOR], ());
+    let devices = Com::create(&ENUMERATOR, &[IID_IMMDEVICE_ENUMERATOR], ());
     // SAFETY: a fresh object: the caller's interface from it, then our reference dropped.
     unsafe {
         let hr = query::<()>(devices, iid, out);
@@ -206,7 +206,7 @@ static ENUMERATOR: Table<8> = Table([
 ]);
 
 fn new_device() -> *mut c_void {
-    Com::new(&DEVICE, &[IID_IMMDEVICE, IID_IMMENDPOINT], ())
+    Com::create(&DEVICE, &[IID_IMMDEVICE, IID_IMMENDPOINT], ())
 }
 
 unsafe extern "system" fn enum_audio_endpoints(_: *mut c_void, flow: u32, state: u32, out: Out) -> i32 {
@@ -218,7 +218,7 @@ unsafe extern "system" fn enum_audio_endpoints(_: *mut c_void, flow: u32, state:
     }
     let count = u32::from((flow == RENDER || flow == ALL) && state & ACTIVE != 0);
     // SAFETY: the caller's out pointer.
-    unsafe { *out = Com::new(&COLLECTION, &[IID_IMMDEVICE_COLLECTION], count) };
+    unsafe { *out = Com::create(&COLLECTION, &[IID_IMMDEVICE_COLLECTION], count) };
     S_OK
 }
 
@@ -307,7 +307,7 @@ unsafe extern "system" fn activate(_: *mut c_void, iid: *const GUID, _context: u
     unsafe {
         *out = std::ptr::null_mut();
         if [IID_IAUDIO_CLIENT, IID_IAUDIO_CLIENT2, IID_IAUDIO_CLIENT3].contains(&*iid) {
-            *out = Com::new(&CLIENT, &[IID_IAUDIO_CLIENT, IID_IAUDIO_CLIENT2, IID_IAUDIO_CLIENT3], Client::default());
+            *out = Com::create(&CLIENT, &[IID_IAUDIO_CLIENT, IID_IAUDIO_CLIENT2, IID_IAUDIO_CLIENT3], Client::default());
             return S_OK;
         }
         refused("IMMDevice::Activate", &*iid)
@@ -319,7 +319,7 @@ unsafe extern "system" fn open_property_store(_: *mut c_void, _access: u32, out:
         return E_POINTER;
     }
     // SAFETY: the caller's out pointer.
-    unsafe { *out = Com::new(&PROPERTIES, &[IID_IPROPERTY_STORE], ()) };
+    unsafe { *out = Com::create(&PROPERTIES, &[IID_IPROPERTY_STORE], ()) };
     S_OK
 }
 
@@ -538,12 +538,26 @@ fn open(client: &Client, mode: u32, flags: u32, duration: i64, format: *const u8
     S_OK
 }
 
-unsafe extern "system" fn initialize(this: *mut c_void, mode: u32, flags: u32, duration: i64, _period: i64, format: *const u8, _session: *const GUID) -> i32 {
+unsafe extern "system" fn initialize(
+    this: *mut c_void,
+    mode: u32,
+    flags: u32,
+    duration: i64,
+    _period: i64,
+    format: *const u8,
+    _session: *const GUID,
+) -> i32 {
     // SAFETY: a client.
     open(unsafe { self::this::<Client>(this) }, mode, flags, duration, format)
 }
 
-unsafe extern "system" fn initialize_shared_audio_stream(this: *mut c_void, flags: u32, period: u32, format: *const u8, _session: *const GUID) -> i32 {
+unsafe extern "system" fn initialize_shared_audio_stream(
+    this: *mut c_void,
+    flags: u32,
+    period: u32,
+    format: *const u8,
+    _session: *const GUID,
+) -> i32 {
     // SAFETY: the caller's format.
     let rate = unsafe { read_format(format) }.map_or(RATE, |f| f.rate);
     let duration = i64::from(period) * 10_000_000 / i64::from(rate.max(1));
@@ -713,7 +727,14 @@ unsafe extern "system" fn buffer_size_limits(_: *mut c_void, format: *const u8, 
     S_OK
 }
 
-unsafe extern "system" fn shared_mode_engine_period(_: *mut c_void, format: *const u8, default: *mut u32, fundamental: *mut u32, min: *mut u32, max: *mut u32) -> i32 {
+unsafe extern "system" fn shared_mode_engine_period(
+    _: *mut c_void,
+    format: *const u8,
+    default: *mut u32,
+    fundamental: *mut u32,
+    min: *mut u32,
+    max: *mut u32,
+) -> i32 {
     if [default, fundamental, min, max].iter().any(|p| p.is_null()) {
         return E_POINTER;
     }
@@ -850,55 +871,29 @@ static SIMPLE_VOLUME: Table<7> = Table([
     mute as *const (),
 ]);
 
-/// The volume a muted stream remembers, kept apart from what it plays at.
-static MUTED: Mutex<Vec<(usize, f32)>> = Mutex::new(Vec::new());
-
-fn key(stream: &Arc<Stream>) -> usize {
-    Arc::as_ptr(stream) as usize
-}
-
 unsafe extern "system" fn set_master_volume(this: *mut c_void, level: f32, _context: *const GUID) -> i32 {
     if !(0.0..=1.0).contains(&level) {
         return E_INVALIDARG;
     }
     // SAFETY: a volume.
-    let stream = &unsafe { self::this::<Service>(this) }.stream;
-    let mut muted = MUTED.lock().unwrap_or_else(|e| e.into_inner());
-    match muted.iter_mut().find(|(k, _)| *k == key(stream)) {
-        Some((_, kept)) => *kept = level,
-        None => stream.set_volume(level),
-    }
+    unsafe { self::this::<Service>(this) }.stream.set_volume(level);
     S_OK
 }
 
 unsafe extern "system" fn master_volume(this: *mut c_void, out: *mut f32) -> i32 {
     // SAFETY: a volume.
-    let stream = &unsafe { self::this::<Service>(this) }.stream;
-    let muted = MUTED.lock().unwrap_or_else(|e| e.into_inner());
-    answer!(out, Ok::<f32, i32>(muted.iter().find(|(k, _)| *k == key(stream)).map_or_else(|| stream.volume(), |m| m.1)))
+    answer!(out, Ok::<f32, i32>(unsafe { self::this::<Service>(this) }.stream.volume()))
 }
 
 unsafe extern "system" fn set_mute(this: *mut c_void, mute: i32, _context: *const GUID) -> i32 {
     // SAFETY: a volume.
-    let stream = &unsafe { self::this::<Service>(this) }.stream;
-    let mut muted = MUTED.lock().unwrap_or_else(|e| e.into_inner());
-    let at = muted.iter().position(|(k, _)| *k == key(stream));
-    match (mute != 0, at) {
-        (true, None) => {
-            muted.push((key(stream), stream.volume()));
-            stream.set_volume(0.0);
-        }
-        (false, Some(i)) => stream.set_volume(muted.swap_remove(i).1),
-        _ => {}
-    }
+    unsafe { self::this::<Service>(this) }.stream.set_muted(mute != 0);
     S_OK
 }
 
 unsafe extern "system" fn mute(this: *mut c_void, out: *mut i32) -> i32 {
     // SAFETY: a volume.
-    let stream = &unsafe { self::this::<Service>(this) }.stream;
-    let muted = MUTED.lock().unwrap_or_else(|e| e.into_inner());
-    answer!(out, Ok::<i32, i32>(i32::from(muted.iter().any(|(k, _)| *k == key(stream)))))
+    answer!(out, Ok::<i32, i32>(i32::from(unsafe { self::this::<Service>(this) }.stream.muted())))
 }
 
 static STREAM_VOLUME: Table<8> = Table([
@@ -967,4 +962,189 @@ unsafe extern "system" fn all_volumes(this: *mut c_void, count: u32, levels: *mu
     // SAFETY: the caller's room for `count` levels.
     unsafe { std::slice::from_raw_parts_mut(levels, count as usize) }.fill(stream.volume());
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::mix::Sample;
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    /// Method `slot` of the interface `obj`, typed as `F`.
+    ///
+    /// # Safety
+    /// `obj` is one of the endpoint's objects, whose table has the slot, and `F` is its type.
+    unsafe fn method<F>(obj: *mut c_void, slot: usize) -> F {
+        // SAFETY: as the caller promises.
+        unsafe { std::mem::transmute_copy(&*(*(obj as *const *const *const ())).add(slot)) }
+    }
+
+    type Get = unsafe extern "system" fn(*mut c_void, Out) -> i32;
+    type Release = unsafe extern "system" fn(*mut c_void) -> u32;
+
+    fn release(obj: *mut c_void) -> u32 {
+        // SAFETY: one of the endpoint's objects, holding a reference.
+        unsafe { method::<Release>(obj, 2)(obj) }
+    }
+
+    fn enumerator() -> *mut c_void {
+        let mut devices = std::ptr::null_mut();
+        // SAFETY: CoCreateInstance's arguments.
+        let hr =
+            unsafe { co_create_instance(&CLSID_MMDEVICE_ENUMERATOR, std::ptr::null_mut(), 0x17, &IID_IMMDEVICE_ENUMERATOR, &mut devices) };
+        assert_eq!(hr, S_OK);
+        devices
+    }
+
+    #[test]
+    fn a_title_stream_plays_through_the_mixer() {
+        output::set_mode(output::Mode::Null);
+        let devices = enumerator();
+        let mut device = std::ptr::null_mut();
+        type Default = unsafe extern "system" fn(*mut c_void, u32, u32, Out) -> i32;
+        // SAFETY: the enumerator's methods with valid arguments.
+        unsafe {
+            assert_eq!(method::<Default>(devices, 4)(devices, 1, 0, &mut device), E_NOTFOUND, "no capture device");
+            assert_eq!(method::<Default>(devices, 4)(devices, RENDER, 0, &mut device), S_OK);
+        }
+        let mut client = std::ptr::null_mut();
+        type Activate = unsafe extern "system" fn(*mut c_void, *const GUID, u32, *const c_void, Out) -> i32;
+        let spatial = GUID::from_u128(0xbbf8e066_aaaa_49be_9a4d_fd2a858ea27f);
+        // SAFETY: the device's methods with valid arguments.
+        unsafe {
+            assert_eq!(method::<Activate>(device, 3)(device, &spatial, 0x17, std::ptr::null(), &mut client), E_NOINTERFACE);
+            assert_eq!(method::<Activate>(device, 3)(device, &IID_IAUDIO_CLIENT3, 0x17, std::ptr::null(), &mut client), S_OK);
+        }
+        let mut mix = std::ptr::null_mut();
+        // SAFETY: the client's methods with valid arguments; the formats are freed as a title would.
+        unsafe {
+            assert_eq!(method::<Get>(client, 8)(client, &mut mix), S_OK);
+            assert_eq!(read_format(mix.cast()), Some(Format::MIX));
+            windows::Win32::System::Com::CoTaskMemFree(Some(mix));
+        }
+        type Init = unsafe extern "system" fn(*mut c_void, u32, u32, i64, i64, *const u8, *const GUID) -> i32;
+        let format = Format { rate: 48_000, channels: 2, mask: 3, sample: Sample::I16 }.to_wave();
+        // SAFETY: as above.
+        unsafe {
+            let init = method::<Init>(client, 3);
+            assert_eq!(init(client, 1, 0, 1_000_000, 0, format.as_ptr(), std::ptr::null()), AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED);
+            assert_eq!(init(client, SHARED, EVENT_CALLBACK, 1_000_000, 0, format.as_ptr(), std::ptr::null()), S_OK);
+            assert_eq!(
+                init(client, SHARED, EVENT_CALLBACK, 1_000_000, 0, format.as_ptr(), std::ptr::null()),
+                AUDCLNT_E_ALREADY_INITIALIZED
+            );
+        }
+        type Count = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+        let (mut size, mut padding) = (0u32, 0u32);
+        let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+        let (mut render, mut clock) = (std::ptr::null_mut(), std::ptr::null_mut());
+        type Service = unsafe extern "system" fn(*mut c_void, *const GUID, Out) -> i32;
+        type Plain = unsafe extern "system" fn(*mut c_void) -> i32;
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(method::<Count>(client, 4)(client, &mut size), S_OK);
+            assert_eq!(size, 4800, "100 ms at 48 kHz");
+            assert_eq!(method::<Plain>(client, 10)(client), AUDCLNT_E_EVENTHANDLE_NOT_SET);
+            type SetEvent = unsafe extern "system" fn(*mut c_void, HANDLE) -> i32;
+            assert_eq!(method::<SetEvent>(client, 13)(client, event), S_OK);
+            assert_eq!(method::<Service>(client, 14)(client, &IID_IAUDIO_RENDER_CLIENT, &mut render), S_OK);
+            assert_eq!(method::<Service>(client, 14)(client, &IID_IAUDIO_CLOCK, &mut clock), S_OK);
+        }
+        type GetBuffer = unsafe extern "system" fn(*mut c_void, u32, *mut *mut u8) -> i32;
+        type ReleaseBuffer = unsafe extern "system" fn(*mut c_void, u32, u32) -> i32;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: as above; the buffer has room for the 960 frames asked for.
+        unsafe {
+            assert_eq!(method::<GetBuffer>(render, 3)(render, 4801, &mut data), AUDCLNT_E_BUFFER_TOO_LARGE);
+            assert_eq!(method::<GetBuffer>(render, 3)(render, 960, &mut data), S_OK);
+            assert_eq!(method::<GetBuffer>(render, 3)(render, 1, &mut data), AUDCLNT_E_OUT_OF_ORDER);
+            let samples = std::slice::from_raw_parts_mut(data.cast::<i16>(), 960 * 2);
+            samples.fill(8192);
+            assert_eq!(method::<ReleaseBuffer>(render, 4)(render, 961, 0), AUDCLNT_E_INVALID_SIZE);
+            assert_eq!(method::<ReleaseBuffer>(render, 4)(render, 960, 0), S_OK);
+            assert_eq!(method::<Count>(client, 6)(client, &mut padding), S_OK);
+            assert_eq!(padding, 960);
+            assert_eq!(method::<Plain>(client, 10)(client), S_OK);
+            assert_eq!(WaitForSingleObject(event, 2000).0, 0, "a period's event");
+        }
+        let t = std::time::Instant::now();
+        while padding > 0 && t.elapsed() < std::time::Duration::from_secs(3) {
+            // SAFETY: as above.
+            unsafe { method::<Count>(client, 6)(client, &mut padding) };
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(padding, 0, "the mixer played it");
+        let (mut position, mut frequency) = (0u64, 0u64);
+        type Clock = unsafe extern "system" fn(*mut c_void, *mut u64, *mut u64) -> i32;
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(method::<Count>(clock, 3)(clock, (&raw mut frequency).cast()), S_OK);
+            assert_eq!(method::<Clock>(clock, 4)(clock, &mut position, std::ptr::null_mut()), S_OK);
+            assert_eq!(method::<Plain>(client, 12)(client), AUDCLNT_E_NOT_STOPPED);
+            assert_eq!(method::<Plain>(client, 11)(client), S_OK);
+            assert_eq!(method::<Plain>(client, 11)(client), S_FALSE);
+            assert_eq!(method::<Plain>(client, 12)(client), S_OK);
+        }
+        assert_eq!((frequency, position), (48_000, 960));
+        let opened = mixer().stats.streams.load(Ordering::Relaxed);
+        for obj in [clock, render, client, device, devices] {
+            release(obj);
+        }
+        assert!(mixer().has_streams() || opened > 0);
+        assert!(mixer().stats.streams.load(Ordering::Relaxed) < opened, "the stream closed with its client");
+    }
+
+    #[test]
+    fn the_device_names_itself_and_its_format() {
+        let devices = enumerator();
+        let mut collection = std::ptr::null_mut();
+        type Enum = unsafe extern "system" fn(*mut c_void, u32, u32, Out) -> i32;
+        type Count = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+        type Item = unsafe extern "system" fn(*mut c_void, u32, Out) -> i32;
+        let (mut count, mut device, mut store) = (0u32, std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: the objects' methods with valid arguments.
+        unsafe {
+            assert_eq!(method::<Enum>(devices, 3)(devices, ALL, ACTIVE, &mut collection), S_OK);
+            assert_eq!(method::<Count>(collection, 3)(collection, &mut count), S_OK);
+            assert_eq!(count, 1);
+            assert_eq!(method::<Item>(collection, 4)(collection, 1, &mut device), E_INVALIDARG);
+            assert_eq!(method::<Item>(collection, 4)(collection, 0, &mut device), S_OK);
+            type Open = unsafe extern "system" fn(*mut c_void, u32, Out) -> i32;
+            assert_eq!(method::<Open>(device, 4)(device, 0, &mut store), S_OK);
+        }
+        type Value = unsafe extern "system" fn(*mut c_void, *const PropertyKey, *mut PropVariant) -> i32;
+        let mut v = PropVariant { vt: 0, reserved: [0; 3], data: [0; 2] };
+        // SAFETY: as above; the values are read, then freed as PropVariantClear would.
+        unsafe {
+            let name = PropertyKey { fmtid: FRIENDLY_NAME.0, pid: FRIENDLY_NAME.1 };
+            assert_eq!(method::<Value>(store, 5)(store, &name, &mut v), S_OK);
+            assert_eq!(v.vt, 31);
+            let p = v.data[0] as *const u16;
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(p, (0..).take_while(|&i| *p.add(i) != 0).count()));
+            assert_eq!(text, "XSEmu Core");
+            windows::Win32::System::Com::CoTaskMemFree(Some(p.cast()));
+            let format = PropertyKey { fmtid: DEVICE_FORMAT.0, pid: DEVICE_FORMAT.1 };
+            assert_eq!(method::<Value>(store, 5)(store, &format, &mut v), S_OK);
+            assert_eq!((v.vt, v.data[0]), (65, 40));
+            assert_eq!(Format::from_wave(std::slice::from_raw_parts(v.data[1] as *const u8, 40)), Some(Format::MIX));
+            windows::Win32::System::Com::CoTaskMemFree(Some(v.data[1] as *const c_void));
+        }
+        for obj in [store, device, collection, devices] {
+            release(obj);
+        }
+    }
+
+    #[test]
+    fn other_classes_are_the_pcs() {
+        // SAFETY: joins this test thread to the multithreaded apartment.
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let global_interface_table = GUID::from_u128(0x00000323_0000_0000_c000_000000000046);
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CoCreateInstance's arguments.
+        let hr = unsafe { co_create_instance(&global_interface_table, std::ptr::null_mut(), 1, &IUNKNOWN, &mut out) };
+        assert_eq!(hr, S_OK);
+        // SAFETY: the PC's object, released once.
+        unsafe { method::<Release>(out, 2)(out) };
+    }
 }
