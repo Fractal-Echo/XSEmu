@@ -44,6 +44,8 @@ impl ProcessMemory {
 pub struct SystemMemory {
     pub total: u64,
     pub available: u64,
+    /// The system's commit charge and its limit: on Windows what RAM and the page files can back; on Linux
+    /// `Committed_AS` and `CommitLimit`, a limit enforced only under strict overcommit.
     pub commit_total: u64,
     pub commit_limit: u64,
 }
@@ -109,16 +111,22 @@ impl Snapshot {
     /// first, and what no owner names.
     pub fn memory_lines(&self) -> Vec<String> {
         const MB: f64 = 1024.0 * 1024.0;
+        const GB: f64 = 1024.0 * MB;
         Domain::ALL
             .iter()
             .map(|&domain| {
                 let (total, unnamed) = match domain {
                     Domain::Ram => (
                         format!(
-                            "{:.0} MB committed ({:.0} MB private, {:.0} MB in sections)",
+                            "{:.0} MB committed ({:.0} MB private, {:.0} MB in sections), {:.0} MB working set; system commit {:.1} of {:.1} GB, {:.1} of {:.1} GB RAM free",
                             self.process.committed() as f64 / MB,
                             self.process.private_bytes as f64 / MB,
-                            self.process.sections as f64 / MB
+                            self.process.sections as f64 / MB,
+                            self.process.working_set as f64 / MB,
+                            self.system.commit_total as f64 / GB,
+                            self.system.commit_limit as f64 / GB,
+                            self.system.available as f64 / GB,
+                            self.system.total as f64 / GB
                         ),
                         self.unattributed_ram,
                     ),
@@ -372,7 +380,18 @@ mod tests {
     fn the_memory_lines_name_each_owner_biggest_first_and_the_unnamed_rest() {
         const MB: i64 = 1024 * 1024;
         let s = Snapshot {
-            process: ProcessMemory { private_bytes: 600 * MB as u64, sections: 400 * MB as u64, ..Default::default() },
+            process: ProcessMemory {
+                private_bytes: 600 * MB as u64,
+                sections: 400 * MB as u64,
+                working_set: 300 * MB as u64,
+                ..Default::default()
+            },
+            system: SystemMemory {
+                total: 16384 * MB as u64,
+                available: 8192 * MB as u64,
+                commit_total: 20480 * MB as u64,
+                commit_limit: 32768 * MB as u64,
+            },
             gpu_memory: Some(GpuMemory {
                 local_usage: 400 * MB as u64,
                 local_budget: 8000 * MB as u64,
@@ -392,7 +411,7 @@ mod tests {
         assert_eq!(
             s.memory_lines(),
             [
-                "memory RAM: 1000 MB committed (600 MB private, 400 MB in sections); title.heap 700.0 MB, storage 50.0 MB; unnamed 250.0 MB (25%)",
+                "memory RAM: 1000 MB committed (600 MB private, 400 MB in sections), 300 MB working set; system commit 20.0 of 32.0 GB, 8.0 of 16.0 GB RAM free; title.heap 700.0 MB, storage 50.0 MB; unnamed 250.0 MB (25%)",
                 "memory VRAM: 400 MB local of a 8000 MB budget; gpu.textures 300.0 MB; unnamed 100.0 MB (25%)",
             ]
         );

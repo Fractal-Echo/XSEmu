@@ -154,6 +154,20 @@ impl Element {
         cx.b.bin(BinOp::Or, a, b)
     }
 
+    /// The width in bits of its channel `c` (i32, below 4), 0 past its channels.
+    pub fn width(&self, cx: &mut Ctx<'_, '_>, c: Value) -> Value {
+        let k = cx.i32(13);
+        let shift = cx.b.bin(BinOp::Mul, c, k);
+        let k = cx.i32(15);
+        let shift = cx.b.bin(BinOp::Add, shift, k);
+        let i64_ty = cx.i64_ty();
+        let shift = cx.zext(shift, i64_ty);
+        let field = cx.b.bin(BinOp::LShr, self.layout, shift);
+        let field = cx.b.cast(CastOp::Trunc, field, cx.t.i32);
+        let k = cx.i32(0x3F);
+        cx.b.bin(BinOp::And, field, k)
+    }
+
     /// The four channels (i32 bits) of the element in `dwords` (its first byte at bit 0): the missing ones x, y and z 0
     /// and alpha one.
     pub fn unpack(&self, cx: &mut Ctx<'_, '_>, dwords: &[Value; 4]) -> [Value; 4] {
