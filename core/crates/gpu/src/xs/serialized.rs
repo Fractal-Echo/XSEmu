@@ -397,15 +397,17 @@ fn pixel_program(
     })
 }
 
-/// The pipeline's blending, rasterizer and depth-stencil state from its registers: CB_BLENDn_CONTROL,
+/// The pipeline's blending (of the targets it has; the rest off), rasterizer and depth-stencil state from its
+/// registers: CB_BLENDn_CONTROL,
 /// PA_SU_SC_MODE_CNTL, PA_CL_CLIP_CNTL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL and DB_STENCILREFMASK(_BF). A value the
 /// host can't express is refused by name.
 fn fixed_function(r: &impl Fn(usize) -> u32, g: &mut Graphics) -> Result<(), String> {
+    let bound = g.targets.max(1) as usize;
     for (k, target) in g.blend.targets.iter_mut().enumerate() {
-        let control = r(at::BLEND + 4 * k);
+        let control = if k < bound { r(at::BLEND + 4 * k) } else { 0 };
         *target = target_blend(control).map_err(|why| format!("CB_BLEND{k}_CONTROL = {control:#x}: {why}"))?;
     }
-    g.blend.independent = u32::from(g.blend.targets.iter().any(|t| *t != g.blend.targets[0]));
+    g.blend.independent = u32::from(g.blend.targets[..bound].iter().any(|t| *t != g.blend.targets[0]));
     let mode = r(at::SC_MODE_CNTL);
     let cull = match mode & 3 {
         0 => 1,
@@ -432,6 +434,10 @@ fn fixed_function(r: &impl Fn(usize) -> u32, g: &mut Graphics) -> Result<(), Str
         let face = |ops: u32, func: u32, masks: u32| -> Result<Face, String> {
             let op =
                 |shift: u32| stencil_op((ops >> shift) & 0xF).ok_or_else(|| format!("DB_STENCIL_CONTROL = {:#x}", r(at::STENCIL_CONTROL)));
+            let steps = [0, 4, 8].iter().any(|&shift| matches!((ops >> shift) & 0xF, 5 | 6 | 8 | 9));
+            if steps && masks >> 24 != 1 {
+                return Err(format!("stencil operations stepping by {} (DB_STENCILREFMASK = {masks:#x})", masks >> 24));
+            }
             Ok(Face {
                 fail: op(0)?,
                 pass: op(4)?,
@@ -894,8 +900,8 @@ pub(crate) mod tests {
         let refused = |r: &[u8], p: &[u8]| graphics(r, p, (&vs, &meta), Some((&ps, &meta))).unwrap_err();
         assert!(refused(&graphics_registers()[..0x180], &words).contains("registers of 0x180 bytes"));
         let mut blend = graphics_registers();
-        put(&mut blend, at::BLEND + 8, 0xC000_000B);
-        assert!(refused(&blend, &words).contains("CB_BLEND2_CONTROL = 0xc000000b: the blend factor 11"));
+        put(&mut blend, at::BLEND, 0xC000_000B);
+        assert!(refused(&blend, &words).contains("CB_BLEND0_CONTROL = 0xc000000b: the blend factor 11"));
         let mut two = graphics_registers();
         put(&mut two, at::PS_IN_CONTROL, 2);
         put(&mut two, at::PS_INPUT_CNTL + 4, 1);
@@ -969,7 +975,7 @@ pub(crate) mod tests {
         let state = |r: &[u8]| graphics(r, &pipeline_words(3), (&vs, &meta), Some((&ps, &meta))).map(|g| g.state);
         let mut r = graphics_registers();
         put(&mut r, at::BLEND, 0xE501_0504);
-        put(&mut r, at::BLEND + 4, 0xC000_0A08);
+        put(&mut r, at::BLEND + 4, 0x4000_000B);
         put(&mut r, at::SC_MODE_CNTL, 0x0020_1A42);
         put(&mut r, at::CLIP_CNTL, 0x0C08_0000);
         put(&mut r, at::DEPTH_CONTROL, 0x0050_05E3);
@@ -982,8 +988,16 @@ pub(crate) mod tests {
             (t.enable, t.src, t.op, t.dst, t.src_alpha, t.op_alpha, t.dst_alpha, t.write_mask)
         };
         assert_eq!(t(0), (1, 5, 1, 6, 2, 1, 6, 0xF), "alpha blending, the alpha's own factors premultiplied");
-        assert_eq!(t(1), (1, 9, 1, 11, 7, 1, 11, 0xF), "the alpha side takes each colour factor's alpha form");
-        assert_eq!((t(2).0, g.blend.independent), (0, 1));
+        assert_eq!((t(1).0, t(2).0, g.blend.independent), (0, 0, 0), "a target the pipeline hasn't isn't read");
+        put(&mut r, at::BLEND, 0xC000_0A08);
+        let g = state(&r).unwrap();
+        let t = g.blend.targets[0];
+        assert_eq!(
+            (t.enable, t.src, t.op, t.dst, t.src_alpha, t.op_alpha, t.dst_alpha),
+            (1, 9, 1, 11, 7, 1, 11),
+            "the alpha side takes each colour factor's alpha form"
+        );
+        put(&mut r, at::BLEND, 0xE501_0504);
         let rs = g.rasterizer;
         assert_eq!((rs.fill, rs.cull, rs.front_ccw, rs.depth_clip), (3, 3, 1, 0), "back faces culled, no depth clip");
         let ds = g.depth_stencil;
@@ -1003,6 +1017,11 @@ pub(crate) mod tests {
             state(&bad).unwrap_err()
         };
         assert!(refused(at::STENCIL_CONTROL, 0x0003_1041).contains("DB_STENCIL_CONTROL = 0x31041"), "REPLACE_OP");
+        let mut steps = r.clone();
+        put(&mut steps, at::STENCIL_CONTROL, 0x0003_1051);
+        assert_eq!(state(&steps).unwrap().depth_stencil.front.pass, 4, "ADD_CLAMP stepping by 1: INCR_SAT");
+        put(&mut steps, at::STENCIL_REF_MASK, 0x0208_2000);
+        assert!(state(&steps).unwrap_err().contains("stencil operations stepping by 2"));
         assert!(refused(at::BLEND, 0xC000_0244).contains("a minimum or maximum of factors 4 and 2"));
         assert!(refused(at::BLEND, 0xC000_0013).contains("the blend factor 19"), "a constant alpha on the colour side");
         assert!(refused(at::SC_MODE_CNTL, 0x0020_1A43).contains("both faces culled"));
