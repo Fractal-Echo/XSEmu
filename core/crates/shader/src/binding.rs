@@ -123,8 +123,10 @@ impl Bindings {
 }
 
 /// The DXGI formats the host device takes typed UAVs of, and those of them it can also load through a typed UAV,
-/// asked once per device by the gpu crate. A typed UAV load of a format the host can't load is lowered to a raw load
-/// and unpacked in the shader, or refused by name; it never runs as is.
+/// asked once per device by the gpu crate. A translated `image_load` from an image the program also stores to loads
+/// through the write view in whatever format the T# names, which is only known as it runs (`Translated::uav_loads`):
+/// such a pipeline is refused by name on a host that can't load every format a console image's view can have that it
+/// takes typed UAVs of ([`UavFormats::loads_all`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UavFormats {
     uav: [u64; 4],
@@ -159,6 +161,11 @@ impl UavFormats {
     /// Whether the host loads `format` through a typed UAV.
     pub fn typed_load(&self, format: u32) -> bool {
         Self::has(&self.load, format)
+    }
+
+    /// Whether the host loads through a typed UAV every format in `formats` that it takes typed UAVs of.
+    pub fn loads_all(&self, mut formats: impl Iterator<Item = u32>) -> bool {
+        formats.all(|f| !self.typed_uav(f) || self.typed_load(f))
     }
 
     fn has(set: &[u64; 4], format: u32) -> bool {
@@ -225,6 +232,9 @@ mod tests {
         assert!(f.typed_load(3) && f.typed_load(129));
         assert!(!f.typed_load(6), "a load needs the UAV itself");
         assert!(!f.typed_load(5) && !f.typed_load(300));
+        assert!(!f.loads_all(1..UavFormats::FORMATS));
+        assert!(f.loads_all([3, 9, 6, 2].into_iter()), "6 has no UAVs, 2 neither");
+        assert!(!f.loads_all([3, 5].into_iter()));
     }
 
     #[test]

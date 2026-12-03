@@ -123,6 +123,11 @@ fn main_loop(
     send(protocol::state(State::Booting));
     send(protocol::settings(store.schema_json(), store.values_json()));
 
+    if store.get(store.key::<bool>("gpu.dred").map_err(invalid)?)
+        && let Err(e) = xsemu_gpu::removed::enable_dred()
+    {
+        eprintln!("xsemu-core: gpu.dred: {e}");
+    }
     let gpu = Gpu::new(opts.warp)?;
     xsemu_telemetry::gpu::register_probe(gpu.clone());
     let mut renderer = xsemu_overlay::d3d12::Renderer::new(&gpu.device)?;

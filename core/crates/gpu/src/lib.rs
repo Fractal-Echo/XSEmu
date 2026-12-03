@@ -19,6 +19,8 @@ pub mod formats;
 #[cfg(windows)]
 pub mod present;
 #[cfg(windows)]
+pub mod removed;
+#[cfg(windows)]
 pub mod shader;
 pub mod xg;
 pub mod xs;
@@ -40,6 +42,14 @@ pub const SETTINGS: &[Def] = &[
         label: "Log GPU failures",
         help: "Log every failing result a d3d12_xs or xg_xs function or method returns to the title, with the method and its inputs, once per method and result.",
         kind: Kind::Bool { default: true },
+        apply: Apply::Restart,
+    },
+    Def {
+        id: "gpu.dred",
+        group: "GPU",
+        label: "Device removal details",
+        help: "When the host GPU device is removed (a hang or a fault), also log each unfinished list's last command and the faulting address. Costs a little on every command.",
+        kind: Kind::Bool { default: false },
         apply: Apply::Restart,
     },
     Def {

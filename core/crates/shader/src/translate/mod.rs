@@ -142,6 +142,8 @@ pub struct Translated {
     pub heap_slots: Vec<u32>,
     /// Whether the program reads its code's address from `b0` (`crate::binding::CODE_ADDRESS_DWORD`).
     pub code_address: bool,
+    /// Whether it loads images through their write views (typed UAV loads, `crate::binding::UavFormats`).
+    pub uav_loads: bool,
 }
 
 /// The shader model the translator writes (6.6: dynamic resources and `WaveSize`), and for pixel programs (6.7: wave
@@ -213,6 +215,7 @@ fn translate_with(
     let mut heap_slots: Vec<u32> = images.values().map(|b| b.k).collect();
     heap_slots.sort_unstable();
     heap_slots.dedup();
+    let uav_loads = images.iter().any(|(&(b, i), bound)| bound.written && program.blocks[b].insts[i].op != Op::ImageStore);
     let code_address = reads_code_address(&program);
     let mut refused = Refusals::default();
     let mode = hwreg::scan(&program).unwrap_or_else(|e| {
@@ -302,6 +305,10 @@ fn translate_with(
         entry.resources.push(Resource::new(Class::Uav, shape::RAW_BUFFER, DUMP_SPACE, 0, 1));
     }
     (entry.flags, entry.features) = flags(&m, &entry.resources, double_ext);
+    if uav_loads {
+        entry.flags |= 1 << 13;
+        entry.features |= 0x800;
+    }
     if entry.inputs.iter().any(|e| e.semantic == crate::dxil::entry::semantic::BARYCENTRICS)
         || m.declares(|name| name == "dx.op.attributeAtVertex.f32")
     {
@@ -309,7 +316,7 @@ fn translate_with(
         entry.features |= 0x20000;
     }
     entry.metadata(&mut m, main);
-    Ok(Translated { container: crate::dxil::container::build(&m, &entry), user_sgprs, code_address, heap_slots })
+    Ok(Translated { container: crate::dxil::container::build(&m, &entry), user_sgprs, code_address, heap_slots, uav_loads })
 }
 
 /// How a console wave sits on the host's 32-lane waves.

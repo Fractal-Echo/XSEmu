@@ -932,7 +932,8 @@ impl State {
         }
         let r = usize::from(m.srsrc);
         let t: Vec<u32> = (0..8).map(|k| self.s.get(r + k).copied().ok_or("a T# past the SGPRs")).collect::<Result<_, _>>()?;
-        if t[3] & 0xFFF != (4 | 5 << 3 | 6 << 6 | 7 << 9) || t[3] >> 12 & 0xFF != 0 || t[3] >> 20 & 0x1F != 0 {
+        let dst_sel: [u32; 4] = std::array::from_fn(|c| t[3] >> (3 * c) & 7);
+        if dst_sel.iter().any(|&s| matches!(s, 2 | 3)) || t[3] >> 12 & 0xFF != 0 || t[3] >> 20 & 0x1F != 0 {
             return err("an image with a DST_SEL, mips or a swizzle mode the reference doesn't take");
         }
         let address = u64::from(t[0]) << 8 | u64::from(t[1] & 0xFF) << 40;
@@ -995,6 +996,11 @@ impl State {
                 channels[c] = convert((bits >> shift) as u32 & (((1u64 << w) - 1) as u32), w, number);
                 shift += w;
             }
+            let channels = dst_sel.map(|s| match s {
+                0 => 0,
+                1 => one,
+                s => channels[s as usize - 4],
+            });
             let picked: Vec<u32> = (0..4).filter(|c| m.dmask >> c & 1 != 0).map(|c| channels[c]).collect();
             for (k, v) in picked.into_iter().enumerate() {
                 self.vload(l, m.vdata + k as u8, v);

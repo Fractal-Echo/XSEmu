@@ -563,6 +563,7 @@ fn images_through_a_table_and_a_heap_translate_to_valid_dxil() {
         }
         image_descriptors(&mut a);
         let mut b = a.clone();
+        let mut c = a.clone();
         a.image("image_load", 4, 0, 8, 0, 0xF, 1);
         a.image("image_load_mip", 9, 0, 8, 0, 0x2, 1);
         a.image("image_load", 10, 0, 16, 0, 0x5, 4);
@@ -571,7 +572,10 @@ fn images_through_a_table_and_a_heap_translate_to_valid_dxil() {
         b.image("image_store", 4, 0, 24, 0, 0xF, 5);
         b.image("image_store", 4, 0, 24, 0, 0xF, 2);
         b.image("image_store", 4, 0, 24, 0, 0xF, 0);
-        for (name, a, slots) in [("loads", a, &[1, 2][..]), ("stores", b, &[1][..])] {
+        c.image("image_store", 4, 0, 8, 0, 0xF, 1);
+        c.image("image_load", 4, 0, 8, 0, 0xF, 1);
+        c.image("image_load", 8, 0, 24, 0, 0x3, 5);
+        for (name, a, slots) in [("loads", a, &[1, 2][..]), ("stores", b, &[1][..]), ("loads-of-stored", c, &[1][..])] {
             let mut p = with_images(a.finish());
             p.wave = wave;
             let t = translate(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -592,16 +596,16 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     assert_eq!(
         refusal(&|a| {
             a.image("image_store", 4, 0, 8, 0, 0xF, 1);
-            a.image("image_load", 4, 0, 8, 0, 0xF, 1);
+            a.image("image_load_mip", 4, 0, 8, 0, 0xF, 1);
         }),
-        "image_load with a load from an image the program also stores to"
+        "image_load_mip with a mip load from an image the program also stores to"
     );
     assert_eq!(
         refusal(&|a| {
             a.image("image_store", 4, 0, 16, 0, 0xF, 1);
             a.image("image_load", 4, 0, 8, 0, 0xF, 1);
         }),
-        "image_load with a load from an image the program also stores to",
+        "image_load with a load from an image a store may reach through another descriptor",
         "two root slots may reach one heap"
     );
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 32, 0, 0xF, 1)), "image_load with a T# not read from a table or a resource heap");
