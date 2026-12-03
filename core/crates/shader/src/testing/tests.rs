@@ -338,3 +338,25 @@ fn the_reference_flushes_fp32_denormals_as_the_mode_says() {
         }
     }
 }
+
+#[test]
+fn the_reference_shifts_64_bit_pairs() {
+    for case in suite().into_iter().filter(|c| c.name.starts_with("shift64-")) {
+        for t in [0u32, 1, 31, 32, 63] {
+            let x = u64::from(t.wrapping_mul(0x9E37_79B9)) | u64::from((t + 7).wrapping_mul(0x85EB_CA6B)) << 32;
+            let s = 0x8123_4567_F00D_CAFEu64;
+            let want = [
+                x << t,
+                x >> t,
+                ((x as i64) >> t) as u64,
+                ((x as i64) >> t) as u64,
+                s >> t,
+                (-5i64 as u64) >> t,
+                0x8_0000_0010,
+                0xFFFF_FFFF_F800_0000,
+            ];
+            let got: Vec<u64> = dump_of(&case, 0, t).chunks(2).map(|p| u64::from(p[0]) | u64::from(p[1]) << 32).collect();
+            assert_eq!(got, want, "{} thread {t}", case.name);
+        }
+    }
+}

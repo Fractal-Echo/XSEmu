@@ -2,7 +2,8 @@
 //!
 //! The float mode (`MODE` bits 0-7: rounding, then fp32 and fp16/fp64 denormals) is tracked statically. A program may
 //! set it only in its prologue (the entry block, when nothing branches back to it, up to its first non-scalar
-//! instruction); after that a write must leave it as it was. The mode the prologue leaves becomes the DXIL function's
+//! instruction); after that a write must leave its denormal bits as they were (rounding, always to nearest even, can
+//! be written anywhere). The mode the prologue leaves becomes the DXIL function's
 //! `fp32-denorm-mode`. Rounding to nearest even is what the host does, so it's a no-op. Any other rounding, fp32
 //! denormals flushed on input or output alone, fp16/fp64 denormals flushed (D3D preserves them), the bits past the float
 //! mode, and a mode written from a register are refused with the value. With no write, the program keeps the host's
@@ -88,6 +89,12 @@ impl Mode {
         }
     }
 
+    /// What the host does differently by the mode: its denormal bits, known or not. Rounding is always to nearest
+    /// even, since any other is refused.
+    fn denorm_bits(self) -> (u32, u32) {
+        (self.known & !ROUND, self.value & !ROUND)
+    }
+
     /// The function attribute that gives the host this mode's fp32 denormals, when a write set them.
     pub fn denorm(self) -> Option<Attr> {
         let attr = if self.value & FP32_DENORM == 0 { Attr::Fp32DenormFtz } else { Attr::Fp32DenormPreserve };
@@ -132,7 +139,7 @@ pub fn scan(program: &Program) -> Result<Mode> {
                     if let Some(why) = next.unexpressible() {
                         return Err(refuse(why));
                     }
-                    if !prologue && next != mode {
+                    if !prologue && next.denorm_bits() != mode.denorm_bits() {
                         return Err(refuse("changes the float mode after the program's start"));
                     }
                     mode = next;

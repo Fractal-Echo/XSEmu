@@ -646,6 +646,7 @@ pub fn suite() -> Vec<Case> {
     out.extend(interpolation());
     out.extend(dpp_cases());
     out.extend(sdwa_cases());
+    out.extend(shift64_cases());
     out.extend(exports());
     for seed in 0..24u64 {
         let pick = |sizes: &[u32]| sizes[seed as usize % sizes.len()];
@@ -1073,6 +1074,50 @@ fn sdwa_cases() -> Vec<Case> {
                 user_data: vec![0x8A3C_F1E4],
                 dump,
                 floats,
+                memory: Vec::new(),
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// The 64-bit shifts by every amount (thread `t` shifts by `t`, and by `t + 64`, which wraps), of a VGPR pair, of an
+/// SGPR pair, of an inline constant and of literals zero- and sign-extended.
+fn shift64_cases() -> Vec<Case> {
+    use Operand::*;
+    let v = Vgpr;
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let mut a = Asm::new();
+            a.v("v_mul_lo_u32", 1, &[v(0), Literal(0x9E37_79B9)]);
+            a.v("v_add_nc_u32", 2, &[Literal(7), v(0)]);
+            a.v("v_mul_lo_u32", 2, &[v(2), Literal(0x85EB_CA6B)]);
+            a.v("v_add_nc_u32", 3, &[Int(64), v(0)]);
+            let shifts: [(&str, Operand, Operand); 8] = [
+                ("v_lshlrev_b64", v(0), v(1)),
+                ("v_lshrrev_b64", v(0), v(1)),
+                ("v_ashrrev_i64", v(0), v(1)),
+                ("v_ashrrev_i64", v(3), v(1)),
+                ("v_lshrrev_b64", v(0), Sgpr(0)),
+                ("v_lshrrev_b64", v(0), Int(-5)),
+                ("v_lshlrev_b64", Int(4), Literal(0x8000_0001)),
+                ("v_ashrrev_i64", Int(4), Literal(0x8000_0001)),
+            ];
+            for (k, (name, s, x)) in shifts.iter().enumerate() {
+                a.v3(name, 10 + 2 * k as u8, None, &[*s, *x], 0, 0);
+            }
+            let dump: Vec<Operand> = (10..10 + 2 * shifts.len() as u8).map(v).collect();
+            Case {
+                pixel: None,
+                name: format!("shift64-{}", wave.lanes()),
+                code: a.finish(),
+                wave,
+                threads: 64,
+                groups: 1,
+                user_data: vec![0xF00D_CAFE, 0x8123_4567],
+                floats: vec![false; dump.len()],
+                dump,
                 memory: Vec::new(),
                 images: Vec::new(),
             }

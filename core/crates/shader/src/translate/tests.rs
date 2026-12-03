@@ -187,6 +187,8 @@ fn hardware_registers_are_tracked_or_refused_with_their_values() {
     check("hwreg-preserve", &t);
     let (mode, _) = run(vec![k(SSetregB32, Sgpr(0), hw(20, 0, 32)), Item::I(sopp(SRoundMode, 0)), nop()]).unwrap();
     assert_eq!(mode.denorm(), None);
+    let (mode, _) = run(vec![nop(), setreg(hw(1, 2, 2), 0), k(SGetregB32, Sgpr(4), hw(1, 2, 2))]).unwrap();
+    assert_eq!(mode.denorm(), None);
 
     refused(vec![Item::I(sopp(SRoundMode, 1))], "s_round_mode of hwreg 1 [0:4] = 0x1 rounds other than to nearest even");
     refused(vec![setreg(hw(1, 4, 2), 1)], "s_setreg_imm32_b32 of hwreg 1 [4:6] = 0x1 flushes fp32 denormals on input or output alone");
@@ -210,7 +212,7 @@ fn every_refused_instruction_is_listed_with_its_count() {
     let p = cs(
         assemble(vec![
             Item::I(sopp(SSendmsg, 0)),
-            vop(VLshlrevB64, ValuEnc::Vop3, 2, &[Int(2), Vgpr(0)]),
+            vop(VLshlrevB16, ValuEnc::Vop3, 2, &[Int(2), Vgpr(0)]),
             sop2(SAddU32, Sgpr(4), Sgpr(0), Int(1)),
             Item::I(sopp(SSendmsg, 0)),
             vop(VNop, ValuEnc::Vop1, 0, &[]),
@@ -219,8 +221,8 @@ fn every_refused_instruction_is_listed_with_its_count() {
         1,
     );
     let e = translate(&p).unwrap_err();
-    assert_eq!(e.0, vec![(Refusal::Op(SSendmsg), 2), (Refusal::Op(VLshlrevB64), 1)]);
-    assert_eq!(e.to_string(), "s_sendmsg isn't translated yet (2); v_lshlrev_b64 isn't translated yet");
+    assert_eq!(e.0, vec![(Refusal::Op(SSendmsg), 2), (Refusal::Op(VLshlrevB16), 1)]);
+    assert_eq!(e.to_string(), "s_sendmsg isn't translated yet (2); v_lshlrev_b16 isn't translated yet");
 }
 
 #[test]

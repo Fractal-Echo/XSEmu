@@ -106,6 +106,9 @@ fn plain(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
     if name.ends_with("_f64") || name.starts_with("v_cvt_f64") {
         return double(cx, v, name);
     }
+    if matches!(name, "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64") {
+        return shift64(cx, v, name);
+    }
     if !float(cx, v, name)? && !integer(cx, v, name)? && !lanes(cx, v, name)? {
         return Err(Refusal::Op(op));
     }
@@ -1264,6 +1267,28 @@ fn pair_out(cx: &mut Ctx<'_, '_>, n: u8, lo: Value, hi: Value) -> Result<()> {
     cx.vdst(n, lo);
     cx.vdst(next, hi);
     Ok(())
+}
+
+/// The 64-bit shifts: a register pair (or a constant, a literal zero- or sign-extended as the shift is) by source 0's
+/// low six bits.
+fn shift64(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<()> {
+    if v.clamp || v.omod != 0 || (v.abs | v.neg) & 2 != 0 {
+        return Err(Refusal::Form(cx.op, "modifiers on a 64-bit shift"));
+    }
+    let s = int(cx, v, 0)?;
+    let m = cx.i32(63);
+    let s = cx.b.bin(BinOp::And, s, m);
+    let i64_ty = cx.i64_ty();
+    let s = cx.zext(s, i64_ty);
+    let a = cx.src64(source(cx, v, 1)?, name == "v_ashrrev_i64")?;
+    let op = match name {
+        "v_lshlrev_b64" => BinOp::Shl,
+        "v_lshrrev_b64" => BinOp::LShr,
+        _ => BinOp::AShr,
+    };
+    let r = cx.b.bin(op, a, s);
+    let (lo, hi) = cx.split(r);
+    pair_out(cx, v.vdst, lo, hi)
 }
 
 fn double(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<()> {

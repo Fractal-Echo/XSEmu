@@ -1164,6 +1164,24 @@ impl State {
             self.dpp = Some(self.dpp_source(dpp, v.src[0].ok_or("DPP without source 0")?)?);
         }
         let src = |i: usize| v.src[i].ok_or_else(|| format!("{name} without source {i}"));
+        if matches!(name, "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64") {
+            let (exec, d) = (self.exec(), usize::from(v.vdst));
+            for l in (0..self.lanes).filter(|l| (exec >> l) & 1 != 0) {
+                let s = self.vread(src(0)?, l)? & 63;
+                let a = match src(1)? {
+                    Operand::Vgpr(n) => u64::from(self.v[l][usize::from(n)]) | u64::from(self.v[l][usize::from(n) + 1]) << 32,
+                    o => self.sread64(o, name == "v_ashrrev_i64")?,
+                };
+                let r = match name {
+                    "v_lshlrev_b64" => a << s,
+                    "v_lshrrev_b64" => a >> s,
+                    _ => ((a as i64) >> s) as u64,
+                };
+                (self.v[l][d], self.v[l][d + 1]) = (r as u32, (r >> 32) as u32);
+                (self.vdef[l][d], self.vdef[l][d + 1]) = (true, true);
+            }
+            return Ok(());
+        }
         let sdst = || Operand::scalar(v.vdst).ok_or_else(|| format!("{name}'s destination"));
         let exec = self.exec();
         match name {
