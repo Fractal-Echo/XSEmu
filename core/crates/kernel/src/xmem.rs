@@ -768,6 +768,19 @@ const PAGE_NOCACHE: u32 = 0x200;
 const PAGE_WRITECOMBINE: u32 = 0x400;
 const BANDWIDTH: u64 = 0x380;
 
+/// The console's page numbers are 4 KiB frame numbers, so a 64 KiB page's is a multiple of 16:
+/// titles keep them shifted down by 4 and shift them back. `physical.rs` numbers 64 KiB pages.
+const FRAMES: u64 = PAGE / 0x1000;
+
+fn frame(page: u64) -> u64 {
+    page * FRAMES
+}
+
+/// The 64 KiB page a title's page number names, or None for one that isn't a page's first frame.
+fn page_of(frame: u64) -> Option<u64> {
+    frame.is_multiple_of(FRAMES).then_some(frame / FRAMES)
+}
+
 /// `XMemAllocatePhysicalPages`: page numbers for 64 KiB each, as many as fit the title's budget.
 /// The page-size field is read whole: none or `MEM_64K_PAGES` asks for plain 64 KiB pages,
 /// `MEM_2MB_PAGES` for whole 2 MiB clusters of them.
@@ -783,7 +796,9 @@ extern "system" fn xmem_allocate_physical_pages(flags: u64, count: *mut usize, p
         Ok(given) => {
             // SAFETY: the title's array has room for the `asked` it passed, and `given` is no more.
             unsafe {
-                std::ptr::copy_nonoverlapping(given.as_ptr(), pages, given.len());
+                for (i, &page) in given.iter().enumerate() {
+                    pages.add(i).write(frame(page));
+                }
                 count.write(given.len());
             }
             1
@@ -798,8 +813,9 @@ extern "system" fn xmem_free_physical_pages(count: usize, pages: *const u64) -> 
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
     // SAFETY: the title's array of `count` page numbers.
-    let pages = unsafe { std::slice::from_raw_parts(pages, count) };
-    if physical::free(pages) == count { 1 } else { fail(ERROR_INVALID_PARAMETER, 0) }
+    let frames = unsafe { std::slice::from_raw_parts(pages, count) };
+    let Some(pages) = frames.iter().map(|&f| page_of(f)).collect::<Option<Vec<u64>>>() else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    if physical::free(&pages) == count { 1 } else { fail(ERROR_INVALID_PARAMETER, 0) }
 }
 
 /// `XMemMapPhysicalPages`: maps `count` entries of `pages` from `address` on: a page each in a
@@ -816,7 +832,11 @@ extern "system" fn xmem_map_physical_pages(address: *mut c_void, count: usize, p
     let (host, cache) = mapping(protect);
     for i in 0..count {
         // SAFETY: the title's array of `count` page numbers, when it passed one.
-        let page = (!pages.is_null()).then(|| unsafe { pages.add(i).read() });
+        let frame = (!pages.is_null()).then(|| unsafe { pages.add(i).read() });
+        let page = match frame.map(page_of) {
+            Some(None) => return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut()),
+            page => page.flatten(),
+        };
         if let Err(code) = physical::map(at + i as u64 * step, page, span, host, cache) {
             return fail(code, std::ptr::null_mut());
         }
@@ -832,7 +852,8 @@ extern "system" fn xmem_map_physical_pages_scatter(addresses: *const u64, count:
     }
     for i in 0..count {
         // SAFETY: the title's parallel arrays of `count` entries.
-        let (at, page) = unsafe { (addresses.add(i).read(), if pages.is_null() { 0 } else { pages.add(i).read() }) };
+        let (at, frame) = unsafe { (addresses.add(i).read(), if pages.is_null() { 0 } else { pages.add(i).read() }) };
+        let Some(page) = page_of(frame) else { return fail(ERROR_INVALID_PARAMETER, 0) };
         let Some((PageSize::K64, protect)) = mappable(at, PAGE).filter(|_| at.is_multiple_of(PAGE)) else {
             return fail(ERROR_INVALID_PARAMETER, 0);
         };
@@ -1065,12 +1086,12 @@ mod tests {
         let mut pages = [0u64; 40];
         assert_eq!(xmem_allocate_physical_pages(0, &mut count, pages.as_mut_ptr()), 1);
         assert_eq!(count, 40);
-        assert!(pages.windows(2).all(|w| w[1] == w[0] + 1), "consecutive");
+        assert!(pages.windows(2).all(|w| w[1] == w[0] + FRAMES), "consecutive");
         let mut more = [0u64; 100];
         let mut count = 100usize;
         assert_eq!(xmem_allocate_physical_pages(0, &mut count, more.as_mut_ptr()), 1);
-        assert!(more.windows(2).all(|w| w[1] == w[0] + 1), "consecutive");
-        assert!(more[0] >= pages[0] + 2 * CLUSTER || more[99] < pages[0], "another section: the first has 24 pages free");
+        assert!(more.windows(2).all(|w| w[1] == w[0] + FRAMES), "consecutive");
+        assert!(more[0] >= pages[0] + 2 * CLUSTER * FRAMES || more[99] < pages[0], "another section: the first has 24 pages free");
 
         let a = mappable(0x28_0000, MEM_64K_PAGES, RW | GPU_RW);
         assert_eq!(xmem_map_physical_pages(a as *mut c_void, 40, pages.as_ptr()) as u64, a);
@@ -1083,6 +1104,34 @@ mod tests {
         assert_eq!(virtual_free(a as *mut c_void, 0, MEM_RELEASE.0), 1);
         assert_eq!(xmem_free_physical_pages(40, pages.as_ptr()), 1);
         assert_eq!(xmem_free_physical_pages(100, more.as_ptr()), 1);
+    }
+
+    /// Page numbers are 4 KiB frame numbers: a title that keeps them shifted down by 4 gets each
+    /// page back, so pages mapped at 16 addresses are 16 pages, not one. Any other number is refused.
+    #[test]
+    fn page_numbers_are_frame_numbers() {
+        let (mut count, mut pages) = (16usize, [0u64; 16]);
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, pages.as_mut_ptr()), 1);
+        assert!(pages.iter().all(|p| p % FRAMES == 0 && *p != 0), "{pages:x?}");
+        let kept: Vec<u64> = pages.iter().map(|p| (p >> 4) << 4).collect();
+        assert_eq!(kept, pages, "shifted down by 4 and back");
+
+        let a = mappable(0x10_0000, MEM_64K_PAGES, RW | GPU_RW);
+        let addresses: Vec<u64> = (0..16).map(|i| a + i * PAGE).collect();
+        assert_eq!(xmem_map_physical_pages_scatter(addresses.as_ptr(), 16, kept.as_ptr()), 1);
+        for (i, at) in addresses.iter().enumerate() {
+            // SAFETY: mapped read-write, one page each.
+            unsafe { (*at as *mut u64).write(i as u64 + 1) };
+        }
+        // SAFETY: as above.
+        assert!(addresses.iter().enumerate().all(|(i, at)| unsafe { (*at as *const u64).read() } == i as u64 + 1), "16 pages, not one");
+
+        let off = [pages[0] + 1];
+        assert_eq!(xmem_map_physical_pages_scatter(&a, 1, off.as_ptr()), 0, "not a page's first frame");
+        assert!(xmem_map_physical_pages(a as *mut c_void, 1, off.as_ptr()).is_null());
+        assert_eq!(xmem_free_physical_pages(1, off.as_ptr()), 0);
+        assert_eq!(virtual_free(a as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(xmem_free_physical_pages(16, pages.as_ptr()), 1);
     }
 
     /// The page-size field read whole: plain 64 KiB pages with no size or `MEM_64K_PAGES`, whole
@@ -1098,7 +1147,7 @@ mod tests {
         let cluster = CLUSTER as usize;
         let (mut count, mut pages) = (cluster, vec![0u64; cluster]);
         assert_eq!(xmem_allocate_physical_pages(u64::from(MEM_2MB_PAGES), &mut count, pages.as_mut_ptr()), 1);
-        assert_eq!((count, pages[0] % CLUSTER), (cluster, 0), "one whole cluster");
+        assert_eq!((count, pages[0] % (CLUSTER * FRAMES)), (cluster, 0), "one whole cluster");
         assert_eq!(xmem_free_physical_pages(count, pages.as_ptr()), 1);
         let mut count = 3usize;
         assert_eq!(xmem_allocate_physical_pages(u64::from(MEM_2MB_PAGES), &mut count, pages.as_mut_ptr()), 0, "not whole clusters");
@@ -1243,7 +1292,7 @@ mod tests {
         let mut odd = 33usize;
         assert_eq!(xmem_allocate_physical_pages(0x2000_0000, &mut odd, pages.as_mut_ptr()), 0, "clusters come in 32s");
         assert_eq!(xmem_allocate_physical_pages(0x2000_0000, &mut count, pages.as_mut_ptr()), 1);
-        assert!(pages.windows(2).all(|w| w[1] == w[0] + 1), "one contiguous cluster");
+        assert!(pages.windows(2).all(|w| w[1] == w[0] + FRAMES), "one contiguous cluster");
         let big = mappable(0x40_0000, MEM_2MB_PAGES, RW | GPU_RW);
         assert_eq!(big % 0x20_0000, 0);
         assert_eq!(xmem_map_physical_pages(big as *mut c_void, 1, pages.as_ptr()) as u64, big, "one entry maps 2 MiB");

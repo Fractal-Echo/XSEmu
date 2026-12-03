@@ -4,7 +4,8 @@
 //! handoffs/xmem-abi.md).
 //!
 //! The pages are pagefile-backed sections, one per allocation that needed new pages, with page
-//! numbers that follow the section's offsets, made whole clusters of 32 and closed when all their
+//! numbers (here in 64 KiB units; `xmem.rs` hands the title 4 KiB frame numbers) that follow the
+//! section's offsets, made whole clusters of 32 and closed when all their
 //! pages are freed. Pages a title allocates together are one section, so the GPU can open them as
 //! one heap however the title maps them. Each view is registered with `xsemu_memory::sections`
 //! (its section and offset) while it is mapped, and a section stays open while any view of it is. A mappable reservation is
