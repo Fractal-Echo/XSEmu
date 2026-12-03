@@ -236,8 +236,16 @@ mod tests {
         args.set_table(2, 0x9000);
         args.set_table(3, 0x5);
         args.set_address(1, 0x1000);
-        let base =
-            Bindings { directory_top: 1, directory: 2, sampler_remap: 3, uav_offset: 500, resource_remap: 4, tables: [0; MAX_TABLES] };
+        let base = Bindings {
+            directory_top: 1,
+            directory: 2,
+            sampler_remap: 3,
+            uav_offset: 500,
+            resource_remap: 4,
+            tables: [0; MAX_TABLES],
+            start_instance: 0,
+            vertex_buffers: 0,
+        };
         let resolve = |a| if a == 0x1000 { 40 } else { UNRESOLVED };
         let resolve_sampler = |a| if a == 0x9000 { 7 } else { UNRESOLVED };
         let b = bindings(&args, &Roots::default(), &[], &base, resolve, resolve_sampler);
@@ -247,8 +255,16 @@ mod tests {
 
     #[test]
     fn heap_root_parameters_resolve_as_tables_at_their_heaps_start() {
-        let base =
-            Bindings { directory_top: 1, directory: 2, sampler_remap: 3, uav_offset: 500, resource_remap: 4, tables: [0; MAX_TABLES] };
+        let base = Bindings {
+            directory_top: 1,
+            directory: 2,
+            sampler_remap: 3,
+            uav_offset: 500,
+            resource_remap: 4,
+            tables: [0; MAX_TABLES],
+            start_instance: 0,
+            vertex_buffers: 0,
+        };
         let layout = [param(RootType::ResourceHeap, 1, 0, 4), param(RootType::SamplerHeap, 1, 1, 5), param(RootType::Table, 1, 2, 6)];
         let resolve = |a| if a == 0x3000_0000 { 900 } else { UNRESOLVED };
         let resolve_sampler = |a| if a == 0x3100_0000 { 60 } else { UNRESOLVED };
