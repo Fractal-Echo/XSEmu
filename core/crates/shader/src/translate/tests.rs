@@ -845,7 +845,8 @@ pub(super) fn vs(code: Vec<u32>, wave: Wave, outputs: &[(u8, u8)], inputs: usize
 }
 
 /// The vertex index and instance and a user SGPR in, the position and two parameters out: each parameter as the
-/// pixel input row it's linked to, or its own row, and one no pixel input reads left out.
+/// pixel input row it's linked to, or its own row, and one no pixel input reads left out. Each parameter is four
+/// columns, as the pixel translation's inputs are, whichever components the program exports.
 #[test]
 fn vertex_programs_translate_to_valid_dxil() {
     use Operand::*;
@@ -879,6 +880,9 @@ fn vertex_programs_translate_to_valid_dxil() {
             let t = t.unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(t.user_sgprs, 2);
             check(&format!("vertex-{name}-{wave:?}"), &t);
+            let shader = crate::container::Shader::parse(&t.container).unwrap();
+            let attrs: Vec<u8> = shader.outputs.elements.iter().filter(|e| e.name == "ATTR").map(|e| e.mask).collect();
+            assert!(!attrs.is_empty() && attrs.iter().all(|&m| m == 0xF), "{name}: ATTR masks {attrs:?}");
         }
     }
     let refused = |native: &NativeProgram| translate(native).map_or_else(|e| e.to_string(), |_| "translated".into());
