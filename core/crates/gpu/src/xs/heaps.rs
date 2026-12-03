@@ -118,6 +118,10 @@ unsafe impl Sync for Bindless {}
 
 /// The views and pages a buffer took in the directory; give them back with [`Bindless::unmap`].
 #[derive(Debug)]
+/// Raw views over a buffer that pages point at through [`Bindless::map_pages`]; give them back
+/// with [`Bindless::free_views`] once no page does.
+pub struct Views(Vec<u32>);
+
 pub struct Bound {
     address: u64,
     bytes: u64,
@@ -325,6 +329,65 @@ impl Bindless {
     /// The remap index of the sampler at `address`, or `UNRESOLVED`.
     pub fn resolve_sampler(&self, address: u64) -> u32 {
         self.lock().samplers.resolve(address)
+    }
+
+    /// Raw read and write views over the first `bytes` of `host`, at most 4 GiB each, in no
+    /// directory page yet: for [`Bindless::map_pages`] to point pages at. `None` when the heap is
+    /// full.
+    pub fn views_over(&self, host: &ID3D12Resource, bytes: u64) -> Option<Views> {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut s = self.lock();
+        let mut views = Views(Vec::new());
+        let mut at = 0;
+        while at < bytes {
+            let len = (bytes - at).min(VIEW_BYTES);
+            let Some(srv) = s.ranges.alloc(2) else {
+                for v in views.0 {
+                    s.ranges.free(v, 2);
+                }
+                return None;
+            };
+            views.0.push(srv);
+            self.raw_views(host, at, len, srv, true);
+            at += len;
+        }
+        Some(views)
+    }
+
+    pub fn free_views(&self, views: Views) {
+        let mut s = self.lock();
+        for v in views.0 {
+            s.ranges.free(v, 2);
+        }
+    }
+
+    /// Points the pages of `[address, address + bytes)` at `views`, the page at `address` at
+    /// byte `offset` of their buffer. `address` and `offset` are on 64 KiB pages. False when the
+    /// directory is full; the pages mapped so far stay, for [`Bindless::unmap_pages`].
+    pub fn map_pages(&self, views: &Views, address: u64, bytes: u64, offset: u64) -> bool {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut s = self.lock();
+        let mut at = 0;
+        let mut whole = true;
+        while at < bytes && whole {
+            let o = offset + at;
+            let len = (bytes - at).min(VIEW_BYTES - o % VIEW_BYTES);
+            let Some(&srv) = views.0.get((o / VIEW_BYTES) as usize) else { return false };
+            whole = s.directory.map(address + at, len, srv, srv + 1, (o % VIEW_BYTES) as u32);
+            at += len;
+        }
+        self.write_pages(&mut s, address, at);
+        whole
+    }
+
+    pub fn unmap_pages(&self, address: u64, bytes: u64) {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut s = self.lock();
+        for i in s.directory.unmap(address, bytes) {
+            // SAFETY: inside the blocks buffer.
+            unsafe { self.blocks.write(i, Entry::UNMAPPED) };
+        }
+        self.write_pages(&mut s, address, bytes);
     }
 
     /// Makes `bytes` of `host` reachable by address from `address` on: raw views over it, at most

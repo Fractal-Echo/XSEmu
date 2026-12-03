@@ -32,7 +32,7 @@ use super::bindless::AddressIndex;
 use super::com::{Class, Com, ComPtr, E_INVALIDARG, Hresult, S_OK, Unknown};
 use super::descriptors::HostView;
 use super::device::Device;
-use super::heaps::{Bindless, Bound};
+use super::heaps::{Bindless, Bound, Views};
 use super::states;
 use super::translate::Target;
 use super::views::Viewed;
@@ -45,13 +45,15 @@ use crate::formats::dxgi;
 pub struct Chunk {
     pub heap: ID3D12Heap,
     pub size: u64,
-    /// For an allocation, its base: the title address of the heap's first byte, where the whole
-    /// heap is in the directory. A section's views can map its bytes anywhere, so the resources
-    /// placed on it go in the directory instead.
-    pub base: Option<u64>,
-    /// A buffer over the whole allocation, for translated shaders that reach it by address.
+    /// A buffer over the whole heap, for translated shaders that reach it by address.
     _raw: Option<ID3D12Resource>,
     bound: Mutex<Option<Bound>>,
+    /// A section's raw views, and how many placed resources hold each of its title pages. An
+    /// allocation's whole heap is in the directory at its base (`bound`); a section's views can map
+    /// its bytes anywhere and in any order, so its pages go in the directory as the resources
+    /// placed on them ask ([`Held`]).
+    views: Option<Views>,
+    held: Mutex<HashMap<u64, u32>>,
     bindless: Arc<Bindless>,
 }
 
@@ -59,6 +61,69 @@ impl Drop for Chunk {
     fn drop(&mut self) {
         if let Some(b) = self.bound.lock().unwrap_or_else(|e| e.into_inner()).take() {
             self.bindless.unmap(b);
+        }
+        if let Some(v) = self.views.take() {
+            self.bindless.free_views(v);
+        }
+    }
+}
+
+impl Chunk {
+    /// Puts the title pages of `[address, address + len)` in the directory, pointing at the
+    /// section's bytes from `offset` (the section offset of `address`) on, for as long as the
+    /// returned [`Held`] lives. Pages already held keep their entries: the same title page is the
+    /// same section bytes for every resource on it. `None` for an allocation (its whole heap is in
+    /// the directory already) or a section with no views; an error when the directory is full.
+    fn hold(self: &Arc<Self>, address: u64, len: u64, offset: u64) -> windows::core::Result<Option<Held>> {
+        let Some(views) = &self.views else { return Ok(None) };
+        let start = address & !(PAGE64K - 1);
+        let first = offset - (address - start);
+        let pages = (address + len - start).div_ceil(PAGE64K);
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fresh = Vec::new();
+        for p in 0..pages {
+            let count = held.entry(start + p * PAGE64K).or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                fresh.push(p);
+            }
+        }
+        let held_pages = Held { chunk: self.clone(), start, pages };
+        for p in fresh {
+            if !self.bindless.map_pages(views, start + p * PAGE64K, PAGE64K, first + p * PAGE64K) {
+                drop(held);
+                drop(held_pages);
+                return Err(windows::core::Error::new(
+                    windows::core::HRESULT(super::com::E_OUTOFMEMORY),
+                    "the GPU address directory is full",
+                ));
+            }
+        }
+        Ok(Some(held_pages))
+    }
+}
+
+/// Title pages of a section a placed resource keeps in the directory.
+pub struct Held {
+    chunk: Arc<Chunk>,
+    start: u64,
+    pages: u64,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut held = self.chunk.held.lock().unwrap_or_else(|e| e.into_inner());
+        for p in 0..self.pages {
+            let page = self.start + p * PAGE64K;
+            if let Some(count) = held.get_mut(&page) {
+                *count -= 1;
+                if *count == 0 {
+                    held.remove(&page);
+                    self.chunk.bindless.unmap_pages(page, PAGE64K);
+                }
+            }
         }
     }
 }
@@ -146,7 +211,19 @@ impl Chunks {
         // SAFETY: a valid heap.
         let size = unsafe { heap.GetDesc() }.SizeInBytes;
         let Source::Allocation(base) = source else {
-            return Ok(Chunk { heap, size, base: None, _raw: None, bound: Mutex::new(None), bindless: bindless.clone() });
+            let raw = whole_chunk(device, &heap, size)?;
+            let views = bindless
+                .views_over(&raw, size)
+                .ok_or_else(|| windows::core::Error::new(windows::core::HRESULT(super::com::E_OUTOFMEMORY), "the bindless heap is full"))?;
+            return Ok(Chunk {
+                heap,
+                size,
+                _raw: Some(raw),
+                bound: Mutex::new(None),
+                views: Some(views),
+                held: Mutex::new(HashMap::new()),
+                bindless: bindless.clone(),
+            });
         };
         let raw = whole_chunk(device, &heap, size)
             .inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: title memory at {base:#x} isn't reachable by address: {e}"))
@@ -157,7 +234,15 @@ impl Chunks {
             })?),
             None => None,
         };
-        Ok(Chunk { heap, size, base: Some(base), _raw: raw, bound: Mutex::new(bound), bindless: bindless.clone() })
+        Ok(Chunk {
+            heap,
+            size,
+            _raw: raw,
+            bound: Mutex::new(bound),
+            views: None,
+            held: Mutex::new(HashMap::new()),
+            bindless: bindless.clone(),
+        })
     }
 }
 
@@ -182,8 +267,9 @@ enum Backing {
     /// A committed CPU-visible buffer: host memory both sides reach, mapped for the resource's
     /// lifetime; its address is the mapping.
     Mapped,
-    /// The title's own memory, under a placed buffer.
-    Title { _chunk: Arc<Chunk> },
+    /// The title's own memory, under a placed buffer, and the section pages it keeps in the
+    /// directory.
+    Title { _chunk: Arc<Chunk>, _held: Option<Held> },
     /// An address range with nothing behind it, for a committed GPU-only resource.
     Address { _range: Region },
     /// The title's range, under a placed GPU-only resource.
@@ -368,7 +454,9 @@ impl Resource {
             let wide =
                 D3D12_RESOURCE_DESC { Width: host_desc.Width + offset, Flags: host_desc.Flags | cross_adapter(&chunk.heap), ..host_desc };
             let host = placed(gpu, &chunk.heap, into - offset, &wide, host_state)?;
-            let mut r = Self::make(device, host, desc, address, true, heap, D3D12_HEAP_FLAG_NONE, Backing::Title { _chunk: chunk }, None);
+            let held = chunk.hold(address, desc.Width.max(1), into)?;
+            let backing = Backing::Title { _chunk: chunk, _held: held };
+            let mut r = Self::make(device, host, desc, address, true, heap, D3D12_HEAP_FLAG_NONE, backing, None);
             r.offset = offset;
             return Ok(r);
         }
@@ -480,14 +568,12 @@ pub fn register(r: &ComPtr<Resource>) -> bool {
     let writable = match res.backing {
         Backing::Mapped if res.heap.Type == D3D12_HEAP_TYPE_UPLOAD => false,
         Backing::Address { .. } => host_flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
-        Backing::Title { _chunk: ref chunk } if chunk.base.is_none() => host_flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
         _ => return true,
     };
-    let (start, bytes) = (res.address - res.offset, res.desc.Width + res.offset);
-    if !Bindless::reachable(start, bytes) {
+    if !Bindless::reachable(res.address, res.desc.Width) {
         return true;
     }
-    let bound = res.device.inner.bindless.map_buffer(&res.host, start, bytes, writable);
+    let bound = res.device.inner.bindless.map_buffer(&res.host, res.address, res.desc.Width, writable);
     let made = bound.is_some();
     *res.bound.lock().unwrap_or_else(|e| e.into_inner()) = bound;
     made
