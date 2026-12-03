@@ -2475,6 +2475,8 @@ mod device_family {
         let Some(d) = title_device() else { return };
         let stamps = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(64), 0x400);
         let at = gpu_address(&stamps);
+        // SAFETY: a mapped readback buffer of eight words; the GPU writes none of them yet.
+        unsafe { map(&stamps).cast::<u64>().add(4).write(0x5a5a) };
         for (i, flags) in [1u32, 4, 2, 8, 3].into_iter().enumerate() {
             run(&d, DIRECT, |l| {
                 let w64: Write64 = call(l.as_raw(), "Write64BitValueBottomOfPipeX");
@@ -2486,7 +2488,7 @@ mod device_family {
         let got = unsafe { std::slice::from_raw_parts(map(&stamps).cast::<u64>(), 5) };
         assert!(got[..4].iter().all(|&t| t != 0 && t != 0x1234), "{got:x?}");
         assert!(got[..4].windows(2).all(|w| w[0] <= w[1]), "in submit order: {got:x?}");
-        assert_eq!(got[4], 0, "two timestamp flags at once");
+        assert_eq!(got[4], 0x5a5a, "two timestamp flags at once");
     }
 
     #[test]
