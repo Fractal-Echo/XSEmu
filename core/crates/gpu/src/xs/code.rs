@@ -42,6 +42,7 @@ unsafe impl Sync for Chunk {}
 
 impl Drop for Chunk {
     fn drop(&mut self) {
+        let _scope = owner_scope(Owner::TitleGraphics);
         if let Some(bound) = self.bound.lock().unwrap_or_else(|e| e.into_inner()).take() {
             self.bindless.unmap(bound);
         }
@@ -64,6 +65,7 @@ impl Code {
 
 impl Drop for Code {
     fn drop(&mut self) {
+        let _scope = owner_scope(Owner::TitleGraphics);
         self.chunk.free.lock().unwrap_or_else(|e| e.into_inner()).free(self.first, self.units);
     }
 }
