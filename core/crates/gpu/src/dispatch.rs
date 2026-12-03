@@ -7,13 +7,15 @@
 //! parameter 2 a root UAV at `u0, space 100`, a raw buffer the dispatch writes and the caller reads back; with
 //! `ResourceDescriptorHeap` and `SamplerDescriptorHeap` directly indexed. A shader may declare fewer of these.
 //!
-//! The CBV/SRV/UAV heap holds the directory's top level, its blocks and the sampler remap at the places the Core's own
-//! heap gives them (`xs::heaps`), then the read view and write twin of the title memory a dispatch is given: its ranges
-//! packed page by page into one buffer (`xs::bindless::Packed`), each address at its offset in its 64 KiB page. Pages
-//! no range touches stay unmapped. The buffer is in `UNORDERED_ACCESS` for the dispatch, since shaders may write it,
-//! so shaders read it through the write view too: a read through the read view of memory in that state is invalid
-//! D3D12 (a buffer is in one state at a time), however WARP takes it. The heap's upper half, from `Bindings::uav_offset`, is empty: nothing here is
-//! mirrored from a console heap, and every descriptor table is unresolved.
+//! The CBV/SRV/UAV heap holds the directory's top level, its blocks and the two remaps at the places the Core's own
+//! heap gives them (`xs::heaps`), then the raw read view and write twin of the title memory a dispatch is given: its
+//! ranges packed page by page into one buffer (`xs::bindless::Packed`), each address at its offset in its 64 KiB page.
+//! Pages no range touches stay unmapped. The buffer is in `UNORDERED_ACCESS` for the dispatch, since shaders may write
+//! it, so shaders read it through the write view too: a read through the read view of memory in that state is invalid
+//! D3D12 (a buffer is in one state at a time), however WARP takes it. For the resource remap, the same views are a
+//! read and write pair ([`MEMORY_VIEW`], its write view at `+ uav_offset`), beside a shared null pair ([`NULL_VIEW`]);
+//! a dispatch's [`Bound`] gives its tables and the remap over them, which can be longer than the host heap, as a
+//! title's console heap can be. Nothing else is mirrored from a console heap.
 //!
 //! [`hardware`] is the same runner on the first high-performance hardware adapter, and [`Warp::time`] times repeated
 //! dispatches with GPU timestamps: for measuring what a translation costs on a real GPU, never in CI.
@@ -48,13 +50,17 @@ use xsemu_telemetry::{Domain, Owner, charge};
 
 use crate::d3d;
 use crate::xs::bindless::{Entry, Packed, UNRESOLVED};
-use crate::xs::heaps::{DIRECTORY, REMAP, TOP};
+use crate::xs::heaps::{DIRECTORY, REMAP, RESOURCE_REMAP, TOP};
 
-/// The title memory's read view and its write twin, after the directory's places.
-const MEMORY_SRV: u32 = REMAP + 1;
-const MEMORY_UAV: u32 = REMAP + 2;
+/// The title memory's raw read view, after the directory's and the remaps' places, with a write view of it there for
+/// the directory and another at `+ uav_offset` for the resource remap; then the shared null pair (a null raw SRV, and
+/// a null raw UAV at `+ uav_offset`). Resource remap entries name one of the two.
+pub const MEMORY_VIEW: u32 = RESOURCE_REMAP + 1;
+const MEMORY_UAV: u32 = MEMORY_VIEW + 1;
+pub const NULL_VIEW: u32 = MEMORY_UAV + 1;
 /// Twice the places used, so the upper half, from `Bindings::uav_offset`, is all past them.
-const HEAP_DESCRIPTORS: u32 = 2 * (MEMORY_UAV + 1);
+const HEAP_DESCRIPTORS: u32 = 2 * (NULL_VIEW + 1);
+const UAV_OFFSET: u32 = HEAP_DESCRIPTORS / 2;
 
 /// Bytes of title memory a dispatch sees at `address`.
 #[derive(Clone, Copy, Debug)]
@@ -200,11 +206,24 @@ impl Warp {
         out_bytes: usize,
         groups: [u32; 3],
     ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
+        self.run_bound(container, user_data, memory, Bound::default(), out_bytes, groups)
+    }
+
+    /// [`Warp::run_with`] with `bound`'s descriptor tables and resource remap in `b1`.
+    pub fn run_bound(
+        &self,
+        container: &[u8],
+        user_data: &[u32],
+        memory: &[TitleMemory<'_>],
+        bound: Bound<'_>,
+        out_bytes: usize,
+        groups: [u32; 3],
+    ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
         let _scope = owner_scope(Owner::GpuStaging);
         let packed = Packed::new(memory.iter().map(|m| (m.address, m.bytes.len() as u64)))?;
         let validator = self.validator.lock().map_err(|_| "the validator's lock is poisoned")?;
         let signed = sign(&validator, container)?;
-        self.dispatch(&signed, memory, &packed, Dispatch { user_data, out_bytes, groups, repeats: 0, draw: None })
+        self.dispatch(&signed, memory, &packed, Dispatch { user_data, out_bytes, groups, repeats: 0, draw: None, bound })
             .map(|ran| (ran.dump, ran.ranges))
             .map_err(|e| format!("dispatch: {e}"))
     }
@@ -233,7 +252,7 @@ impl Warp {
         let (vertex, pixel) = (sign(&validator, vertex)?, sign(&validator, pixel)?);
         drop(validator);
         let draw = Some(Draw { vertex: &vertex, size, targets });
-        self.dispatch(&pixel, memory, &packed, Dispatch { user_data, out_bytes, groups: [0; 3], repeats: 0, draw })
+        self.dispatch(&pixel, memory, &packed, Dispatch { user_data, out_bytes, groups: [0; 3], repeats: 0, draw, bound: Bound::default() })
             .map(|ran| Drawn { dump: ran.dump, ranges: ran.ranges, targets: ran.targets })
             .map_err(|e| format!("draw: {e}"))
     }
@@ -257,13 +276,13 @@ impl Warp {
         // SAFETY: a valid queue.
         let frequency = unsafe { self.queue.GetTimestampFrequency() }.map_err(|e| format!("timestamp frequency: {e}"))?;
         let ran = self
-            .dispatch(&signed, memory, &packed, Dispatch { user_data, out_bytes, groups, repeats, draw: None })
+            .dispatch(&signed, memory, &packed, Dispatch { user_data, out_bytes, groups, repeats, draw: None, bound: Bound::default() })
             .map_err(|e| format!("dispatch: {e}"))?;
         Ok(ran.ticks.chunks(2).map(|t| t[1].saturating_sub(t[0]) as f64 * 1e6 / frequency as f64).collect())
     }
 
     fn dispatch(&self, shader: &[u8], memory: &[TitleMemory<'_>], packed: &Packed, d: Dispatch<'_>) -> windows::core::Result<Ran> {
-        let Dispatch { user_data, out_bytes, groups, repeats, draw } = d;
+        let Dispatch { user_data, out_bytes, groups, repeats, draw, bound } = d;
         let device = &self.device;
         let root_descriptor = |kind, register, space| D3D12_ROOT_PARAMETER1 {
             ParameterType: kind,
@@ -336,10 +355,12 @@ impl Warp {
             directory_top: TOP,
             directory: DIRECTORY,
             sampler_remap: REMAP,
-            uav_offset: HEAP_DESCRIPTORS / 2,
-            tables: [UNRESOLVED; MAX_TABLES],
+            uav_offset: UAV_OFFSET,
+            resource_remap: RESOURCE_REMAP,
+            tables: bound.tables,
         };
-        let directory = packed.directory(MEMORY_SRV, MEMORY_UAV);
+        let resource_remap = if bound.remap.is_empty() { &[NULL_VIEW][..] } else { bound.remap };
+        let directory = packed.directory(MEMORY_VIEW, MEMORY_UAV);
         let mut entries: Vec<Entry> = directory.blocks.iter().flatten().copied().collect();
         if entries.is_empty() {
             entries.push(Entry::UNMAPPED);
@@ -361,7 +382,14 @@ impl Warp {
             charge(
                 Owner::GpuStaging,
                 Domain::Ram,
-                cb_bytes + bindings_bytes + directory_bytes + 4 + out_len + 2 * title_len + timestamp_bytes,
+                cb_bytes
+                    + bindings_bytes
+                    + directory_bytes
+                    + 4
+                    + 4 * resource_remap.len() as u64
+                    + out_len
+                    + 2 * title_len
+                    + timestamp_bytes,
             ),
             charge(Owner::GpuBuffers, Domain::Vram, out_len + title_len),
         ];
@@ -370,6 +398,7 @@ impl Warp {
         let top = upload(device, as_bytes(&directory.top), directory.top.len() as u64 * 4)?;
         let blocks = upload(device, as_bytes(&entries), size_of_val(entries.as_slice()) as u64)?;
         let remap = upload(device, as_bytes(&[0u32]), 4)?;
+        let resources = upload(device, as_bytes(resource_remap), 4 * resource_remap.len() as u64)?;
         let out = uav_buffer(device, out_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
         let readback = d3d::buffer(device, D3D12_HEAP_TYPE_READBACK, out_len, D3D12_RESOURCE_STATE_COPY_DEST)?;
         let title_buffers = if title.is_empty() {
@@ -406,8 +435,8 @@ impl Warp {
         structured(&top, directory.top.len(), 4, TOP);
         structured(&blocks, entries.len(), size_of::<Entry>() as u32, DIRECTORY);
         structured(&remap, 1, 4, REMAP);
-        if let Some((host, _, _)) = &title_buffers {
-            let elements = (title_len / 4) as u32;
+        structured(&resources, resource_remap.len(), 4, RESOURCE_REMAP);
+        let raw_views = |elements: u32| {
             let srv = srv_desc(DXGI_FORMAT_R32_TYPELESS, elements, 0, D3D12_BUFFER_SRV_FLAG_RAW);
             let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
@@ -416,10 +445,21 @@ impl Warp {
                     Buffer: D3D12_BUFFER_UAV { NumElements: elements, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
                 },
             };
-            // SAFETY: valid views over the whole buffer, which allows unordered access; the handles are inside the heap.
+            (srv, uav)
+        };
+        let memory_views = title_buffers.as_ref().map(|(host, _, _)| (host, (title_len / 4) as u32));
+        for (resource, place, elements) in
+            [(memory_views.map(|(h, _)| h), MEMORY_VIEW, memory_views.map_or(1, |(_, n)| n)), (None, NULL_VIEW, 1)]
+        {
+            let (srv, uav) = raw_views(elements);
+            // SAFETY: valid views over a whole buffer that allows unordered access, or null views; the handles are
+            // inside the heap.
             unsafe {
-                device.CreateShaderResourceView(host, Some(&srv), at(MEMORY_SRV));
-                device.CreateUnorderedAccessView(host, None, Some(&uav), at(MEMORY_UAV));
+                device.CreateShaderResourceView(resource, Some(&srv), at(place));
+                device.CreateUnorderedAccessView(resource, None, Some(&uav), at(place + UAV_OFFSET));
+                if place == MEMORY_VIEW {
+                    device.CreateUnorderedAccessView(resource, None, Some(&uav), at(MEMORY_UAV));
+                }
             }
         }
         let sampler = D3D12_SAMPLER_DESC {
@@ -515,7 +555,16 @@ impl Warp {
             let waited = self.queue.Signal(&fence, 1).and_then(|()| d3d::wait(&fence, 1, event));
             let _ = CloseHandle(event);
             if let Err(e) = waited {
-                std::mem::forget((allocator, list, root, pso, (constants, bindings, top, blocks, remap), (heap, samplers), out, readback));
+                std::mem::forget((
+                    allocator,
+                    list,
+                    root,
+                    pso,
+                    (constants, bindings, top, blocks, remap, resources),
+                    (heap, samplers),
+                    out,
+                    readback,
+                ));
                 std::mem::forget((title_buffers, fence, queries, rendered));
                 return Err(e);
             }
@@ -551,13 +600,30 @@ impl Warp {
     }
 }
 
-/// One dispatch: its user data, dump size and groups, and how many timed repeats follow it; or one draw instead.
+/// One dispatch: its user data, dump size and groups, how many timed repeats follow it, and its tables and resource
+/// remap; or one draw instead.
 struct Dispatch<'a> {
     user_data: &'a [u32],
     out_bytes: usize,
     groups: [u32; 3],
     repeats: u32,
     draw: Option<Draw<'a>>,
+    bound: Bound<'a>,
+}
+
+/// What a dispatch's `b1` resolves its descriptor tables to: `tables` as [`Bindings::tables`] has them, indexing
+/// `remap`, the resource remap, whose entries are [`MEMORY_VIEW`] or [`NULL_VIEW`]. With no remap, the remap is one
+/// entry naming the null pair.
+#[derive(Clone, Copy, Debug)]
+pub struct Bound<'a> {
+    pub tables: [u32; MAX_TABLES],
+    pub remap: &'a [u32],
+}
+
+impl Default for Bound<'_> {
+    fn default() -> Self {
+        Bound { tables: [UNRESOLVED; MAX_TABLES], remap: &[] }
+    }
 }
 
 /// A draw of three vertices with the signed vertex shader `vertex`, over a viewport of `size` pixels into `targets`.

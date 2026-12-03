@@ -1,7 +1,8 @@
 //! One request, checked the way the console checks it, then planned: where its bytes come from and
 //! what happens to them on the way to the destination. What the Core can't do yet is refused by
-//! name, never guessed: BCPack, swizzling and physical pages fail the request with `E_NOTIMPL`,
-//! and each kind is counted ([`Refusals`]) for the log and the overlay.
+//! name, never guessed: BCPack without the format's tables (and BC2, always), swizzling and
+//! physical pages fail the request with `E_NOTIMPL`, and each kind is counted ([`Refusals`]) for
+//! the log and the overlay.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -25,6 +26,15 @@ pub enum Transform {
     Copy,
     /// An RFC 1950 (zlib) stream, inflated on the CPU.
     Zlib,
+    /// BCPack in this mode (1 to 7 for BC1 to BC7), unpacked on the CPU.
+    Bcpack {
+        mode: u8,
+    },
+    /// zlib, inflated to `intermediate` bytes, then BCPack in this mode.
+    ZlibBcpack {
+        mode: u8,
+        intermediate: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,8 +90,9 @@ pub fn refused_name(kind: usize) -> String {
     }
 }
 
-/// Checks `r` for a queue whose requests read from `queue_source` and plans it.
-pub fn plan(r: &Request, queue_source: u64) -> Result<Plan, Fails> {
+/// Checks `r` for a queue whose requests read from `queue_source` and plans it. `bcpack` holds
+/// the BCPack modes the Core unpacks, bit `m - 1` for mode `m`.
+pub fn plan(r: &Request, queue_source: u64, bcpack: u8) -> Result<Plan, Fails> {
     let o = Options::decode(r.options);
     let invalid = |e| Err(Fails::Invalid(e));
     if o.reserved != 0 {
@@ -105,14 +116,14 @@ pub fn plan(r: &Request, queue_source: u64) -> Result<Plan, Fails> {
     if !sized {
         return invalid(error::INVALID_DESTINATION_SIZE);
     }
-    if (r.intermediate_size != 0) != (o.zlib && o.bcpack != 0) {
+    if (r.intermediate_size != 0) != (o.zlib && o.bcpack != 0) || r.intermediate_size >= r.destination_size {
         return invalid(error::INVALID_INTERMEDIATE_SIZE);
     }
     if r.destination == 0 || (o.source_memory && r.source == 0) {
         return invalid(error::ACCESS_VIOLATION);
     }
     let mut refused = 0u32;
-    if o.bcpack != 0 {
+    if o.bcpack != 0 && bcpack >> (o.bcpack - 1) & 1 == 0 {
         refused |= 1 << (o.bcpack - 1);
     }
     if o.swizzle != 0 {
@@ -130,7 +141,12 @@ pub fn plan(r: &Request, queue_source: u64) -> Result<Plan, Fails> {
     Ok(Plan {
         source: if o.source_memory { Source::Memory { address: r.source } } else { Source::File { offset: r.file_offset } },
         source_size: r.source_size,
-        transform: if o.zlib { Transform::Zlib } else { Transform::Copy },
+        transform: match (o.zlib, o.bcpack) {
+            (false, 0) => Transform::Copy,
+            (true, 0) => Transform::Zlib,
+            (false, mode) => Transform::Bcpack { mode },
+            (true, mode) => Transform::ZlibBcpack { mode, intermediate: r.intermediate_size },
+        },
         destination: r.destination,
         destination_size: r.destination_size,
     })
@@ -189,7 +205,7 @@ mod tests {
 
     #[test]
     fn a_plain_file_read_copies() {
-        let p = plan(&file(4096), SOURCE_FILE).unwrap();
+        let p = plan(&file(4096), SOURCE_FILE, 0).unwrap();
         assert_eq!(
             (p.source, p.transform, p.destination, p.destination_size),
             (Source::File { offset: 64 }, Transform::Copy, 0x1000, 4096)
@@ -199,17 +215,28 @@ mod tests {
     #[test]
     fn zlib_inflates_into_a_larger_destination() {
         let r = Request { options: 1, destination_size: 8192, ..file(4096) };
-        assert_eq!(plan(&r, SOURCE_FILE).unwrap().transform, Transform::Zlib);
+        assert_eq!(plan(&r, SOURCE_FILE, 0).unwrap().transform, Transform::Zlib);
         let same = Request { options: 1, ..file(4096) };
-        assert_eq!(plan(&same, SOURCE_FILE), Err(Fails::Invalid(error::INVALID_DESTINATION_SIZE)));
+        assert_eq!(plan(&same, SOURCE_FILE, 0), Err(Fails::Invalid(error::INVALID_DESTINATION_SIZE)));
+    }
+
+    #[test]
+    fn bcpack_unpacks_in_the_modes_the_core_has_tables_for() {
+        let bc7 = Request { options: 7 << 1, destination_size: 64, ..file(16) };
+        assert_eq!(plan(&bc7, SOURCE_FILE, 0b111_1101).unwrap().transform, Transform::Bcpack { mode: 7 });
+        let both = Request { options: 1 | 7 << 1, destination_size: 64, intermediate_size: 32, ..file(16) };
+        assert_eq!(plan(&both, SOURCE_FILE, 0b111_1101).unwrap().transform, Transform::ZlibBcpack { mode: 7, intermediate: 32 });
+        let bc2 = Request { options: 2 << 1, ..bc7 };
+        assert!(matches!(plan(&bc2, SOURCE_FILE, 0b111_1101), Err(Fails::Refused(_))), "a mode it has no tables for");
+        assert!(matches!(plan(&bc7, SOURCE_FILE, 0), Err(Fails::Refused(_))), "no tables");
     }
 
     #[test]
     fn a_memory_request_needs_a_memory_queue() {
         let r = Request { options: 1 << 22, ..file(16) };
-        assert_eq!(plan(&r, SOURCE_FILE), Err(Fails::Invalid(error::INVALID_SOURCE_TYPE)));
-        assert_eq!(plan(&r, SOURCE_MEMORY).unwrap().source, Source::Memory { address: 0x2000 });
-        assert_eq!(plan(&file(16), SOURCE_MEMORY), Err(Fails::Invalid(error::INVALID_SOURCE_TYPE)));
+        assert_eq!(plan(&r, SOURCE_FILE, 0), Err(Fails::Invalid(error::INVALID_SOURCE_TYPE)));
+        assert_eq!(plan(&r, SOURCE_MEMORY, 0).unwrap().source, Source::Memory { address: 0x2000 });
+        assert_eq!(plan(&file(16), SOURCE_MEMORY, 0), Err(Fails::Invalid(error::INVALID_SOURCE_TYPE)));
     }
 
     #[test]
@@ -221,21 +248,25 @@ mod tests {
             (Request { destination_size: 16, source_size: 17, ..file(16) }, error::INVALID_DESTINATION_SIZE),
             (file(MAX_DESTINATION_SIZE + 1), error::REQUEST_TOO_LARGE),
             (Request { intermediate_size: 4, ..file(16) }, error::INVALID_INTERMEDIATE_SIZE),
+            (
+                Request { options: 1 | 7 << 1, destination_size: 64, intermediate_size: u32::MAX, ..file(16) },
+                error::INVALID_INTERMEDIATE_SIZE,
+            ),
             (Request { options: 1 | 7 << 1, destination_size: 64, ..file(16) }, error::INVALID_INTERMEDIATE_SIZE),
             (Request { destination: 0, ..file(16) }, error::ACCESS_VIOLATION),
         ];
         for (r, e) in cases {
-            assert_eq!(plan(&r, SOURCE_FILE), Err(Fails::Invalid(e)), "{:#x}", r.options);
+            assert_eq!(plan(&r, SOURCE_FILE, 0), Err(Fails::Invalid(e)), "{:#x}", r.options);
         }
     }
 
     #[test]
     fn what_the_core_lacks_is_refused_by_name_and_counted() {
         let r = Request { options: 1 | 7 << 1 | 2 << 5, destination_size: 64, intermediate_size: 32, ..file(16) };
-        let Err(Fails::Refused(refused)) = plan(&r, SOURCE_FILE) else { panic!("refused") };
+        let Err(Fails::Refused(refused)) = plan(&r, SOURCE_FILE, 0) else { panic!("refused") };
         assert_eq!(Fails::Refused(refused).hresult(), E_NOTIMPL);
         let paged = Request { options: 1 << 21 | 1 << 22 | 1 << 23, ..file(16) };
-        let Err(Fails::Refused(pages)) = plan(&paged, SOURCE_MEMORY) else { panic!("refused") };
+        let Err(Fails::Refused(pages)) = plan(&paged, SOURCE_MEMORY, 0) else { panic!("refused") };
         let counts = Refusals::new();
         counts.count(refused);
         counts.count(refused);

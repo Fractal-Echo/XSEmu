@@ -22,7 +22,8 @@ use super::{mirror, translate};
 pub const TOP: u32 = 0;
 pub const DIRECTORY: u32 = 1;
 pub const REMAP: u32 = 2;
-const FIRST_FREE: u32 = 3;
+pub const RESOURCE_REMAP: u32 = 3;
+const FIRST_FREE: u32 = 4;
 
 /// The host heap's size: the most every resource binding tier allows.
 pub const HEAP_DESCRIPTORS: u32 = 1_000_000;
@@ -329,6 +330,7 @@ impl Bindless {
             directory: DIRECTORY,
             sampler_remap: REMAP,
             uav_offset: self.uav_offset,
+            resource_remap: RESOURCE_REMAP,
             tables: [UNRESOLVED; MAX_TABLES],
         }
     }
