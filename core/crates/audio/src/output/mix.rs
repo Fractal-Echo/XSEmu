@@ -7,6 +7,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use xsemu_telemetry::Owner;
+use xsemu_telemetry::alloc::owner_scope;
+
 /// The mix's rate; its frames are stereo.
 pub const RATE: u32 = 48_000;
 
@@ -149,8 +152,6 @@ pub struct Stats {
     pub frames: AtomicU64,
     /// Periods in which a playing stream ran out of frames.
     pub underruns: AtomicU64,
-    /// The last period's loudest sample, as f32 bits.
-    pub peak: AtomicU32,
 }
 
 #[derive(Default)]
@@ -190,6 +191,7 @@ impl Stream {
     /// Queues as many whole frames of `bytes`, in the stream's format, as there is room for, and
     /// says how many that was.
     pub fn write(&self, bytes: &[u8]) -> usize {
+        let _scope = owner_scope(Owner::Audio);
         let mut s = self.state();
         let room = self.capacity.saturating_sub(s.queue.len());
         let size = self.format.frame_bytes();
@@ -208,6 +210,7 @@ impl Stream {
 
     /// Queues `frames` frames of silence, as many as there is room for.
     pub fn write_silence(&self, frames: usize) -> usize {
+        let _scope = owner_scope(Owner::Audio);
         let mut s = self.state();
         let n = frames.min(self.capacity.saturating_sub(s.queue.len()));
         s.queue.extend(std::iter::repeat_n([0.0; 2], n));
@@ -292,6 +295,7 @@ pub struct Mixer {
 impl Mixer {
     /// A stream of `format` that queues at most `capacity` frames, mixed until it drops.
     pub fn open(&self, format: Format, capacity: usize) -> Arc<Stream> {
+        let _scope = owner_scope(Owner::Audio);
         let stream = Arc::new(Stream {
             format,
             weights: format.to_stereo(),
@@ -307,9 +311,12 @@ impl Mixer {
         stream
     }
 
-    /// Whether any stream is open.
+    /// Whether any stream is open; the count of open streams is brought up to date.
     pub fn has_streams(&self) -> bool {
-        self.streams.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|s| s.strong_count() > 0)
+        let mut s = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        s.retain(|s| s.strong_count() > 0);
+        self.stats.streams.store(s.len() as u32, Ordering::Relaxed);
+        !s.is_empty()
     }
 
     /// The next period: every playing stream's frames summed into `out` (cleared first), then each
@@ -332,8 +339,6 @@ impl Mixer {
         if any {
             self.stats.frames.fetch_add(out.len() as u64, Ordering::Relaxed);
         }
-        let peak = out.iter().flatten().fold(0f32, |p, v| p.max(v.abs()));
-        self.stats.peak.store(peak.to_bits(), Ordering::Relaxed);
         for stream in &streams {
             if let Some(f) = stream.on_period.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 f();
@@ -379,7 +384,6 @@ mod tests {
         mixer.render(&mut out);
         assert_eq!(out, [[0.625, 0.375]]);
         assert_eq!(c.queued(), 1, "not playing: nothing taken");
-        assert_eq!(f32::from_bits(mixer.stats.peak.load(Ordering::Relaxed)), 0.625);
     }
 
     #[test]
@@ -424,6 +428,9 @@ mod tests {
         let side = 0.5 + 0.5 * std::f32::consts::FRAC_1_SQRT_2;
         assert!((out[0][0] - side).abs() < 1e-6 && (out[0][1] - side).abs() < 1e-6, "{out:?}");
         assert_eq!(mixer.stats.streams.load(Ordering::Relaxed), 1, "the dropped stream left");
+        drop(surround);
+        assert!(!mixer.has_streams());
+        assert_eq!(mixer.stats.streams.load(Ordering::Relaxed), 0, "and the count says so without a period");
     }
 
     #[test]

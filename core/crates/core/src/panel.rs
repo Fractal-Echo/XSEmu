@@ -191,18 +191,14 @@ fn output() -> Row {
     let (underruns, failures) = (get(&s.underruns), get(&output::STATS.failures));
     let text = match output::status() {
         None => "not open".to_owned(),
-        Some(_) => {
-            let peak = f32::from_bits(s.peak.load(Ordering::Relaxed));
-            let peak = if peak > 0.0 { format!("peak {:.0} dBFS", 20.0 * peak.log10()) } else { "silent".to_owned() };
-            format!(
-                "{}: {}, {:.1} s mixed, {}, {}, {peak}",
-                output::mode_name(),
-                count(u64::from(s.streams.load(Ordering::Relaxed)), "stream"),
-                get(&s.frames) as f64 / f64::from(output::mix::RATE),
-                count(underruns, "underrun"),
-                count(failures, "device failure"),
-            )
-        }
+        Some(_) => format!(
+            "{}: {}, {:.1} s mixed, {}, {}",
+            output::mode_name(),
+            count(u64::from(s.streams.load(Ordering::Relaxed)), "stream"),
+            get(&s.frames) as f64 / f64::from(output::mix::RATE),
+            count(underruns, "underrun"),
+            count(failures, "device failure"),
+        ),
     };
     flagged("output", text, underruns + failures > 0)
 }
