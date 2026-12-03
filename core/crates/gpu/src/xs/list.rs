@@ -441,9 +441,9 @@ impl Recorder {
             .map_err(|e| (e.code().0, "no upload memory for the root constants".to_string()))?;
         let bindless = &self.device.inner.bindless;
         let l = segment.list();
-        if !state.applied {
-            state.apply(l);
-            state.applied = true;
+        let rectangles = pipeline.inner.rectangles;
+        if !state.applied || state.applied_rectangles != rectangles {
+            state.apply(l, rectangles);
         }
         // SAFETY: a recording host list; every object it is given lives until the GPU is done with it (the device's,
         // the pipeline the title keeps, the constants until the allocator's reset).

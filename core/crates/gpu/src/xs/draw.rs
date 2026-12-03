@@ -3,7 +3,7 @@
 //! bind each stage's `b0` and the shared `b1` from the binder (`Recorder::draw`), and `ExecuteIndirect`.
 
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
@@ -37,6 +37,8 @@ pub struct DrawState {
     pub vertex_buffers: [[u32; 4]; VERTEX_BUFFER_SLOTS as usize],
     /// Whether the segment being recorded has all of it.
     pub applied: bool,
+    /// Whether it was applied for a pipeline drawing rectangles, as triangle lists.
+    pub applied_rectangles: bool,
 }
 
 /// D3D12's state for a list that set none: blend factor ones, everything else zero or none.
@@ -53,24 +55,29 @@ impl Default for DrawState {
             index: None,
             vertex_buffers: [[0; 4]; VERTEX_BUFFER_SLOTS as usize],
             applied: false,
+            applied_rectangles: false,
         }
     }
 }
 
 impl DrawState {
-    /// Gives the host list all of it.
-    pub fn apply(&self, l: &ID3D12GraphicsCommandList) {
+    /// Gives the host list all of it, for a pipeline that draws `rectangles` or not: the host draws a rectangle list
+    /// as a triangle list, whatever topology the title set.
+    pub fn apply(&mut self, l: &ID3D12GraphicsCommandList, rectangles: bool) {
+        let topology = if rectangles { D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST } else { self.topology };
         let targets = (!self.targets.is_empty()).then_some(self.targets.as_ptr());
         // SAFETY: a recording host list; the views are the title's, live until the GPU is done with them.
         unsafe {
             l.OMSetRenderTargets(self.targets.len() as u32, targets, false, self.depth.as_ref().map(|d| d as *const _));
             l.RSSetViewports(&self.viewports);
             l.RSSetScissorRects(&self.scissors);
-            l.IASetPrimitiveTopology(self.topology);
+            l.IASetPrimitiveTopology(topology);
             l.OMSetBlendFactor(Some(&self.blend_factor));
             l.OMSetStencilRef(self.stencil_ref);
             l.IASetIndexBuffer(self.index.as_ref().map(|v| v as *const _));
         }
+        self.applied = true;
+        self.applied_rectangles = rectangles;
     }
 }
 

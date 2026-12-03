@@ -3423,11 +3423,11 @@ mod compute {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
-    /// A serialized graphics pipeline is made from its blocks; one with no blocks, or with the console's rectangles, is
-    /// refused with no object.
+    /// A serialized graphics pipeline is made from its blocks, for triangles and for the console's rectangles (through
+    /// the host geometry shader), and draws with each: a rectangle draw reaches the host as a triangle list whatever
+    /// topology the title set. One with no blocks is refused with no object.
     #[test]
     fn a_serialized_graphics_pipeline_is_made() {
-        use crate::xs::com::E_NOTIMPL;
         use crate::xs::serialized::tests::{PS_CODE, STAGE_METADATA, VS_CODE, graphics_registers, pipeline_words};
         use crate::xs::serialized::{Block, GraphicsDesc, StageBlocks};
         let Some(d) = title_device() else { return };
@@ -3451,14 +3451,43 @@ mod compute {
             pipeline: block(pipeline),
             pixel: StageBlocks { code: words(&PS_CODE), metadata: words(&STAGE_METADATA) },
             vertex: StageBlocks { code: words(&VS_CODE), metadata: words(&STAGE_METADATA) },
-            further: StageBlocks::default(),
+            ..GraphicsDesc::default()
         };
         // SAFETY (both): the method's shape, with the blocks alive for the call.
         let pipeline = take(unsafe { f(d.as_raw(), &desc(&triangles), &IID_PIPELINE_STATE, &mut out) }, out);
         assert!(!pipeline.as_raw().is_null());
         let mut out = std::ptr::dangling_mut::<c_void>();
-        assert_eq!(unsafe { f(d.as_raw(), &desc(&rectangles), &IID_PIPELINE_STATE, &mut out) }, E_NOTIMPL);
-        assert!(out.is_null(), "rectangles leave no object");
+        // SAFETY: as above.
+        let rect = take(unsafe { f(d.as_raw(), &desc(&rectangles), &IID_PIPELINE_STATE, &mut out) }, out);
+        assert!(!rect.as_raw().is_null(), "rectangles through the geometry shader");
+        let rt = super::resources::committed(&d, D3D12_HEAP_TYPE_DEFAULT, &super::resources::target(16), 0x4);
+        let (_rtvs, rtv) = super::resources::rtv_heap(&d);
+        let make_rtv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) = call(d.as_raw(), "CreateRenderTargetView");
+        // SAFETY: the method's shape.
+        unsafe { make_rtv(d.as_raw(), rt.as_raw(), std::ptr::null(), rtv) };
+        super::resources::run(&d, DIRECT, |l| {
+            let raw = l.as_raw();
+            let targets: unsafe extern "system" fn(*mut c_void, u32, *const u64, i32, *const u64) = call(raw, "OMSetRenderTargets");
+            let viewports: unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT) = call(raw, "RSSetViewports");
+            let topology: unsafe extern "system" fn(*mut c_void, u32) = call(raw, "IASetPrimitiveTopology");
+            let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetGraphicsRootSignature");
+            let set_pipeline: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetPipelineState");
+            let draw: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32) = call(raw, "DrawInstanced");
+            // SAFETY: the methods' shapes, with the test's objects. The topology is one the host doesn't have, as a
+            // title's rectangle list is: it must never reach the host.
+            unsafe {
+                targets(raw, 1, &rtv, 0, std::ptr::null());
+                viewports(raw, 1, &D3D12_VIEWPORT { Width: 16.0, Height: 16.0, MaxDepth: 1.0, ..Default::default() });
+                topology(raw, 0x13);
+                set_signature(raw, root.as_raw());
+                set_pipeline(raw, rect.as_raw());
+                draw(raw, 3, 1, 0, 0);
+                draw(raw, 6, 1, 0, 0);
+                topology(raw, 4);
+                set_pipeline(raw, pipeline.as_raw());
+                draw(raw, 3, 1, 0, 0);
+            }
+        });
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
