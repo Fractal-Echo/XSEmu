@@ -477,6 +477,33 @@ fn float_result(name: &str) -> bool {
     }
 }
 
+/// A sample's or gather's form, from its name: whether it gathers, compares (`_c`) and has texel offsets (`_o`), and how
+/// it picks its level: "" from derivatives, "b" with a bias, "d" from given derivatives, "l" at a given level, "lz" at
+/// level 0.
+struct SampleForm {
+    gather: bool,
+    compare: bool,
+    offset: bool,
+    lod: &'static str,
+}
+
+fn sample_form(name: &'static str) -> Option<SampleForm> {
+    let (gather, rest) = match name.strip_prefix("image_gather4") {
+        Some(rest) => (true, rest),
+        None => (false, name.strip_prefix("image_sample")?),
+    };
+    let rest = rest.strip_prefix('_').unwrap_or(rest);
+    let (rest, offset) = match rest.strip_suffix("_o").or(rest.strip_suffix('o').filter(|r| r.is_empty())) {
+        Some(r) => (r, true),
+        None => (rest, false),
+    };
+    let (lod, compare) = match rest.strip_prefix('c') {
+        Some(r) if r.is_empty() || r.starts_with('_') => (r.trim_start_matches('_'), true),
+        _ => (rest, false),
+    };
+    matches!(lod, "" | "b" | "d" | "l" | "lz").then_some(SampleForm { gather, compare, offset, lod })
+}
+
 /// A 64-bit scan's result: `found`, the bit's place, or -1 where `x` has no bit set.
 fn scan64(x: u64, found: u32) -> u32 {
     if x == 0 { u32::MAX } else { found }
@@ -1071,13 +1098,8 @@ impl State {
     /// floats.
     fn image(&mut self, op: Op, m: &Mimg, memory: &mut [(u64, Vec<u8>)]) -> Result<(), String> {
         let name = op.name();
-        let gather = match name {
-            "image_gather4_lz" => Some(false),
-            "image_gather4_c_lz" => Some(true),
-            _ => None,
-        };
-        let sampling =
-            matches!(name, "image_sample_lz" | "image_sample_l" | "image_sample" | "image_sample_b" | "image_sample_d") || gather.is_some();
+        let form = sample_form(name);
+        let sampling = form.is_some();
         let atomic = name.strip_prefix("image_atomic_");
         if !(sampling || atomic.is_some() || matches!(name, "image_load" | "image_load_mip" | "image_store" | "image_get_resinfo"))
             || m.nsa
@@ -1107,6 +1129,7 @@ impl State {
             0 => 1,
             1 | 4 => 2,
             2 | 5 => 3,
+            3 if sampling => 3,
             _ => return err("a cube or multisampled image"),
         };
         let one = if number.ends_with("int") { 1 } else { 1.0f32.to_bits() };
@@ -1125,11 +1148,11 @@ impl State {
             }
             channels
         };
-        if sampling {
+        if let Some(form) = form {
             let s: Vec<u32> =
                 (0..4).map(|k| self.s.get(usize::from(m.ssamp) + k).copied().ok_or("an S# past the SGPRs")).collect::<Result<_, _>>()?;
             let clamp = [s[0] & 7, s[0] >> 3 & 7, s[0] >> 6 & 7];
-            let border = match s[3] >> 30 {
+            let border: [f32; 4] = match s[3] >> 30 {
                 0 => [0.0; 4],
                 1 => [0.0, 0.0, 0.0, 1.0],
                 2 => [1.0; 4],
@@ -1137,9 +1160,21 @@ impl State {
             };
             let filters = [s[2] >> 20 & 3, s[2] >> 22 & 3];
             let compare = s[0] >> 12 & 7;
-            if m.unorm
-                || (s[0] >> 12 & 0xF != 0 && gather != Some(true))
-                || (gather.is_some() && (m.a16 || m.d16 || m.dmask.count_ones() != 1 || !matches!(m.dim, 1 | 5)))
+            let integer = number.ends_with("int");
+            let cube = m.dim == 3;
+            let taken = match (form.gather, form.lod) {
+                (true, "lz" | "l") => !form.compare || !integer,
+                (true, _) => false,
+                (false, "" | "lz" | "l") => !form.offset && !(form.compare && integer) && !(cube && integer),
+                (false, "b" | "d") => !form.offset && !form.compare && !(cube && integer),
+                _ => false,
+            };
+            if !taken
+                || m.unorm
+                || (compare != 0 && !form.compare)
+                || s[0] >> 15 & 1 != 0
+                || ((form.gather || form.compare || form.offset) && m.a16)
+                || (form.gather && (m.d16 || m.dmask.count_ones() != 1 || !matches!(m.dim, 1 | 5)))
                 || s[0] >> 29 & 3 != 0
                 || clamp.iter().any(|c| !matches!(c, 0 | 1 | 2 | 6))
                 || filters.iter().any(|&f| f > 1)
@@ -1150,30 +1185,57 @@ impl State {
                 0 => (1, None),
                 1 => (2, None),
                 2 => (3, None),
+                3 => (2, None),
                 4 => (1, Some(1)),
                 _ => (2, Some(2)),
             };
             let size = [width, height, depth];
             // A sample whose level comes from derivatives reads the image's one level, filtered as both filters say
-            // alike; its bias and derivatives come before the coordinates.
-            let derived = matches!(name, "image_sample" | "image_sample_b" | "image_sample_d");
+            // alike. The address holds the offsets, the bias, the reference and the derivatives before the
+            // coordinates.
+            let derived = matches!(form.lod, "" | "b" | "d");
             if derived && (filters[0] != filters[1] || m.a16) {
                 return err("a sample with derivatives the reference can't place on the image's one level");
             }
-            let lead = usize::from(name == "image_sample_b") + if name == "image_sample_d" { 2 * spatial } else { 0 };
+            let (offset, bias, compared) = (usize::from(form.offset), usize::from(form.lod == "b"), usize::from(form.compare));
+            let lead = offset + bias + compared + if form.lod == "d" { 2 * spatial } else { 0 };
+            let base = usize::from(m.vaddr[0]);
             let exec = self.exec();
             for l in (0..self.lanes).filter(|l| exec >> l & 1 != 0) {
                 let f = |k: usize| match m.a16 {
-                    true => hf::widen((self.v[l][usize::from(m.vaddr[0]) + k / 2] >> (16 * (k % 2))) as u16),
-                    false => f32::from_bits(self.v[l][usize::from(m.vaddr[0]) + lead + k]),
+                    true => hf::widen((self.v[l][base + lead + k / 2] >> (16 * (k % 2))) as u16),
+                    false => f32::from_bits(self.v[l][base + lead + k]),
                 };
-                if let Some(compared) = gather {
-                    let at = |k: usize| f(k + usize::from(compared));
-                    let layer_at = layer.map(|k| (at(k).round_ties_even().max(0.0) as u32).min(depth - 1));
+                let reference = f32::from_bits(self.v[l][base + offset + bias]);
+                let passes = |t: f32| match compare {
+                    0 => false,
+                    1 => reference < t,
+                    2 => reference == t,
+                    3 => reference <= t,
+                    4 => reference > t,
+                    5 => reference != t,
+                    6 => reference >= t,
+                    _ => true,
+                };
+                let shift = if form.offset {
+                    let o = self.v[l][base];
+                    [sext(o & 0x3F, 6), sext(o >> 8 & 0x3F, 6)].map(i64::from)
+                } else {
+                    [0, 0]
+                };
+                let mapped = |texel: [u32; 4]| {
+                    dst_sel.map(|s| match s {
+                        0 => 0,
+                        1 => one,
+                        s => texel[s as usize - 4],
+                    })
+                };
+                if form.gather {
+                    let layer_at = layer.map(|k| (f(k).round_ties_even().max(0.0) as u32).min(depth - 1));
                     let corner: Vec<[Option<u32>; 2]> = (0..2)
                         .map(|d| {
                             let n = i64::from(size[d]);
-                            let i = (at(d) * n as f32 - 0.5).floor() as i64;
+                            let i = (f(d) * n as f32 - 0.5).floor() as i64 + shift[d];
                             [i, i + 1].map(|i| match clamp[d] {
                                 0 => Some(i.rem_euclid(n) as u32),
                                 1 => {
@@ -1187,57 +1249,42 @@ impl State {
                         .collect();
                     let channel = m.dmask.trailing_zeros() as usize;
                     let value = |x: Option<u32>, y: Option<u32>| -> u32 {
-                        let texel = match (x, y) {
-                            (Some(x), Some(y)) => texel(memory, x, y, layer_at.unwrap_or(0)),
-                            _ => border.map(f32::to_bits),
-                        };
-                        match dst_sel[channel] {
-                            0 => 0,
-                            1 => one,
-                            s => texel[s as usize - 4],
+                        match (x, y) {
+                            (Some(x), Some(y)) => mapped(texel(memory, x, y, layer_at.unwrap_or(0)))[channel],
+                            _ => border[channel].to_bits(),
                         }
                     };
                     let [x0, x1] = corner[0];
                     let [y0, y1] = corner[1];
                     let mut four = [value(x0, y1), value(x1, y1), value(x1, y0), value(x0, y0)];
-                    if compared {
-                        let reference = f(0);
-                        let float = !number.ends_with("int");
-                        four = four.map(|t| {
-                            let t = f32::from_bits(t);
-                            let pass = match compare {
-                                0 => false,
-                                1 => reference < t,
-                                2 => reference == t,
-                                3 => reference <= t,
-                                4 => reference > t,
-                                5 => reference != t,
-                                6 => reference >= t,
-                                _ => true,
-                            };
-                            if !float {
-                                0
-                            } else if pass {
-                                1.0f32.to_bits()
-                            } else {
-                                0
-                            }
-                        });
+                    if form.compare {
+                        four = four.map(|t| if passes(f32::from_bits(t)) { 1.0f32.to_bits() } else { 0 });
                     }
                     for (k, v) in four.into_iter().enumerate() {
                         self.vload(l, m.vdata + k as u8, v);
                     }
                     continue;
                 }
-                let lod = if name == "image_sample_l" { f(coords) } else { 0.0 };
+                let lod = if form.lod == "l" { f(if cube { 3 } else { coords }) } else { 0.0 };
                 let linear = filters[usize::from(lod > 0.0)] == 1;
-                let layer_at = layer.map(|k| (f(k).round_ties_even().max(0.0) as u32).min(depth - 1));
+                // A cube's face and layer: the third coordinate's nearest integer, eight to a layer, past face 5 face
+                // 5; s and t run from 1 to 2 across the face, and a tap off the face isn't in the reference unless it
+                // weighs nothing.
+                let (at, layer_at) = if cube {
+                    let id = f(2).round_ties_even().max(0.0) as u32;
+                    let z = ((id >> 3) * 6 + (id & 7).min(5)).min(depth - 1);
+                    ([f(0) - 1.0, f(1) - 1.0], Some(z))
+                } else {
+                    ([f(0), f(1)], layer.map(|k| (f(k).round_ties_even().max(0.0) as u32).min(depth - 1)))
+                };
+                let coordinate = |d: usize| if d < 2 { at[d] } else { f(d) };
                 let mut taps: Vec<(Vec<Option<u32>>, f32)> = vec![(Vec::new(), 1.0)];
                 for d in 0..spatial {
                     let n = size[d];
                     let place = |i: i64| -> Option<u32> {
                         let n = i64::from(n);
                         match clamp[d] {
+                            _ if cube => (0..n).contains(&i).then_some(i as u32),
                             0 => Some(i.rem_euclid(n) as u32),
                             1 => {
                                 let m = i.rem_euclid(2 * n);
@@ -1247,16 +1294,19 @@ impl State {
                             _ => (0..n).contains(&i).then_some(i as u32),
                         }
                     };
-                    let along: Vec<(Option<u32>, f32)> = if number.ends_with("int") {
-                        vec![(Some(((f(d) * n as f32).floor() as i64).clamp(0, i64::from(n) - 1) as u32), 1.0)]
+                    let along: Vec<(Option<u32>, f32)> = if integer {
+                        vec![(Some(((coordinate(d) * n as f32).floor() as i64).clamp(0, i64::from(n) - 1) as u32), 1.0)]
                     } else if linear {
-                        let x = f(d) * n as f32 - 0.5;
+                        let x = coordinate(d) * n as f32 - 0.5;
                         let i = x.floor();
                         let fr = x - i;
                         vec![(place(i as i64), 1.0 - fr), (place(i as i64 + 1), fr)]
                     } else {
-                        vec![(place((f(d) * n as f32).floor() as i64), 1.0)]
+                        vec![(place((coordinate(d) * n as f32).floor() as i64), 1.0)]
                     };
+                    if cube && along.iter().any(|&(i, w)| i.is_none() && w != 0.0) {
+                        return err("a cube sample across faces");
+                    }
                     taps = taps.iter().flat_map(|(at, w)| along.iter().map(move |&(i, v)| ([&at[..], &[i]].concat(), w * v))).collect();
                 }
                 let fetch = |at: &[Option<u32>]| -> Option<[u32; 4]> {
@@ -1266,26 +1316,27 @@ impl State {
                         Some(z) => z,
                         None => c(2)?,
                     };
-                    Some(texel(memory, x, y, z))
+                    Some(mapped(texel(memory, x, y, z)))
                 };
-                let channels: [u32; 4] = if number.ends_with("int") || !linear {
+                let as_float = |t: Option<[u32; 4]>| -> [f32; 4] {
+                    let t = t.map_or(border, |t| t.map(f32::from_bits));
+                    if form.compare { [if passes(t[0]) { 1.0 } else { 0.0 }; 4] } else { t }
+                };
+                let channels: [u32; 4] = if integer {
                     fetch(&taps[0].0).unwrap_or(border.map(f32::to_bits))
+                } else if !linear {
+                    as_float(fetch(&taps[0].0)).map(f32::to_bits)
                 } else {
                     let mut sum = [0.0f32; 4];
                     for (k, (at, w)) in taps.iter().enumerate() {
-                        let v = fetch(at).map_or(border, |t| t.map(f32::from_bits));
+                        let v = as_float(fetch(at));
                         for c in 0..4 {
                             sum[c] = if k == 0 { w * v[c] } else { sum[c] + w * v[c] };
                         }
                     }
                     sum.map(f32::to_bits)
                 };
-                let channels = dst_sel.map(|s| match s {
-                    0 => 0,
-                    1 => one,
-                    s => channels[s as usize - 4],
-                });
-                self.image_result(l, m, channels, !number.ends_with("int"));
+                self.image_result(l, m, channels, !integer);
             }
             return Ok(());
         }

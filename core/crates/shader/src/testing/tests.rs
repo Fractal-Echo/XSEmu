@@ -710,3 +710,63 @@ fn the_reference_takes_image_sizes_from_the_t_sharp_as_the_hardware_does() {
         }
     }
 }
+
+/// Byte `offset` of image `k`'s texels in the image cases.
+fn texel_byte(k: u32, offset: u32) -> u8 {
+    (offset * 37 + k * 11 + 5) as u8 & 0x3F | 0x20
+}
+
+/// The face (+x, -x, +y, -y, +z, -z) and the coordinates on it, each in [0, 1], that D3D's cube addressing gives a
+/// direction.
+fn d3d_cube_face(d: [f32; 3]) -> (u32, f32, f32) {
+    let [x, y, z] = d;
+    let (face, u, v, m) = if x.abs() >= y.abs() && x.abs() >= z.abs() {
+        if x > 0.0 { (0, -z, -y, x.abs()) } else { (1, z, -y, x.abs()) }
+    } else if y.abs() >= z.abs() {
+        if y > 0.0 { (2, x, z, y.abs()) } else { (3, x, -z, y.abs()) }
+    } else if z > 0.0 {
+        (4, x, -y, z.abs())
+    } else {
+        (5, -x, -y, z.abs())
+    };
+    (face, 0.5 * u / m + 0.5, 0.5 * v / m + 0.5)
+}
+
+#[test]
+fn the_reference_samples_the_cube_face_d3d_names_from_the_cube_operations_coordinates() {
+    let directions = cube_sample_directions();
+    for case in suite().into_iter().filter(|c| c.name.starts_with("image-cubes-")) {
+        for t in [0u32, 1, 4, 13, 22, 35, 47, 63] {
+            let (face, u, v) = d3d_cube_face(directions[t as usize]);
+            let (x, y) = ((u * 4.0).floor() as u32, (v * 4.0).floor() as u32);
+            let layer = (t >> 5 & 1) * 6 + face;
+            let at = layer * 1024 + y * 256 + x * 4;
+            let rgba: Vec<u32> = (0..4).map(|c| (f32::from(texel_byte(0, at + c)) / 255.0).to_bits()).collect();
+            let got = dump_of(&case, 0, t);
+            assert_eq!(got[..4], rgba, "{} thread {t}: point", case.name);
+            assert_eq!(got[4..8], rgba, "{} thread {t}: bilinear at the texel's centre", case.name);
+            let depth = f32::from_le_bytes(std::array::from_fn(|c| texel_byte(1, at + c as u32)));
+            let reference = f32::from_bits(0x2C00_0000 + (t << 20));
+            let less = if reference < depth { 1.0f32 } else { 0.0 };
+            assert_eq!(got[9], less.to_bits(), "{} thread {t}: compared less", case.name);
+        }
+    }
+}
+
+#[test]
+fn the_reference_gathers_offset_texels_by_six_bit_offsets() {
+    for case in suite().into_iter().filter(|c| c.name.starts_with("image-offsets-and-compares-")) {
+        for t in [0u32, 9, 37, 63] {
+            let (ox, oy) = ((t & 63) as i64 - 32, (t >> 3) as i64 - 4);
+            let (u, v) = (((t & 7) as f32 + 0.5) / 8.0, (((t >> 3) & 7) as f32 + 0.5) / 8.0);
+            let i = (u * 4.0 - 0.5).floor() as i64 + ox;
+            let j = (v * 4.0 - 0.5).floor() as i64 + oy;
+            let red = |x: i64, y: i64| {
+                let at = y.rem_euclid(4) as u32 * 256 + x.rem_euclid(4) as u32 * 4;
+                (f32::from(texel_byte(0, at)) / 255.0).to_bits()
+            };
+            let want = [red(i, j + 1), red(i + 1, j + 1), red(i + 1, j), red(i, j)];
+            assert_eq!(dump_of(&case, 0, t)[..4], want, "{} thread {t}", case.name);
+        }
+    }
+}
