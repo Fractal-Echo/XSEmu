@@ -1081,8 +1081,7 @@ impl State {
                     continue;
                 }
                 let mut data = [0u32; 4];
-                let mut next = 0usize;
-                for (_, d) in data.iter_mut().enumerate().filter(|(c, _)| m.dmask >> c & 1 != 0) {
+                for (next, (_, d)) in data.iter_mut().enumerate().filter(|(c, _)| m.dmask >> c & 1 != 0).enumerate() {
                     let v = match m.d16 {
                         true => self.v[l][usize::from(m.vdata) + next / 2] >> (16 * (next % 2)) & 0xFFFF,
                         false => self.v[l][usize::from(m.vdata) + next],
@@ -1093,7 +1092,6 @@ impl State {
                         (true, "uint") => v,
                         (true, _) => hf::widen(v as u16).to_bits(),
                     };
-                    next += 1;
                 }
                 let mut bits = 0u128;
                 let mut shift = 0;
