@@ -619,10 +619,7 @@ fn readable(address: u64, len: u64) -> bool {
 
 fn wait_value<T: List>(p: *mut Com<T>, site: &'static str, wait: Wait) {
     let len = if wait.wide { 8 } else { 4 };
-    if !readable(wait.address, len) {
-        failures::failed(E_NOTIMPL, site, || format!("{wait:?}: the word isn't memory the CPU can read (a GPU-only resource?)"));
-        return;
-    }
+    let wait = Wait { gpu_only: !readable(wait.address, len), ..wait };
     if let Err(e) = rec(p).wait(wait) {
         failures::failed(e.code().0, site, || format!("{wait:?}: {e}"));
     }

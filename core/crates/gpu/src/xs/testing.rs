@@ -2544,6 +2544,32 @@ mod device_family {
         assert!(unsafe { std::slice::from_raw_parts(map(&dst), 256) }.iter().all(|&b| b == 0x3c));
     }
 
+    /// A wait on a word only the GPU sees (a default-heap buffer's) runs after this queue's work
+    /// before it, and never reads the address.
+    #[test]
+    fn a_wait_on_a_gpu_only_word_runs_after_the_work_before_it() {
+        let Some(d) = title_device() else { return };
+        let word = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer(256), 0x400);
+        let (src, dst) =
+            (committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xac3), committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400));
+        // SAFETY: a mapped upload buffer.
+        unsafe { std::ptr::write_bytes(map(&src), 0x3c, 256) };
+        run(&d, DIRECT, |l| {
+            let w32: Write32 = call(l.as_raw(), "Write32BitValueBottomOfPipeX");
+            let wait: unsafe extern "system" fn(*mut c_void, u64, u32, u32, u32, u32) = call(l.as_raw(), "Wait32BitValueX");
+            let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) =
+                call(l.as_raw(), "CopyBufferRegion");
+            // SAFETY: the methods' shapes, on our buffers.
+            unsafe {
+                w32(l.as_raw(), gpu_address(&word), 5, 0, 0);
+                wait(l.as_raw(), gpu_address(&word), D3D12_COMPARISON_FUNC_EQUAL.0 as u32, 5, 0, 0);
+                copy(l.as_raw(), dst.as_raw(), 0, src.as_raw(), 0, 256);
+            }
+        });
+        // SAFETY: a mapped readback buffer.
+        assert!(unsafe { std::slice::from_raw_parts(map(&dst), 256) }.iter().all(|&b| b == 0x3c));
+    }
+
     #[test]
     fn sync_points_record_and_the_list_runs() {
         let Some(d) = title_device() else { return };

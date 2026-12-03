@@ -9,11 +9,12 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAGS, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
-    D3D12_FENCE_FLAG_NONE, ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
+    D3D12_FENCE_FLAG_NONE, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
 };
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
@@ -21,7 +22,7 @@ use xsemu_telemetry::thread::{Role, spawn};
 
 use super::abi::{Edition, Iface};
 use super::allocator::{Kind, Segment};
-use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, Hresult, S_OK, Unknown, downcast};
+use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, Hresult, S_OK, Unknown, downcast};
 use super::device::Device;
 use super::fence::Fence;
 use super::frame::{PlaneParams, ScreenFrame};
@@ -124,8 +125,7 @@ impl Queue {
         let n = QUEUES[kind as usize].fetch_add(1, Ordering::Relaxed);
         let name = format!("{}{n}", kind.label());
         let mut timer = Timer::new(&device.inner.gpu.device, &host, kind, &name);
-        // SAFETY: a valid device.
-        let mut idle = Idle { fence: unsafe { device.inner.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? }, value: 0 };
+        let mut idle = Idle::new(&device.inner.gpu.device)?;
         let thread_name = format!("gpu.submit/{name}");
         let gpu = device.inner.gpu.device.clone();
         let thread = spawn(&thread_name, Role::GpuSubmit, move || {
@@ -233,16 +233,37 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, op
 /// A fence of the submit thread's own, to know when the queue's work so far is done.
 struct Idle {
     fence: ID3D12Fence,
+    event: HANDLE,
     value: u64,
 }
 
 impl Idle {
-    /// Blocks until the GPU has finished everything submitted to `host` so far.
-    fn wait(&mut self, host: &ID3D12CommandQueue) {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Idle> {
+        // SAFETY: a valid device; a plain auto-reset event, closed in the drop.
+        unsafe {
+            Ok(Idle { fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?, event: CreateEventW(None, false, false, None)?, value: 0 })
+        }
+    }
+
+    /// Blocks until the GPU has finished everything submitted to `host` so far, or for at most
+    /// `labels::LIMIT`; false on the latter.
+    fn wait(&mut self, host: &ID3D12CommandQueue) -> bool {
         self.value += 1;
-        // SAFETY: a valid queue and fence; a null event makes the call wait.
-        let _ =
-            unsafe { host.Signal(&self.fence, self.value).and_then(|()| self.fence.SetEventOnCompletion(self.value, HANDLE::default())) };
+        // SAFETY: a valid queue, fence and event.
+        unsafe {
+            host.Signal(&self.fence, self.value).and_then(|()| self.fence.SetEventOnCompletion(self.value, self.event)).is_ok()
+                && WaitForSingleObject(self.event, labels::LIMIT.as_millis() as u32) == WAIT_OBJECT_0
+        }
+    }
+}
+
+// SAFETY: a fence is free-threaded and the event is a kernel handle; the submit thread alone uses them.
+unsafe impl Send for Idle {}
+
+impl Drop for Idle {
+    fn drop(&mut self) {
+        // SAFETY: our own event.
+        let _ = unsafe { CloseHandle(self.event) };
     }
 }
 
@@ -251,8 +272,19 @@ impl Idle {
 fn add(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, ready: &mut Vec<Arc<Segment>>, s: Arc<Segment>) {
     if let Some(w) = s.wait {
         execute(host, timer, ready);
-        idle.wait(host);
-        if !w.until(labels::LIMIT) {
+        if !idle.wait(host) {
+            failures::failed(
+                E_FAIL,
+                "ID3D12GraphicsCommandList::Wait*BitValueX (the work before it didn't finish; the queue runs on)",
+                || format!("{w:?}"),
+            );
+        } else if w.gpu_only {
+            failures::failed(
+                E_NOTIMPL,
+                "ID3D12GraphicsCommandList::Wait*BitValueX (a word only the GPU sees: waited for this queue's work only)",
+                || format!("{w:?}"),
+            );
+        } else if !w.until(labels::LIMIT) {
             failures::failed(E_FAIL, "ID3D12GraphicsCommandList::Wait*BitValueX (the word never passed; the queue runs on)", || {
                 format!("{w:?}")
             });
