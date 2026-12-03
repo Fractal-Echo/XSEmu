@@ -24,18 +24,21 @@ use crate::Export;
 
 const REG_DWORD: u32 = 4;
 
-/// `ConsoleMode` on the Series S, the Core's console profile: the value the console's
-/// device-type check reads as `XSystemDeviceType::XboxScarlettLockhart` (6).
-pub const CONSOLE_MODE_SERIES_S: u32 = 0x60;
+/// A DWORD value, as the console profile has it.
+type Value = fn() -> u32;
 
 /// A key of the console's registry: its path under `HKEY_LOCAL_MACHINE` and its DWORD values.
 struct Key {
     path: &'static str,
-    values: &'static [(&'static str, u32)],
+    values: &'static [(&'static str, Value)],
 }
 
-const KEYS: &[Key] =
-    &[Key { path: r"Software\Microsoft\Windows NT\CurrentVersion\OEM", values: &[("ConsoleMode", CONSOLE_MODE_SERIES_S)] }];
+const KEYS: &[Key] = &[Key { path: r"Software\Microsoft\Windows NT\CurrentVersion\OEM", values: &[("ConsoleMode", console_mode)] }];
+
+/// `ConsoleMode`, the console profile's identity.
+fn console_mode() -> u32 {
+    xsemu_memory::profile::current().console_mode()
+}
 
 /// The Core's handle for `KEYS[i]`: far above any handle value the host gives.
 const HANDLES: usize = 0x5853_4b45_0000;
@@ -141,7 +144,7 @@ fn answer(value: u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> u32 {
 
 fn value(key: &Key, name: Option<String>) -> Option<u32> {
     let name = name.unwrap_or_default();
-    key.values.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)).map(|&(_, v)| v)
+    key.values.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)).map(|&(_, v)| v())
 }
 
 fn query(key: &Key, name: Option<String>, kind: *mut u32, data: *mut u8, size: *mut u32) -> u32 {
@@ -303,7 +306,7 @@ mod tests {
         assert_eq!(reg_open_key_w(HKEY_LOCAL_MACHINE, w!(r"Software\Microsoft\Windows NT\CurrentVersion\OEM"), &mut key), 0);
         let (mut kind, mut mode, mut size) = (0u32, 0u32, 4u32);
         let read = reg_query_value_ex_w(key, w!("ConsoleMode"), std::ptr::null(), &mut kind, (&raw mut mode).cast(), &mut size);
-        assert_eq!((read, kind, mode, size), (0, REG_DWORD, CONSOLE_MODE_SERIES_S, 4));
+        assert_eq!((read, kind, mode, size), (0, REG_DWORD, console_mode(), 4));
         let mut small = 2u32;
         assert_eq!(
             reg_query_value_ex_w(key, w!("ConsoleMode"), std::ptr::null(), &mut kind, (&raw mut mode).cast(), &mut small),
@@ -337,7 +340,7 @@ mod tests {
             (&raw mut mode).cast(),
             &mut size,
         );
-        assert_eq!((read, mode), (0, CONSOLE_MODE_SERIES_S));
+        assert_eq!((read, mode), (0, console_mode()));
         let wrong = reg_get_value_a(key, PCSTR::null(), s!("ConsoleMode"), 0x2, &mut kind, (&raw mut mode).cast(), &mut size);
         assert_eq!(wrong, ERROR_UNSUPPORTED_TYPE.0, "asked for a string");
     }
@@ -354,7 +357,7 @@ mod tests {
             reg_get_value_w(parent, w!("OEM"), w!("ConsoleMode"), RRF_RT_REG_DWORD.0, &mut kind, (&raw mut mode).cast(), &mut size),
             0
         );
-        assert_eq!(mode, CONSOLE_MODE_SERIES_S);
+        assert_eq!(mode, console_mode());
         assert_eq!(reg_close_key(parent), 0);
         assert!(!ancestors().contains_key(&(parent.0 as usize)), "forgotten once closed");
     }

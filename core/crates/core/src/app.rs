@@ -104,6 +104,8 @@ fn main_loop(
             Err(e) => eprintln!("xsemu-core: settings file {}: {e}", path.display()),
         }
     }
+    let profile = store.get(store.key::<u32>("console.profile").map_err(invalid)?);
+    xsemu_memory::profile::set(xsemu_memory::profile::Profile::from_choice(profile));
     let keys = Keys {
         vsync: store.key("present.vsync").map_err(invalid)?,
         frame_cap: store.key("present.frame_cap").map_err(invalid)?,
@@ -120,7 +122,13 @@ fn main_loop(
     let label = if game.is_some() { "XSEmu Core" } else { "XSEmu Core harness" };
     let window =
         Window::open(opts.host_hwnd, label).map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?;
-    send(protocol::hello(std::process::id(), env!("CARGO_PKG_VERSION"), label, "lockhart", opts.host_hwnd.map(|_| window.raw())));
+    send(protocol::hello(
+        std::process::id(),
+        env!("CARGO_PKG_VERSION"),
+        label,
+        xsemu_memory::profile::current().device_type(),
+        opts.host_hwnd.map(|_| window.raw()),
+    ));
     send(protocol::state(State::Booting));
     send(protocol::settings(store.schema_json(), store.values_json()));
 
