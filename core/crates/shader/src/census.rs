@@ -54,6 +54,11 @@ pub struct Census {
     pub samples: (u64, u64),
     pub refused: BTreeMap<String, u64>,
     pub refused_instructions: BTreeMap<String, u64>,
+    /// The time translating took, in nanoseconds: in all and longest, for programs translated and refused; and for each
+    /// reason, the time of the programs refused with it, in all and longest.
+    pub translated_ns: (u64, u64),
+    pub refused_ns: (u64, u64),
+    pub refused_time: BTreeMap<String, (u64, u64)>,
     /// 64-lane programs in blocks by stage and the set of operations that reach across their halves ("ps: mask test +
     /// readfirstlane"), and by stage and each such operation alone.
     pub cross_half: BTreeMap<String, u64>,
@@ -153,7 +158,11 @@ impl Census {
             self.native_dwords += n.code.len() as u64;
             self.native_programs += 1;
             self.decode(&n.code);
+            let started = std::time::Instant::now();
             let translated = crate::translate::translate(n);
+            let ns = started.elapsed().as_nanos() as u64;
+            let time = if translated.is_ok() { &mut self.translated_ns } else { &mut self.refused_ns };
+            *time = (time.0 + ns, time.1.max(ns));
             match Program::build(&n.code, n.stage, n.wave) {
                 Ok(p) => {
                     self.scratch(&p, n, &translated);
@@ -181,6 +190,8 @@ impl Census {
                     for (r, n) in &e.0 {
                         *self.refused.entry(r.to_string()).or_default() += 1;
                         *self.refused_instructions.entry(r.to_string()).or_default() += u64::from(*n);
+                        let time = self.refused_time.entry(r.to_string()).or_default();
+                        *time = (time.0 + ns, time.1.max(ns));
                     }
                 }
             }
@@ -387,6 +398,20 @@ impl fmt::Display for Census {
         refused.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         for (k, n) in refused {
             writeln!(out, "  refused, {k}: {n} programs, {} instructions", self.refused_instructions.get(k).copied().unwrap_or(0))?;
+        }
+        let ms = |ns: u64| ns as f64 / 1e6;
+        writeln!(
+            out,
+            "translation time: translated {:.0} ms (longest {:.1} ms), refused {:.0} ms (longest {:.1} ms)",
+            ms(self.translated_ns.0),
+            ms(self.translated_ns.1),
+            ms(self.refused_ns.0),
+            ms(self.refused_ns.1)
+        )?;
+        let mut slow: Vec<_> = self.refused_time.iter().collect();
+        slow.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
+        for (k, (all, longest)) in slow.into_iter().take(30) {
+            writeln!(out, "  refused time, {k}: {:.0} ms (longest {:.1} ms)", ms(*all), ms(*longest))?;
         }
         if self.samples.0 > 0 {
             writeln!(
