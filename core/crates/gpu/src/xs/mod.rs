@@ -31,6 +31,7 @@ pub mod failures;
 mod fence;
 #[cfg(windows)]
 mod frame;
+pub mod graphics;
 #[cfg(windows)]
 pub mod heaps;
 #[cfg(windows)]

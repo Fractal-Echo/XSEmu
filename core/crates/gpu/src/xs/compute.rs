@@ -74,70 +74,62 @@ pub struct ComputeStream {
     pub cs_bytes: u64,
 }
 
-/// Stream subobject types: the PC's numbering up to `VIEW_INSTANCING` (22), then the console's own.
-mod subobject {
+/// Stream subobject types: the PC's numbering up to `VIEW_INSTANCING` (22), then the console's own: AS and MS at 0x17
+/// and 0x18, its pixel-shader options, depth-stencil options, graphics shader limits, tessellation parameters and
+/// compute shader limits at 0x19-0x1d, and depth-stencil 2 and the rasterizers 1 and 2 at 0x64-0x66.
+pub mod subobject {
     pub const ROOT_SIGNATURE: u32 = 0;
+    pub const VS: u32 = 1;
+    pub const PS: u32 = 2;
+    pub const DS: u32 = 3;
+    pub const HS: u32 = 4;
+    pub const GS: u32 = 5;
     pub const CS: u32 = 6;
+    pub const STREAM_OUTPUT: u32 = 7;
+    pub const BLEND: u32 = 8;
+    pub const SAMPLE_MASK: u32 = 9;
+    pub const RASTERIZER: u32 = 10;
+    pub const DEPTH_STENCIL: u32 = 11;
+    pub const INPUT_LAYOUT: u32 = 12;
+    pub const IB_STRIP_CUT_VALUE: u32 = 13;
+    pub const PRIMITIVE_TOPOLOGY: u32 = 14;
+    pub const RENDER_TARGET_FORMATS: u32 = 15;
+    pub const DEPTH_STENCIL_FORMAT: u32 = 16;
+    pub const SAMPLE_DESC: u32 = 17;
     pub const NODE_MASK: u32 = 18;
     pub const CACHED_PSO: u32 = 19;
     pub const FLAGS: u32 = 20;
-    /// The console's compute shader limits, whose layout isn't known.
-    pub const COMPUTE_SHADER_LIMITS: u32 = 0x1d;
-
-    /// Graphics stages and state: VS to GS, stream output to sample desc, depth-stencil 1, view instancing, the
-    /// console's AS (0x17) and MS (0x18), its pixel-shader options, depth-stencil options, graphics shader limits and
-    /// tessellation parameters (0x19-0x1c), and depth-stencil 2 and the rasterizers (0x64-0x66).
-    pub fn graphics(t: u32) -> bool {
-        matches!(t, 1..=5 | 7..=17 | 21..=0x1c | 0x64..=0x66)
-    }
+    pub const DEPTH_STENCIL1: u32 = 21;
+    pub const VIEW_INSTANCING: u32 = 22;
+    pub const AS: u32 = 0x17;
+    pub const MS: u32 = 0x18;
+    pub const DEPTH_STENCIL2: u32 = 0x64;
+    pub const RASTERIZER1: u32 = 0x65;
+    pub const RASTERIZER2: u32 = 0x66;
 }
 
-/// Reads a pipeline-state stream as a compute pipeline. Each subobject is its type, then its value at its own
-/// alignment, the whole padded to 8 bytes. A stream with graphics subobjects is refused with `E_NOTIMPL` (graphics
-/// pipelines aren't built), as is one with the console's compute shader limits, whose layout isn't known.
+/// Reads a pipeline-state stream as a compute pipeline (`graphics::subobjects` walks it). A stream with graphics
+/// subobjects is refused with `E_NOTIMPL` (graphics pipelines aren't built).
 pub fn compute_stream(stream: &[u8]) -> Result<ComputeStream, Refused> {
-    let u32_at = |at: usize| stream.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
-    let u64_at = |at: usize| stream.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")));
+    use subobject::*;
     let mut out = ComputeStream { root_signature: 0, cs: 0, cs_bytes: 0 };
     let mut seen_cs = false;
-    let mut at = 0;
-    while at < stream.len() {
-        let Some(kind) = u32_at(at) else { return refuse(E_INVALIDARG, "the stream ends inside a subobject") };
-        let size = match kind {
-            subobject::ROOT_SIGNATURE => {
-                out.root_signature = u64_at(at + 8).ok_or_else(|| truncated(kind))?;
-                16
-            }
-            subobject::CS => {
-                out.cs = u64_at(at + 8).ok_or_else(|| truncated(kind))?;
-                out.cs_bytes = u64_at(at + 16).ok_or_else(|| truncated(kind))?;
+    for (kind, v) in super::graphics::subobjects(stream)? {
+        let u64_at = |at: usize| u64::from_le_bytes(v[at..at + 8].try_into().expect("in the subobject"));
+        match kind {
+            ROOT_SIGNATURE => out.root_signature = u64_at(0),
+            CS => {
+                (out.cs, out.cs_bytes) = (u64_at(0), u64_at(8));
                 seen_cs = true;
-                24
             }
-            subobject::NODE_MASK | subobject::FLAGS => {
-                u32_at(at + 4).ok_or_else(|| truncated(kind))?;
-                8
-            }
-            subobject::CACHED_PSO => {
-                u64_at(at + 16).ok_or_else(|| truncated(kind))?;
-                24
-            }
-            subobject::COMPUTE_SHADER_LIMITS => {
-                return refuse(E_NOTIMPL, "the stream sets the console's compute shader limits, whose layout isn't known");
-            }
-            t if subobject::graphics(t) => return refuse(E_NOTIMPL, format!("a graphics pipeline stream (subobject {t:#x})")),
-            t => return refuse(E_INVALIDARG, format!("unknown stream subobject {t:#x}")),
-        };
-        at += size;
+            NODE_MASK | FLAGS | CACHED_PSO => {}
+            t => return refuse(E_NOTIMPL, format!("a graphics pipeline stream (subobject {t:#x})")),
+        }
     }
     if !seen_cs {
         return refuse(E_INVALIDARG, "the stream has no compute shader");
     }
     Ok(out)
-}
-
-fn truncated(kind: u32) -> Refused {
-    Refused { hr: E_INVALIDARG, why: format!("the stream ends inside subobject {kind:#x}") }
 }
 
 /// `DispatchX`'s flag that makes its counts threads, not groups.
@@ -227,7 +219,7 @@ mod tests {
         sub(&mut graphics, 2, &[0x3000, 100]);
         assert_eq!(compute_stream(&graphics).unwrap_err().hr, E_NOTIMPL);
         let mut limits = s.clone();
-        sub(&mut limits, subobject::COMPUTE_SHADER_LIMITS, &[0]);
+        sub(&mut limits, 0x1d, &[0]);
         assert_eq!(compute_stream(&limits).unwrap_err().hr, E_NOTIMPL);
         let mut unknown = s;
         sub(&mut unknown, 0x40, &[0]);
