@@ -248,7 +248,7 @@ fn translate_with(
         _ => None,
     });
     let mut heap_slots: Vec<u32> = images.values().map(|b| b.k).chain(sampler_slots).collect();
-    let samples = images.values().filter(|b| b.sampler.is_some()).count() as u32;
+    let samples = images.values().filter(|b| b.sampler.is_some() && !b.gather).count() as u32;
     heap_slots.sort_unstable();
     heap_slots.dedup();
     let uav_loads =
@@ -418,7 +418,7 @@ fn flags(m: &Module, resources: &[Resource], double_ext: bool) -> (u64, u64) {
         flags |= 1 << 30;
         features |= 1 << 25;
     }
-    if m.declares(|name| name.starts_with("dx.op.sample")) {
+    if m.declares(|name| name.starts_with("dx.op.sample") || name.starts_with("dx.op.textureGather")) {
         flags |= 1 << 31;
         features |= 1 << 26;
     }

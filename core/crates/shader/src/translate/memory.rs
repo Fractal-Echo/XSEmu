@@ -257,7 +257,7 @@ impl Ctx<'_, '_> {
             let remap = self.b.extract_value(row, dword % 4);
             self.heap_view(remap, shape::STRUCTURED_BUFFER, false, 4, false)
         });
-        let samplers = self.program.blocks.iter().flat_map(|b| &b.insts).any(|i| i.op.name().starts_with("image_sample")).then(|| {
+        let samplers = self.program.blocks.iter().flat_map(|b| &b.insts).any(|i| super::images::reads_sampler(i.op)).then(|| {
             let remap = self.b.extract_value(row, 2);
             self.heap_view(remap, shape::STRUCTURED_BUFFER, false, 4, false)
         });
@@ -301,13 +301,13 @@ impl Ctx<'_, '_> {
         self.op_call("dx.op.waveReadLaneFirst.i32", 118, self.t.i32, &[self.t.i32], NU, &[entry])
     }
 
-    /// A handle to `SamplerDescriptorHeap[index]`.
-    pub(super) fn sampler_view(&mut self, index: Value) -> Value {
+    /// A handle to `SamplerDescriptorHeap[index]`, annotated as a comparison sampler when `compared`.
+    pub(super) fn sampler_view(&mut self, index: Value, compared: bool) -> Value {
         let (t, f) = (self.b.module.i1(true), self.b.module.i1(false));
         let h = self.op_call("dx.op.createHandleFromHeap", 218, self.t.handle, &[self.t.i32, self.t.i1, self.t.i1], RN, &[index, t, f]);
         let m = &mut *self.b.module;
         let props_ty = m.ty(Type::Struct(Some("dx.types.ResourceProperties".into()), vec![self.t.i32, self.t.i32]));
-        let w0 = m.constant(Const::Int(self.t.i32, shape::SAMPLER.into()));
+        let w0 = m.constant(Const::Int(self.t.i32, i64::from(shape::SAMPLER) | i64::from(compared) << 15));
         let w1 = m.constant(Const::Int(self.t.i32, 0));
         let props = Value::Const(m.constant(Const::Aggregate(props_ty, vec![w0, w1])));
         self.op_call("dx.op.annotateHandle", 216, self.t.handle, &[self.t.handle, props_ty], RN, &[h, props])
