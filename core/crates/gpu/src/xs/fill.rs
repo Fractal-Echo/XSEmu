@@ -424,6 +424,9 @@ fn transitions(
 fn readable(address: u64, len: u64) -> bool {
     const VALID: usize = 1;
     let bad = |protect: u32| protect & (PAGE_NOACCESS.0 | PAGE_GUARD.0) != 0;
+    if len == 0 {
+        return true;
+    }
     let Some(end) = address.checked_add(len) else { return false };
     let mut at = address & !(PAGE - 1);
     let mut batch = [PSAPI_WORKING_SET_EX_INFORMATION::default(); 64];
@@ -475,7 +478,8 @@ fn location(r: &ID3D12Resource, anon: D3D12_TEXTURE_COPY_LOCATION_0, kind: D3D12
 #[cfg(test)]
 mod tests {
     use windows::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree, VirtualProtect,
     };
 
     use super::*;
@@ -524,8 +528,24 @@ mod tests {
         let m = Pages::new(200, 200);
         m.touch(0..70);
         m.touch(130..200);
+        // Untouched pages of a protection of their own: a region that ends, so the walk goes on to resident pages.
+        for p in 70..130 {
+            m.protect(p, PAGE_READONLY);
+        }
         assert!(readable(m.at(0) + 0x123, 199 * PAGE), "resident pages over several batches, untouched ones between");
         assert!(readable(m.at(100), PAGE), "an untouched page alone");
+        assert!(readable(m.at(5), 0), "an empty range");
+    }
+
+    #[test]
+    fn resident_read_only_pages_are_readable() {
+        let m = Pages::new(4, 4);
+        m.touch(0..4);
+        m.protect(1, PAGE_READONLY);
+        m.protect(2, PAGE_EXECUTE_READ);
+        // SAFETY: committed pages of ours, read so they stay in the working set.
+        unsafe { (1..3).for_each(|p| _ = std::ptr::read_volatile(m.at(p) as *const u8)) };
+        assert!(readable(m.at(0), 4 * PAGE), "the working set's protection bits are the PAGE_* constants");
     }
 
     #[test]
