@@ -389,6 +389,19 @@ fn vtable<T: Class>(edition: Edition) -> *const usize {
     table.as_ptr().wrapping_add(1)
 }
 
+/// What class `T`'s table answers in the marked edition: each slot's method and whether a method
+/// of the Core's sits there; every other slot holds its named trap.
+pub fn coverage<T: Class>() -> Vec<(&'static str, bool)> {
+    let table = vtable::<T>(Edition::Marked);
+    let methods = T::IFACE.layout().methods_in(Edition::Marked);
+    let built = |i: usize| {
+        // SAFETY: the table has an entry for each of the layout's methods.
+        let f = unsafe { *table.add(i) };
+        f != trap_at(i) && f != trap_ret_at(i)
+    };
+    methods.iter().enumerate().map(|(i, m)| (*m, built(i))).collect()
+}
+
 /// The 16 bytes every `Com<T>` starts with.
 #[repr(C)]
 struct Header {
