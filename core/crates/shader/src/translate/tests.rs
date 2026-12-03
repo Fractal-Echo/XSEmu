@@ -808,6 +808,55 @@ fn samples_beside_stores_filter_the_write_view_in_valid_dxil() {
     }
 }
 
+/// Cube samples whose T# a store may reach through another descriptor (the store through the cube's T# as a 2D array,
+/// as the write view is), filtered through the write view where it does: point, bilinear and the two apart, with the
+/// S#'s cube wrap (and its address modes, which the wrap ignores) and without it (each mode), at level 0, at a level
+/// and from the quad's derivatives (plain and biased, their level from the cube-array read view at the direction), and
+/// compared (percentage-closer, under the S#'s comparison) at level 0, at a level and from the quad's derivatives, in a
+/// compute program and in a pixel program.
+#[test]
+fn cube_samples_beside_stores_filter_the_write_view_in_valid_dxil() {
+    use crate::container::native::{RootParam, RootType};
+    let param = |root, user_data, slot| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot };
+    for (filtering, filter) in [("point", 0), ("bilinear", 1 << 20 | 1 << 22), ("point-bilinear", 1 << 22)] {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        for mode in 0..8u32 {
+            let words = [mode | mode << 3 | mode << 6 | mode << 12 | (mode & 1) << 28, 0xFFF << 12, filter, (mode % 3) << 30];
+            for (k, &x) in words.iter().enumerate() {
+                a.sop1("s_mov_b32", Operand::Sgpr(48 + 4 * mode as u8 + k as u8), Operand::Literal(x));
+            }
+        }
+        a.image("image_store", 4, 0, 8, 0, 0x1, 5);
+        for mode in 0..8u8 {
+            let name = [
+                "image_sample_lz",
+                "image_sample_l",
+                "image_sample",
+                "image_sample_b",
+                "image_sample_c_lz",
+                "image_sample_c_l",
+                "image_sample_c",
+                "image_sample_lz",
+            ][usize::from(mode)];
+            a.image(name, 8 + 4 * mode, 0, 16, 48 + 4 * mode, 0xF, 3);
+        }
+        let code = a.finish();
+        let name = format!("cube-samples-beside-stores-{filtering}");
+        let t = translate(&with_images(code.clone())).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((t.samplers.len(), t.samples), (8, 8), "{name}");
+        assert!(t.uav_loads, "{name}");
+        check(&name, &t);
+        for wave in [Wave::W32, Wave::W64] {
+            let mut p = ps(code.clone(), wave, 1);
+            p.layout = vec![param(RootType::Table, 4, 1), param(RootType::ResourceHeap, 6, 2)];
+            let name = format!("cube-samples-beside-stores-{filtering}-pixel-{wave:?}");
+            let t = translate(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
+            check(&name, &t);
+        }
+    }
+}
+
 /// Compared samples at level 0, at a level and from the quad's derivatives beside a store, of each image kind D3D
 /// compares, through a T# the translation tells apart from the store's only as it runs, under every comparison and
 /// address mode, point and bilinear, in a compute program and (all from the quad's derivatives) a pixel program: where
@@ -1016,15 +1065,37 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     for name in ["image_sample_c_lz", "image_sample_c_l", "image_sample_c"] {
         assert_eq!(sample_beside(name, [3 << 12, 0xFFF << 12, 0, 0]), "translated", "{name}");
     }
+    let cube_beside = |name: &str| {
+        refusal(&|a| {
+            for (k, x) in [3 << 12, 0xFFF << 12, 0, 0].into_iter().enumerate() {
+                a.sop1("s_mov_b32", Operand::Sgpr(48 + k as u8), Operand::Literal(x));
+            }
+            a.image("image_store", 4, 0, 8, 0, 0x1, 5);
+            a.image(name, 8, 0, 16, 48, 0xF, 3);
+        })
+    };
+    for name in
+        ["image_sample_lz", "image_sample_l", "image_sample", "image_sample_b", "image_sample_c_lz", "image_sample_c_l", "image_sample_c"]
+    {
+        assert_eq!(cube_beside(name), "translated", "a cube {name} beside a store");
+    }
+    for name in ["image_sample_d", "image_sample_c_b"] {
+        assert_eq!(
+            cube_beside(name),
+            format!(
+                "{name} with a sample with derivatives the program gives, a compared one with a bias or one with texel offsets {beside}"
+            )
+        );
+    }
     assert_eq!(
         refusal(&|a| {
             for (k, x) in [0, 0xFFF << 12, 0, 0].into_iter().enumerate() {
                 a.sop1("s_mov_b32", Operand::Sgpr(48 + k as u8), Operand::Literal(x));
             }
-            a.image("image_store", 4, 0, 8, 0, 0x1, 1);
-            a.image("image_sample_lz", 8, 0, 16, 48, 0xF, 3);
+            a.image("image_store", 4, 0, 8, 0, 0x1, 5);
+            a.image("image_sample_lz", 8, 0, 8, 48, 0xF, 3);
         }),
-        format!("image_sample_lz with a cube sample {beside}")
+        "image_sample_lz with a sample from an image the program also stores to"
     );
     for words in [
         [1 << 9, 0xFFF << 12, 0, 0],

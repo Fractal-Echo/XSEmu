@@ -555,6 +555,65 @@ fn cube(name: &str, x: f32, y: f32, z: f32) -> f32 {
     }
 }
 
+/// A cube sample at the face coordinates `at` (each in [0, 1] across the face, clamped to it) of face `face`, `n`
+/// texels square, as the console's cube wrap filters it, the S#'s address modes ignored (D3D11.3's TextureCube edge
+/// and corner handling, Vulkan's cube map edge handling): point the texel under them; bilinear its four taps, one off
+/// the face in one axis the texel beside the edge on the face there ([`beside`]) and one off it in both, a corner the
+/// faces don't have, dropped with its weight shared evenly among the other three. `value` reads face, column and row.
+fn cube_wrapped(face: u32, n: u32, at: [f32; 2], linear: bool, value: impl Fn(u32, i64, i64) -> [f32; 4]) -> [f32; 4] {
+    let n_i = i64::from(n);
+    let on = |c: f32| if c.is_nan() { 0.0 } else { c.clamp(0.0, 1.0) * n as f32 };
+    let (x, y) = (on(at[0]), on(at[1]));
+    if !linear {
+        let near = |x: f32| (x.floor() as i64).clamp(0, n_i - 1);
+        return value(face, near(x), near(y));
+    }
+    let corner = |x: f32| {
+        let x = x - 0.5;
+        let i = x.floor();
+        (i as i64, x - i)
+    };
+    let ((i, fx), (j, fy)) = (corner(x), corner(y));
+    let taps: Vec<(i64, i64, f32)> =
+        [(i, 1.0 - fx), (i + 1, fx)].into_iter().flat_map(|(i, wx)| [(j, 1.0 - fy), (j + 1, fy)].map(|(j, wy)| (i, j, wx * wy))).collect();
+    let off = |i: i64| !(0..n_i).contains(&i);
+    let share = taps.iter().find(|&&(i, j, _)| off(i) && off(j)).map_or(0.0, |&(_, _, w)| w * (1.0 / 3.0f32));
+    let mut sum = [0.0f32; 4];
+    for (k, &(i, j, w)) in taps.iter().enumerate() {
+        let c = match (off(i), off(j)) {
+            (true, true) => [0.0; 4],
+            (false, false) => value(face, i, j).map(|v| (w + share) * v),
+            _ => {
+                let (face, i, j) = beside(face, i, j, n);
+                value(face, i, j).map(|v| (w + share) * v)
+            }
+        };
+        for ch in 0..4 {
+            sum[ch] = if k == 0 { c[ch] } else { sum[ch] + c[ch] };
+        }
+    }
+    sum
+}
+
+/// The face, column and row a bilinear tap at column `i` and row `j` of cube face `face`, `n` texels square, off the
+/// face in one axis only, reads: its centre's direction, from the face's coordinates as `v_cubesc` and `v_cubetc` give
+/// them, put through `v_cubeid`, `v_cubesc`, `v_cubetc` and `v_cubema` again, onto the face it points at.
+fn beside(face: u32, i: i64, j: i64, n: u32) -> (u32, i64, i64) {
+    let n = n as f32;
+    let (sc, tc) = ((2 * i + 1) as f32 / n - 1.0, (2 * j + 1) as f32 / n - 1.0);
+    let [x, y, z] = match face {
+        0 => [1.0, -tc, -sc],
+        1 => [-1.0, -tc, sc],
+        2 => [sc, 1.0, tc],
+        3 => [sc, -1.0, -tc],
+        4 => [sc, -tc, 1.0],
+        _ => [-sc, -tc, -1.0],
+    };
+    let ma = cube("v_cubema_f32", x, y, z).abs();
+    let at = |c: f32| ((c / ma + 0.5) * n).floor().clamp(0.0, n - 1.0) as i64;
+    (cube("v_cubeid_f32", x, y, z) as u32, at(cube("v_cubesc_f32", x, y, z)), at(cube("v_cubetc_f32", x, y, z)))
+}
+
 fn sign_bits(x: u32) -> u32 {
     if x == 0 || x == u32::MAX { u32::MAX } else { (x ^ ((x as i32 >> 31) as u32)).leading_zeros() }
 }
@@ -1287,8 +1346,8 @@ impl State {
                 let linear = filters[usize::from(lod > 0.0)] == 1;
                 // A cube's face and layer: the third coordinate's nearest integer, eight to a layer, past face 5 face
                 // 5; its slice, six to a layer, clamped to the last whole cube's last slice, so a layer past the last
-                // cube reads that cube's face 5; s and t run from 1 to 2 across the face, and a tap off the face isn't
-                // in the reference unless it weighs nothing.
+                // cube reads that cube's face 5; s and t run from 1 to 2 across the face. With DISABLE_CUBE_WRAP each
+                // face is addressed alone as a 2D array's slice, by the S#'s modes.
                 let (at, layer_at) = if cube {
                     let id = f(2).round_ties_even().max(0.0) as u32;
                     let z = ((id >> 3) * 6 + (id & 7).min(5)).min((depth / 6 * 6).max(1) - 1);
@@ -1297,13 +1356,27 @@ impl State {
                     ([f(0), f(1)], layer.map(|k| (f(k).round_ties_even().max(0.0) as u32).min(depth - 1)))
                 };
                 let coordinate = |d: usize| if d < 2 { at[d] } else { f(d) };
+                let as_float = |t: Option<[u32; 4]>| -> [f32; 4] {
+                    let t = match t {
+                        Some(t) => t.map(f32::from_bits),
+                        None if form.compare => mapped(border.map(f32::to_bits)).map(f32::from_bits),
+                        None => border,
+                    };
+                    if form.compare { [if passes(t[0]) { 1.0 } else { 0.0 }; 4] } else { t }
+                };
+                if cube && s[0] >> 28 & 1 == 0 {
+                    let z = layer_at.unwrap_or(0);
+                    let value = |face: u32, i: i64, j: i64| as_float(Some(mapped(texel(memory, i as u32, j as u32, z - z % 6 + face))));
+                    let channels = cube_wrapped(z % 6, width, at, linear, value);
+                    self.image_result(l, m, channels.map(f32::to_bits), true);
+                    continue;
+                }
                 let mut taps: Vec<(Vec<Option<u32>>, f32)> = vec![(Vec::new(), 1.0)];
                 for d in 0..spatial {
                     let n = size[d];
                     let place = |i: i64| -> Option<u32> {
                         let n = i64::from(n);
                         match clamp[d] {
-                            _ if cube => (0..n).contains(&i).then_some(i as u32),
                             0 => Some(i.rem_euclid(n) as u32),
                             1 => {
                                 let m = i.rem_euclid(2 * n);
@@ -1323,9 +1396,6 @@ impl State {
                     } else {
                         vec![(place((coordinate(d) * n as f32).floor() as i64), 1.0)]
                     };
-                    if cube && along.iter().any(|&(i, w)| i.is_none() && w != 0.0) {
-                        return err("a cube sample across faces");
-                    }
                     taps = taps.iter().flat_map(|(at, w)| along.iter().map(move |&(i, v)| ([&at[..], &[i]].concat(), w * v))).collect();
                 }
                 let fetch = |at: &[Option<u32>]| -> Option<[u32; 4]> {
@@ -1336,14 +1406,6 @@ impl State {
                         None => c(2)?,
                     };
                     Some(mapped(texel(memory, x, y, z)))
-                };
-                let as_float = |t: Option<[u32; 4]>| -> [f32; 4] {
-                    let t = match t {
-                        Some(t) => t.map(f32::from_bits),
-                        None if form.compare => mapped(border.map(f32::to_bits)).map(f32::from_bits),
-                        None => border,
-                    };
-                    if form.compare { [if passes(t[0]) { 1.0 } else { 0.0 }; 4] } else { t }
                 };
                 let channels: [u32; 4] = if integer {
                     fetch(&taps[0].0).unwrap_or(border.map(f32::to_bits))

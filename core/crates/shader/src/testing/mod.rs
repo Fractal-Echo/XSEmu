@@ -3104,7 +3104,15 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// `v_cubetc` give each thread's [`cube_sample_directions`] entry, at texel centres: point and bilinear at level 0, at a
 /// level, from the quad's and from given derivatives (a compute program's quads), and compared (less, and less or
 /// equal) at level 0, at a level and from the quad's derivatives, eight lanes to a layer, so most layers are past the
-/// last cube and read its last slice, face 5. Then gathers with 6-bit texel offsets over the whole range (wrapping), at
+/// last cube and read its last slice, face 5. Then samples of two cubes the program stores to (an R32 float one, by one
+/// lane in each 32 at [`CUBE_STORES`] through its T# as a 2D array, and an RGBA8 unorm one out of it), through T#s read
+/// at SGPR offsets, at [`cube_beside_store_coordinates`], off texel centres, at the faces' edges and corners and beside
+/// them: filtered in the shader through the write views across the faces (bilinear, ignoring the S#'s border modes,
+/// point, and point when magnifying and bilinear when minifying by `image_sample_l` at 0 and 2.5, and bilinear from the
+/// quad's derivatives, plain and biased: a compute program's quads, the cube one level; and compared with 1.0, less, at
+/// level 0, at a level and from the quad's derivatives, and less or equal point), and each face alone
+/// where the S# disables the cube wrap (with clamp, with wrap and mirror, with an opaque white border); and of a third
+/// cube only read, through the read view, point at texel centres. Then gathers with 6-bit texel offsets over the whole range (wrapping), at
 /// level 0 and at a level the program sets to the constant 0, plain and compared, and compared samples of a 2D array.
 /// Last, in two groups, T#s loaded on paths each group takes differently ([`descriptor_paths`]), a load's and a store's,
 /// and one split across two loads; then T#s spilled to VGPR lanes and read back, one loaded once and one on each path.
@@ -3574,6 +3582,74 @@ fn image_cases() -> Vec<Case> {
         case.memory.push((IMAGE_TABLE + u64::from(CUBE_TABLE_OFFSET), directions));
         out.push(case);
 
+        let images = vec![image(0, 22, 3, [4, 4, 12], true), image(1, 56, 3, [4, 4, 12], true), image(2, 56, 3, [4, 4, 6], false)];
+        let mut a = Asm::new();
+        prologue(&mut a, 3);
+        for (k, offset) in [0, 32, 64].into_iter().enumerate() {
+            a.sop1("s_mov_b32", Sgpr(4 + k as u8), Literal(offset));
+            a.smem("s_load_dwordx8", 32 + 8 * k as u8, 2, 0, Some(Sgpr(4 + k as u8)));
+        }
+        let samplers = [
+            [6 | 6 << 3 | 6 << 6, 0xFFF << 12, 1 << 20 | 1 << 22, 2 << 30],
+            [0, 0xFFF << 12, 0, 0],
+            [2 | 2 << 3 | 2 << 6 | 1 << 28, 0xFFF << 12, 1 << 20 | 1 << 22, 0],
+            [1 << 3 | 2 << 6 | 1 << 28, 0xFFF << 12, 1 << 20 | 1 << 22, 0],
+            [6 | 6 << 3 | 1 << 28, 0xFFF << 12, 1 << 20 | 1 << 22, 2 << 30],
+            [2 | 2 << 3 | 2 << 6, 0xFFF << 12, 1 << 22, 0],
+            [6 | 6 << 3 | 1 << 12, 0xFFF << 12, 1 << 20 | 1 << 22, 2 << 30],
+            [3 << 12, 0xFFF << 12, 0, 0],
+        ];
+        for (k, x) in samplers.into_iter().flatten().enumerate() {
+            a.sop1("s_mov_b32", Sgpr(64 + k as u8), Literal(x));
+        }
+        a.v("v_lshlrev_b32", 59, &[Int(5), v(0)]);
+        a.v("v_add_nc_u32", 59, &[Literal(CUBE_TABLE_OFFSET), v(59)]);
+        a.global("global_load_dwordx4", 60, 0, 59, Some(Sgpr(2)), 0);
+        a.global("global_load_dwordx4", 64, 0, 59, Some(Sgpr(2)), 16);
+        a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
+        let exec = if wave == Wave::W32 { "s_mov_b32" } else { "s_mov_b64" };
+        a.sop1(exec, Sgpr(96), ExecLo);
+        a.sop1("s_mov_b32", ExecLo, Int(1));
+        if wave == Wave::W64 {
+            a.sop1("s_mov_b32", ExecHi, Int(1));
+        }
+        for (k, (x, y, slice)) in CUBE_STORES.into_iter().enumerate() {
+            a.v("v_mov_b32", 76, &[Int(x)]);
+            a.v("v_mov_b32", 77, &[Int(y)]);
+            a.v("v_mov_b32", 78, &[Int(slice)]);
+            a.v("v_mov_b32", 79, &[Literal((k as f32 * 0.75 - 2.0).to_bits())]);
+            a.image("image_store", 79, 76, 8, 0, 0x1, 5);
+        }
+        a.v("v_mov_b32", 76, &[Literal(100)]);
+        for r in 80..84 {
+            a.v("v_mov_b32", r, &[Int(0)]);
+        }
+        a.image("image_store", 80, 76, 16, 0, 0xF, 5);
+        a.sop1(exec, ExecLo, Sgpr(96));
+        a.image("image_sample_lz", 4, 60, 32, 64, 0x1, 3);
+        a.image("image_sample_lz", 5, 60, 32, 68, 0x1, 3);
+        a.image("image_sample_l", 6, 60, 40, 84, 0xF, 3);
+        a.image("image_sample_lz", 10, 60, 40, 72, 0xF, 3);
+        a.image("image_sample_lz", 14, 60, 40, 76, 0xF, 3);
+        a.image("image_sample_lz", 18, 60, 40, 80, 0xF, 3);
+        a.image("image_sample_lz", 22, 60, 40, 64, 0xF, 3);
+        a.image("image_sample_lz", 26, 64, 48, 68, 0xF, 3);
+        a.image("image_sample_l", 30, 60, 32, 64, 0x1, 3);
+        a.v("v_mov_b32", 59, &[Float(crate::isa::InlineFloat::Half)]);
+        a.image("image_sample", 31, 60, 32, 64, 0x1, 3);
+        a.image("image_sample_b", 32, 59, 32, 64, 0x1, 3);
+        a.v("v_mov_b32", 59, &[Float(crate::isa::InlineFloat::One)]);
+        a.image("image_sample_c_lz", 33, 59, 32, 88, 0x1, 3);
+        a.image("image_sample_c_l", 34, 59, 32, 88, 0x1, 3);
+        a.image("image_sample_c", 35, 59, 32, 88, 0x1, 3);
+        a.image("image_sample_c_lz", 36, 59, 32, 92, 0x1, 3);
+        let dump: Vec<Operand> = (4..37).map(v).collect();
+        let floats = vec![true; dump.len()];
+        let mut case = image_case(format!("image-written-cubes-{wave:?}"), wave, a.finish(), images, dump, floats);
+        let coordinates: Vec<u8> = cube_beside_store_coordinates().into_iter().flatten().flat_map(f32::to_le_bytes).collect();
+        case.memory.push((IMAGE_TABLE + u64::from(CUBE_TABLE_OFFSET), coordinates));
+        out.push(case);
+
         let images = vec![image(0, 56, 1, [4, 4, 1], false), image(1, 22, 5, [4, 4, 2], false)];
         let mut a = Asm::new();
         prologue(&mut a, 2);
@@ -3786,6 +3862,29 @@ pub fn cube_sample_directions() -> Vec<[f32; 3]> {
         })
         .collect()
 }
+
+/// The texels (column, row and slice) of the first cube the cube-beside-stores case stores to, each a corner or edge
+/// texel of a face of either cube, beside the edges and corners its samples cross.
+pub const CUBE_STORES: [(i8, i8, i8); 8] = [(0, 0, 0), (3, 0, 0), (3, 3, 1), (0, 3, 2), (3, 0, 4), (0, 1, 5), (3, 3, 7), (0, 0, 10)];
+
+/// Where thread `t` of the cube-beside-stores case samples: the face coordinates `s` and `t` (each `1 + u` with `u`
+/// the `t & 7`th and `(t >> 3) & 7`th of [`CUBE_ACROSS`]), the face `t % 6` of cube `(t / 6) & 1` (eight faces to a
+/// cube) and the level, 0 or 2.5; then the same at the centre of the texel under them and 0.
+pub fn cube_beside_store_coordinates() -> Vec<[f32; 8]> {
+    (0..64u32)
+        .map(|t| {
+            let (u, v) = (CUBE_ACROSS[(t & 7) as usize], CUBE_ACROSS[(t >> 3 & 7) as usize]);
+            let id = (t % 6 + 8 * ((t / 6) & 1)) as f32;
+            let level = if t & 1 == 0 { 0.0 } else { 2.5 };
+            let centre = |u: f32| 1.0 + ((u * 4.0).floor().min(3.0) + 0.5) / 4.0;
+            [1.0 + u, 1.0 + v, id, level, centre(u), centre(v), id, 0.0]
+        })
+        .collect()
+}
+
+/// The places across a cube face 4 texels wide the cube-beside-stores case samples at: its edges, beside them (where a
+/// bilinear footprint reaches the face beside) and inside, none at a texel's centre.
+pub const CUBE_ACROSS: [f32; 8] = [0.0, 1.0 / 64.0, 7.0 / 64.0, 21.0 / 64.0, 37.0 / 64.0, 50.0 / 64.0, 63.0 / 64.0, 1.0];
 
 /// T#s loaded on two paths, picked by the group (`s1`): group 0's `s[8:15]` is the table's image 0 and `s[16:23]` its
 /// image 2, every other group's images 1 and 3, so the translation follows which load reached each as the program runs.

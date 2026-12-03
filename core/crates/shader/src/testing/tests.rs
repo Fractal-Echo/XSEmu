@@ -807,3 +807,31 @@ fn the_reference_gathers_offset_texels_by_six_bit_offsets() {
         }
     }
 }
+
+#[test]
+fn the_reference_wraps_a_cube_footprint_onto_the_faces_beside_its_edges_and_corners() {
+    let r32 = |slice: u32, x: u32, y: u32| {
+        let stored = CUBE_STORES.iter().position(|&(sx, sy, sz)| (sx as u32, sy as u32, sz as u32) == (x, y, slice));
+        match stored {
+            Some(k) => k as f32 * 0.75 - 2.0,
+            None => f32::from_le_bytes(std::array::from_fn(|c| texel_byte(0, slice * 1024 + y * 256 + x * 4 + c as u32))),
+        }
+    };
+    let (fx, fy) = (0.4375f32, 0.8125f32);
+    let edge =
+        [(1.0 - fx) * (1.0 - fy) * r32(6, 3, 0), (1.0 - fx) * fy * r32(6, 3, 1), fx * (1.0 - fy) * r32(11, 0, 0), fx * fy * r32(11, 0, 1)];
+    let w = 0.25f32 + 0.25 * (1.0 / 3.0f32);
+    let corner = [w * r32(7, 3, 0), 0.0, w * r32(8, 0, 3), w * r32(10, 0, 0)];
+    for case in suite().into_iter().filter(|c| c.name.starts_with("image-written-cubes-")) {
+        let edge_got = dump_of(&case, 0, 30)[0];
+        assert_eq!(edge_got, (edge[0] + edge[1] + edge[2] + edge[3]).to_bits(), "{}: +x's last column beside -z's first", case.name);
+        let got = dump_of(&case, 0, 56);
+        assert_eq!(got[0], (corner[0] + corner[1] + corner[2] + corner[3]).to_bits(), "{}: +y's corner by -x and +z", case.name);
+        assert_eq!(got[1], r32(8, 0, 3).to_bits(), "{}: point clamped to the face", case.name);
+        assert_eq!(got[27..29], [got[0], got[0]], "{}: from the quad's derivatives, on the one level", case.name);
+        let pass = |t: f32| if 1.0 < t { 1.0f32 } else { 0.0 };
+        let compared = [w * pass(r32(7, 3, 0)), 0.0, w * pass(r32(8, 0, 3)), w * pass(r32(10, 0, 0))];
+        let compared = (compared[0] + compared[1] + compared[2] + compared[3]).to_bits();
+        assert_eq!(got[29..32], [compared; 3], "{}: compared percentage-closer across the corner", case.name);
+    }
+}
