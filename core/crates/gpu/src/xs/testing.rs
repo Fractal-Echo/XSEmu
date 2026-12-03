@@ -4437,6 +4437,117 @@ mod page_pools {
     }
 }
 
+/// What a title's first frames reach: the pool's copy queue, `ResetX`, shading rates, scratch space,
+/// allocator callbacks and `Map` of a placed texture.
+mod first_frames {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    use super::resources::{DMA, gpu_address};
+    use super::*;
+    use crate::xs::abi::IID_RESOURCE;
+
+    #[test]
+    fn a_copy_queue_takes_dma_lists_and_reports_its_type() {
+        let Some(d) = title_device() else { return };
+        let create: unsafe extern "system" fn(*mut c_void, *const [u32; 4], *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateCommandQueue");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateCommandQueue's shape: type 3 (copy), priority 0, flags 0, node mask 1.
+        let q = take(unsafe { create(d.as_raw(), &[3, 0, 0, 1], &IID_COMMAND_QUEUE, &mut out) }, out);
+        let desc: unsafe extern "system" fn(*mut c_void, *mut [u32; 4]) = call(q.as_raw(), "GetDesc");
+        let mut got = [0u32; 4];
+        // SAFETY: GetDesc's shape.
+        unsafe { desc(q.as_raw(), &mut got) };
+        assert_eq!(got[0], 3);
+        let a = allocator(&d, DMA);
+        let l = list(&d, DMA, &a);
+        assert_eq!(close(&l), S_OK);
+        execute(&q, &[&l]);
+        let f = fence(&d);
+        signal(&q, &f, 1);
+        wait_cpu(&f, 1);
+    }
+
+    #[test]
+    fn reset_x_reopens_a_list() {
+        let Some(d) = title_device() else { return };
+        let a = allocator(&d, 0);
+        let l = list(&d, 0, &a);
+        assert_eq!(close(&l), S_OK);
+        let reset_x: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, u32) -> Hresult = call(l.as_raw(), "ResetX");
+        // SAFETY: ResetX's shape, with the console's don't-sync flags.
+        assert_eq!(unsafe { reset_x(l.as_raw(), a.as_raw(), std::ptr::null_mut(), 0x6) }, S_OK);
+        assert_eq!(close(&l), S_OK, "open again after ResetX");
+    }
+
+    #[test]
+    fn shading_rates_scratch_space_and_allocator_callbacks_are_taken() {
+        let Some(d) = title_device() else { return };
+        let a = allocator(&d, 0);
+        let callback: unsafe extern "system" fn(*mut c_void, *const c_void, u64) = call(a.as_raw(), "SetAllocatorCallbackX");
+        // SAFETY: SetAllocatorCallbackX's shape; the callback is never called.
+        unsafe { callback(a.as_raw(), std::ptr::null(), 7) };
+        let l = list(&d, 0, &a);
+        let rate: unsafe extern "system" fn(*mut c_void, u32, *const u32) = call(l.as_raw(), "RSSetShadingRate");
+        let rate_x: unsafe extern "system" fn(*mut c_void, *const c_void) = call(l.as_raw(), "RSSetShadingRateX");
+        let scratch: unsafe extern "system" fn(*mut c_void, u32, u64, u64, u32) = call(l.as_raw(), "SetShaderScratchSpaceX");
+        // SAFETY (all below): the methods' shapes.
+        unsafe {
+            rate(l.as_raw(), 0x5, [0u32, 1].as_ptr());
+            rate(l.as_raw(), 0x0, std::ptr::null());
+            rate(l.as_raw(), 0x3, std::ptr::null());
+            rate_x(l.as_raw(), std::ptr::null());
+            scratch(l.as_raw(), 0, 0x1_0000, 0x1_0000, 4);
+        }
+        assert_eq!(close(&l), S_OK);
+        let q = queue(&d, 0);
+        execute(&q, &[&l]);
+        let f = fence(&d);
+        signal(&q, &f, 1);
+        wait_cpu(&f, 1);
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
+    #[test]
+    fn a_texture_placed_on_title_memory_maps_that_memory() {
+        let Some(d) = title_device() else { return };
+        let mut region = xsemu_memory::Region::reserve(None, 0x10000, xsemu_telemetry::Owner::TitleGraphics).unwrap();
+        region.commit(0, 0x10000, xsemu_memory::Protect::ReadWrite).unwrap();
+        let texture = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreatePlacedResourceX's shape, on memory we own.
+        let placed = take(unsafe { f(d.as_raw(), region.base(), &texture, 0, std::ptr::null(), &IID_RESOURCE, &mut out) }, out);
+        assert_eq!(gpu_address(&placed), region.base());
+        let map: unsafe extern "system" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> Hresult = call(placed.as_raw(), "Map");
+        let mut at = std::ptr::null_mut();
+        // SAFETY (both): Map's shape.
+        unsafe {
+            assert_eq!(map(placed.as_raw(), 0, std::ptr::null(), &mut at), S_OK);
+            assert_eq!(map(placed.as_raw(), 1, std::ptr::null(), &mut at), E_INVALIDARG);
+        }
+        assert_eq!(at as u64, region.base());
+    }
+}
+
 mod coverage {
     use super::super::com::{Class, coverage};
     use super::super::{allocator, descriptors, device, dxgi, fence, list, pageables, pipeline, queue, resource, signature};

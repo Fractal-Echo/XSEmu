@@ -8,11 +8,14 @@
 
 use std::ffi::c_void;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_PREDICATION_OP, D3D12_PREDICATION_OP_EQUAL_ZERO, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource,
+    D3D12_FEATURE_D3D12_OPTIONS6, D3D12_FEATURE_DATA_D3D12_OPTIONS6, D3D12_PREDICATION_OP, D3D12_PREDICATION_OP_EQUAL_ZERO,
+    D3D12_SHADING_RATE, D3D12_SHADING_RATE_COMBINER, D3D12_VARIABLE_SHADING_RATE_TIER_1, ID3D12Device, ID3D12Fence,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList5, ID3D12QueryHeap, ID3D12Resource,
 };
+use windows::core::Interface;
 
 use super::abi::{Edition, Iface};
 use super::allocator::{Allocator, Kind, Segment};
@@ -54,7 +57,12 @@ struct Recording {
     transitions: Vec<Transition>,
     /// The predicate set (`SetPredication`), carried to each segment after the first.
     predication: Option<(ID3D12Resource, u64, D3D12_PREDICATION_OP)>,
+    /// The shading rate set (`RSSetShadingRate`), carried the same way.
+    shading: Option<ShadingRate>,
 }
+
+/// A base shading rate and its two combiners.
+pub type ShadingRate = (D3D12_SHADING_RATE, [D3D12_SHADING_RATE_COMBINER; 2]);
 
 pub struct Recorder {
     pub kind: Kind,
@@ -121,6 +129,9 @@ impl Recorder {
             // SAFETY: a recording host list and a live buffer.
             unsafe { next.list().SetPredication(buffer, *offset, *op) };
         }
+        if let Some(rate) = &r.shading {
+            set_shading_rate(next.list(), rate);
+        }
         r.current = Some(next);
         r.draw.applied = false;
         Ok(Some(segment))
@@ -182,6 +193,16 @@ impl Recorder {
         let r = self.lock();
         r.current.as_ref()?;
         Some(r.allocator.as_ref()?.inner.stamp())
+    }
+
+    /// `RSSetShadingRate` on a list that's recording, where the host shades at variable rates: on
+    /// the segment being recorded and every one after it.
+    pub fn set_shading_rate(&self, rate: ShadingRate) {
+        let mut r = self.lock();
+        let Some(segment) = r.current.as_ref() else { return };
+        if set_shading_rate(segment.list(), &rate) {
+            r.shading = Some(rate);
+        }
     }
 
     /// `SetPredication` on a list that's recording: on the segment being recorded and every one
@@ -583,6 +604,7 @@ impl Class for GraphicsList {
 
     fn methods() -> Vec<(&'static str, usize)> {
         let mut m = shared::<GraphicsList>();
+        m.push(("ResetX", reset_x as *const () as usize));
         m.extend(super::commands::graphics());
         m.extend(super::arguments::graphics());
         m.extend(super::pipeline::graphics());
@@ -617,11 +639,39 @@ unsafe extern "system" fn get_type<T: List>(p: *mut Com<T>) -> u32 {
     rec(p).kind.console()
 }
 
+/// Sets `rate` on `l` when the host shades at variable rates (asked once per process); whether it did.
+fn set_shading_rate(l: &ID3D12GraphicsCommandList, rate: &ShadingRate) -> bool {
+    static TIER: OnceLock<bool> = OnceLock::new();
+    let supported = *TIER.get_or_init(|| {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a valid list and out pointer.
+        if unsafe { l.GetDevice(&mut device) }.is_err() {
+            return false;
+        }
+        // SAFETY: a valid device and the feature's own structure.
+        device.is_some_and(|d| {
+            unsafe { d.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, (&raw mut o).cast(), size_of_val(&o) as u32) }.is_ok()
+        }) && o.VariableShadingRateTier.0 >= D3D12_VARIABLE_SHADING_RATE_TIER_1.0
+    });
+    let Some(l5) = supported.then(|| l.cast::<ID3D12GraphicsCommandList5>().ok()).flatten() else { return false };
+    // SAFETY: a recording host list and two combiners alive for the call.
+    unsafe { l5.RSSetShadingRate(rate.0, Some(rate.1.as_ptr())) };
+    true
+}
+
 unsafe extern "system" fn close<T: List>(p: *mut Com<T>) -> Hresult {
     #[allow(clippy::redundant_closure_call)]
     let hr: Hresult = (move || -> Hresult { rec(p).close() })();
     // SAFETY: the title's inputs, read only to describe a failure.
     super::failures::failed(hr, "command list::Close", || format!("p = {:?}", p))
+}
+
+/// `ResetX(allocator, initial pipeline, flags)`: `Reset`; the flags only spare syncs the console
+/// would make on clears and copies.
+unsafe extern "system" fn reset_x(p: *mut Com<GraphicsList>, allocator: *mut c_void, pipeline: *mut c_void, _flags: u32) -> Hresult {
+    // SAFETY: Reset's arguments, passed on.
+    unsafe { reset(p, allocator, pipeline) }
 }
 
 /// `Reset(allocator, initial pipeline)`; the pipeline, when there is one, must be the Core's.

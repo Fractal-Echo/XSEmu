@@ -815,12 +815,15 @@ impl Class for Resource {
     }
 }
 
-/// `Map`: CPU-visible memory is the title's own, so the pointer is the resource's address.
+/// `Map`: CPU-visible memory is the title's own, so the pointer is the resource's address; a
+/// texture placed on title memory maps that memory, its bytes in the console's layout, as on the
+/// console. A committed GPU-only resource has no memory behind its address.
 unsafe extern "system" fn map(p: This, subresource: u32, _read: *const c_void, out: *mut *mut c_void) -> Hresult {
     #[allow(clippy::redundant_closure_call)]
     let hr: Hresult = (move || -> Hresult {
         let r = this(p);
-        if !r.cpu_visible || subresource != 0 {
+        let title_memory = r.cpu_visible || matches!(r.backing, Backing::TitleRange);
+        if !title_memory || subresource != 0 {
             return E_INVALIDARG;
         }
         if !out.is_null() {
@@ -831,7 +834,11 @@ unsafe extern "system" fn map(p: This, subresource: u32, _read: *const c_void, o
     })();
     // SAFETY: the title's inputs, read only to describe a failure.
     super::failures::failed(hr, "ID3D12Resource::Map", || {
-        format!("p = {:?}, subresource = {:?}, read = {:?}, out = {:?}", p, subresource, _read, out)
+        let r = this(p);
+        format!(
+            "p = {:?}, subresource = {:?}, read = {:?}, out = {:?}; at {:#x}, heap type {}, {:?}, {}x{}",
+            p, subresource, _read, out, r.address, r.heap.Type.0, r.desc.Dimension, r.desc.Width, r.desc.Height
+        )
     })
 }
 
