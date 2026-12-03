@@ -1,6 +1,7 @@
 //! LDS: the DS instructions that read and write a workgroup's local data share, as one groupshared array of dwords
-//! sized from the program's LDS allocation, plus one dword past it that takes the writes of lanes off in EXEC and of
-//! addresses past the allocation, whose reads give 0, as the console's bounds check does.
+//! sized from the program's LDS allocation (at most the host's 32 KiB). Lanes off in EXEC and addresses past the
+//! allocation read 0 and write nothing, as the console's bounds check does: their reads take dword 0 and drop it, their
+//! writes and atomics are branched around.
 //!
 //! Addresses are bytes: a dword access ignores the address's low two bits and a 16-bit one its low bit, as the console
 //! does outside unaligned mode. A byte or 16-bit write is an atomic AND and OR into its dword, so lanes writing the
@@ -219,25 +220,27 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, d: &Ds) -> Result<()> {
             }
             let a = at(cx, offset);
             let (word, shift) = part(cx, a, bits);
-            let (ptr, _) = slot(cx, word);
+            let (ptr, ok) = slot(cx, word);
             let ones = cx.i32((1i64 << bits) - 1);
             let mask = cx.b.bin(BinOp::Shl, ones, shift);
             let all = cx.i32(-1);
             let clear = cx.b.bin(BinOp::Xor, mask, all);
             let v = cx.b.bin(BinOp::And, v, ones);
             let v = cx.b.bin(BinOp::Shl, v, shift);
-            cx.b.atomic_rmw(RmwOp::And, ptr, clear);
-            cx.b.atomic_rmw(RmwOp::Or, ptr, v);
+            cx.guarded(ok, |cx| {
+                cx.b.atomic_rmw(RmwOp::And, ptr, clear);
+                cx.b.atomic_rmw(RmwOp::Or, ptr, v);
+                None
+            });
         }
         Access::Exchange2 { stride } => {
             let (v0, v1) = (data(cx, d.data0, 1)[0], data(cx, d.data1, 1)[0]);
             let (a0, a1) = (at(cx, u32::from(d.offset0) * stride), at(cx, u32::from(d.offset1) * stride));
             let (p0, ok0) = slot(cx, a0);
             let (p1, ok1) = slot(cx, a1);
-            let r0 = cx.b.atomic_rmw(RmwOp::Xchg, p0, v0);
-            let r1 = cx.b.atomic_rmw(RmwOp::Xchg, p1, v1);
-            let zero = cx.i32(0);
-            let (r0, r1) = (cx.b.select(ok0, r0, zero), cx.b.select(ok1, r1, zero));
+            let r0 = cx.guarded(ok0, |cx| Some(cx.b.atomic_rmw(RmwOp::Xchg, p0, v0)));
+            let r1 = cx.guarded(ok1, |cx| Some(cx.b.atomic_rmw(RmwOp::Xchg, p1, v1)));
+            let (r0, r1) = (r0.expect("an exchange gives the value before it"), r1.expect("an exchange gives the value before it"));
             write_back(cx, d.vdst, vec![r0, r1]);
         }
         Access::Atomic(atomic) => {
@@ -246,37 +249,37 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, d: &Ds) -> Result<()> {
             let d1 = if two { data(cx, d.data1, 1)[0] } else { d0 };
             let a = at(cx, offset);
             let (ptr, ok) = slot(cx, a);
-            let old = match atomic {
-                Atomic::Rmw(RmwOp::Sub) => {
-                    let zero = cx.i32(0);
-                    let minus = cx.b.bin(BinOp::Sub, zero, d0);
-                    cx.b.atomic_rmw(RmwOp::Add, ptr, minus)
-                }
-                Atomic::Rmw(rmw) => cx.b.atomic_rmw(rmw, ptr, d0),
-                Atomic::CmpSt => {
-                    let pair = cx.b.cmpxchg(ptr, d0, d1);
-                    cx.b.extract_value(pair, 0)
-                }
-                Atomic::Loop(update) => exchange_loop(cx, ptr, |cx, old| new_value(cx, update, old, d0, d1)),
-            };
+            let old = cx.guarded(ok, |cx| {
+                Some(match atomic {
+                    Atomic::Rmw(RmwOp::Sub) => {
+                        let zero = cx.i32(0);
+                        let minus = cx.b.bin(BinOp::Sub, zero, d0);
+                        cx.b.atomic_rmw(RmwOp::Add, ptr, minus)
+                    }
+                    Atomic::Rmw(rmw) => cx.b.atomic_rmw(rmw, ptr, d0),
+                    Atomic::CmpSt => {
+                        let pair = cx.b.cmpxchg(ptr, d0, d1);
+                        cx.b.extract_value(pair, 0)
+                    }
+                    Atomic::Loop(update) => exchange_loop(cx, ptr, |cx, old| new_value(cx, update, old, d0, d1)),
+                })
+            });
             if rtn {
-                let zero = cx.i32(0);
-                let old = cx.b.select(ok, old, zero);
-                cx.vdst(d.vdst, old);
+                cx.vdst(d.vdst, old.expect("an atomic gives the value before it"));
             }
         }
     }
     Ok(())
 }
 
-/// The groupshared array, declared at its first use: the allocation's dwords and the dword past them.
+/// The groupshared array, declared at its first use: the allocation's dwords, at least one.
 fn array(cx: &mut Ctx<'_, '_>) -> Value {
     if let Some(a) = cx.lds {
         return a;
     }
-    let dwords = cx.lds_bytes.div_ceil(4);
+    let dwords = cx.lds_bytes.div_ceil(4).max(1);
     let m = &mut *cx.b.module;
-    let ty = m.ty(Type::Array(u64::from(dwords) + 1, cx.t.i32));
+    let ty = m.ty(Type::Array(u64::from(dwords), cx.t.i32));
     let init = m.constant(Const::Undef(ty));
     let g = m.global(Global { name: "lds".into(), ty, addrspace: 3, constant: false, init: Some(init), align: 4, internal: true });
     let a = Value::Global(g);
@@ -285,7 +288,7 @@ fn array(cx: &mut Ctx<'_, '_>) -> Value {
 }
 
 /// The dword holding byte address `a` (its low two bits ignored) for this lane, and whether the address is inside the
-/// allocation and the lane on; otherwise the pointer is the dword past the allocation.
+/// allocation and the lane on; otherwise the pointer is dword 0, which the caller mustn't write.
 fn slot(cx: &mut Ctx<'_, '_>, a: Value) -> (Value, Value) {
     let lds = array(cx);
     let dwords = cx.lds_bytes.div_ceil(4);
@@ -295,9 +298,8 @@ fn slot(cx: &mut Ctx<'_, '_>, a: Value) -> (Value, Value) {
     let ok = cx.b.bin(BinOp::And, inside, active);
     let two = cx.i32(2);
     let index = cx.b.bin(BinOp::LShr, a, two);
-    let past = cx.i32(dwords.into());
-    let index = cx.b.select(ok, index, past);
     let zero = cx.i32(0);
+    let index = cx.b.select(ok, index, zero);
     (cx.b.gep(lds, vec![zero, index]), ok)
 }
 
@@ -319,8 +321,11 @@ fn write(cx: &mut Ctx<'_, '_>, a: Value, values: &[Value]) {
     for (i, &v) in values.iter().enumerate() {
         let k = cx.i32(4 * i as i64);
         let a = cx.b.bin(BinOp::Add, a, k);
-        let (ptr, _) = slot(cx, a);
-        cx.b.store(ptr, v, 4);
+        let (ptr, ok) = slot(cx, a);
+        cx.guarded(ok, |cx| {
+            cx.b.store(ptr, v, 4);
+            None
+        });
     }
 }
 

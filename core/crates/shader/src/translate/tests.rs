@@ -597,3 +597,22 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     assert_eq!(refusal(&|a| a.image("image_store", 4, 0, 8, 0, 0x7, 1)), "image_store with a store of fewer than four channels");
     assert_eq!(refusal(&|a| a.image("image_sample", 4, 0, 8, 0, 0xF, 1)), "image_sample isn't translated yet");
 }
+
+#[test]
+fn lds_up_to_the_hosts_32_kib_translates_and_past_it_is_refused() {
+    let ds = crate::isa::Ds { offset0: 0, offset1: 0, gds: false, addr: 0, data0: 0, data1: 0, vdst: 1 };
+    let code = assemble(vec![
+        Item::I(inst(Op::DsWriteB32, Fields::Ds(ds))),
+        Item::I(inst(Op::DsAddRtnU32, Fields::Ds(ds))),
+        Item::I(sopp(Op::SEndpgm, 0)),
+    ]);
+    let program = |lds_bytes| NativeProgram { lds_bytes, ..cs(code.clone(), 0) };
+    for bytes in [0, 4, 4093, lds::HOST_BYTES] {
+        let t = translate(&program(bytes)).unwrap_or_else(|e| panic!("{bytes} bytes: {e}"));
+        check(&format!("lds-{bytes}"), &t);
+    }
+    assert_eq!(
+        translate(&program(lds::HOST_BYTES + 4)).unwrap_err().to_string(),
+        "ds_write_b32 with more LDS than a host workgroup's 32 KiB; ds_add_rtn_u32 with more LDS than a host workgroup's 32 KiB"
+    );
+}
