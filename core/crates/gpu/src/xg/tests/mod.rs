@@ -1,7 +1,6 @@
 // Ported from TuxBox (https://github.com/brcly/TuxBox) at c1139ab, `runtime/xg/src/tests/lib.rs`,
 // licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
-// Changed for XSEmu on 2026-12-03: HRESULTs and paths for the Core; paths for this crate; tests
-// added for the exports, the vtable, copies and the hardware version.
+// Changed for XSEmu on 2026-12-03: paths for the Core.
 // Part of XSEmu, GPL-3.0-or-later; see THIRD_PARTY.md.
 //! Host-side checks for the XG entry points' descriptor rules.
 use super::textures::{texture_1d_plane, texture_2d_plane, texture_3d_plane};

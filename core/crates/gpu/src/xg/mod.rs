@@ -28,6 +28,9 @@ mod tiling;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "tests/vtable.rs"]
+mod vtable_tests;
 
 use crate::formats::xg_layout::{Desc, Layout, Plane, Surface, SwizzlePatternInfo};
 use core::ffi::c_void;

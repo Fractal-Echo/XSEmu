@@ -1,7 +1,6 @@
 // Ported from TuxBox (https://github.com/brcly/TuxBox) at c1139ab, `runtime/xg-layout/src/tests/lib.rs`,
 // licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
-// Changed for XSEmu on 2026-12-03: HRESULTs and paths for the Core; tests added for the console
-// reference values, the ABI offsets, `Surface` and round trips.
+// Changed for XSEmu on 2026-12-03: HRESULTs and paths for the Core.
 // Part of XSEmu, GPL-3.0-or-later; see THIRD_PARTY.md.
 //! Host-side invariants for the layout math. Known answers come from the
 //! hardware constants the code relies on (4 KiB / 64 KiB tiles, 256-byte

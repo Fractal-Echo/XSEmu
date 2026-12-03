@@ -117,7 +117,7 @@ pub fn mip_zero_bytes(desc: &Desc) -> Option<u64> {
     let block = u64::from(block);
     let width = desc.width.div_ceil(block);
     let height = u64::from(desc.height).div_ceil(block);
-    Some(width * height * u64::from(element_bytes))
+    Some(width.saturating_mul(height).saturating_mul(u64::from(element_bytes)))
 }
 
 /// Formats the 64 KiB color profiles place for a render or metadata flag: the

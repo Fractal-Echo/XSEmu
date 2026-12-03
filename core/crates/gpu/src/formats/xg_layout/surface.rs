@@ -9,6 +9,10 @@
 //! [`Surface::from_desc`] applies `XGCreateTextureComputer`'s rules to an `XG_RESOURCE_DESC`.
 use super::*;
 
+#[cfg(test)]
+#[path = "tests/surface.rs"]
+mod tests;
+
 /// The `XG_HARDWARE_VERSION` layouts are computed for: the two profiles checked against the
 /// console's library. Their bank rotations and metadata tiles differ.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
