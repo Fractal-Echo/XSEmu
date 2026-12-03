@@ -1,0 +1,128 @@
+//! What making pipelines costs, for the overlay and the stop notes: the pipelines made and refused, each
+//! program's translation (container to signed DXIL) and each host pipeline's driver compile, with their
+//! totals, longest and spread, and the whole of each creation call, which runs on the title's thread that
+//! asked for it. Always on: a few clock reads per pipeline. Plain Rust.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Upper bounds of the spread's buckets, in milliseconds; the last bucket is everything above.
+pub const BUCKETS_MS: [u64; 4] = [1, 5, 20, 100];
+
+/// A total, a count, the longest and the spread of a kind of work.
+pub struct Timed {
+    pub count: AtomicU64,
+    pub ns: AtomicU64,
+    pub max_ns: AtomicU64,
+    pub spread: [AtomicU64; 5],
+}
+
+impl Timed {
+    const fn new() -> Self {
+        Timed {
+            count: AtomicU64::new(0),
+            ns: AtomicU64::new(0),
+            max_ns: AtomicU64::new(0),
+            spread: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+        }
+    }
+
+    pub fn add(&self, took: Duration) {
+        let ns = took.as_nanos().min(u128::from(u64::MAX)) as u64;
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.ns.fetch_add(ns, Ordering::Relaxed);
+        self.max_ns.fetch_max(ns, Ordering::Relaxed);
+        let bucket = BUCKETS_MS.iter().position(|&b| ns <= b * 1_000_000).unwrap_or(BUCKETS_MS.len());
+        self.spread[bucket].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// "n, total ms (longest ms; ≤1 a, ≤5 b, ≤20 c, ≤100 d, more e)".
+    pub fn describe(&self) -> String {
+        let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let ms = |ns: u64| ns as f64 / 1e6;
+        let mut spread: Vec<String> = BUCKETS_MS.iter().zip(&self.spread).map(|(b, n)| format!("<={b} ms {}", get(n))).collect();
+        spread.push(format!("more {}", get(&self.spread[BUCKETS_MS.len()])));
+        format!("{}, {:.1} ms (longest {:.1} ms; {})", get(&self.count), ms(get(&self.ns)), ms(get(&self.max_ns)), spread.join(", "))
+    }
+}
+
+pub struct Stats {
+    /// Pipelines made, and creation calls that failed.
+    pub made: AtomicU64,
+    pub refused: AtomicU64,
+    /// Each creation call, on the title's thread that made it.
+    pub calls: Timed,
+    /// Each program translated, from its container to signed DXIL.
+    pub translations: Timed,
+    /// Each host pipeline's driver compile.
+    pub compiles: Timed,
+}
+
+pub static STATS: Stats =
+    Stats { made: AtomicU64::new(0), refused: AtomicU64::new(0), calls: Timed::new(), translations: Timed::new(), compiles: Timed::new() };
+
+/// One creation call, timed from `start` until it is dropped; counted as made once `made` is called, else refused.
+pub struct Call {
+    started: Instant,
+    made: bool,
+}
+
+impl Call {
+    pub fn start() -> Self {
+        Call { started: Instant::now(), made: false }
+    }
+
+    pub fn made(&mut self) {
+        self.made = true;
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        STATS.calls.add(self.started.elapsed());
+        let counter = if self.made { &STATS.made } else { &STATS.refused };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `work`'s result, its time added to `timed`.
+pub fn time<T>(timed: &Timed, work: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let out = work();
+    timed.add(started.elapsed());
+    out
+}
+
+/// The stop notes' lines.
+pub fn status() -> Vec<String> {
+    let s = &STATS;
+    vec![
+        format!(
+            "pipelines: {} made, {} refused; creation calls {}",
+            s.made.load(Ordering::Relaxed),
+            s.refused.load(Ordering::Relaxed),
+            s.calls.describe()
+        ),
+        format!("pipelines: translations {}", s.translations.describe()),
+        format!("pipelines: driver compiles {}", s.compiles.describe()),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_is_totalled_with_its_longest_and_spread() {
+        let t = Timed::new();
+        for ms in [0, 1, 3, 30, 250] {
+            t.add(Duration::from_millis(ms));
+        }
+        assert_eq!(t.count.load(Ordering::Relaxed), 5);
+        assert_eq!(t.ns.load(Ordering::Relaxed), 284_000_000);
+        assert_eq!(t.max_ns.load(Ordering::Relaxed), 250_000_000);
+        let spread: Vec<u64> = t.spread.iter().map(|n| n.load(Ordering::Relaxed)).collect();
+        assert_eq!(spread, [2, 1, 0, 1, 1]);
+        assert_eq!(t.describe(), "5, 284.0 ms (longest 250.0 ms; <=1 ms 2, <=5 ms 1, <=20 ms 0, <=100 ms 1, more 1)");
+    }
+}

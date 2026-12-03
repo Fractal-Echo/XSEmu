@@ -52,6 +52,7 @@ mod pageables;
 pub mod pages;
 #[cfg(windows)]
 mod pipeline;
+pub mod pipeline_stats;
 #[cfg(windows)]
 mod queue;
 #[cfg(windows)]

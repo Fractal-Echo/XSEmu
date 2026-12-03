@@ -11,7 +11,7 @@ const LIST: usize = 12;
 
 pub fn sections() -> Vec<Section> {
     let _scope = xsemu_telemetry::alloc::owner_scope(xsemu_telemetry::Owner::Overlay);
-    vec![traps(), gpu_failures(), storage(), audio(), write_tracking(), page_remaps(), sources()]
+    vec![traps(), gpu_failures(), pipelines(), storage(), audio(), write_tracking(), page_remaps(), sources()]
 }
 
 fn section(name: &str, summary: String, rows: Vec<Row>) -> Section {
@@ -78,6 +78,19 @@ fn gpu_failures() -> Section {
     let mut rows = Vec::new();
     listed(&mut rows, sites.into_iter().map(|(site, hr, n)| Row::alert(site, format!("{:#010x} x{n}", hr as u32))));
     section("GPU failures", summary, rows)
+}
+
+fn pipelines() -> Section {
+    let s = &xsemu_gpu::xs::pipeline_stats::STATS;
+    let (made, refused) = (get(&s.made), get(&s.refused));
+    let summary = format!("{} made, {refused} refused, {} in creation calls", made, ms(get(&s.calls.ns)));
+    let rows = vec![
+        Row::new("creation calls", s.calls.describe()),
+        Row::new("translations", s.translations.describe()),
+        Row::new("driver compiles", s.compiles.describe()),
+        flagged("refused", count(refused, "pipeline"), refused > 0),
+    ];
+    section("Pipelines", summary, rows)
 }
 
 fn storage() -> Section {
@@ -276,7 +289,8 @@ mod tests {
         xsemu_gpu::xs::failures::failed(-5, "panel::Site", String::new);
         let all = sections();
         let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["Traps", "GPU failures", "DirectStorage", "Audio", "Write tracking", "Page remaps", "Sources"]);
+        assert_eq!(names, ["Traps", "GPU failures", "Pipelines", "DirectStorage", "Audio", "Write tracking", "Page remaps", "Sources"]);
+        assert_eq!(find(&all, "Pipelines").summary, "0 made, 0 refused, 0.0 ms in creation calls");
         let traps = find(&all, "Traps");
         assert!(traps.rows.iter().any(|r| r.label == "panel-test.dll!Missing" && r.value == "x1" && r.alert), "{traps:?}");
         let gpu = find(&all, "GPU failures");

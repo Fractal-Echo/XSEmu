@@ -26,6 +26,7 @@ use super::device::{Device, name_host};
 use super::failures::{failed, failed_each};
 use super::graphics::{self, Graphics, Stage};
 use super::list::GraphicsList;
+use super::pipeline_stats::{self, STATS};
 use super::signature::RootSignature;
 use windows::core::Interface;
 
@@ -269,6 +270,7 @@ unsafe fn create(
     out: *mut *mut c_void,
 ) -> Result<Hresult, Refusal> {
     let _scope = owner_scope(Owner::TitleGraphics);
+    let mut call = pipeline_stats::Call::start();
     if cs.is_null() || cs_bytes == 0 {
         return Err((E_INVALIDARG, "no compute shader".into()));
     }
@@ -278,8 +280,9 @@ unsafe fn create(
     // SAFETY: the caller's contract.
     let root_signature = unsafe { title_root(root) }?;
     let device = device_of(p)?;
-    let (program, threads) = compute::prepare(container, &mut |w| device.inner.bindless.static_sampler(w))
-        .map_err(|r| (r.hr, format!("the compute shader (container {}): {}", container_id(container), r.why)))?;
+    let (program, threads) =
+        pipeline_stats::time(&STATS.translations, || compute::prepare(container, &mut |w| device.inner.bindless.static_sampler(w)))
+            .map_err(|r| (r.hr, format!("the compute shader (container {}): {}", container_id(container), r.why)))?;
     let root = host_root(&device.inner).map_err(|hr| (hr, "the host refused the binding contract's root signature".to_string()))?;
     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // SAFETY: a bitwise copy of the interface pointer without AddRef, used while `root` is alive and never dropped.
@@ -288,12 +291,17 @@ unsafe fn create(
         ..Default::default()
     };
     // SAFETY: a valid description whose pointers outlive the call.
-    let host: ID3D12PipelineState = unsafe { device.inner.gpu.device.CreateComputePipelineState(&desc) }
-        .map_err(|e| (e.code().0, "the host refused the translated program".to_string()))?;
+    let host: ID3D12PipelineState =
+        pipeline_stats::time(&STATS.compiles, || unsafe { device.inner.gpu.device.CreateComputePipelineState(&desc) })
+            .map_err(|e| (e.code().0, "the host refused the translated program".to_string()))?;
     let programs = Programs::Compute { program: bound(&device.inner, program)?, threads };
     let pipeline = PipelineState { packet: [0; 8], host, programs, _root_signature: root_signature, device };
     // SAFETY: the caller's contract.
-    Ok(unsafe { hand_out(pipeline, iid, out) })
+    let hr = unsafe { hand_out(pipeline, iid, out) };
+    if hr >= 0 {
+        call.made();
+    }
+    Ok(hr)
 }
 
 /// The host pipeline for `g`, its stages' DXIL in `shaders`, against the graphics root signature.
@@ -321,6 +329,7 @@ unsafe fn create_graphics_from(
     out: *mut *mut c_void,
 ) -> Result<Hresult, Refusal> {
     let _scope = owner_scope(Owner::TitleGraphics);
+    let mut call = pipeline_stats::Call::start();
     let g = g.map_err(refused)?;
     for code in [g.vs, g.ps, g.ds, g.hs, g.gs, g.amplification, g.mesh] {
         if code.at != 0 && code.bytes != 0 {
@@ -359,15 +368,22 @@ unsafe fn create_graphics_from(
     let mut programs = Vec::new();
     for &(stage, _, native) in &natives {
         let params = (stage == Stage::Vertex).then_some(&params[..]);
-        let translated = translate::translate_on_host(native, params, &mut |w| device.inner.bindless.static_sampler(w));
-        programs.push((stage, compute::finish(native, translated).map_err(named(stage))?));
+        let program = pipeline_stats::time(&STATS.translations, || {
+            let translated = translate::translate_on_host(native, params, &mut |w| device.inner.bindless.static_sampler(w));
+            compute::finish(native, translated)
+        });
+        programs.push((stage, program.map_err(named(stage))?));
     }
     let dxil: Vec<_> = programs.iter().map(|(s, p)| (*s, &p.dxil[..])).collect();
-    let host = host_graphics(&device.inner, &g, &dxil)?;
+    let host = pipeline_stats::time(&STATS.compiles, || host_graphics(&device.inner, &g, &dxil))?;
     let stages = programs.into_iter().map(|(s, p)| Ok((s, bound(&device.inner, p)?))).collect::<Result<_, Refusal>>()?;
     let pipeline = PipelineState { packet: [0; 8], host, programs: Programs::Graphics(stages), _root_signature: root_signature, device };
     // SAFETY: the caller's contract.
-    Ok(unsafe { hand_out(pipeline, iid, out) })
+    let hr = unsafe { hand_out(pipeline, iid, out) };
+    if hr >= 0 {
+        call.made();
+    }
+    Ok(hr)
 }
 
 /// Which pixel input row each of the vertex program's parameters feeds (`translate::link`): none without a pixel program.
