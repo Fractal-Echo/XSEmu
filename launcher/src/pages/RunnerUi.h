@@ -12,10 +12,21 @@ class Services;
 // Pieces every runner surface shares (Runners page, the "Runs with" picker, launch errors).
 namespace RunnerUi {
 
-QString owner(const RunnerSpec& spec);        // "avatarmanz"; "built in" for XSEmu
+QString owner(const RunnerSpec& spec);        // "avatarmanz"; "built in" for XSEmu. Local: its git owner, or "local folder"
+// "VIctory-NVIDIA — Water build" for a custom runner with a description; the plain name otherwise.
+// With a context (every runner shown next to it), colliding custom runners also name their
+// source: "VIctory-NVIDIA — Water build (VIctory-NVIDIA)".
+QString displayName(const RunnerSpec& spec);
+QString displayName(const RunnerSpec& spec, const QList<const RunnerSpec*>& context);
+// "" when spec's display name is unique in context, else the source detail that tells
+// colliding custom runners apart (the local folder, or the repository for a remote one).
+QString disambiguator(const RunnerSpec& spec, const QList<const RunnerSpec*>& context);
 // "github.com/owner/name · pinned c9c932c · GPL-3.0", and when a newer release is known:
-// "github.com/owner/name · pinned v0.2.0, latest v0.2.1 available · GPL-3.0"
+// "github.com/owner/name · pinned v0.2.0, latest v0.2.1 available · GPL-3.0".
+// A local runner names its folder instead: "C:\Games\VIctory · pinned local".
 QString repoLine(const RunnerSpec& spec, const QString& latest = {});
+// The Source row for a runner's card and dialogs: its repository, or its folder when local.
+QString sourceLine(const RunnerSpec& spec);
 QString provenance(const RunnerSpec& spec);   // "Community build, pinned version. Built from source on this PC."
 Badge* vendorBadge(const RunnerSpec& spec);   // nullptr when the runner has no badge
 // The badge on the recommended runner: "Recommended for low-VRAM GPUs" when the card's VRAM won it.

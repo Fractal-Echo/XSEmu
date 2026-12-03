@@ -25,6 +25,7 @@ public:
         Soft,            // accent-soft fill, accent text ("Resume" in the game bar while paused)
     };
     enum class Size { Large = 36, Small = 32, Tiny = 26 };
+    enum class Attachment { None, Left, Right };
 
     explicit Button(const QString& text = {}, Variant variant = Variant::Secondary, Size size = Size::Large,
                     const QString& icon = {}, QWidget* parent = nullptr);
@@ -36,6 +37,7 @@ public:
     // their icons and gets them back when there is room. The label becomes the tooltip while hidden.
     void setCompact(bool compact);
     bool isCompact() const { return m_compact; }
+    void setAttachment(Attachment attachment);
     Variant variant() const { return m_variant; }
 
     QSize sizeHint() const override;
@@ -60,6 +62,7 @@ private:
     Size m_size;
     QString m_icon;
     bool m_compact = false;
+    Attachment m_attachment = Attachment::None;
     bool m_hover = false;
     Tween* m_hoverT;
     Tween* m_pressT;

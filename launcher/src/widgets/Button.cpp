@@ -55,6 +55,14 @@ void Button::setIconName(const QString& icon)
     update();
 }
 
+void Button::setAttachment(Attachment attachment)
+{
+    if (m_attachment == attachment)
+        return;
+    m_attachment = attachment;
+    update();
+}
+
 QFont Button::textFont() const
 {
     const int px = m_size == Size::Large ? 14 : 13;
@@ -139,10 +147,14 @@ void Button::paintEvent(QPaintEvent*)
         p.setOpacity(Metrics::DisabledOpacity);
 
     const qreal radius = m_size == Size::Tiny ? 7 : 8;
-    const QRectF r = QRectF(rect()).adjusted(1, 1, -1, -1);
+    QRectF r = QRectF(rect()).adjusted(1, 1, -1, -1);
+    if (m_attachment == Attachment::Left)
+        r.setRight(rect().right());
+    else if (m_attachment == Attachment::Right)
+        r.setLeft(rect().left());
     const qreal h = isEnabled() ? m_hoverT->value() : 0;
     const qreal press = isEnabled() ? m_pressT->value() : 0;
-    if (press > 0) {
+    if (press > 0 && m_attachment == Attachment::None) {
         // the whole button gives a little under the pointer (scale 0.97)
         const qreal s = 1.0 - 0.03 * press;
         p.translate(r.center());
@@ -197,19 +209,56 @@ void Button::paintEvent(QPaintEvent*)
         fill = c.raised;
         fg = c.text3;
     }
-    QPainterPath path;
-    path.addRoundedRect(r, radius, radius);
+    const auto shape = [](const QRectF& box, qreal rad, Attachment attachment) {
+        qreal tl = rad, tr = rad, br = rad, bl = rad;
+        if (attachment == Attachment::Left) {
+            tr = 0;
+            br = 0;
+        } else if (attachment == Attachment::Right) {
+            tl = 0;
+            bl = 0;
+        }
+        QPainterPath path;
+        path.moveTo(box.left() + tl, box.top());
+        path.lineTo(box.right() - tr, box.top());
+        if (tr > 0)
+            path.quadTo(box.right(), box.top(), box.right(), box.top() + tr);
+        else
+            path.lineTo(box.right(), box.top());
+        path.lineTo(box.right(), box.bottom() - br);
+        if (br > 0)
+            path.quadTo(box.right(), box.bottom(), box.right() - br, box.bottom());
+        else
+            path.lineTo(box.right(), box.bottom());
+        path.lineTo(box.left() + bl, box.bottom());
+        if (bl > 0)
+            path.quadTo(box.left(), box.bottom(), box.left(), box.bottom() - bl);
+        else
+            path.lineTo(box.left(), box.bottom());
+        path.lineTo(box.left(), box.top() + tl);
+        if (tl > 0)
+            path.quadTo(box.left(), box.top(), box.left() + tl, box.top());
+        else
+            path.lineTo(box.left(), box.top());
+        path.closeSubpath();
+        return path;
+    };
+    const QPainterPath path = shape(r, radius, m_attachment);
     if (fill.alpha() > 0)
         p.fillPath(path, fill);
     if (ring.alpha() > 0) {
         p.setPen(QPen(ring, 1));
         p.setBrush(Qt::NoBrush);
-        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius - 0.5, radius - 0.5);
+        p.drawPath(shape(r.adjusted(0.5, 0.5, -0.5, -0.5), qMax(0.0, radius - 0.5), m_attachment));
+    }
+    if (m_attachment == Attachment::Left) {
+        p.setPen(QPen(Theme::withAlpha(fg, 0.24), 1));
+        p.drawLine(QPointF(r.right() - 0.5, r.top() + radius), QPointF(r.right() - 0.5, r.bottom() - radius));
     }
     if (m_focusRing && hasFocus() && isEnabled()) {
         p.setPen(QPen(Theme::withAlpha(c.accent, 0.9), 1.5));
         p.setBrush(Qt::NoBrush);
-        p.drawRoundedRect(r.adjusted(-0.25, -0.25, 0.25, 0.25), radius, radius);
+        p.drawPath(shape(r.adjusted(-0.25, -0.25, 0.25, 0.25), radius, m_attachment));
     }
 
     const QFont f = textFont();

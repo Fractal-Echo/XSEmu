@@ -70,6 +70,16 @@ struct RunnerSpec {
     QList<QPair<QString, QString>> copyFiles;  // {from, to} inside the unpacked asset
     QString commit;          // BuildFromSource from Git: the pinned commit SHA
     QString tree;            //   its tree id, checked after the checkout; empty: the commit alone is checked
+    QString localSource;     // BuildFromSource from a local folder: canonical path; empty: GitHub clone
+    bool isLocal() const { return !localSource.isEmpty(); }
+    // Key of this runner's entry in AppSettings::customRunners(): the repository
+    // for a GitHub source build, the folder for a local one. Empty when built in.
+    QString settingsKey() const
+    {
+        if (!custom)
+            return {};
+        return isLocal() ? QStringLiteral("local:") + localSource.toLower() : repo.toLower();
+    }
     QStringList remotes;     //   fetched from in order until one has the pin; empty: cloneUrl()
     QStringList toolchains;  //   bootstrapped first, in order: "git", "msvc" (VS C++ build tools), "rust"
     struct Fetch {
@@ -86,6 +96,10 @@ struct RunnerSpec {
     // Direct3D 12 stops at shader model 6.5 (relative to its install dir), and where to get it.
     QString runtimeFile;
     QString runtimeHint;
+    // Run the staged executable with these arguments to fetch runtimeFile before publishing it.
+    // Empty when the fork has no getter; runtimeFetchFromNuget then uses the launcher's own fetch.
+    QStringList runtimeFetchArgs;
+    bool runtimeFetchFromNuget = false;
 
     // Tokens in arguments and environment: {gameDir} {gameExe} {gameExeDir} {titleId} {console}
     // ("series-s"/"series-x") {consoleType} ("lockhart"/"anaconda", as xcl.toml names them)
@@ -130,6 +144,10 @@ struct RunnerSpec {
         QString label;       // what the step does, for the Warm-up page ("Building pipelines")
         QStringList needs;   // files (tokens allowed) that must exist and be non-empty; else this step and the rest are skipped
         QString nothingNote; // why there is nothing to do when the check finds nothing or needs are missing
+        // A full ("rebuild") pass runs these instead of args when set; empty means args.
+        // For a used-list warm-up this is the whole set again, not just what earlier runs drew.
+        QStringList rebuildArgs;
+        QStringList argsFor(bool full) const { return full && !rebuildArgs.isEmpty() ? rebuildArgs : args; }
     };
     QList<PrecacheStep> precache; // third-party steps; Core uses its built-in warm-up protocol
     QString precacheMethod;

@@ -1,6 +1,7 @@
 #include "WarmupPage.h"
 
 #include "PageScaffold.h"
+#include "RunnerUi.h"
 #include "RunsWithPicker.h"
 #include "app/Services.h"
 #include "core/Format.h"
@@ -23,6 +24,7 @@
 #include <QDesktopServices>
 #include <QElapsedTimer>
 #include <QFileInfo>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QTimer>
 #include <QGridLayout>
@@ -319,6 +321,8 @@ WarmupPage::WarmupPage(Services& services, QWidget* parent)
     , m_stopGame(new Button(QStringLiteral("Stop game"), Button::Variant::DangerSecondary, Button::Size::Small, QStringLiteral("stop")))
     , m_block(new ProgressBlock)
     , m_play(new Button({}, Button::Variant::Primary, Button::Size::Small, QStringLiteral("play")))
+    , m_playMenu(new Button({}, Button::Variant::Primary, Button::Size::Small, QStringLiteral("chevron-down")))
+    , m_playSplit(new QWidget)
     , m_warm(new Button({}, Button::Variant::Primary, Button::Size::Small, QStringLiteral("bolt")))
     , m_resume(new Button({}, Button::Variant::Secondary, Button::Size::Small, QStringLiteral("bolt")))
     , m_log(new Button(QStringLiteral("Open log"), Button::Variant::Secondary, Button::Size::Small, QStringLiteral("file")))
@@ -351,9 +355,23 @@ WarmupPage::WarmupPage(Services& services, QWidget* parent)
     bh->addWidget(m_stopGame, 0, Qt::AlignVCenter);
     page.content->addWidget(m_banner);
 
+    auto* playLayout = new QHBoxLayout(m_playSplit);
+    playLayout->setContentsMargins(0, 0, 0, 0);
+    playLayout->setSpacing(0);
+    playLayout->addWidget(m_play);
+    playLayout->addWidget(m_playMenu);
+    m_play->setObjectName(QStringLiteral("play"));
+    m_playMenu->setObjectName(QStringLiteral("playMenu"));
+    m_playSplit->setObjectName(QStringLiteral("playSplit"));
+    m_play->setAttachment(Button::Attachment::Left);
+    m_playMenu->setAttachment(Button::Attachment::Right);
+    m_playMenu->setToolTip(QStringLiteral("Pre-cache actions for this game"));
     m_block->setActionText({});
-    for (Button* b : {m_warm, m_play, m_resume, m_log, m_dismiss, m_cancel})
+    m_block->addHeaderWidget(m_warm);
+    m_block->addHeaderWidget(m_playSplit);
+    for (Button* b : {m_resume, m_log, m_dismiss, m_cancel})
         m_block->addHeaderWidget(b);
+    m_playSplit->hide();
     m_block->addNoteWidget(m_showLog);
     page.content->addWidget(m_block);
 
@@ -372,7 +390,30 @@ WarmupPage::WarmupPage(Services& services, QWidget* parent)
     connect(m_resume, &Button::clicked, this, [this] { start(m_continueFull); });
     connect(m_play, &Button::clicked, this, [this] {
         if (auto* w = qobject_cast<MainWindow*>(window()))
-            w->play(m_s.warmup.game());
+            w->play(m_s.library.game(m_game->currentData().toString()));
+    });
+    connect(m_playMenu, &Button::clicked, this, [this] {
+        // The game this hero block is about: the same one Play would start.
+        const Game game = m_s.library.game(m_game->currentData().toString());
+        if (!game.isValid())
+            return;
+        QMenu menu(this);
+        QAction* precache = menu.addAction(QStringLiteral("Pre-cache"));
+        QAction* rebuild = menu.addAction(QStringLiteral("Rebuild pre-cache"));
+        rebuild->setToolTip(QStringLiteral("Pre-cache every pipeline again from scratch, including ones already built."));
+        // The same gate as starting one: no pre-cache while there is nothing to build with or on.
+        const QString why = m_s.warmup.checkStart(game);
+        for (QAction* action : {precache, rebuild}) {
+            action->setEnabled(why.isEmpty());
+            if (!why.isEmpty())
+                action->setToolTip(why);
+        }
+        QAction* chosen = menu.exec(m_playMenu->mapToGlobal(QPoint(0, m_playMenu->height() + 4)));
+        if (!chosen)
+            return;
+        m_startError.clear();
+        if (!m_s.warmup.start(chosen == rebuild, game, &m_startError))
+            refresh();
     });
     for (Button* b : {m_log, m_showLog})
         connect(b, &Button::clicked, this, [] { QDesktopServices::openUrl(QUrl::fromLocalFile(WarmupController::logPath())); });
@@ -428,6 +469,20 @@ WarmupPage::WarmupPage(Services& services, QWidget* parent)
     refreshGames();
     refresh();
     refreshRuns();
+}
+
+void WarmupPage::showPlayChoice(const Game& game, bool primary, bool withMenu)
+{
+    if (!game.isValid() || !m_s.gate.isFree())
+        return;
+    m_play->setVariant(primary ? Button::Variant::Primary : Button::Variant::Secondary);
+    m_playMenu->setVariant(primary ? Button::Variant::Primary : Button::Variant::Secondary);
+    m_play->setText(game.title().size() > 24 ? QStringLiteral("Play") : QStringLiteral("Play %1").arg(game.title()));
+    m_play->setAttachment(withMenu ? Button::Attachment::Left : Button::Attachment::None);
+    m_playMenu->setAttachment(Button::Attachment::Right);
+    m_playMenu->setVisible(withMenu);
+    m_play->show();
+    m_playSplit->show();
 }
 
 void WarmupPage::start(bool full)
@@ -492,7 +547,9 @@ void WarmupPage::refresh()
     if (!runner && !active && !m_s.settings.xsemuWarmup()) {
         m_start->hide();
         m_banner->hide();
-        for (Button* b : {m_warm, m_play, m_resume, m_log, m_showLog, m_dismiss, m_cancel})
+        m_warm->hide();
+        m_playSplit->hide();
+        for (Button* b : {m_resume, m_log, m_showLog, m_dismiss, m_cancel})
             b->hide();
         m_block->setVisible(true);
         m_block->setState(ProgressBlock::State::Idle);
@@ -504,7 +561,7 @@ void WarmupPage::refresh()
         m_block->setNote({});
         return;
     }
-    m_start->show();
+    m_start->setVisible(!runner);
     const bool unsupported = runner && !runner->supportsPrecache() && !active;
     m_start->setEnabled(cannot.isEmpty() && !active && !unsupported);
     m_start->setText(active    ? (pr.runnerId.isEmpty() ? QStringLiteral("Warming up...") : QStringLiteral("Pre-caching..."))
@@ -531,7 +588,9 @@ void WarmupPage::refresh()
         m_bannerText->setText(blocker);
     }
 
-    for (Button* b : {m_warm, m_play, m_resume, m_log, m_showLog, m_dismiss, m_cancel})
+    m_warm->hide();
+    m_playSplit->hide();
+    for (Button* b : {m_resume, m_log, m_showLog, m_dismiss, m_cancel})
         b->hide();
     m_block->setNote({});
     m_block->setCount({});
@@ -544,7 +603,7 @@ void WarmupPage::refresh()
     if (!blockShown)
         return;
     if (runner) {
-        refreshRunner(*runner, picked, showResult, cannot);
+        refreshRunner(*runner, picked, showResult);
         return;
     }
 
@@ -634,11 +693,8 @@ void WarmupPage::refresh()
             m_warm->setText(QStringLiteral("Full pass"));
             m_warm->setToolTip(QStringLiteral("Every pipeline with no time limit, including the ones a budgeted pass leaves."));
             m_warm->setEnabled(cannot.isEmpty());
-            if (canPlay) {
-                m_play->setVariant(Button::Variant::Secondary);
-                m_play->setText(runGame.title().size() > 24 ? QStringLiteral("Play") : QStringLiteral("Play %1").arg(runGame.title()));
-                m_play->show();
-            }
+            if (canPlay)
+                showPlayChoice(runGame, false, true);
             // the log as a note-row link, so the header keeps room for Continue and Play
             if (QFileInfo::exists(WarmupController::logPath()))
                 m_showLog->show();
@@ -674,11 +730,8 @@ void WarmupPage::refresh()
                 m_resume->setToolTip(QStringLiteral("Tries the %1 pipelines this pass could not build again. Everything it built is kept.").arg(leftCount));
                 m_resume->show();
             }
-            if (canPlay) {
-                m_play->setVariant(Button::Variant::Primary);
-                m_play->setText(runGame.title().size() > 24 ? QStringLiteral("Play") : QStringLiteral("Play %1").arg(runGame.title()));
-                m_play->show();
-            }
+            if (canPlay)
+                showPlayChoice(runGame, true, true);
             if (run.failed > 0)
                 m_log->show();
             m_dismiss->show();
@@ -805,7 +858,7 @@ void WarmupPage::refresh()
     m_warm->show();
 }
 
-void WarmupPage::refreshRunner(const RunnerSpec& spec, const Game& picked, bool showResult, const QString& cannot)
+void WarmupPage::refreshRunner(const RunnerSpec& spec, const Game& picked, bool showResult)
 {
     using State = WarmupController::State;
     const State st = m_s.warmup.state();
@@ -865,6 +918,8 @@ void WarmupPage::refreshRunner(const RunnerSpec& spec, const Game& picked, bool 
                 m_resume->show();
                 m_log->setEnabled(QFileInfo::exists(WarmupController::logPath()));
                 m_log->show();
+                if (m_s.warmup.game().isValid() && m_s.gate.isFree())
+                    showPlayChoice(m_s.warmup.game(), false, spec.supportsPrecache());
                 m_dismiss->show();
                 return;
             }
@@ -886,11 +941,8 @@ void WarmupPage::refreshRunner(const RunnerSpec& spec, const Game& picked, bool 
                 else if (!run.message.isEmpty())
                     m_block->setNote(run.message);
             }
-            if (m_s.warmup.game().isValid() && m_s.gate.isFree()) {
-                const QString name = m_s.warmup.game().title();
-                m_play->setText(name.size() > 24 ? QStringLiteral("Play") : QStringLiteral("Play %1").arg(name));
-                m_play->show();
-            }
+            if (m_s.warmup.game().isValid() && m_s.gate.isFree())
+                showPlayChoice(m_s.warmup.game(), true, spec.supportsPrecache());
             m_dismiss->show();
             return;
         case State::Failed:
@@ -905,6 +957,8 @@ void WarmupPage::refreshRunner(const RunnerSpec& spec, const Game& picked, bool 
             m_resume->show();
             m_log->setEnabled(QFileInfo::exists(WarmupController::logPath()));
             m_log->show();
+            if (m_s.warmup.game().isValid() && m_s.gate.isFree())
+                showPlayChoice(m_s.warmup.game(), false, spec.supportsPrecache());
             return;
         default:
             m_block->setState(ProgressBlock::State::Cancelled);
@@ -915,6 +969,8 @@ void WarmupPage::refreshRunner(const RunnerSpec& spec, const Game& picked, bool 
             m_continueFull = false;
             m_resume->setText(QStringLiteral("Run again"));
             m_resume->show();
+            if (m_s.warmup.game().isValid() && m_s.gate.isFree())
+                showPlayChoice(m_s.warmup.game(), false, spec.supportsPrecache());
             m_dismiss->show();
             return;
         }
@@ -944,11 +1000,8 @@ void WarmupPage::refreshRunner(const RunnerSpec& spec, const Game& picked, bool 
     m_block->setNote(!spec.supportsPrecache()                                                 ? spec.precacheUnsupportedReason()
                      : last && last->result == WarmupRun::Result::NothingToBuild && !last->message.isEmpty() ? last->message
                                                                                                              : spec.precacheNote);
-    m_warm->setText(QStringLiteral("Pre-cache with %1").arg(spec.name));
-    m_fullPass = false;
-    m_warm->setEnabled(cannot.isEmpty());
-    m_warm->setToolTip(cannot);
-    m_warm->setVisible(spec.supportsPrecache());
+    if (picked.isValid() && m_s.gate.isFree())
+        showPlayChoice(picked, true, spec.supportsPrecache());
 }
 
 void WarmupPage::refreshRuns()
@@ -958,8 +1011,9 @@ void WarmupPage::refreshRuns()
     m_runs->setVisible(!runs.isEmpty() || active);
     m_noRuns->setVisible(runs.isEmpty() && !active);
     const auto runnerName = [this](const QString& id) {
+        // Custom runners can share a name and a description; the source tells them apart.
         const RunnerSpec* spec = m_s.runners.spec(id.isEmpty() ? QString::fromLatin1(Runners::kProtocolCore) : id);
-        return spec ? spec->name : id.isEmpty() ? QStringLiteral("XSEmu Core") : id;
+        return spec ? RunnerUi::displayName(*spec, m_s.runners.specs()) : id.isEmpty() ? QStringLiteral("XSEmu Core") : id;
     };
     QList<RunsTable::Row> rows;
     if (active) {

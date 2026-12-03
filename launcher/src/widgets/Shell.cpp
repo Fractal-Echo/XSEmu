@@ -59,7 +59,7 @@ Shell::Shell(const QString& title, const QString& icon, QWidget* parent)
     , m_header(new QWidget)
     , m_headerRow(new QHBoxLayout(m_header))
     , m_icon(new IconView(icon, Theme::Role::Text2, 16))
-    , m_title(new Label(title, Label::Style::BodyMedium))
+    , m_title(new ElidedLabel(title, Label::Style::BodyMedium, Theme::Role::Text, Qt::ElideRight))
     , m_panel(new Panel)
     , m_footer(new QWidget)
     , m_footerRow(new QHBoxLayout(m_footer))
@@ -73,8 +73,8 @@ Shell::Shell(const QString& title, const QString& icon, QWidget* parent)
     m_headerRow->setContentsMargins(15, 0, 11, 0);
     m_headerRow->setSpacing(8);
     m_headerRow->addWidget(m_icon);
-    m_headerRow->addWidget(m_title);
-    m_headerRow->addStretch(1);
+    m_headerRow->addWidget(m_title, 1);
+    m_headerRow->addStretch(0);
     m_icon->setVisible(!icon.isEmpty());
     v->addWidget(m_header);
     v->addWidget(m_panel, 1);
@@ -89,7 +89,7 @@ Shell::Shell(const QString& title, const QString& icon, QWidget* parent)
     connect(&Theme::instance(), &Theme::changed, this, qOverload<>(&QWidget::update));
 }
 
-void Shell::setTitle(const QString& title) { m_title->setText(title); }
+void Shell::setTitle(const QString& title) { m_title->setFullText(title); }
 
 void Shell::setIcon(const QString& icon, Theme::Role role)
 {

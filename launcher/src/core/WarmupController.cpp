@@ -7,6 +7,7 @@
 #include "ProcessTree.h"
 #include "ProgressParsers.h"
 #include "Runner.h"
+#include "RunnerInstall.h"
 #include "RunnerManager.h"
 #include "LaunchConfig.h"
 
@@ -102,6 +103,10 @@ QString WarmupController::checkStart(const Game& forGame) const
         // a program of its own: the pre-cache is its own steps, and nothing runs if it has none
         if (!m_runners || !m_runners->isRunnable(spec.id))
             return QStringLiteral("%1 is not installed. Install it on the Runners page, or pick another runner for this game.").arg(spec.name);
+        // An update from before the carry, or a crash between the swap and the copy, can leave
+        // app/ without the runtime the kept rollback copy still has: put it back now, offline,
+        // instead of refusing a pre-cache that would then succeed.
+        RunnerInstall::ensurePlacedRuntime(spec);
         if (const QString why = spec.runtimeProblem(); !why.isEmpty())
             return why;
         if (!spec.supportsPrecache())
@@ -382,7 +387,9 @@ void WarmupController::startRunnerStep()
         }
     });
     emit progressChanged();
-    p->startTree(program, RunnerSpec::expand(step.args, tokens));
+    // A full pass runs the rebuild arguments where the spec names them, so a runner whose
+    // incremental steps only cover what earlier runs drew warms every known pipeline instead.
+    p->startTree(program, RunnerSpec::expand(step.argsFor(m_progress.full), tokens));
 }
 
 void WarmupController::onRunnerLine(const QString& line)
@@ -443,7 +450,9 @@ void WarmupController::onRunnerStepFinished(int exitCode, int exitStatus)
         run.message = !m_error.isEmpty() ? m_error
                     : crashed           ? QStringLiteral("%1 stopped unexpectedly.").arg(m_spec->name)
                                         : QStringLiteral("%1 ended with exit code %2.").arg(m_spec->name).arg(exitCode);
-    } else if (step.check && m_progress.total <= 0) {
+    } else if (step.check && m_progress.total <= 0 && !m_progress.full) {
+        // An incremental pass stops when its check step finds nothing waiting; a full pass
+        // runs on through the remaining steps instead.
         run.result = WarmupRun::Result::NothingToBuild;
         run.message = step.nothingNote.isEmpty() ? QStringLiteral("Nothing is waiting to be built.") : step.nothingNote;
     } else if (m_step + 1 < m_spec->precache.size()) {
@@ -470,6 +479,7 @@ WarmupRun WarmupController::runnerRun(int exitCode) const
     run.total = m_progress.total;
     run.failed = m_progress.failed;
     run.tookS = m_progress.elapsedS;
+    run.full = m_progress.full;
     run.finishedAt = QDateTime::currentDateTime();
     return run;
 }

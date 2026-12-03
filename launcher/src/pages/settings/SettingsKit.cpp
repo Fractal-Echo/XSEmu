@@ -277,6 +277,9 @@ QComboBox* dropdown(const QList<QPair<QString, QVariant>>& items, const QVariant
     c->setCurrentIndex(i >= 0 ? i : 0);
     c->setFixedSize(width, 32);
     c->setCursor(Qt::PointingHandCursor);
+    // Long option labels (two same-named runners tell apart by their
+    // description) ellipsize in the popup instead of running past it.
+    c->view()->setTextElideMode(Qt::ElideRight);
     return c;
 }
 

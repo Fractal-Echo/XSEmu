@@ -5,6 +5,7 @@
 #include <QWidget>
 
 class IconView;
+class ElidedLabel;
 class Label;
 class Panel;
 class QHBoxLayout;
@@ -63,7 +64,7 @@ private:
     QWidget* m_header;
     QHBoxLayout* m_headerRow;
     IconView* m_icon;
-    Label* m_title;
+    ElidedLabel* m_title;
     Panel* m_panel;
     QWidget* m_footer;
     QHBoxLayout* m_footerRow;

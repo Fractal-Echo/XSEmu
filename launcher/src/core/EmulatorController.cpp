@@ -8,6 +8,7 @@
 #include "ProcessTree.h"
 #include "LaunchConfig.h"
 #include "NativeWindow.h"
+#include "RunnerInstall.h"
 #include "RunnerManager.h"
 #include "TitleConfig.h"
 
@@ -123,10 +124,13 @@ EmulatorController::LaunchCheck EmulatorController::checkLaunch(const Game& game
         return c;
     } else if (const QString why = spec.runtimeProblem(); !why.isEmpty()) {
         // a runner that needs a Direct3D 12 runtime Windows 10 does not have beside it is refused here,
-        // not started to fail in its first frame
-        c.problem = LaunchCheck::Problem::RunnerRuntimeMissing;
-        c.reason = QStringLiteral("%1 Nothing was started.").arg(why);
-        return c;
+        // not started to fail in its first frame; first put back what the kept rollback copy still has
+        RunnerInstall::ensurePlacedRuntime(spec);
+        if (const QString still = spec.runtimeProblem(); !still.isEmpty()) {
+            c.problem = LaunchCheck::Problem::RunnerRuntimeMissing;
+            c.reason = QStringLiteral("%1 Nothing was started.").arg(still);
+            return c;
+        }
     }
     if (!QFileInfo(game.folder).isDir() || GameManifestMissing(game)) {
         c.problem = LaunchCheck::Problem::GameFilesMissing;

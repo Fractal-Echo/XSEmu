@@ -76,7 +76,7 @@ QWidget* runnerIcon(const RunnerSpec& spec, int size)
 class RunnerRow : public QWidget {
 public:
     RunnerRow(Services& s, const RunnerSpec& spec, bool chosen, bool isDefault, bool recommended, std::function<void()> onPick,
-              std::function<void()> onInstall)
+              std::function<void()> onInstall, const QString& disambiguator = {})
         : m_chosen(chosen)
         , m_onPick(std::move(onPick))
     {
@@ -100,6 +100,17 @@ public:
             title->addWidget(b);
         title->addStretch(1);
         mid->addLayout(title);
+        if (spec.custom && !spec.summary.isEmpty()) {
+            // Same name and description as another custom runner: name the source too.
+            const QString aboutText =
+                disambiguator.isEmpty() ? spec.summary : QStringLiteral("%1 (%2)").arg(spec.summary, disambiguator);
+            auto* about = new Label(aboutText, Label::Style::Small, Theme::Role::Text);
+            about->setObjectName(QStringLiteral("runsWithDescription-") + spec.id);
+            about->setWordWrap(true);
+            if (!disambiguator.isEmpty())
+                about->setToolTip(aboutText);
+            mid->addWidget(about);
+        }
         auto* precache = new Badge;
         precache->setObjectName(QStringLiteral("runnerPrecache"));
         RunnerUi::updatePrecacheBadge(precache, spec, s.settings.xsemuWarmup());
@@ -408,7 +419,8 @@ void RunsWithSelector::openPicker()
     const QString def = m_s.runners.defaultRunner(m_s.settings);
     const QString recommended = RunnerUi::recommendation(m_s).runnerId;
     const QString titleId = m_game.titleId();
-    for (const RunnerSpec* runner : RunnerUi::displayOrder(m_s)) {
+    const QList<const RunnerSpec*> order = RunnerUi::displayOrder(m_s);
+    for (const RunnerSpec* runner : order) {
         const RunnerSpec& spec = *runner;
         const QString id = spec.id;
         auto pick = [this, pop, id, titleId, def] {
@@ -422,7 +434,8 @@ void RunsWithSelector::openPicker()
             pop->close();
             RunnerUi::confirmInstall(win, m_s, id);
         };
-        rows->addWidget(new RunnerRow(m_s, spec, id == chosen, id == def, !spec.shipsWithLauncher() && id == recommended, pick, install));
+        rows->addWidget(new RunnerRow(m_s, spec, id == chosen, id == def, !spec.shipsWithLauncher() && id == recommended, pick, install,
+                                      RunnerUi::disambiguator(spec, order)));
     }
 
     auto* rule = new QFrame;
