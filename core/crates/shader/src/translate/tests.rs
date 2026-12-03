@@ -1048,7 +1048,7 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
             a.place(join);
             a.image("image_store", 4, 0, 32, 0, 0xF, 1);
         }),
-        "image_store with a T# not read from a table or a resource heap"
+        "image_store with a T# not read from a table or a resource heap: several definitions, one of them user SGPRs (no parameter)"
     );
     assert_eq!(
         refusal(&|a| {
@@ -1206,14 +1206,17 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     }
     assert_eq!(refusal(&|a| gather(a, "image_sample_l", 8, 0x1, 6)), "image_sample_l with a sample or gather of a multisampled image");
     assert_eq!(refusal(&|a| gather(a, "image_sample_c_cl", 8, 0x1, 1)), "image_sample_c_cl isn't translated yet");
-    assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 32, 0, 0xF, 1)), "image_load with a T# not read from a table or a resource heap");
+    assert_eq!(
+        refusal(&|a| a.image("image_load", 4, 0, 32, 0, 0xF, 1)),
+        "image_load with a T# not read from a table or a resource heap: user SGPRs (no parameter)"
+    );
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 8, 0, 0xF, 3)), "image_load with a cube or multisampled image");
     assert_eq!(refusal(&|a| a.image("image_store", 4, 0, 8, 0, 0x7, 1)), "translated", "a store of fewer than four channels");
     assert_eq!(refusal(&|a| a.image("image_load", 4, 0, 8, 0, 0, 1)), "image_load with no channels");
     assert_eq!(refusal(&|a| gather(a, "image_sample", 8, 0xF, 1)), "translated", "a compute program's quads are the console's");
     assert_eq!(
         refusal(&|a| a.image("image_sample_c", 4, 0, 8, 0, 0xF, 1)),
-        "image_sample_c with an S# neither constant nor read from a table or a sampler heap"
+        "image_sample_c with an S# neither constant nor read from a table or a sampler heap: user SGPRs (no parameter)"
     );
 }
 

@@ -56,6 +56,9 @@ MIRROR_HOST = _decode(r"(?:tvg\.)?tgnuho\.fg")
 ENVIRONMENT_NAMES = _decode(r"IVPGBEL_XOZ_TGN")
 PROJECT_NAMES = _decode(r"yrbavqn", r"(?-v:IVpgbel)")
 USER_VISIBLE = _decode(r"tgn", r"tenaq\f*gursg")
+# project names built from the title's terms: they stay in ids, repositories and URLs, but no runner
+# name or other text people see uses them
+DISPLAY_NAMES = _decode(r"(?-v:IVpgbel)", r"(?-v:Ivpgbel)(?![\j.])", r"(?-v:Yrbavqn)")
 # the title's package identity name and title id, which the save code needs to find its save folders
 TITLE_IDENTIFIERS = _decode(r"ebpxfgnetnzrfvap\.28872443q20n7", r"7952987n")
 
@@ -67,6 +70,11 @@ IDENTIFIER_FILES = {
 
 # runner catalog keys whose values are a runner's own interface (variable names, arguments), not text
 CATALOG_DATA_KEYS = {"environment", "variable", "arguments", "args", "launchArgs", "clearEnvironment", "offArguments"}
+# runner catalog keys the launcher shows people
+CATALOG_SHOWN_KEYS = {
+    "name", "author", "badge", "summary", "note", "disclaimer", "recommendWhy", "buildNote", "runtimeHint",
+    "precacheNote", "nothingNote", "precacheMethod", "label", "description",
+}
 
 
 @dataclass
@@ -131,6 +139,10 @@ def user_visible_hits(text: str) -> list[str]:
     return USER_VISIBLE.findall(URL.sub(" ", text))
 
 
+def display_name_hits(text: str) -> list[str]:
+    return DISPLAY_NAMES.findall(URL.sub(" ", text))
+
+
 def catalog_texts(catalog: object, key: str = "") -> list[tuple[str, str]]:
     if key in CATALOG_DATA_KEYS:
         return []
@@ -141,24 +153,51 @@ def catalog_texts(catalog: object, key: str = "") -> list[tuple[str, str]]:
     return [(key, catalog)] if isinstance(catalog, str) else []
 
 
-CPP_STRING = re.compile(r'"(?:[^"\\\n]|\\.)*"')
+CPP_RAW_STRING = re.compile(r'(?:u8|u|U|L)?R"([^(\s]{0,16})\(')
 
 
 def cpp_string_literals(source: str) -> list[str]:
-    return [m.group(0)[1:-1] for m in CPP_STRING.finditer(source)]
+    """The string literals of C++ source, raw strings included, with comments and char literals skipped."""
+    out: list[str] = []
+    i, n = 0, len(source)
+    while i < n:
+        if source.startswith("//", i):
+            i = source.find("\n", i)
+            i = n if i < 0 else i
+        elif source.startswith("/*", i):
+            i = source.find("*/", i + 2)
+            i = n if i < 0 else i + 2
+        elif (raw := CPP_RAW_STRING.match(source, i)) and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_")):
+            close = ")" + raw.group(1) + '"'
+            end = source.find(close, raw.end())
+            end = n if end < 0 else end
+            out.append(source[raw.end() : end])
+            i = end + len(close)
+        elif source[i] == "'" and i > 0 and source[i - 1] in "0123456789abcdefABCDEF" and i + 1 < n and source[i + 1].isalnum():
+            i += 1  # a digit separator (1'000), not a char literal
+        elif source[i] in "\"'":
+            quote, j = source[i], i + 1
+            while j < n and source[j] != quote and source[j] != "\n":
+                j += 2 if source[j] == "\\" else 1
+            if quote == '"':
+                out.append(source[i + 1 : j])
+            i = j + 1
+        else:
+            i += 1
+    return out
 
 
 def user_visible_problems(root: Path = ROOT) -> list[str]:
     problems = []
     catalog = json.loads((root / "runners" / "catalog.json").read_text(encoding="utf-8"))
     for key, text in catalog_texts(catalog):
-        if user_visible_hits(text):
+        if user_visible_hits(text) or (key in CATALOG_SHOWN_KEYS and display_name_hits(text)):
             problems.append(f"runners/catalog.json: {key}: {text[:120]}")
     for path in sorted((root / "launcher" / "src").rglob("*")):
         if path.suffix not in {".cpp", ".h"}:
             continue
         for literal in cpp_string_literals(path.read_text(encoding="utf-8")):
-            if user_visible_hits(literal):
+            if user_visible_hits(literal) or display_name_hits(literal):
                 problems.append(f"{path.relative_to(root).as_posix()}: \"{literal[:120]}\"")
     return problems
 

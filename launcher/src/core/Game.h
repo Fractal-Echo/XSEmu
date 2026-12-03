@@ -11,6 +11,7 @@ struct Game {
     QString configPath;    // its MicrosoftGame.config
     QString identityName;  // <Identity Name="...">, may be empty
     QString version;       // <Identity Version="...">
+    QString xboxTitleId;   // <TitleId>, the title's hex id, may be empty
     QString displayName;   // <ShellVisuals DefaultDisplayName="..."> unless ms-resource: or empty
     QString publisher;     // <ShellVisuals PublisherDisplayName="..."> unless ms-resource: or empty
     QStringList executables; // every <Executable Name="...">, in file order

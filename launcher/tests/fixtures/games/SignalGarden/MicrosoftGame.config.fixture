@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Game configVersion="1">
   <Identity Name="NorthwindInteractive.SignalGarden" Publisher="CN=Example" Version="1.0.4.0" />
+  <TitleId>5A6D0C41</TitleId>
   <ExecutableList>
     <Executable Name="SignalGarden.exe" Id="Game" />
   </ExecutableList>

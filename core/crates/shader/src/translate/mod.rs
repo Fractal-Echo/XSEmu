@@ -98,6 +98,19 @@ impl std::fmt::Display for Refusal {
     }
 }
 
+/// A refusal's text as a `'static` one, each distinct text kept once for the process.
+pub(crate) fn interned(text: &str) -> &'static str {
+    static TEXTS: std::sync::Mutex<Option<std::collections::HashSet<&'static str>>> = std::sync::Mutex::new(None);
+    let mut guard = TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    let texts = guard.get_or_insert_with(std::collections::HashSet::new);
+    if let Some(&t) = texts.get(text) {
+        return t;
+    }
+    let t: &'static str = Box::leak(text.to_owned().into_boxed_str());
+    texts.insert(t);
+    t
+}
+
 pub type Result<T> = std::result::Result<T, Refusal>;
 
 /// Every reason a program wasn't translated, in the order the translator met them, each with how many instructions it

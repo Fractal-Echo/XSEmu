@@ -360,8 +360,9 @@ const NULL_T: &str = "a T# of constant zeros (a null descriptor)";
 /// host makes from the words at pipeline creation, as it does a static sampler.
 const CONSTANT_T: &str = "a T# built from constants (an image at a fixed address)";
 
-/// The refusals of a descriptor of each bank that isn't heap-indexed: not from a table or heap, from the other bank's
-/// heap, through a root slot past the bindings' tables, and between slots.
+/// The refusals of a descriptor of each bank that isn't heap-indexed: not from a table or heap (with the shape of what
+/// the descriptor came from, as the census counts it, so a title's kept refusals tell the shapes apart), from the other
+/// bank's heap, through a root slot past the bindings' tables, and between slots.
 fn refusals(bank: Bank) -> [&'static str; 4] {
     match bank {
         Bank::Resource => [
@@ -421,7 +422,7 @@ fn place_of(
             ks.dedup();
             Ok(Place::Followed { shadow, ks, at })
         }
-        Origin::Other(_) => Err(untraced),
+        Origin::Other(shape) => Err(super::interned(&format!("{untraced}: {shape}"))),
     }
 }
 
@@ -532,7 +533,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
             return Err(Refusal::Form(op, "a gather at a level other than 0"));
         }
     }
-    let bound = cx.images.get(&(cx.cur, cx.index)).cloned().ok_or(Refusal::Form(op, "a T# not read from a table or a resource heap"))?;
+    let bound = cx.images.get(&(cx.cur, cx.index)).cloned().ok_or(Refusal::Form(op, "a T# the binding pass didn't place"))?;
     let position = position(cx, &bound.place, RESOURCE_STRIDE);
     let read = cx.resource_index(position);
     let comps = coords + usize::from(op.name() == "image_load_mip" || lod == Some(Lod::Level));
