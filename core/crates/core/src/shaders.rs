@@ -32,10 +32,18 @@ pub fn run(paths: &[PathBuf]) -> Result<String, String> {
     Ok(format!("files {files}\n{census}"))
 }
 
+/// Largest `.xsp` file read: a captured pipeline's blocks are at most 1 MiB each.
+const MAX_PIPELINE_FILE: u64 = 16 << 20;
+
 /// Adds a file: a serialized pipeline captured by `gpu.capture_shaders` (`.xsp`), or any other file scanned for
 /// containers.
 fn scan(census: &mut Census, p: &Path) -> Result<(), String> {
     if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xsp")) {
+        let size = std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?.len();
+        if size > MAX_PIPELINE_FILE {
+            census.pipeline_unread("a file over 16 MiB, not read");
+            return Ok(());
+        }
         let file = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
         census.add_pipeline(&file, xsemu_gpu::xs::capture::programs);
         return Ok(());
@@ -73,23 +81,16 @@ mod tests {
         std::fs::write(dir.join("a.xsp"), &file).unwrap();
         std::fs::write(dir.join("again.xsp"), &file).unwrap();
         std::fs::write(dir.join("cut.xsp"), &file[..file.len() - 1]).unwrap();
-        std::fs::write(dir.join("short.xsp"), Pipeline::Compute { registers: &registers[..20], metadata: &metadata, code: &code }.encode())
-            .unwrap();
+        let short = Pipeline::Compute { registers: &registers[..20], metadata: &metadata, code: &code };
+        std::fs::write(dir.join("short.xsp"), short.encode()).unwrap();
+        std::fs::File::create(dir.join("big.xsp")).unwrap().set_len(MAX_PIPELINE_FILE + 1).unwrap();
         let report = run(std::slice::from_ref(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
         let report = report.unwrap();
-        assert!(
-            report.starts_with(
-                "files 4
-containers 0 (0 duplicates)"
-            ),
-            "{report}"
-        );
-        assert!(
-            report.contains("serialized pipelines 3 (1 duplicates), parsed 1, failed 2; their programs 1 (0 already in another)"),
-            "{report}"
-        );
-        assert!(report.contains("serialized pipelines failed: registers of n bytes, not n 1, the file: a cut block 1"), "{report}");
+        assert!(report.starts_with("files 5\ncontainers 0 (0 duplicates)"), "{report}");
+        assert!(report.contains("serialized pipelines 4 (1 duplicates), parsed 1, failed 3; new programs in them 1"), "{report}");
+        let failed = "serialized pipelines failed: a file over n MiB, not read 1, registers of n bytes, not n 1, the file: a cut block 1";
+        assert!(report.contains(failed), "{report}");
         assert!(report.contains("native programs: cs w64 1"), "{report}");
         assert!(report.contains("translated: 1 of 1 native programs"), "{report}");
     }

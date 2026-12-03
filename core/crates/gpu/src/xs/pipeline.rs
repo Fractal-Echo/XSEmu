@@ -886,6 +886,39 @@ unsafe fn serialized_block<'a>(b: serialized::Block, what: &str) -> Result<&'a [
     Ok(unsafe { std::slice::from_raw_parts(b.at as *const u8, b.bytes as usize) })
 }
 
+/// Captures a serialized graphics pipeline's blocks as the title gave them, every stage's, the ones the Core doesn't
+/// build included, under `gpu.capture_shaders`; a block with no address or no bytes is empty, and a pipeline with a
+/// block over [`SERIALIZED_BLOCK`] isn't captured.
+///
+/// # Safety
+/// A block the title names reads `bytes` bytes at `at`.
+unsafe fn capture_graphics(d: &serialized::GraphicsDesc) {
+    let block = |b: serialized::Block| -> Option<&[u8]> {
+        if b.at == 0 || b.bytes == 0 {
+            Some(&[])
+        } else if b.bytes > SERIALIZED_BLOCK {
+            None
+        } else {
+            // SAFETY: the caller's contract.
+            Some(unsafe { std::slice::from_raw_parts(b.at as *const u8, b.bytes as usize) })
+        }
+    };
+    let stage = |s: serialized::StageBlocks| Some(capture::stage(block(s.code)?, block(s.metadata)?));
+    let read = || {
+        let [gs, es, hs, ls, fetch] = d.others.map(stage);
+        Some(capture::Pipeline::Graphics {
+            registers: block(d.registers)?,
+            pipeline: block(d.pipeline)?,
+            vertex: stage(d.vertex)?.unwrap_or_default(),
+            pixel: stage(d.pixel)?,
+            others: [gs?, es?, hs?, ls?, fetch?],
+        })
+    };
+    if let Some(pipeline) = read() {
+        capture::capture_pipeline(&pipeline);
+    }
+}
+
 /// Makes a compute pipeline from a serialized one: its program translated as a container's would be.
 ///
 /// # Safety
@@ -931,26 +964,28 @@ unsafe fn deserialize_graphics(
     let _scope = owner_scope(Owner::TitleGraphics);
     let call = pipeline_stats::Call::start();
     let d = read(desc).ok_or((E_INVALIDARG, String::new()))?;
+    if capture::enabled() {
+        // SAFETY: the caller's contract.
+        unsafe { capture_graphics(&d) };
+    }
     if let Some(what) = d.unbuilt() {
         return Err((E_NOTIMPL, format!("the serialized pipeline has {what}, which the Core doesn't build yet")));
     }
     // SAFETY (each block): the caller's contract.
-    let (registers, pipeline, vertex, pixel) = unsafe {
+    let s = unsafe {
         let pixel = if d.pixel == serialized::StageBlocks::default() {
             None
         } else {
             Some((serialized_block(d.pixel.code, "pixel code")?, serialized_block(d.pixel.metadata, "pixel metadata")?))
         };
-        (
+        serialized::graphics(
             serialized_block(d.registers, "registers")?,
             serialized_block(d.pipeline, "pipeline words")?,
             (serialized_block(d.vertex.code, "vertex code")?, serialized_block(d.vertex.metadata, "vertex metadata")?),
             pixel,
         )
-    };
-    capture::capture_pipeline(&capture::Pipeline::Graphics { registers, pipeline, vertex, pixel });
-    let s =
-        serialized::graphics(registers, pipeline, vertex, pixel).map_err(|why| (E_NOTIMPL, format!("the serialized pipeline: {why}")))?;
+    }
+    .map_err(|why| (E_NOTIMPL, format!("the serialized pipeline: {why}")))?;
     // SAFETY: the caller's contract.
     let root_signature = unsafe { title_root(d.root_signature as *mut c_void) }?;
     let device = device_of(p)?;

@@ -28,10 +28,11 @@ pub struct Census {
     pub pipelines: u64,
     pub pipeline_duplicates: u64,
     pub pipeline_failed: BTreeMap<String, u64>,
-    /// Programs of serialized pipelines counted, and those another pipeline already held: the same program with the
-    /// same inputs to the translator (the translation cache's key), as a pixel program many pipelines share.
+    /// Programs of serialized pipelines counted: those no container or pipeline before held.
     pub pipeline_programs: u64,
-    pub pipeline_program_duplicates: u64,
+    /// Native programs found again, in a container or a pipeline, and not counted again: the same program with the same
+    /// inputs to the translator (the translation cache's key), as a pixel program many pipelines share.
+    pub program_duplicates: u64,
     pub forms: BTreeMap<&'static str, u64>,
     /// Native programs by hardware stage and wave size ("cs w64").
     pub programs: BTreeMap<String, u64>,
@@ -48,6 +49,7 @@ pub struct Census {
     pub undecoded: BTreeMap<String, (u64, u64)>,
     /// Native programs whose every word decoded.
     pub decoded_programs: u64,
+    /// Distinct native programs, from containers and pipelines alike ([`Census::program_duplicates`]).
     pub native_programs: u64,
     /// Native programs that didn't go into blocks, by reason.
     pub cfg_failed: BTreeMap<String, u64>,
@@ -171,6 +173,12 @@ impl Census {
         }
     }
 
+    /// Counts a serialized pipeline's file that wasn't read, by why.
+    pub fn pipeline_unread(&mut self, why: &str) {
+        self.pipelines += 1;
+        *self.pipeline_failed.entry(without_numbers(why)).or_default() += 1;
+    }
+
     /// Adds a serialized pipeline's file once per distinct file: `parse` gives its programs, or why it holds none, which
     /// is counted in [`Census::pipeline_failed`]. Each program is counted and translated as a container's is, once per
     /// distinct program across every pipeline.
@@ -185,20 +193,20 @@ impl Census {
         match parse(file) {
             Ok(programs) => {
                 for (n, params) in &programs {
-                    if self.seen_programs.insert(crate::cache::key(n, params.as_deref(), &[])) {
-                        self.pipeline_programs += 1;
-                        self.native(n, params.as_deref());
-                    } else {
-                        self.pipeline_program_duplicates += 1;
-                    }
+                    self.pipeline_programs += u64::from(self.native(n, params.as_deref()));
                 }
             }
             Err(why) => *self.pipeline_failed.entry(without_numbers(&why)).or_default() += 1,
         }
     }
 
-    /// Counts, decodes and translates one native program; `params` as [`crate::translate::translate_vertex`] takes them.
-    fn native(&mut self, n: &NativeProgram, params: Option<&[(u8, u8)]>) {
+    /// Counts, decodes and translates one native program, unless it was counted already, and returns whether it was new;
+    /// `params` as [`crate::translate::translate_vertex`] takes them.
+    fn native(&mut self, n: &NativeProgram, params: Option<&[(u8, u8)]>) -> bool {
+        if !self.seen_programs.insert(crate::cache::key(n, params, &[])) {
+            self.program_duplicates += 1;
+            return false;
+        }
         *self.programs.entry(format!("{} w{}", n.stage.label(), n.wave.lanes())).or_default() += 1;
         self.native_dwords += n.code.len() as u64;
         self.native_programs += 1;
@@ -246,6 +254,7 @@ impl Census {
         if let StageIo::Ps { patches, .. } = &n.io {
             *self.export_patches.entry(patches.len()).or_default() += 1;
         }
+        true
     }
 }
 
@@ -372,12 +381,15 @@ fn where_in(code: &[u32], at: usize) -> String {
     format!("{inside} {before}, quarter {}", 1 + 4 * at / code.len().max(1))
 }
 
-/// A parse failure's text with each number in it as `n`, so failures alike count together and no value is shown.
+/// A parse failure's text with each number in it as `n`, so failures alike count together and no value is shown; a
+/// number that is part of a name (`VS_RSRC1`, `GFX10`) stays.
 fn without_numbers(why: &str) -> String {
     let mut out = String::with_capacity(why.len());
     let mut chars = why.chars().peekable();
+    let mut in_name = false;
     while let Some(c) = chars.next() {
-        if !c.is_ascii_digit() {
+        if !c.is_ascii_digit() || in_name {
+            in_name = c.is_ascii_alphanumeric() || c == '_';
             out.push(c);
             continue;
         }
@@ -446,13 +458,12 @@ impl fmt::Display for Census {
         let pipelines_failed: u64 = self.pipeline_failed.values().sum();
         writeln!(
             out,
-            "serialized pipelines {} ({} duplicates), parsed {}, failed {}; their programs {} ({} already in another)",
+            "serialized pipelines {} ({} duplicates), parsed {}, failed {}; new programs in them {}",
             self.pipelines,
             self.pipeline_duplicates,
             self.pipelines - pipelines_failed,
             pipelines_failed,
             self.pipeline_programs,
-            self.pipeline_program_duplicates
         )?;
         line(&mut out, "serialized pipelines failed", self.pipeline_failed.iter().map(|(k, n)| (k.clone(), *n)).collect())?;
         line(&mut out, "forms", self.forms.iter().map(|(k, n)| (k.to_string(), *n)).collect())?;
@@ -465,6 +476,7 @@ impl fmt::Display for Census {
         if self.oversized > 0 {
             writeln!(out, "containers declaring over 16 MiB, not read: {}", self.oversized)?;
         }
+        writeln!(out, "native programs found again with the same inputs to the translator, counted once: {}", self.program_duplicates)?;
         writeln!(out, "native code {} KiB", self.native_dwords * 4 / 1024)?;
         writeln!(out, "decoded: {} of {} native programs entirely", self.decoded_programs, self.native_programs)?;
         writeln!(out, "in blocks: {} ({} with loops, {} indexing registers)", self.in_blocks, self.with_loops, self.indexed)?;
@@ -604,17 +616,20 @@ mod tests {
         census.add_pipeline(b"three", |_| Ok(vec![(a.clone(), Some(vec![(0, 0)]))]));
         census.add_pipeline(b"four", |_| Err("registers of 0x20 bytes, not 0x1c".into()));
         census.add_pipeline(b"five", |_| Err("registers of 0x24 bytes, not 0x1c".into()));
-        assert_eq!((census.pipelines, census.pipeline_duplicates), (5, 1));
-        assert_eq!((census.pipeline_programs, census.pipeline_program_duplicates), (3, 1), "a with other links is its own");
+        census.pipeline_unread("a file over 16 MiB");
+        assert_eq!((census.pipelines, census.pipeline_duplicates), (6, 1));
+        assert_eq!((census.pipeline_programs, census.program_duplicates), (3, 1), "a with other links is its own");
         assert_eq!((census.native_programs, census.translated), (3, 3));
         assert_eq!(census.programs.get("cs w64"), Some(&3));
+        census.scan(&native_container(&[0xBF81_0000]));
+        census.scan(&native_container(&[0xBF81_0000, 0]));
+        assert_eq!((census.containers, census.native_programs, census.program_duplicates), (2, 4, 2), "{census}");
         let text = census.to_string();
-        assert!(
-            text.contains("serialized pipelines 5 (1 duplicates), parsed 3, failed 2; their programs 3 (1 already in another)"),
-            "{text}"
-        );
-        assert!(text.contains("serialized pipelines failed: registers of n bytes, not n 2"), "{text}");
+        assert!(text.contains("serialized pipelines 6 (1 duplicates), parsed 3, failed 3; new programs in them 3"), "{text}");
+        assert!(text.contains("serialized pipelines failed: a file over n MiB 1, registers of n bytes, not n 2"), "{text}");
+        assert!(text.contains("found again with the same inputs to the translator, counted once: 2"), "{text}");
         assert_eq!(without_numbers("a thread group of [0, 8, 1] at 0x1fA, 12"), "a thread group of [n, n, n] at n, n");
+        assert_eq!(without_numbers("VS_RSRC1 = 0x3, GFX10 x2"), "VS_RSRC1 = n, GFX10 x2");
     }
 
     #[test]

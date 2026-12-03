@@ -130,6 +130,20 @@ fn what_isnt_translated_is_refused_by_name() {
     assert_eq!(translate(&p).unwrap_err(), Refusal::Op(Op::SSendmsg));
 }
 
+#[test]
+fn dispatch_settings_the_host_cant_run_are_refused_by_name() {
+    let with = |rsrc2: u32, threads: [u32; 3]| {
+        let mut p = cs(assemble(vec![Item::I(sopp(Op::SEndpgm, 0))]), 0);
+        p.io = StageIo::Cs(ComputeIo { rsrc2, threads });
+        translate(&p)
+    };
+    assert!(with(2 << 11, [32, 32, 1]).is_ok(), "1024 threads, three thread ids");
+    assert_eq!(with(3 << 11, [64, 1, 1]).unwrap_err(), Refusal::Dispatch("thread ids of the reserved TIDIG_COMP_CNT 3"));
+    let over = Refusal::Dispatch("a thread group over the host's 1024 threads");
+    assert_eq!(with(0, [1025, 1, 1]).unwrap_err(), over);
+    assert_eq!(with(0, [u32::MAX, u32::MAX, u32::MAX]).unwrap_err(), over, "no product overflows");
+}
+
 /// VOP3 `v_fmac_f16` with `opsel` on its destination or third source is refused: which half the implicit accumulator
 /// reads then is unknown on GFX10, and LLVM never emits it.
 #[test]
