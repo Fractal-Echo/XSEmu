@@ -38,19 +38,13 @@ fn answer(class: u128) -> Answer {
     }
 }
 
-static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+/// The sandbox and the title's save folder in it.
+static FOLDER: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
 
 /// The title's own save folder, in the sandbox (`<sandbox>\saves\<title id>`), once per process.
 /// Until it is set, the save classes fail.
-pub fn set_folder(folder: PathBuf) -> Result<(), String> {
-    FOLDER.set(folder).map_err(|_| "the save folder is already set".to_owned())
-}
-
-/// Persistent local storage: `<save folder>\pls\`, made on first use.
-fn pls_folder() -> Option<String> {
-    let folder = FOLDER.get()?.join("pls");
-    std::fs::create_dir_all(&folder).ok()?;
-    Some(format!("{}\\", folder.to_str()?.trim_end_matches(['\\', '/'])))
+pub fn set_folder(sandbox: PathBuf, folder: PathBuf) -> Result<(), String> {
+    FOLDER.set((sandbox, folder)).map_err(|_| "the save folder is already set".to_owned())
 }
 
 /// The bytes the files under `folder` hold.
@@ -94,7 +88,11 @@ mod win {
         vec![Export { family: "xgameruntime", name: "QueryApiImpl", address: query_api_impl as *const () as u64 }]
     }
 
+    /// The PC runtime's `QueryApiImpl`, only while the PC's runtime answers (`kernel.gameruntime`).
     fn host_query() -> Option<QueryApiImpl> {
+        if crate::game_runtime() != crate::GameRuntime::Host {
+            return None;
+        }
         let at = crate::host::lookup("xgameruntime.dll", Name::Name("QueryApiImpl"))?;
         // SAFETY: the PC runtime's `QueryApiImpl`, whose signature this is.
         Some(unsafe { std::mem::transmute::<u64, QueryApiImpl>(at) })
@@ -132,6 +130,25 @@ mod win {
                 None => NOT_SUPPORTED,
             },
         }
+    }
+
+    /// Persistent local storage: `<save folder>\pls\`, made on first use. None when a folder on
+    /// the way is a junction or link, which could lead out of the sandbox.
+    fn pls_folder() -> Option<String> {
+        let (sandbox, folder) = FOLDER.get()?;
+        pls_in(sandbox, folder)
+    }
+
+    fn pls_in(sandbox: &std::path::Path, folder: &std::path::Path) -> Option<String> {
+        let windows = |p: &std::path::Path| Some(p.to_str()?.replace('/', "\\").trim_end_matches('\\').to_owned());
+        let (base, pls) = (windows(sandbox)?, folder.join("pls"));
+        let path = windows(&pls)?;
+        let inside = path.strip_prefix(&base).is_some_and(|rest| rest.starts_with('\\'));
+        if !inside || crate::files::crosses_link(&base, &path) {
+            return None;
+        }
+        std::fs::create_dir_all(&pls).ok()?;
+        (!crate::files::crosses_link(&base, &path)).then(|| format!("{path}\\"))
     }
 
     /// `IXPersistentLocalStorageImpl3`: `IUnknown`, then the family's functions in order.
@@ -349,7 +366,7 @@ mod win {
         #[test]
         fn persistent_local_storage_is_a_folder_in_the_sandbox() {
             let root = std::env::temp_dir().join(format!("xsemu-saves-{}", std::process::id()));
-            let _ = set_folder(root.join("1A2B3C4D"));
+            let _ = set_folder(root.clone(), root.join("saves").join("1A2B3C4D"));
             let pls = (&raw const PLS).cast_mut().cast::<c_void>();
             let mut size = 0;
             // SAFETY: the object and out-pointers of this test.
@@ -361,7 +378,7 @@ mod win {
                 assert_eq!(get_path(pls, size, path.as_mut_ptr(), &mut used), S_OK);
                 assert_eq!((used, path[size - 1]), (size, 0));
                 let path = std::str::from_utf8(&path[..size - 1]).unwrap();
-                let expected = FOLDER.get().unwrap().join("pls");
+                let expected = FOLDER.get().unwrap().1.join("pls");
                 assert_eq!(path, format!("{}\\", expected.display()));
                 assert!(expected.is_dir());
                 std::fs::write(expected.join("a.bin"), [0u8; 100]).unwrap();
@@ -373,6 +390,23 @@ mod win {
                 assert_eq!(mount_for_package(pls, c"Other.Title".as_ptr().cast(), &mut handle), E_NOTIMPL);
                 assert!(handle.is_null());
             }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn persistent_local_storage_never_follows_a_junction_out_of_the_sandbox() {
+            let root = std::env::temp_dir().join(format!("xsemu-saves-junction-{}", std::process::id()));
+            let (sandbox, outside) = (root.join("sandbox"), root.join("outside"));
+            std::fs::create_dir_all(sandbox.join("saves")).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            let link = sandbox.join("saves").join("1A2B3C4D");
+            let made = std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(&link).arg(&outside).output().unwrap();
+            assert!(made.status.success(), "mklink /J");
+            assert_eq!(pls_in(&sandbox, &link), None);
+            assert!(!outside.join("pls").exists(), "nothing made through the junction");
+            assert!(pls_in(&sandbox, &sandbox.join("saves").join("ABCD")).is_some());
+            assert_eq!(pls_in(&sandbox, &root.join("elsewhere")), None, "outside the sandbox");
+            let _ = std::fs::remove_dir(&link);
             let _ = std::fs::remove_dir_all(&root);
         }
     }

@@ -84,7 +84,7 @@ pub fn start(game: &Path, reserved: Reserved, sandbox: &Path, confine: fn(&Path)
     let id = if package.title_id.is_empty() { &package.identity } else { &package.title_id };
     if !id.is_empty() && !id.starts_with('.') && id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
         // One title per process: a second start keeps the first title's folder.
-        let _ = xsemu_kernel::gameruntime::set_folder(sandbox.join("saves").join(id));
+        let _ = xsemu_kernel::gameruntime::set_folder(sandbox.clone(), sandbox.join("saves").join(id));
     }
     std::env::set_current_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     confine(&sandbox)?;

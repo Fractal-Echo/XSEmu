@@ -294,7 +294,7 @@ fn host_path(path: Option<String>, used: Use) -> Result<(Vec<u16>, Place), u32> 
 /// Whether a folder or file on the way from `base` down to `mapped` is a junction or link, which
 /// would lead outside the package or the sandbox. The title can't make one (the reparse-point
 /// controls are refused, link creation is withheld), so the ones it could meet are the PC's own.
-fn crosses_link(base: &str, mapped: &str) -> bool {
+pub(crate) fn crosses_link(base: &str, mapped: &str) -> bool {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     let Some(rest) = mapped.get(base.len()..) else { return true };
     let mut at = base.to_owned();
