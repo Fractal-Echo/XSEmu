@@ -192,6 +192,10 @@ fn the_reference_takes_16_bit_halves_and_keeps_the_other_half() {
         let (cmp_vcc, kept) = (d[28], d[27]);
         assert_eq!(cmp_vcc, if t & 3 == 1 { 9 } else { 0 }, "v_cmp_eq_u16 into VCC");
         assert_eq!(kept, if t & 3 != 2 { 7 } else { z }, "v_cmpx_ne_u16 into EXEC");
+    }
+}
+
+#[test]
 fn the_reference_loads_and_stores_bytes_and_shorts_as_the_console_does() {
     let case = cases().into_iter().find(|c| c.name == "sub-dword-64").unwrap();
     let ran = case.reference().unwrap();
