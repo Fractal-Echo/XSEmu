@@ -293,37 +293,44 @@ fn shape(kind: u32) -> Option<(usize, usize)> {
     })
 }
 
-/// A pipeline-state stream's subobjects in order, each its type and value. Each is its type, then its value at the
-/// value's alignment, the whole padded to 8 bytes. A type whose layout isn't known ends the stream with `E_NOTIMPL` for
-/// the console's own (its pixel-shader options, depth-stencil options, graphics and compute shader limits and
-/// tessellation parameters), else `E_INVALIDARG`.
-pub fn subobjects(stream: &[u8]) -> Result<Vec<(u32, &[u8])>, Refused> {
-    let mut out = Vec::new();
+/// A pipeline-state stream's subobjects in order, each its type and value, without allocating. Each is its type, then
+/// its value at the value's alignment, the whole padded to 8 bytes. A type whose layout isn't known ends the stream with
+/// `E_NOTIMPL` for the console's own (its pixel-shader options, depth-stencil options, graphics and compute shader
+/// limits and tessellation parameters), else `E_INVALIDARG`.
+pub fn subobjects(stream: &[u8]) -> impl Iterator<Item = Result<(u32, &[u8]), Refused>> {
     let mut at = 0;
-    while at < stream.len() {
-        let Some(kind) = u32_at(stream, at) else { return refuse(E_INVALIDARG, "the stream ends inside a subobject") };
-        let Some((size, align)) = shape(kind) else {
-            return match kind {
-                0x19..=0x1d => refuse(E_NOTIMPL, format!("stream subobject {kind:#x}, one of the console's whose layout isn't known")),
-                _ => refuse(E_INVALIDARG, format!("unknown stream subobject {kind:#x}")),
+    std::iter::from_fn(move || {
+        if at >= stream.len() {
+            return None;
+        }
+        let next = (|| {
+            let Some(kind) = u32_at(stream, at) else { return refuse(E_INVALIDARG, "the stream ends inside a subobject") };
+            let Some((size, align)) = shape(kind) else {
+                return match kind {
+                    0x19..=0x1d => refuse(E_NOTIMPL, format!("stream subobject {kind:#x}, one of the console's whose layout isn't known")),
+                    _ => refuse(E_INVALIDARG, format!("unknown stream subobject {kind:#x}")),
+                };
             };
-        };
-        let start = (at + 4).next_multiple_of(align);
-        let Some(v) = stream.get(start..start + size) else {
-            return refuse(E_INVALIDARG, format!("the stream ends inside subobject {kind:#x}"));
-        };
-        out.push((kind, v));
-        at = (start + size).next_multiple_of(8);
-    }
-    Ok(out)
+            let start = (at + 4).next_multiple_of(align);
+            let Some(v) = stream.get(start..start + size) else {
+                return refuse(E_INVALIDARG, format!("the stream ends inside subobject {kind:#x}"));
+            };
+            at = (start + size).next_multiple_of(8);
+            Ok((kind, v))
+        })();
+        if next.is_err() {
+            at = stream.len();
+        }
+        Some(next)
+    })
 }
 
 /// Reads a graphics pipeline-state stream, checked. Subobjects the stream doesn't hold keep the PC's defaults: no
 /// blending, writes of every channel, every sample, solid back-face culling with depth clip, depth testing with
-/// `LESS`, stencil off, one sample.
+/// `LESS`, stencil off, triangles, one sample.
 pub fn stream(stream: &[u8]) -> Result<Graphics, Refused> {
     use subobject::*;
-    let mut g = Graphics { sample_mask: u32::MAX, samples: [1, 0], ..Graphics::default() };
+    let mut g = Graphics { sample_mask: u32::MAX, samples: [1, 0], topology: 3, ..Graphics::default() };
     g.blend.targets = [TargetBlend {
         src: 2,
         dst: 1,
@@ -339,7 +346,8 @@ pub fn stream(stream: &[u8]) -> Result<Graphics, Refused> {
     let face = Face { fail: 1, depth_fail: 1, pass: 1, func: 8, read_mask: 0xFF, write_mask: 0xFF, _pad: [0; 2] };
     g.depth_stencil =
         DepthStencil { depth_enable: 1, depth_write_mask: 1, depth_func: 2, front: face, back: face, ..DepthStencil::default() };
-    for (kind, v) in subobjects(stream)? {
+    for sub in subobjects(stream) {
+        let (kind, v) = sub?;
         let w = |k: usize| u32_at(v, 4 * k).expect("in the subobject");
         let shader = || bytecode_at(v, 0).expect("in the subobject");
         match kind {
@@ -514,6 +522,7 @@ mod tests {
             (3, 0xFF, 0, 3, 0x0F, 1)
         );
         assert_eq!((g.sample_mask, g.samples, g.blend.targets[3].write_mask, g.blend.targets[3].src), (u32::MAX, [1, 0], 0xF, 2));
+        assert_eq!(g.topology, 3, "triangles");
 
         let mut vs = Vec::new();
         sub(&mut vs, VS, 8, &[0x2000, 0, 48, 0]);

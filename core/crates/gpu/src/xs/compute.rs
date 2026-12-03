@@ -114,7 +114,8 @@ pub fn compute_stream(stream: &[u8]) -> Result<ComputeStream, Refused> {
     use subobject::*;
     let mut out = ComputeStream { root_signature: 0, cs: 0, cs_bytes: 0 };
     let mut seen_cs = false;
-    for (kind, v) in super::graphics::subobjects(stream)? {
+    for sub in super::graphics::subobjects(stream) {
+        let (kind, v) = sub?;
         let u64_at = |at: usize| u64::from_le_bytes(v[at..at + 8].try_into().expect("in the subobject"));
         match kind {
             ROOT_SIGNATURE => out.root_signature = u64_at(0),
