@@ -197,6 +197,9 @@ impl Census {
                         let key = format!("{} hwreg {id} [{offset}:{}]{value}", inst.op.name(), offset + size);
                         *self.hwregs.entry(key).or_default() += 1;
                     }
+                    Fields::Sopp { simm16 } if matches!(inst.op.name(), "s_denorm_mode" | "s_round_mode") => {
+                        *self.hwregs.entry(format!("{} {simm16:#x}", inst.op.name())).or_default() += 1;
+                    }
                     _ => {}
                 }
             }
