@@ -289,7 +289,10 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
             let (host, cache) = mapping(protect);
             let budget = TITLE_MEMORY.saturating_sub(GIVEN.load(Ordering::Relaxed) + title_used());
             return match physical::commit(start, stop - start, host, cache, budget) {
-                Ok(()) => start,
+                Ok(()) => {
+                    PEAK.fetch_max(title_used(), Ordering::Relaxed);
+                    start
+                }
                 Err(code) => fail(code, 0),
             };
         }
@@ -373,29 +376,35 @@ extern "system" fn virtual_protect(address: *const c_void, size: usize, new: u32
     if old.is_null() {
         return fail(ERROR_NOACCESS, 0);
     }
-    let (start, end) = (address as u64 / 0x1000 * 0x1000, round_up(address as u64 + size as u64, 0x1000));
-    let pieces = {
+    const ERROR_INVALID_ADDRESS: u32 = 487;
+    let Some(end) = (address as u64).checked_add(size as u64) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    let (start, end) = (address as u64 / 0x1000 * 0x1000, round_up(end, 0x1000));
+    let remappable = {
         let all = reservations();
-        holding(&all, start).filter(|b| size != 0 && all[b].remappable && end <= b + all[b].len).is_some()
+        holding(&all, start).is_some_and(|b| size != 0 && all[&b].remappable && end <= b + all[&b].len)
     };
-    // A remappable reservation's pieces are host allocations of their own: each is protected in turn.
-    let mut at = if pieces { start } else { address as u64 };
-    let stop = if pieces { end } else { address as u64 + size as u64 };
-    let mut first = None;
-    loop {
-        let mut m = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: queries this process's own address space into `m`.
-        let piece = if pieces && unsafe { VirtualQuery(Some(at as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0 {
-            (m.BaseAddress as u64 + m.RegionSize as u64).min(stop)
-        } else {
-            stop
-        };
-        let Ok(before) = watch::virtual_protect(at, piece - at, new) else { return 0 };
-        first.get_or_insert(before);
-        at = piece;
-        if at >= stop {
-            break;
+    // A remappable reservation's pieces are host allocations of their own: each is protected in
+    // turn, once all of them are found committed.
+    let mut pieces = vec![(address as u64, size as u64)];
+    if remappable {
+        pieces.clear();
+        let mut at = start;
+        while at < end {
+            let mut m = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: queries this process's own address space into `m`.
+            let found = unsafe { VirtualQuery(Some(at as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+            if !found || m.State != MEM_COMMIT {
+                return fail(ERROR_INVALID_ADDRESS, 0);
+            }
+            let piece = (m.BaseAddress as u64 + m.RegionSize as u64).min(end);
+            pieces.push((at, piece - at));
+            at = piece;
         }
+    }
+    let mut first = None;
+    for (at, len) in pieces {
+        let Ok(before) = watch::virtual_protect(at, len, new) else { return 0 };
+        first.get_or_insert(before);
     }
     // SAFETY: the title's out-parameter, checked non-null.
     unsafe { old.write(first.unwrap_or_default()) };
@@ -1477,7 +1486,9 @@ mod tests {
         let commit = |at: u64, len: usize| {
             xmem_virtual_alloc(at as *mut c_void, len, MEM_COMMIT.0 | MEM_64K_PAGES, XMEM_GRAPHICS, RW | GPU_RW) as u64
         };
+        let before = graphics_ram();
         assert_eq!(commit(dest + 4 * PAGE, 0x2_0000), dest + 4 * PAGE);
+        assert!(graphics_ram() - before >= 0x2_0000, "charged to title.graphics");
         assert_eq!(read(dest + 5 * PAGE + 8), 0, "zeroed");
         // SAFETY: committed read-write above.
         unsafe { ((dest + 5 * PAGE + 8) as *mut u64).write(9) };
@@ -1489,6 +1500,10 @@ mod tests {
         assert_eq!(virtual_protect((dest + 4 * PAGE) as *const c_void, 0x2_0000, 0x02, &mut was), 1, "across both pieces");
         assert_eq!(was, RW);
         assert_eq!(query(dest + 5 * PAGE).protect & 0xff, 0x02);
+        assert_eq!(virtual_protect((dest + 3 * PAGE) as *const c_void, 0x2_0000, RW, &mut was), 0, "not with a piece uncommitted");
+        assert_eq!(query(dest + 4 * PAGE).protect & 0xff, 0x02, "which changes nothing");
+        assert_eq!(virtual_protect((dest + 4 * PAGE) as *const c_void, 0x2_0000, RW, &mut was), 1, "and raised again");
+        assert_eq!(was, 0x02);
         assert_eq!(query(dest + 4 * PAGE).allocation_base, dest);
         let small = xmem_virtual_alloc((dest + 6 * PAGE + 0x1000) as *mut c_void, 0x1000, MEM_COMMIT.0, XMEM_GRAPHICS, RW | GPU_RW);
         assert_eq!(small as u64, dest + 6 * PAGE, "a whole page of the reservation's");
@@ -1506,6 +1521,7 @@ mod tests {
         assert_eq!(read(dest + 2 * PAGE), 42, "the rest stays");
 
         assert_eq!(virtual_free(dest as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(graphics_ram(), before, "its section closed with its last page");
         assert_eq!(virtual_free(pool as *mut c_void, 0, MEM_RELEASE.0), 1);
         assert_eq!(xmem_free_physical_pages(1, page.as_ptr()), 1);
     }

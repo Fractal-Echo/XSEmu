@@ -22,7 +22,8 @@
 //!
 //! A graphics reservation of 64 KiB pages with nothing committed is a placeholder too, so the page
 //! pools can remap into it. The title's commits there are pages of the Core's own, allocated and
-//! mapped like the title's, so the memory stays sections the GPU can open whatever the pieces;
+//! from sections of their own charged to `title.graphics`, mapped like the title's, so the
+//! memory stays sections the GPU can open whatever the pieces;
 //! each is freed once no view of it is left (decommitted, or remapped over). A page given again
 //! after it was freed is zeroed when committed.
 
@@ -34,8 +35,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
-    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, SEC_COMMIT,
-    UnmapViewOfFile2, VIRTUAL_FREE_TYPE, VirtualFree, VirtualProtect, VirtualQuery,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, PAGE_EXECUTE_READWRITE, SEC_COMMIT, UnmapViewOfFile2, VIRTUAL_FREE_TYPE, VirtualFree,
+    VirtualQuery,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::PCWSTR;
@@ -63,6 +64,9 @@ struct Pool {
     mapped: u64,
     /// Which of its pages are allocated, a bit each.
     used: Vec<u64>,
+    /// Whose pages it holds: the title's (`title.heap`), or its graphics commits'
+    /// (`title.graphics`); the two never share a section.
+    owner: Owner,
     _charge: Charge,
 }
 
@@ -138,10 +142,9 @@ fn physical() -> std::sync::MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn host_protect(at: u64, len: u64, protect: u32) -> Result<(), u32> {
-    let mut was = PAGE_PROTECTION_FLAGS::default();
-    // SAFETY: changes the protection of pages this module mapped.
-    unsafe { VirtualProtect(at as *const c_void, len as usize, PAGE_PROTECTION_FLAGS(protect), &mut was) }.map_err(|_| last_error())
+/// Gives the committed page at `at` the title's protection `protect`, as its `VirtualProtect`.
+fn title_protect(at: u64, protect: u32) -> Result<(), u32> {
+    watch::virtual_protect(at, PAGE, protect).map(|_| ()).map_err(|e| e.code().0 as u32 & 0xffff)
 }
 
 impl Physical {
@@ -152,7 +155,7 @@ impl Physical {
     }
 
     /// A section of `pages` page numbers, at the lowest free page numbers that fit.
-    fn new_pool(&mut self, pages: u64) -> Result<u64, u32> {
+    fn new_pool(&mut self, pages: u64, owner: Owner) -> Result<u64, u32> {
         let mut first = FIRST;
         for (&start, pool) in &self.pools {
             if start - first >= pages {
@@ -182,7 +185,8 @@ impl Physical {
             section: section.0 as usize,
             mapped: 0,
             used: vec![0; pages.div_ceil(64) as usize],
-            _charge: charge_section(Owner::TitleHeap, bytes),
+            owner,
+            _charge: charge_section(owner, bytes),
         };
         self.pools.insert(first, pool);
         Ok(first)
@@ -193,6 +197,11 @@ impl Physical {
     /// big, the bigger of what one has free and what the budget allows; fewer than asked then,
     /// and an error if none could be had.
     fn allocate(&mut self, count: u64, clusters: bool, budget: u64) -> Result<Vec<u64>, u32> {
+        self.take(Owner::TitleHeap, count, clusters, budget)
+    }
+
+    /// [`Physical::allocate`] from `owner`'s sections.
+    fn take(&mut self, owner: Owner, count: u64, clusters: bool, budget: u64) -> Result<Vec<u64>, u32> {
         if count == 0 || (clusters && !count.is_multiple_of(CLUSTER)) {
             return Err(ERROR_INVALID_PARAMETER);
         }
@@ -200,7 +209,7 @@ impl Physical {
         let roomiest = self
             .pools
             .iter()
-            .filter(|_| !clusters)
+            .filter(|(_, p)| !clusters && p.owner == owner)
             .map(|(&first, p)| (p.free_pages(), first))
             .filter(|&(free, _)| free > 0)
             .max_by_key(|&(free, first)| (free, std::cmp::Reverse(first)));
@@ -210,7 +219,7 @@ impl Physical {
             // All of them from one, or, short of budget, more than a new section could give.
             Some((_, first)) if free >= count || free >= fresh => first,
             _ if fresh == 0 => return Err(ERROR_NOT_ENOUGH_MEMORY),
-            _ => match self.new_pool(fresh) {
+            _ => match self.new_pool(fresh, owner) {
                 Ok(first) => first,
                 Err(code) => roomiest.map(|(_, first)| first).ok_or(code)?,
             },
@@ -425,8 +434,10 @@ impl Physical {
     }
 
     /// Commits [at, at + len), whole pages of a graphics reservation, with the host protection
-    /// `protect`: pages already committed there get it, every placeholder piece a page of its own,
-    /// zeroed, from at most `budget` bytes more. Refused where a page pool's page is remapped.
+    /// `protect`: pages already committed there get it, every placeholder piece a page of its own
+    /// from the commits' sections, zeroed, from at most `budget` bytes more. Refused where a page
+    /// pool's page is remapped. Each is mapped with every access and then given `protect`, so the
+    /// title can raise it again later, and pages armed for write tracking stay armed.
     fn commit(&mut self, at: u64, len: u64, protect: u32, cache: u32, budget: u64) -> Result<(), u32> {
         let mut again = Vec::new();
         let mut fresh = Vec::new();
@@ -438,7 +449,7 @@ impl Physical {
             }
         }
         if !fresh.is_empty() {
-            let given = self.allocate(fresh.len() as u64, false, budget)?;
+            let given = self.take(Owner::TitleGraphics, fresh.len() as u64, false, budget)?;
             given.iter().for_each(|&page| _ = self.committed.insert(page, 0));
             if given.len() < fresh.len() {
                 self.sweep();
@@ -446,12 +457,12 @@ impl Physical {
             }
             for (&va, &page) in fresh.iter().zip(&given) {
                 let dirty = self.dirty.remove(&page);
-                let placed = self.place(va, page, 1, if dirty { PAGE_READWRITE.0 } else { protect }, cache).and_then(|()| {
+                let placed = self.place(va, page, 1, PAGE_EXECUTE_READWRITE.0, cache).and_then(|()| {
                     if dirty {
-                        // SAFETY: the page just mapped read-write at `va`, all of it.
+                        // SAFETY: the page just mapped with every access at `va`, all of it.
                         unsafe { std::ptr::write_bytes(va as *mut u8, 0, PAGE as usize) };
                     }
-                    if dirty && protect != PAGE_READWRITE.0 { host_protect(va, PAGE, protect) } else { Ok(()) }
+                    title_protect(va, protect)
                 });
                 if let Err(code) = placed {
                     fresh.iter().take_while(|&&a| a != va).chain([&va]).for_each(|&a| _ = self.unmap(a));
@@ -460,7 +471,7 @@ impl Physical {
                 }
             }
         }
-        again.into_iter().try_for_each(|va| host_protect(va, PAGE, protect))
+        again.into_iter().try_for_each(|va| title_protect(va, protect))
     }
 
     /// Unmaps every view in [base, base + len), or none if one only partly is: a view is one
