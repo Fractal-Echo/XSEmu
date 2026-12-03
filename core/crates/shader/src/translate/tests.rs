@@ -487,14 +487,16 @@ fn pixel_programs_translate_to_valid_dxil() {
     check("pixel, upper-half lanes", &translate(&ps(lanes, Wave::W64, 0)).unwrap());
 }
 
-/// The line stipple coordinate, W's reciprocal, the front face and the ancillary word, read into a colour export, in
-/// both wave sizes.
+/// The line stipple coordinate, W, the front face and the ancillary word, read into a colour export, in both wave
+/// sizes; and the front face and the ancillary word (its sample index) in a program that runs per sample.
 #[test]
 fn pixel_system_values_translate_to_valid_dxil() {
     for wave in [Wave::W32, Wave::W64] {
         let code = assemble(vec![exp(0, 0xF, [2, 3, 4, 5], true), Item::I(sopp(Op::SEndpgm, 0))]);
-        let p = ps(code, wave, 1 << 1 | 1 << 7 | 1 << 11 | 1 << 12 | 1 << 13);
+        let p = ps(code.clone(), wave, 1 << 1 | 1 << 7 | 1 << 11 | 1 << 12 | 1 << 13);
         check(&format!("pixel system values {wave:?}"), &translate(&p).unwrap());
+        let per_sample = ps(code, wave, 1 << 0 | 1 << 12 | 1 << 13);
+        check(&format!("pixel system values per sample {wave:?}"), &translate(&per_sample).unwrap());
     }
 }
 

@@ -103,7 +103,8 @@ pub const IMAGE_TEXELS: u64 = IMAGE_TABLE + 0x1_0000;
 /// attributes the vertex shader exports, attribute `k` (input row `k`) at each of the triangle's three vertices. The
 /// VGPRs in `seeded` (barycentrics, whose last bits are the rasterizer's) start the reference with what the host's
 /// pixels held, taken from the dump: the program must not write them. `POS_FIXED_PT` alone, in `v0`, is `x`. The
-/// line stipple coordinate and `ANCILLARY` are 0, `POS_W_FLOAT` is the reciprocal of the pixel's clip-space W and
+/// line stipple coordinate and `ANCILLARY` are 0 (the draw is at pixel frequency), `POS_W_FLOAT` is the pixel's
+/// clip-space W and
 /// `FRONT_FACE` is 1.0 (the triangle is clockwise on screen, a front face).
 #[derive(Clone, Debug, Default)]
 pub struct Pixels {
@@ -404,12 +405,20 @@ impl Case {
     }
 
     /// A pixel case's system values against what the triangle gives each pixel: the barycentrics at its centre, to
-    /// 1e-4 (the perspective-correct ones only with `perspective`), and its fixed-point position.
+    /// 1e-4 (the perspective-correct ones only with `perspective`), its fixed-point position, clip-space W to 1e-4,
+    /// the front face and the line stipple and ancillary words, as [`Pixels`] says.
     pub fn check_inputs(&self, got: &[u32], perspective: bool) -> Result<(), String> {
         let Some(px) = &self.pixel else { return Ok(()) };
         let per = self.dump.len();
-        let fixed = (0..15).filter(|b| px.input_addr & (1 << b) != 0).map(|b| [2u8, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1][b]).sum();
-        if px.input_addr & (1 << 15) != 0
+        let vgpr_of = |bit: u32| {
+            (px.input_addr & (1 << bit) != 0).then(|| {
+                (0..bit)
+                    .filter(|b| px.input_addr & (1 << b) != 0)
+                    .map(|b| [2u8, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1][b as usize])
+                    .sum::<u8>()
+            })
+        };
+        if let Some(fixed) = vgpr_of(15)
             && let Some(slot) = self.dump.iter().position(|&o| o == Operand::Vgpr(fixed))
         {
             for t in 0..self.threads {
@@ -455,23 +464,15 @@ impl Case {
                 }
             }
         }
-        let vgpr_of = |bit: u32| {
-            (px.input_addr & (1 << bit) != 0).then(|| {
-                (0..bit)
-                    .filter(|b| px.input_addr & (1 << b) != 0)
-                    .map(|b| [2u8, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1][b as usize])
-                    .sum::<u8>()
-            })
-        };
         for t in 0..self.threads {
             let screen = draw::barycentrics([t as f32 + 0.5, 0.5], [crate::translate::PIXEL_DUMP_WIDTH, 1], false);
-            let w_rcp: f32 = (0..3).map(|k| screen[k] / draw::VERTICES[k][3]).sum();
+            let w = 1.0 / (0..3).map(|k| screen[k] / draw::VERTICES[k][3]).sum::<f32>();
             for (bit, name) in [(7, "LINE_STIPPLE"), (11, "POS_W_FLOAT"), (12, "FRONT_FACE"), (13, "ANCILLARY")] {
                 let Some(v) = vgpr_of(bit) else { continue };
                 let Some(slot) = self.dump.iter().position(|&o| o == Operand::Vgpr(v)) else { continue };
                 let got = got[t as usize * per + slot];
                 let ok = match bit {
-                    11 => (f32::from_bits(got) - w_rcp).abs() <= 1e-4 * w_rcp.abs(),
+                    11 => (f32::from_bits(got) - w).abs() <= 1e-4 * w.abs(),
                     12 => got == 1.0f32.to_bits(),
                     _ => got == 0,
                 };
@@ -2809,8 +2810,8 @@ fn interpolation() -> Vec<Case> {
 }
 
 /// The system values the console hands a pixel program besides the barycentrics and positions: the line stipple
-/// coordinate, the reciprocal of clip-space W, the front face's sign and the ancillary word, each seeded and checked
-/// against the triangle's, then read: W's reciprocal scaled, the face's sign multiplied in, and the stipple and
+/// coordinate, clip-space W, the front face's sign and the ancillary word, each seeded and checked against the
+/// triangle's, then read: W scaled, the face's sign multiplied in, and the stipple and
 /// ancillary words added as integers.
 fn system_values() -> Vec<Case> {
     use Operand::*;
