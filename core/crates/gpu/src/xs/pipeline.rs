@@ -681,7 +681,7 @@ const MAX_CHANGE_RECORDS: u32 = 16;
 
 /// `CreateDerivedGraphicsPipelineStateX(base, count, changes, iid, out)`: a pipeline running `base`'s programs with
 /// some of its state replaced. `changes` is an array of `count` records, each a `u32` kind and the state it replaces
-/// in [`graphics::CHANGE_STRIDE`] bytes ([`graphics::derive`]), applied in order. No record copies `base`; more than
+/// in [`graphics::CHANGE_STRIDE`] bytes ([`graphics::derive`]). No record copies `base`; more than
 /// [`MAX_CHANGE_RECORDS`] are refused by name.
 pub unsafe extern "system" fn create_derived_graphics_x(
     p: *mut Com<Device>,
@@ -751,9 +751,7 @@ unsafe fn derive_graphics(
         }
         // SAFETY: the caller's contract: `count` records, each `CHANGE_STRIDE` bytes.
         let records = unsafe { std::slice::from_raw_parts(changes.cast::<u8>(), count as usize * graphics::CHANGE_STRIDE) };
-        for record in records.as_chunks::<{ graphics::CHANGE_STRIDE }>().0 {
-            g = graphics::derive(g, record).map_err(refused)?;
-        }
+        g = graphics::derive(g, records).map_err(refused)?;
     }
     let device = device_of(p)?;
     let recipe = Recipe::Graphics(Arc::new(GraphicsRecipe { g, stages: source.stages.clone() }));
