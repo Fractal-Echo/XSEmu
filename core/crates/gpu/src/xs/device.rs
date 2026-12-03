@@ -113,6 +113,7 @@ impl Device {
             return;
         }
         let _scope = owner_scope(Owner::TitleGraphics);
+        let _placing = super::resource::placing();
         match Resource::placed_at(device, address, *desc, 0, None) {
             Ok(r) => {
                 let r = ComPtr::new(r);
@@ -642,6 +643,7 @@ unsafe extern "system" fn create_placed_x(
         }
         // SAFETY: as above.
         let clear = unsafe { clear.as_ref() };
+        let _placing = super::resource::placing();
         hand_resource(Resource::placed_at(me(p), address, *desc, state, clear), iid, out)
     })();
     // SAFETY: the title's inputs, read only to describe a failure.
@@ -1381,6 +1383,7 @@ unsafe extern "system" fn create_placed(
         };
         // SAFETY: the title's clear value, or null.
         let clear = unsafe { clear.as_ref() };
+        let _placing = super::resource::placing();
         hand_resource(Resource::placed_at(me(p), address, *desc, state, clear), iid, out)
     })();
     // SAFETY: the title's inputs, read only to describe a failure.

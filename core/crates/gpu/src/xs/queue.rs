@@ -272,6 +272,7 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, op
             if r.state.compare_exchange(PENDING, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_err() {
                 return;
             }
+            let _remapping = super::resource::remapping();
             let under = r.remaps.iter().find_map(|m| Some((m.at, super::resource::title_buffer_over(m.at, m.pages * PAGE)?)));
             if let Some((at, buffer)) = under {
                 let _ = r.done.send(Remapped::UnderBuffer(at, buffer));

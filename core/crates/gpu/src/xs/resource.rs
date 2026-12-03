@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -673,6 +673,18 @@ pub fn viewed_at(d: &D3D12_RESOURCE_DESC, address: u64) -> Viewed {
         samples: d.SampleDesc.Count,
         sw_mode: SW_LINEAR,
     }
+}
+
+/// Placements on title memory hold it shared from reading the pages' mapping until the resource is
+/// registered; a page remap holds it alone from its check for live buffers to its end.
+static PLACING: RwLock<()> = RwLock::new(());
+
+pub fn placing() -> RwLockReadGuard<'static, ()> {
+    PLACING.read().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn remapping() -> RwLockWriteGuard<'static, ()> {
+    PLACING.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The address of a live buffer placed on title memory over any of `[address, address + len)`: the
