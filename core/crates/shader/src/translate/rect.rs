@@ -1,7 +1,9 @@
-//! The geometry shader that draws a rectangle list: each rectangle comes as a triangle (v0, v1, v2) and goes out as a
-//! four-vertex strip with the fourth corner v3 = v1 + v2 - v0, every output extrapolated alike, the parallelogram the
-//! console's RECTLIST draws (radeonsi draws its rectangles as v0 a corner, v1 and v2 its neighbours). Its input and
-//! output signatures are the vertex program's output signature, read from that program's translation.
+//! The geometry shader that draws a rectangle list: each rectangle comes as a triangle (v0, v1, v2) with v1 the corner
+//! between v0 and v2, and goes out as a four-vertex strip with the fourth corner v3 = v0 + v2 - v1, every output
+//! extrapolated alike, the parallelogram the console's RECTLIST draws (Microsoft's PointSprites sample draws its
+//! sprites as rectangles (0,0), (1,0), (1,1)). The strip runs v0, v1, v3, v2: both triangles keep v0, v1, v2's
+//! winding and each starts at a corner the title gave. Its input signature is the vertex program's output signature,
+//! read from that program's translation.
 
 use super::{NU, RN, Types};
 use crate::container::{Dxbc, FourCC, Signature};
@@ -35,9 +37,9 @@ pub fn rect_gs(vertex: &[u8]) -> Result<Vec<u8>, String> {
                         vec![b.module.i32(4), b.module.i32(id as i64), b.module.i32(0), b.module.i8(c.into()), b.module.i32(v as i64)];
                     b.call(load, args)
                 });
-                let sum = b.bin(BinOp::Add, corners[1], corners[2]);
-                let fourth = b.bin(BinOp::Sub, sum, corners[0]);
-                values.push((id, c, ty, [corners[0], corners[1], corners[2], fourth]));
+                let sum = b.bin(BinOp::Add, corners[0], corners[2]);
+                let fourth = b.bin(BinOp::Sub, sum, corners[1]);
+                values.push((id, c, ty, [corners[0], corners[1], fourth, corners[2]]));
             }
             for c in e.cols..outputs[id].cols {
                 let zero = if ty == t.f32 { b.module.f32(0.0) } else { b.module.i32(0) };
