@@ -722,7 +722,7 @@ fn views(
                     Some(level) => reads_past_level_0(cx, srsrc, ssamp, level),
                     None => past_level_0(cx, srsrc),
                 };
-                let unfiltered = Filter::unfiltered(cx, ssamp);
+                let unfiltered = Filter::unfiltered(cx, ssamp, bound.gather);
                 past_level_0 = cx.b.bin(BinOp::Or, past_level_0, unfiltered);
                 let yes = cx.b.module.i1(true);
                 let within = cx.b.bin(BinOp::Xor, past_level_0, yes);
@@ -857,7 +857,10 @@ fn gathered_written(
 ) -> Vec<Value> {
     let undef = cx.b.module.undef(cx.t.i32);
     let taps = taps(cx, view, f, true, c, dim);
-    let border: Vec<Value> = border_colour(cx, f).into_iter().map(|b| cx.bitcast(b, cx.t.i32)).collect();
+    let border: Vec<Value> = border_colour(cx, f)
+        .into_iter()
+        .map(|b| if float { cx.bitcast(b, cx.t.i32) } else { cx.b.cast(CastOp::FPToSI, b, cx.t.i32) })
+        .collect();
     let texels: Vec<Value> = taps
         .iter()
         .map(|(at, inside, _)| {
@@ -1067,9 +1070,10 @@ impl Filter {
         Filter { linear, clamp, border }
     }
 
-    /// Whether the S# in SGPRs from `ssamp` asks for what [`filtered`] doesn't do: a MIN_LOD or LOD bias above 0, a min
-    /// or max reduction, or the border colour table.
-    fn unfiltered(cx: &mut Ctx<'_, '_>, ssamp: u8) -> Value {
+    /// Whether the S# in SGPRs from `ssamp` asks for what [`filtered`] or [`gathered_written`] doesn't do: unnormalized
+    /// coordinates, a MIN_LOD above 0 or the border colour table, and for a sample (not a gather, which neither biases
+    /// nor reduces) a LOD bias or a min or max reduction.
+    fn unfiltered(cx: &mut Ctx<'_, '_>, ssamp: u8, gather: bool) -> Value {
         let word = |cx: &mut Ctx<'_, '_>, k: u16| cx.get(Slot::from(ssamp) + k);
         let (w0, w1, w2, w3) = (word(cx, 0), word(cx, 1), word(cx, 2), word(cx, 3));
         let any = |cx: &mut Ctx<'_, '_>, w: Value, mask: u32| {
@@ -1078,15 +1082,20 @@ impl Filter {
             let zero = cx.i32(0);
             cx.b.cmp(Pred::INe, v, zero)
         };
-        let reduction = any(cx, w0, 3 << 29);
+        let unnormalized = any(cx, w0, 1 << 15);
         let min_lod = any(cx, w1, 0xFFF);
-        let bias = any(cx, w2, 0x3FFF);
         let mask = cx.i32(3 << 30);
         let table = cx.b.bin(BinOp::And, w3, mask);
         let table = cx.b.cmp(Pred::IEq, table, mask);
-        let a = cx.b.bin(BinOp::Or, reduction, min_lod);
-        let b = cx.b.bin(BinOp::Or, bias, table);
-        cx.b.bin(BinOp::Or, a, b)
+        let a = cx.b.bin(BinOp::Or, unnormalized, min_lod);
+        let mut unfiltered = cx.b.bin(BinOp::Or, a, table);
+        if !gather {
+            let reduction = any(cx, w0, 3 << 29);
+            let bias = any(cx, w2, 0x3FFF);
+            let b = cx.b.bin(BinOp::Or, reduction, bias);
+            unfiltered = cx.b.bin(BinOp::Or, unfiltered, b);
+        }
+        unfiltered
     }
 }
 
