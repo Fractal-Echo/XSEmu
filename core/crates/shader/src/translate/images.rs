@@ -1,8 +1,10 @@
 //! Images (MIMG), heap-indexed (`crate::binding`): an image's T# is traced to the scalar load that read it from a table
-//! or heap root parameter ([`super::descriptors`]), and the image is reached as `ResourceDescriptorHeap[r]`, `r` read
+//! or heap root parameter, or to the loads that did on different paths, whose place the translation follows as the
+//! program runs ([`super::descriptors`], [`Place`]), and the image is reached as `ResourceDescriptorHeap[r]`, `r` read
 //! from the resource remap once per wave (`WaveReadLaneFirst`: its index comes from SGPRs, so it is the same in every
 //! lane), plus `uav_offset` for the write view. A T# traced anywhere else is refused by name: an image has no
-//! memory-addressed form.
+//! memory-addressed form, and one the code builds from constants would need a view the host makes from its words at
+//! pipeline creation (a null descriptor, all zeros, one that reads 0 and drops writes).
 //!
 //! `image_load` and `image_load_mip` read the read view and `image_store` and the 32-bit image atomics write the write
 //! view, of 1D, 2D, 3D and 1D and 2D array images; the T#'s DST_SEL is the read view's mapping. A load from an image
@@ -27,7 +29,7 @@
 
 use std::collections::HashMap;
 
-use super::descriptors::{Origin, constant, trace};
+use super::descriptors::{Bank, Follows, Origin, constant, follow, trace};
 use super::formats::{SINT, UINT, element};
 use super::{Ctx, NU, PlaceSampler, RN, RO, Refusal, Result, Slot, Type, Value};
 use crate::binding::{MAX_TABLES, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE};
@@ -42,13 +44,10 @@ use crate::isa::{Fields, Mimg, Op};
 /// Why a static sampler is refused where the host can't place it, which may change from one creation to the next.
 pub(super) const UNPLACED: &str = "a static sampler the host can't make";
 
-/// Where an image instruction's T# is: root slot `k`, `offset` bytes in, plus the SGPR offset of the load at `load`
-/// (block and index) when it has one; and which of the image's views it goes through.
+/// Where an image instruction's T# is, and which of the image's views it goes through.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Bound {
-    pub k: u32,
-    offset: i64,
-    load: Option<(usize, usize)>,
+    pub place: Place,
     pub view: View,
     /// A sample's or a gather's S#.
     pub sampler: Option<SamplerAt>,
@@ -56,12 +55,45 @@ pub(super) struct Bound {
     pub gather: bool,
 }
 
+/// Every image instruction's [`Bound`], by block and index.
+pub(super) type Bounds = HashMap<(usize, usize), Bound>;
+
+/// Where a descriptor read from a table or heap is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Place {
+    /// Root slot `k`'s table or heap, `offset` bytes in, plus the SGPR offset of the load at `load` (block and index)
+    /// when it has one.
+    At { k: u32, offset: i64, load: Option<(usize, usize)> },
+    /// Whichever load reached it as the program runs ([`Origin::Followed`]): its remap position is in the shadow
+    /// register `shadow`, from loads through root slots `ks`, at the root slots and byte offsets `at` where no load
+    /// has an SGPR offset.
+    Followed { shadow: Slot, ks: Vec<u32>, at: Option<Vec<(u32, i64)>> },
+}
+
+impl Place {
+    /// The root slots it may be read through.
+    pub fn slots(&self) -> Vec<u32> {
+        match self {
+            Place::At { k, .. } => vec![*k],
+            Place::Followed { ks, .. } => ks.clone(),
+        }
+    }
+
+    /// Every root slot and constant byte offset it may be at, where none is at an SGPR offset.
+    fn candidates(&self) -> Option<Vec<(u32, i64)>> {
+        match self {
+            Place::At { k, offset, load: None } => Some(vec![(*k, *offset)]),
+            Place::At { .. } => None,
+            Place::Followed { at, .. } => at.clone(),
+        }
+    }
+}
+
 /// Where a sample's S# is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SamplerAt {
-    /// Read from root slot `k`'s table or sampler heap, `offset` bytes in plus the SGPR offset of the load at `load`
-    /// when it has one: `SamplerDescriptorHeap[sampler_remap[tables[k] + slot]]`.
-    Heap { k: u32, offset: i64, load: Option<(usize, usize)> },
+    /// Read from a table or sampler heap: `SamplerDescriptorHeap[sampler_remap[tables[k] + slot]]`.
+    Heap(Place),
     /// Constant in the code, as a static sampler compiles: the host sampler at this `SamplerDescriptorHeap` index, and
     /// the S#'s words.
     Static(u32, [u32; 4]),
@@ -166,19 +198,22 @@ pub(super) fn reads_sampler(op: Op) -> bool {
     is_sample(op) || gathers(op).is_some()
 }
 
-/// The T# of every image instruction this module takes, by block and index; refuses one that isn't heap-indexed. A
-/// load goes through the write view when a store reads its T# from the same constant offset of the same root slot,
-/// and through the read view when every store's is a different constant offset of that root slot. Otherwise (another
-/// root slot, which may reach the same heap, or an SGPR offset) the two are told apart as the program runs, by console
-/// slot: the same slot is the same descriptor. Two descriptors of one image that a dispatch reads and writes are a
-/// hazard D3D12 forbids, so a different slot reads the read view. A store at an SGPR offset can't be compared from a
-/// load, so a load beside one is refused by name, as is a mip load that may read the write view (it is one mip). A
+/// The T# of every image instruction this module takes, by block and index, and what following the descriptors chosen
+/// as the program runs takes; refuses one that isn't heap-indexed. A load goes through the write view when every place
+/// its T# may be is a constant offset of a root slot one store's may be at, and through the read view when every place the
+/// load's may be is a different constant offset of the root slot of every place each store's may be. Otherwise
+/// (another root slot, which may reach the same heap, an SGPR offset or a T# followed as the program runs) the two are
+/// told apart as the program runs, by console slot: the same slot is the same descriptor, and a store followed from
+/// several loads is at any of their places. Two descriptors of one image that a dispatch reads and writes are a hazard
+/// D3D12 forbids, so a different slot reads the read view. A store at an SGPR offset can't be compared from a load, so
+/// a load beside one is refused by name, as is a mip load that may read the write view (it is one mip). A
 /// sample from the same constant descriptor as a store is refused by name. One told apart as the program runs samples
 /// the read view, or at the store's slot filters the write view's texels in the shader as its S# says as the program runs
 /// ([`Filter`]), so it must be `image_sample_lz` or `image_sample_l`; others are refused by name. Its S# is constant (a
-/// static sampler, which `statics` places on the host) or read from a table or a sampler heap.
-pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut PlaceSampler<'_>) -> Result<HashMap<(usize, usize), Bound>> {
+/// static sampler, which `statics` places on the host) or read from a table or a sampler heap, by one load or followed.
+pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut PlaceSampler<'_>) -> Result<(Bounds, Follows)> {
     let mut found = Vec::new();
+    let mut follows = Follows::default();
     for (b, block) in sources.program.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             let Fields::Mimg(m) = &inst.fields else { continue };
@@ -186,23 +221,20 @@ pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut Plac
                 continue;
             }
             let dwords = if m.r128 { 4 } else { 8 };
-            let Origin::Indexed { param, root, load, offset, soffset, .. } = trace(sources, native, b as u32, i, m.srsrc, dwords) else {
-                return Err(Refusal::Form(inst.op, "a T# not read from a table or a resource heap"));
-            };
-            if root == RootType::SamplerHeap {
-                return Err(Refusal::Form(inst.op, "a T# read from a sampler heap"));
+            let origin = trace(sources, native, b as u32, i, m.srsrc, dwords);
+            if matches!(origin, Origin::Other(_))
+                && let Some(words) = constant(sources, b as u32, i, m.srsrc, dwords)
+            {
+                let why = if words.iter().all(|&w| w == 0) { NULL_T } else { CONSTANT_T };
+                return Err(Refusal::Form(inst.op, why));
             }
-            let k = u32::from(native.layout[param].slot);
-            if k as usize >= MAX_TABLES {
-                return Err(Refusal::Form(inst.op, "a T# from a root slot past the bindings' tables"));
-            }
-            if soffset.is_none() && (offset < 0 || offset % i64::from(RESOURCE_STRIDE) != 0) {
-                return Err(Refusal::Form(inst.op, "a T# between heap slots"));
-            }
-            let load = soffset.map(|_| (load.0 as usize, load.1));
+            let place = place_of(native, origin, m.srsrc, Bank::Resource, &mut follows).map_err(|why| Refusal::Form(inst.op, why))?;
             let view = if writes(inst.op) { View::Write } else { View::Read };
-            let sampler = if reads_sampler(inst.op) { Some(sampler_of(sources, native, (b, i), inst.op, m.ssamp, statics)?) } else { None };
-            found.push(((b, i), inst.op, Bound { k, offset, load, view, sampler, gather: gathers(inst.op).is_some() }));
+            let sampler = match reads_sampler(inst.op) {
+                true => Some(sampler_of(sources, native, (b, i), inst.op, m.ssamp, statics, &mut follows)?),
+                false => None,
+            };
+            found.push(((b, i), inst.op, Bound { place, view, sampler, gather: gathers(inst.op).is_some() }));
         }
     }
     let stores: Vec<Bound> = found.iter().filter(|(_, op, _)| writes(*op)).map(|(_, _, b)| b.clone()).collect();
@@ -210,16 +242,26 @@ pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut Plac
         if writes(*op) {
             continue;
         }
-        let constant = |s: &Bound| s.k == at.k && s.load.is_none() && at.load.is_none();
-        let maybe: Vec<&Bound> = stores.iter().filter(|s| !constant(s) || s.offset == at.offset).collect();
-        at.view = if maybe.iter().any(|s| constant(s)) {
+        let mine = at.place.candidates();
+        let apart = |s: &Bound| match (&mine, s.place.candidates()) {
+            (Some(mine), Some(theirs)) => mine.iter().all(|&(k, o)| theirs.iter().all(|&(tk, to)| tk == k && to != o)),
+            _ => false,
+        };
+        let maybe: Vec<&Bound> = stores.iter().filter(|s| !apart(s)).collect();
+        let among = |s: &Bound| match (&mine, s.place.candidates()) {
+            (Some(mine), Some(theirs)) => mine.iter().all(|m| theirs.contains(m)),
+            _ => false,
+        };
+        at.view = if maybe.iter().any(|s| among(s)) {
             View::Write
         } else if maybe.is_empty() {
             View::Read
-        } else if maybe.iter().any(|s| s.load.is_some()) {
-            return Err(Refusal::Form(*op, "a load beside a store through a T# at an SGPR offset"));
+        } else if let Some(stores) = maybe.iter().map(|s| s.place.candidates()).collect::<Option<Vec<_>>>() {
+            View::WriteIfStoredAt(stores.concat())
+        } else if maybe.iter().any(|s| matches!(s.place, Place::Followed { .. })) {
+            return Err(Refusal::Form(*op, "a load beside a store through a T# chosen as the program runs at an SGPR offset"));
         } else {
-            View::WriteIfStoredAt(maybe.iter().map(|s| (s.k, s.offset)).collect())
+            return Err(Refusal::Form(*op, "a load beside a store through a T# at an SGPR offset"));
         };
         match at.view {
             View::Write if *op == Op::ImageLoadMip => {
@@ -243,7 +285,78 @@ pub(super) fn bind(sources: &Sources, native: &NativeProgram, statics: &mut Plac
             _ => {}
         }
     }
-    Ok(found.into_iter().map(|(at, _, b)| (at, b)).collect())
+    Ok((found.into_iter().map(|(at, _, b)| (at, b)).collect(), follows))
+}
+
+/// Why a T# of constant zeros is refused: a null descriptor, which the hardware reads as 0 and writes nowhere through.
+const NULL_T: &str = "a T# of constant zeros (a null descriptor)";
+/// Why a T# the code builds from other constants is refused: an image at a fixed address, which would need a view the
+/// host makes from the words at pipeline creation, as it does a static sampler.
+const CONSTANT_T: &str = "a T# built from constants (an image at a fixed address)";
+
+/// The refusals of a descriptor of each bank that isn't heap-indexed: not from a table or heap, from the other bank's
+/// heap, through a root slot past the bindings' tables, and between slots.
+fn refusals(bank: Bank) -> [&'static str; 4] {
+    match bank {
+        Bank::Resource => [
+            "a T# not read from a table or a resource heap",
+            "a T# read from a sampler heap",
+            "a T# from a root slot past the bindings' tables",
+            "a T# between heap slots",
+        ],
+        Bank::Sampler => [
+            "an S# neither constant nor read from a table or a sampler heap",
+            "an S# read from a resource heap",
+            "an S# from a root slot past the bindings' tables",
+            "an S# between heap slots",
+        ],
+    }
+}
+
+/// Where a descriptor of `bank` whose first dword is SGPR `first` is, from its origin; what following it takes added to
+/// `follows`.
+fn place_of(
+    native: &NativeProgram,
+    origin: Origin,
+    first: u8,
+    bank: Bank,
+    follows: &mut Follows,
+) -> std::result::Result<Place, &'static str> {
+    let [untraced, other_heap, past, between] = refusals(bank);
+    let (heap, stride) = match bank {
+        Bank::Resource => (RootType::SamplerHeap, RESOURCE_STRIDE),
+        Bank::Sampler => (RootType::ResourceHeap, SAMPLER_STRIDE),
+    };
+    let slot = |param: usize, root: RootType, offset: i64, at_sgpr: bool| {
+        if root == heap {
+            return Err(other_heap);
+        }
+        let k = u32::from(native.layout[param].slot);
+        if k as usize >= MAX_TABLES {
+            return Err(past);
+        }
+        if !at_sgpr && (offset < 0 || offset % i64::from(stride) != 0) {
+            return Err(between);
+        }
+        Ok(k)
+    };
+    match origin {
+        Origin::Indexed { param, root, load, offset, soffset, .. } => {
+            let k = slot(param, root, offset, soffset.is_some())?;
+            Ok(Place::At { k, offset, load: soffset.map(|_| (load.0 as usize, load.1)) })
+        }
+        Origin::Followed { loads, moves } => {
+            let ks =
+                loads.iter().map(|l| slot(l.param, l.root, l.offset, l.soffset.is_some())).collect::<std::result::Result<Vec<_>, _>>()?;
+            let shadow = follow(follows, &loads, &moves, first, bank, |l| u32::from(native.layout[l.param].slot));
+            let at = ks.iter().zip(&loads).map(|(&k, l)| l.soffset.is_none().then_some((k, l.offset))).collect();
+            let mut ks = ks;
+            ks.sort_unstable();
+            ks.dedup();
+            Ok(Place::Followed { shadow, ks, at })
+        }
+        Origin::Other(_) => Err(untraced),
+    }
 }
 
 /// Where the S# in SGPRs from `ssamp` is, as instruction `at` (block and index) reads it.
@@ -254,6 +367,7 @@ fn sampler_of(
     op: Op,
     ssamp: u8,
     statics: &mut PlaceSampler<'_>,
+    follows: &mut Follows,
 ) -> Result<SamplerAt> {
     if let Some(words) = constant(sources, at.0 as u32, at.1, ssamp, 4) {
         let words: [u32; 4] = std::array::from_fn(|k| words[k]);
@@ -262,20 +376,8 @@ fn sampler_of(
         }
         return statics(&words).map(|i| SamplerAt::Static(i, words)).ok_or(Refusal::Form(op, UNPLACED));
     }
-    let Origin::Indexed { param, root, load, offset, soffset, .. } = trace(sources, native, at.0 as u32, at.1, ssamp, 4) else {
-        return Err(Refusal::Form(op, "an S# neither constant nor read from a table or a sampler heap"));
-    };
-    if root == RootType::ResourceHeap {
-        return Err(Refusal::Form(op, "an S# read from a resource heap"));
-    }
-    let k = u32::from(native.layout[param].slot);
-    if k as usize >= MAX_TABLES {
-        return Err(Refusal::Form(op, "an S# from a root slot past the bindings' tables"));
-    }
-    if soffset.is_none() && (offset < 0 || offset % i64::from(SAMPLER_STRIDE) != 0) {
-        return Err(Refusal::Form(op, "an S# between heap slots"));
-    }
-    Ok(SamplerAt::Heap { k, offset, load: soffset.map(|_| (load.0 as usize, load.1)) })
+    let origin = trace(sources, native, at.0 as u32, at.1, ssamp, 4);
+    place_of(native, origin, ssamp, Bank::Sampler, follows).map(SamplerAt::Heap).map_err(|why| Refusal::Form(op, why))
 }
 
 /// An image instruction, for the console lane being written.
@@ -337,8 +439,8 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         return Err(Refusal::Form(op, "VGPRs past v255"));
     }
     let bound = cx.images.get(&(cx.cur, cx.index)).cloned().ok_or(Refusal::Form(op, "a T# not read from a table or a resource heap"))?;
-    let slot = console_slot(cx, bound.offset, bound.load, RESOURCE_STRIDE);
-    let read = cx.resource_index(bound.k, slot, false);
+    let position = position(cx, &bound.place, RESOURCE_STRIDE);
+    let read = cx.resource_index(position);
     let comps = coords + usize::from(matches!(op.name(), "image_load_mip" | "image_sample_l"));
     let compared = gather == Some(true);
     let bias = sampled == Some(Lod::Implicit { bias: true });
@@ -361,9 +463,9 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         return image_atomic(cx, m, a, kind, write, class, &at);
     }
     let level = (op == Op::ImageSampleL).then(|| address[coords]);
-    let (class, views, write) = views(cx, &bound, slot, read, class, m, level);
+    let (class, views, write) = views(cx, &bound, position, read, class, m, level);
     let word3 = (!store && views.contains(&true)).then(|| cx.get(Slot::from(m.srsrc) + 3));
-    let sampler = bound.sampler.map(|at| sampler_of_bound(cx, at, compared));
+    let sampler = bound.sampler.as_ref().map(|at| sampler_of_bound(cx, at, compared));
     let lod = match op.name() {
         "image_sample_l" => address[coords],
         _ if sampling => cx.f32(0.0),
@@ -586,7 +688,7 @@ fn components(cx: &mut Ctx<'_, '_>, regs: &[u32], comps: usize, a16: bool, float
 fn views(
     cx: &mut Ctx<'_, '_>,
     bound: &Bound,
-    slot: Value,
+    position: Value,
     read: Value,
     class: Value,
     m: &Mimg,
@@ -598,7 +700,7 @@ fn views(
         View::Read => (class, &[false], write),
         View::Write => (class, &[true], write),
         View::WriteIfStoredAt(stores) => {
-            let mine = cx.console_slot(bound.k, slot);
+            let mine = position;
             let mut hit = None;
             for &(k, offset) in stores {
                 let theirs = cx.i32(offset >> RESOURCE_STRIDE.trailing_zeros());
@@ -695,12 +797,12 @@ fn texture_load(cx: &mut Ctx<'_, '_>, view: Value, mip: Value, at: &[Value], flo
 }
 
 /// The `SamplerDescriptorHeap` handle of a sample's sampler's twin without a depth comparison ([`PLAIN_SAMPLERS`]).
-fn sampler_of_bound(cx: &mut Ctx<'_, '_>, at: SamplerAt, compared: bool) -> Value {
+fn sampler_of_bound(cx: &mut Ctx<'_, '_>, at: &SamplerAt, compared: bool) -> Value {
     let index = match at {
-        SamplerAt::Static(i, _) => cx.i32(i.into()),
-        SamplerAt::Heap { k, offset, load } => {
-            let slot = console_slot(cx, offset, load, SAMPLER_STRIDE);
-            cx.sampler_index(k, slot)
+        SamplerAt::Static(i, _) => cx.i32((*i).into()),
+        SamplerAt::Heap(place) => {
+            let position = position(cx, place, SAMPLER_STRIDE);
+            cx.sampler_index(position)
         }
     };
     if compared {
@@ -1147,16 +1249,22 @@ fn clamped(cx: &mut Ctx<'_, '_>, x: Value, last: Value) -> Value {
     cx.op_call("dx.op.binary.i32", 38, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[x, last])
 }
 
-/// The console slot `offset` bytes plus the SGPR offset of the load at `load` (when it has one) name, in a table or heap
-/// of `stride`-byte descriptors.
-fn console_slot(cx: &mut Ctx<'_, '_>, offset: i64, load: Option<(usize, usize)>, stride: u32) -> Value {
+/// The remap position (`Ctx::console_slot`) of the descriptor at `place`, in a table or heap of `stride`-byte
+/// descriptors: of the console slot its offset plus the SGPR offset of its load (when it has one) name, or the one the
+/// shadow register holds.
+fn position(cx: &mut Ctx<'_, '_>, place: &Place, stride: u32) -> Value {
+    let (k, offset, load) = match *place {
+        Place::At { k, offset, load } => (k, offset, load),
+        Place::Followed { shadow, .. } => return cx.get(shadow),
+    };
     let mut offset = cx.i32(offset);
     if let Some(load) = load {
         let s = cx.soffsets[&load];
         offset = cx.b.bin(BinOp::Add, offset, s);
     }
-    let k = cx.i32(stride.trailing_zeros().into());
-    cx.b.bin(BinOp::LShr, offset, k)
+    let shift = cx.i32(stride.trailing_zeros().into());
+    let slot = cx.b.bin(BinOp::LShr, offset, shift);
+    cx.console_slot(k, slot)
 }
 
 fn res_ret(cx: &mut Ctx<'_, '_>, value: crate::dxil::TypeId, suffix: &str) -> crate::dxil::TypeId {

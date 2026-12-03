@@ -667,6 +667,61 @@ fn samples_beside_a_store_with_an_s_sharp_from_a_table_or_heap_translate_to_vali
     }
 }
 
+/// Descriptors loaded on two paths, from different places and root parameters, followed as the program runs: a sample's
+/// T# from two places of the table that no store reaches and its S# from the sampler table or the sampler heap, spilled
+/// to VGPR lanes and back, a store's T# from two other places of the table, and loads beside it, from the table and from
+/// the table or the resource heap, told apart from the store's by console slot.
+#[test]
+fn descriptors_chosen_as_the_program_runs_translate_to_valid_dxil() {
+    use crate::container::native::{RootParam, RootType};
+    let param = |root, user_data, slot| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot };
+    for wave in [Wave::W32, Wave::W64] {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        a.sop1("s_mov_b32", Operand::Sgpr(1), Operand::Int(0));
+        a.sop1("s_mov_b32", Operand::Sgpr(3), Operand::Int(0));
+        let (other, join) = (a.label(), a.label());
+        a.sopc("s_cmp_eq_u32", Operand::Sgpr(11), Operand::Int(0));
+        a.branch("s_cbranch_scc1", other);
+        a.smem("s_load_dwordx8", 24, 4, 0x40, None);
+        a.smem("s_load_dwordx4", 44, 0, 16, None);
+        a.smem("s_load_dwordx8", 32, 4, 0x80, None);
+        a.smem("s_load_dwordx8", 64, 4, 0x40, None);
+        a.branch("s_branch", join);
+        a.place(other);
+        a.smem("s_load_dwordx8", 24, 4, 0x60, None);
+        a.smem("s_load_dwordx4", 44, 2, 0, Some(Operand::Sgpr(10)));
+        a.smem("s_load_dwordx8", 32, 4, 0xA0, None);
+        a.smem("s_load_dwordx8", 64, 6, 0, Some(Operand::Sgpr(12)));
+        a.place(join);
+        for k in 0..4u8 {
+            a.v("v_writelane_b32", 60, &[Operand::Sgpr(44 + k), Operand::Int(k as i8 + 20)]);
+        }
+        a.sop1("s_mov_b64", Operand::Sgpr(44), Operand::Int(0));
+        for k in 0..4u8 {
+            a.v("v_readlane_b32", 52 + k, &[Operand::Vgpr(60), Operand::Int(k as i8 + 20)]);
+        }
+        a.image("image_sample_lz", 4, 0, 24, 52, 0xF, 1);
+        a.image("image_store", 4, 0, 32, 0, 0xF, 1);
+        a.image("image_load", 8, 0, 8, 0, 0xF, 1);
+        a.image("image_sample_l", 12, 0, 24, 52, 0x1, 1);
+        a.image("image_load", 13, 0, 64, 0, 0x3, 1);
+        let mut p = cs(a.finish(), 8);
+        p.wave = wave;
+        p.layout = vec![
+            param(RootType::Table, 0, 0),
+            param(RootType::SamplerHeap, 2, 3),
+            param(RootType::Table, 4, 1),
+            param(RootType::ResourceHeap, 6, 2),
+        ];
+        let t = translate(&p).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(t.heap_slots, [0, 1, 2, 3]);
+        assert_eq!((t.samplers.len(), t.samples), (0, 2));
+        assert!(t.uav_loads);
+        check(&format!("descriptors-chosen-as-it-runs-{wave:?}"), &t);
+    }
+}
+
 /// Gathers of one channel at level 0, plain and compared, of a 2D image and a 2D array, with D16 results and A16
 /// addresses, with a static S# and one from a sampler heap; a compared gather whose S# compares with NEVER gives 0.
 #[test]
@@ -774,6 +829,50 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
             a.image("image_load", 4, 0, 8, 0, 0xF, 1);
         }),
         "image_load with a load beside a store through a T# at an SGPR offset"
+    );
+    assert_eq!(
+        refusal(&|a| {
+            for k in 0..8 {
+                a.sop1("s_mov_b32", Operand::Sgpr(40 + k), Operand::Int(0));
+            }
+            a.image("image_load", 4, 0, 40, 0, 0xF, 1);
+        }),
+        "image_load with a T# of constant zeros (a null descriptor)"
+    );
+    assert_eq!(
+        refusal(&|a| {
+            for k in 0..8 {
+                a.sop1("s_mov_b32", Operand::Sgpr(40 + k), Operand::Literal(0x100 + u32::from(k)));
+            }
+            a.image("image_store", 4, 0, 40, 0, 0xF, 1);
+        }),
+        "image_store with a T# built from constants (an image at a fixed address)"
+    );
+    assert_eq!(
+        refusal(&|a| {
+            let (other, join) = (a.label(), a.label());
+            a.sopc("s_cmp_eq_u32", Operand::Sgpr(11), Operand::Int(0));
+            a.branch("s_cbranch_scc1", other);
+            a.smem("s_load_dwordx8", 32, 6, 0, Some(Operand::Sgpr(12)));
+            a.branch("s_branch", join);
+            a.place(other);
+            a.smem("s_load_dwordx8", 32, 6, 0, Some(Operand::Sgpr(13)));
+            a.place(join);
+            a.image("image_store", 4, 0, 32, 0, 0xF, 1);
+            a.image("image_load", 4, 0, 8, 0, 0xF, 1);
+        }),
+        "image_load with a load beside a store through a T# chosen as the program runs at an SGPR offset"
+    );
+    assert_eq!(
+        refusal(&|a| {
+            let join = a.label();
+            a.sopc("s_cmp_eq_u32", Operand::Sgpr(11), Operand::Int(0));
+            a.branch("s_cbranch_scc1", join);
+            a.smem("s_load_dwordx8", 32, 4, 0, None);
+            a.place(join);
+            a.image("image_store", 4, 0, 32, 0, 0xF, 1);
+        }),
+        "image_store with a T# not read from a table or a resource heap"
     );
     assert_eq!(
         refusal(&|a| {
@@ -1230,4 +1329,79 @@ fn position_exports_past_pos0_are_the_clip_and_cull_distances_the_register_names
     );
     assert_eq!(outputs(0).unwrap(), [position]);
     assert_eq!(outputs(1 << 22 | 1 << 18).unwrap_err(), "exp with a render target or viewport index from the vertex program");
+}
+
+/// A program of about `insts` instructions with one image load per 25 of them, each in a block of its own behind a
+/// branch: the T# loaded once at the start, read back from VGPR lanes before each load where `spill`.
+fn readers(insts: usize, spill: bool) -> NativeProgram {
+    let mut a = crate::testing::Asm::new();
+    image_descriptors(&mut a);
+    if spill {
+        for k in 0..8u8 {
+            a.v("v_writelane_b32", 60, &[Operand::Sgpr(8 + k), Operand::Int(k as i8)]);
+        }
+    }
+    let pad = if spill { 25 - 12 } else { 25 - 4 };
+    for r in 0..insts / 25 {
+        let skip = a.label();
+        a.sopc("s_cmp_eq_u32", Operand::Sgpr(11), Operand::Literal(r as u32));
+        a.branch("s_cbranch_scc1", skip);
+        for _ in 0..pad {
+            a.v("v_add_nc_u32", 1, &[Operand::Int(1), Operand::Vgpr(1)]);
+        }
+        a.place(skip);
+        if spill {
+            for k in 0..8u8 {
+                a.v("v_readlane_b32", 32 + k, &[Operand::Vgpr(60), Operand::Int(k as i8)]);
+            }
+        }
+        a.image("image_load", 4, 0, if spill { 32 } else { 8 }, 0, 0x1, 1);
+    }
+    with_images(a.finish())
+}
+
+/// Traces every image load's T# in a [`readers`] program, returning how many and the time it took.
+fn trace_readers(n: &NativeProgram) -> (usize, std::time::Duration) {
+    let p = crate::ir::Program::build(&n.code, n.stage, n.wave).unwrap();
+    let start = std::time::Instant::now();
+    let sources = crate::ir::sources::Sources::new(&p);
+    let mut count = 0;
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            if let crate::isa::Fields::Mimg(m) = &inst.fields {
+                std::hint::black_box(descriptors::trace(&sources, n, b as u32, i, m.srsrc, 8));
+                count += 1;
+            }
+        }
+    }
+    (count, start.elapsed())
+}
+
+/// Tracing every T# of a program grows with its size, not its square: 4x the instructions and readers take well under 8x
+/// the time (the fastest of three runs each), with spill lanes and without.
+#[test]
+fn descriptor_tracing_grows_linearly() {
+    for spill in [false, true] {
+        let fastest = |insts| {
+            let n = readers(insts, spill);
+            (0..3).map(|_| trace_readers(&n).1).min().unwrap_or_default()
+        };
+        let (small, large) = (fastest(6_000), fastest(24_000));
+        assert!(large < small * 8, "spill {spill}: {small:?} for 6k instructions, {large:?} for 24k");
+    }
+}
+
+#[test]
+#[ignore = "timings, by hand: cargo test --release -p xsemu-shader --features testing -- --ignored descriptor_tracing_timings --nocapture"]
+fn descriptor_tracing_timings() {
+    for spill in [false, true] {
+        for insts in [6_000, 12_000, 25_000] {
+            let n = readers(insts, spill);
+            let (count, traced) = trace_readers(&n);
+            let start = std::time::Instant::now();
+            let t = translate(&n);
+            let whole = start.elapsed();
+            println!("spill {spill} insts {insts} readers {count}: trace {traced:?}, translate {whole:?} ({})", t.is_ok());
+        }
+    }
 }

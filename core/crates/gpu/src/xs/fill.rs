@@ -15,6 +15,8 @@ use std::sync::atomic::Ordering;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+use windows::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::Interface;
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
@@ -440,19 +442,49 @@ fn transitions(
     .collect()
 }
 
-/// Whether `[address, address + len)` is committed memory the Core can read.
+/// Whether `[address, address + len)` is committed memory the Core can read. A resident page is answered from its
+/// page-table entry (`K32QueryWorkingSetEx`, 64 at a time); one that isn't, from its region's `VirtualQuery`, which
+/// costs milliseconds on the title's large regions and answers for the whole region.
 fn readable(address: u64, len: u64) -> bool {
-    let mut at = address;
-    while at < address + len {
-        let mut info = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: a query on an address of this process.
-        if unsafe { VirtualQuery(Some(at as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0
-            || info.State != MEM_COMMIT
-            || info.Protect.0 & (PAGE_NOACCESS.0 | PAGE_GUARD.0) != 0
-        {
-            return false;
+    const VALID: usize = 1;
+    let bad = |protect: u32| protect & (PAGE_NOACCESS.0 | PAGE_GUARD.0) != 0;
+    if len == 0 {
+        return true;
+    }
+    let Some(end) = address.checked_add(len) else { return false };
+    let mut at = address & !(PAGE - 1);
+    let mut batch = [PSAPI_WORKING_SET_EX_INFORMATION::default(); 64];
+    while at < end {
+        let n = ((end.div_ceil(PAGE) - at / PAGE) as usize).min(batch.len());
+        for (i, e) in batch[..n].iter_mut().enumerate() {
+            e.VirtualAddress = (at + i as u64 * PAGE) as *mut c_void;
         }
-        at = info.BaseAddress as u64 + info.RegionSize as u64;
+        let size = (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32;
+        // SAFETY: `batch` holds `n` entries; the query reads this process's own page tables.
+        let queried = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), batch.as_mut_ptr().cast(), size) }.as_bool();
+        let mut next = at + n as u64 * PAGE;
+        for (i, e) in batch[..n].iter().enumerate() {
+            // SAFETY: every bit pattern is a valid `usize`.
+            let flags = if queried { unsafe { e.VirtualAttributes.Flags } } else { 0 };
+            if flags & VALID != 0 {
+                if bad(((flags >> 4) & 0x7FF) as u32) {
+                    return false;
+                }
+                continue;
+            }
+            let page = at + i as u64 * PAGE;
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: a query on an address of this process.
+            if unsafe { VirtualQuery(Some(page as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0
+                || info.State != MEM_COMMIT
+                || bad(info.Protect.0)
+            {
+                return false;
+            }
+            next = (info.BaseAddress as u64 + info.RegionSize as u64).max(page + PAGE);
+            break;
+        }
+        at = next;
     }
     true
 }
@@ -464,5 +496,94 @@ fn location(r: &ID3D12Resource, anon: D3D12_TEXTURE_COPY_LOCATION_0, kind: D3D12
         pResource: std::mem::ManuallyDrop::new(Some(unsafe { std::mem::transmute_copy(r) })),
         Type: kind,
         Anonymous: anon,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree, VirtualProtect,
+    };
+
+    use super::*;
+
+    /// `pages` pages reserved, the first `committed` of them committed read-write and untouched; freed on drop.
+    struct Pages(u64);
+
+    impl Pages {
+        fn new(pages: u64, committed: u64) -> Pages {
+            // SAFETY: a fresh reservation of our own.
+            let base = unsafe { VirtualAlloc(None, (pages * PAGE) as usize, MEM_RESERVE, PAGE_NOACCESS) } as u64;
+            assert_ne!(base, 0);
+            // SAFETY: inside the reservation above.
+            let made = unsafe { VirtualAlloc(Some(base as *const c_void), (committed * PAGE) as usize, MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!made.is_null());
+            Pages(base)
+        }
+
+        fn at(&self, page: u64) -> u64 {
+            self.0 + page * PAGE
+        }
+
+        fn touch(&self, pages: Range<u64>) {
+            for p in pages {
+                // SAFETY: a committed read-write page of ours.
+                unsafe { std::ptr::write_volatile(self.at(p) as *mut u8, 1) };
+            }
+        }
+
+        fn protect(&self, page: u64, p: PAGE_PROTECTION_FLAGS) {
+            let mut old = PAGE_PROTECTION_FLAGS::default();
+            // SAFETY: a committed page of ours.
+            unsafe { VirtualProtect(self.at(page) as *const c_void, PAGE as usize, p, &mut old) }.unwrap();
+        }
+    }
+
+    impl Drop for Pages {
+        fn drop(&mut self) {
+            // SAFETY: the reservation `new` made.
+            unsafe { VirtualFree(self.0 as *mut c_void, 0, MEM_RELEASE) }.unwrap();
+        }
+    }
+
+    #[test]
+    fn resident_and_untouched_pages_are_readable_across_batches() {
+        let m = Pages::new(200, 200);
+        m.touch(0..70);
+        m.touch(130..200);
+        // Untouched pages of a protection of their own: a region that ends, so the walk goes on to resident pages.
+        for p in 70..130 {
+            m.protect(p, PAGE_READONLY);
+        }
+        assert!(readable(m.at(0) + 0x123, 199 * PAGE), "resident pages over several batches, untouched ones between");
+        assert!(readable(m.at(100), PAGE), "an untouched page alone");
+        assert!(readable(m.at(5), 0), "an empty range");
+    }
+
+    #[test]
+    fn resident_read_only_pages_are_readable() {
+        let m = Pages::new(4, 4);
+        m.touch(0..4);
+        m.protect(1, PAGE_READONLY);
+        m.protect(2, PAGE_EXECUTE_READ);
+        // SAFETY: committed pages of ours, read so they stay in the working set.
+        unsafe { (1..3).for_each(|p| _ = std::ptr::read_volatile(m.at(p) as *const u8)) };
+        assert!(readable(m.at(0), 4 * PAGE), "the working set's protection bits are the PAGE_* constants");
+    }
+
+    #[test]
+    fn no_access_guard_and_reserved_pages_are_not_readable_by_either_path() {
+        let m = Pages::new(10, 8);
+        m.touch(0..8);
+        m.protect(2, PAGE_NOACCESS);
+        assert!(!readable(m.at(0), 3 * PAGE), "a no-access page");
+        assert!(readable(m.at(0), 2 * PAGE));
+        m.protect(4, PAGE_READWRITE | PAGE_GUARD);
+        assert!(!readable(m.at(3), 2 * PAGE), "a guard page");
+        assert!(readable(m.at(7), PAGE));
+        assert!(!readable(m.at(7), 2 * PAGE), "a page reserved, not committed");
+        assert!(!readable(m.at(9), PAGE));
+        assert!(!readable(u64::MAX - PAGE, 2 * PAGE), "a range past the address space");
     }
 }

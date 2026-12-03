@@ -2908,6 +2908,8 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// float image's in compare-exchange loops), one with A16, each lane at its own texel. Gathers come before the atomics:
 /// one channel of an RGBA8 unorm and an RGBA8 uint image with wrap and with mirror and clamp, and of an R32 float 2D
 /// array, plain and compared (less, and never) with a reference per lane, at coordinates inside and outside the images.
+/// Last, in two groups, T#s loaded on paths each group takes differently ([`descriptor_paths`]), a load's and a store's,
+/// and one split across two loads; then T#s spilled to VGPR lanes and read back, one loaded once and one on each path.
 fn image_cases() -> Vec<Case> {
     use Operand::*;
     let v = Vgpr;
@@ -3307,8 +3309,80 @@ fn image_cases() -> Vec<Case> {
         let dump: Vec<Operand> = (4..15).chain(20..24).chain(30..39).chain(40..44).map(v).collect();
         let floats = vec![false; dump.len()];
         out.push(image_case(format!("image-atomics-{wave:?}"), wave, a.finish(), images, dump, floats));
+
+        let images = vec![
+            image(0, 56, 1, [4, 4, 1], false),
+            image(1, 56, 1, [4, 4, 1], false),
+            image(2, 20, 1, [8, 8, 1], true),
+            image(3, 20, 1, [8, 8, 1], true),
+            image(4, 22, 0, [8, 1, 1], false),
+        ];
+        let mut a = Asm::new();
+        prologue(&mut a, 0);
+        descriptor_paths(&mut a);
+        a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
+        a.image("image_load", 4, 1, 8, 0, 0xF, 1);
+        a.v("v_add_nc_u32", 8, &[Literal(1000), v(0)]);
+        a.image("image_store", 8, 1, 16, 0, 0x1, 1);
+        a.smem("s_load_dwordx4", 24, 2, 128, None);
+        a.smem("s_load_dwordx4", 28, 2, 144, None);
+        a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
+        a.image("image_load", 12, 1, 24, 0, 0x1, 0);
+        let dump: Vec<Operand> = (4..8).chain([12]).map(v).collect();
+        let floats = vec![true; dump.len()];
+        let mut case = image_case(format!("image-descriptor-paths-{wave:?}"), wave, a.finish(), images, dump, floats);
+        case.groups = 2;
+        out.push(case.clone());
+
+        let images = case.images.clone();
+        let mut a = Asm::new();
+        prologue(&mut a, 0);
+        a.smem("s_load_dwordx8", 32, 2, 0, None);
+        descriptor_paths(&mut a);
+        a.inst(op("s_waitcnt"), Fields::Sopp { simm16: 0 });
+        for k in 0..8u8 {
+            a.v("v_writelane_b32", 60, &[Sgpr(32 + k), Int(k as i8)]);
+            a.v("v_writelane_b32", 61, &[Sgpr(8 + k), Int(k as i8 + 8)]);
+        }
+        for k in (0..8u8).step_by(2) {
+            a.sop1("s_mov_b64", Sgpr(32 + k), Int(0));
+            a.sop1("s_mov_b64", Sgpr(8 + k), Int(0));
+        }
+        for k in 0..8u8 {
+            a.v("v_readlane_b32", 40 + k, &[v(60), Int(k as i8)]);
+            a.v("v_readlane_b32", 48 + k, &[v(61), Int(k as i8 + 8)]);
+        }
+        a.sop1("s_mov_b64", Sgpr(56), Sgpr(48));
+        a.sop1("s_mov_b64", Sgpr(58), Sgpr(50));
+        a.sop1("s_mov_b64", Sgpr(60), Sgpr(52));
+        a.sop1("s_mov_b64", Sgpr(62), Sgpr(54));
+        a.image("image_load", 4, 1, 40, 0, 0xF, 1);
+        a.image("image_load", 8, 1, 56, 0, 0xF, 1);
+        a.v("v_add_nc_u32", 12, &[Literal(2000), v(0)]);
+        a.image("image_store", 12, 1, 16, 0, 0x1, 1);
+        let dump: Vec<Operand> = (4..12).map(v).collect();
+        let floats = vec![true; dump.len()];
+        let mut case = image_case(format!("image-descriptor-spills-{wave:?}"), wave, a.finish(), images, dump, floats);
+        case.groups = 2;
+        out.push(case);
     }
     out
+}
+
+/// T#s loaded on two paths, picked by the group (`s1`): group 0's `s[8:15]` is the table's image 0 and `s[16:23]` its
+/// image 2, every other group's images 1 and 3, so the translation follows which load reached each as the program runs.
+fn descriptor_paths(a: &mut Asm) {
+    use Operand::*;
+    let (other, join) = (a.label(), a.label());
+    a.sopc("s_cmp_eq_u32", Sgpr(1), Int(0));
+    a.branch("s_cbranch_scc1", other);
+    a.smem("s_load_dwordx8", 8, 2, 32, None);
+    a.smem("s_load_dwordx8", 16, 2, 96, None);
+    a.branch("s_branch", join);
+    a.place(other);
+    a.smem("s_load_dwordx8", 8, 2, 0, None);
+    a.smem("s_load_dwordx8", 16, 2, 64, None);
+    a.place(join);
 }
 
 /// Constants after the code, read through `s_getpc_b64` as consoles' compilers place them: the code itself is title
