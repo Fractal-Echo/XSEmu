@@ -3962,11 +3962,18 @@ mod compute {
         // SAFETY: the method's shape: a base pipeline, one change record (kind 2, a blend description).
         let derived = take(unsafe { derive(d.as_raw(), pipeline.as_raw(), 1, record.as_ptr(), &IID_PIPELINE_STATE, &mut out) }, out);
         assert!(!derived.as_raw().is_null(), "the base's programs with additive blending");
-        record[0] = 3;
+        let mut two = record.clone();
+        two.extend_from_slice(&[3, 0xF]);
+        two.resize(2 * record.len(), 0);
+        let mut out = std::ptr::dangling_mut::<c_void>();
+        // SAFETY: as above, with two change records in a row.
+        let masked = take(unsafe { derive(d.as_raw(), pipeline.as_raw(), 2, two.as_ptr(), &IID_PIPELINE_STATE, &mut out) }, out);
+        assert!(!masked.as_raw().is_null(), "additive blending and a sample mask, two records");
+        record[0] = 8;
         let mut out = std::ptr::dangling_mut::<c_void>();
         // SAFETY: as above.
         assert_eq!(unsafe { derive(d.as_raw(), pipeline.as_raw(), 1, record.as_ptr(), &IID_PIPELINE_STATE, &mut out) }, E_NOTIMPL);
-        assert!(out.is_null(), "a change of a kind the Core doesn't read");
+        assert!(out.is_null(), "a change of a kind the Core doesn't know");
         let rt = super::resources::committed(&d, D3D12_HEAP_TYPE_DEFAULT, &super::resources::target(16), 0x4);
         let (_rtvs, rtv) = super::resources::rtv_heap(&d);
         let make_rtv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) = call(d.as_raw(), "CreateRenderTargetView");

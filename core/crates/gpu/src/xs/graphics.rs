@@ -422,24 +422,29 @@ pub fn stream(stream: &[u8]) -> Result<Graphics, Refused> {
     check(g)
 }
 
-/// The kind of `CreateDerivedGraphicsPipelineStateX` change record that replaces the depth-stencil state: the kind,
-/// then a `D3D12_DEPTH_STENCIL_DESC`.
+/// The kinds of `CreateDerivedGraphicsPipelineStateX` change record, each a `u32` and the state it replaces: a
+/// `D3D12_DEPTH_STENCIL_DESC`, a `D3D12_RASTERIZER_DESC`, a `D3D12_BLEND_DESC`, a sample mask, the console's pixel
+/// shader options (eight hints), its depth-stencil options, its shader limits (waves and units per stage) and its
+/// tessellation parameters.
 pub const CHANGE_DEPTH_STENCIL: u32 = 0;
-/// The kind that replaces the blend state: the kind, then a `D3D12_BLEND_DESC`.
+pub const CHANGE_RASTERIZER: u32 = 1;
 pub const CHANGE_BLEND: u32 = 2;
+pub const CHANGE_SAMPLE_MASK: u32 = 3;
+pub const CHANGE_PIXEL_SHADER_OPTIONS: u32 = 4;
+pub const CHANGE_DEPTH_STENCIL_OPTIONS: u32 = 5;
+pub const CHANGE_SHADER_LIMITS: u32 = 6;
+pub const CHANGE_TESSELLATION: u32 = 7;
+/// The bytes from one change record to the next in an array of them: the kind, then room for the largest state, a
+/// blend description.
+pub const CHANGE_STRIDE: usize = 4 + size_of::<Blend>();
 
-/// The bytes of a change record of `kind`, the kind included; `None` for a kind the Core doesn't read.
-pub fn change_bytes(kind: u32) -> Option<usize> {
-    match kind {
-        CHANGE_DEPTH_STENCIL => Some(4 + 52),
-        CHANGE_BLEND => Some(4 + size_of::<Blend>()),
-        _ => None,
-    }
-}
-
-/// `g` with one `CreateDerivedGraphicsPipelineStateX` change record applied, checked as [`check`] does: a new
-/// depth-stencil state keeps `g`'s depth bounds test, which its description doesn't hold. A kind the Core doesn't
-/// read, or a record too short for its kind, is refused by name.
+/// `g` with one `CreateDerivedGraphicsPipelineStateX` change record applied, checked as [`check`] does. A new
+/// depth-stencil state keeps `g`'s depth bounds test, which its description doesn't hold. The depth-stencil options
+/// give the back face its own stencil masks, or the front face's state with `BackFaceDisable`, and turn the depth
+/// bounds test off with `DepthBoundsDisable`; their colour writes on depth fail or pass and their stencil reference
+/// values the host has no form for, and are refused by name where they ask for them. The pixel shader options, the
+/// shader limits and the tessellation parameters tune how the console schedules work, not what it draws, and leave
+/// `g` as it is. A kind the Core doesn't know, or a record too short for its kind, is refused by name.
 pub fn derive(g: Graphics, record: &[u8]) -> Result<Graphics, Refused> {
     let Some(kind) = u32_at(record, 0) else {
         return refuse(E_INVALIDARG, "a change record with no kind");
@@ -451,7 +456,30 @@ pub fn derive(g: Graphics, record: &[u8]) -> Result<Graphics, Refused> {
             let ds = depth_stencil(record, 4, false).ok_or_else(short)?;
             g.depth_stencil = DepthStencil { depth_bounds: g.depth_stencil.depth_bounds, ..ds };
         }
+        CHANGE_RASTERIZER => g.rasterizer = value(record, 4).ok_or_else(short)?,
         CHANGE_BLEND => g.blend = value(record, 4).ok_or_else(short)?,
+        CHANGE_SAMPLE_MASK => g.sample_mask = u32_at(record, 4).ok_or_else(short)?,
+        CHANGE_DEPTH_STENCIL_OPTIONS => {
+            let o = record.get(4..26).ok_or_else(short)?;
+            let flag = |k: usize| o[4 * k..4 * k + 4] != [0; 4];
+            let (back_face_disable, depth_bounds_disable) = (flag(0), flag(1));
+            if flag(2) || flag(3) {
+                return refuse(E_NOTIMPL, "depth-stencil options with colour writes on a failed depth test or none on a passed one");
+            }
+            let ds = &mut g.depth_stencil;
+            if ds.stencil_enable != 0 && o[18..22] != [0; 4] {
+                return refuse(E_NOTIMPL, format!("depth-stencil options with the stencil reference values {:?}", &o[18..22]));
+            }
+            if back_face_disable {
+                ds.back = ds.front;
+            } else {
+                (ds.back.read_mask, ds.back.write_mask) = (o[16], o[17]);
+            }
+            if depth_bounds_disable {
+                ds.depth_bounds = 0;
+            }
+        }
+        CHANGE_PIXEL_SHADER_OPTIONS | CHANGE_SHADER_LIMITS | CHANGE_TESSELLATION => {}
         _ => return refuse(E_NOTIMPL, format!("a change record of kind {kind}")),
     }
     check(g)
@@ -668,7 +696,7 @@ mod tests {
         let g = Graphics { vs: Bytecode { at: 1, bytes: 4 }, targets: 1, ..Graphics::default() };
         let head = [2u32, 0, 0, 1, 0, 5, 2, 1, 1, 2, 1, 4, 0xF];
         let mut record: Vec<u8> = head.iter().flat_map(|w| w.to_le_bytes()).collect();
-        record.resize(change_bytes(CHANGE_BLEND).unwrap(), 0);
+        record.resize(CHANGE_STRIDE, 0);
         let derived = derive(g, &record).unwrap();
         let t = derived.blend.targets[0];
         assert_eq!(
@@ -679,9 +707,8 @@ mod tests {
         assert_eq!(Graphics { blend: g.blend, ..derived }, g, "only the blend state changes");
         let why = |r: &[u8]| derive(g, r).unwrap_err();
         assert!(why(&record[..100]).why.contains("a change record of kind 2 in 100 bytes"));
-        assert!(why(&[3, 0, 0, 0]).why.contains("a change record of kind 3"));
+        assert!(why(&[8, 0, 0, 0]).why.contains("a change record of kind 8"));
         assert!(why(&[2, 0]).why.contains("no kind"));
-        assert_eq!(change_bytes(3), None);
     }
 
     #[test]
@@ -690,7 +717,7 @@ mod tests {
         g.depth_stencil.depth_bounds = 1;
         let words = [0u32, 0, 0, 8, 1, 0xFF, 1, 1, 7, 3, 1, 1, 1, 4];
         let record: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(record.len(), change_bytes(CHANGE_DEPTH_STENCIL).unwrap());
+        assert_eq!(record.len(), 4 + 52);
         let derived = derive(g, &record).unwrap();
         let ds = derived.depth_stencil;
         assert_eq!((ds.depth_enable, ds.depth_write_mask, ds.depth_func, ds.stencil_enable, ds.depth_bounds), (0, 0, 8, 1, 1));
@@ -698,6 +725,50 @@ mod tests {
         assert_eq!((face(ds.front), face(ds.back)), ((1, 1, 7, 3, 0xFF, 0), (1, 1, 1, 4, 0xFF, 0)), "INCR on EQUAL in front");
         assert_eq!(Graphics { depth_stencil: g.depth_stencil, ..derived }, g, "only the depth-stencil state changes");
         assert!(derive(g, &record[..40]).unwrap_err().why.contains("a change record of kind 0 in 40 bytes"));
+    }
+
+    fn record(kind: u32, state: &[u8]) -> Vec<u8> {
+        let mut r = kind.to_le_bytes().to_vec();
+        r.extend_from_slice(state);
+        r.resize(CHANGE_STRIDE, 0);
+        r
+    }
+
+    #[test]
+    fn a_derived_pipeline_takes_its_rasterizer_and_sample_mask_and_ignores_scheduling_hints() {
+        let g = Graphics { vs: Bytecode { at: 1, bytes: 4 }, targets: 1, sample_mask: u32::MAX, ..Graphics::default() };
+        let words = [3u32, 2, 1, (-4i32) as u32, 0, 2.0f32.to_bits(), 1, 0, 0, 0, 0];
+        let raster: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let derived = derive(g, &record(CHANGE_RASTERIZER, &raster)).unwrap();
+        let r = derived.rasterizer;
+        assert_eq!((r.fill, r.cull, r.front_ccw, r.depth_bias, r.slope_scaled_depth_bias, r.depth_clip), (3, 2, 1, -4, 2.0, 1));
+        assert_eq!(Graphics { rasterizer: g.rasterizer, ..derived }, g, "only the rasterizer state changes");
+        let derived = derive(g, &record(CHANGE_SAMPLE_MASK, &0xFu32.to_le_bytes())).unwrap();
+        assert_eq!(Graphics { sample_mask: 0xF, ..g }, derived);
+        for kind in [CHANGE_PIXEL_SHADER_OPTIONS, CHANGE_SHADER_LIMITS, CHANGE_TESSELLATION] {
+            assert_eq!(derive(g, &record(kind, &[0xFF; 64])).unwrap(), g, "kind {kind} tunes scheduling alone");
+        }
+    }
+
+    #[test]
+    fn a_derived_pipeline_takes_its_depth_stencil_options_where_the_host_has_them() {
+        let mut g = Graphics { vs: Bytecode { at: 1, bytes: 4 }, targets: 1, ..Graphics::default() };
+        let front = Face { fail: 1, depth_fail: 1, pass: 7, func: 3, read_mask: 0xF0, write_mask: 0x0F, _pad: [0; 2] };
+        g.depth_stencil = DepthStencil { stencil_enable: 1, front, back: Face::default(), depth_bounds: 1, ..DepthStencil::default() };
+        let options = |flags: [u32; 4], bytes: [u8; 6]| {
+            let mut o: Vec<u8> = flags.iter().flat_map(|w| w.to_le_bytes()).collect();
+            o.extend_from_slice(&bytes);
+            record(CHANGE_DEPTH_STENCIL_OPTIONS, &o)
+        };
+        let ds = derive(g, &options([0, 1, 0, 0], [0x33, 0x44, 0, 0, 0, 0])).unwrap().depth_stencil;
+        assert_eq!((ds.back.read_mask, ds.back.write_mask, ds.depth_bounds, ds.front), (0x33, 0x44, 0, front));
+        let ds = derive(g, &options([1, 0, 0, 0], [0x33, 0x44, 0, 0, 0, 0])).unwrap().depth_stencil;
+        assert_eq!((ds.back, ds.depth_bounds), (front, 1), "the back face disabled takes the front face's state");
+        let why = |r: &[u8]| derive(g, r).unwrap_err().why;
+        assert!(why(&options([0, 0, 1, 0], [0; 6])).contains("colour writes on a failed depth test"));
+        assert!(why(&options([0, 0, 0, 0], [0, 0, 5, 0, 0, 0])).contains("stencil reference values [5, 0, 0, 0]"));
+        g.depth_stencil.stencil_enable = 0;
+        assert!(derive(g, &options([0, 0, 0, 0], [0, 0, 5, 0, 0, 0])).is_ok(), "reference values with no stencil test");
     }
 
     #[test]
