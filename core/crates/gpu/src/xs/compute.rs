@@ -58,6 +58,9 @@ pub fn prepare(container: &[u8]) -> Result<Program, Refused> {
         Ok(t) => t,
         Err(r) => return refuse(E_NOTIMPL, format!("the translator refused the program: {r}")),
     };
+    if !translated.heap_slots.is_empty() {
+        return refuse(E_NOTIMPL, "the program reads images, whose tables and heaps dispatches don't resolve yet");
+    }
     let mut dxil = translated.container;
     sign(&mut dxil);
     Ok(Program { dxil, layout: native.layout, threads: io.threads, code: native.code })
@@ -198,6 +201,11 @@ mod tests {
         let r = refused(&container(&native));
         assert_eq!(r.hr, E_NOTIMPL);
         assert!(r.why.starts_with("the translator refused the program: "), "{}", r.why);
+
+        let images = cases().into_iter().find(|c| c.name.starts_with("image-loads")).expect("an image case").native();
+        let r = refused(&container(&images));
+        assert_eq!(r.hr, E_NOTIMPL);
+        assert!(r.why.contains("images"), "{}", r.why);
     }
 
     #[test]

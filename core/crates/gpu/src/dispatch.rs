@@ -58,8 +58,12 @@ use crate::xs::heaps::{DIRECTORY, REMAP, RESOURCE_REMAP, TOP};
 pub const MEMORY_VIEW: u32 = RESOURCE_REMAP + 1;
 const MEMORY_UAV: u32 = MEMORY_VIEW + 1;
 pub const NULL_VIEW: u32 = MEMORY_UAV + 1;
+/// The read views of a dispatch's images ([`Bound::images`]), image `i` at `IMAGES + i`, its write view at
+/// `+ uav_offset`; at most [`MAX_IMAGES`].
+pub const IMAGES: u32 = NULL_VIEW + 1;
+pub const MAX_IMAGES: u32 = 8;
 /// Twice the places used, so the upper half, from `Bindings::uav_offset`, is all past them.
-const HEAP_DESCRIPTORS: u32 = 2 * (NULL_VIEW + 1);
+const HEAP_DESCRIPTORS: u32 = 2 * (IMAGES + MAX_IMAGES);
 const UAV_OFFSET: u32 = HEAP_DESCRIPTORS / 2;
 
 /// Bytes of title memory a dispatch sees at `address`.
@@ -474,6 +478,7 @@ impl Warp {
         };
         // SAFETY: a valid description; the handle is the sampler heap's first.
         unsafe { device.CreateSampler(&sampler, samplers.GetCPUDescriptorHandleForHeapStart()) };
+        let textures = Textures::new(device, bound.images, memory, at).map_err(context("the images"))?;
 
         // SAFETY: every object is valid; once the list is submitted, nothing it uses is released before the fence
         // reaches 1, and a failed wait leaks them instead.
@@ -485,6 +490,7 @@ impl Warp {
                 list.CopyBufferRegion(host, 0, init, 0, title_len);
                 list.ResourceBarrier(&[d3d::transition(host, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
             }
+            textures.fill(&list);
             let rendered = match &draw {
                 Some(d) => Some(Rendered::new(device, d.size, d.targets)?),
                 None => None,
@@ -541,13 +547,14 @@ impl Warp {
                 list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, timestamps, &back, 0);
                 Some((heap, back))
             };
+            textures.copy(&list);
             list.ResourceBarrier(&[d3d::transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             list.CopyBufferRegion(&readback, 0, &out, 0, out_len);
             if let Some((host, _, back)) = &title_buffers {
                 list.ResourceBarrier(&[d3d::transition(host, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 list.CopyBufferRegion(back, 0, host, 0, title_len);
             }
-            list.Close()?;
+            list.Close().map_err(context("closing the command list"))?;
             let submitted: ID3D12CommandList = list.cast()?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let event = CreateEventW(None, false, false, None)?;
@@ -565,17 +572,17 @@ impl Warp {
                     out,
                     readback,
                 ));
-                std::mem::forget((title_buffers, fence, queries, rendered));
+                std::mem::forget((title_buffers, fence, queries, rendered, textures));
                 return Err(e);
             }
-            device.GetDeviceRemovedReason()?;
+            device.GetDeviceRemovedReason().map_err(context("the device after the dispatch"))?;
             let words = read_back(&readback, out_bytes / 4 * 4)?;
             let words = words.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
             let title = match &title_buffers {
                 Some((_, _, back)) => read_back(back, title_len as usize)?,
                 None => Vec::new(),
             };
-            let ranges = memory
+            let mut ranges: Vec<Vec<u8>> = memory
                 .iter()
                 .map(|m| {
                     let mut bytes = vec![0; m.bytes.len()];
@@ -585,6 +592,7 @@ impl Warp {
                     bytes
                 })
                 .collect();
+            textures.read(memory, &mut ranges).map_err(context("reading the images back"))?;
             let ticks = match &queries {
                 Some((_, back)) => {
                     read_back(back, timestamps as usize * 8)?.as_chunks::<8>().0.iter().map(|t| u64::from_le_bytes(*t)).collect()
@@ -612,17 +620,294 @@ struct Dispatch<'a> {
 }
 
 /// What a dispatch's `b1` resolves its descriptor tables to: `tables` as [`Bindings::tables`] has them, indexing
-/// `remap`, the resource remap, whose entries are [`MEMORY_VIEW`] or [`NULL_VIEW`]. With no remap, the remap is one
-/// entry naming the null pair.
+/// `remap`, the resource remap, whose entries are [`MEMORY_VIEW`], [`NULL_VIEW`] or [`IMAGES`] plus an image's index
+/// in `images`. With no remap, the remap is one entry naming the null pair.
 #[derive(Clone, Copy, Debug)]
 pub struct Bound<'a> {
     pub tables: [u32; MAX_TABLES],
     pub remap: &'a [u32],
+    pub images: &'a [Image],
 }
 
 impl Default for Bound<'_> {
     fn default() -> Self {
-        Bound { tables: [UNRESOLVED; MAX_TABLES], remap: &[] }
+        Bound { tables: [UNRESOLVED; MAX_TABLES], remap: &[], images: &[] }
+    }
+}
+
+/// An image a dispatch reads or writes: a texture of DXGI `format` and MIMG dimension `dim` (0 1D, 1 2D, 2 3D, 4 1D
+/// array, 5 2D array), `size` its width, height (1 for 1D) and depth or layers (1 for neither), whose texels are the
+/// title memory at `address`: `texel_bytes` each, rows `row_pitch` apart, slices or layers `slice_pitch` apart. What
+/// the dispatch leaves in it is that memory after it. A `written` image is in `UNORDERED_ACCESS` for the dispatch, any
+/// other in the shader-resource states.
+#[derive(Clone, Copy, Debug)]
+pub struct Image {
+    pub format: u32,
+    pub dim: u8,
+    pub size: [u32; 3],
+    pub texel_bytes: u32,
+    pub address: u64,
+    pub row_pitch: u32,
+    pub slice_pitch: u32,
+    pub written: bool,
+}
+
+impl Image {
+    fn arrayed(&self) -> bool {
+        matches!(self.dim, 4 | 5)
+    }
+
+    /// The texture's subresources: one per layer, or one.
+    fn subresources(&self) -> u32 {
+        if self.arrayed() { self.size[2] } else { 1 }
+    }
+
+    /// Where texel row `y` of slice or layer `z` starts in title memory.
+    fn row(&self, y: u32, z: u32) -> u64 {
+        self.address + u64::from(z) * u64::from(self.slice_pitch) + u64::from(y) * u64::from(self.row_pitch)
+    }
+}
+
+/// A dispatch's images: each texture with its upload and readback buffers and the footprint of each subresource in
+/// them.
+struct Textures {
+    each: Vec<Texture>,
+    _charges: [xsemu_telemetry::Charge; 2],
+}
+
+/// One image's texture, its upload and readback buffers of `total` bytes, each subresource's footprint in them, and the
+/// bytes of a row of its texels.
+struct Texture {
+    image: Image,
+    texture: ID3D12Resource,
+    up: ID3D12Resource,
+    back: ID3D12Resource,
+    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+    row_bytes: usize,
+    total: u64,
+}
+
+impl Textures {
+    /// The textures of `images`, filled from title memory, with their views at [`IMAGES`] and `+ uav_offset`.
+    fn new(
+        device: &ID3D12Device,
+        images: &[Image],
+        memory: &[TitleMemory<'_>],
+        at: impl Fn(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> windows::core::Result<Textures> {
+        let invalid = || windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG);
+        if images.len() > MAX_IMAGES as usize {
+            return Err(invalid());
+        }
+        let mut each = Vec::new();
+        let mut staged = 0;
+        for (i, image) in images.iter().enumerate() {
+            let [w, h, d] = image.size;
+            let (dimension, height) = match image.dim {
+                0 | 4 => (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1),
+                1 | 5 => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, h),
+                2 => (D3D12_RESOURCE_DIMENSION_TEXTURE3D, h),
+                _ => return Err(invalid()),
+            };
+            let layers = if image.arrayed() || image.dim == 2 { d } else { 1 };
+            let format = DXGI_FORMAT(image.format as i32);
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: dimension,
+                Width: w.into(),
+                Height: height,
+                DepthOrArraySize: u16::try_from(layers).map_err(|_| invalid())?,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let n = image.subresources();
+            let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n as usize];
+            let mut texture: Option<ID3D12Resource> = None;
+            let mut total = 0u64;
+            // SAFETY: valid descriptions and out pointers, `footprints` holding one per subresource.
+            unsafe {
+                let heap = d3d::heap(D3D12_HEAP_TYPE_DEFAULT);
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture)
+                    .map_err(context(&format!("image {i}'s texture")))?;
+                device.GetCopyableFootprints(&desc, 0, n, 0, Some(footprints.as_mut_ptr()), None, None, Some(&mut total));
+            }
+            let texture = texture.ok_or_else(invalid)?;
+            let mut data = vec![0u8; total as usize];
+            let row_bytes = (w * image.texel_bytes) as usize;
+            for (sub, f) in footprints.iter().enumerate() {
+                for z in 0..f.Footprint.Depth {
+                    for y in 0..f.Footprint.Height {
+                        let to = f.Offset as usize + ((z * f.Footprint.Height + y) * f.Footprint.RowPitch) as usize;
+                        let from = image.row(y, z + sub as u32);
+                        data[to..to + row_bytes].copy_from_slice(&title_bytes(memory, from, row_bytes));
+                    }
+                }
+            }
+            let up = upload(device, &data, total)?;
+            let back = d3d::buffer(device, D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST)?;
+            staged += 2 * total;
+            let mut srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                ..Default::default()
+            };
+            let mut uav = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: format, ..Default::default() };
+            match image.dim {
+                0 => {
+                    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+                    srv.Anonymous.Texture1D = D3D12_TEX1D_SRV { MipLevels: 1, ..Default::default() };
+                    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+                }
+                4 => {
+                    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+                    srv.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_SRV { MipLevels: 1, ArraySize: layers, ..Default::default() };
+                    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
+                    uav.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_UAV { ArraySize: layers, ..Default::default() };
+                }
+                1 => {
+                    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    srv.Anonymous.Texture2D = D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() };
+                    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                }
+                5 => {
+                    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                    srv.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: layers, ..Default::default() };
+                    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                    uav.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV { ArraySize: layers, ..Default::default() };
+                }
+                _ => {
+                    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                    srv.Anonymous.Texture3D = D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() };
+                    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                    uav.Anonymous.Texture3D = D3D12_TEX3D_UAV { WSize: layers, ..Default::default() };
+                }
+            }
+            let place = IMAGES + i as u32;
+            // SAFETY: views of a live texture made for them, at handles inside the heap.
+            unsafe {
+                device.CreateShaderResourceView(&texture, Some(&srv), at(place));
+                device.CreateUnorderedAccessView(&texture, None, Some(&uav), at(place + UAV_OFFSET));
+            }
+            each.push(Texture { image: *image, texture, up, back, footprints, row_bytes, total });
+        }
+        let vram = each
+            .iter()
+            .map(|t| {
+                t.footprints
+                    .iter()
+                    .map(|f| u64::from(f.Footprint.RowPitch) * u64::from(f.Footprint.Height * f.Footprint.Depth))
+                    .sum::<u64>()
+            })
+            .sum();
+        Ok(Textures { each, _charges: [charge(Owner::GpuBuffers, Domain::Vram, vram), charge(Owner::GpuStaging, Domain::Ram, staged)] })
+    }
+
+    fn state(image: &Image) -> D3D12_RESOURCE_STATES {
+        if image.written {
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+        } else {
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        }
+    }
+
+    /// Copies the texels in, before the dispatch.
+    ///
+    /// # Safety
+    /// `list` is open, and the textures outlive its execution.
+    unsafe fn fill(&self, list: &ID3D12GraphicsCommandList) {
+        for Texture { image, texture, up, footprints, .. } in &self.each {
+            // SAFETY: bitwise copies of live interface pointers without AddRef, never dropped, used while `self` lives.
+            unsafe {
+                for (sub, f) in footprints.iter().enumerate() {
+                    list.CopyTextureRegion(&subresource(texture, sub as u32), 0, 0, 0, &placed(up, *f), None);
+                }
+                list.ResourceBarrier(&[d3d::transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, Self::state(image))]);
+            }
+        }
+    }
+
+    /// Copies the texels out, after the dispatch.
+    ///
+    /// # Safety
+    /// As [`Textures::fill`].
+    unsafe fn copy(&self, list: &ID3D12GraphicsCommandList) {
+        for Texture { image, texture, back, footprints, .. } in &self.each {
+            // SAFETY: as in `fill`.
+            unsafe {
+                list.ResourceBarrier(&[d3d::transition(texture, Self::state(image), D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                for (sub, f) in footprints.iter().enumerate() {
+                    list.CopyTextureRegion(&placed(back, *f), 0, 0, 0, &subresource(texture, sub as u32), None);
+                }
+            }
+        }
+    }
+
+    /// Writes each image's texels, once the copies have finished, into the ranges of title memory that hold them.
+    fn read(&self, memory: &[TitleMemory<'_>], ranges: &mut [Vec<u8>]) -> windows::core::Result<()> {
+        for Texture { image, back, footprints, row_bytes, total, .. } in &self.each {
+            let bytes = read_back(back, *total as usize)?;
+            for (sub, f) in footprints.iter().enumerate() {
+                for z in 0..f.Footprint.Depth {
+                    for y in 0..f.Footprint.Height {
+                        let from = f.Offset as usize + ((z * f.Footprint.Height + y) * f.Footprint.RowPitch) as usize;
+                        let a = image.row(y, z + sub as u32);
+                        let end = a + *row_bytes as u64;
+                        for (m, range) in memory.iter().zip(ranges.iter_mut()) {
+                            let (lo, hi) = (a.max(m.address), end.min(m.address + range.len() as u64));
+                            if lo < hi {
+                                let (to, k, n) = ((lo - m.address) as usize, (lo - a) as usize, (hi - lo) as usize);
+                                range[to..to + n].copy_from_slice(&bytes[from + k..from + k + n]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An error with what failed in front of its message.
+fn context(what: &str) -> impl Fn(windows::core::Error) -> windows::core::Error + '_ {
+    move |e| windows::core::Error::new(e.code(), format!("{what}: {}", e.message()))
+}
+
+/// `len` bytes of title memory at `address`, 0 where no range holds them.
+fn title_bytes(memory: &[TitleMemory<'_>], address: u64, len: usize) -> Vec<u8> {
+    (0..len as u64)
+        .map(|k| {
+            let a = address + k;
+            memory.iter().find(|m| a >= m.address && a - m.address < m.bytes.len() as u64).map_or(0, |m| m.bytes[(a - m.address) as usize])
+        })
+        .collect()
+}
+
+/// A copy location: subresource `index` of `texture`.
+///
+/// # Safety
+/// The location holds a bitwise copy of the interface pointer without AddRef; `texture` outlives its use.
+unsafe fn subresource(texture: &ID3D12Resource, index: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+    D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: per the caller's guarantee.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+    }
+}
+
+/// A copy location: `footprint` in `buffer`.
+///
+/// # Safety
+/// As [`subresource`].
+unsafe fn placed(buffer: &ID3D12Resource, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> D3D12_TEXTURE_COPY_LOCATION {
+    D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: per the caller's guarantee.
+        pResource: unsafe { std::mem::transmute_copy(buffer) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
     }
 }
 

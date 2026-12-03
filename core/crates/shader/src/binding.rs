@@ -13,18 +13,20 @@
 //!
 //! Descriptors come in two forms:
 //!
-//! - Heap-indexed, for a descriptor read from a table the binder resolved, always through a remap with one entry per
-//!   console slot, since a console heap can be larger than the host's (or twice it, with the write views). Each
-//!   CBV/SRV/UAV slot has a read view at `ResourceDescriptorHeap[r]`, `r = resource_remap[tables[k] + slot]` (a
-//!   texture or typed `Buffer` SRV, or a `ByteAddressBuffer` SRV for a V# without a format; constant buffers are read
-//!   through it too), and a write view, the same view as a UAV or a null UAV, at `r + uav_offset`. Stores and atomics
-//!   use the write view, and so does every access to a descriptor source the shader also writes through, loads
-//!   included (sources it can't prove apart count as one), where `k` is the table's root slot and `slot` is the
-//!   descriptor's byte offset in the table divided by [`RESOURCE_STRIDE`]. Samplers likewise:
-//!   `SamplerDescriptorHeap[sampler_remap[tables[k] + slot]]` with a [`SAMPLER_STRIDE`] slot. Every remap entry names a
-//!   valid view (a slot that's null or not mirrored yet names a shared null pair), so the shader never checks one. The
-//!   shader reads an entry once per wave where `tables[k] + slot` is the same in every lane (it comes from SGPRs), else
-//!   once per lane. A table the binder couldn't resolve holds [`UNRESOLVED`].
+//! - Heap-indexed, for a descriptor read from a table or a heap root parameter the binder resolved, always through a
+//!   remap with one entry per console slot, since a console heap can be larger than the host's (or twice it, with the
+//!   write views). Each CBV/SRV/UAV slot has a read view at `ResourceDescriptorHeap[r]`, where
+//!   `r = resource_remap[tables[k] + slot]` (a texture or typed `Buffer` SRV, or a `ByteAddressBuffer` SRV for a V#
+//!   without a format; constant buffers are read through it too), and a write view, the same view as a UAV or a null
+//!   UAV, at `r + uav_offset`. Stores and atomics use the write view, and so does every access to a descriptor source
+//!   the shader also writes through, loads included (sources it can't prove apart count as one), where `k` is the root
+//!   slot and `slot` is the descriptor's byte offset in the table or heap (the load's immediate plus its SGPR offset)
+//!   divided by [`RESOURCE_STRIDE`]. Samplers likewise: `SamplerDescriptorHeap[sampler_remap[tables[k] + slot]]` with
+//!   a [`SAMPLER_STRIDE`] slot. Every remap entry names a valid view (a slot that's null or not mirrored yet names a
+//!   shared null pair), so the shader never checks one. The shader reads an entry once per wave where
+//!   `tables[k] + slot` is the same in every lane (it comes from SGPRs), else once per lane. A table the binder
+//!   couldn't resolve holds [`UNRESOLVED`]. Images have no memory-addressed form: the binder fails a draw or dispatch
+//!   by name when a root slot the translation lists in `Translated::heap_slots` is [`UNRESOLVED`].
 //! - Memory-addressed, for everything else (root descriptors, descriptors the code builds, a table [`UNRESOLVED`] or an
 //!   offset that isn't a multiple of the stride): the shader reads the console descriptor's bytes from title memory and
 //!   reaches the memory it names through the [`directory`].
@@ -73,9 +75,10 @@ pub struct Bindings {
     /// CBV/SRV/UAV slot of every registered shader-visible heap: the `ResourceDescriptorHeap` index of the slot's read
     /// view.
     pub resource_remap: u32,
-    /// Per root slot `k` holding a descriptor table: the index of the table's first entry in its remap (`remap base of
-    /// its heap + (address - heap start) / stride`), the resource remap for a CBV/SRV/UAV table and the sampler remap
-    /// for a sampler table; [`UNRESOLVED`] otherwise.
+    /// Per root slot `k` holding a descriptor table or a heap (SM 6.6's dynamic resources: a resource or sampler heap
+    /// root parameter): the index of its first entry in its remap (`remap base of its heap + (address - heap start) /
+    /// stride`, a heap's address being its start), the resource remap for CBV/SRV/UAVs and the sampler remap for
+    /// samplers; [`UNRESOLVED`] otherwise.
     pub tables: [u32; MAX_TABLES],
 }
 

@@ -283,6 +283,7 @@ impl Gen {
             dump,
             floats,
             memory,
+            images: Vec::new(),
         }
     }
 

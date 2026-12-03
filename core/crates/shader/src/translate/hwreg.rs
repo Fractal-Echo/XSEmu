@@ -90,8 +90,8 @@ impl Mode {
 
     /// The function attribute that gives the host this mode's fp32 denormals, when a write set them.
     pub fn denorm(self) -> Option<Attr> {
-        (self.known & FP32_DENORM == FP32_DENORM)
-            .then(|| if self.value & FP32_DENORM == 0 { Attr::Fp32DenormFtz } else { Attr::Fp32DenormPreserve })
+        let attr = if self.value & FP32_DENORM == 0 { Attr::Fp32DenormFtz } else { Attr::Fp32DenormPreserve };
+        (self.known & FP32_DENORM == FP32_DENORM).then_some(attr)
     }
 }
 
