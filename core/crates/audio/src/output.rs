@@ -130,6 +130,7 @@ pub fn start() {
     STARTED.get_or_init(|| {
         let (opened, open) = std::sync::mpsc::channel();
         let spawned = xsemu_telemetry::thread::spawn("audio.mix", xsemu_telemetry::thread::Role::Audio, move || {
+            let _scope = xsemu_telemetry::alloc::owner_scope(xsemu_telemetry::Owner::Audio);
             let sink = open_sink(mode());
             describe_as(sink.as_ref());
             eprintln!("xsemu-core: audio output: {}", sink.describe());
@@ -209,10 +210,8 @@ pub fn status() -> Option<String> {
         return None;
     }
     let s = &mixer().stats;
-    let peak = f32::from_bits(s.peak.load(Ordering::Relaxed));
-    let peak = if peak > 0.0 { format!("{:.0} dBFS", 20.0 * peak.log10()) } else { "silent".to_owned() };
     Some(format!(
-        "Audio output: {description}, {} streams open, {:.1} s mixed, {} underruns, {} device failures, peak {peak}",
+        "Audio output: {description}, {} streams open, {:.1} s mixed, {} underruns, {} device failures",
         s.streams.load(Ordering::Relaxed),
         s.frames.load(Ordering::Relaxed) as f64 / f64::from(RATE),
         s.underruns.load(Ordering::Relaxed),
