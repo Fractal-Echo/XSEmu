@@ -400,7 +400,7 @@ fn a_console_heap_larger_than_the_host_heap_is_reached_through_the_remap() {
     tables[0] = table;
     let bytes: Vec<u8> = (0..2 * THREADS).flat_map(|t| (0xC0DE_0000 | t).to_le_bytes()).collect();
     let memory = [TitleMemory { address: 0x5_0000_0000, bytes: &bytes }];
-    let bound = Bound { tables, remap: &remap, images: &[] };
+    let bound = Bound { tables, remap: &remap, images: &[], samplers: &[] };
     let (dump, after) = warp.run_bound(&remap_shader(), &[s], &memory, bound, THREADS as usize * 12, [1, 1, 1]).unwrap();
     for t in 0..THREADS {
         let even = t % 2 == 0;

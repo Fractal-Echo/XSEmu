@@ -733,6 +733,21 @@ impl Bindless {
         unsafe { self.remap.write(index as usize, host) };
     }
 
+    /// The `SamplerDescriptorHeap` index of a static sampler made from `words`, held for the device's life (shared
+    /// with every slot and program of the same S#); `None` for an S# the host can't make or with every host sampler in
+    /// use.
+    pub fn static_sampler(&self, words: &[u32; 4]) -> Option<u32> {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let sampler = translate::sampler(words)?;
+        let placed = self.lock().samplers_pool.pin(*words)?;
+        if placed.make {
+            let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.sampler_start + placed.index as usize * self.sampler_stride };
+            // SAFETY: a valid description; the handle is in our sampler heap.
+            unsafe { self.device.CreateSampler(&mirror::sampler(&sampler), handle) };
+        }
+        Some(placed.index)
+    }
+
     #[cfg(test)]
     pub fn target_of(&self, slot: u64) -> Option<u64> {
         self.lock().dependents.target_of(slot)

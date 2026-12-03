@@ -23,7 +23,8 @@
 //!   the shader also writes through, loads included (sources the translation can't tell apart are compared by console slot as the shader runs), where `k` is the root
 //!   slot and `slot` is the descriptor's byte offset in the table or heap (the load's immediate plus its SGPR offset)
 //!   divided by [`RESOURCE_STRIDE`]. Samplers likewise: `SamplerDescriptorHeap[sampler_remap[tables[k] + slot]]` with
-//!   a [`SAMPLER_STRIDE`] slot. Every remap entry names a valid view (a slot that's null or not mirrored yet names a
+//!   a [`SAMPLER_STRIDE`] slot. An S# the code builds from constants is a static sampler: the translation lists each
+//!   distinct one in `Translated::samplers` and reaches sampler `i` as `SamplerDescriptorHeap[i]`. Every remap entry names a valid view (a slot that's null or not mirrored yet names a
 //!   shared null pair), so the shader never checks one. The shader reads an entry once per wave where
 //!   `tables[k] + slot` is the same in every lane (it comes from SGPRs), else once per lane. A table the binder
 //!   couldn't resolve holds [`UNRESOLVED`]. Images have no memory-addressed form: the binder fails a draw or dispatch

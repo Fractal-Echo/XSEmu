@@ -596,6 +596,44 @@ fn images_through_a_table_and_a_heap_translate_to_valid_dxil() {
     }
 }
 
+/// Samples of each dimension with a static S# (constant in the code), one from a sampler table (root slot 0, at `s0`)
+/// and one from a sampler heap (root slot 3, at `s2`).
+#[test]
+fn samples_translate_to_valid_dxil() {
+    use crate::container::native::{RootParam, RootType};
+    let param = |root, user_data, slot| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot };
+    for wave in [Wave::W32, Wave::W64] {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        for (k, x) in [0x0009_0000u32, 0x0000_0000, 0x0000_0000, 0x0000_0000].into_iter().enumerate() {
+            a.sop1("s_mov_b32", Operand::Sgpr(40 + k as u8), Operand::Literal(x));
+        }
+        a.sopk("s_movk_i32", Operand::Sgpr(41), 0x7FFF);
+        a.sop1("s_mov_b32", Operand::Sgpr(1), Operand::Int(0));
+        a.sop1("s_mov_b32", Operand::Sgpr(3), Operand::Int(0));
+        a.smem("s_load_dwordx4", 44, 0, 16, None);
+        a.smem("s_load_dwordx4", 48, 2, 0, Some(Operand::Sgpr(10)));
+        a.image("image_sample_lz", 4, 0, 8, 40, 0xF, 1);
+        a.image("image_sample_l", 8, 0, 24, 40, 0x3, 5);
+        a.image("image_sample_lz", 12, 0, 8, 44, 0x1, 0);
+        a.image("image_sample_lz", 13, 0, 16, 48, 0x7, 2);
+        a.image("image_sample_l", 16, 0, 8, 44, 0x1, 4);
+        let mut p = cs(a.finish(), 8);
+        p.wave = wave;
+        p.layout = vec![
+            param(RootType::Table, 0, 0),
+            param(RootType::SamplerHeap, 2, 3),
+            param(RootType::Table, 4, 1),
+            param(RootType::ResourceHeap, 6, 2),
+        ];
+        let t = translate(&p).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(t.heap_slots, [0, 1, 2, 3]);
+        assert_eq!((t.samplers.len(), t.samples), (1, 5));
+        assert!(!t.uav_loads);
+        check(&format!("samples-{wave:?}"), &t);
+    }
+}
+
 #[test]
 fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
     let refusal = |f: &dyn Fn(&mut crate::testing::Asm)| {

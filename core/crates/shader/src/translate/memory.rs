@@ -50,6 +50,8 @@ pub(super) struct Memory {
     bindings: Value,
     /// The resource remap's view, in a program with images.
     remap: Option<Value>,
+    /// The sampler remap's view, in a program that samples.
+    samplers: Option<Value>,
 }
 
 /// A page's entry: whether it is mapped, its raw read and write views and where the page starts in them.
@@ -255,7 +257,11 @@ impl Ctx<'_, '_> {
             let remap = self.b.extract_value(row, dword % 4);
             self.heap_view(remap, shape::STRUCTURED_BUFFER, false, 4, false)
         });
-        self.memory = Some(Memory { top, blocks, bindings: b1, remap });
+        let samplers = self.program.blocks.iter().flat_map(|b| &b.insts).any(|i| i.op.name().starts_with("image_sample")).then(|| {
+            let remap = self.b.extract_value(row, 2);
+            self.heap_view(remap, shape::STRUCTURED_BUFFER, false, 4, false)
+        });
+        self.memory = Some(Memory { top, blocks, bindings: b1, remap, samplers });
     }
 
     /// Where console slot `slot` (i32) of root slot `k`'s table or heap is in the resource remap: one place per
@@ -281,6 +287,30 @@ impl Ctx<'_, '_> {
         let entry = self.b.extract_value(entry, 0);
         let entry = self.op_call("dx.op.waveReadLaneFirst.i32", 118, self.t.i32, &[self.t.i32], NU, &[entry]);
         if write { self.write_view(entry) } else { entry }
+    }
+
+    /// The `SamplerDescriptorHeap` index of console sampler slot `slot` (i32) of root slot `k`'s table or sampler heap,
+    /// through the sampler remap, read once per wave.
+    pub(super) fn sampler_index(&mut self, k: u32, slot: Value) -> Value {
+        let Memory { samplers, .. } = self.memory.expect("the prologue binds b1 in a program that samples");
+        let remap = samplers.expect("the prologue binds the sampler remap in a program that samples");
+        let at = self.console_slot(k, slot);
+        let zero = self.i32(0);
+        let entry = self.raw_load(remap, at, Some(zero), 1);
+        let entry = self.b.extract_value(entry, 0);
+        self.op_call("dx.op.waveReadLaneFirst.i32", 118, self.t.i32, &[self.t.i32], NU, &[entry])
+    }
+
+    /// A handle to `SamplerDescriptorHeap[index]`.
+    pub(super) fn sampler_view(&mut self, index: Value) -> Value {
+        let (t, f) = (self.b.module.i1(true), self.b.module.i1(false));
+        let h = self.op_call("dx.op.createHandleFromHeap", 218, self.t.handle, &[self.t.i32, self.t.i1, self.t.i1], RN, &[index, t, f]);
+        let m = &mut *self.b.module;
+        let props_ty = m.ty(Type::Struct(Some("dx.types.ResourceProperties".into()), vec![self.t.i32, self.t.i32]));
+        let w0 = m.constant(Const::Int(self.t.i32, shape::SAMPLER.into()));
+        let w1 = m.constant(Const::Int(self.t.i32, 0));
+        let props = Value::Const(m.constant(Const::Aggregate(props_ty, vec![w0, w1])));
+        self.op_call("dx.op.annotateHandle", 216, self.t.handle, &[self.t.handle, props_ty], RN, &[h, props])
     }
 
     /// The `ResourceDescriptorHeap` index of the write view whose read view is at `read`.

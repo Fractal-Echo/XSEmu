@@ -85,6 +85,23 @@ fn def(program: &Program, mut block: BlockId, mut index: usize, mut reg: u8) -> 
     (Source::Many, reg)
 }
 
+/// The values of the `dwords` SGPRs from `first` as instruction `index` of block `block` reads them, where each is a
+/// constant the program writes (`s_mov_b32` of a literal or an inline integer, `s_movk_i32`): the S# a static sampler
+/// compiles to, for one.
+pub fn constant(program: &Program, block: BlockId, index: usize, first: u8, dwords: u8) -> Option<Vec<u32>> {
+    (0..dwords)
+        .map(|k| {
+            let (Source::At(b, i), _) = def(program, block, index, first.wrapping_add(k)) else { return None };
+            match (program.blocks[b as usize].insts[i].op.name(), &program.blocks[b as usize].insts[i].fields) {
+                ("s_mov_b32", Fields::Sop1 { src0: Operand::Literal(x), .. }) => Some(*x),
+                ("s_mov_b32", Fields::Sop1 { src0: Operand::Int(n), .. }) => Some(i32::from(*n) as u32),
+                ("s_movk_i32", Fields::Sopk { simm16, .. }) => Some(i32::from(*simm16 as i16) as u32),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 impl Origin {
     /// Its shape, without offsets or parameter numbers: what the census counts.
     pub fn shape(&self) -> String {

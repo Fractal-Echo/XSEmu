@@ -275,8 +275,8 @@ unsafe fn create(
     }
     // SAFETY: the caller's contract.
     let container = unsafe { std::slice::from_raw_parts(cs.cast::<u8>(), cs_bytes) };
-    let (program, threads) = compute::prepare(container).map_err(refused)?;
     let device = device_of(p)?;
+    let (program, threads) = compute::prepare(container, &mut |w| device.inner.bindless.static_sampler(w)).map_err(refused)?;
     let root = host_root(&device.inner).map_err(|hr| (hr, "the host refused the binding contract's root signature".to_string()))?;
     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // SAFETY: a bitwise copy of the interface pointer without AddRef, used while `root` is alive and never dropped.
@@ -342,10 +342,8 @@ unsafe fn create_graphics_from(
     let params = linked_parameters(&natives)?;
     let mut programs = Vec::new();
     for &(stage, _, native) in &natives {
-        let translated = match stage {
-            Stage::Vertex => translate::translate_vertex(native, &params),
-            _ => translate::translate(native),
-        };
+        let params = (stage == Stage::Vertex).then_some(&params[..]);
+        let translated = translate::translate_on_host(native, params, &mut |w| device.inner.bindless.static_sampler(w));
         programs.push((stage, compute::finish(native, translated).map_err(named(stage))?));
     }
     let dxil: Vec<_> = programs.iter().map(|(s, p)| (*s, &p.dxil[..])).collect();

@@ -42,7 +42,7 @@ pub mod labels;
 #[cfg(windows)]
 mod list;
 #[cfg(windows)]
-mod mirror;
+pub(crate) mod mirror;
 pub mod pacing;
 #[cfg(windows)]
 mod pageables;
