@@ -4,7 +4,7 @@
 //! (`XSEMU_SHADER_BUILD`, a hash of this crate's sources), so a second launch reads its translations back instead of
 //! making them again. A program's static samplers are placed again when it is read back: where one lands elsewhere
 //! than its translation says, the translation is made again (stale). Refusals aren't kept. A file that doesn't read
-//! back is a miss, and one that can't be written is counted, never an error. Plain Rust.
+//! back, or whose digest doesn't match its bytes, is a miss, and one that can't be written is counted, never an error. Plain Rust.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -139,6 +139,8 @@ fn encode(t: &Translated, placed: &[u32]) -> Vec<u8> {
         u32s(&mut out, at);
     }
     u32s(&mut out, t.samples);
+    let digest = md5(&out);
+    out.extend_from_slice(&digest);
     out
 }
 
@@ -168,6 +170,10 @@ impl<'a> Reader<'a> {
 
 /// A kept translation and where each of its static samplers was placed; `None` for bytes that aren't one.
 fn decode(b: &[u8]) -> Option<(Translated, Vec<u32>)> {
+    let (b, digest) = b.split_at_checked(b.len().checked_sub(16)?)?;
+    if md5(b) != digest {
+        return None;
+    }
     let mut r = Reader { b, at: 0 };
     if r.take(4)? != MAGIC {
         return None;
@@ -231,5 +237,71 @@ mod tests {
         let mut huge = bytes.clone();
         huge[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode(&huge).is_none());
+        let mut damaged = bytes.clone();
+        damaged[10] ^= 1;
+        assert!(decode(&damaged).is_none(), "a damaged payload");
+    }
+
+    /// A wave32 compute program reading an image through a table at `s4` and sampling it with a static S# whose first
+    /// word is `s0`.
+    fn sampling(s0: u32) -> NativeProgram {
+        use crate::container::native::{ComputeIo, RootParam, RootType};
+        use crate::container::{HwStage, StageIo, Wave};
+        use crate::isa::Operand::{Int, Literal, Sgpr};
+        let mut a = crate::testing::Asm::new();
+        a.sop1("s_mov_b32", Sgpr(5), Int(0));
+        a.smem("s_load_dwordx8", 8, 4, 32, None);
+        for (k, x) in [s0, 0, 0, 0].into_iter().enumerate() {
+            a.sop1("s_mov_b32", Sgpr(40 + k as u8), Literal(x));
+        }
+        a.image("image_sample_lz", 4, 0, 8, 40, 0xF, 1);
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave: Wave::W32,
+            vgprs: 256,
+            sgprs: 106,
+            lds_bytes: 0,
+            layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2: 8 << 1 | 1 << 7 | 2 << 11, threads: [64, 1, 1] }),
+            code: a.finish(),
+        }
+    }
+
+    #[test]
+    fn a_translation_is_kept_read_back_and_made_again_when_its_inputs_or_samplers_change() {
+        let counts = || [&STATS.hits, &STATS.misses, &STATS.stale, &STATS.kept].map(|n| n.load(Ordering::Relaxed));
+        let folder = std::env::temp_dir().join(format!("xsemu-shader-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        set_folder(Some(folder.clone())).unwrap();
+        let program = sampling(0x0009_0000);
+        let run = |p: &NativeProgram, params: Option<&[(u8, u8)]>, at: u32| {
+            let before = counts();
+            let t = translate(p, params, &mut |_| Some(at)).unwrap_or_else(|e| panic!("{e}"));
+            let after = counts();
+            (t, [0, 1, 2, 3].map(|i| after[i] - before[i]))
+        };
+        let (made, did) = run(&program, None, 7);
+        assert_eq!((made.samplers.len(), did), (1, [0, 1, 0, 1]), "cold: made and kept");
+        let (back, did) = run(&program, None, 7);
+        assert_eq!(did, [1, 0, 0, 0], "warm: read back");
+        assert_eq!((back.container, back.samplers), (made.container.clone(), made.samplers.clone()));
+        assert_eq!(run(&program, Some(&[(0, 0)]), 7).1, [0, 1, 0, 1], "other parameter links");
+        assert_eq!(run(&sampling(0x0009_0001), None, 7).1, [0, 1, 0, 1], "other code");
+        let mut fields = program.clone();
+        fields.vgprs = 128;
+        assert_eq!(run(&fields, None, 7).1, [0, 1, 0, 1], "another field");
+        assert_eq!(run(&program, None, 8).1, [0, 0, 1, 1], "its sampler placed elsewhere");
+        let file = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|f| std::fs::read(f).ok().and_then(|b| decode(&b)).is_some_and(|(_, at)| at == [8]))
+            .expect("the remade translation is kept");
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes[20] ^= 1;
+        std::fs::write(&file, bytes).unwrap();
+        assert_eq!(run(&program, None, 8).1, [0, 1, 0, 1], "a damaged file");
+        set_folder(None).unwrap();
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }
