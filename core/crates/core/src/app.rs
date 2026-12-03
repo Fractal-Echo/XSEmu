@@ -442,10 +442,10 @@ fn pace(start: Instant, interval: Duration) {
     }
 }
 
-/// What the log says when the title stops, by a crash or by ending: DirectStorage's and audio's
-/// counters and the calls `kernel.traps = log` counted.
+/// What the log says when the title stops, by a crash or by ending: DirectStorage's, audio's and
+/// pipeline creation's counters and the calls `kernel.traps = log` counted.
 fn stop_notes() {
-    for line in xsemu_storage::status().into_iter().chain(xsemu_audio::status()) {
+    for line in xsemu_storage::status().into_iter().chain(xsemu_audio::status()).chain(xsemu_gpu::xs::pipeline_stats::status()) {
         eprintln!("xsemu-core: {line}");
     }
     for (name, n) in xsemu_kernel::unimplemented::logged() {
