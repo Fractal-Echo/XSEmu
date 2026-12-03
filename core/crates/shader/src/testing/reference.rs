@@ -1699,6 +1699,7 @@ impl State {
             "v_pack_b32_f16" => u32::from(self.h16(v, 0, l, true)?) | u32::from(self.h16(v, 1, l, true)?) << 16,
             "v_cvt_f16_f32" => hf::narrow(saturate(self.f(v, 0, l)?.into())).into(),
             "v_cvt_f32_f16" => (saturate(w(0)?.into()) as f32).to_bits(),
+            "v_fmac_f16" if v.opsel & 0b1100 != 0 => return err(format!("{name} with a half-selected accumulator")),
             _ => {
                 let mut s = [0.0; 3];
                 for (i, x) in s.iter_mut().enumerate().filter(|(i, _)| v.src[*i].is_some()) {
