@@ -747,9 +747,9 @@ pub(super) fn buffer(cx: &mut Ctx<'_, '_>, op: Op, b: &Buf) -> Result<()> {
 }
 
 /// One input of a vertex program's fetch ([`super::fetch`]): `a`'s element of the vertex at `index` in its slot's
-/// V# in `b1`, at byte `index * stride + offset` so the V#'s raw range check covers the whole element (past 4 GiB, none
-/// of it is), its first
-/// `channels` channels as `a` selects them into `v[vdata]` on.
+/// V# in `b1`, its first `channels` channels as `a` selects them into `v[vdata]` on. The element is at byte
+/// `index * stride + offset`, kept in 64 bits as the V#'s raw range check's offset, so an element past 4 GiB reads 0
+/// with no check of its own (one an NVIDIA driver failed to compile a vertex shader with).
 pub(super) fn fetch_element(cx: &mut Ctx<'_, '_>, a: &super::fetch::Attribute, index: Value, vdata: u8, channels: u32) {
     let zero = cx.i32(0);
     let w = vertex_buffer_dwords(cx, 16 * i32::from(a.slot), zero, 4);
@@ -759,18 +759,16 @@ pub(super) fn fetch_element(cx: &mut Ctx<'_, '_>, a: &super::fetch::Attribute, i
     let stride = cx.b.bin(BinOp::And, stride, k);
     let i64_ty = cx.i64_ty();
     let (index, stride) = (cx.zext(index, i64_ty), cx.zext(stride, i64_ty));
-    let at = cx.b.bin(BinOp::Mul, index, stride);
+    let offset = cx.b.bin(BinOp::Mul, index, stride);
     let k = cx.i64(a.offset.into());
-    let at = cx.b.bin(BinOp::Add, at, k);
-    let k = cx.i64(u32::MAX.into());
-    let fits = cx.b.cmp(Pred::IUle, at, k);
-    let at = cx.b.cast(CastOp::Trunc, at, cx.t.i32);
-    let mut at = BufferAt::of(cx, &w, zero, at, zero, 0);
+    let offset = cx.b.bin(BinOp::Add, offset, k);
+    let mut at = BufferAt::of(cx, &w, zero, zero, zero, 0);
+    at.address = cx.b.bin(BinOp::Add, at.address, offset);
+    (at.offset, at.raw_at) = (offset, offset);
     let select = a.select.iter().enumerate().fold(0u32, |s, (c, &x)| s | u32::from(x) << (3 * c));
     at.word3 = cx.i32(select.into());
     let format = cx.i32(a.format.into());
     let active = cx.active();
-    let active = cx.b.bin(BinOp::And, active, fits);
     format_load(cx, &at, format, active, channels, vdata);
 }
 
