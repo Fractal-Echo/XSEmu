@@ -3180,6 +3180,11 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// level 0 and at a level the program sets to the constant 0, plain and compared, and compared samples of a 2D array.
 /// Last, in two groups, T#s loaded on paths each group takes differently ([`descriptor_paths`]), a load's and a store's,
 /// and one split across two loads; then T#s spilled to VGPR lanes and read back, one loaded once and one on each path.
+/// Then `image_get_lod` in a compute program's quads, each quad's coordinates a texel step of 0.5, 1, 2 or 4 apart: of a
+/// 2D image of four levels and a 1D image with BASE_LEVEL 1, through an S# clamping to [0.5, 2.25]; of the 2D image
+/// with the steps half as far in y, through that S# and an anisotropic one (2x, so the level drops by 1); of a 2D
+/// array through an S# that forces unnormalized coordinates and has no mip filter; through an S# with a LOD bias of
+/// -1; and with the steps a quarter as far in y through a 16x anisotropic S# (a ratio of exactly 4).
 fn image_cases() -> Vec<Case> {
     use Operand::*;
     let v = Vgpr;
@@ -3769,6 +3774,46 @@ fn image_cases() -> Vec<Case> {
         let dump: Vec<Operand> = (4..35).map(v).collect();
         let floats = vec![true; dump.len()];
         out.push(image_case(format!("image-offsets-and-compares-{wave:?}"), wave, a.finish(), images, dump, floats));
+
+        let images = vec![image(0, 56, 1, [16, 16, 1], false), image(1, 56, 0, [32, 1, 1], false)];
+        let mut a = Asm::new();
+        prologue(&mut a, 2);
+        a.sop2("s_or_b32", Sgpr(11), Sgpr(11), Literal(3 << 16));
+        a.sop2("s_or_b32", Sgpr(19), Sgpr(19), Literal(1 << 12 | 3 << 16));
+        let linear = 1 << 20 | 1 << 22 | 2 << 26;
+        let samplers = [
+            [0, 128 | 576 << 12, linear, 0],
+            [1 << 9, 0xFFF << 12, 3 << 20 | 3 << 22 | 2 << 26, 0],
+            [1 << 15, 0xFFF << 12, 0, 0],
+            [0, 0xFFF << 12, linear | 0x3F00, 0],
+            [4 << 9, 0xFFF << 12, 3 << 20 | 3 << 22 | 2 << 26, 0],
+        ];
+        for (n, words) in samplers.into_iter().enumerate() {
+            for (k, x) in words.into_iter().enumerate() {
+                a.sop1("s_mov_b32", Sgpr(48 + 4 * n as u8 + k as u8), Literal(x));
+            }
+        }
+        a.v("v_and_b32", 20, &[Int(1), v(0)]);
+        a.v("v_bfe_u32", 21, &[v(0), Int(1), Int(1)]);
+        a.v("v_bfe_u32", 22, &[v(0), Int(2), Int(2)]);
+        for (r, from, step) in [(20, 20, 1.0f32 / 32.0), (23, 21, 1.0 / 64.0), (28, 21, 1.0 / 128.0), (21, 21, 1.0 / 32.0)] {
+            a.v("v_lshlrev_b32", r, &[v(22), v(from)]);
+            a.v("v_cvt_f32_u32", r, &[v(r)]);
+            a.v("v_mul_f32", r, &[Literal(step.to_bits()), v(r)]);
+            a.v("v_add_f32", r, &[Literal(0.3125f32.to_bits()), v(r)]);
+        }
+        a.v("v_mov_b32", 24, &[v(20)]);
+        a.v("v_mov_b32", 25, &[v(23)]);
+        a.v("v_mov_b32", 27, &[v(20)]);
+        a.image("image_get_lod", 4, 20, 8, 48, 0x3, 1);
+        a.image("image_get_lod", 6, 20, 16, 48, 0x3, 0);
+        a.image("image_get_lod", 8, 24, 8, 52, 0x3, 1);
+        a.image("image_get_lod", 10, 24, 8, 48, 0x2, 1);
+        a.image("image_get_lod", 11, 20, 8, 56, 0x3, 5);
+        a.image("image_get_lod", 13, 20, 8, 60, 0x3, 1);
+        a.image("image_get_lod", 15, 27, 8, 64, 0x2, 1);
+        let dump: Vec<Operand> = (4..16).map(v).collect();
+        out.push(image_case(format!("image-lod-queries-{wave:?}"), wave, a.finish(), images, dump, vec![true; 12]));
 
         let images = vec![image(0, 20, 1, [8, 8, 1], true), image(1, 21, 1, [8, 8, 1], true), image(2, 22, 1, [8, 8, 1], true)];
         let mut a = Asm::new();

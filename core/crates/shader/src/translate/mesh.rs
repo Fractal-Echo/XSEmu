@@ -158,7 +158,8 @@ impl Ctx<'_, '_> {
         let m = &mut *self.b.module;
         let ty = m.ty(Type::Array(1, self.t.i32));
         let init = m.constant(Const::Undef(ty));
-        let g = m.global(Global { name: "mesh_counts".into(), ty, addrspace: 3, constant: false, init: Some(init), align: 4, internal: true });
+        let g =
+            m.global(Global { name: "mesh_counts".into(), ty, addrspace: 3, constant: false, init: Some(init), align: 4, internal: true });
         let zero = self.i32(0);
         let c = self.b.gep(Value::Global(g), vec![zero, zero]);
         self.mesh_counts = Some(c);
@@ -191,7 +192,8 @@ impl Ctx<'_, '_> {
 
     /// The program's end, which every console end block branches to: the counts set, then each thread's vertex and
     /// primitive stored.
-    pub(super) fn mesh_epilogue(&mut self, m: &Mesh, exit: usize) {
+    pub(super) fn mesh_epilogue(&mut self, m: &Mesh, exit: usize) -> Result<()> {
+        let mut failed = None;
         self.cur = exit;
         self.b.at(self.first[exit]);
         self.seal_ready();
@@ -226,7 +228,9 @@ impl Ctx<'_, '_> {
             self.guarded(inside, |cx| {
                 let row = cx.i32(0);
                 for (id, c, v) in stores {
-                    ms::store_vertex_output(&mut cx.b, id, row, c, v, t);
+                    if let Err(why) = ms::store_vertex_output(&mut cx.b, id, row, c, v, t) {
+                        failed.get_or_insert(why);
+                    }
                 }
                 None
             });
@@ -252,10 +256,13 @@ impl Ctx<'_, '_> {
             self.guarded(inside, |cx| {
                 ms::emit_indices(&mut cx.b, t, [indices[0], indices[1], indices[2]]);
                 let row = cx.i32(0);
-                ms::store_primitive_output(&mut cx.b, 0, row, 0, cull, t);
+                if let Err(why) = ms::store_primitive_output(&mut cx.b, 0, row, 0, cull, t) {
+                    failed.get_or_insert(why);
+                }
                 None
             });
         }
         self.b.ret(None);
+        failed.map_or(Ok(()), |why| Err(Refusal::Form(Op::Exp, why)))
     }
 }

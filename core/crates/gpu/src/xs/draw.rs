@@ -18,7 +18,6 @@ use super::graphics::Expanded;
 use super::list::{GraphicsList, List, Recorder};
 use super::pageables::{CommandSignature, Indirect};
 use super::resource::Resource;
-use super::resource::target_at;
 use xsemu_shader::binding::{VERTEX_BUFFER_SLOTS, vertex_buffer};
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
@@ -246,29 +245,33 @@ unsafe extern "system" fn set_index_buffer(p: *mut Com<GraphicsList>, view: *con
     // SAFETY: the title's view, or null for none.
     let Some(v) = (unsafe { view.as_ref() }).copied() else { return rec(p).draw_state(|s| s.index = None) };
     const SITE: &str = "command list::IASetIndexBuffer";
-    let host = match target_at(v.address, true) {
-        Some((t, host, _)) => {
-            let into = t.offset + (v.address - t.viewed.address);
+    let rec = rec(p);
+    let bytes = match super::resource::buffer_at(v.address) {
+        Some(r) => u64::from(v.bytes).min(r.inner.desc.Width - (v.address - r.inner.address)),
+        None => u64::from(v.bytes),
+    };
+    let host = match super::commands::host_spans(rec, v.address, bytes.max(1), false) {
+        Ok((pieces, chunk)) if pieces.len() == 1 => {
+            let (host, at, _) = &pieces[0];
+            rec.record_holding(chunk, |_| ());
             // SAFETY: a live host buffer.
-            let (base, width) = unsafe { (host.GetGPUVirtualAddress(), host.GetDesc().Width) };
-            let bytes = u64::from(v.bytes).min(t.viewed.width.saturating_sub(v.address - t.viewed.address));
-            if into + bytes > width {
-                failed(E_NOTIMPL, SITE, || format!("p = {p:?}, view = {v:?}: the indices run across runs of title memory"));
-                None
-            } else {
-                Some(D3D12_INDEX_BUFFER_VIEW {
-                    BufferLocation: base + into,
-                    SizeInBytes: bytes as u32,
-                    Format: DXGI_FORMAT(v.format as i32),
-                })
-            }
+            let base = unsafe { host.GetGPUVirtualAddress() };
+            Some(D3D12_INDEX_BUFFER_VIEW { BufferLocation: base + at, SizeInBytes: bytes as u32, Format: DXGI_FORMAT(v.format as i32) })
         }
-        None => {
-            failed(E_INVALIDARG, SITE, || format!("p = {p:?}, view = {v:?}: no buffer holds the address"));
+        Ok((pieces, _)) if pieces.is_empty() => {
+            failed(E_INVALIDARG, SITE, || format!("p = {p:?}, view = {v:?}: no title memory is mapped under the indices"));
+            None
+        }
+        Ok(_) => {
+            failed(E_NOTIMPL, SITE, || format!("p = {p:?}, view = {v:?}: the indices run across runs of title memory"));
+            None
+        }
+        Err(why) => {
+            failed(E_INVALIDARG, SITE, || format!("p = {p:?}, view = {v:?}: {why}"));
             None
         }
     };
-    rec(p).draw_state(|s| s.index = host);
+    rec.draw_state(|s| s.index = host);
 }
 
 /// `D3D12_VERTEX_BUFFER_VIEW`, at its console address.
@@ -334,11 +337,12 @@ unsafe extern "system" fn draw_indexed_instanced(
 }
 
 /// A title buffer's host buffer and the offset `at` bytes into it lands at, for the host to read; `None` for a
-/// resource that isn't ours or a buffer on title memory mapped out of order, whose bytes aren't one host buffer.
+/// resource that isn't ours or a buffer on title memory mapped out of order or not all mapped, whose bytes aren't one
+/// host buffer.
 fn host_buffer<'a>(raw: *mut c_void, at: u64) -> Option<(&'a ID3D12Resource, u64)> {
     // SAFETY: the title's resource pointer.
     let r = &unsafe { downcast::<Resource>(raw) }?.inner;
-    r.runs.is_empty().then_some((&r.host, r.offset + at))
+    r.whole().then_some((&r.host, r.offset + at))
 }
 
 /// `ExecuteIndirect(signature, max commands, arguments, offset, count buffer, offset)`: a single draw, indexed draw or

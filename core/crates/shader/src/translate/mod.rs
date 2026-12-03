@@ -75,6 +75,8 @@ pub enum Refusal {
     },
     /// A refusal read back from the translation cache, as its text.
     Kept(&'static str),
+    /// A compute program's dispatch settings the host can't run, by name.
+    Dispatch(&'static str),
 }
 
 impl Refusal {
@@ -94,7 +96,7 @@ impl std::fmt::Display for Refusal {
             Refusal::Form(op, why) => write!(f, "{} with {why}", op.name()),
             Refusal::Hwreg { op, field, value: Some(v), why } => write!(f, "{} of {field} = {v:#x} {why}", op.name()),
             Refusal::Hwreg { op, field, value: None, why } => write!(f, "{} of {field} {why}", op.name()),
-            Refusal::Kept(text) => f.write_str(text),
+            Refusal::Kept(text) | Refusal::Dispatch(text) => f.write_str(text),
         }
     }
 }
@@ -258,7 +260,10 @@ fn translate_with(
     let graphics_users = graphics_users.min(32) as u8;
     let compute_layout = if pairs && native.wave == Wave::W64 { Layout::Pairs } else { layout(&program) };
     let (layout, pixel, vertex, mesh, user_sgprs) = match &native.io {
-        StageIo::Cs(io) => (compute_layout, None, None, None, io.user_sgprs()),
+        StageIo::Cs(io) => {
+            group_threads(io)?;
+            (compute_layout, None, None, None, io.user_sgprs())
+        }
         StageIo::Ps { inputs, input_addr, exports, .. } => {
             let p = pixel::Pixel::new(&program, inputs, *input_addr, exports, !dump.is_empty())?;
             (graphics_layout, Some(p), None, None, graphics_users)
@@ -325,7 +330,7 @@ fn translate_with(
         cx.refused = refused;
         match (&native.io, &pixel) {
             (StageIo::Cs(io), _) => {
-                cx.threads = io.threads.iter().product();
+                cx.threads = group_threads(io)?;
                 if let Err(e) = cx.prologue(io) {
                     return Err(std::mem::take(&mut cx.refused).with(e));
                 }
@@ -356,8 +361,10 @@ fn translate_with(
                 return Err(std::mem::take(&mut cx.refused).with(e));
             }
         }
-        if let (Some(m), Some(exit)) = (&mesh, exit) {
-            cx.mesh_epilogue(m, exit);
+        if let (Some(m), Some(exit)) = (&mesh, exit)
+            && let Err(e) = cx.mesh_epilogue(m, exit)
+        {
+            return Err(std::mem::take(&mut cx.refused).with(e));
         }
         if !cx.refused.0.is_empty() {
             return Err(std::mem::take(&mut cx.refused));
@@ -395,11 +402,14 @@ fn translate_with(
         (None, None) => {
             let mut entry = Entry::new(Kind::Compute, MODEL);
             let StageIo::Cs(io) = &native.io else { return Err(Refusal::Stage(native.stage).into()) };
-            entry.threads = [host_threads(layout, io.threads.iter().product()), 1, 1];
+            entry.threads = [host_threads(layout, group_threads(io)?), 1, 1];
             entry.wave_size = Some(32);
             entry
         }
     };
+    if entry.kind == Kind::Mesh {
+        crate::dxil::mesh::limits(&entry, m.group_shared_bytes()).map_err(|why| Refusal::Form(Op::Exp, why))?;
+    }
     if user_sgprs > 0 || code_address {
         let mut cb = Resource::new(Class::Cbv, shape::CBUFFER, 0, 0, 1);
         cb.size = user_data_bytes(user_sgprs, code_address);
@@ -468,6 +478,22 @@ pub fn layout(program: &Program) -> Layout {
 /// The host group for a console group of `threads`: whole host waves of 32, flat. A console wave is always whole too,
 /// its threads past the group's end with their EXEC bits clear; a host group that ended in part of a wave would leave
 /// that wave's lanes for the host to drop, which not every host does alike.
+/// The threads of a compute program's group, refused by name where the host can't run its dispatch settings: a
+/// group over the host's 1024 threads, or the thread ids of the reserved TIDIG_COMP_CNT = 3.
+fn group_threads(io: &crate::container::native::ComputeIo) -> std::result::Result<u32, Refusal> {
+    if io.thread_id_vgprs() > 3 {
+        return Err(Refusal::Dispatch("thread ids of the reserved TIDIG_COMP_CNT 3"));
+    }
+    let threads = io.threads.iter().fold(1u64, |n, &t| n.saturating_mul(u64::from(t)));
+    if threads > MAX_GROUP_THREADS {
+        return Err(Refusal::Dispatch("a thread group over the host's 1024 threads"));
+    }
+    Ok(threads as u32)
+}
+
+/// The host's largest thread group (D3D12's `D3D12_CS_THREAD_GROUP_MAX_THREADS_PER_GROUP`).
+const MAX_GROUP_THREADS: u64 = 1024;
+
 fn host_threads(layout: Layout, threads: u32) -> u32 {
     match layout {
         Layout::Pairs => threads.div_ceil(64) * 32,
@@ -510,7 +536,7 @@ fn flags(m: &Module, resources: &[Resource], double_ext: bool) -> (u64, u64) {
         flags |= 1 << 20;
         features |= 0x8000;
     }
-    if m.declares(|name| name.starts_with("dx.op.wave") || name.starts_with("dx.op.quadOp")) {
+    if m.declares(|name| name.starts_with("dx.op.wave") || name.starts_with("dx.op.quad")) {
         flags |= 1 << 19;
         features |= 0x4000;
     }
@@ -765,11 +791,11 @@ impl<'m, 'p> Ctx<'m, 'p> {
 
     /// The registers the hardware sets before the first instruction.
     fn prologue(&mut self, io: &crate::container::native::ComputeIo) -> Result<()> {
-        let [x, y, z] = io.threads;
-        let (flat, threads) = self.group(x * y * z);
+        let (flat, threads) = self.group(group_threads(io)?);
+        let [x, y, z] = io.threads.map(i64::from);
         for (sub, t) in (0u8..).zip(threads) {
-            let (kx, kxy) = (self.i32(x.into()), self.i32(i64::from(x * y)));
-            let ky = self.i32(y.into());
+            let (kx, kxy) = (self.i32(x), self.i32(x * y));
+            let ky = self.i32(y);
             let ids = [
                 self.b.bin(BinOp::URem, t, kx),
                 {
@@ -799,7 +825,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             let ordered = self.b.bin(BinOp::Shl, wave, six);
             let index = self.b.bin(BinOp::Shl, wave, twenty);
             let ids = self.b.bin(BinOp::Or, ordered, index);
-            let waves = self.i32(i64::from((x * y * z).div_ceil(lanes)));
+            let waves = self.i32((x * y * z + lanes - 1) / lanes);
             let value = self.b.bin(BinOp::Or, ids, waves);
             self.set(Slot::from(s), value);
         }

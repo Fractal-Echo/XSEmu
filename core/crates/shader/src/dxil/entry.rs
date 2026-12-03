@@ -228,7 +228,8 @@ pub struct Entry {
     /// In `dx.resources` order within each class: each resource's ID is its position among its class.
     pub resources: Vec<Resource>,
     pub threads: [u32; 3],
-    /// The lanes per wave the shader needs (`WaveSize`), when it depends on them.
+    /// The lanes per wave the shader needs (`WaveSize`), when it depends on them. Only a compute shader can pin them;
+    /// the host may run a mesh shader in waves of 32 or 64 lanes.
     pub wave_size: Option<u32>,
     /// The shader flags of the entry's metadata.
     pub flags: u64,
@@ -244,6 +245,7 @@ pub struct Entry {
 
 impl Entry {
     pub fn new(kind: Kind, model: u32) -> Self {
+        debug_assert!(kind != Kind::Mesh || model >= 5, "a mesh shader needs shader model 6.5");
         Entry {
             kind,
             model,
@@ -393,6 +395,7 @@ impl Entry {
             let state = [s.max_vertices, s.max_primitives, s.topology as u32, s.payload_bytes].map(|v| Some(m.md_i32(v.into())));
             ops.push(Some(m.md_node([&[Some(threads)][..], &state].concat())));
         }
+        debug_assert!(self.kind == Kind::Compute || self.wave_size.is_none(), "WaveSize is only for compute shaders");
         if let Some(lanes) = self.wave_size {
             ops.push(Some(m.md_i32(11)));
             let lanes = m.md_i32(lanes.into());

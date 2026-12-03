@@ -254,7 +254,7 @@ fn psv(entry: &Entry, group_shared: u32) -> Vec<u8> {
     let mut indices: Vec<u32> = Vec::new();
     let mut elements = Vec::new();
     for e in sigs.iter().flat_map(|s| s.iter()) {
-        let name = if e.semantic == semantic::ARBITRARY || e.start_row == UNALLOCATED { strings.insert(&e.name) } else { 0 };
+        let name = if e.semantic == semantic::ARBITRARY { strings.insert(&e.name) } else { 0 };
         let index = find_run(&indices, &e.indices).unwrap_or_else(|| {
             indices.extend_from_slice(&e.indices);
             indices.len() - e.indices.len()

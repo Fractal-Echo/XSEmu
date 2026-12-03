@@ -126,7 +126,7 @@ pub(super) fn outputs(written: &[u8; 64], params: &[(u8, u8)], cntl: u32) -> Res
     let (mut outputs, mut sources) = (Vec::new(), Vec::new());
     if written[usize::from(POS0)] != 0 {
         outputs.push(element("SV_Position", semantic::POSITION, component::F32, 0, 4));
-        sources.push(std::array::from_fn(|c| source(&written, POS0, c as u8)));
+        sources.push(std::array::from_fn(|c| source(written, POS0, c as u8)));
     }
     let mut rows: Vec<(u8, u8)> = Vec::new();
     for target in PARAM0..64 {
@@ -146,7 +146,7 @@ pub(super) fn outputs(written: &[u8; 64], params: &[(u8, u8)], cntl: u32) -> Res
         let mut e = element("ATTR", semantic::ARBITRARY, component::F32, u32::from(row) + 1, 4);
         e.indices = vec![row.into()];
         outputs.push(e);
-        sources.push(std::array::from_fn(|c| source(&written, target, c as u8)));
+        sources.push(std::array::from_fn(|c| source(written, target, c as u8)));
         next_row = u32::from(row) + 2;
     }
     if cntl & (cntl::USE_VTX_RENDER_TARGET_INDX | cntl::USE_VTX_VIEWPORT_INDX) != 0 {
@@ -164,7 +164,7 @@ pub(super) fn outputs(written: &[u8; 64], params: &[(u8, u8)], cntl: u32) -> Res
         }
         for c in 0..4u8 {
             let i = 4 * k as u32 + u32::from(c);
-            let source = source(&written, target, c);
+            let source = source(written, target, c);
             if cntl & (1 << i) != 0 {
                 distances.push((true, source));
             } else if cntl & (1 << (8 + i)) != 0 {
