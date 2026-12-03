@@ -4269,6 +4269,132 @@ mod graphics {
 /// `COVERAGE.md`'s table is the tables the Core hands out: per interface, the slots a method of
 /// the Core's answers and the slots that hold their named trap.
 #[cfg(test)]
+mod page_pools {
+    use std::sync::{Arc, Mutex};
+
+    use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
+
+    use super::*;
+    use crate::xs::com::{E_FAIL, E_NOTIMPL, downcast};
+    use crate::xs::device::Device;
+    use crate::xs::fence::Fence;
+    use crate::xs::pages::{Batch, From, PAGE, Range, Remap, RemapError, Remapper};
+
+    const POOL: u64 = 0x7_0000_0000;
+    const AT: u64 = 0x7_8000_0000;
+
+    /// Records each batch with how far a fence had got when it ran.
+    struct Recorded {
+        fence: ID3D12Fence,
+        seen: Mutex<Vec<(Vec<Remap>, u64)>>,
+        refuse: bool,
+    }
+
+    // SAFETY: a host fence is free-threaded.
+    unsafe impl Send for Recorded {}
+    // SAFETY: as above.
+    unsafe impl Sync for Recorded {}
+
+    impl Remapper for Recorded {
+        fn remap(&self, batch: &[Remap]) -> Result<(), RemapError> {
+            // SAFETY: a valid fence.
+            let reached = unsafe { self.fence.GetCompletedValue() };
+            self.seen.lock().unwrap().push((batch.to_vec(), reached));
+            if self.refuse { Err(RemapError::NotMappable { at: batch[0].at }) } else { Ok(()) }
+        }
+    }
+
+    fn device(d: &Unknown) -> &Device {
+        // SAFETY: a live device of ours.
+        &unsafe { downcast::<Device>(d.as_raw()) }.unwrap().inner
+    }
+
+    #[test]
+    fn a_pools_handle_is_its_base_and_unregisters_once() {
+        let Some(d) = title_device() else { return };
+        let register: unsafe extern "system" fn(*mut c_void, u64, u32, *mut u64) -> Hresult = call(d.as_raw(), "RegisterPagePoolX");
+        let register2: unsafe extern "system" fn(*mut c_void, u64, u32, u32, *mut u64) -> Hresult = call(d.as_raw(), "RegisterPagePool2X");
+        let unregister: unsafe extern "system" fn(*mut c_void, u64) -> Hresult = call(d.as_raw(), "UnregisterPagePoolX");
+        let mut handle = 0u64;
+        // SAFETY (all below): the methods' shapes.
+        unsafe {
+            assert_eq!(register(d.as_raw(), POOL + 0x1000, 4, &mut handle), E_INVALIDARG);
+            assert_eq!(register(d.as_raw(), POOL, 0, &mut handle), E_INVALIDARG);
+            assert_eq!(register(d.as_raw(), POOL, 4, std::ptr::null_mut()), E_INVALIDARG);
+            assert_eq!(register(d.as_raw(), POOL, 4, &mut handle), S_OK);
+            assert_eq!(handle, POOL);
+            assert_eq!(register2(d.as_raw(), POOL + 16 * PAGE, 4, 1, &mut handle), S_OK);
+            assert_eq!(handle, POOL + 16 * PAGE);
+            assert_eq!(unregister(d.as_raw(), POOL), S_OK);
+            assert_eq!(unregister(d.as_raw(), POOL), E_INVALIDARG);
+            assert_eq!(unregister(d.as_raw(), POOL + 16 * PAGE), S_OK);
+        }
+    }
+
+    #[test]
+    fn a_remap_runs_after_the_queues_work_before_it() {
+        let Some(d) = title_device() else { return };
+        let (q, done, gate) = (queue(&d, 0), fence(&d), fence(&d));
+        type Batched = unsafe extern "system" fn(*mut c_void, u32, *const Batch, u64, u32, u32) -> Hresult;
+        type Copy = unsafe extern "system" fn(*mut c_void, u64, u32, *const Range, u64, u32, u32) -> Hresult;
+        type Clear = unsafe extern "system" fn(*mut c_void, u64, u32, u32) -> Hresult;
+        let (batched, copy, clear): (Batched, Copy, Clear) =
+            (call(q.as_raw(), "CopyPageMappingsBatchX"), call(q.as_raw(), "CopyPageMappingsX"), call(q.as_raw(), "ClearPageMappingsX"));
+        let ranges = [Range { kind: 0, start: 2, count: 2 }, Range { kind: 3, start: 0, count: 1 }, Range { kind: 1, start: 0, count: 2 }];
+        let batches = [Batch { at: AT, count: 3, _reserved: 0, ranges: ranges.as_ptr() }];
+        // SAFETY: the method's shape.
+        assert_eq!(unsafe { batched(q.as_raw(), 1, batches.as_ptr(), POOL, 4, 0) }, E_NOTIMPL, "no remap in the memory model yet");
+
+        // SAFETY: a live fence of ours.
+        let host = unsafe { downcast::<Fence>(done.as_raw()) }.unwrap().inner.host.clone();
+        let recorded = Arc::new(Recorded { fence: host, seen: Mutex::new(Vec::new()), refuse: false });
+        *device(&d).remapper.lock().unwrap() = Some(recorded.clone());
+        let w: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> Hresult = call(q.as_raw(), "Wait");
+        // SAFETY: Wait's shape.
+        assert_eq!(unsafe { w(q.as_raw(), gate.as_raw(), 1) }, S_OK);
+        signal(&q, &done, 5);
+        let raw = gate.as_raw() as usize;
+        let open = xsemu_telemetry::thread::spawn("test.gate", xsemu_telemetry::thread::Role::Title, move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let s: unsafe extern "system" fn(*mut c_void, u64) -> Hresult = call(raw as *mut c_void, "Signal");
+            // SAFETY: the fence's CPU Signal; the test holds the fence until this thread is joined.
+            unsafe { s(raw as *mut c_void, 1) }
+        })
+        .unwrap();
+        // SAFETY: the method's shape.
+        assert_eq!(unsafe { batched(q.as_raw(), 1, batches.as_ptr(), POOL, 4, 0) }, S_OK);
+        assert_eq!(open.join().unwrap(), S_OK);
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(copy(q.as_raw(), AT + 8 * PAGE, 1, ranges.as_ptr(), POOL, 4, 0), S_OK);
+            assert_eq!(clear(q.as_raw(), AT, 3, 0), S_OK);
+            assert_eq!(copy(q.as_raw(), AT, 1, [Range { kind: 0, start: 3, count: 2 }].as_ptr(), POOL, 4, 0), E_INVALIDARG);
+            assert_eq!(clear(q.as_raw(), AT, 0, 0), S_OK, "nothing to remap");
+        }
+        let seen = recorded.seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            [
+                (
+                    vec![
+                        Remap { at: AT, pages: 2, from: From::Run(POOL + 2 * PAGE) },
+                        Remap { at: AT + 3 * PAGE, pages: 2, from: From::Repeat(POOL) },
+                    ],
+                    5
+                ),
+                (vec![Remap { at: AT + 8 * PAGE, pages: 2, from: From::Run(POOL + 2 * PAGE) }], 5),
+                (vec![Remap { at: AT, pages: 3, from: From::Nothing }], 5),
+            ]
+        );
+
+        let refusing = Arc::new(Recorded { fence: recorded.fence.clone(), seen: Mutex::new(Vec::new()), refuse: true });
+        *device(&d).remapper.lock().unwrap() = Some(refusing);
+        // SAFETY: as above.
+        assert_eq!(unsafe { clear(q.as_raw(), AT, 1, 0) }, E_FAIL);
+        *device(&d).remapper.lock().unwrap() = None;
+    }
+}
+
 mod coverage {
     use super::super::com::{Class, coverage};
     use super::super::{allocator, descriptors, device, dxgi, fence, list, pageables, pipeline, queue, resource, signature};
