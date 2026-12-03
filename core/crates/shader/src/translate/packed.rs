@@ -10,7 +10,7 @@
 //! sets its bit as the f16 half `opsel` picks; `neg_hi` is their `abs`. The fused multiply-add is the host's `FMad`, as
 //! `v_fma_f32`'s is; mixlo and mixhi write their f16 result to the low or high half and keep the other.
 
-use super::f16::{fma, narrow, widen};
+use super::f16::{fma, max, min, narrow, widen};
 use super::vector::{read, source};
 use super::{Ctx, RN, Refusal, Result};
 use crate::dxil::{BinOp, Pred, Value};
@@ -79,8 +79,8 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
                 "add_f16" => cx.b.bin(BinOp::Add, s[0], s[1]),
                 "mul_f16" => cx.b.bin(BinOp::Mul, s[0], s[1]),
                 "fma_f16" | "fmac_f16" => fma(cx, s[0], s[1], s[2]),
-                "min_f16" => binary(cx, 36, s[0], s[1]),
-                "max_f16" => binary(cx, 35, s[0], s[1]),
+                "min_f16" => min(cx, s[0], s[1]),
+                "max_f16" => max(cx, s[0], s[1]),
                 _ => return Err(Refusal::Op(op)),
             };
             let r = if v.clamp { cx.op_call("dx.op.unary.f32", 7, cx.t.f32, &[cx.t.f32], RN, &[r]) } else { r };
@@ -184,8 +184,4 @@ fn mix(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
     let r = cx.b.bin(BinOp::Or, kept, h);
     cx.vdst(v.vdst, r);
     Ok(())
-}
-
-fn binary(cx: &mut Ctx<'_, '_>, code: i64, a: Value, b: Value) -> Value {
-    cx.op_call("dx.op.binary.f32", code, cx.t.f32, &[cx.t.f32, cx.t.f32], RN, &[a, b])
 }

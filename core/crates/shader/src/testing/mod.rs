@@ -1615,7 +1615,8 @@ fn f16_transcendental_cases() -> Vec<Case> {
 
 /// The packed operations on hashed halves of every exponent but infinity's: each f16 and 16-bit integer one, with
 /// `opsel` and `opsel_hi` picking each source's halves, `neg` and `neg_hi`, `clamp`, inline and literal constants (an
-/// inline float's high half 0), VOP2's `v_pk_fmac_f16`, and the fma mix forms on fp32 and half sources.
+/// inline float's high half 0), VOP2's `v_pk_fmac_f16`, the fma mix forms on fp32 and half sources, and min and max of
+/// zeros of each sign, packed and not.
 fn packed_cases() -> Vec<Case> {
     use crate::isa::InlineFloat::*;
     use Operand::*;
@@ -1630,7 +1631,7 @@ fn packed_cases() -> Vec<Case> {
     a.v("v_ldexp_f32", 5, &[v(5), v(6)]);
     let (x, y, z, w) = (v(1), v(2), v(3), v(5));
     type Packed<'a> = (&'a str, &'a [Operand], u8, u8, u8, u8, bool);
-    let ops: [Packed; 32] = [
+    let ops: [Packed; 34] = [
         ("v_pk_add_f16", &[x, y], 0, 0b11, 0, 0, false),
         ("v_pk_add_f16", &[x, Float(One)], 0b01, 0b10, 0, 0b10, true),
         ("v_pk_mul_f16", &[x, y], 0b10, 0b01, 0b01, 0b10, false),
@@ -1641,6 +1642,8 @@ fn packed_cases() -> Vec<Case> {
         ("v_pk_min_f16", &[x, y], 0b11, 0, 0b10, 0b01, false),
         ("v_pk_max_f16", &[x, Float(NegFour)], 0, 0b11, 0, 0, false),
         ("v_pk_max_f16", &[x, y], 0b01, 0b10, 0b01, 0b11, true),
+        ("v_pk_min_f16", &[Int(0), Int(0)], 0, 0b11, 0b10, 0b01, false),
+        ("v_pk_max_f16", &[Int(0), Int(0)], 0, 0b11, 0b01, 0b10, false),
         ("v_pk_add_u16", &[x, y], 0, 0b11, 0, 0, false),
         ("v_pk_add_u16", &[x, y], 0b01, 0b10, 0, 0, true),
         ("v_pk_add_i16", &[x, y], 0, 0b11, 0, 0, true),
@@ -1666,7 +1669,7 @@ fn packed_cases() -> Vec<Case> {
     ];
     let first = 10u8;
     let d = first + ops.len() as u8;
-    for r in first..d + 2 {
+    for r in first..d + 5 {
         a.v("v_mov_b32", r, &[z]);
     }
     for (k, (name, src, opsel, opsel_hi, neg, neg_hi, clamp)) in ops.iter().enumerate() {
@@ -1687,9 +1690,12 @@ fn packed_cases() -> Vec<Case> {
     }
     a.v("v_pk_fmac_f16", d, &[x, y]);
     a.v("v_pk_fmac_f16", d + 1, &[Float(NegHalf), y]);
+    a.v3("v_min_f16", d + 2, None, &[Int(0), Int(0)], 0b01, 0);
+    a.v3("v_max3_f16", d + 3, None, &[Int(0), Int(0), Int(0)], 0b011, 0);
+    a.v3("v_med3_f16", d + 4, None, &[Int(0), Int(0), Int(0)], 0b101, 0);
     let code = a.finish();
-    let dump: Vec<Operand> = (first..d + 2).map(v).collect();
-    let floats = ops.iter().map(|o| o.0 == "v_fma_mix_f32").chain([false, false]).collect::<Vec<_>>();
+    let dump: Vec<Operand> = (first..d + 5).map(v).collect();
+    let floats = ops.iter().map(|o| o.0 == "v_fma_mix_f32").chain([false; 5]).collect::<Vec<_>>();
     [Wave::W32, Wave::W64]
         .into_iter()
         .map(|wave| Case {
