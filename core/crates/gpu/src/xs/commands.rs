@@ -554,6 +554,18 @@ fn host_spans(rec: &Recorder, address: u64, len: u64, write: bool) -> Result<(Pi
 fn write_value<T: List>(p: *mut Com<T>, site: &'static str, address: u64, value: u64, wide: bool, mode: D3D12_WRITEBUFFERIMMEDIATE_MODE) {
     let len = if wide { 8 } else { 4 };
     let rec = rec(p);
+    let words = [address & !7, (address + len - 1) & !7];
+    if let Some(fence) = words.iter().find_map(|&w| super::fence::at_word(w)) {
+        if !wide || address & 7 != 0 {
+            failures::failed(E_NOTIMPL, site, || format!("a {}-bit write at {address:#x}, part of a fence's 64-bit word", 8 * len));
+            return;
+        }
+        if let Err(e) = rec.signal(fence.clone(), value) {
+            failures::failed(e.code().0, site, || format!("a signal of the fence at {address:#x}: {e}"));
+        }
+        super::fence::watch(&fence, value);
+        return;
+    }
     let (pieces, chunk) = match host_spans(rec, address, len, true) {
         Ok(spans) => spans,
         Err(why) => {
@@ -603,6 +615,18 @@ unsafe extern "system" fn write64_bottom<T: List>(p: *mut Com<T>, address: u64, 
         return;
     }
     write_value(p, SITE, address, value, true, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
+}
+
+/// `Write32BitValueBottomOfPipe2X(address, value, sync, control, flags)`: the sync flags name
+/// caches to flush first, which the host's write after all prior work leaves coherent.
+unsafe extern "system" fn write32_bottom2(p: *mut Com<GraphicsList>, address: u64, value: u32, _sync: u32, _control: u32, flags: u32) {
+    // SAFETY: the shape of the first form.
+    unsafe { write32_bottom(p, address, value, 0, flags) }
+}
+
+unsafe extern "system" fn write64_bottom2(p: *mut Com<GraphicsList>, address: u64, value: u64, _sync: u32, _control: u32, flags: u32) {
+    // SAFETY: the shape of the first form.
+    unsafe { write64_bottom(p, address, value, 0, flags) }
 }
 
 /// `Write32BitValueTopOfPipeX(address, value)`: once the work before it has started.
@@ -808,6 +832,8 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("Write32BitValueTopOfPipeX", write32_top as *const () as usize),
         ("Write64BitValueTopOfPipeX", write64_top as *const () as usize),
         ("Write32BitValueBottomOfShaderX", write32_shader as *const () as usize),
+        ("Write32BitValueBottomOfPipe2X", write32_bottom2 as *const () as usize),
+        ("Write64BitValueBottomOfPipe2X", write64_bottom2 as *const () as usize),
         ("Wait32BitValueX", wait32::<GraphicsList> as *const () as usize),
         ("Wait64BitValueX", wait64::<GraphicsList> as *const () as usize),
         ("CopyMemoryToMemoryX", copy_memory::<GraphicsList> as *const () as usize),

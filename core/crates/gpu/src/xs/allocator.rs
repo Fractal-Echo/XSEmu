@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT,
     D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, ID3D12CommandAllocator,
-    ID3D12GraphicsCommandList, ID3D12Resource,
+    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
@@ -88,6 +88,8 @@ pub struct Segment {
     list: Option<ID3D12GraphicsCommandList>,
     /// What the queue waits for in title memory before it runs this segment.
     pub wait: Option<super::labels::Wait>,
+    /// A fence the queue signals before it runs this segment: a title's GPU write to the fence's word.
+    pub signal: Option<(ID3D12Fence, u64)>,
     recording: bool,
     kind: Kind,
     device: ComPtr<Device>,
@@ -111,7 +113,7 @@ impl Segment {
             // SAFETY: a valid device and an allocator of this type; the list starts recording.
             None => unsafe { device.inner.gpu.device.CreateCommandList(0, kind.host(), allocator, None)? },
         };
-        Ok(Segment { list: Some(list), wait: None, recording: true, kind, device: device.clone() })
+        Ok(Segment { list: Some(list), wait: None, signal: None, recording: true, kind, device: device.clone() })
     }
 
     /// Ends recording.

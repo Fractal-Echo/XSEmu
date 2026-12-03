@@ -13,6 +13,9 @@ use xsemu_telemetry::alloc::owner_scope;
 /// The mix's rate; its frames are stereo.
 pub const RATE: u32 = 48_000;
 
+/// The last 12 bytes of the `KSDATAFORMAT_SUBTYPE_*` GUIDs for PCM and float, after the tag.
+const KSDATAFORMAT_TAIL: [u8; 12] = [0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71];
+
 /// How a stream's samples are stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sample {
@@ -56,6 +59,57 @@ pub struct Format {
 impl Format {
     /// The mix's own format.
     pub const MIX: Format = Format { rate: RATE, channels: 2, mask: 0x3, sample: Sample::F32 };
+
+    /// A `WAVEFORMATEX` or `WAVEFORMATEXTENSIBLE`, as its bytes: integer PCM of 16, 24 or 32 bits
+    /// (24 valid bits in 32 included) or 32-bit float; `None` for anything else.
+    pub fn from_wave(b: &[u8]) -> Option<Format> {
+        let u16_at = |at: usize| b.get(at..at + 2).map(|v| u16::from_le_bytes([v[0], v[1]]));
+        let u32_at = |at: usize| b.get(at..at + 4).map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]));
+        let (tag, channels, rate, align, bits) = (u16_at(0)?, u16_at(2)?, u32_at(4)?, u16_at(12)?, u16_at(14)?);
+        let (tag, valid, mask) = match tag {
+            0xfffe if u16_at(16)? >= 22 => {
+                let sub = u32_at(24)?;
+                let rest = b.get(28..40)?;
+                (rest == KSDATAFORMAT_TAIL).then_some(())?;
+                (u16::try_from(sub).ok()?, u16_at(18)?, u32_at(20)?)
+            }
+            0xfffe => return None,
+            tag => (tag, bits, 0),
+        };
+        let sample = match (tag, bits, valid) {
+            (1, 16, 16) => Sample::I16,
+            (1, 24, 24) => Sample::I24,
+            (1, 32, 24 | 32) => Sample::I32,
+            (3, 32, 32) => Sample::F32,
+            _ => return None,
+        };
+        let format = Format { rate, channels, mask, sample };
+        (channels > 0 && (1_000..=384_000).contains(&rate) && usize::from(align) == format.frame_bytes()).then_some(format)
+    }
+
+    /// The format as a `WAVEFORMATEXTENSIBLE`'s 40 bytes.
+    pub fn to_wave(&self) -> [u8; 40] {
+        let (sub, bits, valid) = match self.sample {
+            Sample::F32 => (3u32, 32u16, 32u16),
+            Sample::I16 => (1, 16, 16),
+            Sample::I24 => (1, 24, 24),
+            Sample::I32 => (1, 32, 32),
+        };
+        let align = self.frame_bytes() as u16;
+        let mut w = [0u8; 40];
+        w[0..2].copy_from_slice(&0xfffeu16.to_le_bytes());
+        w[2..4].copy_from_slice(&self.channels.to_le_bytes());
+        w[4..8].copy_from_slice(&self.rate.to_le_bytes());
+        w[8..12].copy_from_slice(&(self.rate * u32::from(align)).to_le_bytes());
+        w[12..14].copy_from_slice(&align.to_le_bytes());
+        w[14..16].copy_from_slice(&bits.to_le_bytes());
+        w[16..18].copy_from_slice(&22u16.to_le_bytes());
+        w[18..20].copy_from_slice(&valid.to_le_bytes());
+        w[20..24].copy_from_slice(&self.mask.to_le_bytes());
+        w[24..28].copy_from_slice(&sub.to_le_bytes());
+        w[28..40].copy_from_slice(&KSDATAFORMAT_TAIL);
+        w
+    }
 
     pub fn frame_bytes(&self) -> usize {
         usize::from(self.channels) * self.sample.bytes()
@@ -110,6 +164,10 @@ struct State {
     /// Frames of the stream's rate taken from the queue since it opened or was reset.
     played: u64,
     volume: f32,
+    /// Silent, keeping its volume for when it isn't.
+    muted: bool,
+    /// Each channel's own volume, applied as frames are written, before they fold to stereo.
+    gains: Vec<f32>,
 }
 
 type Callback = Box<dyn Fn() + Send + Sync>;
@@ -144,8 +202,8 @@ impl Stream {
         let frames = (bytes.len() / size).min(room);
         for frame in bytes.chunks_exact(size).take(frames) {
             let mut out = [0f32; 2];
-            for (sample, w) in frame.chunks_exact(self.format.sample.bytes()).zip(&self.weights) {
-                let v = self.format.sample.read(sample);
+            for ((sample, w), g) in frame.chunks_exact(self.format.sample.bytes()).zip(&self.weights).zip(&s.gains) {
+                let v = self.format.sample.read(sample) * g;
                 out[0] += v * w[0];
                 out[1] += v * w[1];
             }
@@ -197,6 +255,27 @@ impl Stream {
         self.state().volume
     }
 
+    /// Sets each channel's volume (clamped to 0..=1) from `gains`, one per channel; it applies to
+    /// frames written from now on.
+    pub fn set_channel_volumes(&self, gains: &[f32]) {
+        let mut s = self.state();
+        for (g, v) in s.gains.iter_mut().zip(gains) {
+            *g = v.clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn channel_volumes(&self) -> Vec<f32> {
+        self.state().gains.clone()
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.state().muted = muted;
+    }
+
+    pub fn muted(&self) -> bool {
+        self.state().muted
+    }
+
     pub fn on_period(&self, f: Option<Callback>) {
         *self.on_period.lock().unwrap_or_else(|e| e.into_inner()) = f;
     }
@@ -209,7 +288,7 @@ impl Stream {
     fn mix_into(&self, out: &mut [[f32; 2]]) -> bool {
         let mut s = self.state();
         let step = (u64::from(self.format.rate) << 32) / u64::from(RATE);
-        let volume = s.volume;
+        let volume = if s.muted { 0.0 } else { s.volume };
         let mut whole = true;
         for o in out.iter_mut() {
             let at = (s.phase >> 32) as usize;
@@ -246,7 +325,7 @@ impl Mixer {
             format,
             weights: format.to_stereo(),
             capacity,
-            state: Mutex::new(State { volume: 1.0, ..State::default() }),
+            state: Mutex::new(State { volume: 1.0, gains: vec![1.0; usize::from(format.channels)], ..State::default() }),
             on_period: Mutex::new(None),
         });
         let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
@@ -329,6 +408,16 @@ mod tests {
         let mut out = [[0.0; 2]; 1];
         mixer.render(&mut out);
         assert_eq!(out, [[0.625, 0.375]]);
+        a.write(&f32s(&[0.5, 0.5]));
+        a.set_muted(true);
+        mixer.render(&mut out);
+        assert_eq!((out, a.queued(), a.volume()), ([[0.0; 2]], 0, 1.0), "muted: played silently, its volume kept");
+        a.set_muted(false);
+        a.set_channel_volumes(&[0.0, 2.0]);
+        assert_eq!(a.channel_volumes(), [0.0, 1.0]);
+        a.write(&f32s(&[0.5, 0.5]));
+        mixer.render(&mut out);
+        assert_eq!(out, [[0.0, 0.5]], "the left channel silenced, the right as it was");
         assert_eq!(c.queued(), 1, "not playing: nothing taken");
     }
 
@@ -389,6 +478,32 @@ mod tests {
         mixer.render(&mut out);
         assert_eq!(out.map(|f| f[0]), [0.0, 0.5, 1.0, 0.5]);
         assert_eq!((s.played(), s.queued()), (2, 1));
+    }
+
+    #[test]
+    fn wave_formats_round_trip_and_odd_ones_are_refused() {
+        for f in [
+            Format::MIX,
+            Format { rate: 44_100, channels: 1, mask: 0x4, sample: Sample::I16 },
+            Format { rate: 48_000, channels: 8, mask: 0x63f, sample: Sample::I24 },
+        ] {
+            assert_eq!(Format::from_wave(&f.to_wave()), Some(f));
+        }
+        let mut plain = [0u8; 18];
+        plain[0..2].copy_from_slice(&1u16.to_le_bytes());
+        plain[2..4].copy_from_slice(&2u16.to_le_bytes());
+        plain[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+        plain[12..14].copy_from_slice(&4u16.to_le_bytes());
+        plain[14..16].copy_from_slice(&16u16.to_le_bytes());
+        assert_eq!(Format::from_wave(&plain), Some(Format { rate: 48_000, channels: 2, mask: 0, sample: Sample::I16 }));
+        plain[12..14].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(Format::from_wave(&plain), None, "block align that isn't a frame");
+        let mut adpcm = Format::MIX.to_wave();
+        adpcm[24] = 2;
+        assert_eq!(Format::from_wave(&adpcm), None);
+        let mut i24in32 = Format { rate: 48_000, channels: 2, mask: 3, sample: Sample::I32 }.to_wave();
+        i24in32[18..20].copy_from_slice(&24u16.to_le_bytes());
+        assert_eq!(Format::from_wave(&i24in32).map(|f| f.sample), Some(Sample::I32));
     }
 
     #[test]

@@ -2680,6 +2680,71 @@ mod device_family {
         });
     }
 
+    fn fence_word(f: &Unknown) -> u64 {
+        let get: unsafe extern "system" fn(*mut c_void) -> u64 = call(f.as_raw(), "GetGpuAddressX");
+        // SAFETY: GetGpuAddressX's shape.
+        let at = unsafe { get(f.as_raw()) };
+        assert_ne!(at, 0);
+        at
+    }
+
+    fn word_reaches(at: u64, value: u64) -> bool {
+        let w = crate::xs::labels::Wait::new(at, true, D3D12_COMPARISON_FUNC_EQUAL.0 as u32, value, 0);
+        w.until(Duration::from_secs(2))
+    }
+
+    /// A fence's word holds its completed value: it follows a queue's signal once the GPU gets
+    /// there, and a CPU signal at once.
+    #[test]
+    fn a_fence_word_follows_the_fence() {
+        let Some(d) = title_device() else { return };
+        let (q, f) = (queue(&d, DIRECT), fence(&d));
+        let at = fence_word(&f);
+        // SAFETY: the fence's word, ours to read.
+        assert_eq!(unsafe { (at as *const u64).read_volatile() }, 0);
+        signal(&q, &f, 5);
+        assert!(word_reaches(at, 5));
+        let cpu: unsafe extern "system" fn(*mut c_void, u64) -> Hresult = call(f.as_raw(), "Signal");
+        // SAFETY: the fence's Signal.
+        assert_eq!(unsafe { cpu(f.as_raw(), 7) }, S_OK);
+        // SAFETY: as above.
+        assert_eq!(unsafe { (at as *const u64).read_volatile() }, 7);
+    }
+
+    /// A list's write to a fence's word signals the fence there, and another queue's list waiting
+    /// on the word runs once it does; the second form of the write lands like the first.
+    #[test]
+    fn a_gpu_write_to_a_fence_word_signals_the_fence() {
+        let Some(d) = title_device() else { return };
+        let (f, done) = (fence(&d), fence(&d));
+        let at = fence_word(&f);
+        let labels = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(16), 0x400);
+        let (waiter, a) = (queue(&d, DIRECT), allocator(&d, DIRECT));
+        let l = list(&d, DIRECT, &a);
+        let wait: unsafe extern "system" fn(*mut c_void, u64, u32, u64, u32) = call(l.as_raw(), "Wait64BitValueX");
+        // SAFETY: the method's shape, on the fence's word.
+        unsafe { wait(l.as_raw(), at, D3D12_COMPARISON_FUNC_GREATER_EQUAL.0 as u32, 9, 0) };
+        assert_eq!(close(&l), S_OK);
+        execute(&waiter, &[&l]);
+        signal(&waiter, &done, 1);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(completed(&done), 0, "held until the word reaches 9");
+        run(&d, DIRECT, |l| {
+            let w64: Write64 = call(l.as_raw(), "Write64BitValueBottomOfPipeX");
+            let second: unsafe extern "system" fn(*mut c_void, u64, u64, u32, u32, u32) = call(l.as_raw(), "Write64BitValueBottomOfPipe2X");
+            // SAFETY: the methods' shapes, on the fence's word and our buffer.
+            unsafe {
+                w64(l.as_raw(), at, 9, 0, 0);
+                second(l.as_raw(), gpu_address(&labels), 0x1234_5678_9abc, 0, 0, 0);
+            }
+        });
+        assert_eq!(completed(&f), 9);
+        assert!(word_reaches(at, 9));
+        wait_cpu(&done, 1);
+        // SAFETY: a mapped readback buffer.
+        assert_eq!(unsafe { map(&labels).cast::<u64>().read() }, 0x1234_5678_9abc);
+    }
+
     #[test]
     fn sync_points_record_and_the_list_runs() {
         let Some(d) = title_device() else { return };
