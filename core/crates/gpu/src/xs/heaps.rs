@@ -377,7 +377,7 @@ impl Bindless {
         std::mem::take(&mut s.starved).into_iter().collect()
     }
 
-    /// `b1` before its tables: where the directory and the remap are, and the write-view offset.
+    /// `b1` before its tables: where the directory and the remap are, the write-view offset, and the clock now.
     pub fn bindings(&self) -> Bindings {
         Bindings {
             directory_top: TOP,
@@ -387,6 +387,7 @@ impl Bindless {
             resource_remap: RESOURCE_REMAP,
             tables: [UNRESOLVED; MAX_TABLES],
             start_instance: 0,
+            clock: xsemu_shader::binding::clock(),
             vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
         }
     }

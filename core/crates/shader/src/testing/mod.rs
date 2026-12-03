@@ -2355,6 +2355,45 @@ pub fn cases() -> Vec<Case> {
     out.extend(image_cases());
     out.extend(pc_relative());
     out.extend(mode_cases());
+    out.extend(clock_cases());
+    out
+}
+
+/// `s_memtime` and `s_memrealtime`: a loop that waits for the clock to pass its start by ten steps
+/// ([`crate::binding::CLOCK_STEP`]) turns ten times, and the reference clock is the same time at its rate. The harness
+/// records its dispatch at clock 0.
+fn clock_cases() -> Vec<Case> {
+    use Operand::*;
+    let mut out = Vec::new();
+    for wave in [Wave::W32, Wave::W64] {
+        let mut a = Asm::new();
+        a.smem("s_memtime", 10, 0, 0, None);
+        a.sop1("s_mov_b32", Sgpr(12), Int(0));
+        let turn = a.label();
+        a.place(turn);
+        a.sop2("s_add_u32", Sgpr(12), Sgpr(12), Int(1));
+        a.smem("s_memtime", 14, 0, 0, None);
+        a.sop2("s_sub_u32", Sgpr(16), Sgpr(14), Sgpr(10));
+        a.sopc("s_cmp_lt_u32", Sgpr(16), Literal(10 * crate::binding::CLOCK_STEP as u32));
+        a.branch("s_cbranch_scc1", turn);
+        a.smem("s_memrealtime", 18, 0, 0, None);
+        for (k, s) in [10, 11, 12, 16, 18, 19].into_iter().enumerate() {
+            a.v("v_mov_b32", k as u8 + 1, &[Sgpr(s)]);
+        }
+        out.push(Case {
+            pixel: None,
+            name: format!("clock-{}", wave.lanes()),
+            code: a.finish(),
+            wave,
+            threads: 64,
+            groups: 2,
+            user_data: Vec::new(),
+            dump: (1..7).map(Vgpr).collect(),
+            floats: vec![false; 6],
+            memory: Vec::new(),
+            images: Vec::new(),
+        });
+    }
     out
 }
 

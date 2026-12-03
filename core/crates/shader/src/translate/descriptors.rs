@@ -3,9 +3,9 @@
 //! for the refusal and the census.
 
 use crate::container::native::{NativeProgram, RootType};
+use crate::ir::BlockId;
 use crate::ir::effects::Reg;
-use crate::ir::sources::{Source, source};
-use crate::ir::{BlockId, Program};
+use crate::ir::sources::{Source, Sources};
 use crate::isa::{Fields, Inst, Operand};
 
 /// A descriptor's origin.
@@ -20,14 +20,14 @@ pub enum Origin {
 }
 
 /// The origin of the `dwords` SGPRs from `first` as instruction `index` of block `block` reads them.
-pub fn trace(program: &Program, native: &NativeProgram, block: BlockId, index: usize, first: u8, dwords: u8) -> Origin {
+pub fn trace(sources: &Sources, native: &NativeProgram, block: BlockId, index: usize, first: u8, dwords: u8) -> Origin {
     let other = |s: &str| Origin::Other(s.into());
-    let (b, i, at) = match def(program, block, index, first) {
+    let (b, i, at) = match def(sources, block, index, first) {
         (Source::Entry, r) => return other(&format!("user SGPRs ({})", param_kind(native, r))),
         (Source::Many, _) => return other("several definitions"),
         (Source::At(b, i), r) => (b, i, r),
     };
-    let inst: &Inst = &program.blocks[b as usize].insts[i];
+    let inst: &Inst = &sources.program.blocks[b as usize].insts[i];
     let name = inst.op.name();
     let loaded =
         name.strip_prefix("s_load_dword").and_then(|w| if w.is_empty() { Some(1) } else { w.strip_prefix('x')?.parse::<u8>().ok() });
@@ -35,15 +35,15 @@ pub fn trace(program: &Program, native: &NativeProgram, block: BlockId, index: u
     if at < s.sdata || u32::from(at) + u32::from(dwords) > u32::from(s.sdata) + u32::from(n) {
         return other("split across loads");
     }
-    if (1..dwords).any(|k| def(program, block, index, first.wrapping_add(k)) != (Source::At(b, i), at + k)) {
+    if (1..dwords).any(|k| def(sources, block, index, first.wrapping_add(k)) != (Source::At(b, i), at + k)) {
         return other("its dwords from different definitions");
     }
     let offset = i64::from(s.offset) + 4 * i64::from(at - s.sdata);
-    let high = match def(program, b, i, s.sbase.wrapping_add(1)) {
+    let high = match def(sources, b, i, s.sbase.wrapping_add(1)) {
         (Source::Entry, r) => format!("high half from user SGPRs ({})", param_kind(native, r)),
         (Source::Many, _) => "high half from several definitions".into(),
         (Source::At(hb, hi), _) => {
-            let h = &program.blocks[hb as usize].insts[hi];
+            let h = &sources.program.blocks[hb as usize].insts[hi];
             match (h.op.name(), &h.fields) {
                 ("s_mov_b32", Fields::Sop1 { src0: Operand::Literal(_) | Operand::Int(_), .. }) | ("s_movk_i32", _) => {
                     "high half a constant".into()
@@ -53,7 +53,7 @@ pub fn trace(program: &Program, native: &NativeProgram, block: BlockId, index: u
         }
     };
     let by = if s.soffset.is_some() { " with an SGPR offset" } else { "" };
-    match def(program, b, i, s.sbase) {
+    match def(sources, b, i, s.sbase) {
         (Source::Entry, r) => match param_of(native, r) {
             Some(param) if matches!(native.layout[param].root, RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {
                 Origin::Indexed { param, root: native.layout[param].root, load: (b, i), offset, soffset: s.soffset, high }
@@ -62,7 +62,7 @@ pub fn trace(program: &Program, native: &NativeProgram, block: BlockId, index: u
             None => other(&format!("s_load{by} from user SGPRs of no parameter, {high}")),
         },
         (Source::At(lb, li), _) => {
-            other(&format!("s_load{by} from an address by {}, {high}", program.blocks[lb as usize].insts[li].op.name()))
+            other(&format!("s_load{by} from an address by {}, {high}", sources.program.blocks[lb as usize].insts[li].op.name()))
         }
         (Source::Many, _) => other(&format!("s_load{by} from an address with several definitions, {high}")),
     }
@@ -70,11 +70,11 @@ pub fn trace(program: &Program, native: &NativeProgram, block: BlockId, index: u
 
 /// The definition of `reg` reaching instruction `index` of block `block`, seen through SGPR copies (`s_mov_b32` and
 /// `s_mov_b64` of SGPRs): where the value was made, and the register it was made in.
-fn def(program: &Program, mut block: BlockId, mut index: usize, mut reg: u8) -> (Source, u8) {
+fn def(sources: &Sources, mut block: BlockId, mut index: usize, mut reg: u8) -> (Source, u8) {
     for _ in 0..64 {
-        let s = source(program, block, index, Reg::S(reg));
+        let s = sources.source(block, index, Reg::S(reg));
         let Source::At(b, i) = s else { return (s, reg) };
-        let inst = &program.blocks[b as usize].insts[i];
+        let inst = &sources.program.blocks[b as usize].insts[i];
         let from = match (inst.op.name(), &inst.fields) {
             ("s_mov_b32", Fields::Sop1 { src0: Operand::Sgpr(x), .. }) => *x,
             ("s_mov_b64", Fields::Sop1 { sdst: Operand::Sgpr(d), src0: Operand::Sgpr(x) }) => x.wrapping_add(reg.wrapping_sub(*d)),
@@ -87,8 +87,8 @@ fn def(program: &Program, mut block: BlockId, mut index: usize, mut reg: u8) -> 
 
 /// The user SGPR whose value `reg` holds as instruction `index` of block `block` reads it, seen through copies: `None`
 /// for one the program wrote.
-pub fn entry(program: &Program, block: BlockId, index: usize, reg: u8) -> Option<u8> {
-    match def(program, block, index, reg) {
+pub fn entry(sources: &Sources, block: BlockId, index: usize, reg: u8) -> Option<u8> {
+    match def(sources, block, index, reg) {
         (Source::Entry, r) => Some(r),
         _ => None,
     }
@@ -97,26 +97,26 @@ pub fn entry(program: &Program, block: BlockId, index: usize, reg: u8) -> Option
 /// The values of the `dwords` SGPRs from `first` as instruction `index` of block `block` reads them, where each is a
 /// constant the program computes in scalar operations from constants ([`folded`]): the S# a static sampler compiles
 /// to, for one.
-pub fn constant(program: &Program, block: BlockId, index: usize, first: u8, dwords: u8) -> Option<Vec<u32>> {
-    (0..dwords).map(|k| folded(program, block, index, first.wrapping_add(k), 0)).collect()
+pub fn constant(sources: &Sources, block: BlockId, index: usize, first: u8, dwords: u8) -> Option<Vec<u32>> {
+    (0..dwords).map(|k| folded(sources, block, index, first.wrapping_add(k), 0)).collect()
 }
 
 /// The value of `reg` as instruction `index` of block `block` reads it, where the program makes it from constants:
 /// moves (`s_mov_b32`, `s_mov_b64`, `s_movk_i32`), `s_not_b32`, `s_brev_b32`, `s_bfm_b32` and the 32-bit bitwise,
 /// shift and arithmetic operations, of constants or of SGPRs that are themselves such values.
-fn folded(program: &Program, block: BlockId, index: usize, reg: u8, depth: u32) -> Option<u32> {
+fn folded(sources: &Sources, block: BlockId, index: usize, reg: u8, depth: u32) -> Option<u32> {
     if depth > 16 {
         return None;
     }
-    let (Source::At(b, i), at) = def(program, block, index, reg) else { return None };
-    let inst = &program.blocks[b as usize].insts[i];
+    let (Source::At(b, i), at) = def(sources, block, index, reg) else { return None };
+    let inst = &sources.program.blocks[b as usize].insts[i];
     let wide = |o: &Operand| match *o {
         Operand::Literal(x) => Some(u64::from(x)),
         Operand::Int(n) => Some(i64::from(n) as u64),
         _ => None,
     };
     let value = |o: &Operand| match *o {
-        Operand::Sgpr(x) => folded(program, b, i, x, depth + 1),
+        Operand::Sgpr(x) => folded(sources, b, i, x, depth + 1),
         _ => wide(o).map(|v| v as u32),
     };
     match (inst.op.name(), &inst.fields) {
@@ -195,6 +195,7 @@ mod tests {
     use super::*;
     use crate::container::native::{ComputeIo, RootParam};
     use crate::container::{HwStage, StageIo, Wave};
+    use crate::ir::Program;
     use crate::testing::Asm;
     use Operand::*;
 
@@ -220,7 +221,7 @@ mod tests {
         let n = native(a.finish());
         let p = Program::build(&n.code, n.stage, n.wave).unwrap();
         let last = p.blocks.len() as BlockId - 1;
-        trace(&p, &n, last, p.blocks[last as usize].insts.len(), first, dwords)
+        trace(&Sources::new(&p), &n, last, p.blocks[last as usize].insts.len(), first, dwords)
     }
 
     fn table_load(a: &mut Asm, soffset: Option<Operand>) {
@@ -262,7 +263,8 @@ mod tests {
         a.sop2("s_or_b32", Sgpr(29), Sgpr(28), Int(1));
         let n = native(a.finish());
         let p = Program::build(&n.code, n.stage, n.wave).unwrap();
-        let end = p.blocks[0].insts.len();
+        let p = Sources::new(&p);
+        let end = p.program.blocks[0].insts.len();
         assert_eq!(constant(&p, 0, end, 16, 4), Some(vec![0x3092, 0xFF_F000, 0x1850_0000, 0]), "a 64-bit literal zero-extends");
         assert_eq!(constant(&p, 0, end, 20, 4), Some(vec![0xFFFF_FFFE, 0xFFFF_FFFF, 0xFF_F000, 0xFFFF_8000]));
         assert_eq!(constant(&p, 0, end, 24, 4), Some(vec![!0x3092, 0x8000_0000, 0x80FF_F000, 0x300]), "folded from constants");

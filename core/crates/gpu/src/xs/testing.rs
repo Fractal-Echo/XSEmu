@@ -3423,9 +3423,10 @@ mod compute {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
-    /// A serialized graphics pipeline is made from its blocks, for triangles and for the console's rectangles (through
-    /// the host geometry shader), and draws with each: a rectangle draw reaches the host as a triangle list whatever
-    /// topology the title set. One with no blocks is refused with no object.
+    /// A serialized graphics pipeline is made from its blocks, for triangles and for the console's rectangles and quads
+    /// (through the host geometry shaders), and draws with each: a rectangle draw reaches the host as a triangle list
+    /// and a quad draw as a line list with adjacency, whatever topology the title set. One with no blocks is refused
+    /// with no object.
     #[test]
     fn a_serialized_graphics_pipeline_is_made() {
         use crate::xs::serialized::tests::{PS_CODE, STAGE_METADATA, VS_CODE, graphics_registers, pipeline_words};
@@ -3442,7 +3443,8 @@ mod compute {
             return;
         }
         let root = signature(&d);
-        let (registers, triangles, rectangles) = (graphics_registers(), pipeline_words(3), pipeline_words(0x13));
+        let (registers, triangles, rectangles, quads) =
+            (graphics_registers(), pipeline_words(3), pipeline_words(0x13), pipeline_words(0x20));
         let block = |bytes: &[u8]| Block { at: bytes.as_ptr() as u64, bytes: bytes.len() as u64 };
         let words = |words: &[u32]| Block { at: words.as_ptr() as u64, bytes: size_of_val(words) as u64 };
         let desc = |pipeline: &[u8]| GraphicsDesc {
@@ -3460,6 +3462,10 @@ mod compute {
         // SAFETY: as above.
         let rect = take(unsafe { f(d.as_raw(), &desc(&rectangles), &IID_PIPELINE_STATE, &mut out) }, out);
         assert!(!rect.as_raw().is_null(), "rectangles through the geometry shader");
+        let mut out = std::ptr::dangling_mut::<c_void>();
+        // SAFETY: as above.
+        let quad = take(unsafe { f(d.as_raw(), &desc(&quads), &IID_PIPELINE_STATE, &mut out) }, out);
+        assert!(!quad.as_raw().is_null(), "quads through the geometry shader");
         let rt = super::resources::committed(&d, D3D12_HEAP_TYPE_DEFAULT, &super::resources::target(16), 0x4);
         let (_rtvs, rtv) = super::resources::rtv_heap(&d);
         let make_rtv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) = call(d.as_raw(), "CreateRenderTargetView");
@@ -3483,6 +3489,10 @@ mod compute {
                 set_pipeline(raw, rect.as_raw());
                 draw(raw, 3, 1, 0, 0);
                 draw(raw, 6, 1, 0, 0);
+                topology(raw, 0x20);
+                set_pipeline(raw, quad.as_raw());
+                draw(raw, 4, 1, 0, 0);
+                draw(raw, 8, 2, 0, 0);
                 topology(raw, 4);
                 set_pipeline(raw, pipeline.as_raw());
                 draw(raw, 3, 1, 0, 0);

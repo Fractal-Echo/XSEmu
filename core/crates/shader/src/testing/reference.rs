@@ -308,6 +308,8 @@ struct State {
     mode_known: u32,
     /// Where the wave continues: past the barrier it stopped at.
     pc: usize,
+    /// The clock reads the wave has made ([`crate::binding::CLOCK_STEP`]).
+    clock_reads: u64,
 }
 
 fn err<T>(what: impl std::fmt::Display) -> Result<T, String> {
@@ -445,6 +447,7 @@ impl State {
             mode: 0,
             mode_known: 0,
             pc: 0,
+            clock_reads: 0,
         }
     }
 
@@ -871,6 +874,20 @@ impl State {
     /// `s_load_dword*` and `s_buffer_load_dword*`.
     fn smem(&mut self, name: &str, s: &Smem, memory: &[(u64, Vec<u8>)]) -> Result<(), String> {
         if matches!(name, "s_dcache_inv" | "s_gl1_inv" | "s_dcache_wb" | "s_dcache_discard") {
+            return Ok(());
+        }
+        if matches!(name, "s_memtime" | "s_memrealtime") {
+            use crate::binding::{CLOCK_HZ, CLOCK_STEP, REALTIME_HZ};
+            self.clock_reads += 1;
+            let mut ticks = self.clock_reads * CLOCK_STEP;
+            if name == "s_memrealtime" {
+                ticks = ticks * (REALTIME_HZ / 1_000_000) / (CLOCK_HZ / 1_000_000);
+            }
+            let d = usize::from(s.sdata);
+            for (i, w) in [ticks as u32, (ticks >> 32) as u32].into_iter().enumerate() {
+                self.s[d + i] = w;
+                self.sdef[d + i] = true;
+            }
             return Ok(());
         }
         let rest = name.strip_prefix("s_load_dword").or_else(|| name.strip_prefix("s_buffer_load_dword")).ok_or_else(|| missing(name))?;

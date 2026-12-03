@@ -549,3 +549,12 @@ fn the_reference_shares_lds_across_a_groups_waves_at_barriers() {
         }
     }
 }
+
+#[test]
+fn the_clock_advances_a_step_per_read_and_ends_a_wait_in_proportion() {
+    for case in cases().into_iter().filter(|c| c.name.starts_with("clock-")) {
+        for (group, thread) in [(0, 0), (1, 63)] {
+            assert_eq!(dump_of(&case, group, thread), [64, 0, 10, 640, 49, 0], "{} {group} {thread}", case.name);
+        }
+    }
+}

@@ -8,8 +8,8 @@
 //!   loaded them from its user-data writes, dword `i` for `s[i]` ([`MAX_USER_SGPRS`] at most), and at
 //!   [`CODE_ADDRESS_DWORD`] the GPU address of the stage's code, which `s_getpc_b64` reads.
 //! - [`BINDINGS`] (`b1, space 0`): a root CBV shared by all stages, holding [`Bindings`]: where the directory's two
-//!   levels and the two remaps are, one resolved remap index per descriptor-table root parameter, and for a draw its
-//!   vertex buffers and first instance.
+//!   levels and the two remaps are, one resolved remap index per descriptor-table root parameter, the GPU clock as
+//!   the draw or dispatch was recorded, and for a draw its vertex buffers and first instance.
 //! - Every resource is reached through SM 6.6's `ResourceDescriptorHeap` and `SamplerDescriptorHeap`.
 //!
 //! Descriptors come in two forms:
@@ -68,6 +68,23 @@ pub fn vertex_buffer(address: u64, size: u32, stride: u32) -> [u32; 4] {
     [address as u32, (address >> 32) as u32 & 0xFFFF | (stride & 0x3FFF) << 16, size, sel | 1 << 24 | 3 << 28]
 }
 
+/// The rate of the clock `s_memtime` reads: the Series S GPU's, which `GetGpuHardwareConfigurationX` reports.
+pub const CLOCK_HZ: u64 = 1_565_000_000;
+/// The rate of the reference clock `s_memrealtime` reads: GFX10's 100 MHz reference.
+pub const REALTIME_HZ: u64 = 100_000_000;
+/// The [`CLOCK_HZ`] ticks each `s_memtime` or `s_memrealtime` a wave runs adds to [`Bindings::clock`], about the time
+/// a host GPU takes for one turn of a loop that reads the clock. D3D12 gives shaders no clock, so a wave's clock is
+/// the clock as its draw or dispatch was recorded, advanced by the reads it has made: it never goes backwards, and a
+/// loop that waits for it to pass a value ends after a number of turns in proportion to the wait.
+pub const CLOCK_STEP: u64 = 64;
+
+/// The clock now, in [`CLOCK_HZ`] ticks since the process first read it: what the binder puts in [`Bindings::clock`].
+pub fn clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let nanos = START.get_or_init(std::time::Instant::now).elapsed().as_nanos();
+    (nanos * u128::from(CLOCK_HZ) / 1_000_000_000) as u64
+}
+
 /// Bytes per descriptor in a console CBV/SRV/UAV heap, and in a sampler heap (types 1 and 4).
 pub const RESOURCE_STRIDE: u32 = 32;
 pub const SAMPLER_STRIDE: u32 = 16;
@@ -102,6 +119,8 @@ pub struct Bindings {
     pub tables: [u32; MAX_TABLES],
     /// A draw's `StartInstanceLocation` (`SV_InstanceID` starts at 0 whatever it is); 0 for a dispatch.
     pub start_instance: u32,
+    /// The GPU clock in [`CLOCK_HZ`] ticks as the draw or dispatch was recorded ([`CLOCK_STEP`]).
+    pub clock: u64,
     /// A draw's [`VERTEX_BUFFER_SLOTS`] V#s, one per input-assembler slot ([`vertex_buffer`]), each in a 16-byte row of
     /// `b1` so a fetch reads one with a single constant-buffer load; all zero for a dispatch.
     pub vertex_buffers: [[u32; 4]; VERTEX_BUFFER_SLOTS as usize],
@@ -110,9 +129,10 @@ pub struct Bindings {
 impl Bindings {
     /// The dword where [`Bindings::tables`] starts.
     pub const TABLES_DWORD: u32 = 5;
-    /// The dword of [`Bindings::start_instance`], and where [`Bindings::vertex_buffers`] starts, at the next 16-byte row
-    /// (the two dwords between are zero).
+    /// The dword of [`Bindings::start_instance`], then [`Bindings::clock`]'s two (low, then high), and where
+    /// [`Bindings::vertex_buffers`] starts, at the next 16-byte row.
     pub const START_INSTANCE_DWORD: u32 = Self::TABLES_DWORD + MAX_TABLES as u32;
+    pub const CLOCK_DWORD: u32 = Self::START_INSTANCE_DWORD + 1;
     pub const VERTEX_BUFFERS_DWORD: u32 = (Self::START_INSTANCE_DWORD + 1).next_multiple_of(4);
     pub const DWORDS: u32 = Self::VERTEX_BUFFERS_DWORD + 4 * VERTEX_BUFFER_SLOTS;
 
@@ -122,6 +142,8 @@ impl Bindings {
         out[..Self::TABLES_DWORD as usize].copy_from_slice(&head);
         out[Self::TABLES_DWORD as usize..Self::START_INSTANCE_DWORD as usize].copy_from_slice(&self.tables);
         out[Self::START_INSTANCE_DWORD as usize] = self.start_instance;
+        out[Self::CLOCK_DWORD as usize] = self.clock as u32;
+        out[Self::CLOCK_DWORD as usize + 1] = (self.clock >> 32) as u32;
         out[Self::VERTEX_BUFFERS_DWORD as usize..].copy_from_slice(self.vertex_buffers.as_flattened());
         out
     }
@@ -244,8 +266,12 @@ mod tests {
 
     #[test]
     fn layouts_are_the_dwords_the_shader_reads() {
-        assert_eq!(size_of::<Bindings>() + 8, Bindings::DWORDS as usize * 4, "all but the two dwords before the V#s");
-        assert_eq!((Bindings::START_INSTANCE_DWORD, Bindings::VERTEX_BUFFERS_DWORD, Bindings::DWORDS), (69, 72, 200));
+        assert_eq!(size_of::<Bindings>(), Bindings::DWORDS as usize * 4, "every dword in its field's place");
+        assert_eq!(std::mem::offset_of!(Bindings, clock), Bindings::CLOCK_DWORD as usize * 4);
+        assert_eq!(
+            (Bindings::START_INSTANCE_DWORD, Bindings::CLOCK_DWORD, Bindings::VERTEX_BUFFERS_DWORD, Bindings::DWORDS),
+            (69, 70, 72, 200)
+        );
         assert_eq!(size_of::<directory::Entry>(), 16);
         let mut tables = [UNRESOLVED; MAX_TABLES];
         tables[3] = 77;
@@ -257,6 +283,7 @@ mod tests {
             resource_remap: 5,
             tables,
             start_instance: 9,
+            clock: 0x1234_5678_9ABC_DEF0,
             vertex_buffers: [[0; 4]; VERTEX_BUFFER_SLOTS as usize],
         };
         b.vertex_buffers[31] = vertex_buffer(0x1_2345_6780, 4096, 24);
@@ -264,7 +291,7 @@ mod tests {
         assert_eq!(d[..5], [1, 2, 3, 4, 5]);
         assert_eq!(d[(Bindings::TABLES_DWORD + 3) as usize], 77);
         assert_eq!(d[Bindings::TABLES_DWORD as usize], UNRESOLVED);
-        assert_eq!(d[Bindings::START_INSTANCE_DWORD as usize..Bindings::VERTEX_BUFFERS_DWORD as usize], [9, 0, 0]);
+        assert_eq!(d[Bindings::START_INSTANCE_DWORD as usize..Bindings::VERTEX_BUFFERS_DWORD as usize], [9, 0x9ABC_DEF0, 0x1234_5678]);
         assert_eq!(d[196..], [0x2345_6780, 24 << 16 | 1, 4096, 0x3100_0FAC]);
         assert_eq!(vertex_buffer(0x1_2345_6780, 4096, 24), [0x2345_6780, 24 << 16 | 1, 4096, 0x3100_0FAC]);
     }
