@@ -615,9 +615,9 @@ mod resources {
             }
             (section, base as u64)
         };
-        let s = Section { id: base, handle: section.0 as isize, base, size: TOTAL as u64 };
+        let s = Section { id: base, handle: section.0 as isize, size: TOTAL as u64 };
         for i in 0..4 {
-            assert!(sections::insert(base + (i * PIECE) as u64, PIECE as u64, s));
+            assert!(sections::insert(base + (i * PIECE) as u64, PIECE as u64, s, (i * PIECE) as u64));
         }
         let f: unsafe extern "system" fn(
             *mut c_void,

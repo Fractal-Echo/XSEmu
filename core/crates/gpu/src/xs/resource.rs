@@ -44,10 +44,12 @@ use crate::formats::dxgi;
 /// only while a resource on it does.
 pub struct Chunk {
     pub heap: ID3D12Heap,
-    /// The title address of the heap's first byte.
-    pub base: u64,
     pub size: u64,
-    /// A buffer over the whole chunk, for translated shaders that reach it by address.
+    /// For an allocation, its base: the title address of the heap's first byte, where the whole
+    /// heap is in the directory. A section's views can map its bytes anywhere, so the resources
+    /// placed on it go in the directory instead.
+    pub base: Option<u64>,
+    /// A buffer over the whole allocation, for translated shaders that reach it by address.
     _raw: Option<ID3D12Resource>,
     bound: Mutex<Option<Bound>>,
     bindless: Arc<Bindless>,
@@ -80,12 +82,25 @@ enum Source {
 pub struct Chunks(Mutex<HashMap<Source, Weak<Chunk>>>);
 
 impl Chunks {
-    /// The chunk holding all of `[address, address + len)`: the section it is mapped from when one
-    /// is, else the allocation holding `address`.
-    pub fn open(&self, device: &ID3D12Device, bindless: &Arc<Bindless>, address: u64, len: u64) -> windows::core::Result<Arc<Chunk>> {
+    /// The chunk holding all of `[address, address + len)` as one run of its heap, and the heap
+    /// offset of `address`: the section the range is mapped from, in order, when it is; else the
+    /// allocation holding `address`.
+    pub fn open(
+        &self,
+        device: &ID3D12Device,
+        bindless: &Arc<Bindless>,
+        address: u64,
+        len: u64,
+    ) -> windows::core::Result<(Arc<Chunk>, u64)> {
         let _scope = owner_scope(Owner::TitleGraphics);
-        let (source, base, handle) = match xsemu_memory::sections::backing(address, len) {
-            Some(s) => (Source::Section(s.id), s.base, s.handle),
+        let (source, handle, into) = match xsemu_memory::sections::backing(address, len) {
+            Some((s, offset)) => (Source::Section(s.id), s.handle, offset),
+            None if xsemu_memory::sections::views(address, len).is_some() => {
+                return Err(windows::core::Error::new(
+                    windows::core::HRESULT(E_INVALIDARG),
+                    format!("{len:#x} bytes at {address:#x} map title memory out of order; one host buffer can't be placed on it").as_str(),
+                ));
+            }
             None => {
                 let mut info = MEMORY_BASIC_INFORMATION::default();
                 // SAFETY: a query of our own address space.
@@ -94,33 +109,33 @@ impl Chunks {
                     return Err(windows::core::Error::new(windows::core::HRESULT(E_INVALIDARG), "no title memory at that address"));
                 }
                 let base = info.AllocationBase as u64;
-                (Source::Allocation(base), base, 0)
+                (Source::Allocation(base), 0, address - base)
             }
         };
         let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let chunk = match open.get(&source).and_then(Weak::upgrade) {
             Some(c) => c,
             None => {
-                let c = Arc::new(Self::open_new(device, bindless, source, base, handle)?);
+                let c = Arc::new(Self::open_new(device, bindless, source, handle)?);
                 open.retain(|_, w| w.strong_count() > 0);
                 open.insert(source, Arc::downgrade(&c));
                 c
             }
         };
-        if address + len > chunk.base + chunk.size {
+        if into + len > chunk.size {
             let what = match source {
-                Source::Section(_) => "the title memory's section",
+                Source::Section(_) => "its section",
                 Source::Allocation(_) => "the one allocation of title memory the host can open there (no section maps it)",
             };
             return Err(windows::core::Error::new(
                 windows::core::HRESULT(E_INVALIDARG),
-                format!("{len:#x} bytes at {address:#x} run past the end of {what}, {:#x} bytes at {:#x}", chunk.size, chunk.base).as_str(),
+                format!("{len:#x} bytes at {address:#x} run past the end of {what}, {:#x} bytes", chunk.size).as_str(),
             ));
         }
-        Ok(chunk)
+        Ok((chunk, into))
     }
 
-    fn open_new(device: &ID3D12Device, bindless: &Arc<Bindless>, source: Source, base: u64, handle: isize) -> windows::core::Result<Chunk> {
+    fn open_new(device: &ID3D12Device, bindless: &Arc<Bindless>, source: Source, handle: isize) -> windows::core::Result<Chunk> {
         let d3: ID3D12Device3 = device.cast()?;
         let heap: ID3D12Heap = match source {
             // SAFETY: a pagefile section xmem keeps open while any view of it is registered.
@@ -130,6 +145,9 @@ impl Chunks {
         };
         // SAFETY: a valid heap.
         let size = unsafe { heap.GetDesc() }.SizeInBytes;
+        let Source::Allocation(base) = source else {
+            return Ok(Chunk { heap, size, base: None, _raw: None, bound: Mutex::new(None), bindless: bindless.clone() });
+        };
         let raw = whole_chunk(device, &heap, size)
             .inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: title memory at {base:#x} isn't reachable by address: {e}"))
             .ok();
@@ -139,7 +157,7 @@ impl Chunks {
             })?),
             None => None,
         };
-        Ok(Chunk { heap, base, size, _raw: raw, bound: Mutex::new(bound), bindless: bindless.clone() })
+        Ok(Chunk { heap, size, base: Some(base), _raw: raw, bound: Mutex::new(bound), bindless: bindless.clone() })
     }
 }
 
@@ -342,9 +360,11 @@ impl Resource {
         let gpu = &device.inner.gpu.device;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         if is_buffer(&desc) {
-            let chunk = device.inner.chunks.open(gpu, &device.inner.bindless, address, desc.Width.max(1))?;
-            let into = address - chunk.base;
+            let (chunk, into) = device.inner.chunks.open(gpu, &device.inner.bindless, address, desc.Width.max(1))?;
             let offset = into % PAGE64K;
+            if offset != address % PAGE64K {
+                return Err(invalid("title memory whose section offset isn't at the same place in its 64 KiB page as its address"));
+            }
             let wide =
                 D3D12_RESOURCE_DESC { Width: host_desc.Width + offset, Flags: host_desc.Flags | cross_adapter(&chunk.heap), ..host_desc };
             let host = placed(gpu, &chunk.heap, into - offset, &wide, host_state)?;
@@ -460,12 +480,14 @@ pub fn register(r: &ComPtr<Resource>) -> bool {
     let writable = match res.backing {
         Backing::Mapped if res.heap.Type == D3D12_HEAP_TYPE_UPLOAD => false,
         Backing::Address { .. } => host_flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+        Backing::Title { _chunk: ref chunk } if chunk.base.is_none() => host_flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
         _ => return true,
     };
-    if !Bindless::reachable(res.address, res.desc.Width) {
+    let (start, bytes) = (res.address - res.offset, res.desc.Width + res.offset);
+    if !Bindless::reachable(start, bytes) {
         return true;
     }
-    let bound = res.device.inner.bindless.map_buffer(&res.host, res.address, res.desc.Width, writable);
+    let bound = res.device.inner.bindless.map_buffer(&res.host, start, bytes, writable);
     let made = bound.is_some();
     *res.bound.lock().unwrap_or_else(|e| e.into_inner()) = bound;
     made
