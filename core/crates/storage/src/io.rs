@@ -42,7 +42,11 @@ const ISSUERS: usize = 4;
 /// Completion threads, which also inflate and unpack: every logical processor but two, at least two.
 /// A burst of small zlib requests is bound by their inflating, and they wait when there is none.
 fn workers() -> usize {
-    std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(2).max(2))
+    workers_for(std::thread::available_parallelism().map_or(2, |n| n.get()))
+}
+
+fn workers_for(logical: usize) -> usize {
+    logical.saturating_sub(2).max(2)
 }
 /// The completion key of a file read; a memory source's packet carries `MEMORY`.
 const FILE: usize = 1;
@@ -512,6 +516,12 @@ mod tests {
             // SAFETY: the reservation `new` made.
             unsafe { VirtualFree(self.0 as *mut c_void, 0, MEM_RELEASE) }.unwrap();
         }
+    }
+
+    #[test]
+    fn every_logical_processor_but_two_completes_reads_and_never_fewer_than_two() {
+        let counts: Vec<usize> = [0, 1, 2, 3, 4, 8, 24].into_iter().map(workers_for).collect();
+        assert_eq!(counts, [2, 2, 2, 2, 2, 6, 22]);
     }
 
     fn rw(p: u32) -> bool {
