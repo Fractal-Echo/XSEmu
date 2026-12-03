@@ -310,7 +310,7 @@ fn the_reference_reads_and_writes_sdwa_parts_as_rdna2_does() {
             want.push((((v2 >> 24) as u8 as i8 as i32) << 16) as u32);
             let halves = 0x3C00_4400 + (t << 17 | t);
             want.push(f32::from_bits(0x4080_0000 + (t << 13)).to_bits());
-            want.push(f32::from_bits(0x3F80_0000 + (2 * t << 13)).to_bits());
+            want.push(f32::from_bits(0x3F80_0000 + ((2 * t) << 13)).to_bits());
             assert_eq!(halves & 0xFFFF, 0x4400 + t);
             let neg = -0.75 * t as f32;
             let h = if t == 0 { 0x8000 } else { 0x8000 | ((neg.abs().to_bits() >> 23) - 112) << 10 | (neg.to_bits() >> 13) & 0x3FF };

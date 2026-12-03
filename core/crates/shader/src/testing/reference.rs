@@ -315,7 +315,7 @@ fn exact_half(x: f32) -> Option<u32> {
     }
     let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
     let mant = bits & 0x7F_FFFF;
-    ((1..=30).contains(&exp) && mant & 0x1FFF == 0).then(|| sign | (exp as u32) << 10 | mant >> 13)
+    ((1..=30).contains(&exp) && mant & 0x1FFF == 0).then_some(sign | (exp as u32) << 10 | mant >> 13)
 }
 
 /// An SDWA selection's bit offset and width: bytes 0-3, words 0-1, the dword.
