@@ -257,6 +257,11 @@ fn read_host() -> (u64, u64) {
     };
     let (mut at, mut allocation) = (0u64, (0u64, 0u64, 0u64));
     loop {
+        // The Core's ranges hold most of the regions (the title's memory, view by view): skip them.
+        if let Some(end) = spans.end_of(at) {
+            at = end;
+            continue;
+        }
         let mut m = MEMORY_BASIC_INFORMATION::default();
         // SAFETY: queries this process's own address space into `m`.
         if unsafe { VirtualQuery(Some(at as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {

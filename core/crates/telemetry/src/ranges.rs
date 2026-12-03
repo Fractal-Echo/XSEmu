@@ -42,6 +42,11 @@ impl Spans {
     pub fn meet(&self, start: u64, end: u64) -> bool {
         self.0.range(..end).next_back().is_some_and(|(&base, &len)| base + len > start)
     }
+
+    /// The end of the held range `at` is in, if it is in one.
+    pub fn end_of(&self, at: u64) -> Option<u64> {
+        self.0.range(..=at).next_back().map(|(&base, &len)| base + len).filter(|&end| end > at)
+    }
 }
 
 #[cfg(test)]
@@ -56,6 +61,8 @@ mod tests {
         assert!(now.meet(0x7eff_ffff_0000, 0x7f00_0000_1000), "across its start");
         assert!(!now.meet(0x7f00_0002_0000, 0x7f00_0003_0000), "after its end");
         assert!(!now.meet(0x7eff_fff0_0000, 0x7f00_0000_0000), "before its start");
+        assert_eq!(now.end_of(0x7f00_0001_0000), Some(0x7f00_0002_0000));
+        assert_eq!(now.end_of(0x7f00_0002_0000), None);
         drop(s);
         assert!(!held().meet(0x7f00_0001_0000, 0x7f00_0001_1000));
     }
