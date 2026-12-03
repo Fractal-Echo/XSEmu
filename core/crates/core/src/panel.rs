@@ -11,7 +11,7 @@ const LIST: usize = 12;
 
 pub fn sections() -> Vec<Section> {
     let _scope = xsemu_telemetry::alloc::owner_scope(xsemu_telemetry::Owner::Overlay);
-    vec![traps(), gpu_failures(), storage(), audio(), sources()]
+    vec![traps(), gpu_failures(), storage(), audio(), write_tracking(), sources()]
 }
 
 fn section(name: &str, summary: String, rows: Vec<Row>) -> Section {
@@ -185,6 +185,21 @@ fn audio() -> Section {
     section("Audio", format!("{}, {} decoding", count(voices_on, "XMA voice"), ms(busy)), rows)
 }
 
+fn write_tracking() -> Section {
+    let s = &xsemu_memory::watch::STATS;
+    let (armed, written, faults) = (get(&s.armed), get(&s.written), get(&s.faults));
+    let summary = if armed + written + faults == 0 {
+        "nothing armed".to_owned()
+    } else {
+        format!("{armed} pages armed, {written} written, {}", count(faults, "fault"))
+    };
+    let rows = vec![
+        Row::new("pages", format!("{armed} armed, {written} written and not yet taken")),
+        Row::new("first writes", format!("{} taken as faults, {}", faults, ms(get(&s.fault_ns)))),
+    ];
+    section("Write tracking", summary, rows)
+}
+
 fn sources() -> Section {
     use xsemu_kernel::GameRuntime;
     let input = xsemu_input::status().trim_start_matches("GameInput: ");
@@ -224,7 +239,7 @@ mod tests {
         xsemu_gpu::xs::failures::failed(-5, "panel::Site", String::new);
         let all = sections();
         let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["Traps", "GPU failures", "DirectStorage", "Audio", "Sources"]);
+        assert_eq!(names, ["Traps", "GPU failures", "DirectStorage", "Audio", "Write tracking", "Sources"]);
         let traps = find(&all, "Traps");
         assert!(traps.rows.iter().any(|r| r.label == "panel-test.dll!Missing" && r.value == "x1" && r.alert), "{traps:?}");
         let gpu = find(&all, "GPU failures");

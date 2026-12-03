@@ -1011,6 +1011,31 @@ mod tests {
         assert_eq!(sections::views(a, 0x8_0000), None, "unmapped");
     }
 
+    /// Title memory is section views, which the OS's write watch can't see: armed, its writes
+    /// are seen, and a page mapped over an armed one counts as written.
+    #[test]
+    fn writes_to_mapped_physical_pages_are_seen_once_armed() {
+        use xsemu_memory::watch;
+        let mut count = 2usize;
+        let mut pages = [0u64; 2];
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, pages.as_mut_ptr()), 1);
+        let a = mappable(0x2_0000, MEM_64K_PAGES, RW | GPU_RW);
+        assert_eq!(xmem_map_physical_pages(a as *mut c_void, 2, pages.as_ptr()) as u64, a);
+        watch::arm(a, 0x2_0000);
+        // SAFETY: mapped read-write for the title; armed, the first write faults once and runs again.
+        unsafe { ((a + 0x1_2345) as *mut u8).write_volatile(5) };
+        assert_eq!(watch::take_written(a, 0x2_0000), [a + 0x1_2000]);
+        let swapped = [pages[1]];
+        assert_eq!(xmem_map_physical_pages(a as *mut c_void, 1, swapped.as_ptr()) as u64, a);
+        let written = watch::take_written(a, 0x2_0000);
+        assert_eq!(written.len(), 16, "every host page of the 64 KiB page mapped over it: {written:x?}");
+        // SAFETY: the page mapped just now, aliasing the second.
+        assert_eq!(unsafe { ((a + 0x2345) as *const u8).read_volatile() }, 5, "the same page as the write");
+        watch::disarm(a, 0x2_0000);
+        assert_eq!(virtual_free(a as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(xmem_free_physical_pages(2, pages.as_ptr()), 1);
+    }
+
     #[test]
     fn physical_pages_map_once_or_many_times_as_one_copy() {
         let mut count = 3usize;

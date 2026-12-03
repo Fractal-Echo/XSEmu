@@ -10,6 +10,7 @@ mod protect;
 mod region;
 pub mod sections;
 pub mod tracking;
+pub mod watch;
 
 pub use protect::{PAGE, Protect, page_span};
 #[cfg(windows)]
