@@ -177,6 +177,9 @@ pub(super) fn bind(program: &Program, native: &NativeProgram, statics: &mut Plac
             View::Write if is_sample(*op) => {
                 return Err(Refusal::Form(*op, "a sample from an image the program also stores to"));
             }
+            View::WriteIfStoredAt(_) if is_sample(*op) => {
+                return Err(Refusal::Form(*op, "a sample from an image a store may reach through another descriptor"));
+            }
             _ => {}
         }
     }
@@ -304,10 +307,10 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
             let args = [&[view][..], &at, &values, &[mask]].concat();
             cx.op_call(&format!("dx.op.textureStore.{suffix}"), 67, cx.t.void, &params, NU, &args);
         } else {
-            let channels = if sampling && float && !written {
+            let channels = if sampling && float {
                 sample_level(cx, view, sampler.expect("a sample's sampler"), &address[..coords], m.dim, lod)
             } else if sampling {
-                nearest(cx, view, written, &address[..coords], m.dim, float)
+                nearest(cx, view, &address[..coords], m.dim, float)
             } else {
                 let mip = if written { undef } else { lod };
                 let at: Vec<Value> = (0..3).map(|c| if c < coords { address[c] } else { undef }).collect();
@@ -349,8 +352,9 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
 
 /// A 32-bit image atomic through the write view at `write`, at `at`, in a lane EXEC enables: `v[vdata]` its operand
 /// (a compare-swap's new value, `v[vdata + 1]` the value it compares with), and with GLC the value before it back to
-/// `v[vdata]`. A SINT format goes through an integer view and every other through a uint one, so an image of a float
-/// format takes integer atomics on its bits.
+/// `v[vdata]`. A SINT format goes through an i32 view and a UINT one through a u32 view. A float format's UAV takes no
+/// integer atomics, so it goes through an f32 view with bitwise compare-exchanges (shader model 6.6): a compare-swap is
+/// one, and every other operation runs one in a loop, from the texel it loads, until one finds the dword it last saw.
 #[allow(clippy::too_many_arguments)]
 fn image_atomic(cx: &mut Ctx<'_, '_>, m: &Mimg, a: Atomic, kind: u8, write: Value, class: Value, at: &[Value]) -> Result<()> {
     let src = cx.get(cx.vgpr(m.vdata));
@@ -361,31 +365,49 @@ fn image_atomic(cx: &mut Ctx<'_, '_>, m: &Mimg, a: Atomic, kind: u8, write: Valu
     let join = cx.b.new_block();
     cx.b.cond_br(active, body, join);
     cx.b.at(body);
-    let two = cx.i32(2);
-    let signed = cx.b.cmp(Pred::IEq, class, two);
-    let blocks = [cx.b.new_block(), cx.b.new_block()];
+    let value = match a {
+        Atomic::Bin(_, true) => {
+            let zero = cx.i32(0);
+            cx.b.bin(BinOp::Sub, zero, src)
+        }
+        _ => src,
+    };
+    let blocks = [cx.b.new_block(), cx.b.new_block(), cx.b.new_block()];
     let done = cx.b.new_block();
-    cx.b.cond_br(signed, blocks[1], blocks[0]);
+    let cases = (1..3).map(|c| (cx.b.module.constant(Const::Int(cx.t.i32, c)), blocks[c as usize])).collect();
+    cx.b.switch(class, blocks[0], cases);
     let mut olds = Vec::new();
-    for (block, ty) in blocks.into_iter().zip([U32, I32]) {
+    for (block, ty) in blocks.into_iter().zip([F32, U32, I32]) {
         cx.b.at(block);
         let view = cx.heap_view(write, kind, true, ty | 1 << 8, false);
         let params = [&[cx.t.handle][..], &[cx.t.i32; 5]].concat();
+        let exchange = |cx: &mut Ctx<'_, '_>, expected: Value, new: Value| {
+            let args = [&[view][..], at, &[expected, new]].concat();
+            cx.op_call("dx.op.atomicCompareExchange.i32", 79, cx.t.i32, &params, NU, &args)
+        };
         let old = match (a, cmp) {
-            (Atomic::Bin(code, negate), _) => {
-                let value = if negate {
-                    let zero = cx.i32(0);
-                    cx.b.bin(BinOp::Sub, zero, src)
-                } else {
-                    src
-                };
+            (Atomic::CmpSwap, cmp) => exchange(cx, cmp.expect("a compare-swap reads its compare value"), src),
+            (Atomic::Bin(code, _), _) if ty != F32 => {
                 let code = cx.i32(code);
                 let args = [&[view, code][..], at, &[value]].concat();
                 cx.op_call("dx.op.atomicBinOp.i32", 78, cx.t.i32, &params, NU, &args)
             }
-            (Atomic::CmpSwap, cmp) => {
-                let args = [&[view][..], at, &[cmp.expect("a compare-swap reads its compare value"), src]].concat();
-                cx.op_call("dx.op.atomicCompareExchange.i32", 79, cx.t.i32, &params, NU, &args)
+            (Atomic::Bin(code, _), _) => {
+                let undef = cx.b.module.undef(cx.t.i32);
+                let first = texture_load(cx, view, undef, at, true)[0];
+                let start = cx.b.current();
+                let (again, took) = (cx.b.new_block(), cx.b.new_block());
+                cx.b.br(again);
+                cx.b.at(again);
+                let guess = cx.b.phi(cx.t.i32, vec![(first, start)]);
+                let new = updated(cx, code, guess, value);
+                let seen = exchange(cx, guess, new);
+                let end = cx.b.current();
+                cx.b.add_incoming(guess, seen, end);
+                let same = cx.b.cmp(Pred::IEq, seen, guess);
+                cx.b.cond_br(same, took, again);
+                cx.b.at(took);
+                guess
             }
         };
         olds.push((old, cx.b.current()));
@@ -402,6 +424,25 @@ fn image_atomic(cx: &mut Ctx<'_, '_>, m: &Mimg, a: Atomic, kind: u8, write: Valu
         cx.vdst(m.vdata, v);
     }
     Ok(())
+}
+
+/// What `AtomicBinOp` `code` stores over the dword's `old` value and the operand `value`, as 32-bit integers.
+fn updated(cx: &mut Ctx<'_, '_>, code: i64, old: Value, value: Value) -> Value {
+    let pick = |cx: &mut Ctx<'_, '_>, pred| {
+        let keep = cx.b.cmp(pred, old, value);
+        cx.b.select(keep, old, value)
+    };
+    match code {
+        0 => cx.b.bin(BinOp::Add, old, value),
+        1 => cx.b.bin(BinOp::And, old, value),
+        2 => cx.b.bin(BinOp::Or, old, value),
+        3 => cx.b.bin(BinOp::Xor, old, value),
+        4 => pick(cx, Pred::ISlt),
+        5 => pick(cx, Pred::ISgt),
+        6 => pick(cx, Pred::IUlt),
+        7 => pick(cx, Pred::IUgt),
+        _ => value,
+    }
 }
 
 /// The first `comps` address components in `regs`: 32-bit each, or with A16 16-bit, two to a VGPR, the first in the
@@ -550,9 +591,8 @@ fn sample_level(cx: &mut Ctx<'_, '_>, view: Value, sampler: Value, c: &[Value], 
 }
 
 /// The texel under the float coordinates `c`, clamped to the image, at its first level: what a sample reads of an
-/// integer format, which the host doesn't filter, or through a write view, which has no sampling. A layer is the
-/// nearest one.
-fn nearest(cx: &mut Ctx<'_, '_>, view: Value, written: bool, c: &[Value], dim: u8, float: bool) -> Vec<Value> {
+/// integer format, which the host doesn't filter. A layer is the nearest one.
+fn nearest(cx: &mut Ctx<'_, '_>, view: Value, c: &[Value], dim: u8, float: bool) -> Vec<Value> {
     let undef = cx.b.module.undef(cx.t.i32);
     let layer = match dim {
         4 => Some(1),
@@ -560,7 +600,7 @@ fn nearest(cx: &mut Ctx<'_, '_>, view: Value, written: bool, c: &[Value], dim: u
         _ => None,
     };
     let dims_ty = cx.b.module.ty(Type::Struct(Some("dx.types.Dimensions".into()), vec![cx.t.i32; 4]));
-    let level = if written { undef } else { cx.i32(0) };
+    let level = cx.i32(0);
     let dims = cx.op_call("dx.op.getDimensions", 72, dims_ty, &[cx.t.handle, cx.t.i32], RO, &[view, level]);
     let texel: Vec<Value> = (0..3)
         .map(|i| {
