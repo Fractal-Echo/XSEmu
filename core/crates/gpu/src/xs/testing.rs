@@ -664,6 +664,113 @@ mod resources {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// A filled texture is filled again at the submit after the title writes its pages, from the
+    /// state the title's submitted transitions left it in: here `COPY_SOURCE`, which the title then
+    /// copies from without another transition.
+    #[test]
+    fn a_filled_texture_is_filled_again_after_the_title_writes_it() {
+        use crate::formats::xg_layout::Desc;
+        let Some(d) = title_device() else { return };
+        let desc = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..target(64) };
+        let console = Desc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            slices: 1,
+            mips: 1,
+            format: 28,
+            samples: 1,
+            quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let surface = crate::xs::states::texture_surface(console).unwrap();
+        let size = (surface.size() as usize).next_multiple_of(0x10000);
+        let mut region = xsemu_memory::Region::reserve(None, size, xsemu_telemetry::Owner::TitleGraphics).unwrap();
+        region.commit(0, size, xsemu_memory::Protect::ReadWrite).unwrap();
+        let write = |v: u8| {
+            for y in 0..64u32 {
+                for x in 0..64u32 {
+                    let at = region.base() + surface.element_offset(0, 0, x.into(), y, 0, 0).unwrap().offset;
+                    // SAFETY: the region's committed pages, watched by the Core: the first write to each faults once.
+                    unsafe { std::ptr::write_volatile(at as *mut [u8; 4], [x as u8, y as u8, v, 0xa5]) };
+                }
+            }
+        };
+        write(1);
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreatePlacedResourceX's shape, on memory we own, in PIXEL_SHADER_RESOURCE.
+        let texture = take(unsafe { f(d.as_raw(), region.base(), &desc, 0x80, std::ptr::null(), &IID_RESOURCE, &mut out) }, out);
+        let back = resources::committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(0x4000), 0x400);
+        #[repr(C)]
+        struct Location {
+            resource: *mut c_void,
+            kind: u32,
+            pad: u32,
+            footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        }
+        let copy = |l: &Unknown| {
+            let copy: unsafe extern "system" fn(*mut c_void, *const Location, u32, u32, u32, *const Location, *const c_void) =
+                call(l.as_raw(), "CopyTextureRegion");
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: 64,
+                    Height: 64,
+                    Depth: 1,
+                    RowPitch: 256,
+                },
+            };
+            let src = Location { resource: texture.as_raw(), kind: 0, pad: 0, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default() };
+            let dst = Location { resource: back.as_raw(), kind: 1, pad: 0, footprint };
+            // SAFETY: CopyTextureRegion's shape.
+            unsafe { copy(l.as_raw(), &dst, 0, 0, 0, &src, std::ptr::null()) };
+        };
+        let check = |v: u8| {
+            // SAFETY: a mapped readback buffer the GPU is done with.
+            let got = unsafe { std::slice::from_raw_parts(map(&back), 0x4000) };
+            for y in 0..64 {
+                for x in 0..64 {
+                    let at = y * 256 + x * 4;
+                    assert_eq!(got[at..at + 4], [x as u8, y as u8, v, 0xa5], "write {v} at ({x}, {y})");
+                }
+            }
+        };
+        run(&d, DIRECT, |l| {
+            transition(l, &texture, 0x80, 0x800);
+            copy(l);
+            transition(l, &texture, 0x800, 0x80);
+        });
+        check(1);
+        write(2);
+        run(&d, DIRECT, |l| {
+            transition(l, &texture, 0x80, 0x800);
+            copy(l);
+            transition(l, &texture, 0x800, 0x80);
+        });
+        check(2);
+        run(&d, DIRECT, |l| transition(l, &texture, 0x80, 0x800));
+        write(3);
+        run(&d, DIRECT, |l| {
+            copy(l);
+            transition(l, &texture, 0x800, 0x80);
+        });
+        check(3);
+        drop(texture);
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     #[test]
     fn a_buffer_placed_on_title_memory_is_that_memory() {
         let Some(d) = title_device() else { return };

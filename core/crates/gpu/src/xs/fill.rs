@@ -1,12 +1,15 @@
 //! Placed textures on title memory filled from the title's tiled bytes. A texture the title
 //! samples lives in VRAM, laid out the host's way; the title wrote it into its own memory in the
-//! console's layout. At the title's next submit after a texture is placed, its bytes are untiled
-//! on the CPU into an upload buffer and copied into the host texture on the Core's own queue, which
-//! every queue's submits wait for until it's done. Render targets, depth and UAV textures are GPU-only: their pages
-//! are never read.
+//! console's layout. At the title's next submit after a texture is placed, and after any submit
+//! that follows a write to its pages (`xsemu_memory::watch`), its bytes are untiled on the CPU into
+//! an upload buffer and copied into the host texture on the Core's own queue, which every queue's
+//! submits wait for until it's done. The copy starts from the state the title's submitted
+//! transitions left each subresource in ([`Tracked`]) and puts it back. Render targets, depth and
+//! UAV textures are GPU-only: their pages are never read.
 
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
@@ -31,10 +34,66 @@ pub fn filled(desc: &D3D12_RESOURCE_DESC) -> bool {
     desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && desc.Flags.0 as u32 & GPU_ONLY == 0 && desc.SampleDesc.Count <= 1
 }
 
+#[derive(Clone, Copy)]
 struct Pending {
     raw: u64,
     serial: u64,
-    state: D3D12_RESOURCE_STATES,
+}
+
+/// A filled texture's watched bytes, and each subresource's host state after the work submitted
+/// so far.
+pub struct Tracked {
+    pub bytes: u64,
+    states: Mutex<Vec<D3D12_RESOURCE_STATES>>,
+}
+
+impl Tracked {
+    /// For a texture placed with console description `desc` on title memory, made in `state`
+    /// with `subresources` subresources; its pages are watched for writes until it's dropped.
+    pub fn new(desc: &D3D12_RESOURCE_DESC, address: u64, subresources: u32, state: D3D12_RESOURCE_STATES) -> Option<Tracked> {
+        if !filled(desc) {
+            return None;
+        }
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let bytes = states::texture_surface(console_desc(desc)).map_or(0, |s| s.size());
+        if bytes != 0 {
+            xsemu_memory::watch::arm(address, bytes);
+        }
+        Some(Tracked { bytes, states: Mutex::new(vec![state; subresources as usize]) })
+    }
+
+    /// A transition submitted: `subresource`, or every one, is now in `after`.
+    pub fn set(&self, subresource: u32, after: D3D12_RESOURCE_STATES) {
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        if subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
+            states.fill(after);
+        } else if let Some(s) = states.get_mut(subresource as usize) {
+            *s = after;
+        }
+    }
+
+    fn states(&self) -> Vec<D3D12_RESOURCE_STATES> {
+        self.states.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// A transition of a filled texture recorded in a list, applied to its [`Tracked`] when the list is
+/// submitted.
+pub struct Transition {
+    pub raw: u64,
+    pub serial: u64,
+    pub subresource: u32,
+    pub after: D3D12_RESOURCE_STATES,
+}
+
+impl Transition {
+    pub fn apply(&self) {
+        if let Some(r) = Resource::live(self.raw, self.serial)
+            && let Some(t) = &r.inner.fill
+        {
+            t.set(self.subresource, self.after);
+        }
+    }
 }
 
 /// One submitted fill, held until the GPU is past it.
@@ -59,35 +118,63 @@ struct Host {
 #[derive(Default)]
 pub struct Fills {
     pending: Mutex<Vec<Pending>>,
+    /// Filled textures, whose pages are watched.
+    watched: Mutex<Vec<Pending>>,
     host: Mutex<Option<Host>>,
 }
 
 impl Fills {
-    /// Fills `r` at the next submit, from the host state it was made in.
-    pub fn add(&self, r: &ComPtr<Resource>, state: D3D12_RESOURCE_STATES) {
+    /// Fills `r` at the next submit, and again after each write to its pages.
+    pub fn add(&self, r: &ComPtr<Resource>) {
         let _scope = owner_scope(Owner::TitleGraphics);
-        let p = Pending { raw: r.as_raw() as u64, serial: r.inner.serial, state };
+        let p = Pending { raw: r.as_raw() as u64, serial: r.inner.serial };
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(p);
     }
 
-    /// Fills every texture placed since the last submit that is still alive, and retires the
-    /// fills the GPU is past. Every submit, on any queue, waits for the fills still running: the
+    /// A filled texture is gone.
+    pub fn forget(&self, serial: u64) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.serial != serial);
+        self.watched.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.serial != serial);
+    }
+
+    /// Fills every texture placed since the last submit and every one whose pages were written
+    /// since, and retires the fills the GPU is past. Every submit, on any queue, waits for the fills still running: the
     /// fence and value to wait for, or none. The textures are taken under the queue's lock, so a
     /// submit on another queue meanwhile waits for this fill too.
     pub fn run(&self, device: &ID3D12Device) -> Option<(ID3D12Fence, u64)> {
         let _scope = owner_scope(Owner::TitleGraphics);
         let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
-        let pending = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
-        if host.is_none() && !pending.is_empty() {
+        let fresh = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut due = Vec::new();
+        for p in &fresh {
+            if let Some(r) = Resource::live(p.raw, p.serial) {
+                // The fill reads every page, so writes until now are in it.
+                let _ = written(&r);
+                due.push(r);
+            }
+        }
+        if xsemu_memory::watch::STATS.written.load(Ordering::Relaxed) != 0 {
+            // Copied out: a texture the title releases meanwhile drops here, and its drop takes the lock.
+            let watched = self.watched.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for p in watched {
+                if let Some(r) = Resource::live(p.raw, p.serial)
+                    && !due.iter().any(|d| d.inner.serial == p.serial)
+                    && written(&r)
+                {
+                    due.push(r);
+                }
+            }
+        }
+        self.watched.lock().unwrap_or_else(|e| e.into_inner()).extend(fresh);
+        if host.is_none() && !due.is_empty() {
             *host = Host::new(device).inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: the texture fill queue: {e}")).ok();
         }
         let host = host.as_mut()?;
         host.retire();
-        if !pending.is_empty() {
-            let textures: Vec<_> = pending.iter().filter_map(|p| Some((Resource::live(p.raw, p.serial)?, p.state))).collect();
-            if let Err(e) = host.fill(device, &textures) {
-                eprintln!("xsemu-core: d3d12_xs: filling placed textures: {e}");
-            }
+        if !due.is_empty()
+            && let Err(e) = host.fill(device, &due)
+        {
+            eprintln!("xsemu-core: d3d12_xs: filling placed textures: {e}");
         }
         // SAFETY: a valid fence.
         (unsafe { host.fence.GetCompletedValue() } < host.value).then(|| (host.fence.clone(), host.value))
@@ -115,14 +202,15 @@ impl Host {
     }
 
     /// Untiles `textures` into one upload buffer and copies them into their host textures.
-    fn fill(&mut self, device: &ID3D12Device, textures: &[(ComPtr<Resource>, D3D12_RESOURCE_STATES)]) -> windows::core::Result<()> {
+    fn fill(&mut self, device: &ID3D12Device, textures: &[ComPtr<Resource>]) -> windows::core::Result<()> {
         let mut plans = Vec::new();
         let mut total = 0u64;
-        for (r, state) in textures {
+        for r in textures {
+            let Some(tracked) = &r.inner.fill else { continue };
             let Some((surface, footprints)) = plan(device, &r.inner, total) else { continue };
             let last = footprints.last().map_or(0, |(f, rows)| f.Offset + u64::from(f.Footprint.RowPitch) * u64::from(rows.rows));
             total = last.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
-            plans.push((r, *state, surface, footprints));
+            plans.push((r, tracked.states(), surface, footprints));
         }
         if plans.is_empty() {
             return Ok(());
@@ -149,10 +237,11 @@ impl Host {
         let (allocator, list) = unsafe {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-            for (r, state, _, footprints) in &plans {
+            for (r, states, _, footprints) in &plans {
                 let host = &r.inner.host;
-                if *state != D3D12_RESOURCE_STATE_COPY_DEST {
-                    list.ResourceBarrier(&[d3d::transition(host, *state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                let to = transitions(host, states, true);
+                if !to.is_empty() {
+                    list.ResourceBarrier(&to);
                 }
                 for (i, (footprint, _)) in footprints.iter().enumerate() {
                     let dst = location(
@@ -167,8 +256,9 @@ impl Host {
                     );
                     list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
                 }
-                if *state != D3D12_RESOURCE_STATE_COPY_DEST {
-                    list.ResourceBarrier(&[d3d::transition(host, D3D12_RESOURCE_STATE_COPY_DEST, *state)]);
+                let back = transitions(host, states, false);
+                if !back.is_empty() {
+                    list.ResourceBarrier(&back);
                 }
             }
             list.Close()?;
@@ -245,6 +335,29 @@ fn plan(
         (f, r)
     });
     Some((surface, each.collect()))
+}
+
+/// Whether `r`'s pages were written since the last time this asked, which arms them again.
+fn written(r: &ComPtr<Resource>) -> bool {
+    r.inner.fill.as_ref().is_some_and(|t| t.bytes != 0 && !xsemu_memory::watch::take_written(r.inner.address, t.bytes).is_empty())
+}
+
+/// The barriers that take a texture whose subresources are in `states` to `COPY_DEST`, or with
+/// `to_copy` false back from it: one for the whole texture when they agree.
+fn transitions(host: &ID3D12Resource, states: &[D3D12_RESOURCE_STATES], to_copy: bool) -> Vec<D3D12_RESOURCE_BARRIER> {
+    let copy = D3D12_RESOURCE_STATE_COPY_DEST;
+    let barrier = |s: D3D12_RESOURCE_STATES| if to_copy { d3d::transition(host, s, copy) } else { d3d::transition(host, copy, s) };
+    if states.iter().all(|&s| s == states[0]) {
+        return if states[0] == copy { Vec::new() } else { vec![barrier(states[0])] };
+    }
+    let each = states.iter().enumerate().filter(|&(_, &s)| s != copy);
+    each.map(|(i, &s)| {
+        let mut b = barrier(s);
+        // SAFETY: a transition barrier, made just above.
+        unsafe { (*b.Anonymous.Transition).Subresource = i as u32 };
+        b
+    })
+    .collect()
 }
 
 /// Whether `[address, address + len)` is committed memory the Core can read.
