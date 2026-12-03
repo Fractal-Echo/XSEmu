@@ -350,6 +350,11 @@ fn main_loop(
             && take(g, &presenter, &name)
         {
             g.taken(elapsed);
+            if let Some(s) = sampler::try_latest() {
+                for line in s.memory_lines() {
+                    eprintln!("xsemu-core: {name}: {line}");
+                }
+            }
         }
         if let (Some(token), Some(s)) = (shown, &mut screen) {
             s.shown(token, &presenter);
@@ -420,9 +425,6 @@ fn take(grab: &Grab, presenter: &Presenter, name: &str) -> bool {
     match &written {
         Ok(()) => eprintln!("xsemu-core: grab {name}.png"),
         Err(e) => eprintln!("xsemu-core: grab {name}: {e}"),
-    }
-    for line in sampler::latest().memory_lines() {
-        eprintln!("xsemu-core: {name}: {line}");
     }
     written.is_ok()
 }

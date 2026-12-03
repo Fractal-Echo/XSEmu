@@ -44,6 +44,8 @@ impl ProcessMemory {
 pub struct SystemMemory {
     pub total: u64,
     pub available: u64,
+    /// The system's commit charge and its limit: on Windows what RAM and the page files can back; on Linux
+    /// `Committed_AS` and `CommitLimit`, a limit enforced only under strict overcommit.
     pub commit_total: u64,
     pub commit_limit: u64,
 }
