@@ -401,9 +401,9 @@ fn pixel_program(
 /// PA_SU_SC_MODE_CNTL, PA_CL_CLIP_CNTL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL and DB_STENCILREFMASK(_BF). A value the
 /// host can't express is refused by name.
 fn fixed_function(r: &impl Fn(usize) -> u32, g: &mut Graphics) -> Result<(), String> {
-    for k in 0..8 {
+    for (k, target) in g.blend.targets.iter_mut().enumerate() {
         let control = r(at::BLEND + 4 * k);
-        g.blend.targets[k] = target_blend(control).map_err(|why| format!("CB_BLEND{k}_CONTROL = {control:#x}: {why}"))?;
+        *target = target_blend(control).map_err(|why| format!("CB_BLEND{k}_CONTROL = {control:#x}: {why}"))?;
     }
     g.blend.independent = u32::from(g.blend.targets.iter().any(|t| *t != g.blend.targets[0]));
     let mode = r(at::SC_MODE_CNTL);
