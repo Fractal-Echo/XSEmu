@@ -145,11 +145,13 @@ impl Recorder {
         Ok(())
     }
 
-    /// Records into the open host list, keeping `chunk` open as long as the segment.
+    /// Records into the open host list, keeping `chunk` open until the list's allocator is reset.
     pub fn record_holding<R>(&self, chunk: Option<Arc<Chunk>>, f: impl FnOnce(&ID3D12GraphicsCommandList) -> R) -> Option<R> {
-        let mut r = self.lock();
-        let segment = r.current.as_mut()?;
-        segment._held.extend(chunk);
+        let r = self.lock();
+        let (Some(segment), Some(allocator)) = (r.current.as_ref(), r.allocator.as_ref()) else { return None };
+        if let Some(c) = chunk {
+            allocator.inner.hold(c);
+        }
         Some(f(segment.list()))
     }
 

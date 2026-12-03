@@ -2502,6 +2502,48 @@ mod device_family {
         }
     }
 
+    /// A wait looks at the word only once the work before it is done: a write of 0 before a wait
+    /// for 1 holds the work after it even though the word was 1 when the list was submitted.
+    #[test]
+    fn a_wait_sees_the_writes_before_it() {
+        let Some(d) = title_device() else { return };
+        let word = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(8), 0x400);
+        let (src, dst) =
+            (committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xac3), committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400));
+        // SAFETY: mapped buffers of ours.
+        unsafe {
+            std::ptr::write_bytes(map(&src), 0x3c, 256);
+            map(&word).cast::<u32>().write_volatile(1);
+        }
+        let (q, a, f, gate) = (queue(&d, DIRECT), allocator(&d, DIRECT), fence(&d), fence(&d));
+        let queue_wait: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> Hresult = call(q.as_raw(), "Wait");
+        // SAFETY: Wait's shape, on our fence.
+        assert_eq!(unsafe { queue_wait(q.as_raw(), gate.as_raw(), 1) }, S_OK);
+        let l = list(&d, DIRECT, &a);
+        let w32: Write32 = call(l.as_raw(), "Write32BitValueBottomOfPipeX");
+        let wait: unsafe extern "system" fn(*mut c_void, u64, u32, u32, u32, u32) = call(l.as_raw(), "Wait32BitValueX");
+        let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) = call(l.as_raw(), "CopyBufferRegion");
+        // SAFETY: the methods' shapes, on our word and buffers.
+        unsafe {
+            w32(l.as_raw(), gpu_address(&word), 0, 0, 0);
+            wait(l.as_raw(), gpu_address(&word), D3D12_COMPARISON_FUNC_EQUAL.0 as u32, 1, 0, 0);
+            copy(l.as_raw(), dst.as_raw(), 0, src.as_raw(), 0, 256);
+        }
+        assert_eq!(close(&l), S_OK);
+        execute(&q, &[&l]);
+        signal(&q, &f, 1);
+        let open: unsafe extern "system" fn(*mut c_void, u64) -> Hresult = call(gate.as_raw(), "Signal");
+        // SAFETY: the fence's Signal.
+        assert_eq!(unsafe { open(gate.as_raw(), 1) }, S_OK);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(completed(&f), 0, "the GPU's 0 is what the wait sees");
+        // SAFETY: as above.
+        unsafe { map(&word).cast::<u32>().write_volatile(1) };
+        wait_cpu(&f, 1);
+        // SAFETY: a mapped readback buffer.
+        assert!(unsafe { std::slice::from_raw_parts(map(&dst), 256) }.iter().all(|&b| b == 0x3c));
+    }
+
     #[test]
     fn sync_points_record_and_the_list_runs() {
         let Some(d) = title_device() else { return };

@@ -604,7 +604,25 @@ unsafe extern "system" fn write32_shader(p: *mut Com<GraphicsList>, address: u64
     write_value(p, SITE, address, u64::from(value), false, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
 }
 
+/// Whether the CPU can read `len` bytes at `address`: memory a GPU-only resource has only reserved
+/// can't be polled.
+fn readable(address: u64, len: u64) -> bool {
+    use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: a query of our own address space.
+    let n = unsafe { VirtualQuery(Some(address as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    n != 0
+        && info.State == MEM_COMMIT
+        && (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)).0 == 0
+        && address + len <= info.BaseAddress as u64 + info.RegionSize as u64
+}
+
 fn wait_value<T: List>(p: *mut Com<T>, site: &'static str, wait: Wait) {
+    let len = if wait.wide { 8 } else { 4 };
+    if !readable(wait.address, len) {
+        failures::failed(E_NOTIMPL, site, || format!("{wait:?}: the word isn't memory the CPU can read (a GPU-only resource?)"));
+        return;
+    }
     if let Err(e) = rec(p).wait(wait) {
         failures::failed(e.code().0, site, || format!("{wait:?}: {e}"));
     }

@@ -9,6 +9,7 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAGS, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
     D3D12_FENCE_FLAG_NONE, ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
@@ -123,12 +124,14 @@ impl Queue {
         let n = QUEUES[kind as usize].fetch_add(1, Ordering::Relaxed);
         let name = format!("{}{n}", kind.label());
         let mut timer = Timer::new(&device.inner.gpu.device, &host, kind, &name);
+        // SAFETY: a valid device.
+        let mut idle = Idle { fence: unsafe { device.inner.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? }, value: 0 };
         let thread_name = format!("gpu.submit/{name}");
         let thread = spawn(&thread_name, Role::GpuSubmit, move || {
             let _scope = owner_scope(Owner::TitleGraphics);
             loop {
                 match rx.recv_timeout(HARVEST) {
-                    Ok(op) => run(&submit, &mut timer, op),
+                    Ok(op) => run(&submit, &mut timer, &mut idle, op),
                     Err(RecvTimeoutError::Timeout) => {
                         if let Some(t) = &mut timer {
                             t.harvest();
@@ -178,7 +181,7 @@ impl Drop for Queue {
 }
 
 /// The submit thread's side of one operation.
-fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, op: Op) {
+fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, op: Op) {
     // SAFETY (whole function): a valid host queue; fences and lists are live while held here.
     match op {
         Op::Execute(batches) => {
@@ -187,13 +190,13 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, op: Op) {
                 match b {
                     Batch::Closed(segments) => {
                         for s in segments {
-                            add(host, timer, &mut ready, s);
+                            add(host, timer, idle, &mut ready, s);
                         }
                     }
                     Batch::Stream(rx) => {
                         execute(host, timer, &mut ready);
                         for s in rx {
-                            add(host, timer, &mut ready, s);
+                            add(host, timer, idle, &mut ready, s);
                             execute(host, timer, &mut ready);
                         }
                     }
@@ -225,11 +228,28 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, op: Op) {
 }
 
 /// One host `ExecuteCommandLists` for the segments gathered so far.
-/// Adds a segment to the work about to run; one that waits on title memory runs the work before it
-/// first, then waits.
-fn add(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, ready: &mut Vec<Arc<Segment>>, s: Arc<Segment>) {
+/// A fence of the submit thread's own, to know when the queue's work so far is done.
+struct Idle {
+    fence: ID3D12Fence,
+    value: u64,
+}
+
+impl Idle {
+    /// Blocks until the GPU has finished everything submitted to `host` so far.
+    fn wait(&mut self, host: &ID3D12CommandQueue) {
+        self.value += 1;
+        // SAFETY: a valid queue and fence; a null event makes the call wait.
+        let _ =
+            unsafe { host.Signal(&self.fence, self.value).and_then(|()| self.fence.SetEventOnCompletion(self.value, HANDLE::default())) };
+    }
+}
+
+/// Adds a segment to the work about to run. One that waits on title memory first runs the work
+/// before it and lets it finish, as the console's wait comes after it, then waits for the word.
+fn add(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, ready: &mut Vec<Arc<Segment>>, s: Arc<Segment>) {
     if let Some(w) = s.wait {
         execute(host, timer, ready);
+        idle.wait(host);
         if !w.until(labels::LIMIT) {
             failures::failed(E_FAIL, "ID3D12GraphicsCommandList::Wait*BitValueX (the word never passed; the queue runs on)", || {
                 format!("{w:?}")
