@@ -386,7 +386,7 @@ impl Bindless {
             resource_remap: RESOURCE_REMAP,
             tables: [UNRESOLVED; MAX_TABLES],
             start_instance: 0,
-            vertex_buffers: 0,
+            vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
         }
     }
 
