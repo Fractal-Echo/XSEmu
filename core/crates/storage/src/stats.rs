@@ -40,11 +40,6 @@ pub struct Counters {
     pub source_bytes: [AtomicU64; PRIORITY_COUNT],
     pub destination_bytes: [AtomicU64; PRIORITY_COUNT],
     pub refused: Refusals,
-    /// `ReadFile` calls, the time spent inside them, and those that finished the read before
-    /// returning (the file cache served it).
-    pub read_calls: AtomicU64,
-    pub read_call_ns: AtomicU64,
-    pub reads_at_once: AtomicU64,
     /// Each stage's total and longest time, and how many requests reached it ([`Stage`]).
     pub stage_ns: [AtomicU64; STAGES],
     pub stage_max_ns: [AtomicU64; STAGES],
@@ -165,20 +160,9 @@ impl Counters {
             source_bytes: [Z; PRIORITY_COUNT],
             destination_bytes: [Z; PRIORITY_COUNT],
             refused: Refusals::new(),
-            read_calls: Z,
-            read_call_ns: Z,
-            reads_at_once: Z,
             stage_ns: [Z; STAGES],
             stage_max_ns: [Z; STAGES],
             stage_count: [Z; STAGES],
-        }
-    }
-
-    pub fn read_call(&self, ns: u64, at_once: bool) {
-        add(&self.read_calls, 1);
-        add(&self.read_call_ns, ns);
-        if at_once {
-            add(&self.reads_at_once, 1);
         }
     }
 
@@ -326,14 +310,6 @@ impl Counters {
         if !stages.is_empty() {
             let parts: Vec<String> = stages.iter().map(|(label, avg, max)| format!("{label} {avg:.2}/{max:.2}")).collect();
             lines.push(format!("stages, ms avg/max: {}", parts.join(", ")));
-        }
-        let calls = get(&self.read_calls);
-        if calls > 0 {
-            lines.push(format!(
-                "ReadFile: {calls} calls, {} finished inside the call, {:.2} ms avg in the call",
-                get(&self.reads_at_once),
-                get(&self.read_call_ns) as f64 / calls as f64 / 1e6
-            ));
         }
         let unpacked = get(&self.unpacked);
         if unpacked > 0 {

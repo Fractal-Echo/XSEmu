@@ -1,8 +1,6 @@
-//! The Core's own reads: a few issuing threads and a small pool of completion threads around one
-//! I/O completion port. The issuing threads take requests by queue priority (realtime first) and
-//! start each file read as an overlapped `ReadFile`, up to `MAX_IN_FLIGHT` at once. A read the
-//! file cache serves finishes inside `ReadFile` even on an overlapped handle, so one issuing
-//! thread would run those one after another; `ISSUERS` of them keep that many going at once; a plain read
+//! The Core's own reads: one issuing thread and a small pool of completion threads around one I/O
+//! completion port. The issuing thread takes requests by queue priority (realtime first) and
+//! starts each file read as an overlapped `ReadFile`, up to `MAX_IN_FLIGHT` at once; a plain read
 //! goes straight into the destination, a zlib one into a staging buffer charged to storage. The
 //! completion threads finish each read (inflating on the CPU where asked) and report it to its
 //! queue. Memory sources skip the read and go to the completion threads as posted packets. A
@@ -38,8 +36,6 @@ use crate::{bcpack, inflate};
 
 /// Reads started and not yet finished, at most.
 const MAX_IN_FLIGHT: usize = 64;
-/// Issuing threads. They mostly wait in `ReadFile`, so they are many for the CPU they use.
-const ISSUERS: usize = 8;
 /// Completion threads, which also inflate and unpack: half the PC's logical processors, 2 to 8.
 fn workers() -> usize {
     std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8))
@@ -102,9 +98,7 @@ fn engine() -> Option<&'static Engine> {
             waiting: Mutex::new(Waiting { by_priority: Default::default(), in_flight: 0, unpacking: 0 }),
             wake: Condvar::new(),
         }));
-        for i in 0..ISSUERS {
-            spawn(&format!("storage.io.issue.{i}"), Role::Io, move || issue(engine)).ok()?;
-        }
+        spawn("storage.io.issue", Role::Io, move || issue(engine)).ok()?;
         for i in 0..workers() {
             spawn(&format!("storage.io.{i}"), Role::Io, move || complete(engine)).ok()?;
         }
@@ -261,13 +255,10 @@ fn begin(engine: &Engine, mut job: Job) -> Result<(), i32> {
     // SAFETY: `into` holds `source_size` writable bytes (checked above, or the staging buffer),
     // kept alive by the job until the completion arrives; `raw`'s OVERLAPPED stays put until then.
     let buffer = unsafe { std::slice::from_raw_parts_mut(into, plan.source_size as usize) };
-    let calling = Instant::now();
     // SAFETY: the job is ours until the read starts.
-    unsafe { (*raw).job.times.started = Some(calling) };
+    unsafe { (*raw).job.times.started = Some(Instant::now()) };
     // SAFETY: an open overlapped file associated with the port.
-    let read = unsafe { ReadFile(handle, Some(buffer), None, Some(&raw mut (*raw).ov)) };
-    stats::COUNTERS.read_call(calling.elapsed().as_nanos() as u64, read.is_ok());
-    match read {
+    match unsafe { ReadFile(handle, Some(buffer), None, Some(&raw mut (*raw).ov)) } {
         Ok(()) => Ok(()),
         Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => Ok(()),
         Err(e) => {
