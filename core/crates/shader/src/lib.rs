@@ -17,6 +17,7 @@ pub mod cache;
 pub mod census;
 pub mod container;
 pub mod dxil;
+mod hash;
 pub mod ir;
 pub mod isa;
 #[cfg(any(test, feature = "testing"))]
