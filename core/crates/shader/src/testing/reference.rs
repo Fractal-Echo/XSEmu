@@ -1564,7 +1564,7 @@ impl State {
                         _ => (field & ones) << offset,
                     };
                 }
-                if op.half_result() && self.sdwa.is_none() {
+                if op.half_result() && self.sdwa.is_none() && !name.starts_with("v_fma_mix") {
                     let old = self.v[l][usize::from(v.vdst)];
                     r = if v.opsel & 8 != 0 { old & 0xFFFF | r << 16 } else { old & 0xFFFF_0000 | r & 0xFFFF };
                 }
@@ -1746,13 +1746,7 @@ impl State {
             }
         }
         let r = s[0].mul_add(s[1], s[2]);
-        let r = if !v.clamp {
-            r
-        } else if r.is_nan() {
-            0.0
-        } else {
-            r.clamp(0.0, 1.0)
-        };
+        let r = if v.clamp { hf::saturate(r.into()) as f32 } else { r };
         let old = self.v[l][usize::from(v.vdst)];
         let h = u32::from(hf::narrow(r.into()));
         Ok(match name {
@@ -1767,15 +1761,7 @@ impl State {
         let w = |i: usize| -> Result<f32, String> { Ok(hf::widen(self.h16(v, i, l, true)?)) };
         let int = |r: i32| if v.clamp { err(format!("{name} with clamp")) } else { Ok(r as u32 & 0xFFFF) };
         let pack = |lo: i32, hi: i32| (lo as u32 & 0xFFFF) | (hi as u32) << 16;
-        let saturate = |x: f64| {
-            if !v.clamp {
-                x
-            } else if x.is_nan() {
-                0.0
-            } else {
-                x.clamp(0.0, 1.0)
-            }
-        };
+        let saturate = |x: f64| if v.clamp { hf::saturate(x) } else { x };
         let signed = name.contains("i16");
         Ok(match name {
             "v_ldexp_f16" => hf::narrow(saturate(hf::ldexp(w(0)?, self.h16(v, 1, l, false)? as i16))).into(),

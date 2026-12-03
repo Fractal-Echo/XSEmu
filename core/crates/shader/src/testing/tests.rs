@@ -203,7 +203,7 @@ fn the_reference_takes_16_bit_halves_and_keeps_the_other_half() {
 
 #[test]
 fn the_reference_takes_packed_halves_by_opsel_and_opsel_hi() {
-    use super::half_float::{narrow, widen};
+    use super::half_float::{narrow, saturate, widen};
     let case = cases().into_iter().find(|c| c.name == "packed-32").unwrap();
     for t in [0u32, 1, 5, 17, 31, 40, 63] {
         let [x, y, z] = [0x9E37_79B9u32, 0x85EB_CA6B, 0xC2B2_AE35].map(|k| t.wrapping_mul(k) & 0xFBFF_FBFF);
@@ -219,14 +219,13 @@ fn the_reference_takes_packed_halves_by_opsel_and_opsel_hi() {
             "an inline integer is sign-extended to 32 bits, so its high half is -1"
         );
         assert_eq!(d[17], ((hi(x) * 0x4000) & 0xFFFF) << 16, "an integer operation reads an inline float as its fp32 bits");
-        let one = narrow((f64::from(h(hi(x))) + 1.0).clamp(0.0, 1.0));
-        assert_eq!(
-            d[1],
-            u32::from(one) | u32::from(narrow(f64::from(h(lo(x))).clamp(0.0, 1.0))) << 16,
-            "an f16 inline float's high half is 0"
-        );
+        let one = narrow(saturate(f64::from(h(hi(x))) + 1.0));
+        assert_eq!(d[1], u32::from(one) | u32::from(narrow(saturate(h(lo(x)).into()))) << 16, "an f16 inline float's high half is 0");
         let mix = f64::from(h(hi(x)).abs().mul_add(h(hi(y)), -h(lo(z))));
         assert_eq!(d[30], z & 0xFFFF_0000 | u32::from(narrow(mix)), "v_fma_mixlo_f16 keeps the high half");
+        let w = (y as i32 as f32) * 2f32.powi(t as i32 - 40);
+        let mixhi = narrow(saturate(w.mul_add(h(hi(x)), -2.0).into()));
+        assert_eq!(d[31], z & 0xFFFF | u32::from(mixhi) << 16, "v_fma_mixhi_f16 on an fp32 register, a half and an fp32 constant");
         let fmac = |a: u32, b: u32, c: u32| u32::from(narrow(f64::from(h(a).mul_add(h(b), h(c)))));
         assert_eq!(d[32], fmac(lo(x), lo(y), lo(z)) | fmac(hi(x), hi(y), hi(z)) << 16, "VOP2's v_pk_fmac_f16");
         assert_eq!(h(hi(d[33])), h(hi(z)), "v_pk_fmac_f16's inline float is 0 in the high half");
