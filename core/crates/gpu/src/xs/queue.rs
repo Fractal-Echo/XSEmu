@@ -282,6 +282,9 @@ unsafe extern "system" fn execute_lists(p: This, count: u32, lists: *const *mut 
         return;
     }
     q.device.inner.sync_descriptors();
+    if let Some((fence, value)) = q.device.inner.fills.run(&q.device.inner.gpu.device) {
+        q.send(Op::Wait(fence, value));
+    }
     // SAFETY: the title's array of `count` list pointers.
     let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
     let mut batches = Vec::with_capacity(lists.len());

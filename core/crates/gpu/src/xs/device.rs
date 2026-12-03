@@ -22,18 +22,18 @@ use super::descriptors::{DSV, DescriptorHeap, HeapMemory, HostViews, RTV, write_
 use super::dxgi::DxgiDevice;
 use super::entry::CreateDeviceParams;
 use super::fence::Fence;
+use super::fill::Fills;
 use super::frame::Frames;
 use super::heaps::{Bindless, HEAP_DESCRIPTORS};
 use super::list::{DmaList, GraphicsList};
 use super::pacing::{EVENTS, ORIGIN};
 use super::pageables::{CommandSignature, CommandSignatureDesc, Heap, QueryHeap};
 use super::queue::{Queue, QueueDesc, QueueDescX};
-use super::resource::{Chunks, Resource, host_desc, register};
+use super::resource::{Chunks, Resource, console_desc, host_desc, register};
 use super::signature::RootSignature;
 use super::states;
 use super::views::{self, CbvDesc, SamplerDesc, SamplerDesc2, SamplerDescX, SrvDesc, UavDesc, Viewed};
 use crate::device::Gpu;
-use crate::formats::xg_layout;
 
 /// Descriptor sizes on the console, by heap type: CBV/SRV/UAV, sampler, RTV, DSV, unbounded
 /// sampler. Titles compute handles with them (and may assume them), so they are the console's,
@@ -73,6 +73,8 @@ pub struct Device {
     /// One sync at a time, from taking the stale slots to the last heap, so a submit on another
     /// queue waits until the mirror is current.
     syncing: Mutex<()>,
+    /// Textures placed on title memory, filled from it at the next submit.
+    pub fills: Fills,
     /// The resources behind placed raw views, by address and description.
     raw_views: Mutex<HashMap<RawView, ComPtr<Resource>>>,
     /// The device's DXGI view, made when the title first asks for it.
@@ -168,6 +170,7 @@ impl Device {
             frames,
             mirrored_heaps: Mutex::new(Vec::new()),
             syncing: Mutex::new(()),
+            fills: Fills::default(),
             raw_views: Mutex::new(HashMap::new()),
             dxgi: OnceLock::new(),
             compute_root: OnceLock::new(),
@@ -665,19 +668,7 @@ unsafe extern "system" fn allocation_info(
 /// logged under `gpu.log_failures`.
 fn allocation(p: This, d: &D3D12_RESOURCE_DESC) -> (u64, u64) {
     if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
-        let desc = xg_layout::Desc {
-            dimension: d.Dimension.0 as u32,
-            alignment: d.Alignment,
-            width: d.Width,
-            height: d.Height,
-            slices: d.DepthOrArraySize,
-            mips: d.MipLevels,
-            format: d.Format.0 as u32,
-            samples: d.SampleDesc.Count,
-            quality: d.SampleDesc.Quality,
-            layout: d.Layout.0 as u32,
-            flags: d.Flags.0 as u32,
-        };
+        let desc = console_desc(d);
         match states::texture_surface(desc) {
             Ok(surface) => return (surface.size(), surface.alignment()),
             Err(hr) => {

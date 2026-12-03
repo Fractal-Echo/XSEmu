@@ -32,6 +32,7 @@ use super::bindless::AddressIndex;
 use super::com::{Class, Com, ComPtr, E_INVALIDARG, Hresult, S_OK, Unknown};
 use super::descriptors::HostView;
 use super::device::Device;
+use super::fill;
 use super::heaps::{Bindless, Bound, Views};
 use super::states;
 use super::translate::Target;
@@ -372,6 +373,8 @@ pub struct Resource {
     /// For a buffer on title memory mapped out of order, its host buffers run by run; `host` and
     /// `offset` are the first run's. Empty otherwise.
     pub runs: Vec<Run>,
+    /// For a texture placed on title memory that is filled from it, the host state it was made in.
+    fill: Option<D3D12_RESOURCE_STATES>,
     _charge: Option<Charge>,
     pub device: ComPtr<Device>,
 }
@@ -397,6 +400,23 @@ pub fn host_desc(console: &D3D12_RESOURCE_DESC, gpu_only: bool, typed_uav: impl 
         Format: DXGI_FORMAT(dxgi::typeless_depth(format).unwrap_or(format) as i32),
         Alignment: 0,
         ..*console
+    }
+}
+
+/// A console texture's description as `xg_xs` takes it: the same fields in the same order.
+pub fn console_desc(d: &D3D12_RESOURCE_DESC) -> crate::formats::xg_layout::Desc {
+    crate::formats::xg_layout::Desc {
+        dimension: d.Dimension.0 as u32,
+        alignment: d.Alignment,
+        width: d.Width,
+        height: d.Height,
+        slices: d.DepthOrArraySize,
+        mips: d.MipLevels,
+        format: d.Format.0 as u32,
+        samples: d.SampleDesc.Count,
+        quality: d.SampleDesc.Quality,
+        layout: d.Layout.0 as u32,
+        flags: d.Flags.0 as u32,
     }
 }
 
@@ -546,7 +566,9 @@ impl Resource {
         // SAFETY: a valid device and description.
         let size = unsafe { gpu.GetResourceAllocationInfo(0, &[host_desc]) }.SizeInBytes;
         let vram = charge(vram_owner(&desc), Domain::Vram, size);
-        Ok(Self::make(device, host, desc, address, false, heap, D3D12_HEAP_FLAG_NONE, Backing::TitleRange, Some(vram)))
+        let mut r = Self::make(device, host, desc, address, false, heap, D3D12_HEAP_FLAG_NONE, Backing::TitleRange, Some(vram));
+        r.fill = fill::filled(&desc).then_some(host_state);
+        Ok(r)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -574,6 +596,7 @@ impl Resource {
             bound: Mutex::new(None),
             backing,
             runs: Vec::new(),
+            fill: None,
             _charge: charge,
             device,
         }
@@ -681,6 +704,9 @@ pub fn register(r: &ComPtr<Resource>) -> bool {
     );
     res.device.inner.bindless.resource_changed(res.address, res.desc.Width);
     if !is_buffer(&res.desc) {
+        if let Some(state) = res.fill {
+            res.device.inner.fills.add(r, state);
+        }
         return true;
     }
     // SAFETY: a valid resource.
