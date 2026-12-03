@@ -287,7 +287,11 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
                 return fail(ERROR_INVALID_PARAMETER, 0);
             }
             let (host, cache) = mapping(protect);
-            return match physical::commit(start, stop - start, host, cache) {
+            // Not the title budget: the books charge the title for more than the console's would
+            // (whole sections, the Core's copies), so it reads as spent long before the title is.
+            // Twice it keeps a runaway title from committing the PC's memory away.
+            let ceiling = (2 * TITLE_MEMORY).saturating_sub(GIVEN.load(Ordering::Relaxed) + title_used());
+            return match physical::commit(start, stop - start, host, cache, ceiling) {
                 Ok(()) => {
                     PEAK.fetch_max(title_used(), Ordering::Relaxed);
                     start

@@ -435,11 +435,10 @@ impl Physical {
 
     /// Commits [at, at + len), whole pages of a graphics reservation, with the host protection
     /// `protect`: pages already committed there get it, every placeholder piece a page of its own
-    /// from the commits' sections, zeroed. As a commit of private memory, it is held to no title
-    /// budget: the books charge the title for more than the console's would. Refused where a page
-    /// pool's page is remapped. Each is mapped with every access and then given `protect`, so the
+    /// from the commits' sections, zeroed, with new sections from at most `ceiling` bytes more.
+    /// Refused where a page pool's page is remapped. Each is mapped with every access and then given `protect`, so the
     /// title can raise it again later, and pages armed for write tracking stay armed.
-    fn commit(&mut self, at: u64, len: u64, protect: u32, cache: u32) -> Result<(), u32> {
+    fn commit(&mut self, at: u64, len: u64, protect: u32, cache: u32, ceiling: u64) -> Result<(), u32> {
         let mut again = Vec::new();
         let mut fresh = Vec::new();
         for va in (at..at + len).step_by(PAGE as usize) {
@@ -450,7 +449,7 @@ impl Physical {
             }
         }
         if !fresh.is_empty() {
-            let given = self.take(Owner::TitleGraphics, fresh.len() as u64, false, u64::MAX)?;
+            let given = self.take(Owner::TitleGraphics, fresh.len() as u64, false, ceiling)?;
             given.iter().for_each(|&page| _ = self.committed.insert(page, 0));
             if given.len() < fresh.len() {
                 self.sweep();
@@ -517,8 +516,8 @@ pub fn map(at: u64, page: Option<u64>, pages: u64, protect: u32, cache: u32) -> 
 }
 
 /// Commits [at, at + len) of a graphics reservation: see [`Physical::commit`].
-pub fn commit(at: u64, len: u64, protect: u32, cache: u32) -> Result<(), u32> {
-    physical().commit(at, len, protect, cache)
+pub fn commit(at: u64, len: u64, protect: u32, cache: u32, ceiling: u64) -> Result<(), u32> {
+    physical().commit(at, len, protect, cache, ceiling)
 }
 
 /// Decommits [at, at + len) of a remappable reservation: its views are unmapped, and the pages
