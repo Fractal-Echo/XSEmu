@@ -6,7 +6,8 @@
 //! ```text
 //! compute description  u64 root signature, then (u64 address, u64 bytes) of: the registers, the pipeline's own words,
 //!                      the code, its metadata
-//! registers (0x1C)     u32, u32, u32 0, u16 x2 and u32 thread-group size, COMPUTE_PGM_RSRC1, COMPUTE_PGM_RSRC2
+//! registers (0x1C)     u32, u32, u32 0, u16 x3 thread-group size, u16 flags (bit 4 wave32), COMPUTE_PGM_RSRC1,
+//!                      COMPUTE_PGM_RSRC2
 //! metadata             u32 0x403, 5 header words, then entries of 8 u32, each led by its tag:
 //!   0x41 a descriptor range the program reads: u32 kind (resource type | root type << 8), table offset in dwords,
 //!        lower bound, stride, descriptor dwords | user-data dword << 8 | root parameter << 16, -1, 0
@@ -14,8 +15,9 @@
 //!   0x43 the end, then a hash
 //! ```
 //!
-//! Each range arrives as a root parameter of its own: a table's address in one user SGPR, root constants in the user
-//! SGPRs up to the next parameter's, a static sampler's words in the code.
+//! The registers and metadata are those of the `FSPX` part a container carries for code another compiler made
+//! (`xsemu_shader::container::native::fspx`). Each root parameter arrives in user SGPRs: a table's address in one,
+//! root constants in those up to the next parameter's; a static sampler's words are in the code.
 
 use xsemu_shader::container::native::{ComputeIo, ResourceKind, RootParam, RootType, UsedResource};
 use xsemu_shader::container::{HwStage, NativeProgram, StageIo, Wave};
@@ -40,6 +42,8 @@ pub struct ComputeDesc {
 }
 
 const REGISTERS: usize = 0x1C;
+/// The registers' flags: the program runs in 32-lane waves.
+const WAVE32: u32 = 1 << 4;
 const COMPUTE_RECORD: u32 = 0x403;
 const COMPUTE_HEADER: usize = 6;
 const ENTRY: usize = 8;
@@ -57,7 +61,7 @@ pub fn compute(registers: &[u8], metadata: &[u8], code: &[u8]) -> Result<NativeP
         return Err(format!("registers of {:#x} bytes, not {REGISTERS:#x}", registers.len()));
     }
     let r = dwords(registers);
-    let (threads, rsrc1, rsrc2) = ([r[3] & 0xFFFF, r[3] >> 16, r[4]], r[5], r[6]);
+    let (threads, flags, rsrc1, rsrc2) = ([r[3] & 0xFFFF, r[3] >> 16, r[4] & 0xFFFF], r[4] >> 16, r[5], r[6]);
     if threads.contains(&0) {
         return Err(format!("a thread group of {threads:?}"));
     }
@@ -71,13 +75,16 @@ pub fn compute(registers: &[u8], metadata: &[u8], code: &[u8]) -> Result<NativeP
     }
     let used = ranges(meta.get(COMPUTE_HEADER..).unwrap_or_default())?;
     let io = ComputeIo { rsrc2, threads };
+    let wave = if flags & WAVE32 != 0 { Wave::W32 } else { Wave::W64 };
+    let granule = if wave == Wave::W64 { 4 } else { 8 };
     Ok(NativeProgram {
         stage: HwStage::Cs,
-        wave: Wave::W64,
-        vgprs: (((rsrc1 & 0x3F) + 1) * 4) as u16,
-        sgprs: ((((rsrc1 >> 6) & 0xF) + 1) * 8) as u16,
+        wave,
+        vgprs: (((rsrc1 & 0x3F) + 1) * granule).min(256) as u16,
+        // GFX10 gives every wave all of its addressable SGPRs.
+        sgprs: 106,
         lds_bytes: io.lds_bytes(),
-        layout: used.iter().map(|u| param_of(u, &used, io.user_sgprs())).collect::<Result<_, _>>()?,
+        layout: layout(&used, io.user_sgprs())?,
         used,
         io: StageIo::Cs(io),
         code: dwords(code),
@@ -127,31 +134,38 @@ fn range(e: &[u32]) -> Result<UsedResource, String> {
     })
 }
 
-/// The root parameter a range arrives in: an address in user SGPRs, root constants in the user SGPRs up to the next
-/// parameter's (or the last user SGPR), or a static sampler's words in the code.
-fn param_of(u: &UsedResource, all: &[UsedResource], user_sgprs: u8) -> Result<RootParam, String> {
-    let sgprs = match u.root {
-        RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap => 1,
-        RootType::Descriptor => 2,
-        RootType::StaticSampler => 0,
-        RootType::Constants => {
-            let next = all.iter().map(|o| o.user_data).filter(|&d| d > u.user_data).min().unwrap_or(user_sgprs);
-            u32::from(
-                next.checked_sub(u.user_data)
-                    .filter(|&n| n > 0)
-                    .ok_or_else(|| format!("root constants at user data {} of {user_sgprs} user SGPRs", u.user_data))?,
-            )
+/// The root parameters the ranges arrive in, one per parameter: an address in user SGPRs, or root constants in the
+/// user SGPRs up to the next parameter's (or the last user SGPR). A static sampler's words are in the code, so it has
+/// none.
+fn layout(used: &[UsedResource], user_sgprs: u8) -> Result<Vec<RootParam>, String> {
+    let mut layout: Vec<RootParam> = Vec::new();
+    for u in used {
+        let sgprs = match u.root {
+            RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap => 1,
+            RootType::Descriptor => 2,
+            RootType::StaticSampler => continue,
+            RootType::Constants => {
+                let next = used.iter().map(|o| o.user_data).filter(|&d| d > u.user_data).min().unwrap_or(user_sgprs);
+                u32::from(
+                    next.checked_sub(u.user_data)
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| format!("root constants at user data {} of {user_sgprs} user SGPRs", u.user_data))?,
+                )
+            }
+            other => return Err(format!("a range under {other:?}")),
+        };
+        if !layout.iter().any(|p| p.slot == u.slot) {
+            layout.push(RootParam {
+                root: u.root,
+                table_offset_dwords: 0,
+                sgprs,
+                base_register: u.lower_bound,
+                user_data: u.user_data,
+                slot: u.slot,
+            });
         }
-        other => return Err(format!("a range under {other:?}")),
-    };
-    Ok(RootParam {
-        root: u.root,
-        table_offset_dwords: u.table_offset_dwords,
-        sgprs,
-        base_register: u.lower_bound,
-        user_data: u.user_data,
-        slot: u.slot,
-    })
+    }
+    Ok(layout)
 }
 
 #[cfg(test)]
@@ -245,9 +259,7 @@ mod tests {
         let uav = UsedResource { kind: ResourceKind::Uav, table_offset_dwords: 8, lower_bound: 0x17, ..srv };
         assert_eq!(p.used, vec![sampler, srv, uav]);
         let table = RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0x10A, user_data: 4, slot: 0 };
-        assert_eq!(p.layout[1], table);
-        assert_eq!(p.layout[2], RootParam { table_offset_dwords: 8, base_register: 0x17, ..table });
-        assert_eq!(p.layout[0].sgprs, 0, "a static sampler's words are in the code");
+        assert_eq!(p.layout, vec![table], "one parameter for both ranges of the table, none for the static sampler");
     }
 
     #[test]
@@ -289,6 +301,9 @@ mod tests {
         let constants =
             RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0x1F6, user_data: 5, slot: 1 };
         assert_eq!(p.layout[1], constants, "user data 5 of 6 user SGPRs");
+        let wave32 = bytes(&[0, 0, 0, 8 | 8 << 16, 1 | 1 << 20, 0x402C_0341, 0x98C]);
+        let p = compute(&wave32, &metadata, &bytes(&[0xBF81_0000])).unwrap();
+        assert_eq!((p.wave, p.vgprs, p.io), (Wave::W32, 16, StageIo::Cs(ComputeIo { rsrc2: 0x98C, threads: [8, 8, 1] })));
     }
 
     #[test]
