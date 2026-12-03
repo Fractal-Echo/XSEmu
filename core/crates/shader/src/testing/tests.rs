@@ -192,6 +192,8 @@ fn the_reference_takes_16_bit_halves_and_keeps_the_other_half() {
         let (cmp_vcc, kept) = (d[28], d[27]);
         assert_eq!(cmp_vcc, if t & 3 == 1 { 9 } else { 0 }, "v_cmp_eq_u16 into VCC");
         assert_eq!(kept, if t & 3 != 2 { 7 } else { z }, "v_cmpx_ne_u16 into EXEC");
+        assert_eq!(d[29], u32::from(s16(hi(x)) < s16(hi(y))), "v_cmp_lt_i16 of the high halves into an SGPR pair");
+        assert_eq!(d[30], u32::from(lo(x) >= 0x7000), "v_cmp_ge_u16 against a literal");
     }
 }
 

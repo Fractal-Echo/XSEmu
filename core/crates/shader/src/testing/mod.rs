@@ -1453,7 +1453,7 @@ fn lds_cases() -> Vec<Case> {
 
 /// The 16-bit integer operations on hashed lanes, with `opsel` picking each source's half and the destination's, which
 /// keeps its other half; the adds and subtractions with `clamp` too, inline and literal constants, and the 16-bit
-/// compares into SGPRs, VCC and EXEC.
+/// compares into SGPRs (read back per lane), VCC and EXEC.
 fn int16_cases() -> Vec<Case> {
     use Operand::*;
     let (s, v) = (Sgpr, Vgpr);
@@ -1503,6 +1503,8 @@ fn int16_cases() -> Vec<Case> {
     a.v3("v_cmp_lt_i16", 0, Some(s(20)), &[x, y], 0, 0);
     a.opsel(0b11, false);
     a.v3("v_cmp_ge_u16", 0, Some(s(22)), &[x, Literal(0x7000)], 0, 0);
+    a.v3("v_cndmask_b32", 51, None, &[Int(0), Int(1), s(20)], 0, 0);
+    a.v3("v_cndmask_b32", 52, None, &[Int(0), Int(1), s(22)], 0, 0);
     a.v("v_cmp_eq_u16", 0, &[Int(1), v(4)]);
     a.v3("v_cndmask_b32", 50, None, &[Int(0), Int(9), Operand::VccLo], 0, 0);
     a.sop1("s_mov_b64", s(24), Operand::ExecLo);
@@ -1511,7 +1513,7 @@ fn int16_cases() -> Vec<Case> {
     a.v("v_mov_b32", last, &[Int(7)]);
     a.sop1("s_mov_b64", Operand::ExecLo, s(24));
     let code = a.finish();
-    let dump: Vec<Operand> = (first..=last).map(v).chain([v(50), s(20), s(22)]).collect();
+    let dump: Vec<Operand> = (first..=last).chain(50..53).map(v).collect();
     [Wave::W32, Wave::W64]
         .into_iter()
         .map(|wave| Case {
