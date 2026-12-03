@@ -161,3 +161,44 @@ fn the_covering_vertex_shader_is_valid_dxil() {
         assert_eq!(verdict, Ok(()));
     }
 }
+
+#[test]
+fn the_reference_reads_dpp_sources_as_rdna2_does() {
+    let case = suite().into_iter().find(|c| c.name == "dpp-64").unwrap();
+    assert_eq!(case.layout(), Some(crate::translate::Layout::Halves));
+    let pairs = suite().into_iter().find(|c| c.name == "dpp-64-pairs").unwrap();
+    assert_eq!(pairs.layout(), Some(crate::translate::Layout::Pairs));
+    let marker = 0xDEAD_0000;
+    let lane = |t: u32| t.wrapping_mul(0x0101_0101);
+    let on = |l: u32| l % 3 != 1;
+    for t in 0..128u32 {
+        let d = dump_of(&case, 0, t);
+        let l = t % 64;
+        let (row, i) = (l / 16 * 16, l % 16);
+        let base = t - l;
+        let at = |src: u32| lane(base + src);
+        if !on(l) {
+            assert!(d[1..].iter().all(|&x| x == marker), "lane {t} is off in EXEC: {d:x?}");
+            continue;
+        }
+        let quad = l / 4 * 4 + (3 - l % 4);
+        assert_eq!(d[1], if on(quad) { at(quad) } else { marker }, "quad_perm, lane {t}");
+        assert_eq!(d[2], if i + 3 < 16 && on(l + 3) { at(l + 3) } else { 0 }, "row_shl:3 bound_ctrl, lane {t}");
+        assert_eq!(d[3], if i >= 5 && on(l - 5) { at(l - 5) } else { marker }, "row_shr:5, lane {t}");
+        assert_eq!(d[4], at(row + (i + 9) % 16), "row_ror:7 fetch_inactive, lane {t}");
+        let shr1 = row / 16 % 2 == 0 && (i / 4) % 2 == 1;
+        assert_eq!(
+            d[9],
+            if !shr1 {
+                marker
+            } else if i >= 1 {
+                at(l - 1)
+            } else {
+                marker
+            },
+            "row_shr:1 masked, lane {t}"
+        );
+        let sel = (0x05_39BE >> (3 * (l % 8))) & 7;
+        assert_eq!(d[11], at(l / 8 * 8 + sel), "dpp8 fetch_inactive, lane {t}");
+    }
+}

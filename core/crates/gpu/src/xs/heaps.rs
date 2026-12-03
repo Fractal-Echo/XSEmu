@@ -116,6 +116,22 @@ unsafe impl Send for Bindless {}
 // SAFETY: as above.
 unsafe impl Sync for Bindless {}
 
+/// Raw views over a buffer that pages point at through [`Bindless::map_pages`]; give them back
+/// with [`Bindless::free_views`] once no page does.
+pub struct Views(Vec<u32>);
+
+/// Where a buffer view ends in its host buffer, in bytes; `None` for a texture or null view.
+fn buffer_view_end(view: translate::View) -> Option<u64> {
+    match view {
+        translate::View::Raw { first_byte, bytes } => Some(first_byte + bytes),
+        translate::View::Typed { format, first, count, .. } => {
+            let element = crate::formats::dxgi::format(format).map_or(4, |f| u64::from(f.bytes));
+            Some((first + u64::from(count)) * element)
+        }
+        _ => None,
+    }
+}
+
 /// The views and pages a buffer took in the directory; give them back with [`Bindless::unmap`].
 #[derive(Debug)]
 pub struct Bound {
@@ -327,6 +343,65 @@ impl Bindless {
         self.lock().samplers.resolve(address)
     }
 
+    /// Raw read and write views over the first `bytes` of `host`, at most 4 GiB each, in no
+    /// directory page yet: for [`Bindless::map_pages`] to point pages at. `None` when the heap is
+    /// full.
+    pub fn views_over(&self, host: &ID3D12Resource, bytes: u64) -> Option<Views> {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut s = self.lock();
+        let mut views = Views(Vec::new());
+        let mut at = 0;
+        while at < bytes {
+            let len = (bytes - at).min(VIEW_BYTES);
+            let Some(srv) = s.ranges.alloc(2) else {
+                for v in views.0 {
+                    s.ranges.free(v, 2);
+                }
+                return None;
+            };
+            views.0.push(srv);
+            self.raw_views(host, at, len, srv, true);
+            at += len;
+        }
+        Some(views)
+    }
+
+    pub fn free_views(&self, views: Views) {
+        let mut s = self.lock();
+        for v in views.0 {
+            s.ranges.free(v, 2);
+        }
+    }
+
+    /// Points the pages of `[address, address + bytes)` at `views`, the page at `address` at
+    /// byte `offset` of their buffer. `address` and `offset` are on 64 KiB pages. False when the
+    /// directory is full; the pages mapped so far stay, for [`Bindless::unmap_pages`].
+    pub fn map_pages(&self, views: &Views, address: u64, bytes: u64, offset: u64) -> bool {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut s = self.lock();
+        let mut at = 0;
+        let mut whole = true;
+        while at < bytes && whole {
+            let o = offset + at;
+            let len = (bytes - at).min(VIEW_BYTES - o % VIEW_BYTES);
+            let Some(&srv) = views.0.get((o / VIEW_BYTES) as usize) else { return false };
+            whole = s.directory.map(address + at, len, srv, srv + 1, (o % VIEW_BYTES) as u32);
+            at += len;
+        }
+        self.write_pages(&mut s, address, at);
+        whole
+    }
+
+    pub fn unmap_pages(&self, address: u64, bytes: u64) {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut s = self.lock();
+        for i in s.directory.unmap(address, bytes) {
+            // SAFETY: inside the blocks buffer.
+            unsafe { self.blocks.write(i, Entry::UNMAPPED) };
+        }
+        self.write_pages(&mut s, address, bytes);
+    }
+
     /// Makes `bytes` of `host` reachable by address from `address` on: raw views over it, at most
     /// 4 GiB each, and its pages in the directory. `writable` adds the views shaders write
     /// through. The range must be [`Bindless::reachable`] and inside `host`: the host removes its
@@ -459,7 +534,21 @@ impl Bindless {
         if !looked.get() {
             self.lock().dependents.named(address, None);
         }
-        let found = found.into_inner();
+        let mut found = found.into_inner();
+        if let Some((h, _)) = &found
+            && let Some(end) = [twins.read, twins.write].into_iter().filter_map(buffer_view_end).max()
+        {
+            // SAFETY: a plain query on a live resource.
+            let width = unsafe { h.GetDesc() }.Width;
+            if end > width {
+                super::failures::failed(
+                    super::com::E_NOTIMPL,
+                    "ID3D12Device::CreateShaderResourceView/CreateUnorderedAccessView (a buffer view across runs of title memory)",
+                    || format!("slot at {address:#x}, view to byte {end:#x} of a host buffer of {width:#x}"),
+                );
+                found = None;
+            }
+        }
         let host = found.as_ref().map(|(h, _)| h);
         let writable = found.as_ref().is_some_and(|&(_, w)| w) && mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f));
         match (mirror::srv(twins.read), host) {

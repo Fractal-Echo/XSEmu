@@ -208,8 +208,15 @@ pub(crate) mod tests {
     use crate::xs::abi::{IID_DEVICE, IID_DEVICE8, IID_GRAPHICS_COMMAND_LIST};
     use crate::xs::com::{E_NOINTERFACE, Unknown};
 
+    /// Prints SKIPPED with `why`, for a test this host can't run; fails the test instead where
+    /// `XSEMU_REQUIRE_WARP` is set (Windows CI), so a skip there never passes as a run.
+    pub(crate) fn skip(why: &str) {
+        assert!(std::env::var_os("XSEMU_REQUIRE_WARP").is_none(), "XSEMU_REQUIRE_WARP is set, but this host can't run the test: {why}");
+        println!("SKIPPED: {why}");
+    }
+
     /// The console device as a title gets it, through the export: on WARP, or on the adapter there
-    /// is when WARP isn't (Wine). `None`, after printing SKIPPED, on a machine with neither.
+    /// is when WARP isn't (Wine). `None`, after [`skip`], on a machine with neither.
     pub(crate) fn title_device() -> Option<Unknown> {
         {
             let mut host = HOST.lock().unwrap_or_else(|e| e.into_inner());
@@ -217,7 +224,7 @@ pub(crate) mod tests {
                 match Gpu::new(true).or_else(|_| Gpu::new(false)) {
                     Ok(gpu) => *host = Some(Host { gpu, raytracing: false }),
                     Err(e) => {
-                        println!("SKIPPED: no D3D12 adapter ({e})");
+                        skip(&format!("no D3D12 adapter ({e})"));
                         return None;
                     }
                 }
@@ -233,6 +240,16 @@ pub(crate) mod tests {
         assert_eq!(unsafe { create(std::ptr::null_mut(), &params, &IID_DEVICE, &mut out) }, S_OK);
         // SAFETY: the reference the export gave.
         unsafe { Unknown::from_raw(out) }
+    }
+
+    /// A console device of its own on the same host device, for a test whose assertions need
+    /// the device's heaps to itself while other tests run in parallel on the shared one.
+    pub(crate) fn private_device() -> Option<Unknown> {
+        title_device()?;
+        let gpu = HOST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().expect("made above").gpu.clone();
+        let params = CreateDeviceParams { version: 0x0002_0004, graphics_queue_ring_bytes: u32::MAX, ..Default::default() };
+        let device = ComPtr::new(Device::new(gpu, params, false, Edition::Marked).ok()?);
+        Some(device.into())
     }
 
     /// The host device the title's device is made on.

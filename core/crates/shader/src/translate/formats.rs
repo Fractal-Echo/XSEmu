@@ -209,26 +209,21 @@ impl Element {
         let f32 = cx.t.f32;
         let uf = cx.b.cast(CastOp::UIToFP, u, f32);
         let sf = cx.b.cast(CastOp::SIToFP, s, f32);
-        let maxf = cx.b.cast(CastOp::UIToFP, mask, f32);
-        let unorm = cx.b.bin(BinOp::SDiv, uf, maxf);
+        let unorm = ratio(cx, u, mask);
         let half = cx.b.bin(BinOp::LShr, mask, one);
-        let halff = cx.b.cast(CastOp::UIToFP, half, f32);
-        let snorm = cx.b.bin(BinOp::SDiv, sf, halff);
-        let least = cx.b.bin(BinOp::Sub, zero, half);
-        let below_least = cx.b.cmp(Pred::ISlt, s, least);
-        let minus_one = cx.f32(-1.0);
-        let snorm = cx.b.select(below_least, minus_one, snorm);
+        let negative = cx.b.cmp(Pred::ISlt, s, zero);
+        let minus = cx.b.bin(BinOp::Sub, zero, s);
+        let magnitude = cx.b.select(negative, minus, s);
+        let over = cx.b.cmp(Pred::IUgt, magnitude, half);
+        let magnitude = cx.b.select(over, half, magnitude);
+        let snorm = ratio(cx, magnitude, half);
+        let sign = cx.i32(i64::from(i32::MIN));
+        let signed = cx.b.bin(BinOp::Or, snorm, sign);
+        let snorm = cx.b.select(negative, signed, snorm);
         let float = small_float(cx, u, width);
         let bits = |cx: &mut Ctx<'_, '_>, v| cx.bitcast(v, cx.t.i32);
-        let options = [
-            (UNORM, bits(cx, unorm)),
-            (SNORM, bits(cx, snorm)),
-            (USCALED, bits(cx, uf)),
-            (SSCALED, bits(cx, sf)),
-            (UINT, u),
-            (SINT, s),
-            (FLOAT, float),
-        ];
+        let options =
+            [(UNORM, unorm), (SNORM, snorm), (USCALED, bits(cx, uf)), (SSCALED, bits(cx, sf)), (UINT, u), (SINT, s), (FLOAT, float)];
         let mut out = zero;
         for (nf, v) in options {
             let k = cx.i32(nf.into());
@@ -237,6 +232,62 @@ impl Element {
         }
         out
     }
+}
+
+/// `num / den` as f32 bits, rounded to nearest even as the console's conversion is, for `num <= den < 2^16` (a UNORM or
+/// SNORM channel), in integers: a host's float division may be off by an ulp or two.
+fn ratio(cx: &mut Ctx<'_, '_>, num: Value, den: Value) -> Value {
+    let (zero, one) = (cx.i32(0), cx.i32(1));
+    let none = cx.b.cmp(Pred::IEq, den, zero);
+    let den = cx.b.select(none, one, den);
+    let i64_ty = cx.i64_ty();
+    let n = cx.zext(num, i64_ty);
+    let k40 = cx.i64(40);
+    let n = cx.b.bin(BinOp::Shl, n, k40);
+    let d = cx.zext(den, i64_ty);
+    // q = num * 2^40 / den is at least 2^24 for num >= 1: its top bit, then 24 bits of it rounded on what's below.
+    let q = cx.b.bin(BinOp::UDiv, n, d);
+    let r = cx.b.bin(BinOp::URem, n, d);
+    let (lo, hi) = cx.split(q);
+    let top = |cx: &mut Ctx<'_, '_>, v: Value, at: i64| {
+        let lead = cx.op_call("dx.op.unaryBits.i32", 33, cx.t.i32, &[cx.t.i32], super::RN, &[v]);
+        let at = cx.i32(at);
+        cx.b.bin(BinOp::Sub, at, lead)
+    };
+    let in_hi = cx.b.cmp(Pred::INe, hi, zero);
+    let (t_hi, t_lo) = (top(cx, hi, 63), top(cx, lo, 31));
+    let msb = cx.b.select(in_hi, t_hi, t_lo);
+    let k23 = cx.i32(23);
+    let shift = cx.b.bin(BinOp::Sub, msb, k23);
+    let shift64 = cx.zext(shift, i64_ty);
+    let m = cx.b.bin(BinOp::LShr, q, shift64);
+    let one64 = cx.i64(1);
+    let below = cx.b.bin(BinOp::Shl, one64, shift64);
+    let below = cx.b.bin(BinOp::Sub, below, one64);
+    let rem = cx.b.bin(BinOp::And, q, below);
+    let half = cx.b.bin(BinOp::LShr, below, one64);
+    let half = cx.b.bin(BinOp::Add, half, one64);
+    let zero64 = cx.i64(0);
+    let above = cx.b.cmp(Pred::IUgt, rem, half);
+    let at_half = cx.b.cmp(Pred::IEq, rem, half);
+    let inexact = cx.b.cmp(Pred::INe, r, zero64);
+    let odd = cx.b.bin(BinOp::And, m, one64);
+    let odd = cx.b.cmp(Pred::INe, odd, zero64);
+    let tie_up = cx.b.bin(BinOp::Or, inexact, odd);
+    let tie_up = cx.b.bin(BinOp::And, at_half, tie_up);
+    let up = cx.b.bin(BinOp::Or, above, tie_up);
+    let m = cx.b.cast(CastOp::Trunc, m, cx.t.i32);
+    let up = cx.zext(up, cx.t.i32);
+    let m = cx.b.bin(BinOp::Add, m, up);
+    // m * 2^(shift - 40), m in [2^23, 2^24]: exponent shift - 17, and a carry out of the mantissa goes into it.
+    let k110 = cx.i32(110);
+    let exp = cx.b.bin(BinOp::Add, shift, k110);
+    let exp = cx.b.bin(BinOp::Shl, exp, k23);
+    let hidden = cx.i32(1 << 23);
+    let m = cx.b.bin(BinOp::Sub, m, hidden);
+    let v = cx.b.bin(BinOp::Add, exp, m);
+    let empty = cx.b.cmp(Pred::IEq, num, zero);
+    cx.b.select(empty, zero, v)
 }
 
 /// A float of `width` bits (32, or 16, 11 and 10 with 5 exponent bits, a sign only at 16) as f32 bits.
@@ -289,6 +340,39 @@ fn small_float(cx: &mut Ctx<'_, '_>, u: Value, width: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`ratio`]'s steps on the CPU, one for one: a mirror that must be kept in step with it. The emitted IR is checked
+    /// by the `norm-values` dispatch cases, which run every 8- and 16-bit value through it.
+    fn ratio_bits(num: u32, den: u32) -> u32 {
+        if num == 0 {
+            return 0;
+        }
+        let den = den.max(1);
+        let n = u64::from(num) << 40;
+        let (q, r) = (n / u64::from(den), n % u64::from(den));
+        let (lo, hi) = (q as u32, (q >> 32) as u32);
+        let msb = if hi != 0 { 63 - hi.leading_zeros() } else { 31 - lo.leading_zeros() };
+        let shift = msb.wrapping_sub(23);
+        let m = q >> shift;
+        let below = (1u64 << shift) - 1;
+        let (rem, half) = (q & below, (below >> 1) + 1);
+        let up = rem > half || (rem == half && (r != 0 || m & 1 == 1));
+        let m = (m as u32).wrapping_add(up.into());
+        shift.wrapping_add(110).wrapping_shl(23).wrapping_add(m.wrapping_sub(1 << 23))
+    }
+
+    /// Every UNORM value of 2 to 16 bits and every SNORM magnitude: the method [`ratio`] emits (through its mirror) is
+    /// IEEE division, rounded to nearest even.
+    #[test]
+    fn the_integer_conversion_is_correctly_rounded_division() {
+        for n in 2..=16u32 {
+            for den in [(1u32 << n) - 1, (1u32 << (n - 1)) - 1] {
+                for num in 0..=den {
+                    assert_eq!(ratio_bits(num, den), (num as f32 / den as f32).to_bits(), "{num} / {den}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn every_format_has_a_layout_that_fits_its_tables() {

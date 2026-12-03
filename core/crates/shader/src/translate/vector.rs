@@ -14,9 +14,27 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
         // The console's compiler stores a hash in their fields; they do nothing.
         return Ok(());
     }
-    if v.dpp.is_some() {
-        return Err(Refusal::Form(op, "DPP"));
+    if let Some(dpp) = &v.dpp {
+        let name = op.name();
+        let masked = name.contains("_co_") || name.starts_with("v_mbcnt") || once(op);
+        if !matches!(v.enc, Some(ValuEnc::Vop1 | ValuEnc::Vop2)) || masked || name.contains("f64") {
+            return Err(Refusal::Form(op, "DPP on a compare, a carry, a lane mask or a double"));
+        }
+        let (x, write) = super::dpp::source(cx, source(cx, v, 0)?, dpp)?;
+        if let Some(w) = write {
+            let a = cx.active();
+            cx.active = Some(cx.b.bin(BinOp::And, a, w));
+        }
+        cx.dpp = Some(x);
+        let r = plain(cx, op, v);
+        cx.dpp = None;
+        return r;
     }
+    plain(cx, op, v)
+}
+
+/// An operation with its sources as their registers hold them (or source 0 as DPP read it).
+fn plain(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
     if v.sdwa.is_some() {
         return Err(Refusal::Form(op, "SDWA"));
     }
@@ -48,8 +66,7 @@ fn source(cx: &Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Operand> {
 
 /// Source `i` as raw bits; float modifiers are applied to the sign bit.
 fn raw(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
-    let o = source(cx, v, i)?;
-    let mut x = cx.src(o)?;
+    let mut x = read(cx, v, i)?;
     if (v.abs >> i) & 1 != 0 {
         let m = cx.i32(0x7fff_ffff);
         x = cx.b.bin(BinOp::And, x, m);
@@ -66,8 +83,18 @@ fn int(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
     if ((v.abs | v.neg) >> i) & 1 != 0 {
         return Err(Refusal::Form(cx.op, "float modifiers on an integer source"));
     }
-    let o = source(cx, v, i)?;
-    cx.src(o)
+    read(cx, v, i)
+}
+
+/// Source `i`'s bits: DPP's read of source 0 when there is one.
+fn read(cx: &mut Ctx<'_, '_>, v: &Valu, i: usize) -> Result<Value> {
+    match cx.dpp {
+        Some(x) if i == 0 => Ok(x),
+        _ => {
+            let o = source(cx, v, i)?;
+            cx.src(o)
+        }
+    }
 }
 
 /// A lane-mask source: this host wave's 32 bits of it.
@@ -1043,7 +1070,7 @@ pub(super) fn once(op: Op) -> bool {
     matches!(op, Op::VReadfirstlaneB32 | Op::VReadlaneB32 | Op::VWritelaneB32)
 }
 
-fn read_lane(cx: &mut Ctx<'_, '_>, x: Value, lane: Value) -> Value {
+pub(super) fn read_lane(cx: &mut Ctx<'_, '_>, x: Value, lane: Value) -> Value {
     cx.op_call("dx.op.waveReadLaneAt.i32", 117, cx.t.i32, &[cx.t.i32, cx.t.i32], super::NU, &[x, lane])
 }
 

@@ -390,6 +390,17 @@ impl Asm {
         self.inst(op, Fields::Valu(v));
     }
 
+    /// A VOP1 or VOP2 operation whose source 0 is read through `dpp`.
+    pub fn dpp(&mut self, name: &str, vdst: u8, src: &[Operand], dpp: crate::isa::Dpp) {
+        let o = op(name);
+        let enc = if o.format() == crate::isa::Format::Vop1 { ValuEnc::Vop1 } else { ValuEnc::Vop2 };
+        let mut v = Valu { enc: Some(enc), vdst, dpp: Some(dpp), ..Valu::default() };
+        for (i, s) in src.iter().enumerate() {
+            v.src[i] = Some(*s);
+        }
+        self.inst(o, Fields::Valu(v));
+    }
+
     /// The program, ended with `s_endpgm`.
     pub fn finish(mut self) -> Vec<u32> {
         self.inst(op("s_endpgm"), Fields::Sopp { simm16: 0 });
@@ -424,6 +435,7 @@ impl Asm {
 pub fn suite() -> Vec<Case> {
     let mut out = cases();
     out.extend(interpolation());
+    out.extend(dpp_cases());
     for seed in 0..24u64 {
         let pick = |sizes: &[u32]| sizes[seed as usize % sizes.len()];
         out.push(generate::lane_local(seed, Wave::W32, pick(&[64, 40])));
@@ -706,7 +718,108 @@ fn format_cases() -> Vec<Case> {
     for wave in [Wave::W32, Wave::W64] {
         out.push(case(format!("formats-picked-{}", if wave == Wave::W64 { 64 } else { 32 }), wave, code.clone(), dump.clone()));
     }
+    out.extend(norm_cases());
     out
+}
+
+/// Every 8- and 16-bit UNORM and SNORM value, and every even 10-bit one, through typed loads of 128 KiB of sequential
+/// 16-bit words, four channels a thread over 256 groups: the conversion must be exact (a host's float division isn't,
+/// on NVIDIA).
+fn norm_cases() -> Vec<Case> {
+    use Operand::*;
+    let (s, v) = (Sgpr, Vgpr);
+    let identity = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    let bytes: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+    let mut a = Asm::new();
+    a.v("v_mov_b32", 3, &[s(2)]);
+    a.v("v_lshlrev_b32", 3, &[Int(6), v(3)]);
+    a.v("v_add_nc_u32", 3, &[v(3), v(0)]);
+    a.v("v_lshlrev_b32", 1, &[Int(2), v(3)]);
+    a.v("v_lshlrev_b32", 2, &[Int(3), v(3)]);
+    let mut next = 8u8;
+    // 8_8_8_8 and 10_10_10_2 over the first 64 KiB, 16_16_16_16 over all of it; UNORM, then SNORM.
+    for (format, vaddr) in [(56, 1), (57, 1), (50, 1), (51, 1), (65, 2), (66, 2)] {
+        a.sop1("s_mov_b32", s(8), s(0));
+        a.sop1("s_mov_b32", s(9), s(1));
+        a.sop1("s_mov_b32", s(10), Literal(bytes.len() as u32));
+        a.sop1("s_mov_b32", s(11), Literal(format << 12 | identity | 3 << 28));
+        a.buffer("buffer_load_format_xyzw", next, vaddr, 8, Null, 0, false, true);
+        next += 4;
+    }
+    let code = a.finish();
+    let dump: Vec<Operand> = (8..next).map(v).collect();
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| Case {
+            pixel: None,
+            name: format!("norm-values-{}", if wave == Wave::W64 { 64 } else { 32 }),
+            code: code.clone(),
+            wave,
+            threads: 64,
+            groups: 256,
+            user_data: vec![RANGE_PAGE as u32, (RANGE_PAGE >> 32) as u32],
+            floats: vec![false; dump.len()],
+            dump: dump.clone(),
+            memory: vec![(RANGE_PAGE, bytes.clone())],
+        })
+        .collect()
+}
+
+/// Every DPP16 control family and DPP8, with and without `bound_ctrl` and `fetch_inactive`, and row and bank masks,
+/// under an EXEC of the lanes with `l % 3 != 1` (so some sources are inactive), over destinations that start as a
+/// marker (so unwritten lanes show): in 32 lanes, 64 lanes in halves, and 64 lanes in pairs (a lane read across the
+/// halves puts it there).
+fn dpp_cases() -> Vec<Case> {
+    use crate::isa::Dpp;
+    use Operand::*;
+    let row = |ctrl, fetch_inactive, bound_ctrl, row_mask, bank_mask| Dpp::Row { ctrl, fetch_inactive, bound_ctrl, bank_mask, row_mask };
+    let dpps = [
+        row(0x1B, false, false, 0xF, 0xF),
+        row(0x103, false, true, 0xF, 0xF),
+        row(0x115, false, false, 0xF, 0xF),
+        row(0x127, true, false, 0xF, 0xF),
+        row(0x140, false, true, 0xF, 0xF),
+        row(0x141, true, false, 0xF, 0xF),
+        row(0x159, false, false, 0xF, 0xF),
+        row(0x166, false, true, 0xF, 0xF),
+        row(0x111, true, false, 0b0101, 0b1010),
+        Dpp::Lanes { selectors: 0x5F_A0C6, fetch_inactive: false },
+        Dpp::Lanes { selectors: 0x05_39BE, fetch_inactive: true },
+    ];
+    let exec: u64 = (0..64).filter(|l| l % 3 != 1).map(|l| 1u64 << l).sum();
+    [(Wave::W32, "dpp-32", false), (Wave::W64, "dpp-64", false), (Wave::W64, "dpp-64-pairs", true)]
+        .into_iter()
+        .map(|(wave, name, pairs)| {
+            let mut a = Asm::new();
+            a.v("v_mul_lo_u32", 1, &[Vgpr(0), Literal(0x0101_0101)]);
+            for k in 0..dpps.len() as u8 {
+                a.v("v_mov_b32", 2 + k, &[Literal(0xDEAD_0000)]);
+            }
+            a.sop1("s_mov_b32", ExecLo, Literal(exec as u32));
+            if wave == Wave::W64 {
+                a.sop1("s_mov_b32", ExecHi, Literal((exec >> 32) as u32));
+            }
+            for (k, d) in dpps.iter().enumerate() {
+                a.dpp("v_mov_b32", 2 + k as u8, &[Vgpr(1)], *d);
+            }
+            if pairs {
+                a.v("v_readlane_b32", 30, &[Vgpr(1), Int(40)]);
+            }
+            let dump: Vec<Operand> = (1..2 + dpps.len() as u8).map(Vgpr).collect();
+            Case {
+                pixel: None,
+                name: name.into(),
+                code: a.finish(),
+                wave,
+                threads: 128,
+                groups: 1,
+                user_data: Vec::new(),
+                floats: vec![false; dump.len()],
+                dump,
+                memory: Vec::new(),
+            }
+        })
+        .collect()
 }
 
 /// Scalar loads offset by lane masks a compare wrote: the whole 64-lane mask is data, so the wave runs in pairs.

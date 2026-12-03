@@ -21,6 +21,7 @@
 //! instruction a program can't take, which is what the census counts.
 
 pub mod coverage;
+mod dpp;
 mod formats;
 mod memory;
 mod pixel;
@@ -310,6 +311,8 @@ pub(crate) struct Ctx<'m, 'p> {
     user_data: Option<Value>,
     /// EXEC's bit for this lane, for the current instruction.
     active: Option<Value>,
+    /// Source 0 of the current instruction as its DPP read it.
+    dpp: Option<Value>,
     layout: Layout,
     /// In [`Layout::Halves`], whether this host wave is the upper half.
     half: Option<Value>,
@@ -356,6 +359,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             lane_bit: undef,
             user_data: None,
             active: None,
+            dpp: None,
             layout,
             half: None,
             sub: 0,

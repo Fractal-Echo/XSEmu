@@ -43,8 +43,9 @@ pub fn all_settings() -> Vec<Def> {
     defs
 }
 
-/// Everything the Core answers for a title's imports: the kernel's functions and, on Windows, the
-/// console's D3D12 (`d3d12_xs`: its entry points and interface IIDs), GameInput and DirectStorage.
+/// Everything the Core answers for a title's imports: the kernel's functions, the console's texture
+/// layout library (`xg_xs`) and, on Windows, the console's D3D12 (`d3d12_xs`: its entry points and
+/// interface IIDs), GameInput and DirectStorage.
 pub fn title_exports() -> xsemu_kernel::Exports {
     #[allow(unused_mut)]
     let mut all = xsemu_kernel::core_exports();
@@ -54,6 +55,9 @@ pub fn title_exports() -> xsemu_kernel::Exports {
         let xs: Vec<_> = xs.iter().map(|e| xsemu_kernel::Export { family: e.module, name: e.name, address: e.address }).collect();
         all.extend(&xs);
     }
+    let xg: Vec<_> =
+        xsemu_gpu::xg::exports().iter().map(|e| xsemu_kernel::Export { family: e.module, name: e.name, address: e.address }).collect();
+    all.extend(&xg);
     let input: Vec<_> =
         xsemu_input::exports().iter().map(|e| xsemu_kernel::Export { family: e.module, name: e.name, address: e.address }).collect();
     all.extend(&input);
@@ -149,5 +153,13 @@ mod tests {
         assert!(exports.find("kernel32.dll", Name::Name("LoadLibraryW")).is_some(), "with the kernel's own");
         #[cfg(windows)]
         assert!(exports.find("GameInput.dll", Name::Ordinal(1)).is_some(), "GameInputCreate, by ordinal");
+    }
+
+    #[test]
+    fn a_title_binds_xg_xs_to_the_core_on_every_host() {
+        use xsemu_kernel::Name;
+        let exports = super::title_exports();
+        assert!(exports.find("xg_xs.dll", Name::Name("XGCreateTextureComputer")).is_some());
+        assert!(exports.find("XG_XS", Name::Name("XGSuggestSwizzleMode")).is_some());
     }
 }

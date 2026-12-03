@@ -6,7 +6,8 @@
 //! The pages are pagefile-backed sections, one per allocation that needed new pages, with page
 //! numbers that follow the section's offsets, made whole clusters of 32 and closed when all their
 //! pages are freed. Pages a title allocates together are one section, so the GPU can open them as
-//! one heap however the title maps them. A mappable reservation is
+//! one heap however the title maps them. Each view is registered with `xsemu_memory::sections`
+//! (its section and offset) while it is mapped, and a section stays open while any view of it is. A mappable reservation is
 //! a host placeholder; mapping a page splits a 64 KiB (or, for 2 MiB pages, a 2 MiB) piece off it
 //! and replaces that piece with a view of the page's section, and unmapping puts the placeholder
 //! back. A page mapped at several addresses is one copy, as on the console, and all its mappings
@@ -15,6 +16,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::{
@@ -24,6 +26,7 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::PCWSTR;
+use xsemu_memory::sections::{self, Section};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 pub const PAGE: u64 = 0x1_0000;
@@ -37,8 +40,12 @@ pub const ERROR_INVALID_PARAMETER: u32 = 87;
 
 /// One section: `pages` page numbers from the one it is kept under, a whole number of clusters.
 struct Pool {
+    /// Its id in `xsemu_memory::sections`, where its views are registered for the GPU.
+    id: u64,
     pages: u64,
     section: usize,
+    /// How many views of it are mapped: its handle stays open while any is.
+    mapped: u64,
     /// Which of its pages are allocated, a bit each.
     used: Vec<u64>,
     _charge: Charge,
@@ -112,9 +119,12 @@ impl Physical {
             )
         }
         .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         let pool = Pool {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             pages,
             section: section.0 as usize,
+            mapped: 0,
             used: vec![0; pages.div_ceil(64) as usize],
             _charge: charge(Owner::TitleHeap, Domain::Ram, bytes),
         };
@@ -177,23 +187,33 @@ impl Physical {
             }
             pool.set(n, false);
             freed += 1;
-            if pool.free_pages() == pool.pages {
-                let pool = self.pools.remove(&first).expect("present");
-                // SAFETY: the section's handle, closed once; its views keep it alive.
-                let _ = unsafe { CloseHandle(HANDLE(pool.section as *mut c_void)) };
-            }
+            self.retire(first);
         }
         freed
     }
 
+    /// Closes the section at `first` once none of its pages is allocated or mapped.
+    fn retire(&mut self, first: u64) {
+        if self.pools.get(&first).is_some_and(|p| p.mapped == 0 && p.free_pages() == p.pages) {
+            let pool = self.pools.remove(&first).expect("present");
+            // SAFETY: the section's handle, closed once, with no view of it left.
+            let _ = unsafe { CloseHandle(HANDLE(pool.section as *mut c_void)) };
+        }
+    }
+
     /// Takes the view at `at` away, putting the placeholder back.
     fn unmap(&mut self, at: u64) -> Result<(), u32> {
-        if self.views.remove(&at).is_none() {
-            return Ok(());
-        }
+        let Some(view) = self.views.remove(&at) else { return Ok(()) };
+        sections::remove(at, view.pages * PAGE);
         // SAFETY: a view this module mapped over a placeholder at `at`.
-        unsafe { UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, MEM_PRESERVE_PLACEHOLDER) }
-            .map_err(|_| ERROR_INVALID_PARAMETER)
+        let unmapped = unsafe {
+            UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
+        };
+        if let Some((first, _)) = self.pool_of(view.page) {
+            self.pools.get_mut(&first).expect("found").mapped -= 1;
+            self.retire(first);
+        }
+        unmapped.map_err(|_| ERROR_INVALID_PARAMETER)
     }
 
     /// Maps `page` (with `pages` 32, the cluster it starts) at `at`, over a placeholder, with
@@ -238,6 +258,10 @@ impl Physical {
             return Err(ERROR_INVALID_PARAMETER);
         }
         self.views.insert(at, View { page, pages, cache });
+        let pool = self.pools.get_mut(&first).expect("found");
+        pool.mapped += 1;
+        let section = Section { id: pool.id, handle: pool.section as isize, size: pool.pages * PAGE };
+        sections::insert(at, len, section, n * PAGE);
         Ok(())
     }
 
