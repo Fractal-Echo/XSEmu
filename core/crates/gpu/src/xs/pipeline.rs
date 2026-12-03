@@ -742,11 +742,16 @@ unsafe fn deserialize_graphics(
     }
     // SAFETY (each block): the caller's contract.
     let s = unsafe {
+        let pixel = if d.pixel == serialized::StageBlocks::default() {
+            None
+        } else {
+            Some((serialized_block(d.pixel.code, "pixel code")?, serialized_block(d.pixel.metadata, "pixel metadata")?))
+        };
         serialized::graphics(
             serialized_block(d.registers, "registers")?,
             serialized_block(d.pipeline, "pipeline words")?,
             (serialized_block(d.vertex.code, "vertex code")?, serialized_block(d.vertex.metadata, "vertex metadata")?),
-            (serialized_block(d.pixel.code, "pixel code")?, serialized_block(d.pixel.metadata, "pixel metadata")?),
+            pixel,
         )
     }
     .map_err(|why| (E_NOTIMPL, format!("the serialized pipeline: {why}")))?;
@@ -755,7 +760,8 @@ unsafe fn deserialize_graphics(
     let device = device_of(p)?;
     let mut programs = Vec::new();
     let mut refusals: Vec<Refusal> = Vec::new();
-    for (stage, native, params) in [(Stage::Vertex, &s.vertex, Some(&s.params[..])), (Stage::Pixel, &s.pixel, None)] {
+    let stages = [(Stage::Vertex, Some(&s.vertex), Some(&s.params[..])), (Stage::Pixel, s.pixel.as_ref(), None)];
+    for (stage, native, params) in stages.into_iter().filter_map(|(stage, native, params)| Some((stage, native?, params))) {
         let program = pipeline_stats::time(&STATS.translations, || {
             compute::finish(native, xsemu_shader::cache::translate(native, params, &mut |w| device.inner.bindless.static_sampler(w)))
         });
@@ -772,8 +778,8 @@ unsafe fn deserialize_graphics(
             static ASSUMED: std::sync::Once = std::sync::Once::new();
             ASSUMED.call_once(|| {
                 eprintln!(
-                    "xsemu-core: d3d12_xs: serialized graphics pipelines are built with culling, depth and stencil off and \
-                     every colour channel written: their registers aren't located yet"
+                    "xsemu-core: d3d12_xs: serialized graphics pipelines are built with every colour channel written and no \
+                     depth bias: their registers aren't located yet"
                 )
             });
             // SAFETY: the caller's contract.
