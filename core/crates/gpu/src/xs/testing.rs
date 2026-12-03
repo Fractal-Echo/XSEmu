@@ -2387,7 +2387,7 @@ mod compute {
         vec![0, root.as_raw() as u64, 6, cs.as_ptr() as u64, cs.len() as u64]
     }
 
-    fn signature(d: &Unknown) -> Unknown {
+    pub(super) fn signature(d: &Unknown) -> Unknown {
         let create: unsafe extern "system" fn(*mut c_void, u32, *const u8, usize, *const Guid, *mut *mut c_void) -> Hresult =
             call(d.as_raw(), "CreateRootSignature");
         let blob = b"DXBC compute";
@@ -3060,6 +3060,112 @@ mod graphics {
         let blended = pixel(12, 8);
         assert!(blended[0].abs_diff(128) <= 1 && blended[1] == 0 && blended[2].abs_diff(128) <= 1, "{blended:?}");
         assert!(blended[3].abs_diff(128) <= 1, "alpha by ONE and ZERO: {blended:?}");
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
+    /// A title's draws through its graphics list: render targets, viewports, scissors, topology and an index buffer
+    /// from the list's state, each stage's `b0` from its own layout over the graphics root arguments, a non-indexed and
+    /// an indexed draw. The pipeline's shaders are host-built, as the translator has no vertex stage yet.
+    #[test]
+    fn draws_take_the_lists_state_and_each_stages_root_arguments() {
+        use super::compute::signature;
+        use super::resources::{DIRECT, buffer, committed, gpu_address, map, rtv_heap, run, target, transition};
+        use crate::xs::com::ComPtr;
+        use crate::xs::device::Device;
+        use crate::xs::pipeline::PipelineState;
+        use xsemu_shader::container::native::{RootParam, RootType};
+
+        let Some(d) = title_device() else { return };
+        if let Some(lacks) = super::compute::host_lacks() {
+            super::skip(&format!("the host can't run translated programs ({lacks})"));
+            return;
+        }
+        // SAFETY: the title's device is ours.
+        let device = unsafe { ComPtr::<Device>::from_title(d.as_raw()) }.unwrap();
+        let (vs, ps) = (crate::shader::compile(VS, "main", "vs_5_1").unwrap(), crate::shader::compile(PS, "main", "ps_5_1").unwrap());
+        let host = host_graphics(&device.inner, &stream(&title_stream()).unwrap(), &[(Stage::Vertex, &vs), (Stage::Pixel, &ps)]).unwrap();
+        let constants =
+            |slot| vec![RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot }];
+        let pso: Unknown =
+            ComPtr::new(PipelineState::graphics_for_tests(device, host, vec![(Stage::Vertex, constants(0)), (Stage::Pixel, constants(1))]))
+                .into();
+
+        let rt = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(16), 0x4);
+        let (_rtvs, rtv) = rtv_heap(&d);
+        let make_rtv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) = call(d.as_raw(), "CreateRenderTargetView");
+        // SAFETY: the method's shape.
+        unsafe { make_rtv(d.as_raw(), rt.as_raw(), std::ptr::null(), rtv) };
+        let indices = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xAC3);
+        // SAFETY: a mapped upload buffer of 256 bytes.
+        unsafe { std::ptr::copy_nonoverlapping([0u32, 1, 2].as_ptr(), map(&indices).cast(), 3) };
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(4096), 0x400);
+        let root = signature(&d);
+        let f = |v: [f32; 4]| v.map(f32::to_bits);
+        run(&d, DIRECT, |l| {
+            let raw = l.as_raw();
+            let clear: unsafe extern "system" fn(*mut c_void, u64, *const [f32; 4], u32, *const c_void) =
+                call(raw, "ClearRenderTargetView");
+            let targets: unsafe extern "system" fn(*mut c_void, u32, *const u64, i32, *const u64) = call(raw, "OMSetRenderTargets");
+            let viewports: unsafe extern "system" fn(*mut c_void, u32, *const D3D12_VIEWPORT) = call(raw, "RSSetViewports");
+            let scissors: unsafe extern "system" fn(*mut c_void, u32, *const windows::Win32::Foundation::RECT) =
+                call(raw, "RSSetScissorRects");
+            let topology: unsafe extern "system" fn(*mut c_void, u32) = call(raw, "IASetPrimitiveTopology");
+            let index: unsafe extern "system" fn(*mut c_void, *const [u64; 2]) = call(raw, "IASetIndexBuffer");
+            let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetGraphicsRootSignature");
+            let set_constants: unsafe extern "system" fn(*mut c_void, u32, u32, *const u32, u32) =
+                call(raw, "SetGraphicsRoot32BitConstants");
+            let set_pipeline: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetPipelineState");
+            let draw: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32) = call(raw, "DrawInstanced");
+            let draw_indexed: unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32) = call(raw, "DrawIndexedInstanced");
+            // SAFETY: the methods' shapes, with the test's objects.
+            unsafe {
+                clear(raw, rtv, &[0.0, 0.0, 1.0, 1.0], 0, std::ptr::null());
+                targets(raw, 1, &rtv, 0, std::ptr::null());
+                viewports(raw, 1, &D3D12_VIEWPORT { Width: 16.0, Height: 16.0, MaxDepth: 1.0, ..Default::default() });
+                scissors(raw, 1, &windows::Win32::Foundation::RECT { right: 16, bottom: 16, ..Default::default() });
+                topology(raw, 4);
+                set_signature(raw, root.as_raw());
+                set_pipeline(raw, pso.as_raw());
+                set_constants(raw, 0, 4, f([1.0, 0.0, 0.0, 0.0]).as_ptr(), 0);
+                set_constants(raw, 1, 4, f([1.0, 0.0, 0.0, 1.0]).as_ptr(), 0);
+                draw(raw, 3, 1, 0, 0);
+                set_constants(raw, 0, 4, f([-2.0, 0.0, 0.0, 0.0]).as_ptr(), 0);
+                set_constants(raw, 1, 4, f([0.0, 1.0, 0.0, 1.0]).as_ptr(), 0);
+                index(raw, &[gpu_address(&indices), 12 | 42 << 32]);
+                draw_indexed(raw, 3, 1, 0, 0, 0);
+            }
+            transition(l, &rt, 0x4, 0x800);
+            #[repr(C)]
+            struct Location {
+                resource: *mut c_void,
+                kind: u32,
+                pad: u32,
+                footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+            }
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: 16,
+                    Height: 16,
+                    Depth: 1,
+                    RowPitch: 256,
+                },
+            };
+            let src = Location { resource: rt.as_raw(), kind: 0, pad: 0, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default() };
+            let dst = Location { resource: back.as_raw(), kind: 1, pad: 0, footprint };
+            let copy: unsafe extern "system" fn(*mut c_void, *const Location, u32, u32, u32, *const Location, *const c_void) =
+                call(raw, "CopyTextureRegion");
+            // SAFETY: CopyTextureRegion's shape.
+            unsafe { copy(raw, &dst, 0, 0, 0, &src, std::ptr::null()) };
+            transition(l, &rt, 0x800, 0x4);
+        });
+        // SAFETY: a mapped readback buffer the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back), 4096) };
+        let pixel = |x: usize, y: usize| &got[y * 256 + x * 4..][..4];
+        assert_eq!(pixel(12, 8), [255, 0, 0, 255], "the first draw, moved right by the vertex stage's b0, red from the pixel stage's");
+        assert_eq!(pixel(3, 8), [0, 255, 0, 255], "the indexed draw, moved left, green");
+        assert_eq!(pixel(3, 15), [0, 0, 255, 255], "where neither draws, the clear colour");
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 }

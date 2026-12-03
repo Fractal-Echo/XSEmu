@@ -17,8 +17,12 @@ use super::allocator::{Allocator, Kind, Segment};
 use super::binder::{self, Roots};
 use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, Hresult, S_OK, Unknown, downcast};
 use super::device::Device;
-use super::pipeline::{BINDINGS_PARAM, PipelineState, Programs, USER_DATA_PARAM, host_root};
-use xsemu_shader::binding::{Bindings, CODE_ADDRESS_DWORD, MAX_USER_SGPRS};
+use super::draw::DrawState;
+use super::graphics::Stage;
+use super::pipeline::{
+    BINDINGS_PARAM, GRAPHICS_BINDINGS_PARAM, PipelineState, Programs, USER_DATA_PARAM, graphics_root, host_root, user_data_param,
+};
+use xsemu_shader::binding::{Bindings, CODE_ADDRESS_DWORD, MAX_USER_SGPRS, UNRESOLVED};
 use xsemu_shader::container::native::{HwStage, RootParam};
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
@@ -38,8 +42,19 @@ struct Recording {
     closed: Vec<Arc<Segment>>,
     stream: Option<Sender<Arc<Segment>>>,
     roots: Roots,
-    /// The pipeline dispatches run.
+    /// The pipeline draws and dispatches run.
     pipeline: Option<ComPtr<PipelineState>>,
+    draw: DrawState,
+}
+
+/// One draw's counts: vertices or indices, instances, the first vertex or index, the base vertex of an indexed draw.
+#[derive(Clone, Copy, Debug)]
+pub struct Draw {
+    pub count: u32,
+    pub instances: u32,
+    pub start: u32,
+    pub base_vertex: Option<i32>,
+    pub start_instance: u32,
 }
 
 pub struct Recorder {
@@ -103,6 +118,7 @@ impl Recorder {
         let (Some(mut segment), Some(allocator)) = (r.current.take(), r.allocator.as_ref()) else { return Ok(None) };
         segment.close()?;
         r.current = Some(Segment::open(device, kind, &allocator.inner.host)?);
+        r.draw.applied = false;
         Ok(Some(segment))
     }
 
@@ -161,6 +177,16 @@ impl Recorder {
         self.lock().current.as_ref().map(|s| f(s.list()))
     }
 
+    /// Changes the draw state of a list that's recording; a closed list's stays as it was.
+    pub fn draw_state(&self, f: impl FnOnce(&mut DrawState)) {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut r = self.lock();
+        if r.current.is_some() {
+            f(&mut r.draw);
+            r.draw.applied = false;
+        }
+    }
+
     /// Changes the root state of a list that's recording; a closed list's stays as it was.
     pub fn roots(&self, f: impl FnOnce(&mut Roots)) {
         let _scope = owner_scope(Owner::TitleGraphics);
@@ -217,10 +243,7 @@ impl Recorder {
         let _scope = owner_scope(Owner::TitleGraphics);
         let r = self.lock();
         let (Some(segment), Some(allocator)) = (r.current.as_ref(), r.allocator.as_ref()) else { return Ok(()) };
-        let code = program.code.address();
-        let mut b0 = [0; CODE_ADDRESS_DWORD as usize + 2];
-        b0[..MAX_USER_SGPRS as usize].copy_from_slice(&user);
-        b0[CODE_ADDRESS_DWORD as usize..].copy_from_slice(&[code as u32, (code >> 32) as u32]);
+        let b0 = user_data(&user, program.code.address());
         let [b0, b1] = allocator
             .inner
             .constants([&b0, &bindings.dwords()])
@@ -239,6 +262,101 @@ impl Recorder {
         }
         Ok(())
     }
+
+    /// `DrawInstanced` or `DrawIndexedInstanced` with the graphics pipeline set: each stage's `b0` from its program's
+    /// layout and the graphics root arguments, `b1` with the draw's first instance, and the draw state the segment
+    /// doesn't have yet.
+    pub fn draw(&self, draw: Draw) -> Result<(), (Hresult, String)> {
+        let pipeline = {
+            let r = self.lock();
+            if r.current.is_none() {
+                return Ok(());
+            }
+            r.pipeline.clone()
+        };
+        let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
+        let Programs::Graphics(stages) = &pipeline.inner.programs else {
+            return Err((E_INVALIDARG, "the pipeline set is a compute pipeline".into()));
+        };
+        let mut b0s = Vec::with_capacity(stages.len());
+        let mut shared: Option<Bindings> = None;
+        for (stage, program) in stages {
+            let (user, bindings) = self.bind(false, &program.layout, hardware(*stage)).map_err(|dword| {
+                let name = stage.name();
+                (E_NOTIMPL, format!("the {name} program's root layout reaches user-data dword {dword}, past its stage's registers"))
+            })?;
+            if let Some(k) = binder::unresolved_image_slot(&bindings, &program.heap_slots) {
+                let name = stage.name();
+                return Err((
+                    E_INVALIDARG,
+                    format!("the {name} program reads images through root slot {k}, which names no shader-visible heap"),
+                ));
+            }
+            b0s.push((*stage, user_data(&user, program.code.address())));
+            let merged = shared.get_or_insert(bindings);
+            for (m, t) in merged.tables.iter_mut().zip(bindings.tables) {
+                if *m == UNRESOLVED {
+                    *m = t;
+                }
+            }
+        }
+        let Some(mut bindings) = shared else { return Err((E_INVALIDARG, "the pipeline has no stages".into())) };
+        bindings.start_instance = draw.start_instance;
+        let root =
+            graphics_root(&self.device.inner).map_err(|hr| (hr, "the host has no binding contract graphics root signature".to_string()))?;
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let mut r = self.lock();
+        let Recording { current: Some(segment), allocator: Some(allocator), draw: state, .. } = &mut *r else { return Ok(()) };
+        let mut at = Vec::with_capacity(b0s.len());
+        for (stage, b0) in &b0s {
+            let [a] = allocator.inner.constants([b0]).map_err(|e| (e.code().0, "no upload memory for the root constants".to_string()))?;
+            at.push((*stage, a));
+        }
+        let [b1] = allocator
+            .inner
+            .constants([&bindings.dwords()])
+            .map_err(|e| (e.code().0, "no upload memory for the root constants".to_string()))?;
+        let bindless = &self.device.inner.bindless;
+        let l = segment.list();
+        if !state.applied {
+            state.apply(l);
+            state.applied = true;
+        }
+        // SAFETY: a recording host list; every object it is given lives until the GPU is done with it (the device's,
+        // the pipeline the title keeps, the constants until the allocator's reset).
+        unsafe {
+            l.SetDescriptorHeaps(&[Some(bindless.heap.clone()), Some(bindless.sampler_heap.clone())]);
+            l.SetGraphicsRootSignature(&root);
+            l.SetPipelineState(&pipeline.inner.host);
+            for (stage, a) in at {
+                l.SetGraphicsRootConstantBufferView(user_data_param(stage), a);
+            }
+            l.SetGraphicsRootConstantBufferView(GRAPHICS_BINDINGS_PARAM, b1);
+            match draw.base_vertex {
+                None => l.DrawInstanced(draw.count, draw.instances, draw.start, draw.start_instance),
+                Some(base) => l.DrawIndexedInstanced(draw.count, draw.instances, draw.start, base, draw.start_instance),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The hardware stage whose user registers a graphics stage's program has.
+fn hardware(stage: Stage) -> HwStage {
+    match stage {
+        Stage::Vertex => HwStage::Vs,
+        Stage::Pixel => HwStage::Ps,
+        Stage::Mesh => HwStage::Ms,
+        Stage::Amplification => HwStage::Cs,
+    }
+}
+
+/// `b0`: a program's user SGPRs, then its code's address.
+fn user_data(user: &[u32; MAX_USER_SGPRS as usize], code: u64) -> [u32; CODE_ADDRESS_DWORD as usize + 2] {
+    let mut b0 = [0; CODE_ADDRESS_DWORD as usize + 2];
+    b0[..MAX_USER_SGPRS as usize].copy_from_slice(user);
+    b0[CODE_ADDRESS_DWORD as usize..].copy_from_slice(&[code as u32, (code >> 32) as u32]);
+    b0
 }
 
 /// The graphics list's fields the title's inlined code reads and writes, at +0x10 (the object is
@@ -372,6 +490,7 @@ impl Class for GraphicsList {
         m.extend(super::commands::graphics());
         m.extend(super::arguments::graphics());
         m.extend(super::pipeline::graphics());
+        m.extend(super::draw::graphics());
         m
     }
 

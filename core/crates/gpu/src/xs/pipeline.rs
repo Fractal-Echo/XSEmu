@@ -29,6 +29,13 @@ use windows::core::Interface;
 /// The compute root signature's parameters: `b0` and `b1`.
 pub const USER_DATA_PARAM: u32 = 0;
 pub const BINDINGS_PARAM: u32 = 1;
+/// The graphics root signature's: a `b0` per stage in `Stage::ALL`'s order, then `b1`.
+pub const GRAPHICS_BINDINGS_PARAM: u32 = Stage::ALL.len() as u32;
+
+/// The graphics root signature's parameter holding `stage`'s `b0`.
+pub fn user_data_param(stage: Stage) -> u32 {
+    Stage::ALL.iter().position(|&s| s == stage).expect("every stage") as u32
+}
 fn visibility(stage: Stage) -> D3D12_SHADER_VISIBILITY {
     match stage {
         Stage::Vertex => D3D12_SHADER_VISIBILITY_VERTEX,
@@ -67,8 +74,27 @@ pub enum Programs {
         threads: [u32; 3],
     },
     /// Each stage it has, whose `b0` is that stage's parameter of the graphics root signature.
-    #[expect(dead_code, reason = "draws bind them, which aren't built yet")]
     Graphics(Vec<(Stage, Bound)>),
+}
+
+#[cfg(test)]
+impl PipelineState {
+    /// A graphics pipeline of host-built `host` whose stages take their root arguments as `stages` lays them out, for
+    /// the draw tests while the translator has no vertex stage.
+    pub(super) fn graphics_for_tests(
+        device: ComPtr<Device>,
+        host: ID3D12PipelineState,
+        stages: Vec<(Stage, Vec<RootParam>)>,
+    ) -> PipelineState {
+        let d = &device.inner;
+        let stages = stages
+            .into_iter()
+            .map(|(s, layout)| {
+                (s, Bound { layout, code: d.code.place(&d.gpu.device, &d.bindless, &[0xBF81_0000]).unwrap(), heap_slots: Vec::new() })
+            })
+            .collect();
+        PipelineState { packet: [0; 8], host, programs: Programs::Graphics(stages), _root_signature: None, device }
+    }
 }
 
 impl Class for PipelineState {

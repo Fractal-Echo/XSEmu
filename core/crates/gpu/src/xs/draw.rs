@@ -1,0 +1,186 @@
+//! Draws on the graphics list: the input-assembler, rasterizer and output-merger state, kept on the list ([`DrawState`])
+//! so it carries over when the list is cut into host segments, and `DrawInstanced` and `DrawIndexedInstanced`, which
+//! bind each stage's `b0` and the shared `b1` from the binder (`Recorder::draw`).
+
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+use super::com::{Com, E_INVALIDARG};
+use super::descriptors::{DSV, RTV, host_view};
+use super::device::DESCRIPTOR_SIZES;
+use super::failures::failed;
+use super::list::{Draw, GraphicsList, List, Recorder};
+use super::resource::target_at;
+
+/// What a draw takes from the list besides its pipeline and root arguments, as the host gets it.
+#[derive(Clone, Default)]
+pub struct DrawState {
+    pub targets: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    pub depth: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    pub viewports: Vec<D3D12_VIEWPORT>,
+    pub scissors: Vec<RECT>,
+    pub topology: D3D_PRIMITIVE_TOPOLOGY,
+    pub blend_factor: [f32; 4],
+    pub stencil_ref: u32,
+    /// The index buffer at its host address.
+    pub index: Option<D3D12_INDEX_BUFFER_VIEW>,
+    /// Whether the segment being recorded has all of it.
+    pub applied: bool,
+}
+
+impl DrawState {
+    /// Gives the host list all of it.
+    pub fn apply(&self, l: &ID3D12GraphicsCommandList) {
+        let targets = (!self.targets.is_empty()).then_some(self.targets.as_ptr());
+        // SAFETY: a recording host list; the views are the title's, live until the GPU is done with them.
+        unsafe {
+            l.OMSetRenderTargets(self.targets.len() as u32, targets, false, self.depth.as_ref().map(|d| d as *const _));
+            l.RSSetViewports(&self.viewports);
+            l.RSSetScissorRects(&self.scissors);
+            l.IASetPrimitiveTopology(self.topology);
+            l.OMSetBlendFactor(Some(&self.blend_factor));
+            l.OMSetStencilRef(self.stencil_ref);
+            l.IASetIndexBuffer(self.index.as_ref().map(|v| v as *const _));
+        }
+    }
+}
+
+fn rec<'a>(p: *mut Com<GraphicsList>) -> &'a Recorder {
+    // SAFETY: the table only reaches these functions through our graphics lists.
+    unsafe { (*p).inner.rec() }
+}
+
+/// The title's array of `count` items, empty for null.
+fn items<'a, T>(count: u32, at: *const T) -> &'a [T] {
+    if at.is_null() || count == 0 {
+        &[]
+    } else {
+        // SAFETY: the title's array of `count` items.
+        unsafe { std::slice::from_raw_parts(at, count as usize) }
+    }
+}
+
+unsafe extern "system" fn set_topology(p: *mut Com<GraphicsList>, topology: u32) {
+    rec(p).draw_state(|s| s.topology = D3D_PRIMITIVE_TOPOLOGY(topology as i32));
+}
+
+unsafe extern "system" fn set_viewports(p: *mut Com<GraphicsList>, count: u32, viewports: *const D3D12_VIEWPORT) {
+    let v = items(count, viewports).to_vec();
+    rec(p).draw_state(|s| s.viewports = v);
+}
+
+unsafe extern "system" fn set_scissors(p: *mut Com<GraphicsList>, count: u32, rects: *const RECT) {
+    let r = items(count, rects).to_vec();
+    rec(p).draw_state(|s| s.scissors = r);
+}
+
+unsafe extern "system" fn set_blend_factor(p: *mut Com<GraphicsList>, factor: *const [f32; 4]) {
+    // SAFETY: the title's four floats, or null for ones.
+    let f = unsafe { factor.as_ref() }.copied().unwrap_or([1.0; 4]);
+    rec(p).draw_state(|s| s.blend_factor = f);
+}
+
+unsafe extern "system" fn set_stencil_ref(p: *mut Com<GraphicsList>, stencil: u32) {
+    rec(p).draw_state(|s| s.stencil_ref = stencil);
+}
+
+/// A view descriptor's host view, failing by name for one that holds no live view.
+fn view(site: &'static str, handle: u64, kind: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    // SAFETY: a view descriptor in title memory.
+    let found = unsafe { host_view(handle, kind) }.map(|(_, h)| h);
+    if found.is_none() {
+        failed(E_INVALIDARG, site, || format!("the descriptor at {handle:#x} holds no live view; the list keeps no targets"));
+    }
+    found
+}
+
+unsafe extern "system" fn set_render_targets(
+    p: *mut Com<GraphicsList>,
+    count: u32,
+    targets: *const u64,
+    one_range: i32,
+    depth: *const u64,
+) {
+    const SITE: &str = "command list::OMSetRenderTargets";
+    let handles: Vec<u64> = if one_range != 0 && count > 0 && !targets.is_null() {
+        // SAFETY: the title's first handle of a range of `count` views.
+        let first = unsafe { *targets };
+        (0..u64::from(count)).map(|k| first + k * u64::from(DESCRIPTOR_SIZES[RTV as usize])).collect()
+    } else {
+        items(count, targets).to_vec()
+    };
+    let views: Option<Vec<_>> = handles.iter().map(|&h| view(SITE, h, RTV)).collect();
+    // SAFETY: the title's depth handle, or null.
+    let depth = unsafe { depth.as_ref() }.map(|&h| view(SITE, h, DSV));
+    let (targets, depth) = match (views, depth) {
+        (Some(v), None) => (v, None),
+        (Some(v), Some(Some(d))) => (v, Some(d)),
+        _ => (Vec::new(), None),
+    };
+    rec(p).draw_state(|s| (s.targets, s.depth) = (targets, depth));
+}
+
+/// `D3D12_INDEX_BUFFER_VIEW` as the title gives it: at its console address.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IndexView {
+    pub address: u64,
+    pub bytes: u32,
+    pub format: u32,
+}
+
+unsafe extern "system" fn set_index_buffer(p: *mut Com<GraphicsList>, view: *const IndexView) {
+    // SAFETY: the title's view, or null for none.
+    let Some(v) = (unsafe { view.as_ref() }).copied() else { return rec(p).draw_state(|s| s.index = None) };
+    let host = target_at(v.address, true).map(|(t, host, _)| {
+        let into = v.address - t.viewed.address;
+        // SAFETY: a live host buffer.
+        let at = unsafe { host.GetGPUVirtualAddress() } + t.offset + into;
+        let bytes = u64::from(v.bytes).min(t.viewed.width.saturating_sub(into)) as u32;
+        D3D12_INDEX_BUFFER_VIEW { BufferLocation: at, SizeInBytes: bytes, Format: DXGI_FORMAT(v.format as i32) }
+    });
+    if host.is_none() {
+        failed(E_INVALIDARG, "command list::IASetIndexBuffer", || format!("p = {p:?}, view = {v:?}: no buffer holds the address"));
+    }
+    rec(p).draw_state(|s| s.index = host);
+}
+
+fn draw_with(p: *mut Com<GraphicsList>, site: &'static str, draw: Draw) {
+    if let Err((hr, why)) = rec(p).draw(draw) {
+        failed(hr, site, || format!("p = {p:?}: {why}; the draw is dropped"));
+    }
+}
+
+unsafe extern "system" fn draw_instanced(p: *mut Com<GraphicsList>, vertices: u32, instances: u32, start_vertex: u32, start_instance: u32) {
+    let draw = Draw { count: vertices, instances, start: start_vertex, base_vertex: None, start_instance };
+    draw_with(p, "command list::DrawInstanced", draw);
+}
+
+unsafe extern "system" fn draw_indexed_instanced(
+    p: *mut Com<GraphicsList>,
+    indices: u32,
+    instances: u32,
+    start_index: u32,
+    base_vertex: i32,
+    start_instance: u32,
+) {
+    let draw = Draw { count: indices, instances, start: start_index, base_vertex: Some(base_vertex), start_instance };
+    draw_with(p, "command list::DrawIndexedInstanced", draw);
+}
+
+/// The graphics list's draw methods.
+pub fn graphics() -> Vec<(&'static str, usize)> {
+    vec![
+        ("IASetPrimitiveTopology", set_topology as *const () as usize),
+        ("RSSetViewports", set_viewports as *const () as usize),
+        ("RSSetScissorRects", set_scissors as *const () as usize),
+        ("OMSetBlendFactor", set_blend_factor as *const () as usize),
+        ("OMSetStencilRef", set_stencil_ref as *const () as usize),
+        ("OMSetRenderTargets", set_render_targets as *const () as usize),
+        ("IASetIndexBuffer", set_index_buffer as *const () as usize),
+        ("DrawInstanced", draw_instanced as *const () as usize),
+        ("DrawIndexedInstanced", draw_indexed_instanced as *const () as usize),
+    ]
+}

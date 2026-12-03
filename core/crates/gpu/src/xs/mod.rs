@@ -23,6 +23,8 @@ mod descriptors;
 #[cfg(windows)]
 mod device;
 #[cfg(windows)]
+mod draw;
+#[cfg(windows)]
 mod dxgi;
 #[cfg(windows)]
 mod entry;
