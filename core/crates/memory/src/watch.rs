@@ -217,12 +217,8 @@ impl Pages {
                 Some(p) if p.state == State::Written && !self.held(page) => {
                     if p.arms == 0 {
                         self.written.remove(&page);
-                        self.arm_page(os, page);
-                    } else if let Some(ro) = read_only(p.protection).filter(|_| os.protection(page) == Some(p.protection))
-                        && os.protect(page, ro)
-                    {
-                        self.set(page, State::Armed);
                     }
+                    self.rearm(os, page);
                 }
                 Some(_) => {}
             }
@@ -277,6 +273,17 @@ impl Pages {
         self.set(at, to);
     }
 
+    /// Arms the written page at `at` again from the protection recorded for it, which the fault
+    /// that made it writable gave back; one whose record is unknown ([`Pages::replaced`]) or that
+    /// the OS refuses is armed from what the OS says.
+    fn rearm(&mut self, os: &impl Os, at: u64) {
+        let recorded = self.pages.get(&at).map(|p| p.protection).and_then(read_only);
+        match recorded {
+            Some(ro) if os.protect(at, ro) => self.set(at, State::Armed),
+            _ => self.arm_page(os, at),
+        }
+    }
+
     /// Watches every page of `[address, address + len)` for writes.
     pub fn arm(&mut self, os: &impl Os, address: u64, len: u64) {
         let _scope = owner_scope(Owner::TitleGraphics);
@@ -322,7 +329,7 @@ impl Pages {
         for &at in &taken {
             self.written.remove(&at);
             if self.pages[&at].state != State::Armed {
-                self.arm_page(os, at);
+                self.rearm(os, at);
             }
             self.guard(os, at);
         }
@@ -422,6 +429,8 @@ impl Pages {
             if state == State::Armed && os.protection(at).is_some_and(|now| Some(now) == read_only(protection)) {
                 os.protect(at, protection);
             }
+            // Other memory, or none, is there now: its protection is asked for when it is armed again.
+            self.pages.get_mut(&at).expect("watched").protection = 0;
             self.set(at, State::Written);
         }
         self.publish();
@@ -647,10 +656,11 @@ mod tests {
 
     /// Pages and their protections, as an OS would keep them.
     #[derive(Default)]
-    struct Fake(RefCell<HashMap<u64, u32>>);
+    struct Fake(RefCell<HashMap<u64, u32>>, std::cell::Cell<u32>);
 
     impl Os for Fake {
         fn protection(&self, page: u64) -> Option<u32> {
+            self.1.set(self.1.get() + 1);
             self.0.borrow().get(&page).copied()
         }
 
@@ -664,7 +674,7 @@ mod tests {
     const GUARD: u32 = 0x100;
 
     fn os(pages: &[(u64, u32)]) -> Fake {
-        Fake(RefCell::new(pages.iter().copied().collect()))
+        Fake(RefCell::new(pages.iter().copied().collect()), Default::default())
     }
 
     #[test]
@@ -693,6 +703,28 @@ mod tests {
         assert_eq!(p.take_written(&fake, 0, 0x10000), [0x2000]);
         assert_eq!(fake.protection(0x2000), Some(RO), "armed again");
         assert_eq!(p.take_written(&fake, 0, 0x10000), Vec::<u64>::new());
+    }
+
+    /// A page the fault made writable is armed again from the protection the fault gave back,
+    /// without asking the OS; one whose memory was replaced since is asked about.
+    #[test]
+    fn a_written_page_is_armed_again_from_its_record() {
+        let fake = os(&[(0x1000, RW), (0x2000, RW)]);
+        let mut p = Pages::default();
+        p.arm(&fake, 0x1000, 0x2000);
+        assert!(p.fault(&fake, 0x1010) && p.fault(&fake, 0x2010));
+        let asked = fake.1.get();
+        assert_eq!(p.take_written(&fake, 0x1000, 0x1000), [0x1000]);
+        assert_eq!(fake.1.get(), asked, "no query");
+        assert_eq!(fake.protection(0x1000), Some(RO), "armed again");
+        p.replaced(&fake, 0x2000, 0x1000);
+        fake.protect(0x2000, 0x40);
+        let asked = fake.1.get();
+        assert_eq!(p.take_written(&fake, 0x2000, 0x1000), [0x2000]);
+        assert!(fake.1.get() > asked, "the replaced page's protection is asked for");
+        assert_eq!(fake.protection(0x2000), Some(0x20), "and armed from what the OS says");
+        assert!(p.fault(&fake, 0x2010));
+        assert_eq!(fake.protection(0x2000), Some(0x40), "given back whole");
     }
 
     #[test]
