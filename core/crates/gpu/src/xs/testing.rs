@@ -1359,6 +1359,8 @@ mod resources {
             view(2, 2 * PIECE);
             copy(PIECE, 2 * PIECE);
             assert!(bytes_at(piece(1)).iter().chain(&bytes_at(piece(2))).all(|&b| b == 0x11), "the page mapped since");
+            let directory = super::bindless_of(&d);
+            assert_eq!(u64::from(directory.lookup(piece(1)).offset), PIECE as u64, "shaders reach the page's section bytes");
 
             unview(1);
             view(1, 3 * PIECE);
@@ -1367,6 +1369,7 @@ mod resources {
             copy(PIECE, PIECE);
             assert!(bytes_at(piece(3)).iter().all(|&b| b == 0x77), "the copy lands in the section bytes mapped there now");
             assert!(bytes_at(piece(2)).iter().all(|&b| b == 0x11), "and nowhere else");
+            assert_eq!(u64::from(directory.lookup(piece(1)).offset), 3 * PIECE as u64, "and shaders reach the bytes mapped there now");
             drop(placed);
             crate::xs::entry::tests::assert_no_debug_errors();
         }

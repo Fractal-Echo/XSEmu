@@ -29,9 +29,10 @@ pub(super) fn rec<'a, T: List>(p: *mut Com<T>) -> &'a Recorder {
 }
 
 /// The host resource behind a title's resource pointer, borrowed for one recorded command (the
-/// title keeps its resources alive until the GPU is done with them).
+/// title keeps its resources alive until the GPU is done with them); none for a buffer whose bytes are several host
+/// buffers ([`Resource::whole`]).
 fn host<'a>(raw: *mut c_void) -> Option<&'a ID3D12Resource> {
-    resource(raw).map(|r| &r.host)
+    resource(raw).filter(|r| r.whole()).map(|r| &r.host)
 }
 
 /// The title's resource behind a pointer.
@@ -185,7 +186,7 @@ pub(super) fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_B
             },
             // A resource the host made without unordered access has no unordered accesses to order.
             D3D12_RESOURCE_BARRIER_TYPE_UAV if resource(b.a).is_some_and(|r| !r.takes_uav()) => continue,
-            D3D12_RESOURCE_BARRIER_TYPE_UAV if hosts(b.a).len() > 1 => {
+            D3D12_RESOURCE_BARRIER_TYPE_UAV if resource(b.a).is_some_and(|r| !r.whole()) => {
                 for r in hosts(b.a) {
                     let anon = D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrow(&r) }) };
                     out.push(D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE(b.kind as i32), Flags: flags, Anonymous: anon });
@@ -919,7 +920,7 @@ unsafe extern "system" fn resolve_subresource(
 
 /// `DiscardResource(resource, region)`: the region's layout is the PC's.
 unsafe extern "system" fn discard_resource(p: *mut Com<GraphicsList>, res: *mut c_void, region: *const D3D12_DISCARD_REGION) {
-    let Some(r) = resource(res) else { return };
+    let Some(r) = resource(res).filter(|r| r.whole()) else { return };
     // SAFETY: a live host resource and the title's region, or null.
     rec(p).record(|l| unsafe { l.DiscardResource(&r.host, (!region.is_null()).then_some(region)) });
 }
