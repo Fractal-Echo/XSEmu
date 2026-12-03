@@ -333,6 +333,11 @@ impl DescriptorHeap {
         } else {
             None
         };
+        // Opening the memory for the GPU can mark its pages written; the title hasn't been given the
+        // heap yet, so whatever is marked now isn't its.
+        if mirrored && let Err(e) = memory.region.take_written(&mut Vec::new()) {
+            eprintln!("xsemu-core: d3d12_xs: a new descriptor heap's written pages: {e}");
+        }
         Ok(DescriptorHeap { desc, _reachable, memory, device })
     }
 
