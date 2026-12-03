@@ -3,7 +3,10 @@
 //! A console shader is a standard DXBC container ([`Dxbc`]): a header and a table of FourCC-tagged parts. The console
 //! compiler stores its program in the `DXIL` part ([`program`]). Next to the PC layout's header and LLVM bitcode, that
 //! part may hold an `XDAT` index of blobs, and one of them is the GFX10 machine code with everything the hardware needs
-//! to run it ([`native`]). Code another compiler made comes in an `ACCC` part instead ([`native::fspx`]).
+//! to run it ([`native`]); this is the compiler's original backend. The compiler's ACO backend (Mesa's) puts its code
+//! in an `ACCC` part for compute ([`native::fspx`]) or an `ACGS` part for graphics, by default next to the original
+//! backend's code and with `-noprecompile` in place of it. Graphics ACO code runs only through serialized pipelines,
+//! whose blocks carry it, so an `ACGS` part is recognised but not read.
 //!
 //! ```text
 //! 0x00  "DXBC"
@@ -33,8 +36,10 @@ impl FourCC {
     pub const DXIL: FourCC = FourCC(*b"DXIL");
     /// The program with debug data, standing in for `DXIL` in some containers.
     pub const STAT: FourCC = FourCC(*b"STAT");
-    /// Native code made by another compiler, in place of a program.
+    /// ACO compute code ([`native::fspx`]).
     pub const ACCC: FourCC = FourCC(*b"ACCC");
+    /// ACO graphics code.
+    pub const ACGS: FourCC = FourCC(*b"ACGS");
     pub const RTS0: FourCC = FourCC(*b"RTS0");
     pub const PSV0: FourCC = FourCC(*b"PSV0");
     pub const ISG1: FourCC = FourCC(*b"ISG1");
@@ -115,17 +120,20 @@ impl<'a> Dxbc<'a> {
     }
 }
 
-/// How a container gives its program: the three kinds the console's compiler makes, plus code from another compiler.
+/// How a container gives its program: native code from the compiler's original backend, DXIL bitcode, ACO code
+/// (`ACCC` or `ACGS`), or a combination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Form {
-    /// GFX10 code only: the bitcode is absent or a stub. The common kind.
+    /// The original backend's GFX10 code only: the bitcode is absent or a stub. The common kind.
     Native,
-    /// GFX10 code and DXIL bitcode.
+    /// The original backend's GFX10 code and DXIL bitcode.
     NativeAndDxil,
     /// DXIL bitcode only, as on PC.
     Dxil,
-    /// GFX10 code in an `ACCC` part, from another compiler.
-    Foreign,
+    /// ACO code only (`-noprecompile`).
+    Aco,
+    /// The original backend's code and ACO code, the ACO compiler's default.
+    NativeAndAco,
     /// A program whose code was stripped ([`program::STRIPPED`]) and no native code: the code reaches pipeline creation
     /// some other way.
     Shell,
@@ -139,7 +147,8 @@ impl Form {
             Form::Native => "native",
             Form::NativeAndDxil => "native+dxil",
             Form::Dxil => "dxil",
-            Form::Foreign => "foreign",
+            Form::Aco => "aco",
+            Form::NativeAndAco => "native+aco",
             Form::Shell => "shell",
             Form::Empty => "empty",
         }
@@ -156,7 +165,8 @@ pub struct Shader<'a> {
     pub dxbc: Dxbc<'a>,
     /// The `DXIL` (or `STAT`) part's program, when there is one.
     pub program: Option<Program<'a>>,
-    /// The GFX10 programs: one per hardware stage the compiler made (a vertex shader can carry two).
+    /// The GFX10 programs: one per hardware stage the compiler made (a vertex shader can carry two), the original
+    /// backend's first, then an `ACCC` part's.
     pub native: Vec<NativeProgram>,
     pub inputs: Signature,
     pub outputs: Signature,
@@ -189,13 +199,16 @@ impl<'a> Shader<'a> {
     pub fn form(&self) -> Form {
         let dxil = self.program.as_ref().is_some_and(|p| p.bitcode.len() >= STUB_BITCODE_BYTES);
         let accc = self.dxbc.part(FourCC::ACCC).is_some();
-        match (accc, self.native.is_empty(), dxil) {
-            (true, _, _) => Form::Foreign,
-            (false, false, false) => Form::Native,
-            (false, false, true) => Form::NativeAndDxil,
-            (false, true, true) => Form::Dxil,
-            (false, true, false) if self.program.as_ref().is_some_and(|p| p.bitcode == program::STRIPPED) => Form::Shell,
-            (false, true, false) => Form::Empty,
+        let aco = accc || self.dxbc.part(FourCC::ACGS).is_some();
+        let native = self.native.len() > usize::from(accc);
+        match (aco, native, dxil) {
+            (true, true, _) => Form::NativeAndAco,
+            (true, false, _) => Form::Aco,
+            (false, true, false) => Form::Native,
+            (false, true, true) => Form::NativeAndDxil,
+            (false, false, true) => Form::Dxil,
+            (false, false, false) if self.program.as_ref().is_some_and(|p| p.bitcode == program::STRIPPED) => Form::Shell,
+            (false, false, false) => Form::Empty,
         }
     }
 }

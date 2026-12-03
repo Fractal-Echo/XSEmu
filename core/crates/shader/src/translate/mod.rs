@@ -41,7 +41,7 @@ mod tests;
 mod vector;
 mod vertex;
 
-pub use rect::rect_gs;
+pub use rect::{quad_gs, rect_gs};
 
 use std::collections::HashMap;
 

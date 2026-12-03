@@ -21,6 +21,7 @@ use xsemu_telemetry::alloc::owner_scope;
 use super::abi::{Guid, Iface};
 use super::capture;
 use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, Hresult, Unknown, hand_out};
+use super::compile::{self, Pending};
 use super::compute::{self, ComputeStream, Program, dispatch_groups};
 use super::device::{Device, name_host};
 use super::failures::{failed, failed_each};
@@ -55,7 +56,7 @@ fn visibility(stage: Stage) -> D3D12_SHADER_VISIBILITY {
 #[repr(C)]
 pub struct PipelineState {
     packet: [u32; 8],
-    pub host: ID3D12PipelineState,
+    host: Pending<Result<ID3D12PipelineState, Refusal>>,
     pub programs: Programs,
     /// The title's root signature, kept as the pipeline's identity; `None` when it gave none.
     _root_signature: Option<ComPtr<RootSignature>>,
@@ -98,7 +99,20 @@ impl PipelineState {
                 (s, Bound { layout, code: d.code.place(&d.gpu.device, &d.bindless, &[0xBF81_0000]).unwrap(), heap_slots: Vec::new() })
             })
             .collect();
-        PipelineState { packet: [0; 8], host, programs: Programs::Graphics(stages), _root_signature: None, device }
+        PipelineState {
+            packet: [0; 8],
+            host: Pending::ready(Ok(host)),
+            programs: Programs::Graphics(stages),
+            _root_signature: None,
+            device,
+        }
+    }
+}
+
+impl PipelineState {
+    /// The host pipeline, waiting for its compile while it runs; `Err` when the host refused it.
+    pub fn host(&self) -> Result<&ID3D12PipelineState, Refusal> {
+        self.host.get().as_ref().map_err(|(hr, why)| (*hr, format!("the pipeline's compile failed: {why}")))
     }
 }
 
@@ -114,7 +128,12 @@ impl Class for PipelineState {
     }
 
     fn named(&self, name: &[u16]) {
-        name_host(&self.host, name);
+        let name = name.to_vec();
+        self.host.then(move |host| {
+            if let Ok(host) = host {
+                name_host(host, &name);
+            }
+        });
     }
 }
 
@@ -295,23 +314,24 @@ unsafe fn create(
 unsafe fn make_compute(
     device: ComPtr<Device>,
     root_signature: Option<ComPtr<RootSignature>>,
-    program: Program,
+    mut program: Program,
     threads: [u32; 3],
     iid: *const Guid,
     out: *mut *mut c_void,
     mut call: pipeline_stats::Call,
 ) -> Result<Hresult, Refusal> {
     let root = host_root(&device.inner).map_err(|hr| (hr, "the host refused the binding contract's root signature".to_string()))?;
-    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-        // SAFETY: a bitwise copy of the interface pointer without AddRef, used while `root` is alive and never dropped.
-        pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: program.dxil.as_ptr().cast(), BytecodeLength: program.dxil.len() },
-        ..Default::default()
-    };
-    // SAFETY: a valid description whose pointers outlive the call.
-    let host: ID3D12PipelineState =
-        pipeline_stats::time(&STATS.compiles, || unsafe { device.inner.gpu.device.CreateComputePipelineState(&desc) })
-            .map_err(|e| (e.code().0, "the host refused the translated program".to_string()))?;
+    let dxil = std::mem::take(&mut program.dxil);
+    let host = compiled(&device, "ID3D12Device::CreateComputePipelineState (its compile)", "the compute program".into(), move |d| {
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: a bitwise copy of the interface pointer without AddRef, used while `root` is alive and never dropped.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
+            ..Default::default()
+        };
+        // SAFETY: a valid description whose pointers (the root signature, the DXIL) outlive the call.
+        unsafe { d.CreateComputePipelineState(&desc) }.map_err(|e| (e.code().0, "the host refused the translated program".to_string()))
+    })?;
     let programs = Programs::Compute { program: bound(&device.inner, program)?, threads };
     let pipeline = PipelineState { packet: [0; 8], host, programs, _root_signature: root_signature, device };
     // SAFETY: the caller's contract.
@@ -323,13 +343,24 @@ unsafe fn make_compute(
 }
 
 /// The host pipeline for `g`, its stages' DXIL in `shaders`, against the graphics root signature.
+#[cfg(test)]
 pub(super) fn host_graphics(device: &Device, g: &Graphics, shaders: &[(Stage, &[u8])]) -> Result<ID3D12PipelineState, Refusal> {
     let root = graphics_root(device).map_err(|hr| (hr, "the host refused the binding contract's graphics root signature".to_string()))?;
+    stream_pipeline(&device.gpu.device, &root, g, shaders)
+}
+
+/// The host pipeline for `g` on `device`, its stages' DXIL in `shaders`, against `root`.
+fn stream_pipeline(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    g: &Graphics,
+    shaders: &[(Stage, &[u8])],
+) -> Result<ID3D12PipelineState, Refusal> {
     let at: Vec<_> = shaders.iter().map(|&(s, dxil)| (s, dxil.as_ptr() as u64, dxil.len() as u64)).collect();
     let words = graphics::host_stream(g, root.as_raw() as u64, &at);
     let desc =
         D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: words.len() * 8, pPipelineStateSubobjectStream: words.as_ptr().cast_mut().cast() };
-    let host: ID3D12Device2 = device.gpu.device.cast().map_err(|e| (e.code().0, "the host has no pipeline-state streams".to_string()))?;
+    let host: ID3D12Device2 = device.cast().map_err(|e| (e.code().0, "the host has no pipeline-state streams".to_string()))?;
     // SAFETY: a valid stream whose pointers (root signature, DXIL) outlive the call.
     unsafe { host.CreatePipelineState(&desc) }.map_err(|e| (e.code().0, "the host refused the pipeline".to_string()))
 }
@@ -409,8 +440,17 @@ unsafe fn make_graphics(
     out: *mut *mut c_void,
     mut call: pipeline_stats::Call,
 ) -> Result<Hresult, Refusal> {
-    let dxil: Vec<_> = programs.iter().map(|(s, p)| (*s, &p.dxil[..])).collect();
-    let host = pipeline_stats::time(&STATS.compiles, || host_graphics(&device.inner, g, &dxil))?;
+    let root =
+        graphics_root(&device.inner).map_err(|hr| (hr, "the host refused the binding contract's graphics root signature".to_string()))?;
+    let mut programs = programs;
+    let dxil: Vec<(Stage, Vec<u8>)> = programs.iter_mut().map(|(s, p)| (*s, std::mem::take(&mut p.dxil))).collect();
+    let stages = dxil.iter().map(|(s, _)| s.name()).collect::<Vec<_>>().join(" and ");
+    let g = *g;
+    let host =
+        compiled(&device, "ID3D12Device::CreatePipelineState (a graphics pipeline's compile)", format!("{stages} programs"), move |d| {
+            let shaders: Vec<(Stage, &[u8])> = dxil.iter().map(|(s, code)| (*s, &code[..])).collect();
+            stream_pipeline(d, &root, &g, &shaders)
+        })?;
     let stages = programs.into_iter().map(|(s, p)| Ok((s, bound(&device.inner, p)?))).collect::<Result<_, Refusal>>()?;
     let pipeline = PipelineState { packet: [0; 8], host, programs: Programs::Graphics(stages), _root_signature: root_signature, device };
     // SAFETY: the caller's contract.
@@ -419,6 +459,30 @@ unsafe fn make_graphics(
         call.made();
     }
     Ok(hr)
+}
+
+/// The host pipeline `compile` makes on `device`'s host device, its time added to the driver compiles: on the
+/// `gpu.compile` pool under `gpu.async_pipelines`, where a refusal can no longer reach the title and is logged at
+/// `site` with `what` it compiles and counted, else now, a refusal returned.
+fn compiled(
+    device: &ComPtr<Device>,
+    site: &'static str,
+    what: String,
+    compile: impl FnOnce(&ID3D12Device) -> Result<ID3D12PipelineState, Refusal> + Send + 'static,
+) -> Result<Pending<Result<ID3D12PipelineState, Refusal>>, Refusal> {
+    let host = device.inner.gpu.device.clone();
+    if !compile::is_async() {
+        return pipeline_stats::time(&STATS.compiles, || compile(&host)).map(|h| Pending::ready(Ok(h)));
+    }
+    Ok(Pending::make(move || {
+        let _scope = owner_scope(Owner::TitleGraphics);
+        let made = pipeline_stats::time(&STATS.compiles, || compile(&host));
+        if let Err((hr, why)) = &made {
+            STATS.late_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            failed_each(*hr, site, why, || format!("{what}: {why}; each draw and dispatch that binds the pipeline is dropped"));
+        }
+        made
+    }))
 }
 
 /// Which pixel input row each of the vertex program's parameters feeds (`translate::link`): none without a pixel program.
