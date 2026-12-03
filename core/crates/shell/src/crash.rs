@@ -110,6 +110,15 @@ pub fn access(code: u32, params: &[usize]) -> Option<(Access, u64)> {
 }
 
 /// A file name without its folders, so a message never carries a user's paths.
+/// A return address as a line shows it: by module and offset in a module the host loaded, else
+/// as it is (the title's images, which the Core maps itself).
+pub fn frame_text(address: u64, at: Option<(&str, u64)>) -> String {
+    match at {
+        Some((module, offset)) => format!("{module}+0x{offset:x}"),
+        None => format!("0x{address:x}"),
+    }
+}
+
 pub fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
@@ -121,20 +130,27 @@ pub use self::win::{Installed, install, set_notes};
 mod win {
     use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-    use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, HMODULE, WAIT_OBJECT_0};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, HLOCAL, HMODULE, LocalFree, WAIT_OBJECT_0};
     use windows::Win32::Storage::FileSystem::WriteFile;
     use windows::Win32::System::Diagnostics::Debug::{
-        CONTEXT, EXCEPTION_POINTERS, RtlLookupFunctionEntry, RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+        CONTEXT, CONTEXT_CONTROL_AMD64, EXCEPTION_POINTERS, GetThreadContext, RtlLookupFunctionEntry, RtlVirtualUnwind,
+        SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+    };
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
     };
     use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
-    use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadStackLimits, WaitForSingleObject};
+    use windows::Win32::System::Threading::{
+        CreateEventW, GetCurrentProcessId, GetCurrentThreadId, GetCurrentThreadStackLimits, GetThreadDescription, OpenThread, ResumeThread,
+        SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, WaitForSingleObject,
+    };
     use windows::core::PCWSTR;
 
-    use super::{ABORT_CODE, Fault, access, file_name, panic_message};
+    use super::{ABORT_CODE, Fault, access, file_name, frame_text, panic_message};
     use crate::pipe::Pipe;
     use crate::protocol::{self, ExitReason};
 
@@ -209,6 +225,13 @@ mod win {
             let frames: Vec<String> = stack(*context, 24).iter().map(|f| format!("0x{f:x}")).collect();
             eprintln!("xsemu-core: crash stack: {}", frames.join(" "));
         }
+        let registered = xsemu_telemetry::thread::try_registered().unwrap_or_default();
+        for thread in other_threads(16) {
+            let role = registered.iter().find(|n| n.tid == u64::from(thread.id)).map_or("-", |n| n.role.label());
+            let frames: Vec<String> =
+                thread.frames.iter().map(|&f| frame_text(f, module_at(f).as_ref().map(|(m, o)| (m.as_str(), *o)))).collect();
+            eprintln!("xsemu-core: thread {} {role} \"{}\": {}", thread.id, thread.name.as_deref().unwrap_or(""), frames.join(" "));
+        }
         CONTINUE_SEARCH
     }
 
@@ -223,9 +246,13 @@ mod win {
     /// a stack pointer outside it or one that doesn't move up: a damaged frame ends the list instead
     /// of faulting again.
     pub(super) fn stack(context: CONTEXT, depth: usize) -> Vec<u64> {
+        committed_stack(context.Rsp).map_or_else(Vec::new, |bounds| walk(context, depth, bounds))
+    }
+
+    /// [`stack`] within the stack bounds `(low, high)`.
+    fn walk(context: CONTEXT, depth: usize, (low, high): (u64, u64)) -> Vec<u64> {
         let mut context = Aligned(context);
         let context = &mut context.0;
-        let Some((low, high)) = committed_stack(context.Rsp) else { return Vec::new() };
         let on_stack = |sp: u64| sp >= low && sp.checked_add(8).is_some_and(|end| end <= high) && sp.is_multiple_of(8);
         let mut frames = Vec::new();
         while frames.len() < depth && context.Rip != 0 && on_stack(context.Rsp) {
@@ -262,12 +289,92 @@ mod win {
         if sp < low as u64 || sp >= high as u64 {
             return None;
         }
+        let (base, end) = committed_at(sp)?;
+        (end >= high as u64).then_some((base, high as u64))
+    }
+
+    /// The committed read-write region holding `sp`, which on a stack runs up to its top.
+    fn committed_at(sp: u64) -> Option<(u64, u64)> {
         let mut info = MEMORY_BASIC_INFORMATION::default();
         // SAFETY: describes the pages at an address of this process into `info`.
         let n = unsafe { VirtualQuery(Some(sp as *const core::ffi::c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
         let readable = info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE;
-        let end = (info.BaseAddress as u64).saturating_add(info.RegionSize as u64);
-        (n != 0 && readable && end >= high as u64).then_some((info.BaseAddress as u64, high as u64))
+        (n != 0 && readable).then(|| (info.BaseAddress as u64, (info.BaseAddress as u64).saturating_add(info.RegionSize as u64)))
+    }
+
+    /// Another thread of the process as the crash found it.
+    pub(super) struct Thread {
+        pub(super) id: u32,
+        pub(super) name: Option<String>,
+        pub(super) frames: Vec<u64>,
+    }
+
+    /// Every other thread of the process with its OS name and up to `depth` return addresses:
+    /// what each was waiting on when the process crashed. A thread is held only while its
+    /// registers are copied, with nothing allocated or locked meanwhile, so a thread holding the
+    /// heap's or the loader's lock can't stop this; its stack is walked from the copy after.
+    pub(super) fn other_threads(depth: usize) -> Vec<Thread> {
+        // SAFETY: plain queries of this process and thread.
+        let (pid, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
+        thread_ids(pid)
+            .into_iter()
+            .filter(|&id| id != me)
+            .filter_map(|id| {
+                let access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
+                // SAFETY: opens a thread of this process; closed below.
+                let handle = unsafe { OpenThread(access, false, id) }.ok()?;
+                let mut context = Aligned(CONTEXT { ContextFlags: CONTEXT_CONTROL_AMD64, ..Default::default() });
+                // SAFETY: the thread is suspended only between these calls, and resumed whatever
+                // GetThreadContext says; `context` is 16-byte aligned.
+                let copied = unsafe {
+                    let held = SuspendThread(handle) != u32::MAX;
+                    let copied = held && GetThreadContext(handle, &mut context.0).is_ok();
+                    if held {
+                        ResumeThread(handle);
+                    }
+                    copied
+                };
+                let name = description(handle);
+                // SAFETY: opened above, closed once.
+                let _ = unsafe { CloseHandle(handle) };
+                let frames = if copied {
+                    let context = context.0;
+                    let first = std::iter::once(context.Rip);
+                    first.chain(committed_at(context.Rsp).map_or_else(Vec::new, |bounds| walk(context, depth - 1, bounds))).collect()
+                } else {
+                    Vec::new()
+                };
+                Some(Thread { id, name, frames })
+            })
+            .collect()
+    }
+
+    fn thread_ids(pid: u32) -> Vec<u32> {
+        let mut ids = Vec::new();
+        // SAFETY: a thread snapshot walked with a correctly sized entry, closed after.
+        unsafe {
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return ids };
+            let mut e = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            let mut ok = Thread32First(snap, &mut e).is_ok();
+            while ok {
+                if e.th32OwnerProcessID == pid {
+                    ids.push(e.th32ThreadID);
+                }
+                ok = Thread32Next(snap, &mut e).is_ok();
+            }
+            let _ = CloseHandle(snap);
+        }
+        ids
+    }
+
+    fn description(handle: HANDLE) -> Option<String> {
+        // SAFETY: the description is the system's own allocation, read then freed once.
+        unsafe {
+            let p = GetThreadDescription(handle).ok()?;
+            let text = p.to_string().ok();
+            let _ = LocalFree(Some(HLOCAL(p.0.cast())));
+            text.filter(|s| !s.is_empty())
+        }
     }
 
     /// The module holding `address`, by file name, and the offset into it.
@@ -382,6 +489,35 @@ mod tests {
         assert_eq!(access(0xC000_0005, &[8, 9]), Some((Access::Execute, 9)));
         assert_eq!(access(0xC000_0005, &[3, 9]), None);
         assert_eq!(access(0xC000_0005, &[1]), None);
+    }
+
+    #[test]
+    fn frames_in_host_modules_are_named_by_module_and_offset() {
+        assert_eq!(frame_text(0x7ffa_0000_1234, Some(("ntdll.dll", 0x1234))), "ntdll.dll+0x1234");
+        assert_eq!(frame_text(0x1_4221_5c35, None), "0x142215c35");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_crash_finds_every_other_thread_and_where_it_waits() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let sleeper = std::thread::Builder::new()
+            .name("crash-test-sleeper".into())
+            .spawn(move || {
+                ready_tx.send(()).unwrap();
+                rx.recv().unwrap();
+            })
+            .unwrap();
+        ready_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let threads = win::other_threads(16);
+        let found = threads.iter().find(|t| t.name.as_deref() == Some("crash-test-sleeper")).expect("the sleeping thread is listed");
+        assert!(found.frames.len() > 2, "its stack is walked: {:x?}", found.frames);
+        let in_ntdll = found.frames.iter().any(|&f| win::module_at(f).is_some_and(|(m, _)| m.eq_ignore_ascii_case("ntdll.dll")));
+        assert!(in_ntdll, "it waits in the OS: {:x?}", found.frames);
+        tx.send(()).unwrap();
+        sleeper.join().unwrap();
     }
 
     #[test]

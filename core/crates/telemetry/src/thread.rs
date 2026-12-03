@@ -85,6 +85,11 @@ pub fn registered() -> Vec<Named> {
     registry().clone()
 }
 
+/// The registered threads, without waiting for the registry's lock: `None` while it is held.
+pub fn try_registered() -> Option<Vec<Named>> {
+    REGISTRY.try_lock().ok().map(|r| r.clone())
+}
+
 /// The calling thread's registered name, without waiting for the registry's lock: the crash
 /// handler asks while the crashed thread may be holding it.
 pub fn current_name() -> Option<String> {
