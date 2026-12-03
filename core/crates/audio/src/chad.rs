@@ -336,16 +336,20 @@ impl Stream {
         if command.output == 0 {
             return;
         }
-        // SAFETY: the title's output holds one block of the stream.
-        let output = unsafe { std::slice::from_raw_parts_mut(command.output as *mut f32, frames * channels) };
         STATS.blocks.fetch_add(1, Ordering::Relaxed);
-        let Some(convolvers) = convolvers.filter(|_| command.input != 0) else {
+        // The input is copied before the output is made: a title may convolve in place.
+        let input = (command.input != 0).then(|| {
+            // SAFETY: the title's input holds one block of the stream.
+            unsafe { std::slice::from_raw_parts(command.input as *const f32, frames * channels) }.to_vec()
+        });
+        // SAFETY: the title's output holds one block of the stream, and no other slice of it is
+        // alive.
+        let output = unsafe { std::slice::from_raw_parts_mut(command.output as *mut f32, frames * channels) };
+        let (Some(convolvers), Some(input)) = (convolvers, input) else {
             STATS.silent.fetch_add(1, Ordering::Relaxed);
             output.fill(0.0);
             return;
         };
-        // SAFETY: the title's input holds one block of the stream.
-        let input = unsafe { std::slice::from_raw_parts(command.input as *const f32, frames * channels) };
         let mut block = vec![0.0f32; frames];
         let mut out = vec![0.0f32; frames];
         for (c, convolver) in convolvers.iter_mut().enumerate() {
