@@ -1,8 +1,8 @@
 //! Where the Core gets BCPack's tables (`storage.bcpack_tables`). They are constants of the
 //! format that its decompressor carries; this repository keeps none of them. With `fetch` (the
 //! default) the Core reads them from its data folder (`%LOCALAPPDATA%\XSEmu\core`), and the first
-//! time, before the title starts, downloads them from the source the project has used since
-//! 2026-11-23 and keeps them there. A file is used only when its SHA-256 is [`SHA256`]. With `off`,
+//! time downloads them from the source the project has used since 2026-11-23 and keeps them
+//! there, on a thread of its own while the title starts; a BCPack request waits for them. A file is used only when its SHA-256 is [`SHA256`]. With `off`,
 //! or without the file, BCPack requests are refused by name.
 
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHas
 use windows::core::{HSTRING, PCWSTR};
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
+use xsemu_telemetry::thread::{Role, spawn};
 
 use crate::bcpack::{self, TABLES_BYTES, Tables};
 
@@ -35,35 +36,47 @@ const SOURCES: [(&str, &str); 2] = [
 ];
 const FILE: &str = "bcpack-tables.bin";
 
-/// Readies the tables for `storage.bcpack_tables` (`fetch` true, or `off`) and says what came of
-/// it, for the log. Before the title starts: it may download.
-pub fn prepare(fetch: bool) -> String {
+/// Readies the tables for `storage.bcpack_tables` (`fetch` true, or `off`) on a thread of its
+/// own, and logs what came of it. Before the title starts: the folder is written before the
+/// process is confined to the sandbox, or the tables are kept in memory only.
+pub fn start(fetch: bool) {
     if !fetch {
-        return "BCPack: off (storage.bcpack_tables); BCPack requests are refused".into();
+        eprintln!("xsemu-core: BCPack: off (storage.bcpack_tables); BCPack requests are refused");
+        return;
     }
-    let Some(folder) = folder() else { return "BCPack: no data folder (LOCALAPPDATA); BCPack requests are refused".into() };
+    bcpack::expect();
+    let started = spawn("storage.bcpack-tables", Role::Io, || {
+        let (tables, line) = prepare();
+        bcpack::arrived(tables);
+        eprintln!("xsemu-core: {line}");
+    });
+    if started.is_err() {
+        bcpack::arrived(None);
+        eprintln!("xsemu-core: BCPack: no thread to fetch the tables; BCPack requests are refused");
+    }
+}
+
+/// The tables, and what came of looking for them.
+fn prepare() -> (Option<Tables>, String) {
+    let Some(folder) = folder() else { return (None, "BCPack: no data folder (LOCALAPPDATA); BCPack requests are refused".into()) };
     let path = folder.join(FILE);
     let _scope = owner_scope(Owner::Storage);
     let (bytes, how) = match cached(&path) {
         Some(bytes) => (bytes, "tables from the data folder"),
         None => match download() {
             Ok(bytes) => {
-                let _ = std::fs::create_dir_all(&folder);
                 let part = path.with_extension("part");
-                if std::fs::write(&part, &bytes).is_ok() {
-                    let _ = std::fs::rename(&part, &path);
-                }
-                (bytes, "tables fetched and kept in the data folder")
+                let kept = std::fs::create_dir_all(&folder).is_ok()
+                    && std::fs::write(&part, &bytes).is_ok()
+                    && std::fs::rename(&part, &path).is_ok();
+                (bytes, if kept { "tables fetched and kept in the data folder" } else { "tables fetched, kept in memory only" })
             }
-            Err(e) => return format!("BCPack: the tables couldn't be fetched ({e}); BCPack requests are refused"),
+            Err(e) => return (None, format!("BCPack: the tables couldn't be fetched ({e}); BCPack requests are refused")),
         },
     };
     match Tables::parse(&bytes) {
-        Ok(t) => {
-            bcpack::install(t);
-            format!("BCPack: {how}; BC1 and BC3 to BC7 unpack on the CPU")
-        }
-        Err(e) => format!("BCPack: the tables don't parse ({e}); BCPack requests are refused"),
+        Ok(t) => (Some(t), format!("BCPack: {how}; BC1 and BC3 to BC7 unpack on the CPU")),
+        Err(e) => (None, format!("BCPack: the tables don't parse ({e}); BCPack requests are refused")),
     }
 }
 

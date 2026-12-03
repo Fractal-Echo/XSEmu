@@ -116,7 +116,7 @@ pub fn plan(r: &Request, queue_source: u64, bcpack: u8) -> Result<Plan, Fails> {
     if !sized {
         return invalid(error::INVALID_DESTINATION_SIZE);
     }
-    if (r.intermediate_size != 0) != (o.zlib && o.bcpack != 0) {
+    if (r.intermediate_size != 0) != (o.zlib && o.bcpack != 0) || r.intermediate_size >= r.destination_size {
         return invalid(error::INVALID_INTERMEDIATE_SIZE);
     }
     if r.destination == 0 || (o.source_memory && r.source == 0) {
@@ -248,6 +248,10 @@ mod tests {
             (Request { destination_size: 16, source_size: 17, ..file(16) }, error::INVALID_DESTINATION_SIZE),
             (file(MAX_DESTINATION_SIZE + 1), error::REQUEST_TOO_LARGE),
             (Request { intermediate_size: 4, ..file(16) }, error::INVALID_INTERMEDIATE_SIZE),
+            (
+                Request { options: 1 | 7 << 1, destination_size: 64, intermediate_size: u32::MAX, ..file(16) },
+                error::INVALID_INTERMEDIATE_SIZE,
+            ),
             (Request { options: 1 | 7 << 1, destination_size: 64, ..file(16) }, error::INVALID_INTERMEDIATE_SIZE),
             (Request { destination: 0, ..file(16) }, error::ACCESS_VIOLATION),
         ];

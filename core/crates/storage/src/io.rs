@@ -25,7 +25,7 @@ use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::thread::{Role, spawn};
 
-use crate::abi::{PRIORITY_COUNT, Request, S_OK, error};
+use crate::abi::{E_OUTOFMEMORY, PRIORITY_COUNT, Request, S_OK, error};
 use crate::com::from_win32;
 use crate::factory::FileState;
 use crate::queue::QueueState;
@@ -290,7 +290,11 @@ fn done(started: Started, key: usize, bytes: u32, failed: Option<windows::Win32:
         Transform::Bcpack { mode } => unpack(mode, source, dst),
         Transform::ZlibBcpack { mode, intermediate } => {
             let _scope = owner_scope(Owner::Storage);
-            let mut packed = vec![0u8; intermediate as usize];
+            let mut packed = Vec::new();
+            if packed.try_reserve_exact(intermediate as usize).is_err() {
+                return finish(job, E_OUTOFMEMORY, true, read, 0);
+            }
+            packed.resize(intermediate as usize, 0);
             stats::COUNTERS.inflated.fetch_add(1, Ordering::Relaxed);
             match inflate::zlib(source, &mut packed) {
                 Ok(n) if n == packed.len() => unpack(mode, &packed, dst),
@@ -317,7 +321,7 @@ fn done(started: Started, key: usize, bytes: u32, failed: Option<windows::Win32:
 fn unpack(mode: u8, src: &[u8], dst: &mut [u8]) -> Result<usize, i32> {
     let start = Instant::now();
     let _scope = owner_scope(Owner::Storage);
-    let result = match bcpack::tables() {
+    let result = match bcpack::wait_tables() {
         Some(tables) => bcpack::decode(mode, src, dst, tables).map(|()| dst.len()).map_err(|_| error::DECOMPRESSION_ERROR),
         None => Err(error::DECOMPRESSION_ERROR),
     };
