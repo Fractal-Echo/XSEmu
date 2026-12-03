@@ -419,8 +419,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
                 let filter = Filter::read(cx, m.ssamp);
                 let mut minified = t_min_lod(cx, m.srsrc);
                 if let Some(level) = level {
-                    let zero = cx.f32(0.0);
-                    let above = cx.b.cmp(Pred::FOgt, level, zero);
+                    let above = level_above_0(cx, m.ssamp, level);
                     minified = cx.b.bin(BinOp::Or, minified, above);
                 }
                 filtered(cx, view, &filter, &address[..coords], m.dim, minified)
@@ -610,7 +609,7 @@ fn views(
             let mut hit = hit.expect("a store to compare with");
             if bound.sampler.is_some() {
                 let mut past_level_0 = match level {
-                    Some(level) => reads_past_level_0(cx, srsrc, level),
+                    Some(level) => reads_past_level_0(cx, srsrc, ssamp, level),
                     None => past_level_0(cx, srsrc),
                 };
                 let unfiltered = Filter::unfiltered(cx, ssamp);
@@ -848,7 +847,9 @@ fn nearest(cx: &mut Ctx<'_, '_>, view: Value, written: bool, c: &[Value], dim: u
 /// is above 0 (an anisotropic filter as bilinear), each axis's addressing as the host's (the half-border modes as the
 /// border, the mirror-once modes as mirror once and clamp) and the border colour its BORDER_COLOR_TYPE names. A write
 /// view can't be sampled, so a sample through one filters its texels in the shader; one whose S# asks for what this
-/// doesn't do ([`Filter::unfiltered`]) takes the read view.
+/// doesn't do ([`Filter::unfiltered`]) takes the read view, which may read the level as it was before this dispatch's
+/// stores (D3D12 leaves that read undefined; the console's texture cache isn't coherent with them either). An
+/// anisotropic filter on either axis makes both bilinear, as the host's sampler does; FORCE_UNNORMALIZED isn't read.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Filter {
     /// Bilinear when magnifying and when minifying (i1s).
@@ -873,10 +874,14 @@ impl Filter {
             cx.b.bin(BinOp::And, v, m)
         };
         let (w0, w2, w3) = (word(cx, 0), word(cx, 2), word(cx, 3));
-        let zero = cx.i32(0);
-        let linear = [20, 22].map(|shift| {
-            let f = field(cx, w2, shift, 3);
-            cx.b.cmp(Pred::INe, f, zero)
+        let [mag, min] = [20, 22].map(|shift| field(cx, w2, shift, 3));
+        let (one, two) = (cx.i32(1), cx.i32(2));
+        let aniso_mag = cx.b.cmp(Pred::IUge, mag, two);
+        let aniso_min = cx.b.cmp(Pred::IUge, min, two);
+        let aniso = cx.b.bin(BinOp::Or, aniso_mag, aniso_min);
+        let linear = [mag, min].map(|f| {
+            let f = cx.b.cmp(Pred::IUge, f, one);
+            cx.b.bin(BinOp::Or, f, aniso)
         });
         let clamp = [0, 3, 6].map(|shift| field(cx, w0, shift, 7));
         let border = field(cx, w3, 30, 3);
@@ -1102,13 +1107,25 @@ fn past_level_0(cx: &mut Ctx<'_, '_>, srsrc: u8) -> Value {
 
 /// Whether `image_sample_l` at `level` (f32) through the T# in SGPRs from `srsrc` reads past its first level: the T#
 /// has more than one level, and the level or its MIN_LOD is above 0.
-fn reads_past_level_0(cx: &mut Ctx<'_, '_>, srsrc: u8, level: Value) -> Value {
+fn reads_past_level_0(cx: &mut Ctx<'_, '_>, srsrc: u8, ssamp: u8, level: Value) -> Value {
     let clamped = t_min_lod(cx, srsrc);
-    let zero = cx.f32(0.0);
-    let above = cx.b.cmp(Pred::FOgt, level, zero);
+    let above = level_above_0(cx, ssamp, level);
     let above = cx.b.bin(BinOp::Or, clamped, above);
     let levels = more_than_one_level(cx, srsrc);
     cx.b.bin(BinOp::And, above, levels)
+}
+
+/// Whether `image_sample_l` at `level` (f32) minifies under the S# in SGPRs from `ssamp`, as D3D clamps the level to the
+/// S#'s MAX_LOD first: the level is above 0 or NaN (which the clamp makes MAX_LOD), and MAX_LOD is above 0.
+fn level_above_0(cx: &mut Ctx<'_, '_>, ssamp: u8, level: Value) -> Value {
+    let zero = cx.f32(0.0);
+    let above = cx.b.cmp(Pred::FUgt, level, zero);
+    let word1 = cx.get(Slot::from(ssamp) + 1);
+    let mask = cx.i32(0xFFF << 12);
+    let max_lod = cx.b.bin(BinOp::And, word1, mask);
+    let none = cx.i32(0);
+    let max_lod = cx.b.cmp(Pred::INe, max_lod, none);
+    cx.b.bin(BinOp::And, above, max_lod)
 }
 
 /// Whether the T# in SGPRs from `srsrc` has more than one level: its BASE_LEVEL and LAST_LEVEL differ.
