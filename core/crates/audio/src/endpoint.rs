@@ -712,6 +712,7 @@ unsafe extern "system" fn set_event_handle(this: *mut c_void, event: HANDLE) -> 
     let event = event.0 as isize;
     // SAFETY: a client.
     let r = unsafe { self::this::<Client>(this) }.with(|p| {
+        let _scope = owner_scope(Owner::Audio);
         p.event = Some(event);
         p.stream.on_period(Some(Box::new(move || {
             // SAFETY: the title's event, which it keeps while the stream plays.
