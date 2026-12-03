@@ -364,6 +364,31 @@ impl Asm {
         self.inst(op(name), Fields::Smem(crate::isa::Smem { sdata, sbase, offset, soffset, glc: false, dlc: false }));
     }
 
+    /// A MIMG instruction of `dim` (the encoding's 0-7): `vdata` with `dmask`, addresses from `vaddr` on, the T# at
+    /// `srsrc` and the S# at `ssamp`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn image(&mut self, name: &str, vdata: u8, vaddr: u8, srsrc: u8, ssamp: u8, dmask: u8, dim: u8) {
+        let m = crate::isa::Mimg {
+            dmask,
+            dim,
+            unorm: false,
+            glc: false,
+            dlc: false,
+            slc: false,
+            r128: false,
+            tfe: false,
+            lwe: false,
+            a16: false,
+            d16: false,
+            vaddr: vec![vaddr],
+            nsa: false,
+            vdata,
+            srsrc,
+            ssamp,
+        };
+        self.inst(op(name), Fields::Mimg(m));
+    }
+
     /// A MUBUF load: `vdata` from the V# at `srsrc`, the index in `vaddr` (`idxen`) and the offset in the VGPR after it
     /// (`offen`), plus `soffset` and `offset`.
     #[allow(clippy::too_many_arguments)]

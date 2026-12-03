@@ -182,8 +182,7 @@ impl Census {
                 match &inst.fields {
                     Fields::Mimg(m) => {
                         add("image T#", m.srsrc, if m.r128 { 4 } else { 8 });
-                        let name = inst.op.name();
-                        if name.contains("sample") || name.contains("gather") {
+                        if crate::ir::effects::reads_sampler(inst.op) {
                             add("sampler S#", m.ssamp, 4);
                         }
                     }
@@ -404,6 +403,16 @@ mod tests {
         );
         assert!(text.contains("  s_endpgm 1 1 translated"), "{text}");
         assert!(text.starts_with("containers 3 (1 duplicates), parsed 3, failed 0"), "{text}");
+    }
+
+    #[test]
+    fn a_lod_query_counts_its_sampler() {
+        let mut a = crate::testing::Asm::new();
+        a.image("image_get_lod", 0, 2, 8, 16, 3, 1);
+        let mut census = Census::default();
+        census.scan(&native_container(&a.finish()));
+        let count = |kind: &str| census.descriptors.iter().filter(|(k, _)| k.starts_with(kind)).map(|(_, n)| n).sum::<u64>();
+        assert_eq!((count("image T#"), count("sampler S#")), (1, 1), "{:?}", census.descriptors);
     }
 
     #[test]

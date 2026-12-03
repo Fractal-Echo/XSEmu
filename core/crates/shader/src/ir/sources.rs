@@ -26,7 +26,15 @@ pub fn source(program: &Program, block: BlockId, index: usize, reg: Reg) -> Sour
 }
 
 fn last_write(program: &Program, insts: &[crate::isa::Inst], reg: Reg) -> Option<usize> {
-    insts.iter().rposition(|i| effects(i, program.wave).writes.contains(&reg))
+    insts.iter().rposition(|i| {
+        let e = effects(i, program.wave);
+        e.writes.contains(&reg) || (e.indexed && e.writes.iter().any(|&w| same_file(w, reg)))
+    })
+}
+
+/// Whether an indexed write to `w` may land on `reg`: anywhere in the same register file.
+fn same_file(w: Reg, reg: Reg) -> bool {
+    matches!((w, reg), (Reg::S(_), Reg::S(_)) | (Reg::V(_), Reg::V(_)))
 }
 
 /// The definition reaching each block's start, by forward dataflow to a fixed point: `None` until a path reaches it.
@@ -87,6 +95,18 @@ mod tests {
         assert_eq!(source(&p, last, 0, Reg::S(5)), Source::Many);
         assert_eq!(source(&p, last, 0, Reg::S(0)), Source::Entry);
         assert_eq!(source(&p, 0, 0, Reg::S(4)), Source::Entry);
+    }
+
+    #[test]
+    fn an_indexed_write_may_be_any_register_of_its_file() {
+        use Operand::*;
+        let mut a = Asm::new();
+        a.sop1("s_mov_b32", Sgpr(8), Literal(1));
+        a.sop1("s_movreld_b32", Sgpr(0), Int(0));
+        a.sop1("s_mov_b32", Sgpr(9), Sgpr(8));
+        let p = program(&a.finish());
+        assert_eq!(source(&p, 0, 2, Reg::S(8)), Source::At(0, 1));
+        assert_eq!(source(&p, 0, 2, Reg::V(8)), Source::Entry);
     }
 
     #[test]
