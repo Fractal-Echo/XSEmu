@@ -648,8 +648,24 @@ impl<'m, 'p> Ctx<'m, 'p> {
         }
         self.common_prologue(io.user_sgprs());
         let (groups, info) = io.system_sgprs();
-        if info.is_some() {
-            return Err(Refusal::Form(Op::SNop, "the thread-group info SGPR"));
+        if let Some(s) = info {
+            // GFX10.3's TG_SIZE: the group's wave count in bits 0-5, the wave's ordered id (its index, with ordered
+            // append off) in bits 6-11 and its index in bits 20-24. Host thread t is in console wave t / 64 in
+            // halves, else in console wave t / 32 (in pairs, host wave w holds console wave w).
+            let (per_wave, lanes) = match self.layout {
+                Layout::Halves => (64, 64),
+                Layout::Pairs => (32, 64),
+                _ => (32, 32),
+            };
+            let k = self.i32(per_wave);
+            let wave = self.b.bin(BinOp::UDiv, flat, k);
+            let (six, twenty) = (self.i32(6), self.i32(20));
+            let ordered = self.b.bin(BinOp::Shl, wave, six);
+            let index = self.b.bin(BinOp::Shl, wave, twenty);
+            let ids = self.b.bin(BinOp::Or, ordered, index);
+            let waves = self.i32(i64::from((x * y * z).div_ceil(lanes)));
+            let value = self.b.bin(BinOp::Or, ids, waves);
+            self.set(Slot::from(s), value);
         }
         for (axis, sgpr) in groups.iter().enumerate() {
             if let Some(s) = sgpr {

@@ -18,8 +18,8 @@ use crate::isa::{Fields, Inst, Op, Operand, Valu, ValuEnc};
 use crate::translate::{Layout, Refusals, Translated, layout, translate_dumping};
 
 /// A compute program and its dispatch: `groups` groups along x of `threads` threads, `user_data` in the user SGPRs, the
-/// group's x id in the SGPR after them, the thread's index in `v0`. A pixel program ([`Case::pixel`]) instead draws a
-/// row of `threads` pixels (one group) behind [`draw::cover`], and the SGPR after the user data reads 0.
+/// group's x id in the SGPR after them and the thread-group info (TG_SIZE) in the next, the thread's index in `v0`. A
+/// pixel program ([`Case::pixel`]) instead draws a row of `threads` pixels (one group) behind [`draw::cover`], and the SGPR after the user data reads 0.
 #[derive(Clone, Debug)]
 pub struct Case {
     pub name: String,
@@ -140,7 +140,7 @@ impl Case {
             None => {
                 let table = RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 };
                 let layout = if self.images.is_empty() { Vec::new() } else { vec![table] };
-                (StageIo::Cs(ComputeIo { rsrc2: users << 1 | 1 << 7, threads: [self.threads, 1, 1] }), layout)
+                (StageIo::Cs(ComputeIo { rsrc2: users << 1 | 1 << 7 | 1 << 10, threads: [self.threads, 1, 1] }), layout)
             }
         };
         NativeProgram {
@@ -786,6 +786,7 @@ fn memory_cases() -> Vec<Case> {
             images: Vec::new(),
         })
         .chain([mask_offsets()])
+        .chain(group_info_cases())
         .chain(vector_load_cases())
         .chain(store_cases())
         .chain(sub_dword_cases())
@@ -2141,6 +2142,30 @@ fn interpolation() -> Vec<Case> {
                 memory: Vec::new(),
                 images: Vec::new(),
             }
+        })
+        .collect()
+}
+
+/// The thread-group info SGPR (`s1`, after the group id) in every wave of groups with a whole and a partial last wave.
+fn group_info_cases() -> Vec<Case> {
+    let mut a = Asm::new();
+    a.v("v_mov_b32", 1, &[Operand::Sgpr(1)]);
+    a.v("v_mov_b32", 2, &[Operand::Sgpr(0)]);
+    let code = a.finish();
+    [(Wave::W32, 256), (Wave::W32, 100), (Wave::W64, 256), (Wave::W64, 100)]
+        .into_iter()
+        .map(|(wave, threads)| Case {
+            pixel: None,
+            name: format!("group-info-{}-{threads}", if wave == Wave::W64 { 64 } else { 32 }),
+            code: code.clone(),
+            wave,
+            threads,
+            groups: 2,
+            user_data: Vec::new(),
+            floats: vec![false; 2],
+            dump: vec![Operand::Vgpr(1), Operand::Vgpr(2)],
+            memory: Vec::new(),
+            images: Vec::new(),
         })
         .collect()
 }

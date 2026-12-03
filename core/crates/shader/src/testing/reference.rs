@@ -9,7 +9,8 @@ use crate::container::Wave;
 use crate::isa::{Buf, Dpp, Ds, Exp, Fields, Flat, Mimg, Op, Operand, Sdwa, Smem, Valu, ValuEnc, decode};
 
 /// What a dispatch runs: groups along x of `threads` console threads each, `user_data` in the user SGPRs, the group's x
-/// id in the SGPR after them and the thread's index in `v0`.
+/// id in the SGPR after them, a compute program's thread-group info (TG_SIZE: the group's wave count in bits 0-5, the
+/// wave's index in bits 6-11 and 20-24) in the next, and the thread's index in `v0`.
 pub struct Dispatch<'a> {
     pub code: &'a [u32],
     pub wave: Wave,
@@ -46,7 +47,8 @@ pub fn run(d: &Dispatch<'_>) -> Result<Ran, String> {
                 st.attributes = px.attributes.clone();
                 st.pixel = true;
             }
-            for (i, &u) in d.user_data.iter().chain([g].iter()).enumerate() {
+            let info = (d.pixel.is_none()).then_some(waves | w << 6 | w << 20);
+            for (i, &u) in d.user_data.iter().chain([g].iter()).chain(info.iter()).enumerate() {
                 st.swrite(Operand::Sgpr(i as u8), u)?;
             }
             let mut exec = 0u64;
