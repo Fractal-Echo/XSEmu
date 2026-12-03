@@ -214,6 +214,12 @@ class Rewrite(unittest.TestCase):
         unpinned = catalog(dict(NV, releaseTag=None), DEXNOM)
         self.assertFalse(narrow(SOURCE, unpinned))
 
+    def test_a_pin_moved_to_an_older_tag_is_not_narrow(self):
+        newer = copy.deepcopy(SOURCE)
+        entry(newer, "victory-nvidia")["releaseTag"] = "v2099.01.01.01"
+        self.assertTrue(narrow(SOURCE, newer))
+        self.assertFalse(narrow(newer, SOURCE))
+
     def test_a_file_that_does_not_parse_or_repeats_a_key_is_not_narrow(self):
         self.assertFalse(pin_runners.change_is_pins(text(SOURCE), "{"))
         self.assertFalse(pin_runners.change_is_pins("[]", "[]"))

@@ -155,7 +155,7 @@ How the launcher gets it (`src/core/RunnerCatalog.cpp`):
   `runners/catalogUrl` (`AppSettings::runnerCatalogUrl`) names another address; no page sets it, and it
   must be https too, or plain http to this PC.
 
-**Adding or changing a runner** is a pull request against `runners/catalog.json` on `main`. Once it
+**Adding or changing a runner** is a pull request against `runners/catalog.json` on `main`. Never remove or rename an id: a launcher that drops a runner from its list loses the card that uninstalls it. Retire a runner with `replacedBy` instead. Once it
 merges, every launcher picks it up at its next start or Refresh, without a launcher release. The
 `Launcher` check runs `scripts/check_runner_catalog.py`: the schema, unique ids, references between
 entries, a repository for every release runner, and the file written the canonical way

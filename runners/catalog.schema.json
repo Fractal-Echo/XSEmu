@@ -53,9 +53,9 @@
         "windowsOnly": {"type": "boolean"},
         "recommendFor": {"enum": ["amd", "nvidia"]},
         "recommendWhy": {"type": "string"},
-        "recommendMinRamGiB": {"type": "integer", "minimum": 0},
-        "recommendMinVramGiB": {"type": "integer", "minimum": 0},
-        "recommendMaxVramGiB": {"type": "integer", "minimum": 0},
+        "recommendMinRamGiB": {"type": "integer", "minimum": 0, "maximum": 4096},
+        "recommendMinVramGiB": {"type": "integer", "minimum": 0, "maximum": 4096},
+        "recommendMaxVramGiB": {"type": "integer", "minimum": 0, "maximum": 4096},
         "recommendNeedsMeshShaders": {"type": "boolean"},
         "recommendNeedsGpuUploadHeaps": {"type": "boolean"},
         "install": {

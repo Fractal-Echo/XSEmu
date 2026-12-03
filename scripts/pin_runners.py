@@ -554,10 +554,15 @@ def _without_pins(runner: dict) -> dict:
     return {key: (None if key in PIN_FIELDS else value) for key, value in runner.items()}
 
 
+def _tag_numbers(tag: str) -> tuple[int, ...]:
+    """The numbers in a tag, in order: v0.3.1 and 2026.11.30 compare the way their releases came."""
+    return tuple(int(n) for n in re.findall(r"\d+", tag))
+
+
 def change_is_pins(old_text: str, new_text: str) -> bool:
     """True when both catalogs parse, list the same runners in the same order, and differ only in the
     values of releaseTag, assetSha256, assetName and fileSha256 (the same paths), each changed value a
-    plain tag, asset name or SHA-256."""
+    plain tag, asset name or SHA-256, and no tag moved to an older one."""
     try:
         old = json.loads(old_text, object_pairs_hook=_refuse_duplicates)
         new = json.loads(new_text, object_pairs_hook=_refuse_duplicates)
@@ -580,6 +585,8 @@ def change_is_pins(old_text: str, new_text: str) -> bool:
         for key, pattern in plain.items():
             if key in after and after[key] != before[key] and not (isinstance(after[key], str) and pattern.fullmatch(after[key])):
                 return False
+        if "releaseTag" in after and after["releaseTag"] != before["releaseTag"] and _tag_numbers(after["releaseTag"]) < _tag_numbers(before["releaseTag"]):
+            return False
         if "fileSha256" in after and after["fileSha256"] != before["fileSha256"]:
             files, was = after["fileSha256"], before["fileSha256"]
             if not isinstance(files, dict) or not isinstance(was, dict) or list(files) != list(was):
