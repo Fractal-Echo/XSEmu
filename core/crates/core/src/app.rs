@@ -157,6 +157,8 @@ fn main_loop(
             let dstorage: Key<u32> = store.key("storage.dstorage").map_err(invalid)?;
             xsemu_storage::set_mode(xsemu_storage::Mode::from_choice(store.get(dstorage)));
             xsemu_storage::set_fence_signal(xsemu_gpu::xs::signal_fence);
+            let bcpack: Key<u32> = store.key("storage.bcpack_tables").map_err(invalid)?;
+            xsemu_storage::tables_file::start(store.get(bcpack) == 0);
             Work::Title(
                 title::start(folder, reserved, &sandbox, confine)
                     .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?,

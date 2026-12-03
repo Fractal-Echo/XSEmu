@@ -309,7 +309,7 @@ unsafe extern "system" fn enqueue_request(this: *const QueueObject, request: *co
     }
     // SAFETY: the title's request.
     let r = unsafe { *request };
-    let mut work = plan(&r, q.desc.desc.source_type).map_err(|f| {
+    let mut work = plan(&r, q.desc.desc.source_type, crate::bcpack::modes()).map_err(|f| {
         if let Fails::Refused(k) = f {
             stats::COUNTERS.refuse(k);
         }

@@ -24,6 +24,8 @@ pub mod ledger;
 mod queue;
 pub mod request;
 pub mod stats;
+#[cfg(windows)]
+pub mod tables_file;
 #[cfg(all(test, windows))]
 mod tests;
 
@@ -32,14 +34,27 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use xsemu_settings::{Apply, Def, Kind};
 
-pub const SETTINGS: &[Def] = &[Def {
-    id: "storage.dstorage",
-    group: "Storage",
-    label: "DirectStorage",
-    help: "core: the Core's own DirectStorage, reading on its own I/O threads. host: the PC's DirectStorage, not built yet; the Core's answers.",
-    kind: Kind::Choice { options: Mode::OPTIONS, default: 0 },
-    apply: Apply::Restart,
-}];
+pub const SETTINGS: &[Def] = &[
+    Def {
+        id: "storage.dstorage",
+        group: "Storage",
+        label: "DirectStorage",
+        help: "core: the Core's own DirectStorage, reading on its own I/O threads. host: the PC's DirectStorage, not built yet; the Core's answers.",
+        kind: Kind::Choice { options: Mode::OPTIONS, default: 0 },
+        apply: Apply::Restart,
+    },
+    Def {
+        id: "storage.bcpack_tables",
+        group: "Storage",
+        label: "BCPack tables",
+        help: "fetch: BCPack textures unpack with the format's tables, downloaded once into the Core's data folder and checked by SHA-256. off: BCPack requests are refused.",
+        kind: Kind::Choice { options: BCPACK_TABLES, default: 0 },
+        apply: Apply::Restart,
+    },
+];
+
+/// The choices of `storage.bcpack_tables`.
+pub const BCPACK_TABLES: &[&str] = &["fetch", "off"];
 
 /// Whose DirectStorage answers the title (setting `storage.dstorage`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
