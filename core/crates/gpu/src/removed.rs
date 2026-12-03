@@ -9,6 +9,9 @@ use windows::core::Interface;
 
 static REPORTED: AtomicBool = AtomicBool::new(false);
 
+/// The commands DRED keeps per list: a ring of its last 64Ki, which the counts run past.
+const HISTORY: u32 = 65536;
+
 /// Turns DRED's breadcrumbs and page-fault reports on for devices made from now on.
 pub fn enable_dred() -> Result<(), String> {
     let mut settings: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
@@ -58,13 +61,13 @@ fn report(dred: &ID3D12DeviceRemovedExtendedData) -> Vec<String> {
             while let Some(n) = node.as_ref() {
                 let done = n.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
                 if done < n.BreadcrumbCount {
-                    let ops = std::slice::from_raw_parts(n.pCommandHistory, n.BreadcrumbCount as usize);
+                    let ops = std::slice::from_raw_parts(n.pCommandHistory, n.BreadcrumbCount.min(HISTORY) as usize);
                     out.push(format!(
                         "dred: queue {}, list {}: {done} of {} commands done, stopped at {}",
                         wide(n.pCommandQueueDebugNameW),
                         wide(n.pCommandListDebugNameW),
                         n.BreadcrumbCount,
-                        op_name(ops[done as usize])
+                        op_name(ops[(done % HISTORY) as usize])
                     ));
                 }
                 node = n.pNext;
@@ -118,10 +121,27 @@ fn op_name(op: D3D12_AUTO_BREADCRUMB_OP) -> String {
 mod tests {
     use super::*;
 
-    /// A device removed on purpose is reported. DRED stays off here: it would apply to every device
-    /// the other tests make after it.
+    const CHILD: &str = "XSEMU_REMOVED_CHILD";
+
+    /// A device removed on purpose is reported. D3D12 hands every caller the same device per
+    /// adapter, so the removal runs in a process of its own, the test binary run again for the
+    /// ignored test below.
     #[test]
     fn a_removed_device_is_reported() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "removed::tests::removal_in_its_own_process", "--ignored", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("SKIPPED") || text.contains("the host device was removed"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "run by a_removed_device_is_reported in a process of its own"]
+    fn removal_in_its_own_process() {
+        assert!(std::env::var_os(CHILD).is_some(), "only in its own process: it removes the adapter's one device");
         let Ok(gpu) = crate::device::Gpu::new(true) else {
             eprintln!("SKIPPED: no software adapter makes a device here");
             return;
@@ -131,7 +151,7 @@ mod tests {
             eprintln!("SKIPPED: this host can't remove a device on purpose");
             return;
         };
-        // SAFETY: a device of this test's own.
+        // SAFETY: the device of this process alone.
         unsafe { d5.RemoveDevice() };
         assert!(check(&gpu.device));
         assert!(check(&gpu.device), "still removed, reported once");

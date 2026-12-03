@@ -127,14 +127,13 @@ impl Queue {
         let mut timer = Timer::new(&device.inner.gpu.device, &host, kind, &name);
         let mut idle = Idle::new(&device.inner.gpu.device)?;
         let thread_name = format!("gpu.submit/{name}");
-        let gpu = device.inner.gpu.device.clone();
         let thread = spawn(&thread_name, Role::GpuSubmit, move || {
             let _scope = owner_scope(Owner::TitleGraphics);
             loop {
                 match rx.recv_timeout(HARVEST) {
                     Ok(op) => run(&submit, &mut timer, &mut idle, op),
                     Err(RecvTimeoutError::Timeout) => {
-                        crate::removed::check(&gpu);
+                        crate::removed::check(&idle.device);
                         if let Some(t) = &mut timer {
                             t.harvest();
                         }
@@ -197,9 +196,17 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, op
                     }
                     Batch::Stream(rx) => {
                         execute(host, timer, &mut ready);
-                        for s in rx {
-                            add(host, timer, idle, &mut ready, s);
-                            execute(host, timer, &mut ready);
+                        loop {
+                            match rx.recv_timeout(HARVEST) {
+                                Ok(s) => {
+                                    add(host, timer, idle, &mut ready, s);
+                                    execute(host, timer, &mut ready);
+                                }
+                                Err(RecvTimeoutError::Timeout) => {
+                                    crate::removed::check(&idle.device);
+                                }
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            }
                         }
                     }
                 }
@@ -232,6 +239,7 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, op
 /// One host `ExecuteCommandLists` for the segments gathered so far.
 /// A fence of the submit thread's own, to know when the queue's work so far is done.
 struct Idle {
+    device: ID3D12Device,
     fence: ID3D12Fence,
     event: HANDLE,
     value: u64,
@@ -241,7 +249,12 @@ impl Idle {
     fn new(device: &ID3D12Device) -> windows::core::Result<Idle> {
         // SAFETY: a valid device; a plain auto-reset event, closed in the drop.
         unsafe {
-            Ok(Idle { fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?, event: CreateEventW(None, false, false, None)?, value: 0 })
+            Ok(Idle {
+                device: device.clone(),
+                fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                event: CreateEventW(None, false, false, None)?,
+                value: 0,
+            })
         }
     }
 
