@@ -2567,6 +2567,102 @@ mod compute {
         assert!(got.iter().all(|&w| w == 0xC0DE_1234), "{got:x?}");
     }
 
+    /// A GPU-only buffer filled by a copy, moved to a shader-resource state as a title moves it, and read by a translated
+    /// program, which reads it through its write view: the host holds it in `UNORDERED_ACCESS` for every shader use, so the
+    /// barriers the title records keep it in a state that view allows.
+    #[test]
+    fn a_buffer_in_a_shader_resource_state_is_read_through_its_write_view() {
+        use crate::xs::commands::{Barrier, barriers};
+        let Some(d) = title_device() else { return };
+        let input = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer(256), 0x400);
+        let upload = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xac3);
+        let kinds = |list: &[Barrier]| {
+            barriers(list.len() as u32, list.as_ptr())
+                .iter()
+                .map(|b| match b.Type {
+                    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                        // SAFETY: a transition barrier's union member.
+                        let t = unsafe { &b.Anonymous.Transition };
+                        (b.Type.0, t.StateBefore.0 as u32, t.StateAfter.0 as u32)
+                    }
+                    _ => (b.Type.0, 0, 0),
+                })
+                .collect::<Vec<_>>()
+        };
+        let t = |r: &Unknown, before, after| Barrier::transition(r.as_raw(), 0xffff_ffff, before, after);
+        assert_eq!(kinds(&[t(&input, 0x400, 0x40)]), [(0, 0x400, 0x8)], "copy destination to a shader read");
+        assert_eq!(kinds(&[t(&input, 0x8, 0xc0)]), [(2, 0, 0)], "a UAV write to a shader read orders, as a UAV barrier");
+        assert_eq!(kinds(&[t(&input, 0x40, 0x800)]), [(0, 0x8, 0x800)], "a shader read to a copy source");
+        assert_eq!(kinds(&[t(&upload, 0xac3, 0x40)]), [(0, 0xac3, 0x40)], "a buffer shaders can't write keeps the title's states");
+
+        if let Some(lacks) = host_lacks() {
+            super::skip(&format!("the host can't run translated programs ({lacks})"));
+            return;
+        }
+        let mut a = Asm::new();
+        a.v("v_lshlrev_b32", 1, &[Int(2), Vgpr(0)]);
+        a.global("global_load_dword", 2, 0, 1, Some(Sgpr(0)), 0);
+        a.inst(xsemu_shader::testing::op("s_waitcnt"), xsemu_shader::isa::Fields::Sopp { simm16: 0 });
+        a.v("v_add_nc_u32", 2, &[Int(1), Vgpr(2)]);
+        a.global("global_store_dword", 0, 2, 1, Some(Sgpr(2)), 0);
+        let program = NativeProgram {
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 4 << 1, threads: [64, 1, 1] }),
+            code: a.finish(),
+            ..store_ids()
+        };
+        let cs = container(&program);
+        let root = signature(&d);
+        let create: Create = call(d.as_raw(), "CreateComputePipelineState");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: the method's shape.
+        let pipeline = take(unsafe { create(d.as_raw(), &desc(&root, &cs), &IID_PIPELINE_STATE, &mut out) }, out);
+
+        // SAFETY: a mapped upload buffer of 256 bytes.
+        let words = unsafe { std::slice::from_raw_parts_mut(map(&upload).cast::<u32>(), 64) };
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = 1000 + i as u32;
+        }
+        let output = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer_uav(256), 0x8);
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400);
+        let (from, to) = (gpu_address(&input), gpu_address(&output));
+        let (q, alloc, f) = (queue(&d, DIRECT), allocator(&d, DIRECT), fence(&d));
+        let l = list(&d, DIRECT, &alloc);
+        let raw = l.as_raw();
+        let set_signature: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetComputeRootSignature");
+        let set_constants: unsafe extern "system" fn(*mut c_void, u32, u32, *const u32, u32) = call(raw, "SetComputeRoot32BitConstants");
+        let set_pipeline: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "SetPipelineState");
+        let dispatch: unsafe extern "system" fn(*mut c_void, u32, u32, u32) = call(raw, "Dispatch");
+        let barrier: unsafe extern "system" fn(*mut c_void, u32, *const Barrier) = call(raw, "ResourceBarrier");
+        let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) = call(raw, "CopyBufferRegion");
+        // SAFETY: the methods' shapes, with the test's objects.
+        unsafe {
+            copy(raw, input.as_raw(), 0, upload.as_raw(), 0, 256);
+            barrier(raw, 1, &t(&input, 0x400, 0x40));
+            set_pipeline(raw, pipeline.as_raw());
+            set_signature(raw, root.as_raw());
+            set_constants(raw, 0, 4, [from as u32, (from >> 32) as u32, to as u32, (to >> 32) as u32].as_ptr(), 0);
+            dispatch(raw, 1, 1, 1);
+            barrier(raw, 1, &t(&output, 0x8, 0x800));
+            copy(raw, back.as_raw(), 0, output.as_raw(), 0, 256);
+        }
+        assert_eq!(close(&l), S_OK);
+        execute(&q, &[&l]);
+        signal(&q, &f, 1);
+        wait_cpu(&f, 1);
+        // SAFETY: a mapped readback buffer of 256 bytes the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 64) };
+        let want: Vec<u32> = (0..64).map(|i| 1001 + i).collect();
+        assert_eq!(got, &want[..]);
+    }
+
     /// A program reaching its memory as a title's does: the V# from its descriptor table, read from the heap's own
     /// bytes through the address directory, then a buffer store through it.
     #[test]

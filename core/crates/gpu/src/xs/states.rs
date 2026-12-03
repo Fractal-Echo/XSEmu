@@ -12,6 +12,42 @@ pub fn host_state(console: u32) -> u32 {
     console & !STATE_CONSOLE_ONLY & !STATE_PRESENT
 }
 
+/// States a translated shader reaches a buffer in: vertex and constant buffers, unordered access
+/// and both shader-resource states. Translated shaders read and write buffers as raw views of
+/// title memory, vertex fetch and constant buffers included.
+const SHADER_STATES: u32 = 0x1 | 0x8 | 0x40 | 0x80;
+const UNORDERED_ACCESS: u32 = 0x8;
+
+/// A console resource state as the host's, for a buffer translated shaders can write: whatever
+/// shaders alone use it for becomes `UNORDERED_ACCESS`, because a translated program reads a
+/// buffer through its write view wherever it has one (the binding contract), and a host buffer
+/// read through a UAV has to be in that state. A state that also names a fixed-function use
+/// (index buffer, indirect arguments, copies, stream output) keeps that use and drops the shader
+/// states; [`shared_with_fixed_function`] says when.
+pub fn host_buffer_state(console: u32) -> u32 {
+    let s = host_state(console);
+    match (s & SHADER_STATES != 0, s & !SHADER_STATES != 0) {
+        (true, false) => UNORDERED_ACCESS,
+        (true, true) => s & !SHADER_STATES,
+        _ => s,
+    }
+}
+
+/// The host state a resource is made in from the console's: [`host_buffer_state`] for a buffer
+/// that takes unordered access, [`host_state`] otherwise.
+#[cfg(windows)]
+pub fn initial_state(console: u32, buffer: bool, host: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u32 {
+    let uav = host.Flags.contains(windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if buffer && uav { host_buffer_state(console) } else { host_state(console) }
+}
+
+/// Whether a writable buffer's console state names shader access and a fixed-function use at once,
+/// which the host can't hold together: shaders then reach it through a view its state doesn't allow.
+pub fn shared_with_fixed_function(console: u32) -> bool {
+    let s = host_state(console);
+    s & SHADER_STATES != 0 && s & !SHADER_STATES != 0
+}
+
 /// The console-only barrier flag that asks not to flush the pipeline: the host decides that itself.
 const BARRIER_PREVENT_PIPELINE_FLUSH: u32 = 0x1_0000;
 
@@ -123,6 +159,24 @@ mod tests {
         assert_eq!(host_state(0x4 | 0x1000_0000), 0x4, "render target, compressed color preserved");
         assert_eq!(host_state(0x400), 0x400);
         assert_eq!(host_state(0x0100_0000), 0x0100_0000, "shading-rate source is shared");
+    }
+
+    #[test]
+    fn writable_buffers_are_in_unordered_access_for_every_shader_use() {
+        assert_eq!(host_buffer_state(0x40), 0x8, "non-pixel shader resource");
+        assert_eq!(host_buffer_state(0xc0), 0x8, "both shader-resource states");
+        assert_eq!(host_buffer_state(0x1), 0x8, "vertex and constant buffer");
+        assert_eq!(host_buffer_state(0x8), 0x8);
+        assert_eq!(host_buffer_state(0x400), 0x400, "copy destination");
+        assert_eq!(host_buffer_state(0x800), 0x800);
+        assert_eq!(host_buffer_state(0x2), 0x2, "index buffer");
+        assert_eq!(host_buffer_state(0), 0, "common");
+        assert_eq!(host_buffer_state(STATE_PRESENT | 0x40), 0x8);
+        assert_eq!(host_buffer_state(0xac3), 0xa02, "generic read keeps index, indirect and copy source");
+        assert!(shared_with_fixed_function(0xac3));
+        assert!(shared_with_fixed_function(0x240));
+        assert!(!shared_with_fixed_function(0xc0));
+        assert!(!shared_with_fixed_function(0x800));
     }
 
     #[test]
