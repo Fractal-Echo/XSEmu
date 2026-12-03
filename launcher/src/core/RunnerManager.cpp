@@ -67,9 +67,14 @@ RunnerManager::RunnerManager(QObject* parent)
 {
     connect(m_updates, &RunnerUpdate::changed, this, &RunnerManager::updatesChanged);
     connect(m_catalog, &RunnerCatalogFetch::started, this, &RunnerManager::catalogStatusChanged);
-    connect(m_catalog, &RunnerCatalogFetch::finished, this, [this](bool, const QStringList& changed) {
-        for (const QString& id : changed)
+    connect(m_catalog, &RunnerCatalogFetch::finished, this, [this](bool, const QStringList& ids) {
+        // every page that shows a runner follows one of these three: the cards, Runs with, Game details,
+        // Warm-up, the sidebar's update count
+        for (const QString& id : ids) {
             emit catalogChanged(id);
+            emit changed(id);
+            emit stateChanged(id);
+        }
         emit catalogStatusChanged();
         if (std::exchange(m_checkAfterCatalog, false))
             checkForUpdates();

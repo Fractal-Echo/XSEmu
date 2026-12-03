@@ -18,6 +18,8 @@
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <algorithm>
+
 namespace {
 
 // Serves one body at any path, with this status, over plain http on 127.0.0.1.
@@ -34,7 +36,7 @@ public:
                         return;
                     m_buffer.clear();
                     ++requests;
-                    socket->write("HTTP/1.1 " + QByteArray::number(status) + " X\r\nContent-Type: application/json\r\nContent-Length: "
+                    socket->write("HTTP/1.1 " + QByteArray::number(status) + " X\r\n" + headers + "Content-Type: application/json\r\nContent-Length: "
                                   + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
                     socket->disconnectFromHost();
                 });
@@ -45,6 +47,7 @@ public:
     QUrl url() const { return QUrl(QStringLiteral("http://127.0.0.1:%1/runners/catalog.json").arg(m_server.serverPort())); }
 
     int status = 200;
+    QByteArray headers;
     QByteArray body;
     int requests = 0;
 
@@ -112,6 +115,8 @@ private slots:
     void aFetchReplacesTheListSavesItAndPointersStayValid();
     void aRefusedOrFailedFetchKeepsTheList();
     void aPinMovedInTheCatalogIsOfferedWithoutALauncherRelease();
+    void aFetchedListThatLeavesRunnersOutKeepsThem();
+    void aRedirectIsHeldToTheSameRule();
 
 private:
     QTemporaryDir m_dir;
@@ -134,6 +139,7 @@ void TestRunnerCatalog::init()
     QFile::remove(RunnerCatalog::cachePath());
     m_server.status = 200;
     m_server.body.clear();
+    m_server.headers.clear();
 }
 
 void TestRunnerCatalog::theBuiltInCatalogIsTheRepositoryFileWhole()
@@ -163,7 +169,15 @@ void TestRunnerCatalog::aDocumentOfAnotherSchemaVersionOrNotJsonIsNotUsed()
     QVERIFY(!RunnerCatalog::parse("<html>rate limited</html>").usable());
     QVERIFY(!RunnerCatalog::parse("[]").usable());
     QVERIFY(!RunnerCatalog::parse(QByteArray()).usable());
-    QVERIFY(RunnerCatalog::parse(document({})).usable());
+    // nothing it can use would take every runner away: not used either
+    const RunnerCatalog empty = RunnerCatalog::parse(document({}));
+    QVERIFY(!empty.usable());
+    QVERIFY2(empty.error.contains(QStringLiteral("no runners")), qPrintable(empty.error));
+    const RunnerCatalog allBad = RunnerCatalog::parse(document({with(releaseRunner(QStringLiteral("a")), QStringLiteral("embed"), QStringLiteral("newmode")),
+                                                                with(releaseRunner(QStringLiteral("b")), QStringLiteral("embed"), QStringLiteral("newmode"))}));
+    QVERIFY(!allBad.usable());
+    QVERIFY2(allBad.error.contains(QStringLiteral("none of its 2 entries")), qPrintable(allBad.error));
+    QVERIFY(RunnerCatalog::parse(document(one)).usable());
 }
 
 void TestRunnerCatalog::anEntryThatBreaksARuleIsLeftOutByName()
@@ -189,12 +203,29 @@ void TestRunnerCatalog::anEntryThatBreaksARuleIsLeftOutByName()
         {with(releaseRunner(QStringLiteral("odd-env")), QStringLiteral("environment"), QJsonArray{QStringLiteral("NOEQUALS")}), QStringLiteral("NAME=value")},
         {with(releaseRunner(QStringLiteral("short-commit")), QStringLiteral("install"), QStringLiteral("source")), QStringLiteral("source build")},
         {with(releaseRunner(QStringLiteral("Bad Id")), QStringLiteral("id"), QStringLiteral("Bad Id")), QStringLiteral("id")},
+        {with(releaseRunner(QStringLiteral("config-out")), QStringLiteral("configFile"), QStringLiteral("{runnerDir}/../../Startup/x.cmd")), QStringLiteral("configFile")},
+        {with(releaseRunner(QStringLiteral("config-abs")), QStringLiteral("configFile"), QStringLiteral("C:/Users/x.toml")), QStringLiteral("configFile")},
+        {with(releaseRunner(QStringLiteral("cache-out")), QStringLiteral("cacheDir"), QStringLiteral("{gameDir}/cache")), QStringLiteral("cacheDir")},
+        {with(releaseRunner(QStringLiteral("config-value")), QStringLiteral("configPaths"),
+              QJsonArray{QJsonObject{{QStringLiteral("key"), QStringLiteral("x")}, {QStringLiteral("value"), QStringLiteral("C:/Windows")}, {QStringLiteral("create"), true}}}),
+         QStringLiteral("value")},
+        {with(releaseRunner(QStringLiteral("config-key")), QStringLiteral("configPaths"),
+              QJsonArray{QJsonObject{{QStringLiteral("key"), QStringLiteral("x\n[run]")}, {QStringLiteral("value"), QStringLiteral("{gameDir}")}}}),
+         QStringLiteral("key")},
+        {with(releaseRunner(QStringLiteral("carry-out")), QStringLiteral("carrySettings"),
+              QJsonArray{QJsonObject{{QStringLiteral("fromRunner"), QStringLiteral("../..")}, {QStringLiteral("fromFile"), QStringLiteral("a.txt")},
+                                     {QStringLiteral("toFile"), QStringLiteral("b.txt")}, {QStringLiteral("oldPrefix"), QStringLiteral("A_")}, {QStringLiteral("newPrefix"), QStringLiteral("B_")}}}),
+         QStringLiteral("fromRunner")},
+        {with(releaseRunner(QStringLiteral("odd-tool")), QStringLiteral("toolchains"), QJsonArray{QStringLiteral("zig")}), QStringLiteral("zig")},
         {with(releaseRunner(QStringLiteral("good")), QStringLiteral("name"), QStringLiteral("A second good")), QStringLiteral("taken")},
     };
     QJsonArray runners{good};
     for (const auto& [entry, why] : bad)
         runners << entry;
     runners << QStringLiteral("not an object");
+    // the launcher's own ids: the protocol Core's, and the shape it gives runners a player adds
+    QJsonArray withOwn = runners;
+    withOwn << releaseRunner(QStringLiteral("xsemu")) << releaseRunner(QStringLiteral("custom-0123456789abcdef0123"));
     const RunnerCatalog c = RunnerCatalog::parse(document(runners));
     QVERIFY2(c.usable(), qPrintable(c.error));
     QCOMPARE(c.runners.size(), 1);
@@ -206,6 +237,15 @@ void TestRunnerCatalog::anEntryThatBreaksARuleIsLeftOutByName()
         QVERIFY2(c.skipped.at(i).contains(bad.at(i).second), qPrintable(c.skipped.at(i)));
     }
     QVERIFY2(c.skipped.last().startsWith(QStringLiteral("entry %1: ").arg(runners.size())), qPrintable(c.skipped.last()));
+    const RunnerCatalog own = RunnerCatalog::parse(document(withOwn));
+    QCOMPARE(own.runners.size(), 1);
+    QVERIFY2(own.skipped.at(own.skipped.size() - 2).startsWith(QStringLiteral("xsemu: the id is the launcher's own")), qPrintable(own.skipped.join(QLatin1Char('\n'))));
+    QVERIFY2(own.skipped.last().startsWith(QStringLiteral("custom-0123456789abcdef0123: the id is the launcher's own")), qPrintable(own.skipped.last()));
+    // the runners' own config paths are fine: {gameDir} named, a folder of the runner's made
+    const QJsonArray paths{QJsonObject{{QStringLiteral("key"), QStringLiteral("game_dir")}, {QStringLiteral("value"), QStringLiteral("{gameDir}")}},
+                           QJsonObject{{QStringLiteral("key"), QStringLiteral("cache_dir")}, {QStringLiteral("value"), QStringLiteral("{runnerDir}/cache")}, {QStringLiteral("create"), true}}};
+    QJsonObject fine = with(with(releaseRunner(QStringLiteral("fine")), QStringLiteral("configPaths"), paths), QStringLiteral("configFile"), QStringLiteral("{runnerDir}/data/v.toml"));
+    QVERIFY(RunnerCatalog::parse(document({fine})).skipped.isEmpty());
 }
 
 void TestRunnerCatalog::unknownFieldsAreIgnoredAndOrderIsKept()
@@ -237,20 +277,34 @@ void TestRunnerCatalog::aStartUsesTheSavedCopyElseTheBuiltInOne()
     QCOMPARE(read, RunnerCatalog::builtIn());
     QVERIFY(state.problem.isEmpty());
 
-    // a usable saved copy wins, entries it leaves out included
-    const QByteArray saved = document({releaseRunner(QStringLiteral("saved")), with(releaseRunner(QStringLiteral("broken")), QStringLiteral("assetSha256"), QStringLiteral("x"))});
-    writeFile(RunnerCatalog::cachePath(), saved);
+    // a usable saved copy wins; an entry it leaves out keeps the built-in entry for that id
+    const QByteArray saved = document({releaseRunner(QStringLiteral("saved")), with(releaseRunner(QStringLiteral("broken")), QStringLiteral("assetSha256"), QStringLiteral("x")),
+                                       with(releaseRunner(QStringLiteral("kelvaroq")), QStringLiteral("embed"), QStringLiteral("newmode"))});
+    QVERIFY(RunnerCatalog::save(saved));
     c = RunnerCatalog::atStart(&state, &read);
     QCOMPARE(state.source, RunnerCatalog::Source::Cache);
     QVERIFY(state.at.isValid());
     QCOMPARE(read, saved);
-    QCOMPARE(c.runners.size(), 1);
-    QCOMPARE(c.runners.first().id, QStringLiteral("saved"));
-    QCOMPARE(state.skipped.size(), 1);
+    QCOMPARE(c.runners.size(), 2);
+    QCOMPARE(c.runners.at(0).id, QStringLiteral("saved"));
+    QCOMPARE(c.runners.at(1).id, QStringLiteral("kelvaroq"));
+    const QList<RunnerSpec> builtInList = RunnerCatalog::parse(RunnerCatalog::builtIn()).runners;
+    const auto builtInKelvaroq = std::find_if(builtInList.begin(), builtInList.end(), [](const RunnerSpec& r) { return r.id == QLatin1String("kelvaroq"); });
+    QVERIFY(builtInKelvaroq != builtInList.end());
+    QCOMPARE(c.runners.at(1).releaseTag, builtInKelvaroq->releaseTag);
+    QCOMPARE(c.runners.at(1).assetSha256, builtInKelvaroq->assetSha256);
+    QCOMPARE(state.skipped.size(), 2);
+
+    // saved under another built-in list (the launcher was updated since): the built-in list, until a fetch
+    writeFile(RunnerCatalog::cachePath() + QStringLiteral(".builtin"), "0123");
+    c = RunnerCatalog::atStart(&state, &read);
+    QCOMPARE(state.source, RunnerCatalog::Source::BuiltIn);
+    QVERIFY(state.problem.isEmpty());
+    QVERIFY(RunnerCatalog::save(saved));
 
     // one it cannot read (cut short, or of a newer schema): the built-in list, and why
-    for (const QByteArray& unusable : {saved.left(saved.size() / 2), document({}, RunnerCatalog::kSchemaVersion + 1)}) {
-        writeFile(RunnerCatalog::cachePath(), unusable);
+    for (const QByteArray& unusable : {saved.left(saved.size() / 2), document({releaseRunner(QStringLiteral("x"))}, RunnerCatalog::kSchemaVersion + 1)}) {
+        QVERIFY(RunnerCatalog::save(unusable));
         c = RunnerCatalog::atStart(&state, &read);
         QCOMPARE(state.source, RunnerCatalog::Source::BuiltIn);
         QCOMPARE(read, RunnerCatalog::builtIn());
@@ -394,6 +448,74 @@ void TestRunnerCatalog::aPinMovedInTheCatalogIsOfferedWithoutALauncherRelease()
     QCOMPARE(st.state, RunnerManager::State::UpdateAvailable);
     QCOMPARE(st.updateVersion, QStringLiteral("v1.1.0"));
     QVERIFY(!st.updateFromUpstream);
+}
+
+void TestRunnerCatalog::aFetchedListThatLeavesRunnersOutKeepsThem()
+{
+    AppSettings settings(m_dir.filePath(QStringLiteral("keep.ini")));
+    settings.setRunnerCatalogUrl(m_server.url().toString());
+    RunnerManager manager;
+    manager.setSettings(&settings);
+    m_server.body = document({releaseRunner(QStringLiteral("first"), QStringLiteral("v2.0.0")), releaseRunner(QStringLiteral("second"))});
+    QSignalSpy done(&manager.catalogFetch(), &RunnerCatalogFetch::finished);
+    QVERIFY(manager.refreshCatalog());
+    QVERIFY(done.wait(10000));
+    QVERIFY(done.first().at(0).toBool());
+    const QByteArray saved = readFile(RunnerCatalog::cachePath());
+
+    // an entry this launcher cannot read keeps the runner it had for that id, in the list's order
+    m_server.body = document({with(releaseRunner(QStringLiteral("first"), QStringLiteral("v3.0.0")), QStringLiteral("install"), QStringLiteral("newmode")),
+                              releaseRunner(QStringLiteral("second"))});
+    done.clear();
+    QVERIFY(manager.refreshCatalog());
+    QVERIFY(done.wait(10000));
+    QVERIFY(done.first().at(0).toBool());
+    const RunnerSpec* first = manager.spec(QStringLiteral("first"));
+    QVERIFY(first);
+    QCOMPARE(first->releaseTag, QStringLiteral("v2.0.0"));
+    QVERIFY(manager.spec(QStringLiteral("second")));
+
+    // a list with nothing usable would take every runner away: refused, the list and the saved copy kept
+    for (const QByteArray& nothing : {document({}), document({with(releaseRunner(QStringLiteral("first")), QStringLiteral("install"), QStringLiteral("newmode"))})}) {
+        const QByteArray before = readFile(RunnerCatalog::cachePath());
+        m_server.body = nothing;
+        done.clear();
+        QVERIFY(manager.refreshCatalog());
+        QVERIFY(done.wait(10000));
+        QVERIFY(!done.first().at(0).toBool());
+        QVERIFY(manager.catalogFetch().rejected());
+        QVERIFY(manager.spec(QStringLiteral("first")));
+        QVERIFY(manager.spec(QStringLiteral("second")));
+        QCOMPARE(readFile(RunnerCatalog::cachePath()), before);
+    }
+    QVERIFY(!saved.isEmpty());
+}
+
+void TestRunnerCatalog::aRedirectIsHeldToTheSameRule()
+{
+    AppSettings settings(m_dir.filePath(QStringLiteral("redirect.ini")));
+    settings.setRunnerCatalogUrl(m_server.url().toString());
+    RunnerManager manager;
+    manager.setSettings(&settings);
+    m_server.body = document({releaseRunner(QStringLiteral("before"))});
+    QSignalSpy done(&manager.catalogFetch(), &RunnerCatalogFetch::finished);
+    QVERIFY(manager.refreshCatalog());
+    QVERIFY(done.wait(10000));
+    QVERIFY(manager.spec(QStringLiteral("before")));
+
+    // plain http to another host would let anyone on the way swap the list
+    m_server.status = 302;
+    m_server.headers = "Location: http://example.com/runners/catalog.json\r\n";
+    m_server.body = document({releaseRunner(QStringLiteral("swapped"))});
+    done.clear();
+    QVERIFY(manager.refreshCatalog());
+    QVERIFY(done.wait(10000));
+    QVERIFY(!done.first().at(0).toBool());
+    QVERIFY2(manager.catalogFetch().error().contains(QStringLiteral("example.com")), qPrintable(manager.catalogFetch().error()));
+    QVERIFY(manager.spec(QStringLiteral("before")));
+    QVERIFY(!manager.spec(QStringLiteral("swapped")));
+    m_server.status = 200;
+    m_server.headers.clear();
 }
 
 QTEST_GUILESS_MAIN(TestRunnerCatalog)

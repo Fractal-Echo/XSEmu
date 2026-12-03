@@ -93,6 +93,18 @@ class Check(unittest.TestCase):
     def test_carry_settings_from_a_runner_not_in_the_list_is_refused(self):
         self.assertRefused(edited(lambda c: runner(c, "darner")["carrySettings"][0].update(fromRunner="nobody")), "darner", "nobody")
 
+    def test_a_path_the_launcher_writes_outside_the_runners_folders_is_refused(self):
+        self.assertRefused(edited(lambda c: runner(c, "mandy").update(configFile="{runnerDir}/../../Startup/x.cmd")), "mandy", "configFile")
+        self.assertRefused(edited(lambda c: runner(c, "sandbar").update(cacheDir="{gameDir}/cache")), "sandbar", "cacheDir")
+        self.assertRefused(edited(lambda c: runner(c, "mandy")["configPaths"][0].update(value="C:/Windows", create=True)),
+                           "mandy", "configPaths")
+        self.assertRefused(edited(lambda c: runner(c, "mandy")["configPaths"][0].update(create=True)), "mandy", "configPaths")
+        self.assertRefused(edited(lambda c: runner(c, "mandy")["configPaths"][0].update(key="x\n[run]")), "mandy", "configPaths")
+
+    def test_the_launchers_own_ids_are_refused(self):
+        self.assertRefused(edited(lambda c: runner(c, "sandbar").update(id="xsemu")), "xsemu", "id")
+        self.assertRefused(edited(lambda c: runner(c, "sandbar").update(id="custom-0123456789abcdef0123")), "custom-0123456789abcdef0123", "id")
+
     def test_a_release_runner_without_a_repo_is_refused_unless_it_is_replaced(self):
         def unhosted(catalog):
             del runner(catalog, "darner")["forge"], runner(catalog, "darner")["repo"]

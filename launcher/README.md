@@ -139,15 +139,19 @@ How the launcher gets it (`src/core/RunnerCatalog.cpp`):
   page, it fetches the file from
   `https://raw.githubusercontent.com/zortos293/XSEmu/main/runners/catalog.json`. A usable answer
   becomes the list at once and is saved as `<launcher data>\runner-catalog.json`.
-- A start reads that saved copy. Without one, or when it cannot be read, it uses the copy built into
-  the launcher: the same file, embedded at build time (`launcher/cmake/EmbedFile.cmake`). There is no
-  other list in the code.
+- A start reads that saved copy, unless it was saved under another launcher's built-in list (the
+  launcher was updated since; `runner-catalog.json.builtin` records which). Without one, or when it
+  cannot be read, it uses the copy built into the launcher: the same file, embedded at build time
+  (`launcher/cmake/EmbedFile.cmake`). There is no other list in the code.
 - A document that is not JSON or has a `schemaVersion` this launcher does not read changes nothing;
   the Runners page names why. Inside a usable document, an entry that breaks a rule is left out and
-  named on the Runners page; the rest are used. A runner is downloaded and run, so every download and
-  clone URL must be https, every pin a full lowercase SHA-256 or commit id, and every path inside an
-  install relative. The download is checked against its SHA-256 before it is unpacked, as before.
-- Only https is fetched. For testing a catalog before it lands, the settings file's
+  named on the Runners page, and the runner the launcher had for that id stays; the rest are used. A
+  document with no usable entry is refused, so a broken list never takes every runner away. A runner
+  is downloaded and run, so every download and clone URL must be https, every pin a full lowercase
+  SHA-256 or commit id, every path inside an install relative, and every path the launcher writes
+  for a runner (`configFile`, `cacheDir`, a made `configPaths` folder) inside `{runnerDir}/` or
+  `{installDir}/`. A game that is running keeps the runner entry it started with. The download is checked against its SHA-256 before it is unpacked, as before.
+- Only https is fetched, redirects included, and a fetch has 15 seconds in all. For testing a catalog before it lands, the settings file's
   `runners/catalogUrl` (`AppSettings::runnerCatalogUrl`) names another address; no page sets it, and it
   must be https too, or plain http to this PC.
 

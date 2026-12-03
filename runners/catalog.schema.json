@@ -23,7 +23,8 @@
         "id": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
-          "description": "Stable id: settings, install folders and Runs with choices name it. Never rename one."
+          "description": "Stable id: settings, install folders and Runs with choices name it. Never rename one. Not xsemu or custom-*, which are the launcher's own.",
+          "not": {"anyOf": [{"const": "xsemu"}, {"pattern": "^custom-"}]}
         },
         "name": {"type": "string", "minLength": 1},
         "comments": {
@@ -228,8 +229,8 @@
         },
         "precacheMethod": {"type": "string"},
         "precacheNote": {"type": "string"},
-        "cacheDir": {"type": "string"},
-        "configFile": {"type": "string"},
+        "cacheDir": {"type": "string", "pattern": "^\\{(runnerDir|installDir)\\}/(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$))[^{]+$", "description": "Inside {runnerDir}/ or {installDir}/."},
+        "configFile": {"type": "string", "pattern": "^\\{(runnerDir|installDir)\\}/(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$))[^{]+$", "description": "Inside {runnerDir}/ or {installDir}/."},
         "configPaths": {
           "type": "array",
           "items": {
@@ -237,10 +238,16 @@
             "additionalProperties": false,
             "required": ["key", "value"],
             "properties": {
-              "key": {"type": "string", "minLength": 1},
-              "value": {"type": "string"},
-              "create": {"type": "boolean"}
-            }
+              "key": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+$"},
+              "value": {
+                "type": "string",
+                "anyOf": [{"enum": ["{gameDir}", "{gameExeDir}"]}, {"pattern": "^\\{(runnerDir|installDir)\\}/(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$))[^{]+$"}],
+                "description": "The game's folder (named, never made), or a path inside {runnerDir}/ or {installDir}/."
+              },
+              "create": {"type": "boolean", "description": "Make the folder first: only for a path inside the runner's own folders."}
+            },
+            "if": {"required": ["create"], "properties": {"create": {"const": true}}},
+            "then": {"properties": {"value": {"pattern": "^\\{(runnerDir|installDir)\\}/(?![/\\\\])(?![A-Za-z]:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$))[^{]+$"}}}
           }
         },
         "carrySettings": {
@@ -250,7 +257,7 @@
             "additionalProperties": false,
             "required": ["fromRunner", "fromFile", "toFile", "oldPrefix", "newPrefix"],
             "properties": {
-              "fromRunner": {"type": "string", "minLength": 1},
+              "fromRunner": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"},
               "fromFile": {
                 "type": "string",
                 "minLength": 1,

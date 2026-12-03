@@ -16,6 +16,7 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
+#include <QTimer>
 
 #include <deque>
 #include <utility>
@@ -24,8 +25,8 @@ QByteArray runnerCatalogBuiltIn(); // generated from runners/catalog.json (launc
 
 namespace {
 
-// A fetch that hangs must not leave the page saying "Refreshing" forever, and a catalog is a few
-// hundred KB: anything far past that is not one.
+// A fetch that hangs or trickles must not leave the page saying "Fetching" forever, and a catalog is a
+// few hundred KB: anything far past that is not one.
 constexpr int kTimeoutMs = 15000;
 constexpr qint64 kMaxBytes = 4 * 1024 * 1024;
 
@@ -47,6 +48,8 @@ constexpr const char* kRepo = "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$";
 constexpr const char* kTag = "^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$";
 constexpr const char* kAsset = "^[0-9A-Za-z][0-9A-Za-z._+-]{0,127}$";
 constexpr const char* kVariable = "^[A-Za-z_][A-Za-z0-9_]*$";
+constexpr const char* kConfigKey = "^[A-Za-z0-9_.-]+$";
+const QStringList kToolchains = {QStringLiteral("git"), QStringLiteral("msvc"), QStringLiteral("rust"), QStringLiteral("cmake"), QStringLiteral("ninja")};
 
 bool isHttps(const QString& url)
 {
@@ -227,6 +230,17 @@ private:
     QString m_problem;
 };
 
+// A path the launcher writes for a runner (its config file, its cache): inside the runner's own folder
+// or its install, named through the token for it ("{runnerDir}/data/victory.toml").
+bool isRunnerPath(const QString& path)
+{
+    for (const QLatin1String root : {QLatin1String("{runnerDir}/"), QLatin1String("{installDir}/")}) {
+        if (path.startsWith(root))
+            return isInside(path.mid(root.size())) && !path.mid(root.size()).contains(QLatin1Char('{'));
+    }
+    return false;
+}
+
 quint64 gib(qint64 n) { return quint64(n) * 1024ULL * 1024ULL * 1024ULL; }
 
 // One entry as a RunnerSpec, or why it cannot be used.
@@ -283,6 +297,10 @@ QString readRunner(const QJsonObject& o, RunnerSpec* out)
             r.failField(QStringLiteral("remotes"), QStringLiteral("holds %1, which is not an https URL").arg(remote));
     }
     s.toolchains = r.list("toolchains");
+    for (const QString& tool : std::as_const(s.toolchains)) {
+        if (!kToolchains.contains(tool))
+            r.failField(QStringLiteral("toolchains"), QStringLiteral("names %1, which this launcher cannot set up").arg(tool));
+    }
     for (const QJsonValue& v : r.array("fetches")) {
         Reader f(v.toObject(), QStringLiteral("fetches[]."));
         RunnerSpec::Fetch fetch{f.str("url", true), f.str("sha256", kSha256, QStringLiteral("is not a lowercase SHA-256")), f.str("to", true)};
@@ -372,15 +390,29 @@ QString readRunner(const QJsonObject& o, RunnerSpec* out)
     s.precacheMethod = r.str("precacheMethod");
     s.precacheNote = r.str("precacheNote");
     s.cacheDir = r.str("cacheDir");
+    if (!s.cacheDir.isEmpty() && !isRunnerPath(s.cacheDir))
+        r.failField(QStringLiteral("cacheDir"), QStringLiteral("is not inside {runnerDir}/ or {installDir}/"));
     s.configFile = r.str("configFile");
+    if (!s.configFile.isEmpty() && !isRunnerPath(s.configFile))
+        r.failField(QStringLiteral("configFile"), QStringLiteral("is not inside {runnerDir}/ or {installDir}/"));
     for (const QJsonValue& v : r.array("configPaths")) {
         Reader c(v.toObject(), QStringLiteral("configPaths[]."));
-        s.configPaths << RunnerSpec::ConfigPath{c.str("key", true), c.str("value"), c.flag("create")};
+        RunnerSpec::ConfigPath path{c.str("key", true), c.str("value"), c.flag("create")};
+        if (!path.key.isEmpty() && !matches(kConfigKey, path.key))
+            c.failField(QStringLiteral("key"), QStringLiteral("is not letters, digits, _ . and -"));
+        // the game's own folder may be named, never made; anything else the launcher writes is the runner's
+        if (path.value != QLatin1String("{gameDir}") && path.value != QLatin1String("{gameExeDir}") && !isRunnerPath(path.value))
+            c.failField(QStringLiteral("value"), QStringLiteral("is not {gameDir}, {gameExeDir}, or inside {runnerDir}/ or {installDir}/"));
+        else if (path.create && !isRunnerPath(path.value))
+            c.failField(QStringLiteral("create"), QStringLiteral("may only make a folder inside the runner's own"));
+        s.configPaths << path;
         r.fail(c.problem());
     }
     for (const QJsonValue& v : r.array("carrySettings")) {
         Reader c(v.toObject(), QStringLiteral("carrySettings[]."));
         RunnerSpec::SettingsCarry carry{c.str("fromRunner", true), c.str("fromFile", true), c.str("toFile", true), c.str("oldPrefix"), c.str("newPrefix")};
+        if (!carry.fromRunner.isEmpty() && !matches(kId, carry.fromRunner))
+            c.failField(QStringLiteral("fromRunner"), QStringLiteral("is not a runner id"));
         if (c.problem().isEmpty() && (!isInside(carry.fromFile) || !isInside(carry.toFile)))
             c.fail(QStringLiteral("carrySettings names a file outside the runner's folder"));
         r.fail(c.problem());
@@ -597,46 +629,102 @@ RunnerCatalog RunnerCatalog::parse(const QByteArray& json)
         const QJsonObject entry = runners.at(i).toObject();
         const QString named = entry.value(QLatin1String("id")).toString();
         const QString label = named.isEmpty() ? QStringLiteral("entry %1").arg(i + 1) : named;
+        const auto skip = [&](const QString& why) {
+            out.skipped << QStringLiteral("%1: %2").arg(label, why);
+            if (!named.isEmpty() && !ids.contains(named)) {
+                out.skippedIds << named;
+                out.order << named;
+                ids.insert(named);
+            }
+        };
         if (!runners.at(i).isObject()) {
-            out.skipped << QStringLiteral("%1: it is not an object").arg(label);
+            skip(QStringLiteral("it is not an object"));
+            continue;
+        }
+        if (ids.contains(named)) {
+            out.skipped << QStringLiteral("%1: the id is taken").arg(label);
+            continue;
+        }
+        // the protocol Core's id, and the ids the launcher gives runners a player adds
+        if (named == QLatin1String(Runners::kProtocolCore) || named.startsWith(QLatin1String("custom-"))) {
+            out.skipped << QStringLiteral("%1: the id is the launcher's own").arg(label);
             continue;
         }
         RunnerSpec spec;
         if (const QString why = readRunner(entry, &spec); !why.isEmpty()) {
-            out.skipped << QStringLiteral("%1: %2").arg(label, why);
-            continue;
-        }
-        if (ids.contains(spec.id) || spec.id == QLatin1String(Runners::kProtocolCore)) {
-            out.skipped << QStringLiteral("%1: the id is taken").arg(label);
+            skip(why);
             continue;
         }
         ids.insert(spec.id);
+        out.order << spec.id;
         out.runners << spec;
+    }
+    // a catalog with nothing this launcher can use would take every runner away: it is not used
+    if (out.runners.isEmpty()) {
+        out.error = runners.isEmpty() ? QStringLiteral("it lists no runners")
+                                      : QStringLiteral("none of its %1 entries can be used (%2)").arg(runners.size()).arg(out.skipped.value(0));
+        out.runners.clear();
     }
     return out;
 }
 
 QByteArray RunnerCatalog::builtIn() { return runnerCatalogBuiltIn(); }
 
+QList<RunnerSpec> RunnerCatalog::withFallback(const QList<RunnerSpec>& previous) const
+{
+    QList<RunnerSpec> out;
+    for (const QString& id : order) {
+        const QList<RunnerSpec>& from = skippedIds.contains(id) ? previous : runners;
+        for (const RunnerSpec& r : from) {
+            if (r.id == id) {
+                out << r;
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+// next to the saved copy: the digest of the built-in list it was saved under
+static QString builtInStampPath() { return RunnerCatalog::cachePath() + QStringLiteral(".builtin"); }
+
+static QByteArray builtInStamp() { return QCryptographicHash::hash(RunnerCatalog::builtIn(), QCryptographicHash::Sha256).toHex(); }
+
+bool RunnerCatalog::save(const QByteArray& document)
+{
+    QDir().mkpath(QFileInfo(cachePath()).absolutePath());
+    QSaveFile cache(cachePath());
+    if (!cache.open(QIODevice::WriteOnly) || cache.write(document) != document.size() || !cache.commit())
+        return false;
+    QSaveFile stamp(builtInStampPath());
+    return stamp.open(QIODevice::WriteOnly) && stamp.write(builtInStamp()) > 0 && stamp.commit();
+}
+
 RunnerCatalog RunnerCatalog::atStart(Runners::CatalogState* state, QByteArray* document)
 {
     *state = {};
+    const QByteArray built = builtIn();
+    RunnerCatalog fallback = parse(built);
     QFile cache(cachePath());
-    if (cache.open(QIODevice::ReadOnly)) {
-        *document = cache.readAll();
-        RunnerCatalog saved = parse(*document);
-        if (saved.usable()) {
+    QFile stamp(builtInStampPath());
+    const bool sameLauncher = stamp.open(QIODevice::ReadOnly) && stamp.readAll().trimmed() == builtInStamp();
+    if (sameLauncher && cache.open(QIODevice::ReadOnly)) {
+        const QByteArray saved = cache.readAll();
+        const RunnerCatalog catalog = parse(saved);
+        if (catalog.usable()) {
+            *document = saved;
             state->source = Source::Cache;
             state->at = QFileInfo(cache).lastModified().toUTC();
-            state->skipped = saved.skipped;
-            return saved;
+            state->skipped = catalog.skipped;
+            RunnerCatalog merged = catalog;
+            merged.runners = catalog.withFallback(fallback.runners);
+            return merged;
         }
-        state->problem = QStringLiteral("The saved runner list could not be used (%1), so the one built into the launcher is.").arg(saved.error);
+        state->problem = QStringLiteral("The saved runner list could not be used (%1), so the one built into the launcher is.").arg(catalog.error);
     }
-    *document = builtIn();
-    RunnerCatalog built = parse(*document);
-    state->skipped = built.skipped;
-    return built;
+    *document = built;
+    state->skipped = fallback.skipped;
+    return fallback;
 }
 
 QString RunnerCatalog::cachePath() { return QDir(Paths::launcherDataDir()).filePath(QStringLiteral("runner-catalog.json")); }
@@ -674,7 +762,7 @@ QStringList useCatalog(const RunnerCatalog& catalog, RunnerCatalog::Source sourc
 {
     Store& st = store();
     QStringList changed;
-    QList<RunnerSpec> next = assemble(catalog.runners);
+    QList<RunnerSpec> next = assemble(catalog.withFallback(st.lists.back()));
     st.state.source = source;
     st.state.at = at;
     st.state.skipped = catalog.skipped;
@@ -694,7 +782,17 @@ QStringList useCatalog(const RunnerCatalog& catalog, RunnerCatalog::Source sourc
 RunnerCatalogFetch::RunnerCatalogFetch(QObject* parent)
     : QObject(parent)
     , m_net(new QNetworkAccessManager(this))
+    , m_deadline(new QTimer(this))
 {
+    // the whole fetch, not only a stall between bytes: a server that trickles one byte at a time ends too
+    m_deadline->setSingleShot(true);
+    m_deadline->setInterval(kTimeoutMs);
+    connect(m_deadline, &QTimer::timeout, this, [this] {
+        if (m_reply) {
+            m_abortReason = QStringLiteral("%1 did not send the runner list in time").arg(m_reply->url().host());
+            m_reply->abort();
+        }
+    });
 }
 
 bool RunnerCatalogFetch::fetch(const QUrl& url)
@@ -707,16 +805,37 @@ bool RunnerCatalogFetch::fetch(const QUrl& url)
     }
     QNetworkRequest request(url);
     request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("XSEmuLauncher/%1").arg(QStringLiteral(XSEMU_VERSION)));
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    // every hop is held to the same rule as the address itself
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::UserVerifiedRedirectPolicy);
     request.setTransferTimeout(kTimeoutMs);
     m_error.clear();
     m_rejected = false;
+    m_abortReason.clear();
     m_reply = m_net->get(request);
-    connect(m_reply, &QNetworkReply::downloadProgress, this, [this](qint64 received, qint64) {
-        if (received > kMaxBytes && m_reply)
-            m_reply->abort();
+    QNetworkReply* reply = m_reply;
+    connect(reply, &QNetworkReply::redirected, this, [this, reply](const QUrl& to) {
+        const QUrl target = reply->url().resolved(to);
+        if (const QString why = RunnerCatalog::urlProblem(target); !why.isEmpty()) {
+            m_abortReason = QStringLiteral("%1 sent the runner list on to %2, which is refused: %3").arg(reply->url().host(), target.toString(), why);
+            reply->abort();
+            return;
+        }
+        emit reply->redirectAllowed();
     });
-    connect(m_reply, &QNetworkReply::finished, this, &RunnerCatalogFetch::answer);
+    connect(reply, &QNetworkReply::metaDataChanged, this, [this, reply] {
+        if (reply->header(QNetworkRequest::ContentLengthHeader).toLongLong() > kMaxBytes) {
+            m_abortReason = QStringLiteral("%1 sent more than a runner list").arg(reply->url().host());
+            reply->abort();
+        }
+    });
+    connect(reply, &QNetworkReply::downloadProgress, this, [this, reply](qint64 received, qint64) {
+        if (received > kMaxBytes) {
+            m_abortReason = QStringLiteral("%1 sent more than a runner list").arg(reply->url().host());
+            reply->abort();
+        }
+    });
+    connect(reply, &QNetworkReply::finished, this, &RunnerCatalogFetch::answer);
+    m_deadline->start();
     emit started();
     return true;
 }
@@ -732,14 +851,20 @@ void RunnerCatalogFetch::answer()
 {
     QNetworkReply* reply = std::exchange(m_reply, nullptr);
     reply->deleteLater();
+    m_deadline->stop();
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const QByteArray body = reply->readAll();
     const QString host = reply->url().host();
+    if (!m_abortReason.isEmpty()) {
+        fail(m_abortReason);
+        return;
+    }
+    const QByteArray body = reply->isOpen() ? reply->read(kMaxBytes + 1) : QByteArray();
+    if (body.size() > kMaxBytes) {
+        fail(QStringLiteral("%1 sent more than a runner list").arg(host));
+        return;
+    }
     if (reply->error() != QNetworkReply::NoError || status < 200 || status >= 300) {
-        fail(status > 0 ? QStringLiteral("%1 answered %2").arg(host).arg(status)
-                        : body.size() > kMaxBytes || reply->error() == QNetworkReply::OperationCanceledError
-                            ? QStringLiteral("%1 sent more than a runner list").arg(host)
-                            : reply->errorString());
+        fail(status >= 300 ? QStringLiteral("%1 answered %2").arg(host).arg(status) : reply->errorString());
         return;
     }
     const RunnerCatalog catalog = RunnerCatalog::parse(body);
@@ -749,9 +874,7 @@ void RunnerCatalogFetch::answer()
     }
     // The cache is what the next start uses before it can fetch: write it before using the list, and
     // whole or not at all.
-    QDir().mkpath(QFileInfo(RunnerCatalog::cachePath()).absolutePath());
-    QSaveFile cache(RunnerCatalog::cachePath());
-    const bool saved = cache.open(QIODevice::WriteOnly) && cache.write(body) == body.size() && cache.commit();
+    const bool saved = RunnerCatalog::save(body);
     const QByteArray digest = digestOf(body);
     Store& st = store();
     QStringList changed;
