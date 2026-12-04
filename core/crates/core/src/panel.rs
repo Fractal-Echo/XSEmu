@@ -281,6 +281,7 @@ fn audio() -> Section {
         ));
     }
     rows.push(output());
+    rows.extend(spatial());
     section("Audio", format!("{}, {} decoding", count(voices_on, "XMA voice"), ms(busy)), rows)
 }
 
@@ -300,6 +301,28 @@ fn output() -> Row {
         ),
     };
     flagged("output", text, underruns + failures > 0)
+}
+
+/// Spatial sound, once the title opened a stream.
+fn spatial() -> Option<Row> {
+    use xsemu_audio::spatial::STATS as s;
+    if get(&s.opened) == 0 {
+        return None;
+    }
+    let dropped = get(&s.dropped);
+    Some(flagged(
+        "spatial",
+        format!(
+            "{}, {} static + {} dynamic objects (peak {}), {}, {} dropped",
+            count(u64::from(s.streams.load(Ordering::Relaxed)), "stream"),
+            s.statics.load(Ordering::Relaxed),
+            s.dynamic.load(Ordering::Relaxed),
+            s.peak_dynamic.load(Ordering::Relaxed),
+            if get(&s.passes) == 1 { "1 pass".to_owned() } else { format!("{} passes", get(&s.passes)) },
+            count(dropped, "frame"),
+        ),
+        dropped > 0,
+    ))
 }
 
 fn write_tracking() -> Section {

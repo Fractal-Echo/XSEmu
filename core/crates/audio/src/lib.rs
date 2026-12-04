@@ -17,6 +17,7 @@ pub mod endpoint;
 pub mod heap;
 pub mod output;
 pub mod shape;
+pub mod spatial;
 pub mod voices;
 pub mod xapu;
 pub mod xma;
@@ -85,7 +86,7 @@ pub fn exports() -> Vec<Export> {
 
 /// What audio has done, for the overlay and the log; nothing until the title touches it.
 pub fn status() -> Vec<String> {
-    let decoder: Vec<String> = xapu::status().into_iter().chain(chad::status()).chain(output::status()).collect();
+    let decoder: Vec<String> = xapu::status().into_iter().chain(chad::status()).chain(output::status()).chain(spatial::status()).collect();
     let Some(heap) = heap::existing() else {
         return decoder;
     };

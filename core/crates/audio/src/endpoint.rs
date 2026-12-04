@@ -3,8 +3,9 @@
 //! (`output`). One render device, the Core's, active and default for every role; no capture
 //! device. Its `IAudioClient` (up to `IAudioClient3`) takes a shared-mode stream in any PCM or
 //! float format, which the mixer converts; `IAudioRenderClient`, `IAudioClock`,
-//! `ISimpleAudioVolume` and `IAudioStreamVolume` are its services. Every other class goes to the
-//! PC's `CoCreateInstance`. An interface the endpoint doesn't have is refused with
+//! `ISimpleAudioVolume` and `IAudioStreamVolume` are its services. Its `ISpatialAudioClient` is
+//! the console's spatial sound ([`spatial`]). Every other class goes to the PC's
+//! `CoCreateInstance`. An interface the endpoint doesn't have is refused with
 //! `E_NOINTERFACE` and logged once.
 
 use std::collections::HashSet;
@@ -69,6 +70,7 @@ const IID_IAUDIO_RENDER_CLIENT: GUID = GUID::from_u128(0xf294acfc_3146_4483_a7bf
 const IID_IAUDIO_CLOCK: GUID = GUID::from_u128(0xcd63314f_3fba_4a1b_812c_ef96358728e7);
 const IID_ISIMPLE_AUDIO_VOLUME: GUID = GUID::from_u128(0x87ce5498_68d6_44e5_9215_6da47ef883d8);
 const IID_IAUDIO_STREAM_VOLUME: GUID = GUID::from_u128(0x93014887_242d_4068_8a15_cf5e93b90fe3);
+const IID_IAUDIO_CLOCK2: GUID = GUID::from_u128(0x6f49ff73_6727_49ac_a008_d98cf5e70048);
 /// `PKEY_Device_FriendlyName` and `PKEY_AudioEngine_DeviceFormat`: their GUIDs and ids.
 const FRIENDLY_NAME: (GUID, u32) = (GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), 14);
 const DEVICE_FORMAT: (GUID, u32) = (GUID::from_u128(0xf19f064d_082c_4e27_bc73_6882a1bb8e4c), 0);
@@ -342,13 +344,18 @@ static DEVICE: Table<7> = Table([
     get_state as *const (),
 ]);
 
-unsafe extern "system" fn activate(_: *mut c_void, iid: *const GUID, _context: u32, _params: *const c_void, out: Out) -> i32 {
+unsafe extern "system" fn activate(_: *mut c_void, iid: *const GUID, _context: u32, params: *const PropVariant, out: Out) -> i32 {
     if iid.is_null() || out.is_null() {
         return E_POINTER;
     }
     // SAFETY: the caller's interface ID and out pointer.
     unsafe {
         *out = std::ptr::null_mut();
+        if *iid == spatial::IID_ISPATIAL_AUDIO_CLIENT {
+            spatial::activated(params);
+            *out = spatial::new_client();
+            return S_OK;
+        }
         if [IID_IAUDIO_CLIENT, IID_IAUDIO_CLIENT2, IID_IAUDIO_CLIENT3].contains(&*iid) {
             *out = Com::create(&CLIENT, &[IID_IAUDIO_CLIENT, IID_IAUDIO_CLIENT2, IID_IAUDIO_CLIENT3], Client::default());
             return S_OK;
@@ -735,8 +742,13 @@ unsafe extern "system" fn get_service(this: *mut c_void, iid: *const GUID, out: 
         let service = |table: *const (), iids: &'static [GUID]| -> *mut c_void {
             let _scope = owner_scope(Owner::Audio);
             add_ref::<Client>(this);
-            Box::into_raw(Box::new(Com { table, refs: AtomicU32::new(1), iids, inner: Service { client: this, stream: stream.clone() } }))
-                .cast()
+            Box::into_raw(Box::new(Com {
+                table,
+                refs: AtomicU32::new(1),
+                iids,
+                inner: Service { owner: this, release_owner: release::<Client>, stream: stream.clone() },
+            }))
+            .cast()
         };
         *out = if iid == IID_IAUDIO_RENDER_CLIENT {
             service((&raw const RENDER_CLIENT.0).cast(), &[IID_IAUDIO_RENDER_CLIENT])
@@ -810,16 +822,18 @@ unsafe extern "system" fn current_shared_mode_engine_period(_: *mut c_void, form
     if p.is_null() { E_OUTOFMEMORY } else { S_OK }
 }
 
-/// A client's service: it keeps the client alive, and plays through its stream.
+/// A stream's service: it keeps the object that gave it (a client, or a spatial stream) alive, and
+/// plays through its stream.
 struct Service {
-    client: *mut c_void,
+    owner: *mut c_void,
+    release_owner: unsafe extern "system" fn(*mut c_void) -> u32,
     stream: Arc<Stream>,
 }
 
 impl Drop for Service {
     fn drop(&mut self) {
-        // SAFETY: the reference `get_service` took.
-        unsafe { release::<Client>(self.client) };
+        // SAFETY: the reference taken on the owner when the service was made.
+        unsafe { (self.release_owner)(self.owner) };
     }
 }
 
@@ -833,7 +847,7 @@ static RENDER_CLIENT: Table<5> = Table([
 
 unsafe extern "system" fn get_buffer(this: *mut c_void, frames: u32, out: *mut *mut u8) -> i32 {
     // SAFETY: a render client.
-    let client = unsafe { self::this::<Client>(self::this::<Service>(this).client) };
+    let client = unsafe { self::this::<Client>(self::this::<Service>(this).owner) };
     answer!(
         out,
         client.with(|p| {
@@ -854,7 +868,7 @@ unsafe extern "system" fn get_buffer(this: *mut c_void, frames: u32, out: *mut *
 
 unsafe extern "system" fn release_buffer(this: *mut c_void, frames: u32, flags: u32) -> i32 {
     // SAFETY: a render client.
-    let client = unsafe { self::this::<Client>(self::this::<Service>(this).client) };
+    let client = unsafe { self::this::<Client>(self::this::<Service>(this).owner) };
     let r = client.with(|p| {
         let asked = p.asked.unwrap_or(0);
         if frames > asked {
@@ -870,6 +884,10 @@ unsafe extern "system" fn release_buffer(this: *mut c_void, frames: u32, flags: 
     });
     r.err().unwrap_or(S_OK)
 }
+
+/// `IAudioClock2`: the device position is the stream's, as the device plays at its rate.
+static CLOCK2: Table<4> =
+    Table([query::<Service> as *const (), add_ref::<Service> as *const (), release::<Service> as *const (), clock_position as *const ()]);
 
 static CLOCK: Table<6> = Table([
     query::<Service> as *const (),
@@ -1007,6 +1025,8 @@ unsafe extern "system" fn all_volumes(this: *mut c_void, count: u32, levels: *mu
     S_OK
 }
 
+mod spatial;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1053,10 +1073,10 @@ mod tests {
         }
         let mut client = std::ptr::null_mut();
         type Activate = unsafe extern "system" fn(*mut c_void, *const GUID, u32, *const c_void, Out) -> i32;
-        let spatial = GUID::from_u128(0xbbf8e066_aaaa_49be_9a4d_fd2a858ea27f);
+        let session_manager = GUID::from_u128(0x77aa99a0_1bd6_484f_8bc7_2c654c9a9b6f);
         // SAFETY: the device's methods with valid arguments.
         unsafe {
-            assert_eq!(method::<Activate>(device, 3)(device, &spatial, 0x17, std::ptr::null(), &mut client), E_NOINTERFACE);
+            assert_eq!(method::<Activate>(device, 3)(device, &session_manager, 0x17, std::ptr::null(), &mut client), E_NOINTERFACE);
             assert_eq!(method::<Activate>(device, 3)(device, &IID_IAUDIO_CLIENT3, 0x17, std::ptr::null(), &mut client), S_OK);
         }
         let mut mix = std::ptr::null_mut();
