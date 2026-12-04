@@ -716,12 +716,15 @@ unsafe extern "system" fn allocation_info(
 /// logged under `gpu.log_failures`. A multisampled texture outside the console layouts the Core
 /// models takes the host's by policy, noted rather than failed: the GPU alone reads and writes its
 /// samples (the Core never fills one from title memory), and the host's size is what the Core
-/// places there. A single-sample depth target, whose console layout isn't modelled either, stays a failure.
+/// places there. A depth-stencil texture outside those layouts takes its planes' size
+/// ([`states::depth_stencil_size`]): the host's packs depth and stencil into one wider format, and
+/// titles that size their pools by the console's answer overrun them on the host's.
 fn allocation(p: This, d: &D3D12_RESOURCE_DESC) -> (u64, u64) {
     if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
         let desc = console_desc(d);
         match states::texture_surface(desc) {
             Ok(surface) => return (surface.size(), surface.alignment()),
+            Err(_) if let Some(sized) = states::depth_stencil_size(desc) => return sized,
             Err(super::com::E_NOTIMPL) if d.SampleDesc.Count > 1 => {
                 super::failures::noted("ID3D12Device::GetResourceAllocationInfo (a GPU-only multisampled texture, host-sized)", || {
                     format!("{desc:?}")
