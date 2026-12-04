@@ -30,7 +30,7 @@ impl Probe {
             .map(|(tid, name, ticks)| {
                 let before = self.threads.get(&tid).copied().unwrap_or(ticks);
                 seen.insert(tid, ticks);
-                RawThread { tid, os_name: Some(name), load: ticks.saturating_sub(before) as f32 / TICKS_PER_SECOND / seconds }
+                RawThread { tid, os_name: Some(name), start: 0, load: ticks.saturating_sub(before) as f32 / TICKS_PER_SECOND / seconds }
             })
             .collect();
         self.cores = cores_now;
@@ -104,4 +104,8 @@ fn read_system() -> SystemMemory {
         commit_total: kb_field(&m, "Committed_AS:"),
         commit_limit: kb_field(&m, "CommitLimit:"),
     }
+}
+
+pub(crate) fn module_at(_: u64) -> Option<String> {
+    None
 }
