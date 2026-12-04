@@ -1128,6 +1128,7 @@ unsafe fn deserialize_graphics(
     if let Some(what) = d.unbuilt() {
         return Err((E_NOTIMPL, format!("the serialized pipeline has {what}, which the Core doesn't build yet")));
     }
+    let mesh = d.mesh();
     // SAFETY (each block): the caller's contract.
     let s = unsafe {
         let pixel = if d.pixel == serialized::StageBlocks::default() {
@@ -1135,19 +1136,24 @@ unsafe fn deserialize_graphics(
         } else {
             Some((serialized_block(d.pixel.code, "pixel code")?, serialized_block(d.pixel.metadata, "pixel metadata")?))
         };
-        serialized::graphics(
-            serialized_block(d.registers, "registers")?,
-            serialized_block(d.pipeline, "pipeline words")?,
-            (serialized_block(d.vertex.code, "vertex code")?, serialized_block(d.vertex.metadata, "vertex metadata")?),
-            pixel,
-        )
+        let primitive = match mesh {
+            Some(m) => serialized::Primitive::Mesh(serialized_block(m.code, "mesh code")?, serialized_block(m.metadata, "mesh metadata")?),
+            None => serialized::Primitive::Vertex(
+                serialized_block(d.vertex.code, "vertex code")?,
+                serialized_block(d.vertex.metadata, "vertex metadata")?,
+            ),
+        };
+        serialized::graphics(serialized_block(d.registers, "registers")?, serialized_block(d.pipeline, "pipeline words")?, primitive, pixel)
     }
     .map_err(|why| (E_NOTIMPL, format!("the serialized pipeline: {why}")))?;
     // SAFETY: the caller's contract.
     let root_signature = unsafe { title_root(d.root_signature as *mut c_void) }?;
     let device = device_of(p)?;
     let code = |b: serialized::Block| graphics::Bytecode { at: b.at, bytes: b.bytes };
-    let state = graphics::Graphics { vs: code(d.vertex.code), ps: code(d.pixel.code), ..s.state };
+    let state = match mesh {
+        Some(m) => graphics::Graphics { mesh: code(m.code), ps: code(d.pixel.code), ..s.state },
+        None => graphics::Graphics { vs: code(d.vertex.code), ps: code(d.pixel.code), ..s.state },
+    };
     let g = graphics::check(state).map_err(refused)?;
     static ASSUMED: std::sync::Once = std::sync::Once::new();
     ASSUMED.call_once(|| {
@@ -1167,7 +1173,8 @@ unsafe fn deserialize_graphics(
             },
         )
     };
-    let mut stages = vec![recipe(Stage::Vertex, s.vertex, Some(s.params))];
+    let primitive = if mesh.is_some() { Stage::Mesh } else { Stage::Vertex };
+    let mut stages = vec![recipe(primitive, s.primitive, Some(s.params))];
     stages.extend(s.pixel.map(|native| recipe(Stage::Pixel, native, None)));
     let recipe = Recipe::Graphics(Arc::new(GraphicsRecipe { g: kept(g), stages: Stages::new(stages, true) }));
     // SAFETY: the caller's contract.
