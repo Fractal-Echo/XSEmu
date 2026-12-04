@@ -19,17 +19,32 @@ pub fn install(hooks: Hooks) {
     let _ = HOOKS.set(hooks);
 }
 
-/// `size` bytes from the title's allocator, or none with no title or when it refuses.
-pub fn alloc(size: usize, attributes: u64) -> Option<u64> {
-    let hooks = HOOKS.get()?;
-    Some((hooks.alloc)(size, attributes)).filter(|&at| at != 0)
+/// A block from the title's allocator, given back with the attributes it was taken with when
+/// dropped.
+pub struct Block {
+    base: u64,
+    attributes: u64,
 }
 
-/// Gives back what [`alloc`] gave, with the same attributes.
-pub fn free(address: u64, attributes: u64) {
-    if let Some(hooks) = HOOKS.get() {
-        (hooks.free)(address, attributes);
+impl Block {
+    pub fn base(&self) -> u64 {
+        self.base
     }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        if let Some(hooks) = HOOKS.get() {
+            (hooks.free)(self.base, self.attributes);
+        }
+    }
+}
+
+/// `size` bytes from the title's allocator, or none with no title or when it refuses.
+pub fn alloc(size: usize, attributes: u64) -> Option<Block> {
+    let hooks = HOOKS.get()?;
+    let base = (hooks.alloc)(size, attributes);
+    (base != 0).then_some(Block { base, attributes })
 }
 
 /// The D3D allocator id (`eXALLOCAllocatorId_D3D`).
@@ -51,6 +66,14 @@ pub enum Pages {
     K4 = 0,
     K64 = 1,
     M2 = 2,
+}
+
+impl Pages {
+    /// The pages the console's d3d12 takes resource and heap memory in: 2 MiB pages for 2 MiB and
+    /// more, else 64 KiB pages.
+    pub fn for_graphics(bytes: u64) -> Pages {
+        if bytes >= 2 << 20 { Pages::M2 } else { Pages::K64 }
+    }
 }
 
 /// An `XALLOC_ATTRIBUTES` value: object type (14 bits), page size (2), allocator id (8), alignment
@@ -80,5 +103,13 @@ mod tests {
         assert_eq!(a >> 33, 1, "below 4 GiB");
         assert_eq!(attributes(0, Pages::M2, ALLOCATOR_D3D, 0, MemoryType::HeapCacheable, false) & 0xc000, 0x8000, "2 MiB pages");
         assert_eq!(attributes(0, Pages::K4, 0, 0, MemoryType::GraphicsGpuUncached, false) & 0x1_e000_0000, 0x1_4000_0000);
+    }
+
+    #[test]
+    fn graphics_memory_takes_2_mib_pages_from_2_mib() {
+        assert_eq!(Pages::for_graphics(0x10000), Pages::K64);
+        assert_eq!(Pages::for_graphics(0x1f_ffff), Pages::K64);
+        assert_eq!(Pages::for_graphics(0x20_0000), Pages::M2);
+        assert_eq!(Pages::for_graphics(0x2008000), Pages::M2);
     }
 }

@@ -294,7 +294,7 @@ pub struct HeapMemory {
 /// a region of the Core's own when the title's allocator gives none (or none below 4 GiB for a
 /// shader-visible heap).
 enum Backing {
-    Title { base: u64, attributes: u64 },
+    Title(title_alloc::Block),
     Own(Region),
 }
 
@@ -309,11 +309,10 @@ impl Backing {
         } else {
             title_alloc::attributes(DESCRIPTOR_HEAP_OBJECT, Pages::K4, ALLOCATOR_D3D, 0, MemoryType::HeapCacheable, false)
         };
-        if let Some(base) = title_alloc::alloc(bytes, attributes) {
-            if !shader_visible || base + bytes as u64 <= 1 << 32 {
-                return Ok(Backing::Title { base, attributes });
-            }
-            title_alloc::free(base, attributes);
+        if let Some(block) = title_alloc::alloc(bytes, attributes)
+            && (!shader_visible || block.base() + bytes as u64 <= 1 << 32)
+        {
+            return Ok(Backing::Title(block));
         }
         let len = bytes.next_multiple_of(0x10000);
         let mut region = if shader_visible {
@@ -330,7 +329,7 @@ impl Backing {
 
     fn base(&self) -> u64 {
         match self {
-            Backing::Title { base, .. } => *base,
+            Backing::Title(block) => block.base(),
             Backing::Own(region) => region.base(),
         }
     }
@@ -338,11 +337,10 @@ impl Backing {
 
 impl Drop for HeapMemory {
     fn drop(&mut self) {
-        if let Backing::Title { base, attributes } = self.backing {
-            if self.seen.is_some() {
-                xsemu_memory::watch::disarm(base, self.bytes as u64);
-            }
-            title_alloc::free(base, attributes);
+        if let Backing::Title(block) = &self.backing
+            && self.seen.is_some()
+        {
+            xsemu_memory::watch::disarm(block.base(), self.bytes as u64);
         }
     }
 }
@@ -432,7 +430,7 @@ impl DescriptorHeap {
         // heap yet, so whatever is marked now isn't its. A title block is watched from here on.
         if mirrored {
             match &memory.backing {
-                Backing::Title { base, .. } => xsemu_memory::watch::arm(*base, memory.bytes as u64),
+                Backing::Title(block) => xsemu_memory::watch::arm(block.base(), memory.bytes as u64),
                 Backing::Own(_) => {
                     if let Err(e) = memory.take_written(&mut Vec::new()) {
                         eprintln!("xsemu-core: d3d12_xs: a new descriptor heap's written pages: {e}");
@@ -514,8 +512,8 @@ impl HeapMemory {
     /// Appends the pages written since the last time, as [`Region::take_written`].
     fn take_written(&self, pages: &mut Vec<u64>) -> std::io::Result<()> {
         match &self.backing {
-            Backing::Title { base, .. } => {
-                pages.extend(xsemu_memory::watch::take_written(*base, self.bytes as u64));
+            Backing::Title(block) => {
+                pages.extend(xsemu_memory::watch::take_written(block.base(), self.bytes as u64));
                 Ok(())
             }
             Backing::Own(region) => region.take_written(pages),
