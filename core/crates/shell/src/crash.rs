@@ -110,8 +110,7 @@ pub fn access(code: u32, params: &[usize]) -> Option<(Access, u64)> {
 }
 
 /// What a C++ exception threw, from its record's parameters as MSVC's runtime raises it (a magic number, the
-/// object, its throw information and the image base that information is relative to, or none for the pure form's
-/// whole pointers) and the memory `read` gives
+/// object, its throw information and the image base that information is relative to) and the memory `read` gives
 /// back: the types a handler could catch it as, most derived first, and what a `std::exception` says. `None` for
 /// another exception or a record it can't follow.
 pub fn thrown(params: &[usize], read: impl Fn(u64, usize) -> Option<Vec<u8>>) -> Option<String> {
@@ -122,18 +121,13 @@ pub fn thrown(params: &[usize], read: impl Fn(u64, usize) -> Option<Vec<u8>>) ->
     }
     let base = params.get(3).map_or(0, |&b| b as u64);
     let u32_at = |at: u64| read(at, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    let u64_at = |at: u64| read(at, 8).map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]));
-    // The throw information's pointers: image-relative 32-bit offsets from `base`, or with no base (the runtime's
-    // pure form) whole 64-bit pointers, each structure's fields aligned to them.
-    let relative = base != 0;
-    let pointer = |at: u64| if relative { u32_at(at).map(|r| base.wrapping_add(u64::from(r))) } else { u64_at(at) };
-    let (types_at, first, step, type_at) = if relative { (12, 4, 4, 4) } else { (24, 8, 8, 8) };
-    let types = pointer(info + types_at)?;
+    let rva = |at: u64| u32_at(at).map(|r| base.wrapping_add(u64::from(r)));
+    let types = rva(info + 12)?;
     let count = u32_at(types)?.min(16);
     let mut names = Vec::new();
     for i in 0..u64::from(count) {
-        let Some(descriptor) = pointer(types + first + step * i).and_then(|catchable| pointer(catchable + type_at)) else { continue };
-        if let Some(name) = c_string(&read, descriptor + 16, 256).filter(|n| n.starts_with(".?A")) {
+        let Some(descriptor) = rva(types + 4 + 4 * i).and_then(|catchable| rva(catchable + 4)) else { continue };
+        if let Some(name) = c_string(&read, descriptor + 16, 256) {
             names.push(demangled(&name));
         }
     }
@@ -584,19 +578,6 @@ mod tests {
         let params = [0x1993_0520, 0x2000_0000, (base + 0x100) as usize, base as usize];
         assert_eq!(thrown(&params, read).as_deref(), Some("std::runtime_error, std::exception: \"out of slots\""));
         assert_eq!(thrown(&[1, 0x2000_0000, (base + 0x100) as usize, base as usize], read), None);
-        let mut memory = std::collections::HashMap::<u64, u8>::new();
-        let mut put = |at: u64, bytes: &[u8]| {
-            for (i, b) in bytes.iter().enumerate() {
-                memory.insert(at + i as u64, *b);
-            }
-        };
-        put(0x5000_0018, &0x5000_0100u64.to_le_bytes());
-        put(0x5000_0100, &1u32.to_le_bytes());
-        put(0x5000_0108, &0x5000_0200u64.to_le_bytes());
-        put(0x5000_0208, &0x5000_0300u64.to_le_bytes());
-        put(0x5000_0310, b".?AVbad_alloc@std@@\0");
-        let read = |at: u64, len: usize| (0..len as u64).map(|i| memory.get(&(at + i)).copied()).collect::<Option<Vec<u8>>>();
-        assert_eq!(thrown(&[0x0199_4000, 0x2000_0000, 0x5000_0000, 0], read).as_deref(), Some("std::bad_alloc"), "the pure form");
         assert_eq!(demangled(".?AV?$basic_string@DU?$char_traits@D@std@@@std@@"), ".?AV?$basic_string@DU?$char_traits@D@std@@@std@@");
     }
 
