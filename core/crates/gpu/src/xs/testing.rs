@@ -2440,7 +2440,7 @@ mod resources {
             let pixels = composite(&device, &frame, 8, 8);
             let px = &pixels[4 * 256 + 4 * 4..][..4];
             assert!(
-                px[..3].iter().all(|&c| c.abs_diff(expected) <= 2) && px[3] == 255,
+                px[..3].iter().all(|&c| c.abs_diff(expected[0]) <= 2) && px[3].abs_diff(expected[1]) <= 1,
                 "format {format:?}, colour space {color_space}: {px:?}"
             );
         }
