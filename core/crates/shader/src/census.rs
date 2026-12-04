@@ -208,7 +208,13 @@ impl Census {
     /// `params` as [`crate::translate::translate_vertex`] takes them. A container's vertex program with inputs is
     /// translated with a stand-in for its pipeline's input layout from its container's input `signature` ([`stand_in`]).
     fn native(&mut self, n: &NativeProgram, params: Option<&[(u8, u8)]>, signature: Option<&Signature>) -> bool {
-        if !self.seen_programs.insert(crate::cache::key(n, params, &[])) {
+        let fetched = match (&n.io, params, signature) {
+            (StageIo::Vs { inputs, .. }, None, Some(signature)) if !inputs.is_empty() => {
+                crate::translate::attributes(signature, inputs, &stand_in(signature)).ok()
+            }
+            _ => None,
+        };
+        if !self.seen_programs.insert(crate::cache::key(n, params, fetched.as_deref().unwrap_or(&[]))) {
             self.program_duplicates += 1;
             return false;
         }
@@ -217,12 +223,6 @@ impl Census {
         self.native_programs += 1;
         self.decode(&n.code);
         let started = std::time::Instant::now();
-        let fetched = match (&n.io, signature) {
-            (StageIo::Vs { inputs, .. }, Some(signature)) if !inputs.is_empty() => {
-                crate::translate::attributes(signature, inputs, &stand_in(signature)).ok()
-            }
-            _ => None,
-        };
         let translated = match (params, &fetched) {
             (Some(params), _) => crate::translate::translate_vertex(n, params, &[]),
             (None, Some(attributes)) => crate::translate::translate_fetching(n, attributes),
@@ -708,6 +708,9 @@ mod tests {
         census.native(&n, None, Some(&Signature::default()));
         assert_eq!((census.translated, census.stand_in_layouts), (0, 0), "{census}");
         assert!(census.refused.keys().any(|r| r.contains("no input layout")), "{census}");
+        assert!(census.native(&n, None, Some(&signature)), "the same program with a layout is another translation");
+        assert!(!census.native(&n, None, Some(&signature)));
+        assert_eq!((census.translated, census.stand_in_layouts, census.program_duplicates), (1, 1, 1), "{census}");
     }
 
     #[test]
