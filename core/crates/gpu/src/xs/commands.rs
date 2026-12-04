@@ -327,16 +327,13 @@ unsafe extern "system" fn clear_rtv(p: *mut Com<GraphicsList>, handle: u64, colo
 }
 
 /// The host views of a UAV clear: the console slot at `gpu` in the list's heap, holding the descriptor the title
-/// wrote at `cpu`, mirrored again from those bytes. `None`, with the clear named once, when it names nothing the
+/// wrote at `cpu`, read from those bytes. `None`, with the clear named once, when it names nothing the
 /// host can write.
 fn clear_views(p: *mut Com<GraphicsList>, what: &'static str, gpu: u64, cpu: u64) -> Option<super::heaps::ClearViews> {
-    let views = super::fill::readable(cpu, 32)
-        .then(|| {
-            // SAFETY: a readable 32-byte console descriptor.
-            let words: [u32; 8] = unsafe { std::ptr::read_unaligned(cpu as *const [u32; 8]) };
-            rec(p).device().inner.bindless.clear_views(gpu, &words)
-        })
-        .flatten();
+    let views = rec(p).device().inner.bindless.clear_views(gpu, || {
+        // SAFETY: a readable 32-byte console descriptor.
+        super::fill::readable(cpu, 32).then(|| unsafe { std::ptr::read_unaligned(cpu as *const [u32; 8]) })
+    });
     if views.is_none() {
         failures::failed(E_NOTIMPL, what, || format!("view at {gpu:#x} (CPU {cpu:#x}) names nothing the host can write; skipped"));
     }
@@ -368,7 +365,7 @@ unsafe extern "system" fn clear_uav_uint(
         .is_none()
         .then(|| {
             failures::failed(E_NOTIMPL, "ClearUnorderedAccessViewUint", || {
-                format!("view at {gpu:#x}: no recording list, or its slot was given up meanwhile; skipped")
+                format!("view at {gpu:#x}: no recording list, or a sync rewrote its slot meanwhile; skipped")
             })
         });
 }
@@ -398,7 +395,7 @@ unsafe extern "system" fn clear_uav_float(
         .is_none()
         .then(|| {
             failures::failed(E_NOTIMPL, "ClearUnorderedAccessViewFloat", || {
-                format!("view at {gpu:#x}: no recording list, or its slot was given up meanwhile; skipped")
+                format!("view at {gpu:#x}: no recording list, or a sync rewrote its slot meanwhile; skipped")
             })
         });
 }

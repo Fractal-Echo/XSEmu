@@ -117,6 +117,8 @@ struct State {
     slot_ranges: Ranges,
     /// The host pair of each resource remap entry that has one; the rest name [`NULL_PAIR`].
     pairs: HashMap<u32, u32>,
+    /// How many times each resource remap entry's write twin was written, so a clear knows whether a sync rewrote it.
+    twin_writes: HashMap<u32, u64>,
     /// Slots that hold a view but found the pool full, by address: mirrored again at the next
     /// sync, and later in the same one once a pair is given back.
     starved: BTreeSet<u64>,
@@ -164,6 +166,8 @@ pub struct ClearViews {
     twin: D3D12_CPU_DESCRIPTOR_HANDLE,
     index: u32,
     pair: u32,
+    /// The entry's twin writes the view was made against.
+    writes: u64,
     pub resource: ID3D12Resource,
     desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
 }
@@ -304,6 +308,7 @@ impl Bindless {
                 remap_ranges: Ranges::new(REMAP_ENTRIES),
                 slot_ranges: Ranges::new(RESOURCE_REMAP_ENTRIES),
                 pairs: HashMap::new(),
+                twin_writes: HashMap::new(),
                 starved: BTreeSet::new(),
                 freed: false,
                 tables: Tables::default(),
@@ -642,17 +647,19 @@ impl Bindless {
         self.mirror_slot(index, address, words, true);
     }
 
-    /// The views a UAV clear of the console slot at `address`, holding `words`, takes: the slot's write twin is the
-    /// GPU view. A slot not mirrored yet is mirrored from `words`; one already mirrored is left as it is, since
-    /// submitted work may still read its descriptors, and takes a change of the title's at the next sync, as draws
-    /// do. `None` when the address is in no shader-visible heap or the slot names nothing the host can write.
-    pub fn clear_views(&self, address: u64, words: &[u32; 8]) -> Option<ClearViews> {
+    /// The views a UAV clear of the console slot at `address` takes, from the descriptor `read` gives: the slot's write
+    /// twin is the GPU view. A slot not mirrored yet is mirrored from those bytes. One already mirrored is left as it is
+    /// until [`Bindless::with_clear_view`], since submitted work may still read its descriptors. `None` when the address
+    /// is in no shader-visible heap, `read` gives nothing, or the slot names nothing the host can write.
+    pub fn clear_views(&self, address: u64, read: impl FnOnce() -> Option<[u32; 8]>) -> Option<ClearViews> {
         let index = self.resolve(address);
         if index == UNRESOLVED {
             return None;
         }
+        let before = self.lock().twin_writes.get(&index).copied().unwrap_or(0);
+        let words = read()?;
         let found = RefCell::new(None);
-        let twins = translate::slot(words, |a, buffer| {
+        let twins = translate::slot(&words, |a, buffer| {
             let (target, host, writable) = super::resource::target_at(a, buffer)?;
             *found.borrow_mut() = Some((host, writable));
             Some(target)
@@ -661,11 +668,11 @@ impl Bindless {
         let typed = mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f));
         let desc = mirror::uav(twins.write).filter(|_| writable && typed)?;
         let mirrored = self.lock().pairs.get(&index).copied();
-        let pair = match mirrored {
-            Some(pair) => pair,
+        let (pair, writes) = match mirrored {
+            Some(pair) => (pair, before),
             None => {
-                self.mirror_slot(index, address, words, true)?;
-                *self.lock().pairs.get(&index)?
+                self.mirror_slot(index, address, &words, true)?;
+                (*self.lock().pairs.get(&index)?, before + 1)
             }
         };
         Some(ClearViews {
@@ -673,6 +680,7 @@ impl Bindless {
             twin: self.cpu_handle(pair + self.uav_offset),
             index,
             pair,
+            writes,
             resource,
             desc,
         })
@@ -683,7 +691,9 @@ impl Bindless {
     /// a clear to be identical, which a copy makes them byte for byte. The twin then names what the title's bytes name
     /// now: the same view when the slot is current, else the view the next sync, before the list runs, would give it
     /// anyway. The copy and `clear` run under the lock the mirror writes twins under, so no sync rewrites the twin
-    /// between them; `None`, with nothing run, when the slot lost its pair since [`Bindless::clear_views`].
+    /// between them. `None`, with nothing run, when the twin was written since the title's bytes were read for
+    /// [`Bindless::clear_views`] (other than by its own first mirror) or the slot lost its pair: the view may be older
+    /// than what a sync put there.
     pub fn with_clear_view<R>(&self, views: &ClearViews, clear: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> R) -> Option<R> {
         let heap = self.clear.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain query.
@@ -691,7 +701,7 @@ impl Bindless {
         // SAFETY: the slot's view, in our CPU-only descriptor, held under its lock.
         unsafe { self.device.CreateUnorderedAccessView(&views.resource, None, Some(&views.desc), cpu) };
         let state = self.lock();
-        if state.pairs.get(&views.index) != Some(&views.pair) {
+        if state.pairs.get(&views.index) != Some(&views.pair) || state.twin_writes.get(&views.index).copied().unwrap_or(0) != views.writes {
             return None;
         }
         // SAFETY: from our CPU-only descriptor into the slot's own twin, which the mirror writes only under this lock.
@@ -784,6 +794,7 @@ impl Bindless {
             // SAFETY: a null view; the handle is in our heap.
             _ => unsafe { self.device.CreateUnorderedAccessView(None, None, Some(&mirror::null_uav()), twin) },
         }
+        *s.twin_writes.entry(index).or_default() += 1;
         // SAFETY: inside the resource remap; written under the state lock, after the views it names are made.
         unsafe { self.resource_remap.write(index as usize, pair) };
         found.map(|(h, _)| h)
