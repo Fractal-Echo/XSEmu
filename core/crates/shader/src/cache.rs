@@ -27,7 +27,7 @@ use crate::translate::{Attribute, PlaceSampler, Refusal, Refusals, Translated, t
 /// The translator's build, which every key holds.
 pub const BUILD: &str = env!("XSEMU_SHADER_BUILD");
 
-const MAGIC: &[u8; 4] = b"XSL2";
+const MAGIC: &[u8; 4] = b"XSL3";
 const REFUSED_MAGIC: &[u8; 4] = b"XSR1";
 
 /// The longest refusal reason read back.
@@ -325,6 +325,7 @@ fn encode(kept: &Kept) -> Vec<u8> {
         u32s(&mut out, c.slot);
         out.extend_from_slice(&[c.dword, u8::from(c.high.is_some())]);
         u32s(&mut out, c.high.unwrap_or(0));
+        u32s(&mut out, c.entry);
     }
     u32s(&mut out, t.samplers.len() as u32);
     for (w, &at) in t.samplers.iter().zip(placed) {
@@ -393,13 +394,14 @@ fn decode(b: &[u8]) -> Option<Kept> {
     let flags = r.take(3)?;
     let slots = r.count(4)?;
     let heap_slots = (0..slots).map(|_| r.u32()).collect::<Option<Vec<_>>>()?;
-    let tables = r.count(10)?;
+    let tables = r.count(14)?;
     let constant_tables = (0..tables)
         .map(|_| {
             let slot = r.u32()?;
             let [dword, wide] = r.take(2)? else { return None };
             let high = r.u32()?;
-            Some(ConstantTable { slot, dword: *dword, high: (*wide != 0).then_some(high) })
+            let entry = r.u32()?;
+            Some(ConstantTable { slot, dword: *dword, high: (*wide != 0).then_some(high), entry })
         })
         .collect::<Option<Vec<_>>>()?;
     let count = r.count(20)?;
@@ -438,7 +440,10 @@ mod tests {
             container: b"DXBC and the rest".to_vec(),
             user_sgprs: 3,
             heap_slots: vec![0, 2],
-            constant_tables: vec![ConstantTable { slot: 1, dword: 2, high: Some(7) }, ConstantTable { slot: 3, dword: 0, high: None }],
+            constant_tables: vec![
+                ConstantTable { slot: 1, dword: 2, high: Some(7), entry: 66 },
+                ConstantTable { slot: 3, dword: 0, high: None, entry: 3 },
+            ],
             code_address: true,
             uav_loads: false,
             samplers: vec![[1, 2, 3, 4], [5, 6, 7, 8]],

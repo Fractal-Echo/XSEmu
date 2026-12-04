@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
-use xsemu_shader::binding::{Bindings, MAX_TABLES, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE, UavFormats};
+use xsemu_shader::binding::{Bindings, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE, TABLES, UavFormats};
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::ranges::{Span, span};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
@@ -413,7 +413,7 @@ impl Bindless {
             sampler_remap: REMAP,
             uav_offset: self.uav_offset,
             resource_remap: RESOURCE_REMAP,
-            tables: [UNRESOLVED; MAX_TABLES],
+            tables: [UNRESOLVED; TABLES],
             start_instance: 0,
             clock: xsemu_shader::binding::clock(),
             first_vertex: 0,

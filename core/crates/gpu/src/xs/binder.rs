@@ -5,7 +5,7 @@
 //! (or in the sampler remap). Plain Rust: the lists record into [`Roots`], and the gpu crate's
 //! Windows side uploads what [`user_data`] and [`bindings`] give.
 
-use xsemu_shader::binding::{Bindings, ConstantTable, MAX_TABLES, MAX_USER_SGPRS, UNRESOLVED};
+use xsemu_shader::binding::{Bindings, ConstantTable, MAX_TABLES, MAX_USER_SGPRS, TABLES, UNRESOLVED};
 use xsemu_shader::container::native::{HwStage, RootParam, RootType};
 
 use super::rootsig::TableSpan;
@@ -140,8 +140,8 @@ pub fn user_data(layout: &[RootParam], stage: HwStage, args: &RootArgs, roots: &
 /// and `resolve_sampler` a sampler table's sampler remap index, each [`UNRESOLVED`] for an address
 /// its kind of heap doesn't hold. The two kinds of heaps never share an address, so a table is
 /// whichever resolves. A heap root parameter of `layout` resolves as a table at the start of the
-/// heap `SetDescriptorHeaps` set for its kind, and root constants the program reads a table's
-/// address from (`constant_tables`) as a table at that address.
+/// heap `SetDescriptorHeaps` set for its kind, and each constant the program reads a table's
+/// address from (`constant_tables`) as a table at that address, in its own entry.
 pub fn bindings(
     args: &RootArgs,
     roots: &Roots,
@@ -151,7 +151,7 @@ pub fn bindings(
     resolve: impl Fn(u64) -> u32,
     resolve_sampler: impl Fn(u64) -> u32,
 ) -> Bindings {
-    let mut b = Bindings { tables: [UNRESOLVED; MAX_TABLES], ..*base };
+    let mut b = Bindings { tables: [UNRESOLVED; TABLES], ..*base };
     let table = |h: u64| match resolve(h) {
         UNRESOLVED => resolve_sampler(h),
         i => i,
@@ -162,7 +162,7 @@ pub fn bindings(
         }
     }
     for c in constant_tables {
-        if let (Some(t), Arg::Constants(values)) = (b.tables.get_mut(c.slot as usize), args.get(c.slot as usize)) {
+        if let (Some(t), Arg::Constants(values)) = (b.tables.get_mut(c.entry as usize), args.get(c.slot as usize)) {
             *t = c.address(values).map_or(UNRESOLVED, table);
         }
     }
@@ -273,7 +273,7 @@ mod tests {
             sampler_remap: 3,
             uav_offset: 500,
             resource_remap: 4,
-            tables: [0; MAX_TABLES],
+            tables: [0; TABLES],
             start_instance: 0,
             clock: 0,
             first_vertex: 0,
@@ -296,7 +296,7 @@ mod tests {
             sampler_remap: 3,
             uav_offset: 500,
             resource_remap: 4,
-            tables: [0; MAX_TABLES],
+            tables: [0; TABLES],
             start_instance: 0,
             clock: 0,
             first_vertex: 0,
@@ -317,9 +317,10 @@ mod tests {
         assert_eq!(unresolved_image_slot(&none, &[70]), Some(70), "past the tables");
     }
 
-    /// Root constants a program reads a table's address from resolve as a table at that address: the low half from its
-    /// constant, the high half the program's constant or the next constant; constants never set, or too few to hold the
-    /// address, are unresolved.
+    /// Root constants a program reads a table's address from resolve as a table at that address, in the entry of the
+    /// constant it's read from: the low half from that constant, the high half the program's constant or the next
+    /// constant; constants never set, or too few to hold the address, are unresolved. The root slots' own entries are
+    /// left alone.
     #[test]
     fn table_addresses_in_root_constants_resolve_as_tables() {
         let base = Bindings {
@@ -328,7 +329,7 @@ mod tests {
             sampler_remap: 3,
             uav_offset: 500,
             resource_remap: 4,
-            tables: [0; MAX_TABLES],
+            tables: [0; TABLES],
             start_instance: 0,
             clock: 0,
             first_vertex: 0,
@@ -343,16 +344,18 @@ mod tests {
         let resolve = |a| if (0x1000..0x2000).contains(&a) { 40 + (a as u32 - 0x1000) / 64 } else { UNRESOLVED };
         let resolve_sampler = |a| if (0x9000..0xa000).contains(&a) { 7 + (a as u32 - 0x9000) / 16 } else { UNRESOLVED };
         let tables = [
-            ConstantTable { slot: 0, dword: 1, high: Some(0) },
-            ConstantTable { slot: 1, dword: 0, high: None },
-            ConstantTable { slot: 2, dword: 0, high: Some(0) },
-            ConstantTable { slot: 3, dword: 63, high: None },
-            ConstantTable { slot: 4, dword: 0, high: Some(1) },
+            ConstantTable { slot: 0, dword: 1, high: Some(0), entry: MAX_TABLES as u32 + 1 },
+            ConstantTable { slot: 1, dword: 0, high: None, entry: 1 },
+            ConstantTable { slot: 2, dword: 2, high: Some(0), entry: MAX_TABLES as u32 + 2 },
+            ConstantTable { slot: 3, dword: 63, high: None, entry: TABLES as u32 - 1 },
+            ConstantTable { slot: 4, dword: 3, high: Some(1), entry: MAX_TABLES as u32 + 3 },
         ];
-        args.set_constants(4, 0, &[0x1000]);
+        args.set_constants(4, 3, &[0x1000]);
         let b = bindings(&args, &Roots::default(), &[], &tables, &base, resolve, resolve_sampler);
-        assert_eq!(b.tables[..5], [7 + 4, 42, UNRESOLVED, UNRESOLVED, UNRESOLVED]);
-        assert_eq!(b.tables[5], UNRESOLVED, "a slot no program names");
+        assert_eq!(b.tables[1], 42, "a table read through one constant of its parameter, at the root slot's own entry");
+        assert_eq!(b.tables[MAX_TABLES..MAX_TABLES + 4], [UNRESOLVED, 7 + 4, UNRESOLVED, UNRESOLVED]);
+        assert_eq!(b.tables[TABLES - 1], UNRESOLVED, "constants too few to hold the address");
+        assert!(b.tables[..MAX_TABLES].iter().enumerate().all(|(k, &t)| k == 1 || t == UNRESOLVED), "the other root slots' own entries");
     }
 
     /// An image or sampler slot no heap resolved, holding a table the root signature spans, becomes the table its
@@ -373,7 +376,7 @@ mod tests {
             sampler_remap: 3,
             uav_offset: 500,
             resource_remap: 4,
-            tables: [UNRESOLVED; MAX_TABLES],
+            tables: [UNRESOLVED; TABLES],
             start_instance: 0,
             clock: 0,
             first_vertex: 0,
