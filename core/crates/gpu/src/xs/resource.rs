@@ -5,9 +5,10 @@
 //!   the CPU. A committed CPU-visible buffer is a host buffer on the matching host heap, mapped for
 //!   its lifetime, its address the mapping, charged to `title.graphics`. A buffer placed on the
 //!   title's own memory reaches those pages through the host's view of them as a heap ([`Chunk`]):
-//!   the whole pagefile section xmem maps that memory from (`xsemu_memory::sections`), through a
-//!   view of it the Core maps for itself, so a buffer may span any number of the title's pieces of
-//!   it, or else the one `VirtualAlloc` allocation holding it; both are opened by address
+//!   a window of the pagefile section xmem maps that memory from (`xsemu_memory::sections`), the
+//!   bytes the buffer needs rounded out to [`WINDOW`]s, through a view of it the Core maps for
+//!   itself, so a buffer may span any number of the title's pieces of it, or else the one
+//!   `VirtualAlloc` allocation holding it; both are opened by address
 //!   (`OpenExistingHeapFromAddress`). A host without that call (Wine's vkd3d) cannot place one.
 //! - GPU-only resources (default heaps: render targets, depth, textures, GPU buffers) exist only in
 //!   VRAM, charged to `gpu.targets`, `gpu.textures` or `gpu.buffers`. A committed one gets an
@@ -44,24 +45,28 @@ use super::views::Viewed;
 use crate::formats::descriptors::SW_LINEAR;
 use crate::formats::dxgi;
 
-/// Title pages the host sees as a heap: a whole pagefile section, or one whole `VirtualAlloc`
+/// Title pages the host sees as a heap: a window of a pagefile section, or one whole `VirtualAlloc`
 /// allocation, each opened by address (`OpenExistingHeapFromAddress`). Opening pins the pages, so a
-/// chunk lives only while a resource on it does. A section is opened through a view of its own: the
-/// host keeps a section opened as a file mapping (`OpenExistingHeapFromFileMapping`) charged to the
-/// system's commit until it restarts, whatever the process releases, while pages opened by address
-/// go back when the heap does.
+/// chunk lives only while a resource on it does, and a section is opened a window at a time, only
+/// where resources are placed. A window is opened through a view of its own: the host keeps a
+/// section opened as a file mapping (`OpenExistingHeapFromFileMapping`) charged to the system's
+/// commit until it restarts, whatever the process releases, while pages opened by address go back
+/// when the heap does.
 pub struct Chunk {
     pub heap: ID3D12Heap,
     pub size: u64,
+    /// Where the heap starts in its source: a window's section offset, 0 for an allocation.
+    base: u64,
+    /// xmem's id for a window's section.
+    section: Option<u64>,
     /// A buffer over the whole heap, for translated shaders that reach it by address.
     _raw: Option<ID3D12Resource>,
     bound: Mutex<Option<Bound>>,
-    /// A section's raw views, and how many placed resources hold each of its title pages. An
-    /// allocation's whole heap is in the directory at its base (`bound`); a section's views can map
-    /// its bytes anywhere and in any order, so its pages go in the directory as the resources
-    /// placed on them ask ([`Held`]).
+    /// A window's raw views. An allocation's whole heap is in the directory at its base (`bound`);
+    /// a section's views can map its bytes anywhere and in any order, so its pages go in the
+    /// directory as the resources placed on them ask ([`Held`]).
     views: Option<Views>,
-    held: Mutex<HashMap<u64, u32>>,
+    pages: Arc<HeldPages>,
     bindless: Arc<Bindless>,
     /// [`xsemu_memory::releases`] when an allocation's chunk was last found to hold its addresses.
     confirmed: AtomicU64,
@@ -70,7 +75,7 @@ pub struct Chunk {
     _view: Option<SectionView>,
 }
 
-/// A view of a whole section, mapped for the Core alone.
+/// A view of a window of a section, mapped for the Core alone.
 struct SectionView(MEMORY_MAPPED_VIEW_ADDRESS);
 
 // SAFETY: a view of shared memory; its address means the same on every thread.
@@ -79,8 +84,9 @@ unsafe impl Send for SectionView {}
 unsafe impl Sync for SectionView {}
 
 impl SectionView {
-    /// A view of the whole section `handle`, above 4 GiB, which titles keep for their 32-bit requests.
-    fn map(handle: isize) -> windows::core::Result<SectionView> {
+    /// A view of `len` bytes of the section `handle` from `offset` (on 64 KiB), above 4 GiB, which
+    /// titles keep for their 32-bit requests.
+    fn map(handle: isize, offset: u64, len: u64) -> windows::core::Result<SectionView> {
         let mut requirements = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: (1u64 << 32) as *mut c_void, ..Default::default() };
         let mut parameter = MEM_EXTENDED_PARAMETER::default();
         parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements.0 as u64;
@@ -92,8 +98,8 @@ impl SectionView {
                 windows::Win32::Foundation::HANDLE(handle as *mut c_void),
                 None,
                 None,
-                0,
-                0,
+                offset,
+                len as usize,
                 VIRTUAL_ALLOCATION_TYPE(0),
                 PAGE_READWRITE.0,
                 Some(&mut [parameter]),
@@ -132,29 +138,40 @@ impl Drop for Chunk {
 
 impl Chunk {
     /// Puts the title pages of `[address, address + len)` in the directory, pointing at the
-    /// section's bytes from `offset` (the section offset of `address`) on, for as long as the
-    /// returned [`Held`] lives. Pages already held keep their entries: the same title page is the
-    /// same section bytes for every resource on it. `None` for an allocation (its whole heap is in
-    /// the directory already) or a section with no views; an error when the directory is full.
-    pub(super) fn hold(self: &Arc<Self>, address: u64, len: u64, offset: u64) -> windows::core::Result<Option<Held>> {
-        let Some(views) = &self.views else { return Ok(None) };
+    /// window's bytes from heap offset `into` (where `address` is) on, for as long as the returned
+    /// [`Held`] lives. A page already held as the same section bytes keeps its entry, whichever
+    /// window put it there: the same title page is the same section bytes for every resource on it.
+    /// `None` for an allocation (its whole heap is in the directory already) or a window with no
+    /// views; an error when the directory is full.
+    pub(super) fn hold(self: &Arc<Self>, address: u64, len: u64, into: u64) -> windows::core::Result<Option<Held>> {
+        let (Some(views), Some(section)) = (&self.views, self.section) else { return Ok(None) };
         let start = address & !(PAGE64K - 1);
-        let first = offset - (address - start);
+        let first = into - (address - start);
         let pages = (address + len - start).div_ceil(PAGE64K);
         let _scope = owner_scope(Owner::GpuObjects);
-        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.pages.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut fresh = Vec::new();
+        let mut replaced = Vec::new();
         for p in 0..pages {
-            let count = held.entry(start + p * PAGE64K).or_insert(0);
-            *count += 1;
-            if *count == 1 {
-                fresh.push(p);
+            let bytes = (section, self.base + first + p * PAGE64K);
+            match held.get_mut(&(start + p * PAGE64K)) {
+                Some(h) if h.bytes == bytes => h.count += 1,
+                entry => {
+                    let page = HeldPage { count: 1, bytes, _chunk: self.clone() };
+                    match entry {
+                        Some(h) => replaced.push(std::mem::replace(h, page)),
+                        None => _ = held.insert(start + p * PAGE64K, page),
+                    }
+                    fresh.push(p);
+                }
             }
         }
-        let held_pages = Held { chunk: self.clone(), start, pages };
+        let held_pages =
+            Held { pages: self.pages.clone(), bindless: self.bindless.clone(), section, first: self.base + first, start, count: pages };
         for p in fresh {
             if !self.bindless.map_pages(views, start + p * PAGE64K, PAGE64K, first + p * PAGE64K) {
                 drop(held);
+                drop(replaced);
                 drop(held_pages);
                 return Err(windows::core::Error::new(
                     windows::core::HRESULT(super::com::E_OUTOFMEMORY),
@@ -162,31 +179,55 @@ impl Chunk {
                 ));
             }
         }
+        drop(held);
+        drop(replaced);
         Ok(Some(held_pages))
     }
 }
 
-/// Title pages of a section a placed resource keeps in the directory.
+/// Which section bytes each title page in the directory points at, how many placed resources hold
+/// it there, and the window whose views it points through, kept open while it does.
+#[derive(Default)]
+pub struct HeldPages(Mutex<HashMap<u64, HeldPage>>);
+
+struct HeldPage {
+    count: u32,
+    /// The section's id and offset.
+    bytes: (u64, u64),
+    _chunk: Arc<Chunk>,
+}
+
+/// Title pages of a section a placed resource keeps in the directory: `count` pages from `start`,
+/// the section's bytes from offset `first` on. A page the directory points elsewhere since (the
+/// title mapped other bytes there, and a resource on those holds it) is no longer this one's.
 pub struct Held {
-    chunk: Arc<Chunk>,
+    pages: Arc<HeldPages>,
+    bindless: Arc<Bindless>,
+    section: u64,
+    first: u64,
     start: u64,
-    pages: u64,
+    count: u64,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
         let _scope = owner_scope(Owner::GpuObjects);
-        let mut held = self.chunk.held.lock().unwrap_or_else(|e| e.into_inner());
-        for p in 0..self.pages {
+        let mut held = self.pages.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut closed = Vec::new();
+        for p in 0..self.count {
             let page = self.start + p * PAGE64K;
-            if let Some(count) = held.get_mut(&page) {
-                *count -= 1;
-                if *count == 0 {
-                    held.remove(&page);
-                    self.chunk.bindless.unmap_pages(page, PAGE64K);
+            if let Some(h) = held.get_mut(&page)
+                && h.bytes == (self.section, self.first + p * PAGE64K)
+            {
+                h.count -= 1;
+                if h.count == 0 {
+                    closed.extend(held.remove(&page));
+                    self.bindless.unmap_pages(page, PAGE64K);
                 }
             }
         }
+        drop(held);
+        drop(closed);
     }
 }
 
@@ -198,15 +239,23 @@ unsafe impl Sync for Chunk {}
 /// What a chunk is opened from.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Source {
-    /// xmem's id for a pagefile section.
-    Section(u64),
+    /// A window of a pagefile section: xmem's id for it, and the window's first byte in it.
+    Section(u64, u64),
     /// The base of a `VirtualAlloc` allocation.
     Allocation(u64),
 }
 
-/// Open chunks, shared by the resources placed in them, in order: sections by id, then allocations by base.
+/// The grid a section's windows are opened on: a window runs from the grid line at or before the
+/// first byte a resource needs to the one at or after its last, or the section's end.
+pub const WINDOW: u64 = 16 << 20;
+
+/// Open chunks, shared by the resources placed in them, in order: sections' windows by id and
+/// start, then allocations by base; and the section pages they keep in the directory.
 #[derive(Default)]
-pub struct Chunks(Mutex<BTreeMap<Source, Weak<Chunk>>>);
+pub struct Chunks {
+    open: Mutex<BTreeMap<Source, Weak<Chunk>>>,
+    pages: Arc<HeldPages>,
+}
 
 impl Chunk {
     /// The buffer over the whole heap, where the host could make one.
@@ -217,8 +266,8 @@ impl Chunk {
 
 impl Chunks {
     /// The chunk holding all of `[address, address + len)` as one run of its heap, and the heap
-    /// offset of `address`: the section the range is mapped from, in order, when it is; else the
-    /// allocation holding `address`.
+    /// offset of `address`: an open window of the section the range is mapped from, in order, that
+    /// covers it, else a new one; else the allocation holding `address`.
     pub fn open(
         &self,
         device: &ID3D12Device,
@@ -229,7 +278,13 @@ impl Chunks {
         let _scope = owner_scope(Owner::GpuObjects);
         let releases = xsemu_memory::releases();
         let (source, handle, into) = match xsemu_memory::sections::backing(address, len) {
-            Some((s, offset)) => (Source::Section(s.id), s.handle, offset),
+            Some((s, offset)) if offset + len > s.size => {
+                return Err(windows::core::Error::new(
+                    windows::core::HRESULT(E_INVALIDARG),
+                    format!("{len:#x} bytes at {address:#x} run past the end of its section, {:#x} bytes", s.size).as_str(),
+                ));
+            }
+            Some((s, offset)) => return self.window(device, bindless, s, offset, len, releases),
             None if let Some(base) = self.allocation_holding(address) => (Source::Allocation(base), 0, address - base),
             None => {
                 let mut info = MEMORY_BASIC_INFORMATION::default();
@@ -242,11 +297,11 @@ impl Chunks {
                 (Source::Allocation(base), 0, address - base)
             }
         };
-        let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         let chunk = match open.get(&source).and_then(Weak::upgrade) {
             Some(c) => c,
             None => {
-                let c = Arc::new(Self::open_new(device, bindless, source, handle)?);
+                let c = Arc::new(self.open_new(device, bindless, source, handle, 0)?);
                 open.retain(|_, w| w.strong_count() > 0);
                 open.insert(source, Arc::downgrade(&c));
                 c
@@ -254,15 +309,51 @@ impl Chunks {
         };
         chunk.confirmed.fetch_max(releases, Ordering::Relaxed);
         if into + len > chunk.size {
-            let what = match source {
-                Source::Section(_) => "its section",
-                Source::Allocation(_) => "the one allocation of title memory the host can open there (no section maps it)",
-            };
             return Err(windows::core::Error::new(
                 windows::core::HRESULT(E_INVALIDARG),
-                format!("{len:#x} bytes at {address:#x} run past the end of {what}, {:#x} bytes", chunk.size).as_str(),
+                format!(
+                    "{len:#x} bytes at {address:#x} run past the end of the one allocation of title memory the host can open there (no section maps it), {:#x} bytes",
+                    chunk.size
+                )
+                .as_str(),
             ));
         }
+        Ok((chunk, into))
+    }
+
+    /// An open window of `section` holding its bytes `[offset, offset + len)`, else a new one on the
+    /// [`WINDOW`] grid, and the heap offset of `offset`.
+    fn window(
+        &self,
+        device: &ID3D12Device,
+        bindless: &Arc<Bindless>,
+        section: xsemu_memory::sections::Section,
+        offset: u64,
+        len: u64,
+        releases: u64,
+    ) -> windows::core::Result<(Arc<Chunk>, u64)> {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let covering = open
+            .range(Source::Section(section.id, 0)..=Source::Section(section.id, offset))
+            .filter_map(|(source, w)| match source {
+                Source::Section(_, start) => w.upgrade().filter(|c| offset + len.max(1) <= start + c.size),
+                Source::Allocation(_) => None,
+            })
+            .next();
+        let chunk = match covering {
+            Some(c) => c,
+            None => {
+                let start = offset / WINDOW * WINDOW;
+                let end = (offset + len.max(1)).next_multiple_of(WINDOW).min(section.size);
+                let source = Source::Section(section.id, start);
+                let c = Arc::new(self.open_new(device, bindless, source, section.handle, end - start)?);
+                open.retain(|_, w| w.strong_count() > 0);
+                open.insert(source, Arc::downgrade(&c));
+                c
+            }
+        };
+        chunk.confirmed.fetch_max(releases, Ordering::Relaxed);
+        let into = offset - chunk.base;
         Ok((chunk, into))
     }
 
@@ -271,28 +362,36 @@ impl Chunks {
     /// table of the whole region it's in to size it, milliseconds in the title's large allocations.
     pub(super) fn allocation_holding(&self, address: u64) -> Option<u64> {
         let releases = xsemu_memory::releases();
-        let open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         let (&source, chunk) = open.range(Source::Allocation(0)..=Source::Allocation(address)).next_back()?;
         let Source::Allocation(base) = source else { return None };
         let current = |c: &Arc<Chunk>| address < base + c.size && c.confirmed.load(Ordering::Relaxed) == releases;
         chunk.upgrade().filter(current).map(|_| base)
     }
 
-    fn open_new(device: &ID3D12Device, bindless: &Arc<Bindless>, source: Source, handle: isize) -> windows::core::Result<Chunk> {
+    /// A chunk opened from `source`: for a window, `len` bytes of the section `handle`.
+    fn open_new(
+        &self,
+        device: &ID3D12Device,
+        bindless: &Arc<Bindless>,
+        source: Source,
+        handle: isize,
+        len: u64,
+    ) -> windows::core::Result<Chunk> {
         let d3: ID3D12Device3 = device.cast()?;
-        let (view, at) = match source {
-            Source::Section(_) => {
-                let view = SectionView::map(handle)?;
+        let (view, at, window) = match source {
+            Source::Section(id, start) => {
+                let view = SectionView::map(handle, start, len)?;
                 let at = view.0.Value.cast_const();
-                (Some(view), at)
+                (Some(view), at, Some((id, start)))
             }
-            Source::Allocation(base) => (None, base as *const c_void),
+            Source::Allocation(base) => (None, base as *const c_void, None),
         };
         // SAFETY: the start of a committed allocation in this process: the section's view, or the title's allocation.
         let heap: ID3D12Heap = unsafe { d3.OpenExistingHeapFromAddress(at)? };
         // SAFETY: a valid heap.
         let size = unsafe { heap.GetDesc() }.SizeInBytes;
-        let Source::Allocation(base) = source else {
+        if let Some((id, start)) = window {
             let raw = whole_chunk(device, &heap, size)?;
             let views = bindless
                 .views_over(&raw, size)
@@ -300,15 +399,18 @@ impl Chunks {
             return Ok(Chunk {
                 heap,
                 size,
+                base: start,
+                section: Some(id),
                 _raw: Some(raw),
                 bound: Mutex::new(None),
                 views: Some(views),
-                held: Mutex::new(HashMap::new()),
+                pages: self.pages.clone(),
                 bindless: bindless.clone(),
                 confirmed: AtomicU64::new(0),
                 _view: view,
             });
-        };
+        }
+        let Source::Allocation(base) = source else { return Err(invalid("a section's window opened as an allocation")) };
         let raw = whole_chunk(device, &heap, size)
             .inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: title memory at {base:#x} isn't reachable by address: {e}"))
             .ok();
@@ -321,10 +423,12 @@ impl Chunks {
         Ok(Chunk {
             heap,
             size,
+            base: 0,
+            section: None,
             _raw: raw,
             bound: Mutex::new(bound),
             views: None,
-            held: Mutex::new(HashMap::new()),
+            pages: self.pages.clone(),
             bindless: bindless.clone(),
             confirmed: AtomicU64::new(0),
             _view: None,
@@ -340,7 +444,7 @@ pub struct Run {
     pub host: ID3D12Resource,
     /// Where the run starts in `host` (its first byte's place in its 64 KiB page).
     pub offset: u64,
-    /// Where its first byte is in its chunk (for a section, the section offset).
+    /// Where its first byte is in its source (for a section, the section offset).
     into: u64,
     _chunk: Arc<Chunk>,
     _held: Option<Held>,
@@ -363,7 +467,7 @@ fn run_at(
     let wide = D3D12_RESOURCE_DESC { Width: len + offset, Flags: host_desc.Flags | cross_adapter(&chunk.heap), ..*host_desc };
     let host = placed(gpu, &chunk.heap, into - offset, &wide, state)?;
     let held = chunk.hold(address, len, into)?;
-    Ok(Run { at: 0, len, host, offset, into, _chunk: chunk, _held: held })
+    Ok(Run { at: 0, len, host, offset, into: chunk.base + into, _chunk: chunk, _held: held })
 }
 
 /// The host buffers of a console buffer at `address` over `views`: one per run of a section's

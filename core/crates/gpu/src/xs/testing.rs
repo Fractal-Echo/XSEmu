@@ -3079,6 +3079,64 @@ mod device_family {
         assert_eq!(dev.chunks.allocation_holding(region.base()), None, "a closed chunk");
     }
 
+    /// A section is opened a window at a time: the grid lines around what's asked, a window that
+    /// already covers a range answers for it, and a range across a grid line gets a window over
+    /// both sides. Two windows holding the same title page leave it to whichever drops last.
+    #[test]
+    fn a_section_opens_as_windows_of_what_resources_need() {
+        use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows::Win32::System::Memory::*;
+        use xsemu_memory::sections::{self, Section};
+
+        use crate::xs::resource::WINDOW;
+
+        let Some(_d) = title_device() else { return };
+        let total = 3 * WINDOW;
+        // SAFETY: a pagefile section and a view of all of it, ours.
+        let (section, base) = unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT, 0, total as u32, None).unwrap();
+            let view = MapViewOfFile3(section, None, None, 0, total as usize, VIRTUAL_ALLOCATION_TYPE(0), PAGE_READWRITE.0, None);
+            assert!(!view.Value.is_null());
+            (section, view.Value as u64)
+        };
+        let s = Section { id: base, handle: section.0 as isize, size: total };
+        assert!(sections::insert(base, total, s, 0));
+        let dev = &crate::xs::entry::device().unwrap().inner;
+        let open = |at: u64, len: u64| dev.chunks.open(&dev.gpu.device, &dev.bindless, base + at, len);
+        let Ok((first, into)) = open(WINDOW + 0x100, 8) else {
+            skip("this host's D3D12 cannot open a section as a heap");
+            return;
+        };
+        assert_eq!((first.size, into), (WINDOW, 0x100), "one window, from its grid line");
+        let (across, into) = open(2 * WINDOW - 0x1000, 0x2000).unwrap();
+        assert_eq!((across.size, into), (2 * WINDOW, WINDOW - 0x1000), "both windows the range crosses");
+        assert!(!std::sync::Arc::ptr_eq(&first, &across));
+        let (again, into) = open(2 * WINDOW + 0x100, 8).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&across, &again), "an open window that covers it");
+        assert_eq!(into, WINDOW + 0x100);
+        let (last, into) = open(0x200, 8).unwrap();
+        assert_eq!((last.size, into), (WINDOW, 0x200));
+        assert!(open(total - 8, 16).is_err(), "past the section's end");
+
+        let page = base + WINDOW;
+        let held_first = first.hold(page, 0x100, 0).unwrap();
+        let held_across = across.hold(page, 0x100, 0).unwrap();
+        assert!(held_first.is_some() && held_across.is_some());
+        drop(held_first);
+        let unmapped = crate::xs::bindless::Entry::UNMAPPED;
+        assert_ne!(dev.bindless.lookup(page), unmapped, "still held through the other window");
+        drop(held_across);
+        assert_eq!(dev.bindless.lookup(page), unmapped, "out of the directory once neither holds it");
+
+        drop((first, across, again, last));
+        sections::remove(base, total);
+        // SAFETY: our view and section, no longer used.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }).unwrap();
+            CloseHandle(section).unwrap();
+        }
+    }
+
     /// The work after a wait runs only once the word passes: 32 bits masked on a direct list, 64 on
     /// a DMA list.
     #[test]
