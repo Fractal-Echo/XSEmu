@@ -5010,11 +5010,12 @@ mod compute {
     }
 
     /// A UAV clear of a view in a shader-visible heap writes its values to the memory the view names, uint and float
-    /// alike; a clear of a descriptor that names nothing is skipped by name.
+    /// alike; a clear of a descriptor that names nothing is skipped by name. On a device of its own, so no other test's
+    /// sync mirrors its slots or takes its stale ones while it runs.
     #[test]
     fn a_uav_clear_writes_its_values_through_the_view() {
         use crate::xs::failures::count;
-        let Some(d) = title_device() else { return };
+        let Some(d) = crate::xs::entry::tests::private_device() else { return };
         let memory = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer_uav(512), 0x8);
         let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(512), 0x400);
         let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
