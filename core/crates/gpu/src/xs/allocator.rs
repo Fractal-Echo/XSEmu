@@ -16,9 +16,10 @@ use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT,
-    D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, D3D12_HEAP_TYPE_UPLOAD, D3D12_QUERY_HEAP_DESC,
-    D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_RESOURCE_STATE_GENERIC_READ, ID3D12CommandAllocator,
-    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource,
+    D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_HEAP_TYPE_UPLOAD, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ, ID3D12CommandAllocator, ID3D12Fence, ID3D12GraphicsCommandList,
+    ID3D12QueryHeap, ID3D12Resource,
 };
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::ranges::{Span, span};
@@ -246,6 +247,8 @@ pub struct Allocator {
     /// Title memory its lists' commands reach as a heap, open until the title resets it (when the
     /// GPU is done with them).
     held: Mutex<Vec<Arc<super::resource::Chunk>>>,
+    /// Buffers its lists copied indirect arguments into, whose bytes lay in more than one host buffer.
+    gathered: Mutex<Vec<(ID3D12Resource, Charge)>>,
     stamps: Mutex<Stamps>,
     /// Descriptor tables outside the shader-visible heaps its lists bound: the newest by address and kind, and the
     /// ones they replaced, which lists recorded before may still read; all given back when the title resets it.
@@ -302,6 +305,7 @@ impl Allocator {
             device,
             constants: Mutex::default(),
             held: Mutex::default(),
+            gathered: Mutex::default(),
             stamps: Mutex::default(),
             loose: Mutex::default(),
         })
@@ -325,6 +329,17 @@ impl Allocator {
         let mut c = self.constants.lock().unwrap_or_else(|e| e.into_inner());
         let (chunk, offset) = c.push(&self.device, data)?;
         Ok((chunk.buffer.clone(), offset))
+    }
+
+    /// A GPU buffer of at least `bytes` that lives until the allocator is reset, made in `COPY_DEST`, for a list to
+    /// copy indirect arguments into.
+    pub fn gather_buffer(&self, bytes: u64) -> windows::core::Result<ID3D12Resource> {
+        let _scope = owner_scope(Owner::GpuObjects);
+        let size = bytes.next_multiple_of(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64);
+        let buffer = crate::d3d::buffer(&self.device.inner.gpu.device, D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let charge = charge(Owner::GpuObjects, Domain::Vram, size);
+        self.gathered.lock().unwrap_or_else(|e| e.into_inner()).push((buffer.clone(), charge));
+        Ok(buffer)
     }
 
     /// A timestamp query of its own until the allocator is reset: its heap and index.
@@ -389,6 +404,8 @@ unsafe extern "system" fn reset(p: This) -> Hresult {
                 unsafe { (*p).inner.constants.lock().unwrap_or_else(|e| e.into_inner()).rewind() };
                 // SAFETY: as above.
                 unsafe { (*p).inner.held.lock().unwrap_or_else(|e| e.into_inner()).clear() };
+                // SAFETY: as above.
+                unsafe { (*p).inner.gathered.lock().unwrap_or_else(|e| e.into_inner()).clear() };
                 // SAFETY: as above.
                 unsafe { (*p).inner.free_loose() };
                 // SAFETY: as above.

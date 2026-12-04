@@ -196,6 +196,14 @@ impl Recorder {
         Some(r.allocator.as_ref()?.inner.staged(data))
     }
 
+    /// A buffer of the list's allocator to copy indirect arguments into ([`super::allocator::Allocator::gather_buffer`]);
+    /// `None` on a closed list.
+    pub fn gather_buffer(&self, bytes: u64) -> Option<windows::core::Result<ID3D12Resource>> {
+        let r = self.lock();
+        r.current.as_ref()?;
+        Some(r.allocator.as_ref()?.inner.gather_buffer(bytes))
+    }
+
     /// A timestamp query of the list's allocator; `None` on a closed list.
     pub fn stamp(&self) -> Option<windows::core::Result<(ID3D12QueryHeap, u32)>> {
         let r = self.lock();

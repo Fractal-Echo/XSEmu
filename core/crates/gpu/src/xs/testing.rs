@@ -1836,6 +1836,37 @@ mod resources {
             assert!(bytes(edge - 0x800, 0x800 - 0x104).iter().all(|&b| b == 1 ^ 0x5a), "the copy before the fill");
             assert!(bytes(edge + 0x10c, 0x800 - 0x10c).iter().all(|&b| b == 1 ^ 0x5a), "the copy after it");
 
+            // Indirect arguments across the runs' boundary are copied into one buffer first, in order, and an
+            // argument range inside one run is read where it lies.
+            let indirect = (PIECE as u64 + PIECE as u64 / 2) - 12;
+            let readback = resources::committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400);
+            let readback_host = super::host_resource(&readback);
+            run(&d, DIRECT, |l| {
+                transition(l, &placed, 0x400, 0x200);
+                // SAFETY: a live list of ours.
+                let rec = unsafe { crate::xs::list::recorder(l.as_raw()) }.unwrap();
+                let across = crate::xs::draw::Source::of(rec, placed.as_raw(), indirect, 24).unwrap();
+                assert!(matches!(across, crate::xs::draw::Source::Gathered { .. }), "two runs' bytes are gathered");
+                let inside = crate::xs::draw::Source::of(rec, placed.as_raw(), indirect - 0x100, 24).unwrap();
+                assert!(matches!(inside, crate::xs::draw::Source::Direct(..)), "one run's bytes are read in place");
+                rec.record_holding([], |hl| {
+                    let (b, b_at) = across.record(hl);
+                    // SAFETY: a recording host list and live buffers.
+                    unsafe {
+                        hl.ResourceBarrier(&[crate::d3d::transition(
+                            &b,
+                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
+                        hl.CopyBufferRegion(&readback_host, 0, &b, b_at, 24);
+                    }
+                });
+                transition(l, &placed, 0x200, 0x400);
+            });
+            // SAFETY: a mapped readback buffer the GPU is done with.
+            let gathered = unsafe { std::slice::from_raw_parts(map(&readback), 24) };
+            assert_eq!(gathered, bytes(edge - 12, 24), "the gathered arguments are the title's bytes");
+
             // A view, a texture copy's footprint or a query resolve that crosses from the first run
             // into the second fails by name and is counted.
             use crate::xs::com::E_NOTIMPL;

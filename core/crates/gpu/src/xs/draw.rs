@@ -392,19 +392,80 @@ unsafe extern "system" fn dispatch_mesh(p: *mut Com<GraphicsList>, x: u32, y: u3
     draw_with(p, SITE, 0, 0, true, issue);
 }
 
-/// A title buffer's host buffer and the offset `at` bytes into it lands at, for the host to read; `None` for a
-/// resource that isn't ours or a buffer on title memory mapped out of order or not all mapped, whose bytes aren't one
-/// host buffer.
-fn host_buffer<'a>(raw: *mut c_void, at: u64) -> Option<(&'a ID3D12Resource, u64)> {
-    // SAFETY: the title's resource pointer.
-    let r = &unsafe { downcast::<Resource>(raw) }?.inner;
-    r.whole().then_some((&r.host, r.offset + at))
+/// Where the host's `ExecuteIndirect` reads bytes of a title buffer from: the one host buffer holding them all, or a
+/// buffer of the list's allocator they are first copied into from the host buffers holding them in turn.
+pub(super) enum Source {
+    Direct(ID3D12Resource, u64),
+    Gathered { into: ID3D12Resource, pieces: Vec<(ID3D12Resource, u64, u64)>, state: D3D12_RESOURCE_STATES },
+}
+
+/// Host states that write: a buffer in one leaves it for `COPY_SOURCE` to be copied from, rather than adding it.
+const WRITE_STATES: i32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
+
+impl Source {
+    /// Bytes `[at, at + len)` of the title buffer `raw`, as the host reads them for `ExecuteIndirect`. A buffer on title
+    /// memory mapped out of order or following its mapping is several host buffers; bytes that lie in one are read from
+    /// it, and bytes across two or more are copied into a buffer of `rec`'s allocator first.
+    pub(super) fn of(rec: &Recorder, raw: *mut c_void, at: u64, len: u64) -> Result<Source, String> {
+        // SAFETY: the title's resource pointer.
+        let r = &unsafe { downcast::<Resource>(raw) }.ok_or("not a resource the Core made")?.inner;
+        if at + len > r.desc.Width {
+            return Err(format!("{len:#x} bytes at {at:#x} run past its {:#x}", r.desc.Width));
+        }
+        let mut pieces = r.pieces(at, len);
+        match pieces.len() {
+            0 => Err(format!("{len:#x} bytes at {at:#x} aren't all mapped")),
+            1 => {
+                let (host, offset, _) = pieces.remove(0);
+                Ok(Source::Direct(host, offset))
+            }
+            _ => match rec.gather_buffer(len) {
+                Some(Ok(into)) => Ok(Source::Gathered { into, pieces, state: r.host_state_now() }),
+                Some(Err(e)) => Err(format!("no buffer to copy its {} pieces into: {e}", pieces.len())),
+                None => Err("the list is closed".into()),
+            },
+        }
+    }
+
+    /// Records the copies a gathered source needs, then gives the buffer and offset the host reads.
+    pub(super) fn record(&self, l: &ID3D12GraphicsCommandList) -> (ID3D12Resource, u64) {
+        let (into, pieces, state) = match self {
+            Source::Direct(host, offset) => return (host.clone(), *offset),
+            Source::Gathered { into, pieces, state } => (into, pieces, *state),
+        };
+        let copying = if state.0 & WRITE_STATES == 0 { state | D3D12_RESOURCE_STATE_COPY_SOURCE } else { D3D12_RESOURCE_STATE_COPY_SOURCE };
+        let mut hosts: Vec<&ID3D12Resource> = Vec::new();
+        for (host, ..) in pieces {
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+        let barrier = crate::d3d::transition;
+        let moving = copying != state;
+        if moving {
+            let to: Vec<_> = hosts.iter().map(|h| barrier(h, state, copying)).collect();
+            // SAFETY: a recording host list and live buffers.
+            unsafe { l.ResourceBarrier(&to) };
+        }
+        let mut done = 0;
+        for (host, offset, n) in pieces {
+            // SAFETY: as above; `into` holds every byte of the pieces in turn.
+            unsafe { l.CopyBufferRegion(into, done, host, *offset, *n) };
+            done += n;
+        }
+        let mut after: Vec<_> = if moving { hosts.iter().map(|h| barrier(h, copying, state)).collect() } else { Vec::new() };
+        after.push(barrier(into, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT));
+        // SAFETY: as above.
+        unsafe { l.ResourceBarrier(&after) };
+        (into.clone(), 0)
+    }
 }
 
 /// `ExecuteIndirect(signature, max commands, arguments, offset, count buffer, offset)`: a single draw, indexed draw or
 /// dispatch per command, run as the host's own with the pipeline set bound as for a direct one. Each command's own
 /// first instance and first vertex stay in GPU memory, so `b1` gives 0 for both: a vertex program's vertex index and
-/// its per-instance fetches read as if the command started at vertex and instance 0.
+/// its per-instance fetches read as if the command started at vertex and instance 0. The arguments and the count are
+/// read wherever the title's buffers hold them ([`Source`]).
 unsafe extern "system" fn execute_indirect(
     p: *mut Com<GraphicsList>,
     signature: *mut c_void,
@@ -430,12 +491,7 @@ unsafe extern "system" fn execute_indirect(
             return;
         }
     };
-    let (Some((args, args_at)), counted) = (host_buffer(arguments, at), (!count.is_null()).then(|| host_buffer(count, count_at))) else {
-        failed(E_NOTIMPL, SITE, || format!("{}: the argument buffer isn't one host buffer", inputs()));
-        return;
-    };
-    if counted.is_some_and(|c| c.is_none()) {
-        failed(E_NOTIMPL, SITE, || format!("{}: the count buffer isn't one host buffer", inputs()));
+    if max == 0 {
         return;
     }
     let host = match s.inner.host() {
@@ -445,12 +501,35 @@ unsafe extern "system" fn execute_indirect(
             return;
         }
     };
-    let (count, count_at) = counted.flatten().map_or((None, 0), |(c, at)| (Some(c), at));
-    // SAFETY: a recording host list; the buffers are the title's, live until the GPU is done with them.
-    let issue = |l: &ID3D12GraphicsCommandList| unsafe { l.ExecuteIndirect(&host, max, args, args_at, count, count_at) };
+    let rec = rec(p);
+    let len = u64::from(max - 1) * u64::from(s.inner.stride) + kind.bytes();
+    let args = match Source::of(rec, arguments, at, len) {
+        Ok(a) => a,
+        Err(why) => {
+            failed(E_NOTIMPL, SITE, || format!("{}: the arguments: {why}; the commands are dropped", inputs()));
+            return;
+        }
+    };
+    let counted = match (!count.is_null()).then(|| Source::of(rec, count, count_at, 4)).transpose() {
+        Ok(c) => c,
+        Err(why) => {
+            failed(E_NOTIMPL, SITE, || format!("{}: the count: {why}; the commands are dropped", inputs()));
+            return;
+        }
+    };
+    let issue = |l: &ID3D12GraphicsCommandList| {
+        let (a, a_at) = args.record(l);
+        let (c, c_at) = counted.as_ref().map_or((None, 0), |c| {
+            let (b, at) = c.record(l);
+            (Some(b), at)
+        });
+        // SAFETY: a recording host list; the buffers are the title's, live until the GPU is done with them, or the
+        // allocator's, kept until it is reset.
+        unsafe { l.ExecuteIndirect(&host, max, &a, a_at, c.as_ref(), c_at) }
+    };
     match kind {
         Indirect::Draw | Indirect::DrawIndexed => draw_with(p, SITE, 0, 0, false, issue),
-        Indirect::Dispatch => match rec(p).dispatch(|l, _| issue(l)) {
+        Indirect::Dispatch => match rec.dispatch(|l, _| issue(l)) {
             Ok(()) => super::activity::add(super::activity::Count::Dispatch, 1),
             Err((super::compile::COMPILING, _)) => {}
             Err((hr, why)) => {

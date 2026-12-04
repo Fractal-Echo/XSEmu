@@ -157,6 +157,18 @@ pub enum Indirect {
     Dispatch,
 }
 
+impl Indirect {
+    /// The bytes of one command's arguments: `D3D12_DRAW_ARGUMENTS`, `D3D12_DRAW_INDEXED_ARGUMENTS` or
+    /// `D3D12_DISPATCH_ARGUMENTS`.
+    pub fn bytes(self) -> u64 {
+        match self {
+            Indirect::Draw => 16,
+            Indirect::DrawIndexed => 20,
+            Indirect::Dispatch => 12,
+        }
+    }
+}
+
 /// The argument types of `D3D12_INDIRECT_ARGUMENT_TYPE`, by number.
 const ARGUMENT_NAMES: [&str; 11] = [
     "draw",
