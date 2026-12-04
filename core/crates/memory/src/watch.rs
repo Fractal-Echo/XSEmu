@@ -51,6 +51,10 @@ pub struct Stats {
     pub watched: AtomicU64,
     /// Watched pages the OS won't make read-only, watched by their bytes.
     pub compared: AtomicU64,
+    /// Those pages' bytes read and digested to see whether they changed.
+    pub digests: AtomicU64,
+    /// Time spent taking written pages, digests included.
+    pub take_ns: AtomicU64,
 }
 
 pub static STATS: Stats = Stats {
@@ -60,6 +64,8 @@ pub static STATS: Stats = Stats {
     written: AtomicU64::new(0),
     watched: AtomicU64::new(0),
     compared: AtomicU64::new(0),
+    digests: AtomicU64::new(0),
+    take_ns: AtomicU64::new(0),
 };
 
 /// What the OS says of a page, and what it sets.
@@ -566,7 +572,10 @@ pub fn disarm(address: u64, len: u64) {
 /// the address of a host page; they are armed again.
 #[cfg(windows)]
 pub fn take_written(address: u64, len: u64) -> Vec<u64> {
-    with(|p| p.take_written(&windows_os::Host, address, len))
+    let started = std::time::Instant::now();
+    let taken = with(|p| p.take_written(&windows_os::Host, address, len));
+    STATS.take_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    taken
 }
 
 /// A write of the Core's own that won't fault (the kernel's, for a `ReadFile` into title
@@ -700,6 +709,7 @@ pub(crate) mod windows_os {
         /// Copied with `ReadProcessMemory`, which fails where the page can't be read instead of
         /// faulting: the title can free or protect it without the tracker hearing first.
         fn digest(&self, page: u64) -> Option<u64> {
+            STATS.digests.fetch_add(1, Ordering::Relaxed);
             let mut words = [0_u64; PAGE / 8];
             let mut read = 0;
             // SAFETY: copies one page of this process into `words`, which holds a page.
