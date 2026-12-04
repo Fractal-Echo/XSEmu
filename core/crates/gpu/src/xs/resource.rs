@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -168,8 +168,15 @@ impl Chunk {
                 }
             }
         }
-        let held_pages =
-            Held { pages: self.pages.clone(), bindless: self.bindless.clone(), section, first: self.base + first, start, count: pages };
+        let held_pages = Held {
+            pages: self.pages.clone(),
+            bindless: self.bindless.clone(),
+            section,
+            first: self.base + first,
+            start,
+            count: pages,
+            released: std::sync::atomic::AtomicBool::new(false),
+        };
         for p in fresh {
             if !self.bindless.map_pages(views, start + p * PAGE64K, PAGE64K, first + p * PAGE64K) {
                 drop(held);
@@ -209,10 +216,21 @@ pub struct Held {
     first: u64,
     start: u64,
     count: u64,
+    released: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl Held {
+    /// Gives its pages back to the directory, once: at its drop, or earlier when its resource stops using them.
+    fn release(&self) {
+        if self.released.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let _scope = owner_scope(Owner::GpuObjects);
         let mut held = self.pages.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut closed = Vec::new();
@@ -468,6 +486,35 @@ pub struct Run {
     into: u64,
     _chunk: Arc<Chunk>,
     _held: Option<Held>,
+    /// Its bytes were mapped elsewhere since: it holds no directory pages, and no new piece is cut from it.
+    left: bool,
+}
+
+impl Run {
+    fn leave(&mut self) {
+        self._held = None;
+        self.left = true;
+    }
+
+    /// Whether the run of section `section`'s bytes, starting at title address `start`, is in use: not left, or left and its bytes all mapped
+    /// back where they were, so it holds their directory pages again and a buffer remapped back and forth keeps one
+    /// run per mapping it has had rather than one per remap.
+    fn back(&mut self, section: u64, start: u64) -> bool {
+        if !self.left {
+            return true;
+        }
+        if xsemu_memory::sections::backing(start, self.len).is_none_or(|(s, o)| s.id != section || o != self.into) {
+            return false;
+        }
+        match self._chunk.hold(start, self.len, self.into - self._chunk.base) {
+            Ok(held) => {
+                self._held = held;
+                self.left = false;
+                true
+            }
+            Err(_) => false,
+        }
+    }
 }
 
 /// A host buffer placed on the title memory of `[address, address + len)`, one run of one heap.
@@ -487,7 +534,7 @@ fn run_at(
     let wide = D3D12_RESOURCE_DESC { Width: len + offset, Flags: host_desc.Flags | cross_adapter(&chunk.heap), ..*host_desc };
     let host = placed(gpu, &chunk.heap, into - offset, &wide, state)?;
     let held = chunk.hold(address, len, into)?;
-    Ok(Run { at: 0, len, host, offset, into: chunk.base + into, _chunk: chunk, _held: held })
+    Ok(Run { at: 0, len, host, offset, into: chunk.base + into, _chunk: chunk, _held: held, left: false })
 }
 
 /// The host buffers of a console buffer at `address` over `views`: one per run of a section's
@@ -571,7 +618,7 @@ enum Backing {
 /// pages mapped in it when the Core needs its bytes are its memory. Each run of a section's bytes in order a command
 /// or view asks for gets a host buffer placed on that section's heap, as wide as the mapping lets it run, kept until
 /// the resource goes (the title keeps it alive while the GPU uses it); a run made for pages mapped elsewhere since is
-/// no longer used.
+/// set aside until those pages are mapped back.
 pub struct Unplaced {
     host_desc: D3D12_RESOURCE_DESC,
     /// Every run made so far, with the section of its first byte (its section offset is the run's `into`).
@@ -605,11 +652,11 @@ impl Unplaced {
         let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for (ga, gl, id, offset) in groups {
-            let holds = |&(rid, ref r): &(u64, Run)| {
+            let holds = |&mut (rid, ref mut r): &mut (u64, Run)| {
                 let start = base + r.at;
-                rid == id && start <= ga && ga + gl <= start + r.len && r.into + (ga - start) == offset
+                rid == id && start <= ga && ga + gl <= start + r.len && r.into + (ga - start) == offset && r.back(rid, start)
             };
-            let index = match runs.iter().position(holds) {
+            let index = match runs.iter_mut().position(holds) {
                 Some(i) => i,
                 None => {
                     let (wa, wl) = widest(base, width, ga, gl, id, offset);
@@ -619,7 +666,7 @@ impl Unplaced {
                         let moved = lo < hi
                             && xsemu_memory::sections::backing(lo, hi - lo).is_none_or(|(s, o)| s.id != *rid || o != r.into + (lo - start));
                         if moved {
-                            r._held = None;
+                            r.leave();
                         }
                     }
                     match run_at(device, wa, wl, &self.host_desc, state) {
@@ -642,6 +689,19 @@ impl Unplaced {
             out.push((r.host.clone(), r.offset + (ga - (base + r.at)), gl));
         }
         out
+    }
+
+    /// The pages of `[at, at + len)` were remapped: each run over them whose bytes are mapped elsewhere now leaves the
+    /// address directory.
+    fn remapped(&self, base: u64, at: u64, len: u64) {
+        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        for (rid, r) in runs.iter_mut() {
+            let (start, end) = (base + r.at, base + r.at + r.len);
+            let (lo, hi) = (start.max(at), end.min(at + len));
+            if lo < hi && xsemu_memory::sections::backing(lo, hi - lo).is_none_or(|(s, o)| s.id != *rid || o != r.into + (lo - start)) {
+                r.leave();
+            }
+        }
     }
 
     /// The run the byte at `address` is in now, made if none is: where it starts in the buffer from `base` of
@@ -740,6 +800,9 @@ pub struct Resource {
     /// For a buffer on title memory mapped out of order, its host buffers run by run; `host` and
     /// `offset` are the first run's. Empty otherwise.
     pub runs: Vec<Run>,
+    /// For a buffer placed on title memory all mapped, once the title remapped pages under it: from then on it follows
+    /// its mapping as one placed with pages unmapped does, and `host` and `runs` name pages no longer there.
+    followed: OnceLock<Unplaced>,
     /// For a texture placed on title memory that is filled from it, its watched bytes and states.
     pub fill: Option<fill::Tracked>,
     /// The console state each subresource's last recorded transition left it in, or the one it was
@@ -1142,6 +1205,7 @@ impl Resource {
             bound: Mutex::new(None),
             backing,
             runs: Vec::new(),
+            followed: OnceLock::new(),
             fill: None,
             states,
             _charge: charge,
@@ -1154,7 +1218,7 @@ impl Resource {
     /// mapped when it was placed, the pages mapped there now, or none when a byte of the range has none.
     pub fn pieces(&self, from: u64, len: u64) -> Vec<(ID3D12Resource, u64, u64)> {
         let _scope = owner_scope(Owner::GpuObjects);
-        if let Backing::Unplaced(u) = &self.backing {
+        if let Some(u) = self.unplaced() {
             return u.pieces(&self.device, self.address, self.desc.Width, self.address + from, len, self.host_state_now());
         }
         if self.runs.is_empty() {
@@ -1174,7 +1238,15 @@ impl Resource {
     /// Whether `host` from `offset` holds all of this resource: not a buffer on title memory mapped out of order or
     /// not all mapped.
     pub fn whole(&self) -> bool {
-        self.runs.is_empty() && !matches!(self.backing, Backing::Unplaced(_))
+        self.runs.is_empty() && self.unplaced().is_none()
+    }
+
+    /// How a buffer that follows its mapping makes its host buffers: placed with pages unmapped, or remapped under.
+    fn unplaced(&self) -> Option<&Unplaced> {
+        match &self.backing {
+            Backing::Unplaced(u) => Some(u),
+            _ => self.followed.get(),
+        }
     }
 
     /// Whether this is a buffer translated shaders can write, whose shader states are the host's
@@ -1185,10 +1257,10 @@ impl Resource {
 
     /// Whether the host resource takes unordered access: for a buffer on title memory not all mapped, its runs.
     pub fn takes_uav(&self) -> bool {
-        let flags = match &self.backing {
-            Backing::Unplaced(u) => u.host_desc.Flags,
+        let flags = match self.unplaced() {
+            Some(u) => u.host_desc.Flags,
             // SAFETY: a plain query on a live resource.
-            _ => unsafe { self.host.GetDesc() }.Flags,
+            None => unsafe { self.host.GetDesc() }.Flags,
         };
         flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
     }
@@ -1204,7 +1276,7 @@ impl Resource {
     /// made for it so far.
     pub fn hosts(&self) -> Vec<ID3D12Resource> {
         let _scope = owner_scope(Owner::GpuObjects);
-        if let Backing::Unplaced(u) = &self.backing {
+        if let Some(u) = self.unplaced() {
             return u.runs.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, r)| r.host.clone()).collect();
         }
         if self.runs.is_empty() { vec![self.host.clone()] } else { self.runs.iter().map(|r| r.host.clone()).collect() }
@@ -1244,7 +1316,7 @@ pub fn viewed_at(d: &D3D12_RESOURCE_DESC, address: u64) -> Viewed {
 }
 
 /// Placements on title memory hold it shared from reading the pages' mapping until the resource is
-/// registered; a page remap holds it alone from its check for live buffers to its end.
+/// registered; a page remap holds it alone from the remap until the buffers under it follow their mapping.
 static PLACING: RwLock<()> = RwLock::new(());
 
 pub fn placing() -> RwLockReadGuard<'static, ()> {
@@ -1255,20 +1327,66 @@ pub fn remapping() -> RwLockWriteGuard<'static, ()> {
     PLACING.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The address of a live buffer placed on title memory over any of `[address, address + len)`: the
-/// host buffers and directory entries it was made with name the pages mapped there then.
-pub fn title_buffer_over(address: u64, len: u64) -> Option<u64> {
-    let over: Vec<(u64, usize)> =
-        BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.buffers_over(address, address.saturating_add(len)).collect();
-    over.into_iter()
-        .filter_map(|(serial, raw)| Resource::live(raw as u64, serial))
-        .find(|r| matches!(r.inner.backing, Backing::Title { .. } | Backing::Runs))
-        .map(|r| r.inner.address)
+/// The title remapped the pages of `[address, address + len)`: each live buffer placed on title memory over them,
+/// whose host buffers and directory entries name the pages mapped there when it was placed, follows its mapping from
+/// now on, as on the console, where a buffer is an address range and the pages mapped in it are its memory. Its
+/// directory pages for the old mapping are given back, and its runs for each stretch mapped now are made at once, so
+/// the directory points translated shaders at the pages there and at nothing where none are.
+pub fn remapped_under(address: u64, len: u64) {
+    let _scope = owner_scope(Owner::GpuObjects);
+    let over: Vec<(u64, usize)> = match BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(index) => index.buffers_over(address, address.saturating_add(len)).collect(),
+        None => return,
+    };
+    for r in over.into_iter().filter_map(|(serial, raw)| Resource::live(raw as u64, serial)) {
+        let res = &r.inner;
+        let u = match &res.backing {
+            Backing::Unplaced(u) => u,
+            Backing::Title { .. } | Backing::Runs => res.followed.get_or_init(|| {
+                if let Backing::Title { _held: Some(h), .. } = &res.backing {
+                    h.release();
+                }
+                for run in &res.runs {
+                    if let Some(h) = &run._held {
+                        h.release();
+                    }
+                }
+                Unplaced { host_desc: host_desc(&res.desc, true, |f| res.device.inner.bindless.typed_uav(f)), runs: Mutex::new(Vec::new()) }
+            }),
+            _ => continue,
+        };
+        u.remapped(res.address, address, len);
+        let (start, end) = (res.address, res.address + res.desc.Width.max(1));
+        let mut page = start & !(PAGE64K - 1);
+        let mut mapped: Option<u64> = None;
+        while page < end {
+            let (lo, hi) = (page.max(start), (page + PAGE64K).min(end));
+            match (xsemu_memory::sections::views(lo, hi - lo).is_some(), mapped) {
+                (true, None) => mapped = Some(lo),
+                (false, Some(from)) => {
+                    let _ = u.pieces(&res.device, res.address, res.desc.Width, from, lo - from, res.host_state_now());
+                    mapped = None;
+                }
+                _ => {}
+            }
+            page += PAGE64K;
+        }
+        if let Some(from) = mapped {
+            let _ = u.pieces(&res.device, res.address, res.desc.Width, from, end - from, res.host_state_now());
+        }
+        res.device.inner.bindless.resource_changed(res.address, res.desc.Width);
+    }
 }
 
 /// The live buffer holding title GPU address `address`.
 pub fn buffer_at(address: u64) -> Option<ComPtr<Resource>> {
     let (serial, raw) = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.find(address, true)?;
+    Resource::live(raw as u64, serial)
+}
+
+/// The newest live texture starting at title GPU address `address`: the one a texture view there sees.
+pub fn texture_at(address: u64) -> Option<ComPtr<Resource>> {
+    let (serial, raw) = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.find(address, false)?;
     Resource::live(raw as u64, serial)
 }
 
@@ -1279,7 +1397,7 @@ pub fn target_at(address: u64, buffer: bool) -> Option<(Target, ID3D12Resource, 
     let (serial, raw) = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.find(address, buffer)?;
     let r = Resource::live(raw as u64, serial)?;
     let res = &r.inner;
-    if let Backing::Unplaced(u) = &res.backing {
+    if let Some(u) = res.unplaced() {
         let (at, host, offset) = u.run_holding(&res.device, res.address, res.desc.Width, address, res.host_state_now())?;
         // SAFETY: a valid resource.
         let h = unsafe { host.GetDesc() };

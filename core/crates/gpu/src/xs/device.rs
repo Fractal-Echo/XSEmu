@@ -2,7 +2,6 @@
 //! device; this file holds what a device is and the methods that only describe it. The creation
 //! methods arrive with the classes they make.
 
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -28,7 +27,8 @@ use super::heaps::{Bindless, HEAP_DESCRIPTORS};
 use super::list::{DmaList, GraphicsList};
 use super::pacing::{EVENTS, ORIGIN};
 use super::pageables::{CommandSignature, CommandSignatureDesc, Heap, QueryHeap};
-use super::queue::{Queue, QueueDesc, QueueDescX};
+use super::queue::{Queue, QueueDesc, QueueDescX, Submitted};
+use super::rawviews::{Desc, RawViews};
 use super::resource::{Chunks, Resource, console_desc, host_desc, register};
 use super::signature::RootSignature;
 use super::small::SmallHeaps;
@@ -78,8 +78,10 @@ pub struct Device {
     syncing: Mutex<()>,
     /// Textures placed on title memory, filled from it at the next submit.
     pub fills: Fills,
-    /// The resources behind placed raw views, by address and description.
-    raw_views: Mutex<HashMap<RawView, ComPtr<Resource>>>,
+    /// The resources behind placed raw views.
+    raw_views: Mutex<RawViews<ComPtr<Resource>, Work>>,
+    /// Every queue's submits, by which retired raw-view textures are released.
+    queues: Mutex<Vec<Arc<Submitted>>>,
     /// The device's DXGI view, made when the title first asks for it.
     dxgi: OnceLock<ComPtr<DxgiDevice>>,
     /// The binding contract's host root signature, made with the first pipeline (`pipeline::host_root`).
@@ -100,8 +102,20 @@ pub struct Device {
 
 const _: () = assert!(size_of::<DeviceFields>() == 0x58 - 0x10);
 
-/// A placed raw view's address and its resource description's bytes.
-type RawView = (u64, [u64; 7]);
+/// A resource description's fields, packed without its padding, which holds whatever the title's memory had there.
+fn desc_key(d: &D3D12_RESOURCE_DESC) -> Desc {
+    [
+        d.Dimension.0 as u32 as u64 | u64::from(d.Layout.0 as u32) << 32,
+        d.Alignment,
+        d.Width,
+        u64::from(d.Height) | u64::from(d.DepthOrArraySize) << 32 | u64::from(d.MipLevels) << 48,
+        u64::from(d.Format.0 as u32) | u64::from(d.SampleDesc.Count) << 32,
+        u64::from(d.SampleDesc.Quality) | u64::from(d.Flags.0 as u32) << 32,
+    ]
+}
+
+/// Each queue's fence and the submit count it reaches once the work given to it by some moment is done.
+type Work = Vec<(ID3D12Fence, u64)>;
 
 impl Device {
     /// The host buffer standing in as `host` for buffers placed on title memory not all mapped: 64 KiB of VRAM, made
@@ -138,10 +152,14 @@ impl Device {
     /// Makes sure a resource of the Core's holds `address` as `desc` describes it, for a placed
     /// raw view of title memory the title made no resource for.
     fn raw_backing(&self, device: ComPtr<Device>, desc: &D3D12_RESOURCE_DESC, address: u64) {
-        // SAFETY: the description is 56 plain bytes.
-        let key = (address, unsafe { std::mem::transmute_copy::<D3D12_RESOURCE_DESC, [u64; 7]>(desc) });
+        let key = desc_key(desc);
+        let buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
         let mut views = self.raw_views.lock().unwrap_or_else(|e| e.into_inner());
-        if views.contains_key(&key) {
+        if views.holds(address, &key, buffer) {
+            return;
+        }
+        // A view of a texture the title made there as it describes sees the title's own, whose writes it must see.
+        if !buffer && super::resource::texture_at(address).is_some_and(|r| desc_key(&r.inner.desc) == key) {
             return;
         }
         let _scope = owner_scope(Owner::GpuObjects);
@@ -149,12 +167,25 @@ impl Device {
         match Resource::placed_at(device, address, *desc, 0, None) {
             Ok(r) => {
                 let r = ComPtr::new(r);
-                if register(&r) {
-                    views.insert(key, r);
+                if register(&r) && views.keep(address, key, buffer, r) {
+                    // Loose tables mirrored before view the retired texture: they are mirrored again.
+                    self.bindless.resource_released();
                 }
             }
             Err(e) => eprintln!("xsemu-core: d3d12_xs: no resource behind a placed raw view at {address:#x}: {e}"),
         }
+    }
+
+    /// Notes a new queue's submits, which retired raw-view textures wait for.
+    pub fn add_queue(&self, submitted: &Arc<Submitted>) {
+        self.queues.lock().unwrap_or_else(|e| e.into_inner()).push(submitted.clone());
+    }
+
+    /// What every queue has been given so far: a queue the title released counts until the GPU is done with its work.
+    fn submitted_now(&self) -> Work {
+        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        queues.retain(|q| Arc::strong_count(q) > 1 || !q.done());
+        queues.iter().map(|q| q.now()).collect()
     }
 
     /// Brings every mirrored heap's host descriptors up to date with what the title wrote into
@@ -164,6 +195,7 @@ impl Device {
         let _scope = owner_scope(Owner::GpuObjects);
         self.small.sweep();
         let _one = self.syncing.lock().unwrap_or_else(|e| e.into_inner());
+        self.raw_views.lock().unwrap_or_else(|e| e.into_inner()).begin_sync();
         let heaps: Vec<_> = {
             let mut list = self.mirrored_heaps.lock().unwrap_or_else(|e| e.into_inner());
             list.retain(|h| h.strong_count() > 0);
@@ -180,6 +212,14 @@ impl Device {
                 heap.sync(&self.bindless, &starved, &mut pages);
             }
         }
+        let now = self.submitted_now();
+        let released = {
+            let mut views = self.raw_views.lock().unwrap_or_else(|e| e.into_inner());
+            views.stamp(now);
+            // SAFETY: plain queries on live fences.
+            views.release(|work| work.iter().all(|(fence, n)| unsafe { fence.GetCompletedValue() } >= *n))
+        };
+        drop(released);
     }
 
     pub fn new(gpu: Arc<Gpu>, params: CreateDeviceParams, raytracing: bool, edition: Edition) -> Result<Device, Hresult> {
@@ -210,7 +250,8 @@ impl Device {
             mirrored_heaps: Mutex::new(Vec::new()),
             syncing: Mutex::new(()),
             fills: Fills::default(),
-            raw_views: Mutex::new(HashMap::new()),
+            raw_views: Mutex::new(RawViews::default()),
+            queues: Mutex::new(Vec::new()),
             dxgi: OnceLock::new(),
             compute_root: OnceLock::new(),
             graphics_root: OnceLock::new(),
@@ -948,8 +989,9 @@ const _: () = assert!(std::mem::offset_of!(PlacedRaw<SrvDesc>, address) == 40);
 const _: () = assert!(std::mem::offset_of!(PlacedRaw<UavDesc>, address) == 40);
 
 /// The resource a placed raw view sees: the title's description at the title's address, backed by
-/// a resource of the Core's at that address (made once per address and description, kept for the
-/// device's life) so the descriptor mirror finds a host resource there as for any other view.
+/// a resource of the Core's at that address (made once per address and description, a texture retired
+/// once another is made at its address and released when the GPU is past it: `rawviews`) so the descriptor mirror finds a host resource there as
+/// for any other view.
 ///
 /// # Safety
 /// `desc` is null or points to a resource description.

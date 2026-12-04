@@ -1108,6 +1108,7 @@ mod tests {
     /// decommit isn't one.
     #[test]
     fn a_release_is_counted_and_a_decommit_is_not() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let at = title_virtual_alloc(std::ptr::null_mut(), 0x2_0000, MEM_RESERVE.0 | MEM_COMMIT.0, RW);
         assert!(!at.is_null());
         let before = xsemu_memory::releases();
@@ -1262,6 +1263,7 @@ mod tests {
 
     #[test]
     fn xmem_refuses_what_a_retail_console_has_not() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let alloc = |flags, protect| xmem_virtual_alloc(std::ptr::null_mut(), 0x1_0000, MEM_RESERVE.0 | MEM_64K_PAGES, flags, protect);
         assert!(alloc(XMEM_GRAPHICS | 0x10, RW | GPU_RW).is_null(), "no tools memory");
         let commit =
@@ -1306,6 +1308,7 @@ mod tests {
 
     #[test]
     fn xmem_alloc_goes_through_the_title_hooks() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         static CALLS: AtomicU64 = AtomicU64::new(0);
         unsafe extern "system" fn alloc(size: usize, attributes: u64) -> *mut c_void {
             CALLS.fetch_add(1, Ordering::Relaxed);
@@ -1333,6 +1336,7 @@ mod tests {
     /// an allocation no section has room for gets a section of its own.
     #[test]
     fn pages_allocated_together_are_one_section() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut count = 40usize;
         let mut pages = [0u64; 40];
         assert_eq!(xmem_allocate_physical_pages(0, &mut count, pages.as_mut_ptr()), 1);
@@ -1361,6 +1365,7 @@ mod tests {
     /// page back, so pages mapped at 16 addresses are 16 pages, not one. Any other number is refused.
     #[test]
     fn page_numbers_are_frame_numbers() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (mut count, mut pages) = (16usize, [0u64; 16]);
         assert_eq!(xmem_allocate_physical_pages(0, &mut count, pages.as_mut_ptr()), 1);
         assert!(pages.iter().all(|p| p % FRAMES == 0 && *p != 0), "{pages:x?}");
@@ -1389,6 +1394,7 @@ mod tests {
     /// 2 MiB clusters with `MEM_2MB_PAGES`, and `MEM_PHYSICAL` alone or unknown bits refused.
     #[test]
     fn physical_pages_take_either_page_size() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         for flags in [0, u64::from(MEM_64K_PAGES), u64::from(MEM_64K_PAGES) | 0x100] {
             let (mut count, mut pages) = (3usize, [0u64; 3]);
             assert_eq!(xmem_allocate_physical_pages(flags, &mut count, pages.as_mut_ptr()), 1, "{flags:#x}");
@@ -1412,6 +1418,7 @@ mod tests {
     /// runs with their offsets; unmapped, gone. A section stays open while a view of it is mapped.
     #[test]
     fn mapped_pages_are_registered_as_views_of_their_section() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         use xsemu_memory::sections;
         let mut count = 8usize;
         let mut pages = [0u64; 8];
@@ -1442,6 +1449,7 @@ mod tests {
     /// are seen, and a page mapped over an armed one counts as written.
     #[test]
     fn writes_to_mapped_physical_pages_are_seen_once_armed() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         use xsemu_memory::watch;
         let mut count = 2usize;
         let mut pages = [0u64; 2];
@@ -1467,6 +1475,7 @@ mod tests {
     /// told its own protections, not the arming's.
     #[test]
     fn the_titles_virtual_protect_keeps_its_pages_armed() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         use xsemu_memory::watch;
         let mut count = 1usize;
         let mut page = [0u64; 1];
@@ -1496,6 +1505,7 @@ mod tests {
     /// is unmapped, the page maps with another.
     #[test]
     fn a_pages_cache_attribute_leaves_with_its_last_view() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut count = 1usize;
         let mut page = [0u64; 1];
         assert_eq!(xmem_allocate_physical_pages(0, &mut count, page.as_mut_ptr()), 1);
@@ -1518,6 +1528,7 @@ mod tests {
 
     #[test]
     fn physical_pages_map_once_or_many_times_as_one_copy() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut count = 3usize;
         let mut pages = [0u64; 3];
         assert_eq!(xmem_allocate_physical_pages(0, &mut count, pages.as_mut_ptr()), 1);
@@ -1562,6 +1573,7 @@ mod tests {
 
     #[test]
     fn a_zero_page_number_unmaps_its_page() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut count = 2usize;
         let mut pages = [0u64; 2];
         assert_eq!(xmem_allocate_physical_pages(0, &mut count, pages.as_mut_ptr()), 1);
@@ -1578,6 +1590,7 @@ mod tests {
 
     #[test]
     fn a_2mib_cluster_maps_whole_or_page_by_page() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut count = 32usize;
         let mut pages = [0u64; 32];
         let mut odd = 33usize;

@@ -95,10 +95,6 @@ enum Remapped {
     Done,
     /// The queue's work before it didn't finish in `labels::LIMIT`; nothing was remapped.
     Busy,
-    /// A run of it lies under a live buffer placed on title memory (the run's start and the
-    /// buffer's address), whose host resources and directory entries name the old pages; nothing
-    /// was remapped.
-    UnderBuffer(u64, u64),
     Refused(RemapError),
 }
 
@@ -128,7 +124,35 @@ pub struct Queue {
     /// queue's own timeline.
     present_fence: ID3D12Fence,
     presents: AtomicU64,
+    submitted: Arc<Submitted>,
     device: ComPtr<Device>,
+}
+
+/// A queue's count of `ExecuteCommandLists` calls and the host fence its submit thread signals after each
+/// one's work, so the device can tell when what every queue had been given by some moment is done.
+pub struct Submitted {
+    fence: ID3D12Fence,
+    issued: AtomicU64,
+    /// Held from a submit's count to its signal's send, so the counts reach the submit thread in order.
+    order: Mutex<()>,
+}
+
+// SAFETY: host fences are free-threaded.
+unsafe impl Send for Submitted {}
+// SAFETY: as above.
+unsafe impl Sync for Submitted {}
+
+impl Submitted {
+    /// The fence and the count of submits given to the queue so far.
+    pub fn now(&self) -> (ID3D12Fence, u64) {
+        (self.fence.clone(), self.issued.load(Ordering::Acquire))
+    }
+
+    /// Whether the GPU has finished everything given to the queue.
+    pub fn done(&self) -> bool {
+        // SAFETY: a plain query on a live fence.
+        (unsafe { self.fence.GetCompletedValue() }) >= self.issued.load(Ordering::Acquire)
+    }
 }
 
 /// How often an idle submit thread reads its queue's finished timestamps.
@@ -157,6 +181,10 @@ impl Queue {
         let host: ID3D12CommandQueue = unsafe { device.inner.gpu.device.CreateCommandQueue(&host_desc)? };
         // SAFETY: a valid device.
         let present_fence: ID3D12Fence = unsafe { device.inner.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
+        // SAFETY: a valid device.
+        let fence: ID3D12Fence = unsafe { device.inner.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
+        let submitted = Arc::new(Submitted { fence, issued: AtomicU64::new(0), order: Mutex::new(()) });
+        device.inner.add_queue(&submitted);
         let (tx, rx) = channel::<Op>();
         let submit = host.clone();
         let n = QUEUES[kind as usize].fetch_add(1, Ordering::Relaxed);
@@ -191,6 +219,7 @@ impl Queue {
             streaming: Mutex::new(Vec::new()),
             present_fence,
             presents: AtomicU64::new(0),
+            submitted,
             device,
         })
     }
@@ -282,14 +311,10 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, op
                 return;
             }
             let _remapping = super::resource::remapping();
-            let under = r.remaps.iter().find_map(|m| Some((m.at, super::resource::title_buffer_over(m.at, m.pages * PAGE)?)));
-            if let Some((at, buffer)) = under {
-                let _ = r.done.send(Remapped::UnderBuffer(at, buffer));
-                return;
-            }
             let outcome = match (r.remap)(&r.remaps) {
                 Ok(()) => {
                     for m in &r.remaps {
+                        super::resource::remapped_under(m.at, m.pages * PAGE);
                         r.device.inner.bindless.resource_changed(m.at, m.pages * PAGE);
                     }
                     Remapped::Done
@@ -490,7 +515,10 @@ unsafe extern "system" fn execute_lists(p: This, count: u32, lists: *const *mut 
             Err(e) => eprintln!("xsemu-core: d3d12_xs: ExecuteCommandLists: {e}"),
         }
     }
+    let _order = q.submitted.order.lock().unwrap_or_else(|e| e.into_inner());
+    let n = q.submitted.issued.fetch_add(1, Ordering::AcqRel) + 1;
     q.send(Op::Execute(batches));
+    q.send(Op::Signal(q.submitted.fence.clone(), n));
 }
 
 /// `ExecuteCommandLists2X(count, lists, frame token, flags)`: the token ties the work to a frame
@@ -563,7 +591,6 @@ fn remap(q: &Queue, site: &'static str, batches: &[(u64, Vec<Range>)], pool: u64
     match outcome {
         Remapped::Done => S_OK,
         Remapped::Busy => fail(E_FAIL, format!("the queue's work before the remap didn't finish in {:?}; nothing remapped", labels::LIMIT)),
-        Remapped::UnderBuffer(at, buffer) => fail(E_NOTIMPL, format!("a remap at {at:#x} under a live buffer placed at {buffer:#x}")),
         Remapped::Refused(RemapError::Unavailable) => fail(E_NOTIMPL, format!("{}", RemapError::Unavailable)),
         Remapped::Refused(e) => fail(E_FAIL, format!("the memory model refused the remap: {e}")),
     }

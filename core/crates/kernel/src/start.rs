@@ -670,6 +670,7 @@ mod tests {
 
     #[test]
     fn a_shipped_dll_gets_its_tls_and_its_start_up_calls() {
+        let _serial = crate::physical::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("xsemu-start-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("first.dll"), xsemu_loader::testpe::Builder::sample().build()).unwrap();

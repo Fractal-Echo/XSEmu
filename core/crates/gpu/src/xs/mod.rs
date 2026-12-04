@@ -57,6 +57,7 @@ mod pipeline;
 pub mod pipeline_stats;
 #[cfg(windows)]
 mod queue;
+pub mod rawviews;
 #[cfg(windows)]
 mod resource;
 pub mod rootsig;

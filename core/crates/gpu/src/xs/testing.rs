@@ -1543,6 +1543,116 @@ mod resources {
         }
     }
 
+    /// A buffer placed on title memory all mapped, whose pages the title then remaps, one to other bytes and one to
+    /// nothing: it follows its mapping, and the directory points translated shaders at the bytes mapped there now and
+    /// at nothing where nothing is, also once bytes it left are mapped back.
+    #[test]
+    fn a_buffer_remapped_under_points_the_directory_at_its_pages_now() {
+        use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows::Win32::System::Memory::*;
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        use xsemu_memory::sections::{self, Section};
+
+        let Some(d) = title_device() else { return };
+        const PIECE: usize = 0x10_0000;
+        const TOTAL: usize = 3 * PIECE;
+        // SAFETY: a pagefile section and a placeholder split in three, all ours.
+        let (section, base) = unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT, 0, TOTAL as u32, None).unwrap();
+            let base = VirtualAlloc2(None, None, TOTAL, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None);
+            assert!(!base.is_null());
+            for i in 0..2 {
+                VirtualFree(base.add(i * PIECE), PIECE, VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | MEM_PRESERVE_PLACEHOLDER.0)).unwrap();
+            }
+            (section, base as u64)
+        };
+        let s = Section { id: base, handle: section.0 as isize, size: TOTAL as u64 };
+        let piece = |i: usize| base + (i * PIECE) as u64;
+        let view = |i: usize, offset: usize| {
+            // SAFETY: the section's bytes from `offset` over placeholder piece `i`, ours.
+            let v = unsafe {
+                MapViewOfFile3(
+                    section,
+                    None,
+                    Some(piece(i) as *const c_void),
+                    offset as u64,
+                    PIECE,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE.0,
+                    None,
+                )
+            };
+            assert_eq!(v.Value as u64, piece(i));
+            assert!(sections::insert(piece(i), PIECE as u64, s, offset as u64));
+        };
+        let unview = |i: usize| {
+            sections::remove(piece(i), PIECE as u64);
+            let at = MEMORY_MAPPED_VIEW_ADDRESS { Value: piece(i) as *mut c_void };
+            // SAFETY: our view, put back as a placeholder.
+            unsafe { UnmapViewOfFile2(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER).unwrap() };
+        };
+        view(0, 0);
+        view(1, PIECE);
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreatePlacedResourceX's shape, over two pieces, both mapped.
+        let hr = unsafe { f(d.as_raw(), base, &buffer(2 * PIECE as u64), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
+        if hr == 0x8000_4001_u32 as i32 {
+            skip("this host's D3D12 cannot open a section as a heap");
+        } else {
+            let placed = take(hr, out);
+            // SAFETY: a live resource of ours.
+            let buffer = unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(placed.as_raw()) }.unwrap();
+            assert!(buffer.inner.whole(), "one host buffer while its pages stay");
+            let directory = super::bindless_of(&d);
+            let dev = &crate::xs::entry::device().unwrap().inner;
+            let into = |at: u64| dev.chunks.open(&dev.gpu.device, &dev.bindless, at, PIECE as u64).unwrap().1;
+
+            unview(0);
+            view(0, 2 * PIECE);
+            unview(1);
+            crate::xs::resource::remapped_under(base, 2 * PIECE as u64);
+            assert!(!buffer.inner.whole(), "it follows its mapping");
+            assert_eq!(u64::from(directory.lookup(piece(0)).offset), into(piece(0)), "shaders reach the bytes mapped there now");
+            assert_eq!(directory.lookup(piece(1)), crate::xs::bindless::Entry::UNMAPPED, "and nothing where nothing is");
+
+            unview(0);
+            view(0, 0);
+            crate::xs::resource::remapped_under(base, PIECE as u64);
+            assert_eq!(u64::from(directory.lookup(piece(0)).offset), into(piece(0)), "and the bytes mapped back where they were");
+            let runs = buffer.inner.hosts().len();
+            for offset in [2 * PIECE, 0] {
+                unview(0);
+                view(0, offset);
+                crate::xs::resource::remapped_under(base, PIECE as u64);
+                assert_eq!(u64::from(directory.lookup(piece(0)).offset), into(piece(0)), "each time");
+            }
+            assert_eq!(buffer.inner.hosts().len(), runs, "one run per mapping it has had, not one per remap");
+            drop(placed);
+            crate::xs::entry::tests::assert_no_debug_errors();
+        }
+        for i in 0..3 {
+            if sections::views(piece(i), PIECE as u64).is_some() {
+                unview(i);
+            }
+        }
+        // SAFETY: our section and placeholder pieces, which nothing uses any more.
+        unsafe {
+            CloseHandle(section).unwrap();
+            for i in 0..3 {
+                let _ = VirtualFree(piece(i) as *mut c_void, 0, MEM_RELEASE);
+            }
+        }
+    }
+
     #[test]
     fn a_buffer_placed_across_views_of_one_section_is_that_memory() {
         use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -5527,10 +5637,10 @@ mod page_pools {
         *device(&d).remap.lock().unwrap() = xsemu_memory::pages::remap;
     }
 
-    /// A remap under a live buffer placed on title memory is refused whole: the buffer's host
-    /// resources and directory entries name the pages mapped there when it was made.
+    /// A remap under a live buffer placed on title memory runs, as on the console, and the buffer
+    /// follows its mapping from then on: its host buffer named the pages mapped there when it was made.
     #[test]
-    fn a_remap_under_a_live_placed_buffer_is_refused() {
+    fn a_remap_under_a_live_placed_buffer_runs_and_the_buffer_follows_its_mapping() {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
 
         use crate::xs::abi::IID_RESOURCE;
@@ -5558,14 +5668,16 @@ mod page_pools {
         *device(&d).remap.lock().unwrap() = |_: &[Remap]| Ok(());
         let q = queue(&d, 0);
         let clear: unsafe extern "system" fn(*mut c_void, u64, u32, u32) -> Hresult = call(q.as_raw(), "ClearPageMappingsX");
+        // SAFETY: a live resource of ours.
+        let buffer = unsafe { downcast::<crate::xs::resource::Resource>(placed.as_raw()) }.unwrap();
+        assert!(buffer.inner.whole(), "one host buffer while its pages stay");
         // SAFETY: the method's shape.
-        unsafe {
-            assert_eq!(clear(q.as_raw(), region.base(), 2, 0), E_NOTIMPL, "the buffer's page among the remapped");
-            assert_eq!(clear(q.as_raw(), region.base() + 2 * PAGE, 2, 0), S_OK, "past the buffer");
-        }
-        drop(placed);
+        unsafe { assert_eq!(clear(q.as_raw(), region.base() + 2 * PAGE, 2, 0), S_OK, "past the buffer") };
+        assert!(buffer.inner.whole(), "a remap past it leaves it alone");
         // SAFETY: as above.
-        assert_eq!(unsafe { clear(q.as_raw(), region.base(), 2, 0) }, S_OK, "the buffer gone, the remap runs");
+        unsafe { assert_eq!(clear(q.as_raw(), region.base(), 2, 0), S_OK, "the buffer's page among the remapped") };
+        assert!(!buffer.inner.whole(), "it follows its mapping from then on");
+        drop(placed);
     }
 }
 
