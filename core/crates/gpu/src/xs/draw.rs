@@ -465,7 +465,7 @@ impl Source {
         // SAFETY: the title's resource pointer.
         let r = &unsafe { downcast::<Resource>(raw) }.ok_or("not a resource the Core made")?.inner;
         let (least, len) = len;
-        if at + least > r.desc.Width {
+        if at.checked_add(least).is_none_or(|end| end > r.desc.Width) {
             return Err(format!("{least:#x} bytes at {at:#x} run past its {:#x}", r.desc.Width));
         }
         let covering = |len: u64| Some(r.pieces(at, len)).filter(|p| p.iter().map(|(.., n)| n).sum::<u64>() == len);
