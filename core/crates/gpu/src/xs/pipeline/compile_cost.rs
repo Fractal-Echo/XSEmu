@@ -52,6 +52,11 @@ fn cost(device: &Device, file: &[u8], compile: bool) -> Result<Cost, String> {
         }
         Pipeline::Graphics { registers, pipeline, vertex, pixel, others } => {
             let mesh = others[0].is_some();
+            if let Ok(want) = std::env::var("XSEMU_EXP_PRIMITIVE")
+                && (want == "mesh") != mesh
+            {
+                return Err("not the experiment's primitive".into());
+            }
             let primitive = match others[0] {
                 Some((code, metadata)) => serialized::Primitive::Mesh(code, metadata),
                 None => serialized::Primitive::Vertex(vertex.0, vertex.1),
@@ -151,7 +156,28 @@ fn cache_experiment(
             .and_then(|p| unsafe { p.GetCachedBlob() }.ok())
             .map(|b| unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()) } == &blob[..]);
         println!("EXP skip {skip:?} blob-first {first}: blob {} bytes, again {r:?}, a second blob the same {same:?}", blob.len());
+        if std::env::var_os("XSEMU_EXP_BRIEF").is_some() {
+            break;
+        }
     }
+    let stream: Vec<u8> = subs.iter().flat_map(|(_, b)| b.clone()).collect();
+    let library = || -> Result<String, String> {
+        let e = |what: &'static str| move |e: windows::core::Error| format!("{what} {:#x}", e.code().0);
+        let d1: ID3D12Device1 = host.cast().map_err(e("ID3D12Device1"))?;
+        let made = make(&stream).map_err(e("made"))?;
+        // SAFETY (all): plain calls on live objects with buffers that outlive them.
+        let empty: ID3D12PipelineLibrary = unsafe { d1.CreatePipelineLibrary(&[]) }.map_err(e("empty library"))?;
+        unsafe { empty.StorePipeline(windows::core::w!("p"), &made) }.map_err(e("store"))?;
+        let mut bytes = vec![0u8; unsafe { empty.GetSerializedSize() }];
+        unsafe { empty.Serialize(&mut bytes) }.map_err(e("serialize"))?;
+        let lib: ID3D12PipelineLibrary1 = unsafe { d1.CreatePipelineLibrary(&bytes) }.map_err(e("library from bytes"))?;
+        let mut w: Vec<u64> = stream.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: w.len() * 8, pPipelineStateSubobjectStream: w.as_mut_ptr().cast() };
+        let t = Instant::now();
+        let _p: ID3D12PipelineState = unsafe { lib.LoadPipeline(windows::core::w!("p"), &desc) }.map_err(e("load"))?;
+        Ok(format!("{} bytes, loaded in {:.1} ms", bytes.len(), t.elapsed().as_secs_f64() * 1e3))
+    };
+    println!("EXP library: {:?}", library());
 }
 
 /// The process's private bytes now.
