@@ -5069,6 +5069,13 @@ mod compute {
                 clear_uint(raw, first, first, memory.as_raw(), &[0x1122_3344, 0, 0, 0], 0, std::ptr::null());
                 clear_float(raw, first + 32, first + 32, memory.as_raw(), &[2.5, 0.0, 0.0, 0.0], 0, std::ptr::null());
                 clear_uint(raw, first + 64, first + 64, memory.as_raw(), &[7, 7, 7, 7], 0, std::ptr::null());
+            }
+            // SAFETY: the title device is ours.
+            let bindless = &unsafe { crate::xs::com::downcast::<crate::xs::device::Device>(d.as_raw()) }.unwrap().inner.bindless;
+            let stale = bindless.take_stale();
+            assert!(stale.contains(&first) && stale.contains(&(first + 32)), "the cleared slots are mirrored again: {stale:x?}");
+            // SAFETY: as above.
+            unsafe {
                 barrier(raw, 1, &crate::xs::commands::Barrier::transition(memory.as_raw(), 0xffff_ffff, 0x8, 0x800));
                 copy(raw, back.as_raw(), 0, memory.as_raw(), 0, 512);
             }

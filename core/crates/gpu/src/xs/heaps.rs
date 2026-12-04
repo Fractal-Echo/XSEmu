@@ -122,6 +122,9 @@ struct State {
     /// Slots that hold a view but found the pool full, by address: mirrored again at the next
     /// sync, and later in the same one once a pair is given back.
     starved: BTreeSet<u64>,
+    /// Slots, by address, whose write twin a UAV clear wrote: mirrored again at the next sync whatever their bytes, so
+    /// the twin can't keep a view the title's bytes no longer name.
+    cleared: BTreeSet<u64>,
     /// Whether a pair was given back since the starved slots were last retried.
     freed: bool,
     /// The host samplers the console's sampler slots name.
@@ -164,6 +167,7 @@ pub struct Bindless {
 pub struct ClearViews {
     pub gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
     twin: D3D12_CPU_DESCRIPTOR_HANDLE,
+    address: u64,
     index: u32,
     pair: u32,
     /// The entry's twin writes the view was made against.
@@ -310,6 +314,7 @@ impl Bindless {
                 pairs: HashMap::new(),
                 twin_writes: HashMap::new(),
                 starved: BTreeSet::new(),
+                cleared: BTreeSet::new(),
                 freed: false,
                 tables: Tables::default(),
                 samplers: Tables::default(),
@@ -423,6 +428,7 @@ impl Bindless {
         let mut s = self.lock();
         s.freed = false;
         let mut stale: BTreeSet<u64> = std::mem::take(&mut s.starved);
+        stale.append(&mut s.cleared);
         stale.extend(s.dependents.take_stale());
         stale.into_iter().collect()
     }
@@ -678,6 +684,7 @@ impl Bindless {
         Some(ClearViews {
             gpu: self.gpu_handle(pair + self.uav_offset),
             twin: self.cpu_handle(pair + self.uav_offset),
+            address,
             index,
             pair,
             writes,
@@ -688,9 +695,9 @@ impl Bindless {
 
     /// Runs `clear` with the CPU view of `views`, made in the clear descriptor, which no other clear touches until
     /// `clear` returns. The view is copied into the slot's write twin first: the host requires the two descriptors of
-    /// a clear to be identical, which a copy makes them byte for byte. The twin then names what the title's bytes name
-    /// now: the same view when the slot is current, else the view the next sync, before the list runs, would give it
-    /// anyway. The copy and `clear` run under the lock the mirror writes twins under, so no sync rewrites the twin
+    /// a clear to be identical, which a copy makes them byte for byte. The twin then names what the title's bytes named
+    /// when the clear read them, and the slot is marked for the next sync to mirror again whatever its bytes, so the
+    /// twin names what they name by then before the list runs. The copy and `clear` run under the lock the mirror writes twins under, so no sync rewrites the twin
     /// between them. `None`, with nothing run, when the twin was written since the title's bytes were read for
     /// [`Bindless::clear_views`] (other than by its own first mirror) or the slot lost its pair: the view may be older
     /// than what a sync put there.
@@ -700,12 +707,13 @@ impl Bindless {
         let cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
         // SAFETY: the slot's view, in our CPU-only descriptor, held under its lock.
         unsafe { self.device.CreateUnorderedAccessView(&views.resource, None, Some(&views.desc), cpu) };
-        let state = self.lock();
+        let mut state = self.lock();
         if state.pairs.get(&views.index) != Some(&views.pair) || state.twin_writes.get(&views.index).copied().unwrap_or(0) != views.writes {
             return None;
         }
         // SAFETY: from our CPU-only descriptor into the slot's own twin, which the mirror writes only under this lock.
         unsafe { self.device.CopyDescriptorsSimple(1, views.twin, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        state.cleared.insert(views.address);
         Some(clear(cpu))
     }
 
