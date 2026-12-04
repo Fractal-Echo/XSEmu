@@ -721,6 +721,63 @@ fn samples_translate_to_valid_dxil() {
     }
 }
 
+/// Static S#s the code builds with 64-bit scalar operations, as a compiler may: `s_bfm_b64`, the 64-bit shifts and
+/// bitwise operations and `s_not_b64`, each register one half of a 64-bit result. Each folds to its words, a definition
+/// several operands reach once (sixteen `s_or_b64`s of a pair with itself), but a value made through more definitions
+/// than the fold looks through (300 `s_add_u32`s) is refused.
+#[test]
+fn static_samplers_built_with_64_bit_operations_translate_to_valid_dxil() {
+    use crate::container::native::{RootParam, RootType};
+    let param = |root, user_data, slot| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot };
+    let pair = |r: u8| Operand::Sgpr(r);
+    for wave in [Wave::W32, Wave::W64] {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        a.sop2("s_bfm_b64", pair(40), Operand::Int(4), Operand::Int(36));
+        a.sop2("s_lshr_b64", pair(42), pair(40), Operand::Int(36));
+        a.sop1("s_not_b64", pair(44), pair(42));
+        a.sop2("s_and_b64", pair(42), pair(44), Operand::Literal(0x9_0000));
+        a.sop2("s_xor_b64", pair(46), pair(40), pair(40));
+        a.sop2("s_orn2_b64", pair(46), pair(46), pair(44));
+        a.sop2("s_andn2_b64", pair(46), pair(46), Operand::Int(3));
+        a.sop2("s_lshl_b64", pair(46), pair(46), Operand::Int(30));
+        a.sop2("s_or_b64", pair(48), pair(46), pair(40));
+        a.sop1("s_mov_b64", pair(50), pair(42));
+        a.image("image_sample_lz", 4, 0, 8, 40, 0xF, 1);
+        a.image("image_sample_lz", 8, 0, 8, 48, 0xF, 1);
+        let mut p = cs(a.finish(), 8);
+        p.wave = wave;
+        p.layout = vec![param(RootType::Table, 4, 1), param(RootType::ResourceHeap, 6, 2)];
+        let t = translate(&p).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(t.samplers, [[0, 0xF0, 0x9_0000, 0], [0, 0xF3, 0x9_0000, 0]], "{wave:?}");
+        check(&format!("samplers-64-bit-{wave:?}"), &t);
+    }
+    let program = |body: &dyn Fn(&mut crate::testing::Asm)| {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        a.sop1("s_mov_b64", pair(40), Operand::Literal(0x9_0000));
+        a.sop1("s_mov_b64", pair(42), Operand::Int(0));
+        body(&mut a);
+        a.image("image_sample_lz", 4, 0, 8, 40, 0xF, 1);
+        let mut p = cs(a.finish(), 8);
+        p.layout = vec![param(RootType::Table, 4, 1), param(RootType::ResourceHeap, 6, 2)];
+        translate(&p).map(|t| t.samplers)
+    };
+    let shared = program(&|a| {
+        for _ in 0..16 {
+            a.sop2("s_or_b64", pair(40), pair(40), pair(40));
+        }
+    });
+    assert_eq!(shared.map_err(|e| e.to_string()), Ok(vec![[0x9_0000, 0, 0, 0]]));
+    let long = program(&|a| {
+        for _ in 0..300 {
+            a.sop2("s_add_u32", pair(40), pair(40), Operand::Int(0));
+        }
+    });
+    let e = long.expect_err("a value made through more definitions than the fold looks through");
+    assert!(e.to_string().ends_with("written by s_add_u32"), "{e}");
+}
+
 /// Descriptors read through a table whose address the program takes from root constants (root slot 0, `s0`-`s2`): an S#
 /// through constant 2 with a high half the code sets and an SGPR offset, an S# through constants 0 and 1 (a 64-bit
 /// address), a T# through constant 2, and S#s through both. Each lists its table for the binder: one table of a parameter
