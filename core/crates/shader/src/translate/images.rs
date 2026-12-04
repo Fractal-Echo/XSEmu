@@ -45,13 +45,15 @@
 //! T#'s number format (in the SGPRs the load filled): UINT and SINT formats go through an integer view, every other
 //! format through a float one (a float image's atomics as compare-exchanges). A load gives the channels `dmask` picks,
 //! in order, to `v[vdata]` on, and a store writes the ones it picks, the rest 0; with D16 16 bits each, two to a VGPR,
-//! and with A16 the address likewise; a compared sample's one result is each channel it picks. Refused by name:
+//! and with A16 the address likewise, all but its leading VGPRs: texel offsets, a reference and derivatives stay
+//! 32-bit (16-bit derivatives are the `_g16` forms, as LLVM lowers them on targets that have those) and a bias is a
+//! half in its own VGPR's low half. A compared sample's one result is each channel it picks. Refused by name:
 //! `image_load_mip` from an image the program also stores to or may (a write view is one mip), a sample from an image
 //! the program also stores to, a sample with derivatives the program gives, a compared one with a bias, or one with
 //! texel offsets, from one a store may reach through another descriptor, a gather from one it also stores to, a gather
 //! with texel offsets from one a store may reach through another descriptor, a gather of other than one channel, at a
 //! level other than the constant 0 or at a level from derivatives or a bias, a sample with texel offsets, a compared
-//! sample with a bias or derivatives (shader model 6.8), a compared or offset access with A16 addresses, a load beside
+//! sample with a bias or derivatives (shader model 6.8), a load beside
 //! a store through a T# at an SGPR offset, loads and stores of cube images and every access to a multisampled one, TFE
 //! and LWE, 64-bit and D16 atomics, and the atomics DXIL has no operation for (`inc`, `dec` and the float ones).
 
@@ -558,14 +560,8 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         if s.compare && !s.gather && m.dim == 2 {
             return Err(Refusal::Form(op, "a compared sample of a 3D image"));
         }
-        if (s.compare || s.offset) && m.a16 {
-            return Err(Refusal::Form(op, "a compared or offset sample or gather with A16 addresses"));
-        }
     }
     let lod = sampled.map(|s| s.lod);
-    if matches!(lod, Some(Lod::Implicit { .. } | Lod::Gradients)) && m.a16 {
-        return Err(Refusal::Form(op, "a sample with a bias or derivatives in A16 addresses"));
-    }
     if matches!(lod, Some(Lod::Implicit { .. })) && !matches!(cx.program.stage, HwStage::Ps | HwStage::Cs) {
         return Err(Refusal::Form(op, "a sample with implicit derivatives outside a pixel or compute program"));
     }
@@ -614,7 +610,10 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
         cx.bitcast(v, cx.t.f32)
     };
     let offsets = offset.then(|| texel_offsets(cx, regs[0]));
-    let bias = bias.then(|| float_at(cx, regs[usize::from(offset)]));
+    let bias = bias.then(|| match m.a16 {
+        true => components(cx, &regs[usize::from(offset)..], 1, true, true)[0],
+        false => float_at(cx, regs[usize::from(offset)]),
+    });
     let reference = compared.then(|| float_at(cx, regs[lead - 1]));
     let gradients: Vec<Value> = regs[lead..lead + gradients].iter().map(|&r| float_at(cx, r)).collect();
     let address = components(cx, &regs[lead + gradients.len()..], comps, m.a16, sampling);
@@ -796,8 +795,8 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
 /// `v[vdata]` on.
 fn lod_query(cx: &mut Ctx<'_, '_>, m: &Mimg) -> Result<()> {
     let op = Op::ImageGetLod;
-    if m.tfe || m.lwe || m.d16 || m.a16 {
-        return Err(Refusal::Form(op, "TFE, LWE, D16 or A16"));
+    if m.tfe || m.lwe || m.d16 {
+        return Err(Refusal::Form(op, "TFE, LWE or D16"));
     }
     if !matches!(cx.program.stage, HwStage::Ps | HwStage::Cs) {
         return Err(Refusal::Form(op, "a level-of-detail query outside a pixel or compute program"));
@@ -811,11 +810,12 @@ fn lod_query(cx: &mut Ctx<'_, '_>, m: &Mimg) -> Result<()> {
         2 => 3,
         _ => return Err(Refusal::Form(op, "a level-of-detail query of a multisampled image")),
     };
+    let n = if m.a16 { spatial.div_ceil(2) } else { spatial };
     let regs: Vec<u32> = match m.nsa {
-        true => m.vaddr.iter().take(spatial).map(|&r| r.into()).collect(),
-        false => (0..spatial as u32).map(|i| u32::from(m.vaddr[0]) + i).collect(),
+        true => m.vaddr.iter().take(n).map(|&r| r.into()).collect(),
+        false => (0..n as u32).map(|i| u32::from(m.vaddr[0]) + i).collect(),
     };
-    if regs.len() < spatial || regs.iter().any(|&r| r > 255) || u32::from(m.vdata) + m.dmask.count_ones() > 256 {
+    if regs.len() < n || regs.iter().any(|&r| r > 255) || u32::from(m.vdata) + m.dmask.count_ones() > 256 {
         return Err(Refusal::Form(op, "VGPRs past v255"));
     }
     let t: Vec<Value> = (0..5).map(|k| cx.get(Slot::from(m.srsrc) + k)).collect();
@@ -850,14 +850,13 @@ fn lod_query(cx: &mut Ctx<'_, '_>, m: &Mimg) -> Result<()> {
     let unnormalized = cx.b.cmp(Pred::INe, unnormalized, none);
     let unnormalized = if m.unorm { cx.b.module.i1(true) } else { unnormalized };
     let (mut major, mut minor) = (cx.f32(0.0), cx.f32(0.0));
-    for (c, &r) in regs.iter().enumerate() {
+    let coords = components(cx, &regs, spatial, m.a16, true);
+    for (c, &v) in coords.iter().enumerate() {
         let size = [width, height, depth][c];
         let size = cx.b.bin(BinOp::Add, size, one);
         let size = float(cx, size);
         let unit = cx.f32(1.0);
         let scale = cx.b.select(unnormalized, unit, size);
-        let v = cx.get(cx.vgpr(r as u8));
-        let v = cx.bitcast(v, cx.t.f32);
         let lanes: Vec<Value> = (0..3)
             .map(|lane| {
                 let lane = cx.i32(lane);
