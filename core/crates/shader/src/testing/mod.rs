@@ -82,6 +82,21 @@ pub fn take_op_costs() -> Vec<(&'static str, u64, u64)> {
     costs
 }
 
+/// Whether translations keep, for each descriptor they can't place, its refusal and how its registers were made
+/// ([`take_shapes`]).
+pub(crate) static SHAPES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static SHAPES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps, in every translation from now on, how each descriptor it can't place was made, or stops.
+pub fn set_shapes(on: bool) {
+    SHAPES_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What [`set_shapes`] kept, emptied.
+pub fn take_shapes() -> Vec<String> {
+    std::mem::take(&mut *SHAPES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// The tests' layout of a linear image (swizzle mode 0): rows of `width` texels padded to 256 bytes, slices and layers
 /// to 512, as D3D12's copy footprints are. Only the tests' images are laid out this way; the console's own layouts are
 /// the gpu crate's.
