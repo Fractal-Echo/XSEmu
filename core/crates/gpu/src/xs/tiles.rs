@@ -42,24 +42,25 @@ impl<H> Default for Book<H> {
 }
 
 impl<H> Book<H> {
-    /// `count` tiles, in runs of at most a heap: each run in the first heap with room for it in a row, else in a
-    /// heap `make` makes. Nothing is taken when a heap can't be made.
+    /// `count` tiles, from the free runs of the heaps there are first, in order, and the rest from heaps `make`
+    /// makes: a subresource's tiles needn't be in a row, so no free tile is left behind while a heap is made.
+    /// Nothing is taken when a heap can't be made.
     pub fn take<E>(&mut self, count: usize, mut make: impl FnMut() -> Result<H, E>) -> Result<Vec<Range>, E> {
         let mut out = Vec::new();
         let mut before: Vec<(usize, Option<u64>)> = Vec::new();
         let mut left = count;
         while left > 0 {
-            let n = left.min(HEAP_TILES);
             let found = self.slots.iter_mut().enumerate().find_map(|(i, s)| {
                 let s = s.as_mut()?;
-                let first = s.units.take(n)?;
+                let (first, n) = s.units.take_up_to(left)?;
                 before.push((i, s.emptied.take()));
-                Some((i, first))
+                Some((i, first, n))
             });
-            let (heap, first) = match found {
+            let (heap, first, n) = match found {
                 Some(at) => at,
                 None => match make() {
                     Ok(heap) => {
+                        let n = left.min(HEAP_TILES);
                         let mut units = Units::with(HEAP_TILES);
                         let first = units.take(n).expect("a fresh heap holds a heap's tiles");
                         let slot = Slot { heap, units, emptied: None };
@@ -73,7 +74,7 @@ impl<H> Book<H> {
                                 self.slots.len() - 1
                             }
                         };
-                        (i, first)
+                        (i, first, n)
                     }
                     Err(e) => {
                         self.give(&out, 0);
@@ -418,7 +419,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tiles_are_taken_in_heap_sized_runs_and_heaps_made_only_when_none_has_room() {
+    fn free_tiles_are_taken_before_a_heap_is_made() {
         let mut book: Book<u32> = Book::default();
         let mut made = 0;
         let mut make = || -> Result<u32, ()> {
@@ -428,10 +429,17 @@ mod tests {
         assert_eq!(book.take(3, &mut make).unwrap(), [Range { heap: 0, first: 0, count: 3 }]);
         assert_eq!(
             book.take(HEAP_TILES + 2, &mut make).unwrap(),
-            [Range { heap: 1, first: 0, count: HEAP_TILES }, Range { heap: 0, first: 3, count: 2 }]
+            [Range { heap: 0, first: 3, count: HEAP_TILES - 3 }, Range { heap: 1, first: 0, count: 5 }]
         );
         assert_eq!(book.heaps(), 2);
         assert_eq!(book.heap(1), Some(&2));
+        book.give(&[Range { heap: 0, first: 10, count: 4 }], 0);
+        assert_eq!(
+            book.take(6, &mut make).unwrap(),
+            [Range { heap: 0, first: 10, count: 4 }, Range { heap: 1, first: 5, count: 2 }],
+            "a gap left in one heap, then the next heap's free tiles"
+        );
+        assert_eq!(book.heaps(), 2);
     }
 
     #[test]
