@@ -295,7 +295,7 @@ impl Ctx<'_, '_> {
             let row = self.i32((dword / 4).into());
             let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[b1, row]);
             let remap = self.b.extract_value(row, dword % 4);
-            self.heap_view(remap, shape::STRUCTURED_BUFFER, false, 4, false)
+            self.heap_view(remap, shape::STRUCTURED_BUFFER, false, 8, false)
         });
         let samplers = self.program.blocks.iter().flat_map(|b| &b.insts).any(|i| super::images::reads_sampler(i.op)).then(|| {
             let remap = self.b.extract_value(row, 2);
@@ -357,14 +357,15 @@ impl Ctx<'_, '_> {
         self.op_call("dx.op.annotateHandle", 216, self.t.handle, &[self.t.handle, props_ty], RN, &[h, props])
     }
 
-    /// The `ResourceDescriptorHeap` index of the write view whose read view is at `read`.
-    pub(super) fn write_view(&mut self, read: Value) -> Value {
-        let Memory { bindings, .. } = self.memory.expect("the prologue binds b1 in a program with images");
-        let ret = self.b.module.ty(Type::Struct(Some("dx.types.CBufRet.i32".into()), vec![self.t.i32; 4]));
-        let row = self.i32(0);
-        let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[bindings, row]);
-        let offset = self.b.extract_value(row, 3);
-        self.b.bin(BinOp::Add, read, offset)
+    /// The `ResourceDescriptorHeap` index of the write view at remap position `at` (the entry's `.y`), read once per
+    /// wave.
+    pub(super) fn write_view(&mut self, at: Value) -> Value {
+        let Memory { remap, .. } = self.memory.expect("the prologue binds b1 in a program with images");
+        let remap = remap.expect("the prologue binds the resource remap in a program with images");
+        let four = self.i32(4);
+        let entry = self.raw_load(remap, at, Some(four), 1);
+        let entry = self.b.extract_value(entry, 0);
+        self.op_call("dx.op.waveReadLaneFirst.i32", 118, self.t.i32, &[self.t.i32], NU, &[entry])
     }
 
     /// The directory entry of the page holding `address` (i64).
