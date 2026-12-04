@@ -400,11 +400,15 @@ pub struct Allocator {
     /// Descriptor tables outside the shader-visible heaps its lists bound: the newest by address and kind, and the
     /// ones they replaced, which lists recorded before may still read; all given back when the title resets it.
     loose: Mutex<Loose>,
+    /// The descriptors of the UAV clears its lists recorded ([`super::heaps::ClearViews::pair`]), given back when the
+    /// title resets it.
+    clears: Mutex<Vec<u32>>,
 }
 
 impl Drop for Allocator {
     fn drop(&mut self) {
         self.free_loose();
+        self.free_clears();
     }
 }
 
@@ -457,6 +461,18 @@ impl Allocator {
         }
     }
 
+    /// Holds a UAV clear's descriptors until the reset.
+    pub fn hold_clear(&self, pair: u32) {
+        self.clears.lock().unwrap_or_else(|e| e.into_inner()).push(pair);
+    }
+
+    fn free_clears(&self) {
+        let pairs = std::mem::take(&mut *self.clears.lock().unwrap_or_else(|e| e.into_inner()));
+        if !pairs.is_empty() {
+            self.device.inner.bindless.free_clears(pairs);
+        }
+    }
+
     fn free_loose(&self) {
         let loose = std::mem::take(&mut *self.loose.lock().unwrap_or_else(|e| e.into_inner()));
         for t in loose.newest.into_values().chain(loose.replaced) {
@@ -477,6 +493,7 @@ impl Allocator {
             stamps: Mutex::default(),
             blocks: Mutex::default(),
             loose: Mutex::default(),
+            clears: Mutex::default(),
         })
     }
 
@@ -622,6 +639,8 @@ unsafe extern "system" fn reset(p: This) -> Hresult {
                 unsafe { (*p).inner.gather.lock().unwrap_or_else(|e| e.into_inner()).rewind() };
                 // SAFETY: as above.
                 unsafe { (*p).inner.free_loose() };
+                // SAFETY: as above.
+                unsafe { (*p).inner.free_clears() };
                 // SAFETY: as above.
                 unsafe { (*p).inner.stamps.lock().unwrap_or_else(|e| e.into_inner()).used = 0 };
                 // SAFETY: as above.

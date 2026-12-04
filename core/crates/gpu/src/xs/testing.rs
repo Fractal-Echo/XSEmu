@@ -5036,7 +5036,7 @@ mod compute {
             // SAFETY: the title device is ours.
             let bindless = &unsafe { crate::xs::com::downcast::<crate::xs::device::Device>(d.as_raw()) }.unwrap().inner.bindless;
             let stale = bindless.take_stale();
-            assert!(stale.contains(&first) && stale.contains(&(first + 32)), "the cleared slots are mirrored again: {stale:x?}");
+            assert!(!stale.contains(&first) && !stale.contains(&(first + 32)), "clears leave the slots' views alone: {stale:x?}");
             // SAFETY: as above.
             unsafe {
                 barrier(raw, 1, &crate::xs::commands::Barrier::transition(memory.as_raw(), 0xffff_ffff, 0x8, 0x800));
@@ -5051,26 +5051,28 @@ mod compute {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
-    /// A buffer UAV clear's slot keeps the pair the clear took through the sync of the submit that runs it, so no other
-    /// slot can take those descriptors before the clear reads them, and the clear still writes its value.
+    /// A UAV clear runs on descriptors of its own, held by the list's allocator: the slot it clears takes no pair (a V#
+    /// never does), and a sync before the submit, with a texture mirrored into a new slot meanwhile, can't take the
+    /// clear's descriptors, so the clear still writes its value.
     #[test]
-    fn a_buffer_clears_descriptors_stay_its_own_until_it_runs() {
+    fn a_clear_runs_on_descriptors_of_its_own() {
+        use crate::xs::heaps::NULL_PAIR;
         let Some(d) = crate::xs::entry::tests::private_device() else { return };
         let memory = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer_uav(256), 0x8);
         let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400);
-        let (_heap, first) = descriptor_heap(&d, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1);
+        let tex = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(64), 0);
+        let (_heap, first) = descriptor_heap(&d, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2);
         let uav: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const crate::xs::views::UavDesc, u64) =
             call(d.as_raw(), "CreateUnorderedAccessView");
+        let srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const crate::xs::views::SrvDesc, u64) =
+            call(d.as_raw(), "CreateShaderResourceView");
         let view = crate::xs::views::UavDesc { format: 39, dimension: 1, view: [0, 0, 64, 0, 0, 0, 1, 0] };
-        // SAFETY: the method's shape, into the heap's descriptor.
+        // SAFETY: the method's shape, into the heap's first descriptor.
         unsafe { uav(d.as_raw(), memory.as_raw(), std::ptr::null_mut(), &view, first) };
         // SAFETY: the title device is ours.
         let device = unsafe { crate::xs::com::downcast::<crate::xs::device::Device>(d.as_raw()) }.unwrap();
         let bindless = &device.inner.bindless;
         let slot = bindless.resolve(first);
-        device.inner.sync_descriptors();
-        assert_eq!(bindless.host_index(slot), crate::xs::heaps::NULL_PAIR, "a V# takes no pair from the sync");
-        let mut pair = 0;
         run(&d, DIRECT, |l| {
             let raw = l.as_raw();
             let clear: unsafe extern "system" fn(
@@ -5084,16 +5086,16 @@ mod compute {
             ) = call(raw, "ClearUnorderedAccessViewUint");
             // SAFETY: the method's shape; the view's CPU handle is its slot, as a console heap's is.
             unsafe { clear(raw, first, first, memory.as_raw(), &[0x5566_7788, 0, 0, 0], 0, std::ptr::null()) };
-            pair = bindless.host_index(slot);
-            assert_ne!(pair, crate::xs::heaps::NULL_PAIR, "the clear took a pair");
+            // SAFETY: the method's shape, into the heap's second descriptor.
+            unsafe { srv(d.as_raw(), tex.as_raw(), std::ptr::null(), first + 32) };
             device.inner.sync_descriptors();
-            assert_eq!(bindless.host_index(slot), pair, "kept through the sync before the submit");
+            assert_eq!(bindless.host_index(slot), NULL_PAIR, "the cleared V#'s slot takes no pair");
+            assert_ne!(bindless.host_index(bindless.resolve(first + 32)), NULL_PAIR, "the texture mirrored meanwhile does");
             transition(l, &memory, 0x8, 0x800);
             let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) = call(raw, "CopyBufferRegion");
             // SAFETY: the method's shape.
             unsafe { copy(raw, back.as_raw(), 0, memory.as_raw(), 0, 256) };
         });
-        assert_eq!(bindless.host_index(slot), pair, "and through the submit's own");
         // SAFETY: a mapped readback buffer of 256 bytes the GPU is done with.
         let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 64) };
         assert!(got.iter().all(|&v| v == 0x5566_7788), "{:#x?}", &got[..4]);
