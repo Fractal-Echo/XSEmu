@@ -60,6 +60,8 @@ pub use binder::{Binder, HostLookup, MakeTrap, Route, Tally};
 pub use dlls::{Found, TitleDlls};
 pub use exports::{Export, Exports, family};
 pub use modules::{GameRuntime, Source, file_name, game_runtime, is_bare_name, set_game_runtime, shipped_dlls, source};
+#[cfg(windows)]
+pub use physical::set_commit_on_use;
 
 use xsemu_settings::{Apply, Def, Kind};
 
@@ -78,6 +80,14 @@ pub const SETTINGS: &[Def] = &[
         label: "Unimplemented calls",
         help: "A diagnostic. stop: a call the Core doesn't implement stops the title with its name. log: the call is logged and counted, and returns its family's failure (E_NOTIMPL, FALSE with ERROR_CALL_NOT_IMPLEMENTED, ...), so one run lists the stops ahead.",
         kind: Kind::Choice { options: unimplemented::Mode::OPTIONS, default: 0 },
+        apply: Apply::Restart,
+    },
+    Def {
+        id: "memory.commit_on_use",
+        group: "System",
+        label: "Commit memory on use",
+        help: "on: the title's physical pages are reserved, and each is committed (and counted) the first time anything uses it. off: each section of them is committed whole when the title allocates it, as a reference.",
+        kind: Kind::Bool { default: true },
         apply: Apply::Restart,
     },
 ];

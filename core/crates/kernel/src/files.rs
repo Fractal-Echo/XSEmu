@@ -51,6 +51,8 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn ReadFile(file: isize, buffer: *mut c_void, len: u32, read: *mut u32, overlapped: *mut c_void) -> i32;
     fn ReadFileEx(file: isize, buffer: *mut c_void, len: u32, overlapped: *mut c_void, routine: *const c_void) -> i32;
+    fn WriteFile(file: isize, buffer: *const c_void, len: u32, written: *mut u32, overlapped: *mut c_void) -> i32;
+    fn WriteFileEx(file: isize, buffer: *const c_void, len: u32, overlapped: *mut c_void, routine: *const c_void) -> i32;
     fn ReadProcessMemory(process: isize, from: *const c_void, into: *mut c_void, len: usize, read: *mut usize) -> i32;
     fn GetFullPathNameW(name: *const u16, len: u32, buffer: *mut u16, file_part: *mut *mut u16) -> u32;
     fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *const c_void, disposition: u32, flags: u32, template: isize) -> isize;
@@ -121,7 +123,12 @@ pub fn exports() -> Vec<Export> {
         ("SetFileInformationByHandle", set_file_information_by_handle as *const () as u64),
     ];
     let io = [("DeviceIoControl", device_io_control as *const () as u64)];
-    let reads = [("ReadFile", read_file as *const () as u64), ("ReadFileEx", read_file_ex as *const () as u64)];
+    let reads = [
+        ("ReadFile", read_file as *const () as u64),
+        ("ReadFileEx", read_file_ex as *const () as u64),
+        ("WriteFile", write_file as *const () as u64),
+        ("WriteFileEx", write_file_ex as *const () as u64),
+    ];
     let ucrt: [(&'static str, u64); 4] = [
         ("fopen", fopen as *const () as u64),
         ("_wfopen", wfopen as *const () as u64),
@@ -486,6 +493,21 @@ extern "system" fn read_file(file: isize, buffer: *mut c_void, len: u32, read: *
         held.until(overlapped as u64, finished(overlapped));
     }
     ok
+}
+
+/// `WriteFile`, the host's, with the buffer's pages committed first where they are committed on use
+/// (`xsemu_memory::commit`): the OS reads it from the kernel, which can't commit a page by touching it.
+extern "system" fn write_file(file: isize, buffer: *const c_void, len: u32, written: *mut u32, overlapped: *mut c_void) -> i32 {
+    xsemu_memory::commit::range(buffer as u64, u64::from(len));
+    // SAFETY: the host's WriteFile with the title's own arguments.
+    unsafe { WriteFile(file, buffer, len, written, overlapped) }
+}
+
+/// `WriteFileEx`, as [`write_file`].
+extern "system" fn write_file_ex(file: isize, buffer: *const c_void, len: u32, overlapped: *mut c_void, routine: *const c_void) -> i32 {
+    xsemu_memory::commit::range(buffer as u64, u64::from(len));
+    // SAFETY: the host's WriteFileEx with the title's own arguments.
+    unsafe { WriteFileEx(file, buffer, len, overlapped, routine) }
 }
 
 /// `ReadFileEx`, as [`read_file`]: a read it starts always finishes later.
