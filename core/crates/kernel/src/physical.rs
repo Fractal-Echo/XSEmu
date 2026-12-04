@@ -944,6 +944,7 @@ pub(crate) mod tests {
     /// asked.
     #[test]
     fn free_pages_are_given_when_no_new_section_fits() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut p = Physical::default();
         let pages = p.allocate(64, false, 64 * PAGE).expect("a section of 64");
         assert!(pages.windows(2).all(|w| w[1] == w[0] + 1));
