@@ -34,7 +34,21 @@ pub(super) fn takes(op: Op) -> bool {
 
 pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
     let name = op.name();
-    let round = cx.round16()?;
+    let exact = matches!(
+        name,
+        "v_min_f16"
+            | "v_max_f16"
+            | "v_min3_f16"
+            | "v_max3_f16"
+            | "v_med3_f16"
+            | "v_floor_f16"
+            | "v_ceil_f16"
+            | "v_trunc_f16"
+            | "v_rndne_f16"
+            | "v_frexp_mant_f16"
+    );
+    let rounds = !exact && !matches!(name, "v_cvt_f32_f16" | "v_pack_b32_f16") && !name.contains("16_f16");
+    let round = if rounds { cx.round16()? } else { Round::NearestEven };
     let s = |cx: &mut Ctx<'_, '_>, i| src(cx, v, i);
     let r = match name {
         "v_add_f16" | "v_sub_f16" | "v_subrev_f16" if round != Round::NearestEven => {

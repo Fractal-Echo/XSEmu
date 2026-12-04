@@ -35,8 +35,8 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
         return mix(cx, op, v);
     }
     let float = name.ends_with("_f16");
-    let round = if float { cx.round16()? } else { Round::NearestEven };
     let stem = name.strip_prefix("v_pk_").ok_or(Refusal::Op(op))?;
+    let round = if float && !matches!(stem, "min_f16" | "max_f16") { cx.round16()? } else { Round::NearestEven };
     let n = op.sources();
     if !float && (v.neg | v.neg_hi) != 0 {
         return Err(Refusal::Form(op, "negated integer halves"));

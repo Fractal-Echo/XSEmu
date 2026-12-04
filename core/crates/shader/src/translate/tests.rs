@@ -230,6 +230,7 @@ fn hardware_registers_are_tracked_or_refused_with_their_values() {
     };
     let add = || vop(VAddF16, ValuEnc::Vop2, 2, &[Vgpr(0), Vgpr(1)]);
     run(branch(vec![nop(), Item::I(sopp(SRoundMode, 0)), add()])).unwrap();
+    run(branch(vec![vop(VMinF16, ValuEnc::Vop2, 2, &[Vgpr(0), Vgpr(1)]), vop(VCvtF32F16, ValuEnc::Vop1, 3, &[Vgpr(2)])])).unwrap();
     refused(branch(vec![add()]), "v_add_f16 with fp16 rounding that differs by the path to it");
     refused(branch(vec![k(SGetregB32, Sgpr(4), hw(1, 2, 2))]), "s_getreg_b32 of hwreg 1 [2:4] reads float mode bits no write set");
     refused(
