@@ -483,6 +483,7 @@ impl Bindless {
             null_view: NULL_PAIR,
             reserved: [0; 2],
             vertex_buffers: [[0; 4]; xsemu_shader::binding::VERTEX_BUFFER_SLOTS as usize],
+            known_runs: Default::default(),
         }
     }
 

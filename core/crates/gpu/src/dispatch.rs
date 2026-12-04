@@ -44,7 +44,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{GUID, HSTRING, Interface, PCSTR, w};
-use xsemu_shader::binding::{Bindings, PLAIN_SAMPLERS, TABLES};
+use xsemu_shader::binding::{Bindings, KnownRun, PLAIN_SAMPLERS, TABLES};
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Domain, Owner, charge};
 
@@ -414,7 +414,7 @@ impl Warp {
         for (v, given) in vertex_buffers.iter_mut().zip(bound.vertex_buffers) {
             *v = *given;
         }
-        let bindings = Bindings {
+        let mut bindings = Bindings {
             directory_top: TOP,
             directory: DIRECTORY,
             sampler_remap: REMAP,
@@ -427,10 +427,15 @@ impl Warp {
             null_view: NULL_VIEW,
             reserved: [0; 2],
             vertex_buffers,
+            known_runs: Default::default(),
         };
         let reads = if bound.remap.is_empty() { &[NULL_VIEW][..] } else { bound.remap };
         let resource_remap: Vec<[u32; 2]> = reads.iter().map(|&r| [r, r + UAV_OFFSET]).collect();
         let directory = packed.directory(MEMORY_VIEW, MEMORY_UAV);
+        for (entry, &(address, bytes)) in bindings.known_runs.iter_mut().zip(bound.known_runs) {
+            let (srv, uav, delta) = directory.run_covering(address, bytes).unwrap_or((NULL_VIEW, NULL_VIEW + UAV_OFFSET, 0));
+            *entry = KnownRun { srv, uav, delta, reserved: 0 };
+        }
         let mut entries: Vec<Entry> = directory.blocks.iter().flatten().copied().collect();
         if entries.is_empty() {
             entries.push(Entry::UNMAPPED);
@@ -715,7 +720,8 @@ struct Dispatch<'a> {
 /// in `images`. With no remap, the remap is one entry naming the null pair. `samplers` are the S#s of the program's
 /// static samplers (`Translated::samplers`), sampler `i` made at `SamplerDescriptorHeap[i]` and its twin without a
 /// depth comparison `PLAIN_SAMPLERS` above it; with none, both places hold a point sampler. `vertex_buffers` are a
-/// draw's V#s, slot by slot from 0, in `b1` (`Bindings::vertex_buffers`).
+/// draw's V#s, slot by slot from 0, in `b1` (`Bindings::vertex_buffers`). `known_runs` are the ranges of `b1`'s known
+/// runs, entry by entry, each the run of packed pages that holds it (or the null pair where one doesn't).
 #[derive(Clone, Copy, Debug)]
 pub struct Bound<'a> {
     pub tables: [u32; TABLES],
@@ -723,11 +729,12 @@ pub struct Bound<'a> {
     pub images: &'a [Image],
     pub samplers: &'a [[u32; 4]],
     pub vertex_buffers: &'a [[u32; 4]],
+    pub known_runs: &'a [(u64, u64)],
 }
 
 impl Default for Bound<'_> {
     fn default() -> Self {
-        Bound { tables: [UNRESOLVED; TABLES], remap: &[], images: &[], samplers: &[], vertex_buffers: &[] }
+        Bound { tables: [UNRESOLVED; TABLES], remap: &[], images: &[], samplers: &[], vertex_buffers: &[], known_runs: &[] }
     }
 }
 
