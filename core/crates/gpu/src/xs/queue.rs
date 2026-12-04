@@ -137,6 +137,8 @@ pub struct Queue {
 pub struct Submitted {
     fence: ID3D12Fence,
     issued: AtomicU64,
+    /// Held from a submit's count to its signal's send, so the counts reach the submit thread in order.
+    order: Mutex<()>,
 }
 
 // SAFETY: host fences are free-threaded.
@@ -185,7 +187,7 @@ impl Queue {
         let present_fence: ID3D12Fence = unsafe { device.inner.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
         // SAFETY: a valid device.
         let fence: ID3D12Fence = unsafe { device.inner.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
-        let submitted = Arc::new(Submitted { fence, issued: AtomicU64::new(0) });
+        let submitted = Arc::new(Submitted { fence, issued: AtomicU64::new(0), order: Mutex::new(()) });
         device.inner.add_queue(&submitted);
         let (tx, rx) = channel::<Op>();
         let submit = host.clone();
@@ -521,6 +523,7 @@ unsafe extern "system" fn execute_lists(p: This, count: u32, lists: *const *mut 
             Err(e) => eprintln!("xsemu-core: d3d12_xs: ExecuteCommandLists: {e}"),
         }
     }
+    let _order = q.submitted.order.lock().unwrap_or_else(|e| e.into_inner());
     let n = q.submitted.issued.fetch_add(1, Ordering::AcqRel) + 1;
     q.send(Op::Execute(batches));
     q.send(Op::Signal(q.submitted.fence.clone(), n));
