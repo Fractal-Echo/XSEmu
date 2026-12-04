@@ -80,6 +80,8 @@ pub use fence::signal_from_cpu as signal_fence;
 pub use frame::{Plane, ScreenFrame};
 #[cfg(windows)]
 pub use queue::presents;
+#[cfg(windows)]
+pub use resource::set_window;
 
 /// What the title presents, for the Core's presenter: its frames in order behind their host
 /// fences, and the flips it reports back to the title's frame pacing.

@@ -1360,7 +1360,10 @@ mod resources {
             copy(PIECE, 2 * PIECE);
             assert!(bytes_at(piece(1)).iter().chain(&bytes_at(piece(2))).all(|&b| b == 0x11), "the page mapped since");
             let directory = super::bindless_of(&d);
-            assert_eq!(u64::from(directory.lookup(piece(1)).offset), PIECE as u64, "shaders reach the page's section bytes");
+            // The page's place in the window it's reached through: the open window holding its bytes.
+            let dev = &crate::xs::entry::device().unwrap().inner;
+            let into = |at: u64| dev.chunks.open(&dev.gpu.device, &dev.bindless, at, PIECE as u64).unwrap().1;
+            assert_eq!(u64::from(directory.lookup(piece(1)).offset), into(piece(1)), "shaders reach the page's section bytes");
 
             unview(1);
             view(1, 3 * PIECE);
@@ -1369,7 +1372,7 @@ mod resources {
             copy(PIECE, PIECE);
             assert!(bytes_at(piece(3)).iter().all(|&b| b == 0x77), "the copy lands in the section bytes mapped there now");
             assert!(bytes_at(piece(2)).iter().all(|&b| b == 0x11), "and nowhere else");
-            assert_eq!(u64::from(directory.lookup(piece(1)).offset), 3 * PIECE as u64, "and shaders reach the bytes mapped there now");
+            assert_eq!(u64::from(directory.lookup(piece(1)).offset), into(piece(1)), "and shaders reach the bytes mapped there now");
             drop(placed);
             crate::xs::entry::tests::assert_no_debug_errors();
         }
@@ -3088,10 +3091,10 @@ mod device_family {
         use windows::Win32::System::Memory::*;
         use xsemu_memory::sections::{self, Section};
 
-        use crate::xs::resource::WINDOW;
+        let window = crate::xs::resource::window_grid();
 
         let Some(_d) = title_device() else { return };
-        let total = 3 * WINDOW;
+        let total = 3 * window;
         // SAFETY: a pagefile section and a view of all of it, ours.
         let (section, base) = unsafe {
             let section = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT, 0, total as u32, None).unwrap();
@@ -3103,22 +3106,22 @@ mod device_family {
         assert!(sections::insert(base, total, s, 0));
         let dev = &crate::xs::entry::device().unwrap().inner;
         let open = |at: u64, len: u64| dev.chunks.open(&dev.gpu.device, &dev.bindless, base + at, len);
-        let Ok((first, into)) = open(WINDOW + 0x100, 8) else {
+        let Ok((first, into)) = open(window + 0x100, 8) else {
             skip("this host's D3D12 cannot open a section as a heap");
             return;
         };
-        assert_eq!((first.size, into), (WINDOW, 0x100), "one window, from its grid line");
-        let (across, into) = open(2 * WINDOW - 0x1000, 0x2000).unwrap();
-        assert_eq!((across.size, into), (2 * WINDOW, WINDOW - 0x1000), "both windows the range crosses");
+        assert_eq!((first.size, into), (window, 0x100), "one window, from its grid line");
+        let (across, into) = open(2 * window - 0x1000, 0x2000).unwrap();
+        assert_eq!((across.size, into), (2 * window, window - 0x1000), "both windows the range crosses");
         assert!(!std::sync::Arc::ptr_eq(&first, &across));
-        let (again, into) = open(2 * WINDOW + 0x100, 8).unwrap();
+        let (again, into) = open(2 * window + 0x100, 8).unwrap();
         assert!(std::sync::Arc::ptr_eq(&across, &again), "an open window that covers it");
-        assert_eq!(into, WINDOW + 0x100);
+        assert_eq!(into, window + 0x100);
         let (last, into) = open(0x200, 8).unwrap();
-        assert_eq!((last.size, into), (WINDOW, 0x200));
+        assert_eq!((last.size, into), (window, 0x200));
         assert!(open(total - 8, 16).is_err(), "past the section's end");
 
-        let page = base + WINDOW;
+        let page = base + window;
         let held_first = first.hold(page, 0x100, 0).unwrap();
         let held_across = across.hold(page, 0x100, 0).unwrap();
         assert!(held_first.is_some() && held_across.is_some());
