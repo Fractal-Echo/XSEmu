@@ -197,6 +197,55 @@ fn the_reference_stores_as_the_console_does() {
 }
 
 #[test]
+fn the_reference_counts_a_waves_lanes_into_an_lds_dword_once() {
+    for case in cases().into_iter().filter(|c| c.name.starts_with("counter-lds-")) {
+        let lanes = case.wave.lanes();
+        let sparse = lanes / 2;
+        let low16 = 16 * (lanes / 32);
+        for g in 0..case.groups {
+            for t in 0..lanes {
+                let d = dump_of(&case, g, t);
+                let first = if t % 8 < 4 { 1000 } else { 7 };
+                let consumed = if t % 32 < 16 { 1000 + sparse + lanes } else { 7 };
+                let want = [first, 1000 + sparse, consumed, 0, 1000 + sparse + lanes - low16];
+                assert_eq!(d, want, "{} group {g} thread {t}", case.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_reference_packs_two_16_bit_results_from_32_bit_sources() {
+    let case = cases().into_iter().find(|c| c.name == "pack16-32").unwrap();
+    for t in [0u32, 1, 5, 17, 31, 40, 63] {
+        let (x, y) = (t.wrapping_mul(0x9E37_79B9), t.wrapping_mul(0x85EB_CA6B));
+        let a = t as f32 * 0.05 - 1.5;
+        let b = 1.5 - a;
+        let (p, q) = ((t << 10).wrapping_sub(32000), 40000u32.wrapping_sub((t << 10).wrapping_sub(32000)));
+        let norm = |f: f32, signed: bool| {
+            let (lo, scale) = if signed { (-1.0, 32767.0) } else { (0.0, 65535.0) };
+            let f = if f.is_nan() { lo } else { f.clamp(lo, 1.0) };
+            (f * scale).round_ties_even() as i32 as u32 & 0xFFFF
+        };
+        let pair = |lo: u32, hi: u32| lo | hi << 16;
+        let sat_u = |w: u32| w.min(0xFFFF);
+        let sat_i = |w: u32| (w as i32).clamp(-0x8000, 0x7FFF) as u32 & 0xFFFF;
+        let (fx, fy) = (f32::from_bits(x), f32::from_bits(y));
+        let want = [
+            pair(norm(fx, true), norm(fy, true)),
+            pair(norm(fx, false), norm(fy, false)),
+            pair(norm(a, true), norm(b, true)),
+            pair(norm(a, false), norm(b, false)),
+            pair(sat_u(x), sat_u(y)),
+            pair(sat_i(x), sat_i(y)),
+            pair(sat_u(p), sat_u(q)),
+            pair(sat_i(p), sat_i(q)),
+        ];
+        assert_eq!(dump_of(&case, 0, t), want, "thread {t}");
+    }
+}
+
+#[test]
 fn the_reference_takes_16_bit_halves_and_keeps_the_other_half() {
     let case = cases().into_iter().find(|c| c.name == "int16-32").unwrap();
     for t in [0u32, 1, 5, 17, 31, 40, 63] {

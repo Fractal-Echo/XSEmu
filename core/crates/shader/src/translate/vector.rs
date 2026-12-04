@@ -119,7 +119,11 @@ fn plain(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
         return Err(Refusal::Form(op, "16-bit halves"));
     }
     let half = name.contains("f16") || name.contains("16_") || name.ends_with("16");
-    if half && !compare16 && !matches!(name, "v_cvt_pkrtz_f16_f32" | "v_sad_u16") {
+    let packs = matches!(
+        name,
+        "v_cvt_pkrtz_f16_f32" | "v_cvt_pknorm_i16_f32" | "v_cvt_pknorm_u16_f32" | "v_cvt_pk_i16_i32" | "v_cvt_pk_u16_u32" | "v_sad_u16"
+    );
+    if half && !compare16 && !packs {
         return Err(Refusal::Op(op));
     }
     if let Some(rest) = name.strip_prefix("v_cmpx_").or_else(|| name.strip_prefix("v_cmp_")) {
