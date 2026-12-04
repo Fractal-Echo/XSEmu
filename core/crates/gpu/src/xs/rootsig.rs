@@ -268,7 +268,7 @@ impl Fit {
     /// so they hold the constants the signature declares and no more. A signature that indexes a heap directly
     /// (`CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`, `SAMPLER_HEAP_DIRECTLY_INDEXED`) has the console's driver pass that
     /// heap's 32-bit address in the user SGPR after the parameters', the resource heap's first, where the metadata
-    /// doesn't place it itself; each takes a root slot past the signature's parameters. A heap whose SGPR would be
+    /// doesn't place it itself; each takes a root slot past the signature's parameters and the layout's. A heap whose SGPR would be
     /// past the stage's user SGPRs isn't one the program reads.
     pub fn apply(&self, layout: &[RootParam], stage: HwStage) -> Vec<RootParam> {
         let mut out: Vec<RootParam> = layout
@@ -279,7 +279,7 @@ impl Fit {
             })
             .collect();
         let mut next = out.iter().map(|p| u32::from(p.user_data) + p.sgprs).max().unwrap_or(0);
-        let mut slot = self.constants.len();
+        let mut slot = out.iter().map(|p| usize::from(p.slot) + 1).fold(self.constants.len(), usize::max);
         for (wanted, root) in [(self.resource_heap, RootType::ResourceHeap), (self.sampler_heap, RootType::SamplerHeap)] {
             if !wanted || out.iter().any(|p| p.root == root) {
                 continue;
