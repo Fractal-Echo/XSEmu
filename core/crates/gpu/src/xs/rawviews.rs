@@ -13,8 +13,8 @@
 
 use std::collections::HashMap;
 
-/// A resource description's bytes.
-pub type Desc = [u64; 7];
+/// A resource description's fields, packed.
+pub type Desc = [u64; 6];
 
 enum Stage<S> {
     /// Retired since the last descriptor sync began.
@@ -100,8 +100,8 @@ impl<T, S: Clone> RawViews<T, S> {
 mod tests {
     use super::*;
 
-    const A: Desc = [1, 0, 0, 0, 0, 0, 0];
-    const B: Desc = [2, 0, 0, 0, 0, 0, 0];
+    const A: Desc = [1, 0, 0, 0, 0, 0];
+    const B: Desc = [2, 0, 0, 0, 0, 0];
 
     #[test]
     fn a_texture_at_an_address_another_took_is_released_once_a_sync_is_past_it_and_its_work_done() {

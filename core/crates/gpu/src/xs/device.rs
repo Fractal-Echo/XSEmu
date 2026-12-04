@@ -99,6 +99,18 @@ pub struct Device {
 
 const _: () = assert!(size_of::<DeviceFields>() == 0x58 - 0x10);
 
+/// A resource description's fields, packed without its padding, which holds whatever the title's memory had there.
+fn desc_key(d: &D3D12_RESOURCE_DESC) -> Desc {
+    [
+        d.Dimension.0 as u32 as u64 | u64::from(d.Layout.0 as u32) << 32,
+        d.Alignment,
+        d.Width,
+        u64::from(d.Height) | u64::from(d.DepthOrArraySize) << 32 | u64::from(d.MipLevels) << 48,
+        u64::from(d.Format.0 as u32) | u64::from(d.SampleDesc.Count) << 32,
+        u64::from(d.SampleDesc.Quality) | u64::from(d.Flags.0 as u32) << 32,
+    ]
+}
+
 /// Each queue's fence and the submit count it reaches once the work given to it by some moment is done.
 type Work = Vec<(ID3D12Fence, u64)>;
 
@@ -137,17 +149,14 @@ impl Device {
     /// Makes sure a resource of the Core's holds `address` as `desc` describes it, for a placed
     /// raw view of title memory the title made no resource for.
     fn raw_backing(&self, device: ComPtr<Device>, desc: &D3D12_RESOURCE_DESC, address: u64) {
-        // SAFETY: the description is 56 plain bytes.
-        let key = unsafe { std::mem::transmute_copy::<D3D12_RESOURCE_DESC, Desc>(desc) };
+        let key = desc_key(desc);
         let buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
         let mut views = self.raw_views.lock().unwrap_or_else(|e| e.into_inner());
         if views.holds(address, &key, buffer) {
             return;
         }
         // A view of a texture the title made there as it describes sees the title's own, whose writes it must see.
-        // SAFETY: as above.
-        let same = |r: &ComPtr<Resource>| unsafe { std::mem::transmute_copy::<D3D12_RESOURCE_DESC, Desc>(&r.inner.desc) } == key;
-        if !buffer && super::resource::texture_at(address).is_some_and(|r| same(&r)) {
+        if !buffer && super::resource::texture_at(address).is_some_and(|r| desc_key(&r.inner.desc) == key) {
             return;
         }
         let _scope = owner_scope(Owner::GpuObjects);
