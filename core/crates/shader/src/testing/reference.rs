@@ -2215,7 +2215,7 @@ impl State {
             return err(format!("{name} with SDWA isn't in the reference"));
         }
         if let Some(dpp) = &v.dpp {
-            let vop = matches!(v.enc, Some(ValuEnc::Vop1 | ValuEnc::Vop2));
+            let vop = matches!(v.enc, Some(ValuEnc::Vop1 | ValuEnc::Vop2 | ValuEnc::Vopc));
             if !vop || name.contains("_co_") || name.contains("lane") || name.contains("f64") {
                 return err(format!("{name} with DPP isn't in the reference"));
             }

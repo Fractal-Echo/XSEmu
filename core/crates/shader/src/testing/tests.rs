@@ -465,6 +465,11 @@ fn the_reference_reads_dpp_sources_as_rdna2_does() {
         );
         let sel = (0x05_39BE >> (3 * (l % 8))) & 7;
         assert_eq!(d[11], at(l / 8 * 8 + sel), "dpp8 fetch_inactive, lane {t}");
+        let lt = |src: u32| f32::from_bits(src) < f32::from_bits(at(l));
+        let written = (0b0101 >> (l / 16)) & 1 != 0 && (0b1010 >> (i / 4)) & 1 != 0 && on(quad);
+        assert_eq!(d[12], u32::from(written && lt(at(quad))), "v_cmp_lt_f32 quad_perm masked, lane {t}");
+        let shl3 = if i + 3 < 16 && on(l + 3) { at(l + 3) } else { 0 };
+        assert_eq!(d[13], if lt(shl3) { 1 } else { marker }, "v_cmpx_lt_f32 row_shl:3 bound_ctrl, lane {t}");
     }
 }
 

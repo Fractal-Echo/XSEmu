@@ -696,11 +696,15 @@ impl Asm {
         self.inst(o, Fields::Valu(v));
     }
 
-    /// A VOP1 or VOP2 operation whose source 0 is read through `dpp`.
+    /// A VOP1, VOP2 or VOPC operation whose source 0 is read through `dpp` (a compare into VCC, `v_cmpx` into EXEC).
     pub fn dpp(&mut self, name: &str, vdst: u8, src: &[Operand], dpp: crate::isa::Dpp) {
         let o = op(name);
-        let enc = if o.format() == crate::isa::Format::Vop1 { ValuEnc::Vop1 } else { ValuEnc::Vop2 };
-        let mut v = Valu { enc: Some(enc), vdst, dpp: Some(dpp), ..Valu::default() };
+        let (enc, sdst) = match o.format() {
+            crate::isa::Format::Vop1 => (ValuEnc::Vop1, None),
+            crate::isa::Format::Vopc => (ValuEnc::Vopc, Some(if name.starts_with("v_cmpx") { Operand::ExecLo } else { Operand::VccLo })),
+            _ => (ValuEnc::Vop2, None),
+        };
+        let mut v = Valu { enc: Some(enc), vdst, sdst, dpp: Some(dpp), ..Valu::default() };
         for (i, s) in src.iter().enumerate() {
             v.src[i] = Some(*s);
         }
@@ -2699,7 +2703,7 @@ fn dpp_cases() -> Vec<Case> {
         .map(|(wave, name, pairs)| {
             let mut a = Asm::new();
             a.v("v_mul_lo_u32", 1, &[Vgpr(0), Literal(0x0101_0101)]);
-            for k in 0..dpps.len() as u8 {
+            for k in 0..dpps.len() as u8 + 2 {
                 a.v("v_mov_b32", 2 + k, &[Literal(0xDEAD_0000)]);
             }
             a.sop1("s_mov_b32", ExecLo, Literal(exec as u32));
@@ -2709,10 +2713,18 @@ fn dpp_cases() -> Vec<Case> {
             for (k, d) in dpps.iter().enumerate() {
                 a.dpp("v_mov_b32", 2 + k as u8, &[Vgpr(1)], *d);
             }
+            let (compared, kept) = (2 + dpps.len() as u8, 3 + dpps.len() as u8);
+            a.dpp("v_cmp_lt_f32", 0, &[Vgpr(1), Vgpr(1)], row(0x1B, false, false, 0b0101, 0b1010));
+            a.v3("v_cndmask_b32", compared, None, &[Int(0), Int(1), VccLo], 0, 0);
+            let b = if wave == Wave::W64 { "b64" } else { "b32" };
+            a.sop1(&format!("s_mov_{b}"), Sgpr(40), ExecLo);
+            a.dpp("v_cmpx_lt_f32", 0, &[Vgpr(1), Vgpr(1)], row(0x103, false, true, 0xF, 0xF));
+            a.v("v_mov_b32", kept, &[Int(1)]);
+            a.sop1(&format!("s_mov_{b}"), ExecLo, Sgpr(40));
             if pairs {
                 a.v("v_readlane_b32", 30, &[Vgpr(1), Int(40)]);
             }
-            let dump: Vec<Operand> = (1..2 + dpps.len() as u8).map(Vgpr).collect();
+            let dump: Vec<Operand> = (1..4 + dpps.len() as u8).map(Vgpr).collect();
             Case {
                 pixel: None,
                 name: name.into(),
