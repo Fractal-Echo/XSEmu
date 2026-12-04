@@ -207,6 +207,8 @@ fn main_loop(
                     eprintln!("xsemu-core: gpu.shader_cache: {e}");
                 }
             }
+            let window: Key<u32> = store.key("gpu.section_window").map_err(invalid)?;
+            xsemu_gpu::xs::set_window(xsemu_gpu::SECTION_WINDOW_BYTES[store.get(window) as usize]);
             xsemu_kernel::set_commit_on_use(store.get(store.key::<bool>("memory.commit_on_use").map_err(invalid)?));
             let runtime: Key<u32> = store.key("kernel.gameruntime").map_err(invalid)?;
             xsemu_kernel::set_game_runtime(xsemu_kernel::GameRuntime::from_choice(store.get(runtime)));
