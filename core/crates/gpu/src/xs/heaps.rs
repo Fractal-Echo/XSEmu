@@ -684,16 +684,16 @@ impl Bindless {
     }
 
     /// Brings the host descriptors of the console CBV/SRV/UAV slot at `address` up to date with
-    /// `words`, its bytes: the read view in the slot's host pair and the write twin `uav_offset`
+    /// `words`, its bytes: for a T#, the read view in the slot's host pair and the write twin `uav_offset`
     /// above, the pair taken from the pool the first time the slot holds a view and given back when
-    /// it holds none, its resource remap entry naming it (or [`NULL_PAIR`]). Nothing for an address
+    /// it holds none or a V#, its resource remap entry naming it (or [`NULL_PAIR`]). Nothing for an address
     /// in no shader-visible heap.
     pub fn mirror(&self, address: u64, words: &[u32; 8]) {
         let index = self.resolve(address);
         if index == UNRESOLVED {
             return;
         }
-        self.mirror_slot(index, address, words, true);
+        self.mirror_slot(index, address, words, true, false);
     }
 
     /// The views a UAV clear of the console slot at `address` takes, from the descriptor `read` gives: the slot's write
@@ -722,7 +722,7 @@ impl Bindless {
         let (pair, writes) = match mirrored {
             Some(pair) => (pair, before),
             None => {
-                self.mirror_slot(index, address, &words, true)?;
+                self.mirror_slot(index, address, &words, true, true)?;
                 (*self.lock().pairs.get(&index)?, before + 1)
             }
         };
@@ -766,11 +766,22 @@ impl Bindless {
         Some(clear(cpu))
     }
 
-    /// [`Bindless::mirror`] into resource remap entry `index`. A `tracked` slot is in a mirrored heap: it is noted
+    /// [`Bindless::mirror`] into resource remap entry `index`. Only a T# takes a host pair, since shaders read buffers
+    /// from title memory by address; with `buffers` (a UAV clear, which needs the slot's views) a V# does too, until the
+    /// slot is next mirrored. A `tracked` slot is in a mirrored heap: it is noted
     /// against the memory its descriptor names, to be mirrored again when that changes, and retried once the pool has
     /// room; a loose table's isn't, since it lives only as long as the lists that bound it.
-    fn mirror_slot(&self, index: u32, address: u64, words: &[u32; 8], tracked: bool) -> Option<ID3D12Resource> {
+    fn mirror_slot(&self, index: u32, address: u64, words: &[u32; 8], tracked: bool, buffers: bool) -> Option<ID3D12Resource> {
         let _scope = owner_scope(Owner::GpuObjects);
+        if !buffers && !translate::holds_image(words) {
+            if tracked {
+                self.lock().dependents.named(address, None);
+            }
+            let mut s = self.lock();
+            s.starved.remove(&address);
+            self.release_slot(&mut s, index);
+            return None;
+        }
         let found = RefCell::new(None);
         let looked = std::cell::Cell::new(false);
         let twins = translate::slot(words, |a, buffer| {
@@ -810,13 +821,7 @@ impl Bindless {
         let mut s = self.lock();
         if read.is_none() && write.is_none() {
             s.starved.remove(&address);
-            if let Some(pair) = s.pairs.remove(&index) {
-                s.twin_views.remove(&index);
-                super::activity::slot_changed(s.kinds.remove(&index), None);
-                // SAFETY: inside the resource remap; the entry stops naming the pair before it's freed.
-                unsafe { self.resource_remap.write(index as usize, self.remap_pair(NULL_PAIR)) };
-                s.give_back(pair, 1);
-            }
+            self.release_slot(&mut s, index);
             return None;
         }
         let pair = match s.pairs.get(&index) {
@@ -871,6 +876,17 @@ impl Bindless {
         found.map(|(h, _)| h)
     }
 
+    /// Gives back the host pair of console slot `index`, if it holds one, its remap entry naming the null pair first.
+    fn release_slot(&self, s: &mut State, index: u32) {
+        if let Some(pair) = s.pairs.remove(&index) {
+            s.twin_views.remove(&index);
+            super::activity::slot_changed(s.kinds.remove(&index), None);
+            // SAFETY: inside the resource remap; the entry stops naming the pair before it's freed.
+            unsafe { self.resource_remap.write(index as usize, self.remap_pair(NULL_PAIR)) };
+            s.give_back(pair, 1);
+        }
+    }
+
     /// Gives the descriptor table at `start` that no mirrored heap holds (a title writes console descriptors in its
     /// own memory and binds them as a table) a range of the resource remap, or for a sampler table of the sampler
     /// remap, and mirrors the descriptors it holds now into it. The table is the first `count` descriptors, or as many
@@ -906,7 +922,7 @@ impl Bindless {
                 self.mirror_sampler_slot(base + i as u32, &w);
             } else {
                 let w: [u32; 8] = words[8 * i..8 * i + 8].try_into().unwrap_or_default();
-                held.extend(self.mirror_slot(base + i as u32, start + i as u64 * stride, &w, false));
+                held.extend(self.mirror_slot(base + i as u32, start + i as u64 * stride, &w, false, false));
             }
         }
         Some(LooseTable { base, count, sampler, words, asked, resources, _held: held })
