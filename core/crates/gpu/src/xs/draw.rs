@@ -408,30 +408,58 @@ pub(super) enum Source {
 /// Host states that write: a buffer in one leaves it for `COPY_SOURCE` to be copied from, rather than adding it.
 const WRITE_STATES: i32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
 
+/// What [`Source::plan`] found: the one host buffer holding the bytes, or the pieces to gather and the room they need.
+pub(super) enum Plan {
+    Direct(ID3D12Resource, u64),
+    Gather { pieces: Vec<(ID3D12Resource, u64, u64)>, state: D3D12_RESOURCE_STATES, room: u64, flatten: Option<(Flatten, u32, u32)> },
+}
+
+/// The bytes `ExecuteIndirect` reads for `max` commands `stride` bytes apart whose own arguments are `bytes` long, out of
+/// `available`: every command's stride, as the host's validation counts it, unless the title's buffer ends inside the
+/// last command's padding.
+fn extent(max: u32, stride: u32, bytes: u64, available: u64) -> (u64, u64) {
+    let least = u64::from(max - 1) * u64::from(stride) + bytes;
+    let full = (u64::from(max) * u64::from(stride)).max(least);
+    (least, if full <= available { full } else { least })
+}
+
 impl Source {
-    /// Bytes `[at, at + len)` of the title buffer `raw`, as the host reads them for `ExecuteIndirect`. A buffer on title
+    /// Bytes `[at, at + len)` of the title buffer `raw`, as the host reads them for `ExecuteIndirect` (for tests). A buffer on title
     /// memory mapped out of order or following its mapping is several host buffers; bytes that lie in one are read from
     /// it, and bytes across two or more are copied into a gather buffer of `rec`'s allocator first.
+    #[cfg(test)]
     pub(super) fn of(rec: &Recorder, raw: *mut c_void, at: u64, len: u64) -> Result<Source, String> {
-        Source::read(rec, raw, at, len, None)
+        let plan = Source::plan(raw, at, (len, len), None)?;
+        Ok(Source::ready(rec, vec![plan])?.remove(0))
     }
 
     /// The arguments of `commands` indirect mesh dispatches `stride` bytes apart at `at` in the title buffer `raw`,
     /// always copied into a gather buffer and flattened there into the one row of groups `DispatchMesh` issues.
+    #[cfg(test)]
     pub(super) fn mesh(rec: &Recorder, raw: *mut c_void, at: u64, commands: u32, stride: u32) -> Result<Source, String> {
+        let plan = Source::plan_mesh(rec, raw, at, commands, stride)?;
+        Ok(Source::ready(rec, vec![plan])?.remove(0))
+    }
+
+    /// [`Source::mesh`]'s plan.
+    pub(super) fn plan_mesh(rec: &Recorder, raw: *mut c_void, at: u64, commands: u32, stride: u32) -> Result<Plan, String> {
         if commands > u32::from(u16::MAX) * FLATTEN_GROUP {
             return Err(format!("{commands} commands, past the {} one flattening pass takes", u32::from(u16::MAX) * FLATTEN_GROUP));
         }
         let flatten = rec.device().inner.flatten.get_or_init(|| Flatten::new(&rec.device().inner.gpu.device)).clone()?;
-        let len = u64::from(commands - 1) * u64::from(stride) + Indirect::DispatchMesh.bytes();
-        Source::read(rec, raw, at, len, Some((flatten, commands, stride)))
+        let available = width(raw)?.saturating_sub(at);
+        let len = extent(commands, stride, Indirect::DispatchMesh.bytes(), available);
+        Source::plan(raw, at, len, Some((flatten, commands, stride)))
     }
 
-    fn read(rec: &Recorder, raw: *mut c_void, at: u64, len: u64, flatten: Option<(Flatten, u32, u32)>) -> Result<Source, String> {
+    /// Where the host reads `len.1` bytes at `at` of the title buffer `raw`, of which the first `len.0` must be there:
+    /// in place when one host buffer holds them all and nothing flattens them, else gathered.
+    pub(super) fn plan(raw: *mut c_void, at: u64, len: (u64, u64), flatten: Option<(Flatten, u32, u32)>) -> Result<Plan, String> {
         // SAFETY: the title's resource pointer.
         let r = &unsafe { downcast::<Resource>(raw) }.ok_or("not a resource the Core made")?.inner;
-        if at + len > r.desc.Width {
-            return Err(format!("{len:#x} bytes at {at:#x} run past its {:#x}", r.desc.Width));
+        let (least, len) = len;
+        if at + least > r.desc.Width {
+            return Err(format!("{least:#x} bytes at {at:#x} run past its {:#x}", r.desc.Width));
         }
         let mut pieces = r.pieces(at, len);
         if pieces.is_empty() {
@@ -439,13 +467,30 @@ impl Source {
         }
         if pieces.len() == 1 && flatten.is_none() {
             let (host, offset, _) = pieces.remove(0);
-            return Ok(Source::Direct(host, offset));
+            return Ok(Plan::Direct(host, offset));
         }
-        match rec.gather(len) {
-            Some(Ok(into)) => Ok(Source::Gathered { into, pieces, state: r.host_state_now(), flatten }),
-            Some(Err(e)) => Err(format!("no gather buffer for its {} pieces: {e}", pieces.len())),
-            None => Err("the list is closed".into()),
-        }
+        Ok(Plan::Gather { pieces, state: r.host_state_now(), room: len, flatten })
+    }
+
+    /// The sources of `plans`, recorded in this order: the gathered ones get their room together, so none is taken
+    /// unless all are.
+    pub(super) fn ready(rec: &Recorder, plans: Vec<Plan>) -> Result<Vec<Source>, String> {
+        let rooms: Vec<u64> = plans.iter().filter_map(|p| if let Plan::Gather { room, .. } = p { Some(*room) } else { None }).collect();
+        let mut rooms = match rec.gather(&rooms) {
+            Some(Ok(r)) => r.into_iter(),
+            Some(Err(e)) => return Err(format!("no gather buffer: {e}")),
+            None => return Err("the list is closed".into()),
+        };
+        plans
+            .into_iter()
+            .map(|p| match p {
+                Plan::Direct(host, offset) => Ok(Source::Direct(host, offset)),
+                Plan::Gather { pieces, state, flatten, .. } => {
+                    let into = rooms.next().ok_or("a gather room short")?;
+                    Ok(Source::Gathered { into, pieces, state, flatten })
+                }
+            })
+            .collect()
     }
 
     /// Records the copies (and the flattening) a gathered source needs, then gives the buffer and offset the host reads.
@@ -516,6 +561,12 @@ void main(uint3 id : SV_DispatchThreadID) {
     args.Store3(at, uint3(row <= 65535 ? row : 0, 1, 1));
 }
 ";
+
+/// The width of the title buffer `raw`.
+fn width(raw: *mut c_void) -> Result<u64, String> {
+    // SAFETY: the title's resource pointer.
+    Ok(unsafe { downcast::<Resource>(raw) }.ok_or("not a resource the Core made")?.inner.desc.Width)
+}
 
 /// [`Flatten`]'s threads in a group, as `FLATTEN` declares.
 const FLATTEN_GROUP: u32 = 64;
@@ -618,10 +669,10 @@ unsafe extern "system" fn execute_indirect(
         super::activity::add(super::activity::Count::IndirectDropped, 1);
         return;
     }
-    let len = u64::from(max - 1) * u64::from(s.inner.stride) + kind.bytes();
     let args = match kind {
-        Indirect::DispatchMesh => Source::mesh(rec, arguments, at, max, s.inner.stride),
-        _ => Source::of(rec, arguments, at, len),
+        Indirect::DispatchMesh => Source::plan_mesh(rec, arguments, at, max, s.inner.stride),
+        _ => width(arguments)
+            .and_then(|w| Source::plan(arguments, at, extent(max, s.inner.stride, kind.bytes(), w.saturating_sub(at)), None)),
     };
     let args = match args {
         Ok(a) => a,
@@ -631,7 +682,7 @@ unsafe extern "system" fn execute_indirect(
             return;
         }
     };
-    let counted = match (!count.is_null()).then(|| Source::of(rec, count, count_at, 4)).transpose() {
+    let counted = match (!count.is_null()).then(|| Source::plan(count, count_at, (4, 4), None)).transpose() {
         Ok(c) => c,
         Err(why) => {
             failed(E_NOTIMPL, SITE, || format!("{}: the count: {why}; the commands are dropped", inputs()));
@@ -639,6 +690,16 @@ unsafe extern "system" fn execute_indirect(
             return;
         }
     };
+    let counting = counted.is_some();
+    let mut sources = match Source::ready(rec, std::iter::once(args).chain(counted).collect()) {
+        Ok(s) => s.into_iter(),
+        Err(why) => {
+            failed(E_NOTIMPL, SITE, || format!("{}: {why}; the commands are dropped", inputs()));
+            super::activity::add(super::activity::Count::IndirectDropped, 1);
+            return;
+        }
+    };
+    let (Some(args), counted) = (sources.next(), sources.next().filter(|_| counting)) else { return };
     let Some(((a, a_at), (c, c_at))) = rec.record(|l| {
         let a = args.record(l);
         let c = counted.as_ref().map_or((None, 0), |c| {

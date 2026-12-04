@@ -67,6 +67,7 @@ struct Recording {
 }
 
 /// A gather buffer, the bytes of it the segment used, and the state its last use left it in.
+#[derive(Clone)]
 struct GatherRoom {
     buffer: ID3D12Resource,
     size: u64,
@@ -219,25 +220,31 @@ impl Recorder {
         Some(r.allocator.as_ref()?.inner.staged(data))
     }
 
-    /// Room for `bytes` of indirect arguments in the segment's gather buffer, from the list's allocator
-    /// ([`super::allocator::Allocator::gather_chunk`]); `None` on a closed list. The caller records the copies into it
-    /// on the segment before asking for more room, leaving it in `INDIRECT_ARGUMENT`.
-    pub fn gather(&self, bytes: u64) -> Option<windows::core::Result<Gathered>> {
+    /// Room for each of `lens` bytes of indirect arguments in turn in the segment's gather buffer, from the list's
+    /// allocator ([`super::allocator::Allocator::gather_chunk`]); all or none, and `None` on a closed list. The caller
+    /// records the copies into each, in order, before asking for more room, leaving the buffer in `INDIRECT_ARGUMENT`.
+    pub fn gather(&self, lens: &[u64]) -> Option<windows::core::Result<Vec<Gathered>>> {
         let mut r = self.lock();
         r.current.as_ref()?;
         let allocator = r.allocator.clone()?;
-        let at = r.gather.as_ref().map(|g| (g.used.next_multiple_of(GATHER_ALIGNMENT), g.size));
-        if at.is_none_or(|(at, size)| at + bytes > size) {
-            match allocator.inner.gather_chunk(bytes) {
-                Ok((buffer, size)) => r.gather = Some(GatherRoom { buffer, size, used: 0, state: D3D12_RESOURCE_STATE_COMMON }),
-                Err(e) => return Some(Err(e)),
-            }
+        let mut room = r.gather.clone();
+        let mut out = Vec::with_capacity(lens.len());
+        for &bytes in lens {
+            let g = match room.take() {
+                Some(g) if g.used.next_multiple_of(GATHER_ALIGNMENT) + bytes <= g.size => g,
+                _ => match allocator.inner.gather_chunk(bytes) {
+                    Ok((buffer, size)) => GatherRoom { buffer, size, used: 0, state: D3D12_RESOURCE_STATE_COMMON },
+                    Err(e) => return Some(Err(e)),
+                },
+            };
+            let offset = g.used.next_multiple_of(GATHER_ALIGNMENT);
+            out.push(Gathered { buffer: g.buffer.clone(), offset, before: g.state });
+            room = Some(GatherRoom { used: offset + bytes, state: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, ..g });
         }
-        let g = r.gather.as_mut()?;
-        let offset = g.used.next_multiple_of(GATHER_ALIGNMENT);
-        g.used = offset + bytes;
-        let before = std::mem::replace(&mut g.state, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-        Some(Ok(Gathered { buffer: g.buffer.clone(), offset, before }))
+        if room.is_some() {
+            r.gather = room;
+        }
+        Some(Ok(out))
     }
 
     /// A timestamp query of the list's allocator; `None` on a closed list.
