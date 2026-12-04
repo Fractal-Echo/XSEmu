@@ -502,6 +502,9 @@ unsafe fn make(
     out: *mut *mut c_void,
     mut call: pipeline_stats::Call,
 ) -> Result<Hresult, Refusal> {
+    if expanded == Expanded::Rectangles && reads_halves(&recipe) {
+        return Err((E_NOTIMPL, RECT_HALVES.to_string()));
+    }
     let built = OnceLock::new();
     if !compile::is_lazy() {
         let _ = built.set(Pending::ready(Ok(build(&device, &recipe, compile::is_async())?)));
@@ -522,6 +525,17 @@ unsafe fn make(
         call.made();
     }
     Ok(hr)
+}
+
+/// Why rectangles are refused with a pixel program that reads a 16-bit input: the rectangle geometry shader extrapolates
+/// each output's fourth corner as one 32-bit value, which two packed halves are not.
+const RECT_HALVES: &str =
+    "rectangles with a 16-bit pixel input, whose fourth corner the rectangle geometry shader extrapolates as a 32-bit value";
+
+/// Whether `recipe`'s pixel program reads a 16-bit input.
+fn reads_halves(recipe: &Recipe) -> bool {
+    let Recipe::Graphics(r) = recipe else { return false };
+    r.stages.programs.iter().any(|(_, s)| matches!(&s.native.io, StageIo::Ps { inputs, .. } if inputs.iter().any(|i| i.fp16)))
 }
 
 /// `s` translated and signed for `device`, its time added to the translations.
