@@ -565,7 +565,8 @@ impl Pages {
 
     /// The title set the protection of `[address, address + len)` itself: its watched pages
     /// that aren't written are armed again from what they are now, and written ones keep it as
-    /// the protection they get back.
+    /// the protection they get back. A page that couldn't be read and now can counts as written:
+    /// a fill meanwhile read it as zeros.
     pub fn protected(&mut self, os: &impl Os, address: u64, len: u64) {
         let _scope = owner_scope(Owner::CoreHeap);
         let hit: Vec<(u64, State)> = self.pages.range(span(address, len)).map(|(&a, p)| (a, p.state)).collect();
@@ -575,7 +576,13 @@ impl Pages {
                     self.pages.get_mut(&at).expect("watched").protection = now;
                 }
             } else {
+                let readable = |p: Option<u32>| p.is_some_and(|p| p & 0xff != 0x01 && p & GUARD == 0);
+                let before = self.pages[&at].protection;
+                let unreadable = state == State::Unarmed && !readable(Some(before).filter(|&p| p != 0));
                 self.arm_page(os, at);
+                if unreadable && self.pages[&at].arms > 0 && readable(os.protection(at)) {
+                    self.written.insert(at);
+                }
             }
         }
         self.publish();
@@ -1217,6 +1224,21 @@ mod tests {
         assert_eq!(p.take_all_written(&fake), Vec::<u64>::new());
         assert!(p.written.is_empty(), "taking them all arms it again");
         assert_eq!(fake.protection(B), Some(RO));
+    }
+
+    #[test]
+    fn a_page_the_title_makes_readable_again_counts_as_written() {
+        let fake = os(&[(0x1000, RW)]);
+        let mut p = Pages::default();
+        p.arm(&fake, 0x1000, 0x1000);
+        fake.protect(0x1000, 0x01);
+        p.protected(&fake, 0x1000, 0x1000);
+        assert_eq!(p.take_written(&fake, 0, 0x10000), Vec::<u64>::new(), "no access: nothing to take");
+        fake.protect(0x1000, RW);
+        p.protected(&fake, 0x1000, 0x1000);
+        assert_eq!(fake.protection(0x1000), Some(RO), "armed again");
+        assert_eq!(p.take_written(&fake, 0, 0x10000), [0x1000], "what a fill read as zeros is filled again");
+        assert_eq!(p.take_written(&fake, 0, 0x10000), Vec::<u64>::new());
     }
 
     #[test]

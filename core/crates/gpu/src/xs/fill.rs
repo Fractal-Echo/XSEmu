@@ -13,6 +13,7 @@ use std::ops::Range;
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
 use windows::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -248,12 +249,13 @@ impl Host {
         let mut total = 0u64;
         for (r, pages) in textures {
             let Some(tracked) = &r.inner.fill else { continue };
-            let Some((surface, footprints, end)) = plan(device, &r.inner, pages.as_deref(), total) else { continue };
+            let Some((surface, footprints, end, whole)) = plan(device, &r.inner, pages.as_deref(), total) else { continue };
             if footprints.is_empty() {
                 continue;
             }
             total = end;
-            plans.push((r, tracked.states(), surface, footprints));
+            let copy = (!whole).then(|| readable_copy(r.inner.address, surface.size()));
+            plans.push((r, tracked.states(), surface, footprints, copy));
         }
         if plans.is_empty() {
             return Ok(());
@@ -266,9 +268,12 @@ impl Host {
         // SAFETY: the mapping is `total` bytes and nothing else uses it until the copy is recorded.
         let out = unsafe { std::slice::from_raw_parts_mut(at.cast::<u8>(), total as usize) };
         let untiling = std::time::Instant::now();
-        for (r, _, surface, footprints) in &plans {
-            // SAFETY: `plan` checked that the title's bytes under the texture are readable.
-            let tiled = unsafe { std::slice::from_raw_parts(r.inner.address as *const u8, surface.size() as usize) };
+        for (r, _, surface, footprints, copy) in &plans {
+            let tiled = match copy {
+                Some(copy) => copy.as_slice(),
+                // SAFETY: `plan` found every byte under the texture readable.
+                None => unsafe { std::slice::from_raw_parts(r.inner.address as *const u8, surface.size() as usize) },
+            };
             for (_, _, rows) in footprints {
                 if !untile::untile(surface, tiled, rows, out) {
                     failures::failed(E_INVALIDARG, SITE, || format!("texture at {:#x}, {rows:?}", r.inner.address));
@@ -282,7 +287,7 @@ impl Host {
         let (allocator, list) = unsafe {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-            for (r, states, _, footprints) in &plans {
+            for (r, states, _, footprints, _) in &plans {
                 let host = &r.inner.host;
                 let subresources: Vec<u32> = footprints.iter().map(|(i, ..)| *i).collect();
                 let to = transitions(host, states, &subresources, true);
@@ -325,15 +330,16 @@ impl Host {
 
 /// A texture's console layout and the footprints in the upload buffer, from `base`, of the
 /// subresources to fill: each one's index, footprint and rows; then where the next texture's
-/// start. All of them when `pages` is none, else those whose bytes `pages` (host pages) touch.
-/// None, the reason logged, when the Core can't fill it.
+/// start; and whether every byte under it is readable. All of them when `pages` is none, else
+/// those whose bytes `pages` (host pages) touch. None, the reason logged, when the Core can't
+/// fill it.
 #[allow(clippy::type_complexity)]
 fn plan(
     device: &ID3D12Device,
     r: &Resource,
     pages: Option<&[u64]>,
     base: u64,
-) -> Option<(Surface, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, Rows)>, u64)> {
+) -> Option<(Surface, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, Rows)>, u64, bool)> {
     let surface = match states::texture_surface(console_desc(&r.desc)) {
         Ok(s) if untile::supported(&s) => s,
         Ok(_) => {
@@ -352,10 +358,7 @@ fn plan(
         }
     };
     xsemu_memory::commit::range(r.address, surface.size());
-    if !readable(r.address, surface.size()) {
-        failures::failed(E_INVALIDARG, SITE, || format!("texture at {:#x}: {:#x} bytes not all committed", r.address, surface.size()));
-        return None;
-    }
+    let whole = readable(r.address, surface.size());
     // SAFETY: a valid resource.
     let desc = unsafe { r.host.GetDesc() };
     let mips = u32::from(desc.MipLevels);
@@ -387,7 +390,24 @@ fn plan(
         };
         each.push((i, f, to));
     }
-    Some((surface, each, end))
+    Some((surface, each, end, whole))
+}
+
+/// The `len` bytes at `address`, with zeros for the pages the Core can't read (not committed, or
+/// not readable to the host); once they are, write tracking sees them as written and the texture
+/// is filled again.
+fn readable_copy(address: u64, len: u64) -> Vec<u8> {
+    let mut bytes = vec![0_u8; len as usize];
+    let mut at = address;
+    while at < address + len {
+        let next = ((at & !(PAGE - 1)) + PAGE).min(address + len);
+        let into = &mut bytes[(at - address) as usize..(next - address) as usize];
+        // SAFETY: copies part of one page of this process into `into`, which holds that many
+        // bytes; the call fails instead of faulting where the page can't be read.
+        let _ = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const c_void, into.as_mut_ptr().cast(), into.len(), None) };
+        at = next;
+    }
+    bytes
 }
 
 /// The bytes of the resource mip `mip` of `slice` sits in: its own, or for a mip in the packed tail
@@ -569,5 +589,22 @@ mod tests {
         assert!(!readable(m.at(7), 2 * PAGE), "a page reserved, not committed");
         assert!(!readable(m.at(9), PAGE));
         assert!(!readable(u64::MAX - PAGE, 2 * PAGE), "a range past the address space");
+    }
+
+    #[test]
+    fn a_copy_of_title_memory_has_zeros_where_pages_cant_be_read() {
+        let m = Pages::new(4, 3);
+        for p in 0..3 {
+            // SAFETY: committed read-write pages of ours.
+            unsafe { std::ptr::write_bytes(m.at(p) as *mut u8, p as u8 + 1, PAGE as usize) };
+        }
+        m.protect(1, PAGE_NOACCESS);
+        let copy = readable_copy(m.at(0) + 0x800, 4 * PAGE - 0x1000);
+        assert_eq!(copy.len(), 4 * PAGE as usize - 0x1000);
+        let page = |p: u64| &copy[(p * PAGE).saturating_sub(0x800) as usize..((p + 1) * PAGE - 0x800).min(copy.len() as u64) as usize];
+        assert!(page(0).iter().all(|&b| b == 1), "the readable bytes as they are");
+        assert!(page(1).iter().all(|&b| b == 0), "a no-access page as zeros");
+        assert!(page(2).iter().all(|&b| b == 3));
+        assert!(page(3).iter().all(|&b| b == 0), "and a page only reserved");
     }
 }

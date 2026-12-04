@@ -24,8 +24,8 @@ use windows::Win32::Foundation::{HANDLE, SetLastError, WIN32_ERROR};
 use windows::Win32::System::Memory::{
     GetProcessHeap, HEAP_FLAGS, HeapAlloc, HeapCreate, HeapFree, HeapSize, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
     MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
-    MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, VIRTUAL_ALLOCATION_TYPE,
-    VIRTUAL_FREE_TYPE, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery, VirtualQueryEx,
+    MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
+    VIRTUAL_ALLOCATION_TYPE, VIRTUAL_FREE_TYPE, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery, VirtualQueryEx,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessId};
 use xsemu_memory::console::ConsoleProtect;
@@ -299,6 +299,7 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
             let budget = title_memory().saturating_sub(GIVEN.load(Ordering::Relaxed) + title_used());
             return match physical::commit(start, stop - start, host, cache, budget) {
                 Ok(()) => {
+                    note(start, stop, protect);
                     PEAK.fetch_max(title_used(), Ordering::Relaxed);
                     start
                 }
@@ -309,6 +310,9 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
         let start = base / page * page;
         let len = round_up(base + size, page) - start;
         let at = reserve(start, len, kind, split.host, 0, None);
+        if at != 0 {
+            note(start, start + len, protect);
+        }
         let held = holding(&reservations(), start);
         if let (true, Some(r)) = (at != 0, held) {
             recount(r);
@@ -381,6 +385,9 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
         _span: span(at, len),
     };
     reservations().insert(at, reservation);
+    if kind & MEM_COMMIT.0 != 0 {
+        note(at, at + len, protect);
+    }
     recount(at);
     at
 }
@@ -425,14 +432,61 @@ extern "system" fn virtual_protect(address: *const c_void, size: usize, new: u32
             at = piece;
         }
     }
+    // Graphics memory keeps a host protection the Core can read and write whatever CPU access
+    // the title gives it; the title's own is kept beside it, for its queries and this call's
+    // old protection.
+    let graphics = {
+        let all = reservations();
+        holding(&all, start).filter(|b| all[b].flags.graphics || ConsoleProtect::parse(all[b].protect).is_some_and(|p| p.gpu))
+    };
+    let host = match graphics {
+        Some(_) if new & 0xff == PAGE_NOACCESS.0 => new & !0xff | PAGE_READWRITE.0,
+        _ => new,
+    };
     let mut first = None;
     for (at, len) in pieces {
-        let Ok(before) = watch::virtual_protect(at, len, new) else { return 0 };
+        let Ok(before) = watch::virtual_protect(at, len, host) else { return 0 };
         first.get_or_insert(before);
     }
+    let was = set_by_title(start).unwrap_or(first.unwrap_or_default());
+    title_sets(start, end, (graphics.is_some() && host != new).then_some(new & 0xff));
     // SAFETY: the title's out-parameter, checked non-null.
-    unsafe { old.write(first.unwrap_or_default()) };
+    unsafe { old.write(was) };
     1
+}
+
+/// The CPU protection the title gave graphics memory where the host's is wider (no access for
+/// the title, readable and writable for the Core), by range: start to end and protection.
+static SET_BY_TITLE: Mutex<BTreeMap<u64, (u64, u32)>> = Mutex::new(BTreeMap::new());
+
+/// The title set `[start, end)` to `cpu`, or the range was released (`None`).
+fn title_sets(start: u64, end: u64, cpu: Option<u32>) {
+    let mut all = SET_BY_TITLE.lock().unwrap_or_else(|e| e.into_inner());
+    let hit: Vec<(u64, (u64, u32))> = all.range(..end).filter(|(_, (e, _))| *e > start).map(|(&s, &v)| (s, v)).collect();
+    for (s, (e, p)) in hit {
+        all.remove(&s);
+        if s < start {
+            all.insert(s, (start, p));
+        }
+        if e > end {
+            all.insert(end, (e, p));
+        }
+    }
+    if let Some(cpu) = cpu {
+        all.insert(start, (end, cpu));
+    }
+}
+
+/// The title gave `[start, end)` the console protection `protect`: what the host can't show of it.
+fn note(start: u64, end: u64, protect: u32) {
+    let widened = ConsoleProtect::parse(protect).is_some_and(|p| p.host & 0xff != protect & 0xff);
+    title_sets(start, end, widened.then_some(protect & 0xff));
+}
+
+/// The CPU protection the title gave `address` where the host's is wider.
+fn set_by_title(address: u64) -> Option<u32> {
+    let all = SET_BY_TITLE.lock().unwrap_or_else(|e| e.into_inner());
+    all.range(..=address).next_back().filter(|(_, (end, _))| *end > address).map(|(_, &(_, cpu))| cpu)
 }
 
 /// `VirtualFree`: the host's, keeping xmem's charges right.
@@ -470,6 +524,13 @@ extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u3
         follow_free(address as u64, size as u64, free_type);
         if free_type & MEM_RELEASE.0 != 0 {
             watch::titles_own_log_released(address as u64);
+            let len = {
+                let all = reservations();
+                all.get(&(address as u64)).map(|r| r.len)
+            };
+            if let Some(len) = len {
+                title_sets(address as u64, address as u64 + len, None);
+            }
             xsemu_memory::released();
         }
     }
@@ -533,11 +594,12 @@ extern "system" fn xmem_virtual_query(process: isize, address: *const c_void, ou
             && let Some((end, protect)) = physical::view_at(m.BaseAddress as u64)
         {
             info.state = MEM_COMMIT.0;
-            info.protect = current_protect(r.protect, protect);
+            info.protect = set_by_title(info.base).map_or_else(|| current_protect(r.protect, protect), |cpu| cpu | (r.protect & !0x1ff));
             info.region_size = info.region_size.min(end - info.base);
         } else if m.State == MEM_COMMIT {
             let (seen, len) = watch::title_view(m.BaseAddress as u64, m.RegionSize as u64, m.Protect.0);
-            info.protect = current_protect(r.protect, seen);
+            info.protect =
+                set_by_title(m.BaseAddress as u64).map_or_else(|| current_protect(r.protect, seen), |cpu| cpu | (r.protect & !0x1ff));
             info.region_size = len;
         }
         info.state |= r.pages.allocation_type();
@@ -931,6 +993,7 @@ extern "system" fn xmem_map_physical_pages(address: *mut c_void, count: usize, p
         return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut());
     }
     let (host, cache) = mapping(protect);
+    note(at, at + count as u64 * step, protect);
     for i in 0..count {
         // SAFETY: the title's array of `count` page numbers, when it passed one; a zero entry
         // unmaps its page, as no array unmaps them all.
@@ -960,6 +1023,7 @@ extern "system" fn xmem_map_physical_pages_scatter(addresses: *const u64, count:
             return fail(ERROR_INVALID_PARAMETER, 0);
         };
         let (host, cache) = mapping(protect);
+        note(at, at + PAGE, protect);
         if let Err(code) = physical::map(at, (page != 0).then_some(page), 1, host, cache) {
             return fail(code, 0);
         }
@@ -1090,6 +1154,30 @@ mod tests {
         // SAFETY: a committed, writable page of the allocation.
         unsafe { ((at + 0x1_3008) as *mut u8).write_volatile(1) };
         assert_eq!(written(), Some(vec![at + 0x1_3000]));
+        assert_eq!(virtual_free(at as *mut c_void, 0, MEM_RELEASE.0), 1);
+    }
+
+    /// Memory the CPU can't access but the GPU reads is readable to the Core, and the title still
+    /// sees the protection it asked for.
+    #[test]
+    fn gpu_read_memory_with_no_cpu_access_reads_back_as_the_title_asked() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let at = xmem_virtual_alloc(std::ptr::null_mut(), 0x1_0000, MEM_RESERVE.0 | MEM_COMMIT.0, XMEM_GRAPHICS, 0x01 | GPU_RW) as u64;
+        assert_ne!(at, 0);
+        assert_eq!(query(at).protect, 0x01 | GPU_RW);
+        // SAFETY: the Core can read it.
+        assert_eq!(unsafe { std::ptr::read_volatile(at as *const u8) }, 0);
+        let mut was = 0;
+        assert_eq!(virtual_protect(at as *const c_void, 0x1000, RW, &mut was), 1);
+        assert_eq!(was, 0x01, "the old protection is the title's");
+        assert_eq!(query(at).protect, RW | GPU_RW, "and so is the new one");
+        assert_eq!(virtual_protect(at as *const c_void, 0x1000, 0x02, &mut was), 1);
+        assert_eq!(was, RW);
+        assert_eq!(virtual_protect(at as *const c_void, 0x1000, 0x01, &mut was), 1);
+        assert_eq!(was, 0x02);
+        assert_eq!(query(at).protect, 0x01 | GPU_RW, "no access again, as the title sees it");
+        // SAFETY: still readable to the Core.
+        assert_eq!(unsafe { std::ptr::read_volatile(at as *const u8) }, 0);
         assert_eq!(virtual_free(at as *mut c_void, 0, MEM_RELEASE.0), 1);
     }
 

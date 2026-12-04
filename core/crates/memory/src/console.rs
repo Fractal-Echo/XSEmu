@@ -20,6 +20,7 @@ const GPU_ACCESS: u32 = 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x1_0000;
 const PAGE_GRAPHICS_COHERENT: u32 = 0x2_0000;
 const PAGE_GRAPHICS_NOCACHE: u32 = 0x4_0000;
 const PAGE_READWRITE: u32 = 0x04;
+const PAGE_NOACCESS: u32 = 0x01;
 const KNOWN: u32 = CPU | PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE | GPU_ACCESS | PAGE_GRAPHICS_COHERENT | PAGE_GRAPHICS_NOCACHE;
 
 /// A console page protection, split for the host.
@@ -50,10 +51,12 @@ impl ConsoleProtect {
         } else {
             Class::Cached
         };
-        // Graphics memory with no CPU protection is still the Core's to read (descriptors,
-        // command buffers), so the host keeps it readable and writable.
+        // Graphics memory the CPU can't access is still the Core's to read and write: titles map
+        // memory for textures with no CPU access (`PAGE_NOACCESS` with a graphics value) and
+        // stream into it with DirectStorage, which the Core carries out on the CPU, and the
+        // texture fills read it. So the host keeps it readable and writable.
         let cpu = match protect & CPU {
-            0 if gpu => PAGE_READWRITE,
+            0 | PAGE_NOACCESS if gpu => PAGE_READWRITE,
             cpu => cpu,
         };
         Some(ConsoleProtect { host: cpu | (protect & PAGE_GUARD), gpu, class })
@@ -73,6 +76,9 @@ mod tests {
         assert_eq!(p(0x04 | 0x1000).class, Class::CachedNonCoherent);
         assert_eq!(p(0x04 | 0x400 | 0x4_0000 | 0x1_0000).class, Class::GpuUncached, "command buffers");
         assert_eq!(p(0x2000).host, 0x04, "GPU-only memory stays readable to the Core");
+        assert_eq!(p(0x01 | 0x2000).host, 0x04, "and so does graphics memory the CPU has no access to");
+        assert_eq!(p(0x01 | 0x800).host, 0x04, "whatever its graphics value");
+        assert_eq!(p(0x01).host, 0x01, "memory that isn't graphics memory stays inaccessible");
         assert_eq!(p(0x02 | 0x200).host, 0x02, "no CPU cache modifier reaches the host");
         assert_eq!(p(0x04 | 0x100).host, 0x104, "a guard page stays one");
         assert_eq!(ConsoleProtect::parse(0x8_0000), None);
