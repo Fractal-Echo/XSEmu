@@ -1,10 +1,10 @@
 //! A lever, not a check (ignored): what the host's compiler takes for captured pipelines. `XSEMU_COMPILE_LIST` names
-//! a file of `.xsp` captures (`gpu.capture_shaders`), one path a line; each is built on the title device's adapter as
+//! a file of `.xsp` captures (`gpu.capture_shaders`), one path a line; each is built on the hardware adapter as
 //! the Core builds a serialized pipeline (its programs translated without a title root signature to fit), each stage's
 //! DXIL given a part of its own so the driver's cache can't have it, and its compile timed. One line per capture:
 //! milliseconds, the milliseconds of building it again from the compiled form the pipeline cache kept (in a folder of
 //! its own), then each stage and its DXIL bytes. Run it on a PC with the GPU in question:
-//! `XSEMU_COMPILE_LIST=list.txt cargo test --release -p xsemu-gpu compile_cost -- --ignored --nocapture`.
+//! `XSEMU_TEST_HARDWARE=1 XSEMU_COMPILE_LIST=list.txt cargo test --release -p xsemu-gpu compile_cost -- --ignored --nocapture`.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -97,9 +97,11 @@ fn cost(device: &Device, file: &[u8], nonce: u32) -> Result<Cost, String> {
 #[ignore = "a lever: times the host's compiles of captured pipelines"]
 fn compile_cost() {
     let Some(list) = std::env::var_os("XSEMU_COMPILE_LIST") else { return };
+    assert!(std::env::var_os("XSEMU_TEST_HARDWARE").is_some(), "the lever times the hardware adapter's driver: set XSEMU_TEST_HARDWARE");
     let Some(d) = title_device() else { return };
     // SAFETY: the title's device is ours.
     let device = &unsafe { downcast::<Device>(d.as_raw()) }.expect("the title device").inner;
+    println!("on {}", device.gpu.info.name);
     let list = std::fs::read_to_string(list).expect("the list");
     let nonce = std::process::id().wrapping_mul(2654435761);
     let kept = std::env::temp_dir().join(format!("xsemu-compile-cost-{}", std::process::id()));

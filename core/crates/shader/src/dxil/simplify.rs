@@ -465,3 +465,151 @@ impl Module {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::module::{Attr, BinOp, Builder, FuncId, Module, Op, Pred, Type, Value};
+
+    struct Fixture {
+        m: Module,
+        thread_id: FuncId,
+        store: FuncId,
+    }
+
+    /// A module with `threadId` (reads nothing) for an opaque value and a store (an effect) to keep values used.
+    fn fixture() -> Fixture {
+        let mut m = Module::new();
+        let (void, i32_ty) = (m.void(), m.int(32));
+        let thread_id = m.declare("dx.op.threadId.i32", i32_ty, &[i32_ty, i32_ty], &[Attr::NoUnwind, Attr::ReadNone]);
+        let store = m.declare("test.store", void, &[i32_ty, i32_ty, i32_ty, i32_ty], &[Attr::NoUnwind]);
+        Fixture { m, thread_id, store }
+    }
+
+    fn opaque(b: &mut Builder<'_>, f: FuncId) -> Value {
+        let args = vec![b.module.i32(93), b.module.i32(0)];
+        b.call(f, args)
+    }
+
+    /// The body's instructions, in block order.
+    fn ops(m: &Module, f: FuncId) -> Vec<Op> {
+        let body = m.functions[f.0 as usize].body.as_ref().expect("a body");
+        body.blocks.iter().flatten().map(|i| body.insts[i.0 as usize].op.clone()).collect()
+    }
+
+    fn stored(ops: &[Op], store: FuncId) -> Vec<Value> {
+        ops.iter().find_map(|op| matches!(op, Op::Call(f, _) if *f == store).then(|| op.clone())).map_or_else(Vec::new, |op| match op {
+            Op::Call(_, args) => args,
+            _ => unreachable!(),
+        })
+    }
+
+    #[test]
+    fn trivial_phis_go_and_repeats_merge_only_where_one_dominates_the_other() {
+        let Fixture { mut m, thread_id, store } = fixture();
+        let i32_ty = m.int(32);
+        let void = m.void();
+        let mut b = m.define("main", void, &[], &[]);
+        let (a, other, join) = (b.new_block(), b.new_block(), b.new_block());
+        let x = opaque(&mut b, thread_id);
+        let zero = b.module.i32(0);
+        let c = b.cmp(Pred::IEq, x, zero);
+        b.cond_br(c, a, other);
+        let one = b.module.i32(1);
+        b.at(a);
+        let ya = b.bin(BinOp::Add, x, one);
+        b.br(join);
+        b.at(other);
+        let yb = b.bin(BinOp::Add, x, one);
+        b.br(join);
+        b.at(join);
+        let p = b.phi(i32_ty, vec![(x, a), (x, other)]);
+        let q = b.phi(i32_ty, vec![(ya, a), (yb, other)]);
+        let z = b.bin(BinOp::Add, x, one);
+        let w = b.bin(BinOp::Add, x, one);
+        b.call(store, vec![p, q, z, w]);
+        b.ret(None);
+        let main = b.finish();
+        let ops = ops(&m, main);
+        assert_eq!(ops.iter().filter(|op| matches!(op, Op::Phi(_))).count(), 1, "the phi of two values stays");
+        assert_eq!(ops.iter().filter(|op| matches!(op, Op::Bin(BinOp::Add, ..))).count(), 3, "sibling adds stay apart");
+        let args = stored(&ops, store);
+        assert_eq!(args[0], x, "the phi of one value is that value");
+        assert_eq!(args[3], args[2], "the add the join repeats is the join's first");
+        assert_ne!(args[2], ya);
+    }
+
+    #[test]
+    fn a_loop_phi_of_one_value_and_itself_is_that_value() {
+        let Fixture { mut m, thread_id, store } = fixture();
+        let i32_ty = m.int(32);
+        let void = m.void();
+        let mut b = m.define("main", void, &[], &[]);
+        let entry = b.current();
+        let (head, exit) = (b.new_block(), b.new_block());
+        let x = opaque(&mut b, thread_id);
+        b.br(head);
+        b.at(head);
+        let p = b.phi(i32_ty, vec![(x, entry)]);
+        b.add_incoming(p, p, head);
+        let n = b.bin(BinOp::Add, p, x);
+        let zero = b.module.i32(0);
+        let c = b.cmp(Pred::IEq, n, zero);
+        b.cond_br(c, head, exit);
+        b.at(exit);
+        b.call(store, vec![p, n, x, x]);
+        b.ret(None);
+        let main = b.finish();
+        let ops = ops(&m, main);
+        assert!(!ops.iter().any(|op| matches!(op, Op::Phi(_))));
+        assert_eq!(stored(&ops, store)[0], x);
+    }
+
+    #[test]
+    fn calls_merge_only_where_they_read_nothing_and_are_not_wave_operations() {
+        let Fixture { mut m, thread_id, store } = fixture();
+        let i32_ty = m.int(32);
+        let load = m.declare("test.load", i32_ty, &[i32_ty], &[Attr::NoUnwind, Attr::ReadOnly]);
+        let wave = m.declare("dx.op.waveReadLaneFirst.i32", i32_ty, &[i32_ty, i32_ty], &[Attr::NoUnwind, Attr::ReadNone]);
+        let unused = m.declare("test.unused", i32_ty, &[i32_ty], &[Attr::NoUnwind, Attr::ReadNone]);
+        let void = m.void();
+        let mut b = m.define("main", void, &[], &[]);
+        let (x, x2) = (opaque(&mut b, thread_id), opaque(&mut b, thread_id));
+        let (l1, l2) = (b.call(load, vec![x]), b.call(load, vec![x]));
+        b.call(load, vec![x2]);
+        b.call(unused, vec![x]);
+        let op = b.module.i32(118);
+        let (w1, w2) = (b.call(wave, vec![op, x]), b.call(wave, vec![op, x]));
+        let s1 = b.bin(BinOp::Add, l1, l2);
+        let s2 = b.bin(BinOp::Add, w1, w2);
+        b.call(store, vec![x, x2, s1, s2]);
+        b.ret(None);
+        let main = b.finish();
+        let ops = ops(&m, main);
+        let calls = |name: &str| ops.iter().filter(|op| matches!(op, Op::Call(f, _) if m.functions[f.0 as usize].name == name)).count();
+        assert_eq!(calls("dx.op.threadId.i32"), 1, "a call that reads nothing merges");
+        assert_eq!(calls("test.load"), 2, "reads stay apart, and the unused one goes");
+        assert_eq!(calls("dx.op.waveReadLaneFirst.i32"), 2, "wave operations stay apart");
+        assert!(m.functions.iter().all(|f| f.name != "test.unused"), "a declaration nothing calls goes");
+        assert_eq!(m.functions[main.0 as usize].name, "main", "the function's id follows the numbering");
+        assert!(ops.iter().all(|op| !matches!(op, Op::Call(f, _) if f.0 as usize >= m.functions.len())));
+    }
+
+    #[test]
+    fn the_types_used_are_the_live_instructions_types() {
+        for live in [false, true] {
+            let Fixture { mut m, thread_id, store } = fixture();
+            let i64_ty = m.int(64);
+            let i32_ty = m.int(32);
+            let void = m.void();
+            let mut b = m.define("main", void, &[], &[]);
+            let x = opaque(&mut b, thread_id);
+            let wide = b.cast(super::super::module::CastOp::ZExt, x, i64_ty);
+            let back = b.cast(super::super::module::CastOp::Trunc, wide, i32_ty);
+            let kept = if live { back } else { x };
+            b.call(store, vec![kept, x, x, x]);
+            b.ret(None);
+            b.finish();
+            assert_eq!(m.uses_type(&Type::Int(64)), live);
+        }
+    }
+}
