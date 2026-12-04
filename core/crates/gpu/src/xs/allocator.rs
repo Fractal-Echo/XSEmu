@@ -12,8 +12,9 @@
 //!
 //! And it holds the memory its lists' `AllocateFromCommandAllocatorX` hands the title: as on the console, one address
 //! the title writes with the CPU and gives the GPU (a root view, a table), living until the allocator is reset. It
-//! comes from committed upload buffers registered as resources of the title's address space, so shaders reach it
-//! through the address directory and commands through the resource registry, like any CPU-visible buffer.
+//! is title memory, from the title's allocator as the console's d3d12 takes its own (else a region of the Core's),
+//! under a buffer placed on it, so shaders reach it through the address directory and commands through the resource
+//! registry, like any buffer a title places on its memory.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -22,10 +23,10 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT,
     D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_QUERY_HEAP_DESC,
-    D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_GENERIC_READ,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandAllocator, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP,
+    D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandAllocator, ID3D12Fence,
+    ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use xsemu_telemetry::alloc::owner_scope;
@@ -39,6 +40,8 @@ use super::device::Device;
 use super::heaps::LooseTable;
 use super::resource::{Resource, register};
 use super::rootsig::TableSpan;
+use xsemu_memory::title_alloc::{self, ALLOCATOR_D3D, MemoryType, Pages};
+use xsemu_memory::{Protect, Region};
 
 /// The console's list and queue types the Core runs, and the host type each becomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,28 +270,29 @@ const PAGE64K: u64 = 64 << 10;
 /// and larger ones of their own, dropped at each reset.
 #[derive(Default)]
 struct Blocks {
-    chunks: Vec<ComPtr<Resource>>,
+    chunks: Vec<Placed>,
     chunk: usize,
     used: u64,
-    large: Vec<ComPtr<Resource>>,
+    large: Vec<Placed>,
 }
 
 impl Blocks {
     /// The address of `size` bytes at a multiple of `align` (a power of two), taken from the chunks in turn, a new
-    /// chunk when none has room, or a buffer of its own when one chunk couldn't hold it.
+    /// chunk when none has room, or memory of its own when one chunk couldn't hold it.
     fn take(&mut self, device: &ComPtr<Device>, size: u64, align: u64) -> windows::core::Result<u64> {
-        if size + align.saturating_sub(PAGE64K) > BLOCKS_CHUNK {
-            let r = upload(device, (size + align.saturating_sub(PAGE64K)).next_multiple_of(PAGE64K))?;
-            let at = r.inner.address.next_multiple_of(align);
-            self.large.push(r);
+        let over = align.saturating_sub(PAGE64K);
+        if size + over > BLOCKS_CHUNK {
+            let p = Placed::new(device, (size + over).next_multiple_of(PAGE64K))?;
+            let at = p.base().next_multiple_of(align);
+            self.large.push(p);
             return Ok(at);
         }
         loop {
             if self.chunk == self.chunks.len() {
-                self.chunks.push(upload(device, BLOCKS_CHUNK)?);
+                self.chunks.push(Placed::new(device, BLOCKS_CHUNK)?);
                 self.used = 0;
             }
-            let base = self.chunks[self.chunk].inner.address;
+            let base = self.chunks[self.chunk].base();
             let at = (base + self.used).next_multiple_of(align);
             if at + size <= base + BLOCKS_CHUNK {
                 self.used = at + size - base;
@@ -306,28 +310,54 @@ impl Blocks {
     }
 }
 
-/// A committed upload buffer of `bytes` (a multiple of 64 KiB), registered as a resource at its mapping.
-fn upload(device: &ComPtr<Device>, bytes: u64) -> windows::core::Result<ComPtr<Resource>> {
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: bytes,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        ..Default::default()
-    };
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
-    let r =
-        ComPtr::new(Resource::committed(device.clone(), heap, D3D12_HEAP_FLAG_NONE, desc, super::states::GENERIC_READ, None, || (0, 0))?);
-    if !super::heaps::Bindless::reachable(r.inner.address, bytes) || !register(&r) {
-        return Err(windows::core::Error::new(
-            windows::core::HRESULT(super::com::E_OUTOFMEMORY),
-            "an upload buffer the GPU address directory can't hold",
-        ));
+/// Title memory the allocator hands out: from the title's allocator, under the D3D allocator id, write-combined, on a
+/// 64 KiB page, as the console's d3d12 takes its memory; else a committed region of the Core's own. A buffer is placed
+/// on all of it and registered, so the directory and the registry know it; dropped before its memory.
+struct Placed {
+    buffer: ComPtr<Resource>,
+    _memory: Memory,
+}
+
+enum Memory {
+    Title(title_alloc::Block),
+    Own(Region),
+}
+
+impl Placed {
+    fn new(device: &ComPtr<Device>, bytes: u64) -> windows::core::Result<Placed> {
+        let attributes = title_alloc::attributes(0, Pages::K64, ALLOCATOR_D3D, 16, MemoryType::GraphicsWriteCombine, false);
+        let memory = match title_alloc::alloc(bytes as usize, attributes) {
+            Some(block) if block.base().is_multiple_of(PAGE64K) => Memory::Title(block),
+            _ => {
+                let mut region = Region::reserve(None, bytes as usize, Owner::TitleGraphics)?;
+                region.commit(0, bytes as usize, Protect::ReadWrite)?;
+                Memory::Own(region)
+            }
+        };
+        let base = match &memory {
+            Memory::Title(block) => block.base(),
+            Memory::Own(region) => region.base(),
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let buffer = ComPtr::new(Resource::placed_at(device.clone(), base, desc, super::states::GENERIC_READ, None)?);
+        if !register(&buffer) {
+            return Err(windows::core::Error::new(windows::core::HRESULT(super::com::E_OUTOFMEMORY), "the GPU address directory is full"));
+        }
+        Ok(Placed { buffer, _memory: memory })
     }
-    Ok(r)
+
+    fn base(&self) -> u64 {
+        self.buffer.inner.address
+    }
 }
 
 #[derive(Default)]
