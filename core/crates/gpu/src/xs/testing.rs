@@ -2730,8 +2730,12 @@ mod device_family {
         assert_eq!((each[0].SizeInBytes, each[0].Alignment), console(64, 1, 28));
         assert_eq!((each[1].SizeInBytes, each[1].Alignment), console(256, 9, 71));
         assert_eq!(each[1].Offset, each[0].SizeInBytes.next_multiple_of(each[1].Alignment));
-        assert!(each[2].SizeInBytes >= 64 * 64 * 4, "a depth target the console's layouts don't cover yet is the host's: {each:?}");
-        assert!(crate::xs::failures::count("ID3D12Device::GetResourceAllocationInfo", E_NOTIMPL) > 0);
+        let planes = crate::xs::states::depth_stencil_size(crate::xs::resource::console_desc(&depth));
+        assert_eq!(
+            Some((each[2].SizeInBytes, each[2].Alignment)),
+            planes,
+            "a depth target outside the console's layouts is its planes' size"
+        );
         assert_eq!(info.SizeInBytes, (each[2].Offset + each[2].SizeInBytes).next_multiple_of(info.Alignment));
     }
 
