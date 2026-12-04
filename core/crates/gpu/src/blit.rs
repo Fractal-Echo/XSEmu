@@ -43,7 +43,7 @@ float4 ps(PsIn i) : SV_Target {
     if (convert == 0) return s;
     float3 c = s.a > 0 ? s.rgb / s.a : s.rgb;
     c = studio != 0 ? (c * 255.0 - 16.0) / 219.0 : c;
-    c = transfer == 0 ? to_linear(saturate(c)) : transfer == 1 ? c : pq_nits(c) / 200.0;
+    c = transfer == 0 ? to_linear(saturate(c)) : transfer == 1 ? c : pq_nits(saturate(c)) / 200.0;
     if (bt2020 != 0) {
         c = mul(float3x3(1.6605, -0.5876, -0.0728, -0.1246, 1.1329, -0.0083, -0.0182, -0.1006, 1.1187), c);
     }
