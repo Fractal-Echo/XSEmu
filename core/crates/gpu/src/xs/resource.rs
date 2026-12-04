@@ -167,8 +167,15 @@ impl Chunk {
                 }
             }
         }
-        let held_pages =
-            Held { pages: self.pages.clone(), bindless: self.bindless.clone(), section, first: self.base + first, start, count: pages };
+        let held_pages = Held {
+            pages: self.pages.clone(),
+            bindless: self.bindless.clone(),
+            section,
+            first: self.base + first,
+            start,
+            count: pages,
+            released: std::sync::atomic::AtomicBool::new(false),
+        };
         for p in fresh {
             if !self.bindless.map_pages(views, start + p * PAGE64K, PAGE64K, first + p * PAGE64K) {
                 drop(held);
@@ -208,10 +215,21 @@ pub struct Held {
     first: u64,
     start: u64,
     count: u64,
+    released: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl Held {
+    /// Gives its pages back to the directory, once: at its drop, or earlier when its resource stops using them.
+    fn release(&self) {
+        if self.released.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let _scope = owner_scope(Owner::GpuObjects);
         let mut held = self.pages.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut closed = Vec::new();
@@ -638,6 +656,19 @@ impl Unplaced {
             out.push((r.host.clone(), r.offset + (ga - (base + r.at)), gl));
         }
         out
+    }
+
+    /// The pages of `[at, at + len)` were remapped: each run over them whose bytes are mapped elsewhere now leaves the
+    /// address directory.
+    fn remapped(&self, base: u64, at: u64, len: u64) {
+        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        for (rid, r) in runs.iter_mut() {
+            let (start, end) = (base + r.at, base + r.at + r.len);
+            let (lo, hi) = (start.max(at), end.min(at + len));
+            if lo < hi && xsemu_memory::sections::backing(lo, hi - lo).is_none_or(|(s, o)| s.id != *rid || o != r.into + (lo - start)) {
+                r._held = None;
+            }
+        }
     }
 
     /// The run the byte at `address` is in now, made if none is: where it starts in the buffer from `base` of
@@ -1250,8 +1281,9 @@ pub fn remapping() -> RwLockWriteGuard<'static, ()> {
 
 /// The title remapped the pages of `[address, address + len)`: each live buffer placed on title memory over them,
 /// whose host buffers and directory entries name the pages mapped there when it was placed, follows its mapping from
-/// now on, as on the console, where a buffer is an address range and the pages mapped in it are its memory. Its runs
-/// for the pages mapped now are made at once, so the directory points translated shaders at them.
+/// now on, as on the console, where a buffer is an address range and the pages mapped in it are its memory. Its
+/// directory pages for the old mapping are given back, and its runs for each stretch mapped now are made at once, so
+/// the directory points translated shaders at the pages there and at nothing where none are.
 pub fn remapped_under(address: u64, len: u64) {
     let _scope = owner_scope(Owner::GpuObjects);
     let over: Vec<(u64, usize)> = match BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -1260,14 +1292,40 @@ pub fn remapped_under(address: u64, len: u64) {
     };
     for r in over.into_iter().filter_map(|(serial, raw)| Resource::live(raw as u64, serial)) {
         let res = &r.inner;
-        if !matches!(res.backing, Backing::Title { .. } | Backing::Runs) {
-            continue;
+        let u = match &res.backing {
+            Backing::Unplaced(u) => u,
+            Backing::Title { .. } | Backing::Runs => res.followed.get_or_init(|| {
+                if let Backing::Title { _held: Some(h), .. } = &res.backing {
+                    h.release();
+                }
+                for run in &res.runs {
+                    if let Some(h) = &run._held {
+                        h.release();
+                    }
+                }
+                Unplaced { host_desc: host_desc(&res.desc, true, |f| res.device.inner.bindless.typed_uav(f)), runs: Mutex::new(Vec::new()) }
+            }),
+            _ => continue,
+        };
+        u.remapped(res.address, address, len);
+        let (start, end) = (res.address, res.address + res.desc.Width.max(1));
+        let mut page = start & !(PAGE64K - 1);
+        let mut mapped: Option<u64> = None;
+        while page < end {
+            let (lo, hi) = (page.max(start), (page + PAGE64K).min(end));
+            match (xsemu_memory::sections::views(lo, hi - lo).is_some(), mapped) {
+                (true, None) => mapped = Some(lo),
+                (false, Some(from)) => {
+                    let _ = u.pieces(&res.device, res.address, res.desc.Width, from, lo - from, res.host_state_now());
+                    mapped = None;
+                }
+                _ => {}
+            }
+            page += PAGE64K;
         }
-        let u = res.followed.get_or_init(|| Unplaced {
-            host_desc: host_desc(&res.desc, true, |f| res.device.inner.bindless.typed_uav(f)),
-            runs: Mutex::new(Vec::new()),
-        });
-        let _ = u.pieces(&res.device, res.address, res.desc.Width, res.address, res.desc.Width, res.host_state_now());
+        if let Some(from) = mapped {
+            let _ = u.pieces(&res.device, res.address, res.desc.Width, from, end - from, res.host_state_now());
+        }
         res.device.inner.bindless.resource_changed(res.address, res.desc.Width);
     }
 }
