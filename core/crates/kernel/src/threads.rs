@@ -24,7 +24,7 @@ use windows::Win32::System::Threading::{
     GetThreadGroupAffinity, GetThreadId, GetThreadIdealProcessorEx, ResumeThread, SetThreadGroupAffinity, SetThreadIdealProcessorEx,
     THREAD_CREATE_SUSPENDED, THREAD_CREATION_FLAGS, TerminateThread,
 };
-use xsemu_telemetry::thread::{Role, register_current};
+use xsemu_telemetry::thread::{Role, register_current_running};
 
 use crate::Export;
 use crate::cpus::{Cpus, HostCore};
@@ -145,7 +145,7 @@ struct Start {
 unsafe extern "system" fn title_thread(start: *mut c_void) -> u32 {
     // SAFETY: `create_thread` passes a boxed `Start` and gives up its ownership.
     let start = unsafe { Box::from_raw(start.cast::<Start>()) };
-    let _registration = register_current("title", Role::Title);
+    let _registration = register_current_running("title", Role::Title, start.routine as usize as u64);
     if let Some(title) = crate::title::get() {
         title.thread_started();
     }

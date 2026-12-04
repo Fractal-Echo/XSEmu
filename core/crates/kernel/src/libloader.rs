@@ -402,7 +402,7 @@ mod tests {
         let pe = xsemu_loader::Pe::parse(&sample).unwrap();
         let mut image = vec![0; pe.size_of_image as usize];
         let exports = xsemu_loader::lay_out(&pe, &sample, &mut image, 0x7ff0_0000_0000).unwrap().exports;
-        t.set_exe(title::Exe { path: dir.join("Game.exe"), base: 0x7ff0_0000_0000, exports });
+        t.set_exe(title::Exe { path: dir.join("Game.exe"), base: 0x7ff0_0000_0000, len: 0x1000, exports });
 
         // A title thread already running when a DLL with TLS is loaded.
         let (go, wait) = mpsc::channel::<u64>();

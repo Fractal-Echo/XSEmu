@@ -4,7 +4,10 @@
 //!   times in 100 ns; kernel time includes idle).
 //! - Per thread: every thread of the process from a Toolhelp snapshot, CPU time from
 //!   `QueryThreadCycleTime` (TSC ticks), converted with the TSC rate measured over the same
-//!   interval. Names from `GetThreadDescription` for threads the registry doesn't know.
+//!   interval. Names from `GetThreadDescription` for threads the registry doesn't know, start
+//!   addresses from `NtQueryInformationThread`. Once the process is confined, opening a thread by
+//!   its id is refused, so each thread is read through a handle taken on it as it started, by the
+//!   Core's TLS callback ([`ON_THREAD`]), or through its registration.
 //! - Memory: `GetProcessMemoryInfo` (private bytes, working set) and `GlobalMemoryStatusEx`; every
 //!   few seconds, a `VirtualQuery` pass for the private bytes outside the Core's ranges and
 //!   `HeapSummary` for the heaps among them.
@@ -14,9 +17,13 @@ use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
+use windows::Wdk::System::Threading::{NtQueryInformationThread, THREADINFOCLASS};
 use windows::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+};
+use windows::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
 };
 use windows::Win32::System::Memory::{
     GetProcessHeaps, HEAP_SUMMARY, HeapSummary, MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
@@ -52,6 +59,7 @@ struct Tracked {
     handle: HANDLE,
     cycles: u64,
     name: Option<String>,
+    start: u64,
 }
 
 pub(crate) struct Probe {
@@ -69,6 +77,7 @@ unsafe impl Send for Probe {}
 
 impl Probe {
     pub fn new() -> Probe {
+        hook();
         let mut p = Probe { cores: read_cores(), threads: HashMap::new(), at: Instant::now(), tsc: tsc(), host: None };
         p.refresh_threads();
         p
@@ -88,7 +97,12 @@ impl Probe {
             .iter()
             .map(|(tid, t)| {
                 let delta = before.get(tid).map_or(0, |b| t.cycles.saturating_sub(*b));
-                RawThread { tid: u64::from(*tid), os_name: t.name.clone(), load: (delta as f64 / (cycles_per_second * seconds)) as f32 }
+                RawThread {
+                    tid: u64::from(*tid),
+                    os_name: t.name.clone(),
+                    start: t.start,
+                    load: (delta as f64 / (cycles_per_second * seconds)) as f32,
+                }
             })
             .collect();
         self.cores = cores_now;
@@ -104,7 +118,10 @@ impl Probe {
     /// Opens threads that appeared since the last sample, closes the ones that ended, and reads
     /// every thread's cycle count.
     fn refresh_threads(&mut self) {
-        let alive = process_threads();
+        let mut alive = process_threads();
+        alive.extend(crate::thread::known_tids().into_iter().map(|t| t as u32));
+        alive.sort_unstable();
+        alive.dedup();
         self.threads.retain(|tid, t| {
             let keep = alive.contains(tid);
             if !keep {
@@ -117,9 +134,15 @@ impl Probe {
             let entry = match self.threads.entry(tid) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(v) => {
-                    // SAFETY: plain query-rights open of a thread of this process.
-                    let Ok(handle) = (unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) }) else { continue };
-                    v.insert(Tracked { handle, cycles: 0, name: description(handle) })
+                    let handle = match crate::thread::handle_of(u64::from(tid)) {
+                        0 => {
+                            // SAFETY: plain query-rights open of a thread of this process.
+                            let Ok(handle) = (unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) }) else { continue };
+                            handle
+                        }
+                        held => HANDLE(held as *mut c_void),
+                    };
+                    v.insert(Tracked { handle, cycles: 0, name: description(handle), start: start_address(handle) })
                 }
             };
             let mut cycles = 0u64;
@@ -195,6 +218,66 @@ fn description(handle: HANDLE) -> Option<String> {
         let _ = LocalFree(Some(HLOCAL(p.0.cast())));
         text.filter(|s| !s.is_empty())
     }
+}
+
+/// The thread's Win32 start address, or 0 (the handle lacks query rights).
+fn start_address(handle: HANDLE) -> u64 {
+    const THREAD_QUERY_SET_WIN32_START_ADDRESS: THREADINFOCLASS = THREADINFOCLASS(9);
+    let mut start = 0u64;
+    // SAFETY: fills a pointer-sized value for the thread the handle names.
+    let status = unsafe {
+        NtQueryInformationThread(
+            handle,
+            THREAD_QUERY_SET_WIN32_START_ADDRESS,
+            (&raw mut start).cast(),
+            size_of::<u64>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status.is_ok() { start } else { 0 }
+}
+
+/// The host module holding `at`, as `file+0xoffset`.
+pub(crate) fn module_at(at: u64) -> Option<String> {
+    let mut module = Default::default();
+    // SAFETY: looks up the module holding an address without changing its reference count; the
+    // name is read into a buffer of the length passed.
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            windows::core::PCWSTR(at as *const u16),
+            &mut module,
+        )
+        .ok()?;
+        let mut buf = [0u16; 260];
+        let n = GetModuleFileNameW(Some(module), &mut buf) as usize;
+        let path = String::from_utf16_lossy(&buf[..n]);
+        let file = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_owned();
+        Some(format!("{file}+{:#x}", at - module.0 as u64))
+    }
+}
+
+unsafe extern "system" fn thread_callback(_module: *mut c_void, reason: u32, _reserved: *mut c_void) {
+    const DLL_PROCESS_ATTACH: u32 = 1;
+    const DLL_THREAD_ATTACH: u32 = 2;
+    const DLL_THREAD_DETACH: u32 = 3;
+    match reason {
+        DLL_PROCESS_ATTACH | DLL_THREAD_ATTACH => crate::thread::thread_started(),
+        DLL_THREAD_DETACH => crate::thread::thread_ended(),
+        _ => {}
+    }
+}
+
+/// The telemetry's TLS callback: in the executable's TLS directory, so the host's loader calls it
+/// on every thread of the process as it starts and ends, whoever started it.
+#[used]
+#[unsafe(link_section = ".CRT$XLB")]
+static ON_THREAD: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = thread_callback;
+
+/// Keeps [`ON_THREAD`] in the link: the linker keeps an object file only for what is used from it.
+fn hook() {
+    // SAFETY: reads a static that is always initialised.
+    unsafe { std::ptr::from_ref(&ON_THREAD).read_volatile() };
 }
 
 fn process_threads() -> Vec<u32> {
@@ -332,6 +415,111 @@ mod tests {
     use super::*;
 
     const MB: u64 = 1 << 20;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSidToSidW(sid: *const u16, out: *mut *mut c_void) -> i32;
+        fn OpenProcessToken(process: HANDLE, access: u32, token: *mut HANDLE) -> i32;
+        fn SetTokenInformation(token: HANDLE, class: i32, info: *const c_void, len: u32) -> i32;
+        fn GetLengthSid(sid: *mut c_void) -> u32;
+    }
+
+    /// Drops this process to low integrity, as the Core confines itself before a title runs.
+    fn lower_to_low_integrity() {
+        let low: Vec<u16> = "S-1-16-4096".encode_utf16().chain([0]).collect();
+        // SAFETY: the low integrity SID, this process's own token (adjust default) and a
+        // TOKEN_MANDATORY_LABEL pointing at the SID, which lives until it's freed.
+        unsafe {
+            let mut sid = std::ptr::null_mut();
+            assert_ne!(ConvertStringSidToSidW(low.as_ptr(), &mut sid), 0);
+            let mut token = HANDLE::default();
+            assert_ne!(OpenProcessToken(GetCurrentProcess(), 0x0080 | 0x0008, &mut token), 0);
+            let label: [usize; 2] = [sid as usize, 0x20];
+            assert_ne!(SetTokenInformation(token, 25, label.as_ptr().cast(), 16 + GetLengthSid(sid)), 0);
+            let _ = CloseHandle(token);
+            let _ = LocalFree(Some(HLOCAL(sid)));
+        }
+    }
+
+    /// Once the process is confined, opening a thread by its id is refused (and a Toolhelp
+    /// snapshot may list none), yet a thread started after is still sampled, busy as it is.
+    #[test]
+    fn a_confined_process_still_samples_threads_started_after() {
+        const CHILD: &str = "XSEMU_TELEMETRY_CONFINED_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "sys::windows::tests::a_confined_process_still_samples_threads_started_after",
+                    "--exact",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "the confined child: {status}");
+            return;
+        }
+        lower_to_low_integrity();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let h = std::thread::spawn(move || {
+            tx.send(current_tid()).unwrap();
+            let spin = Instant::now();
+            while done_rx.try_recv().is_err() {
+                std::hint::black_box(spin.elapsed());
+            }
+        });
+        let tid = rx.recv().unwrap();
+        // SAFETY: a query-rights open by id, closed if it succeeds.
+        let opened = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid as u32) };
+        eprintln!(
+            "confined: opening a thread by id {}; Toolhelp lists {} threads",
+            if opened.is_ok() { "works" } else { "is refused" },
+            process_threads().len()
+        );
+        if let Ok(h) = opened {
+            // SAFETY: opened just above.
+            let _ = unsafe { CloseHandle(h) };
+        }
+        let mut probe = Probe::new();
+        std::thread::sleep(Duration::from_millis(100));
+        let raw = probe.sample();
+        let seen = raw.threads.iter().find(|t| t.tid == tid).expect("the thread started after confinement is sampled");
+        assert!(seen.load > 0.3, "and busy: {}", seen.load);
+        assert_ne!(seen.start, 0, "with its start address");
+        done_tx.send(()).unwrap();
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn a_thread_nobody_registered_is_read_through_the_handle_taken_as_it_started() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let h = std::thread::spawn(move || {
+            tx.send(current_tid()).unwrap();
+            let spin = Instant::now();
+            while done_rx.try_recv().is_err() {
+                std::hint::black_box(spin.elapsed());
+            }
+        });
+        let tid = rx.recv().unwrap();
+        let handle = crate::thread::handle_of(tid);
+        assert_ne!(handle, 0, "the TLS callback kept a handle to the thread as it started");
+        let start = start_address(HANDLE(handle as *mut c_void));
+        close_thread(handle);
+        let place = crate::thread::place(start);
+        assert!(place.contains(".exe+0x"), "std's thread start, in this executable: {place}");
+        let mut probe = Probe::new();
+        std::thread::sleep(Duration::from_millis(100));
+        let raw = probe.sample();
+        let seen = raw.threads.iter().find(|t| t.tid == tid).expect("the thread is sampled");
+        assert_eq!(seen.start, start);
+        assert!(seen.load > 0.3, "a spinning thread is busy: {}", seen.load);
+        done_tx.send(()).unwrap();
+        h.join().unwrap();
+        assert_eq!(crate::thread::handle_of(tid), 0, "its handle is closed once it ends");
+    }
 
     #[test]
     fn host_memory_counts_the_heaps_and_leaves_out_the_cores_ranges() {

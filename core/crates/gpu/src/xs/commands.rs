@@ -326,6 +326,80 @@ unsafe extern "system" fn clear_rtv(p: *mut Com<GraphicsList>, handle: u64, colo
     rec(p).record(|l| unsafe { l.ClearRenderTargetView(h, &color, (!rects.is_empty()).then_some(rects)) });
 }
 
+/// The host views of a UAV clear: the console slot at `gpu` in the list's heap, holding the descriptor the title
+/// wrote at `cpu`, read from those bytes. `None`, with the clear named once, when it names nothing the
+/// host can write.
+fn clear_views(p: *mut Com<GraphicsList>, what: &'static str, gpu: u64, cpu: u64) -> Option<super::heaps::ClearViews> {
+    let views = rec(p).device().inner.bindless.clear_views(gpu, || {
+        // SAFETY: a readable 32-byte console descriptor.
+        super::fill::readable(cpu, 32).then(|| unsafe { std::ptr::read_unaligned(cpu as *const [u32; 8]) })
+    });
+    if views.is_none() {
+        failures::failed(E_NOTIMPL, what, || format!("view at {gpu:#x} (CPU {cpu:#x}) names nothing the host can write; skipped"));
+    }
+    views
+}
+
+/// `ClearUnorderedAccessViewUint`, on the host's view of the same memory.
+unsafe extern "system" fn clear_uav_uint(
+    p: *mut Com<GraphicsList>,
+    gpu: u64,
+    cpu: u64,
+    _resource: *mut c_void,
+    values: *const [u32; 4],
+    count: u32,
+    list: *const RECT,
+) {
+    let Some(v) = clear_views(p, "ClearUnorderedAccessViewUint", gpu, cpu) else { return };
+    // SAFETY: the title's four values.
+    let values = unsafe { values.as_ref() }.copied().unwrap_or_default();
+    let rects = rects(count, list);
+    let bindless = &rec(p).device().inner.bindless;
+    // SAFETY: live host views in our heaps, the shader-visible one set on the list first.
+    rec(p)
+        .record(|l| unsafe {
+            l.SetDescriptorHeaps(&[Some(bindless.heap.clone()), Some(bindless.sampler_heap.clone())]);
+            bindless.with_clear_view(&v, |cpu| l.ClearUnorderedAccessViewUint(v.gpu, cpu, &v.resource, &values, rects))
+        })
+        .flatten()
+        .is_none()
+        .then(|| {
+            failures::failed(E_NOTIMPL, "ClearUnorderedAccessViewUint", || {
+                format!("view at {gpu:#x}: no recording list, or a sync rewrote its slot meanwhile; skipped")
+            })
+        });
+}
+
+/// `ClearUnorderedAccessViewFloat`, as [`clear_uav_uint`].
+unsafe extern "system" fn clear_uav_float(
+    p: *mut Com<GraphicsList>,
+    gpu: u64,
+    cpu: u64,
+    _resource: *mut c_void,
+    values: *const [f32; 4],
+    count: u32,
+    list: *const RECT,
+) {
+    let Some(v) = clear_views(p, "ClearUnorderedAccessViewFloat", gpu, cpu) else { return };
+    // SAFETY: the title's four values.
+    let values = unsafe { values.as_ref() }.copied().unwrap_or_default();
+    let rects = rects(count, list);
+    let bindless = &rec(p).device().inner.bindless;
+    // SAFETY: as above.
+    rec(p)
+        .record(|l| unsafe {
+            l.SetDescriptorHeaps(&[Some(bindless.heap.clone()), Some(bindless.sampler_heap.clone())]);
+            bindless.with_clear_view(&v, |cpu| l.ClearUnorderedAccessViewFloat(v.gpu, cpu, &v.resource, &values, rects))
+        })
+        .flatten()
+        .is_none()
+        .then(|| {
+            failures::failed(E_NOTIMPL, "ClearUnorderedAccessViewFloat", || {
+                format!("view at {gpu:#x}: no recording list, or a sync rewrote its slot meanwhile; skipped")
+            })
+        });
+}
+
 unsafe extern "system" fn clear_dsv(
     p: *mut Com<GraphicsList>,
     handle: u64,
@@ -1014,6 +1088,8 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("ResourceBarrier", resource_barrier::<GraphicsList> as *const () as usize),
         ("ClearRenderTargetView", clear_rtv as *const () as usize),
         ("ClearDepthStencilView", clear_dsv as *const () as usize),
+        ("ClearUnorderedAccessViewUint", clear_uav_uint as *const () as usize),
+        ("ClearUnorderedAccessViewFloat", clear_uav_float as *const () as usize),
         ("CopyBufferRegion", copy_buffer_region::<GraphicsList> as *const () as usize),
         ("CopyTextureRegion", copy_texture_region::<GraphicsList> as *const () as usize),
         ("CopyTextureRegionX", copy_texture_region_x as *const () as usize),
