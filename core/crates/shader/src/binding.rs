@@ -53,12 +53,15 @@ pub const CODE_ADDRESS_DWORD: u32 = MAX_USER_SGPRS;
 /// constants into user SGPRs as they are, so a title may set a descriptor's address as a constant and the program load
 /// the descriptor from it. Root slot `slot`'s constant `dword` is the address's low half; its high half is `high`, the
 /// constant the program puts beside it, or with `None` the next constant. The binder resolves that address as it does a
-/// table's into [`Bindings::tables`].
+/// table's into [`Bindings::tables`] at `entry`, which the program indexes its descriptors through: the root slot's own
+/// entry where the program reads one table through the parameter, else `MAX_TABLES + dword`
+/// ([`CONSTANT_TABLES`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ConstantTable {
     pub slot: u32,
     pub dword: u8,
     pub high: Option<u32>,
+    pub entry: u32,
 }
 
 impl ConstantTable {
@@ -73,8 +76,14 @@ impl ConstantTable {
     }
 }
 
-/// Root parameters a console root signature can have, and so the length of [`Bindings::tables`].
+/// Root parameters a console root signature can have: [`Bindings::tables`] has an entry for each.
 pub const MAX_TABLES: usize = 64;
+/// Root constants a table address can be read from, by their place in their root parameter, where a program reads tables
+/// through several constants of one parameter: the binder resolves the table whose address it reads from constant `d`
+/// into [`Bindings::tables`] entry `MAX_TABLES + d` ([`ConstantTable::entry`]).
+pub const CONSTANT_TABLES: usize = 64;
+/// The length of [`Bindings::tables`].
+pub const TABLES: usize = MAX_TABLES + CONSTANT_TABLES;
 /// A table entry the binder couldn't resolve to a registered heap: the shader takes the memory-addressed form.
 pub const UNRESOLVED: u32 = u32::MAX;
 
@@ -136,11 +145,11 @@ pub struct Bindings {
     /// CBV/SRV/UAV slot of every registered shader-visible heap: the `ResourceDescriptorHeap` index of the slot's read
     /// view.
     pub resource_remap: u32,
-    /// Per root slot `k` holding a descriptor table, a heap (SM 6.6's dynamic resources: a resource or sampler heap
-    /// root parameter) or root constants a program reads a table's address from ([`ConstantTable`]): the index of its first entry in its remap (`remap base of its heap + (address - heap start) /
+    /// Per root slot `k` holding a descriptor table or a heap (SM 6.6's dynamic resources: a resource or sampler heap
+    /// root parameter), then per constant a program reads a table's address from ([`ConstantTable::entry`]): the index of its first entry in its remap (`remap base of its heap + (address - heap start) /
     /// stride`, a heap's address being its start), the resource remap for CBV/SRV/UAVs and the sampler remap for
     /// samplers; [`UNRESOLVED`] otherwise.
-    pub tables: [u32; MAX_TABLES],
+    pub tables: [u32; TABLES],
     /// A draw's `StartInstanceLocation` (`SV_InstanceID` starts at 0 whatever it is); 0 for a dispatch.
     pub start_instance: u32,
     /// The GPU clock in [`CLOCK_HZ`] ticks as the draw or dispatch was recorded ([`CLOCK_STEP`]).
@@ -165,7 +174,7 @@ impl Bindings {
     /// The dword of [`Bindings::start_instance`], then [`Bindings::clock`]'s two (low, then high), then
     /// [`Bindings::first_vertex`], [`Bindings::null_view`], and where [`Bindings::vertex_buffers`] starts, at the next
     /// 16-byte row.
-    pub const START_INSTANCE_DWORD: u32 = Self::TABLES_DWORD + MAX_TABLES as u32;
+    pub const START_INSTANCE_DWORD: u32 = Self::TABLES_DWORD + TABLES as u32;
     pub const CLOCK_DWORD: u32 = Self::START_INSTANCE_DWORD + 1;
     pub const FIRST_VERTEX_DWORD: u32 = Self::CLOCK_DWORD + 2;
     pub const NULL_VIEW_DWORD: u32 = Self::FIRST_VERTEX_DWORD + 1;
@@ -308,15 +317,15 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Bindings, clock), Bindings::CLOCK_DWORD as usize * 4);
         assert_eq!(
             (Bindings::START_INSTANCE_DWORD, Bindings::CLOCK_DWORD, Bindings::FIRST_VERTEX_DWORD, Bindings::VERTEX_BUFFERS_DWORD),
-            (69, 70, 72, 76)
+            (133, 134, 136, 140)
         );
-        assert_eq!(Bindings::DWORDS, 204);
+        assert_eq!(Bindings::DWORDS, 268);
         assert_eq!(
             (std::mem::offset_of!(Bindings, first_vertex), std::mem::offset_of!(Bindings, vertex_buffers)),
             (Bindings::FIRST_VERTEX_DWORD as usize * 4, Bindings::VERTEX_BUFFERS_DWORD as usize * 4)
         );
         assert_eq!(size_of::<directory::Entry>(), 16);
-        let mut tables = [UNRESOLVED; MAX_TABLES];
+        let mut tables = [UNRESOLVED; TABLES];
         tables[3] = 77;
         let mut b = Bindings {
             directory_top: 1,
@@ -341,7 +350,7 @@ mod tests {
             d[Bindings::START_INSTANCE_DWORD as usize..Bindings::VERTEX_BUFFERS_DWORD as usize],
             [9, 0x9ABC_DEF0, 0x1234_5678, -3i32 as u32, 6, 0, 0]
         );
-        assert_eq!(d[200..], [0x2345_6780, 24 << 16 | 1, 4096, 0x3100_0FAC]);
+        assert_eq!(d[264..], [0x2345_6780, 24 << 16 | 1, 4096, 0x3100_0FAC]);
         assert_eq!(vertex_buffer(0x1_2345_6780, 4096, 24), [0x2345_6780, 24 << 16 | 1, 4096, 0x3100_0FAC]);
     }
 

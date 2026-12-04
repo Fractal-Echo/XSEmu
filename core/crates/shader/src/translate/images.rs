@@ -60,7 +60,7 @@ use std::collections::HashMap;
 use super::descriptors::{Address, Bank, Follows, Origin, constant, follow, trace};
 use super::formats::{SINT, UINT, UNORM, element};
 use super::{Ctx, NU, PlaceSampler, RN, RO, Refusal, Result, Slot, Type, Value};
-use crate::binding::{ConstantTable, MAX_TABLES, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE};
+use crate::binding::{CONSTANT_TABLES, ConstantTable, MAX_TABLES, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE};
 use crate::container::HwStage;
 use crate::container::NativeProgram;
 use crate::container::native::RootType;
@@ -278,8 +278,19 @@ pub(super) fn bind(
     native: &NativeProgram,
     statics: &mut PlaceSampler<'_>,
 ) -> Result<(Bounds, Follows, Vec<ConstantTable>)> {
+    let mut several = Vec::new();
+    loop {
+        let mut traced = Traced { several, ..Traced::default() };
+        match bind_with(sources, native, statics, &mut traced) {
+            Err(Refusal::Form(_, why)) if why == SEVERAL => several = traced.several,
+            r => return r.map(|found| (found, traced.follows, traced.tables)),
+        }
+    }
+}
+
+/// [`bind`], with the tables of the parameters `traced.several` names at their constants' entries.
+fn bind_with(sources: &Sources, native: &NativeProgram, statics: &mut PlaceSampler<'_>, traced: &mut Traced) -> Result<Bounds> {
     let mut found = Vec::new();
-    let mut traced = Traced::default();
     for (b, block) in sources.program.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             let Fields::Mimg(m) = &inst.fields else { continue };
@@ -294,10 +305,10 @@ pub(super) fn bind(
                 let why = if words.iter().all(|&w| w == 0) { NULL_T } else { CONSTANT_T };
                 return Err(Refusal::Form(inst.op, why));
             }
-            let place = place_of(native, origin, m.srsrc, Bank::Resource, &mut traced).map_err(|why| Refusal::Form(inst.op, why))?;
+            let place = place_of(native, origin, m.srsrc, Bank::Resource, traced).map_err(|why| Refusal::Form(inst.op, why))?;
             let view = if writes(inst.op) { View::Write } else { View::Read };
             let sampler = match reads_sampler(inst.op) {
-                true => Some(sampler_of(sources, native, (b, i), inst.op, m.ssamp, statics, &mut traced)?),
+                true => Some(sampler_of(sources, native, (b, i), inst.op, m.ssamp, statics, traced)?),
                 false => None,
             };
             found.push(((b, i), inst.op, Bound { place, view, sampler, gather: is_gather(inst.op) }));
@@ -351,16 +362,16 @@ pub(super) fn bind(
             _ => {}
         }
     }
-    Ok((found.into_iter().map(|(at, _, b)| (at, b)).collect(), traced.follows, traced.tables))
+    Ok(found.into_iter().map(|(at, _, b)| (at, b)).collect())
 }
 
 /// Why a sample beside a store that [`Filter`] doesn't filter is refused.
 const BESIDE_REFUSED: &str = "a sample with derivatives the program gives, a compared one with a bias or one with texel offsets from an image a \
      store may reach through another descriptor";
 
-/// Why a descriptor read through a second table address in one root constants parameter is refused: the binder
-/// resolves one table per root slot.
-const TWO_CONSTANT_TABLES: &str = "descriptors read through two table addresses in one root constants parameter";
+/// Why descriptors read through table addresses at the same constant of two root parameters (or with two high halves)
+/// are refused: the binder resolves one table per constant.
+const TWO_CONSTANT_TABLES: &str = "descriptors read through table addresses at the same constant of two root constants parameters";
 
 /// Why a T# of constant zeros is refused: a null descriptor, which the hardware reads as 0 and writes nowhere through.
 const NULL_T: &str = "a T# of constant zeros (a null descriptor)";
@@ -394,10 +405,26 @@ fn refusals(bank: Bank) -> [&'static str; 4] {
 struct Traced {
     follows: Follows,
     tables: Vec<ConstantTable>,
+    /// The root slots of parameters the program reads tables through at several constants.
+    several: Vec<u32>,
+}
+
+/// What [`place_of`] returns when it finds a second constant of a parameter whose tables it gave the root slot's own
+/// entry: [`bind`] places the program's descriptors again, with that parameter's tables at their constants' entries.
+const SEVERAL: &str = "descriptors read through table addresses at several constants of one root constants parameter";
+
+/// The entry in [`crate::binding::Bindings::tables`] of the table whose address is constant `dword` of root slot `slot`:
+/// the slot's own, unless the program reads tables through several constants of the parameter.
+fn entry_of(several: &[u32], slot: u32, dword: u8) -> u32 {
+    match several.contains(&slot) {
+        true => (MAX_TABLES + usize::from(dword)) as u32,
+        false => slot,
+    }
 }
 
 /// Where a descriptor of `bank` whose first dword is SGPR `first` is, from its origin, with what it takes added to
-/// `traced`. One root constants parameter holds one table address for the binder, so a second is refused by name.
+/// `traced`. A table whose address is read from root constants is reached through the entry of the constant it's read
+/// from ([`ConstantTable::entry`]); two at the same constant of different parameters are refused by name.
 fn place_of(
     native: &NativeProgram,
     origin: Origin,
@@ -405,7 +432,7 @@ fn place_of(
     bank: Bank,
     traced: &mut Traced,
 ) -> std::result::Result<Place, &'static str> {
-    let Traced { follows, tables } = traced;
+    let Traced { follows, tables, several } = traced;
     let [untraced, other_heap, past, between] = refusals(bank);
     let (heap, stride) = match bank {
         Bank::Resource => (RootType::SamplerHeap, RESOURCE_STRIDE),
@@ -422,15 +449,21 @@ fn place_of(
         if !at_sgpr && (offset < 0 || offset % i64::from(stride) != 0) {
             return Err(between);
         }
-        if let Some(a) = address {
-            let table = ConstantTable { slot: k, dword: a.dword, high: a.high };
-            match tables.iter().find(|t| t.slot == k) {
-                Some(t) if *t != table => return Err(TWO_CONSTANT_TABLES),
-                Some(_) => {}
-                None => tables.push(table),
-            }
+        let Some(a) = address else { return Ok(k) };
+        if usize::from(a.dword) >= CONSTANT_TABLES {
+            return Err(past);
         }
-        Ok(k)
+        let table = ConstantTable { slot: k, dword: a.dword, high: a.high, entry: entry_of(several, k, a.dword) };
+        match tables.iter().find(|t| t.entry == table.entry) {
+            Some(t) if *t == table => {}
+            Some(t) if t.slot == k && !several.contains(&k) => {
+                several.push(k);
+                return Err(SEVERAL);
+            }
+            Some(_) => return Err(TWO_CONSTANT_TABLES),
+            None => tables.push(table),
+        }
+        Ok(table.entry)
     };
     match origin {
         Origin::Indexed { param, root, load, offset, soffset, address, .. } => {
@@ -442,7 +475,11 @@ fn place_of(
                 .iter()
                 .map(|l| slot(l.param, l.root, l.offset, l.soffset.is_some(), l.address))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            let shadow = follow(follows, &loads, &moves, first, bank, |l| u32::from(native.layout[l.param].slot));
+            let entry = |l: &super::descriptors::Load| {
+                let k = u32::from(native.layout[l.param].slot);
+                l.address.map_or(k, |a| entry_of(several, k, a.dword))
+            };
+            let shadow = follow(follows, &loads, &moves, first, bank, entry);
             let at = ks.iter().zip(&loads).map(|(&k, l)| l.soffset.is_none().then_some((k, l.offset))).collect();
             let mut ks = ks;
             ks.sort_unstable();
