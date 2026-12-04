@@ -400,9 +400,9 @@ pub struct Allocator {
     /// Descriptor tables outside the shader-visible heaps its lists bound: the newest by address and kind, and the
     /// ones they replaced, which lists recorded before may still read; all given back when the title resets it.
     loose: Mutex<Loose>,
-    /// The descriptors of the UAV clears its lists recorded ([`super::heaps::ClearViews::pair`]), given back when the
-    /// title resets it.
-    clears: Mutex<Vec<u32>>,
+    /// The descriptors of the UAV clears its lists recorded ([`super::heaps::ClearViews::pair`]) and the host resources
+    /// they view, which may be retired before the lists run: given back and let go when the title resets it.
+    clears: Mutex<Vec<(u32, ID3D12Resource)>>,
 }
 
 impl Drop for Allocator {
@@ -461,15 +461,15 @@ impl Allocator {
         }
     }
 
-    /// Holds a UAV clear's descriptors until the reset.
-    pub fn hold_clear(&self, pair: u32) {
-        self.clears.lock().unwrap_or_else(|e| e.into_inner()).push(pair);
+    /// Holds a UAV clear's descriptors and the resource they view until the reset.
+    pub fn hold_clear(&self, pair: u32, resource: ID3D12Resource) {
+        self.clears.lock().unwrap_or_else(|e| e.into_inner()).push((pair, resource));
     }
 
     fn free_clears(&self) {
-        let pairs = std::mem::take(&mut *self.clears.lock().unwrap_or_else(|e| e.into_inner()));
-        if !pairs.is_empty() {
-            self.device.inner.bindless.free_clears(pairs);
+        let clears = std::mem::take(&mut *self.clears.lock().unwrap_or_else(|e| e.into_inner()));
+        if !clears.is_empty() {
+            self.device.inner.bindless.free_clears(clears.into_iter().map(|(pair, _)| pair).collect());
         }
     }
 
