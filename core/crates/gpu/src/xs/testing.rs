@@ -1836,13 +1836,17 @@ mod resources {
             assert!(bytes(edge - 0x800, 0x800 - 0x104).iter().all(|&b| b == 1 ^ 0x5a), "the copy before the fill");
             assert!(bytes(edge + 0x10c, 0x800 - 0x10c).iter().all(|&b| b == 1 ^ 0x5a), "the copy after it");
 
-            // Indirect arguments across the runs' boundary are copied into one buffer first, in order, and an
-            // argument range inside one run is read where it lies.
+            // Indirect arguments across the runs' boundary are copied into one buffer first, in order, from the state
+            // the list's own transition left them in while another list records a different one, and an argument range
+            // inside one run is read where it lies.
             let indirect = (PIECE as u64 + PIECE as u64 / 2) - 12;
             let readback = resources::committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400);
             let readback_host = super::host_resource(&readback);
+            let other_allocator = super::allocator(&d, DIRECT);
+            let other = super::list(&d, DIRECT, &other_allocator);
             run(&d, DIRECT, |l| {
                 transition(l, &placed, 0x400, 0x200);
+                transition(&other, &placed, 0x200, 0x8);
                 // SAFETY: a live list of ours.
                 let rec = unsafe { crate::xs::list::recorder(l.as_raw()) }.unwrap();
                 let across = crate::xs::draw::Source::of(rec, placed.as_raw(), indirect, 24).unwrap();
@@ -1863,6 +1867,7 @@ mod resources {
                 });
                 transition(l, &placed, 0x200, 0x400);
             });
+            assert_eq!(super::close(&other), S_OK);
             // SAFETY: a mapped readback buffer the GPU is done with.
             let gathered = unsafe { std::slice::from_raw_parts(map(&readback), 24) };
             assert_eq!(gathered, bytes(edge - 12, 24), "the gathered arguments are the title's bytes");

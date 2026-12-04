@@ -223,6 +223,25 @@ pub(super) fn filled_transitions(count: u32, list: *const Barrier) -> Vec<Transi
     .collect()
 }
 
+/// The host state each buffer a transition of `list` names is left in, by its pointer and serial: what the recording
+/// list knows of them, since other lists recording at once move the states the resources keep.
+pub(super) fn buffer_states(count: u32, list: *const Barrier) -> Vec<((u64, u64), D3D12_RESOURCE_STATES)> {
+    if list.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the title's array of `count` barriers.
+    let list = unsafe { std::slice::from_raw_parts(list, count as usize) };
+    let ends = list.iter().filter(|b| {
+        D3D12_RESOURCE_BARRIER_TYPE(b.kind as i32) == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+            && !D3D12_RESOURCE_BARRIER_FLAGS(states::host_barrier_flags(b.flags) as i32).contains(D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
+    });
+    ends.filter_map(|b| {
+        let r = resource(b.a).filter(|r| r.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)?;
+        Some(((b.a as u64, r.serial), D3D12_RESOURCE_STATES(host_states(Some(r))(b.after()) as i32)))
+    })
+    .collect()
+}
+
 /// `ResourceBarrier` returns the console's "barrier actions" (u64): none to report.
 unsafe extern "system" fn resource_barrier<T: List>(p: *mut Com<T>, count: u32, list: *const Barrier) -> u64 {
     let _scope = owner_scope(Owner::GpuObjects);
@@ -231,6 +250,7 @@ unsafe extern "system" fn resource_barrier<T: List>(p: *mut Com<T>, count: u32, 
         // SAFETY: barriers on live host resources.
         rec(p).record(|l| unsafe { l.ResourceBarrier(&b) });
         rec(p).transitions(filled_transitions(count, list));
+        rec(p).note_buffer_states(buffer_states(count, list));
     }
     0
 }

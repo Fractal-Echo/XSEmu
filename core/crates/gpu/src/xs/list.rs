@@ -6,6 +6,7 @@
 //! the queue then takes the list's segments as a stream, holding its later work until the list
 //! closes, and each kickoff sends the part recorded so far.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -64,6 +65,8 @@ struct Recording {
     shading: Option<ShadingRate>,
     /// The segment's gather buffer for indirect arguments: its own, since states decay between segments.
     gather: Option<GatherRoom>,
+    /// The host state each buffer the list's transitions named is left in, by its pointer and serial.
+    buffer_states: HashMap<(u64, u64), D3D12_RESOURCE_STATES>,
 }
 
 /// A gather buffer, the bytes of it the segment used, and the state its last use left it in.
@@ -349,6 +352,22 @@ impl Recorder {
         } else if r.current.is_some() {
             r.transitions.extend(t);
         }
+    }
+
+    /// Notes the host states the list's transitions leave buffers in ([`super::commands::buffer_states`]).
+    pub fn note_buffer_states(&self, states: Vec<((u64, u64), D3D12_RESOURCE_STATES)>) {
+        if states.is_empty() {
+            return;
+        }
+        let mut r = self.lock();
+        if r.current.is_some() {
+            r.buffer_states.extend(states);
+        }
+    }
+
+    /// The host state the list's own transitions left the buffer `raw` with serial `serial` in, if any named it.
+    pub fn buffer_state(&self, raw: u64, serial: u64) -> Option<D3D12_RESOURCE_STATES> {
+        self.lock().buffer_states.get(&(raw, serial)).copied()
     }
 
     pub fn device(&self) -> &ComPtr<Device> {

@@ -429,7 +429,7 @@ impl Source {
     /// it, and bytes across two or more are copied into a gather buffer of `rec`'s allocator first.
     #[cfg(test)]
     pub(super) fn of(rec: &Recorder, raw: *mut c_void, at: u64, len: u64) -> Result<Source, String> {
-        let plan = Source::plan(raw, at, (len, len), None)?;
+        let plan = Source::plan(rec, raw, at, (len, len), None)?;
         Ok(Source::ready(rec, vec![plan])?.remove(0))
     }
 
@@ -449,27 +449,35 @@ impl Source {
         let flatten = rec.device().inner.flatten.get_or_init(|| Flatten::new(&rec.device().inner.gpu.device)).clone()?;
         let available = width(raw)?.saturating_sub(at);
         let len = extent(commands, stride, Indirect::DispatchMesh.bytes(), available);
-        Source::plan(raw, at, len, Some((flatten, commands, stride)))
+        Source::plan(rec, raw, at, len, Some((flatten, commands, stride)))
     }
 
-    /// Where the host reads `len.1` bytes at `at` of the title buffer `raw`, of which the first `len.0` must be there:
-    /// in place when one host buffer holds them all and nothing flattens them, else gathered.
-    pub(super) fn plan(raw: *mut c_void, at: u64, len: (u64, u64), flatten: Option<(Flatten, u32, u32)>) -> Result<Plan, String> {
+    /// Where the host reads `len.1` bytes at `at` of the title buffer `raw`, or the first `len.0` when the rest isn't all
+    /// mapped: in place when one host buffer holds them all and nothing flattens them, else gathered from the state
+    /// `rec`'s own transitions left the buffer in, or else the one its resource keeps.
+    pub(super) fn plan(
+        rec: &Recorder,
+        raw: *mut c_void,
+        at: u64,
+        len: (u64, u64),
+        flatten: Option<(Flatten, u32, u32)>,
+    ) -> Result<Plan, String> {
         // SAFETY: the title's resource pointer.
         let r = &unsafe { downcast::<Resource>(raw) }.ok_or("not a resource the Core made")?.inner;
         let (least, len) = len;
         if at + least > r.desc.Width {
             return Err(format!("{least:#x} bytes at {at:#x} run past its {:#x}", r.desc.Width));
         }
-        let mut pieces = r.pieces(at, len);
-        if pieces.is_empty() {
-            return Err(format!("{len:#x} bytes at {at:#x} aren't all mapped"));
-        }
+        let covering = |len: u64| Some(r.pieces(at, len)).filter(|p| p.iter().map(|(.., n)| n).sum::<u64>() == len);
+        let Some((mut pieces, len)) = covering(len).map(|p| (p, len)).or_else(|| covering(least).map(|p| (p, least))) else {
+            return Err(format!("{least:#x} bytes at {at:#x} aren't all mapped"));
+        };
         if pieces.len() == 1 && flatten.is_none() {
             let (host, offset, _) = pieces.remove(0);
             return Ok(Plan::Direct(host, offset));
         }
-        Ok(Plan::Gather { pieces, state: r.host_state_now(), room: len, flatten })
+        let state = rec.buffer_state(raw as u64, r.serial).unwrap_or_else(|| r.host_state_now());
+        Ok(Plan::Gather { pieces, state, room: len, flatten })
     }
 
     /// The sources of `plans`, recorded in this order: the gathered ones get their room together, so none is taken
@@ -672,7 +680,7 @@ unsafe extern "system" fn execute_indirect(
     let args = match kind {
         Indirect::DispatchMesh => Source::plan_mesh(rec, arguments, at, max, s.inner.stride),
         _ => width(arguments)
-            .and_then(|w| Source::plan(arguments, at, extent(max, s.inner.stride, kind.bytes(), w.saturating_sub(at)), None)),
+            .and_then(|w| Source::plan(rec, arguments, at, extent(max, s.inner.stride, kind.bytes(), w.saturating_sub(at)), None)),
     };
     let args = match args {
         Ok(a) => a,
@@ -682,7 +690,7 @@ unsafe extern "system" fn execute_indirect(
             return;
         }
     };
-    let counted = match (!count.is_null()).then(|| Source::plan(count, count_at, (4, 4), None)).transpose() {
+    let counted = match (!count.is_null()).then(|| Source::plan(rec, count, count_at, (4, 4), None)).transpose() {
         Ok(c) => c,
         Err(why) => {
             failed(E_NOTIMPL, SITE, || format!("{}: the count: {why}; the commands are dropped", inputs()));
