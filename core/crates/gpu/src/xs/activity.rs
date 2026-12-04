@@ -35,7 +35,7 @@ pub enum Count {
     /// Of the draws recorded, those of a mesh pipeline (`DispatchMesh`).
     MeshDraw,
     /// `ExecuteIndirect` calls dropped before they reach a draw or dispatch: an unknown or unbuilt command signature,
-    /// or an argument or count buffer that isn't one host buffer.
+    /// or arguments or a count the Core couldn't read (not all mapped, past the buffer, no gather buffer).
     IndirectDropped,
     /// Draws and dispatches skipped while their pipeline compiles (`gpu.skip_compiling`).
     SkippedCompiling,

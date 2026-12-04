@@ -6,15 +6,17 @@
 //! the queue then takes the list's segments as a stream, holding its later work until the list
 //! closes, and each kickoff sends the part recorded so far.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS6, D3D12_FEATURE_DATA_D3D12_OPTIONS6, D3D12_PREDICATION_OP, D3D12_PREDICATION_OP_EQUAL_ZERO,
-    D3D12_SHADING_RATE, D3D12_SHADING_RATE_2X2, D3D12_SHADING_RATE_2X4, D3D12_SHADING_RATE_4X2, D3D12_SHADING_RATE_4X4,
-    D3D12_SHADING_RATE_COMBINER, D3D12_VARIABLE_SHADING_RATE_TIER_1, D3D12_VARIABLE_SHADING_RATE_TIER_2, ID3D12Device, ID3D12Fence,
-    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList5, ID3D12QueryHeap, ID3D12Resource,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATES, D3D12_SHADING_RATE, D3D12_SHADING_RATE_2X2,
+    D3D12_SHADING_RATE_2X4, D3D12_SHADING_RATE_4X2, D3D12_SHADING_RATE_4X4, D3D12_SHADING_RATE_COMBINER,
+    D3D12_VARIABLE_SHADING_RATE_TIER_1, D3D12_VARIABLE_SHADING_RATE_TIER_2, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList5, ID3D12QueryHeap, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -61,7 +63,31 @@ struct Recording {
     predication: Option<(ID3D12Resource, u64, D3D12_PREDICATION_OP)>,
     /// The shading rate set (`RSSetShadingRate`), carried the same way.
     shading: Option<ShadingRate>,
+    /// The segment's gather buffer for indirect arguments: its own, since states decay between segments.
+    gather: Option<GatherRoom>,
+    /// The host state each buffer the list's transitions named is left in, by its pointer and serial.
+    buffer_states: HashMap<(u64, u64), D3D12_RESOURCE_STATES>,
 }
+
+/// A gather buffer, the bytes of it the segment used, and the state its last use left it in.
+#[derive(Clone)]
+struct GatherRoom {
+    buffer: ID3D12Resource,
+    size: u64,
+    used: u64,
+    state: D3D12_RESOURCE_STATES,
+}
+
+/// Room for indirect arguments in a gather buffer ([`Recorder::gather`]): where, and the state the buffer is in before
+/// the copies into it, which leave it in `INDIRECT_ARGUMENT`.
+pub struct Gathered {
+    pub buffer: ID3D12Resource,
+    pub offset: u64,
+    pub before: D3D12_RESOURCE_STATES,
+}
+
+/// Where each gathered range starts in a gather buffer.
+const GATHER_ALIGNMENT: u64 = 256;
 
 /// A base shading rate and its two combiners.
 pub type ShadingRate = (D3D12_SHADING_RATE, [D3D12_SHADING_RATE_COMBINER; 2]);
@@ -141,6 +167,7 @@ impl Recorder {
             set_shading_rate(next.list(), rate);
         }
         r.current = Some(next);
+        r.gather = None;
         r.draw.applied = false;
         Ok(Some(segment))
     }
@@ -194,6 +221,33 @@ impl Recorder {
         let r = self.lock();
         r.current.as_ref()?;
         Some(r.allocator.as_ref()?.inner.staged(data))
+    }
+
+    /// Room for each of `lens` bytes of indirect arguments in turn in the segment's gather buffer, from the list's
+    /// allocator ([`super::allocator::Allocator::gather_chunk`]); all or none, and `None` on a closed list. The caller
+    /// records the copies into each, in order, before asking for more room, leaving the buffer in `INDIRECT_ARGUMENT`.
+    pub fn gather(&self, lens: &[u64]) -> Option<windows::core::Result<Vec<Gathered>>> {
+        let mut r = self.lock();
+        r.current.as_ref()?;
+        let allocator = r.allocator.clone()?;
+        let mut room = r.gather.clone();
+        let mut out = Vec::with_capacity(lens.len());
+        for &bytes in lens {
+            let g = match room.take() {
+                Some(g) if g.used.next_multiple_of(GATHER_ALIGNMENT) + bytes <= g.size => g,
+                _ => match allocator.inner.gather_chunk(bytes) {
+                    Ok((buffer, size)) => GatherRoom { buffer, size, used: 0, state: D3D12_RESOURCE_STATE_COMMON },
+                    Err(e) => return Some(Err(e)),
+                },
+            };
+            let offset = g.used.next_multiple_of(GATHER_ALIGNMENT);
+            out.push(Gathered { buffer: g.buffer.clone(), offset, before: g.state });
+            room = Some(GatherRoom { used: offset + bytes, state: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, ..g });
+        }
+        if room.is_some() {
+            r.gather = room;
+        }
+        Some(Ok(out))
     }
 
     /// A timestamp query of the list's allocator; `None` on a closed list.
@@ -298,6 +352,22 @@ impl Recorder {
         } else if r.current.is_some() {
             r.transitions.extend(t);
         }
+    }
+
+    /// Notes the host states the list's transitions leave buffers in ([`super::commands::buffer_states`]).
+    pub fn note_buffer_states(&self, states: Vec<((u64, u64), D3D12_RESOURCE_STATES)>) {
+        if states.is_empty() {
+            return;
+        }
+        let mut r = self.lock();
+        if r.current.is_some() {
+            r.buffer_states.extend(states);
+        }
+    }
+
+    /// The host state the list's own transitions left the buffer `raw` with serial `serial` in, if any named it.
+    pub fn buffer_state(&self, raw: u64, serial: u64) -> Option<D3D12_RESOURCE_STATES> {
+        self.lock().buffer_states.get(&(raw, serial)).copied()
     }
 
     pub fn device(&self) -> &ComPtr<Device> {

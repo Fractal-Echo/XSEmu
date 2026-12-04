@@ -8,7 +8,7 @@
 //! other bytes of a dword at once keep theirs. The 32-bit atomics HLSL has are `atomicrmw` (`sub` as `add` of the negated data: WARP's device fails on an `atomicrmw sub`, which DXC never writes); `cmpst` is one `cmpxchg`;
 //! the rest (`rsub`, `inc`, `dec`, `mskor`, `wrap` and the float ones) are a `cmpxchg` loop.
 
-use super::{Ctx, Refusal, Result};
+use super::{Ctx, EXEC, Layout, NU, Refusal, Result, Slot};
 use crate::dxil::module::Global;
 use crate::dxil::{BinOp, CastOp, Const, Pred, RmwOp, Type, Value};
 use crate::isa::{Ds, Op};
@@ -271,6 +271,60 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, d: &Ds) -> Result<()> {
                 cx.vdst(d.vdst, old.expect("an atomic gives the value before it"));
             }
         }
+    }
+    Ok(())
+}
+
+/// `ds_append` and `ds_consume` on LDS: the dword at M0 plus the offset (bytes) gains, or loses, the number of the
+/// console wave's lanes EXEC enables, and each of those lanes gets the value before. The console reads and writes it
+/// once a wave, so the host does too: from the wave's first host lane, the value then read by every lane. An address
+/// past the allocation changes nothing and gives 0. Lowered once, not per pass: in pairs it counts both halves' lanes
+/// and gives both passes the value. On GDS it is refused by name, as is a wave split into halves (the halves would
+/// count apart; reading LDS keeps a program out of halves).
+pub(super) fn counter(cx: &mut Ctx<'_, '_>, op: Op, d: &Ds) -> Result<()> {
+    if d.gds {
+        return Err(Refusal::Form(op, "GDS"));
+    }
+    if cx.lds_bytes > HOST_BYTES {
+        return Err(Refusal::Form(op, "more LDS than a host workgroup's 32 KiB"));
+    }
+    let layout = cx.layout();
+    if layout == Layout::Halves {
+        return Err(Refusal::Form(op, "a wave split into halves"));
+    }
+    let count = |cx: &mut Ctx<'_, '_>, mask: Value| cx.op_call("dx.op.unaryBits.i32", 31, cx.t.i32, &[cx.t.i32], super::RN, &[mask]);
+    let exec = cx.get(EXEC);
+    let mut n = count(cx, exec);
+    if matches!(layout, Layout::Pairs | Layout::Lower) {
+        let high = cx.get(EXEC + 1);
+        let high = count(cx, high);
+        n = cx.b.bin(BinOp::Add, n, high);
+    }
+    let m0 = cx.get(Slot::from(crate::ir::effects::M0));
+    let offset = cx.i32(i64::from(u32::from(d.offset1) << 8 | u32::from(d.offset0)));
+    let a = cx.b.bin(BinOp::Add, m0, offset);
+    let lds = array(cx);
+    let size = cx.i32(i64::from(cx.lds_bytes.div_ceil(4)) * 4);
+    let inside = cx.b.cmp(Pred::IUlt, a, size);
+    let leader = cx.op_call("dx.op.waveIsFirstLane", 110, cx.t.i1, &[], NU, &[]);
+    let zero = cx.i32(0);
+    let some = cx.b.cmp(Pred::INe, n, zero);
+    let ok = cx.b.bin(BinOp::And, inside, leader);
+    let ok = cx.b.bin(BinOp::And, ok, some);
+    let two = cx.i32(2);
+    let index = cx.b.bin(BinOp::LShr, a, two);
+    let index = cx.b.select(ok, index, zero);
+    let ptr = cx.b.gep(lds, vec![zero, index]);
+    let delta = if op == Op::DsConsume { cx.b.bin(BinOp::Sub, zero, n) } else { n };
+    let old = cx.guarded(ok, |cx| Some(cx.b.atomic_rmw(RmwOp::Add, ptr, delta))).expect("an add gives the value before it");
+    let old = cx.op_call("dx.op.waveReadLaneFirst.i32", 118, cx.t.i32, &[cx.t.i32], NU, &[old]);
+    match layout {
+        Layout::Pairs => {
+            for sub in 0..2 {
+                cx.with_sub(sub, |cx| cx.vdst(d.vdst, old));
+            }
+        }
+        _ => cx.vdst(d.vdst, old),
     }
     Ok(())
 }

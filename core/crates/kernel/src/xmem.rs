@@ -1122,16 +1122,17 @@ mod tests {
     fn the_titles_virtual_alloc_is_title_memory() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         const WRITECOMBINE: u32 = 0x400;
-        let heap = || LEDGER.bytes(Owner::TitleHeap, Domain::Ram);
-        let before = heap();
+        // The reservation's own charge: title.heap as a whole also moves with every test thread that starts or ends
+        // with title TLS once a title has started, which no lock holds still.
+        let committed = |at: u64| reservations().get(&at).and_then(|r| r.committed.as_ref().map(|c| (c.owner(), c.bytes())));
         let at = title_virtual_alloc(std::ptr::null_mut(), 0x4_0000, MEM_RESERVE.0, RW) as u64;
         assert_ne!(at, 0);
         assert_eq!(title_virtual_alloc((at + 0x1_0000) as *mut c_void, 0x2_0000, MEM_COMMIT.0, RW) as u64, at + 0x1_0000);
-        assert!(heap() - before >= 0x2_0000, "its commits are charged to title.heap");
+        assert_eq!(committed(at), Some((Owner::TitleHeap, 0x2_0000)), "its commits are charged to title.heap");
         assert_eq!(class(at), Some(Class::Cached));
         assert_eq!(title_virtual_alloc((at + 0x1_0000) as *mut c_void, 0x1_0000, 0x8_0000, RW) as u64, at + 0x1_0000, "a reset");
         assert_eq!(virtual_free(at as *mut c_void, 0, MEM_RELEASE.0), 1);
-        assert!(heap() - before < 0x2_0000, "and uncharged once freed");
+        assert_eq!(committed(at), None, "and uncharged once freed");
 
         let before = graphics_ram();
         let wc = title_virtual_alloc(std::ptr::null_mut(), 0x1_0000, MEM_RESERVE.0 | MEM_COMMIT.0, RW | WRITECOMBINE | GPU_RW) as u64;

@@ -11,6 +11,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
+use super::allocator::Kind;
 use super::com::{Com, E_INVALIDARG, E_NOTIMPL, downcast};
 use super::descriptors::{DSV, RTV, host_view};
 use super::failures;
@@ -223,14 +224,74 @@ pub(super) fn filled_transitions(count: u32, list: *const Barrier) -> Vec<Transi
     .collect()
 }
 
+/// The host states a compute list may name in a barrier (`D3D12_RESOURCE_STATES`): common, vertex and constant
+/// buffer, unordered access, non-pixel shader resource, indirect argument, copy destination and source, and
+/// acceleration structure.
+const COMPUTE_STATES: i32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x40_0000;
+
+/// The host states a copy list may name: common, copy destination and source.
+const COPY_STATES: i32 = 0x400 | 0x800;
+
+/// Fits `barriers` to the host queue a list of `kind` runs on, whose runtime fails the list's `Close` for a state it
+/// can't reach. The console's compute and DMA queues take the direct queue's states; on the host, a compute list's
+/// pixel-shader read becomes the non-pixel read it can do, and other states a queue can't reach are left out, along
+/// with a transition left with nothing to change. A direct list's barriers stay as they are.
+pub(super) fn for_queue(kind: Kind, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+    if kind == Kind::Direct {
+        return;
+    }
+    barriers.retain_mut(|b| {
+        if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+            return true;
+        }
+        // SAFETY: a transition barrier's union member.
+        let t = unsafe { &mut *b.Anonymous.Transition };
+        (t.StateBefore, t.StateAfter) = (queue_state(kind, t.StateBefore), queue_state(kind, t.StateAfter));
+        t.StateBefore != t.StateAfter
+    });
+}
+
+/// The host state `s` as a list of `kind` names it ([`for_queue`]).
+pub(super) fn queue_state(kind: Kind, s: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_STATES {
+    match kind {
+        Kind::Direct => s,
+        Kind::Compute => {
+            let read = if s.0 & 0x80 != 0 { 0x40 } else { 0 };
+            D3D12_RESOURCE_STATES((s.0 | read) & COMPUTE_STATES)
+        }
+        Kind::Dma => D3D12_RESOURCE_STATES(s.0 & COPY_STATES),
+    }
+}
+
+/// The host state each buffer a transition of `list` names is left in on a list of `kind`, by its pointer and serial:
+/// what the recording list knows of them, since other lists recording at once move the states the resources keep.
+pub(super) fn buffer_states(kind: Kind, count: u32, list: *const Barrier) -> Vec<((u64, u64), D3D12_RESOURCE_STATES)> {
+    if list.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the title's array of `count` barriers.
+    let list = unsafe { std::slice::from_raw_parts(list, count as usize) };
+    let ends = list.iter().filter(|b| {
+        D3D12_RESOURCE_BARRIER_TYPE(b.kind as i32) == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+            && !D3D12_RESOURCE_BARRIER_FLAGS(states::host_barrier_flags(b.flags) as i32).contains(D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
+    });
+    ends.filter_map(|b| {
+        let r = resource(b.a).filter(|r| r.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)?;
+        Some(((b.a as u64, r.serial), queue_state(kind, D3D12_RESOURCE_STATES(host_states(Some(r))(b.after()) as i32))))
+    })
+    .collect()
+}
+
 /// `ResourceBarrier` returns the console's "barrier actions" (u64): none to report.
 unsafe extern "system" fn resource_barrier<T: List>(p: *mut Com<T>, count: u32, list: *const Barrier) -> u64 {
     let _scope = owner_scope(Owner::GpuObjects);
-    let b = barriers(count, list);
+    let mut b = barriers(count, list);
+    for_queue(rec(p).kind, &mut b);
     if !b.is_empty() {
         // SAFETY: barriers on live host resources.
         rec(p).record(|l| unsafe { l.ResourceBarrier(&b) });
         rec(p).transitions(filled_transitions(count, list));
+        rec(p).note_buffer_states(buffer_states(rec(p).kind, count, list));
     }
     0
 }
@@ -381,6 +442,13 @@ unsafe extern "system" fn copy_texture_region<T: List>(
     {
         return;
     }
+    // SAFETY: the title's location, or null.
+    if let Some(l) = unsafe { dst.as_ref() }
+        && l.kind == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX.0 as u32
+        && let Some(r) = resource(l.resource)
+    {
+        r.device.inner.fills.map_for_copy(&r.device.inner.gpu.device, r, Some(&[l.footprint.Offset as u32]));
+    }
     let (Some(d), Some(s)) = (location(dst), location(src)) else { return };
     // SAFETY: live host resources; the title's box, or null.
     rec(p).record(|l| unsafe { l.CopyTextureRegion(&d, x, y, z, &s, (!area.is_null()).then_some(area)) });
@@ -421,6 +489,7 @@ unsafe extern "system" fn copy_resource<T: List>(p: *mut Com<T>, dst: *mut c_voi
     if stored_apart("ID3D12GraphicsCommandList::CopyResource", dr, sr) {
         return;
     }
+    dr.device.inner.fills.map_for_copy(&dr.device.inner.gpu.device, dr, None);
     let (d, d_at, s, s_at) = (&dr.host, dr.offset, &sr.host, sr.offset);
     if d_at == 0 && s_at == 0 && dr.whole() && sr.whole() {
         // SAFETY: live host resources.

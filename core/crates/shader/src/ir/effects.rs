@@ -528,8 +528,10 @@ fn ds(e: &mut Effects, op: Op, d: &crate::isa::Ds, wave: Wave) {
     let counter = matches!(op, Op::DsAppend | Op::DsConsume) || name.starts_with("ds_gws") || name.starts_with("ds_ordered");
     if counter {
         e.sgprs(M0, 1, false);
-        e.read(Reg::Memory);
-        e.write(Reg::Memory);
+        let lds = matches!(op, Op::DsAppend | Op::DsConsume) && !d.gds;
+        let shared = if lds { Reg::Lds } else { Reg::Memory };
+        e.read(shared);
+        e.write(shared);
         e.vgprs(d.data0, 1, false);
         e.vgprs(d.vdst, 1, true);
         return;

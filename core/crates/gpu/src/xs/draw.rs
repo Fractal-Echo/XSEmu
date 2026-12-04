@@ -13,11 +13,12 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use super::com::{Com, ComPtr, E_INVALIDARG, E_NOTIMPL, downcast};
+use super::commands::queue_state;
 use super::descriptors::{DSV, RTV, ViewRecord, host_view};
 use super::device::DESCRIPTOR_SIZES;
 use super::failures::failed;
 use super::graphics::Expanded;
-use super::list::{GraphicsList, List, Recorder};
+use super::list::{Gathered, GraphicsList, List, Recorder};
 use super::pageables::{CommandSignature, Indirect};
 use super::resource::Resource;
 use xsemu_shader::binding::{VERTEX_BUFFER_SLOTS, vertex_buffer};
@@ -397,19 +398,240 @@ unsafe extern "system" fn dispatch_mesh(p: *mut Com<GraphicsList>, x: u32, y: u3
     draw_with(p, SITE, 0, 0, true, issue);
 }
 
-/// A title buffer's host buffer and the offset `at` bytes into it lands at, for the host to read; `None` for a
-/// resource that isn't ours or a buffer on title memory mapped out of order or not all mapped, whose bytes aren't one
-/// host buffer.
-fn host_buffer<'a>(raw: *mut c_void, at: u64) -> Option<(&'a ID3D12Resource, u64)> {
-    // SAFETY: the title's resource pointer.
-    let r = &unsafe { downcast::<Resource>(raw) }?.inner;
-    r.whole().then_some((&r.host, r.offset + at))
+/// Where the host's `ExecuteIndirect` reads bytes of a title buffer from: the one host buffer holding them all, or a
+/// gather buffer of the list's allocator they are first copied into from the host buffers holding them in turn, and
+/// for a mesh dispatch's arguments then flattened there ([`Flatten`]).
+pub(super) enum Source {
+    Direct(ID3D12Resource, u64),
+    Gathered { into: Gathered, pieces: Vec<(ID3D12Resource, u64, u64)>, state: D3D12_RESOURCE_STATES, flatten: Option<(Flatten, u32, u32)> },
 }
 
-/// `ExecuteIndirect(signature, max commands, arguments, offset, count buffer, offset)`: a single draw, indexed draw or
-/// dispatch per command, run as the host's own with the pipeline set bound as for a direct one. Each command's own
-/// first instance and first vertex stay in GPU memory, so `b1` gives 0 for both: a vertex program's vertex index and
-/// its per-instance fetches read as if the command started at vertex and instance 0.
+/// Host states that write: a buffer in one leaves it for `COPY_SOURCE` to be copied from, rather than adding it.
+const WRITE_STATES: i32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
+
+/// What [`Source::plan`] found: the one host buffer holding the bytes, or the pieces to gather and the room they need.
+pub(super) enum Plan {
+    Direct(ID3D12Resource, u64),
+    Gather { pieces: Vec<(ID3D12Resource, u64, u64)>, state: D3D12_RESOURCE_STATES, room: u64, flatten: Option<(Flatten, u32, u32)> },
+}
+
+/// The bytes `ExecuteIndirect` reads for `max` commands `stride` bytes apart whose own arguments are `bytes` long, out of
+/// `available`: every command's stride, as the host's validation counts it, unless the title's buffer ends inside the
+/// last command's padding.
+fn extent(max: u32, stride: u32, bytes: u64, available: u64) -> (u64, u64) {
+    let least = u64::from(max - 1) * u64::from(stride) + bytes;
+    let full = (u64::from(max) * u64::from(stride)).max(least);
+    (least, if full <= available { full } else { least })
+}
+
+impl Source {
+    /// Bytes `[at, at + len)` of the title buffer `raw`, as the host reads them for `ExecuteIndirect` (for tests). A buffer on title
+    /// memory mapped out of order or following its mapping is several host buffers; bytes that lie in one are read from
+    /// it, and bytes across two or more are copied into a gather buffer of `rec`'s allocator first.
+    #[cfg(test)]
+    pub(super) fn of(rec: &Recorder, raw: *mut c_void, at: u64, len: u64) -> Result<Source, String> {
+        let plan = Source::plan(rec, raw, at, (len, len), None)?;
+        Ok(Source::ready(rec, vec![plan])?.remove(0))
+    }
+
+    /// The arguments of `commands` indirect mesh dispatches `stride` bytes apart at `at` in the title buffer `raw`,
+    /// always copied into a gather buffer and flattened there into the one row of groups `DispatchMesh` issues.
+    #[cfg(test)]
+    pub(super) fn mesh(rec: &Recorder, raw: *mut c_void, at: u64, commands: u32, stride: u32) -> Result<Source, String> {
+        let plan = Source::plan_mesh(rec, raw, at, commands, stride)?;
+        Ok(Source::ready(rec, vec![plan])?.remove(0))
+    }
+
+    /// [`Source::mesh`]'s plan.
+    pub(super) fn plan_mesh(rec: &Recorder, raw: *mut c_void, at: u64, commands: u32, stride: u32) -> Result<Plan, String> {
+        if commands > u32::from(u16::MAX) * FLATTEN_GROUP {
+            return Err(format!("{commands} commands, past the {} one flattening pass takes", u32::from(u16::MAX) * FLATTEN_GROUP));
+        }
+        let flatten = rec.device().inner.flatten.get_or_init(|| Flatten::new(&rec.device().inner.gpu.device)).clone()?;
+        let available = width(raw)?.saturating_sub(at);
+        let len = extent(commands, stride, Indirect::DispatchMesh.bytes(), available);
+        Source::plan(rec, raw, at, len, Some((flatten, commands, stride)))
+    }
+
+    /// Where the host reads `len.1` bytes at `at` of the title buffer `raw`, or the first `len.0` when the rest isn't all
+    /// mapped: in place when one host buffer holds them all and nothing flattens them, else gathered from the state
+    /// `rec`'s own transitions left the buffer in, or else the one its resource keeps.
+    pub(super) fn plan(
+        rec: &Recorder,
+        raw: *mut c_void,
+        at: u64,
+        len: (u64, u64),
+        flatten: Option<(Flatten, u32, u32)>,
+    ) -> Result<Plan, String> {
+        // SAFETY: the title's resource pointer.
+        let r = &unsafe { downcast::<Resource>(raw) }.ok_or("not a resource the Core made")?.inner;
+        let (least, len) = len;
+        if at.checked_add(least).is_none_or(|end| end > r.desc.Width) {
+            return Err(format!("{least:#x} bytes at {at:#x} run past its {:#x}", r.desc.Width));
+        }
+        let covering = |len: u64| Some(r.pieces(at, len)).filter(|p| p.iter().map(|(.., n)| n).sum::<u64>() == len);
+        let Some((mut pieces, len)) = covering(len).map(|p| (p, len)).or_else(|| covering(least).map(|p| (p, least))) else {
+            return Err(format!("{least:#x} bytes at {at:#x} aren't all mapped"));
+        };
+        if pieces.len() == 1 && flatten.is_none() {
+            let (host, offset, _) = pieces.remove(0);
+            return Ok(Plan::Direct(host, offset));
+        }
+        let state = rec.buffer_state(raw as u64, r.serial).unwrap_or_else(|| queue_state(rec.kind, r.host_state_now()));
+        Ok(Plan::Gather { pieces, state, room: len, flatten })
+    }
+
+    /// The sources of `plans`, recorded in this order: the gathered ones get their room together, so none is taken
+    /// unless all are.
+    pub(super) fn ready(rec: &Recorder, plans: Vec<Plan>) -> Result<Vec<Source>, String> {
+        let rooms: Vec<u64> = plans.iter().filter_map(|p| if let Plan::Gather { room, .. } = p { Some(*room) } else { None }).collect();
+        let mut rooms = match rec.gather(&rooms) {
+            Some(Ok(r)) => r.into_iter(),
+            Some(Err(e)) => return Err(format!("no gather buffer: {e}")),
+            None => return Err("the list is closed".into()),
+        };
+        plans
+            .into_iter()
+            .map(|p| match p {
+                Plan::Direct(host, offset) => Ok(Source::Direct(host, offset)),
+                Plan::Gather { pieces, state, flatten, .. } => {
+                    let into = rooms.next().ok_or("a gather room short")?;
+                    Ok(Source::Gathered { into, pieces, state, flatten })
+                }
+            })
+            .collect()
+    }
+
+    /// Records the copies (and the flattening) a gathered source needs, then gives the buffer and offset the host reads.
+    /// Recorded outside a draw or dispatch, since the flattening sets its own pipeline.
+    pub(super) fn record(&self, l: &ID3D12GraphicsCommandList) -> (ID3D12Resource, u64) {
+        let (into, pieces, state, flatten) = match self {
+            Source::Direct(host, offset) => return (host.clone(), *offset),
+            Source::Gathered { into, pieces, state, flatten } => (into, pieces, *state, flatten),
+        };
+        let copying = if state.0 & WRITE_STATES == 0 { state | D3D12_RESOURCE_STATE_COPY_SOURCE } else { D3D12_RESOURCE_STATE_COPY_SOURCE };
+        let mut hosts: Vec<&ID3D12Resource> = Vec::new();
+        for (host, ..) in pieces {
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+        let barrier = crate::d3d::transition;
+        let moving = copying != state;
+        let mut to: Vec<_> = if moving { hosts.iter().map(|h| barrier(h, state, copying)).collect() } else { Vec::new() };
+        if into.before != D3D12_RESOURCE_STATE_COPY_DEST {
+            to.push(barrier(&into.buffer, into.before, D3D12_RESOURCE_STATE_COPY_DEST));
+        }
+        if !to.is_empty() {
+            // SAFETY: a recording host list and live buffers.
+            unsafe { l.ResourceBarrier(&to) };
+        }
+        let mut done = into.offset;
+        for (host, offset, n) in pieces {
+            // SAFETY: as above; the gathered room holds every byte of the pieces in turn.
+            unsafe { l.CopyBufferRegion(&into.buffer, done, host, *offset, *n) };
+            done += n;
+        }
+        let read = if flatten.is_some() { D3D12_RESOURCE_STATE_UNORDERED_ACCESS } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
+        let mut after: Vec<_> = if moving { hosts.iter().map(|h| barrier(h, copying, state)).collect() } else { Vec::new() };
+        after.push(barrier(&into.buffer, D3D12_RESOURCE_STATE_COPY_DEST, read));
+        // SAFETY: as above.
+        unsafe { l.ResourceBarrier(&after) };
+        if let Some((pass, commands, stride)) = flatten {
+            pass.record(l, &into.buffer, into.offset, *commands, *stride);
+            let ready = [barrier(&into.buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)];
+            // SAFETY: as above.
+            unsafe { l.ResourceBarrier(&ready) };
+        }
+        (into.buffer.clone(), into.offset)
+    }
+}
+
+/// The Core's own compute pass over indirect mesh dispatches' arguments in a gather buffer: each command's group
+/// counts `(x, y, z)` become `(x * y * z, 1, 1)`, the one row of host groups [`dispatch_mesh`] issues, or `(0, 1, 1)`,
+/// nothing, past the [`MESH_GROUPS_IN_A_ROW`] a row holds.
+#[derive(Clone)]
+pub struct Flatten {
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+}
+
+/// [`Flatten`]'s program: one thread a command, the arguments at `u0`, the command count and stride in `b0`.
+const FLATTEN: &str = r"
+RWByteAddressBuffer args : register(u0);
+cbuffer Commands : register(b0) { uint commands; uint stride; };
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= commands) return;
+    uint at = id.x * stride;
+    uint3 g = args.Load3(at);
+    uint row = 0;
+    if (g.x <= 65535 && g.y <= 65535 && g.z <= 65535 && g.x * g.y <= 65535) row = g.x * g.y * g.z;
+    args.Store3(at, uint3(row <= 65535 ? row : 0, 1, 1));
+}
+";
+
+/// The width of the title buffer `raw`.
+fn width(raw: *mut c_void) -> Result<u64, String> {
+    // SAFETY: the title's resource pointer.
+    Ok(unsafe { downcast::<Resource>(raw) }.ok_or("not a resource the Core made")?.inner.desc.Width)
+}
+
+/// [`Flatten`]'s threads in a group, as `FLATTEN` declares.
+const FLATTEN_GROUP: u32 = 64;
+
+impl Flatten {
+    fn new(device: &ID3D12Device) -> Result<Flatten, String> {
+        let _scope = owner_scope(Owner::GpuObjects);
+        let cs = crate::shader::compile(FLATTEN, "main", "cs_5_1").map_err(|e| format!("the flattening program: {e}"))?;
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 2 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: params.len() as u32, pParameters: params.as_ptr(), ..Default::default() };
+        let root = crate::d3d::root_signature(device, &desc).map_err(|e| format!("the flattening root signature: {e}"))?;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: a bitwise copy of the root signature without AddRef, alive for this call.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr().cast(), BytecodeLength: cs.len() },
+            ..Default::default()
+        };
+        // SAFETY: every pointer in the description is alive for the call.
+        let pipeline = unsafe { device.CreateComputePipelineState(&desc) }.map_err(|e| format!("the flattening pipeline: {e}"))?;
+        Ok(Flatten { root, pipeline })
+    }
+
+    /// Records the pass over `commands` commands `stride` bytes apart at `offset` in `buffer`, which is in
+    /// `UNORDERED_ACCESS`. It leaves the list's compute root signature and pipeline its own; draws and dispatches set
+    /// theirs each time.
+    fn record(&self, l: &ID3D12GraphicsCommandList, buffer: &ID3D12Resource, offset: u64, commands: u32, stride: u32) {
+        // SAFETY: a recording host list; the buffer lives until the allocator's reset, the pass's objects with the device.
+        unsafe {
+            l.SetComputeRootSignature(&self.root);
+            l.SetPipelineState(&self.pipeline);
+            l.SetComputeRootUnorderedAccessView(0, buffer.GetGPUVirtualAddress() + offset);
+            l.SetComputeRoot32BitConstants(1, 2, [commands, stride].as_ptr().cast(), 0);
+            l.Dispatch(commands.div_ceil(FLATTEN_GROUP), 1, 1);
+        }
+    }
+}
+
+/// `ExecuteIndirect(signature, max commands, arguments, offset, count buffer, offset)`: a single draw, indexed draw,
+/// dispatch or mesh dispatch per command, run as the host's own with the pipeline set bound as for a direct one. Each
+/// command's own first instance and first vertex stay in GPU memory, so `b1` gives 0 for both: a vertex program's
+/// vertex index and its per-instance fetches read as if the command started at vertex and instance 0. The arguments
+/// and the count are read wherever the title's buffers hold them, and a mesh dispatch's arguments are flattened into
+/// one row of groups first, as [`dispatch_mesh`] issues them ([`Source`]).
 unsafe extern "system" fn execute_indirect(
     p: *mut Com<GraphicsList>,
     signature: *mut c_void,
@@ -437,14 +659,7 @@ unsafe extern "system" fn execute_indirect(
             return;
         }
     };
-    let (Some((args, args_at)), counted) = (host_buffer(arguments, at), (!count.is_null()).then(|| host_buffer(count, count_at))) else {
-        failed(E_NOTIMPL, SITE, || format!("{}: the argument buffer isn't one host buffer", inputs()));
-        super::activity::add(super::activity::Count::IndirectDropped, 1);
-        return;
-    };
-    if counted.is_some_and(|c| c.is_none()) {
-        failed(E_NOTIMPL, SITE, || format!("{}: the count buffer isn't one host buffer", inputs()));
-        super::activity::add(super::activity::Count::IndirectDropped, 1);
+    if max == 0 {
         return;
     }
     let host = match s.inner.host() {
@@ -455,12 +670,62 @@ unsafe extern "system" fn execute_indirect(
             return;
         }
     };
-    let (count, count_at) = counted.flatten().map_or((None, 0), |(c, at)| (Some(c), at));
-    // SAFETY: a recording host list; the buffers are the title's, live until the GPU is done with them.
-    let issue = |l: &ID3D12GraphicsCommandList| unsafe { l.ExecuteIndirect(&host, max, args, args_at, count, count_at) };
+    let rec = rec(p);
+    if kind == Indirect::DispatchMesh
+        && let Some(why) = mesh_refused(&rec.device().inner.gpu.device)
+    {
+        failed(E_NOTIMPL, SITE, || format!("{}: {why}; the commands are dropped", inputs()));
+        super::activity::add(super::activity::Count::IndirectDropped, 1);
+        return;
+    }
+    let args = match kind {
+        Indirect::DispatchMesh => Source::plan_mesh(rec, arguments, at, max, s.inner.stride),
+        _ => width(arguments)
+            .and_then(|w| Source::plan(rec, arguments, at, extent(max, s.inner.stride, kind.bytes(), w.saturating_sub(at)), None)),
+    };
+    let args = match args {
+        Ok(a) => a,
+        Err(why) => {
+            failed(E_NOTIMPL, SITE, || format!("{}: the arguments: {why}; the commands are dropped", inputs()));
+            super::activity::add(super::activity::Count::IndirectDropped, 1);
+            return;
+        }
+    };
+    let counted = match (!count.is_null()).then(|| Source::plan(rec, count, count_at, (4, 4), None)).transpose() {
+        Ok(c) => c,
+        Err(why) => {
+            failed(E_NOTIMPL, SITE, || format!("{}: the count: {why}; the commands are dropped", inputs()));
+            super::activity::add(super::activity::Count::IndirectDropped, 1);
+            return;
+        }
+    };
+    let counting = counted.is_some();
+    let mut sources = match Source::ready(rec, std::iter::once(args).chain(counted).collect()) {
+        Ok(s) => s.into_iter(),
+        Err(why) => {
+            failed(E_NOTIMPL, SITE, || format!("{}: {why}; the commands are dropped", inputs()));
+            super::activity::add(super::activity::Count::IndirectDropped, 1);
+            return;
+        }
+    };
+    let (Some(args), counted) = (sources.next(), sources.next().filter(|_| counting)) else { return };
+    let Some(((a, a_at), (c, c_at))) = rec.record(|l| {
+        let a = args.record(l);
+        let c = counted.as_ref().map_or((None, 0), |c| {
+            let (b, at) = c.record(l);
+            (Some(b), at)
+        });
+        (a, c)
+    }) else {
+        return;
+    };
+    // SAFETY: a recording host list; the buffers are the title's, live until the GPU is done with them, or the
+    // allocator's, kept until it is reset.
+    let issue = |l: &ID3D12GraphicsCommandList| unsafe { l.ExecuteIndirect(&host, max, &a, a_at, c.as_ref(), c_at) };
     match kind {
         Indirect::Draw | Indirect::DrawIndexed => draw_with(p, SITE, 0, 0, false, issue),
-        Indirect::Dispatch => match rec(p).dispatch(|l, _| issue(l)) {
+        Indirect::DispatchMesh => draw_with(p, SITE, 0, 0, true, issue),
+        Indirect::Dispatch => match rec.dispatch(|l, _| issue(l)) {
             Ok(()) => super::activity::add(super::activity::Count::Dispatch, 1),
             Err((super::compile::COMPILING, _)) => {}
             Err((hr, why)) => {
