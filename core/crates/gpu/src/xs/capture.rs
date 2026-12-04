@@ -243,6 +243,7 @@ impl<'a> Pipeline<'a> {
             Pipeline::Graphics { registers, pipeline, vertex, pixel, others } => {
                 let mut desc = serialized::GraphicsDesc::default();
                 desc.vertex.code.bytes = vertex.0.len() as u64;
+                desc.vertex.metadata.bytes = vertex.1.len() as u64;
                 for (blocks, stage) in desc.others.iter_mut().zip(others) {
                     blocks.code.bytes = u64::from(stage.is_some());
                 }
