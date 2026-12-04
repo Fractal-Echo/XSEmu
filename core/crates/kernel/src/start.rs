@@ -17,7 +17,10 @@
 //! thread. The title's images get the same from the Core's own TLS callback, which the host's
 //! loader calls for every thread of the process: once a title runs, a new thread is prepared, then
 //! each started image gets its TLS callbacks and `DllMain` with `DLL_THREAD_ATTACH`, in start
-//! order; as it ends, `DLL_THREAD_DETACH` in reverse order, then its title TLS is freed.
+//! order; as it ends, `DLL_THREAD_DETACH` in reverse order, then its title TLS is freed. Threads
+//! already running when the title gets its TLS (the PC runtime's thread pool workers, which complete
+//! the title's asynchronous calls on the title's callbacks) get their title array and blocks then,
+//! with no start-up calls: those came before the title ran.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -151,7 +154,8 @@ pub fn assign_tls(images: &[Image]) -> std::io::Result<()> {
     let _loader = LoaderLock.enter();
     LIVE.store(true, Ordering::Release);
     let mut blocks = blocks();
-    let threads = threads();
+    let mut threads = threads();
+    adopt_running_threads(slot, &blocks, &mut threads)?;
     for (image, tls) in images.iter().filter_map(|i| i.tls.as_ref().map(|t| (i, t))) {
         let index = if image.dll { 1 + blocks.iter().filter(|b| b.index != 0).count() as u32 } else { 0 };
         if index >= TITLE_SLOTS || (index == 0 && blocks.iter().any(|b| b.index == 0)) {
@@ -172,6 +176,92 @@ pub fn assign_tls(images: &[Image]) -> std::io::Result<()> {
         blocks.push(block);
     }
     Ok(())
+}
+
+/// Gives every thread already running its title array, with a block for every image so far. Title
+/// code runs on threads the Core never started: the PC runtime completes the title's asynchronous
+/// calls on the process's thread pool, whose workers may have started before the title (for the
+/// GPU driver, the PC runtime, the audio output), and a thread that started before the title got no
+/// start call. Each one's slot is written in its TEB under the loader lock, which a thread holds to
+/// start or end, through `WriteProcessMemory` so a thread past its end is skipped, not faulted on.
+fn adopt_running_threads(slot: u32, blocks: &[Block], threads: &mut Vec<Arc<ThreadTls>>) -> std::io::Result<()> {
+    use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+    for (thread, teb) in running_threads() {
+        if threads.iter().any(|t| t.thread == thread) {
+            continue;
+        }
+        let tls = ThreadTls::new(thread)?;
+        for b in blocks {
+            if let Err(e) = tls.fill(b) {
+                tls.release();
+                return Err(e);
+            }
+        }
+        let at = teb + tls_loads::TEB_TLS_SLOTS as usize + slot as usize * 8;
+        // SAFETY: the inline TLS slot of a thread of this process, in its TEB; a TEB already freed
+        // fails the write instead of faulting.
+        let written = unsafe {
+            WriteProcessMemory(GetCurrentProcess(), at as *const c_void, (&raw const tls.array).cast(), size_of::<usize>(), None)
+        };
+        if written.is_ok() {
+            threads.push(tls);
+        } else {
+            tls.release();
+        }
+    }
+    Ok(())
+}
+
+/// The id and TEB of every thread of this process but the calling one.
+fn running_threads() -> Vec<(u32, usize)> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcessId, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicInformation {
+        exit_status: i32,
+        teb: usize,
+        client_id: [usize; 2],
+        affinity: usize,
+        priority: i32,
+        base_priority: i32,
+    }
+    type Query = unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> i32;
+    // SAFETY: ntdll's NtQueryInformationThread, which every process has, with its signature.
+    let Some(query) = (unsafe { GetModuleHandleW(w!("ntdll.dll")).ok().and_then(|m| GetProcAddress(m, s!("NtQueryInformationThread"))) })
+    else {
+        return Vec::new();
+    };
+    // SAFETY: as above.
+    let query = unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, Query>(query) };
+    // SAFETY: plain queries of this process's own threads; every handle is closed.
+    unsafe {
+        let (me, process) = (GetCurrentThreadId(), GetCurrentProcessId());
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else { return Vec::new() };
+        let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        let mut found = Vec::new();
+        let mut more = Thread32First(snapshot, &mut entry).is_ok();
+        while more {
+            if entry.th32OwnerProcessID == process
+                && entry.th32ThreadID != me
+                && let Ok(handle) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, entry.th32ThreadID)
+            {
+                let mut info = BasicInformation::default();
+                let status = query(handle.0, 0, (&raw mut info).cast(), size_of::<BasicInformation>() as u32, std::ptr::null_mut());
+                const STILL_ACTIVE: i32 = 0x103;
+                if status >= 0 && info.teb != 0 && info.exit_status == STILL_ACTIVE {
+                    found.push((entry.th32ThreadID, info.teb));
+                }
+                let _ = CloseHandle(handle);
+            }
+            more = Thread32Next(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+        found
+    }
 }
 
 /// Turns each TLS array load of the image at `base` into a load of the title's array from `slot`.
@@ -240,6 +330,22 @@ struct ThreadTls {
 }
 
 impl ThreadTls {
+    /// The title array for `thread`, with no blocks yet.
+    fn new(thread: u32) -> std::io::Result<Arc<ThreadTls>> {
+        let len = TITLE_SLOTS as usize * 8;
+        // SAFETY: a fresh zeroed array from the process heap, owned by the thread's `ThreadTls`.
+        let array = unsafe { HeapAlloc(GetProcessHeap()?, HEAP_ZERO_MEMORY, len) };
+        if array.is_null() {
+            return Err(std::io::Error::other("allocating a title TLS array"));
+        }
+        Ok(Arc::new(ThreadTls {
+            thread,
+            array: array as usize,
+            blocks: Mutex::default(),
+            _array: charge(Owner::TitleHeap, Domain::Ram, len as u64),
+        }))
+    }
+
     /// Allocates the thread's block for `b`, filled from its template, and puts it in its slot.
     fn fill(&self, b: &Block) -> std::io::Result<()> {
         let size = (b.len + b.zero_fill).max(1);
@@ -293,25 +399,14 @@ pub fn prepare_thread() -> std::io::Result<()> {
         // A thread that ended without its detach (terminated) and whose id came back.
         threads.swap_remove(n).release();
     }
-    let len = TITLE_SLOTS as usize * 8;
-    // SAFETY: a fresh zeroed array from the process heap, owned by the thread's `ThreadTls`.
-    let array = unsafe { HeapAlloc(GetProcessHeap()?, HEAP_ZERO_MEMORY, len) };
-    if array.is_null() {
-        return Err(std::io::Error::other("allocating a title TLS array"));
-    }
-    let tls = Arc::new(ThreadTls {
-        thread,
-        array: array as usize,
-        blocks: Mutex::default(),
-        _array: charge(Owner::TitleHeap, Domain::Ram, len as u64),
-    });
+    let tls = ThreadTls::new(thread)?;
     for b in blocks.iter() {
         if let Err(e) = tls.fill(b) {
             tls.release();
             return Err(e);
         }
     }
-    set_slot_value(slot, array as usize);
+    set_slot_value(slot, tls.array);
     threads.push(tls);
     Ok(())
 }
@@ -586,7 +681,21 @@ mod tests {
         let base = images[0].base;
         assert_eq!((images[0].entry, images[0].dll), (Some(entry), true));
 
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (running, started) = std::sync::mpsc::channel::<()>();
+        let early = xsemu_telemetry::thread::spawn("test-early", xsemu_telemetry::thread::Role::Title, move || {
+            running.send(()).unwrap();
+            wait.recv().unwrap();
+            // SAFETY: the sample's TLS reader, on a thread that started before the title had TLS.
+            let f: unsafe extern "system" fn() -> u32 = unsafe { std::mem::transmute((base + 0x1040) as usize) };
+            // SAFETY: as above.
+            unsafe { f() }
+        })
+        .unwrap();
+        started.recv().unwrap();
         assign_tls(&images).unwrap();
+        go.send(()).unwrap();
+        assert_eq!(early.join().unwrap(), 0x0707_0707, "a thread running before the title gets its TLS too");
         // SAFETY: the sample's TLS index slot, in its writable .data.
         let index = unsafe { *((base + 0x2100) as *const u32) };
         assert!((1..TITLE_SLOTS).contains(&index), "a DLL's entry in the title's array: {index}");
