@@ -359,10 +359,18 @@ unsafe extern "system" fn clear_uav_uint(
     let rects = rects(count, list);
     let bindless = &rec(p).device().inner.bindless;
     // SAFETY: live host views in our heaps, the shader-visible one set on the list first.
-    rec(p).record(|l| unsafe {
-        l.SetDescriptorHeaps(&[Some(bindless.heap.clone()), Some(bindless.sampler_heap.clone())]);
-        bindless.with_clear_view(&v, |cpu| l.ClearUnorderedAccessViewUint(v.gpu, cpu, &v.resource, &values, rects));
-    });
+    rec(p)
+        .record(|l| unsafe {
+            l.SetDescriptorHeaps(&[Some(bindless.heap.clone()), Some(bindless.sampler_heap.clone())]);
+            bindless.with_clear_view(&v, |cpu| l.ClearUnorderedAccessViewUint(v.gpu, cpu, &v.resource, &values, rects))
+        })
+        .flatten()
+        .is_none()
+        .then(|| {
+            failures::failed(E_NOTIMPL, "ClearUnorderedAccessViewUint", || {
+                format!("view at {gpu:#x}: no recording list, or its slot was given up meanwhile; skipped")
+            })
+        });
 }
 
 /// `ClearUnorderedAccessViewFloat`, as [`clear_uav_uint`].
@@ -381,10 +389,18 @@ unsafe extern "system" fn clear_uav_float(
     let rects = rects(count, list);
     let bindless = &rec(p).device().inner.bindless;
     // SAFETY: as above.
-    rec(p).record(|l| unsafe {
-        l.SetDescriptorHeaps(&[Some(bindless.heap.clone()), Some(bindless.sampler_heap.clone())]);
-        bindless.with_clear_view(&v, |cpu| l.ClearUnorderedAccessViewFloat(v.gpu, cpu, &v.resource, &values, rects));
-    });
+    rec(p)
+        .record(|l| unsafe {
+            l.SetDescriptorHeaps(&[Some(bindless.heap.clone()), Some(bindless.sampler_heap.clone())]);
+            bindless.with_clear_view(&v, |cpu| l.ClearUnorderedAccessViewFloat(v.gpu, cpu, &v.resource, &values, rects))
+        })
+        .flatten()
+        .is_none()
+        .then(|| {
+            failures::failed(E_NOTIMPL, "ClearUnorderedAccessViewFloat", || {
+                format!("view at {gpu:#x}: no recording list, or its slot was given up meanwhile; skipped")
+            })
+        });
 }
 
 unsafe extern "system" fn clear_dsv(

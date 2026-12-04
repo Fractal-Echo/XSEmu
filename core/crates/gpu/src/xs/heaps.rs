@@ -162,6 +162,8 @@ pub struct Bindless {
 pub struct ClearViews {
     pub gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
     twin: D3D12_CPU_DESCRIPTOR_HANDLE,
+    index: u32,
+    pair: u32,
     pub resource: ID3D12Resource,
     desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
 }
@@ -666,23 +668,35 @@ impl Bindless {
                 *self.lock().pairs.get(&index)?
             }
         };
-        Some(ClearViews { gpu: self.gpu_handle(pair + self.uav_offset), twin: self.cpu_handle(pair + self.uav_offset), resource, desc })
+        Some(ClearViews {
+            gpu: self.gpu_handle(pair + self.uav_offset),
+            twin: self.cpu_handle(pair + self.uav_offset),
+            index,
+            pair,
+            resource,
+            desc,
+        })
     }
 
     /// Runs `clear` with the CPU view of `views`, made in the clear descriptor, which no other clear touches until
-    /// `clear` returns. The slot's write twin is copied from it first: the host requires the two descriptors of a
-    /// clear to be identical, which a copy makes them byte for byte; the twin's bytes are those the mirror made from
-    /// the same description, so work already reading it reads the same view.
-    pub fn with_clear_view<R>(&self, views: &ClearViews, clear: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> R) -> R {
+    /// `clear` returns. The view is copied into the slot's write twin first: the host requires the two descriptors of
+    /// a clear to be identical, which a copy makes them byte for byte. The twin then names what the title's bytes name
+    /// now: the same view when the slot is current, else the view the next sync, before the list runs, would give it
+    /// anyway. The copy and `clear` run under the lock the mirror writes twins under, so no sync rewrites the twin
+    /// between them; `None`, with nothing run, when the slot lost its pair since [`Bindless::clear_views`].
+    pub fn with_clear_view<R>(&self, views: &ClearViews, clear: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> R) -> Option<R> {
         let heap = self.clear.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain query.
         let cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
         // SAFETY: the slot's view, in our CPU-only descriptor, held under its lock.
-        unsafe {
-            self.device.CreateUnorderedAccessView(&views.resource, None, Some(&views.desc), cpu);
-            self.device.CopyDescriptorsSimple(1, views.twin, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        unsafe { self.device.CreateUnorderedAccessView(&views.resource, None, Some(&views.desc), cpu) };
+        let state = self.lock();
+        if state.pairs.get(&views.index) != Some(&views.pair) {
+            return None;
         }
-        clear(cpu)
+        // SAFETY: from our CPU-only descriptor into the slot's own twin, which the mirror writes only under this lock.
+        unsafe { self.device.CopyDescriptorsSimple(1, views.twin, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        Some(clear(cpu))
     }
 
     /// [`Bindless::mirror`] into resource remap entry `index`. A `tracked` slot is in a mirrored heap: it is noted
