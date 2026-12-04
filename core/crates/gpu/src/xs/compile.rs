@@ -20,6 +20,7 @@ use super::pipeline_stats::STATS;
 static ASYNC: AtomicBool = AtomicBool::new(false);
 static SKIP: AtomicBool = AtomicBool::new(true);
 static LAZY: AtomicBool = AtomicBool::new(false);
+static SPECIALIZE: AtomicBool = AtomicBool::new(true);
 
 /// Builds each pipeline when a draw or dispatch first binds it from now on (`gpu.lazy_pipelines`), or in its creation
 /// call.
@@ -29,6 +30,16 @@ pub fn set_lazy(on: bool) {
 
 pub fn is_lazy() -> bool {
     LAZY.load(Ordering::Relaxed)
+}
+
+/// Builds each lazy pipeline made from now on for the V# words its binds read (`gpu.specialize_buffers`), or once
+/// for any.
+pub fn set_specialize(on: bool) {
+    SPECIALIZE.store(on, Ordering::Relaxed);
+}
+
+pub fn specializes() -> bool {
+    SPECIALIZE.load(Ordering::Relaxed)
 }
 
 /// What a draw or dispatch whose pipeline is still compiling fails with, under [`skips`]: it is skipped, and

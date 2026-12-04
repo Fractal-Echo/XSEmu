@@ -214,7 +214,8 @@ impl Census {
             }
             _ => None,
         };
-        if !self.seen_programs.insert(crate::cache::key(n, params, fetched.as_deref().unwrap_or(&[]))) {
+        if !self.seen_programs.insert(crate::cache::key(n, params, fetched.as_deref().unwrap_or(&[]), &crate::translate::Known::default()))
+        {
             self.program_duplicates += 1;
             return false;
         }

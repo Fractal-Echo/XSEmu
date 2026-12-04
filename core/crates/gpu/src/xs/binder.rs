@@ -7,6 +7,7 @@
 
 use xsemu_shader::binding::{Bindings, ConstantTable, MAX_TABLES, MAX_USER_SGPRS, TABLES, UNRESOLVED};
 use xsemu_shader::container::native::{HwStage, RootParam, RootType};
+use xsemu_shader::translate::{BufferPlace, Known};
 
 use super::rootsig::TableSpan;
 
@@ -135,6 +136,33 @@ pub fn user_data(layout: &[RootParam], stage: HwStage, args: &RootArgs, roots: &
     Ok(out)
 }
 
+/// What a draw or dispatch binds for a program whose V#s are read at `places`: each V#'s word 3 as `read` gives it at
+/// its place, in the table its table root argument names, where the root signature says that table's descriptors are
+/// static while it is set (`static_tables`, by root slot), so the word read now is the one the list runs with. A
+/// place in a volatile table or the directly indexed heap, whose table isn't set or whose word can't be read is left
+/// out, and the translation reads it as it runs.
+pub fn known(
+    layout: &[RootParam],
+    args: &RootArgs,
+    static_tables: &[bool],
+    places: &[BufferPlace],
+    read: impl Fn(u64) -> Option<u32>,
+) -> Known {
+    let buffer_word3 = places
+        .iter()
+        .filter_map(|&place| {
+            let p = layout.get(place.param as usize)?;
+            let (RootType::Table, &Arg::Table(table), Some(true)) =
+                (p.root, args.get(usize::from(p.slot)), static_tables.get(usize::from(p.slot)))
+            else {
+                return None;
+            };
+            Some((place, read(table.checked_add(u64::from(place.offset) + 12)?)?))
+        })
+        .collect();
+    Known { buffer_word3 }
+}
+
 /// `b1`: the directory's and the remaps' places and the write-view offset (`base`), with each
 /// root slot holding a table resolved: `resolve` gives a CBV/SRV/UAV table's resource remap index,
 /// and `resolve_sampler` a sampler table's sampler remap index, each [`UNRESOLVED`] for an address
@@ -234,6 +262,30 @@ mod tests {
 
         let merged = user_data(&layout[..1], HwStage::Gs, &args, &roots).unwrap();
         assert_eq!(merged[8..11], [6, 7, 8], "merged stages take 8 system SGPRs first");
+    }
+
+    #[test]
+    fn a_bind_reads_each_vsharps_word_3_from_its_static_table() {
+        let mut args = RootArgs::default();
+        args.set_signature(1);
+        args.set_table(2, 0x2000_0000);
+        args.set_table(3, 0x2100_0000);
+        let layout = [
+            param(RootType::Table, 1, 0, 2),
+            param(RootType::ResourceHeap, 1, 1, 9),
+            param(RootType::Table, 1, 2, 4),
+            param(RootType::Table, 1, 3, 3),
+        ];
+        let static_tables = [false, false, true, false, true, false, false, false, false, true];
+        let place = |param, offset| BufferPlace { param, offset };
+        let places = [place(0, 0x40), place(1, 0x20), place(2, 0), place(3, 0), place(0, 0x80), place(7, 0)];
+        let read = |at: u64| (at != 0x2000_008C).then_some(at as u32 ^ 0xFF);
+        let known = known(&layout, &args, &static_tables, &places, read);
+        assert_eq!(
+            known.buffer_word3,
+            [(place(0, 0x40), 0x2000_00B3)],
+            "the heap, an unset table, a volatile table, an unreadable word and a parameter the layout lacks are left out"
+        );
     }
 
     #[test]

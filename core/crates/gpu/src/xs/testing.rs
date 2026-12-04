@@ -574,6 +574,7 @@ mod resources {
         use crate::xs::pipeline::PipelineState;
         use crate::xs::pipeline_stats::STATS;
         use std::sync::atomic::Ordering;
+        use xsemu_shader::translate::Known;
 
         let Some(d) = title_device() else { return };
         // SAFETY: the title's device is ours.
@@ -587,14 +588,14 @@ mod resources {
         let pso = PipelineState::pending_for_tests(device, host);
         let skipped = STATS.skipped.load(Ordering::Relaxed);
         let started = std::time::Instant::now();
-        assert_eq!(pso.bind().err().map(|e| e.0), Some(COMPILING));
+        assert_eq!(pso.bind(&|_, _| Known::default()).err().map(|e| e.0), Some(COMPILING));
         assert!(started.elapsed() < Duration::from_secs(5), "not waited for");
         assert!(STATS.skipped.load(Ordering::Relaxed) > skipped, "counted");
         go.send(()).unwrap();
-        while pso.bind().err().map(|e| e.0) == Some(COMPILING) {
+        while pso.bind(&|_, _| Known::default()).err().map(|e| e.0) == Some(COMPILING) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(pso.bind().err().map(|e| e.0), Some(E_FAIL), "the host's answer once compiled");
+        assert_eq!(pso.bind(&|_, _| Known::default()).err().map(|e| e.0), Some(E_FAIL), "the host's answer once compiled");
     }
 
     /// A depth target the title also asks to write through UAVs, which the host can't make, is made as a depth target

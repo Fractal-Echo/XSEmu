@@ -8,6 +8,11 @@ use crate::dxil::Value;
 impl Ctx<'_, '_> {
     /// The register's value at the current point.
     pub fn get(&mut self, slot: Slot) -> Value {
+        if let Some((known, word)) = self.known
+            && known == slot
+        {
+            return self.i32(word.into());
+        }
         self.read(slot, self.cur)
     }
 
