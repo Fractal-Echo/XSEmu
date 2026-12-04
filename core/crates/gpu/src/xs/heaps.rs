@@ -491,6 +491,14 @@ impl Bindless {
         self.lock().tables.resolve(address)
     }
 
+    /// The dword at `address` inside a shader-visible console heap of resources, read under the lock a heap leaves the
+    /// registered ones by before its memory is freed; `None` outside every one.
+    pub fn heap_word(&self, address: u64) -> Option<u32> {
+        let s = self.lock();
+        // SAFETY: the 4 bytes are inside a registered heap, whose memory lives while it is registered.
+        s.tables.holds(address, 4).then(|| unsafe { std::ptr::read_unaligned(address as *const u32) })
+    }
+
     /// The remap index of the sampler at `address`, or `UNRESOLVED`.
     pub fn resolve_sampler(&self, address: u64) -> u32 {
         self.lock().samplers.resolve(address)

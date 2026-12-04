@@ -7,7 +7,9 @@
 //! milliseconds, the milliseconds of building it again from the compiled form the pipeline cache kept (in a folder of
 //! its own), then each stage and its DXIL bytes. `XSEMU_COMPILE_THREADS` (`4,18`) then builds the ones built, translated
 //! afresh under a nonce of the pass's own and compiled unseen, on that many threads at once, one line each with the
-//! wall-clock time, the compile milliseconds summed over the threads and the most private bytes the process added. Run it on a PC with the GPU in question:
+//! wall-clock time, the compile milliseconds summed over the threads and the most private bytes the process added.
+//! `XSEMU_COMPILE_WORD3` (hex) translates each program for that V# word 3 at every place its V#s are read from, as
+//! though each bind read it there (`gpu.specialize_buffers`); unset, for any. Run it on a PC with the GPU in question:
 //! `XSEMU_TEST_HARDWARE=1 XSEMU_COMPILE_LIST=list.txt cargo test --release -p xsemu-gpu compile_cost -- --ignored --nocapture`.
 
 use std::sync::Arc;
@@ -21,11 +23,19 @@ use crate::xs::device::Device;
 use crate::xs::entry::tests::title_device;
 use crate::xs::{graphics, serialized};
 use xsemu_shader::container::StageIo;
+use xsemu_shader::translate::{self, Known};
 use xsemu_telemetry::thread::Role;
 
 fn recipe(stage: Stage, native: xsemu_shader::container::NativeProgram, params: Option<Vec<(u8, u8)>>) -> (Stage, StageRecipe) {
     let named = format!("the serialized {} program", stage.name());
-    (stage, StageRecipe { native: Arc::new(native), params, attributes: Vec::new(), named })
+    (stage, StageRecipe::new(Arc::new(native), params, Vec::new(), named))
+}
+
+/// What the lever's binds read for `native`: `XSEMU_COMPILE_WORD3` at each place its V#s are read from, else nothing.
+fn known(native: &xsemu_shader::container::NativeProgram) -> Known {
+    let word3 = std::env::var("XSEMU_COMPILE_WORD3").ok().and_then(|w| u32::from_str_radix(w.trim_start_matches("0x"), 16).ok());
+    let Some(word3) = word3 else { return Known::default() };
+    Known { buffer_word3: translate::buffer_places(native).unwrap_or_default().into_iter().map(|p| (p, word3)).collect() }
 }
 
 /// A compile's milliseconds, and each stage's name and DXIL bytes.
@@ -39,8 +49,8 @@ fn cost(device: &Device, file: &[u8]) -> Result<Cost, String> {
             let native = serialized::compute(registers, metadata, code)?;
             let StageIo::Cs(_) = &native.io else { return Err("no dispatch settings".into()) };
             let named = "the serialized compute program".to_string();
-            let s = StageRecipe { native: Arc::new(native), params: None, attributes: Vec::new(), named };
-            let program = translated(device, &s).map_err(|(_, why)| why)?;
+            let s = StageRecipe::new(Arc::new(native), None, Vec::new(), named);
+            let program = translated(device, &s, &known(&s.native)).map_err(|(_, why)| why)?;
             let dxil = &program.dxil;
             let root = host_root(device).map_err(|hr| format!("the root signature: {hr:#x}"))?;
             let t = Instant::now();
@@ -65,7 +75,8 @@ fn cost(device: &Device, file: &[u8]) -> Result<Cost, String> {
             let mut programs = vec![recipe(first, s.primitive, Some(s.params))];
             programs.extend(s.pixel.map(|native| recipe(Stage::Pixel, native, None)));
             let recipe = GraphicsRecipe { g: kept(g), stages: Stages::new(programs, true) };
-            let (_, dxil) = recipe.stages.built(device).map_err(|(_, why)| why)?;
+            let shape: Vec<Known> = recipe.stages.programs.iter().map(|(_, s)| known(&s.native)).collect();
+            let (_, dxil) = recipe.stages.built(device, &shape).map_err(|(_, why)| why)?;
             let root = graphics_root(device).map_err(|hr| format!("the root signature: {hr:#x}"))?;
             let shaders: Vec<(Stage, &[u8])> = dxil.iter().map(|(s, d)| (*s, &d[..])).collect();
             let t = Instant::now();

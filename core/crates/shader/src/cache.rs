@@ -22,7 +22,7 @@ use crate::binding::ConstantTable;
 use crate::container::NativeProgram;
 use crate::dxil::md5::md5;
 use crate::hash::FxMap;
-use crate::translate::{Attribute, PlaceSampler, Refusal, Refusals, Translated, translate_on_host};
+use crate::translate::{Attribute, Known, PlaceSampler, Refusal, Refusals, Translated, translate_on_host};
 
 /// The translator's build, which every key holds.
 pub const BUILD: &str = env!("XSEMU_SHADER_BUILD");
@@ -182,8 +182,9 @@ pub fn translate(
     params: Option<&[(u8, u8)]>,
     attributes: &[Attribute],
     place: &mut PlaceSampler<'_>,
+    known: &Known,
 ) -> Result<Translated, Refusals> {
-    let key = key(native, params, attributes);
+    let key = key(native, params, attributes, known);
     let placed_alike =
         |place: &mut PlaceSampler<'_>, t: &Translated, placed: &[u32]| t.samplers.iter().zip(placed).all(|(w, &at)| place(w) == Some(at));
     if let Some(kept) = recall(&key) {
@@ -224,13 +225,19 @@ pub fn translate(
     }
     let mut placed = Vec::new();
     let started = Instant::now();
-    let made = translate_on_host(native, params, attributes, &mut |w| {
-        let at = place(w);
-        if let Some(at) = at {
-            placed.push((*w, at));
-        }
-        at
-    });
+    let made = translate_on_host(
+        native,
+        params,
+        attributes,
+        &mut |w| {
+            let at = place(w);
+            if let Some(at) = at {
+                placed.push((*w, at));
+            }
+            at
+        },
+        known,
+    );
     let kept = match &made {
         Ok(t) => {
             add_ns(&STATS.made_ns, started);
@@ -263,7 +270,7 @@ pub fn translate(
 
 /// The key of `native`'s translation: the build, the stage's parameter links and fetched attributes, every field of
 /// `native` but its code, and its code.
-pub(crate) fn key(native: &NativeProgram, params: Option<&[(u8, u8)]>, attributes: &[Attribute]) -> [u8; 16] {
+pub(crate) fn key(native: &NativeProgram, params: Option<&[(u8, u8)]>, attributes: &[Attribute], known: &Known) -> [u8; 16] {
     let fields = NativeProgram {
         stage: native.stage,
         wave: native.wave,
@@ -285,7 +292,7 @@ pub(crate) fn key(native: &NativeProgram, params: Option<&[(u8, u8)]>, attribute
         }
         None => data.push(0),
     }
-    data.extend_from_slice(format!("{attributes:?}{fields:?}").as_bytes());
+    data.extend_from_slice(format!("{attributes:?}{fields:?}{known:?}").as_bytes());
     data.extend(native.code.iter().flat_map(|w| w.to_le_bytes()));
     md5(&data)
 }
@@ -508,7 +515,7 @@ mod tests {
         let program = sampling(0x0009_0000);
         let run = |p: &NativeProgram, params: Option<&[(u8, u8)]>, at: u32| {
             let before = counts();
-            let t = translate(p, params, &[], &mut |_| Some(at)).unwrap_or_else(|e| panic!("{e}"));
+            let t = translate(p, params, &[], &mut |_| Some(at), &Known::default()).unwrap_or_else(|e| panic!("{e}"));
             let after = counts();
             (t, [0, 1, 2, 3].map(|i| after[i] - before[i]))
         };
@@ -562,7 +569,7 @@ mod tests {
         let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
         let mut program = sampling(0x0009_0002);
         program.stage = crate::container::HwStage::Ms;
-        let refused = || translate(&program, None, &[], &mut |_| Some(1)).map(|_| ()).unwrap_err().to_string();
+        let refused = || translate(&program, None, &[], &mut |_| Some(1), &Known::default()).map(|_| ()).unwrap_err().to_string();
         let (made, kept) = (get(&STATS.refused), get(&STATS.kept));
         let first = refused();
         assert_eq!((get(&STATS.refused) - made, get(&STATS.kept) - kept), (1, 1), "refused and kept");
@@ -572,10 +579,10 @@ mod tests {
         assert_eq!((get(&STATS.refusals_read) - read, get(&STATS.refused) - made), (1, 1), "read back, not made again");
         let unplaced = sampling(0x0009_0003);
         let (passing, unwritten) = (get(&STATS.passing), get(&STATS.unwritten));
-        let why = translate(&unplaced, None, &[], &mut |_| None).map(|_| ()).unwrap_err().to_string();
+        let why = translate(&unplaced, None, &[], &mut |_| None, &Known::default()).map(|_| ()).unwrap_err().to_string();
         assert!(why.ends_with("a static sampler the host can't make"), "{why}");
         assert_eq!((get(&STATS.passing) - passing, get(&STATS.unwritten) - unwritten), (1, 0), "a refusal that may change isn't kept");
-        assert!(translate(&unplaced, None, &[], &mut |_| Some(2)).is_ok(), "placed later, it translates");
+        assert!(translate(&unplaced, None, &[], &mut |_| Some(2), &Known::default()).is_ok(), "placed later, it translates");
         set_folder(None).unwrap();
         let _ = std::fs::remove_dir_all(&folder);
     }
