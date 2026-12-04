@@ -455,7 +455,7 @@ impl Recorder {
             for (k, (m, t)) in merged.tables.iter_mut().zip(bindings.tables).enumerate() {
                 if *m == UNRESOLVED {
                     *m = t;
-                } else if t != *m && program.constant_tables.iter().any(|c| c.entry() as usize == k) {
+                } else if t != *m && program.constant_tables.iter().any(|c| c.entry as usize == k) {
                     let name = stage.name();
                     return Err((
                         E_NOTIMPL,

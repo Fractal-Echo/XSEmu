@@ -162,7 +162,7 @@ pub fn bindings(
         }
     }
     for c in constant_tables {
-        if let (Some(t), Arg::Constants(values)) = (b.tables.get_mut(c.entry() as usize), args.get(c.slot as usize)) {
+        if let (Some(t), Arg::Constants(values)) = (b.tables.get_mut(c.entry as usize), args.get(c.slot as usize)) {
             *t = c.address(values).map_or(UNRESOLVED, table);
         }
     }
@@ -344,17 +344,18 @@ mod tests {
         let resolve = |a| if (0x1000..0x2000).contains(&a) { 40 + (a as u32 - 0x1000) / 64 } else { UNRESOLVED };
         let resolve_sampler = |a| if (0x9000..0xa000).contains(&a) { 7 + (a as u32 - 0x9000) / 16 } else { UNRESOLVED };
         let tables = [
-            ConstantTable { slot: 0, dword: 1, high: Some(0) },
-            ConstantTable { slot: 1, dword: 0, high: None },
-            ConstantTable { slot: 2, dword: 2, high: Some(0) },
-            ConstantTable { slot: 3, dword: 63, high: None },
-            ConstantTable { slot: 4, dword: 3, high: Some(1) },
+            ConstantTable { slot: 0, dword: 1, high: Some(0), entry: MAX_TABLES as u32 + 1 },
+            ConstantTable { slot: 1, dword: 0, high: None, entry: 1 },
+            ConstantTable { slot: 2, dword: 2, high: Some(0), entry: MAX_TABLES as u32 + 2 },
+            ConstantTable { slot: 3, dword: 63, high: None, entry: TABLES as u32 - 1 },
+            ConstantTable { slot: 4, dword: 3, high: Some(1), entry: MAX_TABLES as u32 + 3 },
         ];
         args.set_constants(4, 3, &[0x1000]);
         let b = bindings(&args, &Roots::default(), &[], &tables, &base, resolve, resolve_sampler);
-        assert_eq!(b.tables[MAX_TABLES..MAX_TABLES + 5], [42, 7 + 4, UNRESOLVED, UNRESOLVED, UNRESOLVED]);
+        assert_eq!(b.tables[1], 42, "a table read through one constant of its parameter, at the root slot's own entry");
+        assert_eq!(b.tables[MAX_TABLES..MAX_TABLES + 4], [UNRESOLVED, 7 + 4, UNRESOLVED, UNRESOLVED]);
         assert_eq!(b.tables[TABLES - 1], UNRESOLVED, "constants too few to hold the address");
-        assert_eq!(b.tables[..MAX_TABLES], [UNRESOLVED; MAX_TABLES], "the root slots' own entries");
+        assert!(b.tables[..MAX_TABLES].iter().enumerate().all(|(k, &t)| k == 1 || t == UNRESOLVED), "the other root slots' own entries");
     }
 
     /// An image or sampler slot no heap resolved, holding a table the root signature spans, becomes the table its

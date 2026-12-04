@@ -296,7 +296,7 @@ fn translate_with(
     };
     let sources = crate::ir::sources::Sources::new(&program);
     let (images, follows, mut constant_tables) = images::bind(&sources, native, &mut place)?;
-    constant_tables.sort_unstable_by_key(|t| t.entry());
+    constant_tables.sort_unstable_by_key(|t| t.entry);
     let sampler_slots = images.values().flat_map(|b| match &b.sampler {
         Some(images::SamplerAt::Heap(place)) => place.slots(),
         _ => Vec::new(),

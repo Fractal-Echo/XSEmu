@@ -53,20 +53,18 @@ pub const CODE_ADDRESS_DWORD: u32 = MAX_USER_SGPRS;
 /// constants into user SGPRs as they are, so a title may set a descriptor's address as a constant and the program load
 /// the descriptor from it. Root slot `slot`'s constant `dword` is the address's low half; its high half is `high`, the
 /// constant the program puts beside it, or with `None` the next constant. The binder resolves that address as it does a
-/// table's into [`Bindings::tables`] at [`ConstantTable::entry`], which the program indexes its descriptors through.
+/// table's into [`Bindings::tables`] at `entry`, which the program indexes its descriptors through: the root slot's own
+/// entry where the program reads one table through the parameter, else `MAX_TABLES + dword`
+/// ([`CONSTANT_TABLES`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ConstantTable {
     pub slot: u32,
     pub dword: u8,
     pub high: Option<u32>,
+    pub entry: u32,
 }
 
 impl ConstantTable {
-    /// Its entry in [`Bindings::tables`].
-    pub fn entry(&self) -> u32 {
-        (MAX_TABLES + usize::from(self.dword)) as u32
-    }
-
     /// The table's address, from the constants the root parameter holds; `None` where they don't reach it.
     pub fn address(&self, constants: &[u32]) -> Option<u64> {
         let d = usize::from(self.dword);
@@ -80,9 +78,9 @@ impl ConstantTable {
 
 /// Root parameters a console root signature can have: [`Bindings::tables`] has an entry for each.
 pub const MAX_TABLES: usize = 64;
-/// Root constants a table address can be read from, by their place in their root parameter: the binder resolves the
-/// table whose address a program reads from constant `d` into [`Bindings::tables`] entry `MAX_TABLES + d`
-/// ([`ConstantTable::entry`]), so one program can read tables through several constants of one parameter.
+/// Root constants a table address can be read from, by their place in their root parameter, where a program reads tables
+/// through several constants of one parameter: the binder resolves the table whose address it reads from constant `d`
+/// into [`Bindings::tables`] entry `MAX_TABLES + d` ([`ConstantTable::entry`]).
 pub const CONSTANT_TABLES: usize = 64;
 /// The length of [`Bindings::tables`].
 pub const TABLES: usize = MAX_TABLES + CONSTANT_TABLES;
