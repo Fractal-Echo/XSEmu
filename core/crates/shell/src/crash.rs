@@ -662,7 +662,11 @@ mod tests {
         match how.as_str() {
             // SAFETY: none: the write faults on purpose, at an address no page is ever mapped at.
             "fault" => unsafe { std::ptr::without_provenance_mut::<u32>(0x10).write_volatile(1) },
-            "panic" => drop(std::thread::spawn(|| panic!("a test panic")).join()),
+            "panic" => drop(
+                xsemu_telemetry::thread::spawn("crash-test-panic", xsemu_telemetry::thread::Role::Io, || panic!("a test panic"))
+                    .unwrap()
+                    .join(),
+            ),
             "abort" => {
                 unsafe extern "C" {
                     fn abort() -> !;
