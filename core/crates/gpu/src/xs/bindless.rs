@@ -745,6 +745,19 @@ mod tests {
         assert_eq!(d.run_covering(base - P, 1), None, "unmapped");
     }
 
+    /// Mapping a run of pages in one call fixes each page's run once: the work grows with the pages, not their square.
+    #[test]
+    fn pages_mapped_in_one_call_fix_their_runs_once() {
+        const P: u64 = 1 << PAGE_SHIFT;
+        const PAGES: u64 = 4096;
+        let mut d = Directory::new(2);
+        let base = 0x3_0000_0000;
+        assert!(d.map(base, PAGES * P, 5, 6, 0));
+        assert!(d.dirty.len() as u64 <= 2 * PAGES, "{} entry writes for {PAGES} pages", d.dirty.len());
+        assert_eq!(d.lookup(base).run as u64, PAGES - 1);
+        assert_eq!(d.run_covering(base, PAGES * P).map(|(srv, ..)| srv), Some(5));
+    }
+
     #[test]
     fn packed_ranges_share_pages_and_keep_their_offsets_across_4_gib() {
         let a = 0x1_ffff_fff0;

@@ -177,8 +177,16 @@ impl Chunk {
             count: pages,
             released: std::sync::atomic::AtomicBool::new(false),
         };
+        // Each run of consecutive fresh pages goes into the directory in one call, so its runs are fixed once.
+        let mut runs: Vec<(u64, u64)> = Vec::new();
         for p in fresh {
-            if !self.bindless.map_pages(views, start + p * PAGE64K, PAGE64K, first + p * PAGE64K) {
+            match runs.last_mut() {
+                Some((from, n)) if *from + *n == p => *n += 1,
+                _ => runs.push((p, 1)),
+            }
+        }
+        for (p, n) in runs {
+            if !self.bindless.map_pages(views, start + p * PAGE64K, n * PAGE64K, first + p * PAGE64K) {
                 drop(held);
                 drop(replaced);
                 drop(held_pages);
