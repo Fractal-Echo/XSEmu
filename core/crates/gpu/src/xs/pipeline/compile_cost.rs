@@ -1,0 +1,131 @@
+//! A lever, not a check (ignored): what the host's compiler takes for captured pipelines. `XSEMU_COMPILE_LIST` names
+//! a file of `.xsp` captures (`gpu.capture_shaders`), one path a line; each is built on the hardware adapter as
+//! the Core builds a serialized pipeline (its programs translated without a title root signature to fit), each stage's
+//! DXIL given a part of its own so the driver's cache can't have it, and its compile timed. One line per capture:
+//! milliseconds, then each stage and its DXIL bytes. Run it on a PC with the GPU in question:
+//! `XSEMU_TEST_HARDWARE=1 XSEMU_COMPILE_LIST=list.txt cargo test --release -p xsemu-gpu compile_cost -- --ignored --nocapture`.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use windows::Win32::Graphics::Direct3D12::{D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE};
+
+use super::{GraphicsRecipe, Stage, StageRecipe, Stages, graphics_root, host_root, kept, stream_pipeline, translated};
+use crate::xs::capture::Pipeline;
+use crate::xs::com::downcast;
+use crate::xs::device::Device;
+use crate::xs::entry::tests::title_device;
+use crate::xs::{graphics, serialized};
+use xsemu_shader::container::StageIo;
+
+/// `container` with a `PRIV` part holding `nonce`, signed again.
+fn unseen(container: &[u8], nonce: u32) -> Vec<u8> {
+    let u32_at = |at: usize| u32::from_le_bytes(container[at..at + 4].try_into().expect("a container header"));
+    let count = u32_at(28) as usize;
+    let header = 32 + 4 * count;
+    let mut out = container[..28].to_vec();
+    out.extend_from_slice(&(count as u32 + 1).to_le_bytes());
+    for i in 0..count {
+        out.extend_from_slice(&(u32_at(32 + 4 * i) + 4).to_le_bytes());
+    }
+    out.extend_from_slice(&(container.len() as u32 + 4).to_le_bytes());
+    out.extend_from_slice(&container[header..]);
+    out.extend_from_slice(b"PRIV");
+    out.extend_from_slice(&4u32.to_le_bytes());
+    out.extend_from_slice(&nonce.to_le_bytes());
+    let size = out.len() as u32;
+    out[24..28].copy_from_slice(&size.to_le_bytes());
+    xsemu_shader::dxil::container::sign(&mut out);
+    out
+}
+
+fn recipe(stage: Stage, native: xsemu_shader::container::NativeProgram, params: Option<Vec<(u8, u8)>>) -> (Stage, StageRecipe) {
+    let named = format!("the serialized {} program", stage.name());
+    (stage, StageRecipe { native: Arc::new(native), params, attributes: Vec::new(), named })
+}
+
+/// A compile's milliseconds, and each stage's name and DXIL bytes.
+type Cost = (f64, Vec<(&'static str, usize)>);
+
+/// The pipeline in `file` built on `device` and timed.
+fn cost(device: &Device, file: &[u8], nonce: u32) -> Result<Cost, String> {
+    let host = &device.gpu.device;
+    match Pipeline::decode(file)? {
+        Pipeline::Compute { registers, metadata, code } => {
+            let native = serialized::compute(registers, metadata, code)?;
+            let StageIo::Cs(_) = &native.io else { return Err("no dispatch settings".into()) };
+            let named = "the serialized compute program".to_string();
+            let s = StageRecipe { native: Arc::new(native), params: None, attributes: Vec::new(), named };
+            let program = translated(device, &s).map_err(|(_, why)| why)?;
+            let dxil = unseen(&program.dxil, nonce);
+            let root = host_root(device).map_err(|hr| format!("the root signature: {hr:#x}"))?;
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                // SAFETY: a bitwise copy of the interface pointer without AddRef, used while `root` is alive.
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
+                ..Default::default()
+            };
+            let t = Instant::now();
+            // SAFETY: a valid description whose pointers outlive the call.
+            let made: windows::core::Result<windows::Win32::Graphics::Direct3D12::ID3D12PipelineState> =
+                unsafe { host.CreateComputePipelineState(&desc) };
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            made.map_err(|e| format!("the host refused it: {e}"))?;
+            Ok((ms, vec![("compute", dxil.len())]))
+        }
+        Pipeline::Graphics { registers, pipeline, vertex, pixel, others } => {
+            let mesh = others[0].is_some();
+            let primitive = match others[0] {
+                Some((code, metadata)) => serialized::Primitive::Mesh(code, metadata),
+                None => serialized::Primitive::Vertex(vertex.0, vertex.1),
+            };
+            let s = serialized::graphics(registers, pipeline, primitive, pixel)?;
+            let present = graphics::Bytecode { at: 1, bytes: 1 };
+            let state = match (mesh, pixel.is_some()) {
+                (true, p) => graphics::Graphics { mesh: present, ps: if p { present } else { Default::default() }, ..s.state },
+                (false, p) => graphics::Graphics { vs: present, ps: if p { present } else { Default::default() }, ..s.state },
+            };
+            let g = graphics::check(state).map_err(|r| format!("{r:?}"))?;
+            let first = if mesh { Stage::Mesh } else { Stage::Vertex };
+            let mut programs = vec![recipe(first, s.primitive, Some(s.params))];
+            programs.extend(s.pixel.map(|native| recipe(Stage::Pixel, native, None)));
+            let recipe = GraphicsRecipe { g: kept(g), stages: Stages::new(programs, true) };
+            let (_, dxil) = recipe.stages.built(device).map_err(|(_, why)| why)?;
+            let dxil: Vec<(Stage, Vec<u8>)> = dxil.iter().map(|(s, d)| (*s, unseen(d, nonce))).collect();
+            let root = graphics_root(device).map_err(|hr| format!("the root signature: {hr:#x}"))?;
+            let shaders: Vec<(Stage, &[u8])> = dxil.iter().map(|(s, d)| (*s, &d[..])).collect();
+            let t = Instant::now();
+            let made = stream_pipeline(host, &root, &recipe.g, &shaders);
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            made.map_err(|(hr, why)| format!("{why} ({hr:#x})"))?;
+            Ok((ms, dxil.iter().map(|(s, d)| (s.name(), d.len())).collect()))
+        }
+    }
+}
+
+#[test]
+#[ignore = "a lever: times the host's compiles of captured pipelines"]
+fn compile_cost() {
+    let Some(list) = std::env::var_os("XSEMU_COMPILE_LIST") else { return };
+    assert!(std::env::var_os("XSEMU_TEST_HARDWARE").is_some(), "the lever times the hardware adapter's driver: set XSEMU_TEST_HARDWARE");
+    let Some(d) = title_device() else { return };
+    // SAFETY: the title's device is ours.
+    let device = &unsafe { downcast::<Device>(d.as_raw()) }.expect("the title device").inner;
+    println!("on {}", device.gpu.info.name);
+    let list = std::fs::read_to_string(list).expect("the list");
+    let nonce = std::process::id().wrapping_mul(2654435761);
+    let (mut total, mut count) = (0.0, 0);
+    for (n, path) in list.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        let file = std::fs::read(path.trim()).expect("a capture");
+        match cost(device, &file, nonce ^ n as u32) {
+            Ok((ms, stages)) => {
+                total += ms;
+                count += 1;
+                let stages: Vec<String> = stages.iter().map(|(s, b)| format!("{s} {b}")).collect();
+                println!("#{n} {ms:.1} ms {}", stages.join(" "));
+            }
+            Err(why) => println!("#{n} refused: {}", why.chars().take(160).collect::<String>()),
+        }
+    }
+    println!("compiled {count}: {total:.0} ms");
+}
