@@ -2504,15 +2504,18 @@ impl State {
     }
 
     /// `v_fma_mix_f32` and its f16 forms: each source an fp32 register, or where `opsel_hi` sets its bit the f16 half
-    /// `opsel` picks, with `neg_hi` its `abs`; one fused multiply-add in fp32, then for mixlo and mixhi narrowed into the
+    /// `opsel` picks (an inline float's half in the low half and 0 in the high one), with `neg_hi` its `abs`; one fused multiply-add in fp32, then for mixlo and mixhi narrowed into the
     /// destination's low or high half.
     fn mix(&self, name: &str, v: &Valu, l: usize) -> Result<u32, String> {
         let mut s = [0.0f32; 3];
         for (i, x) in s.iter_mut().enumerate() {
             let half = (v.opsel_hi >> i) & 1 != 0;
+            let word = |l| match v.src[i] {
+                Some(Operand::Float(f)) => Ok(u32::from(f.half_bits())),
+                _ => self.u(v, i, l),
+            };
             *x = match v.src[i] {
-                Some(Operand::Float(_)) if half => return err(format!("{name} with an inline float half")),
-                _ if half => hf::widen((self.u(v, i, l)? >> if (v.opsel >> i) & 1 != 0 { 16 } else { 0 }) as u16),
+                _ if half => hf::widen((word(l)? >> if (v.opsel >> i) & 1 != 0 { 16 } else { 0 }) as u16),
                 _ => self.input(self.u(v, i, l)?),
             };
             if (v.neg_hi >> i) & 1 != 0 {

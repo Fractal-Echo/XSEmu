@@ -2254,7 +2254,7 @@ fn packed_cases() -> Vec<Case> {
     a.v("v_ldexp_f32", 5, &[v(5), v(6)]);
     let (x, y, z, w) = (v(1), v(2), v(3), v(5));
     type Packed<'a> = (&'a str, &'a [Operand], u8, u8, u8, u8, bool);
-    let ops: [Packed; 34] = [
+    let ops: [Packed; 37] = [
         ("v_pk_add_f16", &[x, y], 0, 0b11, 0, 0, false),
         ("v_pk_add_f16", &[x, Float(One)], 0b01, 0b10, 0, 0b10, true),
         ("v_pk_mul_f16", &[x, y], 0b10, 0b01, 0b01, 0b10, false),
@@ -2289,6 +2289,9 @@ fn packed_cases() -> Vec<Case> {
         ("v_fma_mix_f32", &[w, Float(Half), y], 0b100, 0b100, 0b001, 0, true),
         ("v_fma_mixlo_f16", &[x, y, z], 0b011, 0b111, 0b100, 0b001, false),
         ("v_fma_mixhi_f16", &[w, x, Float(NegTwo)], 0b010, 0b010, 0, 0, true),
+        ("v_fma_mix_f32", &[x, Float(Half), Float(One)], 0, 0b011, 0, 0, false),
+        ("v_fma_mixlo_f16", &[Float(Two), y, Float(NegFour)], 0b010, 0b111, 0b001, 0, false),
+        ("v_fma_mixhi_f16", &[x, Float(InvTwoPi), z], 0, 0b111, 0, 0b010, false),
     ];
     let first = 10u8;
     let d = first + ops.len() as u8;

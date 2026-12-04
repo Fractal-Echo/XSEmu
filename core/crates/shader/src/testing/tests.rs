@@ -253,11 +253,17 @@ fn the_reference_takes_packed_halves_by_opsel_and_opsel_hi() {
         let w = (y as i32 as f32) * 2f32.powi(t as i32 - 40);
         let mixhi = narrow(saturate(w.mul_add(h(hi(x)), -2.0).into()));
         assert_eq!(d[33], z & 0xFFFF | u32::from(mixhi) << 16, "v_fma_mixhi_f16 on an fp32 register, a half and an fp32 constant");
+        assert_eq!(d[34], h(lo(x)).mul_add(0.5, 1.0).to_bits(), "an inline float as a mix half is its f16 value, else its fp32 one");
+        let mixlo = narrow(f64::from((-2f32).mul_add(h(hi(y)), -4.0)));
+        assert_eq!(d[35], z & 0xFFFF_0000 | u32::from(mixlo), "v_fma_mixlo_f16 with negated and plain inline halves");
+        let inv_two_pi = widen(crate::isa::InlineFloat::InvTwoPi.half_bits());
+        let mixhi = narrow(f64::from(h(lo(x)).mul_add(inv_two_pi.abs(), h(lo(z)))));
+        assert_eq!(d[36], z & 0xFFFF | u32::from(mixhi) << 16, "v_fma_mixhi_f16 with 1/(2 pi) as a half");
         let fmac = |a: u32, b: u32, c: u32| u32::from(narrow(f64::from(h(a).mul_add(h(b), h(c)))));
-        assert_eq!(d[34], fmac(lo(x), lo(y), lo(z)) | fmac(hi(x), hi(y), hi(z)) << 16, "VOP2's v_pk_fmac_f16");
-        assert_eq!(h(hi(d[35])), h(hi(z)), "v_pk_fmac_f16's inline float is 0 in the high half");
+        assert_eq!(d[37], fmac(lo(x), lo(y), lo(z)) | fmac(hi(x), hi(y), hi(z)) << 16, "VOP2's v_pk_fmac_f16");
+        assert_eq!(h(hi(d[38])), h(hi(z)), "v_pk_fmac_f16's inline float is 0 in the high half");
         assert_eq!([d[10], d[11]], [0x8000_8000, 0], "-0 is below +0 in packed min and max");
-        assert_eq!([d[36] & 0xFFFF, d[37] & 0xFFFF, d[38] & 0xFFFF], [0x8000, 0, 0x8000], "and in min, max3 and med3");
+        assert_eq!([d[39] & 0xFFFF, d[40] & 0xFFFF, d[41] & 0xFFFF], [0x8000, 0, 0x8000], "and in min, max3 and med3");
     }
 }
 

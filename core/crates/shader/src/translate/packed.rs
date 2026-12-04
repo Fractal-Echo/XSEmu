@@ -7,7 +7,8 @@
 //! `f16.rs` computes one and `clamp` saturates it; `clamp` on the integer adds and subtractions saturates too.
 //!
 //! `v_fma_mix_f32`, `v_fma_mixlo_f16` and `v_fma_mixhi_f16` take each source as an fp32 register, or where `opsel_hi`
-//! sets its bit as the f16 half `opsel` picks; `neg_hi` is their `abs`. The fused multiply-add is the host's `FMad`, as
+//! sets its bit as the f16 half `opsel` picks, an inline float then a dword as a packed f16 operation's is (its half in
+//! the low half, as ACO types a mix source `opsel_hi` marks 16-bit); `neg_hi` is their `abs`. The fused multiply-add is the host's `FMad`, as
 //! `v_fma_f32`'s is; mixlo and mixhi write their f16 result to the low or high half and keep the other.
 
 use super::f16::{fma, max, min, narrow, widen};
@@ -145,7 +146,7 @@ fn mix(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
     for i in 0..3 {
         let half = (v.opsel_hi >> i) & 1 != 0;
         let x = match source(cx, v, i)? {
-            Operand::Float(_) if half => return Err(Refusal::Form(op, "an inline float as a mix operation's half")),
+            Operand::Float(f) if half => cx.i32(f.half_bits().into()),
             _ => read(cx, v, i)?,
         };
         let mut x = if half {
