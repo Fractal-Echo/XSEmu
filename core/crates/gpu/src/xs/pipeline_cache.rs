@@ -128,12 +128,13 @@ pub fn describe() -> String {
     )
 }
 
+/// The folder and the host are the process's: tests that set or read them take turns, the compile lever too.
+#[cfg(test)]
+pub(super) static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The folder and the host are the process's: tests that set or read them take turns.
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
     #[test]
     fn a_kept_blob_reads_back_and_a_torn_or_altered_one_is_a_miss() {

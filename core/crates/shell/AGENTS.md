@@ -8,7 +8,7 @@ root [AGENTS.md](../../../AGENTS.md).
 
 ## Owns
 
-The child window and its thread (`window.rs`; it closes when the host it is the child of goes), the control pipe client (`pipe.rs`), the launcher protocol lines (`protocol.rs`), the crash handler that sends the `crash` exit line for an unhandled fault or a panic, after the executable's notes for the stop (`set_notes`), then logs every other thread's OS name, role and stack (`crash.rs`), the 16:9 letterbox
+The child window and its thread (`window.rs`; it closes when the host it is the child of goes; with no host, a top-level window, made maximized when `window.maximized` says so), the control pipe client (`pipe.rs`), the launcher protocol lines (`protocol.rs`), the crash handler that sends the `crash` exit line for an unhandled fault or a panic, after the executable's notes for the stop (`set_notes`), then logs every other thread's OS name, role and stack (`crash.rs`), the 16:9 letterbox
 
 ## Tests
 

@@ -110,6 +110,7 @@ fn compile_cost() {
     let list = std::fs::read_to_string(list).expect("the list");
     let nonce = std::process::id().wrapping_mul(2654435761);
     let kept = std::env::temp_dir().join(format!("xsemu-compile-cost-{}", std::process::id()));
+    let one = crate::xs::pipeline_cache::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     crate::xs::pipeline_cache::set_folder(Some(kept.clone()), &device.gpu.driver_identity()).expect("a folder for the compiled pipelines");
     let (mut total, mut total_again, mut count) = (0.0, 0.0, 0);
     let mut built = Vec::new();
@@ -119,21 +120,29 @@ fn compile_cost() {
             break;
         }
         let file = std::fs::read(path.trim()).expect("a capture");
-        match cost(device, &file, nonce ^ n as u32).and_then(|cold| Ok((cold, cost(device, &file, nonce ^ n as u32)?.0))) {
-            Ok(((ms, stages), again)) => {
-                total += ms;
+        let (ms, stages) = match cost(device, &file, nonce ^ n as u32) {
+            Ok(cold) => cold,
+            Err(why) => {
+                println!("#{n} refused: {}", why.chars().take(160).collect::<String>());
+                continue;
+            }
+        };
+        total += ms;
+        count += 1;
+        let stages: Vec<String> = stages.iter().map(|(s, b)| format!("{s} {b}")).collect();
+        match cost(device, &file, nonce ^ n as u32) {
+            Ok((again, _)) => {
                 total_again += again;
-                count += 1;
-                built.push(file);
-                let stages: Vec<String> = stages.iter().map(|(s, b)| format!("{s} {b}")).collect();
                 println!("#{n} {ms:.1} ms, {again:.1} ms from the kept form; {}", stages.join(" "));
             }
-            Err(why) => println!("#{n} refused: {}", why.chars().take(160).collect::<String>()),
+            Err(why) => println!("#{n} {ms:.1} ms, again failed: {}; {}", why.chars().take(120).collect::<String>(), stages.join(" ")),
         }
+        built.push(file);
     }
     println!("compiled {count}: {total:.0} ms, {total_again:.0} ms from the kept forms; {}", crate::xs::pipeline_cache::describe());
     crate::xs::pipeline_cache::set_folder(None, &[]).expect("no folder");
     let _ = std::fs::remove_dir_all(kept);
+    drop(one);
     let threads = std::env::var("XSEMU_COMPILE_THREADS").unwrap_or_default();
     for (pass, threads) in threads.split(',').filter_map(|n| n.trim().parse::<usize>().ok()).enumerate() {
         xsemu_shader::cache::forget();

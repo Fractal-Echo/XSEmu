@@ -34,6 +34,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "window.maximized",
+        group: "Window",
+        label: "Start maximized",
+        help: "Makes the Core's own window maximized when it opens (a run without the launcher). Inside the launcher's view it has no effect.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
+    },
+    Def {
         id: "telemetry.sample_hz",
         group: "Telemetry",
         label: "Samples per second",
