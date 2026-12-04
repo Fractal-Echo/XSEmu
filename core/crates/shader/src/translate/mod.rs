@@ -607,6 +607,8 @@ const RO: &[Attr] = &[Attr::NoUnwind, Attr::ReadOnly];
 const NU: &[Attr] = &[Attr::NoUnwind];
 
 pub(crate) struct Ctx<'m, 'p> {
+    /// Under the tests' [`Assume`]: registers read as these constants while an instruction lowers.
+    pub(super) assumed: Vec<(Slot, u32)>,
     pub b: Builder<'m>,
     pub t: Types,
     program: &'p Program,
@@ -729,6 +731,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             sub: 0,
             deferred: None,
             refused: Refusals::default(),
+            assumed: Vec::new(),
             memory: None,
             dump: Vec::new(),
             pixel: None,
@@ -1115,10 +1118,22 @@ impl<'m, 'p> Ctx<'m, 'p> {
             Fields::Valu(v) if !vector::once(inst.op) => self.per_lane(|cx| vector::lower(cx, inst.op, v)),
             Fields::Valu(v) => vector::lower(self, inst.op, v),
             Fields::Buf(b) if matches!(inst.op.format(), Format::Mubuf | Format::Mtbuf) => {
-                self.per_lane(|cx| memory::buffer(cx, inst.op, b))
+                self.assume(|a| a.buffer_word3.map(|w| vec![(Slot::from(b.srsrc) + 3, w)]));
+                let r = self.per_lane(|cx| memory::buffer(cx, inst.op, b));
+                self.assumed.clear();
+                r
             }
             Fields::Flat(f) if inst.op.format() == Format::Global => self.per_lane(|cx| memory::global(cx, inst.op, f)),
-            Fields::Mimg(m) => self.per_lane(|cx| images::lower(cx, inst.op, m)),
+            Fields::Mimg(m) => {
+                self.assume(|a| {
+                    let t = a.image_words.iter().enumerate().filter_map(|(k, w)| w.map(|w| (Slot::from(m.srsrc) + k as Slot, w)));
+                    let s = a.sampler.iter().flatten().enumerate().map(|(k, &w)| (Slot::from(m.ssamp) + k as Slot, w));
+                    Some(t.chain(s).collect())
+                });
+                let r = self.per_lane(|cx| images::lower(cx, inst.op, m));
+                self.assumed.clear();
+                r
+            }
             Fields::Ds(d) if matches!(inst.op, Op::DsAppend | Op::DsConsume) => lds::counter(self, inst.op, d),
             Fields::Ds(d) => self.per_lane(|cx| lds::lower(cx, inst.op, d)),
             Fields::Exp(e) if self.mesh_exit.is_some() => self.per_lane(|cx| {
@@ -1449,4 +1464,39 @@ impl<'m, 'p> Ctx<'m, 'p> {
         let v = self.b.select(active, v, old);
         self.set(slot, v);
     }
+}
+
+impl Ctx<'_, '_> {
+    /// Reads the registers `pick` names as its constants until the instruction is lowered, under the tests' assumption.
+    fn assume(&mut self, pick: impl FnOnce(&Assume) -> Option<Vec<(Slot, u32)>>) {
+        if let Some(a) = ASSUME.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            self.assumed = pick(a).unwrap_or_default();
+        }
+    }
+
+    /// Whether the tests' assumption reaches title memory without the directory.
+    pub(super) fn direct_memory(&self) -> bool {
+        ASSUME.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|a| a.direct_memory)
+    }
+}
+
+/// Descriptor words and memory the translation takes as known, for the compile lever's measure of what specializing
+/// them would save: never a translation a title runs.
+#[derive(Clone, Debug, Default)]
+pub struct Assume {
+    /// A V#'s word 3 (DST_SEL, format, OOB_SELECT) under each MUBUF and MTBUF access.
+    pub buffer_word3: Option<u32>,
+    /// A T#'s words under each MIMG access, `None` where the word stays the program's.
+    pub image_words: [Option<u32>; 8],
+    /// An S#'s words under each sample.
+    pub sampler: Option<[u32; 4]>,
+    /// Every page of title memory in one run of known views: no directory walk.
+    pub direct_memory: bool,
+}
+
+pub(crate) static ASSUME: std::sync::Mutex<Option<Assume>> = std::sync::Mutex::new(None);
+
+/// Translates under `a` from now on, or as titles do with `None`.
+pub fn set_assume(a: Option<Assume>) {
+    *ASSUME.lock().unwrap_or_else(|e| e.into_inner()) = a;
 }

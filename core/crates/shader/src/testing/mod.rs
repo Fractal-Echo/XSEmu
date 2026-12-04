@@ -52,6 +52,8 @@ pub struct Image {
     pub written: bool,
 }
 
+pub use crate::translate::{Assume, set_assume};
+
 /// What [`set_ident_nonce`] set.
 pub(crate) static IDENT_NONCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 

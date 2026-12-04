@@ -100,6 +100,23 @@ fn compile_cost() {
     let nonce =
         std::env::var("XSEMU_COMPILE_NONCE").ok().and_then(|n| n.parse().ok()).unwrap_or(std::process::id().wrapping_mul(2654435761) | 1);
     xsemu_shader::testing::set_ident_nonce(nonce);
+    let assumed = std::env::var("XSEMU_ASSUME").unwrap_or_default();
+    if !assumed.is_empty() {
+        let has = |k: &str| assumed.split(',').any(|a| a.trim() == k);
+        let mut a = xsemu_shader::testing::Assume::default();
+        if has("buffers") {
+            a.buffer_word3 = Some(0x3004_DFAC);
+        }
+        if has("images") {
+            a.image_words = [None, Some(0x0380_0000), None, Some(0x9009_0FAC), None, Some(0), Some(0), Some(0)];
+        }
+        if has("samplers") {
+            a.sampler = Some([0, 0xFFF << 12, 0x0550_0000, 0]);
+        }
+        a.direct_memory = has("memory");
+        println!("assuming {a:?}");
+        xsemu_shader::testing::set_assume(Some(a));
+    }
     let kept = std::env::temp_dir().join(format!("xsemu-compile-cost-{}", std::process::id()));
     let one = crate::xs::pipeline_cache::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     crate::xs::pipeline_cache::set_folder(Some(kept.clone()), &device.gpu.driver_identity()).expect("a folder for the compiled pipelines");

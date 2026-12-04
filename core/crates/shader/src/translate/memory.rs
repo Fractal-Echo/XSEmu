@@ -370,9 +370,14 @@ impl Ctx<'_, '_> {
 
     /// The directory entry of the page holding `address` (i64).
     fn page(&mut self, address: Value) -> Page {
-        let Memory { top, blocks, .. } = self.memory.expect("the prologue binds the directory of a program that reads memory");
+        let Memory { top, blocks, null_srv, null_uav, .. } =
+            self.memory.expect("the prologue binds the directory of a program that reads memory");
         let limit = self.i64(1 << 47);
         let inside = self.b.cmp(Pred::IUlt, address, limit);
+        if self.direct_memory() {
+            let offset = self.i32(0);
+            return Page { mapped: inside, srv: null_srv, uav: null_uav, offset };
+        }
         let k = self.i64(directory::TOP_SHIFT.into());
         let t = self.b.bin(BinOp::LShr, address, k);
         let t = self.b.cast(CastOp::Trunc, t, self.t.i32);
