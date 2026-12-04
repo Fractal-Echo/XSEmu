@@ -426,14 +426,16 @@ impl Recorder {
     }
 
     /// What a draw (or with `compute`, a dispatch) binds for a program of root layout `layout` whose V#s are read at
-    /// `places`: each V#'s word 3 from title memory, where the root arguments set put its table.
+    /// `places`: each V#'s word 3 where the root arguments set put its table, in a shader-visible heap (a loose table's
+    /// V#s are read as the program runs).
     fn known(&self, compute: bool, layout: &[RootParam], places: &[BufferPlace]) -> Known {
         if places.is_empty() {
             return Known::default();
         }
         let r = self.lock();
         let args = if compute { &r.roots.compute } else { &r.roots.graphics };
-        binder::known(layout, args, &r.roots, places, super::fill::read_u32)
+        let bindless = &self.device.inner.bindless;
+        binder::known(layout, args, &r.roots, places, |at| bindless.heap_word(at))
     }
 
     /// `SetPipelineState` on a list that's recording.

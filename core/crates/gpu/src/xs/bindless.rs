@@ -74,6 +74,12 @@ impl Tables {
         self.0.remove(&start)
     }
 
+    /// Whether one heap holds all `len` bytes from `address`.
+    pub fn holds(&self, address: u64, len: u64) -> bool {
+        let Some((&start, t)) = self.0.range(..=address).next_back() else { return false };
+        address.checked_add(len).is_some_and(|end| end <= start + t.bytes)
+    }
+
     /// The host index of the descriptor at `address`: its heap's base plus its slot, or
     /// [`UNRESOLVED`] when no heap holds it or it isn't on a descriptor boundary.
     pub fn resolve(&self, address: u64) -> u32 {
@@ -583,6 +589,17 @@ mod tests {
         assert_eq!(t.resolve(0x20_0000 + 16 * 3), 10);
         assert_eq!(t.remove(0x10_0000).map(|t| t.base), Some(500));
         assert_eq!(t.resolve(0x10_0000), UNRESOLVED);
+    }
+
+    #[test]
+    fn a_heap_holds_the_bytes_inside_it_and_none_across_its_end() {
+        let mut t = Tables::default();
+        t.insert(0x10_0000, Table { bytes: 32 * 8, stride: 32, base: 500 });
+        assert!(t.holds(0x10_0000 + 12, 4));
+        assert!(t.holds(0x10_0000 + 252, 4), "the heap's last dword");
+        assert!(!t.holds(0x10_0000 + 254, 4), "across its end");
+        assert!(!t.holds(0xf_fffe, 4), "before it");
+        assert!(!t.holds(u64::MAX - 1, 4));
     }
 
     #[test]
