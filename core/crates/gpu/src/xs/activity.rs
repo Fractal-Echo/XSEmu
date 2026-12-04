@@ -1,8 +1,9 @@
 //! `gpu.activity`: what the title asks of the GPU over time, for finding where a title that runs
 //! shows nothing. Off by default; when on, each counted call adds to a counter and a
-//! `gpu.activity` thread logs what each counter gained every [`PERIOD`] and the host queues' load.
+//! `gpu.activity` thread logs what each counter gained every [`PERIOD`] and the host queues' load, and the host
+//! descriptors the console's slots and the directory's raw views hold, by kind.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use xsemu_telemetry::thread::{Role, spawn};
@@ -48,11 +49,28 @@ pub enum Count {
     FillUs,
     /// Presses and releases a `--input-script` gave the title.
     ScriptedInput,
+    /// The microseconds submits spent bringing the mirrors of shader-visible heaps up to date (logged as
+    /// milliseconds), and the slots they mirrored: again for a resource made or released where the slot points (or a
+    /// clear that wrote its twin), retried for the host pool once a pair was given back, and from bytes the title wrote.
+    SyncUs,
+    SlotsForResource,
+    SlotsRetried,
+    SlotsWritten,
+    /// Of the sync's time: waiting for another queue's sync, finding the host resource a slot names (and how many
+    /// times), and making its host views. Then waiting for the binding state's lock, by anyone. In nanoseconds, logged as
+    /// milliseconds.
+    SyncWaitNs,
+    LookupNs,
+    Lookups,
+    ViewNs,
+    BindingWaitNs,
 }
 
-const COUNTS: usize = Count::ScriptedInput as usize + 1;
+const COUNTS: usize = Count::BindingWaitNs as usize + 1;
 /// The counters kept in microseconds and logged in milliseconds.
-const MICROS: [Count; 3] = [Count::FillTakeUs, Count::FillUntileUs, Count::FillUs];
+const MICROS: [Count; 4] = [Count::FillTakeUs, Count::FillUntileUs, Count::FillUs, Count::SyncUs];
+/// The counters kept in nanoseconds and logged in milliseconds.
+const NANOS: [Count; 4] = [Count::SyncWaitNs, Count::LookupNs, Count::ViewNs, Count::BindingWaitNs];
 const NAMES: [&str; COUNTS] = [
     "presents",
     "frame events",
@@ -76,6 +94,15 @@ const NAMES: [&str; COUNTS] = [
     "ms untiling",
     "ms filling",
     "scripted inputs",
+    "ms syncing descriptors",
+    "slots remirrored for their resource",
+    "slots retried for the pool",
+    "slots mirrored as written",
+    "ms waiting for another sync",
+    "ms finding resources",
+    "resource lookups",
+    "ms making views",
+    "ms waiting for the binding state",
 ];
 /// How often the counters are logged.
 pub const PERIOD: Duration = Duration::from_secs(10);
@@ -90,6 +117,63 @@ pub fn add(count: Count, n: u64) {
     }
 }
 
+/// Whether counting is on.
+pub fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+/// Runs `f`, adding the nanoseconds it took to `count` while counting is on.
+pub fn timed<R>(count: Count, f: impl FnOnce() -> R) -> R {
+    if !on() {
+        return f();
+    }
+    let started = std::time::Instant::now();
+    let r = f();
+    add(count, started.elapsed().as_nanos() as u64);
+    r
+}
+
+/// The kinds of host descriptors a console slot holds: a read and a write view, a read view only or a write view
+/// only, each of a buffer or of an image.
+pub const SLOT_KINDS: usize = 6;
+const SLOT_NAMES: [&str; SLOT_KINDS] =
+    ["read and write buffers", "read and write images", "read-only buffers", "read-only images", "write-only buffers", "write-only images"];
+static SLOTS: [AtomicI64; SLOT_KINDS] = [const { AtomicI64::new(0) }; SLOT_KINDS];
+static RAW: AtomicI64 = AtomicI64::new(0);
+
+/// The kind of a slot with these views, of a buffer or not.
+pub fn slot_kind(read: bool, write: bool, buffer: bool) -> u8 {
+    let views = match (read, write) {
+        (true, true) => 0,
+        (true, false) => 1,
+        _ => 2,
+    };
+    views * 2 + u8::from(!buffer)
+}
+
+/// A slot's kind changed from `old` to `new` (`None`: it held no host views).
+pub fn slot_changed(old: Option<u8>, new: Option<u8>) {
+    if let Some(k) = old {
+        SLOTS[k as usize].fetch_sub(1, Ordering::Relaxed);
+    }
+    if let Some(k) = new {
+        SLOTS[k as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Raw view pairs the directory holds went up or down by `n`, while counting is on.
+pub fn raw_views(n: i64) {
+    if on() {
+        RAW.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// The census line: the host descriptors held, by kind, since counting started.
+pub fn descriptors_line(slots: &[i64; SLOT_KINDS], raw: i64) -> String {
+    let kinds: Vec<String> = SLOT_NAMES.iter().zip(slots).map(|(name, n)| format!("{n} {name}")).collect();
+    format!("host descriptors: console slots {} ({}), raw view pairs {raw}", slots.iter().sum::<i64>(), kinds.join(", "))
+}
+
 /// Every counter's total so far.
 pub fn totals() -> [u64; COUNTS] {
     std::array::from_fn(|k| TOTALS[k].load(Ordering::Relaxed))
@@ -100,7 +184,13 @@ pub fn totals() -> [u64; COUNTS] {
 pub fn line(elapsed: Duration, before: &[u64; COUNTS], now: &[u64; COUNTS], loads: &[(String, f32)]) -> String {
     let counts: Vec<String> = (0..COUNTS)
         .map(|k| {
-            let scale = if MICROS.iter().any(|&c| c as usize == k) { 1000 } else { 1 };
+            let scale = if MICROS.iter().any(|&c| c as usize == k) {
+                1000
+            } else if NANOS.iter().any(|&c| c as usize == k) {
+                1_000_000
+            } else {
+                1
+            };
             let (gain, total) = ((now[k] - before[k]) / scale, now[k] / scale);
             if before[k] == 0 { format!("{} {gain}", NAMES[k]) } else { format!("{} {gain} ({total})", NAMES[k]) }
         })
@@ -145,6 +235,8 @@ pub fn start() {
                 digests - digests_before,
             );
             (faults_before, fault_ns_before, digests_before, take_ns_before) = (faults, fault_ns, digests, take_ns);
+            let slots = std::array::from_fn(|k| SLOTS[k].load(Ordering::Relaxed));
+            eprintln!("xsemu-core: gpu activity: {}", descriptors_line(&slots, RAW.load(Ordering::Relaxed)));
         }
     });
     if let Err(e) = spawned {
@@ -155,6 +247,16 @@ pub fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_census_line_names_each_kind() {
+        assert_eq!(slot_kind(true, true, true), 0);
+        assert_eq!(slot_kind(true, false, false), 3);
+        assert_eq!(slot_kind(false, true, false), 5);
+        let line = descriptors_line(&[1, 2, 3, 4, 5, 6], 7);
+        assert!(line.starts_with("host descriptors: console slots 21 (1 read and write buffers, 2 read and write images,"), "{line}");
+        assert!(line.ends_with("6 write-only images), raw view pairs 7"), "{line}");
+    }
 
     #[test]
     fn a_line_gives_each_gain_with_its_total_and_each_queues_load() {

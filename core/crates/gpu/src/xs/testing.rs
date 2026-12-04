@@ -3039,6 +3039,41 @@ mod bindless {
         b.give_back(held);
     }
 
+    /// A slot the pool turned away takes the descriptors given back by raw views let go of, at the next sync, though
+    /// neither its bytes nor its resource changed.
+    #[test]
+    fn a_slot_the_pool_turned_away_takes_what_raw_views_give_back() {
+        use crate::xs::heaps::NULL_PAIR;
+        let Some(d) = crate::xs::entry::tests::private_device() else { return };
+        let b = bindless(&d);
+        let (_h, start) = heap(&d, 0, 4, 1);
+        let upload = windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_UPLOAD;
+        let up = super::resources::committed(&d, upload, &super::resources::buffer(0x1_0000), 0xac3);
+        let gpu = super::resources::committed(
+            &d,
+            windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_DEFAULT,
+            &super::resources::buffer_uav(0x1_0000),
+            0,
+        );
+        // SAFETY: a resource of the title's device.
+        let host = unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(gpu.as_raw()) }.unwrap().inner.host.clone();
+        let views = b.views_over(&host, 0x1_0000).expect("raw views");
+        let srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const crate::xs::views::SrvDesc, u64) =
+            call(d.as_raw(), "CreateShaderResourceView");
+        let typed = crate::xs::views::SrvDesc { format: 42, dimension: 1, mapping: 0x1688, _pad: 0, view: [8, 0, 4, 0, 0, 0] };
+        let held = b.hold_pool(0);
+        // SAFETY: the method's shape, on slot 1 of the heap.
+        unsafe { srv(d.as_raw(), up.as_raw(), &typed, start + 32) };
+        submit(&d);
+        assert_eq!(b.host_index(b.resolve(start + 32)), NULL_PAIR, "the pool is full");
+        submit(&d);
+        assert_eq!(b.host_index(b.resolve(start + 32)), NULL_PAIR, "and nothing was given back");
+        b.free_views(views);
+        submit(&d);
+        assert_ne!(b.host_index(b.resolve(start + 32)), NULL_PAIR, "the raw views were");
+        b.give_back(held);
+    }
+
     /// A mirrored slot remembers the title address its descriptor names, so the resource made or
     /// released there sends it back to the mirror.
     #[test]
