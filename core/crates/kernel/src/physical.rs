@@ -834,7 +834,10 @@ mod on_use {
         let backed = physical().back_at(va);
         let (last, times) = RESUMED.get();
         match backed {
-            Some(Ok(true)) => CONTINUE_EXECUTION,
+            Some(Ok(true)) => {
+                RESUMED.set((0, 0));
+                CONTINUE_EXECUTION
+            }
             // A first fault here since another address, or one the page now allows: a thread remapping the
             // address or changing its protection was in the middle of it. A repeat on a page that still
             // refuses the access is the access's own.
