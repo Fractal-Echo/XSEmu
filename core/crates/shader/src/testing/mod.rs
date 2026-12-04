@@ -899,6 +899,7 @@ fn memory_cases() -> Vec<Case> {
         .chain(sub_dword_cases())
         .chain(float_atomic_cases())
         .chain(lds_cases())
+        .chain(counter_cases())
         .chain(lane_permute_cases())
         .chain(dot_cases())
         .chain(int16_cases())
@@ -2084,6 +2085,57 @@ fn lds_cases() -> Vec<Case> {
                 code: build(wave),
                 wave,
                 threads: 128,
+                groups: 2,
+                user_data: Vec::new(),
+                floats: vec![false; dump.len()],
+                dump,
+                memory: Vec::new(),
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// `ds_append` and `ds_consume` on an LDS dword at M0 plus the offset, in groups of one wave: under an EXEC with gaps,
+/// under all of EXEC, a consume, at M0 past the allocation (which changes nothing and gives 0), then the dword read
+/// back. Lanes off in EXEC keep what their destination held.
+fn counter_cases() -> Vec<Case> {
+    use Operand::*;
+    let v = Vgpr;
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let mut a = Asm::new();
+            let exec = |a: &mut Asm, lanes: u32| {
+                a.sop1("s_mov_b32", ExecLo, Literal(lanes));
+                if wave == Wave::W64 {
+                    a.sop1("s_mov_b32", ExecHi, Literal(lanes));
+                }
+            };
+            a.v("v_mov_b32", 1, &[Literal(256)]);
+            a.v("v_mov_b32", 2, &[Literal(1000)]);
+            for r in 20..24 {
+                a.v("v_mov_b32", r, &[Int(7)]);
+            }
+            a.ds("ds_write_b32", 0, 1, 2, 0, 4);
+            a.sop1("s_mov_b32", M0, Literal(256));
+            exec(&mut a, 0x0F0F_0F0F);
+            a.ds("ds_append", 20, 0, 0, 0, 4);
+            exec(&mut a, u32::MAX);
+            a.ds("ds_append", 21, 0, 0, 0, 4);
+            exec(&mut a, 0x0000_FFFF);
+            a.ds("ds_consume", 22, 0, 0, 0, 4);
+            exec(&mut a, u32::MAX);
+            a.sop1("s_mov_b32", M0, Literal(LDS_BYTES));
+            a.ds("ds_append", 23, 0, 0, 0, 4);
+            a.ds("ds_read_b32", 24, 1, 0, 0, 4);
+            let dump: Vec<Operand> = (20..25).map(v).collect();
+            Case {
+                pixel: None,
+                name: format!("counter-lds-{}", wave.lanes()),
+                code: a.finish(),
+                wave,
+                threads: wave.lanes(),
                 groups: 2,
                 user_data: Vec::new(),
                 floats: vec![false; dump.len()],

@@ -823,6 +823,24 @@ impl State {
         if matches!(n, "swizzle_b32" | "permute_b32" | "bpermute_b32") {
             return self.lane_permute(n, d, offset);
         }
+        if matches!(n, "append" | "consume") {
+            let exec = self.exec();
+            let a = (self.sread(Operand::M0)?.wrapping_add(offset) & !3) as usize;
+            let old = match lds.get_mut(a..a + 4) {
+                Some(b) if exec != 0 => {
+                    let old = u32::from_le_bytes((&*b).try_into().unwrap());
+                    let count = exec.count_ones();
+                    let new = if n == "append" { old.wrapping_add(count) } else { old.wrapping_sub(count) };
+                    b.copy_from_slice(&new.to_le_bytes());
+                    old
+                }
+                _ => 0,
+            };
+            for l in (0..self.lanes).filter(|l| exec >> l & 1 != 0) {
+                self.v[l][usize::from(d.vdst)] = old;
+            }
+            return Ok(());
+        }
         let get = |lds: &[u8], a: u32| {
             let a = (a & !3) as usize;
             lds.get(a..a + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))

@@ -197,6 +197,24 @@ fn the_reference_stores_as_the_console_does() {
 }
 
 #[test]
+fn the_reference_counts_a_waves_lanes_into_an_lds_dword_once() {
+    for case in cases().into_iter().filter(|c| c.name.starts_with("counter-lds-")) {
+        let lanes = case.wave.lanes();
+        let sparse = lanes / 2;
+        let low16 = 16 * (lanes / 32);
+        for g in 0..case.groups {
+            for t in 0..lanes {
+                let d = dump_of(&case, g, t);
+                let first = if t % 8 < 4 { 1000 } else { 7 };
+                let consumed = if t % 32 < 16 { 1000 + sparse + lanes } else { 7 };
+                let want = [first, 1000 + sparse, consumed, 0, 1000 + sparse + lanes - low16];
+                assert_eq!(d, want, "{} group {g} thread {t}", case.name);
+            }
+        }
+    }
+}
+
+#[test]
 fn the_reference_packs_two_16_bit_results_from_32_bit_sources() {
     let case = cases().into_iter().find(|c| c.name == "pack16-32").unwrap();
     for t in [0u32, 1, 5, 17, 31, 40, 63] {
