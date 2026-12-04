@@ -184,7 +184,7 @@ impl Fills {
                 }
             }
         }
-        if took {
+        if took || self.tiles.pending() {
             host.value += 1;
             // SAFETY: a valid queue and fence.
             if unsafe { host.queue.Signal(&host.fence, host.value) }.is_ok() {
@@ -300,6 +300,12 @@ impl Host {
             plans.push((r, tracked.states(), surface, footprints));
         }
         if plans.is_empty() {
+            if self.tiles.pending() {
+                self.value += 1;
+                // SAFETY: a valid queue and fence.
+                unsafe { self.queue.Signal(&self.fence, self.value)? };
+                self.tiles.signalled(self.value);
+            }
             return Ok(());
         }
         let upload = d3d::buffer(device, D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_STATE_GENERIC_READ)?;
@@ -417,11 +423,12 @@ fn plan(
         }
         if let Some(reserved) = r.reserved() {
             let span = if volume { Some(0..surface.size()) } else { span(&surface, slice, mip) };
-            if !span.is_some_and(|s| any_mapped(r.address + s.start, s.end - s.start)) {
+            let mapped = span.is_some_and(|s| any_mapped(r.address + s.start, s.end - s.start));
+            if !mapped && !(reserved.packed(i) && reserved.mapped(i)) {
                 reserved.unmap(queue, &r.host, i);
                 continue;
             }
-            if let Err(e) = reserved.map(device, queue, &r.host, i) {
+            if mapped && let Err(e) = reserved.map(device, queue, &r.host, i) {
                 failures::failed_each(e.code().0, SITE, "a reserved texture's tiles", || format!("texture at {:#x}: {e}", r.address));
                 continue;
             }

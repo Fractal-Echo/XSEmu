@@ -46,13 +46,14 @@ impl<H> Book<H> {
     /// heap `make` makes. Nothing is taken when a heap can't be made.
     pub fn take<E>(&mut self, count: usize, mut make: impl FnMut() -> Result<H, E>) -> Result<Vec<Range>, E> {
         let mut out = Vec::new();
+        let mut before: Vec<(usize, Option<u64>)> = Vec::new();
         let mut left = count;
         while left > 0 {
             let n = left.min(HEAP_TILES);
             let found = self.slots.iter_mut().enumerate().find_map(|(i, s)| {
                 let s = s.as_mut()?;
                 let first = s.units.take(n)?;
-                s.emptied = None;
+                before.push((i, s.emptied.take()));
                 Some((i, first))
             });
             let (heap, first) = match found {
@@ -76,6 +77,14 @@ impl<H> Book<H> {
                     }
                     Err(e) => {
                         self.give(&out, 0);
+                        for (i, emptied) in before.into_iter().rev() {
+                            if let Some(Some(s)) = self.slots.get_mut(i)
+                                && s.units.empty()
+                                && emptied.is_some()
+                            {
+                                s.emptied = emptied;
+                            }
+                        }
                         return Err(e);
                     }
                 },
@@ -127,7 +136,7 @@ pub use self::win::{Reserved, Tiles};
 
 #[cfg(windows)]
 mod win {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
     use windows::Win32::Graphics::Direct3D12::*;
@@ -151,6 +160,8 @@ mod win {
         tier: OnceLock<i32>,
         /// The fill queue's last fence value signalled.
         value: AtomicU64,
+        /// Whether tiles were mapped or unmapped since that signal.
+        pending: AtomicBool,
     }
 
     fn lock<H>(book: &Mutex<Book<H>>) -> MutexGuard<'_, Book<H>> {
@@ -179,6 +190,12 @@ mod win {
         /// The fill queue signalled `value`.
         pub fn signalled(&self, value: u64) {
             self.value.store(value, Ordering::Release);
+            self.pending.store(false, Ordering::Release);
+        }
+
+        /// Whether tiles were mapped or unmapped on the fill queue since its last signal, which submits must wait for.
+        pub fn pending(&self) -> bool {
+            self.pending.load(Ordering::Acquire)
         }
 
         /// The fill queue's next fence value: the first that follows every tile mapping recorded so far.
@@ -331,6 +348,7 @@ mod win {
                 k += r.count as u32;
             }
             mapped[unit] = Some(ranges);
+            self.tiles.pending.store(true, Ordering::Release);
             Ok(true)
         }
 
@@ -362,7 +380,13 @@ mod win {
                 )
             };
             lock(&self.tiles.book).give(&ranges, self.tiles.next());
+            self.tiles.pending.store(true, Ordering::Release);
             true
+        }
+
+        /// Whether subresource `sub` is in a slice's packed mips, which map as one and stay mapped.
+        pub fn packed(&self, sub: u32) -> bool {
+            self.of.get(sub as usize).is_some_and(|&u| self.units[u].packed)
         }
 
         /// How many subresources it has.
@@ -425,6 +449,19 @@ mod tests {
         assert_eq!(c[0].heap, 0, "an empty heap still here takes tiles again");
         book.give(&c, 13);
         book.sweep(13);
+        assert_eq!(book.heaps(), 0);
+    }
+
+    #[test]
+    fn a_failed_take_leaves_a_retiring_heap_retiring_after_the_same_work() {
+        let mut book: Book<u32> = Book::default();
+        let a = book.take(4, || Ok::<_, ()>(1)).unwrap();
+        book.give(&a, 50);
+        let r = book.take(HEAP_TILES + 1, || Err("refused"));
+        assert_eq!(r, Err("refused"));
+        book.sweep(49);
+        assert_eq!(book.heaps(), 1, "the fill queue isn't past the heap's last work");
+        book.sweep(50);
         assert_eq!(book.heaps(), 0);
     }
 
