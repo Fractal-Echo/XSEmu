@@ -1,6 +1,8 @@
 // Ported from TuxBox (https://github.com/brcly/TuxBox) at c1139ab, `runtime/xg-layout/src/depth.rs`,
 // licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
 // Changed for XSEmu on 2026-12-03: HRESULTs and paths for the Core; HRESULTs from the module.
+// Changed for XSEmu on 2026-12-04: the console's D16_UNORM_S8_UINT family as 16-bit depth with stencil;
+// `size_only`, the planes' sizes for the depth-stencil flags outside the measured families.
 // Part of XSEmu, GPL-3.0-or-later; see THIRD_PARTY.md.
 //! The 64 KiB Z-order surface used by Scarlett depth/stencil textures.
 use super::{Desc, E_NOTIMPL, Layout, Mip, Plane};
@@ -52,6 +54,7 @@ impl DepthStencil {
             19 | 20 | 44 | 45 => (4, true),
             39 | 40 => (4, false),
             53 | 55 => (2, false),
+            118..=120 => (2, true),
             _ => return Err(E_NOTIMPL),
         };
         Ok(Self {
@@ -63,6 +66,24 @@ impl DepthStencil {
             samples: desc.samples,
             stencil,
         })
+    }
+
+    /// A depth-stencil texture's planes for any of the console's depth-stencil flags, as the
+    /// measured families lay them: its HTILE unless `DENY_DEPTH_STENCIL_HTILE`. For a size, not
+    /// for addressing: the other flags (texture compatibility, the compression denials) were never
+    /// checked against the console's addressing.
+    ///
+    /// # Errors
+    ///
+    /// As [`DepthStencil::compute`], and `E_NOTIMPL` for a texture that isn't a depth-stencil one.
+    pub fn size_only(desc: &Desc) -> Result<Self, i32> {
+        const ALLOW_DEPTH_STENCIL: u32 = 0x2;
+        const DENY_HTILE: u32 = 0x8000_0000;
+        if desc.flags & ALLOW_DEPTH_STENCIL == 0 {
+            return Err(E_NOTIMPL);
+        }
+        let flags = if desc.flags & DENY_HTILE != 0 { 0x8130_0002 } else { 0x0100_0002 };
+        Self::compute(&Desc { flags, ..*desc })
     }
 
     fn tile_shape(self, bytes: u32) -> (u32, u32) {

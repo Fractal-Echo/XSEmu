@@ -7,7 +7,6 @@
 //! transitions left each subresource in ([`Tracked`]) and puts it back. A volume's subresources are its mips, each
 //! untiled slice by slice. Render targets, depth and UAV textures are GPU-only: their pages are never read.
 
-use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ops::Range;
 use std::sync::Mutex;
@@ -170,7 +169,7 @@ impl Fills {
         let fresh = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
         // Every page written under any watched texture, taken once for all of them: textures can
         // share pages. A fresh texture's fill reads every page, so writes until now are in it.
-        let pages: BTreeSet<u64> = xsemu_memory::watch::take_all_written().into_iter().collect();
+        let pages = super::descriptors::take_all_written();
         let under = |p: &Pending| pages.range(p.address.saturating_sub(PAGE - 1)..p.address + p.bytes);
         let mut due: Vec<(ComPtr<Resource>, Option<Vec<u64>>)> =
             fresh.iter().filter_map(|p| Resource::live(p.raw, p.serial)).map(|r| (r, None)).collect();
