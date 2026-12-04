@@ -1002,6 +1002,13 @@ fn queries<T: List>() -> [(&'static str, usize); 3] {
     ]
 }
 
+/// Commands whose work has no host form and nothing the title reads back depends on: the driver's
+/// hints and the GPU's performance counters, which only profiling reads. Recorded as nothing,
+/// answering 0 (S_OK where a result is asked for).
+unsafe extern "system" fn ignored(_: *mut Com<GraphicsList>) -> u64 {
+    0
+}
+
 pub fn graphics() -> Vec<(&'static str, usize)> {
     vec![
         ("ResourceBarrier", resource_barrier::<GraphicsList> as *const () as usize),
@@ -1016,6 +1023,10 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("SyncBottomOfPipeX", sync_x as *const () as usize),
         ("SetPredication", set_predication as *const () as usize),
         ("SetPerfectOcclusionQueriesX", set_perfect_occlusion_queries_x as *const () as usize),
+        ("DriverHintX", ignored as *const () as usize),
+        ("StartCountersX", ignored as *const () as usize),
+        ("SampleCountersX", ignored as *const () as usize),
+        ("StopCountersX", ignored as *const () as usize),
         ("Write32BitValueBottomOfPipeX", write32_bottom::<GraphicsList> as *const () as usize),
         ("Write64BitValueBottomOfPipeX", write64_bottom::<GraphicsList> as *const () as usize),
         ("Write32BitValueTopOfPipeX", write32_top as *const () as usize),
