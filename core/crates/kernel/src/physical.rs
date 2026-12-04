@@ -801,11 +801,13 @@ mod on_use {
     const CONTINUE_EXECUTION: i32 = -1;
     const CONTINUE_SEARCH: i32 = 0;
 
+    /// Resumes after finding the page already committed and allowing the access, before the fault goes on.
+    const RETRIES: u32 = 64;
+
     thread_local! {
-        /// The address this thread last resumed at finding its page already committed: another
-        /// thread may have committed it between the fault and the handler, but a second fault there
-        /// is the access's own.
-        static RESUMED: Cell<u64> = const { Cell::new(0) };
+        /// The address this thread last resumed at finding its page already committed, and how many times in a row:
+        /// another thread may have committed or remapped it between the fault and the handler.
+        static RESUMED: Cell<(u64, u32)> = const { Cell::new((0, 0)) };
     }
 
     pub fn install() {
@@ -822,7 +824,7 @@ mod on_use {
     }
 
     /// Commits the page a fault was on, if it is one of a view's not committed yet, and resumes.
-    unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
+    pub(super) unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: Windows hands the handler a valid record for the exception being dispatched.
         let record = unsafe { &*(*info).ExceptionRecord };
         if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 || HOLDING.get() {
@@ -830,16 +832,47 @@ mod on_use {
         }
         let va = record.ExceptionInformation[1] as u64;
         let backed = physical().back_at(va);
+        let (last, times) = RESUMED.get();
         match backed {
             Some(Ok(true)) => CONTINUE_EXECUTION,
-            Some(Ok(false)) if RESUMED.get() != va => {
-                RESUMED.set(va);
+            // A first fault here since another address, or one the page now allows: a thread remapping the
+            // address or changing its protection was in the middle of it. A repeat on a page that still
+            // refuses the access is the access's own.
+            Some(Ok(false)) if last != va || (times < RETRIES && allows(va, record.ExceptionInformation[0])) => {
+                RESUMED.set((va, if last == va { times + 1 } else { 1 }));
                 CONTINUE_EXECUTION
             }
             _ => {
-                RESUMED.set(0);
+                RESUMED.set((0, 0));
                 CONTINUE_SEARCH
             }
+        }
+    }
+
+    /// Whether the page holding `va` is committed with a protection allowing `access`, an access violation's
+    /// first parameter: 0 a read, 1 a write, 8 an execute.
+    pub(super) fn allows(va: u64, access: usize) -> bool {
+        use windows::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+            PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+        };
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a plain query into a local.
+        if unsafe { VirtualQuery(Some(va as *const core::ffi::c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            return false;
+        }
+        if info.State != MEM_COMMIT || info.Protect.0 & PAGE_GUARD.0 != 0 {
+            return false;
+        }
+        let protect = info.Protect.0 & 0xff;
+        let write = PAGE_READWRITE.0 | PAGE_WRITECOPY.0 | PAGE_EXECUTE_READWRITE.0 | PAGE_EXECUTE_WRITECOPY.0;
+        let execute = PAGE_EXECUTE.0 | PAGE_EXECUTE_READ.0 | PAGE_EXECUTE_READWRITE.0 | PAGE_EXECUTE_WRITECOPY.0;
+        let read = write | PAGE_READONLY.0 | PAGE_EXECUTE_READ.0;
+        match access {
+            0 => protect & read != 0,
+            1 => protect & write != 0,
+            8 => protect & execute != 0,
+            _ => false,
         }
     }
 }
@@ -1014,6 +1047,45 @@ pub(crate) mod tests {
         assert_eq!(unsafe { ((at + 0x10) as *const u64).read_volatile() }, 0x1234);
 
         assert!(release(at, 4 * PAGE));
+        assert_eq!(free(&pages), CLUSTER as usize);
+    }
+
+    /// A fault on a page already committed resumes for as long as the page allows the access, however often in a
+    /// row at one address (another thread remapped it or changed its protection between the fault and the handler,
+    /// or this thread resumed there long before), and goes on once the page refuses it.
+    #[test]
+    fn a_fault_on_a_committed_page_resumes_while_the_page_allows_the_access() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+        use windows::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD};
+        use windows::Win32::System::Memory::{
+            MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READONLY, VirtualAlloc2, VirtualProtect,
+        };
+
+        let pages = allocate(CLUSTER, false, CLUSTER * PAGE).expect("a section");
+        // SAFETY: a placeholder of one page, ours.
+        let at = unsafe { VirtualAlloc2(None, None, PAGE as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None) } as u64;
+        assert_ne!(at, 0);
+        map(at, Some(pages[0]), 1, PAGE_READWRITE.0, 0).expect("mapped");
+        back(at, PAGE);
+        let ask = |access: usize| {
+            let mut record = EXCEPTION_RECORD { ExceptionCode: EXCEPTION_ACCESS_VIOLATION, NumberParameters: 2, ..Default::default() };
+            record.ExceptionInformation[0] = access;
+            record.ExceptionInformation[1] = (at + 0x20) as usize;
+            let mut context = CONTEXT::default();
+            let mut pointers = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut context };
+            // SAFETY: a well-formed record and context that outlive the call.
+            unsafe { on_use::on_fault(&mut pointers) }
+        };
+        assert_eq!(ask(1), -1, "a first write fault on the committed page resumes");
+        assert_eq!(ask(1), -1, "and a repeat, since the page allows writes");
+        let mut old = PAGE_PROTECTION_FLAGS::default();
+        // SAFETY: our own mapped page.
+        unsafe { VirtualProtect(at as *const c_void, PAGE as usize, PAGE_READONLY, &mut old) }.expect("protected");
+        assert_eq!(ask(1), 0, "a repeat the page refuses goes on");
+        assert!(on_use::allows(at, 0) && !on_use::allows(at, 1) && !on_use::allows(at, 8));
+
+        assert!(release(at, PAGE));
         assert_eq!(free(&pages), CLUSTER as usize);
     }
 
