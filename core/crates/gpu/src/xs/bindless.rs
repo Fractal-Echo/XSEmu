@@ -268,6 +268,16 @@ impl Directory {
         dirty
     }
 
+    /// The views of the one run of pages holding all of `[address, address + bytes)` (`bytes` at least 1), and what
+    /// to add to an address in it, in wrapping 32-bit arithmetic, for its byte in them: `(srv, uav, delta)`. `None`
+    /// when a page of the range is unmapped or the range spans more than one run.
+    pub fn run_covering(&self, address: u64, bytes: u64) -> Option<(u32, u32, u32)> {
+        let e = self.lookup(address);
+        let pages = (address + bytes.max(1) - 1) >> PAGE_SHIFT;
+        (e.srv != NONE && pages - (address >> PAGE_SHIFT) <= u64::from(e.run))
+            .then(|| (e.srv, e.uav, e.offset.wrapping_sub(address as u32 & !((1 << PAGE_SHIFT) - 1))))
+    }
+
     /// The entry at `slot` of the flat array of blocks.
     pub fn entry(&self, slot: usize) -> Entry {
         self.blocks[slot / BLOCK_PAGES][slot % BLOCK_PAGES]
@@ -717,6 +727,22 @@ mod tests {
         let top = 1u64 << TOP_SHIFT;
         assert!(d.map(top - P, 2 * P, 3, NONE, 0));
         assert_eq!((d.lookup(top - P).run, d.lookup(top).run), (0, 0), "a run never leaves its block");
+    }
+
+    #[test]
+    fn a_range_in_one_run_is_found_with_the_delta_to_its_bytes() {
+        const P: u64 = 1 << PAGE_SHIFT;
+        let mut d = Directory::new(2);
+        let base = 0x3_0000_0000;
+        assert!(d.map(base, 3 * P, 5, 6, 0x2_0000));
+        let (srv, uav, delta) = d.run_covering(base + 0x10, 2 * P).unwrap();
+        assert_eq!((srv, uav), (5, 6));
+        assert_eq!(((base + P + 8) as u32).wrapping_add(delta), 0x3_0008, "its byte in the views");
+        assert_eq!(d.run_covering(base + 2 * P, P - 1), Some((5, 6, 0x2_0000u32.wrapping_sub(base as u32))), "the last page alone");
+        assert_eq!(d.run_covering(base + P, 3 * P), None, "past the run");
+        assert!(d.map(base + 3 * P, P, 7, NONE, 0));
+        assert_eq!(d.run_covering(base + 2 * P, 2 * P), None, "across two runs");
+        assert_eq!(d.run_covering(base - P, 1), None, "unmapped");
     }
 
     #[test]
