@@ -561,10 +561,17 @@ fn translated(device: &Device, s: &StageRecipe) -> Result<Program, Refusal> {
 /// compile pool when `on_pool`.
 fn build(device: &ComPtr<Device>, recipe: &Recipe, on_pool: bool) -> Result<Built, Refusal> {
     match recipe {
-        Recipe::Compute { program, threads } => {
-            let mut program = translated(&device.inner, program)?;
+        Recipe::Compute { program: program_recipe, threads } => {
+            let mut program = translated(&device.inner, program_recipe)?;
             let root = host_root(&device.inner).map_err(|hr| (hr, "the host refused the binding contract's root signature".to_string()))?;
             let dxil = std::mem::take(&mut program.dxil);
+            let refused = format!(
+                "the host refused the translated program ({} KiB of DXIL from {} dwords of console code, {} VGPRs, {} bytes of LDS)",
+                dxil.len().div_ceil(1024),
+                program.code.len(),
+                program_recipe.native.vgprs,
+                program_recipe.native.lds_bytes
+            );
             let site = "ID3D12Device::CreateComputePipelineState (its compile)";
             let host = compiled(device, on_pool, site, "the compute program".into(), move |d| {
                 let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -575,8 +582,7 @@ fn build(device: &ComPtr<Device>, recipe: &Recipe, on_pool: bool) -> Result<Buil
                     ..Default::default()
                 };
                 // SAFETY: a valid description whose pointers (the root signature, the DXIL) outlive the call.
-                unsafe { d.CreateComputePipelineState(&desc) }
-                    .map_err(|e| (e.code().0, "the host refused the translated program".to_string()))
+                unsafe { d.CreateComputePipelineState(&desc) }.map_err(|e| (e.code().0, refused))
             })?;
             Ok(Built { programs: Programs::Compute { program: bound(&device.inner, program)?, threads: *threads }, host })
         }

@@ -1123,6 +1123,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             }
             Fields::Flat(f) if inst.op.format() == Format::Global => self.per_lane(|cx| memory::global(cx, inst.op, f)),
             Fields::Mimg(m) => self.per_lane(|cx| images::lower(cx, inst.op, m)),
+            Fields::Ds(d) if matches!(inst.op, Op::DsAppend | Op::DsConsume) => lds::counter(self, inst.op, d),
             Fields::Ds(d) => self.per_lane(|cx| lds::lower(cx, inst.op, d)),
             Fields::Exp(e) if self.mesh_exit.is_some() => self.per_lane(|cx| {
                 cx.mesh_export(e.target, e.enable, e.src);

@@ -148,13 +148,27 @@ pub struct CommandSignature {
     device: ComPtr<Device>,
 }
 
-/// What one indirect command does, for the shapes the Core runs: a single draw, indexed draw or
-/// dispatch, whose arguments the host reads as the console does.
+/// What one indirect command does, for the shapes the Core runs: a single draw, indexed draw,
+/// dispatch or mesh dispatch, whose arguments the host reads as the console does (a mesh dispatch's
+/// after they are flattened into one row, as `DispatchMesh` issues them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Indirect {
     Draw,
     DrawIndexed,
     Dispatch,
+    DispatchMesh,
+}
+
+impl Indirect {
+    /// The bytes of one command's arguments: `D3D12_DRAW_ARGUMENTS`, `D3D12_DRAW_INDEXED_ARGUMENTS` or
+    /// `D3D12_DISPATCH_ARGUMENTS` (a mesh dispatch's too).
+    pub fn bytes(self) -> u64 {
+        match self {
+            Indirect::Draw => 16,
+            Indirect::DrawIndexed => 20,
+            Indirect::Dispatch | Indirect::DispatchMesh => 12,
+        }
+    }
 }
 
 /// The argument types of `D3D12_INDIRECT_ARGUMENT_TYPE`, by number.
@@ -209,9 +223,20 @@ impl CommandSignature {
             [[0, ..]] => Ok(Indirect::Draw),
             [[1, ..]] => Ok(Indirect::DrawIndexed),
             [[2, ..]] => Ok(Indirect::Dispatch),
+            [[10, ..]] => Ok(Indirect::DispatchMesh),
             args => {
-                let names: Vec<&str> = args.iter().map(|a| ARGUMENT_NAMES.get(a[0] as usize).copied().unwrap_or("unknown")).collect();
-                Err(format!("a command signature of {}: only a single draw, indexed draw or dispatch runs", names.join(", ")))
+                let names: Vec<String> = args
+                    .iter()
+                    .map(|a| {
+                        ARGUMENT_NAMES
+                            .get(a[0] as usize)
+                            .map_or_else(|| format!("argument type {} ({:x?})", a[0], &a[1..]), |n| n.to_string())
+                    })
+                    .collect();
+                Err(format!(
+                    "a command signature of {}: only a single draw, indexed draw, dispatch or mesh dispatch runs",
+                    names.join(", ")
+                ))
             }
         }
     }
@@ -225,6 +250,7 @@ impl CommandSignature {
                     Ok(Indirect::Draw) => D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
                     Ok(Indirect::DrawIndexed) => D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
                     Ok(Indirect::Dispatch) => D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+                    Ok(Indirect::DispatchMesh) => D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
                     Err(_) => return Err(E_NOTIMPL),
                 };
                 let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: kind, ..Default::default() };
