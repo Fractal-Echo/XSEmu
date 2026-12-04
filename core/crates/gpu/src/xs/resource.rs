@@ -6,7 +6,7 @@
 //!   its lifetime, its address the mapping, charged to `title.graphics`. A buffer placed on the
 //!   title's own memory reaches those pages through the host's view of them as a heap ([`Chunk`]):
 //!   a window of the pagefile section xmem maps that memory from (`xsemu_memory::sections`), the
-//!   bytes the buffer needs rounded out to [`WINDOW`]s, through a view of it the Core maps for
+//!   bytes the buffer needs rounded out to the window grid ([`set_window`]), through a view of it the Core maps for
 //!   itself, so a buffer may span any number of the title's pieces of it, or else the one
 //!   `VirtualAlloc` allocation holding it; both are opened by address
 //!   (`OpenExistingHeapFromAddress`). A host without that call (Wine's vkd3d) cannot place one.
@@ -245,9 +245,20 @@ enum Source {
     Allocation(u64),
 }
 
-/// The grid a section's windows are opened on: a window runs from the grid line at or before the
-/// first byte a resource needs to the one at or after its last, or the section's end.
-pub const WINDOW: u64 = 16 << 20;
+/// The grid a section's windows are opened on (`gpu.section_window`): a window runs from the grid
+/// line at or before the first byte a resource needs to the one at or after its last, or the
+/// section's end.
+static WINDOW: AtomicU64 = AtomicU64::new(crate::SECTION_WINDOW_BYTES[crate::SECTION_WINDOW_DEFAULT]);
+
+/// Sets the window grid, a multiple of 64 KiB, for windows opened from now on.
+pub fn set_window(bytes: u64) {
+    WINDOW.store(bytes.next_multiple_of(PAGE64K).max(PAGE64K), Ordering::Relaxed);
+}
+
+/// The window grid.
+pub fn window_grid() -> u64 {
+    WINDOW.load(Ordering::Relaxed)
+}
 
 /// Open chunks, shared by the resources placed in them, in order: sections' windows by id and
 /// start, then allocations by base; and the section pages they keep in the directory.
@@ -322,7 +333,7 @@ impl Chunks {
     }
 
     /// An open window of `section` holding its bytes `[offset, offset + len)`, else a new one on the
-    /// [`WINDOW`] grid, and the heap offset of `offset`.
+    /// window grid, and the heap offset of `offset`.
     fn window(
         &self,
         device: &ID3D12Device,
@@ -343,8 +354,9 @@ impl Chunks {
         let chunk = match covering {
             Some(c) => c,
             None => {
-                let start = offset / WINDOW * WINDOW;
-                let end = (offset + len.max(1)).next_multiple_of(WINDOW).min(section.size);
+                let grid = window_grid();
+                let start = offset / grid * grid;
+                let end = (offset + len.max(1)).next_multiple_of(grid).min(section.size);
                 let source = Source::Section(section.id, start);
                 let c = Arc::new(self.open_new(device, bindless, source, section.handle, end - start)?);
                 open.retain(|_, w| w.strong_count() > 0);
