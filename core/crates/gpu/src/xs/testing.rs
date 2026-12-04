@@ -3084,9 +3084,13 @@ mod bindless {
         const SITE: &str = "a loose descriptor table's pages in the GPU address directory";
         let Some(d) = title_device() else { return };
         let b = bindless(&d);
-        let mut region = xsemu_memory::Region::reserve(None, 0x20000, xsemu_telemetry::Owner::TitleGraphics).unwrap();
-        region.commit(0, 0x20000, xsemu_memory::Protect::ReadWrite).unwrap();
-        let (table, samplers) = (region.base() + 0x100, region.base() + 0x1_0100);
+        let memory = || {
+            let mut region = xsemu_memory::Region::reserve(None, 0x10000, xsemu_telemetry::Owner::TitleGraphics).unwrap();
+            region.commit(0, 0x10000, xsemu_memory::Protect::ReadWrite).unwrap();
+            region
+        };
+        let (tables, sampler_tables) = (memory(), memory());
+        let (table, samplers) = (tables.base() + 0x100, sampler_tables.base() + 0x100);
         assert_eq!(b.lookup(table), Entry::UNMAPPED, "nothing holds the table's page yet");
         let a = allocator(&d, 0);
         // SAFETY: the title's allocator is ours.
