@@ -2877,6 +2877,32 @@ mod bindless {
 
     /// A title writes descriptors with its own stores; the mirror follows at its next submit, slot
     /// by slot, and leaves the slots it didn't change alone.
+    /// A heap is synced only once it is made: a submit on another thread while it is being made doesn't mirror its
+    /// slots from the pages that opening it for the GPU marked written, before the title wrote any.
+    #[test]
+    fn a_heap_made_while_another_thread_submits_has_no_slot_mirrored_before_the_title_writes_one() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Some(d) = title_device() else { return };
+        let b = bindless(&d);
+        let done = AtomicBool::new(false);
+        let entries: Vec<u32> = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    submit(&d);
+                }
+            });
+            let entries = (0..16)
+                .map(|_| {
+                    let (_h, start) = heap(&d, 1, 4096, 1);
+                    b.remap_entry(b.resolve_sampler(start + 4000 * 16))
+                })
+                .collect();
+            done.store(true, Ordering::Relaxed);
+            entries
+        });
+        assert_eq!(entries, [NONE; 16], "no slot mirrored");
+    }
+
     #[test]
     fn descriptors_the_title_writes_itself_are_mirrored_at_its_next_submit() {
         let Some(d) = title_device() else { return };
