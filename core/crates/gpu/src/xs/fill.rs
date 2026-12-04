@@ -150,6 +150,9 @@ enum Want {
     Written(Vec<u64>),
     /// Those these pages hold that have no tiles: a texture newer ones were over till now.
     Bare(Vec<u64>),
+    /// Those these pages hold that have no tiles, whatever was placed over them since: a texture a view or a copy
+    /// recorded before the submit uses.
+    Used(Vec<u64>),
 }
 
 /// The device's textures waiting for their fill, and the queue that fills them.
@@ -158,8 +161,9 @@ pub struct Fills {
     pending: Mutex<Vec<Pending>>,
     /// Filled textures, whose pages are watched, and those waiting for their first fill, in the order of their last use.
     watched: Mutex<Cover<Pending>>,
-    /// Textures with the bytes of theirs no newer texture is over any more, filled where they have no tiles.
-    bare: Mutex<Vec<(Pending, Range<u64>)>>,
+    /// Textures with the bytes of theirs no newer texture is over any more, filled where they have no tiles, and
+    /// whether a view or a copy uses them.
+    bare: Mutex<Vec<(Pending, Range<u64>, bool)>>,
     host: Mutex<Option<Host>>,
     /// The tile heaps of placed textures made reserved ([`tiles`](super::tiles)), mapped on the fill queue.
     pub tiles: Arc<Tiles>,
@@ -214,7 +218,7 @@ impl Fills {
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.serial != serial);
         let under = self.watched.lock().unwrap_or_else(|e| e.into_inner()).remove(address, bytes, serial);
         if !under.is_empty() {
-            self.bare.lock().unwrap_or_else(|e| e.into_inner()).extend(under);
+            self.bare.lock().unwrap_or_else(|e| e.into_inner()).extend(under.into_iter().map(|(p, bytes)| (p, bytes, false)));
         }
     }
 
@@ -227,7 +231,7 @@ impl Fills {
         if r.reserved().is_none() {
             return;
         }
-        self.bare.lock().unwrap_or_else(|e| e.into_inner()).push((p, r.address..r.address + t.bytes));
+        self.bare.lock().unwrap_or_else(|e| e.into_inner()).push((p, r.address..r.address + t.bytes, true));
     }
 
     /// Fills every texture placed since the last submit and every one whose pages were written
@@ -264,14 +268,14 @@ impl Fills {
             }
         }
         let bare = std::mem::take(&mut *self.bare.lock().unwrap_or_else(|e| e.into_inner()));
-        for (p, bytes) in bare {
+        for (p, bytes, used) in bare {
             let Some(r) = Resource::live(p.raw, p.serial) else { continue };
             let Some(reserved) = r.inner.reserved() else { continue };
             if (0..reserved.subresources()).all(|i| reserved.packed(i) || reserved.mapped(i)) {
                 continue;
             }
             let pages = (bytes.start & !(PAGE - 1)..bytes.end).step_by(PAGE as usize).collect();
-            due.push((r, Want::Bare(pages)));
+            due.push((r, if used { Want::Used(pages) } else { Want::Bare(pages) }));
         }
         let mut counted = Counted { started, taking: started.elapsed(), textures: 0, pages: pages.len() as u64 };
         if host.is_none() && !due.is_empty() {
@@ -434,7 +438,7 @@ impl Host {
 /// A texture's console layout and the footprints in the upload buffer, from `base`, of the
 /// subresources to fill: each one's index, footprint and rows; then where the next texture's
 /// start; and whether every byte under it is readable. The subresources it `want`s; of a reserved texture, only
-/// those with a page mapped, and not those whose bytes are all `covered` by newer textures, which give their tiles
+/// those with a page mapped, and, unless it is `Used`, not those whose bytes are all `covered` by newer textures, which give their tiles
 /// back. None, the reason logged, when the Core can't fill it.
 #[allow(clippy::type_complexity)]
 fn plan(
@@ -445,10 +449,11 @@ fn plan(
     covered: &dyn Fn(Range<u64>) -> bool,
     base: u64,
 ) -> Option<(Surface, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, Rows)>, u64)> {
-    let (pages, bare) = match want {
-        Want::All => (None, false),
-        Want::Written(p) => (Some(&p[..]), false),
-        Want::Bare(p) => (Some(&p[..]), true),
+    let (pages, bare, used) = match want {
+        Want::All => (None, false, false),
+        Want::Written(p) => (Some(&p[..]), false, false),
+        Want::Bare(p) => (Some(&p[..]), true, false),
+        Want::Used(p) => (Some(&p[..]), true, true),
     };
     let surface = match states::texture_surface(console_desc(&r.desc)) {
         Ok(s) if untile::supported(&s) => s,
@@ -488,7 +493,7 @@ fn plan(
                 continue;
             }
             let span = if volume { Some(0..surface.size()) } else { span(&surface, slice, mip) };
-            let over = !reserved.packed(i) && span.as_ref().is_some_and(|s| covered(r.address + s.start..r.address + s.end));
+            let over = !used && !reserved.packed(i) && span.as_ref().is_some_and(|s| covered(r.address + s.start..r.address + s.end));
             let mapped = !over && span.is_some_and(|s| any_mapped(r.address + s.start, s.end - s.start));
             if !mapped && !(reserved.packed(i) && reserved.mapped(i)) {
                 reserved.unmap(queue, &r.host, i);
