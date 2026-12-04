@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::binding::ConstantTable;
 use crate::container::NativeProgram;
 use crate::dxil::md5::md5;
 use crate::hash::FxMap;
@@ -26,7 +27,7 @@ use crate::translate::{Attribute, PlaceSampler, Refusal, Refusals, Translated, t
 /// The translator's build, which every key holds.
 pub const BUILD: &str = env!("XSEMU_SHADER_BUILD");
 
-const MAGIC: &[u8; 4] = b"XSL1";
+const MAGIC: &[u8; 4] = b"XSL2";
 const REFUSED_MAGIC: &[u8; 4] = b"XSR1";
 
 /// The longest refusal reason read back.
@@ -319,6 +320,12 @@ fn encode(kept: &Kept) -> Vec<u8> {
     for &s in &t.heap_slots {
         u32s(&mut out, s);
     }
+    u32s(&mut out, t.constant_tables.len() as u32);
+    for c in &t.constant_tables {
+        u32s(&mut out, c.slot);
+        out.extend_from_slice(&[c.dword, u8::from(c.high.is_some())]);
+        u32s(&mut out, c.high.unwrap_or(0));
+    }
     u32s(&mut out, t.samplers.len() as u32);
     for (w, &at) in t.samplers.iter().zip(placed) {
         for &x in w {
@@ -386,6 +393,15 @@ fn decode(b: &[u8]) -> Option<Kept> {
     let flags = r.take(3)?;
     let slots = r.count(4)?;
     let heap_slots = (0..slots).map(|_| r.u32()).collect::<Option<Vec<_>>>()?;
+    let tables = r.count(10)?;
+    let constant_tables = (0..tables)
+        .map(|_| {
+            let slot = r.u32()?;
+            let [dword, wide] = r.take(2)? else { return None };
+            let high = r.u32()?;
+            Some(ConstantTable { slot, dword: *dword, high: (*wide != 0).then_some(high) })
+        })
+        .collect::<Option<Vec<_>>>()?;
     let count = r.count(20)?;
     let mut samplers = Vec::with_capacity(count);
     let mut placed = Vec::with_capacity(count);
@@ -401,6 +417,7 @@ fn decode(b: &[u8]) -> Option<Kept> {
         container,
         user_sgprs: flags[0],
         heap_slots,
+        constant_tables,
         code_address: flags[1] != 0,
         uav_loads: flags[2] != 0,
         samplers,
@@ -421,6 +438,7 @@ mod tests {
             container: b"DXBC and the rest".to_vec(),
             user_sgprs: 3,
             heap_slots: vec![0, 2],
+            constant_tables: vec![ConstantTable { slot: 1, dword: 2, high: Some(7) }, ConstantTable { slot: 3, dword: 0, high: None }],
             code_address: true,
             uav_loads: false,
             samplers: vec![[1, 2, 3, 4], [5, 6, 7, 8]],
@@ -436,6 +454,7 @@ mod tests {
         assert_eq!(back.container, t.container);
         assert_eq!((back.user_sgprs, back.code_address, back.uav_loads, back.samples), (3, true, false, 9));
         assert_eq!((back.heap_slots, back.samplers, placed), (t.heap_slots, t.samplers, vec![10, 11]));
+        assert_eq!(back.constant_tables, t.constant_tables);
         for n in 0..bytes.len() {
             assert!(decode(&bytes[..n]).is_none(), "cut at {n}");
         }

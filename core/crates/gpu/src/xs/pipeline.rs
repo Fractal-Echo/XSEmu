@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
-use xsemu_shader::binding::{BINDINGS, SPACE, USER_DATA};
+use xsemu_shader::binding::{BINDINGS, ConstantTable, SPACE, USER_DATA};
 use xsemu_shader::container::native::RootParam;
 use xsemu_shader::container::{HwStage, NativeProgram, Shader, StageIo};
 use xsemu_shader::translate;
@@ -166,6 +166,8 @@ pub struct Bound {
     pub code: super::code::Code,
     /// The root slots the program reads images through.
     pub heap_slots: Vec<u32>,
+    /// The root constants it reads a table's address from (`Translated::constant_tables`).
+    pub constant_tables: Vec<ConstantTable>,
 }
 
 /// What a pipeline runs.
@@ -196,7 +198,15 @@ impl PipelineState {
         let stages = stages
             .into_iter()
             .map(|(s, layout)| {
-                (s, Bound { layout, code: d.code.place(&d.gpu.device, &d.bindless, &[0xBF81_0000]).unwrap(), heap_slots: Vec::new() })
+                (
+                    s,
+                    Bound {
+                        layout,
+                        code: d.code.place(&d.gpu.device, &d.bindless, &[0xBF81_0000]).unwrap(),
+                        heap_slots: Vec::new(),
+                        constant_tables: Vec::new(),
+                    },
+                )
             })
             .collect::<Vec<_>>();
         PipelineState::ready(device, Built { programs: Programs::Graphics(stages.into()), host: Pending::ready(Ok(host)) })
@@ -433,7 +443,7 @@ fn bound(device: &Device, program: Program) -> Result<Bound, Refusal> {
         .code
         .place(&device.gpu.device, &device.bindless, &program.code)
         .map_err(|e| (e.code().0, "no memory the GPU reads for the program's code".to_string()))?;
-    Ok(Bound { layout: program.layout, code, heap_slots: program.heap_slots })
+    Ok(Bound { layout: program.layout, code, heap_slots: program.heap_slots, constant_tables: program.constant_tables })
 }
 
 /// Logs a creation's outcome at `site` and returns its result.
