@@ -110,6 +110,8 @@ pub fn title_exports() -> xsemu_kernel::Exports {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    xsemu_shell::crash::no_crash_ui();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match cli::parse(&args) {
         Ok(Command::Version) => {
