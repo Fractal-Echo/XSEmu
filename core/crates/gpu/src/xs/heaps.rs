@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
-use xsemu_shader::binding::{Bindings, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE, TABLES, UavFormats};
+use xsemu_shader::binding::{Bindings, KnownRun, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE, TABLES, UavFormats};
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::ranges::{Span, span};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
@@ -147,6 +147,15 @@ impl State {
         self.ranges.free(start, len);
         self.freed = true;
     }
+}
+
+/// A known run a recorded draw's or dispatch's `b1` holds ([`KnownRun`]): where its entry sits in upload memory, the
+/// range it covers and what the entry holds now.
+pub struct KnownCheck {
+    pub at: usize,
+    pub base: u64,
+    pub bytes: u64,
+    pub run: KnownRun,
 }
 
 /// The device's bindless heap and directory.
@@ -1053,6 +1062,34 @@ impl Bindless {
     /// The directory entry a shader would read for `address`.
     pub fn lookup(&self, address: u64) -> Entry {
         self.lock().directory.lookup(address)
+    }
+
+    /// At a list's submit, after the sync: rewrites each of its known runs whose range the directory now holds
+    /// otherwise, with the run covering it now or, where none does, the null pair, named under `gpu.log_failures`.
+    pub fn recheck(&self, checks: &mut [KnownCheck]) {
+        if checks.is_empty() {
+            return;
+        }
+        let null = KnownRun { srv: NULL_PAIR, uav: NULL_PAIR + self.uav_offset, delta: 0, reserved: 0 };
+        let s = self.lock();
+        for c in checks {
+            let now = s.directory.run_covering(c.base, c.bytes).map_or(null, |(srv, uav, delta)| KnownRun { srv, uav, delta, reserved: 0 });
+            if now == c.run {
+                continue;
+            }
+            if now == null {
+                super::failures::failed(
+                    super::com::E_NOTIMPL,
+                    "ExecuteCommandLists (a known run of a recorded draw or dispatch is no longer one run: its V# reads null)",
+                    || format!("{:#x}+{:#x}", c.base, c.bytes),
+                );
+            }
+            // SAFETY: the entry's 16 bytes in the list's `b1`, in upload memory that lives until its allocator's reset,
+            // which the title may not do while the list can still run.
+            unsafe { (c.at as *mut [u32; 4]).write_unaligned([now.srv, now.uav, now.delta, now.reserved]) };
+            c.run = now;
+            super::activity::add(super::activity::Count::KnownRunsRewritten, 1);
+        }
     }
 
     /// [`Directory::run_covering`] on the directory as it is now.

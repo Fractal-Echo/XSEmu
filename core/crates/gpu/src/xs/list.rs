@@ -29,6 +29,7 @@ use super::device::Device;
 use super::draw::DrawState;
 use super::fill::Transition;
 use super::graphics::Stage;
+use super::heaps::KnownCheck;
 use super::labels::Wait;
 use super::pipeline::{
     BINDINGS_PARAM, GRAPHICS_BINDINGS_PARAM, PipelineState, Programs, USER_DATA_PARAM, graphics_root, host_root, user_data_param,
@@ -70,6 +71,8 @@ struct Recording {
     gather: Option<GatherRoom>,
     /// The host state each buffer the list's transitions named is left in, by its pointer and serial.
     buffer_states: HashMap<(u64, u64), D3D12_RESOURCE_STATES>,
+    /// The known runs the list's draws and dispatches hold, checked at each submit.
+    known: Vec<KnownCheck>,
 }
 
 /// A gather buffer, the bytes of it the segment used, and the state its last use left it in.
@@ -298,6 +301,7 @@ impl Recorder {
         for t in &r.transitions {
             t.apply();
         }
+        self.device.inner.bindless.recheck(&mut r.known);
         if r.current.is_none() {
             return Ok(Batch::Closed(r.closed.clone()));
         }
@@ -438,7 +442,7 @@ impl Recorder {
         static_tables: &[bool],
         layout: &[RootParam],
         places: &[BufferPlace],
-        runs: &RefCell<Vec<KnownRun>>,
+        runs: &RefCell<Vec<(KnownRun, u64, u64)>>,
     ) -> Known {
         if places.is_empty() {
             return Known::default();
@@ -452,7 +456,7 @@ impl Recorder {
                 return None;
             }
             let (srv, uav, delta) = bindless.run_covering(base, bytes)?;
-            runs.push(KnownRun { srv, uav, delta, reserved: 0 });
+            runs.push((KnownRun { srv, uav, delta, reserved: 0 }, base, bytes));
             Some(runs.len() as u8 - 1)
         };
         binder::known(layout, args, static_tables, places, |at| bindless.heap_word(at), run)
@@ -494,16 +498,19 @@ impl Recorder {
         if let Some(k) = binder::unresolved_image_slot(&bindings, &program.heap_slots) {
             return Err((E_INVALIDARG, format!("the program reads images through root slot {k}, which names no shader-visible heap")));
         }
-        bindings.known_runs[..runs.borrow().len()].copy_from_slice(&runs.borrow());
+        let runs = runs.into_inner();
+        for (entry, (run, ..)) in bindings.known_runs.iter_mut().zip(&runs) {
+            *entry = *run;
+        }
         let root = host_root(&self.device.inner).map_err(|hr| (hr, "the host has no binding contract root signature".to_string()))?;
         let _scope = owner_scope(Owner::GpuObjects);
-        let r = self.lock();
-        let (Some(segment), Some(allocator)) = (r.current.as_ref(), r.allocator.as_ref()) else { return Ok(()) };
+        let mut r = self.lock();
+        let Recording { current: Some(segment), allocator: Some(allocator), known, .. } = &mut *r else { return Ok(()) };
         let b0 = user_data(&user, program.code.address());
-        let [b0, b1] = allocator
-            .inner
-            .constants([&b0, &bindings.dwords()])
-            .map_err(|e| (e.code().0, "no upload memory for the root constants".to_string()))?;
+        let no_room = |e: windows::core::Error| (e.code().0, "no upload memory for the root constants".to_string());
+        let [b0] = allocator.inner.constants([&b0]).map_err(no_room)?;
+        let (b1, cpu) = allocator.inner.bindings(&bindings.dwords()).map_err(no_room)?;
+        known.extend(checks(cpu, runs));
         let bindless = &self.device.inner.bindless;
         let l = segment.list();
         // SAFETY: a recording host list; every object it is given lives until the GPU is done with it (the device's,
@@ -582,21 +589,25 @@ impl Recorder {
         let Some(mut bindings) = shared else { return Err((E_INVALIDARG, "the pipeline has no stages".into())) };
         bindings.start_instance = start_instance;
         bindings.first_vertex = first_vertex;
-        bindings.known_runs[..runs.borrow().len()].copy_from_slice(&runs.borrow());
+        let runs = runs.into_inner();
+        for (entry, (run, ..)) in bindings.known_runs.iter_mut().zip(&runs) {
+            *entry = *run;
+        }
         let root =
             graphics_root(&self.device.inner).map_err(|hr| (hr, "the host has no binding contract graphics root signature".to_string()))?;
         let mut r = self.lock();
-        let Recording { current: Some(segment), allocator: Some(allocator), draw: state, .. } = &mut *r else { return Ok(()) };
+        let Recording { current: Some(segment), allocator: Some(allocator), draw: state, known, .. } = &mut *r else { return Ok(()) };
         bindings.vertex_buffers = state.vertex_buffers;
         let mut at = Vec::with_capacity(b0s.len());
         for (stage, b0) in &b0s {
             let [a] = allocator.inner.constants([b0]).map_err(|e| (e.code().0, "no upload memory for the root constants".to_string()))?;
             at.push((*stage, a));
         }
-        let [b1] = allocator
+        let (b1, cpu) = allocator
             .inner
-            .constants([&bindings.dwords()])
+            .bindings(&bindings.dwords())
             .map_err(|e| (e.code().0, "no upload memory for the root constants".to_string()))?;
+        known.extend(checks(cpu, runs));
         let bindless = &self.device.inner.bindless;
         let l = segment.list();
         let expanded = pipeline.inner.expanded;
@@ -617,6 +628,16 @@ impl Recorder {
         issue(l);
         Ok(())
     }
+}
+
+/// The submit checks of the known runs `runs` a `b1` at CPU address `cpu` holds.
+fn checks(cpu: usize, runs: Vec<(KnownRun, u64, u64)>) -> impl Iterator<Item = KnownCheck> {
+    runs.into_iter().enumerate().map(move |(k, (run, base, bytes))| KnownCheck {
+        at: cpu + 4 * (Bindings::KNOWN_RUNS_DWORD as usize + 4 * k),
+        base,
+        bytes,
+        run,
+    })
 }
 
 /// The hardware stage whose user registers a graphics stage's program has.

@@ -489,6 +489,14 @@ impl Allocator {
         Ok(out)
     }
 
+    /// [`Allocator::constants`] for one part, `b1`, with where it sits in CPU memory too: `(gpu, cpu)`, so a submit
+    /// can rewrite its known runs in place ([`super::heaps::KnownCheck`]).
+    pub fn bindings(&self, part: &[u32]) -> windows::core::Result<(u64, usize)> {
+        let mut c = self.constants.lock().unwrap_or_else(|e| e.into_inner());
+        let (chunk, offset) = c.push(&self.device, part)?;
+        Ok((chunk.gpu + offset, chunk.at as usize + offset as usize))
+    }
+
     /// Places `data` (at most 64 KiB) in upload memory that lives until the allocator is reset: the
     /// buffer and the offset, for a copy to read.
     pub fn staged(&self, data: &[u32]) -> windows::core::Result<(ID3D12Resource, u64)> {
