@@ -268,8 +268,8 @@ fn the_reference_takes_packed_halves_by_opsel_and_opsel_hi() {
 }
 
 /// Each f16 result rounds as its mode says: toward -infinity at most to nearest even at most toward +infinity, toward
-/// zero the one of those two nearer zero, an exact zero sum -0 only toward -infinity, and the result past the branch
-/// rounds toward zero as both paths left it.
+/// zero the one of those two nearer zero, an exact zero sum -0 only toward -infinity, a mix just below a half's
+/// boundary below it but to nearest and upward, and the result past the branch rounds toward zero as both paths left it.
 #[test]
 fn the_reference_rounds_halves_by_the_fp16_rounding() {
     use crate::testing::half_float::widen;
@@ -291,6 +291,9 @@ fn the_reference_rounds_halves_by_the_fp16_rounding() {
                     }
                     if k == 2 || k == 11 {
                         assert_eq!([zero, up, down, even], [0, 0, 0x8000, 0], "{at}");
+                    }
+                    if k >= 12 {
+                        assert_eq!([zero, up, down, even], [0x77FF, 0x7800, 0x77FF, 0x7800], "{at}");
                     }
                 }
             }

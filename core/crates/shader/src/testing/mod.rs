@@ -2344,7 +2344,8 @@ fn packed_cases() -> Vec<Case> {
 /// The f16 results that round, under each fp16 rounding `s_round_mode` sets ([`ROUNDINGS`], in that order): adds,
 /// subtractions (an exact zero among them), a multiply, fused multiply-adds, conversions from fp32 and from integers,
 /// `v_ldexp_f16`, `v_fma_mixlo_f16` and packed adds and fmas, on the hashed halves and spread fp32 values of
-/// [`f16_cases`]. Last, past a branch whose two paths both leave rounding toward zero, the first of them again.
+/// [`f16_cases`], and two mixes whose exact sum is just below 32768, which an fp32 sum would round to it: one of
+/// halves (32768 * 1 - 2^-24) and one of fp32 values (32768 * 1 - 2^-30). Last, past a branch whose two paths both leave rounding toward zero, the first of them again.
 fn rounding_cases() -> Vec<Case> {
     use Operand::*;
     let (s, v) = (Sgpr, Vgpr);
@@ -2357,6 +2358,9 @@ fn rounding_cases() -> Vec<Case> {
     a.v("v_cvt_f32_i32", 5, &[v(2)]);
     a.v("v_subrev_nc_u32", 6, &[Int(40), v(0)]);
     a.v("v_ldexp_f32", 5, &[v(5), v(6)]);
+    for (r, k) in [(6, 0x4700_0000), (7, 0x7800), (8, 0x3C00), (9, 0x8001)] {
+        a.v("v_mov_b32", r, &[Literal(k)]);
+    }
     let (x, y, z, w) = (v(1), v(2), v(3), v(5));
     let first = 10u8;
     let last = first + (ROUNDINGS.len() * ROUNDED) as u8;
@@ -2385,6 +2389,8 @@ fn rounding_cases() -> Vec<Case> {
         packed(&mut a, "v_pk_add_f16", d + 9, &[x, y], 0b11, 0);
         packed(&mut a, "v_pk_fma_f16", d + 10, &[x, y, z], 0b111, 0);
         packed(&mut a, "v_pk_add_f16", d + 11, &[x, x], 0b11, 0b10);
+        packed(&mut a, "v_fma_mixlo_f16", d + 12, &[v(7), v(8), v(9)], 0b111, 0);
+        packed(&mut a, "v_fma_mixlo_f16", d + 13, &[v(6), Float(crate::isa::InlineFloat::One), Literal(0xB080_0000)], 0, 0);
         d += ROUNDED as u8;
     }
     let join = a.label();
@@ -2420,7 +2426,7 @@ fn rounding_cases() -> Vec<Case> {
 pub const ROUNDINGS: [u16; 4] = [0xC, 0x4, 0x8, 0x0];
 
 /// How many results [`rounding_cases`] has under each rounding.
-pub const ROUNDED: usize = 12;
+pub const ROUNDED: usize = 14;
 
 /// Whether exact `r` is at least 1/16 of a half's unit from the midpoints between halves (and, with `away_from_0`, at
 /// least 1/16 from 0); `None` past the halves' range.

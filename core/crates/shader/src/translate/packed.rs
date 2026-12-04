@@ -9,15 +9,16 @@
 //! `v_fma_mix_f32`, `v_fma_mixlo_f16` and `v_fma_mixhi_f16` take each source as an fp32 register, or where `opsel_hi`
 //! sets its bit as the f16 half `opsel` picks, an inline float then a dword as a packed f16 operation's is (its half in
 //! the low half, as ACO types a mix source `opsel_hi` marks 16-bit); `neg_hi` is their `abs`. The fused multiply-add is
-//! the host's `FMad`, as `v_fma_f32`'s is; mixlo and mixhi narrow their sum by the fp16 rounding (its fp32 sum rounded
-//! to nearest even first, so under a directed rounding a sum within half an fp32 unit of a half lands on it) and write
-//! it to the low or high half, keeping the other.
+//! the host's `FMad`, as `v_fma_f32`'s is; mixlo and mixhi narrow their sum by the fp16 rounding and write it to the
+//! low or high half, keeping the other. Under a directed rounding the sum is rounded to odd first, so it narrows as
+//! the exact one would: in fp32 by `f16.rs`'s fused multiply-add when all three sources are halves, else in fp64
+//! ([`odd`]).
 
 use super::f16::{fma, max, min, narrow, widen, zero_sign};
 use super::hwreg::Round;
 use super::vector::{read, source};
 use super::{Ctx, RN, Refusal, Result};
-use crate::dxil::{BinOp, Pred, Value};
+use crate::dxil::{BinOp, CastOp, Pred, Value};
 use crate::isa::{Op, Operand, Valu, ValuEnc};
 
 pub(super) fn takes(op: Op) -> bool {
@@ -177,8 +178,12 @@ fn mix(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
         }
         s.push(x);
     }
-    let r = cx.op_call("dx.op.tertiary.f32", 46, cx.t.f32, &[cx.t.f32; 3], RN, &[s[0], s[1], s[2]]);
     let round = if op == Op::VFmaMixF32 { Round::NearestEven } else { cx.mode.round16() };
+    let r = match round {
+        Round::NearestEven => cx.op_call("dx.op.tertiary.f32", 46, cx.t.f32, &[cx.t.f32; 3], RN, &[s[0], s[1], s[2]]),
+        _ if v.opsel_hi & 0b111 == 0b111 => fma(cx, s[0], s[1], s[2], round),
+        _ => odd(cx, s[0], s[1], s[2]),
+    };
     let r = zero_sign(cx, r, [s[0], s[1], s[2]], round);
     let r = if v.clamp { cx.op_call("dx.op.unary.f32", 7, cx.t.f32, &[cx.t.f32], RN, &[r]) } else { r };
     if op == Op::VFmaMixF32 {
@@ -195,4 +200,52 @@ fn mix(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
     let r = cx.b.bin(BinOp::Or, kept, h);
     cx.vdst(v.vdst, r);
     Ok(())
+}
+
+/// `a * b + c` of fp32 values rounded to odd in fp32, so a directed rounding to a half rounds it as it would the exact
+/// value: the product is exact in fp64, the fp64 sum's error is found exactly (Knuth's two-sum, every term far above
+/// fp64's denormals) and an inexact sum with an even last bit steps one unit toward it; then fp32's nearest value is
+/// stepped toward zero where it is past the sum, and its last bit set where it isn't the sum.
+fn odd(cx: &mut Ctx<'_, '_>, a: Value, b: Value, c: Value) -> Value {
+    let (f64_ty, i64_ty) = (cx.f64_ty(), cx.i64_ty());
+    let [a, b, c] = [a, b, c].map(|x| cx.b.cast(CastOp::FPExt, x, f64_ty));
+    let p = cx.b.bin(BinOp::Mul, a, b);
+    let s = cx.b.bin(BinOp::Add, p, c);
+    let bb = cx.b.bin(BinOp::Sub, s, p);
+    let back = cx.b.bin(BinOp::Sub, s, bb);
+    let ep = cx.b.bin(BinOp::Sub, p, back);
+    let ec = cx.b.bin(BinOp::Sub, c, bb);
+    let err = cx.b.bin(BinOp::Add, ep, ec);
+    let bits = cx.bitcast(s, i64_ty);
+    let (one, zero) = (cx.i64(1), cx.i64(0));
+    let last = cx.b.bin(BinOp::And, bits, one);
+    let even = cx.b.cmp(Pred::IEq, last, zero);
+    let fz = cx.f64(0.0);
+    let inexact = cx.b.cmp(Pred::FOne, err, fz);
+    let m = cx.i64(0x7FF0_0000_0000_0000);
+    let e = cx.b.bin(BinOp::And, bits, m);
+    let finite = cx.b.cmp(Pred::INe, e, m);
+    let step = cx.b.bin(BinOp::And, even, inexact);
+    let step = cx.b.bin(BinOp::And, step, finite);
+    let s_neg = cx.b.cmp(Pred::FOlt, s, fz);
+    let e_neg = cx.b.cmp(Pred::FOlt, err, fz);
+    let away = cx.b.cmp(Pred::IEq, s_neg, e_neg);
+    let minus = cx.i64(-1);
+    let delta = cx.b.select(away, one, minus);
+    let delta = cx.b.select(step, delta, zero);
+    let bits = cx.b.bin(BinOp::Add, bits, delta);
+    let s = cx.bitcast(bits, f64_ty);
+    let t = cx.b.cast(CastOp::FPTrunc, s, cx.t.f32);
+    let wide = cx.b.cast(CastOp::FPExt, t, f64_ty);
+    let positive = cx.b.cmp(Pred::FOgt, s, fz);
+    let above = cx.b.cmp(Pred::FOgt, wide, s);
+    let below = cx.b.cmp(Pred::FOlt, wide, s);
+    let past = cx.b.select(positive, above, below);
+    let past = cx.zext(past, cx.t.i32);
+    let missed = cx.b.cmp(Pred::FOne, wide, s);
+    let missed = cx.zext(missed, cx.t.i32);
+    let tb = cx.bitcast(t, cx.t.i32);
+    let tb = cx.b.bin(BinOp::Sub, tb, past);
+    let tb = cx.b.bin(BinOp::Or, tb, missed);
+    cx.bitcast(tb, cx.t.f32)
 }

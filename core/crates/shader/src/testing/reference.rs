@@ -2531,12 +2531,13 @@ impl State {
                 *x = -*x;
             }
         }
-        let r = s[0].mul_add(s[1], s[2]);
         let mode = if name == "v_fma_mix_f32" { 0 } else { self.round16() };
-        let r = hf::zero_sign(r.into(), f64::from(s[0]) * f64::from(s[1]), s[2].into(), mode) as f32;
-        let r = if v.clamp { hf::saturate(r.into()) as f32 } else { r };
+        let (p, c) = (f64::from(s[0]) * f64::from(s[1]), f64::from(s[2]));
+        let exact = if mode == 0 { s[0].mul_add(s[1], s[2]).into() } else { hf::zero_sign(hf::odd_sum(p, c), p, c, mode) };
+        let exact = if v.clamp { hf::saturate(exact) } else { exact };
+        let r = exact as f32;
         let old = self.v[l][usize::from(v.vdst)];
-        let h = u32::from(hf::round(r.into(), mode));
+        let h = u32::from(hf::round(exact, mode));
         Ok(match name {
             "v_fma_mix_f32" => r.to_bits(),
             "v_fma_mixlo_f16" => old & 0xFFFF_0000 | h,
