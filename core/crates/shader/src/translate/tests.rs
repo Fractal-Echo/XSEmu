@@ -1368,14 +1368,13 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
             a.image(name, 8, 0, 16, 48, 0xF, 1);
         })
     };
-    for name in ["image_sample_d", "image_sample_c_b", "image_sample_c_d", "image_sample_lz_o"] {
+    for name in ["image_sample_c_b", "image_sample_c_d", "image_sample_lz_o"] {
         assert_eq!(
             sample_beside(name, [0, 0xFFF << 12, 0, 0]),
-            format!(
-                "{name} with a sample with derivatives the program gives, a compared one with a bias or one with texel offsets {beside}"
-            )
+            format!("{name} with a compared sample with a bias or derivatives or a sample with texel offsets {beside}")
         );
     }
+    assert_eq!(sample_beside("image_sample_d", [0, 0xFFF << 12, 0, 0]), "translated");
     for name in ["image_sample_c_lz", "image_sample_c_l", "image_sample_c"] {
         assert_eq!(sample_beside(name, [3 << 12, 0xFFF << 12, 0, 0]), "translated", "{name}");
     }
@@ -1388,19 +1387,22 @@ fn images_that_arent_heap_indexed_or_taken_are_refused_by_name() {
             a.image(name, 8, 0, 16, 48, 0xF, 3);
         })
     };
-    for name in
-        ["image_sample_lz", "image_sample_l", "image_sample", "image_sample_b", "image_sample_c_lz", "image_sample_c_l", "image_sample_c"]
-    {
+    for name in [
+        "image_sample_lz",
+        "image_sample_l",
+        "image_sample",
+        "image_sample_b",
+        "image_sample_d",
+        "image_sample_c_lz",
+        "image_sample_c_l",
+        "image_sample_c",
+    ] {
         assert_eq!(cube_beside(name), "translated", "a cube {name} beside a store");
     }
-    for name in ["image_sample_d", "image_sample_c_b"] {
-        assert_eq!(
-            cube_beside(name),
-            format!(
-                "{name} with a sample with derivatives the program gives, a compared one with a bias or one with texel offsets {beside}"
-            )
-        );
-    }
+    assert_eq!(
+        cube_beside("image_sample_c_b"),
+        format!("image_sample_c_b with a compared sample with a bias or derivatives or a sample with texel offsets {beside}")
+    );
     assert_eq!(
         refusal(&|a| {
             for (k, x) in [0, 0xFFF << 12, 0, 0].into_iter().enumerate() {

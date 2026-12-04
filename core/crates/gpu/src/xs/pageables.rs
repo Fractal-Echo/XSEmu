@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::*;
+use xsemu_memory::title_alloc::{self, ALLOCATOR_D3D, MemoryType, Pages};
 use xsemu_memory::{Protect, Region};
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
@@ -13,13 +14,21 @@ use super::abi::Iface;
 use super::com::{Class, Com, ComPtr, E_FAIL, E_NOTIMPL, Hresult, Unknown};
 use super::device::Device;
 
-/// A heap: title memory of its size, zeroed, that placed resources take ranges of. On the console
-/// every heap is the one pool, so a heap's type only decides what the resources placed in it are.
+/// A heap: title memory of its size, zeroed unless the title asks otherwise, that placed resources
+/// take ranges of. On the console every heap is the one pool, so a heap's type only decides what
+/// the resources placed in it are.
 #[repr(C)]
 pub struct Heap {
     pub desc: D3D12_HEAP_DESC,
-    memory: Region,
+    memory: Memory,
     device: ComPtr<Device>,
+}
+
+/// A heap's memory: from the title's allocator, as the console's d3d12 takes it, or a region of
+/// the Core's own when the allocator gives none.
+enum Memory {
+    Title(title_alloc::Block),
+    Own(Region),
 }
 
 impl Heap {
@@ -30,14 +39,34 @@ impl Heap {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
         let len = len.next_multiple_of(0x1_0000);
-        let mut memory = Region::reserve(None, len, Owner::TitleGraphics)?;
-        memory.commit(0, len, Protect::ReadWrite)?;
+        let alignment = desc.Alignment.max(0x1_0000).trailing_zeros() as u8;
+        let attributes =
+            title_alloc::attributes(0, Pages::for_graphics(len as u64), ALLOCATOR_D3D, alignment, MemoryType::GraphicsWriteCombine, false);
+        let memory = match title_alloc::alloc(len, attributes) {
+            Some(block) => {
+                if desc.Flags.0 & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0 == 0 {
+                    let _held = xsemu_memory::watch::writing(block.base(), len as u64);
+                    // SAFETY: the title's allocator gave these bytes for this heap.
+                    unsafe { std::ptr::write_bytes(block.base() as *mut u8, 0, len) };
+                }
+                Memory::Title(block)
+            }
+            None => {
+                let mut region = Region::reserve(None, len, Owner::TitleGraphics)?;
+                region.commit(0, len, Protect::ReadWrite)?;
+                Memory::Own(region)
+            }
+        };
         Ok(Heap { desc, memory, device })
     }
 
     /// The title address of byte `offset`, if the heap holds `bytes` from there.
     pub fn address(&self, offset: u64, bytes: u64) -> Option<u64> {
-        (offset.checked_add(bytes.max(1))? <= self.desc.SizeInBytes).then(|| self.memory.base() + offset)
+        let base = match &self.memory {
+            Memory::Title(block) => block.base(),
+            Memory::Own(region) => region.base(),
+        };
+        (offset.checked_add(bytes.max(1))? <= self.desc.SizeInBytes).then(|| base + offset)
     }
 }
 

@@ -28,6 +28,7 @@ use windows::Win32::System::Memory::{
 };
 use windows::core::Interface;
 use xsemu_memory::Region;
+use xsemu_memory::title_alloc::{self, ALLOCATOR_D3D, MemoryType, Pages};
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::ranges::{Span, span};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
@@ -549,6 +550,9 @@ enum Backing {
     Title { _chunk: Arc<Chunk>, _held: Option<Held> },
     /// An address range with nothing behind it, for a committed GPU-only resource.
     Address { _range: Region },
+    /// A block of the title's allocator, for a committed GPU-only texture: title memory the GPU
+    /// never reads, so it stays uncommitted until the title touches it.
+    Block { _block: title_alloc::Block },
     /// The title's range, under a placed GPU-only resource.
     TitleRange,
     /// The title's own memory, mapped out of order, under one placed buffer per run
@@ -932,7 +936,12 @@ fn subresource_count(device: &ComPtr<Device>, host: &ID3D12Resource) -> u32 {
 }
 
 impl Resource {
-    /// `CreateCommittedResource(X)`.
+    /// `CreateCommittedResource(X)`. A GPU-only resource lives in VRAM. A texture's address is a block
+    /// the title's allocator gives for its size and alignment in title memory (`in_title_memory`),
+    /// as the console's d3d12 takes its memory. A buffer's, and a texture's when the allocator
+    /// gives none, is an address range of the Core's own: a buffer's address is its entry in the
+    /// GPU address directory, which title memory opened for the GPU as one allocation maps whole,
+    /// so a buffer inside one would lose its entry.
     pub fn committed(
         device: ComPtr<Device>,
         heap: D3D12_HEAP_PROPERTIES,
@@ -940,6 +949,7 @@ impl Resource {
         desc: D3D12_RESOURCE_DESC,
         state: u32,
         clear: Option<&D3D12_CLEAR_VALUE>,
+        in_title_memory: impl FnOnce() -> (u64, u64),
     ) -> windows::core::Result<Resource> {
         let host_desc = host_desc(&desc, !cpu_visible(&heap), |f| device.inner.bindless.typed_uav(f));
         depth_without_writes(&desc);
@@ -988,10 +998,31 @@ impl Resource {
         let host = r.ok_or_else(|| invalid("no resource"))?;
         // SAFETY: a valid device and description.
         let size = unsafe { gpu.GetResourceAllocationInfo(0, &[host_desc]) }.SizeInBytes;
-        let range = Region::reserve(None, round64k(size.max(1)) as usize, vram_owner(&desc)).map_err(|e| invalid(&e.to_string()))?;
+        let block = (!is_buffer(&desc))
+            .then(|| {
+                let (title_size, alignment) = in_title_memory();
+                let title_size = round64k(title_size.max(1));
+                let attributes = title_alloc::attributes(
+                    0,
+                    Pages::for_graphics(title_size),
+                    ALLOCATOR_D3D,
+                    alignment.max(PAGE64K).trailing_zeros() as u8,
+                    MemoryType::GraphicsWriteCombine,
+                    false,
+                );
+                title_alloc::alloc(title_size as usize, attributes)
+            })
+            .flatten();
+        let (address, backing) = match block {
+            Some(block) => (block.base(), Backing::Block { _block: block }),
+            None => {
+                let range =
+                    Region::reserve(None, round64k(size.max(1)) as usize, vram_owner(&desc)).map_err(|e| invalid(&e.to_string()))?;
+                (range.base(), Backing::Address { _range: range })
+            }
+        };
         let vram = charge(vram_owner(&desc), Domain::Vram, size);
-        let address = range.base();
-        let r = Self::make(device, host, desc, address, false, heap, heap_flags, Backing::Address { _range: range }, Some(vram), state);
+        let r = Self::make(device, host, desc, address, false, heap, heap_flags, backing, Some(vram), state);
         Ok(r)
     }
 

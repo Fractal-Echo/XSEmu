@@ -5,7 +5,9 @@
 //! A fence's GPU address (`GetGpuAddressX`) is a word of memory the CPU reads, holding the fence's
 //! completed value: titles spin on it and wait on it from lists. A thread of the Core's moves each
 //! word when the host fence passes a value signalled on it, and a title's GPU write to the word
-//! signals the host fence where the list reaches it (`commands.rs`).
+//! signals the host fence where the list reaches it (`commands.rs`). As on the console, the word is
+//! taken from the title's allocator when the fence is made, as GPU-uncached graphics memory; words
+//! of the Core's own when the allocator gives none.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -14,6 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use xsemu_memory::title_alloc::{self, ALLOCATOR_D3D, MemoryType, Pages};
 use xsemu_memory::{Protect, Region};
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
@@ -27,16 +30,29 @@ use super::device::Device;
 pub struct Fence {
     pub host: ID3D12Fence,
     flags: u32,
-    /// The fence's word, once the title asked for its address.
+    /// The fence's word: from the title's allocator when the fence was made, else one of the
+    /// Core's once the title asked for its address.
     word: OnceLock<Option<u64>>,
+    block: Option<title_alloc::Block>,
     device: ComPtr<Device>,
+}
+
+/// A fence word's attributes in `XMemAlloc`: 8 bytes of GPU-uncached graphics memory, aligned to 8.
+fn word_attributes() -> u64 {
+    title_alloc::attributes(0, Pages::K4, ALLOCATOR_D3D, 3, MemoryType::GraphicsGpuUncached, false)
 }
 
 impl Fence {
     pub fn new(device: ComPtr<Device>, initial: u64, flags: u32) -> windows::core::Result<Fence> {
         // SAFETY: a valid host device.
         let host = unsafe { device.inner.gpu.device.CreateFence(initial, D3D12_FENCE_FLAG_NONE)? };
-        Ok(Fence { host, flags, word: OnceLock::new(), device })
+        let word = OnceLock::new();
+        let block = title_alloc::alloc(8, word_attributes());
+        if let Some(block) = &block {
+            words().adopt(block.base(), &host);
+            let _ = word.set(Some(block.base()));
+        }
+        Ok(Fence { host, flags, word, block, device })
     }
 
     /// The title signalled `value` on the fence: its word follows once the host fence gets there.
@@ -60,7 +76,11 @@ impl Fence {
 impl Drop for Fence {
     fn drop(&mut self) {
         if let Some(at) = self.word.get().copied().flatten() {
-            words().free(at);
+            if self.block.is_some() {
+                words().forget(at);
+            } else {
+                words().free(at);
+            }
         }
     }
 }
@@ -132,16 +152,29 @@ impl Words {
             self.regions.lock().unwrap_or_else(|e| e.into_inner()).push(region);
         }
         let at = free.pop()?;
-        let mut fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
-        fences.insert(at, fence.clone());
-        // SAFETY: a valid fence; a word of ours.
-        unsafe { store(at, fence.GetCompletedValue()) };
+        self.adopt(at, fence);
         Some(at)
     }
 
-    fn free(&self, at: u64) {
+    /// Makes the word at `at` follow `fence`; title memory is committed first, since the watcher
+    /// writes it from outside the fault path.
+    fn adopt(&self, at: u64, fence: &ID3D12Fence) {
+        let _scope = owner_scope(Owner::GpuObjects);
+        xsemu_memory::commit::range(at, 8);
+        let mut fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
+        fences.insert(at, fence.clone());
+        // SAFETY: a valid fence; a word of ours or the title's allocator gave for this fence.
+        unsafe { store(at, fence.GetCompletedValue()) };
+    }
+
+    /// Stops moving the word at `at`.
+    fn forget(&self, at: u64) {
         let _scope = owner_scope(Owner::GpuObjects);
         self.fences.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
+    }
+
+    fn free(&self, at: u64) {
+        self.forget(at);
         self.free.lock().unwrap_or_else(|e| e.into_inner()).push(at);
     }
 
@@ -256,7 +289,8 @@ unsafe extern "system" fn creation_flags(p: This) -> u32 {
     this(p).flags
 }
 
-/// `GetGpuAddressX`: the fence's word, made at the first call; 0 when the Core has no memory for it.
+/// `GetGpuAddressX`: the fence's word, made at the first call when the title's allocator gave none;
+/// 0 when the Core has no memory for it.
 unsafe extern "system" fn gpu_address(p: This) -> u64 {
     let f = this(p);
     let at = *f.word.get_or_init(|| words().take(&f.host));
