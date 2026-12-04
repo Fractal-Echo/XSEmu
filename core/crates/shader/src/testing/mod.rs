@@ -3259,8 +3259,10 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// (also of the integer image), `image_sample_b` and `image_sample_d` of the 2D array; and `image_sample` and
 /// `image_sample_b` (at levels -1 and 0.5: a constant V and half the U above) beside a store (out of the image) through
 /// a T# read at an SGPR offset that names the stored image, filtered in the shader through its write view (bilinear
-/// either way, as the reference has no derivatives to pick a level with); last, the first three again with A16
-/// addresses (the bias a half in its own VGPR, the derivatives 32-bit).
+/// either way, as the reference has no derivatives to pick a level with); then the first three again with A16
+/// addresses (the bias a half in its own VGPR, the derivatives 32-bit); last, `image_sample_d` beside the store at
+/// the beside-store `image_sample`'s coordinates, its derivatives a sixteenth of a texel step (magnified) in even lanes
+/// and four steps (minified) in odd ones, bilinear on the one level either way.
 /// Then D16 and A16 loads and stores (of fewer than four channels, the rest written as 0) of unorm, uint and float
 /// images. Then samples through T#s read at SGPR offsets beside a store (out of the image, so the texels stay as filled):
 /// one names the stored image, filtered in the shader through its write view (bilinear with clamp, point with wrap,
@@ -3292,7 +3294,8 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// at SGPR offsets, at [`cube_beside_store_coordinates`], off texel centres, at the faces' edges and corners and beside
 /// them: filtered in the shader through the write views across the faces (bilinear, ignoring the S#'s border modes,
 /// point, and point when magnifying and bilinear when minifying by `image_sample_l` at 0 and 2.5, and bilinear from the
-/// quad's derivatives, plain and biased: a compute program's quads, the cube one level; and compared with 1.0, less, at
+/// quad's derivatives, plain and biased: a compute program's quads, the cube one level, and from given derivatives,
+/// magnified in even lanes and minified in odd ones; and compared with 1.0, less, at
 /// level 0, at a level and from the quad's derivatives, and less or equal point), and each face alone
 /// where the S# disables the cube wrap (with clamp, with wrap and mirror, with an opaque white border); and of a third
 /// cube only read, through the read view, point at texel centres. Then gathers with 6-bit texel offsets over the whole range (wrapping), at
@@ -3527,8 +3530,18 @@ fn image_cases() -> Vec<Case> {
         a.image_a16("image_sample", 100, 84, 8, 48, 0xF, 1);
         a.image_a16("image_sample_b", 104, 86, 8, 52, 0xF, 1);
         a.image_a16("image_sample_d", 108, 88, 24, 52, 0xF, 5);
-        let dump: Vec<Operand> = (4..20).chain(72..80).chain(100..112).map(v).collect();
-        let floats = (4..20).map(|r| r < 16).chain([true; 20]).collect();
+        a.v("v_and_b32", 146, &[Int(1), v(0)]);
+        a.v("v_cvt_f32_u32", 146, &[v(146)]);
+        a.v("v_mul_f32", 140, &[Literal(0.9375f32.to_bits()), v(146)]);
+        a.v("v_add_f32", 140, &[Literal(0.0625f32.to_bits()), v(140)]);
+        a.v("v_mov_b32", 141, &[Int(0)]);
+        a.v("v_mov_b32", 142, &[Int(0)]);
+        a.v("v_mov_b32", 143, &[v(140)]);
+        a.v("v_mov_b32", 144, &[v(81)]);
+        a.v("v_mov_b32", 145, &[v(82)]);
+        a.image("image_sample_d", 112, 140, 64, 52, 0xF, 1);
+        let dump: Vec<Operand> = (4..20).chain(72..80).chain(100..116).map(v).collect();
+        let floats = (4..20).map(|r| r < 16).chain([true; 24]).collect();
         let mut case = image_case(format!("image-samples-derived-{wave:?}"), wave, a.finish(), images, dump, floats);
         case.pixel = Some(Pixels { input_addr: 1 << 15, ..Default::default() });
         case.threads = crate::translate::PIXEL_DUMP_WIDTH;
@@ -3852,7 +3865,18 @@ fn image_cases() -> Vec<Case> {
         a.image("image_sample_c_l", 34, 59, 32, 88, 0x1, 3);
         a.image("image_sample_c", 35, 59, 32, 88, 0x1, 3);
         a.image("image_sample_c_lz", 36, 59, 32, 92, 0x1, 3);
-        let dump: Vec<Operand> = (4..37).map(v).collect();
+        a.v("v_and_b32", 107, &[Int(1), v(0)]);
+        a.v("v_cvt_f32_u32", 107, &[v(107)]);
+        a.v("v_mul_f32", 100, &[Literal(1.984375f32.to_bits()), v(107)]);
+        a.v("v_add_f32", 100, &[Literal(0.015625f32.to_bits()), v(100)]);
+        a.v("v_mov_b32", 101, &[Int(0)]);
+        a.v("v_mov_b32", 102, &[Int(0)]);
+        a.v("v_mov_b32", 103, &[v(100)]);
+        for k in 0..3 {
+            a.v("v_mov_b32", 104 + k, &[v(60 + k)]);
+        }
+        a.image("image_sample_d", 37, 100, 32, 64, 0x1, 3);
+        let dump: Vec<Operand> = (4..38).map(v).collect();
         let floats = vec![true; dump.len()];
         let mut case = image_case(format!("image-written-cubes-{wave:?}"), wave, a.finish(), images, dump, floats);
         let coordinates: Vec<u8> = cube_beside_store_coordinates().into_iter().flatten().flat_map(f32::to_le_bytes).collect();
