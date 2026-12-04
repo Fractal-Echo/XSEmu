@@ -117,8 +117,11 @@ struct State {
     slot_ranges: Ranges,
     /// The host pair of each resource remap entry that has one; the rest name [`NULL_PAIR`].
     pairs: HashMap<u32, u32>,
-    /// How many times each resource remap entry's write twin was written, so a clear knows whether a sync rewrote it.
+    /// How many times each resource remap entry's write twin was given a different view, so a clear knows whether a
+    /// sync changed it.
     twin_writes: HashMap<u32, u64>,
+    /// The view each entry's write twin holds: the console descriptor it was made from and the host resource.
+    twin_views: HashMap<u32, ([u32; 8], usize)>,
     /// Slots that hold a view but found the pool full, by address: mirrored again at the next
     /// sync, and later in the same one once a pair is given back.
     starved: BTreeSet<u64>,
@@ -168,6 +171,7 @@ pub struct ClearViews {
     pub gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
     twin: D3D12_CPU_DESCRIPTOR_HANDLE,
     address: u64,
+    words: [u32; 8],
     index: u32,
     pair: u32,
     /// The entry's twin writes the view was made against.
@@ -313,6 +317,7 @@ impl Bindless {
                 slot_ranges: Ranges::new(RESOURCE_REMAP_ENTRIES),
                 pairs: HashMap::new(),
                 twin_writes: HashMap::new(),
+                twin_views: HashMap::new(),
                 starved: BTreeSet::new(),
                 cleared: BTreeSet::new(),
                 freed: false,
@@ -400,6 +405,7 @@ impl Bindless {
             s.starved.retain(|a| !(start..end).contains(a));
             for i in t.base..t.base + count {
                 if let Some(pair) = s.pairs.remove(&i) {
+                    s.twin_views.remove(&i);
                     s.ranges.free(pair, 1);
                     s.freed = true;
                     // SAFETY: inside the resource remap.
@@ -685,6 +691,7 @@ impl Bindless {
             gpu: self.gpu_handle(pair + self.uav_offset),
             twin: self.cpu_handle(pair + self.uav_offset),
             address,
+            words,
             index,
             pair,
             writes,
@@ -697,10 +704,10 @@ impl Bindless {
     /// `clear` returns. The view is copied into the slot's write twin first: the host requires the two descriptors of
     /// a clear to be identical, which a copy makes them byte for byte. The twin then names what the title's bytes named
     /// when the clear read them, and the slot is marked for the next sync to mirror again whatever its bytes, so the
-    /// twin names what they name by then before the list runs. The copy and `clear` run under the lock the mirror writes twins under, so no sync rewrites the twin
-    /// between them. `None`, with nothing run, when the twin was written since the title's bytes were read for
-    /// [`Bindless::clear_views`] (other than by its own first mirror) or the slot lost its pair: the view may be older
-    /// than what a sync put there.
+    /// twin names what they name by then before the list runs. The copy and `clear` run under the lock the mirror
+    /// writes twins under, so no sync rewrites the twin between them. `None`, with nothing run, when the slot lost its
+    /// pair or a sync gave its twin a different view after the title's bytes were read for [`Bindless::clear_views`]:
+    /// the clear's view may be older than the sync's.
     pub fn with_clear_view<R>(&self, views: &ClearViews, clear: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> R) -> Option<R> {
         let heap = self.clear.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain query.
@@ -714,6 +721,7 @@ impl Bindless {
         // SAFETY: from our CPU-only descriptor into the slot's own twin, which the mirror writes only under this lock.
         unsafe { self.device.CopyDescriptorsSimple(1, views.twin, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
         state.cleared.insert(views.address);
+        state.twin_views.insert(views.index, (views.words, windows::core::Interface::as_raw(&views.resource) as usize));
         Some(clear(cpu))
     }
 
@@ -760,6 +768,7 @@ impl Bindless {
         if read.is_none() && write.is_none() {
             s.starved.remove(&address);
             if let Some(pair) = s.pairs.remove(&index) {
+                s.twin_views.remove(&index);
                 // SAFETY: inside the resource remap; the entry stops naming the pair before it's freed.
                 unsafe { self.resource_remap.write(index as usize, NULL_PAIR) };
                 s.ranges.free(pair, 1);
@@ -802,7 +811,10 @@ impl Bindless {
             // SAFETY: a null view; the handle is in our heap.
             _ => unsafe { self.device.CreateUnorderedAccessView(None, None, Some(&mirror::null_uav()), twin) },
         }
-        *s.twin_writes.entry(index).or_default() += 1;
+        let view = (*words, host.map_or(0, |h| windows::core::Interface::as_raw(h) as usize));
+        if s.twin_views.insert(index, view) != Some(view) {
+            *s.twin_writes.entry(index).or_default() += 1;
+        }
         // SAFETY: inside the resource remap; written under the state lock, after the views it names are made.
         unsafe { self.resource_remap.write(index as usize, pair) };
         found.map(|(h, _)| h)
@@ -871,6 +883,7 @@ impl Bindless {
                 // SAFETY: inside the remap.
                 unsafe { self.remap.write(i as usize, NONE) };
             } else if let Some(pair) = s.pairs.remove(&i) {
+                s.twin_views.remove(&i);
                 // SAFETY: inside the resource remap; the entry stops naming the pair before it's freed.
                 unsafe { self.resource_remap.write(i as usize, NULL_PAIR) };
                 s.ranges.free(pair, 1);
