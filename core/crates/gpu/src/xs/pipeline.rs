@@ -686,10 +686,13 @@ fn compile_graphics(
     })
 }
 
+/// The most change records one `CreateDerivedGraphicsPipelineStateX` is read with: one of each kind twice over.
+const MAX_CHANGE_RECORDS: u32 = 16;
+
 /// `CreateDerivedGraphicsPipelineStateX(base, count, changes, iid, out)`: a pipeline running `base`'s programs with
-/// some of its state replaced. `changes` holds `count` records, each a `u32` kind and the state it replaces
-/// ([`graphics::derive`]); the kinds seen so far are a depth-stencil and a blend state, one record a call. No record copies `base`; more
-/// than one, or other kinds, are refused by name.
+/// some of its state replaced. `changes` is an array of `count` records, each a `u32` kind and the state it replaces
+/// in [`graphics::CHANGE_STRIDE`] bytes ([`graphics::derive`]). No record copies `base`; more than
+/// [`MAX_CHANGE_RECORDS`] are refused by name.
 pub unsafe extern "system" fn create_derived_graphics_x(
     p: *mut Com<Device>,
     base: *mut c_void,
@@ -748,20 +751,17 @@ unsafe fn derive_graphics(
     let Some(Recipe::Graphics(source)) = &base.inner.recipe else {
         return Err((E_INVALIDARG, "a base pipeline that isn't graphics".to_string()));
     };
-    if count > 1 {
+    if count > MAX_CHANGE_RECORDS {
         return Err((E_NOTIMPL, format!("{count} change records")));
     }
     let mut g = source.g;
-    if count == 1 {
+    if count > 0 {
         if changes.is_null() {
             return Err((E_INVALIDARG, "no change record".to_string()));
         }
-        // SAFETY: the caller's contract: a record's kind.
-        let kind = unsafe { changes.read_unaligned() };
-        let bytes = graphics::change_bytes(kind).ok_or_else(|| (E_NOTIMPL, format!("a change record of kind {kind}")))?;
-        // SAFETY: the caller's contract: the record holds its kind's state.
-        let record = unsafe { std::slice::from_raw_parts(changes.cast::<u8>(), bytes) };
-        g = graphics::derive(g, record).map_err(refused)?;
+        // SAFETY: the caller's contract: `count` records, each `CHANGE_STRIDE` bytes.
+        let records = unsafe { std::slice::from_raw_parts(changes.cast::<u8>(), count as usize * graphics::CHANGE_STRIDE) };
+        g = graphics::derive(g, records).map_err(refused)?;
     }
     let device = device_of(p)?;
     let recipe = Recipe::Graphics(Arc::new(GraphicsRecipe { g, stages: source.stages.clone() }));
