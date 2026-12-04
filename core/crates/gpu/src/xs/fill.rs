@@ -402,9 +402,9 @@ fn plan(
     Some((surface, each, end, whole))
 }
 
-/// The `len` bytes at `address`, with zeros for the pages the Core can't read: a texture the
-/// title placed over memory it mapped with no access (`PAGE_NOACCESS`, no graphics access
-/// either) until it maps or protects those pages for use, which write tracking sees as writes.
+/// The `len` bytes at `address`, with zeros for the pages the Core can't read (not committed, or
+/// not readable to the host); once they are, write tracking sees them as written and the texture
+/// is filled again.
 fn readable_copy(address: u64, len: u64) -> Vec<u8> {
     let mut bytes = vec![0_u8; len as usize];
     let mut at = address;
