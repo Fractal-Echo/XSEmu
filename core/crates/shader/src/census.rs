@@ -6,10 +6,11 @@ use std::fmt::{self, Write as _};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Read};
 
-use crate::container::{Dxbc, NativeProgram, Shader, StageIo, Wave};
+use crate::container::{Dxbc, NativeProgram, Shader, Signature, StageIo, Wave};
 use crate::ir::halves::{self, cross_half};
 use crate::ir::{Program, effects::effects};
 use crate::isa::{DecodeError, Decoder, Fields, Op};
+use crate::translate::{APPEND_ALIGNED, LayoutElement};
 
 #[derive(Clone, Debug, Default)]
 pub struct Census {
@@ -63,6 +64,9 @@ pub struct Census {
     /// Sample instructions in translated programs, and those programs: each reads an integer-format image as its
     /// nearest texel, clamped.
     pub samples: (u64, u64),
+    /// Containers' vertex programs with inputs given a stand-in input layout ([`stand_in`]), as a container doesn't
+    /// carry its pipeline's; each is counted as translated or refused like any other.
+    pub stand_in_layouts: u64,
     pub refused: BTreeMap<String, u64>,
     pub refused_instructions: BTreeMap<String, u64>,
     /// The time translating took, in nanoseconds: in all and longest, for programs translated and refused; and for each
@@ -169,7 +173,7 @@ impl Census {
             *self.bitcode.entry(size_class(p.bitcode.len())).or_default() += 1;
         }
         for n in &shader.native {
-            self.native(n, None);
+            self.native(n, None, Some(&shader.inputs));
         }
     }
 
@@ -193,7 +197,7 @@ impl Census {
         match parse(file) {
             Ok(programs) => {
                 for (n, params) in &programs {
-                    self.pipeline_programs += u64::from(self.native(n, params.as_deref()));
+                    self.pipeline_programs += u64::from(self.native(n, params.as_deref(), None));
                 }
             }
             Err(why) => *self.pipeline_failed.entry(without_numbers(&why)).or_default() += 1,
@@ -201,9 +205,16 @@ impl Census {
     }
 
     /// Counts, decodes and translates one native program, unless it was counted already, and returns whether it was new;
-    /// `params` as [`crate::translate::translate_vertex`] takes them.
-    fn native(&mut self, n: &NativeProgram, params: Option<&[(u8, u8)]>) -> bool {
-        if !self.seen_programs.insert(crate::cache::key(n, params, &[])) {
+    /// `params` as [`crate::translate::translate_vertex`] takes them. A container's vertex program with inputs is
+    /// translated with a stand-in for its pipeline's input layout from its container's input `signature` ([`stand_in`]).
+    fn native(&mut self, n: &NativeProgram, params: Option<&[(u8, u8)]>, signature: Option<&Signature>) -> bool {
+        let fetched = match (&n.io, params, signature) {
+            (StageIo::Vs { inputs, .. }, None, Some(signature)) if !inputs.is_empty() => {
+                crate::translate::attributes(signature, inputs, &stand_in(signature)).ok()
+            }
+            _ => None,
+        };
+        if !self.seen_programs.insert(crate::cache::key(n, params, fetched.as_deref().unwrap_or(&[]))) {
             self.program_duplicates += 1;
             return false;
         }
@@ -212,10 +223,12 @@ impl Census {
         self.native_programs += 1;
         self.decode(&n.code);
         let started = std::time::Instant::now();
-        let translated = match params {
-            Some(params) => crate::translate::translate_vertex(n, params, &[]),
-            None => crate::translate::translate(n),
+        let translated = match (params, &fetched) {
+            (Some(params), _) => crate::translate::translate_vertex(n, params, &[]),
+            (None, Some(attributes)) => crate::translate::translate_fetching(n, attributes),
+            (None, None) => crate::translate::translate(n),
         };
+        self.stand_in_layouts += u64::from(fetched.is_some());
         let ns = started.elapsed().as_nanos() as u64;
         let time = if translated.is_ok() { &mut self.translated_ns } else { &mut self.refused_ns };
         *time = (time.0 + ns, time.1.max(ns));
@@ -383,6 +396,28 @@ fn where_in(code: &[u32], at: usize) -> String {
 
 /// A parse failure's text with each number in it as `n`, so failures alike count together and no value is shown; a
 /// number that is part of a name (`VS_RSRC1`, `GFX10`) stays.
+/// An input layout standing in for a container's vertex program's pipeline's: each element of its input `signature`,
+/// appended in slot 0 per vertex, as four 32-bit channels of its component type (uint, sint, else float).
+fn stand_in(signature: &Signature) -> Vec<LayoutElement> {
+    signature
+        .elements
+        .iter()
+        .map(|e| LayoutElement {
+            name: e.name.clone(),
+            index: e.semantic_index,
+            format: match e.component_type {
+                1 => 3,
+                2 => 4,
+                _ => 2,
+            },
+            slot: 0,
+            offset: APPEND_ALIGNED,
+            per_instance: false,
+            step_rate: 0,
+        })
+        .collect()
+}
+
 fn without_numbers(why: &str) -> String {
     let mut out = String::with_capacity(why.len());
     let mut chars = why.chars().peekable();
@@ -484,6 +519,9 @@ impl fmt::Display for Census {
             writeln!(out, "  not in blocks, {k}: {n}")?;
         }
         writeln!(out, "translated: {} of {} native programs", self.translated, self.native_programs)?;
+        if self.stand_in_layouts > 0 {
+            writeln!(out, "  vertex programs with inputs given a stand-in input layout, translated or not: {}", self.stand_in_layouts)?;
+        }
         let mut refused: Vec<_> = self.refused.iter().collect();
         refused.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         for (k, n) in refused {
@@ -630,6 +668,49 @@ mod tests {
         assert!(text.contains("found again with the same inputs to the translator, counted once: 2"), "{text}");
         assert_eq!(without_numbers("a thread group of [0, 8, 1] at 0x1fA, 12"), "a thread group of [n, n, n] at n, n");
         assert_eq!(without_numbers("VS_RSRC1 = 0x3, GFX10 x2"), "VS_RSRC1 = n, GFX10 x2");
+    }
+
+    #[test]
+    fn a_containers_vertex_program_with_inputs_fetches_through_a_stand_in_layout() {
+        use crate::container::native::{Usage, VsInput, VsOutput};
+        use crate::container::signature::Element;
+        let inputs = (0..2).map(|k| VsInput { usage: Usage::Generic, row: k, mask: 0xF, vgpr: 4 + 4 * k }).collect();
+        let outputs = vec![VsOutput { usage: Usage::Generic, row: 0, param: 0, per_primitive: false, fp16: false, pack2: false }];
+        let n = NativeProgram {
+            stage: crate::container::HwStage::Vs,
+            wave: Wave::W64,
+            vgprs: 256,
+            sgprs: 106,
+            lds_bytes: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Vs { inputs, outputs, clip_cntl: None },
+            code: crate::testing::draw::console_fetch(1),
+        };
+        let element = |name: &str, register: u32, component_type: u32| Element {
+            stream: 0,
+            name: name.into(),
+            semantic_index: 0,
+            system_value: 0,
+            component_type,
+            register,
+            mask: 0xF,
+            rw_mask: 0xF,
+            min_precision: 0,
+        };
+        let signature = Signature { elements: vec![element("POSITION", 0, 3), element("TEXCOORD", 1, 1)] };
+        assert_eq!(stand_in(&signature).iter().map(|e| e.format).collect::<Vec<_>>(), [2, 3]);
+        let mut census = Census::default();
+        census.native(&n, None, Some(&signature));
+        assert_eq!((census.translated, census.stand_in_layouts), (1, 1), "{census}");
+        assert!(census.to_string().contains("vertex programs with inputs given a stand-in input layout, translated or not: 1"));
+        let mut census = Census::default();
+        census.native(&n, None, Some(&Signature::default()));
+        assert_eq!((census.translated, census.stand_in_layouts), (0, 0), "{census}");
+        assert!(census.refused.keys().any(|r| r.contains("no input layout")), "{census}");
+        assert!(census.native(&n, None, Some(&signature)), "the same program with a layout is another translation");
+        assert!(!census.native(&n, None, Some(&signature)));
+        assert_eq!((census.translated, census.stand_in_layouts, census.program_duplicates), (1, 1, 1), "{census}");
     }
 
     #[test]

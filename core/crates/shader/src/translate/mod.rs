@@ -226,6 +226,13 @@ pub fn translate_vertex(
     translate_with(native, &[], false, Some(params), attributes, None)
 }
 
+/// [`translate`] for a container's vertex program whose fetch loads its inputs as `attributes` has them, one per
+/// input ([`attributes`]), each parameter linked as [`translate`] links it: for the census, which has no pipeline to
+/// give the input layout.
+pub fn translate_fetching(native: &NativeProgram, attributes: &[Attribute]) -> std::result::Result<Translated, Refusals> {
+    translate_with(native, &[], false, None, attributes, None)
+}
+
 /// The space of the test dump's UAV, `u0`: a raw buffer.
 pub const DUMP_SPACE: u32 = 100;
 

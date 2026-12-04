@@ -674,6 +674,15 @@ extern "system" fn xmem_free(address: *mut c_void, attributes: u64) {
     }
 }
 
+/// `XMemAlloc` and `XMemFree` for the console's system components the Core stands in for, which
+/// allocate through the title's hooks as the console's do (`xsemu_memory::title_alloc`).
+pub fn title_alloc_hooks() -> xsemu_memory::title_alloc::Hooks {
+    xsemu_memory::title_alloc::Hooks {
+        alloc: |size, attributes| xmem_alloc(size, attributes) as u64,
+        free: |address, attributes| xmem_free(address as *mut c_void, attributes),
+    }
+}
+
 /// The address space each memory type's internal heap reserves.
 const POOL_SIZE: u64 = 1 << 30;
 

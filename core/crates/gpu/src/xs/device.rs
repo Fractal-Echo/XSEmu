@@ -638,7 +638,12 @@ unsafe extern "system" fn create_committed(
         let (Some(heap), Some(desc)) = (unsafe { heap.as_ref() }, unsafe { desc.as_ref() }) else { return E_INVALIDARG };
         // SAFETY: as above.
         let clear = unsafe { clear.as_ref() };
-        hand_resource(Resource::committed(me(p), *heap, D3D12_HEAP_FLAGS(heap_flags as i32), *desc, state, clear), iid, out)
+        let in_title_memory = || allocation(p, desc);
+        hand_resource(
+            Resource::committed(me(p), *heap, D3D12_HEAP_FLAGS(heap_flags as i32), *desc, state, clear, in_title_memory),
+            iid,
+            out,
+        )
     })();
     // SAFETY: the title's inputs, read only to describe a failure.
     super::failures::failed(hr, "ID3D12Device::CreateCommittedResource/CreateCommittedResourceX", || {

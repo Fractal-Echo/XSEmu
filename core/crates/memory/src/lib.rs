@@ -13,6 +13,7 @@ mod protect;
 #[cfg(windows)]
 mod region;
 pub mod sections;
+pub mod title_alloc;
 pub mod tracking;
 pub mod watch;
 
