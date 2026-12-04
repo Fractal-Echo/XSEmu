@@ -248,13 +248,12 @@ impl Host {
         let mut total = 0u64;
         for (r, pages) in textures {
             let Some(tracked) = &r.inner.fill else { continue };
-            let Some((surface, footprints, end, whole)) = plan(device, &r.inner, pages.as_deref(), total) else { continue };
+            let Some((surface, footprints, end)) = plan(device, &r.inner, pages.as_deref(), total) else { continue };
             if footprints.is_empty() {
                 continue;
             }
             total = end;
-            let copy = (!whole).then(|| readable_copy(r.inner.address, surface.size()));
-            plans.push((r, tracked.states(), surface, footprints, copy));
+            plans.push((r, tracked.states(), surface, footprints));
         }
         if plans.is_empty() {
             return Ok(());
@@ -266,15 +265,13 @@ impl Host {
         unsafe { upload.Map(0, None, Some(&mut at))? };
         // SAFETY: the mapping is `total` bytes and nothing else uses it until the copy is recorded.
         let out = unsafe { std::slice::from_raw_parts_mut(at.cast::<u8>(), total as usize) };
+        #[cfg(test)]
+        between_plan_and_untile(plans.iter().map(|(r, ..)| r.inner.address));
         let untiling = std::time::Instant::now();
-        for (r, _, surface, footprints, copy) in &plans {
-            let tiled = match copy {
-                Some(copy) => copy.as_slice(),
-                // SAFETY: `plan` found every byte under the texture readable.
-                None => unsafe { std::slice::from_raw_parts(r.inner.address as *const u8, surface.size() as usize) },
-            };
+        for (r, _, surface, footprints) in &plans {
+            let copy = readable_copy(r.inner.address, surface.size());
             for (_, _, rows) in footprints {
-                if !untile::untile(surface, tiled, rows, out) {
+                if !untile::untile(surface, &copy, rows, out) {
                     failures::failed(E_INVALIDARG, SITE, || format!("texture at {:#x}, {rows:?}", r.inner.address));
                 }
             }
@@ -286,7 +283,7 @@ impl Host {
         let (allocator, list) = unsafe {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-            for (r, states, _, footprints, _) in &plans {
+            for (r, states, _, footprints) in &plans {
                 let host = &r.inner.host;
                 let subresources: Vec<u32> = footprints.iter().map(|(i, ..)| *i).collect();
                 let to = transitions(host, states, &subresources, true);
@@ -338,7 +335,7 @@ fn plan(
     r: &Resource,
     pages: Option<&[u64]>,
     base: u64,
-) -> Option<(Surface, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, Rows)>, u64, bool)> {
+) -> Option<(Surface, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, Rows)>, u64)> {
     let surface = match states::texture_surface(console_desc(&r.desc)) {
         Ok(s) if untile::supported(&s) => s,
         Ok(_) => {
@@ -357,7 +354,6 @@ fn plan(
         }
     };
     xsemu_memory::commit::range(r.address, surface.size());
-    let whole = readable(r.address, surface.size());
     // SAFETY: a valid resource.
     let desc = unsafe { r.host.GetDesc() };
     let mips = u32::from(desc.MipLevels);
@@ -389,14 +385,38 @@ fn plan(
         };
         each.push((i, f, to));
     }
-    Some((surface, each, end, whole))
+    Some((surface, each, end))
+}
+
+/// A test's step between a fill's plan and its untile, for the fill of the texture at its address.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+pub(super) static BETWEEN_PLAN_AND_UNTILE: std::sync::Mutex<Option<(u64, Box<dyn FnOnce() + Send>)>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn between_plan_and_untile(mut addresses: impl Iterator<Item = u64>) {
+    let mut step = BETWEEN_PLAN_AND_UNTILE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, _)) = &*step
+        && addresses.any(|a| a == *at)
+        && let Some((_, step)) = step.take()
+    {
+        step();
+    }
 }
 
 /// The `len` bytes at `address`, with zeros for the pages the Core can't read (not committed, or
 /// not readable to the host); once they are, write tracking sees them as written and the texture
-/// is filled again.
+/// is filled again. Copied by calls that fail instead of faulting, since the title's other threads
+/// can unmap a texture's pages while its fill is planned and untiled: one call for the whole
+/// range, else a call a page.
 fn readable_copy(address: u64, len: u64) -> Vec<u8> {
     let mut bytes = vec![0_u8; len as usize];
+    // SAFETY: copies `len` bytes of this process into `bytes`, which holds that many; the call
+    // fails instead of faulting where a page can't be read.
+    if unsafe { ReadProcessMemory(GetCurrentProcess(), address as *const c_void, bytes.as_mut_ptr().cast(), bytes.len(), None) }.is_ok() {
+        return bytes;
+    }
+    bytes.fill(0);
     let mut at = address;
     while at < address + len {
         let next = ((at & !(PAGE - 1)) + PAGE).min(address + len);

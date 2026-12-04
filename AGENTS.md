@@ -77,7 +77,7 @@ changed in F3 becomes the game's Console choice (`LaunchConfig::prepareCoreSetti
 | [`core/crates/kernel/`](core/crates/kernel/AGENTS.md) | The console OS surface: where each import is answered, starting the images and their TLS, and the Core's own Windows functions. |
 | [`core/crates/shader/`](core/crates/shader/AGENTS.md) | Console shaders to DXIL: containers, the GFX10 instruction set, the IR, DXIL out, the translator and the census. |
 | [`core/crates/input/`](core/crates/input/AGENTS.md) | GameInput: the PC's behind the console's interface, or the Core's own with no devices; scripted input (`--input-script`): a gamepad and keyboard of the Core's own, pressed by a script on the run's clock. |
-| [`core/crates/audio/`](core/crates/audio/AGENTS.md) | Audio (Phase 7): the console's audio hardware in software: the APU heap, SHAPE's contexts, the audio coprocessor, XMA2 decoding, `xapu` (Opus and rate conversion) and `chad` (the DSP's convolution). |
+| [`core/crates/audio/`](core/crates/audio/AGENTS.md) | Audio (Phase 7): the console's audio hardware in software: the APU heap, SHAPE's contexts, the audio coprocessor, XMA2 decoding, `xapu` (Opus and rate conversion), `chad` (the DSP's convolution), the title's audio endpoint with spatial sound, and the mixer and output. |
 | [`core/crates/storage/`](core/crates/storage/AGENTS.md) | The console's DirectStorage (`xcrdapi`): the Core's own, reading title files and memory on its own I/O threads. |
 
 Rules for the Core:
