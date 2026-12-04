@@ -109,6 +109,70 @@ pub fn access(code: u32, params: &[usize]) -> Option<(Access, u64)> {
     Some((kind, *params.get(1)? as u64))
 }
 
+/// What a C++ exception threw, from its record's parameters as MSVC's runtime raises it (a magic number, the
+/// object, its throw information and the image base that information is relative to) and the memory `read` gives
+/// back: the types a handler could catch it as, most derived first, and what a `std::exception` says. `None` for
+/// another exception or a record it can't follow.
+pub fn thrown(params: &[usize], read: impl Fn(u64, usize) -> Option<Vec<u8>>) -> Option<String> {
+    const MAGIC: [usize; 4] = [0x1993_0520, 0x1993_0521, 0x1993_0522, 0x0199_4000];
+    let (object, info) = (*params.get(1)? as u64, *params.get(2)? as u64);
+    if !MAGIC.contains(params.first()?) || info == 0 {
+        return None;
+    }
+    let base = params.get(3).map_or(0, |&b| b as u64);
+    let u32_at = |at: u64| read(at, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let rva = |at: u64| u32_at(at).map(|r| base.wrapping_add(u64::from(r)));
+    let types = rva(info + 12)?;
+    let count = u32_at(types)?.min(16);
+    let mut names = Vec::new();
+    for i in 0..u64::from(count) {
+        let Some(descriptor) = rva(types + 4 + 4 * i).and_then(|catchable| rva(catchable + 4)) else { continue };
+        if let Some(name) = c_string(&read, descriptor + 16, 256) {
+            names.push(demangled(&name));
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let mut text = names.join(", ");
+    if names.iter().any(|n| n == "std::exception") {
+        let what =
+            read(object + 8, 8).map(|b| u64::from_le_bytes(b[..8].try_into().unwrap_or_default())).and_then(|at| c_string(&read, at, 512));
+        if let Some(what) = what {
+            text.push_str(&format!(": \"{what}\""));
+        }
+    }
+    Some(text)
+}
+
+/// The NUL-terminated string at `at`, at most `max` bytes, read a byte at a time so a string ending before an
+/// unreadable page still reads.
+fn c_string(read: &impl Fn(u64, usize) -> Option<Vec<u8>>, at: u64, max: usize) -> Option<String> {
+    if at == 0 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    for i in 0..max as u64 {
+        match read(at + i, 1)?.first().copied()? {
+            0 => return Some(String::from_utf8_lossy(&bytes).into_owned()),
+            b => bytes.push(b),
+        }
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A type descriptor's name (`.?AVruntime_error@std@@`) as C++ writes it (`std::runtime_error`); a name of another
+/// shape stays as it is.
+fn demangled(name: &str) -> String {
+    let Some(inner) = name.strip_prefix(".?AV").or_else(|| name.strip_prefix(".?AU")).and_then(|n| n.strip_suffix("@@")) else {
+        return name.to_string();
+    };
+    if inner.contains(['?', '$']) {
+        return name.to_string();
+    }
+    inner.split('@').rev().collect::<Vec<_>>().join("::")
+}
+
 /// A file name without its folders, so a message never carries a user's paths.
 /// A return address as a line shows it: by module and offset in a module the host loaded, else
 /// as it is (the title's images, which the Core maps itself).
@@ -133,7 +197,7 @@ mod win {
     use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, HLOCAL, HMODULE, LocalFree, WAIT_OBJECT_0};
     use windows::Win32::Storage::FileSystem::WriteFile;
     use windows::Win32::System::Diagnostics::Debug::{
-        CONTEXT, CONTEXT_FULL_AMD64, EXCEPTION_POINTERS, GetThreadContext, RtlLookupFunctionEntry, RtlVirtualUnwind,
+        CONTEXT, CONTEXT_FULL_AMD64, EXCEPTION_POINTERS, GetThreadContext, ReadProcessMemory, RtlLookupFunctionEntry, RtlVirtualUnwind,
         SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
     };
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
@@ -142,8 +206,8 @@ mod win {
     };
     use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
     use windows::Win32::System::Threading::{
-        CreateEventW, GetCurrentThreadId, GetCurrentThreadStackLimits, GetThreadDescription, ResumeThread, SuspendThread,
-        WaitForSingleObject,
+        CreateEventW, GetCurrentProcess, GetCurrentThreadId, GetCurrentThreadStackLimits, GetThreadDescription, ResumeThread,
+        SuspendThread, WaitForSingleObject,
     };
     use windows::core::PCWSTR;
     use xsemu_telemetry::thread::Role;
@@ -218,6 +282,9 @@ mod win {
             thread: thread_name(),
         };
         report(code, &fault.to_string());
+        if let Some(what) = super::thrown(&record.ExceptionInformation[..count], read_own) {
+            eprintln!("xsemu-core: crash: threw {what}");
+        }
         // SAFETY: the context the system passed, valid for the call.
         if let Some(context) = unsafe { info.as_ref().and_then(|i| i.ContextRecord.as_ref()) } {
             let frames: Vec<String> = stack(*context, 24).iter().map(|f| format!("0x{f:x}")).collect();
@@ -231,6 +298,14 @@ mod win {
         });
         eprintln!("xsemu-core: crash: {count} other threads");
         CONTINUE_SEARCH
+    }
+
+    /// `len` bytes of this process's memory at `at`, or `None` where they aren't readable, without faulting.
+    fn read_own(at: u64, len: usize) -> Option<Vec<u8>> {
+        let mut out = vec![0u8; len];
+        // SAFETY: reads this process's own memory into a buffer of `len` bytes; an unreadable page fails the call.
+        unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const core::ffi::c_void, out.as_mut_ptr().cast(), len, None) }.ok()?;
+        Some(out)
     }
 
     /// A thread context where the host's functions store it: they save and restore the vector
@@ -474,6 +549,31 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A C++ exception names the types it can be caught as and what a `std::exception` says, read through the
+    /// image-relative throw information MSVC's runtime raises it with; another exception names nothing.
+    #[test]
+    fn a_cxx_exception_names_what_it_threw() {
+        let mut memory = std::collections::HashMap::<u64, u8>::new();
+        let mut put = |at: u64, bytes: &[u8]| {
+            for (i, b) in bytes.iter().enumerate() {
+                memory.insert(at + i as u64, *b);
+            }
+        };
+        let base = 0x1000_0000u64;
+        put(base + 0x100, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x02, 0, 0]);
+        put(base + 0x200, &[2, 0, 0, 0, 0x00, 0x03, 0, 0, 0x40, 0x03, 0, 0]);
+        put(base + 0x300, &[0, 0, 0, 0, 0x00, 0x04, 0, 0]);
+        put(base + 0x340, &[0, 0, 0, 0, 0x00, 0x05, 0, 0]);
+        put(base + 0x410, b".?AVruntime_error@std@@\0");
+        put(base + 0x510, b".?AVexception@std@@\0");
+        put(0x2000_0008, &0x3000_0000u64.to_le_bytes());
+        put(0x3000_0000, b"out of slots\0");
+        let read = |at: u64, len: usize| (0..len as u64).map(|i| memory.get(&(at + i)).copied()).collect::<Option<Vec<u8>>>();
+        let params = [0x1993_0520, 0x2000_0000, (base + 0x100) as usize, base as usize];
+        assert_eq!(thrown(&params, read).as_deref(), Some("std::runtime_error, std::exception: \"out of slots\""));
+        assert_eq!(thrown(&[1, 0x2000_0000, (base + 0x100) as usize, base as usize], read), None);
+        assert_eq!(demangled(".?AV?$basic_string@DU?$char_traits@D@std@@@std@@"), ".?AV?$basic_string@DU?$char_traits@D@std@@@std@@");
+    }
 
     #[test]
     #[cfg(windows)]
