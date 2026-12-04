@@ -105,7 +105,7 @@ fn compile_cost() {
     let list = std::fs::read_to_string(list).expect("the list");
     let nonce = std::process::id().wrapping_mul(2654435761);
     let kept = std::env::temp_dir().join(format!("xsemu-compile-cost-{}", std::process::id()));
-    crate::xs::pipeline_cache::set_folder(Some(kept.clone())).expect("a folder for the compiled pipelines");
+    crate::xs::pipeline_cache::set_folder(Some(kept.clone()), &device.gpu.driver_identity()).expect("a folder for the compiled pipelines");
     let (mut total, mut total_again, mut count) = (0.0, 0.0, 0);
     for (n, path) in list.lines().filter(|l| !l.trim().is_empty()).enumerate() {
         let file = std::fs::read(path.trim()).expect("a capture");
@@ -121,6 +121,6 @@ fn compile_cost() {
         }
     }
     println!("compiled {count}: {total:.0} ms, {total_again:.0} ms from the kept forms; {}", crate::xs::pipeline_cache::describe());
-    crate::xs::pipeline_cache::set_folder(None).expect("no folder");
+    crate::xs::pipeline_cache::set_folder(None, &[]).expect("no folder");
     let _ = std::fs::remove_dir_all(kept);
 }

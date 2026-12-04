@@ -1,9 +1,9 @@
 //! The compiled-pipeline cache: each host pipeline's compiled form, as the driver hands it out (`GetCachedBlob`),
 //! kept in a folder on the PC under a digest of everything its description holds (each stage's DXIL and the rest of
-//! the description, the pointers in it left out), so the next launch gives it back to the driver (`CachedPSO`) instead
+//! the description, the pointers in it left out) and the adapter and driver it was compiled by, so the next launch gives it back to the driver (`CachedPSO`) instead
 //! of having it compile the pipeline again. One file per pipeline, written once beside it and renamed into place, so a
 //! run that is stopped part way keeps every pipeline it finished. A file that doesn't read back, or whose digest doesn't
-//! match its bytes, is a miss; a blob the driver turns down (another driver or adapter) is compiled again and kept
+//! match its bytes, is a miss; a blob the driver turns down anyway is compiled again and kept
 //! over the old one; a file that can't be written is counted, never an error. The driver's own caches are its own:
 //! this one lives in the run's sandbox. Plain Rust.
 
@@ -34,12 +34,16 @@ pub static STATS: Stats = Stats {
 };
 
 static FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// The adapter and driver the kept forms are for, which every key holds.
+static HOST: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
-/// Keeps compiled pipelines in `folder` from now on (made if missing), or stops with `None`.
-pub fn set_folder(folder: Option<PathBuf>) -> std::io::Result<()> {
+/// Keeps compiled pipelines in `folder` from now on (made if missing), or stops with `None`; `host` names the adapter
+/// and driver (`Gpu::driver_identity`), so another one's forms are never looked up.
+pub fn set_folder(folder: Option<PathBuf>, host: &[u8]) -> std::io::Result<()> {
     if let Some(f) = &folder {
         std::fs::create_dir_all(f)?;
     }
+    *HOST.lock().unwrap_or_else(|e| e.into_inner()) = host.to_vec();
     *FOLDER.lock().unwrap_or_else(|e| e.into_inner()) = folder;
     Ok(())
 }
@@ -49,10 +53,11 @@ pub fn enabled() -> bool {
     FOLDER.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
-/// The key of a pipeline whose description is made of `parts`.
+/// The key of a pipeline whose description is made of `parts`, on the adapter and driver `set_folder` was given.
 pub fn key(parts: &[&[u8]]) -> [u8; 16] {
-    let mut data = Vec::with_capacity(parts.iter().map(|p| p.len() + 8).sum());
-    for p in parts {
+    let host = HOST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut data = Vec::with_capacity(host.len() + parts.iter().map(|p| p.len() + 8).sum::<usize>());
+    for p in std::iter::once(&host[..]).chain(parts.iter().copied()) {
         data.extend_from_slice(&(p.len() as u64).to_le_bytes());
         data.extend_from_slice(p);
     }
@@ -127,6 +132,9 @@ pub fn describe() -> String {
 mod tests {
     use super::*;
 
+    /// The folder and the host are the process's: tests that set or read them take turns.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_kept_blob_reads_back_and_a_torn_or_altered_one_is_a_miss() {
         let file = encode(b"compiled");
@@ -140,19 +148,23 @@ mod tests {
 
     #[test]
     fn keys_tell_apart_parts_that_join_to_the_same_bytes() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         assert_ne!(key(&[b"ab", b"c"]), key(&[b"a", b"bc"]));
         assert_eq!(key(&[b"ab", b"c"]), key(&[b"ab", b"c"]));
     }
 
     #[test]
     fn a_stored_blob_loads_from_the_folder() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("xsemu-pipeline-cache-test-{}", std::process::id()));
-        set_folder(Some(dir.clone())).unwrap();
+        set_folder(Some(dir.clone()), b"adapter, driver 1").unwrap();
         let k = key(&[b"pipeline"]);
         store(&k, b"blob");
         assert_eq!(load(&k).as_deref(), Some(&b"blob"[..]));
         assert_eq!(load(&key(&[b"other"])), None);
-        set_folder(None).unwrap();
+        set_folder(Some(dir.clone()), b"adapter, driver 2").unwrap();
+        assert_ne!(key(&[b"pipeline"]), k, "another driver's forms are under other keys");
+        set_folder(None, &[]).unwrap();
         assert_eq!(load(&k), None);
         std::fs::remove_dir_all(dir).unwrap();
     }

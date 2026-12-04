@@ -207,7 +207,7 @@ fn main_loop(
                     eprintln!("xsemu-core: gpu.shader_cache: {e}");
                 }
                 let folder = std::path::absolute(sandbox.join("xsemu-pipeline-cache"));
-                if let Err(e) = folder.and_then(|f| xsemu_gpu::xs::pipeline_cache::set_folder(Some(f))) {
+                if let Err(e) = folder.and_then(|f| xsemu_gpu::xs::pipeline_cache::set_folder(Some(f), &gpu.driver_identity())) {
                     eprintln!("xsemu-core: gpu.shader_cache: {e}");
                 }
             }
