@@ -1074,7 +1074,7 @@ mod resources {
 
     /// A texture the title placed over an older one it keeps owns their pages: once they are written, the older one
     /// gives its tiles back instead of taking the newer one's bytes, and takes them again, with what the pages hold
-    /// then, once the newer one goes.
+    /// then, once it's used again or the texture used after it goes.
     #[test]
     fn a_texture_placed_over_an_older_one_takes_its_tiles_once_their_pages_are_written() {
         const SIDE: u32 = 512;
@@ -1126,12 +1126,21 @@ mod resources {
         write(0x22);
         submit();
         assert!(!old_tiles.mapped(0), "the pages written are the newer texture's");
-        assert!(new.inner.reserved().unwrap().mapped(0));
+        let new_tiles = new.inner.reserved().unwrap();
+        assert!(new_tiles.mapped(0));
 
-        drop(newer);
+        old.inner.device.inner.fills.touch(&old.inner);
         submit();
-        assert_eq!(old_tiles.bytes(), 16 * TILE, "with the newer texture gone, its pages are the older one's again");
+        assert_eq!(old_tiles.bytes(), 16 * TILE, "used again, the older texture takes its tiles again");
+        write(0x33);
+        submit();
+        assert!(old_tiles.mapped(0));
+        assert!(!new_tiles.mapped(0), "and the pages written since are its own");
+
         drop(older);
+        submit();
+        assert_eq!(new_tiles.bytes(), 16 * TILE, "with the texture used after it gone, its pages are the newer one's again");
+        drop(newer);
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 

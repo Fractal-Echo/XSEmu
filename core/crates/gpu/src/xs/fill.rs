@@ -156,7 +156,7 @@ enum Want {
 #[derive(Default)]
 pub struct Fills {
     pending: Mutex<Vec<Pending>>,
-    /// Filled textures, whose pages are watched, in the order of their last use.
+    /// Filled textures, whose pages are watched, and those waiting for their first fill, in the order of their last use.
     watched: Mutex<Cover<Pending>>,
     /// Textures with the bytes of theirs no newer texture is over any more, filled where they have no tiles.
     bare: Mutex<Vec<(Pending, Range<u64>)>>,
@@ -171,6 +171,7 @@ impl Fills {
         let _scope = owner_scope(Owner::GpuObjects);
         let bytes = r.inner.fill.as_ref().map_or(0, |t| t.bytes);
         let p = Pending { raw: r.as_raw() as u64, serial: r.inner.serial, address: r.inner.address, bytes };
+        self.watched.lock().unwrap_or_else(|e| e.into_inner()).insert(p.address, p.bytes, p.serial, p);
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(p);
     }
 
@@ -179,9 +180,7 @@ impl Fills {
     pub fn map_for_copy(&self, device: &ID3D12Device, r: &Resource, subresources: Option<&[u32]>) {
         let Some(reserved) = r.reserved() else { return };
         let _scope = owner_scope(Owner::GpuObjects);
-        if let Some(t) = &r.fill {
-            self.watched.lock().unwrap_or_else(|e| e.into_inner()).touch(r.address, t.bytes, r.serial);
-        }
+        self.touch(r);
         let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
         if host.is_none() {
             *host = Host::new(device, &self.tiles).inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: the texture fill queue: {e}")).ok();
@@ -211,6 +210,7 @@ impl Fills {
     /// A filled texture over `[address, address + bytes)` is gone: the older textures it was over take tiles again
     /// where their pages are mapped, at the next submit.
     pub fn forget(&self, address: u64, bytes: u64, serial: u64) {
+        let _scope = owner_scope(Owner::GpuObjects);
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.serial != serial);
         let under = self.watched.lock().unwrap_or_else(|e| e.into_inner()).remove(address, bytes, serial);
         if !under.is_empty() {
@@ -218,16 +218,16 @@ impl Fills {
         }
     }
 
-    /// A view names `r` again: it's used after every other texture, and takes tiles again where newer ones were
-    /// over it.
-    pub fn touch(&self, r: &ComPtr<Resource>) {
-        let res = &r.inner;
-        let Some(t) = &res.fill else { return };
-        if !self.watched.lock().unwrap_or_else(|e| e.into_inner()).touch(res.address, t.bytes, res.serial) || res.reserved().is_none() {
+    /// A view or a copy uses `r` again: it's used after every other texture, and where newer ones were over it, it
+    /// takes tiles again at the next submit, filled from its pages.
+    pub fn touch(&self, r: &Resource) {
+        let _scope = owner_scope(Owner::GpuObjects);
+        let Some(t) = &r.fill else { return };
+        let Some(p) = self.watched.lock().unwrap_or_else(|e| e.into_inner()).touch(r.address, t.bytes, r.serial) else { return };
+        if r.reserved().is_none() {
             return;
         }
-        let p = Pending { raw: r.as_raw() as u64, serial: res.serial, address: res.address, bytes: t.bytes };
-        self.bare.lock().unwrap_or_else(|e| e.into_inner()).push((p, res.address..res.address + t.bytes));
+        self.bare.lock().unwrap_or_else(|e| e.into_inner()).push((p, r.address..r.address + t.bytes));
     }
 
     /// Fills every texture placed since the last submit and every one whose pages were written
@@ -273,11 +273,6 @@ impl Fills {
             let pages = (bytes.start & !(PAGE - 1)..bytes.end).step_by(PAGE as usize).collect();
             due.push((r, Want::Bare(pages)));
         }
-        let mut watched = self.watched.lock().unwrap_or_else(|e| e.into_inner());
-        for p in fresh {
-            watched.insert(p.address, p.bytes, p.serial, p);
-        }
-        drop(watched);
         let mut counted = Counted { started, taking: started.elapsed(), textures: 0, pages: pages.len() as u64 };
         if host.is_none() && !due.is_empty() {
             *host = Host::new(device, &self.tiles).inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: the texture fill queue: {e}")).ok();

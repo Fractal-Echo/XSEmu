@@ -216,19 +216,18 @@ impl<T: Copy> Cover<T> {
             .collect()
     }
 
-    /// A texture is used again, after every other: whether one used after it was over it till now.
-    pub fn touch(&mut self, start: u64, bytes: u64, serial: u64) -> bool {
-        let Some(e) = self.get(start, bytes, serial) else { return false };
+    /// A texture is used again, after every other: what it holds for it when one used after it was over it till now.
+    pub fn touch(&mut self, start: u64, bytes: u64, serial: u64) -> Option<T> {
+        let e = self.get(start, bytes, serial)?;
         let (end, used) = (e.end, e.used);
         if !self.reaching(start, end).any(|(_, e)| e.used > used) {
-            return false;
+            return None;
         }
         self.clock += 1;
         let clock = self.clock;
-        if let Some(e) = self.classes[Self::class(bytes)].get_mut(&(start, serial)) {
-            e.used = clock;
-        }
-        true
+        let e = self.classes[Self::class(bytes)].get_mut(&(start, serial))?;
+        e.used = clock;
+        Some(e.value)
     }
 
     /// Whether every byte of `bytes` is under textures used after the one at `[start, start + len)`.
@@ -640,11 +639,11 @@ mod tests {
         c.insert(0, 0x20000, 1, 1);
         c.insert(0, 0x20000, 2, 2);
         assert!(c.covered(0, 0x20000, 1, 0..0x20000));
-        assert!(!c.touch(0, 0x20000, 2), "nothing used after the newest");
-        assert!(c.touch(0, 0x20000, 1));
+        assert_eq!(c.touch(0, 0x20000, 2), None, "nothing used after the newest");
+        assert_eq!(c.touch(0, 0x20000, 1), Some(1));
         assert!(!c.covered(0, 0x20000, 1, 0..0x20000));
         assert!(c.covered(0, 0x20000, 2, 0..0x20000));
-        assert!(!c.touch(0, 0x20000, 7), "a texture it doesn't hold");
+        assert_eq!(c.touch(0, 0x20000, 7), None, "a texture it doesn't hold");
     }
 
     #[test]
