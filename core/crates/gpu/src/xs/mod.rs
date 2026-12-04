@@ -55,6 +55,7 @@ pub mod pages;
 #[cfg(windows)]
 mod pipeline;
 pub mod pipeline_stats;
+pub mod planes;
 #[cfg(windows)]
 mod queue;
 pub mod rawviews;

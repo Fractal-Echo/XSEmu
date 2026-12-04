@@ -33,6 +33,8 @@ pub struct Title {
 pub struct Exe {
     pub path: PathBuf,
     pub base: u64,
+    /// Its size in memory.
+    pub len: u64,
     pub exports: ExportTable,
 }
 
@@ -44,11 +46,22 @@ pub fn install(binder: Binder) -> Result<&'static Title, String> {
     let title = TITLE.get_or_init(|| fresh.take().expect("taken once"));
     xsemu_memory::pages::install(crate::xmem::remap);
     xsemu_memory::title_alloc::install(crate::xmem::title_alloc_hooks());
+    xsemu_telemetry::thread::name_places(place);
     if fresh.is_some() { Err("a title is already installed".into()) } else { Ok(title) }
 }
 
 pub fn get() -> Option<&'static Title> {
     TITLE.get()
+}
+
+/// Where `at` is in the title's images: the image's file name and the offset in it.
+fn place(at: u64) -> Option<String> {
+    let title = get()?;
+    let exe = title.exe().filter(|e| (e.base..e.base + e.len).contains(&at));
+    match exe {
+        Some(e) => Some(format!("{}+{:#x}", e.path.file_name()?.to_string_lossy(), at - e.base)),
+        None => title.binder.title().place(at),
+    }
 }
 
 impl Title {

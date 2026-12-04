@@ -52,6 +52,9 @@ pub struct Named {
     pub tid: u64,
     pub name: String,
     pub role: Role,
+    /// What the thread runs, where its OS start address is the Core's own (a title thread's
+    /// routine); 0 otherwise.
+    pub start: u64,
 }
 
 /// A registered thread and a handle to it with every access (Windows; 0 elsewhere), which its
@@ -69,12 +72,89 @@ fn registry() -> std::sync::MutexGuard<'static, Vec<Entry>> {
 
 /// Registers the calling thread until the guard drops.
 pub fn register_current(name: &str, role: Role) -> Registration {
+    register_current_running(name, role, 0)
+}
+
+/// [`register_current`] for a thread whose OS start address is the Core's own: `start` is what it
+/// runs (a title thread's routine), which names it while it has no name of its own.
+pub fn register_current_running(name: &str, role: Role, start: u64) -> Registration {
     let tid = crate::sys::current_tid();
     let handle = crate::sys::current_thread();
     let mut r = registry();
     forget(&mut r, tid);
-    r.push(Entry { named: Named { tid, name: name.to_owned(), role }, handle });
+    r.push(Entry { named: Named { tid, name: name.to_owned(), role, start }, handle });
     Registration { tid, _not_send: std::marker::PhantomData }
+}
+
+/// Every thread of the process with a handle of its own to it, taken on the thread itself as it
+/// starts (the platform's thread-start hook in `sys`), whoever started it: a confined process can't
+/// open its threads by id, so this is how the sampler reads the title's and the PC runtime's.
+#[cfg(windows)]
+static STARTED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+#[cfg(windows)]
+fn started() -> std::sync::MutexGuard<'static, Vec<(u64, u64)>> {
+    STARTED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The calling thread starts: keeps a handle to it until it ends.
+#[cfg(windows)]
+pub(crate) fn thread_started() {
+    let tid = crate::sys::current_tid();
+    let handle = crate::sys::current_thread();
+    let mut s = started();
+    drop_started(&mut s, tid);
+    s.push((tid, handle));
+}
+
+/// The calling thread ends.
+#[cfg(windows)]
+pub(crate) fn thread_ended() {
+    let tid = crate::sys::current_tid();
+    drop_started(&mut started(), tid);
+}
+
+#[cfg(windows)]
+fn drop_started(s: &mut Vec<(u64, u64)>, tid: u64) {
+    s.retain(|&(t, handle)| {
+        if t == tid {
+            crate::sys::close_thread(handle);
+        }
+        t != tid
+    });
+}
+
+/// The threads with a handle from their start or their registration: every thread of the process
+/// that started after the executable loaded. Once the process is confined, a Toolhelp snapshot no
+/// longer lists them.
+#[cfg(windows)]
+pub(crate) fn known_tids() -> Vec<u64> {
+    let mut tids: Vec<u64> = started().iter().map(|s| s.0).collect();
+    tids.extend(registry().iter().map(|e| e.named.tid));
+    tids
+}
+
+/// A handle of the caller's own to the thread `tid`, with every access, from its registration or
+/// from its start; 0 if neither has one.
+#[cfg(windows)]
+pub(crate) fn handle_of(tid: u64) -> u64 {
+    if let Some(e) = registry().iter().find(|e| e.named.tid == tid && e.handle != 0) {
+        return crate::sys::duplicate_thread(e.handle);
+    }
+    started().iter().find(|s| s.0 == tid).map_or(0, |s| crate::sys::duplicate_thread(s.1))
+}
+
+/// Names addresses in title code, which no host module holds; the kernel installs it.
+static PLACES: std::sync::OnceLock<fn(u64) -> Option<String>> = std::sync::OnceLock::new();
+
+pub fn name_places(f: fn(u64) -> Option<String>) {
+    let _ = PLACES.set(f);
+}
+
+/// Where the code at `at` is: `module+0xoffset` in a title image or a host module, else the
+/// address.
+pub(crate) fn place(at: u64) -> String {
+    PLACES.get().and_then(|f| f(at)).or_else(|| crate::sys::module_at(at)).unwrap_or_else(|| format!("{at:#x}"))
 }
 
 pub struct Registration {
@@ -198,5 +278,27 @@ mod tests {
         done_tx.send(()).unwrap();
         h.join().unwrap();
         assert!(registered().iter().all(|n| n.tid != tid));
+    }
+
+    #[test]
+    fn a_registered_thread_can_be_read_by_its_handle() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let h = std::thread::spawn(move || {
+            let _r = register_current_running("test/running", Role::Title, 0x1234);
+            tx.send(crate::sys::current_tid()).unwrap();
+            done_rx.recv().unwrap();
+        });
+        let tid = rx.recv().unwrap();
+        let seen = registered().into_iter().find(|n| n.tid == tid).unwrap();
+        assert_eq!((seen.role, seen.start), (Role::Title, 0x1234));
+        #[cfg(windows)]
+        {
+            let handle = handle_of(tid);
+            assert_ne!(handle, 0);
+            crate::sys::close_thread(handle);
+        }
+        done_tx.send(()).unwrap();
+        h.join().unwrap();
     }
 }
