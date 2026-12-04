@@ -1,13 +1,17 @@
 //! A lever, not a check (ignored): what the host's compiler takes for captured pipelines. `XSEMU_COMPILE_LIST` names
 //! a file of `.xsp` captures (`gpu.capture_shaders`), one path a line; each is built on the hardware adapter as
-//! the Core builds a serialized pipeline (its programs translated without a title root signature to fit), each stage's
-//! DXIL given a part of its own so the driver's cache can't have it, and its compile timed.
+//! the Core builds a serialized pipeline (its programs translated without a title root signature to fit), and its
+//! compile timed. Each module carries a nonce in its `llvm.ident` (`XSEMU_COMPILE_NONCE`, 0 for none; by default one of
+//! the run's own), so the driver's cache, which keys on the module and not the container's other parts, hasn't seen it.
 //! `XSEMU_COMPILE_COUNT` stops after that many are built, past the ones the translator refuses. One line per capture:
 //! milliseconds, the milliseconds of building it again from the compiled form the pipeline cache kept (in a folder of
-//! its own), then each stage and its DXIL bytes. Run it on a PC with the GPU in question:
+//! its own), then each stage and its DXIL bytes. `XSEMU_COMPILE_THREADS` (`4,18`) then builds the ones built, translated
+//! afresh under a nonce of the pass's own and compiled unseen, on that many threads at once, one line each with the
+//! wall-clock time, the compile milliseconds summed over the threads and the most private bytes the process added. Run it on a PC with the GPU in question:
 //! `XSEMU_TEST_HARDWARE=1 XSEMU_COMPILE_LIST=list.txt cargo test --release -p xsemu-gpu compile_cost -- --ignored --nocapture`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use super::{GraphicsRecipe, Stage, StageRecipe, Stages, compute_pipeline, graphics_root, host_root, kept, stream_pipeline, translated};
@@ -17,27 +21,7 @@ use crate::xs::device::Device;
 use crate::xs::entry::tests::title_device;
 use crate::xs::{graphics, serialized};
 use xsemu_shader::container::StageIo;
-
-/// `container` with a `PRIV` part holding `nonce`, signed again.
-fn unseen(container: &[u8], nonce: u32) -> Vec<u8> {
-    let u32_at = |at: usize| u32::from_le_bytes(container[at..at + 4].try_into().expect("a container header"));
-    let count = u32_at(28) as usize;
-    let header = 32 + 4 * count;
-    let mut out = container[..28].to_vec();
-    out.extend_from_slice(&(count as u32 + 1).to_le_bytes());
-    for i in 0..count {
-        out.extend_from_slice(&(u32_at(32 + 4 * i) + 4).to_le_bytes());
-    }
-    out.extend_from_slice(&(container.len() as u32 + 4).to_le_bytes());
-    out.extend_from_slice(&container[header..]);
-    out.extend_from_slice(b"PRIV");
-    out.extend_from_slice(&4u32.to_le_bytes());
-    out.extend_from_slice(&nonce.to_le_bytes());
-    let size = out.len() as u32;
-    out[24..28].copy_from_slice(&size.to_le_bytes());
-    xsemu_shader::dxil::container::sign(&mut out);
-    out
-}
+use xsemu_telemetry::thread::Role;
 
 fn recipe(stage: Stage, native: xsemu_shader::container::NativeProgram, params: Option<Vec<(u8, u8)>>) -> (Stage, StageRecipe) {
     let named = format!("the serialized {} program", stage.name());
@@ -48,7 +32,7 @@ fn recipe(stage: Stage, native: xsemu_shader::container::NativeProgram, params: 
 type Cost = (f64, Vec<(&'static str, usize)>);
 
 /// The pipeline in `file` built on `device` and timed.
-fn cost(device: &Device, file: &[u8], nonce: u32) -> Result<Cost, String> {
+fn cost(device: &Device, file: &[u8]) -> Result<Cost, String> {
     let host = &device.gpu.device;
     match Pipeline::decode(file)? {
         Pipeline::Compute { registers, metadata, code } => {
@@ -57,10 +41,10 @@ fn cost(device: &Device, file: &[u8], nonce: u32) -> Result<Cost, String> {
             let named = "the serialized compute program".to_string();
             let s = StageRecipe { native: Arc::new(native), params: None, attributes: Vec::new(), named };
             let program = translated(device, &s).map_err(|(_, why)| why)?;
-            let dxil = unseen(&program.dxil, nonce);
+            let dxil = &program.dxil;
             let root = host_root(device).map_err(|hr| format!("the root signature: {hr:#x}"))?;
             let t = Instant::now();
-            compute_pipeline(host, &root, &dxil).map_err(|e| format!("the host refused it: {e}"))?;
+            compute_pipeline(host, &root, dxil).map_err(|e| format!("the host refused it: {e}"))?;
             let ms = t.elapsed().as_secs_f64() * 1e3;
             Ok((ms, vec![("compute", dxil.len())]))
         }
@@ -82,7 +66,6 @@ fn cost(device: &Device, file: &[u8], nonce: u32) -> Result<Cost, String> {
             programs.extend(s.pixel.map(|native| recipe(Stage::Pixel, native, None)));
             let recipe = GraphicsRecipe { g: kept(g), stages: Stages::new(programs, true) };
             let (_, dxil) = recipe.stages.built(device).map_err(|(_, why)| why)?;
-            let dxil: Vec<(Stage, Vec<u8>)> = dxil.iter().map(|(s, d)| (*s, unseen(d, nonce))).collect();
             let root = graphics_root(device).map_err(|hr| format!("the root signature: {hr:#x}"))?;
             let shaders: Vec<(Stage, &[u8])> = dxil.iter().map(|(s, d)| (*s, &d[..])).collect();
             let t = Instant::now();
@@ -92,6 +75,16 @@ fn cost(device: &Device, file: &[u8], nonce: u32) -> Result<Cost, String> {
             Ok((ms, dxil.iter().map(|(s, d)| (s.name(), d.len())).collect()))
         }
     }
+}
+
+/// The process's private bytes now.
+fn private_bytes() -> u64 {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+    // SAFETY: a counters struct of the size it says, for this process.
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(), c.cb) };
+    if ok.is_ok() { c.PrivateUsage as u64 } else { 0 }
 }
 
 #[test]
@@ -104,28 +97,95 @@ fn compile_cost() {
     let device = &unsafe { downcast::<Device>(d.as_raw()) }.expect("the title device").inner;
     println!("on {}", device.gpu.info.name);
     let list = std::fs::read_to_string(list).expect("the list");
-    let nonce = std::process::id().wrapping_mul(2654435761);
+    let nonce =
+        std::env::var("XSEMU_COMPILE_NONCE").ok().and_then(|n| n.parse().ok()).unwrap_or(std::process::id().wrapping_mul(2654435761) | 1);
+    xsemu_shader::testing::set_ident_nonce(nonce);
     let kept = std::env::temp_dir().join(format!("xsemu-compile-cost-{}", std::process::id()));
+    let one = crate::xs::pipeline_cache::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     crate::xs::pipeline_cache::set_folder(Some(kept.clone()), &device.gpu.driver_identity()).expect("a folder for the compiled pipelines");
-    let (mut total, mut total_again, mut count) = (0.0, 0.0, 0);
+    let (mut total, mut total_again, mut count, mut again_count) = (0.0, 0.0, 0, 0);
+    let mut built = Vec::new();
     let most: usize = std::env::var("XSEMU_COMPILE_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
     for (n, path) in list.lines().filter(|l| !l.trim().is_empty()).enumerate() {
         if count == most {
             break;
         }
         let file = std::fs::read(path.trim()).expect("a capture");
-        match cost(device, &file, nonce ^ n as u32).and_then(|cold| Ok((cold, cost(device, &file, nonce ^ n as u32)?.0))) {
-            Ok(((ms, stages), again)) => {
-                total += ms;
+        let (ms, stages) = match cost(device, &file) {
+            Ok(cold) => cold,
+            Err(why) => {
+                println!("#{n} refused: {}", why.chars().take(160).collect::<String>());
+                continue;
+            }
+        };
+        total += ms;
+        count += 1;
+        let stages: Vec<String> = stages.iter().map(|(s, b)| format!("{s} {b}")).collect();
+        match cost(device, &file) {
+            Ok((again, _)) => {
                 total_again += again;
-                count += 1;
-                let stages: Vec<String> = stages.iter().map(|(s, b)| format!("{s} {b}")).collect();
+                again_count += 1;
                 println!("#{n} {ms:.1} ms, {again:.1} ms from the kept form; {}", stages.join(" "));
             }
-            Err(why) => println!("#{n} refused: {}", why.chars().take(160).collect::<String>()),
+            Err(why) => println!("#{n} {ms:.1} ms, again failed: {}; {}", why.chars().take(120).collect::<String>(), stages.join(" ")),
         }
+        built.push(file);
     }
-    println!("compiled {count}: {total:.0} ms, {total_again:.0} ms from the kept forms; {}", crate::xs::pipeline_cache::describe());
+    println!(
+        "compiled {count}: {total:.0} ms; {again_count} of them built again from the kept forms: {total_again:.0} ms; {}",
+        crate::xs::pipeline_cache::describe()
+    );
     crate::xs::pipeline_cache::set_folder(None, &[]).expect("no folder");
     let _ = std::fs::remove_dir_all(kept);
+    drop(one);
+    let threads = std::env::var("XSEMU_COMPILE_THREADS").unwrap_or_default();
+    for (pass, threads) in threads.split(',').filter_map(|n| n.trim().parse::<usize>().ok()).enumerate() {
+        xsemu_shader::cache::forget();
+        xsemu_shader::testing::set_ident_nonce(std::process::id().wrapping_mul(2654435761) ^ (pass as u32 + 1) << 20 | 1);
+        let base = private_bytes();
+        let (done, most) = (std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicU64::new(0));
+        let (next, compiled, failed) = (AtomicUsize::new(0), std::sync::Mutex::new(0.0), AtomicUsize::new(0));
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _named = xsemu_telemetry::thread::register_current("compile-cost-memory", Role::Telemetry);
+                while !done.load(Ordering::Relaxed) {
+                    most.fetch_max(private_bytes(), Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            });
+            let workers: Vec<_> = (0..threads)
+                .map(|k| {
+                    let (next, compiled, failed, built) = (&next, &compiled, &failed, &built);
+                    s.spawn(move || {
+                        let _named = xsemu_telemetry::thread::register_current(&format!("compile-cost-{k}"), Role::ShaderCompile);
+                        loop {
+                            let n = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(file) = built.get(n) else { break };
+                            match cost(device, file) {
+                                Ok((ms, _)) => *compiled.lock().unwrap() += ms,
+                                Err(why) => {
+                                    failed.fetch_add(1, Ordering::Relaxed);
+                                    println!("#{n} on {threads} threads failed: {}", why.chars().take(160).collect::<String>());
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let joined: Vec<_> = workers.into_iter().map(|w| w.join()).collect();
+            done.store(true, Ordering::Relaxed);
+            if let Some(panicked) = joined.into_iter().find_map(Result::err) {
+                std::panic::resume_unwind(panicked);
+            }
+        });
+        let wall = t.elapsed().as_secs_f64() * 1e3;
+        let failed = failed.load(Ordering::Relaxed);
+        println!(
+            "on {threads} threads: {} built, {failed} failed, in {wall:.0} ms, {:.0} ms of compiles; private bytes {} MiB more at most",
+            built.len() - failed,
+            compiled.lock().unwrap(),
+            most.load(Ordering::Relaxed).saturating_sub(base) >> 20
+        );
+    }
 }

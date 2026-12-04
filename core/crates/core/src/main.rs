@@ -50,6 +50,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Live,
     },
     Def {
+        id: "telemetry.busy_cores",
+        group: "Telemetry",
+        label: "Busy cores by thread kind",
+        help: "Counts, at each sample, the cores the title's threads, the shader compiles, the Core's other threads and the rest keep busy, and writes their mean, 95th percentile and most to the log when the run stops: what gpu.compile_threads must leave room for.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
+    },
+    Def {
         id: "telemetry.grab",
         group: "Telemetry",
         label: "Frame grabs",

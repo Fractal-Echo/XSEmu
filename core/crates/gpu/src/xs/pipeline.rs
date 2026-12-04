@@ -30,7 +30,7 @@ use xsemu_telemetry::alloc::owner_scope;
 use super::abi::{Guid, Iface};
 use super::capture;
 use super::com::{Class, Com, ComPtr, E_FAIL, E_INVALIDARG, E_NOTIMPL, Hresult, Unknown, hand_out};
-use super::compile::{self, Pending};
+use super::compile::{self, Need, Pending};
 use super::compute::{self, ComputeStream, Program, dispatch_groups};
 use super::device::{Device, name_host};
 use super::failures::{failed, failed_each};
@@ -257,7 +257,7 @@ impl PipelineState {
     fn build_later(&self) -> Pending<Result<Built, Refusal>> {
         let device = self.device.clone();
         let recipe = self.recipe.clone().expect("only the tests' pipelines have no recipe, and they are built");
-        Pending::make(move || {
+        Pending::make(Need::Bound, move || {
             let _scope = owner_scope(Owner::GpuObjects);
             let built = build(&device, &recipe, false);
             if let Err((hr, why)) = &built {
@@ -680,8 +680,9 @@ fn with_kept(
                 pipeline_cache::STATS.taken.fetch_add(1, Relaxed);
                 return Ok(made);
             }
-            Err(_) => {
+            Err(e) => {
                 pipeline_cache::STATS.turned_down.fetch_add(1, Relaxed);
+                pipeline_cache::STATS.turned_down_with.store(e.code().0 as u32, Relaxed);
             }
         }
     }
@@ -881,7 +882,7 @@ fn compiled(
     if !on_pool {
         return pipeline_stats::time(&STATS.compiles, || compile(&host)).map(|h| Pending::ready(Ok(h)));
     }
-    Ok(Pending::make(move || {
+    Ok(Pending::make(Need::Ahead, move || {
         let _scope = owner_scope(Owner::GpuObjects);
         let made = pipeline_stats::time(&STATS.compiles, || compile(&host));
         if let Err((hr, why)) = &made {

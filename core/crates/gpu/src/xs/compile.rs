@@ -3,10 +3,13 @@
 //! the first draw or dispatch that binds it waits for it, its wait timed. Under `gpu.skip_compiling` (on by default)
 //! nothing waits: a draw or dispatch whose pipeline is still compiling is skipped and counted, so a slow driver compile
 //! never holds the title's submitting thread. With `gpu.async_pipelines` off, each compile runs in its creation call.
-//! Plain Rust.
+//!
+//! The pool has `gpu.compile_threads` threads, live: 0 is the PC's hardware threads less [`RESERVE`]. It runs the job
+//! a draw or dispatch is blocked on first, then the ones a skipped draw bound, then the ones a creation call made
+//! ahead, each kind first come first served. Plain Rust.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -53,19 +56,31 @@ pub fn is_async() -> bool {
 
 type Then<T> = Box<dyn FnOnce(&T) + Send>;
 
+/// How much a job on the pool is needed now; the pool runs the most needed first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Need {
+    /// Made in a creation call, before anything binds it.
+    Ahead,
+    /// Bound by a draw or dispatch, skipped while it is made.
+    Bound,
+    /// A draw or dispatch waits for it.
+    Blocking,
+}
+
 /// A value made on the pool, or already made.
 pub struct Pending<T>(Arc<Slot<T>>);
 
 struct Slot<T> {
     value: OnceLock<T>,
     then: Mutex<Vec<Then<T>>>,
-    /// Whether a [`Pending::try_get`] that found it unmade already moved its job to the front of the pool's queue.
-    promoted: AtomicBool,
+    /// The most its job has been needed, as a [`Need`]: what it was submitted with, raised by [`Pending::try_get`]
+    /// and [`Pending::get`] while it waits.
+    need: AtomicU8,
 }
 
 impl<T> Slot<T> {
-    fn new(value: OnceLock<T>) -> Self {
-        Slot { value, then: Mutex::new(Vec::new()), promoted: AtomicBool::new(false) }
+    fn new(value: OnceLock<T>, need: Need) -> Self {
+        Slot { value, then: Mutex::new(Vec::new()), need: AtomicU8::new(need as u8) }
     }
 
     /// The job's name in the pool's queue.
@@ -76,19 +91,19 @@ impl<T> Slot<T> {
 
 impl<T: Send + Sync + 'static> Pending<T> {
     pub fn ready(value: T) -> Self {
-        Pending(Arc::new(Slot::new(OnceLock::from(value))))
+        Pending(Arc::new(Slot::new(OnceLock::from(value), Need::Blocking)))
     }
 
-    /// `make`'s value, made on the pool, or now when compiles don't run there or the pool can't start.
-    pub fn make(make: impl FnOnce() -> T + Send + 'static) -> Self {
-        Self::make_with(is_async(), make)
+    /// `make`'s value, made on the pool as `need`s it, or now when compiles don't run there or the pool can't start.
+    pub fn make(need: Need, make: impl FnOnce() -> T + Send + 'static) -> Self {
+        Self::make_with(is_async(), need, make)
     }
 
-    pub(super) fn make_with(on_pool: bool, make: impl FnOnce() -> T + Send + 'static) -> Self {
+    pub(super) fn make_with(on_pool: bool, need: Need, make: impl FnOnce() -> T + Send + 'static) -> Self {
         if !on_pool {
             return Pending::ready(make());
         }
-        let slot = Arc::new(Slot::new(OnceLock::new()));
+        let slot = Arc::new(Slot::new(OnceLock::new(), need));
         let job: Job = {
             let slot = slot.clone();
             Box::new(move || {
@@ -100,34 +115,41 @@ impl<T: Send + Sync + 'static> Pending<T> {
             })
         };
         match pool() {
-            Some(pool) => pool.submit(slot.id(), job),
+            Some(pool) => pool.submit(slot.id(), need, job),
             None => job(),
         }
         Pending(slot)
     }
 
-    /// The value, waiting for it while it's being made; a wait is timed.
+    /// The value, waiting for it while it's being made, its job first in the pool's queue; a wait is timed.
     pub fn get(&self) -> &T {
         if let Some(v) = self.0.value.get() {
             return v;
         }
+        self.need(Need::Blocking);
         let started = Instant::now();
         let v = self.0.value.wait();
         STATS.waits.add(started.elapsed());
         v
     }
 
-    /// The value once it's made, without waiting. The first time it isn't, its job goes to the front of the pool's
-    /// queue: something needs it now.
+    /// The value once it's made, without waiting. While it isn't, its job goes ahead of the ones made ahead: a draw
+    /// or dispatch bound it.
     pub fn try_get(&self) -> Option<&T> {
         let value = self.0.value.get();
-        if value.is_none()
-            && !self.0.promoted.swap(true, Ordering::Relaxed)
-            && let Some(pool) = pool()
-        {
-            pool.promote(self.0.id());
+        if value.is_none() {
+            self.need(Need::Bound);
         }
         value
+    }
+
+    /// Moves the job behind the others needed as much, if it is still waiting and was needed less.
+    fn need(&self, need: Need) {
+        if self.0.need.fetch_max(need as u8, Ordering::Relaxed) < need as u8
+            && let Some(pool) = pool()
+        {
+            pool.promote(self.0.id(), need);
+        }
     }
 
     /// Runs `f` on the value once it's made: now if it is.
@@ -145,61 +167,213 @@ impl<T: Send + Sync + 'static> Pending<T> {
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// The jobs waiting for a compile thread, each with its slot's id, first come first served unless promoted.
+/// The compile threads and the jobs waiting for one.
 struct Pool {
-    jobs: Mutex<VecDeque<(usize, Job)>>,
+    queue: Mutex<Queue>,
     ready: Condvar,
+    /// Threads running a job.
+    busy: AtomicUsize,
+    /// The threads it was last sized to.
+    target: AtomicUsize,
+    /// Times a thread held back from a job for want of memory.
+    held: AtomicUsize,
+}
+
+#[derive(Default)]
+struct Queue {
+    /// The jobs waiting, each with its slot's id, by [`Need`], each first come first served.
+    jobs: [VecDeque<(usize, Job)>; 3],
+    /// Threads running the pool, and how many should: one past it stops after its job.
+    threads: usize,
+    target: usize,
+    /// Threads started so far, the next one's number.
+    started: usize,
+}
+
+impl Queue {
+    /// The most needed job.
+    fn next(&mut self) -> Option<Job> {
+        self.jobs.iter_mut().rev().find_map(|jobs| jobs.pop_front()).map(|(_, job)| job)
+    }
 }
 
 impl Pool {
-    fn submit(&self, id: usize, job: Job) {
-        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back((id, job));
+    fn new() -> Self {
+        Pool {
+            queue: Mutex::new(Queue::default()),
+            ready: Condvar::new(),
+            busy: AtomicUsize::new(0),
+            target: AtomicUsize::new(0),
+            held: AtomicUsize::new(0),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn submit(&self, id: usize, need: Need, job: Job) {
+        self.lock().jobs[need as usize].push_back((id, job));
         self.ready.notify_one();
     }
 
-    /// Moves the job of slot `id` to the front, if it is still waiting.
-    fn promote(&self, id: usize) {
-        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = jobs.iter().position(|(j, _)| *j == id)
-            && let Some(job) = jobs.remove(i)
-        {
-            jobs.push_front(job);
+    /// Moves the job of slot `id` behind the jobs needed as much as `need`, if it is still waiting as one needed
+    /// less.
+    fn promote(&self, id: usize, need: Need) {
+        let mut q = self.lock();
+        let (lower, higher) = q.jobs.split_at_mut(need as usize);
+        for jobs in lower {
+            if let Some(i) = jobs.iter().position(|(j, _)| *j == id)
+                && let Some(job) = jobs.remove(i)
+            {
+                higher[0].push_back(job);
+                return;
+            }
         }
     }
 
     fn run(&self) {
+        #[cfg(windows)]
+        below_normal();
         loop {
             let job = {
-                let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                let mut q = self.lock();
                 loop {
-                    match jobs.pop_front() {
-                        Some((_, job)) => break job,
-                        None => jobs = self.ready.wait(jobs).unwrap_or_else(|e| e.into_inner()),
+                    if q.threads > q.target {
+                        q.threads -= 1;
+                        return;
+                    }
+                    if q.jobs.iter().any(|j| !j.is_empty()) && self.busy.load(Ordering::Relaxed) > 0 && low_memory() {
+                        self.held.fetch_add(1, Ordering::Relaxed);
+                        q = self.ready.wait_timeout(q, std::time::Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
+                        continue;
+                    }
+                    match q.next() {
+                        Some(job) => {
+                            self.busy.fetch_add(1, Ordering::Relaxed);
+                            break job;
+                        }
+                        None => q = self.ready.wait(q).unwrap_or_else(|e| e.into_inner()),
                     }
                 }
             };
             job();
+            self.busy.fetch_sub(1, Ordering::Relaxed);
+            self.ready.notify_one();
         }
+    }
+
+    /// Starts threads, or has the extra ones stop after their job, until `target` run; how many run.
+    fn resize(&'static self, target: usize) -> usize {
+        let mut q = self.lock();
+        q.target = target;
+        self.target.store(target, Ordering::Relaxed);
+        while q.threads < q.target {
+            let k = q.started;
+            q.started += 1;
+            match spawn(&format!("gpu.compile-{k}"), Role::ShaderCompile, || self.run()) {
+                Ok(_) => q.threads += 1,
+                Err(e) => {
+                    eprintln!("xsemu-core: gpu.compile_threads: a compile thread didn't start: {e}");
+                    break;
+                }
+            }
+        }
+        let threads = q.threads.min(q.target);
+        drop(q);
+        self.ready.notify_all();
+        threads
     }
 }
 
-/// How many threads compile: a quarter of the PC's, one to four, leaving the rest to the title.
+/// Hardware threads `gpu.compile_threads` 0 leaves to the title and the Core's other threads. Measured in a title run on
+/// a 24-thread PC (`telemetry.busy_cores`): everything but the compiles kept 0.9 cores busy on average and 2.75 at the
+/// 95th percentile, with loading peaks near 9 that the compile threads, below normal priority, give way to. Cold
+/// compiles of 24 large pipelines on an RTX 3080 took 498 s on 4 threads, 222 s on 12, 196 s on 18 and 150 s on 24.
+pub const RESERVE: usize = 4;
+
+/// Available physical memory below which a compile thread starts no job while another compile runs: each large
+/// pipeline's driver compile held about 0.5 GiB (11 GiB more private bytes for 24 at once on an RTX 3080).
+const MEMORY_FLOOR: u64 = 3 << 30;
+
+/// Whether the PC's available memory, as the sampler last saw it, is under [`MEMORY_FLOOR`].
+fn low_memory() -> bool {
+    xsemu_telemetry::sampler::try_latest().is_some_and(|s| s.system.available > 0 && s.system.available < MEMORY_FLOOR)
+}
+
+/// Runs the calling thread below normal priority, so the title's threads take a core before a compile does.
+#[cfg(windows)]
+fn below_normal() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    // SAFETY: the calling thread's own pseudo-handle.
+    if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } {
+        eprintln!("xsemu-core: gpu.compile_threads: a compile thread kept its priority: {e}");
+    }
+}
+
+static CONFIGURED: AtomicUsize = AtomicUsize::new(0);
+static POOL: OnceLock<Option<&'static Pool>> = OnceLock::new();
+
+/// The PC's hardware threads.
+pub fn hardware_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// How many threads compile: `gpu.compile_threads`, or with it 0 the PC's hardware threads less [`RESERVE`], at least
+/// one.
 pub fn threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get() / 4).clamp(1, 4)
+    match CONFIGURED.load(Ordering::Relaxed) {
+        0 => hardware_threads().saturating_sub(RESERVE).max(1),
+        n => n,
+    }
+}
+
+/// Sets `gpu.compile_threads` (0 for the PC's hardware threads less [`RESERVE`]), resizing the pool if it runs and
+/// was sized otherwise; called each frame, it also catches a pool that started as the setting changed.
+pub fn set_threads(n: usize) {
+    CONFIGURED.store(n, Ordering::Relaxed);
+    if let Some(Some(pool)) = POOL.get()
+        && pool.target.load(Ordering::Relaxed) != threads()
+    {
+        pool.resize(threads());
+    }
 }
 
 /// The pool, its threads started the first time; `None` when none would start.
 fn pool() -> Option<&'static Pool> {
-    static POOL: OnceLock<Option<&'static Pool>> = OnceLock::new();
     *POOL.get_or_init(|| {
-        let pool: &'static Pool = Box::leak(Box::new(Pool { jobs: Mutex::new(VecDeque::new()), ready: Condvar::new() }));
-        let started = (0..threads()).filter(|k| {
-            spawn(&format!("gpu.compile-{k}"), Role::ShaderCompile, || pool.run())
-                .inspect_err(|e| eprintln!("xsemu-core: gpu.async_pipelines: a compile thread didn't start: {e}"))
-                .is_ok()
-        });
-        (started.count() > 0).then_some(pool)
+        let pool: &'static Pool = Box::leak(Box::new(Pool::new()));
+        (pool.resize(threads()) > 0).then_some(pool)
     })
+}
+
+/// The pool's threads, how many run a job, and the jobs waiting by [`Need`] (`Need as usize`); before it starts, the
+/// threads it would start and nothing else.
+pub fn load() -> (usize, usize, [usize; 3]) {
+    match POOL.get() {
+        Some(Some(pool)) => {
+            let q = pool.lock();
+            (q.threads.min(q.target), pool.busy.load(Ordering::Relaxed), q.jobs.each_ref().map(VecDeque::len))
+        }
+        _ => (threads(), 0, [0; 3]),
+    }
+}
+
+/// The pool as the overlay and the stop notes say it: its size and where that comes from, its threads busy and the
+/// jobs waiting.
+pub fn describe() -> String {
+    let (threads, busy, [ahead, bound, blocking]) = load();
+    let size = match CONFIGURED.load(Ordering::Relaxed) {
+        0 => format!("{} hardware less {RESERVE}", hardware_threads()),
+        _ => "gpu.compile_threads".to_string(),
+    };
+    let queued = ahead + bound + blocking;
+    let held = match POOL.get() {
+        Some(Some(pool)) => pool.held.load(Ordering::Relaxed),
+        _ => 0,
+    };
+    let held = if held > 0 { format!("; held back for memory {held} times") } else { String::new() };
+    format!("{threads} threads ({size}), {busy} busy; {queued} queued: {blocking} a draw waits on, {bound} bound, {ahead} made ahead{held}")
 }
 
 #[cfg(test)]
@@ -212,7 +386,7 @@ mod tests {
     fn a_value_is_made_on_the_pool_waited_for_and_handed_to_what_waits_on_it() {
         let (go, gate) = mpsc::channel::<()>();
         let gate = Mutex::new(gate);
-        let made = Pending::make_with(true, move || {
+        let made = Pending::make_with(true, Need::Ahead, move || {
             gate.lock().unwrap().recv().unwrap();
             41 + 1
         });
@@ -234,32 +408,95 @@ mod tests {
         assert_eq!(*Pending::ready(7).get(), 7);
     }
 
+    fn drain(pool: &Pool) {
+        loop {
+            let job = pool.lock().next();
+            match job {
+                Some(job) => job(),
+                None => break,
+            }
+        }
+    }
+
     #[test]
     fn a_promoted_job_runs_next() {
-        let pool = Pool { jobs: Mutex::new(VecDeque::new()), ready: Condvar::new() };
+        let pool = Pool::new();
         let ran = Arc::new(Mutex::new(Vec::new()));
         for id in 1..=3 {
             let ran = ran.clone();
-            pool.submit(id, Box::new(move || ran.lock().unwrap().push(id)));
+            pool.submit(id, Need::Ahead, Box::new(move || ran.lock().unwrap().push(id)));
         }
-        pool.promote(3);
-        pool.promote(9);
-        while let Some((_, job)) = pool.jobs.lock().unwrap().pop_front() {
-            job();
-        }
+        pool.promote(3, Need::Bound);
+        pool.promote(9, Need::Bound);
+        drain(&pool);
         assert_eq!(*ran.lock().unwrap(), [3, 1, 2]);
+    }
+
+    #[test]
+    fn what_a_draw_blocks_on_runs_first_then_what_it_bound_then_what_was_made_ahead_each_in_order() {
+        let pool = Pool::new();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let needs = [(1, Need::Ahead), (2, Need::Bound), (3, Need::Ahead), (4, Need::Bound), (5, Need::Ahead), (6, Need::Blocking)];
+        for (id, need) in needs {
+            let ran = ran.clone();
+            pool.submit(id, need, Box::new(move || ran.lock().unwrap().push(id)));
+        }
+        pool.promote(5, Need::Bound);
+        pool.promote(4, Need::Blocking);
+        pool.promote(6, Need::Bound);
+        drain(&pool);
+        assert_eq!(*ran.lock().unwrap(), [6, 4, 2, 5, 1, 3], "a job is never moved down, and each moves behind its peers");
+    }
+
+    #[test]
+    fn the_pool_grows_and_shrinks_between_jobs() {
+        let pool: &'static Pool = Box::leak(Box::new(Pool::new()));
+        assert_eq!(pool.resize(3), 3);
+        let (go, gate) = mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        let (done, finished) = mpsc::channel::<()>();
+        for id in 0..3 {
+            let (gate, done) = (gate.clone(), done.clone());
+            pool.submit(
+                id,
+                Need::Ahead,
+                Box::new(move || {
+                    gate.lock().unwrap().recv().unwrap();
+                    done.send(()).unwrap();
+                }),
+            );
+        }
+        while pool.busy.load(Ordering::SeqCst) < 1 {
+            std::thread::yield_now();
+        }
+        assert_eq!(pool.resize(1), 1, "the extra threads stop once their job is done");
+        for _ in 0..3 {
+            go.send(()).unwrap();
+            finished.recv().unwrap();
+        }
+        while pool.lock().threads > 1 || pool.busy.load(Ordering::SeqCst) > 0 {
+            std::thread::yield_now();
+        }
+        assert_eq!(pool.resize(4), 4);
+        assert_eq!(pool.lock().started, 6, "each thread started has a number of its own");
+    }
+
+    #[test]
+    fn the_setting_names_the_reserve() {
+        let def = crate::SETTINGS.iter().find(|d| d.id == "gpu.compile_threads").expect("the setting");
+        assert!(def.help.contains(&format!("less {RESERVE} ")), "{}", def.help);
     }
 
     #[test]
     fn try_get_never_waits() {
         let (go, gate) = mpsc::channel::<()>();
         let gate = Mutex::new(gate);
-        let made = Pending::make_with(true, move || {
+        let made = Pending::make_with(true, Need::Ahead, move || {
             gate.lock().unwrap().recv().unwrap();
             5
         });
         assert_eq!(made.try_get(), None, "still being made");
-        assert!(made.0.promoted.load(Ordering::Relaxed), "moved to the front once");
+        assert_eq!(made.0.need.load(Ordering::Relaxed), Need::Bound as u8, "moved ahead of what was made ahead");
         go.send(()).unwrap();
         while made.try_get().is_none() {
             std::thread::yield_now();

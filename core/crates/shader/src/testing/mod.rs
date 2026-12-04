@@ -52,6 +52,15 @@ pub struct Image {
     pub written: bool,
 }
 
+/// What [`set_ident_nonce`] set.
+pub(crate) static IDENT_NONCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Puts `n` in every module translated from now on (0 for none), so the same program translates to a module a
+/// driver's cache hasn't seen: the compile lever's cold compiles. A translation remembered from before keeps its own.
+pub fn set_ident_nonce(n: u32) {
+    IDENT_NONCE.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The tests' layout of a linear image (swizzle mode 0): rows of `width` texels padded to 256 bytes, slices and layers
 /// to 512, as D3D12's copy footprints are. Only the tests' images are laid out this way; the console's own layouts are
 /// the gpu crate's.

@@ -137,8 +137,7 @@ fn background_compiles() -> Row {
         return Row::new("background compiles", "off (gpu.async_pipelines)");
     }
     let late = get(&s.late_refused);
-    let text =
-        format!("{} threads; waited for {}; {late} refused after creation or at their first bind", compile::threads(), s.waits.describe());
+    let text = format!("{}; waited for {}; {late} refused after creation or at their first bind", compile::describe(), s.waits.describe());
     flagged("background compiles", text, late > 0)
 }
 

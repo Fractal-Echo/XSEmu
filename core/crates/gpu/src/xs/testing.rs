@@ -569,7 +569,7 @@ mod resources {
     #[test]
     fn a_pipeline_still_compiling_is_skipped_not_waited_for() {
         use crate::xs::com::{ComPtr, E_FAIL};
-        use crate::xs::compile::{COMPILING, Pending};
+        use crate::xs::compile::{COMPILING, Need, Pending};
         use crate::xs::device::Device;
         use crate::xs::pipeline::PipelineState;
         use crate::xs::pipeline_stats::STATS;
@@ -580,7 +580,7 @@ mod resources {
         let device = unsafe { ComPtr::<Device>::from_title(d.as_raw()) }.unwrap();
         let (go, gate) = std::sync::mpsc::channel::<()>();
         let gate = std::sync::Mutex::new(gate);
-        let host = Pending::make_with(true, move || {
+        let host = Pending::make_with(true, Need::Ahead, move || {
             gate.lock().unwrap().recv().unwrap();
             Err((E_FAIL, "refused".to_string()))
         });
