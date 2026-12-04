@@ -435,7 +435,7 @@ extern "system" fn virtual_protect(address: *const c_void, size: usize, new: u32
         first.get_or_insert(before);
     }
     let was = set_by_title(start).unwrap_or(first.unwrap_or_default());
-    title_sets(start, end, (graphics.is_some() && host != new).then_some(new & 0xff));
+    title_sets(start, end, (graphics.is_some() && host != new).then_some(new & 0x1ff));
     // SAFETY: the title's out-parameter, checked non-null.
     unsafe { old.write(was) };
     1
@@ -466,7 +466,7 @@ fn title_sets(start: u64, end: u64, cpu: Option<u32>) {
 /// The title gave `[start, end)` the console protection `protect`: what the host can't show of it.
 fn note(start: u64, end: u64, protect: u32) {
     let widened = ConsoleProtect::parse(protect).is_some_and(|p| p.host & 0xff != protect & 0xff);
-    title_sets(start, end, widened.then_some(protect & 0xff));
+    title_sets(start, end, widened.then_some(protect & 0x1ff));
 }
 
 /// The CPU protection the title gave `address` where the host's is wider.
@@ -1131,6 +1131,10 @@ mod tests {
         assert_eq!(virtual_protect(at as *const c_void, 0x1000, 0x01, &mut was), 1);
         assert_eq!(was, 0x02);
         assert_eq!(query(at).protect, 0x01 | GPU_RW, "no access again, as the title sees it");
+        assert_eq!(virtual_protect(at as *const c_void, 0x1000, 0x101, &mut was), 1);
+        assert_eq!(query(at).protect, 0x101 | GPU_RW, "with the guard it asked for");
+        assert_eq!(virtual_protect(at as *const c_void, 0x1000, 0x01, &mut was), 1);
+        assert_eq!(was, 0x101);
         // SAFETY: still readable to the Core.
         assert_eq!(unsafe { std::ptr::read_volatile(at as *const u8) }, 0);
         assert_eq!(virtual_free(at as *mut c_void, 0, MEM_RELEASE.0), 1);
