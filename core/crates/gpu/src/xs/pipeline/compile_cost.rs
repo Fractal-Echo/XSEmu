@@ -70,12 +70,87 @@ fn cost(device: &Device, file: &[u8], compile: bool) -> Result<Cost, String> {
             let (_, dxil) = recipe.stages.built(device).map_err(|(_, why)| why)?;
             let root = graphics_root(device).map_err(|hr| format!("the root signature: {hr:#x}"))?;
             let shaders: Vec<(Stage, &[u8])> = dxil.iter().map(|(s, d)| (*s, &d[..])).collect();
+            if std::env::var_os("XSEMU_CACHE_EXPERIMENT").is_some() {
+                cache_experiment(host, &root, &recipe.g, &shaders);
+            }
             let t = Instant::now();
             let made = if compile { stream_pipeline(host, &root, &recipe.g, &shaders).map(|_| ()) } else { Ok(()) };
             let ms = t.elapsed().as_secs_f64() * 1e3;
             made.map_err(|(hr, why)| format!("{why} ({hr:#x})"))?;
             Ok((ms, dxil.iter().map(|(s, d)| (s.name(), d.len())).collect()))
         }
+    }
+}
+
+/// Which subobject of a graphics stream makes the driver turn its own compiled form down: each stream with one
+/// subobject type left out (or the compiled form first), made, its blob taken, and made again with the blob.
+fn cache_experiment(
+    host: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    root: &windows::Win32::Graphics::Direct3D12::ID3D12RootSignature,
+    g: &graphics::Graphics,
+    shaders: &[(Stage, &[u8])],
+) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+    let at: Vec<_> = shaders.iter().map(|&(s, d)| (s, d.as_ptr() as u64, d.len() as u64)).collect();
+    let words = graphics::host_stream(g, root.as_raw() as u64, &at, None);
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut subs: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let kind = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+        let (align, size) = match kind {
+            0 | 19 => (8, 8 + 8 * usize::from(kind == 19)),
+            1..=6 | 24 | 25 => (8, 16),
+            8 => (4, 328),
+            9 | 13 | 14 | 16 => (4, 4),
+            10 => (4, 44),
+            15 => (4, 36),
+            17 => (4, 8),
+            21 => (4, 56),
+            26 => (4, size_of::<graphics::DepthStencil>()),
+            _ => {
+                println!("EXP unknown subobject {kind} at {i}");
+                return;
+            }
+        };
+        let start = (i + 4).next_multiple_of(align);
+        let end = (start + size).next_multiple_of(8);
+        subs.push((kind, bytes[i..end].to_vec()));
+        i = end;
+    }
+    println!("EXP subobjects {:?}", subs.iter().map(|(k, b)| (*k, b.len())).collect::<Vec<_>>());
+    let device: ID3D12Device2 = host.cast().unwrap();
+    let make = |stream: &[u8]| -> windows::core::Result<ID3D12PipelineState> {
+        let mut w: Vec<u64> = stream.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: w.len() * 8, pPipelineStateSubobjectStream: w.as_mut_ptr().cast() };
+        // SAFETY: a stream whose pointers outlive the call.
+        unsafe { device.CreatePipelineState(&desc) }
+    };
+    let cached =
+        |blob: &[u8]| -> Vec<u8> { [19u64, blob.as_ptr() as u64, blob.len() as u64].iter().flat_map(|w| w.to_le_bytes()).collect() };
+    let kinds: Vec<Option<u32>> =
+        std::iter::once(None).chain(subs.iter().map(|(k, _)| Some(*k)).filter(|k| !matches!(k, Some(0 | 1 | 2 | 24 | 25 | 15)))).collect();
+    for (first, skip) in kinds.iter().map(|k| (false, *k)).chain([(true, None)]) {
+        let stream: Vec<u8> = subs.iter().filter(|(k, _)| Some(*k) != skip).flat_map(|(_, b)| b.clone()).collect();
+        let made = match make(&stream) {
+            Ok(p) => p,
+            Err(e) => {
+                println!("EXP skip {skip:?}: made without the blob failed {:#x}", e.code().0);
+                continue;
+            }
+        };
+        // SAFETY: a plain query.
+        let blob = unsafe { made.GetCachedBlob() }.unwrap();
+        // SAFETY: the blob's bytes, read while it is held.
+        let blob = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) }.to_vec();
+        let again = if first { [cached(&blob), stream.clone()].concat() } else { [stream.clone(), cached(&blob)].concat() };
+        let r = make(&again).map(|_| ()).map_err(|e| format!("{:#x}", e.code().0));
+        let same = make(&stream)
+            .ok()
+            .and_then(|p| unsafe { p.GetCachedBlob() }.ok())
+            .map(|b| unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()) } == &blob[..]);
+        println!("EXP skip {skip:?} blob-first {first}: blob {} bytes, again {r:?}, a second blob the same {same:?}", blob.len());
     }
 }
 
