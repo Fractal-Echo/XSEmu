@@ -123,13 +123,17 @@ fn host_states(r: Option<&Resource>) -> fn(u32) -> u32 {
     }
 }
 
-/// The host's side of the title's barriers: barriers, the copies between depth targets and their shadows that
-/// transitions into and out of unordered access take ([`shadow_transition`]), then the barriers after those copies.
+/// The host's side of the title's barriers, in the title's order: runs of barriers, and between them the copies
+/// between depth targets and their shadows that transitions into and out of unordered access take
+/// ([`shadow_transition`]).
 #[derive(Default)]
 pub(super) struct HostBarriers {
-    first: Vec<D3D12_RESOURCE_BARRIER>,
-    copies: Vec<ShadowCopy>,
-    then: Vec<D3D12_RESOURCE_BARRIER>,
+    steps: Vec<Step>,
+}
+
+enum Step {
+    Barriers(Vec<D3D12_RESOURCE_BARRIER>),
+    Copy(ShadowCopy),
 }
 
 /// A copy between a depth target and its shadow: one subresource, or all of them.
@@ -141,45 +145,56 @@ struct ShadowCopy {
 
 impl HostBarriers {
     pub(super) fn is_empty(&self) -> bool {
-        self.first.is_empty() && self.copies.is_empty() && self.then.is_empty()
+        self.steps.is_empty()
+    }
+
+    /// Adds a barrier after everything so far.
+    fn push(&mut self, b: D3D12_RESOURCE_BARRIER) {
+        match self.steps.last_mut() {
+            Some(Step::Barriers(run)) => run.push(b),
+            _ => self.steps.push(Step::Barriers(vec![b])),
+        }
     }
 
     /// The barriers before any copy.
     #[cfg(test)]
     pub(super) fn first(&self) -> &[D3D12_RESOURCE_BARRIER] {
-        &self.first
+        match self.steps.first() {
+            Some(Step::Barriers(run)) => run,
+            _ => &[],
+        }
     }
 
-    /// [`for_queue`] on both sets of barriers.
+    /// [`for_queue`] on each run of barriers.
     pub(super) fn for_queue(&mut self, kind: Kind) {
-        for_queue(kind, &mut self.first);
-        for_queue(kind, &mut self.then);
+        for step in &mut self.steps {
+            if let Step::Barriers(run) = step {
+                for_queue(kind, run);
+            }
+        }
     }
 
     /// Records them on `l`, in order.
     pub(super) fn record(&self, l: &ID3D12GraphicsCommandList) {
-        if !self.first.is_empty() {
-            // SAFETY: barriers on live host resources.
-            unsafe { l.ResourceBarrier(&self.first) };
-        }
-        for c in &self.copies {
-            match c.subresource {
-                // SAFETY: a whole-resource copy between a depth target and its shadow, of one format and size.
-                None => unsafe { l.CopyResource(&c.to, &c.from) },
-                Some(sub) => {
-                    let at = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: borrow(r),
-                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
-                    };
-                    // SAFETY: one whole subresource between a depth target and its shadow, of one format and size.
-                    unsafe { l.CopyTextureRegion(&at(&c.to), 0, 0, 0, &at(&c.from), None) };
-                }
+        for step in &self.steps {
+            match step {
+                Step::Barriers(run) if run.is_empty() => {}
+                // SAFETY: barriers on live host resources.
+                Step::Barriers(run) => unsafe { l.ResourceBarrier(run) },
+                Step::Copy(c) => match c.subresource {
+                    // SAFETY: a whole-resource copy between a depth target and its shadow, of one format and size.
+                    None => unsafe { l.CopyResource(&c.to, &c.from) },
+                    Some(sub) => {
+                        let at = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: borrow(r),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+                        };
+                        // SAFETY: one whole subresource between a depth target and its shadow, of one format and size.
+                        unsafe { l.CopyTextureRegion(&at(&c.to), 0, 0, 0, &at(&c.from), None) };
+                    }
+                },
             }
-        }
-        if !self.then.is_empty() {
-            // SAFETY: as above.
-            unsafe { l.ResourceBarrier(&self.then) };
         }
     }
 }
@@ -214,13 +229,11 @@ fn shadow_transition(r: &Resource, b: &Barrier, out: &mut HostBarriers) -> bool 
     let (before, after) = (states::host_state_without_uav(b.before()), states::host_state_without_uav(b.after()));
     let sub = b.subresource();
     let (depth_copy, shadow_copy) = if entering { (SOURCE, DEST) } else { (DEST, SOURCE) };
-    out.first.extend(transition(&r.host, sub, before, depth_copy));
-    out.first.extend(transition(&shadow, sub, UAV, shadow_copy));
-    out.then.extend(transition(&shadow, sub, shadow_copy, UAV));
-    out.then.extend(transition(&r.host, sub, depth_copy, after));
     let all = sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    let (to, from) = if entering { (shadow, r.host.clone()) } else { (r.host.clone(), shadow) };
-    out.copies.push(ShadowCopy { to, from, subresource: (!all).then_some(sub) });
+    let (to, from) = if entering { (shadow.clone(), r.host.clone()) } else { (r.host.clone(), shadow.clone()) };
+    transition(&r.host, sub, before, depth_copy).into_iter().chain(transition(&shadow, sub, UAV, shadow_copy)).for_each(|b| out.push(b));
+    out.steps.push(Step::Copy(ShadowCopy { to, from, subresource: (!all).then_some(sub) }));
+    transition(&shadow, sub, shadow_copy, UAV).into_iter().chain(transition(&r.host, sub, depth_copy, after)).for_each(|b| out.push(b));
     let layers = if all { u64::from(r.desc.DepthOrArraySize) } else { 1 };
     super::activity::add(super::activity::Count::ShadowCopies, 1);
     super::activity::add(super::activity::Count::ShadowBytes, r.desc.Width * u64::from(r.desc.Height) * layers * r.host_format_bytes());
@@ -270,7 +283,7 @@ pub(super) fn barriers(count: u32, list: *const Barrier) -> HostBarriers {
                         for r in hosts(b.a) {
                             let anon =
                                 D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrow(&r) }) };
-                            out.first.push(D3D12_RESOURCE_BARRIER {
+                            out.push(D3D12_RESOURCE_BARRIER {
                                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                                 Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                                 Anonymous: anon,
@@ -288,11 +301,7 @@ pub(super) fn barriers(count: u32, list: *const Barrier) -> HostBarriers {
                             StateAfter: D3D12_RESOURCE_STATES(after as i32),
                         }),
                     };
-                    out.first.push(D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE(b.kind as i32),
-                        Flags: flags,
-                        Anonymous: anon,
-                    });
+                    out.push(D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE(b.kind as i32), Flags: flags, Anonymous: anon });
                 }
                 continue;
             }
@@ -311,11 +320,7 @@ pub(super) fn barriers(count: u32, list: *const Barrier) -> HostBarriers {
             D3D12_RESOURCE_BARRIER_TYPE_UAV if resource(b.a).is_some_and(|r| !r.whole()) => {
                 for r in hosts(b.a) {
                     let anon = D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrow(&r) }) };
-                    out.first.push(D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE(b.kind as i32),
-                        Flags: flags,
-                        Anonymous: anon,
-                    });
+                    out.push(D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE(b.kind as i32), Flags: flags, Anonymous: anon });
                 }
                 continue;
             }
@@ -324,7 +329,7 @@ pub(super) fn barriers(count: u32, list: *const Barrier) -> HostBarriers {
             },
             _ => continue,
         };
-        out.first.push(D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE(b.kind as i32), Flags: flags, Anonymous: anon });
+        out.push(D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE(b.kind as i32), Flags: flags, Anonymous: anon });
     }
     out
 }

@@ -1312,9 +1312,10 @@ impl Resource {
         self.shadow.get().and_then(|s| s.as_ref()).map(|s| &s.host)
     }
 
-    /// The shadow taking this depth target's writes, made the first time it is asked for, in `UNORDERED_ACCESS`; the
-    /// slots naming the target are mirrored again with its write view. `None` for a resource that isn't
-    /// [`Resource::depth_shadowed`] or one the host refused it for (named once).
+    /// The shadow taking this depth target's writes, made in `UNORDERED_ACCESS` the first time it is asked for: by the
+    /// first view made over the target ([`target_at`]) or its first move into unordered access, whichever comes first,
+    /// so no write view is ever made without it. `None` for a resource that isn't [`Resource::depth_shadowed`] or one
+    /// the host refused it for (named once).
     pub fn make_shadow(&self) -> Option<&ID3D12Resource> {
         if !self.depth_shadowed() {
             return None;
@@ -1337,10 +1338,7 @@ impl Resource {
                 gpu.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut r)
             };
             match (made, r) {
-                (Ok(()), Some(host)) => {
-                    self.device.inner.bindless.resource_changed(self.address, self.desc.Width.max(1));
-                    Some(Shadow { host, _charge: charge(Owner::GpuTargets, Domain::Vram, bytes) })
-                }
+                (Ok(()), Some(host)) => Some(Shadow { host, _charge: charge(Owner::GpuTargets, Domain::Vram, bytes) }),
                 (made, _) => {
                     let hr = made.err().map_or(super::com::E_OUTOFMEMORY, |e| e.code().0);
                     super::failures::failed(hr, "a depth target's shadow for the writes shaders make to it", || format!("{host:?}"));
@@ -1514,7 +1512,7 @@ pub fn target_at(address: u64, buffer: bool) -> Option<(Target, ID3D12Resource, 
     let host = unsafe { res.host.GetDesc() };
     let target = Target { viewed: res.viewed(), offset: res.offset, host_format: host.Format.0 as u32 };
     let write =
-        if host.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) { Some(res.host.clone()) } else { res.shadow().cloned() };
+        if host.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) { Some(res.host.clone()) } else { res.make_shadow().cloned() };
     Some((target, res.host.clone(), write))
 }
 

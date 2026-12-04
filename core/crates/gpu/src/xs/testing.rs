@@ -599,8 +599,8 @@ mod resources {
     }
 
     /// A depth target the title also writes through UAVs stays a depth target on the host, and shaders' writes go to a
-    /// shadow made the first time it moves into unordered access: that move copies the depth to the shadow, a UAV clear
-    /// writes the shadow, and the move out copies it back, so the depth then reads what the clear wrote. A depth format
+    /// shadow made by the first view over it: its move into unordered access copies the depth to the shadow, a UAV clear
+    /// writes the shadow, and the move out copies it back, in order with a transition after it in the same call, so the depth then reads what the clear wrote. A depth format
     /// no shadow can take (depth and stencil in one texture) is made without its UAV, named under `gpu.log_failures`.
     #[test]
     fn a_depth_target_shaders_also_write_takes_their_writes_through_a_shadow() {
@@ -622,7 +622,7 @@ mod resources {
         assert_eq!(crate::xs::failures::count(SITE, crate::xs::com::E_NOTIMPL), before, "a shadow takes its writes");
         // SAFETY: the title's resource is ours.
         let res = &unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(depth.as_raw()) }.unwrap().inner;
-        assert!(res.depth_shadowed() && res.shadow().is_none(), "no shadow before it is written");
+        assert!(res.depth_shadowed() && res.shadow().is_none(), "no shadow before a view or a move names it");
 
         let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -659,7 +659,12 @@ mod resources {
             transition(l, &depth, 0x10, 0x8);
             // SAFETY: the method's shape, on the heap's descriptor.
             unsafe { clear(raw, slot, slot, depth.as_raw(), &[0.5, 0.0, 0.0, 0.0], 0, std::ptr::null()) };
-            transition(l, &depth, 0x8, 0x800);
+            // Out of unordered access and on to a copy in one call: the copy back lands before the second transition.
+            let both: unsafe extern "system" fn(*mut c_void, u32, *const Barrier) -> u64 = call(raw, "ResourceBarrier");
+            let moves =
+                [Barrier::transition(depth.as_raw(), 0xffff_ffff, 0x8, 0), Barrier::transition(depth.as_raw(), 0xffff_ffff, 0, 0x800)];
+            // SAFETY: ResourceBarrier's shape.
+            unsafe { both(raw, 2, moves.as_ptr()) };
             #[repr(C)]
             struct Location {
                 resource: *mut c_void,
@@ -678,7 +683,7 @@ mod resources {
             // SAFETY: CopyTextureRegion's shape.
             unsafe { copy(raw, &dst, 0, 0, 0, &src, std::ptr::null()) };
         });
-        assert!(res.shadow().is_some(), "made when it moved into unordered access");
+        assert!(res.shadow().is_some(), "made by its view");
         // SAFETY: a mapped readback buffer of 64 rows of 256 bytes the GPU is done with.
         let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u16>(), 128 * 64) };
         assert!((0..64).all(|row| got[row * 128..row * 128 + 64].iter().all(|&v| v == 0x8000)), "{:#x?}", &got[..4]);
