@@ -883,3 +883,26 @@ fn the_reference_wraps_a_cube_footprint_onto_the_faces_beside_its_edges_and_corn
         assert_eq!(got[29..32], [compared; 3], "{}: compared percentage-closer across the corner", case.name);
     }
 }
+
+#[test]
+fn the_reference_reads_a16_addresses_as_their_32_bit_forms() {
+    let pairs = [
+        ("image-samples-derived-", 24, 0, 12),
+        ("image-offsets-and-compares-", 31, 16, 4),
+        ("image-offsets-and-compares-", 35, 25, 1),
+        ("image-offsets-and-compares-", 36, 12, 4),
+        ("image-lod-queries-", 12, 0, 2),
+        ("image-lod-queries-", 14, 4, 2),
+        ("image-lod-queries-", 16, 7, 2),
+    ];
+    for (prefix, a16, full, n) in pairs {
+        let cases: Vec<Case> = suite().into_iter().filter(|c| c.name.starts_with(prefix)).collect();
+        assert!(!cases.is_empty(), "{prefix}");
+        for case in cases {
+            for t in 0..case.threads {
+                let got = dump_of(&case, 0, t);
+                assert_eq!(got[a16..a16 + n], got[full..full + n], "{} thread {t}: A16 at {a16}", case.name);
+            }
+        }
+    }
+}

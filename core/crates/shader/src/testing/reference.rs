@@ -1239,7 +1239,6 @@ impl State {
                 || m.unorm
                 || (compare != 0 && !form.compare)
                 || s[0] >> 15 & 1 != 0
-                || ((form.gather || form.compare || form.offset) && m.a16)
                 || (form.gather && (m.d16 || m.dmask.count_ones() != 1 || !matches!(m.dim, 1 | 5)))
                 || s[0] >> 29 & 3 != 0
                 || clamp.iter().any(|c| !matches!(c, 0 | 1 | 2 | 6))
@@ -1260,7 +1259,7 @@ impl State {
             // alike. The address holds the offsets, the bias, the reference and the derivatives before the
             // coordinates.
             let derived = matches!(form.lod, "" | "b" | "d");
-            if derived && (filters[0] != filters[1] || m.a16) {
+            if derived && filters[0] != filters[1] {
                 return err("a sample with derivatives the reference can't place on the image's one level");
             }
             let (offset, bias, compared) = (usize::from(form.offset), usize::from(form.lod == "b"), usize::from(form.compare));
@@ -1588,7 +1587,7 @@ impl State {
             2 => 3,
             _ => return err("image_get_lod of a multisampled image"),
         };
-        if m.d16 || m.a16 {
+        if m.d16 {
             return err("image_get_lod in this form isn't in the reference");
         }
         let width = (t[1] >> 30 | (t[2] & 0xFFF) << 2) + 1;
@@ -1613,7 +1612,10 @@ impl State {
             if (0..4).any(|k| exec >> (quad + k) & 1 == 0) {
                 return err("image_get_lod without its whole quad");
             }
-            let at = |lane: usize, c: usize| f32::from_bits(self.v[lane][usize::from(m.vaddr[0]) + c]);
+            let at = |lane: usize, c: usize| match m.a16 {
+                true => hf::widen((self.v[lane][usize::from(m.vaddr[0]) + c / 2] >> (16 * (c % 2))) as u16),
+                false => f32::from_bits(self.v[lane][usize::from(m.vaddr[0]) + c]),
+            };
             let length = |other: usize| {
                 (0..spatial).fold(0.0f32, |sum, c| {
                     let d = (at(other, c) - at(quad, c)) * size[c];
