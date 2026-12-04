@@ -391,14 +391,17 @@ impl Owed {
     }
 }
 
-/// Written pages another reader of the write watch took: those in a watched heap are kept for
-/// its next sync.
-pub fn owed(pages: &BTreeSet<u64>) {
+/// Every page written under the write watch, for a reader that takes them all at once: those in a
+/// watched heap are kept for its next sync, in the same step, so a sync that finds the watch
+/// already drained waits here and finds them owed.
+pub fn take_all_written() -> BTreeSet<u64> {
     let mut owed = Owed::get();
+    let pages: BTreeSet<u64> = xsemu_memory::watch::take_all_written().into_iter().collect();
     let heaps: Vec<(u64, u64)> = owed.heaps.iter().map(|(&a, &b)| (a, b)).collect();
     for (start, end) in heaps {
         owed.pages.extend(pages.range(start..end));
     }
+    pages
 }
 
 /// The object type the console's d3d12 gives a descriptor heap's memory in `XMemAlloc`'s
