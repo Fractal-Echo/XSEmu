@@ -28,7 +28,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
@@ -53,6 +53,8 @@ pub struct Stats {
     pub compared: AtomicU64,
     /// Watched pages the OS won't make read-only, watched by its record of their writes.
     pub logged: AtomicU64,
+    /// Whether the two below are counted: diagnostics, off until the activity log turns them on.
+    pub detail: AtomicBool,
     /// Those pages' bytes read and digested to see whether they changed.
     pub digests: AtomicU64,
     /// Time spent taking written pages, digests included.
@@ -67,6 +69,7 @@ pub static STATS: Stats = Stats {
     watched: AtomicU64::new(0),
     compared: AtomicU64::new(0),
     logged: AtomicU64::new(0),
+    detail: AtomicBool::new(false),
     digests: AtomicU64::new(0),
     take_ns: AtomicU64::new(0),
 };
@@ -690,19 +693,47 @@ pub fn disarm(address: u64, len: u64) {
 /// the address of a host page; they are armed again.
 #[cfg(windows)]
 pub fn take_written(address: u64, len: u64) -> Vec<u64> {
-    let started = std::time::Instant::now();
-    let taken = with(|p| p.take_written(&windows_os::Host, address, len));
-    STATS.take_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    timed(|| with(|p| p.take_written(&windows_os::Host, address, len)))
+}
+
+/// A take, its time counted when [`Stats::detail`] is on.
+#[cfg(windows)]
+fn timed(take: impl FnOnce() -> Vec<u64>) -> Vec<u64> {
+    let started = STATS.detail.load(Ordering::Relaxed).then(std::time::Instant::now);
+    let taken = take();
+    if let Some(started) = started {
+        STATS.take_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     taken
+}
+
+/// The allocations the title reserved with write watching itself, base to length: their record
+/// of writes is the title's, so the tracker neither reads nor clears it there.
+#[cfg(windows)]
+static TITLES_OWN: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+/// The title reserved `[base, base + len)` asking for its writes to be recorded.
+#[cfg(windows)]
+pub fn titles_own_log(base: u64, len: u64) {
+    TITLES_OWN.lock().unwrap_or_else(|e| e.into_inner()).insert(base, len);
+}
+
+/// The title released what it reserved at `base`.
+#[cfg(windows)]
+pub fn titles_own_log_released(base: u64) {
+    TITLES_OWN.lock().unwrap_or_else(|e| e.into_inner()).remove(&base);
+}
+
+#[cfg(windows)]
+fn titles_own(start: u64, len: u64) -> bool {
+    let own = TITLES_OWN.lock().unwrap_or_else(|e| e.into_inner());
+    own.range(..start + len).next_back().is_some_and(|(&base, &l)| base + l > start)
 }
 
 /// [`Pages::take_all_written`] for the process's tracker.
 #[cfg(windows)]
 pub fn take_all_written() -> Vec<u64> {
-    let started = std::time::Instant::now();
-    let taken = with(|p| p.take_all_written(&windows_os::Host));
-    STATS.take_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    taken
+    timed(|| with(|p| p.take_all_written(&windows_os::Host)))
 }
 
 /// A write of the Core's own that won't fault (the kernel's, for a `ReadFile` into title
@@ -838,7 +869,9 @@ pub(crate) mod windows_os {
         /// Copied with `ReadProcessMemory`, which fails where the page can't be read instead of
         /// faulting: the title can free or protect it without the tracker hearing first.
         fn digest(&self, page: u64) -> Option<u64> {
-            STATS.digests.fetch_add(1, Ordering::Relaxed);
+            if STATS.detail.load(Ordering::Relaxed) {
+                STATS.digests.fetch_add(1, Ordering::Relaxed);
+            }
             let mut words = [0_u64; PAGE / 8];
             let mut read = 0;
             // SAFETY: copies one page of this process into `words`, which holds a page.
@@ -859,6 +892,9 @@ pub(crate) mod windows_os {
     /// `GetWriteWatch`, clearing what it reports when `reset`; it fails on memory not reserved
     /// with `MEM_WRITE_WATCH` and on a range across allocations.
     fn write_watch(start: u64, len: u64, reset: bool) -> Option<Vec<u64>> {
+        if super::titles_own(start, len) {
+            return None;
+        }
         let mut pages = vec![std::ptr::null_mut::<c_void>(); len.div_ceil(PAGE as u64) as usize];
         let (mut count, mut granularity) = (pages.len(), 0_u32);
         // SAFETY: `pages` holds `count` entries for the OS to fill; the range is this process's.
@@ -1603,6 +1639,24 @@ mod windows_tests {
         assert_eq!(ask(1, base + P), CONTINUE_SEARCH, "a write to a page nobody armed");
         assert_eq!(ask(1, 0x10), CONTINUE_SEARCH, "a null-page write");
         disarm(base, P);
+    }
+
+    #[test]
+    fn a_titles_own_write_record_is_never_read_or_cleared_by_the_tracker() {
+        use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc, VirtualFree};
+        // SAFETY: a fresh allocation of our own, with its writes recorded.
+        let base =
+            unsafe { VirtualAlloc(None, 0x2000, MEM_RESERVE | MEM_COMMIT | VIRTUAL_ALLOCATION_TYPE(0x20_0000), PAGE_READWRITE) } as u64;
+        assert_ne!(base, 0);
+        // SAFETY: a committed, writable page of it.
+        unsafe { (base as *mut u8).write_volatile(1) };
+        assert_eq!(Host.peek_log(base, 0x2000), Some(vec![base]), "the Core's to read");
+        titles_own_log(base, 0x2000);
+        assert_eq!(Host.take_log(base, 0x1000), None, "the title's: left alone");
+        titles_own_log_released(base);
+        assert_eq!(Host.take_log(base, 0x2000), Some(vec![base]), "and still there");
+        // SAFETY: the allocation above.
+        unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }.unwrap();
     }
 
     #[test]

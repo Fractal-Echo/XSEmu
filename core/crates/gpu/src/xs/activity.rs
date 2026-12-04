@@ -108,6 +108,7 @@ pub fn start() {
     if ON.swap(true, Ordering::SeqCst) {
         return;
     }
+    xsemu_memory::watch::STATS.detail.store(true, Ordering::Relaxed);
     let started = Instant::now();
     let spawned = spawn("gpu.activity", Role::Telemetry, move || {
         let mut before = [0; COUNTS];

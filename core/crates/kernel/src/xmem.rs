@@ -351,11 +351,16 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
             reserve(start, len, kind | MEM_RESERVE_PLACEHOLDER.0, PAGE_NOACCESS.0, align, highest)
         } else {
             // Recording writes lets write tracking see the title's writes to pages a GPU heap
-            // opened in place pins, whose protection the host won't change any more.
-            match reserve(start, len, kind | MEM_WRITE_WATCH, split.host, align, highest) {
+            // opened in place pins, whose protection the host won't change any more. A title
+            // that asked for the record itself keeps it to itself.
+            let at = match reserve(start, len, kind | MEM_WRITE_WATCH, split.host, align, highest) {
                 0 => reserve(start, len, kind, split.host, align, highest),
                 at => at,
+            };
+            if at != 0 && kind & MEM_WRITE_WATCH != 0 {
+                watch::titles_own_log(at, len);
             }
+            at
         }
     };
     if at == 0 {
@@ -464,6 +469,7 @@ extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u3
     if freed {
         follow_free(address as u64, size as u64, free_type);
         if free_type & MEM_RELEASE.0 != 0 {
+            watch::titles_own_log_released(address as u64);
             xsemu_memory::released();
         }
     }
