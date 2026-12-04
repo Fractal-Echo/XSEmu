@@ -1275,7 +1275,15 @@ impl Resource {
 
     /// Whether it is placed on title memory, which the CPU reaches at its address.
     fn placed_on_title_memory(&self) -> bool {
-        matches!(self.backing, Backing::Title { .. } | Backing::TitleRange | Backing::Small { .. } | Backing::Runs | Backing::Unplaced(_))
+        matches!(
+            self.backing,
+            Backing::Title { .. }
+                | Backing::TitleRange
+                | Backing::Small { .. }
+                | Backing::Runs
+                | Backing::Unplaced(_)
+                | Backing::Reserved(_)
+        )
     }
 
     /// The host state a buffer's run made now starts in: its console state now, as barriers map it.
