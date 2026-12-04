@@ -25,9 +25,19 @@ const MARGIN: f32 = 12.0;
 pub const PANELS: &[&str] = &["all", "title", "cpu", "gpu", "memory", "settings"];
 pub const PANEL_NAMES: [Option<&str>; 6] = [None, Some("Title"), Some("CPU"), Some("GPU"), Some("Memory by owner"), Some("Live settings")];
 
-/// The overlay's window; with `focus`, only that panel starts open.
-pub fn panels(ctx: &egui::Context, store: &Store, s: &Snapshot, info: &FrameInfo, build_ms: f32, focus: Option<&str>) {
-    let open = |name: &str| focus.is_none_or(|f| f == name);
+/// Which panels start open: with `focus`, only that one; the Title panel as `title` says, or as
+/// `title_now` says from this frame on.
+#[derive(Clone, Copy, Debug)]
+pub struct Starts {
+    pub focus: Option<&'static str>,
+    pub title: bool,
+    pub title_now: Option<bool>,
+}
+
+/// The overlay's window; whether it drew the Title panel's header.
+pub fn panels(ctx: &egui::Context, store: &Store, s: &Snapshot, info: &FrameInfo, build_ms: f32, starts: Starts) -> bool {
+    let mut drew_title = false;
+    let open = |name: &str| starts.focus.is_none_or(|f| f == name);
     let tall = (ctx.content_rect().height() - 2.0 * MARGIN).max(200.0);
     egui::Window::new(TITLE)
         .id(window_id())
@@ -41,7 +51,11 @@ pub fn panels(ctx: &egui::Context, store: &Store, s: &Snapshot, info: &FrameInfo
                 verdict(ui, s);
                 ui.separator();
                 if !info.title.is_empty() {
-                    egui::CollapsingHeader::new("Title").default_open(open("Title")).show(ui, |ui| title(ui, &info.title));
+                    egui::CollapsingHeader::new("Title")
+                        .default_open(starts.title)
+                        .open(starts.title_now)
+                        .show(ui, |ui| title(ui, &info.title));
+                    drew_title = true;
                 }
                 frame_graph(ui, s, info);
                 section(ui, "CPU", cpu_summary(s), open("CPU"), |ui| cpu(ui, s));
@@ -62,6 +76,7 @@ pub fn panels(ctx: &egui::Context, store: &Store, s: &Snapshot, info: &FrameInfo
                 ));
             });
         });
+    drew_title
 }
 
 pub fn window_id() -> egui::Id {

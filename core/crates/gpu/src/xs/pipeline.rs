@@ -36,6 +36,7 @@ use super::device::{Device, name_host};
 use super::failures::{failed, failed_each};
 use super::graphics::{self, Expanded, Graphics, Stage};
 use super::list::GraphicsList;
+use super::pipeline_cache;
 use super::pipeline_stats::{self, STATS};
 use super::rootsig::TableSpan;
 use super::serialized;
@@ -577,15 +578,7 @@ fn build(device: &ComPtr<Device>, recipe: &Recipe, on_pool: bool) -> Result<Buil
             );
             let site = "ID3D12Device::CreateComputePipelineState (its compile)";
             let host = compiled(device, on_pool, site, "the compute program".into(), move |d| {
-                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    // SAFETY: a bitwise copy of the interface pointer without AddRef, used while `root` is alive and never
-                    // dropped.
-                    pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
-                    ..Default::default()
-                };
-                // SAFETY: a valid description whose pointers (the root signature, the DXIL) outlive the call.
-                unsafe { d.CreateComputePipelineState(&desc) }.map_err(|e| (e.code().0, refused))
+                compute_pipeline(d, &root, &dxil).map_err(|e| (e.code().0, refused))
             })?;
             Ok(Built { programs: Programs::Compute { program: bound(&device.inner, program)?, threads: *threads }, host })
         }
@@ -626,11 +619,82 @@ fn stream_pipeline(
     };
     let gs = geometry.as_ref().map(|gs| (gs.as_ptr() as u64, gs.len() as u64));
     let words = graphics::host_stream(g, root.as_raw() as u64, &at, gs);
-    let desc =
-        D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: words.len() * 8, pPipelineStateSubobjectStream: words.as_ptr().cast_mut().cast() };
     let host: ID3D12Device2 = device.cast().map_err(|e| (e.code().0, "the host has no pipeline-state streams".to_string()))?;
-    // SAFETY: a valid stream whose pointers (root signature, DXIL) outlive the call.
-    unsafe { host.CreatePipelineState(&desc) }.map_err(|e| (e.code().0, "the host refused the pipeline".to_string()))
+    let unplaced: Vec<_> = at.iter().map(|&(s, _, bytes)| (s, 0, bytes)).collect();
+    let described = graphics::host_stream(g, 0, &unplaced, gs.map(|(_, bytes)| (0, bytes)));
+    let described: Vec<u8> = described.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut parts: Vec<&[u8]> = vec![b"graphics", &described];
+    parts.extend(shaders.iter().map(|&(_, dxil)| dxil));
+    parts.extend(geometry.as_deref());
+    let key = pipeline_cache::key(&parts);
+    with_kept(&key, |kept| {
+        let mut words = words.clone();
+        if let Some(blob) = kept {
+            words.extend([CACHED_PSO, blob.as_ptr() as u64, blob.len() as u64]);
+        }
+        let desc =
+            D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: words.len() * 8, pPipelineStateSubobjectStream: words.as_mut_ptr().cast() };
+        // SAFETY: a valid stream whose pointers (root signature, DXIL, the kept form) outlive the call.
+        unsafe { host.CreatePipelineState(&desc) }
+    })
+    .map_err(|e| (e.code().0, "the host refused the pipeline".to_string()))
+}
+
+/// The host compute pipeline of `dxil` against `root`, given its kept compiled form where the pipeline cache has one.
+fn compute_pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, dxil: &[u8]) -> windows::core::Result<ID3D12PipelineState> {
+    let key = pipeline_cache::key(&[b"compute", dxil]);
+    with_kept(&key, |kept| {
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: a bitwise copy of the interface pointer without AddRef, used while `root` is alive and never dropped.
+            pRootSignature: unsafe { std::mem::transmute_copy(root) },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
+            CachedPSO: cached(kept),
+            ..Default::default()
+        };
+        // SAFETY: a valid description whose pointers (the root signature, the DXIL, the kept form) outlive the call.
+        unsafe { device.CreateComputePipelineState(&desc) }
+    })
+}
+
+/// The pipeline-state stream's subobject type for a pipeline's compiled form (`D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO`).
+const CACHED_PSO: u64 = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO.0 as u64;
+
+/// A description's compiled form: the kept one, or none.
+fn cached(kept: Option<&[u8]>) -> D3D12_CACHED_PIPELINE_STATE {
+    kept.map_or_else(Default::default, |blob| D3D12_CACHED_PIPELINE_STATE {
+        pCachedBlob: blob.as_ptr().cast(),
+        CachedBlobSizeInBytes: blob.len(),
+    })
+}
+
+/// The host pipeline `create` makes, given the compiled form the pipeline cache kept under `key` where it has one; one
+/// the driver turns down is compiled again. A pipeline compiled here is kept under `key`.
+fn with_kept(
+    key: &[u8; 16],
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(blob) = pipeline_cache::load(key) {
+        match create(Some(&blob)) {
+            Ok(made) => {
+                pipeline_cache::STATS.taken.fetch_add(1, Relaxed);
+                return Ok(made);
+            }
+            Err(_) => {
+                pipeline_cache::STATS.turned_down.fetch_add(1, Relaxed);
+            }
+        }
+    }
+    let made = create(None)?;
+    if pipeline_cache::enabled() {
+        // SAFETY: a plain query on a live pipeline.
+        if let Ok(blob) = unsafe { made.GetCachedBlob() } {
+            // SAFETY: the blob's bytes, read while it is held.
+            let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+            pipeline_cache::store(key, bytes);
+        }
+    }
+    Ok(made)
 }
 
 /// Makes a graphics pipeline from what the title asked for (or the reason it can't), handing it out as `iid`. Each
