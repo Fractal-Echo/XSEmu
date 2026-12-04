@@ -51,6 +51,8 @@ pub struct Stats {
     pub watched: AtomicU64,
     /// Watched pages the OS won't make read-only, watched by their bytes.
     pub compared: AtomicU64,
+    /// Watched pages the OS won't make read-only, watched by its record of their writes.
+    pub logged: AtomicU64,
     /// Those pages' bytes read and digested to see whether they changed.
     pub digests: AtomicU64,
     /// Time spent taking written pages, digests included.
@@ -64,6 +66,7 @@ pub static STATS: Stats = Stats {
     written: AtomicU64::new(0),
     watched: AtomicU64::new(0),
     compared: AtomicU64::new(0),
+    logged: AtomicU64::new(0),
     digests: AtomicU64::new(0),
     take_ns: AtomicU64::new(0),
 };
@@ -77,6 +80,10 @@ pub trait Os {
     /// A digest of the page's bytes; `None` when they can't be read (no longer committed, or no
     /// longer readable), found without faulting.
     fn digest(&self, page: u64) -> Option<u64>;
+    /// The pages of `[start, start + len)` written since this was last asked of them, and the
+    /// record of them cleared; `None` where the OS keeps no such record (memory not reserved
+    /// with write watching) or the range spans more than one allocation.
+    fn take_log(&self, start: u64, len: u64) -> Option<Vec<u64>>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +97,10 @@ enum State {
     /// Writable, and the OS refused to make it read-only: written when its bytes no longer have
     /// this digest.
     Compared(u64),
+    /// Writable, the OS refused to make it read-only, and it records the page's writes: written
+    /// when that record says so. Pages a heap opened in place pins are these, where their
+    /// allocation was reserved with write watching.
+    Logged,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -134,6 +145,8 @@ pub struct Pages {
     written: BTreeSet<u64>,
     /// The pages watched by their bytes ([`State::Compared`]).
     compared: BTreeSet<u64>,
+    /// The pages watched by the OS's record of their writes ([`State::Logged`]).
+    logged: BTreeSet<u64>,
     armed: u64,
     /// Whether this is the process's tracker, whose counts are [`STATS`].
     global: bool,
@@ -167,6 +180,9 @@ impl Pages {
         if !matches!(to, State::Compared(_)) {
             self.compared.remove(&at);
         }
+        if to != State::Logged {
+            self.logged.remove(&at);
+        }
         match to {
             State::Armed => self.armed += 1,
             State::Written => {
@@ -174,6 +190,9 @@ impl Pages {
             }
             State::Compared(_) => {
                 self.compared.insert(at);
+            }
+            State::Logged => {
+                self.logged.insert(at);
             }
             State::Unarmed => {}
         }
@@ -192,6 +211,7 @@ impl Pages {
             STATS.written.store(self.written.len() as u64, Ordering::Relaxed);
             STATS.watched.store(self.pages.len() as u64, Ordering::Relaxed);
             STATS.compared.store(self.compared.len() as u64, Ordering::Relaxed);
+            STATS.logged.store(self.logged.len() as u64, Ordering::Relaxed);
         }
     }
 
@@ -311,7 +331,15 @@ impl Pages {
                     Some(_) if self.held(at) => State::Written,
                     Some(ro) if os.protect(at, ro) => State::Armed,
                     Some(_) if now & GUARD != 0 => State::Written,
-                    Some(_) => os.digest(at).map_or(State::Written, State::Compared),
+                    Some(_) => match os.take_log(at, P) {
+                        Some(log) => {
+                            if was == State::Logged && !log.is_empty() {
+                                self.written.insert(at);
+                            }
+                            State::Logged
+                        }
+                        None => os.digest(at).map_or(State::Written, State::Compared),
+                    },
                     None => State::Unarmed,
                 }
             }
@@ -382,7 +410,27 @@ impl Pages {
         }
         let takes = |a: &u64| !self.held(*a) && self.pages[a].arms > 0;
         let mut taken: Vec<u64> = self.written.range(range.clone()).copied().filter(takes).collect();
-        let compared: Vec<u64> = self.compared.range(range).copied().filter(takes).collect();
+        let compared: Vec<u64> = self.compared.range(range.clone()).copied().filter(takes).collect();
+        let logged: Vec<u64> = self.logged.range(range).copied().filter(takes).collect();
+        // Asked a run of pages at a time; page by page where a run spans allocations. A page
+        // whose record can't be read any more is written, and armed again from what it is now.
+        let mut lost = BTreeSet::new();
+        for run in logged.chunk_by(|a, b| b - a == P) {
+            let written = os.take_log(run[0], run.len() as u64 * P).or_else(|| {
+                let mut each = Vec::new();
+                for &at in run {
+                    match os.take_log(at, P) {
+                        Some(w) => each.extend(w),
+                        None => {
+                            lost.insert(at);
+                            each.push(at);
+                        }
+                    }
+                }
+                Some(each)
+            });
+            taken.extend(written.into_iter().flatten().filter(|at| !self.written.contains(at)));
+        }
         let mut digests = BTreeMap::new();
         for at in compared {
             let now = os.digest(at);
@@ -396,6 +444,7 @@ impl Pages {
             self.written.remove(&at);
             match self.pages[&at].state {
                 State::Armed => {}
+                State::Logged if !lost.contains(&at) => {}
                 State::Compared(_) => match digests.get(&at).copied().unwrap_or_else(|| os.digest(at)) {
                     Some(now) => self.set(at, State::Compared(now)),
                     None => self.arm_page(os, at),
@@ -700,7 +749,9 @@ pub(crate) mod windows_os {
 
     use windows::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
     use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS, ReadProcessMemory};
-    use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_PROTECTION_FLAGS, VirtualProtect, VirtualQuery};
+    use windows::Win32::System::Memory::{
+        GetWriteWatch, MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_PROTECTION_FLAGS, VirtualProtect, VirtualQuery,
+    };
     use windows::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows::Win32::System::Threading::GetCurrentProcess;
 
@@ -739,6 +790,26 @@ pub(crate) mod windows_os {
             unsafe { ReadProcessMemory(GetCurrentProcess(), page as *const c_void, words.as_mut_ptr().cast(), PAGE, Some(&mut read)) }
                 .ok()?;
             (read == PAGE).then(|| super::digest_of(words.into_iter()))
+        }
+
+        /// `GetWriteWatch`, clearing what it reports; it fails on memory not reserved with
+        /// `MEM_WRITE_WATCH` and on a range across allocations.
+        fn take_log(&self, start: u64, len: u64) -> Option<Vec<u64>> {
+            const WRITE_WATCH_FLAG_RESET: u32 = 1;
+            let mut pages = vec![std::ptr::null_mut::<c_void>(); len.div_ceil(PAGE as u64) as usize];
+            let (mut count, mut granularity) = (pages.len(), 0_u32);
+            // SAFETY: `pages` holds `count` entries for the OS to fill; the range is this process's.
+            let failed = unsafe {
+                GetWriteWatch(
+                    WRITE_WATCH_FLAG_RESET,
+                    start as *const c_void,
+                    len as usize,
+                    Some(pages.as_mut_ptr()),
+                    Some(&mut count),
+                    Some(&mut granularity),
+                )
+            };
+            (failed == 0).then(|| pages[..count].iter().map(|&p| p as u64).collect())
         }
     }
 
@@ -811,6 +882,10 @@ mod tests {
         fn digest(&self, page: u64) -> Option<u64> {
             self.protection(page).map(|_| 0)
         }
+
+        fn take_log(&self, _start: u64, _len: u64) -> Option<Vec<u64>> {
+            None
+        }
     }
 
     /// Pages the OS refuses to change the protection of, as when the GPU driver holds them open
@@ -819,6 +894,19 @@ mod tests {
     struct Pinned {
         protections: RefCell<HashMap<u64, u32>>,
         words: RefCell<HashMap<u64, u64>>,
+        /// With write watching: the pages written since their record was last taken, and where
+        /// one allocation ends and the next begins.
+        log: Option<RefCell<BTreeSet<u64>>>,
+        allocation_end: u64,
+    }
+
+    impl Pinned {
+        fn write(&self, page: u64, word: u64) {
+            self.words.borrow_mut().insert(page, word);
+            if let Some(log) = &self.log {
+                log.borrow_mut().insert(page);
+            }
+        }
     }
 
     impl Os for Pinned {
@@ -834,10 +922,53 @@ mod tests {
             self.protection(page)?;
             Some(digest_of(self.words.borrow().get(&page).copied().into_iter()))
         }
+
+        fn take_log(&self, start: u64, len: u64) -> Option<Vec<u64>> {
+            let log = self.log.as_ref()?;
+            let end = start + len;
+            if (start < self.allocation_end && end > self.allocation_end)
+                || (start..end).step_by(PAGE).any(|p| self.protection(p).is_none())
+            {
+                return None;
+            }
+            let written: Vec<u64> = log.borrow().range(start..end).copied().collect();
+            log.borrow_mut().retain(|p| !(start..end).contains(p));
+            Some(written)
+        }
     }
 
     fn pinned(pages: &[(u64, u32)]) -> Pinned {
-        Pinned { protections: RefCell::new(pages.iter().copied().collect()), words: RefCell::default() }
+        Pinned { protections: RefCell::new(pages.iter().copied().collect()), ..Pinned::default() }
+    }
+
+    fn logging(pages: &[(u64, u32)], allocation_end: u64) -> Pinned {
+        Pinned { log: Some(RefCell::default()), allocation_end, ..pinned(pages) }
+    }
+
+    #[test]
+    fn a_pinned_page_that_records_its_writes_is_taken_from_that_record_without_reading_it() {
+        let os = logging(&[(0x1000, RW), (0x2000, RW), (0x3000, RW), (0x4000, RW)], 0x3000);
+        let mut p = Pages::default();
+        p.arm(&os, 0x1000, 0x4000);
+        assert_eq!(p.logged.len(), 4);
+        assert!(p.compared.is_empty(), "none is read to compare");
+        assert_eq!(p.take_all_written(&os), Vec::<u64>::new());
+        os.write(0x2000, 1);
+        os.write(0x3000, 1);
+        assert_eq!(p.take_all_written(&os), [0x2000, 0x3000], "a run across two allocations is asked page by page");
+        assert_eq!(p.take_all_written(&os), Vec::<u64>::new(), "taken once");
+        os.write(0x2000, 0);
+        assert_eq!(p.take_written(&os, 0x1000, 0x1000), Vec::<u64>::new(), "only within the range asked");
+        assert_eq!(p.take_written(&os, 0x2000, 0x1000), [0x2000]);
+        os.write(0x4000, 2);
+        p.protected(&os, 0x4000, 0x1000);
+        assert_eq!(p.take_all_written(&os), [0x4000], "the title's protection change didn't lose the write");
+        os.protections.borrow_mut().remove(&0x1000);
+        assert_eq!(p.take_all_written(&os), [0x1000], "a page whose record is gone is written");
+        assert!(!p.logged.contains(&0x1000));
+        assert!(!p.fault(&os, 0x2000), "a write to it never faults");
+        p.disarm(&os, 0x1000, 0x4000);
+        assert!(p.pages.is_empty() && p.logged.is_empty());
     }
 
     #[test]

@@ -125,11 +125,12 @@ pub fn start() {
             let digests = w.digests.load(Ordering::Relaxed);
             let take_ns = w.take_ns.load(Ordering::Relaxed);
             eprintln!(
-                "xsemu-core: gpu activity: write tracking: {} pages watched, {} armed, {} written, {} compared; faults {} ({:.0} ms); taking {:.0} ms, {} pages read to compare",
+                "xsemu-core: gpu activity: write tracking: {} pages watched, {} armed, {} written, {} compared, {} logged; faults {} ({:.0} ms); taking {:.0} ms, {} pages read to compare",
                 w.watched.load(Ordering::Relaxed),
                 w.armed.load(Ordering::Relaxed),
                 w.written.load(Ordering::Relaxed),
                 w.compared.load(Ordering::Relaxed),
+                w.logged.load(Ordering::Relaxed),
                 faults - faults_before,
                 (fault_ns - fault_ns_before) as f64 / 1e6,
                 (take_ns - take_ns_before) as f64 / 1e6,
