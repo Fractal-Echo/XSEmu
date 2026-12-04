@@ -32,6 +32,11 @@ pub enum Count {
     DrawDropped,
     Dispatch,
     DispatchDropped,
+    /// Of the draws recorded, those of a mesh pipeline (`DispatchMesh`).
+    MeshDraw,
+    /// `ExecuteIndirect` calls dropped before they reach a draw or dispatch: an unknown or unbuilt command signature,
+    /// or an argument or count buffer that isn't one host buffer.
+    IndirectDropped,
     /// Draws and dispatches skipped while their pipeline compiles (`gpu.skip_compiling`).
     SkippedCompiling,
     /// Submits that filled placed textures from title memory: the textures filled, the written pages taken, the
@@ -62,6 +67,8 @@ const NAMES: [&str; COUNTS] = [
     "draws dropped",
     "dispatches",
     "dispatches dropped",
+    "mesh draws",
+    "indirect calls dropped",
     "skipped while compiling",
     "textures filled",
     "pages refilled",
@@ -161,6 +168,7 @@ mod tests {
         let line = line(Duration::from_secs(20), &before, &now, &[("direct0".into(), 0.25)]);
         assert!(line.starts_with("20 s: presents 3, frame events 0,"), "{line}");
         assert!(line.contains("submits 30 (40)"), "{line}");
+        assert!(line.contains("dispatches dropped 0, mesh draws 0, indirect calls dropped 0, skipped while compiling 0"), "{line}");
         assert!(line.contains("ms filling 4 (5)"), "microseconds logged as milliseconds: {line}");
         assert!(line.ends_with("GPU busy over the last second: direct0 25%"), "{line}");
     }

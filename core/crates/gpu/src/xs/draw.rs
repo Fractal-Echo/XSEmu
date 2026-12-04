@@ -310,7 +310,12 @@ pub(super) fn draw_with(
     issue: impl FnOnce(&ID3D12GraphicsCommandList),
 ) {
     match rec(p).draw(start_instance, first_vertex, mesh, issue) {
-        Ok(()) => super::activity::add(super::activity::Count::Draw, 1),
+        Ok(()) => {
+            super::activity::add(super::activity::Count::Draw, 1);
+            if mesh {
+                super::activity::add(super::activity::Count::MeshDraw, 1);
+            }
+        }
         Err((super::compile::COMPILING, _)) => {}
         Err((hr, why)) => {
             super::activity::add(super::activity::Count::DrawDropped, 1);
@@ -421,27 +426,32 @@ unsafe extern "system" fn execute_indirect(
     // SAFETY: the title's signature pointer.
     let Some(s) = (unsafe { ComPtr::<CommandSignature>::from_title(signature) }) else {
         failed(E_INVALIDARG, SITE, || format!("{}: not a command signature the Core made", inputs()));
+        super::activity::add(super::activity::Count::IndirectDropped, 1);
         return;
     };
     let kind = match s.inner.indirect() {
         Ok(k) => k,
         Err(why) => {
             failed(E_NOTIMPL, SITE, || format!("{}: {why}; the commands are dropped", inputs()));
+            super::activity::add(super::activity::Count::IndirectDropped, 1);
             return;
         }
     };
     let (Some((args, args_at)), counted) = (host_buffer(arguments, at), (!count.is_null()).then(|| host_buffer(count, count_at))) else {
         failed(E_NOTIMPL, SITE, || format!("{}: the argument buffer isn't one host buffer", inputs()));
+        super::activity::add(super::activity::Count::IndirectDropped, 1);
         return;
     };
     if counted.is_some_and(|c| c.is_none()) {
         failed(E_NOTIMPL, SITE, || format!("{}: the count buffer isn't one host buffer", inputs()));
+        super::activity::add(super::activity::Count::IndirectDropped, 1);
         return;
     }
     let host = match s.inner.host() {
         Ok(h) => h,
         Err(hr) => {
             failed(hr, SITE, || format!("{}: the host refused the command signature", inputs()));
+            super::activity::add(super::activity::Count::IndirectDropped, 1);
             return;
         }
     };
