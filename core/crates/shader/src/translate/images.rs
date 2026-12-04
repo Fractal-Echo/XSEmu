@@ -21,7 +21,8 @@
 //! ([`cube_direction`]). An integer format has no filtering on the host, so a sample of one reads the texel under its
 //! coordinates, clamped (`Translated::samples` counts samples), and a compared or cube sample of one reads 0; a write
 //! view has no sampling, so a sample through one is filtered in the shader ([`Filter`]), one from the quad's
-//! derivatives at the level they pick from the read view, every lane of a quad taking the read view where one does, and
+//! derivatives at the level they pick from the read view, every lane of a quad taking the read view where one does, one
+//! from derivatives the program gives at the level they pick by the texture unit's model ([`derived_level`]), and
 //! a compared one as D3D's comparison filter does: each texel compared, a UNORM one as its integers ([`Against`]), and
 //! then the results filtered, and a cube's, compared or not, through its write view, a 2D array of six faces a cube,
 //! across the faces' edges and corners by the D3D11.3 and Vulkan rule the Core follows for the console's cube wrap,
@@ -49,8 +50,8 @@
 //! 32-bit (16-bit derivatives are the `_g16` forms, as LLVM lowers them on targets that have those) and a bias is a
 //! half in its own VGPR's low half. A compared sample's one result is each channel it picks. Refused by name:
 //! `image_load_mip` from an image the program also stores to or may (a write view is one mip), a sample from an image
-//! the program also stores to, a sample with derivatives the program gives, a compared one with a bias, or one with
-//! texel offsets, from one a store may reach through another descriptor, a gather from one it also stores to, a gather
+//! the program also stores to, a compared sample with a bias or derivatives or one with texel offsets from one a store
+//! may reach through another descriptor, a gather from one it also stores to, a gather
 //! with texel offsets from one a store may reach through another descriptor, a gather of other than one channel, at a
 //! level other than the constant 0 or at a level from derivatives or a bias, a sample with texel offsets, a compared
 //! sample with a bias or derivatives (shader model 6.8), a load beside
@@ -204,13 +205,15 @@ fn sampling(op: Op) -> Option<Sampling> {
     Some(Sampling { lod, compare, offset, gather })
 }
 
-/// `image_sample_lz`, `image_sample_l`, `image_sample` and `image_sample_b`, and the compared `image_sample_c_lz`,
-/// `image_sample_c_l` and `image_sample_c`: the samples a write view's texels are filtered in the shader for
-/// ([`Filter`]), those from the quad's derivatives at the level they pick from the read view.
+/// `image_sample_lz`, `image_sample_l`, `image_sample`, `image_sample_b` and `image_sample_d`, and the compared
+/// `image_sample_c_lz`, `image_sample_c_l` and `image_sample_c`: the samples a write view's texels are filtered in the
+/// shader for ([`Filter`]), those from the quad's derivatives at the level they pick from the read view and
+/// `image_sample_d` at the one [`derived_level`] works out from its own.
 const PLAIN_LZ: Sampling = Sampling { lod: Lod::Zero, compare: false, offset: false, gather: false };
 const PLAIN_L: Sampling = Sampling { lod: Lod::Level, ..PLAIN_LZ };
 const PLAIN: Sampling = Sampling { lod: Lod::Implicit { bias: false }, ..PLAIN_LZ };
 const PLAIN_B: Sampling = Sampling { lod: Lod::Implicit { bias: true }, ..PLAIN_LZ };
+const PLAIN_D: Sampling = Sampling { lod: Lod::Gradients, ..PLAIN_LZ };
 const COMPARED_LZ: Sampling = Sampling { compare: true, ..PLAIN_LZ };
 const COMPARED_L: Sampling = Sampling { compare: true, ..PLAIN_L };
 const COMPARED: Sampling = Sampling { compare: true, ..PLAIN };
@@ -271,7 +274,8 @@ pub(super) fn reads_sampler(op: Op) -> bool {
 /// sample from the same constant descriptor as a store is refused by name. One told apart as the program runs samples
 /// the read view, or at the store's slot filters the write view's texels in the shader as its S# says as the program runs
 /// ([`Filter`]), so it must be `image_sample_lz`, `image_sample_l`, `image_sample` or `image_sample_b` (whose level is
-/// the one its derivatives pick from the read view), or `image_sample_c_lz`, `image_sample_c_l` or `image_sample_c`;
+/// the one its derivatives pick from the read view), `image_sample_d` (at the level [`derived_level`] works out from
+/// the derivatives it gives), or `image_sample_c_lz`, `image_sample_c_l` or `image_sample_c`;
 /// others are refused by name. Its S# is constant (a static sampler, which `statics` places on the host) or read from a
 /// table or a sampler heap, by one load or followed. A T# or S# may be read from a table whose address the program
 /// takes from root constants: those are returned too, each once ([`ConstantTable`]).
@@ -357,7 +361,10 @@ fn bind_with(sources: &Sources, native: &NativeProgram, statics: &mut PlaceSampl
             }
             View::WriteIfStoredAt(_)
                 if is_sample(*op)
-                    && !matches!(sampling(*op), Some(PLAIN_LZ | PLAIN_L | PLAIN | PLAIN_B | COMPARED_LZ | COMPARED_L | COMPARED)) =>
+                    && !matches!(
+                        sampling(*op),
+                        Some(PLAIN_LZ | PLAIN_L | PLAIN | PLAIN_B | PLAIN_D | COMPARED_LZ | COMPARED_L | COMPARED)
+                    ) =>
             {
                 return Err(Refusal::Form(*op, BESIDE_REFUSED));
             }
@@ -368,8 +375,7 @@ fn bind_with(sources: &Sources, native: &NativeProgram, statics: &mut PlaceSampl
 }
 
 /// Why a sample beside a store that [`Filter`] doesn't filter is refused.
-const BESIDE_REFUSED: &str = "a sample with derivatives the program gives, a compared one with a bias or one with texel offsets from an image a \
-     store may reach through another descriptor";
+const BESIDE_REFUSED: &str = "a compared sample with a bias or derivatives or a sample with texel offsets from an image a store may reach through another descriptor";
 
 /// Why descriptors read through table addresses at the same constant of two root parameters (or with two high halves)
 /// are refused: the binder resolves one table per constant.
@@ -616,6 +622,10 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     });
     let reference = compared.then(|| float_at(cx, regs[lead - 1]));
     let gradients: Vec<Value> = regs[lead..lead + gradients].iter().map(|&r| float_at(cx, r)).collect();
+    let given = (lod == Some(Lod::Gradients) && matches!(bound.view, View::WriteIfStoredAt(_))).then(|| {
+        let (dx, dy) = gradients.split_at(spatial);
+        derived_level(cx, m, dx, dy).1
+    });
     let address = components(cx, &regs[lead + gradients.len()..], comps, m.a16, sampling);
     let on_face = cube.then(|| {
         let word4 = cx.get(Slot::from(m.srsrc) + 4);
@@ -638,6 +648,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     let level = match sampled {
         _ if sampled.is_some_and(|s| !s.gather && s.lod == Lod::Level) => Some(address[sample_coords]),
         _ if op == Op::ImageLoadMip => Some(address[coords]),
+        _ if given.is_some() => given,
         _ if quad => {
             let view = cx.heap_view(read, kind, false, F32 | 4 << 8, false);
             let sampler = bound.sampler.as_ref().map(|at| sampler_of_bound(cx, at, false)).expect("a sample's sampler");
@@ -776,23 +787,13 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, m: &Mimg) -> Result<()> {
     Ok(())
 }
 
-/// `image_get_lod`: the level a sample from the quad's derivatives would take, worked out as the hardware's texture
-/// unit does rather than by `CalculateLevelOfDetail` (which D3D leaves undefined for the point mip filters, integer
-/// formats and a view of another shape than the instruction's dim names), so it reads no view, only the T# and S# in
-/// SGPRs. Each spatial coordinate (a cube's face coordinates s and t; an array's layer is none) is differenced across
-/// the quad from its top-left lane (coarse: lanes 1 and 2 less lane 0, the console's quads lanes 4k to 4k + 3 in a
-/// compute program as in [`super`]'s layout) and scaled by the T#'s level-0 size, or not with unnormalized coordinates
-/// (the instruction's or the S#'s FORCE_UNNORMALIZED). The level is half the log2 of the larger squared length, less
-/// the log2 of the anisotropic ratio where the S# filters anisotropically (the major length over the minor rounded up,
-/// at most MAX_ANISO_RATIO's), less BASE_LEVEL; y is that, x it clamped to the S#'s MIN_LOD and MAX_LOD, the T#'s
-/// MIN_LOD less BASE_LEVEL, and the levels from BASE_LEVEL to LAST_LEVEL; z and w are 0. The S#'s LOD_BIAS (signed
-/// 5.8) is added to both, as the sample would add it; ANISO_OVERRIDE with one level turns the anisotropy off; with
-/// MIP_FILTER none x is 0, the level a lookup reads (GL's definition, as radeonsi leaves it to the hardware); zero
-/// derivatives give -FLT_MAX for y, as RADV's fix-up for the hardware's value does. The ratio is rounded up from
-/// just below, so an exact ratio stays itself through the host's division and square root. How the hardware rounds
-/// the ratio, what it gives at zero derivatives and with no mip filter, and whether its levels are relative to
-/// BASE_LEVEL are unverified against RDNA2. A 128-bit T# has a depth of 1. The channels `dmask` picks go to
-/// `v[vdata]` on.
+/// `image_get_lod`: the level a sample from the quad's derivatives would take, [`derived_level`], worked out as the
+/// hardware's texture unit does rather than by `CalculateLevelOfDetail` (which D3D leaves undefined for the point mip
+/// filters, integer formats and a view of another shape than the instruction's dim names), so it reads no view, only
+/// the T# and S# in SGPRs. Each spatial coordinate (a cube's face coordinates s and t; an array's layer is none) is
+/// differenced across the quad from its top-left lane (coarse: lanes 1 and 2 less lane 0, the console's quads lanes 4k
+/// to 4k + 3 in a compute program as in [`super`]'s layout): x is the level clamped, y the level; z and w are 0. The
+/// channels `dmask` picks go to `v[vdata]` on.
 fn lod_query(cx: &mut Ctx<'_, '_>, m: &Mimg) -> Result<()> {
     let op = Op::ImageGetLod;
     if m.tfe || m.lwe || m.d16 {
@@ -818,6 +819,42 @@ fn lod_query(cx: &mut Ctx<'_, '_>, m: &Mimg) -> Result<()> {
     if regs.len() < n || regs.iter().any(|&r| r > 255) || u32::from(m.vdata) + m.dmask.count_ones() > 256 {
         return Err(Refusal::Form(op, "VGPRs past v255"));
     }
+    let coords = components(cx, &regs, spatial, m.a16, true);
+    let mut d = [Vec::new(), Vec::new()];
+    for &v in &coords {
+        let lanes: Vec<Value> = (0..3)
+            .map(|lane| {
+                let lane = cx.i32(lane);
+                cx.op_call("dx.op.quadReadLaneAt.f32", 122, cx.t.f32, &[cx.t.f32, cx.t.i32], NU, &[v, lane])
+            })
+            .collect();
+        for (k, d) in d.iter_mut().enumerate() {
+            d.push(cx.b.bin(BinOp::Sub, lanes[k + 1], lanes[0]));
+        }
+    }
+    let (clamped, unclamped) = derived_level(cx, m, &d[0], &d[1]);
+    let zero = cx.i32(0);
+    let all = [cx.bitcast(clamped, cx.t.i32), cx.bitcast(unclamped, cx.t.i32), zero, zero];
+    let picked: Vec<Value> = (0..4).filter(|c| m.dmask >> c & 1 != 0).map(|c| all[c]).collect();
+    for (n, v) in picked.into_iter().enumerate() {
+        cx.vdst(m.vdata + n as u8, v);
+    }
+    Ok(())
+}
+
+/// The level a sample takes from the derivatives `dx` and `dy` (a value per spatial coordinate each) under the T# in
+/// SGPRs from `m.srsrc` and the S# from `m.ssamp`, clamped and not. Each derivative is scaled by the T#'s level-0 size,
+/// or not with unnormalized coordinates (the instruction's or the S#'s FORCE_UNNORMALIZED). The level is half the log2
+/// of the larger squared length, less the log2 of the anisotropic ratio where the S# filters anisotropically (the major
+/// length over the minor rounded up, at most MAX_ANISO_RATIO's), less BASE_LEVEL; clamped, it is clamped to the S#'s
+/// MIN_LOD and MAX_LOD, the T#'s MIN_LOD less BASE_LEVEL, and the levels from BASE_LEVEL to LAST_LEVEL. The S#'s
+/// LOD_BIAS (signed 5.8) is added to both, as the sample would add it; ANISO_OVERRIDE with one level turns the
+/// anisotropy off; with MIP_FILTER none the clamped level is 0, the level a lookup reads (GL's definition, as radeonsi
+/// leaves it to the hardware); zero derivatives give -FLT_MAX unclamped, as RADV's fix-up for the hardware's value
+/// does. The ratio is rounded up from just below, so an exact ratio stays itself through the host's division and
+/// square root. How the hardware rounds the ratio, what it gives at zero derivatives and with no mip filter, and
+/// whether its levels are relative to BASE_LEVEL are unverified against RDNA2. A 128-bit T# has a depth of 1.
+fn derived_level(cx: &mut Ctx<'_, '_>, m: &Mimg, dx: &[Value], dy: &[Value]) -> (Value, Value) {
     let t: Vec<Value> = (0..5).map(|k| cx.get(Slot::from(m.srsrc) + k)).collect();
     let s: Vec<Value> = (0..3).map(|k| cx.get(Slot::from(m.ssamp) + k)).collect();
     let field = |cx: &mut Ctx<'_, '_>, w: Value, at: i64, bits: i64| {
@@ -850,21 +887,13 @@ fn lod_query(cx: &mut Ctx<'_, '_>, m: &Mimg) -> Result<()> {
     let unnormalized = cx.b.cmp(Pred::INe, unnormalized, none);
     let unnormalized = if m.unorm { cx.b.module.i1(true) } else { unnormalized };
     let (mut major, mut minor) = (cx.f32(0.0), cx.f32(0.0));
-    let coords = components(cx, &regs, spatial, m.a16, true);
-    for (c, &v) in coords.iter().enumerate() {
+    for (c, (&x, &y)) in dx.iter().zip(dy).enumerate() {
         let size = [width, height, depth][c];
         let size = cx.b.bin(BinOp::Add, size, one);
         let size = float(cx, size);
         let unit = cx.f32(1.0);
         let scale = cx.b.select(unnormalized, unit, size);
-        let lanes: Vec<Value> = (0..3)
-            .map(|lane| {
-                let lane = cx.i32(lane);
-                cx.op_call("dx.op.quadReadLaneAt.f32", 122, cx.t.f32, &[cx.t.f32, cx.t.i32], NU, &[v, lane])
-            })
-            .collect();
-        for (k, length) in [&mut major, &mut minor].into_iter().enumerate() {
-            let d = cx.b.bin(BinOp::Sub, lanes[k + 1], lanes[0]);
+        for (d, length) in [(x, &mut major), (y, &mut minor)] {
             let d = cx.b.bin(BinOp::Mul, d, scale);
             let d = cx.b.bin(BinOp::Mul, d, d);
             *length = cx.b.bin(BinOp::Add, *length, d);
@@ -931,13 +960,7 @@ fn lod_query(cx: &mut Ctx<'_, '_>, m: &Mimg) -> Result<()> {
     let mip = field(cx, s[2], 26, 2);
     let unmipped = cx.b.cmp(Pred::IEq, mip, none);
     let clamped = cx.b.select(unmipped, zero, clamped);
-    let zero = cx.i32(0);
-    let all = [cx.bitcast(clamped, cx.t.i32), cx.bitcast(unclamped, cx.t.i32), zero, zero];
-    let picked: Vec<Value> = (0..4).filter(|c| m.dmask >> c & 1 != 0).map(|c| all[c]).collect();
-    for (n, v) in picked.into_iter().enumerate() {
-        cx.vdst(m.vdata + n as u8, v);
-    }
-    Ok(())
+    (clamped, unclamped)
 }
 
 /// `image_get_resinfo`: the size of the T# in SGPRs from `srsrc` at the level its first address VGPR (16 bits with
