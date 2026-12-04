@@ -1967,18 +1967,34 @@ fn ms(code: Vec<u32>, clip: bool, topology: u8) -> NativeProgram {
     }
 }
 
-/// A mesh program with a path to its end past no barrier and one past one: a wave that took the first would meet the
-/// end's group barrier at another wave's.
+/// A mesh program with a path to its end past no barrier and one past one translates, the first meeting a group barrier
+/// before the end's as the hardware's barrier goes on without a wave that ended. One whose paths meet a block past
+/// different numbers of barriers, which no padding at an end can line up, is refused.
 #[test]
-fn mesh_programs_whose_waves_meet_different_barriers_are_refused() {
+fn mesh_programs_whose_waves_meet_different_barriers() {
     let mut a = crate::testing::Asm::new();
     let end = a.label();
     a.branch("s_cbranch_scc1", end);
     a.barrier();
+    a.inst(Op::SEndpgm, Fields::Sopp { simm16: 0 });
     a.place(end);
     a.inst(Op::SEndpgm, Fields::Sopp { simm16: 0 });
     let p = ms(a.finish(), false, 2);
-    let why = "a mesh program whose paths to an end meet different numbers of barriers";
+    let program = Program::build(&p.code, p.stage, p.wave).unwrap();
+    let pads = super::mesh::pads(&program).expect("one count at each block");
+    let at_ends: Vec<usize> = program.blocks.iter().zip(&pads).filter(|(b, _)| b.term == Term::End).map(|(_, &n)| n).collect();
+    assert_eq!(at_ends, [0, 1], "the end past the barrier, then the one past none");
+    let t = translate(&p).unwrap_or_else(|e| panic!("{e}"));
+    check("mesh-early-end", &t);
+
+    let mut a = crate::testing::Asm::new();
+    let join = a.label();
+    a.branch("s_cbranch_scc1", join);
+    a.barrier();
+    a.place(join);
+    a.inst(Op::SEndpgm, Fields::Sopp { simm16: 0 });
+    let p = ms(a.finish(), false, 2);
+    let why = "a mesh program whose paths to a block meet different numbers of barriers";
     assert_eq!(translate(&p).unwrap_err(), Refusal::Form(Op::SBarrier, why));
 }
 

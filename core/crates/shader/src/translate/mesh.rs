@@ -20,7 +20,8 @@
 //! primitive, one that names a vertex past the count, or one never exported culled (`SV_CullPrimitive`, its indices 0).
 //! Refused by name: a topology other than lines and triangles, a group past 128 threads, a primitive export's second
 //! channel (layer, viewport and shading rate), a per-primitive parameter, 16-bit exports, any other target, and a
-//! program whose paths to an end meet different numbers of `s_barrier`s (each wave meets the end's barrier).
+//! program whose paths to a block meet different numbers of `s_barrier`s. A wave that ends past fewer `s_barrier`s than
+//! another end meets the rest as group barriers first, as the hardware's barriers go on without a wave that ended.
 
 use super::vertex::{self, Source};
 use super::{Ctx, Layout, RN, Refusal, Result, Slot, VGPR};
@@ -53,6 +54,9 @@ pub(super) struct Mesh {
     pub primitive_outputs: Vec<Element>,
     pub info: MeshInfo,
     pub threads: u32,
+    /// For each block, the group barriers its end meets before the program's end: as many as the program's other ends
+    /// meet past its own, 0 for a block that doesn't end.
+    pub pads: Vec<usize>,
 }
 
 impl Mesh {
@@ -66,9 +70,9 @@ impl Mesh {
         if io.threads == 0 || io.threads > 128 {
             return Err(Refusal::Form(Op::Exp, "a mesh group of no threads or past 128"));
         }
-        if !barriers_agree(program) {
-            return Err(Refusal::Form(Op::SBarrier, "a mesh program whose paths to an end meet different numbers of barriers"));
-        }
+        let Some(pads) = pads(program) else {
+            return Err(Refusal::Form(Op::SBarrier, "a mesh program whose paths to a block meet different numbers of barriers"));
+        };
         let mut written = [0u8; 64];
         for inst in program.blocks.iter().flat_map(|b| &b.insts) {
             let Fields::Exp(e) = &inst.fields else { continue };
@@ -97,7 +101,7 @@ impl Mesh {
             topology,
             payload_bytes: 0,
         };
-        Ok(Mesh { outputs, sources, primitive_outputs: vec![ms::cull_primitive()], info, threads: io.threads })
+        Ok(Mesh { outputs, sources, primitive_outputs: vec![ms::cull_primitive()], info, threads: io.threads, pads })
     }
 
     /// Whether it writes `SV_Position`.
@@ -107,33 +111,39 @@ impl Mesh {
 }
 
 /// The slot of export `target`'s component `c` in pass `sub`.
-/// Whether every path from the entry to an end meets the same number of `s_barrier`s (so no loop holds one). Every
-/// wave meets the group barrier at the program's end; a wave that ended past fewer barriers than another would meet
-/// that one at another wave's barrier instead, and read the counts before they are set.
-fn barriers_agree(program: &Program) -> bool {
+/// The barriers each end block falls short of the program's most at an end ([`Mesh::pads`]), where every path from the
+/// entry to a block meets the same number of `s_barrier`s (so no loop holds one); `None` where one doesn't. A wave that
+/// ends leaves the hardware's barriers, so the others meet theirs without it; on the host every wave meets the group
+/// barrier at the program's end, so a wave that ended past fewer barriers than another meets the rest first, and no
+/// wave meets the end's barrier at another's `s_barrier` and reads the counts before they are set.
+pub(super) fn pads(program: &Program) -> Option<Vec<usize>> {
     let mut met: Vec<Option<usize>> = vec![None; program.blocks.len()];
-    let (mut work, mut end) = (vec![0usize], None);
-    if let Some(m) = met.first_mut() {
-        *m = Some(0);
-    }
+    let mut work = vec![0usize];
+    *met.first_mut()? = Some(0);
+    let mut ends = Vec::new();
     while let Some(b) = work.pop() {
-        let (Some(block), Some(Some(before))) = (program.blocks.get(b), met.get(b).copied()) else { return false };
+        let (block, before) = (program.blocks.get(b)?, (*met.get(b)?)?);
         let after = before + block.insts.iter().filter(|i| i.op == Op::SBarrier).count();
-        if block.term == Term::End && end.replace(after).is_some_and(|e| e != after) {
-            return false;
+        if block.term == Term::End {
+            ends.push((b, after));
         }
         for next in block.term.successors().map(|n| n as usize) {
-            match met.get_mut(next) {
-                Some(Some(k)) if *k == after => {}
-                Some(m @ None) => {
+            match met.get_mut(next)? {
+                Some(k) if *k == after => {}
+                m @ None => {
                     *m = Some(after);
                     work.push(next);
                 }
-                _ => return false,
+                Some(_) => return None,
             }
         }
     }
-    true
+    let most = ends.iter().map(|&(_, n)| n).max().unwrap_or(0);
+    let mut pads = vec![0; program.blocks.len()];
+    for (b, n) in ends {
+        pads[b] = most - n;
+    }
+    Some(pads)
 }
 
 fn slot(sub: u8, target: u8, c: u8) -> Slot {
@@ -202,7 +212,7 @@ impl Ctx<'_, '_> {
         c
     }
 
-    fn group_barrier(&mut self) {
+    pub(super) fn group_barrier(&mut self) {
         let mode = self.i32(1 | 8);
         self.op_call("dx.op.barrier", 80, self.t.void, &[self.t.i32], &[Attr::NoDuplicate, Attr::NoUnwind], &[mode]);
     }

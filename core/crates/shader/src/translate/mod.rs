@@ -360,6 +360,7 @@ fn translate_with(
         cx.vertex = vertex.clone();
         let exit = mesh.as_ref().map(|_| cx.add_exit());
         cx.mesh_exit = exit;
+        cx.mesh_pads = mesh.as_ref().map(|m| m.pads.clone()).unwrap_or_default();
         for block in program.rpo() {
             if let Err(e) = cx.block(block as usize) {
                 return Err(std::mem::take(&mut cx.refused).with(e));
@@ -658,9 +659,11 @@ pub(crate) struct Ctx<'m, 'p> {
     pixel: Option<pixel::Pixel>,
     /// A vertex program's signatures and exports.
     vertex: Option<vertex::Vertex>,
-    /// A mesh program's end block, every console end block's successor; the console thread each host lane is in each
-    /// pass; and the groupshared dword its counts are kept in, once declared.
+    /// A mesh program's end block, every console end block's successor, and the group barriers each block meets before
+    /// it ([`mesh::Mesh::pads`]); the console thread each host lane is in each pass; and the groupshared dword its counts
+    /// are kept in, once declared.
     mesh_exit: Option<usize>,
+    mesh_pads: Vec<usize>,
     mesh_threads: Vec<Value>,
     mesh_counts: Option<Value>,
     threads: u32,
@@ -723,6 +726,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             pixel: None,
             vertex: None,
             mesh_exit: None,
+            mesh_pads: Vec::new(),
             mesh_threads: Vec::new(),
             mesh_counts: None,
             threads: 0,
@@ -1037,6 +1041,9 @@ impl<'m, 'p> Ctx<'m, 'p> {
             }
             Term::End if let Some(exit) = self.mesh_exit => {
                 self.write_dump();
+                for _ in 0..self.mesh_pads.get(i).copied().unwrap_or(0) {
+                    self.group_barrier();
+                }
                 self.b.br(self.first[exit]);
             }
             Term::End => {
