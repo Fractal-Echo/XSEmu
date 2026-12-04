@@ -271,7 +271,7 @@ mod tests {
             directory_top: 1,
             directory: 2,
             sampler_remap: 3,
-            uav_offset: 500,
+            null_write_view: 500,
             resource_remap: 4,
             tables: [0; TABLES],
             start_instance: 0,
@@ -284,7 +284,7 @@ mod tests {
         let resolve = |a| if a == 0x1000 { 40 } else { UNRESOLVED };
         let resolve_sampler = |a| if a == 0x9000 { 7 } else { UNRESOLVED };
         let b = bindings(&args, &Roots::default(), &[], &[], &base, resolve, resolve_sampler);
-        assert_eq!((b.directory_top, b.directory, b.sampler_remap, b.uav_offset, b.resource_remap), (1, 2, 3, 500, 4));
+        assert_eq!((b.directory_top, b.directory, b.sampler_remap, b.null_write_view, b.resource_remap), (1, 2, 3, 500, 4));
         assert_eq!(b.tables[..5], [40, UNRESOLVED, 7, UNRESOLVED, UNRESOLVED]);
     }
 
@@ -294,7 +294,7 @@ mod tests {
             directory_top: 1,
             directory: 2,
             sampler_remap: 3,
-            uav_offset: 500,
+            null_write_view: 500,
             resource_remap: 4,
             tables: [0; TABLES],
             start_instance: 0,
@@ -327,7 +327,7 @@ mod tests {
             directory_top: 1,
             directory: 2,
             sampler_remap: 3,
-            uav_offset: 500,
+            null_write_view: 500,
             resource_remap: 4,
             tables: [0; TABLES],
             start_instance: 0,
@@ -374,7 +374,7 @@ mod tests {
             directory_top: 1,
             directory: 2,
             sampler_remap: 3,
-            uav_offset: 500,
+            null_write_view: 500,
             resource_remap: 4,
             tables: [UNRESOLVED; TABLES],
             start_instance: 0,

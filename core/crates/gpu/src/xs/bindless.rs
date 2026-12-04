@@ -128,11 +128,21 @@ pub struct Directory {
     capacity: usize,
     /// Whether the top level changed since the last [`Directory::take_top_dirty`].
     top_dirty: bool,
+    /// Where the entries changed since the last [`Directory::take_dirty`] sit in the flat array of blocks.
+    dirty: Vec<usize>,
 }
 
 impl Directory {
     pub fn new(capacity: usize) -> Directory {
-        Directory { top: vec![NONE; TOP_ENTRIES], blocks: Vec::new(), mapped: Vec::new(), spare: Vec::new(), capacity, top_dirty: false }
+        Directory {
+            top: vec![NONE; TOP_ENTRIES],
+            blocks: Vec::new(),
+            mapped: Vec::new(),
+            spare: Vec::new(),
+            capacity,
+            top_dirty: false,
+            dirty: Vec::new(),
+        }
     }
 
     fn block_for(&mut self, top: usize) -> Option<usize> {
@@ -158,22 +168,24 @@ impl Directory {
     /// directory is out of blocks; the pages mapped so far stay.
     pub fn map(&mut self, address: u64, bytes: u64, srv: u32, uav: u32, first_offset: u32) -> bool {
         let pages = bytes.div_ceil(1 << PAGE_SHIFT);
+        let mut done = 0;
         for i in 0..pages {
             let (top, page) = split(address + (i << PAGE_SHIFT));
-            let Some(b) = self.block_for(top) else { return false };
+            let Some(b) = self.block_for(top) else { break };
             let e = &mut self.blocks[b][page];
             if e.srv == NONE {
                 self.mapped[b] += 1;
             }
-            *e = Entry { srv, uav, offset: first_offset + ((i as u32) << PAGE_SHIFT), reserved: 0 };
+            *e = Entry { srv, uav, offset: first_offset + ((i as u32) << PAGE_SHIFT), run: 0 };
+            self.dirty.push(b * BLOCK_PAGES + page);
+            done += 1;
         }
-        true
+        self.fix_runs(address, done);
+        done == pages
     }
 
-    /// Unmaps the pages of `[address, address + bytes)`, returning where their entries sit in the
-    /// flat array of blocks, so the GPU's copy can be cleared even when a block goes back.
-    pub fn unmap(&mut self, address: u64, bytes: u64) -> Vec<usize> {
-        let mut cleared = Vec::new();
+    /// Unmaps the pages of `[address, address + bytes)`.
+    pub fn unmap(&mut self, address: u64, bytes: u64) {
         let pages = bytes.div_ceil(1 << PAGE_SHIFT);
         for i in 0..pages {
             let (top, page) = split(address + (i << PAGE_SHIFT));
@@ -184,7 +196,7 @@ impl Directory {
             let b = b as usize;
             if self.blocks[b][page].srv != NONE {
                 self.blocks[b][page] = Entry::UNMAPPED;
-                cleared.push(b * BLOCK_PAGES + page);
+                self.dirty.push(b * BLOCK_PAGES + page);
                 self.mapped[b] -= 1;
                 if self.mapped[b] == 0 {
                     self.top[top] = NONE;
@@ -193,7 +205,66 @@ impl Directory {
                 }
             }
         }
-        cleared
+        self.fix_runs(address, pages);
+    }
+
+    /// Brings [`Entry::run`] up to date after the `pages` pages from `address` changed: theirs, back to front, and
+    /// those of the pages before them whose run reached them or now does. A run never leaves its block.
+    fn fix_runs(&mut self, address: u64, pages: u64) {
+        let end = address + (pages << PAGE_SHIFT);
+        let mut at = end;
+        while at > address {
+            let (top, last) = split(at - 1);
+            let block_start = (at - 1) & !((1 << TOP_SHIFT) - 1);
+            let first = if block_start > address { 0 } else { split(address).1 };
+            let b = self.top[top];
+            if b != NONE {
+                let b = b as usize;
+                for page in (first..=last).rev() {
+                    self.fix_run(b, page);
+                }
+                if block_start <= address {
+                    for page in (0..first).rev() {
+                        if !self.fix_run(b, page) {
+                            break;
+                        }
+                    }
+                }
+            }
+            at = block_start.max(address);
+        }
+    }
+
+    /// Sets the run of page `page` of block `b` from the page after it; whether it changed.
+    fn fix_run(&mut self, b: usize, page: usize) -> bool {
+        let blk = &mut self.blocks[b];
+        let e = blk[page];
+        let run = match blk.get(page + 1) {
+            Some(n) if e.srv != NONE && n.srv == e.srv && n.uav == e.uav && Some(n.offset) == e.offset.checked_add(1 << PAGE_SHIFT) => {
+                n.run + 1
+            }
+            _ => 0,
+        };
+        if run == e.run {
+            return false;
+        }
+        blk[page].run = run;
+        self.dirty.push(b * BLOCK_PAGES + page);
+        true
+    }
+
+    /// Where the entries changed since the last call sit in the flat array of blocks, each once, last first: the
+    /// order to copy them to the GPU in, so a page's run never names a page not copied yet.
+    pub fn take_dirty(&mut self) -> Vec<usize> {
+        let mut dirty = std::mem::take(&mut self.dirty);
+        dirty.sort_unstable_by(|a, b| b.cmp(a));
+        dirty.dedup();
+        dirty
+    }
+
+    /// The entry at `slot` of the flat array of blocks.
+    pub fn entry(&self, slot: usize) -> Entry {
+        self.blocks[slot / BLOCK_PAGES][slot % BLOCK_PAGES]
     }
 
     /// The page's entry, as a shader would find it.
@@ -590,7 +661,7 @@ mod tests {
         let mut d = Directory::new(4);
         let start = 0x1_ffff_0000;
         assert!(d.map(start, 0x2_0000, 9, 10, 0x1_0000));
-        assert_eq!(d.lookup(start), Entry { srv: 9, uav: 10, offset: 0x1_0000, reserved: 0 });
+        assert_eq!(d.lookup(start), Entry { srv: 9, uav: 10, offset: 0x1_0000, run: 0 });
         assert_eq!(d.lookup(start + 0x1_0000 + 0x123).offset, 0x2_0000, "the next page, in the next 4 GiB region");
         assert_ne!(d.top[1], d.top[2]);
         assert_eq!(d.lookup(start + 0x2_0000), Entry::UNMAPPED);
@@ -598,11 +669,37 @@ mod tests {
         assert!(!d.take_top_dirty());
         assert_eq!(d.slot(start + 0x1_0000), Some(d.top[2] as usize * BLOCK_PAGES));
         let first = d.slot(start).unwrap();
-        assert_eq!(d.unmap(start, 0x1_0000), vec![first], "the cleared slot, though its block went back");
+        d.take_dirty();
+        d.unmap(start, 0x1_0000);
+        assert_eq!(d.take_dirty(), vec![first], "the cleared slot, though its block went back");
         assert_eq!(d.top[1], NONE, "its only page went");
         assert_eq!(d.lookup(start), Entry::UNMAPPED);
         assert!(d.map(0x7_0000_0000, 0x1_0000, 1, NONE, 0), "the freed block is reused");
         assert_eq!(d.blocks.len(), 2);
+    }
+
+    #[test]
+    fn a_pages_run_counts_the_pages_after_it_that_continue_it_and_is_cut_when_they_go() {
+        const P: u64 = 1 << PAGE_SHIFT;
+        let mut d = Directory::new(4);
+        let run = |d: &Directory, page: u64| d.lookup(page * P).run;
+        assert!(d.map(0, 4 * P, 1, 2, 0));
+        assert_eq!((0..5).map(|p| run(&d, p)).collect::<Vec<_>>(), [3, 2, 1, 0, 0]);
+        let dirty = d.take_dirty();
+        assert_eq!(dirty, [3, 2, 1, 0], "each once, last first");
+        assert!(d.map(4 * P, 2 * P, 1, 2, 4 * P as u32));
+        assert_eq!((0..7).map(|p| run(&d, p)).collect::<Vec<_>>(), [5, 4, 3, 2, 1, 0, 0], "a map that continues the pages before");
+        d.take_dirty();
+        assert!(d.map(6 * P, P, 1, 2, 0));
+        assert_eq!(run(&d, 5), 0, "the same views at an offset that doesn't follow");
+        assert!(d.map(2 * P, P, 7, 8, 0));
+        assert_eq!((0..7).map(|p| run(&d, p)).collect::<Vec<_>>(), [1, 0, 0, 2, 1, 0, 0], "other views cut the run");
+        assert_eq!(d.take_dirty(), [6, 2, 1, 0], "only the entries that changed");
+        d.unmap(4 * P, P);
+        assert_eq!((0..5).map(|p| run(&d, p)).collect::<Vec<_>>(), [1, 0, 0, 0, 0], "an unmapped page cuts it");
+        let top = 1u64 << TOP_SHIFT;
+        assert!(d.map(top - P, 2 * P, 3, NONE, 0));
+        assert_eq!((d.lookup(top - P).run, d.lookup(top).run), (0, 0), "a run never leaves its block");
     }
 
     #[test]
@@ -616,9 +713,9 @@ mod tests {
         assert!(p.pieces(0x5_0000, 4).is_empty());
         let d = p.directory(3, 4);
         assert_eq!(d.blocks.len(), 3, "a block per 4 GiB region touched");
-        assert_eq!(d.lookup(a), Entry { srv: 3, uav: 4, offset: 0x1_0000, reserved: 0 });
+        assert_eq!(d.lookup(a), Entry { srv: 3, uav: 4, offset: 0x1_0000, run: 0 });
         assert_eq!(d.lookup(a + 0x10).offset, 0x2_0000);
-        assert_eq!(d.lookup(0x1234), Entry { srv: 3, uav: 4, offset: 0, reserved: 0 });
+        assert_eq!(d.lookup(0x1234), Entry { srv: 3, uav: 4, offset: 0, run: 0 });
         assert_eq!(d.lookup(0x1_0000), Entry::UNMAPPED);
         assert!(Packed::new([(0x7fff_ffff_fff0, 0x10)]).is_ok());
         assert!(Packed::new([(0x7fff_ffff_fff0, 0x11)]).is_err());

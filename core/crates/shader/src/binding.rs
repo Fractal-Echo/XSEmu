@@ -14,24 +14,29 @@
 //!
 //! Descriptors come in two forms:
 //!
-//! - Heap-indexed, for a descriptor read from a table, a heap root parameter or a table address in root constants
-//!   ([`ConstantTable`]) the binder resolved, always through a remap with one entry per console slot, since a console
-//!   heap can be larger than the host's (or twice it, with the write views). Each CBV/SRV/UAV slot has a read view at `ResourceDescriptorHeap[r]`, where
-//!   `r = resource_remap[tables[k] + slot]` (a texture or typed `Buffer` SRV, or a `ByteAddressBuffer` SRV for a V#
-//!   without a format; constant buffers are read through it too), and a write view, the same view as a UAV or a null
-//!   UAV, at `r + uav_offset`. Stores and atomics use the write view, and so does every access to a descriptor source
-//!   the shader also writes through, loads included (sources the translation can't tell apart are compared by console slot as the shader runs), where `k` is the root
-//!   slot and `slot` is the descriptor's byte offset in the table or heap (the load's immediate plus its SGPR offset)
-//!   divided by [`RESOURCE_STRIDE`]. Samplers likewise: `SamplerDescriptorHeap[sampler_remap[tables[k] + slot]]` with
-//!   a [`SAMPLER_STRIDE`] slot. An S# the code builds from constants is a static sampler: the translation lists each
-//!   distinct one in `Translated::samplers` and reaches sampler `i` as `SamplerDescriptorHeap[i]` (and [`PLAIN_SAMPLERS`] above it). Every remap entry names a valid view (a slot that's null or not mirrored yet names a
-//!   shared null pair), so the shader never checks one. The shader reads an entry once per wave where
-//!   `tables[k] + slot` is the same in every lane (it comes from SGPRs), else once per lane. A table the binder
-//!   couldn't resolve holds [`UNRESOLVED`]. Images have no memory-addressed form: the binder fails a draw or dispatch
-//!   by name when a root slot the translation lists in `Translated::heap_slots` is [`UNRESOLVED`].
-//! - Memory-addressed, for everything else (root descriptors, descriptors the code builds, a table [`UNRESOLVED`] or an
-//!   offset that isn't a multiple of the stride): the shader reads the console descriptor's bytes from title memory and
-//!   reaches the memory it names through the [`directory`].
+//! - Heap-indexed, for an image or sampler descriptor (T# or S#) read from a table, a heap root parameter or a table
+//!   address in root constants ([`ConstantTable`]) the binder resolved, always through a remap with one entry per
+//!   console slot, since a console heap can be larger than the host's. The resource remap's entry for CBV/SRV/UAV slot
+//!   `slot` of root slot `k` is `e = resource_remap[tables[k] + slot]`, a `uint2`: `e.x` is the read view's
+//!   `ResourceDescriptorHeap` index (a texture SRV) and `e.y` the write view's (the same view as a UAV, or the null
+//!   write view [`Bindings::null_write_view`] where the slot has none). Stores and atomics use the write view, and so
+//!   does every access to a descriptor source the shader also writes through, loads included (sources the translation
+//!   can't tell apart are compared by console slot as the shader runs). `slot` is the descriptor's byte offset in the
+//!   table or heap (the load's immediate plus its SGPR offset) divided by [`RESOURCE_STRIDE`]. Samplers likewise:
+//!   `SamplerDescriptorHeap[sampler_remap[tables[k] + slot]]` with a [`SAMPLER_STRIDE`] slot. An S# the code builds from
+//!   constants is a static sampler: the translation lists each distinct one in `Translated::samplers` and reaches
+//!   sampler `i` as `SamplerDescriptorHeap[i]` (and [`PLAIN_SAMPLERS`] above it). Every remap entry names valid views (a
+//!   slot that's null or not mirrored yet names a shared null pair), so the shader never checks one. The shader reads
+//!   an entry once per wave where `tables[k] + slot` is the same in every lane (it comes from SGPRs), else once per lane.
+//!   A table the binder couldn't resolve holds [`UNRESOLVED`]. Images have no memory-addressed form: the binder fails a
+//!   draw or dispatch by name when a root slot the translation lists in `Translated::heap_slots` is [`UNRESOLVED`].
+//! - Memory-addressed, for every buffer descriptor (V#), wherever it comes from (a table, a heap, root descriptors, or
+//!   built by the code), and for an image or sampler descriptor a table [`UNRESOLVED`] or an offset that isn't a
+//!   multiple of the stride leaves no remap entry for: the shader reads the console descriptor's bytes from title memory
+//!   at the address the user data holds (a table's, a heap's or a constant table's, as the console's code would) and
+//!   reaches the memory it names through the [`directory`]. Every table and heap a draw or dispatch can reach is in the
+//!   directory while its lists can run: shader-visible heaps for their lifetime, other tables until their allocator's
+//!   reset.
 //!
 //! Typed UAV loads depend on the host: [`UavFormats`] says per device which formats load through a typed UAV.
 
@@ -139,11 +144,12 @@ pub struct Bindings {
     /// `ResourceDescriptorHeap` index of the sampler remap, a `StructuredBuffer<uint>` of `SamplerDescriptorHeap`
     /// indices.
     pub sampler_remap: u32,
-    /// What a slot's write view adds to its read view's index: one constant per device, half the host heap.
-    pub uav_offset: u32,
-    /// `ResourceDescriptorHeap` index of the resource remap, a `StructuredBuffer<uint>` with one entry per console
-    /// CBV/SRV/UAV slot of every registered shader-visible heap: the `ResourceDescriptorHeap` index of the slot's read
-    /// view.
+    /// `ResourceDescriptorHeap` index of the null raw write view: [`Bindings::null_view`]'s write view, and the write
+    /// view of every resource remap entry whose slot has none.
+    pub null_write_view: u32,
+    /// `ResourceDescriptorHeap` index of the resource remap, a `StructuredBuffer<uint2>` with one entry per console
+    /// CBV/SRV/UAV slot of every registered shader-visible heap and every other table a list bound: the
+    /// `ResourceDescriptorHeap` indices of the slot's read view and of its write view.
     pub resource_remap: u32,
     /// Per root slot `k` holding a descriptor table or a heap (SM 6.6's dynamic resources: a resource or sampler heap
     /// root parameter), then per constant a program reads a table's address from ([`ConstantTable::entry`]): the index of its first entry in its remap (`remap base of its heap + (address - heap start) /
@@ -157,7 +163,7 @@ pub struct Bindings {
     /// A draw's `StartVertexLocation` or `BaseVertexLocation`, which the console adds to the vertex index a vertex
     /// program gets and D3D leaves out of `SV_VertexID`; 0 for a dispatch.
     pub first_vertex: i32,
-    /// `ResourceDescriptorHeap` index of a null raw read view, its null write view at [`Bindings::uav_offset`] past it:
+    /// `ResourceDescriptorHeap` index of a null raw read view, its null write view at [`Bindings::null_write_view`]:
     /// what a memory access the directory doesn't map, or a lane that doesn't take part, reads 0 from and writes
     /// nothing through, so it needs no branch.
     pub null_view: u32,
@@ -183,7 +189,7 @@ impl Bindings {
 
     pub fn dwords(&self) -> [u32; Self::DWORDS as usize] {
         let mut out = [0; Self::DWORDS as usize];
-        let head = [self.directory_top, self.directory, self.sampler_remap, self.uav_offset, self.resource_remap];
+        let head = [self.directory_top, self.directory, self.sampler_remap, self.null_write_view, self.resource_remap];
         out[..Self::TABLES_DWORD as usize].copy_from_slice(&head);
         out[Self::TABLES_DWORD as usize..Self::START_INSTANCE_DWORD as usize].copy_from_slice(&self.tables);
         out[Self::START_INSTANCE_DWORD as usize] = self.start_instance;
@@ -280,11 +286,16 @@ pub mod directory {
         pub uav: u32,
         /// The byte offset in both views where the page starts.
         pub offset: u32,
-        pub reserved: u32,
+        /// How many pages after this one continue it: each with the same `srv` and `uav`, its `offset` a page past the
+        /// one before. 0 when the next page doesn't, and never past the end of the page's block, so an access that
+        /// stays within `run` pages of this one reads no other entry. The host keeps it exact as pages are mapped,
+        /// unmapped and mapped again, shortening the runs of the pages before them, and copies a page's entry to the GPU
+        /// only after the entries of the pages its run names.
+        pub run: u32,
     }
 
     impl Entry {
-        pub const UNMAPPED: Entry = Entry { srv: NONE, uav: NONE, offset: 0, reserved: 0 };
+        pub const UNMAPPED: Entry = Entry { srv: NONE, uav: NONE, offset: 0, run: 0 };
     }
 
     /// A title GPU address's top-level index and its page in that block, or `None` past the 47-bit address space.
@@ -331,7 +342,7 @@ mod tests {
             directory_top: 1,
             directory: 2,
             sampler_remap: 3,
-            uav_offset: 4,
+            null_write_view: 4,
             resource_remap: 5,
             tables,
             start_instance: 9,

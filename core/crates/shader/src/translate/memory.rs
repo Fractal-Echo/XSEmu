@@ -307,8 +307,7 @@ impl Ctx<'_, '_> {
             let row = self.op_call("dx.op.cbufferLoadLegacy.i32", 59, ret, &[self.t.handle, self.t.i32], RO, &[b1, row]);
             self.b.extract_value(row, dword % 4)
         };
-        let uav_offset = self.b.extract_value(row, 3);
-        let null_uav = self.b.bin(BinOp::Add, null_srv, uav_offset);
+        let null_uav = self.b.extract_value(row, 3);
         self.memory = Some(Memory { top, blocks, bindings: b1, remap, samplers, null_srv, null_uav });
     }
 
