@@ -502,6 +502,22 @@ impl Pages {
         self.publish();
     }
 
+    /// The memory `[memory, memory + len)` was just committed where it was only reserved
+    /// ([`crate::commit`]): the OS couldn't make it read-only before, so every watched address
+    /// holding it, and every shadow, is armed now.
+    pub fn backed(&mut self, os: &impl Os, memory: u64, len: u64) {
+        let _scope = owner_scope(Owner::CoreHeap);
+        for offset in (0..len).step_by(UNIT as usize) {
+            let Some(units) = self.units.get(&(memory + offset)).cloned() else { continue };
+            for at in units.into_iter().flat_map(|unit| (unit..unit + UNIT).step_by(PAGE)) {
+                if self.pages.get(&at).is_some_and(|p| p.state == State::Unarmed) {
+                    self.arm_page(os, at);
+                }
+            }
+        }
+        self.publish();
+    }
+
     /// `[address, address + len)` no longer holds what [`Pages::mapped`] said.
     pub fn unmapped(&mut self, os: &impl Os, address: u64, len: u64) {
         let _scope = owner_scope(Owner::CoreHeap);
@@ -627,6 +643,14 @@ pub fn replaced(address: u64, len: u64) {
 #[cfg(windows)]
 pub fn mapped(address: u64, len: u64, memory: u64) {
     with(|p| p.mapped(&windows_os::Host, address, len, memory));
+}
+
+/// xmem committed the memory `[memory, memory + len)` where it was only reserved ([`Pages::backed`]).
+#[cfg(windows)]
+pub fn backed(memory: u64, len: u64) {
+    if STATS.watched.load(Ordering::Relaxed) != 0 {
+        with(|p| p.backed(&windows_os::Host, memory, len));
+    }
 }
 
 /// xmem unmapped `[address, address + len)`.
@@ -1124,6 +1148,25 @@ mod tests {
         p.disarm(&fake, A, 0x1000);
         p.unmapped(&fake, A, UNIT);
         assert!(p.pages.is_empty() && p.units.is_empty() && p.memory.is_empty());
+    }
+
+    /// Memory committed on use can't be armed while it's only reserved: once it's committed, at
+    /// any address holding it, the watched address and its alias are armed, and a write through the
+    /// alias is seen where it is watched.
+    #[test]
+    fn memory_committed_after_it_was_watched_is_armed_then() {
+        let fake = os(&[]);
+        let mut p = Pages::default();
+        p.mapped(&fake, A, UNIT, 0x100_0000);
+        p.mapped(&fake, B, UNIT, 0x100_0000);
+        p.arm(&fake, A, 0x1000);
+        assert_eq!(p.pages[&A].state, State::Unarmed, "reserved, nothing to arm");
+        fake.0.borrow_mut().extend([(A, RW), (B, RW)]);
+        p.backed(&fake, 0x100_0000, UNIT);
+        assert_eq!((fake.protection(A), fake.protection(B)), (Some(RO), Some(RO)), "armed once committed");
+        assert!(p.fault(&fake, B));
+        assert_eq!(p.take_written(&fake, A, 0x1000), [A]);
+        p.disarm(&fake, A, 0x1000);
     }
 }
 

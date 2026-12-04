@@ -598,7 +598,7 @@ impl Physical {
         }
         let i = (va - at) / PAGE;
         let (first, n) = self.pool_of(view.page + i)?;
-        let protect = view.protect;
+        let (protect, page) = (view.protect, view.page + i);
         let pool = self.pools.get_mut(&first).expect("found");
         if pool.is_backed(n) {
             return Some(Ok(false));
@@ -611,6 +611,7 @@ impl Physical {
             return Some(Err(last_error()));
         }
         pool.back(n);
+        watch::backed(page * PAGE, PAGE);
         Some(Ok(true))
     }
 
@@ -628,7 +629,7 @@ impl Physical {
 
     /// Commits bytes `[offset, offset + len)` of the section `id`, mapped at `via`, that aren't yet.
     fn back_section(&mut self, id: u64, offset: u64, len: u64, via: u64) -> Result<(), u32> {
-        let Some(pool) = self.pools.values_mut().find(|p| p.id == id) else { return Ok(()) };
+        let Some((&base, pool)) = self.pools.iter_mut().find(|(_, p)| p.id == id) else { return Ok(()) };
         let first = offset / PAGE;
         for n in first..(offset + len).div_ceil(PAGE).min(pool.pages) {
             if pool.is_backed(n) {
@@ -641,6 +642,7 @@ impl Physical {
                 return Err(last_error());
             }
             pool.back(n);
+            watch::backed((base + n) * PAGE, PAGE);
         }
         Ok(())
     }
