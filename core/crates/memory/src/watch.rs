@@ -478,6 +478,9 @@ impl Pages {
         }
         kept.sort_unstable_by_key(|r| r.start);
         self.logged_runs = kept;
+        // A lost page left out of the runs that this take doesn't arm again (one the Core is
+        // writing) is asked about again once they are rebuilt.
+        self.runs_stale |= !lost.is_empty();
         let takes = |a: &u64| !self.held(*a) && self.pages[a].arms > 0;
         let logged: Vec<u64> = reported.into_iter().filter(|a| self.logged.contains(a) && takes(a)).collect();
         taken.extend(logged.iter().chain(&lost).copied().filter(|a| takes(a) && !self.written.contains(a)));
