@@ -1,5 +1,6 @@
 //! The cleanup a function body gets before it is written: phis whose incoming values are all one value (or the phi
-//! itself) are that value, an instruction that repeats one which dominates it is that one, and an instruction whose
+//! itself) are that value, an integer operation of constants is its constant (and the identities of 0, 1 and all ones
+//! are their operand), an instruction that repeats one which dominates it is that one, and an instruction whose
 //! value nothing uses and which has no effect is dropped. The translator writes each console instruction on its own,
 //! so a value it needs again is made again, a register it reads at a join is a phi whether the paths changed it or not,
 //! and a flag it sets is set whether anything reads it; the host compiler would remove all of these, but its time grows
@@ -205,7 +206,7 @@ fn trivial_phis(body: &Body, map: &mut FxMap<InstId, Value>) -> bool {
 }
 
 /// Repeats of a dominating instruction, added to `map`; whether any was found.
-fn repeats(m: &Module, body: &Body, idom: &[Option<usize>], rpo: &[usize], map: &mut FxMap<InstId, Value>) -> bool {
+fn repeats(m: &mut Module, body: &Body, idom: &[Option<usize>], rpo: &[usize], map: &mut FxMap<InstId, Value>) -> bool {
     let mut children = vec![Vec::new(); body.blocks.len()];
     for &b in rpo.iter().skip(1) {
         if let Some(d) = idom[b] {
@@ -239,6 +240,11 @@ fn repeats(m: &Module, body: &Body, idom: &[Option<usize>], rpo: &[usize], map: 
                 continue;
             }
             let inst = &body.insts[id.0 as usize];
+            if let Some(v) = fold(m, &inst.op, inst.ty, |v| resolve(map, v)) {
+                map.insert(id, v);
+                any = true;
+                continue;
+            }
             let r = |v: Value| resolve(map, v);
             let key = match &inst.op {
                 Op::Bin(op, a, b, flags) => Key::Bin(*op, r(*a), r(*b), *flags),
@@ -270,8 +276,226 @@ fn repeats(m: &Module, body: &Body, idom: &[Option<usize>], rpo: &[usize], map: 
     any
 }
 
+/// An integer constant's bits, and its width; none for anything else.
+fn int(m: &Module, v: Value) -> Option<(u64, u32)> {
+    let Value::Const(c) = v else { return None };
+    let Const::Int(ty, value) = &m.consts[c.0 as usize] else { return None };
+    let Type::Int(bits) = m.types[ty.0 as usize] else { return None };
+    Some((*value as u64 & mask(bits), bits))
+}
+
+/// A floating constant as a double (exactly, from a float), and its width; none for anything else, or for a
+/// subnormal one, which the shader's denormal mode may flush.
+fn float(m: &Module, v: Value) -> Option<(f64, u32)> {
+    let Value::Const(c) = v else { return None };
+    let Const::Float(ty, bits) = &m.consts[c.0 as usize] else { return None };
+    let x = match m.types[ty.0 as usize] {
+        Type::Float => f64::from(f32::from_bits(*bits as u32)),
+        Type::Double => f64::from_bits(*bits),
+        _ => return None,
+    };
+    let subnormal = match m.types[ty.0 as usize] {
+        Type::Float => (x as f32).is_subnormal(),
+        _ => x.is_subnormal(),
+    };
+    (!subnormal).then_some((x, if matches!(m.types[ty.0 as usize], Type::Float) { 32 } else { 64 }))
+}
+
+/// The constant of float type `ty` (a float or a double) for `x`, where `x` is one exactly and neither subnormal nor
+/// NaN.
+fn float_const(m: &mut Module, ty: TypeId, x: f64) -> Option<Value> {
+    let bits = match m.types[ty.0 as usize] {
+        Type::Float => {
+            let f = x as f32;
+            if f.is_subnormal() || f.is_nan() || f64::from(f) != x && !x.is_nan() {
+                return None;
+            }
+            u64::from(f.to_bits())
+        }
+        Type::Double if !x.is_subnormal() && !x.is_nan() => x.to_bits(),
+        _ => return None,
+    };
+    Some(Value::Const(m.constant(Const::Float(ty, bits))))
+}
+
+fn width(m: &Module, ty: TypeId) -> Option<u32> {
+    match m.types[ty.0 as usize] {
+        Type::Int(bits) => Some(bits),
+        Type::Half => Some(16),
+        Type::Float => Some(32),
+        Type::Double => Some(64),
+        _ => None,
+    }
+}
+
+fn mask(bits: u32) -> u64 {
+    if bits >= 64 { u64::MAX } else { (1 << bits) - 1 }
+}
+
+fn signed(v: u64, bits: u32) -> i64 {
+    let shift = 64 - bits.min(64);
+    ((v << shift) as i64) >> shift
+}
+
+/// What `op` (of type `ty`, its operands through `r`) is where that is known without running it: an integer
+/// operation, comparison or cast of constants, a select on a constant or between one value, and the identities of 0,
+/// 1 and all ones. Nothing that could be poison is folded: flagged arithmetic, divisions and shifts past the width.
+fn fold(m: &mut Module, op: &Op, ty: TypeId, r: impl Fn(Value) -> Value) -> Option<Value> {
+    let constant = |m: &mut Module, v: u64, bits: u32| m.int_const(bits, signed(v & mask(bits), bits));
+    match op {
+        Op::Select { cond, then, other } => {
+            let (then, other) = (r(*then), r(*other));
+            if then == other {
+                return Some(then);
+            }
+            let (c, _) = int(m, r(*cond))?;
+            Some(if c != 0 { then } else { other })
+        }
+        Op::Bin(op, a, b, flags) => {
+            let (a, b) = (r(*a), r(*b));
+            let (ka, kb) = (int(m, a), int(m, b));
+            if let (Some((x, bits)), Some((y, _))) = (ka, kb) {
+                let v = match op {
+                    _ if *flags != 0 => return None,
+                    BinOp::Add => x.wrapping_add(y),
+                    BinOp::Sub => x.wrapping_sub(y),
+                    BinOp::Mul => x.wrapping_mul(y),
+                    BinOp::And => x & y,
+                    BinOp::Or => x | y,
+                    BinOp::Xor => x ^ y,
+                    BinOp::Shl if y < u64::from(bits) => x << y,
+                    BinOp::LShr if y < u64::from(bits) => x >> y,
+                    BinOp::AShr if y < u64::from(bits) => (signed(x, bits) >> y) as u64,
+                    _ => return None,
+                };
+                return Some(constant(m, v, bits));
+            }
+            if let (Some((x, _)), Some((y, _)), 0) = (float(m, a), float(m, b), flags) {
+                let exact = match (op, m.types[ty.0 as usize].clone()) {
+                    (BinOp::Add, Type::Float) => f64::from(x as f32 + y as f32),
+                    (BinOp::Sub, Type::Float) => f64::from(x as f32 - y as f32),
+                    (BinOp::Mul, Type::Float) => f64::from(x as f32 * y as f32),
+                    (BinOp::Add, Type::Double) => x + y,
+                    (BinOp::Sub, Type::Double) => x - y,
+                    (BinOp::Mul, Type::Double) => x * y,
+                    _ => return None,
+                };
+                return float_const(m, ty, exact);
+            }
+            let all = |k: Option<(u64, u32)>| k.is_some_and(|(v, bits)| v == mask(bits));
+            let zero = |k: Option<(u64, u32)>| k.is_some_and(|(v, _)| v == 0);
+            let one = |k: Option<(u64, u32)>| k.is_some_and(|(v, _)| v == 1);
+            match op {
+                BinOp::Add | BinOp::Or | BinOp::Xor if zero(kb) => Some(a),
+                BinOp::Add | BinOp::Or | BinOp::Xor if zero(ka) => Some(b),
+                BinOp::Sub | BinOp::Shl | BinOp::LShr | BinOp::AShr if zero(kb) => Some(a),
+                BinOp::And if all(kb) => Some(a),
+                BinOp::And if all(ka) => Some(b),
+                BinOp::And if zero(ka) || zero(kb) => Some(if zero(ka) { a } else { b }),
+                BinOp::Or if all(ka) || all(kb) => Some(if all(ka) { a } else { b }),
+                BinOp::Mul if one(kb) => Some(a),
+                BinOp::Mul if one(ka) => Some(b),
+                BinOp::And | BinOp::Or if a == b => Some(a),
+                _ => None,
+            }
+        }
+        Op::Cmp(p, a, b) => {
+            let (a, b) = (r(*a), r(*b));
+            let truth = match (int(m, a), int(m, b)) {
+                (Some((x, bits)), Some((y, _))) => {
+                    let (sx, sy) = (signed(x, bits), signed(y, bits));
+                    match p {
+                        Pred::IEq => x == y,
+                        Pred::INe => x != y,
+                        Pred::IUgt => x > y,
+                        Pred::IUge => x >= y,
+                        Pred::IUlt => x < y,
+                        Pred::IUle => x <= y,
+                        Pred::ISgt => sx > sy,
+                        Pred::ISge => sx >= sy,
+                        Pred::ISlt => sx < sy,
+                        Pred::ISle => sx <= sy,
+                        _ => return None,
+                    }
+                }
+                _ if let (Some((x, _)), Some((y, _))) = (float(m, a), float(m, b)) => {
+                    let unordered = x.is_nan() || y.is_nan();
+                    let ordered = |t: bool| !unordered && t;
+                    let either = |t: bool| unordered || t;
+                    match p {
+                        Pred::FFalse => false,
+                        Pred::FOeq => ordered(x == y),
+                        Pred::FOgt => ordered(x > y),
+                        Pred::FOge => ordered(x >= y),
+                        Pred::FOlt => ordered(x < y),
+                        Pred::FOle => ordered(x <= y),
+                        Pred::FOne => ordered(x != y),
+                        Pred::FOrd => !unordered,
+                        Pred::FUno => unordered,
+                        Pred::FUeq => either(x == y),
+                        Pred::FUgt => either(x > y),
+                        Pred::FUge => either(x >= y),
+                        Pred::FUlt => either(x < y),
+                        Pred::FUle => either(x <= y),
+                        Pred::FUne => either(x != y),
+                        Pred::FTrue => true,
+                        _ => return None,
+                    }
+                }
+                _ if a == b && !matches!(a, Value::Const(_)) => match p {
+                    Pred::IEq | Pred::IUge | Pred::IUle | Pred::ISge | Pred::ISle => true,
+                    Pred::INe | Pred::IUgt | Pred::IUlt | Pred::ISgt | Pred::ISlt => false,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            Some(m.i1(truth))
+        }
+        Op::Cast(CastOp::BitCast, a) => {
+            let Value::Const(c) = r(*a) else { return None };
+            let bits = match &m.consts[c.0 as usize] {
+                Const::Int(_, v) => *v as u64,
+                Const::Float(_, bits) => *bits,
+                _ => return None,
+            };
+            let from = width(m, m.const_type(c))?;
+            let to = width(m, ty)?;
+            if from != to {
+                return None;
+            }
+            let bits = bits & mask(to);
+            Some(match m.types[ty.0 as usize] {
+                Type::Int(_) => constant(m, bits, to),
+                _ => Value::Const(m.constant(Const::Float(ty, bits))),
+            })
+        }
+        Op::Cast(op @ (CastOp::UIToFP | CastOp::SIToFP), a) => {
+            let (x, from) = int(m, r(*a))?;
+            let exact = match (op, m.types[ty.0 as usize].clone()) {
+                (CastOp::UIToFP, Type::Float) => f64::from(x as f32),
+                (CastOp::SIToFP, Type::Float) => f64::from(signed(x, from) as f32),
+                (CastOp::UIToFP, Type::Double) => x as f64,
+                (CastOp::SIToFP, Type::Double) => signed(x, from) as f64,
+                _ => return None,
+            };
+            float_const(m, ty, exact)
+        }
+        Op::Cast(op, a) => {
+            let (x, from) = int(m, r(*a))?;
+            let Type::Int(to) = m.types[ty.0 as usize] else { return None };
+            let v = match op {
+                CastOp::Trunc | CastOp::ZExt => x,
+                CastOp::SExt => signed(x, from) as u64,
+                _ => return None,
+            };
+            Some(constant(m, v, to))
+        }
+        _ => None,
+    }
+}
+
 /// Cleans up `body` (see the module's note).
-pub fn simplify(m: &Module, body: &mut Body) {
+pub fn simplify(m: &mut Module, body: &mut Body) {
     let (idom, rpo) = dominators(body);
     let mut map = FxMap::default();
     let mut rounds = 0;
@@ -496,7 +720,9 @@ mod tests {
         body.blocks.iter().flatten().map(|i| body.insts[i.0 as usize].op.clone()).collect()
     }
 
-    fn stored(ops: &[Op], store: FuncId) -> Vec<Value> {
+    /// The arguments of the store, found by name: dropping declarations numbers functions again.
+    fn stored(m: &Module, ops: &[Op]) -> Vec<Value> {
+        let store = m.function_ids["test.store"];
         ops.iter().find_map(|op| matches!(op, Op::Call(f, _) if *f == store).then(|| op.clone())).map_or_else(Vec::new, |op| match op {
             Op::Call(_, args) => args,
             _ => unreachable!(),
@@ -532,7 +758,7 @@ mod tests {
         let ops = ops(&m, main);
         assert_eq!(ops.iter().filter(|op| matches!(op, Op::Phi(_))).count(), 1, "the phi of two values stays");
         assert_eq!(ops.iter().filter(|op| matches!(op, Op::Bin(BinOp::Add, ..))).count(), 3, "sibling adds stay apart");
-        let args = stored(&ops, store);
+        let args = stored(&m, &ops);
         assert_eq!(args[0], x, "the phi of one value is that value");
         assert_eq!(args[3], args[2], "the add the join repeats is the join's first");
         assert_ne!(args[2], ya);
@@ -561,7 +787,7 @@ mod tests {
         let main = b.finish();
         let ops = ops(&m, main);
         assert!(!ops.iter().any(|op| matches!(op, Op::Phi(_))));
-        assert_eq!(stored(&ops, store)[0], x);
+        assert_eq!(stored(&m, &ops)[0], x);
     }
 
     #[test]
@@ -611,5 +837,59 @@ mod tests {
             b.finish();
             assert_eq!(m.uses_type(&Type::Int(64)), live);
         }
+    }
+
+    #[test]
+    fn integer_operations_of_constants_fold_and_poison_does_not() {
+        let Fixture { mut m, thread_id, store } = fixture();
+        let void = m.void();
+        let mut b = m.define("main", void, &[], &[]);
+        let x = opaque(&mut b, thread_id);
+        let (k12, k4, k40, k0, all) = (b.module.i32(12), b.module.i32(4), b.module.i32(40), b.module.i32(0), b.module.i32(-1));
+        let shifted = b.bin(BinOp::LShr, k12, k4);
+        let index = b.bin(BinOp::Add, shifted, k0);
+        let is = b.cmp(Pred::INe, index, k0);
+        let picked = b.select(is, k40, x);
+        let kept = b.bin(BinOp::And, picked, all);
+        let past = b.bin(BinOp::Shl, k4, k40);
+        let flagged = b.push(Op::Bin(BinOp::Add, k12, k4, 1), b.type_of(k12));
+        b.call(store, vec![kept, past, flagged, index]);
+        b.ret(None);
+        let main = b.finish();
+        let ops = ops(&m, main);
+        let args = stored(&m, &ops);
+        assert_eq!(args[0], x, "12 >> 4 is 0, so the select picks x, and x & -1 is x");
+        assert_eq!(args[3], m.i32(0));
+        assert!(matches!(args[1], Value::Inst(_)), "a shift past the width stays");
+        assert!(matches!(args[2], Value::Inst(_)), "flagged arithmetic stays");
+        assert!(!ops.iter().any(|op| matches!(op, Op::Cmp(..) | Op::Select { .. })));
+    }
+
+    #[test]
+    fn float_casts_and_arithmetic_of_constants_fold_where_exact_and_not_subnormal() {
+        use super::super::module::CastOp;
+        let Fixture { mut m, thread_id, store } = fixture();
+        let (void, f32_ty, i32_ty) = (m.void(), m.float(), m.int(32));
+        let mut b = m.define("main", void, &[], &[]);
+        let x = opaque(&mut b, thread_id);
+        let (k0, k3) = (b.module.i32(0), b.module.i32(3));
+        let zero = b.cast(CastOp::UIToFP, k0, f32_ty);
+        let scale = b.module.f32(1.0 / 16_777_216.0);
+        let scaled = b.bin(BinOp::Mul, zero, scale);
+        let bits = b.cast(CastOp::BitCast, scaled, i32_ty);
+        let three = b.cast(CastOp::SIToFP, k3, f32_ty);
+        let tiny = b.module.f32(f32::MIN_POSITIVE);
+        let half = b.module.f32(0.5);
+        let subnormal = b.bin(BinOp::Mul, tiny, half);
+        let sub_bits = b.cast(CastOp::BitCast, subnormal, i32_ty);
+        let three_bits = b.cast(CastOp::BitCast, three, i32_ty);
+        b.call(store, vec![bits, three_bits, sub_bits, x]);
+        b.ret(None);
+        let main = b.finish();
+        let ops = ops(&m, main);
+        let args = stored(&m, &ops);
+        assert_eq!(args[0], m.i32(0), "0 as a float, scaled, is 0");
+        assert_eq!(args[1], m.i32(3.0f32.to_bits().into()));
+        assert!(matches!(args[2], Value::Inst(_)), "a subnormal result stays, for the shader's denormal mode");
     }
 }
