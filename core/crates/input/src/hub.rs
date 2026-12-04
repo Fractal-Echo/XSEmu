@@ -8,23 +8,28 @@
 //!   thread for title code (its title TLS) before calling the title's function.
 //! - The guide-button and keyboard-layout callbacks: where the PC's GameInput doesn't have them
 //!   (`E_NOTIMPL`), the registration is the Core's, and it is never called.
+//! - The focus policy: the PC's gets the title's, with background input while the window the title is shown in is in
+//!   front (`input.focus`, a thread that looks ten times a second), since the PC's GameInput sees the title's process
+//!   in front only when the Core's own window is, never with the launcher's.
 //!
 //! Without the PC's GameInput, every method answers as GameInput does with no device connected.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow};
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
+use xsemu_telemetry::thread::{Role, spawn};
 
 use crate::abi::{
     CORE_TOKEN, DEVICE_NOT_FOUND, DISPATCHER, E_NOINTERFACE, E_NOTIMPL, E_POINTER, GAME_INPUT, Guid, IUNKNOWN, READING, READING_NOT_FOUND,
     S_OK,
 };
-use crate::{Mode, STATUS, describe, mode, scripted, trace};
+use crate::{Mode, STATUS, background, describe, host_policy, mode, scripted, trace, window};
 
 pub(crate) type Out = *mut *mut c_void;
 
@@ -66,7 +71,12 @@ fn the_hub() -> *const Hub {
         let status = if scripted::active() { format!("{status}, and the input script's devices") } else { status };
         eprintln!("xsemu-core: {status}");
         let _ = STATUS.set(status);
-        Hub::new(made.and_then(Result::ok).unwrap_or(0)) as usize
+        let hub = Hub::new(made.and_then(Result::ok).unwrap_or(0));
+        // SAFETY: just made; hubs are never freed.
+        if unsafe { (*hub).host } != 0 {
+            follow_focus(hub as usize);
+        }
+        hub as usize
     }) as *const Hub
 }
 
@@ -111,6 +121,53 @@ macro_rules! host {
         let f: $f = unsafe { std::mem::transmute::<usize, $f>(*(*(h as *const *const usize)).add(GAME_INPUT.slot($method))) };
         (h, f)
     }};
+}
+
+/// The focus policy the title last set.
+static TITLE_POLICY: AtomicU32 = AtomicU32::new(0);
+/// Whether the window the title is shown in was in front when last looked at.
+static IN_FRONT: AtomicBool = AtomicBool::new(false);
+
+/// Gives the PC's GameInput the title's focus policy, with background input while the title's window is in front.
+fn apply_policy(hub: &Hub) {
+    let policy = host_policy(TITLE_POLICY.load(Ordering::Relaxed), IN_FRONT.load(Ordering::Relaxed), background());
+    let (h, f) = host!(hub, "SetFocusPolicy", unsafe extern "system" fn(usize, u32));
+    // SAFETY: the PC's method on its own object.
+    unsafe { f(h, policy) }
+}
+
+/// Whether the top-level window holding the title's window is the one in front.
+fn in_front() -> bool {
+    let w = window();
+    if w == 0 {
+        return false;
+    }
+    // SAFETY: plain queries; a window gone meanwhile gives a null ancestor.
+    let (front, root) = unsafe { (GetForegroundWindow(), GetAncestor(HWND(w as *mut c_void), GA_ROOT)) };
+    !front.is_invalid() && front == root
+}
+
+/// Starts the thread that keeps the PC's focus policy following the title's window, on the hub at `hub`.
+fn follow_focus(hub: usize) {
+    // SAFETY: hubs are never freed.
+    let hub: &'static Hub = unsafe { &*(hub as *const Hub) };
+    apply_policy(hub);
+    let started = spawn("input.focus", Role::Other, move || {
+        loop {
+            let now = in_front();
+            if IN_FRONT.swap(now, Ordering::Relaxed) != now {
+                apply_policy(hub);
+                let (state, what) = if now { ("in front", "reach") } else { ("behind another", "don't reach") };
+                eprintln!("xsemu-core: GameInput: the title's window is {state}: the PC's controllers {what} it");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
+    if let Err(e) = started {
+        eprintln!(
+            "xsemu-core: GameInput: the focus thread: {e}; the PC's controllers reach the title only as GameInput's own focus allows"
+        );
+    }
 }
 
 static HUB_TABLE: Table<{ GAME_INPUT.slots() }> = Table([
@@ -240,7 +297,11 @@ unsafe extern "system" fn get_current_reading(this: *const Hub, kind: u32, devic
     }
     let (h, f) = host!(hub, "GetCurrentReading", unsafe extern "system" fn(usize, u32, usize, Out) -> i32);
     // SAFETY: the PC's method, with the caller's arguments.
-    unsafe { f(h, kind, device, out) }
+    let hr = unsafe { f(h, kind, device, out) };
+    if hr >= 0 {
+        trace::call(|| format!("the PC's current reading, kind {kind:#x}"));
+    }
+    hr
 }
 
 unsafe extern "system" fn get_next_reading(this: *const Hub, reference: usize, kind: u32, device: usize, out: Out) -> i32 {
@@ -404,6 +465,7 @@ unsafe extern "system" fn on_reading(token: u64, r: *const Registration, reading
     let r = unsafe { &*r };
     // SAFETY: the title's GameInputReadingCallback.
     let f: unsafe extern "system" fn(u64, usize, usize, bool) = unsafe { std::mem::transmute(r.callback) };
+    trace::call(|| "the PC's reading callback".into());
     // SAFETY: as above, one callback at a time.
     scripted::in_callback(|| unsafe { f(token, r.context, reading, overrun) })
 }
@@ -413,6 +475,7 @@ unsafe extern "system" fn on_device(token: u64, r: *const Registration, device: 
     let r = unsafe { &*r };
     // SAFETY: the title's GameInputDeviceCallback.
     let f: unsafe extern "system" fn(u64, usize, usize, u64, u32, u32) = unsafe { std::mem::transmute(r.callback) };
+    trace::call(|| format!("the PC's device callback, status {current:#x} from {previous:#x}"));
     // SAFETY: as above, one callback at a time.
     scripted::in_callback(|| unsafe { f(token, r.context, device, timestamp, current, previous) })
 }
@@ -765,12 +828,10 @@ unsafe extern "system" fn set_focus_policy(this: *const Hub, policy: u32) {
     trace::call(|| format!("SetFocusPolicy {policy:#x}"));
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
-    if hub.host == 0 {
-        return;
+    TITLE_POLICY.store(policy, Ordering::Relaxed);
+    if hub.host != 0 {
+        apply_policy(hub);
     }
-    let (h, f) = host!(hub, "SetFocusPolicy", unsafe extern "system" fn(usize, u32));
-    // SAFETY: the PC's method, with the caller's arguments.
-    unsafe { f(h, policy) }
 }
 
 /// The Core's `IGameInputDispatcher`, for the Core's GameInput: the callbacks owed for an input
