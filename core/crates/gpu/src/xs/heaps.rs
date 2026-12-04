@@ -157,9 +157,11 @@ pub struct Bindless {
     clear: Mutex<ID3D12DescriptorHeap>,
 }
 
-/// The host side of a UAV clear: the view in the list's shader-visible heap, the resource and its description.
+/// The host side of a UAV clear: the view in the list's shader-visible heap (by both its handles), the resource and
+/// its description.
 pub struct ClearViews {
     pub gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
+    twin: D3D12_CPU_DESCRIPTOR_HANDLE,
     pub resource: ID3D12Resource,
     desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
 }
@@ -664,17 +666,22 @@ impl Bindless {
                 *self.lock().pairs.get(&index)?
             }
         };
-        Some(ClearViews { gpu: self.gpu_handle(pair + self.uav_offset), resource, desc })
+        Some(ClearViews { gpu: self.gpu_handle(pair + self.uav_offset), twin: self.cpu_handle(pair + self.uav_offset), resource, desc })
     }
 
     /// Runs `clear` with the CPU view of `views`, made in the clear descriptor, which no other clear touches until
-    /// `clear` returns.
+    /// `clear` returns. The slot's write twin is copied from it first: the host requires the two descriptors of a
+    /// clear to be identical, which a copy makes them byte for byte; the twin's bytes are those the mirror made from
+    /// the same description, so work already reading it reads the same view.
     pub fn with_clear_view<R>(&self, views: &ClearViews, clear: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> R) -> R {
         let heap = self.clear.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain query.
         let cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
         // SAFETY: the slot's view, in our CPU-only descriptor, held under its lock.
-        unsafe { self.device.CreateUnorderedAccessView(&views.resource, None, Some(&views.desc), cpu) };
+        unsafe {
+            self.device.CreateUnorderedAccessView(&views.resource, None, Some(&views.desc), cpu);
+            self.device.CopyDescriptorsSimple(1, views.twin, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
         clear(cpu)
     }
 
