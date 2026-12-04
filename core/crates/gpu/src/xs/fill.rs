@@ -353,14 +353,7 @@ fn plan(
     };
     xsemu_memory::commit::range(r.address, surface.size());
     if !readable(r.address, surface.size()) {
-        failures::failed(E_INVALIDARG, SITE, || {
-            format!(
-                "texture at {:#x}: {:#x} bytes not all committed{}",
-                r.address,
-                surface.size(),
-                first_unreadable(r.address, surface.size())
-            )
-        });
+        failures::failed(E_INVALIDARG, SITE, || format!("texture at {:#x}: {:#x} bytes not all committed", r.address, surface.size()));
         return None;
     }
     // SAFETY: a valid resource.
@@ -431,31 +424,6 @@ fn transitions(
         b
     })
     .collect()
-}
-
-/// Where `[address, address + len)` stops being readable, and what the OS says is there.
-fn first_unreadable(address: u64, len: u64) -> String {
-    let bad = |protect: u32| protect & (PAGE_NOACCESS.0 | PAGE_GUARD.0) != 0;
-    let mut at = address & !(PAGE - 1);
-    while at < address + len {
-        let mut m = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: a query on an address of this process.
-        if unsafe { VirtualQuery(Some(at as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-            return format!(": page {at:#x} can't be queried");
-        }
-        if m.State != MEM_COMMIT || bad(m.Protect.0) {
-            return format!(
-                ": page {at:#x} (byte {:#x}) has state {:#x}, type {:#x}, protection {:#x}, for {:#x} bytes",
-                at.saturating_sub(address),
-                m.State.0,
-                m.Type.0,
-                m.Protect.0,
-                m.BaseAddress as u64 + m.RegionSize as u64 - at
-            );
-        }
-        at = (m.BaseAddress as u64 + m.RegionSize as u64).max(at + PAGE);
-    }
-    String::from(": every page is readable now")
 }
 
 /// Whether `[address, address + len)` is committed memory the Core can read. A resident page is answered from its
