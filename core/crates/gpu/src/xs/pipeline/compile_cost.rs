@@ -155,6 +155,15 @@ fn compile_cost() {
         "compiled {count}: {total:.0} ms; {again_count} of them built again from the kept forms: {total_again:.0} ms; {}",
         crate::xs::pipeline_cache::describe()
     );
+    if crate::debug_layer::wanted() {
+        let checked = std::panic::catch_unwind(crate::xs::entry::tests::assert_no_debug_errors);
+        if let Err(e) = checked {
+            let text = e.downcast_ref::<String>().cloned().unwrap_or_default();
+            for line in text.lines().take(40) {
+                println!("DEBUG {}", line.chars().take(400).collect::<String>());
+            }
+        }
+    }
     crate::xs::pipeline_cache::set_folder(None, &[]).expect("no folder");
     let _ = std::fs::remove_dir_all(kept);
     drop(one);
