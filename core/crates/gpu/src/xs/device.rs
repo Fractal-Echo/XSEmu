@@ -31,6 +31,7 @@ use super::pageables::{CommandSignature, CommandSignatureDesc, Heap, QueryHeap};
 use super::queue::{Queue, QueueDesc, QueueDescX};
 use super::resource::{Chunks, Resource, console_desc, host_desc, register};
 use super::signature::RootSignature;
+use super::small::SmallHeaps;
 use super::states;
 use super::views::{self, CbvDesc, SamplerDesc, SamplerDesc2, SamplerDescX, SrvDesc, UavDesc, Viewed};
 use crate::device::Gpu;
@@ -64,6 +65,8 @@ pub struct Device {
     pub edition: Edition,
     pub lists: Pools,
     pub chunks: Chunks,
+    /// The host heaps small placed textures share.
+    pub small: SmallHeaps,
     pub views: HostViews,
     /// The bindless heap and the address directory translated shaders reach title memory through.
     pub bindless: Arc<Bindless>,
@@ -159,6 +162,7 @@ impl Device {
     /// and with the resources its descriptors name.
     pub fn sync_descriptors(&self) {
         let _scope = owner_scope(Owner::GpuObjects);
+        self.small.sweep();
         let _one = self.syncing.lock().unwrap_or_else(|e| e.into_inner());
         let heaps: Vec<_> = {
             let mut list = self.mirrored_heaps.lock().unwrap_or_else(|e| e.into_inner());
@@ -199,6 +203,7 @@ impl Device {
             edition,
             lists: Pools::default(),
             chunks: Chunks::default(),
+            small: SmallHeaps::default(),
             views,
             bindless,
             frames,

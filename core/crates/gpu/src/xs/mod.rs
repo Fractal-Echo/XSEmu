@@ -63,6 +63,7 @@ pub mod rootsig;
 pub mod serialized;
 #[cfg(windows)]
 mod signature;
+pub mod small;
 pub mod states;
 #[cfg(all(test, windows))]
 mod testing;
