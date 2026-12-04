@@ -116,7 +116,10 @@ impl Mesh {
 /// meet theirs without it, and a wave may skip one another meets, as one that alone sets the counts does to meet a
 /// barrier before its exports when they are zero. On the host every wave meets the group barrier at the program's end
 /// before the counts are read, so each meets the barriers its path skips where it rejoins the others, and the ones a
-/// shorter path to an end skips before the end's: no wave meets the end's barrier at another's `s_barrier`.
+/// shorter path to an end skips before the end's: no wave meets the end's barrier at another's `s_barrier`. Waves then
+/// meet barriers at different places, as the console's own `s_barrier`s in a wave's branch already have them do: D3D
+/// leaves a group barrier outside group-uniform control flow undefined, and this counts on the host's GPUs pairing the
+/// barriers each wave meets in order, wherever it meets them, as the console's does.
 pub(super) fn pads(program: &Program) -> Option<Vec<[usize; 2]>> {
     let n = program.blocks.len();
     let barriers: Vec<usize> = program.blocks.iter().map(|b| b.insts.iter().filter(|i| i.op == Op::SBarrier).count()).collect();
