@@ -3354,6 +3354,29 @@ mod device_family {
         assert_eq!(unsafe { f(d.as_raw(), (&raw const desc).cast(), &IID_QUERY_HEAP, &mut out) }, E_NOTIMPL);
     }
 
+    /// Driver hints and performance counters record nothing, and the list's work around them runs.
+    #[test]
+    fn driver_hints_and_counters_record_nothing() {
+        let Some(d) = title_device() else { return };
+        let (src, dst) =
+            (committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xac3), committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400));
+        // SAFETY: a mapped upload buffer.
+        unsafe { std::ptr::write_bytes(map(&src), 0x5a, 256) };
+        run(&d, DIRECT, |l| {
+            let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) =
+                call(l.as_raw(), "CopyBufferRegion");
+            for name in ["DriverHintX", "StartCountersX", "SampleCountersX", "StopCountersX"] {
+                let f: unsafe extern "system" fn(*mut c_void, u64, u64, u64) -> u64 = call(l.as_raw(), name);
+                // SAFETY: the method ignores what follows the object.
+                assert_eq!(unsafe { f(l.as_raw(), 1, 0, 0) }, 0, "{name}");
+            }
+            // SAFETY: CopyBufferRegion's shape, on our buffers.
+            unsafe { copy(l.as_raw(), dst.as_raw(), 0, src.as_raw(), 0, 256) };
+        });
+        // SAFETY: a mapped readback buffer.
+        assert!(unsafe { std::slice::from_raw_parts(map(&dst), 256) }.iter().all(|&b| b == 0x5a));
+    }
+
     /// Predication on a zero value skips the copy after it; on a non-zero value the copy runs, and a
     /// null buffer turns it off.
     #[test]
