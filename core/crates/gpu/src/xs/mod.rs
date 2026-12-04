@@ -68,6 +68,7 @@ pub mod small;
 pub mod states;
 #[cfg(all(test, windows))]
 mod testing;
+pub mod tiles;
 #[cfg(windows)]
 mod timing;
 pub mod translate;

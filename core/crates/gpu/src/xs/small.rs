@@ -20,16 +20,22 @@ pub struct Units {
 
 impl Units {
     pub fn new() -> Units {
-        Units { taken: vec![false; UNITS], used: 0 }
+        Units::with(UNITS)
+    }
+
+    /// A heap of `len` units, none taken.
+    pub fn with(len: usize) -> Units {
+        Units { taken: vec![false; len], used: 0 }
     }
 
     /// The first unit of `count` free ones in a row, now taken.
     pub fn take(&mut self, count: usize) -> Option<usize> {
-        if count == 0 || count > UNITS - self.used {
+        let len = self.taken.len();
+        if count == 0 || count > len - self.used {
             return None;
         }
         let mut run = 0;
-        for i in 0..UNITS {
+        for i in 0..len {
             run = if self.taken[i] { 0 } else { run + 1 };
             if run == count {
                 let first = i + 1 - count;

@@ -612,6 +612,9 @@ enum Backing {
     /// The title's range, not all mapped when the buffer was placed: its host buffers are the ones the pages mapped
     /// there when a command or a view needs them call for ([`Unplaced`]).
     Unplaced(Unplaced),
+    /// The title's range, under a placed texture filled from it: a reserved host texture whose tiles each
+    /// subresource takes once its pages are mapped ([`tiles`](super::tiles)); the tile heaps' VRAM is charged to them.
+    Reserved(super::tiles::Reserved),
 }
 
 /// A buffer placed on title memory the title hadn't mapped all of: as on the console, it is an address range, and the
@@ -1151,6 +1154,11 @@ impl Resource {
                 let (host, block) = placed?;
                 Self::make(device, host, desc, address, false, heap, D3D12_HEAP_FLAG_NONE, Backing::Small { _block: block }, None, state)
             }
+            None if let Some((host, reserved)) =
+                fill::fillable(&desc).then(|| device.inner.fills.tiles.reserve(gpu, &host_desc, host_state)).flatten() =>
+            {
+                Self::make(device, host, desc, address, false, heap, D3D12_HEAP_FLAG_NONE, Backing::Reserved(reserved), None, state)
+            }
             None => {
                 let mut r: Option<ID3D12Resource> = None;
                 let clear = host_clear(clear, &desc, &host_desc);
@@ -1270,6 +1278,14 @@ impl Resource {
         let console = self.states.each().first().copied().unwrap_or(0);
         let host = if self.shader_writable() { states::host_buffer_state(console) } else { states::host_state(console) };
         D3D12_RESOURCE_STATES(host as i32)
+    }
+
+    /// The reserved host texture's tiles, for a placed texture made so.
+    pub fn reserved(&self) -> Option<&super::tiles::Reserved> {
+        match &self.backing {
+            Backing::Reserved(r) => Some(r),
+            _ => None,
+        }
     }
 
     /// Every host resource behind this one: for a buffer on title memory not all mapped when it was placed, the runs
