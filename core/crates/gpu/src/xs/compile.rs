@@ -173,6 +173,8 @@ struct Pool {
     ready: Condvar,
     /// Threads running a job.
     busy: AtomicUsize,
+    /// The threads it was last sized to.
+    target: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -195,7 +197,7 @@ impl Queue {
 
 impl Pool {
     fn new() -> Self {
-        Pool { queue: Mutex::new(Queue::default()), ready: Condvar::new(), busy: AtomicUsize::new(0) }
+        Pool { queue: Mutex::new(Queue::default()), ready: Condvar::new(), busy: AtomicUsize::new(0), target: AtomicUsize::new(0) }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
@@ -247,6 +249,7 @@ impl Pool {
     fn resize(&'static self, target: usize) -> usize {
         let mut q = self.lock();
         q.target = target;
+        self.target.store(target, Ordering::Relaxed);
         while q.threads < q.target {
             let k = q.started;
             q.started += 1;
@@ -285,10 +288,12 @@ pub fn threads() -> usize {
     }
 }
 
-/// Sets `gpu.compile_threads` (0 for the PC's hardware threads less [`RESERVE`]), resizing the pool if it runs.
+/// Sets `gpu.compile_threads` (0 for the PC's hardware threads less [`RESERVE`]), resizing the pool if it runs and
+/// was sized otherwise; called each frame, it also catches a pool that started as the setting changed.
 pub fn set_threads(n: usize) {
-    if CONFIGURED.swap(n, Ordering::Relaxed) != n
-        && let Some(Some(pool)) = POOL.get()
+    CONFIGURED.store(n, Ordering::Relaxed);
+    if let Some(Some(pool)) = POOL.get()
+        && pool.target.load(Ordering::Relaxed) != threads()
     {
         pool.resize(threads());
     }
@@ -429,6 +434,12 @@ mod tests {
         }
         assert_eq!(pool.resize(4), 4);
         assert_eq!(pool.lock().started, 6, "each thread started has a number of its own");
+    }
+
+    #[test]
+    fn the_setting_names_the_reserve() {
+        let def = crate::SETTINGS.iter().find(|d| d.id == "gpu.compile_threads").expect("the setting");
+        assert!(def.help.contains(&format!("less {RESERVE} ")), "{}", def.help);
     }
 
     #[test]

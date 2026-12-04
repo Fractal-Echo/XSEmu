@@ -337,7 +337,14 @@ impl Busy {
     }
 }
 
-/// The cores each kind of thread kept busy over the run, as the stop notes say it; `None` before any sample.
+static BUSY_CORES: AtomicBool = AtomicBool::new(false);
+
+/// Counts busy cores by kind at each sample from now on (`telemetry.busy_cores`), or stops.
+pub fn set_busy_cores(on: bool) {
+    BUSY_CORES.store(on, Ordering::Relaxed);
+}
+
+/// The cores each kind of thread kept busy over the run, as the stop notes say it; `None` before any sample counted.
 pub fn busy_cores() -> Option<String> {
     BUSY.lock().unwrap_or_else(|e| e.into_inner()).line()
 }
@@ -385,7 +392,9 @@ fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits, places: &mut Places)
         })
         .collect();
     threads.sort_by(|a, b| b.load.total_cmp(&a.load));
-    BUSY.lock().unwrap_or_else(|e| e.into_inner()).add(&threads, raw.cores.len());
+    if BUSY_CORES.load(Ordering::Relaxed) {
+        BUSY.lock().unwrap_or_else(|e| e.into_inner()).add(&threads, raw.cores.len());
+    }
 
     let gpu = crate::gpu::probe();
     let adapter = gpu.as_ref().map(|g| g.adapter());

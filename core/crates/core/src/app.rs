@@ -150,6 +150,7 @@ fn main_loop(
     };
     xsemu_gpu::xs::compile::set_threads(store.get(keys.compile_threads) as usize);
 
+    sampler::set_busy_cores(store.get(store.key::<bool>("telemetry.busy_cores").map_err(invalid)?));
     let sample_store = store.clone();
     let sample_hz = keys.sample_hz;
     let _sampler = Sampler::start(move || Duration::from_secs_f64(1.0 / sample_store.get(sample_hz).clamp(1, 20) as f64))

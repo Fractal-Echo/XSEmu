@@ -20,6 +20,7 @@ use crate::xs::device::Device;
 use crate::xs::entry::tests::title_device;
 use crate::xs::{graphics, serialized};
 use xsemu_shader::container::StageIo;
+use xsemu_telemetry::thread::Role;
 
 /// `container` with a `PRIV` part holding `nonce`, signed again.
 fn unseen(container: &[u8], nonce: u32) -> Vec<u8> {
@@ -136,22 +137,34 @@ fn compile_cost() {
     let threads = std::env::var("XSEMU_COMPILE_THREADS").unwrap_or_default();
     for (pass, threads) in threads.split(',').filter_map(|n| n.trim().parse::<usize>().ok()).enumerate() {
         xsemu_shader::cache::forget();
-        let (next, compiled) = (AtomicUsize::new(0), std::sync::Mutex::new(0.0));
+        let (next, compiled, failed) = (AtomicUsize::new(0), std::sync::Mutex::new(0.0), AtomicUsize::new(0));
         let nonce = nonce ^ (0x8000_0000 >> pass);
         let t = Instant::now();
         std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
+            for k in 0..threads {
+                let (next, compiled, failed, built) = (&next, &compiled, &failed, &built);
+                s.spawn(move || {
+                    let _named = xsemu_telemetry::thread::register_current(&format!("compile-cost-{k}"), Role::ShaderCompile);
                     loop {
                         let n = next.fetch_add(1, Ordering::Relaxed);
                         let Some(file) = built.get(n) else { break };
-                        let ms = cost(device, file, nonce ^ n as u32).map_or(0.0, |(ms, _)| ms);
-                        *compiled.lock().unwrap() += ms;
+                        match cost(device, file, nonce ^ n as u32) {
+                            Ok((ms, _)) => *compiled.lock().unwrap() += ms,
+                            Err(why) => {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                println!("#{n} on {threads} threads failed: {}", why.chars().take(160).collect::<String>());
+                            }
+                        }
                     }
                 });
             }
         });
         let wall = t.elapsed().as_secs_f64() * 1e3;
-        println!("on {threads} threads: {} built in {wall:.0} ms, {:.0} ms of compiles", built.len(), compiled.lock().unwrap());
+        let failed = failed.load(Ordering::Relaxed);
+        println!(
+            "on {threads} threads: {} built, {failed} failed, in {wall:.0} ms, {:.0} ms of compiles",
+            built.len() - failed,
+            compiled.lock().unwrap()
+        );
     }
 }
