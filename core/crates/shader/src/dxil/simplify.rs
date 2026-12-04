@@ -284,6 +284,50 @@ fn int(m: &Module, v: Value) -> Option<(u64, u32)> {
     Some((*value as u64 & mask(bits), bits))
 }
 
+/// A floating constant as a double (exactly, from a float), and its width; none for anything else, or for a
+/// subnormal one, which the shader's denormal mode may flush.
+fn float(m: &Module, v: Value) -> Option<(f64, u32)> {
+    let Value::Const(c) = v else { return None };
+    let Const::Float(ty, bits) = &m.consts[c.0 as usize] else { return None };
+    let x = match m.types[ty.0 as usize] {
+        Type::Float => f64::from(f32::from_bits(*bits as u32)),
+        Type::Double => f64::from_bits(*bits),
+        _ => return None,
+    };
+    let subnormal = match m.types[ty.0 as usize] {
+        Type::Float => (x as f32).is_subnormal(),
+        _ => x.is_subnormal(),
+    };
+    (!subnormal).then_some((x, if matches!(m.types[ty.0 as usize], Type::Float) { 32 } else { 64 }))
+}
+
+/// The constant of float type `ty` (a float or a double) for `x`, where `x` is one exactly and neither subnormal nor
+/// NaN.
+fn float_const(m: &mut Module, ty: TypeId, x: f64) -> Option<Value> {
+    let bits = match m.types[ty.0 as usize] {
+        Type::Float => {
+            let f = x as f32;
+            if f.is_subnormal() || f.is_nan() || f64::from(f) != x && !x.is_nan() {
+                return None;
+            }
+            u64::from(f.to_bits())
+        }
+        Type::Double if !x.is_subnormal() && !x.is_nan() => x.to_bits(),
+        _ => return None,
+    };
+    Some(Value::Const(m.constant(Const::Float(ty, bits))))
+}
+
+fn width(m: &Module, ty: TypeId) -> Option<u32> {
+    match m.types[ty.0 as usize] {
+        Type::Int(bits) => Some(bits),
+        Type::Half => Some(16),
+        Type::Float => Some(32),
+        Type::Double => Some(64),
+        _ => None,
+    }
+}
+
 fn mask(bits: u32) -> u64 {
     if bits >= 64 { u64::MAX } else { (1 << bits) - 1 }
 }
@@ -326,6 +370,18 @@ fn fold(m: &mut Module, op: &Op, ty: TypeId, r: impl Fn(Value) -> Value) -> Opti
                 };
                 return Some(constant(m, v, bits));
             }
+            if let (Some((x, _)), Some((y, _)), 0) = (float(m, a), float(m, b), flags) {
+                let exact = match (op, m.types[ty.0 as usize].clone()) {
+                    (BinOp::Add, Type::Float) => f64::from(x as f32 + y as f32),
+                    (BinOp::Sub, Type::Float) => f64::from(x as f32 - y as f32),
+                    (BinOp::Mul, Type::Float) => f64::from(x as f32 * y as f32),
+                    (BinOp::Add, Type::Double) => x + y,
+                    (BinOp::Sub, Type::Double) => x - y,
+                    (BinOp::Mul, Type::Double) => x * y,
+                    _ => return None,
+                };
+                return float_const(m, ty, exact);
+            }
             let all = |k: Option<(u64, u32)>| k.is_some_and(|(v, bits)| v == mask(bits));
             let zero = |k: Option<(u64, u32)>| k.is_some_and(|(v, _)| v == 0);
             let one = |k: Option<(u64, u32)>| k.is_some_and(|(v, _)| v == 1);
@@ -362,6 +418,30 @@ fn fold(m: &mut Module, op: &Op, ty: TypeId, r: impl Fn(Value) -> Value) -> Opti
                         _ => return None,
                     }
                 }
+                _ if let (Some((x, _)), Some((y, _))) = (float(m, a), float(m, b)) => {
+                    let unordered = x.is_nan() || y.is_nan();
+                    let ordered = |t: bool| !unordered && t;
+                    let either = |t: bool| unordered || t;
+                    match p {
+                        Pred::FFalse => false,
+                        Pred::FOeq => ordered(x == y),
+                        Pred::FOgt => ordered(x > y),
+                        Pred::FOge => ordered(x >= y),
+                        Pred::FOlt => ordered(x < y),
+                        Pred::FOle => ordered(x <= y),
+                        Pred::FOne => ordered(x != y),
+                        Pred::FOrd => !unordered,
+                        Pred::FUno => unordered,
+                        Pred::FUeq => either(x == y),
+                        Pred::FUgt => either(x > y),
+                        Pred::FUge => either(x >= y),
+                        Pred::FUlt => either(x < y),
+                        Pred::FUle => either(x <= y),
+                        Pred::FUne => either(x != y),
+                        Pred::FTrue => true,
+                        _ => return None,
+                    }
+                }
                 _ if a == b && !matches!(a, Value::Const(_)) => match p {
                     Pred::IEq | Pred::IUge | Pred::IUle | Pred::ISge | Pred::ISle => true,
                     Pred::INe | Pred::IUgt | Pred::IUlt | Pred::ISgt | Pred::ISlt => false,
@@ -371,13 +451,41 @@ fn fold(m: &mut Module, op: &Op, ty: TypeId, r: impl Fn(Value) -> Value) -> Opti
             };
             Some(m.i1(truth))
         }
+        Op::Cast(CastOp::BitCast, a) => {
+            let Value::Const(c) = r(*a) else { return None };
+            let bits = match &m.consts[c.0 as usize] {
+                Const::Int(_, v) => *v as u64,
+                Const::Float(_, bits) => *bits,
+                _ => return None,
+            };
+            let from = width(m, m.const_type(c))?;
+            let to = width(m, ty)?;
+            if from != to {
+                return None;
+            }
+            let bits = bits & mask(to);
+            Some(match m.types[ty.0 as usize] {
+                Type::Int(_) => constant(m, bits, to),
+                _ => Value::Const(m.constant(Const::Float(ty, bits))),
+            })
+        }
+        Op::Cast(op @ (CastOp::UIToFP | CastOp::SIToFP), a) => {
+            let (x, from) = int(m, r(*a))?;
+            let exact = match (op, m.types[ty.0 as usize].clone()) {
+                (CastOp::UIToFP, Type::Float) => f64::from(x as f32),
+                (CastOp::SIToFP, Type::Float) => f64::from(signed(x, from) as f32),
+                (CastOp::UIToFP, Type::Double) => x as f64,
+                (CastOp::SIToFP, Type::Double) => signed(x, from) as f64,
+                _ => return None,
+            };
+            float_const(m, ty, exact)
+        }
         Op::Cast(op, a) => {
             let (x, from) = int(m, r(*a))?;
             let Type::Int(to) = m.types[ty.0 as usize] else { return None };
             let v = match op {
                 CastOp::Trunc | CastOp::ZExt => x,
                 CastOp::SExt => signed(x, from) as u64,
-                CastOp::BitCast if from == to => x,
                 _ => return None,
             };
             Some(constant(m, v, to))
@@ -755,5 +863,33 @@ mod tests {
         assert!(matches!(args[1], Value::Inst(_)), "a shift past the width stays");
         assert!(matches!(args[2], Value::Inst(_)), "flagged arithmetic stays");
         assert!(!ops.iter().any(|op| matches!(op, Op::Cmp(..) | Op::Select { .. })));
+    }
+
+    #[test]
+    fn float_casts_and_arithmetic_of_constants_fold_where_exact_and_not_subnormal() {
+        use super::super::module::CastOp;
+        let Fixture { mut m, thread_id, store } = fixture();
+        let (void, f32_ty, i32_ty) = (m.void(), m.float(), m.int(32));
+        let mut b = m.define("main", void, &[], &[]);
+        let x = opaque(&mut b, thread_id);
+        let (k0, k3) = (b.module.i32(0), b.module.i32(3));
+        let zero = b.cast(CastOp::UIToFP, k0, f32_ty);
+        let scale = b.module.f32(1.0 / 16_777_216.0);
+        let scaled = b.bin(BinOp::Mul, zero, scale);
+        let bits = b.cast(CastOp::BitCast, scaled, i32_ty);
+        let three = b.cast(CastOp::SIToFP, k3, f32_ty);
+        let tiny = b.module.f32(f32::MIN_POSITIVE);
+        let half = b.module.f32(0.5);
+        let subnormal = b.bin(BinOp::Mul, tiny, half);
+        let sub_bits = b.cast(CastOp::BitCast, subnormal, i32_ty);
+        let three_bits = b.cast(CastOp::BitCast, three, i32_ty);
+        b.call(store, vec![bits, three_bits, sub_bits, x]);
+        b.ret(None);
+        let main = b.finish();
+        let ops = ops(&m, main);
+        let args = stored(&m, &ops);
+        assert_eq!(args[0], m.i32(0), "0 as a float, scaled, is 0");
+        assert_eq!(args[1], m.i32(3.0f32.to_bits().into()));
+        assert!(matches!(args[2], Value::Inst(_)), "a subnormal result stays, for the shader's denormal mode");
     }
 }
