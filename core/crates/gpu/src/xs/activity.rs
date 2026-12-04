@@ -108,10 +108,11 @@ pub fn start() {
     if ON.swap(true, Ordering::SeqCst) {
         return;
     }
+    xsemu_memory::watch::STATS.detail.store(true, Ordering::Relaxed);
     let started = Instant::now();
     let spawned = spawn("gpu.activity", Role::Telemetry, move || {
         let mut before = [0; COUNTS];
-        let (mut faults_before, mut fault_ns_before) = (0, 0);
+        let (mut faults_before, mut fault_ns_before, mut digests_before, mut take_ns_before) = (0, 0, 0, 0);
         loop {
             std::thread::sleep(PERIOD);
             let now = totals();
@@ -122,15 +123,21 @@ pub fn start() {
             let w = &xsemu_memory::watch::STATS;
             let faults = w.faults.load(Ordering::Relaxed);
             let fault_ns = w.fault_ns.load(Ordering::Relaxed);
+            let digests = w.digests.load(Ordering::Relaxed);
+            let take_ns = w.take_ns.load(Ordering::Relaxed);
             eprintln!(
-                "xsemu-core: gpu activity: write tracking: {} pages watched, {} armed, {} written; faults {} ({:.0} ms)",
+                "xsemu-core: gpu activity: write tracking: {} pages watched, {} armed, {} written, {} compared, {} logged; faults {} ({:.0} ms); taking {:.0} ms, {} pages read to compare",
                 w.watched.load(Ordering::Relaxed),
                 w.armed.load(Ordering::Relaxed),
                 w.written.load(Ordering::Relaxed),
+                w.compared.load(Ordering::Relaxed),
+                w.logged.load(Ordering::Relaxed),
                 faults - faults_before,
                 (fault_ns - fault_ns_before) as f64 / 1e6,
+                (take_ns - take_ns_before) as f64 / 1e6,
+                digests - digests_before,
             );
-            (faults_before, fault_ns_before) = (faults, fault_ns);
+            (faults_before, fault_ns_before, digests_before, take_ns_before) = (faults, fault_ns, digests, take_ns);
         }
     });
     if let Err(e) = spawned {

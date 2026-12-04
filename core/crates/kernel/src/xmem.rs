@@ -46,6 +46,7 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const MEM_FREE: u32 = 0x1_0000;
 const MEM_PRIVATE: u32 = 0x2_0000;
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
+const MEM_WRITE_WATCH: u32 = 0x20_0000;
 const MIB: u64 = 1 << 20;
 
 /// The console profile's title memory, and the part of it with GPU-optimal bandwidth.
@@ -350,8 +351,21 @@ fn virtual_alloc(base: u64, size: u64, allocation_type: u32, xmem_flags: u64, pr
         }
         start
     } else {
-        let (kind, host) = if remappable { (kind | MEM_RESERVE_PLACEHOLDER.0, PAGE_NOACCESS.0) } else { (kind, split.host) };
-        reserve(start, len, kind, host, align, highest)
+        if remappable {
+            reserve(start, len, kind | MEM_RESERVE_PLACEHOLDER.0, PAGE_NOACCESS.0, align, highest)
+        } else {
+            // Recording writes lets write tracking see the title's writes to pages a GPU heap
+            // opened in place pins, whose protection the host won't change any more. A title
+            // that asked for the record itself keeps it to itself.
+            let at = match reserve(start, len, kind | MEM_WRITE_WATCH, split.host, align, highest) {
+                0 => reserve(start, len, kind, split.host, align, highest),
+                at => at,
+            };
+            if at != 0 && kind & MEM_WRITE_WATCH != 0 {
+                watch::titles_own_log(at, len);
+            }
+            at
+        }
     };
     if at == 0 {
         return 0;
@@ -520,6 +534,7 @@ extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u3
             if let Some(len) = len {
                 title_sets(address as u64, address as u64 + len, None);
             }
+            watch::titles_own_log_released(address as u64);
             xsemu_memory::released();
         }
     }
@@ -1142,6 +1157,36 @@ mod tests {
         assert_eq!(was, 0x101);
         // SAFETY: still readable to the Core.
         assert_eq!(unsafe { std::ptr::read_volatile(at as *const u8) }, 0);
+        assert_eq!(virtual_free(at as *mut c_void, 0, MEM_RELEASE.0), 1);
+    }
+
+    /// The title's plain allocations record their writes, which write tracking reads where a GPU
+    /// heap opened in place pins the pages against being made read-only.
+    #[test]
+    fn the_titles_allocations_record_their_writes() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let at = title_virtual_alloc(std::ptr::null_mut(), 0x2_0000, MEM_RESERVE.0 | MEM_COMMIT.0, RW | GPU_RW) as u64;
+        assert_ne!(at, 0);
+        let written = || {
+            let mut pages = [std::ptr::null_mut::<c_void>(); 32];
+            let (mut count, mut granularity) = (pages.len(), 0);
+            // SAFETY: `pages` holds `count` entries; the range is the allocation.
+            let failed = unsafe {
+                windows::Win32::System::Memory::GetWriteWatch(
+                    1,
+                    at as *const c_void,
+                    0x2_0000,
+                    Some(pages.as_mut_ptr()),
+                    Some(&mut count),
+                    Some(&mut granularity),
+                )
+            };
+            (failed == 0).then(|| pages[..count].iter().map(|&p| p as u64).collect::<Vec<_>>())
+        };
+        assert_eq!(written(), Some(Vec::new()), "nothing written yet");
+        // SAFETY: a committed, writable page of the allocation.
+        unsafe { ((at + 0x1_3008) as *mut u8).write_volatile(1) };
+        assert_eq!(written(), Some(vec![at + 0x1_3000]));
         assert_eq!(virtual_free(at as *mut c_void, 0, MEM_RELEASE.0), 1);
     }
 

@@ -11,7 +11,6 @@ use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ops::Range;
 use std::sync::Mutex;
-use std::sync::atomic::Ordering;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -47,6 +46,9 @@ pub fn filled(desc: &D3D12_RESOURCE_DESC) -> bool {
 struct Pending {
     raw: u64,
     serial: u64,
+    /// Its watched bytes, `[address, address + bytes)`.
+    address: u64,
+    bytes: u64,
 }
 
 /// A filled texture's watched bytes, and each subresource's host state after the work submitted
@@ -146,7 +148,8 @@ impl Fills {
     /// Fills `r` at the next submit, and again after each write to its pages.
     pub fn add(&self, r: &ComPtr<Resource>) {
         let _scope = owner_scope(Owner::GpuObjects);
-        let p = Pending { raw: r.as_raw() as u64, serial: r.inner.serial };
+        let bytes = r.inner.fill.as_ref().map_or(0, |t| t.bytes);
+        let p = Pending { raw: r.as_raw() as u64, serial: r.inner.serial, address: r.inner.address, bytes };
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(p);
     }
 
@@ -165,32 +168,20 @@ impl Fills {
         let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
         let started = std::time::Instant::now();
         let fresh = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
-        // Every page written under any watched texture, taken once: textures can share pages.
-        let mut pages = BTreeSet::new();
-        let mut due: Vec<(ComPtr<Resource>, Option<Vec<u64>>)> = Vec::new();
-        for p in &fresh {
-            if let Some(r) = Resource::live(p.raw, p.serial) {
-                // The fill reads every page, so writes until now are in it.
-                pages.extend(take_written(&r));
-                due.push((r, None));
-            }
-        }
-        if xsemu_memory::watch::STATS.written.load(Ordering::Relaxed) != 0 {
+        // Every page written under any watched texture, taken once for all of them: textures can
+        // share pages. A fresh texture's fill reads every page, so writes until now are in it.
+        let pages: BTreeSet<u64> = xsemu_memory::watch::take_all_written().into_iter().collect();
+        let under = |p: &Pending| pages.range(p.address.saturating_sub(PAGE - 1)..p.address + p.bytes);
+        let mut due: Vec<(ComPtr<Resource>, Option<Vec<u64>>)> =
+            fresh.iter().filter_map(|p| Resource::live(p.raw, p.serial)).map(|r| (r, None)).collect();
+        if !pages.is_empty() {
             // Copied out: a texture the title releases meanwhile drops here, and its drop takes the lock.
             let watched = self.watched.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let watched: Vec<_> = watched
-                .iter()
-                .filter(|p| !due.iter().any(|(d, _)| d.inner.serial == p.serial))
-                .filter_map(|p| Resource::live(p.raw, p.serial))
-                .collect();
-            for r in &watched {
-                pages.extend(take_written(r));
-            }
-            for r in watched {
-                let bytes = r.inner.fill.as_ref().map_or(0, |t| t.bytes);
-                let under: Vec<u64> = pages.range(r.inner.address.saturating_sub(PAGE - 1)..r.inner.address + bytes).copied().collect();
-                if !under.is_empty() {
-                    due.push((r, Some(under)));
+            for p in watched.iter().filter(|p| under(p).next().is_some()) {
+                if !due.iter().any(|(d, _)| d.inner.serial == p.serial)
+                    && let Some(r) = Resource::live(p.raw, p.serial)
+                {
+                    due.push((r, Some(under(p).copied().collect())));
                 }
             }
         }
@@ -429,14 +420,6 @@ fn span(surface: &Surface, slice: u32, mip: u32) -> Option<Range<u64>> {
     }
     let ranges: Vec<_> = tail.filter_map(|m| plane.mip_range_in_slice(slice, m)).collect();
     Some(ranges.iter().map(|r| r.start).min()?..ranges.iter().map(|r| r.end).max()?)
-}
-
-/// The host pages of `r` written since the last time any texture asked; they are armed again.
-fn take_written(r: &ComPtr<Resource>) -> Vec<u64> {
-    match &r.inner.fill {
-        Some(t) if t.bytes != 0 => xsemu_memory::watch::take_written(r.inner.address, t.bytes),
-        _ => Vec::new(),
-    }
 }
 
 /// The barriers that take `subresources` of a texture whose subresources are in `states` to

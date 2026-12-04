@@ -1263,6 +1263,47 @@ mod resources {
         assert!(got.iter().all(|&b| b == 0x5a));
     }
 
+    /// Opening an allocation as a heap pins its pages: the host won't change their protection any
+    /// more, so write tracking can't arm them, but an allocation reserved with write watching
+    /// still records the CPU's writes to them. Pinning records every page as written once.
+    #[test]
+    fn title_memory_opened_as_a_heap_keeps_its_protection_and_records_writes() {
+        use windows::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READONLY, VirtualProtect};
+        let Some(d) = title_device() else { return };
+        let mut region = xsemu_memory::Region::reserve_watched(None, 0x10000, xsemu_telemetry::Owner::TitleGraphics).unwrap();
+        region.commit(0, 0x10000, xsemu_memory::Protect::ReadWrite).unwrap();
+        region.take_written(&mut Vec::new()).unwrap();
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreatePlacedResourceX's shape, on memory we own.
+        let hr = unsafe { f(d.as_raw(), region.base() + 0x1000, &buffer(0x1000), 0x400, std::ptr::null(), &IID_RESOURCE, &mut out) };
+        if hr == 0x8000_4001_u32 as i32 {
+            skip("this host's D3D12 cannot open title memory as a heap");
+            return;
+        }
+        let _placed = take(hr, out);
+        let mut written = Vec::new();
+        region.take_written(&mut written).unwrap();
+        assert_eq!(written.len(), 16, "pinning counts as writing every page");
+        let mut was = PAGE_PROTECTION_FLAGS::default();
+        // SAFETY: one committed page of the region.
+        let protected = unsafe { VirtualProtect((region.base() + 0x3000) as *const c_void, 0x1000, PAGE_READONLY, &mut was) };
+        assert!(protected.is_err(), "the host still changes a pinned page's protection");
+        // SAFETY: a committed, writable page of the region.
+        unsafe { ((region.base() + 0x5008) as *mut u8).write_volatile(1) };
+        written.clear();
+        region.take_written(&mut written).unwrap();
+        assert_eq!(written, [region.base() + 0x5000], "the write is recorded");
+    }
+
     /// A buffer placed on title memory the title hasn't mapped all of is made anyway, and its bytes are the pages mapped
     /// under it when a command reaches them: copies into the mapped part land, a copy over a page with nothing mapped
     /// is dropped, and once a page is mapped again elsewhere in the section, the copy lands in the section's new bytes.
