@@ -94,10 +94,12 @@ fn tail_offset_64k(index: u32, tile_width: u32, tile_height: u32) -> u32 {
 /// block-compressed element is one 4×4 block of eight or sixteen bytes.
 fn format_class(format: u32) -> Option<(u32, u32, u32, u32)> {
     Some(match format {
-        1..=4 => (1, 16, 16, 16),            // RGBA32.
-        9..=18 => (1, 8, 32, 16),            // RGBA16 and RG32.
-        48..=54 | 56..=59 => (1, 2, 64, 32), // RG8 and color R16.
-        60..=65 => (1, 1, 64, 64),           // R8 and A8.
+        1..=4 => (1, 16, 16, 16), // RGBA32.
+        9..=18 => (1, 8, 32, 16), // RGBA16 and RG32.
+        // RG8, color R16 and the packed 16-bit BGR formats (B5G6R5, B5G5R5A1, B4G4R4A4): the layout goes by
+        // element size alone.
+        48..=54 | 56..=59 | 85 | 86 | 115 => (1, 2, 64, 32),
+        60..=65 => (1, 1, 64, 64), // R8 and A8.
         // Packed RGB, RGBA8, RG16, R32 (color), and BGR(A/X)8.
         23..=39 | 41..=43 | 67 | 87 | 88 | 90..=93 => (1, 4, 32, 32),
         // BC1 and BC4 each store a 4x4 block in eight bytes.
@@ -123,7 +125,7 @@ pub fn mip_zero_bytes(desc: &Desc) -> Option<u64> {
 /// Formats the 64 KiB color profiles place for a render or metadata flag: the
 /// uncompressed color family the console accepts in those layouts.
 pub(crate) fn color_64k_format(format: u32) -> bool {
-    matches!(format, 1..=4 | 9..=18 | 23..=39 | 41..=43 | 48..=54 | 56..=65 | 87 | 88 | 90..=93)
+    matches!(format, 1..=4 | 9..=18 | 23..=39 | 41..=43 | 48..=54 | 56..=65 | 85..=88 | 90..=93 | 115)
 }
 
 /// Formats a UAV-only resource may place in the 64 KiB profiles once it

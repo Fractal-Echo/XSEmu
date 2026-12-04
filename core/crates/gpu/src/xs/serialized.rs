@@ -22,8 +22,9 @@
 //!                      DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK and its back face's, at 0xD0
 //!                      CB_BLEND0..7_CONTROL; then SPI_PS_INPUT_CNTL_0.. for each pixel input, padded to an even count,
 //!                      and three words more
-//! pipeline words       render targets at 0x0C, their DXGI formats (a byte each) at 0x10, the sample mask at 0x1C, the
-//!                      depth-stencil format (a byte) at 0x24, the primitive topology type (a byte) at 0x26, the sample
+//! pipeline words       the render targets' DXGI formats (a byte each, eight) at 0x10, the sample mask at 0x1C, the
+//!                      depth-stencil format (a byte) at 0x24, the render target count (a byte) at 0x25, the primitive
+//!                      topology type (a byte) at 0x26, the sample
 //!                      count and quality at 0x28, at 0x4C the input layout's element count, then each element unaligned:
 //!                      u32 name length, the name, semantic index, format, slot, offset, slot class and step rate; the
 //!                      block padded to 4 bytes
@@ -287,12 +288,15 @@ mod at {
     pub const BLEND: usize = 0xD0;
     /// SPI_PS_INPUT_CNTL_0, the first pixel input's.
     pub const PS_INPUT_CNTL: usize = 0x170;
-    /// The pipeline block: its render targets, the first one's format, the sample mask, the primitive topology type
-    /// (a byte), the sample count and quality, and the input layout's element count, its elements following.
-    pub const TARGETS: usize = 0x0C;
-    pub const TARGET_FORMAT: usize = 0x10;
+    /// The pipeline block: the render targets' formats, the sample mask, the depth-stencil format, the render target
+    /// count and the primitive topology type (a byte each), the sample count and quality, and the input layout's element
+    /// count, its elements following. The dword at 0x0C isn't the target count: in a title's 25,208 pipelines the byte
+    /// at 0x25 counts the formats up to the last one set in every one, and 0x0C is 0 exactly where the input layout is
+    /// empty.
+    pub const TARGET_FORMATS: usize = 0x10;
     pub const SAMPLE_MASK: usize = 0x1C;
     pub const DEPTH_FORMAT: usize = 0x24;
+    pub const TARGETS: usize = 0x25;
     pub const TOPOLOGY: usize = 0x26;
     pub const SAMPLES: usize = 0x28;
     pub const ELEMENTS: usize = 0x4C;
@@ -748,9 +752,9 @@ fn pipeline_state(block: &[u8]) -> Result<(Graphics, u32), String> {
     if end.next_multiple_of(4) != block.len() {
         return Err(format!("a pipeline block of {:#x} bytes whose input layout ends at {end:#x}", block.len()));
     }
-    let targets = w(at::TARGETS).ok_or_else(short)?;
-    if targets > 1 {
-        return Err(format!("{targets} render targets, whose formats the Core hasn't seen laid out"));
+    let targets = u32::from(block[at::TARGETS]);
+    if targets > 8 {
+        return Err(format!("{targets} render targets"));
     }
     let mut g = Graphics {
         sample_mask: w(at::SAMPLE_MASK).ok_or_else(short)?,
@@ -759,11 +763,8 @@ fn pipeline_state(block: &[u8]) -> Result<(Graphics, u32), String> {
         samples: [w(at::SAMPLES).ok_or_else(short)?, w(at::SAMPLES + 4).ok_or_else(short)?],
         ..Graphics::default()
     };
-    if targets == 1 {
-        g.target_formats[0] = u32::from(block[at::TARGET_FORMAT]);
-        if g.target_formats[0] == 0 {
-            g.targets = 0;
-        }
+    for (k, f) in g.target_formats.iter_mut().enumerate().take(targets as usize) {
+        *f = u32::from(block[at::TARGET_FORMATS + k]);
     }
     g.depth_format = u32::from(block[at::DEPTH_FORMAT]);
     Ok((g, elements))
@@ -953,8 +954,8 @@ pub(crate) mod tests {
     /// padded to 4 bytes.
     pub(crate) fn pipeline_words(topology: u8) -> Vec<u8> {
         let mut b = vec![0u8; at::ELEMENTS + 4];
-        put(&mut b, at::TARGETS, 1);
-        put(&mut b, at::TARGET_FORMAT, 0x1C);
+        b[at::TARGET_FORMATS] = 0x1C;
+        b[at::TARGETS] = 1;
         put(&mut b, at::SAMPLE_MASK, u32::MAX);
         b[at::TOPOLOGY] = topology;
         put(&mut b, at::SAMPLES, 1);
@@ -1091,8 +1092,8 @@ pub(crate) mod tests {
         assert!(refused(&two, &words).contains("registers of 0x184 bytes, not 0x18c for 3 pixel inputs"));
         assert!(refused(&graphics_registers(), &words[..words.len() - 1]).contains("input layout ends at"));
         let mut targets = words.clone();
-        put(&mut targets, at::TARGETS, 2);
-        assert!(refused(&graphics_registers(), &targets).contains("2 render targets"));
+        targets[at::TARGETS] = 9;
+        assert!(refused(&graphics_registers(), &targets).contains("9 render targets"));
         let mut format = graphics_registers();
         put(&mut format, at::COL_FORMAT, 0xA0);
         assert!(refused(&format, &words).contains("render target 1's export format 10"));
@@ -1144,7 +1145,7 @@ pub(crate) mod tests {
         put(&mut r, at::PS_IN_CONTROL, 0);
         put(&mut r, at::DEPTH_CONTROL, 0x0070_07F6);
         let mut words = pipeline_words(3);
-        words[at::TARGET_FORMAT] = 0;
+        (words[at::TARGET_FORMATS], words[at::TARGETS]) = (0, 0);
         words[at::DEPTH_FORMAT] = 55;
         let g = graphics(&r, &words, Primitive::Vertex(&vs, &meta), None).unwrap();
         assert!(g.pixel.is_none() && g.params.is_empty());
@@ -1213,10 +1214,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_pipeline_block_gives_byte_formats_and_a_padded_input_layout() {
+    fn the_pipeline_block_gives_its_target_count_byte_formats_and_a_padded_input_layout() {
         let mut words = pipeline_words(3);
         words.truncate(0x75);
-        put(&mut words, at::TARGET_FORMAT, 0x1C1C_1C1D);
+        words[at::TARGET_FORMATS..at::TARGET_FORMATS + 8].copy_from_slice(&[0x1D, 0x1C, 0x1C, 0x1C, 0x22, 0x1C, 0, 0]);
+        words[at::TARGETS] = 6;
+        put(&mut words, 0x0C, 1);
         words[at::DEPTH_FORMAT] = 20;
         put(&mut words, at::ELEMENTS, 2);
         words.extend_from_slice(&6u32.to_le_bytes());
@@ -1225,6 +1228,9 @@ pub(crate) mod tests {
         assert_eq!(pipeline_state(&words).unwrap_err(), "a pipeline block of 0x97 bytes whose input layout ends at 0x97");
         words.resize(0x98, 0);
         let (g, elements) = pipeline_state(&words).unwrap();
-        assert_eq!((g.targets, g.target_formats[0], g.depth_format, elements), (1, 0x1D, 20, 2));
+        assert_eq!((g.targets, g.target_formats, g.depth_format, elements), (6, [0x1D, 0x1C, 0x1C, 0x1C, 0x22, 0x1C, 0, 0], 20, 2));
+        words[at::TARGETS] = 2;
+        let (g, _) = pipeline_state(&words).unwrap();
+        assert_eq!((g.targets, g.target_formats), (2, [0x1D, 0x1C, 0, 0, 0, 0, 0, 0]), "formats past the count unread");
     }
 }
