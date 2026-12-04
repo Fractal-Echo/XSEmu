@@ -899,9 +899,11 @@ fn memory_cases() -> Vec<Case> {
         .chain(sub_dword_cases())
         .chain(float_atomic_cases())
         .chain(lds_cases())
+        .chain(counter_cases())
         .chain(lane_permute_cases())
         .chain(dot_cases())
         .chain(int16_cases())
+        .chain(pack16_cases())
         .chain(f16_cases())
         .chain(f16_transcendental_cases())
         .chain(packed_cases())
@@ -2094,6 +2096,57 @@ fn lds_cases() -> Vec<Case> {
         .collect()
 }
 
+/// `ds_append` and `ds_consume` on an LDS dword at M0 plus the offset, in groups of one wave: under an EXEC with gaps,
+/// under all of EXEC, a consume, at M0 past the allocation (which changes nothing and gives 0), then the dword read
+/// back. Lanes off in EXEC keep what their destination held.
+fn counter_cases() -> Vec<Case> {
+    use Operand::*;
+    let v = Vgpr;
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| {
+            let mut a = Asm::new();
+            let exec = |a: &mut Asm, lanes: u32| {
+                a.sop1("s_mov_b32", ExecLo, Literal(lanes));
+                if wave == Wave::W64 {
+                    a.sop1("s_mov_b32", ExecHi, Literal(lanes));
+                }
+            };
+            a.v("v_mov_b32", 1, &[Literal(256)]);
+            a.v("v_mov_b32", 2, &[Literal(1000)]);
+            for r in 20..24 {
+                a.v("v_mov_b32", r, &[Int(7)]);
+            }
+            a.ds("ds_write_b32", 0, 1, 2, 0, 4);
+            a.sop1("s_mov_b32", M0, Literal(256));
+            exec(&mut a, 0x0F0F_0F0F);
+            a.ds("ds_append", 20, 0, 0, 0, 4);
+            exec(&mut a, u32::MAX);
+            a.ds("ds_append", 21, 0, 0, 0, 4);
+            exec(&mut a, 0x0000_FFFF);
+            a.ds("ds_consume", 22, 0, 0, 0, 4);
+            exec(&mut a, u32::MAX);
+            a.sop1("s_mov_b32", M0, Literal(LDS_BYTES));
+            a.ds("ds_append", 23, 0, 0, 0, 4);
+            a.ds("ds_read_b32", 24, 1, 0, 0, 4);
+            let dump: Vec<Operand> = (20..25).map(v).collect();
+            Case {
+                pixel: None,
+                name: format!("counter-lds-{}", wave.lanes()),
+                code: a.finish(),
+                wave,
+                threads: wave.lanes(),
+                groups: 2,
+                user_data: Vec::new(),
+                floats: vec![false; dump.len()],
+                dump,
+                memory: Vec::new(),
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
 /// The f16 operations on hashed halves with every exponent but infinity's and NaN's, so denormals, zeros and results
 /// past the largest half come up and no NaN is made: `opsel` on sources and destination, `abs`/`neg`, `clamp`, inline
 /// float constants as halves, the `k` forms, conversions both ways (an fp32 spread across the half's whole range by
@@ -2456,6 +2509,56 @@ fn clear_of_midpoints(r: f64, away_from_0: bool) -> Option<bool> {
     let unit = if a >= 2f64.powi(-14) { 2f64.powi(binade - 10) } else { 2f64.powi(-24) };
     let frac = (a / unit).fract();
     Some((frac - 0.5).abs() >= 1.0 / 16.0)
+}
+
+/// The 32-bit operations that pack two 16-bit results, on hashed lanes: `v_cvt_pknorm_i16_f32` and
+/// `v_cvt_pknorm_u16_f32` of the hashes as floats (NaNs, infinities and values far outside [-1, 1] among them) and of
+/// floats in [-1.5, 1.5], and `v_cvt_pk_u16_u32` and `v_cvt_pk_i16_i32` of the hashes and of small signed values.
+fn pack16_cases() -> Vec<Case> {
+    use Operand::*;
+    let v = Vgpr;
+    let mut a = Asm::new();
+    a.v("v_mul_lo_u32", 1, &[v(0), Literal(0x9E37_79B9)]);
+    a.v("v_mul_lo_u32", 2, &[v(0), Literal(0x85EB_CA6B)]);
+    a.v("v_cvt_f32_i32", 3, &[v(0)]);
+    a.v("v_mul_f32", 3, &[Literal(0.05f32.to_bits()), v(3)]);
+    a.v("v_subrev_f32", 3, &[Literal(1.5f32.to_bits()), v(3)]);
+    a.v("v_sub_f32", 4, &[Literal(1.5f32.to_bits()), v(3)]);
+    a.v("v_lshlrev_b32", 5, &[Int(10), v(0)]);
+    a.v("v_subrev_nc_u32", 5, &[Literal(32000), v(5)]);
+    a.v("v_sub_nc_u32", 6, &[Literal(40000), v(5)]);
+    let (x, y) = (v(1), v(2));
+    let ops: [(&str, [Operand; 2]); 8] = [
+        ("v_cvt_pknorm_i16_f32", [x, y]),
+        ("v_cvt_pknorm_u16_f32", [x, y]),
+        ("v_cvt_pknorm_i16_f32", [v(3), v(4)]),
+        ("v_cvt_pknorm_u16_f32", [v(3), v(4)]),
+        ("v_cvt_pk_u16_u32", [x, y]),
+        ("v_cvt_pk_i16_i32", [x, y]),
+        ("v_cvt_pk_u16_u32", [v(5), v(6)]),
+        ("v_cvt_pk_i16_i32", [v(5), v(6)]),
+    ];
+    for (k, (name, src)) in ops.iter().enumerate() {
+        a.v3(name, 10 + k as u8, None, src, 0, 0);
+    }
+    let code = a.finish();
+    let dump: Vec<Operand> = (10..18).map(v).collect();
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| Case {
+            pixel: None,
+            name: format!("pack16-{}", wave.lanes()),
+            code: code.clone(),
+            wave,
+            threads: 64,
+            groups: 1,
+            user_data: Vec::new(),
+            floats: vec![false; dump.len()],
+            dump: dump.clone(),
+            memory: Vec::new(),
+            images: Vec::new(),
+        })
+        .collect()
 }
 
 /// The 16-bit integer operations on hashed lanes, with `opsel` picking each source's half and the destination's, which

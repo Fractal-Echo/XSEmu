@@ -823,6 +823,24 @@ impl State {
         if matches!(n, "swizzle_b32" | "permute_b32" | "bpermute_b32") {
             return self.lane_permute(n, d, offset);
         }
+        if matches!(n, "append" | "consume") {
+            let exec = self.exec();
+            let a = (self.sread(Operand::M0)?.wrapping_add(offset) & !3) as usize;
+            let old = match lds.get_mut(a..a + 4) {
+                Some(b) if exec != 0 => {
+                    let old = u32::from_le_bytes((&*b).try_into().unwrap());
+                    let count = exec.count_ones();
+                    let new = if n == "append" { old.wrapping_add(count) } else { old.wrapping_sub(count) };
+                    b.copy_from_slice(&new.to_le_bytes());
+                    old
+                }
+                _ => 0,
+            };
+            for l in (0..self.lanes).filter(|l| exec >> l & 1 != 0) {
+                self.v[l][usize::from(d.vdst)] = old;
+            }
+            return Ok(());
+        }
         let get = |lds: &[u8], a: u32| {
             let a = (a & !3) as usize;
             lds.get(a..a + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
@@ -2822,6 +2840,15 @@ impl State {
             "v_cvt_f32_u32" => (u(0)? as f32).to_bits(),
             "v_cvt_i32_f32" => f(0)? as i32 as u32,
             "v_cvt_u32_f32" => f(0)? as u32,
+            "v_cvt_pknorm_i16_f32" | "v_cvt_pknorm_u16_f32" => {
+                let signed = name == "v_cvt_pknorm_i16_f32";
+                (hf::norm(f(0)?, signed) as u32 & 0xFFFF) | (hf::norm(f(1)?, signed) as u32 & 0xFFFF) << 16
+            }
+            "v_cvt_pk_u16_u32" => u(0)?.min(0xFFFF) | u(1)?.min(0xFFFF) << 16,
+            "v_cvt_pk_i16_i32" => {
+                let s = |x: u32| (x as i32).clamp(-0x8000, 0x7FFF) as u32 & 0xFFFF;
+                s(u(0)?) | s(u(1)?) << 16
+            }
             "v_cvt_flr_i32_f32" => f(0)?.floor() as i32 as u32,
             "v_cvt_rpi_i32_f32" => (f(0)? + 0.5).floor() as i32 as u32,
             "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
