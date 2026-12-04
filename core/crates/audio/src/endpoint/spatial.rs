@@ -1,16 +1,16 @@
-//! The COM surface of spatial sound (\`crate::spatial\`): the \`ISpatialAudioClient\` (and
-//! \`ISpatialAudioClient2\`) the endpoint's device activates, its format enumerator, its render
-//! streams (plain and HRTF) with \`IAudioClock\`, \`IAudioClock2\` and \`IAudioStreamVolume\` as
+//! The COM surface of spatial sound (`crate::spatial`): the `ISpatialAudioClient` (and
+//! `ISpatialAudioClient2`) the endpoint's device activates, its format enumerator, its render
+//! streams (plain and HRTF) with `IAudioClock`, `IAudioClock2` and `IAudioStreamVolume` as
 //! services, and their objects. Each method's first call and every stream's activation are
-//! logged; a slot past the end of a table logs its interface and slot and fails with \`E_NOTIMPL\`.
+//! logged; a slot past the end of a table logs its interface and slot and fails with `E_NOTIMPL`.
 
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Threading::SetEvent;
+use windows::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+use windows::Win32::System::Threading::{GetCurrentProcess, SetEvent};
 use windows::core::GUID;
 
 use super::{
@@ -48,7 +48,7 @@ macro_rules! first {
     }};
 }
 
-/// \`$f\`'s result as an HRESULT, with \`$out\` written where it succeeded.
+/// `$f`'s result as an HRESULT, with `$out` written where it succeeded.
 macro_rules! answer {
     ($out:expr, $f:expr) => {{
         if $out.is_null() {
@@ -78,7 +78,7 @@ const INTERFACES: [&str; 6] = [
     "ISpatialAudioObjectForHrtf",
 ];
 
-/// A slot past the end of interface \`I\`'s table: logged once, and refused.
+/// A slot past the end of interface `I`'s table: logged once, and refused.
 unsafe extern "system" fn spare<const I: usize, const S: usize>(_: *mut c_void) -> i32 {
     static SEEN: Mutex<Option<HashSet<(usize, usize)>>> = Mutex::new(None);
     if SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert((I, S)) {
@@ -87,7 +87,7 @@ unsafe extern "system" fn spare<const I: usize, const S: usize>(_: *mut c_void) 
     E_NOTIMPL
 }
 
-/// The device was asked for \`ISpatialAudioClient\`, with these activation parameters.
+/// The device was asked for `ISpatialAudioClient`, with these activation parameters.
 pub(super) fn activated(params: *const PropVariant) {
     first!("IMMDevice::Activate(ISpatialAudioClient)");
     if !params.is_null() {
@@ -154,7 +154,7 @@ unsafe extern "system" fn supported_formats(_: *mut c_void, out: Out) -> i32 {
 /// An object format the title gave: one the objects can be in, or why not.
 ///
 /// # Safety
-/// \`format\` is null or a readable \`WAVEFORMATEX\`.
+/// `format` is null or a readable `WAVEFORMATEX`.
 unsafe fn object_format(format: *const u8) -> Result<crate::output::mix::Format, i32> {
     if format.is_null() {
         return Err(E_POINTER);
@@ -204,8 +204,8 @@ unsafe extern "system" fn max_frame_count_for_category(
     answer!(out, unsafe { object_format(format) }.map(|f| model::frames_per_pass(f.rate)))
 }
 
-/// \`SpatialAudioObjectRenderStreamActivationParams\` (packed: 40 bytes, 44 for its second
-/// version with options) or \`SpatialAudioHrtfActivationParams\` (72, and 76), as far as the
+/// `SpatialAudioObjectRenderStreamActivationParams` (packed: 40 bytes, 44 for its second
+/// version with options) or `SpatialAudioHrtfActivationParams` (72, and 76), as far as the
 /// Core reads them.
 struct Activation {
     format: *const u8,
@@ -291,12 +291,15 @@ unsafe extern "system" fn activate_stream(_: *mut c_void, params: *const PropVar
             }
         };
     if a.event != 0 {
-        let event = a.event as isize;
+        let event = match Event::duplicate(a.event) {
+            Ok(e) => e,
+            Err(hr) => {
+                eprintln!("xsemu-core: audio spatial: the stream's event couldn't be duplicated ({hr:#010x})");
+                return hr;
+            }
+        };
         let _scope = owner_scope(Owner::Audio);
-        stream.set_event(Some(Box::new(move || {
-            // SAFETY: the title's event, which it keeps while the stream is open.
-            let _ = unsafe { SetEvent(HANDLE(event as *mut c_void)) };
-        })));
+        stream.set_event(Some(Box::new(move || event.set())));
     }
     let (table, iids): (*const (), &'static [GUID]) = if hrtf {
         ((&raw const STREAM_HRTF.0).cast(), &[IID_STREAM_BASE, IID_STREAM_HRTF])
@@ -308,6 +311,34 @@ unsafe extern "system" fn activate_stream(_: *mut c_void, params: *const PropVar
     // SAFETY: the caller's out pointer.
     unsafe { *out = object.cast() };
     S_OK
+}
+
+/// The stream's own handle to the title's event, so the title may close the one it gave.
+struct Event(isize);
+
+impl Event {
+    fn duplicate(handle: u64) -> Result<Event, i32> {
+        let mut own = HANDLE::default();
+        // SAFETY: duplicates a handle of this process into this process.
+        unsafe {
+            let process = GetCurrentProcess();
+            DuplicateHandle(process, HANDLE(handle as usize as *mut c_void), process, &mut own, 0, false, DUPLICATE_SAME_ACCESS)
+        }
+        .map_err(|e| e.code().0)?;
+        Ok(Event(own.0 as isize))
+    }
+
+    fn set(&self) {
+        // SAFETY: the stream's own handle, open until this is dropped.
+        let _ = unsafe { SetEvent(HANDLE(self.0 as *mut c_void)) };
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: the stream's own handle, closed once.
+        let _ = unsafe { CloseHandle(HANDLE(self.0 as *mut c_void)) };
+    }
 }
 
 static FORMATS: Table<{ 5 + SPARE }> = Table([
@@ -351,7 +382,7 @@ impl Drop for StreamCom {
 /// The stream an interface pointer of a spatial stream belongs to.
 ///
 /// # Safety
-/// \`this\` is a spatial stream holding a reference.
+/// `this` is a spatial stream holding a reference.
 unsafe fn stream<'a>(this: *mut c_void) -> &'a SpatialStream {
     // SAFETY: as the caller promises.
     unsafe { &super::this::<StreamCom>(this).stream }
@@ -454,7 +485,7 @@ unsafe extern "system" fn end(this: *mut c_void) -> i32 {
     hresult(unsafe { stream(this) }.end())
 }
 
-/// \`ActivateSpatialAudioObject\`, or \`ActivateSpatialAudioObjectForHrtf\` on an HRTF stream.
+/// `ActivateSpatialAudioObject`, or `ActivateSpatialAudioObjectForHrtf` on an HRTF stream.
 unsafe extern "system" fn activate_object(this: *mut c_void, kind: u32, out: Out) -> i32 {
     first!("ISpatialAudioObjectRenderStream::ActivateSpatialAudioObject");
     if out.is_null() {
@@ -495,7 +526,7 @@ impl Drop for ObjectCom {
 /// The object an interface pointer of an object belongs to.
 ///
 /// # Safety
-/// \`this\` is an object holding a reference.
+/// `this` is an object holding a reference.
 unsafe fn object<'a>(this: *mut c_void) -> &'a ObjectCom {
     // SAFETY: as the caller promises.
     unsafe { super::this::<ObjectCom>(this) }
@@ -583,7 +614,7 @@ unsafe extern "system" fn set_position(this: *mut c_void, x: f32, y: f32, z: f32
     hresult(o.stream.set_position(&o.object, [x, y, z]))
 }
 
-/// \`SetVolume\`, or an HRTF object's \`SetGain\`.
+/// `SetVolume`, or an HRTF object's `SetGain`.
 unsafe extern "system" fn set_volume(this: *mut c_void, volume: f32) -> i32 {
     first!("ISpatialAudioObject::SetVolume");
     // SAFETY: an object.
@@ -626,10 +657,10 @@ mod tests {
     use super::*;
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-    /// Method \`slot\` of the interface \`obj\`, typed as \`F\`.
+    /// Method `slot` of the interface `obj`, typed as `F`.
     ///
     /// # Safety
-    /// \`obj\` is one of the endpoint's objects, whose table has the slot, and \`F\` is its type.
+    /// `obj` is one of the endpoint's objects, whose table has the slot, and `F` is its type.
     unsafe fn method<F>(obj: *mut c_void, slot: usize) -> F {
         // SAFETY: as the caller promises.
         unsafe { std::mem::transmute_copy(&*(*(obj as *const *const *const ())).add(slot)) }
@@ -734,6 +765,9 @@ mod tests {
             let short = PropVariant { vt: VT_BLOB, reserved: [0; 3], data: [32, params.as_ptr() as u64] };
             assert_eq!(method::<Activate>(client, 10)(client, &short, &IID_STREAM, &mut stream), E_INVALIDARG);
             assert_eq!(method::<Activate>(client, 10)(client, &blob, &IID_STREAM, &mut stream), S_OK);
+            let kept = Event::duplicate(event.0 as u64).unwrap();
+            CloseHandle(event).unwrap();
+            let event = HANDLE(kept.0 as *mut c_void);
             assert_eq!(method::<Object>(stream, 10)(stream, model::FRONT_LEFT, &mut left), S_OK);
             assert_eq!(method::<Object>(stream, 10)(stream, model::DYNAMIC, &mut dynamic), S_OK);
             let mut available = 0;

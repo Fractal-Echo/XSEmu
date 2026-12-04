@@ -1,4 +1,4 @@
-//! Spatial sound, the console's \`ISpatialAudioClient\`, in the Core: a stream of sound objects,
+//! Spatial sound, the console's `ISpatialAudioClient`, in the Core: a stream of sound objects,
 //! each a mono buffer the title fills once per processing pass. Static objects are the channels
 //! of a bed (7.1.4 natively, and the bottom and back-centre channels besides); dynamic objects
 //! carry a position the title moves, up to the console's 220. At the end of each pass every live
@@ -6,7 +6,7 @@
 //! objects' rate; the title's event is set whenever that stream has room for another pass. An
 //! object's life starts at its first buffer and ends with the pass that gives it no buffer, or the
 //! one it ends itself in; a dynamic object or static channel is free again once released. The COM
-//! surface is \`endpoint::spatial\` (Windows); this is the model.
+//! surface is `endpoint::spatial` (Windows); this is the model.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -15,7 +15,7 @@ use crate::output::mix::{Format, Mixer, Sample, Stream};
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
-/// \`AudioObjectType\`: one bit per kind of object.
+/// `AudioObjectType`: one bit per kind of object.
 pub const NONE: u32 = 0;
 pub const DYNAMIC: u32 = 0x1;
 pub const FRONT_LEFT: u32 = 0x2;
@@ -56,7 +56,7 @@ pub const SPTLAUDCLNT_E_OBJECT_ALREADY_ACTIVE: i32 = 0x8889_010c_u32 as i32;
 /// The object format the console offers: mono 32-bit float at 48 kHz.
 pub const OBJECT_FORMAT: Format = Format { rate: 48_000, channels: 1, mask: 0, sample: Sample::F32 };
 
-/// [\`OBJECT_FORMAT\`] as a plain \`WAVEFORMATEX\`'s 18 bytes.
+/// [`OBJECT_FORMAT`] as a plain `WAVEFORMATEX`'s 18 bytes.
 pub fn object_format_wave() -> [u8; 18] {
     let f = OBJECT_FORMAT;
     let align = f.frame_bytes() as u16;
@@ -70,19 +70,19 @@ pub fn object_format_wave() -> [u8; 18] {
     w
 }
 
-/// Whether objects can be in \`format\`: one channel, at any rate and in any sample type the mixer
-/// reads (the console's own is [\`OBJECT_FORMAT\`]).
+/// Whether objects can be in `format`: one channel, at any rate and in any sample type the mixer
+/// reads (the console's own is [`OBJECT_FORMAT`]).
 pub fn object_format_supported(format: &Format) -> bool {
     format.channels == 1
 }
 
-/// Frames in one pass's buffers at \`rate\`: 10 ms.
+/// Frames in one pass's buffers at `rate`: 10 ms.
 pub fn frames_per_pass(rate: u32) -> u32 {
     (rate / 100).max(1)
 }
 
 /// Where a static channel's speaker is, as a unit vector from the listener (x right, y up, z
-/// behind); \`None\` for anything but one static channel. The low-frequency channel has no place
+/// behind); `None` for anything but one static channel. The low-frequency channel has no place
 /// of its own and is given the front.
 pub fn static_position(kind: u32) -> Option<[f32; 3]> {
     let (azimuth, elevation): (f32, f32) = match kind {
@@ -125,7 +125,7 @@ fn static_gains(kind: u32) -> [f32; 2] {
     }
 }
 
-/// The left and right gains of a sound at \`position\` (metres from the listener, x right, y up, z
+/// The left and right gains of a sound at `position` (metres from the listener, x right, y up, z
 /// behind): constant power by how far to the right it is; one at the listener is in the centre.
 pub fn pan([x, y, z]: [f32; 3]) -> [f32; 2] {
     let distance = (x * x + y * y + z * z).sqrt();
@@ -163,7 +163,7 @@ pub static STATS: Stats = Stats {
     lapsed: AtomicU64::new(0),
 };
 
-/// Spatial sound's line for the overlay and the log; \`None\` until a stream opened.
+/// Spatial sound's line for the overlay and the log; `None` until a stream opened.
 pub fn status() -> Option<String> {
     let s = &STATS;
     let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
@@ -202,6 +202,8 @@ struct Pass {
     statics: u32,
     dynamic: u32,
     objects: Vec<Arc<Object>>,
+    /// Objects released during this pass after they were given their buffer: mixed at its end.
+    leaving: Vec<Arc<Object>>,
     /// The pass's stereo frames, kept between passes.
     mix: Vec<[f32; 2]>,
 }
@@ -260,7 +262,7 @@ impl Object {
 }
 
 impl SpatialStream {
-    /// A stream for \`params\`, playing through a stream of \`mixer\`.
+    /// A stream for `params`, playing through a stream of `mixer`.
     pub fn open(mixer: &Mixer, params: Params) -> Result<Arc<SpatialStream>, i32> {
         if !object_format_supported(&params.format) {
             return Err(AUDCLNT_E_UNSUPPORTED_FORMAT);
@@ -329,8 +331,8 @@ impl SpatialStream {
         }
     }
 
-    /// A new object of \`kind\`: dynamic, one of the stream's static channels not taken, or
-    /// \`NONE\` (not spatialized: played in the centre).
+    /// A new object of `kind`: dynamic, one of the stream's static channels not taken, or
+    /// `NONE` (not spatialized: played in the centre).
     pub fn activate(&self, kind: u32) -> Result<Arc<Object>, i32> {
         let mut pass = self.pass();
         match kind {
@@ -366,11 +368,20 @@ impl SpatialStream {
         Ok(object)
     }
 
-    /// The title let go of \`object\`: its dynamic place or static channel is free again.
+    /// The title let go of `object`: its dynamic place or static channel is free again. A buffer
+    /// it was given in the pass under way still plays, as its last.
     pub fn release(&self, object: &Arc<Object>) {
         let mut pass = self.pass();
         let Some(at) = pass.objects.iter().position(|o| Arc::ptr_eq(o, object)) else { return };
-        pass.objects.swap_remove(at);
+        let object = pass.objects.swap_remove(at);
+        if pass.updating {
+            let mut o = object.state();
+            if o.life == Life::Live && o.filled {
+                o.end.get_or_insert(self.frames);
+                drop(o);
+                pass.leaving.push(object.clone());
+            }
+        }
         match object.kind {
             DYNAMIC => {
                 pass.dynamic -= 1;
@@ -433,8 +444,8 @@ impl SpatialStream {
         Ok((self.max_dynamic - pass.dynamic, self.frames))
     }
 
-    /// \`object\`'s buffer for this pass, cleared, and its length in bytes. The title writes it
-    /// until [\`end\`](Self::end).
+    /// `object`'s buffer for this pass, cleared, and its length in bytes. The title writes it
+    /// until [`end`](Self::end).
     pub fn buffer(&self, object: &Object) -> Result<(*mut u8, u32), i32> {
         let _pass = self.in_pass(object)?;
         let mut o = object.state();
@@ -444,7 +455,7 @@ impl SpatialStream {
         Ok((o.buffer.as_mut_ptr(), o.buffer.len() as u32))
     }
 
-    /// Ends \`object\`'s life with this pass, after its first \`frames\` frames.
+    /// Ends `object`'s life with this pass, after its first `frames` frames.
     pub fn end_of_stream(&self, object: &Object, frames: u32) -> Result<(), i32> {
         let _pass = self.in_pass(object)?;
         if frames > self.frames {
@@ -477,7 +488,7 @@ impl SpatialStream {
         Ok(())
     }
 
-    /// Checks that \`object\` can be changed now: in a pass, with its life not over.
+    /// Checks that `object` can be changed now: in a pass, with its life not over.
     pub fn touch(&self, object: &Object) -> Result<(), i32> {
         self.in_pass(object).map(drop)
     }
@@ -510,7 +521,8 @@ impl SpatialStream {
             let _scope = owner_scope(Owner::Audio);
             pass.mix.clear();
             pass.mix.resize(frames, [0.0; 2]);
-            for object in &pass.objects {
+            let leaving = std::mem::take(&mut pass.leaving);
+            for object in pass.objects.iter().chain(&leaving) {
                 let mut o = object.state();
                 match (o.life, o.filled) {
                     (Life::Ended, _) => continue,
@@ -571,10 +583,10 @@ mod tests {
         Params { format: OBJECT_FORMAT, statics, min_dynamic: 0, max_dynamic }
     }
 
-    /// Fills \`object\`'s buffer for this pass with \`value\`.
+    /// Fills `object`'s buffer for this pass with `value`.
     fn fill(stream: &SpatialStream, object: &Object, value: f32) {
         let (p, len) = stream.buffer(object).unwrap();
-        // SAFETY: the buffer the stream just gave, \`len\` bytes, written during the pass.
+        // SAFETY: the buffer the stream just gave, `len` bytes, written during the pass.
         let samples = unsafe { std::slice::from_raw_parts_mut(p.cast::<f32>(), len as usize / 4) };
         samples.fill(value);
     }
@@ -758,6 +770,33 @@ mod tests {
         assert!(close(out[480], [centre[0] * 1.5, centre[1] * 1.5]));
         assert!(close(out[580], [centre[0] * 0.5, centre[1] * 0.5]), "the ended one's last frame was its 100th");
         assert!(out[960..].iter().all(|f| *f == [0.0; 2]));
+    }
+
+    #[test]
+    fn an_object_released_in_a_pass_plays_its_last_buffer() {
+        let mixer = Mixer::default();
+        let s = SpatialStream::open(&mixer, params(FRONT_LEFT, 1)).unwrap();
+        let left = s.activate(FRONT_LEFT).unwrap();
+        let short = s.activate(DYNAMIC).unwrap();
+        s.begin().unwrap();
+        fill(&s, &left, 0.5);
+        fill(&s, &short, 1.0);
+        s.end_of_stream(&short, 10).unwrap();
+        s.release(&left);
+        s.release(&short);
+        assert_eq!(s.available_dynamic(), 1, "the place is free at once");
+        assert!(s.activate(FRONT_LEFT).is_ok(), "and so is the channel");
+        s.end().unwrap();
+        assert!(!left.is_active() && !short.is_active());
+        s.start().unwrap();
+        let out = render(&mixer, 480);
+        let centre = pan([0.0; 3]);
+        assert!(close(out[9], [0.5 + centre[0], centre[1]]), "{:?}", out[9]);
+        assert!(close(out[479], [0.5, 0.0]), "the whole buffer of the one released without an end");
+        s.begin().unwrap();
+        s.end().unwrap();
+        assert_eq!(s.out().queued(), 480, "and nothing of them in the next pass");
+        assert!(render(&mixer, 480).iter().all(|f| *f == [0.0; 2]));
     }
 
     #[test]
