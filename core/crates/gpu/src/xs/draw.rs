@@ -318,6 +318,9 @@ pub(super) fn draw_with(
             }
         }
         Err((super::compile::COMPILING, _)) => {}
+        Err((super::compile::RAYS_OFF, _)) => {
+            super::pipeline_stats::STATS.rays_skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         Err((hr, why)) => {
             super::activity::add(super::activity::Count::DrawDropped, 1);
             failed(hr, site, || format!("p = {p:?}: {why}; the draw is dropped"));
@@ -728,6 +731,9 @@ unsafe extern "system" fn execute_indirect(
         Indirect::Dispatch => match rec.dispatch(|l, _| issue(l)) {
             Ok(()) => super::activity::add(super::activity::Count::Dispatch, 1),
             Err((super::compile::COMPILING, _)) => {}
+            Err((super::compile::RAYS_OFF, _)) => {
+                super::pipeline_stats::STATS.rays_skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             Err((hr, why)) => {
                 super::activity::add(super::activity::Count::DispatchDropped, 1);
                 failed(hr, SITE, || format!("p = {p:?}: {why}; the dispatch is dropped"));

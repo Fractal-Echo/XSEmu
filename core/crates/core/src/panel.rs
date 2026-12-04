@@ -116,6 +116,7 @@ fn pipelines() -> Section {
         translation_cache(),
         background_compiles(),
         skipped_compiling(),
+        rays_off(),
         flagged("refused", count(refused, "pipeline"), refused > 0),
     ];
     section("Pipelines", summary, rows)
@@ -139,6 +140,13 @@ fn background_compiles() -> Row {
     let late = get(&s.late_refused);
     let text = format!("{}; waited for {}; {late} refused after creation or at their first bind", compile::describe(), s.waits.describe());
     flagged("background compiles", text, late > 0)
+}
+
+/// Pipelines that trace rays, skipped with their draws and dispatches while `gpu.raytracing` is off.
+fn rays_off() -> Row {
+    let s = &xsemu_gpu::xs::pipeline_stats::STATS;
+    let (pipelines, skipped) = (get(&s.rays_off), get(&s.rays_skipped));
+    Row::new("tracing rays", format!("{}, {skipped} draws and dispatches skipped (gpu.raytracing off)", count(pipelines, "pipeline")))
 }
 
 /// Draws and dispatches skipped while their pipeline compiles: in all, and per second over the last second or more.
