@@ -40,6 +40,7 @@ use super::descriptors::HostView;
 use super::device::Device;
 use super::fill;
 use super::heaps::{Bindless, Bound, Views};
+use super::small::Block;
 use super::states;
 use super::translate::Target;
 use super::views::Viewed;
@@ -555,6 +556,9 @@ enum Backing {
     Block { _block: title_alloc::Block },
     /// The title's range, under a placed GPU-only resource.
     TitleRange,
+    /// The title's range, under a placed GPU-only texture small enough to share a host heap with
+    /// others ([`small`](super::small)); the heap's VRAM is charged once, to the heap.
+    Small { _block: Block },
     /// The title's own memory, mapped out of order, under one placed buffer per run
     /// ([`Resource::runs`], which hold their chunks).
     Runs,
@@ -1079,17 +1083,32 @@ impl Resource {
             r.offset = run.offset;
             return Ok(r);
         }
-        let mut r: Option<ID3D12Resource> = None;
-        let clear = host_clear(clear, &desc, &host_desc);
-        // SAFETY: valid descriptions and out pointer.
-        unsafe {
-            gpu.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &host_desc, host_state, clear.as_ref().map(|c| c as *const _), &mut r)?
+        let mut r = match device.inner.small.place(gpu, &host_desc, host_state) {
+            Some(placed) => {
+                let (host, block) = placed?;
+                Self::make(device, host, desc, address, false, heap, D3D12_HEAP_FLAG_NONE, Backing::Small { _block: block }, None, state)
+            }
+            None => {
+                let mut r: Option<ID3D12Resource> = None;
+                let clear = host_clear(clear, &desc, &host_desc);
+                // SAFETY: valid descriptions and out pointer.
+                unsafe {
+                    gpu.CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &host_desc,
+                        host_state,
+                        clear.as_ref().map(|c| c as *const _),
+                        &mut r,
+                    )?
+                };
+                let host = r.ok_or_else(|| invalid("no resource"))?;
+                // SAFETY: a valid device and description.
+                let size = unsafe { gpu.GetResourceAllocationInfo(0, &[host_desc]) }.SizeInBytes;
+                let vram = charge(vram_owner(&desc), Domain::Vram, size);
+                Self::make(device, host, desc, address, false, heap, D3D12_HEAP_FLAG_NONE, Backing::TitleRange, Some(vram), state)
+            }
         };
-        let host = r.ok_or_else(|| invalid("no resource"))?;
-        // SAFETY: a valid device and description.
-        let size = unsafe { gpu.GetResourceAllocationInfo(0, &[host_desc]) }.SizeInBytes;
-        let vram = charge(vram_owner(&desc), Domain::Vram, size);
-        let mut r = Self::make(device, host, desc, address, false, heap, D3D12_HEAP_FLAG_NONE, Backing::TitleRange, Some(vram), state);
         // SAFETY: a valid resource.
         let subresources = u32::from(unsafe { r.host.GetDesc() }.MipLevels) * u32::from(desc.DepthOrArraySize);
         r.fill = fill::Tracked::new(&desc, address, subresources, host_state);
