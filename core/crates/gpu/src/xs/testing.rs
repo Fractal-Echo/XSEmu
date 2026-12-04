@@ -1854,6 +1854,42 @@ mod resources {
             assert!(bytes(edge - 0x800, 0x800 - 0x104).iter().all(|&b| b == 1 ^ 0x5a), "the copy before the fill");
             assert!(bytes(edge + 0x10c, 0x800 - 0x10c).iter().all(|&b| b == 1 ^ 0x5a), "the copy after it");
 
+            // Indirect arguments across the runs' boundary are copied into one buffer first, in order, from the state
+            // the list's own transition left them in while another list records a different one, and an argument range
+            // inside one run is read where it lies.
+            let indirect = (PIECE as u64 + PIECE as u64 / 2) - 12;
+            let readback = resources::committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400);
+            let readback_host = super::host_resource(&readback);
+            let other_allocator = super::allocator(&d, DIRECT);
+            let other = super::list(&d, DIRECT, &other_allocator);
+            run(&d, DIRECT, |l| {
+                transition(l, &placed, 0x400, 0x200);
+                transition(&other, &placed, 0x200, 0x8);
+                // SAFETY: a live list of ours.
+                let rec = unsafe { crate::xs::list::recorder(l.as_raw()) }.unwrap();
+                let across = crate::xs::draw::Source::of(rec, placed.as_raw(), indirect, 24).unwrap();
+                assert!(matches!(across, crate::xs::draw::Source::Gathered { .. }), "two runs' bytes are gathered");
+                let inside = crate::xs::draw::Source::of(rec, placed.as_raw(), indirect - 0x100, 24).unwrap();
+                assert!(matches!(inside, crate::xs::draw::Source::Direct(..)), "one run's bytes are read in place");
+                rec.record_holding([], |hl| {
+                    let (b, b_at) = across.record(hl);
+                    // SAFETY: a recording host list and live buffers.
+                    unsafe {
+                        hl.ResourceBarrier(&[crate::d3d::transition(
+                            &b,
+                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
+                        hl.CopyBufferRegion(&readback_host, 0, &b, b_at, 24);
+                    }
+                });
+                transition(l, &placed, 0x200, 0x400);
+            });
+            assert_eq!(super::close(&other), S_OK);
+            // SAFETY: a mapped readback buffer the GPU is done with.
+            let gathered = unsafe { std::slice::from_raw_parts(map(&readback), 24) };
+            assert_eq!(gathered, bytes(edge - 12, 24), "the gathered arguments are the title's bytes");
+
             // A view, a texture copy's footprint or a query resolve that crosses from the first run
             // into the second fails by name and is counted.
             use crate::xs::com::E_NOTIMPL;
@@ -4484,6 +4520,40 @@ mod compute {
         // SAFETY: a mapped readback buffer of 256 bytes the GPU is done with.
         let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 64) };
         assert_eq!(got, &(300..364).collect::<Vec<u32>>()[..]);
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
+    /// An indirect mesh dispatch's group counts are copied into a gather buffer and flattened there into the one row of
+    /// groups `DispatchMesh` issues, and into nothing past the row the host takes; the bytes between commands stay.
+    #[test]
+    fn an_indirect_mesh_dispatchs_group_counts_become_one_row() {
+        let Some(d) = title_device() else { return };
+        let arguments = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xAC3);
+        let counts: [[u32; 4]; 5] = [[3, 4, 5, 9], [65535, 1, 1, 9], [65536, 1, 1, 9], [300, 300, 1, 9], [0, 7, 7, 9]];
+        // SAFETY: a mapped upload buffer of 256 bytes: five commands 16 bytes apart at offset 32.
+        unsafe { std::ptr::copy_nonoverlapping(counts.as_ptr().cast::<u32>(), map(&arguments).add(32).cast(), 20) };
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400);
+        let back_host = host_resource(&back);
+        run(&d, DIRECT, |l| {
+            // SAFETY: a live list of ours.
+            let rec = unsafe { crate::xs::list::recorder(l.as_raw()) }.unwrap();
+            let source = crate::xs::draw::Source::mesh(rec, arguments.as_raw(), 32, 5, 16).unwrap();
+            rec.record_holding([], |hl| {
+                let (b, at) = source.record(hl);
+                // SAFETY: a recording host list and live buffers.
+                unsafe {
+                    hl.ResourceBarrier(&[crate::d3d::transition(
+                        &b,
+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    hl.CopyBufferRegion(&back_host, 0, &b, at, 76);
+                }
+            });
+        });
+        // SAFETY: a mapped readback buffer of 256 bytes the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 19) };
+        assert_eq!(got, [60, 1, 1, 9, 65535, 1, 1, 9, 0, 1, 1, 9, 0, 1, 1, 9, 0, 1, 1]);
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 

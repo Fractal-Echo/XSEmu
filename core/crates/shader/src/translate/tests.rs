@@ -1542,6 +1542,22 @@ fn lds_up_to_the_hosts_32_kib_translates_and_past_it_is_refused() {
     );
 }
 
+#[test]
+fn an_lds_counter_translates_and_one_on_gds_is_refused_by_name() {
+    let counter = |gds: bool| {
+        let ds = crate::isa::Ds { offset0: 4, offset1: 0, gds, addr: 0, data0: 0, data1: 0, vdst: 1 };
+        let code = assemble(vec![
+            Item::I(inst(Op::DsAppend, Fields::Ds(ds))),
+            Item::I(inst(Op::DsConsume, Fields::Ds(ds))),
+            Item::I(sopp(Op::SEndpgm, 0)),
+        ]);
+        NativeProgram { lds_bytes: 64, ..cs(code, 0) }
+    };
+    let t = translate(&counter(false)).unwrap_or_else(|e| panic!("{e}"));
+    check("lds-counter", &t);
+    assert_eq!(translate(&counter(true)).unwrap_err().to_string(), "ds_append with GDS; ds_consume with GDS");
+}
+
 /// A 64-lane or 32-lane vertex program with the stage data's `outputs` (param, row) and `inputs` vertex inputs.
 pub(super) fn vs(code: Vec<u32>, wave: Wave, outputs: &[(u8, u8)], inputs: usize) -> NativeProgram {
     use crate::container::native::{RootParam, RootType, Usage, VsInput, VsOutput};

@@ -88,6 +88,9 @@ pub struct Device {
     pub compute_root: OnceLock<Result<ID3D12RootSignature, Hresult>>,
     /// Its graphics form, with a `b0` per stage (`pipeline::graphics_root`).
     pub graphics_root: OnceLock<Result<ID3D12RootSignature, Hresult>>,
+    /// The Core's own compute pass that flattens indirect mesh dispatches' group counts into one row
+    /// (`draw::Flatten`), made at the first.
+    pub flatten: OnceLock<Result<super::draw::Flatten, String>>,
     /// The copies of pipelines' program code translated programs read (`s_getpc_b64`).
     pub code: super::code::CodeArena,
     /// The page pools the title registered.
@@ -255,6 +258,7 @@ impl Device {
             dxgi: OnceLock::new(),
             compute_root: OnceLock::new(),
             graphics_root: OnceLock::new(),
+            flatten: OnceLock::new(),
             code: Default::default(),
             page_pools: Default::default(),
             remap: Mutex::new(xsemu_memory::pages::remap),

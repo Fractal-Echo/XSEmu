@@ -1266,7 +1266,7 @@ impl Resource {
     }
 
     /// The host state a buffer's run made now starts in: its console state now, as barriers map it.
-    fn host_state_now(&self) -> D3D12_RESOURCE_STATES {
+    pub fn host_state_now(&self) -> D3D12_RESOURCE_STATES {
         let console = self.states.each().first().copied().unwrap_or(0);
         let host = if self.shader_writable() { states::host_buffer_state(console) } else { states::host_state(console) };
         D3D12_RESOURCE_STATES(host as i32)
