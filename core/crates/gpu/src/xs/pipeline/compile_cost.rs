@@ -1,7 +1,8 @@
 //! A lever, not a check (ignored): what the host's compiler takes for captured pipelines. `XSEMU_COMPILE_LIST` names
 //! a file of `.xsp` captures (`gpu.capture_shaders`), one path a line; each is built on the hardware adapter as
 //! the Core builds a serialized pipeline (its programs translated without a title root signature to fit), each stage's
-//! DXIL given a part of its own so the driver's cache can't have it, and its compile timed. One line per capture:
+//! DXIL given a part of its own so the driver's cache can't have it, and its compile timed.
+//! `XSEMU_COMPILE_COUNT` stops after that many are built, past the ones the translator refuses. One line per capture:
 //! milliseconds, the milliseconds of building it again from the compiled form the pipeline cache kept (in a folder of
 //! its own), then each stage and its DXIL bytes. Run it on a PC with the GPU in question:
 //! `XSEMU_TEST_HARDWARE=1 XSEMU_COMPILE_LIST=list.txt cargo test --release -p xsemu-gpu compile_cost -- --ignored --nocapture`.
@@ -107,7 +108,11 @@ fn compile_cost() {
     let kept = std::env::temp_dir().join(format!("xsemu-compile-cost-{}", std::process::id()));
     crate::xs::pipeline_cache::set_folder(Some(kept.clone()), &device.gpu.driver_identity()).expect("a folder for the compiled pipelines");
     let (mut total, mut total_again, mut count) = (0.0, 0.0, 0);
+    let most: usize = std::env::var("XSEMU_COMPILE_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
     for (n, path) in list.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        if count == most {
+            break;
+        }
         let file = std::fs::read(path.trim()).expect("a capture");
         match cost(device, &file, nonce ^ n as u32).and_then(|cold| Ok((cold, cost(device, &file, nonce ^ n as u32)?.0))) {
             Ok(((ms, stages), again)) => {
