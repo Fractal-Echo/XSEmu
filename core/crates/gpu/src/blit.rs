@@ -1,6 +1,8 @@
 //! Draws the title's presented planes onto a render target (the swap chain's back buffer), back to
 //! front: the first plane opaque, later ones blended over it with premultiplied alpha. Each plane
-//! goes to its normalized placement on the target, scaled with linear filtering.
+//! goes to its normalized placement on the target, scaled with linear filtering, from its colour
+//! space into the target's sRGB and BT.709, and viewed in the plain form of its format
+//! ([`planes`](crate::xs::planes)).
 //!
 //! The planes are read in the state the title presented them in (the console's `PRESENT`, the
 //! host's `COMMON`), which the host promotes to a shader read and decays back after the work.
@@ -14,9 +16,11 @@ use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
 use crate::d3d;
 use crate::xs::ScreenFrame;
+use crate::xs::planes::{self, Transfer};
 
 const SHADER: &str = r"
 cbuffer Source : register(b0) { float4 uv_rect; };
+cbuffer Encoding : register(b1) { uint transfer; uint bt2020; uint studio; uint convert; };
 Texture2D tex : register(t0);
 SamplerState smp : register(s0);
 struct PsIn { float4 pos : SV_Position; float2 uv : TEXCOORD; };
@@ -27,7 +31,26 @@ PsIn vs(uint id : SV_VertexID) {
     o.uv = lerp(uv_rect.xy, uv_rect.zw, t);
     return o;
 }
-float4 ps(PsIn i) : SV_Target { return tex.Sample(smp, i.uv); }
+float3 to_linear(float3 c) { return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+float3 to_srgb(float3 c) { return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055; }
+float3 pq_nits(float3 c) {
+    float3 p = pow(max(c, 0), 1.0 / 78.84375);
+    return 10000.0 * pow(max(p - 0.8359375, 0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125);
+}
+float3 knee(float3 c) { return c <= 0.8 ? c : 0.8 + 0.2 * (1 - exp(-(c - 0.8) / 0.2)); }
+float4 ps(PsIn i) : SV_Target {
+    float4 s = tex.Sample(smp, i.uv);
+    if (convert == 0) return s;
+    float3 c = s.a > 0 ? s.rgb / s.a : s.rgb;
+    c = studio != 0 ? (c * 255.0 - 16.0) / 219.0 : c;
+    c = transfer == 0 ? to_linear(saturate(c)) : transfer == 1 ? c : pq_nits(saturate(c)) / 200.0;
+    if (bt2020 != 0) {
+        c = mul(float3x3(1.6605, -0.5876, -0.0728, -0.1246, 1.1329, -0.0083, -0.0182, -0.1006, 1.1187), c);
+    }
+    c = max(c, 0);
+    c = to_srgb(saturate(transfer == 0 ? c : knee(c)));
+    return float4(s.a > 0 ? c * s.a : c, s.a);
+}
 ";
 
 /// Shader-visible slots for plane views: two planes per frame, frames far fewer in flight.
@@ -59,6 +82,13 @@ impl Blit {
                     Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 1, RegisterSpace: 0, Num32BitValues: 4 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
@@ -159,17 +189,51 @@ impl Blit {
             unsafe {
                 let cpu =
                     D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.heap.GetCPUDescriptorHandleForHeapStart().ptr + slot as usize * self.stride };
-                self.device.CreateShaderResourceView(&plane.resource, None, cpu);
+                self.device.CreateShaderResourceView(&plane.resource, Some(&view(&desc)), cpu);
                 let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
                     ptr: self.heap.GetGPUDescriptorHandleForHeapStart().ptr + (slot as usize * self.stride) as u64,
                 };
                 list.SetPipelineState(if i == 0 { &self.opaque } else { &self.over });
                 list.SetGraphicsRoot32BitConstants(0, 4, uv.as_ptr().cast(), 0);
-                list.SetGraphicsRootDescriptorTable(1, gpu);
+                list.SetGraphicsRoot32BitConstants(1, 4, constants(plane.color_space).as_ptr().cast(), 0);
+                list.SetGraphicsRootDescriptorTable(2, gpu);
                 list.RSSetViewports(&[viewport]);
                 list.DrawInstanced(3, 1, 0, 0);
             }
         }
+    }
+}
+
+/// A plane's view: its first mip and slice, in the plain form of its format.
+fn view(desc: &D3D12_RESOURCE_DESC) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let mut view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT(planes::view_format(desc.Format.0 as u32) as i32),
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        ..Default::default()
+    };
+    if desc.DepthOrArraySize > 1 {
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        view.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() };
+    } else {
+        view.Anonymous.Texture2D = D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() };
+    }
+    view
+}
+
+/// The pixel shader's constants for a plane in `color_space`: its transfer function, primaries
+/// and range, and whether to convert at all.
+fn constants(color_space: u32) -> [u32; 4] {
+    match planes::encoding(color_space).filter(|e| !e.is_target()) {
+        Some(e) => {
+            let transfer = match e.transfer {
+                Transfer::Gamma => 0,
+                Transfer::Linear => 1,
+                Transfer::Pq => 2,
+            };
+            [transfer, e.bt2020.into(), e.studio.into(), 1]
+        }
+        None => [0; 4],
     }
 }
 

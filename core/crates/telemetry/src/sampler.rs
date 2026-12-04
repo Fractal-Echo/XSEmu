@@ -218,8 +218,9 @@ impl Sampler {
             let _scope = crate::alloc::owner_scope(Owner::Telemetry);
             let mut probe = crate::sys::Probe::new();
             let mut waits = Waits::default();
+            let mut places = Places::default();
             while !flag.load(Ordering::Relaxed) {
-                publish(sample(&mut probe, &mut waits));
+                publish(sample(&mut probe, &mut waits, &mut places));
                 sleep_unless(&flag, period());
             }
         })?;
@@ -264,16 +265,46 @@ impl Waits {
     }
 }
 
-fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits) -> Snapshot {
+/// Start addresses named so far ([`thread::place`]): each is looked up once.
+#[derive(Default)]
+struct Places(std::collections::HashMap<u64, String>);
+
+impl Places {
+    fn name(&mut self, at: u64) -> String {
+        self.0.entry(at).or_insert_with(|| thread::place(at)).clone()
+    }
+}
+
+/// A thread's name: the Core's for its own threads; for the title's, the title's own name for it,
+/// else the registered name and what it runs; for the rest (the PC runtime's, the driver's), the
+/// OS name, else where it started. Threads named by where they run carry their id, since many
+/// may start at one place.
+fn thread_name(t: &crate::sys::RawThread, named: Option<&thread::Named>, places: &mut Places) -> String {
+    match named {
+        Some(n) if n.role == Role::Title => match &t.os_name {
+            Some(own) => own.clone(),
+            None if n.start != 0 => format!("{} {} · {}", n.name, places.name(n.start), t.tid),
+            None => format!("{} · {}", n.name, t.tid),
+        },
+        Some(n) => n.name.clone(),
+        None => t
+            .os_name
+            .clone()
+            .unwrap_or_else(|| if t.start != 0 { format!("{} · {}", places.name(t.start), t.tid) } else { format!("tid {}", t.tid) }),
+    }
+}
+
+fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits, places: &mut Places) -> Snapshot {
     let started = Instant::now();
     let raw = probe.sample();
     let names = thread::registered();
     let mut threads: Vec<ThreadLoad> = raw
         .threads
-        .into_iter()
-        .map(|t| match names.iter().find(|n| n.tid == t.tid) {
-            Some(n) => ThreadLoad { tid: t.tid, name: n.name.clone(), role: n.role, load: t.load },
-            None => ThreadLoad { tid: t.tid, name: t.os_name.unwrap_or_else(|| format!("tid {}", t.tid)), role: Role::Other, load: t.load },
+        .iter()
+        .map(|t| {
+            let named = names.iter().find(|n| n.tid == t.tid);
+            let name = thread_name(t, named, places);
+            ThreadLoad { tid: t.tid, name, role: named.map_or(Role::Other, |n| n.role), load: t.load }
         })
         .collect();
     threads.sort_by(|a, b| b.load.total_cmp(&a.load));
@@ -359,12 +390,13 @@ mod tests {
         let _r = thread::register_current("test/sampler", Role::Io);
         let mut probe = crate::sys::Probe::new();
         let mut waits = Waits::default();
-        let _first = sample(&mut probe, &mut waits);
+        let mut places = Places::default();
+        let _first = sample(&mut probe, &mut waits, &mut places);
         let spin = Instant::now();
         while spin.elapsed() < Duration::from_millis(60) {
             std::hint::black_box(0u64);
         }
-        let s = sample(&mut probe, &mut waits);
+        let s = sample(&mut probe, &mut waits, &mut places);
         if cfg!(any(windows, target_os = "linux")) {
             assert!(!s.cores.is_empty());
             assert!(s.process.private_bytes > 0);
@@ -374,6 +406,24 @@ mod tests {
             assert_eq!(s.unattributed_ram, s.process.committed() as i64 - named);
         }
         assert!(s.sample_ms >= 0.0);
+    }
+
+    #[test]
+    fn threads_are_named_by_their_own_name_else_by_where_they_run() {
+        let raw = |os_name: Option<&str>, start| crate::sys::RawThread { tid: 7, os_name: os_name.map(str::to_owned), start, load: 0.0 };
+        let named =
+            |role, start| thread::Named { tid: 7, name: if role == Role::Title { "title" } else { "gpu.compile-0" }.into(), role, start };
+        let mut places = Places::default();
+        let title = named(Role::Title, 0x1000);
+        assert_eq!(thread_name(&raw(Some("Render"), 0x50), Some(&title), &mut places), "Render", "the title's own name wins");
+        let at = thread::place(0x1000);
+        assert_eq!(thread_name(&raw(None, 0x50), Some(&title), &mut places), format!("title {at} · 7"), "else what it runs");
+        let core = named(Role::ShaderCompile, 0);
+        assert_eq!(thread_name(&raw(Some("gpu.compile-0"), 0x50), Some(&core), &mut places), "gpu.compile-0");
+        let host = thread::place(0x2000);
+        assert_eq!(thread_name(&raw(None, 0x2000), None, &mut places), format!("{host} · 7"), "a host thread by its start");
+        assert_eq!(thread_name(&raw(Some("worker"), 0x2000), None, &mut places), "worker");
+        assert_eq!(thread_name(&raw(None, 0), None, &mut places), "tid 7");
     }
 
     #[test]
