@@ -706,8 +706,8 @@ impl Bindless {
     /// when the clear read them, and the slot is marked for the next sync to mirror again whatever its bytes, so the
     /// twin names what they name by then before the list runs. The copy and `clear` run under the lock the mirror
     /// writes twins under, so no sync rewrites the twin between them. `None`, with nothing run, when the slot lost its
-    /// pair or a sync gave its twin a different view after the title's bytes were read for [`Bindless::clear_views`]:
-    /// the clear's view may be older than the sync's.
+    /// pair, or when a sync gave its twin another view after the title's bytes were read for [`Bindless::clear_views`],
+    /// one other than the clear's: the clear's view may be older than the sync's.
     pub fn with_clear_view<R>(&self, views: &ClearViews, clear: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> R) -> Option<R> {
         let heap = self.clear.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain query.
@@ -715,13 +715,15 @@ impl Bindless {
         // SAFETY: the slot's view, in our CPU-only descriptor, held under its lock.
         unsafe { self.device.CreateUnorderedAccessView(&views.resource, None, Some(&views.desc), cpu) };
         let mut state = self.lock();
-        if state.pairs.get(&views.index) != Some(&views.pair) || state.twin_writes.get(&views.index).copied().unwrap_or(0) != views.writes {
+        let view = (views.words, windows::core::Interface::as_raw(&views.resource) as usize);
+        let unchanged = state.twin_writes.get(&views.index).copied().unwrap_or(0) == views.writes;
+        if state.pairs.get(&views.index) != Some(&views.pair) || !(unchanged || state.twin_views.get(&views.index) == Some(&view)) {
             return None;
         }
         // SAFETY: from our CPU-only descriptor into the slot's own twin, which the mirror writes only under this lock.
         unsafe { self.device.CopyDescriptorsSimple(1, views.twin, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
         state.cleared.insert(views.address);
-        state.twin_views.insert(views.index, (views.words, windows::core::Interface::as_raw(&views.resource) as usize));
+        state.twin_views.insert(views.index, view);
         Some(clear(cpu))
     }
 
