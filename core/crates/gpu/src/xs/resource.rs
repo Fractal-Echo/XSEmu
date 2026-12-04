@@ -495,6 +495,26 @@ impl Run {
         self._held = None;
         self.left = true;
     }
+
+    /// Whether the run of section `section`'s bytes, starting at title address `start`, is in use: not left, or left and its bytes all mapped
+    /// back where they were, so it holds their directory pages again and a buffer remapped back and forth keeps one
+    /// run per mapping it has had rather than one per remap.
+    fn back(&mut self, section: u64, start: u64) -> bool {
+        if !self.left {
+            return true;
+        }
+        if xsemu_memory::sections::backing(start, self.len).is_none_or(|(s, o)| s.id != section || o != self.into) {
+            return false;
+        }
+        match self._chunk.hold(start, self.len, self.into - self._chunk.base) {
+            Ok(held) => {
+                self._held = held;
+                self.left = false;
+                true
+            }
+            Err(_) => false,
+        }
+    }
 }
 
 /// A host buffer placed on the title memory of `[address, address + len)`, one run of one heap.
@@ -598,7 +618,7 @@ enum Backing {
 /// pages mapped in it when the Core needs its bytes are its memory. Each run of a section's bytes in order a command
 /// or view asks for gets a host buffer placed on that section's heap, as wide as the mapping lets it run, kept until
 /// the resource goes (the title keeps it alive while the GPU uses it); a run made for pages mapped elsewhere since is
-/// no longer used.
+/// set aside until those pages are mapped back.
 pub struct Unplaced {
     host_desc: D3D12_RESOURCE_DESC,
     /// Every run made so far, with the section of its first byte (its section offset is the run's `into`).
@@ -632,11 +652,11 @@ impl Unplaced {
         let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for (ga, gl, id, offset) in groups {
-            let holds = |&(rid, ref r): &(u64, Run)| {
+            let holds = |&mut (rid, ref mut r): &mut (u64, Run)| {
                 let start = base + r.at;
-                !r.left && rid == id && start <= ga && ga + gl <= start + r.len && r.into + (ga - start) == offset
+                rid == id && start <= ga && ga + gl <= start + r.len && r.into + (ga - start) == offset && r.back(rid, start)
             };
-            let index = match runs.iter().position(holds) {
+            let index = match runs.iter_mut().position(holds) {
                 Some(i) => i,
                 None => {
                     let (wa, wl) = widest(base, width, ga, gl, id, offset);

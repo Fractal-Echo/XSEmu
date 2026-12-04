@@ -1628,6 +1628,14 @@ mod resources {
             view(0, 0);
             crate::xs::resource::remapped_under(base, PIECE as u64);
             assert_eq!(u64::from(directory.lookup(piece(0)).offset), into(piece(0)), "and the bytes mapped back where they were");
+            let runs = buffer.inner.hosts().len();
+            for offset in [2 * PIECE, 0] {
+                unview(0);
+                view(0, offset);
+                crate::xs::resource::remapped_under(base, PIECE as u64);
+                assert_eq!(u64::from(directory.lookup(piece(0)).offset), into(piece(0)), "each time");
+            }
+            assert_eq!(buffer.inner.hosts().len(), runs, "one run per mapping it has had, not one per remap");
             drop(placed);
             crate::xs::entry::tests::assert_no_debug_errors();
         }
