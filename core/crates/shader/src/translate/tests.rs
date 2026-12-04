@@ -723,11 +723,11 @@ fn samples_translate_to_valid_dxil() {
 
 /// Descriptors read through a table whose address the program takes from root constants (root slot 0, `s0`-`s2`): an S#
 /// through constant 2 with a high half the code sets and an SGPR offset, an S# through constants 0 and 1 (a 64-bit
-/// address), and a T# through constant 2. Each lists its table for the binder; two addresses in one parameter are
-/// refused by name.
+/// address), a T# through constant 2, and S#s through both. Each lists its table for the binder, reached through its
+/// constant's entry; tables at the same constant of two parameters (root slot 3, `s40`-`s41`) are refused by name.
 #[test]
 fn descriptors_through_table_addresses_in_root_constants_translate_to_valid_dxil() {
-    use crate::binding::ConstantTable;
+    use crate::binding::{ConstantTable, MAX_TABLES};
     use crate::container::native::{RootParam, RootType};
     let param = |root, user_data, sgprs, slot| RootParam { root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot };
     let high_set = |a: &mut crate::testing::Asm, sdata: u8, name: &str| {
@@ -736,15 +736,17 @@ fn descriptors_through_table_addresses_in_root_constants_translate_to_valid_dxil
         a.smem(name, sdata, 20, 0, Some(Operand::Sgpr(10)));
     };
     let wide = |a: &mut crate::testing::Asm| a.smem("s_load_dwordx4", 44, 0, 16, None);
+    let (at2, at0) = (ConstantTable { slot: 0, dword: 2, high: Some(0) }, ConstantTable { slot: 0, dword: 0, high: None });
     type Body<'a> = &'a dyn Fn(&mut crate::testing::Asm);
-    let programs: [(&str, Body, Option<ConstantTable>); 4] = [
+    type Expected<'a> = std::result::Result<Vec<ConstantTable>, &'a str>;
+    let programs: [(&str, Body, Expected); 5] = [
         (
             "sampler-high-set",
             &|a| {
                 high_set(a, 48, "s_load_dwordx4");
                 a.image("image_sample_lz", 4, 0, 8, 48, 0xF, 1);
             },
-            Some(ConstantTable { slot: 0, dword: 2, high: Some(0) }),
+            Ok(vec![at2]),
         ),
         (
             "sampler-wide",
@@ -752,7 +754,7 @@ fn descriptors_through_table_addresses_in_root_constants_translate_to_valid_dxil
                 wide(a);
                 a.image("image_sample_l", 4, 0, 24, 44, 0x3, 1);
             },
-            Some(ConstantTable { slot: 0, dword: 0, high: None }),
+            Ok(vec![at0]),
         ),
         (
             "image",
@@ -760,7 +762,7 @@ fn descriptors_through_table_addresses_in_root_constants_translate_to_valid_dxil
                 high_set(a, 32, "s_load_dwordx8");
                 a.image("image_load", 4, 0, 32, 0, 0xF, 1);
             },
-            Some(ConstantTable { slot: 0, dword: 2, high: Some(0) }),
+            Ok(vec![at2]),
         ),
         (
             "two",
@@ -770,27 +772,45 @@ fn descriptors_through_table_addresses_in_root_constants_translate_to_valid_dxil
                 a.image("image_sample_lz", 4, 0, 8, 48, 0xF, 1);
                 a.image("image_sample_lz", 8, 0, 8, 44, 0xF, 1);
             },
-            None,
+            Ok(vec![at0, at2]),
+        ),
+        (
+            "same-constant",
+            &|a| {
+                wide(a);
+                a.smem("s_load_dwordx4", 48, 40, 0, None);
+                a.image("image_sample_lz", 4, 0, 8, 44, 0xF, 1);
+                a.image("image_sample_lz", 8, 0, 8, 48, 0xF, 1);
+            },
+            Err("image_sample_lz with descriptors read through table addresses at the same constant of two root constants parameters"),
         ),
     ];
     for wave in [Wave::W32, Wave::W64] {
-        for (name, body, table) in &programs {
+        for (name, body, expected) in &programs {
             let mut a = crate::testing::Asm::new();
             image_descriptors(&mut a);
             body(&mut a);
             let mut p = cs(a.finish(), 8);
             p.wave = wave;
-            p.layout = vec![param(RootType::Constants, 0, 3, 0), param(RootType::Table, 4, 1, 1), param(RootType::ResourceHeap, 6, 1, 2)];
-            match (translate(&p), table) {
-                (Ok(t), Some(table)) => {
-                    assert_eq!(t.constant_tables, [*table], "{name}");
-                    assert!(t.heap_slots.contains(&0), "{name}: {:?}", t.heap_slots);
+            p.layout = vec![
+                param(RootType::Constants, 0, 3, 0),
+                param(RootType::Table, 4, 1, 1),
+                param(RootType::ResourceHeap, 6, 1, 2),
+                param(RootType::Constants, 40, 2, 3),
+            ];
+            match (translate(&p), expected) {
+                (Ok(t), Ok(tables)) => {
+                    assert_eq!(&t.constant_tables, tables, "{name}");
+                    for table in tables {
+                        assert!(
+                            table.entry() as usize >= MAX_TABLES && t.heap_slots.contains(&table.entry()),
+                            "{name}: {:?}",
+                            t.heap_slots
+                        );
+                    }
                     check(&format!("constant-tables-{name}-{wave:?}"), &t);
                 }
-                (Err(e), None) => assert_eq!(
-                    e.to_string(),
-                    "image_sample_lz with descriptors read through two table addresses in one root constants parameter"
-                ),
+                (Err(e), Err(why)) => assert_eq!(e.to_string(), *why),
                 (r, _) => panic!("{name}: {:?}", r.map(|t| t.constant_tables)),
             }
         }

@@ -60,7 +60,7 @@ use std::collections::HashMap;
 use super::descriptors::{Address, Bank, Follows, Origin, constant, follow, trace};
 use super::formats::{SINT, UINT, UNORM, element};
 use super::{Ctx, NU, PlaceSampler, RN, RO, Refusal, Result, Slot, Type, Value};
-use crate::binding::{ConstantTable, MAX_TABLES, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE};
+use crate::binding::{CONSTANT_TABLES, ConstantTable, MAX_TABLES, PLAIN_SAMPLERS, RESOURCE_STRIDE, SAMPLER_STRIDE};
 use crate::container::HwStage;
 use crate::container::NativeProgram;
 use crate::container::native::RootType;
@@ -358,9 +358,9 @@ pub(super) fn bind(
 const BESIDE_REFUSED: &str = "a sample with derivatives the program gives, a compared one with a bias or one with texel offsets from an image a \
      store may reach through another descriptor";
 
-/// Why a descriptor read through a second table address in one root constants parameter is refused: the binder
-/// resolves one table per root slot.
-const TWO_CONSTANT_TABLES: &str = "descriptors read through two table addresses in one root constants parameter";
+/// Why descriptors read through table addresses at the same constant of two root parameters (or with two high halves)
+/// are refused: the binder resolves one table per constant.
+const TWO_CONSTANT_TABLES: &str = "descriptors read through table addresses at the same constant of two root constants parameters";
 
 /// Why a T# of constant zeros is refused: a null descriptor, which the hardware reads as 0 and writes nowhere through.
 const NULL_T: &str = "a T# of constant zeros (a null descriptor)";
@@ -397,7 +397,8 @@ struct Traced {
 }
 
 /// Where a descriptor of `bank` whose first dword is SGPR `first` is, from its origin, with what it takes added to
-/// `traced`. One root constants parameter holds one table address for the binder, so a second is refused by name.
+/// `traced`. A table whose address is read from root constants is reached through the entry of the constant it's read
+/// from ([`ConstantTable::entry`]); two at the same constant of different parameters are refused by name.
 fn place_of(
     native: &NativeProgram,
     origin: Origin,
@@ -422,15 +423,17 @@ fn place_of(
         if !at_sgpr && (offset < 0 || offset % i64::from(stride) != 0) {
             return Err(between);
         }
-        if let Some(a) = address {
-            let table = ConstantTable { slot: k, dword: a.dword, high: a.high };
-            match tables.iter().find(|t| t.slot == k) {
-                Some(t) if *t != table => return Err(TWO_CONSTANT_TABLES),
-                Some(_) => {}
-                None => tables.push(table),
-            }
+        let Some(a) = address else { return Ok(k) };
+        if usize::from(a.dword) >= CONSTANT_TABLES {
+            return Err(past);
         }
-        Ok(k)
+        let table = ConstantTable { slot: k, dword: a.dword, high: a.high };
+        match tables.iter().find(|t| t.entry() == table.entry()) {
+            Some(t) if *t != table => return Err(TWO_CONSTANT_TABLES),
+            Some(_) => {}
+            None => tables.push(table),
+        }
+        Ok(table.entry())
     };
     match origin {
         Origin::Indexed { param, root, load, offset, soffset, address, .. } => {
@@ -442,7 +445,11 @@ fn place_of(
                 .iter()
                 .map(|l| slot(l.param, l.root, l.offset, l.soffset.is_some(), l.address))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            let shadow = follow(follows, &loads, &moves, first, bank, |l| u32::from(native.layout[l.param].slot));
+            let entry = |l: &super::descriptors::Load| match l.address {
+                Some(a) => (MAX_TABLES + usize::from(a.dword)) as u32,
+                None => u32::from(native.layout[l.param].slot),
+            };
+            let shadow = follow(follows, &loads, &moves, first, bank, entry);
             let at = ks.iter().zip(&loads).map(|(&k, l)| l.soffset.is_none().then_some((k, l.offset))).collect();
             let mut ks = ks;
             ks.sort_unstable();
