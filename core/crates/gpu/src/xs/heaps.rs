@@ -60,6 +60,9 @@ pub struct LooseTable {
     asked: u32,
     /// [`Bindless`]'s resource releases when it was mirrored.
     resources: u64,
+    /// The host resources its views are of, held for as long as the lists that bound it: a resource of the Core's
+    /// own (a retired raw-view texture) may otherwise go while they are on the GPU.
+    _held: Vec<ID3D12Resource>,
 }
 
 /// An upload buffer mapped for its lifetime.
@@ -618,7 +621,7 @@ impl Bindless {
     /// [`Bindless::mirror`] into resource remap entry `index`. A `tracked` slot is in a mirrored heap: it is noted
     /// against the memory its descriptor names, to be mirrored again when that changes, and retried once the pool has
     /// room; a loose table's isn't, since it lives only as long as the lists that bound it.
-    fn mirror_slot(&self, index: u32, address: u64, words: &[u32; 8], tracked: bool) {
+    fn mirror_slot(&self, index: u32, address: u64, words: &[u32; 8], tracked: bool) -> Option<ID3D12Resource> {
         let _scope = owner_scope(Owner::GpuObjects);
         let found = RefCell::new(None);
         let looked = std::cell::Cell::new(false);
@@ -663,7 +666,7 @@ impl Bindless {
                 s.ranges.free(pair, 1);
                 s.freed = true;
             }
-            return;
+            return None;
         }
         let pair = match s.pairs.get(&index) {
             Some(&pair) => pair,
@@ -682,7 +685,7 @@ impl Bindless {
                         "ID3D12Device::CreateShaderResourceView/CreateUnorderedAccessView (the host descriptor pool is full)",
                         || format!("slot at {address:#x}, {} pairs in use", self.lock().pairs.len()),
                     );
-                    return;
+                    return None;
                 }
             },
         };
@@ -702,6 +705,7 @@ impl Bindless {
         }
         // SAFETY: inside the resource remap; written under the state lock, after the views it names are made.
         unsafe { self.resource_remap.write(index as usize, pair) };
+        found.map(|(h, _)| h)
     }
 
     /// Gives the descriptor table at `start` that no mirrored heap holds (a title writes console descriptors in its
@@ -732,16 +736,17 @@ impl Bindless {
         };
         // SAFETY: readable title memory, checked above.
         let words = unsafe { std::slice::from_raw_parts(start as *const u32, (u64::from(count) * stride / 4) as usize) }.to_vec();
+        let mut held = Vec::new();
         for i in 0..count as usize {
             if sampler {
                 let w: [u32; 4] = words[4 * i..4 * i + 4].try_into().unwrap_or_default();
                 self.mirror_sampler_slot(base + i as u32, &w);
             } else {
                 let w: [u32; 8] = words[8 * i..8 * i + 8].try_into().unwrap_or_default();
-                self.mirror_slot(base + i as u32, start + i as u64 * stride, &w, false);
+                held.extend(self.mirror_slot(base + i as u32, start + i as u64 * stride, &w, false));
             }
         }
-        Some(LooseTable { base, count, sampler, words, asked, resources })
+        Some(LooseTable { base, count, sampler, words, asked, resources, _held: held })
     }
 
     /// Whether `t`, mirrored from `start`, still shows what the title has there, `count` descriptors of it: asked for

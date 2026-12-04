@@ -27,7 +27,7 @@ use super::heaps::{Bindless, HEAP_DESCRIPTORS};
 use super::list::{DmaList, GraphicsList};
 use super::pacing::{EVENTS, ORIGIN};
 use super::pageables::{CommandSignature, CommandSignatureDesc, Heap, QueryHeap};
-use super::queue::{Queue, QueueDesc, QueueDescX};
+use super::queue::{Queue, QueueDesc, QueueDescX, Submitted};
 use super::rawviews::{Desc, RawViews};
 use super::resource::{Chunks, Resource, console_desc, host_desc, register};
 use super::signature::RootSignature;
@@ -76,7 +76,9 @@ pub struct Device {
     /// Textures placed on title memory, filled from it at the next submit.
     pub fills: Fills,
     /// The resources behind placed raw views.
-    raw_views: Mutex<RawViews<ComPtr<Resource>>>,
+    raw_views: Mutex<RawViews<ComPtr<Resource>, Work>>,
+    /// Every queue's submits, by which retired raw-view textures are released.
+    queues: Mutex<Vec<Weak<Submitted>>>,
     /// The device's DXGI view, made when the title first asks for it.
     dxgi: OnceLock<ComPtr<DxgiDevice>>,
     /// The binding contract's host root signature, made with the first pipeline (`pipeline::host_root`).
@@ -96,6 +98,9 @@ pub struct Device {
 }
 
 const _: () = assert!(size_of::<DeviceFields>() == 0x58 - 0x10);
+
+/// Each queue's fence and the submit count it reaches once the work given to it by some moment is done.
+type Work = Vec<(ID3D12Fence, u64)>;
 
 impl Device {
     /// The host buffer standing in as `host` for buffers placed on title memory not all mapped: 64 KiB of VRAM, made
@@ -135,24 +140,34 @@ impl Device {
         // SAFETY: the description is 56 plain bytes.
         let key = unsafe { std::mem::transmute_copy::<D3D12_RESOURCE_DESC, Desc>(desc) };
         let buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
-        let presents = super::queue::presents();
         let mut views = self.raw_views.lock().unwrap_or_else(|e| e.into_inner());
-        let released = views.release(presents);
-        if !views.holds(address, &key, buffer) {
-            let _scope = owner_scope(Owner::GpuObjects);
-            let _placing = super::resource::placing();
-            match Resource::placed_at(device, address, *desc, 0, None) {
-                Ok(r) => {
-                    let r = ComPtr::new(r);
-                    if register(&r) {
-                        views.keep(address, key, buffer, r, presents);
-                    }
-                }
-                Err(e) => eprintln!("xsemu-core: d3d12_xs: no resource behind a placed raw view at {address:#x}: {e}"),
-            }
+        if views.holds(address, &key, buffer) {
+            return;
         }
-        drop(views);
-        drop(released);
+        let _scope = owner_scope(Owner::GpuObjects);
+        let _placing = super::resource::placing();
+        match Resource::placed_at(device, address, *desc, 0, None) {
+            Ok(r) => {
+                let r = ComPtr::new(r);
+                if register(&r) && views.keep(address, key, buffer, r) {
+                    // Loose tables mirrored before view the retired texture: they are mirrored again.
+                    self.bindless.resource_released();
+                }
+            }
+            Err(e) => eprintln!("xsemu-core: d3d12_xs: no resource behind a placed raw view at {address:#x}: {e}"),
+        }
+    }
+
+    /// Notes a new queue's submits, which retired raw-view textures wait for.
+    pub fn add_queue(&self, submitted: &Arc<Submitted>) {
+        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        queues.retain(|q| q.strong_count() > 0);
+        queues.push(Arc::downgrade(submitted));
+    }
+
+    /// What every live queue has been given so far.
+    fn submitted_now(&self) -> Work {
+        self.queues.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).map(|q| q.now()).collect()
     }
 
     /// Brings every mirrored heap's host descriptors up to date with what the title wrote into
@@ -160,9 +175,8 @@ impl Device {
     /// and with the resources its descriptors name.
     pub fn sync_descriptors(&self) {
         let _scope = owner_scope(Owner::GpuObjects);
-        let released = self.raw_views.lock().unwrap_or_else(|e| e.into_inner()).release(super::queue::presents());
-        drop(released);
         let _one = self.syncing.lock().unwrap_or_else(|e| e.into_inner());
+        self.raw_views.lock().unwrap_or_else(|e| e.into_inner()).begin_sync();
         let heaps: Vec<_> = {
             let mut list = self.mirrored_heaps.lock().unwrap_or_else(|e| e.into_inner());
             list.retain(|h| h.strong_count() > 0);
@@ -179,6 +193,14 @@ impl Device {
                 heap.sync(&self.bindless, &starved, &mut pages);
             }
         }
+        let now = self.submitted_now();
+        let released = {
+            let mut views = self.raw_views.lock().unwrap_or_else(|e| e.into_inner());
+            views.stamp(now);
+            // SAFETY: plain queries on live fences.
+            views.release(|work| work.iter().all(|(fence, n)| unsafe { fence.GetCompletedValue() } >= *n))
+        };
+        drop(released);
     }
 
     pub fn new(gpu: Arc<Gpu>, params: CreateDeviceParams, raytracing: bool, edition: Edition) -> Result<Device, Hresult> {
@@ -209,6 +231,7 @@ impl Device {
             syncing: Mutex::new(()),
             fills: Fills::default(),
             raw_views: Mutex::new(RawViews::default()),
+            queues: Mutex::new(Vec::new()),
             dxgi: OnceLock::new(),
             compute_root: OnceLock::new(),
             graphics_root: OnceLock::new(),
@@ -947,7 +970,7 @@ const _: () = assert!(std::mem::offset_of!(PlacedRaw<UavDesc>, address) == 40);
 
 /// The resource a placed raw view sees: the title's description at the title's address, backed by
 /// a resource of the Core's at that address (made once per address and description, a texture retired
-/// once another is made at its address: `rawviews`) so the descriptor mirror finds a host resource there as
+/// once another is made at its address and released when the GPU is past it: `rawviews`) so the descriptor mirror finds a host resource there as
 /// for any other view.
 ///
 /// # Safety

@@ -128,7 +128,27 @@ pub struct Queue {
     /// queue's own timeline.
     present_fence: ID3D12Fence,
     presents: AtomicU64,
+    submitted: Arc<Submitted>,
     device: ComPtr<Device>,
+}
+
+/// A queue's count of `ExecuteCommandLists` calls and the host fence its submit thread signals after each
+/// one's work, so the device can tell when what every queue had been given by some moment is done.
+pub struct Submitted {
+    fence: ID3D12Fence,
+    issued: AtomicU64,
+}
+
+// SAFETY: host fences are free-threaded.
+unsafe impl Send for Submitted {}
+// SAFETY: as above.
+unsafe impl Sync for Submitted {}
+
+impl Submitted {
+    /// The fence and the count of submits given to the queue so far.
+    pub fn now(&self) -> (ID3D12Fence, u64) {
+        (self.fence.clone(), self.issued.load(Ordering::Acquire))
+    }
 }
 
 /// How often an idle submit thread reads its queue's finished timestamps.
@@ -157,6 +177,10 @@ impl Queue {
         let host: ID3D12CommandQueue = unsafe { device.inner.gpu.device.CreateCommandQueue(&host_desc)? };
         // SAFETY: a valid device.
         let present_fence: ID3D12Fence = unsafe { device.inner.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
+        // SAFETY: a valid device.
+        let fence: ID3D12Fence = unsafe { device.inner.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
+        let submitted = Arc::new(Submitted { fence, issued: AtomicU64::new(0) });
+        device.inner.add_queue(&submitted);
         let (tx, rx) = channel::<Op>();
         let submit = host.clone();
         let n = QUEUES[kind as usize].fetch_add(1, Ordering::Relaxed);
@@ -191,6 +215,7 @@ impl Queue {
             streaming: Mutex::new(Vec::new()),
             present_fence,
             presents: AtomicU64::new(0),
+            submitted,
             device,
         })
     }
@@ -491,6 +516,8 @@ unsafe extern "system" fn execute_lists(p: This, count: u32, lists: *const *mut 
         }
     }
     q.send(Op::Execute(batches));
+    let n = q.submitted.issued.fetch_add(1, Ordering::AcqRel) + 1;
+    q.send(Op::Signal(q.submitted.fence.clone(), n));
 }
 
 /// `ExecuteCommandLists2X(count, lists, frame token, flags)`: the token ties the work to a frame
