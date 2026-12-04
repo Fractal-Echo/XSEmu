@@ -35,7 +35,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
         return mix(cx, op, v);
     }
     let float = name.ends_with("_f16");
-    let round = cx.mode.round16();
+    let round = if float { cx.round16()? } else { Round::NearestEven };
     let stem = name.strip_prefix("v_pk_").ok_or(Refusal::Op(op))?;
     let n = op.sources();
     if !float && (v.neg | v.neg_hi) != 0 {
@@ -178,7 +178,7 @@ fn mix(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
         }
         s.push(x);
     }
-    let round = if op == Op::VFmaMixF32 { Round::NearestEven } else { cx.mode.round16() };
+    let round = if op == Op::VFmaMixF32 { Round::NearestEven } else { cx.round16()? };
     let r = match round {
         Round::NearestEven => cx.op_call("dx.op.tertiary.f32", 46, cx.t.f32, &[cx.t.f32; 3], RN, &[s[0], s[1], s[2]]),
         _ if v.opsel_hi & 0b111 == 0b111 => fma(cx, s[0], s[1], s[2], round),

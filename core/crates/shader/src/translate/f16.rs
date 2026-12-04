@@ -34,12 +34,12 @@ pub(super) fn takes(op: Op) -> bool {
 
 pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
     let name = op.name();
+    let round = cx.round16()?;
     let s = |cx: &mut Ctx<'_, '_>, i| src(cx, v, i);
     let r = match name {
-        "v_add_f16" | "v_sub_f16" | "v_subrev_f16" if cx.mode.round16() != Round::NearestEven => {
+        "v_add_f16" | "v_sub_f16" | "v_subrev_f16" if round != Round::NearestEven => {
             let (a, b) = (s(cx, 0)?, s(cx, 1)?);
             let (one, minus) = (cx.f32(1.0), cx.f32(-1.0));
-            let round = cx.mode.round16();
             match name {
                 "v_add_f16" => fma(cx, a, one, b, round),
                 "v_sub_f16" => fma(cx, b, minus, a, round),
@@ -78,7 +78,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
                     (a, b, widen(cx, k))
                 }
             };
-            fma(cx, a, b, c, cx.mode.round16())
+            fma(cx, a, b, c, round)
         }
         "v_min_f16" | "v_max_f16" => {
             let (a, b) = (s(cx, 0)?, s(cx, 1)?);
@@ -217,7 +217,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
         return Err(Refusal::Form(op, "an output modifier on a 16-bit result"));
     }
     let r = if v.clamp { cx.op_call("dx.op.unary.f32", 7, cx.t.f32, &[cx.t.f32], RN, &[r]) } else { r };
-    let h = narrow(cx, r, cx.mode.round16());
+    let h = narrow(cx, r, round);
     out16(cx, v, h);
     Ok(())
 }

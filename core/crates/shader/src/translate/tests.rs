@@ -222,16 +222,16 @@ fn hardware_registers_are_tracked_or_refused_with_their_values() {
 
     refused(vec![Item::I(sopp(SRoundMode, 1))], "s_round_mode of hwreg 1 [0:4] = 0x1 rounds fp32 other than to nearest even");
     refused(vec![setreg(hw(1, 0, 2), 3)], "s_setreg_imm32_b32 of hwreg 1 [0:2] = 0x3 rounds fp32 other than to nearest even");
-    refused(
-        vec![
-            sopc(SCmpEqU32, Sgpr(0), Int(0)),
-            Item::Branch(SCbranchScc1, "join"),
-            Item::I(sopp(SRoundMode, 0xC)),
-            Item::Label("join"),
-            nop(),
-        ],
-        "s_round_mode of hwreg 1 [0:4] = 0xc rounds differently from another path into the same block",
-    );
+    let branch = |after: Vec<Item>| {
+        let mut items =
+            vec![sopc(SCmpEqU32, Sgpr(0), Int(0)), Item::Branch(SCbranchScc1, "join"), Item::I(sopp(SRoundMode, 0xC)), Item::Label("join")];
+        items.extend(after);
+        items
+    };
+    let add = || vop(VAddF16, ValuEnc::Vop2, 2, &[Vgpr(0), Vgpr(1)]);
+    run(branch(vec![nop(), Item::I(sopp(SRoundMode, 0)), add()])).unwrap();
+    refused(branch(vec![add()]), "v_add_f16 with fp16 rounding that differs by the path to it");
+    refused(branch(vec![k(SGetregB32, Sgpr(4), hw(1, 2, 2))]), "s_getreg_b32 of hwreg 1 [2:4] reads float mode bits no write set");
     refused(
         vec![Item::I(sopp(SRoundMode, 0x4)), vop(VAddF64, ValuEnc::Vop3, 2, &[Vgpr(0), Vgpr(0)])],
         "v_add_f64 with fp64 rounding other than to nearest even",
