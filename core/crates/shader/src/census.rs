@@ -64,8 +64,8 @@ pub struct Census {
     /// Sample instructions in translated programs, and those programs: each reads an integer-format image as its
     /// nearest texel, clamped.
     pub samples: (u64, u64),
-    /// Containers' vertex programs with inputs, translated with a stand-in input layout ([`stand_in`]), as a
-    /// container doesn't carry its pipeline's.
+    /// Containers' vertex programs with inputs given a stand-in input layout ([`stand_in`]), as a container doesn't
+    /// carry its pipeline's; each is counted as translated or refused like any other.
     pub stand_in_layouts: u64,
     pub refused: BTreeMap<String, u64>,
     pub refused_instructions: BTreeMap<String, u64>,
@@ -520,7 +520,7 @@ impl fmt::Display for Census {
         }
         writeln!(out, "translated: {} of {} native programs", self.translated, self.native_programs)?;
         if self.stand_in_layouts > 0 {
-            writeln!(out, "  vertex programs with inputs translated with a stand-in input layout: {}", self.stand_in_layouts)?;
+            writeln!(out, "  vertex programs with inputs given a stand-in input layout, translated or not: {}", self.stand_in_layouts)?;
         }
         let mut refused: Vec<_> = self.refused.iter().collect();
         refused.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
@@ -703,7 +703,7 @@ mod tests {
         let mut census = Census::default();
         census.native(&n, None, Some(&signature));
         assert_eq!((census.translated, census.stand_in_layouts), (1, 1), "{census}");
-        assert!(census.to_string().contains("vertex programs with inputs translated with a stand-in input layout: 1"));
+        assert!(census.to_string().contains("vertex programs with inputs given a stand-in input layout, translated or not: 1"));
         let mut census = Census::default();
         census.native(&n, None, Some(&Signature::default()));
         assert_eq!((census.translated, census.stand_in_layouts), (0, 0), "{census}");
