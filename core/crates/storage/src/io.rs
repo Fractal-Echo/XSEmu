@@ -65,6 +65,9 @@ pub struct Job {
     /// Its destination held writable for write tracking from its start until it is finished
     /// (`xsemu_memory::watch`): the OS's kernel writes a file read there.
     pub writing: Option<xsemu_memory::watch::Writing>,
+    /// A destination in physical pages: the Core's view of them, which `plan.destination` points
+    /// into once the job starts; unmapped after `writing` lets go.
+    pub view: Option<xsemu_memory::core_view::CoreView>,
 }
 
 // SAFETY: the request's name pointer is only read on failure, while the title keeps it alive.
@@ -228,6 +231,14 @@ fn begin(engine: &Engine, mut job: Job) -> Result<(), i32> {
     job.times.issued = stats::stamp();
     if job.queue.is_closed() {
         return fail(job, S_OK);
+    }
+    if let Some(offset) = job.plan.destination_page_offset {
+        let Some(view) = destination_view(job.plan.destination, offset, job.plan.destination_size) else {
+            stats::COUNTERS.unwritable.fetch_add(1, Ordering::Relaxed);
+            return fail(job, error::ACCESS_VIOLATION);
+        };
+        job.plan.destination = view.base() + u64::from(offset);
+        job.view = Some(view);
     }
     let plan = job.plan;
     job.writing = Some(xsemu_memory::watch::writing(plan.destination, u64::from(plan.destination_size)));
@@ -458,6 +469,20 @@ fn resident(address: u64, len: usize, ok: &impl Fn(u32) -> bool) -> bool {
         at += n as u64 * PAGE;
     }
     true
+}
+
+/// The Core's view of a destination in physical pages: the title's array of page numbers at
+/// `pages`, as many as `offset` and `size` bytes reach; none where the array can't be read or a
+/// number isn't one of the title's pages.
+fn destination_view(pages: u64, offset: u32, size: u32) -> Option<xsemu_memory::core_view::CoreView> {
+    const PAGE: u64 = 0x1_0000;
+    let count = (u64::from(offset) + u64::from(size)).div_ceil(PAGE) as usize;
+    if !readable(pages, count * 8) {
+        return None;
+    }
+    // SAFETY: the title's array of `count` page numbers, readable (checked just now).
+    let frames = unsafe { std::slice::from_raw_parts(pages as *const u64, count) };
+    xsemu_memory::core_view::CoreView::map(frames).ok()
 }
 
 fn writable(address: u64, len: usize) -> bool {

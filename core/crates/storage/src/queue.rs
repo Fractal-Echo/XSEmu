@@ -198,6 +198,7 @@ impl QueueState {
                     enqueued: e.enqueued,
                     times: stats::Times::submitted(e.enqueued, submitted),
                     writing: None,
+                    view: None,
                 }),
                 Err(hr) => failed.push((n, hr, e)),
             }

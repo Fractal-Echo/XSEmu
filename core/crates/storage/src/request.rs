@@ -1,8 +1,9 @@
 //! One request, checked the way the console checks it, then planned: where its bytes come from and
 //! what happens to them on the way to the destination. What the Core can't do yet is refused by
-//! name, never guessed: BCPack without the format's tables (and BC2, always), swizzling and
-//! physical pages fail the request with `E_NOTIMPL`, and each kind is counted ([`Refusals`]) for
-//! the log and the overlay.
+//! name, never guessed: BCPack without the format's tables (and BC2, always), swizzling and a
+//! source in physical pages fail the request with `E_NOTIMPL`, and each kind is counted
+//! ([`Refusals`]) for the log and the overlay. A destination in physical pages is written through
+//! a view of them at an address of the Core's own (`xsemu_memory::core_view`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -42,8 +43,11 @@ pub struct Plan {
     pub source: Source,
     pub source_size: u32,
     pub transform: Transform,
+    /// The destination's address, or with `destination_page_offset` its array of physical pages.
     pub destination: u64,
     pub destination_size: u32,
+    /// For a destination in physical pages, where in the first page it starts.
+    pub destination_page_offset: Option<u32>,
 }
 
 /// Why a request doesn't run.
@@ -65,10 +69,9 @@ impl Fails {
 }
 
 /// The kinds of request the Core refuses, by index: BCPack BC1 to BC7, the four swizzle modes,
-/// then a destination and a source of physical pages.
-pub const REFUSED_KINDS: usize = BCPACK_MODES.len() + SWIZZLE_MODES.len() + 2;
-const DESTINATION_PAGES: usize = BCPACK_MODES.len() + SWIZZLE_MODES.len();
-const SOURCE_PAGES: usize = DESTINATION_PAGES + 1;
+/// then a source of physical pages.
+pub const REFUSED_KINDS: usize = BCPACK_MODES.len() + SWIZZLE_MODES.len() + 1;
+const SOURCE_PAGES: usize = BCPACK_MODES.len() + SWIZZLE_MODES.len();
 
 /// The refused kinds one request asks for, as a set of bits by index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,8 +87,7 @@ impl Refused {
 pub fn refused_name(kind: usize) -> String {
     match kind {
         k if k < BCPACK_MODES.len() => format!("BCPack {}", BCPACK_MODES[k]),
-        k if k < DESTINATION_PAGES => format!("swizzle {}", SWIZZLE_MODES[k - BCPACK_MODES.len()]),
-        DESTINATION_PAGES => "destination in physical pages".into(),
+        k if k < SOURCE_PAGES => format!("swizzle {}", SWIZZLE_MODES[k - BCPACK_MODES.len()]),
         _ => "source in physical pages".into(),
     }
 }
@@ -129,9 +131,6 @@ pub fn plan(r: &Request, queue_source: u64, bcpack: u8) -> Result<Plan, Fails> {
     if o.swizzle != 0 {
         refused |= 1 << (BCPACK_MODES.len() + usize::from(o.swizzle) - 1);
     }
-    if o.destination_pages {
-        refused |= 1 << DESTINATION_PAGES;
-    }
     if o.source_pages {
         refused |= 1 << SOURCE_PAGES;
     }
@@ -149,6 +148,7 @@ pub fn plan(r: &Request, queue_source: u64, bcpack: u8) -> Result<Plan, Fails> {
         },
         destination: r.destination,
         destination_size: r.destination_size,
+        destination_page_offset: o.destination_pages.then_some(r.destination_page_offset as u32 & 0xffff),
     })
 }
 
@@ -265,21 +265,21 @@ mod tests {
         let r = Request { options: 1 | 7 << 1 | 2 << 5, destination_size: 64, intermediate_size: 32, ..file(16) };
         let Err(Fails::Refused(refused)) = plan(&r, SOURCE_FILE, 0) else { panic!("refused") };
         assert_eq!(Fails::Refused(refused).hresult(), E_NOTIMPL);
-        let paged = Request { options: 1 << 21 | 1 << 22 | 1 << 23, ..file(16) };
+        let paged = Request { options: 1 << 22 | 1 << 23, ..file(16) };
         let Err(Fails::Refused(pages)) = plan(&paged, SOURCE_MEMORY, 0) else { panic!("refused") };
         let counts = Refusals::new();
         counts.count(refused);
         counts.count(refused);
         counts.count(pages);
         let names: Vec<_> = counts.counts();
-        assert_eq!(
-            names,
-            [
-                ("BCPack BC7".to_owned(), 2),
-                ("swizzle 4K+4K+24K".to_owned(), 2),
-                ("destination in physical pages".to_owned(), 1),
-                ("source in physical pages".to_owned(), 1)
-            ]
-        );
+        assert_eq!(names, [("BCPack BC7".to_owned(), 2), ("swizzle 4K+4K+24K".to_owned(), 2), ("source in physical pages".to_owned(), 1)]);
+    }
+
+    #[test]
+    fn a_destination_in_physical_pages_is_planned_with_its_offset() {
+        let r = Request { options: 1 << 21, destination_page_offset: 0x1_2340, ..file(16) };
+        let p = plan(&r, SOURCE_FILE, 0).unwrap();
+        assert_eq!((p.destination, p.destination_page_offset), (0x1000, Some(0x2340)), "the page array and the low 16 bits");
+        assert_eq!(plan(&file(16), SOURCE_FILE, 0).unwrap().destination_page_offset, None);
     }
 }

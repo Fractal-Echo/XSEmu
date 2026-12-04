@@ -6,6 +6,7 @@
 
 pub mod commit;
 pub mod console;
+pub mod core_view;
 pub mod pages;
 pub mod profile;
 mod protect;

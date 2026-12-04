@@ -1744,6 +1744,34 @@ mod tests {
         assert_eq!(xmem_free_physical_pages(1, page.as_ptr()), 1);
     }
 
+    /// DirectStorage writes a destination in physical pages through a view of the Core's own: the
+    /// bytes land in the title's pages, in the order given, and write tracking counts the write
+    /// at the title's watched address of them, mapped with no CPU access as titles map them.
+    #[test]
+    fn physical_pages_written_through_a_core_view_are_written_at_the_titles_addresses() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut count = 2usize;
+        let mut pages = [0u64; 2];
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, pages.as_mut_ptr()), 1);
+        let at = mappable(0x2_0000, MEM_64K_PAGES, 0x01 | GPU_RW);
+        assert_eq!(xmem_map_physical_pages(at as *mut c_void, 2, pages.as_ptr()) as u64, at);
+        watch::arm(at + PAGE, 0x1000);
+        let _ = watch::take_written(at, 2 * PAGE);
+        {
+            let view = xsemu_memory::core_view::CoreView::map(&[pages[1], pages[0]]).unwrap();
+            let held = watch::writing(view.base(), 0x1000);
+            // SAFETY: the view's first page, the title's second, committed and writable.
+            unsafe { (view.base() as *mut u64).write(77) };
+            drop(held);
+        }
+        assert_eq!(read(at + PAGE), 77, "the view's first page is the title's second");
+        assert_eq!(watch::take_written(at + PAGE, 0x1000), [at + PAGE], "seen at the watched address");
+        assert!(xsemu_memory::core_view::CoreView::map(&[pages[0] + 1]).is_err(), "not a page's first frame");
+        watch::disarm(at + PAGE, 0x1000);
+        assert_eq!(virtual_free(at as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(xmem_free_physical_pages(2, pages.as_ptr()), 1);
+    }
+
     /// A batch that can't be applied whole changes nothing, and names the first page that failed;
     /// one the host refuses partway gets the pages done before it back.
     #[test]

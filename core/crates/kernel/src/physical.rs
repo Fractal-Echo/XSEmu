@@ -44,9 +44,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
-    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, SEC_COMMIT, SEC_RESERVE,
-    UnmapViewOfFile2, VIRTUAL_FREE_TYPE, VirtualAlloc, VirtualFree, VirtualQuery,
+    CreateFileMappingW, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
+    MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS,
+    PAGE_READWRITE, SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VIRTUAL_FREE_TYPE, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::PCWSTR;
@@ -240,6 +240,7 @@ impl Physical {
             first = start + pool.pages;
         }
         let bytes = pages * PAGE;
+        install_core_views();
         let on_use = owner == Owner::TitleHeap && ON_USE.load(Ordering::Relaxed);
         if on_use {
             on_use::install();
@@ -627,6 +628,62 @@ impl Physical {
         }
     }
 
+    /// Maps the title's `pages` (64 KiB page numbers), in order, at a placeholder of the Core's own,
+    /// each page committed: the address, or the host's error. Write tracking learns each page as
+    /// an address of its memory.
+    fn core_view(&mut self, pages: &[u64]) -> Result<u64, u32> {
+        let len = pages.len() as u64 * PAGE;
+        // SAFETY: reserves a placeholder of the Core's own, as long as the pages.
+        let base = unsafe { VirtualAlloc2(None, None, len as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None) } as u64;
+        if base == 0 {
+            return Err(last_error());
+        }
+        for (i, &page) in pages.iter().enumerate() {
+            let at = base + i as u64 * PAGE;
+            let mapped = self.core_view_page(at, page, i + 1 < pages.len());
+            if let Err(code) = mapped {
+                release_core_view(base, i as u64, pages.len() as u64);
+                return Err(code);
+            }
+        }
+        Ok(base)
+    }
+
+    /// Maps `page` at `at`, the start of the placeholder left of a core view, splitting the rest
+    /// off first when `more` follow, and commits it.
+    fn core_view_page(&mut self, at: u64, page: u64, more: bool) -> Result<(), u32> {
+        let (first, n) = self.pool_of(page).ok_or(ERROR_INVALID_PARAMETER)?;
+        if !self.pools[&first].is_used(n) {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        if more {
+            // SAFETY: splits the page at `at` off the placeholder the view is being mapped into.
+            unsafe { VirtualFree(at as *mut c_void, PAGE as usize, VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | MEM_PRESERVE_PLACEHOLDER.0)) }
+                .map_err(|_| last_error())?;
+        }
+        let pool = &self.pools[&first];
+        // SAFETY: replaces the placeholder at `at`, one page, with a view of the pool's page.
+        let view = unsafe {
+            MapViewOfFile3(
+                HANDLE(pool.section as *mut c_void),
+                Some(GetCurrentProcess()),
+                Some(at as *const c_void),
+                n * PAGE,
+                PAGE as usize,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE.0,
+                None,
+            )
+        };
+        if view.Value.is_null() {
+            return Err(last_error());
+        }
+        let id = pool.id;
+        let backed = self.back_section(id, n * PAGE, PAGE, at);
+        watch::mapped(at, PAGE, page * PAGE);
+        backed
+    }
+
     /// Commits bytes `[offset, offset + len)` of the section `id`, mapped at `via`, that aren't yet.
     fn back_section(&mut self, id: u64, offset: u64, len: u64, via: u64) -> Result<(), u32> {
         let Some((&base, pool)) = self.pools.iter_mut().find(|(_, p)| p.id == id) else { return Ok(()) };
@@ -684,6 +741,39 @@ pub fn view_at(address: u64) -> Option<(u64, u32)> {
     let (&at, view) = p.views.range(..=address).next_back()?;
     (address < at + view.pages * PAGE).then_some((at + view.pages * PAGE, view.protect))
 }
+
+/// Unmaps the first `mapped` pages of the core view at `base`, `pages` long, and frees the rest of
+/// its placeholder.
+fn release_core_view(base: u64, mapped: u64, pages: u64) {
+    for i in 0..mapped {
+        let at = base + i * PAGE;
+        watch::unmapped(at, PAGE);
+        // SAFETY: a view `core_view` mapped at `at`.
+        let _ =
+            unsafe { UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, Default::default()) };
+    }
+    if mapped < pages {
+        // SAFETY: the rest of the placeholder `core_view` reserved, never mapped.
+        let _ = unsafe { VirtualFree((base + mapped * PAGE) as *mut c_void, 0, MEM_RELEASE) };
+    }
+}
+
+/// Sets the hooks [`xsemu_memory::core_view`] calls, once.
+fn install_core_views() {
+    static SET: std::sync::Once = std::sync::Once::new();
+    SET.call_once(|| {
+        xsemu_memory::core_view::set(xsemu_memory::core_view::Hooks {
+            map: |frames| {
+                let pages: Option<Vec<u64>> = frames.iter().map(|&f| f.is_multiple_of(FRAMES).then_some(f / FRAMES)).collect();
+                physical().core_view(&pages.ok_or(ERROR_INVALID_PARAMETER)?)
+            },
+            unmap: |base, pages| release_core_view(base, pages, pages),
+        });
+    });
+}
+
+/// The console's 4 KiB frames in one of these pages.
+const FRAMES: u64 = PAGE / 0x1000;
 
 /// Committing on use: the hooks [`xsemu_memory::commit`] calls, and the fault handler.
 mod on_use {
