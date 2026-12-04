@@ -1,8 +1,9 @@
-//! DPP: a VOP1 or VOP2 operation's first source read from another lane of its row of 16 (DPP16) or its group of 8
+//! DPP: a VOP1, VOP2 or VOPC operation's first source read from another lane of its row of 16 (DPP16) or its group of 8
 //! (DPP8), as RDNA2 does it. DPP16's control picks the source lane (`quad_perm`, `row_shl`, `row_shr`, `row_ror`,
 //! `row_mirror`, `row_half_mirror`, `row_share`, `row_xmask`). A source past the row's ends, or one off in EXEC without
 //! `fetch_inactive`, is invalid: with `bound_ctrl` it reads 0, else the lane isn't written. A lane whose row is off in
-//! `row_mask`, or whose bank of four lanes is off in `bank_mask`, isn't written. DPP8 picks each lane of 8 by a 3-bit
+//! `row_mask`, or whose bank of four lanes is off in `bank_mask`, isn't written: a compare there writes 0 to its lane's
+//! bit (to EXEC's for `v_cmpx`), as a lane off in EXEC does. DPP8 picks each lane of 8 by a 3-bit
 //! selector and writes every lane in EXEC, an inactive source reading 0 without `fetch_inactive`. Neither leaves its 16
 //! lanes, so every layout finds the source in its own host wave, at the host lane it reads with `WaveReadLaneAt`; an
 //! invalid source's lane is kept within the row too (a lane past the wave removes WARP's device).

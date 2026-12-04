@@ -549,6 +549,17 @@ impl Asm {
     /// `srsrc` and the S# at `ssamp`.
     #[allow(clippy::too_many_arguments)]
     pub fn image(&mut self, name: &str, vdata: u8, vaddr: u8, srsrc: u8, ssamp: u8, dmask: u8, dim: u8) {
+        self.mimg(name, vdata, vaddr, srsrc, ssamp, dmask, dim, false);
+    }
+
+    /// [`Self::image`] with A16 addresses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn image_a16(&mut self, name: &str, vdata: u8, vaddr: u8, srsrc: u8, ssamp: u8, dmask: u8, dim: u8) {
+        self.mimg(name, vdata, vaddr, srsrc, ssamp, dmask, dim, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mimg(&mut self, name: &str, vdata: u8, vaddr: u8, srsrc: u8, ssamp: u8, dmask: u8, dim: u8, a16: bool) {
         let m = crate::isa::Mimg {
             dmask,
             dim,
@@ -559,7 +570,7 @@ impl Asm {
             r128: false,
             tfe: false,
             lwe: false,
-            a16: false,
+            a16,
             d16: false,
             vaddr: vec![vaddr],
             nsa: false,
@@ -696,11 +707,15 @@ impl Asm {
         self.inst(o, Fields::Valu(v));
     }
 
-    /// A VOP1 or VOP2 operation whose source 0 is read through `dpp`.
+    /// A VOP1, VOP2 or VOPC operation whose source 0 is read through `dpp` (a compare into VCC, `v_cmpx` into EXEC).
     pub fn dpp(&mut self, name: &str, vdst: u8, src: &[Operand], dpp: crate::isa::Dpp) {
         let o = op(name);
-        let enc = if o.format() == crate::isa::Format::Vop1 { ValuEnc::Vop1 } else { ValuEnc::Vop2 };
-        let mut v = Valu { enc: Some(enc), vdst, dpp: Some(dpp), ..Valu::default() };
+        let (enc, sdst) = match o.format() {
+            crate::isa::Format::Vop1 => (ValuEnc::Vop1, None),
+            crate::isa::Format::Vopc => (ValuEnc::Vopc, Some(if name.starts_with("v_cmpx") { Operand::ExecLo } else { Operand::VccLo })),
+            _ => (ValuEnc::Vop2, None),
+        };
+        let mut v = Valu { enc: Some(enc), vdst, sdst, dpp: Some(dpp), ..Valu::default() };
         for (i, s) in src.iter().enumerate() {
             v.src[i] = Some(*s);
         }
@@ -890,6 +905,7 @@ fn memory_cases() -> Vec<Case> {
         .chain(f16_cases())
         .chain(f16_transcendental_cases())
         .chain(packed_cases())
+        .chain(rounding_cases())
         .chain(format_cases())
         .collect()
 }
@@ -2340,6 +2356,95 @@ fn packed_cases() -> Vec<Case> {
         .collect()
 }
 
+/// The f16 results that round, under each fp16 rounding `s_round_mode` sets ([`ROUNDINGS`], in that order): adds,
+/// subtractions (an exact zero among them), a multiply, fused multiply-adds, conversions from fp32 and from integers,
+/// `v_ldexp_f16`, `v_fma_mixlo_f16` and packed adds and fmas, on the hashed halves and spread fp32 values of
+/// [`f16_cases`], and two mixes whose exact sum is just below 32768, which an fp32 sum would round to it: one of
+/// halves (32768 * 1 - 2^-24) and one of fp32 values (32768 * 1 - 2^-30), and a mix of three fp32 sources of every
+/// exponent (the hashed halves' dwords). Last, past a branch whose two paths both leave rounding toward zero, the first of them again.
+fn rounding_cases() -> Vec<Case> {
+    use Operand::*;
+    let (s, v) = (Sgpr, Vgpr);
+    let mut a = Asm::new();
+    for (r, k) in [(1, 0x9E37_79B9u32), (2, 0x85EB_CA6B), (3, 0xC2B2_AE35)] {
+        a.v("v_mul_lo_u32", r, &[v(0), Literal(k)]);
+        a.v("v_and_b32", r, &[Literal(0xFBFF_FBFF), v(r)]);
+    }
+    a.v("v_subrev_nc_u32", 4, &[Int(32), v(0)]);
+    a.v("v_cvt_f32_i32", 5, &[v(2)]);
+    a.v("v_subrev_nc_u32", 6, &[Int(40), v(0)]);
+    a.v("v_ldexp_f32", 5, &[v(5), v(6)]);
+    for (r, k) in [(6, 0x4700_0000), (7, 0x7800), (8, 0x3C00), (9, 0x8001)] {
+        a.v("v_mov_b32", r, &[Literal(k)]);
+    }
+    let (x, y, z, w) = (v(1), v(2), v(3), v(5));
+    let first = 10u8;
+    let last = first + (ROUNDINGS.len() * ROUNDED) as u8;
+    for d in first..=last {
+        a.v("v_mov_b32", d, &[z]);
+    }
+    let packed = |a: &mut Asm, name: &str, vdst: u8, src: &[Operand], opsel_hi: u8, neg: u8| {
+        let mut valu = Valu { enc: Some(ValuEnc::Vop3p), vdst, opsel_hi, neg, neg_hi: neg, ..Valu::default() };
+        for (i, s) in src.iter().enumerate() {
+            valu.src[i] = Some(*s);
+        }
+        a.inst(op(name), Fields::Valu(valu));
+    };
+    let mut d = first;
+    for mode in ROUNDINGS {
+        a.inst(op("s_round_mode"), Fields::Sopp { simm16: mode });
+        a.v("v_add_f16", d, &[x, y]);
+        a.v("v_sub_f16", d + 1, &[x, y]);
+        a.v("v_sub_f16", d + 2, &[x, x]);
+        a.v("v_mul_f16", d + 3, &[x, y]);
+        a.v3("v_fma_f16", d + 4, None, &[x, y, z], 0, 0);
+        a.v("v_cvt_f16_f32", d + 5, &[w]);
+        a.v("v_cvt_f16_i16", d + 6, &[x]);
+        a.v3("v_ldexp_f16", d + 7, None, &[x, v(4)], 0, 0);
+        packed(&mut a, "v_fma_mixlo_f16", d + 8, &[x, w, z], 0b101, 0);
+        packed(&mut a, "v_pk_add_f16", d + 9, &[x, y], 0b11, 0);
+        packed(&mut a, "v_pk_fma_f16", d + 10, &[x, y, z], 0b111, 0);
+        packed(&mut a, "v_pk_add_f16", d + 11, &[x, x], 0b11, 0b10);
+        packed(&mut a, "v_fma_mixlo_f16", d + 12, &[v(7), v(8), v(9)], 0b111, 0);
+        packed(&mut a, "v_fma_mixlo_f16", d + 13, &[v(6), Float(crate::isa::InlineFloat::One), Literal(0xB080_0000)], 0, 0);
+        packed(&mut a, "v_fma_mixhi_f16", d + 14, &[w, y, x], 0, 0);
+        d += ROUNDED as u8;
+    }
+    let join = a.label();
+    a.inst(op("s_round_mode"), Fields::Sopp { simm16: 0xC });
+    a.sop1("s_mov_b32", s(20), Int(1));
+    a.sopc("s_cmp_eq_u32", s(20), Int(1));
+    a.branch("s_cbranch_scc1", join);
+    a.inst(op("s_round_mode"), Fields::Sopp { simm16: 0xC });
+    a.place(join);
+    a.v("v_add_f16", last, &[x, y]);
+    let code = a.finish();
+    let dump: Vec<Operand> = (first..=last).map(v).collect();
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| Case {
+            pixel: None,
+            name: format!("rounding-{}", wave.lanes()),
+            code: code.clone(),
+            wave,
+            threads: 64,
+            groups: 1,
+            user_data: Vec::new(),
+            floats: vec![false; dump.len()],
+            dump: dump.clone(),
+            memory: Vec::new(),
+            images: Vec::new(),
+        })
+        .collect()
+}
+
+/// The `s_round_mode` values [`rounding_cases`] runs under: fp16 toward zero, toward +infinity, toward -infinity, to
+/// nearest even (fp32 to nearest even in each).
+pub const ROUNDINGS: [u16; 4] = [0xC, 0x4, 0x8, 0x0];
+
+/// How many results [`rounding_cases`] has under each rounding.
+pub const ROUNDED: usize = 15;
+
 /// Whether exact `r` is at least 1/16 of a half's unit from the midpoints between halves (and, with `away_from_0`, at
 /// least 1/16 from 0); `None` past the halves' range.
 fn clear_of_midpoints(r: f64, away_from_0: bool) -> Option<bool> {
@@ -2611,7 +2716,7 @@ fn dpp_cases() -> Vec<Case> {
         .map(|(wave, name, pairs)| {
             let mut a = Asm::new();
             a.v("v_mul_lo_u32", 1, &[Vgpr(0), Literal(0x0101_0101)]);
-            for k in 0..dpps.len() as u8 {
+            for k in 0..dpps.len() as u8 + 2 {
                 a.v("v_mov_b32", 2 + k, &[Literal(0xDEAD_0000)]);
             }
             a.sop1("s_mov_b32", ExecLo, Literal(exec as u32));
@@ -2621,10 +2726,18 @@ fn dpp_cases() -> Vec<Case> {
             for (k, d) in dpps.iter().enumerate() {
                 a.dpp("v_mov_b32", 2 + k as u8, &[Vgpr(1)], *d);
             }
+            let (compared, kept) = (2 + dpps.len() as u8, 3 + dpps.len() as u8);
+            a.dpp("v_cmp_lt_f32", 0, &[Vgpr(1), Vgpr(1)], row(0x1B, false, false, 0b0101, 0b1010));
+            a.v3("v_cndmask_b32", compared, None, &[Int(0), Int(1), VccLo], 0, 0);
+            let b = if wave == Wave::W64 { "b64" } else { "b32" };
+            a.sop1(&format!("s_mov_{b}"), Sgpr(40), ExecLo);
+            a.dpp("v_cmpx_lt_f32", 0, &[Vgpr(1), Vgpr(1)], row(0x103, false, true, 0xF, 0xF));
+            a.v("v_mov_b32", kept, &[Int(1)]);
+            a.sop1(&format!("s_mov_{b}"), ExecLo, Sgpr(40));
             if pairs {
                 a.v("v_readlane_b32", 30, &[Vgpr(1), Int(40)]);
             }
-            let dump: Vec<Operand> = (1..2 + dpps.len() as u8).map(Vgpr).collect();
+            let dump: Vec<Operand> = (1..4 + dpps.len() as u8).map(Vgpr).collect();
             Case {
                 pixel: None,
                 name: name.into(),
@@ -3146,7 +3259,8 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// (also of the integer image), `image_sample_b` and `image_sample_d` of the 2D array; and `image_sample` and
 /// `image_sample_b` (at levels -1 and 0.5: a constant V and half the U above) beside a store (out of the image) through
 /// a T# read at an SGPR offset that names the stored image, filtered in the shader through its write view (bilinear
-/// either way, as the reference has no derivatives to pick a level with).
+/// either way, as the reference has no derivatives to pick a level with); last, the first three again with A16
+/// addresses (the bias a half in its own VGPR, the derivatives 32-bit).
 /// Then D16 and A16 loads and stores (of fewer than four channels, the rest written as 0) of unorm, uint and float
 /// images. Then samples through T#s read at SGPR offsets beside a store (out of the image, so the texels stay as filled):
 /// one names the stored image, filtered in the shader through its write view (bilinear with clamp, point with wrap,
@@ -3182,14 +3296,17 @@ fn image(k: u64, format: u32, dim: u8, size: [u32; 3], written: bool) -> Image {
 /// level 0, at a level and from the quad's derivatives, and less or equal point), and each face alone
 /// where the S# disables the cube wrap (with clamp, with wrap and mirror, with an opaque white border); and of a third
 /// cube only read, through the read view, point at texel centres. Then gathers with 6-bit texel offsets over the whole range (wrapping), at
-/// level 0 and at a level the program sets to the constant 0, plain and compared, and compared samples of a 2D array.
+/// level 0 and at a level the program sets to the constant 0, plain and compared, and compared samples of a 2D array;
+/// then a compared gather with offsets, a compared sample at a level and a gather with offsets at level 0 again with A16
+/// addresses, the offsets and the reference still 32-bit.
 /// Last, in two groups, T#s loaded on paths each group takes differently ([`descriptor_paths`]), a load's and a store's,
 /// and one split across two loads; then T#s spilled to VGPR lanes and read back, one loaded once and one on each path.
 /// Then `image_get_lod` in a compute program's quads, each quad's coordinates a texel step of 0.5, 1, 2 or 4 apart: of a
 /// 2D image of four levels and a 1D image with BASE_LEVEL 1, through an S# clamping to [0.5, 2.25]; of the 2D image
 /// with the steps half as far in y, through that S# and an anisotropic one (2x, so the level drops by 1); of a 2D
 /// array through an S# that forces unnormalized coordinates and has no mip filter; through an S# with a LOD bias of
-/// -1; and with the steps a quarter as far in y through a 16x anisotropic S# (a ratio of exactly 4).
+/// -1; and with the steps a quarter as far in y through a 16x anisotropic S# (a ratio of exactly 4); then three of
+/// those again with A16 coordinates.
 fn image_cases() -> Vec<Case> {
     use Operand::*;
     let v = Vgpr;
@@ -3203,6 +3320,11 @@ fn image_cases() -> Vec<Case> {
         a.v("v_and_b32", 1, &[Int(7), v(0)]);
         a.v("v_lshrrev_b32", 2, &[Int(3), v(0)]);
         a.v("v_lshrrev_b32", 3, &[Int(4), v(0)]);
+    };
+    let pack = |a: &mut Asm, d: u8, x: Operand, y: Operand| {
+        a.v("v_cvt_f16_f32", 254, &[x]);
+        a.v("v_cvt_f16_f32", 255, &[y]);
+        a.v("v_pack_b32_f16", d, &[v(254), v(255)]);
     };
     let mut out = Vec::new();
     for wave in [Wave::W32, Wave::W64] {
@@ -3394,8 +3516,19 @@ fn image_cases() -> Vec<Case> {
         a.v("v_mov_b32", 80, &[Literal(1.5f32.to_bits())]);
         a.image("image_sample", 72, 81, 64, 52, 0xF, 1);
         a.image("image_sample_b", 76, 80, 64, 52, 0xF, 1);
-        let dump: Vec<Operand> = (4..20).chain(72..80).map(v).collect();
-        let floats = (4..20).map(|r| r < 16).chain([true; 8]).collect();
+        pack(&mut a, 84, v(42), v(43));
+        a.v("v_mov_b32", 86, &[Literal(0x3E00)]);
+        a.v("v_mov_b32", 87, &[v(84)]);
+        for k in 0..4 {
+            a.v("v_mov_b32", 88 + k, &[v(64 + k)]);
+        }
+        a.v("v_mov_b32", 92, &[v(84)]);
+        pack(&mut a, 93, v(48), Int(0));
+        a.image_a16("image_sample", 100, 84, 8, 48, 0xF, 1);
+        a.image_a16("image_sample_b", 104, 86, 8, 52, 0xF, 1);
+        a.image_a16("image_sample_d", 108, 88, 24, 52, 0xF, 5);
+        let dump: Vec<Operand> = (4..20).chain(72..80).chain(100..112).map(v).collect();
+        let floats = (4..20).map(|r| r < 16).chain([true; 20]).collect();
         let mut case = image_case(format!("image-samples-derived-{wave:?}"), wave, a.finish(), images, dump, floats);
         case.pixel = Some(Pixels { input_addr: 1 << 15, ..Default::default() });
         case.threads = crate::translate::PIXEL_DUMP_WIDTH;
@@ -3778,7 +3911,20 @@ fn image_cases() -> Vec<Case> {
         a.image("image_sample_c_l", 29, 74, 16, 60, 0x1, 5);
         a.image("image_sample_c", 30, 56, 16, 60, 0x1, 5);
         a.image("image_sample", 31, 42, 8, 52, 0xF, 1);
-        let dump: Vec<Operand> = (4..35).map(v).collect();
+        a.v("v_mov_b32", 114, &[v(40)]);
+        a.v("v_mov_b32", 115, &[v(41)]);
+        pack(&mut a, 116, v(42), v(43));
+        pack(&mut a, 117, v(44), Int(0));
+        a.v("v_mov_b32", 124, &[v(41)]);
+        a.v("v_mov_b32", 125, &[v(116)]);
+        pack(&mut a, 126, v(44), Literal(2.5f32.to_bits()));
+        a.v("v_mov_b32", 128, &[v(40)]);
+        a.v("v_mov_b32", 129, &[v(116)]);
+        a.v("v_mov_b32", 130, &[Literal(0x8000)]);
+        a.image_a16("image_gather4_c_lz_o", 120, 114, 16, 56, 0x1, 5);
+        a.image_a16("image_sample_c_l", 127, 124, 16, 60, 0x1, 5);
+        a.image_a16("image_gather4_l_o", 132, 128, 8, 52, 0x8, 1);
+        let dump: Vec<Operand> = (4..35).chain(120..124).chain([127]).chain(132..136).map(v).collect();
         let floats = vec![true; dump.len()];
         out.push(image_case(format!("image-offsets-and-compares-{wave:?}"), wave, a.finish(), images, dump, floats));
 
@@ -3819,8 +3965,13 @@ fn image_cases() -> Vec<Case> {
         a.image("image_get_lod", 11, 20, 8, 56, 0x3, 5);
         a.image("image_get_lod", 13, 20, 8, 60, 0x3, 1);
         a.image("image_get_lod", 15, 27, 8, 64, 0x2, 1);
-        let dump: Vec<Operand> = (4..16).map(v).collect();
-        out.push(image_case(format!("image-lod-queries-{wave:?}"), wave, a.finish(), images, dump, vec![true; 12]));
+        pack(&mut a, 30, v(20), v(21));
+        pack(&mut a, 31, v(24), v(25));
+        a.image_a16("image_get_lod", 32, 30, 8, 48, 0x3, 1);
+        a.image_a16("image_get_lod", 34, 31, 8, 52, 0x3, 1);
+        a.image_a16("image_get_lod", 36, 30, 8, 56, 0x3, 5);
+        let dump: Vec<Operand> = (4..16).chain(32..38).map(v).collect();
+        out.push(image_case(format!("image-lod-queries-{wave:?}"), wave, a.finish(), images, dump, vec![true; 18]));
 
         let images = vec![image(0, 20, 1, [8, 8, 1], true), image(1, 21, 1, [8, 8, 1], true), image(2, 22, 1, [8, 8, 1], true)];
         let mut a = Asm::new();

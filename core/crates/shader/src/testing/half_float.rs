@@ -1,5 +1,7 @@
 //! The reference's halves: f16 bits to fp32 and back, and the f16 operations on widened values, computed exactly in
-//! fp64 where one fp32 operation wouldn't round correctly, then rounded to the nearest even half.
+//! fp64 where one fp32 operation wouldn't round correctly (a fused multiply-add's sum rounded to odd), then rounded to
+//! a half by the float mode's fp16 rounding (`MODE` bits 2-3: to nearest even, toward +infinity, toward -infinity,
+//! toward zero).
 
 /// The fp32 value of half bits `h`.
 pub fn widen(h: u16) -> f32 {
@@ -12,37 +14,78 @@ pub fn widen(h: u16) -> f32 {
     }
 }
 
-/// The half nearest `x`, ties to even: a multiple of the half's unit at `x`'s binade, counted in fp64, where every
-/// value here is exact. A NaN keeps the top 9 bits of an fp32 payload and is quieted.
+/// The half nearest `x`, ties to even.
 pub fn narrow(x: f64) -> u16 {
+    round(x, 0)
+}
+
+/// `x` rounded to a half by the two-bit rounding `mode`: a multiple of the half's unit at `x`'s binade, counted in fp64,
+/// where every value here is exact. Rounding to nearest even takes `x` from 65520 up to infinity; a directed rounding
+/// takes a finite `x` past 65504 to infinity when it rounds away from zero and to 65504 otherwise. A NaN keeps the top 9
+/// bits of an fp32 payload and is quieted.
+pub fn round(x: f64, mode: u32) -> u16 {
     let sign = if x.is_sign_negative() { 0x8000 } else { 0 };
     if x.is_nan() {
         return sign | 0x7E00 | ((x as f32).to_bits() >> 13 & 0x1FF) as u16;
     }
+    let away = match mode & 3 {
+        1 => sign == 0,
+        2 => sign != 0,
+        _ => false,
+    };
     let a = x.abs();
-    if a >= 65520.0 {
+    if mode & 3 == 0 && a >= 65520.0 {
         return sign | 0x7C00;
+    }
+    if mode & 3 != 0 && a > 65504.0 {
+        return sign | if away || a.is_infinite() { 0x7C00 } else { 0x7BFF };
     }
     let binade = ((a.to_bits() >> 52) & 0x7FF) as i32 - 1023;
     let normal = a >= 2f64.powi(-14);
     let unit = if normal { 2f64.powi(binade - 10) } else { 2f64.powi(-24) };
     let n = a / unit;
     let (whole, rest) = (n.floor(), n - n.floor());
-    let n = if rest > 0.5 || (rest == 0.5 && whole % 2.0 == 1.0) { whole + 1.0 } else { whole } as u16;
+    let up = match mode & 3 {
+        0 => rest > 0.5 || (rest == 0.5 && whole % 2.0 == 1.0),
+        _ => away && rest > 0.0,
+    };
+    let n = if up { whole + 1.0 } else { whole } as u16;
     sign | if normal { (((binade + 15) as u16) << 10) + (n - 1024) } else { n }
 }
 
+/// `p + c` rounded to odd in fp64, where `p` is exact: an inexact sum (its error found by Knuth's two-sum) with an even
+/// last bit steps one unit toward the error, so rounding it to a half rounds as rounding the exact sum would.
+pub fn odd_sum(p: f64, c: f64) -> f64 {
+    let s = p + c;
+    let bb = s - p;
+    let err = (p - (s - bb)) + (c - bb);
+    if err == 0.0 || !s.is_finite() || s.to_bits() & 1 == 1 {
+        return s;
+    }
+    let toward = if (err < 0.0) == (s < 0.0) { 1 } else { -1i64 };
+    f64::from_bits((s.to_bits() as i64 + toward) as u64)
+}
+
+/// `s`, a sum of `p` and `c`, with an exact zero's sign as IEEE 754 gives it under the rounding `mode`: toward
+/// -infinity -0 unless both terms are +0 (the host's sum is +0 then, or -0 for two -0s, as every other rounding has it).
+pub fn zero_sign(s: f64, p: f64, c: f64, mode: u32) -> f64 {
+    if mode & 3 == 2 && s == 0.0 && (p.is_sign_negative() || c.is_sign_negative()) { -0.0 } else { s }
+}
+
 /// An f16 operation on widened sources `s`, its bits, with `d` the destination's old half and `k` the constant of the
-/// `k` forms; `None` for one this doesn't take.
-pub fn op(name: &str, s: &[f32; 3], d: f32, k: f32, clamp: bool) -> Option<u16> {
+/// `k` forms, rounded by the two-bit rounding `mode`; `None` for one this doesn't take.
+pub fn op(name: &str, s: &[f32; 3], d: f32, k: f32, clamp: bool, mode: u32) -> Option<u16> {
     let (a, b, c) = (s[0], s[1], s[2]);
-    let fma = |x: f32, y: f32, z: f32| f64::from(x) * f64::from(y) + f64::from(z);
+    let fma = |x: f32, y: f32, z: f32| {
+        let (p, z) = (f64::from(x) * f64::from(y), f64::from(z));
+        zero_sign(odd_sum(p, z), p, z, mode)
+    };
     let med3 = |a: f32, b: f32, c: f32| max(min(a, b), min(max(a, b), c));
     let tau = std::f32::consts::TAU;
     let r: f64 = match &name[2..] {
-        "add_f16" => (a + b).into(),
-        "sub_f16" => (a - b).into(),
-        "subrev_f16" => (b - a).into(),
+        "add_f16" => fma(a, 1.0, b),
+        "sub_f16" => fma(b, -1.0, a),
+        "subrev_f16" => fma(a, -1.0, b),
         "mul_f16" => (a * b).into(),
         "fma_f16" => fma(a, b, c),
         "fmac_f16" => fma(a, b, d),
@@ -79,7 +122,7 @@ pub fn op(name: &str, s: &[f32; 3], d: f32, k: f32, clamp: bool) -> Option<u16> 
         _ => return None,
     };
     let r = if clamp { saturate(r) } else { r };
-    Some(narrow(r))
+    Some(round(r, mode))
 }
 
 /// The smaller of `a` and `b`, -0 below +0.
@@ -219,13 +262,39 @@ mod tests {
     #[test]
     fn a_fused_multiply_add_rounds_once() {
         let (a, b, c) = (1.0 + 2f32.powi(-10), 1.0 + 2f32.powi(-10), -1.0);
-        assert_eq!(op("v_fma_f16", &[a, b, c], 0.0, 0.0, false), Some(narrow(2.0 * 2f64.powi(-10) + 2f64.powi(-20))));
+        assert_eq!(op("v_fma_f16", &[a, b, c], 0.0, 0.0, false, 0), Some(narrow(2.0 * 2f64.powi(-10) + 2f64.powi(-20))));
         let tiny = widen(0x0001);
-        assert_eq!(op("v_fma_f16", &[1.0 + 2f32.powi(-11) * 2.0, 1.0, tiny], 0.0, 0.0, false), Some(0x3C01));
+        assert_eq!(op("v_fma_f16", &[1.0 + 2f32.powi(-11) * 2.0, 1.0, tiny], 0.0, 0.0, false, 0), Some(0x3C01));
         assert_eq!(
-            op("v_fma_f16", &[1.5, 1.0 + 2f32.powi(-10), tiny], 0.0, 0.0, false),
+            op("v_fma_f16", &[1.5, 1.0 + 2f32.powi(-10), tiny], 0.0, 0.0, false, 0),
             Some(0x3E02),
             "the tiny term breaks the tie upward"
         );
+    }
+
+    #[test]
+    fn narrowing_rounds_by_each_mode() {
+        let p = |e: i32| 2f64.powi(e);
+        let x = 1.0 + 3.0 * p(-12);
+        assert_eq!([0, 1, 2, 3].map(|m| round(x, m)), [0x3C01, 0x3C01, 0x3C00, 0x3C00]);
+        assert_eq!([0, 1, 2, 3].map(|m| round(-x, m)), [0xBC01, 0xBC00, 0xBC01, 0xBC00]);
+        assert_eq!(
+            [round(65504.0, 1), round(65505.0, 1), round(65519.0, 3), round(1e9, 3), round(f64::INFINITY, 3)],
+            [0x7BFF, 0x7C00, 0x7BFF, 0x7BFF, 0x7C00]
+        );
+        assert_eq!([round(-1e9, 1), round(-1e9, 2), round(-65505.0, 3)], [0xFBFF, 0xFC00, 0xFBFF]);
+        assert_eq!([round(p(-30), 1), round(p(-30), 3), round(-p(-30), 1), round(-p(-30), 2)], [0x0001, 0x0000, 0x8000, 0x8001]);
+        assert_eq!([round(0.0, 1), round(-0.0, 2), round(p(-14) - p(-30), 1), round(p(-14) - p(-30), 3)], [0x0000, 0x8000, 0x0400, 0x03FF]);
+    }
+
+    #[test]
+    fn a_directed_sum_rounds_the_exact_value() {
+        let tiny = -widen(0x0001);
+        let add = |m| op("v_add_f16", &[32768.0, tiny, 0.0], 0.0, 0.0, false, m);
+        assert_eq!([0, 1, 2, 3].map(add), [Some(0x7800), Some(0x7800), Some(0x77FF), Some(0x77FF)]);
+        let sub = |m, a: f32| op("v_sub_f16", &[a, a, 0.0], 0.0, 0.0, false, m);
+        assert_eq!([sub(0, 1.0), sub(2, 1.0), sub(3, 1.0), sub(2, 0.0)], [Some(0x0000), Some(0x8000), Some(0x0000), Some(0x8000)]);
+        assert_eq!(op("v_add_f16", &[-0.0, -0.0, 0.0], 0.0, 0.0, false, 0), Some(0x8000));
+        assert_eq!(op("v_fma_f16", &[2.0, -0.0, 0.0], 0.0, 0.0, false, 2), Some(0x8000), "a -0 product");
     }
 }

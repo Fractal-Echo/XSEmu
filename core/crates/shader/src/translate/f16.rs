@@ -1,16 +1,19 @@
 //! The f16 VALU operations. An f16 source is the half `opsel` picks (the low one in VOP1 and VOP2), an inline float
 //! constant being its half-precision value (LLVM's `getInlineEncodingV216`: "for F16 instructions: corresponding
 //! half-precision float values in the LSBs, 0 in the MSBs"), with `abs` and `neg` on its sign bit. The host has no
-//! 16-bit floats, so a value is widened to fp32 exactly, computed there and narrowed back to the nearest even half in
-//! integer arithmetic, NaNs quieted with their payload's top bits kept. One fp32 operation and that rounding give the
-//! correctly rounded half for addition, subtraction, multiplication, division and square root (24 bits are at least
-//! 2 * 11 + 2); a fused multiply-add's sum is rounded to odd in fp32 first (its error found exactly), which narrows
-//! correctly too. The transcendental ones are the host's fp32 function, narrowed. fp16 denormals are kept: a program
-//! that flushes them is refused (`hwreg.rs`). The result goes to a half of the destination as `half.rs`'s do; `clamp`
-//! saturates it; output modifiers are refused but on `v_cvt_f32_f16`'s fp32 result. Under SDWA a source is the part it
-//! selects and the result goes to the part it names.
+//! 16-bit floats, so a value is widened to fp32 exactly, computed there and narrowed back to a half in integer
+//! arithmetic by the fp16 rounding the instruction runs under (`hwreg.rs`), NaNs quieted with their payload's top bits
+//! kept. Rounding to nearest even, one fp32 operation and that rounding give the correctly rounded half for addition,
+//! subtraction, multiplication, division and square root (24 bits are at least 2 * 11 + 2); a fused multiply-add's sum
+//! is rounded to odd in fp32 first (its error found exactly), which narrows correctly by every rounding, and under a
+//! directed rounding so is an addition's or a subtraction's (a product of halves is exact). The transcendental ones
+//! are the host's fp32 function, narrowed. fp16 denormals are kept: a program that flushes them is refused
+//! (`hwreg.rs`). The result goes to a half of the destination as `half.rs`'s do; `clamp` saturates it; output
+//! modifiers are refused but on `v_cvt_f32_f16`'s fp32 result. Under SDWA a source is the part it selects and the
+//! result goes to the part it names.
 
 use super::half::{int16, out16};
+use super::hwreg::Round;
 use super::vector::{acc_bits, read, source};
 use super::{Ctx, RN, Refusal, Result};
 use crate::dxil::{BinOp, CastOp, Pred, Value};
@@ -31,8 +34,32 @@ pub(super) fn takes(op: Op) -> bool {
 
 pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
     let name = op.name();
+    let exact = matches!(
+        name,
+        "v_min_f16"
+            | "v_max_f16"
+            | "v_min3_f16"
+            | "v_max3_f16"
+            | "v_med3_f16"
+            | "v_floor_f16"
+            | "v_ceil_f16"
+            | "v_trunc_f16"
+            | "v_rndne_f16"
+            | "v_frexp_mant_f16"
+    );
+    let rounds = !exact && !matches!(name, "v_cvt_f32_f16" | "v_pack_b32_f16") && !name.contains("16_f16");
+    let round = if rounds { cx.round16()? } else { Round::NearestEven };
     let s = |cx: &mut Ctx<'_, '_>, i| src(cx, v, i);
     let r = match name {
+        "v_add_f16" | "v_sub_f16" | "v_subrev_f16" if round != Round::NearestEven => {
+            let (a, b) = (s(cx, 0)?, s(cx, 1)?);
+            let (one, minus) = (cx.f32(1.0), cx.f32(-1.0));
+            match name {
+                "v_add_f16" => fma(cx, a, one, b, round),
+                "v_sub_f16" => fma(cx, b, minus, a, round),
+                _ => fma(cx, a, minus, b, round),
+            }
+        }
         "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" => {
             let (a, b) = (s(cx, 0)?, s(cx, 1)?);
             match name {
@@ -65,7 +92,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
                     (a, b, widen(cx, k))
                 }
             };
-            fma(cx, a, b, c)
+            fma(cx, a, b, c, round)
         }
         "v_min_f16" | "v_max_f16" => {
             let (a, b) = (s(cx, 0)?, s(cx, 1)?);
@@ -204,7 +231,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
         return Err(Refusal::Form(op, "an output modifier on a 16-bit result"));
     }
     let r = if v.clamp { cx.op_call("dx.op.unary.f32", 7, cx.t.f32, &[cx.t.f32], RN, &[r]) } else { r };
-    let h = narrow(cx, r);
+    let h = narrow(cx, r, round);
     out16(cx, v, h);
     Ok(())
 }
@@ -301,9 +328,11 @@ pub(super) fn widen(cx: &mut Ctx<'_, '_>, h: Value) -> Value {
     cx.bitcast(r, cx.t.f32)
 }
 
-/// The half nearest fp32 `x` (ties to even), as bits in an i32: past the largest half it is infinity, below the
-/// smallest denormal's half 0; a NaN stays a NaN, quieted, with its payload's top 9 bits.
-pub(super) fn narrow(cx: &mut Ctx<'_, '_>, x: Value) -> Value {
+/// fp32 `x` rounded to a half by `round`, as bits in an i32. To nearest even: past the largest half it is infinity,
+/// below the smallest denormal's half 0. Directed: a magnitude rounds up (away from zero) for the rounding's own sign
+/// and down otherwise, a finite one past the largest half becoming infinity going up and the largest half going down.
+/// A NaN stays a NaN, quieted, with its payload's top 9 bits.
+pub(super) fn narrow(cx: &mut Ctx<'_, '_>, x: Value, round: Round) -> Value {
     let k = |cx: &mut Ctx<'_, '_>, x: i64| cx.i32(x);
     let b = cx.bitcast(x, cx.t.i32);
     let k16 = k(cx, 16);
@@ -318,12 +347,27 @@ pub(super) fn narrow(cx: &mut Ctx<'_, '_>, x: Value) -> Value {
     let payload = cx.b.bin(BinOp::And, payload, m);
     let quiet = k(cx, 0x7E00);
     let nan = cx.b.bin(BinOp::Or, quiet, payload);
-    let odd = cx.b.bin(BinOp::LShr, a, k13);
-    let one = k(cx, 1);
-    let odd = cx.b.bin(BinOp::And, odd, one);
-    let round = k(cx, 0xFFF);
-    let r = cx.b.bin(BinOp::Add, a, round);
-    let r = cx.b.bin(BinOp::Add, r, odd);
+    let (one, zero) = (k(cx, 1), k(cx, 0));
+    let away = match round {
+        Round::NearestEven | Round::Zero => None,
+        Round::Up => Some(cx.b.cmp(Pred::IEq, sign, zero)),
+        Round::Down => Some(cx.b.cmp(Pred::INe, sign, zero)),
+    };
+    let r = match (round, away) {
+        (Round::NearestEven, _) => {
+            let odd = cx.b.bin(BinOp::LShr, a, k13);
+            let odd = cx.b.bin(BinOp::And, odd, one);
+            let round = k(cx, 0xFFF);
+            let r = cx.b.bin(BinOp::Add, a, round);
+            cx.b.bin(BinOp::Add, r, odd)
+        }
+        (_, Some(away)) => {
+            let all = k(cx, 0x1FFF);
+            let bias = cx.b.select(away, all, zero);
+            cx.b.bin(BinOp::Add, a, bias)
+        }
+        _ => a,
+    };
     let rebias = k(cx, 0x3800_0000);
     let r = cx.b.bin(BinOp::Sub, r, rebias);
     let normal = cx.b.bin(BinOp::LShr, r, k13);
@@ -341,22 +385,49 @@ pub(super) fn narrow(cx: &mut Ctx<'_, '_>, x: Value) -> Value {
     let unit = cx.b.bin(BinOp::Shl, one, shift);
     let below = cx.b.bin(BinOp::Sub, unit, one);
     let rest = cx.b.bin(BinOp::And, mant, below);
-    let half = cx.b.bin(BinOp::LShr, unit, one);
-    let over = cx.b.cmp(Pred::IUgt, rest, half);
-    let tie = cx.b.cmp(Pred::IEq, rest, half);
-    let q_odd = cx.b.bin(BinOp::And, q, one);
-    let zero = k(cx, 0);
-    let q_odd = cx.b.cmp(Pred::INe, q_odd, zero);
-    let tie_up = cx.b.bin(BinOp::And, tie, q_odd);
-    let up = cx.b.bin(BinOp::Or, over, tie_up);
-    let up = cx.zext(up, cx.t.i32);
-    let tiny = cx.b.bin(BinOp::Add, q, up);
-    let (k_nan, k_inf, k_normal) = (k(cx, 0x7F80_0000), k(cx, 0x477F_F000), k(cx, 0x3880_0000));
+    let tiny = match (round, away) {
+        (Round::NearestEven, _) => {
+            let half = cx.b.bin(BinOp::LShr, unit, one);
+            let over = cx.b.cmp(Pred::IUgt, rest, half);
+            let tie = cx.b.cmp(Pred::IEq, rest, half);
+            let q_odd = cx.b.bin(BinOp::And, q, one);
+            let q_odd = cx.b.cmp(Pred::INe, q_odd, zero);
+            let tie_up = cx.b.bin(BinOp::And, tie, q_odd);
+            let up = cx.b.bin(BinOp::Or, over, tie_up);
+            let up = cx.zext(up, cx.t.i32);
+            cx.b.bin(BinOp::Add, q, up)
+        }
+        (_, Some(away)) => {
+            let inexact = cx.b.cmp(Pred::INe, rest, zero);
+            let nonzero = cx.b.cmp(Pred::INe, a, zero);
+            let up = cx.b.bin(BinOp::And, away, inexact);
+            let up = cx.b.bin(BinOp::And, up, nonzero);
+            let up = cx.zext(up, cx.t.i32);
+            cx.b.bin(BinOp::Add, q, up)
+        }
+        _ => q,
+    };
+    let (k_nan, k_normal, inf) = (k(cx, 0x7F80_0000), k(cx, 0x3880_0000), k(cx, 0x7C00));
+    let (limit, big) = match (round, away) {
+        (Round::NearestEven, _) => (k(cx, 0x477F_F000), inf),
+        _ => {
+            let is_inf = cx.b.cmp(Pred::IUge, a, k_nan);
+            let largest = k(cx, 0x7BFF);
+            let largest = cx.b.select(is_inf, inf, largest);
+            let past = k(cx, 0x4780_0000);
+            match away {
+                Some(away) => {
+                    let over = k(cx, 0x477F_E001);
+                    (cx.b.select(away, over, past), cx.b.select(away, inf, largest))
+                }
+                None => (past, largest),
+            }
+        }
+    };
     let is_normal = cx.b.cmp(Pred::IUge, a, k_normal);
     let h = cx.b.select(is_normal, normal, tiny);
-    let is_inf = cx.b.cmp(Pred::IUge, a, k_inf);
-    let inf = k(cx, 0x7C00);
-    let h = cx.b.select(is_inf, inf, h);
+    let is_big = cx.b.cmp(Pred::IUge, a, limit);
+    let h = cx.b.select(is_big, big, h);
     let is_nan = cx.b.cmp(Pred::IUgt, a, k_nan);
     let h = cx.b.select(is_nan, nan, h);
     cx.b.bin(BinOp::Or, h, sign)
@@ -364,8 +435,9 @@ pub(super) fn narrow(cx: &mut Ctx<'_, '_>, x: Value) -> Value {
 
 /// `a * b + c` of fp32 values widened from halves, its sum rounded to odd: `a * b` is exact (22 bits), the sum's
 /// rounding error is found exactly (Knuth's two-sum, every term far above fp32's denormals), and an inexact sum with an
-/// even last bit steps one unit toward the error. Narrowing that rounds as narrowing the exact value would.
-pub(super) fn fma(cx: &mut Ctx<'_, '_>, a: Value, b: Value, c: Value) -> Value {
+/// even last bit steps one unit toward the error. Narrowing that rounds, by any rounding, as narrowing the exact value
+/// would. An exact zero sum takes the sign `round` gives it ([`zero_sign`]).
+pub(super) fn fma(cx: &mut Ctx<'_, '_>, a: Value, b: Value, c: Value, round: Round) -> Value {
     let p = cx.b.bin(BinOp::Mul, a, b);
     let s = cx.b.bin(BinOp::Add, p, c);
     let bb = cx.b.bin(BinOp::Sub, s, p);
@@ -391,6 +463,27 @@ pub(super) fn fma(cx: &mut Ctx<'_, '_>, a: Value, b: Value, c: Value) -> Value {
     let delta = cx.b.select(away, one, minus);
     let delta = cx.b.select(step, delta, zero);
     let bits = cx.b.bin(BinOp::Add, bits, delta);
+    let r = cx.bitcast(bits, cx.t.f32);
+    zero_sign(cx, r, [a, b, c], round)
+}
+
+/// `s`, the result of `a * b + c`, with an exact zero's sign as IEEE 754 gives it under `round`: toward -infinity a
+/// zero sum is -0 unless both its terms are +0, under every other rounding +0 unless both are -0, which the host's
+/// sum already is.
+pub(super) fn zero_sign(cx: &mut Ctx<'_, '_>, s: Value, [a, b, c]: [Value; 3], round: Round) -> Value {
+    if round != Round::Down {
+        return s;
+    }
+    let [a, b, c] = [a, b, c].map(|x| cx.bitcast(x, cx.t.i32));
+    let product = cx.b.bin(BinOp::Xor, a, b);
+    let negative = cx.b.bin(BinOp::Or, product, c);
+    let m = cx.i32(i32::MIN.into());
+    let negative = cx.b.bin(BinOp::And, negative, m);
+    let bits = cx.bitcast(s, cx.t.i32);
+    let signed = cx.b.bin(BinOp::Or, bits, negative);
+    let z = cx.f32(0.0);
+    let is_zero = cx.b.cmp(Pred::FOeq, s, z);
+    let bits = cx.b.select(is_zero, signed, bits);
     cx.bitcast(bits, cx.t.f32)
 }
 

@@ -432,7 +432,9 @@ impl Ctx<'_, '_> {
         let base = if p2 { vgpr(self, 2)? } else { p0 };
         let r = self.op_call("dx.op.tertiary.f32", 46, self.t.f32, &[self.t.f32; 3], super::RN, &[delta, s, base]);
         if p2 {
-            let h = super::f16::narrow(self, r);
+            let round = self.round16()?;
+            let r = super::f16::zero_sign(self, r, [delta, s, base], round);
+            let h = super::f16::narrow(self, r, round);
             super::half::out16(self, v, h);
         } else {
             let r = self.bitcast(r, self.t.i32);

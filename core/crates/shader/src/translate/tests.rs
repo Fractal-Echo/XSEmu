@@ -156,6 +156,24 @@ fn fmac_f16_with_a_selected_accumulator_half_is_refused() {
     }
 }
 
+/// DPP on a 64-bit compare, whose sources are register pairs, is refused rather than read without its lane shuffle.
+#[test]
+fn dpp_on_a_64_bit_compare_is_refused() {
+    use Operand::*;
+    let dpp = crate::isa::Dpp::Row { ctrl: 0x111, fetch_inactive: false, bound_ctrl: true, bank_mask: 0xF, row_mask: 0xF };
+    for op in [Op::VCmpEqU64, Op::VCmpLtI64, Op::VCmpGtF64] {
+        let v = Valu {
+            enc: Some(ValuEnc::Vopc),
+            sdst: Some(VccLo),
+            dpp: Some(dpp),
+            src: [Some(Vgpr(0)), Some(Vgpr(2)), None],
+            ..Valu::default()
+        };
+        let p = cs(assemble(vec![Item::I(inst(op, Fields::Valu(v))), Item::I(sopp(Op::SEndpgm, 0))]), 0);
+        assert_eq!(translate(&p).unwrap_err(), Refusal::Form(op, "DPP on a carry, a lane mask or a 64-bit operand"));
+    }
+}
+
 /// SDWA forms the translator doesn't take are refused by what they are.
 #[test]
 fn sdwa_it_cant_take_is_refused_by_form() {
@@ -198,7 +216,7 @@ fn hardware_registers_are_tracked_or_refused_with_their_values() {
         items.push(Item::I(sopp(SEndpgm, 0)));
         let p = cs(assemble(items), 1);
         let program = Program::build(&p.code, p.stage, p.wave).unwrap();
-        hwreg::scan(&program).map_err(Refusals::from).and_then(|mode| translate(&p).map(|t| (mode, t)))
+        hwreg::scan(&program).map_err(Refusals::from).and_then(|f| translate(&p).map(|t| (f.mode, t)))
     };
     let refused = |items, want: &str| match run(items) {
         Err(e) => assert_eq!(e.to_string(), want),
@@ -216,7 +234,27 @@ fn hardware_registers_are_tracked_or_refused_with_their_values() {
     let (mode, _) = run(vec![nop(), setreg(hw(1, 2, 2), 0), k(SGetregB32, Sgpr(4), hw(1, 2, 2))]).unwrap();
     assert_eq!(mode.denorm(), None);
 
-    refused(vec![Item::I(sopp(SRoundMode, 1))], "s_round_mode of hwreg 1 [0:4] = 0x1 rounds other than to nearest even");
+    let (mode, _) =
+        run(vec![nop(), Item::I(sopp(SRoundMode, 0xC)), nop(), setreg(hw(1, 2, 2), 1), nop(), Item::I(sopp(SRoundMode, 0))]).unwrap();
+    assert_eq!(mode.denorm(), None);
+
+    refused(vec![Item::I(sopp(SRoundMode, 1))], "s_round_mode of hwreg 1 [0:4] = 0x1 rounds fp32 other than to nearest even");
+    refused(vec![setreg(hw(1, 0, 2), 3)], "s_setreg_imm32_b32 of hwreg 1 [0:2] = 0x3 rounds fp32 other than to nearest even");
+    let branch = |after: Vec<Item>| {
+        let mut items =
+            vec![sopc(SCmpEqU32, Sgpr(0), Int(0)), Item::Branch(SCbranchScc1, "join"), Item::I(sopp(SRoundMode, 0xC)), Item::Label("join")];
+        items.extend(after);
+        items
+    };
+    let add = || vop(VAddF16, ValuEnc::Vop2, 2, &[Vgpr(0), Vgpr(1)]);
+    run(branch(vec![nop(), Item::I(sopp(SRoundMode, 0)), add()])).unwrap();
+    run(branch(vec![vop(VMinF16, ValuEnc::Vop2, 2, &[Vgpr(0), Vgpr(1)]), vop(VCvtF32F16, ValuEnc::Vop1, 3, &[Vgpr(2)])])).unwrap();
+    refused(branch(vec![add()]), "v_add_f16 with fp16 rounding that differs by the path to it");
+    refused(branch(vec![k(SGetregB32, Sgpr(4), hw(1, 2, 2))]), "s_getreg_b32 of hwreg 1 [2:4] reads float mode bits no write set");
+    refused(
+        vec![Item::I(sopp(SRoundMode, 0x4)), vop(VAddF64, ValuEnc::Vop3, 2, &[Vgpr(0), Vgpr(0)])],
+        "v_add_f64 with fp64 rounding other than to nearest even",
+    );
     refused(vec![setreg(hw(1, 4, 2), 1)], "s_setreg_imm32_b32 of hwreg 1 [4:6] = 0x1 flushes fp32 denormals on input or output alone");
     refused(vec![Item::I(sopp(SDenormMode, 3))], "s_denorm_mode of hwreg 1 [4:8] = 0x3 flushes fp16/fp64 denormals");
     refused(vec![setreg(hw(1, 8, 1), 1)], "s_setreg_imm32_b32 of hwreg 1 [8:9] = 0x1 sets MODE bits past the float mode");

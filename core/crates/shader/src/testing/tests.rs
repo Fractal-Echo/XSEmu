@@ -267,6 +267,43 @@ fn the_reference_takes_packed_halves_by_opsel_and_opsel_hi() {
     }
 }
 
+/// Each f16 result rounds as its mode says: toward -infinity at most to nearest even at most toward +infinity, toward
+/// zero the one of those two nearer zero, an exact zero sum -0 only toward -infinity, a mix just below a half's
+/// boundary below it but to nearest and upward, and the result past the branch rounds toward zero as both paths left it.
+#[test]
+fn the_reference_rounds_halves_by_the_fp16_rounding() {
+    use crate::testing::half_float::widen;
+    for case in cases().into_iter().filter(|c| c.name.starts_with("rounding-")) {
+        let mut directed = 0;
+        for t in 0..64 {
+            let d = dump_of(&case, 0, t);
+            for k in 0..ROUNDED {
+                let [zero, up, down, even] = [0, 1, 2, 3].map(|m| d[m * ROUNDED + k]);
+                let halves = if (9..12).contains(&k) { 2 } else { 1 };
+                for h in 0..halves {
+                    let h = if k == 14 { 1 } else { h };
+                    let [zero, up, down, even] = [zero, up, down, even].map(|r| (r >> (16 * h)) as u16);
+                    let [fz, fu, fd, fe] = [zero, up, down, even].map(widen);
+                    directed += usize::from(up != down);
+                    let at = format!("{} thread {t} result {k} half {h}: {zero:#06x} {up:#06x} {down:#06x} {even:#06x}", case.name);
+                    assert!(fd <= fe && fe <= fu, "{at}");
+                    if fz != 0.0 {
+                        assert_eq!(zero, if fz > 0.0 { down } else { up }, "{at}");
+                    }
+                    if k == 2 || k == 11 {
+                        assert_eq!([zero, up, down, even], [0, 0, 0x8000, 0], "{at}");
+                    }
+                    if k == 12 || k == 13 {
+                        assert_eq!([zero, up, down, even], [0x77FF, 0x7800, 0x77FF, 0x7800], "{at}");
+                    }
+                }
+            }
+            assert_eq!(d[ROUNDINGS.len() * ROUNDED], d[0], "{} thread {t} past the branch", case.name);
+        }
+        assert!(directed > 400, "{}: {directed} results round differently up and down", case.name);
+    }
+}
+
 #[test]
 fn the_reference_loads_and_stores_bytes_and_shorts_as_the_console_does() {
     let case = cases().into_iter().find(|c| c.name == "sub-dword-64").unwrap();
@@ -429,6 +466,11 @@ fn the_reference_reads_dpp_sources_as_rdna2_does() {
         );
         let sel = (0x05_39BE >> (3 * (l % 8))) & 7;
         assert_eq!(d[11], at(l / 8 * 8 + sel), "dpp8 fetch_inactive, lane {t}");
+        let lt = |src: u32| f32::from_bits(src) < f32::from_bits(at(l));
+        let written = (0b0101 >> (l / 16)) & 1 != 0 && (0b1010 >> (i / 4)) & 1 != 0 && on(quad);
+        assert_eq!(d[12], u32::from(written && lt(at(quad))), "v_cmp_lt_f32 quad_perm masked, lane {t}");
+        let shl3 = if i + 3 < 16 && on(l + 3) { at(l + 3) } else { 0 };
+        assert_eq!(d[13], if lt(shl3) { 1 } else { marker }, "v_cmpx_lt_f32 row_shl:3 bound_ctrl, lane {t}");
     }
 }
 
@@ -839,5 +881,28 @@ fn the_reference_wraps_a_cube_footprint_onto_the_faces_beside_its_edges_and_corn
         let compared = [w * pass(r32(7, 3, 0)), 0.0, w * pass(r32(8, 0, 3)), w * pass(r32(10, 0, 0))];
         let compared = (compared[0] + compared[1] + compared[2] + compared[3]).to_bits();
         assert_eq!(got[29..32], [compared; 3], "{}: compared percentage-closer across the corner", case.name);
+    }
+}
+
+#[test]
+fn the_reference_reads_a16_addresses_as_their_32_bit_forms() {
+    let pairs = [
+        ("image-samples-derived-", 24, 0, 12),
+        ("image-offsets-and-compares-", 31, 16, 4),
+        ("image-offsets-and-compares-", 35, 25, 1),
+        ("image-offsets-and-compares-", 36, 12, 4),
+        ("image-lod-queries-", 12, 0, 2),
+        ("image-lod-queries-", 14, 4, 2),
+        ("image-lod-queries-", 16, 7, 2),
+    ];
+    for (prefix, a16, full, n) in pairs {
+        let cases: Vec<Case> = suite().into_iter().filter(|c| c.name.starts_with(prefix)).collect();
+        assert!(!cases.is_empty(), "{prefix}");
+        for case in cases {
+            for t in 0..case.threads {
+                let got = dump_of(&case, 0, t);
+                assert_eq!(got[a16..a16 + n], got[full..full + n], "{} thread {t}: A16 at {a16}", case.name);
+            }
+        }
     }
 }

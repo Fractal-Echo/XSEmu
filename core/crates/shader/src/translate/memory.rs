@@ -879,7 +879,7 @@ fn format_load(cx: &mut Ctx<'_, '_>, at: &BufferAt, format: Value, active: Value
             let k = cx.i32(0xFFFF);
             let low = cx.b.bin(BinOp::And, v, k);
             let f = cx.bitcast(v, cx.t.f32);
-            let half = super::f16::narrow(cx, f);
+            let half = super::f16::narrow(cx, f, super::hwreg::Round::NearestEven);
             v = cx.b.select(integer, low, half);
         }
         picked.push(v);

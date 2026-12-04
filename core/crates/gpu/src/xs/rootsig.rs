@@ -201,6 +201,15 @@ impl RootSig {
                     _ => None,
                 })
                 .collect(),
+            dwords: self
+                .params
+                .iter()
+                .map(|p| match p.body {
+                    Body::Constants { count, .. } => count,
+                    Body::Table(_) => 1,
+                    Body::Descriptor { .. } => 2,
+                })
+                .collect(),
             resource_heap: self.flags & CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED != 0,
             sampler_heap: self.flags & SAMPLER_HEAP_DIRECTLY_INDEXED != 0,
         }
@@ -258,6 +267,8 @@ impl RootSig {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Fit {
     constants: Vec<Option<u32>>,
+    /// The user data each parameter takes: its constants, a table's 32-bit address, a root descriptor's 64-bit one.
+    dwords: Vec<u32>,
     resource_heap: bool,
     sampler_heap: bool,
 }
@@ -267,9 +278,13 @@ impl Fit {
     /// each parameter but not its size: root constants are taken to run to the next parameter or the last user SGPR,
     /// so they hold the constants the signature declares and no more. A signature that indexes a heap directly
     /// (`CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`, `SAMPLER_HEAP_DIRECTLY_INDEXED`) has the console's driver pass that
-    /// heap's 32-bit address in the user SGPR after the parameters', the resource heap's first, where the metadata
-    /// doesn't place it itself; each takes a root slot past the signature's parameters and the layout's. A heap whose SGPR would be
-    /// past the stage's user SGPRs isn't one the program reads.
+    /// heap's 32-bit address in the user SGPR after all of the signature's parameters, the resource heap's first,
+    /// where the metadata doesn't place it itself: the parameters take user data in slot order, each its
+    /// [`Fit::dwords`], from where the layout's own parameters say they start ([`Fit::signature_end`]), so a program
+    /// that reads only some of them still finds the heaps past the rest. With no parameter to place the signature by,
+    /// or one the slot order doesn't hold for, the heaps go after the layout's parameters. Each takes a root slot
+    /// past the signature's parameters and the layout's. A heap whose SGPR would be past the stage's user SGPRs isn't
+    /// one the program reads.
     pub fn apply(&self, layout: &[RootParam], stage: HwStage) -> Vec<RootParam> {
         let mut out: Vec<RootParam> = layout
             .iter()
@@ -278,7 +293,8 @@ impl Fit {
                 _ => p,
             })
             .collect();
-        let mut next = out.iter().map(|p| u32::from(p.user_data) + p.sgprs).max().unwrap_or(0);
+        let after_layout = out.iter().map(|p| u32::from(p.user_data) + p.sgprs).max().unwrap_or(0);
+        let mut next = self.signature_end(&out).map_or(after_layout, |end| end.max(after_layout));
         let mut slot = out.iter().map(|p| usize::from(p.slot) + 1).fold(self.constants.len(), usize::max);
         for (wanted, root) in [(self.resource_heap, RootType::ResourceHeap), (self.sampler_heap, RootType::SamplerHeap)] {
             if !wanted || out.iter().any(|p| p.root == root) {
@@ -293,6 +309,18 @@ impl Fit {
             slot += 1;
         }
         out
+    }
+
+    /// The user data past the signature's parameters, placed by the layout's root parameters: where each says the
+    /// first parameter starts, by the dwords of those before it, when they all agree.
+    fn signature_end(&self, layout: &[RootParam]) -> Option<u32> {
+        let mut starts =
+            layout.iter().filter(|p| matches!(p.root, RootType::Constants | RootType::Descriptor | RootType::Table)).map(|p| {
+                let before: u32 = self.dwords.get(..usize::from(p.slot))?.iter().sum();
+                u32::from(p.user_data).checked_sub(before)
+            });
+        let start = starts.next()??;
+        starts.all(|s| s == Some(start)).then(|| start + self.dwords.iter().sum::<u32>())
     }
 }
 
@@ -557,6 +585,32 @@ mod tests {
         // A resource heap the metadata places on the slot past the parameters: the sampler heap goes on the next.
         let resources = [param(RootType::Constants, 0, 2, 1), param(RootType::ResourceHeap, 2, 1, 2)];
         assert_eq!(table_and_constants(0xC00, 2).fit().apply(&resources, HwStage::Ps)[2], param(RootType::SamplerHeap, 3, 1, 3));
+    }
+
+    /// The shapes the captured pipelines show: a program reads its directly indexed heaps from the user SGPRs past all
+    /// of its signature's parameters, which take user data in slot order, however few of them it reads itself.
+    #[test]
+    fn directly_indexed_heaps_follow_every_parameter_of_the_signature() {
+        let range = Range { kind: 0, count: 1, base: 0, space: 0, flags: 0, offset: APPEND };
+        let table = || Param { visibility: 0, body: Body::Table(vec![range]) };
+        let descriptor = Param { visibility: 0, body: Body::Descriptor { kind: 2, register: 0, space: 0, flags: 0 } };
+        let params = vec![table(), table(), table(), descriptor, table(), table()];
+        let rs = RootSig { version: V1_1, flags: 0xC00, params, samplers: Vec::new() };
+        let heaps = [param(RootType::ResourceHeap, 15, 1, 6), param(RootType::SamplerHeap, 16, 1, 7)];
+        let one = [param(RootType::Table, 9, 1, 1)];
+        assert_eq!(rs.fit().apply(&one, HwStage::Ps)[1..], heaps, "one table of six parameters");
+        let four = [
+            param(RootType::Table, 8, 1, 0),
+            param(RootType::Table, 9, 1, 1),
+            param(RootType::Table, 10, 1, 2),
+            param(RootType::Descriptor, 11, 2, 3),
+        ];
+        assert_eq!(rs.fit().apply(&four, HwStage::Ms)[4..], heaps, "the first four");
+        let compute = RootSig { params: vec![table(), table()], ..rs.clone() };
+        assert_eq!(compute.fit().apply(&[param(RootType::Table, 5, 1, 1)], HwStage::Cs)[1], param(RootType::ResourceHeap, 6, 1, 2));
+        // A layout the slot order doesn't hold for places the heaps after its own parameters.
+        let odd = [param(RootType::Table, 8, 1, 0), param(RootType::Table, 11, 1, 1)];
+        assert_eq!(rs.fit().apply(&odd, HwStage::Ps)[2], param(RootType::ResourceHeap, 12, 1, 6));
     }
 
     fn sample(version: u32) -> RootSig {
