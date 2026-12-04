@@ -1046,6 +1046,11 @@ impl Bindless {
         self.lock().directory.lookup(address)
     }
 
+    /// [`Directory::run_covering`] on the directory as it is now.
+    pub fn run_covering(&self, address: u64, bytes: u64) -> Option<(u32, u32, u32)> {
+        self.lock().directory.run_covering(address, bytes)
+    }
+
     pub fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         // SAFETY: a plain query.
         let start = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart() }.ptr;
