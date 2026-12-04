@@ -124,6 +124,16 @@ fn drop_started(s: &mut Vec<(u64, u64)>, tid: u64) {
     });
 }
 
+/// The threads with a handle from their start or their registration: every thread of the process
+/// that started after the executable loaded. Once the process is confined, a Toolhelp snapshot no
+/// longer lists them.
+#[cfg(windows)]
+pub(crate) fn known_tids() -> Vec<u64> {
+    let mut tids: Vec<u64> = started().iter().map(|s| s.0).collect();
+    tids.extend(registry().iter().map(|e| e.named.tid));
+    tids
+}
+
 /// A handle of the caller's own to the thread `tid`, with every access, from its registration or
 /// from its start; 0 if neither has one.
 #[cfg(windows)]

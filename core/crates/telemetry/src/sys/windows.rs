@@ -118,7 +118,10 @@ impl Probe {
     /// Opens threads that appeared since the last sample, closes the ones that ended, and reads
     /// every thread's cycle count.
     fn refresh_threads(&mut self) {
-        let alive = process_threads();
+        let mut alive = process_threads();
+        alive.extend(crate::thread::known_tids().into_iter().map(|t| t as u32));
+        alive.sort_unstable();
+        alive.dedup();
         self.threads.retain(|tid, t| {
             let keep = alive.contains(tid);
             if !keep {
@@ -412,6 +415,82 @@ mod tests {
     use super::*;
 
     const MB: u64 = 1 << 20;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSidToSidW(sid: *const u16, out: *mut *mut c_void) -> i32;
+        fn OpenProcessToken(process: HANDLE, access: u32, token: *mut HANDLE) -> i32;
+        fn SetTokenInformation(token: HANDLE, class: i32, info: *const c_void, len: u32) -> i32;
+        fn GetLengthSid(sid: *mut c_void) -> u32;
+    }
+
+    /// Drops this process to low integrity, as the Core confines itself before a title runs.
+    fn lower_to_low_integrity() {
+        let low: Vec<u16> = "S-1-16-4096".encode_utf16().chain([0]).collect();
+        // SAFETY: the low integrity SID, this process's own token (adjust default) and a
+        // TOKEN_MANDATORY_LABEL pointing at the SID, which lives until it's freed.
+        unsafe {
+            let mut sid = std::ptr::null_mut();
+            assert_ne!(ConvertStringSidToSidW(low.as_ptr(), &mut sid), 0);
+            let mut token = HANDLE::default();
+            assert_ne!(OpenProcessToken(GetCurrentProcess(), 0x0080 | 0x0008, &mut token), 0);
+            let label: [usize; 2] = [sid as usize, 0x20];
+            assert_ne!(SetTokenInformation(token, 25, label.as_ptr().cast(), 16 + GetLengthSid(sid)), 0);
+            let _ = CloseHandle(token);
+            let _ = LocalFree(Some(HLOCAL(sid)));
+        }
+    }
+
+    /// Once the process is confined, opening a thread by its id is refused (and a Toolhelp
+    /// snapshot may list none), yet a thread started after is still sampled, busy as it is.
+    #[test]
+    fn a_confined_process_still_samples_threads_started_after() {
+        const CHILD: &str = "XSEMU_TELEMETRY_CONFINED_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "sys::windows::tests::a_confined_process_still_samples_threads_started_after",
+                    "--exact",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "the confined child: {status}");
+            return;
+        }
+        lower_to_low_integrity();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let h = std::thread::spawn(move || {
+            tx.send(current_tid()).unwrap();
+            let spin = Instant::now();
+            while done_rx.try_recv().is_err() {
+                std::hint::black_box(spin.elapsed());
+            }
+        });
+        let tid = rx.recv().unwrap();
+        // SAFETY: a query-rights open by id, closed if it succeeds.
+        let opened = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid as u32) };
+        eprintln!(
+            "confined: opening a thread by id {}; Toolhelp lists {} threads",
+            if opened.is_ok() { "works" } else { "is refused" },
+            process_threads().len()
+        );
+        if let Ok(h) = opened {
+            // SAFETY: opened just above.
+            let _ = unsafe { CloseHandle(h) };
+        }
+        let mut probe = Probe::new();
+        std::thread::sleep(Duration::from_millis(100));
+        let raw = probe.sample();
+        let seen = raw.threads.iter().find(|t| t.tid == tid).expect("the thread started after confinement is sampled");
+        assert!(seen.load > 0.3, "and busy: {}", seen.load);
+        assert_ne!(seen.start, 0, "with its start address");
+        done_tx.send(()).unwrap();
+        h.join().unwrap();
+    }
 
     #[test]
     fn a_thread_nobody_registered_is_read_through_the_handle_taken_as_it_started() {
