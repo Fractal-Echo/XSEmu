@@ -235,20 +235,27 @@ impl<'a> Pipeline<'a> {
     }
 
     /// The programs the pipeline holds, as the deserializers build them: each with the parameters it links, `Some` for
-    /// a graphics pipeline's vertex program. A graphics pipeline with a stage the Core doesn't build is refused by it.
+    /// a graphics pipeline's vertex or mesh program. A graphics pipeline with a stage the Core doesn't build is refused
+    /// by it.
     pub fn programs(&self) -> Result<Vec<PipelineProgram>, String> {
         match *self {
             Pipeline::Compute { registers, metadata, code } => Ok(vec![(serialized::compute(registers, metadata, code)?, None)]),
             Pipeline::Graphics { registers, pipeline, vertex, pixel, others } => {
                 let mut desc = serialized::GraphicsDesc::default();
+                desc.vertex.code.bytes = vertex.0.len() as u64;
+                desc.vertex.metadata.bytes = vertex.1.len() as u64;
                 for (blocks, stage) in desc.others.iter_mut().zip(others) {
                     blocks.code.bytes = u64::from(stage.is_some());
                 }
                 if let Some(what) = desc.unbuilt() {
                     return Err(format!("unbuilt stage: {what}"));
                 }
-                let g = serialized::graphics(registers, pipeline, vertex, pixel)?;
-                let mut programs = vec![(g.vertex, Some(g.params))];
+                let primitive = match (desc.mesh(), others[0]) {
+                    (Some(_), Some((code, metadata))) => serialized::Primitive::Mesh(code, metadata),
+                    _ => serialized::Primitive::Vertex(vertex.0, vertex.1),
+                };
+                let g = serialized::graphics(registers, pipeline, primitive, pixel)?;
+                let mut programs = vec![(g.primitive, Some(g.params))];
                 programs.extend(g.pixel.map(|p| (p, None)));
                 Ok(programs)
             }
@@ -333,9 +340,15 @@ mod tests {
         for p in [both, vertex_only] {
             let file = p.encode();
             assert_eq!(Pipeline::decode(&file), Ok(p));
-            let direct = serialized::graphics(&registers, &words, (&vs, &meta), if p == both { Some((&ps, &meta)) } else { None }).unwrap();
+            let direct = serialized::graphics(
+                &registers,
+                &words,
+                serialized::Primitive::Vertex(&vs, &meta),
+                if p == both { Some((&ps, &meta)) } else { None },
+            )
+            .unwrap();
             let programs = programs(&file).unwrap();
-            assert_eq!(programs[0], (direct.vertex.clone(), Some(direct.params.clone())));
+            assert_eq!(programs[0], (direct.primitive.clone(), Some(direct.params.clone())));
             assert_eq!(programs.get(1).map(|p| &p.0), direct.pixel.as_ref());
             assert_eq!(programs.get(1).map(|p| p.1.is_none()), direct.pixel.as_ref().map(|_| true));
         }
@@ -348,7 +361,15 @@ mod tests {
         };
         let file = geometry.encode();
         assert_eq!(Pipeline::decode(&file), Ok(geometry));
-        assert_eq!(programs(&file).unwrap_err(), "unbuilt stage: a geometry program");
+        assert_eq!(programs(&file).unwrap_err(), "unbuilt stage: an export program", "a GS stage alone is a mesh program");
+        let geometry = Pipeline::Graphics {
+            registers: &registers,
+            pipeline: &words,
+            vertex: (&vs, &meta),
+            pixel: Some((&ps, &meta)),
+            others: [Some((&vs, &meta)), None, None, None, None],
+        };
+        assert_eq!(programs(&geometry.encode()).unwrap_err(), "unbuilt stage: a geometry program", "beside a vertex program");
         let [registers, metadata, code] = compute_blocks();
         let file = Pipeline::Compute { registers: &registers, metadata: &metadata, code: &code }.encode();
         let programs = programs(&file).unwrap();

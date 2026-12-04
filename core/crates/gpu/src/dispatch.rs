@@ -44,7 +44,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{GUID, HSTRING, Interface, PCSTR, w};
-use xsemu_shader::binding::{Bindings, MAX_TABLES, PLAIN_SAMPLERS};
+use xsemu_shader::binding::{Bindings, PLAIN_SAMPLERS, TABLES};
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Domain, Owner, charge};
 
@@ -717,7 +717,7 @@ struct Dispatch<'a> {
 /// draw's V#s, slot by slot from 0, in `b1` (`Bindings::vertex_buffers`).
 #[derive(Clone, Copy, Debug)]
 pub struct Bound<'a> {
-    pub tables: [u32; MAX_TABLES],
+    pub tables: [u32; TABLES],
     pub remap: &'a [u32],
     pub images: &'a [Image],
     pub samplers: &'a [[u32; 4]],
@@ -726,7 +726,7 @@ pub struct Bound<'a> {
 
 impl Default for Bound<'_> {
     fn default() -> Self {
-        Bound { tables: [UNRESOLVED; MAX_TABLES], remap: &[], images: &[], samplers: &[], vertex_buffers: &[] }
+        Bound { tables: [UNRESOLVED; TABLES], remap: &[], images: &[], samplers: &[], vertex_buffers: &[] }
     }
 }
 

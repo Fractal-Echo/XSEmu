@@ -15,7 +15,7 @@ use super::abi::{Guid, IID_BLOB, Iface};
 use super::com::{Class, Com, ComPtr, E_INVALIDARG, E_POINTER, Hresult, S_OK, Unknown, hand_out};
 use super::device::Device;
 use super::failures::failed;
-use super::rootsig::{DescC, Described, RootSig, TableSpan, V1_0, V1_2, VersionedC};
+use super::rootsig::{DescC, Described, Fit, RootSig, TableSpan, V1_0, V1_2, VersionedC};
 
 pub struct RootSignature {
     /// The serialized root signature, a container with its `RTS0` part or the part alone.
@@ -23,6 +23,8 @@ pub struct RootSignature {
     pub blob: Vec<u8>,
     /// What each root parameter's descriptor table spans, from the blob; empty when it doesn't parse.
     pub tables: Vec<Option<TableSpan>>,
+    /// What a program's root layout takes from it; nothing when the blob doesn't parse.
+    pub fit: Fit,
     device: ComPtr<Device>,
 }
 
@@ -36,8 +38,10 @@ impl RootSignature {
         let _scope = owner_scope(Owner::GpuObjects);
         // SAFETY: the caller's contract.
         let blob = unsafe { std::slice::from_raw_parts(blob.cast::<u8>(), size) }.to_vec();
-        let tables = RootSig::parse(&blob).map(|r| r.tables()).unwrap_or_default();
-        Some(RootSignature { blob, tables, device })
+        let parsed = RootSig::parse(&blob).ok();
+        let tables = parsed.as_ref().map(RootSig::tables).unwrap_or_default();
+        let fit = parsed.as_ref().map(RootSig::fit).unwrap_or_default();
+        Some(RootSignature { blob, tables, fit, device })
     }
 }
 

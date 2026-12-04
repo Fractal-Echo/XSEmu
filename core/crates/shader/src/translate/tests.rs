@@ -721,13 +721,71 @@ fn samples_translate_to_valid_dxil() {
     }
 }
 
+/// Static S#s the code builds with 64-bit scalar operations, as a compiler may: `s_bfm_b64`, the 64-bit shifts and
+/// bitwise operations and `s_not_b64`, each register one half of a 64-bit result. Each folds to its words, a definition
+/// several operands reach once (sixteen `s_or_b64`s of a pair with itself), but a value made through more definitions
+/// than the fold looks through (300 `s_add_u32`s) is refused.
+#[test]
+fn static_samplers_built_with_64_bit_operations_translate_to_valid_dxil() {
+    use crate::container::native::{RootParam, RootType};
+    let param = |root, user_data, slot| RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot };
+    let pair = |r: u8| Operand::Sgpr(r);
+    for wave in [Wave::W32, Wave::W64] {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        a.sop2("s_bfm_b64", pair(40), Operand::Int(4), Operand::Int(36));
+        a.sop2("s_lshr_b64", pair(42), pair(40), Operand::Int(36));
+        a.sop1("s_not_b64", pair(44), pair(42));
+        a.sop2("s_and_b64", pair(42), pair(44), Operand::Literal(0x9_0000));
+        a.sop2("s_xor_b64", pair(46), pair(40), pair(40));
+        a.sop2("s_orn2_b64", pair(46), pair(46), pair(44));
+        a.sop2("s_andn2_b64", pair(46), pair(46), Operand::Int(3));
+        a.sop2("s_lshl_b64", pair(46), pair(46), Operand::Int(30));
+        a.sop2("s_or_b64", pair(48), pair(46), pair(40));
+        a.sop1("s_mov_b64", pair(50), pair(42));
+        a.image("image_sample_lz", 4, 0, 8, 40, 0xF, 1);
+        a.image("image_sample_lz", 8, 0, 8, 48, 0xF, 1);
+        let mut p = cs(a.finish(), 8);
+        p.wave = wave;
+        p.layout = vec![param(RootType::Table, 4, 1), param(RootType::ResourceHeap, 6, 2)];
+        let t = translate(&p).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(t.samplers, [[0, 0xF0, 0x9_0000, 0], [0, 0xF3, 0x9_0000, 0]], "{wave:?}");
+        check(&format!("samplers-64-bit-{wave:?}"), &t);
+    }
+    let program = |body: &dyn Fn(&mut crate::testing::Asm)| {
+        let mut a = crate::testing::Asm::new();
+        image_descriptors(&mut a);
+        a.sop1("s_mov_b64", pair(40), Operand::Literal(0x9_0000));
+        a.sop1("s_mov_b64", pair(42), Operand::Int(0));
+        body(&mut a);
+        a.image("image_sample_lz", 4, 0, 8, 40, 0xF, 1);
+        let mut p = cs(a.finish(), 8);
+        p.layout = vec![param(RootType::Table, 4, 1), param(RootType::ResourceHeap, 6, 2)];
+        translate(&p).map(|t| t.samplers)
+    };
+    let shared = program(&|a| {
+        for _ in 0..16 {
+            a.sop2("s_or_b64", pair(40), pair(40), pair(40));
+        }
+    });
+    assert_eq!(shared.map_err(|e| e.to_string()), Ok(vec![[0x9_0000, 0, 0, 0]]));
+    let long = program(&|a| {
+        for _ in 0..300 {
+            a.sop2("s_add_u32", pair(40), pair(40), Operand::Int(0));
+        }
+    });
+    let e = long.expect_err("a value made through more definitions than the fold looks through");
+    assert!(e.to_string().ends_with("written by s_add_u32"), "{e}");
+}
+
 /// Descriptors read through a table whose address the program takes from root constants (root slot 0, `s0`-`s2`): an S#
 /// through constant 2 with a high half the code sets and an SGPR offset, an S# through constants 0 and 1 (a 64-bit
-/// address), and a T# through constant 2. Each lists its table for the binder; two addresses in one parameter are
-/// refused by name.
+/// address), a T# through constant 2, and S#s through both. Each lists its table for the binder: one table of a parameter
+/// at the root slot's own entry, as an S# through each of two parameters (root slot 3, `s40`-`s41`) has, and several at
+/// their constants' entries. Two parameters that each hold several, at the same constant, are refused by name.
 #[test]
 fn descriptors_through_table_addresses_in_root_constants_translate_to_valid_dxil() {
-    use crate::binding::ConstantTable;
+    use crate::binding::{ConstantTable, MAX_TABLES};
     use crate::container::native::{RootParam, RootType};
     let param = |root, user_data, sgprs, slot| RootParam { root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot };
     let high_set = |a: &mut crate::testing::Asm, sdata: u8, name: &str| {
@@ -736,15 +794,19 @@ fn descriptors_through_table_addresses_in_root_constants_translate_to_valid_dxil
         a.smem(name, sdata, 20, 0, Some(Operand::Sgpr(10)));
     };
     let wide = |a: &mut crate::testing::Asm| a.smem("s_load_dwordx4", 44, 0, 16, None);
+    let table = |slot, dword, high, entry| ConstantTable { slot, dword, high, entry };
+    let (at2, at0) = (table(0, 2, Some(0), 0), table(0, 0, None, 0));
+    let entry = |t: ConstantTable| ConstantTable { entry: MAX_TABLES as u32 + u32::from(t.dword), ..t };
     type Body<'a> = &'a dyn Fn(&mut crate::testing::Asm);
-    let programs: [(&str, Body, Option<ConstantTable>); 4] = [
+    type Expected<'a> = std::result::Result<Vec<ConstantTable>, &'a str>;
+    let programs: [(&str, Body, Expected); 6] = [
         (
             "sampler-high-set",
             &|a| {
                 high_set(a, 48, "s_load_dwordx4");
                 a.image("image_sample_lz", 4, 0, 8, 48, 0xF, 1);
             },
-            Some(ConstantTable { slot: 0, dword: 2, high: Some(0) }),
+            Ok(vec![at2]),
         ),
         (
             "sampler-wide",
@@ -752,7 +814,7 @@ fn descriptors_through_table_addresses_in_root_constants_translate_to_valid_dxil
                 wide(a);
                 a.image("image_sample_l", 4, 0, 24, 44, 0x3, 1);
             },
-            Some(ConstantTable { slot: 0, dword: 0, high: None }),
+            Ok(vec![at0]),
         ),
         (
             "image",
@@ -760,7 +822,7 @@ fn descriptors_through_table_addresses_in_root_constants_translate_to_valid_dxil
                 high_set(a, 32, "s_load_dwordx8");
                 a.image("image_load", 4, 0, 32, 0, 0xF, 1);
             },
-            Some(ConstantTable { slot: 0, dword: 2, high: Some(0) }),
+            Ok(vec![at2]),
         ),
         (
             "two",
@@ -770,27 +832,56 @@ fn descriptors_through_table_addresses_in_root_constants_translate_to_valid_dxil
                 a.image("image_sample_lz", 4, 0, 8, 48, 0xF, 1);
                 a.image("image_sample_lz", 8, 0, 8, 44, 0xF, 1);
             },
-            None,
+            Ok(vec![entry(at0), entry(at2)]),
+        ),
+        (
+            "two-parameters",
+            &|a| {
+                wide(a);
+                a.smem("s_load_dwordx4", 48, 40, 0, None);
+                a.image("image_sample_lz", 4, 0, 8, 44, 0xF, 1);
+                a.image("image_sample_lz", 8, 0, 8, 48, 0xF, 1);
+            },
+            Ok(vec![at0, table(3, 0, None, 3)]),
+        ),
+        (
+            "same-constant",
+            &|a| {
+                high_set(a, 48, "s_load_dwordx4");
+                wide(a);
+                a.smem("s_load_dwordx4", 52, 40, 0, None);
+                a.sop1("s_mov_b32", Operand::Sgpr(22), Operand::Sgpr(41));
+                a.sop1("s_mov_b32", Operand::Sgpr(23), Operand::Int(0));
+                a.smem("s_load_dwordx4", 56, 22, 0, None);
+                for (vdata, ssamp) in [(4, 48), (8, 44), (12, 52), (16, 56)] {
+                    a.image("image_sample_lz", vdata, 0, 8, ssamp, 0xF, 1);
+                }
+            },
+            Err("image_sample_lz with descriptors read through table addresses at the same constant of two root constants parameters"),
         ),
     ];
     for wave in [Wave::W32, Wave::W64] {
-        for (name, body, table) in &programs {
+        for (name, body, expected) in &programs {
             let mut a = crate::testing::Asm::new();
             image_descriptors(&mut a);
             body(&mut a);
             let mut p = cs(a.finish(), 8);
             p.wave = wave;
-            p.layout = vec![param(RootType::Constants, 0, 3, 0), param(RootType::Table, 4, 1, 1), param(RootType::ResourceHeap, 6, 1, 2)];
-            match (translate(&p), table) {
-                (Ok(t), Some(table)) => {
-                    assert_eq!(t.constant_tables, [*table], "{name}");
-                    assert!(t.heap_slots.contains(&0), "{name}: {:?}", t.heap_slots);
+            p.layout = vec![
+                param(RootType::Constants, 0, 3, 0),
+                param(RootType::Table, 4, 1, 1),
+                param(RootType::ResourceHeap, 6, 1, 2),
+                param(RootType::Constants, 40, 2, 3),
+            ];
+            match (translate(&p), expected) {
+                (Ok(t), Ok(tables)) => {
+                    assert_eq!(&t.constant_tables, tables, "{name}");
+                    for table in tables {
+                        assert!(t.heap_slots.contains(&table.entry), "{name}: {:?}", t.heap_slots);
+                    }
                     check(&format!("constant-tables-{name}-{wave:?}"), &t);
                 }
-                (Err(e), None) => assert_eq!(
-                    e.to_string(),
-                    "image_sample_lz with descriptors read through two table addresses in one root constants parameter"
-                ),
+                (Err(e), Err(why)) => assert_eq!(e.to_string(), *why),
                 (r, _) => panic!("{name}: {:?}", r.map(|t| t.constant_tables)),
             }
         }
@@ -1933,18 +2024,34 @@ fn ms(code: Vec<u32>, clip: bool, topology: u8) -> NativeProgram {
     }
 }
 
-/// A mesh program with a path to its end past no barrier and one past one: a wave that took the first would meet the
-/// end's group barrier at another wave's.
+/// A mesh program with a path to its end past no barrier and one past one translates, the first meeting a group barrier
+/// before the end's as the hardware's barrier goes on without a wave that ended. One whose paths meet a block past
+/// different numbers of barriers, which no padding at an end can line up, is refused.
 #[test]
-fn mesh_programs_whose_waves_meet_different_barriers_are_refused() {
+fn mesh_programs_whose_waves_meet_different_barriers() {
     let mut a = crate::testing::Asm::new();
     let end = a.label();
     a.branch("s_cbranch_scc1", end);
     a.barrier();
+    a.inst(Op::SEndpgm, Fields::Sopp { simm16: 0 });
     a.place(end);
     a.inst(Op::SEndpgm, Fields::Sopp { simm16: 0 });
     let p = ms(a.finish(), false, 2);
-    let why = "a mesh program whose paths to an end meet different numbers of barriers";
+    let program = Program::build(&p.code, p.stage, p.wave).unwrap();
+    let pads = super::mesh::pads(&program).expect("one count at each block");
+    let at_ends: Vec<usize> = program.blocks.iter().zip(&pads).filter(|(b, _)| b.term == Term::End).map(|(_, &n)| n).collect();
+    assert_eq!(at_ends, [0, 1], "the end past the barrier, then the one past none");
+    let t = translate(&p).unwrap_or_else(|e| panic!("{e}"));
+    check("mesh-early-end", &t);
+
+    let mut a = crate::testing::Asm::new();
+    let join = a.label();
+    a.branch("s_cbranch_scc1", join);
+    a.barrier();
+    a.place(join);
+    a.inst(Op::SEndpgm, Fields::Sopp { simm16: 0 });
+    let p = ms(a.finish(), false, 2);
+    let why = "a mesh program whose paths to a block meet different numbers of barriers";
     assert_eq!(translate(&p).unwrap_err(), Refusal::Form(Op::SBarrier, why));
 }
 

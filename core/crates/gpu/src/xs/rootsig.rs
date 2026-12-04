@@ -3,6 +3,7 @@
 //! form write it, the deserializers and pipeline creation read it back; the descriptions are the
 //! PC's layouts, which the console shares. Plain Rust.
 
+use xsemu_shader::container::native::{HwStage, RootParam, RootType};
 use xsemu_shader::container::{Dxbc, FourCC};
 
 pub const V1_0: u32 = 1;
@@ -16,6 +17,8 @@ pub const SRV: u32 = 3;
 pub const UAV: u32 = 4;
 
 const RANGE_SAMPLER: u32 = 3;
+const CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED: u32 = 0x400;
+const SAMPLER_HEAP_DIRECTLY_INDEXED: u32 = 0x800;
 const DESCRIPTORS_VOLATILE: u32 = 0x1;
 const DATA_VOLATILE: u32 = 0x2;
 
@@ -187,6 +190,22 @@ impl RootSig {
         xsemu_shader::dxil::container::assemble(&[(b"RTS0", self.to_rts0())])
     }
 
+    /// What a program's root layout takes from this root signature ([`Fit::apply`]).
+    pub fn fit(&self) -> Fit {
+        Fit {
+            constants: self
+                .params
+                .iter()
+                .map(|p| match p.body {
+                    Body::Constants { count, .. } => Some(count),
+                    _ => None,
+                })
+                .collect(),
+            resource_heap: self.flags & CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED != 0,
+            sampler_heap: self.flags & SAMPLER_HEAP_DIRECTLY_INDEXED != 0,
+        }
+    }
+
     /// What each root parameter's descriptor table spans, `None` for a parameter that isn't a table.
     pub fn tables(&self) -> Vec<Option<TableSpan>> {
         self.params
@@ -231,6 +250,49 @@ impl RootSig {
             s.samplers.iter_mut().for_each(|x| x.flags = 0);
         }
         s
+    }
+}
+
+/// What a program's root layout takes from the root signature it runs with: each parameter's constant count, and
+/// which heaps the program may index directly.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Fit {
+    constants: Vec<Option<u32>>,
+    resource_heap: bool,
+    sampler_heap: bool,
+}
+
+impl Fit {
+    /// `layout`, a program's root layout as its metadata gives it, fitted to the root signature. The metadata places
+    /// each parameter but not its size: root constants are taken to run to the next parameter or the last user SGPR,
+    /// so they hold the constants the signature declares and no more. A signature that indexes a heap directly
+    /// (`CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`, `SAMPLER_HEAP_DIRECTLY_INDEXED`) has the console's driver pass that
+    /// heap's 32-bit address in the user SGPR after the parameters', the resource heap's first, where the metadata
+    /// doesn't place it itself; each takes a root slot past the signature's parameters and the layout's. A heap whose SGPR would be
+    /// past the stage's user SGPRs isn't one the program reads.
+    pub fn apply(&self, layout: &[RootParam], stage: HwStage) -> Vec<RootParam> {
+        let mut out: Vec<RootParam> = layout
+            .iter()
+            .map(|&p| match (p.root, self.constants.get(usize::from(p.slot))) {
+                (RootType::Constants, Some(&Some(count))) => RootParam { sgprs: p.sgprs.min(count.max(1)), ..p },
+                _ => p,
+            })
+            .collect();
+        let mut next = out.iter().map(|p| u32::from(p.user_data) + p.sgprs).max().unwrap_or(0);
+        let mut slot = out.iter().map(|p| usize::from(p.slot) + 1).fold(self.constants.len(), usize::max);
+        for (wanted, root) in [(self.resource_heap, RootType::ResourceHeap), (self.sampler_heap, RootType::SamplerHeap)] {
+            if !wanted || out.iter().any(|p| p.root == root) {
+                continue;
+            }
+            let (Ok(user_data), Ok(at)) = (u8::try_from(next), u8::try_from(slot)) else { break };
+            if u32::from(stage.user_sgpr(user_data)) >= super::binder::user_registers(stage) {
+                break;
+            }
+            out.push(RootParam { root, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data, slot: at });
+            next += 1;
+            slot += 1;
+        }
+        out
     }
 }
 
@@ -446,6 +508,56 @@ unsafe impl Sync for Described {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn param(root: RootType, user_data: u8, sgprs: u32, slot: u8) -> RootParam {
+        RootParam { root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot }
+    }
+
+    fn table_and_constants(flags: u32, count: u32) -> RootSig {
+        let range = Range { kind: 0, count: 1, base: 2, space: 1, flags: 1, offset: APPEND };
+        RootSig {
+            version: V1_1,
+            flags,
+            params: vec![
+                Param { visibility: 0, body: Body::Table(vec![range]) },
+                Param { visibility: 0, body: Body::Constants { register: 500, space: 0, count } },
+            ],
+            samplers: Vec::new(),
+        }
+    }
+
+    /// A pixel program as a title's text draws have it: a table at user data 8 and root constants at 9, which its
+    /// metadata runs to its last user SGPR, 11, where the driver passes the sampler heap its signature indexes.
+    #[test]
+    fn a_layout_takes_its_constant_counts_and_directly_indexed_heaps_from_the_root_signature() {
+        let metadata = [param(RootType::Table, 8, 1, 0), param(RootType::Constants, 9, 3, 1)];
+        let sampler_heap = table_and_constants(0x801, 2).fit().apply(&metadata, HwStage::Ps);
+        assert_eq!(
+            sampler_heap,
+            [param(RootType::Table, 8, 1, 0), param(RootType::Constants, 9, 2, 1), param(RootType::SamplerHeap, 11, 1, 2)]
+        );
+        let both = table_and_constants(0xC01, 2).fit().apply(&metadata, HwStage::Ps);
+        assert_eq!(both[2..], [param(RootType::ResourceHeap, 11, 1, 2), param(RootType::SamplerHeap, 12, 1, 3)]);
+        let neither = table_and_constants(0x1, 2).fit().apply(&metadata, HwStage::Ps);
+        assert_eq!(neither, [param(RootType::Table, 8, 1, 0), param(RootType::Constants, 9, 2, 1)]);
+        // Constants the metadata already ends early at the next parameter stay as they are.
+        assert_eq!(table_and_constants(0x1, 8).fit().apply(&metadata, HwStage::Ps), metadata);
+    }
+
+    #[test]
+    fn a_heap_the_metadata_places_or_past_the_user_sgprs_isnt_added() {
+        let placed = [param(RootType::Constants, 0, 2, 1), param(RootType::SamplerHeap, 4, 1, 0)];
+        assert_eq!(table_and_constants(0x800, 2).fit().apply(&placed, HwStage::Cs), placed);
+        let full = [param(RootType::Constants, 0, 16, 1)];
+        assert_eq!(table_and_constants(0x800, 16).fit().apply(&full, HwStage::Cs), full);
+        assert_eq!(
+            RootSig { flags: 0x800, ..table_and_constants(0, 1) }.fit().apply(&[], HwStage::Ps),
+            [param(RootType::SamplerHeap, 0, 1, 2)]
+        );
+        // A resource heap the metadata places on the slot past the parameters: the sampler heap goes on the next.
+        let resources = [param(RootType::Constants, 0, 2, 1), param(RootType::ResourceHeap, 2, 1, 2)];
+        assert_eq!(table_and_constants(0xC00, 2).fit().apply(&resources, HwStage::Ps)[2], param(RootType::SamplerHeap, 3, 1, 3));
+    }
 
     fn sample(version: u32) -> RootSig {
         let wide = version >= V1_1;

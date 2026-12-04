@@ -396,7 +396,7 @@ fn a_console_heap_larger_than_the_host_heap_is_reached_through_the_remap() {
     let (slots, table, s) = (1_245_184u32, 1_000u32, 1_244_000u32);
     let mut remap = vec![NULL_VIEW; slots as usize];
     remap[(table + s) as usize] = MEMORY_VIEW;
-    let mut tables = [xsemu_shader::binding::UNRESOLVED; xsemu_shader::binding::MAX_TABLES];
+    let mut tables = [xsemu_shader::binding::UNRESOLVED; xsemu_shader::binding::TABLES];
     tables[0] = table;
     let bytes: Vec<u8> = (0..2 * THREADS).flat_map(|t| (0xC0DE_0000 | t).to_le_bytes()).collect();
     let memory = [TitleMemory { address: 0x5_0000_0000, bytes: &bytes }];
