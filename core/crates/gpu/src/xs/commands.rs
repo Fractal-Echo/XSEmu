@@ -11,6 +11,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
+use super::allocator::Kind;
 use super::com::{Com, E_INVALIDARG, E_NOTIMPL, downcast};
 use super::descriptors::{DSV, RTV, host_view};
 use super::failures;
@@ -223,10 +224,46 @@ pub(super) fn filled_transitions(count: u32, list: *const Barrier) -> Vec<Transi
     .collect()
 }
 
+/// The host states a compute list may name in a barrier (`D3D12_RESOURCE_STATES`): common, vertex and constant
+/// buffer, unordered access, non-pixel shader resource, indirect argument, copy destination and source, and
+/// acceleration structure.
+const COMPUTE_STATES: i32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x40_0000;
+
+/// The host states a copy list may name: common, copy destination and source.
+const COPY_STATES: i32 = 0x400 | 0x800;
+
+/// Fits `barriers` to the host queue a list of `kind` runs on, whose runtime fails the list's `Close` for a state it
+/// can't reach. The console's compute and DMA queues take the direct queue's states; on the host, a compute list's
+/// pixel-shader read becomes the non-pixel read it can do, and other states a queue can't reach are left out, along
+/// with a transition left with nothing to change. A direct list's barriers stay as they are.
+pub(super) fn for_queue(kind: Kind, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+    if kind == Kind::Direct {
+        return;
+    }
+    let reach = |s: D3D12_RESOURCE_STATES| match kind {
+        Kind::Direct => s,
+        Kind::Compute => {
+            let read = if s.0 & 0x80 != 0 { 0x40 } else { 0 };
+            D3D12_RESOURCE_STATES((s.0 | read) & COMPUTE_STATES)
+        }
+        Kind::Dma => D3D12_RESOURCE_STATES(s.0 & COPY_STATES),
+    };
+    barriers.retain_mut(|b| {
+        if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+            return true;
+        }
+        // SAFETY: a transition barrier's union member.
+        let t = unsafe { &mut *b.Anonymous.Transition };
+        (t.StateBefore, t.StateAfter) = (reach(t.StateBefore), reach(t.StateAfter));
+        t.StateBefore != t.StateAfter
+    });
+}
+
 /// `ResourceBarrier` returns the console's "barrier actions" (u64): none to report.
 unsafe extern "system" fn resource_barrier<T: List>(p: *mut Com<T>, count: u32, list: *const Barrier) -> u64 {
     let _scope = owner_scope(Owner::GpuObjects);
-    let b = barriers(count, list);
+    let mut b = barriers(count, list);
+    for_queue(rec(p).kind, &mut b);
     if !b.is_empty() {
         // SAFETY: barriers on live host resources.
         rec(p).record(|l| unsafe { l.ResourceBarrier(&b) });

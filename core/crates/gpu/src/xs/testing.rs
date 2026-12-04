@@ -395,6 +395,24 @@ mod resources {
         unsafe { f(l.as_raw(), 1, &b) };
     }
 
+    /// A compute list's barriers name only states the host's compute queue reaches: the console's pixel-shader read is
+    /// the non-pixel read there, a DMA list's keep only its copy states, and both lists close.
+    #[test]
+    fn a_compute_or_dma_lists_barriers_name_only_states_its_queue_reaches() {
+        let Some(d) = title_device() else { return };
+        let b = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer_uav(256), 0x8);
+        run(&d, 2, |l| {
+            transition(l, &b, 0x8, 0xc0);
+            transition(l, &b, 0xc0, 0x8);
+        });
+        let c = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer(256), 0);
+        run(&d, DMA, |l| {
+            transition(l, &c, 0, 0x8c0);
+            transition(l, &c, 0x8c0, 0);
+        });
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// The console's 16-bit BGR targets are made as RGBA8 and its D16_UNORM_S8_UINT depth as D24_UNORM_S8_UINT, each
     /// with the title's clear value, and the depth's views in the title's format clear it.
     #[test]
