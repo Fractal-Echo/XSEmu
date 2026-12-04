@@ -3039,6 +3039,33 @@ mod bindless {
         b.give_back(held);
     }
 
+    /// A slot the pool turned away takes the descriptors a released buffer's raw views give back, at the next sync,
+    /// though neither its bytes nor its resource changed.
+    #[test]
+    fn a_slot_the_pool_turned_away_takes_what_a_released_buffer_gives_back() {
+        use crate::xs::heaps::NULL_PAIR;
+        let Some(d) = crate::xs::entry::tests::private_device() else { return };
+        let b = bindless(&d);
+        let (_h, start) = heap(&d, 0, 4, 1);
+        let upload = windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_UPLOAD;
+        let up = super::resources::committed(&d, upload, &super::resources::buffer(0x1_0000), 0xac3);
+        let other = super::resources::committed(&d, upload, &super::resources::buffer(0x1_0000), 0xac3);
+        let srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const crate::xs::views::SrvDesc, u64) =
+            call(d.as_raw(), "CreateShaderResourceView");
+        let typed = crate::xs::views::SrvDesc { format: 42, dimension: 1, mapping: 0x1688, _pad: 0, view: [8, 0, 4, 0, 0, 0] };
+        let held = b.hold_pool(0);
+        // SAFETY: the method's shape, on slot 1 of the heap.
+        unsafe { srv(d.as_raw(), up.as_raw(), &typed, start + 32) };
+        submit(&d);
+        assert_eq!(b.host_index(b.resolve(start + 32)), NULL_PAIR, "the pool is full");
+        submit(&d);
+        assert_eq!(b.host_index(b.resolve(start + 32)), NULL_PAIR, "and nothing was given back");
+        drop(other);
+        submit(&d);
+        assert_ne!(b.host_index(b.resolve(start + 32)), NULL_PAIR, "the released buffer's raw views were");
+        b.give_back(held);
+    }
+
     /// A mirrored slot remembers the title address its descriptor names, so the resource made or
     /// released there sends it back to the mirror.
     #[test]

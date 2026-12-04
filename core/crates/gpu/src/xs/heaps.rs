@@ -141,6 +141,14 @@ struct State {
     dependents: Dependents,
 }
 
+impl State {
+    /// Gives `len` host descriptors at `start` back to the pool, so the slots it turned away are tried again.
+    fn give_back(&mut self, start: u32, len: u32) {
+        self.ranges.free(start, len);
+        self.freed = true;
+    }
+}
+
 /// The device's bindless heap and directory.
 pub struct Bindless {
     device: ID3D12Device,
@@ -416,8 +424,7 @@ impl Bindless {
                 if let Some(pair) = s.pairs.remove(&i) {
                     s.twin_views.remove(&i);
                     super::activity::slot_changed(s.kinds.remove(&i), None);
-                    s.ranges.free(pair, 1);
-                    s.freed = true;
+                    s.give_back(pair, 1);
                     // SAFETY: inside the resource remap.
                     unsafe { self.resource_remap.write(i as usize, NULL_PAIR) };
                 }
@@ -502,7 +509,7 @@ impl Bindless {
             let Some(srv) = s.ranges.alloc(2) else {
                 super::activity::raw_views(-(views.0.len() as i64));
                 for v in views.0 {
-                    s.ranges.free(v, 2);
+                    s.give_back(v, 2);
                 }
                 return None;
             };
@@ -518,7 +525,7 @@ impl Bindless {
         let mut s = self.lock();
         super::activity::raw_views(-(views.0.len() as i64));
         for v in views.0 {
-            s.ranges.free(v, 2);
+            s.give_back(v, 2);
         }
     }
 
@@ -604,7 +611,7 @@ impl Bindless {
         self.write_pages(&mut s, bound.address, bound.bytes);
         super::activity::raw_views(-(bound.views.len() as i64));
         for v in bound.views {
-            s.ranges.free(v, 2);
+            s.give_back(v, 2);
         }
     }
 
@@ -795,8 +802,7 @@ impl Bindless {
                 super::activity::slot_changed(s.kinds.remove(&index), None);
                 // SAFETY: inside the resource remap; the entry stops naming the pair before it's freed.
                 unsafe { self.resource_remap.write(index as usize, NULL_PAIR) };
-                s.ranges.free(pair, 1);
-                s.freed = true;
+                s.give_back(pair, 1);
             }
             return None;
         }
@@ -919,8 +925,7 @@ impl Bindless {
                 super::activity::slot_changed(s.kinds.remove(&i), None);
                 // SAFETY: inside the resource remap; the entry stops naming the pair before it's freed.
                 unsafe { self.resource_remap.write(i as usize, NULL_PAIR) };
-                s.ranges.free(pair, 1);
-                s.freed = true;
+                s.give_back(pair, 1);
             }
         }
         if sampler {
@@ -953,7 +958,7 @@ impl Bindless {
         let mut s = self.lock();
         let mut held: Vec<u32> = std::iter::from_fn(|| s.ranges.alloc(1)).collect();
         for i in held.split_off(held.len().saturating_sub(leave)) {
-            s.ranges.free(i, 1);
+            s.give_back(i, 1);
         }
         held
     }
@@ -962,7 +967,7 @@ impl Bindless {
     pub fn give_back(&self, held: Vec<u32>) {
         let mut s = self.lock();
         for i in held {
-            s.ranges.free(i, 1);
+            s.give_back(i, 1);
         }
     }
 
