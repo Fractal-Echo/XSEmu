@@ -680,8 +680,9 @@ fn with_kept(
                 pipeline_cache::STATS.taken.fetch_add(1, Relaxed);
                 return Ok(made);
             }
-            Err(_) => {
+            Err(e) => {
                 pipeline_cache::STATS.turned_down.fetch_add(1, Relaxed);
+                pipeline_cache::STATS.turned_down_with.store(e.code().0 as u32, Relaxed);
             }
         }
     }

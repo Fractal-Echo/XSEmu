@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use xsemu_shader::dxil::md5::md5;
 
@@ -23,6 +23,8 @@ pub struct Stats {
     /// Compiled pipelines kept on the PC, and ones that couldn't be.
     pub kept: AtomicU64,
     pub unwritten: AtomicU64,
+    /// The HRESULT the driver last turned a compiled pipeline down with.
+    pub turned_down_with: AtomicU32,
 }
 
 pub static STATS: Stats = Stats {
@@ -31,6 +33,7 @@ pub static STATS: Stats = Stats {
     missing: AtomicU64::new(0),
     kept: AtomicU64::new(0),
     unwritten: AtomicU64::new(0),
+    turned_down_with: AtomicU32::new(0),
 };
 
 static FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -119,9 +122,13 @@ pub fn describe() -> String {
     let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
     let s = &STATS;
     format!(
-        "{} read back and taken, {} turned down by the driver, {} not kept; {} kept, {} not written",
+        "{} read back and taken, {} turned down by the driver{}, {} not kept; {} kept, {} not written",
         get(&s.taken),
         get(&s.turned_down),
+        match s.turned_down_with.load(Ordering::Relaxed) {
+            0 => String::new(),
+            hr => format!(" (last {hr:#010x})"),
+        },
         get(&s.missing),
         get(&s.kept),
         get(&s.unwritten)
