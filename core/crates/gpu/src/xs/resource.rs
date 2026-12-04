@@ -1265,6 +1265,11 @@ impl Resource {
         flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
     }
 
+    /// Whether it is placed on title memory, which the CPU reaches at its address.
+    fn placed_on_title_memory(&self) -> bool {
+        matches!(self.backing, Backing::Title { .. } | Backing::TitleRange | Backing::Small { .. } | Backing::Runs | Backing::Unplaced(_))
+    }
+
     /// The host state a buffer's run made now starts in: its console state now, as barriers map it.
     fn host_state_now(&self) -> D3D12_RESOURCE_STATES {
         let console = self.states.each().first().copied().unwrap_or(0);
@@ -1535,19 +1540,34 @@ impl Class for Resource {
     }
 }
 
-/// `Map`: CPU-visible memory is the title's own, so the pointer is the resource's address. So is a
-/// texture placed on title memory that the Core can fill from it ([`fill`]): the title writes its texels
-/// there in the console's layout, and those writes fill the host texture again at the next submit, as
-/// any write to its pages does. Its first subresource only: where the console puts the others' bytes
-/// for `Map` isn't known. The GPU's own writes to it (copies into it) stay in VRAM, so a title reading
-/// them back through the pointer sees its own last bytes. Any other GPU-only resource's contents
-/// live in VRAM, where the CPU can't reach them; its failure names the resource.
+/// `Map`: CPU-visible memory is the title's own, so the pointer is the resource's address. So is any
+/// resource placed on title memory, which the CPU reaches as on the console. A texture there that the
+/// Core fills from it ([`fill`]) takes the title's writes of its texels in the console's layout at the
+/// next submit, as any write to its pages does; one it doesn't fill (a layout it can't untile, or one
+/// only the GPU writes) maps all the same and is named once, since the host texture doesn't follow
+/// those bytes. Its first subresource only: where the console puts the others' bytes for `Map` isn't
+/// known. The GPU's own writes stay in VRAM, so a title reading them back through the pointer sees its
+/// own last bytes. A committed GPU-only resource's contents live in VRAM, where the CPU can't reach
+/// them; its failure names the resource.
 unsafe extern "system" fn map(p: This, subresource: u32, _read: *const c_void, out: *mut *mut c_void) -> Hresult {
     #[allow(clippy::redundant_closure_call)]
     let hr: Hresult = (move || -> Hresult {
         let r = this(p);
-        if !(r.cpu_visible || r.fill.as_ref().is_some_and(|t| t.fillable)) || subresource != 0 {
+        if !(r.cpu_visible || r.placed_on_title_memory()) || subresource != 0 {
             return E_INVALIDARG;
+        }
+        if !r.cpu_visible && !r.fill.as_ref().is_some_and(|t| t.fillable) {
+            super::failures::failed(super::com::E_NOTIMPL, "ID3D12Resource::Map (a texture its title memory doesn't fill)", || {
+                format!(
+                    "p = {p:?}, at {:#x}: {:?}; mapped, but the host texture doesn't follow the CPU's writes there ({})",
+                    r.address,
+                    r.desc,
+                    match &r.fill {
+                        None => "only the GPU writes it, or it is multisampled".to_string(),
+                        Some(_) => format!("its console layout: {:?}", super::states::texture_surface(console_desc(&r.desc)).err()),
+                    }
+                )
+            });
         }
         if !out.is_null() {
             // SAFETY: the title's out pointer.

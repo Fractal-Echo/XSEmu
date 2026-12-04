@@ -1261,8 +1261,8 @@ mod resources {
     }
 
     /// `Map` of a filled texture's first subresource gives its title address, and the title's writes through it fill
-    /// the host texture at the next submit. Its other subresources, a committed texture's, and a placed texture the Core
-    /// can't untile (a depth format without the depth flag) can't be mapped.
+    /// the host texture at the next submit. Its other subresources and a committed texture's can't be mapped; a placed
+    /// texture the Core can't untile (a depth format without the depth flag) maps to its title memory all the same.
     #[test]
     fn a_filled_texture_maps_to_its_title_memory() {
         let Some(d) = title_device() else { return };
@@ -1296,7 +1296,8 @@ mod resources {
         // SAFETY: CreatePlacedResourceX's shape, on memory we own.
         let unfilled = take(unsafe { place(d.as_raw(), p.region.base(), &depth, 0x80, std::ptr::null(), &IID_RESOURCE, &mut out) }, out);
         // SAFETY: as above.
-        assert_eq!(unsafe { f(unfilled.as_raw(), 0, std::ptr::null(), &mut at) }, E_INVALIDARG, "a texture the untiler can't read");
+        assert_eq!(unsafe { f(unfilled.as_raw(), 0, std::ptr::null(), &mut at) }, S_OK, "a texture the untiler can't read");
+        assert_eq!(at as u64, p.region.base());
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
