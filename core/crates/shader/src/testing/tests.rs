@@ -990,3 +990,17 @@ fn buffers_read_from_a_table_translate_for_the_words_a_bind_read() {
         generic.container.len()
     );
 }
+
+/// The per-operation tally counts each lowered operation and the instructions it became.
+#[test]
+fn the_op_cost_tally_counts_each_operation_and_its_instructions() {
+    let case = suite().into_iter().find(|c| c.name == "formats-from-a-table-64").unwrap();
+    set_op_costs(true);
+    take_op_costs();
+    case.translate().unwrap();
+    set_op_costs(false);
+    let costs = take_op_costs();
+    let loads = costs.iter().find(|c| c.0 == "s_load_dwordx4").copied();
+    assert!(loads.is_some_and(|c| c.1 >= 5), "the program's five, and any a test beside it lowered: {costs:?}");
+    assert!(costs.iter().all(|c| c.1 > 0) && costs.iter().any(|c| c.2 > 0), "{costs:?}");
+}

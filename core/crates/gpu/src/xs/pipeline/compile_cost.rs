@@ -8,6 +8,8 @@
 //! its own), then each stage and its DXIL bytes. `XSEMU_COMPILE_THREADS` (`4,18`) then builds the ones built, translated
 //! afresh under a nonce of the pass's own and compiled unseen, on that many threads at once, one line each with the
 //! wall-clock time, the compile milliseconds summed over the threads and the most private bytes the process added.
+//! `XSEMU_COMPILE_OPCOST` prints, after the first pass, the DXIL instructions each console operation was lowered to
+//! over every program translated, before the driver's optimisation, most first.
 //! `XSEMU_COMPILE_WORD3` (hex) translates each program for that V# word 3 at every place its V#s are read from, as
 //! though each bind read it there (`gpu.specialize_buffers`); unset, for any. Run it on a PC with the GPU in question:
 //! `XSEMU_TEST_HARDWARE=1 XSEMU_COMPILE_LIST=list.txt cargo test --release -p xsemu-gpu compile_cost -- --ignored --nocapture`.
@@ -114,6 +116,8 @@ fn compile_cost() {
     let nonce =
         std::env::var("XSEMU_COMPILE_NONCE").ok().and_then(|n| n.parse().ok()).unwrap_or(std::process::id().wrapping_mul(2654435761) | 1);
     xsemu_shader::testing::set_ident_nonce(nonce);
+    let op_costs = std::env::var_os("XSEMU_COMPILE_OPCOST").is_some();
+    xsemu_shader::testing::set_op_costs(op_costs);
     let kept = std::env::temp_dir().join(format!("xsemu-compile-cost-{}", std::process::id()));
     let one = crate::xs::pipeline_cache::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     crate::xs::pipeline_cache::set_folder(Some(kept.clone()), &device.gpu.driver_identity()).expect("a folder for the compiled pipelines");
@@ -144,6 +148,15 @@ fn compile_cost() {
             Err(why) => println!("#{n} {ms:.1} ms, again failed: {}; {}", why.chars().take(120).collect::<String>(), stages.join(" ")),
         }
         built.push(file);
+    }
+    if op_costs {
+        xsemu_shader::testing::set_op_costs(false);
+        let costs = xsemu_shader::testing::take_op_costs();
+        let all: u64 = costs.iter().map(|c| c.2).sum();
+        for (op, n, insts) in costs.iter().take(40) {
+            println!("op {op}: {n} lowered, {insts} instructions ({:.1}%)", 100.0 * *insts as f64 / all.max(1) as f64);
+        }
+        println!("op total: {all} instructions over {} operations", costs.len());
     }
     println!(
         "compiled {count}: {total:.0} ms; {again_count} of them built again from the kept forms: {total_again:.0} ms; {}",
