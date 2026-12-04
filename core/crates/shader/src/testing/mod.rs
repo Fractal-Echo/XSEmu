@@ -2349,7 +2349,8 @@ fn packed_cases() -> Vec<Case> {
 /// subtractions (an exact zero among them), a multiply, fused multiply-adds, conversions from fp32 and from integers,
 /// `v_ldexp_f16`, `v_fma_mixlo_f16` and packed adds and fmas, on the hashed halves and spread fp32 values of
 /// [`f16_cases`], and two mixes whose exact sum is just below 32768, which an fp32 sum would round to it: one of
-/// halves (32768 * 1 - 2^-24) and one of fp32 values (32768 * 1 - 2^-30). Last, past a branch whose two paths both leave rounding toward zero, the first of them again.
+/// halves (32768 * 1 - 2^-24) and one of fp32 values (32768 * 1 - 2^-30), and a mix of three fp32 sources of every
+/// exponent (the hashed halves' dwords). Last, past a branch whose two paths both leave rounding toward zero, the first of them again.
 fn rounding_cases() -> Vec<Case> {
     use Operand::*;
     let (s, v) = (Sgpr, Vgpr);
@@ -2395,6 +2396,7 @@ fn rounding_cases() -> Vec<Case> {
         packed(&mut a, "v_pk_add_f16", d + 11, &[x, x], 0b11, 0b10);
         packed(&mut a, "v_fma_mixlo_f16", d + 12, &[v(7), v(8), v(9)], 0b111, 0);
         packed(&mut a, "v_fma_mixlo_f16", d + 13, &[v(6), Float(crate::isa::InlineFloat::One), Literal(0xB080_0000)], 0, 0);
+        packed(&mut a, "v_fma_mixhi_f16", d + 14, &[w, y, x], 0, 0);
         d += ROUNDED as u8;
     }
     let join = a.label();
@@ -2430,7 +2432,7 @@ fn rounding_cases() -> Vec<Case> {
 pub const ROUNDINGS: [u16; 4] = [0xC, 0x4, 0x8, 0x0];
 
 /// How many results [`rounding_cases`] has under each rounding.
-pub const ROUNDED: usize = 14;
+pub const ROUNDED: usize = 15;
 
 /// Whether exact `r` is at least 1/16 of a half's unit from the midpoints between halves (and, with `away_from_0`, at
 /// least 1/16 from 0); `None` past the halves' range.
