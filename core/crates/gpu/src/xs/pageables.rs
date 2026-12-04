@@ -225,7 +225,14 @@ impl CommandSignature {
             [[2, ..]] => Ok(Indirect::Dispatch),
             [[10, ..]] => Ok(Indirect::DispatchMesh),
             args => {
-                let names: Vec<&str> = args.iter().map(|a| ARGUMENT_NAMES.get(a[0] as usize).copied().unwrap_or("unknown")).collect();
+                let names: Vec<String> = args
+                    .iter()
+                    .map(|a| {
+                        ARGUMENT_NAMES
+                            .get(a[0] as usize)
+                            .map_or_else(|| format!("argument type {} ({:x?})", a[0], &a[1..]), |n| n.to_string())
+                    })
+                    .collect();
                 Err(format!(
                     "a command signature of {}: only a single draw, indexed draw, dispatch or mesh dispatch runs",
                     names.join(", ")

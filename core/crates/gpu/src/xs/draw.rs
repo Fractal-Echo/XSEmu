@@ -310,7 +310,12 @@ pub(super) fn draw_with(
     issue: impl FnOnce(&ID3D12GraphicsCommandList),
 ) {
     match rec(p).draw(start_instance, first_vertex, mesh, issue) {
-        Ok(()) => super::activity::add(super::activity::Count::Draw, 1),
+        Ok(()) => {
+            super::activity::add(super::activity::Count::Draw, 1);
+            if mesh {
+                super::activity::add(super::activity::Count::MeshDraw, 1);
+            }
+        }
         Err((super::compile::COMPILING, _)) => {}
         Err((hr, why)) => {
             super::activity::add(super::activity::Count::DrawDropped, 1);
@@ -583,12 +588,14 @@ unsafe extern "system" fn execute_indirect(
     // SAFETY: the title's signature pointer.
     let Some(s) = (unsafe { ComPtr::<CommandSignature>::from_title(signature) }) else {
         failed(E_INVALIDARG, SITE, || format!("{}: not a command signature the Core made", inputs()));
+        super::activity::add(super::activity::Count::IndirectDropped, 1);
         return;
     };
     let kind = match s.inner.indirect() {
         Ok(k) => k,
         Err(why) => {
             failed(E_NOTIMPL, SITE, || format!("{}: {why}; the commands are dropped", inputs()));
+            super::activity::add(super::activity::Count::IndirectDropped, 1);
             return;
         }
     };
@@ -599,6 +606,7 @@ unsafe extern "system" fn execute_indirect(
         Ok(h) => h,
         Err(hr) => {
             failed(hr, SITE, || format!("{}: the host refused the command signature", inputs()));
+            super::activity::add(super::activity::Count::IndirectDropped, 1);
             return;
         }
     };
@@ -606,8 +614,8 @@ unsafe extern "system" fn execute_indirect(
     if kind == Indirect::DispatchMesh
         && let Some(why) = mesh_refused(&rec.device().inner.gpu.device)
     {
-        super::activity::add(super::activity::Count::DrawDropped, 1);
         failed(E_NOTIMPL, SITE, || format!("{}: {why}; the commands are dropped", inputs()));
+        super::activity::add(super::activity::Count::IndirectDropped, 1);
         return;
     }
     let len = u64::from(max - 1) * u64::from(s.inner.stride) + kind.bytes();
@@ -619,6 +627,7 @@ unsafe extern "system" fn execute_indirect(
         Ok(a) => a,
         Err(why) => {
             failed(E_NOTIMPL, SITE, || format!("{}: the arguments: {why}; the commands are dropped", inputs()));
+            super::activity::add(super::activity::Count::IndirectDropped, 1);
             return;
         }
     };
@@ -626,6 +635,7 @@ unsafe extern "system" fn execute_indirect(
         Ok(c) => c,
         Err(why) => {
             failed(E_NOTIMPL, SITE, || format!("{}: the count: {why}; the commands are dropped", inputs()));
+            super::activity::add(super::activity::Count::IndirectDropped, 1);
             return;
         }
     };
