@@ -1,6 +1,7 @@
 //! The input trace (setting `input.trace`, off by default): each distinct kind of call a title
-//! makes on the Core's GameInput, logged the first time and at every power of ten, so one run shows
-//! how a title finds its devices and reads them. Diagnostics only.
+//! makes on the Core's GameInput, and of callback the Core makes with the script's devices, logged
+//! the first time and at every power of ten, so one run shows how a title finds its devices and
+//! reads them. Diagnostics only.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};

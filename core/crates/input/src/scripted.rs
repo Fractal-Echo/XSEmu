@@ -107,6 +107,10 @@ impl Work {
         if !registered(self.token()) {
             return;
         }
+        crate::trace::call(|| match self {
+            Work::Reading(r, _) => format!("the Core calls a reading callback (kind {:#x}) with a script reading", r.kind),
+            Work::Device(r, _) => format!("the Core calls a device callback (kind {:#x}) with a script device", r.kind),
+        });
         match self {
             Work::Reading(r, reading) => {
                 // SAFETY: the title's GameInputReadingCallback.
