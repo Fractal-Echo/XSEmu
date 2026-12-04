@@ -282,57 +282,92 @@ impl Packed {
 
 /// Live resources by title address, overlaps and all (titles alias placed resources): which
 /// buffer holds an address, and which texture starts at one. The newest wins where several do.
-#[derive(Debug, Default)]
+/// Buffers are kept by length class, the class of lengths in `[2^k, 2^(k+1))`, so a lookup reads
+/// only the buffers of each class starting close enough below the address to reach it, however
+/// long the longest buffer is.
+#[derive(Debug)]
 pub struct AddressIndex<T: Copy> {
-    /// (start, serial) -> (end, is a buffer, the resource).
-    by_start: BTreeMap<(u64, u64), (u64, bool, T)>,
-    /// The longest buffer ever added: no buffer starting further below an address reaches it.
-    longest: u64,
+    /// Per length class: (start, serial) -> (end, the resource).
+    buffers: [BTreeMap<(u64, u64), (u64, T)>; 64],
+    /// The classes that hold a buffer, a bit each.
+    classes: u64,
+    /// (start, serial) -> the texture.
+    textures: BTreeMap<(u64, u64), T>,
+}
+
+impl<T: Copy> Default for AddressIndex<T> {
+    fn default() -> Self {
+        AddressIndex { buffers: std::array::from_fn(|_| BTreeMap::new()), classes: 0, textures: BTreeMap::new() }
+    }
 }
 
 impl<T: Copy> AddressIndex<T> {
     pub fn new() -> AddressIndex<T> {
-        AddressIndex { by_start: BTreeMap::new(), longest: 0 }
+        AddressIndex::default()
+    }
+
+    fn class(bytes: u64) -> usize {
+        bytes.max(1).ilog2() as usize
     }
 
     pub fn insert(&mut self, start: u64, bytes: u64, serial: u64, buffer: bool, value: T) {
         let bytes = bytes.max(1);
         if buffer {
-            self.longest = self.longest.max(bytes);
+            let k = Self::class(bytes);
+            self.buffers[k].insert((start, serial), (start.saturating_add(bytes), value));
+            self.classes |= 1 << k;
+        } else {
+            self.textures.insert((start, serial), value);
         }
-        self.by_start.insert((start, serial), (start.saturating_add(bytes), buffer, value));
     }
 
     pub fn remove(&mut self, start: u64, serial: u64) {
-        self.by_start.remove(&(start, serial));
+        if self.textures.remove(&(start, serial)).is_some() {
+            return;
+        }
+        let mut classes = self.classes;
+        while classes != 0 {
+            let k = classes.trailing_zeros() as usize;
+            classes &= classes - 1;
+            if self.buffers[k].remove(&(start, serial)).is_some() {
+                if self.buffers[k].is_empty() {
+                    self.classes &= !(1 << k);
+                }
+                return;
+            }
+        }
+    }
+
+    /// Each buffer reaching any of `[start, end)`: its start, serial and resource.
+    fn reaching(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, u64, T)> + '_ {
+        let mut classes = self.classes;
+        std::iter::from_fn(move || {
+            (classes != 0).then(|| {
+                let k = classes.trailing_zeros() as usize;
+                classes &= classes - 1;
+                k
+            })
+        })
+        .flat_map(move |k| {
+            let lowest = start.saturating_sub((2u64 << k.min(62)) - 1);
+            self.buffers[k].range((lowest, 0)..(end, 0)).filter(move |(_, (e, _))| start < *e).map(|(&(s, serial), &(_, v))| (s, serial, v))
+        })
     }
 
     /// The newest buffer holding `address`, or with `buffer` false the newest texture starting
     /// there, with its serial.
     pub fn find(&self, address: u64, buffer: bool) -> Option<(u64, T)> {
         if !buffer {
-            return self
-                .by_start
-                .range((address, 0)..=(address, u64::MAX))
-                .rev()
-                .find(|(_, (_, b, _))| !b)
-                .map(|(&(_, serial), &(_, _, v))| (serial, v));
+            return self.textures.range((address, 0)..=(address, u64::MAX)).next_back().map(|(&(_, serial), &v)| (serial, v));
         }
-        let lowest = address.saturating_sub(self.longest.saturating_sub(1));
-        self.by_start
-            .range((lowest, 0)..=(address, u64::MAX))
-            .filter(|(_, (end, b, _))| *b && address < *end)
-            .max_by_key(|((_, serial), _)| *serial)
-            .map(|(&(_, serial), &(_, _, v))| (serial, v))
+        self.reaching(address, address.saturating_add(1)).max_by_key(|&(_, serial, _)| serial).map(|(_, serial, v)| (serial, v))
     }
 
-    /// The buffers holding any of `[start, end)`, with their serials.
+    /// The buffers holding any of `[start, end)`, with their serials, by start.
     pub fn buffers_over(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, T)> + '_ {
-        let lowest = start.saturating_sub(self.longest.saturating_sub(1));
-        self.by_start
-            .range((lowest, 0)..(end, 0))
-            .filter(move |(_, (e, b, _))| *b && start < *e)
-            .map(|(&(_, serial), &(_, _, v))| (serial, v))
+        let mut over: Vec<(u64, u64, T)> = self.reaching(start, end).collect();
+        over.sort_by_key(|&(s, serial, _)| (s, serial));
+        over.into_iter().map(|(_, serial, v)| (serial, v))
     }
 }
 
@@ -659,6 +694,27 @@ mod tests {
         assert_eq!(over(base + 0x1_0000, base + 0x1_0001), [1, 2]);
         assert!(over(base + 0x4_0000, base + 0x5_0000).is_empty(), "the texture and the bytes past every buffer");
         assert!(over(base - 0x1000, base).is_empty());
+    }
+
+    #[test]
+    fn a_long_buffer_is_found_far_past_its_start_beside_many_short_ones() {
+        let mut a = AddressIndex::new();
+        let base = 0x20_0000_0000u64;
+        a.insert(base, 4 << 30, 1, true, 'L');
+        for i in 0..1000u64 {
+            a.insert(base + i * 0x1_0000, 0x100, 10 + i, true, 's');
+            a.insert(base + i * 0x1_0000 + 0x8000, 0x100, 5000 + i, false, 't');
+        }
+        assert_eq!(a.find(base + (3 << 30), true), Some((1, 'L')), "3 GiB in, only the long one");
+        assert_eq!(a.find(base + 0x5_0010, true), Some((15, 's')), "a newer short one over it");
+        assert_eq!(a.find(base + 0x5_0100, true), Some((1, 'L')), "just past the short one");
+        assert_eq!(a.find(base + (4 << 30), true), None);
+        assert_eq!(a.find(base + 0x5_8000, false), Some((5005, 't')));
+        a.remove(base, 1);
+        assert_eq!(a.find(base + (3 << 30), true), None, "gone with its removal");
+        a.remove(base + 0x5_8000, 5005);
+        assert_eq!(a.find(base + 0x5_8000, false), None);
+        assert_eq!(a.buffers_over(base, base + 0x2_0001).map(|(serial, _)| serial).collect::<Vec<_>>(), [10, 11, 12]);
     }
 
     #[test]
