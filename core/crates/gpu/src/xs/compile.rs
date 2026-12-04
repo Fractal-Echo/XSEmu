@@ -175,6 +175,8 @@ struct Pool {
     busy: AtomicUsize,
     /// The threads it was last sized to.
     target: AtomicUsize,
+    /// Times a thread held back from a job for want of memory.
+    held: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -197,7 +199,13 @@ impl Queue {
 
 impl Pool {
     fn new() -> Self {
-        Pool { queue: Mutex::new(Queue::default()), ready: Condvar::new(), busy: AtomicUsize::new(0), target: AtomicUsize::new(0) }
+        Pool {
+            queue: Mutex::new(Queue::default()),
+            ready: Condvar::new(),
+            busy: AtomicUsize::new(0),
+            target: AtomicUsize::new(0),
+            held: AtomicUsize::new(0),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
@@ -225,6 +233,8 @@ impl Pool {
     }
 
     fn run(&self) {
+        #[cfg(windows)]
+        below_normal();
         loop {
             let job = {
                 let mut q = self.lock();
@@ -233,15 +243,23 @@ impl Pool {
                         q.threads -= 1;
                         return;
                     }
+                    if q.jobs.iter().any(|j| !j.is_empty()) && self.busy.load(Ordering::Relaxed) > 0 && low_memory() {
+                        self.held.fetch_add(1, Ordering::Relaxed);
+                        q = self.ready.wait_timeout(q, std::time::Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
+                        continue;
+                    }
                     match q.next() {
-                        Some(job) => break job,
+                        Some(job) => {
+                            self.busy.fetch_add(1, Ordering::Relaxed);
+                            break job;
+                        }
                         None => q = self.ready.wait(q).unwrap_or_else(|e| e.into_inner()),
                     }
                 }
             };
-            self.busy.fetch_add(1, Ordering::Relaxed);
             job();
             self.busy.fetch_sub(1, Ordering::Relaxed);
+            self.ready.notify_one();
         }
     }
 
@@ -268,8 +286,30 @@ impl Pool {
     }
 }
 
-/// Hardware threads `gpu.compile_threads` 0 leaves to the title and the Core's other threads.
-pub const RESERVE: usize = 6;
+/// Hardware threads `gpu.compile_threads` 0 leaves to the title and the Core's other threads. Measured in a title run on
+/// a 24-thread PC (`telemetry.busy_cores`): everything but the compiles kept 0.9 cores busy on average and 2.75 at the
+/// 95th percentile, with loading peaks near 9 that the compile threads, below normal priority, give way to. Cold
+/// compiles of 24 large pipelines on an RTX 3080 took 498 s on 4 threads, 222 s on 12, 196 s on 18 and 150 s on 24.
+pub const RESERVE: usize = 4;
+
+/// Available physical memory below which a compile thread starts no job while another compile runs: each large
+/// pipeline's driver compile held about 0.5 GiB (11 GiB more private bytes for 24 at once on an RTX 3080).
+const MEMORY_FLOOR: u64 = 3 << 30;
+
+/// Whether the PC's available memory, as the sampler last saw it, is under [`MEMORY_FLOOR`].
+fn low_memory() -> bool {
+    xsemu_telemetry::sampler::try_latest().is_some_and(|s| s.system.available > 0 && s.system.available < MEMORY_FLOOR)
+}
+
+/// Runs the calling thread below normal priority, so the title's threads take a core before a compile does.
+#[cfg(windows)]
+fn below_normal() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    // SAFETY: the calling thread's own pseudo-handle.
+    if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } {
+        eprintln!("xsemu-core: gpu.compile_threads: a compile thread kept its priority: {e}");
+    }
+}
 
 static CONFIGURED: AtomicUsize = AtomicUsize::new(0);
 static POOL: OnceLock<Option<&'static Pool>> = OnceLock::new();
@@ -328,7 +368,12 @@ pub fn describe() -> String {
         _ => "gpu.compile_threads".to_string(),
     };
     let queued = ahead + bound + blocking;
-    format!("{threads} threads ({size}), {busy} busy; {queued} queued: {blocking} a draw waits on, {bound} bound, {ahead} made ahead")
+    let held = match POOL.get() {
+        Some(Some(pool)) => pool.held.load(Ordering::Relaxed),
+        _ => 0,
+    };
+    let held = if held > 0 { format!("; held back for memory {held} times") } else { String::new() };
+    format!("{threads} threads ({size}), {busy} busy; {queued} queued: {blocking} a draw waits on, {bound} bound, {ahead} made ahead{held}")
 }
 
 #[cfg(test)]
