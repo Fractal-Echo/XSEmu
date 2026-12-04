@@ -95,10 +95,6 @@ enum Remapped {
     Done,
     /// The queue's work before it didn't finish in `labels::LIMIT`; nothing was remapped.
     Busy,
-    /// A run of it lies under a live buffer placed on title memory (the run's start and the
-    /// buffer's address), whose host resources and directory entries name the old pages; nothing
-    /// was remapped.
-    UnderBuffer(u64, u64),
     Refused(RemapError),
 }
 
@@ -282,14 +278,10 @@ fn run(host: &ID3D12CommandQueue, timer: &mut Option<Timer>, idle: &mut Idle, op
                 return;
             }
             let _remapping = super::resource::remapping();
-            let under = r.remaps.iter().find_map(|m| Some((m.at, super::resource::title_buffer_over(m.at, m.pages * PAGE)?)));
-            if let Some((at, buffer)) = under {
-                let _ = r.done.send(Remapped::UnderBuffer(at, buffer));
-                return;
-            }
             let outcome = match (r.remap)(&r.remaps) {
                 Ok(()) => {
                     for m in &r.remaps {
+                        super::resource::remapped_under(m.at, m.pages * PAGE);
                         r.device.inner.bindless.resource_changed(m.at, m.pages * PAGE);
                     }
                     Remapped::Done
@@ -563,7 +555,6 @@ fn remap(q: &Queue, site: &'static str, batches: &[(u64, Vec<Range>)], pool: u64
     match outcome {
         Remapped::Done => S_OK,
         Remapped::Busy => fail(E_FAIL, format!("the queue's work before the remap didn't finish in {:?}; nothing remapped", labels::LIMIT)),
-        Remapped::UnderBuffer(at, buffer) => fail(E_NOTIMPL, format!("a remap at {at:#x} under a live buffer placed at {buffer:#x}")),
         Remapped::Refused(RemapError::Unavailable) => fail(E_NOTIMPL, format!("{}", RemapError::Unavailable)),
         Remapped::Refused(e) => fail(E_FAIL, format!("the memory model refused the remap: {e}")),
     }

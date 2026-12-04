@@ -5490,10 +5490,10 @@ mod page_pools {
         *device(&d).remap.lock().unwrap() = xsemu_memory::pages::remap;
     }
 
-    /// A remap under a live buffer placed on title memory is refused whole: the buffer's host
-    /// resources and directory entries name the pages mapped there when it was made.
+    /// A remap under a live buffer placed on title memory runs, as on the console, and the buffer
+    /// follows its mapping from then on: its host buffer named the pages mapped there when it was made.
     #[test]
-    fn a_remap_under_a_live_placed_buffer_is_refused() {
+    fn a_remap_under_a_live_placed_buffer_runs_and_the_buffer_follows_its_mapping() {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
 
         use crate::xs::abi::IID_RESOURCE;
@@ -5521,14 +5521,16 @@ mod page_pools {
         *device(&d).remap.lock().unwrap() = |_: &[Remap]| Ok(());
         let q = queue(&d, 0);
         let clear: unsafe extern "system" fn(*mut c_void, u64, u32, u32) -> Hresult = call(q.as_raw(), "ClearPageMappingsX");
+        // SAFETY: a live resource of ours.
+        let buffer = unsafe { downcast::<crate::xs::resource::Resource>(placed.as_raw()) }.unwrap();
+        assert!(buffer.inner.whole(), "one host buffer while its pages stay");
         // SAFETY: the method's shape.
-        unsafe {
-            assert_eq!(clear(q.as_raw(), region.base(), 2, 0), E_NOTIMPL, "the buffer's page among the remapped");
-            assert_eq!(clear(q.as_raw(), region.base() + 2 * PAGE, 2, 0), S_OK, "past the buffer");
-        }
-        drop(placed);
+        unsafe { assert_eq!(clear(q.as_raw(), region.base() + 2 * PAGE, 2, 0), S_OK, "past the buffer") };
+        assert!(buffer.inner.whole(), "a remap past it leaves it alone");
         // SAFETY: as above.
-        assert_eq!(unsafe { clear(q.as_raw(), region.base(), 2, 0) }, S_OK, "the buffer gone, the remap runs");
+        unsafe { assert_eq!(clear(q.as_raw(), region.base(), 2, 0), S_OK, "the buffer's page among the remapped") };
+        assert!(!buffer.inner.whole(), "it follows its mapping from then on");
+        drop(placed);
     }
 }
 

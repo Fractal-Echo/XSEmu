@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -736,6 +736,9 @@ pub struct Resource {
     /// For a buffer on title memory mapped out of order, its host buffers run by run; `host` and
     /// `offset` are the first run's. Empty otherwise.
     pub runs: Vec<Run>,
+    /// For a buffer placed on title memory all mapped, once the title remapped pages under it: from then on it follows
+    /// its mapping as one placed with pages unmapped does, and `host` and `runs` name pages no longer there.
+    followed: OnceLock<Unplaced>,
     /// For a texture placed on title memory that is filled from it, its watched bytes and states.
     pub fill: Option<fill::Tracked>,
     /// The console state each subresource's last recorded transition left it in, or the one it was
@@ -1123,6 +1126,7 @@ impl Resource {
             bound: Mutex::new(None),
             backing,
             runs: Vec::new(),
+            followed: OnceLock::new(),
             fill: None,
             states,
             _charge: charge,
@@ -1135,7 +1139,7 @@ impl Resource {
     /// mapped when it was placed, the pages mapped there now, or none when a byte of the range has none.
     pub fn pieces(&self, from: u64, len: u64) -> Vec<(ID3D12Resource, u64, u64)> {
         let _scope = owner_scope(Owner::GpuObjects);
-        if let Backing::Unplaced(u) = &self.backing {
+        if let Some(u) = self.unplaced() {
             return u.pieces(&self.device, self.address, self.desc.Width, self.address + from, len, self.host_state_now());
         }
         if self.runs.is_empty() {
@@ -1155,7 +1159,15 @@ impl Resource {
     /// Whether `host` from `offset` holds all of this resource: not a buffer on title memory mapped out of order or
     /// not all mapped.
     pub fn whole(&self) -> bool {
-        self.runs.is_empty() && !matches!(self.backing, Backing::Unplaced(_))
+        self.runs.is_empty() && self.unplaced().is_none()
+    }
+
+    /// How a buffer that follows its mapping makes its host buffers: placed with pages unmapped, or remapped under.
+    fn unplaced(&self) -> Option<&Unplaced> {
+        match &self.backing {
+            Backing::Unplaced(u) => Some(u),
+            _ => self.followed.get(),
+        }
     }
 
     /// Whether this is a buffer translated shaders can write, whose shader states are the host's
@@ -1166,10 +1178,10 @@ impl Resource {
 
     /// Whether the host resource takes unordered access: for a buffer on title memory not all mapped, its runs.
     pub fn takes_uav(&self) -> bool {
-        let flags = match &self.backing {
-            Backing::Unplaced(u) => u.host_desc.Flags,
+        let flags = match self.unplaced() {
+            Some(u) => u.host_desc.Flags,
             // SAFETY: a plain query on a live resource.
-            _ => unsafe { self.host.GetDesc() }.Flags,
+            None => unsafe { self.host.GetDesc() }.Flags,
         };
         flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
     }
@@ -1185,7 +1197,7 @@ impl Resource {
     /// made for it so far.
     pub fn hosts(&self) -> Vec<ID3D12Resource> {
         let _scope = owner_scope(Owner::GpuObjects);
-        if let Backing::Unplaced(u) = &self.backing {
+        if let Some(u) = self.unplaced() {
             return u.runs.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, r)| r.host.clone()).collect();
         }
         if self.runs.is_empty() { vec![self.host.clone()] } else { self.runs.iter().map(|r| r.host.clone()).collect() }
@@ -1225,7 +1237,7 @@ pub fn viewed_at(d: &D3D12_RESOURCE_DESC, address: u64) -> Viewed {
 }
 
 /// Placements on title memory hold it shared from reading the pages' mapping until the resource is
-/// registered; a page remap holds it alone from its check for live buffers to its end.
+/// registered; a page remap holds it alone from the remap until the buffers under it follow their mapping.
 static PLACING: RwLock<()> = RwLock::new(());
 
 pub fn placing() -> RwLockReadGuard<'static, ()> {
@@ -1236,15 +1248,28 @@ pub fn remapping() -> RwLockWriteGuard<'static, ()> {
     PLACING.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The address of a live buffer placed on title memory over any of `[address, address + len)`: the
-/// host buffers and directory entries it was made with name the pages mapped there then.
-pub fn title_buffer_over(address: u64, len: u64) -> Option<u64> {
-    let over: Vec<(u64, usize)> =
-        BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.buffers_over(address, address.saturating_add(len)).collect();
-    over.into_iter()
-        .filter_map(|(serial, raw)| Resource::live(raw as u64, serial))
-        .find(|r| matches!(r.inner.backing, Backing::Title { .. } | Backing::Runs))
-        .map(|r| r.inner.address)
+/// The title remapped the pages of `[address, address + len)`: each live buffer placed on title memory over them,
+/// whose host buffers and directory entries name the pages mapped there when it was placed, follows its mapping from
+/// now on, as on the console, where a buffer is an address range and the pages mapped in it are its memory. Its runs
+/// for the pages mapped now are made at once, so the directory points translated shaders at them.
+pub fn remapped_under(address: u64, len: u64) {
+    let _scope = owner_scope(Owner::GpuObjects);
+    let over: Vec<(u64, usize)> = match BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(index) => index.buffers_over(address, address.saturating_add(len)).collect(),
+        None => return,
+    };
+    for r in over.into_iter().filter_map(|(serial, raw)| Resource::live(raw as u64, serial)) {
+        let res = &r.inner;
+        if !matches!(res.backing, Backing::Title { .. } | Backing::Runs) {
+            continue;
+        }
+        let u = res.followed.get_or_init(|| Unplaced {
+            host_desc: host_desc(&res.desc, true, |f| res.device.inner.bindless.typed_uav(f)),
+            runs: Mutex::new(Vec::new()),
+        });
+        let _ = u.pieces(&res.device, res.address, res.desc.Width, res.address, res.desc.Width, res.host_state_now());
+        res.device.inner.bindless.resource_changed(res.address, res.desc.Width);
+    }
 }
 
 /// The live buffer holding title GPU address `address`.
@@ -1260,7 +1285,7 @@ pub fn target_at(address: u64, buffer: bool) -> Option<(Target, ID3D12Resource, 
     let (serial, raw) = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.find(address, buffer)?;
     let r = Resource::live(raw as u64, serial)?;
     let res = &r.inner;
-    if let Backing::Unplaced(u) = &res.backing {
+    if let Some(u) = res.unplaced() {
         let (at, host, offset) = u.run_holding(&res.device, res.address, res.desc.Width, address, res.host_state_now())?;
         // SAFETY: a valid resource.
         let h = unsafe { host.GetDesc() };
