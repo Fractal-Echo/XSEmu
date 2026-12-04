@@ -1282,7 +1282,7 @@ fn store_value(cx: &mut Ctx<'_, '_>, d: Option<Value>, ty: u32, d16: bool) -> Va
 fn to16(cx: &mut Ctx<'_, '_>, c: Value, float: bool) -> Value {
     if float {
         let f = cx.bitcast(c, cx.t.f32);
-        return super::f16::narrow(cx, f);
+        return super::f16::narrow(cx, f, super::hwreg::Round::NearestEven);
     }
     let k = cx.i32(0xFFFF);
     cx.b.bin(BinOp::And, c, k)

@@ -890,6 +890,7 @@ fn memory_cases() -> Vec<Case> {
         .chain(f16_cases())
         .chain(f16_transcendental_cases())
         .chain(packed_cases())
+        .chain(rounding_cases())
         .chain(format_cases())
         .collect()
 }
@@ -2339,6 +2340,87 @@ fn packed_cases() -> Vec<Case> {
         })
         .collect()
 }
+
+/// The f16 results that round, under each fp16 rounding `s_round_mode` sets ([`ROUNDINGS`], in that order): adds,
+/// subtractions (an exact zero among them), a multiply, fused multiply-adds, conversions from fp32 and from integers,
+/// `v_ldexp_f16`, `v_fma_mixlo_f16` and packed adds and fmas, on the hashed halves and spread fp32 values of
+/// [`f16_cases`]. Last, past a branch whose two paths both leave rounding toward zero, the first of them again.
+fn rounding_cases() -> Vec<Case> {
+    use Operand::*;
+    let (s, v) = (Sgpr, Vgpr);
+    let mut a = Asm::new();
+    for (r, k) in [(1, 0x9E37_79B9u32), (2, 0x85EB_CA6B), (3, 0xC2B2_AE35)] {
+        a.v("v_mul_lo_u32", r, &[v(0), Literal(k)]);
+        a.v("v_and_b32", r, &[Literal(0xFBFF_FBFF), v(r)]);
+    }
+    a.v("v_subrev_nc_u32", 4, &[Int(32), v(0)]);
+    a.v("v_cvt_f32_i32", 5, &[v(2)]);
+    a.v("v_subrev_nc_u32", 6, &[Int(40), v(0)]);
+    a.v("v_ldexp_f32", 5, &[v(5), v(6)]);
+    let (x, y, z, w) = (v(1), v(2), v(3), v(5));
+    let first = 10u8;
+    let last = first + (ROUNDINGS.len() * ROUNDED) as u8;
+    for d in first..=last {
+        a.v("v_mov_b32", d, &[z]);
+    }
+    let packed = |a: &mut Asm, name: &str, vdst: u8, src: &[Operand], opsel_hi: u8, neg: u8| {
+        let mut valu = Valu { enc: Some(ValuEnc::Vop3p), vdst, opsel_hi, neg, neg_hi: neg, ..Valu::default() };
+        for (i, s) in src.iter().enumerate() {
+            valu.src[i] = Some(*s);
+        }
+        a.inst(op(name), Fields::Valu(valu));
+    };
+    let mut d = first;
+    for mode in ROUNDINGS {
+        a.inst(op("s_round_mode"), Fields::Sopp { simm16: mode });
+        a.v("v_add_f16", d, &[x, y]);
+        a.v("v_sub_f16", d + 1, &[x, y]);
+        a.v("v_sub_f16", d + 2, &[x, x]);
+        a.v("v_mul_f16", d + 3, &[x, y]);
+        a.v3("v_fma_f16", d + 4, None, &[x, y, z], 0, 0);
+        a.v("v_cvt_f16_f32", d + 5, &[w]);
+        a.v("v_cvt_f16_i16", d + 6, &[x]);
+        a.v3("v_ldexp_f16", d + 7, None, &[x, v(4)], 0, 0);
+        packed(&mut a, "v_fma_mixlo_f16", d + 8, &[x, w, z], 0b101, 0);
+        packed(&mut a, "v_pk_add_f16", d + 9, &[x, y], 0b11, 0);
+        packed(&mut a, "v_pk_fma_f16", d + 10, &[x, y, z], 0b111, 0);
+        packed(&mut a, "v_pk_add_f16", d + 11, &[x, x], 0b11, 0b10);
+        d += ROUNDED as u8;
+    }
+    let join = a.label();
+    a.inst(op("s_round_mode"), Fields::Sopp { simm16: 0xC });
+    a.sop1("s_mov_b32", s(20), Int(1));
+    a.sopc("s_cmp_eq_u32", s(20), Int(1));
+    a.branch("s_cbranch_scc1", join);
+    a.inst(op("s_round_mode"), Fields::Sopp { simm16: 0xC });
+    a.place(join);
+    a.v("v_add_f16", last, &[x, y]);
+    let code = a.finish();
+    let dump: Vec<Operand> = (first..=last).map(v).collect();
+    [Wave::W32, Wave::W64]
+        .into_iter()
+        .map(|wave| Case {
+            pixel: None,
+            name: format!("rounding-{}", wave.lanes()),
+            code: code.clone(),
+            wave,
+            threads: 64,
+            groups: 1,
+            user_data: Vec::new(),
+            floats: vec![false; dump.len()],
+            dump: dump.clone(),
+            memory: Vec::new(),
+            images: Vec::new(),
+        })
+        .collect()
+}
+
+/// The `s_round_mode` values [`rounding_cases`] runs under: fp16 toward zero, toward +infinity, toward -infinity, to
+/// nearest even (fp32 to nearest even in each).
+pub const ROUNDINGS: [u16; 4] = [0xC, 0x4, 0x8, 0x0];
+
+/// How many results [`rounding_cases`] has under each rounding.
+pub const ROUNDED: usize = 12;
 
 /// Whether exact `r` is at least 1/16 of a half's unit from the midpoints between halves (and, with `away_from_0`, at
 /// least 1/16 from 0); `None` past the halves' range.

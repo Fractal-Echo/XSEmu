@@ -198,7 +198,7 @@ fn hardware_registers_are_tracked_or_refused_with_their_values() {
         items.push(Item::I(sopp(SEndpgm, 0)));
         let p = cs(assemble(items), 1);
         let program = Program::build(&p.code, p.stage, p.wave).unwrap();
-        hwreg::scan(&program).map_err(Refusals::from).and_then(|mode| translate(&p).map(|t| (mode, t)))
+        hwreg::scan(&program).map_err(Refusals::from).and_then(|f| translate(&p).map(|t| (f.mode, t)))
     };
     let refused = |items, want: &str| match run(items) {
         Err(e) => assert_eq!(e.to_string(), want),
@@ -216,7 +216,26 @@ fn hardware_registers_are_tracked_or_refused_with_their_values() {
     let (mode, _) = run(vec![nop(), setreg(hw(1, 2, 2), 0), k(SGetregB32, Sgpr(4), hw(1, 2, 2))]).unwrap();
     assert_eq!(mode.denorm(), None);
 
-    refused(vec![Item::I(sopp(SRoundMode, 1))], "s_round_mode of hwreg 1 [0:4] = 0x1 rounds other than to nearest even");
+    let (mode, _) =
+        run(vec![nop(), Item::I(sopp(SRoundMode, 0xC)), nop(), setreg(hw(1, 2, 2), 1), nop(), Item::I(sopp(SRoundMode, 0))]).unwrap();
+    assert_eq!(mode.denorm(), None);
+
+    refused(vec![Item::I(sopp(SRoundMode, 1))], "s_round_mode of hwreg 1 [0:4] = 0x1 rounds fp32 other than to nearest even");
+    refused(vec![setreg(hw(1, 0, 2), 3)], "s_setreg_imm32_b32 of hwreg 1 [0:2] = 0x3 rounds fp32 other than to nearest even");
+    refused(
+        vec![
+            sopc(SCmpEqU32, Sgpr(0), Int(0)),
+            Item::Branch(SCbranchScc1, "join"),
+            Item::I(sopp(SRoundMode, 0xC)),
+            Item::Label("join"),
+            nop(),
+        ],
+        "s_round_mode of hwreg 1 [0:4] = 0xc rounds differently from another path into the same block",
+    );
+    refused(
+        vec![Item::I(sopp(SRoundMode, 0x4)), vop(VAddF64, ValuEnc::Vop3, 2, &[Vgpr(0), Vgpr(0)])],
+        "v_add_f64 with fp64 rounding other than to nearest even",
+    );
     refused(vec![setreg(hw(1, 4, 2), 1)], "s_setreg_imm32_b32 of hwreg 1 [4:6] = 0x1 flushes fp32 denormals on input or output alone");
     refused(vec![Item::I(sopp(SDenormMode, 3))], "s_denorm_mode of hwreg 1 [4:8] = 0x3 flushes fp16/fp64 denormals");
     refused(vec![setreg(hw(1, 8, 1), 1)], "s_setreg_imm32_b32 of hwreg 1 [8:9] = 0x1 sets MODE bits past the float mode");

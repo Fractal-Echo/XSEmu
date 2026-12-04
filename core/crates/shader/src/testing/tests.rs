@@ -267,6 +267,39 @@ fn the_reference_takes_packed_halves_by_opsel_and_opsel_hi() {
     }
 }
 
+/// Each f16 result rounds as its mode says: toward -infinity at most to nearest even at most toward +infinity, toward
+/// zero the one of those two nearer zero, an exact zero sum -0 only toward -infinity, and the result past the branch
+/// rounds toward zero as both paths left it.
+#[test]
+fn the_reference_rounds_halves_by_the_fp16_rounding() {
+    use crate::testing::half_float::widen;
+    for case in cases().into_iter().filter(|c| c.name.starts_with("rounding-")) {
+        let mut directed = 0;
+        for t in 0..64 {
+            let d = dump_of(&case, 0, t);
+            for k in 0..ROUNDED {
+                let [zero, up, down, even] = [0, 1, 2, 3].map(|m| d[m * ROUNDED + k]);
+                let halves = if (9..12).contains(&k) { 2 } else { 1 };
+                for h in 0..halves {
+                    let [zero, up, down, even] = [zero, up, down, even].map(|r| (r >> (16 * h)) as u16);
+                    let [fz, fu, fd, fe] = [zero, up, down, even].map(widen);
+                    directed += usize::from(up != down);
+                    let at = format!("{} thread {t} result {k} half {h}: {zero:#06x} {up:#06x} {down:#06x} {even:#06x}", case.name);
+                    assert!(fd <= fe && fe <= fu, "{at}");
+                    if fz != 0.0 {
+                        assert_eq!(zero, if fz > 0.0 { down } else { up }, "{at}");
+                    }
+                    if k == 2 || k == 11 {
+                        assert_eq!([zero, up, down, even], [0, 0, 0x8000, 0], "{at}");
+                    }
+                }
+            }
+            assert_eq!(d[ROUNDINGS.len() * ROUNDED], d[0], "{} thread {t} past the branch", case.name);
+        }
+        assert!(directed > 400, "{}: {directed} results round differently up and down", case.name);
+    }
+}
+
 #[test]
 fn the_reference_loads_and_stores_bytes_and_shorts_as_the_console_does() {
     let case = cases().into_iter().find(|c| c.name == "sub-dword-64").unwrap();

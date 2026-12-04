@@ -8,10 +8,13 @@
 //!
 //! `v_fma_mix_f32`, `v_fma_mixlo_f16` and `v_fma_mixhi_f16` take each source as an fp32 register, or where `opsel_hi`
 //! sets its bit as the f16 half `opsel` picks, an inline float then a dword as a packed f16 operation's is (its half in
-//! the low half, as ACO types a mix source `opsel_hi` marks 16-bit); `neg_hi` is their `abs`. The fused multiply-add is the host's `FMad`, as
-//! `v_fma_f32`'s is; mixlo and mixhi write their f16 result to the low or high half and keep the other.
+//! the low half, as ACO types a mix source `opsel_hi` marks 16-bit); `neg_hi` is their `abs`. The fused multiply-add is
+//! the host's `FMad`, as `v_fma_f32`'s is; mixlo and mixhi narrow their sum by the fp16 rounding (its fp32 sum rounded
+//! to nearest even first, so under a directed rounding a sum within half an fp32 unit of a half lands on it) and write
+//! it to the low or high half, keeping the other.
 
-use super::f16::{fma, max, min, narrow, widen};
+use super::f16::{fma, max, min, narrow, widen, zero_sign};
+use super::hwreg::Round;
 use super::vector::{read, source};
 use super::{Ctx, RN, Refusal, Result};
 use crate::dxil::{BinOp, Pred, Value};
@@ -31,6 +34,7 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
         return mix(cx, op, v);
     }
     let float = name.ends_with("_f16");
+    let round = cx.mode.round16();
     let stem = name.strip_prefix("v_pk_").ok_or(Refusal::Op(op))?;
     let n = op.sources();
     if !float && (v.neg | v.neg_hi) != 0 {
@@ -77,15 +81,19 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
             });
             let s: Vec<Value> = halves.iter().chain(acc.iter()).map(|&h| widen(cx, h)).collect();
             let r = match stem {
+                "add_f16" if round != Round::NearestEven => {
+                    let one = cx.f32(1.0);
+                    fma(cx, s[0], one, s[1], round)
+                }
                 "add_f16" => cx.b.bin(BinOp::Add, s[0], s[1]),
                 "mul_f16" => cx.b.bin(BinOp::Mul, s[0], s[1]),
-                "fma_f16" | "fmac_f16" => fma(cx, s[0], s[1], s[2]),
+                "fma_f16" | "fmac_f16" => fma(cx, s[0], s[1], s[2], round),
                 "min_f16" => min(cx, s[0], s[1]),
                 "max_f16" => max(cx, s[0], s[1]),
                 _ => return Err(Refusal::Op(op)),
             };
             let r = if v.clamp { cx.op_call("dx.op.unary.f32", 7, cx.t.f32, &[cx.t.f32], RN, &[r]) } else { r };
-            narrow(cx, r)
+            narrow(cx, r, round)
         } else {
             integer(cx, op, stem, &halves, v.clamp)?
         };
@@ -170,13 +178,15 @@ fn mix(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
         s.push(x);
     }
     let r = cx.op_call("dx.op.tertiary.f32", 46, cx.t.f32, &[cx.t.f32; 3], RN, &[s[0], s[1], s[2]]);
+    let round = if op == Op::VFmaMixF32 { Round::NearestEven } else { cx.mode.round16() };
+    let r = zero_sign(cx, r, [s[0], s[1], s[2]], round);
     let r = if v.clamp { cx.op_call("dx.op.unary.f32", 7, cx.t.f32, &[cx.t.f32], RN, &[r]) } else { r };
     if op == Op::VFmaMixF32 {
         let bits = cx.bitcast(r, cx.t.i32);
         cx.vdst(v.vdst, bits);
         return Ok(());
     }
-    let h = narrow(cx, r);
+    let h = narrow(cx, r, round);
     let old = cx.get(cx.vgpr(v.vdst));
     let high = op == Op::VFmaMixhiF16;
     let (keep, k) = (cx.i32(if high { 0xFFFF } else { 0xFFFF_0000u32 as i32 as i64 }), cx.i32(if high { 16 } else { 0 }));

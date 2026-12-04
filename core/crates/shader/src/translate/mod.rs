@@ -309,17 +309,18 @@ fn translate_with(
         images.iter().any(|(&(b, i), bound)| bound.view != images::View::Read && !images::writes(program.blocks[b].insts[i].op));
     let code_address = reads_code_address(&program);
     let mut refused = Refusals::default();
-    let mode = hwreg::scan(&program).unwrap_or_else(|e| {
+    let float = hwreg::scan(&program).unwrap_or_else(|e| {
         refused.add(e);
-        hwreg::Mode::default()
+        hwreg::Float::default()
     });
-    let attrs: Vec<Attr> = pixel.iter().flat_map(|_| pixel::MAIN.iter().copied()).chain(mode.denorm()).collect();
+    let attrs: Vec<Attr> = pixel.iter().flat_map(|_| pixel::MAIN.iter().copied()).chain(float.mode.denorm()).collect();
     let mut m = Module::new();
     let t = Types::new(&mut m);
     let (main, double_ext) = {
         let b = m.define("main", t.void, &[], &attrs);
         let mut cx = Ctx::new(b, t, &sources, layout);
         cx.dump = dump.to_vec();
+        cx.modes = float.at;
         cx.images = images;
         cx.follows = follows;
         cx.reads_code_address = code_address;
@@ -630,8 +631,10 @@ pub(crate) struct Ctx<'m, 'p> {
     reads_code_address: bool,
     /// The driver's own user SGPRs ([`RootType::VertexBuffers`] and the rest): the first SGPR of each and its kind.
     driver_sgprs: Vec<(u8, RootType)>,
-    /// The float mode bits written so far, in program order ([`hwreg`]).
+    /// The float mode at the current instruction ([`hwreg`]): the block's start, then its writes.
     pub mode: hwreg::Mode,
+    /// The float mode each block starts in.
+    modes: Vec<hwreg::Mode>,
     code_address: Option<Value>,
     /// The dword offset, in the program's code, of the instruction after the one being translated.
     next: u32,
@@ -711,6 +714,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
             reads_code_address: false,
             driver_sgprs: Vec::new(),
             mode: hwreg::Mode::default(),
+            modes: Vec::new(),
             code_address: None,
             next: 0,
             active: None,
@@ -1015,6 +1019,7 @@ impl<'m, 'p> Ctx<'m, 'p> {
 
     fn block(&mut self, i: usize) -> Result<()> {
         self.cur = i;
+        self.mode = self.modes.get(i).copied().unwrap_or_default();
         self.b.at(self.first[i]);
         let program = self.program;
         let block = &program.blocks[i];

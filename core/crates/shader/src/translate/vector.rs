@@ -1592,6 +1592,9 @@ fn shift64(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<()> {
 }
 
 fn double(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<()> {
+    if matches!(name, "v_add_f64" | "v_mul_f64" | "v_fma_f64") && cx.mode.round16() != super::hwreg::Round::NearestEven {
+        return Err(Refusal::Form(cx.op, "fp64 rounding other than to nearest even"));
+    }
     let f64_ty = cx.f64_ty();
     match name {
         "v_add_f64" | "v_mul_f64" => {
