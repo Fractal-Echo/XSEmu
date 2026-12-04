@@ -971,3 +971,22 @@ fn the_reference_samples_given_derivatives_beside_a_store_as_the_quads_on_the_on
         }
     }
 }
+
+/// V#s loaded from a table translate for the words a bind read there: every access is traced to its place, and the
+/// typed decodes and range checks written for those words alone come out smaller than the generic ones.
+#[test]
+fn buffers_read_from_a_table_translate_for_the_words_a_bind_read() {
+    let case = suite().into_iter().find(|c| c.name == "formats-from-a-table-64").unwrap();
+    let native = case.native();
+    let known = case.known(&native);
+    assert_eq!(known.buffer_word3.len(), 5, "{known:?}");
+    let generic = crate::translate::translate_dumping(&native, &case.dump).unwrap();
+    let specialized = case.translate().unwrap();
+    eprintln!("{} bytes of DXIL specialized, {} generic", specialized.container.len(), generic.container.len());
+    assert!(
+        specialized.container.len() * 10 < generic.container.len() * 9,
+        "{} bytes specialized, {} generic",
+        specialized.container.len(),
+        generic.container.len()
+    );
+}

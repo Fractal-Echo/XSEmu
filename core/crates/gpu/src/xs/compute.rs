@@ -18,7 +18,7 @@ use xsemu_shader::binding::ConstantTable;
 use xsemu_shader::container::native::{ExportFormat, RootParam};
 use xsemu_shader::container::{Form, HwStage, NativeProgram, Shader, StageIo};
 use xsemu_shader::dxil::container::sign;
-use xsemu_shader::translate::{PlaceSampler, Refusals, Translated};
+use xsemu_shader::translate::{Known, PlaceSampler, Refusals, Translated};
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
@@ -71,7 +71,7 @@ pub fn prepare_stage(
 ) -> Result<(NativeProgram, Program), Refused> {
     let shader = parse(container)?;
     let native = program_of(&shader, stages, what)?;
-    Ok((native.clone(), finish(native, xsemu_shader::cache::translate(native, None, &[], place))?))
+    Ok((native.clone(), finish(native, xsemu_shader::cache::translate(native, None, &[], place, &Known::default()))?))
 }
 
 /// A container's shader, refused when it holds no GFX10 code the Core can take.

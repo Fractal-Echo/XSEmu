@@ -36,6 +36,7 @@ use super::resource::Chunk;
 use super::rootsig::TableSpan;
 use xsemu_shader::binding::{Bindings, CODE_ADDRESS_DWORD, ConstantTable, MAX_USER_SGPRS, UNRESOLVED};
 use xsemu_shader::container::native::{HwStage, RootParam};
+use xsemu_shader::translate::{BufferPlace, Known};
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
 
@@ -424,6 +425,20 @@ impl Recorder {
         Ok((user, bindings))
     }
 
+    /// What a draw (or with `compute`, a dispatch) binds for a program of root layout `layout` whose V#s are read at
+    /// `places`: each V#'s word 3 where the root arguments set put its table, when the root signature (`static_tables`)
+    /// says its descriptors are static while set and a shader-visible heap holds it (a loose or volatile table's V#s
+    /// are read as the program runs).
+    fn known(&self, compute: bool, static_tables: &[bool], layout: &[RootParam], places: &[BufferPlace]) -> Known {
+        if places.is_empty() {
+            return Known::default();
+        }
+        let r = self.lock();
+        let args = if compute { &r.roots.compute } else { &r.roots.graphics };
+        let bindless = &self.device.inner.bindless;
+        binder::known(layout, args, static_tables, places, |at| bindless.heap_word(at))
+    }
+
     /// `SetPipelineState` on a list that's recording.
     pub fn set_pipeline(&self, pipeline: ComPtr<PipelineState>) {
         let _scope = owner_scope(Owner::GpuObjects);
@@ -447,7 +462,7 @@ impl Recorder {
         };
         let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
         let pso = &pipeline.inner;
-        let (programs, host) = pso.bind()?;
+        let (programs, host) = pso.bind(&|layout, places| self.known(true, pso.static_tables(), layout, places))?;
         let Programs::Compute { program, threads } = programs else {
             return Err((E_INVALIDARG, "the pipeline set is a graphics pipeline".into()));
         };
@@ -503,7 +518,7 @@ impl Recorder {
         };
         let Some(pipeline) = pipeline else { return Err((E_INVALIDARG, "no pipeline is set".into())) };
         let _scope = owner_scope(Owner::GpuObjects);
-        let (programs, host) = pipeline.inner.bind()?;
+        let (programs, host) = pipeline.inner.bind(&|layout, places| self.known(false, pipeline.inner.static_tables(), layout, places))?;
         let Programs::Graphics(stages) = programs else {
             return Err((E_INVALIDARG, "the pipeline set is a compute pipeline".into()));
         };

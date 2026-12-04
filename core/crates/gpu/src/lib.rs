@@ -99,6 +99,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "gpu.specialize_buffers",
+        group: "GPU",
+        label: "Build pipelines for the buffers bound",
+        help: "With lazy pipelines, a pipeline is built for the formats and range modes of the buffers its first draws bind (each V#'s word 3, read where the program loads it), so the driver compiles only that shape's decode instead of every format's. Another shape gets its own build, up to 4 a pipeline; past them, the build that decodes each buffer as it runs. Off builds each pipeline once, for any buffer.",
+        kind: Kind::Bool { default: true },
+        apply: Apply::Restart,
+    },
+    Def {
         id: "gpu.skip_compiling",
         group: "GPU",
         label: "Skip draws while pipelines compile",
