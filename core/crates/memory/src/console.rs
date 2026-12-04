@@ -10,6 +10,12 @@
 
 use crate::tracking::Class;
 
+/// The end of the console's address space for title memory: the console's GPU addresses have 40
+/// bits, a GPU address is the title's own address of the memory, and the console's system
+/// components check it (an acceleration structure's destination, for one). Whatever the Core
+/// places where the host picks, it places below this.
+pub const ADDRESS_END: u64 = 1 << 40;
+
 /// The CPU protections (the low byte), as on Windows.
 const CPU: u32 = 0xff;
 const PAGE_GUARD: u32 = 0x100;

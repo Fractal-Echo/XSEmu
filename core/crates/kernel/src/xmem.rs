@@ -20,15 +20,16 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use windows::Wdk::Storage::FileSystem::RtlCreateHeap;
 use windows::Win32::Foundation::{HANDLE, SetLastError, WIN32_ERROR};
 use windows::Win32::System::Memory::{
-    GetProcessHeap, HEAP_FLAGS, HeapAlloc, HeapCreate, HeapFree, HeapSize, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
-    MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
-    MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
-    VIRTUAL_ALLOCATION_TYPE, VIRTUAL_FREE_TYPE, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery, VirtualQueryEx,
+    GetProcessHeap, HEAP_FLAGS, HeapAlloc, HeapFree, HeapSize, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER,
+    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
+    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE,
+    VIRTUAL_FREE_TYPE, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery, VirtualQueryEx,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessId};
-use xsemu_memory::console::ConsoleProtect;
+use xsemu_memory::console::{ADDRESS_END, ConsoleProtect};
 use xsemu_memory::pages::{Remap, RemapError};
 use xsemu_memory::tracking::Class;
 use xsemu_memory::watch;
@@ -174,17 +175,18 @@ fn title_used() -> u64 {
 }
 
 /// Reserves `len` bytes on the host, at `base` or where the host picks, aligned to `align` and
-/// below `highest` when it picks.
+/// below `highest` when it picks, and always in the console's address space.
 fn reserve(base: u64, len: u64, kind: u32, protect: u32, align: u64, highest: Option<u64>) -> u64 {
+    let highest = highest.map_or(ADDRESS_END - 1, |h| h.min(ADDRESS_END - 1));
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: std::ptr::null_mut(),
-        HighestEndingAddress: highest.map_or(std::ptr::null_mut(), |h| h as *mut c_void),
+        HighestEndingAddress: highest as *mut c_void,
         Alignment: if align > 0x1_0000 { align as usize } else { 0 },
     };
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements.0 as u64;
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-    let picked = base == 0 && (highest.is_some() || align > 0x1_0000);
+    let picked = base == 0;
     let mut parameters = [parameter];
     // SAFETY: reserves (and maybe commits) address space in this process, with requirements that
     // outlive the call.
@@ -687,16 +689,24 @@ pub fn title_alloc_hooks() -> xsemu_memory::title_alloc::Hooks {
 const POOL_SIZE: u64 = 1 << 30;
 
 /// The internal heap for each memory type and page size, so each type's pages hold that type
-/// only. Each is one fixed-size range the host reserves up front, registered like an xmem
-/// reservation of its type, so a query on a small block reports what a large one of the same type
-/// does. Its blocks are charged as they are given, not by the pages the heap commits.
+/// only. Each is one fixed-size range reserved up front in the console's address space, where the
+/// heap commits pages as it needs them, registered like an xmem reservation of its type, so a
+/// query on a small block reports what a large one of the same type does. Its blocks are charged
+/// as they are given, not by the pages the heap commits.
 fn pool(a: &Attributes) -> Option<HANDLE> {
     static POOLS: [OnceLock<usize>; 26] = [const { OnceLock::new() }; 26];
     let index = a.memory_type as usize * 2 + usize::from(a.pages() != PageSize::K4);
     let heap = *POOLS[index].get_or_init(|| {
-        // SAFETY: a fixed-size private heap, kept for the life of the process.
-        let Ok(heap) = (unsafe { HeapCreate(HEAP_FLAGS(0), 0, POOL_SIZE as usize) }) else { return 0 };
-        let base = heap.0 as u64;
+        let base = reserve(0, POOL_SIZE, MEM_RESERVE.0, PAGE_NOACCESS.0, 0, None);
+        if base == 0 {
+            return 0;
+        }
+        // SAFETY: a fixed-size heap in the range just reserved, kept for the life of the process.
+        if unsafe { RtlCreateHeap(0, Some(base as *const c_void), Some(POOL_SIZE as usize), None, None, None) }.is_null() {
+            // SAFETY: releases the range reserved above, which nothing else holds.
+            let _ = unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
+            return 0;
+        }
         let (protect, flags) = (a.memory_type.protect(), a.xmem_flags());
         let (Some(flags), Some(split)) = (XFlags::parse(flags), ConsoleProtect::parse(protect)) else { return base as usize };
         let pages = a.pages();
@@ -1260,6 +1270,33 @@ mod tests {
         let cpu = xmem_alloc_default(64, below_4g) as u64;
         assert!(cpu != 0 && cpu < 1 << 32, "a CPU block asked below 4 GB: {cpu:#x}");
         xmem_free_default(cpu as *mut c_void, below_4g);
+    }
+
+    #[test]
+    fn title_memory_is_in_the_consoles_address_space() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let graphics = 3u64 << 29;
+        let pooled: Vec<u64> = (0..2048).map(|_| xmem_alloc_default(4000, graphics) as u64).collect();
+        for &block in &pooled {
+            assert!(block != 0 && block + 4000 <= ADDRESS_END, "a pooled block at {block:#x}");
+            // SAFETY: a live block of 4000 bytes.
+            unsafe { (block as *mut u8).write_bytes(1, 4000) };
+        }
+        let direct = xmem_alloc_default(1 << 20, graphics) as u64;
+        let reserved = xmem_virtual_alloc(std::ptr::null_mut(), 0x1_0000, MEM_RESERVE.0 | MEM_64K_PAGES, XMEM_GRAPHICS, RW | GPU_RW) as u64;
+        let cpu = title_virtual_alloc(std::ptr::null_mut(), 0x1000, MEM_RESERVE.0 | MEM_COMMIT.0, RW) as u64;
+        for (what, at, len) in
+            [("a large block", direct, 1 << 20), ("a graphics reservation", reserved, 0x1_0000), ("a CPU allocation", cpu, 0x1000)]
+        {
+            assert!(at != 0 && at + len <= ADDRESS_END, "{what} at {at:#x}");
+        }
+        for block in pooled {
+            xmem_free_default(block as *mut c_void, graphics);
+        }
+        xmem_free_default(direct as *mut c_void, graphics);
+        for at in [reserved, cpu] {
+            virtual_free(at as *mut c_void, 0, MEM_RELEASE.0);
+        }
     }
 
     #[test]

@@ -228,7 +228,7 @@ Two numbers that look like RAM and aren't: Windows charges commit for every VRAM
 
 On the console there's one physical pool, one CPU+GPU address space, and the title allocates graphics memory itself and places resources at addresses of its choosing. Coherency is a property of the page protection (write-combined, coherent, cached non-coherent, GPU-uncached), not of the API that uses it. The PC has two pools and a driver that owns VRAM placement. The Core's mapping:
 
-- Title memory is host virtual memory at the console addresses. That's the only RAM copy. The memory module records each range's coherency class from its protection.
+- Title memory is host virtual memory at the console addresses. That's the only RAM copy. A GPU address is the title's own address of the memory, and the console's GPU addresses have 40 bits, so everything the Core places where the host picks (xmem's reservations and heaps, `Region`s) lies below 1 TiB (`memory::console::ADDRESS_END`); the console's system components check it. The memory module records each range's coherency class from its protection.
 - GPU-only resources (render targets, depth, UAV textures) exist only in VRAM. The title's pages under them are committed (the title did that) but never touched, so they cost commit and no RAM.
 - Textures are detiled into host textures in VRAM when the title's bytes for them are written. The title's pages stay the title's.
 - Buffers the GPU reads are classified by use (5.4).
