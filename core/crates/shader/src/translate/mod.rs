@@ -663,7 +663,7 @@ pub(crate) struct Ctx<'m, 'p> {
     /// it ([`mesh::Mesh::pads`]); the console thread each host lane is in each pass; and the groupshared dword its counts
     /// are kept in, once declared.
     mesh_exit: Option<usize>,
-    mesh_pads: Vec<usize>,
+    mesh_pads: Vec<[usize; 2]>,
     mesh_threads: Vec<Value>,
     mesh_counts: Option<Value>,
     threads: u32,
@@ -1033,17 +1033,28 @@ impl<'m, 'p> Ctx<'m, 'p> {
             }
             self.follow(inst);
         }
+        let pads = self.mesh_pads.get(i).copied().unwrap_or_default();
         match block.term {
-            Term::Jump(to) => self.b.br(self.first[to as usize]),
+            Term::Jump(to) => {
+                self.group_barriers(pads[0]);
+                self.b.br(self.first[to as usize]);
+            }
             Term::Branch { cond, taken, next } => {
                 let c = self.cond(cond);
+                let both = pads[0].min(pads[1]);
+                self.group_barriers(both);
+                if pads[0] > both {
+                    self.group_barriers_where(c, pads[0] - both);
+                } else if pads[1] > both {
+                    let yes = self.b.module.i1(true);
+                    let not = self.b.bin(BinOp::Xor, c, yes);
+                    self.group_barriers_where(not, pads[1] - both);
+                }
                 self.b.cond_br(c, self.first[taken as usize], self.first[next as usize]);
             }
             Term::End if let Some(exit) = self.mesh_exit => {
                 self.write_dump();
-                for _ in 0..self.mesh_pads.get(i).copied().unwrap_or(0) {
-                    self.group_barrier();
-                }
+                self.group_barriers(pads[0]);
                 self.b.br(self.first[exit]);
             }
             Term::End => {

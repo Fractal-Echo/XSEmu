@@ -2024,11 +2024,14 @@ fn ms(code: Vec<u32>, clip: bool, topology: u8) -> NativeProgram {
     }
 }
 
-/// A mesh program with a path to its end past no barrier and one past one translates, the first meeting a group barrier
-/// before the end's as the hardware's barrier goes on without a wave that ended. One whose paths meet a block past
-/// different numbers of barriers, which no padding at an end can line up, is refused.
+/// Mesh programs whose waves' paths meet different numbers of barriers translate, each wave meeting the barriers its
+/// path skips as group barriers: a path to its end past no barrier where another meets one, before the end's; a path
+/// that skips a barrier and rejoins, where it rejoins (on the branch to the join, only where it's taken). One with a
+/// barrier in a loop, which no count bounds, is refused.
 #[test]
 fn mesh_programs_whose_waves_meet_different_barriers() {
+    let pads = |p: &NativeProgram| super::mesh::pads(&Program::build(&p.code, p.stage, p.wave).unwrap()).expect("bounded");
+
     let mut a = crate::testing::Asm::new();
     let end = a.label();
     a.branch("s_cbranch_scc1", end);
@@ -2037,22 +2040,28 @@ fn mesh_programs_whose_waves_meet_different_barriers() {
     a.place(end);
     a.inst(Op::SEndpgm, Fields::Sopp { simm16: 0 });
     let p = ms(a.finish(), false, 2);
-    let program = Program::build(&p.code, p.stage, p.wave).unwrap();
-    let pads = super::mesh::pads(&program).expect("one count at each block");
-    let at_ends: Vec<usize> = program.blocks.iter().zip(&pads).filter(|(b, _)| b.term == Term::End).map(|(_, &n)| n).collect();
-    assert_eq!(at_ends, [0, 1], "the end past the barrier, then the one past none");
-    let t = translate(&p).unwrap_or_else(|e| panic!("{e}"));
-    check("mesh-early-end", &t);
+    assert_eq!(pads(&p), [[0, 0], [0, 0], [1, 0]], "the end past no barrier meets one before the end's");
+    check("mesh-early-end", &translate(&p).unwrap_or_else(|e| panic!("{e}")));
 
     let mut a = crate::testing::Asm::new();
     let join = a.label();
     a.branch("s_cbranch_scc1", join);
     a.barrier();
     a.place(join);
+    a.barrier();
     a.inst(Op::SEndpgm, Fields::Sopp { simm16: 0 });
     let p = ms(a.finish(), false, 2);
-    let why = "a mesh program whose paths to a block meet different numbers of barriers";
-    assert_eq!(translate(&p).unwrap_err(), Refusal::Form(Op::SBarrier, why));
+    assert_eq!(pads(&p), [[1, 0], [0, 0], [0, 0]], "the branch past the barrier meets one where it's taken");
+    check("mesh-join", &translate(&p).unwrap_or_else(|e| panic!("{e}")));
+
+    let mut a = crate::testing::Asm::new();
+    let top = a.label();
+    a.place(top);
+    a.barrier();
+    a.branch("s_cbranch_scc1", top);
+    a.inst(Op::SEndpgm, Fields::Sopp { simm16: 0 });
+    let p = ms(a.finish(), false, 2);
+    assert_eq!(translate(&p).unwrap_err(), Refusal::Form(Op::SBarrier, "a mesh program with a barrier in a loop"));
 }
 
 /// Mesh programs, triangles and lines, with and without clip distances, in both 64-lane layouts.
