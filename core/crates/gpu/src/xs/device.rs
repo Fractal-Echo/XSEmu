@@ -2,7 +2,6 @@
 //! device; this file holds what a device is and the methods that only describe it. The creation
 //! methods arrive with the classes they make.
 
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -29,6 +28,7 @@ use super::list::{DmaList, GraphicsList};
 use super::pacing::{EVENTS, ORIGIN};
 use super::pageables::{CommandSignature, CommandSignatureDesc, Heap, QueryHeap};
 use super::queue::{Queue, QueueDesc, QueueDescX};
+use super::rawviews::{Desc, RawViews};
 use super::resource::{Chunks, Resource, console_desc, host_desc, register};
 use super::signature::RootSignature;
 use super::states;
@@ -75,8 +75,8 @@ pub struct Device {
     syncing: Mutex<()>,
     /// Textures placed on title memory, filled from it at the next submit.
     pub fills: Fills,
-    /// The resources behind placed raw views, by address and description.
-    raw_views: Mutex<HashMap<RawView, ComPtr<Resource>>>,
+    /// The resources behind placed raw views.
+    raw_views: Mutex<RawViews<ComPtr<Resource>>>,
     /// The device's DXGI view, made when the title first asks for it.
     dxgi: OnceLock<ComPtr<DxgiDevice>>,
     /// The binding contract's host root signature, made with the first pipeline (`pipeline::host_root`).
@@ -96,9 +96,6 @@ pub struct Device {
 }
 
 const _: () = assert!(size_of::<DeviceFields>() == 0x58 - 0x10);
-
-/// A placed raw view's address and its resource description's bytes.
-type RawView = (u64, [u64; 7]);
 
 impl Device {
     /// The host buffer standing in as `host` for buffers placed on title memory not all mapped: 64 KiB of VRAM, made
@@ -136,22 +133,26 @@ impl Device {
     /// raw view of title memory the title made no resource for.
     fn raw_backing(&self, device: ComPtr<Device>, desc: &D3D12_RESOURCE_DESC, address: u64) {
         // SAFETY: the description is 56 plain bytes.
-        let key = (address, unsafe { std::mem::transmute_copy::<D3D12_RESOURCE_DESC, [u64; 7]>(desc) });
+        let key = unsafe { std::mem::transmute_copy::<D3D12_RESOURCE_DESC, Desc>(desc) };
+        let buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+        let presents = super::queue::presents();
         let mut views = self.raw_views.lock().unwrap_or_else(|e| e.into_inner());
-        if views.contains_key(&key) {
-            return;
-        }
-        let _scope = owner_scope(Owner::GpuObjects);
-        let _placing = super::resource::placing();
-        match Resource::placed_at(device, address, *desc, 0, None) {
-            Ok(r) => {
-                let r = ComPtr::new(r);
-                if register(&r) {
-                    views.insert(key, r);
+        let released = views.release(presents);
+        if !views.holds(address, &key, buffer) {
+            let _scope = owner_scope(Owner::GpuObjects);
+            let _placing = super::resource::placing();
+            match Resource::placed_at(device, address, *desc, 0, None) {
+                Ok(r) => {
+                    let r = ComPtr::new(r);
+                    if register(&r) {
+                        views.keep(address, key, buffer, r, presents);
+                    }
                 }
+                Err(e) => eprintln!("xsemu-core: d3d12_xs: no resource behind a placed raw view at {address:#x}: {e}"),
             }
-            Err(e) => eprintln!("xsemu-core: d3d12_xs: no resource behind a placed raw view at {address:#x}: {e}"),
         }
+        drop(views);
+        drop(released);
     }
 
     /// Brings every mirrored heap's host descriptors up to date with what the title wrote into
@@ -159,6 +160,8 @@ impl Device {
     /// and with the resources its descriptors name.
     pub fn sync_descriptors(&self) {
         let _scope = owner_scope(Owner::GpuObjects);
+        let released = self.raw_views.lock().unwrap_or_else(|e| e.into_inner()).release(super::queue::presents());
+        drop(released);
         let _one = self.syncing.lock().unwrap_or_else(|e| e.into_inner());
         let heaps: Vec<_> = {
             let mut list = self.mirrored_heaps.lock().unwrap_or_else(|e| e.into_inner());
@@ -205,7 +208,7 @@ impl Device {
             mirrored_heaps: Mutex::new(Vec::new()),
             syncing: Mutex::new(()),
             fills: Fills::default(),
-            raw_views: Mutex::new(HashMap::new()),
+            raw_views: Mutex::new(RawViews::default()),
             dxgi: OnceLock::new(),
             compute_root: OnceLock::new(),
             graphics_root: OnceLock::new(),
@@ -943,8 +946,9 @@ const _: () = assert!(std::mem::offset_of!(PlacedRaw<SrvDesc>, address) == 40);
 const _: () = assert!(std::mem::offset_of!(PlacedRaw<UavDesc>, address) == 40);
 
 /// The resource a placed raw view sees: the title's description at the title's address, backed by
-/// a resource of the Core's at that address (made once per address and description, kept for the
-/// device's life) so the descriptor mirror finds a host resource there as for any other view.
+/// a resource of the Core's at that address (made once per address and description, a texture retired
+/// once another is made at its address: `rawviews`) so the descriptor mirror finds a host resource there as
+/// for any other view.
 ///
 /// # Safety
 /// `desc` is null or points to a resource description.
