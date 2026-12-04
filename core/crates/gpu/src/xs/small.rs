@@ -20,16 +20,22 @@ pub struct Units {
 
 impl Units {
     pub fn new() -> Units {
-        Units { taken: vec![false; UNITS], used: 0 }
+        Units::with(UNITS)
+    }
+
+    /// A heap of `len` units, none taken.
+    pub fn with(len: usize) -> Units {
+        Units { taken: vec![false; len], used: 0 }
     }
 
     /// The first unit of `count` free ones in a row, now taken.
     pub fn take(&mut self, count: usize) -> Option<usize> {
-        if count == 0 || count > UNITS - self.used {
+        let len = self.taken.len();
+        if count == 0 || count > len - self.used {
             return None;
         }
         let mut run = 0;
-        for i in 0..UNITS {
+        for i in 0..len {
             run = if self.taken[i] { 0 } else { run + 1 };
             if run == count {
                 let first = i + 1 - count;
@@ -39,6 +45,18 @@ impl Units {
             }
         }
         None
+    }
+
+    /// The first run of free units, at most `max` long, now taken: where it starts and how long it is.
+    pub fn take_up_to(&mut self, max: usize) -> Option<(usize, usize)> {
+        let start = self.taken.iter().position(|t| !t)?;
+        let count = self.taken[start..].iter().take(max).take_while(|t| !**t).count();
+        if count == 0 {
+            return None;
+        }
+        self.taken[start..start + count].iter_mut().for_each(|t| *t = true);
+        self.used += count;
+        Some((start, count))
     }
 
     pub fn give(&mut self, first: usize, count: usize) {
@@ -290,6 +308,18 @@ mod tests {
         u.give(0, UNITS);
         assert_eq!(u.take(UNITS + 1), None);
         assert_eq!(u.take(0), None);
+    }
+
+    #[test]
+    fn the_first_free_run_is_taken_up_to_a_length() {
+        let mut u = Units::with(8);
+        assert_eq!(u.take(3), Some(0));
+        assert_eq!(u.take(2), Some(3));
+        u.give(0, 2);
+        assert_eq!(u.take_up_to(5), Some((0, 2)), "the gap, as long as it runs");
+        assert_eq!(u.take_up_to(2), Some((5, 2)), "then a run cut to the length asked");
+        assert_eq!(u.take_up_to(9), Some((7, 1)));
+        assert_eq!(u.take_up_to(1), None);
     }
 
     #[test]

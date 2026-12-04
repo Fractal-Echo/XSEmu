@@ -9,7 +9,7 @@
 
 use std::ffi::c_void;
 use std::ops::Range;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -24,6 +24,7 @@ use super::com::{ComPtr, E_INVALIDARG, E_NOTIMPL};
 use super::failures;
 use super::resource::{Resource, console_desc};
 use super::states;
+use super::tiles::Tiles;
 use super::untile::{self, Rows};
 use crate::d3d;
 use crate::formats::xg_layout::Surface;
@@ -35,6 +36,12 @@ const SITE: &str = "a placed texture's fill from title memory";
 
 /// The flags of a texture only the GPU writes: render target, depth, unordered access.
 const GPU_ONLY: u32 = 0x1 | 0x2 | 0x4;
+
+/// Whether a texture placed with this console description is filled from its title memory and the Core can untile
+/// it, so its host texture can take memory a subresource at a time as its pages are mapped.
+pub fn fillable(desc: &D3D12_RESOURCE_DESC) -> bool {
+    filled(desc) && states::texture_surface(console_desc(desc)).is_ok_and(|s| s.size() != 0 && untile::supported(&s))
+}
 
 /// Whether a texture placed with this console description is filled from its title memory.
 pub fn filled(desc: &D3D12_RESOURCE_DESC) -> bool {
@@ -132,6 +139,7 @@ struct Host {
     fence: ID3D12Fence,
     value: u64,
     flights: Vec<Flight>,
+    tiles: Arc<Tiles>,
 }
 
 /// The device's textures waiting for their fill, and the queue that fills them.
@@ -141,6 +149,8 @@ pub struct Fills {
     /// Filled textures, whose pages are watched.
     watched: Mutex<Vec<Pending>>,
     host: Mutex<Option<Host>>,
+    /// The tile heaps of placed textures made reserved ([`tiles`](super::tiles)), mapped on the fill queue.
+    pub tiles: Arc<Tiles>,
 }
 
 impl Fills {
@@ -150,6 +160,37 @@ impl Fills {
         let bytes = r.inner.fill.as_ref().map_or(0, |t| t.bytes);
         let p = Pending { raw: r.as_raw() as u64, serial: r.inner.serial, address: r.inner.address, bytes };
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+    }
+
+    /// Gives subresources `subresources` (all of them when none) of `r`, a reserved texture, their tiles before a
+    /// copy recorded now writes them: on the fill queue, which the copy's submit waits for.
+    pub fn map_for_copy(&self, device: &ID3D12Device, r: &Resource, subresources: Option<&[u32]>) {
+        let Some(reserved) = r.reserved() else { return };
+        let _scope = owner_scope(Owner::GpuObjects);
+        let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        if host.is_none() {
+            *host = Host::new(device, &self.tiles).inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: the texture fill queue: {e}")).ok();
+        }
+        let Some(host) = host.as_mut() else { return };
+        let all: Vec<u32> = (0..reserved.subresources()).collect();
+        let mut took = false;
+        for &i in subresources.unwrap_or(&all) {
+            match reserved.map(device, &host.queue, &r.host, i) {
+                Ok(t) => took |= t,
+                Err(e) => {
+                    _ = failures::failed_each(e.code().0, SITE, "a reserved texture's tiles", || {
+                        format!("texture at {:#x}: {e}", r.address)
+                    });
+                }
+            }
+        }
+        if took || self.tiles.pending() {
+            host.value += 1;
+            // SAFETY: a valid queue and fence.
+            if unsafe { host.queue.Signal(&host.fence, host.value) }.is_ok() {
+                self.tiles.signalled(host.value);
+            }
+        }
     }
 
     /// A filled texture is gone.
@@ -187,10 +228,12 @@ impl Fills {
         self.watched.lock().unwrap_or_else(|e| e.into_inner()).extend(fresh);
         let mut counted = Counted { started, taking: started.elapsed(), textures: 0, pages: pages.len() as u64 };
         if host.is_none() && !due.is_empty() {
-            *host = Host::new(device).inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: the texture fill queue: {e}")).ok();
+            *host = Host::new(device, &self.tiles).inspect_err(|e| eprintln!("xsemu-core: d3d12_xs: the texture fill queue: {e}")).ok();
         }
         let host = host.as_mut()?;
         host.retire();
+        // SAFETY: a valid fence.
+        self.tiles.sweep(unsafe { host.fence.GetCompletedValue() });
         if !due.is_empty() {
             match host.fill(device, &due) {
                 Ok(()) => counted.textures = due.len() as u64,
@@ -222,7 +265,7 @@ impl Drop for Counted {
 }
 
 impl Host {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Host> {
+    fn new(device: &ID3D12Device, tiles: &Arc<Tiles>) -> windows::core::Result<Host> {
         let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
         // SAFETY: a valid device and descriptions.
         unsafe {
@@ -231,6 +274,7 @@ impl Host {
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 value: 0,
                 flights: Vec::new(),
+                tiles: tiles.clone(),
             })
         }
     }
@@ -248,7 +292,7 @@ impl Host {
         let mut total = 0u64;
         for (r, pages) in textures {
             let Some(tracked) = &r.inner.fill else { continue };
-            let Some((surface, footprints, end)) = plan(device, &r.inner, pages.as_deref(), total) else { continue };
+            let Some((surface, footprints, end)) = plan(device, &self.queue, &r.inner, pages.as_deref(), total) else { continue };
             if footprints.is_empty() {
                 continue;
             }
@@ -256,6 +300,12 @@ impl Host {
             plans.push((r, tracked.states(), surface, footprints));
         }
         if plans.is_empty() {
+            if self.tiles.pending() {
+                self.value += 1;
+                // SAFETY: a valid queue and fence.
+                unsafe { self.queue.Signal(&self.fence, self.value)? };
+                self.tiles.signalled(self.value);
+            }
             return Ok(());
         }
         let upload = d3d::buffer(device, D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_STATE_GENERIC_READ)?;
@@ -309,6 +359,7 @@ impl Host {
             self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
             self.value += 1;
             self.queue.Signal(&self.fence, self.value)?;
+            self.tiles.signalled(self.value);
             (allocator, list)
         };
         let textures = plans.iter().map(|(r, ..)| r.inner.host.clone()).collect();
@@ -332,6 +383,7 @@ impl Host {
 #[allow(clippy::type_complexity)]
 fn plan(
     device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
     r: &Resource,
     pages: Option<&[u64]>,
     base: u64,
@@ -369,6 +421,18 @@ fn plan(
         {
             continue;
         }
+        if let Some(reserved) = r.reserved() {
+            let span = if volume { Some(0..surface.size()) } else { span(&surface, slice, mip) };
+            let mapped = span.is_some_and(|s| any_mapped(r.address + s.start, s.end - s.start));
+            if !mapped && !(reserved.packed(i) && reserved.mapped(i)) {
+                reserved.unmap(queue, &r.host, i);
+                continue;
+            }
+            if mapped && let Err(e) = reserved.map(device, queue, &r.host, i) {
+                failures::failed_each(e.code().0, SITE, "a reserved texture's tiles", || format!("texture at {:#x}: {e}", r.address));
+                continue;
+            }
+        }
         let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
         // SAFETY: one entry each.
@@ -387,6 +451,28 @@ fn plan(
     }
     Some((surface, each, end))
 }
+
+/// Whether a page of `[address, address + len)` has memory: a section's view, or committed memory of another kind.
+fn any_mapped(address: u64, len: u64) -> bool {
+    let end = address + len.max(1);
+    let mut page = address & !(PAGE64K - 1);
+    while page < end {
+        let (from, to) = (page.max(address), (page + PAGE64K).min(end));
+        if xsemu_memory::sections::views(from, to - from).is_some() {
+            return true;
+        }
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a query of our own address space.
+        let n = unsafe { VirtualQuery(Some(from as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if n != 0 && info.State == MEM_COMMIT {
+            return true;
+        }
+        page += PAGE64K;
+    }
+    false
+}
+
+const PAGE64K: u64 = 0x1_0000;
 
 /// A test's step between a fill's plan and its untile, for the fill of the texture at its address.
 #[cfg(test)]

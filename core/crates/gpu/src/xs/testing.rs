@@ -933,6 +933,145 @@ mod resources {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// A texture placed on title memory with only some of its pages mapped takes host memory for the subresources
+    /// mapped and no more: each subresource gets its tiles once a page of it is mapped, and gives them back once none
+    /// is, and what a mapped subresource holds is the title's bytes.
+    #[test]
+    fn a_placed_texture_takes_tiles_only_for_the_subresources_mapped() {
+        use windows::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+
+        use crate::formats::xg_layout::{Desc, Surface};
+        let Some(d) = title_device() else { return };
+        const SIDE: u32 = 1024;
+        let desc = D3D12_RESOURCE_DESC { Width: SIDE.into(), Height: SIDE, MipLevels: 3, Flags: D3D12_RESOURCE_FLAG_NONE, ..target(1) };
+        let surface: Surface = crate::xs::states::texture_surface(Desc {
+            dimension: 3,
+            alignment: 0,
+            width: SIDE.into(),
+            height: SIDE,
+            slices: 1,
+            mips: 3,
+            format: 28,
+            samples: 1,
+            quality: 0,
+            layout: 0,
+            flags: 0,
+        })
+        .unwrap();
+        let size = (surface.size() as usize).next_multiple_of(0x10000);
+        let pages = |mip: u32| {
+            let r = surface.plane().mip_range_in_slice(0, mip).unwrap();
+            (r.start & !0xffff) as usize..(r.end as usize).next_multiple_of(0x10000)
+        };
+        let (top, rest) = (pages(0), pages(1).start.min(pages(2).start)..pages(1).end.max(pages(2).end));
+        assert!(top.end <= rest.start || rest.end <= top.start, "mip 0 shares no page with the others");
+        let mut region = xsemu_memory::Region::reserve(None, size, xsemu_telemetry::Owner::TitleGraphics).unwrap();
+        region.commit(rest.start, rest.len(), xsemu_memory::Protect::ReadWrite).unwrap();
+        let base = region.base();
+        let tag = |mip: u32, x: u32, y: u32| [x as u8, y as u8, mip as u8, 0xa5];
+        let extent = |mip: u32| SIDE >> mip;
+        let write = |mip: u32| {
+            for y in 0..extent(mip) {
+                for x in 0..extent(mip) {
+                    let at = surface.element_offset(0, mip, x.into(), y, 0, 0).unwrap().offset;
+                    // SAFETY: a committed page of the region.
+                    unsafe { std::ptr::copy_nonoverlapping(tag(mip, x, y).as_ptr(), (base + at) as *mut u8, 4) };
+                }
+            }
+        };
+        write(1);
+        write(2);
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreatePlacedResourceX's shape, on memory we own, in PIXEL_SHADER_RESOURCE.
+        let texture = take(unsafe { f(d.as_raw(), region.base(), &desc, 0x80, std::ptr::null(), &IID_RESOURCE, &mut out) }, out);
+        // SAFETY: one of our resources.
+        let placed = unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(texture.as_raw()) }.unwrap();
+        let Some(reserved) = placed.inner.reserved() else {
+            skip("this host's tiled resources can't leave a texture's tiles unmapped");
+            return;
+        };
+        let back = resources::committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(6 << 20), 0x400);
+        let at = |mip: u32| [0u64, 4 << 20, 5 << 20][mip as usize];
+        #[repr(C)]
+        struct Location {
+            resource: *mut c_void,
+            kind: u32,
+            pad: u32,
+            footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        }
+        let read = || {
+            run(&d, DIRECT, |l| {
+                transition(l, &texture, 0x80, 0x800);
+                let copy: unsafe extern "system" fn(*mut c_void, *const Location, u32, u32, u32, *const Location, *const c_void) =
+                    call(l.as_raw(), "CopyTextureRegion");
+                for mip in 0..3 {
+                    let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: at(mip),
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: extent(mip),
+                            Height: extent(mip),
+                            Depth: 1,
+                            RowPitch: extent(mip) * 4,
+                        },
+                    };
+                    let src = Location {
+                        resource: texture.as_raw(),
+                        kind: 0,
+                        pad: 0,
+                        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: mip.into(), ..Default::default() },
+                    };
+                    let dst = Location { resource: back.as_raw(), kind: 1, pad: 0, footprint };
+                    // SAFETY: CopyTextureRegion's shape.
+                    unsafe { copy(l.as_raw(), &dst, 0, 0, 0, &src, std::ptr::null()) };
+                }
+                transition(l, &texture, 0x800, 0x80);
+            });
+            // SAFETY: a mapped readback buffer the GPU is done with.
+            unsafe { std::slice::from_raw_parts(map(&back), 6 << 20) }.to_vec()
+        };
+        let holds = |got: &[u8], mip: u32| {
+            (0..extent(mip)).all(|y| {
+                (0..extent(mip)).all(|x| {
+                    let i = (at(mip) + u64::from((y * extent(mip) + x) * 4)) as usize;
+                    got[i..i + 4] == tag(mip, x, y)
+                })
+            })
+        };
+        const TILE: u64 = 0x1_0000;
+        let got = read();
+        assert!(!reserved.mapped(0) && reserved.mapped(1) && reserved.mapped(2), "tiles for the mips mapped");
+        assert_eq!(reserved.bytes(), (16 + 4) * TILE, "a 512² mip is 16 tiles, a 256² one 4");
+        assert!(holds(&got, 1) && holds(&got, 2), "the mapped mips hold the title's bytes");
+        assert!(got[..(4 << 20)].iter().all(|&b| b == 0), "mip 0, with no tiles, reads as zeros");
+
+        region.commit(top.start, top.len(), xsemu_memory::Protect::ReadWrite).unwrap();
+        write(0);
+        xsemu_memory::watch::replaced(region.base() + top.start as u64, top.len() as u64);
+        let got = read();
+        assert!(reserved.mapped(0), "mip 0 takes its tiles once its pages are mapped");
+        assert_eq!(reserved.bytes(), (64 + 16 + 4) * TILE);
+        assert!(holds(&got, 0), "and holds the title's bytes");
+
+        // SAFETY: the region's own pages, which nothing else uses.
+        unsafe { VirtualFree((region.base() + top.start as u64) as *mut c_void, top.len(), MEM_DECOMMIT).unwrap() };
+        xsemu_memory::watch::replaced(region.base() + top.start as u64, top.len() as u64);
+        read();
+        assert!(!reserved.mapped(0), "and gives them back once none of its pages is");
+        assert_eq!(reserved.bytes(), (16 + 4) * TILE);
+        drop(texture);
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// Small textures placed on title memory share one host heap instead of taking 64 KiB each, and
     /// the heap goes with the last of them.
     #[test]

@@ -442,6 +442,13 @@ unsafe extern "system" fn copy_texture_region<T: List>(
     {
         return;
     }
+    // SAFETY: the title's location, or null.
+    if let Some(l) = unsafe { dst.as_ref() }
+        && l.kind == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX.0 as u32
+        && let Some(r) = resource(l.resource)
+    {
+        r.device.inner.fills.map_for_copy(&r.device.inner.gpu.device, r, Some(&[l.footprint.Offset as u32]));
+    }
     let (Some(d), Some(s)) = (location(dst), location(src)) else { return };
     // SAFETY: live host resources; the title's box, or null.
     rec(p).record(|l| unsafe { l.CopyTextureRegion(&d, x, y, z, &s, (!area.is_null()).then_some(area)) });
@@ -482,6 +489,7 @@ unsafe extern "system" fn copy_resource<T: List>(p: *mut Com<T>, dst: *mut c_voi
     if stored_apart("ID3D12GraphicsCommandList::CopyResource", dr, sr) {
         return;
     }
+    dr.device.inner.fills.map_for_copy(&dr.device.inner.gpu.device, dr, None);
     let (d, d_at, s, s_at) = (&dr.host, dr.offset, &sr.host, sr.offset);
     if d_at == 0 && s_at == 0 && dr.whole() && sr.whole() {
         // SAFETY: live host resources.
