@@ -12,9 +12,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS6, D3D12_FEATURE_DATA_D3D12_OPTIONS6, D3D12_PREDICATION_OP, D3D12_PREDICATION_OP_EQUAL_ZERO,
-    D3D12_SHADING_RATE, D3D12_SHADING_RATE_2X2, D3D12_SHADING_RATE_2X4, D3D12_SHADING_RATE_4X2, D3D12_SHADING_RATE_4X4,
-    D3D12_SHADING_RATE_COMBINER, D3D12_VARIABLE_SHADING_RATE_TIER_1, D3D12_VARIABLE_SHADING_RATE_TIER_2, ID3D12Device, ID3D12Fence,
-    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList5, ID3D12QueryHeap, ID3D12Resource,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATES, D3D12_SHADING_RATE, D3D12_SHADING_RATE_2X2,
+    D3D12_SHADING_RATE_2X4, D3D12_SHADING_RATE_4X2, D3D12_SHADING_RATE_4X4, D3D12_SHADING_RATE_COMBINER,
+    D3D12_VARIABLE_SHADING_RATE_TIER_1, D3D12_VARIABLE_SHADING_RATE_TIER_2, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList5, ID3D12QueryHeap, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -61,7 +62,28 @@ struct Recording {
     predication: Option<(ID3D12Resource, u64, D3D12_PREDICATION_OP)>,
     /// The shading rate set (`RSSetShadingRate`), carried the same way.
     shading: Option<ShadingRate>,
+    /// The segment's gather buffer for indirect arguments: its own, since states decay between segments.
+    gather: Option<GatherRoom>,
 }
+
+/// A gather buffer, the bytes of it the segment used, and the state its last use left it in.
+struct GatherRoom {
+    buffer: ID3D12Resource,
+    size: u64,
+    used: u64,
+    state: D3D12_RESOURCE_STATES,
+}
+
+/// Room for indirect arguments in a gather buffer ([`Recorder::gather`]): where, and the state the buffer is in before
+/// the copies into it, which leave it in `INDIRECT_ARGUMENT`.
+pub struct Gathered {
+    pub buffer: ID3D12Resource,
+    pub offset: u64,
+    pub before: D3D12_RESOURCE_STATES,
+}
+
+/// Where each gathered range starts in a gather buffer.
+const GATHER_ALIGNMENT: u64 = 256;
 
 /// A base shading rate and its two combiners.
 pub type ShadingRate = (D3D12_SHADING_RATE, [D3D12_SHADING_RATE_COMBINER; 2]);
@@ -141,6 +163,7 @@ impl Recorder {
             set_shading_rate(next.list(), rate);
         }
         r.current = Some(next);
+        r.gather = None;
         r.draw.applied = false;
         Ok(Some(segment))
     }
@@ -196,12 +219,25 @@ impl Recorder {
         Some(r.allocator.as_ref()?.inner.staged(data))
     }
 
-    /// A buffer of the list's allocator to copy indirect arguments into ([`super::allocator::Allocator::gather_buffer`]);
-    /// `None` on a closed list.
-    pub fn gather_buffer(&self, bytes: u64) -> Option<windows::core::Result<ID3D12Resource>> {
-        let r = self.lock();
+    /// Room for `bytes` of indirect arguments in the segment's gather buffer, from the list's allocator
+    /// ([`super::allocator::Allocator::gather_chunk`]); `None` on a closed list. The caller records the copies into it
+    /// on the segment before asking for more room, leaving it in `INDIRECT_ARGUMENT`.
+    pub fn gather(&self, bytes: u64) -> Option<windows::core::Result<Gathered>> {
+        let mut r = self.lock();
         r.current.as_ref()?;
-        Some(r.allocator.as_ref()?.inner.gather_buffer(bytes))
+        let allocator = r.allocator.clone()?;
+        let at = r.gather.as_ref().map(|g| (g.used.next_multiple_of(GATHER_ALIGNMENT), g.size));
+        if at.is_none_or(|(at, size)| at + bytes > size) {
+            match allocator.inner.gather_chunk(bytes) {
+                Ok((buffer, size)) => r.gather = Some(GatherRoom { buffer, size, used: 0, state: D3D12_RESOURCE_STATE_COMMON }),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        let g = r.gather.as_mut()?;
+        let offset = g.used.next_multiple_of(GATHER_ALIGNMENT);
+        g.used = offset + bytes;
+        let before = std::mem::replace(&mut g.state, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        Some(Ok(Gathered { buffer: g.buffer.clone(), offset, before }))
     }
 
     /// A timestamp query of the list's allocator; `None` on a closed list.

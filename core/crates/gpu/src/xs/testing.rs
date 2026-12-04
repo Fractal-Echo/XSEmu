@@ -4500,6 +4500,40 @@ mod compute {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// An indirect mesh dispatch's group counts are copied into a gather buffer and flattened there into the one row of
+    /// groups `DispatchMesh` issues, and into nothing past the row the host takes; the bytes between commands stay.
+    #[test]
+    fn an_indirect_mesh_dispatchs_group_counts_become_one_row() {
+        let Some(d) = title_device() else { return };
+        let arguments = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xAC3);
+        let counts: [[u32; 4]; 5] = [[3, 4, 5, 9], [65535, 1, 1, 9], [65536, 1, 1, 9], [300, 300, 1, 9], [0, 7, 7, 9]];
+        // SAFETY: a mapped upload buffer of 256 bytes: five commands 16 bytes apart at offset 32.
+        unsafe { std::ptr::copy_nonoverlapping(counts.as_ptr().cast::<u32>(), map(&arguments).add(32).cast(), 20) };
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400);
+        let back_host = host_resource(&back);
+        run(&d, DIRECT, |l| {
+            // SAFETY: a live list of ours.
+            let rec = unsafe { crate::xs::list::recorder(l.as_raw()) }.unwrap();
+            let source = crate::xs::draw::Source::mesh(rec, arguments.as_raw(), 32, 5, 16).unwrap();
+            rec.record_holding([], |hl| {
+                let (b, at) = source.record(hl);
+                // SAFETY: a recording host list and live buffers.
+                unsafe {
+                    hl.ResourceBarrier(&[crate::d3d::transition(
+                        &b,
+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    hl.CopyBufferRegion(&back_host, 0, &b, at, 76);
+                }
+            });
+        });
+        // SAFETY: a mapped readback buffer of 256 bytes the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 19) };
+        assert_eq!(got, [60, 1, 1, 9, 65535, 1, 1, 9, 0, 1, 1, 9, 0, 1, 1, 9, 0, 1, 1]);
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// A program reading the constant placed after its own code, as consoles' compilers place them: `s_getpc_b64`, an
     /// offset added, `s_load_dword`, through the pipeline's copy of its code that `b0` names.
     #[test]
