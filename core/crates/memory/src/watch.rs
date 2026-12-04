@@ -462,11 +462,25 @@ impl Pages {
 
     /// For a run of `len` bytes from the page `base` that the OS says are all `host`: the
     /// protection the title sees at `base`, and how far that lasts.
+    /// Only the watched pages in the run are looked at, so a query of a large region costs what
+    /// is watched in it, not its size.
     pub fn title_view(&self, base: u64, len: u64, host: u32) -> (u32, u64) {
-        let seen = |at: u64| self.title_protection(at).unwrap_or(host);
-        let first = seen(base);
-        let run = (base..base.saturating_add(len)).step_by(PAGE).take_while(|&at| seen(at) == first).count() as u64;
-        (first, (run * P).min(len).max(len.min(P)))
+        let end = base.saturating_add(len);
+        let first = self.title_protection(base).unwrap_or(host);
+        let mut next = base + P;
+        let mut stop = end;
+        for (&at, page) in self.pages.range(next..end.max(next)) {
+            let seen = if page.state == State::Armed { page.protection } else { host };
+            if (at > next && first != host) || seen != first {
+                stop = if at > next && first != host { next } else { at };
+                break;
+            }
+            next = at + P;
+        }
+        if stop == end && next < end && first != host {
+            stop = next;
+        }
+        (first, (stop - base).min(len).max(len.min(P)))
     }
 
     /// A view of `[address, address + len)` was mapped or unmapped: its watched pages hold
@@ -1003,6 +1017,19 @@ mod tests {
         assert_eq!(p.title_view(0x1000, 0x4000, RO), (RW, 0x2000), "armed pages, then the title's own read-only one");
         assert_eq!(p.title_view(0x3000, 0x2000, RO), (RO, 0x2000));
         assert_eq!(p.title_view(0x1000, 0x10, RO), (RW, 0x10), "never past what the OS said");
+    }
+
+    /// A large region with one armed page far into it: the run of the OS's protection ends at that
+    /// page, and an armed run ends where the watched pages stop.
+    #[test]
+    fn a_query_of_a_large_region_ends_at_its_armed_pages() {
+        const FAR: u64 = 0x4000_0000;
+        let fake = os(&[(FAR, RW), (FAR + 0x1000, RW)]);
+        let mut p = Pages::default();
+        p.arm(&fake, FAR, 0x2000);
+        assert_eq!(p.title_view(0x1000, 2 * FAR, RO), (RO, FAR - 0x1000), "the OS's protection up to the armed page");
+        assert_eq!(p.title_view(FAR, FAR, RO), (RW, 0x2000), "the armed pages, up to the unwatched one after them");
+        assert_eq!(p.title_view(FAR + 0x2000, FAR, RO), (RO, FAR), "nothing armed past them");
     }
 
     #[test]
