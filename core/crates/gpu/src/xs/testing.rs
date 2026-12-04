@@ -2876,6 +2876,33 @@ mod bindless {
         assert!(entry(0) < crate::xs::heaps::SAMPLERS && entry(1) < crate::xs::heaps::SAMPLERS);
     }
 
+    /// A heap is synced only once it is made: a submit on another thread while it is being made doesn't mirror its
+    /// slots from the pages that opening it for the GPU marked written, before the title wrote any.
+    #[test]
+    fn a_heap_made_while_another_thread_submits_has_no_slot_mirrored_before_the_title_writes_one() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Some(d) = title_device() else { return };
+        let b = bindless(&d);
+        let done = Arc::new(AtomicBool::new(false));
+        let (worker, stop) = (d.clone(), done.clone());
+        let submits = xsemu_telemetry::thread::spawn("test.submit", xsemu_telemetry::thread::Role::Title, move || {
+            while !stop.load(Ordering::Relaxed) {
+                submit(&worker);
+            }
+        })
+        .unwrap();
+        let entries: Vec<u32> = (0..16)
+            .map(|_| {
+                let (_h, start) = heap(&d, 1, 4096, 1);
+                b.remap_entry(b.resolve_sampler(start + 4000 * 16))
+            })
+            .collect();
+        done.store(true, Ordering::Relaxed);
+        submits.join().unwrap();
+        assert_eq!(entries, [NONE; 16], "no slot mirrored");
+    }
+
     /// A title writes descriptors with its own stores; the mirror follows at its next submit, slot
     /// by slot, and leaves the slots it didn't change alone.
     #[test]
