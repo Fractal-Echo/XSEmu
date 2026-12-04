@@ -311,6 +311,10 @@ fn bind_with(sources: &Sources, native: &NativeProgram, statics: &mut PlaceSampl
                 let why = if words.iter().all(|&w| w == 0) { NULL_T } else { CONSTANT_T };
                 return Err(Refusal::Form(inst.op, why));
             }
+            #[cfg(any(test, feature = "testing"))]
+            if let Origin::Other(why) = &origin {
+                super::descriptors::keep_shape(sources, native.wave, (b as u32, i), m.srsrc, dwords, &format!("T# {why}"));
+            }
             let place = place_of(native, origin, m.srsrc, Bank::Resource, traced).map_err(|why| Refusal::Form(inst.op, why))?;
             let view = if writes(inst.op) { View::Write } else { View::Read };
             let sampler = match reads_sampler(inst.op) {
@@ -516,6 +520,10 @@ fn sampler_of(
         return statics(&words).map(|i| SamplerAt::Static(i, words)).ok_or(Refusal::Form(op, UNPLACED));
     }
     let origin = trace(sources, native, at.0 as u32, at.1, ssamp, 4);
+    #[cfg(any(test, feature = "testing"))]
+    if let Origin::Other(why) = &origin {
+        super::descriptors::keep_shape(sources, native.wave, (at.0 as u32, at.1), ssamp, 4, &format!("S# {why}"));
+    }
     place_of(native, origin, ssamp, Bank::Sampler, traced).map(SamplerAt::Heap).map_err(|why| Refusal::Form(op, why))
 }
 

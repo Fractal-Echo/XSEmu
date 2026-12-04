@@ -145,6 +145,48 @@ pub fn trace(sources: &Sources, native: &NativeProgram, block: BlockId, index: u
     Origin::Followed { loads: loads.into_iter().map(|(l, _)| l).collect(), moves: lead.moves }
 }
 
+/// Keeps, under [`crate::testing::set_shapes`], `why` the descriptor at SGPRs `first..first + dwords` couldn't be placed,
+/// and every instruction its registers come from, back through the registers those read, a few levels deep.
+#[cfg(any(test, feature = "testing"))]
+pub(super) fn keep_shape(sources: &Sources, wave: crate::container::Wave, at: (BlockId, usize), first: u8, dwords: u8, why: &str) {
+    if !crate::testing::SHAPES_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let inst = &sources.program.blocks[at.0 as usize].insts[at.1];
+    let mut out = format!("{why}\n  at b{}:{} {inst}\n", at.0, at.1);
+    let mut seen = Vec::new();
+    let mut work: Vec<(BlockId, usize, Reg, usize)> = (0..dwords).rev().map(|k| (at.0, at.1, Reg::S(first.wrapping_add(k)), 1)).collect();
+    while let Some((b, i, reg, depth)) = work.pop() {
+        if seen.len() >= 60 || seen.contains(&(b, i, reg)) {
+            continue;
+        }
+        seen.push((b, i, reg));
+        let pad = "  ".repeat(depth + 1);
+        let Some(defs) = sources.definitions(b, i, reg) else {
+            out += &format!("{pad}{reg:?}: past the limit\n");
+            continue;
+        };
+        let many = if defs.len() > 1 { format!(" ({} definitions)", defs.len()) } else { String::new() };
+        for d in defs {
+            match d {
+                Source::At(db, di) => {
+                    let def = &sources.program.blocks[db as usize].insts[di];
+                    out += &format!("{pad}{reg:?}{many} <- b{db}:{di} {def}\n");
+                    if depth < 5 {
+                        for r in crate::ir::effects::effects(def, wave).reads.into_iter().rev() {
+                            if matches!(r, Reg::S(n) if n < 106) {
+                                work.push((db, di, r, depth + 1));
+                            }
+                        }
+                    }
+                }
+                other => out += &format!("{pad}{reg:?}{many} <- {other:?}\n"),
+            }
+        }
+    }
+    crate::testing::SHAPES.lock().unwrap_or_else(|e| e.into_inner()).push(out);
+}
+
 /// Where a register's value was made: an instruction (block, index and the register it wrote), or the program's start
 /// (a user SGPR).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
