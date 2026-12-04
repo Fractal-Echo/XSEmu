@@ -111,6 +111,23 @@ impl TitleDlls {
         mapped.iter().map(|(name, m)| crate::start::Image::of(name.clone(), &m.loaded, true)).collect()
     }
 
+    /// The mapped DLL holding `at`, as its file name and the offset in it.
+    pub fn place(&self, at: u64) -> Option<String> {
+        #[cfg(windows)]
+        {
+            let mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
+            mapped.iter().find_map(|(name, m)| {
+                let (base, len) = (m.region().base(), m.region().len() as u64);
+                (base..base + len).contains(&at).then(|| format!("{name}+{:#x}", at - base))
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = at;
+            None
+        }
+    }
+
     /// The host modules that loading `module` binds to: its own imports, and those of the shipped
     /// DLLs it brings in that aren't loaded yet, read from their files. Delay imports bind when
     /// first called, so they aren't here.

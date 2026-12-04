@@ -218,8 +218,9 @@ impl Sampler {
             let _scope = crate::alloc::owner_scope(Owner::Telemetry);
             let mut probe = crate::sys::Probe::new();
             let mut waits = Waits::default();
+            let mut places = Places::default();
             while !flag.load(Ordering::Relaxed) {
-                publish(sample(&mut probe, &mut waits));
+                publish(sample(&mut probe, &mut waits, &mut places));
                 sleep_unless(&flag, period());
             }
         })?;
@@ -264,16 +265,42 @@ impl Waits {
     }
 }
 
-fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits) -> Snapshot {
+/// Start addresses named so far ([`thread::place`]): each is looked up once.
+#[derive(Default)]
+struct Places(std::collections::HashMap<u64, String>);
+
+impl Places {
+    fn name(&mut self, at: u64) -> String {
+        self.0.entry(at).or_insert_with(|| thread::place(at)).clone()
+    }
+}
+
+/// A thread's name: the Core's for its own threads; for the title's, the title's own name for it,
+/// else the registered name and what it runs; for the rest (the PC runtime's, the driver's), the
+/// OS name, else where it started.
+fn thread_name(t: &crate::sys::RawThread, named: Option<&thread::Named>, places: &mut Places) -> String {
+    match named {
+        Some(n) if n.role == Role::Title => match &t.os_name {
+            Some(own) => own.clone(),
+            None if n.start != 0 => format!("{} {}", n.name, places.name(n.start)),
+            None => n.name.clone(),
+        },
+        Some(n) => n.name.clone(),
+        None => t.os_name.clone().unwrap_or_else(|| if t.start != 0 { places.name(t.start) } else { format!("tid {}", t.tid) }),
+    }
+}
+
+fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits, places: &mut Places) -> Snapshot {
     let started = Instant::now();
     let raw = probe.sample();
     let names = thread::registered();
     let mut threads: Vec<ThreadLoad> = raw
         .threads
-        .into_iter()
-        .map(|t| match names.iter().find(|n| n.tid == t.tid) {
-            Some(n) => ThreadLoad { tid: t.tid, name: n.name.clone(), role: n.role, load: t.load },
-            None => ThreadLoad { tid: t.tid, name: t.os_name.unwrap_or_else(|| format!("tid {}", t.tid)), role: Role::Other, load: t.load },
+        .iter()
+        .map(|t| {
+            let named = names.iter().find(|n| n.tid == t.tid);
+            let name = thread_name(t, named, places);
+            ThreadLoad { tid: t.tid, name, role: named.map_or(Role::Other, |n| n.role), load: t.load }
         })
         .collect();
     threads.sort_by(|a, b| b.load.total_cmp(&a.load));
@@ -359,12 +386,13 @@ mod tests {
         let _r = thread::register_current("test/sampler", Role::Io);
         let mut probe = crate::sys::Probe::new();
         let mut waits = Waits::default();
-        let _first = sample(&mut probe, &mut waits);
+        let mut places = Places::default();
+        let _first = sample(&mut probe, &mut waits, &mut places);
         let spin = Instant::now();
         while spin.elapsed() < Duration::from_millis(60) {
             std::hint::black_box(0u64);
         }
-        let s = sample(&mut probe, &mut waits);
+        let s = sample(&mut probe, &mut waits, &mut places);
         if cfg!(any(windows, target_os = "linux")) {
             assert!(!s.cores.is_empty());
             assert!(s.process.private_bytes > 0);
