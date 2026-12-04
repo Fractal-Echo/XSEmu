@@ -10,7 +10,8 @@
 //! dword is read from one place on every path with no SGPR offset, from loads of that place's next dwords (a descriptor
 //! split across loads); a descriptor split across loads is never followed.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 use super::{Ctx, SHADOWS, Slot};
 use crate::binding::{RESOURCE_STRIDE, SAMPLER_STRIDE};
@@ -231,7 +232,7 @@ fn moved_from(sources: &Sources, at: (BlockId, usize), holder: Holder) -> Result
     let lane = |o: Option<Operand>| match o? {
         Operand::Int(n) => Some(n as u8 & mask),
         Operand::Literal(n) => Some(n as u8 & mask),
-        Operand::Sgpr(x) => folded(sources, at.0, at.1, x, &Cell::new(FOLD_STEPS)).map(|n| n as u8 & mask),
+        Operand::Sgpr(x) => folded(sources, at.0, at.1, x, &Fold::default()).map(|n| n as u8 & mask),
         _ => None,
     };
     Ok(match (holder, inst.op.name(), &inst.fields) {
@@ -313,7 +314,7 @@ fn load_of(sources: &Sources, native: &NativeProgram, made: Made) -> Result<(Loa
                 let low = r.wrapping_sub(first);
                 let high = match def(sources, b, i, s.sbase.wrapping_add(1)) {
                     (Source::Entry, h) if h == r.wrapping_add(1) && param_of(native, h) == Some(param) => None,
-                    (Source::At(..), _) => match folded(sources, b, i, s.sbase.wrapping_add(1), &Cell::new(FOLD_STEPS)) {
+                    (Source::At(..), _) => match folded(sources, b, i, s.sbase.wrapping_add(1), &Fold::default()) {
                         Some(h) => Some(h),
                         None => return Err(format!("s_load{by} from a constants root parameter, {high}")),
                     },
@@ -362,21 +363,44 @@ pub fn entry(sources: &Sources, block: BlockId, index: usize, reg: u8) -> Option
 /// constant the program computes in scalar operations from constants ([`folded`]): the S# a static sampler compiles
 /// to, for one.
 pub fn constant(sources: &Sources, block: BlockId, index: usize, first: u8, dwords: u8) -> Option<Vec<u32>> {
-    (0..dwords).map(|k| folded(sources, block, index, first.wrapping_add(k), &Cell::new(FOLD_STEPS))).collect()
+    (0..dwords).map(|k| folded(sources, block, index, first.wrapping_add(k), &Fold::default())).collect()
 }
 
 /// The definitions [`folded`] looks through for one value at most.
 const FOLD_STEPS: u32 = 256;
 
+/// One [`folded`] query's work: the value each definition it looked through folded to, by its instruction and the
+/// register of its result, so a definition several operands reach is folded once, and the steps left.
+struct Fold {
+    values: RefCell<HashMap<(BlockId, usize, u8), Option<u32>>>,
+    steps: Cell<u32>,
+}
+
+impl Default for Fold {
+    fn default() -> Self {
+        Fold { values: RefCell::default(), steps: Cell::new(FOLD_STEPS) }
+    }
+}
+
 /// The value of `reg` as instruction `index` of block `block` reads it, where the program makes it from constants:
 /// moves (`s_mov_b32`, `s_mov_b64`, `s_movk_i32`), `s_not_b32`, `s_brev_b32`, `s_bfm_b32`, the 32-bit bitwise, shift
 /// and arithmetic operations, and their 64-bit forms (`s_not_b64`, `s_bfm_b64`, the 64-bit bitwise operations and
 /// shifts, a register their 64-bit result's low or high half), of constants or of SGPRs that are themselves such
-/// values. Each definition it looks through takes one of `steps`, so a value that takes more than [`FOLD_STEPS`] isn't
-/// one.
-fn folded(sources: &Sources, block: BlockId, index: usize, reg: u8, steps: &Cell<u32>) -> Option<u32> {
-    steps.set(steps.get().checked_sub(1)?);
+/// values. Each definition it looks through is folded once and takes one of `fold`'s steps, so a value made through
+/// more than [`FOLD_STEPS`] definitions isn't one.
+fn folded(sources: &Sources, block: BlockId, index: usize, reg: u8, fold: &Fold) -> Option<u32> {
     let (Source::At(b, i), at) = def(sources, block, index, reg) else { return None };
+    if let Some(&v) = fold.values.borrow().get(&(b, i, at)) {
+        return v;
+    }
+    fold.steps.set(fold.steps.get().checked_sub(1)?);
+    let v = evaluate(sources, b, i, at, fold);
+    fold.values.borrow_mut().insert((b, i, at), v);
+    v
+}
+
+/// The value register `at` holds after instruction `i` of block `b` writes it, for [`folded`].
+fn evaluate(sources: &Sources, b: BlockId, i: usize, at: u8, fold: &Fold) -> Option<u32> {
     let inst = &sources.program.blocks[b as usize].insts[i];
     let wide = |o: &Operand| match *o {
         Operand::Literal(x) => Some(u64::from(x)),
@@ -384,12 +408,12 @@ fn folded(sources: &Sources, block: BlockId, index: usize, reg: u8, steps: &Cell
         _ => None,
     };
     let value = |o: &Operand| match *o {
-        Operand::Sgpr(x) => folded(sources, b, i, x, steps),
+        Operand::Sgpr(x) => folded(sources, b, i, x, fold),
         _ => wide(o).map(|v| v as u32),
     };
     let pair = |o: &Operand| match *o {
         Operand::Sgpr(x) => {
-            Some(u64::from(folded(sources, b, i, x, steps)?) | u64::from(folded(sources, b, i, x.wrapping_add(1), steps)?) << 32)
+            Some(u64::from(folded(sources, b, i, x, fold)?) | u64::from(folded(sources, b, i, x.wrapping_add(1), fold)?) << 32)
         }
         _ => wide(o),
     };
