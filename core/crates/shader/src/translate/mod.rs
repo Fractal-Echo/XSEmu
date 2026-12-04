@@ -323,7 +323,7 @@ fn translate_with(
     let attrs: Vec<Attr> = pixel.iter().flat_map(|_| pixel::MAIN.iter().copied()).chain(float.mode.denorm()).collect();
     let mut m = Module::new();
     let t = Types::new(&mut m);
-    let (main, double_ext) = {
+    let main = {
         let b = m.define("main", t.void, &[], &attrs);
         let mut cx = Ctx::new(b, t, &sources, layout);
         cx.dump = dump.to_vec();
@@ -382,8 +382,7 @@ fn translate_with(
         if !cx.refused.0.is_empty() {
             return Err(std::mem::take(&mut cx.refused));
         }
-        let double_ext = cx.double_ext;
-        (cx.b.finish(), double_ext)
+        cx.b.finish()
     };
     let mut entry = match (&pixel, &vertex) {
         _ if let Some(m) = &mesh => {
@@ -443,8 +442,8 @@ fn translate_with(
     if m.declares(|name| name == "dx.op.sampleCmpLevel.f32") {
         entry.model = entry.model.max(SAMPLE_CMP_LEVEL_MODEL);
     }
-    (entry.flags, entry.features) = flags(&m, &entry.resources, double_ext);
-    if uav_loads {
+    (entry.flags, entry.features) = flags(&m, &entry.resources);
+    if m.loads_multicomponent_write_views() {
         entry.flags |= 1 << 13;
         entry.features |= 0x800;
     }
@@ -527,9 +526,9 @@ fn reads_code_address(program: &Program) -> bool {
 
 /// The shader flags and `SFI0` features the module's types, operations and bound resources need, as the validator
 /// works them out.
-fn flags(m: &Module, resources: &[Resource], double_ext: bool) -> (u64, u64) {
+fn flags(m: &Module, resources: &[Resource]) -> (u64, u64) {
     let (mut flags, mut features) = (0u64, 0u64);
-    if m.has_type(&Type::Double) {
+    if m.uses_type(&Type::Double) {
         flags |= 1 << 2;
         features |= 0x1;
     }
@@ -546,7 +545,7 @@ fn flags(m: &Module, resources: &[Resource], double_ext: bool) -> (u64, u64) {
     if resources.iter().any(|r| matches!(r.shape, shape::RAW_BUFFER | shape::STRUCTURED_BUFFER)) {
         flags |= 1 << 4;
     }
-    if m.has_type(&Type::Int(64)) {
+    if m.uses_type(&Type::Int(64)) {
         flags |= 1 << 20;
         features |= 0x8000;
     }
@@ -554,7 +553,7 @@ fn flags(m: &Module, resources: &[Resource], double_ext: bool) -> (u64, u64) {
         flags |= 1 << 19;
         features |= 0x4000;
     }
-    if double_ext || m.declares(|name| name == "dx.op.tertiary.f64") {
+    if m.uses_double_extensions() {
         flags |= 1 << 6;
         features |= 0x20;
     }
@@ -679,8 +678,6 @@ pub(crate) struct Ctx<'m, 'p> {
     threads: u32,
     /// The instruction being translated, for refusals.
     pub op: Op,
-    /// Whether a conversion between doubles and integers was written (one of the double extensions).
-    pub double_ext: bool,
     /// The program's LDS allocation in bytes, and its groupshared array once an instruction uses it.
     lds_bytes: u32,
     lds: Option<Value>,
@@ -742,7 +739,6 @@ impl<'m, 'p> Ctx<'m, 'p> {
             mesh_counts: None,
             threads: 0,
             op: Op::SNop,
-            double_ext: false,
             lds_bytes: 0,
             lds: None,
             vgprs: 256,

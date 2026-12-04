@@ -1625,7 +1625,6 @@ fn double(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<()> {
         }
         "v_cvt_f64_i32" | "v_cvt_f64_u32" => {
             let a = int(cx, v, 0)?;
-            cx.double_ext = true;
             let r = cx.b.cast(if name == "v_cvt_f64_i32" { CastOp::SIToFP } else { CastOp::UIToFP }, a, f64_ty);
             f64_out(cx, v, r)
         }
@@ -1636,7 +1635,6 @@ fn double(cx: &mut Ctx<'_, '_>, v: &Valu, name: &str) -> Result<()> {
         }
         "v_cvt_i32_f64" | "v_cvt_u32_f64" => {
             let a = f64_src(cx, v, 0)?;
-            cx.double_ext = true;
             let r = to_int(cx, a, name == "v_cvt_u32_f64");
             iout(cx, v, r)
         }

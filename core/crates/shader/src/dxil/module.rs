@@ -60,7 +60,7 @@ pub enum Value {
     Inst(InstId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BinOp {
     Add = 0,
     Sub = 1,
@@ -77,7 +77,7 @@ pub enum BinOp {
     Xor = 12,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CastOp {
     Trunc = 0,
     ZExt = 1,
@@ -92,7 +92,7 @@ pub enum CastOp {
 }
 
 /// Comparison predicates with LLVM's numbers: floating ones below 16, integer ones from 32.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Pred {
     FFalse = 0,
     FOeq = 1,
@@ -273,15 +273,15 @@ pub enum Md {
 #[derive(Debug)]
 pub struct Module {
     pub(super) types: Vec<Type>,
-    type_ids: FxMap<Type, TypeId>,
+    pub(super) type_ids: FxMap<Type, TypeId>,
     pub(super) consts: Vec<Const>,
     const_ids: FxMap<Const, ConstId>,
     pub(super) globals: Vec<Global>,
     pub(super) functions: Vec<Function>,
-    function_ids: FxMap<String, FuncId>,
+    pub(super) function_ids: FxMap<String, FuncId>,
     pub(super) attrs: Vec<Vec<Attr>>,
     pub(super) metadata: Vec<Md>,
-    md_ids: FxMap<Md, MdId>,
+    pub(super) md_ids: FxMap<Md, MdId>,
     pub(super) named: Vec<(String, Vec<MdId>)>,
 }
 
@@ -697,8 +697,11 @@ impl Builder<'_> {
         self.terminate(Op::Unreachable);
     }
 
-    pub fn finish(self) -> FuncId {
+    pub fn finish(mut self) -> FuncId {
+        super::simplify::simplify(self.module, &mut self.body);
+        let name = self.module.functions[self.func.0 as usize].name.clone();
         self.module.functions[self.func.0 as usize].body = Some(self.body);
-        self.func
+        super::simplify::drop_unused_declarations(self.module);
+        self.module.function_ids[&name]
     }
 }
