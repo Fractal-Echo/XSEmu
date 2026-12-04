@@ -298,7 +298,7 @@ pub struct PlaneParams {
 const _: () = assert!(size_of::<PlaneParams>() == 72);
 
 /// The title's planes as the screen takes them, back to front, and the frame's token (the
-/// planes' newest). Each is also noted for the overlay ([`super::planes::presented`]).
+/// planes' newest). Each is also noted for the overlay once it asks ([`super::planes::presented`]).
 ///
 /// # Safety
 /// `planes` is null or holds `count` plane parameter blocks.
@@ -308,6 +308,7 @@ pub unsafe fn planes(count: u32, planes: *const PlaneParams) -> Result<(u64, Vec
     }
     let mut out = Vec::new();
     let mut shown = Vec::new();
+    let noted = super::planes::watched();
     let mut token = 0;
     // SAFETY: the caller's contract.
     let list = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(planes, count as usize) } };
@@ -325,18 +326,22 @@ pub unsafe fn planes(count: u32, planes: *const PlaneParams) -> Result<(u64, Vec
         // SAFETY: the title's optional rectangle and placement.
         let (source, dest) = unsafe { (p.source_rects.as_ref().copied(), p.dest.as_ref().copied().unwrap_or([0.0, 0.0, 1.0, 1.0])) };
         let desc = &keep.inner.desc;
-        shown.push(Shown {
-            width: desc.Width,
-            height: desc.Height,
-            format: desc.Format.0 as u32,
-            color_space: p.color_space,
-            flags: p.flags,
-            scale_filter: p.scale_filter,
-            source: source.map(|r| [r.left, r.top, r.right, r.bottom]),
-            dest,
-        });
+        if noted {
+            shown.push(Shown {
+                width: desc.Width,
+                height: desc.Height,
+                format: desc.Format.0 as u32,
+                color_space: p.color_space,
+                flags: p.flags,
+                scale_filter: p.scale_filter,
+                source: source.map(|r| [r.left, r.top, r.right, r.bottom]),
+                dest,
+            });
+        }
         out.push(Plane { resource: keep.inner.host.clone(), source, dest, color_space: p.color_space, _keep: keep });
     }
-    super::planes::presented(shown);
+    if noted {
+        super::planes::presented(shown);
+    }
     Ok((token, out))
 }

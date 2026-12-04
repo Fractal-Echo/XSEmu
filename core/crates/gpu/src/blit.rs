@@ -41,13 +41,15 @@ float3 knee(float3 c) { return c <= 0.8 ? c : 0.8 + 0.2 * (1 - exp(-(c - 0.8) / 
 float4 ps(PsIn i) : SV_Target {
     float4 s = tex.Sample(smp, i.uv);
     if (convert == 0) return s;
-    float3 c = studio != 0 ? (s.rgb * 255.0 - 16.0) / 219.0 : s.rgb;
+    float3 c = s.a > 0 ? s.rgb / s.a : s.rgb;
+    c = studio != 0 ? (c * 255.0 - 16.0) / 219.0 : c;
     c = transfer == 0 ? to_linear(saturate(c)) : transfer == 1 ? c : pq_nits(c) / 200.0;
     if (bt2020 != 0) {
         c = mul(float3x3(1.6605, -0.5876, -0.0728, -0.1246, 1.1329, -0.0083, -0.0182, -0.1006, 1.1187), c);
     }
     c = max(c, 0);
-    return float4(to_srgb(saturate(transfer == 0 ? c : knee(c))), s.a);
+    c = to_srgb(saturate(transfer == 0 ? c : knee(c)));
+    return float4(s.a > 0 ? c * s.a : c, s.a);
 }
 ";
 

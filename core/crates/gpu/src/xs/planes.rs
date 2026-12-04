@@ -1,5 +1,6 @@
 //! The planes the title presents, as the screen shows them: what the composite (`blit.rs`) does
-//! with each plane's colour space and format, and the newest frame's planes for the overlay.
+//! with each plane's colour space and format, and the newest frame's planes for the overlay, kept
+//! only once the overlay has asked for them ([`newest`]).
 //!
 //! A plane's colour space is a `DXGI_COLOR_SPACE_TYPE`. The composite draws onto an sRGB, BT.709
 //! target, so a plane in another RGB space is turned into that one: its transfer function undone
@@ -9,6 +10,7 @@
 //! float) form, since the colour space already says how the values encode.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A plane's transfer function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +102,12 @@ pub struct Shown {
 }
 
 static NEWEST: Mutex<(u64, Vec<Shown>)> = Mutex::new((0, Vec::new()));
+static WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the overlay has asked for the planes, so each present should note them.
+pub fn watched() -> bool {
+    WATCHED.load(Ordering::Relaxed)
+}
 
 /// The title presented a frame of `planes`.
 pub fn presented(planes: Vec<Shown>) {
@@ -108,8 +116,10 @@ pub fn presented(planes: Vec<Shown>) {
     newest.1 = planes;
 }
 
-/// How many frames the title has presented, and the newest one's planes.
+/// How many frames the title has presented since the overlay first asked, and the newest one's
+/// planes. The first call starts the noting.
 pub fn newest() -> (u64, Vec<Shown>) {
+    WATCHED.store(true, Ordering::Relaxed);
     NEWEST.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 

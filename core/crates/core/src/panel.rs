@@ -383,7 +383,7 @@ fn planes_section(presents: u64, planes: &[xsemu_gpu::xs::planes::Shown]) -> Sec
     let summary = if presents == 0 {
         "nothing presented yet".to_owned()
     } else {
-        format!("{} · present {presents}", count(planes.len() as u64, "plane"))
+        format!("{} · {} seen", count(planes.len() as u64, "plane"), count(presents, "present"))
     };
     section("Screen planes", summary, rows)
 }
@@ -472,7 +472,7 @@ mod tests {
             dest: [0.0, 0.0, 1.0, 1.0],
         };
         let s = planes_section(7, &[plane(3840, 0), plane(1920, 9)]);
-        assert_eq!(s.summary, "2 planes · present 7");
+        assert_eq!(s.summary, "2 planes · 7 presents seen");
         assert_eq!(s.rows[0].value, "3840x2160 · format 28 · full G2.2 BT.709 · flags 0x0 · filter 0 · all of it at 0,0 to 1,1");
         assert!(!s.rows[0].alert && s.rows[1].alert, "a colour space drawn as it is needs looking at");
         assert_eq!(planes_section(0, &[]).summary, "nothing presented yet");

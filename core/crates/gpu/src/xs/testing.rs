@@ -2387,17 +2387,22 @@ mod resources {
     }
 
     /// The composite reads each plane from its colour space into the target's sRGB and BT.709, in
-    /// the plain form of its format: an HDR10 plane's 100 nits come out as sRGB's 0.5 linear, and an
-    /// sRGB-format plane's bytes come out as they are, not linearized.
+    /// the plain form of its format: an HDR10 plane's 100 nits come out as sRGB's 0.5 linear, an
+    /// sRGB-format plane's bytes come out as they are, not linearized, and a translucent scRGB
+    /// plane is converted from its straight colour and premultiplied again.
     #[test]
     fn a_plane_is_drawn_from_its_colour_space_into_the_targets() {
-        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM};
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        };
         let Some(d) = title_device() else { return };
         let device = crate::xs::entry::device().unwrap().inner.gpu.device.clone();
         let pq_100_nits = 0.5081;
-        for (format, clear, color_space, expected) in
-            [(DXGI_FORMAT_R10G10B10A2_UNORM, pq_100_nits, 12, 188u8), (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0.5, 0, 188)]
-        {
+        for (format, clear, alpha, color_space, expected) in [
+            (DXGI_FORMAT_R10G10B10A2_UNORM, pq_100_nits, 1.0, 12, [188u8, 255]),
+            (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0.5, 1.0, 0, [188, 255]),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, 0.25, 0.5, 1, [94, 128]),
+        ] {
             let rt = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &D3D12_RESOURCE_DESC { Format: format, ..target(16) }, 0x4);
             let (_heap, rtv) = rtv_heap(&d);
             let view: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) = call(d.as_raw(), "CreateRenderTargetView");
@@ -2408,7 +2413,7 @@ mod resources {
             let clear_view: unsafe extern "system" fn(*mut c_void, u64, *const [f32; 4], u32, *const c_void) =
                 call(l.as_raw(), "ClearRenderTargetView");
             // SAFETY: ClearRenderTargetView's shape.
-            unsafe { clear_view(l.as_raw(), rtv, &[clear, clear, clear, 1.0], 0, std::ptr::null()) };
+            unsafe { clear_view(l.as_raw(), rtv, &[clear, clear, clear, alpha], 0, std::ptr::null()) };
             transition(&l, &rt, 0x4, STATE_PRESENT);
             assert_eq!(close(&l), S_OK);
             execute(&q, &[&l]);
