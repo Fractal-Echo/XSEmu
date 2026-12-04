@@ -56,12 +56,16 @@ pub fn run(opts: RunOptions, reserved: Result<Option<Reserved>, String>) -> Exit
         }
     };
     let ran = main_loop(&opts, reserved, pipe.as_ref(), &send);
-    if xsemu_kernel::title::get().is_some() {
+    let titled = xsemu_kernel::title::get().is_some();
+    if titled {
         stop_notes();
     }
     match ran {
         Ok((reason, code)) => {
             send(protocol::exit(code, reason, ""));
+            if titled {
+                end(code);
+            }
             if code != 0 {
                 // A title's exit value is 32 bits wide: the process ends with all of it. The main
                 // loop's resources are released by now.
@@ -77,9 +81,27 @@ pub fn run(opts: RunOptions, reserved: Result<Option<Reserved>, String>) -> Exit
             };
             eprintln!("xsemu-core: {e}");
             send(protocol::exit(e.code().0, reason, &e.message()));
+            if titled {
+                end(1);
+            }
             ExitCode::from(1)
         }
     }
+}
+
+/// Ends the process once a title has run, without the C runtime's exit. The title registers its
+/// exit handlers with the PC's C runtime, which would run them on this thread as `main` returns:
+/// a thread with no title TLS, while the title's own threads are still running mid-frame. Nothing
+/// of the Core's waits for that exit: the lines are flushed and the launcher has the exit line.
+fn end(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: ends this process with the title's exit value.
+    let _ =
+        unsafe { windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), code as u32) };
+    // SAFETY: as above, should terminating fail: no C runtime exit, so still no title exit handlers.
+    unsafe { windows::Win32::System::Threading::ExitProcess(code as u32) }
 }
 
 /// The title's place in the loop: the title itself, or the harness standing in for it, with its
@@ -630,4 +652,55 @@ fn confine(sandbox: &std::path::Path) -> Result<(), String> {
     xsemu_input::prepare();
     xsemu_audio::output::start();
     xsemu_kernel::files::confine(sandbox)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    const CHILD: &str = "XSEMU_END_CHILD";
+    const RAN: &str = "an exit handler ran";
+
+    extern "C" fn handler() {
+        eprintln!("{RAN}");
+    }
+
+    unsafe extern "C" {
+        fn atexit(f: extern "C" fn()) -> i32;
+        /// The C runtime's exit, which `main` returning ends in.
+        fn exit(code: i32) -> !;
+    }
+
+    /// Runs this test again in a child process that registers a C runtime exit handler, then ends
+    /// the way `how` says: its exit code and output.
+    fn child(how: &str) -> (Option<i32>, String) {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::tests::a_titled_run_ends_without_the_c_runtimes_exit_handlers", "--nocapture"])
+            .env(CHILD, how)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        (out.status.code(), text)
+    }
+
+    #[test]
+    fn a_titled_run_ends_without_the_c_runtimes_exit_handlers() {
+        if let Ok(how) = std::env::var(CHILD) {
+            // SAFETY: registers a handler that only prints.
+            assert_eq!(unsafe { atexit(handler) }, 0);
+            println!("child ending");
+            if how == "end" {
+                super::end(7);
+            }
+            // SAFETY: the C runtime's exit, as `main` returning would call it.
+            unsafe { exit(7) }
+        }
+        let (code, out) = child("exit");
+        assert_eq!(code, Some(7));
+        assert!(out.contains(RAN), "the C runtime's exit runs the handler: {out}");
+        let (code, out) = child("end");
+        assert_eq!(code, Some(7), "the title's exit value");
+        assert!(out.contains("child ending"), "output before the end is flushed: {out}");
+        assert!(!out.contains(RAN), "no exit handler runs: {out}");
+    }
 }

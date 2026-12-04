@@ -32,7 +32,7 @@ use super::pipeline::{
 };
 use super::resource::Chunk;
 use super::rootsig::TableSpan;
-use xsemu_shader::binding::{Bindings, CODE_ADDRESS_DWORD, MAX_USER_SGPRS, UNRESOLVED};
+use xsemu_shader::binding::{Bindings, CODE_ADDRESS_DWORD, ConstantTable, MAX_USER_SGPRS, UNRESOLVED};
 use xsemu_shader::container::native::{HwStage, RootParam};
 use xsemu_telemetry::Owner;
 use xsemu_telemetry::alloc::owner_scope;
@@ -332,13 +332,15 @@ impl Recorder {
         layout: &[RootParam],
         stage: HwStage,
         heap_slots: &[u32],
+        constant_tables: &[ConstantTable],
         spans: &[Option<TableSpan>],
     ) -> Result<([u32; MAX_USER_SGPRS as usize], Bindings), u32> {
         let r = self.lock();
         let args = if compute { &r.roots.compute } else { &r.roots.graphics };
         let user = binder::user_data(layout, stage, args, &r.roots)?;
         let b = &self.device.inner.bindless;
-        let mut bindings = binder::bindings(args, &r.roots, layout, &b.bindings(), |a| b.resolve(a), |a| b.resolve_sampler(a));
+        let mut bindings =
+            binder::bindings(args, &r.roots, layout, constant_tables, &b.bindings(), |a| b.resolve(a), |a| b.resolve_sampler(a));
         if let Some(allocator) = &r.allocator {
             binder::bind_loose_tables(&mut bindings, args, heap_slots, spans, |start, span| allocator.inner.loose_table(start, span));
         }
@@ -372,9 +374,11 @@ impl Recorder {
         let Programs::Compute { program, threads } = programs else {
             return Err((E_INVALIDARG, "the pipeline set is a graphics pipeline".into()));
         };
-        let (user, bindings) = self.bind(true, &program.layout, HwStage::Cs, &program.heap_slots, pso.table_spans()).map_err(|dword| {
-            (E_NOTIMPL, format!("the program's root layout reaches user-data dword {dword}, past the compute stage's registers"))
-        })?;
+        let (user, bindings) = self
+            .bind(true, &program.layout, HwStage::Cs, &program.heap_slots, &program.constant_tables, pso.table_spans())
+            .map_err(|dword| {
+                (E_NOTIMPL, format!("the program's root layout reaches user-data dword {dword}, past the compute stage's registers"))
+            })?;
         if let Some(k) = binder::unresolved_image_slot(&bindings, &program.heap_slots) {
             return Err((E_INVALIDARG, format!("the program reads images through root slot {k}, which names no shader-visible heap")));
         }
@@ -434,11 +438,11 @@ impl Recorder {
         let mut shared: Option<Bindings> = None;
         for (stage, program) in stages.iter() {
             let (user, bindings) = self
-                .bind(false, &program.layout, hardware(*stage), &program.heap_slots, pipeline.inner.table_spans())
+                .bind(false, &program.layout, hardware(*stage), &program.heap_slots, &program.constant_tables, pipeline.inner.table_spans())
                 .map_err(|dword| {
-                let name = stage.name();
-                (E_NOTIMPL, format!("the {name} program's root layout reaches user-data dword {dword}, past its stage's registers"))
-            })?;
+                    let name = stage.name();
+                    (E_NOTIMPL, format!("the {name} program's root layout reaches user-data dword {dword}, past its stage's registers"))
+                })?;
             if let Some(k) = binder::unresolved_image_slot(&bindings, &program.heap_slots) {
                 let name = stage.name();
                 return Err((
@@ -448,9 +452,17 @@ impl Recorder {
             }
             b0s.push((*stage, user_data(&user, program.code.address())));
             let merged = shared.get_or_insert(bindings);
-            for (m, t) in merged.tables.iter_mut().zip(bindings.tables) {
+            for (k, (m, t)) in merged.tables.iter_mut().zip(bindings.tables).enumerate() {
                 if *m == UNRESOLVED {
                     *m = t;
+                } else if t != *m && program.constant_tables.iter().any(|c| c.slot as usize == k) {
+                    let name = stage.name();
+                    return Err((
+                        E_NOTIMPL,
+                        format!(
+                            "the {name} program reads a table through root slot {k}'s constants, which another stage reads as other than that table"
+                        ),
+                    ));
                 }
             }
         }
