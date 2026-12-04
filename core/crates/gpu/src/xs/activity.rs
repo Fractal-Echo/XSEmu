@@ -1,8 +1,9 @@
 //! `gpu.activity`: what the title asks of the GPU over time, for finding where a title that runs
 //! shows nothing. Off by default; when on, each counted call adds to a counter and a
-//! `gpu.activity` thread logs what each counter gained every [`PERIOD`] and the host queues' load.
+//! `gpu.activity` thread logs what each counter gained every [`PERIOD`] and the host queues' load, and the host
+//! descriptors the console's slots and the directory's raw views hold, by kind.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use xsemu_telemetry::thread::{Role, spawn};
@@ -90,6 +91,52 @@ pub fn add(count: Count, n: u64) {
     }
 }
 
+/// Whether counting is on.
+pub fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+/// The kinds of host descriptors a console slot holds: a read and a write view, a read view only or a write view
+/// only, each of a buffer or of an image.
+pub const SLOT_KINDS: usize = 6;
+const SLOT_NAMES: [&str; SLOT_KINDS] =
+    ["read and write buffers", "read and write images", "read-only buffers", "read-only images", "write-only buffers", "write-only images"];
+static SLOTS: [AtomicI64; SLOT_KINDS] = [const { AtomicI64::new(0) }; SLOT_KINDS];
+static RAW: AtomicI64 = AtomicI64::new(0);
+
+/// The kind of a slot with these views, of a buffer or not.
+pub fn slot_kind(read: bool, write: bool, buffer: bool) -> u8 {
+    let views = match (read, write) {
+        (true, true) => 0,
+        (true, false) => 1,
+        _ => 2,
+    };
+    views * 2 + u8::from(!buffer)
+}
+
+/// A slot's kind changed from `old` to `new` (`None`: it held no host views).
+pub fn slot_changed(old: Option<u8>, new: Option<u8>) {
+    if let Some(k) = old {
+        SLOTS[k as usize].fetch_sub(1, Ordering::Relaxed);
+    }
+    if let Some(k) = new {
+        SLOTS[k as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Raw view pairs the directory holds went up or down by `n`, while counting is on.
+pub fn raw_views(n: i64) {
+    if on() {
+        RAW.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// The census line: the host descriptors held, by kind, since counting started.
+pub fn descriptors_line(slots: &[i64; SLOT_KINDS], raw: i64) -> String {
+    let kinds: Vec<String> = SLOT_NAMES.iter().zip(slots).map(|(name, n)| format!("{n} {name}")).collect();
+    format!("host descriptors: console slots {} ({}), raw view pairs {raw}", slots.iter().sum::<i64>(), kinds.join(", "))
+}
+
 /// Every counter's total so far.
 pub fn totals() -> [u64; COUNTS] {
     std::array::from_fn(|k| TOTALS[k].load(Ordering::Relaxed))
@@ -145,6 +192,8 @@ pub fn start() {
                 digests - digests_before,
             );
             (faults_before, fault_ns_before, digests_before, take_ns_before) = (faults, fault_ns, digests, take_ns);
+            let slots = std::array::from_fn(|k| SLOTS[k].load(Ordering::Relaxed));
+            eprintln!("xsemu-core: gpu activity: {}", descriptors_line(&slots, RAW.load(Ordering::Relaxed)));
         }
     });
     if let Err(e) = spawned {
@@ -155,6 +204,16 @@ pub fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_census_line_names_each_kind() {
+        assert_eq!(slot_kind(true, true, true), 0);
+        assert_eq!(slot_kind(true, false, false), 3);
+        assert_eq!(slot_kind(false, true, false), 5);
+        let line = descriptors_line(&[1, 2, 3, 4, 5, 6], 7);
+        assert!(line.starts_with("host descriptors: console slots 21 (1 read and write buffers, 2 read and write images,"), "{line}");
+        assert!(line.ends_with("6 write-only images), raw view pairs 7"), "{line}");
+    }
 
     #[test]
     fn a_line_gives_each_gain_with_its_total_and_each_queues_load() {

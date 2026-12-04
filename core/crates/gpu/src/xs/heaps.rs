@@ -122,6 +122,8 @@ struct State {
     twin_writes: HashMap<u32, u64>,
     /// The view each entry's write twin holds: the console descriptor it was made from and the host resource.
     twin_views: HashMap<u32, ([u32; 8], usize)>,
+    /// Each slot's kind of host views ([`super::activity::slot_kind`]), kept while `gpu.activity` counts.
+    kinds: HashMap<u32, u8>,
     /// Slots that hold a view but found the pool full, by address: mirrored again at the next
     /// sync, and later in the same one once a pair is given back.
     starved: BTreeSet<u64>,
@@ -318,6 +320,7 @@ impl Bindless {
                 pairs: HashMap::new(),
                 twin_writes: HashMap::new(),
                 twin_views: HashMap::new(),
+                kinds: HashMap::new(),
                 starved: BTreeSet::new(),
                 cleared: BTreeSet::new(),
                 freed: false,
@@ -406,6 +409,7 @@ impl Bindless {
             for i in t.base..t.base + count {
                 if let Some(pair) = s.pairs.remove(&i) {
                     s.twin_views.remove(&i);
+                    super::activity::slot_changed(s.kinds.remove(&i), None);
                     s.ranges.free(pair, 1);
                     s.freed = true;
                     // SAFETY: inside the resource remap.
@@ -488,12 +492,14 @@ impl Bindless {
         while at < bytes {
             let len = (bytes - at).min(VIEW_BYTES);
             let Some(srv) = s.ranges.alloc(2) else {
+                super::activity::raw_views(-(views.0.len() as i64));
                 for v in views.0 {
                     s.ranges.free(v, 2);
                 }
                 return None;
             };
             views.0.push(srv);
+            super::activity::raw_views(1);
             self.raw_views(host, at, len, srv, true);
             at += len;
         }
@@ -502,6 +508,7 @@ impl Bindless {
 
     pub fn free_views(&self, views: Views) {
         let mut s = self.lock();
+        super::activity::raw_views(-(views.0.len() as i64));
         for v in views.0 {
             s.ranges.free(v, 2);
         }
@@ -557,6 +564,7 @@ impl Bindless {
                 return None;
             };
             bound.views.push(srv);
+            super::activity::raw_views(1);
             let uav = if writable { srv + 1 } else { NONE };
             self.raw_views(host, at, len, srv, writable);
             let whole = s.directory.map(address + at, len, srv, uav, 0);
@@ -586,6 +594,7 @@ impl Bindless {
             unsafe { self.blocks.write(i, Entry::UNMAPPED) };
         }
         self.write_pages(&mut s, bound.address, bound.bytes);
+        super::activity::raw_views(-(bound.views.len() as i64));
         for v in bound.views {
             s.ranges.free(v, 2);
         }
@@ -771,6 +780,7 @@ impl Bindless {
             s.starved.remove(&address);
             if let Some(pair) = s.pairs.remove(&index) {
                 s.twin_views.remove(&index);
+                super::activity::slot_changed(s.kinds.remove(&index), None);
                 // SAFETY: inside the resource remap; the entry stops naming the pair before it's freed.
                 unsafe { self.resource_remap.write(index as usize, NULL_PAIR) };
                 s.ranges.free(pair, 1);
@@ -812,6 +822,12 @@ impl Bindless {
             (Some(desc), Some(h)) => unsafe { self.device.CreateUnorderedAccessView(h, None, Some(&desc), twin) },
             // SAFETY: a null view; the handle is in our heap.
             _ => unsafe { self.device.CreateUnorderedAccessView(None, None, Some(&mirror::null_uav()), twin) },
+        }
+        if super::activity::on() {
+            let buffer = read.is_some_and(|d| d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER)
+                || write.is_some_and(|d| d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER);
+            let kind = super::activity::slot_kind(read.is_some(), write.is_some(), buffer);
+            super::activity::slot_changed(s.kinds.insert(index, kind), Some(kind));
         }
         let view = (*words, host.map_or(0, |h| windows::core::Interface::as_raw(h) as usize));
         if s.twin_views.insert(index, view) != Some(view) {
@@ -886,6 +902,7 @@ impl Bindless {
                 unsafe { self.remap.write(i as usize, NONE) };
             } else if let Some(pair) = s.pairs.remove(&i) {
                 s.twin_views.remove(&i);
+                super::activity::slot_changed(s.kinds.remove(&i), None);
                 // SAFETY: inside the resource remap; the entry stops naming the pair before it's freed.
                 unsafe { self.resource_remap.write(i as usize, NULL_PAIR) };
                 s.ranges.free(pair, 1);
