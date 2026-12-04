@@ -3146,6 +3146,40 @@ mod bindless {
         b.give_back(held);
     }
 
+    /// A resource table a title wrote in its own memory and bound is in the GPU address directory, so programs can read
+    /// its descriptors from memory, until the allocator of the lists that bound it is reset; a sampler table isn't.
+    #[test]
+    fn a_loose_resource_table_is_in_the_directory_until_its_allocator_is_reset() {
+        use crate::xs::bindless::Entry;
+        use crate::xs::failures::count;
+        use crate::xs::rootsig::TableSpan;
+        const SITE: &str = "a loose descriptor table's pages in the GPU address directory";
+        let Some(d) = title_device() else { return };
+        let b = bindless(&d);
+        let memory = || {
+            let mut region = xsemu_memory::Region::reserve(None, 0x10000, xsemu_telemetry::Owner::TitleGraphics).unwrap();
+            region.commit(0, 0x10000, xsemu_memory::Protect::ReadWrite).unwrap();
+            region
+        };
+        let (tables, sampler_tables) = (memory(), memory());
+        let (table, samplers) = (tables.base() + 0x100, sampler_tables.base() + 0x100);
+        assert_eq!(b.lookup(table), Entry::UNMAPPED, "nothing holds the table's page yet");
+        let a = allocator(&d, 0);
+        // SAFETY: the title's allocator is ours.
+        let alloc = unsafe { downcast::<crate::xs::allocator::Allocator>(a.as_raw()) }.unwrap();
+        let refused = count(SITE, 0x8000_4001_u32 as i32);
+        assert!(alloc.inner.loose_table(table, TableSpan { descriptors: Some(4), sampler: false }).is_some());
+        if count(SITE, 0x8000_4001_u32 as i32) > refused {
+            skip("this host's D3D12 cannot open title memory as a heap");
+            return;
+        }
+        assert_ne!(b.lookup(table), Entry::UNMAPPED, "the bound table's page");
+        assert!(alloc.inner.loose_table(samplers, TableSpan { descriptors: Some(4), sampler: true }).is_some());
+        assert_eq!(b.lookup(samplers), Entry::UNMAPPED, "a sampler table's page");
+        assert_eq!(simple(&a, "Reset"), S_OK);
+        assert_eq!(b.lookup(table), Entry::UNMAPPED, "let go at the reset");
+    }
+
     /// A mirrored slot remembers the title address its descriptor names, so the resource made or
     /// released there sends it back to the mirror.
     #[test]
