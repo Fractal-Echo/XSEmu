@@ -363,9 +363,23 @@ impl Pages {
     /// bytes whose bytes changed; a page the Core is still writing ([`writing`]) waits for the
     /// next time.
     pub fn take_written(&mut self, os: &impl Os, address: u64, len: u64) -> Vec<u64> {
+        self.take(os, span(address, len))
+    }
+
+    /// As [`Pages::take_written`] for every armed range at once: what it costs follows the pages
+    /// written and those watched by their bytes, not how many ranges are armed. A shadow written
+    /// is armed again on the way, its writes already counted at its armed addresses.
+    pub fn take_all_written(&mut self, os: &impl Os) -> Vec<u64> {
+        self.take(os, 0..u64::MAX)
+    }
+
+    fn take(&mut self, os: &impl Os, range: std::ops::Range<u64>) -> Vec<u64> {
         let _scope = owner_scope(Owner::CoreHeap);
         self.settle();
-        let range = span(address, len);
+        let shadows: Vec<u64> = self.written.range(range.clone()).copied().filter(|a| self.pages[a].arms == 0 && !self.held(*a)).collect();
+        for at in shadows {
+            self.guard(os, at);
+        }
         let takes = |a: &u64| !self.held(*a) && self.pages[a].arms > 0;
         let mut taken: Vec<u64> = self.written.range(range.clone()).copied().filter(takes).collect();
         let compared: Vec<u64> = self.compared.range(range).copied().filter(takes).collect();
@@ -574,6 +588,15 @@ pub fn disarm(address: u64, len: u64) {
 pub fn take_written(address: u64, len: u64) -> Vec<u64> {
     let started = std::time::Instant::now();
     let taken = with(|p| p.take_written(&windows_os::Host, address, len));
+    STATS.take_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    taken
+}
+
+/// [`Pages::take_all_written`] for the process's tracker.
+#[cfg(windows)]
+pub fn take_all_written() -> Vec<u64> {
+    let started = std::time::Instant::now();
+    let taken = with(|p| p.take_all_written(&windows_os::Host));
     STATS.take_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     taken
 }
@@ -917,6 +940,38 @@ mod tests {
         assert_eq!(p.take_written(&fake, 0, 0x10000), [0x2000]);
         assert_eq!(fake.protection(0x2000), Some(RO), "armed again");
         assert_eq!(p.take_written(&fake, 0, 0x10000), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn taking_every_range_at_once_takes_each_ones_writes() {
+        let fake = os(&[(0x1000, RW), (0x2000, RW), (0x8000, RW)]);
+        let mut p = Pages::default();
+        p.arm(&fake, 0x1000, 0x2000);
+        p.arm(&fake, 0x8000, 0x1000);
+        assert!(p.fault(&fake, 0x2010) && p.fault(&fake, 0x8010));
+        assert_eq!(p.take_all_written(&fake), [0x2000, 0x8000]);
+        assert_eq!((fake.protection(0x2000), fake.protection(0x8000)), (Some(RO), Some(RO)), "armed again");
+        assert_eq!(p.take_all_written(&fake), Vec::<u64>::new());
+        let held = p.writing(&fake, 0x1000, 0x10);
+        assert_eq!(p.take_all_written(&fake), Vec::<u64>::new(), "a page the Core is writing waits");
+        p.written(held);
+        assert_eq!(p.take_all_written(&fake), [0x1000]);
+    }
+
+    #[test]
+    fn a_shadow_written_while_its_watched_address_is_uncommitted_is_armed_again_by_a_take() {
+        let fake = os(&[(B, RW)]);
+        let mut p = Pages::default();
+        p.mapped(&fake, A, UNIT, 0x100_0000);
+        p.mapped(&fake, B, UNIT, 0x100_0000);
+        p.arm(&fake, A, 0x1000);
+        assert_eq!(fake.protection(B), Some(RO), "the shadow is armed");
+        assert!(p.fault(&fake, B));
+        assert_eq!(p.take_written(&fake, A, 0x1000), Vec::<u64>::new(), "nothing written at the watched address");
+        assert_eq!(p.written.len(), 1, "a range's take leaves the shadow written");
+        assert_eq!(p.take_all_written(&fake), Vec::<u64>::new());
+        assert!(p.written.is_empty(), "taking them all arms it again");
+        assert_eq!(fake.protection(B), Some(RO));
     }
 
     #[test]
