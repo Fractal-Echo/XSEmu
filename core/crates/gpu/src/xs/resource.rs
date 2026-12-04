@@ -383,6 +383,12 @@ impl Chunks {
             Source::Section(id, start) => {
                 let view = SectionView::map(handle, start, len)?;
                 let at = view.0.Value.cast_const();
+                xsemu_memory::commit::section(id, start, len, at as u64).map_err(|code| {
+                    windows::core::Error::new(
+                        windows::core::HRESULT::from_win32(code),
+                        format!("{len:#x} bytes of a section from {start:#x} couldn't be committed for the GPU").as_str(),
+                    )
+                })?;
                 (Some(view), at, Some((id, start)))
             }
             Source::Allocation(base) => (None, base as *const c_void, None),

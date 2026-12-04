@@ -391,6 +391,7 @@ extern "system" fn virtual_protect(address: *const c_void, size: usize, new: u32
     // turn, once all of them are found committed.
     let mut pieces = vec![(address as u64, size as u64)];
     if remappable {
+        physical::back(start, end - start);
         pieces.clear();
         let mut at = start;
         while at < end {
@@ -507,7 +508,14 @@ extern "system" fn xmem_virtual_query(process: isize, address: *const c_void, ou
         let r = &all[&base];
         info.allocation_base = base;
         info.allocation_protect = r.protect;
-        if m.State == MEM_COMMIT {
+        // A mapped page committed on use is the title's committed page before its first use too.
+        if m.State == MEM_RESERVE
+            && let Some((end, protect)) = physical::view_at(m.BaseAddress as u64)
+        {
+            info.state = MEM_COMMIT.0;
+            info.protect = current_protect(r.protect, protect);
+            info.region_size = info.region_size.min(end - info.base);
+        } else if m.State == MEM_COMMIT {
             let (seen, len) = watch::title_view(m.BaseAddress as u64, m.RegionSize as u64, m.Protect.0);
             info.protect = current_protect(r.protect, seen);
             info.region_size = len;

@@ -11,7 +11,8 @@
 //! from the kernel (`ReadFile` into an armed page) doesn't fault: it fails. The Core's own
 //! such writers hold a [`writing`] guard across the write: the range counts as written, gets its
 //! write access back, and isn't handed over or armed again until the guard drops; the kernel's
-//! `ReadFile` stand-ins do the same for the title's own reads. The kernel's `VirtualProtect` goes
+//! `ReadFile` stand-ins do the same for the title's own reads. Memory committed on use
+//! ([`crate::commit`]) is committed before it is armed or written that way. The kernel's `VirtualProtect` goes
 //! through [`virtual_protect`], which keeps a page armed through the title's own protection
 //! changes and tells the title its own protection, as [`title_view`] does for queries. Mapping or
 //! unmapping a view counts its pages written ([`replaced`]).
@@ -536,6 +537,7 @@ fn with<R>(f: impl FnOnce(&mut Pages) -> R) -> R {
 #[cfg(windows)]
 pub fn arm(address: u64, len: u64) {
     windows_os::install();
+    crate::commit::range(address, len);
     with(|p| p.arm(&windows_os::Host, address, len));
 }
 
@@ -580,6 +582,7 @@ impl Drop for Writing {
 /// the write is done.
 #[cfg(windows)]
 pub fn writing(address: u64, len: u64) -> Writing {
+    crate::commit::range(address, len);
     Writing(Some(with(|p| p.writing(&windows_os::Host, address, len))))
 }
 
