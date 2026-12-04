@@ -554,6 +554,9 @@ mod tests {
             RootSig { flags: 0x800, ..table_and_constants(0, 1) }.fit().apply(&[], HwStage::Ps),
             [param(RootType::SamplerHeap, 0, 1, 2)]
         );
+        // A resource heap the metadata places on the slot past the parameters: the sampler heap goes on the next.
+        let resources = [param(RootType::Constants, 0, 2, 1), param(RootType::ResourceHeap, 2, 1, 2)];
+        assert_eq!(table_and_constants(0xC00, 2).fit().apply(&resources, HwStage::Ps)[2], param(RootType::SamplerHeap, 3, 1, 3));
     }
 
     fn sample(version: u32) -> RootSig {
