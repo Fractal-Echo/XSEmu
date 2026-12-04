@@ -34,8 +34,9 @@ pub struct Starts {
     pub title_now: Option<bool>,
 }
 
-/// The overlay's window.
-pub fn panels(ctx: &egui::Context, store: &Store, s: &Snapshot, info: &FrameInfo, build_ms: f32, starts: Starts) {
+/// The overlay's window; whether it drew the Title panel's header.
+pub fn panels(ctx: &egui::Context, store: &Store, s: &Snapshot, info: &FrameInfo, build_ms: f32, starts: Starts) -> bool {
+    let mut drew_title = false;
     let open = |name: &str| starts.focus.is_none_or(|f| f == name);
     let tall = (ctx.content_rect().height() - 2.0 * MARGIN).max(200.0);
     egui::Window::new(TITLE)
@@ -54,6 +55,7 @@ pub fn panels(ctx: &egui::Context, store: &Store, s: &Snapshot, info: &FrameInfo
                         .default_open(starts.title)
                         .open(starts.title_now)
                         .show(ui, |ui| title(ui, &info.title));
+                    drew_title = true;
                 }
                 frame_graph(ui, s, info);
                 section(ui, "CPU", cpu_summary(s), open("CPU"), |ui| cpu(ui, s));
@@ -74,6 +76,7 @@ pub fn panels(ctx: &egui::Context, store: &Store, s: &Snapshot, info: &FrameInfo
                 ));
             });
         });
+    drew_title
 }
 
 pub fn window_id() -> egui::Id {

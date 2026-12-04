@@ -123,8 +123,11 @@ pub struct Overlay {
     /// The one panel that starts open (`overlay.start_panel`), or every one.
     focus: Option<&'static str>,
     title_collapsed: xsemu_settings::Key<bool>,
-    /// `overlay.title_collapsed` as the Title panel last followed it.
+    /// `overlay.title_collapsed` as last read.
     title_was_collapsed: bool,
+    /// The Title panel's state after the setting changed, kept until the panel is drawn with it
+    /// (a collapsed window draws no panels).
+    title_pending: Option<bool>,
     events: Vec<egui::Event>,
     pointer: Option<egui::Pos2>,
     started: Instant,
@@ -150,6 +153,7 @@ impl Overlay {
             focus,
             title_collapsed,
             title_was_collapsed,
+            title_pending: None,
             events: Vec::new(),
             pointer: None,
             started: Instant::now(),
@@ -223,14 +227,28 @@ impl Overlay {
         self.events.push(event);
     }
 
-    /// How the panels start, and the Title panel's state when `overlay.title_collapsed` changed
-    /// since the last frame.
-    fn starts(&mut self) -> ui::Starts {
+    /// One pass of the panels, the Title panel following `overlay.title_collapsed` once it changed.
+    fn pass_panels(
+        &mut self,
+        raw: egui::RawInput,
+        store: &Store,
+        snapshot: &Snapshot,
+        info: &FrameInfo,
+        build_ms: f32,
+    ) -> egui::FullOutput {
         let collapsed = self.store.get(self.title_collapsed);
-        let title_now = (collapsed != self.title_was_collapsed).then_some(!collapsed);
-        self.title_was_collapsed = collapsed;
+        if collapsed != self.title_was_collapsed {
+            self.title_pending = Some(!collapsed);
+            self.title_was_collapsed = collapsed;
+        }
         let title = self.focus == Some("Title") || (self.focus.is_none() && !collapsed);
-        ui::Starts { focus: self.focus, title, title_now }
+        let starts = ui::Starts { focus: self.focus, title, title_now: self.title_pending };
+        let mut drew_title = false;
+        let out = self.ctx.run_pass(raw, |ctx| drew_title = ui::panels(ctx, store, snapshot, info, build_ms, starts));
+        if drew_title {
+            self.title_pending = None;
+        }
+        out
     }
 
     fn pixels_per_point(&self) -> f32 {
@@ -255,8 +273,7 @@ impl Overlay {
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
         let store = self.store.clone();
         let build_ms = self.build_ms;
-        let starts = self.starts();
-        let out = self.ctx.run_pass(raw, |ctx| ui::panels(ctx, &store, snapshot, info, build_ms, starts));
+        let out = self.pass_panels(raw, &store, snapshot, info, build_ms);
         let textures = out.textures_delta;
         let primitives = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         self.build_ms = started.elapsed().as_secs_f32() * 1000.0;
@@ -332,8 +349,7 @@ mod tests {
         };
         let store = o.store.clone();
         let s = Snapshot { queues: vec![xsemu_telemetry::gpu::QueueLoad { name: "direct0".into(), load: 0.25 }], ..Snapshot::default() };
-        let starts = o.starts();
-        let mut out = o.ctx.run_pass(raw, |ctx| ui::panels(ctx, &store, &s, &info(), 0.0, starts));
+        let mut out = o.pass_panels(raw, &store, &s, &info(), 0.0);
         out.textures_delta.clear();
         out
     }
@@ -423,6 +439,19 @@ mod tests {
         s.set("overlay.title_collapsed", xsemu_settings::Value::Bool(true), xsemu_settings::Source::Overlay).unwrap();
         pass(&mut o, 1280.0, 720.0);
         assert!(!texts_of(&mut o).iter().any(|t| t == "kernel32 GetThing x3"), "and turning it on collapses it again");
+        let window = |o: &Overlay, open: bool| {
+            let id = ui::window_id().with("collapsing");
+            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(&o.ctx, id, true);
+            state.set_open(open);
+            state.store(&o.ctx);
+        };
+        window(&o, false);
+        s.set("overlay.title_collapsed", xsemu_settings::Value::Bool(false), xsemu_settings::Source::Overlay).unwrap();
+        pass(&mut o, 1280.0, 720.0);
+        assert!(!texts_of(&mut o).iter().any(|t| t == "kernel32 GetThing x3"), "a collapsed window draws no panels");
+        window(&o, true);
+        pass(&mut o, 1280.0, 720.0);
+        assert!(texts_of(&mut o).iter().any(|t| t == "kernel32 GetThing x3"), "reopened, the window shows the change made meanwhile");
         let focused = store();
         focused.set("overlay.start_panel", xsemu_settings::Value::Choice(1), xsemu_settings::Source::File).unwrap();
         let mut o = Overlay::new(focused).unwrap();
