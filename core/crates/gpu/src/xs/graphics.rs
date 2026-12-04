@@ -325,14 +325,18 @@ fn shape(kind: u32) -> Option<(usize, usize)> {
         RENDER_TARGET_FORMATS => (36, 4),
         SAMPLE_DESC => (8, 4),
         VIEW_INSTANCING => (24, 8),
+        PIXEL_SHADER_OPTIONS => (32, 4),
+        DEPTH_STENCIL_OPTIONS => (24, 4),
+        GRAPHICS_SHADER_LIMITS => (60, 4),
+        TESSELLATION_PARAMETERS => (12, 4),
+        COMPUTE_SHADER_LIMITS => (24, 4),
         _ => return None,
     })
 }
 
 /// A pipeline-state stream's subobjects in order, each its type and value, without allocating. Each is its type, then
 /// its value at the value's alignment, the whole padded to 8 bytes. A type whose layout isn't known ends the stream with
-/// `E_NOTIMPL` for the console's own (its pixel-shader options, depth-stencil options, graphics and compute shader
-/// limits and tessellation parameters), else `E_INVALIDARG`.
+/// `E_INVALIDARG`.
 pub fn subobjects(stream: &[u8]) -> impl Iterator<Item = Result<(u32, &[u8]), Refused>> {
     let mut at = 0;
     std::iter::from_fn(move || {
@@ -342,10 +346,7 @@ pub fn subobjects(stream: &[u8]) -> impl Iterator<Item = Result<(u32, &[u8]), Re
         let next = (|| {
             let Some(kind) = u32_at(stream, at) else { return refuse(E_INVALIDARG, "the stream ends inside a subobject") };
             let Some((size, align)) = shape(kind) else {
-                return match kind {
-                    0x19..=0x1d => refuse(E_NOTIMPL, format!("stream subobject {kind:#x}, one of the console's whose layout isn't known")),
-                    _ => refuse(E_INVALIDARG, format!("unknown stream subobject {kind:#x}")),
-                };
+                return refuse(E_INVALIDARG, format!("unknown stream subobject {kind:#x}"));
             };
             let start = (at + 4).next_multiple_of(align);
             let Some(v) = stream.get(start..start + size) else {
@@ -382,6 +383,7 @@ pub fn stream(stream: &[u8]) -> Result<Graphics, Refused> {
     let face = Face { fail: 1, depth_fail: 1, pass: 1, func: 8, read_mask: 0xFF, write_mask: 0xFF, _pad: [0; 2] };
     g.depth_stencil =
         DepthStencil { depth_enable: 1, depth_write_mask: 1, depth_func: 2, front: face, back: face, ..DepthStencil::default() };
+    let (mut ds_options, mut ps_options) = (None, None);
     for sub in subobjects(stream) {
         let (kind, v) = sub?;
         let w = |k: usize| u32_at(v, 4 * k).expect("in the subobject");
@@ -416,8 +418,16 @@ pub fn stream(stream: &[u8]) -> Result<Graphics, Refused> {
             SAMPLE_DESC => g.samples = [w(0), w(1)],
             FLAGS => g.flags = w(0),
             VIEW_INSTANCING => g.view_instances = w(0),
+            DEPTH_STENCIL_OPTIONS => ds_options = Some(&v[..DEPTH_STENCIL_OPTIONS_BYTES]),
+            PIXEL_SHADER_OPTIONS => ps_options = Some(std::array::from_fn(w)),
             _ => {}
         }
+    }
+    if let Some(o) = ds_options {
+        depth_stencil_options(&mut g, o)?;
+    }
+    if let Some(o) = ps_options {
+        pixel_shader_options(&g, o)?;
     }
     check(g)
 }
@@ -469,23 +479,7 @@ pub fn derive(g: Graphics, records: &[u8]) -> Result<Graphics, Refused> {
         g.depth_stencil = DepthStencil { depth_bounds: g.depth_stencil.depth_bounds, ..ds };
     }
     if let Some(r) = last[CHANGE_DEPTH_STENCIL_OPTIONS as usize] {
-        let o = r.get(4..26).ok_or_else(|| short(CHANGE_DEPTH_STENCIL_OPTIONS, r))?;
-        let flag = |k: usize| o[4 * k..4 * k + 4] != [0; 4];
-        if flag(2) || flag(3) {
-            return refuse(E_NOTIMPL, "depth-stencil options with colour writes on a failed depth test or none on a passed one");
-        }
-        let ds = &mut g.depth_stencil;
-        if ds.stencil_enable != 0 && o[18..22] != [0; 4] {
-            return refuse(E_NOTIMPL, format!("depth-stencil options with the stencil reference values {:?}", &o[18..22]));
-        }
-        if flag(0) {
-            ds.back = ds.front;
-        } else {
-            (ds.back.read_mask, ds.back.write_mask) = (o[16], o[17]);
-        }
-        if flag(1) {
-            ds.depth_bounds = 0;
-        }
+        depth_stencil_options(&mut g, r.get(4..4 + DEPTH_STENCIL_OPTIONS_BYTES).ok_or_else(|| short(CHANGE_DEPTH_STENCIL_OPTIONS, r))?)?;
     }
     if let Some(r) = last[CHANGE_RASTERIZER as usize] {
         g.rasterizer = value(r, 4).ok_or_else(|| short(CHANGE_RASTERIZER, r))?;
@@ -497,17 +491,7 @@ pub fn derive(g: Graphics, records: &[u8]) -> Result<Graphics, Refused> {
         g.sample_mask = u32_at(r, 4).ok_or_else(|| short(CHANGE_SAMPLE_MASK, r))?;
     }
     if let Some(r) = last[CHANGE_PIXEL_SHADER_OPTIONS as usize] {
-        let o: [u32; 8] = value(r, 4).ok_or_else(|| short(CHANGE_PIXEL_SHADER_OPTIONS, r))?;
-        let [per_sample, _z_order, _kill, hier_fail, noop, depth_before, _conservative, _out_of_order] = o;
-        if per_sample != 0 && g.samples[0] > 1 {
-            return refuse(E_NOTIMPL, format!("pixel shader options that force shading per sample or per pixel ({per_sample})"));
-        }
-        if depth_before == PS_OPTION_ENABLE {
-            return refuse(E_NOTIMPL, "pixel shader options that test depth before the pixel program");
-        }
-        if hier_fail == PS_OPTION_DISABLE || noop == PS_OPTION_DISABLE {
-            return refuse(E_NOTIMPL, "pixel shader options that skip the pixel program on a failed or no-op test");
-        }
+        pixel_shader_options(&g, value(r, 4).ok_or_else(|| short(CHANGE_PIXEL_SHADER_OPTIONS, r))?)?;
     }
     check(g)
 }
@@ -515,6 +499,47 @@ pub fn derive(g: Graphics, records: &[u8]) -> Result<Graphics, Refused> {
 /// A pixel shader option's values past the default (0).
 const PS_OPTION_ENABLE: u32 = 1;
 const PS_OPTION_DISABLE: u32 = 2;
+
+/// The bytes of the console's depth-stencil options: four `BOOL`s (back face disable, depth bounds disable, colour
+/// writes on depth fail, none on depth pass), then the back face's stencil read and write masks and the stencil test and
+/// operation reference values, front and back, a byte each.
+const DEPTH_STENCIL_OPTIONS_BYTES: usize = 22;
+
+/// `g` with the console's depth-stencil options `o` applied ([`derive`] says how).
+fn depth_stencil_options(g: &mut Graphics, o: &[u8]) -> Result<(), Refused> {
+    let flag = |k: usize| o[4 * k..4 * k + 4] != [0; 4];
+    if flag(2) || flag(3) {
+        return refuse(E_NOTIMPL, "depth-stencil options with colour writes on a failed depth test or none on a passed one");
+    }
+    let ds = &mut g.depth_stencil;
+    if ds.stencil_enable != 0 && o[18..22] != [0; 4] {
+        return refuse(E_NOTIMPL, format!("depth-stencil options with the stencil reference values {:?}", &o[18..22]));
+    }
+    if flag(0) {
+        ds.back = ds.front;
+    } else {
+        (ds.back.read_mask, ds.back.write_mask) = (o[16], o[17]);
+    }
+    if flag(1) {
+        ds.depth_bounds = 0;
+    }
+    Ok(())
+}
+
+/// Whether the host can draw `g` with the console's pixel shader options `o` ([`derive`] says which it refuses).
+fn pixel_shader_options(g: &Graphics, o: [u32; 8]) -> Result<(), Refused> {
+    let [per_sample, _z_order, _kill, hier_fail, noop, depth_before, _conservative, _out_of_order] = o;
+    if per_sample != 0 && g.samples[0] > 1 {
+        return refuse(E_NOTIMPL, format!("pixel shader options that force shading per sample or per pixel ({per_sample})"));
+    }
+    if depth_before == PS_OPTION_ENABLE {
+        return refuse(E_NOTIMPL, "pixel shader options that test depth before the pixel program");
+    }
+    if hier_fail == PS_OPTION_DISABLE || noop == PS_OPTION_DISABLE {
+        return refuse(E_NOTIMPL, "pixel shader options that skip the pixel program on a failed or no-op test");
+    }
+    Ok(())
+}
 
 /// `g`, or the reason the host can't build it: a value only the console has, or stages that don't make a pipeline.
 pub fn check(g: Graphics) -> Result<Graphics, Refused> {
@@ -922,9 +947,57 @@ mod tests {
             stream(&t).unwrap_err()
         };
         assert_eq!(refused(&[(VS, 8, &[0x5000, 0, 8, 0])]).why, "a mesh shader beside vertex-pipeline stages");
-        assert_eq!(refused(&[(0x1b, 4, &[0])]).hr, E_NOTIMPL, "the console's graphics shader limits");
         assert_eq!(refused(&[(0x40, 4, &[0])]).hr, E_INVALIDARG);
         assert_eq!(stream(&s[..s.len() - 6]).unwrap_err().hr, E_INVALIDARG, "cut inside the flags");
+    }
+
+    /// The console's own subobjects: its shader limits and tessellation parameters schedule work and change nothing,
+    /// its depth-stencil options apply to the stream's depth-stencil state wherever they sit in it, and its pixel shader
+    /// options are refused where they change what is drawn, against the stream's sample count wherever that sits.
+    #[test]
+    fn a_stream_reads_the_consoles_own_subobjects() {
+        use subobject::*;
+        let mut s = Vec::new();
+        sub(&mut s, ROOT_SIGNATURE, 8, &[0x1000, 0]);
+        sub(&mut s, VS, 8, &[0x2000, 0, 48, 0]);
+        sub(&mut s, PS, 8, &[0x4000, 0, 32, 0]);
+        let base = stream(&s).unwrap();
+        let with = |extra: &[(u32, &[u32])]| {
+            let mut t = s.clone();
+            for &(kind, words) in extra {
+                sub(&mut t, kind, 4, words);
+            }
+            stream(&t)
+        };
+        let limits = with(&[
+            (GRAPHICS_SHADER_LIMITS, &[16, 0, 0, 0, 0, 8, 8, 0, 8, 8, 0, 0, 0, 0, 0]),
+            (TESSELLATION_PARAMETERS, &[4, 0, 2]),
+            (COMPUTE_SHADER_LIMITS, &[0, 40, 4, 0, 8, 1]),
+            (PIXEL_SHADER_OPTIONS, &[0, 1, 1, 1, 1, 0, 3, 1]),
+        ]);
+        assert_eq!(limits, Ok(base), "limits, parameters and options that tune or promise");
+
+        let stencil = [1, 1, 4, 1, 1, 2, 3, 8, 0xF0 | 0x0F << 8, 1, 1, 1, 8, 0xFFFF, 1];
+        let back_masks = 0x33 | 0x44 << 8;
+        let g = with(&[(DEPTH_STENCIL_OPTIONS, &[0, 1, 0, 0, back_masks, 0]), (DEPTH_STENCIL2, &stencil)]).unwrap();
+        let ds = g.depth_stencil;
+        assert_eq!((ds.back.read_mask, ds.back.write_mask, ds.back.func, ds.depth_bounds), (0x33, 0x44, 8, 0));
+        let g = with(&[(DEPTH_STENCIL2, &stencil), (DEPTH_STENCIL_OPTIONS, &[1, 0, 0, 0, 0, 0])]).unwrap();
+        assert_eq!((g.depth_stencil.back, g.depth_stencil.depth_bounds), (g.depth_stencil.front, 1), "the back face disabled");
+        let r = with(&[(DEPTH_STENCIL2, &stencil), (DEPTH_STENCIL_OPTIONS, &[0, 0, 0, 0, 7 << 16, 0])]).unwrap_err();
+        assert_eq!((r.hr, r.why.as_str()), (E_NOTIMPL, "depth-stencil options with the stencil reference values [7, 0, 0, 0]"));
+        assert_eq!(with(&[(DEPTH_STENCIL_OPTIONS, &[0, 0, 1, 0, 0, 0])]).unwrap_err().hr, E_NOTIMPL, "colour writes on depth fail");
+
+        let r = with(&[(PIXEL_SHADER_OPTIONS, &[1, 0, 0, 0, 0, 0, 0, 0]), (SAMPLE_DESC, &[4, 0])]).unwrap_err();
+        assert_eq!(r.why, "pixel shader options that force shading per sample or per pixel (1)");
+        assert!(with(&[(PIXEL_SHADER_OPTIONS, &[1, 0, 0, 0, 0, 0, 0, 0])]).is_ok(), "one sample shades per pixel either way");
+        let r = with(&[(PIXEL_SHADER_OPTIONS, &[0, 0, 0, 0, 0, 1, 0, 0])]).unwrap_err();
+        assert_eq!(r.why, "pixel shader options that test depth before the pixel program");
+        let r = with(&[(PIXEL_SHADER_OPTIONS, &[0, 0, 0, 0, 2, 0, 0, 0])]).unwrap_err();
+        assert_eq!(r.why, "pixel shader options that skip the pixel program on a failed or no-op test");
+        let mut cut = s.clone();
+        cut.extend([TESSELLATION_PARAMETERS, 4].iter().flat_map(|w| w.to_le_bytes()));
+        assert_eq!(stream(&cut).unwrap_err().hr, E_INVALIDARG, "cut inside its value");
     }
 
     #[test]

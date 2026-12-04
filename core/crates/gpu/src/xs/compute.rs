@@ -202,6 +202,11 @@ pub mod subobject {
     pub const VIEW_INSTANCING: u32 = 22;
     pub const AS: u32 = 0x17;
     pub const MS: u32 = 0x18;
+    pub const PIXEL_SHADER_OPTIONS: u32 = 0x19;
+    pub const DEPTH_STENCIL_OPTIONS: u32 = 0x1a;
+    pub const GRAPHICS_SHADER_LIMITS: u32 = 0x1b;
+    pub const TESSELLATION_PARAMETERS: u32 = 0x1c;
+    pub const COMPUTE_SHADER_LIMITS: u32 = 0x1d;
     pub const DEPTH_STENCIL2: u32 = 0x64;
     pub const RASTERIZER1: u32 = 0x65;
     pub const RASTERIZER2: u32 = 0x66;
@@ -222,7 +227,7 @@ pub fn compute_stream(stream: &[u8]) -> Result<ComputeStream, Refused> {
                 (out.cs, out.cs_bytes) = (u64_at(0), u64_at(8));
                 seen_cs = true;
             }
-            NODE_MASK | FLAGS | CACHED_PSO => {}
+            NODE_MASK | FLAGS | CACHED_PSO | COMPUTE_SHADER_LIMITS => {}
             t => return refuse(E_NOTIMPL, format!("a graphics pipeline stream (subobject {t:#x})")),
         }
     }
@@ -322,8 +327,12 @@ mod tests {
         sub(&mut graphics, 2, &[0x3000, 100]);
         assert_eq!(compute_stream(&graphics).unwrap_err().hr, E_NOTIMPL);
         let mut limits = s.clone();
-        sub(&mut limits, 0x1d, &[0]);
-        assert_eq!(compute_stream(&limits).unwrap_err().hr, E_NOTIMPL);
+        limits.extend_from_slice(&subobject::COMPUTE_SHADER_LIMITS.to_le_bytes());
+        limits.extend([0u32, 40, 4, 0, 8, 1, 0].iter().flat_map(|w| w.to_le_bytes()));
+        assert_eq!(compute_stream(&limits), compute_stream(&s), "the compute shader limits schedule work");
+        let mut graphics_limits = s.clone();
+        sub(&mut graphics_limits, subobject::TESSELLATION_PARAMETERS, &[0, 0]);
+        assert_eq!(compute_stream(&graphics_limits).unwrap_err().hr, E_NOTIMPL);
         let mut unknown = s;
         sub(&mut unknown, 0x40, &[0]);
         assert_eq!(compute_stream(&unknown).unwrap_err().hr, E_INVALIDARG);
