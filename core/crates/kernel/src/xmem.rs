@@ -434,8 +434,9 @@ extern "system" fn virtual_protect(address: *const c_void, size: usize, new: u32
         let Ok(before) = watch::virtual_protect(at, len, host) else { return 0 };
         first.get_or_insert(before);
     }
-    let was = set_by_title(start).unwrap_or(first.unwrap_or_default());
-    title_sets(start, end, (graphics.is_some() && host != new).then_some(new & 0x1ff));
+    let first = first.unwrap_or_default();
+    let was = set_by_title(start).map_or(first, |cpu| cpu | (first & PAGE_GUARD_BIT));
+    title_sets(start, end, (graphics.is_some() && host != new).then_some(new & 0xff));
     // SAFETY: the title's out-parameter, checked non-null.
     unsafe { old.write(was) };
     1
@@ -466,8 +467,11 @@ fn title_sets(start: u64, end: u64, cpu: Option<u32>) {
 /// The title gave `[start, end)` the console protection `protect`: what the host can't show of it.
 fn note(start: u64, end: u64, protect: u32) {
     let widened = ConsoleProtect::parse(protect).is_some_and(|p| p.host & 0xff != protect & 0xff);
-    title_sets(start, end, widened.then_some(protect & 0x1ff));
+    title_sets(start, end, widened.then_some(protect & 0xff));
 }
+
+/// A guard page's bit, which the host keeps and clears when the guard fires.
+const PAGE_GUARD_BIT: u32 = 0x100;
 
 /// The CPU protection the title gave `address` where the host's is wider.
 fn set_by_title(address: u64) -> Option<u32> {
@@ -579,12 +583,13 @@ extern "system" fn xmem_virtual_query(process: isize, address: *const c_void, ou
             && let Some((end, protect)) = physical::view_at(m.BaseAddress as u64)
         {
             info.state = MEM_COMMIT.0;
-            info.protect = set_by_title(info.base).map_or_else(|| current_protect(r.protect, protect), |cpu| cpu | (r.protect & !0x1ff));
+            info.protect = set_by_title(info.base)
+                .map_or_else(|| current_protect(r.protect, protect), |cpu| cpu | (protect & PAGE_GUARD_BIT) | (r.protect & !0x1ff));
             info.region_size = info.region_size.min(end - info.base);
         } else if m.State == MEM_COMMIT {
             let (seen, len) = watch::title_view(m.BaseAddress as u64, m.RegionSize as u64, m.Protect.0);
-            info.protect =
-                set_by_title(m.BaseAddress as u64).map_or_else(|| current_protect(r.protect, seen), |cpu| cpu | (r.protect & !0x1ff));
+            info.protect = set_by_title(m.BaseAddress as u64)
+                .map_or_else(|| current_protect(r.protect, seen), |cpu| cpu | (seen & PAGE_GUARD_BIT) | (r.protect & !0x1ff));
             info.region_size = len;
         }
         info.state |= r.pages.allocation_type();
