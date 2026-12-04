@@ -21,8 +21,9 @@ pub(super) fn lower(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
     if let Some(dpp) = &v.dpp {
         let name = op.name();
         let masked = name.contains("_co_") || name.starts_with("v_mbcnt") || once(op);
-        if !matches!(v.enc, Some(ValuEnc::Vop1 | ValuEnc::Vop2 | ValuEnc::Vopc)) || masked || name.contains("f64") {
-            return Err(Refusal::Form(op, "DPP on a carry, a lane mask or a double"));
+        let wide = name.contains("f64") || name.ends_with("_i64") || name.ends_with("_u64");
+        if !matches!(v.enc, Some(ValuEnc::Vop1 | ValuEnc::Vop2 | ValuEnc::Vopc)) || masked || wide {
+            return Err(Refusal::Form(op, "DPP on a carry, a lane mask or a 64-bit operand"));
         }
         let (x, write) = super::dpp::source(cx, source(cx, v, 0)?, dpp)?;
         if let Some(w) = write {

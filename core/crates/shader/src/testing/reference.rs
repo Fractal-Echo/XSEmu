@@ -2216,7 +2216,7 @@ impl State {
         }
         if let Some(dpp) = &v.dpp {
             let vop = matches!(v.enc, Some(ValuEnc::Vop1 | ValuEnc::Vop2 | ValuEnc::Vopc));
-            if !vop || name.contains("_co_") || name.contains("lane") || name.contains("f64") {
+            if !vop || name.contains("_co_") || name.contains("lane") || name.contains("f64") || name.ends_with("64") {
                 return err(format!("{name} with DPP isn't in the reference"));
             }
             self.dpp = Some(self.dpp_source(dpp, v.src[0].ok_or("DPP without source 0")?)?);

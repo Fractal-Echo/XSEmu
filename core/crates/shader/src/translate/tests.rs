@@ -156,6 +156,24 @@ fn fmac_f16_with_a_selected_accumulator_half_is_refused() {
     }
 }
 
+/// DPP on a 64-bit compare, whose sources are register pairs, is refused rather than read without its lane shuffle.
+#[test]
+fn dpp_on_a_64_bit_compare_is_refused() {
+    use Operand::*;
+    let dpp = crate::isa::Dpp::Row { ctrl: 0x111, fetch_inactive: false, bound_ctrl: true, bank_mask: 0xF, row_mask: 0xF };
+    for op in [Op::VCmpEqU64, Op::VCmpLtI64, Op::VCmpGtF64] {
+        let v = Valu {
+            enc: Some(ValuEnc::Vopc),
+            sdst: Some(VccLo),
+            dpp: Some(dpp),
+            src: [Some(Vgpr(0)), Some(Vgpr(2)), None],
+            ..Valu::default()
+        };
+        let p = cs(assemble(vec![Item::I(inst(op, Fields::Valu(v))), Item::I(sopp(Op::SEndpgm, 0))]), 0);
+        assert_eq!(translate(&p).unwrap_err(), Refusal::Form(op, "DPP on a carry, a lane mask or a 64-bit operand"));
+    }
+}
+
 /// SDWA forms the translator doesn't take are refused by what they are.
 #[test]
 fn sdwa_it_cant_take_is_refused_by_form() {
