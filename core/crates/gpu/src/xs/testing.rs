@@ -3049,8 +3049,14 @@ mod bindless {
         let (_h, start) = heap(&d, 0, 4, 1);
         let upload = windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_UPLOAD;
         let up = super::resources::committed(&d, upload, &super::resources::buffer(0x1_0000), 0xac3);
+        let gpu = super::resources::committed(
+            &d,
+            windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_DEFAULT,
+            &super::resources::buffer_uav(0x1_0000),
+            0,
+        );
         // SAFETY: a resource of the title's device.
-        let host = unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(up.as_raw()) }.unwrap().inner.host.clone();
+        let host = unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(gpu.as_raw()) }.unwrap().inner.host.clone();
         let views = b.views_over(&host, 0x1_0000).expect("raw views");
         let srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const crate::xs::views::SrvDesc, u64) =
             call(d.as_raw(), "CreateShaderResourceView");
