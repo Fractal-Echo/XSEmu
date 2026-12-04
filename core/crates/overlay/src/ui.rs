@@ -21,7 +21,13 @@ const TITLE: &str = "XSEmu troubleshooting  (F3)";
 /// The window's distance from the edges of the view.
 const MARGIN: f32 = 12.0;
 
-pub fn panels(ctx: &egui::Context, store: &Store, s: &Snapshot, info: &FrameInfo, build_ms: f32) {
+/// `overlay.start_panel`'s choices, and the panel each opens alone.
+pub const PANELS: &[&str] = &["all", "title", "cpu", "gpu", "memory", "settings"];
+pub const PANEL_NAMES: [Option<&str>; 6] = [None, Some("Title"), Some("CPU"), Some("GPU"), Some("Memory by owner"), Some("Live settings")];
+
+/// The overlay's window; with `focus`, only that panel starts open.
+pub fn panels(ctx: &egui::Context, store: &Store, s: &Snapshot, info: &FrameInfo, build_ms: f32, focus: Option<&str>) {
+    let open = |name: &str| focus.is_none_or(|f| f == name);
     let tall = (ctx.content_rect().height() - 2.0 * MARGIN).max(200.0);
     egui::Window::new(TITLE)
         .id(window_id())
@@ -35,13 +41,13 @@ pub fn panels(ctx: &egui::Context, store: &Store, s: &Snapshot, info: &FrameInfo
                 verdict(ui, s);
                 ui.separator();
                 if !info.title.is_empty() {
-                    egui::CollapsingHeader::new("Title").default_open(true).show(ui, |ui| title(ui, &info.title));
+                    egui::CollapsingHeader::new("Title").default_open(open("Title")).show(ui, |ui| title(ui, &info.title));
                 }
                 frame_graph(ui, s, info);
-                section(ui, "CPU", cpu_summary(s), |ui| cpu(ui, s));
-                section(ui, "GPU", gpu_summary(s), |ui| gpu(ui, s, info));
-                section(ui, "Memory by owner", memory_summary(s), |ui| memory(ui, s));
-                egui::CollapsingHeader::new("Live settings").default_open(true).show(ui, |ui| settings(ui, store));
+                section(ui, "CPU", cpu_summary(s), open("CPU"), |ui| cpu(ui, s));
+                section(ui, "GPU", gpu_summary(s), open("GPU"), |ui| gpu(ui, s, info));
+                section(ui, "Memory by owner", memory_summary(s), open("Memory by owner"), |ui| memory(ui, s));
+                egui::CollapsingHeader::new("Live settings").default_open(open("Live settings")).show(ui, |ui| settings(ui, store));
                 if !info.notes.is_empty() {
                     egui::CollapsingHeader::new("Workload").default_open(false).show(ui, |ui| {
                         for n in &info.notes {
@@ -63,9 +69,9 @@ pub fn window_id() -> egui::Id {
 }
 
 /// A panel whose header carries its one-line summary, so it still says something when collapsed.
-fn section(ui: &mut Ui, name: &str, summary: String, body: impl FnOnce(&mut Ui)) {
+fn section(ui: &mut Ui, name: &str, summary: String, open: bool, body: impl FnOnce(&mut Ui)) {
     let header = if summary.is_empty() { name.to_owned() } else { format!("{name} · {summary}") };
-    egui::CollapsingHeader::new(header).id_salt(name).default_open(true).show(ui, body);
+    egui::CollapsingHeader::new(header).id_salt(name).default_open(open).show(ui, body);
 }
 
 fn cpu_summary(s: &Snapshot) -> String {
