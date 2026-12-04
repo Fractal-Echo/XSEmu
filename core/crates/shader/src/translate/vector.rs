@@ -104,6 +104,9 @@ fn plain(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
     if super::half::takes(op) {
         return super::half::lower(cx, op, v);
     }
+    if matches!(op, Op::VInterpP1llF16 | Op::VInterpP2F16) && cx.pixel.is_some() {
+        return cx.interp16(op, v);
+    }
     if super::f16::takes(op) {
         return super::f16::lower(cx, op, v);
     }

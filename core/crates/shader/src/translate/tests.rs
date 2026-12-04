@@ -564,6 +564,63 @@ fn interpolation_translates_to_valid_dxil() {
     assert_eq!(translate(&p).unwrap_err(), Refusal::Form(Op::VInterpP1F32, "an attribute the stage data doesn't name"));
 }
 
+/// `v_interp_p1ll_f16` and `v_interp_p2_f16` of both halves of a 16-bit attribute (`_hi` writing the high half of the
+/// result), and of a flat one, into a colour export; then the forms refused by name.
+#[test]
+fn half_interpolation_translates_to_valid_dxil() {
+    use crate::container::native::{PsInput, Usage};
+    use crate::isa::{Valu, ValuEnc};
+    let interp = |a: &mut crate::testing::Asm, op: Op, vdst: u8, field: u16, i: u8, p1: Option<u8>, opsel: u8| {
+        let attr = if field < 256 { Operand::Sgpr(field as u8) } else { Operand::Vgpr((field - 256) as u8) };
+        let mut v = Valu { enc: Some(ValuEnc::Vop3), vdst, opsel, ..Valu::default() };
+        v.src = [Some(attr), Some(Operand::Vgpr(i)), p1.map(Operand::Vgpr)];
+        a.inst(op, Fields::Valu(v));
+    };
+    let program = |extra: &dyn Fn(&mut crate::testing::Asm)| {
+        let mut a = crate::testing::Asm::new();
+        interp(&mut a, Op::VInterpP1llF16, 2, 0x40, 0, None, 0);
+        interp(&mut a, Op::VInterpP2F16, 3, 0x40, 1, Some(2), 0);
+        interp(&mut a, Op::VInterpP1llF16, 4, 0x140, 0, None, 0);
+        interp(&mut a, Op::VInterpP2F16, 3, 0x140, 1, Some(4), 8);
+        interp(&mut a, Op::VInterpP1llF16, 5, 0x01, 0, None, 0);
+        interp(&mut a, Op::VInterpP2F16, 5, 0x01, 1, Some(5), 0);
+        extra(&mut a);
+        a.inst(
+            Op::Exp,
+            Fields::Exp(crate::isa::Exp { enable: 0x3, target: 0, compr: false, done: true, valid_mask: true, src: [3, 5, 0, 0] }),
+        );
+        a.inst(Op::SEndpgm, Fields::Sopp { simm16: 0 });
+        let mut p = ps(a.finish(), Wave::W64, 1 << 1);
+        let input = |attr, row, flat, pack2| PsInput {
+            usage: Usage::Generic,
+            row,
+            mask: 0xF,
+            attr,
+            flat,
+            linear: false,
+            fp16: true,
+            pack2,
+            row2: row,
+        };
+        if let StageIo::Ps { inputs, .. } = &mut p.io {
+            *inputs = vec![input(0, 0, false, true), input(1, 1, true, false)];
+        }
+        p
+    };
+    check("half interpolation", &translate(&program(&|_| {})).unwrap());
+    let refused = |extra: &dyn Fn(&mut crate::testing::Asm)| translate(&program(extra)).unwrap_err();
+    assert_eq!(
+        refused(&|a| interp(a, Op::VInterpP1llF16, 6, 0x40, 0, None, 1)),
+        Refusal::Form(Op::VInterpP1llF16, "modifiers on a 16-bit interpolation")
+    );
+    assert_eq!(refused(&|a| interp(a, Op::VInterpP1lvF16, 6, 0x40, 0, Some(2), 0)), Refusal::Op(Op::VInterpP1lvF16));
+    let mut split = program(&|_| {});
+    if let StageIo::Ps { inputs, .. } = &mut split.io {
+        inputs[0].row2 = 2;
+    }
+    assert_eq!(translate(&split).unwrap_err(), Refusal::Form(Op::VInterpP1F32, "a 16-bit attribute whose halves are in two registers"));
+}
+
 /// A wave32 compute program whose root layout has a table at `s4` (root slot 1) and a resource heap at `s6` (root slot
 /// 2), the console's T#s loaded from them.
 fn with_images(code: Vec<u32>) -> NativeProgram {
