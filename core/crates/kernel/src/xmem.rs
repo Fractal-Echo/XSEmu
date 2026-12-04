@@ -389,9 +389,10 @@ extern "system" fn virtual_protect(address: *const c_void, size: usize, new: u32
     };
     // A remappable reservation's pieces are host allocations of their own: each is protected in
     // turn, once all of them are found committed.
+    // Physical pages mapped there and committed on use are committed now, so the host can protect them.
+    physical::back(start, end - start);
     let mut pieces = vec![(address as u64, size as u64)];
     if remappable {
-        physical::back(start, end - start);
         pieces.clear();
         let mut at = start;
         while at < end {
