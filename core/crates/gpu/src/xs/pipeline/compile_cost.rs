@@ -32,7 +32,7 @@ fn recipe(stage: Stage, native: xsemu_shader::container::NativeProgram, params: 
 type Cost = (f64, Vec<(&'static str, usize)>);
 
 /// The pipeline in `file` built on `device` and timed.
-fn cost(device: &Device, file: &[u8]) -> Result<Cost, String> {
+fn cost(device: &Device, file: &[u8], compile: bool) -> Result<Cost, String> {
     let host = &device.gpu.device;
     match Pipeline::decode(file)? {
         Pipeline::Compute { registers, metadata, code } => {
@@ -44,7 +44,9 @@ fn cost(device: &Device, file: &[u8]) -> Result<Cost, String> {
             let dxil = &program.dxil;
             let root = host_root(device).map_err(|hr| format!("the root signature: {hr:#x}"))?;
             let t = Instant::now();
-            compute_pipeline(host, &root, dxil).map_err(|e| format!("the host refused it: {e}"))?;
+            if compile {
+                compute_pipeline(host, &root, dxil).map_err(|e| format!("the host refused it: {e}"))?;
+            }
             let ms = t.elapsed().as_secs_f64() * 1e3;
             Ok((ms, vec![("compute", dxil.len())]))
         }
@@ -69,7 +71,7 @@ fn cost(device: &Device, file: &[u8]) -> Result<Cost, String> {
             let root = graphics_root(device).map_err(|hr| format!("the root signature: {hr:#x}"))?;
             let shaders: Vec<(Stage, &[u8])> = dxil.iter().map(|(s, d)| (*s, &d[..])).collect();
             let t = Instant::now();
-            let made = stream_pipeline(host, &root, &recipe.g, &shaders);
+            let made = if compile { stream_pipeline(host, &root, &recipe.g, &shaders).map(|_| ()) } else { Ok(()) };
             let ms = t.elapsed().as_secs_f64() * 1e3;
             made.map_err(|(hr, why)| format!("{why} ({hr:#x})"))?;
             Ok((ms, dxil.iter().map(|(s, d)| (s.name(), d.len())).collect()))
@@ -128,7 +130,8 @@ fn compile_cost() {
             break;
         }
         let file = std::fs::read(path.trim()).expect("a capture");
-        let (ms, stages) = match cost(device, &file) {
+        let select = std::env::var_os("XSEMU_COMPILE_SELECT").is_some();
+        let (ms, stages) = match cost(device, &file, !select) {
             Ok(cold) => cold,
             Err(why) => {
                 println!("#{n} refused: {}", why.chars().take(160).collect::<String>());
@@ -138,7 +141,7 @@ fn compile_cost() {
         total += ms;
         count += 1;
         let stages: Vec<String> = stages.iter().map(|(s, b)| format!("{s} {b}")).collect();
-        match cost(device, &file) {
+        match cost(device, &file, !select) {
             Ok((again, _)) => {
                 total_again += again;
                 again_count += 1;
@@ -179,7 +182,7 @@ fn compile_cost() {
                         loop {
                             let n = next.fetch_add(1, Ordering::Relaxed);
                             let Some(file) = built.get(n) else { break };
-                            match cost(device, file) {
+                            match cost(device, file, true) {
                                 Ok((ms, _)) => *compiled.lock().unwrap() += ms,
                                 Err(why) => {
                                     failed.fetch_add(1, Ordering::Relaxed);
