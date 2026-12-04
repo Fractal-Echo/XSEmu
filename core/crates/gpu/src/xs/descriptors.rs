@@ -8,6 +8,7 @@
 //! and sampler views are the console's own descriptors instead, written by the device from
 //! [`super::views`].
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
@@ -300,9 +301,10 @@ enum Backing {
 
 impl Backing {
     /// `bytes` of descriptor memory: from the title's allocator, with the D3D allocator id and the
-    /// descriptor heap object type, as the console's d3d12 asks; a shader-visible heap's below
-    /// 4 GiB, since the console names its tables by a 32-bit user SGPR. Else a region of the
-    /// Core's own, committed, watched for writes when `mirrored`.
+    /// descriptor heap object type, as the console's d3d12 asks, starting on a page, which write
+    /// tracking reads by; a shader-visible heap's below 4 GiB, since the console names its tables
+    /// by a 32-bit user SGPR. Else a region of the Core's own, committed, watched for writes when
+    /// `mirrored`.
     fn new(bytes: usize, shader_visible: bool, mirrored: bool) -> std::io::Result<Backing> {
         let attributes = if shader_visible {
             title_alloc::attributes(DESCRIPTOR_HEAP_OBJECT, Pages::K64, ALLOCATOR_D3D, 16, MemoryType::GraphicsWriteCombine, true)
@@ -310,6 +312,7 @@ impl Backing {
             title_alloc::attributes(DESCRIPTOR_HEAP_OBJECT, Pages::K4, ALLOCATOR_D3D, 0, MemoryType::HeapCacheable, false)
         };
         if let Some(block) = title_alloc::alloc(bytes, attributes)
+            && block.base().is_multiple_of(PAGE as u64)
             && (!shader_visible || block.base() + bytes as u64 <= 1 << 32)
         {
             return Ok(Backing::Title(block));
@@ -341,7 +344,60 @@ impl Drop for HeapMemory {
             && self.seen.is_some()
         {
             xsemu_memory::watch::disarm(block.base(), self.bytes as u64);
+            Owed::get().remove(block.base(), self.bytes as u64);
         }
+    }
+}
+
+/// The pages of watched title-memory heaps that another reader of the process-wide write watch
+/// took first (texture fills take every written page at once): each heap's sync takes them from
+/// here with its own.
+struct Owed {
+    /// Each watched heap's first page and end.
+    heaps: BTreeMap<u64, u64>,
+    pages: BTreeSet<u64>,
+}
+
+impl Owed {
+    fn get() -> std::sync::MutexGuard<'static, Owed> {
+        static OWED: Mutex<Owed> = Mutex::new(Owed { heaps: BTreeMap::new(), pages: BTreeSet::new() });
+        OWED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn pages(base: u64, bytes: u64) -> std::ops::Range<u64> {
+        base & !(PAGE as u64 - 1)..base + bytes
+    }
+
+    fn add(&mut self, base: u64, bytes: u64) {
+        let pages = Self::pages(base, bytes);
+        self.heaps.insert(pages.start, pages.end);
+    }
+
+    fn remove(&mut self, base: u64, bytes: u64) {
+        let pages = Self::pages(base, bytes);
+        self.heaps.remove(&pages.start);
+        let gone: Vec<u64> = self.pages.range(pages).copied().collect();
+        for at in gone {
+            self.pages.remove(&at);
+        }
+    }
+
+    fn take(&mut self, base: u64, bytes: u64, into: &mut Vec<u64>) {
+        let taken: Vec<u64> = self.pages.range(Self::pages(base, bytes)).copied().collect();
+        for at in taken {
+            self.pages.remove(&at);
+            into.push(at);
+        }
+    }
+}
+
+/// Written pages another reader of the write watch took: those in a watched heap are kept for
+/// its next sync.
+pub fn owed(pages: &BTreeSet<u64>) {
+    let mut owed = Owed::get();
+    let heaps: Vec<(u64, u64)> = owed.heaps.iter().map(|(&a, &b)| (a, b)).collect();
+    for (start, end) in heaps {
+        owed.pages.extend(pages.range(start..end));
     }
 }
 
@@ -430,7 +486,10 @@ impl DescriptorHeap {
         // heap yet, so whatever is marked now isn't its. A title block is watched from here on.
         if mirrored {
             match &memory.backing {
-                Backing::Title(block) => xsemu_memory::watch::arm(block.base(), memory.bytes as u64),
+                Backing::Title(block) => {
+                    Owed::get().add(block.base(), memory.bytes as u64);
+                    xsemu_memory::watch::arm(block.base(), memory.bytes as u64);
+                }
                 Backing::Own(_) => {
                     if let Err(e) = memory.take_written(&mut Vec::new()) {
                         eprintln!("xsemu-core: d3d12_xs: a new descriptor heap's written pages: {e}");
@@ -514,6 +573,9 @@ impl HeapMemory {
         match &self.backing {
             Backing::Title(block) => {
                 pages.extend(xsemu_memory::watch::take_written(block.base(), self.bytes as u64));
+                Owed::get().take(block.base(), self.bytes as u64, pages);
+                pages.sort_unstable();
+                pages.dedup();
                 Ok(())
             }
             Backing::Own(region) => region.take_written(pages),

@@ -550,7 +550,7 @@ enum Backing {
     Title { _chunk: Arc<Chunk>, _held: Option<Held> },
     /// An address range with nothing behind it, for a committed GPU-only resource.
     Address { _range: Region },
-    /// A block of the title's allocator, for a committed GPU-only resource: title memory the GPU
+    /// A block of the title's allocator, for a committed GPU-only texture: title memory the GPU
     /// never reads, so it stays uncommitted until the title touches it.
     Block { _block: title_alloc::Block },
     /// The title's range, under a placed GPU-only resource.
@@ -936,10 +936,12 @@ fn subresource_count(device: &ComPtr<Device>, host: &ID3D12Resource) -> u32 {
 }
 
 impl Resource {
-    /// `CreateCommittedResource(X)`. A GPU-only resource lives in VRAM, at an address the title's
-    /// allocator gives for its size and alignment in title memory (`in_title_memory`), as the
-    /// console's d3d12 takes its memory; an address range of the Core's own when the allocator
-    /// gives none.
+    /// `CreateCommittedResource(X)`. A GPU-only resource lives in VRAM. A texture's address is a block
+    /// the title's allocator gives for its size and alignment in title memory (`in_title_memory`),
+    /// as the console's d3d12 takes its memory. A buffer's, and a texture's when the allocator
+    /// gives none, is an address range of the Core's own: a buffer's address is its entry in the
+    /// GPU address directory, which title memory opened for the GPU as one allocation maps whole,
+    /// so a buffer inside one would lose its entry.
     pub fn committed(
         device: ComPtr<Device>,
         heap: D3D12_HEAP_PROPERTIES,
@@ -996,17 +998,22 @@ impl Resource {
         let host = r.ok_or_else(|| invalid("no resource"))?;
         // SAFETY: a valid device and description.
         let size = unsafe { gpu.GetResourceAllocationInfo(0, &[host_desc]) }.SizeInBytes;
-        let (title_size, alignment) = in_title_memory();
-        let title_size = round64k(title_size.max(1));
-        let attributes = title_alloc::attributes(
-            0,
-            Pages::for_graphics(title_size),
-            ALLOCATOR_D3D,
-            alignment.max(PAGE64K).trailing_zeros() as u8,
-            MemoryType::GraphicsWriteCombine,
-            false,
-        );
-        let (address, backing) = match title_alloc::alloc(title_size as usize, attributes) {
+        let block = (!is_buffer(&desc))
+            .then(|| {
+                let (title_size, alignment) = in_title_memory();
+                let title_size = round64k(title_size.max(1));
+                let attributes = title_alloc::attributes(
+                    0,
+                    Pages::for_graphics(title_size),
+                    ALLOCATOR_D3D,
+                    alignment.max(PAGE64K).trailing_zeros() as u8,
+                    MemoryType::GraphicsWriteCombine,
+                    false,
+                );
+                title_alloc::alloc(title_size as usize, attributes)
+            })
+            .flatten();
+        let (address, backing) = match block {
             Some(block) => (block.base(), Backing::Block { _block: block }),
             None => {
                 let range =
@@ -1301,7 +1308,7 @@ pub fn register(r: &ComPtr<Resource>) -> bool {
     let host_flags = unsafe { res.host.GetDesc() }.Flags;
     let writable = match res.backing {
         Backing::Mapped { .. } if res.heap.Type == D3D12_HEAP_TYPE_UPLOAD => false,
-        Backing::Address { .. } | Backing::Block { .. } => host_flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+        Backing::Address { .. } => host_flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
         _ => return true,
     };
     if !Bindless::reachable(res.address, res.desc.Width) {

@@ -171,6 +171,7 @@ impl Fills {
         // Every page written under any watched texture, taken once for all of them: textures can
         // share pages. A fresh texture's fill reads every page, so writes until now are in it.
         let pages: BTreeSet<u64> = xsemu_memory::watch::take_all_written().into_iter().collect();
+        super::descriptors::owed(&pages);
         let under = |p: &Pending| pages.range(p.address.saturating_sub(PAGE - 1)..p.address + p.bytes);
         let mut due: Vec<(ComPtr<Resource>, Option<Vec<u64>>)> =
             fresh.iter().filter_map(|p| Resource::live(p.raw, p.serial)).map(|r| (r, None)).collect();
