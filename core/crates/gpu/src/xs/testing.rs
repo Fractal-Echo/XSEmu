@@ -2386,6 +2386,134 @@ mod resources {
         assert_eq!(unsafe { wait(d.as_raw(), 2, 0, std::ptr::null(), 0, &mut none) }, S_OK, "the flip event fired");
     }
 
+    /// The composite reads each plane from its colour space into the target's sRGB and BT.709, in
+    /// the plain form of its format: an HDR10 plane's 100 nits come out as sRGB's 0.5 linear, an
+    /// sRGB-format plane's bytes come out as they are, not linearized, and a translucent scRGB
+    /// plane is converted from its straight colour and premultiplied again.
+    #[test]
+    fn a_plane_is_drawn_from_its_colour_space_into_the_targets() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        };
+        let Some(d) = title_device() else { return };
+        let device = crate::xs::entry::device().unwrap().inner.gpu.device.clone();
+        let pq_100_nits = 0.5081;
+        for (format, clear, alpha, color_space, expected) in [
+            (DXGI_FORMAT_R10G10B10A2_UNORM, pq_100_nits, 1.0, 12, [188u8, 255]),
+            (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0.5, 1.0, 0, [188, 255]),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, 0.25, 0.5, 1, [94, 128]),
+        ] {
+            let rt = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &D3D12_RESOURCE_DESC { Format: format, ..target(16) }, 0x4);
+            let (_heap, rtv) = rtv_heap(&d);
+            let view: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) = call(d.as_raw(), "CreateRenderTargetView");
+            // SAFETY: CreateRenderTargetView's shape.
+            unsafe { view(d.as_raw(), rt.as_raw(), std::ptr::null(), rtv) };
+            let (q, a, f) = (queue(&d, DIRECT), allocator(&d, DIRECT), fence(&d));
+            let l = list(&d, DIRECT, &a);
+            let clear_view: unsafe extern "system" fn(*mut c_void, u64, *const [f32; 4], u32, *const c_void) =
+                call(l.as_raw(), "ClearRenderTargetView");
+            // SAFETY: ClearRenderTargetView's shape.
+            unsafe { clear_view(l.as_raw(), rtv, &[clear, clear, clear, alpha], 0, std::ptr::null()) };
+            transition(&l, &rt, 0x4, STATE_PRESENT);
+            assert_eq!(close(&l), S_OK);
+            execute(&q, &[&l]);
+            signal(&q, &f, 1);
+            wait_cpu(&f, 1);
+            let resources = [rt.as_raw()];
+            let plane = PlaneParams {
+                token: 1,
+                count: 1,
+                resources: resources.as_ptr(),
+                source: std::ptr::null(),
+                dest: std::ptr::null(),
+                color_space,
+                filter: 0,
+                extended_count: 0,
+                extended: std::ptr::null(),
+                flags: 0,
+            };
+            // SAFETY: one plane parameter block in the console's layout.
+            let (_, planes) = unsafe { crate::xs::frame::planes(1, (&raw const plane).cast()) }.unwrap();
+            // SAFETY: a fence already at the frame's value.
+            let fence: ID3D12Fence = unsafe { device.CreateFence(1, D3D12_FENCE_FLAG_NONE) }.unwrap();
+            let frame = crate::xs::ScreenFrame { token: 1, planes, fence, value: 1 };
+            let pixels = composite(&device, &frame, 8, 8);
+            let px = &pixels[4 * 256 + 4 * 4..][..4];
+            assert!(
+                px[..3].iter().all(|&c| c.abs_diff(expected[0]) <= 2) && px[3].abs_diff(expected[1]) <= 1,
+                "format {format:?}, colour space {color_space}: {px:?}"
+            );
+        }
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
+    /// `frame` drawn by the composite into a `w` x `h` target, read back with rows 256 bytes apart.
+    fn composite(device: &ID3D12Device, frame: &crate::xs::ScreenFrame, w: u32, h: u32) -> Vec<u8> {
+        let (out, rtvs) = host_target(device, w, h);
+        let mut back: Option<ID3D12Resource> = None;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256 * u64::from(h),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        // SAFETY: our own queue, list, buffer and fence, used on this thread only, the buffer read once the GPU is done.
+        unsafe {
+            device
+                .CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
+                .unwrap();
+            let back = back.unwrap();
+            let present_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let host_list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            let mut blit = crate::blit::Blit::new(device, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
+            blit.record(&host_list, frame, rtvs.GetCPUDescriptorHandleForHeapStart(), w, h);
+            host_list.ResourceBarrier(&[crate::d3d::transition(
+                &out,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&out),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&back),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: w,
+                            Height: h,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            host_list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            host_list.Close().unwrap();
+            frame.wait_on(&present_queue).unwrap();
+            present_queue.ExecuteCommandLists(&[Some(host_list.cast().unwrap())]);
+            let done: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            present_queue.Signal(&done, 1).unwrap();
+            done.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+            let mut at = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut at)).unwrap();
+            let pixels = std::slice::from_raw_parts(at.cast::<u8>(), 256 * h as usize).to_vec();
+            back.Unmap(0, None);
+            pixels
+        }
+    }
+
     /// Each queue's GPU time reaches the telemetry books, without the queue waiting for it.
     #[test]
     fn queue_time_reaches_telemetry() {

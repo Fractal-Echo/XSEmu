@@ -12,7 +12,7 @@ const LIST: usize = 12;
 pub fn sections() -> Vec<Section> {
     let _scope = xsemu_telemetry::alloc::owner_scope(xsemu_telemetry::Owner::Overlay);
     let mut all: Vec<Section> = xsemu_input::script::status().map(|s| scripted_input(&s)).into_iter().collect();
-    all.extend([traps(), gpu_failures(), pipelines(), storage(), audio(), write_tracking(), page_remaps(), sources()]);
+    all.extend([traps(), gpu_failures(), screen_planes(), pipelines(), storage(), audio(), write_tracking(), page_remaps(), sources()]);
     all
 }
 
@@ -351,6 +351,43 @@ fn page_remaps() -> Section {
     section("Page remaps", format!("{summary}, {failed} failed"), rows)
 }
 
+/// The planes of the newest frame the title presented, back to front.
+fn screen_planes() -> Section {
+    let (presents, planes) = xsemu_gpu::xs::planes::newest();
+    planes_section(presents, &planes)
+}
+
+fn planes_section(presents: u64, planes: &[xsemu_gpu::xs::planes::Shown]) -> Section {
+    use xsemu_gpu::xs::planes::{color_space_name, encoding};
+    let rows = planes
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let source = match p.source {
+                Some([l, t, r, b]) => format!("{l},{t} to {r},{b}"),
+                None => "all of it".to_owned(),
+            };
+            let [l, t, r, b] = p.dest;
+            let value = format!(
+                "{}x{} · format {} · {} · flags {:#x} · filter {} · {source} at {l},{t} to {r},{b}",
+                p.width,
+                p.height,
+                p.format,
+                color_space_name(p.color_space),
+                p.flags,
+                p.scale_filter
+            );
+            flagged(&format!("plane {i}"), value, encoding(p.color_space).is_none())
+        })
+        .collect();
+    let summary = if presents == 0 {
+        "nothing presented yet".to_owned()
+    } else {
+        format!("{} · {} seen", count(planes.len() as u64, "plane"), count(presents, "present"))
+    };
+    section("Screen planes", summary, rows)
+}
+
 fn sources() -> Section {
     use xsemu_kernel::GameRuntime;
     let input = xsemu_input::status().trim_start_matches("GameInput: ");
@@ -407,7 +444,10 @@ mod tests {
         xsemu_gpu::xs::failures::failed(-5, "panel::Site", String::new);
         let all = sections();
         let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["Traps", "GPU failures", "Pipelines", "DirectStorage", "Audio", "Write tracking", "Page remaps", "Sources"]);
+        assert_eq!(
+            names,
+            ["Traps", "GPU failures", "Screen planes", "Pipelines", "DirectStorage", "Audio", "Write tracking", "Page remaps", "Sources"]
+        );
         assert_eq!(find(&all, "Pipelines").summary, "0 made, 0 refused, 0.0 ms in creation calls");
         let traps = find(&all, "Traps");
         assert!(traps.rows.iter().any(|r| r.label == "panel-test.dll!Missing" && r.value == "x1" && r.alert), "{traps:?}");
@@ -416,6 +456,26 @@ mod tests {
         assert_eq!(find(&all, "DirectStorage").summary, "not asked for yet");
         assert!(find(&all, "Audio").rows.iter().any(|r| r.label == "output"));
         assert!(find(&all, "Sources").rows.iter().any(|r| r.label == "GameInput" && r.value == "not asked for yet"));
+    }
+
+    #[test]
+    fn each_presented_plane_has_its_row() {
+        use xsemu_gpu::xs::planes::Shown;
+        let plane = |width, color_space| Shown {
+            width,
+            height: 2160,
+            format: 28,
+            color_space,
+            flags: 0,
+            scale_filter: 0,
+            source: None,
+            dest: [0.0, 0.0, 1.0, 1.0],
+        };
+        let s = planes_section(7, &[plane(3840, 0), plane(1920, 9)]);
+        assert_eq!(s.summary, "2 planes · 7 presents seen");
+        assert_eq!(s.rows[0].value, "3840x2160 · format 28 · full G2.2 BT.709 · flags 0x0 · filter 0 · all of it at 0,0 to 1,1");
+        assert!(!s.rows[0].alert && s.rows[1].alert, "a colour space drawn as it is needs looking at");
+        assert_eq!(planes_section(0, &[]).summary, "nothing presented yet");
     }
 
     #[test]
