@@ -79,6 +79,8 @@ pub fn exports() -> Vec<Export> {
         all.push(Export { family, name: "VirtualAlloc", address: title_virtual_alloc as *const () as u64 });
         all.push(Export { family, name: "VirtualFree", address: virtual_free as *const () as u64 });
         all.push(Export { family, name: "VirtualProtect", address: virtual_protect as *const () as u64 });
+        all.push(Export { family, name: "VirtualQuery", address: virtual_query as *const () as u64 });
+        all.push(Export { family, name: "VirtualQueryEx", address: virtual_query_ex as *const () as u64 });
     }
     all
 }
@@ -463,6 +465,41 @@ extern "system" fn virtual_free(address: *mut c_void, size: usize, free_type: u3
         recount(base);
     }
     i32::from(freed)
+}
+
+/// `VirtualQuery`: [`virtual_query_ex`] of this process.
+extern "system" fn virtual_query(address: *const c_void, out: *mut MEMORY_BASIC_INFORMATION, len: usize) -> usize {
+    // SAFETY: the current-process pseudo handle is always valid.
+    virtual_query_ex(unsafe { GetCurrentProcess() }.0 as isize, address, out, len)
+}
+
+/// `VirtualQueryEx`: the host's, as the title would see its own memory: a physical page mapped there
+/// and committed on use is committed before its first use too, with its view's protection, and a
+/// page armed for write tracking has the protection the title gave it.
+extern "system" fn virtual_query_ex(process: isize, address: *const c_void, out: *mut MEMORY_BASIC_INFORMATION, len: usize) -> usize {
+    let process = HANDLE(process as *mut c_void);
+    // SAFETY: the host's query with the title's own arguments.
+    let n = unsafe { VirtualQueryEx(process, Some(address), out, len) };
+    // SAFETY: compares process ids; the current-process pseudo handle is always valid.
+    let ours = unsafe { GetProcessId(process) == GetProcessId(GetCurrentProcess()) };
+    if n == 0 || !ours {
+        return n;
+    }
+    // SAFETY: the host filled the title's buffer, which holds at least one MEMORY_BASIC_INFORMATION.
+    let m = unsafe { &mut *out };
+    let base = m.BaseAddress as u64;
+    if m.State == MEM_RESERVE
+        && let Some((end, protect)) = physical::view_at(base)
+    {
+        m.State = MEM_COMMIT;
+        m.Protect = PAGE_PROTECTION_FLAGS(protect);
+        m.RegionSize = m.RegionSize.min((end - base) as usize);
+    } else if m.State == MEM_COMMIT {
+        let (seen, run) = watch::title_view(base, m.RegionSize as u64, m.Protect.0);
+        m.Protect = PAGE_PROTECTION_FLAGS(seen);
+        m.RegionSize = run as usize;
+    }
+    n
 }
 
 /// `XMEM_BASIC_INFORMATION`.
@@ -1646,6 +1683,40 @@ mod tests {
         assert_eq!(virtual_free(dest as *mut c_void, 0, MEM_RELEASE.0), 1);
         assert_eq!(virtual_free(pool as *mut c_void, 0, MEM_RELEASE.0), 1);
         assert_eq!(xmem_free_physical_pages(2, two.as_ptr()), 1);
+    }
+
+    /// The title's own VirtualQuery sees a mapped physical page as committed before its first use,
+    /// as on the console, where the host still has it reserved; and a page armed for write
+    /// tracking with the protection the title gave it.
+    #[test]
+    fn the_titles_virtual_query_sees_mapped_pages_committed() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut count = 1usize;
+        let mut page = [0u64; 1];
+        assert_eq!(xmem_allocate_physical_pages(0, &mut count, page.as_mut_ptr()), 1);
+        let pool = mappable(0x1_0000, MEM_64K_PAGES, RW | GPU_RW);
+        assert_eq!(xmem_map_physical_pages(pool as *mut c_void, 1, page.as_ptr()) as u64, pool);
+        let ask = |at: u64| {
+            let mut m = MEMORY_BASIC_INFORMATION::default();
+            assert_ne!(virtual_query(at as *const c_void, &mut m, size_of::<MEMORY_BASIC_INFORMATION>()), 0);
+            m
+        };
+        let mut host = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: queries this process's own address space into `host`.
+        unsafe { VirtualQuery(Some((pool + 0x2000) as *const c_void), &mut host, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        let m = ask(pool + 0x2000);
+        assert_eq!((m.State, m.Protect.0 & 0xff), (MEM_COMMIT, RW), "committed, read-write, before any use");
+        assert!(m.BaseAddress as u64 + m.RegionSize as u64 <= pool + 0x1_0000, "within its view");
+        if host.State == MEM_RESERVE {
+            // SAFETY: the page is mapped read-write; reading it commits it.
+            assert_eq!(unsafe { ((pool + 0x2000) as *const u64).read_volatile() }, 0);
+        }
+        xsemu_memory::watch::arm(pool, 0x1_0000);
+        let m = ask(pool + 0x3000);
+        assert_eq!((m.State, m.Protect.0 & 0xff), (MEM_COMMIT, RW), "armed, but read-write as the title gave it");
+        xsemu_memory::watch::disarm(pool, 0x1_0000);
+        assert_eq!(virtual_free(pool as *mut c_void, 0, MEM_RELEASE.0), 1);
+        assert_eq!(xmem_free_physical_pages(1, page.as_ptr()), 1);
     }
 
     /// As a title sets up its descriptor memory: a placeholder of its own below 4 GiB, split, one
