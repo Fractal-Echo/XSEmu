@@ -38,6 +38,9 @@ fn cost(device: &Device, file: &[u8], compile: bool) -> Result<Cost, String> {
         Pipeline::Compute { registers, metadata, code } => {
             let native = serialized::compute(registers, metadata, code)?;
             let StageIo::Cs(_) = &native.io else { return Err("no dispatch settings".into()) };
+            if std::env::var_os("XSEMU_EXP_PRIMITIVE").is_some() {
+                return Err("not the experiment's primitive".into());
+            }
             let named = "the serialized compute program".to_string();
             let s = StageRecipe { native: Arc::new(native), params: None, attributes: Vec::new(), named };
             let program = translated(device, &s).map_err(|(_, why)| why)?;
@@ -161,6 +164,59 @@ fn cache_experiment(
         }
     }
     let stream: Vec<u8> = subs.iter().flat_map(|(_, b)| b.clone()).collect();
+    let blob_of = |stream: &[u8]| -> Option<Vec<u8>> {
+        let p = make(stream).ok()?;
+        // SAFETY: a plain query, and the blob's bytes read while it is held.
+        let b = unsafe { p.GetCachedBlob() }.ok()?;
+        Some(unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()) }.to_vec())
+    };
+    if let (Some(a), Some(b)) = (blob_of(&stream), blob_of(&stream)) {
+        let diff: Vec<usize> = a.iter().zip(&b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, _)| i).collect();
+        println!(
+            "EXP two blobs: {} and {} bytes, {} bytes differ, first at {:?}, last at {:?}",
+            a.len(),
+            b.len(),
+            diff.len(),
+            diff.first(),
+            diff.last()
+        );
+        if let Some(&f) = diff.first() {
+            let lo = f.saturating_sub(16);
+            println!("EXP around {f}: {:02x?} vs {:02x?}", &a[lo..(f + 32).min(a.len())], &b[lo..(f + 32).min(b.len())]);
+        }
+    }
+    let sub = |kind: u32, payload: &[u8], align: usize| -> Vec<u8> {
+        let mut v = kind.to_le_bytes().to_vec();
+        v.resize(4usize.next_multiple_of(align), 0);
+        v.extend_from_slice(payload);
+        v.resize(v.len().next_multiple_of(8), 0);
+        v
+    };
+    let extras: Vec<(&str, Vec<u8>)> = vec![
+        ("flags", sub(20, &0u32.to_le_bytes(), 4)),
+        ("node mask", sub(18, &0u32.to_le_bytes(), 4)),
+        ("view instancing", sub(22, &[0u8; 24], 8)),
+        ("strip cut", sub(13, &0u32.to_le_bytes(), 4)),
+        ("topology", sub(14, &3u32.to_le_bytes(), 4)),
+        ("input layout", sub(12, &[0u8; 16], 8)),
+        ("stream output", sub(7, &[0u8; 40], 8)),
+    ];
+    let mut all = stream.clone();
+    for (name, extra) in
+        extras.iter().map(|(n, e)| (*n, e.clone())).chain([("all", extras.iter().flat_map(|(_, e)| e.clone()).collect::<Vec<u8>>())])
+    {
+        let s = [stream.clone(), extra.clone()].concat();
+        let (a, b) = (blob_of(&s), blob_of(&s));
+        let Some(a) = a else {
+            println!("EXP with {name}: not made");
+            continue;
+        };
+        if name != "all" {
+            all.extend_from_slice(&extra);
+        }
+        let taken = make(&[s.clone(), cached(&a)].concat()).map(|_| ()).map_err(|e| format!("{:#x}", e.code().0));
+        println!("EXP with {name}: same blob {:?}, taken {taken:?}", b.map(|b| b == a));
+    }
     let library = || -> Result<String, String> {
         let e = |what: &'static str| move |e: windows::core::Error| format!("{what} {:#x}", e.code().0);
         let d1: ID3D12Device1 = host.cast().map_err(e("ID3D12Device1"))?;
