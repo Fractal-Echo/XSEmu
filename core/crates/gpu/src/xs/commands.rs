@@ -123,20 +123,146 @@ fn host_states(r: Option<&Resource>) -> fn(u32) -> u32 {
     }
 }
 
-pub(super) fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_BARRIER> {
+/// The host's side of the title's barriers, in the title's order: runs of barriers, and between them the copies
+/// between depth targets and their shadows that transitions into and out of unordered access take
+/// ([`shadow_transition`]).
+#[derive(Default)]
+pub(super) struct HostBarriers {
+    steps: Vec<Step>,
+}
+
+enum Step {
+    Barriers(Vec<D3D12_RESOURCE_BARRIER>),
+    Copy(ShadowCopy),
+}
+
+/// A copy between a depth target and its shadow: one subresource, or all of them.
+struct ShadowCopy {
+    to: ID3D12Resource,
+    from: ID3D12Resource,
+    subresource: Option<u32>,
+}
+
+impl HostBarriers {
+    pub(super) fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+
+    /// Adds a barrier after everything so far.
+    fn push(&mut self, b: D3D12_RESOURCE_BARRIER) {
+        match self.steps.last_mut() {
+            Some(Step::Barriers(run)) => run.push(b),
+            _ => self.steps.push(Step::Barriers(vec![b])),
+        }
+    }
+
+    /// The barriers before any copy.
+    #[cfg(test)]
+    pub(super) fn first(&self) -> &[D3D12_RESOURCE_BARRIER] {
+        match self.steps.first() {
+            Some(Step::Barriers(run)) => run,
+            _ => &[],
+        }
+    }
+
+    /// [`for_queue`] on each run of barriers.
+    pub(super) fn for_queue(&mut self, kind: Kind) {
+        for step in &mut self.steps {
+            if let Step::Barriers(run) = step {
+                for_queue(kind, run);
+            }
+        }
+    }
+
+    /// Records them on `l`, in order.
+    pub(super) fn record(&self, l: &ID3D12GraphicsCommandList) {
+        for step in &self.steps {
+            match step {
+                Step::Barriers(run) if run.is_empty() => {}
+                // SAFETY: barriers on live host resources.
+                Step::Barriers(run) => unsafe { l.ResourceBarrier(run) },
+                Step::Copy(c) => match c.subresource {
+                    // SAFETY: a whole-resource copy between a depth target and its shadow, of one format and size.
+                    None => unsafe { l.CopyResource(&c.to, &c.from) },
+                    Some(sub) => {
+                        let at = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: borrow(r),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+                        };
+                        // SAFETY: one whole subresource between a depth target and its shadow, of one format and size.
+                        unsafe { l.CopyTextureRegion(&at(&c.to), 0, 0, 0, &at(&c.from), None) };
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// A transition of `subresource` of `r` from `before` to `after`, none when they are the same.
+fn transition(r: &ID3D12Resource, subresource: u32, before: u32, after: u32) -> Option<D3D12_RESOURCE_BARRIER> {
+    (before != after).then(|| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: borrow(r),
+                Subresource: subresource,
+                StateBefore: D3D12_RESOURCE_STATES(before as i32),
+                StateAfter: D3D12_RESOURCE_STATES(after as i32),
+            }),
+        },
+    })
+}
+
+/// A depth target shaders also write ([`Resource::depth_shadowed`]) moving into or out of unordered access, where its
+/// shadow holds what shaders write: into it, the depth is copied to the shadow; out of it, the shadow back to the
+/// depth, which waits in a copy state meanwhile. False, for the plain transition, when it has no shadow to leave or
+/// the host refused the one it would enter.
+fn shadow_transition(r: &Resource, b: &Barrier, out: &mut HostBarriers) -> bool {
+    const UAV: u32 = D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32;
+    const SOURCE: u32 = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+    const DEST: u32 = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
+    let entering = b.after() & UAV != 0;
+    let shadow = if entering { r.make_shadow() } else { r.shadow() };
+    let Some(shadow) = shadow.cloned() else { return false };
+    let (before, after) = (states::host_state_without_uav(b.before()), states::host_state_without_uav(b.after()));
+    let sub = b.subresource();
+    let (depth_copy, shadow_copy) = if entering { (SOURCE, DEST) } else { (DEST, SOURCE) };
+    let all = sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    let (to, from) = if entering { (shadow.clone(), r.host.clone()) } else { (r.host.clone(), shadow.clone()) };
+    transition(&r.host, sub, before, depth_copy).into_iter().chain(transition(&shadow, sub, UAV, shadow_copy)).for_each(|b| out.push(b));
+    out.steps.push(Step::Copy(ShadowCopy { to, from, subresource: (!all).then_some(sub) }));
+    transition(&shadow, sub, shadow_copy, UAV).into_iter().chain(transition(&r.host, sub, depth_copy, after)).for_each(|b| out.push(b));
+    let layers = if all { u64::from(r.desc.DepthOrArraySize) } else { 1 };
+    super::activity::add(super::activity::Count::ShadowCopies, 1);
+    super::activity::add(super::activity::Count::ShadowBytes, r.desc.Width * u64::from(r.desc.Height) * layers * r.host_format_bytes());
+    true
+}
+
+pub(super) fn barriers(count: u32, list: *const Barrier) -> HostBarriers {
     let _scope = owner_scope(Owner::GpuObjects);
+    let mut out = HostBarriers::default();
     if list.is_null() {
-        return Vec::new();
+        return out;
     }
     // SAFETY: the title's array of `count` barriers.
     let list = unsafe { std::slice::from_raw_parts(list, count as usize) };
-    let mut out = Vec::with_capacity(list.len());
     for b in list {
         let flags = D3D12_RESOURCE_BARRIER_FLAGS(states::host_barrier_flags(b.flags) as i32);
         let anon = match D3D12_RESOURCE_BARRIER_TYPE(b.kind as i32) {
             D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
                 if let Some(r) = resource(b.a) {
                     r.states.set(b.subresource(), b.after());
+                }
+                const UAV: u32 = D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32;
+                if let Some(r) = resource(b.a).filter(|r| r.depth_shadowed())
+                    && (b.before() & UAV != 0) != (b.after() & UAV != 0)
+                {
+                    // A split transition's copies go at its end, as one whole transition.
+                    if flags.contains(D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) || shadow_transition(r, b, &mut out) {
+                        continue;
+                    }
                 }
                 let r = resource(b.a);
                 let writable = r.is_some_and(Resource::shader_writable);
@@ -186,7 +312,11 @@ pub(super) fn barriers(count: u32, list: *const Barrier) -> Vec<D3D12_RESOURCE_B
                 }),
             },
             // A resource the host made without unordered access has no unordered accesses to order.
-            D3D12_RESOURCE_BARRIER_TYPE_UAV if resource(b.a).is_some_and(|r| !r.takes_uav()) => continue,
+            // A resource the host made without unordered access has no unordered accesses to order, but its shadow's.
+            D3D12_RESOURCE_BARRIER_TYPE_UAV if resource(b.a).is_some_and(|r| !r.takes_uav()) => {
+                let Some(shadow) = resource(b.a).and_then(Resource::shadow) else { continue };
+                D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrow(shadow) }) }
+            }
             D3D12_RESOURCE_BARRIER_TYPE_UAV if resource(b.a).is_some_and(|r| !r.whole()) => {
                 for r in hosts(b.a) {
                     let anon = D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrow(&r) }) };
@@ -286,10 +416,9 @@ pub(super) fn buffer_states(kind: Kind, count: u32, list: *const Barrier) -> Vec
 unsafe extern "system" fn resource_barrier<T: List>(p: *mut Com<T>, count: u32, list: *const Barrier) -> u64 {
     let _scope = owner_scope(Owner::GpuObjects);
     let mut b = barriers(count, list);
-    for_queue(rec(p).kind, &mut b);
+    b.for_queue(rec(p).kind);
     if !b.is_empty() {
-        // SAFETY: barriers on live host resources.
-        rec(p).record(|l| unsafe { l.ResourceBarrier(&b) });
+        rec(p).record(|l| b.record(l));
         rec(p).transitions(filled_transitions(count, list));
         rec(p).note_buffer_states(buffer_states(rec(p).kind, count, list));
     }

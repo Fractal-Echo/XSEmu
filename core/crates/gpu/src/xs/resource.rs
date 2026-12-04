@@ -811,8 +811,19 @@ pub struct Resource {
     /// The console state each subresource's last recorded transition left it in, or the one it was
     /// made in: what a barrier from `UNDEFINED` or no access transitions it from.
     pub states: States,
+    /// For a depth target shaders also write ([`Resource::depth_shadowed`]), the texture its writes go to, made the
+    /// first time the title moves it into unordered access.
+    shadow: OnceLock<Option<Shadow>>,
     _charge: Option<Charge>,
     pub device: ComPtr<Device>,
+}
+
+/// A depth target's shadow: a texture of its typeless format and size that takes unordered access, which a depth
+/// target can't on the host. Shaders write it while the title holds the target in unordered access, and the
+/// transitions into and out of that state copy the depth there and back.
+struct Shadow {
+    host: ID3D12Resource,
+    _charge: Charge,
 }
 
 // SAFETY: D3D12 resources are free-threaded; the rest is plain data and mutex-guarded state.
@@ -842,15 +853,22 @@ pub fn host_desc(console: &D3D12_RESOURCE_DESC, gpu_only: bool, typed_uav: impl 
 }
 
 /// Logs a depth target the title also asked to write through UAVs, which the host makes without unordered access
-/// ([`states::host_resource_flags`]): its UAV views are null, so shaders' reads and writes through them are lost.
-fn depth_without_writes(console: &D3D12_RESOURCE_DESC) {
-    if states::depth_written_by_shaders(console.Flags.0 as u32) {
+/// ([`states::host_resource_flags`]), in a format no shadow can take the writes of ([`Resource::depth_shadowed`]): its
+/// UAV views are null, so shaders' reads and writes through them are lost.
+fn depth_without_writes(console: &D3D12_RESOURCE_DESC, host: &D3D12_RESOURCE_DESC) {
+    if states::depth_written_by_shaders(console.Flags.0 as u32) && !shadowable(host) {
         super::failures::failed(
             super::com::E_NOTIMPL,
             "ID3D12Device::CreateCommittedResource/CreatePlacedResource (a depth target shaders also write: made without its UAV, whose reads and writes are lost)",
             || format!("{console:?}"),
         );
     }
+}
+
+/// Whether a depth target's writes can go to a shadow: the host keeps its depth in a single-plane typeless format.
+fn shadowable(host: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R32_TYPELESS};
+    host.Format == DXGI_FORMAT_R16_TYPELESS || host.Format == DXGI_FORMAT_R32_TYPELESS
 }
 
 /// The host format a texture is stored in when the title renders to or writes it (a render target or UAV) in a
@@ -1022,7 +1040,7 @@ impl Resource {
         in_title_memory: impl FnOnce() -> (u64, u64),
     ) -> windows::core::Result<Resource> {
         let host_desc = host_desc(&desc, !cpu_visible(&heap), |f| device.inner.bindless.typed_uav(f));
-        depth_without_writes(&desc);
+        depth_without_writes(&desc, &host_desc);
         let host_state = D3D12_RESOURCE_STATES(states::initial_state(state, is_buffer(&desc), &host_desc) as i32);
         let gpu = &device.inner.gpu.device;
         if cpu_visible(&heap) {
@@ -1105,7 +1123,7 @@ impl Resource {
         clear: Option<&D3D12_CLEAR_VALUE>,
     ) -> windows::core::Result<Resource> {
         let host_desc = host_desc(&desc, true, |f| device.inner.bindless.typed_uav(f));
-        depth_without_writes(&desc);
+        depth_without_writes(&desc, &host_desc);
         let host_state = D3D12_RESOURCE_STATES(states::initial_state(state, is_buffer(&desc), &host_desc) as i32);
         let gpu = &device.inner.gpu.device;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -1216,6 +1234,7 @@ impl Resource {
             followed: OnceLock::new(),
             fill: None,
             states,
+            shadow: OnceLock::new(),
             _charge: charge,
             device,
         }
@@ -1271,6 +1290,63 @@ impl Resource {
             None => unsafe { self.host.GetDesc() }.Flags,
         };
         flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    }
+
+    /// Whether this is a depth target shaders also write that a shadow can take the writes of: one whose depth the
+    /// host keeps in a single-plane typeless format (`R16_TYPELESS`, `R32_TYPELESS`), which a colour texture can take
+    /// unordered access in.
+    pub fn depth_shadowed(&self) -> bool {
+        // SAFETY: a plain query on a live resource.
+        states::depth_written_by_shaders(self.desc.Flags.0 as u32) && shadowable(&unsafe { self.host.GetDesc() })
+    }
+
+    /// Bytes per texel of the host's format: 2 for `R16_TYPELESS`, else 4 (a shadowed depth target's two formats).
+    pub fn host_format_bytes(&self) -> u64 {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_TYPELESS;
+        // SAFETY: a plain query on a live resource.
+        if unsafe { self.host.GetDesc() }.Format == DXGI_FORMAT_R16_TYPELESS { 2 } else { 4 }
+    }
+
+    /// The shadow taking this depth target's writes, if made.
+    pub fn shadow(&self) -> Option<&ID3D12Resource> {
+        self.shadow.get().and_then(|s| s.as_ref()).map(|s| &s.host)
+    }
+
+    /// The shadow taking this depth target's writes, made in `UNORDERED_ACCESS` the first time it is asked for: by the
+    /// first view made over the target ([`target_at`]) or its first move into unordered access, whichever comes first,
+    /// so no write view is ever made without it. `None` for a resource that isn't [`Resource::depth_shadowed`] or one
+    /// the host refused it for (named once).
+    pub fn make_shadow(&self) -> Option<&ID3D12Resource> {
+        if !self.depth_shadowed() {
+            return None;
+        }
+        let made = self.shadow.get_or_init(|| {
+            let _scope = owner_scope(Owner::GpuObjects);
+            // SAFETY: a plain query on a live resource.
+            let host = unsafe { self.host.GetDesc() };
+            let desc = D3D12_RESOURCE_DESC {
+                Flags: (host.Flags & !D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..host
+            };
+            let gpu = &self.device.inner.gpu.device;
+            // SAFETY: a plain query.
+            let bytes = unsafe { gpu.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: a valid description and heap.
+            let made = unsafe {
+                gpu.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut r)
+            };
+            match (made, r) {
+                (Ok(()), Some(host)) => Some(Shadow { host, _charge: charge(Owner::GpuTargets, Domain::Vram, bytes) }),
+                (made, _) => {
+                    let hr = made.err().map_or(super::com::E_OUTOFMEMORY, |e| e.code().0);
+                    super::failures::failed(hr, "a depth target's shadow for the writes shaders make to it", || format!("{host:?}"));
+                    None
+                }
+            }
+        });
+        made.as_ref().map(|s| &s.host)
     }
 
     /// The host state a buffer's run made now starts in: its console state now, as barriers map it.
@@ -1408,8 +1484,8 @@ pub fn texture_at(address: u64) -> Option<ComPtr<Resource>> {
 
 /// The live buffer holding title GPU address `address`, or with `buffer` false the texture
 /// starting there, with what the descriptor mirror needs of it: the translation's view of it, its
-/// host resource, and whether the host lets shaders write it.
-pub fn target_at(address: u64, buffer: bool) -> Option<(Target, ID3D12Resource, bool)> {
+/// host resource, and the host resource shaders write it through, if any: the same one, or a depth target's shadow.
+pub fn target_at(address: u64, buffer: bool) -> Option<(Target, ID3D12Resource, Option<ID3D12Resource>)> {
     let (serial, raw) = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.find(address, buffer)?;
     let r = Resource::live(raw as u64, serial)?;
     let res = &r.inner;
@@ -1419,7 +1495,8 @@ pub fn target_at(address: u64, buffer: bool) -> Option<(Target, ID3D12Resource, 
         let h = unsafe { host.GetDesc() };
         let desc = D3D12_RESOURCE_DESC { Width: res.desc.Width - at, ..res.desc };
         let target = Target { viewed: viewed_at(&desc, res.address + at), offset, host_format: h.Format.0 as u32 };
-        return Some((target, host, h.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)));
+        let write = h.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).then(|| host.clone());
+        return Some((target, host, write));
     }
     if let Some(run) = res.runs.iter().find(|run| (res.address + run.at..res.address + run.at + run.len).contains(&address)) {
         // SAFETY: a valid resource.
@@ -1428,12 +1505,15 @@ pub fn target_at(address: u64, buffer: bool) -> Option<(Target, ID3D12Resource, 
         // size and the mirror refuses it rather than cutting it short.
         let desc = D3D12_RESOURCE_DESC { Width: res.desc.Width - run.at, ..res.desc };
         let target = Target { viewed: viewed_at(&desc, res.address + run.at), offset: run.offset, host_format: host.Format.0 as u32 };
-        return Some((target, run.host.clone(), host.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)));
+        let write = host.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).then(|| run.host.clone());
+        return Some((target, run.host.clone(), write));
     }
     // SAFETY: a valid resource.
     let host = unsafe { res.host.GetDesc() };
     let target = Target { viewed: res.viewed(), offset: res.offset, host_format: host.Format.0 as u32 };
-    Some((target, res.host.clone(), host.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
+    let write =
+        if host.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) { Some(res.host.clone()) } else { res.make_shadow().cloned() };
+    Some((target, res.host.clone(), write))
 }
 
 /// Puts a new resource in the registry descriptors read, and a buffer with memory of its own in

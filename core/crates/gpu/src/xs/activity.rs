@@ -64,9 +64,13 @@ pub enum Count {
     Lookups,
     ViewNs,
     BindingWaitNs,
+    /// Copies between depth targets shaders also write and their shadows, and the texel bytes they copied (logged as
+    /// KiB).
+    ShadowCopies,
+    ShadowBytes,
 }
 
-const COUNTS: usize = Count::BindingWaitNs as usize + 1;
+const COUNTS: usize = Count::ShadowBytes as usize + 1;
 /// The counters kept in microseconds and logged in milliseconds.
 const MICROS: [Count; 4] = [Count::FillTakeUs, Count::FillUntileUs, Count::FillUs, Count::SyncUs];
 /// The counters kept in nanoseconds and logged in milliseconds.
@@ -103,6 +107,8 @@ const NAMES: [&str; COUNTS] = [
     "resource lookups",
     "ms making views",
     "ms waiting for the binding state",
+    "depth shadow copies",
+    "KiB copied for depth shadows",
 ];
 /// How often the counters are logged.
 pub const PERIOD: Duration = Duration::from_secs(10);
@@ -188,6 +194,8 @@ pub fn line(elapsed: Duration, before: &[u64; COUNTS], now: &[u64; COUNTS], load
                 1000
             } else if NANOS.iter().any(|&c| c as usize == k) {
                 1_000_000
+            } else if k == Count::ShadowBytes as usize {
+                1024
             } else {
                 1
             };
