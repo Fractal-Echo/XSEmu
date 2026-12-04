@@ -49,11 +49,18 @@ pub enum Count {
     FillUs,
     /// Presses and releases a `--input-script` gave the title.
     ScriptedInput,
+    /// The microseconds submits spent bringing the mirrors of shader-visible heaps up to date (logged as
+    /// milliseconds), and the slots they mirrored: again for a resource made or released where the slot points (or a
+    /// clear that wrote its twin), retried for the host pool once a pair was given back, and from bytes the title wrote.
+    SyncUs,
+    SlotsForResource,
+    SlotsRetried,
+    SlotsWritten,
 }
 
-const COUNTS: usize = Count::ScriptedInput as usize + 1;
+const COUNTS: usize = Count::SlotsWritten as usize + 1;
 /// The counters kept in microseconds and logged in milliseconds.
-const MICROS: [Count; 3] = [Count::FillTakeUs, Count::FillUntileUs, Count::FillUs];
+const MICROS: [Count; 4] = [Count::FillTakeUs, Count::FillUntileUs, Count::FillUs, Count::SyncUs];
 const NAMES: [&str; COUNTS] = [
     "presents",
     "frame events",
@@ -77,6 +84,10 @@ const NAMES: [&str; COUNTS] = [
     "ms untiling",
     "ms filling",
     "scripted inputs",
+    "ms syncing descriptors",
+    "slots remirrored for their resource",
+    "slots retried for the pool",
+    "slots mirrored as written",
 ];
 /// How often the counters are logged.
 pub const PERIOD: Duration = Duration::from_secs(10);

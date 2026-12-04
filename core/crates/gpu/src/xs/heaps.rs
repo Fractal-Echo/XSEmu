@@ -432,14 +432,14 @@ impl Bindless {
         self.lock().dependents.changed(start, bytes);
     }
 
-    /// The CBV/SRV/UAV slots to mirror again whatever their bytes, cleared: those whose resource
-    /// changed and those the pool was full for.
+    /// The CBV/SRV/UAV slots to mirror again whatever their bytes, cleared: those whose resource changed and those a
+    /// clear wrote the twin of. The slots the pool was full for wait for [`Bindless::take_starved`]: retried every
+    /// submit, a full pool would mirror every one of them again each time for nothing.
     pub fn take_stale(&self) -> Vec<u64> {
         let mut s = self.lock();
-        s.freed = false;
-        let mut stale: BTreeSet<u64> = std::mem::take(&mut s.starved);
-        stale.append(&mut s.cleared);
+        let mut stale = std::mem::take(&mut s.cleared);
         stale.extend(s.dependents.take_stale());
+        super::activity::add(super::activity::Count::SlotsForResource, stale.len() as u64);
         stale.into_iter().collect()
     }
 
@@ -450,7 +450,9 @@ impl Bindless {
         if !std::mem::take(&mut s.freed) {
             return Vec::new();
         }
-        std::mem::take(&mut s.starved).into_iter().collect()
+        let starved: Vec<u64> = std::mem::take(&mut s.starved).into_iter().collect();
+        super::activity::add(super::activity::Count::SlotsRetried, starved.len() as u64);
+        starved
     }
 
     /// `b1` before its tables: where the directory and the remap are, the write-view offset, and the clock now.

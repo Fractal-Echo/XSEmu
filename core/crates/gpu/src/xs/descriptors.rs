@@ -560,6 +560,7 @@ impl HeapMemory {
                 let slot = &now[offset..offset + self.stride];
                 let fresh = !seen.mark((start + offset) / self.stride);
                 if fresh || slot != &seen.bytes[start + offset..start + offset + self.stride] {
+                    super::activity::add(super::activity::Count::SlotsWritten, 1);
                     self.mirror(bindless, page + offset as u64, slot);
                 }
             }
