@@ -693,7 +693,7 @@ fn build(device: &ComPtr<Device>, recipe: &Recipe, on_pool: bool, shape: &[Known
         }
         Recipe::Graphics(r) => {
             let (stages, dxil) = r.stages.built(&device.inner, shape)?;
-            let host = compile_graphics(device, on_pool, r.g, dxil)?;
+            let host = compile_graphics(device, on_pool, drawn_topology(r.g, &r.stages), dxil)?;
             Ok(Built { programs: Programs::Graphics(stages), host })
         }
     }
@@ -874,6 +874,16 @@ unsafe fn create_graphics_from(
     let recipe = Recipe::Graphics(Arc::new(GraphicsRecipe { g: kept(g), stages: Stages::new(stages, false) }));
     // SAFETY: the caller's contract.
     unsafe { make(device, root_signature, recipe, g.expanded(), iid, out, call) }
+}
+
+/// `g` with the topology type its mesh program draws, if it has one ([`graphics::mesh_topology_type`]).
+fn drawn_topology(mut g: Graphics, stages: &Stages) -> Graphics {
+    for (_, s) in &stages.programs {
+        if let StageIo::Ms(io) = &s.native.io {
+            g.topology = graphics::mesh_topology_type(io.topology);
+        }
+    }
+    g
 }
 
 /// The host pipeline for `g` running `dxil`, compiled as [`compiled`] does.
