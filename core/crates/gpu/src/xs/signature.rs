@@ -23,6 +23,9 @@ pub struct RootSignature {
     pub blob: Vec<u8>,
     /// What each root parameter's descriptor table spans, from the blob; empty when it doesn't parse.
     pub tables: Vec<Option<TableSpan>>,
+    /// Whether each root parameter is a table whose descriptors are static while it is set (`RootSig::static_tables`);
+    /// empty when the blob doesn't parse.
+    pub static_tables: Vec<bool>,
     /// What a program's root layout takes from it; nothing when the blob doesn't parse.
     pub fit: Fit,
     device: ComPtr<Device>,
@@ -40,8 +43,9 @@ impl RootSignature {
         let blob = unsafe { std::slice::from_raw_parts(blob.cast::<u8>(), size) }.to_vec();
         let parsed = RootSig::parse(&blob).ok();
         let tables = parsed.as_ref().map(RootSig::tables).unwrap_or_default();
+        let static_tables = parsed.as_ref().map(RootSig::static_tables).unwrap_or_default();
         let fit = parsed.as_ref().map(RootSig::fit).unwrap_or_default();
-        Some(RootSignature { blob, tables, fit, device })
+        Some(RootSignature { blob, tables, static_tables, fit, device })
     }
 }
 

@@ -137,17 +137,25 @@ pub fn user_data(layout: &[RootParam], stage: HwStage, args: &RootArgs, roots: &
 }
 
 /// What a draw or dispatch binds for a program whose V#s are read at `places`: each V#'s word 3 as `read` gives it at
-/// its place, in the table its table root argument names or the resource heap `SetDescriptorHeaps` set. A place
-/// whose table isn't set or whose word can't be read is left out, and the translation reads it as it runs.
-pub fn known(layout: &[RootParam], args: &RootArgs, roots: &Roots, places: &[BufferPlace], read: impl Fn(u64) -> Option<u32>) -> Known {
+/// its place, in the table its table root argument names, where the root signature says that table's descriptors are
+/// static while it is set (`static_tables`, by root slot), so the word read now is the one the list runs with. A
+/// place in a volatile table or the directly indexed heap, whose table isn't set or whose word can't be read is left
+/// out, and the translation reads it as it runs.
+pub fn known(
+    layout: &[RootParam],
+    args: &RootArgs,
+    static_tables: &[bool],
+    places: &[BufferPlace],
+    read: impl Fn(u64) -> Option<u32>,
+) -> Known {
     let buffer_word3 = places
         .iter()
         .filter_map(|&place| {
             let p = layout.get(place.param as usize)?;
-            let table = match (p.root, args.get(usize::from(p.slot))) {
-                (RootType::Table, &Arg::Table(h)) => h,
-                (RootType::ResourceHeap, _) if roots.resource_heap != 0 => roots.resource_heap,
-                _ => return None,
+            let (RootType::Table, &Arg::Table(table), Some(true)) =
+                (p.root, args.get(usize::from(p.slot)), static_tables.get(usize::from(p.slot)))
+            else {
+                return None;
             };
             Some((place, read(table.checked_add(u64::from(place.offset) + 12)?)?))
         })
@@ -257,20 +265,26 @@ mod tests {
     }
 
     #[test]
-    fn a_bind_reads_each_vsharps_word_3_from_its_table_or_the_heap() {
+    fn a_bind_reads_each_vsharps_word_3_from_its_static_table() {
         let mut args = RootArgs::default();
         args.set_signature(1);
         args.set_table(2, 0x2000_0000);
-        let roots = Roots { resource_heap: 0x3000_0000, ..Roots::default() };
-        let layout = [param(RootType::Table, 1, 0, 2), param(RootType::ResourceHeap, 1, 1, 9), param(RootType::Table, 1, 2, 4)];
+        args.set_table(3, 0x2100_0000);
+        let layout = [
+            param(RootType::Table, 1, 0, 2),
+            param(RootType::ResourceHeap, 1, 1, 9),
+            param(RootType::Table, 1, 2, 4),
+            param(RootType::Table, 1, 3, 3),
+        ];
+        let static_tables = [false, false, true, false, true, false, false, false, false, true];
         let place = |param, offset| BufferPlace { param, offset };
-        let places = [place(0, 0x40), place(1, 0x20), place(2, 0), place(0, 0x80), place(7, 0)];
+        let places = [place(0, 0x40), place(1, 0x20), place(2, 0), place(3, 0), place(0, 0x80), place(7, 0)];
         let read = |at: u64| (at != 0x2000_008C).then_some(at as u32 ^ 0xFF);
-        let known = known(&layout, &args, &roots, &places, read);
+        let known = known(&layout, &args, &static_tables, &places, read);
         assert_eq!(
             known.buffer_word3,
-            [(place(0, 0x40), 0x2000_00B3), (place(1, 0x20), 0x3000_00D3)],
-            "an unset table, an unreadable word and a parameter the layout lacks are left out"
+            [(place(0, 0x40), 0x2000_00B3)],
+            "the heap, an unset table, a volatile table, an unreadable word and a parameter the layout lacks are left out"
         );
     }
 

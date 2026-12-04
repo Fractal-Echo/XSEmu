@@ -296,6 +296,12 @@ impl PipelineState {
         self.root_signature.as_ref().map_or(&[], |r| &r.inner.tables)
     }
 
+    /// Whether each of its root signature's parameters is a table whose descriptors are static while set; nothing without
+    /// one.
+    pub fn static_tables(&self) -> &[bool] {
+        self.root_signature.as_ref().map_or(&[], |r| &r.inner.static_tables)
+    }
+
     /// What a draw or dispatch binds: the programs and the host pipeline, built the first time it is asked for under
     /// `gpu.lazy_pipelines`. `Err` when it was refused; while it is built or compiled, `Err` with
     /// [`compile::COMPILING`], counted, under [`compile::skips`], else it waits.
