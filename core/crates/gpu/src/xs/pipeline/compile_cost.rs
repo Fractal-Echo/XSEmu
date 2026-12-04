@@ -1,16 +1,16 @@
 //! A lever, not a check (ignored): what the host's compiler takes for captured pipelines. `XSEMU_COMPILE_LIST` names
 //! a file of `.xsp` captures (`gpu.capture_shaders`), one path a line; each is built on the hardware adapter as
 //! the Core builds a serialized pipeline (its programs translated without a title root signature to fit), each stage's
-//! DXIL given a part of its own so the driver's cache can't have it, and its compile timed. One line per capture:
-//! milliseconds, then each stage and its DXIL bytes. Run it on a PC with the GPU in question:
+//! DXIL given a part of its own so the driver's cache can't have it, and its compile timed.
+//! `XSEMU_COMPILE_COUNT` stops after that many are built, past the ones the translator refuses. One line per capture:
+//! milliseconds, the milliseconds of building it again from the compiled form the pipeline cache kept (in a folder of
+//! its own), then each stage and its DXIL bytes. Run it on a PC with the GPU in question:
 //! `XSEMU_TEST_HARDWARE=1 XSEMU_COMPILE_LIST=list.txt cargo test --release -p xsemu-gpu compile_cost -- --ignored --nocapture`.
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE};
-
-use super::{GraphicsRecipe, Stage, StageRecipe, Stages, graphics_root, host_root, kept, stream_pipeline, translated};
+use super::{GraphicsRecipe, Stage, StageRecipe, Stages, compute_pipeline, graphics_root, host_root, kept, stream_pipeline, translated};
 use crate::xs::capture::Pipeline;
 use crate::xs::com::downcast;
 use crate::xs::device::Device;
@@ -59,18 +59,9 @@ fn cost(device: &Device, file: &[u8], nonce: u32) -> Result<Cost, String> {
             let program = translated(device, &s).map_err(|(_, why)| why)?;
             let dxil = unseen(&program.dxil, nonce);
             let root = host_root(device).map_err(|hr| format!("the root signature: {hr:#x}"))?;
-            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                // SAFETY: a bitwise copy of the interface pointer without AddRef, used while `root` is alive.
-                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
-                ..Default::default()
-            };
             let t = Instant::now();
-            // SAFETY: a valid description whose pointers outlive the call.
-            let made: windows::core::Result<windows::Win32::Graphics::Direct3D12::ID3D12PipelineState> =
-                unsafe { host.CreateComputePipelineState(&desc) };
+            compute_pipeline(host, &root, &dxil).map_err(|e| format!("the host refused it: {e}"))?;
             let ms = t.elapsed().as_secs_f64() * 1e3;
-            made.map_err(|e| format!("the host refused it: {e}"))?;
             Ok((ms, vec![("compute", dxil.len())]))
         }
         Pipeline::Graphics { registers, pipeline, vertex, pixel, others } => {
@@ -114,18 +105,27 @@ fn compile_cost() {
     println!("on {}", device.gpu.info.name);
     let list = std::fs::read_to_string(list).expect("the list");
     let nonce = std::process::id().wrapping_mul(2654435761);
-    let (mut total, mut count) = (0.0, 0);
+    let kept = std::env::temp_dir().join(format!("xsemu-compile-cost-{}", std::process::id()));
+    crate::xs::pipeline_cache::set_folder(Some(kept.clone()), &device.gpu.driver_identity()).expect("a folder for the compiled pipelines");
+    let (mut total, mut total_again, mut count) = (0.0, 0.0, 0);
+    let most: usize = std::env::var("XSEMU_COMPILE_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
     for (n, path) in list.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        if count == most {
+            break;
+        }
         let file = std::fs::read(path.trim()).expect("a capture");
-        match cost(device, &file, nonce ^ n as u32) {
-            Ok((ms, stages)) => {
+        match cost(device, &file, nonce ^ n as u32).and_then(|cold| Ok((cold, cost(device, &file, nonce ^ n as u32)?.0))) {
+            Ok(((ms, stages), again)) => {
                 total += ms;
+                total_again += again;
                 count += 1;
                 let stages: Vec<String> = stages.iter().map(|(s, b)| format!("{s} {b}")).collect();
-                println!("#{n} {ms:.1} ms {}", stages.join(" "));
+                println!("#{n} {ms:.1} ms, {again:.1} ms from the kept form; {}", stages.join(" "));
             }
             Err(why) => println!("#{n} refused: {}", why.chars().take(160).collect::<String>()),
         }
     }
-    println!("compiled {count}: {total:.0} ms");
+    println!("compiled {count}: {total:.0} ms, {total_again:.0} ms from the kept forms; {}", crate::xs::pipeline_cache::describe());
+    crate::xs::pipeline_cache::set_folder(None, &[]).expect("no folder");
+    let _ = std::fs::remove_dir_all(kept);
 }

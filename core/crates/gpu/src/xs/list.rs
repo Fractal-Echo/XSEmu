@@ -216,6 +216,13 @@ impl Recorder {
         Some(f(segment.list()))
     }
 
+    /// `size` bytes at a multiple of `align` from the list's allocator ([`Allocator::allocate`]); `None` with no
+    /// allocator.
+    pub fn allocate(&self, size: u64, align: u64) -> Option<windows::core::Result<u64>> {
+        let allocator = self.lock().allocator.clone()?;
+        Some(allocator.inner.allocate(size, align))
+    }
+
     /// `data` in upload memory of the list's allocator, for a copy to read; `None` on a closed list.
     pub fn staged(&self, data: &[u32]) -> Option<windows::core::Result<(ID3D12Resource, u64)>> {
         let r = self.lock();

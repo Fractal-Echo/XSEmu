@@ -155,8 +155,8 @@ fn main_loop(
     let reserved = reserved.map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?;
     let game = opts.game.as_deref().zip(reserved);
     let label = if game.is_some() { "XSEmu Core" } else { "XSEmu Core harness" };
-    let window =
-        Window::open(opts.host_hwnd, label).map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?;
+    let window = Window::open(opts.host_hwnd, label, store.get(store.key::<bool>("window.maximized").map_err(invalid)?))
+        .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?;
     send(protocol::hello(
         std::process::id(),
         env!("CARGO_PKG_VERSION"),
@@ -204,6 +204,10 @@ fn main_loop(
             if store.get(store.key::<bool>("gpu.shader_cache").map_err(invalid)?) {
                 let folder = std::path::absolute(sandbox.join("xsemu-shader-cache"));
                 if let Err(e) = folder.and_then(|f| xsemu_shader::cache::set_folder(Some(f))) {
+                    eprintln!("xsemu-core: gpu.shader_cache: {e}");
+                }
+                let folder = std::path::absolute(sandbox.join("xsemu-pipeline-cache"));
+                if let Err(e) = folder.and_then(|f| xsemu_gpu::xs::pipeline_cache::set_folder(Some(f), &gpu.driver_identity())) {
                     eprintln!("xsemu-core: gpu.shader_cache: {e}");
                 }
             }

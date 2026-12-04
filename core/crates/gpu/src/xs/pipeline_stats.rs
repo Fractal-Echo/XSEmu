@@ -124,6 +124,7 @@ pub fn status() -> Vec<String> {
         format!("pipelines: driver compiles {}", s.compiles.describe()),
         format!("pipelines: compiles {}", compiles()),
         format!("pipelines: translation cache {}", xsemu_shader::cache::describe()),
+        format!("pipelines: compiled-pipeline cache {}", super::pipeline_cache::describe()),
     ]
 }
 

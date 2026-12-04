@@ -915,6 +915,27 @@ unsafe extern "system" fn rs_set_shading_rate(p: *mut Com<GraphicsList>, rate: u
 /// which costs only time.
 unsafe extern "system" fn rs_set_shading_rate_x(_: *mut Com<GraphicsList>, _settings: *const c_void) {}
 
+/// `AllocateFromCommandAllocatorX(size, alignment)`: `size` bytes at a multiple of `alignment` (a power of two; 0
+/// takes 1) from the list's allocator, which the title writes with the CPU and hands the GPU at the same address, as a
+/// root view or a table, until it resets the allocator. Null when it can't be had.
+unsafe extern "system" fn allocate_from_command_allocator_x(p: *mut Com<GraphicsList>, size: u32, alignment: u32) -> *mut c_void {
+    let align = u64::from(alignment.max(1));
+    let got = if align.is_power_of_two() {
+        rec(p).allocate(u64::from(size), align).unwrap_or_else(|| Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL)))
+    } else {
+        Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))
+    };
+    match got {
+        Ok(at) => at as *mut c_void,
+        Err(e) => {
+            failures::failed(e.code().0, "ID3D12GraphicsCommandList::AllocateFromCommandAllocatorX", || {
+                format!("p = {p:?}, size = {size:#x}, alignment = {alignment:#x}: {e}")
+            });
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// `SetShaderScratchSpaceX(flags, address, bytes, waves)`: memory for the console's shaders to
 /// spill into; the host's driver gives its own shaders theirs.
 unsafe extern "system" fn set_shader_scratch_space_x(_: *mut Com<GraphicsList>, _flags: u32, _address: u64, _bytes: u64, _waves: u32) {}
@@ -1121,6 +1142,7 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("RSSetShadingRate", rs_set_shading_rate as *const () as usize),
         ("RSSetShadingRateX", rs_set_shading_rate_x as *const () as usize),
         ("SetShaderScratchSpaceX", set_shader_scratch_space_x as *const () as usize),
+        ("AllocateFromCommandAllocatorX", allocate_from_command_allocator_x as *const () as usize),
     ]
     .into_iter()
     .chain(queries::<GraphicsList>())
