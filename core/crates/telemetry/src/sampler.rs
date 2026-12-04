@@ -265,6 +265,90 @@ impl Waits {
     }
 }
 
+/// What busy cores are counted under: the title's threads, the shader compiles, the Core's other threads, the rest
+/// (the driver's, the PC runtime's), and all but the compiles, which is what the compile pool must leave room for.
+const BUSY_KINDS: [&str; 5] = ["title", "shader compiles", "the Core's other threads", "others", "all but the compiles"];
+
+/// Busy cores by kind over the run, one count per sample: their sum, and the samples by quarter cores.
+struct Busy {
+    samples: u64,
+    sum: [f64; 5],
+    spread: [Vec<u64>; 5],
+    hardware: usize,
+}
+
+static BUSY: Mutex<Busy> = Mutex::new(Busy { samples: 0, sum: [0.0; 5], spread: [const { Vec::new() }; 5], hardware: 0 });
+
+impl Busy {
+    fn add(&mut self, threads: &[ThreadLoad], hardware: usize) {
+        let mut cores = [0.0f32; 5];
+        for t in threads {
+            let kind = match t.role {
+                r if r.is_title() => 0,
+                Role::ShaderCompile => 1,
+                Role::Other => 3,
+                _ => 2,
+            };
+            cores[kind] += t.load;
+            if kind != 1 {
+                cores[4] += t.load;
+            }
+        }
+        self.samples += 1;
+        self.hardware = hardware;
+        for (k, c) in cores.into_iter().enumerate() {
+            self.sum[k] += c as f64;
+            let bucket = (c.max(0.0) * 4.0).round() as usize;
+            if self.spread[k].len() <= bucket {
+                self.spread[k].resize(bucket + 1, 0);
+            }
+            self.spread[k][bucket] += 1;
+        }
+    }
+
+    /// The busy cores of kind `k` that `share` of the samples stay at or under.
+    fn at(&self, k: usize, share: f64) -> f32 {
+        let wanted = (share * self.samples as f64).ceil().max(1.0) as u64;
+        let mut seen = 0;
+        for (bucket, n) in self.spread[k].iter().enumerate() {
+            seen += n;
+            if seen >= wanted {
+                return bucket as f32 / 4.0;
+            }
+        }
+        0.0
+    }
+
+    fn line(&self) -> Option<String> {
+        if self.samples == 0 {
+            return None;
+        }
+        let kinds: Vec<String> = BUSY_KINDS
+            .iter()
+            .enumerate()
+            .map(|(k, name)| format!("{name} {:.1} / {:.2} / {:.2}", self.sum[k] / self.samples as f64, self.at(k, 0.95), self.at(k, 1.0)))
+            .collect();
+        Some(format!(
+            "busy cores over {} samples, mean / 95th percentile / most: {}; of {} hardware threads",
+            self.samples,
+            kinds.join(", "),
+            self.hardware
+        ))
+    }
+}
+
+static BUSY_CORES: AtomicBool = AtomicBool::new(false);
+
+/// Counts busy cores by kind at each sample from now on (`telemetry.busy_cores`), or stops.
+pub fn set_busy_cores(on: bool) {
+    BUSY_CORES.store(on, Ordering::Relaxed);
+}
+
+/// The cores each kind of thread kept busy over the run, as the stop notes say it; `None` before any sample counted.
+pub fn busy_cores() -> Option<String> {
+    BUSY.lock().unwrap_or_else(|e| e.into_inner()).line()
+}
+
 /// Start addresses named so far ([`thread::place`]): each is looked up once.
 #[derive(Default)]
 struct Places(std::collections::HashMap<u64, String>);
@@ -308,6 +392,9 @@ fn sample(probe: &mut crate::sys::Probe, waits: &mut Waits, places: &mut Places)
         })
         .collect();
     threads.sort_by(|a, b| b.load.total_cmp(&a.load));
+    if BUSY_CORES.load(Ordering::Relaxed) {
+        BUSY.lock().unwrap_or_else(|e| e.into_inner()).add(&threads, raw.cores.len());
+    }
 
     let gpu = crate::gpu::probe();
     let adapter = gpu.as_ref().map(|g| g.adapter());
@@ -406,6 +493,26 @@ mod tests {
             assert_eq!(s.unattributed_ram, s.process.committed() as i64 - named);
         }
         assert!(s.sample_ms >= 0.0);
+    }
+
+    #[test]
+    fn busy_cores_are_counted_by_kind_with_their_spread() {
+        let load = |role, load| ThreadLoad { tid: 1, name: String::new(), role, load };
+        let mut busy = Busy { samples: 0, sum: [0.0; 5], spread: [const { Vec::new() }; 5], hardware: 0 };
+        assert_eq!(busy.line(), None);
+        for n in 0..20 {
+            let title = if n == 19 { 6.0 } else { 2.0 };
+            busy.add(&[load(Role::Title, title), load(Role::ShaderCompile, 3.0), load(Role::GpuSubmit, 0.5), load(Role::Other, 0.25)], 24);
+        }
+        assert_eq!(busy.at(0, 0.95), 2.0);
+        assert_eq!(busy.at(0, 1.0), 6.0);
+        assert_eq!(busy.at(4, 1.0), 6.75, "all but the compiles");
+        assert_eq!(busy.at(1, 0.5), 3.0);
+        assert_eq!(
+            busy.line().unwrap(),
+            "busy cores over 20 samples, mean / 95th percentile / most: title 2.2 / 2.00 / 6.00, shader compiles 3.0 / 3.00 / 3.00, \
+             the Core's other threads 0.5 / 0.50 / 0.50, others 0.2 / 0.25 / 0.25, all but the compiles 3.0 / 2.75 / 6.75; of 24 hardware threads"
+        );
     }
 
     #[test]

@@ -135,8 +135,8 @@ fn compiles() -> String {
     }
     let s = &STATS;
     format!(
-        "on {} threads; waited for {}; refused after creation {}",
-        super::compile::threads(),
+        "on {}; waited for {}; refused after creation {}",
+        super::compile::describe(),
         s.waits.describe(),
         s.late_refused.load(Ordering::Relaxed)
     )

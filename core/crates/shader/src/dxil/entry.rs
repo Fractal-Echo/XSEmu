@@ -288,7 +288,7 @@ impl Entry {
 
     /// The module's `dx.*` metadata for this entry, whose function is `func`.
     pub fn metadata(&self, m: &mut Module, func: FuncId) {
-        let ident = m.md_str(concat!("xsemu-shader ", env!("CARGO_PKG_VERSION")));
+        let ident = m.md_str(&ident());
         let ident = m.md_node(vec![Some(ident)]);
         m.named_md("llvm.ident", vec![ident]);
         let (a, b) = (m.md_i32(1), m.md_i32(self.model.into()));
@@ -475,4 +475,15 @@ fn signature_md(m: &mut Module, sig: &[Element]) -> Option<MdId> {
         })
         .collect();
     Some(m.md_node(elements))
+}
+
+/// The module's `llvm.ident`: the crate and its version, and under the tests' feature the nonce
+/// [`crate::testing::set_ident_nonce`] set, so a driver's cache, which keys on the module, can't have seen it.
+fn ident() -> String {
+    let ident = concat!("xsemu-shader ", env!("CARGO_PKG_VERSION"));
+    #[cfg(any(test, feature = "testing"))]
+    if let n @ 1.. = crate::testing::IDENT_NONCE.load(std::sync::atomic::Ordering::Relaxed) {
+        return format!("{ident} {n:08x}");
+    }
+    ident.to_string()
 }
