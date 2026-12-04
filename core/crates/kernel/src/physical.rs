@@ -811,8 +811,11 @@ pub fn remap(batch: &[Remap], protect: &[u32]) -> Result<(), RemapError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Held by every test that changes the title's memory charges, so each can measure its own.
+    pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
 
     /// Short of budget for a new section, pages one already has free are still given, fewer than
     /// asked.
@@ -835,6 +838,7 @@ mod tests {
     /// asked for is committed whole, and the GPU's view of the section commits the bytes it opens.
     #[test]
     fn pages_are_committed_on_first_use() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         use windows::Win32::System::Memory::{MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, VirtualAlloc2};
 
         let backed = |page: u64| {

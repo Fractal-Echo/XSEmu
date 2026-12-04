@@ -964,7 +964,7 @@ mod tests {
     const COHERENT: u32 = 0x2_0000;
 
     /// The tests that count `title.graphics` bytes, or page remaps, run one at a time.
-    static SERIAL: Mutex<()> = Mutex::new(());
+    use crate::physical::tests::SERIAL;
 
     fn graphics_ram() -> i64 {
         LEDGER.bytes(Owner::TitleGraphics, Domain::Ram)
