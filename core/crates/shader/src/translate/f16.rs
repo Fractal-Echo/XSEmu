@@ -497,15 +497,21 @@ pub(super) fn max(cx: &mut Ctx<'_, '_>, a: Value, b: Value) -> Value {
     zeros(cx, BinOp::And, 35, a, b)
 }
 
-/// `FMin` or `FMax` of `a` and `b`, but for equal ones their bits combined by `sign`, so a zero of each sign gives -0 by
-/// `Or` and +0 by `And`.
+/// `FMin` or `FMax` of `a` and `b`, but for two zeros their bits combined by `sign`, so a zero of each sign gives -0 by
+/// `Or` and +0 by `And`. Two zeros are told by their bits, not by `fcmp oeq`: WARP, given `a == b` for the constants -0
+/// and +0, takes one for the other in what the comparison selects, which gave -0 for `v_pk_max_f16 -0, 0` once the
+/// operands folded to constants (#484).
 fn zeros(cx: &mut Ctx<'_, '_>, sign: BinOp, code: i64, a: Value, b: Value) -> Value {
     let r = binary(cx, code, a, b);
-    let equal = cx.b.cmp(Pred::FOeq, a, b);
     let (x, y) = (cx.bitcast(a, cx.t.i32), cx.bitcast(b, cx.t.i32));
+    let either = cx.b.bin(BinOp::Or, x, y);
+    let magnitude = cx.i32(i32::MAX.into());
+    let either = cx.b.bin(BinOp::And, either, magnitude);
+    let zero = cx.i32(0);
+    let zeros = cx.b.cmp(Pred::IEq, either, zero);
     let both = cx.b.bin(sign, x, y);
     let both = cx.bitcast(both, cx.t.f32);
-    cx.b.select(equal, both, r)
+    cx.b.select(zeros, both, r)
 }
 
 fn unary(cx: &mut Ctx<'_, '_>, code: i64, x: Value) -> Value {
