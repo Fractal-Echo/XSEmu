@@ -200,8 +200,63 @@ pub use vertex::link;
 /// Where a static sampler with this S# is: its `SamplerDescriptorHeap` index, or none where it has no place.
 pub type PlaceSampler<'a> = dyn FnMut(&[u32; 4]) -> Option<u32> + 'a;
 
+/// Where a bind reads a V# the program loads from one place: `offset` bytes into the table or heap root parameter
+/// `param` (an index into the program's layout) points at, with no SGPR offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BufferPlace {
+    pub param: u32,
+    pub offset: u32,
+}
+
+/// Descriptor words a bind read from title memory, which the translation takes as the program's: each V#'s word 3
+/// (DST_SEL, format, OOB_SELECT) at its place, so its typed accesses and range checks are written for that shape alone
+/// and the generic decode of every format and range mode isn't. A pipeline is built again for another shape.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Known {
+    pub buffer_word3: Vec<(BufferPlace, u32)>,
+}
+
+/// Where the V# of each buffer access (MUBUF, MTBUF) in `native` is read from, where it is read from one place: the
+/// places a bind reads [`Known::buffer_word3`] at.
+pub fn buffer_places(native: &NativeProgram) -> std::result::Result<Vec<BufferPlace>, Refusals> {
+    let code = native.code_with_exports(|_| ExportFormat::Abgr32);
+    let program = Program::build(&code, native.stage, native.wave).map_err(Refusal::Cfg)?;
+    let sources = crate::ir::sources::Sources::new(&program);
+    let mut places: Vec<BufferPlace> = buffers_at(&sources, native).into_values().collect();
+    places.sort_unstable();
+    places.dedup();
+    Ok(places)
+}
+
+/// Each buffer access whose V# is read from one place, by block and instruction, with that place.
+fn buffers_at(sources: &crate::ir::sources::Sources<'_>, native: &NativeProgram) -> HashMap<(usize, usize), BufferPlace> {
+    let mut at = HashMap::new();
+    for (b, block) in sources.program.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            let Fields::Buf(buf) = &inst.fields else { continue };
+            if !matches!(inst.op.format(), Format::Mubuf | Format::Mtbuf) {
+                continue;
+            }
+            let origin = descriptors::trace(sources, native, b as u32, i, buf.srsrc, 4);
+            if let descriptors::Origin::Indexed {
+                param,
+                root: RootType::Table | RootType::ResourceHeap,
+                offset,
+                soffset: None,
+                address: None,
+                ..
+            } = origin
+                && let (Ok(param), Ok(offset)) = (u32::try_from(param), u32::try_from(offset))
+            {
+                at.insert((b, i), BufferPlace { param, offset });
+            }
+        }
+    }
+    at
+}
+
 pub fn translate(native: &NativeProgram) -> std::result::Result<Translated, Refusals> {
-    translate_with(native, &[], false, None, &[], None)
+    translate_with(native, &[], false, None, &[], None, &Known::default())
 }
 
 /// [`translate`] for the host: `params` and `attributes` as [`translate_vertex`] takes them, for a vertex program, and
@@ -211,8 +266,9 @@ pub fn translate_on_host(
     params: Option<&[(u8, u8)]>,
     attributes: &[Attribute],
     place: &mut PlaceSampler<'_>,
+    known: &Known,
 ) -> std::result::Result<Translated, Refusals> {
-    translate_with(native, &[], false, params, attributes, Some(place))
+    translate_with(native, &[], false, params, attributes, Some(place), known)
 }
 
 /// [`translate`] for a vertex program whose `exp param<n>` feed a pixel program's input rows as `params` pairs them
@@ -223,14 +279,14 @@ pub fn translate_vertex(
     params: &[(u8, u8)],
     attributes: &[Attribute],
 ) -> std::result::Result<Translated, Refusals> {
-    translate_with(native, &[], false, Some(params), attributes, None)
+    translate_with(native, &[], false, Some(params), attributes, None, &Known::default())
 }
 
 /// [`translate`] for a container's vertex program whose fetch loads its inputs as `attributes` has them, one per
 /// input ([`attributes`]), each parameter linked as [`translate`] links it: for the census, which has no pipeline to
 /// give the input layout.
 pub fn translate_fetching(native: &NativeProgram, attributes: &[Attribute]) -> std::result::Result<Translated, Refusals> {
-    translate_with(native, &[], false, None, attributes, None)
+    translate_with(native, &[], false, None, attributes, None, &Known::default())
 }
 
 /// The space of the test dump's UAV, `u0`: a raw buffer.
@@ -245,14 +301,20 @@ pub const PIXEL_DUMP_WIDTH: u32 = 64;
 /// thread `y * PIXEL_DUMP_WIDTH + x` of group 0. For the dispatch tests.
 #[cfg(any(test, feature = "testing"))]
 pub fn translate_dumping(native: &NativeProgram, dump: &[Operand]) -> std::result::Result<Translated, Refusals> {
-    translate_with(native, dump, false, None, &[], None)
+    translate_with(native, dump, false, None, &[], None, &Known::default())
+}
+
+/// [`translate_dumping`] with descriptor words a bind would have read ([`Known`]).
+#[cfg(any(test, feature = "testing"))]
+pub fn translate_dumping_known(native: &NativeProgram, dump: &[Operand], known: &Known) -> std::result::Result<Translated, Refusals> {
+    translate_with(native, dump, false, None, &[], None, known)
 }
 
 /// [`translate_dumping`] with a 64-lane program in pairs even where [`layout`] would run it in halves, which pairs
 /// always can: for measuring what pairs cost against halves. The translator itself only ever uses [`layout`]'s choice.
 #[cfg(any(test, feature = "testing"))]
 pub fn translate_dumping_in_pairs(native: &NativeProgram, dump: &[Operand]) -> std::result::Result<Translated, Refusals> {
-    translate_with(native, dump, true, None, &[], None)
+    translate_with(native, dump, true, None, &[], None, &Known::default())
 }
 
 fn translate_with(
@@ -262,6 +324,7 @@ fn translate_with(
     params: Option<&[(u8, u8)]>,
     attributes: &[Attribute],
     mut host: Option<&mut PlaceSampler<'_>>,
+    known: &Known,
 ) -> std::result::Result<Translated, Refusals> {
     let code = native.code_with_exports(|_| ExportFormat::Abgr32);
     let program = Program::build(&code, native.stage, native.wave).map_err(Refusal::Cfg)?;
@@ -303,6 +366,10 @@ fn translate_with(
     };
     let sources = crate::ir::sources::Sources::new(&program);
     let (images, follows, mut constant_tables) = images::bind(&sources, native, &mut place)?;
+    let known_word3: HashMap<(usize, usize), u32> = buffers_at(&sources, native)
+        .into_iter()
+        .filter_map(|(at, place)| known.buffer_word3.iter().find(|(p, _)| *p == place).map(|&(_, w)| (at, w)))
+        .collect();
     constant_tables.sort_unstable_by_key(|t| t.entry);
     let sampler_slots = images.values().flat_map(|b| match &b.sampler {
         Some(images::SamplerAt::Heap(place)) => place.slots(),
@@ -327,6 +394,7 @@ fn translate_with(
         let b = m.define("main", t.void, &[], &attrs);
         let mut cx = Ctx::new(b, t, &sources, layout);
         cx.dump = dump.to_vec();
+        cx.known_word3 = known_word3;
         cx.modes = float.at;
         cx.images = images;
         cx.follows = follows;
@@ -607,6 +675,10 @@ const RO: &[Attr] = &[Attr::NoUnwind, Attr::ReadOnly];
 const NU: &[Attr] = &[Attr::NoUnwind];
 
 pub(crate) struct Ctx<'m, 'p> {
+    /// The V# word 3 a bind read for each buffer access (block, instruction) whose V# is read from one place.
+    known_word3: HashMap<(usize, usize), u32>,
+    /// Registers that read as constants while the current instruction lowers: a known V#'s word 3.
+    known: Option<(Slot, u32)>,
     pub b: Builder<'m>,
     pub t: Types,
     program: &'p Program,
@@ -729,6 +801,8 @@ impl<'m, 'p> Ctx<'m, 'p> {
             sub: 0,
             deferred: None,
             refused: Refusals::default(),
+            known_word3: HashMap::new(),
+            known: None,
             memory: None,
             dump: Vec::new(),
             pixel: None,
@@ -1115,7 +1189,10 @@ impl<'m, 'p> Ctx<'m, 'p> {
             Fields::Valu(v) if !vector::once(inst.op) => self.per_lane(|cx| vector::lower(cx, inst.op, v)),
             Fields::Valu(v) => vector::lower(self, inst.op, v),
             Fields::Buf(b) if matches!(inst.op.format(), Format::Mubuf | Format::Mtbuf) => {
-                self.per_lane(|cx| memory::buffer(cx, inst.op, b))
+                self.known = self.known_word3.get(&(self.cur, self.index)).map(|&w| (Slot::from(b.srsrc) + 3, w));
+                let lowered = self.per_lane(|cx| memory::buffer(cx, inst.op, b));
+                self.known = None;
+                lowered
             }
             Fields::Flat(f) if inst.op.format() == Format::Global => self.per_lane(|cx| memory::global(cx, inst.op, f)),
             Fields::Mimg(m) => self.per_lane(|cx| images::lower(cx, inst.op, m)),

@@ -63,6 +63,10 @@ pub struct Stats {
     pub late_refused: AtomicU64,
     /// Draws and dispatches skipped because their pipeline was still compiling (`gpu.skip_compiling`).
     pub skipped: AtomicU64,
+    /// Builds for the V# words a bind read (`gpu.specialize_buffers`), and binds of a shape past a pipeline's last,
+    /// which took its build that reads each V# as it runs.
+    pub shapes: AtomicU64,
+    pub past_shapes: AtomicU64,
 }
 
 pub static STATS: Stats = Stats {
@@ -75,6 +79,8 @@ pub static STATS: Stats = Stats {
     waits: Timed::new(),
     late_refused: AtomicU64::new(0),
     skipped: AtomicU64::new(0),
+    shapes: AtomicU64::new(0),
+    past_shapes: AtomicU64::new(0),
 };
 
 /// One creation call, timed from `start` until it is dropped; counted as made once `made` is called, else refused.
@@ -123,6 +129,11 @@ pub fn status() -> Vec<String> {
         format!("pipelines: translations {}", s.translations.describe()),
         format!("pipelines: driver compiles {}", s.compiles.describe()),
         format!("pipelines: compiles {}", compiles()),
+        format!(
+            "pipelines: builds for the V# words bound {}; binds past a pipeline's last shape {}",
+            s.shapes.load(Ordering::Relaxed),
+            s.past_shapes.load(Ordering::Relaxed)
+        ),
         format!("pipelines: translation cache {}", xsemu_shader::cache::describe()),
         format!("pipelines: compiled-pipeline cache {}", super::pipeline_cache::describe()),
     ]
