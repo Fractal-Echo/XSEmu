@@ -1,7 +1,7 @@
 //! Console values that differ from the PC's in enums both have, mapped onto the host's (facts note,
 //! section 5). Pure functions, tested on every platform.
 
-use crate::formats::xg_layout::{Desc, Hardware, Surface};
+use crate::formats::xg_layout::{DepthStencil, Desc, Hardware, Surface};
 
 /// The console's `PRESENT` resource state (the PC's is 0, which is also `COMMON`).
 pub const STATE_PRESENT: u32 = 0x0010_0000;
@@ -181,6 +181,15 @@ pub fn texture_surface(mut desc: Desc) -> Result<Surface, i32> {
     Surface::from_desc(&desc, Hardware::Lockhart)
 }
 
+/// A depth-stencil texture's size and alignment in title memory when [`texture_surface`] has no
+/// layout for it: its depth plane, stencil plane and HTILE as the console keeps them apart, where
+/// the host packs depth and stencil into one wider format (8 bytes a texel for a 32-bit depth with
+/// stencil). None for any other texture.
+pub fn depth_stencil_size(desc: Desc) -> Option<(u64, u64)> {
+    let planes = DepthStencil::size_only(&desc).ok()?;
+    Some((planes.size().next_multiple_of(0x1_0000), 0x1_0000))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,6 +206,33 @@ mod tests {
         let volume = |mips| texture_surface(Desc { layout: 261, ..texture(4, 64, 32, 16, mips) }).unwrap().size();
         assert_eq!(volume(0), volume(7));
         assert_eq!(whole.alignment(), Surface::from_desc(&texture(3, 256, 64, 1, 9), Hardware::Lockhart).unwrap().alignment());
+    }
+
+    #[test]
+    fn depth_stencil_textures_take_their_planes_size_not_a_packed_format() {
+        let depth = |width, height, format, flags| {
+            depth_stencil_size(Desc {
+                dimension: 3,
+                alignment: 0,
+                width,
+                height,
+                slices: 1,
+                mips: 1,
+                format,
+                samples: 1,
+                quality: 0,
+                layout: 0,
+                flags,
+            })
+        };
+        let texture_compatible = 0x80_0002;
+        assert_eq!(depth(1280, 720, 19, texture_compatible), Some((0x4d_0000, 0x1_0000)), "depth, stencil and HTILE");
+        assert_eq!(depth(1280, 720, 19, 0x8030_0006), Some((0x4b_0000, 0x1_0000)), "no HTILE");
+        assert_eq!(depth(3840, 2160, 19, 0x180_0002), Some((0x291_0000, 0x1_0000)));
+        assert_eq!(depth(1280, 720, 40, texture_compatible), Some((0x3e_0000, 0x1_0000)), "no stencil");
+        assert_eq!(depth(1280, 720, 118, texture_compatible), Some((0x2f_0000, 0x1_0000)), "16-bit depth with stencil");
+        assert_eq!(depth(1280, 720, 28, texture_compatible), None, "not a depth format");
+        assert_eq!(depth(1280, 720, 19, 0x1), None, "not a depth-stencil texture");
     }
 
     #[test]
