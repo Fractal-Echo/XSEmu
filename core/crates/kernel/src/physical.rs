@@ -45,8 +45,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
-    MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS,
-    PAGE_READWRITE, SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VIRTUAL_FREE_TYPE, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery,
+    MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, MemoryRegionInfo, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
+    PAGE_PROTECTION_FLAGS, PAGE_READWRITE, QueryVirtualMemoryInformation, SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VIRTUAL_FREE_TYPE,
+    VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery, WIN32_MEMORY_REGION_INFORMATION,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::PCWSTR;
@@ -404,12 +405,7 @@ impl Physical {
         let section = HANDLE(self.pools[&first].section as *mut c_void);
         self.unmap(at)?;
         let len = pages * PAGE;
-        let mut m = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: queries this process's own address space into `m`.
-        if unsafe { VirtualQuery(Some(at as *const c_void), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-            return Err(last_error());
-        }
-        if m.BaseAddress as u64 != at || m.RegionSize as u64 != len {
+        if placeholder_at(at)? != (at, len) {
             // SAFETY: splits [at, at + len) off the placeholder holding it.
             unsafe { VirtualFree(at as *mut c_void, len as usize, VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | 0x2)) }.map_err(|_| last_error())?;
         }
@@ -887,6 +883,25 @@ pub fn decommit(at: u64, len: u64) -> Result<(), u32> {
     done
 }
 
+/// The placeholder holding `at`, by its base and length. `VirtualQuery` can't say: it describes
+/// reserved pages from the page asked about to the end of the placeholder holding it.
+fn placeholder_at(at: u64) -> Result<(u64, u64), u32> {
+    let mut info = WIN32_MEMORY_REGION_INFORMATION::default();
+    // SAFETY: queries this process's own address space into `info`, of the size given.
+    unsafe {
+        QueryVirtualMemoryInformation(
+            GetCurrentProcess(),
+            at as *const c_void,
+            MemoryRegionInfo,
+            (&raw mut info).cast(),
+            size_of::<WIN32_MEMORY_REGION_INFORMATION>(),
+            None,
+        )
+    }
+    .map_err(|_| last_error())?;
+    Ok((info.AllocationBase as u64, info.RegionSize as u64))
+}
+
 /// Unmaps every view in a remappable reservation, then releases its placeholders, every piece.
 pub fn release(base: u64, len: u64) -> bool {
     let _ = decommit(base, len);
@@ -998,6 +1013,32 @@ pub(crate) mod tests {
         // SAFETY: the first page again, as written.
         assert_eq!(unsafe { ((at + 0x10) as *const u64).read_volatile() }, 0x1234);
 
+        assert!(release(at, 4 * PAGE));
+        assert_eq!(free(&pages), CLUSTER as usize);
+    }
+
+    /// A page is mapped at the end of a placeholder, or in its middle, as well as at its start: the
+    /// piece it replaces is split off whichever end it is at.
+    #[test]
+    fn a_page_maps_anywhere_in_a_placeholder() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::System::Memory::{MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, VirtualAlloc2};
+
+        let pages = allocate(CLUSTER, false, CLUSTER * PAGE).expect("a section");
+        // SAFETY: a placeholder of four pages, ours.
+        let at =
+            unsafe { VirtualAlloc2(None, None, (4 * PAGE) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None) } as u64;
+        assert_ne!(at, 0);
+        assert_eq!(placeholder_at(at + 3 * PAGE), Ok((at, 4 * PAGE)));
+        for i in [3, 1, 2, 0] {
+            map(at + i * PAGE, Some(pages[i as usize]), 1, PAGE_READWRITE.0, 0).expect("mapped");
+        }
+        for i in 0..4u64 {
+            // SAFETY: each page is a mapped view now, read-write.
+            unsafe { ((at + i * PAGE) as *mut u64).write_volatile(i + 1) };
+        }
+        // SAFETY: as above.
+        assert_eq!(unsafe { ((at + 3 * PAGE) as *const u64).read_volatile() }, 4);
         assert!(release(at, 4 * PAGE));
         assert_eq!(free(&pages), CLUSTER as usize);
     }
