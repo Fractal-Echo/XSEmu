@@ -915,6 +915,81 @@ mod resources {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// A texture whose pages the title unmaps between its fill's plan and its untile is filled with
+    /// zeros where they were, instead of the read faulting (run 331).
+    #[test]
+    fn a_texture_unmapped_while_its_fill_runs_is_filled_without_faulting() {
+        let Some(d) = title_device() else { return };
+        let desc = D3D12_RESOURCE_DESC { Width: 64, Height: 64, Flags: D3D12_RESOURCE_FLAG_NONE, ..target(1) };
+        let size = 0x10000;
+        let mut region = xsemu_memory::Region::reserve(None, size, xsemu_telemetry::Owner::TitleGraphics).unwrap();
+        region.commit(0, size, xsemu_memory::Protect::ReadWrite).unwrap();
+        // SAFETY: the region's committed pages.
+        unsafe { std::ptr::write_bytes(region.base() as *mut u8, 0x5a, size) };
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreatePlacedResourceX's shape, on memory we own, in PIXEL_SHADER_RESOURCE.
+        let texture = take(unsafe { f(d.as_raw(), region.base(), &desc, 0x80, std::ptr::null(), &IID_RESOURCE, &mut out) }, out);
+        let (base, len) = (region.base(), size as u64);
+        *crate::xs::fill::BETWEEN_PLAN_AND_UNTILE.lock().unwrap() = Some((
+            base,
+            Box::new(move || {
+                let mut old = windows::Win32::System::Memory::PAGE_PROTECTION_FLAGS::default();
+                // SAFETY: the test's own region, made unreadable as an unmap would.
+                unsafe {
+                    windows::Win32::System::Memory::VirtualProtect(
+                        base as *const c_void,
+                        len as usize,
+                        windows::Win32::System::Memory::PAGE_NOACCESS,
+                        &mut old,
+                    )
+                }
+                .unwrap();
+            }),
+        ));
+        let back = resources::committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(64 * 256), 0x400);
+        #[repr(C)]
+        struct Location {
+            resource: *mut c_void,
+            kind: u32,
+            pad: u32,
+            footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        }
+        run(&d, DIRECT, |l| {
+            transition(l, &texture, 0x80, 0x800);
+            let copy: unsafe extern "system" fn(*mut c_void, *const Location, u32, u32, u32, *const Location, *const c_void) =
+                call(l.as_raw(), "CopyTextureRegion");
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: 64,
+                    Height: 64,
+                    Depth: 1,
+                    RowPitch: 256,
+                },
+            };
+            let src = Location { resource: texture.as_raw(), kind: 0, pad: 0, footprint: Default::default() };
+            let dst = Location { resource: back.as_raw(), kind: 1, pad: 0, footprint };
+            // SAFETY: CopyTextureRegion's shape.
+            unsafe { copy(l.as_raw(), &dst, 0, 0, 0, &src, std::ptr::null()) };
+            transition(l, &texture, 0x800, 0x80);
+        });
+        assert!(crate::xs::fill::BETWEEN_PLAN_AND_UNTILE.lock().unwrap().is_none(), "the fill ran between plan and untile");
+        // SAFETY: a mapped readback buffer the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back), 64 * 256) };
+        assert!(got.iter().all(|&b| b == 0), "the unreadable pages are filled as zeros");
+        region.protect(0, size, xsemu_memory::Protect::ReadWrite).unwrap();
+    }
+
     /// A volume placed on title memory (the console's 4 KiB standard swizzle, layout 261) is filled mip by mip, each
     /// depth slice from where the console's layout put its elements.
     #[test]

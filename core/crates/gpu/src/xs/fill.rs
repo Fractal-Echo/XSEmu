@@ -266,6 +266,8 @@ impl Host {
         unsafe { upload.Map(0, None, Some(&mut at))? };
         // SAFETY: the mapping is `total` bytes and nothing else uses it until the copy is recorded.
         let out = unsafe { std::slice::from_raw_parts_mut(at.cast::<u8>(), total as usize) };
+        #[cfg(test)]
+        between_plan_and_untile(plans.iter().map(|(r, ..)| r.inner.address));
         let untiling = std::time::Instant::now();
         for (r, _, surface, footprints) in &plans {
             let copy = readable_copy(r.inner.address, surface.size());
@@ -385,6 +387,22 @@ fn plan(
         each.push((i, f, to));
     }
     Some((surface, each, end))
+}
+
+/// A test's step between a fill's plan and its untile, for the fill of the texture at its address.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+pub(super) static BETWEEN_PLAN_AND_UNTILE: std::sync::Mutex<Option<(u64, Box<dyn FnOnce() + Send>)>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn between_plan_and_untile(mut addresses: impl Iterator<Item = u64>) {
+    let mut step = BETWEEN_PLAN_AND_UNTILE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, _)) = &*step
+        && addresses.any(|a| a == *at)
+        && let Some((_, step)) = step.take()
+    {
+        step();
+    }
 }
 
 /// The `len` bytes at `address`, with zeros for the pages the Core can't read (not committed, or
