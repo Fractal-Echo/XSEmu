@@ -11,7 +11,26 @@ const LIST: usize = 12;
 
 pub fn sections() -> Vec<Section> {
     let _scope = xsemu_telemetry::alloc::owner_scope(xsemu_telemetry::Owner::Overlay);
-    vec![traps(), gpu_failures(), pipelines(), storage(), audio(), write_tracking(), page_remaps(), sources()]
+    let mut all: Vec<Section> = xsemu_input::script::status().map(|s| scripted_input(&s)).into_iter().collect();
+    all.extend([traps(), gpu_failures(), pipelines(), storage(), audio(), write_tracking(), page_remaps(), sources()]);
+    all
+}
+
+/// The input script, while one plays and after: first, so a grab of a scripted run shows it.
+fn scripted_input(s: &xsemu_input::script::Status) -> Section {
+    let state = if s.done { "finished" } else { "playing" };
+    let mut rows = vec![
+        Row::new("script", s.source.clone()),
+        Row::new("steps", format!("{} of {}", s.fired, s.steps)),
+        Row::new("inputs given", s.inputs.to_string()),
+    ];
+    if let Some(next) = &s.next {
+        rows.push(Row::new("next", next.clone()));
+    }
+    if let Some(last) = &s.last {
+        rows.push(Row::new("last", last.clone()));
+    }
+    section("Scripted input", format!("{state} · step {} of {}", s.fired, s.steps), rows)
 }
 
 fn section(name: &str, summary: String, rows: Vec<Row>) -> Section {
@@ -340,6 +359,23 @@ mod tests {
 
     fn find<'a>(sections: &'a [Section], name: &str) -> &'a Section {
         sections.iter().find(|s| s.name == name).unwrap()
+    }
+
+    #[test]
+    fn the_input_script_says_where_it_is() {
+        let s = xsemu_input::script::Status {
+            source: "menus.txt".into(),
+            fired: 2,
+            steps: 5,
+            inputs: 3,
+            next: Some("+2s pad A".into()),
+            last: Some("12.0 s: pad A down".into()),
+            done: false,
+        };
+        let section = scripted_input(&s);
+        assert_eq!((section.name.as_str(), section.summary.as_str()), ("Scripted input", "playing · step 2 of 5"));
+        assert!(section.rows.iter().any(|r| r.label == "next" && r.value == "+2s pad A"));
+        assert_eq!(scripted_input(&xsemu_input::script::Status { done: true, ..s }).summary, "finished · step 2 of 5");
     }
 
     #[test]
