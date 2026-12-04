@@ -36,7 +36,7 @@ impl Sample {
         }
     }
 
-    fn read(self, b: &[u8]) -> f32 {
+    pub(crate) fn read(self, b: &[u8]) -> f32 {
         match self {
             Sample::F32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
             Sample::I16 => f32::from(i16::from_le_bytes([b[0], b[1]])) / 32_768.0,
@@ -210,6 +210,18 @@ impl Stream {
             s.queue.push_back(out);
         }
         frames
+    }
+
+    /// Queues as many of `frames`, already stereo, as there is room for, and says how many that was.
+    /// The first two channel volumes apply to the left and right.
+    pub fn write_frames(&self, frames: &[[f32; 2]]) -> usize {
+        let _scope = owner_scope(Owner::Audio);
+        let mut s = self.state();
+        let n = frames.len().min(self.capacity.saturating_sub(s.queue.len()));
+        let left = s.gains.first().copied().unwrap_or(1.0);
+        let right = s.gains.get(1).copied().unwrap_or(left);
+        s.queue.extend(frames[..n].iter().map(|f| [f[0] * left, f[1] * right]));
+        n
     }
 
     /// Queues `frames` frames of silence, as many as there is room for.
