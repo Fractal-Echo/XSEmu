@@ -206,6 +206,10 @@ fn main_loop(
                 if let Err(e) = folder.and_then(|f| xsemu_shader::cache::set_folder(Some(f))) {
                     eprintln!("xsemu-core: gpu.shader_cache: {e}");
                 }
+                let folder = std::path::absolute(sandbox.join("xsemu-pipeline-cache"));
+                if let Err(e) = folder.and_then(|f| xsemu_gpu::xs::pipeline_cache::set_folder(Some(f))) {
+                    eprintln!("xsemu-core: gpu.shader_cache: {e}");
+                }
             }
             let window: Key<u32> = store.key("gpu.section_window").map_err(invalid)?;
             xsemu_gpu::xs::set_window(xsemu_gpu::SECTION_WINDOW_BYTES[store.get(window) as usize]);
