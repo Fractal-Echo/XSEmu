@@ -16,7 +16,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use super::{GraphicsRecipe, Stage, StageRecipe, Stages, compute_pipeline, graphics_root, host_root, kept, stream_pipeline, translated};
+use super::{
+    GraphicsRecipe, Stage, StageRecipe, Stages, compute_pipeline, drawn_topology, graphics_root, host_root, kept, stream_pipeline,
+    translated,
+};
 use crate::xs::capture::Pipeline;
 use crate::xs::com::downcast;
 use crate::xs::device::Device;
@@ -80,7 +83,7 @@ fn cost(device: &Device, file: &[u8]) -> Result<Cost, String> {
             let root = graphics_root(device).map_err(|hr| format!("the root signature: {hr:#x}"))?;
             let shaders: Vec<(Stage, &[u8])> = dxil.iter().map(|(s, d)| (*s, &d[..])).collect();
             let t = Instant::now();
-            let made = stream_pipeline(host, &root, &recipe.g, &shaders);
+            let made = stream_pipeline(host, &root, &drawn_topology(recipe.g, &recipe.stages), &shaders);
             let ms = t.elapsed().as_secs_f64() * 1e3;
             made.map_err(|(hr, why)| format!("{why} ({hr:#x})"))?;
             Ok((ms, dxil.iter().map(|(s, d)| (s.name(), d.len())).collect()))
