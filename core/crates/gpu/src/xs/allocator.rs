@@ -310,6 +310,28 @@ impl Blocks {
     }
 }
 
+/// A buffer placed on the `bytes` of title memory at `base` and registered.
+fn place(device: &ComPtr<Device>, base: u64, bytes: u64) -> windows::core::Result<ComPtr<Resource>> {
+    if !base.is_multiple_of(PAGE64K) {
+        return Err(windows::core::Error::new(windows::core::HRESULT(super::com::E_INVALIDARG), "memory not on a 64 KiB page"));
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let buffer = ComPtr::new(Resource::placed_at(device.clone(), base, desc, super::states::GENERIC_READ, None)?);
+    if !register(&buffer) {
+        return Err(windows::core::Error::new(windows::core::HRESULT(super::com::E_OUTOFMEMORY), "the GPU address directory is full"));
+    }
+    Ok(buffer)
+}
+
 /// Title memory the allocator hands out: from the title's allocator, under the D3D allocator id, write-combined, on a
 /// 64 KiB page, as the console's d3d12 takes its memory; else a committed region of the Core's own. A buffer is placed
 /// on all of it and registered, so the directory and the registry know it; dropped before its memory.
@@ -319,40 +341,28 @@ struct Placed {
 }
 
 enum Memory {
-    Title(title_alloc::Block),
-    Own(Region),
+    Title { _block: title_alloc::Block },
+    Own { _region: Region },
 }
 
 impl Placed {
+    /// `bytes` (a multiple of 64 KiB) of title memory with a buffer on it: the title's allocator's when a buffer can be
+    /// placed there, else the Core's own, named once with why.
     fn new(device: &ComPtr<Device>, bytes: u64) -> windows::core::Result<Placed> {
         let attributes = title_alloc::attributes(0, Pages::K64, ALLOCATOR_D3D, 16, MemoryType::GraphicsWriteCombine, false);
-        let memory = match title_alloc::alloc(bytes as usize, attributes) {
-            Some(block) if block.base().is_multiple_of(PAGE64K) => Memory::Title(block),
-            _ => {
-                let mut region = Region::reserve(None, bytes as usize, Owner::TitleGraphics)?;
-                region.commit(0, bytes as usize, Protect::ReadWrite)?;
-                Memory::Own(region)
+        if let Some(block) = title_alloc::alloc(bytes as usize, attributes) {
+            match place(device, block.base(), bytes) {
+                Ok(buffer) => return Ok(Placed { buffer, _memory: Memory::Title { _block: block } }),
+                Err(e) => super::failures::noted(
+                    "AllocateFromCommandAllocatorX (title memory a buffer can't be placed on: the Core's own instead)",
+                    || format!("{bytes:#x} bytes at {:#x}: {e}", block.base()),
+                ),
             }
-        };
-        let base = match &memory {
-            Memory::Title(block) => block.base(),
-            Memory::Own(region) => region.base(),
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: bytes,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let buffer = ComPtr::new(Resource::placed_at(device.clone(), base, desc, super::states::GENERIC_READ, None)?);
-        if !register(&buffer) {
-            return Err(windows::core::Error::new(windows::core::HRESULT(super::com::E_OUTOFMEMORY), "the GPU address directory is full"));
         }
-        Ok(Placed { buffer, _memory: memory })
+        let mut region = Region::reserve(None, bytes as usize, Owner::TitleGraphics)?;
+        region.commit(0, bytes as usize, Protect::ReadWrite)?;
+        let buffer = place(device, region.base(), bytes)?;
+        Ok(Placed { buffer, _memory: Memory::Own { _region: region } })
     }
 
     fn base(&self) -> u64 {
