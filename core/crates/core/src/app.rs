@@ -155,8 +155,8 @@ fn main_loop(
     let reserved = reserved.map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?;
     let game = opts.game.as_deref().zip(reserved);
     let label = if game.is_some() { "XSEmu Core" } else { "XSEmu Core harness" };
-    let window =
-        Window::open(opts.host_hwnd, label).map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?;
+    let window = Window::open(opts.host_hwnd, label, store.get(store.key::<bool>("window.maximized").map_err(invalid)?))
+        .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?;
     send(protocol::hello(
         std::process::id(),
         env!("CARGO_PKG_VERSION"),

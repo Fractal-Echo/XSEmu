@@ -49,11 +49,14 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn open(parent: Option<isize>, title: &str) -> std::io::Result<Window> {
+    /// A child of `parent`, the launcher's view, or a top-level window of its own, made maximized
+    /// when `maximized` says so (a creation style only: nothing shows, raises or focuses it).
+    pub fn open(parent: Option<isize>, title: &str, maximized: bool) -> std::io::Result<Window> {
         let (tx, events) = channel();
         let (hwnd_tx, hwnd_rx) = channel();
         let title = title.to_owned();
-        let thread = thread::spawn("shell/window", Role::Window, move || run(parent.map(|p| HWND(p as *mut _)), &title, tx, hwnd_tx))?;
+        let thread =
+            thread::spawn("shell/window", Role::Window, move || run(parent.map(|p| HWND(p as *mut _)), &title, maximized, tx, hwnd_tx))?;
         let hwnd = hwnd_rx.recv().map_err(|_| std::io::Error::other("the window thread ended before making a window"))?;
         let hwnd = hwnd.ok_or_else(|| std::io::Error::other("CreateWindowExW failed"))?;
         Ok(Window { hwnd, events, thread: Some(thread) })
@@ -98,7 +101,7 @@ impl Drop for Window {
     }
 }
 
-fn run(parent: Option<HWND>, title: &str, tx: Sender<Event>, hwnd_tx: Sender<Option<isize>>) {
+fn run(parent: Option<HWND>, title: &str, maximized: bool, tx: Sender<Event>, hwnd_tx: Sender<Option<isize>>) {
     // SAFETY: registering a class and creating a window on this thread, then pumping its messages.
     unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
@@ -124,7 +127,10 @@ fn run(parent: Option<HWND>, title: &str, tx: Sender<Event>, hwnd_tx: Sender<Opt
                 let (x, y, w, h) = letterbox(pw, ph, ASPECT);
                 (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, x, y, w.max(1), h.max(1))
             }
-            None => (WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, SIZE.0, SIZE.1),
+            None => {
+                let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE | if maximized { WS_MAXIMIZE } else { WINDOW_STYLE(0) };
+                (style, CW_USEDEFAULT, CW_USEDEFAULT, SIZE.0, SIZE.1)
+            }
         };
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -319,7 +325,7 @@ mod tests {
     #[test]
     fn with_a_host_the_window_is_its_child_and_never_top_level() {
         let (parent, thread, pump) = host();
-        let window = Window::open(Some(parent), "XSEmu Core").unwrap();
+        let window = Window::open(Some(parent), "XSEmu Core", true).unwrap();
         // SAFETY: queries of the windows just made.
         unsafe {
             assert_eq!(GetParent(window.hwnd()).map(|p| p.0 as isize), Ok(parent));
@@ -333,7 +339,7 @@ mod tests {
     #[test]
     fn the_window_closes_when_its_host_goes() {
         let (parent, thread, pump) = host();
-        let window = Window::open(Some(parent), "XSEmu Core").unwrap();
+        let window = Window::open(Some(parent), "XSEmu Core", true).unwrap();
         // SAFETY: asks the host's thread to close it; a static control's default handling destroys it.
         let _ = unsafe { PostMessageW(Some(HWND(parent as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -349,11 +355,19 @@ mod tests {
 
     #[test]
     fn without_a_host_the_window_is_top_level() {
-        let window = Window::open(None, "XSEmu Core").unwrap();
+        let window = Window::open(None, "XSEmu Core", false).unwrap();
         // SAFETY: queries of the window just made.
         unsafe {
             assert!(GetParent(window.hwnd()).is_err());
             assert_eq!(GetAncestor(window.hwnd(), GA_ROOT), window.hwnd());
+            assert!(!IsZoomed(window.hwnd()).as_bool());
         }
+    }
+
+    #[test]
+    fn a_top_level_window_can_be_made_maximized() {
+        let window = Window::open(None, "XSEmu Core", true).unwrap();
+        // SAFETY: a query of the window just made.
+        assert!(unsafe { IsZoomed(window.hwnd()) }.as_bool(), "made with WS_MAXIMIZE");
     }
 }
