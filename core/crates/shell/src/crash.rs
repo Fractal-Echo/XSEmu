@@ -282,8 +282,14 @@ mod win {
             thread: thread_name(),
         };
         report(code, &fault.to_string());
-        if let Some(what) = super::thrown(&record.ExceptionInformation[..count], read_own) {
-            eprintln!("xsemu-core: crash: threw {what}");
+        let params = &record.ExceptionInformation[..count];
+        match super::thrown(params, read_own) {
+            Some(what) => eprintln!("xsemu-core: crash: threw {what}"),
+            None if code == 0xE06D_7363 => {
+                let raw: Vec<String> = params.iter().map(|p| format!("0x{p:x}")).collect();
+                eprintln!("xsemu-core: crash: threw something its record doesn't describe: {}", raw.join(" "));
+            }
+            None => {}
         }
         // SAFETY: the context the system passed, valid for the call.
         if let Some(context) = unsafe { info.as_ref().and_then(|i| i.ContextRecord.as_ref()) } {
