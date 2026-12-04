@@ -24,8 +24,8 @@ use windows::Win32::Foundation::{HANDLE, SetLastError, WIN32_ERROR};
 use windows::Win32::System::Memory::{
     GetProcessHeap, HEAP_FLAGS, HeapAlloc, HeapCreate, HeapFree, HeapSize, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
     MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
-    MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, VIRTUAL_ALLOCATION_TYPE,
-    VIRTUAL_FREE_TYPE, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery, VirtualQueryEx,
+    MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
+    VIRTUAL_ALLOCATION_TYPE, VIRTUAL_FREE_TYPE, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery, VirtualQueryEx,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessId};
 use xsemu_memory::console::ConsoleProtect;
@@ -416,8 +416,13 @@ extern "system" fn virtual_protect(address: *const c_void, size: usize, new: u32
         let Ok(before) = watch::virtual_protect(at, len, new) else { return 0 };
         first.get_or_insert(before);
     }
+    let reserved = {
+        let all = reservations();
+        holding(&all, start).map(|b| all[&b].protect)
+    };
+    let first = first.unwrap_or_default();
     // SAFETY: the title's out-parameter, checked non-null.
-    unsafe { old.write(first.unwrap_or_default()) };
+    unsafe { old.write(reserved.map_or(first, |r| title_cpu(r, first))) };
     1
 }
 
@@ -539,8 +544,15 @@ extern "system" fn xmem_virtual_query(process: isize, address: *const c_void, ou
 /// GPU access) from the reservation. Graphics memory reserved with no CPU access keeps none.
 fn current_protect(reserved: u32, host: u32) -> u32 {
     const HOST: u32 = 0x1ff;
-    let cpu = if reserved & 0xff == 0 { 0 } else { host & HOST };
+    let cpu = if reserved & 0xff == 0 { 0 } else { title_cpu(reserved, host & HOST) };
     cpu | (reserved & !HOST)
+}
+
+/// The CPU protection the title gave pages the host holds at `host`: the reservation's own where
+/// the Core widened it (memory the CPU can't access but the GPU reads is readable to the Core).
+fn title_cpu(reserved: u32, host: u32) -> u32 {
+    let widened = ConsoleProtect::parse(reserved).is_some_and(|p| p.host & 0xff != reserved & 0xff);
+    if widened && host == PAGE_READWRITE.0 { reserved & 0xff } else { host }
 }
 
 type AllocRoutine = unsafe extern "system" fn(usize, u64) -> *mut c_void;
@@ -1046,6 +1058,23 @@ mod tests {
         assert_eq!(class(wc), Some(Class::WriteCombined));
         assert_eq!(query(wc).protect, RW | WRITECOMBINE | GPU_RW);
         assert_eq!(virtual_free(wc as *mut c_void, 0, MEM_RELEASE.0), 1);
+    }
+
+    /// Memory the CPU can't access but the GPU reads is readable to the Core, and the title still
+    /// sees the protection it asked for.
+    #[test]
+    fn gpu_read_memory_with_no_cpu_access_reads_back_as_the_title_asked() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let at = xmem_virtual_alloc(std::ptr::null_mut(), 0x1_0000, MEM_RESERVE.0 | MEM_COMMIT.0, XMEM_GRAPHICS, 0x01 | GPU_RW) as u64;
+        assert_ne!(at, 0);
+        assert_eq!(query(at).protect, 0x01 | GPU_RW);
+        // SAFETY: the Core can read it.
+        assert_eq!(unsafe { std::ptr::read_volatile(at as *const u8) }, 0);
+        let mut was = 0;
+        assert_eq!(virtual_protect(at as *const c_void, 0x1000, 0x02, &mut was), 1);
+        assert_eq!(was, 0x01, "the old protection is the title's");
+        assert_eq!(query(at).protect, 0x02 | GPU_RW);
+        assert_eq!(virtual_free(at as *mut c_void, 0, MEM_RELEASE.0), 1);
     }
 
     #[test]
