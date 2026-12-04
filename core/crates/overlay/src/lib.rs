@@ -35,6 +35,14 @@ pub const SETTINGS: &[Def] = &[
         kind: Kind::Bool { default: false },
         apply: Apply::Restart,
     },
+    Def {
+        id: "overlay.start_panel",
+        group: "Overlay",
+        label: "Open panel at start",
+        help: "all: every panel starts open. Another: only that one starts open and the rest show just their one-line summaries, so it fits on screen (for a frame grab of one panel).",
+        kind: Kind::Choice { options: ui::PANELS, default: 0 },
+        apply: Apply::Restart,
+    },
 ];
 
 /// Platform-neutral input, in physical pixels of the Core's window.
@@ -104,6 +112,8 @@ pub struct Overlay {
     store: Arc<Store>,
     scale: xsemu_settings::Key<f64>,
     visible: bool,
+    /// The one panel that starts open (`overlay.start_panel`), or every one.
+    focus: Option<&'static str>,
     events: Vec<egui::Event>,
     pointer: Option<egui::Pos2>,
     started: Instant,
@@ -116,9 +126,10 @@ impl Overlay {
     pub fn new(store: Arc<Store>) -> Result<Overlay, xsemu_settings::Error> {
         let scale = store.key("overlay.scale")?;
         let visible = store.get(store.key::<bool>("overlay.open")?);
+        let focus = ui::PANEL_NAMES[store.get(store.key::<u32>("overlay.start_panel")?) as usize];
         let ctx = egui::Context::default();
         ctx.set_visuals(egui::Visuals::dark());
-        Ok(Overlay { ctx, store, scale, visible, events: Vec::new(), pointer: None, started: Instant::now(), build_ms: 0.0 })
+        Ok(Overlay { ctx, store, scale, visible, focus, events: Vec::new(), pointer: None, started: Instant::now(), build_ms: 0.0 })
     }
 
     pub fn visible(&self) -> bool {
@@ -209,7 +220,8 @@ impl Overlay {
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
         let store = self.store.clone();
         let build_ms = self.build_ms;
-        let out = self.ctx.run_pass(raw, |ctx| ui::panels(ctx, &store, snapshot, info, build_ms));
+        let focus = self.focus;
+        let out = self.ctx.run_pass(raw, |ctx| ui::panels(ctx, &store, snapshot, info, build_ms, focus));
         let textures = out.textures_delta;
         let primitives = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         self.build_ms = started.elapsed().as_secs_f32() * 1000.0;
@@ -285,7 +297,7 @@ mod tests {
         };
         let store = o.store.clone();
         let s = Snapshot { queues: vec![xsemu_telemetry::gpu::QueueLoad { name: "direct0".into(), load: 0.25 }], ..Snapshot::default() };
-        let mut out = o.ctx.run_pass(raw, |ctx| ui::panels(ctx, &store, &s, &info(), 0.0));
+        let mut out = o.ctx.run_pass(raw, |ctx| ui::panels(ctx, &store, &s, &info(), 0.0, o.focus));
         out.textures_delta.clear();
         out
     }
@@ -323,6 +335,28 @@ mod tests {
         assert!(tall.height() > 600.0 && tall.bottom() <= 720.0, "{tall:?}");
         let short = rect(400.0);
         assert!(short.bottom() <= 400.0, "a short view scrolls instead: {short:?}");
+    }
+
+    /// With one panel chosen to start open, it is drawn whole and the others only as their headers.
+    #[test]
+    fn a_start_panel_opens_alone() {
+        let drawn = |panel: u32| {
+            let s = store();
+            s.set("overlay.start_panel", xsemu_settings::Value::Choice(panel), xsemu_settings::Source::File).unwrap();
+            let o = Overlay::new(s).unwrap();
+            pass(&o, 1280.0, 720.0);
+            let mut found = Vec::new();
+            for c in pass(&o, 1280.0, 720.0).shapes {
+                texts(&c.shape, &mut found);
+            }
+            found.into_iter().map(|(_, t)| t).collect::<Vec<_>>()
+        };
+        let all = drawn(0);
+        assert!(all.iter().any(|t| t == "kernel32 GetThing x3") && all.iter().any(|t| t.starts_with("process: commit")), "all open");
+        let memory = drawn(ui::PANELS.iter().position(|&p| p == "memory").unwrap() as u32);
+        assert!(memory.iter().any(|t| t.starts_with("process: commit")), "the memory panel is open");
+        assert!(memory.iter().any(|t| t == "Title"), "the Title panel's header is drawn");
+        assert!(!memory.iter().any(|t| t == "kernel32 GetThing x3"), "but not its rows");
     }
 
     #[test]

@@ -46,7 +46,9 @@
 //! root constants in those up to the next parameter's; a static sampler's words are in the code.
 
 use super::graphics::{DepthStencil, Face, Graphics, Rasterizer, TargetBlend};
-use xsemu_shader::container::native::{ComputeIo, ExportFormat, PsInput, ResourceKind, RootParam, RootType, Usage, UsedResource, VsOutput};
+use xsemu_shader::container::native::{
+    ComputeIo, ExportFormat, MeshIo, PsInput, ResourceKind, RootParam, RootType, Usage, UsedResource, VsOutput,
+};
 use xsemu_shader::container::{HwStage, NativeProgram, StageIo, Wave};
 use xsemu_shader::ir::Program;
 use xsemu_shader::isa::Fields;
@@ -216,20 +218,46 @@ pub struct GraphicsDesc {
     pub pipeline: Block,
     pub pixel: StageBlocks,
     pub vertex: StageBlocks,
-    /// The GS, ES, HS and LS stages and the fetch shader, which the Core doesn't build yet: refused by name.
+    /// The GS, ES, HS and LS stages and the fetch shader. A GS stage without a vertex program is a mesh program
+    /// ([`GraphicsDesc::mesh`]); the rest the Core doesn't build yet: refused by name.
     pub others: [StageBlocks; 5],
 }
 
 impl GraphicsDesc {
+    /// The mesh program's blocks: the GS stage's, in a pipeline with no vertex program. The console's GPU runs a mesh
+    /// shader as an NGG primitive shader in the GS stage.
+    pub fn mesh(&self) -> Option<StageBlocks> {
+        (self.vertex == StageBlocks::default() && self.others[0] != StageBlocks::default()).then_some(self.others[0])
+    }
+
     /// The first stage the Core doesn't build that the pipeline has, by name.
     pub fn unbuilt(&self) -> Option<&'static str> {
         const NAMES: [&str; 5] = ["a geometry program", "an export program", "a hull program", "a local program", "a fetch program"];
-        self.others.iter().zip(NAMES).find(|(s, _)| **s != StageBlocks::default()).map(|(_, name)| name)
+        let skip = usize::from(self.mesh().is_some());
+        self.others.iter().zip(NAMES).skip(skip).find(|(s, _)| **s != StageBlocks::default()).map(|(_, name)| name)
     }
 }
 
 /// The register block's fixed part; each pixel input's SPI_PS_INPUT_CNTL follows it.
 const GRAPHICS_REGISTERS: usize = 0x170;
+/// A mesh pipeline's register block (the NGG block) is the PS+VS block with the GS stage's registers, [`NGG_SECTION`]
+/// bytes, at [`NGG_AT`]: every register from there on is that much further in.
+const NGG_AT: usize = 0x58;
+const NGG_SECTION: usize = 0x54;
+/// Byte offsets of the GS section's registers in the NGG block.
+mod ngg {
+    pub const GS_RSRC1: usize = 0x60;
+    pub const GS_RSRC2: usize = 0x64;
+    /// VGT_GS_ONCHIP_CNTL: ES_VERTS_PER_SUBGRP (bits 0-10), GS_PRIMS_PER_SUBGRP (11-21), GS_INST_PRIMS_IN_SUBGRP
+    /// (22-31).
+    pub const ONCHIP: usize = 0x70;
+    /// GE_MAX_OUTPUT_PER_SUBGROUP: MAX_VERTS_PER_SUBGROUP (bits 0-10).
+    pub const MAX_OUTPUT: usize = 0x74;
+    /// GE_NGG_SUBGRP_CNTL: PRIM_AMP_FACTOR (bits 0-8), THDS_PER_SUBGRP (10-18).
+    pub const SUBGRP_CNTL: usize = 0x78;
+    /// VGT_GS_OUT_PRIM_TYPE: 1 line strips, 2 triangle strips.
+    pub const OUT_PRIM_TYPE: usize = 0x88;
+}
 const GRAPHICS_RECORD: u32 = 2;
 const GRAPHICS_HEADER: usize = 4;
 /// Byte offsets of the registers in a graphics pipeline's register block.
@@ -294,53 +322,51 @@ const INPUT_ATTR1: u32 = 1 << 25;
 /// `exp param0`.
 const PARAM0: u8 = 32;
 
-/// What a serialized graphics pipeline holds: its two programs, which pixel input row each vertex parameter feeds, and
-/// the pipeline state (whose `vs` and `ps` the caller fills).
+/// The program a serialized graphics pipeline makes its primitives with: its (code, metadata).
+#[derive(Clone, Copy, Debug)]
+pub enum Primitive<'a> {
+    /// A vertex program, its registers in the PS+VS block.
+    Vertex(&'a [u8], &'a [u8]),
+    /// A mesh program, its registers in the NGG block.
+    Mesh(&'a [u8], &'a [u8]),
+}
+
+/// What a serialized graphics pipeline holds: its two programs, which pixel input row each vertex or mesh parameter
+/// feeds, and the pipeline state (whose `vs`, `mesh` and `ps` the caller fills).
 #[derive(Debug)]
 pub struct GraphicsPipeline {
-    pub vertex: NativeProgram,
+    /// The vertex program, or the mesh program.
+    pub primitive: NativeProgram,
     /// `None` for a pipeline with no pixel program, such as one that only writes depth.
     pub pixel: Option<NativeProgram>,
     pub params: Vec<(u8, u8)>,
     pub state: Graphics,
 }
 
-/// The programs and state of a serialized graphics pipeline. `vertex` and `pixel` are each stage's (code, metadata),
-/// `pixel` `None` for a pipeline without one.
+/// The programs and state of a serialized graphics pipeline. `primitive` and `pixel` are each stage's (code,
+/// metadata), `pixel` `None` for a pipeline without one.
 pub fn graphics(
     registers: &[u8],
     pipeline: &[u8],
-    vertex: (&[u8], &[u8]),
+    primitive: Primitive<'_>,
     pixel: Option<(&[u8], &[u8])>,
 ) -> Result<GraphicsPipeline, String> {
-    let fixed = registers.get(at::PS_IN_CONTROL..at::PS_IN_CONTROL + 4).filter(|_| registers.len() >= GRAPHICS_REGISTERS);
+    let mesh = matches!(primitive, Primitive::Mesh(..));
+    let shift = |at: usize| if mesh && at >= NGG_AT { at + NGG_SECTION } else { at };
+    let fixed_bytes = shift(GRAPHICS_REGISTERS);
+    let fixed = registers.get(shift(at::PS_IN_CONTROL)..shift(at::PS_IN_CONTROL) + 4).filter(|_| registers.len() >= fixed_bytes);
     let fixed = fixed.ok_or_else(|| format!("registers of {:#x} bytes", registers.len()))?;
     let count = (u32::from_le_bytes(fixed.try_into().expect("4 bytes")) & 0x3F) as usize;
-    let expected = GRAPHICS_REGISTERS + 4 * count.next_multiple_of(2) + 12;
+    let expected = fixed_bytes + 4 * count.next_multiple_of(2) + 12;
     if registers.len() != expected {
         return Err(format!("registers of {:#x} bytes, not {expected:#x} for {count} pixel inputs", registers.len()));
     }
-    let r = |at: usize| u32::from_le_bytes(registers[at..at + 4].try_into().expect("in the block"));
+    let raw = |at: usize| u32::from_le_bytes(registers[at..at + 4].try_into().expect("in the block"));
+    let r = |at: usize| raw(shift(at));
     let wave = |w32: bool| if w32 { Wave::W32 } else { Wave::W64 };
-    let vs_code = stage_code(vertex.0)?;
-    let (vs_rsrc1, vs_rsrc2) = (r(at::VS_RSRC1), r(at::VS_RSRC2));
-    let vs_wave = wave(r(at::STAGES) & VS_W32 != 0);
-    let outputs = exported_params(&vs_code, vs_wave)?;
-    let (vs_used, vs_layout) = stage_tables(vertex.1, vs_rsrc2)?;
-    let mut vertex = NativeProgram {
-        stage: HwStage::Vs,
-        wave: vs_wave,
-        vgprs: vgprs(vs_rsrc1, vs_wave),
-        sgprs: 106,
-        lds_bytes: 0,
-        layout: vs_layout,
-        used: vs_used,
-        io: StageIo::Vs {
-            inputs: Vec::new(),
-            outputs: outputs.iter().map(|&(param, _)| vs_output(param)).collect(),
-            clip_cntl: Some(r(at::VS_OUT_CNTL)),
-        },
-        code: vs_code,
+    let (mut vertex, outputs) = match primitive {
+        Primitive::Vertex(code, metadata) => vertex_program(code, metadata, wave(r(at::STAGES) & VS_W32 != 0), &r)?,
+        Primitive::Mesh(code, metadata) => mesh_program(code, metadata, &raw, r(at::VS_OUT_CNTL))?,
     };
     let (ps_rsrc1, ps_rsrc2, control) = (r(at::PS_RSRC1), r(at::PS_RSRC2), r(at::PS_IN_CONTROL));
     let ps_wave = wave(control & PS_W32 != 0);
@@ -352,10 +378,9 @@ pub fn graphics(
         if cntl & !(INPUT_OFFSET | INPUT_FLAT | INPUT_FP16 | INPUT_ATTR0 | INPUT_ATTR1) != 0 || param >= 0x20 {
             return Err(format!("pixel input {n}'s SPI_PS_INPUT_CNTL {cntl:#x}, which the Core doesn't read yet"));
         }
-        let &(_, mask) = outputs
-            .iter()
-            .find(|&&(p, _)| p == param)
-            .ok_or_else(|| format!("the pixel program reads parameter {param}, which the vertex program doesn't export"))?;
+        let &(_, mask) = outputs.iter().find(|&&(p, _)| p == param).ok_or_else(|| {
+            format!("the pixel program reads parameter {param}, which the {} program doesn't export", if mesh { "mesh" } else { "vertex" })
+        })?;
         if params.iter().any(|&(p, _)| p == param) {
             return Err(format!("two pixel inputs read parameter {param}"));
         }
@@ -375,10 +400,90 @@ pub fn graphics(
     let pixel = pixel.map(|pixel| pixel_program(pixel, ps_wave, ps_rsrc1, ps_rsrc2, inputs, &r)).transpose()?;
     let (mut state, elements) = pipeline_state(pipeline)?;
     fixed_function(&r, &mut state)?;
-    if elements > 0 {
-        vertex.layout = driver_sgprs(&vertex.layout, vs_rsrc2)?;
+    match (elements > 0, mesh) {
+        (true, true) => return Err(format!("a mesh pipeline with an input layout of {elements} elements")),
+        (true, false) => vertex.layout = driver_sgprs(&vertex.layout, r(at::VS_RSRC2))?,
+        (false, _) => {}
     }
-    Ok(GraphicsPipeline { vertex, pixel, params, state })
+    Ok(GraphicsPipeline { primitive: vertex, pixel, params, state })
+}
+
+/// The vertex program of a PS+VS block, from its (code, metadata), its wave and the registers `r` gives, and the
+/// parameters it exports with their components.
+fn vertex_program(code: &[u8], metadata: &[u8], wave: Wave, r: &impl Fn(usize) -> u32) -> Result<(NativeProgram, Vec<(u8, u8)>), String> {
+    let code = stage_code(code)?;
+    let (rsrc1, rsrc2) = (r(at::VS_RSRC1), r(at::VS_RSRC2));
+    let outputs = exported_params(&code, HwStage::Vs, wave)?;
+    let (used, layout) = stage_tables(metadata, rsrc2)?;
+    let program = NativeProgram {
+        stage: HwStage::Vs,
+        wave,
+        vgprs: vgprs(rsrc1, wave),
+        sgprs: 106,
+        lds_bytes: 0,
+        layout,
+        used,
+        io: StageIo::Vs {
+            inputs: Vec::new(),
+            outputs: outputs.iter().map(|&(param, _)| vs_output(param)).collect(),
+            clip_cntl: Some(r(at::VS_OUT_CNTL)),
+        },
+        code,
+    };
+    Ok((program, outputs))
+}
+
+/// The mesh program of an NGG block, and the parameters it exports with their components, from its (code, metadata), the GS section's registers `raw` gives (by their offsets in
+/// the block) and PA_CL_VS_OUT_CNTL. The subgroup's lanes are the most of its vertices and primitives
+/// (VGT_GS_ONCHIP_CNTL), its declared most vertices are MAX_VERTS_PER_SUBGROUP, its most primitives PRIM_AMP_FACTOR,
+/// its topology VGT_GS_OUT_PRIM_TYPE's, and its LDS SPI_SHADER_PGM_RSRC2_GS's LDS_SIZE (512-byte granules). It runs
+/// in 64-lane waves: every captured mesh program counts its lanes by 64, and the register that would name 32-lane
+/// waves isn't located. Refused by name: instanced primitives (GS_INST_PRIMS_IN_SUBGRP past GS_PRIMS_PER_SUBGRP),
+/// GE_NGG_SUBGRP_CNTL with other than PRIM_AMP_FACTOR, and a topology other than line or triangle strips.
+fn mesh_program(
+    code: &[u8],
+    metadata: &[u8],
+    raw: &impl Fn(usize) -> u32,
+    clip_cntl: u32,
+) -> Result<(NativeProgram, Vec<(u8, u8)>), String> {
+    let wave = Wave::W64;
+    let code = stage_code(code)?;
+    let (rsrc1, rsrc2) = (raw(ngg::GS_RSRC1), raw(ngg::GS_RSRC2));
+    let onchip = raw(ngg::ONCHIP);
+    let (verts, prims, instanced) = (onchip & 0x7FF, (onchip >> 11) & 0x7FF, onchip >> 22);
+    if instanced != prims {
+        return Err(format!("VGT_GS_ONCHIP_CNTL {onchip:#x}: {instanced} instanced primitives of {prims}"));
+    }
+    let subgroup = raw(ngg::SUBGRP_CNTL);
+    if subgroup & !0x1FF != 0 {
+        return Err(format!("GE_NGG_SUBGRP_CNTL {subgroup:#x}, which the Core doesn't read yet"));
+    }
+    let topology = match raw(ngg::OUT_PRIM_TYPE) {
+        1 => 1,
+        2 => 2,
+        t => return Err(format!("a mesh program of VGT_GS_OUT_PRIM_TYPE {t}")),
+    };
+    let outputs = exported_params(&code, HwStage::Ms, wave)?;
+    let (used, layout) = stage_tables(metadata, rsrc2)?;
+    let program = NativeProgram {
+        stage: HwStage::Ms,
+        wave,
+        vgprs: vgprs(rsrc1, wave),
+        sgprs: 106,
+        lds_bytes: ((rsrc2 >> 19) & 0xFF) * 512,
+        layout,
+        used,
+        io: StageIo::Ms(MeshIo {
+            outputs: outputs.iter().map(|&(param, _)| vs_output(param)).collect(),
+            clip_cntl,
+            threads: verts.max(prims),
+            max_vertices: raw(ngg::MAX_OUTPUT) & 0x7FF,
+            max_primitives: subgroup & 0x1FF,
+            topology,
+        }),
+        code,
+    };
+    Ok((program, outputs))
 }
 
 /// The pixel program of a serialized pipeline: its (code, metadata) and the registers `r` gives.
@@ -610,10 +715,11 @@ fn stage_tables(metadata: &[u8], rsrc2: u32) -> Result<(Vec<UsedResource>, Vec<R
     Ok((used, layout))
 }
 
-/// The parameters a vertex program exports (`exp param<n>`), each with the components it writes, from the
+/// The parameters a vertex or mesh program exports (`exp param<n>`), each with the components it writes, from the
 /// instructions its control flow reaches.
-fn exported_params(code: &[u32], wave: Wave) -> Result<Vec<(u8, u8)>, String> {
-    let program = Program::build(code, HwStage::Vs, wave).map_err(|e| format!("the vertex program: {e:?}"))?;
+fn exported_params(code: &[u32], stage: HwStage, wave: Wave) -> Result<Vec<(u8, u8)>, String> {
+    let program = Program::build(code, stage, wave)
+        .map_err(|e| format!("the {} program: {e:?}", if stage == HwStage::Ms { "mesh" } else { "vertex" }))?;
     let mut params: Vec<(u8, u8)> = Vec::new();
     for inst in program.blocks.iter().flat_map(|b| &b.insts) {
         if let Fields::Exp(e) = &inst.fields
@@ -869,12 +975,12 @@ pub(crate) mod tests {
     #[test]
     fn a_serialized_graphics_pipeline_gives_its_programs_their_link_and_its_state() {
         let (vs, ps, meta) = (bytes(&VS_CODE), bytes(&PS_CODE), bytes(&STAGE_METADATA));
-        let g = graphics(&graphics_registers(), &pipeline_words(0x13), (&vs, &meta), Some((&ps, &meta))).unwrap();
-        assert_eq!((g.vertex.stage, g.vertex.wave, g.vertex.vgprs), (HwStage::Vs, Wave::W64, 8));
+        let g = graphics(&graphics_registers(), &pipeline_words(0x13), Primitive::Vertex(&vs, &meta), Some((&ps, &meta))).unwrap();
+        assert_eq!((g.primitive.stage, g.primitive.wave, g.primitive.vgprs), (HwStage::Vs, Wave::W64, 8));
         let pixel = g.pixel.as_ref().unwrap();
         assert_eq!((pixel.stage, pixel.wave, pixel.vgprs), (HwStage::Ps, Wave::W64, 12));
-        assert_eq!(g.vertex.io, StageIo::Vs { inputs: Vec::new(), outputs: vec![vs_output(0)], clip_cntl: Some(0x0140_0101) });
-        let roots: Vec<_> = g.vertex.layout.iter().map(|p| (p.root, p.user_data, p.sgprs)).collect();
+        assert_eq!(g.primitive.io, StageIo::Vs { inputs: Vec::new(), outputs: vec![vs_output(0)], clip_cntl: Some(0x0140_0101) });
+        let roots: Vec<_> = g.primitive.layout.iter().map(|p| (p.root, p.user_data, p.sgprs)).collect();
         assert_eq!(roots, vec![(RootType::VertexBuffers, 0, 2), (RootType::BaseVertex, 2, 1)], "the input layout's fetch");
         let StageIo::Ps { inputs, input_addr, db_shader_control, patches, exports } = &pixel.io else { panic!("{:?}", pixel.io) };
         assert_eq!(exports[..2], [ExportFormat::Fp16, ExportFormat::Zero], "target 0's from SPI_SHADER_COL_FORMAT");
@@ -889,6 +995,61 @@ pub(crate) mod tests {
         );
     }
 
+    /// [`graphics_registers`] as an NGG block: the GS section in at 0x58, a 128-lane subgroup of at most 128 vertices
+    /// and 128 triangles, 512 bytes of LDS.
+    pub(crate) fn ngg_registers() -> Vec<u8> {
+        let mut r = graphics_registers();
+        r.splice(NGG_AT..NGG_AT, std::iter::repeat_n(0, NGG_SECTION));
+        for (at, word) in [
+            (ngg::GS_RSRC1, 0x002C_0041),
+            (ngg::GS_RSRC2, 0x12 | 1 << 19),
+            (ngg::ONCHIP, 0x2004_0080),
+            (ngg::MAX_OUTPUT, 0x80),
+            (ngg::SUBGRP_CNTL, 0x80),
+            (ngg::OUT_PRIM_TYPE, 2),
+        ] {
+            put(&mut r, at, word);
+        }
+        r
+    }
+
+    #[test]
+    fn a_serialized_mesh_pipeline_reads_its_limits_from_the_ngg_block() {
+        let (ms, ps, meta) = (bytes(&VS_CODE), bytes(&PS_CODE), bytes(&STAGE_METADATA));
+        let mut words = pipeline_words(3);
+        put(&mut words, at::ELEMENTS, 0);
+        words.truncate(at::ELEMENTS + 4);
+        let mesh = |r: &[u8], w: &[u8]| graphics(r, w, Primitive::Mesh(&ms, &meta), Some((&ps, &meta)));
+        let g = mesh(&ngg_registers(), &words).unwrap();
+        let p = &g.primitive;
+        assert_eq!((p.stage, p.wave, p.vgprs, p.lds_bytes), (HwStage::Ms, Wave::W64, 8, 512));
+        let expected = MeshIo {
+            outputs: vec![vs_output(0)],
+            clip_cntl: 0x0140_0101,
+            threads: 128,
+            max_vertices: 128,
+            max_primitives: 128,
+            topology: 2,
+        };
+        assert_eq!(p.io, StageIo::Ms(expected));
+        assert_eq!(p.layout, Vec::new(), "no driver SGPRs");
+        assert_eq!(g.params, vec![(0, 0)]);
+        let StageIo::Ps { inputs, input_addr, .. } = &g.pixel.as_ref().unwrap().io else { panic!("pixel io") };
+        assert_eq!((inputs.len(), *input_addr), (1, 2), "the pixel registers past the GS section");
+        assert_eq!(g.state.blend.targets[0].enable, 0);
+
+        let refused = |at: usize, word: u32| {
+            let mut r = ngg_registers();
+            put(&mut r, at, word);
+            mesh(&r, &words).unwrap_err()
+        };
+        assert!(refused(ngg::ONCHIP, 0x1004_0080).contains("64 instanced primitives of 128"));
+        assert!(refused(ngg::SUBGRP_CNTL, 0x400 | 0x80).contains("GE_NGG_SUBGRP_CNTL 0x480"));
+        assert!(refused(ngg::OUT_PRIM_TYPE, 0).contains("VGT_GS_OUT_PRIM_TYPE 0"));
+        assert!(mesh(&ngg_registers(), &pipeline_words(3)).unwrap_err().contains("a mesh pipeline with an input layout of 1 elements"));
+        assert!(mesh(&graphics_registers(), &words).unwrap_err().contains("registers of 0x184 bytes"), "a PS+VS block");
+    }
+
     #[test]
     fn stages_past_the_vertex_program_are_named_as_unbuilt() {
         let mut d = GraphicsDesc::default();
@@ -896,7 +1057,9 @@ pub(crate) mod tests {
         d.others[4].code = Block { at: 0x1000, bytes: 0x40 };
         assert_eq!(d.unbuilt(), Some("a fetch program"));
         d.others[0].metadata = Block { at: 0x2000, bytes: 0x10 };
-        assert_eq!(d.unbuilt(), Some("a geometry program"));
+        assert_eq!((d.mesh(), d.unbuilt()), (Some(d.others[0]), Some("a fetch program")), "a GS stage alone is a mesh program");
+        d.vertex.code = Block { at: 0x3000, bytes: 0x20 };
+        assert_eq!((d.mesh(), d.unbuilt()), (None, Some("a geometry program")), "beside a vertex program");
         assert_eq!(size_of::<GraphicsDesc>(), 33 * 8, "the root signature and sixteen pairs");
     }
 
@@ -904,14 +1067,14 @@ pub(crate) mod tests {
     fn exported_parameters_are_found_in_the_code_control_flow_reaches() {
         let mut code = vec![0xBF82_0001, 0xC000_0000];
         code.extend_from_slice(&VS_CODE);
-        assert_eq!(exported_params(&code, Wave::W64).unwrap(), vec![(0, 0x3)], "the word branched over isn't decoded");
+        assert_eq!(exported_params(&code, HwStage::Vs, Wave::W64).unwrap(), vec![(0, 0x3)], "the word branched over isn't decoded");
     }
 
     #[test]
     fn graphics_pipelines_the_core_cant_read_are_refused_with_their_reason() {
         let (vs, ps, meta) = (bytes(&VS_CODE), bytes(&PS_CODE), bytes(&STAGE_METADATA));
         let words = pipeline_words(3);
-        let refused = |r: &[u8], p: &[u8]| graphics(r, p, (&vs, &meta), Some((&ps, &meta))).unwrap_err();
+        let refused = |r: &[u8], p: &[u8]| graphics(r, p, Primitive::Vertex(&vs, &meta), Some((&ps, &meta))).unwrap_err();
         assert!(refused(&graphics_registers()[..0x180], &words).contains("registers of 0x180 bytes"));
         let mut blend = graphics_registers();
         put(&mut blend, at::BLEND, 0xC000_000B);
@@ -937,10 +1100,10 @@ pub(crate) mod tests {
         put(&mut few, at::VS_RSRC2, 2 << 1);
         assert!(refused(&few, &words).contains("an input layout and 2 user SGPRs"));
         let overlap = bytes(&[GRAPHICS_RECORD, 0, 0, 0, RANGE, 0x300, 0, 0, 4, 0x108, u32::MAX, 0, END, 0, 0, 0, 0, 0, 0, 0]);
-        let r = graphics(&graphics_registers(), &words, (&vs, &overlap), Some((&ps, &meta))).unwrap_err();
+        let r = graphics(&graphics_registers(), &words, Primitive::Vertex(&vs, &overlap), Some((&ps, &meta))).unwrap_err();
         assert!(r.contains("root parameter 0 is at user data 1"), "{r}");
         let compute_meta = bytes(&[0x403, 0, 0, 0, 0, 0, END, 0, 0, 0, 0, 0, 0, 0]);
-        let r = graphics(&graphics_registers(), &words, (&vs, &compute_meta), Some((&ps, &meta))).unwrap_err();
+        let r = graphics(&graphics_registers(), &words, Primitive::Vertex(&vs, &compute_meta), Some((&ps, &meta))).unwrap_err();
         assert!(r.contains("stage metadata of an unknown kind"), "{r}");
     }
 
@@ -955,7 +1118,7 @@ pub(crate) mod tests {
         put(&mut r, at::PS_IN_CONTROL, 2);
         put(&mut r, at::PS_INPUT_CNTL, 2);
         put(&mut r, at::PS_INPUT_CNTL + 4, 0x400);
-        let g = graphics(&r, &pipeline_words(3), (&vs, &meta), Some((&ps, &meta))).unwrap();
+        let g = graphics(&r, &pipeline_words(3), Primitive::Vertex(&vs, &meta), Some((&ps, &meta))).unwrap();
         assert_eq!(g.params, vec![(2, 0), (0, 1)], "input 0 reads param2, input 1 param0");
         let StageIo::Ps { inputs, .. } = &g.pixel.unwrap().io else { panic!() };
         let read: Vec<_> = inputs.iter().map(|i| (i.row, i.attr, i.mask, i.flat)).collect();
@@ -963,11 +1126,11 @@ pub(crate) mod tests {
         r.resize(0x18C, 0);
         put(&mut r, at::PS_IN_CONTROL, 3);
         put(&mut r, at::PS_INPUT_CNTL + 8, 1);
-        let g = graphics(&r, &pipeline_words(3), (&vs, &meta), Some((&ps, &meta))).unwrap();
+        let g = graphics(&r, &pipeline_words(3), Primitive::Vertex(&vs, &meta), Some((&ps, &meta))).unwrap();
         assert_eq!(g.params.len(), 3, "three inputs, padded to four");
         put(&mut r, at::PS_INPUT_CNTL, 0x308_0002);
         put(&mut r, at::PS_INPUT_CNTL + 4, 0x108_0000);
-        let g = graphics(&r, &pipeline_words(3), (&vs, &meta), Some((&ps, &meta))).unwrap();
+        let g = graphics(&r, &pipeline_words(3), Primitive::Vertex(&vs, &meta), Some((&ps, &meta))).unwrap();
         let StageIo::Ps { inputs, .. } = &g.pixel.unwrap().io else { panic!() };
         let halves: Vec<_> = inputs.iter().map(|i| (i.fp16, i.pack2, i.row2)).collect();
         assert_eq!(halves, vec![(true, true, 0), (true, false, 1), (false, false, 2)], "16-bit inputs, both halves or the low");
@@ -983,7 +1146,7 @@ pub(crate) mod tests {
         let mut words = pipeline_words(3);
         words[at::TARGET_FORMAT] = 0;
         words[at::DEPTH_FORMAT] = 55;
-        let g = graphics(&r, &words, (&vs, &meta), None).unwrap();
+        let g = graphics(&r, &words, Primitive::Vertex(&vs, &meta), None).unwrap();
         assert!(g.pixel.is_none() && g.params.is_empty());
         let ds = &g.state.depth_stencil;
         assert_eq!((g.state.targets, g.state.depth_format, ds.depth_enable, ds.depth_write_mask, ds.depth_func), (0, 55, 1, 1, 8));
@@ -992,7 +1155,7 @@ pub(crate) mod tests {
     #[test]
     fn the_registers_give_blending_culling_and_the_depth_stencil_state() {
         let (vs, ps, meta) = (bytes(&VS_CODE), bytes(&PS_CODE), bytes(&STAGE_METADATA));
-        let state = |r: &[u8]| graphics(r, &pipeline_words(3), (&vs, &meta), Some((&ps, &meta))).map(|g| g.state);
+        let state = |r: &[u8]| graphics(r, &pipeline_words(3), Primitive::Vertex(&vs, &meta), Some((&ps, &meta))).map(|g| g.state);
         let mut r = graphics_registers();
         put(&mut r, at::BLEND, 0xE501_0504);
         put(&mut r, at::BLEND + 4, 0x4000_000B);
