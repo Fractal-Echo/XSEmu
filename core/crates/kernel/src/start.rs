@@ -683,14 +683,15 @@ mod tests {
 
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let (running, started) = std::sync::mpsc::channel::<()>();
-        let early = std::thread::spawn(move || {
+        let early = xsemu_telemetry::thread::spawn("test-early", xsemu_telemetry::thread::Role::Title, move || {
             running.send(()).unwrap();
             wait.recv().unwrap();
             // SAFETY: the sample's TLS reader, on a thread that started before the title had TLS.
             let f: unsafe extern "system" fn() -> u32 = unsafe { std::mem::transmute((base + 0x1040) as usize) };
             // SAFETY: as above.
             unsafe { f() }
-        });
+        })
+        .unwrap();
         started.recv().unwrap();
         assign_tls(&images).unwrap();
         go.send(()).unwrap();
