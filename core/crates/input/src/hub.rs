@@ -128,8 +128,12 @@ static TITLE_POLICY: AtomicU32 = AtomicU32::new(0);
 /// Whether the window the title is shown in was in front when last looked at.
 static IN_FRONT: AtomicBool = AtomicBool::new(false);
 
+/// Held while a focus policy is worked out and given, so an older one never lands after a newer one.
+static APPLYING: Mutex<()> = Mutex::new(());
+
 /// Gives the PC's GameInput the title's focus policy, with background input while the title's window is in front.
 fn apply_policy(hub: &Hub) {
+    let _one = APPLYING.lock().unwrap_or_else(|e| e.into_inner());
     let policy = host_policy(TITLE_POLICY.load(Ordering::Relaxed), IN_FRONT.load(Ordering::Relaxed), background());
     let (h, f) = host!(hub, "SetFocusPolicy", unsafe extern "system" fn(usize, u32));
     // SAFETY: the PC's method on its own object.
