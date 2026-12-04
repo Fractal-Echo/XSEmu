@@ -32,6 +32,7 @@ struct Keys {
     vsync: Key<bool>,
     frame_cap: Key<i64>,
     sample_hz: Key<i64>,
+    compile_threads: Key<i64>,
 }
 
 /// Runs the title whose image range `reserved` holds, or the harness when there is none. A title
@@ -145,7 +146,9 @@ fn main_loop(
         vsync: store.key("present.vsync").map_err(invalid)?,
         frame_cap: store.key("present.frame_cap").map_err(invalid)?,
         sample_hz: store.key("telemetry.sample_hz").map_err(invalid)?,
+        compile_threads: store.key("gpu.compile_threads").map_err(invalid)?,
     };
+    xsemu_gpu::xs::compile::set_threads(store.get(keys.compile_threads) as usize);
 
     let sample_store = store.clone();
     let sample_hz = keys.sample_hz;
@@ -450,6 +453,7 @@ fn main_loop(
             send(protocol::state(state));
         }
 
+        xsemu_gpu::xs::compile::set_threads(store.get(keys.compile_threads) as usize);
         let cap = store.get(keys.frame_cap);
         let refresh_ms = presenter.refresh_hz().map(|hz| 1000.0 / hz);
         let cap_ms: Option<f32> = (cap > 0).then(|| 1000.0 / cap as f32);
@@ -617,7 +621,7 @@ fn crash_notes() {
 fn stop_notes() {
     let memory = xsemu_telemetry::sampler::try_latest().map(|s| s.memory_lines()).unwrap_or_default();
     let modules = xsemu_storage::status().into_iter().chain(xsemu_audio::status()).chain(xsemu_gpu::xs::pipeline_stats::status());
-    for line in memory.into_iter().chain(modules) {
+    for line in memory.into_iter().chain(modules).chain(xsemu_telemetry::sampler::busy_cores()) {
         eprintln!("xsemu-core: {line}");
     }
     for (name, n) in xsemu_kernel::unimplemented::logged() {

@@ -4,10 +4,13 @@
 //! DXIL given a part of its own so the driver's cache can't have it, and its compile timed.
 //! `XSEMU_COMPILE_COUNT` stops after that many are built, past the ones the translator refuses. One line per capture:
 //! milliseconds, the milliseconds of building it again from the compiled form the pipeline cache kept (in a folder of
-//! its own), then each stage and its DXIL bytes. Run it on a PC with the GPU in question:
+//! its own), then each stage and its DXIL bytes. `XSEMU_COMPILE_THREADS` (`4,18`) then builds the ones built, translated
+//! afresh and compiled unseen, on that many threads at once, one line each with the wall-clock time and the compile
+//! milliseconds summed over the threads. Run it on a PC with the GPU in question:
 //! `XSEMU_TEST_HARDWARE=1 XSEMU_COMPILE_LIST=list.txt cargo test --release -p xsemu-gpu compile_cost -- --ignored --nocapture`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use super::{GraphicsRecipe, Stage, StageRecipe, Stages, compute_pipeline, graphics_root, host_root, kept, stream_pipeline, translated};
@@ -108,6 +111,7 @@ fn compile_cost() {
     let kept = std::env::temp_dir().join(format!("xsemu-compile-cost-{}", std::process::id()));
     crate::xs::pipeline_cache::set_folder(Some(kept.clone()), &device.gpu.driver_identity()).expect("a folder for the compiled pipelines");
     let (mut total, mut total_again, mut count) = (0.0, 0.0, 0);
+    let mut built = Vec::new();
     let most: usize = std::env::var("XSEMU_COMPILE_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
     for (n, path) in list.lines().filter(|l| !l.trim().is_empty()).enumerate() {
         if count == most {
@@ -119,6 +123,7 @@ fn compile_cost() {
                 total += ms;
                 total_again += again;
                 count += 1;
+                built.push(file);
                 let stages: Vec<String> = stages.iter().map(|(s, b)| format!("{s} {b}")).collect();
                 println!("#{n} {ms:.1} ms, {again:.1} ms from the kept form; {}", stages.join(" "));
             }
@@ -128,4 +133,25 @@ fn compile_cost() {
     println!("compiled {count}: {total:.0} ms, {total_again:.0} ms from the kept forms; {}", crate::xs::pipeline_cache::describe());
     crate::xs::pipeline_cache::set_folder(None, &[]).expect("no folder");
     let _ = std::fs::remove_dir_all(kept);
+    let threads = std::env::var("XSEMU_COMPILE_THREADS").unwrap_or_default();
+    for (pass, threads) in threads.split(',').filter_map(|n| n.trim().parse::<usize>().ok()).enumerate() {
+        xsemu_shader::cache::forget();
+        let (next, compiled) = (AtomicUsize::new(0), std::sync::Mutex::new(0.0));
+        let nonce = nonce ^ (0x8000_0000 >> pass);
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    loop {
+                        let n = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(file) = built.get(n) else { break };
+                        let ms = cost(device, file, nonce ^ n as u32).map_or(0.0, |(ms, _)| ms);
+                        *compiled.lock().unwrap() += ms;
+                    }
+                });
+            }
+        });
+        let wall = t.elapsed().as_secs_f64() * 1e3;
+        println!("on {threads} threads: {} built in {wall:.0} ms, {:.0} ms of compiles", built.len(), compiled.lock().unwrap());
+    }
 }

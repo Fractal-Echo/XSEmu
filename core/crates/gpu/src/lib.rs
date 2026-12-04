@@ -107,6 +107,14 @@ pub const SETTINGS: &[Def] = &[
         apply: Apply::Restart,
     },
     Def {
+        id: "gpu.compile_threads",
+        group: "GPU",
+        label: "Pipeline compile threads",
+        help: "How many threads translate and compile pipelines in the background, taking the pipeline a draw waits on first. 0 is the PC's hardware threads less 6 kept for the title and the Core's other threads.",
+        kind: Kind::Int { min: 0, max: 64, default: 0, unit: "threads" },
+        apply: Apply::Live,
+    },
+    Def {
         id: "gpu.dred",
         group: "GPU",
         label: "Device removal details",
