@@ -690,14 +690,13 @@ impl Bindless {
         let found = RefCell::new(None);
         let twins = translate::slot(&words, |a, buffer| {
             super::activity::add(super::activity::Count::Lookups, 1);
-            let (target, host, writable) =
-                super::activity::timed(super::activity::Count::LookupNs, || super::resource::target_at(a, buffer))?;
-            *found.borrow_mut() = Some((host, writable));
+            let (target, host, write) = super::activity::timed(super::activity::Count::LookupNs, || super::resource::target_at(a, buffer))?;
+            *found.borrow_mut() = Some((host, write));
             Some(target)
         });
-        let (resource, writable) = found.into_inner()?;
-        let typed = mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f));
-        let desc = mirror::uav(twins.write).filter(|_| writable && typed)?;
+        let (_, resource) = found.into_inner()?;
+        let resource = resource.filter(|_| mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f)))?;
+        let desc = mirror::uav(twins.write)?;
         // SAFETY: a plain query on a live resource.
         let width = unsafe { resource.GetDesc() }.Width;
         if buffer_view_end(twins.write).is_some_and(|end| end > width) {
@@ -739,7 +738,7 @@ impl Bindless {
     /// from title memory by address. A `tracked` slot is in a mirrored heap: it is noted
     /// against the memory its descriptor names, to be mirrored again when that changes, and retried once the pool has
     /// room; a loose table's isn't, since it lives only as long as the lists that bound it.
-    fn mirror_slot(&self, index: u32, address: u64, words: &[u32; 8], tracked: bool) -> Option<ID3D12Resource> {
+    fn mirror_slot(&self, index: u32, address: u64, words: &[u32; 8], tracked: bool) -> Option<(ID3D12Resource, Option<ID3D12Resource>)> {
         let _scope = owner_scope(Owner::GpuObjects);
         if !translate::holds_image(words) {
             if tracked {
@@ -759,9 +758,8 @@ impl Bindless {
                 self.lock().dependents.named(address, Some(a));
             }
             super::activity::add(super::activity::Count::Lookups, 1);
-            let (target, host, writable) =
-                super::activity::timed(super::activity::Count::LookupNs, || super::resource::target_at(a, buffer))?;
-            *found.borrow_mut() = Some((host, writable));
+            let (target, host, write) = super::activity::timed(super::activity::Count::LookupNs, || super::resource::target_at(a, buffer))?;
+            *found.borrow_mut() = Some((host, write));
             Some(target)
         });
         if tracked && !looked.get() {
@@ -783,9 +781,10 @@ impl Bindless {
             }
         }
         let host = found.as_ref().map(|(h, _)| h);
-        let writable = found.as_ref().is_some_and(|&(_, w)| w) && mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f));
+        let write_host =
+            found.as_ref().and_then(|(_, w)| w.as_ref()).filter(|_| mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f)));
         let read = host.and(mirror::srv(twins.read));
-        let write = host.and(mirror::uav(twins.write).filter(|_| writable));
+        let write = write_host.and(mirror::uav(twins.write));
         let mut s = self.lock();
         if read.is_none() && write.is_none() {
             s.starved.remove(&address);
@@ -822,7 +821,7 @@ impl Bindless {
             _ => unsafe { self.device.CreateShaderResourceView(None, Some(&mirror::null_srv()), self.cpu_handle(pair)) },
         }
         let twin = self.cpu_handle(pair + self.uav_offset);
-        match (write, host) {
+        match (write, write_host) {
             // SAFETY: as above, on a resource that allows unordered access.
             (Some(desc), Some(h)) => unsafe { self.device.CreateUnorderedAccessView(h, None, Some(&desc), twin) },
             // SAFETY: a null view; the handle is in our heap.
@@ -837,7 +836,7 @@ impl Bindless {
         }
         // SAFETY: inside the resource remap; written under the state lock, after the views it names are made.
         unsafe { self.resource_remap.write(index as usize, self.remap_pair(pair)) };
-        found.map(|(h, _)| h)
+        found
     }
 
     /// Gives back the host pair of console slot `index`, if it holds one, its remap entry naming the null pair first.
@@ -885,7 +884,10 @@ impl Bindless {
                 self.mirror_sampler_slot(base + i as u32, &w);
             } else {
                 let w: [u32; 8] = words[8 * i..8 * i + 8].try_into().unwrap_or_default();
-                held.extend(self.mirror_slot(base + i as u32, start + i as u64 * stride, &w, false));
+                if let Some((host, write)) = self.mirror_slot(base + i as u32, start + i as u64 * stride, &w, false) {
+                    held.push(host);
+                    held.extend(write);
+                }
             }
         }
         Some(LooseTable { base, count, sampler, words, asked, resources, _held: held })

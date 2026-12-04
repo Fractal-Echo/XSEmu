@@ -466,9 +466,6 @@ impl DescriptorHeap {
             sampler,
             seen: mirrored.then(|| Mutex::new(Seen::new(bytes, desc.NumDescriptors as usize))),
         });
-        if mirrored {
-            device.inner.mirrored_heaps.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&memory));
-        }
         let _reachable = if shader_visible {
             let d = &device.inner;
             let (base, len) = (memory.base(), memory.bytes as u64);
@@ -499,6 +496,8 @@ impl DescriptorHeap {
                     }
                 }
             }
+            // Only now do submits sync it: one on another thread before would mirror every slot from those pages.
+            device.inner.mirrored_heaps.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&memory));
         }
         Ok(DescriptorHeap { desc, _reachable, memory, device })
     }
