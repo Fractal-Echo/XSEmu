@@ -5051,6 +5051,55 @@ mod compute {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// A buffer UAV clear's slot keeps the pair the clear took through the sync of the submit that runs it, so no other
+    /// slot can take those descriptors before the clear reads them, and the clear still writes its value.
+    #[test]
+    fn a_buffer_clears_descriptors_stay_its_own_until_it_runs() {
+        let Some(d) = crate::xs::entry::tests::private_device() else { return };
+        let memory = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer_uav(256), 0x8);
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400);
+        let (_heap, first) = descriptor_heap(&d, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1);
+        let uav: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const crate::xs::views::UavDesc, u64) =
+            call(d.as_raw(), "CreateUnorderedAccessView");
+        let view = crate::xs::views::UavDesc { format: 39, dimension: 1, view: [0, 0, 64, 0, 0, 0, 1, 0] };
+        // SAFETY: the method's shape, into the heap's descriptor.
+        unsafe { uav(d.as_raw(), memory.as_raw(), std::ptr::null_mut(), &view, first) };
+        // SAFETY: the title device is ours.
+        let device = unsafe { crate::xs::com::downcast::<crate::xs::device::Device>(d.as_raw()) }.unwrap();
+        let bindless = &device.inner.bindless;
+        let slot = bindless.resolve(first);
+        device.inner.sync_descriptors();
+        assert_eq!(bindless.host_index(slot), crate::xs::heaps::NULL_PAIR, "a V# takes no pair from the sync");
+        let mut pair = 0;
+        run(&d, DIRECT, |l| {
+            let raw = l.as_raw();
+            let clear: unsafe extern "system" fn(
+                *mut c_void,
+                u64,
+                u64,
+                *mut c_void,
+                *const [u32; 4],
+                u32,
+                *const windows::Win32::Foundation::RECT,
+            ) = call(raw, "ClearUnorderedAccessViewUint");
+            // SAFETY: the method's shape; the view's CPU handle is its slot, as a console heap's is.
+            unsafe { clear(raw, first, first, memory.as_raw(), &[0x5566_7788, 0, 0, 0], 0, std::ptr::null()) };
+            pair = bindless.host_index(slot);
+            assert_ne!(pair, crate::xs::heaps::NULL_PAIR, "the clear took a pair");
+            device.inner.sync_descriptors();
+            assert_eq!(bindless.host_index(slot), pair, "kept through the sync before the submit");
+            transition(l, &memory, 0x8, 0x800);
+            let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) = call(raw, "CopyBufferRegion");
+            // SAFETY: the method's shape.
+            unsafe { copy(raw, back.as_raw(), 0, memory.as_raw(), 0, 256) };
+        });
+        assert_eq!(bindless.host_index(slot), pair, "and through the submit's own");
+        // SAFETY: a mapped readback buffer of 256 bytes the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 64) };
+        assert!(got.iter().all(|&v| v == 0x5566_7788), "{:#x?}", &got[..4]);
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// `AllocateFromCommandAllocatorX` hands out memory at its alignment that the title writes with the CPU and a
     /// translated program reads at the same address; a reset hands the same memory out again, a request larger than a
     /// chunk gets its own, and an alignment that isn't a power of two gets none.

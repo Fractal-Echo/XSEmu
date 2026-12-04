@@ -7,7 +7,7 @@
 //! only when the memory behind it appears or goes, never while work still reaching it is queued.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -130,6 +130,9 @@ struct State {
     /// Slots, by address, whose write twin a UAV clear wrote: mirrored again at the next sync whatever their bytes, so
     /// the twin can't keep a view the title's bytes no longer name.
     cleared: BTreeSet<u64>,
+    /// Slots holding a V# that took a pair for a UAV clear: they keep it, mirrored as before, while they hold a view,
+    /// since a recorded clear names its descriptors until it runs.
+    clear_held: HashSet<u32>,
     /// Whether a pair was given back since the starved slots were last retried.
     freed: bool,
     /// The host samplers the console's sampler slots name.
@@ -340,6 +343,7 @@ impl Bindless {
                 kinds: HashMap::new(),
                 starved: BTreeSet::new(),
                 cleared: BTreeSet::new(),
+                clear_held: HashSet::new(),
                 freed: false,
                 tables: Tables::default(),
                 samplers: Tables::default(),
@@ -723,6 +727,7 @@ impl Bindless {
             Some(pair) => (pair, before),
             None => {
                 self.mirror_slot(index, address, &words, true, true)?;
+                self.lock().clear_held.insert(index);
                 (*self.lock().pairs.get(&index)?, before + 1)
             }
         };
@@ -767,12 +772,13 @@ impl Bindless {
     }
 
     /// [`Bindless::mirror`] into resource remap entry `index`. Only a T# takes a host pair, since shaders read buffers
-    /// from title memory by address; with `buffers` (a UAV clear, which needs the slot's views) a V# does too, until the
-    /// slot is next mirrored. A `tracked` slot is in a mirrored heap: it is noted
+    /// from title memory by address; with `buffers` (a UAV clear, which needs the slot's views) a V# does too, and keeps
+    /// it while the slot holds a view. A `tracked` slot is in a mirrored heap: it is noted
     /// against the memory its descriptor names, to be mirrored again when that changes, and retried once the pool has
     /// room; a loose table's isn't, since it lives only as long as the lists that bound it.
     fn mirror_slot(&self, index: u32, address: u64, words: &[u32; 8], tracked: bool, buffers: bool) -> Option<ID3D12Resource> {
         let _scope = owner_scope(Owner::GpuObjects);
+        let buffers = buffers || self.lock().clear_held.contains(&index);
         if !buffers && !translate::holds_image(words) {
             if tracked {
                 self.lock().dependents.named(address, None);
@@ -878,6 +884,7 @@ impl Bindless {
 
     /// Gives back the host pair of console slot `index`, if it holds one, its remap entry naming the null pair first.
     fn release_slot(&self, s: &mut State, index: u32) {
+        s.clear_held.remove(&index);
         if let Some(pair) = s.pairs.remove(&index) {
             s.twin_views.remove(&index);
             super::activity::slot_changed(s.kinds.remove(&index), None);
