@@ -486,6 +486,15 @@ pub struct Run {
     into: u64,
     _chunk: Arc<Chunk>,
     _held: Option<Held>,
+    /// Its bytes were mapped elsewhere since: it holds no directory pages, and no new piece is cut from it.
+    left: bool,
+}
+
+impl Run {
+    fn leave(&mut self) {
+        self._held = None;
+        self.left = true;
+    }
 }
 
 /// A host buffer placed on the title memory of `[address, address + len)`, one run of one heap.
@@ -505,7 +514,7 @@ fn run_at(
     let wide = D3D12_RESOURCE_DESC { Width: len + offset, Flags: host_desc.Flags | cross_adapter(&chunk.heap), ..*host_desc };
     let host = placed(gpu, &chunk.heap, into - offset, &wide, state)?;
     let held = chunk.hold(address, len, into)?;
-    Ok(Run { at: 0, len, host, offset, into: chunk.base + into, _chunk: chunk, _held: held })
+    Ok(Run { at: 0, len, host, offset, into: chunk.base + into, _chunk: chunk, _held: held, left: false })
 }
 
 /// The host buffers of a console buffer at `address` over `views`: one per run of a section's
@@ -625,7 +634,7 @@ impl Unplaced {
         for (ga, gl, id, offset) in groups {
             let holds = |&(rid, ref r): &(u64, Run)| {
                 let start = base + r.at;
-                rid == id && start <= ga && ga + gl <= start + r.len && r.into + (ga - start) == offset
+                !r.left && rid == id && start <= ga && ga + gl <= start + r.len && r.into + (ga - start) == offset
             };
             let index = match runs.iter().position(holds) {
                 Some(i) => i,
@@ -637,7 +646,7 @@ impl Unplaced {
                         let moved = lo < hi
                             && xsemu_memory::sections::backing(lo, hi - lo).is_none_or(|(s, o)| s.id != *rid || o != r.into + (lo - start));
                         if moved {
-                            r._held = None;
+                            r.leave();
                         }
                     }
                     match run_at(device, wa, wl, &self.host_desc, state) {
@@ -670,7 +679,7 @@ impl Unplaced {
             let (start, end) = (base + r.at, base + r.at + r.len);
             let (lo, hi) = (start.max(at), end.min(at + len));
             if lo < hi && xsemu_memory::sections::backing(lo, hi - lo).is_none_or(|(s, o)| s.id != *rid || o != r.into + (lo - start)) {
-                r._held = None;
+                r.leave();
             }
         }
     }

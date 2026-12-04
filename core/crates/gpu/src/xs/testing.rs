@@ -1545,7 +1545,7 @@ mod resources {
 
     /// A buffer placed on title memory all mapped, whose pages the title then remaps, one to other bytes and one to
     /// nothing: it follows its mapping, and the directory points translated shaders at the bytes mapped there now and
-    /// at nothing where nothing is.
+    /// at nothing where nothing is, also once bytes it left are mapped back.
     #[test]
     fn a_buffer_remapped_under_points_the_directory_at_its_pages_now() {
         use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -1623,6 +1623,11 @@ mod resources {
             assert!(!buffer.inner.whole(), "it follows its mapping");
             assert_eq!(u64::from(directory.lookup(piece(0)).offset), into(piece(0)), "shaders reach the bytes mapped there now");
             assert_eq!(directory.lookup(piece(1)), crate::xs::bindless::Entry::UNMAPPED, "and nothing where nothing is");
+
+            unview(0);
+            view(0, 0);
+            crate::xs::resource::remapped_under(base, PIECE as u64);
+            assert_eq!(u64::from(directory.lookup(piece(0)).offset), into(piece(0)), "and the bytes mapped back where they were");
             drop(placed);
             crate::xs::entry::tests::assert_no_debug_errors();
         }
