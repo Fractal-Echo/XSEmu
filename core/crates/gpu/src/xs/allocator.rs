@@ -9,6 +9,11 @@
 //! An allocator also holds the root constant buffers its lists' dispatches bind (`b0` and `b1` of
 //! the binding contract): upload memory that, like the host allocator's, lives until the title
 //! resets the allocator, which it does once its fence says the GPU is done.
+//!
+//! And it holds the memory its lists' `AllocateFromCommandAllocatorX` hands the title: as on the console, one address
+//! the title writes with the CPU and gives the GPU (a root view, a table), living until the allocator is reset. It
+//! comes from committed upload buffers registered as resources of the title's address space, so shaders reach it
+//! through the address directory and commands through the resource registry, like any CPU-visible buffer.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -17,10 +22,12 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT,
     D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP,
-    D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_RESOURCE_STATE_GENERIC_READ, ID3D12CommandAllocator, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_QUERY_HEAP_DESC,
+    D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_GENERIC_READ,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandAllocator, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::ranges::{Span, span};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
@@ -30,6 +37,7 @@ use super::bindless::loose_length;
 use super::com::{Class, Com, ComPtr, Hresult, S_OK, Unknown};
 use super::device::Device;
 use super::heaps::LooseTable;
+use super::resource::{Resource, register};
 use super::rootsig::TableSpan;
 
 /// The console's list and queue types the Core runs, and the host type each becomes.
@@ -251,6 +259,77 @@ impl Gather {
     }
 }
 
+/// Bytes an allocator takes at a time for [`Allocator::allocate`].
+pub const BLOCKS_CHUNK: u64 = 64 << 10;
+const PAGE64K: u64 = 64 << 10;
+
+/// Memory for [`Allocator::allocate`]: chunks kept across resets, handed out in order from `chunk` at its byte `used`,
+/// and larger ones of their own, dropped at each reset.
+#[derive(Default)]
+struct Blocks {
+    chunks: Vec<ComPtr<Resource>>,
+    chunk: usize,
+    used: u64,
+    large: Vec<ComPtr<Resource>>,
+}
+
+impl Blocks {
+    /// The address of `size` bytes at a multiple of `align` (a power of two), taken from the chunks in turn, a new
+    /// chunk when none has room, or a buffer of its own when one chunk couldn't hold it.
+    fn take(&mut self, device: &ComPtr<Device>, size: u64, align: u64) -> windows::core::Result<u64> {
+        if size + align.saturating_sub(PAGE64K) > BLOCKS_CHUNK {
+            let r = upload(device, (size + align.saturating_sub(PAGE64K)).next_multiple_of(PAGE64K))?;
+            let at = r.inner.address.next_multiple_of(align);
+            self.large.push(r);
+            return Ok(at);
+        }
+        loop {
+            if self.chunk == self.chunks.len() {
+                self.chunks.push(upload(device, BLOCKS_CHUNK)?);
+                self.used = 0;
+            }
+            let base = self.chunks[self.chunk].inner.address;
+            let at = (base + self.used).next_multiple_of(align);
+            if at + size <= base + BLOCKS_CHUNK {
+                self.used = at + size - base;
+                return Ok(at);
+            }
+            self.chunk += 1;
+            self.used = 0;
+        }
+    }
+
+    fn rewind(&mut self) {
+        self.chunk = 0;
+        self.used = 0;
+        self.large.clear();
+    }
+}
+
+/// A committed upload buffer of `bytes` (a multiple of 64 KiB), registered as a resource at its mapping.
+fn upload(device: &ComPtr<Device>, bytes: u64) -> windows::core::Result<ComPtr<Resource>> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let r =
+        ComPtr::new(Resource::committed(device.clone(), heap, D3D12_HEAP_FLAG_NONE, desc, super::states::GENERIC_READ, None, || (0, 0))?);
+    if !super::heaps::Bindless::reachable(r.inner.address, bytes) || !register(&r) {
+        return Err(windows::core::Error::new(
+            windows::core::HRESULT(super::com::E_OUTOFMEMORY),
+            "an upload buffer the GPU address directory can't hold",
+        ));
+    }
+    Ok(r)
+}
+
 #[derive(Default)]
 struct Loose {
     newest: HashMap<(u64, bool), LooseTable>,
@@ -269,6 +348,8 @@ pub struct Allocator {
     /// GPU buffers its lists copy indirect arguments into ([`Allocator::gather_chunk`]).
     gather: Mutex<Gather>,
     stamps: Mutex<Stamps>,
+    /// What its lists' `AllocateFromCommandAllocatorX` hands out.
+    blocks: Mutex<Blocks>,
     /// Descriptor tables outside the shader-visible heaps its lists bound: the newest by address and kind, and the
     /// ones they replaced, which lists recorded before may still read; all given back when the title resets it.
     loose: Mutex<Loose>,
@@ -326,6 +407,7 @@ impl Allocator {
             held: Mutex::default(),
             gather: Mutex::default(),
             stamps: Mutex::default(),
+            blocks: Mutex::default(),
             loose: Mutex::default(),
         })
     }
@@ -389,6 +471,13 @@ impl Allocator {
         };
         let buffer = out.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
         Ok((buffer, charge(Owner::GpuObjects, Domain::Vram, size)))
+    }
+
+    /// `size` bytes at a multiple of `align` (a power of two) that the title writes and the GPU reads at the same
+    /// address until the allocator is reset: its address.
+    pub fn allocate(&self, size: u64, align: u64) -> windows::core::Result<u64> {
+        let _scope = owner_scope(Owner::GpuObjects);
+        self.blocks.lock().unwrap_or_else(|e| e.into_inner()).take(&self.device, size, align)
     }
 
     /// A timestamp query of its own until the allocator is reset: its heap and index.
@@ -459,6 +548,8 @@ unsafe extern "system" fn reset(p: This) -> Hresult {
                 unsafe { (*p).inner.free_loose() };
                 // SAFETY: as above.
                 unsafe { (*p).inner.stamps.lock().unwrap_or_else(|e| e.into_inner()).used = 0 };
+                // SAFETY: as above.
+                unsafe { (*p).inner.blocks.lock().unwrap_or_else(|e| e.into_inner()).rewind() };
                 S_OK
             }
             Err(e) => e.code().0,
