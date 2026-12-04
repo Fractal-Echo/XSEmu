@@ -417,11 +417,12 @@ impl SpatialStream {
 
     /// Drops what is queued, starts the clock again and ends every object's life.
     pub fn reset(&self) -> Result<(), i32> {
-        let pass = self.pass();
+        let mut pass = self.pass();
         if pass.started {
             return Err(SPTLAUDCLNT_E_STREAM_NOT_STOPPED);
         }
         self.out.reset();
+        pass.leaving.clear();
         for object in &pass.objects {
             object.state().life = Life::Ended;
         }
@@ -854,6 +855,14 @@ mod tests {
         assert_eq!(s.touch(&o), Err(SPTLAUDCLNT_E_RESOURCES_INVALIDATED));
         s.end().unwrap();
         s.release(&o);
-        assert!(s.activate(FRONT_LEFT).unwrap().is_active(), "the channel is free again");
+        let o = s.activate(FRONT_LEFT).unwrap();
+        assert!(o.is_active(), "the channel is free again");
+        s.begin().unwrap();
+        fill(&s, &o, 1.0);
+        s.release(&o);
+        s.reset().unwrap();
+        s.end().unwrap();
+        s.start().unwrap();
+        assert!(render(&mixer, 480).iter().all(|f| *f == [0.0; 2]), "nor does one released in the pass play after it");
     }
 }
