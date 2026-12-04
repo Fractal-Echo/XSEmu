@@ -148,6 +148,7 @@ fn compile_cost() {
         let t = Instant::now();
         std::thread::scope(|s| {
             s.spawn(|| {
+                let _named = xsemu_telemetry::thread::register_current("compile-cost-memory", Role::Telemetry);
                 while !done.load(Ordering::Relaxed) {
                     most.fetch_max(private_bytes(), Ordering::Relaxed);
                     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -172,10 +173,11 @@ fn compile_cost() {
                     })
                 })
                 .collect();
-            for w in workers {
-                let _ = w.join();
-            }
+            let joined: Vec<_> = workers.into_iter().map(|w| w.join()).collect();
             done.store(true, Ordering::Relaxed);
+            for panicked in joined.into_iter().filter_map(Result::err) {
+                std::panic::resume_unwind(panicked);
+            }
         });
         let wall = t.elapsed().as_secs_f64() * 1e3;
         let failed = failed.load(Ordering::Relaxed);
