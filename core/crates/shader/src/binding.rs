@@ -144,7 +144,8 @@ pub const KNOWN_RUNS: u32 = 8;
 /// work runs (the host checks each one recorded as the list is submitted and rewrites it in place; a range that is no
 /// longer one run gets the null pair). The range is the one the V#'s OOB_SELECT bounds an access to without its SGPR
 /// offset or index stride: `[base, base + records)` for OOB_SELECT 3 (raw), `[base, base + records * stride)` for 0
-/// (structured, offset within the stride); other modes, a range of no bytes or one past a block have none.
+/// (structured, offset within the stride); other modes, a range of no bytes or one past the 47-bit address space have none
+/// (a range over more than one block is in no run, so the host finds none for it).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KnownRun {
