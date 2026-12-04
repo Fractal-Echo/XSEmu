@@ -484,9 +484,19 @@ unsafe fn create(
     let native = compute::program_of(&shader, &[HwStage::Cs], "compute").map_err(refusal)?;
     let StageIo::Cs(io) = &native.io else { return Err((E_INVALIDARG, format!("{named}: the compute program has no dispatch settings"))) };
     let threads = io.threads;
-    let program = Arc::new(StageRecipe { native: compute::shared_native(native), params: None, attributes: Vec::new(), named });
+    let program = Arc::new(StageRecipe { native: fitted(native, &root_signature), params: None, attributes: Vec::new(), named });
     // SAFETY: the caller's contract.
     unsafe { make(device, root_signature, Recipe::Compute { program, threads }, Expanded::None, iid, out, call) }
+}
+
+/// `native`, shared, with its root layout fitted to the root signature it runs with ([`super::rootsig::Fit`]).
+fn fitted(native: &NativeProgram, root_signature: &Option<ComPtr<RootSignature>>) -> Arc<NativeProgram> {
+    let Some(r) = root_signature else { return compute::shared_native(native) };
+    let layout = r.inner.fit.apply(&native.layout, native.stage);
+    if layout == native.layout {
+        return compute::shared_native(native);
+    }
+    compute::shared_native(&NativeProgram { layout, ..native.clone() })
 }
 
 /// Hands out a pipeline built from `recipe` as `iid`: built now, or when first bound under `gpu.lazy_pipelines`.
@@ -675,7 +685,7 @@ unsafe fn create_graphics_from(
             };
             let id = ids.iter().find(|(s, _)| *s == stage).map_or("", |(_, id)| id.as_str());
             let named = format!("the {} shader (container {id})", stage.name());
-            (stage, StageRecipe { native: compute::shared_native(native), params, attributes, named })
+            (stage, StageRecipe { native: fitted(native, &root_signature), params, attributes, named })
         })
         .collect();
     let recipe = Recipe::Graphics(Arc::new(GraphicsRecipe { g: kept(g), stages: Stages::new(stages, false) }));
@@ -1098,7 +1108,7 @@ unsafe fn deserialize_compute(
     let StageIo::Cs(io) = &native.io else { unreachable!("a serialized compute program has dispatch settings") };
     let threads = io.threads;
     let program = Arc::new(StageRecipe {
-        native: compute::shared_native(&native),
+        native: fitted(&native, &root_signature),
         params: None,
         attributes: Vec::new(),
         named: "the serialized compute program".into(),
@@ -1160,7 +1170,7 @@ unsafe fn deserialize_graphics(
         (
             stage,
             StageRecipe {
-                native: compute::shared_native(&native),
+                native: fitted(&native, &root_signature),
                 params,
                 attributes: Vec::new(),
                 named: format!("the serialized {} program", stage.name()),
