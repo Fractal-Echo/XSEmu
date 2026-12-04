@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN};
+use xsemu_memory::title_alloc::{self, ALLOCATOR_D3D, MemoryType, Pages};
 use xsemu_memory::{PAGE, Protect, Region};
 use xsemu_telemetry::alloc::owner_scope;
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
@@ -278,16 +279,77 @@ pub struct DescriptorHeap {
 
 /// A heap's memory and, for a shader-visible CBV/SRV/UAV or sampler heap, the bytes its host
 /// mirror was last made from. Titles write descriptors inline, so the mirror follows the memory:
-/// the region is watched for writes, and [`HeapMemory::sync`] re-mirrors the slots that changed.
+/// the memory is watched for writes, and [`HeapMemory::sync`] re-mirrors the slots that changed.
 pub struct HeapMemory {
-    region: Region,
-    /// The descriptors' bytes (the region is rounded up to 64 KiB).
+    backing: Backing,
+    /// The descriptors' bytes (a region of the Core's own is rounded up to 64 KiB).
     bytes: usize,
     stride: usize,
     sampler: bool,
     /// What the mirror was made from; none for a heap with no mirror.
     seen: Option<Mutex<Seen>>,
 }
+
+/// Where a heap's bytes are: from the title's allocator, as the console's d3d12 takes them, or in
+/// a region of the Core's own when the title's allocator gives none (or none below 4 GiB for a
+/// shader-visible heap).
+enum Backing {
+    Title { base: u64, attributes: u64 },
+    Own(Region),
+}
+
+impl Backing {
+    /// `bytes` of descriptor memory: from the title's allocator, with the D3D allocator id and the
+    /// descriptor heap object type, as the console's d3d12 asks; a shader-visible heap's below
+    /// 4 GiB, since the console names its tables by a 32-bit user SGPR. Else a region of the
+    /// Core's own, committed, watched for writes when `mirrored`.
+    fn new(bytes: usize, shader_visible: bool, mirrored: bool) -> std::io::Result<Backing> {
+        let attributes = if shader_visible {
+            title_alloc::attributes(DESCRIPTOR_HEAP_OBJECT, Pages::K64, ALLOCATOR_D3D, 16, MemoryType::GraphicsWriteCombine, true)
+        } else {
+            title_alloc::attributes(DESCRIPTOR_HEAP_OBJECT, Pages::K4, ALLOCATOR_D3D, 0, MemoryType::HeapCacheable, false)
+        };
+        if let Some(base) = title_alloc::alloc(bytes, attributes) {
+            if !shader_visible || base + bytes as u64 <= 1 << 32 {
+                return Ok(Backing::Title { base, attributes });
+            }
+            title_alloc::free(base, attributes);
+        }
+        let len = bytes.next_multiple_of(0x10000);
+        let mut region = if shader_visible {
+            Region::reserve_below(u32::MAX.into(), len, Owner::TitleGraphics, mirrored).map_err(|e| {
+                eprintln!("xsemu-core: d3d12_xs: no room below 4 GiB for a shader-visible descriptor heap of {len:#x} bytes: {e}");
+                std::io::Error::from(std::io::ErrorKind::OutOfMemory)
+            })?
+        } else {
+            Region::reserve(None, len, Owner::TitleGraphics)?
+        };
+        region.commit(0, len, Protect::ReadWrite)?;
+        Ok(Backing::Own(region))
+    }
+
+    fn base(&self) -> u64 {
+        match self {
+            Backing::Title { base, .. } => *base,
+            Backing::Own(region) => region.base(),
+        }
+    }
+}
+
+impl Drop for HeapMemory {
+    fn drop(&mut self) {
+        if let Backing::Title { base, attributes } = self.backing {
+            if self.seen.is_some() {
+                xsemu_memory::watch::disarm(base, self.bytes as u64);
+            }
+            title_alloc::free(base, attributes);
+        }
+    }
+}
+
+/// The object type the console's d3d12 gives a descriptor heap's memory in `XMemAlloc`'s
+/// attributes: titles' hooks test it to hand a heap a block of their own.
+const DESCRIPTOR_HEAP_OBJECT: u16 = 4;
 
 /// A mirrored heap's bytes as its mirror last saw them, and which slots it has mirrored at all: a
 /// slot the title first writes with bytes that happen to be the starting zeros is still new.
@@ -320,7 +382,7 @@ impl Drop for DescriptorHeap {
         if let Some(seen) = &self.memory.seen {
             // Under the lock, so a sync in flight can't mirror into a range that's handed on.
             let _seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-            self.device.inner.bindless.remove_heap(self.memory.region.base(), self.memory.sampler);
+            self.device.inner.bindless.remove_heap(self.memory.base(), self.memory.sampler);
         }
     }
 }
@@ -333,26 +395,15 @@ impl DescriptorHeap {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
         }
         let bytes = stride * desc.NumDescriptors as usize;
-        let len = bytes.next_multiple_of(0x10000);
         let shader_visible = desc.Flags.0 & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 != 0;
         let mirrored = shader_visible && matches!(desc.Type.0, CBV_SRV_UAV | SAMPLER | UNBOUNDED_SAMPLER);
-        // The console names a shader-visible table by a 32-bit user SGPR, so those heaps sit below
-        // 4 GiB, where that address is the whole address.
-        let mut region = if shader_visible {
-            Region::reserve_below(u32::MAX.into(), len, Owner::TitleGraphics, mirrored).map_err(|e| {
-                eprintln!("xsemu-core: d3d12_xs: no room below 4 GiB for a shader-visible descriptor heap of {len:#x} bytes: {e}");
-                std::io::Error::from(std::io::ErrorKind::OutOfMemory)
-            })?
-        } else {
-            Region::reserve(None, len, Owner::TitleGraphics)?
-        };
-        region.commit(0, len, Protect::ReadWrite)?;
+        let backing = Backing::new(bytes, shader_visible, mirrored)?;
         let sampler = desc.Type.0 != CBV_SRV_UAV;
-        if mirrored && device.inner.bindless.add_heap(region.base(), desc.NumDescriptors, stride as u32, sampler).is_none() {
+        if mirrored && device.inner.bindless.add_heap(backing.base(), desc.NumDescriptors, stride as u32, sampler).is_none() {
             return Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory));
         }
         let memory = Arc::new(HeapMemory {
-            region,
+            backing,
             bytes,
             stride,
             sampler,
@@ -363,14 +414,14 @@ impl DescriptorHeap {
         }
         let _reachable = if shader_visible {
             let d = &device.inner;
-            let (base, len) = (memory.region.base(), memory.bytes as u64);
+            let (base, len) = (memory.base(), memory.bytes as u64);
             d.chunks
                 .open(&d.gpu.device, &d.bindless, base, len)
                 .and_then(|(chunk, into)| Ok((chunk.hold(base, len, into)?, chunk)))
                 .inspect_err(|e| {
                     eprintln!(
                         "xsemu-core: d3d12_xs: a shader-visible descriptor heap at {:#x} isn't reachable by address, so programs read its tables as zeros: {e}",
-                        memory.region.base()
+                        memory.base()
                     )
                 })
                 .ok()
@@ -378,16 +429,23 @@ impl DescriptorHeap {
             None
         };
         // Opening the memory for the GPU can mark its pages written; the title hasn't been given the
-        // heap yet, so whatever is marked now isn't its.
-        if mirrored && let Err(e) = memory.region.take_written(&mut Vec::new()) {
-            eprintln!("xsemu-core: d3d12_xs: a new descriptor heap's written pages: {e}");
+        // heap yet, so whatever is marked now isn't its. A title block is watched from here on.
+        if mirrored {
+            match &memory.backing {
+                Backing::Title { base, .. } => xsemu_memory::watch::arm(*base, memory.bytes as u64),
+                Backing::Own(_) => {
+                    if let Err(e) = memory.take_written(&mut Vec::new()) {
+                        eprintln!("xsemu-core: d3d12_xs: a new descriptor heap's written pages: {e}");
+                    }
+                }
+            }
         }
         Ok(DescriptorHeap { desc, _reachable, memory, device })
     }
 
     /// The heap's first descriptor's address, its handle for the CPU and (shader visible) the GPU.
     pub fn start(&self) -> u64 {
-        self.memory.region.base()
+        self.memory.base()
     }
 
     pub fn is_sampler(&self) -> bool {
@@ -407,7 +465,7 @@ impl HeapMemory {
     pub fn sync(&self, bindless: &Bindless, stale: &[u64], pages: &mut Vec<u64>) {
         let Some(seen) = &self.seen else { return };
         let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-        let base = self.region.base();
+        let base = self.base();
         let slots = base..base + self.bytes as u64;
         let first = stale.partition_point(|&a| a < slots.start);
         for &address in stale[first..].iter().take_while(|&&a| a < slots.end) {
@@ -423,7 +481,7 @@ impl HeapMemory {
             }
         }
         pages.clear();
-        if let Err(e) = self.region.take_written(pages) {
+        if let Err(e) = self.take_written(pages) {
             eprintln!("xsemu-core: d3d12_xs: a descriptor heap's written pages: {e}");
             return;
         }
@@ -446,6 +504,21 @@ impl HeapMemory {
                 }
             }
             seen.bytes[start..end].copy_from_slice(now);
+        }
+    }
+
+    fn base(&self) -> u64 {
+        self.backing.base()
+    }
+
+    /// Appends the pages written since the last time, as [`Region::take_written`].
+    fn take_written(&self, pages: &mut Vec<u64>) -> std::io::Result<()> {
+        match &self.backing {
+            Backing::Title { base, .. } => {
+                pages.extend(xsemu_memory::watch::take_written(*base, self.bytes as u64));
+                Ok(())
+            }
+            Backing::Own(region) => region.take_written(pages),
         }
     }
 
@@ -497,12 +570,12 @@ unsafe extern "system" fn get_desc(p: This, out: *mut D3D12_DESCRIPTOR_HEAP_DESC
 /// 8-byte struct returns, in RAX: the handle is the heap's address, for the CPU and (shader
 /// visible) the GPU alike.
 unsafe extern "system" fn cpu_start(p: This) -> u64 {
-    this(p).memory.region.base()
+    this(p).memory.base()
 }
 
 unsafe extern "system" fn gpu_start(p: This) -> u64 {
     let h = this(p);
-    if h.shader_visible() { h.memory.region.base() } else { 0 }
+    if h.shader_visible() { h.memory.base() } else { 0 }
 }
 
 /// The console's per-heap sampler border colour table: this heap has none, so samplers get the
