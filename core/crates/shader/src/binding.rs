@@ -14,9 +14,9 @@
 //!
 //! Descriptors come in two forms:
 //!
-//! - Heap-indexed, for a descriptor read from a table or a heap root parameter the binder resolved, always through a
-//!   remap with one entry per console slot, since a console heap can be larger than the host's (or twice it, with the
-//!   write views). Each CBV/SRV/UAV slot has a read view at `ResourceDescriptorHeap[r]`, where
+//! - Heap-indexed, for a descriptor read from a table, a heap root parameter or a table address in root constants
+//!   ([`ConstantTable`]) the binder resolved, always through a remap with one entry per console slot, since a console
+//!   heap can be larger than the host's (or twice it, with the write views). Each CBV/SRV/UAV slot has a read view at `ResourceDescriptorHeap[r]`, where
 //!   `r = resource_remap[tables[k] + slot]` (a texture or typed `Buffer` SRV, or a `ByteAddressBuffer` SRV for a V#
 //!   without a format; constant buffers are read through it too), and a write view, the same view as a UAV or a null
 //!   UAV, at `r + uav_offset`. Stores and atomics use the write view, and so does every access to a descriptor source
@@ -48,6 +48,30 @@ pub const MAX_USER_SGPRS: u32 = 32;
 /// after `s_endpgm` included, mapped in the directory for as long as the pipeline lives. A program reads it when
 /// `Translated::code_address` says so; in the translation alone it would key the cache on where the copy sits.
 pub const CODE_ADDRESS_DWORD: u32 = MAX_USER_SGPRS;
+
+/// A root constants parameter that a program reads descriptors through as a table: the console's driver loads root
+/// constants into user SGPRs as they are, so a title may set a descriptor's address as a constant and the program load
+/// the descriptor from it. Root slot `slot`'s constant `dword` is the address's low half; its high half is `high`, the
+/// constant the program puts beside it, or with `None` the next constant. The binder resolves that address as it does a
+/// table's into [`Bindings::tables`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ConstantTable {
+    pub slot: u32,
+    pub dword: u8,
+    pub high: Option<u32>,
+}
+
+impl ConstantTable {
+    /// The table's address, from the constants the root parameter holds; `None` where they don't reach it.
+    pub fn address(&self, constants: &[u32]) -> Option<u64> {
+        let d = usize::from(self.dword);
+        let high = match self.high {
+            Some(h) => h,
+            None => *constants.get(d + 1)?,
+        };
+        Some(u64::from(high) << 32 | u64::from(*constants.get(d)?))
+    }
+}
 
 /// Root parameters a console root signature can have, and so the length of [`Bindings::tables`].
 pub const MAX_TABLES: usize = 64;
@@ -112,8 +136,8 @@ pub struct Bindings {
     /// CBV/SRV/UAV slot of every registered shader-visible heap: the `ResourceDescriptorHeap` index of the slot's read
     /// view.
     pub resource_remap: u32,
-    /// Per root slot `k` holding a descriptor table or a heap (SM 6.6's dynamic resources: a resource or sampler heap
-    /// root parameter): the index of its first entry in its remap (`remap base of its heap + (address - heap start) /
+    /// Per root slot `k` holding a descriptor table, a heap (SM 6.6's dynamic resources: a resource or sampler heap
+    /// root parameter) or root constants a program reads a table's address from ([`ConstantTable`]): the index of its first entry in its remap (`remap base of its heap + (address - heap start) /
     /// stride`, a heap's address being its start), the resource remap for CBV/SRV/UAVs and the sampler remap for
     /// samplers; [`UNRESOLVED`] otherwise.
     pub tables: [u32; MAX_TABLES],

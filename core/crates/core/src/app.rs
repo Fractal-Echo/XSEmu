@@ -189,6 +189,7 @@ fn main_loop(
             xsemu_kernel::set_game_runtime(xsemu_kernel::GameRuntime::from_choice(store.get(runtime)));
             let input: Key<u32> = store.key("input.gameinput").map_err(invalid)?;
             xsemu_input::set_mode(xsemu_input::Mode::from_choice(store.get(input)));
+            xsemu_input::trace::set(store.get(store.key::<bool>("input.trace").map_err(invalid)?));
             xsemu_input::set_title_thread(xsemu_kernel::start::ready_thread);
             let traps: Key<u32> = store.key("kernel.traps").map_err(invalid)?;
             let traps = xsemu_kernel::unimplemented::Mode::from_choice(store.get(traps));

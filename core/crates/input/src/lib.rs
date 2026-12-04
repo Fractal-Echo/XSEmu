@@ -26,6 +26,7 @@ pub mod hub;
 pub mod script;
 #[cfg(windows)]
 pub mod scripted;
+pub mod trace;
 
 #[cfg(windows)]
 pub use hub::prepare;
@@ -35,14 +36,24 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use xsemu_settings::{Apply, Def, Kind};
 
-pub const SETTINGS: &[Def] = &[Def {
-    id: "input.gameinput",
-    group: "Input",
-    label: "GameInput",
-    help: "host: the PC's GameInput answers the title, with the Core in front where the console's differs. core: the Core's own, with no devices.",
-    kind: Kind::Choice { options: Mode::OPTIONS, default: 0 },
-    apply: Apply::Restart,
-}];
+pub const SETTINGS: &[Def] = &[
+    Def {
+        id: "input.gameinput",
+        group: "Input",
+        label: "GameInput",
+        help: "host: the PC's GameInput answers the title, with the Core in front where the console's differs. core: the Core's own, with no devices.",
+        kind: Kind::Choice { options: Mode::OPTIONS, default: 0 },
+        apply: Apply::Restart,
+    },
+    Def {
+        id: "input.trace",
+        group: "Input",
+        label: "Trace GameInput calls",
+        help: "Logs each kind of call the title makes on GameInput (the first time, then at every power of ten): how it finds devices and reads them. Diagnostics.",
+        kind: Kind::Bool { default: false },
+        apply: Apply::Restart,
+    },
+];
 
 /// Whose GameInput answers the title (setting `input.gameinput`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
