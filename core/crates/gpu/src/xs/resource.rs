@@ -248,7 +248,7 @@ enum Source {
 /// The grid a section's windows are opened on (`gpu.section_window`): a window runs from the grid
 /// line at or before the first byte a resource needs to the one at or after its last, or the
 /// section's end.
-static WINDOW: AtomicU64 = AtomicU64::new(crate::SECTION_WINDOW_BYTES[0]);
+static WINDOW: AtomicU64 = AtomicU64::new(crate::SECTION_WINDOW_BYTES[crate::SECTION_WINDOW_DEFAULT]);
 
 /// Sets the window grid, a multiple of 64 KiB, for windows opened from now on.
 pub fn set_window(bytes: u64) {

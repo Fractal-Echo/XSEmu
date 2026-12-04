@@ -30,6 +30,8 @@ use xsemu_settings::{Apply, Def, Kind};
 /// `gpu.section_window`'s choices, and their sizes in bytes.
 pub const SECTION_WINDOWS: &[&str] = &["16mib", "2mib", "64kib"];
 pub const SECTION_WINDOW_BYTES: [u64; 3] = [16 << 20, 2 << 20, 64 << 10];
+/// `gpu.section_window`'s default: a window is the buffer's own bytes, rounded out to 64 KiB.
+pub const SECTION_WINDOW_DEFAULT: usize = 2;
 
 pub const SETTINGS: &[Def] = &[
     Def {
@@ -85,7 +87,7 @@ pub const SETTINGS: &[Def] = &[
         group: "GPU",
         label: "Title memory window",
         help: "How much of a section of the title's memory is opened as one GPU heap around a buffer placed on it: the buffer's bytes rounded out to this grid. Opening a heap commits and pins every page of it, so a smaller window keeps the title's memory nearer to what it uses, at the cost of more heaps.",
-        kind: Kind::Choice { options: SECTION_WINDOWS, default: 0 },
+        kind: Kind::Choice { options: SECTION_WINDOWS, default: SECTION_WINDOW_DEFAULT as u32 },
         apply: Apply::Restart,
     },
     Def {
