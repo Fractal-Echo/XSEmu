@@ -175,7 +175,7 @@ fn compile_cost() {
                 .collect();
             let joined: Vec<_> = workers.into_iter().map(|w| w.join()).collect();
             done.store(true, Ordering::Relaxed);
-            for panicked in joined.into_iter().filter_map(Result::err) {
+            if let Some(panicked) = joined.into_iter().find_map(Result::err) {
                 std::panic::resume_unwind(panicked);
             }
         });
