@@ -663,6 +663,14 @@ impl Physical {
     }
 }
 
+/// The bytes of the title's allocated pages not committed yet: the title's own, against its
+/// budget, though nothing is charged for them until they're used.
+pub fn unbacked() -> u64 {
+    let p = physical();
+    p.pools.values().map(|pool| pool.used.iter().zip(&pool.backed).map(|(u, b)| u64::from((u & !b).count_ones())).sum::<u64>()).sum::<u64>()
+        * PAGE
+}
+
 /// Commits every page mapped in `[address, address + len)` that isn't yet, as the title's
 /// `VirtualProtect` needs before it changes them.
 pub fn back(address: u64, len: u64) {
@@ -837,6 +845,12 @@ mod tests {
         let pages = allocate(CLUSTER, false, CLUSTER * PAGE).expect("a section");
         let page = pages[0];
         assert_eq!(backed(page), 0, "none committed while unused");
+        let owed = |page: u64| {
+            let p = physical();
+            let (first, _) = p.pool_of(page).expect("allocated");
+            p.pools[&first].used.iter().zip(&p.pools[&first].backed).map(|(u, b)| u64::from((u & !b).count_ones())).sum::<u64>()
+        };
+        assert_eq!(owed(page), CLUSTER, "all of them the title's, against its budget");
         // SAFETY: a placeholder of four pages, ours.
         let at =
             unsafe { VirtualAlloc2(None, None, (4 * PAGE) as usize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None) } as u64;
@@ -849,6 +863,7 @@ mod tests {
         // SAFETY: a mapped view of the page, read-write.
         unsafe { ((at + 0x10) as *mut u64).write_volatile(0x1234) };
         assert_eq!(backed(page), 1, "the written page alone");
+        assert_eq!(owed(page), CLUSTER - 1, "and no longer owed apart from its charge");
         // SAFETY: as above, the next page.
         assert_eq!(unsafe { ((at + PAGE + 8) as *const u64).read_volatile() }, 0);
         assert_eq!(backed(page), 2, "and the one read");

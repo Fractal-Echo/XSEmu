@@ -164,8 +164,12 @@ fn recount(base: u64) {
     PEAK.fetch_max(used, Ordering::Relaxed);
 }
 
+/// The title's memory against its budget: what the ledger charges it, and the physical pages it
+/// allocated that aren't committed yet.
 fn title_used() -> u64 {
-    [Owner::TitleHeap, Owner::TitleGraphics, Owner::TitleImage].iter().map(|&o| LEDGER.bytes(o, Domain::Ram).max(0) as u64).sum()
+    let charged: u64 =
+        [Owner::TitleHeap, Owner::TitleGraphics, Owner::TitleImage].iter().map(|&o| LEDGER.bytes(o, Domain::Ram).max(0) as u64).sum();
+    charged + physical::unbacked()
 }
 
 /// Reserves `len` bytes on the host, at `base` or where the host picks, aligned to `align` and

@@ -360,6 +360,7 @@ fn plan(
             return None;
         }
     };
+    xsemu_memory::commit::range(r.address, surface.size());
     if !readable(r.address, surface.size()) {
         failures::failed(E_INVALIDARG, SITE, || format!("texture at {:#x}: {:#x} bytes not all committed", r.address, surface.size()));
         return None;
