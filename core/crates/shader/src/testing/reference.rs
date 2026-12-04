@@ -2822,6 +2822,15 @@ impl State {
             "v_cvt_f32_u32" => (u(0)? as f32).to_bits(),
             "v_cvt_i32_f32" => f(0)? as i32 as u32,
             "v_cvt_u32_f32" => f(0)? as u32,
+            "v_cvt_pknorm_i16_f32" | "v_cvt_pknorm_u16_f32" => {
+                let signed = name == "v_cvt_pknorm_i16_f32";
+                (hf::norm(f(0)?, signed) as u32 & 0xFFFF) | (hf::norm(f(1)?, signed) as u32 & 0xFFFF) << 16
+            }
+            "v_cvt_pk_u16_u32" => u(0)?.min(0xFFFF) | u(1)?.min(0xFFFF) << 16,
+            "v_cvt_pk_i16_i32" => {
+                let s = |x: u32| (x as i32).clamp(-0x8000, 0x7FFF) as u32 & 0xFFFF;
+                s(u(0)?) | s(u(1)?) << 16
+            }
             "v_cvt_flr_i32_f32" => f(0)?.floor() as i32 as u32,
             "v_cvt_rpi_i32_f32" => (f(0)? + 0.5).floor() as i32 as u32,
             "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
