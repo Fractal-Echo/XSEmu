@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, Weak};
 
+use xsemu_shader::binding::ConstantTable;
 use xsemu_shader::container::native::{ExportFormat, RootParam};
 use xsemu_shader::container::{Form, HwStage, NativeProgram, Shader, StageIo};
 use xsemu_shader::dxil::container::sign;
@@ -37,6 +38,8 @@ pub struct Program {
     pub heap_slots: Vec<u32>,
     /// Whether it loads images through their write views (`Translated::uav_loads`).
     pub uav_loads: bool,
+    /// The root constants it reads a table's address from (`Translated::constant_tables`).
+    pub constant_tables: Vec<ConstantTable>,
 }
 
 /// Why a pipeline wasn't made: the result its creation returns and the reason it logs.
@@ -113,6 +116,7 @@ pub fn finish(native: &NativeProgram, translated: Result<Translated, Refusals>) 
         code,
         heap_slots: translated.heap_slots,
         uav_loads: translated.uav_loads,
+        constant_tables: translated.constant_tables,
     })
 }
 

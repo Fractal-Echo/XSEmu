@@ -171,6 +171,9 @@ pub struct Translated {
     /// The root slots whose table or heap the program indexes the heap through for images (`crate::binding`): the
     /// binder fails a draw or dispatch by name where one of them is unresolved.
     pub heap_slots: Vec<u32>,
+    /// The root constants parameters it reads a table's address from for images, by root slot, each once: the binder
+    /// resolves each into `Bindings::tables` as it does a table (`crate::binding::ConstantTable`).
+    pub constant_tables: Vec<crate::binding::ConstantTable>,
     /// Whether the program reads its code's address from `b0` (`crate::binding::CODE_ADDRESS_DWORD`).
     pub code_address: bool,
     /// Whether it loads images through their write views (typed UAV loads, `crate::binding::UavFormats`).
@@ -292,7 +295,8 @@ fn translate_with(
         }
     };
     let sources = crate::ir::sources::Sources::new(&program);
-    let (images, follows) = images::bind(&sources, native, &mut place)?;
+    let (images, follows, mut constant_tables) = images::bind(&sources, native, &mut place)?;
+    constant_tables.sort_unstable_by_key(|t| t.slot);
     let sampler_slots = images.values().flat_map(|b| match &b.sampler {
         Some(images::SamplerAt::Heap(place)) => place.slots(),
         _ => Vec::new(),
@@ -447,6 +451,7 @@ fn translate_with(
         user_sgprs,
         code_address,
         heap_slots,
+        constant_tables,
         uav_loads,
         samplers,
         samples,

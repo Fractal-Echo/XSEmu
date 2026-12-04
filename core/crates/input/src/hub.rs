@@ -24,7 +24,7 @@ use crate::abi::{
     CORE_TOKEN, DEVICE_NOT_FOUND, DISPATCHER, E_NOINTERFACE, E_NOTIMPL, E_POINTER, GAME_INPUT, Guid, IUNKNOWN, READING, READING_NOT_FOUND,
     S_OK,
 };
-use crate::{Mode, STATUS, describe, mode, scripted};
+use crate::{Mode, STATUS, describe, mode, scripted, trace};
 
 pub(crate) type Out = *mut *mut c_void;
 
@@ -214,6 +214,7 @@ pub(crate) fn none(out: Out, error: i32) -> i32 {
 }
 
 unsafe extern "system" fn get_current_reading(this: *const Hub, kind: u32, device: usize, out: Out) -> i32 {
+    trace::call(|| format!("GetCurrentReading kind {kind:#x}, device {}", who(device)));
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
     if scripted::answers(kind, device) {
@@ -224,14 +225,11 @@ unsafe extern "system" fn get_current_reading(this: *const Hub, kind: u32, devic
             // SAFETY: the PC's method; a reading it hands out is the PC's object, with the console's table.
             unsafe {
                 if f(h, kind, 0, &mut theirs) >= 0 && !theirs.is_null() {
-                    let table = *(theirs as *const *const usize);
-                    let at: unsafe extern "system" fn(*mut c_void) -> u64 = std::mem::transmute(*table.add(READING.slot("GetTimestamp")));
-                    if at(theirs) > ours.timestamp() {
+                    if pc_timestamp(theirs as usize) > ours.timestamp() {
                         *out = theirs;
                         return S_OK;
                     }
-                    let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*table.add(2));
-                    release(theirs);
+                    pc_release(theirs as usize);
                 }
             }
         }
@@ -246,6 +244,7 @@ unsafe extern "system" fn get_current_reading(this: *const Hub, kind: u32, devic
 }
 
 unsafe extern "system" fn get_next_reading(this: *const Hub, reference: usize, kind: u32, device: usize, out: Out) -> i32 {
+    trace::call(|| format!("GetNextReading kind {kind:#x}, device {}, reference {}", who(device), whose(reference)));
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
     if scripted::is_reading(reference) || scripted::is_device(device) {
@@ -260,6 +259,7 @@ unsafe extern "system" fn get_next_reading(this: *const Hub, reference: usize, k
 }
 
 unsafe extern "system" fn get_previous_reading(this: *const Hub, reference: usize, kind: u32, device: usize, out: Out) -> i32 {
+    trace::call(|| format!("GetPreviousReading kind {kind:#x}, device {}, reference {}", who(device), whose(reference)));
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
     if scripted::is_reading(reference) || scripted::is_device(device) {
@@ -273,7 +273,51 @@ unsafe extern "system" fn get_previous_reading(this: *const Hub, reference: usiz
     unsafe { f(h, reference, kind, device, out) }
 }
 
+/// Whose device `device` is, for the trace.
+fn who(device: usize) -> &'static str {
+    match device {
+        0 => "none",
+        d if scripted::is_device(d) => "script",
+        _ => "pc",
+    }
+}
+
+/// Whose reading `reading` is, for the trace.
+fn whose(reading: usize) -> &'static str {
+    match reading {
+        0 => "none",
+        r if scripted::is_reading(r) => "script",
+        _ => "pc",
+    }
+}
+
+/// A PC reading's timestamp.
+///
+/// # Safety
+/// `reading` is a reading the PC's GameInput handed out.
+unsafe fn pc_timestamp(reading: usize) -> u64 {
+    // SAFETY: as the caller promises; its table has the console's slots.
+    unsafe {
+        let f: unsafe extern "system" fn(usize) -> u64 =
+            std::mem::transmute(*(*(reading as *const *const usize)).add(READING.slot("GetTimestamp")));
+        f(reading)
+    }
+}
+
+/// Releases a PC reading.
+///
+/// # Safety
+/// `reading` is a reading the PC's GameInput handed out, with a reference the caller owns.
+unsafe fn pc_release(reading: usize) {
+    // SAFETY: as the caller promises.
+    unsafe {
+        let f: unsafe extern "system" fn(usize) -> u32 = std::mem::transmute(*(*(reading as *const *const usize)).add(2));
+        f(reading);
+    }
+}
+
 unsafe extern "system" fn get_temporal_reading(this: *const Hub, timestamp: u64, device: usize, out: Out) -> i32 {
+    trace::call(|| format!("GetTemporalReading device {}", who(device)));
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
     if scripted::is_device(device) {
@@ -408,6 +452,7 @@ unsafe extern "system" fn register_reading_callback(
     callback: usize,
     token: *mut u64,
 ) -> i32 {
+    trace::call(|| format!("RegisterReadingCallback kind {kind:#x}, device {}", who(device)));
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
     let scripted = scripted::answers(kind, device);
@@ -445,6 +490,9 @@ unsafe extern "system" fn register_device_callback(
     callback: usize,
     token: *mut u64,
 ) -> i32 {
+    trace::call(|| {
+        format!("RegisterDeviceCallback kind {kind:#x}, device {}, status {status_filter:#x}, enumeration {enumeration}", who(device))
+    });
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
     let scripted = scripted::answers(kind, device);
@@ -472,6 +520,7 @@ unsafe extern "system" fn register_guide_button_callback(
     callback: usize,
     token: *mut u64,
 ) -> i32 {
+    trace::call(|| format!("RegisterGuideButtonCallback device {}", who(device)));
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
     if hub.host == 0 || scripted::is_device(device) {
@@ -489,6 +538,7 @@ unsafe extern "system" fn register_keyboard_layout_callback(
     callback: usize,
     token: *mut u64,
 ) -> i32 {
+    trace::call(|| format!("RegisterKeyboardLayoutCallback device {}", who(device)));
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
     if hub.host == 0 || scripted::is_device(device) {
@@ -536,6 +586,7 @@ unsafe extern "system" fn unregister_callback(this: *const Hub, token: u64, time
 }
 
 unsafe extern "system" fn create_dispatcher(this: *const Hub, out: Out) -> i32 {
+    trace::call(|| "CreateDispatcher".into());
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
     if out.is_null() {
@@ -644,6 +695,7 @@ unsafe extern "system" fn host_open_wait_handle(this: *const HostDispatcher, out
 }
 
 unsafe extern "system" fn create_aggregate_device(this: *const Hub, kind: u32, out: Out) -> i32 {
+    trace::call(|| format!("CreateAggregateDevice kind {kind:#x}"));
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
     if hub.host == 0 {
@@ -669,6 +721,7 @@ fn find_device(this: *const Hub, method: usize, value: usize, out: Out) -> i32 {
 }
 
 unsafe extern "system" fn find_device_from_id(this: *const Hub, id: usize, out: Out) -> i32 {
+    trace::call(|| "FindDeviceFromId".into());
     if let Some(d) = scripted::by_id(id) {
         return scripted::hand_out(d, out);
     }
@@ -676,6 +729,7 @@ unsafe extern "system" fn find_device_from_id(this: *const Hub, id: usize, out: 
 }
 
 unsafe extern "system" fn find_device_from_object(this: *const Hub, object: usize, out: Out) -> i32 {
+    trace::call(|| "FindDeviceFromObject".into());
     if scripted::is_device(object) {
         if out.is_null() {
             return E_POINTER;
@@ -696,6 +750,7 @@ unsafe extern "system" fn find_device_from_platform_string(this: *const Hub, nam
 }
 
 unsafe extern "system" fn enable_oem_device_support(this: *const Hub, vendor: u16, product: u16, interface: u8, collection: u8) -> i32 {
+    trace::call(|| "EnableOemDeviceSupport".into());
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
     if hub.host == 0 {
@@ -707,6 +762,7 @@ unsafe extern "system" fn enable_oem_device_support(this: *const Hub, vendor: u1
 }
 
 unsafe extern "system" fn set_focus_policy(this: *const Hub, policy: u32) {
+    trace::call(|| format!("SetFocusPolicy {policy:#x}"));
     // SAFETY: a hub.
     let hub = unsafe { hub(this) };
     if hub.host == 0 {

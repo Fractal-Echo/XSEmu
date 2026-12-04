@@ -2543,7 +2543,7 @@ mod bindless {
         ];
         // SAFETY: a live list of ours.
         let rec = unsafe { crate::xs::list::recorder(raw) }.unwrap();
-        let (user, bound) = rec.bind(true, &layout, HwStage::Cs, &[], &[]).unwrap();
+        let (user, bound) = rec.bind(true, &layout, HwStage::Cs, &[], &[], &[]).unwrap();
         assert_eq!(user[..8], [(resources + 64) as u32, (samplers + 48) as u32, 0, 11, 12, 0x2345_6780, 1, resources as u32]);
         assert_eq!(
             [u64::from(user[0]), u64::from(user[1]), u64::from(user[7])],
@@ -2557,7 +2557,7 @@ mod bindless {
 
         // SAFETY: as above.
         unsafe { set_signature(raw, one.as_raw()) };
-        assert!(rec.bind(true, &layout, HwStage::Cs, &[], &[]).unwrap().1.tables[0] != UNRESOLVED, "the same signature keeps them");
+        assert!(rec.bind(true, &layout, HwStage::Cs, &[], &[], &[]).unwrap().1.tables[0] != UNRESOLVED, "the same signature keeps them");
         // SAFETY: as above.
         unsafe { set_signature(raw, two.as_raw()) };
         let mut cleared = true;

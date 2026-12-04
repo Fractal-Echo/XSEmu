@@ -664,6 +664,82 @@ fn samples_translate_to_valid_dxil() {
     }
 }
 
+/// Descriptors read through a table whose address the program takes from root constants (root slot 0, `s0`-`s2`): an S#
+/// through constant 2 with a high half the code sets and an SGPR offset, an S# through constants 0 and 1 (a 64-bit
+/// address), and a T# through constant 2. Each lists its table for the binder; two addresses in one parameter are
+/// refused by name.
+#[test]
+fn descriptors_through_table_addresses_in_root_constants_translate_to_valid_dxil() {
+    use crate::binding::ConstantTable;
+    use crate::container::native::{RootParam, RootType};
+    let param = |root, user_data, sgprs, slot| RootParam { root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot };
+    let high_set = |a: &mut crate::testing::Asm, sdata: u8, name: &str| {
+        a.sop1("s_mov_b32", Operand::Sgpr(20), Operand::Sgpr(2));
+        a.sop1("s_mov_b32", Operand::Sgpr(21), Operand::Int(0));
+        a.smem(name, sdata, 20, 0, Some(Operand::Sgpr(10)));
+    };
+    let wide = |a: &mut crate::testing::Asm| a.smem("s_load_dwordx4", 44, 0, 16, None);
+    type Body<'a> = &'a dyn Fn(&mut crate::testing::Asm);
+    let programs: [(&str, Body, Option<ConstantTable>); 4] = [
+        (
+            "sampler-high-set",
+            &|a| {
+                high_set(a, 48, "s_load_dwordx4");
+                a.image("image_sample_lz", 4, 0, 8, 48, 0xF, 1);
+            },
+            Some(ConstantTable { slot: 0, dword: 2, high: Some(0) }),
+        ),
+        (
+            "sampler-wide",
+            &|a| {
+                wide(a);
+                a.image("image_sample_l", 4, 0, 24, 44, 0x3, 1);
+            },
+            Some(ConstantTable { slot: 0, dword: 0, high: None }),
+        ),
+        (
+            "image",
+            &|a| {
+                high_set(a, 32, "s_load_dwordx8");
+                a.image("image_load", 4, 0, 32, 0, 0xF, 1);
+            },
+            Some(ConstantTable { slot: 0, dword: 2, high: Some(0) }),
+        ),
+        (
+            "two",
+            &|a| {
+                high_set(a, 48, "s_load_dwordx4");
+                wide(a);
+                a.image("image_sample_lz", 4, 0, 8, 48, 0xF, 1);
+                a.image("image_sample_lz", 8, 0, 8, 44, 0xF, 1);
+            },
+            None,
+        ),
+    ];
+    for wave in [Wave::W32, Wave::W64] {
+        for (name, body, table) in &programs {
+            let mut a = crate::testing::Asm::new();
+            image_descriptors(&mut a);
+            body(&mut a);
+            let mut p = cs(a.finish(), 8);
+            p.wave = wave;
+            p.layout = vec![param(RootType::Constants, 0, 3, 0), param(RootType::Table, 4, 1, 1), param(RootType::ResourceHeap, 6, 1, 2)];
+            match (translate(&p), table) {
+                (Ok(t), Some(table)) => {
+                    assert_eq!(t.constant_tables, [*table], "{name}");
+                    assert!(t.heap_slots.contains(&0), "{name}: {:?}", t.heap_slots);
+                    check(&format!("constant-tables-{name}-{wave:?}"), &t);
+                }
+                (Err(e), None) => assert_eq!(
+                    e.to_string(),
+                    "image_sample_lz with descriptors read through two table addresses in one root constants parameter"
+                ),
+                (r, _) => panic!("{name}: {:?}", r.map(|t| t.constant_tables)),
+            }
+        }
+    }
+}
+
 /// Samples beside a store whose T#s the translation tells apart from the store's only as it runs, one with an S# from a
 /// sampler table and one from a sampler heap: through the write view each filters in the shader as its S# says then.
 #[test]
