@@ -394,3 +394,37 @@ fn address_tables_agree_with_element_offsets_on_both_hardware_versions() {
         }
     }
 }
+
+/// The packed 16-bit BGR formats (B5G6R5, B5G5R5A1, B4G4R4A4) are two-byte elements, placed as the console's library
+/// places every other two-byte colour format: the same size, alignment and element addresses as `R16_UNORM` in each
+/// layout family, a render target and UAV such as a title's 1280x720 B5G5R5A1 among them.
+#[test]
+fn packed_16_bit_formats_place_as_the_other_two_byte_formats() {
+    const R16_UNORM: u32 = 56;
+    let descs = [
+        desc_2d(37, 13, 1, 1, R16_UNORM, LINEAR, 0),
+        desc_2d(37, 13, 1, 1, R16_UNORM, STANDARD_4K, 0),
+        desc_2d(128, 128, 3, 5, R16_UNORM, STANDARD_4K, 0),
+        desc_2d(1280, 720, 1, 1, R16_UNORM, 0, 0x30_0005),
+        desc_2d(1280, 720, 1, 1, R16_UNORM, 0, 0x1),
+        desc_2d(512, 512, 1, 6, R16_UNORM, 0, 0x5),
+        desc_2d(1024, 512, 1, 1, R16_UNORM, 0, 0x4),
+        desc_2d(300, 200, 2, 1, R16_UNORM, 0, 0),
+        Desc { dimension: 4, slices: 16, ..desc_2d(64, 32, 16, 3, R16_UNORM, STANDARD_4K, 0) },
+        Desc { dimension: 2, ..desc_2d(500, 1, 1, 1, R16_UNORM, 0, 0) },
+    ];
+    for hardware in BOTH {
+        for d in descs {
+            let r16 = Surface::from_desc(&d, hardware).unwrap_or_else(|e| panic!("{d:?}: {e:#x}"));
+            for format in [85, 86, 115] {
+                let packed =
+                    Surface::from_desc(&Desc { format, ..d }, hardware).unwrap_or_else(|e| panic!("format {format}, {d:?}: {e:#x}"));
+                assert_eq!((packed.size(), packed.alignment()), (r16.size(), r16.alignment()), "format {format}, {d:?}");
+                for (x, y) in [(0, 0), (1, 0), (7, 3), (u64::from(d.height).min(d.width) - 1, d.height - 1)] {
+                    let at = |s: &Surface| s.element_offset(0, 0, x, y, 0, 0).map(|e| (e.offset, e.bit));
+                    assert_eq!(at(&packed), at(&r16), "format {format}, {d:?} at ({x}, {y})");
+                }
+            }
+        }
+    }
+}

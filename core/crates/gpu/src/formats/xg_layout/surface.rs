@@ -153,13 +153,13 @@ impl Surface {
             3 if desc.layout == 0
                 && desc.mips > 1
                 && matches!(desc.flags, 1 | 5 | 0x100001 | 0x100005 | 0x200001 | 0x200005 | 0x300001 | 0x300005)
-                && matches!(desc.format, 1..=4 | 9..=18 | 23..=39 | 41..=43 | 48..=54 | 56..=65 | 87 | 88 | 90..=93) =>
+                && color_64k_format(desc.format) =>
             {
                 (Plane::compute_64k_mips(desc)?, 3)
             }
             3 if desc.layout == 0
                 && matches!(desc.flags, 1 | 5 | 0x100001 | 0x100005 | 0x200001 | 0x200005 | 0x300001 | 0x300005 | 0xc00001 | 0xc00005)
-                && matches!(desc.format, 1..=4 | 9..=18 | 23..=39 | 41..=43 | 48..=54 | 56..=65 | 87 | 88 | 90..=93) =>
+                && color_64k_format(desc.format) =>
             {
                 (Plane::compute_64k_color(desc)?, 3)
             }
