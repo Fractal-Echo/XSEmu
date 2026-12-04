@@ -915,6 +915,39 @@ mod resources {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// Small textures placed on title memory share one host heap instead of taking 64 KiB each, and
+    /// the heap goes with the last of them.
+    #[test]
+    fn small_placed_textures_share_a_host_heap() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let Some(d) = crate::xs::entry::tests::private_device() else { return };
+        // SAFETY: the title's device is ours.
+        let device = unsafe { crate::xs::com::downcast::<crate::xs::device::Device>(d.as_raw()) }.unwrap();
+        let desc = D3D12_RESOURCE_DESC { Height: 4, Format: DXGI_FORMAT_R16G16B16A16_FLOAT, Flags: D3D12_RESOURCE_FLAG_NONE, ..target(16) };
+        let mut region = xsemu_memory::Region::reserve(None, 0x10000, xsemu_telemetry::Owner::TitleGraphics).unwrap();
+        region.commit(0, 0x10000, xsemu_memory::Protect::ReadWrite).unwrap();
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = call(d.as_raw(), "CreatePlacedResourceX");
+        let textures: Vec<Unknown> = (0..64u64)
+            .map(|i| {
+                let mut out = std::ptr::null_mut();
+                // SAFETY: CreatePlacedResourceX's shape, on memory we own, in PIXEL_SHADER_RESOURCE.
+                take(unsafe { f(d.as_raw(), region.base() + i * 0x400, &desc, 0x80, std::ptr::null(), &IID_RESOURCE, &mut out) }, out)
+            })
+            .collect();
+        assert_eq!(device.inner.small.heaps(), 1, "64 textures of 512 bytes in one heap");
+        drop(textures);
+        assert_eq!(device.inner.small.heaps(), 0, "the heap goes with its last texture");
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// A volume placed on title memory (the console's 4 KiB standard swizzle, layout 261) is filled mip by mip, each
     /// depth slice from where the console's layout put its elements.
     #[test]
