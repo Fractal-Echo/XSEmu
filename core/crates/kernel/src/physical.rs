@@ -640,9 +640,16 @@ impl Physical {
         }
         for (i, &page) in pages.iter().enumerate() {
             let at = base + i as u64 * PAGE;
-            let mapped = self.core_view_page(at, page, i + 1 < pages.len());
-            if let Err(code) = mapped {
-                release_core_view(base, i as u64, pages.len() as u64);
+            if let Err((code, reached)) = self.core_view_page(at, page, i + 1 < pages.len()) {
+                let total = pages.len() as u64;
+                match reached {
+                    Reached::Nothing => release_core_view(base, i as u64, total),
+                    Reached::Split => {
+                        release_core_view(base, i as u64, i as u64 + 1);
+                        release_core_view(at + PAGE, 0, total - i as u64 - 1);
+                    }
+                    Reached::Mapped => release_core_view(base, i as u64 + 1, total),
+                }
                 return Err(code);
             }
         }
@@ -650,17 +657,18 @@ impl Physical {
     }
 
     /// Maps `page` at `at`, the start of the placeholder left of a core view, splitting the rest
-    /// off first when `more` follow, and commits it.
-    fn core_view_page(&mut self, at: u64, page: u64, more: bool) -> Result<(), u32> {
-        let (first, n) = self.pool_of(page).ok_or(ERROR_INVALID_PARAMETER)?;
+    /// off first when `more` follow, and commits it. On failure, the host's error and how far it got.
+    fn core_view_page(&mut self, at: u64, page: u64, more: bool) -> Result<(), (u32, Reached)> {
+        let (first, n) = self.pool_of(page).ok_or((ERROR_INVALID_PARAMETER, Reached::Nothing))?;
         if !self.pools[&first].is_used(n) {
-            return Err(ERROR_INVALID_PARAMETER);
+            return Err((ERROR_INVALID_PARAMETER, Reached::Nothing));
         }
         if more {
             // SAFETY: splits the page at `at` off the placeholder the view is being mapped into.
             unsafe { VirtualFree(at as *mut c_void, PAGE as usize, VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | MEM_PRESERVE_PLACEHOLDER.0)) }
-                .map_err(|_| last_error())?;
+                .map_err(|_| (last_error(), Reached::Nothing))?;
         }
+        let split = if more { Reached::Split } else { Reached::Nothing };
         let pool = &self.pools[&first];
         // SAFETY: replaces the placeholder at `at`, one page, with a view of the pool's page.
         let view = unsafe {
@@ -676,12 +684,12 @@ impl Physical {
             )
         };
         if view.Value.is_null() {
-            return Err(last_error());
+            return Err((last_error(), split));
         }
         let id = pool.id;
         let backed = self.back_section(id, n * PAGE, PAGE, at);
         watch::mapped(at, PAGE, page * PAGE);
-        backed
+        backed.map_err(|code| (code, Reached::Mapped))
     }
 
     /// Commits bytes `[offset, offset + len)` of the section `id`, mapped at `via`, that aren't yet.
@@ -740,6 +748,16 @@ pub fn view_at(address: u64) -> Option<(u64, u32)> {
     let p = physical();
     let (&at, view) = p.views.range(..=address).next_back()?;
     (address < at + view.pages * PAGE).then_some((at + view.pages * PAGE, view.protect))
+}
+
+/// How far [`Physical::core_view_page`] got before it failed: nothing to undo but the placeholder
+/// it was given, that placeholder split into the page and the rest, or the page mapped (and
+/// known to write tracking) in its own.
+#[derive(Clone, Copy)]
+enum Reached {
+    Nothing,
+    Split,
+    Mapped,
 }
 
 /// Unmaps the first `mapped` pages of the core view at `base`, `pages` long, and frees the rest of
