@@ -38,10 +38,11 @@ use super::bindless::loose_length;
 use super::com::{Class, Com, ComPtr, Hresult, S_OK, Unknown};
 use super::device::Device;
 use super::heaps::LooseTable;
-use super::resource::{Resource, register};
+use super::resource::{Held, Resource, register};
 use super::rootsig::TableSpan;
 use xsemu_memory::title_alloc::{self, ALLOCATOR_D3D, MemoryType, Pages};
 use xsemu_memory::{Protect, Region};
+use xsemu_shader::binding::RESOURCE_STRIDE;
 
 /// The console's list and queue types the Core runs, and the host type each becomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -374,6 +375,9 @@ impl Placed {
 struct Loose {
     newest: HashMap<(u64, bool), LooseTable>,
     replaced: Vec<LooseTable>,
+    /// The title pages of each resource table's descriptors, by its address: the bytes held in the GPU address
+    /// directory, so programs can read the table's descriptors from memory, and the title memory they are on.
+    pages: HashMap<u64, (u64, Option<Held>, Arc<super::resource::Chunk>)>,
 }
 
 #[repr(C)]
@@ -422,11 +426,32 @@ impl Allocator {
             return Some(t.base);
         }
         let t = bindless.loose_table(start, count, span.sampler)?;
+        if !span.sampler {
+            self.hold_pages(&mut loose, start, u64::from(t.count) * u64::from(RESOURCE_STRIDE));
+        }
         let base = t.base;
         if let Some(old) = loose.newest.insert((start, span.sampler), t) {
             loose.replaced.push(old);
         }
         Some(base)
+    }
+
+    /// Keeps the `bytes` of title memory at `start`, a loose resource table, in the GPU address directory until the
+    /// reset, unless as many of them are held already.
+    fn hold_pages(&self, loose: &mut Loose, start: u64, bytes: u64) {
+        if bytes == 0 || loose.pages.get(&start).is_some_and(|&(held, ..)| held >= bytes) {
+            return;
+        }
+        let d = &self.device.inner;
+        match d.chunks.open(&d.gpu.device, &d.bindless, start, bytes).and_then(|(chunk, into)| Ok((chunk.hold(start, bytes, into)?, chunk)))
+        {
+            Ok((held, chunk)) => _ = loose.pages.insert(start, (bytes, held, chunk)),
+            Err(e) => {
+                _ = super::failures::failed(e.code().0, "a loose descriptor table's pages in the GPU address directory", || {
+                    format!("table at {start:#x}, {bytes:#x} bytes: {e}")
+                })
+            }
+        }
     }
 
     fn free_loose(&self) {
