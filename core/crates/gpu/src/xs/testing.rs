@@ -943,7 +943,11 @@ mod resources {
             })
             .collect();
         assert_eq!(device.inner.small.heaps(), 1, "64 textures of 512 bytes in one heap");
+        // SAFETY: one of our resources.
+        let held = unsafe { crate::xs::com::downcast::<crate::xs::resource::Resource>(textures[0].as_raw()) }.unwrap().inner.host.clone();
         drop(textures);
+        assert_eq!(device.inner.small.heaps(), 1, "a host texture still held elsewhere (a fill in flight) keeps its room");
+        drop(held);
         assert_eq!(device.inner.small.heaps(), 0, "the heap goes with its last texture");
         crate::xs::entry::tests::assert_no_debug_errors();
     }

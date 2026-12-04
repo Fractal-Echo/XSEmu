@@ -67,6 +67,7 @@ mod win {
     use std::sync::{Arc, Mutex, MutexGuard};
 
     use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::{IUnknown, Interface};
     use xsemu_telemetry::alloc::owner_scope;
     use xsemu_telemetry::{Charge, Domain, Owner, charge};
 
@@ -78,32 +79,84 @@ mod win {
         _vram: Charge,
     }
 
-    /// The shared heaps of one device.
-    #[derive(Default)]
-    pub struct SmallHeaps {
-        pools: Arc<Mutex<Vec<Option<Pool>>>>,
-    }
-
-    /// One texture's room in a shared heap, given back when it goes.
-    pub struct Block {
-        pools: Arc<Mutex<Vec<Option<Pool>>>>,
+    /// A gone texture's room, kept while anything else still holds its host texture: a fill in flight holds it
+    /// until the GPU is past the copy into it, and its units can't be another texture's until then.
+    struct Draining {
+        host: ID3D12Resource,
         pool: usize,
         first: usize,
         count: usize,
     }
 
-    fn lock(pools: &Mutex<Vec<Option<Pool>>>) -> MutexGuard<'_, Vec<Option<Pool>>> {
-        pools.lock().unwrap_or_else(|e| e.into_inner())
+    // SAFETY: D3D12 resources are free-threaded.
+    unsafe impl Send for Draining {}
+
+    #[derive(Default)]
+    struct State {
+        pools: Vec<Option<Pool>>,
+        draining: Vec<Draining>,
+    }
+
+    impl State {
+        /// Gives back the room of every draining texture nothing else holds now, and lets a heap go with its last.
+        fn sweep(&mut self) {
+            let mut i = 0;
+            while i < self.draining.len() {
+                if held_elsewhere(&self.draining[i].host) {
+                    i += 1;
+                    continue;
+                }
+                let d = self.draining.swap_remove(i);
+                let Some(Some(pool)) = self.pools.get_mut(d.pool) else { continue };
+                pool.units.give(d.first, d.count);
+                if pool.units.empty() {
+                    self.pools[d.pool] = None;
+                }
+            }
+        }
+    }
+
+    /// Whether anything but the caller's own reference holds `host`.
+    fn held_elsewhere(host: &ID3D12Resource) -> bool {
+        let unknown: &IUnknown = host.into();
+        // SAFETY: a balanced AddRef and Release on a live object; Release returns the references left.
+        let left = unsafe {
+            (unknown.vtable().AddRef)(unknown.as_raw());
+            (unknown.vtable().Release)(unknown.as_raw())
+        };
+        left > 1
+    }
+
+    /// The shared heaps of one device.
+    #[derive(Default)]
+    pub struct SmallHeaps {
+        state: Arc<Mutex<State>>,
+    }
+
+    /// One texture's room in a shared heap, given back once its host texture is gone.
+    pub struct Block {
+        state: Arc<Mutex<State>>,
+        host: Option<ID3D12Resource>,
+        pool: usize,
+        first: usize,
+        count: usize,
+    }
+
+    // SAFETY: D3D12 resources are free-threaded.
+    unsafe impl Send for Block {}
+    // SAFETY: as above.
+    unsafe impl Sync for Block {}
+
+    fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+        state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     impl Drop for Block {
         fn drop(&mut self) {
-            let mut pools = lock(&self.pools);
-            let Some(Some(pool)) = pools.get_mut(self.pool) else { return };
-            pool.units.give(self.first, self.count);
-            if pool.units.empty() {
-                pools[self.pool] = None;
-            }
+            let Some(host) = self.host.take() else { return };
+            let mut state = lock(&self.state);
+            state.draining.push(Draining { host, pool: self.pool, first: self.first, count: self.count });
+            state.sweep();
         }
     }
 
@@ -122,7 +175,9 @@ mod win {
     impl SmallHeaps {
         /// How many shared heaps there are now.
         pub fn heaps(&self) -> usize {
-            lock(&self.pools).iter().filter(|p| p.is_some()).count()
+            let mut state = lock(&self.state);
+            state.sweep();
+            state.pools.iter().filter(|p| p.is_some()).count()
         }
 
         /// A host texture for `desc`, placed at the small alignment in a shared heap, with its room;
@@ -140,17 +195,33 @@ mod win {
                 Ok(at) => at,
                 Err(e) => return Some(Err(e)),
             };
-            let block = Block { pools: self.pools.clone(), pool, first, count };
-            let heap = lock(&self.pools)[pool].as_ref().map(|p| p.heap.clone()).expect("the pool just given room");
+            let mut block = Block { state: self.state.clone(), host: None, pool, first, count };
+            let heap = lock(&self.state).pools[pool].as_ref().map(|p| p.heap.clone()).expect("the pool just given room");
             let mut r: Option<ID3D12Resource> = None;
             // SAFETY: a valid heap with room for the texture at this offset, aligned as asked.
             let made = unsafe { device.CreatePlacedResource(&heap, first as u64 * UNIT, &small, state, None, &mut r) };
-            Some(made.and_then(|()| r.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))).map(|r| (r, block)))
+            let host = match made.and_then(|()| r.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))) {
+                Ok(host) => host,
+                Err(e) => {
+                    let mut held = lock(&self.state);
+                    if let Some(Some(p)) = held.pools.get_mut(pool) {
+                        p.units.give(first, count);
+                        if p.units.empty() {
+                            held.pools[pool] = None;
+                        }
+                    }
+                    return Some(Err(e));
+                }
+            };
+            block.host = Some(host.clone());
+            Some(Ok((host, block)))
         }
 
         /// A pool and the first of `count` units taken there, in a new heap when none has room.
         fn room(&self, device: &ID3D12Device, count: usize) -> windows::core::Result<(usize, usize)> {
-            let mut pools = lock(&self.pools);
+            let mut state = lock(&self.state);
+            state.sweep();
+            let pools = &mut state.pools;
             for (i, pool) in pools.iter_mut().enumerate() {
                 if let Some(first) = pool.as_mut().and_then(|p| p.units.take(count)) {
                     return Ok((i, first));
