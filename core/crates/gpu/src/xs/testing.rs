@@ -1265,7 +1265,7 @@ mod resources {
 
     /// Opening an allocation as a heap pins its pages: the host won't change their protection any
     /// more, so write tracking can't arm them, but an allocation reserved with write watching
-    /// still records the CPU's writes to them.
+    /// still records the CPU's writes to them. Pinning records every page as written once.
     #[test]
     fn title_memory_opened_as_a_heap_keeps_its_protection_and_records_writes() {
         use windows::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READONLY, VirtualProtect};
@@ -1290,13 +1290,16 @@ mod resources {
             return;
         }
         let _placed = take(hr, out);
+        let mut written = Vec::new();
+        region.take_written(&mut written).unwrap();
+        assert_eq!(written.len(), 16, "pinning counts as writing every page");
         let mut was = PAGE_PROTECTION_FLAGS::default();
         // SAFETY: one committed page of the region.
         let protected = unsafe { VirtualProtect((region.base() + 0x3000) as *const c_void, 0x1000, PAGE_READONLY, &mut was) };
         assert!(protected.is_err(), "the host still changes a pinned page's protection");
         // SAFETY: a committed, writable page of the region.
         unsafe { ((region.base() + 0x5008) as *mut u8).write_volatile(1) };
-        let mut written = Vec::new();
+        written.clear();
         region.take_written(&mut written).unwrap();
         assert_eq!(written, [region.base() + 0x5000], "the write is recorded");
     }
