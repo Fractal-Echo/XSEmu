@@ -58,10 +58,15 @@ mod tests {
     fn each_kind_of_call_is_logged_first_and_at_powers_of_ten() {
         assert_eq!(call(|| unreachable!("not made while off")), None);
         set(true);
-        let logged: Vec<u64> = (0..120).filter_map(|_| call(|| "GetCurrentReading kind 0x10".into()).map(|(_, n)| n)).collect();
+        let logged: Vec<u64> = (0..120).filter_map(|_| call(|| "test: GetCurrentReading kind 0x10".into()).map(|(_, n)| n)).collect();
         assert_eq!(logged, [1, 10, 100]);
-        assert_eq!(call(|| "GetNextReading".into()), Some(("GetNextReading".into(), 1)));
-        assert_eq!(calls(), [("GetCurrentReading kind 0x10".to_string(), 120), ("GetNextReading".to_string(), 1)]);
+        assert_eq!(call(|| "test: GetNextReading".into()), Some(("test: GetNextReading".into(), 1)));
+        let ours: Vec<(String, u64)> = calls().into_iter().filter(|(w, _)| w.starts_with("test:")).collect();
+        assert_eq!(
+            ours,
+            [("test: GetCurrentReading kind 0x10".to_string(), 120), ("test: GetNextReading".to_string(), 1)],
+            "in the order first seen"
+        );
         set(false);
     }
 }

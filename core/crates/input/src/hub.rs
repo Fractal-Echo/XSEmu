@@ -245,73 +245,32 @@ unsafe extern "system" fn get_current_reading(this: *const Hub, kind: u32, devic
 
 unsafe extern "system" fn get_next_reading(this: *const Hub, reference: usize, kind: u32, device: usize, out: Out) -> i32 {
     trace::call(|| format!("GetNextReading kind {kind:#x}, device {}, reference {}", who(device), whose(reference)));
-    // SAFETY: a hub, and the caller's arguments.
-    unsafe { neighbour(hub(this), "GetNextReading", reference, kind, device, true, out) }
+    // SAFETY: a hub.
+    let hub = unsafe { hub(this) };
+    if scripted::is_reading(reference) || scripted::is_device(device) {
+        return scripted::step(reference, kind, device, true, out);
+    }
+    if hub.host == 0 {
+        return none(out, READING_NOT_FOUND);
+    }
+    let (h, f) = host!(hub, "GetNextReading", unsafe extern "system" fn(usize, usize, u32, usize, Out) -> i32);
+    // SAFETY: the PC's method, with the caller's arguments.
+    unsafe { f(h, reference, kind, device, out) }
 }
 
 unsafe extern "system" fn get_previous_reading(this: *const Hub, reference: usize, kind: u32, device: usize, out: Out) -> i32 {
     trace::call(|| format!("GetPreviousReading kind {kind:#x}, device {}, reference {}", who(device), whose(reference)));
-    // SAFETY: a hub, and the caller's arguments.
-    unsafe { neighbour(hub(this), "GetPreviousReading", reference, kind, device, false, out) }
-}
-
-/// The reading after (`later`) or before `reference`. With no device named and the script's
-/// devices beside the PC's, the history is both, in timestamp order: a title walking readings one
-/// by one from either source sees every reading of both.
-///
-/// # Safety
-/// The caller's arguments to `GetNextReading` or `GetPreviousReading`.
-unsafe fn neighbour(hub: &Hub, method: &'static str, reference: usize, kind: u32, device: usize, later: bool, out: Out) -> i32 {
-    let ours = scripted::is_reading(reference);
-    let merged = device == 0 && hub.host != 0 && reference != 0 && (ours || scripted::answers(kind, 0));
-    if !merged {
-        if ours || scripted::is_device(device) {
-            return scripted::step(reference, kind, device, later, out);
-        }
-        if hub.host == 0 {
-            return none(out, READING_NOT_FOUND);
-        }
-        let (h, f) = (hub.host, host_method::<unsafe extern "system" fn(usize, usize, u32, usize, Out) -> i32>(hub, method));
-        // SAFETY: the PC's method, with the caller's arguments.
-        return unsafe { f(h, reference, kind, device, out) };
+    // SAFETY: a hub.
+    let hub = unsafe { hub(this) };
+    if scripted::is_reading(reference) || scripted::is_device(device) {
+        return scripted::step(reference, kind, device, false, out);
     }
-    if out.is_null() {
-        return E_POINTER;
+    if hub.host == 0 {
+        return none(out, READING_NOT_FOUND);
     }
-    // SAFETY: the reference is the script's or the PC's reading.
-    let at = if ours { scripted::reading_timestamp(reference) } else { unsafe { pc_timestamp(reference) } };
-    let script = scripted::around(at, kind, later);
-    let pc = if ours {
-        // SAFETY: the PC's methods.
-        unsafe { pc_around(hub, at, kind, later) }
-    } else {
-        let f = host_method::<unsafe extern "system" fn(usize, usize, u32, usize, Out) -> i32>(hub, method);
-        let mut theirs = std::ptr::null_mut();
-        // SAFETY: the PC's method, with the caller's PC reading.
-        (unsafe { f(hub.host, reference, kind, 0, &mut theirs) } >= 0 && !theirs.is_null()).then_some(theirs as usize)
-    };
-    match (script, pc) {
-        (None, None) => none(out, READING_NOT_FOUND),
-        (Some(r), None) => scripted::hand_out(r, out),
-        (Some(r), Some(p)) => {
-            // SAFETY: the PC's reading.
-            let pc_at = unsafe { pc_timestamp(p) };
-            if (pc_at < r.timestamp()) == later {
-                // SAFETY: the caller's out pointer.
-                unsafe { *out = p as *mut c_void };
-                S_OK
-            } else {
-                // SAFETY: a reading the PC handed us.
-                unsafe { pc_release(p) };
-                scripted::hand_out(r, out)
-            }
-        }
-        (None, Some(p)) => {
-            // SAFETY: the caller's out pointer.
-            unsafe { *out = p as *mut c_void };
-            S_OK
-        }
-    }
+    let (h, f) = host!(hub, "GetPreviousReading", unsafe extern "system" fn(usize, usize, u32, usize, Out) -> i32);
+    // SAFETY: the PC's method, with the caller's arguments.
+    unsafe { f(h, reference, kind, device, out) }
 }
 
 /// Whose device `device` is, for the trace.
@@ -330,13 +289,6 @@ fn whose(reading: usize) -> &'static str {
         r if scripted::is_reading(r) => "script",
         _ => "pc",
     }
-}
-
-/// The PC's method `method`, typed as `F` (the object comes first).
-fn host_method<F: Copy>(hub: &Hub, method: &'static str) -> F {
-    assert_eq!(std::mem::size_of::<F>(), 8);
-    // SAFETY: the PC's IGameInput, whose table has the console's slots (abi.rs).
-    unsafe { std::mem::transmute_copy(&*(*(hub.host as *const *const usize)).add(GAME_INPUT.slot(method))) }
 }
 
 /// A PC reading's timestamp.
@@ -361,60 +313,6 @@ unsafe fn pc_release(reading: usize) {
     unsafe {
         let f: unsafe extern "system" fn(usize) -> u32 = std::mem::transmute(*(*(reading as *const *const usize)).add(2));
         f(reading);
-    }
-}
-
-/// The furthest the Core walks back through the PC's history.
-const WALK: usize = 256;
-
-/// The PC's first reading of `kind` after `at` (`later`), or its last before, on any device: found
-/// by walking back from its newest.
-///
-/// # Safety
-/// `hub` has the PC's GameInput behind it.
-unsafe fn pc_around(hub: &Hub, at: u64, kind: u32, later: bool) -> Option<usize> {
-    let current = host_method::<unsafe extern "system" fn(usize, u32, usize, Out) -> i32>(hub, "GetCurrentReading");
-    let previous = host_method::<unsafe extern "system" fn(usize, usize, u32, usize, Out) -> i32>(hub, "GetPreviousReading");
-    let mut cur = std::ptr::null_mut();
-    // SAFETY: the PC's methods, and readings they hand out.
-    unsafe {
-        if current(hub.host, kind, 0, &mut cur) < 0 || cur.is_null() {
-            return None;
-        }
-        let cur_at = pc_timestamp(cur as usize);
-        if later && cur_at <= at {
-            pc_release(cur as usize);
-            return None;
-        }
-        if !later && cur_at < at {
-            return Some(cur as usize);
-        }
-        for _ in 0..WALK {
-            let mut prev = std::ptr::null_mut();
-            if previous(hub.host, cur as usize, kind, 0, &mut prev) < 0 || prev.is_null() {
-                if later {
-                    return Some(cur as usize);
-                }
-                pc_release(cur as usize);
-                return None;
-            }
-            let prev_at = pc_timestamp(prev as usize);
-            if later && prev_at <= at {
-                pc_release(prev as usize);
-                return Some(cur as usize);
-            }
-            pc_release(cur as usize);
-            cur = prev;
-            if !later && prev_at < at {
-                return Some(cur as usize);
-            }
-        }
-        if later {
-            Some(cur as usize)
-        } else {
-            pc_release(cur as usize);
-            None
-        }
     }
 }
 
