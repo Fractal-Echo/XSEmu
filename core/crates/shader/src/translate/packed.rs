@@ -10,9 +10,9 @@
 //! sets its bit as the f16 half `opsel` picks, an inline float then a dword as a packed f16 operation's is (its half in
 //! the low half, as ACO types a mix source `opsel_hi` marks 16-bit); `neg_hi` is their `abs`. The fused multiply-add is
 //! the host's `FMad`, as `v_fma_f32`'s is; mixlo and mixhi narrow their sum by the fp16 rounding and write it to the
-//! low or high half, keeping the other. Under a directed rounding the sum is rounded to odd first, so it narrows as
-//! the exact one would: in fp32 by `f16.rs`'s fused multiply-add when all three sources are halves, else in fp64
-//! ([`odd`]).
+//! low or high half, keeping the other. Under a directed rounding the exact sum is rounded once: when all three
+//! sources are halves, by `f16.rs`'s fused multiply-add (its fp32 sum rounded to odd, then narrowed); else in 32- and
+//! 64-bit integer arithmetic ([`exact`]), with no fp64.
 
 use super::f16::{fma, max, min, narrow, widen, zero_sign};
 use super::hwreg::Round;
@@ -179,19 +179,22 @@ fn mix(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
         s.push(x);
     }
     let round = if op == Op::VFmaMixF32 { Round::NearestEven } else { cx.round16()? };
-    let r = match round {
-        Round::NearestEven => cx.op_call("dx.op.tertiary.f32", 46, cx.t.f32, &[cx.t.f32; 3], RN, &[s[0], s[1], s[2]]),
-        _ if v.opsel_hi & 0b111 == 0b111 => fma(cx, s[0], s[1], s[2], round),
-        _ => odd(cx, s[0], s[1], s[2]),
+    let h = if round != Round::NearestEven && v.opsel_hi & 0b111 != 0b111 {
+        exact(cx, [s[0], s[1], s[2]], round, v.clamp)
+    } else {
+        let r = match round {
+            Round::NearestEven => cx.op_call("dx.op.tertiary.f32", 46, cx.t.f32, &[cx.t.f32; 3], RN, &[s[0], s[1], s[2]]),
+            _ => fma(cx, s[0], s[1], s[2], round),
+        };
+        let r = zero_sign(cx, r, [s[0], s[1], s[2]], round);
+        let r = if v.clamp { cx.op_call("dx.op.unary.f32", 7, cx.t.f32, &[cx.t.f32], RN, &[r]) } else { r };
+        if op == Op::VFmaMixF32 {
+            let bits = cx.bitcast(r, cx.t.i32);
+            cx.vdst(v.vdst, bits);
+            return Ok(());
+        }
+        narrow(cx, r, round)
     };
-    let r = zero_sign(cx, r, [s[0], s[1], s[2]], round);
-    let r = if v.clamp { cx.op_call("dx.op.unary.f32", 7, cx.t.f32, &[cx.t.f32], RN, &[r]) } else { r };
-    if op == Op::VFmaMixF32 {
-        let bits = cx.bitcast(r, cx.t.i32);
-        cx.vdst(v.vdst, bits);
-        return Ok(());
-    }
-    let h = narrow(cx, r, round);
     let old = cx.get(cx.vgpr(v.vdst));
     let high = op == Op::VFmaMixhiF16;
     let (keep, k) = (cx.i32(if high { 0xFFFF } else { 0xFFFF_0000u32 as i32 as i64 }), cx.i32(if high { 16 } else { 0 }));
@@ -202,50 +205,195 @@ fn mix(cx: &mut Ctx<'_, '_>, op: Op, v: &Valu) -> Result<()> {
     Ok(())
 }
 
-/// `a * b + c` of fp32 values rounded to odd in fp32, so a directed rounding to a half rounds it as it would the exact
-/// value: the product is exact in fp64, the fp64 sum's error is found exactly (Knuth's two-sum, every term far above
-/// fp64's denormals) and an inexact sum with an even last bit steps one unit toward it; then fp32's nearest value is
-/// stepped toward zero where it is past the sum, and its last bit set where it isn't the sum.
-fn odd(cx: &mut Ctx<'_, '_>, a: Value, b: Value, c: Value) -> Value {
-    let (f64_ty, i64_ty) = (cx.f64_ty(), cx.i64_ty());
-    let [a, b, c] = [a, b, c].map(|x| cx.b.cast(CastOp::FPExt, x, f64_ty));
-    let p = cx.b.bin(BinOp::Mul, a, b);
-    let s = cx.b.bin(BinOp::Add, p, c);
-    let bb = cx.b.bin(BinOp::Sub, s, p);
-    let back = cx.b.bin(BinOp::Sub, s, bb);
-    let ep = cx.b.bin(BinOp::Sub, p, back);
-    let ec = cx.b.bin(BinOp::Sub, c, bb);
-    let err = cx.b.bin(BinOp::Add, ep, ec);
-    let bits = cx.bitcast(s, i64_ty);
-    let (one, zero) = (cx.i64(1), cx.i64(0));
-    let last = cx.b.bin(BinOp::And, bits, one);
-    let even = cx.b.cmp(Pred::IEq, last, zero);
-    let fz = cx.f64(0.0);
-    let inexact = cx.b.cmp(Pred::FOne, err, fz);
-    let m = cx.i64(0x7FF0_0000_0000_0000);
-    let e = cx.b.bin(BinOp::And, bits, m);
-    let finite = cx.b.cmp(Pred::INe, e, m);
-    let step = cx.b.bin(BinOp::And, even, inexact);
-    let step = cx.b.bin(BinOp::And, step, finite);
-    let s_neg = cx.b.cmp(Pred::FOlt, s, fz);
-    let e_neg = cx.b.cmp(Pred::FOlt, err, fz);
-    let away = cx.b.cmp(Pred::IEq, s_neg, e_neg);
-    let minus = cx.i64(-1);
-    let delta = cx.b.select(away, one, minus);
-    let delta = cx.b.select(step, delta, zero);
-    let bits = cx.b.bin(BinOp::Add, bits, delta);
-    let s = cx.bitcast(bits, f64_ty);
-    let t = cx.b.cast(CastOp::FPTrunc, s, cx.t.f32);
-    let wide = cx.b.cast(CastOp::FPExt, t, f64_ty);
-    let positive = cx.b.cmp(Pred::FOgt, s, fz);
-    let above = cx.b.cmp(Pred::FOgt, wide, s);
-    let below = cx.b.cmp(Pred::FOlt, wide, s);
-    let past = cx.b.select(positive, above, below);
-    let past = cx.zext(past, cx.t.i32);
-    let missed = cx.b.cmp(Pred::FOne, wide, s);
-    let missed = cx.zext(missed, cx.t.i32);
-    let tb = cx.bitcast(t, cx.t.i32);
-    let tb = cx.b.bin(BinOp::Sub, tb, past);
-    let tb = cx.b.bin(BinOp::Or, tb, missed);
-    cx.bitcast(tb, cx.t.f32)
+/// `a * b + c` of fp32 values rounded once by the directed `round` to a half, as half bits in an i32, in integer
+/// arithmetic: the product's 48-bit significand and `c`'s are each put with their top bit at bit 62 of an i64, the
+/// smaller shifted to the larger's exponent with the bits it loses kept as a sticky bit below the rest (which lie at
+/// bit 1 up, so a sum or difference is never exact where the exact one isn't), and the sum's bits at and past the
+/// half's unit there (2^-24 at least) rounded up or down by the rounding and the sign. Denormal inputs count as 0
+/// where the float mode flushes them. An exact zero takes `zero_sign`'s sign; an infinity or NaN source takes the
+/// host's `FMad`, narrowed. `clamp` saturates the result to [0, 1].
+fn exact(cx: &mut Ctx<'_, '_>, [a, b, c]: [Value; 3], round: Round, clamp: bool) -> Value {
+    let flush = cx.mode.denorm() == Some(crate::dxil::Attr::Fp32DenormFtz);
+    let i64_ty = cx.i64_ty();
+    let decode = |cx: &mut Ctx<'_, '_>, x: Value| {
+        let bits = cx.bitcast(x, cx.t.i32);
+        let k31 = cx.i32(31);
+        let sign = cx.b.bin(BinOp::LShr, bits, k31);
+        let k23 = cx.i32(23);
+        let e = cx.b.bin(BinOp::LShr, bits, k23);
+        let m = cx.i32(0xFF);
+        let e = cx.b.bin(BinOp::And, e, m);
+        let m = cx.i32(0x7F_FFFF);
+        let mant = cx.b.bin(BinOp::And, bits, m);
+        let zero = cx.i32(0);
+        let denormal = cx.b.cmp(Pred::IEq, e, zero);
+        let implicit = cx.i32(0x80_0000);
+        let normal = cx.b.bin(BinOp::Or, mant, implicit);
+        let mant = cx.b.select(denormal, if flush { zero } else { mant }, normal);
+        let bias = cx.i32(150);
+        let ex = cx.b.bin(BinOp::Sub, e, bias);
+        let low = cx.i32(-149);
+        let ex = cx.b.select(denormal, low, ex);
+        let all = cx.i32(0xFF);
+        let special = cx.b.cmp(Pred::IEq, e, all);
+        (sign, ex, mant, special)
+    };
+    let (sa, ea, ma, xa) = decode(cx, a);
+    let (sb, eb, mb, xb) = decode(cx, b);
+    let (sc, ec, mc, xc) = decode(cx, c);
+    let sp = cx.b.bin(BinOp::Xor, sa, sb);
+    let (wa, wb) = (cx.zext(ma, i64_ty), cx.zext(mb, i64_ty));
+    let product = cx.b.bin(BinOp::Mul, wa, wb);
+    let ep = cx.b.bin(BinOp::Add, ea, eb);
+    let wc = cx.zext(mc, i64_ty);
+    let (pv, pe, pz) = top_at_62(cx, product, ep);
+    let (cv, ce, cz) = top_at_62(cx, wc, ec);
+    let higher = cx.b.cmp(Pred::ISgt, pe, ce);
+    let level = cx.b.cmp(Pred::IEq, pe, ce);
+    let more = cx.b.cmp(Pred::IUge, pv, cv);
+    let level = cx.b.bin(BinOp::And, level, more);
+    let larger = cx.b.bin(BinOp::Or, higher, level);
+    let larger = cx.b.bin(BinOp::Or, larger, cz);
+    let t = cx.b.module.i1(true);
+    let nonzero = cx.b.bin(BinOp::Xor, pz, t);
+    let p_big = cx.b.bin(BinOp::And, larger, nonzero);
+    let (l, le, ls) = (cx.b.select(p_big, pv, cv), cx.b.select(p_big, pe, ce), cx.b.select(p_big, sp, sc));
+    let (tv, te, ts) = (cx.b.select(p_big, cv, pv), cx.b.select(p_big, ce, pe), cx.b.select(p_big, sc, sp));
+    let d = cx.b.bin(BinOp::Sub, le, te);
+    let (zero, k63) = (cx.i32(0), cx.i32(63));
+    let d = cx.op_call("dx.op.binary.i32", 37, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[d, zero]);
+    let d = cx.op_call("dx.op.binary.i32", 38, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[d, k63]);
+    let (q, lost) = shift_right(cx, tv, d);
+    let (one, zero64) = (cx.i64(1), cx.i64(0));
+    let low = cx.b.bin(BinOp::And, q, one);
+    let low = cx.b.cmp(Pred::INe, low, zero64);
+    let sticky = cx.b.bin(BinOp::Or, lost, low);
+    let even = cx.i64(-2);
+    let q = cx.b.bin(BinOp::And, q, even);
+    let sticky = cx.zext(sticky, i64_ty);
+    let q = cx.b.bin(BinOp::Or, q, sticky);
+    let same = cx.b.cmp(Pred::IEq, ls, ts);
+    let sum = cx.b.bin(BinOp::Add, l, q);
+    let difference = cx.b.bin(BinOp::Sub, l, q);
+    let s = cx.b.select(same, sum, difference);
+    let lead = clz64(cx, s);
+    let top = cx.b.bin(BinOp::Sub, k63, lead);
+    let top = cx.b.bin(BinOp::Add, le, top);
+    let k10 = cx.i32(10);
+    let lsb = cx.b.bin(BinOp::Sub, top, k10);
+    let floor = cx.i32(-24);
+    let lsb = cx.op_call("dx.op.binary.i32", 37, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[lsb, floor]);
+    let k = cx.b.bin(BinOp::Sub, lsb, le);
+    let below = cx.b.cmp(Pred::ISlt, k, zero);
+    let up = cx.b.bin(BinOp::Sub, zero, k);
+    let up = cx.op_call("dx.op.binary.i32", 38, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[up, k63]);
+    let up = cx.zext(up, i64_ty);
+    let raised = cx.b.bin(BinOp::Shl, s, up);
+    let kc = cx.op_call("dx.op.binary.i32", 37, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[k, zero]);
+    let kc = cx.op_call("dx.op.binary.i32", 38, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[kc, k63]);
+    let (cut, rest) = shift_right(cx, s, kc);
+    let past = cx.b.cmp(Pred::ISgt, k, k63);
+    let any = cx.b.cmp(Pred::INe, s, zero64);
+    let cut = cx.b.select(past, zero64, cut);
+    let rest = cx.b.select(past, any, rest);
+    let q = cx.b.select(below, raised, cut);
+    let f = cx.b.module.i1(false);
+    let inexact = cx.b.select(below, f, rest);
+    let q = cx.b.cast(CastOp::Trunc, q, cx.t.i32);
+    let away = match round {
+        Round::Up => Some(cx.b.cmp(Pred::IEq, ls, zero)),
+        Round::Down => Some(cx.b.cmp(Pred::INe, ls, zero)),
+        _ => None,
+    };
+    let q = match away {
+        Some(away) => {
+            let step = cx.b.bin(BinOp::And, away, inexact);
+            let step = cx.zext(step, cx.t.i32);
+            cx.b.bin(BinOp::Add, q, step)
+        }
+        None => q,
+    };
+    let k25 = cx.i32(25);
+    let exponent = cx.b.bin(BinOp::Add, lsb, k25);
+    let exponent = cx.b.bin(BinOp::Shl, exponent, k10);
+    let normal = cx.b.bin(BinOp::Add, exponent, q);
+    let implicit = cx.i32(1024);
+    let normal = cx.b.bin(BinOp::Sub, normal, implicit);
+    let denormal = cx.b.cmp(Pred::IEq, lsb, floor);
+    let h = cx.b.select(denormal, q, normal);
+    let (inf, largest) = (cx.i32(0x7C00), cx.i32(0x7BFF));
+    let big = cx.b.cmp(Pred::IUge, h, inf);
+    let limit = match away {
+        Some(away) => cx.b.select(away, inf, largest),
+        None => largest,
+    };
+    let h = cx.b.select(big, limit, h);
+    let k15 = cx.i32(15);
+    let sign = cx.b.bin(BinOp::Shl, ls, k15);
+    let h = cx.b.bin(BinOp::Or, h, sign);
+    let zero_sum = cx.b.cmp(Pred::IEq, s, zero64);
+    let both = cx.b.bin(if round == Round::Down { BinOp::Or } else { BinOp::And }, sp, sc);
+    let signed_zero = cx.b.bin(BinOp::Shl, both, k15);
+    let h = cx.b.select(zero_sum, signed_zero, h);
+    let h = if clamp {
+        let sign_bit = cx.i32(0x8000);
+        let negative = cx.b.cmp(Pred::IUge, h, sign_bit);
+        let one = cx.i32(0x3C00);
+        let over = cx.b.cmp(Pred::IUgt, h, one);
+        let h = cx.b.select(over, one, h);
+        cx.b.select(negative, zero, h)
+    } else {
+        h
+    };
+    let special = cx.b.bin(BinOp::Or, xa, xb);
+    let special = cx.b.bin(BinOp::Or, special, xc);
+    let host = cx.op_call("dx.op.tertiary.f32", 46, cx.t.f32, &[cx.t.f32; 3], RN, &[a, b, c]);
+    let host = if clamp { cx.op_call("dx.op.unary.f32", 7, cx.t.f32, &[cx.t.f32], RN, &[host]) } else { host };
+    let host = narrow(cx, host, round);
+    cx.b.select(special, host, h)
+}
+
+/// `v` (an i64) shifted left so its top set bit is bit 62, the exponent of its bit 0 then, and whether it is 0.
+fn top_at_62(cx: &mut Ctx<'_, '_>, v: Value, e: Value) -> (Value, Value, Value) {
+    let lead = clz64(cx, v);
+    let one = cx.i32(1);
+    let shift = cx.b.bin(BinOp::Sub, lead, one);
+    let zero = cx.i32(0);
+    let shift = cx.op_call("dx.op.binary.i32", 37, cx.t.i32, &[cx.t.i32, cx.t.i32], RN, &[shift, zero]);
+    let i64_ty = cx.i64_ty();
+    let wide = cx.zext(shift, i64_ty);
+    let placed = cx.b.bin(BinOp::Shl, v, wide);
+    let e = cx.b.bin(BinOp::Sub, e, shift);
+    let zero64 = cx.i64(0);
+    let is_zero = cx.b.cmp(Pred::IEq, v, zero64);
+    (placed, e, is_zero)
+}
+
+/// The leading zeros of an i64 (an i32; 64 for 0), from DXIL's `FirstbitHi`, which counts from the top and gives -1
+/// for no bit.
+fn clz64(cx: &mut Ctx<'_, '_>, v: Value) -> Value {
+    let (lo, hi) = cx.split(v);
+    let first = |cx: &mut Ctx<'_, '_>, x: Value| cx.op_call("dx.op.unaryBits.i32", 33, cx.t.i32, &[cx.t.i32], RN, &[x]);
+    let (h, l) = (first(cx, hi), first(cx, lo));
+    let zero = cx.i32(0);
+    let upper = cx.b.cmp(Pred::INe, hi, zero);
+    let k32 = cx.i32(32);
+    let l = cx.b.bin(BinOp::Add, l, k32);
+    let none = cx.b.cmp(Pred::IEq, lo, zero);
+    let k64 = cx.i32(64);
+    let l = cx.b.select(none, k64, l);
+    cx.b.select(upper, h, l)
+}
+
+/// `v` (an i64) shifted right by `n` (0-63, an i32), and whether a set bit fell off.
+fn shift_right(cx: &mut Ctx<'_, '_>, v: Value, n: Value) -> (Value, Value) {
+    let i64_ty = cx.i64_ty();
+    let n = cx.zext(n, i64_ty);
+    let q = cx.b.bin(BinOp::LShr, v, n);
+    let one = cx.i64(1);
+    let unit = cx.b.bin(BinOp::Shl, one, n);
+    let mask = cx.b.bin(BinOp::Sub, unit, one);
+    let rest = cx.b.bin(BinOp::And, v, mask);
+    let zero = cx.i64(0);
+    (q, cx.b.cmp(Pred::INe, rest, zero))
 }

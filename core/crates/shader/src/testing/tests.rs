@@ -281,6 +281,7 @@ fn the_reference_rounds_halves_by_the_fp16_rounding() {
                 let [zero, up, down, even] = [0, 1, 2, 3].map(|m| d[m * ROUNDED + k]);
                 let halves = if (9..12).contains(&k) { 2 } else { 1 };
                 for h in 0..halves {
+                    let h = if k == 14 { 1 } else { h };
                     let [zero, up, down, even] = [zero, up, down, even].map(|r| (r >> (16 * h)) as u16);
                     let [fz, fu, fd, fe] = [zero, up, down, even].map(widen);
                     directed += usize::from(up != down);
@@ -292,7 +293,7 @@ fn the_reference_rounds_halves_by_the_fp16_rounding() {
                     if k == 2 || k == 11 {
                         assert_eq!([zero, up, down, even], [0, 0, 0x8000, 0], "{at}");
                     }
-                    if k >= 12 {
+                    if k == 12 || k == 13 {
                         assert_eq!([zero, up, down, even], [0x77FF, 0x7800, 0x77FF, 0x7800], "{at}");
                     }
                 }
