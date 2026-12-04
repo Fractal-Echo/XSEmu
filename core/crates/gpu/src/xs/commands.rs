@@ -361,7 +361,7 @@ unsafe extern "system" fn clear_uav_uint(
     // SAFETY: live host views in our heaps, the shader-visible one set on the list first.
     rec(p).record(|l| unsafe {
         l.SetDescriptorHeaps(&[Some(bindless.heap.clone()), Some(bindless.sampler_heap.clone())]);
-        l.ClearUnorderedAccessViewUint(v.gpu, v.cpu, &v.resource, &values, rects);
+        bindless.with_clear_view(&v, |cpu| l.ClearUnorderedAccessViewUint(v.gpu, cpu, &v.resource, &values, rects));
     });
 }
 
@@ -383,7 +383,7 @@ unsafe extern "system" fn clear_uav_float(
     // SAFETY: as above.
     rec(p).record(|l| unsafe {
         l.SetDescriptorHeaps(&[Some(bindless.heap.clone()), Some(bindless.sampler_heap.clone())]);
-        l.ClearUnorderedAccessViewFloat(v.gpu, v.cpu, &v.resource, &values, rects);
+        bindless.with_clear_view(&v, |cpu| l.ClearUnorderedAccessViewFloat(v.gpu, cpu, &v.resource, &values, rects));
     });
 }
 

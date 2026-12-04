@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
@@ -152,21 +152,16 @@ pub struct Bindless {
     _charges: [Charge; 3],
     /// Bumped whenever a resource is released: a loose table mirrored before may name a host resource that is gone.
     resources_released: AtomicU64,
-    /// CPU-only descriptors for UAV clears, which take their view's CPU handle outside any shader-visible heap and
-    /// read it during the call, so a ring of them is reused in turn.
-    clears: ID3D12DescriptorHeap,
-    clear_next: AtomicU32,
+    /// The one CPU-only descriptor UAV clears make their view in: a clear takes its view's CPU handle outside any
+    /// shader-visible heap and reads it during the call, so the lock is held from the view's making to the call.
+    clear: Mutex<ID3D12DescriptorHeap>,
 }
 
-/// The CPU-only descriptors a UAV clear's views are made in.
-const CLEAR_VIEWS: u32 = 64;
-
-/// The host side of a UAV clear: the view in the list's shader-visible heap, the same view outside it, and the
-/// resource both view.
+/// The host side of a UAV clear: the view in the list's shader-visible heap, the resource and its description.
 pub struct ClearViews {
     pub gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
-    pub cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
     pub resource: ID3D12Resource,
+    desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the mappings are written under the state lock.
@@ -240,10 +235,10 @@ impl Bindless {
             )
         };
         // SAFETY: a valid device and description.
-        let clears: ID3D12DescriptorHeap = unsafe {
+        let clear: ID3D12DescriptorHeap = unsafe {
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: CLEAR_VIEWS,
+                NumDescriptors: 1,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
                 NodeMask: 0,
             })?
@@ -322,8 +317,7 @@ impl Bindless {
             remap,
             resource_remap,
             resources_released: AtomicU64::new(0),
-            clears,
-            clear_next: AtomicU32::new(0),
+            clear: Mutex::new(clear),
         };
         b.structured(TOP, &b.top.buffer, TOP_ENTRIES as u32, 4);
         b.structured(DIRECTORY, &b.blocks.buffer, (BLOCKS * BLOCK_PAGES) as u32, size_of::<Entry>() as u32);
@@ -644,31 +638,44 @@ impl Bindless {
         self.mirror_slot(index, address, words, true);
     }
 
-    /// The views a UAV clear of the console slot at `address`, holding `words`, takes: the slot is mirrored again
-    /// from `words` and its write twin is the GPU view, made again in the clear ring for the CPU one. `None` when the
-    /// address is in no shader-visible heap or the slot names nothing the host can write.
+    /// The views a UAV clear of the console slot at `address`, holding `words`, takes: the slot's write twin is the
+    /// GPU view. A slot not mirrored yet is mirrored from `words`; one already mirrored is left as it is, since
+    /// submitted work may still read its descriptors, and takes a change of the title's at the next sync, as draws
+    /// do. `None` when the address is in no shader-visible heap or the slot names nothing the host can write.
     pub fn clear_views(&self, address: u64, words: &[u32; 8]) -> Option<ClearViews> {
         let index = self.resolve(address);
         if index == UNRESOLVED {
             return None;
         }
-        let resource = self.mirror_slot(index, address, words, true)?;
-        let writable = std::cell::Cell::new(false);
+        let found = RefCell::new(None);
         let twins = translate::slot(words, |a, buffer| {
-            let (target, _, w) = super::resource::target_at(a, buffer)?;
-            writable.set(w);
+            let (target, host, writable) = super::resource::target_at(a, buffer)?;
+            *found.borrow_mut() = Some((host, writable));
             Some(target)
         });
+        let (resource, writable) = found.into_inner()?;
         let typed = mirror::typed_format(twins.write).is_none_or(|f| self.typed_uav(f));
-        let desc = mirror::uav(twins.write).filter(|_| writable.get() && typed)?;
-        let pair = *self.lock().pairs.get(&index)?;
-        let ring = self.clear_next.fetch_add(1, Ordering::Relaxed) % CLEAR_VIEWS;
+        let desc = mirror::uav(twins.write).filter(|_| writable && typed)?;
+        let mirrored = self.lock().pairs.get(&index).copied();
+        let pair = match mirrored {
+            Some(pair) => pair,
+            None => {
+                self.mirror_slot(index, address, words, true)?;
+                *self.lock().pairs.get(&index)?
+            }
+        };
+        Some(ClearViews { gpu: self.gpu_handle(pair + self.uav_offset), resource, desc })
+    }
+
+    /// Runs `clear` with the CPU view of `views`, made in the clear descriptor, which no other clear touches until
+    /// `clear` returns.
+    pub fn with_clear_view<R>(&self, views: &ClearViews, clear: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> R) -> R {
+        let heap = self.clear.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain query.
-        let start = unsafe { self.clears.GetCPUDescriptorHandleForHeapStart() }.ptr;
-        let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + ring as usize * self.stride };
-        // SAFETY: the same view as the slot's write twin, in our clear ring.
-        unsafe { self.device.CreateUnorderedAccessView(&resource, None, Some(&desc), cpu) };
-        Some(ClearViews { gpu: self.gpu_handle(pair + self.uav_offset), cpu, resource })
+        let cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        // SAFETY: the slot's view, in our CPU-only descriptor, held under its lock.
+        unsafe { self.device.CreateUnorderedAccessView(&views.resource, None, Some(&views.desc), cpu) };
+        clear(cpu)
     }
 
     /// [`Bindless::mirror`] into resource remap entry `index`. A `tracked` slot is in a mirrored heap: it is noted
