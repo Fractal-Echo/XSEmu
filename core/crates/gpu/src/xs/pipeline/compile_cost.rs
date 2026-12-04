@@ -112,7 +112,7 @@ fn compile_cost() {
     let kept = std::env::temp_dir().join(format!("xsemu-compile-cost-{}", std::process::id()));
     let one = crate::xs::pipeline_cache::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     crate::xs::pipeline_cache::set_folder(Some(kept.clone()), &device.gpu.driver_identity()).expect("a folder for the compiled pipelines");
-    let (mut total, mut total_again, mut count) = (0.0, 0.0, 0);
+    let (mut total, mut total_again, mut count, mut again_count) = (0.0, 0.0, 0, 0);
     let mut built = Vec::new();
     let most: usize = std::env::var("XSEMU_COMPILE_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
     for (n, path) in list.lines().filter(|l| !l.trim().is_empty()).enumerate() {
@@ -133,13 +133,17 @@ fn compile_cost() {
         match cost(device, &file, nonce ^ n as u32) {
             Ok((again, _)) => {
                 total_again += again;
+                again_count += 1;
                 println!("#{n} {ms:.1} ms, {again:.1} ms from the kept form; {}", stages.join(" "));
             }
             Err(why) => println!("#{n} {ms:.1} ms, again failed: {}; {}", why.chars().take(120).collect::<String>(), stages.join(" ")),
         }
         built.push(file);
     }
-    println!("compiled {count}: {total:.0} ms, {total_again:.0} ms from the kept forms; {}", crate::xs::pipeline_cache::describe());
+    println!(
+        "compiled {count}: {total:.0} ms; {again_count} of them built again from the kept forms: {total_again:.0} ms; {}",
+        crate::xs::pipeline_cache::describe()
+    );
     crate::xs::pipeline_cache::set_folder(None, &[]).expect("no folder");
     let _ = std::fs::remove_dir_all(kept);
     drop(one);
