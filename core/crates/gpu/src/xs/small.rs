@@ -173,6 +173,12 @@ mod win {
     }
 
     impl SmallHeaps {
+        /// Gives back the room of gone textures nothing else holds any more (a fill finished since); each submit's
+        /// descriptor sync calls it.
+        pub fn sweep(&self) {
+            lock(&self.state).sweep();
+        }
+
         /// How many shared heaps there are now.
         pub fn heaps(&self) -> usize {
             let mut state = lock(&self.state);
