@@ -4881,6 +4881,78 @@ mod compute {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// A UAV clear of a view in a shader-visible heap writes its values to the memory the view names, uint and float
+    /// alike; a clear of a descriptor that names nothing is skipped by name.
+    #[test]
+    fn a_uav_clear_writes_its_values_through_the_view() {
+        use crate::xs::failures::count;
+        let Some(d) = title_device() else { return };
+        let memory = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &buffer_uav(512), 0x8);
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(512), 0x400);
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 4,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        let make_heap: unsafe extern "system" fn(*mut c_void, *const D3D12_DESCRIPTOR_HEAP_DESC, *const Guid, *mut *mut c_void) -> Hresult =
+            call(d.as_raw(), "CreateDescriptorHeap");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateDescriptorHeap's shape.
+        let heap = take(unsafe { make_heap(d.as_raw(), &heap_desc, &crate::xs::abi::IID_DESCRIPTOR_HEAP, &mut out) }, out);
+        let start: unsafe extern "system" fn(*mut c_void) -> u64 = call(heap.as_raw(), "GetGPUDescriptorHandleForHeapStart");
+        // SAFETY: the method's shape.
+        let first = unsafe { start(heap.as_raw()) };
+        let uav: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const crate::xs::views::UavDesc, u64) =
+            call(d.as_raw(), "CreateUnorderedAccessView");
+        // A raw view of the first half (R32_TYPELESS) and a typed one of the second (R32_FLOAT): buffer views of 64
+        // elements.
+        let half = |format: u32, at: u32, raw: u32| crate::xs::views::UavDesc { format, dimension: 1, view: [at, 0, 64, 0, 0, 0, raw, 0] };
+        // SAFETY: the method's shape, into the heap's first two descriptors.
+        unsafe {
+            uav(d.as_raw(), memory.as_raw(), std::ptr::null_mut(), &half(39, 0, 1), first);
+            uav(d.as_raw(), memory.as_raw(), std::ptr::null_mut(), &half(41, 64, 0), first + 32);
+        }
+        let before = count("ClearUnorderedAccessViewUint", crate::xs::com::E_NOTIMPL);
+        run(&d, DIRECT, |l| {
+            let raw = l.as_raw();
+            let clear_uint: unsafe extern "system" fn(
+                *mut c_void,
+                u64,
+                u64,
+                *mut c_void,
+                *const [u32; 4],
+                u32,
+                *const windows::Win32::Foundation::RECT,
+            ) = call(raw, "ClearUnorderedAccessViewUint");
+            let clear_float: unsafe extern "system" fn(
+                *mut c_void,
+                u64,
+                u64,
+                *mut c_void,
+                *const [f32; 4],
+                u32,
+                *const windows::Win32::Foundation::RECT,
+            ) = call(raw, "ClearUnorderedAccessViewFloat");
+            let barrier: unsafe extern "system" fn(*mut c_void, u32, *const crate::xs::commands::Barrier) = call(raw, "ResourceBarrier");
+            let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) = call(raw, "CopyBufferRegion");
+            // SAFETY: the methods' shapes; each view's CPU handle is its slot, as a console heap's is.
+            unsafe {
+                clear_uint(raw, first, first, memory.as_raw(), &[0x1122_3344, 0, 0, 0], 0, std::ptr::null());
+                clear_float(raw, first + 32, first + 32, memory.as_raw(), &[2.5, 0.0, 0.0, 0.0], 0, std::ptr::null());
+                clear_uint(raw, first + 64, first + 64, memory.as_raw(), &[7, 7, 7, 7], 0, std::ptr::null());
+                barrier(raw, 1, &crate::xs::commands::Barrier::transition(memory.as_raw(), 0xffff_ffff, 0x8, 0x800));
+                copy(raw, back.as_raw(), 0, memory.as_raw(), 0, 512);
+            }
+        });
+        // SAFETY: a mapped readback buffer of 512 bytes the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 128) };
+        assert!(got[..64].iter().all(|&v| v == 0x1122_3344), "{:#x?}", &got[..4]);
+        assert!(got[64..].iter().all(|&v| v == 2.5f32.to_bits()), "{:#x?}", &got[64..68]);
+        assert_eq!(count("ClearUnorderedAccessViewUint", crate::xs::com::E_NOTIMPL), before + 1, "the empty slot's clear is named");
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// A program reaching its memory as a title's does: the V# from its descriptor table, read from the heap's own
     /// bytes through the address directory, then a buffer store through it.
     #[test]
